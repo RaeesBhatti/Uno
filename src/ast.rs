@@ -1,0 +1,643 @@
+//! The Slate AST — one spanned schema shared by the parser (M2), formatter
+//! (M3), type checker (M4–M5), and codegen (M6). Frozen in M1 so later
+//! milestones have no schema churn; each node cites the spec section that
+//! defines its surface form. Where the spec is silent the shape follows a
+//! recorded ruling in DECISIONS.md.
+//!
+//! Name encoding convention: three leaf nodes — [`ExprKind::Var`],
+//! [`ExprKind::CtorName`], [`PatternKind::Binding`] — carry a bare `String`
+//! rather than a [`LowerName`]/[`UpperName`]. A bare `String` is used exactly
+//! where the enclosing node's span IS the name's span, so no second inner
+//! span exists to disagree with it; the M2 parser enforces the §2.2 casing at
+//! these construction sites just as it does for `LowerName`/`UpperName`.
+
+use crate::diag::Span;
+
+/// A spanned camelCase name. Casing is syntax (§2.2) and the lexer already
+/// emits distinct `LowerIdent`/`UpperIdent` tokens, so the schema carries the
+/// casing in the type: a field of this type can only hold a value/label/
+/// module-alias name (law 1 — a mixed-up casing is unrepresentable). The
+/// parser (M2) is the enforcing constructor site.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LowerName {
+    pub name: String,
+    pub span: Span,
+}
+
+/// A spanned PascalCase name — types, constructors, generic parameters
+/// (§2.2). Counterpart of [`LowerName`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpperName {
+    pub name: String,
+    pub span: Span,
+}
+
+/// A quoted string literal with its span (import paths §11.1, extern module
+/// names §12.2, test names §13.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StringLit {
+    pub value: String,
+    pub span: Span,
+}
+
+/// §2.1 — one `///` line. The parser (M2) MOVES doc trivia onto the
+/// declaration it precedes; the lexer's trivia table never retains attached
+/// doc comments, so there is exactly one copy (ownership rule, DECISIONS.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocLine {
+    pub text: String,
+    pub span: Span,
+}
+
+// ═══════════════════════ module & declarations ═══════════════════════
+
+/// §11.1 — one file = one module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Module {
+    pub imports: Vec<Import>,
+    pub decls: Vec<Decl>,
+}
+
+/// §11.1 — import forms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Import {
+    pub span: Span,
+    pub path: StringLit,
+    pub kind: ImportKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportKind {
+    /// `import "std/list"` — binds `list` for qualified calls (§11.1).
+    Plain,
+    /// `import "std/option" as opt` (§11.1) — binds a module name.
+    Alias(LowerName),
+    /// `import { type Account, Circle } from "geo/shapes"` (§11.1) — types
+    /// marked `type`, constructors plain; never functions.
+    Named(Vec<ImportItem>),
+}
+
+/// §11.1 — one item of a named import.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportItem {
+    Type(UpperName),
+    Ctor(UpperName),
+}
+
+/// Module-level declarations. `export` and doc comments live on Function,
+/// TypeAdt, TypeAbstract, and Let — §11.1: "export marks functions, types,
+/// and module-level let bindings"; §2.1: doc attaches to the declaration
+/// that follows. Extern blocks and tests take doc but not export.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decl {
+    Function(FunctionDecl),
+    TypeAdt(TypeAdtDecl),
+    TypeAbstract(TypeAbstractDecl),
+    Let(LetDecl),
+    Extern(ExternDecl),
+    Test(TestDecl),
+}
+
+/// §5 — a declared function. Its parameter list denotes an anonymous record
+/// type (§5.1); the labels are that record's fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionDecl {
+    pub span: Span,
+    pub export: bool,
+    pub doc: Vec<DocLine>,
+    /// §8.1 — `async function f(...): Task<T, E>`.
+    pub is_async: bool,
+    pub name: LowerName,
+    /// §3.6 — `<T, U>`.
+    pub generics: Vec<UpperName>,
+    pub params: Vec<Param>,
+    /// Optional: return types are inferable (§3.6, §7.2 — DECISIONS.md).
+    pub return_type: Option<TypeExpr>,
+    pub body: Block,
+}
+
+/// §5.1 — one labeled parameter. Annotations on declared functions are
+/// required (DECISIONS.md), so `ty` is not optional here (contrast
+/// `LambdaParam`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub span: Span,
+    /// The label is API (§5.1).
+    pub label: LowerName,
+    pub ty: TypeExpr,
+}
+
+/// §3.3 — an ADT: `type Shape = Circle(radius: Float) | Rect(...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeAdtDecl {
+    pub span: Span,
+    pub export: bool,
+    pub doc: Vec<DocLine>,
+    pub name: UpperName,
+    /// §3.6 — `<...>` is declared on `type` declarations too.
+    pub generics: Vec<UpperName>,
+    pub ctors: Vec<Ctor>,
+}
+
+/// §3.3 — one constructor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ctor {
+    pub span: Span,
+    pub name: UpperName,
+    pub kind: CtorKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CtorKind {
+    /// Shape form — one or more NAMED parameters: `Rect(w: Float, h: Float)`
+    /// (§3.3). For single-constructor types these are the type's fields.
+    Shape(Vec<CtorField>),
+    /// Payload form — exactly one UNNAMED parameter: `Some(T)` (§3.3; legal
+    /// only in multi-constructor types — checked in M4, and E0631 rejects the
+    /// single-constructor unnamed payload).
+    Payload(TypeExpr),
+    /// Nullary — `Free`, `None` (§3.3).
+    Nullary,
+}
+
+/// §3.3 — a named constructor parameter, `w: Float`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtorField {
+    pub span: Span,
+    pub name: LowerName,
+    pub ty: TypeExpr,
+}
+
+/// §3.4 — an abstract type: `type UserId = Int` (RHS an existing type, not a
+/// constructor list). `type Tagged<T> = T` is a generic abstract type (§3.6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeAbstractDecl {
+    pub span: Span,
+    pub export: bool,
+    pub doc: Vec<DocLine>,
+    pub name: UpperName,
+    pub generics: Vec<UpperName>,
+    pub underlying: TypeExpr,
+}
+
+/// §4.1/§11.1 — a module-level `let`. The LHS is a single plain NAME, not a
+/// pattern: destructuring is block-level only (DECISIONS.md ruling — keeps
+/// export semantics trivial and makes export-of-a-destructure
+/// unrepresentable). §3.4 shows an annotated module-level let
+/// (`export let decoder: Decoder<UserId> = …`), so the annotation is here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LetDecl {
+    pub span: Span,
+    pub export: bool,
+    pub doc: Vec<DocLine>,
+    pub name: LowerName,
+    pub annotation: Option<TypeExpr>,
+    pub value: Expr,
+}
+
+/// §12.2 — an extern block: `extern "./dom-shim.js" { … }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternDecl {
+    pub span: Span,
+    pub doc: Vec<DocLine>,
+    /// The foreign module specifier.
+    pub module: StringLit,
+    pub fns: Vec<ExternFn>,
+}
+
+/// §12.2 — one extern signature, `function setText as shimSetText(...): Nil`.
+/// The return type is REQUIRED: an extern declaration is a trusted assertion
+/// and must be written in full (DECISIONS.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFn {
+    pub span: Span,
+    pub doc: Vec<DocLine>,
+    /// The foreign module's export name. `LowerName` is a recorded ruling
+    /// (DECISIONS.md): foreign export names must be Slate-lexable camelCase;
+    /// oddly-named exports (`DateTime`, `parse_iso`) are bound through the
+    /// same one-line JS re-export shim §12.2 prescribes for default exports.
+    pub foreign_name: LowerName,
+    /// `as` rename — the Slate-side binding (§12.2).
+    pub rename: Option<LowerName>,
+    pub params: Vec<Param>,
+    pub return_type: TypeExpr,
+}
+
+/// §13.1 — `test "name" { … }`; `async` marks a `() => Task<Nil, E>` body.
+/// Parsed and type-checked but never run (scope cut, DECISIONS.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDecl {
+    pub span: Span,
+    pub doc: Vec<DocLine>,
+    pub is_async: bool,
+    pub name: StringLit,
+    pub body: Block,
+}
+
+// ═══════════════════════════ type expressions ═══════════════════════════
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeExpr {
+    pub span: Span,
+    pub kind: TypeExprKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExprKind {
+    /// `User`, `List<T>`, a generic parameter `T` (§3.3–§3.6).
+    Named {
+        name: UpperName,
+        args: Vec<TypeExpr>,
+    },
+    /// `{ x: Float, y: Float }` (§3.2). Legal in flow positions only — the
+    /// rest-position ban (E0632) is a check, not a grammar restriction.
+    Record(Vec<TypeFieldExpr>),
+    /// `(String, Int) => String` — function types are positional and
+    /// nameless (§5.2).
+    Function {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+    },
+    /// `Nil` (§3.1) — a keyword, not an UpperIdent.
+    Nil,
+}
+
+/// §3.2 — one record-type field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeFieldExpr {
+    pub span: Span,
+    pub name: LowerName,
+    pub ty: TypeExpr,
+}
+
+// ══════════════════════════════ expressions ══════════════════════════════
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub span: Span,
+    pub kind: ExprKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    /// §2.3/§3.1 — literals. Int is already range-checked by the lexer.
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    /// §3.1 — the unit value.
+    Nil,
+    /// §2.3 — template literal.
+    Template(Template),
+    /// camelCase value reference (§4.1). A module name also appears here as
+    /// the head of a dotted chain — §6.1: the head is classified by SCOPE
+    /// (module → qualified call, else value), which is M4 resolution work.
+    Var(String),
+    /// PascalCase constructor reference (§3.3 — constructors are functions
+    /// and may be used as values, §5.2). Also the callee of `Ok(x)`.
+    CtorName(String),
+    /// The ONE neutral postfix field-access node for all dotted surface
+    /// syntax (§6.1): `user.name` and `list.map` are the same surface form;
+    /// the M4 resolver classifies the head. No separate "qualified name"
+    /// node exists.
+    Field {
+        base: Box<Expr>,
+        name: LowerName,
+    },
+    /// §6.3 — `x?.f`, lifted field access with flattening.
+    OptField {
+        base: Box<Expr>,
+        name: LowerName,
+    },
+    /// §3.2 — record literal `{ x: 1.0, ...p }`. Fields and spreads only —
+    /// no puns in record literals (DECISIONS.md; puns are call-site syntax).
+    Record(Vec<RecordItem>),
+    /// §2.3/§3.5 — list literal `[1, 2, 3]`.
+    List(Vec<Expr>),
+    /// §5.1 — a call. Arguments are the `Arg` enum: exactly one
+    /// representation per surface form. Constructor spread
+    /// `User(..u, active: false)` (§3.3) is an ordinary call whose argument
+    /// list contains `Arg::Spread` — no separate constructor-call node.
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Arg>,
+    },
+    /// §4.6 — lambda. Parameters are positional; annotations optional
+    /// (bidirectional checking usually supplies them, §3.6/§6.2).
+    Lambda {
+        params: Vec<LambdaParam>,
+        body: Box<Expr>,
+    },
+    /// §4.2 — a block expression.
+    Block(Block),
+    /// §4.2 — `if`; an expression.
+    If(IfExpr),
+    /// §4.5 — `match`.
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    /// §4.3 — binary operators (a closed set; no user operators, §16).
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    /// §4.3 level 2 — prefix `!` and `-`.
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    /// §4.4 — `x |> f(…)` / `x |?> f(…)`; the piped value is the one
+    /// sanctioned unlabeled flow. Left-associative, mixable (§4.3 level 10).
+    Pipe {
+        op: PipeOp,
+        subject: Box<Expr>,
+        stage: Box<Expr>,
+    },
+    /// §7.2 — postfix `?`; loosest postfix level, takes the whole pipeline.
+    Propagate(Box<Expr>),
+    /// §8.2 — `await t`, prefix at level 2.
+    Await(Box<Expr>),
+    /// §4.6 — `return e`; early exit from the nearest enclosing `function`,
+    /// type `Never`.
+    Return(Box<Expr>),
+    /// §7.4 — keyword expression-form, type `Never`.
+    Panic(Box<Expr>),
+    /// §7.4 — `assert cond` (sugar for `if (!cond) { panic(…) }`).
+    Assert(Box<Expr>),
+    /// §10.3 — keyword expression-form; renders any value, returns String.
+    Inspect(Box<Expr>),
+}
+
+/// §2.3 — a template in the alternating representation
+/// `head (hole text)*`, which makes the desugaring invariant
+/// `parts.len() == holes.len() + 1` structurally unbreakable (PLAN.md —
+/// parallel parts/holes Vecs could disagree). `rest` is empty for a
+/// hole-free template (`TemplateComplete`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Template {
+    /// `None` = the built-in default tag (§2.3).
+    pub tag: Option<TemplateTag>,
+    pub head: TemplateText,
+    pub rest: Vec<(Expr, TemplateText)>,
+}
+
+/// §2.3 — one literal template part (cooked text).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateText {
+    pub value: String,
+    pub span: Span,
+}
+
+/// §2.3 — a tag is a same-file function name or a module-qualified one,
+/// adjacent to the backtick (adjacency is checked by the M2 parser via token
+/// spans). Only these two shapes exist, so anything else is unrepresentable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplateTag {
+    Bare(LowerName),
+    Qualified { module: LowerName, name: LowerName },
+}
+
+/// §3.2 — one element of a record literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordItem {
+    /// `x: 1.0`.
+    Field { name: LowerName, value: Expr },
+    /// `...point` — spread update (§3.2).
+    Spread(Expr),
+}
+
+/// §5.1 — one written argument. Exactly ONE representation per surface form;
+/// no boolean pun flag beside a (label, expr) pair — that would permit
+/// pun=true with a non-matching expr (CLAUDE.md law 1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arg {
+    /// `url: "/api/users"` — a labeled field of the call's record (§5.1).
+    Labeled { label: LowerName, value: Expr },
+    /// A bare argument, NEUTRAL in the AST: §5.1 puns (`addEvens(first,
+    /// second)`), payload-form constructor application (`Ok(names)`, §3.3),
+    /// and positional calls of function-typed values (`f(1, 2)`, §5.2) are
+    /// surface-identical; only the M4 checker (which sees the callee's
+    /// declaration) classifies them — and owns E0711 for positional args to
+    /// declared functions, so the form must parse.
+    Bare(Expr),
+    /// `..u` — constructor spread element (§3.3).
+    Spread(Expr),
+}
+
+/// §4.6 — one positional lambda parameter, annotation optional (§6.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LambdaParam {
+    pub span: Span,
+    pub name: LowerName,
+    pub annotation: Option<TypeExpr>,
+}
+
+/// §4.2 — `if (c) { … } else { … }`; `else` takes a block or another `if`
+/// (else-if chains), and nothing else — `else 5` is unrepresentable
+/// (DECISIONS.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfExpr {
+    pub cond: Box<Expr>,
+    pub then: Block,
+    pub else_: Option<ElseBranch>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElseBranch {
+    Block(Block),
+    If(Box<IfExpr>),
+}
+
+/// §4.5 — one match arm. The guard is ARM-level (`Pro(seats) if seats > 10`),
+/// not part of the pattern grammar; guarded arms never count toward
+/// exhaustiveness.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub span: Span,
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
+/// §4.3 — the closed binary-operator set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    And,
+    Or,
+    /// `??` — right-associative (§4.3 level 9, §6.3).
+    Coalesce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// `!` — Bool only (§4.3).
+    Not,
+    /// prefix `-` (never line-leading: `-` is a continuation token, §2.4).
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeOp {
+    /// `|>` (§4.4).
+    Pipe,
+    /// `|?>` — runs its stage only under `Some`, with the flattening law
+    /// (§4.4).
+    OptPipe,
+}
+
+// ═══════════════════════════════ blocks ═══════════════════════════════
+
+/// §4.2 — a block evaluates to its final expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub span: Span,
+    pub items: Vec<BlockItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlockItem {
+    /// A block-level `let` statement — distinct from the module-level
+    /// `Decl::Let` (which binds a plain name only).
+    Let(BlockLet),
+    Expr(Expr),
+}
+
+/// §4.5/§9.2 — `let lhs[: T] = value` inside a block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockLet {
+    pub span: Span,
+    pub lhs: LetLhs,
+    /// §9.2 — optional annotation (`let pending: Cell<Option<Timer>> = …`).
+    pub annotation: Option<TypeExpr>,
+    pub value: Expr,
+}
+
+/// §4.5 — the LHS of a block-level `let`: a name or one of the two pattern
+/// CLASSES the spec admits "because they are irrefutable" (record patterns
+/// and single-constructor shape patterns). Only the top-level class
+/// restriction is structural — a literal or wildcard at top level is
+/// unrepresentable, but `Record`/`Ctor` carry arbitrary subpatterns, so
+/// `let { x: 42 } = p` IS representable and refutable. Recursive
+/// irrefutability of subpatterns is a CHECK, not a shape, owned by M4
+/// alongside the single-constructor check (DECISIONS.md).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LetLhs {
+    Name(LowerName),
+    /// `let { x, y } = moved` (§3.2).
+    Record(RecordPattern),
+    /// `let User(name) = u` (§4.5) — the checker verifies in M4 that the
+    /// constructor's type has exactly one constructor.
+    Ctor(CtorPattern),
+}
+
+// ══════════════════════════════ patterns ══════════════════════════════
+
+/// §4.5 — the pattern grammar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub span: Span,
+    pub kind: PatternKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    /// `_` (§4.5).
+    Wildcard,
+    /// A fresh camelCase binding — always a binding, never a constructor
+    /// (§2.2 makes this unambiguous).
+    Binding(String),
+    /// Literal patterns — Int, String, Bool, Nil and NOT Float (§4.5): the
+    /// ban is unrepresentable in the schema; the M2 parser reports a Float
+    /// literal in pattern position with §4.5's hint (ranges with guards).
+    Literal(PatternLit),
+    /// Constructor pattern — payload (`Some(p)`), shape
+    /// (`Rect(w: width, h: _)`, puns allowed, any SUBSET matched), and
+    /// nullary (`Free`, empty args; `Free()` is not a legal surface form).
+    Ctor(CtorPattern),
+    /// `{ name, active: a }` — record pattern, subset ok (§4.5).
+    Record(RecordPattern),
+    /// `[]`, `[x]`, `[x, ...rest]` (§4.5).
+    List(ListPattern),
+    /// `p as name` — bind the whole value while matching `p` (§4.5).
+    As {
+        inner: Box<Pattern>,
+        name: LowerName,
+    },
+}
+
+/// §4.5 — literal patterns; Float's absence is the point.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternLit {
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    Nil,
+}
+
+/// §4.5 — a constructor pattern. `Ctor(x)` with a single bare lowercase
+/// subpattern is surface-ambiguous between a shape-field pun and a payload
+/// subpattern — only the M4 checker (which sees the constructor's
+/// declaration) classifies bare arguments, mirroring `Arg::Bare` on the
+/// expression side (DECISIONS.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtorPattern {
+    pub span: Span,
+    pub ctor: UpperName,
+    pub args: Vec<CtorPatternArg>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CtorPatternArg {
+    /// `w: width`, `h: _` — shape form, `name: subpattern` (§4.5).
+    Named { name: LowerName, pattern: Pattern },
+    /// Neutral bare subpattern: a shape pun (`Circle(radius)`) or a payload
+    /// subpattern (`Some(p)`, `Some(42)`); classified in M4.
+    Bare(Pattern),
+}
+
+/// §4.5/§3.2 — a record pattern; punned binding or `field: subpattern`, any
+/// subset of fields. The two-variant enum replaces a boolean pun flag (which
+/// would permit pun=true with a non-matching subpattern — law 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordPattern {
+    pub span: Span,
+    pub fields: Vec<RecordFieldPattern>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordFieldPattern {
+    /// `{ name }` — punned binding.
+    Pun(LowerName),
+    /// `{ active: a }` — field with subpattern.
+    Named { name: LowerName, pattern: Pattern },
+}
+
+/// §4.5 — list patterns: exact (`[]`, `[x]`) or head/rest; the rest takes a
+/// binding or `_`, last position only (enforced by the shape: there is no
+/// "rest in the middle" representation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListPattern {
+    pub elements: Vec<Pattern>,
+    pub rest: Option<ListRest>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListRest {
+    /// `[x, ...rest]`.
+    Binding(LowerName),
+    /// `[x, ..._]`.
+    Wildcard(Span),
+}

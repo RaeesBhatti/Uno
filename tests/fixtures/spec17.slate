@@ -1,0 +1,40 @@
+import "std/list"
+import "std/log"
+import "std/result"
+import "std/string"
+import "web/http"
+import "std/decode"
+
+type Row = Row(name: String, active: Bool)
+
+let decodeUsers = decode.list(of: decode.shape(of: Row, fields: {
+  name:   decode.string,
+  active: decode.bool,
+}))
+
+async function fetchNames(): Task<List<String>, String> {
+  let resp  = await http.get(url: "/api/users") |> result.mapErr(to: (e) => `network: ${e.message}`)?
+  let users = resp |> http.json(using: decodeUsers) |> result.mapErr(to: (e) => `bad payload at ${e.path}`)?
+  let names = users
+    |> list.filter(where: (u) => u.active)
+    |> list.map(transform: (u) => u.name)
+    |> list.sort(by: string.compare)
+  Ok(names)
+}
+
+export async function main(): Task<Nil, String> {
+  let names = await fetchNames()?
+  match names {
+    []       => log.info(message: "nobody's here"),
+    [only]   => log.info(message: `just ${only}`),
+    many     => log.info(message: `${list.length(of: many)} users online`),
+  }
+  Ok(Nil)
+}
+
+test "inactive users are excluded" {
+  let out = [Row(name: "ana", active: true), Row(name: "bo", active: false)]
+    |> list.filter(where: (u) => u.active)      // u : Row, from the List<Row>
+    |> list.map(transform: (u) => u.name)
+  assert out == ["ana"]
+}
