@@ -1,8 +1,8 @@
-# Slate compiler — living plan
+# Ono compiler — living plan
 
-Deliverable: a Rust CLI `slate` with subcommands `check` (type check), `fmt`
+Deliverable: a Rust CLI `ono` with subcommands `check` (type check), `fmt`
 (format), `build` (compile to ES modules). It must handle real programs from
-`/home/user/Scratchpad/slate-spec.md` (draft 0.8 — the single source of truth),
+`ono-spec.md` (draft 0.8 — the single source of truth),
 reject ill-typed programs with good errors, and emit ESM that runs correctly
 under node. Engineering laws: `/home/user/Scratchpad/CLAUDE.md`.
 
@@ -52,7 +52,7 @@ Design commitments (apply the ten commandments):
   only when the suggested edit is right (spec §15). Errors never silent
   (commandment 4); collect multiple errors per file where recovery is cheap,
   but never continue past a phase with errors.
-- The stdlib has two halves that must not disagree: Slate-side type signatures
+- The stdlib has two halves that must not disagree: Ono-side type signatures
   (data in `src/check/stdlib.rs`) and JS implementations (`runtime/std/*.mjs`).
   Keep one table listing module/function/type/JS-name and derive both sides'
   tests from it.
@@ -67,7 +67,7 @@ stdlib subset that the spec's examples and reasonable test programs need
 log, plus `std/fs`, `std/timer` as thin node bindings); `main` entry-point
 semantics (§8.5); extern blocks (§12.2–12.4).
 
-Out of scope (record in DECISIONS.md): `slate test` runner, LSP, `slate doc`,
+Out of scope (record in DECISIONS.md): `ono test` runner, LSP, `ono doc`,
 package manager, `.d.ts` emission, source maps, `--check-externs`, `web/*`
 browser modules (node has no DOM; `web/http` optional at the end only if
 node's fetch makes it cheap). These do not gate the deliverable definition.
@@ -79,7 +79,7 @@ node's fetch makes it cheap). These do not gate the deliverable definition.
 - [ ] M2 (iteration 2): parser — full grammar, all declaration/expression/
       pattern forms, precedence, record-vs-block, templates; parse the §17
       program and spec snippets.
-- [ ] M3 (iteration 3): formatter — `slate fmt` canonical style (§6.4 law,
+- [ ] M3 (iteration 3): formatter — `ono fmt` canonical style (§6.4 law,
       label normalization, pipeline wrapping, idempotent).
 - [ ] M4 (iteration 4): type checker I — module graph, name resolution,
       declarations (ADT/abstract/function), bidirectional inference, labels
@@ -91,7 +91,7 @@ node's fetch makes it cheap). These do not gate the deliverable definition.
       message polish to the §15 budget.
 - [ ] M6 (iteration 6): codegen + runtime — ESM emission per §14
       representations, self-tail-call elimination, `?` → early return,
-      match compilation, runtime/std/*.mjs, `slate build` + node execution of
+      match compilation, runtime/std/*.mjs, `ono build` + node execution of
       example programs.
 - [ ] M7 (iteration 7): hardening — end-to-end: `check`/`fmt`/`build` on a
       suite of spec-derived programs (positive and negative — commandment 10:
@@ -113,7 +113,7 @@ range checks; trivia side-table with `Comment | DocComment | BlankLine`),
 section), `src/diag.rs` (typed codes E0001–E0010, char-counting §15-style
 renderer with tab echo and multi-line clamping), `src/cli.rs`/`src/main.rs`
 (exit-code contract 0/1/2; honest fmt/build stubs), the committed
-`tests/fixtures/spec17.slate` fixture lexing clean under `cargo test`, and
+`tests/fixtures/spec17.ono` fixture lexing clean under `cargo test`, and
 `DECISIONS.md` (now the normative home of every recorded ruling, including
 the newline token-stream contract). 71 tests green in debug and release.
 
@@ -317,7 +317,7 @@ implemented.
     for a sync target — a parse error AT a token that is itself a sync
     target (e.g. a line already starting with `type`) must never re-enter
     the loop at the same position and hang. First error per construct is
-    authoritative; recovery exists so `slate check` reports more than one
+    authoritative; recovery exists so `ono check` reports more than one
     error per file, never to guess intent. Diagnostics use the M1 renderer;
     parse errors get codes E0011+ (extending the M1 lexical block; semantic
     codes stay as the spec assigns them).
@@ -328,7 +328,7 @@ implemented.
     consecutive `(` must exit 1 through the documented 0/1/2 contract, not
     die on a signal (M1 already holds this line for adversarial input:
     4 GiB cap, overflow-safe literals, render cap).
-15. **CLI**: `slate check` now lexes + parses (caveat shrinks to "typecheck
+15. **CLI**: `ono check` now lexes + parses (caveat shrinks to "typecheck
     not yet implemented"); exit codes unchanged (0 clean / 1 diagnostics /
     2 usage-IO).
 
@@ -338,7 +338,7 @@ implemented.
 src/parser.rs         the parser (split into src/parser/{mod,decl,expr,pat}.rs
                       only if it passes ~2500 lines — mirror the lexer's style)
 tests/parser.rs       integration tests: fixtures + AST shape assertions
-tests/fixtures/       spec17.slate (existing, must parse clean) + new snippet
+tests/fixtures/       spec17.ono (existing, must parse clean) + new snippet
                       fixtures from the spec (see the inventory's fixture
                       convention — some snippets need a body wrapper)
 ```
@@ -349,7 +349,7 @@ integration tests assert AST shapes for the load-bearing forms.
 ### Test inventory (owed; commandment 10 — negative space included)
 
 Positive:
-- `spec17.slate` parses with zero diagnostics; spot-assert: 6 imports, the
+- `spec17.ono` parses with zero diagnostics; spot-assert: 6 imports, the
   `Row` shape decl, module-level `decodeUsers` let whose value contains the
   multi-line record literal (newline contract), the async functions, the
   match with list patterns and template holes, the test block.
@@ -360,12 +360,12 @@ Positive:
   expression statements CANNOT be module-level verbatim fixtures (R-M2-1
   makes a bare module-level expression a parse error), so they are embedded
   unchanged inside a `function` or `test` body wrapper — §4.4 (pipelines,
-  `|?>`, trailing `?`; slate-spec.md:536, 549-551), §8.3/§8.4 (await/pipe/
+  `|?>`, trailing `?`; ono-spec.md:536, 549-551), §8.3/§8.4 (await/pipe/
   `?` groupings; the hot-task bind-then-await snippet ending in a bare
-  `createReport(...)` call, slate-spec.md:939), §9.2 (Cell,
-  slate-spec.md:968-969). Each must parse clean. §2.4 is handled specially:
+  `createReport(...)` call, ono-spec.md:939), §9.2 (Cell,
+  ono-spec.md:968-969). Each must parse clean. §2.4 is handled specially:
   its `let`/`type` continuation examples remain module-level positives, but
-  the `let x = f` NEWLINE `(y)` example (slate-spec.md:173-174, which the
+  the `let x = f` NEWLINE `(y)` example (ono-spec.md:173-174, which the
   spec itself annotates "Likely an error you want") is covered ONLY by the
   two-block-items AST assertion below plus the existing "bare expression at
   module level" negative — never by a parse-clean fixture.
@@ -373,16 +373,16 @@ Positive:
   right-assoc; `await http.get(url: u)?` ≡ `(await …)?`; a `?` after a
   3-stage pipeline wraps the whole `Pipe` chain; `a + b * c`; `!x.f` (prefix
   binds the postfix chain); `|>`/`|?>` mixed left-assoc;
-  `emp?.manager?.name ?? "no manager"` (§6.3, slate-spec.md:782) as a
+  `emp?.manager?.name ?? "no manager"` (§6.3, ono-spec.md:782) as a
   chained OptField spine under a `??` node (level-1 postfix vs level-9
   coalescing); `(e?) + 1` accepted; `a + b?` accepted and grouped as
   `(a + b)?` (R-M2-16's positive side).
 - One test per TypeExpr form: Named with args, nested generics, record-type
   RHS (`type Token = { hash: String, expires: Int }`), `type X = Nil`, and
   function types — `type Handler = (Request) => Task<Response, HttpError>`
-  verbatim from §3.4 (slate-spec.md:331-333), zero-param `() => Nil`, and a
+  verbatim from §3.4 (ono-spec.md:331-333), zero-param `() => Nil`, and a
   function-typed parameter annotation (`transform: (T) => U`,
-  slate-spec.md:425) — asserting AST shape for each R-M2-3 classifier
+  ono-spec.md:425) — asserting AST shape for each R-M2-3 classifier
   branch (`{`, `(`, `Nil`, bare UpperIdent). Without this line,
   `TypeExprKind::Function` and the `(`-classifier branch could be broken or
   absent with all other criteria green.
@@ -459,12 +459,12 @@ Negative (each asserts code + message substance, M1 style):
 ### Exit criteria
 
 - `cargo build` + `cargo test` green, `cargo fmt`-clean, zero warnings.
-- `tests/fixtures/spec17.slate` and every new snippet fixture (under the
+- `tests/fixtures/spec17.ono` and every new snippet fixture (under the
   inventory's fixture convention — declaration-shaped snippets verbatim at
   module level, bare-expression snippets embedded unchanged in a body
   wrapper) parse with zero diagnostics under `cargo test`.
 - The full test inventory above is implemented and green.
-- `slate check` exits 0/1/2 correctly on parseable/unparseable/missing
+- `ono check` exits 0/1/2 correctly on parseable/unparseable/missing
   input (extend the existing CLI tests to a parse-error file).
 - All R-M2-1 … R-M2-20 rulings (the inline R-M2-N labels above are the
   complete enumeration, per the section intro), plus the fixture convention,

@@ -1,4 +1,4 @@
-//! The `slate` CLI: `check` | `fmt` | `build`.
+//! The `ono` CLI: `check` | `fmt` | `build`.
 //!
 //! Exit-code contract (PLAN.md, M1): 0 = the command actually did its job;
 //! 1 = diagnostics; 2 = usage / IO / not-implemented. With multiple files,
@@ -11,10 +11,10 @@ use std::io::{self, Write};
 use crate::diag::{FileId, SourceFile};
 use crate::lexer;
 
-const USAGE: &str = "usage: slate <check|fmt|build> <file.slate>...";
+const USAGE: &str = "usage: ono <check|fmt|build> <file.ono>...";
 
 /// Per-file cap on RENDERED diagnostics (spec-silent CLI decision,
-/// DECISIONS.md): a pathological input (a minified .js pasted as .slate) can
+/// DECISIONS.md): a pathological input (a minified .js pasted as .ono) can
 /// carry thousands of errors on one line, and rendering them all makes
 /// `check` appear to hang. The true total always appears in the
 /// `{path}: N error(s)` line and drives the exit code.
@@ -22,7 +22,7 @@ const MAX_RENDERED_DIAGNOSTICS: usize = 20;
 
 /// Run the CLI. Testable directly (unit + integration tests drive this);
 /// `main` is a thin wrapper. Writer-failure policy: a broken pipe is
-/// tolerated silently (`slate check … | head` must not panic or fail), but
+/// tolerated silently (`ono check … | head` must not panic or fail), but
 /// any OTHER write failure to stdout or stderr is reported best-effort and
 /// turns into exit 2 — a failed stdout write exiting 0 with no output would
 /// be a fake success (law 4). The `CheckedWriter` wrapper records the first
@@ -84,11 +84,11 @@ fn dispatch(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> 
         }
         Some("check") => check(&args[1..], stdout, stderr),
         Some("fmt") => {
-            let _ = writeln!(stderr, "error: `slate fmt` is not implemented until M3");
+            let _ = writeln!(stderr, "error: `ono fmt` is not implemented until M3");
             2
         }
         Some("build") => {
-            let _ = writeln!(stderr, "error: `slate build` is not implemented until M6");
+            let _ = writeln!(stderr, "error: `ono build` is not implemented until M6");
             2
         }
         Some(other) => {
@@ -104,7 +104,7 @@ fn check(files: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i3
         // fake-success path that justifies fmt/build exiting 2 (law 4).
         let _ = writeln!(
             stderr,
-            "error: `slate check` needs at least one input file\n{USAGE}"
+            "error: `ono check` needs at least one input file\n{USAGE}"
         );
         return 2;
     }
@@ -154,7 +154,7 @@ fn check(files: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i3
     // Honest reporting of the verification that exists (law 4).
     let _ = writeln!(
         stderr,
-        "note: `slate check` currently lexes only; parse/typecheck not yet implemented"
+        "note: `ono check` currently lexes only; parse/typecheck not yet implemented"
     );
     exit
 }
@@ -200,7 +200,7 @@ mod tests {
         // A clean file whose `ok` line cannot be written must NOT exit 0
         // having emitted nothing (law 4) — e.g. stdout redirected to a full
         // disk.
-        let f = ok_fixture("slate_cli_failed_stdout.slate");
+        let f = ok_fixture("ono_cli_failed_stdout.ono");
         let mut stdout = FailingWriter(io::ErrorKind::StorageFull);
         let mut stderr = Vec::new();
         let code = run(&["check".into(), f], &mut stdout, &mut stderr);
@@ -211,8 +211,8 @@ mod tests {
 
     #[test]
     fn broken_pipe_stays_tolerated() {
-        // `slate check … | head` must neither panic nor fail the run.
-        let f = ok_fixture("slate_cli_broken_pipe.slate");
+        // `ono check … | head` must neither panic nor fail the run.
+        let f = ok_fixture("ono_cli_broken_pipe.ono");
         let mut stdout = FailingWriter(io::ErrorKind::BrokenPipe);
         let mut stderr = Vec::new();
         let code = run(&["check".into(), f], &mut stdout, &mut stderr);

@@ -1,4 +1,4 @@
-//! The Slate lexer (spec §2).
+//! The Ono lexer (spec §2).
 //!
 //! Emits spanned tokens, a trivia side-table (comments and blank-line runs,
 //! for the M3 formatter), and diagnostics. Newline tokens are significant
@@ -302,7 +302,7 @@ impl<'a> Lexer<'a> {
             self.bump();
             self.bump();
             // Recovery (DECISIONS.md, beside the single-quote rule): the user
-            // meant the body as a comment, so it must never lex as live Slate
+            // meant the body as a comment, so it must never lex as live Ono
             // code — `/* see §4 */` is ONE pointed error, not E0008 plus a
             // bogus unknown-character cascade. If the nearest `*/` exists
             // (even on a later line), the whole comment is consumed and
@@ -320,7 +320,7 @@ impl<'a> Lexer<'a> {
                 start,
                 self.pos,
                 "block comments are not supported",
-                Some("Slate has no block comments; use `//` line comments (§2.1)".into()),
+                Some("Ono has no block comments; use `//` line comments (§2.1)".into()),
             );
         } else {
             self.single(TokenKind::Slash);
@@ -480,7 +480,7 @@ impl<'a> Lexer<'a> {
         }
         // A leading integer digit run of two or more digits starting with `0`
         // (`0755`) is rejected — JS/TS reject it in strict mode because users
-        // mean octal, and Slate has no octal literals (DECISIONS.md). `0`,
+        // mean octal, and Ono has no octal literals (DECISIONS.md). `0`,
         // `0.5`, `0e3`, and exponent digits like `1e05` stay legal.
         let int_run = &self.text[start..int_run_end];
         if int_run.starts_with('0') && int_run.chars().filter(char::is_ascii_digit).count() >= 2 {
@@ -493,7 +493,7 @@ impl<'a> Lexer<'a> {
                     "leading zeros are not allowed in numeric literals: `{}`",
                     truncate_lexeme(&text)
                 ),
-                Some("Slate has no octal literals; use decimal or hex (§2.3)".into()),
+                Some("Ono has no octal literals; use decimal or hex (§2.3)".into()),
             );
             return;
         }
@@ -575,7 +575,7 @@ impl<'a> Lexer<'a> {
         let lit = self.text[start..run_start].to_string();
         let run = self.text[run_start..self.pos].to_string();
         let hint = (lit == "0" && matches!(run.chars().next(), Some('b' | 'B' | 'o' | 'O')))
-            .then(|| "Slate has no binary or octal literals; use decimal or hex (§2.3)".into());
+            .then(|| "Ono has no binary or octal literals; use decimal or hex (§2.3)".into());
         self.error(
             Code::E0006,
             start,
@@ -1012,7 +1012,7 @@ impl<'a> Lexer<'a> {
                     start,
                     self.pos,
                     "unknown character `;`",
-                    Some("Slate has no semicolons; newlines terminate constructs (§2.4)".into()),
+                    Some("Ono has no semicolons; newlines terminate constructs (§2.4)".into()),
                 );
             }
             // The most common TypeScript string habit gets ONE pointed error,
@@ -1138,7 +1138,7 @@ fn camel_hint(text: &str, pascal: bool) -> Option<String> {
         return None;
     }
     let case = if pascal { "PascalCase" } else { "camelCase" };
-    Some(format!("Slate identifiers are {case}: `{out}`"))
+    Some(format!("Ono identifiers are {case}: `{out}`"))
 }
 
 #[cfg(test)]
@@ -1147,7 +1147,7 @@ mod tests {
     use crate::token::TokenKind as K;
 
     fn out(src: &str) -> LexOutput {
-        lex(&SourceFile::new(FileId(0), "test.slate".into(), src.into()))
+        lex(&SourceFile::new(FileId(0), "test.ono".into(), src.into()))
     }
 
     /// Token kinds, Eof dropped; asserts zero diagnostics.
@@ -1336,7 +1336,7 @@ mod tests {
 
     #[test]
     fn all_twenty_continuation_tokens_join() {
-        // Table-driven over the full §2.4 list (slate-spec.md:158-160) so a
+        // Table-driven over the full §2.4 list (ono-spec.md:158-160) so a
         // typo in the pass's token table cannot hide behind picked examples.
         let toks = [
             "|>", "|?>", ".", "?.", "??", "|", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">",
@@ -1391,7 +1391,7 @@ mod tests {
     fn trailing_continuation_token_does_not_join() {
         // The other direction of §2.4: the rule keys ONLY off the NEXT
         // line's first token ("A line whose first token is ... Nothing else
-        // does", slate-spec.md:158-162). A line that ENDS with a
+        // does", ono-spec.md:158-162). A line that ENDS with a
         // continuation token still terminates — the Newline must survive.
         // Table-driven over the full list, mirroring
         // all_twenty_continuation_tokens_join.
@@ -2090,7 +2090,7 @@ mod tests {
         let src = "`abc\ndef";
         let o = out(src);
         assert_eq!(o.diagnostics[0].code, Code::E0009);
-        let f = SourceFile::new(FileId(0), "t.slate".into(), src.into());
+        let f = SourceFile::new(FileId(0), "t.ono".into(), src.into());
         let rendered = f.render(&o.diagnostics[0]);
         assert!(rendered.contains("^^^^"), "{rendered}");
     }

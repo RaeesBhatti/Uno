@@ -1,4 +1,4 @@
-//! Token kinds for the Slate lexer (spec §2.2–§2.6).
+//! Token kinds for the Ono lexer (spec §2.2–§2.6).
 
 use crate::diag::Span;
 

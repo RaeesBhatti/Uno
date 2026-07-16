@@ -8,7 +8,7 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = slate::cli::run(&args, &mut out, &mut err);
+    let code = ono::cli::run(&args, &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -26,7 +26,7 @@ fn tmp(name: &str, bytes: &[u8]) -> String {
 
 #[test]
 fn lexable_file_exits_zero() {
-    let f = tmp("ok.slate", b"let x = 1\n");
+    let f = tmp("ok.ono", b"let x = 1\n");
     let (code, out, err) = run_cli(&["check", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("ok"));
@@ -36,7 +36,7 @@ fn lexable_file_exits_zero() {
 
 #[test]
 fn unlexable_file_exits_one_with_rendered_diagnostic() {
-    let f = tmp("bad.slate", b"let x = 1;\n");
+    let f = tmp("bad.ono", b"let x = 1;\n");
     let (code, _, err) = run_cli(&["check", &f]);
     assert_eq!(code, 1);
     assert!(err.contains("error[E0001]"), "{err}");
@@ -47,7 +47,7 @@ fn unlexable_file_exits_one_with_rendered_diagnostic() {
 fn diagnostics_over_the_render_cap_get_a_summary_with_the_true_count() {
     // 25 `;` on one line: over the 20-per-file render cap. The summary line
     // appears and the TRUE total is still reported (and exits 1).
-    let f = tmp("many.slate", ";".repeat(25).as_bytes());
+    let f = tmp("many.ono", ";".repeat(25).as_bytes());
     let (code, _, err) = run_cli(&["check", &f]);
     assert_eq!(code, 1);
     assert_eq!(err.matches("error[E0001]").count(), 20, "{err}");
@@ -57,7 +57,7 @@ fn diagnostics_over_the_render_cap_get_a_summary_with_the_true_count() {
 
 #[test]
 fn nonexistent_file_is_clean_exit_two() {
-    let (code, _, err) = run_cli(&["check", "/no/such/file.slate"]);
+    let (code, _, err) = run_cli(&["check", "/no/such/file.ono"]);
     assert_eq!(code, 2);
     assert!(err.contains("cannot read"), "{err}");
 }
@@ -72,7 +72,7 @@ fn directory_is_clean_exit_two() {
 
 #[test]
 fn non_utf8_file_is_clean_exit_two() {
-    let f = tmp("bin.slate", &[0xFF, 0xFE, 0x00, 0x41]);
+    let f = tmp("bin.ono", &[0xFF, 0xFE, 0x00, 0x41]);
     let (code, _, err) = run_cli(&["check", &f]);
     assert_eq!(code, 2);
     assert!(err.contains("cannot read"), "{err}");
@@ -80,8 +80,8 @@ fn non_utf8_file_is_clean_exit_two() {
 
 #[test]
 fn mixed_failure_classes_report_all_and_exit_max_severity() {
-    let bad = tmp("mixed-bad.slate", b"@\n");
-    let (code, _, err) = run_cli(&["check", "/no/such/file.slate", &bad]);
+    let bad = tmp("mixed-bad.ono", b"@\n");
+    let (code, _, err) = run_cli(&["check", "/no/such/file.ono", &bad]);
     assert_eq!(code, 2, "usage/IO (2) beats diagnostics (1)");
     // BOTH files were processed and reported.
     assert!(err.contains("cannot read"), "{err}");
@@ -97,7 +97,7 @@ fn zero_file_check_is_usage_error() {
 
 #[test]
 fn fmt_and_build_exit_two_until_implemented() {
-    let f = tmp("app.slate", b"let x = 1\n");
+    let f = tmp("app.ono", b"let x = 1\n");
     let (code, _, err) = run_cli(&["fmt", &f]);
     assert_eq!(code, 2);
     assert!(err.contains("not implemented until M3"), "{err}");
@@ -114,20 +114,20 @@ fn no_args_and_unknown_subcommand_are_usage_errors() {
 
 // ── the real binary ─────────────────────────────────────────────────────
 // The tests above call `cli::run` in-process; these spawn the compiled
-// `slate` binary to prove main.rs actually wires argv/stdout/stderr/exit
+// `ono` binary to prove main.rs actually wires argv/stdout/stderr/exit
 // code to it (law 10 — the deliverable is the binary, not the library).
 
 fn run_bin(args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_slate"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_ono"))
         .args(args)
         .output()
-        .expect("spawn the slate binary")
+        .expect("spawn the ono binary")
 }
 
 #[test]
 fn real_binary_honors_the_exit_code_contract() {
-    let ok = tmp("bin-ok.slate", b"let x = 1\n");
-    let bad = tmp("bin-bad.slate", b"let x = 1;\n");
+    let ok = tmp("bin-ok.ono", b"let x = 1\n");
+    let bad = tmp("bin-bad.ono", b"let x = 1;\n");
 
     let out = run_bin(&["check", &ok]);
     assert_eq!(out.status.code(), Some(0));
@@ -144,10 +144,10 @@ fn real_binary_honors_the_exit_code_contract() {
 
 #[test]
 fn spec_section_17_program_checks_clean_through_the_cli() {
-    // The M1 exit criterion verbatim: `slate check` on the spec's §17
+    // The M1 exit criterion verbatim: `ono check` on the spec's §17
     // complete program lexes with zero errors — through the subcommand,
     // not just the lexer API (tests/spec17.rs covers that level).
-    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.slate");
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.ono");
     let out = run_bin(&["check", fixture]);
     assert_eq!(
         out.status.code(),

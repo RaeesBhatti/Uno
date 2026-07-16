@@ -1,6 +1,6 @@
 # DECISIONS
 
-Where the spec (`/home/user/Scratchpad/slate-spec.md`, draft 0.8) is silent,
+Where the spec (`ono-spec.md`, draft 0.8) is silent,
 the simplest conforming interpretation is chosen and recorded here — never
 invented silently (ground rules; CLAUDE.md law 4). Entries are normative for
 this implementation; later milestones refine entries in place rather than
@@ -8,7 +8,7 @@ duplicating them (law 6).
 
 ## Scope cuts (iteration budget)
 
-- **No `slate test` runner, LSP, `slate doc`, package manager, source maps,
+- **No `ono test` runner, LSP, `ono doc`, package manager, source maps,
   `.d.ts` emission, `--check-externs`.** Spec §12.5/§14/§15 mention them; the
   deliverable definition is `check`/`fmt`/`build` — cut consciously, not
   silently.
@@ -43,12 +43,12 @@ duplicating them (law 6).
   parser's record-vs-block classification of `{` per §2.5 examines the first
   NON-Newline token after the `{` (equivalently, the parser's Newline-skip
   applies to the classification lookahead as well). Rationale: in the spec's
-  own §17 program (slate-spec.md:1433) `decode.shape(of: Row, fields: {` is
+  own §17 program (ono-spec.md:1433) `decode.shape(of: Row, fields: {` is
   followed by a Newline token before `name:`; `name` is not a §2.4
   continuation token, so the Newline survives the suppression pass, and a
   literal reading of §2.5 ("the first token inside is `identifier:` or
   `...`") would classify the `{` as a block and break the committed
-  spec17.slate fixture in M2. The hole rule is written down because a hole
+  spec17.ono fixture in M2. The hole rule is written down because a hole
   is an arbitrary expression, so spec-legal code can emit Newlines before
   TemplateMiddle/TemplateTail that survive the suppression pass
   (TemplateTail is not a continuation token) — without the rule, M2 would
@@ -59,7 +59,7 @@ duplicating them (law 6).
   `UpperIdent = [A-Z][A-Za-z0-9]*`. `_` is **not** an identifier character
   anywhere: it exists only as the standalone `Underscore` token and between
   digits of numeric literals. Rationale: §2.2 makes casing **syntax**
-  (slate-spec.md:104-110), and a habitual `[a-z][A-Za-z0-9_]*` scanner would
+  (ono-spec.md:104-110), and a habitual `[a-z][A-Za-z0-9_]*` scanner would
   silently accept `snake_case`, quietly falsifying the law; non-ASCII
   letters (uncased scripts, `é`, `Δ`) have no casing to classify and hit
   E0001 outside strings/comments/templates. Tested negatively (`foo_bar`
@@ -74,7 +74,7 @@ duplicating them (law 6).
 - **Raw newlines inside template literal parts are legal and kept verbatim**
   (spec is silent; simplest conforming choice — matches JS), except that
   CRLF is normalized per the CRLF ruling below. Tested in M1.
-- **Escapes inside template parts:** §2.3 (slate-spec.md:121) defines the
+- **Escapes inside template parts:** §2.3 (ono-spec.md:121) defines the
   escape set for String literals only. Ruling: template parts recognize the
   String escape set (`\n \t \\ \" \u{…}`) plus `` \` `` for a literal
   backtick and `\$` for a literal `${`; an unknown escape in a template part
@@ -159,7 +159,7 @@ duplicating them (law 6).
   spec assigns them.
 - **There is no `;` token** (no spec grammar or example uses one; newlines
   terminate constructs, §2.4): `;` falls to E0001 with the pointed hint
-  "Slate has no semicolons". Likewise `&` alone (only `&&` exists, §4.3) and
+  "Ono has no semicolons". Likewise `&` alone (only `&&` exists, §4.3) and
   the stray block-comment opener `/*` (§2.1: no block comments) get pointed
   hints. Single quotes — the most common TypeScript string habit — get the
   same treatment with a recovery rule: on `'`, if a closing `'` appears later
@@ -175,7 +175,7 @@ duplicating them (law 6).
   the file and later errors still surface.
 - **Renderer:** diagnostics render as the §15 block (error[CODE], source
   line, caret underline, help line) plus one `--> file:line:col` location
-  line — §15 shows single-file examples; `slate check a.slate b.slate`
+  line — §15 shows single-file examples; `ono check a.ono b.ono`
   needs the file named. Caret columns count characters (never bytes); tab
   prefixes are echoed as tabs; multi-line spans clamp to their start line.
   The echoed line is clamped to a 60-character window each side of the span
@@ -189,7 +189,7 @@ duplicating them (law 6).
   correct; a raw ESC cannot inject terminal escapes through the echo —
   diagnostic *messages* likewise name control/invisible characters as
   `U+XXXX` instead of embedding them).
-- **`slate check` renders at most 20 diagnostics per file** (spec-silent CLI
+- **`ono check` renders at most 20 diagnostics per file** (spec-silent CLI
   decision), then one `... and K more errors` summary line; the true total
   always appears in the `{path}: N error(s)` line and drives the exit code.
   Rationale: a minified one-line file can carry tens of thousands of errors,
@@ -246,7 +246,7 @@ duplicating them (law 6).
 - **Let-LHS irrefutability is a class-plus-check split.** `LetLhs` restricts
   the top-level pattern CLASS structurally (name, record pattern,
   constructor pattern — §4.5 admits the latter two "because they are
-  irrefutable", slate-spec.md:593-595), but record/ctor patterns carry
+  irrefutable", ono-spec.md:593-595), but record/ctor patterns carry
   arbitrary subpatterns, so refutable forms like `let { x: 42 } = p` and
   `let User(name: None) = u` are representable. Recursive irrefutability of
   subpatterns is a CHECK, not a shape, owned by **M4** alongside the
@@ -266,22 +266,22 @@ duplicating them (law 6).
   and `http.HttpError` are parse errors, not name-resolution errors. **M2
   owes the negative parse test** with a hint pointing at the
   `import { type T, Ctor } from "…"` form.
-- **Extern foreign names must be Slate-lexable camelCase identifiers**
+- **Extern foreign names must be Ono-lexable camelCase identifiers**
   (`ExternFn.foreign_name: LowerName`). The spec is silent on foreign-name
   casing, and real JS modules export PascalCase (`DateTime`) and snake_case
   (`parse_iso`) names. Ruling: oddly-named exports are bound through the
   same one-line JS re-export shim §12.2 itself prescribes for default
-  exports (slate-spec.md:1155-1159) — re-export the value under a camelCase
+  exports (ono-spec.md:1155-1159) — re-export the value under a camelCase
   name from the shim module the extern block names. The simplest
   interpretation consistent with the spec's stated mechanism; the schema is
   not widened.
 - **`test` is lexed as an unconditional keyword per §2.6**
-  (slate-spec.md:198-199), which makes a module bound as `test`
-  unaddressable: `import "std/test"` (slate-spec.md:1204, 1286) would bind
+  (ono-spec.md:198-199), which makes a module bound as `test`
+  unaddressable: `import "std/test"` (ono-spec.md:1204, 1286) would bind
   the module name `test`, and every qualified call `test.assertEq(...)`
   would begin with a keyword token. Dormant under the existing scope cut
   (std/test and the test runner are out of scope), but recorded so a later
-  milestone (M4 module binding, or a future `slate test`) does not
+  milestone (M4 module binding, or a future `ono test`) does not
   rediscover it the hard way. Resolution deferred to the spec.
 
 ## Dependencies

@@ -1,14 +1,14 @@
 //! The committed §17 fixture must lex with zero diagnostics under `cargo
 //! test`, not just via the manual CLI run (PLAN.md item 5; CLAUDE.md law 10).
 
-use slate::diag::{FileId, SourceFile};
-use slate::lexer;
-use slate::token::TokenKind;
+use ono::diag::{FileId, SourceFile};
+use ono::lexer;
+use ono::token::TokenKind;
 
 fn fixture() -> SourceFile {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.slate");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.ono");
     let text = std::fs::read_to_string(path).expect("committed fixture must exist");
-    SourceFile::new(FileId(0), "spec17.slate".into(), text)
+    SourceFile::new(FileId(0), "spec17.ono".into(), text)
 }
 
 #[test]
@@ -26,7 +26,7 @@ fn spec17_program_lexes_with_zero_diagnostics() {
 
 #[test]
 fn spec17_wrapped_pipeline_stages_joined() {
-    // slate-spec.md:1441-1444 — `let names = users` followed by three
+    // ono-spec.md:1441-1444 — `let names = users` followed by three
     // leading-|> stages: the suppression pass must have joined them (no
     // Newline token directly before any PipeGt).
     let out = lexer::lex(&fixture());
@@ -46,7 +46,7 @@ fn spec17_wrapped_pipeline_stages_joined() {
 
 #[test]
 fn spec17_newline_before_record_open_survives() {
-    // slate-spec.md:1433 — `decode.shape(of: Row, fields: {` ends a line;
+    // ono-spec.md:1433 — `decode.shape(of: Row, fields: {` ends a line;
     // `name` is not a continuation token, so the Newline after `{` must
     // SURVIVE the suppression pass (the parser skips it per the newline
     // contract in DECISIONS.md — but the lexer must not delete it).

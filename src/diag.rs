@@ -58,7 +58,7 @@ pub enum Code {
     /// Float literal that rounds to ±Infinity under f64 (§3.1: no Infinity
     /// literals).
     E0007,
-    /// Block comment `/*` — Slate has no block comments (§2.1).
+    /// Block comment `/*` — Ono has no block comments (§2.1).
     E0008,
     /// Unterminated template literal (text or hole reaching EOF).
     E0009,
@@ -328,7 +328,7 @@ mod tests {
     use super::*;
 
     fn file(text: &str) -> SourceFile {
-        SourceFile::new(FileId(0), "demo.slate".into(), text.into())
+        SourceFile::new(FileId(0), "demo.ono".into(), text.into())
     }
 
     fn diag(span: (u32, u32), msg: &str) -> Diagnostic {
@@ -352,7 +352,7 @@ mod tests {
         let r = f.render(&diag((5, 6), "unknown character `;`"));
         let caret_line = r.lines().nth(3).unwrap();
         assert_eq!(caret_line, "      ^"); // 3-space indent + 3 char pads + caret
-        assert!(r.contains("demo.slate:1:4"));
+        assert!(r.contains("demo.ono:1:4"));
     }
 
     #[test]

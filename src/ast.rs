@@ -1,4 +1,4 @@
-//! The Slate AST — one spanned schema shared by the parser (M2), formatter
+//! The Ono AST — one spanned schema shared by the parser (M2), formatter
 //! (M3), type checker (M4–M5), and codegen (M6). Frozen in M1 so later
 //! milestones have no schema churn; each node cites the spec section that
 //! defines its surface form. Where the spec is silent the shape follows a
@@ -213,11 +213,11 @@ pub struct ExternFn {
     pub span: Span,
     pub doc: Vec<DocLine>,
     /// The foreign module's export name. `LowerName` is a recorded ruling
-    /// (DECISIONS.md): foreign export names must be Slate-lexable camelCase;
+    /// (DECISIONS.md): foreign export names must be Ono-lexable camelCase;
     /// oddly-named exports (`DateTime`, `parse_iso`) are bound through the
     /// same one-line JS re-export shim §12.2 prescribes for default exports.
     pub foreign_name: LowerName,
-    /// `as` rename — the Slate-side binding (§12.2).
+    /// `as` rename — the Ono-side binding (§12.2).
     pub rename: Option<LowerName>,
     pub params: Vec<Param>,
     pub return_type: TypeExpr,
