@@ -288,3 +288,14 @@ duplicating them (law 6).
 
 - **Zero external crates** for the compiler core; hand-rolled CLI arg
   parsing. Any future crate must be justified here first.
+- **Dev-dependencies are exempt from the zero-crate ruling** (they never
+  ship in the `ono` binary and don't affect the core's build): `insta`
+  (snapshot testing — the corpus harness under `tests/corpus/` snapshots
+  rendered diagnostics; review with `cargo insta review`) and `proptest`
+  (property tests in `tests/props.rs` pin the lexer's never-panic /
+  span-boundary invariants and the renderer's O(window) + sanitization
+  guarantees). Adopted ahead of M2 so parser/checker/codegen milestones
+  add coverage by dropping files into the corpus rather than writing
+  bespoke assertions. Corpus convention: `tests/corpus/ok/*.ono` must
+  produce zero diagnostics; `tests/corpus/err/*.ono` must produce at
+  least one, with the rendered output snapshot-tested.

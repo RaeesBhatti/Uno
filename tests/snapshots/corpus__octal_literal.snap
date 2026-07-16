@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0006]: leading zeros are not allowed in numeric literals: `0755`
+  --> octal_literal.ono:1:12
+   let mode = 0755
+              ^^^^
+   help: Ono has no octal literals; use decimal or hex (§2.3)

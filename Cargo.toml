@@ -4,3 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+
+# Test-only; the compiler core stays zero-dependency (DECISIONS.md).
+[dev-dependencies]
+insta = "1"
+proptest = "1"

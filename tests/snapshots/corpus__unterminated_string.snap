@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0002]: unterminated string literal
+  --> unterminated_string.ono:1:9
+   let s = "abc
+           ^^^^
+   help: strings cannot contain raw newlines; use a template `…` for multi-line text

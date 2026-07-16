@@ -1,0 +1,12 @@
+// Every literal form of §2.3 in one file.
+let answer = 42
+let big = 1_000_000
+let hexMask = 0xFF_EC
+let pi = 3.14159
+let avogadro = 6.022e23
+let tiny = 1.5e-8
+let greeting = "hello\n\t\"world\" \\ \u{1F600}"
+let empty = ""
+let yes = true
+let no = false
+let nothing = Nil
