@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0020]: malformed lambda
+  --> question_then_fat_arrow.ono:1:12
+   let f = x? => 1
+              ^^
+   help: lambda parameters need parentheses: `(x) => ...`

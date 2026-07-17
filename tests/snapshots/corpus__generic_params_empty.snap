@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: generic parameter lists cannot be empty
+  --> generic_params_empty.ono:1:9
+   type Box<> = Int
+           ^^

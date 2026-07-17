@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0017]: this brace opens a record literal, but a body must be a block
+  --> fn_body_record.ono:1:19
+   function f(): Nil {}
+                     ^

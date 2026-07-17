@@ -1091,7 +1091,7 @@ fn suppress_newline_runs(tokens: Vec<Token>) -> Vec<Token> {
 /// lone-CR error at `lone_cr_error` set the U+XXXX precedent). Graphic ASCII
 /// stays bare and readable; other graphic characters (`é`, `Δ`) keep their
 /// glyph with the codepoint appended.
-fn char_display(c: char) -> String {
+pub(crate) fn char_display(c: char) -> String {
     if is_invisible(c) {
         format!("U+{:04X}", c as u32)
     } else if c.is_ascii() {
@@ -1108,7 +1108,7 @@ const LEXEME_DISPLAY_CHARS: usize = 40;
 /// diagnostic message: the span remains the authoritative pointer to the
 /// full text, so a multi-megabyte literal cannot make one message O(span)
 /// (the renderer guarantee, diag.rs module header / DECISIONS.md).
-fn truncate_lexeme(s: &str) -> String {
+pub(crate) fn truncate_lexeme(s: &str) -> String {
     match s.char_indices().nth(LEXEME_DISPLAY_CHARS) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_string(),

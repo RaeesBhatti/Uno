@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0026]: module-qualified constructor `Circle` is not allowed
+  --> qualified_upper.ono:1:9
+   let v = shapes.Circle(x: 1)
+           ^^^^^^^^^^^^^
+   help: import { type T, Circle } from "…"

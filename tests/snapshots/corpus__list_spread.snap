@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0027]: list literals have no spread form
+  --> list_spread.ono:1:10
+   let v = [...xs]
+            ^^^

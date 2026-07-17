@@ -1,0 +1,14 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0025]: return requires an operand
+  --> bare_return_guard.ono:3:10
+       y if return => 1,
+            ^^^^^^
+   help: `return Nil` is the explicit spelling
+error[E0018]: a block must end with an expression
+  --> bare_return_guard.ono:1:25
+   function f(x: Int): Int {
+                           ^
+   help: end with a value; `Nil` if none

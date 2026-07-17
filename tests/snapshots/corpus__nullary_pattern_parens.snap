@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0019]: nullary constructor patterns are bare: write `Free`, not `Free()`
+  --> nullary_pattern_parens.ono:2:3
+     Free() => 0,
+     ^^^^^^

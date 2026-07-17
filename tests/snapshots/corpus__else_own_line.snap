@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: expected an expression, found `else`
+  --> else_own_line.ono:5:3
+     else {
+     ^^^^

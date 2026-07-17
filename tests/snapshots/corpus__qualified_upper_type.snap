@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0026]: module-qualified type `http.HttpError` is not allowed
+  --> qualified_upper_type.ono:1:8
+   let v: http.HttpError = e
+          ^^^^^^^^^^^^^^
+   help: import { type HttpError } from "…"

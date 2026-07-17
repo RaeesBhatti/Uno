@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0014]: no parenthesized type form exists (found newline after `)`; expected `=>`)
+  --> paren_type.ono:1:15
+   type X = (Int)
+                 ^

@@ -6,10 +6,16 @@
 //!
 //! Name encoding convention: three leaf nodes — [`ExprKind::Var`],
 //! [`ExprKind::CtorName`], [`PatternKind::Binding`] — carry a bare `String`
-//! rather than a [`LowerName`]/[`UpperName`]. A bare `String` is used exactly
-//! where the enclosing node's span IS the name's span, so no second inner
-//! span exists to disagree with it; the M2 parser enforces the §2.2 casing at
-//! these construction sites just as it does for `LowerName`/`UpperName`.
+//! rather than a [`LowerName`]/[`UpperName`]. A bare `String` is used where
+//! the enclosing node's span IS the name's span, so no second inner span
+//! exists to disagree with it — with one exception from paren-group erasure
+//! (R-M2-38): a parenthesized name such as `(name)` keeps the inner
+//! `ExprKind` (e.g. `Var`) but the node's span covers the parentheses; the
+//! group span is also recorded in the parser's `paren_group_spans` set.
+//! Consumers that need the bare name's precise span (M4 name diagnostics)
+//! must derive it (the identifier is unambiguous within the group: trim to
+//! the name). The M2 parser enforces the §2.2 casing at these construction
+//! sites just as it does for `LowerName`/`UpperName`.
 
 use crate::diag::Span;
 

@@ -65,6 +65,43 @@ pub enum Code {
     /// Invalid identifier — `_` misuse (§2.2: casing is syntax; `_` is only
     /// the standalone wildcard and a digit separator).
     E0010,
+    /// Unexpected token (generic expected/found; covers `else 5`, `()` bare,
+    /// `_` in expression, keyword as binder, `match x { }` zero arms, missing
+    /// extern return type, and "not yet implemented" stubs).
+    E0011,
+    /// Import after the first declaration (R-M2-1).
+    E0012,
+    /// Bare expression at module level (R-M2-1).
+    E0013,
+    /// Malformed type declaration (`Name()`, mixed named/unnamed ctor params,
+    /// `|` after a non-reinterpretable RHS, `(Int)` with no `=>`).
+    E0014,
+    /// Invalid pipeline stage (§4.4; R-M2-6).
+    E0015,
+    /// `?` continued mid-expression without parens (R-M2-16).
+    E0016,
+    /// Record literal where a block is required (R-M2-9).
+    E0017,
+    /// Block must end with an expression (R-M2-10).
+    E0018,
+    /// Invalid pattern (Float literal, `-1`, `Ctor()`, rest not last).
+    E0019,
+    /// Malformed lambda (`x => …` needs parentheses; R-M2-8).
+    E0020,
+    /// Template tag error (non-adjacent or depth > 2; R-M2-12).
+    E0021,
+    /// `export` illegal on this declaration (extern/test; §11.1).
+    E0022,
+    /// Malformed import (named item must be Upper; alias must be lowercase).
+    E0023,
+    /// Nesting too deep (R-M2-18, limit 500).
+    E0024,
+    /// Keyword-form operand error (`panic`/`return`; R-M2-7/17).
+    E0025,
+    /// Module-qualified Upper reference `mod.Ctor` / `mod.Type`.
+    E0026,
+    /// Wrong spread form for context (`..` vs `...`).
+    E0027,
 }
 
 impl Code {
@@ -80,6 +117,23 @@ impl Code {
             Code::E0008 => "E0008",
             Code::E0009 => "E0009",
             Code::E0010 => "E0010",
+            Code::E0011 => "E0011",
+            Code::E0012 => "E0012",
+            Code::E0013 => "E0013",
+            Code::E0014 => "E0014",
+            Code::E0015 => "E0015",
+            Code::E0016 => "E0016",
+            Code::E0017 => "E0017",
+            Code::E0018 => "E0018",
+            Code::E0019 => "E0019",
+            Code::E0020 => "E0020",
+            Code::E0021 => "E0021",
+            Code::E0022 => "E0022",
+            Code::E0023 => "E0023",
+            Code::E0024 => "E0024",
+            Code::E0025 => "E0025",
+            Code::E0026 => "E0026",
+            Code::E0027 => "E0027",
         }
     }
 }
@@ -131,16 +185,24 @@ impl SourceFile {
         }
     }
 
-    /// 1-based (line, column); the column counts characters, not bytes.
-    pub fn line_col(&self, offset: u32) -> (u32, u32) {
-        let offset = (offset as usize).min(self.text.len());
-        let line0 = match self.line_starts.binary_search(&(offset as u32)) {
+    /// 1-based line number of a byte offset. Binary search only — no column
+    /// character count — so bulk line lookups stay O(log n) even on long lines.
+    pub fn line_of(&self, offset: u32) -> u32 {
+        let offset = (offset as usize).min(self.text.len()) as u32;
+        let line0 = match self.line_starts.binary_search(&offset) {
             Ok(i) => i,
             Err(i) => i - 1,
         };
-        let ls = self.line_starts[line0] as usize;
+        line0 as u32 + 1
+    }
+
+    /// 1-based (line, column); the column counts characters, not bytes.
+    pub fn line_col(&self, offset: u32) -> (u32, u32) {
+        let line = self.line_of(offset);
+        let offset = (offset as usize).min(self.text.len());
+        let ls = self.line_starts[(line - 1) as usize] as usize;
         let col = safe_slice(&self.text, ls, offset).chars().count() + 1;
-        (line0 as u32 + 1, col as u32)
+        (line, col as u32)
     }
 
     /// Byte bounds of a 0-based line, excluding its `\n`.

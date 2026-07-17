@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0025]: `panic` requires exactly one operand, found zero
+  --> panic_zero_args.ono:1:9
+   let v = panic()
+           ^^^^^^^

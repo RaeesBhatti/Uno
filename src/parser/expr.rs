@@ -1,0 +1,2841 @@
+//! Expression parsing (Pratt + primaries + blocks / if / match / templates).
+
+use super::{Abort, NewlineMode, PResult, Parser, describe_kind, span_join};
+use crate::ast::{
+    Arg, BinaryOp, Block, BlockItem, BlockLet, ElseBranch, Expr, ExprKind, IfExpr, LambdaParam,
+    LowerName, MatchArm, PipeOp, RecordItem, Template, TemplateTag, TemplateText, UnaryOp,
+};
+use crate::diag::{Code, Span};
+use crate::token::TokenKind;
+
+/// Selector for R-M2-9 wording in required-block positions.
+pub(super) enum BlockPos {
+    IfBranch,
+    /// Function/test bodies.
+    Body,
+}
+
+impl<'a> Parser<'a> {
+    // ─────────────────────────── expressions (T4) ───────────────────────────
+
+    /// Entry point for expression syntax. Equals `expr_bp(0)`.
+    pub(crate) fn expr(&mut self) -> PResult<Expr> {
+        self.expr_bp(0)
+    }
+
+    /// R-M2-18: count one iterative left-nesting link (postfix or infix)
+    /// against the shared depth limit without mutating `self.depth` (which
+    /// would corrupt siblings).
+    fn check_link_depth(&mut self, span: Span, links: &mut u32) -> PResult<()> {
+        *links += 1;
+        if self.depth + *links > super::MAX_NESTING_DEPTH {
+            return Err(self.error(
+                Code::E0024,
+                span,
+                "nesting too deep".into(),
+                Some(format!(
+                    "the parser limits nesting depth to {}",
+                    super::MAX_NESTING_DEPTH
+                )),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pratt loop over the §1.4 / §4.3 binding-power table. Wrapped in
+    /// `with_depth` — the ONE shared nesting counter (R-M2-18).
+    pub(crate) fn expr_bp(&mut self, min_bp: u8) -> PResult<Expr> {
+        let span = self.peek().span;
+        self.with_depth(span, |p| p.expr_bp_inner(min_bp))
+    }
+
+    fn expr_bp_inner(&mut self, min_bp: u8) -> PResult<Expr> {
+        // Prefix forms (level 2): operand parsed at rbp 19 so level-1 postfix
+        // binds inside (`!x.f` = `!(x.f)`) but level-11 `?` does not
+        // (`await t?` = `(await t)?`).
+        let mut lhs = match &self.peek().kind {
+            TokenKind::Bang => {
+                let start = self.bump().span;
+                let operand = self.expr_bp(19)?;
+                Expr {
+                    span: span_join(start, operand.span),
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: Box::new(operand),
+                    },
+                }
+            }
+            TokenKind::Minus => {
+                let start = self.bump().span;
+                let operand = self.expr_bp(19)?;
+                Expr {
+                    span: span_join(start, operand.span),
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        operand: Box::new(operand),
+                    },
+                }
+            }
+            TokenKind::Await => {
+                let start = self.bump().span;
+                let operand = self.expr_bp(19)?;
+                Expr {
+                    span: span_join(start, operand.span),
+                    kind: ExprKind::Await(Box::new(operand)),
+                }
+            }
+            _ => self.primary()?,
+        };
+
+        // R-M2-18: left-nesting chains (postfix Call / Field / OptField /
+        // Propagate and iterative Binary / Pipe) are built without a
+        // recursive frame per link, so `with_depth` only enters once for the
+        // outer expression. Count each lhs-extending link against the shared
+        // limit so pathological chains emit E0024 instead of overflowing on
+        // Drop. Template-tag folds recurse through `template` (already guarded).
+        let mut links: u32 = 0;
+
+        loop {
+            // Level-1 postfix (lbp 21): call / field / opt-field.
+            // Template-tag fold is T5 — adjacent template after an expr falls
+            // through and ends this loop.
+            if min_bp <= 21 {
+                match &self.peek().kind {
+                    TokenKind::LParen => {
+                        let link_span = self.peek().span;
+                        self.check_link_depth(link_span, &mut links)?;
+                        let (args, end) = self.call_args()?;
+                        lhs = Expr {
+                            span: Span {
+                                file: lhs.span.file,
+                                start: lhs.span.start,
+                                end,
+                            },
+                            kind: ExprKind::Call {
+                                callee: Box::new(lhs),
+                                args,
+                            },
+                        };
+                        continue;
+                    }
+                    TokenKind::Dot => {
+                        self.bump(); // `.`
+                        match &self.peek().kind {
+                            TokenKind::LowerIdent(_) => {
+                                let name = self.expect_lower("after `.` in a field access")?;
+                                self.check_link_depth(name.span, &mut links)?;
+                                lhs = Expr {
+                                    span: Span {
+                                        file: lhs.span.file,
+                                        start: lhs.span.start,
+                                        end: name.span.end,
+                                    },
+                                    kind: ExprKind::Field {
+                                        base: Box::new(lhs),
+                                        name,
+                                    },
+                                };
+                                continue;
+                            }
+                            TokenKind::UpperIdent(n) => {
+                                let ctor = n.clone();
+                                let end = self.peek().span.end;
+                                let span = Span {
+                                    file: lhs.span.file,
+                                    start: lhs.span.start,
+                                    end,
+                                };
+                                self.bump();
+                                return Err(self.error(
+                                    Code::E0026,
+                                    span,
+                                    format!("module-qualified constructor `{ctor}` is not allowed"),
+                                    Some(format!("import {{ type T, {ctor} }} from \"…\"")),
+                                ));
+                            }
+                            other => {
+                                let found = describe_kind(other);
+                                let span = self.peek().span;
+                                return Err(self.error(
+                                    Code::E0011,
+                                    span,
+                                    format!(
+                                        "expected a lowercase field name after `.`, found {found}"
+                                    ),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    TokenKind::QuestionDot => {
+                        self.bump(); // `?.`
+                        match &self.peek().kind {
+                            TokenKind::LowerIdent(_) => {
+                                let name = self.expect_lower("after `?.` in an optional field")?;
+                                self.check_link_depth(name.span, &mut links)?;
+                                lhs = Expr {
+                                    span: Span {
+                                        file: lhs.span.file,
+                                        start: lhs.span.start,
+                                        end: name.span.end,
+                                    },
+                                    kind: ExprKind::OptField {
+                                        base: Box::new(lhs),
+                                        name,
+                                    },
+                                };
+                                continue;
+                            }
+                            TokenKind::UpperIdent(n) => {
+                                let ctor = n.clone();
+                                let end = self.peek().span.end;
+                                let span = Span {
+                                    file: lhs.span.file,
+                                    start: lhs.span.start,
+                                    end,
+                                };
+                                self.bump();
+                                return Err(self.error(
+                                    Code::E0026,
+                                    span,
+                                    format!("module-qualified constructor `{ctor}` is not allowed"),
+                                    Some(format!("import {{ type T, {ctor} }} from \"…\"")),
+                                ));
+                            }
+                            other => {
+                                let found = describe_kind(other);
+                                let span = self.peek().span;
+                                return Err(self.error(
+                                    Code::E0011,
+                                    span,
+                                    format!(
+                                        "expected a lowercase field name after `?.`, found {found}"
+                                    ),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    TokenKind::TemplateHead(_) | TokenKind::TemplateComplete(_) => {
+                        // R-M2-12: template-tag fold on span-adjacent
+                        // Var / Field-of-Var; adjacency / depth errors.
+                        let adjacent = self.peek().span.start == lhs.span.end;
+                        if adjacent {
+                            enum TagFold {
+                                Bare(String, Span),
+                                Qualified {
+                                    module: String,
+                                    module_span: Span,
+                                    name: LowerName,
+                                },
+                                Deep,
+                                NotTag,
+                            }
+                            let fold = match &lhs.kind {
+                                ExprKind::Var(name) => TagFold::Bare(name.clone(), lhs.span),
+                                ExprKind::Field { base, name } => match &base.kind {
+                                    ExprKind::Var(m) => TagFold::Qualified {
+                                        module: m.clone(),
+                                        module_span: base.span,
+                                        name: name.clone(),
+                                    },
+                                    ExprKind::Field { .. } => TagFold::Deep,
+                                    _ => TagFold::NotTag,
+                                },
+                                _ => TagFold::NotTag,
+                            };
+                            match fold {
+                                TagFold::Bare(name, span) => {
+                                    // R-M2-12: parenthesized `(sql)` is not a tag
+                                    // (would falsify LowerName span = name span).
+                                    if self.is_parenthesized(span) {
+                                        let tspan = self.peek().span;
+                                        return Err(self.error(
+                                            Code::E0021,
+                                            tspan,
+                                            "a parenthesized expression cannot be a template tag"
+                                                .into(),
+                                            None,
+                                        ));
+                                    }
+                                    let tag = TemplateTag::Bare(LowerName { name, span });
+                                    lhs = self.template(Some(tag))?;
+                                    continue;
+                                }
+                                TagFold::Qualified {
+                                    module,
+                                    module_span,
+                                    name,
+                                } => {
+                                    // Reject `(m.f)`…` and `(m).f`…` the same way.
+                                    if self.is_parenthesized(lhs.span)
+                                        || self.is_parenthesized(module_span)
+                                    {
+                                        let tspan = self.peek().span;
+                                        return Err(self.error(
+                                            Code::E0021,
+                                            tspan,
+                                            "a parenthesized expression cannot be a template tag"
+                                                .into(),
+                                            None,
+                                        ));
+                                    }
+                                    let tag = TemplateTag::Qualified {
+                                        module: LowerName {
+                                            name: module,
+                                            span: module_span,
+                                        },
+                                        name,
+                                    };
+                                    lhs = self.template(Some(tag))?;
+                                    continue;
+                                }
+                                TagFold::Deep => {
+                                    let span = self.peek().span;
+                                    return Err(self.error(
+                                        Code::E0021,
+                                        span,
+                                        "template tags are at most `module.function`".into(),
+                                        None,
+                                    ));
+                                }
+                                TagFold::NotTag => break,
+                            }
+                        } else {
+                            // Non-adjacent: identifier/tag-shape before a
+                            // template on the same line → E0021 adjacency.
+                            let is_tag_shape = match &lhs.kind {
+                                ExprKind::Var(_) => true,
+                                ExprKind::Field { base, .. }
+                                    if matches!(base.kind, ExprKind::Var(_)) =>
+                                {
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if is_tag_shape {
+                                let span = self.peek().span;
+                                return Err(self.error(
+                                    Code::E0021,
+                                    span,
+                                    "template tag must be adjacent to the template".into(),
+                                    Some("a template tag must touch the backtick: `sql`…``".into()),
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Level-11 postfix `?` (lbp 2) with R-M2-16 total classification.
+            if min_bp <= 2 && matches!(self.peek().kind, TokenKind::Question) {
+                let q = self.bump();
+                self.check_link_depth(q.span, &mut links)?;
+                lhs = Expr {
+                    span: Span {
+                        file: lhs.span.file,
+                        start: lhs.span.start,
+                        end: q.span.end,
+                    },
+                    kind: ExprKind::Propagate(Box::new(lhs)),
+                };
+
+                // TOTAL classification of the token after postfix `?`:
+                // (extend) another `?` → continue the loop
+                // (E0016)  any binary/pipe / level-1 postfix / adjacent template
+                // (end)    anything else
+                match &self.peek().kind {
+                    TokenKind::Question => {
+                        // extend — next iteration consumes it
+                        continue;
+                    }
+                    TokenKind::LParen => {
+                        let span = self.peek().span;
+                        return Err(self.error(
+                            Code::E0016,
+                            span,
+                            "mid-expression propagation needs parens".into(),
+                            Some("`(e?)(x)`".into()),
+                        ));
+                    }
+                    kind if is_e0016_after_question(kind) => {
+                        let span = self.peek().span;
+                        return Err(self.error(
+                            Code::E0016,
+                            span,
+                            "mid-expression propagation needs parens".into(),
+                            Some("`(e?) + 1`".into()),
+                        ));
+                    }
+                    TokenKind::TemplateHead(_) | TokenKind::TemplateComplete(_) => {
+                        // Only span-adjacent templates extend the expression
+                        // (tag fold) and therefore error under R-M2-16.
+                        if self.peek().span.start == lhs.span.end {
+                            let span = self.peek().span;
+                            return Err(self.error(
+                                Code::E0016,
+                                span,
+                                "mid-expression propagation needs parens".into(),
+                                Some("`(e?) + 1`".into()),
+                            ));
+                        }
+                        // non-adjacent → end normally
+                        break;
+                    }
+                    // R-M2-8 / R-M2-16: FatArrow after postfix `?` is E0020
+                    // (stray `=>`), same as the general check below — unless
+                    // `in_guard` (R-M2-29: guard top level ends the expr).
+                    TokenKind::FatArrow => {
+                        if self.in_guard {
+                            break;
+                        }
+                        let span = self.peek().span;
+                        return Err(self.error(
+                            Code::E0020,
+                            span,
+                            "malformed lambda".into(),
+                            Some("lambda parameters need parentheses: `(x) => ...`".into()),
+                        ));
+                    }
+                    _ => {
+                        // end normally: `)` `]` `}` `,` Newline Eof `{` …
+                        break;
+                    }
+                }
+            }
+
+            // Infix / pipe operators.
+            if let Some((lbp, rbp, op)) = infix_info(&self.peek().kind) {
+                if lbp < min_bp {
+                    break;
+                }
+                let op_tok = self.bump();
+                let rhs = self.expr_bp(rbp)?;
+                let span = span_join(lhs.span, rhs.span);
+                // Iterative lhs-nesting (Binary / Pipe) shares the R-M2-18
+                // link budget with postfix; RHS recursion is already guarded
+                // via with_depth in expr_bp.
+                self.check_link_depth(span, &mut links)?;
+                lhs = match op {
+                    InfixOp::Binary(bin) => Expr {
+                        span,
+                        kind: ExprKind::Binary {
+                            op: bin,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        },
+                    },
+                    InfixOp::Pipe(pipe) => {
+                        // R-M2-6: structural stage validation.
+                        if !self.is_valid_pipe_stage(&rhs) {
+                            return Err(self.error(
+                                Code::E0015,
+                                rhs.span,
+                                "invalid pipeline stage: the right side must be a call \
+                                 or a (possibly module-qualified) function name"
+                                    .into(),
+                                None,
+                            ));
+                        }
+                        let _ = op_tok; // span covered by join
+                        Expr {
+                            span,
+                            kind: ExprKind::Pipe {
+                                op: pipe,
+                                subject: Box::new(lhs),
+                                stage: Box::new(rhs),
+                            },
+                        }
+                    }
+                };
+                continue;
+            }
+
+            // GENERAL stray-`=>` check (R-M2-8 / R-M2-29): FatArrow has no
+            // lbp. When an expression just completed and `=>` follows, emit
+            // E0020 — unless `in_guard` (guard top level ends the expr).
+            if matches!(self.peek().kind, TokenKind::FatArrow) {
+                if self.in_guard {
+                    break;
+                }
+                let span = self.peek().span;
+                return Err(self.error(
+                    Code::E0020,
+                    span,
+                    "malformed lambda".into(),
+                    Some("lambda parameters need parentheses: `(x) => ...`".into()),
+                ));
+            }
+
+            break;
+        }
+
+        Ok(lhs)
+    }
+
+    fn primary(&mut self) -> PResult<Expr> {
+        match &self.peek().kind {
+            TokenKind::Int(n) => {
+                let n = *n;
+                let span = self.peek().span;
+                self.bump();
+                Ok(Expr {
+                    span,
+                    kind: ExprKind::Int(n),
+                })
+            }
+            TokenKind::Float(n) => {
+                let n = *n;
+                let span = self.peek().span;
+                self.bump();
+                Ok(Expr {
+                    span,
+                    kind: ExprKind::Float(n),
+                })
+            }
+            TokenKind::Str(s) => {
+                let s = s.clone();
+                let span = self.peek().span;
+                self.bump();
+                Ok(Expr {
+                    span,
+                    kind: ExprKind::Str(s),
+                })
+            }
+            TokenKind::True => {
+                let tok = self.bump();
+                Ok(Expr {
+                    span: tok.span,
+                    kind: ExprKind::Bool(true),
+                })
+            }
+            TokenKind::False => {
+                let tok = self.bump();
+                Ok(Expr {
+                    span: tok.span,
+                    kind: ExprKind::Bool(false),
+                })
+            }
+            TokenKind::Nil => {
+                let tok = self.bump();
+                Ok(Expr {
+                    span: tok.span,
+                    kind: ExprKind::Nil,
+                })
+            }
+            TokenKind::LowerIdent(name) => {
+                // Always Var — unparenthesized lambda params are illegal
+                // (stray `=>` → E0020).
+                let name = name.clone();
+                let span = self.peek().span;
+                self.bump();
+                Ok(Expr {
+                    span,
+                    kind: ExprKind::Var(name),
+                })
+            }
+            TokenKind::UpperIdent(name) => {
+                let name = name.clone();
+                let span = self.peek().span;
+                self.bump();
+                Ok(Expr {
+                    span,
+                    kind: ExprKind::CtorName(name),
+                })
+            }
+            TokenKind::LParen => self.paren_group_or_lambda(),
+            TokenKind::LBracket => self.list_literal(),
+            TokenKind::LBrace => self.record_or_block(),
+            TokenKind::Return => self.return_expr(),
+            TokenKind::Assert => self.assert_expr(),
+            TokenKind::Panic => self.panic_or_inspect_expr(true),
+            TokenKind::Inspect => self.panic_or_inspect_expr(false),
+            TokenKind::If => self.if_expr(),
+            TokenKind::Match => self.match_expr(),
+            TokenKind::TemplateHead(_) | TokenKind::TemplateComplete(_) => self.template(None),
+            TokenKind::Async => {
+                // R-M2-28: no async lambdas; `async` only marks function/test.
+                let span = self.peek().span;
+                Err(self.error(
+                    Code::E0011,
+                    span,
+                    "`async` is not valid in expression position \
+                     (no async lambdas; mark `function` or `test` instead)"
+                        .into(),
+                    None,
+                ))
+            }
+            TokenKind::Underscore => {
+                let span = self.peek().span;
+                Err(self.error(
+                    Code::E0011,
+                    span,
+                    "`_` is a pattern, not an expression".into(),
+                    None,
+                ))
+            }
+            other => {
+                let found = describe_kind(other);
+                let span = self.peek().span;
+                Err(self.error(
+                    Code::E0011,
+                    span,
+                    format!("expected an expression, found {found}"),
+                    None,
+                ))
+            }
+        }
+    }
+
+    /// `return e` — full `expr_bp(0)` operand (R-M2-25). Bare `return` → E0025
+    /// (R-M2-7).
+    fn return_expr(&mut self) -> PResult<Expr> {
+        let start = self.bump().span; // `return`
+        if is_bare_return_follower(&self.peek().kind) {
+            return Err(self.error(
+                Code::E0025,
+                start,
+                "return requires an operand".into(),
+                Some("`return Nil` is the explicit spelling".into()),
+            ));
+        }
+        let operand = self.expr_bp(0)?;
+        Ok(Expr {
+            span: span_join(start, operand.span),
+            kind: ExprKind::Return(Box::new(operand)),
+        })
+    }
+
+    /// `assert e` — full `expr_bp(0)` operand (R-M2-25).
+    fn assert_expr(&mut self) -> PResult<Expr> {
+        let start = self.bump().span; // `assert`
+        let operand = self.expr_bp(0)?;
+        Ok(Expr {
+            span: span_join(start, operand.span),
+            kind: ExprKind::Assert(Box::new(operand)),
+        })
+    }
+
+    /// `panic(e)` / `inspect(e)` — exactly one parenthesized operand (R-M2-17).
+    fn panic_or_inspect_expr(&mut self, is_panic: bool) -> PResult<Expr> {
+        let kw = self.bump();
+        let form = if is_panic { "panic" } else { "inspect" };
+        if !matches!(self.peek().kind, TokenKind::LParen) {
+            let span = self.peek().span;
+            return Err(self.error(
+                Code::E0025,
+                span,
+                format!("`{form}` requires exactly one parenthesized operand"),
+                Some(format!("write `{form}(…)`")),
+            ));
+        }
+        self.with_mode(NewlineMode::Skip, |p| {
+            p.expect(&TokenKind::LParen, &format!("after `{form}`"))?;
+            if matches!(p.peek().kind, TokenKind::RParen) {
+                let end = p.peek().span;
+                let span = Span {
+                    file: kw.span.file,
+                    start: kw.span.start,
+                    end: end.end,
+                };
+                return Err(p.error(
+                    Code::E0025,
+                    span,
+                    format!("`{form}` requires exactly one operand, found zero"),
+                    None,
+                ));
+            }
+            let operand = p.expr_bp(0)?;
+            if matches!(p.peek().kind, TokenKind::Comma) {
+                let span = p.peek().span;
+                return Err(p.error(
+                    Code::E0025,
+                    span,
+                    format!("`{form}` requires exactly one operand, found more"),
+                    None,
+                ));
+            }
+            let end_tok = p.expect(&TokenKind::RParen, &format!("to close `{form}(…)`"))?;
+            let span = Span {
+                file: kw.span.file,
+                start: kw.span.start,
+                end: end_tok.span.end,
+            };
+            Ok(Expr {
+                span,
+                kind: if is_panic {
+                    ExprKind::Panic(Box::new(operand))
+                } else {
+                    ExprKind::Inspect(Box::new(operand))
+                },
+            })
+        })
+    }
+
+    /// R-M2-8: at `(`, scan to matching `)`; if `=>` follows and not
+    /// `in_guard`, parse a lambda; else a parenthesized group.
+    fn paren_group_or_lambda(&mut self) -> PResult<Expr> {
+        if self.looks_like_lambda() {
+            return self.lambda_expr();
+        }
+        // Parenthesized group.
+        let start = self.peek().span;
+        self.with_mode(NewlineMode::Skip, |p| {
+            p.expect(&TokenKind::LParen, "to open a parenthesized expression")?;
+            if matches!(p.peek().kind, TokenKind::RParen) {
+                let end = p.peek().span;
+                let span = Span {
+                    file: start.file,
+                    start: start.start,
+                    end: end.end,
+                };
+                return Err(p.error(
+                    Code::E0011,
+                    span,
+                    "empty parentheses are not an expression".into(),
+                    Some("write `() => …` for a zero-parameter lambda".into()),
+                ));
+            }
+            let inner = p.expr_bp(0)?;
+            let end_tok = p.expect(&TokenKind::RParen, "to close a parenthesized expression")?;
+            // Span of the group includes the parens. Kind stays the inner
+            // expression (AST has no paren node); record the span so
+            // template-tag fold / pipe-stage checks can still see grouping.
+            let span = Span {
+                file: start.file,
+                start: start.start,
+                end: end_tok.span.end,
+            };
+            p.paren_group_spans.insert((span.start, span.end));
+            Ok(Expr {
+                span,
+                kind: inner.kind,
+            })
+        })
+    }
+
+    /// O(1) table lookup: current `(` → matching `)` (via precomputed
+    /// `delim_match`), then check for `=>`. Does NOT touch `delim_depth`.
+    /// Never classifies lambda when `in_guard` (R-M2-29). Unclosed `(`
+    /// yields `None` in the table → false (no end-of-stream scan).
+    fn looks_like_lambda(&self) -> bool {
+        if self.in_guard {
+            return false;
+        }
+        // self.pos is at `(` (mode-aware: Skip may have left Newlines behind
+        // us already via prior bumps). Lookup from the raw index of that LParen.
+        let start = self.raw_pos_of_peek();
+        if !matches!(
+            self.tokens.get(start).map(|t| &t.kind),
+            Some(TokenKind::LParen)
+        ) {
+            return false;
+        }
+        // Matching closer from the kind-agnostic depth table. None = unclosed.
+        let Some(j) = self.delim_match[start] else {
+            return false;
+        };
+        // Closer must be `)` (depth-0 pair with `]`, `}`, or TemplateTail → not lambda).
+        if !matches!(self.tokens[j].kind, TokenKind::RParen) {
+            return false;
+        }
+        matches!(
+            self.tokens.get(j + 1).map(|t| &t.kind),
+            Some(TokenKind::FatArrow)
+        )
+    }
+
+    /// Raw index of the token `peek()` would return (accounting for Skip-mode
+    /// Newlines). Used only by the R-M2-8 lambda scan.
+    fn raw_pos_of_peek(&self) -> usize {
+        if !self.skipping_newlines() {
+            return self.pos;
+        }
+        let mut i = self.pos;
+        while i < self.tokens.len() && matches!(self.tokens[i].kind, TokenKind::Newline) {
+            if i + 1 >= self.tokens.len() {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    /// `(params) => body` — body is `expr_bp(0)` so it extends to the
+    /// construct's end (Pipe groups inside the body).
+    fn lambda_expr(&mut self) -> PResult<Expr> {
+        let start = self.peek().span;
+        let params = self.with_mode(NewlineMode::Skip, |p| -> PResult<Vec<LambdaParam>> {
+            p.expect(&TokenKind::LParen, "to open a lambda parameter list")?;
+            let mut params = Vec::new();
+            if !matches!(p.peek().kind, TokenKind::RParen) {
+                loop {
+                    let name = p.expect_lower("as a lambda parameter")?;
+                    let annotation = if p.eat(&TokenKind::Colon) {
+                        Some(p.type_expr()?)
+                    } else {
+                        None
+                    };
+                    let end = annotation
+                        .as_ref()
+                        .map(|t| t.span.end)
+                        .unwrap_or(name.span.end);
+                    params.push(LambdaParam {
+                        span: Span {
+                            file: name.span.file,
+                            start: name.span.start,
+                            end,
+                        },
+                        name,
+                        annotation,
+                    });
+                    if p.eat(&TokenKind::Comma) {
+                        if matches!(p.peek().kind, TokenKind::RParen) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            p.expect(&TokenKind::RParen, "to close a lambda parameter list")?;
+            Ok(params)
+        })?;
+        self.expect(&TokenKind::FatArrow, "after lambda parameters")?;
+        // Body at bp 0: extends to the construct's end (§1.4).
+        let body = self.expr_bp(0)?;
+        Ok(Expr {
+            span: span_join(start, body.span),
+            kind: ExprKind::Lambda {
+                params,
+                body: Box::new(body),
+            },
+        })
+    }
+
+    /// `[e, …]` — Skip mode; trailing comma; `[...xs]` → E0027.
+    fn list_literal(&mut self) -> PResult<Expr> {
+        let start = self.peek().span;
+        self.with_mode(NewlineMode::Skip, |p| {
+            p.expect(&TokenKind::LBracket, "to open a list literal")?;
+            let mut elements = Vec::new();
+            if !matches!(p.peek().kind, TokenKind::RBracket) {
+                loop {
+                    if matches!(p.peek().kind, TokenKind::Ellipsis) {
+                        let span = p.peek().span;
+                        return Err(p.error(
+                            Code::E0027,
+                            span,
+                            "list literals have no spread form".into(),
+                            None,
+                        ));
+                    }
+                    // `..` is also wrong here (constructor-spread spelling).
+                    if matches!(p.peek().kind, TokenKind::DotDot) {
+                        let span = p.peek().span;
+                        return Err(p.error(
+                            Code::E0027,
+                            span,
+                            "list literals have no spread form".into(),
+                            None,
+                        ));
+                    }
+                    elements.push(p.expr_bp(0)?);
+                    if p.eat(&TokenKind::Comma) {
+                        if matches!(p.peek().kind, TokenKind::RBracket) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let end_tok = p.expect(&TokenKind::RBracket, "to close a list literal")?;
+            Ok(Expr {
+                span: Span {
+                    file: start.file,
+                    start: start.start,
+                    end: end_tok.span.end,
+                },
+                kind: ExprKind::List(elements),
+            })
+        })
+    }
+
+    /// `{` → record literal when `is_record_open`; else block (§2.5).
+    fn record_or_block(&mut self) -> PResult<Expr> {
+        if self.is_record_open() {
+            self.record_literal()
+        } else {
+            let block = self.block()?;
+            Ok(Expr {
+                span: block.span,
+                kind: ExprKind::Block(block),
+            })
+        }
+    }
+
+    /// §4.2 block: `{` consumed in ambient mode; body in Keep; items
+    /// newline-separated.
+    /// Last item must be an expression (R-M2-10 → E0018 report-and-continue).
+    /// Participates in R-M2-18 via `with_depth`. Item failures recover via
+    /// `sync_block_item` (R-M2-22 — drop the failed item, first error only).
+    ///
+    /// R-M2-37 / §1.5: `{` must be expected in the *ambient* newline mode.
+    /// Callers in Skip (call args, parens, match-arm bodies, template holes)
+    /// may peek `{` past a pending Newline; entering Keep before consuming
+    /// `{` would re-surface that Newline and reject legal code (E0011).
+    fn block(&mut self) -> PResult<Block> {
+        let lbrace = self.expect(&TokenKind::LBrace, "to open a block")?;
+        let start = lbrace.span;
+        self.with_depth(start, |p| {
+            p.with_mode(NewlineMode::Keep, |p| -> PResult<Block> {
+                let mut items = Vec::new();
+                while matches!(p.peek().kind, TokenKind::Newline) {
+                    p.bump();
+                }
+                while !matches!(p.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    let entry = p.delim_depth;
+                    let item_result = if matches!(p.peek().kind, TokenKind::Let) {
+                        p.block_let()
+                    } else {
+                        p.expr().map(BlockItem::Expr)
+                    };
+                    match item_result {
+                        Ok(item) => {
+                            // Keep the parsed item; the separator check only
+                            // aborts the next-item boundary (PLAN.md item 11).
+                            items.push(item);
+                            if !matches!(
+                                p.peek().kind,
+                                TokenKind::Newline | TokenKind::RBrace | TokenKind::Eof
+                            ) {
+                                let span = p.peek().span;
+                                let _ = p.error(
+                                    Code::E0011,
+                                    span,
+                                    "expected a newline between block items".into(),
+                                    None,
+                                );
+                                p.sync_block_item(entry);
+                            }
+                            while matches!(p.peek().kind, TokenKind::Newline) {
+                                p.bump();
+                            }
+                        }
+                        Err(Abort) => {
+                            p.sync_block_item(entry);
+                            while matches!(p.peek().kind, TokenKind::Newline) {
+                                p.bump();
+                            }
+                        }
+                    }
+                }
+                let end_tok = p.expect(&TokenKind::RBrace, "to close a block")?;
+                let span = Span {
+                    file: start.file,
+                    start: start.start,
+                    end: end_tok.span.end,
+                };
+                if items.is_empty() {
+                    p.report(
+                        Code::E0018,
+                        span,
+                        "a block must end with an expression".into(),
+                        Some("end with a value; `Nil` if none".into()),
+                    );
+                } else if let Some(BlockItem::Let(bl)) = items.last() {
+                    p.report(
+                        Code::E0018,
+                        bl.span,
+                        "a block must end with an expression".into(),
+                        Some("end with a value; `Nil` if none".into()),
+                    );
+                }
+                Ok(Block { span, items })
+            })
+        })
+    }
+
+    /// `let lhs [: Type] = value` inside a block. Span = let..value.
+    fn block_let(&mut self) -> PResult<BlockItem> {
+        let start = self.bump().span; // `let`
+        let lhs = self.let_lhs()?;
+        let annotation = if self.eat(&TokenKind::Colon) {
+            Some(self.type_expr()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Eq, "after a let binding")?;
+        let value = self.expr()?;
+        Ok(BlockItem::Let(BlockLet {
+            span: span_join(start, value.span),
+            lhs,
+            annotation,
+            value,
+        }))
+    }
+
+    /// Required-block position (if/else branch or function/test body).
+    /// Record-classified `{` → E0017 with per-position wording (R-M2-9).
+    pub(super) fn required_block(&mut self, pos: BlockPos) -> PResult<Block> {
+        if !matches!(self.peek().kind, TokenKind::LBrace) {
+            let found = describe_kind(&self.peek().kind);
+            let span = self.peek().span;
+            return Err(self.error(
+                Code::E0011,
+                span,
+                format!("expected a block, found {found}"),
+                None,
+            ));
+        }
+        if self.is_record_open() {
+            let span = self.peek().span;
+            match pos {
+                BlockPos::IfBranch => {
+                    return Err(self.error(
+                        Code::E0017,
+                        span,
+                        "this brace opens a record literal, but an `if`/`else` branch must be a block"
+                            .into(),
+                        Some("a Nil branch is spelled `{ Nil }`".into()),
+                    ));
+                }
+                BlockPos::Body => {
+                    return Err(self.error(
+                        Code::E0017,
+                        span,
+                        "this brace opens a record literal, but a body must be a block".into(),
+                        None,
+                    ));
+                }
+            }
+        }
+        self.block()
+    }
+
+    /// `if (cond) { … } else { … }` / `else if` (R-M2-11 parenthesized cond).
+    fn if_expr(&mut self) -> PResult<Expr> {
+        let start = self.bump().span; // `if`
+        if !matches!(self.peek().kind, TokenKind::LParen) {
+            let span = self.peek().span;
+            return Err(self.error(
+                Code::E0011,
+                span,
+                "if condition must be parenthesized".into(),
+                Some("if (cond) { … }".into()),
+            ));
+        }
+        let cond = self.with_mode(NewlineMode::Skip, |p| -> PResult<Expr> {
+            p.expect(&TokenKind::LParen, "to open an if condition")?;
+            let c = p.expr()?;
+            p.expect(&TokenKind::RParen, "to close an if condition")?;
+            Ok(c)
+        })?;
+        let then = self.required_block(BlockPos::IfBranch)?;
+        let mut end = then.span.end;
+        let else_ = if matches!(self.peek().kind, TokenKind::Else) {
+            self.bump(); // `else`
+            if matches!(self.peek().kind, TokenKind::LBrace) {
+                let b = self.required_block(BlockPos::IfBranch)?;
+                end = b.span.end;
+                Some(ElseBranch::Block(b))
+            } else if matches!(self.peek().kind, TokenKind::If) {
+                // R-M2-18: else-if recursion must share the nesting counter so
+                // long chains emit E0024 instead of overflowing the stack.
+                let if_span = self.peek().span;
+                let inner = self.with_depth(if_span, |p| p.if_expr())?;
+                end = inner.span.end;
+                match inner.kind {
+                    ExprKind::If(if_expr) => Some(ElseBranch::If(Box::new(if_expr))),
+                    _ => {
+                        // if_expr always builds ExprKind::If.
+                        return Err(self.error(
+                            Code::E0011,
+                            inner.span,
+                            "internal: else-if did not produce an if expression".into(),
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                let found = describe_kind(&self.peek().kind);
+                let span = self.peek().span;
+                return Err(self.error(
+                    Code::E0011,
+                    span,
+                    format!("expected a block or `if` after `else`, found {found}"),
+                    None,
+                ));
+            }
+        } else {
+            None
+        };
+        Ok(Expr {
+            span: Span {
+                file: start.file,
+                start: start.start,
+                end,
+            },
+            kind: ExprKind::If(IfExpr {
+                cond: Box::new(cond),
+                then,
+                else_,
+            }),
+        })
+    }
+
+    /// `match scrutinee { arm, … }` — Skip-mode body; ≥1 arm (R-M2-31).
+    /// Scrutinee `{` follows general §2.5 (R-M2-27). Guard sets `in_guard`
+    /// around the guard expression only (R-M2-29).
+    fn match_expr(&mut self) -> PResult<Expr> {
+        let start = self.bump().span; // `match`
+        let scrutinee = self.expr()?;
+        if !matches!(self.peek().kind, TokenKind::LBrace) {
+            let found = describe_kind(&self.peek().kind);
+            let span = self.peek().span;
+            return Err(self.error(
+                Code::E0011,
+                span,
+                format!("expected `{{` to open a match body, found {found}"),
+                None,
+            ));
+        }
+        let (arms, end_byte) =
+            self.with_mode(NewlineMode::Skip, |p| -> PResult<(Vec<MatchArm>, u32)> {
+                p.expect(&TokenKind::LBrace, "to open a match body")?;
+                let mut arms = Vec::new();
+                if matches!(p.peek().kind, TokenKind::RBrace) {
+                    let span = p.peek().span;
+                    return Err(p.error(
+                        Code::E0011,
+                        span,
+                        "match must have at least one arm".into(),
+                        None,
+                    ));
+                }
+                loop {
+                    let arm = p.match_arm()?;
+                    arms.push(arm);
+                    if p.eat(&TokenKind::Comma) {
+                        if matches!(p.peek().kind, TokenKind::RBrace) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                let end_tok = p.expect(&TokenKind::RBrace, "to close a match body")?;
+                Ok((arms, end_tok.span.end))
+            })?;
+        Ok(Expr {
+            span: Span {
+                file: start.file,
+                start: start.start,
+                end: end_byte,
+            },
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+            },
+        })
+    }
+
+    /// One match arm: `pattern (if guard)? => body`.
+    fn match_arm(&mut self) -> PResult<MatchArm> {
+        let pattern = self.pattern()?;
+        let guard = if matches!(self.peek().kind, TokenKind::If) {
+            self.bump(); // `if`
+            let saved = self.in_guard;
+            self.in_guard = true;
+            let result = self.expr();
+            self.in_guard = saved;
+            Some(result?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::FatArrow, "after a match pattern")?;
+        let body = self.expr()?;
+        Ok(MatchArm {
+            span: span_join(pattern.span, body.span),
+            pattern,
+            guard,
+            body,
+        })
+    }
+
+    /// Template primary / tagged fold result. Hole expressions push Skip
+    /// (§1.5); `bump` already counts TemplateHead/Tail depth (do not
+    /// double-count).
+    fn template(&mut self, tag: Option<TemplateTag>) -> PResult<Expr> {
+        match &self.peek().kind {
+            TokenKind::TemplateComplete(text) => {
+                let text = text.clone();
+                let tok = self.bump();
+                let head = TemplateText {
+                    value: text,
+                    span: tok.span,
+                };
+                let start = tag_start_span(&tag).unwrap_or(tok.span);
+                Ok(Expr {
+                    span: span_join(start, tok.span),
+                    kind: ExprKind::Template(Template {
+                        tag,
+                        head,
+                        rest: Vec::new(),
+                    }),
+                })
+            }
+            TokenKind::TemplateHead(text) => {
+                let text = text.clone();
+                let head_tok = self.bump(); // delim_depth +1 via bump
+                let head = TemplateText {
+                    value: text,
+                    span: head_tok.span,
+                };
+                let mut rest: Vec<(Expr, TemplateText)> = Vec::new();
+                loop {
+                    // Each hole is a Skip context (§1.5). Terminator match
+                    // stays inside Skip (R-M2-37): the hole expr's Pratt loop
+                    // may peek past a trailing Newline without consuming it;
+                    // ambient Keep would re-surface that Newline as E0011.
+                    let (hole, text, is_tail, end_span) =
+                        self.with_mode(NewlineMode::Skip, |p| -> PResult<_> {
+                            let hole = p.expr()?;
+                            match &p.peek().kind {
+                                TokenKind::TemplateMiddle(text) => {
+                                    let text = text.clone();
+                                    let mid = p.bump(); // net 0 depth
+                                    Ok((
+                                        hole,
+                                        TemplateText {
+                                            value: text,
+                                            span: mid.span,
+                                        },
+                                        false,
+                                        mid.span,
+                                    ))
+                                }
+                                TokenKind::TemplateTail(text) => {
+                                    let text = text.clone();
+                                    let tail = p.bump(); // delim_depth -1
+                                    Ok((
+                                        hole,
+                                        TemplateText {
+                                            value: text,
+                                            span: tail.span,
+                                        },
+                                        true,
+                                        tail.span,
+                                    ))
+                                }
+                                other => {
+                                    let found = describe_kind(other);
+                                    let span = p.peek().span;
+                                    Err(p.error(
+                                        Code::E0011,
+                                        span,
+                                        format!(
+                                            "expected template middle or tail after a hole, found {found}"
+                                        ),
+                                        None,
+                                    ))
+                                }
+                            }
+                        })?;
+                    rest.push((hole, text));
+                    if is_tail {
+                        let start = tag_start_span(&tag).unwrap_or(head_tok.span);
+                        return Ok(Expr {
+                            span: span_join(start, end_span),
+                            kind: ExprKind::Template(Template { tag, head, rest }),
+                        });
+                    }
+                }
+            }
+            other => {
+                let found = describe_kind(other);
+                let span = self.peek().span;
+                Err(self.error(
+                    Code::E0011,
+                    span,
+                    format!("expected a template literal, found {found}"),
+                    None,
+                ))
+            }
+        }
+    }
+
+    /// First non-Newline token inside `{` is: `ident :` | `...` | `..` | `}`
+    /// → record (R-M2-32 includes DotDot so `{ ..p }` takes the record path).
+    fn is_record_open(&self) -> bool {
+        // Current peek is `{`. Look past it, skipping Newlines.
+        let start = self.raw_pos_of_peek();
+        if !matches!(
+            self.tokens.get(start).map(|t| &t.kind),
+            Some(TokenKind::LBrace)
+        ) {
+            return false;
+        }
+        let mut i = start + 1;
+        while i < self.tokens.len() && matches!(self.tokens[i].kind, TokenKind::Newline) {
+            i += 1;
+        }
+        match self.tokens.get(i).map(|t| &t.kind) {
+            Some(TokenKind::Ellipsis) | Some(TokenKind::DotDot) | Some(TokenKind::RBrace) => true,
+            Some(TokenKind::LowerIdent(_)) => {
+                // `:` must be the next token; Newline after the ident is not a
+                // continuation (§2.4), so `{ x \n : 1 }` is a block, not a record.
+                matches!(
+                    self.tokens.get(i + 1).map(|t| &t.kind),
+                    Some(TokenKind::Colon)
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Record literal in Skip mode: `name: expr` or `...expr`; `..expr` → E0027.
+    /// No puns in record literals.
+    fn record_literal(&mut self) -> PResult<Expr> {
+        let start = self.peek().span;
+        self.with_mode(NewlineMode::Skip, |p| {
+            p.expect(&TokenKind::LBrace, "to open a record literal")?;
+            let mut items = Vec::new();
+            if !matches!(p.peek().kind, TokenKind::RBrace) {
+                loop {
+                    if matches!(p.peek().kind, TokenKind::Ellipsis) {
+                        p.bump(); // `...`
+                        let expr = p.expr_bp(0)?;
+                        items.push(RecordItem::Spread(expr));
+                    } else if matches!(p.peek().kind, TokenKind::DotDot) {
+                        let span = p.peek().span;
+                        return Err(p.error(
+                            Code::E0027,
+                            span,
+                            "record spread is `...p`".into(),
+                            Some("write `...p` (three dots), not `..p`".into()),
+                        ));
+                    } else if matches!(p.peek().kind, TokenKind::LowerIdent(_))
+                        && matches!(p.nth(1).kind, TokenKind::Colon)
+                    {
+                        let name = p.expect_lower("as a record field name")?;
+                        p.expect(&TokenKind::Colon, "after a record field name")?;
+                        let value = p.expr_bp(0)?;
+                        items.push(RecordItem::Field { name, value });
+                    } else {
+                        let found = describe_kind(&p.peek().kind);
+                        let span = p.peek().span;
+                        return Err(p.error(
+                            Code::E0011,
+                            span,
+                            format!(
+                                "expected a record field `name: expr` or `...expr`, found {found}"
+                            ),
+                            None,
+                        ));
+                    }
+                    if p.eat(&TokenKind::Comma) {
+                        if matches!(p.peek().kind, TokenKind::RBrace) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let end_tok = p.expect(&TokenKind::RBrace, "to close a record literal")?;
+            Ok(Expr {
+                span: Span {
+                    file: start.file,
+                    start: start.start,
+                    end: end_tok.span.end,
+                },
+                kind: ExprKind::Record(items),
+            })
+        })
+    }
+
+    /// Call argument list. `(` is the current peek; returns `(args, end_byte)`.
+    /// Labeled on LowerIdent+Colon; `..e` spread; `...e` → E0027; else Bare.
+    fn call_args(&mut self) -> PResult<(Vec<Arg>, u32)> {
+        self.with_mode(NewlineMode::Skip, |p| {
+            p.expect(&TokenKind::LParen, "to open a call argument list")?;
+            let mut args = Vec::new();
+            if !matches!(p.peek().kind, TokenKind::RParen) {
+                loop {
+                    if matches!(p.peek().kind, TokenKind::Ellipsis) {
+                        let span = p.peek().span;
+                        return Err(p.error(
+                            Code::E0027,
+                            span,
+                            "constructor spread in call args is `..u`".into(),
+                            Some("write `..u` (two dots), not `...u`".into()),
+                        ));
+                    }
+                    if matches!(p.peek().kind, TokenKind::DotDot) {
+                        p.bump(); // `..`
+                        let expr = p.expr_bp(0)?;
+                        args.push(Arg::Spread(expr));
+                    } else if matches!(p.peek().kind, TokenKind::LowerIdent(_))
+                        && matches!(p.nth(1).kind, TokenKind::Colon)
+                    {
+                        let label = p.expect_lower("as a labeled argument")?;
+                        p.expect(&TokenKind::Colon, "after an argument label")?;
+                        let value = p.expr_bp(0)?;
+                        args.push(Arg::Labeled { label, value });
+                    } else {
+                        let expr = p.expr_bp(0)?;
+                        args.push(Arg::Bare(expr));
+                    }
+                    if p.eat(&TokenKind::Comma) {
+                        if matches!(p.peek().kind, TokenKind::RParen) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let end_tok = p.expect(&TokenKind::RParen, "to close a call argument list")?;
+            Ok((args, end_tok.span.end))
+        })
+    }
+}
+
+// ─────────────────────────── helpers ───────────────────────────
+
+/// Infix classification for the Pratt loop.
+enum InfixOp {
+    Binary(BinaryOp),
+    Pipe(PipeOp),
+}
+
+/// Binding powers per §1.4 table. Returns `(lbp, rbp, op)`.
+fn infix_info(kind: &TokenKind) -> Option<(u8, u8, InfixOp)> {
+    Some(match kind {
+        TokenKind::Star => (17, 18, InfixOp::Binary(BinaryOp::Mul)),
+        TokenKind::Slash => (17, 18, InfixOp::Binary(BinaryOp::Div)),
+        TokenKind::Percent => (17, 18, InfixOp::Binary(BinaryOp::Rem)),
+        TokenKind::Plus => (15, 16, InfixOp::Binary(BinaryOp::Add)),
+        TokenKind::Minus => (15, 16, InfixOp::Binary(BinaryOp::Sub)),
+        TokenKind::Lt => (13, 14, InfixOp::Binary(BinaryOp::Lt)),
+        TokenKind::Le => (13, 14, InfixOp::Binary(BinaryOp::Le)),
+        TokenKind::Gt => (13, 14, InfixOp::Binary(BinaryOp::Gt)),
+        TokenKind::Ge => (13, 14, InfixOp::Binary(BinaryOp::Ge)),
+        TokenKind::EqEq => (11, 12, InfixOp::Binary(BinaryOp::Eq)),
+        TokenKind::NotEq => (11, 12, InfixOp::Binary(BinaryOp::Ne)),
+        TokenKind::AmpAmp => (9, 10, InfixOp::Binary(BinaryOp::And)),
+        TokenKind::PipePipe => (7, 8, InfixOp::Binary(BinaryOp::Or)),
+        // `??` RIGHT-assoc: lbp 6, rbp 5.
+        TokenKind::QuestionQuestion => (6, 5, InfixOp::Binary(BinaryOp::Coalesce)),
+        TokenKind::PipeGt => (3, 4, InfixOp::Pipe(PipeOp::Pipe)),
+        TokenKind::PipeQGt => (3, 4, InfixOp::Pipe(PipeOp::OptPipe)),
+        _ => return None,
+    })
+}
+
+/// Tokens that are E0016 after an unparenthesized postfix `?` (R-M2-16),
+/// excluding `(` (special hint) and templates (adjacency-gated). Derived
+/// from the Pratt infix table so a new operator cannot silently end the
+/// expression; plus level-1 postfix `.` / `?.`.
+fn is_e0016_after_question(kind: &TokenKind) -> bool {
+    infix_info(kind).is_some()
+        || matches!(kind, TokenKind::Dot | TokenKind::QuestionDot)
+}
+
+impl<'a> Parser<'a> {
+    /// R-M2-6: pipe stage shape is Var | Field-chain | CtorName | Call.
+    /// Parenthesized stages (`(f)`, `(f(x))`, `(m.f)`) are rejected even when
+    /// the erased kind would otherwise match — parens are recorded on the
+    /// parser, not in the AST.
+    fn is_valid_pipe_stage(&self, e: &Expr) -> bool {
+        if self.is_parenthesized(e.span) {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Var(_) | ExprKind::CtorName(_) | ExprKind::Call { .. } => true,
+            ExprKind::Field { base, .. } => self.is_field_chain_base(base),
+            _ => false,
+        }
+    }
+
+    fn is_field_chain_base(&self, e: &Expr) -> bool {
+        if self.is_parenthesized(e.span) {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Var(_) => true,
+            ExprKind::Field { base, .. } => self.is_field_chain_base(base),
+            _ => false,
+        }
+    }
+}
+
+/// Followers of bare `return` (R-M2-7) — no operand present.
+fn is_bare_return_follower(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Newline
+            | TokenKind::RBrace
+            | TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::Eof
+            | TokenKind::Comma
+            | TokenKind::FatArrow
+            | TokenKind::TemplateMiddle(_)
+            | TokenKind::TemplateTail(_)
+    )
+}
+
+/// Start span of a template tag, if any (for the overall template Expr span).
+fn tag_start_span(tag: &Option<TemplateTag>) -> Option<Span> {
+    match tag {
+        Some(TemplateTag::Bare(n)) => Some(n.span),
+        Some(TemplateTag::Qualified { module, .. }) => Some(module.span),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{
+        BinaryOp, BlockItem, ElseBranch, ExprKind, LetLhs, PatternKind, PipeOp, RecordItem,
+        TemplateTag, TypeExprKind, UnaryOp,
+    };
+    use crate::diag::{Code, FileId, SourceFile};
+    use crate::lexer::lex;
+    use crate::parser::test_util::*;
+    use crate::parser::Parser;
+
+    // ─────────────────────────── T4: expressions ───────────────────────────
+
+    #[test]
+    fn expr_coalesce_right_assoc() {
+        // `a ?? b ?? c` = Coalesce(a, Coalesce(b, c))
+        let e = expr_of("a ?? b ?? c");
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Coalesce,
+                lhs,
+                rhs,
+            } => {
+                assert_var(lhs, "a");
+                match &rhs.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::Coalesce,
+                        lhs: b,
+                        rhs: c,
+                    } => {
+                        assert_var(b, "b");
+                        assert_var(c, "c");
+                    }
+                    other => panic!("expected nested Coalesce, got {other:?}"),
+                }
+            }
+            other => panic!("expected Coalesce, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_mul_binds_tighter_than_add_and_not_field() {
+        // `a + b * c` = Add(a, Mul(b, c))
+        let e = expr_of("a + b * c");
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+            } => {
+                assert_var(lhs, "a");
+                match &rhs.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::Mul,
+                        lhs: b,
+                        rhs: c,
+                    } => {
+                        assert_var(b, "b");
+                        assert_var(c, "c");
+                    }
+                    other => panic!("expected Mul, got {other:?}"),
+                }
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+
+        // `!x.f` = Not(Field(x, f))
+        let e = expr_of("!x.f");
+        match &e.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => match &operand.kind {
+                ExprKind::Field { base, name } => {
+                    assert_var(base, "x");
+                    assert_eq!(name.name, "f");
+                }
+                other => panic!("expected Field, got {other:?}"),
+            },
+            other => panic!("expected Not, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_relative_ordering_eq_or_and_lt() {
+        // `a == b || c && d` = Or(Eq(a,b), And(c,d))
+        let e = expr_of("a == b || c && d");
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Or,
+                lhs,
+                rhs,
+            } => {
+                match &lhs.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: a,
+                        rhs: b,
+                    } => {
+                        assert_var(a, "a");
+                        assert_var(b, "b");
+                    }
+                    other => panic!("expected Eq, got {other:?}"),
+                }
+                match &rhs.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::And,
+                        lhs: c,
+                        rhs: d,
+                    } => {
+                        assert_var(c, "c");
+                        assert_var(d, "d");
+                    }
+                    other => panic!("expected And, got {other:?}"),
+                }
+            }
+            other => panic!("expected Or, got {other:?}"),
+        }
+
+        // `a < b == c` = Eq(Lt(a,b), c)
+        let e = expr_of("a < b == c");
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Eq,
+                lhs,
+                rhs,
+            } => {
+                match &lhs.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::Lt,
+                        lhs: a,
+                        rhs: b,
+                    } => {
+                        assert_var(a, "a");
+                        assert_var(b, "b");
+                    }
+                    other => panic!("expected Lt, got {other:?}"),
+                }
+                assert_var(rhs, "c");
+            }
+            other => panic!("expected Eq, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_keyword_forms_positives() {
+        // `return Err(e)` = Return(Call(CtorName Err, [Bare Var e]))
+        let e = expr_of("return Err(e)");
+        match &e.kind {
+            ExprKind::Return(inner) => match &inner.kind {
+                ExprKind::Call { callee, args } => {
+                    match &callee.kind {
+                        ExprKind::CtorName(n) => assert_eq!(n, "Err"),
+                        other => panic!("expected CtorName Err, got {other:?}"),
+                    }
+                    assert_eq!(args.len(), 1);
+                    match &args[0] {
+                        Arg::Bare(v) => assert_var(v, "e"),
+                        other => panic!("expected Bare, got {other:?}"),
+                    }
+                }
+                other => panic!("expected Call, got {other:?}"),
+            },
+            other => panic!("expected Return, got {other:?}"),
+        }
+
+        // `assert x == 1` = Assert(Eq(...))
+        let e = expr_of("assert x == 1");
+        match &e.kind {
+            ExprKind::Assert(inner) => match &inner.kind {
+                ExprKind::Binary {
+                    op: BinaryOp::Eq,
+                    lhs,
+                    rhs,
+                } => {
+                    assert_var(lhs, "x");
+                    assert_int(rhs, 1);
+                }
+                other => panic!("expected Eq, got {other:?}"),
+            },
+            other => panic!("expected Assert, got {other:?}"),
+        }
+
+        // `panic(msg)` / `inspect(user)`
+        let e = expr_of("panic(msg)");
+        match &e.kind {
+            ExprKind::Panic(inner) => assert_var(inner, "msg"),
+            other => panic!("expected Panic, got {other:?}"),
+        }
+        let e = expr_of("inspect(user)");
+        match &e.kind {
+            ExprKind::Inspect(inner) => assert_var(inner, "user"),
+            other => panic!("expected Inspect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_question_grouping() {
+        // `(e?) + 1` = Add(Propagate(e), 1)
+        let e = expr_of("(e?) + 1");
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+            } => {
+                match &lhs.kind {
+                    ExprKind::Propagate(inner) => assert_var(inner, "e"),
+                    other => panic!("expected Propagate, got {other:?}"),
+                }
+                assert_int(rhs, 1);
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+
+        // `a + b?` = Propagate(Add(a, b))
+        let e = expr_of("a + b?");
+        match &e.kind {
+            ExprKind::Propagate(inner) => match &inner.kind {
+                ExprKind::Binary {
+                    op: BinaryOp::Add,
+                    lhs,
+                    rhs,
+                } => {
+                    assert_var(lhs, "a");
+                    assert_var(rhs, "b");
+                }
+                other => panic!("expected Add, got {other:?}"),
+            },
+            other => panic!("expected Propagate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_question_e0016_negatives() {
+        let diags = expr_err("e? + 1");
+        assert!(
+            diags.iter().any(|d| d.code == Code::E0016),
+            "expected E0016 for e? + 1, got {diags:?}"
+        );
+
+        let diags = expr_err("e?(x)");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0016)
+            .expect("expected E0016 for e?(x)");
+        let hint = d.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("(e?)(x)"),
+            "hint should contain (e?)(x), got: {hint:?}"
+        );
+
+        let diags = expr_err("x |> f? |> g");
+        assert!(
+            diags.iter().any(|d| d.code == Code::E0016),
+            "expected E0016 for x |> f? |> g, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn expr_pipes() {
+        // `x |> f |?> g` mixed left-assoc:
+        // Pipe(OptPipe, Pipe(Pipe, x, f), g)
+        let e = expr_of("x |> f |?> g");
+        match &e.kind {
+            ExprKind::Pipe {
+                op: PipeOp::OptPipe,
+                subject,
+                stage: g,
+            } => {
+                assert_var(g, "g");
+                match &subject.kind {
+                    ExprKind::Pipe {
+                        op: PipeOp::Pipe,
+                        subject: x,
+                        stage: f,
+                    } => {
+                        assert_var(x, "x");
+                        assert_var(f, "f");
+                    }
+                    other => panic!("expected inner Pipe, got {other:?}"),
+                }
+            }
+            other => panic!("expected OptPipe, got {other:?}"),
+        }
+
+        // `x |> Some` passes (CtorName stage)
+        let e = expr_of("x |> Some");
+        match &e.kind {
+            ExprKind::Pipe {
+                op: PipeOp::Pipe,
+                stage,
+                ..
+            } => match &stage.kind {
+                ExprKind::CtorName(n) => assert_eq!(n, "Some"),
+                other => panic!("expected CtorName Some, got {other:?}"),
+            },
+            other => panic!("expected Pipe, got {other:?}"),
+        }
+
+        // `x |> a.b.c` passes (Field chain)
+        let e = expr_of("x |> a.b.c");
+        match &e.kind {
+            ExprKind::Pipe {
+                op: PipeOp::Pipe,
+                stage,
+                ..
+            } => match &stage.kind {
+                ExprKind::Field { base, name } => {
+                    assert_eq!(name.name, "c");
+                    match &base.kind {
+                        ExprKind::Field {
+                            base: a,
+                            name: b_name,
+                        } => {
+                            assert_eq!(b_name.name, "b");
+                            assert_var(a, "a");
+                        }
+                        other => panic!("expected Field(a.b), got {other:?}"),
+                    }
+                }
+                other => panic!("expected Field chain, got {other:?}"),
+            },
+            other => panic!("expected Pipe, got {other:?}"),
+        }
+
+        // `x |> 5` → E0015
+        let diags = expr_err("x |> 5");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0015)
+            .expect("expected E0015");
+        assert!(
+            d.message.contains("call")
+                || d.message.contains("function name")
+                || d.message.contains("pipeline"),
+            "E0015 should quote §4.4 stage sentence, got: {}",
+            d.message
+        );
+    }
+
+    #[test]
+    fn expr_lambda_body_extends_to_pipe() {
+        // `(x) => x + 1 |> f` — Pipe is INSIDE the lambda body.
+        let e = expr_of("(x) => x + 1 |> f");
+        match &e.kind {
+            ExprKind::Lambda { params, body } => {
+                assert_eq!(params.len(), 1);
+                assert_eq!(params[0].name.name, "x");
+                match &body.kind {
+                    ExprKind::Pipe {
+                        op: PipeOp::Pipe,
+                        subject,
+                        stage,
+                    } => {
+                        assert_var(stage, "f");
+                        match &subject.kind {
+                            ExprKind::Binary {
+                                op: BinaryOp::Add,
+                                lhs,
+                                rhs,
+                            } => {
+                                assert_var(lhs, "x");
+                                assert_int(rhs, 1);
+                            }
+                            other => panic!("expected Add in pipe subject, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected Pipe inside lambda body, got {other:?}"),
+                }
+            }
+            other => panic!("expected Lambda, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_opt_field_coalesce_section_6_3() {
+        // `emp?.manager?.name ?? "no manager"`
+        let e = expr_of(r#"emp?.manager?.name ?? "no manager""#);
+        match &e.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Coalesce,
+                lhs,
+                rhs,
+            } => {
+                match &rhs.kind {
+                    ExprKind::Str(s) => assert_eq!(s, "no manager"),
+                    other => panic!("expected Str, got {other:?}"),
+                }
+                match &lhs.kind {
+                    ExprKind::OptField { base, name } => {
+                        assert_eq!(name.name, "name");
+                        match &base.kind {
+                            ExprKind::OptField {
+                                base: emp,
+                                name: mgr,
+                            } => {
+                                assert_eq!(mgr.name, "manager");
+                                assert_var(emp, "emp");
+                            }
+                            other => panic!("expected OptField manager, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected OptField name, got {other:?}"),
+                }
+            }
+            other => panic!("expected Coalesce, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_await_call_propagate() {
+        // `await f(x: 1)?` = Propagate(Await(Call(f, [Labeled x: 1])))
+        let e = expr_of("await f(x: 1)?");
+        match &e.kind {
+            ExprKind::Propagate(inner) => match &inner.kind {
+                ExprKind::Await(call) => match &call.kind {
+                    ExprKind::Call { callee, args } => {
+                        assert_var(callee, "f");
+                        assert_eq!(args.len(), 1);
+                        match &args[0] {
+                            Arg::Labeled { label, value } => {
+                                assert_eq!(label.name, "x");
+                                assert_int(value, 1);
+                            }
+                            other => panic!("expected Labeled, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected Call, got {other:?}"),
+                },
+                other => panic!("expected Await, got {other:?}"),
+            },
+            other => panic!("expected Propagate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_call_arg_forms() {
+        // `f(x: 1, y, ..u)` → [Labeled, Bare, Spread]
+        let e = expr_of("f(x: 1, y, ..u)");
+        match &e.kind {
+            ExprKind::Call { callee, args } => {
+                assert_var(callee, "f");
+                assert_eq!(args.len(), 3);
+                match &args[0] {
+                    Arg::Labeled { label, value } => {
+                        assert_eq!(label.name, "x");
+                        assert_int(value, 1);
+                    }
+                    other => panic!("expected Labeled, got {other:?}"),
+                }
+                match &args[1] {
+                    Arg::Bare(v) => assert_var(v, "y"),
+                    other => panic!("expected Bare, got {other:?}"),
+                }
+                match &args[2] {
+                    Arg::Spread(v) => assert_var(v, "u"),
+                    other => panic!("expected Spread, got {other:?}"),
+                }
+            }
+            other => panic!("expected Call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_lambda_spellings() {
+        // `() => 1`
+        let e = expr_of("() => 1");
+        match &e.kind {
+            ExprKind::Lambda { params, body } => {
+                assert!(params.is_empty());
+                assert_int(body, 1);
+            }
+            other => panic!("expected Lambda, got {other:?}"),
+        }
+
+        // `(x) => x`
+        let e = expr_of("(x) => x");
+        match &e.kind {
+            ExprKind::Lambda { params, body } => {
+                assert_eq!(params.len(), 1);
+                assert_eq!(params[0].name.name, "x");
+                assert!(params[0].annotation.is_none());
+                assert_var(body, "x");
+            }
+            other => panic!("expected Lambda, got {other:?}"),
+        }
+
+        // `(x, y) => x`
+        let e = expr_of("(x, y) => x");
+        match &e.kind {
+            ExprKind::Lambda { params, body } => {
+                assert_eq!(params.len(), 2);
+                assert_eq!(params[0].name.name, "x");
+                assert_eq!(params[1].name.name, "y");
+                assert_var(body, "x");
+            }
+            other => panic!("expected Lambda, got {other:?}"),
+        }
+
+        // `(x: Int, y: String) => x`
+        let e = expr_of("(x: Int, y: String) => x");
+        match &e.kind {
+            ExprKind::Lambda { params, body } => {
+                assert_eq!(params.len(), 2);
+                assert_eq!(params[0].name.name, "x");
+                match &params[0].annotation {
+                    Some(t) => match &t.kind {
+                        TypeExprKind::Named { name, args } => {
+                            assert_eq!(name.name, "Int");
+                            assert!(args.is_empty());
+                        }
+                        other => panic!("expected Named Int, got {other:?}"),
+                    },
+                    None => panic!("expected annotation on x"),
+                }
+                assert_eq!(params[1].name.name, "y");
+                match &params[1].annotation {
+                    Some(t) => match &t.kind {
+                        TypeExprKind::Named { name, args } => {
+                            assert_eq!(name.name, "String");
+                            assert!(args.is_empty());
+                        }
+                        other => panic!("expected Named String, got {other:?}"),
+                    },
+                    None => panic!("expected annotation on y"),
+                }
+                assert_var(body, "x");
+            }
+            other => panic!("expected Lambda, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_record_literals() {
+        // `{ x: 1 }`
+        let e = expr_of("{ x: 1 }");
+        match &e.kind {
+            ExprKind::Record(items) => {
+                assert_eq!(items.len(), 1);
+                match &items[0] {
+                    RecordItem::Field { name, value } => {
+                        assert_eq!(name.name, "x");
+                        assert_int(value, 1);
+                    }
+                    other => panic!("expected Field, got {other:?}"),
+                }
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+
+        // `{ ...p, x: 1 }`
+        let e = expr_of("{ ...p, x: 1 }");
+        match &e.kind {
+            ExprKind::Record(items) => {
+                assert_eq!(items.len(), 2);
+                match &items[0] {
+                    RecordItem::Spread(v) => assert_var(v, "p"),
+                    other => panic!("expected Spread, got {other:?}"),
+                }
+                match &items[1] {
+                    RecordItem::Field { name, value } => {
+                        assert_eq!(name.name, "x");
+                        assert_int(value, 1);
+                    }
+                    other => panic!("expected Field, got {other:?}"),
+                }
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+
+        // `{}` empty record
+        let e = expr_of("{}");
+        match &e.kind {
+            ExprKind::Record(items) => assert!(items.is_empty()),
+            other => panic!("expected empty Record, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_e0027_wrong_spread_forms() {
+        // `f(...u)` → E0027 hint `..u`
+        let diags = expr_err("f(...u)");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0027)
+            .expect("expected E0027 for f(...u)");
+        let blob = format!("{} {}", d.message, d.hint.as_deref().unwrap_or(""));
+        assert!(
+            blob.contains("..u") || blob.contains("`..`"),
+            "hint should mention ..u, got: {blob}"
+        );
+
+        // `{ ..p, x: 1 }` → E0027 hint `...p`
+        let diags = expr_err("{ ..p, x: 1 }");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0027)
+            .expect("expected E0027 for {{ ..p }}");
+        let blob = format!("{} {}", d.message, d.hint.as_deref().unwrap_or(""));
+        assert!(
+            blob.contains("...p") || blob.contains("`...`"),
+            "hint should mention ...p, got: {blob}"
+        );
+
+        // `[...xs]` → E0027 lists have no spread
+        let diags = expr_err("[...xs]");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0027)
+            .expect("expected E0027 for [...xs]");
+        assert!(
+            d.message.to_lowercase().contains("list")
+                || d.message.to_lowercase().contains("spread"),
+            "message should say lists have no spread, got: {}",
+            d.message
+        );
+    }
+
+    #[test]
+    fn expr_keyword_and_misc_negatives() {
+        // bare `return` → E0025
+        let diags = expr_err("return");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0025)
+            .expect("expected E0025 for bare return");
+        let hint = d.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("return Nil") || d.message.contains("operand"),
+            "bare return should mention operand / return Nil, got msg={} hint={hint:?}",
+            d.message
+        );
+
+        // `panic()` / `panic(a, b)` / `panic "m"`
+        assert!(
+            expr_err("panic()").iter().any(|d| d.code == Code::E0025),
+            "panic() → E0025"
+        );
+        assert!(
+            expr_err("panic(a, b)")
+                .iter()
+                .any(|d| d.code == Code::E0025),
+            "panic(a, b) → E0025"
+        );
+        assert!(
+            expr_err(r#"panic "m""#)
+                .iter()
+                .any(|d| d.code == Code::E0025),
+            r#"panic "m" → E0025"#
+        );
+
+        // `x => x + 1` → E0020 with parens hint
+        let diags = expr_err("x => x + 1");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0020)
+            .expect("expected E0020");
+        let hint = d.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("(x) =>") || hint.contains("parentheses"),
+            "E0020 hint should mention parentheses, got: {hint:?}"
+        );
+
+        // bare `()` → E0011 empty parentheses
+        let diags = expr_err("()");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0011)
+            .expect("expected E0011 for ()");
+        assert!(
+            d.message.contains("empty parentheses"),
+            "message should say empty parentheses, got: {}",
+            d.message
+        );
+
+        // `async` in expr position → E0011
+        let diags = expr_err("async");
+        assert!(
+            diags.iter().any(|d| d.code == Code::E0011),
+            "async in expr → E0011, got {diags:?}"
+        );
+
+        // `shapes.Circle` → E0026 with import hint
+        let diags = expr_err("shapes.Circle");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0026)
+            .expect("expected E0026 for shapes.Circle");
+        let hint = d.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("import") && hint.contains("Circle"),
+            "hint should be import form mentioning Circle, got: {hint:?}"
+        );
+
+        // `x?.Circle` → E0026
+        let diags = expr_err("x?.Circle");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0026)
+            .expect("expected E0026 for x?.Circle");
+        let hint = d.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("import") && hint.contains("Circle"),
+            "hint should be import form mentioning Circle, got: {hint:?}"
+        );
+    }
+
+    #[test]
+    fn expr_nesting_depth_e0024() {
+        // Paren groups carry heavier frames than ctor patterns (with_mode +
+        // R-M2-8 scan + Pratt loop); use a larger stack than the pattern test.
+        let handle = std::thread::Builder::new()
+            .name("expr-depth".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let src = format!("{}1{}", "(".repeat(600), ")".repeat(600));
+                let diags = parse_expr(&src).expect_err("deep nesting must fail");
+                assert!(
+                    diags.iter().any(|d| d.code == Code::E0024),
+                    "expected E0024 nesting too deep, got {diags:?}"
+                );
+            })
+            .expect("spawn expr-depth thread");
+        handle.join().expect("expr-depth thread panicked");
+    }
+
+    // ─────────────────────────── T5: blocks / if / match / templates ───────
+
+    #[test]
+    fn t5_record_vs_block_vs_empty_record() {
+        // `{ x: 1 }` record
+        let e = expr_of("{ x: 1 }");
+        match &e.kind {
+            ExprKind::Record(items) => {
+                assert_eq!(items.len(), 1);
+                match &items[0] {
+                    RecordItem::Field { name, value } => {
+                        assert_eq!(name.name, "x");
+                        assert_int(value, 1);
+                    }
+                    other => panic!("expected Field, got {other:?}"),
+                }
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+
+        // `{ x }` block-of-Var
+        let e = expr_of("{ x }");
+        match &e.kind {
+            ExprKind::Block(b) => {
+                assert_eq!(b.items.len(), 1);
+                match &b.items[0] {
+                    BlockItem::Expr(inner) => assert_var(inner, "x"),
+                    other => panic!("expected Expr item, got {other:?}"),
+                }
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+
+        // `{}` empty record
+        let e = expr_of("{}");
+        match &e.kind {
+            ExprKind::Record(items) => assert!(items.is_empty()),
+            other => panic!("expected empty Record, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_if_empty_then_is_e0017_with_nil_hint() {
+        // `if (c) {}` → E0017 on the THEN branch; `{ Nil }` hint.
+        let diags = expr_err("if (c) {}");
+        assert_eq!(diags.len(), 1, "first error only, got {diags:?}");
+        let d = &diags[0];
+        assert_eq!(d.code, Code::E0017);
+        assert!(
+            d.message.contains("if") || d.message.contains("branch"),
+            "message should name if/else branch, got: {}",
+            d.message
+        );
+        let hint = d.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("{ Nil }") || hint.contains("Nil"),
+            "hint should spell `{{ Nil }}`, got: {hint:?}"
+        );
+    }
+
+    #[test]
+    fn t5_if_empty_else_is_e0017() {
+        // Valid then-block so the else-`{}` is reached.
+        let diags = expr_err("if (c) { Nil } else {}");
+        assert_eq!(diags.len(), 1, "first error only, got {diags:?}");
+        assert_eq!(diags[0].code, Code::E0017);
+        let hint = diags[0].hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("{ Nil }") || hint.contains("Nil"),
+            "branch hint on else, got: {hint:?}"
+        );
+    }
+
+    #[test]
+    fn t5_if_record_then_branch_e0017_first_only() {
+        // THEN is record-classified; first error only — ELSE not diagnosed.
+        let diags = expr_err("if (c) { x: 1 } else { y: 2 }");
+        assert_eq!(
+            diags.len(),
+            1,
+            "first-error-per-construct: one diagnostic, got {diags:?}"
+        );
+        assert_eq!(diags[0].code, Code::E0017);
+        assert!(
+            diags[0].message.contains("branch") || diags[0].message.contains("record"),
+            "got: {}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn t5_if_record_else_branch_e0017() {
+        // Valid then so ELSE record is reached.
+        let diags = expr_err("if (c) { Nil } else { y: 2 }");
+        assert_eq!(diags.len(), 1, "got {diags:?}");
+        assert_eq!(diags[0].code, Code::E0017);
+    }
+
+    #[test]
+    fn t5_if_unparen_cond_e0011_with_hint() {
+        let diags = expr_err("if c > 0 { c }");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0011)
+            .expect("expected E0011");
+        assert!(
+            d.message.to_lowercase().contains("parenthes"),
+            "message should require parens, got: {}",
+            d.message
+        );
+        let hint = d.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("if (cond)") || hint.contains("if ("),
+            "hint should show if (cond) form, got: {hint:?}"
+        );
+    }
+
+    #[test]
+    fn t5_if_else_if_chain_shape() {
+        let e = expr_of("if (a) { 1 } else if (b) { 2 } else { 3 }");
+        match &e.kind {
+            ExprKind::If(if0) => {
+                assert_var(&if0.cond, "a");
+                assert_eq!(if0.then.items.len(), 1);
+                match &if0.then.items[0] {
+                    BlockItem::Expr(x) => assert_int(x, 1),
+                    other => panic!("expected Expr 1, got {other:?}"),
+                }
+                match &if0.else_ {
+                    Some(ElseBranch::If(if1)) => {
+                        assert_var(&if1.cond, "b");
+                        match &if1.then.items[0] {
+                            BlockItem::Expr(x) => assert_int(x, 2),
+                            other => panic!("expected Expr 2, got {other:?}"),
+                        }
+                        match &if1.else_ {
+                            Some(ElseBranch::Block(b)) => match &b.items[0] {
+                                BlockItem::Expr(x) => assert_int(x, 3),
+                                other => panic!("expected Expr 3, got {other:?}"),
+                            },
+                            other => panic!("expected final ElseBranch::Block, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected ElseBranch::If, got {other:?}"),
+                }
+            }
+            other => panic!("expected If, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_else_value_is_e0011() {
+        let diags = expr_err("if (c) { 1 } else 5");
+        assert!(
+            diags.iter().any(|d| d.code == Code::E0011),
+            "expected E0011 for else 5, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn t5_block_ends_in_let_is_e0018() {
+        // E0018 is report-and-continue: the block still returns Ok.
+        let (e, diags) = parse_expr_with_diags("{ let x = 1 }");
+        let e = e.expect("block should still return Ok despite E0018");
+        assert!(
+            diags.iter().any(|d| d.code == Code::E0018),
+            "expected E0018, got {diags:?}"
+        );
+        let d = diags.iter().find(|d| d.code == Code::E0018).unwrap();
+        let hint = d.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("Nil") || d.message.contains("expression"),
+            "E0018 should guide ending with a value, got msg={} hint={hint:?}",
+            d.message
+        );
+        match &e.kind {
+            ExprKind::Block(b) => {
+                assert_eq!(b.items.len(), 1);
+                assert!(matches!(b.items[0], BlockItem::Let(_)));
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_block_two_items_let_then_group() {
+        // §2.4: `let x = f` NEWLINE `(y)` = TWO items (BlockLet + Expr group).
+        let e = expr_of("{\nlet x = f\n(y)\n}");
+        match &e.kind {
+            ExprKind::Block(b) => {
+                assert_eq!(
+                    b.items.len(),
+                    2,
+                    "expected two block items, got {:?}",
+                    b.items
+                );
+                match &b.items[0] {
+                    BlockItem::Let(bl) => match &bl.lhs {
+                        LetLhs::Name(n) => assert_eq!(n.name, "x"),
+                        other => panic!("expected Name lhs, got {other:?}"),
+                    },
+                    other => panic!("expected Let, got {other:?}"),
+                }
+                match &b.items[1] {
+                    BlockItem::Expr(inner) => assert_var(inner, "y"),
+                    other => panic!("expected Expr group (y), got {other:?}"),
+                }
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_block_items_require_newline() {
+        // PLAN.md item 11: block items are newline-separated.
+        // `{ a b }` is a block (is_record_open is false); `a` is kept, `b` is not.
+        let (e, diags) = parse_expr_with_diags("{ a b }");
+        let e = e.expect("block should still return Ok with the first item");
+        let e0011: Vec<_> = diags.iter().filter(|d| d.code == Code::E0011).collect();
+        assert_eq!(e0011.len(), 1, "expected exactly one E0011, got {diags:?}");
+        assert!(
+            e0011[0].message.contains("newline between block items"),
+            "message should require newline between block items, got: {}",
+            e0011[0].message
+        );
+        match &e.kind {
+            ExprKind::Block(b) => {
+                assert_eq!(
+                    b.items.len(),
+                    1,
+                    "first item `a` must be kept, got {:?}",
+                    b.items
+                );
+                match &b.items[0] {
+                    BlockItem::Expr(inner) => assert_var(inner, "a"),
+                    other => panic!("expected Expr(a), got {other:?}"),
+                }
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_match_zero_arms_e0011() {
+        let diags = expr_err("match x { }");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0011)
+            .expect("expected E0011");
+        assert!(
+            d.message.to_lowercase().contains("arm"),
+            "message should say at least one arm, got: {}",
+            d.message
+        );
+    }
+
+    #[test]
+    fn t5_match_two_arms_and_trailing_comma() {
+        let e = expr_of("match x { Some(v) => v, None => 0 }");
+        match &e.kind {
+            ExprKind::Match { scrutinee, arms } => {
+                assert_var(scrutinee, "x");
+                assert_eq!(arms.len(), 2);
+                assert!(arms[0].guard.is_none());
+                assert_var(&arms[0].body, "v");
+                assert_int(&arms[1].body, 0);
+                match &arms[0].pattern.kind {
+                    PatternKind::Ctor(c) => assert_eq!(c.ctor.name, "Some"),
+                    other => panic!("expected Ctor Some, got {other:?}"),
+                }
+                match &arms[1].pattern.kind {
+                    PatternKind::Ctor(c) => assert_eq!(c.ctor.name, "None"),
+                    other => panic!("expected Ctor None, got {other:?}"),
+                }
+            }
+            other => panic!("expected Match, got {other:?}"),
+        }
+
+        // Trailing comma variant
+        let e = expr_of("match x { Some(v) => v, None => 0, }");
+        match &e.kind {
+            ExprKind::Match { arms, .. } => assert_eq!(arms.len(), 2),
+            other => panic!("expected Match, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_match_guards_r_m2_29() {
+        // Spec :561 shape — unparenthesized comparison guard.
+        let e = expr_of("match p { Pro(seats) if seats > 10 => big(), _ => small() }");
+        match &e.kind {
+            ExprKind::Match { arms, .. } => {
+                assert_eq!(arms.len(), 2);
+                let g = arms[0]
+                    .guard
+                    .as_ref()
+                    .expect("first arm must be guarded, not a lambda");
+                match &g.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::Gt,
+                        lhs,
+                        rhs,
+                    } => {
+                        assert_var(lhs, "seats");
+                        assert_int(rhs, 10);
+                    }
+                    other => panic!("expected seats > 10, got {other:?}"),
+                }
+                match &arms[0].body.kind {
+                    ExprKind::Call { callee, .. } => assert_var(callee, "big"),
+                    other => panic!("expected big(), got {other:?}"),
+                }
+                assert!(arms[1].guard.is_none());
+            }
+            other => panic!("expected Match, got {other:?}"),
+        }
+
+        // Parenthesized guard — scan would see `=>` after `)`.
+        let e = expr_of("match p { Pro(n) if (n > 10) => big(), _ => small() }");
+        match &e.kind {
+            ExprKind::Match { arms, .. } => {
+                let g = arms[0].guard.as_ref().expect("guarded arm");
+                match &g.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::Gt, ..
+                    } => {}
+                    other => panic!("expected (n > 10) as Gt, got {other:?}"),
+                }
+                match &arms[0].body.kind {
+                    ExprKind::Call { callee, .. } => assert_var(callee, "big"),
+                    other => panic!("expected big(), got {other:?}"),
+                }
+            }
+            other => panic!("expected Match, got {other:?}"),
+        }
+
+        // Operator recursion — kills a first-token-only in_guard.
+        let e = expr_of("match p { Pro(n) if isBig(n) && (n > 10) => big(), _ => small() }");
+        match &e.kind {
+            ExprKind::Match { arms, .. } => {
+                let g = arms[0].guard.as_ref().expect("guarded arm");
+                match &g.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::And,
+                        lhs,
+                        rhs,
+                    } => {
+                        match &lhs.kind {
+                            ExprKind::Call { callee, .. } => assert_var(callee, "isBig"),
+                            other => panic!("expected isBig(n), got {other:?}"),
+                        }
+                        match &rhs.kind {
+                            ExprKind::Binary {
+                                op: BinaryOp::Gt, ..
+                            } => {}
+                            other => panic!("expected (n > 10), got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected And guard, got {other:?}"),
+                }
+            }
+            other => panic!("expected Match, got {other:?}"),
+        }
+
+        // Lambda INSIDE a guard delimiter — in_guard cleared in call parens.
+        let e = expr_of("match p { Pro(n) if check(f: (x) => x) => 1, _ => 2 }");
+        match &e.kind {
+            ExprKind::Match { arms, .. } => {
+                let g = arms[0].guard.as_ref().expect("guarded arm");
+                match &g.kind {
+                    ExprKind::Call { callee, args } => {
+                        assert_var(callee, "check");
+                        assert_eq!(args.len(), 1);
+                        match &args[0] {
+                            Arg::Labeled { label, value } => {
+                                assert_eq!(label.name, "f");
+                                match &value.kind {
+                                    ExprKind::Lambda { params, body } => {
+                                        assert_eq!(params.len(), 1);
+                                        assert_eq!(params[0].name.name, "x");
+                                        assert_var(body, "x");
+                                    }
+                                    other => panic!("expected lambda arg, got {other:?}"),
+                                }
+                            }
+                            other => panic!("expected labeled f:, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected check(...), got {other:?}"),
+                }
+                assert_int(&arms[0].body, 1);
+            }
+            other => panic!("expected Match, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_match_scrutinee_record_r_m2_27() {
+        let e = expr_of("match { a: 1 } { r => r }");
+        match &e.kind {
+            ExprKind::Match { scrutinee, arms } => {
+                match &scrutinee.kind {
+                    ExprKind::Record(items) => {
+                        assert_eq!(items.len(), 1);
+                        match &items[0] {
+                            RecordItem::Field { name, value } => {
+                                assert_eq!(name.name, "a");
+                                assert_int(value, 1);
+                            }
+                            other => panic!("expected Field, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected Record scrutinee, got {other:?}"),
+                }
+                assert_eq!(arms.len(), 1);
+                assert_var(&arms[0].body, "r");
+            }
+            other => panic!("expected Match, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_templates_holes_and_complete() {
+        // Plain complete template.
+        let e = expr_of("`hello`");
+        match &e.kind {
+            ExprKind::Template(t) => {
+                assert!(t.tag.is_none());
+                assert_eq!(t.head.value, "hello");
+                assert!(t.rest.is_empty());
+            }
+            other => panic!("expected Template, got {other:?}"),
+        }
+
+        // Multi-hole assembly: rest.len() == holes.
+        let e = expr_of("`a${x}b${y}c`");
+        match &e.kind {
+            ExprKind::Template(t) => {
+                assert_eq!(t.head.value, "a");
+                assert_eq!(t.rest.len(), 2);
+                assert_var(&t.rest[0].0, "x");
+                assert_eq!(t.rest[0].1.value, "b");
+                assert_var(&t.rest[1].0, "y");
+                assert_eq!(t.rest[1].1.value, "c");
+            }
+            other => panic!("expected Template, got {other:?}"),
+        }
+
+        // `inspect(user)` in a hole.
+        let e = expr_of("`${inspect(user)}`");
+        match &e.kind {
+            ExprKind::Template(t) => {
+                assert_eq!(t.rest.len(), 1);
+                match &t.rest[0].0.kind {
+                    ExprKind::Inspect(inner) => assert_var(inner, "user"),
+                    other => panic!("expected Inspect in hole, got {other:?}"),
+                }
+            }
+            other => panic!("expected Template, got {other:?}"),
+        }
+
+        // Hole containing a block — Newlines kept inside the nested block.
+        let e = expr_of("`${{ let a = 1\na }}`");
+        match &e.kind {
+            ExprKind::Template(t) => {
+                assert_eq!(t.rest.len(), 1);
+                match &t.rest[0].0.kind {
+                    ExprKind::Block(b) => {
+                        assert_eq!(b.items.len(), 2);
+                        assert!(matches!(b.items[0], BlockItem::Let(_)));
+                        match &b.items[1] {
+                            BlockItem::Expr(inner) => assert_var(inner, "a"),
+                            other => panic!("expected Expr a, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected Block in hole, got {other:?}"),
+                }
+            }
+            other => panic!("expected Template, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_tagged_templates() {
+        // Bare adjacent.
+        let e = expr_of("sql`select`");
+        match &e.kind {
+            ExprKind::Template(t) => match &t.tag {
+                Some(TemplateTag::Bare(n)) => {
+                    assert_eq!(n.name, "sql");
+                    assert_eq!(t.head.value, "select");
+                }
+                other => panic!("expected Bare(sql), got {other:?}"),
+            },
+            other => panic!("expected Template, got {other:?}"),
+        }
+
+        // Qualified adjacent.
+        let e = expr_of("db.query`x`");
+        match &e.kind {
+            ExprKind::Template(t) => match &t.tag {
+                Some(TemplateTag::Qualified { module, name }) => {
+                    assert_eq!(module.name, "db");
+                    assert_eq!(name.name, "query");
+                    assert_eq!(t.head.value, "x");
+                }
+                other => panic!("expected Qualified, got {other:?}"),
+            },
+            other => panic!("expected Template, got {other:?}"),
+        }
+
+        // Space → E0021 adjacency.
+        let diags = expr_err("sql `select`");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0021)
+            .expect("expected E0021 adjacency");
+        let blob = format!("{} {}", d.message, d.hint.as_deref().unwrap_or(""));
+        assert!(
+            blob.to_lowercase().contains("adjacent")
+                || blob.contains("touch")
+                || blob.contains("backtick"),
+            "adjacency hint expected, got: {blob}"
+        );
+
+        // Deeper path → E0021 depth.
+        let diags = expr_err("a.b.c`x`");
+        let d = diags
+            .iter()
+            .find(|d| d.code == Code::E0021)
+            .expect("expected E0021 depth");
+        assert!(
+            d.message.contains("module.function")
+                || d.message.to_lowercase().contains("at most")
+                || d.message.to_lowercase().contains("tag"),
+            "depth message expected, got: {}",
+            d.message
+        );
+    }
+
+    #[test]
+    fn t5_multiline_record_literal_and_pattern_in_block() {
+        // Multi-line record literal in a block let (Skip mode inside record).
+        let e = expr_of("{\nlet r = {\n  a: 1,\n  b: 2,\n}\nr\n}");
+        match &e.kind {
+            ExprKind::Block(b) => {
+                assert_eq!(b.items.len(), 2);
+                match &b.items[0] {
+                    BlockItem::Let(bl) => match &bl.value.kind {
+                        ExprKind::Record(items) => assert_eq!(items.len(), 2),
+                        other => panic!("expected Record value, got {other:?}"),
+                    },
+                    other => panic!("expected Let, got {other:?}"),
+                }
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+
+        // Multi-line record pattern in a block let.
+        let e = expr_of("{\nlet {\n  a,\n  b,\n} = r\na\n}");
+        match &e.kind {
+            ExprKind::Block(b) => {
+                assert_eq!(b.items.len(), 2);
+                match &b.items[0] {
+                    BlockItem::Let(bl) => match &bl.lhs {
+                        LetLhs::Record(rec) => {
+                            assert_eq!(rec.fields.len(), 2);
+                        }
+                        other => panic!("expected Record lhs, got {other:?}"),
+                    },
+                    other => panic!("expected Let, got {other:?}"),
+                }
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t5_pipeline_question_mid_still_e0016() {
+        // No regression from T4.
+        let diags = expr_err("x |> f? |> g");
+        assert!(
+            diags.iter().any(|d| d.code == Code::E0016),
+            "expected E0016 for x |> f? |> g, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn t5_required_block_body_wording() {
+        // R-M2-9 Body position: record-classified `{}` → E0017, NO `{ Nil }` hint.
+        // (T6 wires function/test bodies here; unit-tested now so BlockPos::Body
+        // is live and the wording is pinned.)
+        let file = SourceFile::new(FileId(0), "test.ono".into(), "{}".into());
+        let lexed = lex(&file);
+        assert!(lexed.diagnostics.is_empty());
+        let mut p = Parser::new(&file, lexed);
+        let err = p.required_block(BlockPos::Body);
+        assert!(err.is_err());
+        assert_eq!(p.diags.len(), 1);
+        assert_eq!(p.diags[0].code, Code::E0017);
+        assert!(
+            p.diags[0].message.contains("body"),
+            "Body wording should say body, got: {}",
+            p.diags[0].message
+        );
+        assert!(
+            p.diags[0].hint.is_none(),
+            "Body position must not carry the branch `{{ Nil }}` hint, got {:?}",
+            p.diags[0].hint
+        );
+    }
+}

@@ -10,6 +10,7 @@ use std::io::{self, Write};
 
 use crate::diag::{FileId, SourceFile};
 use crate::lexer;
+use crate::parser;
 
 const USAGE: &str = "usage: ono <check|fmt|build> <file.ono>...";
 
@@ -130,12 +131,18 @@ fn check(files: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i3
             }
             Ok(text) => {
                 let file = SourceFile::new(FileId(i as u32), path.clone(), text);
-                let out = lexer::lex(&file);
-                if out.diagnostics.is_empty() {
+                // Phase gate R-M2-21: parse only on lex-clean streams.
+                let lexed = lexer::lex(&file);
+                let diagnostics = if lexed.diagnostics.is_empty() {
+                    parser::parse(&file, lexed).diagnostics
+                } else {
+                    lexed.diagnostics
+                };
+                if diagnostics.is_empty() {
                     let _ = writeln!(stdout, "{path}: ok");
                 } else {
-                    let total = out.diagnostics.len();
-                    for d in out.diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
+                    let total = diagnostics.len();
+                    for d in diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
                         let _ = write!(stderr, "{}", file.render(d));
                     }
                     if total > MAX_RENDERED_DIAGNOSTICS {
@@ -154,7 +161,7 @@ fn check(files: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i3
     // Honest reporting of the verification that exists (law 4).
     let _ = writeln!(
         stderr,
-        "note: `ono check` currently lexes only; parse/typecheck not yet implemented"
+        "note: `ono check` currently lexes and parses only; typecheck not yet implemented"
     );
     exit
 }

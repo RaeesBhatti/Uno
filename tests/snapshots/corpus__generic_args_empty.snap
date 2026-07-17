@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: type-argument lists cannot be empty
+  --> generic_args_empty.ono:1:12
+   let x: List<> = y
+              ^^

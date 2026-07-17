@@ -1,8 +1,10 @@
-//! The committed §17 fixture must lex with zero diagnostics under `cargo
-//! test`, not just via the manual CLI run (PLAN.md item 5; CLAUDE.md law 10).
+//! The committed §17 fixture must lex and parse with zero diagnostics under
+//! `cargo test`, not just via the manual CLI run (PLAN.md item 5; CLAUDE.md
+//! law 10).
 
 use ono::diag::{FileId, SourceFile};
 use ono::lexer;
+use ono::parser;
 use ono::token::TokenKind;
 
 fn fixture() -> SourceFile {
@@ -22,6 +24,13 @@ fn spec17_program_lexes_with_zero_diagnostics() {
     // Sanity: the fixture is the real program, not an empty file.
     assert!(out.tokens.len() > 100);
     assert!(matches!(out.tokens.last().unwrap().kind, TokenKind::Eof));
+
+    // M2: also parse clean (phase gate R-M2-21 — lex is already clean).
+    let parsed = parser::parse(&file, out);
+    if !parsed.diagnostics.is_empty() {
+        let rendered: String = parsed.diagnostics.iter().map(|d| file.render(d)).collect();
+        panic!("§17 fixture produced parse diagnostics:\n{rendered}");
+    }
 }
 
 #[test]

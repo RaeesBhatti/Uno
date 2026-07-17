@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0015]: invalid pipeline stage: the right side must be a call or a (possibly module-qualified) function name
+  --> pipe_stage_parenthesized.ono:1:14
+   let x = a |> (f)
+                ^^^

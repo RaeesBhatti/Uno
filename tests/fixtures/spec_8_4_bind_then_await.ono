@@ -1,0 +1,7 @@
+function wrapper(): Nil {
+let userT  = fetchUser(id)          // starts now
+let quotaT = fetchQuota(plan)       // starts now — both in flight
+let user   = await userT?
+let quota  = await quotaT?          // wall time: the max, not the sum
+createReport(user, quota, format: Pdf)
+}

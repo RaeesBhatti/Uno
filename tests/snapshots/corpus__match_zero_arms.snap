@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: match must have at least one arm
+  --> match_zero_arms.ono:1:19
+   let v = match x { }
+                     ^

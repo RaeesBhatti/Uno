@@ -1,0 +1,6 @@
+function wrapper(): Nil {
+users |> list.filter(where: isActive) |> list.map(transform: displayName) |> list.sort(by: byName)
+pending |> cell.get |?> timer.cancel                        // Option<Timer> → Option<Nil>
+document.query(selector: "#save") |?> element.on(event: Click, handler: save)
+config.port |?> net.validatePort |?> net.connect            // flattening: stays Option<Conn>
+}

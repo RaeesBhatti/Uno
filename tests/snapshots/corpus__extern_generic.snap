@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: extern functions cannot declare type parameters
+  --> extern_generic.ono:2:14
+     function id<T>(x: T): T
+                ^
+   help: declare the foreign value at a concrete type or `Dynamic` (§12.2)

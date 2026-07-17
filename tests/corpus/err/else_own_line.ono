@@ -1,0 +1,8 @@
+function f(): Nil {
+  if (c) {
+    1
+  }
+  else {
+    2
+  }
+}

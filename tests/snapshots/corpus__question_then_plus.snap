@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0016]: mid-expression propagation needs parens
+  --> question_then_plus.ono:1:12
+   let v = e? + 1
+              ^
+   help: `(e?) + 1`

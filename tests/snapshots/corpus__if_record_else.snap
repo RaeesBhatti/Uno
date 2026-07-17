@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0017]: this brace opens a record literal, but an `if`/`else` branch must be a block
+  --> if_record_else.ono:1:29
+   let v = if (c) { Nil } else { y: 2 }
+                               ^
+   help: a Nil branch is spelled `{ Nil }`

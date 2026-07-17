@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0013]: bare expression at module level (found `}`)
+  --> module_garbage_then_import.ono:1:1
+   }
+   ^
+   help: module level admits only imports and declarations (function, type, let, extern, test)

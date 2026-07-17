@@ -1,0 +1,3 @@
+extern "m" {
+  function id<T>(x: T): T
+}

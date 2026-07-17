@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: expected an expression, found `]`
+  --> recovery_stray_bracket_in_block.ono:2:3
+     ]
+     ^

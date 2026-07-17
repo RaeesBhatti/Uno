@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0012]: import must appear before any declaration
+  --> import_after_decl.ono:2:1
+   import "a"
+   ^^^^^^
+   help: move this import to the top of the file, before declarations

@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0014]: `|` after a non-constructor type expression; constructor lists start with a bare name or leading `|`
+  --> type_union_record.ono:1:25
+   type R = { value: Int } | Other
+                           ^

@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: expected an expression, found `|`
+  --> leading_pipe_expr.ono:1:9
+   let x = | y
+           ^

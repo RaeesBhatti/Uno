@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0013]: bare expression at module level (found string "U+001B]0;pwnedU+0007 aaaaaaaaaaaaaaaaaaa…")
+  --> module_expr_control_string.ono:1:1
+   "\u{1B}]0;pwned\u{7} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   help: module level admits only imports and declarations (function, type, let, extern, test)

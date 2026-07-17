@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: expected a type, found `mymod` (types begin with an uppercase letter)
+  --> type_qualified_lower.ono:1:8
+   let x: mymod.value = 1
+          ^^^^^

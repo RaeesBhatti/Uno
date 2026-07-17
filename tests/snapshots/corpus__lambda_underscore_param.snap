@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: expected a lowercase name as a lambda parameter, found `_`
+  --> lambda_underscore_param.ono:2:10
+   let f = (_) => 1
+            ^

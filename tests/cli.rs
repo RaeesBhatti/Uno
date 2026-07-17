@@ -30,8 +30,29 @@ fn lexable_file_exits_zero() {
     let (code, out, err) = run_cli(&["check", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("ok"));
-    // The M1 caveat is printed honestly.
-    assert!(err.contains("parse/typecheck not yet implemented"));
+    // The M2 caveat is printed honestly (lex+parse, typecheck still pending).
+    assert!(err.contains("lexes and parses only; typecheck not yet implemented"));
+}
+
+#[test]
+fn parse_error_file_exits_one_with_rendered_diagnostic() {
+    // Lexes clean, fails at parse (bare expression at module level → E0013).
+    let f = tmp("parse-bad.ono", b"1\n");
+    let (code, _, err) = run_cli(&["check", &f]);
+    assert_eq!(code, 1, "stderr: {err}");
+    assert!(err.contains("error[E0013]"), "{err}");
+    assert!(err.contains("1 error(s)"), "{err}");
+}
+
+#[test]
+fn multi_error_file_renders_every_error_and_the_count() {
+    // Two independent parse errors in one file: both must render, and the
+    // footer must report the true total (M2 multi-error recovery contract).
+    let f = tmp("multi-err.ono", b"let x = _\nlet y = _\n");
+    let (code, _, err) = run_cli(&["check", &f]);
+    assert_eq!(code, 1, "stderr: {err}");
+    assert_eq!(err.matches("error[E").count(), 2, "{err}");
+    assert!(err.contains("2 error(s)"), "{err}");
 }
 
 #[test]
@@ -144,9 +165,9 @@ fn real_binary_honors_the_exit_code_contract() {
 
 #[test]
 fn spec_section_17_program_checks_clean_through_the_cli() {
-    // The M1 exit criterion verbatim: `ono check` on the spec's §17
-    // complete program lexes with zero errors — through the subcommand,
-    // not just the lexer API (tests/spec17.rs covers that level).
+    // The M2 exit criterion: `ono check` on the spec's §17 complete program
+    // lexes AND parses with zero errors — through the subcommand, not just
+    // the library API (tests/spec17.rs covers that level).
     let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.ono");
     let out = run_bin(&["check", fixture]);
     assert_eq!(
@@ -156,4 +177,40 @@ fn spec_section_17_program_checks_clean_through_the_cli() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("ok"));
+}
+
+#[test]
+fn deep_nesting_via_real_binary_exits_one_with_e0024() {
+    // Process-level half of R-M2-18 (PLAN.md): only a spawned CLI proves the
+    // diagnostic path (exit 1 + E0024) rather than a panic/signal. Test
+    // threads have different stack sizes, and `cli::run` in-process would
+    // not catch a process-level crash.
+    //
+    // Nesting sits in declaration position: a module-level bare `(` is
+    // E0013 and never recurses.
+    //
+    // The CLI binary itself runs on a dedicated 64 MiB stack (main.rs,
+    // R-M2-18), so under DEFAULT process limits the depth gate fires before
+    // any stack overflow. This test must not raise RLIMIT_STACK — that would
+    // mask a regression if the dedicated-thread stack were removed.
+    let mut src = String::from("let x = ");
+    src.push_str(&"(".repeat(10_000));
+    src.push('1');
+    src.push_str(&")".repeat(10_000));
+    src.push('\n');
+    let f = tmp("deep-nest.ono", src.as_bytes());
+
+    let out = run_bin(&["check", &f]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1 (E0024), got {:?} — signal would mean stack overflow. stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("error[E0024]"),
+        "expected E0024 on stderr: {err}"
+    );
 }

@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0027]: constructor spread in call args is `..u`
+  --> call_ellipsis_spread.ono:1:11
+   let v = f(...u)
+             ^^^
+   help: write `..u` (two dots), not `...u`

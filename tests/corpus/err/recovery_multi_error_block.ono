@@ -1,0 +1,5 @@
+function f(): Nil {
+  return
+  panic()
+  Nil
+}

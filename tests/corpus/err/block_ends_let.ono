@@ -1,0 +1,3 @@
+function f(): Nil {
+  let x = 1
+}

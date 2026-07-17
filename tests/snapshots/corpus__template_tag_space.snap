@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0021]: template tag must be adjacent to the template
+  --> template_tag_space.ono:1:13
+   let v = sql `select`
+               ^^^^^^^^
+   help: a template tag must touch the backtick: `sql`…``

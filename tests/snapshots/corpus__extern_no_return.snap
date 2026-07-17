@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: extern signatures must declare a return type (expected `:`, found `}`)
+  --> extern_no_return.ono:1:27
+   extern "m" { function f() }
+                             ^

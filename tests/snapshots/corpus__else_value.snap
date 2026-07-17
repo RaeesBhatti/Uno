@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: expected a block or `if` after `else`, found integer `5`
+  --> else_value.ono:1:27
+   let v = if (c) { 1 } else 5
+                             ^

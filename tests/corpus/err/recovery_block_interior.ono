@@ -1,0 +1,8 @@
+function f(): Nil {
+  let xs = [
+    1,
+    ,
+    2
+  ]
+  xs
+}

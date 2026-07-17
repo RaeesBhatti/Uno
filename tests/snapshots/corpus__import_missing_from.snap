@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0023]: expected `from` after named import list, found `fro`
+  --> import_missing_from.ono:2:14
+   import { A } fro "m"
+                ^^^

@@ -1,0 +1,5 @@
+function wrapper(): Nil {
+let pending: Cell<Option<Timer>> = cell.new(of: None)
+pending |> cell.set(to: Some(t))             // writes are explicit, addressed calls
+pending |> cell.get |?> timer.cancel         // reads too
+}

@@ -1,0 +1,6 @@
+function f(): Nil {
+  let s = `hello ${
+    ,
+  } world`
+  s
+}

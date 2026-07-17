@@ -1,0 +1,9 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0025]: `panic` requires exactly one parenthesized operand
+  --> panic_unparen.ono:1:15
+   let v = panic "m"
+                 ^^^
+   help: write `panic(…)`
