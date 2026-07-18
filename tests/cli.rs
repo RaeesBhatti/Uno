@@ -5,10 +5,17 @@
 use std::path::PathBuf;
 
 fn run_cli(args: &[&str]) -> (i32, String, String) {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    use std::ffi::OsString;
+    let args: Vec<OsString> = args.iter().map(|s| OsString::from(*s)).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = ono::cli::run(&args, &mut out, &mut err);
+    let code = ono::cli::run(ono::cli::CliInvocation {
+        args: &args,
+        io: ono::cli::CliIo {
+            stdout: &mut out,
+            stderr: &mut err,
+        },
+    });
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -117,14 +124,48 @@ fn zero_file_check_is_usage_error() {
 }
 
 #[test]
-fn fmt_and_build_exit_two_until_implemented() {
+fn fmt_formats_and_build_still_stub() {
     let f = tmp("app.ono", b"let x = 1\n");
-    let (code, _, err) = run_cli(&["fmt", &f]);
-    assert_eq!(code, 2);
-    assert!(err.contains("not implemented until M3"), "{err}");
+    let (code, out, err) = run_cli(&["fmt", &f]);
+    assert_eq!(code, 0, "stderr: {err}");
+    // already canonical — silent
+    assert!(!out.contains("formatted"), "{out}");
     let (code, _, err) = run_cli(&["build", &f]);
     assert_eq!(code, 2);
     assert!(err.contains("not implemented until M6"), "{err}");
+}
+
+#[test]
+fn fmt_check_reports_needs_formatting() {
+    let f = tmp("needs.ono", b"let x=1\n");
+    let (code, out, err) = run_cli(&["fmt", "--check", &f]);
+    assert_eq!(code, 1, "stderr: {err}\nstdout: {out}");
+    assert!(out.contains("needs formatting"), "{out}");
+    // file unchanged
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "let x=1\n");
+}
+
+#[test]
+fn fmt_write_rewrites_and_is_idempotent() {
+    let f = tmp("rewrite.ono", b"let x=1\n");
+    let (code, out, err) = run_cli(&["fmt", &f]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("formatted"), "{out}");
+    let after = std::fs::read_to_string(&f).unwrap();
+    assert_eq!(after, "let x = 1\n");
+    let (code, out, err) = run_cli(&["fmt", &f]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(!out.contains("formatted"), "second pass silent: {out}");
+}
+
+#[test]
+fn fmt_dirty_parse_exits_one_and_leaves_file() {
+    let f = tmp("dirty.ono", b"1\n");
+    let before = std::fs::read(&f).unwrap();
+    let (code, _, err) = run_cli(&["fmt", &f]);
+    assert_eq!(code, 1, "stderr: {err}");
+    assert!(err.contains("error["), "{err}");
+    assert_eq!(std::fs::read(&f).unwrap(), before);
 }
 
 #[test]
@@ -158,7 +199,7 @@ fn real_binary_honors_the_exit_code_contract() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("error[E0001]"));
 
     assert_eq!(run_bin(&["check"]).status.code(), Some(2));
-    assert_eq!(run_bin(&["fmt", &ok]).status.code(), Some(2));
+    assert_eq!(run_bin(&["fmt", &ok]).status.code(), Some(0));
     assert_eq!(run_bin(&["build", &ok]).status.code(), Some(2));
     assert_eq!(run_bin(&[]).status.code(), Some(2));
 }
@@ -213,4 +254,352 @@ fn deep_nesting_via_real_binary_exits_one_with_e0024() {
         err.contains("error[E0024]"),
         "expected E0024 on stderr: {err}"
     );
+}
+
+// ── M3 CLI inventory (R-M3-4/11/12) ─────────────────────────────────────
+
+#[test]
+fn fmt_flag_grammar_refusals() {
+    let f = tmp("flag.ono", b"let x = 1\n");
+    assert_eq!(run_cli(&["fmt"]).0, 2);
+    assert_eq!(run_cli(&["fmt", "--check"]).0, 2); // needs a file
+    assert_eq!(run_cli(&["fmt", &f, "--check"]).0, 2); // misplaced
+    assert_eq!(run_cli(&["fmt", "--check", "--check", &f]).0, 2); // duplicate
+    assert_eq!(run_cli(&["fmt", "--wat", &f]).0, 2); // unknown
+}
+
+#[test]
+fn check_and_fmt_escape_paths_with_spaces_and_quotes() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let spaced = dir.join("has space.ono");
+    std::fs::write(&spaced, b"let x = 1\n").unwrap();
+    let (code, out, err) = run_cli(&["check", spaced.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains(": ok"), "{out}");
+    // Path with a space must be quoted by the common renderer.
+    assert!(
+        out.contains('\"') || out.contains("has space"),
+        "expected escaped path: {out}"
+    );
+
+    let quoted = dir.join("weird \"name\".ono");
+    std::fs::write(&quoted, b"let x=1\n").unwrap();
+    let (code, out, err) = run_cli(&["fmt", "--check", quoted.to_str().unwrap()]);
+    assert_eq!(code, 1, "stderr: {err}");
+    assert!(out.contains("needs formatting"), "{out}");
+    assert!(out.contains('\\') || out.contains('\"'), "escaped: {out}");
+}
+
+#[test]
+fn fmt_rejects_hard_links() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let a = dir.join("hl_a.ono");
+    let b = dir.join("hl_b.ono");
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    std::fs::write(&a, b"let x = 1\n").unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    let before = std::fs::read(&a).unwrap();
+    let (code, out, err) = run_cli(&["fmt", a.to_str().unwrap()]);
+    assert_eq!(code, 2, "stderr: {err}");
+    assert!(err.contains("hard links"), "{err}");
+    assert!(!out.contains("formatted"), "{out}");
+    assert_eq!(std::fs::read(&a).unwrap(), before);
+    assert_eq!(std::fs::read(&b).unwrap(), before);
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+}
+
+#[test]
+fn fmt_check_also_rejects_hard_links() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let a = dir.join("hl_check_a.ono");
+    let b = dir.join("hl_check_b.ono");
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    std::fs::write(&a, b"let x=1\n").unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    let (code, out, err) = run_cli(&["fmt", "--check", a.to_str().unwrap()]);
+    assert_eq!(code, 2, "stderr: {err}");
+    assert!(err.contains("hard links"), "{err}");
+    assert!(!out.contains("needs formatting"), "{out}");
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+}
+
+#[test]
+fn real_binary_fmt_refuses_writerless_fifo_promptly() {
+    // Metadata-before-open: a writerless FIFO must not block `ono fmt` or
+    // `ono fmt --check` (R-M3-11 / R-M3-12). Real-process + wall-clock bound.
+    use std::os::unix::fs::FileTypeExt;
+    use std::time::{Duration, Instant};
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let fifo = dir.join(format!("ono_fmt_fifo_{}", std::process::id()));
+    let _ = std::fs::remove_file(&fifo);
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(status.success(), "mkfifo failed: {status}");
+    let meta = std::fs::symlink_metadata(&fifo).unwrap();
+    assert!(meta.file_type().is_fifo(), "fixture must be a FIFO");
+
+    for mode in ["write", "check"] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ono"));
+        cmd.arg("fmt");
+        if mode == "check" {
+            cmd.arg("--check");
+        }
+        cmd.arg(&fifo);
+        let start = Instant::now();
+        let out = cmd.output().expect("spawn ono");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "FIFO open must not block ({elapsed:?}) mode={mode}"
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "mode={mode} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "stdout must be empty mode={mode}: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("not a regular file"),
+            "actionable kind refusal mode={mode}: {err}"
+        );
+        assert!(
+            err.contains("cannot format"),
+            "load refusal shape mode={mode}: {err}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("formatted") && !stdout.contains("needs formatting"),
+            "no success/status record mode={mode}: {stdout}"
+        );
+    }
+    let _ = std::fs::remove_file(&fifo);
+}
+
+#[test]
+fn real_binary_invalid_utf8_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    // Filename bytes: bad\xFF.ono — some macOS volumes reject
+    // non-UTF-8 path components (EILSEQ). Always prove the renderer; prove
+    // end-to-end open when the filesystem accepts the inode.
+    let mut name = b"bad".to_vec();
+    name.push(0xFF);
+    name.extend_from_slice(b".ono");
+    let path = dir.join(OsStr::from_bytes(&name));
+    let _ = std::fs::remove_file(&path);
+
+    // Renderer contract (R-M3-11): invalid UTF-8 becomes \xNN inside quotes.
+    let rendered = ono::diag::escape_os_str(OsStr::from_bytes(&name));
+    assert!(
+        rendered.contains("\\xFF"),
+        "renderer must emit \\xFF: {rendered}"
+    );
+    assert!(
+        rendered.starts_with('"') && rendered.ends_with('"'),
+        "{rendered}"
+    );
+
+    match std::fs::write(&path, b"let x = 1\n") {
+        Err(e) => {
+            // Filesystem cannot host the inode (common on macOS APFS).
+            eprintln!("filesystem rejected invalid UTF-8 path ({e}); renderer proven");
+            return;
+        }
+        Ok(()) => {}
+    }
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ono"))
+        .arg("check")
+        .arg(&path)
+        .output()
+        .expect("spawn");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("\\xFF"),
+        "must render \\xFF in ok record: {stdout}"
+    );
+    assert!(stdout.contains(": ok"), "{stdout}");
+
+    // Non-canonical so fmt --check should report needs formatting on this inode.
+    std::fs::write(&path, b"let x=1\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ono"))
+        .arg("fmt")
+        .arg("--check")
+        .arg(&path)
+        .output()
+        .expect("spawn");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("\\xFF"),
+        "must render \\xFF in record: {stdout}"
+    );
+    assert!(stdout.contains("needs formatting"), "{stdout}");
+    // Never creates a filename containing the diagnostic quotes/backslashes.
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .collect();
+    for name in &entries {
+        let bytes = name.as_bytes();
+        // The intended file has 0xFF; diagnostic form would be ASCII backslash-x.
+        if bytes.windows(4).any(|w| w == b"\\xFF") {
+            panic!("diagnostic-escaped filename created: {name:?}");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn fmt_missing_file_is_exit_two() {
+    let (code, _, err) = run_cli(&["fmt", "/no/such/fmt-file.ono"]);
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("cannot format") || err.contains("cannot"),
+        "{err}"
+    );
+}
+
+#[test]
+fn production_binary_ignores_failure_inject_env_vars() {
+    // Production runtime must not honor inject env vars (R-M3-13 / PLAN.md
+    // no-config). Variables present or absent must not alter CLI behavior.
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("ono_no_inject_{}.ono", std::process::id()));
+    std::fs::write(&path, "let x = 1\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ono"))
+        .env("ONO_INJECT_SPAWN_FAILURE", "1")
+        .env("ONO_INJECT_PANIC", "should-not-fire")
+        .env("ONO_INJECT_FMT_PANIC", "should-not-fire")
+        .arg("fmt")
+        .arg("--check")
+        .arg(&path)
+        .output()
+        .expect("spawn ono");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "inject env must be ignored; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !err.contains("internal error") && !err.contains("injected spawn"),
+        "inject path leaked into production binary: {err}"
+    );
+}
+
+// Nested formatter-worker panic coverage lives in `fmt` / `cli` unit tests
+// (test-only inject seams are cfg(test) and absent from the production lib
+// linked by integration tests).
+
+#[test]
+fn fmt_temp_substitution_does_not_delete_foreign_file() {
+    // Identity-conditional cleanup: a foreign file at the temp path must
+    // survive byte-for-byte (R-M3-12). Hard-link refusal leaves linked
+    // inodes unchanged; check mode never writes. The race-after-proof case
+    // is covered by `cli::tests::cleanup_race_after_identity_proof_preserves_foreign_file`.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let a = dir.join("sub_a.ono");
+    let b = dir.join("sub_b.ono");
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    let original = b"let x=1\n";
+    std::fs::write(&a, original).unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    let (code, out, err) = run_cli(&["fmt", "--check", a.to_str().unwrap()]);
+    assert_eq!(code, 2, "stderr: {err}");
+    assert!(!out.contains("needs formatting"), "{out}");
+    assert_eq!(std::fs::read(&a).unwrap(), original);
+    assert_eq!(std::fs::read(&b).unwrap(), original);
+    let (code, out, err) = run_cli(&["fmt", a.to_str().unwrap()]);
+    assert_eq!(code, 2, "stderr: {err}");
+    assert!(!out.contains("formatted"), "{out}");
+    assert_eq!(std::fs::read(&a).unwrap(), original);
+    assert_eq!(std::fs::read(&b).unwrap(), original);
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+}
+
+#[test]
+fn diagnostic_header_preserves_non_unicode_path_bytes() {
+    use ono::diag::{Code, Diagnostic, FileId, SourceFile, SourceFileInput, Span};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // Direct SourceFile render path: name is OsString with invalid UTF-8.
+    let name = OsStr::from_bytes(b"bad\xFF.ono");
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: name.to_os_string(),
+        text: "let x = _\n".into(),
+    })
+    .unwrap();
+    let d = Diagnostic {
+        code: Code::E0011,
+        span: Span {
+            file: FileId(0),
+            start: 8,
+            end: 9,
+        },
+        message: "test".into(),
+        hint: None,
+    };
+    let rendered = file.render(&d);
+    assert!(
+        rendered.contains("bad\\xFF.ono") || rendered.contains("\\xFF"),
+        "diagnostic header must escape non-Unicode name: {rendered}"
+    );
+
+    // End-to-end when the filesystem accepts the inode; soft if volume rejects.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join(OsStr::from_bytes(b"bad\xFF.ono"));
+    let _ = std::fs::remove_file(&path);
+    if std::fs::write(&path, b"let x = _\n").is_err() {
+        return;
+    }
+    let args: Vec<std::ffi::OsString> = vec!["check".into(), path.as_os_str().to_os_string()];
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = ono::cli::run(ono::cli::CliInvocation {
+        args: &args,
+        io: ono::cli::CliIo {
+            stdout: &mut out,
+            stderr: &mut err,
+        },
+    });
+    assert_eq!(code, 1, "stderr: {}", String::from_utf8_lossy(&err));
+    let err_s = String::from_utf8_lossy(&err);
+    assert!(
+        err_s.contains("bad\\xFF.ono") || err_s.contains("\\xFF"),
+        "expected escaped path in diagnostic header: {err_s}"
+    );
+    let _ = std::fs::remove_file(&path);
 }

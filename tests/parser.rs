@@ -9,33 +9,38 @@ use ono::lexer;
 use ono::parser;
 
 fn parse_module(name: &str, text: &str) -> (SourceFile, ono::parser::ParseOutput) {
-    let file = SourceFile::new(FileId(0), name.into(), text.to_string());
+    let file = SourceFile::new(ono::diag::SourceFileInput {
+        id: FileId(0),
+        name: name.into(),
+        text: text.to_string(),
+    })
+    .expect("fixture source must fit");
     let lexed = lexer::lex(&file);
     assert!(
-        lexed.diagnostics.is_empty(),
+        lexed.diagnostics().is_empty(),
         "{name}: lex diagnostics:\n{}",
         lexed
-            .diagnostics
+            .diagnostics()
             .iter()
             .map(|d| file.render(d))
             .collect::<String>()
     );
-    let parsed = parser::parse(&file, lexed);
+    let parsed = parser::parse(&file, lexed).expect("parse input must be clean and origin-matched");
     (file, parsed)
 }
 
 fn parse_clean(name: &str, text: &str) -> ono::ast::Module {
     let (file, parsed) = parse_module(name, text);
     assert!(
-        parsed.diagnostics.is_empty(),
+        parsed.diagnostics().is_empty(),
         "{name}: parse diagnostics:\n{}",
         parsed
-            .diagnostics
+            .diagnostics()
             .iter()
             .map(|d| file.render(d))
             .collect::<String>()
     );
-    parsed.module
+    parsed.module().clone()
 }
 
 // ── fixtures ────────────────────────────────────────────────────────────
@@ -61,6 +66,16 @@ fn fixtures_parse_clean() {
         let text = std::fs::read_to_string(path).expect("read fixture");
         let _ = parse_clean(name, &text);
     }
+}
+
+#[test]
+fn normally_constructed_newline_keeps_doc_attachment_coherent() {
+    let module = parse_clean("doc-newline.ono", "/// d\nlet x = 1\n");
+    let Decl::Let(decl) = &module.decls[0] else {
+        panic!("expected let declaration");
+    };
+    assert_eq!(decl.doc.len(), 1);
+    assert_eq!(decl.doc[0].text, " d");
 }
 
 // ── spec17 AST spot-asserts ─────────────────────────────────────────────

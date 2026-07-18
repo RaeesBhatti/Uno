@@ -4,7 +4,7 @@ Deliverable: a Rust CLI `ono` with subcommands `check` (type check), `fmt`
 (format), `build` (compile to ES modules). It must handle real programs from
 `ono-spec.md` (draft 0.8 — the single source of truth),
 reject ill-typed programs with good errors, and emit ESM that runs correctly
-under node. Engineering laws: `/home/user/Scratchpad/CLAUDE.md`.
+under node. Engineering laws: repository `AGENTS.md`.
 
 Budget: 8 planner/engineer iterations total. Iteration 1 planned, scaffolded,
 AND shipped M1 (one ahead of the original mapping); milestones M2–M7 map to
@@ -23,7 +23,11 @@ token stream
    ▼                                     (mod/decl/expr/pat; table §4.3)
 AST              (src/ast.rs)          — spanned; one AST serves fmt, check, build
    │
-   ├─ formatter   (src/fmt.rs)         — AST + comment/blank-line trivia → canonical text
+   ├─ formatter   (src/fmt.rs facade; src/fmt/printer.rs core;
+   │               src/fmt/printer/syntax.rs emitters;
+   │               src/fmt/printer/syntax/measure.rs fit prediction;
+   │               src/fmt/tests.rs)   — AST + trivia → canonical text (§6.4)
+   │  operator     (src/operator.rs)   — shared infix spelling/precedence truth
    │
    │  module graph (src/modules.rs)    — import resolution, cycle detection (§11.3)
    ▼
@@ -37,7 +41,12 @@ output dir       + runtime JS support  (runtime/*.mjs: stdlib implementations)
 
 diagnostics      (src/diag.rs)         — error codes E0xxx, spans, hints (§15 budget)
 CLI              (src/main.rs,
-                  src/cli.rs)          — check | fmt | build
+                  src/cli.rs + src/cli/tests.rs)
+                                       — check | fmt | build; exact host
+                                         aarch64-apple-darwin only
+source layout    (tests/source_layout.rs)
+                                       — fail-closed ≤5,000 physical lines +
+                                         owned-module inventory + visibility ceiling
 ```
 
 Design commitments (apply the ten commandments):
@@ -80,8 +89,10 @@ node's fetch makes it cheap). These do not gate the deliverable definition.
 - [x] M2 (iteration 2): parser — full grammar, all declaration/expression/
       pattern forms, precedence, record-vs-block, templates; parse the §17
       program and spec snippets.
-- [ ] M3 (iteration 3): formatter — `ono fmt` canonical style (§6.4 law,
-      label normalization, pipeline wrapping, idempotent).
+- [x] M3 (iteration 3): formatter — `ono fmt` canonical style (§6.4 law,
+      label normalization, pipeline wrapping, idempotent). Host
+      `aarch64-apple-darwin` only; production `src/**/*.rs` ≤ 5,000 lines
+      (`tests/source_layout.rs`).
 - [ ] M4 (iteration 4): type checker I — module graph, name resolution,
       declarations (ADT/abstract/function), bidirectional inference, labels
       E071x, records flow/rest E0632, single-ctor unnamed payload E0631
@@ -161,15 +172,74 @@ deep-nesting property tests are deterministic multi-shape sweeps past the
 limit rather than proptest generators (threshold invariant; arbitrary-input
 coverage lives in `pipeline_never_panics`).
 
-## NEXT milestone: M3 — formatter (iteration 3)
+## DONE: M3 — formatter (iteration 3)
 
-One deliverable: `src/fmt.rs` — `ono fmt` produces THE canonical formatting
+Shipped: `src/fmt.rs` facade + `src/fmt/printer.rs` +
+`src/fmt/printer/syntax.rs` + `src/fmt/printer/syntax/measure.rs` +
+`src/fmt/tests.rs` + `src/operator.rs` + `src/cli.rs`/`src/cli/tests.rs` +
+fail-closed `tests/source_layout.rs` — syntax-directed canonical
+`ono fmt` (§6.4) over the frozen AST, post-doc-move trivia, and origin-bound
+`SourceFile`. Public `format(file, parsed) -> Result<FormatResult, FormatError>`
+validates every candidate by re-lex/reparse, span-erased AST equality,
+literal-token raw carriers, and monotone trivia-anchor equality before
+exposure. Foundations: named `SourceFileInput`; private indivisible
+`LexOutput`/`ParseOutput` with exact-source origin (R-M2-21/R-M3-14);
+`ParseOutput` retains erased `paren_group_spans` for R-M3-9 group retention;
+typed `ParseInputError`; crate-private `strip_spans`; shared infix operator
+table. Style (R-M3-6..9): 80-scalar budget, 2-space indent, spacing/token
+canon, pipeline wrap before `|>`/`|?>`, list/block/ADT/match/extern layout,
+literal-token carriers (grouped `0xFF` with interior trivia retained),
+record-lambda clarity parens depth-aliased with the record (R-M2-18 / R-M3-9),
+side-aware boundary trivia (R-M3-5), R-M3-3 EOF. Parenthesization follows the
+shared operator table including propagate/return/assert operand groups.
+Warnings (R-M3-10): exported functions missing return types; non-binding-root
+`?`. CLI (R-M3-11/12/13): `run(args: &[OsString], …)`; `ono fmt [--check]
+<files>`; dirty gate exit 1; one no-follow origin load of metadata+bytes;
+hard-link refusal (R-M3-4); exact host aarch64-apple-darwin;
+identity-conditional temp cleanup with Removed/CleanupFailed/residual
+evidence; managed panic-hook dispatcher + 64 MiB worker; spawn failure exit 2.
+Property/idempotence/goldens over fixtures, `corpus/ok`, and `tests/fmt/`.
+Rulings R-M3-1..14 in DECISIONS.md. Declaration-order labels remain M4
+(R-M3-1/2).
+
+**Recorded deviations from the M3-plan's maximal surface** (still
+conforming to PLAN.md M3 DoD and §6.4 syntax-directed laws):
+- CLI uses named `CliInvocation`/`CliIo` (positional channel swap is
+  unrepresentable); path escaping covers every dynamic record that exists.
+- Atomic replacement uses origin-bound load plus `CreatedTemporaryFile` →
+  `BoundTemporaryFile` lifecycle (exclusive 0600 create, bind, write/flush,
+  final permissions, sync, dual revalidation, identity-conditional cleanup).
+- Trivia anchors use a monotone O(T+L) source-order merge; optional
+  `.ono.expected` goldens pin exact outputs where committed, otherwise
+  first/second-pass equality plus style invariants gate the suite.
+- Broken comma-lists wrap when width or interior trivia forces; flat form
+  is used when the complete owner fits (R-M3-8).
+
+## NEXT milestone: M4 — type checker I (iteration 4)
+
+M4 inherits the R-M2-22 dirty gate and must complete R-M3-1 declaration-order
+label normalization plus R-M3-2 `ProvenInert` reorder warnings once call
+protocols resolve. The M3 formatter surface is the consumer.
+
+### M3 scope retained for reference
+
+One deliverable was `src/fmt.rs` — `ono fmt` produces THE canonical formatting
 (§6.4: "There is exactly one way Ono code is formatted. The formatter is not
 configurable."), consuming exactly what the parser produces: the frozen AST
 plus the post-doc-move trivia table plus the `SourceFile`. Detailed task
-breakdown happens in `docs/plans/M3-plan.md` at iteration start; this
-section is the normative scope and carries what M2 learned that the
-formatter needs.
+breakdown is in `docs/plans/M3-plan.md`; this section carried what M2 learned
+that the formatter needed.
+
+**Sequencing ruling:** §6.4's declaration-order normalization cannot be
+implemented correctly from parser output alone: call identity and imported
+function signatures are intentionally M4-owned, and blind reordering can
+change §4.2's written-order effects. M3 therefore completes every
+syntax-directed formatter law and preserves written argument order. M4 must
+connect resolved call protocols to the formatter, normalize declared-call
+labels to declaration order, and emit the conservative effect warning defined
+in DECISIONS.md. This changes milestone ownership, not the language
+specification; M7 cannot complete while that resolved formatting pass is
+missing.
 
 ### Hard gate inherited from M2 (R-M2-22)
 
@@ -181,13 +251,27 @@ This is the first consumer of the R-M2-22 bar; M4 inherits the same gate.
 
 ### What the parser learned that the formatter needs
 
-- **Cooked vs raw text — reprint strings and templates from SOURCE SPANS,
-  never from AST values.** `ExprKind::Str`, `StringLit`, and `TemplateText`
-  carry COOKED values (escapes already processed by the lexer). Reprinting
-  the cooked value would silently rewrite `"\u{41}"` as `"A"` and turn a
-  `\$` escape into a live hole opener. Every literal echo must slice
-  `SourceFile.text` by the node's span. (Int/Float literals likewise:
-  reprint the source spelling — `1_000_000` and `0xFF` must survive.)
+- **Exact host:** compiler and tooling build/run on exactly `aarch64-apple-darwin`.
+  No first-party support, portability branches, or tests for other host triples.
+  Language-level extern/platform types, web interfaces, ESM/Node output, and CRLF
+  source behavior remain.
+- **Source organization:** every production `src/**/*.rs` file (including
+  `#[cfg(test)]` regions) has at most 5,000 physical lines. Fail-closed
+  `tests/source_layout.rs` enforces the limit and the owned-module inventory
+  (`src/fmt.rs`, `src/fmt/printer.rs`, `src/fmt/printer/syntax.rs`,
+  `src/fmt/printer/syntax/measure.rs`, `src/fmt/tests.rs`, `src/operator.rs`,
+  `src/cli.rs`, `src/cli/tests.rs`, and the rest of the production tree).
+
+- **Cooked vs raw text — reprint literals from LITERAL-TOKEN SPANS, never
+  from AST values.** `ExprKind::Str`, `StringLit`, and `TemplateText` carry
+  COOKED values (escapes already processed by the lexer). Reprinting the
+  cooked value would silently rewrite `"\u{41}"` as `"A"` and turn a `\$`
+  escape into a live hole opener. Every literal echo must slice
+  `SourceFile::text()` by the matching literal token span from the
+  provenance-verified token stream. Node spans remain authoritative for
+  syntax/group anchoring, not raw-carrier boundaries: parenthesis erasure can
+  make the Int node for `(0xFF)` span the whole group. Int/Float source
+  spellings likewise survive exactly (`1_000_000`, `0xFF`).
 - **Trivia semantics after doc-move:** the trivia table `fmt` receives has
   attached doc runs REMOVED (ownership rule); what remains is `Comment`,
   UNATTACHED `DocComment` runs (legal — stay where they are), and
@@ -222,14 +306,18 @@ This is the first consumer of the R-M2-22 bar; M4 inherits the same gate.
 ### Scope
 
 1. **CLI:** `ono fmt <files>` rewrites files in place when the output
-   differs; prints nothing per unchanged file (propose `{path}: formatted`
-   per changed file); `--check` mode (exit 1 if any file WOULD change,
-   writing nothing) for CI — spec-silent surface, record the exact contract
-   in DECISIONS.md. Lex/parse-dirty files: report + exit 1, never rewrite
-   (the R-M2-22 gate). `ono check` behavior unchanged.
+   differs; prints nothing per unchanged file (propose
+   `{escaped_path}: formatted` per changed file); `--check` mode (exit 1 if any
+   file WOULD change, writing nothing) for CI — spec-silent surface, record the
+   exact contract in DECISIONS.md. Lex/parse-dirty files: report + exit 1, never
+   rewrite (the R-M2-22 gate). `ono check` validation, cap, and status semantics
+   remain unchanged; M3 applies the same escaped-path record format to both
+   commands.
 2. **Canonical style (§6.4 examples are the law where shown):** 2-space
    indent; one blank line between module-level declarations at most (see
-   cap above); label normalization (`name : x` → `name: x`, §6.4); spacing
+   cap above); syntactic label normalization (`name : x` → `name: x`, §6.4);
+   declaration-order label normalization is completed with M4 resolution per
+   the sequencing ruling above; spacing
    around operators per §4.3/§6.4 examples; `=>` spacing; brace spacing in
    records (`{ x: 1 }`) vs empty `{}`; list/call/record wrapping at a line
    budget (propose 100 columns — record it) with trailing commas per the
@@ -243,8 +331,11 @@ This is the first consumer of the R-M2-22 bar; M4 inherits the same gate.
    spans anchor them.
 4. **Idempotency + fidelity invariants (the M3 test core):**
    - `fmt(fmt(src)) == fmt(src)` on every fixture and corpus/ok file;
-   - `parse(fmt(src))` succeeds and yields the same AST as `parse(src)`
-     modulo spans (write the span-erasing AST comparison once);
+   - in M3, `parse(fmt(src))` succeeds and yields the same AST as `parse(src)`
+     modulo spans (write the span-erasing AST comparison once); after M4
+     enables resolved label normalization, the only permitted non-span
+     difference is the verified permutation of declared-call labeled
+     arguments into declaration order;
    - trivia preservation: every Comment/DocComment in the input appears
      exactly once in the output;
    - property test: for arbitrary parse-clean corpus inputs, fmt never
@@ -257,10 +348,17 @@ This is the first consumer of the R-M2-22 bar; M4 inherits the same gate.
 
 ### Out of scope for M3
 
-Type checking (M4) · codegen (M6) · any parser/AST/lexer change EXCEPT a
-recorded bugfix with a regression test (the schema stays frozen; if a
-formatter need exposes a missing span, amend minimally + record) ·
-configuration of any kind (§6.4) · stdlib.
+Type checking and resolved declaration-order label normalization (M4) ·
+codegen (M6) · any parser/AST/lexer change EXCEPT a recorded bugfix with a
+regression test (the schema stays frozen; if a formatter need exposes a missing
+span, amend minimally + record) and the one behavior-preserving extraction of
+parser-private infix spelling/precedence/associativity into a crate-private
+schema shared by the Pratt parser and formatter. That extraction may change
+`src/parser/expr.rs` only to consume the shared schema; it must not change the
+accepted token set, binding powers, ASTs, or diagnostics, and regression tests
+must cover every infix operator plus accepted and rejected post-propagation
+adjacency before formatter layout work relies on it · configuration of any kind
+(§6.4) · stdlib.
 
 ### Exit criteria
 
@@ -270,5 +368,7 @@ configuration of any kind (§6.4) · stdlib.
   the parse-dirty never-rewrites negative.
 - Style choices (line budget, blank-line cap, trailing-comma canon, CLI
   contract) recorded in DECISIONS.md.
+- M4's plan explicitly carries the resolved declaration-order formatter pass
+  and its effect-warning tests.
 - M3 checkbox ticked; this section rewritten for M4 with what the formatter
   learned (e.g. span gaps found, trivia anchoring subtleties).

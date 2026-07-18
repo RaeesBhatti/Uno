@@ -8,51 +8,171 @@ use crate::ast::{
     DocLine, Import, ImportItem, ImportKind, LowerName, Module, StringLit, UpperName,
 };
 use crate::diag::{Code, Diagnostic, SourceFile, Span, is_invisible};
-use crate::lexer::{LexOutput, Trivia, TriviaKind, char_display, truncate_lexeme};
+use crate::lexer::{
+    ExactSourceOrigin, LexOutput, ParseOriginMismatch, Trivia, TriviaKind, char_display,
+    truncate_lexeme,
+};
 use crate::token::{Token, TokenKind};
+use std::num::NonZeroU64;
 
 mod decl;
 mod expr;
 mod pat;
 
-/// Result of parsing one file. `trivia` is the lexer's table with attached
-/// doc runs REMOVED (ownership rule, DECISIONS.md — one copy ever).
-pub struct ParseOutput {
-    pub module: Module,
-    pub trivia: Vec<Trivia>,
-    pub diagnostics: Vec<Diagnostic>,
+/// Why `parse` refused a lexer product (R-M2-21 / R-M3-14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseInputErrorKind {
+    LexDiagnosticsPresent,
+    SourceOriginMismatch,
 }
 
-/// Precondition (phase gate, ruling R-M2-21): `lexed` came from
-/// `lexer::lex(file)` — i.e. (a) it has ZERO diagnostics AND (b) it belongs
-/// to THIS file: the first token's span carries `file.id`.
+#[derive(Debug)]
+enum ParseInputErrorCause {
+    LexDiagnosticsPresent,
+    SourceOriginMismatch(ParseOriginMismatch),
+}
+
+/// Typed refusal of a dirty or foreign lexer product. Owns the rejected
+/// `LexOutput` for inspectable evidence.
+pub struct ParseInputError {
+    cause: ParseInputErrorCause,
+    lexed: LexOutput,
+}
+
+impl std::fmt::Debug for ParseInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParseInputError")
+            .field("cause", &self.cause)
+            .field("lexed_diagnostics", &self.lexed.diagnostics().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ParseInputError {
+    pub fn kind(&self) -> ParseInputErrorKind {
+        match self.cause {
+            ParseInputErrorCause::LexDiagnosticsPresent => {
+                ParseInputErrorKind::LexDiagnosticsPresent
+            }
+            ParseInputErrorCause::SourceOriginMismatch(_) => {
+                ParseInputErrorKind::SourceOriginMismatch
+            }
+        }
+    }
+
+    pub fn lexed(&self) -> &LexOutput {
+        &self.lexed
+    }
+}
+
+impl std::fmt::Display for ParseInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cause {
+            ParseInputErrorCause::LexDiagnosticsPresent => {
+                write!(f, "parse refused: lexer diagnostics are present")
+            }
+            ParseInputErrorCause::SourceOriginMismatch(m) => {
+                write!(f, "parse refused: source origin mismatch ({m:?})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParseInputError {}
+
+/// Result of parsing one file. `trivia` is the lexer's table with attached
+/// doc runs REMOVED (ownership rule, DECISIONS.md — one copy ever).
+/// Indivisible private product (R-M3-14).
+///
+/// ```compile_fail
+/// use ono::diag::{FileId, SourceFile, SourceFileInput};
+/// use ono::lexer;
+/// use ono::parser;
+/// let file = SourceFile::new(SourceFileInput {
+///     id: FileId(0),
+///     name: "t.ono".into(),
+///     text: "let x = 1\n".into(),
+/// }).unwrap();
+/// let lexed = lexer::lex(&file);
+/// let mut parsed = parser::parse(&file, lexed).unwrap();
+/// parsed.module().decls.clear();
+/// ```
+pub struct ParseOutput {
+    module: Module,
+    trivia: Vec<Trivia>,
+    diagnostics: Vec<Diagnostic>,
+    origin: ExactSourceOrigin,
+    /// Parenthesized groups erased from AST kind (span still covers parens).
+    /// Formatter retains groups named by trivia or required for Skip (R-M3-9).
+    paren_group_spans: std::collections::HashSet<(u32, u32)>,
+}
+
+impl ParseOutput {
+    pub fn module(&self) -> &Module {
+        &self.module
+    }
+
+    pub fn trivia(&self) -> &[Trivia] {
+        &self.trivia
+    }
+
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// Spans of `(…)` groups whose parens were erased from the AST kind.
+    pub(crate) fn paren_group_spans(&self) -> &std::collections::HashSet<(u32, u32)> {
+        &self.paren_group_spans
+    }
+
+    pub(crate) fn verify_source_origin(
+        &self,
+        file: &SourceFile,
+    ) -> Result<(), ParseOriginMismatch> {
+        self.origin.matches_file(file)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn origin(&self) -> &ExactSourceOrigin {
+        &self.origin
+    }
+}
+
+/// Phase gate (R-M2-21 / R-M3-14): accepts only a clean `LexOutput` whose
+/// exact origin matches `file`. Dirty or mismatched inputs return
+/// `ParseInputError` — never panic, never construct `ParseOutput`.
 ///
 /// Stack: inputs at the R-M2-18 depth limit (500) can require ~64 MiB of
-/// stack in debug builds (the E0024 guard fires before overflow only when
-/// the stack is large enough); run parse() on a dedicated large-stack
-/// thread as src/main.rs does. See DECISIONS.md R-M2-18.
-pub fn parse(file: &SourceFile, lexed: LexOutput) -> ParseOutput {
-    assert!(
-        lexed.diagnostics.is_empty(),
-        "parse() called on a lex-dirty token stream (caller bug: phase gate \
-         requires zero lex diagnostics before parse)"
-    );
-    assert!(
-        !lexed.tokens.is_empty() && lexed.tokens[0].span.file == file.id,
-        "parse() called with a token stream whose first token is not from \
-         this file (caller bug: LexOutput must belong to the given SourceFile)"
-    );
+/// stack in debug builds; run parse() on a dedicated large-stack thread as
+/// src/main.rs does. See DECISIONS.md R-M2-18.
+pub fn parse(file: &SourceFile, lexed: LexOutput) -> Result<ParseOutput, ParseInputError> {
+    if !lexed.diagnostics().is_empty() {
+        return Err(ParseInputError {
+            cause: ParseInputErrorCause::LexDiagnosticsPresent,
+            lexed,
+        });
+    }
+    if let Err(mismatch) = lexed.origin().matches_file(file) {
+        return Err(ParseInputError {
+            cause: ParseInputErrorCause::SourceOriginMismatch(mismatch),
+            lexed,
+        });
+    }
 
-    let mut p = Parser::new(file, lexed);
+    let (tokens, trivia, _diags, origin) = lexed.into_parts();
+    let mut p = Parser::from_parts(file, tokens, trivia);
     let module = p.module();
     // Compact tombstoned attached docs once (R-M2-15/23 ownership). Deferred
     // so a future path can restore a run when a declaration fails to parse.
     p.compact_attached_trivia();
-    ParseOutput {
+    Ok(ParseOutput {
         module,
         trivia: p.trivia,
         diagnostics: p.diags,
-    }
+        origin,
+        paren_group_spans: p.paren_group_spans,
+    })
 }
 
 // ─────────────────────────── internal state ───────────────────────────
@@ -66,7 +186,7 @@ const MAX_NESTING_DEPTH: u32 = 500;
 /// Sorted by line (and span). Attachment walks this index with a monotone
 /// cursor — never rescans the full trivia/token tables per declaration.
 struct DocAttachEntry {
-    line: u32,
+    line: NonZeroU64,
     span: Span,
 }
 
@@ -83,6 +203,11 @@ struct Parser<'a> {
     depth: u32,
     delim_depth: u32,
     in_guard: bool,
+    /// When true, the next primary is the root of a lambda body: a
+    /// parenthesized record group there is the mandatory clarity boundary
+    /// and aliases the record's one R-M2-18 depth unit (R-M3-9). Cleared on
+    /// first primary so ordinary nested `({})` groups still count.
+    lambda_body_root: bool,
     trivia: Vec<Trivia>,
     /// Indices into `trivia` of DocComments attached via `take_doc_run`
     /// (R-M2-15/23). Tombstoned until `compact_attached_trivia` at end of
@@ -140,7 +265,7 @@ fn build_delim_match(tokens: &[Token]) -> Vec<Option<usize>> {
 /// begins on the same line. Tokens and trivia are both span-sorted.
 fn build_doc_index(file: &SourceFile, tokens: &[Token], trivia: &[Trivia]) -> Vec<DocAttachEntry> {
     // Lines on which some non-Newline/non-Eof token starts (sorted, unique).
-    let mut content_lines: Vec<u32> = Vec::new();
+    let mut content_lines: Vec<NonZeroU64> = Vec::new();
     for tok in tokens {
         if matches!(tok.kind, TokenKind::Newline | TokenKind::Eof) {
             continue;
@@ -163,10 +288,7 @@ fn build_doc_index(file: &SourceFile, tokens: &[Token], trivia: &[Trivia]) -> Ve
             // Some token other than Newline/Eof begins on this line.
             continue;
         }
-        index.push(DocAttachEntry {
-            line,
-            span: t.span,
-        });
+        index.push(DocAttachEntry { line, span: t.span });
     }
     index
 }
@@ -186,25 +308,45 @@ impl<'a> Parser<'a> {
     /// Construct a parser over a clean lex output. Precomputes the doc-attach
     /// index once so per-declaration attachment is O(run + log n), and a
     /// kind-agnostic delimiter-match table for O(1) `looks_like_lambda`.
-    pub(super) fn new(file: &'a SourceFile, lexed: LexOutput) -> Self {
-        let doc_index = build_doc_index(file, &lexed.tokens, &lexed.trivia);
-        let delim_match = build_delim_match(&lexed.tokens);
+    pub(super) fn from_parts(
+        file: &'a SourceFile,
+        tokens: Vec<Token>,
+        trivia: Vec<Trivia>,
+    ) -> Self {
+        let doc_index = build_doc_index(file, &tokens, &trivia);
+        let delim_match = build_delim_match(&tokens);
         Parser {
             file,
-            tokens: lexed.tokens,
+            tokens,
             delim_match,
             pos: 0,
             modes: vec![NewlineMode::Keep],
             depth: 0,
             delim_depth: 0,
             in_guard: false,
-            trivia: lexed.trivia,
+            lambda_body_root: false,
+            trivia,
             attached_trivia: Vec::new(),
             doc_index,
             doc_cursor: 0,
             diags: Vec::new(),
             paren_group_spans: std::collections::HashSet::new(),
         }
+    }
+
+    /// Test/fragment helper: lex-clean product only; panics on dirty input.
+    #[cfg(test)]
+    pub(super) fn new(file: &'a SourceFile, lexed: LexOutput) -> Self {
+        assert!(
+            lexed.diagnostics().is_empty(),
+            "Parser::new requires a clean LexOutput"
+        );
+        lexed
+            .origin()
+            .matches_file(file)
+            .expect("Parser::new requires matching source origin");
+        let (tokens, trivia, _, _) = lexed.into_parts();
+        Self::from_parts(file, tokens, trivia)
     }
 
     /// True when `span` is exactly a parenthesized group produced by
@@ -519,10 +661,7 @@ impl<'a> Parser<'a> {
             // it was a Newline. Depth above entry means an unmatched open
             // swallowed intervening text; the user almost certainly started a
             // new declaration.
-            if self.delim_depth >= entry
-                && prev_was_newline
-                && is_decl_keyword(&self.peek().kind)
-            {
+            if self.delim_depth >= entry && prev_was_newline && is_decl_keyword(&self.peek().kind) {
                 return;
             }
             let tok = self.bump();
@@ -616,10 +755,12 @@ impl<'a> Parser<'a> {
     /// O(n) compact total.
     fn take_doc_run(&mut self, decl_start: Span) -> Vec<DocLine> {
         let decl_line = self.file.line_of(decl_start.start);
-        if decl_line <= 1 {
+        if decl_line.get() == 1 {
             return Vec::new();
         }
-        let target_last = decl_line - 1;
+        // Line immediately above the declaration (attach site for doc runs).
+        let attach_line = NonZeroU64::new(decl_line.get() - 1)
+            .expect("a declaration after line 1 has a prior line");
 
         // Locate the consecutive run in the unconsumed suffix of `doc_index`.
         let cursor = self.doc_cursor;
@@ -627,13 +768,13 @@ impl<'a> Parser<'a> {
             return Vec::new();
         }
 
-        // Find the DocComment on `target_last` (at most one per line in
+        // Find the DocComment on `attach_line` (at most one per line in
         // practice; take the last if several somehow share a line).
-        let end_rel = match self.doc_index[cursor..].binary_search_by_key(&target_last, |e| e.line)
+        let end_rel = match self.doc_index[cursor..].binary_search_by_key(&attach_line, |e| e.line)
         {
             Ok(mut i) => {
                 while cursor + i + 1 < self.doc_index.len()
-                    && self.doc_index[cursor + i + 1].line == target_last
+                    && self.doc_index[cursor + i + 1].line == attach_line
                 {
                     i += 1;
                 }
@@ -650,10 +791,10 @@ impl<'a> Parser<'a> {
 
         // Walk backwards for consecutive line numbers.
         let mut start_rel = end_rel;
-        let mut expect_line = target_last;
+        let mut expect_line = attach_line;
         while start_rel > 0 {
             let prev_line = self.doc_index[cursor + start_rel - 1].line;
-            if prev_line + 1 == expect_line {
+            if prev_line.get() + 1 == expect_line.get() {
                 start_rel -= 1;
                 expect_line = prev_line;
             } else {
@@ -716,7 +857,7 @@ impl<'a> Parser<'a> {
 
     /// Advance `doc_cursor` past entries with `line < decl_line`. Those can
     /// no longer attach: declarations are parsed in source order.
-    fn advance_doc_cursor_before(&mut self, decl_line: u32) {
+    fn advance_doc_cursor_before(&mut self, decl_line: NonZeroU64) {
         while self.doc_cursor < self.doc_index.len()
             && self.doc_index[self.doc_cursor].line < decl_line
         {
@@ -899,9 +1040,7 @@ impl<'a> Parser<'a> {
                         span,
                         "`from` is reserved inside import forms and cannot be an import alias"
                             .into(),
-                        Some(
-                            "`from` is contextual (§2.6): choose another alias name".into(),
-                        ),
+                        Some("`from` is contextual (§2.6): choose another alias name".into()),
                     ))
                 }
                 TokenKind::LowerIdent(_) => {
@@ -1219,27 +1358,28 @@ fn describe_kind(kind: &TokenKind) -> String {
 }
 
 fn slice_source(file: &SourceFile, span: Span) -> &str {
-    let start = (span.start as usize).min(file.text.len());
-    let end = (span.end as usize).min(file.text.len());
-    let start = if start > file.text.len() {
-        file.text.len()
+    let text = file.text();
+    let start = (span.start as usize).min(text.len());
+    let end = (span.end as usize).min(text.len());
+    let start = if start > text.len() {
+        text.len()
     } else {
         // Spans from the lexer sit on char boundaries; clamp defensively.
         let mut s = start;
-        while s < file.text.len() && !file.text.is_char_boundary(s) {
+        while s < text.len() && !text.is_char_boundary(s) {
             s += 1;
         }
         s
     };
     let end = {
         let mut e = end.max(start);
-        while e > start && e < file.text.len() && !file.text.is_char_boundary(e) {
+        while e > start && e < text.len() && !text.is_char_boundary(e) {
             e -= 1;
         }
         // if e landed past len somehow
-        e.min(file.text.len()).max(start)
+        e.min(text.len()).max(start)
     };
-    &file.text[start..end]
+    &text[start..end]
 }
 
 #[cfg(test)]
@@ -1247,6 +1387,72 @@ pub(crate) mod test_util;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_origin_mismatch_space_vs_tab() {
+        use crate::diag::{FileId, SourceFile, SourceFileInput};
+        use crate::lexer::lex;
+        use crate::parser::{ParseInputErrorKind, parse};
+
+        let clean = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "t.ono".into(),
+            text: "let x = 1\n".into(),
+        })
+        .unwrap();
+        let lexed = lex(&clean);
+        let foreign = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "t.ono".into(),
+            text: "let\tx = 1\n".into(),
+        })
+        .unwrap();
+        let err = match parse(&foreign, lexed) {
+            Err(e) => e,
+            Ok(_) => panic!("must refuse origin mismatch"),
+        };
+        assert_eq!(err.kind(), ParseInputErrorKind::SourceOriginMismatch);
+    }
+
+    #[test]
+    fn lex_dirty_refuses_parse() {
+        use crate::diag::{FileId, SourceFile, SourceFileInput};
+        use crate::lexer::lex;
+        use crate::parser::{ParseInputErrorKind, parse};
+
+        let file = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "t.ono".into(),
+            text: "let x = ;\n".into(),
+        })
+        .unwrap();
+        let lexed = lex(&file);
+        assert!(!lexed.diagnostics().is_empty());
+        let err = match parse(&file, lexed) {
+            Err(e) => e,
+            Ok(_) => panic!("must refuse dirty lex"),
+        };
+        assert_eq!(err.kind(), ParseInputErrorKind::LexDiagnosticsPresent);
+        assert!(!err.lexed().diagnostics().is_empty());
+    }
+
+    #[test]
+    fn matched_lex_parse_ok() {
+        use crate::diag::{FileId, SourceFile, SourceFileInput};
+        use crate::lexer::lex;
+        use crate::parser::parse;
+
+        let file = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "t.ono".into(),
+            text: "let x = 1\n".into(),
+        })
+        .unwrap();
+        let lexed = lex(&file);
+        let parsed = parse(&file, lexed).expect("matched origin");
+        assert!(parsed.diagnostics().is_empty());
+        assert_eq!(parsed.module().decls.len(), 1);
+    }
+
     use crate::ast::{Decl, ImportItem, ImportKind};
     use crate::diag::Code;
     use crate::parser::test_util::*;
@@ -1260,23 +1466,23 @@ import { type A, B } from "geo/shapes"
 "#,
         );
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        assert_eq!(out.module.imports.len(), 3);
+        assert_eq!(out.module().imports.len(), 3);
 
-        assert_eq!(out.module.imports[0].path.value, "std/list");
-        assert_eq!(out.module.imports[0].kind, ImportKind::Plain);
+        assert_eq!(out.module().imports[0].path.value, "std/list");
+        assert_eq!(out.module().imports[0].kind, ImportKind::Plain);
 
-        assert_eq!(out.module.imports[1].path.value, "std/option");
-        match &out.module.imports[1].kind {
+        assert_eq!(out.module().imports[1].path.value, "std/option");
+        match &out.module().imports[1].kind {
             ImportKind::Alias(name) => assert_eq!(name.name, "opt"),
             other => panic!("expected Alias, got {other:?}"),
         }
 
-        assert_eq!(out.module.imports[2].path.value, "geo/shapes");
-        match &out.module.imports[2].kind {
+        assert_eq!(out.module().imports[2].path.value, "geo/shapes");
+        match &out.module().imports[2].kind {
             ImportKind::Named(items) => {
                 assert_eq!(items.len(), 2);
                 match &items[0] {
@@ -1296,9 +1502,9 @@ import { type A, B } from "geo/shapes"
     fn named_import_lowercase_is_e0023_with_qualified_hint() {
         let out = parse_src(r#"import { parse } from "std/json""#);
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0023),
+            out.diagnostics().iter().any(|d| d.code == Code::E0023),
             "expected E0023, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         let d = out
             .diagnostics
@@ -1317,9 +1523,9 @@ import { type A, B } from "geo/shapes"
     fn import_alias_uppercase_is_e0023() {
         let out = parse_src(r#"import "std/option" as Opt"#);
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0023),
+            out.diagnostics().iter().any(|d| d.code == Code::E0023),
             "expected E0023, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         let d = out
             .diagnostics
@@ -1346,7 +1552,7 @@ import { type A, B } from "geo/shapes"
             e0023.len(),
             1,
             "expected exactly one E0023, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
             e0023[0].message.contains("`from` is reserved"),
@@ -1360,9 +1566,9 @@ import { type A, B } from "geo/shapes"
         // §2.6: outside import forms, `from` is an ordinary identifier.
         let out = parse_src("let from = 1\n");
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "expected zero diagnostics for `let from = 1`, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
     }
 
@@ -1371,14 +1577,14 @@ import { type A, B } from "geo/shapes"
         // `let` is a real declaration now; import-after-decl is E0012 only.
         let out = parse_src("let x = 1\nimport \"a\"\n");
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0012),
+            out.diagnostics().iter().any(|d| d.code == Code::E0012),
             "expected E0012 for import-after-decl, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
-            out.module.decls.iter().any(|d| matches!(d, Decl::Let(_))),
+            out.module().decls.iter().any(|d| matches!(d, Decl::Let(_))),
             "let decl must land in the AST, got {:?}",
-            out.module.decls
+            out.module().decls
         );
     }
 
@@ -1389,15 +1595,15 @@ import { type A, B } from "geo/shapes"
         // `type = |` fails at the type name (expected UpperIdent, found `=`).
         let out = parse_src("type = |\ntype = |\n");
         assert_eq!(
-            out.diagnostics.len(),
+            out.diagnostics().len(),
             2,
             "expected exactly two diagnostics, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
-            out.diagnostics.iter().all(|d| d.code == Code::E0011),
+            out.diagnostics().iter().all(|d| d.code == Code::E0011),
             "expected two E0011 diagnostics, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
     }
 
@@ -1407,16 +1613,16 @@ import { type A, B } from "geo/shapes"
         // terminate — not hang re-emitting diagnostics forever.
         let out = parse_src("}");
         assert_eq!(
-            out.diagnostics.len(),
+            out.diagnostics().len(),
             1,
             "expected exactly one diagnostic, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert_eq!(
-            out.diagnostics[0].code,
+            out.diagnostics()[0].code,
             Code::E0013,
             "expected E0013, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
     }
 
@@ -1426,19 +1632,19 @@ import { type A, B } from "geo/shapes"
         // consume it and continue so the let parses cleanly.
         let out = parse_src("}\nlet y = 1\n");
         assert_eq!(
-            out.diagnostics.len(),
+            out.diagnostics().len(),
             1,
             "expected exactly one diagnostic, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert_eq!(
-            out.diagnostics[0].code,
+            out.diagnostics()[0].code,
             Code::E0013,
             "diagnostic should be E0013 for stray closer, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        assert_eq!(out.module.decls.len(), 1);
-        match &out.module.decls[0] {
+        assert_eq!(out.module().decls.len(), 1);
+        match &out.module().decls[0] {
             Decl::Let(l) => {
                 assert_eq!(l.name.name, "y");
                 assert_int(&l.value, 1);
@@ -1451,11 +1657,11 @@ import { type A, B } from "geo/shapes"
     fn doc_attaches_to_type_decl() {
         let out = parse_src("/// doc line\ntype X = Nil\n");
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        match &out.module.decls[0] {
+        match &out.module().decls[0] {
             Decl::TypeAbstract(t) => {
                 assert_eq!(t.doc.len(), 1);
                 assert_eq!(t.doc[0].text, " doc line");
@@ -1464,7 +1670,7 @@ import { type A, B } from "geo/shapes"
         }
         // Attached doc removed from trivia.
         assert!(
-            !out.trivia
+            !out.trivia()
                 .iter()
                 .any(|t| t.kind == crate::lexer::TriviaKind::DocComment),
             "attached DocComment should be removed from trivia"
@@ -1475,11 +1681,11 @@ import { type A, B } from "geo/shapes"
     fn doc_blank_line_detaches() {
         let out = parse_src("/// doc line\n\ntype X = Nil\n");
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        match &out.module.decls[0] {
+        match &out.module().decls[0] {
             Decl::TypeAbstract(t) => {
                 assert!(
                     t.doc.is_empty(),
@@ -1491,7 +1697,7 @@ import { type A, B } from "geo/shapes"
         }
         // Unattached doc stays in trivia.
         assert!(
-            out.trivia
+            out.trivia()
                 .iter()
                 .any(|t| t.kind == crate::lexer::TriviaKind::DocComment),
             "unattached DocComment must remain in trivia"

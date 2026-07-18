@@ -174,12 +174,16 @@ duplicating them (law 6).
   Tested via the CLI exit-code tests.
 - **Source files are capped at 4 GiB (`u32::MAX` bytes):** span offsets are
   u32. The enforcing boundary is `SourceFile::new` (`diag.rs`), the one
-  construction point every lex/render path goes through — its assert
-  justifies every downstream `as u32` offset cast by construction, for ALL
-  callers (CLI, tests, future parser drivers). The CLI additionally
-  pre-checks file size before construction so an oversized file gets the
-  friendly IO-error class (exit 2) instead of an assert, and never silently
-  wrapped diagnostic positions.
+  fallible construction point every lex/render path goes through. Its
+  byte-limit check and fallibly reserved line index justify every downstream
+  span-offset cast for all callers; the CLI additionally pre-checks file size
+  so an oversized file gets the pointed IO-error class (exit 2). `SourceFile`
+  keeps id, name, text, and the text-derived line index private and exposes
+  read-only accessors, so callers cannot make the index incoherent with the
+  text. One-based diagnostic line/column values are `NonZeroU64`: an accepted
+  source can place EOF at one-based column `2^32` or, when newline-dense, on
+  one-based line `2^32`, and neither coordinate may wrap, become zero, or
+  panic.
 - **Lexical diagnostic codes E0001–E0010.** §15 shows E0xxx codes for
   semantic errors only; PLAN.md names E0001 (unknown character). The lexer
   allocates: E0001 unknown character · E0002 unterminated string · E0003
@@ -423,13 +427,18 @@ where noted); R-M2-21…32 arose during detailed planning.
 
 - **R-M2-21 (phase gate):** the parser runs only on lex-clean files — the
   CLI and the corpus pipeline gate on empty lex diagnostics; `parse()`
-  asserts the precondition AND asserts stream identity (first token's span
-  FileId == file.id). The identity assert is best-effort, not a type-level
-  guarantee (LexOutput fields are pub; FileId is a plain u32 wrapper): it
-  catches the realistic whole-output swap at proportionate cost; true
-  unrepresentability would need parse() to lex internally or an unforgeable
-  witness — deliberately not done, because the CLI needs the lex
-  diagnostics before deciding to parse.
+  asserts the clean-stream precondition. M2's first-token
+  `FileId == file.id()` check is only a best-effort implementation baseline:
+  same-id/name sources with observationally equal public lexer/parser products
+  can still be exchanged. Before M3 accepts parser output, `lex` must become
+  the only constructor of a private, collision-free exact-source provenance
+  witness containing the `FileId`, name, and source bytes. `parse` verifies
+  that lexer-created witness against its supplied `SourceFile` before parsing
+  and transfers the verified witness into `ParseOutput`; it must never stamp a
+  fresh origin from the supplied file. This preserves the CLI's need to inspect
+  lex diagnostics before parsing while making the same-id space-versus-tab
+  laundering call unable to produce a `ParseOutput` claiming the wrong source.
+  An ordinarily matched `lex(file)` → `parse(file, lexed)` remains valid.
 - **R-M2-22 (no error AST node):** the frozen schema has no error node; a
   failed construct records its diagnostic and is DROPPED (module-level: the
   decl; block-level: the item). Safe because EVERY consumer of a Module
@@ -650,6 +659,268 @@ negative — never by a parse-clean fixture. `tests/corpus/ok|err` extends the
 M1 corpus convention to the gated lex→parse pipeline: ok = zero diagnostics
 end-to-end; err = at least one, rendered output snapshot-tested (insta), one
 file per named negative, snapshots reviewed by hand before acceptance.
+
+## Formatting
+
+- **R-M3-1 (resolved label-order sequencing):** `ono-spec.md` §6.4 remains
+  normative: labeled arguments of declared calls ultimately print in
+  declaration order. Parser output cannot determine declaration identity,
+  imported signatures, or function-valued calls, and §4.2 forbids blind
+  reordering because effects run in written order. M3 therefore preserves
+  written argument order while completing every syntax-directed formatter
+  law. M4, at the single name-resolution boundary, supplies a total call
+  protocol for each call and completes declaration-order normalization. An
+  unresolved or ambiguous call is an M4 diagnostic, never a formatter guess.
+  The M3 round-trip invariant is exact modulo spans; after M4, the only
+  additional permitted difference is the verified permutation of a resolved
+  declared call's labeled arguments.
+- **R-M3-2 (conservative reorder warning):** purity is not tracked (§5.3), so
+  the resolved formatter uses a syntactic `ProvenInert` classification rather
+  than claiming semantic purity. Literals, names, constructor references, and
+  lambdas are inert; a composite is inert only when evaluating it cannot
+  invoke user/foreign code or perform control flow and all evaluated children
+  are inert. Calls, `await`, postfix `?`, and any unclassified form are
+  conservatively effectful. Reordering warns when it reverses the relative
+  order of any argument pair and either expression is not proven inert. The
+  warning names the moved labels and call span, is rendered on stderr, and
+  does not change the formatter's exit status. This satisfies §5.1 without a
+  second purity system or a silent false-negative fallback.
+- **R-M3-3 (canonical formatter EOF):** §6.4 and §15 require one canonical
+  spelling, while lexer comment/doc spans exclude their terminating newline and
+  a newline after a content-bearing line is not `BlankLine` trivia. Canonical
+  EOF therefore depends on emitted content, not the final trivia span: a truly
+  empty file with no trivia stays zero bytes, and a blank-only file becomes
+  exactly `"\n"`. Every nonempty syntax/comment/doc output has an LF
+  terminator. With no preserved trailing `BlankLine` it ends in exactly one LF
+  byte. With one preserved trailing blank occurrence it ends in exactly two LF
+  bytes: the first terminates the content line, and the second represents the
+  blank occurrence while also terminating the file. It never gains a third LF.
+  Thus `"// c"` and `"// c\n"` both become `"// c\n"`; unattached `"/// c"`
+  and `"/// c\n"` both become `"/// c\n"`; `"let x = 1\n\n"` remains
+  byte-identical; and `"let x = 1\n\n\n"` becomes `"let x = 1\n\n"`. The two
+  declaration outputs reparse with one trailing blank at the same file-edge
+  anchors, are byte-idempotent, and never gain another LF.
+- **R-M3-4 (multiply linked formatter inputs):** `ono fmt`, including
+  `--check`, accepts a regular file only when its platform link count is exactly
+  one. A count greater than one is an exit-2 refusal with the exact stderr
+  record
+  `error: cannot format {escaped_path}: file has {N} hard links; refusing to break shared file identity`;
+  neither that path nor any sibling hard link is changed, and no formatted/
+  needs-formatting record is emitted. A platform that cannot provide the
+  required link count also refuses explicitly rather than assuming one.
+  The sibling-temp rename required for per-file atomic replacement would give
+  the formatted path a new file identity while every other hard link retained
+  the old bytes; in-place mutation would preserve the links but abandon the
+  atomic replacement contract. Rejecting the unrepresentable combination is
+  the simplest non-lossy policy. The final no-follow pre-rename recheck verifies
+  the link count is still one, in addition to kind, stable file identity, and
+  exact original bytes, so a hard link created after load is `SourceChanged`.
+- **R-M3-5 (side-aware trivia around punctuation/operators):** a preserved
+  trivia entry never moves a punctuation or operator token across itself.
+  Trivia on a token's left retains that token on the following side (the
+  separated-colon/comma/closer layouts); trivia on a token's right retains the
+  token with its left operand/label and places the required right operand at
+  one continuation indentation beyond the containing element. An EOL comment
+  on the right follows the token after one generated space; an own-line
+  comment and the right operand each use that continuation indentation. The
+  rule applies uniformly at every parser-legal punctuation/operator boundary
+  and may introduce a newline only in the active Skip mode or where §2.4
+  continuation makes it legal. In particular, argument and record-field
+  colon-to-value conflicts have these exact canonical forms:
+
+  ```ono
+  let callEol = f(
+    name: // keep
+      1,
+  )
+  let callOwn = f(
+    name:
+      // keep
+      1,
+  )
+  let recordEol = {
+    name: // keep
+      1,
+  }
+  let recordOwn = {
+    name:
+      // keep
+      1,
+  }
+  ```
+
+  In all four cases the trivia remains anchored between the colon and value,
+  the colon/value syntax roles are unchanged, no expression group is
+  introduced, and the output must reparse to the same span-erased AST and
+  complete trivia representation and be byte-idempotent.
+
+### M3 T0 style, CLI, and resource rulings
+
+These accept the M3-plan §1.2–§1.5 defaults as normative. They are the
+product-visible choices that production formatter code may depend on.
+
+- **R-M3-6 (line budget and physical lines):** the width budget is **80
+  Unicode scalar values** per physical line, including indentation and
+  excluding an unrewritable preserved EOL comment. Two-space indentation.
+  A raw LF or CRLF inside a template/string carrier terminates the physical
+  line and resets measurement to column zero; the terminator has no scalar
+  width and remains byte-exact. Measure every physical segment
+  independently. A carrier hard break alone does **not** force an enclosing
+  pipeline, comma list, or otherwise-flat one-item block to `Broken`. The
+  parse-clean source `let x = ` + backtick + 70 `a` + LF + ``b` |> f`` has
+  widths 79 and 7 and must not gain a break before `|>`; its CRLF counterpart
+  keeps the same layout and retains CRLF inside the carrier.
+
+- **R-M3-7 (canonical spacing and tokens):**
+  - label/field/annotation: `name: value`
+  - binary, pipe, `=`, `=>`: one space on each side
+  - `await`, `return`, `assert`, `as`: one following space (`await task`, never
+    `awaittask`)
+  - `!`, unary `-`, `.`, `?.`, postfix `?`, spreads/rest: tight
+  - calls/lists/templates: tight delimiters; `${expr}` for holes
+  - nonempty record/type/pattern/named-import braces: padded when flat
+    (`{ x: 1 }`); empty: `{}`
+  - flat comma lists: exactly `, `; no trailing comma
+  - broken comma lists: one element per line at +2 indent; trailing comma;
+    own-line closer
+  - docs: `///` plus owned `DocLine.text` byte-for-byte
+  - nested propagation: `(g()?)?` (recursive), never `??` collision
+  - Ge-split (R-M2-20): always space in `List<Int> =` so `>=` is never
+    recreated
+
+- **R-M3-8 (lists, vertical forms, closer-owned suffixes):** the flat/broken
+  comma-list rule applies uniformly to call arguments, list and record
+  elements, named imports, generic parameters/arguments, declared/lambda/
+  extern parameters, constructor fields, function-type parameters, record-type
+  fields, constructor/record/list patterns, and match arms. Forced vertical
+  owners:
+  - matches are always vertical, one arm per line
+  - multi-constructor ADTs are vertical with leading `|`
+  - a fitting single constructor is inline; a single nullary constructor
+    retains its disambiguating bar (`type X = | X`)
+  - nonempty extern blocks are vertical; empty are `extern "m" {}`
+  - one-item comment-free blocks may be flat when the complete owner fits;
+    otherwise one item per line
+  - `if` follows block fit; canonical adjacency is `} else {` /
+    `} else if (...) {`, except when trivia between `}` and `else` forces
+    own-line `else` under an active Skip context
+  - binary/coalesce/field chains do not break for width alone (trivia may
+    force a legal break)
+  A closer owns any syntactic suffix that cannot start a new Keep-mode line:
+  `} from "x"`, `>(`, `):`, `) {`, `): Return {`, `> =`, `)?`, and
+  `test "name" {`. Width never overrides Keep adjacency; an unbreakable line
+  may exceed 80.
+
+- **R-M3-9 (trivia anchors, blanks, parentheses):** compare each
+  comment/doc/blank by a stable `SyntaxAnchor` (AST path + token role +
+  erased-group occurrence), not by byte offsets. An optional trailing comma is
+  the normalization-transparent spelling of a logical `ListElementTerminator`
+  anchor: when a list is canonically broken, both absent and present input
+  commas map to the same terminator before following trivia. Preserve exact
+  comment/doc payload bytes (including payload trailing spaces). Generate
+  exactly one space before an EOL `//`; generate no other trailing whitespace.
+  Cap each blank run at one occurrence; never change doc attachment.
+  Empty source stays `""`; any nonempty source consisting only of optional
+  BOM, spaces, tabs, LF, or CRLF becomes `"\n"` (whole-source R-M3-3
+  equivalence; unavailable when syntax/comment/doc content exists). Outside
+  exact raw carriers, generate LF and remove BOM. Derive ordinary parentheses
+  from the shared §4.3 operator table. Retain/synthesize groups for R-M2-25
+  `return`/`assert` operand capture, R-M2-29 guard lambdas, repeated
+  propagation, record-bodied lambda clarity, and non-first-item unary `-`.
+  Retain source groups whose opener/closer is named by immediately interior or
+  exterior trivia, or whose Skip context is required to preserve an anchored
+  newline. The mandatory record-lambda clarity group aliases the record-body
+  boundary for trivia comparison and shares the record expression's one
+  R-M2-18 depth unit (sole M3 parser bug fix; `MAX_NESTING_DEPTH` stays 500).
+
+- **R-M3-10 (formatter warnings):** successful formatting returns warnings
+  separately from errors:
+  1. exported module-level function without return annotation, anchored at
+     the function name:
+     `exported module-level function \`NAME\` should have a return type annotation`
+  2. every `ExprKind::Propagate` except when that exact node is the root
+     value of the current module/block `let`, anchored at its source `?`:
+     `postfix \`?\` should terminate its binding`
+  Nested bindings start a new root test. Sort by input byte offset, then
+  warning kind. Resolve all one-based Unicode-scalar input locations in one
+  source-ordered batch. Library retains all warnings and complete names; CLI
+  renders the first 20 then `... and K more warnings`; displayed names are at
+  most 40 scalars plus `…`. Warnings go to stderr before the per-file result
+  and do not alter status. Exact CLI records:
+  `{escaped_path}:{line}:{column}: warning: exported module-level function \`{display_name}\` should have a return type annotation`
+  `{escaped_path}:{line}:{column}: warning: postfix \`?\` should terminate its binding`
+
+- **R-M3-11 (CLI grammar and records):** `ono fmt [--check] <file.ono>...`;
+  `--check` is the only flag and must occur once, first. Missing files,
+  duplicate/misplaced `--check`, and unknown flags are exit 2. Write mode
+  replaces only differing clean files, then prints `{escaped_path}: formatted`;
+  canonical files are silent. Check mode never writes; each differing clean
+  file prints `{escaped_path}: needs formatting` and contributes exit 1.
+  Diagnostics contribute 1. Usage, IO, handled source/index and printer
+  output reservations, worker, validation, and replacement refusal contribute
+  2. Process every file; maximum severity wins. One deterministic quoted
+  `OsStr` renderer for every dynamic path, flag, diagnostic path, warning,
+  summary, refusal, cleanup, and worker record. Escape `\`, `"`, LF/CR/tab,
+  controls, bidi/invisible scalars, and macOS invalid UTF-8 path bytes
+  (`\xNN`). Main reads `args_os`. Atomicity is per file: earlier
+  successful files remain replaced if a later file fails. Before replacement,
+  warnings must be successfully handled; a non-broken stderr failure skips
+  that file's replacement and contributes 2. Treat nonempty
+  `Write::write -> Ok(0)` as `WriteZero`. Before return, checked-flush
+  stdout and stderr; tolerate only `BrokenPipe`.
+
+- **R-M3-12 (fail-closed atomic replacement):** the loaded target and
+  validated output form one origin-bound `ValidatedEdit`. Input and final
+  no-follow checks require regular kind, link count one (R-M3-4), stable
+  platform identity, exact bytes, and complete platform `Permissions`.
+  Sibling temporary lifecycle: (1) collision-safe exclusive create with
+  initial access no broader than owner-only (`0o600` on Darwin; the process
+  umask may only clear those mode bits), producing `CreatedTemporaryFile`;
+  (2) bind handle/path identity, link count, restrictive access, expected
+  bytes, and expected final permissions → `BoundTemporaryFile`; (3) write all
+  bytes and flush; (4) apply complete captured target `Permissions` through
+  the bound handle; (5) sync after permissions are final; (6) immediately
+  no-follow revalidate target and temporary; (7) rename only if every proof
+  still matches. Applying FINAL target permissions before writing is
+  forbidden. Target permission drift is `TargetChanged`; temporary permission
+  drift is `TemporaryChanged`; neither renames. Cleanup may unlink a
+  temporary only through identity-conditional or handle-bound operations.
+  Captured metadata is the exact complete `Permissions` value only;
+  ownership, ACLs, xattrs, flags, and other inode metadata are intentionally
+  not preserved. The two final recheck-to-rename intervals are best-effort:
+  detection is claimed only through each completed recheck. Exact host is
+  aarch64-apple-darwin.
+
+- **R-M3-13 (source coordinates, printer reservation, panic safety):**
+  preserve fallible `SourceFile` construction, private coherent state,
+  `u32::MAX` byte limit, and `NonZeroU64` coordinates. Named
+  `SourceFileInput { id, name, text }` is the only constructor boundary
+  (positional name/text cannot be silently swapped). Raw coordinate lookup
+  validates source length and UTF-8 boundaries before yielding a source-bound
+  `SourcePosition`; invalid offsets are `SourcePositionError` (beyond end or
+  not a UTF-8 boundary), never silent EOF/rounding. Only the private
+  diagnostic-rendering path may clamp. Premeasure printer output with checked
+  arithmetic and fallibly reserve the final buffer before emission; size or
+  reservation refusal is an actionable phase error (exit 2), not panic/abort/
+  101. That source-index reservation and the premeasured printer-output
+  reservation are the complete M3 allocation-failure contract; other
+  allocator exhaustion remains outside the converted-error guarantee.
+  Formatter and outer CLI managed work use 64-MiB workers. One process-wide
+  panic-hook dispatcher; thread-local marker suppresses hook output only for
+  marked workers. Managed panics exit 2 with one terminal-safe refusal and no
+  default `thread ... panicked` record.
+
+- **R-M3-14 (shared operator table and parse provenance):** one crate-private
+  operator table owns token, AST kind, spelling, precedence, associativity,
+  and Pratt binding powers. Parser Pratt logic, the post-`?` diagnostic set,
+  and formatter parenthesization consume it (behavior-preserving extraction).
+  `lex` alone constructs `LexOutput` with a private exact-source origin
+  `(FileId, name, bytes)` and indivisible tokens/trivia/diagnostics.
+  `parse` verifies exact origin and empty diagnostics before indexing;
+  mismatches return typed `ParseInputError` (no panic, no `ParseOutput`); on
+  success the verified witness transfers into parser-only-constructible
+  `ParseOutput`. Same-id space-versus-tab laundering cannot produce a
+  `ParseOutput` claiming the wrong source.
 
 ## Dependencies
 

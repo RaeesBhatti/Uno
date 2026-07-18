@@ -647,3 +647,356 @@ pub enum ListRest {
     /// `[x, ..._]`.
     Wildcard(Span),
 }
+
+// ═══════════════════════════ span utilities ═══════════════════════════
+
+/// Clear every nested span in a module while preserving all non-span data and
+/// vector order. Crate-private comparator substrate for the formatter.
+pub(crate) fn strip_spans(module: &mut Module) {
+    for imp in &mut module.imports {
+        strip_span(&mut imp.span);
+        strip_string_lit(&mut imp.path);
+        match &mut imp.kind {
+            ImportKind::Plain => {}
+            ImportKind::Alias(n) => strip_lower(n),
+            ImportKind::Named(items) => {
+                for item in items {
+                    match item {
+                        ImportItem::Type(n) | ImportItem::Ctor(n) => strip_upper(n),
+                    }
+                }
+            }
+        }
+    }
+    for decl in &mut module.decls {
+        strip_decl(decl);
+    }
+}
+
+fn strip_span(span: &mut Span) {
+    span.start = 0;
+    span.end = 0;
+    // file id retained — equality of structure does not depend on it when both
+    // sides come from the same file comparison path; zero the file too so
+    // reconstructed candidates compare equal.
+    span.file = crate::diag::FileId(0);
+}
+
+fn strip_lower(n: &mut LowerName) {
+    strip_span(&mut n.span);
+}
+
+fn strip_upper(n: &mut UpperName) {
+    strip_span(&mut n.span);
+}
+
+fn strip_string_lit(s: &mut StringLit) {
+    strip_span(&mut s.span);
+}
+
+fn strip_doc(docs: &mut [DocLine]) {
+    for d in docs {
+        strip_span(&mut d.span);
+    }
+}
+
+fn strip_decl(decl: &mut Decl) {
+    match decl {
+        Decl::Function(f) => {
+            strip_span(&mut f.span);
+            strip_doc(&mut f.doc);
+            strip_lower(&mut f.name);
+            for g in &mut f.generics {
+                strip_upper(g);
+            }
+            for p in &mut f.params {
+                strip_span(&mut p.span);
+                strip_lower(&mut p.label);
+                strip_type(&mut p.ty);
+            }
+            if let Some(rt) = &mut f.return_type {
+                strip_type(rt);
+            }
+            strip_block(&mut f.body);
+        }
+        Decl::TypeAdt(t) => {
+            strip_span(&mut t.span);
+            strip_doc(&mut t.doc);
+            strip_upper(&mut t.name);
+            for g in &mut t.generics {
+                strip_upper(g);
+            }
+            for c in &mut t.ctors {
+                strip_ctor(c);
+            }
+        }
+        Decl::TypeAbstract(t) => {
+            strip_span(&mut t.span);
+            strip_doc(&mut t.doc);
+            strip_upper(&mut t.name);
+            for g in &mut t.generics {
+                strip_upper(g);
+            }
+            strip_type(&mut t.underlying);
+        }
+        Decl::Let(l) => {
+            strip_span(&mut l.span);
+            strip_doc(&mut l.doc);
+            strip_lower(&mut l.name);
+            if let Some(a) = &mut l.annotation {
+                strip_type(a);
+            }
+            strip_expr(&mut l.value);
+        }
+        Decl::Extern(e) => {
+            strip_span(&mut e.span);
+            strip_doc(&mut e.doc);
+            strip_string_lit(&mut e.module);
+            for f in &mut e.fns {
+                strip_span(&mut f.span);
+                strip_doc(&mut f.doc);
+                strip_lower(&mut f.foreign_name);
+                if let Some(r) = &mut f.rename {
+                    strip_lower(r);
+                }
+                for p in &mut f.params {
+                    strip_span(&mut p.span);
+                    strip_lower(&mut p.label);
+                    strip_type(&mut p.ty);
+                }
+                strip_type(&mut f.return_type);
+            }
+        }
+        Decl::Test(t) => {
+            strip_span(&mut t.span);
+            strip_doc(&mut t.doc);
+            strip_string_lit(&mut t.name);
+            strip_block(&mut t.body);
+        }
+    }
+}
+
+fn strip_ctor(c: &mut Ctor) {
+    strip_span(&mut c.span);
+    strip_upper(&mut c.name);
+    match &mut c.kind {
+        CtorKind::Shape(fields) => {
+            for f in fields {
+                strip_span(&mut f.span);
+                strip_lower(&mut f.name);
+                strip_type(&mut f.ty);
+            }
+        }
+        CtorKind::Payload(t) => strip_type(t),
+        CtorKind::Nullary => {}
+    }
+}
+
+fn strip_type(t: &mut TypeExpr) {
+    strip_span(&mut t.span);
+    match &mut t.kind {
+        TypeExprKind::Named { name, args } => {
+            strip_upper(name);
+            for a in args {
+                strip_type(a);
+            }
+        }
+        TypeExprKind::Record(fields) => {
+            for f in fields {
+                strip_span(&mut f.span);
+                strip_lower(&mut f.name);
+                strip_type(&mut f.ty);
+            }
+        }
+        TypeExprKind::Function { params, ret } => {
+            for p in params {
+                strip_type(p);
+            }
+            strip_type(ret);
+        }
+        TypeExprKind::Nil => {}
+    }
+}
+
+fn strip_expr(e: &mut Expr) {
+    strip_span(&mut e.span);
+    match &mut e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Nil
+        | ExprKind::Var(_)
+        | ExprKind::CtorName(_) => {}
+        ExprKind::Template(t) => {
+            if let Some(tag) = &mut t.tag {
+                match tag {
+                    TemplateTag::Bare(n) => strip_lower(n),
+                    TemplateTag::Qualified { module, name } => {
+                        strip_lower(module);
+                        strip_lower(name);
+                    }
+                }
+            }
+            strip_span(&mut t.head.span);
+            for (hole, text) in &mut t.rest {
+                strip_expr(hole);
+                strip_span(&mut text.span);
+            }
+        }
+        ExprKind::Field { base, name } | ExprKind::OptField { base, name } => {
+            strip_expr(base);
+            strip_lower(name);
+        }
+        ExprKind::Record(items) => {
+            for item in items {
+                match item {
+                    RecordItem::Field { name, value } => {
+                        strip_lower(name);
+                        strip_expr(value);
+                    }
+                    RecordItem::Spread(v) => strip_expr(v),
+                }
+            }
+        }
+        ExprKind::List(els) => {
+            for el in els {
+                strip_expr(el);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            strip_expr(callee);
+            for a in args {
+                match a {
+                    Arg::Labeled { label, value } => {
+                        strip_lower(label);
+                        strip_expr(value);
+                    }
+                    Arg::Bare(v) | Arg::Spread(v) => strip_expr(v),
+                }
+            }
+        }
+        ExprKind::Lambda { params, body } => {
+            for p in params {
+                strip_span(&mut p.span);
+                strip_lower(&mut p.name);
+                if let Some(a) = &mut p.annotation {
+                    strip_type(a);
+                }
+            }
+            strip_expr(body);
+        }
+        ExprKind::Block(b) => strip_block(b),
+        ExprKind::If(i) => strip_if(i),
+        ExprKind::Match { scrutinee, arms } => {
+            strip_expr(scrutinee);
+            for arm in arms {
+                strip_span(&mut arm.span);
+                strip_pattern(&mut arm.pattern);
+                if let Some(g) = &mut arm.guard {
+                    strip_expr(g);
+                }
+                strip_expr(&mut arm.body);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
+            strip_expr(lhs);
+            strip_expr(rhs);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Propagate(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Return(operand)
+        | ExprKind::Panic(operand)
+        | ExprKind::Assert(operand)
+        | ExprKind::Inspect(operand) => strip_expr(operand),
+    }
+}
+
+fn strip_if(i: &mut IfExpr) {
+    strip_expr(&mut i.cond);
+    strip_block(&mut i.then);
+    if let Some(e) = &mut i.else_ {
+        match e {
+            ElseBranch::Block(b) => strip_block(b),
+            ElseBranch::If(inner) => strip_if(inner),
+        }
+    }
+}
+
+fn strip_block(b: &mut Block) {
+    strip_span(&mut b.span);
+    for item in &mut b.items {
+        match item {
+            BlockItem::Let(l) => {
+                strip_span(&mut l.span);
+                match &mut l.lhs {
+                    LetLhs::Name(n) => strip_lower(n),
+                    LetLhs::Record(r) => strip_record_pattern(r),
+                    LetLhs::Ctor(c) => strip_ctor_pattern(c),
+                }
+                if let Some(a) = &mut l.annotation {
+                    strip_type(a);
+                }
+                strip_expr(&mut l.value);
+            }
+            BlockItem::Expr(e) => strip_expr(e),
+        }
+    }
+}
+
+fn strip_pattern(p: &mut Pattern) {
+    strip_span(&mut p.span);
+    match &mut p.kind {
+        PatternKind::Wildcard | PatternKind::Binding(_) | PatternKind::Literal(_) => {}
+        PatternKind::Ctor(c) => strip_ctor_pattern(c),
+        PatternKind::Record(r) => strip_record_pattern(r),
+        PatternKind::List(l) => {
+            for e in &mut l.elements {
+                strip_pattern(e);
+            }
+            if let Some(r) = &mut l.rest {
+                match r {
+                    ListRest::Binding(n) => strip_lower(n),
+                    ListRest::Wildcard(s) => strip_span(s),
+                }
+            }
+        }
+        PatternKind::As { inner, name } => {
+            strip_pattern(inner);
+            strip_lower(name);
+        }
+    }
+}
+
+fn strip_ctor_pattern(c: &mut CtorPattern) {
+    strip_span(&mut c.span);
+    strip_upper(&mut c.ctor);
+    for a in &mut c.args {
+        match a {
+            CtorPatternArg::Named { name, pattern } => {
+                strip_lower(name);
+                strip_pattern(pattern);
+            }
+            CtorPatternArg::Bare(p) => strip_pattern(p),
+        }
+    }
+}
+
+fn strip_record_pattern(r: &mut RecordPattern) {
+    strip_span(&mut r.span);
+    for f in &mut r.fields {
+        match f {
+            RecordFieldPattern::Pun(n) => strip_lower(n),
+            RecordFieldPattern::Named { name, pattern } => {
+                strip_lower(name);
+                strip_pattern(pattern);
+            }
+        }
+    }
+}

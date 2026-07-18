@@ -9,11 +9,102 @@
 use crate::diag::{Code, Diagnostic, FileId, SourceFile, Span, is_invisible};
 use crate::token::{Token, TokenKind, keyword};
 
-/// Everything the lexer produces for one file.
+/// First exact origin difference between a lexer product and a SourceFile.
+/// Crate-private implementation detail (R-M3-14 / AGENTS.md law 7); the
+/// stable public error surface is `parser::ParseInputErrorKind`.
+///
+/// ```compile_fail
+/// use ono::lexer::ParseOriginMismatch;
+/// let _ = ParseOriginMismatch::FileId;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseOriginMismatch {
+    FileId,
+    Name,
+    Bytes,
+}
+
+/// Exact source origin carried by a lexer product (R-M2-21 / R-M3-14).
+/// Private fields: `FileId` + name + exact source bytes, not a hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExactSourceOrigin {
+    file_id: FileId,
+    name: std::ffi::OsString,
+    bytes: String,
+}
+
+impl ExactSourceOrigin {
+    pub(crate) fn from_file(file: &SourceFile) -> Self {
+        ExactSourceOrigin {
+            file_id: file.id(),
+            name: file.name().to_os_string(),
+            bytes: file.text().to_string(),
+        }
+    }
+
+    pub(crate) fn matches_file(&self, file: &SourceFile) -> Result<(), ParseOriginMismatch> {
+        if self.file_id != file.id() {
+            return Err(ParseOriginMismatch::FileId);
+        }
+        if self.name.as_os_str() != file.name() {
+            return Err(ParseOriginMismatch::Name);
+        }
+        if self.bytes != file.text() {
+            return Err(ParseOriginMismatch::Bytes);
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn file_id(&self) -> FileId {
+        self.file_id
+    }
+}
+
+/// Everything the lexer produces for one file. Indivisible private product:
+/// tokens, trivia, diagnostics, and exact-source origin (R-M3-14).
+///
+/// ```compile_fail
+/// use ono::diag::{FileId, SourceFile, SourceFileInput};
+/// use ono::lexer;
+/// let file = SourceFile::new(SourceFileInput {
+///     id: FileId(0),
+///     name: "t.ono".into(),
+///     text: "let x = 1\n".into(),
+/// }).unwrap();
+/// let mut lexed = lexer::lex(&file);
+/// lexed.diagnostics().clear();
+/// ```
 pub struct LexOutput {
-    pub tokens: Vec<Token>,
-    pub trivia: Vec<Trivia>,
-    pub diagnostics: Vec<Diagnostic>,
+    tokens: Vec<Token>,
+    trivia: Vec<Trivia>,
+    diagnostics: Vec<Diagnostic>,
+    origin: ExactSourceOrigin,
+}
+
+impl LexOutput {
+    pub fn tokens(&self) -> &[Token] {
+        &self.tokens
+    }
+
+    pub fn trivia(&self) -> &[Trivia] {
+        &self.trivia
+    }
+
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    pub(crate) fn origin(&self) -> &ExactSourceOrigin {
+        &self.origin
+    }
+
+    /// Consume the product into owned parts for the parser only.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (Vec<Token>, Vec<Trivia>, Vec<Diagnostic>, ExactSourceOrigin) {
+        (self.tokens, self.trivia, self.diagnostics, self.origin)
+    }
 }
 
 /// First-class trivia entry: a span plus a kind. Doc-ness is recorded here —
@@ -36,11 +127,13 @@ pub enum TriviaKind {
 
 /// Lex one file. Taking the [`SourceFile`] itself (not a loose
 /// `(FileId, &str)` pair) makes an id/text mismatch with the file used for
-/// diagnostic rendering unrepresentable (CLAUDE.md law 1), and
-/// `SourceFile::new` has already asserted the u32-span-offset precondition,
+/// diagnostic rendering unrepresentable (AGENTS.md law 1), and
+/// `SourceFile::new` has already validated the u32-span-offset precondition,
 /// so every `as u32` offset cast below is justified by construction.
 pub fn lex(file: &SourceFile) -> LexOutput {
-    Lexer::new(file.id, &file.text).run()
+    let mut out = Lexer::new(file.id(), file.text()).run();
+    out.origin = ExactSourceOrigin::from_file(file);
+    out
 }
 
 /// §3.1 — Int literals must fit in ±(2^53 − 1).
@@ -146,6 +239,12 @@ impl<'a> Lexer<'a> {
             tokens,
             trivia: self.trivia,
             diagnostics: self.diags,
+            // `lex` overwrites with the exact SourceFile origin (name + bytes).
+            origin: ExactSourceOrigin {
+                file_id: self.file,
+                name: std::ffi::OsString::new(),
+                bytes: String::new(),
+            },
         }
     }
 
@@ -1144,27 +1243,33 @@ fn camel_hint(text: &str, pascal: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diag::SourceFileInput;
     use crate::token::TokenKind as K;
 
     fn out(src: &str) -> LexOutput {
-        lex(&SourceFile::new(FileId(0), "test.ono".into(), src.into()))
+        lex(&SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "test.ono".into(),
+            text: src.into(),
+        })
+        .expect("small test source"))
     }
 
     /// Token kinds, Eof dropped; asserts zero diagnostics.
     fn kinds_ok(src: &str) -> Vec<K> {
         let o = out(src);
         assert!(
-            o.diagnostics.is_empty(),
+            o.diagnostics().is_empty(),
             "unexpected diagnostics for {src:?}: {:?}",
-            o.diagnostics
+            o.diagnostics()
         );
-        let mut v: Vec<K> = o.tokens.into_iter().map(|t| t.kind).collect();
+        let mut v: Vec<K> = o.tokens().iter().map(|t| t.kind.clone()).collect();
         assert_eq!(v.pop(), Some(K::Eof));
         v
     }
 
     fn diags(src: &str) -> Vec<Diagnostic> {
-        out(src).diagnostics
+        out(src).diagnostics().to_vec()
     }
 
     fn lower(s: &str) -> K {
@@ -1346,9 +1451,9 @@ mod tests {
         for t in toks {
             let src = format!("a\n  {t} b\n");
             let o = out(&src);
-            assert!(o.diagnostics.is_empty(), "{t}: {:?}", o.diagnostics);
+            assert!(o.diagnostics().is_empty(), "{t}: {:?}", o.diagnostics());
             assert!(
-                !matches!(o.tokens[1].kind, K::Newline),
+                !matches!(o.tokens()[1].kind, K::Newline),
                 "leading `{t}` must join the previous line"
             );
         }
@@ -1381,7 +1486,7 @@ mod tests {
             let src = format!("a\n{t} b\n");
             let o = out(&src);
             assert!(
-                matches!(o.tokens[1].kind, K::Newline),
+                matches!(o.tokens()[1].kind, K::Newline),
                 "leading `{t}` must NOT join"
             );
         }
@@ -1427,10 +1532,10 @@ mod tests {
         // range errors with no Int token and no panic.
         for src in ["123456789012345678901234567890", "0xFFFFFFFFFFFFFFFFFFFF"] {
             let o = out(src);
-            assert_eq!(o.diagnostics.len(), 1, "{src}");
-            assert_eq!(o.diagnostics[0].code, Code::E0005, "{src}");
+            assert_eq!(o.diagnostics().len(), 1, "{src}");
+            assert_eq!(o.diagnostics()[0].code, Code::E0005, "{src}");
             assert!(
-                !o.tokens.iter().any(|t| matches!(t.kind, K::Int(_))),
+                !o.tokens().iter().any(|t| matches!(t.kind, K::Int(_))),
                 "{src} must not produce an Int token"
             );
         }
@@ -1491,19 +1596,19 @@ mod tests {
         // error plus a live identifier token.
         for (src, end) in [("0xG", 3), ("0xzz", 4)] {
             let o = out(src);
-            assert_eq!(o.diagnostics.len(), 1, "{src}: {:?}", o.diagnostics);
-            assert_eq!(o.diagnostics[0].code, Code::E0006, "{src}");
+            assert_eq!(o.diagnostics().len(), 1, "{src}: {:?}", o.diagnostics());
+            assert_eq!(o.diagnostics()[0].code, Code::E0006, "{src}");
             assert_eq!(
-                (o.diagnostics[0].span.start, o.diagnostics[0].span.end),
+                (o.diagnostics()[0].span.start, o.diagnostics()[0].span.end),
                 (0, end),
                 "{src}"
             );
             assert!(
-                !o.tokens
+                !o.tokens()
                     .iter()
                     .any(|t| matches!(t.kind, K::LowerIdent(_) | K::UpperIdent(_))),
                 "{src} must not leave a live identifier: {:?}",
-                o.tokens
+                o.tokens()
             );
         }
     }
@@ -1600,8 +1705,8 @@ mod tests {
     #[test]
     fn non_ascii_letters_are_unknown_characters() {
         let o = out("café");
-        assert_eq!(o.diagnostics[0].code, Code::E0001);
-        assert_eq!(o.tokens[0].kind, lower("caf"));
+        assert_eq!(o.diagnostics()[0].code, Code::E0001);
+        assert_eq!(o.tokens()[0].kind, lower("caf"));
     }
 
     // ── templates (§2.3) ───────────────────────────────────────────────
@@ -1795,11 +1900,11 @@ mod tests {
     #[test]
     fn doc_comment_trivia_has_distinct_kind() {
         let o = out("/// the docs\nlet x = 1\n");
-        assert_eq!(o.trivia.len(), 1);
-        assert_eq!(o.trivia[0].kind, TriviaKind::DocComment);
-        assert_eq!((o.trivia[0].span.start, o.trivia[0].span.end), (0, 12));
+        assert_eq!(o.trivia().len(), 1);
+        assert_eq!(o.trivia()[0].kind, TriviaKind::DocComment);
+        assert_eq!((o.trivia()[0].span.start, o.trivia()[0].span.end), (0, 12));
         let o = out("// plain\nlet x = 1\n");
-        assert_eq!(o.trivia[0].kind, TriviaKind::Comment);
+        assert_eq!(o.trivia()[0].kind, TriviaKind::Comment);
     }
 
     #[test]
@@ -1828,10 +1933,10 @@ mod tests {
     #[test]
     fn comment_then_blank_line_in_source_order() {
         let o = out("// c\n\nlet x = 1\n");
-        let kinds: Vec<TriviaKind> = o.trivia.iter().map(|t| t.kind).collect();
+        let kinds: Vec<TriviaKind> = o.trivia().iter().map(|t| t.kind).collect();
         assert_eq!(kinds, vec![TriviaKind::Comment, TriviaKind::BlankLine]);
-        assert_eq!((o.trivia[0].span.start, o.trivia[0].span.end), (0, 4));
-        assert_eq!((o.trivia[1].span.start, o.trivia[1].span.end), (5, 6));
+        assert_eq!((o.trivia()[0].span.start, o.trivia()[0].span.end), (0, 4));
+        assert_eq!((o.trivia()[1].span.start, o.trivia()[1].span.end), (5, 6));
     }
 
     // ── CRLF, BOM, lone \r (DECISIONS.md) ──────────────────────────────
@@ -1858,10 +1963,16 @@ mod tests {
     #[test]
     fn lone_cr_inside_string_hints_at_unicode_escape() {
         let o = out("\"a\rb\"");
-        assert_eq!(o.diagnostics[0].code, Code::E0001);
-        assert!(o.diagnostics[0].hint.as_deref().unwrap().contains("\\u{D}"));
+        assert_eq!(o.diagnostics()[0].code, Code::E0001);
+        assert!(
+            o.diagnostics()[0]
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("\\u{D}")
+        );
         // The stray CR is not silently kept as a payload byte.
-        assert_eq!(o.tokens[0].kind, K::Str("ab".into()));
+        assert_eq!(o.tokens()[0].kind, K::Str("ab".into()));
     }
 
     // ── negative space: strings & escapes ──────────────────────────────
@@ -1934,19 +2045,19 @@ mod tests {
         // body words must not survive as live tokens.
         let src = "/* see §4 for details */";
         let o = out(src);
-        assert_eq!(o.diagnostics.len(), 1, "{:?}", o.diagnostics);
-        assert_eq!(o.diagnostics[0].code, Code::E0008);
+        assert_eq!(o.diagnostics().len(), 1, "{:?}", o.diagnostics());
+        assert_eq!(o.diagnostics()[0].code, Code::E0008);
         assert_eq!(
-            (o.diagnostics[0].span.start, o.diagnostics[0].span.end),
+            (o.diagnostics()[0].span.start, o.diagnostics()[0].span.end),
             (0, src.len() as u32)
         );
-        assert_eq!(o.tokens.len(), 1, "{:?}", o.tokens); // Eof only
+        assert_eq!(o.tokens().len(), 1, "{:?}", o.tokens()); // Eof only
         // A closing `*/` on a later line still ends the comment (the user
         // meant it all as a comment), and code after it lexes normally.
         let o = out("/* a\nb */ let x = 1\n");
-        assert_eq!(o.diagnostics.len(), 1, "{:?}", o.diagnostics);
-        assert_eq!(o.diagnostics[0].code, Code::E0008);
-        assert_eq!(o.tokens[0].kind, K::Let);
+        assert_eq!(o.diagnostics().len(), 1, "{:?}", o.diagnostics());
+        assert_eq!(o.diagnostics()[0].code, Code::E0008);
+        assert_eq!(o.tokens()[0].kind, K::Let);
     }
 
     #[test]
@@ -2042,15 +2153,15 @@ mod tests {
             .iter()
             .filter(|t| t.kind == TriviaKind::BlankLine)
             .collect();
-        assert_eq!(blanks.len(), 2, "{:?}", o.trivia);
+        assert_eq!(blanks.len(), 2, "{:?}", o.trivia());
         assert_eq!((blanks[0].span.start, blanks[0].span.end), (2, 3));
         assert_eq!((blanks[1].span.start, blanks[1].span.end), (5, 6));
         // A minimal error-only line records no BlankLine at all.
         let o = out("a\n;\nb\n");
         assert!(
-            o.trivia.iter().all(|t| t.kind != TriviaKind::BlankLine),
+            o.trivia().iter().all(|t| t.kind != TriviaKind::BlankLine),
             "{:?}",
-            o.trivia
+            o.trivia()
         );
     }
 
@@ -2058,7 +2169,7 @@ mod tests {
     fn errors_do_not_stop_the_lexer() {
         // The unknown character is skipped and later tokens still lex.
         let o = out("a ; b");
-        let k: Vec<K> = o.tokens.into_iter().map(|t| t.kind).collect();
+        let k: Vec<K> = o.tokens().iter().map(|t| t.kind.clone()).collect();
         assert_eq!(k, vec![lower("a"), lower("b"), K::Eof]);
     }
 
@@ -2089,9 +2200,14 @@ mod tests {
         use crate::diag::SourceFile;
         let src = "`abc\ndef";
         let o = out(src);
-        assert_eq!(o.diagnostics[0].code, Code::E0009);
-        let f = SourceFile::new(FileId(0), "t.ono".into(), src.into());
-        let rendered = f.render(&o.diagnostics[0]);
+        assert_eq!(o.diagnostics()[0].code, Code::E0009);
+        let f = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "t.ono".into(),
+            text: src.into(),
+        })
+        .expect("small test source");
+        let rendered = f.render(&o.diagnostics()[0]);
         assert!(rendered.contains("^^^^"), "{rendered}");
     }
 }

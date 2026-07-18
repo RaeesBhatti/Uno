@@ -53,10 +53,14 @@ impl<'a> Parser<'a> {
         // Prefix forms (level 2): operand parsed at rbp 19 so level-1 postfix
         // binds inside (`!x.f` = `!(x.f)`) but level-11 `?` does not
         // (`await t?` = `(await t)?`).
+        //
+        // Clear `lambda_body_root` before prefix operand recursion so only the
+        // body's immediate parenthesized record may alias depth (R-M3-9). The
+        // flag is restored on every success and error exit of the operand.
         let mut lhs = match &self.peek().kind {
             TokenKind::Bang => {
                 let start = self.bump().span;
-                let operand = self.expr_bp(19)?;
+                let operand = self.prefix_operand()?;
                 Expr {
                     span: span_join(start, operand.span),
                     kind: ExprKind::Unary {
@@ -67,7 +71,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Minus => {
                 let start = self.bump().span;
-                let operand = self.expr_bp(19)?;
+                let operand = self.prefix_operand()?;
                 Expr {
                     span: span_join(start, operand.span),
                     kind: ExprKind::Unary {
@@ -78,7 +82,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Await => {
                 let start = self.bump().span;
-                let operand = self.expr_bp(19)?;
+                let operand = self.prefix_operand()?;
                 Expr {
                     span: span_join(start, operand.span),
                     kind: ExprKind::Await(Box::new(operand)),
@@ -475,7 +479,24 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    /// Parse a prefix operand at rbp 19, clearing lambda body-root alias so a
+    /// descendant `({ … })` under `!` / `-` / `await` cannot steal the direct
+    /// record-body depth alias (R-M3-9).
+    ///
+    /// The flag is **not** restored: after a prefix, the lambda body root is no
+    /// longer an immediate parenthesized record, so a later infix RHS must not
+    /// inherit the alias (e.g. `!z + ({})`).
+    fn prefix_operand(&mut self) -> PResult<Expr> {
+        self.lambda_body_root = false;
+        self.expr_bp(19)
+    }
+
     fn primary(&mut self) -> PResult<Expr> {
+        // Clarity-group alias applies only when the lambda body root itself
+        // is a parenthesized record; clear for every other primary.
+        if !matches!(self.peek().kind, TokenKind::LParen) {
+            self.lambda_body_root = false;
+        }
         match &self.peek().kind {
             TokenKind::Int(n) => {
                 let n = *n;
@@ -698,7 +719,22 @@ impl<'a> Parser<'a> {
                     Some("write `() => …` for a zero-parameter lambda".into()),
                 ));
             }
-            let inner = p.expr_bp(0)?;
+            // R-M3-9: only the mandatory record-bodied-lambda clarity group
+            // `({ … })` aliases the record's one R-M2-18 depth unit. An
+            // ordinary parenthesized record `({})` takes a group depth frame
+            // plus the interior `expr_bp` so 498 lists around it fail while
+            // 498 ungrouped `{}` stay clean. Non-record groups keep a single
+            // `expr_bp` frame so the 499/500 pure-group boundary holds.
+            let is_record = matches!(p.peek().kind, TokenKind::LBrace) && p.is_record_open();
+            let alias = p.lambda_body_root && is_record;
+            p.lambda_body_root = false;
+            let inner = if alias {
+                p.expr_bp_inner(0)?
+            } else if is_record {
+                p.with_depth(start, |p| p.expr_bp(0))?
+            } else {
+                p.expr_bp(0)?
+            };
             let end_tok = p.expect(&TokenKind::RParen, "to close a parenthesized expression")?;
             // Span of the group includes the parens. Kind stays the inner
             // expression (AST has no paren node); record the span so
@@ -805,7 +841,15 @@ impl<'a> Parser<'a> {
         })?;
         self.expect(&TokenKind::FatArrow, "after lambda parameters")?;
         // Body at bp 0: extends to the construct's end (§1.4).
-        let body = self.expr_bp(0)?;
+        // Mark body root so a clarity group `({ … })` can alias the record's
+        // single R-M2-18 depth unit (R-M3-9); ordinary groups do not alias.
+        // Always clear on success and error so a failed body cannot leak into
+        // a following declaration's depth accounting.
+        let saved_root = self.lambda_body_root;
+        self.lambda_body_root = true;
+        let body_result = self.expr_bp(0);
+        self.lambda_body_root = saved_root;
+        let body = body_result?;
         Ok(Expr {
             span: span_join(start, body.span),
             kind: ExprKind::Lambda {
@@ -1413,28 +1457,14 @@ enum InfixOp {
     Pipe(PipeOp),
 }
 
-/// Binding powers per §1.4 table. Returns `(lbp, rbp, op)`.
+/// Binding powers from the shared operator table (R-M3-14). Returns `(lbp, rbp, op)`.
 fn infix_info(kind: &TokenKind) -> Option<(u8, u8, InfixOp)> {
-    Some(match kind {
-        TokenKind::Star => (17, 18, InfixOp::Binary(BinaryOp::Mul)),
-        TokenKind::Slash => (17, 18, InfixOp::Binary(BinaryOp::Div)),
-        TokenKind::Percent => (17, 18, InfixOp::Binary(BinaryOp::Rem)),
-        TokenKind::Plus => (15, 16, InfixOp::Binary(BinaryOp::Add)),
-        TokenKind::Minus => (15, 16, InfixOp::Binary(BinaryOp::Sub)),
-        TokenKind::Lt => (13, 14, InfixOp::Binary(BinaryOp::Lt)),
-        TokenKind::Le => (13, 14, InfixOp::Binary(BinaryOp::Le)),
-        TokenKind::Gt => (13, 14, InfixOp::Binary(BinaryOp::Gt)),
-        TokenKind::Ge => (13, 14, InfixOp::Binary(BinaryOp::Ge)),
-        TokenKind::EqEq => (11, 12, InfixOp::Binary(BinaryOp::Eq)),
-        TokenKind::NotEq => (11, 12, InfixOp::Binary(BinaryOp::Ne)),
-        TokenKind::AmpAmp => (9, 10, InfixOp::Binary(BinaryOp::And)),
-        TokenKind::PipePipe => (7, 8, InfixOp::Binary(BinaryOp::Or)),
-        // `??` RIGHT-assoc: lbp 6, rbp 5.
-        TokenKind::QuestionQuestion => (6, 5, InfixOp::Binary(BinaryOp::Coalesce)),
-        TokenKind::PipeGt => (3, 4, InfixOp::Pipe(PipeOp::Pipe)),
-        TokenKind::PipeQGt => (3, 4, InfixOp::Pipe(PipeOp::OptPipe)),
-        _ => return None,
-    })
+    let info = crate::operator::infix_operator_for_token(kind)?;
+    let op = match info.kind {
+        crate::operator::InfixOperatorKind::Binary(b) => InfixOp::Binary(b),
+        crate::operator::InfixOperatorKind::Pipe(p) => InfixOp::Pipe(p),
+    };
+    Some((info.lbp(), info.rbp(), op))
 }
 
 /// Tokens that are E0016 after an unparenthesized postfix `?` (R-M2-16),
@@ -1442,8 +1472,7 @@ fn infix_info(kind: &TokenKind) -> Option<(u8, u8, InfixOp)> {
 /// from the Pratt infix table so a new operator cannot silently end the
 /// expression; plus level-1 postfix `.` / `?.`.
 fn is_e0016_after_question(kind: &TokenKind) -> bool {
-    infix_info(kind).is_some()
-        || matches!(kind, TokenKind::Dot | TokenKind::QuestionDot)
+    infix_info(kind).is_some() || matches!(kind, TokenKind::Dot | TokenKind::QuestionDot)
 }
 
 impl<'a> Parser<'a> {
@@ -1506,10 +1535,10 @@ mod tests {
         BinaryOp, BlockItem, ElseBranch, ExprKind, LetLhs, PatternKind, PipeOp, RecordItem,
         TemplateTag, TypeExprKind, UnaryOp,
     };
-    use crate::diag::{Code, FileId, SourceFile};
+    use crate::diag::{Code, FileId, SourceFile, SourceFileInput};
     use crate::lexer::lex;
-    use crate::parser::test_util::*;
     use crate::parser::Parser;
+    use crate::parser::test_util::*;
 
     // ─────────────────────────── T4: expressions ───────────────────────────
 
@@ -2819,9 +2848,14 @@ mod tests {
         // R-M2-9 Body position: record-classified `{}` → E0017, NO `{ Nil }` hint.
         // (T6 wires function/test bodies here; unit-tested now so BlockPos::Body
         // is live and the wording is pinned.)
-        let file = SourceFile::new(FileId(0), "test.ono".into(), "{}".into());
+        let file = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "test.ono".into(),
+            text: "{}".into(),
+        })
+        .expect("small test source");
         let lexed = lex(&file);
-        assert!(lexed.diagnostics.is_empty());
+        assert!(lexed.diagnostics().is_empty());
         let mut p = Parser::new(&file, lexed);
         let err = p.required_block(BlockPos::Body);
         assert!(err.is_err());
@@ -2837,5 +2871,190 @@ mod tests {
             "Body position must not carry the branch `{{ Nil }}` hint, got {:?}",
             p.diags[0].hint
         );
+    }
+
+    #[test]
+    fn lambda_body_root_does_not_alias_under_prefix() {
+        // R-M3-9: only a lambda body's immediate parenthesized record may alias
+        // depth. With 496 nested lists, a direct clarity form stays clean while
+        // `!` / `-` / `await` around `({ … })` each take an extra group frame
+        // and hit E0024.
+        let handle = std::thread::Builder::new()
+            .name("lambda-prefix-depth".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                fn parse_diags(src: &str) -> Vec<crate::diag::Diagnostic> {
+                    let file = SourceFile::new(SourceFileInput {
+                        id: FileId(0),
+                        name: "d.ono".into(),
+                        text: src.into(),
+                    })
+                    .unwrap();
+                    let lexed = lex(&file);
+                    assert!(lexed.diagnostics().is_empty(), "lex dirty");
+                    crate::parser::parse(&file, lexed)
+                        .expect("origin-matched parse")
+                        .diagnostics()
+                        .to_vec()
+                }
+                let nest = |n: usize, inner: &str| {
+                    format!("let x = {}{}{}\n", "[".repeat(n), inner, "]".repeat(n))
+                };
+                let direct = "(y) => ({ value: y })";
+                let not_form = "(y) => !({ value: y })";
+                let neg_form = "(y) => -({ value: y })";
+                let await_form = "(y) => await ({ value: y })";
+
+                let d_direct = parse_diags(&nest(496, direct));
+                assert!(
+                    !d_direct.iter().any(|d| d.code == Code::E0024),
+                    "496 direct clarity form must stay clean, got {d_direct:?}"
+                );
+                for (label, form) in [("!", not_form), ("-", neg_form), ("await", await_form)] {
+                    let diags = parse_diags(&nest(496, form));
+                    assert!(
+                        diags.iter().any(|d| d.code == Code::E0024),
+                        "496 nested lists around {label}({{…}}) must hit E0024, got {diags:?}"
+                    );
+                }
+            })
+            .expect("spawn");
+        handle.join().expect("lambda-prefix-depth panicked");
+    }
+
+    #[test]
+    fn lambda_body_root_does_not_alias_later_infix_rhs() {
+        // R-M3-9: prefix clears the alias and must not restore it for a later
+        // infix RHS. Exact 496-list form from the finding, plus representative
+        // prefix/infix variants. Immediate clarity group still aliases once.
+        let handle = std::thread::Builder::new()
+            .name("lambda-infix-rhs-alias".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                fn parse_diags(src: &str) -> Vec<crate::diag::Diagnostic> {
+                    let file = SourceFile::new(SourceFileInput {
+                        id: FileId(0),
+                        name: "d.ono".into(),
+                        text: src.into(),
+                    })
+                    .unwrap();
+                    let lexed = lex(&file);
+                    assert!(lexed.diagnostics().is_empty(), "lex dirty");
+                    crate::parser::parse(&file, lexed)
+                        .expect("origin-matched parse")
+                        .diagnostics()
+                        .to_vec()
+                }
+                let nest = |n: usize, inner: &str| {
+                    format!("let x = {}{}{}\n", "[".repeat(n), inner, "]".repeat(n))
+                };
+
+                // Exact finding form: alias must not leak into `+` RHS.
+                let exact = format!(
+                    "let x = {}(y) => !z + ({{}}){}\n",
+                    "[".repeat(496),
+                    "]".repeat(496)
+                );
+                let d_exact = parse_diags(&exact);
+                assert!(
+                    d_exact.iter().any(|d| d.code == Code::E0024),
+                    "496 exact !z + ({{}}) form must emit E0024, got {d_exact:?}"
+                );
+
+                // Prefix variants of the same infix leak shape.
+                for (label, form) in [
+                    ("!", "(y) => !z + ({})"),
+                    ("-", "(y) => -z + ({})"),
+                    ("await", "(y) => await z + ({})"),
+                ] {
+                    let diags = parse_diags(&nest(496, form));
+                    assert!(
+                        diags.iter().any(|d| d.code == Code::E0024),
+                        "496 {label}z + ({{}}) must emit E0024, got {diags:?}"
+                    );
+                }
+
+                // Representative infix operators after a prefix operand.
+                for (label, form) in [
+                    ("+", "(y) => !z + ({})"),
+                    ("*", "(y) => !z * ({})"),
+                    ("??", "(y) => !z ?? ({})"),
+                    ("-", "(y) => !z - ({})"),
+                ] {
+                    let diags = parse_diags(&nest(496, form));
+                    assert!(
+                        diags.iter().any(|d| d.code == Code::E0024),
+                        "496 infix {label} RHS record must emit E0024, got {diags:?}"
+                    );
+                }
+
+                // Control: immediate clarity group still receives its one alias.
+                let direct = parse_diags(&nest(496, "(y) => ({ value: y })"));
+                assert!(
+                    !direct.iter().any(|d| d.code == Code::E0024),
+                    "496 direct clarity form must stay clean, got {direct:?}"
+                );
+            })
+            .expect("spawn");
+        handle.join().expect("lambda-infix-rhs-alias panicked");
+    }
+
+    #[test]
+    fn failed_lambda_body_does_not_leak_lambda_body_root() {
+        // A failed lambda body must restore `lambda_body_root` so a following
+        // declaration's depth diagnostics are unchanged (R-M3-9).
+        // Recovery witness: malformed lambda then a deep ordinary grouped
+        // record at the 498-list boundary must still fail E0024 (alias must
+        // not leak and turn the group into a free depth unit).
+        let handle = std::thread::Builder::new()
+            .name("lambda-root-leak".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let lists = "[".repeat(498);
+                let close = "]".repeat(498);
+                // Same nest shape as record_lambda_depth_alias_boundaries:
+                // `let x = [[{498}({})]{498}]` fails E0024 without alias.
+                let deep = format!("{lists}({{}}){close}");
+                let src = format!("let f = (x) => \nlet x = {deep}\n");
+                let file = SourceFile::new(SourceFileInput {
+                    id: FileId(0),
+                    name: "rec.ono".into(),
+                    text: src,
+                })
+                .unwrap();
+                let lexed = lex(&file);
+                let diags = crate::parser::parse(&file, lexed)
+                    .expect("origin-matched parse")
+                    .diagnostics()
+                    .to_vec();
+                assert!(
+                    diags.iter().any(|d| d.code == Code::E0011),
+                    "failed lambda body must surface a diagnostic, got {diags:?}"
+                );
+                assert!(
+                    diags.iter().any(|d| d.code == Code::E0024),
+                    "498 ordinary grouped record after failed lambda must E0024 (no leaked alias), got {diags:?}"
+                );
+
+                // Control: same deep form alone also E0024.
+                let alone = format!("let x = {deep}\n");
+                let file2 = SourceFile::new(SourceFileInput {
+                    id: FileId(0),
+                    name: "alone.ono".into(),
+                    text: alone,
+                })
+                .unwrap();
+                let lex2 = lex(&file2);
+                let diags2 = crate::parser::parse(&file2, lex2)
+                    .expect("origin-matched parse")
+                    .diagnostics()
+                    .to_vec();
+                assert!(
+                    diags2.iter().any(|d| d.code == Code::E0024),
+                    "control 498 ordinary grouped record must E0024, got {diags2:?}"
+                );
+            })
+            .expect("spawn");
+        handle.join().expect("lambda-root-leak panicked");
     }
 }

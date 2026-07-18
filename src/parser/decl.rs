@@ -343,10 +343,7 @@ impl<'a> Parser<'a> {
                             (n, sp.end)
                         }
                         other => {
-                            unreachable!(
-                                "nth(2) matched UpperIdent; got {}",
-                                describe_kind(other)
-                            )
+                            unreachable!("nth(2) matched UpperIdent; got {}", describe_kind(other))
                         }
                     };
                     let span = Span {
@@ -989,9 +986,7 @@ impl<'a> Parser<'a> {
                 Code::E0011,
                 span,
                 "extern functions cannot declare type parameters".into(),
-                Some(
-                    "declare the foreign value at a concrete type or `Dynamic` (§12.2)".into(),
-                ),
+                Some("declare the foreign value at a concrete type or `Dynamic` (§12.2)".into()),
             ));
         }
 
@@ -1058,7 +1053,7 @@ mod tests {
     use crate::ast::{
         BinaryOp, BlockItem, CtorKind, Decl, ElseBranch, ExprKind, RecordItem, TypeExprKind,
     };
-    use crate::diag::{Code, FileId, SourceFile};
+    use crate::diag::{Code, FileId, SourceFile, SourceFileInput};
     use crate::lexer::lex;
     use crate::parser::test_util::*;
     use crate::parser::{Abort, Parser};
@@ -1294,12 +1289,17 @@ mod tests {
     fn ge_split_in_type_args() {
         // R-M2-20: `List<Int>=` — Ge closes type args as Gt; leftover Eq.
         let src = "List<Int>= x";
-        let file = SourceFile::new(FileId(0), "test.ono".into(), src.into());
+        let file = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "test.ono".into(),
+            text: src.into(),
+        })
+        .expect("small test source");
         let lexed = lex(&file);
         assert!(
-            lexed.diagnostics.is_empty(),
+            lexed.diagnostics().is_empty(),
             "lex diagnostics: {:?}",
-            lexed.diagnostics
+            lexed.diagnostics()
         );
         let mut p = Parser::new(&file, lexed);
         let te = match p.type_expr() {
@@ -1317,7 +1317,10 @@ mod tests {
         // Span covers through the `>` character (first byte of `>=`).
         // "List<Int>=" → `>` at index 8; exclusive end is 9.
         assert_eq!(te.span.end, 9);
-        assert_eq!(&src[te.span.start as usize..te.span.end as usize], "List<Int>");
+        assert_eq!(
+            &src[te.span.start as usize..te.span.end as usize],
+            "List<Int>"
+        );
         let next = p.peek();
         assert!(
             matches!(next.kind, TokenKind::Eq),
@@ -1340,7 +1343,10 @@ mod tests {
     fn empty_type_args_and_generic_params_rejected() {
         for (src, msg_substr) in [
             ("let x: List<> = y\n", "type-argument lists cannot be empty"),
-            ("type Box<> = Int\n", "generic parameter lists cannot be empty"),
+            (
+                "type Box<> = Int\n",
+                "generic parameter lists cannot be empty",
+            ),
             (
                 "function f<>(): Nil { Nil }\n",
                 "generic parameter lists cannot be empty",
@@ -1348,12 +1354,12 @@ mod tests {
         ] {
             let out = parse_src(src);
             assert_eq!(
-                out.diagnostics.len(),
+                out.diagnostics().len(),
                 1,
                 "expected exactly one diagnostic for {src:?}, got {:?}",
-                out.diagnostics
+                out.diagnostics()
             );
-            let d = &out.diagnostics[0];
+            let d = &out.diagnostics()[0];
             assert_eq!(d.code, Code::E0011, "src={src:?}");
             assert!(
                 d.message.contains(msg_substr),
@@ -1368,21 +1374,21 @@ mod tests {
         // BUG 2: `mymod.value` must not invent `T` / E0026.
         let out = parse_src("let x: mymod.value = 1\n");
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0011),
+            out.diagnostics().iter().any(|d| d.code == Code::E0011),
             "expected E0011, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
-            out.diagnostics.iter().all(|d| d.code != Code::E0026),
+            out.diagnostics().iter().all(|d| d.code != Code::E0026),
             "must not emit E0026 for lowercase after `.`: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
-            out.diagnostics
+            out.diagnostics()
                 .iter()
                 .all(|d| !d.message.contains("mymod.T") && !d.message.contains("`T`")),
             "must not fabricate type name T: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
 
         // Upper after `.` still E0026 with the real name.
@@ -1403,9 +1409,9 @@ mod tests {
     fn neg_pipe_after_generic_type() {
         let out = parse_src("type X = List<Int> | Y\n");
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0014),
+            out.diagnostics().iter().any(|d| d.code == Code::E0014),
             "expected E0014, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
     }
 
@@ -1473,9 +1479,9 @@ mod tests {
         );
         // Must NOT be a generic E0011.
         assert!(
-            !out.diagnostics.iter().any(|d| d.code == Code::E0011),
+            !out.diagnostics().iter().any(|d| d.code == Code::E0011),
             "must not fall through to E0011, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
     }
 
@@ -1491,12 +1497,12 @@ mod tests {
 "#,
         );
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        assert_eq!(out.module.decls.len(), 1);
-        match &out.module.decls[0] {
+        assert_eq!(out.module().decls.len(), 1);
+        match &out.module().decls[0] {
             Decl::Extern(e) => {
                 assert_eq!(e.module.value, "./dom-shim.js");
                 assert_eq!(e.fns.len(), 3);
@@ -1539,11 +1545,11 @@ mod tests {
 "#,
         );
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        match &out.module.decls[0] {
+        match &out.module().decls[0] {
             Decl::Extern(e) => {
                 assert_eq!(e.module.value, "luxon");
                 assert_eq!(e.fns.len(), 1);
@@ -1584,7 +1590,7 @@ mod tests {
             e0011.len(),
             1,
             "expected exactly one E0011, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
             e0011[0].message.contains("extern signatures")
@@ -1598,19 +1604,19 @@ mod tests {
     fn export_extern_e0022_and_still_in_ast() {
         let out = parse_src("export extern \"m\" { function f(): Nil }\n");
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0022),
+            out.diagnostics().iter().any(|d| d.code == Code::E0022),
             "expected E0022, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
-            out.module
+            out.module()
                 .decls
                 .iter()
                 .any(|d| matches!(d, Decl::Extern(_))),
             "extern decl must still land in the AST, got {:?}",
-            out.module.decls
+            out.module().decls
         );
-        match &out.module.decls[0] {
+        match &out.module().decls[0] {
             Decl::Extern(e) => {
                 assert_eq!(e.module.value, "m");
                 assert_eq!(e.fns.len(), 1);
@@ -1634,9 +1640,9 @@ mod tests {
         src.push('\n');
         let out = parse_src(&src);
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0024),
+            out.diagnostics().iter().any(|d| d.code == Code::E0024),
             "expected E0024 nesting too deep, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
     }
 
@@ -1781,9 +1787,9 @@ mod tests {
             "E0011 should name the module-level plain-name rule, got: {blob}"
         );
         assert!(
-            out.module.decls.is_empty(),
+            out.module().decls.is_empty(),
             "failed destructure must not produce a Let decl, got {:?}",
-            out.module.decls
+            out.module().decls
         );
     }
 
@@ -1794,19 +1800,19 @@ mod tests {
         // After the let, peek IS Newline, so the item-separator check is silent.
         let out = parse_src("let x = f\n(y)\n");
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0013),
+            out.diagnostics().iter().any(|d| d.code == Code::E0013),
             "expected E0013 for bare (y) at module level, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
-            !out.diagnostics.iter().any(
+            !out.diagnostics().iter().any(
                 |d| d.code == Code::E0011 && d.message.contains("newline between declarations")
             ),
             "must not emit separator E0011 when a newline is present, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        assert_eq!(out.module.decls.len(), 1);
-        match &out.module.decls[0] {
+        assert_eq!(out.module().decls.len(), 1);
+        match &out.module().decls[0] {
             Decl::Let(l) => {
                 assert_eq!(l.name.name, "x");
                 assert_var(&l.value, "f");
@@ -1828,7 +1834,7 @@ mod tests {
             e0011.len(),
             1,
             "expected exactly one E0011, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         assert!(
             e0011[0].message.contains("newline between declarations"),
@@ -1836,12 +1842,12 @@ mod tests {
             e0011[0].message
         );
         assert_eq!(
-            out.module.decls.len(),
+            out.module().decls.len(),
             1,
             "first let must be kept, got {:?}",
-            out.module.decls
+            out.module().decls
         );
-        match &out.module.decls[0] {
+        match &out.module().decls[0] {
             Decl::Let(l) => {
                 assert_eq!(l.name.name, "x");
                 assert_int(&l.value, 1);
@@ -1854,12 +1860,12 @@ mod tests {
 
     fn function_decl_of(out: &crate::parser::ParseOutput) -> &crate::ast::FunctionDecl {
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        assert_eq!(out.module.decls.len(), 1);
-        match &out.module.decls[0] {
+        assert_eq!(out.module().decls.len(), 1);
+        match &out.module().decls[0] {
             Decl::Function(f) => f,
             other => panic!("expected Function, got {other:?}"),
         }
@@ -1867,12 +1873,12 @@ mod tests {
 
     fn test_decl_of(out: &crate::parser::ParseOutput) -> &crate::ast::TestDecl {
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        assert_eq!(out.module.decls.len(), 1);
-        match &out.module.decls[0] {
+        assert_eq!(out.module().decls.len(), 1);
+        match &out.module().decls[0] {
             Decl::Test(t) => t,
             other => panic!("expected Test, got {other:?}"),
         }
@@ -2076,9 +2082,9 @@ mod tests {
     fn export_test_e0022_and_still_in_ast() {
         let out = parse_src("export test \"t\" { Nil }\n");
         assert!(
-            out.diagnostics.iter().any(|d| d.code == Code::E0022),
+            out.diagnostics().iter().any(|d| d.code == Code::E0022),
             "expected E0022, got {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
         let e0022 = out
             .diagnostics
@@ -2091,11 +2097,14 @@ mod tests {
             e0022.message
         );
         assert!(
-            out.module.decls.iter().any(|d| matches!(d, Decl::Test(_))),
+            out.module()
+                .decls
+                .iter()
+                .any(|d| matches!(d, Decl::Test(_))),
             "test decl must still land in the AST, got {:?}",
-            out.module.decls
+            out.module().decls
         );
-        match &out.module.decls[0] {
+        match &out.module().decls[0] {
             Decl::Test(t) => {
                 assert_eq!(t.name.value, "t");
                 assert!(!t.is_async);
@@ -2123,11 +2132,11 @@ mod tests {
         assert_eq!(f.doc[1].text, " b");
         // Attached docs leave the trivia table.
         assert!(
-            !out.trivia
+            !out.trivia()
                 .iter()
                 .any(|t| t.kind == crate::lexer::TriviaKind::DocComment),
             "attached DocComment must be removed from trivia, got {:?}",
-            out.trivia
+            out.trivia()
         );
     }
 
@@ -2139,21 +2148,21 @@ mod tests {
         let src = "/// important\nfunction () { Nil }\n";
         let out = parse_src(src);
         assert!(
-            !out.diagnostics.is_empty(),
+            !out.diagnostics().is_empty(),
             "expected at least one diagnostic for the failed decl, got none"
         );
         assert!(
-            out.module.decls.is_empty(),
+            out.module().decls.is_empty(),
             "failed decl must not land in the module, got {:?}",
-            out.module.decls
+            out.module().decls
         );
         assert!(
-            out.trivia.iter().any(|t| {
+            out.trivia().iter().any(|t| {
                 t.kind == crate::lexer::TriviaKind::DocComment
                     && &src[t.span.start as usize..t.span.end as usize] == "/// important"
             }),
             "unattached DocComment `/// important` must remain in trivia, got {:?}",
-            out.trivia
+            out.trivia()
         );
     }
 
@@ -2167,7 +2176,7 @@ mod tests {
             f.doc
         );
         assert!(
-            out.trivia
+            out.trivia()
                 .iter()
                 .any(|t| t.kind == crate::lexer::TriviaKind::DocComment),
             "detached DocComment must remain in trivia"
@@ -2189,19 +2198,19 @@ mod tests {
         // → b.doc empty AND DocComment still in output trivia.
         let out = parse_src("let a = 1 /// note\nlet b = 2\n");
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
-        assert_eq!(out.module.decls.len(), 2);
-        match &out.module.decls[0] {
+        assert_eq!(out.module().decls.len(), 2);
+        match &out.module().decls[0] {
             Decl::Let(l) => {
                 assert_eq!(l.name.name, "a");
                 assert!(l.doc.is_empty());
             }
             other => panic!("expected Let a, got {other:?}"),
         }
-        match &out.module.decls[1] {
+        match &out.module().decls[1] {
             Decl::Let(l) => {
                 assert_eq!(l.name.name, "b");
                 assert!(
@@ -2213,11 +2222,11 @@ mod tests {
             other => panic!("expected Let b, got {other:?}"),
         }
         assert!(
-            out.trivia
+            out.trivia()
                 .iter()
                 .any(|t| t.kind == crate::lexer::TriviaKind::DocComment),
             "trailing DocComment must remain in trivia, got {:?}",
-            out.trivia
+            out.trivia()
         );
     }
 
@@ -2236,23 +2245,29 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/spec17.ono");
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        let file = SourceFile::new(FileId(0), "spec17.ono".into(), src);
+        let file = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "spec17.ono".into(),
+            text: src,
+        })
+        .expect("small test source");
         let lexed = lex(&file);
         assert!(
-            lexed.diagnostics.is_empty(),
+            lexed.diagnostics().is_empty(),
             "spec17 lex diagnostics: {:?}",
-            lexed.diagnostics
+            lexed.diagnostics()
         );
-        let out = crate::parser::parse(&file, lexed);
+        let out = crate::parser::parse(&file, lexed)
+            .expect("parse input must be clean and origin-matched");
         assert!(
-            out.diagnostics.is_empty(),
+            out.diagnostics().is_empty(),
             "spec17 parse diagnostics: {:?}",
-            out.diagnostics
+            out.diagnostics()
         );
 
-        assert_eq!(out.module.imports.len(), 6, "expected 6 imports");
+        assert_eq!(out.module().imports.len(), 6, "expected 6 imports");
 
-        let has_row = out.module.decls.iter().any(|d| match d {
+        let has_row = out.module().decls.iter().any(|d| match d {
             Decl::TypeAdt(t) => t.name.name == "Row",
             Decl::TypeAbstract(t) => t.name.name == "Row",
             _ => false,
@@ -2260,17 +2275,17 @@ mod tests {
         assert!(
             has_row,
             "expected a type decl named Row, got {:?}",
-            out.module.decls
+            out.module().decls
         );
 
-        let has_decode_users = out.module.decls.iter().any(|d| match d {
+        let has_decode_users = out.module().decls.iter().any(|d| match d {
             Decl::Let(l) => l.name.name == "decodeUsers",
             _ => false,
         });
         assert!(
             has_decode_users,
             "expected let decodeUsers, got {:?}",
-            out.module.decls
+            out.module().decls
         );
 
         let async_fns: Vec<_> = out
@@ -2288,7 +2303,15 @@ mod tests {
             "expected two async functions, got {async_fns:?}"
         );
 
-        let has_test = out.module.decls.iter().any(|d| matches!(d, Decl::Test(_)));
-        assert!(has_test, "expected a test decl, got {:?}", out.module.decls);
+        let has_test = out
+            .module()
+            .decls
+            .iter()
+            .any(|d| matches!(d, Decl::Test(_)));
+        assert!(
+            has_test,
+            "expected a test decl, got {:?}",
+            out.module().decls
+        );
     }
 }

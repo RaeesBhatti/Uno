@@ -43,13 +43,18 @@ where
 /// Phase gate R-M2-21: lex first; if any lex diagnostics, return them without
 /// parsing. Only lex-clean streams are parsed.
 fn pipeline(name: &str, text: String) -> (SourceFile, Vec<Diagnostic>) {
-    let file = SourceFile::new(FileId(0), name.into(), text);
+    let file = SourceFile::new(ono::diag::SourceFileInput {
+        id: FileId(0),
+        name: name.into(),
+        text: text,
+    })
+    .expect("corpus source must fit");
     let lexed = lexer::lex(&file);
-    if !lexed.diagnostics.is_empty() {
-        return (file, lexed.diagnostics);
+    if !lexed.diagnostics().is_empty() {
+        return (file, lexed.diagnostics().to_vec());
     }
-    let parsed = parser::parse(&file, lexed);
-    (file, parsed.diagnostics)
+    let parsed = parser::parse(&file, lexed).expect("parse input must be clean and origin-matched");
+    (file, parsed.diagnostics().to_vec())
 }
 
 /// All `.ono` files under `tests/corpus/<dir>`, sorted for deterministic

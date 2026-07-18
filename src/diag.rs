@@ -23,6 +23,8 @@
 //! - All source slicing goes through char-boundary-safe helpers — a careless
 //!   byte slice panics on non-char boundaries, a compiler crash on user input.
 
+use std::num::NonZeroU64;
+
 /// Identifies one source file within a run (index into the CLI's file list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId(pub u32);
@@ -148,61 +150,338 @@ pub struct Diagnostic {
     pub hint: Option<String>,
 }
 
-/// One source file plus the offset→line/col map used for rendering.
-pub struct SourceFile {
+/// Failure to construct a coherent [`SourceFile`].
+#[derive(Debug)]
+pub struct SourceFileError {
+    cause: SourceFileErrorCause,
+}
+
+#[derive(Debug)]
+enum SourceFileErrorCause {
+    TooLarge { bytes: usize },
+    LineIndexLengthOverflow { bytes: usize },
+    LineIndexReservation(std::collections::TryReserveError),
+}
+
+impl std::fmt::Display for SourceFileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cause {
+            SourceFileErrorCause::TooLarge { bytes } => write!(
+                formatter,
+                "source text is {bytes} bytes and exceeds the u32 span-offset limit"
+            ),
+            SourceFileErrorCause::LineIndexLengthOverflow { bytes } => write!(
+                formatter,
+                "source text is {bytes} bytes but its line-index length is not representable"
+            ),
+            SourceFileErrorCause::LineIndexReservation(error) => {
+                write!(formatter, "cannot reserve the source line index: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SourceFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.cause {
+            SourceFileErrorCause::LineIndexReservation(error) => Some(error),
+            SourceFileErrorCause::TooLarge { .. }
+            | SourceFileErrorCause::LineIndexLengthOverflow { .. } => None,
+        }
+    }
+}
+
+/// Named construction boundary for [`SourceFile`]. Positional name/text cannot
+/// be silently swapped (R-M3-13).
+///
+/// `name` is an [`OsString`] so diagnostic headers can preserve non-Unicode
+/// path bytes under the single-OsStr rule on macOS (R-M3-11 / DECISIONS.md).
+#[derive(Debug, Clone)]
+pub struct SourceFileInput {
     pub id: FileId,
-    pub name: String,
+    pub name: std::ffi::OsString,
     pub text: String,
+}
+
+/// Invalid raw source offset (R-M3-13). Never silently rounds or clamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourcePositionError {
+    BeyondEnd {
+        offset: u32,
+        source_len: u32,
+    },
+    NotUtf8Boundary {
+        offset: u32,
+    },
+    /// Batch offsets must be non-decreasing (R-M3-13 / AGENTS.md).
+    UnsortedOffset {
+        previous: u32,
+        offset: u32,
+    },
+}
+
+/// A source-bound validated byte offset.
+#[derive(Clone, Copy)]
+pub(crate) struct SourcePosition<'a> {
+    source: &'a SourceFile,
+    offset: u32,
+}
+
+impl std::fmt::Debug for SourcePosition<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourcePosition")
+            .field("offset", &self.offset)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SourcePosition<'_> {
+    #[allow(dead_code)] // R-M3-13 raw-coordinate API; exercised via position() in tests
+    pub(crate) fn line(&self) -> NonZeroU64 {
+        self.source.line_of_validated(self.offset)
+    }
+
+    #[allow(dead_code)] // R-M3-13 raw-coordinate API; exercised via position() in tests
+    pub(crate) fn line_col(&self) -> (NonZeroU64, NonZeroU64) {
+        self.source.line_col_validated(self.offset)
+    }
+
+    #[allow(dead_code)] // R-M3-13 raw-coordinate API
+    pub(crate) fn offset(&self) -> u32 {
+        self.offset
+    }
+}
+
+/// One source file plus its coherent offset→line/column map.
+///
+/// The source fields are read-only after construction, so the text and its
+/// derived line index cannot diverge.
+///
+/// ```compile_fail
+/// use ono::diag::{FileId, SourceFile, SourceFileInput};
+///
+/// let mut file = SourceFile::new(SourceFileInput {
+///     id: FileId(0),
+///     name: "demo.ono".into(),
+///     text: "let x = 1".into(),
+/// })
+/// .expect("small source");
+/// file.text.push('\n');
+/// ```
+///
+/// ```compile_fail
+/// use ono::diag::{FileId, SourceFile};
+/// // Old positional constructor is gone — name/text cannot be swapped.
+/// let _ = SourceFile::new(FileId(0), "demo.ono".into(), "let x = 1".into());
+/// ```
+pub struct SourceFile {
+    id: FileId,
+    name: std::ffi::OsString,
+    text: String,
     /// Byte offset of the start of each line (line 0 starts at 0).
     line_starts: Vec<u32>,
 }
 
 impl SourceFile {
-    pub fn new(id: FileId, name: String, text: String) -> Self {
-        // The one construction boundary for the u32-span-offset precondition:
-        // every downstream `as u32` offset cast (lexer spans, line starts) is
-        // justified by this assert, for ALL callers — the CLI rejects
-        // oversized files with a friendly error BEFORE construction (see
-        // cli.rs `exceeds_source_limit`), so a user can only hit this via a
-        // compiler bug, never a big file.
-        assert!(
-            text.len() <= u32::MAX as usize,
-            "source text exceeds u32 span offsets ({} bytes); \
-             callers must pre-check with the CLI's `exceeds_source_limit`",
-            text.len()
-        );
-        let mut line_starts = vec![0u32];
+    pub fn new(input: SourceFileInput) -> Result<Self, SourceFileError> {
+        let SourceFileInput { id, name, text } = input;
+        if text.len() > u32::MAX as usize {
+            return Err(SourceFileError {
+                cause: SourceFileErrorCause::TooLarge { bytes: text.len() },
+            });
+        }
+
+        let line_index_len = text
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+            .checked_add(1)
+            .ok_or(SourceFileError {
+                cause: SourceFileErrorCause::LineIndexLengthOverflow { bytes: text.len() },
+            })?;
+        let mut line_starts = Vec::new();
+        line_starts
+            .try_reserve_exact(line_index_len)
+            .map_err(|error| SourceFileError {
+                cause: SourceFileErrorCause::LineIndexReservation(error),
+            })?;
+        line_starts.push(0);
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' {
                 line_starts.push(i as u32 + 1);
             }
         }
-        SourceFile {
+        Ok(SourceFile {
             id,
             name,
             text,
             line_starts,
-        }
+        })
     }
 
-    /// 1-based line number of a byte offset. Binary search only — no column
-    /// character count — so bulk line lookups stay O(log n) even on long lines.
-    pub fn line_of(&self, offset: u32) -> u32 {
-        let offset = (offset as usize).min(self.text.len()) as u32;
+    pub fn id(&self) -> FileId {
+        self.id
+    }
+
+    /// Path/label as `OsStr` for the single-OsStr renderer (R-M3-11).
+    pub fn name(&self) -> &std::ffi::OsStr {
+        &self.name
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Validate a raw byte offset and bind it to this source (R-M3-13).
+    #[allow(dead_code)] // R-M3-13 raw-coordinate API; negative tests in this module
+    pub(crate) fn position(&self, offset: u32) -> Result<SourcePosition<'_>, SourcePositionError> {
+        let len = self.text.len() as u32;
+        if offset > len {
+            return Err(SourcePositionError::BeyondEnd {
+                offset,
+                source_len: len,
+            });
+        }
+        let off = offset as usize;
+        if off < self.text.len() && !self.text.is_char_boundary(off) {
+            return Err(SourcePositionError::NotUtf8Boundary { offset });
+        }
+        Ok(SourcePosition {
+            source: self,
+            offset,
+        })
+    }
+
+    /// 1-based line number of a **validated** byte offset (crate-internal).
+    /// Token/trivia offsets from the lexer are always valid. Public callers
+    /// that receive raw offsets must use [`Self::position`] (R-M3-13) — no
+    /// public API silently clamps or rounds.
+    pub(crate) fn line_of(&self, offset: u32) -> NonZeroU64 {
+        self.line_of_validated(offset)
+    }
+
+    /// 1-based (line, column) of a **validated** byte offset (crate-internal).
+    /// The column counts Unicode scalars, not bytes.
+    #[allow(dead_code)] // available for crate callers; warnings use SourcePosition
+    pub(crate) fn line_col(&self, offset: u32) -> (NonZeroU64, NonZeroU64) {
+        self.line_col_validated(offset)
+    }
+
+    fn line_of_validated(&self, offset: u32) -> NonZeroU64 {
         let line0 = match self.line_starts.binary_search(&offset) {
             Ok(i) => i,
-            Err(i) => i - 1,
+            Err(i) => i.saturating_sub(1),
         };
-        line0 as u32 + 1
+        one_based_coordinate(line0 as u64)
     }
 
-    /// 1-based (line, column); the column counts characters, not bytes.
-    pub fn line_col(&self, offset: u32) -> (u32, u32) {
-        let line = self.line_of(offset);
-        let offset = (offset as usize).min(self.text.len());
-        let ls = self.line_starts[(line - 1) as usize] as usize;
-        let col = safe_slice(&self.text, ls, offset).chars().count() + 1;
-        (line, col as u32)
+    fn line_col_validated(&self, offset: u32) -> (NonZeroU64, NonZeroU64) {
+        let line = self.line_of_validated(offset);
+        let ls = self.line_starts[(line.get() - 1) as usize] as usize;
+        let column0 = safe_slice(&self.text, ls, offset as usize).chars().count();
+        (line, one_based_coordinate(column0 as u64))
+    }
+
+    /// Resolve many source-ordered offsets to (line, column) in one monotone
+    /// pass over `line_starts` and each physical line (R-M3-10). Offsets must
+    /// be non-decreasing; a decreasing offset is a typed error (never silent
+    /// wrong coordinates). Each is validated as a UTF-8 boundary ≤ source end.
+    pub(crate) fn line_cols_sorted(
+        &self,
+        offsets: impl IntoIterator<Item = u32>,
+    ) -> Result<Vec<(NonZeroU64, NonZeroU64)>, SourcePositionError> {
+        let offsets: Vec<u32> = offsets.into_iter().collect();
+        let mut out = Vec::with_capacity(offsets.len());
+        if offsets.is_empty() {
+            return Ok(out);
+        }
+        let source_len = self.text.len() as u32;
+        // Monotone cursor into line_starts; never rescans earlier lines.
+        let mut line_i = 0usize;
+        // Cached scalar column walk within the current line.
+        let mut col_line = 0usize;
+        let mut col_byte = self.line_starts[0] as usize;
+        let mut col_scalars = 0usize;
+        let mut prev_offset: Option<u32> = None;
+
+        for &offset in &offsets {
+            if let Some(prev) = prev_offset {
+                if offset < prev {
+                    return Err(SourcePositionError::UnsortedOffset {
+                        previous: prev,
+                        offset,
+                    });
+                }
+            }
+            prev_offset = Some(offset);
+            if offset > source_len {
+                return Err(SourcePositionError::BeyondEnd { offset, source_len });
+            }
+            if offset as usize > self.text.len() || !self.text.is_char_boundary(offset as usize) {
+                // End-of-source is a valid boundary even when empty.
+                if offset as usize != self.text.len()
+                    || !self.text.is_char_boundary(offset as usize)
+                {
+                    if (offset as usize) < self.text.len()
+                        && !self.text.is_char_boundary(offset as usize)
+                    {
+                        return Err(SourcePositionError::NotUtf8Boundary { offset });
+                    }
+                }
+            }
+            // Advance line_i while the next line starts at/before offset.
+            while line_i + 1 < self.line_starts.len() && self.line_starts[line_i + 1] <= offset {
+                line_i += 1;
+            }
+            if line_i != col_line {
+                col_line = line_i;
+                col_byte = self.line_starts[line_i] as usize;
+                col_scalars = 0;
+            }
+            let target = offset as usize;
+            // Only walk forward within the line (monotone for sorted offsets).
+            if target < col_byte {
+                col_byte = self.line_starts[line_i] as usize;
+                col_scalars = 0;
+            }
+            while col_byte < target {
+                let ch = self.text[col_byte..]
+                    .chars()
+                    .next()
+                    .ok_or(SourcePositionError::BeyondEnd { offset, source_len })?;
+                col_byte += ch.len_utf8();
+                col_scalars += 1;
+            }
+            if col_byte != target {
+                // Landed past target without a char boundary hit — invalid.
+                if !self.text.is_char_boundary(target) {
+                    return Err(SourcePositionError::NotUtf8Boundary { offset });
+                }
+            }
+            out.push((
+                one_based_coordinate(line_i as u64),
+                one_based_coordinate(col_scalars as u64),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Private diagnostic path only — never available to formatter/warning
+    /// callers (R-M3-13).
+    fn diagnostic_position_clamped(&self, offset: u32) -> (NonZeroU64, NonZeroU64) {
+        let offset = (offset as usize).min(self.text.len()) as u32;
+        // Snap to a char boundary by walking forward (then back at EOF).
+        let mut off = offset as usize;
+        while off < self.text.len() && !self.text.is_char_boundary(off) {
+            off += 1;
+        }
+        if off > self.text.len() {
+            off = self.text.len();
+        }
+        while off > 0 && !self.text.is_char_boundary(off) {
+            off -= 1;
+        }
+        self.line_col_validated(off as u32)
     }
 
     /// Byte bounds of a 0-based line, excluding its `\n`.
@@ -222,8 +501,9 @@ impl SourceFile {
             d.span.file, self.id,
             "diagnostic rendered against the wrong file (compiler bug)"
         );
-        let (line, col) = self.line_col(d.span.start);
-        let (ls, le) = self.line_bounds(line as usize - 1);
+        // Private diagnostic path may clamp (R-M3-13).
+        let (line, col) = self.diagnostic_position_clamped(d.span.start);
+        let (ls, le) = self.line_bounds((line.get() - 1) as usize);
         let line_text = safe_slice(&self.text, ls, le);
         // Display CRLF files without the stray \r.
         let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
@@ -332,9 +612,12 @@ impl SourceFile {
                 .map(|c| if c == '\t' { '\t' } else { ' ' }),
         );
 
+        // Path must go through the escaped OsStr renderer so LF/controls/
+        // bidi/invalid-UTF-8 cannot inject terminal records (R-M3-11).
+        let escaped_name = escape_os_str(&self.name);
         let mut out = String::new();
         out.push_str(&format!("error[{}]: {}\n", d.code.as_str(), d.message));
-        out.push_str(&format!("  --> {}:{}:{}\n", self.name, line, col));
+        out.push_str(&format!("  --> {escaped_name}:{line}:{col}\n"));
         out.push_str(&format!("   {echoed}\n"));
         out.push_str(&format!("   {pad}{}\n", "^".repeat(width)));
         if let Some(h) = &d.hint {
@@ -344,27 +627,175 @@ impl SourceFile {
     }
 }
 
+/// One OsStr renderer for every dynamic path/flag/diagnostic record (R-M3-11).
+///
+/// macOS `OsStr` is byte-oriented; invalid UTF-8 path bytes remain covered.
+pub fn escape_os_str(path: &std::ffi::OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_bytes();
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return escape_utf8_path(s);
+    }
+    let mut out = String::from("\"");
+    let mut i = 0;
+    while i < bytes.len() {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(rest) => {
+                push_escaped_path_chars(&mut out, rest);
+                break;
+            }
+            Err(e) => {
+                let valid_up = e.valid_up_to();
+                if valid_up > 0 {
+                    let s = std::str::from_utf8(&bytes[i..i + valid_up]).unwrap();
+                    push_escaped_path_chars(&mut out, s);
+                    i += valid_up;
+                }
+                let bad = e.error_len().unwrap_or(1);
+                for b in &bytes[i..i + bad] {
+                    out.push_str(&format!("\\x{b:02X}"));
+                }
+                i += bad;
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn escape_utf8_path(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ' '))
+        && !path.contains('\\')
+        && !path.contains('"')
+        && !path.chars().any(|c| c.is_control() || is_invisible(c))
+    {
+        if path.contains(' ') {
+            return format!("\"{path}\"");
+        }
+        return path.to_string();
+    }
+    let mut out = String::from("\"");
+    push_escaped_path_chars(&mut out, path);
+    out.push('"');
+    out
+}
+
+fn push_escaped_path_chars(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_invisible(c) => {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn one_based_coordinate(zero_based: u64) -> NonZeroU64 {
+    // A source contains at most u32::MAX bytes, so both its zero-based line
+    // index and character column are at most u32::MAX.
+    NonZeroU64::new(zero_based + 1).expect("u32-bounded coordinate cannot wrap")
+}
+
 /// Characters of source echoed on each side of a rendered span (see the
 /// module header; the choice is recorded in DECISIONS.md).
 const RENDER_CONTEXT_CHARS: usize = 60;
 
-/// Control characters plus the common zero-width/directional format
-/// characters. The crate has no Unicode tables (zero-dependency ruling), so
-/// this is a small explicit list of the invisible troublemakers rather than
-/// a full General_Category=Cf test. The ONE predicate (law 6) shared by the
-/// renderer's echo sanitizer and the lexer's message paths (`char_display`,
-/// unknown-escape messages).
-pub(crate) fn is_invisible(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'                 // soft hyphen
-            | '\u{200B}'..='\u{200F}'  // zero-widths, LRM/RLM
-            | '\u{2028}'..='\u{202E}'  // line/para separators, bidi embeds
-            | '\u{2060}'..='\u{2064}'  // word joiner, invisible operators
-            | '\u{2066}'..='\u{2069}'  // bidi isolates
-            | '\u{FEFF}' // zero-width no-break space (BOM)
-        )
+/// Control characters plus default-ignorable / bidi / format scalars that
+/// must never render raw on a terminal (R-M3-11).
+///
+/// The crate has no Unicode tables (zero-dependency ruling), so this is an
+/// explicit, deterministic policy — not a full General_Category=Cf test.
+/// Sanctioned set (every range is intentional; adjacent nonmembers must stay
+/// visible):
+///
+/// | Range / scalar | Role |
+/// |---|---|
+/// | `char::is_control()` (Cc, incl. C0/C1) | controls |
+/// | U+00AD | soft hyphen |
+/// | U+034F | combining grapheme joiner |
+/// | U+0600..=U+0605 | Arabic format (number signs, …) |
+/// | U+061C | Arabic letter mark (bidi format) |
+/// | U+06DD | Arabic end of ayah |
+/// | U+070F | Syriac abbreviation mark (Cf) |
+/// | U+08E2 | Arabic number sign above |
+/// | U+115F, U+1160 | Hangul choseong/jungseong filler |
+/// | U+17B4, U+17B5 | Khmer inherent vowels (Cf) |
+/// | U+180B..=U+180F | Mongolian free variation selectors + MVS |
+/// | U+200B..=U+200F | zero-widths, LRM/RLM |
+/// | U+2028..=U+202F | line/para separators, bidi embeds/overrides, NNBSP |
+/// | U+205F..=U+206F | MMSP through reserved Cf (isolates, word joiner, …) |
+/// | U+3164 | Hangul filler |
+/// | U+FE00..=U+FE0F | variation selectors |
+/// | U+FEFF | zero-width no-break space (BOM) |
+/// | U+FFA0 | halfwidth Hangul filler |
+/// | U+FFF0..=U+FFF8 | reserved specials (default-ignorable) |
+/// | U+110BD, U+110CD | Kaithi number signs |
+/// | U+13430..=U+13438 | Egyptian hieroglyph format controls |
+/// | U+1BCA0..=U+1BCA3 | shorthand format controls |
+/// | U+1D173..=U+1D17A | musical format controls |
+/// | U+E0000..=U+E0FFF | tags + variation selectors supplement |
+///
+/// The ONE predicate (law 6) shared by the path renderer, echo sanitizer,
+/// lexer message paths (`char_display`, unknown-escape messages), and
+/// managed-panic terminal escaping (R-M3-13).
+pub fn is_invisible(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
+    let u = c as u32;
+    matches!(
+        u,
+        0x00AD // soft hyphen
+        | 0x034F // combining grapheme joiner
+        | 0x0600..=0x0605 // Arabic format (number signs, footnotes, …)
+        | 0x061C // Arabic letter mark (bidi format)
+        | 0x06DD // Arabic end of ayah
+        | 0x070F // Syriac abbreviation mark (Cf; not Default_Ignorable)
+        | 0x08E2 // Arabic number sign above
+        | 0x115F | 0x1160 // Hangul choseong/jungseong filler
+        | 0x17B4 | 0x17B5 // Khmer inherent vowels (Cf)
+        | 0x180B..=0x180F // Mongolian free variation selectors + U+180E MVS
+        | 0x200B..=0x200F // zero-widths, LRM/RLM
+        | 0x2028..=0x202F // line/para separators, bidi embeds/overrides, NNBSP
+        | 0x205F..=0x206F // MMSP through reserved Cf (isolates, word joiner, …)
+        | 0x3164 // Hangul filler
+        | 0xFE00..=0xFE0F // variation selectors
+        | 0xFEFF // zero-width no-break space (BOM)
+        | 0xFFA0 // halfwidth Hangul filler
+        | 0xFFF0..=0xFFF8 // reserved specials (default-ignorable)
+        | 0x110BD | 0x110CD // Kaithi number signs
+        | 0x13430..=0x13438 // Egyptian hieroglyph format controls
+        | 0x1BCA0..=0x1BCA3 // shorthand format controls
+        | 0x1D173..=0x1D17A // musical format controls
+        | 0xE0000..=0xE0FFF // tags + variation selectors supplement
+    )
+}
+
+/// Terminal-safe escaping for managed panic / refusal text (R-M3-13).
+/// Newline/tab get short forms; every other invisible/bidi character is a
+/// visible `\u{…}` escape. Never emits raw members of [`is_invisible`].
+pub fn escape_for_terminal(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if is_invisible(c) => {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Slice `text[a..b]`, clamping both ends onto char boundaries instead of
@@ -390,7 +821,12 @@ mod tests {
     use super::*;
 
     fn file(text: &str) -> SourceFile {
-        SourceFile::new(FileId(0), "demo.ono".into(), text.into())
+        SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "demo.ono".into(),
+            text: text.into(),
+        })
+        .expect("small test source")
     }
 
     fn diag(span: (u32, u32), msg: &str) -> Diagnostic {
@@ -512,6 +948,186 @@ mod tests {
     }
 
     #[test]
+    fn escape_for_terminal_covers_shared_invisible_set() {
+        // Managed-panic path reuses this; raw bidi/ZW must never survive.
+        let samples = [
+            ('\u{00AD}', "\\u{AD}"),
+            ('\u{061C}', "\\u{61C}"),  // Arabic letter mark
+            ('\u{180E}', "\\u{180E}"), // Mongolian vowel separator (default-ignorable)
+            ('\u{200B}', "\\u{200B}"),
+            ('\u{200E}', "\\u{200E}"),
+            ('\u{202A}', "\\u{202A}"),
+            ('\u{202E}', "\\u{202E}"),
+            ('\u{2060}', "\\u{2060}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{FEFF}', "\\u{FEFF}"),
+            ('\u{0000}', "\\u{0}"),
+            ('\u{001B}', "\\u{1B}"),
+        ];
+        for (c, esc) in samples {
+            let out = escape_for_terminal(&format!("boom{c}txt"));
+            assert_eq!(out, format!("boom{esc}txt"), "char U+{:X}", c as u32);
+            assert!(
+                !out.chars().any(is_invisible),
+                "raw invisible leaked: {out:?}"
+            );
+            assert!(!out.contains(c), "raw scalar leaked for U+{:X}", c as u32);
+        }
+        assert_eq!(escape_for_terminal("a\nb\tc"), "a\\nb\\tc");
+    }
+
+    #[test]
+    fn path_escape_mongolian_vowel_separator_is_visible() {
+        // R-M3-11: U+180E is default-ignorable; must never appear raw in a
+        // path record, and must render as a visible `\u{180E}` escape.
+        let mvs = '\u{180E}';
+        assert!(is_invisible(mvs), "U+180E must be classified invisible");
+        let path = format!("a{mvs}b.ono");
+        let escaped = escape_os_str(std::ffi::OsStr::new(&path));
+        assert!(
+            escaped.contains("\\u{180E}"),
+            "path must emit visible escape: {escaped}"
+        );
+        assert!(
+            !escaped.contains(mvs),
+            "raw U+180E must not appear: {escaped:?}"
+        );
+        // Controls, bidi isolates/overrides still covered by shared predicate.
+        for c in ['\u{0001}', '\u{202E}', '\u{2066}', '\u{2069}'] {
+            assert!(is_invisible(c), "U+{:X}", c as u32);
+            let p = format!("x{c}y.ono");
+            let e = escape_os_str(std::ffi::OsStr::new(&p));
+            assert!(!e.contains(c), "raw U+{:X} in {e:?}", c as u32);
+            assert!(
+                e.contains(&format!("\\u{{{:X}}}", c as u32)),
+                "missing escape in {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn arabic_letter_mark_never_raw_in_path_or_echo() {
+        // U+061C is a bidi format scalar outside char::is_control(); R-M3-11
+        // requires escaping it through the shared is_invisible predicate.
+        let mark = '\u{061C}';
+        assert!(is_invisible(mark));
+        assert!(!mark.is_control());
+        let path = format!("bad{mark}name.ono");
+        let escaped = escape_os_str(std::ffi::OsStr::new(&path));
+        assert!(
+            escaped.contains("\\u{61C}"),
+            "path must escape U+061C: {escaped}"
+        );
+        assert!(
+            !escaped.contains(mark),
+            "raw U+061C must not appear in path: {escaped:?}"
+        );
+        let term = escape_for_terminal(&path);
+        assert!(term.contains("\\u{61C}"), "{term}");
+        assert!(!term.contains(mark), "{term:?}");
+        // Diagnostic echo path: invisible → U+FFFD placeholder one-for-one.
+        let src = format!("a{mark}b ;");
+        let f = file(&src);
+        let start = 3 + mark.len_utf8() as u32;
+        let r = f.render(&diag((start, start + 1), "unknown character `;`"));
+        assert!(!r.contains(mark), "U+061C passed raw through echo: {r:?}");
+        let src_line = r.lines().nth(2).unwrap();
+        assert_eq!(src_line, "   a\u{FFFD}b ;");
+    }
+
+    #[test]
+    fn sanctioned_invisible_set_covers_ranges_and_rejects_adjacent() {
+        // Explicit policy table (is_invisible): every included range endpoint
+        // is invisible; immediate neighbors outside the range stay visible
+        // (unless themselves covered by another arm or char::is_control).
+        let ranges: &[(u32, u32)] = &[
+            (0x00AD, 0x00AD),
+            (0x034F, 0x034F),
+            (0x0600, 0x0605),
+            (0x061C, 0x061C),
+            (0x06DD, 0x06DD),
+            (0x070F, 0x070F),
+            (0x08E2, 0x08E2),
+            (0x115F, 0x1160),
+            (0x17B4, 0x17B5),
+            (0x180B, 0x180F),
+            (0x200B, 0x200F),
+            (0x2028, 0x202F),
+            (0x205F, 0x206F),
+            (0x3164, 0x3164),
+            (0xFE00, 0xFE0F),
+            (0xFEFF, 0xFEFF),
+            (0xFFA0, 0xFFA0),
+            (0xFFF0, 0xFFF8),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x13438),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0000, 0xE0FFF),
+        ];
+        for &(lo, hi) in ranges {
+            for u in lo..=hi {
+                let c = char::from_u32(u).expect("scalar");
+                assert!(is_invisible(c), "U+{u:X} must be invisible");
+            }
+            // Adjacent nonmembers (when they are real scalars and not controls
+            // covered by another range) must remain visible.
+            for edge in [lo.wrapping_sub(1), hi.wrapping_add(1)] {
+                if let Some(c) = char::from_u32(edge) {
+                    if c.is_control() {
+                        continue;
+                    }
+                    let covered_elsewhere = ranges.iter().any(|&(a, b)| edge >= a && edge <= b);
+                    if covered_elsewhere {
+                        continue;
+                    }
+                    assert!(
+                        !is_invisible(c),
+                        "adjacent nonmember U+{edge:X} must stay visible"
+                    );
+                }
+            }
+        }
+        // Ordinary word characters stay visible.
+        for c in ['a', 'Z', '0', '_', '.', '/', '中'] {
+            assert!(!is_invisible(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn syriac_abbreviation_mark_never_raw_in_shared_renderers() {
+        // U+070F is General_Category=Cf (not Default_Ignorable) and must still
+        // escape through the ONE shared policy (R-M3-11/13).
+        let mark = '\u{070F}';
+        assert!(is_invisible(mark), "U+070F must be classified invisible");
+        assert!(!mark.is_control());
+        let path = format!("bad{mark}name.ono");
+        let escaped = escape_os_str(std::ffi::OsStr::new(&path));
+        assert_eq!(
+            escaped, "\"bad\\u{70F}name.ono\"",
+            "path must render visible escape: {escaped}"
+        );
+        assert!(
+            !escaped.contains(mark) && !escaped.as_bytes().contains(&0xDC),
+            "raw U+070F must not appear: {escaped:?}"
+        );
+        let term = escape_for_terminal(&path);
+        assert!(term.contains("\\u{70F}"), "{term}");
+        assert!(!term.contains(mark), "{term:?}");
+        // Diagnostic echo → U+FFFD one-for-one.
+        let src = format!("a{mark}b ;");
+        let f = file(&src);
+        let start = 3 + mark.len_utf8() as u32;
+        let r = f.render(&diag((start, start + 1), "unknown character `;`"));
+        assert!(!r.contains(mark), "U+070F passed raw through echo: {r:?}");
+        let src_line = r.lines().nth(2).unwrap();
+        assert_eq!(src_line, "   a\u{FFFD}b ;");
+        // Lexer message path uses the same predicate (char_display).
+        assert_eq!(crate::lexer::char_display(mark), "U+070F");
+    }
+
+    #[test]
     fn invisible_format_characters_in_echoed_line_become_placeholders() {
         // U+200B (zero width space) and U+202E (bidi RLO — Trojan source)
         // must never reach stderr raw through the echo; one-for-one U+FFFD
@@ -548,8 +1164,73 @@ mod tests {
     #[test]
     fn line_col_is_one_based() {
         let f = file("a\nbc");
-        assert_eq!(f.line_col(0), (1, 1));
-        assert_eq!(f.line_col(2), (2, 1));
-        assert_eq!(f.line_col(3), (2, 2));
+        assert_eq!(
+            f.position(0).unwrap().line_col(),
+            (NonZeroU64::new(1).unwrap(), NonZeroU64::new(1).unwrap())
+        );
+        assert_eq!(
+            f.position(2).unwrap().line_col(),
+            (NonZeroU64::new(2).unwrap(), NonZeroU64::new(1).unwrap())
+        );
+        assert_eq!(
+            f.position(3).unwrap().line_col(),
+            (NonZeroU64::new(2).unwrap(), NonZeroU64::new(2).unwrap())
+        );
+    }
+
+    #[test]
+    fn position_rejects_invalid_offsets() {
+        // "é" is two UTF-8 bytes; offset 1 is mid-scalar.
+        let f = file("é");
+        assert!(matches!(
+            f.position(1),
+            Err(SourcePositionError::NotUtf8Boundary { offset: 1 })
+        ));
+        assert!(matches!(
+            f.position(100),
+            Err(SourcePositionError::BeyondEnd { .. })
+        ));
+    }
+
+    #[test]
+    fn one_based_boundary_coordinates_represent_two_to_the_32() {
+        // Both production lookup paths use this conversion: a newline-dense
+        // source can have zero-based line u32::MAX, and a single-line source
+        // can have an EOF character column with that same zero-based value.
+        let eof_line = one_based_coordinate(u32::MAX as u64);
+        let eof_column = one_based_coordinate(u32::MAX as u64);
+        assert_eq!(eof_line.get(), u32::MAX as u64 + 1);
+        assert_eq!(eof_column.get(), u32::MAX as u64 + 1);
+    }
+
+    #[test]
+    fn line_cols_sorted_rejects_decreasing_offsets() {
+        // Source `a\nb`: offsets [2, 0] must not silently return wrong coords.
+        let f = file("a\nb");
+        let err = f.line_cols_sorted([2, 0]).unwrap_err();
+        assert_eq!(
+            err,
+            SourcePositionError::UnsortedOffset {
+                previous: 2,
+                offset: 0
+            }
+        );
+    }
+
+    #[test]
+    fn line_cols_sorted_accepts_duplicates_and_monotone() {
+        let f = file("a\nb");
+        // Duplicate offsets are non-decreasing — allowed edge.
+        let coords = f.line_cols_sorted([0, 0, 2]).unwrap();
+        assert_eq!(coords.len(), 3);
+        assert_eq!(coords[0], coords[1]);
+        assert_eq!(
+            coords[0],
+            (NonZeroU64::new(1).unwrap(), NonZeroU64::new(1).unwrap())
+        );
+        assert_eq!(
+            coords[2],
+            (NonZeroU64::new(2).unwrap(), NonZeroU64::new(1).unwrap())
+        );
     }
 }

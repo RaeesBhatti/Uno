@@ -37,13 +37,18 @@ where
 
 /// Phase gate R-M2-21: lex first; only lex-clean streams are parsed.
 fn pipeline(text: String) -> (SourceFile, Vec<Diagnostic>) {
-    let file = SourceFile::new(FileId(0), "prop.ono".into(), text);
+    let file = SourceFile::new(ono::diag::SourceFileInput {
+        id: FileId(0),
+        name: "prop.ono".into(),
+        text: text,
+    })
+    .expect("generated source must fit");
     let lexed = lexer::lex(&file);
-    if !lexed.diagnostics.is_empty() {
-        return (file, lexed.diagnostics);
+    if !lexed.diagnostics().is_empty() {
+        return (file, lexed.diagnostics().to_vec());
     }
-    let parsed = parser::parse(&file, lexed);
-    (file, parsed.diagnostics)
+    let parsed = parser::parse(&file, lexed).expect("parse input must be clean and origin-matched");
+    (file, parsed.diagnostics().to_vec())
 }
 
 proptest! {
@@ -51,33 +56,35 @@ proptest! {
 
     #[test]
     fn lexer_never_panics_and_spans_are_well_formed(src in any::<String>()) {
-        let file = SourceFile::new(FileId(0), "prop.ono".into(), src);
+        let file = SourceFile::new(ono::diag::SourceFileInput { id: FileId(0), name: "prop.ono".into(), text: src })
+            .expect("generated source must fit");
         let out = lexer::lex(&file);
 
-        let last = out.tokens.last().expect("token stream is never empty");
+        let last = out.tokens().last().expect("token stream is never empty");
         prop_assert!(matches!(last.kind, ono::token::TokenKind::Eof));
 
         let mut prev_start = 0u32;
-        for t in &out.tokens {
+        for t in out.tokens() {
             prop_assert!(t.span.start <= t.span.end);
-            prop_assert!((t.span.end as usize) <= file.text.len());
-            prop_assert!(file.text.is_char_boundary(t.span.start as usize));
-            prop_assert!(file.text.is_char_boundary(t.span.end as usize));
+            prop_assert!((t.span.end as usize) <= file.text().len());
+            prop_assert!(file.text().is_char_boundary(t.span.start as usize));
+            prop_assert!(file.text().is_char_boundary(t.span.end as usize));
             // Tokens appear in source order (Newline suppression deletes
             // tokens but never reorders them).
             prop_assert!(t.span.start >= prev_start);
             prev_start = t.span.start;
         }
-        for d in &out.diagnostics {
+        for d in out.diagnostics() {
             prop_assert!(d.span.start <= d.span.end);
-            prop_assert!((d.span.end as usize) <= file.text.len());
+            prop_assert!((d.span.end as usize) <= file.text().len());
         }
     }
 
     #[test]
     fn rendering_lexer_diagnostics_is_clean_and_bounded(src in any::<String>()) {
-        let file = SourceFile::new(FileId(0), "prop.ono".into(), src);
-        for d in &lexer::lex(&file).diagnostics {
+        let file = SourceFile::new(ono::diag::SourceFileInput { id: FileId(0), name: "prop.ono".into(), text: src })
+            .expect("generated source must fit");
+        for d in lexer::lex(&file).diagnostics() {
             check_rendered(&file, d)?;
         }
     }
@@ -91,8 +98,9 @@ proptest! {
         // The renderer is documented as defensive against spans that are
         // NOT boundary-aligned (diag.rs module header) — feed it arbitrary
         // offsets, clamped only enough to satisfy start <= end.
-        let file = SourceFile::new(FileId(0), "prop.ono".into(), src);
-        let max = file.text.len() as u32;
+        let file = SourceFile::new(ono::diag::SourceFileInput { id: FileId(0), name: "prop.ono".into(), text: src })
+            .expect("generated source must fit");
+        let max = file.text().len() as u32;
         let (start, end) = (start.min(max), end.min(max));
         let d = Diagnostic {
             code: Code::E0001,
@@ -126,7 +134,7 @@ proptest! {
                 .iter()
                 .map(|d| (d.span.start, d.span.end, d.span.file))
                 .collect();
-            (file.text.len(), checks)
+            (file.text().len(), checks)
         });
         for (start, end, file_id) in span_checks {
             prop_assert!(start <= end, "span start {start} > end {end}");
@@ -143,6 +151,23 @@ proptest! {
 /// invisible character in the echo beyond the documented `\n`/`\t` carve-outs.
 fn check_rendered(file: &SourceFile, d: &Diagnostic) -> Result<(), TestCaseError> {
     let r = file.render(d);
+    let mut location_parts = r
+        .lines()
+        .nth(1)
+        .expect("diagnostic location line")
+        .rsplit(':');
+    let column: u64 = location_parts
+        .next()
+        .expect("diagnostic column")
+        .parse()
+        .expect("numeric diagnostic column");
+    let line: u64 = location_parts
+        .next()
+        .expect("diagnostic line")
+        .parse()
+        .expect("numeric diagnostic line");
+    prop_assert!(line > 0, "diagnostic rendered line 0: {r}");
+    prop_assert!(column > 0, "diagnostic rendered column 0: {r}");
     // O(window) guarantee: generous fixed bound, still catastrophically
     // smaller than an O(line) or O(span) echo of a large input.
     prop_assert!(r.len() < 4_000, "rendered {} bytes", r.len());
@@ -166,10 +191,7 @@ const DEEP: usize = 600;
 fn deep_nesting_expression_yields_e0024() {
     on_big_stack("deep-expr", || {
         // Expression families: parens, brackets, and list-of nesting.
-        for (label, open, close) in [
-            ("parens", "(", ")"),
-            ("brackets", "[", "]"),
-        ] {
+        for (label, open, close) in [("parens", "(", ")"), ("brackets", "[", "]")] {
             let src = format!("let x = {}1{}", open.repeat(DEEP), close.repeat(DEEP));
             let (_file, diags) = pipeline(src);
             assert!(

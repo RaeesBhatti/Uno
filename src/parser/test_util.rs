@@ -5,7 +5,7 @@ use crate::ast::{
     Decl, Expr, ExprKind, LetDecl, LetLhs, Pattern, TypeAbstractDecl, TypeAdtDecl, TypeExpr,
     TypeExprKind,
 };
-use crate::diag::{Diagnostic, FileId, SourceFile};
+use crate::diag::{Diagnostic, FileId, SourceFile, SourceFileInput};
 use crate::lexer::lex;
 use crate::token::TokenKind;
 
@@ -30,24 +30,29 @@ fn assert_fragment_consumed(p: &mut Parser<'_>, src: &str) {
 }
 
 pub(crate) fn parse_src(src: &str) -> ParseOutput {
-    let file = SourceFile::new(FileId(0), "test.ono".into(), src.into());
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "test.ono".into(),
+        text: src.into(),
+    })
+    .expect("small test source");
     let lexed = lex(&file);
     assert!(
-        lexed.diagnostics.is_empty(),
+        lexed.diagnostics().is_empty(),
         "lex diagnostics: {:?}",
-        lexed.diagnostics
+        lexed.diagnostics()
     );
-    parse(&file, lexed)
+    parse(&file, lexed).expect("parse input must be clean and origin-matched")
 }
 
 pub(crate) fn type_abstract(out: &ParseOutput) -> &TypeAbstractDecl {
     assert!(
-        out.diagnostics.is_empty(),
+        out.diagnostics().is_empty(),
         "unexpected diagnostics: {:?}",
-        out.diagnostics
+        out.diagnostics()
     );
-    assert_eq!(out.module.decls.len(), 1);
-    match &out.module.decls[0] {
+    assert_eq!(out.module().decls.len(), 1);
+    match &out.module().decls[0] {
         Decl::TypeAbstract(t) => t,
         other => panic!("expected TypeAbstract, got {other:?}"),
     }
@@ -55,12 +60,12 @@ pub(crate) fn type_abstract(out: &ParseOutput) -> &TypeAbstractDecl {
 
 pub(crate) fn type_adt(out: &ParseOutput) -> &TypeAdtDecl {
     assert!(
-        out.diagnostics.is_empty(),
+        out.diagnostics().is_empty(),
         "unexpected diagnostics: {:?}",
-        out.diagnostics
+        out.diagnostics()
     );
-    assert_eq!(out.module.decls.len(), 1);
-    match &out.module.decls[0] {
+    assert_eq!(out.module().decls.len(), 1);
+    match &out.module().decls[0] {
         Decl::TypeAdt(t) => t,
         other => panic!("expected TypeAdt, got {other:?}"),
     }
@@ -78,12 +83,12 @@ pub(crate) fn named_ty<'a>(te: &'a TypeExpr, name: &str) -> &'a TypeExpr {
 
 pub(crate) fn let_decl_of(out: &ParseOutput) -> &LetDecl {
     assert!(
-        out.diagnostics.is_empty(),
+        out.diagnostics().is_empty(),
         "unexpected diagnostics: {:?}",
-        out.diagnostics
+        out.diagnostics()
     );
-    assert_eq!(out.module.decls.len(), 1);
-    match &out.module.decls[0] {
+    assert_eq!(out.module().decls.len(), 1);
+    match &out.module().decls[0] {
         Decl::Let(l) => l,
         other => panic!("expected Let, got {other:?}"),
     }
@@ -91,12 +96,17 @@ pub(crate) fn let_decl_of(out: &ParseOutput) -> &LetDecl {
 
 /// Build a Parser over a lexed fragment and call `.pattern()`.
 pub(crate) fn parse_pattern(src: &str) -> Result<Pattern, Vec<Diagnostic>> {
-    let file = SourceFile::new(FileId(0), "test.ono".into(), src.into());
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "test.ono".into(),
+        text: src.into(),
+    })
+    .expect("small test source");
     let lexed = lex(&file);
     assert!(
-        lexed.diagnostics.is_empty(),
+        lexed.diagnostics().is_empty(),
         "lex diagnostics: {:?}",
-        lexed.diagnostics
+        lexed.diagnostics()
     );
     let mut p = Parser::new(&file, lexed);
     match p.pattern() {
@@ -121,12 +131,17 @@ pub(crate) fn pattern_of(src: &str) -> Pattern {
 }
 
 pub(crate) fn parse_let_lhs(src: &str) -> Result<LetLhs, Vec<Diagnostic>> {
-    let file = SourceFile::new(FileId(0), "test.ono".into(), src.into());
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "test.ono".into(),
+        text: src.into(),
+    })
+    .expect("small test source");
     let lexed = lex(&file);
     assert!(
-        lexed.diagnostics.is_empty(),
+        lexed.diagnostics().is_empty(),
         "lex diagnostics: {:?}",
-        lexed.diagnostics
+        lexed.diagnostics()
     );
     let mut p = Parser::new(&file, lexed);
     match p.let_lhs() {
@@ -145,12 +160,17 @@ pub(crate) fn parse_let_lhs(src: &str) -> Result<LetLhs, Vec<Diagnostic>> {
 
 /// Build a Parser over a lexed fragment and call `.expr()`.
 pub(crate) fn parse_expr(src: &str) -> Result<Expr, Vec<Diagnostic>> {
-    let file = SourceFile::new(FileId(0), "test.ono".into(), src.into());
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "test.ono".into(),
+        text: src.into(),
+    })
+    .expect("small test source");
     let lexed = lex(&file);
     assert!(
-        lexed.diagnostics.is_empty(),
+        lexed.diagnostics().is_empty(),
         "lex diagnostics: {:?}",
-        lexed.diagnostics
+        lexed.diagnostics()
     );
     let mut p = Parser::new(&file, lexed);
     match p.expr() {
@@ -197,12 +217,17 @@ pub(crate) fn assert_int(e: &Expr, n: i64) {
 
 /// Like `parse_expr` but keeps report-and-continue diagnostics (E0018).
 pub(crate) fn parse_expr_with_diags(src: &str) -> (Option<Expr>, Vec<Diagnostic>) {
-    let file = SourceFile::new(FileId(0), "test.ono".into(), src.into());
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "test.ono".into(),
+        text: src.into(),
+    })
+    .expect("small test source");
     let lexed = lex(&file);
     assert!(
-        lexed.diagnostics.is_empty(),
+        lexed.diagnostics().is_empty(),
         "lex diagnostics: {:?}",
-        lexed.diagnostics
+        lexed.diagnostics()
     );
     let mut p = Parser::new(&file, lexed);
     match p.expr() {

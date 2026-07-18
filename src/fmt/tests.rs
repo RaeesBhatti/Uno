@@ -1,0 +1,781 @@
+//! Formatter private unit and negative-space tests.
+
+use super::*;
+use crate::diag::{FileId, SourceFileInput};
+use crate::lexer;
+use crate::parser;
+
+/// Peel only genuinely redundant outer groups, using syntax-aware scanning
+/// that does not treat parentheses inside string/template carriers as group
+/// delimiters (R-M3-9). Retained for regression tests of string-aware peeling.
+fn peel_parens(s: &str) -> &str {
+    let mut t = s.trim();
+    while t.starts_with('(') && t.ends_with(')') && balanced_outer_syntax_aware(t) {
+        t = t[1..t.len() - 1].trim();
+    }
+    t
+}
+
+/// True when `s` is a single outer parenthesized group whose closer is the
+/// final `)`, counting only parentheses outside string/template carriers.
+fn balanced_outer_syntax_aware(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        break;
+                    }
+                    // Template holes `${...}` may nest; scan for `${` then
+                    // balance braces/parens inside with the same string rules.
+                    if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        i += 2;
+                        let mut brace = 1i32;
+                        while i < bytes.len() && brace > 0 {
+                            match bytes[i] {
+                                b'"' => {
+                                    i += 1;
+                                    while i < bytes.len() {
+                                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                            i += 2;
+                                            continue;
+                                        }
+                                        if bytes[i] == b'"' {
+                                            i += 1;
+                                            break;
+                                        }
+                                        i += 1;
+                                    }
+                                    continue;
+                                }
+                                b'{' => brace += 1,
+                                b'}' => brace -= 1,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == bytes.len() - 1;
+                }
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn format_src(src: &str) -> Result<String, String> {
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: src.into(),
+    })
+    .map_err(|e| e.to_string())?;
+    let lexed = lexer::lex(&file);
+    if !lexed.diagnostics().is_empty() {
+        return Err(format!("lex: {}", lexed.diagnostics()[0].message));
+    }
+    let parsed = parser::parse(&file, lexed).map_err(|e| e.to_string())?;
+    if !parsed.diagnostics().is_empty() {
+        return Err(format!("parse: {}", parsed.diagnostics()[0].message));
+    }
+    let result = format(&file, &parsed).map_err(|e| e.to_string())?;
+    Ok(result.source().as_str().to_string())
+}
+
+#[test]
+fn first_ast_difference_reports_nested_structure() {
+    // Equal decl counts but different nested expression structure.
+    let left_src = "let x = a + b\n";
+    let right_src = "let x = a * b\n";
+    let parse = |s: &str| {
+        let file = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "t.ono".into(),
+            text: s.into(),
+        })
+        .unwrap();
+        let lexed = lexer::lex(&file);
+        parser::parse(&file, lexed).unwrap()
+    };
+    let mut left = parse(left_src).module().clone();
+    let mut right = parse(right_src).module().clone();
+    ast::strip_spans(&mut left);
+    ast::strip_spans(&mut right);
+    let ev = first_ast_difference(&left, &right);
+    assert!(
+        ev.contains("path ")
+            && (ev.contains("op")
+                || ev.contains("Binary")
+                || ev.contains("lhs")
+                || ev.contains("rhs")
+                || ev.contains("structure")
+                || ev.contains("kind")),
+        "must report actionable path: {ev}"
+    );
+    // Evidence sides must not be identical summaries when structure differs.
+    assert!(
+        !ev.contains("left imports=1 decls=1 vs right imports=1 decls=1") || ev.len() > 60,
+        "must not be count-only: {ev}"
+    );
+    assert_ne!(left, right);
+}
+
+#[test]
+fn reserve_failure_is_format_error() {
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: "let x = 1\n".into(),
+    })
+    .unwrap();
+    let lexed = lexer::lex(&file);
+    let parsed = parser::parse(&file, lexed).unwrap();
+    let err = match format_with_reserve_failure_for_test(&file, &parsed) {
+        Ok(_) => panic!("expected reservation FormatError"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("reservation"), "{err}");
+    assert_eq!(err.phase_for_test(), "output_reservation");
+}
+
+#[test]
+fn carrier_source_reserve_failure_is_source_phase_format_error() {
+    // Provenance reconstruction must not swallow line-index reservation
+    // failures as empty tokens (R-M3-13 / M3-plan failure matrix).
+    let src = "let x = (0xFF)\n";
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: src.into(),
+    })
+    .unwrap();
+    let lexed = lexer::lex(&file);
+    let parsed = parser::parse(&file, lexed).unwrap();
+    assert!(parsed.diagnostics().is_empty());
+    inject_carrier_source_reserve_failure_for_test();
+    let err = match format(&file, &parsed) {
+        Ok(_) => panic!("expected carrier/source FormatError"),
+        Err(e) => e,
+    };
+    let phase = err.phase_for_test();
+    assert!(
+        phase == "source_construction" || phase == "carrier",
+        "expected source/carrier phase, got {phase}: {err}"
+    );
+    assert!(
+        err.to_string().contains("line index") || err.to_string().contains("carrier"),
+        "actionable refusal: {err}"
+    );
+}
+
+#[test]
+fn anchor_source_reserve_failure_is_source_phase_format_error() {
+    // Trivia-anchor reconstruction is independent of the carrier pass: a
+    // later reservation refusal must not become an empty token list
+    // (R-M3-13 / AGENTS.md silent-fallback ban).
+    let src = "let x = 1 // keep\n";
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: src.into(),
+    })
+    .unwrap();
+    let lexed = lexer::lex(&file);
+    let parsed = parser::parse(&file, lexed).unwrap();
+    assert!(parsed.diagnostics().is_empty());
+    inject_anchor_source_reserve_failure_for_test();
+    let err = match format(&file, &parsed) {
+        Ok(_) => panic!("expected anchor/source FormatError"),
+        Err(e) => e,
+    };
+    let phase = err.phase_for_test();
+    assert!(
+        phase == "source_construction" || phase == "trivia",
+        "expected source/trivia phase, got {phase}: {err}"
+    );
+    assert!(
+        err.to_string().contains("line index")
+            || err.to_string().contains("trivia-anchor")
+            || err.to_string().contains("anchor"),
+        "actionable refusal: {err}"
+    );
+}
+
+#[test]
+fn find_spelling_offset_clamps_multibyte_search_limits() {
+    // Rocket is four UTF-8 bytes. Byte ranges that land mid-scalar must not panic.
+    let text = "\"🚀\"? // 🚀";
+    let rocket_start = text.find('🚀').unwrap();
+    // Mid-scalar end bound after the first rocket.
+    let mid = (rocket_start + 2) as u32;
+    let found = find_spelling_offset(text, 0, mid, "🚀");
+    // Clamped range may or may not include the full rocket; must not panic.
+    let _ = found;
+    // Search past operand with end inside the comment rocket.
+    let q = text.find('?').unwrap() as u32;
+    let comment_rocket = text.rfind('🚀').unwrap();
+    let mid_comment = (comment_rocket + 2) as u32;
+    let op = find_spelling_offset(text, q, mid_comment, "?");
+    assert_eq!(op, Some(q));
+    // Multibyte scalar immediately before a search start.
+    let before_q = find_spelling_offset(text, mid, (text.len()) as u32, "?");
+    assert_eq!(before_q, Some(q));
+}
+
+#[test]
+fn peel_parens_ignores_parens_inside_strings() {
+    assert_eq!(peel_parens(r#"(")")"#), r#"")""#);
+    assert_eq!(peel_parens("(0xFF)"), "0xFF");
+    assert_eq!(peel_parens(r#"((")"))"#), r#"")""#);
+}
+
+#[test]
+fn match_guard_lambda_retains_outer_group() {
+    let src = "let y = match x { _ if ((z) => z) => 1, _ => 2 }\n";
+    let out = format_src(src).expect("format");
+    assert!(
+        out.contains("_ if ((z) => z) => 1,"),
+        "expected guard lambda group:\n{out}"
+    );
+    let twice = format_src(&out).expect("second");
+    assert_eq!(out, twice);
+}
+
+#[test]
+fn string_with_paren_drops_redundant_group() {
+    let src = "let x = (\")\")\n";
+    let out = format_src(src).expect("format");
+    assert_eq!(out, "let x = \")\"\n");
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn extern_member_eol_comments_stay_on_signature() {
+    let src = include_str!("../../tests/fixtures/spec_12_2_extern.ono");
+    let out = format_src(src).expect("format");
+    assert!(
+        out.contains("Option<Element> // the DOM spec's type,"),
+        "{out}"
+    );
+    assert!(out.contains("String // declared as such"), "{out}");
+    assert!(out.contains("Nil // `as` rename"), "{out}");
+    assert!(
+        out.contains("Dynamic // this author chose distrust"),
+        "{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn adt_ctor_eol_comment_stays_before_next_ctor() {
+    let src = include_str!("../../tests/corpus/ok/parse_continuation_lines.ono");
+    let out = format_src(src).expect("format");
+    assert!(
+        out.contains("Circle(radius: Float) // continues the type declaration"),
+        "{out}"
+    );
+    // Comment must remain before Rect, not after the whole type.
+    let circle = out.find("Circle").expect("Circle");
+    let comment = out
+        .find("// continues the type declaration")
+        .expect("comment");
+    let rect = out.find("Rect").expect("Rect");
+    assert!(circle < comment && comment < rect, "{out}");
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn leading_call_arg_comment_formats() {
+    let src = "let x = f(\n  // keep\n  1\n)\n";
+    let out = format_src(src).expect("format");
+    assert!(out.contains("// keep"), "{out}");
+    assert!(out.contains("1,"), "{out}");
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn wide_record_type_breaks() {
+    let src = "type Wide = { firstFieldWithVeryLongName: Int, secondFieldWithVeryLongName: Int, thirdFieldWithVeryLongName: Int }\n";
+    let out = format_src(src).expect("format");
+    assert!(out.contains(",\n"), "expected broken layout:\n{out}");
+    for line in out.lines() {
+        if line.contains("//") {
+            continue;
+        }
+        assert!(
+            line.chars().count() <= LINE_BUDGET,
+            "line over budget ({}): {line}",
+            line.chars().count()
+        );
+    }
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn long_single_declared_param_breaks() {
+    let src = "function f(veryLongParameterNameThatExceedsBudgetAlone: VeryLongTypeNameForTheParameterAnnotation) { 1 }\n";
+    let out = format_src(src).expect("format");
+    assert!(
+        out.contains("veryLongParameterNameThatExceedsBudgetAlone:"),
+        "{out}"
+    );
+    assert!(
+        out.contains(",\n") || out.lines().count() > 2,
+        "expected broken params:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn line_cols_sorted_is_monotone_no_rescan() {
+    // 4096 sites on one long line: one monotone pass (R-M3-10).
+    let n = 4096u32;
+    let mut text = String::from("let xs = [");
+    for i in 0..n {
+        if i > 0 {
+            text.push_str(", ");
+        }
+        text.push_str("g()?");
+    }
+    text.push_str("]\n");
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: text.clone(),
+    })
+    .unwrap();
+    let offsets: Vec<u32> = {
+        let mut o = Vec::new();
+        let b = text.as_bytes();
+        for i in 0..b.len() {
+            if b[i] == b'?' {
+                o.push(i as u32);
+            }
+        }
+        o
+    };
+    assert_eq!(offsets.len(), n as usize);
+    let start = std::time::Instant::now();
+    let coords = file.line_cols_sorted(offsets.iter().copied()).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(coords.len(), offsets.len());
+    // Soft ceiling: quadratic would be many seconds for 4k * long line.
+    assert!(
+        elapsed.as_millis() < 500,
+        "batch coord resolve too slow: {elapsed:?}"
+    );
+    for (i, (line, col)) in coords.iter().enumerate() {
+        assert_eq!(line.get(), 1, "all on line 1");
+        if i > 0 {
+            assert!(col.get() > coords[i - 1].1.get());
+        }
+    }
+}
+
+#[test]
+fn production_propagation_token_lookup_is_subquadratic() {
+    // 4096 sibling non-root `g()?` through production collect_warnings:
+    // token work is O(T + W log T), not O(W · T) (R-M3-10 / M3-plan).
+    let n = 4096usize;
+    let body = (0..n).map(|_| "g()?").collect::<Vec<_>>().join(", ");
+    let src = format!("let xs = [{body}]\n");
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: src.clone(),
+    })
+    .unwrap();
+    let lexed = lexer::lex(&file);
+    let parsed = parser::parse(&file, lexed).unwrap();
+    PROPAGATION_TOKEN_INSPECTS.with(|c| c.set(0));
+    let warnings = collect_warnings(&file, parsed.module()).unwrap();
+    let inspects = PROPAGATION_TOKEN_INSPECTS.with(|c| c.get());
+    let prop_warns = warnings
+        .iter()
+        .filter(|w| {
+            matches!(
+                w.kind,
+                FormatWarningKind::PropagationDoesNotTerminateBinding
+            )
+        })
+        .count();
+    assert_eq!(prop_warns, n);
+    let tokens = lex_tokens_for_carriers(&src).expect("carrier tokens");
+    let t = tokens.len() as u64;
+    let w = n as u64;
+    // Amortized bound: each site does O(log T) binary search + a short
+    // forward walk over a constant-size `g()?` region — not O(T) per site.
+    // Allow O(W · (log T + C)) with a generous C for the short scans.
+    let log_t = (t.ilog2() as u64).saturating_add(1);
+    let bound = w.saturating_mul(log_t.saturating_add(32)).saturating_add(t);
+    assert!(
+        inspects <= bound,
+        "token location work too high: inspects={inspects} bound={bound} T={t} W={w}"
+    );
+    // Quadratic O(W·T) would be ~4096 * ~16k ≈ 67M; ensure we stay far below.
+    assert!(
+        inspects < w.saturating_mul(t) / 4,
+        "looks quadratic: inspects={inspects} W*T={}",
+        w.saturating_mul(t)
+    );
+}
+
+#[test]
+fn validate_rejects_comment_moved_across_colon() {
+    // Anchor equality: original has comment after colon; a hand-built
+    // candidate that moves it before the label must fail validation.
+    let src = "let y = f(\n  name: // keep\n    1,\n)\n";
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: src.into(),
+    })
+    .unwrap();
+    let lexed = lexer::lex(&file);
+    let parsed = parser::parse(&file, lexed).unwrap();
+    assert!(parsed.diagnostics().is_empty());
+    // Cross the colon: comment before label name.
+    let bad = "let y = f(\n  // keep\n  name: 1,\n)\n";
+    let err = validate_candidate(&file, &parsed, bad);
+    assert!(err.is_err(), "must reject colon crossing");
+    let msg = err.unwrap_err().to_string();
+    assert!(
+        msg.contains("trivia") || msg.contains("anchor") || msg.contains("AST"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn owner_trivia_import_param_generic_record_type() {
+    let cases = [
+        "import {\n  // keep\n  A\n} from \"m\"\n",
+        "import {\n  A,\n  // mid\n  B\n} from \"m\"\n",
+        "function f(\n  x: Int\n  // keep\n): Int { 1 }\n",
+        "function f<\n  // keep\n  A\n>(x: A) { x }\n",
+        "type T = { x: // keep\n  Int }\n",
+        "type T = {\n  // keep\n  x: Int\n}\n",
+        "type T = {\n  x: Int\n  // keep\n}\n",
+    ];
+    for src in cases {
+        let out = format_src(src).unwrap_or_else(|e| panic!("format {src:?}: {e}"));
+        assert!(out.contains("// keep") || out.contains("// mid"), "{out}");
+        assert_eq!(out, format_src(&out).unwrap(), "idempotent: {src:?}\n{out}");
+    }
+}
+
+#[test]
+fn empty_delimiter_owners_keep_interior_comments() {
+    let cases = [
+        "let x = f(// keep\n)\n",
+        "let x = [// keep\n]\n",
+        "let x = {// keep\n}\n",
+        "let x = (// keep\n) => 1\n",
+    ];
+    for src in cases {
+        let out = format_src(src).unwrap_or_else(|e| panic!("format {src:?}: {e}"));
+        assert!(out.contains("// keep"), "{out}");
+        // Comment stays before the matching closer on the same construct.
+        let keep = out.find("// keep").expect("comment");
+        let tail = &out[keep..];
+        assert!(
+            tail.contains(')') || tail.contains(']') || tail.contains('}'),
+            "comment escaped owner:\n{out}"
+        );
+        assert_eq!(out, format_src(&out).unwrap());
+    }
+}
+
+#[test]
+fn leading_comments_share_element_indent() {
+    for src in [
+        "let x = f(\n  // keep\n  1\n)\n",
+        "let xs = [\n  // keep\n  1\n]\n",
+        "let r = {\n  // keep\n  x: 1\n}\n",
+    ] {
+        let out = format_src(src).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            out.contains("\n  // keep\n"),
+            "expected +2 indent comment:\n{out}"
+        );
+        assert_eq!(out, format_src(&out).unwrap());
+    }
+}
+
+#[test]
+fn record_pre_closer_and_call_opener_eol() {
+    let rec = "let r = {\n  x: 1,\n  // keep\n}\n";
+    let out = format_src(rec).unwrap();
+    let keep = out.find("// keep").unwrap();
+    let close = out.rfind('}').unwrap();
+    assert!(keep < close, "{out}");
+    assert!(out.contains("  // keep\n"), "{out}");
+
+    let call = "let y = f(// keep\n  1\n)\n";
+    let out = format_src(call).unwrap();
+    assert!(out.contains("f( // keep"), "{out}");
+    assert!(out.contains("  1,"), "{out}");
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn postfix_dot_and_match_arrow_side_aware() {
+    let field = "let x = (a. // keep\n  b)\n";
+    let out = format_src(field).unwrap();
+    assert!(
+        out.contains(". // keep") || out.contains(".// keep"),
+        "{out}"
+    );
+    let dot = out.find('.').unwrap();
+    let keep = out.find("// keep").unwrap();
+    let name = out.rfind('b').unwrap();
+    assert!(dot < keep && keep < name, "{out}");
+
+    let arm = "let y = match x { p => // keep\n  1 }\n";
+    let out = format_src(arm).unwrap();
+    assert!(out.contains("=> // keep"), "{out}");
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn multiline_raw_list_stays_flat_by_physical_segments() {
+    let a69 = "a".repeat(69);
+    let src = format!("let xs = [`{a69}\nb`]\n");
+    let out = format_src(&src).unwrap();
+    assert_eq!(out.lines().count(), 2, "must stay flat:\n{out}");
+    assert!(!out.contains(",\n"), "{out}");
+    let src2 = format!("let xs = [`{a69}\nb`, 1]\n");
+    let out2 = format_src(&src2).unwrap();
+    assert!(
+        !out2.contains(",\n  1"),
+        "tail must not force break:\n{out2}"
+    );
+    assert_eq!(out2, format_src(&out2).unwrap());
+}
+
+#[test]
+fn named_import_width_includes_from_suffix() {
+    let src =
+        "import { type AAAAAAAAAAAAAAAAAAAA } from \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n";
+    let out = format_src(src).unwrap();
+    assert!(out.contains("{\n"), "must break named list:\n{out}");
+    assert!(out.contains("} from \""), "closer owns from:\n{out}");
+    for line in out.lines() {
+        if line.contains("//") {
+            continue;
+        }
+        assert!(
+            line.chars().count() <= LINE_BUDGET,
+            "over budget ({}): {line}",
+            line.chars().count()
+        );
+    }
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn long_if_forces_outer_block_break() {
+    let src = "function longFunctionName(x: Int): Int { if (thisIsAnExtremelyLongConditionName) { 1 } else { 2 } }\n";
+    let out = format_src(src).unwrap();
+    assert!(out.contains("{\n  if "), "outer block must break:\n{out}");
+    for line in out.lines() {
+        if line.contains("//") {
+            continue;
+        }
+        assert!(
+            line.chars().count() <= LINE_BUDGET,
+            "over budget ({}): {line}",
+            line.chars().count()
+        );
+    }
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn unary_return_assert_parenthesization() {
+    for src in [
+        "let x = (!x).y\n",
+        "let x = (return a)?\n",
+        "let x = (return a) |> b\n",
+        "let x = (assert a)?\n",
+        "let x = (assert a) |> b\n",
+        "let x = b |> f(x: (return a))\n",
+    ] {
+        let out = format_src(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(out, format_src(&out).unwrap(), "{src}");
+    }
+}
+
+#[test]
+fn literal_token_lookup_is_subquadratic() {
+    // Thousands of int literals: inspected tokens must be O(tokens + lits),
+    // not O(tokens * lits).
+    let n = 2000usize;
+    let mut src = String::from("let xs = [");
+    for i in 0..n {
+        if i > 0 {
+            src.push_str(", ");
+        }
+        src.push_str("1");
+    }
+    src.push_str("]\n");
+    LITERAL_TOKEN_INSPECTS.with(|c| c.set(0));
+    let out = format_src(&src).expect("format large list");
+    let inspects = LITERAL_TOKEN_INSPECTS.with(|c| c.get());
+    // Quadratic would be ~n^2 per pass * several passes. Bound linearly.
+    let tokens_est = (n * 2) as u64; // commas + ints, rough
+    assert!(
+        inspects < tokens_est.saturating_mul(40).saturating_add(10_000),
+        "literal inspects too high (quadratic?): {inspects} for n={n}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn trivia_range_queries_are_not_full_scans() {
+    let n = 500usize;
+    let mut src = String::from("let xs = [\n");
+    for i in 0..n {
+        src.push_str("  // c\n  1,\n");
+        let _ = i;
+    }
+    src.push_str("]\n");
+    TRIVIA_RANGE_INSPECTS.with(|c| c.set(0));
+    let out = format_src(&src).expect("format");
+    let inspects = TRIVIA_RANGE_INSPECTS.with(|c| c.get());
+    // Full scan per node would be T*N with T≈n, N large. Binary search
+    // stays near log(T) per query.
+    let t = n as u64;
+    assert!(
+        inspects < t.saturating_mul(t).saturating_div(2),
+        "trivia inspect cost too high: {inspects} for T={t}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn format_error_phases_and_source_chain() {
+    // Reservation phase — dedicated path, no process-wide flag races.
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: "let x = 1\n".into(),
+    })
+    .unwrap();
+    let lexed = lexer::lex(&file);
+    let parsed = parser::parse(&file, lexed).unwrap();
+    let err = match format_with_reserve_failure_for_test(&file, &parsed) {
+        Ok(_) => panic!("expected reservation FormatError"),
+        Err(e) => e,
+    };
+    assert_eq!(err.phase_for_test(), "output_reservation");
+    assert!(err.to_string().contains("reservation"));
+
+    // Trivia phase with first-difference evidence.
+    let src = "let y = f(\n  name: // keep\n    1,\n)\n";
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: src.into(),
+    })
+    .unwrap();
+    let lexed = lexer::lex(&file);
+    let parsed = parser::parse(&file, lexed).unwrap();
+    let bad = "let y = f(\n  // keep\n  name: 1,\n)\n";
+    let err = validate_candidate(&file, &parsed, bad).unwrap_err();
+    assert_eq!(err.phase_for_test(), "trivia");
+    assert!(err.to_string().contains("trivia") || err.to_string().contains("index"));
+}
+
+#[test]
+fn shallow_sibling_groups_scale_near_linear() {
+    // Interval ownership index: child-containment comparisons stay near-linear
+    // for 8k and 16k shallow `(n)` siblings (R-M3-9 / PLAN.md). Counts actual
+    // containment comparisons, not merely candidate group walks.
+    fn ownership_work_for(n: usize) -> (u64, String) {
+        let body = (0..n)
+            .map(|i| format!("({i})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let src = format!("let xs = [{body}]\n");
+        let file = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "t.ono".into(),
+            text: src.clone(),
+        })
+        .unwrap();
+        let lexed = lexer::lex(&file);
+        let parsed = parser::parse(&file, lexed).unwrap();
+        assert!(
+            parsed.diagnostics().is_empty(),
+            "parse must be clean for n={n}"
+        );
+        let groups = parsed.paren_group_spans();
+        let index = GroupIndex::build(groups);
+        // Full landmark pass (uses owned_layers via collect_expr_landmarks).
+        let retained = std::collections::HashSet::new();
+        let _ = collect_syntax_landmarks(file.text(), parsed.module(), &index, &retained);
+        let comparisons = index.inspection_count();
+        let out = format_src(&src).expect("format");
+        assert_eq!(out, format_src(&out).unwrap(), "idempotent n={n}");
+        (comparisons, out)
+    }
+    let (work8, out8) = ownership_work_for(8_000);
+    let (work16, _) = ownership_work_for(16_000);
+    assert!(out8.contains("0"), "{out8}");
+    // Near-linear: 16k ownership work < ~3× the 8k work (not n² child scans).
+    assert!(
+        work16 < work8.saturating_mul(3),
+        "ownership containment work not near-linear: 8k={work8} 16k={work16}"
+    );
+    // Absolute bound: one containment comparison per candidate window, not N children.
+    assert!(
+        work8 < 8_000u64 * 20,
+        "8k containment comparisons too high (linear child scan residual?): {work8}"
+    );
+    assert!(
+        work16 < 16_000u64 * 20,
+        "16k containment comparisons too high: {work16}"
+    );
+}
