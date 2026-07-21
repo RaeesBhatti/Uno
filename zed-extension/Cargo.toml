@@ -1,0 +1,13 @@
+[package]
+name = "zed_ono"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Zed extension for the Ono programming language"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"

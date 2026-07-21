@@ -1,0 +1,19 @@
+name = "Ono"
+grammar = "ono"
+path_suffixes = ["ono"]
+line_comments = ["// ", "/// "]
+tab_size = 2
+hard_tabs = false
+autoclose_before = ";:.,=}])>`"
+
+brackets = [
+  { start = "{", end = "}", close = true, newline = true },
+  { start = "[", end = "]", close = true, newline = true },
+  { start = "(", end = ")", close = true, newline = true },
+  { start = "\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+  { start = "`", end = "`", close = true, newline = false, not_in = ["string", "comment"] },
+]
+
+# Inside strings, allow `-` to participate in completion queries (paths, etc.).
+[overrides.string]
+completion_query_characters = ["-", "/"]

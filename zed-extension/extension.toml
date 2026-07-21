@@ -1,0 +1,25 @@
+id = "ono"
+name = "Ono"
+version = "0.1.0"
+schema_version = 1
+authors = ["Ono contributors"]
+description = "Language support for Ono: syntax highlighting, outline, and LSP via `ono lsp`."
+repository = "https://github.com/ono-lang/ono"
+
+languages = ["languages/ono"]
+
+[language_servers.ono]
+name = "Ono LSP"
+language = "Ono"
+
+# Local grammar for Install Dev Extension (nested git repo at tree-sitter-ono/).
+# After grammar changes: cd ../tree-sitter-ono && git add -A && git commit &&
+# update `rev` below to `git rev-parse HEAD`.
+[grammars.ono]
+repository = "file:///Users/raeesbhatti/Projects/Ono/tree-sitter-ono"
+rev = "e99cc6c3086e71eeceb543cf21970dc5e266b2c3"
+
+# Future publish (remote grammar once tree-sitter-ono is published):
+# [grammars.ono]
+# repository = "https://github.com/ono-lang/tree-sitter-ono"
+# rev = "<commit-sha>"
