@@ -1,0 +1,220 @@
+//! Helpers for constructing type-checker diagnostics (codes live in `diag::Code`).
+
+use crate::diag::{Code, Diagnostic, Span};
+
+use super::ty::Type;
+
+pub fn unbound(span: Span, kind: &str, name: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0300,
+        span,
+        message: format!("unbound {kind} `{name}`"),
+        hint: None,
+    }
+}
+
+pub fn type_mismatch(span: Span, expected: &Type, found: &Type) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0401,
+        span,
+        message: format!("type mismatch: expected `{expected}`, found `{found}`"),
+        hint: None,
+    }
+}
+
+pub fn cannot_unify(span: Span, left: &Type, right: &Type) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0402,
+        span,
+        message: format!("cannot unify `{left}` with `{right}`"),
+        hint: None,
+    }
+}
+
+pub fn unknown_field(span: Span, ty: &Type, field: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0601,
+        span,
+        message: format!("`{ty}` has no field `{field}` — the dot reads data, it does not call functions"),
+        hint: Some(format!(
+            "use a qualified call if you meant behavior: `value |> module.fn(…)`"
+        )),
+    }
+}
+
+pub fn field_on_non_record(span: Span, ty: &Type) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0311,
+        span,
+        message: format!("field access requires a record or single-constructor shape, found `{ty}`"),
+        hint: None,
+    }
+}
+
+pub fn unknown_receiver(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0311,
+        span,
+        message: "field access on undetermined receiver — annotate the parameter".into(),
+        hint: Some("e.g. `(u: { name: String }) => u.name`".into()),
+    }
+}
+
+pub fn e0631_single_ctor_payload(span: Span, type_name: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0631,
+        span,
+        message: "a single-constructor type with an unnamed payload adds a wrapper where the language has a wall".into(),
+        hint: Some(format!("type {type_name} = Int   (§3.4 abstract type)")),
+    }
+}
+
+pub fn e0632_record_rest(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0632,
+        span,
+        message: "a record here needs a name".into(),
+        hint: Some("declare a type and use it, or keep the record in a flow position (§3.2)".into()),
+    }
+}
+
+pub fn wrong_label(span: Span, label: &str, decl: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0711,
+        span,
+        message: format!("unlabeled or wrong argument form for `{label}` in call to `{decl}`"),
+        hint: None,
+    }
+}
+
+pub fn missing_label(span: Span, label: &str, decl: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0712,
+        span,
+        message: format!("missing label `{label}` in call to `{decl}`"),
+        hint: None,
+    }
+}
+
+pub fn extra_label(span: Span, label: &str, decl: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0713,
+        span,
+        message: format!("unknown label `{label}` in call to `{decl}`"),
+        hint: None,
+    }
+}
+
+pub fn duplicate_label(span: Span, label: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0714,
+        span,
+        message: format!("duplicate label `{label}`"),
+        hint: None,
+    }
+}
+
+pub fn module_not_found(span: Span, path: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0502,
+        span,
+        message: format!("module not found: `{path}`"),
+        hint: None,
+    }
+}
+
+pub fn non_exhaustive_match(span: Span, missing: &[String]) -> Diagnostic {
+    let list = if missing.is_empty() {
+        "_".into()
+    } else {
+        missing.join(", ")
+    };
+    Diagnostic {
+        code: Code::E0801,
+        span,
+        message: format!("non-exhaustive match: missing pattern(s) {list}"),
+        hint: Some("add the missing cases or a catch-all `_` / binding arm".into()),
+    }
+}
+
+pub fn redundant_match_arm(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0802,
+        span,
+        message: "redundant match arm — this pattern is already covered".into(),
+        hint: Some("remove the arm or reorder patterns".into()),
+    }
+}
+
+pub fn incomparable(span: Span, ty: &Type, path: &str) -> Diagnostic {
+    let where_ = if path.is_empty() {
+        format!("`{ty}`")
+    } else {
+        format!("`{ty}` at `{path}`")
+    };
+    Diagnostic {
+        code: Code::E0810,
+        span,
+        message: format!("type {where_} is not comparable with `==` / `!=`"),
+        hint: Some(
+            "functions, Task, and Dynamic are never comparable; \
+             pass an explicit comparison function for generics (§10.1)"
+                .into(),
+        ),
+    }
+}
+
+pub fn illegal_dict_set_key(span: Span, ty: &Type) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0811,
+        span,
+        message: format!(
+            "Dict/Set key type must be Int, String, or Bool (or an abstract type over one), found `{ty}`"
+        ),
+        hint: Some("Float keys are rejected — NaN would poison lookup (§10.2)".into()),
+    }
+}
+
+pub fn template_hole_type(span: Span, ty: &Type) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0820,
+        span,
+        message: format!(
+            "template hole has type `{ty}`, which is not in the default display set {{String, Int, Float, Bool}}"
+        ),
+        hint: Some("convert explicitly, e.g. `${inspect(value)}` (§2.3)".into()),
+    }
+}
+
+pub fn bad_main_shape(span: Span, found: &Type) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0830,
+        span,
+        message: format!(
+            "exported `main` must be `() => Nil`, `() => Result<Nil, E>`, or `() => Task<Nil, E>`, found `{found}`"
+        ),
+        hint: Some("§8.5 entry-point shapes".into()),
+    }
+}
+
+pub fn question_outside_result(span: Span, detail: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0840,
+        span,
+        message: detail.into(),
+        hint: Some(
+            "`?` is legal only in a function whose return type is Result or Task; \
+             inside lambdas keep the Result and combine (§7.2)"
+                .into(),
+        ),
+    }
+}
+
+pub fn return_issue(span: Span, message: String, hint: Option<String>) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0841,
+        span,
+        message,
+        hint,
+    }
+}

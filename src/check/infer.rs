@@ -1,0 +1,2902 @@
+//! Bidirectional type checking: synthesize and check (M4–M5).
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{
+    self, Arg, BinaryOp, Block, BlockItem, CtorKind, CtorPatternArg, Decl, ElseBranch, Expr,
+    ExprKind, FunctionDecl, ImportItem, ImportKind, LetLhs, ListRest, MatchArm, Module, Pattern,
+    PatternKind, PatternLit, RecordFieldPattern, RecordItem, TypeExpr, TypeExprKind, UnaryOp,
+};
+use crate::diag::{Code, Diagnostic, Span};
+
+use super::call::{CallProtocol, CallProtocols};
+use super::comparable;
+use super::env::{
+    CtorBinding, CtorBindingKind, Env, ModuleBinding, TypeBinding, TypeBindingKind, ValueBinding,
+};
+use super::error;
+use super::exhaust::{self, ExhaustCtx, ExhaustResult};
+use super::modules::{self, ModuleGraph};
+use super::stdlib;
+use super::ty::{
+    self, AbstractInfo, AbstractTable, AdtInfo, AdtTable, CtorInfo, CtorShape, Type, Unifier,
+    storage_holds_anonymous_record,
+};
+
+/// Mutable checker state for one module.
+pub struct Checker<'a> {
+    pub home: String,
+    pub env: Env,
+    pub unifier: Unifier,
+    pub abstracts: AbstractTable,
+    pub adts: AdtTable,
+    pub diagnostics: Vec<Diagnostic>,
+    pub protocols: CallProtocols,
+    pub builtins: &'a HashMap<String, ModuleBinding>,
+    /// Expected error type for `?` propagation (from enclosing Result/Task).
+    pub prop_err: Option<Type>,
+    /// Expected return type for `return` (function payload; Task peeled for async).
+    pub return_ty: Option<Type>,
+    /// True while checking an `async function` body (§8.2 `await` legality).
+    pub in_async: bool,
+    /// When > 0, unbound named types in type expressions are treated as
+    /// opaque foreign types (§12.2 trusted extern surface) rather than E0300.
+    pub extern_type_depth: usize,
+}
+
+impl<'a> Checker<'a> {
+    pub fn new(home: String, builtins: &'a HashMap<String, ModuleBinding>) -> Self {
+        let mut env = Env::new();
+        // Install prelude into the root scope.
+        {
+            let mut types = HashMap::new();
+            let mut ctors = HashMap::new();
+            let mut values = HashMap::new();
+            stdlib::install_prelude(&mut types, &mut ctors, &mut values);
+            let scope = env.current_mut();
+            for (k, v) in types {
+                scope.define_type(k, v);
+            }
+            for (k, v) in ctors {
+                scope.define_ctor(k, v);
+            }
+            for (k, v) in values {
+                scope.define_value(k, v);
+            }
+        }
+        Checker {
+            home,
+            env,
+            unifier: Unifier::new(),
+            abstracts: AbstractTable::new(),
+            adts: AdtTable::new(),
+            diagnostics: Vec::new(),
+            protocols: CallProtocols::new(),
+            builtins,
+            prop_err: None,
+            return_ty: None,
+            in_async: false,
+            extern_type_depth: 0,
+        }
+    }
+
+    fn emit(&mut self, d: Diagnostic) {
+        self.diagnostics.push(d);
+    }
+
+    fn prune(&self, ty: &Type) -> Type {
+        self.unifier.prune(ty)
+    }
+
+    fn expand(&self, ty: &Type) -> Type {
+        self.unifier
+            .expand_abstract(ty, &self.home, &self.abstracts)
+    }
+
+    fn unify(&mut self, span: Span, left: &Type, right: &Type) {
+        if self
+            .unifier
+            .unify(left, right, &self.home, &self.abstracts)
+            .is_err()
+        {
+            let l = self.prune(left);
+            let r = self.prune(right);
+            self.emit(error::cannot_unify(span, &l, &r));
+        }
+    }
+
+    fn expect(&mut self, span: Span, expected: &Type, found: &Type) {
+        if self
+            .unifier
+            .unify(expected, found, &self.home, &self.abstracts)
+            .is_err()
+        {
+            let e = self.prune(expected);
+            let f = self.prune(found);
+            self.emit(error::type_mismatch(span, &e, &f));
+        }
+    }
+
+    // ── type expressions ──────────────────────────────────────────────
+
+    /// Resolve a type expression. `rest_context` enables E0632 for rest positions.
+    pub fn resolve_type(&mut self, te: &TypeExpr, rest_context: RestContext) -> Type {
+        match &te.kind {
+            TypeExprKind::Nil => Type::Nil,
+            TypeExprKind::Named { name, args } => {
+                let resolved_args: Vec<Type> = args
+                    .iter()
+                    .map(|a| {
+                        // Args of storage builtins are rest (R2) when the outer is storage.
+                        self.resolve_type(a, RestContext::Flow)
+                    })
+                    .collect();
+                let binding = self.env.lookup_type(&name.name).cloned();
+                let ty = if let Some(b) = binding {
+                    match b.kind {
+                        TypeBindingKind::Param => Type::Param(name.name.clone()),
+                        TypeBindingKind::Builtin => {
+                            let expected_arity = b.generics.len();
+                            if resolved_args.len() != expected_arity {
+                                self.emit(Diagnostic {
+                                    code: Code::E0401,
+                                    span: te.span,
+                                    message: format!(
+                                        "type `{}` expects {} type argument(s), found {}",
+                                        name.name,
+                                        expected_arity,
+                                        resolved_args.len()
+                                    ),
+                                    hint: None,
+                                });
+                            }
+                            // Primitives are Type::Int/…; generic builtins stay Named.
+                            match name.name.as_str() {
+                                "Bool" => Type::Bool,
+                                "Int" => Type::Int,
+                                "Float" => Type::Float,
+                                "String" => Type::String,
+                                "Nil" => Type::Nil,
+                                "Dynamic" => Type::Dynamic,
+                                "Option" => {
+                                    let inner = resolved_args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    Type::option(inner)
+                                }
+                                "Result" => {
+                                    let ok = resolved_args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    let err = resolved_args
+                                        .get(1)
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    Type::result(ok, err)
+                                }
+                                "List" => {
+                                    let inner = resolved_args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    Type::list(inner)
+                                }
+                                "Dict" => {
+                                    let k = resolved_args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    let v = resolved_args
+                                        .get(1)
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    self.check_dict_set_key(
+                                        args.first().map(|t| t.span).unwrap_or(te.span),
+                                        &k,
+                                    );
+                                    Type::dict(k, v)
+                                }
+                                "Set" => {
+                                    let inner = resolved_args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    self.check_dict_set_key(
+                                        args.first().map(|t| t.span).unwrap_or(te.span),
+                                        &inner,
+                                    );
+                                    Type::set(inner)
+                                }
+                                "Task" => {
+                                    let ok = resolved_args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    let err = resolved_args
+                                        .get(1)
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    Type::task(ok, err)
+                                }
+                                "Cell" => {
+                                    let inner = resolved_args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    Type::cell(inner)
+                                }
+                                "Decoder" => {
+                                    let inner = resolved_args
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| self.unifier.fresh_var());
+                                    Type::decoder(inner)
+                                }
+                                other => Type::Named {
+                                    name: other.into(),
+                                    module: b.home_module.clone(),
+                                    args: resolved_args.clone(),
+                                },
+                            }
+                        }
+                        TypeBindingKind::Adt | TypeBindingKind::Abstract => {
+                            let module = b.home_module.clone();
+                            let expected_arity = b.generics.len();
+                            if resolved_args.len() != expected_arity {
+                                self.emit(Diagnostic {
+                                    code: Code::E0401,
+                                    span: te.span,
+                                    message: format!(
+                                        "type `{}` expects {} type argument(s), found {}",
+                                        name.name,
+                                        expected_arity,
+                                        resolved_args.len()
+                                    ),
+                                    hint: None,
+                                });
+                            }
+                            Type::Named {
+                                name: name.name.clone(),
+                                module,
+                                args: resolved_args.clone(),
+                            }
+                        }
+                    }
+                } else if self.extern_type_depth > 0 {
+                    // §12.2: extern signatures may claim any Ono type; free
+                    // names are opaque foreign types (trusted by the author).
+                    Type::Named {
+                        name: name.name.clone(),
+                        module: format!("extern:{}", self.home),
+                        args: resolved_args.clone(),
+                    }
+                } else {
+                    self.emit(error::unbound(name.span, "type", &name.name));
+                    Type::Named {
+                        name: name.name.clone(),
+                        module: self.home.clone(),
+                        args: resolved_args.clone(),
+                    }
+                };
+                // E0632 R2: storage builtins holding records.
+                if matches!(
+                    name.name.as_str(),
+                    "List" | "Dict" | "Set" | "Cell"
+                ) {
+                    for (i, a) in resolved_args.iter().enumerate() {
+                        if ty::contains_anonymous_record(a, &self.unifier) {
+                            let span = args.get(i).map(|t| t.span).unwrap_or(te.span);
+                            self.emit(error::e0632_record_rest(span));
+                        }
+                    }
+                }
+                // Also walk nested storage.
+                if storage_holds_anonymous_record(&ty, &self.unifier) {
+                    // Already emitted for direct args; nested under non-storage is fine
+                    // unless we're in a rest context that bans records entirely.
+                }
+                if rest_context == RestContext::Rest
+                    && ty::contains_anonymous_record(&ty, &self.unifier)
+                {
+                    // The named type itself isn't a record; only records are banned.
+                }
+                ty
+            }
+            TypeExprKind::Record(fields) => {
+                if rest_context == RestContext::Rest {
+                    self.emit(error::e0632_record_rest(te.span));
+                }
+                let mut out = Vec::new();
+                let mut seen = HashSet::new();
+                for f in fields {
+                    if !seen.insert(f.name.name.clone()) {
+                        self.emit(error::duplicate_label(f.name.span, &f.name.name));
+                    }
+                    // Nested record fields are still flow for the outer record
+                    // literal type, but R1 bans records inside type decls —
+                    // caller sets Rest for that case via field recursion.
+                    let field_ctx = if rest_context == RestContext::TypeDeclRest {
+                        RestContext::TypeDeclRest
+                    } else {
+                        RestContext::Flow
+                    };
+                    if field_ctx == RestContext::TypeDeclRest {
+                        // R1: fields of declared types cannot be records.
+                        if matches!(f.ty.kind, TypeExprKind::Record(_)) {
+                            self.emit(error::e0632_record_rest(f.ty.span));
+                        }
+                    }
+                    let t = self.resolve_type(&f.ty, field_ctx);
+                    out.push((f.name.name.clone(), t));
+                }
+                Type::Record(out)
+            }
+            TypeExprKind::Function { params, ret } => {
+                let ps: Vec<Type> = params
+                    .iter()
+                    .map(|p| self.resolve_type(p, RestContext::Flow))
+                    .collect();
+                let r = self.resolve_type(ret, RestContext::Flow);
+                Type::Function {
+                    params: ps,
+                    ret: Box::new(r),
+                }
+            }
+        }
+    }
+
+    // ── declarations ──────────────────────────────────────────────────
+
+    pub fn check_module(&mut self, module: &Module) {
+        // 1. Imports
+        self.bind_imports(module);
+
+        // 2. Type declarations (ADT + abstract) — order-independent hoist.
+        for decl in &module.decls {
+            match decl {
+                Decl::TypeAdt(adt) => self.declare_adt(adt),
+                Decl::TypeAbstract(abs) => self.declare_abstract(abs),
+                _ => {}
+            }
+        }
+
+        // 3. Function / extern signatures (bodies later).
+        for decl in &module.decls {
+            match decl {
+                Decl::Function(f) => self.declare_function_sig(f),
+                Decl::Extern(e) => self.declare_extern(e),
+                _ => {}
+            }
+        }
+
+        // 4. Module-level lets (sequential) + function bodies + tests.
+        for decl in &module.decls {
+            match decl {
+                Decl::Let(l) => self.check_module_let(l),
+                Decl::Function(f) => {
+                    self.check_function_body(f);
+                    if f.export && f.name.name == "main" {
+                        self.check_main_shape(f);
+                    }
+                }
+                Decl::Test(t) => self.check_test(t),
+                Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+            }
+        }
+    }
+
+    fn check_dict_set_key(&mut self, span: Span, key: &Type) {
+        if !comparable::is_legal_dict_set_key(key, &self.unifier, &self.home, &self.abstracts) {
+            let k = self.prune(key);
+            self.emit(error::illegal_dict_set_key(span, &k));
+        }
+    }
+
+    fn check_main_shape(&mut self, f: &FunctionDecl) {
+        // §8.5: exported main is () => Nil | () => Result<Nil, E> | () => Task<Nil, E>.
+        if !f.params.is_empty() {
+            let params: Vec<Type> = f
+                .params
+                .iter()
+                .map(|_| self.unifier.fresh_var())
+                .collect();
+            let ret = self.unifier.fresh_var();
+            let found = Type::Function {
+                params,
+                ret: Box::new(ret),
+            };
+            self.emit(error::bad_main_shape(f.name.span, &found));
+            return;
+        }
+        let Some(binding) = self.env.lookup_value("main").cloned() else {
+            return;
+        };
+        let ret = match &binding.ty {
+            Type::Function { params, ret } if params.is_empty() => self.prune(ret),
+            other => {
+                self.emit(error::bad_main_shape(f.name.span, other));
+                return;
+            }
+        };
+        let ok = match &ret {
+            Type::Nil => !f.is_async,
+            Type::Named { name, args, .. } if name == "Result" && args.len() == 2 => {
+                !f.is_async && matches!(self.prune(&args[0]), Type::Nil)
+            }
+            Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
+                f.is_async && matches!(self.prune(&args[0]), Type::Nil)
+            }
+            _ => false,
+        };
+        if !ok {
+            self.emit(error::bad_main_shape(f.name.span, &ret));
+        }
+    }
+
+    fn bind_imports(&mut self, module: &Module) {
+        for imp in &module.imports {
+            let path = &imp.path.value;
+            let binding = if let Some(b) = self.builtins.get(path) {
+                Some(b.clone())
+            } else {
+                // User modules are bound by the multi-file driver via
+                // `install_user_module` before check; if still missing → E0502.
+                None
+            };
+            match &imp.kind {
+                ImportKind::Plain | ImportKind::Alias(_) => {
+                    let name = match modules::import_binding_name(imp) {
+                        Some(n) => n,
+                        None => continue,
+                    };
+                    if let Some(b) = binding {
+                        self.env.define_module(name, b);
+                    } else if let Some(existing) = self.env.lookup_module(
+                        // already installed?
+                        modules::import_binding_name(imp)
+                            .as_deref()
+                            .unwrap_or(""),
+                    ) {
+                        let _ = existing;
+                    } else {
+                        // Check if a module was pre-installed under this name.
+                        let pre = self.env.lookup_module(&name).is_some();
+                        if !pre {
+                            self.emit(error::module_not_found(imp.span, path));
+                        }
+                    }
+                }
+                ImportKind::Named(items) => {
+                    let Some(mod_bind) = binding else {
+                        // Try env for pre-installed user module under path key.
+                        self.emit(error::module_not_found(imp.span, path));
+                        continue;
+                    };
+                    for item in items {
+                        match item {
+                            ImportItem::Type(n) => {
+                                if let Some(tb) = mod_bind.type_exports.get(&n.name) {
+                                    self.env.define_type(n.name.clone(), tb.clone());
+                                } else {
+                                    self.emit(error::unbound(n.span, "type", &n.name));
+                                }
+                            }
+                            ImportItem::Ctor(n) => {
+                                if let Some(cb) = mod_bind.ctor_exports.get(&n.name) {
+                                    self.env.define_ctor(n.name.clone(), cb.clone());
+                                    // Constructors are also values.
+                                    self.env.define_value(
+                                        n.name.clone(),
+                                        ValueBinding {
+                                            ty: match &cb.kind {
+                                                CtorBindingKind::Nullary => cb.result.clone(),
+                                                CtorBindingKind::Payload(p) => Type::Function {
+                                                    params: vec![p.clone()],
+                                                    ret: Box::new(cb.result.clone()),
+                                                },
+                                                CtorBindingKind::Shape(fs) => {
+                                                    if let Some(proto) = &cb.protocol {
+                                                        proto.positional_function_type()
+                                                    } else {
+                                                        Type::Function {
+                                                            params: fs
+                                                                .iter()
+                                                                .map(|(_, t)| t.clone())
+                                                                .collect(),
+                                                            ret: Box::new(cb.result.clone()),
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            protocol: cb.protocol.clone(),
+                                            generics: cb.generics.clone(),
+                                        },
+                                    );
+                                } else if let Some(tb) = mod_bind.type_exports.get(&n.name) {
+                                    // Allow importing type names without `type` keyword
+                                    // only when exported as type — but named import without
+                                    // `type` is ctor form per AST; if only type exists, bind type.
+                                    let _ = tb;
+                                    self.emit(error::unbound(n.span, "constructor", &n.name));
+                                } else {
+                                    self.emit(error::unbound(n.span, "constructor", &n.name));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Install a fully-checked user module's exports under a local alias.
+    pub fn install_user_module(&mut self, alias: String, binding: ModuleBinding) {
+        self.env.define_module(alias, binding);
+    }
+
+    fn declare_adt(&mut self, adt: &ast::TypeAdtDecl) {
+        // E0631: single ctor with unnamed payload.
+        if adt.ctors.len() == 1 {
+            if let CtorKind::Payload(_) = &adt.ctors[0].kind {
+                self.emit(error::e0631_single_ctor_payload(
+                    adt.ctors[0].span,
+                    &adt.name.name,
+                ));
+            }
+        }
+
+        // Enter generic params.
+        self.env.push();
+        for g in &adt.generics {
+            self.env.define_type(
+                g.name.clone(),
+                TypeBinding {
+                    kind: TypeBindingKind::Param,
+                    generics: vec![],
+                    home_module: self.home.clone(),
+                    underlying: None,
+                },
+            );
+        }
+
+        let mut ctor_infos = Vec::new();
+        for ctor in &adt.ctors {
+            let shape = match &ctor.kind {
+                CtorKind::Nullary => CtorShape::Nullary,
+                CtorKind::Payload(te) => {
+                    // R1: payload in type decl cannot be a record.
+                    if matches!(te.kind, TypeExprKind::Record(_)) {
+                        self.emit(error::e0632_record_rest(te.span));
+                    }
+                    CtorShape::Payload(self.resolve_type(te, RestContext::TypeDeclRest))
+                }
+                CtorKind::Shape(fields) => {
+                    let mut fs = Vec::new();
+                    for f in fields {
+                        if matches!(f.ty.kind, TypeExprKind::Record(_)) {
+                            self.emit(error::e0632_record_rest(f.ty.span));
+                        }
+                        let t = self.resolve_type(&f.ty, RestContext::TypeDeclRest);
+                        fs.push((f.name.name.clone(), t));
+                    }
+                    CtorShape::Shape(fs)
+                }
+            };
+            ctor_infos.push(CtorInfo {
+                name: ctor.name.name.clone(),
+                kind: shape,
+            });
+        }
+        self.env.pop();
+
+        let params: Vec<String> = adt.generics.iter().map(|g| g.name.clone()).collect();
+        let result_ty = Type::Named {
+            name: adt.name.name.clone(),
+            module: self.home.clone(),
+            args: params.iter().map(|p| Type::Param(p.clone())).collect(),
+        };
+
+        self.adts.insert(
+            (self.home.clone(), adt.name.name.clone()),
+            AdtInfo {
+                params: params.clone(),
+                ctors: ctor_infos.clone(),
+            },
+        );
+
+        self.env.define_type(
+            adt.name.name.clone(),
+            TypeBinding {
+                kind: TypeBindingKind::Adt,
+                generics: params.clone(),
+                home_module: self.home.clone(),
+                underlying: None,
+            },
+        );
+
+        for (ctor_ast, info) in adt.ctors.iter().zip(ctor_infos.iter()) {
+            let (kind, protocol, value_ty) = match &info.kind {
+                CtorShape::Nullary => (
+                    CtorBindingKind::Nullary,
+                    None,
+                    result_ty.clone(),
+                ),
+                CtorShape::Payload(p) => (
+                    CtorBindingKind::Payload(p.clone()),
+                    None,
+                    Type::Function {
+                        params: vec![p.clone()],
+                        ret: Box::new(result_ty.clone()),
+                    },
+                ),
+                CtorShape::Shape(fs) => {
+                    let labels: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
+                    let pts: Vec<Type> = fs.iter().map(|(_, t)| t.clone()).collect();
+                    let proto = CallProtocol::new(labels, pts.clone(), result_ty.clone(), true);
+                    let vty = proto.positional_function_type();
+                    (
+                        CtorBindingKind::Shape(fs.clone()),
+                        Some(proto),
+                        vty,
+                    )
+                }
+            };
+            self.env.define_ctor(
+                ctor_ast.name.name.clone(),
+                CtorBinding {
+                    type_name: adt.name.name.clone(),
+                    home_module: self.home.clone(),
+                    generics: params.clone(),
+                    kind,
+                    result: result_ty.clone(),
+                    protocol: protocol.clone(),
+                },
+            );
+            self.env.define_value(
+                ctor_ast.name.name.clone(),
+                ValueBinding {
+                    ty: value_ty,
+                    protocol,
+                    generics: params.clone(),
+                },
+            );
+        }
+    }
+
+    fn declare_abstract(&mut self, abs: &ast::TypeAbstractDecl) {
+        self.env.push();
+        for g in &abs.generics {
+            self.env.define_type(
+                g.name.clone(),
+                TypeBinding {
+                    kind: TypeBindingKind::Param,
+                    generics: vec![],
+                    home_module: self.home.clone(),
+                    underlying: None,
+                },
+            );
+        }
+        // Abstract RHS may be a record — that is the naming act (R1 exempt).
+        let underlying = self.resolve_type(&abs.underlying, RestContext::Flow);
+        self.env.pop();
+
+        let params: Vec<String> = abs.generics.iter().map(|g| g.name.clone()).collect();
+        self.abstracts.insert(
+            (self.home.clone(), abs.name.name.clone()),
+            AbstractInfo {
+                home_module: self.home.clone(),
+                params: params.clone(),
+                underlying: underlying.clone(),
+            },
+        );
+        self.env.define_type(
+            abs.name.name.clone(),
+            TypeBinding {
+                kind: TypeBindingKind::Abstract,
+                generics: params,
+                home_module: self.home.clone(),
+                underlying: Some(underlying),
+            },
+        );
+    }
+
+    fn declare_function_sig(&mut self, f: &FunctionDecl) {
+        self.env.push();
+        for g in &f.generics {
+            self.env.define_type(
+                g.name.clone(),
+                TypeBinding {
+                    kind: TypeBindingKind::Param,
+                    generics: vec![],
+                    home_module: self.home.clone(),
+                    underlying: None,
+                },
+            );
+        }
+        let mut labels = Vec::new();
+        let mut param_types = Vec::new();
+        let mut seen = HashSet::new();
+        for p in &f.params {
+            if !seen.insert(p.label.name.clone()) {
+                self.emit(error::duplicate_label(p.label.span, &p.label.name));
+            }
+            labels.push(p.label.name.clone());
+            param_types.push(self.resolve_type(&p.ty, RestContext::Flow));
+        }
+        let ret = if let Some(rt) = &f.return_type {
+            self.resolve_type(rt, RestContext::Flow)
+        } else {
+            self.unifier.fresh_var()
+        };
+        // §8.1: async functions return Task<T, E>.
+        let ret = if f.is_async {
+            match self.prune(&ret) {
+                Type::Named { name, .. } if name == "Task" => ret,
+                other => {
+                    if f.return_type.is_none() {
+                        Type::task(other, self.unifier.fresh_var())
+                    } else {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span: f
+                                .return_type
+                                .as_ref()
+                                .map(|t| t.span)
+                                .unwrap_or(f.name.span),
+                            message: format!(
+                                "async function must return `Task<_, _>`, found `{other}`"
+                            ),
+                            hint: Some(
+                                "write `async function f(…): Task<T, E>` and produce `Result<T, E>` in the body (§8.1)"
+                                    .into(),
+                            ),
+                        });
+                        Type::task(other, self.unifier.fresh_var())
+                    }
+                }
+            }
+        } else {
+            ret
+        };
+        self.env.pop();
+
+        let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
+        let protocol = CallProtocol::new(labels, param_types.clone(), ret.clone(), true);
+        let ty = protocol.positional_function_type();
+        self.env.define_value(
+            f.name.name.clone(),
+            ValueBinding {
+                ty,
+                protocol: Some(protocol),
+                generics,
+            },
+        );
+    }
+
+    fn declare_extern(&mut self, ext: &ast::ExternDecl) {
+        self.extern_type_depth += 1;
+        for f in &ext.fns {
+            let mut labels = Vec::new();
+            let mut param_types = Vec::new();
+            for p in &f.params {
+                labels.push(p.label.name.clone());
+                param_types.push(self.resolve_type(&p.ty, RestContext::Flow));
+            }
+            let ret = self.resolve_type(&f.return_type, RestContext::Flow);
+            let protocol = CallProtocol::new(labels, param_types, ret.clone(), true);
+            let ty = protocol.positional_function_type();
+            let name = f
+                .rename
+                .as_ref()
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| f.foreign_name.name.clone());
+            self.env.define_value(
+                name,
+                ValueBinding {
+                    ty,
+                    protocol: Some(protocol),
+                    generics: vec![], // monomorphic (R-M2-49)
+                },
+            );
+        }
+        self.extern_type_depth -= 1;
+    }
+
+    fn check_module_let(&mut self, l: &ast::LetDecl) {
+        if self.env.would_shadow_module(&l.name.name) {
+            self.emit(Diagnostic {
+                code: Code::E0300,
+                span: l.name.span,
+                message: format!(
+                    "cannot bind `{}`: name is bound to an imported module",
+                    l.name.name
+                ),
+                hint: None,
+            });
+        }
+        let ty = if let Some(ann) = &l.annotation {
+            // R3: module-level let type cannot be an anonymous record.
+            if matches!(ann.kind, TypeExprKind::Record(_)) {
+                self.emit(error::e0632_record_rest(ann.span));
+            }
+            let expected = self.resolve_type(ann, RestContext::Rest);
+            if ty::contains_anonymous_record(&expected, &self.unifier)
+                && matches!(self.prune(&expected), Type::Record(_))
+            {
+                self.emit(error::e0632_record_rest(ann.span));
+            }
+            self.check_expr(&l.value, &expected);
+            expected
+        } else {
+            let found = self.synth_expr(&l.value);
+            if matches!(self.prune(&found), Type::Record(_)) {
+                self.emit(error::e0632_record_rest(l.value.span));
+            }
+            if storage_holds_anonymous_record(&found, &self.unifier) {
+                self.emit(error::e0632_record_rest(l.value.span));
+            }
+            found
+        };
+        self.env.define_value(
+            l.name.name.clone(),
+            ValueBinding {
+                ty,
+                protocol: None,
+                generics: vec![],
+            },
+        );
+    }
+
+    fn check_function_body(&mut self, f: &FunctionDecl) {
+        let binding = self.env.lookup_value(&f.name.name).cloned();
+        let Some(binding) = binding else {
+            return;
+        };
+        self.env.push();
+        for g in &f.generics {
+            self.env.define_type(
+                g.name.clone(),
+                TypeBinding {
+                    kind: TypeBindingKind::Param,
+                    generics: vec![],
+                    home_module: self.home.clone(),
+                    underlying: None,
+                },
+            );
+        }
+        if let Some(proto) = &binding.protocol {
+            for (label, ty) in proto.labels.iter().zip(proto.param_types.iter()) {
+                self.env.define_value(
+                    label.clone(),
+                    ValueBinding {
+                        ty: ty.clone(),
+                        protocol: None,
+                        generics: vec![],
+                    },
+                );
+            }
+            // `return e` expects the body payload type (Result for async, declared otherwise).
+            let body_payload = if f.is_async {
+                match self.prune(&proto.return_type) {
+                    Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
+                        Type::result(args[0].clone(), args[1].clone())
+                    }
+                    other => other,
+                }
+            } else {
+                proto.return_type.clone()
+            };
+            self.return_ty = Some(body_payload.clone());
+            // Set prop_err from Result/Task return (§7.2).
+            self.prop_err = match self.prune(&proto.return_type) {
+                Type::Named { name, args, .. } if name == "Result" && args.len() == 2 => {
+                    Some(args[1].clone())
+                }
+                Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
+                    Some(args[1].clone())
+                }
+                _ => None,
+            };
+            self.in_async = f.is_async;
+            let body_ty = self.synth_block(&f.body);
+            // §8.1: async bodies produce Result<T, E>; the function type is Task<T, E>.
+            self.expect(f.body.span, &body_payload, &body_ty);
+        }
+        self.return_ty = None;
+        self.prop_err = None;
+        self.in_async = false;
+        self.env.pop();
+    }
+
+    fn check_test(&mut self, t: &ast::TestDecl) {
+        // §13.1: test body is `() => Nil`; `return`/`?` target the block.
+        self.env.push();
+        self.return_ty = Some(Type::Nil);
+        self.prop_err = None;
+        self.in_async = false;
+        let body_ty = self.synth_block(&t.body);
+        self.expect(t.body.span, &Type::Nil, &body_ty);
+        self.return_ty = None;
+        self.prop_err = None;
+        self.env.pop();
+    }
+
+    // ── expressions: synth / check ────────────────────────────────────
+
+    pub fn check_expr(&mut self, expr: &Expr, expected: &Type) {
+        match &expr.kind {
+            ExprKind::Lambda { params, body } => {
+                // §4.6 / §7.2: lambdas are not early-exit contexts.
+                let saved_return = self.return_ty.take();
+                let saved_prop = self.prop_err.take();
+                let saved_async = self.in_async;
+                self.in_async = false;
+
+                let expected = self.expand(expected);
+                let expected = self.prune(&expected);
+                match expected {
+                    Type::Function {
+                        params: exp_params,
+                        ret,
+                    } => {
+                        if params.len() != exp_params.len() {
+                            let expected_ty = Type::Function {
+                                params: exp_params.clone(),
+                                ret: ret.clone(),
+                            };
+                            let found_params: Vec<Type> =
+                                params.iter().map(|_| self.unifier.fresh_var()).collect();
+                            let found_ret = self.unifier.fresh_var();
+                            self.emit(error::type_mismatch(
+                                expr.span,
+                                &expected_ty,
+                                &Type::Function {
+                                    params: found_params,
+                                    ret: Box::new(found_ret),
+                                },
+                            ));
+                            self.return_ty = saved_return;
+                            self.prop_err = saved_prop;
+                            self.in_async = saved_async;
+                            return;
+                        }
+                        self.env.push();
+                        for (p, ty) in params.iter().zip(exp_params.iter()) {
+                            let pty = if let Some(ann) = &p.annotation {
+                                let a = self.resolve_type(ann, RestContext::Flow);
+                                self.expect(p.span, ty, &a);
+                                a
+                            } else {
+                                ty.clone()
+                            };
+                            if self.env.would_shadow_module(&p.name.name) {
+                                self.emit(Diagnostic {
+                                    code: Code::E0300,
+                                    span: p.name.span,
+                                    message: format!(
+                                        "cannot bind `{}`: name is bound to an imported module",
+                                        p.name.name
+                                    ),
+                                    hint: None,
+                                });
+                            }
+                            self.env.define_value(
+                                p.name.name.clone(),
+                                ValueBinding {
+                                    ty: pty,
+                                    protocol: None,
+                                    generics: vec![],
+                                },
+                            );
+                        }
+                        self.check_expr(body, &ret);
+                        self.env.pop();
+                    }
+                    _ => {
+                        let found = self.synth_expr(expr);
+                        self.expect(expr.span, &expected, &found);
+                    }
+                }
+                self.return_ty = saved_return;
+                self.prop_err = saved_prop;
+                self.in_async = saved_async;
+            }
+            ExprKind::Record(items) => {
+                let expected = self.expand(expected);
+                let expected = self.prune(&expected);
+                if let Type::Record(exp_fields) = &expected {
+                    self.check_record_literal(expr.span, items, exp_fields);
+                } else {
+                    let found = self.synth_expr(expr);
+                    self.expect(expr.span, &expected, &found);
+                }
+            }
+            ExprKind::List(elems) => {
+                let expected = self.expand(expected);
+                let expected = self.prune(&expected);
+                if let Type::Named {
+                    name,
+                    args,
+                    ..
+                } = &expected
+                {
+                    if name == "List" && args.len() == 1 {
+                        let elem_ty = &args[0];
+                        if ty::contains_anonymous_record(elem_ty, &self.unifier)
+                            && matches!(self.prune(elem_ty), Type::Record(_))
+                        {
+                            self.emit(error::e0632_record_rest(expr.span));
+                        }
+                        for e in elems {
+                            self.check_expr(e, elem_ty);
+                        }
+                        return;
+                    }
+                }
+                let found = self.synth_expr(expr);
+                self.expect(expr.span, &expected, &found);
+            }
+            _ => {
+                let found = self.synth_expr(expr);
+                self.expect(expr.span, expected, &found);
+            }
+        }
+    }
+
+    pub fn synth_expr(&mut self, expr: &Expr) -> Type {
+        match &expr.kind {
+            ExprKind::Int(_) => Type::Int,
+            ExprKind::Float(_) => Type::Float,
+            ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Str(_) => Type::String,
+            ExprKind::Nil => Type::Nil,
+            ExprKind::Var(name) => self.synth_var(expr.span, name),
+            ExprKind::CtorName(name) => self.synth_ctor_name(expr.span, name),
+            ExprKind::Field { base, name } => self.synth_field(expr.span, base, name),
+            ExprKind::OptField { base, name } => self.synth_opt_field(expr.span, base, name),
+            ExprKind::Call { callee, args } => self.synth_call(expr.span, callee, args),
+            ExprKind::Lambda { params, body } => self.synth_lambda(params, body),
+            ExprKind::Block(b) => self.synth_block(b),
+            ExprKind::If(ifx) => self.synth_if(ifx),
+            ExprKind::Match { scrutinee, arms } => self.synth_match(scrutinee, arms),
+            ExprKind::Binary { op, lhs, rhs } => self.synth_binary(expr.span, *op, lhs, rhs),
+            ExprKind::Unary { op, operand } => self.synth_unary(expr.span, *op, operand),
+            ExprKind::Pipe { op, subject, stage } => self.synth_pipe(expr.span, *op, subject, stage),
+            ExprKind::Propagate(inner) => self.synth_propagate(expr.span, inner),
+            ExprKind::Await(inner) => self.synth_await(expr.span, inner),
+            ExprKind::Return(inner) => {
+                let t = self.synth_expr(inner);
+                match self.return_ty.clone() {
+                    Some(expected) => {
+                        if self
+                            .unifier
+                            .unify(&expected, &t, &self.home, &self.abstracts)
+                            .is_err()
+                        {
+                            let e = self.prune(&expected);
+                            let f = self.prune(&t);
+                            self.emit(error::return_issue(
+                                inner.span,
+                                format!("return type mismatch: expected `{e}`, found `{f}`"),
+                                None,
+                            ));
+                        }
+                    }
+                    None => {
+                        self.emit(error::return_issue(
+                            expr.span,
+                            "`return` is only legal in a `function` body (not inside a lambda)"
+                                .into(),
+                            Some("a lambda's value is its body (§4.6)".into()),
+                        ));
+                    }
+                }
+                Type::Never
+            }
+            ExprKind::Panic(inner) => {
+                let t = self.synth_expr(inner);
+                self.expect(inner.span, &Type::String, &t);
+                Type::Never
+            }
+            ExprKind::Assert(inner) => {
+                self.check_expr(inner, &Type::Bool);
+                Type::Nil
+            }
+            ExprKind::Inspect(inner) => {
+                let _ = self.synth_expr(inner);
+                Type::String
+            }
+            ExprKind::Record(items) => self.synth_record(expr.span, items),
+            ExprKind::List(elems) => self.synth_list(expr.span, elems),
+            ExprKind::Template(t) => self.synth_template(t),
+        }
+    }
+
+    fn synth_var(&mut self, span: Span, name: &str) -> Type {
+        if self.env.is_module_name(name) {
+            // Module names are not values; only legal as Field base.
+            // Synthesizing alone is an error unless used as field head.
+            self.emit(Diagnostic {
+                code: Code::E0300,
+                span,
+                message: format!("`{name}` is a module, not a value"),
+                hint: Some(format!("use `{name}.fn(…)` for a qualified call")),
+            });
+            return self.unifier.fresh_var();
+        }
+        if let Some(b) = self.env.lookup_value(name) {
+            let ty = b.ty.clone();
+            let gens = b.generics.clone();
+            if gens.is_empty() {
+                ty
+            } else {
+                ty::instantiate(&gens, &ty, &mut self.unifier)
+            }
+        } else {
+            self.emit(error::unbound(span, "value", name));
+            self.unifier.fresh_var()
+        }
+    }
+
+    fn synth_ctor_name(&mut self, span: Span, name: &str) -> Type {
+        if let Some(b) = self.env.lookup_value(name) {
+            let ty = b.ty.clone();
+            let gens = b.generics.clone();
+            if gens.is_empty() {
+                ty
+            } else {
+                ty::instantiate(&gens, &ty, &mut self.unifier)
+            }
+        } else if let Some(c) = self.env.lookup_ctor(name) {
+            let gens = c.generics.clone();
+            let ty = match &c.kind {
+                CtorBindingKind::Nullary => c.result.clone(),
+                CtorBindingKind::Payload(p) => Type::Function {
+                    params: vec![p.clone()],
+                    ret: Box::new(c.result.clone()),
+                },
+                CtorBindingKind::Shape(fs) => Type::Function {
+                    params: fs.iter().map(|(_, t)| t.clone()).collect(),
+                    ret: Box::new(c.result.clone()),
+                },
+            };
+            if gens.is_empty() {
+                ty
+            } else {
+                ty::instantiate(&gens, &ty, &mut self.unifier)
+            }
+        } else {
+            self.emit(error::unbound(span, "constructor", name));
+            self.unifier.fresh_var()
+        }
+    }
+
+    fn synth_field(&mut self, span: Span, base: &Expr, name: &ast::LowerName) -> Type {
+        // Module-qualified: `list.map`
+        if let ExprKind::Var(mod_name) = &base.kind {
+            if let Some(mb) = self.env.lookup_module(mod_name).cloned() {
+                if let Some(vb) = mb.exports.get(&name.name) {
+                    let ty = vb.ty.clone();
+                    let gens = vb.generics.clone();
+                    let protocol = vb.protocol.clone();
+                    // Store protocol for call sites that use this field as callee —
+                    // actual recording happens in synth_call when callee is Field.
+                    let _ = protocol;
+                    if gens.is_empty() {
+                        return ty;
+                    }
+                    return ty::instantiate(&gens, &ty, &mut self.unifier);
+                }
+                if let Some(cb) = mb.ctor_exports.get(&name.name) {
+                    let gens = cb.generics.clone();
+                    let ty = match &cb.kind {
+                        CtorBindingKind::Nullary => cb.result.clone(),
+                        CtorBindingKind::Payload(p) => Type::Function {
+                            params: vec![p.clone()],
+                            ret: Box::new(cb.result.clone()),
+                        },
+                        CtorBindingKind::Shape(fs) => Type::Function {
+                            params: fs.iter().map(|(_, t)| t.clone()).collect(),
+                            ret: Box::new(cb.result.clone()),
+                        },
+                    };
+                    if gens.is_empty() {
+                        return ty;
+                    }
+                    return ty::instantiate(&gens, &ty, &mut self.unifier);
+                }
+                self.emit(error::unbound(name.span, "export", &name.name));
+                return self.unifier.fresh_var();
+            }
+        }
+
+        let base_ty = self.synth_expr(base);
+        let base_ty = self.expand(&base_ty);
+        let base_ty = self.prune(&base_ty);
+
+        // Undetermined receiver (§6.2).
+        if matches!(base_ty, Type::Var(_)) {
+            self.emit(error::unknown_receiver(span));
+            return self.unifier.fresh_var();
+        }
+
+        // Record fields.
+        if let Type::Record(fields) = &base_ty {
+            if let Some((_, t)) = fields.iter().find(|(n, _)| n == &name.name) {
+                return t.clone();
+            }
+            self.emit(error::unknown_field(name.span, &base_ty, &name.name));
+            return self.unifier.fresh_var();
+        }
+
+        // Single-constructor shape ADT (local table or stdlib/import ctors).
+        if let Type::Named {
+            name: ty_name,
+            module,
+            args,
+        } = &base_ty
+        {
+            if let Some(ft) = self.shape_field_type(ty_name, module, args, &name.name) {
+                return ft;
+            }
+            // If we know it's a shape type but the field is missing:
+            if self.is_shape_type(ty_name, module) {
+                self.emit(error::unknown_field(name.span, &base_ty, &name.name));
+                return self.unifier.fresh_var();
+            }
+            // Abstract over record inside home: expand already done.
+        }
+
+        // Hint for method-style mistakes on builtins.
+        self.emit(error::unknown_field(name.span, &base_ty, &name.name));
+        self.unifier.fresh_var()
+    }
+
+    fn synth_opt_field(&mut self, span: Span, base: &Expr, name: &ast::LowerName) -> Type {
+        let base_ty = self.synth_expr(base);
+        let base_ty = self.prune(&base_ty);
+        match base_ty {
+            Type::Named { name: n, args, .. } if n == "Option" && args.len() == 1 => {
+                let inner = args[0].clone();
+                // Build a synthetic field access type on inner.
+                let expanded = self.expand(&inner);
+                let field_ty = self.field_type_of(&expanded, name);
+                match self.prune(&field_ty) {
+                    Type::Named {
+                        name: on,
+                        args: oargs,
+                        ..
+                    } if on == "Option" && oargs.len() == 1 => {
+                        // Flatten.
+                        Type::option(oargs[0].clone())
+                    }
+                    other => Type::option(other),
+                }
+            }
+            other => {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!(
+                        "`?.` requires `Option<_>`, found `{other}` — did you mean `.`?"
+                    ),
+                    hint: None,
+                });
+                self.unifier.fresh_var()
+            }
+        }
+    }
+
+    fn field_type_of(&mut self, ty: &Type, name: &ast::LowerName) -> Type {
+        let ty = self.prune(ty);
+        if let Type::Record(fields) = &ty {
+            if let Some((_, t)) = fields.iter().find(|(n, _)| n == &name.name) {
+                return t.clone();
+            }
+            self.emit(error::unknown_field(name.span, &ty, &name.name));
+            return self.unifier.fresh_var();
+        }
+        if let Type::Named {
+            name: ty_name,
+            module,
+            args,
+        } = &ty
+        {
+            if let Some(ft) = self.shape_field_type(ty_name, module, args, &name.name) {
+                return ft;
+            }
+        }
+        self.emit(error::field_on_non_record(name.span, &ty));
+        self.unifier.fresh_var()
+    }
+
+    /// Field type for a single-constructor shape, from local ADTs or ctor bindings.
+    fn shape_field_type(
+        &self,
+        ty_name: &str,
+        module: &str,
+        args: &[Type],
+        field: &str,
+    ) -> Option<Type> {
+        let key = (module.to_string(), ty_name.to_string());
+        if let Some(adt) = self.adts.get(&key) {
+            if let Some(fields) = adt.single_shape_fields() {
+                let mut map = HashMap::new();
+                for (p, a) in adt.params.iter().zip(args.iter()) {
+                    map.insert(p.clone(), a.clone());
+                }
+                if let Some((_, ft)) = fields.iter().find(|(n, _)| n == field) {
+                    return Some(ty::substitute_params(ft, &map));
+                }
+                return None;
+            }
+        }
+        // Stdlib / imported shape: ctor name usually equals type name.
+        if let Some(c) = self.env.lookup_ctor(ty_name) {
+            if c.type_name == ty_name {
+                if let CtorBindingKind::Shape(fields) = &c.kind {
+                    let mut map = HashMap::new();
+                    for (p, a) in c.generics.iter().zip(args.iter()) {
+                        map.insert(p.clone(), a.clone());
+                    }
+                    if let Some((_, ft)) = fields.iter().find(|(n, _)| n == field) {
+                        return Some(ty::substitute_params(ft, &map));
+                    }
+                }
+            }
+        }
+        // Search imported modules for the type's home ctor exports.
+        // (Ctor may not be in local scope for type-only knowledge.)
+        if let Some(mb) = self.builtins.get(module) {
+            if let Some(c) = mb.ctor_exports.get(ty_name) {
+                if let CtorBindingKind::Shape(fields) = &c.kind {
+                    if let Some((_, ft)) = fields.iter().find(|(n, _)| n == field) {
+                        return Some(ft.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn is_shape_type(&self, ty_name: &str, module: &str) -> bool {
+        let key = (module.to_string(), ty_name.to_string());
+        if self
+            .adts
+            .get(&key)
+            .and_then(|a| a.single_shape_fields())
+            .is_some()
+        {
+            return true;
+        }
+        if let Some(c) = self.env.lookup_ctor(ty_name) {
+            if c.type_name == ty_name {
+                if matches!(c.kind, CtorBindingKind::Shape(_)) {
+                    return true;
+                }
+            }
+        }
+        if let Some(mb) = self.builtins.get(module) {
+            if let Some(c) = mb.ctor_exports.get(ty_name) {
+                return matches!(c.kind, CtorBindingKind::Shape(_));
+            }
+        }
+        false
+    }
+
+    fn synth_call(&mut self, span: Span, callee: &Expr, args: &[Arg]) -> Type {
+        // Resolve callee + optional protocol.
+        let (callee_ty, protocol) = self.resolve_callee(callee);
+
+        if let Some(proto) = protocol {
+            // Labeled call protocol.
+            let proto = self.instantiate_protocol(&proto);
+            self.protocols.insert(span.start, proto.clone());
+            return self.check_labeled_call(span, &proto, args, "function");
+        }
+
+        // Positional call of a function value.
+        let callee_ty = self.prune(&callee_ty);
+        match callee_ty {
+            Type::Function { params, ret } => {
+                // Classify args: bare only for positional; labeled is error.
+                let mut bare_vals = Vec::new();
+                for arg in args {
+                    match arg {
+                        Arg::Bare(e) => bare_vals.push(e),
+                        Arg::Labeled { label, .. } => {
+                            self.emit(error::wrong_label(label.span, &label.name, "function value"));
+                        }
+                        Arg::Spread(e) => {
+                            self.emit(Diagnostic {
+                                code: Code::E0711,
+                                span: e.span,
+                                message: "spread is only valid for shape-constructor calls".into(),
+                                hint: None,
+                            });
+                        }
+                    }
+                }
+                if bare_vals.len() != params.len() {
+                    self.emit(Diagnostic {
+                        code: Code::E0401,
+                        span,
+                        message: format!(
+                            "expected {} argument(s), found {}",
+                            params.len(),
+                            bare_vals.len()
+                        ),
+                        hint: None,
+                    });
+                }
+                for (e, p) in bare_vals.iter().zip(params.iter()) {
+                    self.check_expr(e, p);
+                }
+                *ret
+            }
+            other => {
+                // R-M2-51: nullary constructor call `On()` is Call with zero args;
+                // semantically identical to bare `On` (the ADT value, not a function).
+                if args.is_empty() {
+                    if let ExprKind::CtorName(name) = &callee.kind {
+                        if let Some(c) = self.env.lookup_ctor(name) {
+                            if matches!(c.kind, CtorBindingKind::Nullary) {
+                                return self.prune(&c.result);
+                            }
+                        }
+                    }
+                }
+                // Payload ctor called with bare args may still be Function after instantiate.
+                if args.len() == 1 {
+                    if let Arg::Bare(e) = &args[0] {
+                        // Try as if function of one arg.
+                        let arg_ty = self.synth_expr(e);
+                        let ret = self.unifier.fresh_var();
+                        let expected = Type::Function {
+                            params: vec![arg_ty],
+                            ret: Box::new(ret.clone()),
+                        };
+                        self.expect(span, &expected, &other);
+                        return ret;
+                    }
+                }
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!("cannot call value of type `{other}`"),
+                    hint: None,
+                });
+                self.unifier.fresh_var()
+            }
+        }
+    }
+
+    fn resolve_callee(&mut self, callee: &Expr) -> (Type, Option<CallProtocol>) {
+        // Bare name of declared function / ctor.
+        match &callee.kind {
+            ExprKind::Var(name) => {
+                if let Some(b) = self.env.lookup_value(name) {
+                    let protocol = b.protocol.clone();
+                    let gens = b.generics.clone();
+                    let ty = b.ty.clone();
+                    let ty = if gens.is_empty() {
+                        ty
+                    } else {
+                        ty::instantiate(&gens, &ty, &mut self.unifier)
+                    };
+                    let protocol = protocol.map(|p| {
+                        if gens.is_empty() {
+                            p
+                        } else {
+                            self.instantiate_protocol_with(&p, &gens)
+                        }
+                    });
+                    return (ty, protocol);
+                }
+                (self.synth_expr(callee), None)
+            }
+            ExprKind::CtorName(name) => {
+                if let Some(c) = self.env.lookup_ctor(name).cloned() {
+                    let gens = c.generics.clone();
+                    let protocol = c.protocol.clone();
+                    let ty = match &c.kind {
+                        CtorBindingKind::Nullary => c.result.clone(),
+                        CtorBindingKind::Payload(p) => Type::Function {
+                            params: vec![p.clone()],
+                            ret: Box::new(c.result.clone()),
+                        },
+                        CtorBindingKind::Shape(fs) => {
+                            if let Some(p) = &protocol {
+                                p.positional_function_type()
+                            } else {
+                                Type::Function {
+                                    params: fs.iter().map(|(_, t)| t.clone()).collect(),
+                                    ret: Box::new(c.result.clone()),
+                                }
+                            }
+                        }
+                    };
+                    let ty = if gens.is_empty() {
+                        ty
+                    } else {
+                        ty::instantiate(&gens, &ty, &mut self.unifier)
+                    };
+                    let protocol = protocol.map(|p| {
+                        if gens.is_empty() {
+                            p
+                        } else {
+                            self.instantiate_protocol_with(&p, &gens)
+                        }
+                    });
+                    // Payload ctors: no labeled protocol.
+                    let protocol = match &c.kind {
+                        CtorBindingKind::Payload(_) | CtorBindingKind::Nullary => None,
+                        CtorBindingKind::Shape(_) => protocol,
+                    };
+                    return (ty, protocol);
+                }
+                (self.synth_expr(callee), None)
+            }
+            ExprKind::Field { base, name } => {
+                if let ExprKind::Var(mod_name) = &base.kind {
+                    if let Some(mb) = self.env.lookup_module(mod_name).cloned() {
+                        if let Some(vb) = mb.exports.get(&name.name) {
+                            let gens = vb.generics.clone();
+                            let protocol = vb.protocol.clone();
+                            let ty = vb.ty.clone();
+                            let ty = if gens.is_empty() {
+                                ty
+                            } else {
+                                ty::instantiate(&gens, &ty, &mut self.unifier)
+                            };
+                            let protocol = protocol.map(|p| {
+                                if gens.is_empty() {
+                                    p
+                                } else {
+                                    self.instantiate_protocol_with(&p, &gens)
+                                }
+                            });
+                            return (ty, protocol);
+                        }
+                    }
+                }
+                // Field of a value — positional only.
+                (self.synth_expr(callee), None)
+            }
+            _ => (self.synth_expr(callee), None),
+        }
+    }
+
+    fn instantiate_protocol(&mut self, proto: &CallProtocol) -> CallProtocol {
+        // Protocol types may still contain Params if not yet instantiated.
+        proto.clone()
+    }
+
+    fn instantiate_protocol_with(&mut self, proto: &CallProtocol, gens: &[String]) -> CallProtocol {
+        let mut map = HashMap::new();
+        for g in gens {
+            map.insert(g.clone(), self.unifier.fresh_var());
+        }
+        CallProtocol {
+            labels: proto.labels.clone(),
+            param_types: proto
+                .param_types
+                .iter()
+                .map(|t| ty::substitute_params(t, &map))
+                .collect(),
+            return_type: ty::substitute_params(&proto.return_type, &map),
+            pipe_fills_first: proto.pipe_fills_first,
+        }
+    }
+
+    fn check_labeled_call(
+        &mut self,
+        span: Span,
+        proto: &CallProtocol,
+        args: &[Arg],
+        decl_name: &str,
+    ) -> Type {
+        let mut provided: HashMap<String, &Expr> = HashMap::new();
+        let mut spreads: Vec<&Expr> = Vec::new();
+        let mut seen_labels: HashSet<String> = HashSet::new();
+
+        for arg in args {
+            match arg {
+                Arg::Labeled { label, value } => {
+                    if !seen_labels.insert(label.name.clone()) {
+                        self.emit(error::duplicate_label(label.span, &label.name));
+                        continue;
+                    }
+                    if !proto.labels.iter().any(|l| l == &label.name) {
+                        self.emit(error::extra_label(label.span, &label.name, decl_name));
+                        continue;
+                    }
+                    provided.insert(label.name.clone(), value);
+                }
+                Arg::Bare(e) => {
+                    // Pun: bare Var whose name is a label. Also allow bare
+                    // CtorName as a pun-like form for `of: Row` in decode.shape
+                    // when the label was written positionally... no — labels
+                    // are required. Bare non-Var is E0711 unless payload protocol.
+                    if let ExprKind::Var(n) = &e.kind {
+                        if !seen_labels.insert(n.clone()) {
+                            self.emit(error::duplicate_label(e.span, n));
+                            continue;
+                        }
+                        if !proto.labels.iter().any(|l| l == n) {
+                            self.emit(error::extra_label(e.span, n, decl_name));
+                            continue;
+                        }
+                        provided.insert(n.clone(), e);
+                    } else if let ExprKind::CtorName(n) = &e.kind {
+                        // `of: Row` is labeled; bare `Row` as pun for label `of` is
+                        // not — CtorName bare only matches a label equal to the
+                        // lowercased form, which never happens. Report wrong label.
+                        let _ = n;
+                        self.emit(error::wrong_label(e.span, "<ctor>", decl_name));
+                    } else {
+                        self.emit(error::wrong_label(e.span, "<expr>", decl_name));
+                    }
+                }
+                Arg::Spread(e) => {
+                    spreads.push(e);
+                }
+            }
+        }
+
+        // Spreads: constructor update — type as the result type.
+        for s in &spreads {
+            self.check_expr(s, &proto.return_type);
+        }
+
+        // Missing labels (spreads cover missing fields for shape ctors).
+        let allow_missing = !spreads.is_empty();
+        for (i, label) in proto.labels.iter().enumerate() {
+            if let Some(val) = provided.get(label) {
+                let found = self.synth_expr(val);
+                self.expect(val.span, &proto.param_types[i], &found);
+                // Pin Decoder element type from a shape/ctor `of:` argument
+                // (`decode.shape(of: Row, …) : Decoder<Row>`).
+                if label == "of" {
+                    if let Type::Named {
+                        name: ret_name,
+                        args: ret_args,
+                        ..
+                    } = self.prune(&proto.return_type)
+                    {
+                        if ret_name == "Decoder" && ret_args.len() == 1 {
+                            if let Type::Function { ret, .. } = self.prune(&found) {
+                                self.unify(val.span, &ret_args[0], &ret);
+                            }
+                        }
+                    }
+                }
+            } else if !allow_missing {
+                self.emit(error::missing_label(span, label, decl_name));
+            }
+        }
+
+        proto.return_type.clone()
+    }
+
+    fn synth_lambda(&mut self, params: &[ast::LambdaParam], body: &Expr) -> Type {
+        // §4.6 / §7.2: `return` and `?` never escape a lambda.
+        let saved_return = self.return_ty.take();
+        let saved_prop = self.prop_err.take();
+        let saved_async = self.in_async;
+        self.in_async = false;
+
+        self.env.push();
+        let mut pts = Vec::new();
+        for p in params {
+            let ty = if let Some(ann) = &p.annotation {
+                self.resolve_type(ann, RestContext::Flow)
+            } else {
+                self.unifier.fresh_var()
+            };
+            if self.env.would_shadow_module(&p.name.name) {
+                self.emit(Diagnostic {
+                    code: Code::E0300,
+                    span: p.name.span,
+                    message: format!(
+                        "cannot bind `{}`: name is bound to an imported module",
+                        p.name.name
+                    ),
+                    hint: None,
+                });
+            }
+            self.env.define_value(
+                p.name.name.clone(),
+                ValueBinding {
+                    ty: ty.clone(),
+                    protocol: None,
+                    generics: vec![],
+                },
+            );
+            pts.push(ty);
+        }
+        let ret = self.synth_expr(body);
+        self.env.pop();
+
+        self.return_ty = saved_return;
+        self.prop_err = saved_prop;
+        self.in_async = saved_async;
+
+        Type::Function {
+            params: pts,
+            ret: Box::new(ret),
+        }
+    }
+
+    fn synth_block(&mut self, block: &Block) -> Type {
+        self.env.push();
+        let mut last = Type::Nil;
+        let n = block.items.len();
+        for (i, item) in block.items.iter().enumerate() {
+            match item {
+                BlockItem::Let(l) => {
+                    let ty = if let Some(ann) = &l.annotation {
+                        let expected = self.resolve_type(ann, RestContext::Flow);
+                        self.check_let_lhs(&l.lhs, &expected);
+                        // Bind then check? Bind from pattern, check value.
+                        self.bind_let_lhs(&l.lhs, &expected);
+                        self.check_expr(&l.value, &expected);
+                        expected
+                    } else {
+                        let found = self.synth_expr(&l.value);
+                        self.bind_let_lhs(&l.lhs, &found);
+                        found
+                    };
+                    let _ = ty;
+                    last = Type::Nil;
+                }
+                BlockItem::Expr(e) => {
+                    last = self.synth_expr(e);
+                    if i + 1 < n {
+                        // intermediate expressions discarded
+                    }
+                }
+            }
+        }
+        self.env.pop();
+        last
+    }
+
+    fn bind_let_lhs(&mut self, lhs: &LetLhs, ty: &Type) {
+        match lhs {
+            LetLhs::Name(n) => {
+                if self.env.would_shadow_module(&n.name) {
+                    self.emit(Diagnostic {
+                        code: Code::E0300,
+                        span: n.span,
+                        message: format!(
+                            "cannot bind `{}`: name is bound to an imported module",
+                            n.name
+                        ),
+                        hint: None,
+                    });
+                }
+                self.env.define_value(
+                    n.name.clone(),
+                    ValueBinding {
+                        ty: ty.clone(),
+                        protocol: None,
+                        generics: vec![],
+                    },
+                );
+            }
+            LetLhs::Record(rp) => {
+                let ty = self.expand(ty);
+                let ty = self.prune(&ty);
+                if let Type::Record(fields) = &ty {
+                    for fp in &rp.fields {
+                        match fp {
+                            RecordFieldPattern::Pun(n) => {
+                                if let Some((_, ft)) = fields.iter().find(|(f, _)| f == &n.name) {
+                                    self.env.define_value(
+                                        n.name.clone(),
+                                        ValueBinding {
+                                            ty: ft.clone(),
+                                            protocol: None,
+                                            generics: vec![],
+                                        },
+                                    );
+                                } else {
+                                    self.emit(error::unknown_field(n.span, &ty, &n.name));
+                                }
+                            }
+                            RecordFieldPattern::Named { name, pattern } => {
+                                if let Some((_, ft)) = fields.iter().find(|(f, _)| f == &name.name)
+                                {
+                                    self.bind_pattern(pattern, ft);
+                                } else {
+                                    self.emit(error::unknown_field(name.span, &ty, &name.name));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.emit(error::field_on_non_record(rp.span, &ty));
+                }
+            }
+            LetLhs::Ctor(cp) => {
+                // Single-ctor shape destructure.
+                self.bind_ctor_pattern(cp, ty);
+            }
+        }
+    }
+
+    fn check_let_lhs(&mut self, lhs: &LetLhs, _ty: &Type) {
+        // §4.5: only name, record, and single-constructor shape are irrefutable.
+        match lhs {
+            LetLhs::Name(_) => {}
+            LetLhs::Record(_) => {}
+            LetLhs::Ctor(cp) => {
+                if !self.is_single_shape_ctor_name(&cp.ctor.name) {
+                    self.emit(Diagnostic {
+                        code: Code::E0401,
+                        span: cp.span,
+                        message: format!(
+                            "refutable pattern `{}` is not legal in `let` — use `match`",
+                            cp.ctor.name
+                        ),
+                        hint: Some(
+                            "only record patterns and single-constructor shape patterns are irrefutable (§4.5)"
+                                .into(),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    fn is_single_shape_ctor_name(&self, name: &str) -> bool {
+        let Some(ctor) = self.env.lookup_ctor(name) else {
+            return false;
+        };
+        if !matches!(ctor.kind, CtorBindingKind::Shape(_)) {
+            return false;
+        }
+        // Single-constructor type?
+        if let Some(adt) = self
+            .adts
+            .get(&(ctor.home_module.clone(), ctor.type_name.clone()))
+        {
+            return adt.ctors.len() == 1;
+        }
+        false
+    }
+
+    fn bind_pattern(&mut self, pat: &Pattern, ty: &Type) {
+        match &pat.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Binding(name) => {
+                self.env.define_value(
+                    name.clone(),
+                    ValueBinding {
+                        ty: ty.clone(),
+                        protocol: None,
+                        generics: vec![],
+                    },
+                );
+            }
+            PatternKind::Literal(lit) => {
+                let lit_ty = match lit {
+                    PatternLit::Int(_) => Type::Int,
+                    PatternLit::Str(_) => Type::String,
+                    PatternLit::Bool(_) => Type::Bool,
+                    PatternLit::Nil => Type::Nil,
+                };
+                self.unify(pat.span, ty, &lit_ty);
+            }
+            PatternKind::Ctor(cp) => self.bind_ctor_pattern(cp, ty),
+            PatternKind::Record(rp) => {
+                let ty = self.expand(ty);
+                let ty = self.prune(&ty);
+                if let Type::Record(fields) = &ty {
+                    for fp in &rp.fields {
+                        match fp {
+                            RecordFieldPattern::Pun(n) => {
+                                if let Some((_, ft)) = fields.iter().find(|(f, _)| f == &n.name) {
+                                    self.env.define_value(
+                                        n.name.clone(),
+                                        ValueBinding {
+                                            ty: ft.clone(),
+                                            protocol: None,
+                                            generics: vec![],
+                                        },
+                                    );
+                                }
+                            }
+                            RecordFieldPattern::Named { name, pattern } => {
+                                if let Some((_, ft)) = fields.iter().find(|(f, _)| f == &name.name)
+                                {
+                                    self.bind_pattern(pattern, ft);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            PatternKind::List(lp) => {
+                let elem = match self.prune(ty) {
+                    Type::Named { name, args, .. } if name == "List" && args.len() == 1 => {
+                        args[0].clone()
+                    }
+                    _ => self.unifier.fresh_var(),
+                };
+                for e in &lp.elements {
+                    self.bind_pattern(e, &elem);
+                }
+                if let Some(rest) = &lp.rest {
+                    match rest {
+                        ListRest::Binding(n) => {
+                            self.env.define_value(
+                                n.name.clone(),
+                                ValueBinding {
+                                    ty: Type::list(elem),
+                                    protocol: None,
+                                    generics: vec![],
+                                },
+                            );
+                        }
+                        ListRest::Wildcard(_) => {}
+                    }
+                }
+            }
+            PatternKind::As { inner, name } => {
+                self.bind_pattern(inner, ty);
+                self.env.define_value(
+                    name.name.clone(),
+                    ValueBinding {
+                        ty: ty.clone(),
+                        protocol: None,
+                        generics: vec![],
+                    },
+                );
+            }
+        }
+    }
+
+    fn bind_ctor_pattern(&mut self, cp: &ast::CtorPattern, ty: &Type) {
+        let ctor = self.env.lookup_ctor(&cp.ctor.name).cloned();
+        let Some(ctor) = ctor else {
+            self.emit(error::unbound(cp.ctor.span, "constructor", &cp.ctor.name));
+            return;
+        };
+        // Unify result with ty.
+        let result = if ctor.generics.is_empty() {
+            ctor.result.clone()
+        } else {
+            ty::instantiate(&ctor.generics, &ctor.result, &mut self.unifier)
+        };
+        self.unify(cp.span, ty, &result);
+
+        match &ctor.kind {
+            CtorBindingKind::Nullary => {}
+            CtorBindingKind::Payload(p) => {
+                let p = if ctor.generics.is_empty() {
+                    p.clone()
+                } else {
+                    // Re-instantiate payload with same subst — approximate via unify.
+                    let inst = ty::instantiate(
+                        &ctor.generics,
+                        &Type::Function {
+                            params: vec![p.clone()],
+                            ret: Box::new(ctor.result.clone()),
+                        },
+                        &mut self.unifier,
+                    );
+                    match inst {
+                        Type::Function { params, .. } if !params.is_empty() => params[0].clone(),
+                        _ => p.clone(),
+                    }
+                };
+                if let Some(CtorPatternArg::Bare(sub)) = cp.args.first() {
+                    self.bind_pattern(sub, &p);
+                }
+            }
+            CtorBindingKind::Shape(fields) => {
+                let fields: Vec<(String, Type)> = if ctor.generics.is_empty() {
+                    fields.clone()
+                } else {
+                    fields
+                        .iter()
+                        .map(|(n, t)| {
+                            let ft = ty::instantiate(&ctor.generics, t, &mut self.unifier);
+                            (n.clone(), ft)
+                        })
+                        .collect()
+                };
+                for arg in &cp.args {
+                    match arg {
+                        CtorPatternArg::Named { name, pattern } => {
+                            if let Some((_, ft)) = fields.iter().find(|(n, _)| n == &name.name) {
+                                self.bind_pattern(pattern, ft);
+                            } else {
+                                self.emit(error::unknown_field(name.span, ty, &name.name));
+                            }
+                        }
+                        CtorPatternArg::Bare(sub) => {
+                            // Pun: binding name = field name.
+                            if let PatternKind::Binding(n) = &sub.kind {
+                                if let Some((_, ft)) = fields.iter().find(|(f, _)| f == n) {
+                                    self.bind_pattern(sub, ft);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn synth_if(&mut self, ifx: &ast::IfExpr) -> Type {
+        self.check_expr(&ifx.cond, &Type::Bool);
+        let then_ty = self.synth_block(&ifx.then);
+        match &ifx.else_ {
+            None => {
+                // if without else: Nil if then is Nil/Never, else error loosely.
+                self.expect(ifx.then.span, &Type::Nil, &then_ty);
+                Type::Nil
+            }
+            Some(ElseBranch::Block(b)) => {
+                let else_ty = self.synth_block(b);
+                self.unify(b.span, &then_ty, &else_ty);
+                self.prune(&then_ty)
+            }
+            Some(ElseBranch::If(inner)) => {
+                let else_ty = self.synth_if(inner);
+                self.unify(ifx.cond.span, &then_ty, &else_ty);
+                self.prune(&then_ty)
+            }
+        }
+    }
+
+    fn synth_match(&mut self, scrutinee: &Expr, arms: &[MatchArm]) -> Type {
+        let scrut_ty = self.synth_expr(scrutinee);
+        let mut result: Option<Type> = None;
+
+        // Redundant-arm + exhaustiveness over unguarded patterns (§4.5).
+        // Collect diagnostics first so we don't hold ExhaustCtx borrows across emit.
+        let mut exhaust_diags: Vec<Diagnostic> = Vec::new();
+        {
+            let ctx = ExhaustCtx {
+                home: &self.home,
+                unifier: &self.unifier,
+                abstracts: &self.abstracts,
+                adts: &self.adts,
+            };
+            let mut prior_unguarded: Vec<&Pattern> = Vec::new();
+            for arm in arms {
+                if arm.guard.is_none() {
+                    if !exhaust::is_useful(&scrut_ty, &prior_unguarded, &arm.pattern, &ctx) {
+                        exhaust_diags.push(error::redundant_match_arm(arm.pattern.span));
+                    }
+                    prior_unguarded.push(&arm.pattern);
+                }
+            }
+            let unguarded = exhaust::unguarded_patterns(arms);
+            match exhaust::check_exhaustive(&scrut_ty, &unguarded, &ctx) {
+                ExhaustResult::Exhaustive => {}
+                ExhaustResult::Missing(missing) => {
+                    exhaust_diags.push(error::non_exhaustive_match(scrutinee.span, &missing));
+                }
+            }
+        }
+        for d in exhaust_diags {
+            self.emit(d);
+        }
+
+        for arm in arms {
+            self.env.push();
+            self.bind_pattern(&arm.pattern, &scrut_ty);
+            if let Some(g) = &arm.guard {
+                self.check_expr(g, &Type::Bool);
+            }
+            let body_ty = self.synth_expr(&arm.body);
+            match &result {
+                None => result = Some(body_ty),
+                Some(prev) => self.unify(arm.body.span, prev, &body_ty),
+            }
+            self.env.pop();
+        }
+        result.unwrap_or(Type::Never)
+    }
+
+    fn synth_binary(&mut self, span: Span, op: BinaryOp, lhs: &Expr, rhs: &Expr) -> Type {
+        match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                let lt = self.synth_expr(lhs);
+                let rt = self.synth_expr(rhs);
+                let lt = self.expand(&lt);
+                let rt = self.expand(&rt);
+                let lt = self.prune(&lt);
+                let rt = self.prune(&rt);
+                match (&lt, &rt) {
+                    (Type::Int, Type::Int) => Type::Int,
+                    (Type::Float, Type::Float) => Type::Float,
+                    (Type::Var(_), _) => {
+                        self.expect(lhs.span, &Type::Int, &lt);
+                        self.expect(rhs.span, &Type::Int, &rt);
+                        Type::Int
+                    }
+                    (_, Type::Var(_)) => {
+                        self.expect(lhs.span, &Type::Int, &lt);
+                        self.expect(rhs.span, &Type::Int, &rt);
+                        Type::Int
+                    }
+                    _ => {
+                        self.emit(error::type_mismatch(span, &lt, &rt));
+                        self.unifier.fresh_var()
+                    }
+                }
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                let lt = self.synth_expr(lhs);
+                let rt = self.synth_expr(rhs);
+                let lt = self.prune(&self.expand(&lt));
+                let rt = self.prune(&self.expand(&rt));
+                match (&lt, &rt) {
+                    (Type::Int, Type::Int) | (Type::Float, Type::Float) | (Type::String, Type::String) => {
+                        Type::Bool
+                    }
+                    _ => {
+                        self.unify(span, &lt, &rt);
+                        Type::Bool
+                    }
+                }
+            }
+            BinaryOp::Eq | BinaryOp::Ne => {
+                let lt = self.synth_expr(lhs);
+                let rt = self.synth_expr(rhs);
+                self.unify(span, &lt, &rt);
+                let unified = self.prune(&lt);
+                if let Err(bad) = comparable::check_comparable(
+                    &unified,
+                    &self.unifier,
+                    &self.home,
+                    &self.abstracts,
+                    &self.adts,
+                ) {
+                    self.emit(error::incomparable(span, &bad.ty, &bad.path));
+                }
+                Type::Bool
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                self.check_expr(lhs, &Type::Bool);
+                self.check_expr(rhs, &Type::Bool);
+                Type::Bool
+            }
+            BinaryOp::Coalesce => {
+                // a ?? b : a is Option<T>, b is T → T
+                let lt = self.synth_expr(lhs);
+                let lt = self.prune(&lt);
+                match lt {
+                    Type::Named { name, args, .. } if name == "Option" && args.len() == 1 => {
+                        let t = args[0].clone();
+                        self.check_expr(rhs, &t);
+                        t
+                    }
+                    other => {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span: lhs.span,
+                            message: format!("`??` requires `Option<_>`, found `{other}`"),
+                            hint: None,
+                        });
+                        self.synth_expr(rhs)
+                    }
+                }
+            }
+        }
+    }
+
+    fn synth_unary(&mut self, _span: Span, op: UnaryOp, operand: &Expr) -> Type {
+        match op {
+            UnaryOp::Not => {
+                self.check_expr(operand, &Type::Bool);
+                Type::Bool
+            }
+            UnaryOp::Neg => {
+                let t = self.synth_expr(operand);
+                let t = self.prune(&self.expand(&t));
+                match t {
+                    Type::Int => Type::Int,
+                    Type::Float => Type::Float,
+                    Type::Var(_) => {
+                        self.expect(operand.span, &Type::Int, &t);
+                        Type::Int
+                    }
+                    other => {
+                        self.emit(error::type_mismatch(operand.span, &Type::Int, &other));
+                        Type::Int
+                    }
+                }
+            }
+        }
+    }
+
+    fn synth_pipe(
+        &mut self,
+        span: Span,
+        op: ast::PipeOp,
+        subject: &Expr,
+        stage: &Expr,
+    ) -> Type {
+        let subject_ty = self.synth_expr(subject);
+        match op {
+            ast::PipeOp::Pipe => self.apply_pipe(span, &subject_ty, stage),
+            ast::PipeOp::OptPipe => {
+                // subject : Option<T>; stage runs under Some.
+                let subject_ty = self.prune(&subject_ty);
+                match subject_ty {
+                    Type::Named { name, args, .. } if name == "Option" && args.len() == 1 => {
+                        let inner = args[0].clone();
+                        let out = self.apply_pipe(span, &inner, stage);
+                        let out = self.prune(&out);
+                        // Flatten if stage returns Option.
+                        match out {
+                            Type::Named {
+                                name: n,
+                                args: a,
+                                ..
+                            } if n == "Option" && a.len() == 1 => Type::option(a[0].clone()),
+                            other => Type::option(other),
+                        }
+                    }
+                    other => {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span: subject.span,
+                            message: format!("`|?>` requires `Option<_>`, found `{other}`"),
+                            hint: None,
+                        });
+                        self.unifier.fresh_var()
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_pipe(&mut self, span: Span, subject_ty: &Type, stage: &Expr) -> Type {
+        // Stage must be a call or a function name.
+        match &stage.kind {
+            ExprKind::Call { callee, args } => {
+                let (callee_ty, protocol) = self.resolve_callee(callee);
+                if let Some(proto) = protocol {
+                    let proto = self.instantiate_protocol(&proto);
+                    // Re-instantiate generics if needed — protocol already instantiated in resolve.
+                    // Pipe fills first label.
+                    if proto.labels.is_empty() {
+                        self.emit(Diagnostic {
+                            code: Code::E0711,
+                            span,
+                            message: "pipe stage function has no parameters".into(),
+                            hint: None,
+                        });
+                        return self.unifier.fresh_var();
+                    }
+                    // Check subject against first param.
+                    self.expect(span, &proto.param_types[0], subject_ty);
+                    // Remaining args as labeled call without first label.
+                    let rest_labels: HashSet<String> =
+                        proto.labels.iter().skip(1).cloned().collect();
+                    let mut provided: HashMap<String, &Expr> = HashMap::new();
+                    let mut seen = HashSet::new();
+                    for arg in args {
+                        match arg {
+                            Arg::Labeled { label, value } => {
+                                if !seen.insert(label.name.clone()) {
+                                    self.emit(error::duplicate_label(label.span, &label.name));
+                                    continue;
+                                }
+                                if label.name == proto.labels[0] {
+                                    self.emit(Diagnostic {
+                                        code: Code::E0713,
+                                        span: label.span,
+                                        message: format!(
+                                            "label `{}` is filled by the pipe",
+                                            label.name
+                                        ),
+                                        hint: None,
+                                    });
+                                    continue;
+                                }
+                                if !rest_labels.contains(&label.name) {
+                                    self.emit(error::extra_label(
+                                        label.span,
+                                        &label.name,
+                                        "function",
+                                    ));
+                                    continue;
+                                }
+                                provided.insert(label.name.clone(), value);
+                            }
+                            Arg::Bare(e) => {
+                                if let ExprKind::Var(n) = &e.kind {
+                                    if !seen.insert(n.clone()) {
+                                        self.emit(error::duplicate_label(e.span, n));
+                                        continue;
+                                    }
+                                    if !rest_labels.contains(n) {
+                                        self.emit(error::extra_label(e.span, n, "function"));
+                                        continue;
+                                    }
+                                    provided.insert(n.clone(), e);
+                                } else {
+                                    self.emit(error::wrong_label(e.span, "<expr>", "function"));
+                                }
+                            }
+                            Arg::Spread(e) => {
+                                self.emit(Diagnostic {
+                                    code: Code::E0711,
+                                    span: e.span,
+                                    message: "spread is not valid in a pipe stage".into(),
+                                    hint: None,
+                                });
+                            }
+                        }
+                    }
+                    for (i, label) in proto.labels.iter().enumerate().skip(1) {
+                        if let Some(val) = provided.get(label) {
+                            self.check_expr(val, &proto.param_types[i]);
+                        } else {
+                            self.emit(error::missing_label(span, label, "function"));
+                        }
+                    }
+                    // Record protocol for fmt (full declaration order).
+                    self.protocols.insert(stage.span.start, proto.clone());
+                    return proto.return_type;
+                }
+                // Positional: stage is f(args…) with subject prepended.
+                let callee_ty = self.prune(&callee_ty);
+                match callee_ty {
+                    Type::Function { params, ret } => {
+                        if params.is_empty() {
+                            self.emit(Diagnostic {
+                                code: Code::E0401,
+                                span,
+                                message: "pipe stage function has no parameters".into(),
+                                hint: None,
+                            });
+                            return *ret;
+                        }
+                        self.expect(span, &params[0], subject_ty);
+                        let mut bare = Vec::new();
+                        for arg in args {
+                            if let Arg::Bare(e) = arg {
+                                bare.push(e);
+                            }
+                        }
+                        for (e, p) in bare.iter().zip(params.iter().skip(1)) {
+                            self.check_expr(e, p);
+                        }
+                        *ret
+                    }
+                    other => {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span,
+                            message: format!("pipe stage is not a function: `{other}`"),
+                            hint: None,
+                        });
+                        self.unifier.fresh_var()
+                    }
+                }
+            }
+            ExprKind::Var(_) | ExprKind::Field { .. } | ExprKind::CtorName(_) => {
+                // Bare function name: call with subject as sole/first arg.
+                let (callee_ty, protocol) = self.resolve_callee(stage);
+                if let Some(proto) = protocol {
+                    let proto = self.instantiate_protocol(&proto);
+                    if proto.param_types.is_empty() {
+                        self.emit(Diagnostic {
+                            code: Code::E0711,
+                            span,
+                            message: "pipe stage function has no parameters".into(),
+                            hint: None,
+                        });
+                        return self.unifier.fresh_var();
+                    }
+                    self.expect(span, &proto.param_types[0], subject_ty);
+                    for label in proto.labels.iter().skip(1) {
+                        self.emit(error::missing_label(span, label, "function"));
+                    }
+                    self.protocols.insert(stage.span.start, proto.clone());
+                    return proto.return_type;
+                }
+                let callee_ty = self.prune(&callee_ty);
+                match callee_ty {
+                    Type::Function { params, ret } => {
+                        if let Some(p0) = params.first() {
+                            self.expect(span, p0, subject_ty);
+                        }
+                        *ret
+                    }
+                    other => {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span,
+                            message: format!("pipe stage is not a function: `{other}`"),
+                            hint: None,
+                        });
+                        self.unifier.fresh_var()
+                    }
+                }
+            }
+            _ => {
+                self.emit(Diagnostic {
+                    code: Code::E0015,
+                    span: stage.span,
+                    message: "invalid pipeline stage".into(),
+                    hint: None,
+                });
+                self.unifier.fresh_var()
+            }
+        }
+    }
+
+    fn synth_propagate(&mut self, span: Span, inner: &Expr) -> Type {
+        // §7.2: `?` requires Result and a prop_err context (function returning Result/Task).
+        if self.prop_err.is_none() {
+            self.emit(error::question_outside_result(
+                span,
+                "`?` requires an enclosing function that returns `Result<_, E>` or `Task<_, E>`",
+            ));
+        }
+        let t = self.synth_expr(inner);
+        let t = self.prune(&t);
+        match t {
+            Type::Named { name, args, .. } if name == "Result" && args.len() == 2 => {
+                if let Some(err) = self.prop_err.clone() {
+                    if self
+                        .unifier
+                        .unify(&err, &args[1], &self.home, &self.abstracts)
+                        .is_err()
+                    {
+                        let e = self.prune(&err);
+                        let f = self.prune(&args[1]);
+                        self.emit(error::question_outside_result(
+                            span,
+                            &format!(
+                                "`?` error type mismatch: enclosing function expects `Err` of `{e}`, found `{f}`"
+                            ),
+                        ));
+                    }
+                }
+                args[0].clone()
+            }
+            other => {
+                self.emit(error::question_outside_result(
+                    span,
+                    &format!("`?` requires `Result<_, _>`, found `{other}`"),
+                ));
+                self.unifier.fresh_var()
+            }
+        }
+    }
+
+    fn synth_await(&mut self, span: Span, inner: &Expr) -> Type {
+        // §8.2: await t requires Task<T, E> → Result<T, E>; only inside async.
+        if !self.in_async {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span,
+                message: "`await` is only legal inside an `async function`".into(),
+                hint: Some("mark the enclosing function `async` and return `Task<_, _>` (§8.2)".into()),
+            });
+        }
+        let t = self.synth_expr(inner);
+        let t = self.prune(&t);
+        match t {
+            Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
+                Type::result(args[0].clone(), args[1].clone())
+            }
+            other => {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!("`await` requires `Task<_, _>`, found `{other}`"),
+                    hint: None,
+                });
+                self.unifier.fresh_var()
+            }
+        }
+    }
+
+    fn synth_record(&mut self, span: Span, items: &[RecordItem]) -> Type {
+        let mut fields: Vec<(String, Type)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut spread_ty: Option<Type> = None;
+        for item in items {
+            match item {
+                RecordItem::Field { name, value } => {
+                    if !seen.insert(name.name.clone()) {
+                        self.emit(error::duplicate_label(name.span, &name.name));
+                    }
+                    let t = self.synth_expr(value);
+                    fields.push((name.name.clone(), t));
+                }
+                RecordItem::Spread(e) => {
+                    let t = self.synth_expr(e);
+                    let t = self.prune(&self.expand(&t));
+                    if let Type::Record(fs) = &t {
+                        for (n, ft) in fs {
+                            if !seen.contains(n) {
+                                fields.push((n.clone(), ft.clone()));
+                                seen.insert(n.clone());
+                            }
+                        }
+                        spread_ty = Some(t);
+                    } else {
+                        self.emit(error::field_on_non_record(e.span, &t));
+                    }
+                }
+            }
+        }
+        let _ = span;
+        let _ = spread_ty;
+        Type::Record(fields)
+    }
+
+    fn check_record_literal(
+        &mut self,
+        span: Span,
+        items: &[RecordItem],
+        expected: &[(String, Type)],
+    ) {
+        let exp_map: HashMap<&str, &Type> =
+            expected.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        let mut seen = HashSet::new();
+        for item in items {
+            match item {
+                RecordItem::Field { name, value } => {
+                    seen.insert(name.name.clone());
+                    if let Some(et) = exp_map.get(name.name.as_str()) {
+                        self.check_expr(value, et);
+                    } else {
+                        self.emit(error::unknown_field(name.span, &Type::Record(expected.to_vec()), &name.name));
+                    }
+                }
+                RecordItem::Spread(e) => {
+                    self.check_expr(e, &Type::Record(expected.to_vec()));
+                    for (n, _) in expected {
+                        seen.insert(n.clone());
+                    }
+                }
+            }
+        }
+        for (n, _) in expected {
+            if !seen.contains(n) {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!("missing field `{n}` in record literal"),
+                    hint: None,
+                });
+            }
+        }
+    }
+
+    fn synth_list(&mut self, span: Span, elems: &[Expr]) -> Type {
+        if elems.is_empty() {
+            // Empty list needs context; synthesize List<?T>.
+            return Type::list(self.unifier.fresh_var());
+        }
+        let first = self.synth_expr(&elems[0]);
+        for e in elems.iter().skip(1) {
+            let t = self.synth_expr(e);
+            self.unify(e.span, &first, &t);
+        }
+        if matches!(self.prune(&first), Type::Record(_)) {
+            self.emit(error::e0632_record_rest(span));
+        }
+        Type::list(first)
+    }
+
+    fn synth_template(&mut self, t: &ast::Template) -> Type {
+        // §2.3: untagged → String with closed display set; tagged → tag function.
+        if let Some(tag) = &t.tag {
+            return self.synth_tagged_template(tag, t);
+        }
+        // Default tag: holes ∈ {String, Int, Float, Bool} → String.
+        for (hole, _) in &t.rest {
+            let ht = self.synth_expr(hole);
+            let ht = self.prune(&self.expand(&ht));
+            if !matches!(
+                ht,
+                Type::String | Type::Int | Type::Float | Type::Bool | Type::Var(_) | Type::Never
+            ) {
+                self.emit(error::template_hole_type(hole.span, &ht));
+            }
+        }
+        Type::String
+    }
+
+    fn synth_tagged_template(&mut self, tag: &ast::TemplateTag, t: &ast::Template) -> Type {
+        // Desugars to `parts |> tag(holes: [h…])` — first param List<String>,
+        // labeled `holes:` List<H>, result R.
+        let t_span = t.head.span;
+        let (callee_ty, protocol) = match tag {
+            ast::TemplateTag::Bare(n) => {
+                if let Some(b) = self.env.lookup_value(&n.name).cloned() {
+                    let ty = if b.generics.is_empty() {
+                        b.ty.clone()
+                    } else {
+                        ty::instantiate(&b.generics, &b.ty, &mut self.unifier)
+                    };
+                    let proto = b.protocol.as_ref().map(|p| {
+                        if b.generics.is_empty() {
+                            p.clone()
+                        } else {
+                            self.instantiate_protocol_with(p, &b.generics)
+                        }
+                    });
+                    (ty, proto)
+                } else {
+                    self.emit(error::unbound(n.span, "value", &n.name));
+                    return Type::String;
+                }
+            }
+            ast::TemplateTag::Qualified { module, name } => {
+                let Some(mb) = self.env.lookup_module(&module.name).cloned() else {
+                    self.emit(error::unbound(module.span, "module", &module.name));
+                    return Type::String;
+                };
+                if let Some(b) = mb.exports.get(&name.name).cloned() {
+                    let ty = if b.generics.is_empty() {
+                        b.ty.clone()
+                    } else {
+                        ty::instantiate(&b.generics, &b.ty, &mut self.unifier)
+                    };
+                    let proto = b.protocol.as_ref().map(|p| {
+                        if b.generics.is_empty() {
+                            p.clone()
+                        } else {
+                            self.instantiate_protocol_with(p, &b.generics)
+                        }
+                    });
+                    (ty, proto)
+                } else {
+                    self.emit(error::unbound(name.span, "value", &name.name));
+                    return Type::String;
+                }
+            }
+        };
+
+        if let Some(proto) = protocol {
+            // First label receives parts (List<String>); holes: List<H>.
+            if proto.labels.is_empty() {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span: t_span,
+                    message: "template tag has no parameters".into(),
+                    hint: Some(
+                        "tag contract: first param `List<String>`, labeled `holes: List<H>` (§2.3)"
+                            .into(),
+                    ),
+                });
+                return proto.return_type;
+            }
+            self.expect(
+                t_span,
+                &proto.param_types[0],
+                &Type::list(Type::String),
+            );
+            let holes_idx = proto.labels.iter().position(|l| l == "holes");
+            let hole_elem = if let Some(i) = holes_idx {
+                match self.prune(&proto.param_types[i]) {
+                    Type::Named { name, args, .. } if name == "List" && args.len() == 1 => {
+                        args[0].clone()
+                    }
+                    other => {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span: t_span,
+                            message: format!(
+                                "template tag `holes` parameter must be `List<_>`, found `{other}`"
+                            ),
+                            hint: None,
+                        });
+                        self.unifier.fresh_var()
+                    }
+                }
+            } else {
+                self.emit(Diagnostic {
+                    code: Code::E0712,
+                    span: t_span,
+                    message: "template tag is missing a `holes` parameter".into(),
+                    hint: Some(
+                        "declare `function tag(parts: List<String>, holes: List<H>): R` (§2.3)"
+                            .into(),
+                    ),
+                });
+                self.unifier.fresh_var()
+            };
+            for (hole, _) in &t.rest {
+                self.check_expr(hole, &hole_elem);
+            }
+            // Remaining required labels (besides first and holes) are missing at sugar site.
+            for (i, label) in proto.labels.iter().enumerate() {
+                if i == 0 || label == "holes" {
+                    continue;
+                }
+                self.emit(error::missing_label(t_span, label, "template tag"));
+            }
+            return proto.return_type;
+        }
+
+        // Positional fallback: (List<String>, List<H>) => R
+        let callee_ty = self.prune(&callee_ty);
+        match callee_ty {
+            Type::Function { params, ret } if params.len() >= 2 => {
+                self.expect(t_span, &params[0], &Type::list(Type::String));
+                let hole_elem = match self.prune(&params[1]) {
+                    Type::Named { name, args, .. } if name == "List" && args.len() == 1 => {
+                        args[0].clone()
+                    }
+                    _ => self.unifier.fresh_var(),
+                };
+                for (hole, _) in &t.rest {
+                    self.check_expr(hole, &hole_elem);
+                }
+                *ret
+            }
+            other => {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span: t_span,
+                    message: format!("template tag is not a function: `{other}`"),
+                    hint: None,
+                });
+                Type::String
+            }
+        }
+    }
+}
+
+/// Where a type expression appears for E0632.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestContext {
+    /// Flow: records legal.
+    Flow,
+    /// Rest (module let type, etc.): bare records banned.
+    Rest,
+    /// Inside type declarations (R1): records banned except abstract RHS.
+    TypeDeclRest,
+}
+
+/// Collect exports from a checked module AST + checker env.
+pub fn collect_exports(module: &Module, checker: &Checker<'_>) -> ModuleBinding {
+    let mut exports = HashMap::new();
+    let mut type_exports = HashMap::new();
+    let mut ctor_exports = HashMap::new();
+
+    for decl in &module.decls {
+        match decl {
+            Decl::Function(f) if f.export => {
+                if let Some(b) = checker.env.lookup_value(&f.name.name) {
+                    exports.insert(f.name.name.clone(), b.clone());
+                }
+            }
+            Decl::Let(l) if l.export => {
+                if let Some(b) = checker.env.lookup_value(&l.name.name) {
+                    exports.insert(l.name.name.clone(), b.clone());
+                }
+            }
+            Decl::TypeAdt(t) if t.export => {
+                if let Some(b) = checker.env.lookup_type(&t.name.name) {
+                    type_exports.insert(t.name.name.clone(), b.clone());
+                }
+                for c in &t.ctors {
+                    if let Some(cb) = checker.env.lookup_ctor(&c.name.name) {
+                        ctor_exports.insert(c.name.name.clone(), cb.clone());
+                    }
+                    if let Some(vb) = checker.env.lookup_value(&c.name.name) {
+                        exports.insert(c.name.name.clone(), vb.clone());
+                    }
+                }
+            }
+            Decl::TypeAbstract(t) if t.export => {
+                if let Some(b) = checker.env.lookup_type(&t.name.name) {
+                    type_exports.insert(t.name.name.clone(), b.clone());
+                }
+            }
+            Decl::Extern(e) => {
+                for f in &e.fns {
+                    let name = f
+                        .rename
+                        .as_ref()
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| f.foreign_name.name.clone());
+                    if let Some(b) = checker.env.lookup_value(&name) {
+                        // Extern is file-private unless we treat as export —
+                        // §12.2: available in the declaring module only.
+                        let _ = b;
+                        let _ = name;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ModuleBinding {
+        path: checker.home.clone(),
+        exports,
+        type_exports,
+        ctor_exports,
+    }
+}
+
+/// Check a single module with the given builtins and optional pre-bound modules.
+pub fn check_one(
+    home: String,
+    module: &Module,
+    builtins: &HashMap<String, ModuleBinding>,
+    prebound: &[(String, ModuleBinding)],
+) -> (Vec<Diagnostic>, CallProtocols, ModuleBinding) {
+    let mut checker = Checker::new(home.clone(), builtins);
+    for (alias, binding) in prebound {
+        checker.install_user_module(alias.clone(), binding.clone());
+    }
+    checker.check_module(module);
+    let exports = collect_exports(module, &checker);
+    (checker.diagnostics, checker.protocols, exports)
+}
+
+/// Check all modules in a graph (topological order).
+pub fn check_graph(graph: &ModuleGraph) -> (Vec<Diagnostic>, HashMap<String, CallProtocols>) {
+    let mut all_diags = graph.diagnostics.clone();
+    let mut all_protocols = HashMap::new();
+    let mut checked_exports: HashMap<String, ModuleBinding> = HashMap::new();
+
+    // Only check modules that are not in a cycle residual — check all in order.
+    let keys: Vec<String> = if graph.order.len() == graph.modules.len() {
+        graph.order.clone()
+    } else {
+        graph.modules.keys().cloned().collect()
+    };
+
+    for key in keys {
+        let Some(loaded) = graph.modules.get(&key) else {
+            continue;
+        };
+        if !loaded.parse_diagnostics.is_empty() {
+            continue; // dirty gate
+        }
+        // Pre-bind imports from already-checked user modules.
+        let mut prebound = Vec::new();
+        for imp in &loaded.module.imports {
+            let path = &imp.path.value;
+            if graph.builtins.contains_key(path) {
+                continue;
+            }
+            let dep_key = {
+                let importer = std::path::Path::new(&key);
+                let base = importer.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let candidate = if path.ends_with(".ono") {
+                    base.join(path)
+                } else {
+                    base.join(format!("{path}.ono"))
+                };
+                modules::normalize_path_key(&candidate)
+            };
+            if let Some(exports) = checked_exports.get(&dep_key) {
+                if let Some(alias) = modules::import_binding_name(imp) {
+                    prebound.push((alias, exports.clone()));
+                }
+            }
+        }
+        let (diags, protocols, exports) =
+            check_one(key.clone(), &loaded.module, &graph.builtins, &prebound);
+        all_diags.extend(diags);
+        all_protocols.insert(key.clone(), protocols);
+        checked_exports.insert(key, exports);
+    }
+
+    (all_diags, all_protocols)
+}

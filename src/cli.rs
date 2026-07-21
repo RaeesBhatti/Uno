@@ -254,6 +254,7 @@ fn dispatch(
     }
 }
 
+
 fn check(
     files: &[OsString],
     stdout: &mut CheckedWriter<'_>,
@@ -345,9 +346,7 @@ fn check(
             }
         };
         let diagnostics = parsed.diagnostics().to_vec();
-        if diagnostics.is_empty() {
-            let _ = writeln!(stdout, "{escaped}: ok");
-        } else {
+        if !diagnostics.is_empty() {
             let total = diagnostics.len();
             for d in diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
                 let _ = write!(stderr, "{}", file.render(d));
@@ -361,13 +360,35 @@ fn check(
             }
             let _ = writeln!(stderr, "{escaped}: {total} error(s)");
             exit = exit.max(1);
+            continue;
+        }
+        // Typecheck on parse-clean modules (M4). Dirty gate: never typecheck
+        // a module with lex/parse diagnostics (R-M2-22 / R-M2-21).
+        let module_path = path
+            .canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let checked = crate::check::check_module(&module_path, parsed.module());
+        let type_diags = checked.diagnostics();
+        if type_diags.is_empty() {
+            let _ = writeln!(stdout, "{escaped}: ok");
+        } else {
+            let total = type_diags.len();
+            for d in type_diags.iter().take(MAX_RENDERED_DIAGNOSTICS) {
+                let _ = write!(stderr, "{}", file.render(d));
+            }
+            if total > MAX_RENDERED_DIAGNOSTICS {
+                let _ = writeln!(
+                    stderr,
+                    "... and {} more errors",
+                    total - MAX_RENDERED_DIAGNOSTICS
+                );
+            }
+            let _ = writeln!(stderr, "{escaped}: {total} error(s)");
+            exit = exit.max(1);
         }
     }
-    // Honest reporting of the verification that exists (law 4).
-    let _ = writeln!(
-        stderr,
-        "note: `ono check` currently lexes and parses only; typecheck not yet implemented"
-    );
     exit
 }
 

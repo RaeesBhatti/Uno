@@ -93,12 +93,12 @@ node's fetch makes it cheap). These do not gate the deliverable definition.
       label normalization, pipeline wrapping, idempotent). Host
       `aarch64-apple-darwin` only; production `src/**/*.rs` ≤ 5,000 lines
       (`tests/source_layout.rs`).
-- [ ] M4 (iteration 4): type checker I — module graph, name resolution,
+- [x] M4 (iteration 4): type checker I — module graph, name resolution,
       declarations (ADT/abstract/function), bidirectional inference, labels
       E071x, records flow/rest E0632, single-ctor unnamed payload E0631
       (owes the negative test — R-M2-35), dot rules E0601/E0311, operators,
       stdlib signature table (core modules).
-- [ ] M5 (iteration 5): type checker II — match exhaustiveness, `?`/`return`/
+- [x] M5 (iteration 5): type checker II — match exhaustiveness, `?`/`return`/
       `async`/`await`/Task, equality comparability, Dict/Set key constraint,
       templates, extern blocks, `main` shapes, remaining E-codes, error
       message polish to the §15 budget.
@@ -215,31 +215,41 @@ conforming to PLAN.md M3 DoD and §6.4 syntax-directed laws):
 - Broken comma-lists wrap when width or interior trivia forces; flat form
   is used when the complete owner fits (R-M3-8).
 
-## NEXT milestone: M4 — type checker I (iteration 4)
+## DONE: M4 — type checker I (iteration 4)
 
-M4 inherits the R-M2-22 dirty gate and must complete R-M3-1 declaration-order
-label normalization plus R-M3-2 `ProvenInert` reorder warnings once call
-protocols resolve. The M3 formatter surface is the consumer.
+Shipped: `src/check/{mod,ty,env,error,stdlib,modules,call,infer}.rs` —
+module graph + name resolution, declarations (ADT / abstract / function /
+module let / monomorphic extern), bidirectional inference, labels
+E0711–E0714, records flow/rest E0632, single-ctor unnamed payload E0631
+(R-M2-35 negative test), dot rules E0601/E0311, operators via the shared
+table, stdlib signature table for core modules (+ minimal `web/http` for
+§17), R-M3-1 call protocols + `normalize_call_arg_order` /
+`reorder_args_for_print`, R-M3-2 `ProvenInert` reorder warnings.
+`ono check` typechecks after a clean parse (dirty gate R-M2-21/22; stub
+note removed). Public surface: `check_module` / `check_files` /
+`check_source` → `CheckResult` with diagnostics + protocols. Rulings
+R-M4-1…4 in DECISIONS.md. Tests: `tests/check_basic.rs` (E0631/E0632/E0601/
+labels/operators/abstract/cycle/reorder) + CLI §17 clean typecheck.
 
-### M3 scope retained for reference
+## DONE: M5 — type checker II (iteration 5)
 
-One deliverable was `src/fmt.rs` — `ono fmt` produces THE canonical formatting
-(§6.4: "There is exactly one way Ono code is formatted. The formatter is not
-configurable."), consuming exactly what the parser produces: the frozen AST
-plus the post-doc-move trivia table plus the `SourceFile`. Detailed task
-breakdown is in `docs/plans/M3-plan.md`; this section carried what M2 learned
-that the formatter needed.
+Shipped: match exhaustiveness (§4.5) in `src/check/exhaust.rs` (guarded arms
+never count; Bool true/false; Int/String need catch-all; ADT/Option/Result
+ctors; list empty+rest; E0801/E0802); equality comparability (§10.1) in
+`src/check/comparable.rs` with path messages (E0810); Dict/Set key constraint
+§10.2 (E0811); default-tag template display set + custom tag contract (E0820);
+full `?`/`return`/`async`/`await` rules (E0840/E0841, lambda isolation,
+await only in async, `?` Result-only with prop_err); exported `main` shapes
+§8.5 (E0830); monomorphic extern polish (free foreign types); irrefutable
+`let` ctor check; §15 hints on new codes. Public surface unchanged (law 7).
+Rulings R-M5-1…3 in DECISIONS.md. Tests: `tests/check_m5.rs` +
+`tests/check_basic.rs` complete fixtures (spec17 clean).
 
-**Sequencing ruling:** §6.4's declaration-order normalization cannot be
-implemented correctly from parser output alone: call identity and imported
-function signatures are intentionally M4-owned, and blind reordering can
-change §4.2's written-order effects. M3 therefore completes every
-syntax-directed formatter law and preserves written argument order. M4 must
-connect resolved call protocols to the formatter, normalize declared-call
-labels to declaration order, and emit the conservative effect warning defined
-in DECISIONS.md. This changes milestone ownership, not the language
-specification; M7 cannot complete while that resolved formatting pass is
-missing.
+## NEXT milestone: M6 — codegen + runtime (iteration 6)
+
+M6 emits ESM per §14, self-tail-call → while, `?` → early return, match
+compilation, `runtime/std/*.mjs`, and `ono build` + node execution of
+example programs. Inherit the R-M2-22 dirty gate.
 
 ### Hard gate inherited from M2 (R-M2-22)
 

@@ -1,0 +1,617 @@
+# Ono type system — carriers, brands, and JSON
+
+*Working design. Complements `ono-spec.md` (draft 0.8) where they agree; this
+document records the scalar / binary / JSON layering discussed for a
+JS-native, erasable representation with strict surface types.*
+
+*Divergence from draft 0.8 and earlier drafts of this doc:*
+- **No `Nil` / unit type.** Empty payloads are not a builtin escape hatch.
+- **One type `Bool`.** Values `true` and `false` both have type `Bool`. There
+  are **no** singleton types `True` / `False`, and **no** equation
+  `Bool = True | False`.
+- **No anonymous unions.** There is no type former `A | B` (TypeScript-style).
+  Multi-way choice is **declared ADTs** only (nominal, tagged, matched).
+
+## 1. Goals
+
+1. **Readable, fast JavaScript** — everyday values are `boolean`, `number`,
+   `string`, and (for bulk binary) `Uint8Array`. (`undefined` appears only as
+   an FFI/JS detail, not as an Ono value type.)
+2. **Strict Ono types** — no silent int/float mixing; domain values are
+   unforgeable outside their home module; **no silent “void.”**
+3. **Fine-grained data when needed** — fixed-width integers and `Bytes` for
+   packing, wire formats, and bit ops.
+4. **Userland depth** — refinements (`Port`, `Percentage`, `UserId`,
+   `Deleted`) are ordinary abstract types, not language extensions.
+5. **Functional pressure** — APIs name outcomes. Absence is `Option`;
+   failure is `Result`; empty success is a **brand over `Bool`** (true-only
+   API), not a universal unit and not an empty ADT.
+6. **Sums are declared, not structural** — multi-way data is an ADT you name
+   and `match`; not an untagged `Int | String`.
+
+Types enforce safety. Many checks and all brands **erase** in the emitted JS.
+
+## 2. Layers
+
+```text
+Domain brands & proofs (userland / optional std)
+  Port, Percentage, UserId, Deleted, Written, …
+        │  abstract type = carrier + parse / project / decoder
+        │  empty proof    = abstract type over Bool (construct only true)
+        ▼
+Carriers (language + std)
+  Bool  String
+  Int   UInt   Float
+  U8    U16    U32   I32    (I8 / I16 optional)
+  Bytes
+        │  erase
+        ▼
+JavaScript
+  boolean | number | string | Uint8Array
+  (+ undefined only at raw JS boundaries, never as Ono Nil)
+```
+
+Only a **small carrier set** is privileged. Meaning lives in **abstract types**
+and **ADTs**.
+
+## 3. Representation (normative)
+
+| Ono | JS |
+|-----|-----|
+| `Bool` | `boolean` |
+| `Int`, `UInt`, `Float`, fixed widths, numeric brands | `number` |
+| `String`, string brands | `string` |
+| `Bytes` | `Uint8Array` |
+| Brands over `Bool` that only expose `true` (e.g. `Deleted`) | `true` (erased) |
+| Multi-constructor ADTs | frozen `{ tag, … }` objects |
+| Single-constructor shapes / records | frozen plain objects (no tag) |
+| `List<T>` | frozen array |
+| `None` | `{ tag: "None" }` |
+| `Some(v)` | `{ tag: "Some", value: v }` |
+| `Ok(v)` / `Err(e)` | tagged objects likewise |
+
+**Erasure guarantee:** an abstract type has zero runtime existence. `Port` *is*
+its underlying carrier in the output. Naming costs nothing.
+
+**Internal numeric carrier:** all numeric Ono types share one JS `number`
+(IEEE-754 binary64). There is no separate heap int or float object.
+
+`Number` as a public everyday type is **not** part of the app surface. It may
+exist only inside std/FFI shims if needed. Application code uses `Int`,
+`UInt`, and `Float`.
+
+## 4. Language primitives
+
+### 4.1 `Bool` — one type
+
+```text
+Bool                 // values: true, false
+true  : Bool
+false : Bool
+```
+
+| Type | Inhabitants | JS |
+|------|-------------|-----|
+| `Bool` | `true`, `false` | `boolean` |
+
+Normative rules:
+
+1. **`Bool` is a single primitive type.** There are no types named `True` or
+   `False`.
+2. **Literals:** `true` and `false` both have type `Bool`.
+3. **Discrimination:** `if` / `match` on a `Bool` select a branch by **value**.
+   They do **not** introduce singleton types in the arms.
+4. **No third boolean.** No `Nil`-as-bool, no nullish bool.
+5. **`true` / `false` are not type names** and not constructors of a user-visible
+   sum type `True | False`.
+
+```ts
+function label(b: Bool): String {
+  match b {
+    true  -> "yes"
+    false -> "no"
+  }
+}
+```
+
+`std/bool` provides operations on `Bool` (and/or/not, …).
+
+### 4.2 Other primitives
+
+| Type | Role |
+|------|------|
+| `String` | Text. Default length/ops count Unicode **code points**; expose UTF-16 length for FFI when required. |
+| `Never` | No value (panic, `return`, `?` fail arm). Not a runtime scalar. **Uninhabited**, not unit. |
+
+**There is no `Nil`, `Unit`, `()`, or void type.**
+
+No `null` scalar. Absence of a `T` is **`Option<T>`** (`None` | `Some(T)`).
+JSON `null` is handled only in the JSON layer (§10).
+
+### 4.3 No unit — intentional restriction
+
+A universal unit type lets APIs type-check without modeling outcomes
+(`() => Nil`, `Result<Nil, E>`, `List<Nil>`). Ono rejects that hatch.
+
+| Need | Use |
+|------|-----|
+| Optional value of type `T` | `Option<T>` |
+| Success with payload `T`, or error `E` | `Result<T, E>` |
+| Success with **no** payload, or error `E` | `Result<Proof, E>` where `Proof` is abstract over **`Bool`**, API only mints `true` |
+| Side-effecting operation | Return a **named proof**, an updated value, `Result`, or `Option` — not void |
+| `main` / process entry | e.g. `Result<ExitOk, ExitErr>` or `Task<…, …>` with named proofs — not `Nil` |
+| Unreachable / diverging | `Never` |
+
+**Empty success is a brand over `Bool` (true-only), not a singleton type and not
+an empty ADT.**
+
+```ts
+// deleted.ono
+export type Deleted = Bool
+
+export function deleted(): Deleted { true }   // inside: Bool ≡ Deleted; only true
+
+// written.ono
+export type Written = Bool
+
+export function written(): Written { true }
+
+function save(doc: Doc): Result<Deleted, IoError> { … }
+function write(path: Path, bytes: Bytes): Result<Written, IoError> { … }
+
+// Deleted and Written do not unify outside their modules
+// Runtime both erase to JS true
+```
+
+Why this shape:
+
+- **`Bool` stays one type** — aligned with Rust / Gleam / Zig; no singleton lattice.
+- **Abstract `type Deleted = Bool`** makes the proof *nominal*; only the home
+  module mints values (and it only ever uses `true`).
+- **Erasure is `true`** — readable JS.
+- Do **not** export a constructor that accepts arbitrary `Bool` if `false` would
+  be meaningless.
+
+**Discouraged:** nullary empty ADTs used only as unit (`type Deleted = Deleted`);
+overloading `Option` as void; `Result<Bool, E>` for “done” when callers could
+pass `false`.
+
+**FFI:** A JS function that returns `undefined` is shimmed into Ono as a
+**named proof**, `Result`, or `Option` at the boundary—not imported as
+`Nil`. The trust surface stays the `extern` block and its shim.
+
+## 5. Sums: ADTs only — no anonymous unions
+
+### 5.1 Allowed — declared ADTs (nominal, tagged)
+
+```ts
+type Middle =
+  | Audio(stt: SttOp, retrans: RetransOp)
+  | Silent(textIn: TextInOp)
+
+type Something =
+  | Num(Int)
+  | Text(String)
+```
+
+- Introduction: **constructors** only (`Audio(…)`, `Num(3)`).
+- Elimination: exhaustive **`match`** on tags.
+- Runtime: tagged objects (except as specified for single-constructor shapes).
+- A bare `Int` is **not** a `Something`; wrap with `Num`.
+
+This is the **only** general multi-way choice mechanism for domain data.
+Built-ins `Option` and `Result` are the same kind of type.
+
+### 5.2 Forbidden — anonymous / structural unions
+
+```ts
+// NOT Ono — rejected
+type Something = Int | String
+type Flag = True | False          // True/False are not types
+type Node = A | B | C             // unless this is ADT constructor syntax
+```
+
+There is **no** type operator “`|` between arbitrary types” that means untagged
+union (TypeScript style).
+
+| | ADT `Num(Int) \| Text(String)` | Union `Int \| String` |
+|--|--------------------------------|------------------------|
+| Tag | yes | no |
+| Bare `Int` is inhabitant? | no | yes |
+| `match` | on constructor | runtime/`typeof` style |
+| Nominal name | yes (`Something`) | often structural |
+
+**Control flow / multi-topology:** use an ADT + `match`, not a `Bool` flag plus
+callback refinement, and not an anonymous union of record shapes.
+
+**Narrowing policy:** refinement does **not** cross function/callback parameter
+boundaries. Branch-local types come from **`match` arms** (and ordinary `if` on
+values), not from CFA into HOFs.
+
+## 6. Numeric carriers (std abstract types over `number`)
+
+Same representation; different invariants and operations. No implicit
+conversion between them.
+
+| Type | Invariant | Role |
+|------|-----------|------|
+| `Int` | `Number.isSafeInteger` — integral in ±(2⁵³−1) | Default signed integer |
+| `UInt` | safe integer and `≥ 0` | Counts, lengths, indices |
+| `Float` | any IEEE-754 binary64 (including NaN / ±Infinity unless refined) | Continuous math |
+
+### 6.1 Literals
+
+| Literal form | Type |
+|--------------|------|
+| Integral, in safe range (`42`, `0xFF`) | `Int` |
+| Has `.` or exponent (`3.14`, `1.0`, `1e3`) | `Float` |
+
+Literals outside the safe integer range are a **compile error**.
+
+### 6.2 Operations (summary)
+
+- **`Float`:** IEEE arithmetic (`+`, `-`, `*`, `/`, …).
+- **`Int` / `UInt`:** integer arithmetic; division truncates toward zero.
+  Overflow of the safe-integer range and division by zero are not silent —
+  they panic or return `Result` per the op (std offers checked forms).
+- **Bitwise ops** are not defined on bare `Int` / `UInt` / `Float`. Convert to
+  `U32` / `I32` (or use `Bytes`) first.
+- Operators do not cross abstract-type walls (§9).
+
+### 6.3 Explicit conversion
+
+All numeric conversions are **addressed** (named functions). No casts.
+
+```text
+Int  ↔  UInt     (Result if sign / range fails)
+Int  →  Float    (total)
+Float → Int      (Result: not a safe integer)
+fixed widths ↔ Int / UInt / each other   (narrow: Result; widen: total when range allows)
+I32  ↔  U32      bit-reinterpret (named ops, not silent cast)
+```
+
+## 7. Fixed-width integers (std abstract over `number`)
+
+For wire formats, packing, and bit-level work—not default loop indices.
+
+| Type | Range |
+|------|--------|
+| `U8` | 0…255 |
+| `U16` | 0…65535 |
+| `U32` | 0…2³²−1 |
+| `I32` | −2³¹…2³¹−1 |
+| `I8`, `I16` | optional symmetry |
+
+`Byte` is **`U8`** (one type; two spellings only in prose if needed).
+
+**Fixed-width arithmetic is not closed under `+`.** Std offers explicit
+families, e.g.:
+
+- checked: `u8.add` → `Result<U8, _>`
+- wrapping: `u8.addWrap` → `U8` (e.g. `(a + b) & 0xff`)
+- widening: `u8.toUInt` → `UInt`
+
+Bitwise family on `U32` / `I32` (and bulk ops on `Bytes`).
+
+**Out of scope for v1:** `U64` / `I64` as default carriers (would need a
+`BigInt` story).
+
+## 8. Binary: `Bytes`
+
+| Type | Meaning | JS |
+|------|---------|-----|
+| `Bytes` | Contiguous byte sequence | `Uint8Array` |
+
+Not `List<U8>` (wrong cost model). Not `List<Bool>`.
+
+Std provides length (`UInt`), slice, concat, and endian get/set for `U8` /
+`U16` / `U32` / `I32` / `Float` (and pack helpers from `Int` / `UInt` where
+defined).
+
+String ↔ UTF-8:
+
+```text
+string.toUtf8 : String → Bytes
+string.fromUtf8 : Bytes → Result<String, _>
+```
+
+## 9. Abstract types (userland brands)
+
+Mechanism: **`type Name = Carrier`** is abstract (home-module wall).
+
+- **Inside the home module:** `Name` and `Carrier` are the same type.
+- **Outside:** opaque — no construction, conversion, field access, or
+  operators except via exports.
+- **Runtime:** erased to the carrier’s JS representation.
+- **Possession is proof:** values leave only through the module API.
+
+### 9.1 Recommended module surface
+
+For each brand:
+
+1. `export type T = Carrier`
+2. `parse` / `tryFrom` → `Result<T, E>` (preferred door in)
+3. Projection to carrier when escape is required (`toInt`, …) — identity,
+   erased
+4. `decoder: Decoder<T>` when values cross JSON/FFI
+5. Only domain ops that are actually needed (e.g. `meters.add`)
+
+### 9.2 Shared helpers (std)
+
+`std/refine` (or equivalent) provides reusable predicates, not new nominal
+types:
+
+- `intInRange`, `uintInRange`, `floatInRange`
+- `nonEmptyString`, etc.
+
+Each brand still declares its own `type` line (the wall is the module). There
+are no const-generic `InRange<1, 65535>` types in v1.
+
+### 9.3 Examples
+
+```ts
+// port.ono
+export type Port = UInt
+
+export function parse(of: UInt): Result<Port, OutOfRange> {
+  refine.uintInRange(of: of, min: 1, max: 65535)
+}
+
+export function toUInt(port: Port): UInt { port }
+
+export let decoder: Decoder<Port> =
+  decode.uint |> decode.attempt(with: parse)
+```
+
+```ts
+// percentage.ono
+export type Percentage = Float
+
+export function parse(of: Float): Result<Percentage, _> { /* finite, 0…1 */ }
+
+export let decoder: Decoder<Percentage> =
+  decode.float |> decode.attempt(with: parse)
+```
+
+```ts
+// ids.ono
+export type UserId = Int
+
+export function parse(of: Int): Result<UserId, _> { /* > 0 */ }
+export function toInt(id: UserId): Int { id }
+export let decoder: Decoder<UserId> =
+  decode.int |> decode.attempt(with: parse)
+```
+
+```ts
+// deleted.ono — empty success proof
+export type Deleted = Bool
+export function deleted(): Deleted { true }
+export let decoder: Decoder<Deleted> =
+  decode.bool |> decode.attempt(with: (b) =>
+    if (b) { Ok(b) } else { Err(ExpectedTrue) }
+  )
+```
+
+Domain brands encode **meaning** (`Port`), not merely width (`U16`). Width is
+chosen at pack/JSON edges.
+
+## 10. Structural types
+
+Built-ins used with carriers and brands:
+
+| Type | Notes |
+|------|--------|
+| `Option<T>` | `None` \| `Some(T)` — optional **payload of type T** (ADT) |
+| `Result<T, E>` | `Ok(T)` \| `Err(E)` — success **payload T** or error **E** (ADT) |
+| `List<T>` | Immutable, array-backed; `T` must be a real type (no unit filler) |
+| `Dict<K, V>` | `K` restricted (comparable); prefer not to use raw `Float` keys |
+| `Set<T>` | Same key restrictions as `Dict` |
+| `Task<T, E>` | Typed future; completes `Ok(T)` or `Err(E)` — same no-unit rule as `Result` |
+| `Cell<T>` | Explicit mutation of a **T**; no `Cell` of unit |
+| `Dynamic` | Opaque foreign value; only via `std/decode` |
+
+Records, **declared ADTs**, abstract-over-record/function handles, generics, and
+bidirectional checking follow the language core (`ono-spec.md`, adjusted for
+no `Nil`, one `Bool`, no anonymous unions).
+
+**Anonymity may flow, not rest:** anonymous records are for parameters,
+returns, locals, and carriers (`Option` / `Result` / `Task`). Data that rests
+uses declared types (including brands and shapes).
+
+### 10.1 Empty success pattern
+
+```ts
+export type Deleted = Bool
+export function deleted(): Deleted { true }
+
+function deleteUser(id: UserId): Result<Deleted, DbError> { … }
+
+function insert(row: Row): Result<RowId, DbError> { … }
+
+function find(id: UserId): Option<User> { … }
+
+function load(id: UserId): Result<Option<User>, IoError> { … }
+```
+
+Std effect-style helpers that would have returned unit now return a small
+proof brand over `Bool`, or the affected value, e.g.:
+
+```text
+cell.set(…)  →  the written T, or Result, or type Set = Bool (true-only) in std
+log.info(…)  →  type Logged = Bool, or keep logging out of pure core
+```
+
+Exact std signatures are chosen for functional clarity, not void convenience.
+
+## 11. JSON
+
+JSON is a **boundary grammar**, not the app’s type system.
+
+### 11.1 Closed tree type
+
+```ts
+type JsonValue =
+  | JsonNull
+  | JsonBool(Bool)
+  | JsonNumber(Float)              // every JSON number is a double
+  | JsonString(String)
+  | JsonArray(List<JsonValue>)
+  | JsonObject(Dict<String, JsonValue>)
+```
+
+This is a **declared ADT**, not an anonymous union of unrelated types.
+
+No `Int`, `UInt`, `Port`, or `Bytes` as JSON leaves. Those are **decode
+targets**. `JsonNull` is only the JSON null leaf — not an Ono unit type.
+
+### 11.2 Parse / print
+
+```ts
+json.parse(of: String): Result<JsonValue, JsonError>
+json.print(of: JsonValue): String
+```
+
+### 11.3 Decode / encode
+
+```ts
+json.decode(of: JsonValue, using: Decoder<T>): Result<T, DecodeError>
+```
+
+Carrier decoders (std):
+
+```text
+decode.bool
+decode.string, decode.float
+decode.int, decode.uint
+decode.u8, decode.u16, decode.u32, decode.i32
+decode.list, decode.dict / record / shape
+decode.nullable   // JsonNull → None  (Option)
+decode.optional   // missing key → None  (policy named, not silent)
+decode.map, andThen, attempt, oneOf
+```
+
+`decode.bool`: JSON boolean → `Bool`.  
+`decode.int`: `JsonNumber(f)` only if `f` is a safe integer.
+
+Brand modules export `decoder` (and preferably `encoder` / `toJson`) and
+compose into record decoders.
+
+**Binary in JSON:** not a leaf — base64 `String` refined to `Bytes`.
+
+**After successful decode, drop `JsonValue`.** App logic uses carriers and
+brands only.
+
+### 11.4 Number edges
+
+- `1` and `1.0` are the same JSON number; both are `JsonNumber(Float)`;
+  `decode.int` accepts either when safe-integral.
+- Values outside the safe integer range fail `decode.int` (use string IDs for
+  large integers).
+- `NaN` / `Infinity` are not legal JSON — parse errors, never `JsonValue`.
+
+## 12. Conversion lattice (carriers)
+
+```text
+        Float
+          ▲
+          │ toFloat (total from ints)
+          │ toInt / trunc / floor (Result)
+          │
+    Int ◄─┼─► UInt
+     ▲    │    ▲
+     │    │    │
+    I32  U32  U16  U8
+          │
+        Bytes   (endian pack / unpack)
+```
+
+Domain brands convert **only** through their home module.
+
+## 13. Codegen examples
+
+Ono:
+
+```ts
+function scale(count: Int, factor: Float): Float {
+  float.mul(of: int.toFloat(of: count), and: factor)
+}
+```
+
+JS:
+
+```js
+function scale(count, factor) {
+  return count * factor;
+}
+```
+
+Ono:
+
+```ts
+function packRgb(r: U8, g: U8, b: U8): U32 {
+  /* u32 ors/shifts of widened channels */
+}
+```
+
+JS (sketch):
+
+```js
+function packRgb(r, g, b) {
+  return ((r << 16) | (g << 8) | b) >>> 0;
+}
+```
+
+Checks remain at **constructors**, **narrowings**, and **checked ops**—not on
+every erased brand use.
+
+## 14. Std map (minimal)
+
+```text
+Primitives:     Bool  String  Never
+
+std/bool        ops on Bool
+std/int         Int
+std/uint        UInt
+std/float       Float
+std/u8          U8   (= Byte)
+std/u16         U16
+std/u32         U32
+std/i32         I32
+std/bytes       Bytes
+std/string      string ops
+std/refine      range / non-empty helpers
+std/json        JsonValue, parse, print
+std/decode      Decoder (incl. bool)
+std/option      Option, None, Some, helpers
+std/result      Result, Ok, Err, helpers
+
+(+ List Dict Set Task Cell Dynamic; user ADTs)
+```
+
+Optional later std brands (same mechanism as userland): e.g. `Port`,
+`DurationMs`, proof brands over `Bool`.
+
+## 15. Non-goals (this document)
+
+- A unit / `Nil` / `void` type (explicitly rejected)
+- Singleton types `True` / `False`, or `Bool = True | False`
+- Anonymous / structural unions `A | B` (TypeScript-style)
+- CFA-style narrowing into callback parameters
+- Empty nullary ADTs as the preferred “done” pattern (use brands over `Bool`)
+- Replacing every expression rule in `ono-spec.md` in full
+- Bit-surface language (`List<Bool>` as numbers)
+- Implicit numeric conversions
+- `BigInt` / `U64` as default integers
+- Macros that auto-derive full carrier op sets onto brands (would weaken
+  safety)
+- Treating `None` as a generic void return
+
+## 16. Design summary
+
+**Carriers are few and JS-native. `Bool` is one type (`true` / `false`). Brands
+are abstract types. Multi-way data is declared ADTs only—no anonymous unions.
+JSON is a closed ADT tree decoded into carriers and brands. There is no unit
+type—`Option` and `Result` carry optional and fallible data; empty successes
+are abstract types over `Bool` that only expose `true`. Erasure keeps output
+readable and fast; the type checker keeps APIs strict and intentional.**

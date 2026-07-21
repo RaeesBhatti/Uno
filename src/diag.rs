@@ -104,6 +104,50 @@ pub enum Code {
     E0026,
     /// Wrong spread form for context (`..` vs `...`).
     E0027,
+    // ── M4 type-checker codes (DECISIONS.md R-M4-1) ──
+    /// Unbound value, type, constructor, or module name.
+    E0300,
+    /// Field access on a non-record / undetermined receiver (§6.2 known-receiver).
+    E0311,
+    /// Type mismatch (expected vs found).
+    E0401,
+    /// Cannot unify two types.
+    E0402,
+    /// Cycle in the module import graph (§11.3).
+    E0501,
+    /// Imported module path not found.
+    E0502,
+    /// Unknown field on a record or single-constructor shape (§6.1).
+    E0601,
+    /// Single-constructor type with an unnamed payload (R-M2-35 / §3.3).
+    E0631,
+    /// Anonymous record in a rest position (§3.2 R1–R3).
+    E0632,
+    /// Wrong or unlabeled argument at a declared-function call (§5.1 E0711).
+    E0711,
+    /// Missing required label at a declared-function call (§5.1).
+    E0712,
+    /// Extra / unknown label at a declared-function call (§5.1).
+    E0713,
+    /// Duplicate label at a call site (§5.1).
+    E0714,
+    // ── M5 type-checker codes (DECISIONS.md R-M5-1) ──
+    /// Non-exhaustive match (§4.5).
+    E0801,
+    /// Redundant match arm (§4.5).
+    E0802,
+    /// Incomparable type for `==` / `!=` (§10.1).
+    E0810,
+    /// Illegal Dict/Set key type (§10.2).
+    E0811,
+    /// Template hole type not in the default display set (§2.3).
+    E0820,
+    /// Exported `main` has an illegal shape (§8.5).
+    E0830,
+    /// `?` outside a Result-propagating context, or wrong Err type (§7.2).
+    E0840,
+    /// `return` type mismatch or `return` outside a function (§4.6).
+    E0841,
 }
 
 impl Code {
@@ -136,6 +180,27 @@ impl Code {
             Code::E0025 => "E0025",
             Code::E0026 => "E0026",
             Code::E0027 => "E0027",
+            Code::E0300 => "E0300",
+            Code::E0311 => "E0311",
+            Code::E0401 => "E0401",
+            Code::E0402 => "E0402",
+            Code::E0501 => "E0501",
+            Code::E0502 => "E0502",
+            Code::E0601 => "E0601",
+            Code::E0631 => "E0631",
+            Code::E0632 => "E0632",
+            Code::E0711 => "E0711",
+            Code::E0712 => "E0712",
+            Code::E0713 => "E0713",
+            Code::E0714 => "E0714",
+            Code::E0801 => "E0801",
+            Code::E0802 => "E0802",
+            Code::E0810 => "E0810",
+            Code::E0811 => "E0811",
+            Code::E0820 => "E0820",
+            Code::E0830 => "E0830",
+            Code::E0840 => "E0840",
+            Code::E0841 => "E0841",
         }
     }
 }

@@ -17,6 +17,16 @@ const PHYSICAL_LINE_LIMIT: usize = 5_000;
 /// Exact owned production modules after M3 reorganization (paths relative to `src/`).
 const OWNED_SOURCE_INVENTORY: &[&str] = &[
     "ast.rs",
+    "check/call.rs",
+    "check/comparable.rs",
+    "check/env.rs",
+    "check/error.rs",
+    "check/exhaust.rs",
+    "check/infer.rs",
+    "check/mod.rs",
+    "check/modules.rs",
+    "check/stdlib.rs",
+    "check/ty.rs",
     "cli.rs",
     "cli/tests.rs",
     "diag.rs",

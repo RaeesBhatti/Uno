@@ -37,8 +37,11 @@ fn lexable_file_exits_zero() {
     let (code, out, err) = run_cli(&["check", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("ok"));
-    // The M2 caveat is printed honestly (lex+parse, typecheck still pending).
-    assert!(err.contains("lexes and parses only; typecheck not yet implemented"));
+    // M4: typecheck runs — no "lexes and parses only" stub note.
+    assert!(
+        !err.contains("lexes and parses only"),
+        "typecheck is implemented; stub note must not appear: {err}"
+    );
 }
 
 #[test]
@@ -173,6 +176,7 @@ fn no_args_and_unknown_subcommand_are_usage_errors() {
     assert_eq!(run_cli(&[]).0, 2);
     assert_eq!(run_cli(&["frobnicate"]).0, 2);
 }
+
 
 // ── the real binary ─────────────────────────────────────────────────────
 // The tests above call `cli::run` in-process; these spawn the compiled

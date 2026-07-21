@@ -1,0 +1,536 @@
+//! M4 type-checker unit cases: E0631, E0632, E0601, labels, operators, abstract
+//! types, multi-file import cycles, and call-protocol reorder.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use ono::ast::{
+    Arg, Block, BlockItem, Decl, Expr, ExprKind, FunctionDecl, LowerName, Module, TypeExpr,
+    TypeExprKind,
+};
+use ono::check::{
+    self, CallProtocol, CheckFileInput, Type, normalize_call_arg_order, proven_inert,
+};
+use ono::diag::{Code, FileId, Span};
+
+fn codes(src: &str) -> Vec<Code> {
+    let r = check::check_source("test.ono", src);
+    r.diagnostics().iter().map(|d| d.code).collect()
+}
+
+fn has_code(src: &str, code: Code) -> bool {
+    codes(src).contains(&code)
+}
+
+fn check_ok(src: &str) {
+    let r = check::check_source("test.ono", src);
+    assert!(
+        r.diagnostics().is_empty(),
+        "expected clean typecheck, got: {:?}",
+        r.diagnostics()
+            .iter()
+            .map(|d| format!("{}: {}", d.code.as_str(), d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
+// ── E0631 single-ctor unnamed payload (R-M2-35) ──────────────────────
+
+#[test]
+fn e0631_single_ctor_unnamed_payload() {
+    let src = "type UserId = UserId(Int)\n";
+    assert!(has_code(src, Code::E0631), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn multi_ctor_payload_is_ok() {
+    check_ok(
+        r#"
+type Opt =
+  | None
+  | Some(Int)
+
+function f(): Opt {
+  Some(1)
+}
+"#,
+    );
+}
+
+// ── E0632 anonymous record rest ───────────────────────────────────────
+
+#[test]
+fn e0632_module_let_record() {
+    let src = "let point = { x: 1, y: 2 }\n";
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0632_list_of_records() {
+    let src = r#"
+function f(): Nil {
+  let xs = [{ name: "ana" }]
+  Nil
+}
+"#;
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0632_type_decl_record_field() {
+    let src = "type Bad = Bad(nested: { x: Int })\n";
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn abstract_over_record_is_ok() {
+    check_ok("type Token = { hash: String, expires: Int }\n");
+}
+
+// ── E0601 / E0311 field access ────────────────────────────────────────
+
+#[test]
+fn e0601_unknown_field_on_record() {
+    let src = r#"
+function f(): Int {
+  let p = { x: 1, y: 2 }
+  p.z
+}
+"#;
+    assert!(has_code(src, Code::E0601), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0601_method_style_on_list() {
+    let src = r#"
+import "std/list"
+
+function f(xs: List<Int>): List<Int> {
+  xs.filter(where: (x) => x > 0)
+}
+"#;
+    let cs = codes(src);
+    assert!(
+        cs.contains(&Code::E0601) || cs.contains(&Code::E0311),
+        "codes: {cs:?}"
+    );
+}
+
+#[test]
+fn e0311_unknown_receiver_on_lambda() {
+    let src = r#"
+function f(): (Int) => Int {
+  (u) => u.name
+}
+"#;
+    let cs = codes(src);
+    assert!(
+        cs.contains(&Code::E0311) || cs.contains(&Code::E0601) || cs.contains(&Code::E0401),
+        "codes: {cs:?}"
+    );
+}
+
+#[test]
+fn known_receiver_via_list_filter() {
+    check_ok(
+        r#"
+import "std/list"
+
+type Row = Row(name: String, active: Bool)
+
+function activeNames(of: List<Row>): List<String> {
+  of
+    |> list.filter(where: (u) => u.active)
+    |> list.map(transform: (u) => u.name)
+}
+"#,
+    );
+}
+
+// ── labels E071x ──────────────────────────────────────────────────────
+
+#[test]
+fn e0711_unlabeled_arg_to_declared_function() {
+    let src = r#"
+function greet(name: String): String {
+  name
+}
+
+function f(): String {
+  greet("hi")
+}
+"#;
+    assert!(has_code(src, Code::E0711), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0712_missing_label() {
+    let src = r#"
+function add(left: Int, right: Int): Int {
+  left + right
+}
+
+function f(): Int {
+  add(left: 1)
+}
+"#;
+    assert!(has_code(src, Code::E0712), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0713_extra_label() {
+    let src = r#"
+function add(left: Int, right: Int): Int {
+  left + right
+}
+
+function f(): Int {
+  add(left: 1, right: 2, extra: 3)
+}
+"#;
+    assert!(has_code(src, Code::E0713), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0714_duplicate_label() {
+    let src = r#"
+function add(left: Int, right: Int): Int {
+  left + right
+}
+
+function f(): Int {
+  add(left: 1, left: 2)
+}
+"#;
+    assert!(has_code(src, Code::E0714), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn punning_and_labels_ok() {
+    check_ok(
+        r#"
+function add(left: Int, right: Int): Int {
+  left + right
+}
+
+function f(): Int {
+  let left = 1
+  let right = 2
+  add(left, right)
+}
+"#,
+    );
+}
+
+// ── operators ─────────────────────────────────────────────────────────
+
+#[test]
+fn operators_int_and_bool() {
+    check_ok(
+        r#"
+function f(): Bool {
+  let a = 1 + 2 * 3
+  let b = a > 0 && true
+  !b || false
+}
+"#,
+    );
+}
+
+#[test]
+fn operator_type_error_int_plus_string() {
+    let src = r#"
+function f(): Int {
+  1 + "x"
+}
+"#;
+    let cs = codes(src);
+    assert!(
+        cs.contains(&Code::E0401) || cs.contains(&Code::E0402),
+        "codes: {cs:?}"
+    );
+}
+
+// ── abstract types ────────────────────────────────────────────────────
+
+#[test]
+fn abstract_equation_inside_home() {
+    check_ok(
+        r#"
+type UserId = Int
+
+function parse(n: Int): UserId {
+  n
+}
+
+function toInt(id: UserId): Int {
+  id
+}
+"#,
+    );
+}
+
+// ── unbound ───────────────────────────────────────────────────────────
+
+#[test]
+fn e0300_unbound_value() {
+    let src = r#"
+function f(): Int {
+  missing
+}
+"#;
+    assert!(has_code(src, Code::E0300), "codes: {:?}", codes(src));
+}
+
+// ── shape fields ──────────────────────────────────────────────────────
+
+#[test]
+fn single_ctor_shape_field_access() {
+    check_ok(
+        r#"
+type User = User(name: String, active: Bool)
+
+function nameOf(u: User): String {
+  u.name
+}
+"#,
+    );
+}
+
+// ── ProvenInert + reorder ─────────────────────────────────────────────
+
+#[test]
+fn proven_inert_literals_and_calls() {
+    let span = Span {
+        file: FileId(0),
+        start: 0,
+        end: 1,
+    };
+    let lit = Expr {
+        span,
+        kind: ExprKind::Int(1),
+    };
+    assert!(proven_inert(&lit));
+    let call = Expr {
+        span,
+        kind: ExprKind::Call {
+            callee: Box::new(Expr {
+                span,
+                kind: ExprKind::Var("f".into()),
+            }),
+            args: vec![],
+        },
+    };
+    assert!(!proven_inert(&call));
+}
+
+#[test]
+fn normalize_call_arg_order_reorders_labels() {
+    let sp = |s, e| Span {
+        file: FileId(0),
+        start: s,
+        end: e,
+    };
+    let call_span = sp(10, 30);
+    let module = Module {
+        imports: vec![],
+        decls: vec![Decl::Function(FunctionDecl {
+            span: sp(0, 50),
+            export: false,
+            doc: vec![],
+            is_async: false,
+            name: LowerName {
+                name: "g".into(),
+                span: sp(0, 1),
+            },
+            generics: vec![],
+            params: vec![],
+            return_type: Some(TypeExpr {
+                span: sp(0, 1),
+                kind: TypeExprKind::Nil,
+            }),
+            body: Block {
+                span: sp(0, 50),
+                items: vec![BlockItem::Expr(Expr {
+                    span: call_span,
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            span: sp(10, 11),
+                            kind: ExprKind::Var("f".into()),
+                        }),
+                        args: vec![
+                            Arg::Labeled {
+                                label: LowerName {
+                                    name: "b".into(),
+                                    span: sp(12, 13),
+                                },
+                                value: Expr {
+                                    span: sp(14, 15),
+                                    kind: ExprKind::Int(2),
+                                },
+                            },
+                            Arg::Labeled {
+                                label: LowerName {
+                                    name: "a".into(),
+                                    span: sp(16, 17),
+                                },
+                                value: Expr {
+                                    span: sp(18, 19),
+                                    kind: ExprKind::Int(1),
+                                },
+                            },
+                        ],
+                    },
+                })],
+            },
+        })],
+    };
+    let mut protocols = HashMap::new();
+    protocols.insert(
+        call_span.start,
+        CallProtocol::new(
+            vec!["a".into(), "b".into()],
+            vec![Type::Int, Type::Int],
+            Type::Nil,
+            true,
+        ),
+    );
+    let (rewritten, warnings) = normalize_call_arg_order(&module, &protocols);
+    assert!(warnings.is_empty());
+    let Decl::Function(f) = &rewritten.decls[0] else {
+        panic!("expected function");
+    };
+    let BlockItem::Expr(e) = &f.body.items[0] else {
+        panic!("expected expr");
+    };
+    let ExprKind::Call { args, .. } = &e.kind else {
+        panic!("expected call");
+    };
+    match &args[0] {
+        Arg::Labeled { label, .. } => assert_eq!(label.name, "a"),
+        other => panic!("expected labeled a first, got {other:?}"),
+    }
+    match &args[1] {
+        Arg::Labeled { label, .. } => assert_eq!(label.name, "b"),
+        other => panic!("expected labeled b second, got {other:?}"),
+    }
+}
+
+// ── multi-file import cycle (E0501) ───────────────────────────────────
+
+#[test]
+fn multi_file_import_cycle_is_e0501() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "ono_cycle_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.ono");
+    let b = dir.join("b.ono");
+    std::fs::write(&a, "import \"./b\"\nlet x = 1\n").unwrap();
+    std::fs::write(&b, "import \"./a\"\nlet y = 2\n").unwrap();
+
+    let inputs = vec![
+        CheckFileInput {
+            path: a.clone(),
+            display_name: a.as_os_str().to_os_string(),
+            text: std::fs::read_to_string(&a).unwrap(),
+            file_id: FileId(0),
+        },
+        CheckFileInput {
+            path: b.clone(),
+            display_name: b.as_os_str().to_os_string(),
+            text: std::fs::read_to_string(&b).unwrap(),
+            file_id: FileId(1),
+        },
+    ];
+    let r = check::check_files(inputs);
+    let cs: Vec<Code> = r.diagnostics().iter().map(|d| d.code).collect();
+    assert!(
+        cs.contains(&Code::E0501),
+        "expected E0501 cycle, got: {:?}",
+        r.diagnostics()
+            .iter()
+            .map(|d| format!("{}: {}", d.code.as_str(), d.message))
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── simple happy path ─────────────────────────────────────────────────
+
+#[test]
+fn simple_module_let_int_ok() {
+    check_ok("let x = 1\n");
+}
+
+#[test]
+fn call_protocol_recorded_for_declared_call() {
+    let r = check::check_source(
+        "t.ono",
+        r#"
+function add(left: Int, right: Int): Int {
+  left + right
+}
+
+function f(): Int {
+  add(right: 2, left: 1)
+}
+"#,
+    );
+    assert!(
+        r.diagnostics().is_empty(),
+        "{:?}",
+        r.diagnostics()
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !r.protocols().is_empty(),
+        "expected at least one call protocol"
+    );
+}
+
+// ── real fixtures (complete programs) ─────────────────────────────────
+
+/// Spec §17 and self-contained corpus modules must typecheck clean under M4.
+/// Incomplete *snippet* fixtures (unbound free vars) correctly fail — they are
+/// parse/format fixtures, not closed programs.
+#[test]
+fn complete_fixtures_typecheck_clean() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let files = [
+        "tests/fixtures/spec17.ono",
+        "tests/fixtures/spec_12_1_read_user.ono",
+        "tests/fixtures/spec_12_2_extern.ono",
+        "tests/corpus/ok/literals.ono",
+        "tests/corpus/ok/parse_lambdas.ono",
+        "tests/corpus/ok/parse_extern_empty.ono",
+        "tests/corpus/ok/parse_extern.ono",
+        "tests/corpus/ok/parse_empty_record_pattern.ono",
+    ];
+    for rel in files {
+        let path = root.join(rel);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let r = check::check_source(rel, &text);
+        assert!(
+            r.diagnostics().is_empty(),
+            "{rel} typecheck errors:\n{}",
+            r.diagnostics()
+                .iter()
+                .map(|d| format!("  {}: {}", d.code.as_str(), d.message))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+}
+
+#[test]
+fn e0631_negative_from_r_m2_35() {
+    // PLAN M4 owes this negative (R-M2-35).
+    assert!(has_code(
+        "type Token = Token(String)\n",
+        Code::E0631
+    ));
+}

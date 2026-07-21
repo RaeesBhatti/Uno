@@ -1,8 +1,7 @@
 //! The Ono compiler (spec: ono-spec.md, draft 0.8).
 //!
-//! M1 surface: lexer, spanned AST schema, diagnostics + §15-style renderer,
-//! and the CLI driver. M2 adds the parser (src/parser/); M3 adds the
-//! formatter (src/fmt.rs). See PLAN.md.
+//! M1–M4 surface: lexer, parser, formatter, type checker (`src/check/`),
+//! diagnostics + §15-style renderer, and the CLI driver. See PLAN.md.
 
 // Exact compiler/tooling host: aarch64-apple-darwin only (M3-plan §2).
 // Unsupported triples fail compilation rather than selecting a fallback.
@@ -14,6 +13,7 @@ compile_error!(
 use std::io::Write;
 
 pub mod ast;
+pub mod check;
 pub mod cli;
 pub mod diag;
 pub mod fmt;

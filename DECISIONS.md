@@ -922,6 +922,73 @@ product-visible choices that production formatter code may depend on.
   `ParseOutput`. Same-id space-versus-tab laundering cannot produce a
   `ParseOutput` claiming the wrong source.
 
+## Type checking (M4)
+
+- **R-M4-1 (type-checker diagnostic codes):** semantic codes for the M4
+  checker (and M5 extensions that share the enum) live in `diag::Code`:
+  - `E0300` unbound name (value/type/ctor/module/export)
+  - `E0311` field access on non-record or undetermined receiver (§6.2)
+  - `E0401` type mismatch (expected vs found)
+  - `E0402` cannot unify
+  - `E0501` cycle in module imports (§11.3)
+  - `E0502` module not found
+  - `E0601` unknown field (§6.1)
+  - `E0631` single-constructor unnamed payload (R-M2-35 / §3.3)
+  - `E0632` anonymous record in a rest position (§3.2 R1–R3)
+  - `E0711` wrong/unlabeled argument at a declared call (§5.1)
+  - `E0712` missing required label
+  - `E0713` extra/unknown label
+  - `E0714` duplicate label
+  Spec examples use E0711–E0713; E0714 is the duplicate-label sibling.
+  Lex/parse codes remain E0001–E0027. Hints only when the edit is right (§15).
+
+- **R-M4-2 (await yields Result):** per §8.2, `await t` with `t : Task<T, E>`
+  synthesizes `Result<T, E>` (not bare `T`). Async function bodies produce
+  `Result<T, E>` values while the declared return type is `Task<T, E>` (§8.1).
+
+- **R-M4-3 (call protocols / reorder):** resolved declared-function and shape
+  constructor calls record a `CallProtocol` (declaration-order labels) keyed by
+  call-span start. `normalize_call_arg_order` / `reorder_args_for_print` apply
+  R-M3-1 reordering; R-M3-2 `ProvenInert` warnings fire when reordering would
+  reverse non-inert arguments. Formatter CLI wiring of protocols may follow;
+  the reorder API is public for `fmt` consumers.
+
+- **R-M4-4 (stdlib signature table):** `src/check/stdlib.rs` owns Ono-side
+  signatures for `std/{bool,int,float,string,list,dict,set,option,result,task,
+  cell,decode,json,log}` plus a minimal `web/http` stub so the §17 fixture
+  typechecks. Runtime JS (M6) must not disagree with these signatures.
+
+## Type checking (M5)
+
+- **R-M5-1 (M5 diagnostic codes):** extensions of R-M4-1:
+  - `E0801` non-exhaustive match (§4.5) — message lists missing patterns
+  - `E0802` redundant match arm (prior unguarded arms already total)
+  - `E0810` incomparable type for `==`/`!=` (§10.1) — message names field path
+  - `E0811` illegal Dict/Set key type (§10.2)
+  - `E0820` template hole outside default display set (§2.3)
+  - `E0830` exported `main` wrong shape (§8.5)
+  - `E0840` `?` outside Result/Task-propagating context or wrong Err type
+  - `E0841` `return` type mismatch or `return` outside a function
+  Hints only when the suggested edit is right (§15).
+
+- **R-M5-2 (exhaustiveness scope):** unguarded arms only. Catch-alls are `_`
+  and bare bindings (`p as name` peels to `p`). Bool requires both literals;
+  Nil requires `Nil`; Int/String/Float need a catch-all; records are covered
+  by any record pattern; Option/Result/user ADTs require every constructor
+  (payload subpatterns must themselves exhaust); lists require `[]` (or rest
+  from 0) plus a rest arm with catch-all fixed elements (or a top-level
+  catch-all). Abstract types outside their home accept only catch-alls;
+  inside home the underlying type's patterns apply. Shape-ctor presence fully
+  covers that constructor (subset field match always succeeds).
+
+- **R-M5-3 (`?` is Result-only at the operand):** per §7.2, `expr?` requires
+  `expr : Result<T, E>` (not bare `Task` — await first, R-M4-2). Propagation
+  needs an enclosing function returning `Result<_, E>` or `Task<_, E>` so `E`
+  unifies. Lambdas clear `return`/`?`/`await` context (§4.6). Custom template
+  tags are declared functions with first param `List<String>` and a `holes:`
+  param `List<H>` (§2.3 desugar). Extern free type names remain opaque foreign
+  types (R-M4 surface; monomorphic members R-M2-49).
+
 ## Dependencies
 
 - **Zero external crates** for the compiler core; hand-rolled CLI arg
