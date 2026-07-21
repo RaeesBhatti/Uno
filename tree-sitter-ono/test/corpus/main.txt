@@ -1,0 +1,1026 @@
+==================
+comments
+==================
+
+// line comment
+/// doc comment
+let x = 1
+
+---
+
+(source_file
+  (line_comment)
+  (doc_comment)
+  (let_declaration
+    name: (identifier)
+    value: (integer)))
+
+==================
+imports
+==================
+
+import "std/list"
+import "std/option" as opt
+import { type Account, Circle, Rect } from "geo/shapes"
+
+---
+
+(source_file
+  (import
+    path: (string
+      (string_content)))
+  (import
+    path: (string
+      (string_content))
+    alias: (identifier))
+  (import
+    items: (import_items
+      (import_item
+        name: (type_identifier))
+      (import_item
+        name: (type_identifier))
+      (import_item
+        name: (type_identifier)))
+    path: (string
+      (string_content))))
+
+==================
+literals
+==================
+
+let answer = 42
+let big = 1_000_000
+let hex = 0xFF
+let pi = 3.14
+let sci = 6.02e23
+let yes = true
+let no = false
+let nothing = Nil
+let greeting = "hello\nworld"
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (integer))
+  (let_declaration
+    name: (identifier)
+    value: (integer))
+  (let_declaration
+    name: (identifier)
+    value: (integer))
+  (let_declaration
+    name: (identifier)
+    value: (float))
+  (let_declaration
+    name: (identifier)
+    value: (float))
+  (let_declaration
+    name: (identifier)
+    value: (boolean))
+  (let_declaration
+    name: (identifier)
+    value: (boolean))
+  (let_declaration
+    name: (identifier)
+    value: (nil))
+  (let_declaration
+    name: (identifier)
+    value: (string
+      (string_content)
+      (escape_sequence)
+      (string_content))))
+
+==================
+templates
+==================
+
+let plain = `no holes`
+let hello = `hello ${name}`
+let tagged = sql`select * from ${table}`
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (template
+      (template_chars)))
+  (let_declaration
+    name: (identifier)
+    value: (template
+      (template_chars)
+      (template_interpolation
+        expression: (identifier))))
+  (let_declaration
+    name: (identifier)
+    value: (tagged_template
+      tag: (identifier)
+      template: (template
+        (template_chars)
+        (template_interpolation
+          expression: (identifier))))))
+
+==================
+functions
+==================
+
+export async function main(): Task<Nil, String> {
+  Ok(Nil)
+}
+
+function add(x: Int, y: Int): Int {
+  x + y
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (type_constructor
+      name: (type_identifier)
+      arguments: (type_arguments
+        (nil)
+        (type_constructor
+          name: (type_identifier))))
+    body: (block
+      (call_expression
+        function: (type_identifier)
+        arguments: (arguments
+          value: (nil)))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier)))
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (binary_expression
+        left: (identifier)
+        right: (identifier)))))
+
+==================
+type abstract and adt
+==================
+
+type UserId = Int
+type Token = { hash: String, expires: Int }
+type Handler = (Request) => Task<Response, HttpError>
+
+type Plan =
+  | Free
+  | Pro(seats: Int)
+
+type Shape =
+  | Circle(radius: Float)
+  | Rect(w: Float, h: Float)
+
+type Opt =
+  | None
+  | Some(Int)
+
+---
+
+(source_file
+  (type_declaration
+    name: (type_identifier)
+    body: (type_constructor
+      name: (type_identifier)))
+  (type_declaration
+    name: (type_identifier)
+    body: (record_type
+      (record_type_field
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier)))
+      (record_type_field
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier)))))
+  (type_declaration
+    name: (type_identifier)
+    body: (function_type
+      (type_constructor
+        name: (type_identifier))
+      return: (type_constructor
+        name: (type_identifier)
+        arguments: (type_arguments
+          (type_constructor
+            name: (type_identifier))
+          (type_constructor
+            name: (type_identifier))))))
+  (type_declaration
+    name: (type_identifier)
+    body: (adt_body
+      (data_constructor
+        name: (type_identifier))
+      (data_constructor
+        (data_constructor_with_args
+          name: (type_identifier)
+          (constructor_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))))))
+  (type_declaration
+    name: (type_identifier)
+    body: (adt_body
+      (data_constructor
+        (data_constructor_with_args
+          name: (type_identifier)
+          (constructor_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))))
+      (data_constructor
+        (data_constructor_with_args
+          name: (type_identifier)
+          (constructor_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))
+          (constructor_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))))))
+  (type_declaration
+    name: (type_identifier)
+    body: (adt_body
+      (data_constructor
+        name: (type_identifier))
+      (data_constructor
+        (data_constructor_with_args
+          name: (type_identifier)
+          payload: (type_constructor
+            name: (type_identifier)))))))
+
+==================
+operators and pipes
+==================
+
+let a = 1 + 2 * 3
+let b = x == y && z != w
+let c = opt ?? fallback
+let names = users
+  |> list.filter(where: isActive)
+  |> list.map(transform: displayName)
+let t = pending |?> timer.cancel
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (binary_expression
+      left: (integer)
+      right: (binary_expression
+        left: (integer)
+        right: (integer))))
+  (let_declaration
+    name: (identifier)
+    value: (binary_expression
+      left: (binary_expression
+        left: (identifier)
+        right: (identifier))
+      right: (binary_expression
+        left: (identifier)
+        right: (identifier))))
+  (let_declaration
+    name: (identifier)
+    value: (binary_expression
+      left: (identifier)
+      right: (identifier)))
+  (let_declaration
+    name: (identifier)
+    value: (pipe_expression
+      left: (pipe_expression
+        left: (identifier)
+        right: (call_expression
+          function: (field_access
+            object: (identifier)
+            field: (identifier))
+          arguments: (arguments
+            (labeled_argument
+              label: (identifier)
+              value: (identifier)))))
+      right: (call_expression
+        function: (field_access
+          object: (identifier)
+          field: (identifier))
+        arguments: (arguments
+          (labeled_argument
+            label: (identifier)
+            value: (identifier))))))
+  (let_declaration
+    name: (identifier)
+    value: (pipe_expression
+      left: (identifier)
+      right: (field_access
+        object: (identifier)
+        field: (identifier)))))
+
+==================
+calls labels and fields
+==================
+
+let r = http.get(url: "/api")
+let s = user.name
+let o = user?.email
+let u = User(name: "ana", active: true)
+let v = User(..u, active: false)
+let p = result?
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (call_expression
+      function: (field_access
+        object: (identifier)
+        field: (identifier))
+      arguments: (arguments
+        (labeled_argument
+          label: (identifier)
+          value: (string
+            (string_content))))))
+  (let_declaration
+    name: (identifier)
+    value: (field_access
+      object: (identifier)
+      field: (identifier)))
+  (let_declaration
+    name: (identifier)
+    value: (optional_field_access
+      object: (identifier)
+      field: (identifier)))
+  (let_declaration
+    name: (identifier)
+    value: (call_expression
+      function: (type_identifier)
+      arguments: (arguments
+        (labeled_argument
+          label: (identifier)
+          value: (string
+            (string_content)))
+        (labeled_argument
+          label: (identifier)
+          value: (boolean)))))
+  (let_declaration
+    name: (identifier)
+    value: (call_expression
+      function: (type_identifier)
+      arguments: (arguments
+        spread: (identifier)
+        (labeled_argument
+          label: (identifier)
+          value: (boolean)))))
+  (let_declaration
+    name: (identifier)
+    value: (propagation_expression
+      argument: (identifier))))
+
+==================
+records lists blocks
+==================
+
+let point = { x: 1.0, y: 2.0 }
+let moved = { ...point, x: 3.0 }
+let empty = {}
+let xs = [1, 2, 3]
+let ys = [head, ...rest]
+function demo(): Int {
+  let a = 1
+  let b = 2
+  a + b
+}
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (record
+      (record_field
+        name: (identifier)
+        value: (float))
+      (record_field
+        name: (identifier)
+        value: (float))))
+  (let_declaration
+    name: (identifier)
+    value: (record
+      spread: (identifier)
+      (record_field
+        name: (identifier)
+        value: (float))))
+  (let_declaration
+    name: (identifier)
+    value: (record))
+  (let_declaration
+    name: (identifier)
+    value: (list
+      element: (integer)
+      element: (integer)
+      element: (integer)))
+  (let_declaration
+    name: (identifier)
+    value: (list
+      element: (identifier)
+      spread: (identifier)))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (let_statement
+        pattern: (binding_pattern
+          name: (identifier))
+        value: (integer))
+      (let_statement
+        pattern: (binding_pattern
+          name: (identifier))
+        value: (integer))
+      (binary_expression
+        left: (identifier)
+        right: (identifier)))))
+
+==================
+if else match
+==================
+
+function label(n: Int): String {
+  if (n > 0) {
+    "positive"
+  } else {
+    "non-positive"
+  }
+}
+
+function band(b: Band): String {
+  match b {
+    Refuted => "refuted",
+    High => "high",
+    _ => "other",
+  }
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (if_expression
+        condition: (binary_expression
+          left: (identifier)
+          right: (integer))
+        consequence: (block
+          (string
+            (string_content)))
+        alternative: (block
+          (string
+            (string_content))))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (match_expression
+        value: (identifier)
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier))
+          body: (string
+            (string_content)))
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier))
+          body: (string
+            (string_content)))
+        (match_arm
+          pattern: (wildcard_pattern
+            (discard))
+          body: (string
+            (string_content)))))))
+
+==================
+patterns
+==================
+
+function demo(x: Option<Int>, r: { a: Int }, xs: List<Int>): Int {
+  let { a } = r
+  match xs {
+    [head, ...rest] => head,
+    [] => 0,
+    many => many,
+  }
+  match x {
+    Some(v) if v > 0 => v,
+    Some(v) => 0 - v,
+    None => 0,
+    Point(x: px, y: py) => px + py,
+    many as m => m,
+    _ => 0,
+  }
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier)
+          arguments: (type_arguments
+            (type_constructor
+              name: (type_identifier)))))
+      (parameter
+        name: (identifier)
+        type: (record_type
+          (record_type_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))))
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier)
+          arguments: (type_arguments
+            (type_constructor
+              name: (type_identifier))))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (let_statement
+        pattern: (record_pattern
+          (record_pattern_field
+            name: (identifier)))
+        value: (identifier))
+      (match_expression
+        value: (identifier)
+        (match_arm
+          pattern: (list_pattern
+            (binding_pattern
+              name: (identifier))
+            rest: (identifier))
+          body: (identifier))
+        (match_arm
+          pattern: (list_pattern)
+          body: (integer))
+        (match_arm
+          pattern: (binding_pattern
+            name: (identifier))
+          body: (identifier)))
+      (match_expression
+        value: (identifier)
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier)
+            (constructor_pattern_field
+              name: (identifier)))
+          guard: (binary_expression
+            left: (identifier)
+            right: (integer))
+          body: (identifier))
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier)
+            (constructor_pattern_field
+              name: (identifier)))
+          body: (binary_expression
+            left: (integer)
+            right: (identifier)))
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier))
+          body: (integer))
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier)
+            (constructor_pattern_field
+              name: (identifier)
+              pattern: (binding_pattern
+                name: (identifier)))
+            (constructor_pattern_field
+              name: (identifier)
+              pattern: (binding_pattern
+                name: (identifier))))
+          body: (binary_expression
+            left: (identifier)
+            right: (identifier)))
+        (match_arm
+          pattern: (as_pattern
+            pattern: (binding_pattern
+              name: (identifier))
+            name: (identifier))
+          body: (identifier))
+        (match_arm
+          pattern: (wildcard_pattern
+            (discard))
+          body: (integer))))))
+
+==================
+lambdas
+==================
+
+let id = (x) => x
+let add = (x, y) => x + y
+let typed = (x: Int, y: String) => x
+let zero = () => 0
+let recordParen = (x) => ({ value: x })
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (lambda_expression
+      parameters: (lambda_parameters
+        (lambda_parameter
+          name: (identifier)))
+      body: (identifier)))
+  (let_declaration
+    name: (identifier)
+    value: (lambda_expression
+      parameters: (lambda_parameters
+        (lambda_parameter
+          name: (identifier))
+        (lambda_parameter
+          name: (identifier)))
+      body: (binary_expression
+        left: (identifier)
+        right: (identifier))))
+  (let_declaration
+    name: (identifier)
+    value: (lambda_expression
+      parameters: (lambda_parameters
+        (lambda_parameter
+          name: (identifier)
+          type: (type_constructor
+            name: (type_identifier)))
+        (lambda_parameter
+          name: (identifier)
+          type: (type_constructor
+            name: (type_identifier))))
+      body: (identifier)))
+  (let_declaration
+    name: (identifier)
+    value: (lambda_expression
+      parameters: (lambda_parameters)
+      body: (integer)))
+  (let_declaration
+    name: (identifier)
+    value: (lambda_expression
+      parameters: (lambda_parameters
+        (lambda_parameter
+          name: (identifier)))
+      body: (parenthesized_expression
+        expression: (record
+          (record_field
+            name: (identifier)
+            value: (identifier)))))))
+
+==================
+extern and test
+==================
+
+extern "./dom-shim.js" {
+  function querySelector(selector: String): Option<Element>
+  function setText as shimSetText(node: Element, text: String): Nil
+}
+
+test "inactive users are excluded" {
+  assert out == ["ana"]
+}
+
+---
+
+(source_file
+  (extern_declaration
+    path: (string
+      (string_content))
+    (extern_function
+      foreign_name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          name: (identifier)
+          type: (type_constructor
+            name: (type_identifier))))
+      return_type: (type_constructor
+        name: (type_identifier)
+        arguments: (type_arguments
+          (type_constructor
+            name: (type_identifier)))))
+    (extern_function
+      foreign_name: (identifier)
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          name: (identifier)
+          type: (type_constructor
+            name: (type_identifier)))
+        (parameter
+          name: (identifier)
+          type: (type_constructor
+            name: (type_identifier))))
+      return_type: (nil)))
+  (test_declaration
+    name: (string
+      (string_content))
+    body: (block
+      (assert_expression
+        argument: (binary_expression
+          left: (identifier)
+          right: (list
+            element: (string
+              (string_content))))))))
+
+==================
+unary await return
+==================
+
+async function fetchNames(): Task<List<String>, String> {
+  let resp = await http.get(url: "/api")?
+  if (!ready) {
+    return Err(msg)
+  }
+  Ok(resp)
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (type_constructor
+      name: (type_identifier)
+      arguments: (type_arguments
+        (type_constructor
+          name: (type_identifier)
+          arguments: (type_arguments
+            (type_constructor
+              name: (type_identifier))))
+        (type_constructor
+          name: (type_identifier))))
+    body: (block
+      (let_statement
+        pattern: (binding_pattern
+          name: (identifier))
+        value: (propagation_expression
+          argument: (unary_expression
+            argument: (call_expression
+              function: (field_access
+                object: (identifier)
+                field: (identifier))
+              arguments: (arguments
+                (labeled_argument
+                  label: (identifier)
+                  value: (string
+                    (string_content))))))))
+      (if_expression
+        condition: (unary_expression
+          argument: (identifier))
+        consequence: (block
+          (return_expression
+            argument: (call_expression
+              function: (type_identifier)
+              arguments: (arguments
+                value: (identifier))))))
+      (call_expression
+        function: (type_identifier)
+        arguments: (arguments
+          value: (identifier))))))
+
+==================
+export let and generics
+==================
+
+export type Confidence = Float
+export let decoder: Decoder<Confidence> =
+  decode.float |> decode.attempt(with: confidence)
+
+export function bandOf(c: Confidence): Band {
+  Certain
+}
+
+---
+
+(source_file
+  (type_declaration
+    name: (type_identifier)
+    body: (type_constructor
+      name: (type_identifier)))
+  (let_declaration
+    name: (identifier)
+    type: (type_constructor
+      name: (type_identifier)
+      arguments: (type_arguments
+        (type_constructor
+          name: (type_identifier))))
+    value: (pipe_expression
+      left: (field_access
+        object: (identifier)
+        field: (identifier))
+      right: (call_expression
+        function: (field_access
+          object: (identifier)
+          field: (identifier))
+        arguments: (arguments
+          (labeled_argument
+            label: (identifier)
+            value: (identifier))))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (type_identifier))))
+
+==================
+newline continuations pipeline
+==================
+
+// §2.4: leading |> / |?> on the next line continues the expression.
+let names = users
+  |> list.filter(where: isActive)
+  |> list.map(transform: displayName)
+
+let cancelled = pending
+  |?> timer.cancel
+
+---
+
+(source_file
+  (line_comment)
+  (let_declaration
+    name: (identifier)
+    value: (pipe_expression
+      left: (pipe_expression
+        left: (identifier)
+        right: (call_expression
+          function: (field_access
+            object: (identifier)
+            field: (identifier))
+          arguments: (arguments
+            (labeled_argument
+              label: (identifier)
+              value: (identifier)))))
+      right: (call_expression
+        function: (field_access
+          object: (identifier)
+          field: (identifier))
+        arguments: (arguments
+          (labeled_argument
+            label: (identifier)
+            value: (identifier))))))
+  (let_declaration
+    name: (identifier)
+    value: (pipe_expression
+      left: (identifier)
+      right: (field_access
+        object: (identifier)
+        field: (identifier)))))
+
+==================
+newline continuations adt leading pipe
+==================
+
+// §2.4: leading | continues a type declaration (ADT constructors).
+type Shape =
+  | Circle(radius: Float)
+  | Rect(w: Float, h: Float)
+
+type Plan =
+  | Free
+  | Pro(seats: Int)
+  | Enterprise
+
+---
+
+(source_file
+  (line_comment)
+  (type_declaration
+    name: (type_identifier)
+    body: (adt_body
+      (data_constructor
+        (data_constructor_with_args
+          name: (type_identifier)
+          (constructor_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))))
+      (data_constructor
+        (data_constructor_with_args
+          name: (type_identifier)
+          (constructor_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))
+          (constructor_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))))))
+  (type_declaration
+    name: (type_identifier)
+    body: (adt_body
+      (data_constructor
+        name: (type_identifier))
+      (data_constructor
+        (data_constructor_with_args
+          name: (type_identifier)
+          (constructor_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier)))))
+      (data_constructor
+        name: (type_identifier)))))
+
+==================
+newline continuations match arms
+==================
+
+// Match arms may span lines; commas between arms are optional in the grammar.
+function describe(x: Option<Int>): String {
+  match x {
+    Some(v) if v > 0 =>
+      "positive"
+    Some(v) =>
+      "non-positive"
+    None =>
+      "absent"
+  }
+}
+
+---
+
+(source_file
+  (line_comment)
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier)
+          arguments: (type_arguments
+            (type_constructor
+              name: (type_identifier))))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (match_expression
+        value: (identifier)
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier)
+            (constructor_pattern_field
+              name: (identifier)))
+          guard: (binary_expression
+            left: (identifier)
+            right: (integer))
+          body: (string
+            (string_content)))
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier)
+            (constructor_pattern_field
+              name: (identifier)))
+          body: (string
+            (string_content)))
+        (match_arm
+          pattern: (constructor_pattern
+            name: (type_identifier))
+          body: (string
+            (string_content)))))))

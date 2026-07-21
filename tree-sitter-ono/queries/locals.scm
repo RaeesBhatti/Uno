@@ -1,0 +1,18 @@
+; Locals (optional) — scopes and definitions for local highlighting
+
+(source_file) @local.scope
+(function_declaration) @local.scope
+(block) @local.scope
+(lambda_expression) @local.scope
+(match_arm) @local.scope
+
+(parameter name: (identifier) @local.definition)
+(lambda_parameter name: (identifier) @local.definition)
+(let_declaration name: (identifier) @local.definition)
+(let_statement pattern: (binding_pattern name: (identifier) @local.definition))
+(binding_pattern name: (identifier) @local.definition)
+(function_declaration name: (identifier) @local.definition.function)
+(type_declaration name: (type_identifier) @local.definition.type)
+(import alias: (identifier) @local.definition.import)
+
+(identifier) @local.reference

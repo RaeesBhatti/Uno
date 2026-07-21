@@ -1,0 +1,37 @@
+{
+  "name": "tree-sitter-ono",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for the Ono programming language",
+  "main": "bindings/node",
+  "types": "bindings/node",
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test",
+    "parse": "tree-sitter parse",
+    "build-wasm": "tree-sitter build --wasm"
+  },
+  "keywords": [
+    "ono",
+    "parser",
+    "lexer",
+    "tree-sitter"
+  ],
+  "author": "Ono contributors",
+  "license": "MIT",
+  "type": "commonjs",
+  "devDependencies": {
+    "tree-sitter-cli": "^0.25.10"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.ono",
+      "file-types": [
+        "ono"
+      ],
+      "injection-regex": "^ono$",
+      "highlights": [
+        "queries/highlights.scm"
+      ]
+    }
+  ]
+}

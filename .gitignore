@@ -1,1 +1,12 @@
 target/
+
+# Tree-sitter / Zed packaging
+tree-sitter-ono/node_modules/
+tree-sitter-ono/build/
+zed-extension/target/
+zed-extension/extension.wasm
+zed-extension/grammars/
+
+# Local junk
+libtest_vis.rlib
+output.json

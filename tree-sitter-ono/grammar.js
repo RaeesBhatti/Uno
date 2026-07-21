@@ -1,0 +1,702 @@
+/**
+ * @file Tree-sitter grammar for the Ono programming language.
+ * @author Ono contributors
+ * @license MIT
+ *
+ * Spec: ono-spec.md §2 lexical, §3 types, §4 expressions, §5 functions,
+ * §11 modules, §12.2 extern, §13.1 tests.
+ *
+ * Pure JS grammar — no external scanner.
+ *
+ * ── Newline / continuation contract (ono-spec.md §2.4, DECISIONS.md) ──
+ *
+ * Compiler behavior (normative):
+ *   - Newlines TERMINATE constructs (expressions and declarations).
+ *   - Exactly one continuation rule: a line whose first token is one of
+ *       |>  |?>  .  ?.  ??  |  +  -  *  /  %  ==  !=  <  <=  >  >=  &&  ||  =>
+ *     continues the previous construct. `|` continues only `type` ADTs;
+ *     the rest continue expressions. Nothing else continues.
+ *   - Lexer emits Newline tokens; one post-pass deletes whole runs of
+ *     Newlines before a continuation token (blank/comment lines do not
+ *     interrupt). Parser Keep/Skip modes enforce separators.
+ *
+ * Tree-sitter approximation (deliberate, not full parity):
+ *   - `extras` treats ALL whitespace (including newlines) and comments as
+ *     ignorable. That means continuation forms with leading `|>` / `|` /
+ *     operators on the next line parse cleanly (desired for highlighting),
+ *     but statement-adjacent forms the compiler rejects (e.g. two `let`s
+ *     on one line without a newline) may still be accepted here.
+ *   - Full §2.4 Keep-mode termination would need significant Newline tokens
+ *     and mode-aware rules — out of scope for editor structure parsing.
+ *   - Corpus cases under "newline continuations" pin the continuation
+ *     side: multi-line pipes, leading-`|` ADTs, and match arms across lines.
+ */
+
+/// <reference types="tree-sitter-cli/dsl" />
+// @ts-check
+
+const PREC = {
+  // Higher = tighter. Spec §4.3 inverted for tree-sitter.
+  lambda: 1, // =>
+  question: 2, // postfix ?
+  pipe: 3, // |> |?>
+  coalesce: 4, // ??  (right)
+  or: 5, // ||
+  and: 6, // &&
+  eq: 7, // == !=
+  rel: 8, // < <= > >=
+  add: 9, // + -
+  mul: 10, // * / %
+  unary: 11, // ! - await
+  call: 12, // f()  .  ?.
+};
+
+/**
+ * @param {RuleOrLiteral} rule
+ */
+function commaSep1(rule) {
+  return seq(rule, repeat(seq(",", rule)), optional(","));
+}
+
+/**
+ * @param {RuleOrLiteral} rule
+ */
+function commaSep(rule) {
+  return optional(commaSep1(rule));
+}
+
+module.exports = grammar({
+  name: "ono",
+
+  // Whitespace (incl. newlines) + comments are extras — see file header for
+  // the §2.4 tradeoff: continuation-friendly, not Keep-mode terminating.
+  extras: ($) => [/\s/, $.line_comment, $.doc_comment],
+
+  word: ($) => $.identifier,
+
+  // Documented GLR conflicts only. Do not add silent resolve-by-order
+  // conflicts; each entry is a real surface ambiguity from the spec.
+  conflicts: ($) => [
+    // `{` may open a block or a record until the first field is seen (§2.5).
+    [$.block, $.record],
+    // `{ x }` — block with identifier vs punned record field.
+    [$._primary, $.record_field],
+    // `Ctor(name)` — payload binding vs punned shape field.
+    [$.binding_pattern, $.constructor_pattern_field],
+    // `(x)` — parenthesized expression vs lambda parameter.
+    [$._primary, $.lambda_parameter],
+  ],
+
+  rules: {
+    // ── File ──────────────────────────────────────────────────────────
+    source_file: ($) => repeat(choice($.import, $._declaration)),
+
+    // ── Comments (§2.1) ────────────────────────────────────────────────
+    doc_comment: (_) => token(seq("///", /[^\n]*/)),
+    line_comment: (_) => token(seq("//", /[^\n]*/)),
+
+    // ── Identifiers (§2.2) ─────────────────────────────────────────────
+    identifier: (_) => /[a-z_][a-zA-Z0-9_]*/,
+    type_identifier: (_) => /[A-Z][a-zA-Z0-9_]*/,
+    discard: (_) => "_",
+
+    // ── Literals (§2.3) ────────────────────────────────────────────────
+    integer: (_) =>
+      token(choice(/0x[0-9a-fA-F][0-9a-fA-F_]*/, /[0-9][0-9_]*/)),
+
+    float: (_) =>
+      token(
+        choice(
+          /[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?/,
+          /[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/
+        )
+      ),
+
+    string: ($) =>
+      seq('"', repeat(choice($.string_content, $.escape_sequence)), '"'),
+
+    string_content: (_) => token.immediate(prec(1, /[^"\\\n]+/)),
+
+    escape_sequence: (_) =>
+      token.immediate(choice(/\\[ntr\\"\\]/, /\\u\{[0-9a-fA-F]+\}/)),
+
+    boolean: (_) => choice("true", "false"),
+
+    nil: (_) => "Nil",
+
+    // Templates (§2.3). The literal always starts with a backtick so it never
+    // conflicts with field access. Tagged forms are `expr` + template, like JS.
+    template: ($) =>
+      seq(
+        "`",
+        repeat(choice($.template_chars, $.template_interpolation)),
+        "`"
+      ),
+
+    // sql`…`  /  db.query`…`  — tag is any primary/call/field chain
+    tagged_template: ($) =>
+      prec(
+        PREC.call,
+        seq(
+          field("tag", $._expression),
+          field("template", $.template)
+        )
+      ),
+
+    template_chars: (_) =>
+      token.immediate(
+        prec(1, /([^`$\\]+|\\[`$\\ntr]|\\u\{[0-9a-fA-F]+\}|\$[^{])+/)
+      ),
+
+    template_interpolation: ($) =>
+      seq(
+        token.immediate("${"),
+        field("expression", $._expression),
+        "}"
+      ),
+
+    // ── Imports (§11.1) ────────────────────────────────────────────────
+    import: ($) =>
+      choice(
+        seq(
+          "import",
+          field("path", $.string),
+          optional(seq("as", field("alias", $.identifier)))
+        ),
+        seq(
+          "import",
+          field("items", $.import_items),
+          "from",
+          field("path", $.string)
+        )
+      ),
+
+    import_items: ($) => seq("{", commaSep($.import_item), "}"),
+
+    import_item: ($) =>
+      choice(
+        seq("type", field("name", $.type_identifier)),
+        field("name", $.type_identifier)
+      ),
+
+    // ── Declarations ───────────────────────────────────────────────────
+    _declaration: ($) =>
+      choice(
+        $.function_declaration,
+        $.type_declaration,
+        $.let_declaration,
+        $.extern_declaration,
+        $.test_declaration
+      ),
+
+    function_declaration: ($) =>
+      seq(
+        optional("export"),
+        optional("async"),
+        "function",
+        field("name", $.identifier),
+        optional(field("type_parameters", $.type_parameters)),
+        field("parameters", $.parameter_list),
+        optional(seq(":", field("return_type", $._type))),
+        field("body", $.block)
+      ),
+
+    parameter_list: ($) => seq("(", commaSep($.parameter), ")"),
+
+    parameter: ($) =>
+      seq(
+        field("name", $.identifier),
+        optional(seq(":", field("type", $._type)))
+      ),
+
+    type_parameters: ($) =>
+      seq("<", commaSep1(field("name", $.type_identifier)), ">"),
+
+    type_declaration: ($) =>
+      seq(
+        optional("export"),
+        "type",
+        field("name", $.type_identifier),
+        optional(field("type_parameters", $.type_parameters)),
+        "=",
+        field("body", $._type_declaration_body)
+      ),
+
+    // ADT forms first (more specific), then abstract / record / function types.
+    _type_declaration_body: ($) => choice($.adt_body, $._type),
+
+    adt_body: ($) =>
+      choice(
+        // Leading-pipe form: | Ctor | Ctor
+        seq("|", $.data_constructor, repeat(seq("|", $.data_constructor))),
+        // First constructor (nullary or with args), then at least one more via |
+        seq(
+          $.data_constructor,
+          "|",
+          $.data_constructor,
+          repeat(seq("|", $.data_constructor))
+        ),
+        // Single constructor with payload/shape args: User(name: String)
+        $.data_constructor_with_args
+      ),
+
+    data_constructor: ($) =>
+      choice($.data_constructor_with_args, field("name", $.type_identifier)),
+
+    data_constructor_with_args: ($) =>
+      seq(
+        field("name", $.type_identifier),
+        "(",
+        optional(
+          choice(
+            // Shape: name: Type, …
+            commaSep1($.constructor_field),
+            // Payload: single unnamed type Some(T)
+            field("payload", $._type)
+          )
+        ),
+        ")"
+      ),
+
+    constructor_field: ($) =>
+      seq(field("name", $.identifier), ":", field("type", $._type)),
+
+    let_declaration: ($) =>
+      seq(
+        optional("export"),
+        "let",
+        field("name", $.identifier),
+        optional(seq(":", field("type", $._type))),
+        "=",
+        field("value", $._expression)
+      ),
+
+    extern_declaration: ($) =>
+      seq(
+        "extern",
+        field("path", $.string),
+        "{",
+        repeat($.extern_function),
+        "}"
+      ),
+
+    extern_function: ($) =>
+      seq(
+        "function",
+        field("foreign_name", $.identifier),
+        optional(seq("as", field("name", $.identifier))),
+        optional(field("type_parameters", $.type_parameters)),
+        field("parameters", $.parameter_list),
+        optional(seq(":", field("return_type", $._type)))
+      ),
+
+    test_declaration: ($) =>
+      seq(
+        optional("async"),
+        "test",
+        field("name", $.string),
+        field("body", $.block)
+      ),
+
+    // ── Types ──────────────────────────────────────────────────────────
+    _type: ($) =>
+      choice($.nil, $.type_constructor, $.record_type, $.function_type),
+
+    type_constructor: ($) =>
+      prec.right(
+        seq(
+          field("name", $.type_identifier),
+          optional(field("arguments", $.type_arguments))
+        )
+      ),
+
+    type_arguments: ($) => seq("<", commaSep1($._type), ">"),
+
+    record_type: ($) => seq("{", commaSep($.record_type_field), "}"),
+
+    record_type_field: ($) =>
+      seq(field("name", $.identifier), ":", field("type", $._type)),
+
+    function_type: ($) =>
+      prec.right(
+        seq("(", commaSep($._type), ")", "=>", field("return", $._type))
+      ),
+
+    // ── Expressions ────────────────────────────────────────────────────
+    // Layered so unary/binary/call conflicts resolve by precedence.
+    // Spec §4.3 tightest→loosest inverted for tree-sitter (higher = tighter).
+    _expression: ($) => choice($.lambda_expression, $._expression_question),
+
+    // Postfix ? (loosest postfix — below pipes)
+    _expression_question: ($) =>
+      choice(
+        $.propagation_expression,
+        $._expression_pipe
+      ),
+
+    propagation_expression: ($) =>
+      prec.left(
+        PREC.question,
+        seq(field("argument", $._expression_pipe), "?")
+      ),
+
+    // Pipes |> |?>
+    _expression_pipe: ($) => choice($.pipe_expression, $._expression_coalesce),
+
+    pipe_expression: ($) =>
+      prec.left(
+        PREC.pipe,
+        seq(
+          field("left", $._expression_pipe),
+          field("operator", choice("|>", "|?>")),
+          field("right", $._expression_coalesce)
+        )
+      ),
+
+    // ?? right-assoc
+    _expression_coalesce: ($) =>
+      choice($.binary_expression, $._expression_or),
+
+    // Binary operators via one rule with prec levels
+    binary_expression: ($) => {
+      /** @type {[string, number, "left"|"right"][]} */
+      const table = [
+        ["??", PREC.coalesce, "right"],
+        ["||", PREC.or, "left"],
+        ["&&", PREC.and, "left"],
+        ["==", PREC.eq, "left"],
+        ["!=", PREC.eq, "left"],
+        ["<", PREC.rel, "left"],
+        ["<=", PREC.rel, "left"],
+        [">", PREC.rel, "left"],
+        [">=", PREC.rel, "left"],
+        ["+", PREC.add, "left"],
+        ["-", PREC.add, "left"],
+        ["*", PREC.mul, "left"],
+        ["/", PREC.mul, "left"],
+        ["%", PREC.mul, "left"],
+      ];
+      return choice(
+        ...table.map(([op, precedence, assoc]) => {
+          const builder = assoc === "right" ? prec.right : prec.left;
+          return builder(
+            precedence,
+            seq(
+              field("left", $._expression_coalesce),
+              field("operator", op),
+              field("right", $._expression_coalesce)
+            )
+          );
+        })
+      );
+    },
+
+    // Intermediate aliases used only so binary can sit above unary
+    _expression_or: ($) => $._expression_unary,
+
+    _expression_unary: ($) => choice($.unary_expression, $._expression_call),
+
+    unary_expression: ($) =>
+      prec.right(
+        PREC.unary,
+        seq(
+          field("operator", choice("!", "-", "await")),
+          field("argument", $._expression_unary)
+        )
+      ),
+
+    // Calls, field access, tagged templates (tightest)
+    _expression_call: ($) =>
+      choice(
+        $.call_expression,
+        $.tagged_template,
+        $.field_access,
+        $.optional_field_access,
+        $._primary
+      ),
+
+    // No turbofish / call-site type args — keeps `<` free for comparisons.
+    // Type applications only appear in type position (`type_constructor`).
+    call_expression: ($) =>
+      prec(
+        PREC.call,
+        seq(
+          field("function", $._expression_call),
+          field("arguments", $.arguments)
+        )
+      ),
+
+    arguments: ($) => seq("(", commaSep($._argument), ")"),
+
+    _argument: ($) =>
+      choice(
+        $.labeled_argument,
+        field("value", $._expression),
+        seq("..", field("spread", $._expression))
+      ),
+
+    labeled_argument: ($) =>
+      seq(field("label", $.identifier), ":", field("value", $._expression)),
+
+    field_access: ($) =>
+      prec(
+        PREC.call,
+        seq(
+          field("object", $._expression_call),
+          ".",
+          field("field", $.identifier)
+        )
+      ),
+
+    optional_field_access: ($) =>
+      prec(
+        PREC.call,
+        seq(
+          field("object", $._expression_call),
+          "?.",
+          field("field", $.identifier)
+        )
+      ),
+
+    tagged_template: ($) =>
+      prec(
+        PREC.call,
+        seq(field("tag", $._expression_call), field("template", $.template))
+      ),
+
+    lambda_expression: ($) =>
+      prec.right(
+        PREC.lambda,
+        seq(
+          field("parameters", $.lambda_parameters),
+          "=>",
+          field("body", $._expression)
+        )
+      ),
+
+    lambda_parameters: ($) => seq("(", commaSep($.lambda_parameter), ")"),
+
+    lambda_parameter: ($) =>
+      seq(
+        field("name", choice($.identifier, $.discard)),
+        optional(seq(":", field("type", $._type)))
+      ),
+
+    if_expression: ($) =>
+      prec.right(
+        seq(
+          "if",
+          "(",
+          field("condition", $._expression),
+          ")",
+          field("consequence", $.block),
+          optional(
+            seq(
+              "else",
+              field("alternative", choice($.block, $.if_expression))
+            )
+          )
+        )
+      ),
+
+    match_expression: ($) =>
+      seq(
+        "match",
+        field("value", $._expression),
+        "{",
+        optional(
+          seq(
+            $.match_arm,
+            repeat(seq(optional(","), $.match_arm)),
+            optional(",")
+          )
+        ),
+        "}"
+      ),
+
+    match_arm: ($) =>
+      seq(
+        field("pattern", $._pattern),
+        optional(seq("if", field("guard", $._expression))),
+        "=>",
+        field("body", $._expression)
+      ),
+
+    return_expression: ($) =>
+      prec.right(seq("return", field("argument", $._expression))),
+
+    assert_expression: ($) =>
+      prec.right(seq("assert", field("argument", $._expression))),
+
+    panic_expression: ($) =>
+      seq("panic", "(", field("argument", $._expression), ")"),
+
+    inspect_expression: ($) =>
+      seq("inspect", "(", field("argument", $._expression), ")"),
+
+    _primary: ($) =>
+      choice(
+        $.parenthesized_expression,
+        $.block,
+        $.record,
+        $.list,
+        $.template,
+        $.if_expression,
+        $.match_expression,
+        $.return_expression,
+        $.assert_expression,
+        $.panic_expression,
+        $.inspect_expression,
+        $.integer,
+        $.float,
+        $.string,
+        $.boolean,
+        $.nil,
+        $.identifier,
+        $.type_identifier
+      ),
+
+    parenthesized_expression: ($) =>
+      seq("(", field("expression", $._expression), ")"),
+
+    // Blocks (§2.5, §4.2): newline-separated lets / expressions.
+    // Every item is a statement; the last expression is the block value.
+    block: ($) => seq("{", repeat($._block_item), "}"),
+
+    _block_item: ($) => choice($.let_statement, $._expression),
+
+    let_statement: ($) =>
+      seq(
+        "let",
+        field("pattern", $._pattern),
+        optional(seq(":", field("type", $._type))),
+        "=",
+        field("value", $._expression)
+      ),
+
+    // Records: { x: 1, ...rest } / {} / punned { x }
+    // Prefer record when first interior looks like a field (dynamic prec).
+    record: ($) =>
+      prec.dynamic(
+        1,
+        seq(
+          "{",
+          optional(
+            seq(
+              $._record_item,
+              repeat(seq(",", $._record_item)),
+              optional(",")
+            )
+          ),
+          "}"
+        )
+      ),
+
+    _record_item: ($) =>
+      choice($.record_field, seq("...", field("spread", $._expression))),
+
+    record_field: ($) =>
+      seq(
+        field("name", $.identifier),
+        optional(seq(":", field("value", $._expression)))
+      ),
+
+    list: ($) =>
+      seq(
+        "[",
+        optional(
+          seq(
+            $._list_item,
+            repeat(seq(",", $._list_item)),
+            optional(",")
+          )
+        ),
+        "]"
+      ),
+
+    _list_item: ($) =>
+      choice(
+        field("element", $._expression),
+        seq("...", field("spread", $._expression))
+      ),
+
+    // ── Patterns (§4.5) ────────────────────────────────────────────────
+    _pattern: ($) =>
+      choice(
+        $.as_pattern,
+        $.wildcard_pattern,
+        $.binding_pattern,
+        $.literal_pattern,
+        $.constructor_pattern,
+        $.record_pattern,
+        $.list_pattern
+      ),
+
+    wildcard_pattern: ($) => $.discard,
+
+    binding_pattern: ($) => field("name", $.identifier),
+
+    literal_pattern: ($) => choice($.integer, $.string, $.boolean, $.nil),
+
+    constructor_pattern: ($) =>
+      prec.right(
+        seq(
+          field("name", $.type_identifier),
+          optional(
+            seq(
+              "(",
+              optional(
+                choice(
+                  commaSep1($.constructor_pattern_field),
+                  field("payload", $._pattern)
+                )
+              ),
+              ")"
+            )
+          )
+        )
+      ),
+
+    constructor_pattern_field: ($) =>
+      choice(
+        // Punned shape field, or bare binding mistaken for field — both lower.
+        // With colon: w: width
+        seq(field("name", $.identifier), ":", field("pattern", $._pattern)),
+        // Punned: radius
+        field("name", $.identifier)
+      ),
+
+    record_pattern: ($) => seq("{", commaSep($.record_pattern_field), "}"),
+
+    record_pattern_field: ($) =>
+      choice(
+        seq(field("name", $.identifier), ":", field("pattern", $._pattern)),
+        field("name", $.identifier)
+      ),
+
+    list_pattern: ($) =>
+      seq(
+        "[",
+        optional(
+          seq(
+            $._list_pattern_item,
+            repeat(seq(",", $._list_pattern_item)),
+            optional(",")
+          )
+        ),
+        "]"
+      ),
+
+    _list_pattern_item: ($) =>
+      choice(
+        $._pattern,
+        seq("...", field("rest", choice($.identifier, $.discard)))
+      ),
+
+    as_pattern: ($) =>
+      prec.right(
+        1,
+        seq(field("pattern", $._pattern), "as", field("name", $.identifier))
+      ),
+  },
+});
