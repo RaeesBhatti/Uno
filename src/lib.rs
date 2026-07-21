@@ -18,6 +18,7 @@ pub mod cli;
 pub mod diag;
 pub mod fmt;
 pub mod lexer;
+pub mod lsp;
 pub(crate) mod operator;
 pub mod parser;
 pub mod token;

@@ -1,10 +1,12 @@
-//! The `ono` CLI: `check` | `fmt` | `build`.
+//! The `ono` CLI: `check` | `fmt` | `build` | `lsp`.
 //!
 //! Exit-code contract (PLAN.md, M1/M3): 0 = the command actually did its job;
 //! 1 = diagnostics / needs-formatting; 2 = usage / IO / refusal. With multiple
 //! files, ALL files are processed and the exit code is the maximum severity.
 //! `build` does not pretend (CLAUDE.md law 4): until M6 it says so on stderr
 //! and exits 2 — exit 0 with no output would be a fake success.
+//! `lsp` speaks Language Server Protocol 3.17 over stdio until the client
+//! sends `exit` (or stdin closes).
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -13,10 +15,12 @@ use std::path::{Path, PathBuf};
 use crate::diag::{FileId, SourceFile, SourceFileInput};
 use crate::fmt::{self, FormatWarningKind};
 use crate::lexer;
+use crate::lsp;
 use crate::parser;
 
-const USAGE: &str = "usage: ono <check|fmt|build> <file.ono>...";
+const USAGE: &str = "usage: ono <check|fmt|build|lsp> ...\n  check|fmt <file.ono>...\n  lsp";
 const FMT_USAGE: &str = "usage: ono fmt [--check] <file.ono>...";
+const LSP_USAGE: &str = "usage: ono lsp";
 
 // Test-only hooks for R-M3-12 race / same-inode drift intervals.
 #[cfg(test)]
@@ -243,6 +247,7 @@ fn dispatch(
             let _ = writeln!(stderr, "error: `ono build` is not implemented until M6");
             2
         }
+        Some(cmd) if cmd == "lsp" => lsp_cmd(&args[1..], stdout, stderr),
         Some(other) => {
             let _ = writeln!(
                 stderr,
@@ -254,6 +259,36 @@ fn dispatch(
     }
 }
 
+
+/// `ono lsp` — Language Server Protocol over stdio.
+///
+/// Takes no file arguments. Extra args are a usage error (exit 2). The server
+/// owns process stdin/stdout for JSON-RPC; CLI stdout/stderr channels are only
+/// used for usage/error lines before the server starts.
+fn lsp_cmd(
+    args: &[OsString],
+    _stdout: &mut CheckedWriter<'_>,
+    stderr: &mut CheckedWriter<'_>,
+) -> i32 {
+    if !args.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "error: `ono lsp` takes no arguments\n{LSP_USAGE}"
+        );
+        return 2;
+    }
+    // Drop the CheckedWriter lock on stdout/stderr before the server claims
+    // real process stdio. CheckedWriter only wraps the caller's writers; for
+    // main those are the process streams, so we must not hold them.
+    match lsp::run_stdio() {
+        Ok(()) => 0,
+        Err(e) => {
+            // Best-effort: server may have already written to stdout.
+            let _ = writeln!(stderr, "error: lsp server failed: {e}");
+            2
+        }
+    }
+}
 
 fn check(
     files: &[OsString],

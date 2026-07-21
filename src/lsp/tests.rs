@@ -1,0 +1,603 @@
+//! In-process LSP handshake and feature tests (no real stdio process).
+
+use std::io::Cursor;
+
+use serde_json::{json, Value};
+
+use super::protocol::{read_message, write_message, Position};
+use super::server;
+
+fn encode(msg: &Value) -> Vec<u8> {
+    let body = serde_json::to_vec(msg).unwrap();
+    let mut buf = Vec::new();
+    write_message(&mut buf, &body).unwrap();
+    buf
+}
+
+fn run_session(input_msgs: &[Value]) -> Vec<Value> {
+    let mut input = Vec::new();
+    for m in input_msgs {
+        input.extend(encode(m));
+    }
+    let mut reader = Cursor::new(input);
+    let mut writer = Vec::new();
+    server::run(&mut reader, &mut writer).unwrap();
+    decode_all(&writer)
+}
+
+fn decode_all(bytes: &[u8]) -> Vec<Value> {
+    let mut cursor = Cursor::new(bytes.to_vec());
+    let mut out = Vec::new();
+    while let Some(body) = read_message(&mut cursor).unwrap() {
+        out.push(serde_json::from_slice(&body).unwrap());
+    }
+    out
+}
+
+#[test]
+fn initialize_handshake_and_shutdown() {
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "processId": null,
+                "rootUri": null,
+                "capabilities": {},
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "shutdown",
+            "params": null
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "exit"
+        }),
+    ]);
+    assert!(msgs.len() >= 2, "{msgs:?}");
+    let init = &msgs[0];
+    assert_eq!(init["id"], 1);
+    assert_eq!(
+        init["result"]["capabilities"]["positionEncoding"],
+        "utf-16"
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["textDocumentSync"]["change"],
+        1
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "ono-lsp");
+    let shutdown = msgs.iter().find(|m| m["id"] == 2).unwrap();
+    assert_eq!(shutdown["result"], Value::Null);
+}
+
+#[test]
+fn request_before_initialize_is_error() {
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": "file:///x.ono" },
+                "position": { "line": 0, "character": 0 }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["error"]["code"], -32002);
+}
+
+#[test]
+fn did_open_publishes_diagnostics() {
+    let src = "let x = ;\n";
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///tmp/bad.ono",
+                    "languageId": "ono",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "shutdown",
+            "params": null
+        }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let diags = msgs
+        .iter()
+        .find(|m| m["method"] == "textDocument/publishDiagnostics")
+        .expect("expected publishDiagnostics");
+    let list = diags["params"]["diagnostics"].as_array().unwrap();
+    assert!(!list.is_empty(), "{diags}");
+    assert_eq!(diags["params"]["uri"], "file:///tmp/bad.ono");
+    assert!(
+        list.iter().any(|d| d["source"] == "ono"),
+        "{list:?}"
+    );
+}
+
+#[test]
+fn formatting_returns_text_edit() {
+    let src = "let x=1\n";
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///tmp/fmt.ono",
+                    "languageId": "ono",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/formatting",
+            "params": {
+                "textDocument": { "uri": "file:///tmp/fmt.ono" },
+                "options": { "tabSize": 2, "insertSpaces": true }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "shutdown",
+            "params": null
+        }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let fmt = msgs.iter().find(|m| m["id"] == 3).unwrap();
+    let edits = fmt["result"].as_array().unwrap();
+    assert_eq!(edits.len(), 1, "{fmt}");
+    assert_eq!(edits[0]["newText"], "let x = 1\n");
+}
+
+#[test]
+fn hover_and_definition_and_symbols() {
+    let src = "function add(a: Int, b: Int): Int {\n  a + b\n}\nlet total = add(a: 1, b: 2)\n";
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///tmp/hov.ono",
+                    "languageId": "ono",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        }),
+        // Hover on `add` in the call (line 3).
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": "file:///tmp/hov.ono" },
+                "position": { "line": 3, "character": 13 }
+            }
+        }),
+        // Definition of `add` in the call.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": "file:///tmp/hov.ono" },
+                "position": { "line": 3, "character": 13 }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "textDocument/documentSymbol",
+            "params": {
+                "textDocument": { "uri": "file:///tmp/hov.ono" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": "file:///tmp/hov.ono" },
+                "position": { "line": 1, "character": 2 }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "shutdown",
+            "params": null
+        }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+
+    let hov = msgs.iter().find(|m| m["id"] == 10).unwrap();
+    let hover_text = hov["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(
+        hover_text.contains("function add") || hover_text.contains("add"),
+        "{hov}"
+    );
+
+    let def = msgs.iter().find(|m| m["id"] == 11).unwrap();
+    assert_eq!(def["result"]["uri"], "file:///tmp/hov.ono");
+    assert_eq!(def["result"]["range"]["start"]["line"], 0);
+
+    let syms = msgs.iter().find(|m| m["id"] == 12).unwrap();
+    let arr = syms["result"].as_array().unwrap();
+    let names: Vec<&str> = arr.iter().filter_map(|s| s["name"].as_str()).collect();
+    assert!(names.contains(&"add"), "{names:?}");
+    assert!(names.contains(&"total"), "{names:?}");
+
+    let comp = msgs.iter().find(|m| m["id"] == 13).unwrap();
+    let labels: Vec<&str> = comp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"function"), "{labels:?}");
+    assert!(labels.contains(&"add"), "{labels:?}");
+    assert!(labels.contains(&"a") || labels.contains(&"b"), "{labels:?}");
+}
+
+#[test]
+fn analysis_path_from_uri() {
+    assert_eq!(
+        super::analysis::path_from_uri("file:///Users/x/a.ono"),
+        "/Users/x/a.ono"
+    );
+    assert_eq!(
+        super::analysis::path_from_uri("file:///tmp/has%20space.ono"),
+        "/tmp/has space.ono"
+    );
+}
+
+#[test]
+fn position_round_trip_ascii() {
+    use super::protocol::{byte_to_position, position_to_byte};
+    let text = "let x = 1\nlet y = 2\n";
+    for (byte, line, ch) in [(0u32, 0u32, 0u32), (4, 0, 4), (10, 1, 0), (14, 1, 4)] {
+        let pos = byte_to_position(text, byte);
+        assert_eq!(
+            pos,
+            Position {
+                line,
+                character: ch
+            }
+        );
+        assert_eq!(position_to_byte(text, pos), Some(byte));
+    }
+}
+
+fn handshake() -> [Value; 2] {
+    [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    ]
+}
+
+fn shutdown_exit() -> [Value; 2] {
+    [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "shutdown",
+            "params": null
+        }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]
+}
+
+#[test]
+fn multi_file_import_diagnostics_across_open_buffers() {
+    // Two open buffers: lib exports `answer`, main imports and uses it.
+    // Without multi-file analysis, main would report module-not-found (E0502).
+    let dir = std::env::temp_dir().join(format!("ono_lsp_mf_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let lib_path = dir.join("lib.ono");
+    let main_path = dir.join("main.ono");
+    let lib_uri = format!("file://{}", lib_path.display());
+    let main_uri = format!("file://{}", main_path.display());
+    let lib_src = "export function answer(): Int {\n  42\n}\n";
+    let main_src = "import \"./lib\" as lib\nlet x = lib.answer()\n";
+    // Paths need to exist so module-key canonicalize aligns with import resolution.
+    std::fs::write(&lib_path, lib_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let mut msgs: Vec<Value> = handshake().to_vec();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": lib_uri,
+                "languageId": "ono",
+                "version": 1,
+                "text": lib_src
+            }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "ono",
+                "version": 1,
+                "text": main_src
+            }
+        }
+    }));
+    msgs.extend(shutdown_exit());
+
+    let out = run_session(&msgs);
+    let diags: Vec<&Value> = out
+        .iter()
+        .filter(|m| m["method"] == "textDocument/publishDiagnostics")
+        .collect();
+    assert!(
+        diags.len() >= 2,
+        "expected diagnostics for both open docs, got {diags:?}"
+    );
+    // After both opens, the latest publish for main must not report E0502 module-not-found.
+    let main_diag = diags
+        .iter()
+        .rev()
+        .find(|m| m["params"]["uri"] == main_uri)
+        .expect("main diagnostics");
+    let list = main_diag["params"]["diagnostics"].as_array().unwrap();
+    let codes: Vec<&str> = list
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(
+        !codes.iter().any(|c| *c == "E0502"),
+        "multi-file open buffers should resolve import; got codes {codes:?} full={main_diag}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn references_finds_def_and_use() {
+    let src = "function add(a: Int, b: Int): Int {\n  a + b\n}\nlet total = add(a: 1, b: 2)\n";
+    let mut msgs: Vec<Value> = handshake().to_vec();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///tmp/refs.ono",
+                "languageId": "ono",
+                "version": 1,
+                "text": src
+            }
+        }
+    }));
+    // Cursor on `add` in the call (line 3).
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "textDocument/references",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/refs.ono" },
+            "position": { "line": 3, "character": 13 },
+            "context": { "includeDeclaration": true }
+        }
+    }));
+    msgs.extend(shutdown_exit());
+
+    let out = run_session(&msgs);
+    let resp = out.iter().find(|m| m["id"] == 20).unwrap();
+    let locs = resp["result"].as_array().expect("references result array");
+    assert!(
+        locs.len() >= 2,
+        "expected def + use, got {locs:?}"
+    );
+    assert!(
+        locs.iter().any(|l| l["range"]["start"]["line"] == 0),
+        "expected declaration on line 0: {locs:?}"
+    );
+    assert!(
+        locs.iter().any(|l| l["range"]["start"]["line"] == 3),
+        "expected use on line 3: {locs:?}"
+    );
+}
+
+#[test]
+fn rename_rewrites_references() {
+    let src = "function add(a: Int, b: Int): Int {\n  a + b\n}\nlet total = add(a: 1, b: 2)\n";
+    let mut msgs: Vec<Value> = handshake().to_vec();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///tmp/ren.ono",
+                "languageId": "ono",
+                "version": 1,
+                "text": src
+            }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "textDocument/rename",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/ren.ono" },
+            "position": { "line": 3, "character": 13 },
+            "newName": "sum"
+        }
+    }));
+    msgs.extend(shutdown_exit());
+
+    let out = run_session(&msgs);
+    let resp = out.iter().find(|m| m["id"] == 21).unwrap();
+    let edits = resp["result"]["changes"]["file:///tmp/ren.ono"]
+        .as_array()
+        .expect("workspace edit changes");
+    assert!(edits.len() >= 2, "expected ≥2 rename edits, got {edits:?}");
+    assert!(
+        edits.iter().all(|e| e["newText"] == "sum"),
+        "{edits:?}"
+    );
+}
+
+#[test]
+fn semantic_tokens_legend_and_full_non_empty() {
+    let src = "function add(a: Int, b: Int): Int {\n  a + b\n}\n// trailing\n";
+    let mut msgs: Vec<Value> = handshake().to_vec();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///tmp/sem.ono",
+                "languageId": "ono",
+                "version": 1,
+                "text": src
+            }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "textDocument/semanticTokens/full",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/sem.ono" }
+        }
+    }));
+    msgs.extend(shutdown_exit());
+
+    let out = run_session(&msgs);
+    let init = out.iter().find(|m| m["id"] == 1).unwrap();
+    let legend = &init["result"]["capabilities"]["semanticTokensProvider"]["legend"];
+    let types = legend["tokenTypes"].as_array().unwrap();
+    assert!(types.iter().any(|t| t == "function"), "{legend}");
+    assert!(types.iter().any(|t| t == "keyword"), "{legend}");
+    assert!(types.iter().any(|t| t == "comment"), "{legend}");
+    assert_eq!(
+        init["result"]["capabilities"]["semanticTokensProvider"]["full"],
+        true
+    );
+
+    let resp = out.iter().find(|m| m["id"] == 22).unwrap();
+    let data = resp["result"]["data"].as_array().unwrap();
+    assert!(
+        !data.is_empty() && data.len() % 5 == 0,
+        "expected non-empty relative token stream (5-tuples), got {data:?}"
+    );
+}
+
+#[test]
+fn code_action_does_not_crash() {
+    let src = "let x = 1\n";
+    let mut msgs: Vec<Value> = handshake().to_vec();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///tmp/ca.ono",
+                "languageId": "ono",
+                "version": 1,
+                "text": src
+            }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 23,
+        "method": "textDocument/codeAction",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/ca.ono" },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 9 }
+            },
+            "context": { "diagnostics": [] }
+        }
+    }));
+    msgs.extend(shutdown_exit());
+
+    let out = run_session(&msgs);
+    let resp = out.iter().find(|m| m["id"] == 23).unwrap();
+    assert!(resp.get("error").is_none(), "{resp}");
+    assert!(
+        resp["result"].is_array(),
+        "codeAction must return an array (possibly empty): {resp}"
+    );
+}
+
+#[test]
+fn initialize_advertises_new_providers() {
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let caps = &msgs[0]["result"]["capabilities"];
+    assert_eq!(caps["referencesProvider"], true);
+    assert_eq!(caps["renameProvider"]["prepareProvider"], true);
+    assert!(caps["codeActionProvider"]["codeActionKinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "quickfix"));
+    assert_eq!(caps["semanticTokensProvider"]["full"], true);
+}

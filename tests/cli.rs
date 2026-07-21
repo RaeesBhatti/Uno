@@ -177,6 +177,13 @@ fn no_args_and_unknown_subcommand_are_usage_errors() {
     assert_eq!(run_cli(&["frobnicate"]).0, 2);
 }
 
+#[test]
+fn lsp_rejects_extra_args() {
+    let (code, _, err) = run_cli(&["lsp", "extra.ono"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("takes no arguments"), "{err}");
+    assert!(err.contains("ono lsp"), "{err}");
+}
 
 // ── the real binary ─────────────────────────────────────────────────────
 // The tests above call `cli::run` in-process; these spawn the compiled

@@ -8,10 +8,15 @@ duplicating them (law 6).
 
 ## Scope cuts (iteration budget)
 
-- **No `ono test` runner, LSP, `ono doc`, package manager, source maps,
+- **No `ono test` runner, `ono doc`, package manager, source maps,
   `.d.ts` emission, `--check-externs`.** Spec §12.5/§14/§15 mention them; the
-  deliverable definition is `check`/`fmt`/`build` — cut consciously, not
-  silently.
+  deliverable definition is `check`/`fmt`/`build` plus a thin `ono lsp`
+  language-server subset for editor support — remaining items cut consciously,
+  not silently.
+- **`ono lsp` is delivered** (stdio Language Server Protocol 3.17 subset):
+  initialize/shutdown, textDocument sync (full), publishDiagnostics from
+  `check`, formatting via `fmt`, hover, definition (same-file), document
+  symbols, completion (keywords + locals), signature help (best-effort).
 - **`test` blocks are parsed and type-checked (M5) but never run** (no test
   runner); stripped from builds per §13.1.
 - **`web/*` modules are not shipped** (node target, no DOM). `std/fs`,
@@ -993,6 +998,14 @@ product-visible choices that production formatter code may depend on.
 
 - **Zero external crates** for the compiler core; hand-rolled CLI arg
   parsing. Any future crate must be justified here first.
+- **R-LSP-1 (`serde` + `serde_json` for `ono lsp` only):** the Language
+  Server Protocol is JSON-RPC over stdio. Hand-rolling a correct JSON
+  codec for nested LSP types is high-cost and error-prone; `serde` +
+  `serde_json` are the only runtime dependencies and are confined to
+  `src/lsp/` (protocol framing still hand-rolled: `Content-Length`
+  headers + body). No `tower-lsp`, `tokio`, or async runtime — a
+  synchronous stdio loop is simpler and sufficient. The lexer/parser/
+  check/fmt pipeline remains zero-dep.
 - **Dev-dependencies are exempt from the zero-crate ruling** (they never
   ship in the `ono` binary and don't affect the core's build): `insta`
   (snapshot testing — the corpus harness under `tests/corpus/` snapshots

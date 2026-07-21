@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# LSP JSON-RPC only (DECISIONS.md R-LSP-1). Compiler core still has no deps.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # Test-only; the compiler core stays zero-dependency (DECISIONS.md).
 [dev-dependencies]
