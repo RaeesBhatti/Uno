@@ -1,9 +1,9 @@
 extern "./dom-shim.js" {
-  function querySelector(selector: String): Option<Element>   // the DOM spec's type,
-  function inputValue(node: InputElement): String             // declared as such
-  function setText as shimSetText(node: Element, text: String): Nil   // `as` rename
+  function querySelector(selector: String): Option<Element> // the DOM spec's type,
+  function inputValue(node: InputElement): String // declared as such
+  function setText as shimSetText(node: Element, text: String): Nil // `as` rename
 }
 
 extern "luxon" {
-  function fromISO(s: String): Dynamic       // this author chose distrust — also fine
+  function fromISO(s: String): Dynamic // this author chose distrust — also fine
 }

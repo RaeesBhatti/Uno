@@ -1,6 +1,8 @@
 // R-M2-50: empty record pattern `{}` in match arms and let-LHS.
 // R-M2-51: expression-position nullary-constructor call `Upper()` parses as Call.
-type Flag = On | Off
+type Flag =
+  | On
+  | Off
 
 function g(r: {}): Int {
   let {} = r
@@ -9,6 +11,4 @@ function g(r: {}): Int {
   }
 }
 
-function h(): Flag {
-  On()
-}
+function h(): Flag { On() }

@@ -478,7 +478,7 @@ fn validate_rejects_comment_moved_across_colon() {
     assert!(parsed.diagnostics().is_empty());
     // Cross the colon: comment before label name.
     let bad = "let y = f(\n  // keep\n  name: 1,\n)\n";
-    let err = validate_candidate(&file, &parsed, bad);
+    let err = validate_candidate(&file, &parsed, parsed.module(), bad);
     assert!(err.is_err(), "must reject colon crossing");
     let msg = err.unwrap_err().to_string();
     assert!(
@@ -723,7 +723,7 @@ fn format_error_phases_and_source_chain() {
     let lexed = lexer::lex(&file);
     let parsed = parser::parse(&file, lexed).unwrap();
     let bad = "let y = f(\n  // keep\n  name: 1,\n)\n";
-    let err = validate_candidate(&file, &parsed, bad).unwrap_err();
+    let err = validate_candidate(&file, &parsed, parsed.module(), bad).unwrap_err();
     assert_eq!(err.phase_for_test(), "trivia");
     assert!(err.to_string().contains("trivia") || err.to_string().contains("index"));
 }

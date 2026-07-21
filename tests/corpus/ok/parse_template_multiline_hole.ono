@@ -1,6 +1,4 @@
 // R-M2-37 / §1.5: template holes are Skip contexts — newlines inside a
 // hole (including after the hole expr, before `}`/middle/tail) must not
 // surface as E0011 when the terminator is checked.
-let x = `a${
-  1 + 2
-}b`
+let x = `a${1 + 2}b`

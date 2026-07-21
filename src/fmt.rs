@@ -232,6 +232,20 @@ const FMT_WORKER_STACK: usize = 64 * 1024 * 1024;
 /// Deep work runs on a 64-MiB managed worker (R-M3-13); spawn/join/panic
 /// failures become actionable `FormatError`s, never stack overflow abort.
 pub fn format(file: &SourceFile, parsed: &ParseOutput) -> Result<FormatResult, FormatError> {
+    format_module(file, parsed, parsed.module())
+}
+
+/// Format using `emit_module` as the print tree (R-M3-1).
+///
+/// `parsed` remains the provenance-checked parse product (origin, groups,
+/// trivia). `emit_module` is typically a label-order-normalized clone of
+/// `parsed.module()` after typecheck. When it is the same tree, this is
+/// equivalent to [`format`].
+pub fn format_module(
+    file: &SourceFile,
+    parsed: &ParseOutput,
+    emit_module: &Module,
+) -> Result<FormatResult, FormatError> {
     if !parsed.diagnostics().is_empty() {
         return Err(FormatError::with_phase(
             FormatPhase::Parse,
@@ -245,13 +259,14 @@ pub fn format(file: &SourceFile, parsed: &ParseOutput) -> Result<FormatResult, F
         ));
     }
 
-    format_on_managed_worker(file, parsed, false)
+    format_on_managed_worker(file, parsed, emit_module, false)
 }
 
 /// Spawn the 64-MiB formatter worker. `inject_reserve` is test-only.
 fn format_on_managed_worker(
     file: &SourceFile,
     parsed: &ParseOutput,
+    emit_module: &Module,
     inject_reserve: bool,
 ) -> Result<FormatResult, FormatError> {
     // Ensure the shared process hook is installed so nested-worker panics are
@@ -259,6 +274,8 @@ fn format_on_managed_worker(
     crate::worker::install_panic_hook();
     // Route deep recursive collection/printing/validation through a managed
     // 64-MiB worker separate from the caller's stack (R-M3-13 / M3-plan).
+    // Clone emit_module so the worker can own it (scoped thread bounds).
+    let emit_owned = emit_module.clone();
     std::thread::scope(|scope| {
         let builder = std::thread::Builder::new()
             .name("ono-fmt".into())
@@ -285,7 +302,7 @@ fn format_on_managed_worker(
                 }
                 #[cfg(not(test))]
                 let _ = inject_reserve;
-                format_on_worker(file, parsed)
+                format_on_worker(file, parsed, &emit_owned)
             })
             .map_err(|e| {
                 FormatError::with_source(
@@ -325,11 +342,15 @@ pub(crate) fn format_with_reserve_failure_for_test(
             format!("cannot format: source origin mismatch ({m:?})"),
         ));
     }
-    format_on_managed_worker(file, parsed, true)
+    format_on_managed_worker(file, parsed, parsed.module(), true)
 }
 
-fn format_on_worker(file: &SourceFile, parsed: &ParseOutput) -> Result<FormatResult, FormatError> {
-    let warnings = collect_warnings(file, parsed.module())?;
+fn format_on_worker(
+    file: &SourceFile,
+    parsed: &ParseOutput,
+    emit_module: &Module,
+) -> Result<FormatResult, FormatError> {
+    let warnings = collect_warnings(file, emit_module)?;
 
     // Premeasure with a counting pass, then fallibly reserve once and emit
     // directly into that buffer — no second proportional String (R-M3-13).
@@ -337,7 +358,7 @@ fn format_on_worker(file: &SourceFile, parsed: &ParseOutput) -> Result<FormatRes
     let group_index = GroupIndex::build(groups);
     let measured = {
         let mut counter = printer::Printer::new_measure(file, parsed.trivia(), &group_index)?;
-        counter.emit_module(parsed.module())?;
+        counter.emit_module(emit_module)?;
         counter.measured_len()?
     };
     if measured > u32::MAX as usize {
@@ -348,7 +369,7 @@ fn format_on_worker(file: &SourceFile, parsed: &ParseOutput) -> Result<FormatRes
     }
     let buf = reserve_formatter_buffer(measured)?;
     let mut printer = printer::Printer::new_emit(file, parsed.trivia(), &group_index, buf)?;
-    printer.emit_module(parsed.module())?;
+    printer.emit_module(emit_module)?;
     let candidate = printer.finish()?;
     if candidate.len() != measured && !(candidate.is_empty() && measured == 0) {
         // Cap/pop of trailing blanks can shrink below measure by a few LFs;
@@ -364,7 +385,8 @@ fn format_on_worker(file: &SourceFile, parsed: &ParseOutput) -> Result<FormatRes
         }
     }
 
-    validate_candidate(file, parsed, &candidate)?;
+    // Semantic truth for reparse is the emit tree (may be label-reordered).
+    validate_candidate(file, parsed, emit_module, &candidate)?;
 
     Ok(FormatResult {
         source: FormattedSource {
@@ -380,13 +402,14 @@ fn format_on_worker(file: &SourceFile, parsed: &ParseOutput) -> Result<FormatRes
 fn validate_candidate(
     file: &SourceFile,
     original: &ParseOutput,
+    expected_module: &Module,
     candidate: &str,
 ) -> Result<(), FormatError> {
     // Whole-source R-M3-3/R-M3-9 whitespace-only equivalence: nonempty
     // whitespace/BOM-only input formats to `"\n"`; do not compare trivia of
     // the empty module against the single-LF blank representation.
-    if original.module().imports.is_empty()
-        && original.module().decls.is_empty()
+    if expected_module.imports.is_empty()
+        && expected_module.decls.is_empty()
         && is_whitespace_only_source(file.text())
         && candidate == "\n"
     {
@@ -435,7 +458,8 @@ fn validate_candidate(
         ));
     }
 
-    let mut left = original.module().clone();
+    // Compare against the emit tree (may be declaration-order label permuted).
+    let mut left = expected_module.clone();
     let mut right = reparsed.module().clone();
     ast::strip_spans(&mut left);
     ast::strip_spans(&mut right);
@@ -449,7 +473,8 @@ fn validate_candidate(
 
     // Raw carriers (numeric/string/template/pattern spellings) must match
     // byte-for-byte under the same AST walk order (R-M3-9 / PLAN.md).
-    let left_carriers = collect_raw_carriers(file.text(), original.module())?;
+    // Walk the expected emit tree; spans still point into the original source.
+    let left_carriers = collect_raw_carriers(file.text(), expected_module)?;
     let right_carriers = collect_raw_carriers(cand_file.text(), reparsed.module())?;
     if left_carriers != right_carriers {
         return Err(FormatError::with_evidence(
@@ -463,6 +488,9 @@ fn validate_candidate(
 
     // Stable trivia anchors: kind + exact payload + relative order, with
     // optional trailing commas treated as terminator-transparent (R-M3-9).
+    // Use the original parse module for anchors (source positions); reordered
+    // labeled args keep the same arg node spans, so relative anchors hold when
+    // only order changes.
     let left_trivia = stable_trivia_anchors(
         file.text(),
         original.trivia(),
@@ -489,7 +517,7 @@ fn validate_candidate(
     }
 
     // Doc attachment on declarations must not move.
-    let left_docs = collect_decl_docs(original.module());
+    let left_docs = collect_decl_docs(expected_module);
     let right_docs = collect_decl_docs(reparsed.module());
     if left_docs != right_docs {
         return Err(FormatError::with_evidence(

@@ -1,8 +1,15 @@
-function readUser(dyn: Dynamic): Result<{ id: Int, name: String, email: Option<String> }, DecodeError> {
-  let decodeUser = decode.record(fields: {   // local: a record decoder is flow (§3.2 —
-    id:    decode.int,                       // at module level this let would be E0632)
-    name:  decode.string,
-    email: decode.option(of: decode.string),
-  })
+import "std/decode"
+import { type DecodeError } from "std/decode"
+
+function readUser(
+  dyn: Dynamic,
+): Result<{ id: Int, name: String, email: Option<String> }, DecodeError> {
+  let decodeUser = decode.record(
+    fields: { // local: a record decoder is flow (§3.2 —
+      id: decode.int, // at module level this let would be E0632)
+      name: decode.string,
+      email: decode.option(of: decode.string),
+    },
+  )
   dyn |> decode.parse(using: decodeUser)
 }

@@ -1,6 +1,8 @@
 function loadConfig(path: String): Result<Config, ConfigError> {
-  let raw    = path |> fs.read |> result.mapErr(to: IoError)?
+  let raw = path |> fs.read |> result.mapErr(to: IoError)?
   let parsed = raw |> json.parse |> result.mapErr(to: ParseError)?
-  let config = parsed |> json.decode(using: decodeConfig) |> result.mapErr(to: BadShape)?
+  let config = parsed
+    |> json.decode(using: decodeConfig)
+    |> result.mapErr(to: BadShape)?
   Ok(config)
 }

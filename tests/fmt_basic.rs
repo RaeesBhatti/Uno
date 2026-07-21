@@ -399,12 +399,15 @@ fn fmt_golden_suite() {
         let (twice, _) =
             format_src(&once).unwrap_or_else(|e| panic!("reformat {}: {e}", path.display()));
         assert_eq!(once, twice, "not idempotent: {}", path.display());
-        // Expected golden: sibling `.expected` pins exact output when present.
+        // Required golden: sibling `.ono.expected` pins exact output (R-M3 style).
         let expected_path = path.with_extension("ono.expected");
-        if expected_path.exists() {
-            let expected = std::fs::read_to_string(&expected_path).unwrap();
-            assert_eq!(once, expected, "golden mismatch for {}", path.display());
-        }
+        assert!(
+            expected_path.is_file(),
+            "missing golden {} — run `ono fmt` on a copy and commit the result",
+            expected_path.display()
+        );
+        let expected = std::fs::read_to_string(&expected_path).unwrap();
+        assert_eq!(once, expected, "golden mismatch for {}", path.display());
         // Rewritable width: no non-EOL-comment line may exceed 80 scalars
         // unless it is an unbreakable single construct (R-M3-6/8).
         for line in once.lines() {
@@ -423,6 +426,39 @@ fn fmt_golden_suite() {
     assert!(
         saw >= 5,
         "expected committed goldens under tests/fmt, found {saw}"
+    );
+}
+
+/// Spec fixtures and parse-clean corpus inputs are stored already-canonical so
+/// `ono fmt --check` is a no-op on real program text (not only on synthetic
+/// unit cases).
+#[test]
+fn fixtures_and_corpus_ok_are_already_canonical() {
+    let roots = [
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/ok"),
+    ];
+    let mut saw = 0usize;
+    for dir in roots {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ono") {
+                continue;
+            }
+            saw += 1;
+            let src = std::fs::read_to_string(&path).unwrap();
+            let (once, _) =
+                format_src(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(
+                src, once,
+                "{} is not canonical under ono fmt — reformat and commit",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        saw >= 10,
+        "expected fixtures+corpus/ok coverage for canonical check, saw {saw}"
     );
 }
 

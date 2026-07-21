@@ -7,11 +7,18 @@ type Handler = (Request) => Task<Response, HttpError>
 
 type F = () => Nil
 
-type Opt = None | Some(Int)
+type Opt =
+  | None
+  | Some(Int)
 
-type Shape = Circle(radius: Float) | Rect(w: Float, h: Float)
+type Shape =
+  | Circle(radius: Float)
+  | Rect(w: Float, h: Float)
 
-type All = None | Some(Int) | Point(x: Int, y: Int)
+type All =
+  | None
+  | Some(Int)
+  | Point(x: Int, y: Int)
 
 type Pair<A, B> = { first: A, second: B }
 
