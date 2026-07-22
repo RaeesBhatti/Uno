@@ -1,0 +1,224 @@
+// Runtime smoke checks for lib/url (WHATWG subset).
+import "ono:log"
+import "ono:option"
+import "file:../../lib/url/url.ono"
+import {
+  type Url,
+  IncludeFragment,
+  ExcludeFragment,
+  UrlHostMissing,
+  UrlPortOutOfRange,
+  UrlInvalidRequestTarget,
+} from "file:../../lib/url/url.ono"
+
+export function main(): Int {
+  // Absolute URL with port, path, query, fragment
+  match url.parseAbsolute(input: "https://example.com:8080/a/b?x=1#h") {
+    Err(e) => panic("parse absolute failed"),
+    Ok(u) => {
+      assert u.scheme == "https"
+      assert url.pathname(url: u) == "/a/b"
+      assert url.search(url: u) == "?x=1"
+      assert url.hostString(url: u) == "example.com"
+      match u.port {
+        Some(8080) => assert true,
+        _ => panic("expected port 8080"),
+      }
+      let s = url.serialize(url: u, fragment: IncludeFragment)
+      assert s == "https://example.com:8080/a/b?x=1#h"
+      let noFrag = url.serialize(url: u, fragment: ExcludeFragment)
+      assert noFrag == "https://example.com:8080/a/b?x=1"
+    },
+  }
+
+  // Default port omitted on serialize (https 443)
+  match url.parseAbsolute(input: "https://example.com:443/x") {
+    Err(_) => panic("default port parse failed"),
+    Ok(u) => {
+      match u.port {
+        None => assert true,
+        Some(_) => panic("default https port must be omitted from record"),
+      }
+      let s = url.serialize(url: u, fragment: ExcludeFragment)
+      assert s == "https://example.com/x"
+    },
+  }
+
+  // Default port omitted on serialize (http 80)
+  match url.parseAbsolute(input: "http://example.com:80/y") {
+    Err(_) => panic("default http port parse failed"),
+    Ok(u) => {
+      match u.port {
+        None => assert true,
+        Some(_) => panic("default http port must be omitted from record"),
+      }
+      let s = url.serialize(url: u, fragment: ExcludeFragment)
+      assert s == "http://example.com/y"
+    },
+  }
+
+  // Credentials roundtrip (username:password@)
+  match url.parseAbsolute(input: "https://user:pass@example.com/secret") {
+    Err(_) => panic("credentials parse failed"),
+    Ok(u) => {
+      assert u.username == "user"
+      assert u.password == "pass"
+      let s = url.serialize(url: u, fragment: ExcludeFragment)
+      assert s == "https://user:pass@example.com/secret"
+    },
+  }
+
+  // Path . / .. normalization
+  match url.parseAbsolute(input: "http://ex.com/a/b/../c/./d") {
+    Err(_) => panic("path normalize parse failed"),
+    Ok(u) => assert url.pathname(url: u) == "/a/c/d",
+  }
+
+  // Percent-encoded .. segment normalizes
+  match url.parseAbsolute(input: "http://ex.com/a/b/%2e%2e/c") {
+    Err(_) => panic("%2e%2e path parse failed"),
+    Ok(u) => assert url.pathname(url: u) == "/a/c",
+  }
+
+  // Relative resolve with base
+  match url.parseAbsolute(input: "https://example.com/dir/page") {
+    Err(_) => panic("base parse failed"),
+    Ok(base) => match url.parse(input: "../other?q=1", base: Some(base)) {
+      Err(_) => panic("relative parse failed"),
+      Ok(u) => {
+        assert url.pathname(url: u) == "/other"
+        assert url.search(url: u) == "?q=1"
+        assert url.hostString(url: u) == "example.com"
+      },
+    },
+  }
+
+  // IPv4 host
+  match url.parseAbsolute(input: "http://127.0.0.1/hi") {
+    Err(_) => panic("ipv4 parse failed"),
+    Ok(u) => assert url.hostString(url: u) == "127.0.0.1",
+  }
+
+  // IPv6 host
+  match url.parseAbsolute(input: "http://[::1]/") {
+    Err(_) => panic("ipv6 parse failed"),
+    Ok(u) => assert url.hostString(url: u) == "[::1]",
+  }
+
+  // Percent-encoded path segment preserved / encoded
+  match url.parseAbsolute(input: "http://ex.com/a%20b") {
+    Err(_) => panic("percent path parse failed"),
+    Ok(u) => assert url.pathname(url: u) == "/a%20b",
+  }
+
+  // Failure: empty host for https
+  match url.parseAbsolute(input: "https://#frag") {
+    Ok(_) => panic("expected host-missing failure"),
+    Err(_) => assert true,
+  }
+
+  // Failure: bad port
+  match url.parseAbsolute(input: "http://ex.com:99999/") {
+    Ok(_) => panic("expected port-out-of-range"),
+    Err(_) => assert true,
+  }
+
+  // Request-target origin-form
+  match url.parseRequestTarget(target: "/health?x=1") {
+    Err(_) => panic("origin-form failed"),
+    Ok(t) => {
+      assert t.path == "/health"
+      assert t.query == "x=1"
+    },
+  }
+
+  // Origin-form path-only (no query)
+  match url.parseRequestTarget(target: "/health") {
+    Err(_) => panic("origin-form path-only failed"),
+    Ok(t) => {
+      assert t.path == "/health"
+      assert t.query == ""
+    },
+  }
+
+  // Origin-form rejects network-path //… (request-smuggling / open-redirect risk)
+  match url.parseRequestTarget(target: "//evil.com/") {
+    Ok(_) => panic("expected // origin-form rejection"),
+    Err(e) => match e {
+      UrlInvalidRequestTarget => assert true,
+      _ => panic("expected UrlInvalidRequestTarget for //evil.com/"),
+    },
+  }
+
+  // Origin-form rejects /\… (backslash network-path lookalike)
+  match url.parseRequestTarget(target: "/\\evil") {
+    Ok(_) => panic("expected /\\ origin-form rejection"),
+    Err(e) => match e {
+      UrlInvalidRequestTarget => assert true,
+      _ => panic("expected UrlInvalidRequestTarget for /\\evil"),
+    },
+  }
+
+  // Empty target is not origin-form (no leading /) and is not a valid absolute URL
+  match url.parseRequestTarget(target: "") {
+    Ok(_) => panic("expected empty request-target rejection"),
+    Err(_) => assert true,
+  }
+
+  // Origin-form with query still rejects //
+  match url.parseRequestTarget(target: "//evil.com/?q=1") {
+    Ok(_) => panic("expected //…?query origin-form rejection"),
+    Err(e) => match e {
+      UrlInvalidRequestTarget => assert true,
+      _ => panic("expected UrlInvalidRequestTarget for //evil.com/?q=1"),
+    },
+  }
+
+  // Origin-form with .. normalization via synthetic parse
+  match url.parseRequestTarget(target: "/a/b/../c") {
+    Err(_) => panic("origin-form normalize failed"),
+    Ok(t) => {
+      assert t.path == "/a/c"
+      assert t.query == ""
+    },
+  }
+
+  // Asterisk-form
+  match url.parseRequestTarget(target: "*") {
+    Err(_) => panic("asterisk-form failed"),
+    Ok(t) => {
+      assert t.path == "*"
+      assert t.query == ""
+    },
+  }
+
+  // Absolute-form request-target
+  match url.parseRequestTarget(target: "http://example.com/hello?a=1") {
+    Err(_) => panic("absolute-form failed"),
+    Ok(t) => {
+      assert t.path == "/hello"
+      assert t.query == "a=1"
+    },
+  }
+
+  // Host-missing error variant
+  match url.parseAbsolute(input: "https://#frag") {
+    Ok(_) => panic("expected host-missing failure (variant)"),
+    Err(e) => match e {
+      UrlHostMissing => assert true,
+      _ => panic("expected UrlHostMissing"),
+    },
+  }
+
+  // Port-out-of-range error variant
+  match url.parseAbsolute(input: "http://ex.com:99999/") {
+    Ok(_) => panic("expected port-out-of-range (variant)"),
+    Err(e) => match e {
+      UrlPortOutOfRange => assert true,
+      _ => panic("expected UrlPortOutOfRange"),
+    },
+  }
+
+  log.info(message: "url demo ok")
+  return 0
+}
