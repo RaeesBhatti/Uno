@@ -1,13 +1,19 @@
 # Ono
 
-Typed language tooling: lexer, parser, formatter, type checker, and a small
-Language Server Protocol implementation.
+Typed language tooling: lexer, parser, formatter, type checker, ESM codegen,
+runtime stdlib, and a small Language Server Protocol implementation.
+
+**Deliverable status:** M0–M7 complete. `ono check` / `fmt` / `build` handle
+real programs from `ono-spec.md`, reject ill-typed programs with stable error
+codes, and emit ESM that runs under node.
 
 ## Build
 
 ```sh
 cargo build
 cargo test
+# M7 end-to-end hardening gate only:
+cargo test --test e2e_deliverable
 ```
 
 Host triple: **aarch64-apple-darwin** only (compiler/tooling host).
@@ -15,11 +21,54 @@ Host triple: **aarch64-apple-darwin** only (compiler/tooling host).
 ## CLI
 
 ```sh
-ono check <file.ono>...   # lex, parse, typecheck
+ono check <file.ono>...              # lex, parse, typecheck (module graph)
 ono fmt [--check] <file.ono>...
-ono build <file.ono>...   # stub until M6 (exit 2)
-ono lsp                   # Language Server Protocol 3.17 over stdio
+ono build <file.ono>... [--out dir]  # emit ESM (default --out dist)
+ono lsp                              # Language Server Protocol 3.17 over stdio
 ```
+
+Exit codes: **0** success · **1** diagnostics / needs-formatting · **2** usage / IO.
+
+### `ono check`
+
+Lexes, parses, and typechecks each entry through the **module graph** (relative
+imports resolve from the filesystem, same as `build`). Reports diagnostics with
+stable `E0xxx` codes and exits 1 on any error.
+
+### `ono build`
+
+Typechecks the entry file(s) and their import graph, then emits one readable
+`.mjs` per Ono module under `--out` (default `dist`) and copies `runtime/`
+beside the output. **Dirty gate:** any lex/parse/type diagnostic → exit 1 and
+**no files written**.
+
+```sh
+ono build tests/build_programs/list_cell.ono --out /tmp/ono-out
+node runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
+# or: node /tmp/ono-out/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
+```
+
+`run_main.mjs` imports the module and awaits exported `main()` when present.
+`Task` values are Promises of Result-shaped objects; domain errors resolve as
+`Err`, never as JS rejections.
+
+Set `ONO_RUNTIME` to override where the compiler finds the runtime tree
+(must contain `ono_runtime.mjs` and `std/`).
+
+### Platform packages (`nodejs/*`)
+
+Host-specific APIs live under `lib/` as ordinary Ono modules (not stdlib
+signatures). Today: **`nodejs/net`** — minimal Node TCP (`listen` / `port` /
+`close` / `onData` / `write` / `end`). Import and build like any other module:
+
+```sh
+# Echo server example (listens on 8787)
+ono build examples/echo_server/main.ono --out /tmp/ono-echo
+node runtime/run_main.mjs /tmp/ono-echo/main.mjs
+```
+
+Emit places platform modules under `out/nodejs/…` and copies sibling shims
+(e.g. `net_shim.mjs`) beside them. Override the library root with `ONO_LIB`.
 
 ### `ono lsp`
 
@@ -56,3 +105,21 @@ printf 'Content-Length: 123\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize"
 Editor integration (Zed extension) lives under the separate zed-ono workstream
 (`.context/zed-ono/`). For local use, ensure `ono` is on `PATH` and configure
 the language server command as `ono` with argument `lsp`.
+
+## End-to-end suite (M7)
+
+| Path | Role |
+| --- | --- |
+| `tests/e2e_deliverable.rs` | Durable matrix gate (positive + negative + cross-tool) |
+| `tests/e2e/positive/` | Feature-gap closed programs |
+| `tests/e2e/negative/` | One on-disk fixture per type diagnostic family + dirty gates |
+| `tests/e2e/README.md` | Inventory table |
+| `tests/build_programs/` | Runnable programs (node via `runtime/run_main.mjs`) |
+| `tests/fixtures/` | Spec-derived fixtures (§17 + snippets) |
+| `tests/corpus/{ok,err}/` | Parse corpus + diagnostic snapshots |
+
+```sh
+ono check tests/fixtures/spec17.ono
+ono build tests/build_programs/list_cell.ono --out /tmp/ono-out
+node runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
+```

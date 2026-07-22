@@ -19,9 +19,9 @@ duplicating them (law 6).
   symbols, completion (keywords + locals), signature help (best-effort).
 - **`test` blocks are parsed and type-checked (M5) but never run** (no test
   runner); stripped from builds per §13.1.
-- **`web/*` modules are not shipped** (node target, no DOM). `std/fs`,
-  `std/timer` are bound over node APIs. Revisit `web/http` in M7 only if
-  node's fetch makes it trivially cheap.
+- **`web/*` is not a full DOM surface** (node target). M6 ships fixture-grade
+  `web/http` (deterministic mock) plus thin Node `std/fs` and `std/timer`
+  bindings. Broader `web/*` remains out of scope.
 
 ## Lexing
 
@@ -128,7 +128,8 @@ duplicating them (law 6).
   denote a Unicode scalar value: empty `\u{}`, unterminated `\u{41` at
   EOF/closing quote, non-hex digits, values > 0x10FFFF, and surrogates
   0xD800–0xDFFF are each lex errors (enumerated tests in M1).
-- **M1 CLI honesty:** `fmt` and `build` print "not implemented until M3/M6"
+- **M1 CLI honesty (historical):** until M3/M6 shipped, `fmt` and `build` printed
+  "not implemented until M3/M6"
   to stderr and exit 2 rather than exiting 0 having done nothing; `check`
   runs lex-only with a printed caveat because it honestly reports the
   verification that exists (CLAUDE.md law 4). Exit codes: 0 = the command
@@ -617,14 +618,13 @@ where noted); R-M2-21…32 arose during detailed planning.
   `extern "m" { … }` is a parse error — E0011 (the extern-member
   signature-error family, R-M2-24) with message "extern functions cannot
   declare type parameters" and help "declare the foreign value at a
-  concrete type or `Dynamic` (§12.2)". §3.6 puts type parameters on
+  concrete or abstract type (§12.2)". §3.6 puts type parameters on
   `function` declarations and §12.2 never excludes them, but every §12.2
-  example is monomorphic and `Dynamic` is §12.2's stated escape hatch for
-  untypable foreign surfaces — the simplest conforming reading. This
-  narrowing is also load-bearing for the frozen AST: `ExternFn` has no
-  generics field, so accepting `<…>` here could not be represented without
-  a schema amendment; if M4 ever needs generic externs it must amend the
-  AST schema and this ruling together.
+  example is monomorphic — the simplest conforming reading (R-NO-DYNAMIC:
+  no `Dynamic` escape hatch). This narrowing is also load-bearing for the
+  frozen AST: `ExternFn` has no generics field, so accepting `<…>` here
+  could not be represented without a schema amendment; if M4 ever needs
+  generic externs it must amend the AST schema and this ruling together.
 - **R-M2-50 (empty record pattern accepted):** `{}` in pattern position
   parses as a record pattern with zero fields (match arms and let-LHS
   alike). Same nothing-to-forbid class as R-M2-34 (empty named-import
@@ -994,6 +994,115 @@ product-visible choices that production formatter code may depend on.
   param `List<H>` (§2.3 desugar). Extern free type names remain opaque foreign
   types (R-M4 surface; monomorphic members R-M2-49).
 
+## Codegen + runtime (M6)
+
+- **R-M6-1 (Task representation):** `Task<T, E>` is a JavaScript `Promise`
+  that **resolves** to a Result-shaped value (`{ tag: "Ok", value }` /
+  `{ tag: "Err", value }`) and never rejects for domain errors. `async`
+  functions return such promises; `await` is JS `await` and yields the
+  Result (R-M4-2). Foreign rejected promises are outside this contract
+  (extern trust surface).
+
+- **R-M6-2 (runtime path):** `ono build` copies the bundled `runtime/` tree
+  into `<out>/runtime/`. Emitted modules import via relative ESM paths to
+  that copy. Override the source tree with `ONO_RUNTIME` (must contain
+  `ono_runtime.mjs` and `std/`). Dev fallback: `CARGO_MANIFEST_DIR/runtime`.
+
+- **R-M6-3 (`ono build` CLI):** `ono build <file.ono>... [--out <dir>]` with
+  default `--out` = `dist`. Lex → parse → typecheck (module graph). On any
+  diagnostic: render like `check`, exit 1, **write nothing**. On success:
+  emit one `.mjs` per user module (basename under out), copy runtime, exit 0.
+  Usage/IO: exit 2. Entry `main` is not auto-invoked by the emitted module;
+  use `node runtime/run_main.mjs <out/entry.mjs>` (or the copy under out).
+
+- **R-M6-4 (`web/http` mock):** fixture-grade only. `http.get` resolves to
+  `Ok` with a deterministic body (active/inactive users) so §17 `main` runs
+  under node without network. No real fetch.
+
+- **R-M6-5 (`?` emission):** `expr?` emits `__ono.prop(expr)`, which returns
+  the Ok payload or throws `{ __ono_prop: Err }`. Every emitted function body
+  wraps in `try/catch` that returns `__ono_prop` and rethrows other errors.
+  This preserves early-return semantics across nested expressions (IIFE-safe).
+
+- **Cuts reaffirmed:** no `.d.ts`, no source maps, no `ono test` runner
+  (`test` decls typechecked, stripped from build output).
+
+## Hardening (M7)
+
+- **R-M7-1 (`ono check` uses the module graph):** `ono check <file>` builds
+  the same import graph as `ono build` for each CLI entry (lex/parse → resolve
+  relative imports from the filesystem → typecheck). Multi-file CLI batches
+  still process entries independently (max-severity exit); each entry's
+  dependencies are loaded for that entry only. Fixes the pre-M7 hole where
+  `check` typechecked a single isolated module and reported E0502 for
+  same-directory imports that `build` resolved cleanly
+  (`tests/build_programs/multi_main.ono`, `useAbs.ono`).
+
+- **R-M7-2 (fmt is syntax-only on type-dirty parse-clean):** reaffirm
+  R-M2-22: `ono fmt` refuses lex/parse-dirty inputs and never rewrites them.
+  Type-dirty but parse-clean inputs **may** format (syntax-directed). `ono
+  build` must not emit on any diagnostic (lex/parse/type). Proven by
+  `tests/e2e_deliverable.rs` (`type_dirty_parse_clean_fmt_may_format_r_m7_2`).
+
+- **R-M7-3 (corpus/ok incomplete programs):** `tests/corpus/ok/*.ono` are
+  parse+fmt fixtures. Files that intentionally use unbound free vars or
+  missing import targets type-reject under `ono check`; they remain in the
+  positive **parse / fmt --check** matrix, not the closed-program check/build
+  matrix. Typeclean corpus/ok files are enumerated in
+  `tests/e2e_deliverable.rs` (`corpus_ok_typeclean`). Incomplete
+  `tests/fixtures/spec_*.ono` snippets follow the same rule.
+
+## Language cuts
+
+- **R-NO-DYNAMIC (no `Dynamic` type):** `Dynamic` is removed from the
+  language and prelude. Opacity is expressed with **abstract types** (§3.4)
+  and ADTs, not an untyped hole. Wire data uses `JsonValue` (`std/json`) and
+  `decode.parse(of: JsonValue, using: Decoder<T>)`; there is no
+  `decode.dynamic`. Extern signatures declare concrete or abstract types
+  only (hint updated). Host handles (`Timer`, `Response`, `nodejs/net`
+  `Conn`/`Listener`) are abstract brands, not `Dynamic`. Rationale: one
+  opacity story (module boundary), greppable trust (`extern`), and no
+  second "anything" type that bypasses structure.
+
+## Platform packages (nodejs)
+
+- **R-NODEJS-1 (platform packages as Ono modules + Option B extern wrappers):**
+  Host-specific APIs (`nodejs/*`) are **real Ono modules** under `lib/`, not
+  entries in `src/check/stdlib.rs`. Portable `std/*` stays in the runtime
+  signature table + `runtime/std/`; Node is a **host for the shim**, not the
+  language. Each platform package uses **Option B**: an `extern "./…_shim.mjs"`
+  block with `function foreign as rawX(…)` plus thin `export function x(…)`
+  wrappers that call `rawX`. Apps import `"nodejs/net"`; they do not redeclare
+  Node's API. Resolution: `import "nodejs/…"` loads `<lib_root>/nodejs/….ono`
+  (`ONO_LIB` or workspace `lib/`). Emit nests lib modules under
+  `out/<lib-relative>.mjs` and copies sibling `*.mjs` shims next to the emit
+  product (never overwriting the emitted module). **Minimal TCP surface only**
+  this pass: `listen`, `port`, `close`, `onData`, `write`, `end`, types
+  `Conn` / `Listener` / `NetError`. Host handles are **abstract types**
+  (§3.4) over a private brand ADT (R-NO-DYNAMIC). Opacity is the module
+  boundary; the shim supplies real Node objects under extern trust.
+  Single-ctor `NetError` is tag-free `{ message }` in JS; `Result` uses
+  `{ tag: "Ok"|"Err", value }`. Out of scope here: `nodejs/http`,
+  `std/fs` migration, `--target` flags.
+
+- **R-HTTP11-1 (HTTP framing in Ono; net is TCP-only; app extern for buffer+clock):**
+  All HTTP/1.1 protocol logic for `examples/http_server` lives in pure Ono
+  (`http.ono`): header-block end detection, Content-Length / Transfer-Encoding
+  body sizing, Host rules, keep-alive policy, routing, status generation,
+  limits. `nodejs:net` is **TCP only** (`listen` / `port` / `close` / `onData` /
+  `write` / `end`) and must not parse HTTP, hold a protocol buffer, or expose
+  a clock. Mutable accumulation across `data` events (Ono has no Cell) and
+  wall-clock `Date` live in an **example-local** Option B module
+  `examples/http_server/io.ono` + `io_shim.mjs`: generic `onBufferStep(of,
+  step)` over an app-owned string buffer, plus thin `httpDate()`
+  (`Date.toUTCString()`). The step callback returns pure `BufferStep`
+  instructions (`Wait` | `Respond(data, consume, close)` | `Close` | `Die`);
+  the io shim only appends chunks, calls `step`, writes bytes, slices
+  `consume`, and ends/destroys — zero HTTP. Rationale: keep the platform Node
+  trust surface minimal and reusable (echo server uses net alone); every
+  framing decision is greppable Ono with invalid states unrepresentable at
+  the type boundary (`Feed` / `BufferStep` ADTs).
+
 ## Dependencies
 
 - **Zero external crates** for the compiler core; hand-rolled CLI arg
@@ -1005,7 +1114,7 @@ product-visible choices that production formatter code may depend on.
   `src/lsp/` (protocol framing still hand-rolled: `Content-Length`
   headers + body). No `tower-lsp`, `tokio`, or async runtime — a
   synchronous stdio loop is simpler and sufficient. The lexer/parser/
-  check/fmt pipeline remains zero-dep.
+  check/fmt/codegen pipeline remains zero-dep.
 - **Dev-dependencies are exempt from the zero-crate ruling** (they never
   ship in the `ono` binary and don't affect the core's build): `insta`
   (snapshot testing — the corpus harness under `tests/corpus/` snapshots
@@ -1017,3 +1126,45 @@ product-visible choices that production formatter code may depend on.
   bespoke assertions. Corpus convention: `tests/corpus/ok/*.ono` must
   produce zero diagnostics; `tests/corpus/err/*.ono` must produce at
   least one, with the rendered output snapshot-tested.
+
+## R-ALIGN — Type system alignment with docs/type-system.md (2026-07-21)
+
+See `.context/type-system-align/PLAN.md` for full plan.
+
+- **R-ALIGN-1:** No `Nil` unit type or value.
+- **R-ALIGN-2:** Empty success = abstract Bool brand (true-only); `std/done` for entry/FFI only.
+- **R-ALIGN-3:** `main`/`test` return `Done` | `Result<Done,E>` | `Task<Done,E>`.
+- **R-ALIGN-4:** `if` without `else` is a type error.
+- **R-ALIGN-5:** Builtins add `UInt`, `Bytes`; fixed widths in `std/u8`…`std/i32`.
+- **R-ALIGN-6:** Arithmetic closed per carrier; `String+String` for `+`; no cross-carrier ops.
+- **R-ALIGN-7:** Dict/Set keys: Int, UInt, String, Bool.
+- **R-ALIGN-8:** Effect APIs return domain proofs or payloads (not unit).
+- **R-ALIGN-9:** `DivisionByZero` is not Nil-based.
+
+## R-NO-CELL — Cell removed (2026-07-21)
+
+`Cell<T>` and `std/cell` are deleted. There is no mutable Ono value type.
+Bindings and data are immutable. Mutable state exists only inside platform
+handles (`extern` / abstract types). HTTP demo buffering uses
+`nodejs/net.onDataUntil` (shim-side accumulation).
+
+## R-IMPORT-PATH — User modules are file paths (2026-07-21)
+
+Bare import ids are only for standard/platform packages (`std/…`, `web/…`,
+`nodejs/…`). All other modules must be written as relative (`./…`, `../…`) or
+absolute (`/…`) filesystem paths. `import "http"` is E0502; use `import "./http"`.
+
+## R-IMPORT-SCHEME — Import schemes ono: / nodejs: / file: (2026-07-21)
+
+All imports use a URI-like scheme:
+- `ono:list`, `ono:web/http` — language packages (internal keys remain `std/…`, `web/…`)
+- `nodejs:net` — Node platform packages under `lib/nodejs/`
+- `file:./http`, `file:../x`, `file:/abs` — user modules only
+
+Bare `std/…`, `nodejs/…`, `./…`, or `http` are E0502.
+
+## R-RETURN-REQUIRED — Function bodies must return (2026-07-21)
+
+`function` and `test` bodies must end with `return` (or `panic`) on every control-flow
+path. The last expression of a block is not the function result. Lambdas still use
+body-as-value (no `return`). Self-tail form is `return self(...)`.

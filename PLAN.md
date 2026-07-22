@@ -102,11 +102,11 @@ node's fetch makes it cheap). These do not gate the deliverable definition.
       `async`/`await`/Task, equality comparability, Dict/Set key constraint,
       templates, extern blocks, `main` shapes, remaining E-codes, error
       message polish to the §15 budget.
-- [ ] M6 (iteration 6): codegen + runtime — ESM emission per §14
+- [x] M6 (iteration 6): codegen + runtime — ESM emission per §14
       representations, self-tail-call elimination, `?` → early return,
       match compilation, runtime/std/*.mjs, `ono build` + node execution of
       example programs.
-- [ ] M7 (iteration 7): hardening — end-to-end: `check`/`fmt`/`build` on a
+- [x] M7 (iteration 7): hardening — end-to-end: `check`/`fmt`/`build` on a
       suite of spec-derived programs (positive and negative — commandment 10:
       test the negative space), fix everything found, final self-verification
       of the deliverable.
@@ -245,11 +245,51 @@ await only in async, `?` Result-only with prop_err); exported `main` shapes
 Rulings R-M5-1…3 in DECISIONS.md. Tests: `tests/check_m5.rs` +
 `tests/check_basic.rs` complete fixtures (spec17 clean).
 
-## NEXT milestone: M6 — codegen + runtime (iteration 6)
+## DONE: M6 — codegen + runtime (iteration 6)
 
-M6 emits ESM per §14, self-tail-call → while, `?` → early return, match
-compilation, `runtime/std/*.mjs`, and `ono build` + node execution of
-example programs. Inherit the R-M2-22 dirty gate.
+Shipped: ESM codegen (`src/codegen/`) per §14 representations; self-tail-call
+→ `while` (lexically same function); `?` → early return via runtime `prop` +
+function-boundary catch; match → chained conditionals on tag/length/literals;
+`runtime/std/*.mjs` (+ `std/fs`, `std/timer`, `web/http`) aligned with
+`src/check/stdlib.rs`; shared helpers in `runtime/ono_runtime.mjs`;
+`ono build <file.ono>... [--out <dir>]` (default `dist`) with R-M2-22 dirty
+gate (no emit on any diagnostics); node execution of `tests/build_programs/*`
+and §17 `spec17.ono` under mock `web/http`. Task = Promise resolving to
+Result-shaped value (R-M6-1). Cuts reaffirmed: no `.d.ts`, no source maps,
+no `ono test` runner (tests stripped from emit).
+
+Files: `src/codegen/{mod,emit,match_emit,tail,runtime_path}.rs`,
+`runtime/**`, `tests/codegen_basic.rs`, `tests/build_cli.rs`,
+`tests/build_programs/*.ono`. Rulings R-M6-1…5 in DECISIONS.md.
+
+### Definition of done (M6)
+
+- `cargo test` green; `ono build` no longer a stub
+- ESM matches §14 tags/freeze/erasure; self-tail proven by deep recursion
+- `?` and match proven by node tests; dirty gate never emits on diagnostics
+- Runtime modules aligned with checker signatures; source_layout + allowlist
+  updated
+
+## DONE: M7 — hardening (iteration 7)
+
+Shipped: durable E2E deliverable gate `tests/e2e_deliverable.rs` covering
+positive matrix (closed fixtures, all `tests/build_programs/*`, e2e feature
+programs, corpus/ok parse+fmt + typeclean check), negative matrix (on-disk
+fixtures for every type diagnostic family E0300…E0841 plus E0501 cycle,
+lex/parse dirty gates, CLI exit 2), and cross-tool invariants (fmt→check,
+fmt→build→node, check→build, dirty never mutates, R-M7-2 type-dirty fmt,
+stdlib export alignment). Bug fix: `ono check` now builds the module graph
+per entry so relative imports resolve like `ono build` (R-M7-1). Canonicalized
+non-fmt-clean build_programs. Rulings R-M7-1…3 in DECISIONS.md. Inventory:
+`tests/e2e/README.md`, `.context/ono-m7/IMPLEMENTATION-REPORT.md`.
+
+### Definition of done (M7)
+
+- `cargo test` green including `tests/e2e_deliverable.rs`
+- Positive E2E matrix green for closed fixtures + build_programs + §17 + e2e/
+- Negative matrix green: dirty gates + type-error codes + CLI exit 2
+- Cross-tool invariants tested; bugs fixed or ruled in DECISIONS
+- source_layout + allowlist green; no file > 5000 lines
 
 ### Hard gate inherited from M2 (R-M2-22)
 
@@ -257,7 +297,7 @@ example programs. Inherit the R-M2-22 dirty gate.
 renderer/cap as `check`) and exits 1 — it NEVER rewrites the file. The
 parser DROPS failed constructs from the Module, so formatting a
 parse-dirty file would silently delete the user's declarations (law 4).
-This is the first consumer of the R-M2-22 bar; M4 inherits the same gate.
+This is the first consumer of the R-M2-22 bar; M4/M6 inherit the same gate.
 
 ### What the parser learned that the formatter needs
 
@@ -270,7 +310,8 @@ This is the first consumer of the R-M2-22 bar; M4 inherits the same gate.
   `tests/source_layout.rs` enforces the limit and the owned-module inventory
   (`src/fmt.rs`, `src/fmt/printer.rs`, `src/fmt/printer/syntax.rs`,
   `src/fmt/printer/syntax/measure.rs`, `src/fmt/tests.rs`, `src/operator.rs`,
-  `src/cli.rs`, `src/cli/tests.rs`, and the rest of the production tree).
+  `src/cli.rs`, `src/cli/tests.rs`, `src/codegen/**`, and the rest of the
+  production tree).
 
 - **Cooked vs raw text — reprint literals from LITERAL-TOKEN SPANS, never
   from AST values.** `ExprKind::Str`, `StringLit`, and `TemplateText` carry
