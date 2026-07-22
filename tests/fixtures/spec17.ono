@@ -1,9 +1,10 @@
+// Spec §17-style showcase without host packages (no web/http / fs / timer).
 import "ono:list"
 import "ono:log"
-import "ono:result"
 import "ono:string"
-import "ono:web/http"
+import "ono:json"
 import "ono:decode"
+import "ono:result"
 
 type Row = Row(name: String, active: Bool)
 
@@ -14,32 +15,57 @@ let decodeUsers = decode.list(
   ),
 )
 
-async function fetchNames(): Task<List<String>, String> {
-  let resp = await http.get(url: "/api/users")
-    |> result.mapErr(to: (e) => `network: ${e.message}`)?
-  let users = resp
-    |> http.json(using: decodeUsers)
-    |> result.mapErr(to: (e) => `bad payload at ${e.path}`)?
-  let names = users
-    |> list.filter(where: (u) => u.active)
+function activeNames(of: List<Row>): List<String> {
+  return of
+    |> list.filter(
+      where: (
+        u,
+      ) => if (u.active) {
+        Some(u)
+      } else {
+        None
+      },
+    )
     |> list.map(transform: (u) => u.name)
     |> list.sort(by: string.compare)
-  return Ok(names)
 }
 
-export async function main(): Task<Done, String> {
-  let names = await fetchNames()?
+export function main(): Result<Int, String> {
+  let payload = json.parse(
+    of: "[{\"name\":\"ana\",\"active\":true},{\"name\":\"bo\",\"active\":false}]",
+  )
+    |> result.mapErr(to: (e) => "json: " + e.message)?
+  let users = payload
+    |> decode.parse(using: decodeUsers)
+    |> result.mapErr(to: (e) => "decode at " + e.path)?
+  let names = activeNames(of: users)
   match names {
-    [] => log.info(message: "nobody's here"),
-    [only] => log.info(message: `just ${only}`),
-    many => log.info(message: `${list.length(of: many)} users online`),
+    [] => {
+      log.info(message: "nobody's here")
+      return Ok(0)
+    },
+    [only] => {
+      log.info(message: `just ${only}`)
+      return Ok(0)
+    },
+    many => {
+      log.info(message: `${list.length(of: many)} users online`)
+      return Ok(0)
+    },
   }
-  return Ok(done())
 }
 
 test "inactive users are excluded" {
   let out = [Row(name: "ana", active: true), Row(name: "bo", active: false)]
-    |> list.filter(where: (u) => u.active) // u : Row, from the List<Row>
+    |> list.filter(
+      where: (
+        u,
+      ) => if (u.active) {
+        Some(u)
+      } else {
+        None
+      },
+    )
     |> list.map(transform: (u) => u.name)
   return assert out == ["ana"]
 }

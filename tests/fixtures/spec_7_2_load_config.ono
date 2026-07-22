@@ -1,8 +1,19 @@
-function loadConfig(path: String): Result<Config, ConfigError> {
-  let raw = path |> fs.read |> result.mapErr(to: IoError)?
-  let parsed = raw |> json.parse |> result.mapErr(to: ParseError)?
+// Pipeline / ? illustration (no host fs — pure Result chain).
+import "ono:json"
+import "ono:decode"
+import "ono:result"
+
+type Config = Config(port: Int)
+type ConfigError =
+  | ParseError
+  | BadShape
+
+function loadConfig(raw: String): Result<Config, ConfigError> {
+  let parsed = raw |> json.parse |> result.mapErr(to: (e) => ParseError)?
   let config = parsed
-    |> json.decode(using: decodeConfig)
-    |> result.mapErr(to: BadShape)?
+    |> decode.parse(
+      using: decode.shape(of: Config, fields: { port: decode.int }),
+    )
+    |> result.mapErr(to: (e) => BadShape)?
   return Ok(config)
 }

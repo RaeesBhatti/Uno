@@ -129,22 +129,19 @@ fn spec17_ast_spot_asserts() {
         "decodeUsers value must contain a record literal (fields: {{ name, active }})"
     );
 
-    // Two async functions.
-    let async_fns: Vec<_> = module
+    // Portable §17: sync activeNames + exported main (no async host fetch).
+    let fns: Vec<_> = module
         .decls
         .iter()
         .filter_map(|d| match d {
-            Decl::Function(f) if f.is_async => Some(f.name.name.as_str()),
+            Decl::Function(f) => Some(f.name.name.as_str()),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        async_fns.len(),
-        2,
-        "expected two async functions, got {async_fns:?}"
+    assert!(
+        fns.contains(&"activeNames") && fns.contains(&"main"),
+        "expected activeNames and main, got {fns:?}"
     );
-    assert!(async_fns.contains(&"fetchNames"));
-    assert!(async_fns.contains(&"main"));
 
     // Match containing list patterns and a template with holes somewhere in the module.
     let main = module
@@ -317,24 +314,23 @@ fn let_value(src: &str) -> Expr {
 
 #[test]
 fn await_then_propagate_grouping() {
-    // `await http.get(url: u)?` ≡ Propagate(Await(Call(...)))
-    let e = let_value("let r = await http.get(url: u)?\n");
+    // `await task.map(of: t, transform: f)?` ≡ Propagate(Await(Call(...)))
+    let e = let_value("let r = await task.map(of: t, transform: f)?\n");
     match &e.kind {
         ExprKind::Propagate(inner) => match &inner.kind {
             ExprKind::Await(call) => match &call.kind {
                 ExprKind::Call { callee, args } => {
-                    // http.get
                     match &callee.kind {
                         ExprKind::Field { base, name } => {
-                            assert!(matches!(&base.kind, ExprKind::Var(s) if s == "http"));
-                            assert_eq!(name.name, "get");
+                            assert!(matches!(&base.kind, ExprKind::Var(s) if s == "task"));
+                            assert_eq!(name.name, "map");
                         }
-                        other => panic!("expected Field http.get, got {other:?}"),
+                        other => panic!("expected Field task.map, got {other:?}"),
                     }
-                    assert_eq!(args.len(), 1);
+                    assert_eq!(args.len(), 2);
                     match &args[0] {
-                        Arg::Labeled { label, .. } => assert_eq!(label.name, "url"),
-                        other => panic!("expected labeled url arg, got {other:?}"),
+                        Arg::Labeled { label, .. } => assert_eq!(label.name, "of"),
+                        other => panic!("expected labeled of arg, got {other:?}"),
                     }
                 }
                 other => panic!("expected Call under Await, got {other:?}"),

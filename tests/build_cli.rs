@@ -191,7 +191,6 @@ fn build_spec17_emits() {
         "spec17 must emit\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(out.join("spec17.mjs").is_file());
-    // Prefer running main under node with mocked web/http.
     let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/run_main.mjs");
     let status = Command::new("node")
         .arg(&run_main)
@@ -200,7 +199,7 @@ fn build_spec17_emits() {
         .unwrap();
     assert!(
         status.success(),
-        "spec17 main should complete under mock http"
+        "spec17 main should complete (portable std only)"
     );
 }
 
@@ -209,21 +208,21 @@ fn stdlib_exports_align_with_mjs() {
     // Every value export name in stdlib.rs modules must appear as export in .mjs.
     let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime");
     let pairs = [
-        ("std/bool", &["not", "and", "or"][..]),
+        ("std/bool", &[][..]),
         ("std/int", &["divisionByZero", "toString", "toFloat", "dividedBy", "compare"]),
-        ("std/float", &["nan", "infinity", "toString", "isNaN"]),
-        ("std/string", &["length", "utf16Length", "slice", "compare", "concat", "isEmpty"]),
+        ("std/float", &["nan", "infinity", "toString"]),
+        ("std/string", &["length", "utf16Length", "slice", "compare", "concat"]),
         (
             "std/list",
             &[
-                "map", "filter", "fold", "length", "isEmpty", "sort", "head", "prepend",
-                "append", "contains",
+                "map", "filter", "fold", "length", "sort", "head", "prepend",
+                "append", "find",
             ],
         ),
         ("std/dict", &["get", "insert", "empty"]),
-        ("std/set", &["insert", "contains", "empty"]),
-        ("std/option", &["map", "unwrapOr", "isSome"]),
-        ("std/result", &["map", "mapErr", "isOk"]),
+        ("std/set", &["insert", "find", "empty"]),
+        ("std/option", &["map", "unwrapOr"]),
+        ("std/result", &["map", "mapErr"]),
         ("std/task", &["map", "mapErr"]),
 
         (
@@ -235,7 +234,6 @@ fn stdlib_exports_align_with_mjs() {
         ),
         ("std/json", &["parse", "stringify"]),
         ("std/log", &["info", "warn", "error", "debug"]),
-        ("std/done", &["done"]),
         ("std/uint", &["fromInt", "from", "toInt", "toString"]),
         ("std/bytes", &["empty", "length", "concat", "slice", "fromUtf8", "toUtf8"]),
         ("std/u8", &["fromInt", "toInt", "toString"]),
@@ -243,9 +241,6 @@ fn stdlib_exports_align_with_mjs() {
         ("std/u32", &["fromInt", "toInt", "toString"]),
         ("std/i32", &["fromInt", "toInt", "toString"]),
         ("std/refine", &["intInRange", "uintInRange"]),
-        ("std/fs", &["read", "write", "IoError"]),
-        ("std/timer", &["sleep", "after", "cancel"]),
-        ("web/http", &["get", "json", "HttpError"]),
     ];
     for (mod_path, names) in pairs {
         let file = runtime.join(format!("{mod_path}.mjs"));

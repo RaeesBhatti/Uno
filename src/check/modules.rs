@@ -100,7 +100,7 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
                         span,
                         message: format!("invalid import `{import_path}`: {msg}"),
                         hint: Some(
-                            "examples: `ono:list`, `nodejs:net`, `file:./http`"
+                            "examples: `ono:list`, `nodejs:net`, `file:./http.ono`"
                                 .into(),
                         ),
                     });
@@ -269,12 +269,12 @@ fn clean_path_components(path: &Path) -> PathBuf {
 ///
 /// | Scheme | Example | Resolves to |
 /// |--------|---------|-------------|
-/// | `ono:` | `ono:list`, `ono:web/http` | builtin key `std/list`, `web/http` |
+/// | `ono:` | `ono:list` | builtin key `std/list` (portable language packages only) |
 /// | `nodejs:` | `nodejs:net` | platform package `nodejs/net` under `lib/` |
-/// | `file:` | `file:./http` | filesystem path relative/absolute |
+/// | `file:` | `file:./http.ono` | filesystem path (`.ono` required) |
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ImportSpec {
-    /// Builtin module key (`std/list`, `web/http`).
+    /// Builtin module key (`std/list`).
     Builtin(String),
     /// Platform package id as stored on disk (`nodejs/net`).
     Platform(String),
@@ -294,12 +294,11 @@ fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
     }
     match scheme {
         "ono" => {
-            // `ono:list` → std/list; `ono:web/http` → web/http
-            if rest.starts_with("web/") {
-                Ok(ImportSpec::Builtin(rest.to_string()))
-            } else if rest.contains('/') {
+            // Portable language packages only: `ono:list` → std/list.
+            // Host I/O is `nodejs:*` or user `extern` — not `ono:fs` / `ono:web/…`.
+            if rest.contains('/') {
                 Err(
-                    "ono: packages are `ono:<name>` or `ono:web/…` (no nested std paths)"
+                    "ono: packages are a single name (`ono:list`); host APIs use `nodejs:…` or `file:…`/`extern`"
                         .into(),
                 )
             } else {
@@ -318,7 +317,13 @@ fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
                 || rest.starts_with('/'))
             {
                 return Err(
-                    "file: path must be relative (`file:./http`) or absolute (`file:/…`)"
+                    "file: path must be relative (`file:./http.ono`) or absolute (`file:/…/x.ono`)"
+                        .into(),
+                );
+            }
+            if !rest.ends_with(".ono") {
+                return Err(
+                    "file: path must include the `.ono` extension (`file:./http.ono`)"
                         .into(),
                 );
             }
@@ -338,7 +343,7 @@ fn import_path_is_allowed(import_path: &str) -> bool {
 
 /// Resolve an import path to a stable module path key.
 ///
-/// Written form uses schemes (`ono:list`, `nodejs:net`, `file:./http`).
+/// Written form uses schemes (`ono:list`, `nodejs:net`, `file:./http.ono`).
 /// Internal keys remain `std/list`, filesystem paths, etc. for stdlib / emit.
 pub fn resolve_import_path(importer_key: &str, import_path: &str) -> String {
     match parse_import_spec(import_path) {
@@ -352,14 +357,10 @@ pub fn resolve_import_path(importer_key: &str, import_path: &str) -> String {
             }
         }
         Ok(ImportSpec::File(path_spec)) => {
+            // Extension is required by `parse_import_spec` (`.ono`).
             let importer = Path::new(importer_key);
             let base = importer.parent().unwrap_or_else(|| Path::new("."));
-            let candidate = if path_spec.ends_with(".ono") {
-                base.join(&path_spec)
-            } else {
-                base.join(format!("{path_spec}.ono"))
-            };
-            normalize_path_key(&candidate)
+            normalize_path_key(&base.join(&path_spec))
         }
         Err(_) => {
             // Caller should have rejected; keep previous relative join as last resort.
@@ -550,7 +551,7 @@ pub fn import_binding_name(imp: &Import) -> Option<String> {
 }
 
 /// Binder for a plain import: last path segment of the scheme-specific part.
-/// `ono:list` → `list`, `nodejs:net` → `net`, `file:./http` → `http`.
+/// `ono:list` → `list`, `nodejs:net` → `net`, `file:./http.ono` → `http`.
 fn binding_name_from_import_string(import_path: &str) -> String {
     let rest = import_path
         .split_once(':')
@@ -592,11 +593,14 @@ mod tests {
     #[test]
     fn import_schemes() {
         assert!(import_path_is_allowed("ono:list"));
-        assert!(import_path_is_allowed("ono:web/http"));
+        // Nested ono: paths rejected (host packages are not under ono:).
+        assert!(!import_path_is_allowed("ono:web/http"));
         assert!(import_path_is_allowed("nodejs:net"));
-        assert!(import_path_is_allowed("file:./http"));
-        assert!(import_path_is_allowed("file:../util"));
-        assert!(import_path_is_allowed("file:/abs/mod"));
+        assert!(import_path_is_allowed("file:./http.ono"));
+        assert!(import_path_is_allowed("file:../util.ono"));
+        assert!(import_path_is_allowed("file:/abs/mod.ono"));
+        assert!(!import_path_is_allowed("file:./http"));
+        assert!(!import_path_is_allowed("file:../util"));
         assert!(!import_path_is_allowed("http"));
         assert!(!import_path_is_allowed("./http"));
         assert!(!import_path_is_allowed("std/list"));
@@ -610,7 +614,7 @@ mod tests {
             parse_import_spec("nodejs:net").unwrap(),
             ImportSpec::Platform("nodejs/net".into())
         );
-        assert_eq!(binding_name_from_import_string("file:./http"), "http");
+        assert_eq!(binding_name_from_import_string("file:./http.ono"), "http");
         assert_eq!(binding_name_from_import_string("nodejs:net"), "net");
     }
 }

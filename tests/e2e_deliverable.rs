@@ -58,6 +58,8 @@ fn closed_fixtures() -> Vec<PathBuf> {
     let r = root();
     [
         "tests/fixtures/spec17.ono",
+        "tests/fixtures/spec_4_4_pipelines.ono",
+        "tests/fixtures/spec_7_2_load_config.ono",
         "tests/fixtures/spec_12_1_read_user.ono",
         "tests/fixtures/spec_12_2_extern.ono",
         "tests/fixtures/spec_2_4_leading_pipe_type.ono",
@@ -72,8 +74,6 @@ fn incomplete_fixtures() -> Vec<PathBuf> {
     let r = root();
     [
         "tests/fixtures/spec_2_4_pipeline_continuation.ono",
-        "tests/fixtures/spec_4_4_pipelines.ono",
-        "tests/fixtures/spec_7_2_load_config.ono",
         "tests/fixtures/spec_8_3_let_forms.ono",
         "tests/fixtures/spec_8_4_bind_then_await.ono",
     ]
@@ -303,6 +303,7 @@ fn type_error_cases() -> Vec<(&'static str, &'static str)> {
         ("e0402_cannot_unify.ono", "E0402"),
         ("e0502_module_not_found.ono", "E0502"),
         ("e0502_bare_user_import.ono", "E0502"),
+        ("e0502_file_missing_ext.ono", "E0502"),
         ("e0601_unknown_field.ono", "E0601"),
         ("e0631_single_ctor_payload.ono", "E0631"),
         ("e0632_record_rest.ono", "E0632"),
@@ -318,6 +319,12 @@ fn type_error_cases() -> Vec<(&'static str, &'static str)> {
         ("e0830_bad_main.ono", "E0830"),
         ("e0840_question.ono", "E0840"),
         ("e0841_return.ono", "E0841"),
+        ("e0410_bool_return.ono", "E0410"),
+        ("e0411_nullary_fn.ono", "E0411"),
+        ("e0410_abstract_bool.ono", "E0410"),
+        ("e0410_yes_no.ono", "E0410"),
+        ("e0410_on_off.ono", "E0410"),
+        ("e0410_close_keepalive.ono", "E0410"),
     ]
 }
 
@@ -583,7 +590,7 @@ fn type_dirty_parse_clean_fmt_may_format_r_m7_2() {
     let dir = tmp_dir("type-dirty-fmt");
     let copy = dir.join("e0300.ono");
     // Non-canonical spacing so fmt actually rewrites.
-    std::fs::write(&copy, b"function f():Int{\n  missing\n}\n").unwrap();
+    std::fs::write(&copy, b"function f(unused: Int):Int{\n  missing\n}\n").unwrap();
     let before = std::fs::read(&copy).unwrap();
     let (fc, _, ferr) = run_cli(&["fmt", copy.to_str().unwrap()]);
     assert_eq!(
@@ -610,16 +617,14 @@ fn stdlib_export_alignment_still_holds() {
     // Keep the M6 export alignment invariant as part of the deliverable gate.
     let runtime = root().join("runtime");
     let pairs = [
-        ("std/bool", &["not", "and", "or"][..]),
-        ("std/list", &["map", "filter", "fold", "length"][..]),
-        ("std/result", &["map", "mapErr", "isOk"][..]),
+        ("std/bool", &[][..]),
+        ("std/list", &["map", "filter", "fold", "length", "find"][..]),
+        ("std/result", &["map", "mapErr"][..]),
         ("std/task", &["map", "mapErr"][..]),
-        ("std/done", &["done"][..]),
         ("std/uint", &["fromInt", "from", "toInt"][..]),
         ("std/bytes", &["empty", "length", "concat"][..]),
         ("std/u8", &["fromInt", "toInt"][..]),
         ("std/refine", &["intInRange", "uintInRange"][..]),
-        ("web/http", &["get", "json", "HttpError"][..]),
     ];
     for (mod_path, names) in pairs {
         let file = runtime.join(format!("{mod_path}.mjs"));

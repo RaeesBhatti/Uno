@@ -1,9 +1,24 @@
-function wrapper(): Done {
-  users
-    |> list.filter(where: isActive)
-    |> list.map(transform: displayName)
-    |> list.sort(by: byName)
-  maybeTimer |?> timer.cancel // Option<Timer> → Option<Done>
-  document.query(selector: "#save") |?> element.on(event: Click, handler: save)
-  return config.port |?> net.validatePort |?> net.connect // flattening: stays Option<Conn>
+// Pipeline illustration (no timer/DOM — pure list/option).
+import "ono:list"
+
+function doubleHead(of: List<Int>): Option<Int> {
+  match list.head(of: of) {
+    None => return None,
+    Some(n) => return Some(n * 2),
+  }
+}
+
+function wrapper(unused: Int): Option<Int> {
+  let users = [1, 2, 3]
+    |> list.map(transform: (n) => n + 1)
+    |> list.filter(
+      where: (
+        n,
+      ) => if (n > 2) {
+        Some(n)
+      } else {
+        None
+      },
+    )
+  return doubleHead(of: users)
 }
