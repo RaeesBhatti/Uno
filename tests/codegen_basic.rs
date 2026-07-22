@@ -1,0 +1,295 @@
+//! Codegen unit tests (M6): emit snippets for literals, match, `?`, self-tail,
+//! labeled→positional, records/lists/ADTs.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use ono::ast::Module;
+use ono::check::{self, CallProtocols};
+use ono::codegen::{self, EmitInput, RuntimeLayout};
+use ono::diag::{FileId, SourceFile, SourceFileInput};
+use ono::lexer;
+use ono::parser;
+
+fn parse_check(src: &str) -> (Module, CallProtocols) {
+    let file = SourceFile::new(SourceFileInput {
+        id: FileId(0),
+        name: "t.ono".into(),
+        text: src.into(),
+    })
+    .unwrap();
+    let lexed = lexer::lex(&file);
+    assert!(
+        lexed.diagnostics().is_empty(),
+        "{:?}",
+        lexed.diagnostics()
+    );
+    let parsed = parser::parse(&file, lexed).unwrap();
+    assert!(
+        parsed.diagnostics().is_empty(),
+        "{:?}",
+        parsed.diagnostics()
+    );
+    let checked = check::check_module("t.ono", parsed.module());
+    assert!(
+        !checked.has_errors(),
+        "{:?}",
+        checked.diagnostics()
+    );
+    (parsed.module().clone(), checked.protocols().clone())
+}
+
+fn emit_src(src: &str) -> String {
+    let (module, protocols) = parse_check(src);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("codegen_emit");
+    std::fs::create_dir_all(&out).unwrap();
+    let runtime_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime");
+    let runtime_out = out.join("runtime");
+    // Ensure runtime exists for path resolution (copy once).
+    if !runtime_out.join("ono_runtime.mjs").is_file() {
+        codegen::copy_runtime_into(&out, &runtime_src).unwrap();
+    }
+    let runtime = RuntimeLayout {
+        source_root: runtime_src,
+        out_runtime: runtime_out,
+    };
+    let output_path = out.join("t.mjs");
+    let source_path = PathBuf::from("t.ono");
+    let user = HashMap::new();
+    let result = codegen::emit_module(EmitInput {
+        module_path: "t.ono",
+        source_path: &source_path,
+        output_path: &output_path,
+        module: &module,
+        protocols: &protocols,
+        user_module_outputs: &user,
+        runtime: &runtime,
+    })
+    .unwrap();
+    result.source
+}
+
+#[test]
+fn emit_literals_and_list() {
+    let js = emit_src(
+        r#"
+export function main(): Done {
+  let xs = [1, 2, 3]
+  let s = "hi"
+  let b = true
+  return done()
+}
+"#,
+    );
+    assert!(js.contains("__ono.list"), "{js}");
+    assert!(js.contains("\"hi\""), "{js}");
+    assert!(js.contains("true"), "{js}");
+    assert!(js.contains("export function main"), "{js}");
+}
+
+#[test]
+fn emit_match_and_option() {
+    let js = emit_src(
+        r#"
+export function describe(of: Option<Int>): String {
+  match of {
+    None => return "none",
+    Some(n) => return "some",
+  }
+}
+"#,
+    );
+    assert!(js.contains(".tag === \"None\"") || js.contains("tag === \"None\""), "{js}");
+    assert!(js.contains("Some") || js.contains("tag"), "{js}");
+}
+
+#[test]
+fn emit_question_uses_prop() {
+    let js = emit_src(
+        r#"
+export function unwrap(of: Result<Int, String>): Result<Int, String> {
+  let x = of?
+  return Ok(x)
+}
+"#,
+    );
+    assert!(js.contains("__ono.prop"), "{js}");
+    assert!(js.contains("__ono_prop"), "{js}");
+}
+
+#[test]
+fn emit_self_tail_uses_while() {
+    let js = emit_src(
+        r#"
+export function sum(of: List<Int>, acc: Int): Int {
+  match of {
+    [] => return acc,
+    [x, ...rest] => return sum(of: rest, acc: acc + x),
+  }
+}
+"#,
+    );
+    assert!(js.contains("while (true)"), "{js}");
+    assert!(js.contains("continue"), "{js}");
+}
+
+#[test]
+fn emit_string_plus_uses_num_add() {
+    let js = emit_src(
+        r#"
+export function greet(name: String): String { return "hello " + name }
+"#,
+    );
+    // Same helper as Int+; runtime branches on string (§4.3).
+    assert!(js.contains("__ono.numAdd"), "{js}");
+}
+
+#[test]
+fn emit_labeled_call_positional() {
+    let js = emit_src(
+        r#"
+import "ono:list"
+
+export function go(xs: List<Int>): Int { return list.length(of: xs) }
+"#,
+    );
+    // length(of: xs) → positional length(xs); module field access may parenthesize.
+    assert!(
+        (js.contains("list.length(") || js.contains(").length(")) && js.contains("xs"),
+        "{js}"
+    );
+}
+
+#[test]
+fn emit_strips_tests() {
+    let js = emit_src(
+        r#"
+export function f(): Int { return 1 }
+
+test "skipped" { return assert true }
+"#,
+    );
+    assert!(!js.contains("skipped"), "{js}");
+    assert!(!js.contains("assert true"), "{js}");
+}
+
+#[test]
+fn emit_adt_single_and_multi() {
+    let js = emit_src(
+        r#"
+type Point = Point(x: Int, y: Int)
+type Opt =
+  | Present(Int)
+  | Missing
+
+export function origin(): Point { return Point(x: 0, y: 0) }
+
+export function miss(): Opt { return Missing }
+"#,
+    );
+    // Single-ctor: record (no tag helper shapeCtor with tag) — Point uses record.
+    assert!(js.contains("function Point"), "{js}");
+    assert!(js.contains("Missing") || js.contains("nullaryCtor"), "{js}");
+}
+
+#[test]
+fn emit_record_frozen() {
+    let js = emit_src(
+        r#"
+export function p(): { x: Int, y: Int } { return { x: 1, y: 2 } }
+"#,
+    );
+    assert!(js.contains("__ono.record"), "{js}");
+}
+
+#[test]
+fn emit_strips_type_only_named_imports() {
+    // Abstract / ADT type names erase at runtime; only ctors need ESM bindings.
+    // Emitting `import { DivisionByZero }` would fail under node (no such export).
+    let js = emit_src(
+        r#"
+import { type DivisionByZero } from "ono:int"
+import "ono:int"
+
+export function go(): DivisionByZero { return int.divisionByZero }
+"#,
+    );
+    assert!(
+        !js.contains("import { DivisionByZero }") && !js.contains("{ DivisionByZero }"),
+        "type-only import must not emit a JS binding:\n{js}"
+    );
+    assert!(js.contains("std/int"), "{js}");
+}
+
+#[test]
+fn named_ctor_import_from_user_module_builds() {
+    // Multi-file named constructor import must load + emit + run under node.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "named_ctor_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("shapes.ono"),
+        r#"export type Shape =
+  | Circle(radius: Float)
+  | Rect(w: Float, h: Float)
+
+export function area(of: Shape): Float {
+  match of {
+    Circle(radius: r) => return 3.14 * r * r,
+    Rect(w: w, h: h) => return w * h,
+  }
+}
+"#,
+    )
+    .unwrap();
+    let use_path = dir.join("use.ono");
+    std::fs::write(
+        &use_path,
+        r#"import { Circle } from "file:./shapes"
+import "file:./shapes"
+import "ono:log"
+
+export function main(): Done {
+  let s = Circle(radius: 2.0)
+  assert shapes.area(of: s) > 0.0
+  log.info(message: "named ok")
+  return done()
+}
+"#,
+    )
+    .unwrap();
+    let out = dir.join("out");
+    use std::ffi::OsString;
+    let args: Vec<OsString> = vec![
+        "build".into(),
+        use_path.as_os_str().to_os_string(),
+        "--out".into(),
+        out.as_os_str().to_os_string(),
+    ];
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = ono::cli::run(ono::cli::CliInvocation {
+        args: &args,
+        io: ono::cli::CliIo {
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        },
+    });
+    assert_eq!(
+        code,
+        0,
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/run_main.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&run_main)
+        .arg(out.join("use.mjs"))
+        .status()
+        .expect("node");
+    assert!(status.success(), "node failed: {status:?}");
+}

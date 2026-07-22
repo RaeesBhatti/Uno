@@ -1,0 +1,33 @@
+// Tail-recursive sum — must not stack overflow with self-tail → while.
+import "ono:list"
+import "ono:log"
+
+function sum(of: List<Int>, acc: Int): Int {
+  match of {
+    [] => return acc,
+    [x, ...rest] => return sum(of: rest, acc: acc + x),
+  }
+}
+
+function range(from: Int, to: Int, acc: List<Int>): List<Int> {
+  if (from >= to) {
+    return acc
+  } else {
+    return range(
+      from: from + 1,
+      to: to,
+      acc: list.prepend(item: from, onto: acc),
+    )
+  }
+}
+
+export function main(): Done {
+  // Depth must exceed V8's recursion limit without self-tail → while
+  // (node overflows recursive list sum around ~8k frames on this host).
+  let xs = range(from: 0, to: 10000, acc: [])
+  let total = sum(of: xs, acc: 0)
+  // 0..9999 sum = 9999*10000/2 = 49995000
+  assert total == 49995000
+  log.info(message: "tail ok")
+  return done()
+}

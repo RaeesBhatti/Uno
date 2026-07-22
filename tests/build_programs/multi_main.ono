@@ -1,0 +1,9 @@
+// Multi-file: helper.ono is imported via a path.
+import "file:./helper"
+import "ono:log"
+
+export function main(): Done {
+  assert helper.double(of: 21) == 42
+  log.info(message: "multi ok")
+  return done()
+}

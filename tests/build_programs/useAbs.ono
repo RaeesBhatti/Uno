@@ -1,0 +1,10 @@
+import "file:./userid"
+import { type UserId } from "file:./userid"
+import "ono:log"
+
+export function main(): Done {
+  let x = userid.wrap(of: 1)
+  assert userid.unwrap(of: x) == 1
+  log.info(message: "abs ok")
+  return done()
+}

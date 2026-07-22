@@ -1,0 +1,18 @@
+import "ono:json"
+import "ono:log"
+import "ono:result"
+
+export function main(): Done {
+  let raw = "[1, 2, 3]"
+  let parsed = json.parse(of: raw)
+  match parsed {
+    Ok(v) => {
+      let s = json.stringify(of: v)
+      assert s == "[1,2,3]"
+      done()
+    },
+    Err(_) => assert false,
+  }
+  log.info(message: "json ok")
+  return done()
+}

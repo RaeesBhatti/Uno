@@ -1,0 +1,1 @@
+export function double(of: Int): Int { return of * 2 }

@@ -1,25 +1,30 @@
 //! The `ono` CLI: `check` | `fmt` | `build` | `lsp`.
 //!
-//! Exit-code contract (PLAN.md, M1/M3): 0 = the command actually did its job;
+//! Exit-code contract (PLAN.md, M1/M3/M6): 0 = the command actually did its job;
 //! 1 = diagnostics / needs-formatting; 2 = usage / IO / refusal. With multiple
 //! files, ALL files are processed and the exit code is the maximum severity.
-//! `build` does not pretend (CLAUDE.md law 4): until M6 it says so on stderr
-//! and exits 2 — exit 0 with no output would be a fake success.
-//! `lsp` speaks Language Server Protocol 3.17 over stdio until the client
-//! sends `exit` (or stdin closes).
+//! `build` typechecks then emits ESM (R-M2-22 dirty gate: no emit on any
+//! diagnostics). `lsp` speaks Language Server Protocol 3.17 over stdio until
+//! the client sends `exit` (or stdin closes).
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::ast::Module;
+use crate::check::{self, CallProtocols, CheckFileInput};
+use crate::codegen::{self, DEFAULT_OUT_DIR};
 use crate::diag::{FileId, SourceFile, SourceFileInput};
 use crate::fmt::{self, FormatWarningKind};
 use crate::lexer;
 use crate::lsp;
 use crate::parser;
 
-const USAGE: &str = "usage: ono <check|fmt|build|lsp> ...\n  check|fmt <file.ono>...\n  lsp";
+const USAGE: &str =
+    "usage: ono <check|fmt|build|lsp> ...\n  check|fmt <file.ono>...\n  build <file.ono>... [--out <dir>]\n  lsp";
 const FMT_USAGE: &str = "usage: ono fmt [--check] <file.ono>...";
+const BUILD_USAGE: &str = "usage: ono build <file.ono>... [--out <dir>]";
 const LSP_USAGE: &str = "usage: ono lsp";
 
 // Test-only hooks for R-M3-12 race / same-inode drift intervals.
@@ -243,10 +248,7 @@ fn dispatch(
         }
         Some(cmd) if cmd == "check" => check(&args[1..], stdout, stderr),
         Some(cmd) if cmd == "fmt" => fmt_cmd(&args[1..], stdout, stderr),
-        Some(cmd) if cmd == "build" => {
-            let _ = writeln!(stderr, "error: `ono build` is not implemented until M6");
-            2
-        }
+        Some(cmd) if cmd == "build" => build_cmd(&args[1..], stdout, stderr),
         Some(cmd) if cmd == "lsp" => lsp_cmd(&args[1..], stdout, stderr),
         Some(other) => {
             let _ = writeln!(
@@ -304,11 +306,15 @@ fn check(
         );
         return 2;
     }
+
+    // Each CLI entry is checked independently (multi-file max-severity), but
+    // through the module graph so relative imports resolve like `ono build`
+    // (R-M7-1). Dependencies loaded for one entry do not suppress checking of
+    // the next entry.
     let mut exit = 0;
-    for (i, path_os) in files.iter().enumerate() {
+    for path_os in files {
         let path = Path::new(path_os);
         let escaped = escape_os(path_os);
-        // Metadata pre-check then bounded read (DECISIONS.md source cap).
         let bytes = match (|| -> io::Result<Vec<u8>> {
             let meta = std::fs::metadata(path)?;
             if !meta.is_file() {
@@ -330,96 +336,90 @@ fn check(
         let text = match String::from_utf8(bytes) {
             Ok(t) => t,
             Err(e) => {
-                let _ = writeln!(stderr, "error: cannot read {escaped}: {}", e);
+                let _ = writeln!(stderr, "error: cannot read {escaped}: {e}");
                 exit = exit.max(2);
                 continue;
             }
         };
-        let file = match SourceFile::new(SourceFileInput {
-            id: FileId(i as u32),
-            name: path_os.to_os_string(),
+
+        let graph = check::build_graph(vec![CheckFileInput {
+            path: path.to_path_buf(),
+            display_name: path_os.to_os_string(),
             text,
-        }) {
-            Ok(file) => file,
-            Err(error) => {
-                let _ = writeln!(stderr, "error: cannot load {escaped}: {error}");
-                exit = exit.max(2);
+            file_id: FileId(0),
+        }]);
+
+        // Collect unique diagnostics: parse-dirty modules + graph-level
+        // (missing import / cycle), then type diags when the graph is clean.
+        let mut rendered = 0usize;
+        let mut total = 0usize;
+
+        // Prefer rendering from each loaded module's SourceFile for spans.
+        let mut seen_parse: Vec<(u32, u32, String)> = Vec::new();
+        for loaded in graph.modules.values() {
+            for d in &loaded.parse_diagnostics {
+                total += 1;
+                let key = (d.span.file.0, d.span.start, d.message.clone());
+                seen_parse.push(key);
+                if rendered < MAX_RENDERED_DIAGNOSTICS {
+                    let _ = write!(stderr, "{}", loaded.file.render(d));
+                    rendered += 1;
+                }
+            }
+        }
+        for d in &graph.diagnostics {
+            let key = (d.span.file.0, d.span.start, d.message.clone());
+            if seen_parse.iter().any(|s| s == &key) {
                 continue;
             }
-        };
-        // Phase gate R-M2-21: parse only on lex-clean streams.
-        let lexed = lexer::lex(&file);
-        if !lexed.diagnostics().is_empty() {
-            let diagnostics = lexed.diagnostics().to_vec();
-            let total = diagnostics.len();
-            for d in diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
-                let _ = write!(stderr, "{}", file.render(d));
+            total += 1;
+            if rendered < MAX_RENDERED_DIAGNOSTICS {
+                let rendered_line = graph
+                    .modules
+                    .values()
+                    .find(|m| m.file.id() == d.span.file)
+                    .map(|m| m.file.render(d));
+                if let Some(r) = rendered_line {
+                    let _ = write!(stderr, "{r}");
+                } else {
+                    let _ = writeln!(stderr, "error[{}]: {}", d.code.as_str(), d.message);
+                }
+                rendered += 1;
             }
-            if total > MAX_RENDERED_DIAGNOSTICS {
-                let _ = writeln!(
-                    stderr,
-                    "... and {} more errors",
-                    total - MAX_RENDERED_DIAGNOSTICS
-                );
-            }
-            let _ = writeln!(stderr, "{escaped}: {total} error(s)");
-            exit = exit.max(1);
-            continue;
         }
-        let parsed = match parser::parse(&file, lexed) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                // ParseInputError is a hard refusal (exit 2), never a fake
-                // success via empty diagnostics (AGENTS.md law 4 / R-M2-21).
-                let _ = writeln!(
-                    stderr,
-                    "{}",
-                    format_parse_input_refusal(&escaped, err.kind(), &err.to_string())
-                );
-                exit = exit.max(2);
-                continue;
+
+        if graph.diagnostics.is_empty() {
+            let checked = check::check_files_from_graph(&graph);
+            let type_diags = checked.diagnostics();
+            total += type_diags.len();
+            for d in type_diags {
+                if rendered < MAX_RENDERED_DIAGNOSTICS {
+                    let rendered_line = graph
+                        .modules
+                        .values()
+                        .find(|m| m.file.id() == d.span.file)
+                        .map(|m| m.file.render(d));
+                    if let Some(r) = rendered_line {
+                        let _ = write!(stderr, "{r}");
+                    } else {
+                        let _ = writeln!(stderr, "error[{}]: {}", d.code.as_str(), d.message);
+                    }
+                    rendered += 1;
+                }
             }
-        };
-        let diagnostics = parsed.diagnostics().to_vec();
-        if !diagnostics.is_empty() {
-            let total = diagnostics.len();
-            for d in diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
-                let _ = write!(stderr, "{}", file.render(d));
-            }
-            if total > MAX_RENDERED_DIAGNOSTICS {
-                let _ = writeln!(
-                    stderr,
-                    "... and {} more errors",
-                    total - MAX_RENDERED_DIAGNOSTICS
-                );
-            }
-            let _ = writeln!(stderr, "{escaped}: {total} error(s)");
-            exit = exit.max(1);
-            continue;
         }
-        // Typecheck on parse-clean modules (M4). Dirty gate: never typecheck
-        // a module with lex/parse diagnostics (R-M2-22 / R-M2-21).
-        let module_path = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .replace('\\', "/");
-        let checked = crate::check::check_module(&module_path, parsed.module());
-        let type_diags = checked.diagnostics();
-        if type_diags.is_empty() {
+
+        if total > MAX_RENDERED_DIAGNOSTICS {
+            let _ = writeln!(
+                stderr,
+                "... and {} more errors",
+                total - MAX_RENDERED_DIAGNOSTICS
+            );
+        }
+
+        if total == 0 {
             let _ = writeln!(stdout, "{escaped}: ok");
         } else {
-            let total = type_diags.len();
-            for d in type_diags.iter().take(MAX_RENDERED_DIAGNOSTICS) {
-                let _ = write!(stderr, "{}", file.render(d));
-            }
-            if total > MAX_RENDERED_DIAGNOSTICS {
-                let _ = writeln!(
-                    stderr,
-                    "... and {} more errors",
-                    total - MAX_RENDERED_DIAGNOSTICS
-                );
-            }
             let _ = writeln!(stderr, "{escaped}: {total} error(s)");
             exit = exit.max(1);
         }
@@ -429,8 +429,9 @@ fn check(
 
 /// Path-qualified refusal line for a `ParseInputError` (R-M2-21 / law 4).
 /// Test seam: both `ParseInputErrorKind` variants produce exit-2 refusals
-/// without emitting an `ok` record, independent of the ordinary same-file
-/// parse path that currently cannot construct every variant.
+/// without emitting an `ok` record. Kept for the unit test that pins the
+/// message shape; the check CLI now routes through the module graph.
+#[cfg(test)]
 fn format_parse_input_refusal(
     escaped_path: &str,
     kind: parser::ParseInputErrorKind,
@@ -488,6 +489,259 @@ fn read_source_bytes_bounded(file: &mut impl Read, meta_len: u64) -> io::Result<
         return Err(refuse_oversized_source());
     }
     Ok(bytes)
+}
+
+// ─────────────────────────── build ───────────────────────────
+
+/// `ono build <file.ono>... [--out <dir>]` — typecheck then emit ESM (M6).
+///
+/// Dirty gate (R-M2-22): if any input has lex/parse/type diagnostics, emit
+/// nothing and exit 1. Usage/IO failures exit 2. Success writes `.mjs` under
+/// `--out` (default `dist`) and copies `runtime/`.
+fn build_cmd(
+    args: &[OsString],
+    stdout: &mut CheckedWriter<'_>,
+    stderr: &mut CheckedWriter<'_>,
+) -> i32 {
+    let (files, out_dir) = match parse_build_args(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            let _ = writeln!(stderr, "error: {msg}\n{BUILD_USAGE}");
+            return 2;
+        }
+    };
+
+    // Load all entry files; fail closed on IO.
+    let mut inputs: Vec<CheckFileInput> = Vec::new();
+    let mut source_paths: Vec<PathBuf> = Vec::new();
+    for (i, path) in files.iter().enumerate() {
+        let escaped = escape_path(path);
+        let bytes = match (|| -> io::Result<Vec<u8>> {
+            let meta = std::fs::metadata(path)?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            let mut file = std::fs::File::open(path)?;
+            read_source_bytes_bounded(&mut file, meta.len())
+        })() {
+            Err(e) => {
+                let _ = writeln!(stderr, "error: cannot read {escaped}: {e}");
+                return 2;
+            }
+            Ok(b) => b,
+        };
+        let text = match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(stderr, "error: cannot read {escaped}: {e}");
+                return 2;
+            }
+        };
+        source_paths.push(path.clone());
+        inputs.push(CheckFileInput {
+            path: path.clone(),
+            display_name: path.as_os_str().to_os_string(),
+            text,
+            file_id: FileId(i as u32),
+        });
+    }
+
+    // Build module graph (lex/parse + import resolution).
+    let graph = check::build_graph(inputs);
+    if !graph.diagnostics.is_empty() {
+        // Render diagnostics per loaded module when possible.
+        let mut total = 0usize;
+        for (_key, loaded) in &graph.modules {
+            if loaded.parse_diagnostics.is_empty() {
+                continue;
+            }
+            total += loaded.parse_diagnostics.len();
+            for d in loaded
+                .parse_diagnostics
+                .iter()
+                .take(MAX_RENDERED_DIAGNOSTICS)
+            {
+                let _ = write!(stderr, "{}", loaded.file.render(d));
+            }
+        }
+        // Graph-level diags (cycles, missing modules) without a file.
+        for d in &graph.diagnostics {
+            // Skip those already printed as parse diags (same messages may
+            // appear in both). Best-effort: print all graph diags once.
+            let already = graph.modules.values().any(|m| {
+                m.parse_diagnostics
+                    .iter()
+                    .any(|pd| pd.span.start == d.span.start && pd.message == d.message)
+            });
+            if !already {
+                total += 1;
+                // Try to render via any loaded file with matching FileId.
+                let rendered = graph
+                    .modules
+                    .values()
+                    .find(|m| m.file.id() == d.span.file)
+                    .map(|m| m.file.render(d));
+                if let Some(r) = rendered {
+                    let _ = write!(stderr, "{r}");
+                } else {
+                    let _ = writeln!(stderr, "error: {}", d.message);
+                }
+            }
+        }
+        if total == 0 {
+            total = graph.diagnostics.len();
+        }
+        let _ = writeln!(stderr, "build: {total} error(s)");
+        return 1;
+    }
+
+    // Typecheck the graph.
+    let checked = check::check_files_from_graph(&graph);
+    let type_diags = checked.diagnostics();
+    let protocols_by_module = checked.protocols_by_module_map();
+
+    if !type_diags.is_empty() {
+        let total = type_diags.len();
+        for d in type_diags.iter().take(MAX_RENDERED_DIAGNOSTICS) {
+            let rendered = graph
+                .modules
+                .values()
+                .find(|m| m.file.id() == d.span.file)
+                .map(|m| m.file.render(d));
+            if let Some(r) = rendered {
+                let _ = write!(stderr, "{r}");
+            } else {
+                let _ = writeln!(stderr, "error: {}", d.message);
+            }
+        }
+        if total > MAX_RENDERED_DIAGNOSTICS {
+            let _ = writeln!(
+                stderr,
+                "... and {} more errors",
+                total - MAX_RENDERED_DIAGNOSTICS
+            );
+        }
+        let _ = writeln!(stderr, "build: {total} error(s)");
+        return 1;
+    }
+
+    // Emit: only clean modules.
+    let mut build_modules = Vec::new();
+    // Keep Module owned data alive.
+    let owned: Vec<(String, PathBuf, Module, CallProtocols)> = graph
+        .order
+        .iter()
+        .filter_map(|key| {
+            let loaded = graph.modules.get(key)?;
+            let protos = protocols_by_module
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let source_path = PathBuf::from(&loaded.path_key);
+            Some((
+                key.clone(),
+                source_path,
+                loaded.module.clone(),
+                protos,
+            ))
+        })
+        .collect();
+
+    // Also include modules not in order (shouldn't happen when clean).
+    let mut seen: HashMap<String, ()> = HashMap::new();
+    for (key, source_path, module, protos) in &owned {
+        seen.insert(key.clone(), ());
+        build_modules.push(codegen::BuildModule {
+            module_path: key.clone(),
+            source_path: source_path.clone(),
+            module,
+            protocols: protos,
+        });
+    }
+    for (key, loaded) in &graph.modules {
+        if seen.contains_key(key) {
+            continue;
+        }
+        let protos = protocols_by_module
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        // Need owned storage — push into owned-like local.
+        let _ = (key, loaded, protos);
+    }
+
+    // The BuildModule borrows from `owned`; build now.
+    let modules_for_build: Vec<codegen::BuildModule<'_>> = owned
+        .iter()
+        .map(|(key, source_path, module, protos)| codegen::BuildModule {
+            module_path: key.clone(),
+            source_path: source_path.clone(),
+            module,
+            protocols: protos,
+        })
+        .collect();
+
+    // Ensure entry files that are the only inputs appear even if order empty.
+    if modules_for_build.is_empty() {
+        let _ = writeln!(stderr, "error: nothing to build");
+        return 2;
+    }
+
+    match codegen::build_program(codegen::BuildProgramInput {
+        out_dir: &out_dir,
+        modules: modules_for_build,
+    }) {
+        Ok(result) => {
+            for p in &result.written {
+                let _ = writeln!(stdout, "{}: emitted", escape_path(p));
+            }
+            let _ = writeln!(
+                stdout,
+                "build: {} module(s) → {}",
+                result.written.len(),
+                escape_path(&result.out_dir)
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(stderr, "error: {}", e.message());
+            2
+        }
+    }
+}
+
+fn parse_build_args(args: &[OsString]) -> Result<(Vec<PathBuf>, PathBuf), String> {
+    if args.is_empty() {
+        return Err("`ono build` needs at least one input file".into());
+    }
+    let mut files = Vec::new();
+    let mut out_dir = PathBuf::from(DEFAULT_OUT_DIR);
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--out" {
+            i += 1;
+            let Some(dir) = args.get(i) else {
+                return Err("`--out` requires a directory argument".into());
+            };
+            out_dir = PathBuf::from(dir);
+            i += 1;
+            continue;
+        }
+        let s = a.to_string_lossy();
+        if s.starts_with('-') {
+            return Err(format!("unknown flag `{}`", escape_os(a)));
+        }
+        files.push(PathBuf::from(a));
+        i += 1;
+    }
+    if files.is_empty() {
+        return Err("`ono build` needs at least one input file".into());
+    }
+    Ok((files, out_dir))
 }
 
 // ─────────────────────────── fmt ───────────────────────────

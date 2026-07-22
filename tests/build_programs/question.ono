@@ -1,0 +1,27 @@
+import "ono:log"
+
+function mayFail(flag: Bool): Result<Int, String> {
+  if (flag) {
+    return Ok(42)
+  } else {
+    return Err("nope")
+  }
+}
+
+function pipeline(flag: Bool): Result<Int, String> {
+  let x = mayFail(flag: flag)?
+  return Ok(x + 1)
+}
+
+export function main(): Done {
+  match pipeline(flag: true) {
+    Ok(n) => assert n == 43,
+    Err(_) => assert false,
+  }
+  match pipeline(flag: false) {
+    Ok(_) => assert false,
+    Err(e) => assert e == "nope",
+  }
+  log.info(message: "question ok")
+  return done()
+}
