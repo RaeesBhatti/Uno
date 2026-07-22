@@ -6,5 +6,5 @@ type Token = { hash: String, expires: Int }
 
 function demo(r: Token): Int {
   let { hash, expires } = r
-  expires
+  return expires
 }

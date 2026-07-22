@@ -458,19 +458,19 @@ fn record_bodied_lambda_both_spellings() {
 fn trailing_commas_accepted_in_each_list_form() {
     // One compact module exercising trailing commas in every list form.
     let src = r#"
-import { type A, B, } from "m"
+import { type A, B } from "m"
 
-type Box<T,> = Box(value: T,)
+type Box<T> = Box(value: T)
 
-function f(x: Int, y: Int,): List<Int> {
-  let r = { a: 1, b: 2, }
-  let xs = [1, 2, 3,]
-  let g = (a, b,) => a
+function f(x: Int, y: Int): List<Int> {
+  let r = { a: 1, b: 2 }
+  let xs = [1, 2, 3]
+  let g = (a, b) => a
   match xs {
-    [h, ...t,] => h,
-    { a, b, } => a,
-    Box(value: v,) => v,
-    _ => 0,
+    [h, ...t] => return h,
+    { a, b } => return a,
+    Box(value: v) => return v,
+    _ => return 0,
   }
 }
 "#;

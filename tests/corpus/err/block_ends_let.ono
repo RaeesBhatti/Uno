@@ -1,3 +1,3 @@
-function f(): Nil {
+function f(): Done {
   let x = 1
 }

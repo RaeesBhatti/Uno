@@ -43,7 +43,7 @@ fn e0801_bool_missing_false() {
     let src = r#"
 function f(x: Bool): Int {
   match x {
-    true => 1,
+    true => return 1,
   }
 }
 "#;
@@ -56,8 +56,8 @@ fn bool_true_false_exhaustive() {
         r#"
 function f(x: Bool): Int {
   match x {
-    true => 1,
-    false => 0,
+    true => return 1,
+    false => return 0,
   }
 }
 "#,
@@ -69,7 +69,7 @@ fn e0801_option_missing_none() {
     let src = r#"
 function f(x: Option<Int>): Int {
   match x {
-    Some(n) => n,
+    Some(n) => return n,
   }
 }
 "#;
@@ -82,8 +82,8 @@ fn option_exhaustive_ok() {
         r#"
 function f(x: Option<Int>): Int {
   match x {
-    None => 0,
-    Some(n) => n,
+    None => return 0,
+    Some(n) => return n,
   }
 }
 "#,
@@ -97,9 +97,9 @@ type Plan =
   | Free
   | Pro(seats: Int)
 
-function f(p: Plan): Nil {
+function f(p: Plan): Done {
   match p {
-    Free => Nil,
+    Free => return done(),
   }
 }
 "#;
@@ -116,8 +116,8 @@ type Plan =
 
 function f(p: Plan): Int {
   match p {
-    Free => 0,
-    Pro(seats) => seats,
+    Free => return 0,
+    Pro(seats) => return seats,
   }
 }
 "#,
@@ -129,8 +129,8 @@ fn guarded_arm_does_not_count() {
     let src = r#"
 function f(x: Bool): Int {
   match x {
-    true if true => 1,
-    false => 0,
+    true if true => return 1,
+    false => return 0,
   }
 }
 "#;
@@ -143,8 +143,8 @@ fn e0801_int_needs_wildcard() {
     let src = r#"
 function f(x: Int): Int {
   match x {
-    0 => 0,
-    1 => 1,
+    0 => return 0,
+    1 => return 1,
   }
 }
 "#;
@@ -157,8 +157,8 @@ fn int_with_wildcard_ok() {
         r#"
 function f(x: Int): Int {
   match x {
-    0 => 0,
-    _ => 1,
+    0 => return 0,
+    _ => return 1,
   }
 }
 "#,
@@ -170,8 +170,8 @@ fn e0801_list_missing_rest() {
     let src = r#"
 function f(xs: List<Int>): Int {
   match xs {
-    [] => 0,
-    [x] => x,
+    [] => return 0,
+    [x] => return x,
   }
 }
 "#;
@@ -184,8 +184,8 @@ fn list_empty_and_rest_ok() {
         r#"
 function f(xs: List<Int>): Int {
   match xs {
-    [] => 0,
-    [x, ...rest] => x,
+    [] => return 0,
+    [x, ...rest] => return x,
   }
 }
 "#,
@@ -197,8 +197,8 @@ fn e0802_redundant_after_wildcard() {
     let src = r#"
 function f(x: Int): Int {
   match x {
-    _ => 0,
-    1 => 1,
+    _ => return 0,
+    1 => return 1,
   }
 }
 "#;
@@ -211,8 +211,8 @@ function f(x: Int): Int {
 fn e0810_function_field_not_comparable() {
     let src = r#"
 function f(): Bool {
-  let handlers = { onClick: (x: Int) => Nil }
-  handlers == handlers
+  let handlers = { onClick: (x: Int) => done() }
+  return handlers == handlers
 }
 "#;
     assert!(has_code(src, Code::E0810), "text:\n{}", diag_text(src));
@@ -226,13 +226,9 @@ function f(): Bool {
 #[test]
 fn e0810_task_not_comparable() {
     let src = r#"
-async function work(): Task<Int, String> {
-  Ok(1)
-}
+async function work(): Task<Int, String> { return Ok(1) }
 
-function f(): Bool {
-  work() == work()
-}
+function f(): Bool { return work() == work() }
 "#;
     assert!(has_code(src, Code::E0810), "text:\n{}", diag_text(src));
 }
@@ -241,23 +237,7 @@ function f(): Bool {
 fn comparable_int_ok() {
     check_ok(
         r#"
-function f(): Bool {
-  1 == 2
-}
-"#,
-    );
-}
-
-#[test]
-fn cell_identity_comparable_ok() {
-    check_ok(
-        r#"
-import "std/cell"
-
-function f(): Bool {
-  let c = cell.new(of: 1)
-  c == c
-}
+function f(): Bool { return 1 == 2 }
 "#,
     );
 }
@@ -267,9 +247,7 @@ function f(): Bool {
 #[test]
 fn e0811_dict_float_key() {
     let src = r#"
-function f(d: Dict<Float, Int>): Int {
-  0
-}
+function f(d: Dict<Float, Int>): Int { return 0 }
 "#;
     assert!(has_code(src, Code::E0811), "codes: {:?}", codes(src));
 }
@@ -277,9 +255,7 @@ function f(d: Dict<Float, Int>): Int {
 #[test]
 fn e0811_set_float_element() {
     let src = r#"
-function f(s: Set<Float>): Int {
-  0
-}
+function f(s: Set<Float>): Int { return 0 }
 "#;
     assert!(has_code(src, Code::E0811), "codes: {:?}", codes(src));
 }
@@ -288,9 +264,7 @@ function f(s: Set<Float>): Int {
 fn dict_string_key_ok() {
     check_ok(
         r#"
-function f(d: Dict<String, Int>): Int {
-  0
-}
+function f(d: Dict<String, Int>): Int { return 0 }
 "#,
     );
 }
@@ -301,9 +275,7 @@ fn abstract_int_key_ok() {
         r#"
 type UserId = Int
 
-function f(d: Dict<UserId, String>): Int {
-  0
-}
+function f(d: Dict<UserId, String>): Int { return 0 }
 "#,
     );
 }
@@ -315,9 +287,7 @@ fn e0820_template_hole_user_type() {
     let src = r#"
 type User = User(name: String)
 
-function f(u: User): String {
-  `hello ${u}`
-}
+function f(u: User): String { return `hello ${u}` }
 "#;
     assert!(has_code(src, Code::E0820), "text:\n{}", diag_text(src));
 }
@@ -331,7 +301,7 @@ function f(): String {
   let b = true
   let s = "x"
   let fl = 1.5
-  `${s} ${n} ${fl} ${b}`
+  return `${s} ${n} ${fl} ${b}`
 }
 "#,
     );
@@ -342,12 +312,10 @@ fn custom_template_tag_ok() {
     check_ok(
         r#"
 function sql(parts: List<String>, holes: List<String>): String {
-  "query"
+  return "query"
 }
 
-function f(): String {
-  sql`select ${"x"}`
-}
+function f(): String { return sql`select ${"x"}` }
 "#,
     );
 }
@@ -357,9 +325,7 @@ function f(): String {
 #[test]
 fn e0830_main_wrong_return() {
     let src = r#"
-export function main(): Int {
-  0
-}
+export function main(): Int { return 0 }
 "#;
     assert!(has_code(src, Code::E0830), "codes: {:?}", codes(src));
 }
@@ -367,20 +333,17 @@ export function main(): Int {
 #[test]
 fn e0830_main_with_params() {
     let src = r#"
-export function main(x: Int): Nil {
-  Nil
-}
+export function main(x: Int): Done { return done() }
 "#;
     assert!(has_code(src, Code::E0830), "codes: {:?}", codes(src));
 }
 
 #[test]
-fn main_nil_ok() {
+fn main_done_ok() {
     check_ok(
         r#"
-export function main(): Nil {
-  Nil
-}
+import "ono:done"
+export function main(): Done { return done() }
 "#,
     );
 }
@@ -389,9 +352,8 @@ export function main(): Nil {
 fn main_result_ok() {
     check_ok(
         r#"
-export function main(): Result<Nil, String> {
-  Ok(Nil)
-}
+import "ono:done"
+export function main(): Result<Done, String> { return Ok(done()) }
 "#,
     );
 }
@@ -400,9 +362,8 @@ export function main(): Result<Nil, String> {
 fn main_task_ok() {
     check_ok(
         r#"
-export async function main(): Task<Nil, String> {
-  Ok(Nil)
-}
+import "ono:done"
+export async function main(): Task<Done, String> { return Ok(done()) }
 "#,
     );
 }
@@ -414,7 +375,7 @@ fn e0840_question_outside_result_function() {
     let src = r#"
 function f(): Int {
   let r: Result<Int, String> = Ok(1)
-  r?
+  return r?
 }
 "#;
     assert!(has_code(src, Code::E0840), "text:\n{}", diag_text(src));
@@ -428,7 +389,7 @@ function f(): Result<Int, String> {
     let r: Result<Int, String> = Ok(1)
     r?
   }
-  Ok(g())
+  return Ok(g())
 }
 "#;
     assert!(has_code(src, Code::E0840), "text:\n{}", diag_text(src));
@@ -440,7 +401,7 @@ fn question_in_result_function_ok() {
         r#"
 function f(): Result<Int, String> {
   let r: Result<Int, String> = Ok(1)
-  Ok(r?)
+  return Ok(r?)
 }
 "#,
     );
@@ -460,10 +421,8 @@ function f(): Int {
 fn e0841_return_inside_lambda() {
     let src = r#"
 function f(): Int {
-  let g = () => {
-    return 1
-  }
-  g()
+  let g = () => { return 1 }
+  return g()
 }
 "#;
     assert!(has_code(src, Code::E0841), "text:\n{}", diag_text(src));
@@ -472,13 +431,9 @@ function f(): Int {
 #[test]
 fn await_outside_async_fails() {
     let src = r#"
-async function work(): Task<Int, String> {
-  Ok(1)
-}
+async function work(): Task<Int, String> { return Ok(1) }
 
-function f(): Result<Int, String> {
-  await work()
-}
+function f(): Result<Int, String> { return await work() }
 "#;
     assert!(has_code(src, Code::E0401), "text:\n{}", diag_text(src));
 }
@@ -487,13 +442,11 @@ function f(): Result<Int, String> {
 fn await_in_async_yields_result() {
     check_ok(
         r#"
-async function work(): Task<Int, String> {
-  Ok(1)
-}
+async function work(): Task<Int, String> { return Ok(1) }
 
 async function f(): Task<Int, String> {
   let r = await work()
-  r
+  return r
 }
 "#,
     );
@@ -503,9 +456,7 @@ async function f(): Task<Int, String> {
 fn async_body_is_result_not_task() {
     check_ok(
         r#"
-async function f(): Task<Int, String> {
-  Ok(1)
-}
+async function f(): Task<Int, String> { return Ok(1) }
 "#,
     );
 }

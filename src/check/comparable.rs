@@ -1,7 +1,7 @@
 //! Equality comparability (§10.1).
 //!
 //! A type is comparable iff every component is. Functions, `Task`, and
-//! `Dynamic` are never comparable; `Cell` is identity-comparable; abstract
+//! functions and `Task` are never comparable; abstract
 //! types inherit the underlying type's capability.
 
 use super::ty::{
@@ -47,16 +47,14 @@ fn check_at(
     match ty {
         Type::Bool
         | Type::Int
+        | Type::UInt
         | Type::Float
         | Type::String
-        | Type::Nil
+        | Type::Bytes
         | Type::Never
         | Type::Param(_)
         | Type::Var(_) => Ok(()),
-        Type::Dynamic => Err(Incomparable {
-            path: path.to_string(),
-            ty: Type::Dynamic,
-        }),
+
         Type::Function { .. } => Err(Incomparable {
             path: path.to_string(),
             ty: ty.clone(),
@@ -73,23 +71,12 @@ fn check_at(
             ref module,
             ref args,
         } => {
-            // Task and Dynamic-as-named are never comparable.
+            // Task is never comparable.
             if name == "Task" {
                 return Err(Incomparable {
                     path: path.to_string(),
                     ty: ty.clone(),
                 });
-            }
-            if name == "Dynamic" {
-                return Err(Incomparable {
-                    path: path.to_string(),
-                    ty: Type::Dynamic,
-                });
-            }
-            // Cell: identity-comparable regardless of payload (payload is not
-            // walked for == — same cell, not same contents).
-            if name == "Cell" {
-                return Ok(());
             }
             // Abstract outside home: expand via capability (equation hidden,
             // capability not). expand_abstract already did home expansion;
@@ -199,7 +186,7 @@ pub fn is_legal_dict_set_key(
     let ty = unifier.expand_abstract(ty, home, abstracts);
     let ty = unifier.prune(&ty);
     match ty {
-        Type::Int | Type::String | Type::Bool => true,
+        Type::Int | Type::UInt | Type::String | Type::Bool => true,
         Type::Named {
             ref name,
             ref module,
@@ -236,21 +223,12 @@ mod tests {
                 "handler".into(),
                 Type::Function {
                     params: vec![Type::Int],
-                    ret: Box::new(Type::Nil),
+                    ret: Box::new(Type::Bool),
                 },
             ),
         ]);
         let err = check_comparable(&ty, &u, "", &abstracts, &adts).unwrap_err();
         assert_eq!(err.path, "handler");
-    }
-
-    #[test]
-    fn cell_is_comparable() {
-        let u = Unifier::new();
-        let abstracts = AbstractTable::new();
-        let adts = AdtTable::new();
-        let ty = Type::cell(Type::Int);
-        assert!(check_comparable(&ty, &u, "", &abstracts, &adts).is_ok());
     }
 
     #[test]

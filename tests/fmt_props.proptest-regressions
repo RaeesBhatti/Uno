@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 184ba14b56ac4f404cd6a347288b255eee1c0107ec1719f9790543f2397b753d # shrinks to src = "let x = ((0 // keep\n))\n"
 cc c0c9610cdb7ae110f3f9bbdc186aa476e0b69812b05886a5f0e2595f6154eed5 # shrinks to src = "let x = x |> x ?? 0\n"
+cc 1eff18c189d2072c25a27d0fe240343608c78ece3cda505b2dba807f042b4f6c # shrinks to src = "import { type Int } from \"\"\nimport { type Int } from \"\"\nfunction f(): Int { match x { done() => 0 } }\n"

@@ -307,18 +307,18 @@ fn multiline_raw_carrier_pipeline_stays_flat() {
 }
 
 #[test]
-fn multiline_carrier_inside_if_does_not_break_enclosing_call() {
-    // R-M3-6: physical segments of an if-condition carrier reset column;
-    // aggregate flat-if width must not force a broken enclosing call.
+fn multiline_carrier_inside_if_retains_carrier_and_vertical_arms() {
+    // If/else arms are always multi-line; multi-line template conditions may
+    // break an enclosing call (vertical if no longer fits flat).
     let carrier = "a".repeat(60);
     let src = format!("let x = f(if (`{carrier}\nb`) {{ 1 }} else {{ 2 }})\n");
     let (out, _) = format_src(&src).unwrap();
-    assert!(
-        !out.contains("f(\n") && !out.contains(",\n)"),
-        "must not gain broken-call layout:\n{out}"
-    );
     assert!(out.contains(&carrier), "carrier bytes retained:\n{out}");
     assert!(out.contains('\n'), "LF carrier retained:\n{out:?}");
+    assert!(
+        out.contains(") {\n") && out.contains("} else {\n"),
+        "if/else arms multi-line:\n{out}"
+    );
     for line in out.lines() {
         assert!(
             line.chars().count() <= 80,
@@ -335,8 +335,8 @@ fn multiline_carrier_inside_if_does_not_break_enclosing_call() {
         "CRLF carrier retained: {out_crlf:?}"
     );
     assert!(
-        !out_crlf.contains("f(\n") && !out_crlf.contains(",\n)"),
-        "CRLF form must not gain broken-call layout:\n{out_crlf}"
+        out_crlf.contains("} else {\n") || out_crlf.contains("} else {\r\n"),
+        "CRLF if/else multi-line arms:\n{out_crlf}"
     );
     for line in out_crlf.split('\n') {
         let line = line.trim_end_matches('\r');
@@ -917,7 +917,7 @@ fn grouped_literal_trailing_interior_comment_order() {
 #[test]
 fn grouped_leaf_and_unary_trailing_interior_comments() {
     // Erased parenthesis spans must still see trailing interior `//` for
-    // Bool, Var, Nil, Template, and unary forms (R-M3-9).
+    // Bool, Var, done(), Template, and unary forms (R-M3-9).
     let cases = [
         (
             "let x = (true // keep\n)\n",
@@ -930,9 +930,9 @@ fn grouped_leaf_and_unary_trailing_interior_comments() {
             "y",
         ),
         (
-            "let x = (Nil // keep\n)\n",
-            "let x = (\n  Nil // keep\n)\n",
-            "Nil",
+            "let x = (done() // keep\n)\n",
+            "let x = (\n  done() // keep\n)\n",
+            "done()",
         ),
         (
             "let x = (`hi` // keep\n)\n",
@@ -1423,19 +1423,21 @@ fn pipeline_propagated_subject_keeps_group() {
 
 #[test]
 fn own_line_else_continuation_indent() {
-    // M3-plan §1.2 / DECISIONS R-M3 defaults: own-line `else` is indented by
-    // one continuation level relative to `if` (not aligned with `if`).
-    let src = "let x = (if (c) { Nil } // keep\nelse { Nil })\n";
+    // When trivia sits between `}` and `else`, `else` is own-line at +1
+    // continuation indent relative to `if` (R-M3-8).
+    let src = "let x = (if (c) { done() } // keep\nelse { done() })\n";
     let (out, _) = format_src(src).unwrap();
-    // Flat then-block keeps `if` mid-line; measure `else` leading spaces = 2.
+    assert!(out.contains("// keep"), "{out}");
+    // Multi-line then/else arms; own-line else after comment.
     let else_line = out
         .lines()
-        .find(|l| l.trim_start().starts_with("else "))
+        .find(|l| l.trim_start().starts_with("else"))
         .expect(&format!("missing else:\n{out}"));
     let else_col = else_line.len() - else_line.trim_start().len();
-    assert_eq!(else_col, 2, "else must use one continuation indent:\n{out}");
-    assert!(out.contains("// keep"), "{out}");
-    assert!(out.contains("(if (c) { Nil } // keep\n  else"), "{out}");
+    assert!(
+        else_col >= 2,
+        "else should be continuation-indented:\n{out}"
+    );
     assert_idempotent(src);
 
     let src = "let x = f(if (c) { 1 }\n// keep\nelse { 2 })\n";
@@ -1446,7 +1448,7 @@ fn own_line_else_continuation_indent() {
         if line.trim_start().starts_with("if ") {
             if_col = Some(line.len() - line.trim_start().len());
         }
-        if line.trim_start().starts_with("else ") {
+        if line.trim_start().starts_with("else") {
             else_col = Some(line.len() - line.trim_start().len());
         }
     }

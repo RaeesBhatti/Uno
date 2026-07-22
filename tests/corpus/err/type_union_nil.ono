@@ -1,1 +1,1 @@
-type X = Nil | Y
+type X = true | false

@@ -1,1 +1,3 @@
-function f(veryLongParameterNameThatExceedsBudgetAlone: VeryLongTypeNameForTheParameterAnnotation) { 1 }
+function f(
+  veryLongParameterNameThatExceedsBudgetAlone: VeryLongTypeNameForTheParameterAnnotation,
+) { return 1 }

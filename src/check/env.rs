@@ -50,6 +50,11 @@ impl Scope {
     pub fn get_module(&self, name: &str) -> Option<&ModuleBinding> {
         self.modules.get(name)
     }
+
+    /// All modules installed in this scope (alias → binding).
+    pub fn modules(&self) -> impl Iterator<Item = (&String, &ModuleBinding)> {
+        self.modules.iter()
+    }
 }
 
 /// Stack of scopes; innermost wins.
@@ -128,6 +133,22 @@ impl Env {
         for scope in self.scopes.iter().rev() {
             if let Some(b) = scope.get_module(name) {
                 return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Find an installed module by its canonical path (not the import alias).
+    ///
+    /// Used for field access on single-ctor shapes whose home module is a
+    /// user/platform package (`ModuleBinding.path`), when the ctor itself is
+    /// not in local scope.
+    pub fn module_by_path(&self, path: &str) -> Option<&ModuleBinding> {
+        for scope in self.scopes.iter().rev() {
+            for (_, binding) in scope.modules() {
+                if binding.path == path {
+                    return Some(binding);
+                }
             }
         }
         None

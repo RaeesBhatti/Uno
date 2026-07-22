@@ -1,9 +1,10 @@
 ---
 source: tests/corpus.rs
+assertion_line: 121
 expression: rendered
 ---
 error[E0023]: import alias must be a lowercase name
   --> import_alias_upper.ono:1:24
-   import "std/option" as Opt
+   import "ono:option" as Opt
                           ^^^
    help: the alias binds a module name and must be lowercase

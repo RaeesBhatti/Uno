@@ -5,7 +5,7 @@ type Token = { hash: String, expires: Int }
 
 type Handler = (Request) => Task<Response, HttpError>
 
-type F = () => Nil
+type F = () => Done
 
 type Opt =
   | None

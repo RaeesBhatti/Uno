@@ -1,8 +1,10 @@
-import "std/decode"
-import { type DecodeError } from "std/decode"
+import "ono:decode"
+import "ono:json"
+import { type DecodeError } from "ono:decode"
+import { type JsonValue } from "ono:json"
 
 function readUser(
-  dyn: Dynamic,
+  wire: JsonValue,
 ): Result<{ id: Int, name: String, email: Option<String> }, DecodeError> {
   let decodeUser = decode.record(
     fields: { // local: a record decoder is flow (§3.2 —
@@ -11,5 +13,5 @@ function readUser(
       email: decode.option(of: decode.string),
     },
   )
-  dyn |> decode.parse(using: decodeUser)
+  return wire |> decode.parse(using: decodeUser)
 }

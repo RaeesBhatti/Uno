@@ -299,13 +299,6 @@ impl<'a> Parser<'a> {
 
     fn type_expr_inner(&mut self) -> PResult<TypeExpr> {
         match &self.peek().kind {
-            TokenKind::Nil => {
-                let tok = self.bump();
-                Ok(TypeExpr {
-                    span: tok.span,
-                    kind: TypeExprKind::Nil,
-                })
-            }
             TokenKind::UpperIdent(_) => {
                 let name = self.expect_upper("in a type expression")?;
                 let (args, end) = if matches!(self.peek().kind, TokenKind::Lt) {
@@ -422,7 +415,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `(T, U) => R` / `() => Nil`. Parentheses without `=>` → E0014 (R-M2-4).
+    /// `(T, U) => R` / `() => Int`. Parentheses without `=>` → E0014 (R-M2-4).
     fn function_type(&mut self) -> PResult<TypeExpr> {
         let start = self.peek().span;
         let params = self.with_mode(NewlineMode::Skip, |p| {
@@ -674,8 +667,8 @@ impl<'a> Parser<'a> {
                     ctors,
                 }))
             }
-            // `{`, `(`, or `Nil` → abstract type (via type_expr)
-            TokenKind::LBrace | TokenKind::LParen | TokenKind::Nil => {
+            // `{`, `(`, or `Int` → abstract type (via type_expr)
+            TokenKind::LBrace | TokenKind::LParen => {
                 let underlying = self.type_expr()?;
                 // `|` after any other type expression → E0014 (R-M2-3)
                 if matches!(self.peek().kind, TokenKind::Pipe) {
@@ -986,7 +979,9 @@ impl<'a> Parser<'a> {
                 Code::E0011,
                 span,
                 "extern functions cannot declare type parameters".into(),
-                Some("declare the foreign value at a concrete type or `Dynamic` (§12.2)".into()),
+                Some(
+                    "declare the foreign value at a concrete or abstract type (§12.2)".into(),
+                ),
             ));
         }
 
@@ -1103,21 +1098,21 @@ mod tests {
     }
 
     #[test]
-    fn type_nil_rhs_abstract() {
-        let out = parse_src("type X = Nil\n");
+    fn type_int_rhs_abstract() {
+        let out = parse_src("type X = Int\n");
         let t = type_abstract(&out);
         assert_eq!(t.name.name, "X");
-        assert!(matches!(t.underlying.kind, TypeExprKind::Nil));
+        assert!(matches!(t.underlying.kind, TypeExprKind::Named { .. }));
     }
 
     #[test]
     fn type_zero_param_function() {
-        let out = parse_src("type F = () => Nil\n");
+        let out = parse_src("type F = () => Int\n");
         let t = type_abstract(&out);
         match &t.underlying.kind {
             TypeExprKind::Function { params, ret } => {
                 assert!(params.is_empty());
-                assert!(matches!(ret.kind, TypeExprKind::Nil));
+                assert!(matches!(ret.kind, TypeExprKind::Named { .. }));
             }
             other => panic!("expected Function, got {other:?}"),
         }
@@ -1348,7 +1343,7 @@ mod tests {
                 "generic parameter lists cannot be empty",
             ),
             (
-                "function f<>(): Nil { Nil }\n",
+                "function f<>(): Int { 0 }\n",
                 "generic parameter lists cannot be empty",
             ),
         ] {
@@ -1492,7 +1487,7 @@ mod tests {
             r#"extern "./dom-shim.js" {
   function querySelector(selector: String): Option<Element>   // the DOM spec's type,
   function inputValue(node: InputElement): String             // declared as such
-  function setText as shimSetText(node: Element, text: String): Nil   // `as` rename
+  function setText as shimSetText(node: Element, text: String): Int   // `as` rename
 }
 "#,
         );
@@ -1529,7 +1524,7 @@ mod tests {
                 assert_eq!(e.fns[2].params.len(), 2);
                 assert_eq!(e.fns[2].params[0].label.name, "node");
                 assert_eq!(e.fns[2].params[1].label.name, "text");
-                assert!(matches!(e.fns[2].return_type.kind, TypeExprKind::Nil));
+                assert!(matches!(e.fns[2].return_type.kind, TypeExprKind::Named { .. }));
             }
             other => panic!("expected Extern, got {other:?}"),
         }
@@ -1537,10 +1532,10 @@ mod tests {
 
     #[test]
     fn extern_block_luxon_verbatim() {
-        // ono-spec.md §12.2 :1127-1129, fence interior.
+        // §12.2 extern — concrete return type (Dynamic removed, R-NO-DYNAMIC).
         let out = parse_src(
             r#"extern "luxon" {
-  function fromISO(s: String): Dynamic       // this author chose distrust — also fine
+  function fromISO(s: String): String
 }
 "#,
         );
@@ -1555,7 +1550,7 @@ mod tests {
                 assert_eq!(e.fns.len(), 1);
                 assert_eq!(e.fns[0].foreign_name.name, "fromISO");
                 assert_eq!(e.fns[0].params[0].label.name, "s");
-                named_ty(&e.fns[0].return_type, "Dynamic");
+                named_ty(&e.fns[0].return_type, "String");
             }
             other => panic!("expected Extern, got {other:?}"),
         }
@@ -1580,7 +1575,7 @@ mod tests {
     fn neg_extern_members_require_newline() {
         // PLAN.md item 11: extern signatures are newline-separated.
         // One-liner with two members must not parse as two valid signatures.
-        let out = parse_src("extern \"m\" { function a(): Nil function b(): Nil }\n");
+        let out = parse_src("extern \"m\" { function a(): Int function b(): Int }\n");
         let e0011: Vec<_> = out
             .diagnostics
             .iter()
@@ -1602,7 +1597,7 @@ mod tests {
 
     #[test]
     fn export_extern_e0022_and_still_in_ast() {
-        let out = parse_src("export extern \"m\" { function f(): Nil }\n");
+        let out = parse_src("export extern \"m\" { function f(): Int }\n");
         assert!(
             out.diagnostics().iter().any(|d| d.code == Code::E0022),
             "expected E0022, got {:?}",
@@ -1621,7 +1616,7 @@ mod tests {
                 assert_eq!(e.module.value, "m");
                 assert_eq!(e.fns.len(), 1);
                 assert_eq!(e.fns[0].foreign_name.name, "f");
-                assert!(matches!(e.fns[0].return_type.kind, TypeExprKind::Nil));
+                assert!(matches!(e.fns[0].return_type.kind, TypeExprKind::Named { .. }));
             }
             other => panic!("expected Extern, got {other:?}"),
         }
@@ -1968,7 +1963,7 @@ mod tests {
 
     #[test]
     fn function_async_is_async_true() {
-        let out = parse_src("async function f(): Task<Nil, Err> { Nil }\n");
+        let out = parse_src("async function f(): Task<Int, Err> { 0 }\n");
         let f = function_decl_of(&out);
         assert!(f.is_async);
         assert!(!f.export);
@@ -1979,10 +1974,10 @@ mod tests {
                 TypeExprKind::Named { name, args } => {
                     assert_eq!(name.name, "Task");
                     assert_eq!(args.len(), 2);
-                    assert!(matches!(args[0].kind, TypeExprKind::Nil));
+                    assert!(matches!(args[0].kind, TypeExprKind::Named { .. }));
                     named_ty(&args[1], "Err");
                 }
-                other => panic!("expected Task<Nil, Err>, got {other:?}"),
+                other => panic!("expected Task<Int, Err>, got {other:?}"),
             },
             None => panic!("expected return type"),
         }
@@ -2018,8 +2013,8 @@ mod tests {
 
     #[test]
     fn function_empty_body_record_e0017_body_wording() {
-        // R-M2-9: `function f(): Nil {}` → E0017 body message, no `{ Nil }` hint.
-        let out = parse_src("function f(): Nil {}\n");
+        // R-M2-9: `function f(): Int {}` → E0017 body message, no `{ 0 }` hint.
+        let out = parse_src("function f(): Int {}\n");
         let d = out
             .diagnostics
             .iter()
@@ -2032,7 +2027,7 @@ mod tests {
         );
         assert!(
             d.hint.is_none(),
-            "Body position must not carry the branch `{{ Nil }}` hint, got {:?}",
+            "Body position must not carry the branch `{{ 0 }}` hint, got {:?}",
             d.hint
         );
     }
@@ -2072,7 +2067,7 @@ mod tests {
 
     #[test]
     fn test_async_is_async_true() {
-        let out = parse_src("async test \"t\" { Nil }\n");
+        let out = parse_src("async test \"t\" { 0 }\n");
         let t = test_decl_of(&out);
         assert!(t.is_async);
         assert_eq!(t.name.value, "t");
@@ -2080,7 +2075,7 @@ mod tests {
 
     #[test]
     fn export_test_e0022_and_still_in_ast() {
-        let out = parse_src("export test \"t\" { Nil }\n");
+        let out = parse_src("export test \"t\" { 0 }\n");
         assert!(
             out.diagnostics().iter().any(|d| d.code == Code::E0022),
             "expected E0022, got {:?}",
@@ -2115,7 +2110,7 @@ mod tests {
 
     #[test]
     fn export_async_function_sets_both_flags() {
-        let out = parse_src("export async function main(): Task<Nil, String> { Ok(Nil) }\n");
+        let out = parse_src("export async function main(): Task<Int, String> { Ok(0) }\n");
         let f = function_decl_of(&out);
         assert!(f.export);
         assert!(f.is_async);
@@ -2125,7 +2120,7 @@ mod tests {
     #[test]
     fn doc_run_attaches_to_function() {
         // R-M2-23: consecutive /// lines attach; text keeps leading space (R-M2-19).
-        let out = parse_src("/// a\n/// b\nfunction f(): Nil { Nil }\n");
+        let out = parse_src("/// a\n/// b\nfunction f(): Int { 0 }\n");
         let f = function_decl_of(&out);
         assert_eq!(f.doc.len(), 2);
         assert_eq!(f.doc[0].text, " a");
@@ -2145,7 +2140,7 @@ mod tests {
         // R-M2-39 / R-M2-15: when the adjacent decl fails to parse, the doc
         // run must remain in ParseOutput.trivia (unattached), not vanish with
         // the discarded Decl.
-        let src = "/// important\nfunction () { Nil }\n";
+        let src = "/// important\nfunction () { 0 }\n";
         let out = parse_src(src);
         assert!(
             !out.diagnostics().is_empty(),
@@ -2168,7 +2163,7 @@ mod tests {
 
     #[test]
     fn doc_run_blank_line_detaches() {
-        let out = parse_src("/// orphan\n\nfunction f(): Nil { Nil }\n");
+        let out = parse_src("/// orphan\n\nfunction f(): Int { 0 }\n");
         let f = function_decl_of(&out);
         assert!(
             f.doc.is_empty(),
@@ -2185,7 +2180,7 @@ mod tests {
 
     #[test]
     fn doc_run_interleaved_line_comment_detaches() {
-        let out = parse_src("/// a\n// noise\n/// b\nfunction f(): Nil { Nil }\n");
+        let out = parse_src("/// a\n// noise\n/// b\nfunction f(): Int { 0 }\n");
         let f = function_decl_of(&out);
         // Only the immediate preceding run attaches: just `/// b`.
         assert_eq!(f.doc.len(), 1);
@@ -2233,7 +2228,7 @@ mod tests {
     #[test]
     fn doc_line_text_keeps_leading_space() {
         // R-M2-19: raw text after `///`, no trim.
-        let out = parse_src("/// doc\nfunction f(): Nil { Nil }\n");
+        let out = parse_src("/// doc\nfunction f(): Int { 0 }\n");
         let f = function_decl_of(&out);
         assert_eq!(f.doc.len(), 1);
         assert_eq!(f.doc[0].text, " doc");

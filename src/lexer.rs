@@ -1232,7 +1232,7 @@ fn camel_hint(text: &str, pascal: bool) -> Option<String> {
         return None;
     }
     if keyword(&out).is_some() {
-        // `let_`, `match_`, `Nil_` would "fix" to a reserved keyword — the
+        // `let_`, `match_`, `true_` would "fix" to a reserved keyword — the
         // suggested edit would not compile, so no hint (§15).
         return None;
     }
@@ -1286,7 +1286,7 @@ mod tests {
     // of π.
     #[allow(clippy::approx_constant)]
     fn every_token_kind_lexes() {
-        let src = "let function type export import as if else match return async await extern test panic assert inspect Nil true false\n\
+        let src = "let function type export import as if else match return async await extern test panic assert inspect true false\n\
                    foo Bar from 42 1_000_000 0xFF 3.14 6.02e23 \"hi\" `t` `a${x}b${y}c` sql`q`\n\
                    ( ) [ ] { } , : _\n\
                    a . b .. c ... d ? e ?. f ?? g | h |> i |?> j || k && l => m == n != o <= p >= q < r > s ! t = u + v - w * x0 / y0 % z0\n";
@@ -1308,7 +1308,6 @@ mod tests {
             K::Panic,
             K::Assert,
             K::Inspect,
-            K::Nil,
             K::True,
             K::False,
             K::Newline,
@@ -1675,10 +1674,10 @@ mod tests {
 
     #[test]
     fn camel_hint_never_suggests_a_reserved_keyword() {
-        // `let_` → `let`, `match_` → `match`, `Nil_` → `Nil`: the "fix"
+        // `let_` → `let`, `match_` → `match`, `true_` → `true`: the "fix"
         // would not compile, so the error stands but the hint is withheld
         // (§15: hints only when the suggested edit compiles).
-        for src in ["let_", "match_", "Nil_"] {
+        for src in ["let_", "match_", "true_"] {
             let d = diags(src);
             assert_eq!(d.len(), 1, "{src}");
             assert_eq!(d[0].code, Code::E0010, "{src}");

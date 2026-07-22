@@ -7,8 +7,8 @@ type Flag =
 function g(r: {}): Int {
   let {} = r
   match r {
-    {} => 1,
+    {} => return 1,
   }
 }
 
-function h(): Flag { On() }
+function h(): Flag { return On() }

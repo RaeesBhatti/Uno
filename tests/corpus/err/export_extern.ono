@@ -1,1 +1,1 @@
-export extern "m" { function f(): Nil }
+export extern "m" { function f(): Done }

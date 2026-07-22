@@ -18,8 +18,8 @@ function f(x: Int, y: Int): Int {
   let r = { a: 1, b: 2 }
   let g = (a, b) => a
   match xs {
-    [h, t] => h,
-    [only] => only,
-    _ => 0,
+    [h, t] => return h,
+    [only] => return only,
+    _ => return 0,
   }
 }

@@ -10,12 +10,12 @@ function demo(x: Option<Int>, r: { a: Int, b: Int }, xs: List<Int>): Int {
     many => many,
   }
   match x {
-    Some(v) if v > 0 => v,
-    Some(v) => 0 - v,
-    None => a + b,
-    Free => 0,
-    Point(x: px, y: py) => px + py,
-    many as m => m,
-    _ => 0,
+    Some(v) if v > 0 => return v,
+    Some(v) => return 0 - v,
+    None => return a + b,
+    Free => return 0,
+    Point(x: px, y: py) => return px + py,
+    many as m => return m,
+    _ => return 0,
   }
 }

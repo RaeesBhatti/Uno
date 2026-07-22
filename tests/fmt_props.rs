@@ -78,7 +78,7 @@ fn arb_expr(depth: u32) -> BoxedStrategy<String> {
             arb_lower(),
             Just("true".into()),
             Just("false".into()),
-            Just("Nil".into()),
+            Just("done()".into()),
         ]
         .boxed();
     }
@@ -168,7 +168,7 @@ fn arb_pattern(depth: u32) -> BoxedStrategy<String> {
             arb_lower(),
             arb_int_lit(),
             Just("true".into()),
-            Just("Nil".into()),
+            Just("false".into()),
         ]
         .boxed();
     }

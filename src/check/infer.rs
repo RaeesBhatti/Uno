@@ -22,6 +22,7 @@ use super::ty::{
     self, AbstractInfo, AbstractTable, AdtInfo, AdtTable, CtorInfo, CtorShape, Type, Unifier,
     storage_holds_anonymous_record,
 };
+use super::{TypeAtEntry, TypeInfo};
 
 /// Mutable checker state for one module.
 pub struct Checker<'a> {
@@ -32,6 +33,8 @@ pub struct Checker<'a> {
     pub adts: AdtTable,
     pub diagnostics: Vec<Diagnostic>,
     pub protocols: CallProtocols,
+    /// Span → type entries for IDE hover (bindings + expressions).
+    pub type_entries: Vec<TypeAtEntry>,
     pub builtins: &'a HashMap<String, ModuleBinding>,
     /// Expected error type for `?` propagation (from enclosing Result/Task).
     pub prop_err: Option<Type>,
@@ -72,6 +75,7 @@ impl<'a> Checker<'a> {
             adts: AdtTable::new(),
             diagnostics: Vec::new(),
             protocols: CallProtocols::new(),
+            type_entries: Vec::new(),
             builtins,
             prop_err: None,
             return_ty: None,
@@ -82,6 +86,39 @@ impl<'a> Checker<'a> {
 
     fn emit(&mut self, d: Diagnostic) {
         self.diagnostics.push(d);
+    }
+
+    /// Record a type for a source span (expression or binding).
+    fn record_type_at(&mut self, span: Span, ty: &Type, name: Option<String>) {
+        if span.start >= span.end {
+            return;
+        }
+        self.type_entries.push(TypeAtEntry {
+            start: span.start,
+            end: span.end,
+            ty: self.unifier.prune(ty),
+            name,
+        });
+    }
+
+    /// Record a named binding's type at its name span.
+    fn record_binding(&mut self, span: Span, name: &str, ty: &Type) {
+        self.record_type_at(span, ty, Some(name.to_string()));
+    }
+
+    /// Snapshot type entries with current substitutions applied (end of check).
+    fn finalize_type_info(&self) -> TypeInfo {
+        let entries = self
+            .type_entries
+            .iter()
+            .map(|e| TypeAtEntry {
+                start: e.start,
+                end: e.end,
+                ty: self.unifier.prune(&e.ty),
+                name: e.name.clone(),
+            })
+            .collect();
+        TypeInfo::from_entries(entries)
     }
 
     fn prune(&self, ty: &Type) -> Type {
@@ -122,7 +159,6 @@ impl<'a> Checker<'a> {
     /// Resolve a type expression. `rest_context` enables E0632 for rest positions.
     pub fn resolve_type(&mut self, te: &TypeExpr, rest_context: RestContext) -> Type {
         match &te.kind {
-            TypeExprKind::Nil => Type::Nil,
             TypeExprKind::Named { name, args } => {
                 let resolved_args: Vec<Type> = args
                     .iter()
@@ -154,10 +190,10 @@ impl<'a> Checker<'a> {
                             match name.name.as_str() {
                                 "Bool" => Type::Bool,
                                 "Int" => Type::Int,
+                                "UInt" => Type::UInt,
                                 "Float" => Type::Float,
                                 "String" => Type::String,
-                                "Nil" => Type::Nil,
-                                "Dynamic" => Type::Dynamic,
+                                "Bytes" => Type::Bytes,
                                 "Option" => {
                                     let inner = resolved_args
                                         .first()
@@ -220,13 +256,6 @@ impl<'a> Checker<'a> {
                                         .unwrap_or_else(|| self.unifier.fresh_var());
                                     Type::task(ok, err)
                                 }
-                                "Cell" => {
-                                    let inner = resolved_args
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| self.unifier.fresh_var());
-                                    Type::cell(inner)
-                                }
                                 "Decoder" => {
                                     let inner = resolved_args
                                         .first()
@@ -283,7 +312,7 @@ impl<'a> Checker<'a> {
                 // E0632 R2: storage builtins holding records.
                 if matches!(
                     name.name.as_str(),
-                    "List" | "Dict" | "Set" | "Cell"
+                    "List" | "Dict" | "Set"
                 ) {
                     for (i, a) in resolved_args.iter().enumerate() {
                         if ty::contains_anonymous_record(a, &self.unifier) {
@@ -394,8 +423,17 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn is_done_type(&self, ty: &Type) -> bool {
+        match self.prune(ty) {
+            Type::Named { name, module, args } if name == "Done" && args.is_empty() => {
+                module.is_empty() || module == "std/done"
+            }
+            _ => false,
+        }
+    }
+
     fn check_main_shape(&mut self, f: &FunctionDecl) {
-        // §8.5: exported main is () => Nil | () => Result<Nil, E> | () => Task<Nil, E>.
+        // §8.5: exported main is () => Done | () => Result<Done, E> | () => Task<Done, E>.
         if !f.params.is_empty() {
             let params: Vec<Type> = f
                 .params
@@ -421,14 +459,13 @@ impl<'a> Checker<'a> {
             }
         };
         let ok = match &ret {
-            Type::Nil => !f.is_async,
             Type::Named { name, args, .. } if name == "Result" && args.len() == 2 => {
-                !f.is_async && matches!(self.prune(&args[0]), Type::Nil)
+                !f.is_async && self.is_done_type(&args[0])
             }
             Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
-                f.is_async && matches!(self.prune(&args[0]), Type::Nil)
+                f.is_async && self.is_done_type(&args[0])
             }
-            _ => false,
+            other => !f.is_async && self.is_done_type(other),
         };
         if !ok {
             self.emit(error::bad_main_shape(f.name.span, &ret));
@@ -438,13 +475,13 @@ impl<'a> Checker<'a> {
     fn bind_imports(&mut self, module: &Module) {
         for imp in &module.imports {
             let path = &imp.path.value;
-            let binding = if let Some(b) = self.builtins.get(path) {
-                Some(b.clone())
-            } else {
-                // User modules are bound by the multi-file driver via
-                // `install_user_module` before check; if still missing → E0502.
-                None
-            };
+            // `ono:list` → internal key `std/list` for the signature table.
+            let resolved = modules::resolve_import_path(&self.home, path);
+            let binding = self
+                .builtins
+                .get(&resolved)
+                .or_else(|| self.builtins.get(path))
+                .cloned();
             match &imp.kind {
                 ImportKind::Plain | ImportKind::Alias(_) => {
                     let name = match modules::import_binding_name(imp) {
@@ -469,10 +506,27 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ImportKind::Named(items) => {
-                    let Some(mod_bind) = binding else {
-                        // Try env for pre-installed user module under path key.
-                        self.emit(error::module_not_found(imp.span, path));
-                        continue;
+                    // Stdlib: `binding` from builtins. User modules: pre-installed
+                    // by `check_graph` under the plain alias (last path segment)
+                    // and/or the import path string (named-only imports).
+                    let mod_bind = if let Some(b) = binding {
+                        b
+                    } else {
+                        let rest = path.split_once(':').map(|(_, r)| r).unwrap_or(path);
+                        let alias = rest
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(rest)
+                            .trim_start_matches("./")
+                            .trim_end_matches(".ono");
+                        if let Some(b) = self.env.lookup_module(alias) {
+                            b.clone()
+                        } else if let Some(b) = self.env.lookup_module(path) {
+                            b.clone()
+                        } else {
+                            self.emit(error::module_not_found(imp.span, path));
+                            continue;
+                        }
                     };
                     for item in items {
                         match item {
@@ -765,6 +819,7 @@ impl<'a> Checker<'a> {
         let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
         let protocol = CallProtocol::new(labels, param_types.clone(), ret.clone(), true);
         let ty = protocol.positional_function_type();
+        self.record_binding(f.name.span, &f.name.name, &ty);
         self.env.define_value(
             f.name.name.clone(),
             ValueBinding {
@@ -787,11 +842,11 @@ impl<'a> Checker<'a> {
             let ret = self.resolve_type(&f.return_type, RestContext::Flow);
             let protocol = CallProtocol::new(labels, param_types, ret.clone(), true);
             let ty = protocol.positional_function_type();
-            let name = f
-                .rename
-                .as_ref()
-                .map(|r| r.name.clone())
-                .unwrap_or_else(|| f.foreign_name.name.clone());
+            let (name, name_span) = match &f.rename {
+                Some(r) => (r.name.clone(), r.span),
+                None => (f.foreign_name.name.clone(), f.foreign_name.span),
+            };
+            self.record_binding(name_span, &name, &ty);
             self.env.define_value(
                 name,
                 ValueBinding {
@@ -839,6 +894,7 @@ impl<'a> Checker<'a> {
             }
             found
         };
+        self.record_binding(l.name.span, &l.name.name, &ty);
         self.env.define_value(
             l.name.name.clone(),
             ValueBinding {
@@ -867,9 +923,10 @@ impl<'a> Checker<'a> {
             );
         }
         if let Some(proto) = &binding.protocol {
-            for (label, ty) in proto.labels.iter().zip(proto.param_types.iter()) {
+            for (param, ty) in f.params.iter().zip(proto.param_types.iter()) {
+                self.record_binding(param.label.span, &param.label.name, ty);
                 self.env.define_value(
-                    label.clone(),
+                    param.label.name.clone(),
                     ValueBinding {
                         ty: ty.clone(),
                         protocol: None,
@@ -901,8 +958,19 @@ impl<'a> Checker<'a> {
             };
             self.in_async = f.is_async;
             let body_ty = self.synth_block(&f.body);
-            // §8.1: async bodies produce Result<T, E>; the function type is Task<T, E>.
-            self.expect(f.body.span, &body_payload, &body_ty);
+            // §4.6 / §5: every path must `return` (or panic). The block value is
+            // not the function result — only `return e` produces it (`return_ty`).
+            // Body type must therefore be Never.
+            let body_ty = self.prune(&body_ty);
+            if !matches!(body_ty, Type::Never) {
+                self.emit(error::return_issue(
+                    f.body.span,
+                    format!(
+                        "function body must end with `return` on every path (found trailing value of type `{body_ty}`)"
+                    ),
+                    Some("write `return <expr>` — the last expression is not returned automatically".into()),
+                ));
+            }
         }
         self.return_ty = None;
         self.prop_err = None;
@@ -911,13 +979,27 @@ impl<'a> Checker<'a> {
     }
 
     fn check_test(&mut self, t: &ast::TestDecl) {
-        // §13.1: test body is `() => Nil`; `return`/`?` target the block.
+        // §13.1: test body is `() => Done`; every path must `return`.
+        let done = Type::Named {
+            name: "Done".into(),
+            module: "std/done".into(),
+            args: vec![],
+        };
         self.env.push();
-        self.return_ty = Some(Type::Nil);
+        self.return_ty = Some(done.clone());
         self.prop_err = None;
         self.in_async = false;
         let body_ty = self.synth_block(&t.body);
-        self.expect(t.body.span, &Type::Nil, &body_ty);
+        let body_ty = self.prune(&body_ty);
+        if !matches!(body_ty, Type::Never) {
+            self.emit(error::return_issue(
+                t.body.span,
+                format!(
+                    "test body must end with `return` on every path (found trailing value of type `{body_ty}`)"
+                ),
+                Some("write `return done()` or `return <expr>`".into()),
+            ));
+        }
         self.return_ty = None;
         self.prop_err = None;
         self.env.pop();
@@ -982,6 +1064,7 @@ impl<'a> Checker<'a> {
                                     hint: None,
                                 });
                             }
+                            self.record_binding(p.name.span, &p.name.name, &pty);
                             self.env.define_value(
                                 p.name.name.clone(),
                                 ValueBinding {
@@ -1046,12 +1129,11 @@ impl<'a> Checker<'a> {
     }
 
     pub fn synth_expr(&mut self, expr: &Expr) -> Type {
-        match &expr.kind {
+        let ty = match &expr.kind {
             ExprKind::Int(_) => Type::Int,
             ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::String,
-            ExprKind::Nil => Type::Nil,
             ExprKind::Var(name) => self.synth_var(expr.span, name),
             ExprKind::CtorName(name) => self.synth_ctor_name(expr.span, name),
             ExprKind::Field { base, name } => self.synth_field(expr.span, base, name),
@@ -1102,7 +1184,12 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Assert(inner) => {
                 self.check_expr(inner, &Type::Bool);
-                Type::Nil
+                // assert is a proof of progress for entry/test blocks (Done brand).
+                Type::Named {
+                    name: "Done".into(),
+                    module: "std/done".into(),
+                    args: vec![],
+                }
             }
             ExprKind::Inspect(inner) => {
                 let _ = self.synth_expr(inner);
@@ -1111,7 +1198,14 @@ impl<'a> Checker<'a> {
             ExprKind::Record(items) => self.synth_record(expr.span, items),
             ExprKind::List(elems) => self.synth_list(expr.span, elems),
             ExprKind::Template(t) => self.synth_template(t),
-        }
+        };
+        // Prefer binding name on uses of bare vars; still record the expr type.
+        let name = match &expr.kind {
+            ExprKind::Var(n) => Some(n.clone()),
+            _ => None,
+        };
+        self.record_type_at(expr.span, &ty, name);
+        ty
     }
 
     fn synth_var(&mut self, span: Span, name: &str) -> Type {
@@ -1177,6 +1271,12 @@ impl<'a> Checker<'a> {
         // Module-qualified: `list.map`
         if let ExprKind::Var(mod_name) = &base.kind {
             if let Some(mb) = self.env.lookup_module(mod_name).cloned() {
+                // Record the module identifier for hover (`string` in `string.length`).
+                self.record_type_at(
+                    base.span,
+                    &Type::module_marker(&mb.path),
+                    Some(mod_name.clone()),
+                );
                 if let Some(vb) = mb.exports.get(&name.name) {
                     let ty = vb.ty.clone();
                     let gens = vb.generics.clone();
@@ -1184,10 +1284,14 @@ impl<'a> Checker<'a> {
                     // Store protocol for call sites that use this field as callee —
                     // actual recording happens in synth_call when callee is Field.
                     let _ = protocol;
-                    if gens.is_empty() {
-                        return ty;
-                    }
-                    return ty::instantiate(&gens, &ty, &mut self.unifier);
+                    let ty = if gens.is_empty() {
+                        ty
+                    } else {
+                        ty::instantiate(&gens, &ty, &mut self.unifier)
+                    };
+                    // Field name span (not whole `mod.field`) for accurate hover.
+                    self.record_type_at(name.span, &ty, Some(name.name.clone()));
+                    return ty;
                 }
                 if let Some(cb) = mb.ctor_exports.get(&name.name) {
                     let gens = cb.generics.clone();
@@ -1202,10 +1306,13 @@ impl<'a> Checker<'a> {
                             ret: Box::new(cb.result.clone()),
                         },
                     };
-                    if gens.is_empty() {
-                        return ty;
-                    }
-                    return ty::instantiate(&gens, &ty, &mut self.unifier);
+                    let ty = if gens.is_empty() {
+                        ty
+                    } else {
+                        ty::instantiate(&gens, &ty, &mut self.unifier)
+                    };
+                    self.record_type_at(name.span, &ty, Some(name.name.clone()));
+                    return ty;
                 }
                 self.emit(error::unbound(name.span, "export", &name.name));
                 return self.unifier.fresh_var();
@@ -1349,12 +1456,33 @@ impl<'a> Checker<'a> {
         }
         // Search imported modules for the type's home ctor exports.
         // (Ctor may not be in local scope for type-only knowledge.)
-        if let Some(mb) = self.builtins.get(module) {
+        if let Some(fields) = self.module_shape_fields(module, ty_name) {
+            if let Some((_, ft)) = fields.iter().find(|(n, _)| n == field) {
+                return Some(ft.clone());
+            }
+        }
+        None
+    }
+
+    /// Shape fields of a single-ctor ADT exported from a module (stdlib or user).
+    fn module_shape_fields(
+        &self,
+        module_path: &str,
+        ty_name: &str,
+    ) -> Option<Vec<(String, Type)>> {
+        if let Some(mb) = self.builtins.get(module_path) {
             if let Some(c) = mb.ctor_exports.get(ty_name) {
                 if let CtorBindingKind::Shape(fields) = &c.kind {
-                    if let Some((_, ft)) = fields.iter().find(|(n, _)| n == field) {
-                        return Some(ft.clone());
-                    }
+                    return Some(fields.clone());
+                }
+            }
+        }
+        // User / platform modules are installed under import aliases; match by
+        // canonical ModuleBinding.path (normalized filesystem key).
+        if let Some(mb) = self.env.module_by_path(module_path) {
+            if let Some(c) = mb.ctor_exports.get(ty_name) {
+                if let CtorBindingKind::Shape(fields) = &c.kind {
+                    return Some(fields.clone());
                 }
             }
         }
@@ -1378,12 +1506,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if let Some(mb) = self.builtins.get(module) {
-            if let Some(c) = mb.ctor_exports.get(ty_name) {
-                return matches!(c.kind, CtorBindingKind::Shape(_));
-            }
-        }
-        false
+        self.module_shape_fields(module, ty_name).is_some()
     }
 
     fn synth_call(&mut self, span: Span, callee: &Expr, args: &[Arg]) -> Type {
@@ -1475,6 +1598,8 @@ impl<'a> Checker<'a> {
 
     fn resolve_callee(&mut self, callee: &Expr) -> (Type, Option<CallProtocol>) {
         // Bare name of declared function / ctor.
+        // Note: this path does not go through `synth_expr`, so record type-at
+        // for the callee span here (hover on call-site names).
         match &callee.kind {
             ExprKind::Var(name) => {
                 if let Some(b) = self.env.lookup_value(name) {
@@ -1493,6 +1618,7 @@ impl<'a> Checker<'a> {
                             self.instantiate_protocol_with(&p, &gens)
                         }
                     });
+                    self.record_type_at(callee.span, &ty, Some(name.clone()));
                     return (ty, protocol);
                 }
                 (self.synth_expr(callee), None)
@@ -1535,6 +1661,7 @@ impl<'a> Checker<'a> {
                         CtorBindingKind::Payload(_) | CtorBindingKind::Nullary => None,
                         CtorBindingKind::Shape(_) => protocol,
                     };
+                    self.record_type_at(callee.span, &ty, Some(name.clone()));
                     return (ty, protocol);
                 }
                 (self.synth_expr(callee), None)
@@ -1542,6 +1669,12 @@ impl<'a> Checker<'a> {
             ExprKind::Field { base, name } => {
                 if let ExprKind::Var(mod_name) = &base.kind {
                     if let Some(mb) = self.env.lookup_module(mod_name).cloned() {
+                        // Module head for hover (`string` in `string.length(...)`).
+                        self.record_type_at(
+                            base.span,
+                            &Type::module_marker(&mb.path),
+                            Some(mod_name.clone()),
+                        );
                         if let Some(vb) = mb.exports.get(&name.name) {
                             let gens = vb.generics.clone();
                             let protocol = vb.protocol.clone();
@@ -1558,6 +1691,9 @@ impl<'a> Checker<'a> {
                                     self.instantiate_protocol_with(&p, &gens)
                                 }
                             });
+                            self.record_type_at(name.span, &ty, Some(name.name.clone()));
+                            // Also record full field-access span as the export type.
+                            self.record_type_at(callee.span, &ty, Some(name.name.clone()));
                             return (ty, protocol);
                         }
                     }
@@ -1707,6 +1843,7 @@ impl<'a> Checker<'a> {
                     hint: None,
                 });
             }
+            self.record_binding(p.name.span, &p.name.name, &ty);
             self.env.define_value(
                 p.name.name.clone(),
                 ValueBinding {
@@ -1732,7 +1869,8 @@ impl<'a> Checker<'a> {
 
     fn synth_block(&mut self, block: &Block) -> Type {
         self.env.push();
-        let mut last = Type::Nil;
+        // Empty / let-only blocks have no value expression (no unit type).
+        let mut last: Option<Type> = None;
         let n = block.items.len();
         for (i, item) in block.items.iter().enumerate() {
             match item {
@@ -1750,18 +1888,24 @@ impl<'a> Checker<'a> {
                         found
                     };
                     let _ = ty;
-                    last = Type::Nil;
+                    // let is not a value; block still needs a trailing expression.
+                    if i + 1 == n {
+                        last = None;
+                    }
                 }
                 BlockItem::Expr(e) => {
-                    last = self.synth_expr(e);
-                    if i + 1 < n {
+                    let t = self.synth_expr(e);
+                    if i + 1 == n {
+                        last = Some(t);
+                    } else {
                         // intermediate expressions discarded
                     }
                 }
             }
         }
         self.env.pop();
-        last
+        // No trailing expression: uninhabited (caller will mismatch unless Never-ok).
+        last.unwrap_or(Type::Never)
     }
 
     fn bind_let_lhs(&mut self, lhs: &LetLhs, ty: &Type) {
@@ -1778,6 +1922,7 @@ impl<'a> Checker<'a> {
                         hint: None,
                     });
                 }
+                self.record_binding(n.span, &n.name, ty);
                 self.env.define_value(
                     n.name.clone(),
                     ValueBinding {
@@ -1795,6 +1940,7 @@ impl<'a> Checker<'a> {
                         match fp {
                             RecordFieldPattern::Pun(n) => {
                                 if let Some((_, ft)) = fields.iter().find(|(f, _)| f == &n.name) {
+                                    self.record_binding(n.span, &n.name, ft);
                                     self.env.define_value(
                                         n.name.clone(),
                                         ValueBinding {
@@ -1873,6 +2019,8 @@ impl<'a> Checker<'a> {
         match &pat.kind {
             PatternKind::Wildcard => {}
             PatternKind::Binding(name) => {
+                // PatternKind::Binding carries a bare String; the pattern span is the name.
+                self.record_binding(pat.span, name, ty);
                 self.env.define_value(
                     name.clone(),
                     ValueBinding {
@@ -1887,7 +2035,6 @@ impl<'a> Checker<'a> {
                     PatternLit::Int(_) => Type::Int,
                     PatternLit::Str(_) => Type::String,
                     PatternLit::Bool(_) => Type::Bool,
-                    PatternLit::Nil => Type::Nil,
                 };
                 self.unify(pat.span, ty, &lit_ty);
             }
@@ -1900,6 +2047,7 @@ impl<'a> Checker<'a> {
                         match fp {
                             RecordFieldPattern::Pun(n) => {
                                 if let Some((_, ft)) = fields.iter().find(|(f, _)| f == &n.name) {
+                                    self.record_binding(n.span, &n.name, ft);
                                     self.env.define_value(
                                         n.name.clone(),
                                         ValueBinding {
@@ -1933,10 +2081,12 @@ impl<'a> Checker<'a> {
                 if let Some(rest) = &lp.rest {
                     match rest {
                         ListRest::Binding(n) => {
+                            let list_ty = Type::list(elem);
+                            self.record_binding(n.span, &n.name, &list_ty);
                             self.env.define_value(
                                 n.name.clone(),
                                 ValueBinding {
-                                    ty: Type::list(elem),
+                                    ty: list_ty,
                                     protocol: None,
                                     generics: vec![],
                                 },
@@ -1948,6 +2098,7 @@ impl<'a> Checker<'a> {
             }
             PatternKind::As { inner, name } => {
                 self.bind_pattern(inner, ty);
+                self.record_binding(name.span, &name.name, ty);
                 self.env.define_value(
                     name.name.clone(),
                     ValueBinding {
@@ -1966,21 +2117,23 @@ impl<'a> Checker<'a> {
             self.emit(error::unbound(cp.ctor.span, "constructor", &cp.ctor.name));
             return;
         };
-        // Unify result with ty.
-        let result = if ctor.generics.is_empty() {
-            ctor.result.clone()
-        } else {
-            ty::instantiate(&ctor.generics, &ctor.result, &mut self.unifier)
-        };
-        self.unify(cp.span, ty, &result);
 
+        // Instantiate once so payload/field types share the same fresh vars as
+        // the result type. Re-instantiating per sub-binding left binders as free
+        // vars (E0311 on `Err(e) => e.message`).
         match &ctor.kind {
-            CtorBindingKind::Nullary => {}
-            CtorBindingKind::Payload(p) => {
-                let p = if ctor.generics.is_empty() {
-                    p.clone()
+            CtorBindingKind::Nullary => {
+                let result = if ctor.generics.is_empty() {
+                    ctor.result.clone()
                 } else {
-                    // Re-instantiate payload with same subst — approximate via unify.
+                    ty::instantiate(&ctor.generics, &ctor.result, &mut self.unifier)
+                };
+                self.unify(cp.span, ty, &result);
+            }
+            CtorBindingKind::Payload(p) => {
+                let (payload, result) = if ctor.generics.is_empty() {
+                    (p.clone(), ctor.result.clone())
+                } else {
                     let inst = ty::instantiate(
                         &ctor.generics,
                         &Type::Function {
@@ -1990,31 +2143,53 @@ impl<'a> Checker<'a> {
                         &mut self.unifier,
                     );
                     match inst {
-                        Type::Function { params, .. } if !params.is_empty() => params[0].clone(),
-                        _ => p.clone(),
+                        Type::Function { params, ret } if !params.is_empty() => {
+                            (params[0].clone(), *ret)
+                        }
+                        _ => (p.clone(), ctor.result.clone()),
                     }
                 };
+                self.unify(cp.span, ty, &result);
+                // Pick up substitutions from unifying with the scrutinee.
+                let payload = self.prune(&payload);
                 if let Some(CtorPatternArg::Bare(sub)) = cp.args.first() {
-                    self.bind_pattern(sub, &p);
+                    self.bind_pattern(sub, &payload);
                 }
             }
             CtorBindingKind::Shape(fields) => {
-                let fields: Vec<(String, Type)> = if ctor.generics.is_empty() {
-                    fields.clone()
+                // Build Function-like scheme: result type + field types under one
+                // instantiation so field binders match the scrutinee's type args.
+                let (fields, result) = if ctor.generics.is_empty() {
+                    (fields.clone(), ctor.result.clone())
                 } else {
-                    fields
-                        .iter()
-                        .map(|(n, t)| {
-                            let ft = ty::instantiate(&ctor.generics, t, &mut self.unifier);
-                            (n.clone(), ft)
-                        })
-                        .collect()
+                    let field_params: Vec<Type> = fields.iter().map(|(_, t)| t.clone()).collect();
+                    let inst = ty::instantiate(
+                        &ctor.generics,
+                        &Type::Function {
+                            params: field_params,
+                            ret: Box::new(ctor.result.clone()),
+                        },
+                        &mut self.unifier,
+                    );
+                    match inst {
+                        Type::Function { params, ret } => {
+                            let fs: Vec<(String, Type)> = fields
+                                .iter()
+                                .zip(params.iter())
+                                .map(|((n, _), t)| (n.clone(), t.clone()))
+                                .collect();
+                            (fs, *ret)
+                        }
+                        _ => (fields.clone(), ctor.result.clone()),
+                    }
                 };
+                self.unify(cp.span, ty, &result);
                 for arg in &cp.args {
                     match arg {
                         CtorPatternArg::Named { name, pattern } => {
                             if let Some((_, ft)) = fields.iter().find(|(n, _)| n == &name.name) {
-                                self.bind_pattern(pattern, ft);
+                                let ft = self.prune(ft);
+                                self.bind_pattern(pattern, &ft);
                             } else {
                                 self.emit(error::unknown_field(name.span, ty, &name.name));
                             }
@@ -2023,7 +2198,8 @@ impl<'a> Checker<'a> {
                             // Pun: binding name = field name.
                             if let PatternKind::Binding(n) = &sub.kind {
                                 if let Some((_, ft)) = fields.iter().find(|(f, _)| f == n) {
-                                    self.bind_pattern(sub, ft);
+                                    let ft = self.prune(ft);
+                                    self.bind_pattern(sub, &ft);
                                 }
                             }
                         }
@@ -2038,9 +2214,14 @@ impl<'a> Checker<'a> {
         let then_ty = self.synth_block(&ifx.then);
         match &ifx.else_ {
             None => {
-                // if without else: Nil if then is Nil/Never, else error loosely.
-                self.expect(ifx.then.span, &Type::Nil, &then_ty);
-                Type::Nil
+                // R-ALIGN-4: `if` without `else` is a type error (no unit type).
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span: ifx.then.span,
+                    message: "`if` without `else` is not allowed — both branches are required".into(),
+                    hint: Some("add `else { … }` with the same type as the then branch".into()),
+                });
+                then_ty
             }
             Some(ElseBranch::Block(b)) => {
                 let else_ty = self.synth_block(b);
@@ -2108,15 +2289,48 @@ impl<'a> Checker<'a> {
 
     fn synth_binary(&mut self, span: Span, op: BinaryOp, lhs: &Expr, rhs: &Expr) -> Type {
         match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+            // §4.3: `+` is Int/Float arithmetic and also String concatenation.
+            // Sub/Mul/Div/Rem are numeric only (closed set, not user-overloaded).
+            BinaryOp::Add => {
                 let lt = self.synth_expr(lhs);
                 let rt = self.synth_expr(rhs);
-                let lt = self.expand(&lt);
-                let rt = self.expand(&rt);
-                let lt = self.prune(&lt);
-                let rt = self.prune(&rt);
+                let lt = self.prune(&self.expand(&lt));
+                let rt = self.prune(&self.expand(&rt));
                 match (&lt, &rt) {
                     (Type::Int, Type::Int) => Type::Int,
+                    (Type::UInt, Type::UInt) => Type::UInt,
+                    (Type::Float, Type::Float) => Type::Float,
+                    (Type::String, Type::String) => Type::String,
+                    // One side known String: force the other (incl. type vars).
+                    (Type::String, _) => {
+                        self.expect(rhs.span, &Type::String, &rt);
+                        Type::String
+                    }
+                    (_, Type::String) => {
+                        self.expect(lhs.span, &Type::String, &lt);
+                        Type::String
+                    }
+                    // Undetermined operands: no polymorphic defaulting beyond Int
+                    // (same policy as other arithmetic when no context).
+                    (Type::Var(_), _) | (_, Type::Var(_)) => {
+                        self.expect(lhs.span, &Type::Int, &lt);
+                        self.expect(rhs.span, &Type::Int, &rt);
+                        Type::Int
+                    }
+                    _ => {
+                        self.emit(error::type_mismatch(span, &lt, &rt));
+                        self.unifier.fresh_var()
+                    }
+                }
+            }
+            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                let lt = self.synth_expr(lhs);
+                let rt = self.synth_expr(rhs);
+                let lt = self.prune(&self.expand(&lt));
+                let rt = self.prune(&self.expand(&rt));
+                match (&lt, &rt) {
+                    (Type::Int, Type::Int) => Type::Int,
+                    (Type::UInt, Type::UInt) => Type::UInt,
                     (Type::Float, Type::Float) => Type::Float,
                     (Type::Var(_), _) => {
                         self.expect(lhs.span, &Type::Int, &lt);
@@ -2140,7 +2354,7 @@ impl<'a> Checker<'a> {
                 let lt = self.prune(&self.expand(&lt));
                 let rt = self.prune(&self.expand(&rt));
                 match (&lt, &rt) {
-                    (Type::Int, Type::Int) | (Type::Float, Type::Float) | (Type::String, Type::String) => {
+                    (Type::Int, Type::Int) | (Type::UInt, Type::UInt) | (Type::Float, Type::Float) | (Type::String, Type::String) => {
                         Type::Bool
                     }
                     _ => {
@@ -2833,26 +3047,78 @@ pub fn collect_exports(module: &Module, checker: &Checker<'_>) -> ModuleBinding 
 }
 
 /// Check a single module with the given builtins and optional pre-bound modules.
+///
+/// `shared_adts` / `shared_abstracts` carry definitions from already-checked
+/// dependency modules so exhaustiveness and abstract expansion see imported
+/// ADTs/abstracts by their home-module key.
 pub fn check_one(
     home: String,
     module: &Module,
     builtins: &HashMap<String, ModuleBinding>,
     prebound: &[(String, ModuleBinding)],
-) -> (Vec<Diagnostic>, CallProtocols, ModuleBinding) {
+) -> (Vec<Diagnostic>, CallProtocols, ModuleBinding, TypeInfo) {
+    let (diags, protocols, exports, type_info, _adts, _abstracts) =
+        check_one_with_shared(home, module, builtins, prebound, &AdtTable::new(), &AbstractTable::new());
+    (diags, protocols, exports, type_info)
+}
+
+fn check_one_with_shared(
+    home: String,
+    module: &Module,
+    builtins: &HashMap<String, ModuleBinding>,
+    prebound: &[(String, ModuleBinding)],
+    shared_adts: &AdtTable,
+    shared_abstracts: &AbstractTable,
+) -> (
+    Vec<Diagnostic>,
+    CallProtocols,
+    ModuleBinding,
+    TypeInfo,
+    AdtTable,
+    AbstractTable,
+) {
     let mut checker = Checker::new(home.clone(), builtins);
+    // Seed with dependency definitions so `match` on imported ADTs is exhaustive
+    // and abstract types from deps resolve by home key.
+    for (k, v) in shared_adts {
+        checker.adts.insert(k.clone(), v.clone());
+    }
+    for (k, v) in shared_abstracts {
+        checker.abstracts.insert(k.clone(), v.clone());
+    }
     for (alias, binding) in prebound {
         checker.install_user_module(alias.clone(), binding.clone());
     }
     checker.check_module(module);
     let exports = collect_exports(module, &checker);
-    (checker.diagnostics, checker.protocols, exports)
+    let type_info = checker.finalize_type_info();
+    (
+        checker.diagnostics,
+        checker.protocols,
+        exports,
+        type_info,
+        checker.adts,
+        checker.abstracts,
+    )
 }
 
 /// Check all modules in a graph (topological order).
-pub fn check_graph(graph: &ModuleGraph) -> (Vec<Diagnostic>, HashMap<String, CallProtocols>) {
+pub fn check_graph(
+    graph: &ModuleGraph,
+) -> (
+    Vec<Diagnostic>,
+    HashMap<String, CallProtocols>,
+    HashMap<String, TypeInfo>,
+) {
     let mut all_diags = graph.diagnostics.clone();
     let mut all_protocols = HashMap::new();
+    let mut all_type_info = HashMap::new();
     let mut checked_exports: HashMap<String, ModuleBinding> = HashMap::new();
+    // Shared across the graph: ADT/abstract tables keyed by (home_module, name).
+    // Without this, a consumer matching an imported ADT only has local ctors and
+    // exhaustiveness falls through to "foreign → catch-all only".
+    let mut shared_adts: AdtTable = AdtTable::new();
+    let mut shared_abstracts: AbstractTable = AbstractTable::new();
 
     // Only check modules that are not in a cycle residual — check all in order.
     let keys: Vec<String> = if graph.order.len() == graph.modules.len() {
@@ -2872,31 +3138,49 @@ pub fn check_graph(graph: &ModuleGraph) -> (Vec<Diagnostic>, HashMap<String, Cal
         let mut prebound = Vec::new();
         for imp in &loaded.module.imports {
             let path = &imp.path.value;
-            if graph.builtins.contains_key(path) {
+            // Same resolution as graph load / topo (`ono:list` → `std/list`).
+            let dep_key = modules::resolve_import_path(&key, path);
+            if graph.builtins.contains_key(&dep_key) {
                 continue;
             }
-            let dep_key = {
-                let importer = std::path::Path::new(&key);
-                let base = importer.parent().unwrap_or_else(|| std::path::Path::new("."));
-                let candidate = if path.ends_with(".ono") {
-                    base.join(path)
-                } else {
-                    base.join(format!("{path}.ono"))
-                };
-                modules::normalize_path_key(&candidate)
-            };
             if let Some(exports) = checked_exports.get(&dep_key) {
                 if let Some(alias) = modules::import_binding_name(imp) {
+                    prebound.push((alias, exports.clone()));
+                } else {
+                    // Named imports have no plain alias; install under the last
+                    // path segment so `bind_imports` can resolve ctors/types.
+                    let rest = path.split_once(':').map(|(_, r)| r).unwrap_or(path);
+                    let alias = rest
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(rest)
+                        .trim_start_matches("./")
+                        .trim_end_matches(".ono")
+                        .to_string();
                     prebound.push((alias, exports.clone()));
                 }
             }
         }
-        let (diags, protocols, exports) =
-            check_one(key.clone(), &loaded.module, &graph.builtins, &prebound);
+        let (diags, protocols, exports, type_info, adts, abstracts) = check_one_with_shared(
+            key.clone(),
+            &loaded.module,
+            &graph.builtins,
+            &prebound,
+            &shared_adts,
+            &shared_abstracts,
+        );
+        // Merge this module's definitions for dependents.
+        for (k, v) in adts {
+            shared_adts.insert(k, v);
+        }
+        for (k, v) in abstracts {
+            shared_abstracts.insert(k, v);
+        }
         all_diags.extend(diags);
         all_protocols.insert(key.clone(), protocols);
+        all_type_info.insert(key.clone(), type_info);
         checked_exports.insert(key, exports);
     }
 
-    (all_diags, all_protocols)
+    (all_diags, all_protocols, all_type_info)
 }

@@ -1,6 +1,28 @@
 # The Ono Language Specification
 
-*Draft 0.8 — 2026-07-16. Supersedes draft 0.7. "Ono" remains a working title.*
+*Draft 0.13 — 2026-07-21. Supersedes draft 0.10. "Ono" remains a working title.*
+
+*Changes from 0.11, in brief: **Imports use schemes** `ono:`, `nodejs:`, and `file:` (replacing bare `std/…`, `nodejs/…`, and bare/`./` path forms).*
+
+*Changes from 0.10, in brief: **`Cell` is removed.** There is no mutable Ono
+value type. Bindings and data are immutable; mutable state lives only inside
+platform handles (`extern` / abstract types). Streaming accumulation is a
+platform concern (e.g. `onDataUntil`), not app-side cells.*
+
+*Changes from 0.9, in brief: **`Nil` is removed.** There is no unit type or
+value. Empty success is a **Bool brand** (true-only API); `std/done` provides
+`Done` / `done()` for entry points, tests, and FFI shims. `main` /
+`test` return `Done` | `Result<Done, E>` | `Task<Done, E>`. **`if` always
+requires `else`.** Language carriers add **`UInt`** and **`Bytes`**; fixed
+widths live in `std/u8`…`std/i32`. Effect APIs return domain proofs or
+payloads (`Logged`, `Written`, `Handled`), not unit.
+`DivisionByZero` is abstract over `Bool`. Normative companion:
+`docs/type-system.md`.*
+
+*Changes from 0.8, in brief: **`Dynamic` is removed.** Opacity is abstract types
+(§3.4) and ADTs only. Wire data is `JsonValue` + decoders (`decode.parse` takes
+`JsonValue`); extern signatures declare concrete or abstract types; foreign
+handles are abstract brands. No `decode.dynamic`.*
 
 *Changes from 0.7, in brief: **anonymity may flow, but not rest.** A function's
 parameter list now formally denotes an anonymous record type — labels are its
@@ -10,7 +32,7 @@ positions). Return types may be records; the pipe fills the first-declared
 field. Anonymous records are confined to flow positions — parameters, returns,
 locals, and the carriers `Option`/`Result`/`Task` — and banned where data
 rests: declared-type fields (R1), the storage builtins `List`/`Dict`/`Set`/
-`Cell` (R2), and module-level `let`s (R3), all E0632. Shape types gain
+and module-level `let`s (R3), all E0632. (Former `Cell` storage is gone.) Shape types gain
 constructor-spread update (`User(..u, active: false)`); `decode.shape` targets
 declared shapes wherever decoded data rests; variadics are named `List`
 parameters; hot tasks make bind-then-await the heterogeneous parallelism idiom.*
@@ -21,9 +43,8 @@ performs no boundary validation; an extern block is its author's assertion that
 the foreign code honors Ono's runtime representations (§12.2). Guarantee 1 is
 reworded honestly: sound modulo extern declarations and panics, with the whole
 trust surface greppable as `extern`. The stdlib ships spec-typed platform
-bindings (`web/*` carries the DOM spec's types); `Dynamic` + decoders remain as
-the opt-in sanitization layer for whatever a developer chooses not to trust.
-Extern blocks gain `as`-renames.*
+bindings (`web/*` carries the DOM spec's types); decoders refine wire/`JsonValue`
+data. Extern blocks gain `as`-renames.*
 
 *Changes from 0.5, in brief: **the mental-execution law.** Dot-invoked behavior is
 deleted in every variant — the dot reads data, never invokes behavior. Behavior is
@@ -53,15 +74,15 @@ A Ono program that compiles has these properties:
    declarations are **trusted assertions by their author** (§12.2): the entire
    trust surface of a program is its `extern` blocks — explicit, enumerable,
    greppable, developer-owned. Ono is *sound modulo extern declarations and
-   panics*. The stdlib's platform bindings carry the platform's spec types;
-   `Dynamic` + decoders (§12.1) are the sanitization layer you compose on top
-   wherever you choose distrust.
+   panics*. The stdlib's platform bindings carry the platform's types; decoders
+   (§12.1) refine `JsonValue` and other structured wire data.
 2. **Absence is typed.** No `null`, no `undefined`. `Option<T>` is the only encoding
    of "maybe no value."
 3. **Failure is typed.** No exceptions in normal control flow; fallible functions
    return `Result<T, E>`. Panics exist only for bugs (§7.4) and abort the program.
-4. **Bindings never change; data never mutates.** The single escape hatch is
-   `Cell<T>` (§9.2), whose reads and writes are always explicit calls.
+4. **Bindings never change; data never mutates.** There is no assignment, no
+   mutable capture, and no `Cell`. Mutable state lives only inside platform
+   handles (abstract types / `extern`) (§9.2).
 5. **Matches are total.** `match` must cover every case or include a wildcard arm.
 6. **Self-tail calls never grow the stack.** Guaranteed elimination, §5.4.
 7. **A name is a claim.** Every `type` declaration creates identity: possession of
@@ -123,7 +144,7 @@ true  false                               // Bool
 sql`select * from ${table}`               // tagged template — tag named at the site
 [1, 2, 3]                                 // List
 { x: 1.0, y: 2.0 }                        // record
-Nil                                       // the unit value
+// no unit value — empty success is a Bool brand (`done()`, `logged()`, …)
 ```
 
 `1` is always `Int`; `1.0` is always `Float`. There are no polymorphic numeric
@@ -184,8 +205,8 @@ parenthesize on the previous line. The formatter never produces either ambiguity
 
 `{` opens a record literal only where an expression is expected AND the first token
 inside is `identifier:` or `...`. Otherwise `{` opens a block. The one ambiguous
-case is an empty `{}` — that is always the empty record; the empty block is spelled
-`Nil` (and note `if (c) {}` is therefore a type error, not a no-op). The grammar
+case is an empty `{}` — that is always the empty record; there is **no empty
+block** and **no unit type** (and note `if (c) {}` is a parse/type error). The grammar
 does not require parentheses around record-bodied lambdas — `(x) => { value: x }`
 parses as a record by the rule above — but the formatter always writes
 `(x) => ({ value: x })` for the reader's benefit. (Labeled call arguments never
@@ -196,7 +217,7 @@ directly after `{` in expression position is a record field.)
 
 ```
 let function type export import from as if else match return
-async await extern test panic assert inspect Nil true false
+async await extern test panic assert inspect true false
 ```
 
 `from` is contextual: reserved only inside `import` forms; elsewhere it is an
@@ -213,11 +234,12 @@ their operands are exempt from the labeling rule the way operator operands are.
 | Type | Companion module | Semantics |
 |---|---|---|
 | `Bool` | `std/bool` | `true` / `false` |
-| `Int` | `std/int` | JS safe-integer semantics: integral values in ±(2⁵³−1), stored as JS numbers. Literals outside the range are a **compile error**. Overflow at runtime **panics** (checked adds — the compiler elides checks it can prove safe). `/` truncates toward zero; `/` and `%` by zero **panic** (division by zero is a bug; use `int.dividedBy(of: a, by: b) : Result<Int, DivisionByZero>` when it isn't — `std/int` exports `type DivisionByZero = Nil` abstractly, with `divisionByZero` as its exported value). |
+| `Int` | `std/int` | JS safe-integer semantics: integral values in ±(2⁵³−1), stored as JS numbers. Literals outside the range are a **compile error**. Overflow at runtime **panics** (checked adds — the compiler elides checks it can prove safe). `/` truncates toward zero; `/` and `%` by zero **panic** (division by zero is a bug; use `int.dividedBy(of: a, by: b) : Result<Int, DivisionByZero>` when it isn't — `std/int` exports `type DivisionByZero = Bool` abstractly, with `divisionByZero` as its exported true-only value). Integral literals are always `Int` (never `UInt`). |
+| `UInt` | `std/uint` | Safe integer ≥ 0 (same JS number carrier). No bare integral literal of this type — use `uint.fromInt` / `uint.from`. Arithmetic is closed: `UInt` op `UInt` only. |
 | `Float` | `std/float` | IEEE-754 double. `0.0 / 0.0` is `NaN`; `1.0 / 0.0` is `Infinity`. `float.nan`, `float.infinity` are provided; there are no NaN/Infinity literals. |
 | `String` | `std/string` | The JS string type. `string.length` and all `std/string` functions count **Unicode code points** unless a function's doc says otherwise; `string.utf16Length` exposes the raw JS length for FFI work. Strings are immutable. |
-| `Nil` | — | The unit type with the single value `Nil`. |
-| `Never` | — | The type of expressions that do not produce a value: `panic(…)`, `return e`, and the propagation arm of `?`. `Never` unifies with every type — this is what makes `let x = if (c) { return Err(e) } else { 42 }` well-typed (`x : Int`). `Never` cannot be named in annotations. |
+| `Bytes` | `std/bytes` | Contiguous bytes → JS `Uint8Array`. Construct via `std/bytes` (no dedicated literal in v1). Not a Dict/Set key. |
+| `Never` | — | The type of expressions that do not produce a value: `panic(…)`, `return e`, and the propagation arm of `?`. `Never` unifies with every type — this is what makes `let x = if (c) { return Err(e) } else { 42 }` well-typed (`x : Int`). `Never` cannot be named in annotations. There is **no** `Nil` / unit type. |
 
 A **companion module** is documentation, not semantics: it says where the
 stdlib's functions *for* a type live (`int.toString`, `string.compare`) — it
@@ -255,8 +277,8 @@ count: 0 }, with: …)`); lambda parameter annotations; `extern` signatures
   type — `type Token = { hash: String }` — where the declaration *is* the
   naming act, §3.4.)
 - **R2 — as an argument of the storage builtins** `List`, `Dict`, `Set`,
-  `Cell`, wherever the type occurs, however deep, written or inferred:
-  `[{ name: "ana" }]`, `cell.new(of: { x: 1 })`, and `List<Task<{ a: Int }>>`
+  wherever the type occurs, however deep, written or inferred:
+  `[{ name: "ana" }]` and `List<Task<{ a: Int }>>`
   are all E0632. Collections force names — even on the wire (`decode.shape`,
   §12.1).
 - **R3 — as the type of a module-level `let`** (exported or not). Module
@@ -405,8 +427,8 @@ it to an abstract type with an invoker. Revisit trigger recorded in §16.)
 | `Dict<K, V>` | `std/dict` | immutable map; `K` restricted, §10.2 |
 | `Set<T>` | `std/set` | immutable set; `T` restricted as Dict keys, §10.2 |
 | `Task<T, E>` | `std/task` | typed future, §8 |
-| `Cell<T>` | `std/cell` | mutation escape hatch, §9.2 |
-| `Dynamic` | `std/decode` | opaque foreign value, §12; usable only through std/decode |
+| `Decoder<T>` | `std/decode` | wire-value refiner, §12.1 |
+| `JsonValue` | `std/json` | closed JSON grammar, §13 |
 
 There are **no tuples**. Where other languages return pairs, Ono returns a record:
 `function divMod(of: Int, by: Int): { div: Int, mod: Int }`. (Names beat positions —
@@ -465,13 +487,13 @@ bindings may be exported. Mutual recursion is legal between `function` declarati
 
 ### 4.2 Blocks and `if`
 
-Blocks are expressions evaluating to their final expression. `if` is an expression;
-**`else` is mandatory when a non-`Nil` value is needed**; an `if` without `else`
-has type `Nil` and its branch must have type `Nil`:
+Blocks are expressions evaluating to their final expression (there is no unit
+type — a block that ends in `let` alone is ill-typed). `if` is an expression;
+**`else` is always required** (both branches must unify to the same type):
 
 ```ts
 let label = if (n > 0) { "positive" } else { "non-positive" }
-if (verbose) { log.info(message: "starting") }       // Nil-typed, no else needed
+if (verbose) { log.info(message: "starting") } else { done() }
 ```
 
 Evaluation is strict, left-to-right, everywhere: function arguments (in their
@@ -510,12 +532,13 @@ deliberately. Consequences, straight from the table with no exceptions:
 
 Other rules:
 
-- Arithmetic `+ - * / %`: both operands `Int`, or both `Float`. `+` additionally
-  concatenates `String + String`. These are **built-in resolutions over a closed
-  set**, not user-extensible overloading; when the operand type is undetermined
-  (`(a, b) => a + b` with no context), the compile error asks for an annotation —
-  there is no defaulting. This is a documented exception to principal typing.
-  Abstract types are outside the closed set outside their home module (§3.4).
+- Arithmetic `+ - * / %`: both operands `Int`, both `UInt`, or both `Float` —
+  no cross-carrier arithmetic. `+` additionally concatenates `String + String`.
+  These are **built-in resolutions over a closed set**, not user-extensible
+  overloading; when the operand type is undetermined (`(a, b) => a + b` with no
+  context), defaulting is to `Int` (or a compile error when that fails). Abstract
+  types are outside the closed set outside their home module (§3.4). Bitwise ops
+  live on fixed-width / `Bytes` modules, not bare `Int`/`UInt`/`Float`.
 - `== !=`: structural equality, §10.
 - `&& || !`: `Bool` only, short-circuit.
 - `?.` and `?` are single tokens. `x?.f` never lexes as `x ? .f`.
@@ -546,7 +569,7 @@ independently marked; `|>` and `|?>` mix freely, and a `|>` after an
 Option-carrying stage pipes the `Option` itself:
 
 ```ts
-pending |> cell.get |?> timer.cancel                        // Option<Timer> → Option<Nil>
+maybeTimer |?> timer.cancel                                   // Option<Timer> → Option<Done>
 document.query(selector: "#save") |?> element.on(event: Click, handler: save)
 config.port |?> net.validatePort |?> net.connect            // flattening: stays Option<Conn>
 ```
@@ -559,7 +582,7 @@ config.port |?> net.validatePort |?> net.connect            // flattening: stays
 match user.plan {
   Free                        => showUpgradeBanner(),
   Pro(seats) if seats > 10    => showEnterprisePitch(),
-  Pro(_)                      => Nil,
+  Pro(_)                      => done(),
 }
 ```
 
@@ -568,7 +591,7 @@ Pattern forms:
 ```
 _                       wildcard
 name                    binding (always camelCase — §2.2 makes this unambiguous)
-42  "yes"  true  Nil    literal (Int, String, Bool, Nil — not Float)
+42  "yes"  true  false  literal (Int, String, Bool — not Float)
 Some(p)                 payload constructor: positional subpattern
 Circle(radius)          shape constructor: named parameters, punned…
 Rect(w: width, h: _)    …or `name: subpattern`; any SUBSET may be matched
@@ -602,11 +625,27 @@ let bump   = (p: { x: Float }) => ({ ...p, x: p.x + 1.0 })
 ```
 
 Lambda parameters are positional — labels belong to declared functions (§5.2), and
-a lambda is a value, not a declaration. `return e` performs early exit from the
-**nearest enclosing `function`** (never from a lambda — `return` inside a lambda is
-a compile error; a lambda's value is its body). `return e` has type `Never`, which
-is how it embeds in expressions. The same scoping law governs `?` (§7.2): both are
-legal exactly where early exit is.
+a lambda is a value, not a declaration. A lambda's value is **its body expression**
+(no `return` in lambdas — `return` inside a lambda is a compile error).
+
+**`function` and `test` bodies require `return` on every path.** The last expression
+of a block is **not** automatically the function result. Write `return e`. `return e`
+has type `Never`, which is how it embeds in `if`/`match` arms. The same scoping law
+governs `?` (§7.2): both are legal exactly in a `function`/`test` body (not lambdas).
+
+```ts
+export function abs(of: Int): Int {
+  if (of < 0) { return 0 - of } else { return of }
+}
+
+export function sum(of: List<Int>, acc: Int): Int {
+  match of {
+    [] => return acc,
+    [x, ...rest] => return sum(of: rest, acc: acc + x),  // self-tail via return
+  }
+}
+```
+
 
 ---
 
@@ -818,7 +857,7 @@ name; `?` marks, at the end of a binding, exactly where failure exits.
 ```ts
 match document.query(selector: "#greeting") {
   Some(el) => element.setText(of: el, to: "Hello!"),
-  None     => Nil,
+  None     => done(),
 }
 
 document.query(selector: "#greeting") |?> element.setText(to: "Hello!")   // same, when None is fine
@@ -947,9 +986,10 @@ explicitly via `task.controller()`.
 
 ### 8.5 Entry point
 
-An executable module exports `main`, of type `() => Nil`, `() => Result<Nil, E>`,
-or `() => Task<Nil, E>`. The runtime runs it; an `Err` is printed via `inspect`
-(§10.3) and the process exits with status 1.
+An executable module exports `main`, of type `() => Done`, `() => Result<Done, E>`,
+or `() => Task<Done, E>` (`Done` is the ambient empty-success brand from
+`std/done`; prefer domain brands in libraries). The runtime runs it; an `Err` is
+printed via `inspect` (§10.3) and the process exits with status 1.
 
 ---
 
@@ -961,21 +1001,14 @@ Ono does not track effects. Any function may log, fetch, or touch the DOM. No
 function can mutate Ono data — there is no assignment form, no mutable field,
 no mutable capture.
 
-### 9.2 `Cell<T>`
+### 9.2 No mutable Ono values
 
-```ts
-let pending: Cell<Option<Timer>> = cell.new(of: None)
-pending |> cell.set(to: Some(t))             // writes are explicit, addressed calls
-pending |> cell.get |?> timer.cancel         // reads too
-```
+There is **no** `Cell`, no assignment, and no mutable capture. Platform APIs may
+hold mutable state behind abstract handles (`Conn`, `Timer`, file streams); that
+state is not an Ono value and is not readable except through the handle's API.
 
-(`std/timer` declares `Timer` as an abstract type and exports
-`timer.after(ms: Int, run: () => Nil) : Timer` and `cancel : (Timer) => Nil`.)
+---
 
-`Cell` is an ordinary value (it may be captured, stored in records, passed around) —
-so guarantee 4 is precisely this: *bindings are immutable and data is immutable;
-a `Cell`'s content is mutable wherever the Cell flows, and every read/write is a
-visible call*. Two cells are `==` only if they are the same cell (§10.1).
 
 ---
 
@@ -986,20 +1019,19 @@ visible call*. Two cells are `==` only if they are the same cell (§10.1).
 Structural, same-type-only (comparing different types is a compile error — and an
 abstract type is a different type from its underlying, outside its home module).
 **Comparability is a recursive built-in constraint**: a type is comparable iff
-every component type is (`Cell` counts, by identity; an abstract type inherits
+every component type is (an abstract type inherits
 its underlying type's comparability — the *equation* is hidden, the *capability*
 is not, so `UserId == UserId` works everywhere). `==` at a type containing a
-function, `Task`, or `Dynamic` anywhere in its structure is a compile error, and
-the message names the offending field path. Normative cases:
+function or `Task` anywhere in its structure is a compile error, and the
+message names the offending field path. Normative cases:
 
 | Type | `==` means |
 |---|---|
-| `Int`, `Bool`, `String`, `Nil` | value equality |
+| `Int`, `UInt`, `Bool`, `String` | value equality |
 | `Float` | IEEE: `NaN == NaN` is **false**; `-0.0 == 0.0` is **true** |
 | records, ADTs, `Option`, `Result`, `List`, `Dict`, `Set` | recursive structural equality of contents (components must be comparable) |
 | abstract types | the underlying type's equality (same values, same answer) |
-| `Cell` | **identity** — same cell |
-| functions, `Task`, `Dynamic` | **compile error** — not comparable |
+| functions, `Task` | **compile error** — not comparable |
 
 So `handlers == handlers` (a record with a function-valued field, §3.2) is rejected
 at compile time with the field path. Generic code that needs equality takes a
@@ -1007,15 +1039,16 @@ comparison function parameter: `list.contains(of: xs, item: x, comparedWith: eq)
 
 ### 10.2 Dict and Set keys
 
-`Dict<K, V>` and `Set<T>` require the key/element type ∈ {`Int`, `String`, `Bool`}
+`Dict<K, V>` and `Set<T>` require the key/element type ∈ {`Int`, `UInt`, `String`, `Bool`}
 or an abstract type over one (built-in constraint; abstract types erase, so this
-costs nothing — §14). `Float` keys are rejected (NaN would poison lookup).
+costs nothing — §14). `Float` and `Bytes` keys are rejected (`Float` for NaN;
+`Bytes` not a Dict key in v1).
 
 ### 10.3 Debug representation
 
 `inspect(x)` (a keyword expression-form, like `panic` — callable everywhere with no
 import, returns `String`) renders any value for humans; functions render as
-`<function>`, cells as `<cell: …>`; abstract types render as their underlying value
+`<function>`; abstract types render as their underlying value
 (erasure means the runtime cannot know the name — a debugging trade of §3.4's
 zero-cost guarantee). It is for logs, tests, and the `main` error printer — not a
 serialization format. This settles "printing without type classes": one
@@ -1031,11 +1064,25 @@ One file = one module. Imports are qualified, and types are always imported
 *marked*:
 
 ```ts
-import "std/list"                            // binds `list` for qualified calls
-import "std/option" as opt                   // alias binding
-import { type Account, Circle, Rect } from "geo/shapes"
+import "ono:list"                            // binds `list` for qualified calls
+import "ono:option" as opt                   // alias binding
+import "nodejs:net"                          // platform package
+import "file:./http"                              // user module — path form required
+import { type Account, Circle, Rect } from "file:./geo/shapes"
 //        └ types marked `type` ┘  └ constructors, plain ┘   — never functions
 ```
+
+**Import schemes (required):** every import string uses a scheme.
+
+- `ono:<name>` — language packages (`ono:list` maps to the `std/list` signature
+  table and runtime; `ono:web/http` for the web HTTP surface)
+- `nodejs:<name>` — Node platform packages (`nodejs:net` → `lib/nodejs/net.ono`)
+- `file:<path>` — user modules; path must be relative (`file:./http`) or absolute
+  (`file:/…`)
+
+Bare forms (`std/list`, `./http`, `http`, `nodejs/net`) are illegal (E0502). The
+binder for a plain import is the last path segment (`ono:list` → `list`,
+`file:./http` → `http`).
 
 **The prelude is closed and memorizable**: the constructors `Some`, `None`, `Ok`,
 `Err`, and the names of the built-in types (§3.1, §3.5) are ambient in every module.
@@ -1068,85 +1115,70 @@ must be acyclic. The cycle error prints the chain.
 
 > **The trust model in one sentence: the developer decides.** An `extern`
 > declaration is its author's assertion, trusted as written; the stdlib ships
-> spec-typed bindings for the platform; and `Dynamic` + decoders are the
-> sanitization layer any program can put on top of anything it chooses not to
-> trust. The language never imposes a trust policy — it makes every trust
-> point visible.
+> platform bindings; decoders refine structured wire data (`JsonValue` and
+> platform payloads). There is **no `Dynamic` type** — opacity is abstract
+> types (§3.4). The language never imposes a trust policy; it makes every
+> trust point visible.
 
-### 12.1 `Dynamic` and decoders — the sanitization layer
+### 12.1 Decoders — refining wire data
 
 ```ts
-function readUser(dyn: Dynamic): Result<{ id: Int, name: String, email: Option<String> }, DecodeError> {
+import "ono:decode"
+import "ono:json"
+import { type JsonValue } from "ono:json"
+
+function readUser(
+  wire: JsonValue,
+): Result<{ id: Int, name: String, email: Option<String> }, DecodeError> {
   let decodeUser = decode.record(fields: {   // local: a record decoder is flow (§3.2 —
     id:    decode.int,                       // at module level this let would be E0632)
     name:  decode.string,
     email: decode.option(of: decode.string),
   })
-  dyn |> decode.parse(using: decodeUser)
+  wire |> decode.parse(using: decodeUser)
 }
 ```
 
-A `Dynamic` supports no operations at all — no fields, no `==`; the only
-functions that accept one live in `std/decode`, and they only decode.
-`decode.parse(of: Dynamic, using: Decoder<T>) : Result<T, DecodeError>` is the
-runner; `std/decode` declares `type DecodeError = DecodeError(path: String,
-message: String)` (a shape type — `path` is a JSON-pointer-style location like
+`decode.parse(of: JsonValue, using: Decoder<T>) : Result<T, DecodeError>` runs
+a decoder; `std/decode` declares `type DecodeError = DecodeError(path: String,
+message: String)` (shape type — `path` is a JSON-pointer-style location like
 `"users[3].email"`). Decoders compose: `decode.list`, `decode.oneOf`,
-`decode.andThen` (versioned/conditional payloads), `decode.attempt(with: fn)`
-(pipe a decoded value through a `Result`-returning refiner — the abstract-type
-decoder pattern, §3.4), `decode.map`, `decode.dynamic` (identity, for deferred
-decoding). `decode.option` maps JS `null` and `undefined` to `None`.
+`decode.andThen`, `decode.attempt(with: fn)` (abstract-type decoder pattern,
+§3.4), `decode.map`. `decode.option` maps JS `null`/`undefined` to `None`.
 **`decode.shape(of: Ctor, fields: {…})` decodes into a declared shape type** —
-the required route wherever decoded data rests (§3.2): a `Decoder<List<record>>`
-or a module-level record decoder is E0632, so rows that will be kept are shaped
-first (`decode.list(of: decode.shape(of: Row, fields: …))` — §17 shows the
-pattern), while `decode.record` remains for read-and-immediately-destructure
-flow like `readUser` above.
-
-`Dynamic` is **opt-in distrust**, not a mandatory gate: a binding author who
-declares precise types (§12.2) never produces one, while a program that wants
-verification declares `Dynamic` at the edge and decodes. Both postures compose —
-use a spec-typed library as-is, or wrap its results in your own refinement
-(`decode.attempt`, validating functions) where your application's stakes demand
-it. The stdlib's own choices model this: `web/*` declares the DOM spec's types
-(§12.2), and **JSON never touches `Dynamic` at all** — JSON is a closed
-grammar, so `json.parse` returns the fully-typed, matchable `JsonValue` (§13);
-what is untrusted about wire data is *which* shape it has, and that question is
-answered by `match` or `json.decode`, not by opacity. `Dynamic` remains for
-foreign values with no grammar: FFI returns, callbacks, rejections.
+required wherever decoded data rests (§3.2); `decode.record` remains for
+read-and-immediately-destructure flow. Platform helpers (e.g. `http.json`)
+apply the same `Decoder<T>`s to host payloads. JSON's grammar is `JsonValue`
+(§13); which *shape* the wire has is answered by `match` or decode — not by an
+untyped hole.
 
 ### 12.2 `extern` — trusted declarations
 
 ```ts
 extern "./dom-shim.js" {
-  function querySelector(selector: String): Option<Element>   // the DOM spec's type,
+  function querySelector(selector: String): Option<Element>   // platform type,
   function inputValue(node: InputElement): String             // declared as such
-  function setText as shimSetText(node: Element, text: String): Nil   // `as` rename
+  function setText as shimSetText(node: Element, text: String): Done  // `as` rename
 }
 
 extern "luxon" {
-  function fromISO(s: String): Dynamic       // this author chose distrust — also fine
+  function fromISO(s: String): String       // concrete (or abstract) type only
 }
 ```
 
-An `extern` declaration may claim **any Ono type**, and it is **trusted as
-written**: it is the binding author's assertion that the foreign code consumes
-and produces values in Ono's runtime representations (§14) at the declared
-types. The language performs **no boundary validation** — if you declare that
-`querySelector` returns `Option<Element>`, verifying that is on you (and on the
-shim: JS `null` is *not* a Ono `None` — a raw DOM API returning `node | null`
-is shimmed to the §14 tagged representation, which is exactly the kind of
-one-line conversion binding shims exist for). The `web/*` stdlib modules are
-such a binding: the DOM spec's types, declared once, vetted once, for everyone —
-use them as-is, or layer your own sanitization on top (§12.1).
+An `extern` declaration may claim **any Ono type** (concrete or abstract), and
+it is **trusted as written**: the binding author's assertion that foreign code
+honors Ono's runtime representations (§14). The language performs **no boundary
+validation** — if you declare `querySelector` returns `Option<Element>`,
+verifying that is on you (and on the shim: JS `null` is *not* a Ono `None`).
+The `web/*` stdlib modules are such bindings: platform types, declared once,
+vetted once. Opaque host handles are **abstract types** in their home module
+(§3.4), not a language-level untyped value.
 
-The trade, stated plainly: a wrong extern declaration can corrupt the interior —
-that is what trusting means. The mitigations are structural, not mechanical:
-the trust surface is exactly the program's `extern` blocks (grep `extern` and
-you have audited it); the stdlib is the vetted base layer; decoders are the
-paranoia dial. Tooling MAY offer opt-in dev-mode instrumentation that asserts
-declared shapes at the boundary (`ono dev --check-externs`) — a debugging
-aid, never a semantics.
+The trade, stated plainly: a wrong extern declaration can corrupt the interior.
+Mitigations are structural: the trust surface is the program's `extern` blocks;
+the stdlib is the vetted base layer; decoders refine wire data. Tooling MAY
+offer opt-in `ono dev --check-externs` — debugging aid, never a semantics.
 
 Mechanics: extern functions describe JavaScript, so they are called
 **positionally** — labels do not exist at the boundary (declare-and-wrap in a
@@ -1166,8 +1198,7 @@ binding*. (This is not a trust policy but a representation fact: Ono has no
 exceptions, so an escaping throw has no type to arrive at.) Bindings that expect
 throws catch on the JS side and return encoded results, or declare `Task`. A
 rejected foreign Promise completes the `Task` with `Err` at the declared error
-type — declaring `E = Dynamic` and decoding is the stdlib's own practice
-(`web/http` decodes its rejections into `HttpError`, §13).
+type (`web/http` uses `HttpError`, §13).
 
 ### 12.4 Functions across the boundary
 
@@ -1186,10 +1217,9 @@ carries the parameter names as documentation): records become plain frozen
 objects, `List` a frozen array, `Option<T>`/`Result` tagged objects (§14).
 **Abstract types cross as their underlying representation, and the emitted
 `.d.ts` brands them** (`type UserId = number & { __ono: "UserId" }`) so
-TypeScript consumers inherit the nominal wall. JS optionality handed *into*
-Ono arrives as `Dynamic` and goes through `decode.option` (`null`/`undefined`
-→ `None`); Ono-exported tagged Options round-trip via
-`decode.record`/`decode.oneOf`.
+TypeScript consumers inherit the nominal wall. JS `null`/`undefined` at the
+boundary is the shim's job (`Option` / `decode.option`); Ono-exported tagged
+Options round-trip via `decode.record`/`decode.oneOf`.
 
 ---
 
@@ -1200,7 +1230,7 @@ and every written argument's name is call-site syntax (§5.1). Core modules:
 
 ```
 std/bool  std/int  std/float  std/string  std/list  std/dict  std/set
-std/option  std/result  std/task  std/cell  std/decode  std/json  std/fs
+std/option  std/result  std/task  std/decode  std/json  std/fs
 std/timer  std/regex  std/log  std/test
 web/document  web/element  web/event  web/http  web/storage  web/url
 ```
@@ -1234,8 +1264,8 @@ Conventions (normative):
   decoder** — outside modules cannot construct, so they cannot decode; an
   abstract type without an exported decoder cannot cross the FFI, and that had
   better be intentional.
-- **`std/json` parses to a closed type, not to `Dynamic`** — JSON's value
-  grammar is finite, so it gets the honest ADT:
+- **`std/json` parses to a closed `JsonValue` ADT** — JSON's value grammar is
+  finite:
 
   ```ts
   type JsonValue =
@@ -1265,8 +1295,7 @@ Conventions (normative):
   an abstract type of `web/http`, read through its exports (`http.json`,
   `http.text`, `http.status`); `type HttpError = HttpError(kind: HttpErrorKind,
   message: String)` with `type HttpErrorKind = Network | Timeout | Status(code:
-  Int)` — decoded shape types, not `Dynamic`: the module decodes its own
-  rejections.
+  Int)` — decoded shape types; the module decodes its own rejections.
 
 ### 13.1 Testing
 
@@ -1277,8 +1306,8 @@ test "sorting is stable" {
 }
 ```
 
-A `test` block is checked as the body of an implicit function of type `() => Nil`,
-`() => Result<Nil, E>`, or — if marked `async` — `() => Task<Nil, E>` (the §8.5
+A `test` block is checked as the body of an implicit function of type `() => Done`,
+`() => Result<Done, E>`, or — if marked `async` — `() => Task<Done, E>` (the §8.5
 shapes); `?` and `return` target the block. A test **fails on panic or on an `Err`
 result/completion**, printed via `inspect`. When `assert x == y` is rejected
 because the type is incomparable (§10.1), the error suggests comparing a
@@ -1306,9 +1335,10 @@ run under `ono test`; `std/test` provides matchers and fixtures beyond bare
     `{ tag: "Some", value: 7 }`; shape `{ tag: "Circle", radius: 2.0 }`;
   - **single-constructor shape types → tag-free frozen objects**, representationally
     identical to records (nothing to discriminate);
-  - `List` → frozen arrays; `Int`/`Float` → numbers; `String` → strings;
-    **`Nil` → `undefined` uniformly** (`Some(Nil)` is `{ tag: "Some", value:
-    undefined }`, still distinct from `None`); `Cell` → `{ value }`.
+  - `List` → frozen arrays; `Int`/`UInt`/`Float` → numbers; `String` → strings;
+    `Bytes` → `Uint8Array`; Bool brands (e.g. `Done`, `Logged`) → `true`;
+    There is **no** Ono `Nil` → `undefined` mapping;
+    JS `undefined` appears only at raw FFI boundaries.
 - **Self-tail calls** → `while` loops (§5.4). **`?`** → early return. **`match`** →
   chained conditionals on `tag` (multi-constructor ADTs) or on length/value (list
   and literal patterns), with destructuring.
@@ -1342,11 +1372,9 @@ error[E0631]: single-constructor type with an unnamed payload
    help: type UserId = Int   — abstract outside this module, no runtime cost (§3.4)
 
 error[E0632]: records may not rest — a record here needs a name
-   let sessions = cell.new(of: { user: name, started: now })
-                  ^^^^^^^^ inferred Cell<{ user: String, started: Int }> —
-                           Cell is storage (§3.2 R2); anonymity may flow, not rest
+   let sessions = { user: name, started: now }   // if module-level: E0632 R3
    help: declare it:  type Session = Session(user: String, started: Int)
-                      cell.new(of: Session(user: name, started: now))
+                      Session(user: name, started: now)
 
 error[E0711]: unlabeled argument in call to `http.get`
    http.get("/api/users")
@@ -1368,7 +1396,7 @@ Hints are offered only when the suggested edit compiles (scope- and type-checked
 From JavaScript/TypeScript: `null`/`undefined` (→ Option) · exceptions (→ Result,
 panic) · classes/`this`/prototypes (→ records + modules + pipes) · **method
 syntax on values** (→ the mental-execution law: the dot reads data; behavior
-carries its address — `x |> module.verb(…)`) · mutation & reassignment (→ Cell) ·
+carries its address — `x |> module.verb(…)`) · mutation & reassignment ·
 implicit coercion & `===` (nothing left to distinguish) · `any`/casts/`!`
 (soundness is the product) · type-level metaprogramming · `for`/`while` loops (a
 loop that can't mutate is a worse `fold`; §5.4 makes loop-shaped — self-tail —
@@ -1421,12 +1449,12 @@ literal that wants to be a type must become one.
 ## 17. A complete program
 
 ```ts
-import "std/list"
-import "std/log"
-import "std/result"
-import "std/string"
-import "web/http"
-import "std/decode"
+import "ono:list"
+import "ono:log"
+import "ono:result"
+import "ono:string"
+import "ono:web/http"
+import "ono:decode"
 
 type Row = Row(name: String, active: Bool)
 
@@ -1445,14 +1473,14 @@ async function fetchNames(): Task<List<String>, String> {
   Ok(names)
 }
 
-export async function main(): Task<Nil, String> {
+export async function main(): Task<Done, String> {
   let names = await fetchNames()?
   match names {
     []       => log.info(message: "nobody's here"),
     [only]   => log.info(message: `just ${only}`),
     many     => log.info(message: `${list.length(of: many)} users online`),
   }
-  Ok(Nil)
+  Ok(done())
 }
 
 test "inactive users are excluded" {
@@ -1477,5 +1505,5 @@ closed display set (§2.3); **the wire rows rest in a `List`, so the flow/rest
 rule forces their name** — `Row` — and `decode.shape` targets it (§3.2 R2,
 §12.1); the test fixture is a `List<Row>` for the same reason; lambdas are
 typed by the signatures of the functions receiving them (§6.2); `main` matches
-§8.5; the test block is a `() => Nil` body whose `assert` compares comparable
+§8.5; the test block is a `() => Done` body whose `assert` compares comparable
 types (§13.1, §10.1).

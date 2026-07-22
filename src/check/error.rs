@@ -157,7 +157,7 @@ pub fn incomparable(span: Span, ty: &Type, path: &str) -> Diagnostic {
         span,
         message: format!("type {where_} is not comparable with `==` / `!=`"),
         hint: Some(
-            "functions, Task, and Dynamic are never comparable; \
+            "functions and Task are never comparable; \
              pass an explicit comparison function for generics (§10.1)"
                 .into(),
         ),
@@ -169,7 +169,7 @@ pub fn illegal_dict_set_key(span: Span, ty: &Type) -> Diagnostic {
         code: Code::E0811,
         span,
         message: format!(
-            "Dict/Set key type must be Int, String, or Bool (or an abstract type over one), found `{ty}`"
+            "Dict/Set key type must be Int, UInt, String, or Bool (or an abstract type over one), found `{ty}`"
         ),
         hint: Some("Float keys are rejected — NaN would poison lookup (§10.2)".into()),
     }
@@ -191,7 +191,7 @@ pub fn bad_main_shape(span: Span, found: &Type) -> Diagnostic {
         code: Code::E0830,
         span,
         message: format!(
-            "exported `main` must be `() => Nil`, `() => Result<Nil, E>`, or `() => Task<Nil, E>`, found `{found}`"
+            "exported `main` must be `() => Done`, `() => Result<Done, E>`, or `() => Task<Done, E>`, found `{found}`"
         ),
         hint: Some("§8.5 entry-point shapes".into()),
     }

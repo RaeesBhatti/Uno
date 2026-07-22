@@ -27,7 +27,6 @@ pub enum TokenKind {
     Panic,
     Assert,
     Inspect,
-    Nil,
     True,
     False,
 
@@ -164,7 +163,6 @@ pub(crate) fn keyword(ident: &str) -> Option<TokenKind> {
         "panic" => TokenKind::Panic,
         "assert" => TokenKind::Assert,
         "inspect" => TokenKind::Inspect,
-        "Nil" => TokenKind::Nil,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         _ => return None,

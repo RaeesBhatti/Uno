@@ -4,6 +4,6 @@ expression: rendered
 ---
 error[E0022]: `export` is not legal on test declarations
   --> export_test.ono:1:1
-   export test "t" { Nil }
+   export test "t" { done() }
    ^^^^^^
    help: tests are always module-private; remove `export`

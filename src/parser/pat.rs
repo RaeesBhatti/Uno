@@ -122,13 +122,6 @@ impl<'a> Parser<'a> {
                     kind: PatternKind::Literal(PatternLit::Bool(false)),
                 })
             }
-            TokenKind::Nil => {
-                let tok = self.bump();
-                Ok(Pattern {
-                    span: tok.span,
-                    kind: PatternKind::Literal(PatternLit::Nil),
-                })
-            }
             TokenKind::Float(_) => {
                 let span = self.peek().span;
                 Err(self.error(
@@ -449,8 +442,8 @@ mod tests {
             other => panic!("expected Bool(false), got {other:?}"),
         }
         assert!(matches!(
-            pattern_of("Nil").kind,
-            PatternKind::Literal(PatternLit::Nil)
+            pattern_of("true").kind,
+            PatternKind::Literal(PatternLit::Bool(true))
         ));
     }
 

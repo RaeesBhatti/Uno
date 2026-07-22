@@ -6,4 +6,4 @@ error[E0025]: return requires an operand
   --> bare_return_bracket.ono:1:10
    let v = [return]
             ^^^^^^
-   help: `return Nil` is the explicit spelling
+   help: `return` needs an operand expression

@@ -1,4 +1,4 @@
-function f(): Nil {
+function f(): Done {
   let s = `hello ${
     ,
   } world`

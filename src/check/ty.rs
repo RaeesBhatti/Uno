@@ -19,11 +19,12 @@ pub type ModuleKey = String;
 pub enum Type {
     Bool,
     Int,
+    UInt,
     Float,
     String,
-    Nil,
+    /// Contiguous bytes (JS `Uint8Array`).
+    Bytes,
     Never,
-    Dynamic,
     /// Rigid generic parameter introduced by a declaration's `<T, …>`.
     Param(String),
     /// Flexible unification variable.
@@ -76,14 +77,6 @@ impl Type {
         }
     }
 
-    pub fn cell(inner: Type) -> Type {
-        Type::Named {
-            name: "Cell".into(),
-            module: String::new(),
-            args: vec![inner],
-        }
-    }
-
     pub fn dict(key: Type, value: Type) -> Type {
         Type::Named {
             name: "Dict".into(),
@@ -108,6 +101,38 @@ impl Type {
         }
     }
 
+    /// Marker for hover on imported module identifiers (`string` in `string.length`).
+    /// Displayed specially by the LSP; not a user-facing type.
+    pub fn module_marker(path: &str) -> Type {
+        Type::Named {
+            name: "__module".into(),
+            module: path.to_string(),
+            args: vec![],
+        }
+    }
+
+    pub fn is_module_marker(&self) -> bool {
+        matches!(
+            self,
+            Type::Named {
+                name,
+                args,
+                ..
+            } if name == "__module" && args.is_empty()
+        )
+    }
+
+    pub fn module_marker_path(&self) -> Option<&str> {
+        match self {
+            Type::Named { name, module, args }
+                if name == "__module" && args.is_empty() =>
+            {
+                Some(module.as_str())
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_record(&self) -> bool {
         matches!(self, Type::Record(_))
     }
@@ -123,7 +148,7 @@ impl Type {
     pub fn is_storage_builtin(&self) -> bool {
         match self {
             Type::Named { name, args: _, .. } => {
-                matches!(name.as_str(), "List" | "Dict" | "Set" | "Cell")
+                matches!(name.as_str(), "List" | "Dict" | "Set")
             }
             _ => false,
         }
@@ -142,11 +167,11 @@ impl fmt::Display for Type {
         match self {
             Type::Bool => write!(f, "Bool"),
             Type::Int => write!(f, "Int"),
+            Type::UInt => write!(f, "UInt"),
             Type::Float => write!(f, "Float"),
             Type::String => write!(f, "String"),
-            Type::Nil => write!(f, "Nil"),
+            Type::Bytes => write!(f, "Bytes"),
             Type::Never => write!(f, "Never"),
-            Type::Dynamic => write!(f, "Dynamic"),
             Type::Param(n) => write!(f, "{n}"),
             Type::Var(TypeVar(id)) => write!(f, "?{id}"),
             Type::Record(fields) => {
@@ -169,7 +194,11 @@ impl fmt::Display for Type {
                 }
                 write!(f, ") => {ret}")
             }
-            Type::Named { name, args, .. } => {
+            Type::Named { name, module, args, .. } => {
+                if name == "__module" && args.is_empty() {
+                    // Hover-friendly: show package path, not the internal marker.
+                    return write!(f, "module {module}");
+                }
                 write!(f, "{name}")?;
                 if !args.is_empty() {
                     write!(f, "<")?;
@@ -301,10 +330,10 @@ impl Unifier {
             (Type::Var(v), t) | (t, Type::Var(v)) => self.bind(v, t),
             (Type::Bool, Type::Bool)
             | (Type::Int, Type::Int)
+            | (Type::UInt, Type::UInt)
             | (Type::Float, Type::Float)
             | (Type::String, Type::String)
-            | (Type::Nil, Type::Nil)
-            | (Type::Dynamic, Type::Dynamic) => Ok(()),
+            | (Type::Bytes, Type::Bytes) => Ok(()),
             (Type::Param(x), Type::Param(y)) if x == y => Ok(()),
             (Type::Record(fs), Type::Record(gs)) => {
                 if fs.len() != gs.len() {
@@ -409,18 +438,18 @@ fn is_ambient_type_name(name: &str) -> bool {
         name,
         "Bool"
             | "Int"
+            | "UInt"
             | "Float"
             | "String"
-            | "Nil"
+            | "Bytes"
             | "Never"
-            | "Dynamic"
             | "Option"
             | "Result"
             | "List"
             | "Dict"
             | "Set"
             | "Task"
-            | "Cell"
+
             | "Decoder"
             | "JsonValue"
             | "DecodeError"
@@ -526,7 +555,7 @@ pub fn storage_holds_anonymous_record(ty: &Type, unifier: &Unifier) -> bool {
     let ty = unifier.prune(ty);
     match ty {
         Type::Named { name, args, .. }
-            if matches!(name.as_str(), "List" | "Dict" | "Set" | "Cell") =>
+            if matches!(name.as_str(), "List" | "Dict" | "Set") =>
         {
             args.iter().any(|a| contains_anonymous_record(a, unifier))
         }

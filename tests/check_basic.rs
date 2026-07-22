@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use ono::ast::{
     Arg, Block, BlockItem, Decl, Expr, ExprKind, FunctionDecl, LowerName, Module, TypeExpr,
-    TypeExprKind,
+    TypeExprKind, UpperName,
 };
 use ono::check::{
     self, CallProtocol, CheckFileInput, Type, normalize_call_arg_order, proven_inert,
@@ -50,9 +50,7 @@ type Opt =
   | None
   | Some(Int)
 
-function f(): Opt {
-  Some(1)
-}
+function f(): Opt { return Some(1) }
 "#,
     );
 }
@@ -68,9 +66,9 @@ fn e0632_module_let_record() {
 #[test]
 fn e0632_list_of_records() {
     let src = r#"
-function f(): Nil {
+function f(): Done {
   let xs = [{ name: "ana" }]
-  Nil
+  return done()
 }
 "#;
     assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
@@ -94,7 +92,7 @@ fn e0601_unknown_field_on_record() {
     let src = r#"
 function f(): Int {
   let p = { x: 1, y: 2 }
-  p.z
+  return p.z
 }
 "#;
     assert!(has_code(src, Code::E0601), "codes: {:?}", codes(src));
@@ -103,11 +101,9 @@ function f(): Int {
 #[test]
 fn e0601_method_style_on_list() {
     let src = r#"
-import "std/list"
+import "ono:list"
 
-function f(xs: List<Int>): List<Int> {
-  xs.filter(where: (x) => x > 0)
-}
+function f(xs: List<Int>): List<Int> { return xs.filter(where: (x) => x > 0) }
 "#;
     let cs = codes(src);
     assert!(
@@ -119,9 +115,7 @@ function f(xs: List<Int>): List<Int> {
 #[test]
 fn e0311_unknown_receiver_on_lambda() {
     let src = r#"
-function f(): (Int) => Int {
-  (u) => u.name
-}
+function f(): (Int) => Int { return (u) => u.name }
 "#;
     let cs = codes(src);
     assert!(
@@ -134,12 +128,12 @@ function f(): (Int) => Int {
 fn known_receiver_via_list_filter() {
     check_ok(
         r#"
-import "std/list"
+import "ono:list"
 
 type Row = Row(name: String, active: Bool)
 
 function activeNames(of: List<Row>): List<String> {
-  of
+  return of
     |> list.filter(where: (u) => u.active)
     |> list.map(transform: (u) => u.name)
 }
@@ -152,13 +146,9 @@ function activeNames(of: List<Row>): List<String> {
 #[test]
 fn e0711_unlabeled_arg_to_declared_function() {
     let src = r#"
-function greet(name: String): String {
-  name
-}
+function greet(name: String): String { return name }
 
-function f(): String {
-  greet("hi")
-}
+function f(): String { return greet("hi") }
 "#;
     assert!(has_code(src, Code::E0711), "codes: {:?}", codes(src));
 }
@@ -166,13 +156,9 @@ function f(): String {
 #[test]
 fn e0712_missing_label() {
     let src = r#"
-function add(left: Int, right: Int): Int {
-  left + right
-}
+function add(left: Int, right: Int): Int { return left + right }
 
-function f(): Int {
-  add(left: 1)
-}
+function f(): Int { return add(left: 1) }
 "#;
     assert!(has_code(src, Code::E0712), "codes: {:?}", codes(src));
 }
@@ -180,13 +166,9 @@ function f(): Int {
 #[test]
 fn e0713_extra_label() {
     let src = r#"
-function add(left: Int, right: Int): Int {
-  left + right
-}
+function add(left: Int, right: Int): Int { return left + right }
 
-function f(): Int {
-  add(left: 1, right: 2, extra: 3)
-}
+function f(): Int { return add(left: 1, right: 2, extra: 3) }
 "#;
     assert!(has_code(src, Code::E0713), "codes: {:?}", codes(src));
 }
@@ -194,13 +176,9 @@ function f(): Int {
 #[test]
 fn e0714_duplicate_label() {
     let src = r#"
-function add(left: Int, right: Int): Int {
-  left + right
-}
+function add(left: Int, right: Int): Int { return left + right }
 
-function f(): Int {
-  add(left: 1, left: 2)
-}
+function f(): Int { return add(left: 1, left: 2) }
 "#;
     assert!(has_code(src, Code::E0714), "codes: {:?}", codes(src));
 }
@@ -209,14 +187,12 @@ function f(): Int {
 fn punning_and_labels_ok() {
     check_ok(
         r#"
-function add(left: Int, right: Int): Int {
-  left + right
-}
+function add(left: Int, right: Int): Int { return left + right }
 
 function f(): Int {
   let left = 1
   let right = 2
-  add(left, right)
+  return add(left, right)
 }
 "#,
     );
@@ -231,7 +207,7 @@ fn operators_int_and_bool() {
 function f(): Bool {
   let a = 1 + 2 * 3
   let b = a > 0 && true
-  !b || false
+  return !b || false
 }
 "#,
     );
@@ -240,9 +216,7 @@ function f(): Bool {
 #[test]
 fn operator_type_error_int_plus_string() {
     let src = r#"
-function f(): Int {
-  1 + "x"
-}
+function f(): Int { return 1 + "x" }
 "#;
     let cs = codes(src);
     assert!(
@@ -259,13 +233,9 @@ fn abstract_equation_inside_home() {
         r#"
 type UserId = Int
 
-function parse(n: Int): UserId {
-  n
-}
+function parse(n: Int): UserId { return n }
 
-function toInt(id: UserId): Int {
-  id
-}
+function toInt(id: UserId): Int { return id }
 "#,
     );
 }
@@ -275,9 +245,7 @@ function toInt(id: UserId): Int {
 #[test]
 fn e0300_unbound_value() {
     let src = r#"
-function f(): Int {
-  missing
-}
+function f(): Int { return missing }
 "#;
     assert!(has_code(src, Code::E0300), "codes: {:?}", codes(src));
 }
@@ -290,9 +258,7 @@ fn single_ctor_shape_field_access() {
         r#"
 type User = User(name: String, active: Bool)
 
-function nameOf(u: User): String {
-  u.name
-}
+function nameOf(u: User): String { return u.name }
 "#,
     );
 }
@@ -345,10 +311,7 @@ fn normalize_call_arg_order_reorders_labels() {
             },
             generics: vec![],
             params: vec![],
-            return_type: Some(TypeExpr {
-                span: sp(0, 1),
-                kind: TypeExprKind::Nil,
-            }),
+            return_type: None,
             body: Block {
                 span: sp(0, 50),
                 items: vec![BlockItem::Expr(Expr {
@@ -391,7 +354,7 @@ fn normalize_call_arg_order_reorders_labels() {
         CallProtocol::new(
             vec!["a".into(), "b".into()],
             vec![Type::Int, Type::Int],
-            Type::Nil,
+            Type::Bool,
             true,
         ),
     );
@@ -427,8 +390,8 @@ fn multi_file_import_cycle_is_e0501() {
     std::fs::create_dir_all(&dir).unwrap();
     let a = dir.join("a.ono");
     let b = dir.join("b.ono");
-    std::fs::write(&a, "import \"./b\"\nlet x = 1\n").unwrap();
-    std::fs::write(&b, "import \"./a\"\nlet y = 2\n").unwrap();
+    std::fs::write(&a, "import \"file:./b\"\nlet x = 1\n").unwrap();
+    std::fs::write(&b, "import \"file:./a\"\nlet y = 2\n").unwrap();
 
     let inputs = vec![
         CheckFileInput {
@@ -469,13 +432,9 @@ fn call_protocol_recorded_for_declared_call() {
     let r = check::check_source(
         "t.ono",
         r#"
-function add(left: Int, right: Int): Int {
-  left + right
-}
+function add(left: Int, right: Int): Int { return left + right }
 
-function f(): Int {
-  add(right: 2, left: 1)
-}
+function f(): Int { return add(right: 2, left: 1) }
 "#,
     );
     assert!(
@@ -533,4 +492,40 @@ fn e0631_negative_from_r_m2_35() {
         "type Token = Token(String)\n",
         Code::E0631
     ));
+}
+
+// ── §4.3 String + String concatenation ───────────────────────────────
+
+#[test]
+fn string_plus_string_is_string() {
+    check_ok(
+        r#"
+function greet(name: String): String { return "hello " + name + "!" }
+"#,
+    );
+}
+
+#[test]
+fn string_plus_int_is_error() {
+    let src = r#"
+function bad(): String { return "n=" + 1 }
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn string_minus_string_is_error() {
+    let src = r#"
+function bad(): String { return "a" - "b" }
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn int_plus_int_still_works() {
+    check_ok(
+        r#"
+function add(a: Int, b: Int): Int { return a + b }
+"#,
+    );
 }

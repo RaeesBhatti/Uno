@@ -16,21 +16,48 @@ pub fn builtin_modules() -> HashMap<String, ModuleBinding> {
     let mut map = HashMap::new();
     map.insert("std/bool".into(), mod_bool());
     map.insert("std/int".into(), mod_int());
+    map.insert("std/uint".into(), mod_uint());
     map.insert("std/float".into(), mod_float());
     map.insert("std/string".into(), mod_string());
+    map.insert("std/bytes".into(), mod_bytes());
     map.insert("std/list".into(), mod_list());
     map.insert("std/dict".into(), mod_dict());
     map.insert("std/set".into(), mod_set());
     map.insert("std/option".into(), mod_option());
     map.insert("std/result".into(), mod_result());
     map.insert("std/task".into(), mod_task());
-    map.insert("std/cell".into(), mod_cell());
     map.insert("std/decode".into(), mod_decode());
     map.insert("std/json".into(), mod_json());
     map.insert("std/log".into(), mod_log());
+    map.insert("std/done".into(), mod_done());
+    map.insert("std/u8".into(), mod_fixed_width("std/u8", "U8", 0, 255));
+    map.insert("std/u16".into(), mod_fixed_width("std/u16", "U16", 0, 65535));
+    map.insert("std/u32".into(), mod_fixed_width("std/u32", "U32", 0, 4_294_967_295i64));
+    map.insert("std/i32".into(), mod_fixed_width("std/i32", "I32", -2_147_483_648, 2_147_483_647));
+    map.insert("std/refine".into(), mod_refine());
+    // Thin Node bindings (M6 / PLAN).
+    map.insert("std/fs".into(), mod_fs());
+    map.insert("std/timer".into(), mod_timer());
     // Fixture support (spec17): not full web/* surface.
     map.insert("web/http".into(), mod_web_http());
     map
+}
+
+fn named(module: &str, name: &str) -> Type {
+    Type::Named {
+        name: name.into(),
+        module: module.into(),
+        args: vec![],
+    }
+}
+
+fn abstract_type(home: &str, _name: &str, underlying: Type) -> TypeBinding {
+    TypeBinding {
+        kind: TypeBindingKind::Abstract,
+        generics: vec![],
+        home_module: home.into(),
+        underlying: Some(underlying),
+    }
 }
 
 fn labeled(
@@ -103,7 +130,7 @@ fn mod_int() -> ModuleBinding {
             kind: TypeBindingKind::Abstract,
             generics: vec![],
             home_module: "std/int".into(),
-            underlying: Some(Type::Nil),
+            underlying: Some(Type::Bool),
         },
     );
     m.exports.insert(
@@ -522,33 +549,6 @@ fn mod_task() -> ModuleBinding {
     m
 }
 
-fn mod_cell() -> ModuleBinding {
-    let mut m = empty_module("std/cell");
-    m.exports.insert(
-        "new".into(),
-        poly(
-            &["T"],
-            &["of"],
-            vec![t_param("T")],
-            Type::cell(t_param("T")),
-        ),
-    );
-    m.exports.insert(
-        "get".into(),
-        poly(&["T"], &["of"], vec![Type::cell(t_param("T"))], t_param("T")),
-    );
-    m.exports.insert(
-        "set".into(),
-        poly(
-            &["T"],
-            &["of", "to"],
-            vec![Type::cell(t_param("T")), t_param("T")],
-            Type::Nil,
-        ),
-    );
-    m
-}
-
 fn mod_decode() -> ModuleBinding {
     let mut m = empty_module("std/decode");
     m.type_exports.insert(
@@ -620,14 +620,6 @@ fn mod_decode() -> ModuleBinding {
         },
     );
     m.exports.insert(
-        "dynamic".into(),
-        ValueBinding {
-            ty: Type::decoder(Type::Dynamic),
-            protocol: None,
-            generics: vec![],
-        },
-    );
-    m.exports.insert(
         "list".into(),
         poly(
             &["T"],
@@ -645,12 +637,18 @@ fn mod_decode() -> ModuleBinding {
             Type::decoder(Type::option(t_param("T"))),
         ),
     );
+    // Decode entry for structured JSON (no Dynamic — R-NO-DYNAMIC).
+    let json_value = Type::Named {
+        name: "JsonValue".into(),
+        module: "std/json".into(),
+        args: vec![],
+    };
     m.exports.insert(
         "parse".into(),
         poly(
             &["T"],
             &["of", "using"],
-            vec![Type::Dynamic, Type::decoder(t_param("T"))],
+            vec![json_value, Type::decoder(t_param("T"))],
             Type::result(
                 t_param("T"),
                 Type::Named {
@@ -755,21 +753,146 @@ fn mod_json() -> ModuleBinding {
 
 fn mod_log() -> ModuleBinding {
     let mut m = empty_module("std/log");
+    m.type_exports.insert(
+        "Logged".into(),
+        abstract_type("std/log", "Logged", Type::Bool),
+    );
+    let logged = named("std/log", "Logged");
     m.exports.insert(
         "info".into(),
-        fun(&["message"], vec![Type::String], Type::Nil),
+        fun(&["message"], vec![Type::String], logged.clone()),
     );
     m.exports.insert(
         "warn".into(),
-        fun(&["message"], vec![Type::String], Type::Nil),
+        fun(&["message"], vec![Type::String], logged.clone()),
     );
     m.exports.insert(
         "error".into(),
-        fun(&["message"], vec![Type::String], Type::Nil),
+        fun(&["message"], vec![Type::String], logged.clone()),
     );
     m.exports.insert(
         "debug".into(),
-        fun(&["message"], vec![Type::String], Type::Nil),
+        fun(&["message"], vec![Type::String], logged),
+    );
+    m
+}
+
+fn mod_done() -> ModuleBinding {
+    let mut m = empty_module("std/done");
+    m.type_exports.insert(
+        "Done".into(),
+        abstract_type("std/done", "Done", Type::Bool),
+    );
+    let done = named("std/done", "Done");
+    // Nullary function: no labels (positional empty protocol).
+    m.exports.insert(
+        "done".into(),
+        ValueBinding {
+            ty: Type::Function {
+                params: vec![],
+                ret: Box::new(done.clone()),
+            },
+            protocol: None,
+            generics: vec![],
+        },
+    );
+    let _ = done;
+    m
+}
+
+/// Thin Node `std/fs` bindings (M6).
+fn mod_fs() -> ModuleBinding {
+    let mut m = empty_module("std/fs");
+    m.type_exports.insert(
+        "IoError".into(),
+        TypeBinding {
+            kind: TypeBindingKind::Adt,
+            generics: vec![],
+            home_module: "std/fs".into(),
+            underlying: None,
+        },
+    );
+    let io_err = Type::Named {
+        name: "IoError".into(),
+        module: "std/fs".into(),
+        args: vec![],
+    };
+    let io_proto = CallProtocol::new(
+        vec!["message".into()],
+        vec![Type::String],
+        io_err.clone(),
+        true,
+    );
+    m.ctor_exports.insert(
+        "IoError".into(),
+        CtorBinding {
+            type_name: "IoError".into(),
+            home_module: "std/fs".into(),
+            generics: vec![],
+            kind: CtorBindingKind::Shape(vec![("message".into(), Type::String)]),
+            result: io_err.clone(),
+            protocol: Some(io_proto),
+        },
+    );
+    m.exports.insert(
+        "read".into(),
+        fun(
+            &["path"],
+            vec![Type::String],
+            Type::result(Type::String, io_err.clone()),
+        ),
+    );
+    m.type_exports.insert(
+        "Written".into(),
+        abstract_type("std/fs", "Written", Type::Bool),
+    );
+    let written = named("std/fs", "Written");
+    m.exports.insert(
+        "write".into(),
+        fun(
+            &["path", "contents"],
+            vec![Type::String, Type::String],
+            Type::result(written, io_err),
+        ),
+    );
+    m
+}
+
+/// Thin Node `std/timer` bindings (M6).
+fn mod_timer() -> ModuleBinding {
+    let mut m = empty_module("std/timer");
+    m.type_exports.insert(
+        "Timer".into(),
+        abstract_type("std/timer", "Timer", Type::Bool),
+    );
+    let timer = named("std/timer", "Timer");
+    let done = named("std/done", "Done");
+    m.exports.insert(
+        "sleep".into(),
+        fun(
+            &["ms"],
+            vec![Type::Int],
+            Type::task(done.clone(), Type::String),
+        ),
+    );
+    m.exports.insert(
+        "after".into(),
+        poly(
+            &["E"],
+            &["ms", "run"],
+            vec![
+                Type::Int,
+                Type::Function {
+                    params: vec![],
+                    ret: Box::new(Type::task(done.clone(), t_param("E"))),
+                },
+            ],
+            timer.clone(),
+        ),
+    );
+    m.exports.insert(
+        "cancel".into(),
+        fun(&["of"], vec![timer], done),
     );
     m
 }
@@ -777,14 +900,14 @@ fn mod_log() -> ModuleBinding {
 /// Minimal web/http surface for spec17 and async fixtures.
 fn mod_web_http() -> ModuleBinding {
     let mut m = empty_module("web/http");
-    // Opaque response handle (abstract).
+    // Opaque response handle (abstract brand — not Dynamic).
     m.type_exports.insert(
         "Response".into(),
         TypeBinding {
             kind: TypeBindingKind::Abstract,
             generics: vec![],
             home_module: "web/http".into(),
-            underlying: Some(Type::Dynamic),
+            underlying: Some(Type::Bool),
         },
     );
     let response = Type::Named {
@@ -851,6 +974,119 @@ fn mod_web_http() -> ModuleBinding {
     m
 }
 
+
+fn mod_uint() -> ModuleBinding {
+    let mut m = empty_module("std/uint");
+    m.exports.insert(
+        "fromInt".into(),
+        fun(
+            &["of"],
+            vec![Type::Int],
+            Type::option(Type::UInt),
+        ),
+    );
+    m.exports.insert(
+        "from".into(),
+        fun(
+            &["of"],
+            vec![Type::Int],
+            Type::option(Type::UInt),
+        ),
+    );
+    m.exports.insert(
+        "toInt".into(),
+        fun(&["of"], vec![Type::UInt], Type::Int),
+    );
+    m.exports.insert(
+        "toString".into(),
+        fun(&["of"], vec![Type::UInt], Type::String),
+    );
+    m
+}
+
+fn mod_bytes() -> ModuleBinding {
+    let mut m = empty_module("std/bytes");
+    m.exports.insert(
+        "empty".into(),
+        ValueBinding {
+            ty: Type::Bytes,
+            protocol: None,
+            generics: vec![],
+        },
+    );
+    m.exports.insert(
+        "length".into(),
+        fun(&["of"], vec![Type::Bytes], Type::UInt),
+    );
+    m.exports.insert(
+        "concat".into(),
+        fun(&["left", "right"], vec![Type::Bytes, Type::Bytes], Type::Bytes),
+    );
+    m.exports.insert(
+        "slice".into(),
+        fun(
+            &["of", "from", "to"],
+            vec![Type::Bytes, Type::UInt, Type::UInt],
+            Type::Bytes,
+        ),
+    );
+    m.exports.insert(
+        "fromUtf8".into(),
+        fun(&["of"], vec![Type::String], Type::Bytes),
+    );
+    m.exports.insert(
+        "toUtf8".into(),
+        fun(&["of"], vec![Type::Bytes], Type::option(Type::String)),
+    );
+    m
+}
+
+/// Fixed-width abstract numeric brand over Int (U8/U16/U32/I32).
+fn mod_fixed_width(path: &str, type_name: &str, min: i64, max: i64) -> ModuleBinding {
+    let _ = (min, max); // bounds enforced at runtime in JS helpers
+    let mut m = empty_module(path);
+    m.type_exports.insert(
+        type_name.into(),
+        abstract_type(path, type_name, Type::Int),
+    );
+    let ty = named(path, type_name);
+    m.exports.insert(
+        "fromInt".into(),
+        fun(&["of"], vec![Type::Int], Type::option(ty.clone())),
+    );
+    m.exports.insert(
+        "toInt".into(),
+        fun(&["of"], vec![ty.clone()], Type::Int),
+    );
+    m.exports.insert(
+        "toString".into(),
+        fun(&["of"], vec![ty], Type::String),
+    );
+    m
+}
+
+fn mod_refine() -> ModuleBinding {
+    let mut m = empty_module("std/refine");
+    // intInRange / uintInRange: predicate helpers (Bool result).
+    m.exports.insert(
+        "intInRange".into(),
+        fun(
+            &["of", "min", "max"],
+            vec![Type::Int, Type::Int, Type::Int],
+            Type::Bool,
+        ),
+    );
+    m.exports.insert(
+        "uintInRange".into(),
+        fun(
+            &["of", "min", "max"],
+            vec![Type::UInt, Type::UInt, Type::UInt],
+            Type::Bool,
+        ),
+    );
+    m
+}
+
 /// Ambient prelude type names (always in scope).
 pub fn install_prelude(
     types: &mut HashMap<String, TypeBinding>,
@@ -860,21 +1096,21 @@ pub fn install_prelude(
     for (name, kind) in [
         ("Bool", TypeBindingKind::Builtin),
         ("Int", TypeBindingKind::Builtin),
+        ("UInt", TypeBindingKind::Builtin),
         ("Float", TypeBindingKind::Builtin),
         ("String", TypeBindingKind::Builtin),
-        ("Nil", TypeBindingKind::Builtin),
-        ("Dynamic", TypeBindingKind::Builtin),
+        ("Bytes", TypeBindingKind::Builtin),
         ("Option", TypeBindingKind::Builtin),
         ("Result", TypeBindingKind::Builtin),
         ("List", TypeBindingKind::Builtin),
         ("Dict", TypeBindingKind::Builtin),
         ("Set", TypeBindingKind::Builtin),
         ("Task", TypeBindingKind::Builtin),
-        ("Cell", TypeBindingKind::Builtin),
+
         ("Decoder", TypeBindingKind::Builtin),
     ] {
         let generics = match name {
-            "Option" | "List" | "Set" | "Cell" | "Decoder" => vec!["T".into()],
+            "Option" | "List" | "Set" | "Decoder" => vec!["T".into()],
             "Result" | "Task" | "Dict" => vec!["T".into(), "E".into()],
             _ => vec![],
         };
@@ -896,6 +1132,31 @@ pub fn install_prelude(
             },
         );
     }
+
+    // Entry/test proof brand is ambient so `main(): Done` / `done()` work without
+    // an import (soft-escape; libraries should prefer domain brands). The same
+    // type and mint also live in `std/done` for explicit import.
+    types.insert(
+        "Done".into(),
+        TypeBinding {
+            kind: TypeBindingKind::Abstract,
+            generics: vec![],
+            home_module: "std/done".into(),
+            underlying: Some(Type::Bool),
+        },
+    );
+    let done_ty = named("std/done", "Done");
+    values.insert(
+        "done".into(),
+        ValueBinding {
+            ty: Type::Function {
+                params: vec![],
+                ret: Box::new(done_ty),
+            },
+            protocol: None,
+            generics: vec![],
+        },
+    );
 
     // Prelude constructors: Some, None, Ok, Err (payload/nullary — no labels).
     let some_result = Type::option(t_param("T"));

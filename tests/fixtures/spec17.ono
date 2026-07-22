@@ -1,9 +1,9 @@
-import "std/list"
-import "std/log"
-import "std/result"
-import "std/string"
-import "web/http"
-import "std/decode"
+import "ono:list"
+import "ono:log"
+import "ono:result"
+import "ono:string"
+import "ono:web/http"
+import "ono:decode"
 
 type Row = Row(name: String, active: Bool)
 
@@ -24,22 +24,22 @@ async function fetchNames(): Task<List<String>, String> {
     |> list.filter(where: (u) => u.active)
     |> list.map(transform: (u) => u.name)
     |> list.sort(by: string.compare)
-  Ok(names)
+  return Ok(names)
 }
 
-export async function main(): Task<Nil, String> {
+export async function main(): Task<Done, String> {
   let names = await fetchNames()?
   match names {
     [] => log.info(message: "nobody's here"),
     [only] => log.info(message: `just ${only}`),
     many => log.info(message: `${list.length(of: many)} users online`),
   }
-  Ok(Nil)
+  return Ok(done())
 }
 
 test "inactive users are excluded" {
   let out = [Row(name: "ana", active: true), Row(name: "bo", active: false)]
     |> list.filter(where: (u) => u.active) // u : Row, from the List<Row>
     |> list.map(transform: (u) => u.name)
-  assert out == ["ana"]
+  return assert out == ["ana"]
 }

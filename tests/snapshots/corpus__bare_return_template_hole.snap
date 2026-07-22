@@ -6,4 +6,4 @@ error[E0025]: return requires an operand
   --> bare_return_template_hole.ono:1:13
    let t = `a${return}b`
                ^^^^^^
-   help: `return Nil` is the explicit spelling
+   help: `return` needs an operand expression

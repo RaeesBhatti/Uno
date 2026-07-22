@@ -76,7 +76,6 @@ impl<'a> Printer<'a> {
 
     pub(super) fn measure_flat_type(&self, t: &TypeExpr) -> usize {
         match &t.kind {
-            TypeExprKind::Nil => 3,
             TypeExprKind::Named { name, args } => {
                 let mut w = name.name.chars().count();
                 if !args.is_empty() {
@@ -146,7 +145,6 @@ impl<'a> Printer<'a> {
             PatternKind::Binding(n) => n.chars().count(),
             PatternKind::Literal(PatternLit::Bool(true)) => 4,
             PatternKind::Literal(PatternLit::Bool(false)) => 5,
-            PatternKind::Literal(PatternLit::Nil) => 3,
             PatternKind::Literal(PatternLit::Int(_)) | PatternKind::Literal(PatternLit::Str(_)) => {
                 max_physical_segment_width(self.file.text(), p.span)
             }
@@ -348,7 +346,6 @@ impl<'a> Printer<'a> {
             ExprKind::Template(t) => self.measure_flat_template(t),
             ExprKind::Bool(true) => 4,
             ExprKind::Bool(false) => 5,
-            ExprKind::Nil => 3,
             ExprKind::Var(n) | ExprKind::CtorName(n) => n.chars().count(),
             ExprKind::Field { base, name } => {
                 self.measure_flat_expr_in_ctx(base, ParentCtx::Postfix)
@@ -472,7 +469,8 @@ impl<'a> Printer<'a> {
             // Matches are always vertical (R-M3-8); never report a fictitious
             // flat width that would embed them in a one-item flat block.
             ExprKind::Match { .. } => usize::MAX / 4,
-            ExprKind::If(i) => self.measure_flat_if(i),
+            // If/else arms are always multi-line; never treat `if` as flat-fit.
+            ExprKind::If(_) => usize::MAX / 4,
         }
     }
 
@@ -638,10 +636,6 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Bool(false) => {
                 *col = col.saturating_add(5);
-                *col > LINE_BUDGET
-            }
-            ExprKind::Nil => {
-                *col = col.saturating_add(3);
                 *col > LINE_BUDGET
             }
             ExprKind::Var(n) | ExprKind::CtorName(n) => {
@@ -888,12 +882,14 @@ impl<'a> Printer<'a> {
                 true
             }
             ExprKind::Match { .. } => true, // always vertical
-            ExprKind::If(i) => self.advance_col_for_flat_if(col, i),
+            ExprKind::If(_) => true,        // always multi-line then/else arms
         }
     }
 
     /// Advance `col` through a flat `if`/`else` chain with carrier line resets
-    /// (R-M3-6). Never aggregates multi-segment widths into one scalar add.
+    /// (R-M3-6). Unused while if/else arms are always multi-line; kept for
+    /// possible future fit heuristics.
+    #[allow(dead_code)]
     fn advance_col_for_flat_if(&self, col: &mut usize, i: &ast::IfExpr) -> bool {
         *col = col.saturating_add(4); // "if ("
         if *col > LINE_BUDGET {
@@ -930,6 +926,7 @@ impl<'a> Printer<'a> {
         *col > LINE_BUDGET
     }
 
+    #[allow(dead_code)]
     fn advance_col_for_flat_block_body(&self, col: &mut usize, b: &Block) -> bool {
         if b.items.len() == 1 {
             if let BlockItem::Expr(e) = &b.items[0] {

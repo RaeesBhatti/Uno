@@ -1227,7 +1227,6 @@ fn kind_eq_payload_free(a: &TokenKind, b: &TokenKind) -> bool {
                 | TokenKind::Panic
                 | TokenKind::Assert
                 | TokenKind::Inspect
-                | TokenKind::Nil
                 | TokenKind::True
                 | TokenKind::False
                 | TokenKind::LParen
@@ -1315,7 +1314,6 @@ fn describe_kind(kind: &TokenKind) -> String {
         TokenKind::Panic => "`panic`".into(),
         TokenKind::Assert => "`assert`".into(),
         TokenKind::Inspect => "`inspect`".into(),
-        TokenKind::Nil => "`Nil`".into(),
         TokenKind::True => "`true`".into(),
         TokenKind::False => "`false`".into(),
         TokenKind::LParen => "`(`".into(),
@@ -1460,9 +1458,9 @@ mod tests {
     #[test]
     fn three_import_forms() {
         let out = parse_src(
-            r#"import "std/list"
-import "std/option" as opt
-import { type A, B } from "geo/shapes"
+            r#"import "ono:list"
+import "ono:option" as opt
+import { type A, B } from "file:./geo/shapes"
 "#,
         );
         assert!(
@@ -1472,16 +1470,16 @@ import { type A, B } from "geo/shapes"
         );
         assert_eq!(out.module().imports.len(), 3);
 
-        assert_eq!(out.module().imports[0].path.value, "std/list");
+        assert_eq!(out.module().imports[0].path.value, "ono:list");
         assert_eq!(out.module().imports[0].kind, ImportKind::Plain);
 
-        assert_eq!(out.module().imports[1].path.value, "std/option");
+        assert_eq!(out.module().imports[1].path.value, "ono:option");
         match &out.module().imports[1].kind {
             ImportKind::Alias(name) => assert_eq!(name.name, "opt"),
             other => panic!("expected Alias, got {other:?}"),
         }
 
-        assert_eq!(out.module().imports[2].path.value, "geo/shapes");
+        assert_eq!(out.module().imports[2].path.value, "file:./geo/shapes");
         match &out.module().imports[2].kind {
             ImportKind::Named(items) => {
                 assert_eq!(items.len(), 2);
@@ -1500,7 +1498,7 @@ import { type A, B } from "geo/shapes"
 
     #[test]
     fn named_import_lowercase_is_e0023_with_qualified_hint() {
-        let out = parse_src(r#"import { parse } from "std/json""#);
+        let out = parse_src(r#"import { parse } from "ono:json""#);
         assert!(
             out.diagnostics().iter().any(|d| d.code == Code::E0023),
             "expected E0023, got {:?}",
@@ -1521,7 +1519,7 @@ import { type A, B } from "geo/shapes"
 
     #[test]
     fn import_alias_uppercase_is_e0023() {
-        let out = parse_src(r#"import "std/option" as Opt"#);
+        let out = parse_src(r#"import "ono:option" as Opt"#);
         assert!(
             out.diagnostics().iter().any(|d| d.code == Code::E0023),
             "expected E0023, got {:?}",
@@ -1655,7 +1653,7 @@ import { type A, B } from "geo/shapes"
 
     #[test]
     fn doc_attaches_to_type_decl() {
-        let out = parse_src("/// doc line\ntype X = Nil\n");
+        let out = parse_src("/// doc line\ntype X = Int\n");
         assert!(
             out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",
@@ -1679,7 +1677,7 @@ import { type A, B } from "geo/shapes"
 
     #[test]
     fn doc_blank_line_detaches() {
-        let out = parse_src("/// doc line\n\ntype X = Nil\n");
+        let out = parse_src("/// doc line\n\ntype X = Int\n");
         assert!(
             out.diagnostics().is_empty(),
             "unexpected diagnostics: {:?}",

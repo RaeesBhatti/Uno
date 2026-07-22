@@ -65,7 +65,6 @@ pub fn proven_inert(expr: &Expr) -> bool {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::Nil
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => true,
         ExprKind::Lambda { .. } => true,
@@ -232,7 +231,6 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::Nil
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }

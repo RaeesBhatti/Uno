@@ -74,11 +74,11 @@ pub struct Import {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImportKind {
-    /// `import "std/list"` — binds `list` for qualified calls (§11.1).
+    /// `import "ono:list"` — binds `list` for qualified calls (§11.1).
     Plain,
-    /// `import "std/option" as opt` (§11.1) — binds a module name.
+    /// `import "ono:option" as opt` (§11.1) — binds a module name.
     Alias(LowerName),
-    /// `import { type Account, Circle } from "geo/shapes"` (§11.1) — types
+    /// `import { type Account, Circle } from "file:./geo/shapes"` (§11.1) — types
     /// marked `type`, constructors plain; never functions.
     Named(Vec<ImportItem>),
 }
@@ -211,7 +211,7 @@ pub struct ExternDecl {
     pub fns: Vec<ExternFn>,
 }
 
-/// §12.2 — one extern signature, `function setText as shimSetText(...): Nil`.
+/// §12.2 — one extern signature, `function setText as shimSetText(...): Done`.
 /// The return type is REQUIRED: an extern declaration is a trusted assertion
 /// and must be written in full (DECISIONS.md).
 #[derive(Debug, Clone, PartialEq)]
@@ -229,7 +229,7 @@ pub struct ExternFn {
     pub return_type: TypeExpr,
 }
 
-/// §13.1 — `test "name" { … }`; `async` marks a `() => Task<Nil, E>` body.
+/// §13.1 — `test "name" { … }`; `async` marks a `() => Task<Done, E>` body.
 /// Parsed and type-checked but never run (scope cut, DECISIONS.md).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestDecl {
@@ -264,8 +264,6 @@ pub enum TypeExprKind {
         params: Vec<TypeExpr>,
         ret: Box<TypeExpr>,
     },
-    /// `Nil` (§3.1) — a keyword, not an UpperIdent.
-    Nil,
 }
 
 /// §3.2 — one record-type field.
@@ -291,8 +289,6 @@ pub enum ExprKind {
     Float(f64),
     Bool(bool),
     Str(String),
-    /// §3.1 — the unit value.
-    Nil,
     /// §2.3 — template literal.
     Template(Template),
     /// camelCase value reference (§4.1). A module name also appears here as
@@ -526,7 +522,7 @@ pub enum BlockItem {
 pub struct BlockLet {
     pub span: Span,
     pub lhs: LetLhs,
-    /// §9.2 — optional annotation (`let pending: Cell<Option<Timer>> = …`).
+    /// Optional annotation (`let pending: Option<Timer> = …`).
     pub annotation: Option<TypeExpr>,
     pub value: Expr,
 }
@@ -565,7 +561,7 @@ pub enum PatternKind {
     /// A fresh camelCase binding — always a binding, never a constructor
     /// (§2.2 makes this unambiguous).
     Binding(String),
-    /// Literal patterns — Int, String, Bool, Nil and NOT Float (§4.5): the
+    /// Literal patterns — Int, String, Bool and NOT Float (§4.5): the
     /// ban is unrepresentable in the schema; the M2 parser reports a Float
     /// literal in pattern position with §4.5's hint (ranges with guards).
     Literal(PatternLit),
@@ -590,7 +586,6 @@ pub enum PatternLit {
     Int(i64),
     Str(String),
     Bool(bool),
-    Nil,
 }
 
 /// §4.5 — a constructor pattern. `Ctor(x)` with a single bare lowercase
@@ -814,7 +809,6 @@ fn strip_type(t: &mut TypeExpr) {
             }
             strip_type(ret);
         }
-        TypeExprKind::Nil => {}
     }
 }
 
@@ -825,7 +819,6 @@ fn strip_expr(e: &mut Expr) {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::Nil
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
         ExprKind::Template(t) => {

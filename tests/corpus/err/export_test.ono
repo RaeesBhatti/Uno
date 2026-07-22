@@ -1,1 +1,1 @@
-export test "t" { Nil }
+export test "t" { done() }

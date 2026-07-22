@@ -4,5 +4,5 @@ function loadConfig(path: String): Result<Config, ConfigError> {
   let config = parsed
     |> json.decode(using: decodeConfig)
     |> result.mapErr(to: BadShape)?
-  Ok(config)
+  return Ok(config)
 }

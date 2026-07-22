@@ -1,1 +1,1 @@
-import { parse } from "std/json"
+import { parse } from "ono:json"

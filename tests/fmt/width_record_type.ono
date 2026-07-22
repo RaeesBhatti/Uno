@@ -1,1 +1,5 @@
-type Wide = { firstFieldWithVeryLongName: Int, secondFieldWithVeryLongName: Int, thirdFieldWithVeryLongName: Int }
+type Wide = {
+  firstFieldWithVeryLongName: Int,
+  secondFieldWithVeryLongName: Int,
+  thirdFieldWithVeryLongName: Int,
+}

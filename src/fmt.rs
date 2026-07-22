@@ -783,7 +783,6 @@ fn expr_kind_name(k: &ExprKind) -> &'static str {
         ExprKind::Float(_) => "Float",
         ExprKind::Str(_) => "Str",
         ExprKind::Bool(_) => "Bool",
-        ExprKind::Nil => "Nil",
         ExprKind::Var(_) => "Var",
         ExprKind::CtorName(_) => "CtorName",
         ExprKind::Template(_) => "Template",
@@ -1130,7 +1129,7 @@ fn collect_expr_carriers(
                 collect_expr_carriers(text, &arm.body, tokens, out);
             }
         }
-        ExprKind::Bool(_) | ExprKind::Nil | ExprKind::Var(_) | ExprKind::CtorName(_) => {}
+        ExprKind::Bool(_) | ExprKind::Var(_) | ExprKind::CtorName(_) => {}
     }
 }
 
@@ -1179,8 +1178,7 @@ fn collect_pattern_carriers(
         PatternKind::As { inner, .. } => collect_pattern_carriers(text, inner, tokens, out),
         PatternKind::Wildcard
         | PatternKind::Binding(_)
-        | PatternKind::Literal(PatternLit::Bool(_))
-        | PatternKind::Literal(PatternLit::Nil) => {}
+        | PatternKind::Literal(_) => {}
     }
 }
 
@@ -1679,7 +1677,6 @@ fn collect_type_landmarks(text: &str, t: &TypeExpr, path: &str, lm: &mut Vec<Syn
             }
             collect_type_landmarks(text, ret, &format!("{path}.ret"), lm);
         }
-        TypeExprKind::Nil => {}
     }
     lm.push(landmark(t.span.end, path, "end"));
 }
@@ -1895,7 +1892,6 @@ fn direct_child_expr_spans(expr: &Expr) -> Vec<(u32, u32)> {
         | ExprKind::Float(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
-        | ExprKind::Nil
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }
@@ -2412,7 +2408,6 @@ fn collect_expr_landmarks(
         | ExprKind::Float(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
-        | ExprKind::Nil
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }
@@ -2826,7 +2821,6 @@ fn walk_expr_warnings(
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::Nil
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }

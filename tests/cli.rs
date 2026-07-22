@@ -127,15 +127,22 @@ fn zero_file_check_is_usage_error() {
 }
 
 #[test]
-fn fmt_formats_and_build_still_stub() {
+fn fmt_formats_and_build_emits() {
     let f = tmp("app.ono", b"let x = 1\n");
     let (code, out, err) = run_cli(&["fmt", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     // already canonical — silent
     assert!(!out.contains("formatted"), "{out}");
-    let (code, _, err) = run_cli(&["build", &f]);
-    assert_eq!(code, 2);
-    assert!(err.contains("not implemented until M6"), "{err}");
+    let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_build_app");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let (code, out, err) = run_cli(&[
+        "build",
+        &f,
+        "--out",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(out.contains("emitted") || out.contains("build:"), "{out}");
 }
 
 #[test]
@@ -211,7 +218,16 @@ fn real_binary_honors_the_exit_code_contract() {
 
     assert_eq!(run_bin(&["check"]).status.code(), Some(2));
     assert_eq!(run_bin(&["fmt", &ok]).status.code(), Some(0));
-    assert_eq!(run_bin(&["build", &ok]).status.code(), Some(2));
+    // build needs --out to avoid writing into CWD; still exit 0 on clean.
+    let bout = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_bin_build");
+    let _ = std::fs::remove_dir_all(&bout);
+    let out = run_bin(&[
+        "build",
+        &ok,
+        "--out",
+        bout.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(run_bin(&[]).status.code(), Some(2));
 }
 

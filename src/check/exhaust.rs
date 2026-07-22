@@ -112,22 +112,16 @@ fn covers(
                 Err(missing)
             }
         }
-        Type::Nil => {
-            let has = flat.iter().any(|p| {
-                matches!(p.kind, PatternKind::Literal(PatternLit::Nil))
-            });
-            if has {
-                Ok(())
-            } else {
-                Err(vec!["Nil".into()])
-            }
+        Type::UInt | Type::Bytes => {
+            // Infinite domains like Int — only a catch-all exhausts.
+            Err(vec!["_".into()])
         }
         Type::Int | Type::String | Type::Float => {
             // Infinite (or IEEE) domains — only a catch-all exhausts.
             Err(vec!["_".into()])
         }
         Type::Never => Ok(()),
-        Type::Dynamic | Type::Param(_) | Type::Var(_) | Type::Function { .. } => {
+        Type::Param(_) | Type::Var(_) | Type::Function { .. } => {
             Err(vec!["_".into()])
         }
         Type::Record(_) => {
@@ -192,7 +186,7 @@ fn covers(
                     let elem = args.first().cloned().unwrap_or(Type::Never);
                     cover_list(&elem, &flat, ctx, depth)
                 }
-                "Task" | "Cell" | "Dict" | "Set" | "Decoder" | "JsonValue" => {
+                "Task" | "Dict" | "Set" | "Decoder" | "JsonValue" => {
                     Err(vec!["_".into()])
                 }
                 _ => {
@@ -559,7 +553,7 @@ mod tests {
             }),
             body: crate::ast::Expr {
                 span: span(),
-                kind: crate::ast::ExprKind::Nil,
+                kind: crate::ast::ExprKind::Bool(true),
             },
         };
         let arms = [arm];

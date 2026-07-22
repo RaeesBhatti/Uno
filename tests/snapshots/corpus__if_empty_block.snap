@@ -6,4 +6,4 @@ error[E0017]: this brace opens a record literal, but an `if`/`else` branch must 
   --> if_empty_block.ono:1:16
    let v = if (c) {}
                   ^
-   help: a Nil branch is spelled `{ Nil }`
+   help: a branch needs a non-empty block with a value

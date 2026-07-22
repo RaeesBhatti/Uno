@@ -4,6 +4,6 @@ expression: rendered
 ---
 error[E0022]: `export` is not legal on extern blocks
   --> export_extern.ono:1:1
-   export extern "m" { function f(): Nil }
+   export extern "m" { function f(): Done }
    ^^^^^^
    help: extern blocks are always module-private; remove `export`

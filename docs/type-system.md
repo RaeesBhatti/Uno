@@ -1,16 +1,25 @@
 # Ono type system — carriers, brands, and JSON
 
-*Working design. Complements `ono-spec.md` (draft 0.8) where they agree; this
-document records the scalar / binary / JSON layering discussed for a
-JS-native, erasable representation with strict surface types.*
+*Normative companion to `ono-spec.md` (draft 0.11). This document defines the
+scalar / binary / JSON layering for Ono's JS-native, erasable representation
+with strict surface types. Where this document and the language reference
+overlap, they must agree; this file owns the carrier/brand rationale and the
+JSON layering.*
 
-*Divergence from draft 0.8 and earlier drafts of this doc:*
+**Shipping invariants (aligned with the compiler):**
 - **No `Nil` / unit type.** Empty payloads are not a builtin escape hatch.
+- **No `Cell`.** Ono data and bindings are immutable; platform handles hold OS state.
 - **One type `Bool`.** Values `true` and `false` both have type `Bool`. There
   are **no** singleton types `True` / `False`, and **no** equation
   `Bool = True | False`.
 - **No anonymous unions.** There is no type former `A | B` (TypeScript-style).
   Multi-way choice is **declared ADTs** only (nominal, tagged, matched).
+- **Language carriers:** `Bool`, `Int`, `UInt`, `Float`, `String`, `Never`,
+  `Bytes`. Fixed widths (`U8`…`I32`) are abstract types in std.
+- **Empty success:** abstract brands over `Bool` (true-only APIs); `std/done`
+  for entry points / tests / FFI shims. `main` returns `Done` |
+  `Result<Done, E>` | `Task<Done, E>`.
+- **`if` requires `else`.** There is no unit-typed one-armed `if`.
 
 ## 1. Goals
 
@@ -408,8 +417,7 @@ Built-ins used with carriers and brands:
 | `Dict<K, V>` | `K` restricted (comparable); prefer not to use raw `Float` keys |
 | `Set<T>` | Same key restrictions as `Dict` |
 | `Task<T, E>` | Typed future; completes `Ok(T)` or `Err(E)` — same no-unit rule as `Result` |
-| `Cell<T>` | Explicit mutation of a **T**; no `Cell` of unit |
-| `Dynamic` | Opaque foreign value; only via `std/decode` |
+
 
 Records, **declared ADTs**, abstract-over-record/function handles, generics, and
 bidirectional checking follow the language core (`ono-spec.md`, adjusted for
@@ -438,11 +446,11 @@ Std effect-style helpers that would have returned unit now return a small
 proof brand over `Bool`, or the affected value, e.g.:
 
 ```text
-cell.set(…)  →  the written T, or Result, or type Set = Bool (true-only) in std
-log.info(…)  →  type Logged = Bool, or keep logging out of pure core
+log.info(…)  →  type Logged = Bool (true-only brand)
 ```
 
-Exact std signatures are chosen for functional clarity, not void convenience.
+Mutable accumulation (buffers, sockets) lives in **platform shims**, not Ono
+values. Exact std signatures favor named outcomes over void.
 
 ## 11. JSON
 
@@ -586,7 +594,7 @@ std/decode      Decoder (incl. bool)
 std/option      Option, None, Some, helpers
 std/result      Result, Ok, Err, helpers
 
-(+ List Dict Set Task Cell Dynamic; user ADTs)
+(+ List Dict Set Task Decoder; user ADTs)
 ```
 
 Optional later std brands (same mechanism as userland): e.g. `Port`,

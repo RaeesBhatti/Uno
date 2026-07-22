@@ -2,7 +2,7 @@
 source: tests/corpus.rs
 expression: rendered
 ---
-error[E0014]: `|` after a non-constructor type expression; constructor lists start with a bare name or leading `|`
-  --> type_union_nil.ono:1:14
-   type X = Nil | Y
-                ^
+error[E0011]: expected a type, found `true`
+  --> type_union_nil.ono:1:10
+   type X = true | false
+            ^^^^

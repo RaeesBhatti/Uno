@@ -880,7 +880,6 @@ impl<'a> Printer<'a> {
         closer_suffix_width: usize,
     ) -> Result<(), FormatError> {
         match &t.kind {
-            TypeExprKind::Nil => self.push_str("Nil")?,
             TypeExprKind::Named { name, args } => {
                 self.push_str(&name.name)?;
                 if !args.is_empty() {
@@ -1095,19 +1094,37 @@ impl<'a> Printer<'a> {
     }
 
     fn emit_block(&mut self, block: &Block) -> Result<(), FormatError> {
+        self.emit_block_layout(block, false)
+    }
+
+    /// Emit a block. When `force_vertical` is true (if/else arms), never use
+    /// the one-line `{ expr }` form — prefer:
+    /// ```text
+    /// if (cond) {
+    ///   body
+    /// } else {
+    ///   body
+    /// }
+    /// ```
+    fn emit_block_layout(
+        &mut self,
+        block: &Block,
+        force_vertical: bool,
+    ) -> Result<(), FormatError> {
         if block.items.is_empty() {
             // Required blocks must have an expression; empty only appears in
             // error recovery. Emit `{}` for robustness.
             self.push_str("{}")?;
             return Ok(());
         }
-        // One-item comment-free blocks may be flat when they fit (R-M3-8).
+        // One-item comment-free blocks may be flat when they fit (R-M3-8),
+        // except if/else arms which are always multi-line for readability.
         // Matches are always vertical owners — never embed in a flat block.
         // Physical-segment fitting: a carrier hard break alone must not force
         // an otherwise-flat one-item block vertical (R-M3-6).
-        if block.items.len() == 1 {
+        if !force_vertical && block.items.len() == 1 {
             if let BlockItem::Expr(e) = &block.items[0] {
-                let always_vertical = matches!(e.kind, ExprKind::Match { .. });
+                let always_vertical = matches!(e.kind, ExprKind::Match { .. } | ExprKind::If(_));
                 // Interior trivia forces vertical form.
                 let has_interior = self.has_trivia_in(block.span.start, block.span.end);
                 if !always_vertical && !has_interior {
@@ -1288,7 +1305,6 @@ impl<'a> Printer<'a> {
                 self.emit_raw_literal(expr)?;
             }
             ExprKind::Bool(b) => self.push_str(if *b { "true" } else { "false" })?,
-            ExprKind::Nil => self.push_str("Nil")?,
             ExprKind::Var(n) | ExprKind::CtorName(n) => self.push_str(n)?,
             ExprKind::Template(t) => self.emit_template(t)?,
             ExprKind::Field { base, name } => {
@@ -2250,10 +2266,6 @@ impl<'a> Printer<'a> {
                 find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, n)
                     .unwrap_or(expr.span.start.saturating_add(1))
             }
-            ExprKind::Nil => {
-                find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "Nil")
-                    .unwrap_or(expr.span.start.saturating_add(1))
-            }
             ExprKind::Bool(true) => {
                 find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "true")
                     .unwrap_or(expr.span.start.saturating_add(1))
@@ -2380,11 +2392,6 @@ impl<'a> Printer<'a> {
             ExprKind::Bool(false) => {
                 find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "false")
                     .map(|s| s.saturating_add(5))
-                    .unwrap_or(expr.span.end.saturating_sub(1))
-            }
-            ExprKind::Nil => {
-                find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "Nil")
-                    .map(|s| s.saturating_add(3))
                     .unwrap_or(expr.span.end.saturating_sub(1))
             }
             ExprKind::Var(n) | ExprKind::CtorName(n) => {
@@ -2719,6 +2726,7 @@ impl<'a> Printer<'a> {
         }
         self.push_str(")")?;
         // Parser-legal trivia between `)` and the then-block (Skip after cond).
+        // Then/else arms are always multi-line blocks (never `{ expr }` on one line).
         let after_close = close.saturating_add(1);
         if self.has_unconsumed_trivia_in(after_close, i.then.span.start) {
             let indent_before = self.indent;
@@ -2730,11 +2738,11 @@ impl<'a> Printer<'a> {
             if self.col == 0 {
                 self.emit_indent()?;
             }
-            self.emit_block(&i.then)?;
+            self.emit_block_layout(&i.then, true)?;
             self.indent = indent_before;
         } else {
             self.push_str(" ")?;
-            self.emit_block(&i.then)?;
+            self.emit_block_layout(&i.then, true)?;
         }
         if let Some(e) = &i.else_ {
             let then_end = i.then.span.end;
@@ -2766,6 +2774,7 @@ impl<'a> Printer<'a> {
                 self.push_str("else")?;
                 self.indent = indent_before;
             } else {
+                // Keep `} else` on one line after a multi-line then-block.
                 self.push_str(" else")?;
             }
             // Parser-legal trivia between `else` and its body (block or nested
@@ -2785,14 +2794,14 @@ impl<'a> Printer<'a> {
                     self.emit_indent()?;
                 }
                 match e {
-                    ElseBranch::Block(b) => self.emit_block(b)?,
+                    ElseBranch::Block(b) => self.emit_block_layout(b, true)?,
                     ElseBranch::If(inner) => self.emit_if(inner)?,
                 }
                 self.indent = indent_before;
             } else {
                 self.push_str(" ")?;
                 match e {
-                    ElseBranch::Block(b) => self.emit_block(b)?,
+                    ElseBranch::Block(b) => self.emit_block_layout(b, true)?,
                     ElseBranch::If(inner) => self.emit_if(inner)?,
                 }
             }
@@ -3436,7 +3445,6 @@ impl<'a> Printer<'a> {
             PatternKind::Literal(lit) => match lit {
                 PatternLit::Int(_) | PatternLit::Str(_) => self.emit_raw_span(p.span)?,
                 PatternLit::Bool(b) => self.push_str(if *b { "true" } else { "false" })?,
-                PatternLit::Nil => self.push_str("Nil")?,
             },
             PatternKind::Ctor(c) => self.emit_ctor_pattern(c)?,
             PatternKind::Record(r) => self.emit_record_pattern(r)?,

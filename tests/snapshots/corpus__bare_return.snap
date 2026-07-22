@@ -1,9 +1,10 @@
 ---
 source: tests/corpus.rs
+assertion_line: 121
 expression: rendered
 ---
 error[E0025]: return requires an operand
   --> bare_return.ono:1:9
    let v = return
            ^^^^^^
-   help: `return Nil` is the explicit spelling
+   help: `return` needs an operand expression

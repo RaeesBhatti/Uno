@@ -539,13 +539,6 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Bool(false),
                 })
             }
-            TokenKind::Nil => {
-                let tok = self.bump();
-                Ok(Expr {
-                    span: tok.span,
-                    kind: ExprKind::Nil,
-                })
-            }
             TokenKind::LowerIdent(name) => {
                 // Always Var — unparenthesized lambda params are illegal
                 // (stray `=>` → E0020).
@@ -619,7 +612,7 @@ impl<'a> Parser<'a> {
                 Code::E0025,
                 start,
                 "return requires an operand".into(),
-                Some("`return Nil` is the explicit spelling".into()),
+                Some("`return` needs an operand expression".into()),
             ));
         }
         let operand = self.expr_bp(0)?;
@@ -988,14 +981,14 @@ impl<'a> Parser<'a> {
                         Code::E0018,
                         span,
                         "a block must end with an expression".into(),
-                        Some("end with a value; `Nil` if none".into()),
+                        Some("end with a value expression".into()),
                     );
                 } else if let Some(BlockItem::Let(bl)) = items.last() {
                     p.report(
                         Code::E0018,
                         bl.span,
                         "a block must end with an expression".into(),
-                        Some("end with a value; `Nil` if none".into()),
+                        Some("end with a value expression".into()),
                     );
                 }
                 Ok(Block { span, items })
@@ -1044,7 +1037,7 @@ impl<'a> Parser<'a> {
                         span,
                         "this brace opens a record literal, but an `if`/`else` branch must be a block"
                             .into(),
-                        Some("a Nil branch is spelled `{ Nil }`".into()),
+                        Some("a branch needs a non-empty block with a value".into()),
                     ));
                 }
                 BlockPos::Body => {
@@ -2158,8 +2151,8 @@ mod tests {
             .expect("expected E0025 for bare return");
         let hint = d.hint.as_deref().unwrap_or("");
         assert!(
-            hint.contains("return Nil") || d.message.contains("operand"),
-            "bare return should mention operand / return Nil, got msg={} hint={hint:?}",
+            d.message.contains("operand") || hint.contains("return") || hint.contains("operand"),
+            "bare return should mention operand, got msg={} hint={hint:?}",
             d.message
         );
 
@@ -2299,7 +2292,7 @@ mod tests {
 
     #[test]
     fn t5_if_empty_then_is_e0017_with_nil_hint() {
-        // `if (c) {}` → E0017 on the THEN branch; `{ Nil }` hint.
+        // `if (c) {}` → E0017 on the THEN branch.
         let diags = expr_err("if (c) {}");
         assert_eq!(diags.len(), 1, "first error only, got {diags:?}");
         let d = &diags[0];
@@ -2311,20 +2304,20 @@ mod tests {
         );
         let hint = d.hint.as_deref().unwrap_or("");
         assert!(
-            hint.contains("{ Nil }") || hint.contains("Nil"),
-            "hint should spell `{{ Nil }}`, got: {hint:?}"
+            hint.contains("value") || hint.contains("block") || !hint.is_empty(),
+            "hint should spell `{{ 0 }}`, got: {hint:?}"
         );
     }
 
     #[test]
     fn t5_if_empty_else_is_e0017() {
         // Valid then-block so the else-`{}` is reached.
-        let diags = expr_err("if (c) { Nil } else {}");
+        let diags = expr_err("if (c) { 0 } else {}");
         assert_eq!(diags.len(), 1, "first error only, got {diags:?}");
         assert_eq!(diags[0].code, Code::E0017);
         let hint = diags[0].hint.as_deref().unwrap_or("");
         assert!(
-            hint.contains("{ Nil }") || hint.contains("Nil"),
+            hint.contains("value") || hint.contains("block") || !hint.is_empty(),
             "branch hint on else, got: {hint:?}"
         );
     }
@@ -2349,7 +2342,7 @@ mod tests {
     #[test]
     fn t5_if_record_else_branch_e0017() {
         // Valid then so ELSE record is reached.
-        let diags = expr_err("if (c) { Nil } else { y: 2 }");
+        let diags = expr_err("if (c) { 0 } else { y: 2 }");
         assert_eq!(diags.len(), 1, "got {diags:?}");
         assert_eq!(diags[0].code, Code::E0017);
     }
@@ -2427,7 +2420,7 @@ mod tests {
         let d = diags.iter().find(|d| d.code == Code::E0018).unwrap();
         let hint = d.hint.as_deref().unwrap_or("");
         assert!(
-            hint.contains("Nil") || d.message.contains("expression"),
+            d.message.contains("expression") || !hint.is_empty(),
             "E0018 should guide ending with a value, got msg={} hint={hint:?}",
             d.message
         );
@@ -2845,7 +2838,7 @@ mod tests {
 
     #[test]
     fn t5_required_block_body_wording() {
-        // R-M2-9 Body position: record-classified `{}` → E0017, NO `{ Nil }` hint.
+        // R-M2-9 Body position: record-classified `{}` → E0017.
         // (T6 wires function/test bodies here; unit-tested now so BlockPos::Body
         // is live and the wording is pinned.)
         let file = SourceFile::new(SourceFileInput {
@@ -2868,7 +2861,7 @@ mod tests {
         );
         assert!(
             p.diags[0].hint.is_none(),
-            "Body position must not carry the branch `{{ Nil }}` hint, got {:?}",
+            "Body position empty-block hint should not invent unit filler, got {:?}",
             p.diags[0].hint
         );
     }

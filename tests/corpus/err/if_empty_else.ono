@@ -1,1 +1,1 @@
-let v = if (c) { Nil } else {}
+let v = if (c) { done() } else {}

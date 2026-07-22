@@ -300,9 +300,9 @@ fn extern_member_eol_comments_stay_on_signature() {
         "{out}"
     );
     assert!(out.contains("String // declared as such"), "{out}");
-    assert!(out.contains("Nil // `as` rename"), "{out}");
+    assert!(out.contains("Done // `as` rename"), "{out}");
     assert!(
-        out.contains("Dynamic // this author chose distrust"),
+        out.contains("String // concrete type at the boundary"),
         "{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
@@ -616,9 +616,14 @@ fn named_import_width_includes_from_suffix() {
 
 #[test]
 fn long_if_forces_outer_block_break() {
-    let src = "function longFunctionName(x: Int): Int { if (thisIsAnExtremelyLongConditionName) { 1 } else { 2 } }\n";
+    let src = "function longFunctionName(x: Int): Int { if (thisIsAnExtremelyLongConditionName) { return 1 } else { return 2 } }\n";
     let out = format_src(src).unwrap();
     assert!(out.contains("{\n  if "), "outer block must break:\n{out}");
+    // if/else arms are always multi-line
+    assert!(
+        out.contains(") {\n") && out.contains("return 1\n") && out.contains("} else {\n"),
+        "if/else should be multi-line:\n{out}"
+    );
     for line in out.lines() {
         if line.contains("//") {
             continue;
@@ -629,6 +634,21 @@ fn long_if_forces_outer_block_break() {
             line.chars().count()
         );
     }
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn if_else_always_multi_line_blocks() {
+    let src = r#"function f(x: Int): Int {
+  if (x < 0) { return 0 } else { return x }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert_eq!(
+        out,
+        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  } else {\n    return x\n  }\n}\n",
+        "got:\n{out}"
+    );
     assert_eq!(out, format_src(&out).unwrap());
 }
 
