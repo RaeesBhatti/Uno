@@ -4,11 +4,11 @@ import { type Conn, type Handled } from "nodejs:net"
 import "ono:log"
 import "ono:result"
 
-export function main(): Result<Done, String> {
+export function main(): Result<String, String> {
   match net.listen(port: 8787, onConn: onConn) {
     Ok(_) => {
       log.info(message: "echo listening on 8787")
-      return Ok(done())
+      return Ok("listening")
     },
     Err(e) => return Err(e.message),
   }

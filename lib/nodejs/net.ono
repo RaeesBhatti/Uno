@@ -5,24 +5,21 @@
 // outside this file, Conn/Listener have no structure; inside, they equal a
 // private brand. Real Node sockets are supplied only by the shim (trusted extern).
 //
-// This module is TCP only: listen / data / write / end / close / port.
+// This module is TCP only: listen / data / read / write / end / destroy / close / port.
 // No HTTP, no framing, no clocks, no protocol buffers.
 
-type ConnBrand =
-  | ConnBrand
+type ConnBrand = | ConnBrand
 
-type ListenerBrand =
-  | ListenerBrand
+type ListenerBrand = | ListenerBrand
 
 export type Conn = ConnBrand
 export type Listener = ListenerBrand
 
-/// Side-effect completion for net APIs (true-only Bool brand).
-export type Handled = Bool
+/// Side-effect completion for net APIs (nullary ADT — R-NO-PROP).
+export type Handled = | Handled
 
-export function handled(): Handled {
-  return true
-}
+/// Prefer the constructor `Handled` (R-NO-NULLARY-FN: no parameter-less functions).
+export let handled: Handled = Handled
 
 export type NetError = NetError(message: String)
 
@@ -38,34 +35,39 @@ extern "./net_shim.mjs" {
 
   function onData as rawOnData(of: Conn, handle: (String) => Handled): Handled
 
+  function read as rawRead(of: Conn, max: Int): Task<Option<String>, NetError>
+
   function write as rawWrite(of: Conn, data: String): Result<Handled, NetError>
 
   function end as rawEnd(of: Conn): Handled
+
+  function destroy as rawDestroy(of: Conn): Handled
 }
 
 export function listen(
   port: Int,
   onConn: (Conn) => Handled,
-): Result<Listener, NetError> {
-  return rawListen(port: port, onConn: onConn)
-}
+): Result<Listener, NetError> { return rawListen(port: port, onConn: onConn) }
 
-export function port(of: Listener): Int {
-  return rawPort(of: of)
-}
+export function port(of: Listener): Int { return rawPort(of: of) }
 
-export function close(of: Listener): Handled {
-  return rawClose(of: of)
-}
+export function close(of: Listener): Handled { return rawClose(of: of) }
 
 export function onData(of: Conn, handle: (String) => Handled): Handled {
   return rawOnData(of: of, handle: handle)
+}
+
+/// Pull one UTF-8 string chunk (at most `max` code units), or None on EOF.
+/// At most one outstanding read per Conn (v1). Task resolves Ok/Err (R-M6-1).
+export function read(of: Conn, max: Int): Task<Option<String>, NetError> {
+  return rawRead(of: of, max: max)
 }
 
 export function write(of: Conn, data: String): Result<Handled, NetError> {
   return rawWrite(of: of, data: data)
 }
 
-export function end(of: Conn): Handled {
-  return rawEnd(of: of)
-}
+export function end(of: Conn): Handled { return rawEnd(of: of) }
+
+/// Hard-close the connection (errors / protocol Kill).
+export function destroy(of: Conn): Handled { return rawDestroy(of: of) }

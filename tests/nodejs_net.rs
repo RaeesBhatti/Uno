@@ -198,3 +198,105 @@ fn path_to_file_url(path: &Path) -> String {
         format!("file:///{}", s.replace('\\', "/"))
     }
 }
+
+#[test]
+fn nodejs_net_pull_read_roundtrip() {
+    let src = root().join("examples/echo_server/main.ono");
+    let out = tmp_out("pull-read");
+    let (code, stdout, stderr) = run_cli(&[
+        "build",
+        src.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code, 0,
+        "build failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let net_mjs = out.join("nodejs/net.mjs");
+    let driver = out.join("_pull_read_roundtrip.mjs");
+    let net_url = path_to_file_url(&net_mjs);
+    std::fs::write(
+        &driver,
+        format!(
+            r#"
+import net from "node:net";
+import * as onoNet from {net_url:?};
+
+const payload = "pull-read-chunk";
+
+const listenResult = onoNet.listen(0, async (conn) => {{
+  const r = await onoNet.read(conn, 65536);
+  if (!r || r.tag !== "Ok") {{
+    console.error("read failed", r);
+    process.exit(1);
+  }}
+  if (!r.value || r.value.tag !== "Some" || r.value.value !== payload) {{
+    console.error("unexpected chunk", r.value);
+    process.exit(1);
+  }}
+  const w = onoNet.write(conn, r.value.value);
+  if (!w || w.tag !== "Ok") {{
+    console.error("write failed", w);
+    process.exit(1);
+  }}
+  onoNet.end(conn);
+}});
+
+if (!listenResult || listenResult.tag !== "Ok") {{
+  console.error("listen failed", listenResult);
+  process.exit(1);
+}}
+
+const listener = listenResult.value;
+await new Promise((resolve, reject) => {{
+  if (listener.listening) resolve();
+  else listener.once("listening", resolve);
+  listener.once("error", reject);
+  setTimeout(() => reject(new Error("listen timeout")), 5000);
+}});
+const port = onoNet.port(listener);
+
+await new Promise((resolve, reject) => {{
+  const client = net.createConnection({{ port, host: "127.0.0.1" }}, () => {{
+    client.write(payload);
+  }});
+  let got = "";
+  client.setEncoding("utf8");
+  client.on("data", (c) => {{ got += c; }});
+  client.on("end", () => {{
+    if (got !== payload) {{
+      reject(new Error(`echo mismatch: got ${{JSON.stringify(got)}}`));
+      return;
+    }}
+    resolve();
+  }});
+  client.on("error", reject);
+  setTimeout(() => reject(new Error("timeout")), 5000);
+}});
+
+onoNet.close(listener);
+console.log("ok pull-read", port);
+process.exit(0);
+"#
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new("node")
+        .arg(&driver)
+        .output()
+        .expect("spawn node");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "pull-read round-trip failed status={:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("ok pull-read"),
+        "expected ok line, stdout: {stdout}"
+    );
+}
