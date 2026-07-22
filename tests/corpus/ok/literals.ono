@@ -9,4 +9,4 @@ let greeting = "hello\n\t\"world\" \\ \u{1F600}"
 let empty = ""
 let yes = true
 let no = false
-let nothing = done()
+let nothing = 0

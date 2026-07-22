@@ -1,9 +1,10 @@
 ---
 source: tests/corpus.rs
+assertion_line: 121
 expression: rendered
 ---
 error[E0017]: this brace opens a record literal, but an `if`/`else` branch must be a block
-  --> if_record_else.ono:1:32
-   let v = if (c) { done() } else { y: 2 }
-                                  ^
+  --> if_record_else.ono:1:27
+   let v = if (c) { 0 } else { y: 2 }
+                             ^
    help: a branch needs a non-empty block with a value

@@ -1,1 +1,1 @@
-function f(): Int { return missing }
+function f(unused: Int): Int { return missing }

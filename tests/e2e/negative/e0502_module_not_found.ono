@@ -1,2 +1,2 @@
-import "file:./does_not_exist_m7"
+import "file:./does_not_exist_m7.ono"
 let x = 1

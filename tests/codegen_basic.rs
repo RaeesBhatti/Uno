@@ -73,11 +73,11 @@ fn emit_src(src: &str) -> String {
 fn emit_literals_and_list() {
     let js = emit_src(
         r#"
-export function main(): Done {
+export function main(): Int {
   let xs = [1, 2, 3]
   let s = "hi"
   let b = true
-  return done()
+  return 0
 }
 "#,
     );
@@ -101,6 +101,45 @@ export function describe(of: Option<Int>): String {
     );
     assert!(js.contains(".tag === \"None\"") || js.contains("tag === \"None\""), "{js}");
     assert!(js.contains("Some") || js.contains("tag"), "{js}");
+}
+
+#[test]
+fn emit_or_pattern_string_literals() {
+    let js = emit_src(
+        r#"
+export function special(scheme: String): Int {
+  match scheme {
+    "ftp" | "http" | "https" => return 1,
+    _ => return 0,
+  }
+}
+"#,
+    );
+    // Disjunction of string equality tests.
+    assert!(js.contains("=== \"ftp\"") || js.contains("=== 'ftp'"), "{js}");
+    assert!(js.contains("||"), "{js}");
+    assert!(js.contains("http"), "{js}");
+}
+
+#[test]
+fn emit_or_pattern_nullary_ctors() {
+    let js = emit_src(
+        r#"
+type Method =
+  | Get
+  | Head
+  | Post
+
+export function isRead(m: Method): Int {
+  match m {
+    Get | Head => return 1,
+    Post => return 0,
+  }
+}
+"#,
+    );
+    assert!(js.contains("Get") && js.contains("Head"), "{js}");
+    assert!(js.contains("||"), "{js}");
 }
 
 #[test]
@@ -164,7 +203,7 @@ export function go(xs: List<Int>): Int { return list.length(of: xs) }
 fn emit_strips_tests() {
     let js = emit_src(
         r#"
-export function f(): Int { return 1 }
+export function f(unused: Int): Int { return 1 }
 
 test "skipped" { return assert true }
 "#,
@@ -182,9 +221,9 @@ type Opt =
   | Present(Int)
   | Missing
 
-export function origin(): Point { return Point(x: 0, y: 0) }
+export function origin(unused: Int): Point { return Point(x: 0, y: 0) }
 
-export function miss(): Opt { return Missing }
+export function miss(unused: Int): Opt { return Missing }
 "#,
     );
     // Single-ctor: record (no tag helper shapeCtor with tag) — Point uses record.
@@ -196,7 +235,7 @@ export function miss(): Opt { return Missing }
 fn emit_record_frozen() {
     let js = emit_src(
         r#"
-export function p(): { x: Int, y: Int } { return { x: 1, y: 2 } }
+export function p(unused: Int): { x: Int, y: Int } { return { x: 1, y: 2 } }
 "#,
     );
     assert!(js.contains("__ono.record"), "{js}");
@@ -211,7 +250,7 @@ fn emit_strips_type_only_named_imports() {
 import { type DivisionByZero } from "ono:int"
 import "ono:int"
 
-export function go(): DivisionByZero { return int.divisionByZero }
+export function go(unused: Int): DivisionByZero { return int.divisionByZero }
 "#,
     );
     assert!(
@@ -248,15 +287,15 @@ export function area(of: Shape): Float {
     let use_path = dir.join("use.ono");
     std::fs::write(
         &use_path,
-        r#"import { Circle } from "file:./shapes"
-import "file:./shapes"
+        r#"import { Circle } from "file:./shapes.ono"
+import "file:./shapes.ono"
 import "ono:log"
 
-export function main(): Done {
+export function main(): Int {
   let s = Circle(radius: 2.0)
   assert shapes.area(of: s) > 0.0
   log.info(message: "named ok")
-  return done()
+  return 0
 }
 "#,
     )

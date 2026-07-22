@@ -78,7 +78,7 @@ fn arb_expr(depth: u32) -> BoxedStrategy<String> {
             arb_lower(),
             Just("true".into()),
             Just("false".into()),
-            Just("done()".into()),
+            Just("0".into()),
         ]
         .boxed();
     }
@@ -252,11 +252,11 @@ fn arb_body_decl() -> impl Strategy<Value = String> {
             .prop_map(|(a, x, b, y)| { format!("let {a} = {x}\n\nlet {b} = {y}\n") }),
         // match expression in function — generated patterns (M3-plan T6)
         (arb_lower(), arb_pattern(1), arb_int_lit()).prop_map(|(s, p, e)| {
-            format!("function f(): Int {{ match {s} {{ {p} => {e} }} }}\n")
+            format!("function f(unused: Int): Int {{ match {s} {{ {p} => {e} }} }}\n")
         }),
         // match with guard and boundary trivia after `if`
         (arb_lower(), arb_pattern(0), arb_comment(), arb_int_lit()).prop_map(|(s, p, c, e)| {
-            format!("function f(): Int {{ match {s} {{ {p} if {c}\ntrue => {e} }} }}\n")
+            format!("function f(unused: Int): Int {{ match {s} {{ {p} if {c}\ntrue => {e} }} }}\n")
         }),
         // pipeline with optional stage
         (arb_lower(), arb_lower()).prop_map(|(a, f)| format!("let x = {a} |?> {f}\n")),
@@ -520,8 +520,8 @@ fn non_skippable_regressions() {
         "let x = (a ?? b) ?? c\n",
         "let x = 1 // keep\n",
         "// keep\nlet x = 1\n",
-        "function f(): Int {\n  a\n  (-b)\n}\n",
-        "let raw = path |> fs.read |> result.mapErr(to: IoError)?\n",
+        "function f(unused: Int): Int {\n  a\n  (-b)\n}\n",
+        "let raw = path |> json.parse |> result.mapErr(to: ParseError)?\n",
         "type Opt<T> = Some(T) | None\n",
         // ListRest::Wildcard (`..._`) — clean reparse, carriers, trivia, idempotence.
         "let x = match xs { [head, ..._] => head }\n",

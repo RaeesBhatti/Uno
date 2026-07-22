@@ -15,7 +15,7 @@ function maybe(useForeign: Bool, n: Int): Int {
   }
 }
 
-export function main(): Done {
+export function main(): Int {
   assert maybe(useForeign: false, n: 21) == 42
-  return done()
+  return 0
 }

@@ -1,0 +1,5 @@
+type YesNo = Yes | No
+
+function f(unused: Int): YesNo {
+  return Yes
+}

@@ -1,0 +1,3 @@
+function f(unused: Int): Bool {
+  return true
+}

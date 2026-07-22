@@ -2,7 +2,7 @@
 extern "./dom-shim.js" {
   function querySelector(selector: String): Option<Element>
   function inputValue(node: InputElement): String
-  function setText as shimSetText(node: Element, text: String): Done
+  function setText as shimSetText(node: Element, text: String): String
 }
 
 extern "luxon" {

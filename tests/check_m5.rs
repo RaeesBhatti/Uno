@@ -97,9 +97,9 @@ type Plan =
   | Free
   | Pro(seats: Int)
 
-function f(p: Plan): Done {
+function f(p: Plan): Int {
   match p {
-    Free => return done(),
+    Free => return 0,
   }
 }
 "#;
@@ -205,14 +205,106 @@ function f(x: Int): Int {
     assert!(has_code(src, Code::E0802), "codes: {:?}", codes(src));
 }
 
+// ── Or-patterns (R-OR-PATTERN) ────────────────────────────────────────
+
+#[test]
+fn or_pattern_string_literals_ok() {
+    check_ok(
+        r#"
+function f(scheme: String): Int {
+  match scheme {
+    "ftp" | "http" | "https" => return 1,
+    _ => return 0,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn or_pattern_nullary_ctors_exhaust() {
+    check_ok(
+        r#"
+type Method =
+  | Get
+  | Head
+  | Post
+
+function f(m: Method): Int {
+  match m {
+    Get | Head => return 1,
+    Post => return 2,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn or_pattern_covers_both_bool_lits() {
+    check_ok(
+        r#"
+function f(x: Bool): Int {
+  match x {
+    true | false => return 1,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn or_pattern_consistent_bindings_ok() {
+    check_ok(
+        r#"
+function f(x: Option<Int>): Int {
+  match x {
+    Some(n) | Some(n) => return n,
+    None => return 0,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn or_pattern_inconsistent_bindings_error() {
+    let src = r#"
+function f(x: Option<Int>): Int {
+  match x {
+    Some(n) | None => return 0,
+  }
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}\n{}", codes(src), diag_text(src));
+    let text = diag_text(src);
+    assert!(
+        text.to_lowercase().contains("bind") || text.contains("or-pattern"),
+        "expected binding-consistency message, got:\n{text}"
+    );
+}
+
+#[test]
+fn or_pattern_different_names_error() {
+    let src = r#"
+function f(x: Option<Int>): Int {
+  match x {
+    Some(x) | Some(y) => return 0,
+    None => return 1,
+  }
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}\n{}", codes(src), diag_text(src));
+}
+
 // ── Equality comparability (E0810) ────────────────────────────────────
 
 #[test]
 fn e0810_function_field_not_comparable() {
     let src = r#"
-function f(): Bool {
-  let handlers = { onClick: (x: Int) => done() }
-  return handlers == handlers
+function f(unused: Int): Int {
+  let handlers = { onClick: (x: Int) => 0 }
+  return if (handlers == handlers) { 0 } else { 0 }
 }
 "#;
     assert!(has_code(src, Code::E0810), "text:\n{}", diag_text(src));
@@ -226,9 +318,9 @@ function f(): Bool {
 #[test]
 fn e0810_task_not_comparable() {
     let src = r#"
-async function work(): Task<Int, String> { return Ok(1) }
+async function work(unused: Int): Task<Int, String> { return Ok(1) }
 
-function f(): Bool { return work() == work() }
+function f(unused: Int): Int { return if (work() == work()) { 0 } else { 0 } }
 "#;
     assert!(has_code(src, Code::E0810), "text:\n{}", diag_text(src));
 }
@@ -237,9 +329,143 @@ function f(): Bool { return work() == work() }
 fn comparable_int_ok() {
     check_ok(
         r#"
-function f(): Bool { return 1 == 2 }
+function f(unused: Int): Int { return if (1 == 2) { 1 } else { 0 } }
 "#,
     );
+}
+
+#[test]
+fn e0410_function_must_not_return_bool() {
+    let src = r#"
+function f(unused: Int): Bool { return true }
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_abstract_bool_return() {
+    let src = r#"
+export type Flag = Bool
+function f(unused: Int): Flag { return true }
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_inferred_bool_return() {
+    // No `: Bool` annotation — body still solves the return to Bool.
+    let src = r#"
+function isZero(of: Int) { return of == 0 }
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_lambda_bool_return() {
+    let src = r#"
+export function main(): Int {
+  let f = (x: Int) => x == 0
+  return 0
+}
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_yes_no_return() {
+    let src = r#"
+type YesNo = Yes | No
+function f(unused: Int): YesNo { return Yes }
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_true_false_adt_return() {
+    let src = r#"
+type Flag = True | False
+function f(unused: Int): Flag { return True }
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_on_off_return() {
+    let src = r#"
+type Switch = On | Off
+function f(unused: Int): Switch { return On }
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_success_failure_return() {
+    let src = r#"
+type Outcome = Success | Failure
+function f(unused: Int): Outcome { return Success }
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_domain_two_ctor_return_banned() {
+    // Structural: any 2-nullary ADT as a function result is E0410 (any names).
+    let src = r#"
+type Connection = Close | KeepAlive
+function connectionFor(unused: Int): Connection { return Close }
+"#;
+    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0410_domain_two_ctor_param_ok() {
+    // Params / fields / locals of 2-nullary types remain OK.
+    let src = r#"
+type Connection = Close | KeepAlive
+function label(of: Connection): String {
+  match of {
+    Close => return "close",
+    KeepAlive => return "keep-alive",
+  }
+}
+function useLocal(unused: Int): String {
+  let c: Connection = Close
+  return label(of: c)
+}
+"#;
+    check_ok(src);
+}
+
+#[test]
+fn e0410_option_result_ok() {
+    let src = r#"
+function maybe(of: Int): Option<Int> {
+  if (of == 0) { return None } else { return Some(of) }
+}
+function either(of: Int): Result<Int, String> {
+  if (of == 0) { return Err("zero") } else { return Ok(of) }
+}
+"#;
+    check_ok(src);
+}
+
+#[test]
+fn e0410_single_nullary_ok() {
+    let src = r#"
+type DoneLocal = | DoneLocal
+function f(unused: Int): DoneLocal { return DoneLocal }
+"#;
+    check_ok(src);
+}
+
+#[test]
+fn e0410_payload_two_ctor_ok() {
+    // Both ctors with payloads — not a pure proposition.
+    let src = r#"
+type Choice = Left(Int) | Right(Int)
+function f(unused: Int): Choice { return Left(1) }
+"#;
+    check_ok(src);
 }
 
 // ── Dict/Set keys (E0811) ─────────────────────────────────────────────
@@ -296,7 +522,7 @@ function f(u: User): String { return `hello ${u}` }
 fn template_display_set_ok() {
     check_ok(
         r#"
-function f(): String {
+function f(unused: Int): String {
   let n = 1
   let b = true
   let s = "x"
@@ -315,7 +541,7 @@ function sql(parts: List<String>, holes: List<String>): String {
   return "query"
 }
 
-function f(): String { return sql`select ${"x"}` }
+function f(unused: Int): String { return sql`select ${"x"}` }
 "#,
     );
 }
@@ -324,26 +550,30 @@ function f(): String { return sql`select ${"x"}` }
 
 #[test]
 fn e0830_main_wrong_return() {
+    // Async main must return Task, not a bare payload.
     let src = r#"
-export function main(): Int { return 0 }
+export async function main(): Int { return 0 }
 "#;
-    assert!(has_code(src, Code::E0830), "codes: {:?}", codes(src));
+    let cs = codes(src);
+    assert!(
+        cs.contains(&Code::E0830) || cs.contains(&Code::E0841),
+        "expected E0830 (or body E0841) for async main without Task, got: {cs:?}"
+    );
 }
 
 #[test]
 fn e0830_main_with_params() {
     let src = r#"
-export function main(x: Int): Done { return done() }
+export function main(x: Int): Int { return 0 }
 "#;
     assert!(has_code(src, Code::E0830), "codes: {:?}", codes(src));
 }
 
 #[test]
-fn main_done_ok() {
+fn main_int_ok() {
     check_ok(
         r#"
-import "ono:done"
-export function main(): Done { return done() }
+export function main(): Int { return 0 }
 "#,
     );
 }
@@ -352,8 +582,7 @@ export function main(): Done { return done() }
 fn main_result_ok() {
     check_ok(
         r#"
-import "ono:done"
-export function main(): Result<Done, String> { return Ok(done()) }
+export function main(): Result<Int, String> { return Ok(0) }
 "#,
     );
 }
@@ -362,8 +591,7 @@ export function main(): Result<Done, String> { return Ok(done()) }
 fn main_task_ok() {
     check_ok(
         r#"
-import "ono:done"
-export async function main(): Task<Done, String> { return Ok(done()) }
+export async function main(): Task<Int, String> { return Ok(0) }
 "#,
     );
 }
@@ -373,7 +601,7 @@ export async function main(): Task<Done, String> { return Ok(done()) }
 #[test]
 fn e0840_question_outside_result_function() {
     let src = r#"
-function f(): Int {
+function f(unused: Int): Int {
   let r: Result<Int, String> = Ok(1)
   return r?
 }
@@ -384,7 +612,7 @@ function f(): Int {
 #[test]
 fn e0840_question_inside_lambda() {
     let src = r#"
-function f(): Result<Int, String> {
+function f(unused: Int): Result<Int, String> {
   let g = () => {
     let r: Result<Int, String> = Ok(1)
     r?
@@ -399,7 +627,7 @@ function f(): Result<Int, String> {
 fn question_in_result_function_ok() {
     check_ok(
         r#"
-function f(): Result<Int, String> {
+function f(unused: Int): Result<Int, String> {
   let r: Result<Int, String> = Ok(1)
   return Ok(r?)
 }
@@ -410,7 +638,7 @@ function f(): Result<Int, String> {
 #[test]
 fn e0841_return_type_mismatch() {
     let src = r#"
-function f(): Int {
+function f(unused: Int): Int {
   return "no"
 }
 "#;
@@ -420,7 +648,7 @@ function f(): Int {
 #[test]
 fn e0841_return_inside_lambda() {
     let src = r#"
-function f(): Int {
+function f(unused: Int): Int {
   let g = () => { return 1 }
   return g()
 }
@@ -431,9 +659,9 @@ function f(): Int {
 #[test]
 fn await_outside_async_fails() {
     let src = r#"
-async function work(): Task<Int, String> { return Ok(1) }
+async function work(unused: Int): Task<Int, String> { return Ok(1) }
 
-function f(): Result<Int, String> { return await work() }
+function f(unused: Int): Result<Int, String> { return await work() }
 "#;
     assert!(has_code(src, Code::E0401), "text:\n{}", diag_text(src));
 }
@@ -442,10 +670,10 @@ function f(): Result<Int, String> { return await work() }
 fn await_in_async_yields_result() {
     check_ok(
         r#"
-async function work(): Task<Int, String> { return Ok(1) }
+async function work(unused: Int): Task<Int, String> { return Ok(1) }
 
-async function f(): Task<Int, String> {
-  let r = await work()
+async function f(unused: Int): Task<Int, String> {
+  let r = await work(unused: 0)
   return r
 }
 "#,
@@ -456,7 +684,7 @@ async function f(): Task<Int, String> {
 fn async_body_is_result_not_task() {
     check_ok(
         r#"
-async function f(): Task<Int, String> { return Ok(1) }
+async function f(unused: Int): Task<Int, String> { return Ok(1) }
 "#,
     );
 }
@@ -489,4 +717,23 @@ fn complete_fixtures_typecheck_clean() {
                 .join("\n")
         );
     }
+}
+
+#[test]
+fn e0411_nullary_function_banned() {
+    let src = r#"
+function routeOptions(): Int {
+  return 204
+}
+"#;
+    assert!(has_code(src, Code::E0411), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0411_main_nullary_ok() {
+    check_ok(
+        r#"
+export function main(): Int { return 0 }
+"#,
+    );
 }

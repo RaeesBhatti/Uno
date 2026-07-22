@@ -321,7 +321,7 @@ fn deep_nesting_pattern_yields_e0024() {
 fn deep_else_if_chain_yields_e0024() {
     on_big_stack("deep-else-if", || {
         // Shallow chain must stay diagnostic-free.
-        let mut shallow = String::from("function f(): Int {\n  let v = if (a) { 1 }");
+        let mut shallow = String::from("function f(unused: Int): Int {\n  let v = if (a) { 1 }");
         for _ in 0..100 {
             shallow.push_str(" else if (a) { 1 }");
         }
@@ -333,7 +333,7 @@ fn deep_else_if_chain_yields_e0024() {
         );
 
         // Past the limit → E0024, no abort.
-        let mut deep = String::from("function f(): Int {\n  let v = if (a) { 1 }");
+        let mut deep = String::from("function f(unused: Int): Int {\n  let v = if (a) { 1 }");
         for _ in 0..DEEP {
             deep.push_str(" else if (a) { 1 }");
         }

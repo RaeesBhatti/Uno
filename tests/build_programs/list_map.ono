@@ -1,11 +1,20 @@
 import "ono:list"
 import "ono:log"
 
-export function main(): Done {
+export function main(): Int {
   let xs = [1, 2, 3, 4, 5]
   let doubled = xs |> list.map(transform: (n) => n * 2)
-  let evens = doubled |> list.filter(where: (n) => n % 4 == 0)
+  let evens = doubled
+    |> list.filter(
+      where: (
+        n,
+      ) => if (n % 4 == 0) {
+        Some(n)
+      } else {
+        None
+      },
+    )
   assert list.length(of: evens) == 2
   log.info(message: "list map ok")
-  return done()
+  return 0
 }

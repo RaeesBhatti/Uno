@@ -1,1 +1,1 @@
-extern "m" { function f() }
+extern "m" { function f(unused: Int) }

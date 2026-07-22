@@ -1,8 +1,9 @@
 // R-M2-50: empty record pattern `{}` in match arms and let-LHS.
 // R-M2-51: expression-position nullary-constructor call `Upper()` parses as Call.
-type Flag =
-  | On
-  | Off
+// 2-nullary ADTs are fine as params/locals; returns of them are E0410 (R-NO-PROP).
+type Mode =
+  | Active
+  | Idle
 
 function g(r: {}): Int {
   let {} = r
@@ -11,4 +12,14 @@ function g(r: {}): Int {
   }
 }
 
-function h(): Flag { return On() }
+function h(of: Mode): String {
+  match of {
+    Active => return "active",
+    Idle => return "idle",
+  }
+}
+
+function callNullary(unused: Int): String {
+  let m = Active()
+  return h(of: m)
+}

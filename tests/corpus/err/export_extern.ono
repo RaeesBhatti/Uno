@@ -1,1 +1,1 @@
-export extern "m" { function f(): Done }
+export extern "m" { function f(unused: Int): Int }

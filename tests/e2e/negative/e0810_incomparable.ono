@@ -1,4 +1,4 @@
-function f(): Bool {
-  let handlers = { onClick: (x: Int) => done() }
-  return handlers == handlers
+function f(unused: Int): Int {
+  let handlers = { onClick: (x: Int) => 0 }
+  return if (handlers == handlers) { 0 } else { 0 }
 }

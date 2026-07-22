@@ -1,0 +1,2 @@
+// file: path without .ono extension is invalid.
+import "file:./helper"

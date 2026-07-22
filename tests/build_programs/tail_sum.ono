@@ -21,7 +21,7 @@ function range(from: Int, to: Int, acc: List<Int>): List<Int> {
   }
 }
 
-export function main(): Done {
+export function main(): Int {
   // Depth must exceed V8's recursion limit without self-tail → while
   // (node overflows recursive list sum around ~8k frames on this host).
   let xs = range(from: 0, to: 10000, acc: [])
@@ -29,5 +29,5 @@ export function main(): Done {
   // 0..9999 sum = 9999*10000/2 = 49995000
   assert total == 49995000
   log.info(message: "tail ok")
-  return done()
+  return 0
 }

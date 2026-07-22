@@ -13,15 +13,15 @@ function pipeline(flag: Bool): Result<Int, String> {
   return Ok(x + 1)
 }
 
-export function main(): Done {
+export function main(): Int {
   match pipeline(flag: true) {
     Ok(n) => assert n == 43,
-    Err(_) => assert false,
+    Err(_) => panic("expected Ok"),
   }
   match pipeline(flag: false) {
-    Ok(_) => assert false,
+    Ok(_) => panic("expected Err"),
     Err(e) => assert e == "nope",
   }
   log.info(message: "question ok")
-  return done()
+  return 0
 }

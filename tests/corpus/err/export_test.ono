@@ -1,1 +1,1 @@
-export test "t" { done() }
+export test "t" { 0 }

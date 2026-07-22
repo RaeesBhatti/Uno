@@ -1,8 +1,9 @@
 ---
 source: tests/corpus.rs
+assertion_line: 121
 expression: rendered
 ---
 error[E0011]: extern signatures must declare a return type (expected `:`, found `}`)
-  --> extern_no_return.ono:1:27
-   extern "m" { function f() }
-                             ^
+  --> extern_no_return.ono:1:38
+   extern "m" { function f(unused: Int) }
+                                        ^

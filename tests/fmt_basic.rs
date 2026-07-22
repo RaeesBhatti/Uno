@@ -67,7 +67,7 @@ fn pipeline_wraps_when_long() {
 
 #[test]
 fn short_pipeline_stays_flat() {
-    let src = "let raw = path |> fs.read\n";
+    let src = "let raw = path |> json.parse\n";
     let (out, _) = format_src(src).unwrap();
     assert_eq!(out.lines().count(), 1, "{out}");
     assert!(out.contains(" |> "));
@@ -103,7 +103,7 @@ fn exported_function_missing_return_warns() {
 
 #[test]
 fn propagate_on_let_root_no_warn() {
-    let src = "function f(): Result<Int, E> {\n  let x = g()?\n  x\n}\n";
+    let src = "function f(unused: Int): Result<Int, E> {\n  let x = g()?\n  x\n}\n";
     let (_, warns) = format_src(src).unwrap();
     assert!(
         !warns.iter().any(|w| w.contains("Propagation")),
@@ -240,7 +240,7 @@ fn equal_prec_parens_left_and_right_assoc() {
 
 #[test]
 fn unary_minus_non_first_block_item() {
-    let src = "function f(): Int {\n  a\n  (-b)\n}\n";
+    let src = "function f(unused: Int): Int {\n  a\n  (-b)\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert_eq!(out, src);
     assert_idempotent(src);
@@ -248,7 +248,7 @@ fn unary_minus_non_first_block_item() {
 
 #[test]
 fn pipeline_propagate_unparenthesized() {
-    let src = "let raw = path |> fs.read |> result.mapErr(to: IoError)?\n";
+    let src = "let raw = path |> json.parse |> result.mapErr(to: ParseError)?\n";
     let (out, _) = format_src(src).unwrap();
     assert_eq!(out, src);
     assert!(!out.contains("(path"), "{out}");
@@ -561,7 +561,7 @@ fn record_lambda_clarity_depth_alias_at_496() {
         .spawn(|| {
             let inner = "(x) => { value: x }";
             let nested = format!("{}{}{}", "[".repeat(496), inner, "]".repeat(496));
-            let src = format!("function f(): Int {{ {nested} }}\n");
+            let src = format!("function f(unused: Int): Int {{ {nested} }}\n");
             let file = SourceFile::new(SourceFileInput {
                 id: FileId(0),
                 name: "depth.ono".into(),
@@ -809,8 +809,8 @@ fn leading_interior_trivia_retained_for_composite_groups() {
             "let x = (\n  // keep\n  () => 1\n)\n", // empty param list stays flat
         ),
         (
-            "function f(): Int {\n  let x = (\n  // keep\n  { 1 }\n)\n  x\n}\n",
-            "function f(): Int {\n  let x = (\n    // keep\n    { 1 }\n  )\n  x\n}\n",
+            "function f(unused: Int): Int {\n  let x = (\n  // keep\n  { 1 }\n)\n  x\n}\n",
+            "function f(unused: Int): Int {\n  let x = (\n    // keep\n    { 1 }\n  )\n  x\n}\n",
         ),
         (
             "let x = (\n  // keep\n  match y { _ => 1 }\n)\n",
@@ -917,7 +917,7 @@ fn grouped_literal_trailing_interior_comment_order() {
 #[test]
 fn grouped_leaf_and_unary_trailing_interior_comments() {
     // Erased parenthesis spans must still see trailing interior `//` for
-    // Bool, Var, done(), Template, and unary forms (R-M3-9).
+    // Bool, Var, 0, Template, and unary forms (R-M3-9).
     let cases = [
         (
             "let x = (true // keep\n)\n",
@@ -930,9 +930,9 @@ fn grouped_leaf_and_unary_trailing_interior_comments() {
             "y",
         ),
         (
-            "let x = (done() // keep\n)\n",
-            "let x = (\n  done() // keep\n)\n",
-            "done()",
+            "let x = (0 // keep\n)\n",
+            "let x = (\n  0 // keep\n)\n",
+            "0",
         ),
         (
             "let x = (`hi` // keep\n)\n",
@@ -965,7 +965,7 @@ fn grouped_leaf_and_unary_trailing_interior_comments() {
 
 #[test]
 fn record_pattern_colon_side_aware_trivia() {
-    let src = "function f(): Int {\n  let { name: // keep\n    value } = r\n  1\n}\n";
+    let src = "function f(unused: Int): Int {\n  let { name: // keep\n    value } = r\n  1\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("name:"), "{out}");
     assert!(out.contains("// keep"), "{out}");
@@ -1215,7 +1215,7 @@ fn record_lambda_depth_alias_boundaries() {
 
 #[test]
 fn block_match_extern_precloser_trivia_stays_inside() {
-    let src = "function f(): Int {\n  1\n  // keep\n}\n";
+    let src = "function f(unused: Int): Int {\n  1\n  // keep\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("1\n  // keep\n}"), "{out}");
     assert_eq!(out.matches("// keep").count(), 1, "{out}");
@@ -1228,11 +1228,11 @@ fn block_match_extern_precloser_trivia_stays_inside() {
     assert_eq!(out.matches("// keep").count(), 1, "{out}");
     assert_idempotent(src);
 
-    let src = "extern \"m\" {\n  function a(): Int\n\n  function b(): Int\n}\n";
+    let src = "extern \"m\" {\n  function a(unused: Int): Int\n\n  function b(unused: Int): Int\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert_eq!(
         out,
-        "extern \"m\" {\n  function a(): Int\n\n  function b(): Int\n}\n"
+        "extern \"m\" {\n  function a(unused: Int): Int\n\n  function b(unused: Int): Int\n}\n"
     );
     assert!(
         !out.lines()
@@ -1294,7 +1294,7 @@ fn pattern_comma_list_trivia_owners() {
     assert_idempotent(src);
 
     // Constructor named arg with colon trivia.
-    let src = "function f(): Int {\n  let C(name: // keep\n    y) = z\n  1\n}\n";
+    let src = "function f(unused: Int): Int {\n  let C(name: // keep\n    y) = z\n  1\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("name: // keep"), "{out}");
     assert!(out.contains("y,"), "{out}");
@@ -1425,7 +1425,7 @@ fn pipeline_propagated_subject_keeps_group() {
 fn own_line_else_continuation_indent() {
     // When trivia sits between `}` and `else`, `else` is own-line at +1
     // continuation indent relative to `if` (R-M3-8).
-    let src = "let x = (if (c) { done() } // keep\nelse { done() })\n";
+    let src = "let x = (if (c) { 0 } // keep\nelse { 0 })\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("// keep"), "{out}");
     // Multi-line then/else arms; own-line else after comment.
@@ -1468,7 +1468,7 @@ fn flat_width_includes_required_parentheses() {
     // R-M2-25: return/assert do not parenthesize full operands. A 79-scalar
     // return binary stays flat; longer bodies still break the one-item block.
     let a = "a".repeat(46);
-    let src = format!("function f(): Int {{ return {a} + b }}\n");
+    let src = format!("function f(unused: Int): Int {{ return {a} + b }}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains("return a") && !out.contains("return (a"),
@@ -1491,7 +1491,7 @@ fn flat_width_includes_required_parentheses() {
     assert_idempotent(&src);
 
     let a = "a".repeat(46);
-    let src = format!("function f(): Int {{ assert {a} + b }}\n");
+    let src = format!("function f(unused: Int): Int {{ assert {a} + b }}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains("assert a") && !out.contains("assert (a"),
@@ -1830,7 +1830,7 @@ fn one_item_block_template_carrier_break_stays_flat() {
     let mut body = String::from("`a\n");
     body.push_str(&"b".repeat(70));
     body.push('`');
-    let src = format!("function f(): String {{ {body} }}\n");
+    let src = format!("function f(unused: Int): String {{ {body} }}\n");
     let (out, _) = format_src(&src).unwrap();
     // One-item block should stay flat: `{ ` + template + ` }`
     assert!(
@@ -2131,7 +2131,7 @@ fn long_eol_comment_before_comma_retains_order() {
 fn carrier_aware_flat_nested_forms() {
     // One-item block with unary template carrier LF stays flat (R-M3-6).
     let bs = "b".repeat(77);
-    let src = format!("function f(): Int {{ !`\n{bs}` }}\n");
+    let src = format!("function f(unused: Int): Int {{ !`\n{bs}` }}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains("{ !`") || out.lines().any(|l| l.contains("{ !`")),
@@ -2222,7 +2222,7 @@ fn return_assert_no_unnecessary_operand_parens() {
 
 #[test]
 fn match_guard_and_pattern_prefix_trivia() {
-    let src = "function f(): Int { match x {\np if //c\ntrue => 1\n} }\n";
+    let src = "function f(unused: Int): Int { match x {\np if //c\ntrue => 1\n} }\n";
     let (out, _) = format_src(src).unwrap();
     let if_kw = out.find(" if").or_else(|| out.find("\nif")).expect(&out);
     let c = out.find("//c").expect(&out);
@@ -2230,7 +2230,7 @@ fn match_guard_and_pattern_prefix_trivia() {
     assert!(if_kw < c && c < tru, "if < comment < guard:\n{out}");
     assert_idempotent(src);
 
-    let src = "function f(): Int { match xs {\n[... // keep\nrest] => 1\n} }\n";
+    let src = "function f(unused: Int): Int { match xs {\n[... // keep\nrest] => 1\n} }\n";
     let (out, _) = format_src(src).unwrap();
     let ell = out.find("...").expect(&out);
     let keep = out.find("// keep").expect(&out);
@@ -2239,7 +2239,7 @@ fn match_guard_and_pattern_prefix_trivia() {
     assert_eq!(out.matches("// keep").count(), 1, "{out}");
     assert_idempotent(src);
 
-    let src = "function f(): Int { match x {\nSome // keep\n(value) => 1\n} }\n";
+    let src = "function f(unused: Int): Int { match x {\nSome // keep\n(value) => 1\n} }\n";
     let (out, _) = format_src(src).unwrap();
     let some = out.find("Some").expect(&out);
     let keep = out.find("// keep").expect(&out);
@@ -2446,7 +2446,7 @@ fn postfix_question_search_survives_multibyte_comment_scalar() {
     // Tight `"🚀"?` with a rocket scalar in the following comment forces the
     // postfix `?` fallback window past the operand into a multibyte scalar.
     // Search must not panic on a non-UTF-8 boundary (R-M3-13).
-    let src = "function f(): Int {\n  \"🚀\"? // 🚀\n}\n";
+    let src = "function f(unused: Int): Int {\n  \"🚀\"? // 🚀\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("🚀"), "must preserve rocket bytes:\n{out}");
     assert!(out.contains('?'), "must preserve propagate:\n{out}");
@@ -2492,7 +2492,7 @@ fn list_comment_stays_after_bracket_inside_group() {
 fn blank_line_terminates_leading_exterior_group_attachment() {
     // A blank line is not immediate exterior adjacency; redundant parens drop
     // while the intentional blank is preserved (R-M3-9).
-    let src = "function f(): Int {\n  // c\n\n  (1)\n}\n";
+    let src = "function f(unused: Int): Int {\n  // c\n\n  (1)\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(
         !out.contains("(1)"),
@@ -2526,9 +2526,9 @@ fn blank_line_terminates_leading_exterior_group_attachment() {
 fn eol_trivia_does_not_retain_following_expression_group() {
     // `// c` is EOL trivia of `1` (SyntaxAnchor/TriviaLineClass), not exterior
     // naming of the following group opener — drop redundant parens (R-M3-9).
-    let src = "function f(): Int {\n  1 // c\n  (2)\n}\n";
+    let src = "function f(unused: Int): Int {\n  1 // c\n  (2)\n}\n";
     let (out, _) = format_src(src).unwrap();
-    assert_eq!(out, "function f(): Int {\n  1 // c\n  2\n}\n");
+    assert_eq!(out, "function f(unused: Int): Int {\n  1 // c\n  2\n}\n");
     assert_idempotent(src);
     assert_formats_clean(src);
 

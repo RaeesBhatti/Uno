@@ -1,11 +1,11 @@
 // §4.3 String + String concatenation (operator form).
 
-export function main(): Done {
+export function main(): Int {
   let msg = "hello" + " " + "world"
   assert msg == "hello world"
   let name = "Ono"
   assert ("hi " + name + "!" == "hi Ono!")
   // Int + still arithmetic
   assert 1 + 2 == 3
-  return done()
+  return 0
 }

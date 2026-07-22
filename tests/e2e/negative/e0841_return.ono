@@ -1,1 +1,1 @@
-function f(): Int { return "no" }
+function f(unused: Int): Int { return "no" }

@@ -1,1 +1,1 @@
-function f(): Done {}
+function f(unused: Int): Int {}

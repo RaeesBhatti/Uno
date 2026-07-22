@@ -1,1 +1,1 @@
-function f(): (Int) => Int { return (u) => u.name }
+function f(unused: Int): (Int) => Int { return (u) => u.name }

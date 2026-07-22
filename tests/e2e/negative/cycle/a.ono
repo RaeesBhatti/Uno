@@ -1,2 +1,2 @@
-import "file:./b"
+import "file:./b.ono"
 let x = 1
