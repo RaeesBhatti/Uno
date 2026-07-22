@@ -68,7 +68,9 @@ impl Drop for ServerGuard {
 fn spawn_server(out: &Path) -> ServerGuard {
     let run_main = root().join("runtime/run_main.mjs");
     let main_mjs = out.join("main.mjs");
+    // cwd = monorepo root so `examples/http_server/public` resolves for static files.
     let child = Command::new("node")
+        .current_dir(root())
         .arg(&run_main)
         .arg(&main_mjs)
         .stdout(Stdio::null())
@@ -106,6 +108,10 @@ fn http11_compliance_checklist() {
     assert!(
         out.join("nodejs/net_shim.mjs").is_file(),
         "missing net_shim in build out"
+    );
+    assert!(
+        out.join("nodejs/fs.mjs").is_file() && out.join("nodejs/fs_shim.mjs").is_file(),
+        "static server must emit nodejs/fs + fs_shim"
     );
     // Option C: no app-local io module; buffering is pure Ono via net.read.
     assert!(
@@ -271,14 +277,19 @@ function splitResponses(raw) {
   return out;
 }
 
-// 1. GET with Host → 200
+// 1. GET / with Host → 200 index.html from nodejs:fs
 {
   const r = await request(`GET / HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`);
   const res = parseHttp(r.body);
   assert(res.status === 200, `GET / status ${res.status}`);
   assert(res.headers.date, "Date header missing");
   assert(res.headers["content-length"] !== undefined, "CL missing");
-  console.log("ok GET Host");
+  assert(res.body.includes("Ono static"), `index body: ${JSON.stringify(res.body)}`);
+  assert(
+    (res.headers["content-type"] || "").includes("text/html"),
+    `content-type ${res.headers["content-type"]}`,
+  );
+  console.log("ok GET Host static index");
 }
 
 // 2. GET without Host on 1.1 → 400
@@ -289,14 +300,16 @@ function splitResponses(raw) {
   console.log("ok GET no Host");
 }
 
-// 3. HEAD /hello → 200, empty body, CL matches GET body length
+// 3. HEAD /hello.txt → 200, empty body, CL matches GET body length
 {
   const getR = await request(
-    `GET /hello HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`,
+    `GET /hello.txt HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`,
   );
   const getRes = parseHttp(getR.body);
+  assert(getRes.status === 200, `GET /hello.txt status ${getRes.status}`);
+  assert(getRes.body === "hello from disk\n", `GET body ${JSON.stringify(getRes.body)}`);
   const headR = await request(
-    `HEAD /hello HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`,
+    `HEAD /hello.txt HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`,
     { head: true },
   );
   const headRes = parseHttp(headR.body);
@@ -310,21 +323,44 @@ function splitResponses(raw) {
     headRes.headers["content-length"] === String(getRes.body.length),
     "CL should match GET body length",
   );
-  console.log("ok HEAD");
+  console.log("ok HEAD static file");
+}
+
+// 3b. Unsafe path rejected (disallowed segment chars / empty segments → 403)
+// Note: URL path normalization may strip raw `..` before routing; we still reject
+// non-alphanumeric segment characters here.
+{
+  const r = await request(
+    `GET /hello!.txt HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`,
+  );
+  const res = parseHttp(r.body);
+  assert(res.status === 403, `bad segment expected 403 got ${res.status}`);
+  console.log("ok unsafe path forbidden");
+}
+
+// 3c. Nested file
+{
+  const r = await request(
+    `GET /nested/note.txt HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`,
+  );
+  const res = parseHttp(r.body);
+  assert(res.status === 200, `nested status ${res.status}`);
+  assert(res.body === "nested file ok\n", `nested body ${JSON.stringify(res.body)}`);
+  console.log("ok nested static file");
 }
 
 // 4. Two GETs on one keep-alive connection
 {
   const payload =
     `GET /health HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}` +
-    `GET /hello HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`;
+    `GET /hello.txt HTTP/1.1${CRLF}Host: localhost${CRLF}${CRLF}`;
   const r = await request(payload);
   const parts = splitResponses(r.body);
   assert(parts.length >= 2, `expected 2 responses, got ${parts.length}: ${JSON.stringify(r.body)}`);
   const a = parseHttp(parts[0]);
   const b = parseHttp(parts[1]);
   assert(a.status === 200 && a.body === "ok\n", `first keep-alive ${JSON.stringify(a)}`);
-  assert(b.status === 200 && b.body === "hello from Ono\n", `second keep-alive ${JSON.stringify(b)}`);
+  assert(b.status === 200 && b.body === "hello from disk\n", `second keep-alive ${JSON.stringify(b)}`);
   console.log("ok keep-alive two GETs");
 }
 

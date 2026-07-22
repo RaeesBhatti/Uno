@@ -18,6 +18,7 @@ import {
   Http11,
   type Connection,
 } from "file:./http.ono"
+import "file:./static.ono"
 import "ono:log"
 import "ono:string"
 
@@ -35,7 +36,7 @@ export function main(): Result<String, String> {
   return match net.listen(port: listenPort, onConn: onConn) {
     Ok(_) => {
       log.info(
-        message: `http://127.0.0.1:${listenPort}  (/, /health, /hello, POST /echo)`,
+        message: `http://127.0.0.1:${listenPort}  (static ${static.siteRoot}, /health, POST /echo)`,
       )
       Ok("listening")
     },
@@ -124,7 +125,7 @@ async function serveMessage(
       )
     },
     Ok(req) => {
-      let response = http.handle(req: req)
+      let response = http.handle(req: req, fileResponse: static.fileResponse)
       // Connection is a 2-nullary domain ADT — OK as a local, not as a return.
       let connection = match http.headerHasToken(
         headers: req.headers,

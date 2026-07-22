@@ -215,6 +215,14 @@ export function badRequest(message: String): Response {
   return textError(status: 400, reason: "Bad Request", body: message)
 }
 
+export function forbidden(message: String): Response {
+  return textError(status: 403, reason: "Forbidden", body: message)
+}
+
+export function internalError(message: String): Response {
+  return textError(status: 500, reason: "Internal Server Error", body: message)
+}
+
 export let methodNotAllowed: Response = Response(
   status: 405,
   reason: "Method Not Allowed",
@@ -252,11 +260,17 @@ export function headerHasToken(
   }
 }
 
-/// Route by method + path (query already stripped into Request.query).
-export function handle(req: Request): Response {
+/// Route by method + path. GET/HEAD use `fileResponse` for disk files after
+/// fixed routes; pure protocol stays here, filesystem is supplied by the caller.
+export function handle(
+  req: Request,
+  fileResponse: (String) => Response,
+): Response {
   return match req.method {
-    Get => routeGet(path: req.path),
-    Head => dropBody(response: routeGet(path: req.path)),
+    Get => routeGet(path: req.path, fileResponse: fileResponse),
+    Head => dropBody(
+      response: routeGet(path: req.path, fileResponse: fileResponse),
+    ),
     Post => routePost(path: req.path, body: req.body),
     Options => routeOptions,
     Put | Delete | Patch => methodNotAllowed,
@@ -332,15 +346,11 @@ function contentLengthOf(headers: List<Header>): Option<Int> {
 
 // ── 3c. Routes ─────────────────────────────────────────────────────────
 
-function routeGet(path: String): Response {
+function routeGet(path: String, fileResponse: (String) => Response): Response {
   return match path {
-    "/" => ok(
-      body: "{\"service\":\"ono-http\",\"ok\":true}\n",
-      contentType: jsonType,
-    ),
     "/health" => ok(body: "ok\n", contentType: textPlain),
-    "/hello" => ok(body: "hello from Ono\n", contentType: textPlain),
-    _ => notFound,
+    // Everything else (including `/`) is served from the site root via fs.
+    other => fileResponse(other),
   }
 }
 

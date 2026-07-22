@@ -1,0 +1,30 @@
+// nodejs/fs — minimal read-only filesystem surface (platform package, Option B).
+// Trust surface: extern + fs_shim.mjs. No path join (pure Ono); no write/watch.
+//
+// Intended for static file HTTP serving: entry kind + whole-file UTF-8 read.
+
+export type IoError =
+  | NotFound(message: String)
+  | Permission(message: String)
+  | IoError(message: String)
+
+/// Result of probing a path (no Bool returns).
+export type Entry =
+  | File(size: Int)
+  | Directory
+  | Missing
+
+extern "./fs_shim.mjs" {
+  function entry as rawEntry(path: String): Result<Entry, IoError>
+  function readText as rawReadText(path: String): Result<String, IoError>
+}
+
+/// Classify `path` (absolute or process-relative). Missing is Ok(Missing), not Err.
+export function entry(path: String): Result<Entry, IoError> {
+  return rawEntry(path: path)
+}
+
+/// Read entire file as UTF-8. NotFound if missing or not a regular file.
+export function readText(path: String): Result<String, IoError> {
+  return rawReadText(path: path)
+}

@@ -1,0 +1,251 @@
+// Static file mapping for the HTTP server — path safety + nodejs:fs.
+// Site root is process-relative (run server from the monorepo root).
+
+import "nodejs:fs"
+import {
+  type IoError,
+  NotFound,
+  Permission,
+  File,
+  Directory,
+  Missing,
+} from "nodejs:fs"
+import "file:./http.ono"
+import { type Response } from "file:./http.ono"
+import "ono:string"
+
+/// Directory under the process cwd that holds public files.
+export let siteRoot: String = "examples/http_server/public"
+
+/// Map a URL path to an HTTP Response (200 / 403 / 404 / 500).
+export function fileResponse(urlPath: String): Response {
+  match safeRelative(urlPath: urlPath) {
+    None => return http.forbidden(message: "invalid path\n"),
+    Some(rel) => {
+      let disk = joinRoot(root: siteRoot, rel: rel)
+      return serveDisk(disk: disk, urlPath: urlPath)
+    },
+  }
+}
+
+function serveDisk(disk: String, urlPath: String): Response {
+  match fs.entry(path: disk) {
+    Err(e) => return mapIoError(err: e),
+    Ok(ent) => match ent {
+      Missing => return http.notFound,
+      File(size) => return readFile(disk: disk, urlPath: urlPath),
+      Directory => return serveIndex(disk: disk),
+    },
+  }
+}
+
+function serveIndex(disk: String): Response {
+  let indexPath = disk + "/index.html"
+  match fs.entry(path: indexPath) {
+    Err(e) => return mapIoError(err: e),
+    Ok(ent) => match ent {
+      File(size) => return readFile(disk: indexPath, urlPath: "/index.html"),
+      Directory => return http.notFound,
+      Missing => return http.notFound,
+    },
+  }
+}
+
+function readFile(disk: String, urlPath: String): Response {
+  match fs.readText(path: disk) {
+    Err(e) => return mapIoError(err: e),
+    Ok(body) => return http.ok(
+      body: body,
+      contentType: contentTypeFor(urlPath: urlPath),
+    ),
+  }
+}
+
+function mapIoError(err: IoError): Response {
+  // Imported ADT: residual `_` required outside the defining module.
+  return match err {
+    NotFound(message) => http.notFound,
+    Permission(message) => http.forbidden(message: message + "\n"),
+    _ => http.internalError(message: "filesystem error\n"),
+  }
+}
+
+/// Reject `..`, empty segments after strip, and non-relative shapes.
+/// Leading `/` is stripped. `""` or `"/"` → `"."` (site root).
+function safeRelative(urlPath: String): Option<String> {
+  let trimmed = stripLeadingSlashes(text: urlPath)
+  if (string.length(of: trimmed) == 0) {
+    return Some(".")
+  } else {
+    return validateSegments(text: trimmed, from: 0, acc: "")
+  }
+}
+
+function stripLeadingSlashes(text: String): String {
+  let len = string.length(of: text)
+  if (len == 0) {
+    return ""
+  } else {
+    let ch = string.slice(of: text, from: 0, to: 1)
+    if (ch == "/") {
+      return stripLeadingSlashes(text: string.slice(of: text, from: 1, to: len))
+    } else {
+      return text
+    }
+  }
+}
+
+function validateSegments(
+  text: String,
+  from: Int,
+  acc: String,
+): Option<String> {
+  let len = string.length(of: text)
+  if (from >= len) {
+    if (string.length(of: acc) == 0) {
+      return Some(".")
+    } else {
+      return Some(acc)
+    }
+  } else {
+    match nextSegment(text: text, from: from) {
+      None => return None,
+      Some(seg) => {
+        if (seg.part == "" || seg.part == "." || seg.part == "..") {
+          return None
+        } else {
+          match segmentOk(text: seg.part) {
+            None => return None,
+            Some(_) => {
+              let nextAcc = if (string.length(of: acc) == 0) {
+                seg.part
+              } else {
+                acc + "/" + seg.part
+              }
+              return validateSegments(text: text, from: seg.next, acc: nextAcc)
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+function nextSegment(
+  text: String,
+  from: Int,
+): Option<{ part: String, next: Int }> {
+  let len = string.length(of: text)
+  if (from >= len) {
+    return None
+  } else {
+    match indexOfFrom(hay: text, needle: "/", from: from) {
+      None => return Some(
+        { part: string.slice(of: text, from: from, to: len), next: len },
+      ),
+      Some(at) => {
+        if (at == from) {
+          return None
+        } else {
+          return Some(
+            { part: string.slice(of: text, from: from, to: at), next: at + 1 },
+          )
+        }
+      },
+    }
+  }
+}
+
+/// Allow letters, digits, dot, underscore, hyphen only (per path segment).
+function segmentOk(text: String): Option<String> {
+  return segmentOkFrom(text: text, from: 0)
+}
+
+function segmentOkFrom(text: String, from: Int): Option<String> {
+  let len = string.length(of: text)
+  if (from >= len) {
+    return Some(text)
+  } else {
+    let ch = string.slice(of: text, from: from, to: from + 1)
+    match segCharClass(ch: ch) {
+      None => return None,
+      Some(_) => return segmentOkFrom(text: text, from: from + 1),
+    }
+  }
+}
+
+/// Some(ch) when allowed in a path segment; None otherwise.
+function segCharClass(ch: String): Option<String> {
+  if (ch == "." || ch == "_" || ch == "-") {
+    return Some(ch)
+  } else {
+    if (ch >= "a" && ch <= "z" || ch >= "A" && ch <= "Z" || ch >= "0" && ch <= "9") {
+      return Some(ch)
+    } else {
+      return None
+    }
+  }
+}
+
+function joinRoot(root: String, rel: String): String {
+  if (rel == ".") {
+    return root
+  } else {
+    return root + "/" + rel
+  }
+}
+
+function contentTypeFor(urlPath: String): String {
+  return match extensionOf(urlPath: urlPath) {
+    "html" => "text/html; charset=utf-8",
+    "htm" => "text/html; charset=utf-8",
+    "css" => "text/css; charset=utf-8",
+    "js" => "text/javascript; charset=utf-8",
+    "json" => "application/json",
+    "txt" => "text/plain; charset=utf-8",
+    "svg" => "image/svg+xml",
+    "md" => "text/markdown; charset=utf-8",
+    _ => "application/octet-stream",
+  }
+}
+
+function extensionOf(urlPath: String): String {
+  let len = string.length(of: urlPath)
+  return extensionFrom(urlPath: urlPath, i: len)
+}
+
+function extensionFrom(urlPath: String, i: Int): String {
+  if (i <= 0) {
+    return ""
+  } else {
+    let ch = string.slice(of: urlPath, from: i - 1, to: i)
+    if (ch == "/") {
+      return ""
+    } else {
+      if (ch == ".") {
+        return string.slice(
+          of: urlPath,
+          from: i,
+          to: string.length(of: urlPath),
+        )
+      } else {
+        return extensionFrom(urlPath: urlPath, i: i - 1)
+      }
+    }
+  }
+}
+
+function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
+  let hLen = string.length(of: hay)
+  let nLen = string.length(of: needle)
+  if (from + nLen > hLen) {
+    return None
+  } else {
+    let piece = string.slice(of: hay, from: from, to: from + nLen)
+    if (piece == needle) {
+      return Some(from)
+    } else {
+      return indexOfFrom(hay: hay, needle: needle, from: from + 1)
+    }
+  }
+}
