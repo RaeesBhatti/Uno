@@ -1,20 +1,24 @@
-// Logged brand erases to true (R-ALIGN-8).
+import { nullaryCtor } from "../ono_runtime.mjs";
+
+// Logged is a nullary ADT (R-NO-PROP), not a Bool brand.
+export const Logged = nullaryCtor("Logged");
+
 export function info(message) {
   console.log(message);
-  return true;
+  return Logged;
 }
 
 export function warn(message) {
   console.warn(message);
-  return true;
+  return Logged;
 }
 
 export function error(message) {
   console.error(message);
-  return true;
+  return Logged;
 }
 
 export function debug(message) {
   console.debug(message);
-  return true;
+  return Logged;
 }

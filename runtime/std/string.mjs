@@ -21,7 +21,3 @@ export function compare(left, right) {
 export function concat(left, right) {
   return left + right;
 }
-
-export function isEmpty(of) {
-  return of.length === 0;
-}

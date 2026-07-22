@@ -12,10 +12,12 @@ export function map(of, transform) {
   return freezeList(out);
 }
 
+// R-NO-PROP: where returns Option<T> — Some keeps the value, None drops.
 export function filter(of, where) {
   const out = [];
   for (let i = 0; i < of.length; i++) {
-    if (where(of[i])) out.push(of[i]);
+    const opt = where(of[i]);
+    if (opt && opt.tag === "Some") out.push(opt.value);
   }
   return freezeList(out);
 }
@@ -30,10 +32,6 @@ export function fold(over, from, withFn) {
 
 export function length(of) {
   return of.length;
-}
-
-export function isEmpty(of) {
-  return of.length === 0;
 }
 
 export function sort(of, by) {
@@ -55,14 +53,10 @@ export function append(item, onto) {
   return freezeList([...onto, item]);
 }
 
-export function contains(of, item, comparedWith) {
+// Structural membership via Option (R-NO-PROP).
+export function find(of, item) {
   for (let i = 0; i < of.length; i++) {
-    if (comparedWith(of[i], item)) return true;
+    if (eq(of[i], item)) return Some(of[i]);
   }
-  return false;
-}
-
-// Stack-safe structural equality helper for list elements when needed.
-export function containsEq(of, item) {
-  return contains(of, item, eq);
+  return None;
 }

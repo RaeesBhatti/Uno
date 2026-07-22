@@ -191,9 +191,9 @@ pub fn bad_main_shape(span: Span, found: &Type) -> Diagnostic {
         code: Code::E0830,
         span,
         message: format!(
-            "exported `main` must be `() => Done`, `() => Result<Done, E>`, or `() => Task<Done, E>`, found `{found}`"
+            "exported `main` must be `() => T`, `() => Result<T, E>`, or `() => Task<T, E>` (any success payload; no params), found `{found}`"
         ),
-        hint: Some("§8.5 entry-point shapes".into()),
+        hint: Some("§8.5 entry-point shapes (R-NO-DONE)".into()),
     }
 }
 
@@ -216,5 +216,36 @@ pub fn return_issue(span: Span, message: String, hint: Option<String>) -> Diagno
         span,
         message,
         hint,
+    }
+}
+
+/// R-NO-PROP: function / lambda / extern result must not be a pure proposition.
+pub fn pure_proposition_return(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0410,
+        span,
+        message: "function must not return a pure proposition".into(),
+        hint: Some(
+            "result type must not be `Bool` or a 2-nullary ADT (exactly two constructors, \
+             both nullary — any names). Use `==`/`if` for tests; pass 2-nullary values as \
+             parameters; return domain data, Option/Result, multi-arm kinds, or 1-nullary tokens"
+                .into(),
+        ),
+    }
+}
+
+/// R-NO-NULLARY-FN: a parameter-less function that holds no state is a value — use `let`.
+pub fn nullary_function(span: Span, name: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0411,
+        span,
+        message: format!(
+            "function `{name}` has no parameters — a function without parameters or state is not a function"
+        ),
+        hint: Some(
+            "use a module-level `let` for a constant value (e.g. `let notFound: Response = Response(…)`). \
+             Only `main` may be a nullary function (entry point). Extern signatures may still be nullary"
+                .into(),
+        ),
     }
 }

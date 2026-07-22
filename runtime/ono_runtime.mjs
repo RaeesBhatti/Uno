@@ -8,11 +8,12 @@ export function panic(message) {
   throw err;
 }
 
-export function assert(cond) {
+// R-NO-DONE: assert returns the pass-through value (left of comparison) on success.
+export function assert(cond, value) {
   if (!cond) {
     panic("assertion failed");
   }
-  return true; // Done brand (R-ALIGN-2/3)
+  return value;
 }
 
 export function inspect(value) {

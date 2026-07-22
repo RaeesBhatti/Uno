@@ -235,6 +235,8 @@ src/check/error.rs|crate::check::error|pub|function|incomparable
 src/check/error.rs|crate::check::error|pub|function|missing_label
 src/check/error.rs|crate::check::error|pub|function|module_not_found
 src/check/error.rs|crate::check::error|pub|function|non_exhaustive_match
+src/check/error.rs|crate::check::error|pub|function|nullary_function
+src/check/error.rs|crate::check::error|pub|function|pure_proposition_return
 src/check/error.rs|crate::check::error|pub|function|question_outside_result
 src/check/error.rs|crate::check::error|pub|function|redundant_match_arm
 src/check/error.rs|crate::check::error|pub|function|return_issue

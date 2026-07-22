@@ -576,8 +576,6 @@ fn format_module_hover(binder: &str, import_path: &str) -> String {
         format!("ono:{rest}")
     } else if let Some(rest) = import_path.strip_prefix("nodejs/") {
         format!("nodejs:{rest}")
-    } else if import_path.starts_with("web/") {
-        format!("ono:{import_path}")
     } else {
         import_path.to_string()
     };
@@ -951,6 +949,14 @@ fn find_def_in_pattern(pat: &Pattern, name: &str) -> Option<(u32, u32)> {
             } else {
                 None
             }
+        }
+        PatternKind::Or(alts) => {
+            for a in alts {
+                if let Some(s) = find_def_in_pattern(a, name) {
+                    return Some(s);
+                }
+            }
+            None
         }
         _ => None,
     }
@@ -1425,6 +1431,12 @@ fn push_pattern_names(
             }
             if let Some(ast::ListRest::Binding(n)) = &l.rest {
                 out.push((n.name.clone(), CompletionItemKind::Variable, None));
+            }
+        }
+        PatternKind::Or(alts) => {
+            // Same names across alts; first alt is enough for completion.
+            if let Some(first) = alts.first() {
+                push_pattern_names(first, out);
             }
         }
         _ => {}

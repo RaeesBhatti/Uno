@@ -379,6 +379,11 @@ fn collect_pattern_names(pat: &Pattern, name: &str, out: &mut Vec<(u32, u32)>) {
                 }
             }
         }
+        PatternKind::Or(alts) => {
+            for a in alts {
+                collect_pattern_names(a, name, out);
+            }
+        }
         _ => {}
     }
 }

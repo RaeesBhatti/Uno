@@ -548,8 +548,8 @@ fn multi_file_import_diagnostics_across_open_buffers() {
     let main_path = dir.join("main.ono");
     let lib_uri = format!("file://{}", lib_path.display());
     let main_uri = format!("file://{}", main_path.display());
-    let lib_src = "export function answer(): Int {\n  42\n}\n";
-    let main_src = "import \"file:./lib\" as lib\nlet x = lib.answer()\n";
+    let lib_src = "export function answer(unused: Int): Int {\n  42\n}\n";
+    let main_src = "import \"file:./lib.ono\" as lib\nlet x = lib.answer()\n";
     // Paths need to exist so module-key canonicalize aligns with import resolution.
     std::fs::write(&lib_path, lib_src).unwrap();
     std::fs::write(&main_path, main_src).unwrap();

@@ -366,6 +366,11 @@ fn collect_pattern_roles(pat: &Pattern, roles: &mut HashMap<u32, u32>) {
                 roles.insert(n.span.start, TY_VARIABLE);
             }
         }
+        PatternKind::Or(alts) => {
+            for a in alts {
+                collect_pattern_roles(a, roles);
+            }
+        }
         _ => {}
     }
 }

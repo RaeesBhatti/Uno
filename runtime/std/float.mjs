@@ -7,7 +7,3 @@ export function toString(of) {
   if (of === -Infinity) return "-Infinity";
   return String(of);
 }
-
-export function isNaN(of) {
-  return Number.isNaN(of);
-}

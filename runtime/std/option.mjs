@@ -9,7 +9,3 @@ export function unwrapOr(of, defaultValue) {
   if (of.tag === "None") return defaultValue;
   return of.value;
 }
-
-export function isSome(of) {
-  return of.tag === "Some";
-}

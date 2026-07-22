@@ -130,6 +130,106 @@ impl<'a> Checker<'a> {
             .expand_abstract(ty, &self.home, &self.abstracts)
     }
 
+    /// R-NO-PROP: a function **result type** is a pure proposition when it is:
+    /// - `Bool`, or
+    /// - an abstract type whose equation expands to a pure proposition, or
+    /// - an ADT with **exactly two nullary** constructors (any names).
+    ///
+    /// Parameters, fields, and locals may still use 2-nullary ADTs.
+    /// Wrappers (`Option`/`Result`/`Task`) are not peeled: the result type itself
+    /// must be the proposition. `Result<T, E>` / `Task<T, E>` stay allowed when `T`
+    /// is not itself a pure proposition.
+    fn is_pure_proposition(&self, ty: &Type) -> bool {
+        let ty = self.prune(ty);
+        match ty {
+            Type::Bool => true,
+            Type::Named {
+                ref name,
+                ref module,
+                ref args,
+            } => {
+                if let Some(info) = self.abstracts.get(&(module.clone(), name.clone())) {
+                    let mut map = std::collections::HashMap::new();
+                    for (param, arg) in info.params.iter().zip(args.iter()) {
+                        map.insert(param.clone(), arg.clone());
+                    }
+                    let underlying = ty::substitute_params(&info.underlying, &map);
+                    return self.is_pure_proposition(&underlying);
+                }
+                if let Some(tb) = self.env.lookup_type(name) {
+                    if tb.kind == TypeBindingKind::Abstract {
+                        if module.is_empty()
+                            || module == &tb.home_module
+                            || tb.home_module.is_empty()
+                        {
+                            if let Some(und) = &tb.underlying {
+                                return self.is_pure_proposition(und);
+                            }
+                        }
+                    }
+                }
+                if let Some(mod_bind) = self.env.module_by_path(module) {
+                    if let Some(tb) = mod_bind.type_exports.get(name) {
+                        if tb.kind == TypeBindingKind::Abstract {
+                            if let Some(und) = &tb.underlying {
+                                return self.is_pure_proposition(und);
+                            }
+                        }
+                    }
+                }
+                if let Some(mod_bind) = self.builtins.get(module) {
+                    if let Some(tb) = mod_bind.type_exports.get(name) {
+                        if tb.kind == TypeBindingKind::Abstract {
+                            if let Some(und) = &tb.underlying {
+                                return self.is_pure_proposition(und);
+                            }
+                        }
+                    }
+                }
+                // Structural: any 2-nullary ADT (Yes|No, Close|KeepAlive, Aye|Nay, …).
+                if let Some(info) = self.lookup_adt_info(module, name) {
+                    return is_two_nullary_adt(info);
+                }
+                let _ = args;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve `AdtInfo` for a Named type via the ADT table (local + shared
+    /// imports) and type-binding home module.
+    fn lookup_adt_info(&self, module: &str, name: &str) -> Option<&AdtInfo> {
+        if let Some(info) = self.adts.get(&(module.to_string(), name.to_string())) {
+            return Some(info);
+        }
+        if module.is_empty() {
+            if let Some(info) = self.adts.get(&(self.home.clone(), name.to_string())) {
+                return Some(info);
+            }
+        }
+        if let Some(tb) = self.env.lookup_type(name) {
+            if tb.kind == TypeBindingKind::Adt {
+                if module.is_empty()
+                    || module == &tb.home_module
+                    || tb.home_module.is_empty()
+                {
+                    if let Some(info) = self.adts.get(&(tb.home_module.clone(), name.to_string())) {
+                        return Some(info);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Emit E0410 when a function/lambda/extern result is a pure proposition.
+    fn reject_proposition_return(&mut self, span: Span, ret: &Type) {
+        if self.is_pure_proposition(ret) {
+            self.emit(error::pure_proposition_return(span));
+        }
+    }
+
     fn unify(&mut self, span: Span, left: &Type, right: &Type) {
         if self
             .unifier
@@ -423,17 +523,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn is_done_type(&self, ty: &Type) -> bool {
-        match self.prune(ty) {
-            Type::Named { name, module, args } if name == "Done" && args.is_empty() => {
-                module.is_empty() || module == "std/done"
-            }
-            _ => false,
-        }
-    }
-
     fn check_main_shape(&mut self, f: &FunctionDecl) {
-        // §8.5: exported main is () => Done | () => Result<Done, E> | () => Task<Done, E>.
+        // §8.5 / R-NO-DONE: exported main is () => T | () => Result<T, E> | () => Task<T, E>
+        // for any success payload T (no ambient unit / Done).
         if !f.params.is_empty() {
             let params: Vec<Type> = f
                 .params
@@ -459,13 +551,9 @@ impl<'a> Checker<'a> {
             }
         };
         let ok = match &ret {
-            Type::Named { name, args, .. } if name == "Result" && args.len() == 2 => {
-                !f.is_async && self.is_done_type(&args[0])
-            }
-            Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
-                f.is_async && self.is_done_type(&args[0])
-            }
-            other => !f.is_async && self.is_done_type(other),
+            Type::Named { name, args, .. } if name == "Result" && args.len() == 2 => !f.is_async,
+            Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => f.is_async,
+            _ => !f.is_async,
         };
         if !ok {
             self.emit(error::bad_main_shape(f.name.span, &ret));
@@ -814,6 +902,20 @@ impl<'a> Checker<'a> {
         } else {
             ret
         };
+        // R-NO-PROP: declared function result must not be pure Bool / Bool-equation abstract.
+        // Wrappers (Result/Task/Option) are fine even if a payload is Bool.
+        {
+            let span = f
+                .return_type
+                .as_ref()
+                .map(|t| t.span)
+                .unwrap_or(f.name.span);
+            self.reject_proposition_return(span, &ret);
+        }
+        // R-NO-NULLARY-FN: no parameters ⇒ use `let` (except entry-point `main`).
+        if f.params.is_empty() && f.name.name != "main" {
+            self.emit(error::nullary_function(f.name.span, &f.name.name));
+        }
         self.env.pop();
 
         let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
@@ -840,6 +942,8 @@ impl<'a> Checker<'a> {
                 param_types.push(self.resolve_type(&p.ty, RestContext::Flow));
             }
             let ret = self.resolve_type(&f.return_type, RestContext::Flow);
+            // R-NO-PROP applies to extern signatures too.
+            self.reject_proposition_return(f.return_type.span, &ret);
             let protocol = CallProtocol::new(labels, param_types, ret.clone(), true);
             let ty = protocol.positional_function_type();
             let (name, name_span) = match &f.rename {
@@ -971,6 +1075,14 @@ impl<'a> Checker<'a> {
                     Some("write `return <expr>` — the last expression is not returned automatically".into()),
                 ));
             }
+            // R-NO-PROP: seal **inferred** returns after body solve
+            // (`function f(of: Int) { return of == 0 }` without annotation).
+            // Annotated results are already checked in `declare_function_sig`
+            // (avoid duplicate E0410).
+            if f.return_type.is_none() {
+                let sealed = self.prune(&proto.return_type);
+                self.reject_proposition_return(f.name.span, &sealed);
+            }
         }
         self.return_ty = None;
         self.prop_err = None;
@@ -979,16 +1091,13 @@ impl<'a> Checker<'a> {
     }
 
     fn check_test(&mut self, t: &ast::TestDecl) {
-        // §13.1: test body is `() => Done`; every path must `return`.
-        let done = Type::Named {
-            name: "Done".into(),
-            module: "std/done".into(),
-            args: vec![],
-        };
+        // §13.1 / R-NO-DONE: test body accepts any coherent success payload
+        // (same shapes as main); every path must `return`.
         self.env.push();
-        self.return_ty = Some(done.clone());
+        let ret = self.unifier.fresh_var();
+        self.return_ty = Some(ret);
         self.prop_err = None;
-        self.in_async = false;
+        self.in_async = t.is_async;
         let body_ty = self.synth_block(&t.body);
         let body_ty = self.prune(&body_ty);
         if !matches!(body_ty, Type::Never) {
@@ -997,11 +1106,12 @@ impl<'a> Checker<'a> {
                 format!(
                     "test body must end with `return` on every path (found trailing value of type `{body_ty}`)"
                 ),
-                Some("write `return done()` or `return <expr>`".into()),
+                Some("write `return <expr>` on every path".into()),
             ));
         }
         self.return_ty = None;
         self.prop_err = None;
+        self.in_async = false;
         self.env.pop();
     }
 
@@ -1044,6 +1154,8 @@ impl<'a> Checker<'a> {
                             self.in_async = saved_async;
                             return;
                         }
+                        // R-NO-PROP: lambda elaborated as Function must not return Bool.
+                        self.reject_proposition_return(expr.span, &ret);
                         self.env.push();
                         for (p, ty) in params.iter().zip(exp_params.iter()) {
                             let pty = if let Some(ann) = &p.annotation {
@@ -1183,12 +1295,65 @@ impl<'a> Checker<'a> {
                 Type::Never
             }
             ExprKind::Assert(inner) => {
-                self.check_expr(inner, &Type::Bool);
-                // assert is a proof of progress for entry/test blocks (Done brand).
-                Type::Named {
-                    name: "Done".into(),
-                    module: "std/done".into(),
-                    args: vec![],
+                // `assert` checks a Bool condition (comparisons included). Result
+                // type is Bool so match arms of pure asserts unify; it is not a
+                // function return (R-NO-PROP does not apply to keyword forms).
+                match &inner.kind {
+                    ExprKind::Binary {
+                        op:
+                            op @ (BinaryOp::Eq
+                            | BinaryOp::Ne
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge),
+                        lhs,
+                        rhs,
+                    } => {
+                        let lt = self.synth_expr(lhs);
+                        let rt = self.synth_expr(rhs);
+                        match op {
+                            BinaryOp::Eq | BinaryOp::Ne => {
+                                self.unify(inner.span, &lt, &rt);
+                                let unified = self.prune(&lt);
+                                if let Err(bad) = comparable::check_comparable(
+                                    &unified,
+                                    &self.unifier,
+                                    &self.home,
+                                    &self.abstracts,
+                                    &self.adts,
+                                ) {
+                                    self.emit(error::incomparable(
+                                        inner.span,
+                                        &bad.ty,
+                                        &bad.path,
+                                    ));
+                                }
+                            }
+                            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                                let lt_p = self.prune(&self.expand(&lt));
+                                let rt_p = self.prune(&self.expand(&rt));
+                                match (&lt_p, &rt_p) {
+                                    (Type::Int, Type::Int)
+                                    | (Type::UInt, Type::UInt)
+                                    | (Type::Float, Type::Float) => {}
+                                    (Type::Var(_), _) | (_, Type::Var(_)) => {
+                                        self.expect(lhs.span, &Type::Int, &lt);
+                                        self.expect(rhs.span, &Type::Int, &rt);
+                                    }
+                                    _ => {
+                                        self.emit(error::type_mismatch(inner.span, &lt, &rt));
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                        Type::Bool
+                    }
+                    _ => {
+                        self.check_expr(inner, &Type::Bool);
+                        Type::Bool
+                    }
                 }
             }
             ExprKind::Inspect(inner) => {
@@ -1855,6 +2020,8 @@ impl<'a> Checker<'a> {
             pts.push(ty);
         }
         let ret = self.synth_expr(body);
+        // R-NO-PROP: lambda as Function value must not return a pure proposition.
+        self.reject_proposition_return(body.span, &ret);
         self.env.pop();
 
         self.return_ty = saved_return;
@@ -2108,6 +2275,101 @@ impl<'a> Checker<'a> {
                     },
                 );
             }
+            PatternKind::Or(alts) => {
+                // R-OR-PATTERN: each alternative binds against the scrutinee;
+                // all alts must introduce the same names with unifiable types.
+                // Bindings are defined once in the arm body env.
+                self.bind_or_pattern(pat.span, alts, ty);
+            }
+        }
+    }
+
+    /// Bind an or-pattern: check each alternative in isolation, require the
+    /// same binding names across alts, unify types, then install once.
+    fn bind_or_pattern(&mut self, span: Span, alts: &[Pattern], ty: &Type) {
+        debug_assert!(alts.len() >= 2, "Or patterns always have len >= 2");
+        let _ = span;
+
+        // Collect (name → type) maps per alternative without polluting the
+        // arm body env until consistency is established. Names come from the
+        // pattern AST; types from the temporary env after binding each alt.
+        let mut alt_bindings: Vec<Vec<(String, Type, Span)>> = Vec::with_capacity(alts.len());
+        for alt in alts {
+            self.env.push();
+            self.bind_pattern(alt, ty);
+            let mut name_spans: Vec<(String, Span)> = Vec::new();
+            collect_pattern_binding_spans(alt, &mut name_spans);
+            // Dedup while preserving first span (same name twice in one alt is
+            // already a shadowing issue handled by define_value overwrite).
+            let mut seen = HashSet::new();
+            let mut names: Vec<(String, Type, Span)> = Vec::new();
+            for (name, name_span) in name_spans {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let binding_ty = self
+                    .env
+                    .lookup_value(&name)
+                    .map(|b| self.prune(&b.ty))
+                    .unwrap_or_else(|| self.unifier.fresh_var());
+                names.push((name, binding_ty, name_span));
+            }
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+            self.env.pop();
+            alt_bindings.push(names);
+        }
+
+        let first = &alt_bindings[0];
+        let first_names: Vec<&str> = first.iter().map(|(n, _, _)| n.as_str()).collect();
+
+        for (i, alt_names) in alt_bindings.iter().enumerate().skip(1) {
+            let other: Vec<&str> = alt_names.iter().map(|(n, _, _)| n.as_str()).collect();
+            if other != first_names {
+                let left = if first_names.is_empty() {
+                    "(none)".into()
+                } else {
+                    first_names.join(", ")
+                };
+                let right = if other.is_empty() {
+                    "(none)".into()
+                } else {
+                    other.join(", ")
+                };
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span: alts[i].span,
+                    message: format!(
+                        "or-pattern alternatives must bind the same names; \
+                         first alternative binds `{left}`, this one binds `{right}`"
+                    ),
+                    hint: Some(
+                        "each alternative of `p | q` must introduce the same set of \
+                         bindings with the same names (R-OR-PATTERN)"
+                            .into(),
+                    ),
+                });
+                // Still install first-alt bindings so the body has something.
+                break;
+            }
+            // Unify types for each shared name.
+            for ((_, t1, _), (_, t2, s2)) in first.iter().zip(alt_names.iter()) {
+                self.unify(*s2, t1, t2);
+            }
+        }
+
+        // Install the first alternative's bindings into the arm body env.
+        // Re-record type-at for IDE hover on the first alt's binding sites.
+        for (name, binding_ty, name_span) in first {
+            let binding_ty = self.prune(binding_ty);
+            self.record_binding(*name_span, name, &binding_ty);
+            self.env.define_value(
+                name.clone(),
+                ValueBinding {
+                    ty: binding_ty,
+                    protocol: None,
+                    generics: vec![],
+                },
+            );
         }
     }
 
@@ -3183,4 +3445,59 @@ pub fn check_graph(
     }
 
     (all_diags, all_protocols, all_type_info)
+}
+
+/// Exactly two constructors, both nullary — structural pure proposition (R-NO-PROP).
+fn is_two_nullary_adt(info: &AdtInfo) -> bool {
+    info.ctors.len() == 2
+        && info
+            .ctors
+            .iter()
+            .all(|c| matches!(c.kind, CtorShape::Nullary))
+}
+
+/// Collect binding names and their definition spans from a pattern AST
+/// (R-OR-PATTERN consistency). Nested or-patterns contribute the first alt
+/// only — names must already match across alts of nested ors.
+fn collect_pattern_binding_spans(pat: &Pattern, out: &mut Vec<(String, Span)>) {
+    match &pat.kind {
+        PatternKind::Wildcard | PatternKind::Literal(_) => {}
+        PatternKind::Binding(name) => out.push((name.clone(), pat.span)),
+        PatternKind::Ctor(cp) => {
+            for arg in &cp.args {
+                match arg {
+                    CtorPatternArg::Named { pattern, .. } | CtorPatternArg::Bare(pattern) => {
+                        collect_pattern_binding_spans(pattern, out);
+                    }
+                }
+            }
+        }
+        PatternKind::Record(rp) => {
+            for fp in &rp.fields {
+                match fp {
+                    RecordFieldPattern::Pun(n) => out.push((n.name.clone(), n.span)),
+                    RecordFieldPattern::Named { pattern, .. } => {
+                        collect_pattern_binding_spans(pattern, out);
+                    }
+                }
+            }
+        }
+        PatternKind::List(lp) => {
+            for e in &lp.elements {
+                collect_pattern_binding_spans(e, out);
+            }
+            if let Some(ListRest::Binding(n)) = &lp.rest {
+                out.push((n.name.clone(), n.span));
+            }
+        }
+        PatternKind::As { inner, name } => {
+            collect_pattern_binding_spans(inner, out);
+            out.push((name.name.clone(), name.span));
+        }
+        PatternKind::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_binding_spans(first, out);
+            }
+        }
+    }
 }

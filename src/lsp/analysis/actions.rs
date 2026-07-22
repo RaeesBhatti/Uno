@@ -93,7 +93,7 @@ fn extract_help_hint(message: &str) -> Option<String> {
 fn clear_replacement(hint: &str) -> Option<String> {
     let hint = hint.trim();
     // Patterns we accept:
-    // 1. Bare identifier / keyword (e.g. "Int", "Done")
+    // 1. Bare identifier / keyword (e.g. "Int", "String")
     // 2. Backtick-wrapped single token: `foo` or `inspect(value)` — only if no spaces
     // 3. "use X" / "replace with X" short forms
     if let Some(inner) = extract_backtick_token(hint) {

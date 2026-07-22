@@ -32,6 +32,8 @@ pub fn is_catch_all(pat: &Pattern) -> bool {
     match &pat.kind {
         PatternKind::Wildcard | PatternKind::Binding(_) => true,
         PatternKind::As { inner, .. } => is_catch_all(inner),
+        // Or is catch-all if any alternative is (R-OR-PATTERN).
+        PatternKind::Or(alts) => alts.iter().any(is_catch_all),
         _ => false,
     }
 }
@@ -77,11 +79,11 @@ fn covers(
         return Ok(());
     }
 
-    // Flatten `as` wrappers for top-level classification.
-    let flat: Vec<&Pattern> = pats
-        .iter()
-        .map(|p| peel_as(p))
-        .collect();
+    // Flatten `as` wrappers and or-pattern alternatives for top-level
+    // classification (R-OR-PATTERN: `"a" | "b"` covers both; `Get | Head`
+    // covers both ctors).
+    let flat_owned: Vec<&Pattern> = pats.iter().flat_map(|p| flatten_pat(p)).collect();
+    let flat = flat_owned;
 
     let ty = ctx.unifier.expand_abstract(ty, ctx.home, ctx.abstracts);
     let ty = ctx.unifier.prune(&ty);
@@ -393,10 +395,13 @@ fn n_wildcards(n: usize) -> String {
     (0..n).map(|_| "_").collect::<Vec<_>>().join(", ")
 }
 
-fn peel_as(pat: &Pattern) -> &Pattern {
+/// Expand or-patterns and peel `as` so each leaf alternative is considered
+/// independently for exhaustiveness (R-OR-PATTERN).
+fn flatten_pat(pat: &Pattern) -> Vec<&Pattern> {
     match &pat.kind {
-        PatternKind::As { inner, .. } => peel_as(inner),
-        _ => pat,
+        PatternKind::As { inner, .. } => flatten_pat(inner),
+        PatternKind::Or(alts) => alts.iter().flat_map(flatten_pat).collect(),
+        _ => vec![pat],
     }
 }
 

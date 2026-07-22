@@ -2283,19 +2283,26 @@ mod tests {
             out.module().decls
         );
 
-        let async_fns: Vec<_> = out
+        // Portable §17 showcase: sync helpers + exported main (no async host I/O).
+        let fns: Vec<_> = out
             .module
             .decls
             .iter()
             .filter_map(|d| match d {
-                Decl::Function(f) if f.is_async => Some(f.name.name.as_str()),
+                Decl::Function(f) => Some(f.name.name.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            async_fns.len(),
-            2,
-            "expected two async functions, got {async_fns:?}"
+        assert!(
+            fns.contains(&"activeNames") && fns.contains(&"main"),
+            "expected activeNames and main, got {fns:?}"
+        );
+        assert!(
+            out.module.decls.iter().any(|d| matches!(
+                d,
+                Decl::Function(f) if f.name.name == "main" && f.export && !f.is_async
+            )),
+            "expected export function main (sync)"
         );
 
         let has_test = out

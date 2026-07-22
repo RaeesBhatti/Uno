@@ -1,7 +1,8 @@
-import { Ok, Err } from "../ono_runtime.mjs";
+import { Ok, Err, nullaryCtor } from "../ono_runtime.mjs";
 
-// Abstract `type DivisionByZero = Bool` (R-ALIGN-9): true-only brand.
-export const divisionByZero = true;
+// DivisionByZero is a nullary ADT token (R-NO-PROP / R-ALIGN-9).
+export const DivisionByZero = nullaryCtor("DivisionByZero");
+export const divisionByZero = DivisionByZero;
 
 export function toString(of) {
   return String(of);

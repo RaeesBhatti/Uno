@@ -341,8 +341,6 @@ impl<'a> Emitter<'a> {
             js_string(&rt)
         ));
         out.push_str("const { Some, None, Ok, Err, string: __template } = __ono;\n");
-        // Ambient `done(): Done` erases to `true` (R-ALIGN-2); no import required.
-        out.push_str("const done = () => true;\n");
         out.push('\n');
         out.push_str(&body);
         Ok(out)
@@ -353,7 +351,7 @@ impl<'a> Emitter<'a> {
         // Schemes: `ono:list` → internal `std/list` for runtime path.
         let importer_key = crate::check::module_key_for(&self.source_path);
         let resolved_key = crate::check::resolve_import_path(&importer_key, path);
-        let spec = if resolved_key.starts_with("std/") || resolved_key.starts_with("web/") {
+        let spec = if resolved_key.starts_with("std/") {
             runtime_path::import_path_to_runtime(
                 &self.output_path,
                 &self.runtime.out_runtime,
@@ -879,7 +877,27 @@ impl<'a> Emitter<'a> {
                 format!("__ono.panic({})", self.emit_expr(inner))
             }
             ExprKind::Assert(inner) => {
-                format!("__ono.assert({})", self.emit_expr(inner))
+                // R-NO-DONE: pass through the left operand of a comparison; else true.
+                match &inner.kind {
+                    ExprKind::Binary {
+                        op:
+                            BinaryOp::Eq
+                            | BinaryOp::Ne
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge,
+                        lhs,
+                        ..
+                    } => {
+                        let cond = self.emit_expr(inner);
+                        let pass = self.emit_expr(lhs);
+                        format!("__ono.assert(({cond}), ({pass}))")
+                    }
+                    _ => {
+                        format!("__ono.assert(({}), true)", self.emit_expr(inner))
+                    }
+                }
             }
             ExprKind::Inspect(inner) => {
                 format!("__ono.inspect({})", self.emit_expr(inner))
@@ -928,14 +946,6 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_call(&mut self, span_start: u32, callee: &Expr, args: &[Arg]) -> String {
-        // Ambient `done(): Done` erases to `true` (R-ALIGN-2).
-        if args.is_empty() {
-            if let ExprKind::Var(name) = &callee.kind {
-                if name == "done" {
-                    return "true".into();
-                }
-            }
-        }
         // Self-tail in loop is handled at statement level; here ordinary call.
         let cal = self.emit_expr(callee);
         let ordered = self.order_call_args(span_start, args);

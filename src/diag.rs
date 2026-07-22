@@ -113,6 +113,10 @@ pub enum Code {
     E0401,
     /// Cannot unify two types.
     E0402,
+    /// Function must not return a pure proposition (`Bool` or any 2-nullary ADT) (R-NO-PROP).
+    E0410,
+    /// Nullary function without parameters (R-NO-NULLARY-FN): use `let` for values.
+    E0411,
     /// Cycle in the module import graph (§11.3).
     E0501,
     /// Imported module path not found.
@@ -184,6 +188,8 @@ impl Code {
             Code::E0311 => "E0311",
             Code::E0401 => "E0401",
             Code::E0402 => "E0402",
+            Code::E0410 => "E0410",
+            Code::E0411 => "E0411",
             Code::E0501 => "E0501",
             Code::E0502 => "E0502",
             Code::E0601 => "E0601",
