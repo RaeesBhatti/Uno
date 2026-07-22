@@ -1,0 +1,34 @@
+// App-local I/O helpers for the HTTP/1.1 example (Option B extern wrappers).
+// Not platform stdlib — lives beside the example because Ono has no Cell and
+// no wall clock. Dumb string buffer + Date only; zero HTTP knowledge.
+//
+// Trust surface: the extern block below + io_shim.mjs.
+
+import { type Conn, type Handled } from "nodejs:net"
+
+/// Pure instruction for the dumb buffer driver in io_shim.mjs.
+export type BufferStep =
+  | Wait
+  | Respond(data: String, consume: Int, close: Bool)
+  | Close
+  | Die
+
+extern "./io_shim.mjs" {
+  function onBufferStep as rawOnBufferStep(
+    of: Conn,
+    step: (String) => BufferStep,
+  ): Handled
+
+  function httpDate as rawHttpDate(): String
+}
+
+export function onBufferStep(
+  of: Conn,
+  step: (String) => BufferStep,
+): Handled {
+  return rawOnBufferStep(of: of, step: step)
+}
+
+export function httpDate(): String {
+  return rawHttpDate()
+}

@@ -1,0 +1,955 @@
+// Pure HTTP/1.1 helpers — no I/O. Used by main.ono over file:./io + nodejs:net.
+//
+// Layout:
+//   1. Types
+//   2. Wire constants + limits
+//   3. Public API (feed, parse, format, route, connection policy)
+//   4. Private parsers / string utilities
+//
+// Framing (header end, Content-Length / TE body sizing, limits) is entirely
+// here. App-local io holds a dumb string buffer and runs BufferStep.
+
+import "ono:string"
+import "ono:int"
+import "ono:list"
+
+// ── 1. Types ───────────────────────────────────────────────────────────
+
+export type Method =
+  | Get
+  | Post
+  | Put
+  | Delete
+  | Head
+  | Options
+  | Patch
+  | Other(name: String)
+
+export type HttpVersion =
+  | Http10
+  | Http11
+
+export type Header = Header(name: String, value: String)
+
+export type Request = Request(
+  method: Method,
+  version: HttpVersion,
+  path: String,
+  query: String,
+  headers: List<Header>,
+  body: String,
+  host: Option<String>,
+)
+
+export type Response = Response(
+  status: Int,
+  reason: String,
+  contentType: String,
+  body: String,
+  contentLength: Int,
+  extraHeaders: List<Header>,
+)
+
+/// Application-level parse failures mapped to HTTP error responses.
+export type ParseError =
+  | BadRequest(message: String)
+  | NotImplemented(message: String)
+  | HttpVersionNotSupported(message: String)
+
+/// Pure feed instruction for the dumb app-local buffer (`file:./io`).
+/// main maps these to `io.BufferStep`.
+export type Feed =
+  | NeedMore
+  | Message(raw: String, consume: Int)
+  | Reject(response: Response, consume: Int, close: Bool)
+  | Kill
+
+// ── 2. Wire constants + limits ─────────────────────────────────────────
+// Ono has no `\r` escape; CR is U+000D.
+
+export let crlf: String = "\u{D}\n"
+export let headerEnd: String = "\u{D}\n\u{D}\n"
+
+/// Max header block size (including trailing CRLF CRLF).
+export let maxHeaderBytes: Int = 8192
+
+/// Max request body size (UTF-8 string length; demo approximation of octets).
+export let maxBodyBytes: Int = 1048576
+
+let textPlain: String = "text/plain; charset=utf-8"
+let jsonType: String = "application/json"
+let allowMethods: String = "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH"
+
+// ── 3. Public API ──────────────────────────────────────────────────────
+
+/// Inspect the accumulated buffer: need more data, a complete message,
+/// a protocol rejection with a response, or a fatal kill (destroy socket).
+///
+/// All Content-Length / Transfer-Encoding / size-limit decisions live here.
+export function feed(buf: String): Feed {
+  match indexOf(hay: buf, needle: headerEnd) {
+    None => {
+      if (string.length(of: buf) > maxHeaderBytes) {
+        return Kill
+      } else {
+        return NeedMore
+      }
+    },
+    Some(headerEndAt) => {
+      let headerBytes = headerEndAt + string.length(of: headerEnd)
+      if (headerBytes > maxHeaderBytes) {
+        return Kill
+      } else {
+        return feedWithHeaders(
+          buf: buf,
+          headerEndAt: headerEndAt,
+          headerBytes: headerBytes,
+        )
+      }
+    },
+  }
+}
+
+/// Parse a complete raw HTTP/1 message (headers + body as sized by `feed`).
+export function parseMessage(raw: String): Result<Request, ParseError> {
+  match indexOf(hay: raw, needle: headerEnd) {
+    None => return Err(
+      BadRequest(message: "incomplete header block\n"),
+    ),
+    Some(headerEndAt) => {
+      let head = string.slice(of: raw, from: 0, to: headerEndAt)
+      let body = string.slice(
+        of: raw,
+        from: headerEndAt + string.length(of: headerEnd),
+        to: string.length(of: raw),
+      )
+      match indexOf(hay: head, needle: crlf) {
+        None => return parseRequestLineOnly(
+          line: head,
+          body: body,
+        ),
+        Some(lineEnd) => {
+          let line = string.slice(of: head, from: 0, to: lineEnd)
+          let headerBlock = string.slice(
+            of: head,
+            from: lineEnd + string.length(of: crlf),
+            to: string.length(of: head),
+          )
+          return parseAfterRequestLine(
+            line: line,
+            headerBlock: headerBlock,
+            body: body,
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Map a parse failure to a Response (always Connection: close at the call site).
+export function responseForError(of: ParseError): Response {
+  match of {
+    BadRequest(message) => return textError(
+      status: 400,
+      reason: "Bad Request",
+      body: message,
+    ),
+    NotImplemented(message) => return textError(
+      status: 501,
+      reason: "Not Implemented",
+      body: message,
+    ),
+    HttpVersionNotSupported(message) => return textError(
+      status: 505,
+      reason: "HTTP Version Not Supported",
+      body: message,
+    ),
+  }
+}
+
+/// Serialize a response. `close` controls Connection; `date` is an HTTP-date.
+export function formatResponse(
+  of: Response,
+  close: Bool,
+  date: String,
+): String {
+  let conn = if (close) {
+    "close"
+  } else {
+    "keep-alive"
+  }
+  let statusLine = `HTTP/1.1 ${of.status} ${of.reason}` + crlf
+  let dateLine = "Date: " + date + crlf
+  let connLine = "Connection: " + conn + crlf
+  let clLine = "Content-Length: " + int.toString(of: of.contentLength) + crlf
+  let typeLine = if (string.isEmpty(of: of.contentType)) {
+    ""
+  } else {
+    "Content-Type: " + of.contentType + crlf
+  }
+  let extras = formatExtraHeaders(of: of.extraHeaders)
+  return statusLine + dateLine + connLine + typeLine + clLine + extras + crlf + of.body
+}
+
+export function ok(body: String, contentType: String): Response {
+  return Response(
+    status: 200,
+    reason: "OK",
+    contentType: contentType,
+    body: body,
+    contentLength: string.length(of: body),
+    extraHeaders: [],
+  )
+}
+
+export function notFound(): Response {
+  return textError(status: 404, reason: "Not Found", body: "not found\n")
+}
+
+export function badRequest(message: String): Response {
+  return textError(status: 400, reason: "Bad Request", body: message)
+}
+
+export function methodNotAllowed(): Response {
+  return Response(
+    status: 405,
+    reason: "Method Not Allowed",
+    contentType: textPlain,
+    body: "method not allowed\n",
+    contentLength: string.length(of: "method not allowed\n"),
+    extraHeaders: [Header(name: "Allow", value: allowMethods)],
+  )
+}
+
+/// Case-insensitive header lookup (first match).
+export function getHeader(
+  headers: List<Header>,
+  name: String,
+): Option<String> {
+  return getHeaderFrom(headers: headers, name: name)
+}
+
+/// True when the request asks to close, or HTTP/1.0 without keep-alive.
+export function shouldClose(req: Request): Bool {
+  match getHeader(headers: req.headers, name: "connection") {
+    Some(value) => {
+      if (connectionHasToken(value: value, token: "close")) {
+        return true
+      } else {
+        match req.version {
+          Http11 => return false,
+          Http10 => {
+            if (connectionHasToken(value: value, token: "keep-alive")) {
+              return false
+            } else {
+              return true
+            }
+          },
+        }
+      }
+    },
+    None => match req.version {
+      Http11 => return false,
+      Http10 => return true,
+    },
+  }
+}
+
+/// Route by method + path (query already stripped into Request.query).
+export function handle(req: Request): Response {
+  match req.method {
+    Get => return routeGet(path: req.path),
+    Head => return dropBody(of: routeGet(path: req.path)),
+    Post => return routePost(path: req.path, body: req.body),
+    Options => return routeOptions(),
+    Put => return methodNotAllowed(),
+    Delete => return methodNotAllowed(),
+    Patch => return methodNotAllowed(),
+    Other(name) => return badRequest(message: "unknown method: " + name + "\n"),
+  }
+}
+
+// ── 3b. Feed helpers (framing) ─────────────────────────────────────────
+
+function feedWithHeaders(
+  buf: String,
+  headerEndAt: Int,
+  headerBytes: Int,
+): Feed {
+  let head = string.slice(of: buf, from: 0, to: headerEndAt)
+  match headerFieldsOf(head: head) {
+    None => return Kill,
+    Some(headers) => match getHeader(headers: headers, name: "transfer-encoding") {
+      Some(_) => {
+        // Do not interpret chunked body; deliver headers-only so parse → 501.
+        let raw = string.slice(of: buf, from: 0, to: headerBytes)
+        return Message(raw: raw, consume: headerBytes)
+      },
+      None => match contentLengthOf(headers: headers) {
+        None => return Kill,
+        Some(bodyLen) => {
+          if (bodyLen > maxBodyBytes) {
+            return Kill
+          } else {
+            let totalNeeded = headerBytes + bodyLen
+            if (string.length(of: buf) < totalNeeded) {
+              return NeedMore
+            } else {
+              let raw = string.slice(of: buf, from: 0, to: totalNeeded)
+              return Message(raw: raw, consume: totalNeeded)
+            }
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Header fields after the request line; None if the block is malformed.
+function headerFieldsOf(head: String): Option<List<Header>> {
+  match indexOf(hay: head, needle: crlf) {
+    None => return Some([]),
+    Some(lineEnd) => {
+      let headerBlock = string.slice(
+        of: head,
+        from: lineEnd + string.length(of: crlf),
+        to: string.length(of: head),
+      )
+      return parseHeaderBlock(of: headerBlock)
+    },
+  }
+}
+
+/// Content-Length for framing: missing → 0; invalid / multiple → None (Kill).
+function contentLengthOf(headers: List<Header>): Option<Int> {
+  match collectHeaderValues(headers: headers, name: "content-length") {
+    [] => return Some(0),
+    [only] => match parseNonNegInt(of: trimOws(of: only)) {
+      None => return None,
+      Some(n) => return Some(n),
+    },
+    _ => return None,
+  }
+}
+
+// ── 3c. Routes ─────────────────────────────────────────────────────────
+
+function routeGet(path: String): Response {
+  match path {
+    "/" => return ok(
+      body: "{\"service\":\"ono-http\",\"ok\":true}\n",
+      contentType: jsonType,
+    ),
+    "/health" => return ok(body: "ok\n", contentType: textPlain),
+    "/hello" => return ok(body: "hello from Ono\n", contentType: textPlain),
+    _ => return notFound(),
+  }
+}
+
+function routePost(path: String, body: String): Response {
+  match path {
+    "/echo" => return ok(body: body, contentType: textPlain),
+    _ => return notFound(),
+  }
+}
+
+function routeOptions(): Response {
+  return Response(
+    status: 204,
+    reason: "No Content",
+    contentType: "",
+    body: "",
+    contentLength: 0,
+    extraHeaders: [Header(name: "Allow", value: allowMethods)],
+  )
+}
+
+function dropBody(of: Response): Response {
+  return Response(
+    status: of.status,
+    reason: of.reason,
+    contentType: of.contentType,
+    body: "",
+    contentLength: of.contentLength,
+    extraHeaders: of.extraHeaders,
+  )
+}
+
+function textError(status: Int, reason: String, body: String): Response {
+  return Response(
+    status: status,
+    reason: reason,
+    contentType: textPlain,
+    body: body,
+    contentLength: string.length(of: body),
+    extraHeaders: [],
+  )
+}
+
+function formatExtraHeaders(of: List<Header>): String {
+  return list.fold(
+    over: of,
+    from: "",
+    with: (acc: String, h: Header) => acc + h.name + ": " + h.value + crlf,
+  )
+}
+
+// ── 4. Parse pipeline ──────────────────────────────────────────────────
+
+function parseRequestLineOnly(
+  line: String,
+  body: String,
+): Result<Request, ParseError> {
+  return parseAfterRequestLine(line: line, headerBlock: "", body: body)
+}
+
+function parseAfterRequestLine(
+  line: String,
+  headerBlock: String,
+  body: String,
+): Result<Request, ParseError> {
+  match parseRequestLine(of: line) {
+    Err(e) => return Err(e),
+    Ok(parts) => match parseHeaderBlock(of: headerBlock) {
+      None => return Err(BadRequest(message: "malformed headers\n")),
+      Some(headers) => return finishRequest(
+        method: parts.method,
+        version: parts.version,
+        target: parts.target,
+        headers: headers,
+        body: body,
+      ),
+    },
+  }
+}
+
+function finishRequest(
+  method: Method,
+  version: HttpVersion,
+  target: String,
+  headers: List<Header>,
+  body: String,
+): Result<Request, ParseError> {
+  match getHeader(headers: headers, name: "transfer-encoding") {
+    Some(_) => return Err(
+      NotImplemented(message: "Transfer-Encoding not implemented\n"),
+    ),
+    None => match validateContentLength(headers: headers, body: body) {
+      Err(e) => return Err(e),
+      Ok(_) => {
+        let host = getHeader(headers: headers, name: "host")
+        match requireHost(version: version, host: host) {
+          Err(e) => return Err(e),
+          Ok(_) => match splitTarget(of: target) {
+            None => return Err(
+              BadRequest(message: "invalid request-target\n"),
+            ),
+            Some(tq) => return Ok(
+              Request(
+                method: method,
+                version: version,
+                path: tq.path,
+                query: tq.query,
+                headers: headers,
+                body: body,
+                host: host,
+              ),
+            ),
+          },
+        }
+      },
+    },
+  }
+}
+
+function requireHost(
+  version: HttpVersion,
+  host: Option<String>,
+): Result<Done, ParseError> {
+  match version {
+    Http10 => return Ok(done()),
+    Http11 => match host {
+      None => return Err(BadRequest(message: "Host header required\n")),
+      Some(h) => if (string.isEmpty(of: h)) {
+        return Err(BadRequest(message: "Host header required\n"))
+      } else {
+        return Ok(done())
+      },
+    },
+  }
+}
+
+function validateContentLength(
+  headers: List<Header>,
+  body: String,
+): Result<Done, ParseError> {
+  match collectHeaderValues(headers: headers, name: "content-length") {
+    [] => return Ok(done()),
+    [only] => match parseNonNegInt(of: trimOws(of: only)) {
+      None => return Err(BadRequest(message: "invalid Content-Length\n")),
+      Some(n) => if (n == string.length(of: body)) {
+        return Ok(done())
+      } else {
+        return Err(
+          BadRequest(message: "Content-Length does not match body\n"),
+        )
+      },
+    },
+    _ => return Err(
+      BadRequest(message: "multiple Content-Length headers\n"),
+    ),
+  }
+}
+
+function collectHeaderValues(
+  headers: List<Header>,
+  name: String,
+): List<String> {
+  return list.fold(
+    over: headers,
+    from: [],
+    with: (acc: List<String>, h: Header) => if (eqIgnoreAsciiCase(
+      left: h.name,
+      right: name,
+    )) {
+      list.append(item: h.value, onto: acc)
+    } else {
+      acc
+    },
+  )
+}
+
+type LineParts = LineParts(
+  method: Method,
+  target: String,
+  version: HttpVersion,
+)
+
+function parseRequestLine(of: String): Result<LineParts, ParseError> {
+  match splitSpace(of: of) {
+    [methodToken, targetToken, versionToken] => {
+      if (string.isEmpty(of: methodToken) || string.isEmpty(of: targetToken) || string.isEmpty(
+        of: versionToken,
+      )) {
+        return Err(BadRequest(message: "malformed request line\n"))
+      } else {
+        match parseVersion(of: versionToken) {
+          Err(e) => return Err(e),
+          Ok(version) => return Ok(
+            LineParts(
+              method: parseMethod(of: methodToken),
+              target: targetToken,
+              version: version,
+            ),
+          ),
+        }
+      }
+    },
+    _ => return Err(BadRequest(message: "malformed request line\n")),
+  }
+}
+
+function parseVersion(of: String): Result<HttpVersion, ParseError> {
+  match of {
+    "HTTP/1.0" => return Ok(Http10),
+    "HTTP/1.1" => return Ok(Http11),
+    other => return Err(
+      HttpVersionNotSupported(message: "unsupported version: " + other + "\n"),
+    ),
+  }
+}
+
+function parseMethod(of: String): Method {
+  match of {
+    "GET" => return Get,
+    "POST" => return Post,
+    "PUT" => return Put,
+    "DELETE" => return Delete,
+    "HEAD" => return Head,
+    "OPTIONS" => return Options,
+    "PATCH" => return Patch,
+    other => return Other(name: other),
+  }
+}
+
+/// Origin-form `/path[?query]`, or `*` for OPTIONS.
+function splitTarget(of: String): Option<{ path: String, query: String }> {
+  if (of == "*") {
+    return Some({ path: "*", query: "" })
+  } else {
+    let first = charAt(of: of, i: 0)
+    if (first == "/") {
+      match indexOf(hay: of, needle: "?") {
+        None => return Some({ path: of, query: "" }),
+        Some(q) => return Some(
+          {
+            path: string.slice(of: of, from: 0, to: q),
+            query: string.slice(
+              of: of,
+              from: q + 1,
+              to: string.length(of: of),
+            ),
+          },
+        ),
+      }
+    } else {
+      // absolute-form / authority-form not accepted in this demo
+      return None
+    }
+  }
+}
+
+function parseHeaderBlock(of: String): Option<List<Header>> {
+  if (string.isEmpty(of: of)) {
+    return Some([])
+  } else {
+    return parseHeaderLines(
+      of: of,
+      from: 0,
+      acc: [],
+    )
+  }
+}
+
+function parseHeaderLines(
+  of: String,
+  from: Int,
+  acc: List<Header>,
+): Option<List<Header>> {
+  let len = string.length(of: of)
+  if (from >= len) {
+    return Some(acc)
+  } else {
+    match indexOfFrom(hay: of, needle: crlf, from: from) {
+      None => {
+        let line = string.slice(of: of, from: from, to: len)
+        if (string.isEmpty(of: line)) {
+          return Some(acc)
+        } else {
+          match parseHeaderLine(of: line) {
+            None => return None,
+            Some(h) => return Some(list.append(item: h, onto: acc)),
+          }
+        }
+      },
+      Some(at) => {
+        let line = string.slice(of: of, from: from, to: at)
+        let next = at + string.length(of: crlf)
+        if (string.isEmpty(of: line)) {
+          // empty line inside block is malformed (headerEnd already stripped)
+          return None
+        } else {
+          match parseHeaderLine(of: line) {
+            None => return None,
+            Some(h) => return parseHeaderLines(
+              of: of,
+              from: next,
+              acc: list.append(item: h, onto: acc),
+            ),
+          }
+        }
+      },
+    }
+  }
+}
+
+function parseHeaderLine(of: String): Option<Header> {
+  match indexOf(hay: of, needle: ":") {
+    None => return None,
+    Some(colon) => {
+      let name = string.slice(of: of, from: 0, to: colon)
+      if (string.isEmpty(of: name) || containsSpaceOrTab(of: name)) {
+        return None
+      } else {
+        let rawValue = string.slice(
+          of: of,
+          from: colon + 1,
+          to: string.length(of: of),
+        )
+        return Some(
+          Header(name: name, value: trimOws(of: rawValue)),
+        )
+      }
+    },
+  }
+}
+
+function getHeaderFrom(
+  headers: List<Header>,
+  name: String,
+): Option<String> {
+  match headers {
+    [] => return None,
+    [h, ...rest] => if (eqIgnoreAsciiCase(left: h.name, right: name)) {
+      return Some(h.value)
+    } else {
+      return getHeaderFrom(headers: rest, name: name)
+    },
+  }
+}
+
+function connectionHasToken(value: String, token: String): Bool {
+  return tokenInList(
+    of: value,
+    token: token,
+    from: 0,
+  )
+}
+
+function tokenInList(of: String, token: String, from: Int): Bool {
+  let len = string.length(of: of)
+  if (from >= len) {
+    return false
+  } else {
+    match indexOfFrom(hay: of, needle: ",", from: from) {
+      None => {
+        let piece = trimOws(
+          of: string.slice(of: of, from: from, to: len),
+        )
+        return eqIgnoreAsciiCase(left: piece, right: token)
+      },
+      Some(at) => {
+        let piece = trimOws(
+          of: string.slice(of: of, from: from, to: at),
+        )
+        if (eqIgnoreAsciiCase(left: piece, right: token)) {
+          return true
+        } else {
+          return tokenInList(of: of, token: token, from: at + 1)
+        }
+      },
+    }
+  }
+}
+
+// ── 5. Private string utilities ────────────────────────────────────────
+
+function indexOf(hay: String, needle: String): Option<Int> {
+  return indexOfFrom(hay: hay, needle: needle, from: 0)
+}
+
+function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
+  let hLen = string.length(of: hay)
+  let nLen = string.length(of: needle)
+  if (from + nLen > hLen) {
+    return None
+  } else {
+    let piece = string.slice(of: hay, from: from, to: from + nLen)
+    if (piece == needle) {
+      return Some(from)
+    } else {
+      return indexOfFrom(hay: hay, needle: needle, from: from + 1)
+    }
+  }
+}
+
+function splitSpace(of: String): List<String> {
+  return splitSpaceFrom(of: of, from: 0, acc: [])
+}
+
+function splitSpaceFrom(
+  of: String,
+  from: Int,
+  acc: List<String>,
+): List<String> {
+  let len = string.length(of: of)
+  if (from >= len) {
+    return acc
+  } else {
+    match skipSpaces(of: of, from: from) {
+      None => return acc,
+      Some(start) => {
+        let part = takeUntilSpace(of: of, from: start)
+        return splitSpaceFrom(
+          of: of,
+          from: part.next,
+          acc: list.append(item: part.token, onto: acc),
+        )
+      },
+    }
+  }
+}
+
+function skipSpaces(of: String, from: Int): Option<Int> {
+  let len = string.length(of: of)
+  if (from >= len) {
+    return None
+  } else {
+    let ch = string.slice(of: of, from: from, to: from + 1)
+    if (ch == " ") {
+      return skipSpaces(of: of, from: from + 1)
+    } else {
+      return Some(from)
+    }
+  }
+}
+
+function takeUntilSpace(of: String, from: Int): { token: String, next: Int } {
+  return takeUntilSpaceAt(of: of, at: from, start: from)
+}
+
+function takeUntilSpaceAt(
+  of: String,
+  at: Int,
+  start: Int,
+): { token: String, next: Int } {
+  let end = string.length(of: of)
+  if (at >= end || charAt(of: of, i: at) == " ") {
+    return { token: string.slice(of: of, from: start, to: at), next: at }
+  } else {
+    return takeUntilSpaceAt(of: of, at: at + 1, start: start)
+  }
+}
+
+function charAt(of: String, i: Int): String {
+  return string.slice(of: of, from: i, to: i + 1)
+}
+
+function trimOws(of: String): String {
+  let start = skipOws(of: of, from: 0)
+  let end = skipOwsEnd(of: of, to: string.length(of: of))
+  if (start >= end) {
+    return ""
+  } else {
+    return string.slice(of: of, from: start, to: end)
+  }
+}
+
+function skipOws(of: String, from: Int): Int {
+  let len = string.length(of: of)
+  if (from >= len) {
+    return from
+  } else {
+    let ch = charAt(of: of, i: from)
+    if (ch == " " || ch == "\u{9}") {
+      return skipOws(of: of, from: from + 1)
+    } else {
+      return from
+    }
+  }
+}
+
+function skipOwsEnd(of: String, to: Int): Int {
+  if (to <= 0) {
+    return 0
+  } else {
+    let ch = charAt(of: of, i: to - 1)
+    if (ch == " " || ch == "\u{9}") {
+      return skipOwsEnd(of: of, to: to - 1)
+    } else {
+      return to
+    }
+  }
+}
+
+function containsSpaceOrTab(of: String): Bool {
+  return containsSpaceOrTabFrom(of: of, from: 0)
+}
+
+function containsSpaceOrTabFrom(of: String, from: Int): Bool {
+  let len = string.length(of: of)
+  if (from >= len) {
+    return false
+  } else {
+    let ch = charAt(of: of, i: from)
+    if (ch == " " || ch == "\u{9}") {
+      return true
+    } else {
+      return containsSpaceOrTabFrom(of: of, from: from + 1)
+    }
+  }
+}
+
+function eqIgnoreAsciiCase(left: String, right: String): Bool {
+  return asciiLower(of: left) == asciiLower(of: right)
+}
+
+function asciiLower(of: String): String {
+  return asciiLowerFrom(of: of, from: 0, acc: "")
+}
+
+function asciiLowerFrom(of: String, from: Int, acc: String): String {
+  let len = string.length(of: of)
+  if (from >= len) {
+    return acc
+  } else {
+    let ch = charAt(of: of, i: from)
+    return asciiLowerFrom(
+      of: of,
+      from: from + 1,
+      acc: acc + asciiLowerChar(of: ch),
+    )
+  }
+}
+
+function asciiLowerChar(of: String): String {
+  match of {
+    "A" => return "a",
+    "B" => return "b",
+    "C" => return "c",
+    "D" => return "d",
+    "E" => return "e",
+    "F" => return "f",
+    "G" => return "g",
+    "H" => return "h",
+    "I" => return "i",
+    "J" => return "j",
+    "K" => return "k",
+    "L" => return "l",
+    "M" => return "m",
+    "N" => return "n",
+    "O" => return "o",
+    "P" => return "p",
+    "Q" => return "q",
+    "R" => return "r",
+    "S" => return "s",
+    "T" => return "t",
+    "U" => return "u",
+    "V" => return "v",
+    "W" => return "w",
+    "X" => return "x",
+    "Y" => return "y",
+    "Z" => return "z",
+    other => return other,
+  }
+}
+
+function parseNonNegInt(of: String): Option<Int> {
+  if (string.isEmpty(of: of)) {
+    return None
+  } else {
+    return parseNonNegIntFrom(of: of, from: 0, acc: 0)
+  }
+}
+
+function parseNonNegIntFrom(of: String, from: Int, acc: Int): Option<Int> {
+  let len = string.length(of: of)
+  if (from >= len) {
+    return Some(acc)
+  } else {
+    match digitValue(of: charAt(of: of, i: from)) {
+      None => return None,
+      Some(d) => return parseNonNegIntFrom(
+        of: of,
+        from: from + 1,
+        acc: acc * 10 + d,
+      ),
+    }
+  }
+}
+
+function digitValue(of: String): Option<Int> {
+  match of {
+    "0" => return Some(0),
+    "1" => return Some(1),
+    "2" => return Some(2),
+    "3" => return Some(3),
+    "4" => return Some(4),
+    "5" => return Some(5),
+    "6" => return Some(6),
+    "7" => return Some(7),
+    "8" => return Some(8),
+    "9" => return Some(9),
+    _ => return None,
+  }
+}

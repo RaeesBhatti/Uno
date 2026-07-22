@@ -1,0 +1,98 @@
+// HTTP/1.1 server entry: TCP via nodejs/net, dumb buffer via file:./io,
+// pure protocol logic in file:./http.
+//
+// Flow per connection:
+//   1. App io accumulates a string buffer and calls step(buf)
+//   2. http.feed decides NeedMore / Message / Reject / Kill (all framing in Ono)
+//   3. Parse → route → format with Connection policy
+//   4. Return BufferStep.Respond so the io shim writes and optionally closes
+
+import "nodejs:net"
+import { type Conn, type Handled } from "nodejs:net"
+import "file:./io"
+import {
+  type BufferStep,
+  Wait,
+  Respond,
+  Die,
+} from "file:./io"
+import "file:./http"
+import {
+  NeedMore,
+  Message,
+  Reject,
+  Kill,
+} from "file:./http"
+import "ono:log"
+
+let listenPort: Int = 8788
+
+// ── Entry ──────────────────────────────────────────────────────────────
+
+export function main(): Result<Done, String> {
+  match net.listen(port: listenPort, onConn: onConn) {
+    Ok(_) => {
+      log.info(message: `http://127.0.0.1:${listenPort}  (/, /health, /hello, POST /echo)`)
+      return Ok(done())
+    },
+    Err(e) => return Err(e.message),
+  }
+}
+
+// ── Connection lifecycle ───────────────────────────────────────────────
+
+function onConn(conn: Conn): Handled {
+  return io.onBufferStep(of: conn, step: (buf) => onBuf(buf: buf))
+}
+
+// ── Buffer step: map pure http.Feed → io.BufferStep ────────────────────
+
+function onBuf(buf: String): BufferStep {
+  match http.feed(buf: buf) {
+    NeedMore => return Wait,
+    Kill => return Die,
+    Reject(response, consume, close) => return Respond(
+      data: http.formatResponse(
+        of: response,
+        close: close,
+        date: io.httpDate(),
+      ),
+      consume: consume,
+      close: close,
+    ),
+    Message(raw, consume) => return serveMessage(
+      raw: raw,
+      consume: consume,
+    ),
+  }
+}
+
+function serveMessage(raw: String, consume: Int): BufferStep {
+  match http.parseMessage(raw: raw) {
+    Err(err) => {
+      let response = http.responseForError(of: err)
+      return Respond(
+        data: http.formatResponse(
+          of: response,
+          close: true,
+          date: io.httpDate(),
+        ),
+        consume: consume,
+        close: true,
+      )
+    },
+    Ok(req) => {
+      let response = http.handle(req: req)
+      let close = http.shouldClose(req: req)
+      return Respond(
+        data: http.formatResponse(
+          of: response,
+          close: close,
+          date: io.httpDate(),
+        ),
+        consume: consume,
+        close: close,
+      )
+    },
+  }
+}
