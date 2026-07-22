@@ -1,0 +1,71 @@
+// nodejs/net — minimal Node TCP surface (platform package, Option B).
+// Trust surface: the extern block below + net_shim.mjs.
+//
+// Handles are ordinary abstract types (§3.4). Opacity is the module boundary:
+// outside this file, Conn/Listener have no structure; inside, they equal a
+// private brand. Real Node sockets are supplied only by the shim (trusted extern).
+//
+// This module is TCP only: listen / data / write / end / close / port.
+// No HTTP, no framing, no clocks, no protocol buffers.
+
+type ConnBrand =
+  | ConnBrand
+
+type ListenerBrand =
+  | ListenerBrand
+
+export type Conn = ConnBrand
+export type Listener = ListenerBrand
+
+/// Side-effect completion for net APIs (true-only Bool brand).
+export type Handled = Bool
+
+export function handled(): Handled {
+  return true
+}
+
+export type NetError = NetError(message: String)
+
+extern "./net_shim.mjs" {
+  function listen as rawListen(
+    port: Int,
+    onConn: (Conn) => Handled,
+  ): Result<Listener, NetError>
+
+  function port as rawPort(of: Listener): Int
+
+  function close as rawClose(of: Listener): Handled
+
+  function onData as rawOnData(of: Conn, handle: (String) => Handled): Handled
+
+  function write as rawWrite(of: Conn, data: String): Result<Handled, NetError>
+
+  function end as rawEnd(of: Conn): Handled
+}
+
+export function listen(
+  port: Int,
+  onConn: (Conn) => Handled,
+): Result<Listener, NetError> {
+  return rawListen(port: port, onConn: onConn)
+}
+
+export function port(of: Listener): Int {
+  return rawPort(of: of)
+}
+
+export function close(of: Listener): Handled {
+  return rawClose(of: of)
+}
+
+export function onData(of: Conn, handle: (String) => Handled): Handled {
+  return rawOnData(of: of, handle: handle)
+}
+
+export function write(of: Conn, data: String): Result<Handled, NetError> {
+  return rawWrite(of: of, data: data)
+}
+
+export function end(of: Conn): Handled {
+  return rawEnd(of: of)
+}
