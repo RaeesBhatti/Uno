@@ -5,9 +5,9 @@ use std::io::{self, BufRead, BufReader, Write};
 use serde_json::Value;
 
 use super::analysis::{
-    code_actions, completion, definition, document_symbols, format_document, hover, prepare_rename,
-    publishable_diagnostics_workspace, references, rename, semantic_tokens_full, signature_help,
-    DocumentStore,
+    code_actions, completion, definition, document_symbols, format_document, hover_in_workspace,
+    prepare_rename, publishable_diagnostics_workspace, references, rename, semantic_tokens_full,
+    signature_help, DocumentStore,
 };
 use super::protocol::{
     self, params_as, server_capabilities, write_message, CodeActionParams,
@@ -189,9 +189,9 @@ fn handle_request(
                 Ok(p) => p,
                 Err(e) => return Ok(Some(ResponseMessage::failure(id, INVALID_PARAMS, e))),
             };
-            let result = store
-                .get(&p.text_document.uri)
-                .and_then(|doc| hover(doc, p.position));
+            let result = store.get(&p.text_document.uri).and_then(|doc| {
+                hover_in_workspace(Some(store), doc, p.position)
+            });
             let value = serde_json::to_value(result).unwrap_or(Value::Null);
             Ok(Some(ResponseMessage::success(id, value)))
         }

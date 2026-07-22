@@ -386,12 +386,22 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
     ("panic", "Abort with a message (`Never`)."),
     ("assert", "Assert a condition or panic."),
     ("inspect", "Render any value as `String`."),
-    ("Nil", "The unit type / value."),
     ("true", "Boolean true."),
     ("false", "Boolean false."),
 ];
 
+/// Single-document hover (no multi-file import resolution).
+#[allow(dead_code)]
 pub fn hover(doc: &Document, position: Position) -> Option<Hover> {
+    hover_in_workspace(None, doc, position)
+}
+
+/// Hover with multi-file typecheck when a document store is available.
+pub fn hover_in_workspace(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    position: Position,
+) -> Option<Hover> {
     let byte = position_to_byte(&doc.text, position)?;
     let ident = ident_at(&doc.text, byte)?;
     let range = Some(span_to_range(&doc.text, ident.start, ident.end));
@@ -406,6 +416,8 @@ pub fn hover(doc: &Document, position: Position) -> Option<Hover> {
         });
     }
 
+    // Prefer full top-level declarations (types with fields, function signatures).
+    // Type-at alone would show only `Response` for a type annotation.
     if let Some(parsed) = try_parse(doc) {
         if let Some(info) = hover_from_module(&parsed.module, &ident.name) {
             return Some(Hover {
@@ -416,6 +428,34 @@ pub fn hover(doc: &Document, position: Position) -> Option<Hover> {
                 range,
             });
         }
+        // Imported modules (`string` in `string.length`) — not a value type.
+        if let Some(info) = hover_imported_module(&parsed.module, &ident.name) {
+            return Some(Hover {
+                contents: MarkupContent {
+                    kind: "markdown",
+                    value: info,
+                },
+                range,
+            });
+        }
+    }
+
+    // Checker type-at-position for locals, params, and other uses.
+    if let Some(value) = hover_type_at(
+        store,
+        doc,
+        byte,
+        &ident.name,
+        ident.start,
+        ident.end,
+    ) {
+        return Some(Hover {
+            contents: MarkupContent {
+                kind: "markdown",
+                value,
+            },
+            range,
+        });
     }
 
     // Fallback: show the bare identifier.
@@ -428,6 +468,122 @@ pub fn hover(doc: &Document, position: Position) -> Option<Hover> {
     })
 }
 
+/// Run typecheck and look up the tightest type entry at `byte`.
+fn hover_type_at(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    byte: u32,
+    ident_name: &str,
+    ident_start: u32,
+    ident_end: u32,
+) -> Option<String> {
+    let path_str = path_from_uri(&doc.uri);
+    let result = match store {
+        Some(store) if !store.is_empty() => {
+            let docs = store.documents();
+            let mut inputs = Vec::with_capacity(docs.len());
+            for (i, d) in docs.iter().enumerate() {
+                let p = path_from_uri(&d.uri);
+                inputs.push(CheckFileInput {
+                    path: PathBuf::from(&p),
+                    display_name: PathBuf::from(&p).into_os_string(),
+                    text: d.text.clone(),
+                    file_id: FileId(i as u32),
+                });
+            }
+            check::check_files(inputs)
+        }
+        _ => check::check_source(&path_str, &doc.text),
+    };
+
+    // Module keys use normalize_path_key; try several path forms.
+    let module_key = check::module_key_for(std::path::Path::new(&path_str));
+    let type_info = result
+        .type_info_for(&module_key)
+        .or_else(|| result.type_info_for(&path_str))
+        .unwrap_or_else(|| result.type_info());
+
+    let ident_width = ident_end.saturating_sub(ident_start).max(1);
+    let covering: Vec<_> = type_info
+        .entries()
+        .iter()
+        .filter(|e| e.start <= byte && byte < e.end)
+        .collect();
+
+    // Prefer entries that name this identifier (bindings / module heads / field names).
+    let named: Vec<_> = covering
+        .iter()
+        .copied()
+        .filter(|e| e.name.as_deref() == Some(ident_name))
+        .collect();
+
+    // If nothing is named for this ident, only use spans that roughly match the
+    // identifier width — never steal the surrounding call's type (`Int` for
+    // `string` in `string.length(...)`).
+    let pool: Vec<_> = if !named.is_empty() {
+        named
+    } else {
+        covering
+            .iter()
+            .copied()
+            .filter(|e| {
+                let w = e.end.saturating_sub(e.start);
+                w <= ident_width.saturating_mul(2).saturating_add(2)
+            })
+            .collect()
+    };
+
+    let entry = pool.into_iter().min_by(|a, b| {
+        let wa = a.end.saturating_sub(a.start);
+        let wb = b.end.saturating_sub(b.start);
+        wa.cmp(&wb)
+    })?;
+
+    // Module markers → import hover (not a value type).
+    if let Some(path) = entry.ty.module_marker_path() {
+        return Some(format_module_hover(ident_name, path));
+    }
+
+    let ty_str = entry.ty.to_string();
+    let value = match &entry.name {
+        Some(n) => format!("```ono\n{n}: {ty_str}\n```"),
+        None => format!("```ono\n{ty_str}\n```"),
+    };
+    Some(value)
+}
+
+/// Hover for an imported module binder (`string` from `import "ono:string"`).
+fn hover_imported_module(module: &Module, name: &str) -> Option<String> {
+    use crate::ast::ImportKind;
+    for imp in &module.imports {
+        let binder = match &imp.kind {
+            ImportKind::Plain => check::import_binding_name(imp),
+            ImportKind::Alias(n) => Some(n.name.clone()),
+            ImportKind::Named(_) => None,
+        };
+        if binder.as_deref() == Some(name) {
+            return Some(format_module_hover(name, &imp.path.value));
+        }
+    }
+    None
+}
+
+fn format_module_hover(binder: &str, import_path: &str) -> String {
+    // Prefer the written scheme path when available; else map internal keys.
+    let shown = if import_path.contains(':') {
+        import_path.to_string()
+    } else if let Some(rest) = import_path.strip_prefix("std/") {
+        format!("ono:{rest}")
+    } else if let Some(rest) = import_path.strip_prefix("nodejs/") {
+        format!("nodejs:{rest}")
+    } else if import_path.starts_with("web/") {
+        format!("ono:{import_path}")
+    } else {
+        import_path.to_string()
+    };
+    format!("```ono\nimport \"{shown}\"\n```\n\nmodule `{binder}`")
+}
+
 fn hover_from_module(module: &Module, name: &str) -> Option<String> {
     for decl in &module.decls {
         match decl {
@@ -435,12 +591,7 @@ fn hover_from_module(module: &Module, name: &str) -> Option<String> {
                 return Some(format_function_hover(f));
             }
             Decl::TypeAdt(t) if t.name.name == name => {
-                let ctors: Vec<&str> = t.ctors.iter().map(|c| c.name.name.as_str()).collect();
-                return Some(format!(
-                    "```ono\ntype {} = {}\n```",
-                    t.name.name,
-                    ctors.join(" | ")
-                ));
+                return Some(format_type_adt_hover(t));
             }
             Decl::TypeAbstract(t) if t.name.name == name => {
                 return Some(format!(
@@ -462,7 +613,8 @@ fn hover_from_module(module: &Module, name: &str) -> Option<String> {
                     if ctor.name.name == name {
                         return Some(format!(
                             "```ono\n// constructor of {}\n{}\n```",
-                            t.name.name, ctor.name.name
+                            t.name.name,
+                            format_ctor(ctor)
                         ));
                     }
                 }
@@ -487,6 +639,57 @@ fn hover_from_module(module: &Module, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn format_type_adt_hover(t: &ast::TypeAdtDecl) -> String {
+    let mut s = String::from("```ono\n");
+    if t.export {
+        s.push_str("export ");
+    }
+    s.push_str("type ");
+    s.push_str(&t.name.name);
+    if !t.generics.is_empty() {
+        s.push('<');
+        for (i, g) in t.generics.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&g.name);
+        }
+        s.push('>');
+    }
+    s.push_str(" = ");
+    for (i, ctor) in t.ctors.iter().enumerate() {
+        if i > 0 {
+            s.push_str(" | ");
+        }
+        s.push_str(&format_ctor(ctor));
+    }
+    s.push_str("\n```");
+    if !t.doc.is_empty() {
+        s.push_str("\n\n");
+        for line in &t.doc {
+            s.push_str(&line.text);
+            s.push('\n');
+        }
+    }
+    s
+}
+
+fn format_ctor(ctor: &ast::Ctor) -> String {
+    match &ctor.kind {
+        ast::CtorKind::Nullary => ctor.name.name.clone(),
+        ast::CtorKind::Payload(ty) => {
+            format!("{}({})", ctor.name.name, type_expr_display(ty))
+        }
+        ast::CtorKind::Shape(fields) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{}: {}", f.name.name, type_expr_display(&f.ty)))
+                .collect();
+            format!("{}({})", ctor.name.name, parts.join(", "))
+        }
+    }
 }
 
 fn format_function_hover(f: &FunctionDecl) -> String {
@@ -536,7 +739,6 @@ fn format_function_hover(f: &FunctionDecl) -> String {
 
 pub(crate) fn type_expr_display(t: &TypeExpr) -> String {
     match &t.kind {
-        TypeExprKind::Nil => "Nil".into(),
         TypeExprKind::Named { name, args } => {
             if args.is_empty() {
                 name.name.clone()
@@ -1009,7 +1211,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
 
 const KEYWORDS: &[&str] = &[
     "let", "function", "type", "export", "import", "as", "if", "else", "match", "return",
-    "async", "await", "extern", "test", "panic", "assert", "inspect", "Nil", "true", "false",
+    "async", "await", "extern", "test", "panic", "assert", "inspect", "true", "false",
 ];
 
 pub fn completion(doc: &Document, position: Position) -> Vec<CompletionItem> {

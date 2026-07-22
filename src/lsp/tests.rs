@@ -297,6 +297,206 @@ fn analysis_path_from_uri() {
     );
 }
 
+/// Byte offset of the first occurrence of `needle` in `src`.
+fn byte_of(src: &str, needle: &str) -> u32 {
+    src.find(needle).expect(needle) as u32
+}
+
+fn position_of(src: &str, needle: &str) -> Position {
+    let byte = byte_of(src, needle);
+    let mut line = 0u32;
+    let mut col = 0u32;
+    for (i, ch) in src.char_indices() {
+        if i as u32 >= byte {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            // LSP UTF-16 code units (ASCII-only fixtures).
+            col += 1;
+        }
+    }
+    Position {
+        line,
+        character: col,
+    }
+}
+
+fn hover_session(uri: &str, src: &str, position: Position) -> String {
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ono",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": {
+                    "line": position.line,
+                    "character": position.character
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "shutdown",
+            "params": null
+        }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let hov = msgs.iter().find(|m| m["id"] == 10).unwrap();
+    hov["result"]["contents"]["value"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn hover_match_residual_binding_is_string() {
+    let src = r#"type Method =
+  | Get
+  | Other(name: String)
+
+function parseMethod(of: String): Method {
+  match of {
+    "GET" => return Get,
+    other => return Other(name: other),
+  }
+}
+"#;
+    let pos = position_of(src, "other =>");
+    let text = hover_session("file:///tmp/hover_match.ono", src, pos);
+    assert!(
+        text.contains("other") && text.contains("String"),
+        "expected other: String, got: {text}"
+    );
+}
+
+#[test]
+fn hover_function_param_is_annotated_type() {
+    let src = r#"function parseMethod(of: String): String {
+  return of
+}
+"#;
+    // Hover on the use of `of` in the body.
+    let pos = position_of(src, "return of");
+    let pos = Position {
+        line: pos.line,
+        character: pos.character + "return ".len() as u32,
+    };
+    let text = hover_session("file:///tmp/hover_param.ono", src, pos);
+    assert!(
+        text.contains("String"),
+        "expected String for param `of`, got: {text}"
+    );
+}
+
+#[test]
+fn hover_local_let_is_int() {
+    let src = r#"function main(): Int {
+  let x = 1
+  return x
+}
+"#;
+    let pos = position_of(src, "x = 1");
+    let text = hover_session("file:///tmp/hover_let.ono", src, pos);
+    assert!(
+        text.contains("x") && text.contains("Int"),
+        "expected x: Int, got: {text}"
+    );
+}
+
+#[test]
+fn hover_keyword_still_works() {
+    let src = "function add(a: Int, b: Int): Int {\n  return a + b\n}\n";
+    let pos = position_of(src, "function");
+    let text = hover_session("file:///tmp/hover_kw.ono", src, pos);
+    assert!(
+        text.contains("function") && text.contains("Declare"),
+        "expected keyword docs, got: {text}"
+    );
+}
+
+#[test]
+fn hover_top_level_function_still_works() {
+    let src =
+        "function add(a: Int, b: Int): Int {\n  return a + b\n}\nlet total = add(a: 1, b: 2)\n";
+    // Hover on `add` in the call (same as existing integration test).
+    let pos = position_of(src, "add(a:");
+    let text = hover_session("file:///tmp/hover_fn.ono", src, pos);
+    assert!(
+        text.contains("function add") || text.contains("add"),
+        "expected hover for add, got: {text}"
+    );
+}
+
+#[test]
+fn hover_module_name_is_not_call_result_type() {
+    // `string` in `string.length(...)` must not hover as `Int` (the call result).
+    let src = r#"import "ono:string"
+
+export function f(of: String): Int {
+  return string.length(of: of)
+}
+"#;
+    let pos = position_of(src, "string.length");
+    let text = hover_session("file:///tmp/hover_mod.ono", src, pos);
+    assert!(
+        !text.contains("Int") || text.contains("module") || text.contains("import"),
+        "module head must not show call result Int alone, got: {text}"
+    );
+    assert!(
+        text.contains("string") && (text.contains("import") || text.contains("module")),
+        "expected module/import hover, got: {text}"
+    );
+}
+
+#[test]
+fn hover_adt_shows_full_constructor_shape() {
+    let src = r#"export type Response =
+  | Response(status: Int, reason: String, contentType: String, body: String)
+
+export function formatResponse(of: Response): String { return of.body }
+"#;
+    // Hover on the type annotation `Response` in the parameter list.
+    let pos = position_of(src, "of: Response");
+    // position_of points at start of needle; advance to the type name.
+    let pos = Position {
+        line: pos.line,
+        character: pos.character + "of: ".len() as u32,
+    };
+    let text = hover_session("file:///tmp/hover_adt.ono", src, pos);
+    assert!(
+        text.contains("type Response")
+            && text.contains("status: Int")
+            && text.contains("reason: String")
+            && text.contains("contentType: String")
+            && text.contains("body: String"),
+        "expected full Response shape, got: {text}"
+    );
+}
+
 #[test]
 fn position_round_trip_ascii() {
     use super::protocol::{byte_to_position, position_to_byte};
@@ -349,7 +549,7 @@ fn multi_file_import_diagnostics_across_open_buffers() {
     let lib_uri = format!("file://{}", lib_path.display());
     let main_uri = format!("file://{}", main_path.display());
     let lib_src = "export function answer(): Int {\n  42\n}\n";
-    let main_src = "import \"./lib\" as lib\nlet x = lib.answer()\n";
+    let main_src = "import \"file:./lib\" as lib\nlet x = lib.answer()\n";
     // Paths need to exist so module-key canonicalize aligns with import resolution.
     std::fs::write(&lib_path, lib_src).unwrap();
     std::fs::write(&main_path, main_src).unwrap();

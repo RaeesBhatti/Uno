@@ -128,7 +128,6 @@ fn is_keyword(name: &str) -> bool {
             | "panic"
             | "assert"
             | "inspect"
-            | "Nil"
             | "true"
             | "false"
             | "from"
@@ -541,6 +540,5 @@ fn collect_type_expr_names(ty: &TypeExpr, name: &str, out: &mut Vec<(u32, u32)>)
             }
             collect_type_expr_names(ret, name, out);
         }
-        TypeExprKind::Nil => {}
     }
 }

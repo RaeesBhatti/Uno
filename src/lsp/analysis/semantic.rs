@@ -89,7 +89,6 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokens {
             | TokenKind::Panic
             | TokenKind::Assert
             | TokenKind::Inspect
-            | TokenKind::Nil
             | TokenKind::True
             | TokenKind::False => TY_KEYWORD,
             TokenKind::Int(_) | TokenKind::Float(_) => TY_NUMBER,
@@ -519,6 +518,5 @@ fn collect_type_roles(ty: &TypeExpr, roles: &mut HashMap<u32, u32>) {
             }
             collect_type_roles(ret, roles);
         }
-        TypeExprKind::Nil => {}
     }
 }
