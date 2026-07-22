@@ -300,7 +300,7 @@ fn extern_member_eol_comments_stay_on_signature() {
         "{out}"
     );
     assert!(out.contains("String // declared as such"), "{out}");
-    assert!(out.contains("Done // `as` rename"), "{out}");
+    assert!(out.contains("String // `as` rename"), "{out}");
     assert!(
         out.contains("String // concrete type at the boundary"),
         "{out}"

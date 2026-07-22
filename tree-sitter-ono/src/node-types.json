@@ -293,6 +293,10 @@
             "named": true
           },
           {
+            "type": "or_pattern",
+            "named": true
+          },
+          {
             "type": "record_pattern",
             "named": true
           },
@@ -1003,6 +1007,10 @@
             "named": true
           },
           {
+            "type": "or_pattern",
+            "named": true
+          },
+          {
             "type": "record_pattern",
             "named": true
           },
@@ -1060,6 +1068,10 @@
           },
           {
             "type": "literal_pattern",
+            "named": true
+          },
+          {
+            "type": "or_pattern",
             "named": true
           },
           {
@@ -2247,6 +2259,10 @@
             "named": true
           },
           {
+            "type": "or_pattern",
+            "named": true
+          },
+          {
             "type": "record_pattern",
             "named": true
           },
@@ -2656,6 +2672,10 @@
           "named": true
         },
         {
+          "type": "or_pattern",
+          "named": true
+        },
+        {
           "type": "record_pattern",
           "named": true
         },
@@ -2938,6 +2958,10 @@
             "named": true
           },
           {
+            "type": "or_pattern",
+            "named": true
+          },
+          {
             "type": "record_pattern",
             "named": true
           },
@@ -3175,6 +3199,88 @@
           },
           {
             "type": "type_identifier",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "or_pattern",
+    "named": true,
+    "fields": {
+      "left": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "as_pattern",
+            "named": true
+          },
+          {
+            "type": "binding_pattern",
+            "named": true
+          },
+          {
+            "type": "constructor_pattern",
+            "named": true
+          },
+          {
+            "type": "list_pattern",
+            "named": true
+          },
+          {
+            "type": "literal_pattern",
+            "named": true
+          },
+          {
+            "type": "or_pattern",
+            "named": true
+          },
+          {
+            "type": "record_pattern",
+            "named": true
+          },
+          {
+            "type": "wildcard_pattern",
+            "named": true
+          }
+        ]
+      },
+      "right": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "as_pattern",
+            "named": true
+          },
+          {
+            "type": "binding_pattern",
+            "named": true
+          },
+          {
+            "type": "constructor_pattern",
+            "named": true
+          },
+          {
+            "type": "list_pattern",
+            "named": true
+          },
+          {
+            "type": "literal_pattern",
+            "named": true
+          },
+          {
+            "type": "or_pattern",
+            "named": true
+          },
+          {
+            "type": "record_pattern",
+            "named": true
+          },
+          {
+            "type": "wildcard_pattern",
             "named": true
           }
         ]
@@ -4093,6 +4199,10 @@
           },
           {
             "type": "literal_pattern",
+            "named": true
+          },
+          {
+            "type": "or_pattern",
             "named": true
           },
           {

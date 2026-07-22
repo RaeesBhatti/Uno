@@ -617,9 +617,11 @@ module.exports = grammar({
         seq("...", field("spread", $._expression))
       ),
 
-    // ── Patterns (§4.5) ────────────────────────────────────────────────
+    // ── Patterns (§4.5 / R-OR-PATTERN) ─────────────────────────────────
+    // Precedence (higher = tighter): as > or (Rust-style). Or is outermost.
     _pattern: ($) =>
       choice(
+        $.or_pattern,
         $.as_pattern,
         $.wildcard_pattern,
         $.binding_pattern,
@@ -627,6 +629,13 @@ module.exports = grammar({
         $.constructor_pattern,
         $.record_pattern,
         $.list_pattern
+      ),
+
+    /// `p | q | …` — arm matches if any alternative matches. Left-assoc.
+    or_pattern: ($) =>
+      prec.left(
+        0,
+        seq(field("left", $._pattern), "|", field("right", $._pattern))
       ),
 
     wildcard_pattern: ($) => $.discard,
@@ -690,6 +699,7 @@ module.exports = grammar({
         seq("...", field("rest", choice($.identifier, $.discard)))
       ),
 
+    /// `p as name` — binds tighter than or-pattern.
     as_pattern: ($) =>
       prec.right(
         1,

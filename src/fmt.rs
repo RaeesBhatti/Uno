@@ -1176,6 +1176,11 @@ fn collect_pattern_carriers(
             }
         }
         PatternKind::As { inner, .. } => collect_pattern_carriers(text, inner, tokens, out),
+        PatternKind::Or(alts) => {
+            for a in alts {
+                collect_pattern_carriers(text, a, tokens, out);
+            }
+        }
         PatternKind::Wildcard
         | PatternKind::Binding(_)
         | PatternKind::Literal(_) => {}
@@ -1992,6 +1997,11 @@ fn collect_pattern_landmarks(text: &str, p: &Pattern, path: &str, lm: &mut Vec<S
         PatternKind::As { inner, name } => {
             collect_pattern_landmarks(text, inner, &format!("{path}.inner"), lm);
             lm.push(landmark(name.span.start, path, "as_name"));
+        }
+        PatternKind::Or(alts) => {
+            for (i, a) in alts.iter().enumerate() {
+                collect_pattern_landmarks(text, a, &format!("{path}.alt.{i}"), lm);
+            }
         }
         _ => {}
     }

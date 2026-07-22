@@ -210,6 +210,16 @@ impl<'a> Printer<'a> {
             PatternKind::As { inner, name } => {
                 self.measure_flat_pattern(inner) + 4 + name.name.chars().count()
             }
+            PatternKind::Or(alts) => {
+                let mut w = 0usize;
+                for (i, a) in alts.iter().enumerate() {
+                    if i > 0 {
+                        w += 3; // ` | `
+                    }
+                    w += self.measure_flat_pattern(a);
+                }
+                w
+            }
         }
     }
 

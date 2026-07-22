@@ -3458,6 +3458,18 @@ impl<'a> Printer<'a> {
                 self.push_str(&name.name)?;
                 self.indent = indent_before;
             }
+            PatternKind::Or(alts) => {
+                // `pat | pat | …` with spaces around `|` (R-OR-PATTERN).
+                for (i, alt) in alts.iter().enumerate() {
+                    if i > 0 {
+                        let prev_end = alts[i - 1].span.end;
+                        let indent_before = self.indent;
+                        self.emit_infix_op_with_trivia(prev_end, alt.span.start, "|")?;
+                        self.indent = indent_before;
+                    }
+                    self.emit_pattern(alt)?;
+                }
+            }
         }
         Ok(())
     }

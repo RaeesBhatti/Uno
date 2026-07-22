@@ -125,7 +125,7 @@
 ; Builtin type names (still types; themes may restyle)
 ((type_identifier) @type.builtin
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|Done)$"))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$"))
 
 ; ── Types (explicit type positions) ─────────────────────────────────────
 (type_declaration name: (type_identifier) @type)

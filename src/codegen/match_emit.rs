@@ -140,6 +140,17 @@ pub(crate) fn match_condition(scrut: &str, pattern: &Pattern) -> String {
             }
         }
         PatternKind::As { inner, .. } => match_condition(scrut, inner),
+        // Or-pattern: match if any alternative matches (R-OR-PATTERN).
+        PatternKind::Or(alts) => {
+            let parts: Vec<String> = alts
+                .iter()
+                .map(|a| {
+                    let c = match_condition(scrut, a);
+                    format!("({c})")
+                })
+                .collect();
+            parts.join(" || ")
+        }
     }
 }
 
@@ -232,6 +243,119 @@ fn bind_pattern_into(scrut: &str, pattern: &Pattern, out: &mut Vec<String>) {
                 js_ident(&name.name)
             ));
             bind_pattern_into(scrut, inner, out);
+        }
+        PatternKind::Or(alts) => {
+            // Bindings from the successful alternative. Checker requires the
+            // same names across alts; emit an IIFE that tries each alt and
+            // returns a binding record, then unpack.
+            //
+            // Binding-free or-patterns (string/nullary literals) need no
+            // bindings — skip. With bindings: try each alt in order and
+            // assign from the first that matches.
+            let has_bindings = alts.iter().any(pattern_has_bindings);
+            if !has_bindings {
+                return;
+            }
+            // Collect the shared binding names from the first alt.
+            let mut names = Vec::new();
+            collect_binding_names(&alts[0], &mut names);
+            if names.is_empty() {
+                return;
+            }
+            // For each name, emit: const x = (() => { if (c0) { …; return v0; }
+            // else if (c1) { …; return v1; } … })();
+            // Simpler approach: nested if/else that sets locals.
+            // Use a block with let assignments via a temp object.
+            let tmp = format!("__or{}", out.len());
+            out.push(format!("let {tmp};"));
+            for (i, alt) in alts.iter().enumerate() {
+                let cond = match_condition(scrut, alt);
+                let kw = if i == 0 { "if" } else { "else if" };
+                out.push(format!("{kw} ({cond}) {{"));
+                // Bind this alt's variables into the temp object.
+                let mut alt_binds = Vec::new();
+                bind_pattern_into(scrut, alt, &mut alt_binds);
+                out.push(format!("  {tmp} = {{}};"));
+                for line in &alt_binds {
+                    // `const name = …;` → assign onto tmp.
+                    if let Some(rest) = line.strip_prefix("const ") {
+                        if let Some((name, rhs)) = rest.split_once(" = ") {
+                            let rhs = rhs.trim_end_matches(';');
+                            out.push(format!("  {tmp}.{name} = {rhs};"));
+                        }
+                    }
+                }
+                out.push("}".into());
+            }
+            for name in &names {
+                out.push(format!(
+                    "const {} = {tmp}.{};",
+                    js_ident(name),
+                    js_ident(name)
+                ));
+            }
+        }
+    }
+}
+
+fn pattern_has_bindings(pat: &Pattern) -> bool {
+    let mut names = Vec::new();
+    collect_binding_names(pat, &mut names);
+    !names.is_empty()
+}
+
+fn collect_binding_names(pat: &Pattern, out: &mut Vec<String>) {
+    match &pat.kind {
+        PatternKind::Wildcard | PatternKind::Literal(_) => {}
+        PatternKind::Binding(name) => {
+            if !out.iter().any(|n| n == name) {
+                out.push(name.clone());
+            }
+        }
+        PatternKind::Ctor(ctor) => {
+            for arg in &ctor.args {
+                match arg {
+                    CtorPatternArg::Named { pattern, .. } | CtorPatternArg::Bare(pattern) => {
+                        collect_binding_names(pattern, out);
+                    }
+                }
+            }
+        }
+        PatternKind::Record(rec) => {
+            for f in &rec.fields {
+                match f {
+                    RecordFieldPattern::Pun(n) => {
+                        if !out.iter().any(|x| x == &n.name) {
+                            out.push(n.name.clone());
+                        }
+                    }
+                    RecordFieldPattern::Named { pattern, .. } => {
+                        collect_binding_names(pattern, out);
+                    }
+                }
+            }
+        }
+        PatternKind::List(list) => {
+            for el in &list.elements {
+                collect_binding_names(el, out);
+            }
+            if let Some(ListRest::Binding(n)) = &list.rest {
+                if !out.iter().any(|x| x == &n.name) {
+                    out.push(n.name.clone());
+                }
+            }
+        }
+        PatternKind::As { inner, name } => {
+            if !out.iter().any(|x| x == &name.name) {
+                out.push(name.name.clone());
+            }
+            collect_binding_names(inner, out);
+        }
+        PatternKind::Or(alts) => {
+            // Names are the same across alts; collect from first.
+            if let Some(first) = alts.first() {
+                collect_binding_names(first, out);
+            }
         }
     }
 }

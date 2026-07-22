@@ -126,7 +126,7 @@ let tagged = sql`select * from ${table}`
 functions
 ==================
 
-export async function main(): Task<Done, String> {
+export async function main(): Task<Int, String> {
   Ok(true)
 }
 
@@ -647,6 +647,71 @@ function demo(x: Option<Int>, r: { a: Int }, xs: List<Int>): Int {
           body: (integer))))))
 
 ==================
+or-patterns
+==================
+
+function demo(scheme: String, m: Method): Int {
+  match scheme {
+    "ftp" | "http" | "https" => 1,
+    _ => 0,
+  }
+  match m {
+    Get | Head => 1,
+    _ => 0,
+  }
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier)))
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (match_expression
+        value: (identifier)
+        (match_arm
+          pattern: (or_pattern
+            left: (or_pattern
+              left: (literal_pattern
+                (string
+                  (string_content)))
+              right: (literal_pattern
+                (string
+                  (string_content))))
+            right: (literal_pattern
+              (string
+                (string_content))))
+          body: (integer))
+        (match_arm
+          pattern: (wildcard_pattern
+            (discard))
+          body: (integer)))
+      (match_expression
+        value: (identifier)
+        (match_arm
+          pattern: (or_pattern
+            left: (constructor_pattern
+              name: (type_identifier))
+            right: (constructor_pattern
+              name: (type_identifier)))
+          body: (integer))
+        (match_arm
+          pattern: (wildcard_pattern
+            (discard))
+          body: (integer))))))
+
+==================
 lambdas
 ==================
 
@@ -713,7 +778,7 @@ extern and test
 
 extern "./dom-shim.js" {
   function querySelector(selector: String): Option<Element>
-  function setText as shimSetText(node: Element, text: String): Done
+  function setText as shimSetText(node: Element, text: String): String
 }
 
 test "inactive users are excluded" {

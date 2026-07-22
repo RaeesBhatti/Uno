@@ -78,7 +78,7 @@ pub enum ImportKind {
     Plain,
     /// `import "ono:option" as opt` (§11.1) — binds a module name.
     Alias(LowerName),
-    /// `import { type Account, Circle } from "file:./geo/shapes"` (§11.1) — types
+    /// `import { type Account, Circle } from "file:./geo/shapes.ono"` (§11.1) — types
     /// marked `type`, constructors plain; never functions.
     Named(Vec<ImportItem>),
 }
@@ -211,7 +211,7 @@ pub struct ExternDecl {
     pub fns: Vec<ExternFn>,
 }
 
-/// §12.2 — one extern signature, `function setText as shimSetText(...): Done`.
+/// §12.2 — one extern signature, e.g. `function setText as shimSetText(...): Int`.
 /// The return type is REQUIRED: an extern declaration is a trusted assertion
 /// and must be written in full (DECISIONS.md).
 #[derive(Debug, Clone, PartialEq)]
@@ -229,7 +229,8 @@ pub struct ExternFn {
     pub return_type: TypeExpr,
 }
 
-/// §13.1 — `test "name" { … }`; `async` marks a `() => Task<Done, E>` body.
+/// §13.1 — `test "name" { … }`; body returns any success payload (same shapes
+/// as main). `async` marks a Task-returning body.
 /// Parsed and type-checked but never run (scope cut, DECISIONS.md).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestDecl {
@@ -578,6 +579,11 @@ pub enum PatternKind {
         inner: Box<Pattern>,
         name: LowerName,
     },
+    /// `p | q | …` — or-pattern; arm matches if any alternative matches
+    /// (R-OR-PATTERN / §4.5). Always `len >= 2`. Alternatives must bind the
+    /// same names with unifiable types (Rust-style). Lowest precedence among
+    /// pattern forms (`as` binds tighter).
+    Or(Vec<Pattern>),
 }
 
 /// §4.5 — literal patterns; Float's absence is the point.
@@ -963,6 +969,11 @@ fn strip_pattern(p: &mut Pattern) {
         PatternKind::As { inner, name } => {
             strip_pattern(inner);
             strip_lower(name);
+        }
+        PatternKind::Or(alts) => {
+            for a in alts {
+                strip_pattern(a);
+            }
         }
     }
 }

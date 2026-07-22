@@ -16,15 +16,41 @@ impl<'a> Parser<'a> {
     /// Recursive entry point for pattern syntax (§4.5). Wrapped in
     /// `with_depth` — the ONE shared nesting counter (R-M2-18), same shape
     /// as `type_expr`.
+    ///
+    /// Or-patterns are outermost (R-OR-PATTERN / Rust-style):  
+    /// `pattern = as_pattern ('|' as_pattern)+` when `|` is present.
+    /// `as` binds tighter than `|`, so `"a" | "b" as x` is `"a" | ("b" as x)`.
     pub(crate) fn pattern(&mut self) -> PResult<Pattern> {
         let span = self.peek().span;
-        self.with_depth(span, |p| p.pattern_inner())
+        self.with_depth(span, |p| p.pattern_or())
+    }
+
+    /// Top-level pattern form: one or more `as`-patterns separated by `|`.
+    /// Single `|` only — `||` is the expression operator and is not consumed.
+    fn pattern_or(&mut self) -> PResult<Pattern> {
+        let first = self.pattern_as()?;
+        if !matches!(self.peek().kind, TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let mut alts = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            alts.push(self.pattern_as()?);
+        }
+        let span = Span {
+            file: alts[0].span.file,
+            start: alts[0].span.start,
+            end: alts.last().map(|a| a.span.end).unwrap_or(alts[0].span.end),
+        };
+        Ok(Pattern {
+            span,
+            kind: PatternKind::Or(alts),
+        })
     }
 
     /// Primary pattern plus a single optional `as name` suffix (§4.5).
     /// UpperIdent is handled here (mirroring `type_expr_inner`'s Named arm)
     /// so deep ctor nesting has the same frame depth as deep type nesting.
-    fn pattern_inner(&mut self) -> PResult<Pattern> {
+    fn pattern_as(&mut self) -> PResult<Pattern> {
         let primary = match &self.peek().kind {
             TokenKind::UpperIdent(_) => {
                 let ctor_name = self.expect_upper("as a constructor pattern")?;
@@ -616,6 +642,95 @@ mod tests {
                 }
             }
             other => panic!("expected As, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pattern_or_string_literals() {
+        let p = pattern_of(r#""ftp" | "http" | "https""#);
+        match &p.kind {
+            PatternKind::Or(alts) => {
+                assert_eq!(alts.len(), 3);
+                match &alts[0].kind {
+                    PatternKind::Literal(PatternLit::Str(s)) => assert_eq!(s, "ftp"),
+                    other => panic!("expected Str ftp, got {other:?}"),
+                }
+                match &alts[1].kind {
+                    PatternKind::Literal(PatternLit::Str(s)) => assert_eq!(s, "http"),
+                    other => panic!("expected Str http, got {other:?}"),
+                }
+                match &alts[2].kind {
+                    PatternKind::Literal(PatternLit::Str(s)) => assert_eq!(s, "https"),
+                    other => panic!("expected Str https, got {other:?}"),
+                }
+            }
+            other => panic!("expected Or, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pattern_or_nullary_ctors() {
+        let p = pattern_of("Get | Head | Options");
+        match &p.kind {
+            PatternKind::Or(alts) => {
+                assert_eq!(alts.len(), 3);
+                for (i, name) in ["Get", "Head", "Options"].iter().enumerate() {
+                    match &alts[i].kind {
+                        PatternKind::Ctor(c) => {
+                            assert_eq!(c.ctor.name, *name);
+                            assert!(c.args.is_empty());
+                        }
+                        other => panic!("expected Ctor {name}, got {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected Or, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pattern_or_as_binds_tighter() {
+        // `"a" | "b" as x` ≡ `"a" | ("b" as x)` (Rust-style precedence).
+        let p = pattern_of(r#""a" | "b" as x"#);
+        match &p.kind {
+            PatternKind::Or(alts) => {
+                assert_eq!(alts.len(), 2);
+                assert!(matches!(
+                    alts[0].kind,
+                    PatternKind::Literal(PatternLit::Str(_))
+                ));
+                match &alts[1].kind {
+                    PatternKind::As { inner, name } => {
+                        assert_eq!(name.name, "x");
+                        assert!(matches!(
+                            inner.kind,
+                            PatternKind::Literal(PatternLit::Str(_))
+                        ));
+                    }
+                    other => panic!("expected As on right alt, got {other:?}"),
+                }
+            }
+            other => panic!("expected Or, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pattern_or_payload_ctors() {
+        let p = pattern_of("Some(x) | Some(x)");
+        match &p.kind {
+            PatternKind::Or(alts) => {
+                assert_eq!(alts.len(), 2);
+                for alt in alts {
+                    match &alt.kind {
+                        PatternKind::Ctor(c) => {
+                            assert_eq!(c.ctor.name, "Some");
+                            assert_eq!(c.args.len(), 1);
+                        }
+                        other => panic!("expected Ctor Some, got {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected Or, got {other:?}"),
         }
     }
 

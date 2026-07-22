@@ -1460,7 +1460,7 @@ mod tests {
         let out = parse_src(
             r#"import "ono:list"
 import "ono:option" as opt
-import { type A, B } from "file:./geo/shapes"
+import { type A, B } from "file:./geo/shapes.ono"
 "#,
         );
         assert!(
@@ -1479,7 +1479,7 @@ import { type A, B } from "file:./geo/shapes"
             other => panic!("expected Alias, got {other:?}"),
         }
 
-        assert_eq!(out.module().imports[2].path.value, "file:./geo/shapes");
+        assert_eq!(out.module().imports[2].path.value, "file:./geo/shapes.ono");
         match &out.module().imports[2].kind {
             ImportKind::Named(items) => {
                 assert_eq!(items.len(), 2);
