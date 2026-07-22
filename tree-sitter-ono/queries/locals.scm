@@ -1,4 +1,4 @@
-; Locals (optional) — scopes and definitions for local highlighting
+; Local scopes / definitions (optional — used by some query predicates)
 
 (source_file) @local.scope
 (function_declaration) @local.scope

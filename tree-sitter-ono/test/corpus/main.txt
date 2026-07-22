@@ -55,7 +55,7 @@ let pi = 3.14
 let sci = 6.02e23
 let yes = true
 let no = false
-let nothing = Nil
+let yes2 = true
 let greeting = "hello\nworld"
 
 ---
@@ -84,7 +84,7 @@ let greeting = "hello\nworld"
     value: (boolean))
   (let_declaration
     name: (identifier)
-    value: (nil))
+    value: (boolean))
   (let_declaration
     name: (identifier)
     value: (string
@@ -126,8 +126,8 @@ let tagged = sql`select * from ${table}`
 functions
 ==================
 
-export async function main(): Task<Nil, String> {
-  Ok(Nil)
+export async function main(): Task<Done, String> {
+  Ok(true)
 }
 
 function add(x: Int, y: Int): Int {
@@ -143,14 +143,15 @@ function add(x: Int, y: Int): Int {
     return_type: (type_constructor
       name: (type_identifier)
       arguments: (type_arguments
-        (nil)
+        (type_constructor
+          name: (type_identifier))
         (type_constructor
           name: (type_identifier))))
     body: (block
       (call_expression
         function: (type_identifier)
         arguments: (arguments
-          value: (nil)))))
+          value: (boolean)))))
   (function_declaration
     name: (identifier)
     parameters: (parameter_list
@@ -712,7 +713,7 @@ extern and test
 
 extern "./dom-shim.js" {
   function querySelector(selector: String): Option<Element>
-  function setText as shimSetText(node: Element, text: String): Nil
+  function setText as shimSetText(node: Element, text: String): Done
 }
 
 test "inactive users are excluded" {
@@ -749,7 +750,8 @@ test "inactive users are excluded" {
           name: (identifier)
           type: (type_constructor
             name: (type_identifier))))
-      return_type: (nil)))
+      return_type: (type_constructor
+        name: (type_identifier))))
   (test_declaration
     name: (string
       (string_content))

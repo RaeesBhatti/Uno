@@ -83,10 +83,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -194,10 +190,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -377,10 +369,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -490,10 +478,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -657,10 +641,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -789,10 +769,6 @@
           "named": true
         },
         {
-          "type": "nil",
-          "named": true
-        },
-        {
           "type": "optional_field_access",
           "named": true
         },
@@ -915,10 +891,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -978,10 +950,6 @@
         "types": [
           {
             "type": "function_type",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -1155,10 +1123,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "record_type",
             "named": true
           },
@@ -1246,10 +1210,6 @@
         "types": [
           {
             "type": "function_type",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -1341,10 +1301,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -1427,10 +1383,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "record_type",
             "named": true
           },
@@ -1465,10 +1417,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "record_type",
             "named": true
           },
@@ -1485,10 +1433,6 @@
       "types": [
         {
           "type": "function_type",
-          "named": true
-        },
-        {
-          "type": "nil",
           "named": true
         },
         {
@@ -1578,10 +1522,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -1778,10 +1718,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -1908,10 +1844,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -2028,10 +1960,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -2120,10 +2048,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "record_type",
             "named": true
           },
@@ -2170,10 +2094,6 @@
         "types": [
           {
             "type": "function_type",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -2244,10 +2164,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -2349,10 +2265,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "record_type",
             "named": true
           },
@@ -2420,10 +2332,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -2543,10 +2451,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -2654,10 +2558,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -2783,10 +2683,6 @@
           "named": true
         },
         {
-          "type": "nil",
-          "named": true
-        },
-        {
           "type": "string",
           "named": true
         }
@@ -2855,10 +2751,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -2969,10 +2861,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -3126,10 +3014,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -3258,10 +3142,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -3366,10 +3246,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -3441,10 +3317,6 @@
         "types": [
           {
             "type": "function_type",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -3536,10 +3408,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -3652,10 +3520,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -3775,10 +3639,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -3880,10 +3740,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -3996,10 +3852,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -4136,10 +3988,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -4297,10 +4145,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "record_type",
             "named": true
           },
@@ -4374,10 +4218,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -4544,10 +4384,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -4681,10 +4517,6 @@
             "named": true
           },
           {
-            "type": "nil",
-            "named": true
-          },
-          {
             "type": "optional_field_access",
             "named": true
           },
@@ -4775,10 +4607,6 @@
           "named": true
         },
         {
-          "type": "nil",
-          "named": true
-        },
-        {
           "type": "record_type",
           "named": true
         },
@@ -4829,10 +4657,6 @@
           },
           {
             "type": "function_type",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -4937,10 +4761,6 @@
           },
           {
             "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "nil",
             "named": true
           },
           {
@@ -5229,10 +5049,6 @@
   {
     "type": "match",
     "named": false
-  },
-  {
-    "type": "nil",
-    "named": true
   },
   {
     "type": "panic",

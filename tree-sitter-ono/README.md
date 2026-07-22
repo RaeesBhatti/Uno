@@ -4,12 +4,17 @@ Tree-sitter grammar for the [Ono](../ono-spec.md) programming language.
 
 Provides parsing + query files for editor support (Zed, Neovim, Helix, etc.).
 
+**Zed:** the monorepo extension at `../zed-extension/languages/ono/` must keep
+the same query files as `queries/` here (copy after edits). Pin
+`../zed-extension/extension.toml` `[grammars.ono].rev` to this repo’s `HEAD`
+after any **parser** commit.
+
 ## Layout
 
 ```
 tree-sitter-ono/
   grammar.js          # language grammar
-  queries/            # editor queries
+  queries/            # editor queries (source of truth)
     highlights.scm
     brackets.scm
     indents.scm

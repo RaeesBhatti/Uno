@@ -122,8 +122,6 @@ module.exports = grammar({
 
     boolean: (_) => choice("true", "false"),
 
-    nil: (_) => "Nil",
-
     // Templates (§2.3). The literal always starts with a backtick so it never
     // conflicts with field access. Tagged forms are `expr` + template, like JS.
     template: ($) =>
@@ -300,7 +298,7 @@ module.exports = grammar({
 
     // ── Types ──────────────────────────────────────────────────────────
     _type: ($) =>
-      choice($.nil, $.type_constructor, $.record_type, $.function_type),
+      choice($.type_constructor, $.record_type, $.function_type),
 
     type_constructor: ($) =>
       prec.right(
@@ -551,7 +549,6 @@ module.exports = grammar({
         $.float,
         $.string,
         $.boolean,
-        $.nil,
         $.identifier,
         $.type_identifier
       ),
@@ -636,7 +633,7 @@ module.exports = grammar({
 
     binding_pattern: ($) => field("name", $.identifier),
 
-    literal_pattern: ($) => choice($.integer, $.string, $.boolean, $.nil),
+    literal_pattern: ($) => choice($.integer, $.string, $.boolean),
 
     constructor_pattern: ($) =>
       prec.right(

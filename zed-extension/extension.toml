@@ -17,7 +17,7 @@ language = "Ono"
 # update `rev` below to `git rev-parse HEAD`.
 [grammars.ono]
 repository = "file:///Users/raeesbhatti/Projects/Ono/tree-sitter-ono"
-rev = "e99cc6c3086e71eeceb543cf21970dc5e266b2c3"
+rev = "ec24f4b5509004bbe98f6c7949a71fde619919d4"
 
 # Future publish (remote grammar once tree-sitter-ono is published):
 # [grammars.ono]

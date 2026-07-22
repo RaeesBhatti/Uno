@@ -1,4 +1,4 @@
-; Indent rules for Zed
+; Auto-indent rules for Zed
 
 (_ "[" "]" @end) @indent
 (_ "{" "}" @end) @indent

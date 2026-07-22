@@ -164,10 +164,6 @@
         }
       ]
     },
-    "nil": {
-      "type": "STRING",
-      "value": "Nil"
-    },
     "template": {
       "type": "SEQ",
       "members": [
@@ -1189,10 +1185,6 @@
     "_type": {
       "type": "CHOICE",
       "members": [
-        {
-          "type": "SYMBOL",
-          "name": "nil"
-        },
         {
           "type": "SYMBOL",
           "name": "type_constructor"
@@ -2799,10 +2791,6 @@
         },
         {
           "type": "SYMBOL",
-          "name": "nil"
-        },
-        {
-          "type": "SYMBOL",
           "name": "identifier"
         },
         {
@@ -3192,10 +3180,6 @@
         {
           "type": "SYMBOL",
           "name": "boolean"
-        },
-        {
-          "type": "SYMBOL",
-          "name": "nil"
         }
       ]
     },

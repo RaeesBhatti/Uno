@@ -9,6 +9,10 @@ Full language support is delivered as:
 | Zed extension | `zed-extension/` |
 | Design docs / refs | `.context/zed-ono/` |
 
+**Query source of truth:** `tree-sitter-ono/queries/*.scm` — keep
+`zed-extension/languages/ono/` copies identical (except extension-only
+`injections.scm` / `overrides.scm` / `config.toml`).
+
 ## Install (dev)
 
 1. Build the compiler:
@@ -38,17 +42,35 @@ The extension resolves `ono` as:
 ## Features
 
 ### Tree-sitter (editor structure)
-- Syntax highlighting, brackets, indents, outline, textobjects, locals, overrides
-- Multi-line continuations: leading `|>` / `|?>`, leading-`|` ADT constructors, match arms across newlines (corpus-tested)
+
+- Syntax highlighting (keywords refined, constructors in value position, modules,
+  builtins, pipes/calls)
+- Brackets (incl. quotes with rainbow exclude), indents, outline, textobjects, locals
+- Multi-line continuations: leading `|>` / `|?>`, leading-`|` ADT constructors,
+  match arms across newlines (corpus-tested)
 
 ### LSP (`ono lsp`)
+
 - Diagnostics (typecheck + parse/lex), multi-file via open buffers + on-disk imports
+  (including platform packages under `lib/`)
+- Import schemes: `ono:…` (stdlib), `nodejs:…` (platform), `file:./…` (user modules)
 - Format document (`ono fmt` semantics)
-- Hover, go-to-definition, document symbols
+- **Hover with type-at-position** (locals, params, match bindings, expressions —
+  from the checker, not only top-level decls)
+- Go-to-definition, document symbols
 - Completion (keywords + locals), signature help
 - References, rename (prepare + workspace edits)
 - Code actions (conservative quick-fixes from clear diagnostic hints)
 - Semantic tokens (full document)
+
+### After language changes
+
+```bash
+cargo build --release
+cd tree-sitter-ono && git rev-parse HEAD   # pin in zed-extension/extension.toml if grammar changed
+cd zed-extension && cargo build --release --target wasm32-wasip2
+# Zed: reinstall dev extension + language server restart
+```
 
 ## Smoke tests
 
@@ -56,18 +78,29 @@ The extension resolves `ono` as:
 # Grammar
 cd tree-sitter-ono && npx tree-sitter test
 
+# Keep queries in sync (should be silent)
+for f in highlights brackets indents locals outline textobjects; do
+  diff -q tree-sitter-ono/queries/$f.scm zed-extension/languages/ono/$f.scm
+done
+
 # LSP handshake
 BODY='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}'
 LEN=$(printf %s "$BODY" | wc -c | tr -d ' ')
 printf "Content-Length: %s\r\n\r\n%s" "$LEN" "$BODY" | ono lsp
 
-# Compiler suite (includes 16 LSP unit tests)
+# Compiler suite (includes LSP unit tests; currently 21 under lsp::)
 cargo test --lib lsp
 cargo test
 ```
 
 ## Known gaps
-- Grammar models §2.4 *continuation* (pipes, ADT `|`, match arms) but not Keep-mode *termination* — statement-adjacent forms may parse more liberally than the compiler (see `tree-sitter-ono/grammar.js` header).
-- No debugger / test runner integration (await M6 / `ono test`).
-- Extension grammar `rev` must be bumped after grammar commits (`cd tree-sitter-ono && git rev-parse HEAD`).
+
+- Grammar models §2.4 *continuation* (pipes, ADT `|`, match arms) but not
+  Keep-mode *termination* — statement-adjacent forms may parse more liberally
+  than the compiler (see `tree-sitter-ono/grammar.js` header).
+- No debugger or `ono test` runner integration in the editor.
+- Extension grammar `rev` must be bumped after grammar **parser** commits
+  (`cd tree-sitter-ono && git rev-parse HEAD`). Query-only changes live under
+  `languages/ono/` (and should match `tree-sitter-ono/queries/`); reinstall or
+  reload the dev extension after query edits.
 - Publishing to the Zed extension gallery is intentionally out of scope for now.
