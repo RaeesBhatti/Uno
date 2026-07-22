@@ -1,0 +1,2 @@
+import "file:./does_not_exist_m7"
+let x = 1

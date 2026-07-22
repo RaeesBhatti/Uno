@@ -1,0 +1,12 @@
+import "ono:list"
+import "ono:log"
+
+function add(left: Int, right: Int): Int { return left + right }
+
+export function main(): Done {
+  let xs = [1, 2, 3]
+  let sum = xs |> list.fold(from: 0, with: (acc, n) => add(left: acc, right: n))
+  assert sum == 6
+  log.info(message: "pipes labels ok")
+  return done()
+}

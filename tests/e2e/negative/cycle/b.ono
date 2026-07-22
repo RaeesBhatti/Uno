@@ -1,0 +1,2 @@
+import "file:./a"
+let y = 2

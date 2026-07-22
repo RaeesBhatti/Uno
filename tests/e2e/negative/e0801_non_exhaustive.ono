@@ -1,0 +1,5 @@
+function f(x: Bool): Int {
+  match x {
+    true => return 1,
+  }
+}

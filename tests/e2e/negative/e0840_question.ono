@@ -1,0 +1,4 @@
+function f(): Int {
+  let r: Result<Int, String> = Ok(1)
+  return r?
+}

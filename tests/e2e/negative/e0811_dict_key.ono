@@ -1,0 +1,1 @@
+function f(d: Dict<Float, Int>): Int { return 0 }

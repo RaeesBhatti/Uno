@@ -1,0 +1,4 @@
+function f(): Bool {
+  let handlers = { onClick: (x: Int) => done() }
+  return handlers == handlers
+}

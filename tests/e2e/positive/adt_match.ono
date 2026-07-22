@@ -1,0 +1,19 @@
+import "ono:log"
+
+type Plan =
+  | Free
+  | Pro(seats: Int)
+
+function seatsOf(p: Plan): Int {
+  match p {
+    Free => return 0,
+    Pro(seats) => return seats,
+  }
+}
+
+export function main(): Done {
+  assert seatsOf(p: Free) == 0
+  assert seatsOf(p: Pro(seats: 5)) == 5
+  log.info(message: "adt match ok")
+  return done()
+}

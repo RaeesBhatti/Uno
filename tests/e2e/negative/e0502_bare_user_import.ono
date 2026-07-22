@@ -1,0 +1,3 @@
+// Bare name without scheme — must be ono: / nodejs: / file:
+import "http"
+export function main(): Done { return done() }

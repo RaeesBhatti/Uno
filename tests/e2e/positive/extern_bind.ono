@@ -1,0 +1,21 @@
+// Extern signatures typecheck and emit as import binds (R-M7 e2e).
+// `shim.js` beside this file is copied/available for node via the e2e out dir.
+extern "./shim.js" {
+  function identity(of: Int): Int
+}
+
+function doubleLocal(of: Int): Int { return of * 2 }
+
+// Keep identity in the module surface so emit includes the extern import.
+function maybe(useForeign: Bool, n: Int): Int {
+  if (useForeign) {
+    return identity(of: n)
+  } else {
+    return doubleLocal(of: n)
+  }
+}
+
+export function main(): Done {
+  assert maybe(useForeign: false, n: 21) == 42
+  return done()
+}

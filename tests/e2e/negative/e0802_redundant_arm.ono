@@ -1,0 +1,6 @@
+function f(x: Int): Int {
+  match x {
+    _ => return 0,
+    1 => return 1,
+  }
+}
