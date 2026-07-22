@@ -984,7 +984,22 @@ product-visible choices that production formatter code may depend on.
   from 0) plus a rest arm with catch-all fixed elements (or a top-level
   catch-all). Abstract types outside their home accept only catch-alls;
   inside home the underlying type's patterns apply. Shape-ctor presence fully
-  covers that constructor (subset field match always succeeds).
+  covers that constructor (subset field match always succeeds). Or-patterns
+  flatten to their alternatives before coverage (R-OR-PATTERN).
+
+- **R-OR-PATTERN (or-patterns `p | q` in match arms):** restored after the
+  0.2 deletion. Surface form is `|` between patterns only (match-arm
+  position; not `let` / parameters; no comma multi-case). Precedence matches
+  Rust: or is outermost among pattern forms; `as` binds tighter, so
+  `"a" | "b" as x` parses as `"a" | ("b" as x)`. AST is
+  `PatternKind::Or(Vec<Pattern>)` with `len >= 2`. Binding rule (Rust-style):
+  every alternative must bind the **same set of names** with unifiable types;
+  `Some(x) | None` and `Some(x) | Some(y)` are errors (E0401). Exhaustiveness
+  treats an or-arm as covering the union of its alternatives. Codegen:
+  condition is the disjunction of alt conditions; bindings come from the
+  successful alternative (binding-free alts need no extra emit). Formatter
+  prints ` | ` between alternatives. Tree-sitter: `or_pattern` left-assoc at
+  prec 0 under `_pattern`.
 
 - **R-M5-3 (`?` is Result-only at the operand):** per §7.2, `expr?` requires
   `expr : Result<T, E>` (not bare `Task` — await first, R-M4-2). Propagation
@@ -1076,32 +1091,32 @@ product-visible choices that production formatter code may depend on.
   Node's API. Resolution: `import "nodejs/…"` loads `<lib_root>/nodejs/….ono`
   (`ONO_LIB` or workspace `lib/`). Emit nests lib modules under
   `out/<lib-relative>.mjs` and copies sibling `*.mjs` shims next to the emit
-  product (never overwriting the emitted module). **Minimal TCP surface only**
-  this pass: `listen`, `port`, `close`, `onData`, `write`, `end`, types
-  `Conn` / `Listener` / `NetError`. Host handles are **abstract types**
-  (§3.4) over a private brand ADT (R-NO-DYNAMIC). Opacity is the module
-  boundary; the shim supplies real Node objects under extern trust.
-  Single-ctor `NetError` is tag-free `{ message }` in JS; `Result` uses
-  `{ tag: "Ok"|"Err", value }`. Out of scope here: `nodejs/http`,
+  product (never overwriting the emitted module). **Minimal TCP surface:**
+  `listen`, `port`, `close`, `onData`, `read`, `write`, `end`, `destroy`, types
+  `Conn` / `Listener` / `NetError` / `Handled`. Host handles are **abstract
+  types** (§3.4) over a private brand ADT (R-NO-DYNAMIC). Opacity is the
+  module boundary; the shim supplies real Node objects under extern trust.
+  Single-ctor `NetError` is tag-free `{ message }` in JS; `Result` /
+  `Option` use `{ tag: "Ok"|"Err"|"Some"|"None", value? }`. `read` is
+  pull-based: `Task<Option<String>, NetError>` (Promise of Result, R-M6-1);
+  at most one outstanding read per Conn. Out of scope here: `nodejs/http`,
   `std/fs` migration, `--target` flags.
 
-- **R-HTTP11-1 (HTTP framing in Ono; net is TCP-only; app extern for buffer+clock):**
+- **R-HTTP11-1 (HTTP framing in Ono; net is TCP-only; pull-read buffer loop):**
   All HTTP/1.1 protocol logic for `examples/http_server` lives in pure Ono
   (`http.ono`): header-block end detection, Content-Length / Transfer-Encoding
   body sizing, Host rules, keep-alive policy, routing, status generation,
   limits. `nodejs:net` is **TCP only** (`listen` / `port` / `close` / `onData` /
-  `write` / `end`) and must not parse HTTP, hold a protocol buffer, or expose
-  a clock. Mutable accumulation across `data` events (Ono has no Cell) and
-  wall-clock `Date` live in an **example-local** Option B module
-  `examples/http_server/io.ono` + `io_shim.mjs`: generic `onBufferStep(of,
-  step)` over an app-owned string buffer, plus thin `httpDate()`
-  (`Date.toUTCString()`). The step callback returns pure `BufferStep`
-  instructions (`Wait` | `Respond(data, consume, close)` | `Close` | `Die`);
-  the io shim only appends chunks, calls `step`, writes bytes, slices
-  `consume`, and ends/destroys — zero HTTP. Rationale: keep the platform Node
-  trust surface minimal and reusable (echo server uses net alone); every
-  framing decision is greppable Ono with invalid states unrepresentable at
-  the type boundary (`Feed` / `BufferStep` ADTs).
+  `read` / `write` / `end` / `destroy`) and must not parse HTTP, hold a protocol
+  buffer, or expose a clock. Buffering is pure Ono: `main.ono` runs an async
+  `serveConn(conn, buf: String)` loop — `http.feed(buf)` → on `NeedMore` await
+  `net.read`, append, recurse; on `Message`/`Reject` write and `dropPrefix`
+  (string slice) for keep-alive; on `Kill` `net.destroy`. No app-local
+  `io.ono` / `io_shim.mjs`. Date header uses a fixed placeholder string in
+  main (no wall clock in net). Rationale: platform trust surface stays
+  reusable (echo still uses `onData` alone); every framing decision is
+  greppable Ono (`Feed` ADT); invalid buffer/step states are unrepresentable
+  because the buffer is just `String` parameters, not a mutable Cell.
 
 ## Dependencies
 
@@ -1132,8 +1147,8 @@ product-visible choices that production formatter code may depend on.
 See `.context/type-system-align/PLAN.md` for full plan.
 
 - **R-ALIGN-1:** No `Nil` unit type or value.
-- **R-ALIGN-2:** Empty success = abstract Bool brand (true-only); `std/done` for entry/FFI only.
-- **R-ALIGN-3:** `main`/`test` return `Done` | `Result<Done,E>` | `Task<Done,E>`.
+- **R-ALIGN-2:** Empty success = **domain nullary ADT** when needed (`Logged`, `Written`, …), not Bool brand. Ambient `Done` removed by **R-NO-DONE**.
+- **R-ALIGN-3:** `main`/`test` return any success payload `T` | `Result<T,E>` | `Task<T,E>` (**R-NO-DONE**).
 - **R-ALIGN-4:** `if` without `else` is a type error.
 - **R-ALIGN-5:** Builtins add `UInt`, `Bytes`; fixed widths in `std/u8`…`std/i32`.
 - **R-ALIGN-6:** Arithmetic closed per carrier; `String+String` for `+`; no cross-carrier ops.
@@ -1157,14 +1172,142 @@ absolute (`/…`) filesystem paths. `import "http"` is E0502; use `import "./htt
 ## R-IMPORT-SCHEME — Import schemes ono: / nodejs: / file: (2026-07-21)
 
 All imports use a URI-like scheme:
-- `ono:list`, `ono:web/http` — language packages (internal keys remain `std/…`, `web/…`)
+- `ono:list` — portable language packages only (internal key `std/list`)
 - `nodejs:net` — Node platform packages under `lib/nodejs/`
-- `file:./http`, `file:../x`, `file:/abs` — user modules only
+- `file:./http.ono`, `file:../x.ono`, `file:/abs/mod.ono` — user modules only;
+  the `.ono` extension is **required** (no implicit suffix)
 
-Bare `std/…`, `nodejs/…`, `./…`, or `http` are E0502.
+Bare `std/…`, `nodejs/…`, `./…`, or `http` are E0502. Nested `ono:web/…` is invalid.
+
+## R-NO-HOST-STD — No host I/O under `ono:` (2026-07-21)
+
+Removed from the language stdlib table and runtime:
+
+- `std/fs` / `ono:fs`
+- `std/timer` / `ono:timer`
+- `web/http` / `ono:web/http`
+
+`ono:*` is **portable** only (data, decode, log, done, fixed-width, …).
+Host capabilities use **`nodejs:*`** (e.g. `nodejs:net`) or user **`extern`**.
+§17 showcase (`tests/fixtures/spec17.ono`) is pure portable std + json/decode.
 
 ## R-RETURN-REQUIRED — Function bodies must return (2026-07-21)
 
 `function` and `test` bodies must end with `return` (or `panic`) on every control-flow
 path. The last expression of a block is not the function result. Lambdas still use
 body-as-value (no `return`). Self-tail form is `return self(...)`.
+
+## R-URL-1 — Pure Ono WHATWG URL subset (2026-07-21)
+
+`lib/url/` is a **pure Ono** implementation of a coherent subset of the WHATWG
+URL Standard (basic URL parser, host parser/serializer, percent-encode sets,
+URL serializer). No JS / Node imports inside `lib/url/*`.
+
+- **Placement:** `lib/url/{percent,host,url}.ono`; apps import
+  `file:…/lib/url/url.ono`.
+- **No IDNA:** non-ASCII domains fail; domains are ASCII-lowercased only.
+- **ASCII-first percent coding:** encode sets use ASCII tables; `%HH` decode
+  expands only ASCII bytes (no multi-byte UTF-8 reassembly).
+- **HTTP:** `examples/http_server` uses `url.parseRequestTarget` for
+  origin-form / absolute-form / `*`; Host header policy stays in HTTP code.
+- **Deferred:** full UTS46, form-urlencoded, origin, blob:, public suffix,
+  complete file: Windows drive matrix — see `lib/url/README.md`.
+
+Rationale: request-target and path handling should share one URL model with the
+rest of the language surface, without pulling a JS URL implementation into the
+trust boundary of pure protocol code.
+
+## R-URL-2 — No pure proposition returns in `lib/url` (2026-07-21)
+
+Functions in `lib/url/**/*.ono` must not return a pure proposition:
+
+- No `Bool` return type
+- No 2-ctor type whose only meaning is true/false of a predicate name
+  (`Yes|No`, `In|Out`, `Member|NonMember`, …)
+
+Prefer encode/parse results, multi-arm ADTs that drive different actions, or
+`Option`/`Result` with a used payload. Parameters that were `Bool` flags become
+domain ADTs as **parameters** (`FragmentPolicy`, `HostParseMode`). Scheme
+consequences that would be 2-nullary ADTs are **inlined** at call sites (or
+returned as `Option` / multi-arm kinds / `EncodeSet`), not as function results
+that are pure 2-nullary ADTs — see **R-NO-PROP**.
+
+Internal parser **fields** may still use `Bool` state bits. Stdlib predicates
+are banned under **R-NO-PROP** (use `length == 0`, `match`, Option filter, etc.).
+
+Rationale: proposition returns force callers into if/else on truth; encoding
+the consequence in the return type shifts decisions left and keeps invalid
+states unrepresentable at call sites.
+
+## R-NO-PROP — Functions must not return pure propositions (2026-07-22)
+
+**Law:** A function’s result type must not be a pure proposition.
+
+1. Result type must not be `Bool` after expansion (including abstract types whose
+   equation is `Bool`).
+2. **Structural 2-nullary ADTs** are pure propositions when used as a **result**:
+   an ADT with **exactly two constructors, both nullary** — any names
+   (`Yes|No`, `Close|KeepAlive`, `IncludeFragment|ExcludeFragment`, …).
+   **Parameters, fields, and locals** of such types remain allowed.
+   Wrappers are not peeled: `Result<HttpVersion, E>` / `Option<T>` stay OK
+   (top-level result is not the 2-nullary ADT). Payload-bearing two-ctor sums
+   (`Left(Int)|Right(Int)`) and multi-arm / single-nullary ADTs are not banned.
+3. **Bool remains** for `if` conditions, relational/logical operators, match on
+   Bool, `Decoder<Bool>`, and record **fields**.
+4. **Lambdas are functions:** a lambda typed as `(…) -> Bool` or
+   `(…) -> TwoNullary` is E0410. HOFs must not demand `(T) -> Bool`.
+5. **Empty success** is a **domain nullary ADT** (or opaque non-Bool brand),
+   not abstract Bool and **not** ambient `Done`: `Logged`, `Written`,
+   `Handled`, `DivisionByZero`, module-local tokens like `Cancelled`.
+
+Error: **E0410** — `function must not return a pure proposition`.
+
+Stdlib (breaking):
+
+| Old | New |
+|-----|-----|
+| `string.isEmpty` / `list.isEmpty` | removed; use `length == 0` |
+| `list.filter(where: (T)->Bool)` | `list.filter(where: (T)->Option<T>)` |
+| `list.contains` / `set.contains` → Bool | `list.find` / `set.find` → `Option<T>` |
+| `option.isSome` / `result.isOk` | removed; use `match` |
+| `std/bool` not/and/or | removed (operators remain) |
+| `float.isNaN` | removed |
+| `refine.*InRange` → Bool | → `Option` of the value |
+
+Runtime: nullary ADTs emit `{ tag: "Name" }`. `assert` returns the left operand
+of a comparison (or `true` for a bare Bool condition) — no ambient unit.
+
+## R-NO-DONE — No ambient empty-success type (2026-07-22)
+
+There is **no** ambient unit / empty-success type (`Done`, `Nil`, `Unit`, `Void`).
+No `std/done`, no `done()`, no prelude `Done` ctor.
+
+- **`main` / `test`:** any success payload — `() => T`, `() => Result<T, E>`, or
+  `() => Task<T, E>` (async requires `Task`). Prefer domain-meaningful values
+  (`Ok("listening")`, `Ok(0)`, …), not a universal token.
+- **`assert`:** checks a Bool condition; type is the left operand of a comparison
+  (pass-through), else `Bool`.
+- **Domain tokens stay module-local** when an effect needs a named proof of
+  progress (`Logged`, `Written`, `Handled`, `timer.Cancelled`, …).
+- Do **not** reintroduce soft units or Yes|No/Bool returns to fill the gap.
+
+
+## R-NO-NULLARY-FN — Parameter-less functions are values (2026-07-22)
+
+A `function` with **zero parameters** is illegal (**E0411**), except:
+
+- **`export function main`** (entry point; may be nullary)
+- **`extern` signatures** (host APIs may be nullary)
+
+Ono has no app-side mutable state; a nullary pure function is a constant.
+Write a module-level `let` instead:
+
+```ono
+// banned
+function routeOptions(): Response { return Response(…) }
+
+// required
+let routeOptions: Response = Response(…)
+```
+
+Calls become value uses: `routeOptions` not `routeOptions()`.

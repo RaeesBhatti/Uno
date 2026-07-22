@@ -16,9 +16,9 @@ JSON layering.*
   Multi-way choice is **declared ADTs** only (nominal, tagged, matched).
 - **Language carriers:** `Bool`, `Int`, `UInt`, `Float`, `String`, `Never`,
   `Bytes`. Fixed widths (`U8`…`I32`) are abstract types in std.
-- **Empty success:** abstract brands over `Bool` (true-only APIs); `std/done`
-  for entry points / tests / FFI shims. `main` returns `Done` |
-  `Result<Done, E>` | `Task<Done, E>`.
+- **Empty success:** domain nullary ADT tokens (`Logged`, `Written`, …) when
+  a named proof is needed — **no** ambient `Done`/`std/done` (R-NO-DONE).
+  `main` returns any `T` | `Result<T, E>` | `Task<T, E>`.
 - **`if` requires `else`.** There is no unit-typed one-armed `if`.
 
 ## 1. Goals
@@ -33,8 +33,9 @@ JSON layering.*
 4. **Userland depth** — refinements (`Port`, `Percentage`, `UserId`,
    `Deleted`) are ordinary abstract types, not language extensions.
 5. **Functional pressure** — APIs name outcomes. Absence is `Option`;
-   failure is `Result`; empty success is a **brand over `Bool`** (true-only
-   API), not a universal unit and not an empty ADT.
+   failure is `Result`; empty success is a **domain nullary ADT** token
+   (`Logged`, …) when named, not a universal unit and not a Bool brand
+   (R-NO-PROP / R-NO-DONE).
 6. **Sums are declared, not structural** — multi-way data is an ADT you name
    and `match`; not an untagged `Int | String`.
 
@@ -123,7 +124,8 @@ function label(b: Bool): String {
 }
 ```
 
-`std/bool` provides operations on `Bool` (and/or/not, …).
+Logical operators `!` / `&&` / `||` are language primitives. Functions must not
+return `Bool` (R-NO-PROP / E0410); use conditions at the call site.
 
 ### 4.2 Other primitives
 
@@ -146,47 +148,51 @@ A universal unit type lets APIs type-check without modeling outcomes
 |------|-----|
 | Optional value of type `T` | `Option<T>` |
 | Success with payload `T`, or error `E` | `Result<T, E>` |
-| Success with **no** payload, or error `E` | `Result<Proof, E>` where `Proof` is abstract over **`Bool`**, API only mints `true` |
-| Side-effecting operation | Return a **named proof**, an updated value, `Result`, or `Option` — not void |
-| `main` / process entry | e.g. `Result<ExitOk, ExitErr>` or `Task<…, …>` with named proofs — not `Nil` |
+| Success with **no** payload, or error `E` | `Result<Proof, E>` where `Proof` is a **nullary ADT** token |
+| Side-effecting operation | Return a **named token**, an updated value, `Result`, or `Option` — not void |
+| `main` / process entry | e.g. `Result<T, E>` or `Task<T, E>` for any payload `T` — not `Nil`/`Done` |
 | Unreachable / diverging | `Never` |
 
-**Empty success is a brand over `Bool` (true-only), not a singleton type and not
-an empty ADT.**
+**Empty success is a nullary ADT (or opaque non-Bool brand), not abstract Bool.**
+Functions must not return pure propositions (`Bool` / Bool-equation abstract /
+structural 2-nullary ADTs such as `Yes|No` or `Close|KeepAlive`) — see R-NO-PROP
+/ E0410. Params/fields/locals of 2-nullary types remain OK. **Bool is for
+conditions**, not APIs.
 
 ```ts
 // deleted.ono
-export type Deleted = Bool
+export type Deleted =
+  | Deleted
 
-export function deleted(): Deleted { true }   // inside: Bool ≡ Deleted; only true
+export function deleted(): Deleted { Deleted }
 
-// written.ono
-export type Written = Bool
+// written.ono — std/fs uses the same shape
+export type Written =
+  | Written
 
-export function written(): Written { true }
+export function written(): Written { Written }
 
 function save(doc: Doc): Result<Deleted, IoError> { … }
 function write(path: Path, bytes: Bytes): Result<Written, IoError> { … }
 
-// Deleted and Written do not unify outside their modules
-// Runtime both erase to JS true
+// Deleted and Written do not unify
+// Runtime: { tag: "Deleted" } / { tag: "Written" }
 ```
 
 Why this shape:
 
-- **`Bool` stays one type** — aligned with Rust / Gleam / Zig; no singleton lattice.
-- **Abstract `type Deleted = Bool`** makes the proof *nominal*; only the home
-  module mints values (and it only ever uses `true`).
-- **Erasure is `true`** — readable JS.
-- Do **not** export a constructor that accepts arbitrary `Bool` if `false` would
-  be meaningless.
+- **`Bool` stays one type** for conditions and comparisons — not a proof carrier.
+- **Nullary ADTs name the outcome**; home modules mint the only inhabitant.
+- **Erasure is a frozen tag object** — readable JS, matchable if needed.
+- Do **not** return `Bool` from a function (E0410); do not return any ADT with
+  exactly two nullary constructors (E0410 — structural 2-nullary ADTs).
 
-**Discouraged:** nullary empty ADTs used only as unit (`type Deleted = Deleted`);
-overloading `Option` as void; `Result<Bool, E>` for “done” when callers could
-pass `false`.
+**Discouraged:** abstract `type X = Bool` for empty success; `Result<Bool, E>`
+for “done”. Domain 2-ctors (`Close|KeepAlive`) may be **params/locals**, not
+function results.
 
 **FFI:** A JS function that returns `undefined` is shimmed into Ono as a
-**named proof**, `Result`, or `Option` at the boundary—not imported as
+**named token**, `Result`, or `Option` at the boundary—not imported as
 `Nil`. The trust surface stays the `extern` block and its shim.
 
 ## 5. Sums: ADTs only — no anonymous unions
@@ -443,10 +449,10 @@ function load(id: UserId): Result<Option<User>, IoError> { … }
 ```
 
 Std effect-style helpers that would have returned unit now return a small
-proof brand over `Bool`, or the affected value, e.g.:
+nullary ADT token, or the affected value, e.g.:
 
 ```text
-log.info(…)  →  type Logged = Bool (true-only brand)
+log.info(…)  →  type Logged = | Logged   (nullary ADT; R-NO-PROP)
 ```
 
 Mutable accumulation (buffers, sockets) lives in **platform shims**, not Ono

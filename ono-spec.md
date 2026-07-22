@@ -1,6 +1,14 @@
 # The Ono Language Specification
 
-*Draft 0.13 — 2026-07-21. Supersedes draft 0.10. "Ono" remains a working title.*
+*Draft 0.15 — 2026-07-22. Supersedes draft 0.14. "Ono" remains a working title.*
+
+*Changes from 0.14, in brief: **Nullary functions are illegal** except `main` and
+`extern` signatures (**E0411** / R-NO-NULLARY-FN). A parameter-less pure body is a
+module `let` value, not a function.*
+
+*Changes from 0.13, in brief: **Host I/O is not language stdlib.** Removed `std/fs`,
+`std/timer`, and `web/http` from the builtin table and runtime. `ono:*` is portable
+only; host APIs use `nodejs:*` or user `extern`. Nested `ono:web/…` is illegal.*
 
 *Changes from 0.11, in brief: **Imports use schemes** `ono:`, `nodejs:`, and `file:` (replacing bare `std/…`, `nodejs/…`, and bare/`./` path forms).*
 
@@ -10,14 +18,15 @@ platform handles (`extern` / abstract types). Streaming accumulation is a
 platform concern (e.g. `onDataUntil`), not app-side cells.*
 
 *Changes from 0.9, in brief: **`Nil` is removed.** There is no unit type or
-value. Empty success is a **Bool brand** (true-only API); `std/done` provides
-`Done` / `done()` for entry points, tests, and FFI shims. `main` /
-`test` return `Done` | `Result<Done, E>` | `Task<Done, E>`. **`if` always
-requires `else`.** Language carriers add **`UInt`** and **`Bytes`**; fixed
-widths live in `std/u8`…`std/i32`. Effect APIs return domain proofs or
-payloads (`Logged`, `Written`, `Handled`), not unit.
-`DivisionByZero` is abstract over `Bool`. Normative companion:
-`docs/type-system.md`.*
+value. **R-NO-DONE:** no ambient empty-success type (`Done` / `done()` / `std/done`).
+`main` / `test` return any success payload `T` | `Result<T, E>` | `Task<T, E>`.
+Domain nullary ADTs (`Logged`, `Written`, `Handled`, module-local tokens) stay
+where a named proof of progress is needed. **`if` always requires `else`.**
+Language carriers add **`UInt`** and **`Bytes`**; fixed widths live in
+`std/u8`…`std/i32`. `DivisionByZero` is a nullary ADT. **R-NO-PROP:** functions
+must not return pure propositions (`Bool` / Bool-equation abstract / structural
+2-nullary ADTs such as `Yes|No` or `Close|KeepAlive`) — E0410. Params of
+2-nullary types OK. Normative companion: `docs/type-system.md`.*
 
 *Changes from 0.8, in brief: **`Dynamic` is removed.** Opacity is abstract types
 (§3.4) and ADTs only. Wire data is `JsonValue` + decoders (`decode.parse` takes
@@ -144,7 +153,7 @@ true  false                               // Bool
 sql`select * from ${table}`               // tagged template — tag named at the site
 [1, 2, 3]                                 // List
 { x: 1.0, y: 2.0 }                        // record
-// no unit value — empty success is a Bool brand (`done()`, `logged()`, …)
+// no unit value — empty success is a domain nullary ADT (Logged, …) or a real payload
 ```
 
 `1` is always `Int`; `1.0` is always `Float`. There are no polymorphic numeric
@@ -234,7 +243,7 @@ their operands are exempt from the labeling rule the way operator operands are.
 | Type | Companion module | Semantics |
 |---|---|---|
 | `Bool` | `std/bool` | `true` / `false` |
-| `Int` | `std/int` | JS safe-integer semantics: integral values in ±(2⁵³−1), stored as JS numbers. Literals outside the range are a **compile error**. Overflow at runtime **panics** (checked adds — the compiler elides checks it can prove safe). `/` truncates toward zero; `/` and `%` by zero **panic** (division by zero is a bug; use `int.dividedBy(of: a, by: b) : Result<Int, DivisionByZero>` when it isn't — `std/int` exports `type DivisionByZero = Bool` abstractly, with `divisionByZero` as its exported true-only value). Integral literals are always `Int` (never `UInt`). |
+| `Int` | `std/int` | JS safe-integer semantics: integral values in ±(2⁵³−1), stored as JS numbers. Literals outside the range are a **compile error**. Overflow at runtime **panics** (checked adds — the compiler elides checks it can prove safe). `/` truncates toward zero; `/` and `%` by zero **panic** (division by zero is a bug; use `int.dividedBy(of: a, by: b) : Result<Int, DivisionByZero>` when it isn't — `std/int` exports nullary ADT `DivisionByZero` with value `divisionByZero`). Integral literals are always `Int` (never `UInt`). |
 | `UInt` | `std/uint` | Safe integer ≥ 0 (same JS number carrier). No bare integral literal of this type — use `uint.fromInt` / `uint.from`. Arithmetic is closed: `UInt` op `UInt` only. |
 | `Float` | `std/float` | IEEE-754 double. `0.0 / 0.0` is `NaN`; `1.0 / 0.0` is `Infinity`. `float.nan`, `float.infinity` are provided; there are no NaN/Infinity literals. |
 | `String` | `std/string` | The JS string type. `string.length` and all `std/string` functions count **Unicode code points** unless a function's doc says otherwise; `string.utf16Length` exposes the raw JS length for FFI work. Strings are immutable. |
@@ -493,7 +502,7 @@ type — a block that ends in `let` alone is ill-typed). `if` is an expression;
 
 ```ts
 let label = if (n > 0) { "positive" } else { "non-positive" }
-if (verbose) { log.info(message: "starting") } else { done() }
+if (verbose) { log.info(message: "starting") } else { log.debug(message: "quiet") }
 ```
 
 Evaluation is strict, left-to-right, everywhere: function arguments (in their
@@ -569,7 +578,7 @@ independently marked; `|>` and `|?>` mix freely, and a `|>` after an
 Option-carrying stage pipes the `Option` itself:
 
 ```ts
-maybeTimer |?> timer.cancel                                   // Option<Timer> → Option<Done>
+maybeTimer |?> timer.cancel                                   // Option<Timer> → Option<Cancelled>
 document.query(selector: "#save") |?> element.on(event: Click, handler: save)
 config.port |?> net.validatePort |?> net.connect            // flattening: stays Option<Conn>
 ```
@@ -582,7 +591,7 @@ config.port |?> net.validatePort |?> net.connect            // flattening: stays
 match user.plan {
   Free                        => showUpgradeBanner(),
   Pro(seats) if seats > 10    => showEnterprisePitch(),
-  Pro(_)                      => done(),
+  Pro(_)                      => 0,
 }
 ```
 
@@ -600,12 +609,20 @@ Free                    nullary constructor
 []  [x]  [x, ...rest]   list: exact or head/rest; rest takes a binding or `_`,
                         last position only
 p as name               bind the whole value while matching p
+p | q | r               or-pattern — arm matches if any alternative matches
 ```
 
 Rules:
 
 - **Exhaustiveness is required.** Guarded arms (`if …`) never count toward it.
-- No or-patterns, no Float literals (Float equality is too sharp a knife — match
+  Or-patterns cover the union of their alternatives (`"a" | "b"` covers both;
+  `Get | Head` covers both constructors).
+- **Or-patterns** (`p | q`) are outermost among pattern forms: `as` binds
+  tighter, so `"a" | "b" as x` means `"a" | ("b" as x)`. All alternatives of an
+  or-pattern must bind the **same set of names** with unifiable types
+  (Rust-style); `Some(x) | None` is an error because `x` is only on the left.
+  Or-patterns appear only in match-arm position (not `let` / parameters).
+- No Float literals in patterns (Float equality is too sharp a knife — match
   on ranges with guards).
 - Arms are expressions; no fallthrough.
 - `match` on `Int`, `String`, `Bool` requires a wildcard or full coverage (`Bool`
@@ -677,7 +694,7 @@ string.slice(from: 2, of: s, to: 5)        // fields are order-free; formatter n
 http.get("/api/users")                       // ✗ E0711: unlabeled argument
 http.get(url: "/api/users")                  // ✓
 "/api/users" |> http.get                     // ✓ — the pipe is the other spelling
-list.filter(of: users, where: (u) => u.active)   // ✓ even a lone lambda is labeled
+list.filter(of: users, where: (u) => if (u.active) { Some(u) } else { None })
 
 let first  = config.threshold                // collection = variables named for their fields…
 let second = counts |> list.length
@@ -799,7 +816,7 @@ users.filter(where: isActive)
 > a request for an annotation.
 
 ```ts
-users |> list.filter(where: (u) => u.active)      // ✓ filter's signature types u
+users |> list.filter(where: (u) => if (u.active) { Some(u) } else { None })
 let getName = (u) => u.name                       // ✗ receiver type unknown — annotate:
 let getName = (u: { name: String }) => u.name     // ✓
 ```
@@ -857,7 +874,7 @@ name; `?` marks, at the end of a binding, exactly where failure exits.
 ```ts
 match document.query(selector: "#greeting") {
   Some(el) => element.setText(of: el, to: "Hello!"),
-  None     => done(),
+  None     => 0,
 }
 
 document.query(selector: "#greeting") |?> element.setText(to: "Hello!")   // same, when None is fine
@@ -986,10 +1003,11 @@ explicitly via `task.controller()`.
 
 ### 8.5 Entry point
 
-An executable module exports `main`, of type `() => Done`, `() => Result<Done, E>`,
-or `() => Task<Done, E>` (`Done` is the ambient empty-success brand from
-`std/done`; prefer domain brands in libraries). The runtime runs it; an `Err` is
-printed via `inspect` (§10.3) and the process exits with status 1.
+An executable module exports `main`, of type `() => T`, `() => Result<T, E>`,
+or `() => Task<T, E>` for any success payload `T` (R-NO-DONE: no ambient unit).
+The runtime runs it; an `Err` is printed via `inspect` (§10.3) and the process
+exits with status 1. Non-`Err` success values (including bare `T` and `Ok(T)`)
+exit cleanly.
 
 ---
 
@@ -1035,7 +1053,7 @@ message names the offending field path. Normative cases:
 
 So `handlers == handlers` (a record with a function-valued field, §3.2) is rejected
 at compile time with the field path. Generic code that needs equality takes a
-comparison function parameter: `list.contains(of: xs, item: x, comparedWith: eq)`.
+comparison function parameter, or use structural `list.find(of: xs, item: x)`.
 
 ### 10.2 Dict and Set keys
 
@@ -1067,22 +1085,23 @@ One file = one module. Imports are qualified, and types are always imported
 import "ono:list"                            // binds `list` for qualified calls
 import "ono:option" as opt                   // alias binding
 import "nodejs:net"                          // platform package
-import "file:./http"                              // user module — path form required
-import { type Account, Circle, Rect } from "file:./geo/shapes"
+import "file:./http.ono"                              // user module — path form required
+import { type Account, Circle, Rect } from "file:./geo/shapes.ono"
 //        └ types marked `type` ┘  └ constructors, plain ┘   — never functions
 ```
 
 **Import schemes (required):** every import string uses a scheme.
 
-- `ono:<name>` — language packages (`ono:list` maps to the `std/list` signature
-  table and runtime; `ono:web/http` for the web HTTP surface)
+- `ono:<name>` — **portable** language packages only (`ono:list` → `std/list`
+  signature table and runtime). No nested paths (`ono:web/http` is illegal).
 - `nodejs:<name>` — Node platform packages (`nodejs:net` → `lib/nodejs/net.ono`)
-- `file:<path>` — user modules; path must be relative (`file:./http`) or absolute
+- `file:<path>` — user modules; path must be relative (`file:./http.ono`) or absolute,
+  and must include the `.ono` extension (no implicit suffix)
   (`file:/…`)
 
 Bare forms (`std/list`, `./http`, `http`, `nodejs/net`) are illegal (E0502). The
 binder for a plain import is the last path segment (`ono:list` → `list`,
-`file:./http` → `http`).
+`file:./http.ono` → `http`).
 
 **The prelude is closed and memorizable**: the constructors `Some`, `None`, `Ok`,
 `Err`, and the names of the built-in types (§3.1, §3.5) are ambient in every module.
@@ -1158,7 +1177,7 @@ untyped hole.
 extern "./dom-shim.js" {
   function querySelector(selector: String): Option<Element>   // platform type,
   function inputValue(node: InputElement): String             // declared as such
-  function setText as shimSetText(node: Element, text: String): Done  // `as` rename
+  function setText as shimSetText(node: Element, text: String): String  // `as` rename
 }
 
 extern "luxon" {
@@ -1229,11 +1248,14 @@ Data-first throughout — the subject comes first, so values flow through pipes,
 and every written argument's name is call-site syntax (§5.1). Core modules:
 
 ```
-std/bool  std/int  std/float  std/string  std/list  std/dict  std/set
-std/option  std/result  std/task  std/decode  std/json  std/fs
-std/timer  std/regex  std/log  std/test
-web/document  web/element  web/event  web/http  web/storage  web/url
+std/bool  std/int  std/uint  std/float  std/string  std/bytes
+std/list  std/dict  std/set  std/option  std/result  std/task
+std/decode  std/json  std/log  std/refine
+std/u8  std/u16  std/u32  std/i32
 ```
+
+Host I/O is **not** under `std/` / `ono:` (no `fs`, `timer`, or `web/*` in the
+language table). Use `nodejs:*` platform packages or user `extern`.
 
 Conventions (normative):
 
@@ -1250,15 +1272,14 @@ Conventions (normative):
   sentence. Names and labels must read in both, **including the first
   parameter's label**, which appears in plain calls and vanishes in pipes.
   Exemplars, normative for stdlib style:
-  `list.filter(of: xs, where: p)` · `list.map(of: xs, transform: f)` ·
+  `list.filter(of: xs, where: (T)->Option<T>)` · `list.map(of: xs, transform: f)` ·
   `list.sort(of: xs, by: cmp)` · `list.take(of: xs, count: 10)` ·
-  `result.mapErr(of: r, to: f)` · `http.json(of: resp, using: d)` ·
-  `http.get(url: u)` · `fs.read(path: p)` · `document.query(selector: s)` ·
+  `result.mapErr(of: r, to: f)` · `decode.parse(of: j, using: d)` ·
   `string.slice(of: s, from: 2, to: 5)` ·
   `string.replacing(of: s, target: "a", with: "b")` ·
   `option.expect(of: o, because: "…")` — a label like `f:` or `arg:` that names
   the parameter's *kind* instead of its *role* fails review. Generic subjects
-  take `of:`; subjects with a sharper role take its name (`url:`, `path:`).
+  take `of:`; subjects with a sharper role take its name (`path:`, `message:`).
 - **A module that declares an abstract type exports its lifecycle**: the
   constructors-of-sorts (`parse`, `of`), the projections (`toInt`), and **the
   decoder** — outside modules cannot construct, so they cannot decode; an
@@ -1285,17 +1306,9 @@ Conventions (normative):
   `JsonValue` is ordinary data — `match` on it directly when the structure is
   simple, decode it when a shape is expected. (`decode.int` over JSON refines
   a `JsonNumber` with an integrality check, per §3.1's Int semantics.)
-- **The `web/*` modules are spec-typed bindings** (§12.2): they declare the
-  platform's own types — the DOM spec's, the Fetch spec's — as extern
-  assertions, vetted once for everyone. Foreign handles are abstract types over
-  the boundary (`type Element = …` in `web/element`), so a handle's entire
-  surface is its module's exports. Use them as-is, or layer decoders on top
-  where your stakes demand it (§12.1).
-- `web/http`: `http.get(url: String) : Task<Response, HttpError>`; `Response` is
-  an abstract type of `web/http`, read through its exports (`http.json`,
-  `http.text`, `http.status`); `type HttpError = HttpError(kind: HttpErrorKind,
-  message: String)` with `type HttpErrorKind = Network | Timeout | Status(code:
-  Int)` — decoded shape types; the module decodes its own rejections.
+- **Platform packages** (`nodejs:*`, future hosts) are **not** listed here as
+  language stdlib. They are Ono modules with `extern` (Option B wrappers) under
+  `lib/`, resolved by scheme. See §12.2 for the extern trust model.
 
 ### 13.1 Testing
 
@@ -1306,14 +1319,14 @@ test "sorting is stable" {
 }
 ```
 
-A `test` block is checked as the body of an implicit function of type `() => Done`,
-`() => Result<Done, E>`, or — if marked `async` — `() => Task<Done, E>` (the §8.5
-shapes); `?` and `return` target the block. A test **fails on panic or on an `Err`
+A `test` block is checked like `main`: any coherent success payload
+`() => T` / `Result<T, E>` / `Task<T, E>` (async); every path must `return`.
+`?` and `return` target the block. A test **fails on panic or on an `Err`
 result/completion**, printed via `inspect`. When `assert x == y` is rejected
 because the type is incomparable (§10.1), the error suggests comparing a
-projection. Test blocks live next to code, are stripped from non-test builds, and
-run under `ono test`; `std/test` provides matchers and fixtures beyond bare
-`assert`.
+projection. `assert` on a comparison is typed as the left operand (pass-through).
+Test blocks live next to code, are stripped from non-test builds, and run under
+`ono test`.
 
 ---
 
@@ -1336,7 +1349,7 @@ run under `ono test`; `std/test` provides matchers and fixtures beyond bare
   - **single-constructor shape types → tag-free frozen objects**, representationally
     identical to records (nothing to discriminate);
   - `List` → frozen arrays; `Int`/`UInt`/`Float` → numbers; `String` → strings;
-    `Bytes` → `Uint8Array`; Bool brands (e.g. `Done`, `Logged`) → `true`;
+    `Bytes` → `Uint8Array`; nullary ADT tokens (e.g. `Logged`, `Written`) → `{ tag }`;
     There is **no** Ono `Nil` → `undefined` mapping;
     JS `undefined` appears only at raw FFI boundaries.
 - **Self-tail calls** → `while` loops (§5.4). **`?`** → early return. **`match`** →
@@ -1411,12 +1424,12 @@ answer would be a callable abstraction, not aliases).
 
 From the ML/Rust tradition: type classes (pass functions; built-in closed-set
 constraints for operators, `==`, Dict/Set keys, the default template tag) ·
-currying · custom operators · effect tracking · tuples (→ records) · or-patterns
-(deleted in 0.2) · implicit `?`-conversion (`From`) — visible
-`result.mapErr(to: …)` stages are the price · label-carrying function types
-(Swift tried; labels live on declarations only, §5.2) · **transparent newtypes
-and `Deref`-style method inheritance** (→ §3.4: abstraction is the only
-nominal-over-existing mechanism, and the wall has no holes).
+currying · custom operators · effect tracking · tuples (→ records) · implicit
+`?`-conversion (`From`) — visible `result.mapErr(to: …)` stages are the price ·
+label-carrying function types (Swift tried; labels live on declarations only,
+§5.2) · **transparent newtypes and `Deref`-style method inheritance** (→ §3.4:
+abstraction is the only nominal-over-existing mechanism, and the wall has no
+holes). (Or-patterns returned in a later draft — see §4.5 / R-OR-PATTERN.)
 
 From earlier drafts of this language: "fields shadow methods" (0.3) and the
 definition-site collision ban E0621 (0.3–0.5) · `?.`-as-map (→ §6.3 flattening) ·
@@ -1453,7 +1466,7 @@ import "ono:list"
 import "ono:log"
 import "ono:result"
 import "ono:string"
-import "ono:web/http"
+import "ono:json"
 import "ono:decode"
 
 type Row = Row(name: String, active: Bool)
@@ -1463,29 +1476,33 @@ let decodeUsers = decode.list(of: decode.shape(of: Row, fields: {
   active: decode.bool,
 }))
 
-async function fetchNames(): Task<List<String>, String> {
-  let resp  = await http.get(url: "/api/users") |> result.mapErr(to: (e) => `network: ${e.message}`)?
-  let users = resp |> http.json(using: decodeUsers) |> result.mapErr(to: (e) => `bad payload at ${e.path}`)?
-  let names = users
-    |> list.filter(where: (u) => u.active)
+function activeNames(of: List<Row>): List<String> {
+  return of
+    |> list.filter(where: (u) => if (u.active) { Some(u) } else { None })
     |> list.map(transform: (u) => u.name)
     |> list.sort(by: string.compare)
-  Ok(names)
 }
 
-export async function main(): Task<Done, String> {
-  let names = await fetchNames()?
+export function main(): Result<Int, String> {
+  let payload = json.parse(of: "[{\"name\":\"ana\",\"active\":true}]")
+    |> result.mapErr(to: (e) => "json: " + e.message)?
+  let users = payload
+    |> decode.parse(using: decodeUsers)
+    |> result.mapErr(to: (e) => "decode at " + e.path)?
+  let names = activeNames(of: users)
   match names {
-    []       => log.info(message: "nobody's here"),
-    [only]   => log.info(message: `just ${only}`),
-    many     => log.info(message: `${list.length(of: many)} users online`),
+    []       => { log.info(message: "nobody's here"); return Ok(0) },
+    [only]   => { log.info(message: `just ${only}`); return Ok(0) },
+    many     => {
+      log.info(message: `${list.length(of: many)} users online`)
+      return Ok(0)
+    },
   }
-  Ok(done())
 }
 
 test "inactive users are excluded" {
   let out = [Row(name: "ana", active: true), Row(name: "bo", active: false)]
-    |> list.filter(where: (u) => u.active)      // u : Row, from the List<Row>
+    |> list.filter(where: (u) => if (u.active) { Some(u) } else { None })
     |> list.map(transform: (u) => u.name)
   assert out == ["ana"]
 }
@@ -1499,11 +1516,11 @@ no parameter (§3.3); **every written argument is labeled** (§5.1 — `url:`,
 subjects are unwritten; each `?` takes the whole pipeline on its left and
 terminates its binding (§4.3, §7.2); every dot in the program reads a field —
 `u.active` and `u.name` on the shape type `Row`, `e.message` and `e.path` on
-`HttpError` and `DecodeError` (§6.1, §13, §12.1); the template holes `only`
+`DecodeError` (§6.1, §13, §12.1); the template holes `only`
 (String) and `list.length(of: many)` (Int) are accepted by the default tag's
 closed display set (§2.3); **the wire rows rest in a `List`, so the flow/rest
 rule forces their name** — `Row` — and `decode.shape` targets it (§3.2 R2,
 §12.1); the test fixture is a `List<Row>` for the same reason; lambdas are
 typed by the signatures of the functions receiving them (§6.2); `main` matches
-§8.5; the test block is a `() => Done` body whose `assert` compares comparable
+§8.5; the test block returns a real success payload; `assert` compares comparable
 types (§13.1, §10.1).

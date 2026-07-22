@@ -53,7 +53,7 @@ The extension resolves `ono` as:
 
 - Diagnostics (typecheck + parse/lex), multi-file via open buffers + on-disk imports
   (including platform packages under `lib/`)
-- Import schemes: `ono:…` (stdlib), `nodejs:…` (platform), `file:./…` (user modules)
+- Import schemes: `ono:…` (stdlib), `nodejs:…` (platform), `file:./….ono` (user modules; extension required)
 - Format document (`ono fmt` semantics)
 - **Hover with type-at-position** (locals, params, match bindings, expressions —
   from the checker, not only top-level decls)
