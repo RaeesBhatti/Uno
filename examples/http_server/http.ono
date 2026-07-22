@@ -1,17 +1,19 @@
-// Pure HTTP/1.1 helpers — no I/O. Used by main.ono over file:./io + nodejs:net.
+// Pure HTTP/1.1 helpers — no I/O. Used by main.ono over nodejs:net pull-read.
 //
 // Layout:
 //   1. Types
 //   2. Wire constants + limits
-//   3. Public API (feed, parse, format, route, connection policy)
+//   3. Public API (feed, parse, format, route, header helpers)
 //   4. Private parsers / string utilities
 //
 // Framing (header end, Content-Length / TE body sizing, limits) is entirely
-// here. App-local io holds a dumb string buffer and runs BufferStep.
+// here. main.ono holds a pure `buf: String` and drives feed → read/write.
 
 import "ono:string"
 import "ono:int"
 import "ono:list"
+import "ono:result"
+import "file:../../lib/url/url.ono"
 
 // ── 1. Types ───────────────────────────────────────────────────────────
 
@@ -31,24 +33,26 @@ export type HttpVersion =
 
 export type Header = Header(name: String, value: String)
 
-export type Request = Request(
-  method: Method,
-  version: HttpVersion,
-  path: String,
-  query: String,
-  headers: List<Header>,
-  body: String,
-  host: Option<String>,
-)
+export type Request =
+  | Request(
+    method: Method,
+    version: HttpVersion,
+    path: String,
+    query: String,
+    headers: List<Header>,
+    body: String,
+    host: Option<String>,
+  )
 
-export type Response = Response(
-  status: Int,
-  reason: String,
-  contentType: String,
-  body: String,
-  contentLength: Int,
-  extraHeaders: List<Header>,
-)
+export type Response =
+  | Response(
+    status: Int,
+    reason: String,
+    contentType: String,
+    body: String,
+    contentLength: Int,
+    extraHeaders: List<Header>,
+  )
 
 /// Application-level parse failures mapped to HTTP error responses.
 export type ParseError =
@@ -56,12 +60,17 @@ export type ParseError =
   | NotImplemented(message: String)
   | HttpVersionNotSupported(message: String)
 
-/// Pure feed instruction for the dumb app-local buffer (`file:./io`).
-/// main maps these to `io.BufferStep`.
+/// Connection policy after a response (domain ADT). OK as a param/local;
+/// must not be a function result (R-NO-PROP / structural 2-nullary).
+export type Connection =
+  | Close
+  | KeepAlive
+
+/// Pure feed instruction for the connection buffer loop in main.ono.
 export type Feed =
   | NeedMore
   | Message(raw: String, consume: Int)
-  | Reject(response: Response, consume: Int, close: Bool)
+  | Reject(response: Response, consume: Int, connection: Connection)
   | Kill
 
 // ── 2. Wire constants + limits ─────────────────────────────────────────
@@ -113,9 +122,7 @@ export function feed(buf: String): Feed {
 /// Parse a complete raw HTTP/1 message (headers + body as sized by `feed`).
 export function parseMessage(raw: String): Result<Request, ParseError> {
   match indexOf(hay: raw, needle: headerEnd) {
-    None => return Err(
-      BadRequest(message: "incomplete header block\n"),
-    ),
+    None => return Err(BadRequest(message: "incomplete header block\n")),
     Some(headerEndAt) => {
       let head = string.slice(of: raw, from: 0, to: headerEndAt)
       let body = string.slice(
@@ -124,10 +131,7 @@ export function parseMessage(raw: String): Result<Request, ParseError> {
         to: string.length(of: raw),
       )
       match indexOf(hay: head, needle: crlf) {
-        None => return parseRequestLineOnly(
-          line: head,
-          body: body,
-        ),
+        None => return parseRequestLineOnly(line: head, body: body),
         Some(lineEnd) => {
           let line = string.slice(of: head, from: 0, to: lineEnd)
           let headerBlock = string.slice(
@@ -147,19 +151,19 @@ export function parseMessage(raw: String): Result<Request, ParseError> {
 }
 
 /// Map a parse failure to a Response (always Connection: close at the call site).
-export function responseForError(of: ParseError): Response {
-  match of {
-    BadRequest(message) => return textError(
+export function responseForError(err: ParseError): Response {
+  return match err {
+    BadRequest(message) => textError(
       status: 400,
       reason: "Bad Request",
       body: message,
     ),
-    NotImplemented(message) => return textError(
+    NotImplemented(message) => textError(
       status: 501,
       reason: "Not Implemented",
       body: message,
     ),
-    HttpVersionNotSupported(message) => return textError(
+    HttpVersionNotSupported(message) => textError(
       status: 505,
       reason: "HTTP Version Not Supported",
       body: message,
@@ -167,28 +171,27 @@ export function responseForError(of: ParseError): Response {
   }
 }
 
-/// Serialize a response. `close` controls Connection; `date` is an HTTP-date.
+/// Serialize a response. `connection` selects Connection header; `date` is an HTTP-date.
 export function formatResponse(
-  of: Response,
-  close: Bool,
+  response: Response,
+  connection: Connection,
   date: String,
 ): String {
-  let conn = if (close) {
-    "close"
-  } else {
-    "keep-alive"
+  let conn = match connection {
+    Close => "close",
+    KeepAlive => "keep-alive",
   }
-  let statusLine = `HTTP/1.1 ${of.status} ${of.reason}` + crlf
+  let statusLine = `HTTP/1.1 ${response.status} ${response.reason}` + crlf
   let dateLine = "Date: " + date + crlf
   let connLine = "Connection: " + conn + crlf
-  let clLine = "Content-Length: " + int.toString(of: of.contentLength) + crlf
-  let typeLine = if (string.isEmpty(of: of.contentType)) {
+  let clLine = "Content-Length: " + int.toString(of: response.contentLength) + crlf
+  let typeLine = if (string.length(of: response.contentType) == 0) {
     ""
   } else {
-    "Content-Type: " + of.contentType + crlf
+    "Content-Type: " + response.contentType + crlf
   }
-  let extras = formatExtraHeaders(of: of.extraHeaders)
-  return statusLine + dateLine + connLine + typeLine + clLine + extras + crlf + of.body
+  let extras = formatExtraHeaders(headers: response.extraHeaders)
+  return statusLine + dateLine + connLine + typeLine + clLine + extras + crlf + response.body
 }
 
 export function ok(body: String, contentType: String): Response {
@@ -202,70 +205,62 @@ export function ok(body: String, contentType: String): Response {
   )
 }
 
-export function notFound(): Response {
-  return textError(status: 404, reason: "Not Found", body: "not found\n")
-}
+export let notFound: Response = textError(
+  status: 404,
+  reason: "Not Found",
+  body: "not found\n",
+)
 
 export function badRequest(message: String): Response {
   return textError(status: 400, reason: "Bad Request", body: message)
 }
 
-export function methodNotAllowed(): Response {
-  return Response(
-    status: 405,
-    reason: "Method Not Allowed",
-    contentType: textPlain,
-    body: "method not allowed\n",
-    contentLength: string.length(of: "method not allowed\n"),
-    extraHeaders: [Header(name: "Allow", value: allowMethods)],
-  )
-}
+export let methodNotAllowed: Response = Response(
+  status: 405,
+  reason: "Method Not Allowed",
+  contentType: textPlain,
+  body: "method not allowed\n",
+  contentLength: string.length(of: "method not allowed\n"),
+  extraHeaders: [Header(name: "Allow", value: allowMethods)],
+)
+
+let routeOptions: Response = Response(
+  status: 204,
+  reason: "No Content",
+  contentType: "",
+  body: "",
+  contentLength: 0,
+  extraHeaders: [Header(name: "Allow", value: allowMethods)],
+)
 
 /// Case-insensitive header lookup (first match).
-export function getHeader(
-  headers: List<Header>,
-  name: String,
-): Option<String> {
+export function getHeader(headers: List<Header>, name: String): Option<String> {
   return getHeaderFrom(headers: headers, name: name)
 }
 
-/// True when the request asks to close, or HTTP/1.0 without keep-alive.
-export function shouldClose(req: Request): Bool {
-  match getHeader(headers: req.headers, name: "connection") {
-    Some(value) => {
-      if (connectionHasToken(value: value, token: "close")) {
-        return true
-      } else {
-        match req.version {
-          Http11 => return false,
-          Http10 => {
-            if (connectionHasToken(value: value, token: "keep-alive")) {
-              return false
-            } else {
-              return true
-            }
-          },
-        }
-      }
-    },
-    None => match req.version {
-      Http11 => return false,
-      Http10 => return true,
-    },
+/// Some(token) when header `name` is a comma-list containing `token`
+/// (ASCII case-insensitive). Used by callers that decide Connection policy
+/// as a local (2-nullary ADTs must not be function results).
+export function headerHasToken(
+  headers: List<Header>,
+  name: String,
+  token: String,
+): Option<String> {
+  return match getHeader(headers: headers, name: name) {
+    None => None,
+    Some(value) => findToken(value: value, token: token),
   }
 }
 
 /// Route by method + path (query already stripped into Request.query).
 export function handle(req: Request): Response {
-  match req.method {
-    Get => return routeGet(path: req.path),
-    Head => return dropBody(of: routeGet(path: req.path)),
-    Post => return routePost(path: req.path, body: req.body),
-    Options => return routeOptions(),
-    Put => return methodNotAllowed(),
-    Delete => return methodNotAllowed(),
-    Patch => return methodNotAllowed(),
-    Other(name) => return badRequest(message: "unknown method: " + name + "\n"),
+  return match req.method {
+    Get => routeGet(path: req.path),
+    Head => dropBody(response: routeGet(path: req.path)),
+    Post => routePost(path: req.path, body: req.body),
+    Options => routeOptions,
+    Put | Delete | Patch => methodNotAllowed,
+    Other(name) => badRequest(message: "unknown method: " + name + "\n"),
   }
 }
 
@@ -279,7 +274,10 @@ function feedWithHeaders(
   let head = string.slice(of: buf, from: 0, to: headerEndAt)
   match headerFieldsOf(head: head) {
     None => return Kill,
-    Some(headers) => match getHeader(headers: headers, name: "transfer-encoding") {
+    Some(headers) => match getHeader(
+      headers: headers,
+      name: "transfer-encoding",
+    ) {
       Some(_) => {
         // Do not interpret chunked body; deliver headers-only so parse → 501.
         let raw = string.slice(of: buf, from: 0, to: headerBytes)
@@ -307,71 +305,60 @@ function feedWithHeaders(
 
 /// Header fields after the request line; None if the block is malformed.
 function headerFieldsOf(head: String): Option<List<Header>> {
-  match indexOf(hay: head, needle: crlf) {
-    None => return Some([]),
+  return match indexOf(hay: head, needle: crlf) {
+    None => Some([]),
     Some(lineEnd) => {
       let headerBlock = string.slice(
         of: head,
         from: lineEnd + string.length(of: crlf),
         to: string.length(of: head),
       )
-      return parseHeaderBlock(of: headerBlock)
+      match parseHeaderBlock(block: headerBlock) {
+        Ok(headers) => Some(headers),
+        Err(_) => None,
+      }
     },
   }
 }
 
 /// Content-Length for framing: missing → 0; invalid / multiple → None (Kill).
 function contentLengthOf(headers: List<Header>): Option<Int> {
-  match collectHeaderValues(headers: headers, name: "content-length") {
-    [] => return Some(0),
-    [only] => match parseNonNegInt(of: trimOws(of: only)) {
-      None => return None,
-      Some(n) => return Some(n),
-    },
-    _ => return None,
+  return match collectHeaderValues(headers: headers, name: "content-length") {
+    [] => Some(0),
+    [only] => parseNonNegInt(text: trimOws(text: only)),
+    _ => None,
   }
 }
 
 // ── 3c. Routes ─────────────────────────────────────────────────────────
 
 function routeGet(path: String): Response {
-  match path {
-    "/" => return ok(
+  return match path {
+    "/" => ok(
       body: "{\"service\":\"ono-http\",\"ok\":true}\n",
       contentType: jsonType,
     ),
-    "/health" => return ok(body: "ok\n", contentType: textPlain),
-    "/hello" => return ok(body: "hello from Ono\n", contentType: textPlain),
-    _ => return notFound(),
+    "/health" => ok(body: "ok\n", contentType: textPlain),
+    "/hello" => ok(body: "hello from Ono\n", contentType: textPlain),
+    _ => notFound,
   }
 }
 
 function routePost(path: String, body: String): Response {
-  match path {
-    "/echo" => return ok(body: body, contentType: textPlain),
-    _ => return notFound(),
+  return match path {
+    "/echo" => ok(body: body, contentType: textPlain),
+    _ => notFound,
   }
 }
 
-function routeOptions(): Response {
+function dropBody(response: Response): Response {
   return Response(
-    status: 204,
-    reason: "No Content",
-    contentType: "",
+    status: response.status,
+    reason: response.reason,
+    contentType: response.contentType,
     body: "",
-    contentLength: 0,
-    extraHeaders: [Header(name: "Allow", value: allowMethods)],
-  )
-}
-
-function dropBody(of: Response): Response {
-  return Response(
-    status: of.status,
-    reason: of.reason,
-    contentType: of.contentType,
-    body: "",
-    contentLength: of.contentLength,
-    extraHeaders: of.extraHeaders,
+    contentLength: response.contentLength,
+    extraHeaders: response.extraHeaders,
   )
 }
 
@@ -386,9 +373,9 @@ function textError(status: Int, reason: String, body: String): Response {
   )
 }
 
-function formatExtraHeaders(of: List<Header>): String {
+function formatExtraHeaders(headers: List<Header>): String {
   return list.fold(
-    over: of,
+    over: headers,
     from: "",
     with: (acc: String, h: Header) => acc + h.name + ": " + h.value + crlf,
   )
@@ -408,19 +395,15 @@ function parseAfterRequestLine(
   headerBlock: String,
   body: String,
 ): Result<Request, ParseError> {
-  match parseRequestLine(of: line) {
-    Err(e) => return Err(e),
-    Ok(parts) => match parseHeaderBlock(of: headerBlock) {
-      None => return Err(BadRequest(message: "malformed headers\n")),
-      Some(headers) => return finishRequest(
-        method: parts.method,
-        version: parts.version,
-        target: parts.target,
-        headers: headers,
-        body: body,
-      ),
-    },
-  }
+  let parts = parseRequestLine(line: line)?
+  let headers = parseHeaderBlock(block: headerBlock)?
+  return finishRequest(
+    method: parts.method,
+    version: parts.version,
+    target: parts.target,
+    headers: headers,
+    body: body,
+  )
 }
 
 function finishRequest(
@@ -430,50 +413,52 @@ function finishRequest(
   headers: List<Header>,
   body: String,
 ): Result<Request, ParseError> {
-  match getHeader(headers: headers, name: "transfer-encoding") {
-    Some(_) => return Err(
+  let noTe = rejectTransferEncoding(headers: headers)?
+  let clOk = validateContentLength(headers: headers, body: body)?
+  let host = getHeader(headers: headers, name: "host")
+  let hostOk = requireHost(version: version, host: host)?
+  let tq = url.parseRequestTarget(target: target)
+    |> result.mapErr(
+      to: (ignored) => BadRequest(message: "invalid request-target\n"),
+    )?
+  // noTe / clOk / hostOk: empty-success Int proofs from validators (R-NO-DONE).
+  return Ok(
+    Request(
+      method: method,
+      version: version,
+      path: tq.path,
+      query: tq.query,
+      headers: headers,
+      body: body,
+      host: host,
+    ),
+  )
+}
+
+/// TE is recognized but not implemented (501 at parse, framing still headers-only).
+function rejectTransferEncoding(
+  headers: List<Header>,
+): Result<Int, ParseError> {
+  return match getHeader(headers: headers, name: "transfer-encoding") {
+    Some(_) => Err(
       NotImplemented(message: "Transfer-Encoding not implemented\n"),
     ),
-    None => match validateContentLength(headers: headers, body: body) {
-      Err(e) => return Err(e),
-      Ok(_) => {
-        let host = getHeader(headers: headers, name: "host")
-        match requireHost(version: version, host: host) {
-          Err(e) => return Err(e),
-          Ok(_) => match splitTarget(of: target) {
-            None => return Err(
-              BadRequest(message: "invalid request-target\n"),
-            ),
-            Some(tq) => return Ok(
-              Request(
-                method: method,
-                version: version,
-                path: tq.path,
-                query: tq.query,
-                headers: headers,
-                body: body,
-                host: host,
-              ),
-            ),
-          },
-        }
-      },
-    },
+    None => Ok(0),
   }
 }
 
 function requireHost(
   version: HttpVersion,
   host: Option<String>,
-): Result<Done, ParseError> {
-  match version {
-    Http10 => return Ok(done()),
+): Result<Int, ParseError> {
+  return match version {
+    Http10 => Ok(0),
     Http11 => match host {
-      None => return Err(BadRequest(message: "Host header required\n")),
-      Some(h) => if (string.isEmpty(of: h)) {
-        return Err(BadRequest(message: "Host header required\n"))
+      None => Err(BadRequest(message: "Host header required\n")),
+      Some(h) => if (string.length(of: h) == 0) {
+        Err(BadRequest(message: "Host header required\n"))
       } else {
-        return Ok(done())
+        Ok(0)
       },
     },
   }
@@ -482,22 +467,18 @@ function requireHost(
 function validateContentLength(
   headers: List<Header>,
   body: String,
-): Result<Done, ParseError> {
-  match collectHeaderValues(headers: headers, name: "content-length") {
-    [] => return Ok(done()),
-    [only] => match parseNonNegInt(of: trimOws(of: only)) {
-      None => return Err(BadRequest(message: "invalid Content-Length\n")),
+): Result<Int, ParseError> {
+  return match collectHeaderValues(headers: headers, name: "content-length") {
+    [] => Ok(0),
+    [only] => match parseNonNegInt(text: trimOws(text: only)) {
+      None => Err(BadRequest(message: "invalid Content-Length\n")),
       Some(n) => if (n == string.length(of: body)) {
-        return Ok(done())
+        Ok(0)
       } else {
-        return Err(
-          BadRequest(message: "Content-Length does not match body\n"),
-        )
+        Err(BadRequest(message: "Content-Length does not match body\n"))
       },
     },
-    _ => return Err(
-      BadRequest(message: "multiple Content-Length headers\n"),
-    ),
+    _ => Err(BadRequest(message: "multiple Content-Length headers\n")),
   }
 }
 
@@ -508,214 +489,167 @@ function collectHeaderValues(
   return list.fold(
     over: headers,
     from: [],
-    with: (acc: List<String>, h: Header) => if (eqIgnoreAsciiCase(
-      left: h.name,
-      right: name,
-    )) {
-      list.append(item: h.value, onto: acc)
-    } else {
-      acc
+    with: (
+      acc: List<String>,
+      h: Header,
+    ) => match namesEqualIgnoreAsciiCase(left: h.name, right: name) {
+      Some(_) => list.append(item: h.value, onto: acc),
+      None => acc,
     },
   )
 }
 
-type LineParts = LineParts(
-  method: Method,
-  target: String,
-  version: HttpVersion,
-)
+type LineParts = LineParts(method: Method, target: String, version: HttpVersion)
 
-function parseRequestLine(of: String): Result<LineParts, ParseError> {
-  match splitSpace(of: of) {
+function parseRequestLine(line: String): Result<LineParts, ParseError> {
+  return match splitSpace(text: line) {
     [methodToken, targetToken, versionToken] => {
-      if (string.isEmpty(of: methodToken) || string.isEmpty(of: targetToken) || string.isEmpty(
+      if (string.length(of: methodToken) == 0 || string.length(of: targetToken) == 0 || string.length(
         of: versionToken,
-      )) {
-        return Err(BadRequest(message: "malformed request line\n"))
+      ) == 0) {
+        Err(BadRequest(message: "malformed request line\n"))
       } else {
-        match parseVersion(of: versionToken) {
-          Err(e) => return Err(e),
-          Ok(version) => return Ok(
-            LineParts(
-              method: parseMethod(of: methodToken),
-              target: targetToken,
-              version: version,
-            ),
+        let version = parseVersion(token: versionToken)?
+        Ok(
+          LineParts(
+            method: parseMethod(token: methodToken),
+            target: targetToken,
+            version: version,
           ),
-        }
+        )
       }
     },
-    _ => return Err(BadRequest(message: "malformed request line\n")),
+    _ => Err(BadRequest(message: "malformed request line\n")),
   }
 }
 
-function parseVersion(of: String): Result<HttpVersion, ParseError> {
-  match of {
-    "HTTP/1.0" => return Ok(Http10),
-    "HTTP/1.1" => return Ok(Http11),
-    other => return Err(
+function parseVersion(token: String): Result<HttpVersion, ParseError> {
+  return match token {
+    "HTTP/1.0" => Ok(Http10),
+    "HTTP/1.1" => Ok(Http11),
+    other => Err(
       HttpVersionNotSupported(message: "unsupported version: " + other + "\n"),
     ),
   }
 }
 
-function parseMethod(of: String): Method {
-  match of {
-    "GET" => return Get,
-    "POST" => return Post,
-    "PUT" => return Put,
-    "DELETE" => return Delete,
-    "HEAD" => return Head,
-    "OPTIONS" => return Options,
-    "PATCH" => return Patch,
-    other => return Other(name: other),
+function parseMethod(token: String): Method {
+  return match token {
+    "GET" => Get,
+    "POST" => Post,
+    "PUT" => Put,
+    "DELETE" => Delete,
+    "HEAD" => Head,
+    "OPTIONS" => Options,
+    "PATCH" => Patch,
+    other => Other(name: other),
   }
 }
 
-/// Origin-form `/path[?query]`, or `*` for OPTIONS.
-function splitTarget(of: String): Option<{ path: String, query: String }> {
-  if (of == "*") {
-    return Some({ path: "*", query: "" })
+function parseHeaderBlock(block: String): Result<List<Header>, ParseError> {
+  if (string.length(of: block) == 0) {
+    return Ok([])
   } else {
-    let first = charAt(of: of, i: 0)
-    if (first == "/") {
-      match indexOf(hay: of, needle: "?") {
-        None => return Some({ path: of, query: "" }),
-        Some(q) => return Some(
-          {
-            path: string.slice(of: of, from: 0, to: q),
-            query: string.slice(
-              of: of,
-              from: q + 1,
-              to: string.length(of: of),
-            ),
-          },
-        ),
-      }
-    } else {
-      // absolute-form / authority-form not accepted in this demo
-      return None
-    }
-  }
-}
-
-function parseHeaderBlock(of: String): Option<List<Header>> {
-  if (string.isEmpty(of: of)) {
-    return Some([])
-  } else {
-    return parseHeaderLines(
-      of: of,
-      from: 0,
-      acc: [],
-    )
+    return parseHeaderLines(block: block, from: 0, acc: [])
   }
 }
 
 function parseHeaderLines(
-  of: String,
+  block: String,
   from: Int,
   acc: List<Header>,
-): Option<List<Header>> {
-  let len = string.length(of: of)
+): Result<List<Header>, ParseError> {
+  let len = string.length(of: block)
   if (from >= len) {
-    return Some(acc)
+    return Ok(acc)
   } else {
-    match indexOfFrom(hay: of, needle: crlf, from: from) {
+    return match indexOfFrom(hay: block, needle: crlf, from: from) {
       None => {
-        let line = string.slice(of: of, from: from, to: len)
-        if (string.isEmpty(of: line)) {
-          return Some(acc)
+        let line = string.slice(of: block, from: from, to: len)
+        if (string.length(of: line) == 0) {
+          Ok(acc)
         } else {
-          match parseHeaderLine(of: line) {
-            None => return None,
-            Some(h) => return Some(list.append(item: h, onto: acc)),
-          }
+          let h = parseHeaderLine(line: line)?
+          Ok(list.append(item: h, onto: acc))
         }
       },
       Some(at) => {
-        let line = string.slice(of: of, from: from, to: at)
+        let line = string.slice(of: block, from: from, to: at)
         let next = at + string.length(of: crlf)
-        if (string.isEmpty(of: line)) {
+        if (string.length(of: line) == 0) {
           // empty line inside block is malformed (headerEnd already stripped)
-          return None
+          Err(BadRequest(message: "malformed headers\n"))
         } else {
-          match parseHeaderLine(of: line) {
-            None => return None,
-            Some(h) => return parseHeaderLines(
-              of: of,
-              from: next,
-              acc: list.append(item: h, onto: acc),
-            ),
-          }
+          let h = parseHeaderLine(line: line)?
+          parseHeaderLines(
+            block: block,
+            from: next,
+            acc: list.append(item: h, onto: acc),
+          )
         }
       },
     }
   }
 }
 
-function parseHeaderLine(of: String): Option<Header> {
-  match indexOf(hay: of, needle: ":") {
-    None => return None,
+function parseHeaderLine(line: String): Result<Header, ParseError> {
+  return match indexOf(hay: line, needle: ":") {
+    None => Err(BadRequest(message: "malformed headers\n")),
     Some(colon) => {
-      let name = string.slice(of: of, from: 0, to: colon)
-      if (string.isEmpty(of: name) || containsSpaceOrTab(of: name)) {
-        return None
-      } else {
-        let rawValue = string.slice(
-          of: of,
-          from: colon + 1,
-          to: string.length(of: of),
-        )
-        return Some(
-          Header(name: name, value: trimOws(of: rawValue)),
-        )
+      let name = string.slice(of: line, from: 0, to: colon)
+      match indexOfSpaceOrTab(text: name) {
+        Some(_) => Err(BadRequest(message: "malformed headers\n")),
+        None => {
+          if (string.length(of: name) == 0) {
+            Err(BadRequest(message: "malformed headers\n"))
+          } else {
+            let rawValue = string.slice(
+              of: line,
+              from: colon + 1,
+              to: string.length(of: line),
+            )
+            Ok(Header(name: name, value: trimOws(text: rawValue)))
+          }
+        },
       }
     },
   }
 }
 
-function getHeaderFrom(
-  headers: List<Header>,
-  name: String,
-): Option<String> {
-  match headers {
-    [] => return None,
-    [h, ...rest] => if (eqIgnoreAsciiCase(left: h.name, right: name)) {
-      return Some(h.value)
-    } else {
-      return getHeaderFrom(headers: rest, name: name)
+function getHeaderFrom(headers: List<Header>, name: String): Option<String> {
+  return match headers {
+    [] => None,
+    [h, ...rest] => match namesEqualIgnoreAsciiCase(left: h.name, right: name) {
+      Some(_) => Some(h.value),
+      None => getHeaderFrom(headers: rest, name: name),
     },
   }
 }
 
-function connectionHasToken(value: String, token: String): Bool {
-  return tokenInList(
-    of: value,
-    token: token,
-    from: 0,
-  )
+/// Some(token) when a comma-separated list contains `token` (ASCII case-insensitive).
+function findToken(value: String, token: String): Option<String> {
+  return findTokenFrom(value: value, token: token, from: 0)
 }
 
-function tokenInList(of: String, token: String, from: Int): Bool {
-  let len = string.length(of: of)
+function findTokenFrom(
+  value: String,
+  token: String,
+  from: Int,
+): Option<String> {
+  let len = string.length(of: value)
   if (from >= len) {
-    return false
+    return None
   } else {
-    match indexOfFrom(hay: of, needle: ",", from: from) {
+    match indexOfFrom(hay: value, needle: ",", from: from) {
       None => {
-        let piece = trimOws(
-          of: string.slice(of: of, from: from, to: len),
-        )
-        return eqIgnoreAsciiCase(left: piece, right: token)
+        let piece = trimOws(text: string.slice(of: value, from: from, to: len))
+        return namesEqualIgnoreAsciiCase(left: piece, right: token)
       },
       Some(at) => {
-        let piece = trimOws(
-          of: string.slice(of: of, from: from, to: at),
-        )
-        if (eqIgnoreAsciiCase(left: piece, right: token)) {
-          return true
-        } else {
-          return tokenInList(of: of, token: token, from: at + 1)
+        let piece = trimOws(text: string.slice(of: value, from: from, to: at))
+        match namesEqualIgnoreAsciiCase(left: piece, right: token) {
+          Some(t) => return Some(t),
+          None => return findTokenFrom(value: value, token: token, from: at + 1),
         }
       },
     }
@@ -743,25 +677,25 @@ function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
   }
 }
 
-function splitSpace(of: String): List<String> {
-  return splitSpaceFrom(of: of, from: 0, acc: [])
+function splitSpace(text: String): List<String> {
+  return splitSpaceFrom(text: text, from: 0, acc: [])
 }
 
 function splitSpaceFrom(
-  of: String,
+  text: String,
   from: Int,
   acc: List<String>,
 ): List<String> {
-  let len = string.length(of: of)
+  let len = string.length(of: text)
   if (from >= len) {
     return acc
   } else {
-    match skipSpaces(of: of, from: from) {
+    match skipSpaces(text: text, from: from) {
       None => return acc,
       Some(start) => {
-        let part = takeUntilSpace(of: of, from: start)
+        let part = takeUntilSpace(text: text, from: start)
         return splitSpaceFrom(
-          of: of,
+          text: text,
           from: part.next,
           acc: list.append(item: part.token, onto: acc),
         )
@@ -770,120 +704,129 @@ function splitSpaceFrom(
   }
 }
 
-function skipSpaces(of: String, from: Int): Option<Int> {
-  let len = string.length(of: of)
+function skipSpaces(text: String, from: Int): Option<Int> {
+  let len = string.length(of: text)
   if (from >= len) {
     return None
   } else {
-    let ch = string.slice(of: of, from: from, to: from + 1)
+    let ch = string.slice(of: text, from: from, to: from + 1)
     if (ch == " ") {
-      return skipSpaces(of: of, from: from + 1)
+      return skipSpaces(text: text, from: from + 1)
     } else {
       return Some(from)
     }
   }
 }
 
-function takeUntilSpace(of: String, from: Int): { token: String, next: Int } {
-  return takeUntilSpaceAt(of: of, at: from, start: from)
+function takeUntilSpace(text: String, from: Int): { token: String, next: Int } {
+  return takeUntilSpaceAt(text: text, at: from, start: from)
 }
 
 function takeUntilSpaceAt(
-  of: String,
+  text: String,
   at: Int,
   start: Int,
 ): { token: String, next: Int } {
-  let end = string.length(of: of)
-  if (at >= end || charAt(of: of, i: at) == " ") {
-    return { token: string.slice(of: of, from: start, to: at), next: at }
+  let end = string.length(of: text)
+  if (at >= end || charAt(text: text, i: at) == " ") {
+    return { token: string.slice(of: text, from: start, to: at), next: at }
   } else {
-    return takeUntilSpaceAt(of: of, at: at + 1, start: start)
+    return takeUntilSpaceAt(text: text, at: at + 1, start: start)
   }
 }
 
-function charAt(of: String, i: Int): String {
-  return string.slice(of: of, from: i, to: i + 1)
+function charAt(text: String, i: Int): String {
+  return string.slice(of: text, from: i, to: i + 1)
 }
 
-function trimOws(of: String): String {
-  let start = skipOws(of: of, from: 0)
-  let end = skipOwsEnd(of: of, to: string.length(of: of))
+function trimOws(text: String): String {
+  let start = skipOws(text: text, from: 0)
+  let end = skipOwsEnd(text: text, to: string.length(of: text))
   if (start >= end) {
     return ""
   } else {
-    return string.slice(of: of, from: start, to: end)
+    return string.slice(of: text, from: start, to: end)
   }
 }
 
-function skipOws(of: String, from: Int): Int {
-  let len = string.length(of: of)
+function skipOws(text: String, from: Int): Int {
+  let len = string.length(of: text)
   if (from >= len) {
     return from
   } else {
-    let ch = charAt(of: of, i: from)
+    let ch = charAt(text: text, i: from)
     if (ch == " " || ch == "\u{9}") {
-      return skipOws(of: of, from: from + 1)
+      return skipOws(text: text, from: from + 1)
     } else {
       return from
     }
   }
 }
 
-function skipOwsEnd(of: String, to: Int): Int {
+function skipOwsEnd(text: String, to: Int): Int {
   if (to <= 0) {
     return 0
   } else {
-    let ch = charAt(of: of, i: to - 1)
+    let ch = charAt(text: text, i: to - 1)
     if (ch == " " || ch == "\u{9}") {
-      return skipOwsEnd(of: of, to: to - 1)
+      return skipOwsEnd(text: text, to: to - 1)
     } else {
       return to
     }
   }
 }
 
-function containsSpaceOrTab(of: String): Bool {
-  return containsSpaceOrTabFrom(of: of, from: 0)
+/// Some(index) of the first space or tab, if any.
+function indexOfSpaceOrTab(text: String): Option<Int> {
+  return indexOfSpaceOrTabFrom(text: text, from: 0)
 }
 
-function containsSpaceOrTabFrom(of: String, from: Int): Bool {
-  let len = string.length(of: of)
+function indexOfSpaceOrTabFrom(text: String, from: Int): Option<Int> {
+  let len = string.length(of: text)
   if (from >= len) {
-    return false
+    return None
   } else {
-    let ch = charAt(of: of, i: from)
+    let ch = charAt(text: text, i: from)
     if (ch == " " || ch == "\u{9}") {
-      return true
+      return Some(from)
     } else {
-      return containsSpaceOrTabFrom(of: of, from: from + 1)
+      return indexOfSpaceOrTabFrom(text: text, from: from + 1)
     }
   }
 }
 
-function eqIgnoreAsciiCase(left: String, right: String): Bool {
-  return asciiLower(of: left) == asciiLower(of: right)
+/// Some(left) when ASCII-lowered forms are equal; None otherwise.
+function namesEqualIgnoreAsciiCase(
+  left: String,
+  right: String,
+): Option<String> {
+  if (asciiLower(text: left) == asciiLower(text: right)) {
+    return Some(left)
+  } else {
+    return None
+  }
 }
 
-function asciiLower(of: String): String {
-  return asciiLowerFrom(of: of, from: 0, acc: "")
+function asciiLower(text: String): String {
+  return asciiLowerFrom(text: text, from: 0, acc: "")
 }
 
-function asciiLowerFrom(of: String, from: Int, acc: String): String {
-  let len = string.length(of: of)
+function asciiLowerFrom(text: String, from: Int, acc: String): String {
+  let len = string.length(of: text)
   if (from >= len) {
     return acc
   } else {
-    let ch = charAt(of: of, i: from)
+    let ch = charAt(text: text, i: from)
     return asciiLowerFrom(
-      of: of,
+      text: text,
       from: from + 1,
-      acc: acc + asciiLowerChar(of: ch),
+      acc: acc + asciiLowerChar(ch: ch),
     )
   }
 }
 
-function asciiLowerChar(of: String): String {
-  match of {
+function asciiLowerChar(ch: String): String {
+  match ch {
     "A" => return "a",
     "B" => return "b",
     "C" => return "c",
@@ -914,23 +857,23 @@ function asciiLowerChar(of: String): String {
   }
 }
 
-function parseNonNegInt(of: String): Option<Int> {
-  if (string.isEmpty(of: of)) {
+function parseNonNegInt(text: String): Option<Int> {
+  if (string.length(of: text) == 0) {
     return None
   } else {
-    return parseNonNegIntFrom(of: of, from: 0, acc: 0)
+    return parseNonNegIntFrom(text: text, from: 0, acc: 0)
   }
 }
 
-function parseNonNegIntFrom(of: String, from: Int, acc: Int): Option<Int> {
-  let len = string.length(of: of)
+function parseNonNegIntFrom(text: String, from: Int, acc: Int): Option<Int> {
+  let len = string.length(of: text)
   if (from >= len) {
     return Some(acc)
   } else {
-    match digitValue(of: charAt(of: of, i: from)) {
+    match digitValue(ch: charAt(text: text, i: from)) {
       None => return None,
       Some(d) => return parseNonNegIntFrom(
-        of: of,
+        text: text,
         from: from + 1,
         acc: acc * 10 + d,
       ),
@@ -938,18 +881,18 @@ function parseNonNegIntFrom(of: String, from: Int, acc: Int): Option<Int> {
   }
 }
 
-function digitValue(of: String): Option<Int> {
-  match of {
-    "0" => return Some(0),
-    "1" => return Some(1),
-    "2" => return Some(2),
-    "3" => return Some(3),
-    "4" => return Some(4),
-    "5" => return Some(5),
-    "6" => return Some(6),
-    "7" => return Some(7),
-    "8" => return Some(8),
-    "9" => return Some(9),
-    _ => return None,
+function digitValue(ch: String): Option<Int> {
+  return match ch {
+    "0" => Some(0),
+    "1" => Some(1),
+    "2" => Some(2),
+    "3" => Some(3),
+    "4" => Some(4),
+    "5" => Some(5),
+    "6" => Some(6),
+    "7" => Some(7),
+    "8" => Some(8),
+    "9" => Some(9),
+    _ => None,
   }
 }

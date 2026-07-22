@@ -2,9 +2,10 @@
 
 A production-minded **HTTP/1.1 subset** demo:
 
-- **TCP** in `nodejs:net` (listen / data / write / end only)
-- **Dumb string buffer + wall clock** in app-local `file:./io` (extern)
+- **TCP** in `nodejs:net` (`listen` / `read` / `write` / `end` / `destroy`)
 - **Request framing, parse, routing, response formatting** pure Ono in `http.ono`
+- **Request-target / path / query** via pure Ono WHATWG URL subset (`lib/url`)
+- **Buffering** pure Ono (`buf: String` parameters in an async `serveConn` loop)
 
 ## Run
 
@@ -26,7 +27,8 @@ Routes:
 
 ## Supported (HTTP/1.1 subset)
 
-- Request line: `METHOD SP origin-form SP HTTP/1.0|HTTP/1.1`
+- Request line: `METHOD SP request-target SP HTTP/1.0|HTTP/1.1`
+  (`origin-form`, absolute-form, or `*`; parsed by `lib/url`)
 - Methods: GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH (others → 400)
 - Header fields: `name: value`, case-insensitive lookup
 - Header block terminated by `CRLF CRLF`
@@ -48,49 +50,51 @@ Routes:
 
 - HTTP/2, TLS, WebSocket upgrade
 - Chunked request/response bodies (TE rejected)
-- Absolute-form / authority-form request-targets (only origin-form and `*`)
+- Authority-form request-targets (origin-form, absolute-form, and `*` are accepted)
 - Trailers, Expect/100-continue, range requests
 - Multipart, compressed bodies, caching semantics
 - Perfect binary/octet fidelity: framing uses **UTF-8 string length** as a body
   size approximation (document for demos; not a binary HTTP stack)
-- Live clock in pure Ono: `Date` comes from app-local `io.httpDate()` (`toUTCString`)
+- Live wall clock: `Date` is a fixed placeholder string in `main.ono` (no clock in net)
 
 ## Architecture
 
 **Hard rule:** all protocol/application logic lives in Ono. Node is used only for
-TCP listen/accept/write/end/destroy (`nodejs:net`), and — via an example-local
-extern — socket `data` events, a dumb string buffer driven by pure `step(buffer)`,
-and wall-clock `httpDate()`.
+TCP listen/accept/read/write/end/destroy (`nodejs:net`). Pull-based `net.read`
+returns `Task<Option<String>, NetError>`; main holds the buffer as pure parameters.
 
 ```
-nodejs:net          TCP only (listen / onData / write / end / close / port)
-file:./io           app extern: onBufferStep + httpDate (no HTTP parse)
-file:./http         pure HTTP/1.1 feed/parse/route/format
-main.ono            wire: io.onBufferStep → http.feed → BufferStep.Respond
+nodejs:net              TCP only (listen / onData / read / write / end / destroy / close / port)
+file:./http.ono             pure HTTP/1.1 feed/parse/route/format
+file:../../lib/url/url.ono  request-target → path + query (WHATWG subset)
+main.ono                async serveConn(conn, buf): feed → await read | write | destroy
 ```
 
 ```
 client ──TCP──► net.listen / Socket
                      │
                      ▼
-              io_shim.onBufferStep  ──step(buf)──► main.onBuf
-                     ▲                                    │
-                     │ BufferStep                         ▼
-                     │                              http.feed
-                     │                                 │
-                     │                    NeedMore / Message / Reject / Kill
-                     │                                 │
-                     │                    parse / handle / format
-                     │                                 │
-                     └──── write / end / destroy ◄── BufferStep
+              serveConn(conn, buf="")
+                     │
+                     ▼
+                http.feed(buf)
+                     │
+        NeedMore / Message / Reject / Kill
+                     │
+        ┌────────────┼────────────────────┐
+        │            │                    │
+   await net.read   parse/handle       net.destroy
+   append chunk     formatResponse
+   recurse          net.write
+                    dropPrefix / end
 ```
 
 `nodejs:net` never parses Content-Length, Transfer-Encoding, Host, methods,
-versions, keep-alive policy, or status lines. App-local `io` only:
+versions, keep-alive policy, or status lines. main only:
 
-1. Appends the chunk to a string buffer
-2. Calls `step(buf)` until `Wait`
-3. On `Respond`: write bytes, drop `consume` chars, maybe end
-4. On `Close` / `Die`: end / destroy
+1. Calls pure `http.feed(buf)`
+2. On `NeedMore`: `await net.read`, append, recurse with new `buf`
+3. On `Message` / `Reject`: format, `net.write`, slice `consume`, recurse or end
+4. On `Kill`: `net.destroy`
 
 See ruling **R-HTTP11-1** in `DECISIONS.md`.

@@ -1,98 +1,186 @@
-// HTTP/1.1 server entry: TCP via nodejs/net, dumb buffer via file:./io,
-// pure protocol logic in file:./http.
+// HTTP/1.1 server entry: TCP via nodejs/net (listen + pull read + write),
+// pure protocol logic in file:./http.ono. Buffering is pure Ono (`buf: String`).
 //
-// Flow per connection:
-//   1. App io accumulates a string buffer and calls step(buf)
-//   2. http.feed decides NeedMore / Message / Reject / Kill (all framing in Ono)
-//   3. Parse → route → format with Connection policy
-//   4. Return BufferStep.Respond so the io shim writes and optionally closes
+// Outer serveConn: one cleanup boundary (destroy on Err).
+// Inner serve / serveMessage / afterRespond: use `?` freely with NetError.
 
 import "nodejs:net"
-import { type Conn, type Handled } from "nodejs:net"
-import "file:./io"
-import {
-  type BufferStep,
-  Wait,
-  Respond,
-  Die,
-} from "file:./io"
-import "file:./http"
+import { type Conn, type Handled, type NetError } from "nodejs:net"
+import "file:./http.ono"
 import {
   NeedMore,
   Message,
   Reject,
   Kill,
-} from "file:./http"
+  Close,
+  KeepAlive,
+  Http10,
+  Http11,
+  type Connection,
+} from "file:./http.ono"
 import "ono:log"
+import "ono:string"
 
 let listenPort: Int = 8788
 
+/// Fixed IMF-fixdate placeholder (no wall clock in net / no app clock module).
+let httpDatePlaceholder: String = "Thu, 01 Jan 1970 00:00:00 GMT"
+
+/// Max UTF-8 code units per pull-read.
+let readMax: Int = 65536
+
 // ── Entry ──────────────────────────────────────────────────────────────
 
-export function main(): Result<Done, String> {
-  match net.listen(port: listenPort, onConn: onConn) {
+export function main(): Result<String, String> {
+  return match net.listen(port: listenPort, onConn: onConn) {
     Ok(_) => {
-      log.info(message: `http://127.0.0.1:${listenPort}  (/, /health, /hello, POST /echo)`)
-      return Ok(done())
+      log.info(
+        message: `http://127.0.0.1:${listenPort}  (/, /health, /hello, POST /echo)`,
+      )
+      Ok("listening")
     },
-    Err(e) => return Err(e.message),
+    Err(e) => Err(e.message),
   }
 }
 
 // ── Connection lifecycle ───────────────────────────────────────────────
 
 function onConn(conn: Conn): Handled {
-  return io.onBufferStep(of: conn, step: (buf) => onBuf(buf: buf))
+  // Fire-and-forget: Task is hot (§8.4); result discarded from sync callback.
+  serveConn(conn: conn, buf: "")
+  return net.handled
 }
 
-// ── Buffer step: map pure http.Feed → io.BufferStep ────────────────────
+/// Cleanup boundary: destroy the socket on any Err from the inner loop.
+async function serveConn(conn: Conn, buf: String): Task<String, String> {
+  return match await serve(conn: conn, buf: buf) {
+    Ok(s) => Ok(s),
+    Err(e) => {
+      net.destroy(of: conn)
+      Err(e.message)
+    },
+  }
+}
 
-function onBuf(buf: String): BufferStep {
-  match http.feed(buf: buf) {
-    NeedMore => return Wait,
-    Kill => return Die,
-    Reject(response, consume, close) => return Respond(
-      data: http.formatResponse(
-        of: response,
-        close: close,
-        date: io.httpDate(),
-      ),
-      consume: consume,
-      close: close,
-    ),
-    Message(raw, consume) => return serveMessage(
+async function serve(conn: Conn, buf: String): Task<String, NetError> {
+  return match http.feed(buf: buf) {
+    NeedMore => {
+      let chunkOpt = await net.read(of: conn, max: readMax)?
+      match chunkOpt {
+        None => {
+          net.end(of: conn)
+          Ok("closed")
+        },
+        Some(chunk) => await serve(conn: conn, buf: buf + chunk),
+      }
+    },
+    Kill => {
+      net.destroy(of: conn)
+      Ok("closed")
+    },
+    Reject(response, consume, connection) => {
+      let data = http.formatResponse(
+        response: response,
+        connection: connection,
+        date: httpDatePlaceholder,
+      )
+      await afterRespond(
+        conn: conn,
+        buf: buf,
+        data: data,
+        consume: consume,
+        connection: connection,
+      )
+    },
+    Message(raw, consume) => await serveMessage(
+      conn: conn,
+      buf: buf,
       raw: raw,
       consume: consume,
     ),
   }
 }
 
-function serveMessage(raw: String, consume: Int): BufferStep {
-  match http.parseMessage(raw: raw) {
+async function serveMessage(
+  conn: Conn,
+  buf: String,
+  raw: String,
+  consume: Int,
+): Task<String, NetError> {
+  return match http.parseMessage(raw: raw) {
     Err(err) => {
-      let response = http.responseForError(of: err)
-      return Respond(
-        data: http.formatResponse(
-          of: response,
-          close: true,
-          date: io.httpDate(),
-        ),
+      let response = http.responseForError(err: err)
+      let data = http.formatResponse(
+        response: response,
+        connection: Close,
+        date: httpDatePlaceholder,
+      )
+      await afterRespond(
+        conn: conn,
+        buf: buf,
+        data: data,
         consume: consume,
-        close: true,
+        connection: Close,
       )
     },
     Ok(req) => {
       let response = http.handle(req: req)
-      let close = http.shouldClose(req: req)
-      return Respond(
-        data: http.formatResponse(
-          of: response,
-          close: close,
-          date: io.httpDate(),
-        ),
-        consume: consume,
-        close: close,
+      // Connection is a 2-nullary domain ADT — OK as a local, not as a return.
+      let connection = match http.headerHasToken(
+        headers: req.headers,
+        name: "connection",
+        token: "close",
+      ) {
+        Some(_) => Close,
+        None => match req.version {
+          Http11 => KeepAlive,
+          Http10 => match http.headerHasToken(
+            headers: req.headers,
+            name: "connection",
+            token: "keep-alive",
+          ) {
+            Some(_) => KeepAlive,
+            None => Close,
+          },
+        },
+      }
+      let data = http.formatResponse(
+        response: response,
+        connection: connection,
+        date: httpDatePlaceholder,
       )
+      await afterRespond(
+        conn: conn,
+        buf: buf,
+        data: data,
+        consume: consume,
+        connection: connection,
+      )
+    },
+  }
+}
+
+async function afterRespond(
+  conn: Conn,
+  buf: String,
+  data: String,
+  consume: Int,
+  connection: Connection,
+): Task<String, NetError> {
+  let written = net.write(of: conn, data: data)?
+  return match connection {
+    Close => {
+      net.end(of: conn)
+      Ok("closed")
+    },
+    KeepAlive => {
+      let rest = string.slice(
+        of: buf,
+        from: consume,
+        to: string.length(of: buf),
+      )
+      // Stay in the NetError-typed loop; serveConn is only the outer boundary.
+      await serve(conn: conn, buf: rest)
     },
   }
 }

@@ -107,19 +107,24 @@ fn http11_compliance_checklist() {
         out.join("nodejs/net_shim.mjs").is_file(),
         "missing net_shim in build out"
     );
+    // Option C: no app-local io module; buffering is pure Ono via net.read.
     assert!(
-        out.join("io_shim.mjs").is_file(),
-        "missing app-local io_shim in build out"
+        !out.join("io_shim.mjs").is_file(),
+        "io_shim must not be present after Option C"
     );
     assert!(
-        out.join("io.mjs").is_file(),
-        "missing app-local io module in build out"
+        !out.join("io.mjs").is_file(),
+        "io module must not be present after Option C"
     );
-    // Platform net must stay TCP-only (no buffer step / clock).
+    // Platform net must stay TCP-only (no buffer step / clock / HTTP).
     let net_shim = std::fs::read_to_string(out.join("nodejs/net_shim.mjs")).unwrap();
     assert!(
         !net_shim.contains("onBufferStep") && !net_shim.contains("httpDate"),
         "net_shim must not expose buffer/clock helpers:\n{net_shim}"
+    );
+    assert!(
+        net_shim.contains("export function read") && net_shim.contains("export function destroy"),
+        "net_shim must expose pull-read + destroy:\n{net_shim}"
     );
 
     let client = out.join("_http11_client.mjs");
