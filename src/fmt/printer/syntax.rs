@@ -36,6 +36,16 @@ fn arg_element_start(text: &str, element_from: u32, a: &Arg) -> u32 {
     }
 }
 
+/// R-ARG-PUN: `label: label` where the value is a bare same-name variable may
+/// print as a bare identifier (`label`). Trivia between label and value keeps
+/// the explicit labeled form so comments are not dropped.
+fn labeled_arg_is_pun(label: &ast::LowerName, value: &Expr, has_trivia_between: bool) -> bool {
+    if has_trivia_between {
+        return false;
+    }
+    matches!(&value.kind, ExprKind::Var(n) if n == &label.name)
+}
+
 // R-FMT-EARLY-RETURN: `ast::if_both_arms_always_exit` / `block_always_exits`
 // (`return` and `produce` are equivalent for else-elision). Statement forms:
 // bare `if` and `produce if` (outer produce unwrapped).
@@ -3138,7 +3148,14 @@ impl<'a> Printer<'a> {
             }
             match a {
                 Arg::Labeled { label, value } => {
-                    col = col.saturating_add(label.name.chars().count() + 2);
+                    let pun = labeled_arg_is_pun(
+                        label,
+                        value,
+                        self.has_trivia_in(label.span.end, value.span.start),
+                    );
+                    if !pun {
+                        col = col.saturating_add(label.name.chars().count() + 2);
+                    }
                     if self.advance_col_for_flat_expr(&mut col, value) {
                         exceeds = true;
                         break;
@@ -3270,14 +3287,28 @@ impl<'a> Printer<'a> {
     ) -> Result<u32, FormatError> {
         match a {
             Arg::Labeled { label, value } => {
-                if consume_leading {
-                    self.emit_trivia_before(label.span.start)?;
+                let pun = labeled_arg_is_pun(
+                    label,
+                    value,
+                    self.has_trivia_in(label.span.end, value.span.start),
+                );
+                if pun {
+                    // R-ARG-PUN: emit bare identifier (same as Arg::Bare).
+                    if consume_leading {
+                        self.emit_trivia_before(label.span.start)?;
+                    }
+                    self.emit_expr(value, ParentCtx::Root)?;
+                    Ok(value.span.end)
+                } else {
+                    if consume_leading {
+                        self.emit_trivia_before(label.span.start)?;
+                    }
+                    self.push_str(&label.name)?;
+                    self.emit_side_aware_colon(label.span.end, value.span.start, |me| {
+                        me.emit_expr(value, ParentCtx::Root)
+                    })?;
+                    Ok(value.span.end)
                 }
-                self.push_str(&label.name)?;
-                self.emit_side_aware_colon(label.span.end, value.span.start, |me| {
-                    me.emit_expr(value, ParentCtx::Root)
-                })?;
-                Ok(value.span.end)
             }
             Arg::Bare(v) => {
                 if consume_leading {

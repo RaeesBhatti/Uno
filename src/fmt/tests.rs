@@ -1098,3 +1098,41 @@ fn shallow_sibling_groups_scale_near_linear() {
         "16k containment comparisons too high: {work16}"
     );
 }
+
+#[test]
+fn labeled_same_name_arg_elides_to_pun() {
+    // R-ARG-PUN: `ty: ty` formats as bare `ty`.
+    let src = r#"
+type Token = Token(ty: String, index: Int, value: String)
+
+function make(ty: String, value: String): Token {
+  return Token(ty: ty, index: 0, value: value)
+}
+"#;
+    let out = format_src(src).expect("format");
+    assert!(
+        out.contains("Token(ty, index: 0, value)"),
+        "expected same-name labels elided to puns:\n{out}"
+    );
+    assert!(
+        !out.contains("ty: ty") && !out.contains("value: value"),
+        "should not keep redundant label: name:\n{out}"
+    );
+}
+
+#[test]
+fn labeled_arg_keeps_name_when_value_differs() {
+    let src = r#"
+type Token = Token(ty: String, index: Int, value: String)
+
+function make(t: String, v: String): Token {
+  return Token(ty: t, index: 0, value: v)
+}
+"#;
+    let out = format_src(src).expect("format");
+    assert!(
+        out.contains("Token(ty: t, index: 0, value: v)"),
+        "different names must stay labeled:\n{out}"
+    );
+}
+

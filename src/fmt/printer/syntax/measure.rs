@@ -129,7 +129,14 @@ impl<'a> Printer<'a> {
             }
             match a {
                 Arg::Labeled { label, value } => {
-                    w += label.name.chars().count() + 2; // ": "
+                    // R-ARG-PUN: same-name bare var measures without `label: `.
+                    let pun = matches!(
+                        &value.kind,
+                        crate::ast::ExprKind::Var(n) if n == &label.name
+                    );
+                    if !pun {
+                        w += label.name.chars().count() + 2; // ": "
+                    }
                     w += self.measure_flat_expr(value);
                 }
                 Arg::Bare(v) => w += self.measure_flat_expr(v),

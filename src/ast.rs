@@ -779,6 +779,139 @@ pub(crate) fn elide_return_else_in_module(module: &mut Module) {
     }
 }
 
+/// Rewrite `label: name` call args to bare `name` when `name` is a variable
+/// equal to the label (R-ARG-PUN). Matches formatter output for the span-erased
+/// AST gate.
+pub(crate) fn elide_arg_puns_in_module(module: &mut Module) {
+    for decl in &mut module.decls {
+        match decl {
+            Decl::Function(f) => elide_arg_puns_in_block(&mut f.body),
+            Decl::Test(t) => elide_arg_puns_in_block(&mut t.body),
+            Decl::Let(l) => elide_arg_puns_in_expr(&mut l.value),
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+        }
+    }
+}
+
+fn elide_arg_puns_in_block(block: &mut Block) {
+    for item in &mut block.items {
+        match item {
+            BlockItem::Let(l) => elide_arg_puns_in_expr(&mut l.value),
+            BlockItem::Expr(e) => elide_arg_puns_in_expr(e),
+        }
+    }
+}
+
+fn elide_arg_puns_in_expr(expr: &mut Expr) {
+    match &mut expr.kind {
+        ExprKind::Block(b) => elide_arg_puns_in_block(b),
+        ExprKind::If(i) => {
+            elide_arg_puns_in_expr(&mut i.cond);
+            elide_arg_puns_in_block(&mut i.then);
+            match &mut i.else_ {
+                Some(ElseBranch::Block(b)) => elide_arg_puns_in_block(b),
+                Some(ElseBranch::If(n)) => elide_arg_puns_in_expr_if_nested(n),
+                None => {}
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            elide_arg_puns_in_expr(scrutinee);
+            for arm in arms {
+                elide_arg_puns_in_expr(&mut arm.body);
+                if let Some(g) = &mut arm.guard {
+                    elide_arg_puns_in_expr(g);
+                }
+            }
+        }
+        ExprKind::Lambda { body, .. } => elide_arg_puns_in_expr(body),
+        ExprKind::Call { callee, args } => {
+            elide_arg_puns_in_expr(callee);
+            for a in args.iter_mut() {
+                match a {
+                    Arg::Labeled { label, value } => {
+                        elide_arg_puns_in_expr(value);
+                        if matches!(&value.kind, ExprKind::Var(n) if n == &label.name) {
+                            let v = std::mem::replace(
+                                value,
+                                Expr {
+                                    span: dummy_span(),
+                                    kind: ExprKind::Bool(false),
+                                },
+                            );
+                            *a = Arg::Bare(v);
+                        }
+                    }
+                    Arg::Bare(value) | Arg::Spread(value) => elide_arg_puns_in_expr(value),
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
+            elide_arg_puns_in_expr(lhs);
+            elide_arg_puns_in_expr(rhs);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            elide_arg_puns_in_expr(cond);
+            elide_arg_puns_in_expr(then_branch);
+            elide_arg_puns_in_expr(else_branch);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Propagate(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
+        | ExprKind::Panic(operand)
+        | ExprKind::Assert(operand)
+        | ExprKind::Inspect(operand) => elide_arg_puns_in_expr(operand),
+        ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
+            elide_arg_puns_in_expr(base)
+        }
+        ExprKind::Record(items) => {
+            for it in items {
+                match it {
+                    RecordItem::Field { value, .. } | RecordItem::Spread(value) => {
+                        elide_arg_puns_in_expr(value)
+                    }
+                }
+            }
+        }
+        ExprKind::List(xs) => {
+            for x in xs {
+                elide_arg_puns_in_expr(x);
+            }
+        }
+        ExprKind::Template(t) => {
+            for (hole, _) in &mut t.rest {
+                elide_arg_puns_in_expr(hole);
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Var(_)
+        | ExprKind::CtorName(_) => {}
+    }
+}
+
+fn elide_arg_puns_in_expr_if_nested(i: &mut IfExpr) {
+    elide_arg_puns_in_expr(&mut i.cond);
+    elide_arg_puns_in_block(&mut i.then);
+    match &mut i.else_ {
+        Some(ElseBranch::Block(b)) => elide_arg_puns_in_block(b),
+        Some(ElseBranch::If(n)) => elide_arg_puns_in_expr_if_nested(n),
+        None => {}
+    }
+}
+
 /// Statement-position `if` eligible for early-return else-elision: bare `if`
 /// or `produce if` (outer produce is packaging only).
 pub(crate) fn early_return_stmt_if(expr: &Expr) -> Option<&IfExpr> {

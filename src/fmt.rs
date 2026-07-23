@@ -465,6 +465,9 @@ fn validate_candidate(
     let mut right = reparsed.module().clone();
     ast::elide_return_else_in_module(&mut left);
     ast::elide_return_else_in_module(&mut right);
+    // R-ARG-PUN: `label: label` prints as bare `label` — normalize both trees.
+    ast::elide_arg_puns_in_module(&mut left);
+    ast::elide_arg_puns_in_module(&mut right);
     ast::strip_spans(&mut left);
     ast::strip_spans(&mut right);
     if left != right {
