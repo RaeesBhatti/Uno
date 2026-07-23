@@ -2,7 +2,7 @@
 import "ono:list"
 
 function doubleHead(of: List<Int>): Option<Int> {
-  return match list.head(of: of) {
+  return match list.head(of) {
     None => None,
     Some(n) => Some(n * 2),
   }

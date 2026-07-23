@@ -1,0 +1,147 @@
+// Runtime smoke checks for lib/url/pattern (URL Pattern Phase 1).
+import "ono:dict"
+import "ono:option"
+import "file:../../lib/url/pattern/pattern.ono"
+import {
+  Matched,
+  NoMatch,
+  UrlPatternInit,
+} from "file:../../lib/url/pattern/pattern.ono"
+import "file:../../lib/url/pattern/parts.ono"
+import {
+  CaseSensitive,
+  EncodeIdentity,
+} from "file:../../lib/url/pattern/parts.ono"
+
+export function main(): Int {
+  // Pathname-only style via full constructor string
+  match pattern.create(
+    input: "https://example.com/:category/*",
+    baseURL: None,
+    options: CaseSensitive,
+  ) {
+    Err(e) => panic("create pattern failed"),
+    Ok(pat) => {
+      match pattern.exec(
+        pattern: pat,
+        input: "https://example.com/products/shoes",
+        baseURL: None,
+      ) {
+        None => panic("expected match for /products/shoes"),
+        Some(r) => {
+          assert r.pathname.input == "/products/shoes"
+          match dict.get(of: r.pathname.groups, key: "category") {
+            None => panic("missing category group"),
+            Some(v) => assert v == "products",
+          }
+          produce 0
+        },
+      }
+
+      match pattern.exec(
+        pattern: pat,
+        input: "https://example.com/",
+        baseURL: None,
+      ) {
+        None => assert true,
+        Some(_) => panic("bare / must not match :category/*"),
+      }
+
+      match pattern.exec(
+        pattern: pat,
+        input: "http://example.com/products/x",
+        baseURL: None,
+      ) {
+        None => assert true,
+        Some(_) => panic("http must not match https pattern"),
+      }
+
+      produce 0
+    },
+  }
+
+  // Explicit init
+  match pattern.createFromInit(
+    init: UrlPatternInit(
+      protocol: Some("https"),
+      username: Some("*"),
+      password: Some("*"),
+      hostname: Some("example.com"),
+      port: Some(""),
+      pathname: Some("/:id"),
+      search: Some("*"),
+      hash: Some("*"),
+      baseURL: None,
+    ),
+    options: CaseSensitive,
+  ) {
+    Err(_) => panic("createFromInit failed"),
+    Ok(pat) => match pattern.exec(
+      pattern: pat,
+      input: "https://example.com/42",
+      baseURL: None,
+    ) {
+      None => panic("expected /:id match"),
+      Some(r) => match dict.get(of: r.pathname.groups, key: "id") {
+        None => panic("missing id"),
+        Some(v) => {
+          assert v == "42"
+          produce 0
+        },
+      },
+    },
+  }
+
+  // Fixed path
+  match pattern.create(
+    input: "https://example.com/about",
+    baseURL: None,
+    options: CaseSensitive,
+  ) {
+    Err(_) => panic("fixed create failed"),
+    Ok(pat) => {
+      match pattern.matchUrlString(
+        pattern: pat,
+        input: "https://example.com/about",
+        baseURL: None,
+      ) {
+        NoMatch => panic("about should match"),
+        Matched(_) => assert true,
+      }
+      match pattern.matchUrlString(
+        pattern: pat,
+        input: "https://example.com/about/extra",
+        baseURL: None,
+      ) {
+        NoMatch => assert true,
+        Matched(_) => panic("extra path must not match fixed about"),
+      }
+      produce 0
+    },
+  }
+
+  // Part-level parse of :name
+  match parts.parsePatternString(
+    input: "/:foo/bar",
+    options: parts.pathnameOptions(ignoreCase: CaseSensitive),
+    encodeKind: EncodeIdentity,
+  ) {
+    Err(_) => panic("parsePatternString failed"),
+    Ok(plist) => match parts.matchParts(
+      parts: plist,
+      input: "/hi/bar",
+      options: parts.pathnameOptions(ignoreCase: CaseSensitive),
+    ) {
+      None => panic("part match failed"),
+      Some(g) => match dict.get(of: g, key: "foo") {
+        None => panic("no foo"),
+        Some(v) => {
+          assert v == "hi"
+          produce 0
+        },
+      },
+    },
+  }
+
+  return 0
+}

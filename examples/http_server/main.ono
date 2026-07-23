@@ -33,7 +33,7 @@ let readMax: Int = 65536
 // ── Entry ──────────────────────────────────────────────────────────────
 
 export function main(): Result<String, String> {
-  return match net.listen(port: listenPort, onConn: onConn) {
+  return match net.listen(port: listenPort, onConn) {
     Ok(_) => {
       log.info(
         message: `http://127.0.0.1:${listenPort}  (static ${static.siteRoot}, /health, POST /echo)`,
@@ -48,13 +48,13 @@ export function main(): Result<String, String> {
 
 function onConn(conn: Conn): Handled {
   // Fire-and-forget: Task is hot (§8.4); result discarded from sync callback.
-  serveConn(conn: conn, buf: "")
+  serveConn(conn, buf: "")
   return net.handled
 }
 
 /// Cleanup boundary: destroy the socket on any Err from the inner loop.
 async function serveConn(conn: Conn, buf: String): Task<String, String> {
-  return match await serve(conn: conn, buf: buf) {
+  return match await serve(conn, buf) {
     Ok(s) => Ok(s),
     Err(e) => {
       net.destroy(of: conn)
@@ -64,7 +64,7 @@ async function serveConn(conn: Conn, buf: String): Task<String, String> {
 }
 
 async function serve(conn: Conn, buf: String): Task<String, NetError> {
-  return match http.feed(buf: buf) {
+  return match http.feed(buf) {
     NeedMore => {
       let chunkOpt = await net.read(of: conn, max: readMax)?
       produce match chunkOpt {
@@ -72,7 +72,7 @@ async function serve(conn: Conn, buf: String): Task<String, NetError> {
           net.end(of: conn)
           produce Ok("closed")
         },
-        Some(chunk) => await serve(conn: conn, buf: buf + chunk),
+        Some(chunk) => await serve(conn, buf: buf + chunk),
       }
     },
     Kill => {
@@ -81,24 +81,13 @@ async function serve(conn: Conn, buf: String): Task<String, NetError> {
     },
     Reject(response, consume, connection) => {
       let data = http.formatResponse(
-        response: response,
-        connection: connection,
+        response,
+        connection,
         date: httpDatePlaceholder,
       )
-      produce await afterRespond(
-        conn: conn,
-        buf: buf,
-        data: data,
-        consume: consume,
-        connection: connection,
-      )
+      produce await afterRespond(conn, buf, data, consume, connection)
     },
-    Message(raw, consume) => await serveMessage(
-      conn: conn,
-      buf: buf,
-      raw: raw,
-      consume: consume,
-    ),
+    Message(raw, consume) => await serveMessage(conn, buf, raw, consume),
   }
 }
 
@@ -108,24 +97,18 @@ async function serveMessage(
   raw: String,
   consume: Int,
 ): Task<String, NetError> {
-  return match http.parseMessage(raw: raw) {
+  return match http.parseMessage(raw) {
     Err(err) => {
-      let response = http.responseForError(err: err)
+      let response = http.responseForError(err)
       let data = http.formatResponse(
-        response: response,
+        response,
         connection: Close,
         date: httpDatePlaceholder,
       )
-      produce await afterRespond(
-        conn: conn,
-        buf: buf,
-        data: data,
-        consume: consume,
-        connection: Close,
-      )
+      produce await afterRespond(conn, buf, data, consume, connection: Close)
     },
     Ok(req) => {
-      let response = http.handle(req: req, fileResponse: static.fileResponse)
+      let response = http.handle(req, fileResponse: static.fileResponse)
       // Connection is a 2-nullary domain ADT — OK as a local, not as a return.
       let connection = match http.headerHasToken(
         headers: req.headers,
@@ -146,17 +129,11 @@ async function serveMessage(
         },
       }
       let data = http.formatResponse(
-        response: response,
-        connection: connection,
+        response,
+        connection,
         date: httpDatePlaceholder,
       )
-      produce await afterRespond(
-        conn: conn,
-        buf: buf,
-        data: data,
-        consume: consume,
-        connection: connection,
-      )
+      produce await afterRespond(conn, buf, data, consume, connection)
     },
   }
 }
@@ -168,7 +145,7 @@ async function afterRespond(
   consume: Int,
   connection: Connection,
 ): Task<String, NetError> {
-  let written = net.write(of: conn, data: data)?
+  let written = net.write(of: conn, data)?
   return match connection {
     Close => {
       net.end(of: conn)
@@ -181,7 +158,7 @@ async function afterRespond(
         to: string.length(of: buf),
       )
       // Stay in the NetError-typed loop; serveConn is only the outer boundary.
-      produce await serve(conn: conn, buf: rest)
+      produce await serve(conn, buf: rest)
     },
   }
 }

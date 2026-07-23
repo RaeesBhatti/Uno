@@ -14,7 +14,7 @@ function range(from: Int, to: Int, acc: List<Int>): List<Int> {
     return acc
   }
 
-  return range(from: from + 1, to: to, acc: list.prepend(item: from, onto: acc))
+  return range(from: from + 1, to, acc: list.prepend(item: from, onto: acc))
 }
 
 export function main(): Int {

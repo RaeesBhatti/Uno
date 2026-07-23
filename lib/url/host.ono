@@ -60,8 +60,8 @@ export function parse(
   }
 
   return match mode {
-    OpaqueMode => parseOpaque(input: input),
-    DomainMode => parseDomainOrIpv4(input: input),
+    OpaqueMode => parseOpaque(input),
+    DomainMode => parseDomainOrIpv4(input),
   }
 }
 
@@ -100,7 +100,7 @@ function parseOpaque(input: String): Result<Host, HostError> {
   return match firstForbiddenHostCodePoint(text: input) {
     Some(_) => Err(HostForbiddenCodePoint),
     None => {
-      let encoded = percent.percentEncode(input: input, set: EncodeC0)
+      let encoded = percent.percentEncode(input, set: EncodeC0)
       produce Ok(Opaque(encoded))
     },
   }
@@ -108,7 +108,7 @@ function parseOpaque(input: String): Result<Host, HostError> {
 
 /// First forbidden host code point, if any (payload is the character).
 function firstForbiddenHostCodePoint(text: String): Option<String> {
-  return firstForbiddenFrom(text: text, from: 0)
+  return firstForbiddenFrom(text, from: 0)
 }
 
 function firstForbiddenFrom(text: String, from: Int): Option<String> {
@@ -117,7 +117,7 @@ function firstForbiddenFrom(text: String, from: Int): Option<String> {
     return None
   }
 
-  let ch = string.slice(of: text, from: from, to: from + 1)
+  let ch = string.slice(of: text, from, to: from + 1)
   return match ch {
     "\u{0}" => Some(ch),
     "\u{9}" => Some(ch),
@@ -136,13 +136,13 @@ function firstForbiddenFrom(text: String, from: Int): Option<String> {
     "]" => Some(ch),
     "^" => Some(ch),
     "|" => Some(ch),
-    _ => firstForbiddenFrom(text: text, from: from + 1),
+    _ => firstForbiddenFrom(text, from: from + 1),
   }
 }
 
 /// First non-ASCII scalar, if any (payload is the character).
 function firstNonAscii(text: String): Option<String> {
-  return firstNonAsciiFrom(text: text, from: 0)
+  return firstNonAsciiFrom(text, from: 0)
 }
 
 function firstNonAsciiFrom(text: String, from: Int): Option<String> {
@@ -151,10 +151,10 @@ function firstNonAsciiFrom(text: String, from: Int): Option<String> {
     return None
   }
 
-  let ch = string.slice(of: text, from: from, to: from + 1)
-  return match percent.asciiCharToByte(ch: ch) {
+  let ch = string.slice(of: text, from, to: from + 1)
+  return match percent.asciiCharToByte(ch) {
     None => Some(ch),
-    Some(_) => firstNonAsciiFrom(text: text, from: from + 1),
+    Some(_) => firstNonAsciiFrom(text, from: from + 1),
   }
 }
 
@@ -167,7 +167,7 @@ function tryParseIpv4(input: String): Option<Int> {
     return None
   }
 
-  return parseIpv4Parts(parts: parts, index: 0, acc: 0)
+  return parseIpv4Parts(parts, index: 0, acc: 0)
 }
 
 function parseIpv4Parts(
@@ -241,7 +241,7 @@ function parseIpv4Number(text: String): Option<Int> {
     return None
   }
 
-  return parseDecimal(text: text, from: 0, acc: 0)
+  return parseDecimal(text, from: 0, acc: 0)
 }
 
 function parseDecimal(text: String, from: Int, acc: Int): Option<Int> {
@@ -250,22 +250,22 @@ function parseDecimal(text: String, from: Int, acc: Int): Option<Int> {
     return Some(acc)
   }
 
-  let ch = string.slice(of: text, from: from, to: from + 1)
-  return match percent.digitValue(ch: ch) {
+  let ch = string.slice(of: text, from, to: from + 1)
+  return match percent.digitValue(ch) {
     None => None,
-    Some(d) => parseDecimal(text: text, from: from + 1, acc: acc * 10 + d),
+    Some(d) => parseDecimal(text, from: from + 1, acc: acc * 10 + d),
   }
 }
 
 /// Trailing label that is an ASCII number string (ends-in-a-number check).
 /// Returns the label when present so callers can fail domain parse.
 function trailingNumericLabel(text: String): Option<String> {
-  let parts = splitDots(text: text)
-  return match lastPart(parts: parts) {
+  let parts = splitDots(text)
+  return match lastPart(parts) {
     None => None,
     Some(last) => {
       if (string.length(of: last) == 0) {
-        produce match penultimatePart(parts: parts) {
+        produce match penultimatePart(parts) {
           None => None,
           Some(p) => asciiNumberString(text: p),
         }
@@ -282,7 +282,7 @@ function asciiNumberString(text: String): Option<String> {
     return None
   }
 
-  return allDigitsOrNone(text: text, from: 0)
+  return allDigitsOrNone(text, from: 0)
 }
 
 function allDigitsOrNone(text: String, from: Int): Option<String> {
@@ -291,10 +291,10 @@ function allDigitsOrNone(text: String, from: Int): Option<String> {
     return Some(text)
   }
 
-  let ch = string.slice(of: text, from: from, to: from + 1)
-  return match percent.digitValue(ch: ch) {
+  let ch = string.slice(of: text, from, to: from + 1)
+  return match percent.digitValue(ch) {
     None => None,
-    Some(_) => allDigitsOrNone(text: text, from: from + 1),
+    Some(_) => allDigitsOrNone(text, from: from + 1),
   }
 }
 
@@ -308,24 +308,24 @@ function splitDotsFrom(
   start: Int,
   acc: List<String>,
 ): List<String> {
-  let len = string.length(of: of)
+  let len = string.length(of)
   if (from >= len) {
-    let piece = string.slice(of: of, from: start, to: from)
+    let piece = string.slice(of, from: start, to: from)
     return list.append(item: piece, onto: acc)
   }
 
-  let ch = string.slice(of: of, from: from, to: from + 1)
+  let ch = string.slice(of, from, to: from + 1)
   if (ch == ".") {
-    let piece = string.slice(of: of, from: start, to: from)
+    let piece = string.slice(of, from: start, to: from)
     return splitDotsFrom(
-      of: of,
+      of,
       from: from + 1,
       start: from + 1,
       acc: list.append(item: piece, onto: acc),
     )
   }
 
-  return splitDotsFrom(of: of, from: from + 1, start: start, acc: acc)
+  return splitDotsFrom(of, from: from + 1, start, acc)
 }
 
 function lastPart(parts: List<String>): Option<String> {
@@ -362,7 +362,7 @@ function parseIpv6(input: String): Option<String> {
     return None
   }
 
-  return match parseIpv6Pieces(input: input) {
+  return match parseIpv6Pieces(input) {
     None => None,
     Some(canon) => Some(canon),
   }
@@ -375,11 +375,11 @@ function parseIpv6Pieces(input: String): Option<String> {
     return None
   }
 
-  return validateIpv6Parts(parts: raw, input: input)
+  return validateIpv6Parts(parts: raw, input)
 }
 
 function validateIpv6Parts(parts: List<String>, input: String): Option<String> {
-  return match checkPieces(parts: parts, pieceCount: 0) {
+  return match checkPieces(parts, pieceCount: 0) {
     None => None,
     Some(n) => {
       if (n > 8) {
@@ -405,12 +405,12 @@ function indexOfSubstring(hay: String, needle: String, from: Int): Option<Int> {
     return None
   }
 
-  let piece = string.slice(of: hay, from: from, to: from + nLen)
+  let piece = string.slice(of: hay, from, to: from + nLen)
   if (piece == needle) {
     return Some(from)
   }
 
-  return indexOfSubstring(hay: hay, needle: needle, from: from + 1)
+  return indexOfSubstring(hay, needle, from: from + 1)
 }
 
 function checkPieces(parts: List<String>, pieceCount: Int): Option<Int> {
@@ -418,7 +418,7 @@ function checkPieces(parts: List<String>, pieceCount: Int): Option<Int> {
     [] => Some(pieceCount),
     [p, ...rest] => {
       if (string.length(of: p) == 0) {
-        produce checkPieces(parts: rest, pieceCount: pieceCount)
+        produce checkPieces(parts: rest, pieceCount)
       }
 
       produce match parseHexPiece(text: p) {
@@ -436,7 +436,7 @@ function parseHexPiece(text: String): Option<String> {
     return None
   }
 
-  return allHexOrNone(text: text, from: 0)
+  return allHexOrNone(text, from: 0)
 }
 
 function allHexOrNone(text: String, from: Int): Option<String> {
@@ -445,10 +445,10 @@ function allHexOrNone(text: String, from: Int): Option<String> {
     return Some(text)
   }
 
-  let ch = string.slice(of: text, from: from, to: from + 1)
-  return match percent.hexDigitValue(ch: ch) {
+  let ch = string.slice(of: text, from, to: from + 1)
+  return match percent.hexDigitValue(ch) {
     None => None,
-    Some(_) => allHexOrNone(text: text, from: from + 1),
+    Some(_) => allHexOrNone(text, from: from + 1),
   }
 }
 
@@ -462,24 +462,24 @@ function splitColonsFrom(
   start: Int,
   acc: List<String>,
 ): List<String> {
-  let len = string.length(of: of)
+  let len = string.length(of)
   if (from >= len) {
-    let piece = string.slice(of: of, from: start, to: from)
+    let piece = string.slice(of, from: start, to: from)
     return list.append(item: piece, onto: acc)
   }
 
-  let ch = string.slice(of: of, from: from, to: from + 1)
+  let ch = string.slice(of, from, to: from + 1)
   if (ch == ":") {
-    let piece = string.slice(of: of, from: start, to: from)
+    let piece = string.slice(of, from: start, to: from)
     return splitColonsFrom(
-      of: of,
+      of,
       from: from + 1,
       start: from + 1,
       acc: list.append(item: piece, onto: acc),
     )
   }
 
-  return splitColonsFrom(of: of, from: from + 1, start: start, acc: acc)
+  return splitColonsFrom(of, from: from + 1, start, acc)
 }
 
 function countEmpty(parts: List<String>): Int {

@@ -47,27 +47,27 @@ extern "./net_shim.mjs" {
 export function listen(
   port: Int,
   onConn: (Conn) => Handled,
-): Result<Listener, NetError> { return rawListen(port: port, onConn: onConn) }
+): Result<Listener, NetError> { return rawListen(port, onConn) }
 
-export function port(of: Listener): Int { return rawPort(of: of) }
+export function port(of: Listener): Int { return rawPort(of) }
 
-export function close(of: Listener): Handled { return rawClose(of: of) }
+export function close(of: Listener): Handled { return rawClose(of) }
 
 export function onData(of: Conn, handle: (String) => Handled): Handled {
-  return rawOnData(of: of, handle: handle)
+  return rawOnData(of, handle)
 }
 
 /// Pull one UTF-8 string chunk (at most `max` code units), or None on EOF.
 /// At most one outstanding read per Conn (v1). Task resolves Ok/Err (R-M6-1).
 export function read(of: Conn, max: Int): Task<Option<String>, NetError> {
-  return rawRead(of: of, max: max)
+  return rawRead(of, max)
 }
 
 export function write(of: Conn, data: String): Result<Handled, NetError> {
-  return rawWrite(of: of, data: data)
+  return rawWrite(of, data)
 }
 
-export function end(of: Conn): Handled { return rawEnd(of: of) }
+export function end(of: Conn): Handled { return rawEnd(of) }
 
 /// Hard-close the connection (errors / protocol Kill).
-export function destroy(of: Conn): Handled { return rawDestroy(of: of) }
+export function destroy(of: Conn): Handled { return rawDestroy(of) }

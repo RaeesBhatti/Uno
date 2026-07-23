@@ -9,6 +9,7 @@ Pure Ono implementation of a **coherent subset** of the [WHATWG URL Standard](ht
 | `percent.ono` | Percent-encode / decode via `encodeUnit`; ASCII helpers with `Option` payloads |
 | `host.ono` | `Host` ADT; host parse / serialize (domain, IPv4, IPv6, opaque, empty); `HostParseMode` |
 | `url.ono` | `Url` record; basic URL parser state machine; serializer (`FragmentPolicy`); HTTP request-target helpers |
+| `pattern/` | WHATWG [URL Pattern](https://urlpattern.spec.whatwg.org/) Phase 1 (pure Ono) |
 
 Import from application code:
 
@@ -66,7 +67,54 @@ Stdlib `string.isEmpty` etc. are outside this module’s control.
 
 See DECISIONS **R-URL-2** / **R-NO-PROP**.
 
-## Deferred (not claimed)
+## URL Pattern (`pattern/`)
+
+Phase 1 pure Ono subset of the [URL Pattern Standard](https://urlpattern.spec.whatwg.org/)
+(spec snapshot under `.context/urlpattern/`).
+
+| Module | Role |
+|--------|------|
+| `pattern/tokenize.ono` | Pattern tokenizer (strict / lenient) |
+| `pattern/parts.ono` | Parse part lists, generate pattern strings, part-list matching |
+| `pattern/pattern.ono` | `create` / `createFromInit` / `exec` / `matchUrl` / `matchUrlString` |
+
+```ono
+import "file:../../lib/url/pattern/pattern.ono"
+import { CaseSensitive } from "file:../../lib/url/pattern/parts.ono"
+
+match pattern.create(
+  input: "https://example.com/:category/*",
+  baseURL: None,
+  options: CaseSensitive,
+) {
+  Err(e) => panic("bad pattern"),
+  Ok(pat) => match pattern.exec(
+    pattern: pat,
+    input: "https://example.com/products/shoes",
+    baseURL: None,
+  ) {
+    None => panic("no match"),
+    Some(r) => /* r.pathname.groups … */,
+  },
+}
+```
+
+### In scope (Phase 1)
+
+- Constructor string + component init
+- Named groups (`:name`), full wildcards (`*`), optional / `+` / `*` modifiers, `{…}` groups
+- Part-list matching (no ECMAScript RegExp engine)
+- Component-wise match against parsed URLs
+- Case-sensitive matching (ignore-case option plumbed for pathname/search/hash)
+
+### Deferred (URL Pattern)
+
+- Custom regexp groups `:name(…)`, `(…)` — rejected with `PatternUnsupportedRegexp`
+- Full ES `v` / `vi` RegExp fidelity
+- Complete `process a URLPatternInit` edge matrix / relative pathname join
+- IDNA hostnames in patterns
+
+## Deferred (URL library)
 
 - Full IDNA / UTS46 / punycode (non-ASCII domains fail)
 - Non-UTF-8 query encoding (Encoding Standard)

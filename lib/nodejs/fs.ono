@@ -21,10 +21,10 @@ extern "./fs_shim.mjs" {
 
 /// Classify `path` (absolute or process-relative). Missing is Ok(Missing), not Err.
 export function entry(path: String): Result<Entry, IoError> {
-  return rawEntry(path: path)
+  return rawEntry(path)
 }
 
 /// Read entire file as UTF-8. NotFound if missing or not a regular file.
 export function readText(path: String): Result<String, IoError> {
-  return rawReadText(path: path)
+  return rawReadText(path)
 }

@@ -49,7 +49,14 @@ fn lib_url_typechecks() {
 
 #[test]
 fn lib_url_modules_typecheck_individually() {
-    for rel in ["lib/url/percent.ono", "lib/url/host.ono", "lib/url/url.ono"] {
+    for rel in [
+        "lib/url/percent.ono",
+        "lib/url/host.ono",
+        "lib/url/url.ono",
+        "lib/url/pattern/tokenize.ono",
+        "lib/url/pattern/parts.ono",
+        "lib/url/pattern/pattern.ono",
+    ] {
         let path = root().join(rel);
         let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
         assert_eq!(
@@ -57,6 +64,37 @@ fn lib_url_modules_typecheck_individually() {
             "{rel} must typecheck\nstdout: {stdout}\nstderr: {stderr}"
         );
     }
+}
+
+#[test]
+fn urlpattern_demo_builds_and_runs() {
+    let src = root().join("tests/build_programs/urlpattern_demo.ono");
+    let out = tmp_out("urlpattern_demo");
+    let (code, stdout, stderr) = run_cli(&[
+        "build",
+        src.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code, 0,
+        "urlpattern_demo build failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let entry = find_entry(&out);
+    let run_main = root().join("runtime/run_main.mjs");
+    let output = Command::new("node")
+        .arg(&run_main)
+        .arg(&entry)
+        .output()
+        .expect("spawn node run_main");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "urlpattern_demo runtime failed status={:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
 }
 
 #[test]

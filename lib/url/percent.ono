@@ -23,11 +23,11 @@ export type EncodeSet =
   | EncodeUserinfo
 
 export function percentEncode(input: String, set: EncodeSet): String {
-  return percentEncodeFrom(input: input, set: set, from: 0, acc: "")
+  return percentEncodeFrom(input, set, from: 0, acc: "")
 }
 
 export function percentDecode(input: String): String {
-  return percentDecodeFrom(input: input, from: 0, acc: "")
+  return percentDecodeFrom(input, from: 0, acc: "")
 }
 
 // ── ASCII helpers (shared with host / url) ─────────────────────────────
@@ -152,7 +152,7 @@ export function asciiLowerChar(ch: String): String {
 }
 
 export function asciiLower(text: String): String {
-  return asciiLowerFrom(text: text, from: 0, acc: "")
+  return asciiLowerFrom(text, from: 0, acc: "")
 }
 
 export function digitValue(ch: String): Option<Int> {
@@ -177,7 +177,7 @@ export function asciiByteToChar(byte: Int): Option<String> {
     return None
   }
 
-  return Some(asciiByteToCharUnchecked(byte: byte))
+  return Some(asciiByteToCharUnchecked(byte))
 }
 
 /// Map a single character to its ASCII byte, if it is a known ASCII scalar.
@@ -320,15 +320,15 @@ export function asciiCharToByte(ch: String): Option<Int> {
 /// Encode one code point for `set`: either the character itself or `%HH`.
 /// Non-ASCII scalars are left unchanged (ASCII-first limitation).
 function encodeUnit(ch: String, set: EncodeSet): String {
-  return match asciiCharToByte(ch: ch) {
+  return match asciiCharToByte(ch) {
     None => ch,
     Some(b) => match set {
-      EncodeC0 => encodeC0Unit(ch: ch, b: b),
-      EncodeFragment => encodeFragmentUnit(ch: ch, b: b),
-      EncodeQuery => encodeQueryUnit(ch: ch, b: b),
-      EncodeSpecialQuery => encodeSpecialQueryUnit(ch: ch, b: b),
-      EncodePath => encodePathUnit(ch: ch, b: b),
-      EncodeUserinfo => encodeUserinfoUnit(ch: ch, b: b),
+      EncodeC0 => encodeC0Unit(ch, b),
+      EncodeFragment => encodeFragmentUnit(ch, b),
+      EncodeQuery => encodeQueryUnit(ch, b),
+      EncodeSpecialQuery => encodeSpecialQueryUnit(ch, b),
+      EncodePath => encodePathUnit(ch, b),
+      EncodeUserinfo => encodeUserinfoUnit(ch, b),
     },
   }
 }
@@ -448,12 +448,12 @@ function percentEncodeFrom(
     return acc
   }
 
-  let ch = string.slice(of: input, from: from, to: from + 1)
+  let ch = string.slice(of: input, from, to: from + 1)
   return percentEncodeFrom(
-    input: input,
-    set: set,
+    input,
+    set,
     from: from + 1,
-    acc: acc + encodeUnit(ch: ch, set: set),
+    acc: acc + encodeUnit(ch, set),
   )
 }
 
@@ -463,27 +463,27 @@ function percentDecodeFrom(input: String, from: Int, acc: String): String {
     return acc
   }
 
-  let ch = string.slice(of: input, from: from, to: from + 1)
+  let ch = string.slice(of: input, from, to: from + 1)
   if (ch == "%" && from + 2 < len) {
     let h1 = string.slice(of: input, from: from + 1, to: from + 2)
     let h2 = string.slice(of: input, from: from + 2, to: from + 3)
     return match hexDigitValue(ch: h1) {
-      None => percentDecodeFrom(input: input, from: from + 1, acc: acc + ch),
+      None => percentDecodeFrom(input, from: from + 1, acc: acc + ch),
       Some(v1) => match hexDigitValue(ch: h2) {
-        None => percentDecodeFrom(input: input, from: from + 1, acc: acc + ch),
+        None => percentDecodeFrom(input, from: from + 1, acc: acc + ch),
         Some(v2) => {
           let byte = v1 * 16 + v2
-          produce match asciiByteToChar(byte: byte) {
+          produce match asciiByteToChar(byte) {
             None => {
               // Non-ASCII byte: keep the three characters.
               produce percentDecodeFrom(
-                input: input,
+                input,
                 from: from + 3,
                 acc: acc + "%" + h1 + h2,
               )
             },
             Some(decoded) => percentDecodeFrom(
-              input: input,
+              input,
               from: from + 3,
               acc: acc + decoded,
             ),
@@ -493,7 +493,7 @@ function percentDecodeFrom(input: String, from: Int, acc: String): String {
     }
   }
 
-  return percentDecodeFrom(input: input, from: from + 1, acc: acc + ch)
+  return percentDecodeFrom(input, from: from + 1, acc: acc + ch)
 }
 
 function percentEncodeByte(byte: Int): String {
@@ -530,12 +530,8 @@ function asciiLowerFrom(text: String, from: Int, acc: String): String {
     return acc
   }
 
-  let ch = string.slice(of: text, from: from, to: from + 1)
-  return asciiLowerFrom(
-    text: text,
-    from: from + 1,
-    acc: acc + asciiLowerChar(ch: ch),
-  )
+  let ch = string.slice(of: text, from, to: from + 1)
+  return asciiLowerFrom(text, from: from + 1, acc: acc + asciiLowerChar(ch))
 }
 
 function asciiByteToCharUnchecked(byte: Int): String {

@@ -1564,3 +1564,36 @@ produce if (c) { produce A } else { produce B }
 
 Expression-position `if` (e.g. `let y = if … else …`, or a bare match arm
 without braces) is **not** rewritten.
+
+## R-URLPATTERN-1 — Pure Ono URL Pattern Phase 1 (2026-07-22)
+
+Implement a pure Ono subset of the [URL Pattern Standard](https://urlpattern.spec.whatwg.org/)
+under `lib/url/pattern/`. Spec snapshots live in `.context/urlpattern/`.
+
+**In scope:** tokenize, part-list parse/match, constructor-string create, component
+init, `exec` / `matchUrl` against `lib/url` parses. Matching uses an explicit part-list
+matcher (spec allows non-RegExp matching when there are no custom regexp groups).
+
+**Out of scope (Phase 1):** custom regexp groups (`PatternUnsupportedRegexp`), full ES
+`v`/`vi` engine, complete Init relative-path matrix, IDNA in patterns.
+
+Public API: `pattern.create`, `pattern.createFromInit`, `pattern.exec`,
+`pattern.matchUrl`, `pattern.matchUrlString`, `pattern.regexpGroupCount`.
+
+## R-ARG-PUN — Same-name call arguments may omit the label (2026-07-22)
+
+At a **declared** call (function or shape constructor), a bare identifier is a
+**pun** for a labeled argument whose label equals the identifier (§5.1):
+
+```ono
+// These are equivalent:
+Token(ty: ty, index: t.index, value: value)
+Token(ty, index: t.index, value)
+```
+
+- **Parse:** bare args are `Arg::Bare`; the checker maps a bare `Var(name)` to
+  the parameter labeled `name`.
+- **Format:** `label: name` where `name` is a bare variable equal to `label`
+  prints as `name` (no trivia between label and value). Different names stay
+  labeled (`ty: t`).
+- **Not** record-literal field puns (records still require `field: expr`).
