@@ -4,19 +4,18 @@ import "ono:task"
 async function work(of: Int): Task<Int, String> {
   if (of > 0) {
     return Ok(of * 2)
-  } else {
-    return Err("non-positive")
   }
+  return Err("non-positive")
 }
 
 export async function main(): Task<Int, String> {
   let r = await work(of: 21)
-  match r {
+  return match r {
     Ok(n) => {
       assert n == 42
       log.info(message: "async task ok")
-      return Ok(0)
+      produce Ok(0)
     },
-    Err(e) => return Err(e),
+    Err(e) => Err(e),
   }
 }

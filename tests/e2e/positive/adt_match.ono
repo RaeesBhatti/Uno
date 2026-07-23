@@ -5,9 +5,9 @@ type Plan =
   | Pro(seats: Int)
 
 function seatsOf(p: Plan): Int {
-  match p {
-    Free => return 0,
-    Pro(seats) => return seats,
+  return match p {
+    Free => 0,
+    Pro(seats) => seats,
   }
 }
 

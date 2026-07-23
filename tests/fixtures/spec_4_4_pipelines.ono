@@ -2,9 +2,9 @@
 import "ono:list"
 
 function doubleHead(of: List<Int>): Option<Int> {
-  match list.head(of: of) {
-    None => return None,
-    Some(n) => return Some(n * 2),
+  return match list.head(of: of) {
+    None => None,
+    Some(n) => Some(n * 2),
   }
 }
 
@@ -15,9 +15,9 @@ function wrapper(unused: Int): Option<Int> {
       where: (
         n,
       ) => if (n > 2) {
-        Some(n)
+        produce Some(n)
       } else {
-        None
+        produce None
       },
     )
   return doubleHead(of: users)

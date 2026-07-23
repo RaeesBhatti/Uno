@@ -5,12 +5,12 @@ import "ono:log"
 import "ono:result"
 
 export function main(): Result<String, String> {
-  match net.listen(port: 8787, onConn: onConn) {
+  return match net.listen(port: 8787, onConn: onConn) {
     Ok(_) => {
       log.info(message: "echo listening on 8787")
-      return Ok("listening")
+      produce Ok("listening")
     },
-    Err(e) => return Err(e.message),
+    Err(e) => Err(e.message),
   }
 }
 
@@ -20,11 +20,11 @@ function onConn(conn: Conn): Handled {
     handle: (
       chunk,
     ) => {
-      match net.write(of: conn, data: chunk) {
+      produce match net.write(of: conn, data: chunk) {
         Ok(_) => net.end(of: conn),
         Err(e) => {
           log.error(message: e.message)
-          net.end(of: conn)
+          produce net.end(of: conn)
         },
       }
     },

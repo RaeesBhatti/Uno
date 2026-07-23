@@ -1,1 +1,7 @@
-function f(unused: Int): Int { return if (1 == "x") { 1 } else { 0 } }
+function f(unused: Int): Int {
+  return if (1 == "x") {
+    1
+  } else {
+    0
+  }
+}

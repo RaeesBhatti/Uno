@@ -1,5 +1,3 @@
 export type Flag = Bool
 
-function f(unused: Int): Flag {
-  return true
-}
+function f(unused: Int): Flag { return true }

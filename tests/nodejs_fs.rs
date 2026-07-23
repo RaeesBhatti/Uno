@@ -63,28 +63,28 @@ import {{ File, Directory, Missing, NotFound }} from "nodejs:fs"
 import "ono:log"
 
 export function main(): Result<String, String> {{
-  match fs.entry(path: "{abs_s}") {{
-    Err(e) => return Err("entry failed"),
+  return match fs.entry(path: "{abs_s}") {{
+    Err(e) => Err("entry failed"),
     Ok(ent) => match ent {{
       File(size) => {{
-        if (size < 1) {{
-          return Err("empty file")
+        produce if (size < 1) {{
+          produce Err("empty file")
         }} else {{
-          match fs.readText(path: "{abs_s}") {{
-            Err(e) => return Err("read failed"),
+          produce match fs.readText(path: "{abs_s}") {{
+            Err(e) => Err("read failed"),
             Ok(body) => {{
-              if (body == "fs-ok\n") {{
+              produce if (body == "fs-ok\n") {{
                 log.info(message: "fs read ok")
-                return Ok("ok")
+                produce Ok("ok")
               }} else {{
-                return Err("bad body")
+                produce Err("bad body")
               }}
             }},
           }}
         }}
       }},
-      Directory => return Err("expected file"),
-      Missing => return Err("missing"),
+      Directory => Err("expected file"),
+      Missing => Err("missing"),
     }},
   }}
 }}

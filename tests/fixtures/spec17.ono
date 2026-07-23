@@ -21,9 +21,9 @@ function activeNames(of: List<Row>): List<String> {
       where: (
         u,
       ) => if (u.active) {
-        Some(u)
+        produce Some(u)
       } else {
-        None
+        produce None
       },
     )
     |> list.map(transform: (u) => u.name)
@@ -39,18 +39,18 @@ export function main(): Result<Int, String> {
     |> decode.parse(using: decodeUsers)
     |> result.mapErr(to: (e) => "decode at " + e.path)?
   let names = activeNames(of: users)
-  match names {
+  return match names {
     [] => {
       log.info(message: "nobody's here")
-      return Ok(0)
+      produce Ok(0)
     },
     [only] => {
       log.info(message: `just ${only}`)
-      return Ok(0)
+      produce Ok(0)
     },
     many => {
       log.info(message: `${list.length(of: many)} users online`)
-      return Ok(0)
+      produce Ok(0)
     },
   }
 }
@@ -61,9 +61,9 @@ test "inactive users are excluded" {
       where: (
         u,
       ) => if (u.active) {
-        Some(u)
+        produce Some(u)
       } else {
-        None
+        produce None
       },
     )
     |> list.map(transform: (u) => u.name)

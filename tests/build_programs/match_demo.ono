@@ -1,10 +1,10 @@
 import "ono:log"
 
 export function describe(of: Option<Int>): String {
-  match of {
-    None => return "none",
-    Some(0) => return "zero",
-    Some(n) => return "other",
+  return match of {
+    None => "none",
+    Some(0) => "zero",
+    Some(n) => "other",
   }
 }
 
@@ -15,12 +15,12 @@ export function main(): Int {
   match [1, 2, 3] {
     [] => {
       log.info(message: "empty")
-      0
+      produce 0
     },
     [x, ...rest] => {
       assert x == 1
       assert listLength(of: rest) == 2
-      0
+      produce 0
     },
   }
   log.info(message: "match ok")
@@ -28,8 +28,8 @@ export function main(): Int {
 }
 
 function listLength(of: List<Int>): Int {
-  match of {
-    [] => return 0,
-    [_, ...rest] => return 1 + listLength(of: rest),
+  return match of {
+    [] => 0,
+    [_, ...rest] => 1 + listLength(of: rest),
   }
 }

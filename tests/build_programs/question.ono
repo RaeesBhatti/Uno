@@ -3,9 +3,8 @@ import "ono:log"
 function mayFail(flag: Bool): Result<Int, String> {
   if (flag) {
     return Ok(42)
-  } else {
-    return Err("nope")
   }
+  return Err("nope")
 }
 
 function pipeline(flag: Bool): Result<Int, String> {
@@ -15,12 +14,18 @@ function pipeline(flag: Bool): Result<Int, String> {
 
 export function main(): Int {
   match pipeline(flag: true) {
-    Ok(n) => assert n == 43,
+    Ok(n) => {
+      assert n == 43
+      produce 0
+    },
     Err(_) => panic("expected Ok"),
   }
   match pipeline(flag: false) {
     Ok(_) => panic("expected Err"),
-    Err(e) => assert e == "nope",
+    Err(e) => {
+      assert e == "nope"
+      produce 0
+    },
   }
   log.info(message: "question ok")
   return 0

@@ -5,14 +5,12 @@ import "ono:result"
 export function main(): Int {
   let raw = "[1, 2, 3]"
   let parsed = json.parse(of: raw)
-  match parsed {
+  return match parsed {
     Ok(v) => {
       let s = json.stringify(of: v)
       assert s == "[1,2,3]"
-      0
+      produce 0
     },
     Err(_) => panic("json parse failed"),
   }
-  log.info(message: "json ok")
-  return 0
 }

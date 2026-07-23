@@ -10,9 +10,8 @@ function doubleLocal(of: Int): Int { return of * 2 }
 function maybe(useForeign: Bool, n: Int): Int {
   if (useForeign) {
     return identity(of: n)
-  } else {
-    return doubleLocal(of: n)
   }
+  return doubleLocal(of: n)
 }
 
 export function main(): Int {

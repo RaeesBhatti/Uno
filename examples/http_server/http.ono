@@ -96,33 +96,31 @@ let allowMethods: String = "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH"
 ///
 /// All Content-Length / Transfer-Encoding / size-limit decisions live here.
 export function feed(buf: String): Feed {
-  match indexOf(hay: buf, needle: headerEnd) {
+  return match indexOf(hay: buf, needle: headerEnd) {
     None => {
       if (string.length(of: buf) > maxHeaderBytes) {
-        return Kill
-      } else {
-        return NeedMore
+        produce Kill
       }
+      produce NeedMore
     },
     Some(headerEndAt) => {
       let headerBytes = headerEndAt + string.length(of: headerEnd)
       if (headerBytes > maxHeaderBytes) {
-        return Kill
-      } else {
-        return feedWithHeaders(
-          buf: buf,
-          headerEndAt: headerEndAt,
-          headerBytes: headerBytes,
-        )
+        produce Kill
       }
+      produce feedWithHeaders(
+        buf: buf,
+        headerEndAt: headerEndAt,
+        headerBytes: headerBytes,
+      )
     },
   }
 }
 
 /// Parse a complete raw HTTP/1 message (headers + body as sized by `feed`).
 export function parseMessage(raw: String): Result<Request, ParseError> {
-  match indexOf(hay: raw, needle: headerEnd) {
-    None => return Err(BadRequest(message: "incomplete header block\n")),
+  return match indexOf(hay: raw, needle: headerEnd) {
+    None => Err(BadRequest(message: "incomplete header block\n")),
     Some(headerEndAt) => {
       let head = string.slice(of: raw, from: 0, to: headerEndAt)
       let body = string.slice(
@@ -130,8 +128,8 @@ export function parseMessage(raw: String): Result<Request, ParseError> {
         from: headerEndAt + string.length(of: headerEnd),
         to: string.length(of: raw),
       )
-      match indexOf(hay: head, needle: crlf) {
-        None => return parseRequestLineOnly(line: head, body: body),
+      produce match indexOf(hay: head, needle: crlf) {
+        None => parseRequestLineOnly(line: head, body: body),
         Some(lineEnd) => {
           let line = string.slice(of: head, from: 0, to: lineEnd)
           let headerBlock = string.slice(
@@ -139,7 +137,7 @@ export function parseMessage(raw: String): Result<Request, ParseError> {
             from: lineEnd + string.length(of: crlf),
             to: string.length(of: head),
           )
-          return parseAfterRequestLine(
+          produce parseAfterRequestLine(
             line: line,
             headerBlock: headerBlock,
             body: body,
@@ -186,9 +184,9 @@ export function formatResponse(
   let connLine = "Connection: " + conn + crlf
   let clLine = "Content-Length: " + int.toString(of: response.contentLength) + crlf
   let typeLine = if (string.length(of: response.contentType) == 0) {
-    ""
+    produce ""
   } else {
-    "Content-Type: " + response.contentType + crlf
+    produce "Content-Type: " + response.contentType + crlf
   }
   let extras = formatExtraHeaders(headers: response.extraHeaders)
   return statusLine + dateLine + connLine + typeLine + clLine + extras + crlf + response.body
@@ -286,8 +284,8 @@ function feedWithHeaders(
   headerBytes: Int,
 ): Feed {
   let head = string.slice(of: buf, from: 0, to: headerEndAt)
-  match headerFieldsOf(head: head) {
-    None => return Kill,
+  return match headerFieldsOf(head: head) {
+    None => Kill,
     Some(headers) => match getHeader(
       headers: headers,
       name: "transfer-encoding",
@@ -295,22 +293,20 @@ function feedWithHeaders(
       Some(_) => {
         // Do not interpret chunked body; deliver headers-only so parse → 501.
         let raw = string.slice(of: buf, from: 0, to: headerBytes)
-        return Message(raw: raw, consume: headerBytes)
+        produce Message(raw: raw, consume: headerBytes)
       },
       None => match contentLengthOf(headers: headers) {
-        None => return Kill,
+        None => Kill,
         Some(bodyLen) => {
           if (bodyLen > maxBodyBytes) {
-            return Kill
-          } else {
-            let totalNeeded = headerBytes + bodyLen
-            if (string.length(of: buf) < totalNeeded) {
-              return NeedMore
-            } else {
-              let raw = string.slice(of: buf, from: 0, to: totalNeeded)
-              return Message(raw: raw, consume: totalNeeded)
-            }
+            produce Kill
           }
+          let totalNeeded = headerBytes + bodyLen
+          if (string.length(of: buf) < totalNeeded) {
+            produce NeedMore
+          }
+          let raw = string.slice(of: buf, from: 0, to: totalNeeded)
+          produce Message(raw: raw, consume: totalNeeded)
         },
       },
     },
@@ -327,7 +323,7 @@ function headerFieldsOf(head: String): Option<List<Header>> {
         from: lineEnd + string.length(of: crlf),
         to: string.length(of: head),
       )
-      match parseHeaderBlock(block: headerBlock) {
+      produce match parseHeaderBlock(block: headerBlock) {
         Ok(headers) => Some(headers),
         Err(_) => None,
       }
@@ -466,9 +462,9 @@ function requireHost(
     Http11 => match host {
       None => Err(BadRequest(message: "Host header required\n")),
       Some(h) => if (string.length(of: h) == 0) {
-        Err(BadRequest(message: "Host header required\n"))
+        produce Err(BadRequest(message: "Host header required\n"))
       } else {
-        Ok(0)
+        produce Ok(0)
       },
     },
   }
@@ -483,9 +479,9 @@ function validateContentLength(
     [only] => match parseNonNegInt(text: trimOws(text: only)) {
       None => Err(BadRequest(message: "invalid Content-Length\n")),
       Some(n) => if (n == string.length(of: body)) {
-        Ok(0)
+        produce Ok(0)
       } else {
-        Err(BadRequest(message: "Content-Length does not match body\n"))
+        produce Err(BadRequest(message: "Content-Length does not match body\n"))
       },
     },
     _ => Err(BadRequest(message: "multiple Content-Length headers\n")),
@@ -517,17 +513,16 @@ function parseRequestLine(line: String): Result<LineParts, ParseError> {
       if (string.length(of: methodToken) == 0 || string.length(of: targetToken) == 0 || string.length(
         of: versionToken,
       ) == 0) {
-        Err(BadRequest(message: "malformed request line\n"))
-      } else {
-        let version = parseVersion(token: versionToken)?
-        Ok(
-          LineParts(
-            method: parseMethod(token: methodToken),
-            target: targetToken,
-            version: version,
-          ),
-        )
+        produce Err(BadRequest(message: "malformed request line\n"))
       }
+      let version = parseVersion(token: versionToken)?
+      produce Ok(
+        LineParts(
+          method: parseMethod(token: methodToken),
+          target: targetToken,
+          version: version,
+        ),
+      )
     },
     _ => Err(BadRequest(message: "malformed request line\n")),
   }
@@ -559,9 +554,8 @@ function parseMethod(token: String): Method {
 function parseHeaderBlock(block: String): Result<List<Header>, ParseError> {
   if (string.length(of: block) == 0) {
     return Ok([])
-  } else {
-    return parseHeaderLines(block: block, from: 0, acc: [])
   }
+  return parseHeaderLines(block: block, from: 0, acc: [])
 }
 
 function parseHeaderLines(
@@ -572,33 +566,30 @@ function parseHeaderLines(
   let len = string.length(of: block)
   if (from >= len) {
     return Ok(acc)
-  } else {
-    return match indexOfFrom(hay: block, needle: crlf, from: from) {
-      None => {
-        let line = string.slice(of: block, from: from, to: len)
-        if (string.length(of: line) == 0) {
-          Ok(acc)
-        } else {
-          let h = parseHeaderLine(line: line)?
-          Ok(list.append(item: h, onto: acc))
-        }
-      },
-      Some(at) => {
-        let line = string.slice(of: block, from: from, to: at)
-        let next = at + string.length(of: crlf)
-        if (string.length(of: line) == 0) {
-          // empty line inside block is malformed (headerEnd already stripped)
-          Err(BadRequest(message: "malformed headers\n"))
-        } else {
-          let h = parseHeaderLine(line: line)?
-          parseHeaderLines(
-            block: block,
-            from: next,
-            acc: list.append(item: h, onto: acc),
-          )
-        }
-      },
-    }
+  }
+  return match indexOfFrom(hay: block, needle: crlf, from: from) {
+    None => {
+      let line = string.slice(of: block, from: from, to: len)
+      if (string.length(of: line) == 0) {
+        produce Ok(acc)
+      }
+      let h = parseHeaderLine(line: line)?
+      produce Ok(list.append(item: h, onto: acc))
+    },
+    Some(at) => {
+      let line = string.slice(of: block, from: from, to: at)
+      let next = at + string.length(of: crlf)
+      if (string.length(of: line) == 0) {
+        // empty line inside block is malformed (headerEnd already stripped)
+        produce Err(BadRequest(message: "malformed headers\n"))
+      }
+      let h = parseHeaderLine(line: line)?
+      produce parseHeaderLines(
+        block: block,
+        from: next,
+        acc: list.append(item: h, onto: acc),
+      )
+    },
   }
 }
 
@@ -607,19 +598,18 @@ function parseHeaderLine(line: String): Result<Header, ParseError> {
     None => Err(BadRequest(message: "malformed headers\n")),
     Some(colon) => {
       let name = string.slice(of: line, from: 0, to: colon)
-      match indexOfSpaceOrTab(text: name) {
+      produce match indexOfSpaceOrTab(text: name) {
         Some(_) => Err(BadRequest(message: "malformed headers\n")),
         None => {
           if (string.length(of: name) == 0) {
-            Err(BadRequest(message: "malformed headers\n"))
-          } else {
-            let rawValue = string.slice(
-              of: line,
-              from: colon + 1,
-              to: string.length(of: line),
-            )
-            Ok(Header(name: name, value: trimOws(text: rawValue)))
+            produce Err(BadRequest(message: "malformed headers\n"))
           }
+          let rawValue = string.slice(
+            of: line,
+            from: colon + 1,
+            to: string.length(of: line),
+          )
+          produce Ok(Header(name: name, value: trimOws(text: rawValue)))
         },
       }
     },
@@ -649,20 +639,19 @@ function findTokenFrom(
   let len = string.length(of: value)
   if (from >= len) {
     return None
-  } else {
-    match indexOfFrom(hay: value, needle: ",", from: from) {
-      None => {
-        let piece = trimOws(text: string.slice(of: value, from: from, to: len))
-        return namesEqualIgnoreAsciiCase(left: piece, right: token)
-      },
-      Some(at) => {
-        let piece = trimOws(text: string.slice(of: value, from: from, to: at))
-        match namesEqualIgnoreAsciiCase(left: piece, right: token) {
-          Some(t) => return Some(t),
-          None => return findTokenFrom(value: value, token: token, from: at + 1),
-        }
-      },
-    }
+  }
+  return match indexOfFrom(hay: value, needle: ",", from: from) {
+    None => {
+      let piece = trimOws(text: string.slice(of: value, from: from, to: len))
+      produce namesEqualIgnoreAsciiCase(left: piece, right: token)
+    },
+    Some(at) => {
+      let piece = trimOws(text: string.slice(of: value, from: from, to: at))
+      produce match namesEqualIgnoreAsciiCase(left: piece, right: token) {
+        Some(t) => Some(t),
+        None => findTokenFrom(value: value, token: token, from: at + 1),
+      }
+    },
   }
 }
 
@@ -677,14 +666,12 @@ function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
   let nLen = string.length(of: needle)
   if (from + nLen > hLen) {
     return None
-  } else {
-    let piece = string.slice(of: hay, from: from, to: from + nLen)
-    if (piece == needle) {
-      return Some(from)
-    } else {
-      return indexOfFrom(hay: hay, needle: needle, from: from + 1)
-    }
   }
+  let piece = string.slice(of: hay, from: from, to: from + nLen)
+  if (piece == needle) {
+    return Some(from)
+  }
+  return indexOfFrom(hay: hay, needle: needle, from: from + 1)
 }
 
 function splitSpace(text: String): List<String> {
@@ -699,18 +686,17 @@ function splitSpaceFrom(
   let len = string.length(of: text)
   if (from >= len) {
     return acc
-  } else {
-    match skipSpaces(text: text, from: from) {
-      None => return acc,
-      Some(start) => {
-        let part = takeUntilSpace(text: text, from: start)
-        return splitSpaceFrom(
-          text: text,
-          from: part.next,
-          acc: list.append(item: part.token, onto: acc),
-        )
-      },
-    }
+  }
+  return match skipSpaces(text: text, from: from) {
+    None => acc,
+    Some(start) => {
+      let part = takeUntilSpace(text: text, from: start)
+      produce splitSpaceFrom(
+        text: text,
+        from: part.next,
+        acc: list.append(item: part.token, onto: acc),
+      )
+    },
   }
 }
 
@@ -718,14 +704,12 @@ function skipSpaces(text: String, from: Int): Option<Int> {
   let len = string.length(of: text)
   if (from >= len) {
     return None
-  } else {
-    let ch = string.slice(of: text, from: from, to: from + 1)
-    if (ch == " ") {
-      return skipSpaces(text: text, from: from + 1)
-    } else {
-      return Some(from)
-    }
   }
+  let ch = string.slice(of: text, from: from, to: from + 1)
+  if (ch == " ") {
+    return skipSpaces(text: text, from: from + 1)
+  }
+  return Some(from)
 }
 
 function takeUntilSpace(text: String, from: Int): { token: String, next: Int } {
@@ -740,9 +724,8 @@ function takeUntilSpaceAt(
   let end = string.length(of: text)
   if (at >= end || charAt(text: text, i: at) == " ") {
     return { token: string.slice(of: text, from: start, to: at), next: at }
-  } else {
-    return takeUntilSpaceAt(text: text, at: at + 1, start: start)
   }
+  return takeUntilSpaceAt(text: text, at: at + 1, start: start)
 }
 
 function charAt(text: String, i: Int): String {
@@ -754,36 +737,31 @@ function trimOws(text: String): String {
   let end = skipOwsEnd(text: text, to: string.length(of: text))
   if (start >= end) {
     return ""
-  } else {
-    return string.slice(of: text, from: start, to: end)
   }
+  return string.slice(of: text, from: start, to: end)
 }
 
 function skipOws(text: String, from: Int): Int {
   let len = string.length(of: text)
   if (from >= len) {
     return from
-  } else {
-    let ch = charAt(text: text, i: from)
-    if (ch == " " || ch == "\u{9}") {
-      return skipOws(text: text, from: from + 1)
-    } else {
-      return from
-    }
   }
+  let ch = charAt(text: text, i: from)
+  if (ch == " " || ch == "\u{9}") {
+    return skipOws(text: text, from: from + 1)
+  }
+  return from
 }
 
 function skipOwsEnd(text: String, to: Int): Int {
   if (to <= 0) {
     return 0
-  } else {
-    let ch = charAt(text: text, i: to - 1)
-    if (ch == " " || ch == "\u{9}") {
-      return skipOwsEnd(text: text, to: to - 1)
-    } else {
-      return to
-    }
   }
+  let ch = charAt(text: text, i: to - 1)
+  if (ch == " " || ch == "\u{9}") {
+    return skipOwsEnd(text: text, to: to - 1)
+  }
+  return to
 }
 
 /// Some(index) of the first space or tab, if any.
@@ -795,14 +773,12 @@ function indexOfSpaceOrTabFrom(text: String, from: Int): Option<Int> {
   let len = string.length(of: text)
   if (from >= len) {
     return None
-  } else {
-    let ch = charAt(text: text, i: from)
-    if (ch == " " || ch == "\u{9}") {
-      return Some(from)
-    } else {
-      return indexOfSpaceOrTabFrom(text: text, from: from + 1)
-    }
   }
+  let ch = charAt(text: text, i: from)
+  if (ch == " " || ch == "\u{9}") {
+    return Some(from)
+  }
+  return indexOfSpaceOrTabFrom(text: text, from: from + 1)
 }
 
 /// Some(left) when ASCII-lowered forms are equal; None otherwise.
@@ -812,9 +788,8 @@ function namesEqualIgnoreAsciiCase(
 ): Option<String> {
   if (asciiLower(text: left) == asciiLower(text: right)) {
     return Some(left)
-  } else {
-    return None
   }
+  return None
 }
 
 function asciiLower(text: String): String {
@@ -825,69 +800,62 @@ function asciiLowerFrom(text: String, from: Int, acc: String): String {
   let len = string.length(of: text)
   if (from >= len) {
     return acc
-  } else {
-    let ch = charAt(text: text, i: from)
-    return asciiLowerFrom(
-      text: text,
-      from: from + 1,
-      acc: acc + asciiLowerChar(ch: ch),
-    )
   }
+  let ch = charAt(text: text, i: from)
+  return asciiLowerFrom(
+    text: text,
+    from: from + 1,
+    acc: acc + asciiLowerChar(ch: ch),
+  )
 }
 
 function asciiLowerChar(ch: String): String {
-  match ch {
-    "A" => return "a",
-    "B" => return "b",
-    "C" => return "c",
-    "D" => return "d",
-    "E" => return "e",
-    "F" => return "f",
-    "G" => return "g",
-    "H" => return "h",
-    "I" => return "i",
-    "J" => return "j",
-    "K" => return "k",
-    "L" => return "l",
-    "M" => return "m",
-    "N" => return "n",
-    "O" => return "o",
-    "P" => return "p",
-    "Q" => return "q",
-    "R" => return "r",
-    "S" => return "s",
-    "T" => return "t",
-    "U" => return "u",
-    "V" => return "v",
-    "W" => return "w",
-    "X" => return "x",
-    "Y" => return "y",
-    "Z" => return "z",
-    other => return other,
+  return match ch {
+    "A" => "a",
+    "B" => "b",
+    "C" => "c",
+    "D" => "d",
+    "E" => "e",
+    "F" => "f",
+    "G" => "g",
+    "H" => "h",
+    "I" => "i",
+    "J" => "j",
+    "K" => "k",
+    "L" => "l",
+    "M" => "m",
+    "N" => "n",
+    "O" => "o",
+    "P" => "p",
+    "Q" => "q",
+    "R" => "r",
+    "S" => "s",
+    "T" => "t",
+    "U" => "u",
+    "V" => "v",
+    "W" => "w",
+    "X" => "x",
+    "Y" => "y",
+    "Z" => "z",
+    other => other,
   }
 }
 
 function parseNonNegInt(text: String): Option<Int> {
   if (string.length(of: text) == 0) {
     return None
-  } else {
-    return parseNonNegIntFrom(text: text, from: 0, acc: 0)
   }
+  return parseNonNegIntFrom(text: text, from: 0, acc: 0)
 }
 
 function parseNonNegIntFrom(text: String, from: Int, acc: Int): Option<Int> {
   let len = string.length(of: text)
   if (from >= len) {
     return Some(acc)
-  } else {
-    match digitValue(ch: charAt(text: text, i: from)) {
-      None => return None,
-      Some(d) => return parseNonNegIntFrom(
-        text: text,
-        from: from + 1,
-        acc: acc * 10 + d,
-      ),
-    }
+  }
+  return match digitValue(ch: charAt(text: text, i: from)) {
+    None => None,
+    Some(d) => parseNonNegIntFrom(text: text, from: from + 1, acc: acc * 10 + d),
   }
 }
 

@@ -9,9 +9,9 @@ export function main(): Int {
       where: (
         n,
       ) => if (n % 4 == 0) {
-        Some(n)
+        produce Some(n)
       } else {
-        None
+        produce None
       },
     )
   assert list.length(of: evens) == 2

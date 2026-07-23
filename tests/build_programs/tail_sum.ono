@@ -3,22 +3,17 @@ import "ono:list"
 import "ono:log"
 
 function sum(of: List<Int>, acc: Int): Int {
-  match of {
-    [] => return acc,
-    [x, ...rest] => return sum(of: rest, acc: acc + x),
+  return match of {
+    [] => acc,
+    [x, ...rest] => sum(of: rest, acc: acc + x),
   }
 }
 
 function range(from: Int, to: Int, acc: List<Int>): List<Int> {
   if (from >= to) {
     return acc
-  } else {
-    return range(
-      from: from + 1,
-      to: to,
-      acc: list.prepend(item: from, onto: acc),
-    )
   }
+  return range(from: from + 1, to: to, acc: list.prepend(item: from, onto: acc))
 }
 
 export function main(): Int {

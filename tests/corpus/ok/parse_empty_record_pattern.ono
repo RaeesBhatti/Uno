@@ -7,15 +7,15 @@ type Mode =
 
 function g(r: {}): Int {
   let {} = r
-  match r {
-    {} => return 1,
+  return match r {
+    {} => 1,
   }
 }
 
 function h(of: Mode): String {
-  match of {
-    Active => return "active",
-    Idle => return "idle",
+  return match of {
+    Active => "active",
+    Idle => "idle",
   }
 }
 

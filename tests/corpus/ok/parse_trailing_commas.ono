@@ -17,9 +17,9 @@ function f(x: Int, y: Int): Int {
   let xs = [1, 2, 3]
   let r = { a: 1, b: 2 }
   let g = (a, b) => a
-  match xs {
-    [h, t] => return h,
-    [only] => return only,
-    _ => return 0,
+  return match xs {
+    [h, t] => h,
+    [only] => only,
+    _ => 0,
   }
 }

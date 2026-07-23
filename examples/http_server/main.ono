@@ -38,7 +38,7 @@ export function main(): Result<String, String> {
       log.info(
         message: `http://127.0.0.1:${listenPort}  (static ${static.siteRoot}, /health, POST /echo)`,
       )
-      Ok("listening")
+      produce Ok("listening")
     },
     Err(e) => Err(e.message),
   }
@@ -58,7 +58,7 @@ async function serveConn(conn: Conn, buf: String): Task<String, String> {
     Ok(s) => Ok(s),
     Err(e) => {
       net.destroy(of: conn)
-      Err(e.message)
+      produce Err(e.message)
     },
   }
 }
@@ -67,17 +67,17 @@ async function serve(conn: Conn, buf: String): Task<String, NetError> {
   return match http.feed(buf: buf) {
     NeedMore => {
       let chunkOpt = await net.read(of: conn, max: readMax)?
-      match chunkOpt {
+      produce match chunkOpt {
         None => {
           net.end(of: conn)
-          Ok("closed")
+          produce Ok("closed")
         },
         Some(chunk) => await serve(conn: conn, buf: buf + chunk),
       }
     },
     Kill => {
       net.destroy(of: conn)
-      Ok("closed")
+      produce Ok("closed")
     },
     Reject(response, consume, connection) => {
       let data = http.formatResponse(
@@ -85,7 +85,7 @@ async function serve(conn: Conn, buf: String): Task<String, NetError> {
         connection: connection,
         date: httpDatePlaceholder,
       )
-      await afterRespond(
+      produce await afterRespond(
         conn: conn,
         buf: buf,
         data: data,
@@ -116,7 +116,7 @@ async function serveMessage(
         connection: Close,
         date: httpDatePlaceholder,
       )
-      await afterRespond(
+      produce await afterRespond(
         conn: conn,
         buf: buf,
         data: data,
@@ -150,7 +150,7 @@ async function serveMessage(
         connection: connection,
         date: httpDatePlaceholder,
       )
-      await afterRespond(
+      produce await afterRespond(
         conn: conn,
         buf: buf,
         data: data,
@@ -172,7 +172,7 @@ async function afterRespond(
   return match connection {
     Close => {
       net.end(of: conn)
-      Ok("closed")
+      produce Ok("closed")
     },
     KeepAlive => {
       let rest = string.slice(
@@ -181,7 +181,7 @@ async function afterRespond(
         to: string.length(of: buf),
       )
       // Stay in the NetError-typed loop; serveConn is only the outer boundary.
-      await serve(conn: conn, buf: rest)
+      produce await serve(conn: conn, buf: rest)
     },
   }
 }

@@ -1,5 +1,5 @@
-type Switch = On | Off
+type Switch =
+  | On
+  | Off
 
-function f(unused: Int): Switch {
-  return On
-}
+function f(unused: Int): Switch { return On }

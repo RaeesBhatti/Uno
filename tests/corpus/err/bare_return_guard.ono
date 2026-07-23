@@ -1,5 +1,5 @@
 function f(x: Int): Int {
-  match x {
+  return match x {
     y if return => 1,
     _ => 2,
   }
