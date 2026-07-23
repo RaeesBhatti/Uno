@@ -10,11 +10,19 @@ codes, and emit ESM that runs under node.
 ## Build
 
 ```sh
-cargo build
+# Compiler + LSP + Zed extension (queries + WASM) — prefer this so nothing is forgotten:
+./scripts/build-all.sh
+
+cargo build              # host binary only
 cargo test
 # M7 end-to-end hardening gate only:
 cargo test --test e2e_deliverable
 ```
+
+`./scripts/build-all.sh` runs `cargo build --release`, syncs tree-sitter
+highlight queries into `zed-extension/`, optionally regenerates the grammar,
+and builds `zed-extension/extension.wasm`. Flags: `--skip-grammar`,
+`--skip-extension` (or `ONO_SKIP_EDITOR=1`).
 
 Host triple: **aarch64-apple-darwin** only (compiler/tooling host).
 
@@ -102,9 +110,9 @@ printf 'Content-Length: 123\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize"
 # in-process unit tests: cargo test --lib lsp
 ```
 
-Editor integration (Zed extension) lives under the separate zed-ono workstream
-(`.context/zed-ono/`). For local use, ensure `ono` is on `PATH` and configure
-the language server command as `ono` with argument `lsp`.
+Editor integration: `./scripts/build-all.sh`, then install the Ono **dev
+extension** from `zed-extension/` and put `target/release` on `PATH` (or set
+`ONO_LSP_PATH`). Language server command: `ono lsp`.
 
 ## End-to-end suite (M7)
 
