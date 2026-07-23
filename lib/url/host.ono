@@ -43,6 +43,7 @@ export function parse(
       DomainMode => Err(HostEmpty),
     }
   }
+
   let first = string.slice(of: input, from: 0, to: 1)
   if (first == "[") {
     let len = string.length(of: input)
@@ -50,12 +51,14 @@ export function parse(
     if (last != "]") {
       return Err(HostIpv6Unclosed)
     }
+
     let inner = string.slice(of: input, from: 1, to: len - 1)
     return match parseIpv6(input: inner) {
       None => Err(HostInvalid),
       Some(addr) => Ok(Ipv6(addr)),
     }
   }
+
   return match mode {
     OpaqueMode => parseOpaque(input: input),
     DomainMode => parseDomainOrIpv4(input: input),
@@ -113,6 +116,7 @@ function firstForbiddenFrom(text: String, from: Int): Option<String> {
   if (from >= len) {
     return None
   }
+
   let ch = string.slice(of: text, from: from, to: from + 1)
   return match ch {
     "\u{0}" => Some(ch),
@@ -146,6 +150,7 @@ function firstNonAsciiFrom(text: String, from: Int): Option<String> {
   if (from >= len) {
     return None
   }
+
   let ch = string.slice(of: text, from: from, to: from + 1)
   return match percent.asciiCharToByte(ch: ch) {
     None => Some(ch),
@@ -161,6 +166,7 @@ function tryParseIpv4(input: String): Option<Int> {
   if (n < 1 || n > 4) {
     return None
   }
+
   return parseIpv4Parts(parts: parts, index: 0, acc: 0)
 }
 
@@ -181,11 +187,14 @@ function parseIpv4Parts(
             if (num > maxLast) {
               produce None
             }
+
             produce Some(acc + num)
           }
+
           if (num > 255) {
             produce None
           }
+
           produce parseIpv4Parts(
             parts: rest,
             index: index + 1,
@@ -211,15 +220,19 @@ function pow256(exp: Int): Int {
   if (exp <= 0) {
     return 1
   }
+
   if (exp == 1) {
     return 256
   }
+
   if (exp == 2) {
     return 65536
   }
+
   if (exp == 3) {
     return 16777216
   }
+
   return 1
 }
 
@@ -227,6 +240,7 @@ function parseIpv4Number(text: String): Option<Int> {
   if (string.length(of: text) == 0) {
     return None
   }
+
   return parseDecimal(text: text, from: 0, acc: 0)
 }
 
@@ -235,6 +249,7 @@ function parseDecimal(text: String, from: Int, acc: Int): Option<Int> {
   if (from >= len) {
     return Some(acc)
   }
+
   let ch = string.slice(of: text, from: from, to: from + 1)
   return match percent.digitValue(ch: ch) {
     None => None,
@@ -255,6 +270,7 @@ function trailingNumericLabel(text: String): Option<String> {
           Some(p) => asciiNumberString(text: p),
         }
       }
+
       produce asciiNumberString(text: last)
     },
   }
@@ -265,6 +281,7 @@ function asciiNumberString(text: String): Option<String> {
   if (string.length(of: text) == 0) {
     return None
   }
+
   return allDigitsOrNone(text: text, from: 0)
 }
 
@@ -273,6 +290,7 @@ function allDigitsOrNone(text: String, from: Int): Option<String> {
   if (from >= len) {
     return Some(text)
   }
+
   let ch = string.slice(of: text, from: from, to: from + 1)
   return match percent.digitValue(ch: ch) {
     None => None,
@@ -295,6 +313,7 @@ function splitDotsFrom(
     let piece = string.slice(of: of, from: start, to: from)
     return list.append(item: piece, onto: acc)
   }
+
   let ch = string.slice(of: of, from: from, to: from + 1)
   if (ch == ".") {
     let piece = string.slice(of: of, from: start, to: from)
@@ -305,6 +324,7 @@ function splitDotsFrom(
       acc: list.append(item: piece, onto: acc),
     )
   }
+
   return splitDotsFrom(of: of, from: from + 1, start: start, acc: acc)
 }
 
@@ -341,6 +361,7 @@ function parseIpv6(input: String): Option<String> {
   if (string.length(of: input) == 0) {
     return None
   }
+
   return match parseIpv6Pieces(input: input) {
     None => None,
     Some(canon) => Some(canon),
@@ -353,6 +374,7 @@ function parseIpv6Pieces(input: String): Option<String> {
   if (emptyCount > 2) {
     return None
   }
+
   return validateIpv6Parts(parts: raw, input: input)
 }
 
@@ -363,12 +385,14 @@ function validateIpv6Parts(parts: List<String>, input: String): Option<String> {
       if (n > 8) {
         produce None
       }
+
       if (n < 8) {
         produce match indexOfSubstring(hay: input, needle: "::", from: 0) {
           None => None,
           Some(_) => Some(percent.asciiLower(text: input)),
         }
       }
+
       produce Some(percent.asciiLower(text: input))
     },
   }
@@ -380,10 +404,12 @@ function indexOfSubstring(hay: String, needle: String, from: Int): Option<Int> {
   if (from + nLen > hLen) {
     return None
   }
+
   let piece = string.slice(of: hay, from: from, to: from + nLen)
   if (piece == needle) {
     return Some(from)
   }
+
   return indexOfSubstring(hay: hay, needle: needle, from: from + 1)
 }
 
@@ -394,6 +420,7 @@ function checkPieces(parts: List<String>, pieceCount: Int): Option<Int> {
       if (string.length(of: p) == 0) {
         produce checkPieces(parts: rest, pieceCount: pieceCount)
       }
+
       produce match parseHexPiece(text: p) {
         None => None,
         Some(_) => checkPieces(parts: rest, pieceCount: pieceCount + 1),
@@ -408,6 +435,7 @@ function parseHexPiece(text: String): Option<String> {
   if (len < 1 || len > 4) {
     return None
   }
+
   return allHexOrNone(text: text, from: 0)
 }
 
@@ -416,6 +444,7 @@ function allHexOrNone(text: String, from: Int): Option<String> {
   if (from >= len) {
     return Some(text)
   }
+
   let ch = string.slice(of: text, from: from, to: from + 1)
   return match percent.hexDigitValue(ch: ch) {
     None => None,
@@ -438,6 +467,7 @@ function splitColonsFrom(
     let piece = string.slice(of: of, from: start, to: from)
     return list.append(item: piece, onto: acc)
   }
+
   let ch = string.slice(of: of, from: from, to: from + 1)
   if (ch == ":") {
     let piece = string.slice(of: of, from: start, to: from)
@@ -448,6 +478,7 @@ function splitColonsFrom(
       acc: list.append(item: piece, onto: acc),
     )
   }
+
   return splitColonsFrom(of: of, from: from + 1, start: start, acc: acc)
 }
 

@@ -11,6 +11,7 @@ function maybe(useForeign: Bool, n: Int): Int {
   if (useForeign) {
     return identity(of: n)
   }
+
   return doubleLocal(of: n)
 }
 

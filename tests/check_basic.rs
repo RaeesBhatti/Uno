@@ -529,3 +529,372 @@ function add(a: Int, b: Int): Int { return a + b }
 "#,
     );
 }
+
+// ── R-IF-TOTAL-VALUE ─────────────────────────────────────────────────
+
+#[test]
+fn incomplete_if_as_let_value_is_error() {
+    let src = r#"
+function f(x: Int): Int {
+  let y = if (x < 0) {
+    produce 0
+  }
+  return y
+}
+"#;
+    assert!(
+        has_code(src, Code::E0401),
+        "incomplete if bound to let must error, codes: {:?}\n{:?}",
+        codes(src),
+        check::check_source("test.ono", src)
+            .diagnostics()
+            .iter()
+            .map(|d| &d.message)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn incomplete_if_as_return_operand_is_error() {
+    let src = r#"
+function f(x: Int): Int {
+  return if (x < 0) {
+    produce 0
+  }
+}
+"#;
+    assert!(
+        has_code(src, Code::E0401),
+        "incomplete if under return must error, codes: {:?}",
+        codes(src)
+    );
+}
+
+#[test]
+fn incomplete_else_if_chain_as_value_is_error() {
+    let src = r#"
+function f(x: Int): Int {
+  let y = if (x < 0) {
+    produce 0
+  } else if (x == 0) {
+    produce 1
+  }
+  return y
+}
+"#;
+    assert!(
+        has_code(src, Code::E0401),
+        "else-if without final else as value must error, codes: {:?}",
+        codes(src)
+    );
+}
+
+#[test]
+fn total_if_as_let_value_is_ok() {
+    check_ok(
+        r#"
+function f(x: Int): Int {
+  let y = if (x < 0) {
+    produce 0
+  } else {
+    produce x
+  }
+  return y
+}
+"#,
+    );
+}
+
+#[test]
+fn statement_early_exit_if_is_ok() {
+    check_ok(
+        r#"
+function f(x: Int): Int {
+  if (x < 0) {
+    return 0
+  }
+  return x
+}
+
+function g(x: Option<Int>): Option<Int> {
+  return match x {
+    None => None,
+    Some(n) => {
+      if (n > 8) {
+        produce None
+      }
+      produce Some(n)
+    },
+  }
+}
+"#,
+    );
+}
+
+// ── R-PRODUCE B1 — statement-if transparent produce frames ───────────
+
+#[test]
+fn statement_if_produce_unifies_with_outer_arm() {
+    // Nested produce frames used to accept `produce "no"` here (then-block
+    // typed in isolation). B1: produce targets the arm — must be Option<Int>.
+    let src = r#"
+function bad(x: Int): Int {
+  return match x {
+    n => {
+      if (n < 0) {
+        produce "no"
+      }
+      produce n
+    },
+  }
+}
+"#;
+    let checked = check::check_source("test.ono", src);
+    let diags = checked.diagnostics();
+    assert!(
+        !diags.is_empty(),
+        "produce String in Int arm must error (B1), got ok"
+    );
+    let msg = diags
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        msg.contains("produce") || msg.contains("String") || msg.contains("Int"),
+        "expected produce/type mismatch, got: {msg}"
+    );
+}
+
+#[test]
+fn statement_if_produce_siblings_same_arm_type_ok() {
+    check_ok(
+        r#"
+function g(x: Int): Option<Int> {
+  return match x {
+    n => {
+      if (n > 8) {
+        produce None
+      }
+      if (n < 0) {
+        if (n < -10) {
+          produce None
+        }
+        produce None
+      }
+      produce Some(n)
+    },
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn value_if_arms_still_own_produce_frames() {
+    check_ok(
+        r#"
+function f(x: Int): Int {
+  let y = if (x < 0) {
+    produce 0
+  } else {
+    produce x
+  }
+  return y
+}
+"#,
+    );
+}
+
+#[test]
+fn produce_in_function_body_statement_if_is_error() {
+    // Function body is not a value region; statement-if is transparent →
+    // produce has no frame. Use `return`.
+    let src = r#"
+function f(x: Int): Int {
+  if (x < 0) {
+    produce 0
+  }
+  return x
+}
+"#;
+    assert!(
+        has_code(src, Code::E0412),
+        "produce in function-level statement-if must be E0412, codes: {:?}",
+        codes(src)
+    );
+}
+
+// ── Path coverage (Never ≠ always-exits) ─────────────────────────────
+
+#[test]
+fn function_incomplete_if_return_is_error() {
+    let src = r#"
+function f(x: Int): Int {
+  if (x < 0) {
+    return 0
+  }
+}
+"#;
+    assert!(
+        has_code(src, Code::E0841),
+        "incomplete last if must not count as full coverage, codes: {:?}",
+        codes(src)
+    );
+}
+
+#[test]
+fn match_arm_incomplete_if_produce_is_error() {
+    let src = r#"
+function g(x: Int): Int {
+  return match x {
+    n => {
+      if (n < 0) {
+        produce 0
+      }
+    },
+  }
+}
+"#;
+    assert!(
+        has_code(src, Code::E0412),
+        "incomplete produce paths in arm must error, codes: {:?}",
+        codes(src)
+    );
+}
+
+#[test]
+fn value_block_incomplete_if_produce_is_error() {
+    let src = r#"
+function h(x: Int): Int {
+  let y = {
+    if (x < 0) {
+      produce 0
+    }
+  }
+  return y
+}
+"#;
+    assert!(
+        has_code(src, Code::E0412),
+        "incomplete value block must error, codes: {:?}",
+        codes(src)
+    );
+}
+
+#[test]
+fn value_if_arm_incomplete_inner_if_is_error() {
+    let src = r#"
+function f(x: Int): Int {
+  let y = if (x < 0) {
+    produce 0
+  } else {
+    if (x == 0) {
+      produce 1
+    }
+  }
+  return y
+}
+"#;
+    assert!(
+        has_code(src, Code::E0412),
+        "value-if else arm incomplete path must error, codes: {:?}",
+        codes(src)
+    );
+}
+
+#[test]
+fn early_exit_then_final_return_still_ok() {
+    check_ok(
+        r#"
+function f(x: Int): Int {
+  if (x < 0) {
+    return 0
+  }
+  return x
+}
+
+function g(x: Int): Int {
+  return match x {
+    n => {
+      if (n < 0) {
+        produce 0
+      }
+      produce n
+    },
+  }
+}
+"#,
+    );
+}
+
+// ── R-RETURN-VALUE-REGION ────────────────────────────────────────────
+
+#[test]
+fn return_in_value_if_arm_is_error() {
+    let src = r#"
+function f(x: Int): Int {
+  let y = if (x < 0) {
+    return 0
+  } else {
+    produce 1
+  }
+  return 999
+}
+"#;
+    assert!(
+        has_code(src, Code::E0841),
+        "return in value-if must be E0841, codes: {:?}",
+        codes(src)
+    );
+}
+
+#[test]
+fn return_in_standalone_value_block_is_error() {
+    let src = r#"
+function f(x: Int): Int {
+  let y = {
+    if (x < 0) {
+      return 0
+    }
+    produce 1
+  }
+  return 999
+}
+"#;
+    assert!(
+        has_code(src, Code::E0841),
+        "return in value block must be E0841, codes: {:?}",
+        codes(src)
+    );
+}
+
+#[test]
+fn return_in_function_body_statement_if_still_ok() {
+    check_ok(
+        r#"
+function f(x: Int): Int {
+  if (x < 0) {
+    return 0
+  }
+  return x
+}
+"#,
+    );
+}
+
+#[test]
+fn value_if_with_produce_both_arms_ok() {
+    check_ok(
+        r#"
+function f(x: Int): Int {
+  let y = if (x < 0) {
+    produce 0
+  } else {
+    produce 1
+  }
+  return y + 100
+}
+"#,
+    );
+}

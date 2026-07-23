@@ -1191,6 +1191,8 @@ impl<'a> Printer<'a> {
                         self.emit_produce_if_early_return_prefix(e, if_e)?;
                         self.emit_if_early_return(if_e)?;
                         self.emit_eol_after(e.span.end)?;
+                        // Flattened else body already has internal blanks; no
+                        // extra sibling blank for the whole expanded item.
                         continue;
                     }
                     // Non-first-item unary `-` needs a synthesized group so
@@ -1216,6 +1218,13 @@ impl<'a> Printer<'a> {
                     }
                     self.emit_eol_after(e.span.end)?;
                 }
+            }
+            // After early-exit incomplete `if` (then exits; false falls
+            // through), blank line before the next sibling statement.
+            if i + 1 < block.items.len()
+                && ast::block_item_is_early_exit_incomplete_if(item)
+            {
+                self.emit_blank()?;
             }
         }
         // Pre-closer own-line trivia stays inside the block (R-M3-5/9).
@@ -2734,10 +2743,15 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// R-FMT-EARLY-RETURN: then-only `if`, then else body as following statements.
+    /// R-FMT-EARLY-RETURN: then-only `if`, blank, then else body as following statements.
     fn emit_if_early_return(&mut self, i: &ast::IfExpr) -> Result<(), FormatError> {
         debug_assert!(ast::if_both_arms_always_exit(i));
         self.emit_if_with_else(i, false)?;
+        // Then-only early-exit `if` always exits on true; false continues into
+        // the sequenced else body — blank separates exit from fall-through.
+        if i.else_.is_some() {
+            self.emit_blank()?;
+        }
         self.emit_early_return_else_tail(i)?;
         Ok(())
     }
@@ -2762,7 +2776,7 @@ impl<'a> Printer<'a> {
                 if self.has_unconsumed_trivia_in(else_end, body_start) {
                     self.emit_trivia_between(else_end, body_start, BetweenLayout::BeforeKeyword)?;
                 }
-                for item in &b.items {
+                for (j, item) in b.items.iter().enumerate() {
                     self.force_newline()?;
                     match item {
                         BlockItem::Let(l) => {
@@ -2785,11 +2799,17 @@ impl<'a> Printer<'a> {
                                 self.emit_produce_if_early_return_prefix(ex, inner)?;
                                 self.emit_if_early_return(inner)?;
                                 self.emit_eol_after(ex.span.end)?;
+                                // Nested flatten blanks internally; skip sibling blank.
                                 continue;
                             }
                             self.emit_expr(ex, ParentCtx::Root)?;
                             self.emit_eol_after(ex.span.end)?;
                         }
+                    }
+                    if j + 1 < b.items.len()
+                        && ast::block_item_is_early_exit_incomplete_if(item)
+                    {
+                        self.emit_blank()?;
                     }
                 }
             }

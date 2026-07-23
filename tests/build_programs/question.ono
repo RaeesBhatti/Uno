@@ -4,6 +4,7 @@ function mayFail(flag: Bool): Result<Int, String> {
   if (flag) {
     return Ok(42)
   }
+
   return Err("nope")
 }
 

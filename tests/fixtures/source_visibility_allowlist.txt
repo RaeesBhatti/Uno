@@ -1,12 +1,10 @@
-#
-# Exact visibility ceiling for owned src/**/*.rs.
-# Format: relative-path|module-path|visibility|kind|qualified-name
-# Regenerated after M6 codegen + runtime.
 src/ast.rs|crate::ast|pub(crate)|function|block_always_exits
+src/ast.rs|crate::ast|pub(crate)|function|block_item_is_early_exit_incomplete_if
 src/ast.rs|crate::ast|pub(crate)|function|early_return_stmt_if
 src/ast.rs|crate::ast|pub(crate)|function|elide_return_else_in_module
 src/ast.rs|crate::ast|pub(crate)|function|expr_always_exits
 src/ast.rs|crate::ast|pub(crate)|function|if_both_arms_always_exit
+src/ast.rs|crate::ast|pub(crate)|function|is_early_exit_incomplete_if
 src/ast.rs|crate::ast|pub(crate)|function|strip_spans
 src/ast.rs|crate::ast|pub|enum|Arg
 src/ast.rs|crate::ast|pub|enum|BinaryOp
@@ -314,9 +312,9 @@ src/check/mod.rs|crate::check|pub|method|TypeInfo::type_at
 src/check/mod.rs|crate::check|pub|struct|CheckResult
 src/check/mod.rs|crate::check|pub|struct|TypeAtEntry
 src/check/mod.rs|crate::check|pub|struct|TypeInfo
+src/check/mod.rs|crate::check|pub|use|Type
 src/check/mod.rs|crate::check|pub|use|reorder_args_for_print
 src/check/mod.rs|crate::check|pub|use|resolve_import_path
-src/check/mod.rs|crate::check|pub|use|Type
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::display_name
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::file_id
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::path
@@ -484,16 +482,16 @@ src/fmt.rs|crate::fmt|pub|function|format
 src/fmt.rs|crate::fmt|pub|function|format_module
 src/fmt.rs|crate::fmt|pub|method|FormatResult::source
 src/fmt.rs|crate::fmt|pub|method|FormatResult::warnings
-src/fmt.rs|crate::fmt|pub|method|FormattedSource::as_str
 src/fmt.rs|crate::fmt|pub|method|FormatWarning::input_location
 src/fmt.rs|crate::fmt|pub|method|FormatWarning::kind
+src/fmt.rs|crate::fmt|pub|method|FormattedSource::as_str
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::column
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::line
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::offset
 src/fmt.rs|crate::fmt|pub|struct|FormatError
 src/fmt.rs|crate::fmt|pub|struct|FormatResult
-src/fmt.rs|crate::fmt|pub|struct|FormattedSource
 src/fmt.rs|crate::fmt|pub|struct|FormatWarning
+src/fmt.rs|crate::fmt|pub|struct|FormattedSource
 src/fmt.rs|crate::fmt|pub|struct|InputSourceLocation
 src/fmt/printer.rs|crate::fmt::printer|pub(super)|method|Printer::emit_module
 src/fmt/printer.rs|crate::fmt::printer|pub(super)|method|Printer::finish
@@ -545,6 +543,7 @@ src/lib.rs|crate|pub|module|lsp
 src/lib.rs|crate|pub|module|parser
 src/lib.rs|crate|pub|module|token
 src/lsp/analysis/actions.rs|crate::lsp::analysis::actions|pub|function|code_actions
+src/lsp/analysis/highlights.rs|crate::lsp::analysis::highlights|pub|function|document_highlights
 src/lsp/analysis/mod.rs|crate::lsp::analysis|pub(crate)|field|IdentAt::end
 src/lsp/analysis/mod.rs|crate::lsp::analysis|pub(crate)|field|IdentAt::name
 src/lsp/analysis/mod.rs|crate::lsp::analysis|pub(crate)|field|IdentAt::start
@@ -578,9 +577,11 @@ src/lsp/analysis/mod.rs|crate::lsp::analysis|pub|method|DocumentStore::open
 src/lsp/analysis/mod.rs|crate::lsp::analysis|pub|struct|Document
 src/lsp/analysis/mod.rs|crate::lsp::analysis|pub|struct|DocumentStore
 src/lsp/analysis/mod.rs|crate::lsp::analysis|pub|use|code_actions
+src/lsp/analysis/mod.rs|crate::lsp::analysis|pub|use|document_highlights
 src/lsp/analysis/mod.rs|crate::lsp::analysis|pub|use|rename
 src/lsp/analysis/mod.rs|crate::lsp::analysis|pub|use|semantic_tokens_full
 src/lsp/analysis/semantic.rs|crate::lsp::analysis::semantic|pub|function|semantic_tokens_full
+src/lsp/analysis/symbols.rs|crate::lsp::analysis::symbols|pub(crate)|function|collect_name_spans
 src/lsp/analysis/symbols.rs|crate::lsp::analysis::symbols|pub|function|prepare_rename
 src/lsp/analysis/symbols.rs|crate::lsp::analysis::symbols|pub|function|references
 src/lsp/analysis/symbols.rs|crate::lsp::analysis::symbols|pub|function|rename
@@ -593,6 +594,7 @@ src/lsp/protocol.rs|crate::lsp::protocol|pub|const|REQUEST_FAILED
 src/lsp/protocol.rs|crate::lsp::protocol|pub|const|SERVER_NOT_INITIALIZED
 src/lsp/protocol.rs|crate::lsp::protocol|pub|enum|CompletionItemKind
 src/lsp/protocol.rs|crate::lsp::protocol|pub|enum|DiagnosticSeverity
+src/lsp/protocol.rs|crate::lsp::protocol|pub|enum|DocumentHighlightKind
 src/lsp/protocol.rs|crate::lsp::protocol|pub|enum|RequestId
 src/lsp/protocol.rs|crate::lsp::protocol|pub|enum|SymbolKind
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|CodeAction::diagnostics
@@ -622,6 +624,8 @@ src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DidChangeTextDocumentParams::
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DidChangeTextDocumentParams::text_document
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DidCloseTextDocumentParams::text_document
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DidOpenTextDocumentParams::text_document
+src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DocumentHighlight::kind
+src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DocumentHighlight::range
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DocumentSymbol::children
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DocumentSymbol::detail
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|DocumentSymbol::kind
@@ -676,6 +680,7 @@ src/lsp/protocol.rs|crate::lsp::protocol|pub|field|ServerCapabilities::code_acti
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|ServerCapabilities::completion_provider
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|ServerCapabilities::definition_provider
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|ServerCapabilities::document_formatting_provider
+src/lsp/protocol.rs|crate::lsp::protocol|pub|field|ServerCapabilities::document_highlight_provider
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|ServerCapabilities::document_symbol_provider
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|ServerCapabilities::hover_provider
 src/lsp/protocol.rs|crate::lsp::protocol|pub|field|ServerCapabilities::position_encoding
@@ -730,6 +735,7 @@ src/lsp/protocol.rs|crate::lsp::protocol|pub|struct|Diagnostic
 src/lsp/protocol.rs|crate::lsp::protocol|pub|struct|DidChangeTextDocumentParams
 src/lsp/protocol.rs|crate::lsp::protocol|pub|struct|DidCloseTextDocumentParams
 src/lsp/protocol.rs|crate::lsp::protocol|pub|struct|DidOpenTextDocumentParams
+src/lsp/protocol.rs|crate::lsp::protocol|pub|struct|DocumentHighlight
 src/lsp/protocol.rs|crate::lsp::protocol|pub|struct|DocumentSymbol
 src/lsp/protocol.rs|crate::lsp::protocol|pub|struct|Hover
 src/lsp/protocol.rs|crate::lsp::protocol|pub|struct|IncomingMessage

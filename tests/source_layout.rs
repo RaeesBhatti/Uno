@@ -43,6 +43,7 @@ const OWNED_SOURCE_INVENTORY: &[&str] = &[
     "lexer.rs",
     "lib.rs",
     "lsp/analysis/actions.rs",
+    "lsp/analysis/highlights.rs",
     "lsp/analysis/mod.rs",
     "lsp/analysis/semantic.rs",
     "lsp/analysis/symbols.rs",

@@ -48,9 +48,12 @@ pub struct Checker<'a> {
     pub prop_err: Option<Type>,
     /// Expected return type for `return` (function payload; Task peeled for async).
     pub return_ty: Option<Type>,
-    /// Stack of produce frames for `{ … }` expression blocks (R-PRODUCE).
-    /// Empty ⇒ `produce` is illegal (function/test bodies, bare exprs).
-    /// `used` is set when a `produce` appears so return-only blocks stay `Never`.
+    /// Stack of produce frames for **value regions** (R-PRODUCE / B1).
+    /// Value regions: match-arm `{…}`, standalone value `{…}`, value-`if`/`else`
+    /// arms. Statement-`if`/`else` braces do **not** push a frame (transparent —
+    /// `produce` targets the enclosing value region). Empty ⇒ `produce` illegal
+    /// (function/test bodies). `used` is set when a `produce` appears so
+    /// return-only blocks stay `Never`.
     pub produce_stack: Vec<ProduceFrame>,
     /// Nesting depth inside `match` expressions (R-MATCH-NO-RETURN).
     /// `return` is illegal when this is > 0; arms use values / `produce`.
@@ -1079,18 +1082,30 @@ impl<'a> Checker<'a> {
             };
             self.in_async = f.is_async;
             let body_ty = self.synth_block(&f.body);
-            // §4.6 / §5: every path must `return` (or panic). The block value is
-            // not the function result — only `return e` produces it (`return_ty`).
-            // Body type must therefore be Never.
+            // §4.6 / §5: every path must `return` (or `panic`). Do **not** treat
+            // last-item type `Never` as coverage — incomplete `if (c) { return }`
+            // is typed Never (no rvalue) but the false path falls through.
+            // Use always-exits analysis (same as R-FMT-EARLY-RETURN).
             let body_ty = self.prune(&body_ty);
-            if !matches!(body_ty, Type::Never) {
-                self.emit(error::return_issue(
-                    f.body.span,
-                    format!(
-                        "function body must end with `return` on every path (found trailing value of type `{body_ty}`)"
-                    ),
-                    Some("write `return <expr>` — the last expression is not returned automatically".into()),
-                ));
+            if !crate::ast::block_always_exits(&f.body) {
+                if !matches!(body_ty, Type::Never) {
+                    self.emit(error::return_issue(
+                        f.body.span,
+                        format!(
+                            "function body must end with `return` on every path (found trailing value of type `{body_ty}`)"
+                        ),
+                        Some("write `return <expr>` — the last expression is not returned automatically".into()),
+                    ));
+                } else {
+                    self.emit(error::return_issue(
+                        f.body.span,
+                        "function body must `return` (or `panic`) on every path".into(),
+                        Some(
+                            "an `if` without `else` only covers the true path — add `else { return … }` or a following `return`"
+                                .into(),
+                        ),
+                    ));
+                }
             }
             // R-NO-PROP: seal **inferred** returns after body solve
             // (`function f(of: Int) { return of == 0 }` without annotation).
@@ -1117,14 +1132,25 @@ impl<'a> Checker<'a> {
         self.in_async = t.is_async;
         let body_ty = self.synth_block(&t.body);
         let body_ty = self.prune(&body_ty);
-        if !matches!(body_ty, Type::Never) {
-            self.emit(error::return_issue(
-                t.body.span,
-                format!(
-                    "test body must end with `return` on every path (found trailing value of type `{body_ty}`)"
-                ),
-                Some("write `return <expr>` on every path".into()),
-            ));
+        if !crate::ast::block_always_exits(&t.body) {
+            if !matches!(body_ty, Type::Never) {
+                self.emit(error::return_issue(
+                    t.body.span,
+                    format!(
+                        "test body must end with `return` on every path (found trailing value of type `{body_ty}`)"
+                    ),
+                    Some("write `return <expr>` on every path".into()),
+                ));
+            } else {
+                self.emit(error::return_issue(
+                    t.body.span,
+                    "test body must `return` (or `panic`) on every path".into(),
+                    Some(
+                        "an `if` without `else` only covers the true path — add `else { return … }` or a following `return`"
+                            .into(),
+                    ),
+                ));
+            }
         }
         self.return_ty = None;
         self.prop_err = None;
@@ -1270,7 +1296,9 @@ impl<'a> Checker<'a> {
             ExprKind::Call { callee, args } => self.synth_call(expr.span, callee, args),
             ExprKind::Lambda { params, body } => self.synth_lambda(params, body),
             ExprKind::Block(b) => self.synth_expr_block(b),
-            ExprKind::If(ifx) => self.synth_if(ifx),
+            // Value position (let RHS, return/produce operand, call arg, …).
+            // Incomplete `if` (no final else) is illegal here — R-IF-TOTAL-VALUE.
+            ExprKind::If(ifx) => self.synth_if(ifx, /*as_value*/ true),
             ExprKind::Match { scrutinee, arms } => self.synth_match(scrutinee, arms),
             ExprKind::Binary { op, lhs, rhs } => self.synth_binary(expr.span, *op, lhs, rhs),
             ExprKind::Unary { op, operand } => self.synth_unary(expr.span, *op, operand),
@@ -1289,12 +1317,29 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Await(inner) => self.synth_await(expr.span, inner),
             ExprKind::Return(inner) => {
+                // R-MATCH-NO-RETURN: no `return` under match (bare arms or braces).
                 if self.match_depth > 0 {
                     self.emit(error::return_issue(
                         expr.span,
                         "`return` is not legal inside `match` (R-MATCH-NO-RETURN)".into(),
                         Some(
                             "match arms yield values (bare expression or `produce`); use `return match { … }` to exit the function"
+                                .into(),
+                        ),
+                    ));
+                    let _ = self.synth_expr(inner);
+                    return Type::Never;
+                }
+                // R-RETURN-VALUE-REGION: no `return` inside value regions
+                // (expression blocks / value-`if` arms). Those use `produce`;
+                // `return` only leaves function/test bodies (avoids IIFE trap).
+                if !self.produce_stack.is_empty() {
+                    self.emit(error::return_issue(
+                        expr.span,
+                        "`return` is not legal inside an expression block (value region)"
+                            .into(),
+                        Some(
+                            "use `produce <expr>` to yield the block's value; `return` only exits a `function` or `test` body"
                                 .into(),
                         ),
                     ));
@@ -2114,17 +2159,24 @@ impl<'a> Checker<'a> {
         self.synth_block_inner(block, /*expression_block*/ false)
     }
 
-    /// Expression block `{ … }` (match-arm braces, `if`/`else` braces, standalone
-    /// blocks). R-PRODUCE: a value leaves the block **only** via `produce e`.
-    /// Bare trailing expressions are not block results. Intermediate steps
-    /// (lets, calls) need not produce; only the value-yielding paths do.
+    /// Value-region expression block `{ … }` (match-arm braces, standalone
+    /// value blocks, **value-`if`/`else` arms**). R-PRODUCE: a value leaves the
+    /// region **only** via `produce e`. Statement-`if`/`else` braces are not
+    /// value regions (see [`Self::synth_control_block`]).
     fn synth_expr_block(&mut self, block: &Block) -> Type {
-        self.synth_block_inner(block, /*expression_block*/ true)
+        self.synth_block_inner(block, /*push_produce_frame*/ true)
     }
 
-    fn synth_block_inner(&mut self, block: &Block, expression_block: bool) -> Type {
-        // Every expression block installs a produce frame. Function bodies do not.
-        if expression_block {
+    /// Control-flow block body (statement-`if`/`else` braces). Does **not**
+    /// install a produce frame — `produce` targets the enclosing value region
+    /// (B1 / transparent statement-if). Same item walk as a function body.
+    fn synth_control_block(&mut self, block: &Block) -> Type {
+        self.synth_block_inner(block, /*push_produce_frame*/ false)
+    }
+
+    fn synth_block_inner(&mut self, block: &Block, push_produce_frame: bool) -> Type {
+        // Value regions push a frame. Function bodies and statement-if braces do not.
+        if push_produce_frame {
             self.produce_stack.push(ProduceFrame {
                 expected: self.unifier.fresh_var(),
                 used: false,
@@ -2154,7 +2206,14 @@ impl<'a> Checker<'a> {
                     }
                 }
                 BlockItem::Expr(e) => {
-                    let t = self.synth_expr(e);
+                    // Statement position: incomplete early-exit `if` is legal
+                    // (R-IF-TOTAL-VALUE / R-FMT-EARLY-RETURN). Nested under let
+                    // RHS / return / etc. still goes through `synth_expr` →
+                    // value position.
+                    let t = match &e.kind {
+                        ExprKind::If(ifx) => self.synth_if(ifx, /*as_value*/ false),
+                        _ => self.synth_expr(e),
+                    };
                     if i + 1 == n {
                         last = Some(t);
                     }
@@ -2163,18 +2222,33 @@ impl<'a> Checker<'a> {
         }
         self.env.pop();
 
-        if expression_block {
+        if push_produce_frame {
+            // Value region: every path must `produce` (or `return`/`panic` where
+            // legal). Incomplete `if (c) { produce e }` alone does not cover the
+            // false path — same always-exits analysis as function bodies.
             let body_ty = self.prune(&last.unwrap_or(Type::Never));
-            if !matches!(body_ty, Type::Never) {
-                self.emit(error::produce_issue(
-                    block.span,
-                    "expression block `{ … }` must use `produce` to yield a value"
-                        .into(),
-                    Some(
-                        "write `produce <expr>` on value paths; bare last expressions are not block results. Function bodies use `return` instead"
+            if !crate::ast::block_always_exits(block) {
+                if !matches!(body_ty, Type::Never) {
+                    self.emit(error::produce_issue(
+                        block.span,
+                        "expression block `{ … }` must use `produce` to yield a value"
                             .into(),
-                    ),
-                ));
+                        Some(
+                            "write `produce <expr>` on value paths; bare last expressions are not block results. Function bodies use `return` instead"
+                                .into(),
+                        ),
+                    ));
+                } else {
+                    self.emit(error::produce_issue(
+                        block.span,
+                        "expression block `{ … }` must `produce` on every path"
+                            .into(),
+                        Some(
+                            "an `if` without `else` only covers the true path — add `else { produce … }` or a following `produce`"
+                                .into(),
+                        ),
+                    ));
+                }
             }
             let frame = self
                 .produce_stack
@@ -2187,6 +2261,7 @@ impl<'a> Checker<'a> {
                 Type::Never
             }
         } else {
+            // Function body or transparent statement-if body.
             last.unwrap_or(Type::Never)
         }
     }
@@ -2587,17 +2662,54 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn synth_if(&mut self, ifx: &ast::IfExpr) -> Type {
+    /// Whether this `if` / `else if` chain ends with a final `else { … }` block.
+    fn if_has_final_else(ifx: &ast::IfExpr) -> bool {
+        match &ifx.else_ {
+            None => false,
+            Some(ElseBranch::Block(_)) => true,
+            Some(ElseBranch::If(inner)) => Self::if_has_final_else(inner),
+        }
+    }
+
+    /// Type an `if` expression.
+    ///
+    /// - `as_value == true` (R-IF-TOTAL-VALUE): used as a value (let RHS,
+    ///   `return`/`produce` operand, call arg, bare match arm, …). The chain
+    ///   **must** end with `else`; incomplete `if` is a type error (false has
+    ///   no value — never bind `undefined`).
+    /// - `as_value == false` (statement / R-FMT-EARLY-RETURN): block item.
+    ///   `if (c) { … }` without else is allowed only when then always exits
+    ///   (`return` / `produce` / `panic`); typed `Never`, false falls through.
+    fn synth_if(&mut self, ifx: &ast::IfExpr, as_value: bool) -> Type {
         self.check_expr(&ifx.cond, &Type::Bool);
-        // `if` branch bodies are `{ … }` expression blocks (R-PRODUCE): values
-        // via `produce`, or `return`/`panic` when nested in a function.
-        let then_ty = self.synth_expr_block(&ifx.then);
+        // B1: value-`if` arms are value regions (own produce frame). Statement-`if`
+        // braces are transparent — `produce` targets the enclosing value region.
+        let then_ty = if as_value {
+            self.synth_expr_block(&ifx.then)
+        } else {
+            self.synth_control_block(&ifx.then)
+        };
+
+        if as_value && !Self::if_has_final_else(ifx) {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span: ifx.then.span,
+                message: "`if` used as a value must have an `else` branch".into(),
+                hint: Some(
+                    "add `else { … }` with the same type as the then branch, use `cond ? then : else`, or write a statement-form early-exit `if` (result not bound)"
+                        .into(),
+                ),
+            });
+            // Still walk any `else if` tail so nested diagnostics surface.
+            if let Some(ElseBranch::If(inner)) = &ifx.else_ {
+                let _ = self.synth_if(inner, true);
+            }
+            return Type::Never;
+        }
+
         match &ifx.else_ {
             None => {
-                // Early-exit form (R-FMT-EARLY-RETURN): `if (c) { return e }` or
-                // `if (c) { produce e }` without else — then must always exit.
-                // Type the if as `Never` so following statements run only on
-                // the false path (same as `return` fall-through).
+                // Statement early-exit only (`as_value` is false here).
                 let then_exits = crate::ast::block_always_exits(&ifx.then);
                 let then_ty = self.prune(&then_ty);
                 if !then_exits && !matches!(then_ty, Type::Never) {
@@ -2614,18 +2726,23 @@ impl<'a> Checker<'a> {
                     });
                     then_ty
                 } else if then_exits {
+                    // False path falls through; no value is produced by the if.
                     Type::Never
                 } else {
                     then_ty
                 }
             }
             Some(ElseBranch::Block(b)) => {
-                let else_ty = self.synth_expr_block(b);
+                let else_ty = if as_value {
+                    self.synth_expr_block(b)
+                } else {
+                    self.synth_control_block(b)
+                };
                 self.unify(b.span, &then_ty, &else_ty);
                 self.prune(&then_ty)
             }
             Some(ElseBranch::If(inner)) => {
-                let else_ty = self.synth_if(inner);
+                let else_ty = self.synth_if(inner, as_value);
                 self.unify(ifx.cond.span, &then_ty, &else_ty);
                 self.prune(&then_ty)
             }

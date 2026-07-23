@@ -5,6 +5,7 @@ async function work(of: Int): Task<Int, String> {
   if (of > 0) {
     return Ok(of * 2)
   }
+
   return Err("non-positive")
 }
 

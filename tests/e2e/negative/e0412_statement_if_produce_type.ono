@@ -1,0 +1,12 @@
+// R-PRODUCE B1: statement-if is transparent — produce must match the arm type.
+function bad(x: Int): Int {
+  return match x {
+    n => {
+      if (n < 0) {
+        produce "no"
+      }
+
+      produce n
+    },
+  }
+}

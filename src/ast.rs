@@ -745,6 +745,27 @@ pub(crate) fn if_both_arms_always_exit(i: &IfExpr) -> bool {
     }
 }
 
+/// Statement-position early-exit `if`: no `else`, then always exits via
+/// `return` / `produce` / `panic`. False path falls through — formatter
+/// inserts a blank line before the next sibling statement.
+pub(crate) fn is_early_exit_incomplete_if(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::If(i) => i.else_.is_none() && block_always_exits(&i.then),
+        // Packaging `produce if (c) { … }` (no else) — same control shape.
+        ExprKind::Produce(inner) => is_early_exit_incomplete_if(inner),
+        _ => false,
+    }
+}
+
+/// Block item that is an early-exit incomplete `if` (see
+/// [`is_early_exit_incomplete_if`]).
+pub(crate) fn block_item_is_early_exit_incomplete_if(item: &BlockItem) -> bool {
+    match item {
+        BlockItem::Expr(e) => is_early_exit_incomplete_if(e),
+        BlockItem::Let(_) => false,
+    }
+}
+
 /// Rewrite module bodies so statement-position early-return `if`s match the
 /// printed shape (span-erased AST gate).
 pub(crate) fn elide_return_else_in_module(module: &mut Module) {

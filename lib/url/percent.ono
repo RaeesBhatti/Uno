@@ -176,6 +176,7 @@ export function asciiByteToChar(byte: Int): Option<String> {
   if (byte < 0 || byte > 127) {
     return None
   }
+
   return Some(asciiByteToCharUnchecked(byte: byte))
 }
 
@@ -337,6 +338,7 @@ function encodeC0Unit(ch: String, b: Int): String {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
+
   return ch
 }
 
@@ -344,6 +346,7 @@ function encodeFragmentUnit(ch: String, b: Int): String {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
+
   return match ch {
     " " => percentEncodeByte(byte: b),
     "\"" => percentEncodeByte(byte: b),
@@ -358,6 +361,7 @@ function encodeQueryUnit(ch: String, b: Int): String {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
+
   return match ch {
     " " => percentEncodeByte(byte: b),
     "\"" => percentEncodeByte(byte: b),
@@ -372,6 +376,7 @@ function encodeSpecialQueryUnit(ch: String, b: Int): String {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
+
   return match ch {
     " " => percentEncodeByte(byte: b),
     "\"" => percentEncodeByte(byte: b),
@@ -387,6 +392,7 @@ function encodePathUnit(ch: String, b: Int): String {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
+
   return match ch {
     " " => percentEncodeByte(byte: b),
     "\"" => percentEncodeByte(byte: b),
@@ -406,6 +412,7 @@ function encodeUserinfoUnit(ch: String, b: Int): String {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
+
   return match ch {
     " " => percentEncodeByte(byte: b),
     "\"" => percentEncodeByte(byte: b),
@@ -440,6 +447,7 @@ function percentEncodeFrom(
   if (from >= len) {
     return acc
   }
+
   let ch = string.slice(of: input, from: from, to: from + 1)
   return percentEncodeFrom(
     input: input,
@@ -454,6 +462,7 @@ function percentDecodeFrom(input: String, from: Int, acc: String): String {
   if (from >= len) {
     return acc
   }
+
   let ch = string.slice(of: input, from: from, to: from + 1)
   if (ch == "%" && from + 2 < len) {
     let h1 = string.slice(of: input, from: from + 1, to: from + 2)
@@ -483,6 +492,7 @@ function percentDecodeFrom(input: String, from: Int, acc: String): String {
       },
     }
   }
+
   return percentDecodeFrom(input: input, from: from + 1, acc: acc + ch)
 }
 
@@ -519,6 +529,7 @@ function asciiLowerFrom(text: String, from: Int, acc: String): String {
   if (from >= len) {
     return acc
   }
+
   let ch = string.slice(of: text, from: from, to: from + 1)
   return asciiLowerFrom(
     text: text,

@@ -126,11 +126,13 @@ export function parseRequestTarget(
   if (target == "*") {
     return Ok(RequestTarget(path: "*", query: ""))
   }
+
   let first = charAt(text: target, i: 0)
   if (first == "/") {
     // origin-form: path [?query] — not a full URL; parse as path+query only.
     return parseOriginForm(target: target)
   }
+
   // absolute-form: full URL
   return match parseAbsolute(input: target) {
     Err(e) => Err(e),
@@ -274,6 +276,7 @@ function codePointAt(p: Parser): String {
   if (p.pointer >= len) {
     return ""
   }
+
   return string.slice(of: p.input, from: p.pointer, to: p.pointer + 1)
 }
 
@@ -284,6 +287,7 @@ function peekAfter(p: Parser, n: Int): Option<String> {
   if (from + n > len) {
     return None
   }
+
   return Some(string.slice(of: p.input, from: from, to: from + n))
 }
 
@@ -416,6 +420,7 @@ function stepScheme(p: Parser, c: String): Parser {
         if (c == "+" || c == "-" || c == ".") {
           produce advance(p: withBuffer(p: p, buffer: p.buffer + c))
         }
+
         if (c == ":") {
           let scheme = p.buffer
           let url1 = setScheme(url: p.url, scheme: scheme)
@@ -423,6 +428,7 @@ function stepScheme(p: Parser, c: String): Parser {
           if (scheme == "file") {
             produce advance(p: withState(p: p1, state: File))
           }
+
           produce match specialScheme(scheme: scheme) {
             Some(_) => match p.base {
               Some(baseUrl) => if (baseUrl.scheme == scheme) {
@@ -452,6 +458,7 @@ function stepScheme(p: Parser, c: String): Parser {
             },
           }
         }
+
         // not a scheme — restart as no-scheme
         let p1 = withBuffer(p: p, buffer: "")
         let p2 = withState(p: p1, state: NoScheme)
@@ -516,6 +523,7 @@ function stepSpecialRelativeOrAuthority(p: Parser, c: String): Parser {
       _ => step(p: withState(p: p, state: Relative), c: c),
     }
   }
+
   return step(p: withState(p: p, state: Relative), c: c)
 }
 
@@ -523,6 +531,7 @@ function stepPathOrAuthority(p: Parser, c: String): Parser {
   if (c == "/") {
     return advance(p: withState(p: p, state: Authority))
   }
+
   return step(p: withState(p: p, state: Path), c: c)
 }
 
@@ -547,11 +556,13 @@ function stepRelative(p: Parser, c: String): Parser {
         )
         produce withState(p: withUrl(p: p, url: url1), state: Finished)
       }
+
       if (c == "/") {
         produce advance(
           p: withState(p: withUrl(p: p, url: url0), state: RelativeSlash),
         )
       }
+
       if (c == "?") {
         let url1 = Url(
           scheme: baseUrl.scheme,
@@ -565,6 +576,7 @@ function stepRelative(p: Parser, c: String): Parser {
         )
         produce advance(p: withState(p: withUrl(p: p, url: url1), state: Query))
       }
+
       if (c == "#") {
         let url1 = Url(
           scheme: baseUrl.scheme,
@@ -580,6 +592,7 @@ function stepRelative(p: Parser, c: String): Parser {
           p: withState(p: withUrl(p: p, url: url1), state: Fragment),
         )
       }
+
       produce match pathSepChar(c: c, scheme: baseUrl.scheme) {
         Some(_) => {
           // only `\` for special schemes reaches here ( `/` handled above)
@@ -654,6 +667,7 @@ function stepSpecialAuthoritySlashes(p: Parser, c: String): Parser {
       _ => step(p: withState(p: p, state: SpecialAuthorityIgnoreSlashes), c: c),
     }
   }
+
   return step(p: withState(p: p, state: SpecialAuthorityIgnoreSlashes), c: c)
 }
 
@@ -661,6 +675,7 @@ function stepSpecialAuthorityIgnoreSlashes(p: Parser, c: String): Parser {
   if (c != "/" && c != "\\") {
     return step(p: withState(p: p, state: Authority), c: c)
   }
+
   return advance(p: p)
 }
 
@@ -680,9 +695,11 @@ function stepAuthority(p: Parser, c: String): Parser {
     let applied = applyUserinfoBuffer(p: p2)
     return advance(p: withBuffer(p: applied, buffer: ""))
   }
+
   if (c == "" || c == "?" || c == "#") {
     return authorityDelimiter(p: p)
   }
+
   return match pathSepChar(c: c, scheme: p.url.scheme) {
     Some(_) => authorityDelimiter(p: p),
     None => advance(p: withBuffer(p: p, buffer: p.buffer + c)),
@@ -693,6 +710,7 @@ function authorityDelimiter(p: Parser): Parser {
   if (p.atSignSeen && string.length(of: p.buffer) == 0) {
     return withState(p: p, state: Fail(UrlHostMissing))
   }
+
   // Rewind to the first character of the authority buffer. Spec uses
   // buffer-size+1 because the main loop always increments after a step;
   // our driver does not auto-increment, so rewind by buffer length only.
@@ -729,6 +747,7 @@ function applyUserinfoFrom(
     )
     return withUrl(p: p, url: url1)
   }
+
   let ch = string.slice(of: p.buffer, from: from, to: from + 1)
   if (ch == ":" && !p.passwordTokenSeen) {
     let p1 = setFlags(
@@ -744,6 +763,7 @@ function applyUserinfoFrom(
       password: password,
     )
   }
+
   let encoded = percent.percentEncode(input: ch, set: EncodeUserinfo)
   if (p.passwordTokenSeen) {
     return applyUserinfoFrom(
@@ -753,6 +773,7 @@ function applyUserinfoFrom(
       password: password + encoded,
     )
   }
+
   return applyUserinfoFrom(
     p: p,
     from: from + 1,
@@ -780,6 +801,7 @@ function stepHost(p: Parser, c: String): Parser {
     if (string.length(of: p.buffer) == 0) {
       return withState(p: p, state: Fail(UrlHostMissing))
     }
+
     return match parseHostBuffer(buffer: p.buffer, scheme: p.url.scheme) {
       Err(e) => withState(p: p, state: Fail(e)),
       Ok(parsedHost) => {
@@ -793,9 +815,11 @@ function stepHost(p: Parser, c: String): Parser {
       },
     }
   }
+
   if (c == "" || c == "?" || c == "#") {
     return hostDelimiter(p: p, c: c)
   }
+
   return match pathSepChar(c: c, scheme: p.url.scheme) {
     Some(_) => hostDelimiter(p: p, c: c),
     None => {
@@ -805,6 +829,7 @@ function stepHost(p: Parser, c: String): Parser {
         if (c == "]") {
           produce false
         }
+
         produce p.insideBrackets
       }
       let p1 = setFlags(
@@ -861,6 +886,7 @@ function stepPort(p: Parser, c: String): Parser {
       if (c == "" || c == "?" || c == "#") {
         produce portDelimiter(p: p, c: c)
       }
+
       produce match pathSepChar(c: c, scheme: p.url.scheme) {
         Some(_) => portDelimiter(p: p, c: c),
         None => withState(
@@ -891,6 +917,7 @@ function portDelimiter(p: Parser, c: String): Parser {
       },
     }
   }
+
   return step(p: withState(p: p, state: PathStart), c: c)
 }
 
@@ -912,6 +939,7 @@ function stepFile(p: Parser, c: String): Parser {
   if (c == "/" || c == "\\") {
     return advance(p: withState(p: p0, state: FileSlash))
   }
+
   return match p0.base {
     Some(baseUrl) => if (baseUrl.scheme == "file") {
       let url2 = Url(
@@ -930,15 +958,18 @@ function stepFile(p: Parser, c: String): Parser {
           p: withState(p: withUrl(p: p0, url: url3), state: Query),
         )
       }
+
       if (c == "#") {
         let url3 = setFragment(url: url2, fragment: Some(""))
         produce advance(
           p: withState(p: withUrl(p: p0, url: url3), state: Fragment),
         )
       }
+
       if (c == "") {
         produce withState(p: withUrl(p: p0, url: url2), state: Finished)
       }
+
       let url3 = setQuery(url: url2, query: None)
       let url4 = setPath(url: url3, path: shortenPath(path: url3.path))
       produce step(
@@ -956,6 +987,7 @@ function stepFileSlash(p: Parser, c: String): Parser {
   if (c == "/" || c == "\\") {
     return advance(p: withState(p: p, state: FileHost))
   }
+
   return match p.base {
     Some(baseUrl) => if (baseUrl.scheme == "file") {
       let url1 = setHost(url: p.url, hostValue: baseUrl.host)
@@ -979,6 +1011,7 @@ function stepFileHost(p: Parser, c: String): Parser {
         c: c,
       )
     }
+
     return match host.parse(input: p.buffer, mode: DomainMode) {
       Err(_) => withState(p: p, state: Fail(UrlInvalidHost)),
       Ok(parsedHost) => {
@@ -997,6 +1030,7 @@ function stepFileHost(p: Parser, c: String): Parser {
       },
     }
   }
+
   return advance(p: withBuffer(p: p, buffer: p.buffer + c))
 }
 
@@ -1012,18 +1046,22 @@ function stepPathStart(p: Parser, c: String): Parser {
         let url1 = setQuery(url: p.url, query: Some(""))
         produce advance(p: withState(p: withUrl(p: p, url: url1), state: Query))
       }
+
       if (c == "#") {
         let url1 = setFragment(url: p.url, fragment: Some(""))
         produce advance(
           p: withState(p: withUrl(p: p, url: url1), state: Fragment),
         )
       }
+
       if (c != "") {
         if (c != "/") {
           produce step(p: withState(p: p, state: Path), c: c)
         }
+
         produce advance(p: withState(p: p, state: Path))
       }
+
       produce withState(p: p, state: Finished)
     },
   }
@@ -1033,6 +1071,7 @@ function stepPath(p: Parser, c: String): Parser {
   if (c == "" || c == "?" || c == "#") {
     return pathDelimiter(p: p, c: c)
   }
+
   return match pathSepChar(c: c, scheme: p.url.scheme) {
     Some(_) => pathDelimiter(p: p, c: c),
     None => {
@@ -1057,6 +1096,7 @@ function pathDelimiter(p: Parser, c: String): Parser {
           ),
         )
       }
+
       if (c == "#") {
         let url1 = setFragment(url: p1.url, fragment: Some(""))
         produce advance(
@@ -1066,6 +1106,7 @@ function pathDelimiter(p: Parser, c: String): Parser {
           ),
         )
       }
+
       // EOF
       produce withState(p: withBuffer(p: p1, buffer: ""), state: Finished)
     },
@@ -1137,13 +1178,16 @@ function stepOpaquePath(p: Parser, c: String): Parser {
     let url1 = setQuery(url: p.url, query: Some(""))
     return advance(p: withState(p: withUrl(p: p, url: url1), state: Query))
   }
+
   if (c == "#") {
     let url1 = setFragment(url: p.url, fragment: Some(""))
     return advance(p: withState(p: withUrl(p: p, url: url1), state: Fragment))
   }
+
   if (c == "") {
     return withState(p: p, state: Finished)
   }
+
   let encoded = percent.percentEncode(input: c, set: EncodeC0)
   let path1 = match p.url.path {
     PathOpaque(s) => PathOpaque(s + encoded),
@@ -1164,8 +1208,10 @@ function stepQuery(p: Parser, c: String): Parser {
         p: withState(p: withUrl(p: p1, url: url2), state: Fragment),
       )
     }
+
     return withState(p: p1, state: Finished)
   }
+
   return advance(p: withBuffer(p: p, buffer: p.buffer + c))
 }
 
@@ -1175,6 +1221,7 @@ function stepFragment(p: Parser, c: String): Parser {
     let url1 = setFragment(url: p.url, fragment: Some(encoded))
     return withState(p: withUrl(p: p, url: url1), state: Finished)
   }
+
   return advance(p: withBuffer(p: p, buffer: p.buffer + c))
 }
 
@@ -1313,6 +1360,7 @@ function serializePathList(segs: List<String>, scheme: String): String {
       None => "",
     }
   }
+
   return serializePathFrom(segs: segs, acc: "")
 }
 
@@ -1386,10 +1434,12 @@ function originFormPath(path: String): Result<String, UrlError> {
   if (string.length(of: path) == 0 || charAt(text: path, i: 0) != "/") {
     return Err(UrlInvalidRequestTarget)
   }
+
   let second = charAt(text: path, i: 1)
   if (second == "/" || second == "\\") {
     return Err(UrlInvalidRequestTarget)
   }
+
   return Ok(path)
 }
 
@@ -1399,6 +1449,7 @@ function charAt(text: String, i: Int): String {
   if (i < 0 || i >= string.length(of: text)) {
     return ""
   }
+
   return string.slice(of: text, from: i, to: i + 1)
 }
 
@@ -1412,10 +1463,12 @@ function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
   if (from + nLen > hLen) {
     return None
   }
+
   let piece = string.slice(of: hay, from: from, to: from + nLen)
   if (piece == needle) {
     return Some(from)
   }
+
   return indexOfFrom(hay: hay, needle: needle, from: from + 1)
 }
 
@@ -1425,6 +1478,7 @@ function trimC0Space(text: String): String {
   if (start >= end) {
     return ""
   }
+
   return string.slice(of: text, from: start, to: end)
 }
 
@@ -1433,6 +1487,7 @@ function skipC0SpaceStart(text: String, from: Int): Int {
   if (from >= len) {
     return from
   }
+
   let ch = charAt(text: text, i: from)
   return match ch {
     "\u{0}" => skipC0SpaceStart(text: text, from: from + 1),
@@ -1476,6 +1531,7 @@ function skipC0SpaceEnd(text: String, to: Int): Int {
   if (to <= 0) {
     return 0
   }
+
   let ch = charAt(text: text, i: to - 1)
   return match ch {
     "\u{0}" => skipC0SpaceEnd(text: text, to: to - 1),
@@ -1524,10 +1580,12 @@ function removeTabNlFrom(text: String, from: Int, acc: String): String {
   if (from >= len) {
     return acc
   }
+
   let ch = charAt(text: text, i: from)
   if (ch == "\u{9}" || ch == "\n" || ch == "\u{D}") {
     return removeTabNlFrom(text: text, from: from + 1, acc: acc)
   }
+
   return removeTabNlFrom(text: text, from: from + 1, acc: acc + ch)
 }
 
@@ -1535,6 +1593,7 @@ function parseNonNeg(text: String): Option<Int> {
   if (string.length(of: text) == 0) {
     return None
   }
+
   return parseNonNegFrom(text: text, from: 0, acc: 0)
 }
 
@@ -1543,6 +1602,7 @@ function parseNonNegFrom(text: String, from: Int, acc: Int): Option<Int> {
   if (from >= len) {
     return Some(acc)
   }
+
   return match percent.digitValue(ch: charAt(text: text, i: from)) {
     None => None,
     Some(d) => parseNonNegFrom(text: text, from: from + 1, acc: acc * 10 + d),

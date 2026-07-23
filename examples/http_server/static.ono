@@ -77,6 +77,7 @@ function safeRelative(urlPath: String): Option<String> {
   if (string.length(of: trimmed) == 0) {
     return Some(".")
   }
+
   return validateSegments(text: trimmed, from: 0, acc: "")
 }
 
@@ -85,10 +86,12 @@ function stripLeadingSlashes(text: String): String {
   if (len == 0) {
     return ""
   }
+
   let ch = string.slice(of: text, from: 0, to: 1)
   if (ch == "/") {
     return stripLeadingSlashes(text: string.slice(of: text, from: 1, to: len))
   }
+
   return text
 }
 
@@ -102,14 +105,17 @@ function validateSegments(
     if (string.length(of: acc) == 0) {
       return Some(".")
     }
+
     return Some(acc)
   }
+
   return match nextSegment(text: text, from: from) {
     None => None,
     Some(seg) => {
       if (seg.part == "" || seg.part == "." || seg.part == "..") {
         produce None
       }
+
       produce match segmentOk(text: seg.part) {
         None => None,
         Some(_) => {
@@ -133,6 +139,7 @@ function nextSegment(
   if (from >= len) {
     return None
   }
+
   return match indexOfFrom(hay: text, needle: "/", from: from) {
     None => Some(
       { part: string.slice(of: text, from: from, to: len), next: len },
@@ -141,6 +148,7 @@ function nextSegment(
       if (at == from) {
         produce None
       }
+
       produce Some(
         { part: string.slice(of: text, from: from, to: at), next: at + 1 },
       )
@@ -158,6 +166,7 @@ function segmentOkFrom(text: String, from: Int): Option<String> {
   if (from >= len) {
     return Some(text)
   }
+
   let ch = string.slice(of: text, from: from, to: from + 1)
   return match segCharClass(ch: ch) {
     None => None,
@@ -170,9 +179,11 @@ function segCharClass(ch: String): Option<String> {
   if (ch == "." || ch == "_" || ch == "-") {
     return Some(ch)
   }
+
   if (ch >= "a" && ch <= "z" || ch >= "A" && ch <= "Z" || ch >= "0" && ch <= "9") {
     return Some(ch)
   }
+
   return None
 }
 
@@ -180,6 +191,7 @@ function joinRoot(root: String, rel: String): String {
   if (rel == ".") {
     return root
   }
+
   return root + "/" + rel
 }
 
@@ -206,13 +218,16 @@ function extensionFrom(urlPath: String, i: Int): String {
   if (i <= 0) {
     return ""
   }
+
   let ch = string.slice(of: urlPath, from: i - 1, to: i)
   if (ch == "/") {
     return ""
   }
+
   if (ch == ".") {
     return string.slice(of: urlPath, from: i, to: string.length(of: urlPath))
   }
+
   return extensionFrom(urlPath: urlPath, i: i - 1)
 }
 
@@ -222,9 +237,11 @@ function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
   if (from + nLen > hLen) {
     return None
   }
+
   let piece = string.slice(of: hay, from: from, to: from + nLen)
   if (piece == needle) {
     return Some(from)
   }
+
   return indexOfFrom(hay: hay, needle: needle, from: from + 1)
 }

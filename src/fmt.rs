@@ -1219,7 +1219,17 @@ struct StableTrivia {
 }
 
 /// Equality for format validation: ignore AST path (moves under R-FMT-EARLY-RETURN).
+///
+/// **Blank lines are layout-owned** (R-FMT-EARLY-RETURN blank after early-exit
+/// incomplete `if`): the formatter may insert blanks that were not in the
+/// source. Comment and doc trivia still match kind/payload/line class/role
+/// (and erased group) in relative order — blanks are filtered out of both
+/// sides before compare so inventing or collapsing pure blanks does not fail
+/// the gate. Cap-at-one emission still applies when printing.
 fn trivia_anchors_equivalent(left: &[StableTrivia], right: &[StableTrivia]) -> bool {
+    let non_blank = |t: &&StableTrivia| !matches!(t.kind, StableTriviaKind::BlankLine);
+    let left: Vec<&StableTrivia> = left.iter().filter(non_blank).collect();
+    let right: Vec<&StableTrivia> = right.iter().filter(non_blank).collect();
     if left.len() != right.len() {
         return false;
     }

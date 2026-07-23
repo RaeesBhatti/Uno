@@ -665,7 +665,7 @@ fn if_else_pure_returns_elide_else() {
     let out = format_src(src).unwrap();
     assert_eq!(
         out,
-        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  }\n  return x\n}\n",
+        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  }\n\n  return x\n}\n",
         "got:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
@@ -688,8 +688,8 @@ fn if_else_pure_produce_elide_else() {
         "else should be elided for pure-produce arms:\n{out}"
     );
     assert!(
-        out.contains("produce 0\n      }\n      produce x"),
-        "produce else body should follow if as next statement:\n{out}"
+        out.contains("produce 0\n      }\n\n      produce x"),
+        "produce else body should follow if after a blank:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
 }
@@ -771,7 +771,7 @@ fn if_else_if_pure_returns_elide_else() {
     let out = format_src(src).unwrap();
     assert_eq!(
         out,
-        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  }\n  if (x == 0) {\n    return 1\n  }\n  return x\n}\n",
+        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  }\n\n  if (x == 0) {\n    return 1\n  }\n\n  return x\n}\n",
         "got:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
@@ -796,8 +796,40 @@ fn if_else_match_all_returns_elide_else() {
         "else before always-returning match should be elided:\n{out}"
     );
     assert!(
-        out.contains("return None\n  }\n  match x {"),
-        "match should follow if as next statement:\n{out}"
+        out.contains("return None\n  }\n\n  match x {"),
+        "match should follow if after a blank:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn early_exit_if_blank_line_before_continuation() {
+    // After incomplete early-exit if, blank before fall-through statements.
+    let src = r#"function f(bodyLen: Int, maxBodyBytes: Int, headerBytes: Int, buf: String): Int {
+  return match Some(bodyLen) {
+    Some(bodyLen) => {
+      if (bodyLen > maxBodyBytes) {
+        produce 0
+      }
+      let totalNeeded = headerBytes + bodyLen
+      if (string.length(of: buf) < totalNeeded) {
+        produce 1
+      }
+      let raw = string.slice(of: buf, from: 0, to: totalNeeded)
+      produce 2
+    },
+    None => 0,
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("produce 0\n      }\n\n      let totalNeeded"),
+        "blank after first early-exit if:\n{out}"
+    );
+    assert!(
+        out.contains("produce 1\n      }\n\n      let raw"),
+        "blank after second early-exit if:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
 }
@@ -905,8 +937,12 @@ fn if_else_let_then_return_elide_else() {
         "else with let+return tail should be elided:\n{out}"
     );
     assert!(
-        out.contains("return None\n  }\n  let piece ="),
-        "else body should become following statements:\n{out}"
+        out.contains("return None\n  }\n\n  let piece ="),
+        "else body should become following statements after a blank:\n{out}"
+    );
+    assert!(
+        out.contains("return Some(from)\n  }\n\n  return indexOfFrom("),
+        "blank after nested early-exit if before recursive return:\n{out}"
     );
     assert!(
         out.contains("return indexOfFrom("),

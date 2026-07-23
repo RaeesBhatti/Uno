@@ -817,8 +817,11 @@ product-visible choices that production formatter code may depend on.
   may exceed 80.
 
 - **R-M3-9 (trivia anchors, blanks, parentheses):** compare each
-  comment/doc/blank by a stable `SyntaxAnchor` (AST path + token role +
-  erased-group occurrence), not by byte offsets. An optional trailing comma is
+  **comment/doc** by a stable `SyntaxAnchor` (AST path + token role +
+  erased-group occurrence), not by byte offsets. **Blank lines are
+  layout-owned** for validation: the early-exit blank rule may insert blanks
+  that were not in the source (comment/doc order and payloads still match).
+  An optional trailing comma is
   the normalization-transparent spelling of a logical `ListElementTerminator`
   anchor: when a list is canonically broken, both absent and present input
   commas map to the same terminator before following trivia. Preserve exact
@@ -1149,9 +1152,9 @@ See `.context/type-system-align/PLAN.md` for full plan.
 - **R-ALIGN-1:** No `Nil` unit type or value.
 - **R-ALIGN-2:** Empty success = **domain nullary ADT** when needed (`Logged`, `Written`, …), not Bool brand. Ambient `Done` removed by **R-NO-DONE**.
 - **R-ALIGN-3:** `main`/`test` return any success payload `T` | `Result<T,E>` | `Task<T,E>` (**R-NO-DONE**).
-- **R-ALIGN-4:** `if` without `else` is allowed only when the then-block always
-  exits (`Never`: `return` / `panic`). Value-producing then-branches still
-  require `else` (no unit type). See **R-FMT-EARLY-RETURN**.
+- **R-ALIGN-4:** Incomplete `if` (no final `else`) is **statement-only** when
+  then always exits (`return` / `produce` / `panic`). See **R-IF-TOTAL-VALUE**
+  and **R-FMT-EARLY-RETURN**.
 - **R-ALIGN-5:** Builtins add `UInt`, `Bytes`; fixed widths in `std/u8`…`std/i32`.
 - **R-ALIGN-6:** Arithmetic closed per carrier; `String+String` for `+`; no cross-carrier ops.
 - **R-ALIGN-7:** Dict/Set keys: Int, UInt, String, Bool.
@@ -1314,6 +1317,35 @@ let routeOptions: Response = Response(…)
 
 Calls become value uses: `routeOptions` not `routeOptions()`.
 
+## R-IF-TOTAL-VALUE — Incomplete `if` is statement-only (2026-07-22)
+
+**Law**
+
+- An `if` used as a **value** (let RHS, `return`/`produce` operand, call
+  argument, bare match-arm expression, …) **must** end with a final `else`
+  (full `else if` … `else` chain). Both sides share type `T`.
+- An `if` **without** a final `else` is legal only as a **statement** (block
+  item whose result is discarded) when the then-branch **always exits**
+  (`return` / `produce` / `panic`). Typed `Never`; false falls through.
+- Binding or returning an incomplete `if` is a type error: the false path has
+  **no value** (must not become JS `undefined`).
+
+```text
+// statement — OK
+if (n > 8) { produce None }
+produce Some(…)
+
+// expression — must be total
+let y = if (x < 0) { produce 0 } else { produce x }
+let y = x < 0 ? 0 : x
+
+// illegal
+let y = if (x < 0) { produce 0 }
+return if (x < 0) { produce 0 }
+```
+
+**Error:** E0401. **Companion:** R-FMT-EARLY-RETURN, R-PRODUCE, R-TERNARY.
+
 ## R-FMT-EARLY-RETURN — Elide `else` when both arms always exit (2026-07-22)
 
 **Law:** In **statement position**, if both sides of `if`/`else` (or a full
@@ -1343,27 +1375,146 @@ produce if (c) { produce A } else { produce B }  →  if (c) { produce A }  ;  p
 
 **Not applied** in expression position (e.g. `let y = if … else …` stays one `if`).
 
+### Blank line after early-exit incomplete `if` (2026-07-22)
+
+After a **statement** incomplete `if` whose then always exits (`return` /
+`produce` / `panic`), insert a **blank line** before the next sibling
+statement in the same block (false path continues). Same after a flattened
+early-return then before the sequenced else body.
+
+```text
+if (c) {
+  produce Kill
+}
+
+let x = …
+if (d) {
+  produce NeedMore
+}
+
+produce Message(…)
+```
+
+Does not invent blanks after the final item of a block.
+
 ## R-PRODUCE — Expression blocks yield values only via `produce` (2026-07-22)
 
 **Law**
 
 - A **function / test body** yields its result only with **`return e`** (and
   may exit via `panic` / `?`).
-- A **`{ … }` expression block** (match-arm braces, `if`/`else` braces,
-  standalone block expressions) yields a value **only** with **`produce e`**.
-  Bare last expressions are **not** block results.
-- **`produce` is illegal** outside expression blocks.
+- A **value region** yields a value **only** with **`produce e`**. Bare last
+  expressions are **not** block results. Value regions are:
+  - match-arm `{ … }` braces,
+  - standalone `{ … }` used as a value,
+  - arms of a **value** `if` / `else` (total `if` used as an expression).
+- **`produce` is illegal** outside a value region (including bare function
+  bodies — use `return`).
+- **`return` is illegal** inside a value region (R-RETURN-VALUE-REGION) —
+  including nested statement-`if` braces inside a value region (B1 is
+  transparent for `produce`, not a loophole for `return`). Use `produce`.
 - Intermediate steps in a block (lets, calls, nested control) need not
   produce; only paths that supply the block’s value do.
 - Bare match arms without braces remain ordinary expressions (no `produce`).
-- `return` / `panic` / `produce` all give local type `Never`; an expression
-  block that only `return`s (no `produce`) has type `Never`.
+- `panic` / `produce` give local type `Never` in value regions; `return` is
+  only a function/test exit (also `Never` there).
+
+### R-RETURN-VALUE-REGION — No `return` in value regions (2026-07-22)
+
+**Law:** `return` may appear only in a **function** or **test** body (including
+statement-position early-exit `if` at that level). It must not appear in:
+
+- multi-op match arms / bare match arms (also R-MATCH-NO-RETURN),
+- standalone `{ … }` used as a value,
+- value-`if` / `else` arms (`let y = if …`, `return if …`, …).
+
+**Why:** value regions compile as nested JS scopes (often IIFEs); a nested
+`return` would not leave the Ono function. Forcing `produce` keeps type and
+runtime aligned.
+
+```text
+// illegal
+let y = if (c) { return 0 } else { produce 1 }
+let y = { return 0 }
+
+// ok
+let y = if (c) { produce 0 } else { produce 1 }
+function f(x: Int): Int {
+  if (x < 0) { return 0 }
+  return x
+}
+```
+
+**Error:** E0841.
+
+### B1 — Statement-`if` braces are transparent (2026-07-22)
+
+**Law:** Braces of a **statement** `if` / `else` (block item; result discarded)
+are **not** value regions. A `produce` inside them targets the **enclosing**
+value region (same level and type as a `produce` written after the `if`).
+
+```text
+Some(n) => {
+  if (n > 8) { produce None }   // leaves the arm with None
+  if (n < 8) { produce … }      // same arm
+  produce Some(…)               // same arm
+}
+```
+
+All three `produce`s unify with the arm type. Nested statement-`if` depth does
+not create a new produce frame (fixes the hole where `produce "no"` could
+typecheck in an `Int` arm).
+
+**Contrast — value `if`:** arms **are** value regions; each arm’s `produce`
+feeds the `if` expression’s type, not an outer multi-op arm.
+
+```text
+let y = if (x < 0) { produce 0 } else { produce x }  // produces feed y
+```
+
+**Companion:** R-IF-TOTAL-VALUE, R-FMT-EARLY-RETURN, document highlight
+(sibling `produce`s share a value region; statement-`if` transparent).
 
 **Error:** E0412.
 
-**Intent:** remove “magic last line” ambiguity (`Ok(...)` looking like a call
-but acting as an exit). Multi-step arms use explicit `produce` or function-level
-`return`; single-expression arms stay compact without braces.
+### Path coverage — `Never` is not “always exits” (2026-07-22)
+
+**Law:** Every path must leave:
+
+- **Function / test body** → `return` or `panic` on **every** path
+- **Value region** → `produce` (or `return`/`panic` where legal) on **every** path
+
+**Do not** treat last-item type `Never` as path coverage. An incomplete
+statement `if (c) { return/produce e }` is typed `Never` meaning **no rvalue**
+(false falls through), not “this block is fully covered.”
+
+Coverage uses the same analysis as R-FMT-EARLY-RETURN: `block_always_exits` /
+`expr_always_exits`. Incomplete `if` without `else` does **not** always exit.
+
+```text
+// illegal — false path falls off
+function f(x: Int): Int {
+  if (x < 0) { return 0 }
+}
+
+// illegal — false path yields no arm value
+n => {
+  if (n < 0) { produce 0 }
+}
+
+// ok
+function f(x: Int): Int {
+  if (x < 0) { return 0 }
+  return x
+}
+
+n => {
+  if (n < 0) { produce 0 }
+  produce n
+}
+```
+
+**Errors:** E0841 (function/test), E0412 (value region).
 
 ## R-TERNARY — Conditional expression `cond ? then : else` (2026-07-22)
 
