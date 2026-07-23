@@ -83,7 +83,7 @@ function parseDomainOrIpv4(input: String): Result<Host, HostError> {
     None => match firstNonAscii(text: input) {
       Some(_) => Err(HostInvalid),
       None => {
-        let lower = percent.asciiLower(text: input)
+        let lower = input |> percent.asciiLower
         produce match tryParseIpv4(input: lower) {
           Some(n) => Ok(Ipv4(n)),
           None => match trailingNumericLabel(text: lower) {
@@ -389,11 +389,11 @@ function validateIpv6Parts(parts: List<String>, input: String): Option<String> {
       if (n < 8) {
         produce match indexOfSubstring(hay: input, needle: "::", from: 0) {
           None => None,
-          Some(_) => Some(percent.asciiLower(text: input)),
+          Some(_) => Some(input |> percent.asciiLower),
         }
       }
 
-      produce Some(percent.asciiLower(text: input))
+      produce Some(input |> percent.asciiLower)
     },
   }
 }

@@ -72,27 +72,22 @@ export function serialize(url: Url, fragment: FragmentPolicy): String {
   let out = url.scheme + ":"
   return match url.host {
     None => {
-      let withPath = appendPathSerial(out, url, hostNull: true)
-      let withQuery = appendQuery(out: withPath, query: url.query)
+      let withQuery = out
+        |> appendPathSerial(url, hostNull: true)
+        |> appendQuery(query: url.query)
       produce match fragment {
         ExcludeFragment => withQuery,
-        IncludeFragment => appendFragment(
-          out: withQuery,
-          fragment: url.fragment,
-        ),
+        IncludeFragment => withQuery |> appendFragment(fragment: url.fragment),
       }
     },
     Some(h) => {
       let authority = "//" + serializeAuthority(url, hostValue: h)
-      let withAuth = out + authority
-      let withPath = appendPathSerial(out: withAuth, url, hostNull: false)
-      let withQuery = appendQuery(out: withPath, query: url.query)
+      let withQuery = out + authority
+        |> appendPathSerial(url, hostNull: false)
+        |> appendQuery(query: url.query)
       produce match fragment {
         ExcludeFragment => withQuery,
-        IncludeFragment => appendFragment(
-          out: withQuery,
-          fragment: url.fragment,
-        ),
+        IncludeFragment => withQuery |> appendFragment(fragment: url.fragment),
       }
     },
   }
@@ -399,58 +394,57 @@ function stepSchemeStart(p: Parser, c: String): Parser {
   return match percent.asciiAlphaLower(ch: c) {
     Some(lower) => {
       let p1 = withBuffer(p, buffer: lower)
-      produce advance(p: withState(p: p1, state: Scheme))
+      produce p1 |> withState(state: Scheme) |> advance
     },
     None => {
       let p1 = withState(p, state: NoScheme)
-      produce step(p: p1, c)
+      produce p1 |> step(c)
     },
   }
 }
 
 function stepScheme(p: Parser, c: String): Parser {
   return match percent.asciiAlphaLower(ch: c) {
-    Some(lower) => advance(p: withBuffer(p, buffer: p.buffer + lower)),
+    Some(lower) => p |> withBuffer(buffer: p.buffer + lower) |> advance,
     None => match percent.digitValue(ch: c) {
-      Some(_) => advance(p: withBuffer(p, buffer: p.buffer + c)),
+      Some(_) => p |> withBuffer(buffer: p.buffer + c) |> advance,
       None => {
         if (c == "+" || c == "-" || c == ".") {
-          produce advance(p: withBuffer(p, buffer: p.buffer + c))
+          produce p |> withBuffer(buffer: p.buffer + c) |> advance
         }
 
         if (c == ":") {
           let scheme = p.buffer
           let url1 = setScheme(url: p.url, scheme)
-          let p1 = withUrl(p: withBuffer(p, buffer: ""), url: url1)
+          let p1 = p |> withBuffer(buffer: "") |> withUrl(url: url1)
           if (scheme == "file") {
-            produce advance(p: withState(p: p1, state: File))
+            produce p1 |> withState(state: File) |> advance
           }
 
           produce match specialScheme(scheme) {
             Some(_) => match p.base {
               Some(baseUrl) => if (baseUrl.scheme == scheme) {
-                produce advance(
-                  p: withState(p: p1, state: SpecialRelativeOrAuthority),
-                )
+                produce p1
+                  |> withState(state: SpecialRelativeOrAuthority)
+                  |> advance
               } else {
-                produce advance(
-                  p: withState(p: p1, state: SpecialAuthoritySlashes),
-                )
+                produce p1
+                  |> withState(state: SpecialAuthoritySlashes)
+                  |> advance
               },
-              None => advance(
-                p: withState(p: p1, state: SpecialAuthoritySlashes),
-              ),
+              None => p1 |> withState(state: SpecialAuthoritySlashes) |> advance,
             },
             None => match peekAfter(p: p1, n: 1) {
               Some("/") => {
-                let p2 = withState(p: p1, state: PathOrAuthority)
-                produce advance(p: advance(p: p2))
+                let p2 = p1 |> withState(state: PathOrAuthority)
+                produce p2 |> advance |> advance
               },
               _ => {
                 let url2 = setPath(url: p1.url, path: PathOpaque(""))
-                produce advance(
-                  p: withState(p: withUrl(p: p1, url: url2), state: OpaquePath),
-                )
+                produce p1
+                  |> withUrl(url: url2)
+                  |> withState(state: OpaquePath)
+                  |> advance
               },
             },
           }
@@ -458,7 +452,7 @@ function stepScheme(p: Parser, c: String): Parser {
 
         // not a scheme — restart as no-scheme
         let p1 = withBuffer(p, buffer: "")
-        let p2 = withState(p: p1, state: NoScheme)
+        let p2 = p1 |> withState(state: NoScheme)
         // start over from beginning
         produce Parser(
           input: p2.input,
@@ -491,7 +485,7 @@ function stepNoScheme(p: Parser, c: String): Parser {
           query: baseUrl.query,
           fragment: Some(""),
         )
-        produce advance(p: withState(p: withUrl(p, url: url1), state: Fragment))
+        produce p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
       } else {
         produce withState(
           p,
@@ -501,9 +495,9 @@ function stepNoScheme(p: Parser, c: String): Parser {
         )
       },
       PathList(_) => if (baseUrl.scheme == "file") {
-        produce step(p: withState(p, state: File), c)
+        produce p |> withState(state: File) |> step(c)
       } else {
-        produce step(p: withState(p, state: Relative), c)
+        produce p |> withState(state: Relative) |> step(c)
       },
     },
   }
@@ -512,22 +506,22 @@ function stepNoScheme(p: Parser, c: String): Parser {
 function stepSpecialRelativeOrAuthority(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Some("/") => advance(
-        p: withState(p, state: SpecialAuthorityIgnoreSlashes),
-      ),
-      _ => step(p: withState(p, state: Relative), c),
+      Some("/") => p
+        |> withState(state: SpecialAuthorityIgnoreSlashes)
+        |> advance,
+      _ => p |> withState(state: Relative) |> step(c),
     }
   }
 
-  return step(p: withState(p, state: Relative), c)
+  return p |> withState(state: Relative) |> step(c)
 }
 
 function stepPathOrAuthority(p: Parser, c: String): Parser {
   if (c == "/") {
-    return advance(p: withState(p, state: Authority))
+    return p |> withState(state: Authority) |> advance
   }
 
-  return step(p: withState(p, state: Path), c)
+  return p |> withState(state: Path) |> step(c)
 }
 
 function stepRelative(p: Parser, c: String): Parser {
@@ -549,13 +543,14 @@ function stepRelative(p: Parser, c: String): Parser {
           query: baseUrl.query,
           fragment: None,
         )
-        produce withState(p: withUrl(p, url: url1), state: Finished)
+        produce p |> withUrl(url: url1) |> withState(state: Finished)
       }
 
       if (c == "/") {
-        produce advance(
-          p: withState(p: withUrl(p, url: url0), state: RelativeSlash),
-        )
+        produce p
+          |> withUrl(url: url0)
+          |> withState(state: RelativeSlash)
+          |> advance
       }
 
       if (c == "?") {
@@ -569,7 +564,7 @@ function stepRelative(p: Parser, c: String): Parser {
           query: Some(""),
           fragment: None,
         )
-        produce advance(p: withState(p: withUrl(p, url: url1), state: Query))
+        produce p |> withUrl(url: url1) |> withState(state: Query) |> advance
       }
 
       if (c == "#") {
@@ -583,15 +578,16 @@ function stepRelative(p: Parser, c: String): Parser {
           query: baseUrl.query,
           fragment: Some(""),
         )
-        produce advance(p: withState(p: withUrl(p, url: url1), state: Fragment))
+        produce p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
       }
 
       produce match pathSepChar(c, scheme: baseUrl.scheme) {
         Some(_) => {
           // only `\` for special schemes reaches here ( `/` handled above)
-          produce advance(
-            p: withState(p: withUrl(p, url: url0), state: RelativeSlash),
-          )
+          produce p
+            |> withUrl(url: url0)
+            |> withState(state: RelativeSlash)
+            |> advance
         },
         None => {
           // copy base, pop last path segment, then path state
@@ -605,7 +601,7 @@ function stepRelative(p: Parser, c: String): Parser {
             query: None,
             fragment: None,
           )
-          produce step(p: withState(p: withUrl(p, url: url1), state: Path), c)
+          produce p |> withUrl(url: url1) |> withState(state: Path) |> step(c)
         },
       }
     },
@@ -621,7 +617,9 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
     Some(baseUrl) => {
       produce match pathSepChar(c, scheme: baseUrl.scheme) {
         Some(_) => {
-          produce advance(p: withState(p, state: SpecialAuthorityIgnoreSlashes))
+          produce p
+            |> withState(state: SpecialAuthorityIgnoreSlashes)
+            |> advance
         },
         None => {
           let url1 = Url(
@@ -636,7 +634,7 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
           )
           // keep scheme from base
           let url2 = setScheme(url: url1, scheme: baseUrl.scheme)
-          produce step(p: withState(p: withUrl(p, url: url2), state: Path), c)
+          produce p |> withUrl(url: url2) |> withState(state: Path) |> step(c)
         },
       }
     },
@@ -646,19 +644,19 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
 function stepSpecialAuthoritySlashes(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Some("/") => advance(
-        p: withState(p, state: SpecialAuthorityIgnoreSlashes),
-      ),
-      _ => step(p: withState(p, state: SpecialAuthorityIgnoreSlashes), c),
+      Some("/") => p
+        |> withState(state: SpecialAuthorityIgnoreSlashes)
+        |> advance,
+      _ => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c),
     }
   }
 
-  return step(p: withState(p, state: SpecialAuthorityIgnoreSlashes), c)
+  return p |> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c)
 }
 
 function stepSpecialAuthorityIgnoreSlashes(p: Parser, c: String): Parser {
   if (c != "/" && c != "\\") {
-    return step(p: withState(p, state: Authority), c)
+    return p |> withState(state: Authority) |> step(c)
   }
 
   return advance(p)
@@ -678,7 +676,7 @@ function stepAuthority(p: Parser, c: String): Parser {
       insideBrackets: p1.insideBrackets,
     )
     let applied = applyUserinfoBuffer(p: p2)
-    return advance(p: withBuffer(p: applied, buffer: ""))
+    return applied |> withBuffer(buffer: "") |> advance
   }
 
   if (c == "" || c == "?" || c == "#") {
@@ -687,7 +685,7 @@ function stepAuthority(p: Parser, c: String): Parser {
 
   return match pathSepChar(c, scheme: p.url.scheme) {
     Some(_) => authorityDelimiter(p),
-    None => advance(p: withBuffer(p, buffer: p.buffer + c)),
+    None => p |> withBuffer(buffer: p.buffer + c) |> advance,
   }
 }
 
@@ -700,7 +698,7 @@ function authorityDelimiter(p: Parser): Parser {
   // buffer-size+1 because the main loop always increments after a step;
   // our driver does not auto-increment, so rewind by buffer length only.
   let p1 = rewindBy(p, n: string.length(of: p.buffer))
-  return withState(p: withBuffer(p: p1, buffer: ""), state: Host)
+  return p1 |> withBuffer(buffer: "") |> withState(state: Host)
 }
 
 function applyUserinfoBuffer(p: Parser): Parser {
@@ -786,12 +784,11 @@ function stepHost(p: Parser, c: String): Parser {
       Err(e) => withState(p, state: Fail(e)),
       Ok(parsedHost) => {
         let url1 = setHost(url: p.url, hostValue: Some(parsedHost))
-        produce advance(
-          p: withState(
-            p: withBuffer(p: withUrl(p, url: url1), buffer: ""),
-            state: Port,
-          ),
-        )
+        produce p
+          |> withUrl(url: url1)
+          |> withBuffer(buffer: "")
+          |> withState(state: Port)
+          |> advance
       },
     }
   }
@@ -818,7 +815,7 @@ function stepHost(p: Parser, c: String): Parser {
         passwordTokenSeen: p.passwordTokenSeen,
         insideBrackets: inside,
       )
-      produce advance(p: withBuffer(p: p1, buffer: p1.buffer + c))
+      produce p1 |> withBuffer(buffer: p1.buffer + c) |> advance
     },
   }
 }
@@ -839,8 +836,8 @@ function finishHostBuffer(p: Parser, c: String): Parser {
     Err(e) => withState(p, state: Fail(e)),
     Ok(parsedHost) => {
       let url1 = setHost(url: p.url, hostValue: Some(parsedHost))
-      let p1 = withBuffer(p: withUrl(p, url: url1), buffer: "")
-      produce step(p: withState(p: p1, state: PathStart), c)
+      let p1 = p |> withUrl(url: url1) |> withBuffer(buffer: "")
+      produce p1 |> withState(state: PathStart) |> step(c)
     },
   }
 }
@@ -861,7 +858,7 @@ function parseHostBuffer(
 
 function stepPort(p: Parser, c: String): Parser {
   return match percent.digitValue(ch: c) {
-    Some(_) => advance(p: withBuffer(p, buffer: p.buffer + c)),
+    Some(_) => p |> withBuffer(buffer: p.buffer + c) |> advance,
     None => {
       if (c == "" || c == "?" || c == "#") {
         produce portDelimiter(p, c)
@@ -892,13 +889,13 @@ function portDelimiter(p: Parser, c: String): Parser {
           None => Some(port),
         }
         let url1 = setPort(url: p.url, port: portOpt)
-        let p1 = withBuffer(p: withUrl(p, url: url1), buffer: "")
-        produce step(p: withState(p: p1, state: PathStart), c)
+        let p1 = p |> withUrl(url: url1) |> withBuffer(buffer: "")
+        produce p1 |> withState(state: PathStart) |> step(c)
       },
     }
   }
 
-  return step(p: withState(p, state: PathStart), c)
+  return p |> withState(state: PathStart) |> step(c)
 }
 
 function parsePortNumber(text: String): Option<Int> {
@@ -917,7 +914,7 @@ function stepFile(p: Parser, c: String): Parser {
   let url1 = setHost(url: url0, hostValue: Some(Empty))
   let p0 = withUrl(p, url: url1)
   if (c == "/" || c == "\\") {
-    return advance(p: withState(p: p0, state: FileSlash))
+    return p0 |> withState(state: FileSlash) |> advance
   }
 
   return match p0.base {
@@ -934,45 +931,44 @@ function stepFile(p: Parser, c: String): Parser {
       )
       if (c == "?") {
         let url3 = setQuery(url: url2, query: Some(""))
-        produce advance(
-          p: withState(p: withUrl(p: p0, url: url3), state: Query),
-        )
+        produce p0 |> withUrl(url: url3) |> withState(state: Query) |> advance
       }
 
       if (c == "#") {
         let url3 = setFragment(url: url2, fragment: Some(""))
-        produce advance(
-          p: withState(p: withUrl(p: p0, url: url3), state: Fragment),
-        )
+        produce p0
+          |> withUrl(url: url3)
+          |> withState(state: Fragment)
+          |> advance
       }
 
       if (c == "") {
-        produce withState(p: withUrl(p: p0, url: url2), state: Finished)
+        produce p0 |> withUrl(url: url2) |> withState(state: Finished)
       }
 
       let url3 = setQuery(url: url2, query: None)
       let url4 = setPath(url: url3, path: shortenPath(path: url3.path))
-      produce step(p: withState(p: withUrl(p: p0, url: url4), state: Path), c)
+      produce p0 |> withUrl(url: url4) |> withState(state: Path) |> step(c)
     } else {
-      produce step(p: withState(p: p0, state: Path), c)
+      produce p0 |> withState(state: Path) |> step(c)
     },
-    None => step(p: withState(p: p0, state: Path), c),
+    None => p0 |> withState(state: Path) |> step(c),
   }
 }
 
 function stepFileSlash(p: Parser, c: String): Parser {
   if (c == "/" || c == "\\") {
-    return advance(p: withState(p, state: FileHost))
+    return p |> withState(state: FileHost) |> advance
   }
 
   return match p.base {
     Some(baseUrl) => if (baseUrl.scheme == "file") {
       let url1 = setHost(url: p.url, hostValue: baseUrl.host)
-      produce step(p: withState(p: withUrl(p, url: url1), state: Path), c)
+      produce p |> withUrl(url: url1) |> withState(state: Path) |> step(c)
     } else {
-      produce step(p: withState(p, state: Path), c)
+      produce p |> withState(state: Path) |> step(c)
     },
-    None => step(p: withState(p, state: Path), c),
+    None => p |> withState(state: Path) |> step(c),
   }
 }
 
@@ -980,13 +976,11 @@ function stepFileHost(p: Parser, c: String): Parser {
   if (c == "" || c == "/" || c == "\\" || c == "?" || c == "#") {
     if (string.length(of: p.buffer) == 0) {
       let url1 = setHost(url: p.url, hostValue: Some(Empty))
-      return step(
-        p: withState(
-          p: withBuffer(p: withUrl(p, url: url1), buffer: ""),
-          state: PathStart,
-        ),
-        c,
-      )
+      return p
+        |> withUrl(url: url1)
+        |> withBuffer(buffer: "")
+        |> withState(state: PathStart)
+        |> step(c)
     }
 
     return match host.parse(input: p.buffer, mode: DomainMode) {
@@ -997,44 +991,42 @@ function stepFileHost(p: Parser, c: String): Parser {
           other => other,
         }
         let url1 = setHost(url: p.url, hostValue: Some(host1))
-        produce step(
-          p: withState(
-            p: withBuffer(p: withUrl(p, url: url1), buffer: ""),
-            state: PathStart,
-          ),
-          c,
-        )
+        produce p
+          |> withUrl(url: url1)
+          |> withBuffer(buffer: "")
+          |> withState(state: PathStart)
+          |> step(c)
       },
     }
   }
 
-  return advance(p: withBuffer(p, buffer: p.buffer + c))
+  return p |> withBuffer(buffer: p.buffer + c) |> advance
 }
 
 function stepPathStart(p: Parser, c: String): Parser {
   return match specialScheme(scheme: p.url.scheme) {
     Some(_) => if (c == "/" || c == "\\") {
-      produce advance(p: withState(p, state: Path))
+      produce p |> withState(state: Path) |> advance
     } else {
-      produce step(p: withState(p, state: Path), c)
+      produce p |> withState(state: Path) |> step(c)
     },
     None => {
       if (c == "?") {
         let url1 = setQuery(url: p.url, query: Some(""))
-        produce advance(p: withState(p: withUrl(p, url: url1), state: Query))
+        produce p |> withUrl(url: url1) |> withState(state: Query) |> advance
       }
 
       if (c == "#") {
         let url1 = setFragment(url: p.url, fragment: Some(""))
-        produce advance(p: withState(p: withUrl(p, url: url1), state: Fragment))
+        produce p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
       }
 
       if (c != "") {
         if (c != "/") {
-          produce step(p: withState(p, state: Path), c)
+          produce p |> withState(state: Path) |> step(c)
         }
 
-        produce advance(p: withState(p, state: Path))
+        produce p |> withState(state: Path) |> advance
       }
 
       produce withState(p, state: Finished)
@@ -1051,7 +1043,7 @@ function stepPath(p: Parser, c: String): Parser {
     Some(_) => pathDelimiter(p, c),
     None => {
       let encoded = percent.percentEncode(input: c, set: EncodePath)
-      produce advance(p: withBuffer(p, buffer: p.buffer + encoded))
+      produce p |> withBuffer(buffer: p.buffer + encoded) |> advance
     },
   }
 }
@@ -1060,30 +1052,28 @@ function pathDelimiter(p: Parser, c: String): Parser {
   // flush buffer as segment
   let p1 = flushPathSegment(p)
   return match pathSepChar(c, scheme: p1.url.scheme) {
-    Some(_) => advance(p: withBuffer(p: p1, buffer: "")),
+    Some(_) => p1 |> withBuffer(buffer: "") |> advance,
     None => {
       if (c == "?") {
         let url1 = setQuery(url: p1.url, query: Some(""))
-        produce advance(
-          p: withState(
-            p: withUrl(p: withBuffer(p: p1, buffer: ""), url: url1),
-            state: Query,
-          ),
-        )
+        produce p1
+          |> withBuffer(buffer: "")
+          |> withUrl(url: url1)
+          |> withState(state: Query)
+          |> advance
       }
 
       if (c == "#") {
         let url1 = setFragment(url: p1.url, fragment: Some(""))
-        produce advance(
-          p: withState(
-            p: withUrl(p: withBuffer(p: p1, buffer: ""), url: url1),
-            state: Fragment,
-          ),
-        )
+        produce p1
+          |> withBuffer(buffer: "")
+          |> withUrl(url: url1)
+          |> withState(state: Fragment)
+          |> advance
       }
 
       // EOF
-      produce withState(p: withBuffer(p: p1, buffer: ""), state: Finished)
+      produce p1 |> withBuffer(buffer: "") |> withState(state: Finished)
     },
   }
 }
@@ -1094,7 +1084,7 @@ type PathSegmentKind =
   | LiteralSegment(String)
 
 function pathSegmentKind(seg: String): PathSegmentKind {
-  return match percent.asciiLower(text: seg) {
+  return match seg |> percent.asciiLower {
     ".." => DoubleDot,
     "%2e." => DoubleDot,
     ".%2e" => DoubleDot,
@@ -1151,12 +1141,12 @@ function dropLast(items: List<String>): List<String> {
 function stepOpaquePath(p: Parser, c: String): Parser {
   if (c == "?") {
     let url1 = setQuery(url: p.url, query: Some(""))
-    return advance(p: withState(p: withUrl(p, url: url1), state: Query))
+    return p |> withUrl(url: url1) |> withState(state: Query) |> advance
   }
 
   if (c == "#") {
     let url1 = setFragment(url: p.url, fragment: Some(""))
-    return advance(p: withState(p: withUrl(p, url: url1), state: Fragment))
+    return p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
   }
 
   if (c == "") {
@@ -1168,7 +1158,7 @@ function stepOpaquePath(p: Parser, c: String): Parser {
     PathOpaque(s) => PathOpaque(s + encoded),
     PathList(_) => PathOpaque(encoded),
   }
-  return advance(p: withUrl(p, url: setPath(url: p.url, path: path1)))
+  return p |> withUrl(url: setPath(url: p.url, path: path1)) |> advance
 }
 
 function stepQuery(p: Parser, c: String): Parser {
@@ -1176,28 +1166,26 @@ function stepQuery(p: Parser, c: String): Parser {
     let set = queryEncodeSet(scheme: p.url.scheme)
     let encoded = percent.percentEncode(input: p.buffer, set)
     let url1 = setQuery(url: p.url, query: Some(encoded))
-    let p1 = withBuffer(p: withUrl(p, url: url1), buffer: "")
+    let p1 = p |> withUrl(url: url1) |> withBuffer(buffer: "")
     if (c == "#") {
       let url2 = setFragment(url: p1.url, fragment: Some(""))
-      return advance(
-        p: withState(p: withUrl(p: p1, url: url2), state: Fragment),
-      )
+      return p1 |> withUrl(url: url2) |> withState(state: Fragment) |> advance
     }
 
-    return withState(p: p1, state: Finished)
+    return p1 |> withState(state: Finished)
   }
 
-  return advance(p: withBuffer(p, buffer: p.buffer + c))
+  return p |> withBuffer(buffer: p.buffer + c) |> advance
 }
 
 function stepFragment(p: Parser, c: String): Parser {
   if (c == "") {
     let encoded = percent.percentEncode(input: p.buffer, set: EncodeFragment)
     let url1 = setFragment(url: p.url, fragment: Some(encoded))
-    return withState(p: withUrl(p, url: url1), state: Finished)
+    return p |> withUrl(url: url1) |> withState(state: Finished)
   }
 
-  return advance(p: withBuffer(p, buffer: p.buffer + c))
+  return p |> withBuffer(buffer: p.buffer + c) |> advance
 }
 
 // ── URL field setters ──────────────────────────────────────────────────

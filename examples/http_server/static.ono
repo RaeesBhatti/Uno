@@ -218,7 +218,8 @@ function extensionFrom(urlPath: String, i: Int): String {
   }
 
   if (ch == ".") {
-    return string.slice(of: urlPath, from: i, to: string.length(of: urlPath))
+    let end = urlPath |> string.length
+    return urlPath |> string.slice(from: i, to: end)
   }
 
   return extensionFrom(urlPath, i: i - 1)

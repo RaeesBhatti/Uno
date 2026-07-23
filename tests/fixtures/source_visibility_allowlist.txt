@@ -1,6 +1,7 @@
 src/ast.rs|crate::ast|pub(crate)|function|block_always_exits
 src/ast.rs|crate::ast|pub(crate)|function|block_item_is_early_exit_incomplete_if
 src/ast.rs|crate::ast|pub(crate)|function|early_return_stmt_if
+src/ast.rs|crate::ast|pub(crate)|function|elide_arg_puns_in_module
 src/ast.rs|crate::ast|pub(crate)|function|elide_return_else_in_module
 src/ast.rs|crate::ast|pub(crate)|function|expr_always_exits
 src/ast.rs|crate::ast|pub(crate)|function|if_both_arms_always_exit

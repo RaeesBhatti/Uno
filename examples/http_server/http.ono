@@ -326,7 +326,7 @@ function headerFieldsOf(head: String): Option<List<Header>> {
 function contentLengthOf(headers: List<Header>): Option<Int> {
   return match collectHeaderValues(headers, name: "content-length") {
     [] => Some(0),
-    [only] => parseNonNegInt(text: trimOws(text: only)),
+    [only] => only |> trimOws |> parseNonNegInt,
     _ => None,
   }
 }
@@ -467,7 +467,7 @@ function validateContentLength(
 ): Result<Int, ParseError> {
   return match collectHeaderValues(headers, name: "content-length") {
     [] => Ok(0),
-    [only] => match parseNonNegInt(text: trimOws(text: only)) {
+    [only] => match only |> trimOws |> parseNonNegInt {
       None => Err(BadRequest(message: "invalid Content-Length\n")),
       Some(n) => if (n == string.length(of: body)) {
         produce Ok(0)
@@ -601,12 +601,10 @@ function parseHeaderLine(line: String): Result<Header, ParseError> {
             produce Err(BadRequest(message: "malformed headers\n"))
           }
 
-          let rawValue = string.slice(
-            of: line,
-            from: colon + 1,
-            to: string.length(of: line),
-          )
-          produce Ok(Header(name, value: trimOws(text: rawValue)))
+          let value = line
+            |> string.slice(from: colon + 1, to: string.length(of: line))
+            |> trimOws
+          produce Ok(Header(name, value))
         },
       }
     },
@@ -640,11 +638,11 @@ function findTokenFrom(
 
   return match indexOfFrom(hay: value, needle: ",", from) {
     None => {
-      let piece = trimOws(text: string.slice(of: value, from, to: len))
+      let piece = value |> string.slice(from, to: len) |> trimOws
       produce namesEqualIgnoreAsciiCase(left: piece, right: token)
     },
     Some(at) => {
-      let piece = trimOws(text: string.slice(of: value, from, to: at))
+      let piece = value |> string.slice(from, to: at) |> trimOws
       produce match namesEqualIgnoreAsciiCase(left: piece, right: token) {
         Some(t) => Some(t),
         None => findTokenFrom(value, token, from: at + 1),
