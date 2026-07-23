@@ -117,6 +117,8 @@ pub enum Code {
     E0410,
     /// Nullary function without parameters (R-NO-NULLARY-FN): use `let` for values.
     E0411,
+    /// `produce` / multi-op expression-block result rules (R-PRODUCE).
+    E0412,
     /// Cycle in the module import graph (§11.3).
     E0501,
     /// Imported module path not found.
@@ -190,6 +192,7 @@ impl Code {
             Code::E0402 => "E0402",
             Code::E0410 => "E0410",
             Code::E0411 => "E0411",
+            Code::E0412 => "E0412",
             Code::E0501 => "E0501",
             Code::E0502 => "E0502",
             Code::E0601 => "E0601",

@@ -36,6 +36,10 @@ fn arg_element_start(text: &str, element_from: u32, a: &Arg) -> u32 {
     }
 }
 
+// R-FMT-EARLY-RETURN: `ast::if_both_arms_always_exit` / `block_always_exits`
+// (`return` and `produce` are equivalent for else-elision). Statement forms:
+// bare `if` and `produce if` (outer produce unwrapped).
+
 /// Parent context carries operand side so equal-precedence parentheses follow
 /// associativity (ono-spec §4.3).
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +75,7 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
                 | ExprKind::Propagate(_)
                 | ExprKind::Lambda { .. }
                 | ExprKind::Return(_)
+        | ExprKind::Produce(_)
                 | ExprKind::Assert(_)
         ),
         ParentCtx::Postfix => matches!(
@@ -82,6 +87,7 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
                 | ExprKind::Lambda { .. }
                 | ExprKind::Await(_)
                 | ExprKind::Return(_)
+        | ExprKind::Produce(_)
                 | ExprKind::Assert(_)
         ),
         // Pipeline under `?` stays unparenthesized (ono-spec §4.3 / §6.4).
@@ -92,7 +98,8 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
         // If/match are primary and self-delimiting — no synthesized groups.
         ParentCtx::PropagateInner => matches!(
             expr.kind,
-            ExprKind::Lambda { .. } | ExprKind::Return(_) | ExprKind::Assert(_)
+            ExprKind::Lambda { .. } | ExprKind::Return(_)
+        | ExprKind::Produce(_) | ExprKind::Assert(_)
         ),
         ParentCtx::PipeLeft | ParentCtx::PipeRight => match &expr.kind {
             ExprKind::Binary { op, .. } => {
@@ -110,7 +117,8 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
             }
             // If/match are primary expressions; their blocks delimit them
             // without a surrounding group (R-M3-9 / ordinary parenthesis rule).
-            ExprKind::Lambda { .. } | ExprKind::Return(_) | ExprKind::Assert(_) => true,
+            ExprKind::Lambda { .. } | ExprKind::Return(_)
+        | ExprKind::Produce(_) | ExprKind::Assert(_) => true,
             _ => false,
         },
         ParentCtx::BinLeft(parent_op) => {
@@ -152,7 +160,7 @@ fn bin_operand_needs_paren(expr: &Expr, parent_op: BinaryOp, side: OperandSide) 
         ExprKind::Propagate(_) => true,
         // R-M2-25: return/assert capture a full lowest-precedence operand.
         // Without groups, `(return a) + b` would reparse as `return (a + b)`.
-        ExprKind::Return(_) | ExprKind::Assert(_) => true,
+        ExprKind::Return(_) | ExprKind::Produce(_) | ExprKind::Assert(_) => true,
         // Pipe and lambda bind more loosely / cannot stand bare as binary
         // operands. If/match are primary expressions whose closing blocks
         // delimit them — no synthesized groups (R-M3-9).
@@ -1176,6 +1184,15 @@ impl<'a> Printer<'a> {
                 BlockItem::Expr(e) => {
                     self.emit_trivia_before(e.span.start)?;
                     self.prepare_indented_line()?;
+                    // R-FMT-EARLY-RETURN: statement-position `if` / `produce if`
+                    // where both arms always exit → drop outer `produce` and
+                    // `else`, sequence else body after.
+                    if let Some(if_e) = ast::early_return_stmt_if(e) {
+                        self.emit_produce_if_early_return_prefix(e, if_e)?;
+                        self.emit_if_early_return(if_e)?;
+                        self.emit_eol_after(e.span.end)?;
+                        continue;
+                    }
                     // Non-first-item unary `-` needs a synthesized group so
                     // §2.4 does not continue the previous expression (R-M3-9).
                     // When the source already retains a group named by trivia,
@@ -1411,6 +1428,18 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Block(b) => self.emit_block(b)?,
             ExprKind::If(i) => self.emit_if(i)?,
+            ExprKind::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                // `cond ? then : else` — spaces around `?` and `:` (R-TERNARY).
+                self.emit_expr(cond, ParentCtx::Root)?;
+                self.push_str(" ? ")?;
+                self.emit_expr(then_branch, ParentCtx::Root)?;
+                self.push_str(" : ")?;
+                self.emit_expr(else_branch, ParentCtx::Root)?;
+            }
             ExprKind::Match { scrutinee, arms } => {
                 // Scrutinee boundary is parser Skip-legal for comments after
                 // `match` and before the body `{` (R-M3-5).
@@ -1592,6 +1621,10 @@ impl<'a> Printer<'a> {
             ExprKind::Return(inner) => {
                 self.push_str("return")?;
                 // R-M2-25: full lowest-precedence operand; no forced parens.
+                self.emit_keyword_operand_gap(expr.span.start, inner, ParentCtx::Root)?;
+            }
+            ExprKind::Produce(inner) => {
+                self.push_str("produce")?;
                 self.emit_keyword_operand_gap(expr.span.start, inner, ParentCtx::Root)?;
             }
             ExprKind::Panic(inner) => {
@@ -2217,6 +2250,7 @@ impl<'a> Printer<'a> {
         // group-leading (R-M3-5/9).
         match &expr.kind {
             ExprKind::Binary { lhs, .. } | ExprKind::Pipe { subject: lhs, .. } => lhs.span.start,
+            ExprKind::Ternary { cond, .. } => cond.span.start,
             ExprKind::Propagate(inner)
             | ExprKind::Field { base: inner, .. }
             | ExprKind::OptField { base: inner, .. } => inner.span.start,
@@ -2242,6 +2276,13 @@ impl<'a> Printer<'a> {
                 expr.span.start,
                 inner.span.start,
                 "return",
+            )
+            .unwrap_or(expr.span.start),
+            ExprKind::Produce(inner) => find_spelling_offset(
+                self.file.text(),
+                expr.span.start,
+                inner.span.start,
+                "produce",
             )
             .unwrap_or(expr.span.start),
             ExprKind::Assert(inner) => find_spelling_offset(
@@ -2341,6 +2382,7 @@ impl<'a> Printer<'a> {
     fn group_inner_end(&self, expr: &Expr) -> u32 {
         match &expr.kind {
             ExprKind::Binary { rhs, .. } | ExprKind::Pipe { stage: rhs, .. } => rhs.span.end,
+            ExprKind::Ternary { else_branch, .. } => else_branch.span.end,
             // Erased outer groups widen `expr.span` through `)`; trailing
             // interior trivia sits after the real core, not at the closer.
             // Never use `span.end - 1` here — that is the outer `)` (R-M3-9).
@@ -2354,6 +2396,7 @@ impl<'a> Printer<'a> {
             ExprKind::Unary { operand: inner, .. }
             | ExprKind::Await(inner)
             | ExprKind::Return(inner)
+        | ExprKind::Produce(inner)
             | ExprKind::Assert(inner) => inner.span.end,
             ExprKind::Field { name, .. } | ExprKind::OptField { name, .. } => name.span.end,
             ExprKind::If(i) => {
@@ -2669,7 +2712,126 @@ impl<'a> Printer<'a> {
         )
     }
 
+    /// Drop outer `produce` packaging for `produce if` early-return forms, while
+    /// keeping trivia that sat between `produce` and `if`.
+    fn emit_produce_if_early_return_prefix(
+        &mut self,
+        stmt: &Expr,
+        _if_e: &ast::IfExpr,
+    ) -> Result<(), FormatError> {
+        let ExprKind::Produce(inner) = &stmt.kind else {
+            return Ok(());
+        };
+        let text = self.file.text();
+        let mut i = stmt.span.start as usize;
+        while i < text.len() && text.as_bytes()[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let kw_end = i as u32;
+        if self.has_unconsumed_trivia_in(kw_end, inner.span.start) {
+            self.emit_trivia_between(kw_end, inner.span.start, BetweenLayout::AfterOperator)?;
+        }
+        Ok(())
+    }
+
+    /// R-FMT-EARLY-RETURN: then-only `if`, then else body as following statements.
+    fn emit_if_early_return(&mut self, i: &ast::IfExpr) -> Result<(), FormatError> {
+        debug_assert!(ast::if_both_arms_always_exit(i));
+        self.emit_if_with_else(i, false)?;
+        self.emit_early_return_else_tail(i)?;
+        Ok(())
+    }
+
+    fn emit_early_return_else_tail(&mut self, i: &ast::IfExpr) -> Result<(), FormatError> {
+        let Some(e) = &i.else_ else {
+            return Ok(());
+        };
+        let then_end = i.then.span.end;
+        match e {
+            ElseBranch::Block(b) => {
+                debug_assert!(ast::block_always_exits(b));
+                // Preserve comments between `}` and `else` / else body.
+                let body_start = b.span.start;
+                let else_kw =
+                    find_spelling_offset(self.file.text(), then_end, body_start, "else")
+                        .unwrap_or(body_start);
+                if self.has_unconsumed_trivia_in(then_end, else_kw) {
+                    self.emit_trivia_between(then_end, else_kw, BetweenLayout::BeforeKeyword)?;
+                }
+                let else_end = else_kw.saturating_add(4);
+                if self.has_unconsumed_trivia_in(else_end, body_start) {
+                    self.emit_trivia_between(else_end, body_start, BetweenLayout::BeforeKeyword)?;
+                }
+                for item in &b.items {
+                    self.force_newline()?;
+                    match item {
+                        BlockItem::Let(l) => {
+                            self.emit_trivia_before(l.span.start)?;
+                            self.prepare_indented_line()?;
+                            self.push_str("let ")?;
+                            self.emit_let_lhs(&l.lhs)?;
+                            if let Some(a) = &l.annotation {
+                                self.push_str(": ")?;
+                                self.emit_type(a)?;
+                            }
+                            self.push_str(" = ")?;
+                            self.emit_expr(&l.value, ParentCtx::Root)?;
+                            self.emit_eol_after(l.span.end)?;
+                        }
+                        BlockItem::Expr(ex) => {
+                            self.emit_trivia_before(ex.span.start)?;
+                            self.prepare_indented_line()?;
+                            if let Some(inner) = ast::early_return_stmt_if(ex) {
+                                self.emit_produce_if_early_return_prefix(ex, inner)?;
+                                self.emit_if_early_return(inner)?;
+                                self.emit_eol_after(ex.span.end)?;
+                                continue;
+                            }
+                            self.emit_expr(ex, ParentCtx::Root)?;
+                            self.emit_eol_after(ex.span.end)?;
+                        }
+                    }
+                }
+            }
+            ElseBranch::If(inner) => {
+                let body_start = find_spelling_offset(
+                    self.file.text(),
+                    then_end,
+                    inner.cond.span.start,
+                    "if",
+                )
+                .unwrap_or(inner.cond.span.start);
+                let else_kw =
+                    find_spelling_offset(self.file.text(), then_end, body_start, "else")
+                        .unwrap_or(body_start);
+                if self.has_unconsumed_trivia_in(then_end, else_kw) {
+                    self.emit_trivia_between(then_end, else_kw, BetweenLayout::BeforeKeyword)?;
+                }
+                let else_end = else_kw.saturating_add(4);
+                if self.has_unconsumed_trivia_in(else_end, body_start) {
+                    self.emit_trivia_between(else_end, body_start, BetweenLayout::BeforeKeyword)?;
+                }
+                self.force_newline()?;
+                self.prepare_indented_line()?;
+                if ast::if_both_arms_always_exit(inner) {
+                    self.emit_if_early_return(inner)?;
+                } else {
+                    self.emit_if(inner)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn emit_if(&mut self, i: &ast::IfExpr) -> Result<(), FormatError> {
+        self.emit_if_with_else(i, true)
+    }
+
+    fn emit_if_with_else(
+        &mut self,
+        i: &ast::IfExpr,
+        emit_else: bool,
+    ) -> Result<(), FormatError> {
         // Condition parens are Skip-mode: parser-legal trivia after `(` and
         // before/after the condition must be emitted at those boundaries
         // (R-M3-5). Illegal Keep-mode breaks are not invented.
@@ -2744,65 +2906,73 @@ impl<'a> Printer<'a> {
             self.push_str(" ")?;
             self.emit_block_layout(&i.then, true)?;
         }
-        if let Some(e) = &i.else_ {
-            let then_end = i.then.span.end;
-            // Prefer the real body start for `else if` so the keyword search
-            // window covers comments between `else` and `if`.
-            let body_start = match e {
-                ElseBranch::Block(b) => b.span.start,
-                ElseBranch::If(inner) => {
-                    // Search window ends at the `if` keyword (or cond) so
-                    // trivia after `else` is not swallowed by the look-ahead.
-                    find_spelling_offset(self.file.text(), then_end, inner.cond.span.start, "if")
+        if emit_else {
+            if let Some(e) = &i.else_ {
+                let then_end = i.then.span.end;
+                // Prefer the real body start for `else if` so the keyword search
+                // window covers comments between `else` and `if`.
+                let body_start = match e {
+                    ElseBranch::Block(b) => b.span.start,
+                    ElseBranch::If(inner) => {
+                        // Search window ends at the `if` keyword (or cond) so
+                        // trivia after `else` is not swallowed by the look-ahead.
+                        find_spelling_offset(
+                            self.file.text(),
+                            then_end,
+                            inner.cond.span.start,
+                            "if",
+                        )
                         .unwrap_or(inner.cond.span.start)
+                    }
+                };
+                // Prefer the source `else` keyword so trivia between `}` and `else`
+                // is attributed correctly (including `else if`).
+                let else_kw =
+                    find_spelling_offset(self.file.text(), then_end, body_start, "else")
+                        .unwrap_or(body_start);
+                let else_end = else_kw.saturating_add(4); // "else"
+                // Trivia between `}` and `else` forces own-line `else` (R-M3-8).
+                // Canonical retained-group shape indents `else` by one continuation
+                // level (M3-plan §1.2 / DECISIONS R-M3-6 defaults).
+                let has_mid = self.has_trivia_in(then_end, else_kw);
+                if has_mid {
+                    self.emit_trivia_between(then_end, else_kw, BetweenLayout::BeforeKeyword)?;
+                    let indent_before = self.indent;
+                    self.indent = indent_before + 1;
+                    self.ensure_newline()?;
+                    self.push_str("else")?;
+                    self.indent = indent_before;
+                } else {
+                    // Keep `} else` on one line after a multi-line then-block.
+                    self.push_str(" else")?;
                 }
-            };
-            // Prefer the source `else` keyword so trivia between `}` and `else`
-            // is attributed correctly (including `else if`).
-            let else_kw = find_spelling_offset(self.file.text(), then_end, body_start, "else")
-                .unwrap_or(body_start);
-            let else_end = else_kw.saturating_add(4); // "else"
-            // Trivia between `}` and `else` forces own-line `else` (R-M3-8).
-            // Canonical retained-group shape indents `else` by one continuation
-            // level (M3-plan §1.2 / DECISIONS R-M3-6 defaults).
-            let has_mid = self.has_trivia_in(then_end, else_kw);
-            if has_mid {
-                self.emit_trivia_between(then_end, else_kw, BetweenLayout::BeforeKeyword)?;
-                let indent_before = self.indent;
-                self.indent = indent_before + 1;
-                self.ensure_newline()?;
-                self.push_str("else")?;
-                self.indent = indent_before;
-            } else {
-                // Keep `} else` on one line after a multi-line then-block.
-                self.push_str(" else")?;
-            }
-            // Parser-legal trivia between `else` and its body (block or nested
-            // `if`) must stay at that boundary (R-M3-5/9). Dropping it moves
-            // the comment past the body and fails the stable-anchor gate.
-            // BeforeKeyword matches the `)`→then-block path: EOL attaches to
-            // `else`, own-line comments terminate their line, and the body
-            // starts on the next legal line without a blank.
-            if self.has_unconsumed_trivia_in(else_end, body_start) {
-                let indent_before = self.indent;
-                let emitted_eol = self.emit_eol_after(else_end)?;
-                self.emit_trivia_between(else_end, body_start, BetweenLayout::BeforeKeyword)?;
-                if emitted_eol || self.col > 0 {
-                    self.force_newline()?;
-                }
-                if self.col == 0 {
-                    self.emit_indent()?;
-                }
-                match e {
-                    ElseBranch::Block(b) => self.emit_block_layout(b, true)?,
-                    ElseBranch::If(inner) => self.emit_if(inner)?,
-                }
-                self.indent = indent_before;
-            } else {
-                self.push_str(" ")?;
-                match e {
-                    ElseBranch::Block(b) => self.emit_block_layout(b, true)?,
-                    ElseBranch::If(inner) => self.emit_if(inner)?,
+                // Parser-legal trivia between `else` and its body (block or nested
+                // `if`) must stay at that boundary (R-M3-5/9). Dropping it moves
+                // the comment past the body and fails the stable-anchor gate.
+                // BeforeKeyword matches the `)`→then-block path: EOL attaches to
+                // `else`, own-line comments terminate their line, and the body
+                // starts on the next legal line without a blank.
+                if self.has_unconsumed_trivia_in(else_end, body_start) {
+                    let indent_before = self.indent;
+                    let emitted_eol = self.emit_eol_after(else_end)?;
+                    self.emit_trivia_between(else_end, body_start, BetweenLayout::BeforeKeyword)?;
+                    if emitted_eol || self.col > 0 {
+                        self.force_newline()?;
+                    }
+                    if self.col == 0 {
+                        self.emit_indent()?;
+                    }
+                    match e {
+                        ElseBranch::Block(b) => self.emit_block_layout(b, true)?,
+                        ElseBranch::If(inner) => self.emit_if(inner)?,
+                    }
+                    self.indent = indent_before;
+                } else {
+                    self.push_str(" ")?;
+                    match e {
+                        ElseBranch::Block(b) => self.emit_block_layout(b, true)?,
+                        ElseBranch::If(inner) => self.emit_if(inner)?,
+                    }
                 }
             }
         }

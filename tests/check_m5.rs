@@ -55,9 +55,9 @@ fn bool_true_false_exhaustive() {
     check_ok(
         r#"
 function f(x: Bool): Int {
-  match x {
-    true => return 1,
-    false => return 0,
+  return match x {
+    true => 1,
+    false => 0,
   }
 }
 "#,
@@ -81,9 +81,9 @@ fn option_exhaustive_ok() {
     check_ok(
         r#"
 function f(x: Option<Int>): Int {
-  match x {
-    None => return 0,
-    Some(n) => return n,
+  return match x {
+    None => 0,
+    Some(n) => n,
   }
 }
 "#,
@@ -115,9 +115,9 @@ type Plan =
   | Pro(seats: Int)
 
 function f(p: Plan): Int {
-  match p {
-    Free => return 0,
-    Pro(seats) => return seats,
+  return match p {
+    Free => 0,
+    Pro(seats) => seats,
   }
 }
 "#,
@@ -156,9 +156,9 @@ fn int_with_wildcard_ok() {
     check_ok(
         r#"
 function f(x: Int): Int {
-  match x {
-    0 => return 0,
-    _ => return 1,
+  return match x {
+    0 => 0,
+    _ => 1,
   }
 }
 "#,
@@ -183,9 +183,9 @@ fn list_empty_and_rest_ok() {
     check_ok(
         r#"
 function f(xs: List<Int>): Int {
-  match xs {
-    [] => return 0,
-    [x, ...rest] => return x,
+  return match xs {
+    [] => 0,
+    [x, ...rest] => x,
   }
 }
 "#,
@@ -212,9 +212,9 @@ fn or_pattern_string_literals_ok() {
     check_ok(
         r#"
 function f(scheme: String): Int {
-  match scheme {
-    "ftp" | "http" | "https" => return 1,
-    _ => return 0,
+  return match scheme {
+    "ftp" | "http" | "https" => 1,
+    _ => 0,
   }
 }
 "#,
@@ -231,9 +231,9 @@ type Method =
   | Post
 
 function f(m: Method): Int {
-  match m {
-    Get | Head => return 1,
-    Post => return 2,
+  return match m {
+    Get | Head => 1,
+    Post => 2,
   }
 }
 "#,
@@ -245,8 +245,8 @@ fn or_pattern_covers_both_bool_lits() {
     check_ok(
         r#"
 function f(x: Bool): Int {
-  match x {
-    true | false => return 1,
+  return match x {
+    true | false => 1,
   }
 }
 "#,
@@ -258,9 +258,9 @@ fn or_pattern_consistent_bindings_ok() {
     check_ok(
         r#"
 function f(x: Option<Int>): Int {
-  match x {
-    Some(n) | Some(n) => return n,
-    None => return 0,
+  return match x {
+    Some(n) | Some(n) => n,
+    None => 0,
   }
 }
 "#,
@@ -304,7 +304,7 @@ fn e0810_function_field_not_comparable() {
     let src = r#"
 function f(unused: Int): Int {
   let handlers = { onClick: (x: Int) => 0 }
-  return if (handlers == handlers) { 0 } else { 0 }
+  return if (handlers == handlers) { produce 0 } else { produce 0 }
 }
 "#;
     assert!(has_code(src, Code::E0810), "text:\n{}", diag_text(src));
@@ -320,7 +320,7 @@ fn e0810_task_not_comparable() {
     let src = r#"
 async function work(unused: Int): Task<Int, String> { return Ok(1) }
 
-function f(unused: Int): Int { return if (work() == work()) { 0 } else { 0 } }
+function f(unused: Int): Int { return if (work() == work()) { produce 0 } else { produce 0 } }
 "#;
     assert!(has_code(src, Code::E0810), "text:\n{}", diag_text(src));
 }
@@ -329,7 +329,7 @@ function f(unused: Int): Int { return if (work() == work()) { 0 } else { 0 } }
 fn comparable_int_ok() {
     check_ok(
         r#"
-function f(unused: Int): Int { return if (1 == 2) { 1 } else { 0 } }
+function f(unused: Int): Int { return if (1 == 2) { produce 1 } else { produce 0 } }
 "#,
     );
 }
@@ -423,9 +423,9 @@ fn e0410_domain_two_ctor_param_ok() {
     let src = r#"
 type Connection = Close | KeepAlive
 function label(of: Connection): String {
-  match of {
-    Close => return "close",
-    KeepAlive => return "keep-alive",
+  return match of {
+    Close => "close",
+    KeepAlive => "keep-alive",
   }
 }
 function useLocal(unused: Int): String {

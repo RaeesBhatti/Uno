@@ -1220,6 +1220,7 @@ fn kind_eq_payload_free(a: &TokenKind, b: &TokenKind) -> bool {
                 | TokenKind::Else
                 | TokenKind::Match
                 | TokenKind::Return
+                | TokenKind::Produce
                 | TokenKind::Async
                 | TokenKind::Await
                 | TokenKind::Extern
@@ -1307,6 +1308,7 @@ fn describe_kind(kind: &TokenKind) -> String {
         TokenKind::Else => "`else`".into(),
         TokenKind::Match => "`match`".into(),
         TokenKind::Return => "`return`".into(),
+        TokenKind::Produce => "`produce`".into(),
         TokenKind::Async => "`async`".into(),
         TokenKind::Await => "`await`".into(),
         TokenKind::Extern => "`extern`".into(),

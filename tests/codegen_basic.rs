@@ -92,9 +92,9 @@ fn emit_match_and_option() {
     let js = emit_src(
         r#"
 export function describe(of: Option<Int>): String {
-  match of {
-    None => return "none",
-    Some(n) => return "some",
+  return match of {
+    None => "none",
+    Some(n) => "some",
   }
 }
 "#,
@@ -108,9 +108,9 @@ fn emit_or_pattern_string_literals() {
     let js = emit_src(
         r#"
 export function special(scheme: String): Int {
-  match scheme {
-    "ftp" | "http" | "https" => return 1,
-    _ => return 0,
+  return match scheme {
+    "ftp" | "http" | "https" => 1,
+    _ => 0,
   }
 }
 "#,
@@ -131,9 +131,9 @@ type Method =
   | Post
 
 export function isRead(m: Method): Int {
-  match m {
-    Get | Head => return 1,
-    Post => return 0,
+  return match m {
+    Get | Head => 1,
+    Post => 0,
   }
 }
 "#,
@@ -161,9 +161,9 @@ fn emit_self_tail_uses_while() {
     let js = emit_src(
         r#"
 export function sum(of: List<Int>, acc: Int): Int {
-  match of {
-    [] => return acc,
-    [x, ...rest] => return sum(of: rest, acc: acc + x),
+  return match of {
+    [] => acc,
+    [x, ...rest] => sum(of: rest, acc: acc + x),
   }
 }
 "#,
@@ -276,9 +276,9 @@ fn named_ctor_import_from_user_module_builds() {
   | Rect(w: Float, h: Float)
 
 export function area(of: Shape): Float {
-  match of {
-    Circle(radius: r) => return 3.14 * r * r,
-    Rect(w: w, h: h) => return w * h,
+  return match of {
+    Circle(radius: r) => 3.14 * r * r,
+    Rect(w: w, h: h) => w * h,
   }
 }
 "#,

@@ -360,11 +360,23 @@ pub enum ExprKind {
     },
     /// §7.2 — postfix `?`; loosest postfix level, takes the whole pipeline.
     Propagate(Box<Expr>),
+    /// Conditional expression `cond ? then : else` (R-TERNARY). Right-associative.
+    /// Disambiguated from postfix `?` by lookahead: `?` followed by an
+    /// expression-start is ternary; otherwise postfix propagate.
+    Ternary {
+        cond: Box<Expr>,
+        then_branch: Box<Expr>,
+        else_branch: Box<Expr>,
+    },
     /// §8.2 — `await t`, prefix at level 2.
     Await(Box<Expr>),
     /// §4.6 — `return e`; early exit from the nearest enclosing `function`,
     /// type `Never`.
     Return(Box<Expr>),
+    /// `produce e` — yield the value of the nearest `{ … }` expression block
+    /// (R-PRODUCE). Type `Never`. Illegal outside expression blocks (function
+    /// bodies use `return`; bare match arms are plain expressions).
+    Produce(Box<Expr>),
     /// §7.4 — keyword expression-form, type `Never`.
     Panic(Box<Expr>),
     /// §7.4 — `assert cond` (sugar for `if (!cond) { panic(…) }`).
@@ -649,6 +661,298 @@ pub enum ListRest {
     Wildcard(Span),
 }
 
+// ═══════════════════ R-FMT-EARLY-RETURN (format normalize) ═══════════════
+//
+// Law: In **statement position**, if both sides of `if`/`else` (or a full
+// `else if` chain) **always exit** (`return` / `produce` / `panic`, or control
+// forms whose every path does), drop `else` and sequence the else body after a
+// then-only `if`.
+//
+// Statement forms that participate:
+//   - bare `if (c) { … } else { … }`
+//   - `produce if (c) { … } else { … }` — the outer `produce` is only packaging
+//     around an always-exiting if; unwrap it and flatten like a bare `if`
+//     (`produce if { produce A } else { produce B }` → `if { produce A }` then
+//     `produce B`). Expression-position `if` (e.g. under `let`) is unchanged.
+//
+// Analysis (shared with the formatter printer):
+//   - `expr_always_exits` / `block_always_exits` — every path hits exit
+//   - `if (c) { return x }` / `if (c) { produce x }` **without** else does
+//     **not** always exit the enclosing block by itself (fall-through)
+//   - `if_both_arms_always_exit` — predicate for the rewrite
+//   - **`produce` is treated like `return`** for this analysis (R-FMT-EARLY-RETURN)
+//
+// Companion type rule: `if` without `else` is allowed when then is `Never` or
+// the then-block always exits (`return` / `produce` / `panic`).
+
+/// True when every evaluation path through `expr` hits `return`, `produce`, or `panic`.
+pub(crate) fn expr_always_exits(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Return(_) | ExprKind::Produce(_) | ExprKind::Panic(_) => true,
+        ExprKind::Block(b) => block_always_exits(b),
+        ExprKind::If(i) => if_both_arms_always_exit(i),
+        ExprKind::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => expr_always_exits(then_branch) && expr_always_exits(else_branch),
+        ExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| expr_always_exits(&a.body))
+        }
+        _ => false,
+    }
+}
+
+/// True when every path through the block hits `return`/`produce`/`panic` (no
+/// fall-through off the end). Non-final `if (c) { return }` / `produce` does
+/// **not** count as always-exit by itself.
+pub(crate) fn block_always_exits(block: &Block) -> bool {
+    if block.items.is_empty() {
+        return false;
+    }
+    for (i, item) in block.items.iter().enumerate() {
+        let is_last = i + 1 == block.items.len();
+        match item {
+            BlockItem::Let(_) => {
+                if is_last {
+                    return false;
+                }
+            }
+            BlockItem::Expr(e) => {
+                // Only an always-exiting expr closes all paths; otherwise keep scanning.
+                if expr_always_exits(e) {
+                    return true;
+                }
+                if is_last {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `if` / `else if` / `else` where **every** arm always exits (requires a final
+/// `else` — bare `if (c) { return }` is not enough).
+pub(crate) fn if_both_arms_always_exit(i: &IfExpr) -> bool {
+    if !block_always_exits(&i.then) {
+        return false;
+    }
+    match &i.else_ {
+        None => false, // false branch falls through
+        Some(ElseBranch::Block(b)) => block_always_exits(b),
+        Some(ElseBranch::If(inner)) => if_both_arms_always_exit(inner),
+    }
+}
+
+/// Rewrite module bodies so statement-position early-return `if`s match the
+/// printed shape (span-erased AST gate).
+pub(crate) fn elide_return_else_in_module(module: &mut Module) {
+    for decl in &mut module.decls {
+        match decl {
+            Decl::Function(f) => elide_early_return_in_block(&mut f.body),
+            Decl::Test(t) => elide_early_return_in_block(&mut t.body),
+            Decl::Let(l) => elide_early_return_in_expr(&mut l.value),
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+        }
+    }
+}
+
+/// Statement-position `if` eligible for early-return else-elision: bare `if`
+/// or `produce if` (outer produce is packaging only).
+pub(crate) fn early_return_stmt_if(expr: &Expr) -> Option<&IfExpr> {
+    match &expr.kind {
+        ExprKind::If(i) if if_both_arms_always_exit(i) => Some(i),
+        ExprKind::Produce(inner) => match &inner.kind {
+            ExprKind::If(i) if if_both_arms_always_exit(i) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn early_return_stmt_if_mut(expr: &mut Expr) -> Option<&mut IfExpr> {
+    // Two-step so we only take `&mut IfExpr` when the predicate holds.
+    if early_return_stmt_if(expr).is_none() {
+        return None;
+    }
+    match &mut expr.kind {
+        ExprKind::If(i) => Some(i),
+        ExprKind::Produce(inner) => match &mut inner.kind {
+            ExprKind::If(i) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn elide_early_return_in_block(block: &mut Block) {
+    let mut out: Vec<BlockItem> = Vec::with_capacity(block.items.len());
+    for item in std::mem::take(&mut block.items) {
+        match item {
+            BlockItem::Let(mut l) => {
+                elide_early_return_in_expr(&mut l.value);
+                out.push(BlockItem::Let(l));
+            }
+            BlockItem::Expr(mut e) => {
+                // Bare `if` / `produce if` with both arms exiting → drop else.
+                if let Some(i) = early_return_stmt_if_mut(&mut e) {
+                    flatten_early_return_if(&mut out, i);
+                    continue;
+                }
+                elide_early_return_in_expr(&mut e);
+                out.push(BlockItem::Expr(e));
+            }
+        }
+    }
+    block.items = out;
+}
+
+fn dummy_span() -> Span {
+    Span {
+        file: crate::diag::FileId(0),
+        start: 0,
+        end: 0,
+    }
+}
+
+/// `if (c) { A } else { B }` → `if (c) { A }` then items of `B` (recurses on
+/// `else if`).
+fn flatten_early_return_if(out: &mut Vec<BlockItem>, i: &mut IfExpr) {
+    elide_early_return_in_block(&mut i.then);
+    let then = std::mem::replace(
+        &mut i.then,
+        Block {
+            span: dummy_span(),
+            items: vec![],
+        },
+    );
+    let cond = std::mem::replace(
+        &mut i.cond,
+        Box::new(Expr {
+            span: dummy_span(),
+            kind: ExprKind::Bool(false),
+        }),
+    );
+    let if_span = Span {
+        file: cond.span.file,
+        start: cond.span.start,
+        end: then.span.end,
+    };
+    out.push(BlockItem::Expr(Expr {
+        span: if_span,
+        kind: ExprKind::If(IfExpr {
+            cond,
+            then,
+            else_: None,
+        }),
+    }));
+    match i.else_.take() {
+        Some(ElseBranch::Block(mut b)) => {
+            elide_early_return_in_block(&mut b);
+            out.extend(b.items);
+        }
+        Some(ElseBranch::If(mut inner)) => {
+            flatten_early_return_if(out, inner.as_mut());
+        }
+        None => {}
+    }
+}
+
+/// Walk nested expressions; only **statement** blocks flatten (via block walk).
+fn elide_early_return_in_expr(expr: &mut Expr) {
+    match &mut expr.kind {
+        ExprKind::Block(b) => elide_early_return_in_block(b),
+        ExprKind::If(i) => {
+            // Expression-position `if` keeps its `else` link; only rewrite inside arms.
+            elide_early_return_in_block(&mut i.then);
+            match &mut i.else_ {
+                Some(ElseBranch::Block(b)) => elide_early_return_in_block(b),
+                Some(ElseBranch::If(n)) => elide_early_return_in_expr_if(n),
+                None => {}
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            elide_early_return_in_expr(scrutinee);
+            for arm in arms {
+                elide_early_return_in_expr(&mut arm.body);
+                if let Some(g) = &mut arm.guard {
+                    elide_early_return_in_expr(g);
+                }
+            }
+        }
+        ExprKind::Lambda { body, .. } => elide_early_return_in_expr(body),
+        ExprKind::Call { callee, args } => {
+            elide_early_return_in_expr(callee);
+            for a in args {
+                match a {
+                    Arg::Labeled { value, .. } | Arg::Bare(value) | Arg::Spread(value) => {
+                        elide_early_return_in_expr(value)
+                    }
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
+            elide_early_return_in_expr(lhs);
+            elide_early_return_in_expr(rhs);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            elide_early_return_in_expr(cond);
+            elide_early_return_in_expr(then_branch);
+            elide_early_return_in_expr(else_branch);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Propagate(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
+        | ExprKind::Panic(operand)
+        | ExprKind::Assert(operand)
+        | ExprKind::Inspect(operand) => elide_early_return_in_expr(operand),
+        ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
+            elide_early_return_in_expr(base)
+        }
+        ExprKind::Record(items) => {
+            for it in items {
+                match it {
+                    RecordItem::Field { value, .. } | RecordItem::Spread(value) => {
+                        elide_early_return_in_expr(value)
+                    }
+                }
+            }
+        }
+        ExprKind::List(elems) => {
+            for e in elems {
+                elide_early_return_in_expr(e);
+            }
+        }
+        ExprKind::Template(t) => {
+            for (hole, _) in &mut t.rest {
+                elide_early_return_in_expr(hole);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn elide_early_return_in_expr_if(i: &mut IfExpr) {
+    elide_early_return_in_block(&mut i.then);
+    match &mut i.else_ {
+        Some(ElseBranch::Block(b)) => elide_early_return_in_block(b),
+        Some(ElseBranch::If(n)) => elide_early_return_in_expr_if(n),
+        None => {}
+    }
+}
+
 // ═══════════════════════════ span utilities ═══════════════════════════
 
 /// Clear every nested span in a module while preserving all non-span data and
@@ -907,10 +1211,20 @@ fn strip_expr(e: &mut Expr) {
             strip_expr(lhs);
             strip_expr(rhs);
         }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            strip_expr(cond);
+            strip_expr(then_branch);
+            strip_expr(else_branch);
+        }
         ExprKind::Unary { operand, .. }
         | ExprKind::Propagate(operand)
         | ExprKind::Await(operand)
         | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Assert(operand)
         | ExprKind::Inspect(operand) => strip_expr(operand),

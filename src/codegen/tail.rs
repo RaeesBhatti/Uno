@@ -24,9 +24,16 @@ pub(crate) fn is_tail_expr(expr: &Expr, fn_name: &str) -> bool {
             _ => false,
         },
         // `return self(...)` is the normal form under required-return (§4.6).
-        ExprKind::Return(inner) => is_self_call(inner, fn_name) || is_tail_expr(inner, fn_name),
+        ExprKind::Return(inner) | ExprKind::Produce(inner) => {
+            is_self_call(inner, fn_name) || is_tail_expr(inner, fn_name)
+        }
         ExprKind::Block(b) => block_tail_is_self(b, fn_name),
         ExprKind::If(ifx) => if_tail_is_self(ifx, fn_name),
+        ExprKind::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => is_tail_expr(then_branch, fn_name) || is_tail_expr(else_branch, fn_name),
         ExprKind::Match { arms, .. } => arms.iter().any(|a| is_tail_expr(&a.body, fn_name)),
         _ => false,
     }

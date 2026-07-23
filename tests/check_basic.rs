@@ -134,7 +134,7 @@ type Row = Row(name: String, active: Bool)
 
 function activeNames(of: List<Row>): List<String> {
   return of
-    |> list.filter(where: (u) => if (u.active) { Some(u) } else { None })
+    |> list.filter(where: (u) => if (u.active) { produce Some(u) } else { produce None })
     |> list.map(transform: (u) => u.name)
 }
 "#,
@@ -207,7 +207,7 @@ fn operators_int_and_bool() {
 function f(unused: Int): Int {
   let a = 1 + 2 * 3
   let b = a > 0 && true
-  return if (!b || false) { 1 } else { 0 }
+  return if (!b || false) { produce 1 } else { produce 0 }
 }
 "#,
     );

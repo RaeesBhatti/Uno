@@ -406,6 +406,18 @@ impl<'a> Printer<'a> {
                     + 1
                     + self.measure_flat_expr_in_ctx(rhs, ParentCtx::BinRight(*op))
             }
+            ExprKind::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                // `cond ? then : else` with spaces around `?` and `:`
+                self.measure_flat_expr(cond)
+                    + 3
+                    + self.measure_flat_expr(then_branch)
+                    + 3
+                    + self.measure_flat_expr(else_branch)
+            }
             ExprKind::Pipe { op, subject, stage } => {
                 self.measure_flat_expr_in_ctx(subject, ParentCtx::PipeLeft)
                     + 1
@@ -431,7 +443,7 @@ impl<'a> Printer<'a> {
             ExprKind::Await(inner) => {
                 6 + self.measure_flat_expr_in_ctx(inner, ParentCtx::UnaryOperand) // "await "
             }
-            ExprKind::Return(inner) | ExprKind::Assert(inner) => {
+            ExprKind::Return(inner) | ExprKind::Produce(inner) | ExprKind::Assert(inner) => {
                 // R-M2-25: return/assert capture a full lowest-precedence operand;
                 // do not parenthesize binaries under the keyword (R-M3-9).
                 7 + self.measure_flat_expr(inner)
@@ -739,6 +751,27 @@ impl<'a> Printer<'a> {
                 }
                 self.advance_col_for_flat_expr_in_ctx(col, rhs, ParentCtx::BinRight(*op))
             }
+            ExprKind::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                if self.advance_col_for_flat_expr(col, cond) {
+                    return true;
+                }
+                *col = col.saturating_add(3); // ` ? `
+                if *col > LINE_BUDGET {
+                    return true;
+                }
+                if self.advance_col_for_flat_expr(col, then_branch) {
+                    return true;
+                }
+                *col = col.saturating_add(3); // ` : `
+                if *col > LINE_BUDGET {
+                    return true;
+                }
+                self.advance_col_for_flat_expr(col, else_branch)
+            }
             ExprKind::Pipe { op, subject, stage } => {
                 if self.advance_col_for_flat_expr_in_ctx(col, subject, ParentCtx::PipeLeft) {
                     return true;
@@ -822,7 +855,7 @@ impl<'a> Printer<'a> {
                 }
                 self.advance_col_for_flat_expr_in_ctx(col, inner, ParentCtx::UnaryOperand)
             }
-            ExprKind::Return(inner) | ExprKind::Assert(inner) => {
+            ExprKind::Return(inner) | ExprKind::Produce(inner) | ExprKind::Assert(inner) => {
                 *col = col.saturating_add(7); // "return " / "assert "
                 if *col > LINE_BUDGET {
                     return true;

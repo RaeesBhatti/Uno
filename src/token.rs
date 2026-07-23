@@ -20,6 +20,8 @@ pub enum TokenKind {
     Else,
     Match,
     Return,
+    /// Expression-block / match-arm result (`produce e`). Not function exit.
+    Produce,
     Async,
     Await,
     Extern,
@@ -156,6 +158,7 @@ pub(crate) fn keyword(ident: &str) -> Option<TokenKind> {
         "else" => TokenKind::Else,
         "match" => TokenKind::Match,
         "return" => TokenKind::Return,
+        "produce" => TokenKind::Produce,
         "async" => TokenKind::Async,
         "await" => TokenKind::Await,
         "extern" => TokenKind::Extern,

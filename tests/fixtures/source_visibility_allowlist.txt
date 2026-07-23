@@ -1,7 +1,12 @@
+#
 # Exact visibility ceiling for owned src/**/*.rs.
 # Format: relative-path|module-path|visibility|kind|qualified-name
 # Regenerated after M6 codegen + runtime.
-#
+src/ast.rs|crate::ast|pub(crate)|function|block_always_exits
+src/ast.rs|crate::ast|pub(crate)|function|early_return_stmt_if
+src/ast.rs|crate::ast|pub(crate)|function|elide_return_else_in_module
+src/ast.rs|crate::ast|pub(crate)|function|expr_always_exits
+src/ast.rs|crate::ast|pub(crate)|function|if_both_arms_always_exit
 src/ast.rs|crate::ast|pub(crate)|function|strip_spans
 src/ast.rs|crate::ast|pub|enum|Arg
 src/ast.rs|crate::ast|pub|enum|BinaryOp
@@ -236,6 +241,7 @@ src/check/error.rs|crate::check::error|pub|function|missing_label
 src/check/error.rs|crate::check::error|pub|function|module_not_found
 src/check/error.rs|crate::check::error|pub|function|non_exhaustive_match
 src/check/error.rs|crate::check::error|pub|function|nullary_function
+src/check/error.rs|crate::check::error|pub|function|produce_issue
 src/check/error.rs|crate::check::error|pub|function|pure_proposition_return
 src/check/error.rs|crate::check::error|pub|function|question_outside_result
 src/check/error.rs|crate::check::error|pub|function|redundant_match_arm
@@ -265,11 +271,14 @@ src/check/infer.rs|crate::check::infer|pub|field|Checker::env
 src/check/infer.rs|crate::check::infer|pub|field|Checker::extern_type_depth
 src/check/infer.rs|crate::check::infer|pub|field|Checker::home
 src/check/infer.rs|crate::check::infer|pub|field|Checker::in_async
+src/check/infer.rs|crate::check::infer|pub|field|Checker::produce_stack
 src/check/infer.rs|crate::check::infer|pub|field|Checker::prop_err
 src/check/infer.rs|crate::check::infer|pub|field|Checker::protocols
 src/check/infer.rs|crate::check::infer|pub|field|Checker::return_ty
 src/check/infer.rs|crate::check::infer|pub|field|Checker::type_entries
 src/check/infer.rs|crate::check::infer|pub|field|Checker::unifier
+src/check/infer.rs|crate::check::infer|pub|field|ProduceFrame::expected
+src/check/infer.rs|crate::check::infer|pub|field|ProduceFrame::used
 src/check/infer.rs|crate::check::infer|pub|function|check_graph
 src/check/infer.rs|crate::check::infer|pub|function|check_one
 src/check/infer.rs|crate::check::infer|pub|function|collect_exports
@@ -280,6 +289,7 @@ src/check/infer.rs|crate::check::infer|pub|method|Checker::new
 src/check/infer.rs|crate::check::infer|pub|method|Checker::resolve_type
 src/check/infer.rs|crate::check::infer|pub|method|Checker::synth_expr
 src/check/infer.rs|crate::check::infer|pub|struct|Checker
+src/check/infer.rs|crate::check::infer|pub|struct|ProduceFrame
 src/check/mod.rs|crate::check|pub(crate)|method|TypeInfo::from_entries
 src/check/mod.rs|crate::check|pub|field|TypeAtEntry::end
 src/check/mod.rs|crate::check|pub|field|TypeAtEntry::name
@@ -304,9 +314,9 @@ src/check/mod.rs|crate::check|pub|method|TypeInfo::type_at
 src/check/mod.rs|crate::check|pub|struct|CheckResult
 src/check/mod.rs|crate::check|pub|struct|TypeAtEntry
 src/check/mod.rs|crate::check|pub|struct|TypeInfo
-src/check/mod.rs|crate::check|pub|use|Type
 src/check/mod.rs|crate::check|pub|use|reorder_args_for_print
 src/check/mod.rs|crate::check|pub|use|resolve_import_path
+src/check/mod.rs|crate::check|pub|use|Type
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::display_name
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::file_id
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::path
@@ -474,16 +484,16 @@ src/fmt.rs|crate::fmt|pub|function|format
 src/fmt.rs|crate::fmt|pub|function|format_module
 src/fmt.rs|crate::fmt|pub|method|FormatResult::source
 src/fmt.rs|crate::fmt|pub|method|FormatResult::warnings
+src/fmt.rs|crate::fmt|pub|method|FormattedSource::as_str
 src/fmt.rs|crate::fmt|pub|method|FormatWarning::input_location
 src/fmt.rs|crate::fmt|pub|method|FormatWarning::kind
-src/fmt.rs|crate::fmt|pub|method|FormattedSource::as_str
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::column
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::line
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::offset
 src/fmt.rs|crate::fmt|pub|struct|FormatError
 src/fmt.rs|crate::fmt|pub|struct|FormatResult
-src/fmt.rs|crate::fmt|pub|struct|FormatWarning
 src/fmt.rs|crate::fmt|pub|struct|FormattedSource
+src/fmt.rs|crate::fmt|pub|struct|FormatWarning
 src/fmt.rs|crate::fmt|pub|struct|InputSourceLocation
 src/fmt/printer.rs|crate::fmt::printer|pub(super)|method|Printer::emit_module
 src/fmt/printer.rs|crate::fmt::printer|pub(super)|method|Printer::finish

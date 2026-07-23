@@ -234,6 +234,16 @@ pub fn pure_proposition_return(span: Span) -> Diagnostic {
     }
 }
 
+/// R-PRODUCE: `produce` legality / multi-op block must produce.
+pub fn produce_issue(span: Span, message: String, hint: Option<String>) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0412,
+        span,
+        message,
+        hint,
+    }
+}
+
 /// R-NO-NULLARY-FN: a parameter-less function that holds no state is a value — use `let`.
 pub fn nullary_function(span: Span, name: &str) -> Diagnostic {
     Diagnostic {

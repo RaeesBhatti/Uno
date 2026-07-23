@@ -102,11 +102,13 @@ pub fn proven_inert(expr: &Expr) -> bool {
         ExprKind::Call { .. }
         | ExprKind::Block(_)
         | ExprKind::If(_)
+        | ExprKind::Ternary { .. }
         | ExprKind::Match { .. }
         | ExprKind::Pipe { .. }
         | ExprKind::Propagate(_)
         | ExprKind::Await(_)
         | ExprKind::Return(_)
+        | ExprKind::Produce(_)
         | ExprKind::Panic(_)
         | ExprKind::Assert(_)
         | ExprKind::Inspect(_) => false,
@@ -187,12 +189,22 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
         | ExprKind::Propagate(base)
         | ExprKind::Await(base)
         | ExprKind::Return(base)
+        | ExprKind::Produce(base)
         | ExprKind::Panic(base)
         | ExprKind::Assert(base)
         | ExprKind::Inspect(base) => rewrite_expr(base, protocols, warnings),
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Pipe { subject: lhs, stage: rhs, .. } => {
             rewrite_expr(lhs, protocols, warnings);
             rewrite_expr(rhs, protocols, warnings);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            rewrite_expr(cond, protocols, warnings);
+            rewrite_expr(then_branch, protocols, warnings);
+            rewrite_expr(else_branch, protocols, warnings);
         }
         ExprKind::List(xs) => {
             for x in xs {

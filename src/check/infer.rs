@@ -24,6 +24,14 @@ use super::ty::{
 };
 use super::{TypeAtEntry, TypeInfo};
 
+/// One `{ … }` expression-block produce frame (R-PRODUCE).
+pub struct ProduceFrame {
+    pub expected: Type,
+    /// True once a `produce` is seen; return/panic-only blocks leave this false
+    /// so the block type is `Never` rather than an unconstrained var.
+    pub used: bool,
+}
+
 /// Mutable checker state for one module.
 pub struct Checker<'a> {
     pub home: String,
@@ -40,6 +48,13 @@ pub struct Checker<'a> {
     pub prop_err: Option<Type>,
     /// Expected return type for `return` (function payload; Task peeled for async).
     pub return_ty: Option<Type>,
+    /// Stack of produce frames for `{ … }` expression blocks (R-PRODUCE).
+    /// Empty ⇒ `produce` is illegal (function/test bodies, bare exprs).
+    /// `used` is set when a `produce` appears so return-only blocks stay `Never`.
+    pub produce_stack: Vec<ProduceFrame>,
+    /// Nesting depth inside `match` expressions (R-MATCH-NO-RETURN).
+    /// `return` is illegal when this is > 0; arms use values / `produce`.
+    match_depth: u32,
     /// True while checking an `async function` body (§8.2 `await` legality).
     pub in_async: bool,
     /// When > 0, unbound named types in type expressions are treated as
@@ -79,6 +94,8 @@ impl<'a> Checker<'a> {
             builtins,
             prop_err: None,
             return_ty: None,
+            produce_stack: Vec::new(),
+            match_depth: 0,
             in_async: false,
             extern_type_depth: 0,
         }
@@ -1252,15 +1269,38 @@ impl<'a> Checker<'a> {
             ExprKind::OptField { base, name } => self.synth_opt_field(expr.span, base, name),
             ExprKind::Call { callee, args } => self.synth_call(expr.span, callee, args),
             ExprKind::Lambda { params, body } => self.synth_lambda(params, body),
-            ExprKind::Block(b) => self.synth_block(b),
+            ExprKind::Block(b) => self.synth_expr_block(b),
             ExprKind::If(ifx) => self.synth_if(ifx),
             ExprKind::Match { scrutinee, arms } => self.synth_match(scrutinee, arms),
             ExprKind::Binary { op, lhs, rhs } => self.synth_binary(expr.span, *op, lhs, rhs),
             ExprKind::Unary { op, operand } => self.synth_unary(expr.span, *op, operand),
             ExprKind::Pipe { op, subject, stage } => self.synth_pipe(expr.span, *op, subject, stage),
             ExprKind::Propagate(inner) => self.synth_propagate(expr.span, inner),
+            ExprKind::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.check_expr(cond, &Type::Bool);
+                let t = self.synth_expr(then_branch);
+                let e = self.synth_expr(else_branch);
+                self.unify(else_branch.span, &t, &e);
+                self.prune(&t)
+            }
             ExprKind::Await(inner) => self.synth_await(expr.span, inner),
             ExprKind::Return(inner) => {
+                if self.match_depth > 0 {
+                    self.emit(error::return_issue(
+                        expr.span,
+                        "`return` is not legal inside `match` (R-MATCH-NO-RETURN)".into(),
+                        Some(
+                            "match arms yield values (bare expression or `produce`); use `return match { … }` to exit the function"
+                                .into(),
+                        ),
+                    ));
+                    let _ = self.synth_expr(inner);
+                    return Type::Never;
+                }
                 let t = self.synth_expr(inner);
                 match self.return_ty.clone() {
                     Some(expected) => {
@@ -1283,7 +1323,41 @@ impl<'a> Checker<'a> {
                             expr.span,
                             "`return` is only legal in a `function` body (not inside a lambda)"
                                 .into(),
-                            Some("a lambda's value is its body (§4.6)".into()),
+                            Some("a lambda's value is its body (§4.6); use `produce` in expression blocks".into()),
+                        ));
+                    }
+                }
+                Type::Never
+            }
+            ExprKind::Produce(inner) => {
+                let t = self.synth_expr(inner);
+                match self.produce_stack.last_mut() {
+                    Some(frame) => {
+                        frame.used = true;
+                        let expected = frame.expected.clone();
+                        if self
+                            .unifier
+                            .unify(&expected, &t, &self.home, &self.abstracts)
+                            .is_err()
+                        {
+                            let e = self.prune(&expected);
+                            let f = self.prune(&t);
+                            self.emit(error::produce_issue(
+                                inner.span,
+                                format!("produce type mismatch: expected `{e}`, found `{f}`"),
+                                None,
+                            ));
+                        }
+                    }
+                    None => {
+                        self.emit(error::produce_issue(
+                            expr.span,
+                            "`produce` is only legal inside `{ … }` expression blocks"
+                                .into(),
+                            Some(
+                                "function and test bodies must use `return`; bare match arms are expressions and do not use `produce`"
+                                    .into(),
+                            ),
                         ));
                     }
                 }
@@ -2034,9 +2108,30 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Function / test body: statement block. Paths use `return`/`panic`.
+    /// `produce` is illegal here (`produce_stack` empty).
     fn synth_block(&mut self, block: &Block) -> Type {
+        self.synth_block_inner(block, /*expression_block*/ false)
+    }
+
+    /// Expression block `{ … }` (match-arm braces, `if`/`else` braces, standalone
+    /// blocks). R-PRODUCE: a value leaves the block **only** via `produce e`.
+    /// Bare trailing expressions are not block results. Intermediate steps
+    /// (lets, calls) need not produce; only the value-yielding paths do.
+    fn synth_expr_block(&mut self, block: &Block) -> Type {
+        self.synth_block_inner(block, /*expression_block*/ true)
+    }
+
+    fn synth_block_inner(&mut self, block: &Block, expression_block: bool) -> Type {
+        // Every expression block installs a produce frame. Function bodies do not.
+        if expression_block {
+            self.produce_stack.push(ProduceFrame {
+                expected: self.unifier.fresh_var(),
+                used: false,
+            });
+        }
+
         self.env.push();
-        // Empty / let-only blocks have no value expression (no unit type).
         let mut last: Option<Type> = None;
         let n = block.items.len();
         for (i, item) in block.items.iter().enumerate() {
@@ -2045,7 +2140,6 @@ impl<'a> Checker<'a> {
                     let ty = if let Some(ann) = &l.annotation {
                         let expected = self.resolve_type(ann, RestContext::Flow);
                         self.check_let_lhs(&l.lhs, &expected);
-                        // Bind then check? Bind from pattern, check value.
                         self.bind_let_lhs(&l.lhs, &expected);
                         self.check_expr(&l.value, &expected);
                         expected
@@ -2055,7 +2149,6 @@ impl<'a> Checker<'a> {
                         found
                     };
                     let _ = ty;
-                    // let is not a value; block still needs a trailing expression.
                     if i + 1 == n {
                         last = None;
                     }
@@ -2064,15 +2157,38 @@ impl<'a> Checker<'a> {
                     let t = self.synth_expr(e);
                     if i + 1 == n {
                         last = Some(t);
-                    } else {
-                        // intermediate expressions discarded
                     }
                 }
             }
         }
         self.env.pop();
-        // No trailing expression: uninhabited (caller will mismatch unless Never-ok).
-        last.unwrap_or(Type::Never)
+
+        if expression_block {
+            let body_ty = self.prune(&last.unwrap_or(Type::Never));
+            if !matches!(body_ty, Type::Never) {
+                self.emit(error::produce_issue(
+                    block.span,
+                    "expression block `{ … }` must use `produce` to yield a value"
+                        .into(),
+                    Some(
+                        "write `produce <expr>` on value paths; bare last expressions are not block results. Function bodies use `return` instead"
+                            .into(),
+                    ),
+                ));
+            }
+            let frame = self
+                .produce_stack
+                .pop()
+                .expect("expression block pushed a produce frame");
+            if frame.used {
+                self.prune(&frame.expected)
+            } else {
+                // Only `return` / `panic` (or empty) paths — no block value.
+                Type::Never
+            }
+        } else {
+            last.unwrap_or(Type::Never)
+        }
     }
 
     fn bind_let_lhs(&mut self, lhs: &LetLhs, ty: &Type) {
@@ -2473,20 +2589,38 @@ impl<'a> Checker<'a> {
 
     fn synth_if(&mut self, ifx: &ast::IfExpr) -> Type {
         self.check_expr(&ifx.cond, &Type::Bool);
-        let then_ty = self.synth_block(&ifx.then);
+        // `if` branch bodies are `{ … }` expression blocks (R-PRODUCE): values
+        // via `produce`, or `return`/`panic` when nested in a function.
+        let then_ty = self.synth_expr_block(&ifx.then);
         match &ifx.else_ {
             None => {
-                // R-ALIGN-4: `if` without `else` is a type error (no unit type).
-                self.emit(Diagnostic {
-                    code: Code::E0401,
-                    span: ifx.then.span,
-                    message: "`if` without `else` is not allowed — both branches are required".into(),
-                    hint: Some("add `else { … }` with the same type as the then branch".into()),
-                });
-                then_ty
+                // Early-exit form (R-FMT-EARLY-RETURN): `if (c) { return e }` or
+                // `if (c) { produce e }` without else — then must always exit.
+                // Type the if as `Never` so following statements run only on
+                // the false path (same as `return` fall-through).
+                let then_exits = crate::ast::block_always_exits(&ifx.then);
+                let then_ty = self.prune(&then_ty);
+                if !then_exits && !matches!(then_ty, Type::Never) {
+                    self.emit(Diagnostic {
+                        code: Code::E0401,
+                        span: ifx.then.span,
+                        message:
+                            "`if` without `else` is not allowed unless the then branch always exits (`return` / `produce` / `panic`)"
+                                .into(),
+                        hint: Some(
+                            "add `else { … }` with the same type as the then branch, or exit with `return`/`produce`/`panic` in then"
+                                .into(),
+                        ),
+                    });
+                    then_ty
+                } else if then_exits {
+                    Type::Never
+                } else {
+                    then_ty
+                }
             }
             Some(ElseBranch::Block(b)) => {
-                let else_ty = self.synth_block(b);
+                let else_ty = self.synth_expr_block(b);
                 self.unify(b.span, &then_ty, &else_ty);
                 self.prune(&then_ty)
             }
@@ -2533,19 +2667,27 @@ impl<'a> Checker<'a> {
             self.emit(d);
         }
 
+        self.match_depth += 1;
         for arm in arms {
             self.env.push();
             self.bind_pattern(&arm.pattern, &scrut_ty);
             if let Some(g) = &arm.guard {
                 self.check_expr(g, &Type::Bool);
             }
-            let body_ty = self.synth_expr(&arm.body);
+            // Braced arm bodies are expression blocks (must `produce`).
+            // Bare single-expression arms are ordinary expressions (no `produce`).
+            // R-MATCH-NO-RETURN: `return` is illegal under match_depth > 0.
+            let body_ty = match &arm.body.kind {
+                ExprKind::Block(b) => self.synth_expr_block(b),
+                _ => self.synth_expr(&arm.body),
+            };
             match &result {
                 None => result = Some(body_ty),
                 Some(prev) => self.unify(arm.body.span, prev, &body_ty),
             }
             self.env.pop();
         }
+        self.match_depth -= 1;
         result.unwrap_or(Type::Never)
     }
 

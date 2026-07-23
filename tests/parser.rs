@@ -159,6 +159,11 @@ fn spec17_ast_spot_asserts() {
         .find_map(|item| match item {
             ono::ast::BlockItem::Expr(e) => match &e.kind {
                 ExprKind::Match { .. } => Some(e),
+                // R-MATCH-NO-RETURN: function result is `return match { … }`
+                ExprKind::Return(inner) => match &inner.kind {
+                    ExprKind::Match { .. } => Some(inner.as_ref()),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,

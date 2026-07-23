@@ -333,50 +333,88 @@ impl<'a> Parser<'a> {
                 }
             }
 
-            // Level-11 postfix `?` (lbp 2) with R-M2-16 total classification.
-            if min_bp <= 2 && matches!(self.peek().kind, TokenKind::Question) {
-                let q = self.bump();
-                self.check_link_depth(q.span, &mut links)?;
-                lhs = Expr {
-                    span: Span {
-                        file: lhs.span.file,
-                        start: lhs.span.start,
-                        end: q.span.end,
-                    },
-                    kind: ExprKind::Propagate(Box::new(lhs)),
-                };
+            // R-TERNARY / postfix `?` share TokenKind::Question.
+            // Lookahead: `?` + expression-start → ternary `cond ? then : else`
+            // (right-assoc, lbp 5 — looser than `||`, tighter than pipe/`?`).
+            // Otherwise level-11 postfix propagate (lbp 2) with R-M2-16.
+            if matches!(self.peek().kind, TokenKind::Question) {
+                let after_q = self.nth(1).kind.clone();
+                // Speculative ternary: `?` + expr-start. Backtrack if no `:`
+                // (so `e?(x)` stays postfix-`?` + E0016, not a failed ternary).
+                if min_bp <= 5 && can_start_expr(&after_q) {
+                    let save_pos = self.pos;
+                    let save_diags = self.diags.len();
+                    let save_links = links;
+                    let q = self.bump(); // `?`
+                    let try_ternary = (|| -> PResult<(Expr, Expr)> {
+                        self.check_link_depth(q.span, &mut links)?;
+                        // Right-associative: rbp 4 → `a ? b : c ? d : e`
+                        // groups as `a ? b : (c ? d : e)`.
+                        let then_branch = self.expr_bp(4)?;
+                        if !matches!(self.peek().kind, TokenKind::Colon) {
+                            return Err(Abort);
+                        }
+                        self.bump(); // `:`
+                        let else_branch = self.expr_bp(4)?;
+                        Ok((then_branch, else_branch))
+                    })();
+                    match try_ternary {
+                        Ok((then_branch, else_branch)) => {
+                            let span = Span {
+                                file: lhs.span.file,
+                                start: lhs.span.start,
+                                end: else_branch.span.end,
+                            };
+                            self.check_link_depth(span, &mut links)?;
+                            lhs = Expr {
+                                span,
+                                kind: ExprKind::Ternary {
+                                    cond: Box::new(lhs),
+                                    then_branch: Box::new(then_branch),
+                                    else_branch: Box::new(else_branch),
+                                },
+                            };
+                            continue;
+                        }
+                        Err(_) => {
+                            // Not a ternary — restore and fall through to propagate.
+                            self.pos = save_pos;
+                            self.diags.truncate(save_diags);
+                            links = save_links;
+                        }
+                    }
+                }
+                if min_bp <= 2 {
+                    let q = self.bump();
+                    self.check_link_depth(q.span, &mut links)?;
+                    lhs = Expr {
+                        span: Span {
+                            file: lhs.span.file,
+                            start: lhs.span.start,
+                            end: q.span.end,
+                        },
+                        kind: ExprKind::Propagate(Box::new(lhs)),
+                    };
 
-                // TOTAL classification of the token after postfix `?`:
-                // (extend) another `?` → continue the loop
-                // (E0016)  any binary/pipe / level-1 postfix / adjacent template
-                // (end)    anything else
-                match &self.peek().kind {
-                    TokenKind::Question => {
-                        // extend — next iteration consumes it
-                        continue;
-                    }
-                    TokenKind::LParen => {
-                        let span = self.peek().span;
-                        return Err(self.error(
-                            Code::E0016,
-                            span,
-                            "mid-expression propagation needs parens".into(),
-                            Some("`(e?)(x)`".into()),
-                        ));
-                    }
-                    kind if is_e0016_after_question(kind) => {
-                        let span = self.peek().span;
-                        return Err(self.error(
-                            Code::E0016,
-                            span,
-                            "mid-expression propagation needs parens".into(),
-                            Some("`(e?) + 1`".into()),
-                        ));
-                    }
-                    TokenKind::TemplateHead(_) | TokenKind::TemplateComplete(_) => {
-                        // Only span-adjacent templates extend the expression
-                        // (tag fold) and therefore error under R-M2-16.
-                        if self.peek().span.start == lhs.span.end {
+                    // TOTAL classification of the token after postfix `?`:
+                    // (extend) another `?` → continue the loop
+                    // (E0016)  any binary/pipe / level-1 postfix / adjacent template
+                    // (end)    anything else
+                    match &self.peek().kind {
+                        TokenKind::Question => {
+                            // extend — next iteration may be ternary or another `?`
+                            continue;
+                        }
+                        TokenKind::LParen => {
+                            let span = self.peek().span;
+                            return Err(self.error(
+                                Code::E0016,
+                                span,
+                                "mid-expression propagation needs parens".into(),
+                                Some("`(e?)(x)`".into()),
+                            ));
+                        }
+                        kind if is_e0016_after_question(kind) => {
                             let span = self.peek().span;
                             return Err(self.error(
                                 Code::E0016,
@@ -385,27 +423,35 @@ impl<'a> Parser<'a> {
                                 Some("`(e?) + 1`".into()),
                             ));
                         }
-                        // non-adjacent → end normally
-                        break;
-                    }
-                    // R-M2-8 / R-M2-16: FatArrow after postfix `?` is E0020
-                    // (stray `=>`), same as the general check below — unless
-                    // `in_guard` (R-M2-29: guard top level ends the expr).
-                    TokenKind::FatArrow => {
-                        if self.in_guard {
+                        TokenKind::TemplateHead(_) | TokenKind::TemplateComplete(_) => {
+                            if self.peek().span.start == lhs.span.end {
+                                let span = self.peek().span;
+                                return Err(self.error(
+                                    Code::E0016,
+                                    span,
+                                    "mid-expression propagation needs parens".into(),
+                                    Some("`(e?) + 1`".into()),
+                                ));
+                            }
                             break;
                         }
-                        let span = self.peek().span;
-                        return Err(self.error(
-                            Code::E0020,
-                            span,
-                            "malformed lambda".into(),
-                            Some("lambda parameters need parentheses: `(x) => ...`".into()),
-                        ));
-                    }
-                    _ => {
-                        // end normally: `)` `]` `}` `,` Newline Eof `{` …
-                        break;
+                        TokenKind::FatArrow => {
+                            if self.in_guard {
+                                break;
+                            }
+                            let span = self.peek().span;
+                            return Err(self.error(
+                                Code::E0020,
+                                span,
+                                "malformed lambda".into(),
+                                Some(
+                                    "lambda parameters need parentheses: `(x) => ...`".into(),
+                                ),
+                            ));
+                        }
+                        _ => {
+                            break;
+                        }
                     }
                 }
             }
@@ -563,6 +609,7 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => self.list_literal(),
             TokenKind::LBrace => self.record_or_block(),
             TokenKind::Return => self.return_expr(),
+            TokenKind::Produce => self.produce_expr(),
             TokenKind::Assert => self.assert_expr(),
             TokenKind::Panic => self.panic_or_inspect_expr(true),
             TokenKind::Inspect => self.panic_or_inspect_expr(false),
@@ -619,6 +666,25 @@ impl<'a> Parser<'a> {
         Ok(Expr {
             span: span_join(start, operand.span),
             kind: ExprKind::Return(Box::new(operand)),
+        })
+    }
+
+    /// `produce e` — result of the nearest expression block / multi-op match arm
+    /// (R-PRODUCE). Same operand rules as `return`.
+    fn produce_expr(&mut self) -> PResult<Expr> {
+        let start = self.bump().span; // `produce`
+        if is_bare_return_follower(&self.peek().kind) {
+            return Err(self.error(
+                Code::E0025,
+                start,
+                "produce requires an operand".into(),
+                Some("`produce` needs an operand expression".into()),
+            ));
+        }
+        let operand = self.expr_bp(0)?;
+        Ok(Expr {
+            span: span_join(start, operand.span),
+            kind: ExprKind::Produce(Box::new(operand)),
         })
     }
 
@@ -1468,6 +1534,35 @@ fn is_e0016_after_question(kind: &TokenKind) -> bool {
     infix_info(kind).is_some() || matches!(kind, TokenKind::Dot | TokenKind::QuestionDot)
 }
 
+/// Whether `kind` can begin an expression (R-TERNARY lookahead after `?`).
+/// Not `?` / `?.` / `??` — those continue optional/propagate forms.
+fn can_start_expr(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Int(_)
+            | TokenKind::Float(_)
+            | TokenKind::Str(_)
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::LowerIdent(_)
+            | TokenKind::UpperIdent(_)
+            | TokenKind::LParen
+            | TokenKind::LBrace
+            | TokenKind::LBracket
+            | TokenKind::Bang
+            | TokenKind::Minus
+            | TokenKind::Await
+            | TokenKind::If
+            | TokenKind::Match
+            | TokenKind::Async
+            | TokenKind::Panic
+            | TokenKind::Assert
+            | TokenKind::Inspect
+            | TokenKind::TemplateHead(_)
+            | TokenKind::TemplateComplete(_)
+    )
+}
+
 impl<'a> Parser<'a> {
     /// R-M2-6: pipe stage shape is Var | Field-chain | CtorName | Call.
     /// Parenthesized stages (`(f)`, `(f(x))`, `(m.f)`) are rejected even when
@@ -1779,6 +1874,57 @@ mod tests {
             diags.iter().any(|d| d.code == Code::E0016),
             "expected E0016 for x |> f? |> g, got {diags:?}"
         );
+    }
+
+    #[test]
+    fn expr_ternary() {
+        let e = expr_of("true ? 1 : 0");
+        match &e.kind {
+            ExprKind::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                assert!(matches!(cond.kind, ExprKind::Bool(true)));
+                assert!(matches!(then_branch.kind, ExprKind::Int(1)));
+                assert!(matches!(else_branch.kind, ExprKind::Int(0)));
+            }
+            other => panic!("expected Ternary, got {other:?}"),
+        }
+        // Right-associative: a ? b : c ? d : e
+        let e = expr_of("true ? 1 : false ? 2 : 3");
+        match &e.kind {
+            ExprKind::Ternary {
+                else_branch,
+                ..
+            } => match &else_branch.kind {
+                ExprKind::Ternary { .. } => {}
+                other => panic!("expected nested Ternary else, got {other:?}"),
+            },
+            other => panic!("expected Ternary, got {other:?}"),
+        }
+        // Grouping with ||
+        let e = expr_of("false || true ? 1 : 0");
+        match &e.kind {
+            ExprKind::Ternary { cond, .. } => match &cond.kind {
+                ExprKind::Binary {
+                    op: BinaryOp::Or, ..
+                } => {}
+                other => panic!("expected Or cond, got {other:?}"),
+            },
+            other => panic!("expected Ternary, got {other:?}"),
+        }
+        // Parenthesized then-arm still ternary (not call-after-propagate)
+        let e = expr_of("true ? (1 + 2) : 0");
+        match &e.kind {
+            ExprKind::Ternary { then_branch, .. } => match &then_branch.kind {
+                ExprKind::Binary {
+                    op: BinaryOp::Add, ..
+                } => {}
+                other => panic!("expected Add then, got {other:?}"),
+            },
+            other => panic!("expected Ternary, got {other:?}"),
+        }
     }
 
     #[test]

@@ -1149,7 +1149,9 @@ See `.context/type-system-align/PLAN.md` for full plan.
 - **R-ALIGN-1:** No `Nil` unit type or value.
 - **R-ALIGN-2:** Empty success = **domain nullary ADT** when needed (`Logged`, `Written`, …), not Bool brand. Ambient `Done` removed by **R-NO-DONE**.
 - **R-ALIGN-3:** `main`/`test` return any success payload `T` | `Result<T,E>` | `Task<T,E>` (**R-NO-DONE**).
-- **R-ALIGN-4:** `if` without `else` is a type error.
+- **R-ALIGN-4:** `if` without `else` is allowed only when the then-block always
+  exits (`Never`: `return` / `panic`). Value-producing then-branches still
+  require `else` (no unit type). See **R-FMT-EARLY-RETURN**.
 - **R-ALIGN-5:** Builtins add `UInt`, `Bytes`; fixed widths in `std/u8`…`std/i32`.
 - **R-ALIGN-6:** Arithmetic closed per carrier; `String+String` for `+`; no cross-carrier ops.
 - **R-ALIGN-7:** Dict/Set keys: Int, UInt, String, Bool.
@@ -1311,3 +1313,103 @@ let routeOptions: Response = Response(…)
 ```
 
 Calls become value uses: `routeOptions` not `routeOptions()`.
+
+## R-FMT-EARLY-RETURN — Elide `else` when both arms always exit (2026-07-22)
+
+**Law:** In **statement position**, if both sides of `if`/`else` (or a full
+`else if` chain) **always exit** (`return` / `produce` / `panic`, or `match`/`if`
+whose every path does), the formatter drops `else` and sequences the else body
+after a then-only `if`. Statement position includes bare `if` and **`produce if`**
+(outer `produce` unwrapped — see R-FMT-EARLY-RETURN + produce).
+
+```text
+if (c) { return A } else { return B }       →  if (c) { return A }  ;  return B
+if (c) { return A } else { match … { … } }  →  if (c) { return A }  ;  match …
+if (c) { return A } else { let x = …; return x }  →  if (c) { return A }  ;  let …; return …
+produce if (c) { produce A } else { produce B }  →  if (c) { produce A }  ;  produce B
+```
+
+**Always-exits analysis** (single implementation in `ast`):
+
+| Form | Always exits? |
+|------|----------------|
+| `return` / `panic` | yes |
+| `match` | yes iff every arm body always exits |
+| `if` / `else if` / `else` | yes iff **every** arm always exits |
+| `if (c) { return x }` **no else** | **no** (false falls through) |
+| block | yes iff every path through items eventually exits |
+
+**Companion:** R-ALIGN-4 — `if` without `else` typechecks only when then is `Never`.
+
+**Not applied** in expression position (e.g. `let y = if … else …` stays one `if`).
+
+## R-PRODUCE — Expression blocks yield values only via `produce` (2026-07-22)
+
+**Law**
+
+- A **function / test body** yields its result only with **`return e`** (and
+  may exit via `panic` / `?`).
+- A **`{ … }` expression block** (match-arm braces, `if`/`else` braces,
+  standalone block expressions) yields a value **only** with **`produce e`**.
+  Bare last expressions are **not** block results.
+- **`produce` is illegal** outside expression blocks.
+- Intermediate steps in a block (lets, calls, nested control) need not
+  produce; only paths that supply the block’s value do.
+- Bare match arms without braces remain ordinary expressions (no `produce`).
+- `return` / `panic` / `produce` all give local type `Never`; an expression
+  block that only `return`s (no `produce`) has type `Never`.
+
+**Error:** E0412.
+
+**Intent:** remove “magic last line” ambiguity (`Ok(...)` looking like a call
+but acting as an exit). Multi-step arms use explicit `produce` or function-level
+`return`; single-expression arms stay compact without braces.
+
+## R-TERNARY — Conditional expression `cond ? then : else` (2026-07-22)
+
+**Syntax:** `cond ? then_expr : else_expr`
+
+**Semantics:**
+- `cond` must be `Bool`.
+- `then_expr` and `else_expr` must unify to the same type; that is the result type.
+- Right-associative: `a ? b : c ? d : e` ≡ `a ? b : (c ? d : e)`.
+- Precedence: looser than `||` / `&&` / arithmetic, tighter than pipes and postfix `?`
+  (Pratt lbp 5, rbp 4).
+
+**Disambiguation from postfix `?` (propagate):**
+- Shared token `?`.
+- If `?` is followed by a token that can start an expression, the parser
+  **speculatively** parses `then : else`. Success → ternary.
+- If there is no `:`, the parse is **rewound** and `?` is treated as postfix
+  propagate (so `e?(x)` still yields E0016 mid-expression propagation, not a
+  failed ternary).
+- `?.` and `??` remain separate tokens (optional field / coalesce).
+
+**Not** a substitute for statement `if`/`else` with multi-step arms; those still
+use braces + `produce`/`return` (R-PRODUCE / R-RETURN-REQUIRED).
+
+## R-FMT-EARLY-RETURN + produce (2026-07-22)
+
+`produce` is treated **identically to `return`** for early-return else-elision:
+
+- `if_both_arms_always_exit` / `block_always_exits` count `produce e` as an exit.
+- Formatter drops `else` when both arms always exit via `return` / `produce` / `panic`.
+- Typecheck: `if` without `else` is allowed when the then-block always exits
+  (including pure `produce`); the if is typed `Never` so following statements
+  run only when the condition is false.
+
+**Statement forms** (2026-07-22 completion):
+
+- Bare `if (c) { … } else { … }` in a block — classic early-return flatten.
+- `produce if (c) { … } else { … }` as a **block item** — the outer `produce` is
+  only packaging around an always-exiting if (the shape R-PRODUCE encourages for
+  multi-op arms). Unwrap `produce` and flatten like bare `if`:
+
+```text
+produce if (c) { produce A } else { produce B }
+  →  if (c) { produce A }
+     produce B
+```
+
+Expression-position `if` (e.g. `let y = if … else …`, or a bare match arm
+without braces) is **not** rewritten.

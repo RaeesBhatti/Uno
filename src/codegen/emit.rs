@@ -16,6 +16,20 @@ use super::runtime_path::{
 };
 use super::tail::{is_self_call, needs_tail_loop};
 
+/// Forms that must emit as statements inside a block so `return` / self-tail
+/// `continue` are not trapped in expression IIFEs.
+fn is_block_control_stmt(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::If(_)
+            | ExprKind::Match { .. }
+            | ExprKind::Block(_)
+            | ExprKind::Return(_)
+            | ExprKind::Produce(_)
+            | ExprKind::Panic(_)
+    )
+}
+
 /// Failure during emit or build (IO / configuration). Not used for type errors
 /// — those are refused before emit (dirty gate).
 #[derive(Debug)]
@@ -574,6 +588,11 @@ impl<'a> Emitter<'a> {
     }
 
     /// Emit block items; if `as_return`, the last expression becomes `return`.
+    ///
+    /// Non-last `if` / `match` / `return` / `produce` must be statements. Emitting
+    /// them as expressions wraps `return` in an IIFE (via `emit_if_expr`), so a
+    /// base case like `if (done) { return acc }` inside a self-tail `while` never
+    /// leaves the loop and spins at 100% CPU (`range` / `tail_sum`).
     fn emit_block_items_with_return(&mut self, body: &Block, as_return: bool) -> String {
         let mut out = String::new();
         let n = body.items.len();
@@ -585,6 +604,9 @@ impl<'a> Emitter<'a> {
                 }
                 BlockItem::Expr(e) => {
                     if is_last && as_return {
+                        out.push_str(&self.emit_tail_position(e, true));
+                    } else if is_block_control_stmt(e) {
+                        // Preserve real `return`/`continue` (not expression-form).
                         out.push_str(&self.emit_tail_position(e, true));
                     } else {
                         let code = self.emit_expr(e);
@@ -668,6 +690,11 @@ impl<'a> Emitter<'a> {
     fn emit_tail_position(&mut self, expr: &Expr, do_return: bool) -> String {
         // Required-return form: `return self(...)` / `return match …` unwrap.
         if let ExprKind::Return(inner) = &expr.kind {
+            return self.emit_tail_position(inner, do_return);
+        }
+        // `produce e` completes an expression block / match arm — JS `return` from
+        // the enclosing IIFE or function (same emit as Ono `return` at this site).
+        if let ExprKind::Produce(inner) = &expr.kind {
             return self.emit_tail_position(inner, do_return);
         }
         // Self-tail call in loop → rebind + continue.
@@ -864,6 +891,16 @@ impl<'a> Emitter<'a> {
             ExprKind::Unary { op, operand } => self.emit_unary(*op, operand),
             ExprKind::Pipe { op, subject, stage } => self.emit_pipe(*op, subject, stage),
             ExprKind::Propagate(inner) => self.emit_propagate(inner),
+            ExprKind::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let c = self.emit_expr(cond);
+                let t = self.emit_expr(then_branch);
+                let e = self.emit_expr(else_branch);
+                format!("(({c}) ? ({t}) : ({e}))")
+            }
             ExprKind::Await(inner) => {
                 // await yields Result (already Result-shaped from Task promise).
                 format!("(await ({}))", self.emit_expr(inner))
@@ -871,6 +908,10 @@ impl<'a> Emitter<'a> {
             ExprKind::Return(inner) => {
                 // return as expression (Never) — use comma? Prefer IIFE throw-style.
                 // In statement context this is handled; as expr:
+                format!("(() => {{ return {}; }})()", self.emit_expr(inner))
+            }
+            ExprKind::Produce(inner) => {
+                // Same JS as return when nested in IIFE/match; statement context prefers tail.
                 format!("(() => {{ return {}; }})()", self.emit_expr(inner))
             }
             ExprKind::Panic(inner) => {

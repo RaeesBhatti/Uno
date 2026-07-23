@@ -459,8 +459,12 @@ fn validate_candidate(
     }
 
     // Compare against the emit tree (may be declaration-order label permuted).
+    // Normalize pure-return if/else → early-return (formatter canonical shape)
+    // on both sides so eliding `else` does not fail the structure gate.
     let mut left = expected_module.clone();
     let mut right = reparsed.module().clone();
+    ast::elide_return_else_in_module(&mut left);
+    ast::elide_return_else_in_module(&mut right);
     ast::strip_spans(&mut left);
     ast::strip_spans(&mut right);
     if left != right {
@@ -486,8 +490,10 @@ fn validate_candidate(
         ));
     }
 
-    // Stable trivia anchors: kind + exact payload + relative order, with
-    // optional trailing commas treated as terminator-transparent (R-M3-9).
+    // Stable trivia: kind + payload + line class + role (+ erased group), in
+    // relative order (R-M3-9). AST **path** is not compared — R-FMT-EARLY-RETURN
+    // rewrites `if`/`else` into sequenced statements, which renames paths
+    // (e.g. `.else.item.N` → `.item.N`) without moving comment payloads.
     // Use the original parse module for anchors (source positions); reordered
     // labeled args keep the same arg node spans, so relative anchors hold when
     // only order changes.
@@ -503,7 +509,7 @@ fn validate_candidate(
         reparsed.module(),
         reparsed.paren_group_spans(),
     )?;
-    if left_trivia != right_trivia {
+    if !trivia_anchors_equivalent(&left_trivia, &right_trivia) {
         return Err(FormatError::with_evidence(
             FormatPhase::Trivia,
             "formatted candidate does not preserve trivia anchors (comment/doc/blank)",
@@ -698,6 +704,7 @@ fn first_expr_difference(left: &Expr, right: &Expr, path: &str) -> Option<String
         (ExprKind::Propagate(a), ExprKind::Propagate(b))
         | (ExprKind::Await(a), ExprKind::Await(b))
         | (ExprKind::Return(a), ExprKind::Return(b))
+        | (ExprKind::Produce(a), ExprKind::Produce(b))
         | (ExprKind::Assert(a), ExprKind::Assert(b))
         | (ExprKind::Panic(a), ExprKind::Panic(b))
         | (ExprKind::Inspect(a), ExprKind::Inspect(b)) => {
@@ -795,8 +802,10 @@ fn expr_kind_name(k: &ExprKind) -> &'static str {
         ExprKind::Pipe { .. } => "Pipe",
         ExprKind::Unary { .. } => "Unary",
         ExprKind::Propagate(_) => "Propagate",
+        ExprKind::Ternary { .. } => "Ternary",
         ExprKind::Await(_) => "Await",
         ExprKind::Return(_) => "Return",
+        ExprKind::Produce(_) => "Produce",
         ExprKind::Assert(_) => "Assert",
         ExprKind::Panic(_) => "Panic",
         ExprKind::Inspect(_) => "Inspect",
@@ -1061,6 +1070,7 @@ fn collect_expr_carriers(
         | ExprKind::Propagate(base)
         | ExprKind::Await(base)
         | ExprKind::Return(base)
+        | ExprKind::Produce(base)
         | ExprKind::Panic(base)
         | ExprKind::Assert(base)
         | ExprKind::Inspect(base) => collect_expr_carriers(text, base, tokens, out),
@@ -1072,6 +1082,15 @@ fn collect_expr_carriers(
         } => {
             collect_expr_carriers(text, lhs, tokens, out);
             collect_expr_carriers(text, rhs, tokens, out);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_carriers(text, cond, tokens, out);
+            collect_expr_carriers(text, then_branch, tokens, out);
+            collect_expr_carriers(text, else_branch, tokens, out);
         }
         ExprKind::Call { callee, args } => {
             collect_expr_carriers(text, callee, tokens, out);
@@ -1197,6 +1216,20 @@ struct StableTrivia {
     /// OwnLine vs Eol (same physical line as a preceding construct).
     line_class: TriviaLineClass,
     payload: String,
+}
+
+/// Equality for format validation: ignore AST path (moves under R-FMT-EARLY-RETURN).
+fn trivia_anchors_equivalent(left: &[StableTrivia], right: &[StableTrivia]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter().zip(right.iter()).all(|(a, b)| {
+        a.kind == b.kind
+            && a.line_class == b.line_class
+            && a.payload == b.payload
+            && a.anchor.role == b.anchor.role
+            && a.anchor.erased_group == b.anchor.erased_group
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1847,10 +1880,20 @@ fn direct_child_expr_spans(expr: &Expr) -> Vec<(u32, u32)> {
             push(subject);
             push(stage);
         }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            push(cond);
+            push(then_branch);
+            push(else_branch);
+        }
         ExprKind::Unary { operand, .. }
         | ExprKind::Propagate(operand)
         | ExprKind::Await(operand)
         | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
         | ExprKind::Assert(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Inspect(operand) => push(operand),
@@ -2317,6 +2360,39 @@ fn collect_expr_landmarks(
                 retained_groups,
             );
         }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_landmarks(
+                text,
+                cond,
+                &format!("{path}.cond"),
+                lm,
+                group_counter,
+                group_index,
+                retained_groups,
+            );
+            collect_expr_landmarks(
+                text,
+                then_branch,
+                &format!("{path}.then"),
+                lm,
+                group_counter,
+                group_index,
+                retained_groups,
+            );
+            collect_expr_landmarks(
+                text,
+                else_branch,
+                &format!("{path}.else"),
+                lm,
+                group_counter,
+                group_index,
+                retained_groups,
+            );
+        }
         ExprKind::Lambda { body, params, .. } => {
             for (i, p) in params.iter().enumerate() {
                 let pp = format!("{path}.param.{i}");
@@ -2359,6 +2435,7 @@ fn collect_expr_landmarks(
         | ExprKind::Propagate(operand)
         | ExprKind::Await(operand)
         | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
         | ExprKind::Assert(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Inspect(operand) => {
@@ -2744,6 +2821,7 @@ fn walk_expr_warnings(
         | ExprKind::Unary { operand: base, .. }
         | ExprKind::Await(base)
         | ExprKind::Return(base)
+        | ExprKind::Produce(base)
         | ExprKind::Panic(base)
         | ExprKind::Assert(base)
         | ExprKind::Inspect(base) => {
@@ -2757,6 +2835,15 @@ fn walk_expr_warnings(
         } => {
             walk_expr_warnings(lhs, sites, WarningExprRoot::Other, tokens);
             walk_expr_warnings(rhs, sites, WarningExprRoot::Other, tokens);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            walk_expr_warnings(cond, sites, WarningExprRoot::Other, tokens);
+            walk_expr_warnings(then_branch, sites, WarningExprRoot::Other, tokens);
+            walk_expr_warnings(else_branch, sites, WarningExprRoot::Other, tokens);
         }
         ExprKind::Call { callee, args } => {
             walk_expr_warnings(callee, sites, WarningExprRoot::Other, tokens);

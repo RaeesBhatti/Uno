@@ -619,10 +619,13 @@ fn long_if_forces_outer_block_break() {
     let src = "function longFunctionName(x: Int): Int { if (thisIsAnExtremelyLongConditionName) { return 1 } else { return 2 } }\n";
     let out = format_src(src).unwrap();
     assert!(out.contains("{\n  if "), "outer block must break:\n{out}");
-    // if/else arms are always multi-line
+    // Pure-return if/else elides `else` (early-return style); then-arm multi-line.
     assert!(
-        out.contains(") {\n") && out.contains("return 1\n") && out.contains("} else {\n"),
-        "if/else should be multi-line:\n{out}"
+        out.contains(") {\n")
+            && out.contains("return 1\n")
+            && out.contains("return 2\n")
+            && !out.contains("} else {"),
+        "return-only if should drop else:\n{out}"
     );
     for line in out.lines() {
         if line.contains("//") {
@@ -639,6 +642,22 @@ fn long_if_forces_outer_block_break() {
 
 #[test]
 fn if_else_always_multi_line_blocks() {
+    // Non-return arms keep `else` and multi-line blocks.
+    let src = r#"function f(x: Int): Int {
+  if (x < 0) { 0 } else { x }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert_eq!(
+        out,
+        "function f(x: Int): Int {\n  if (x < 0) {\n    0\n  } else {\n    x\n  }\n}\n",
+        "got:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn if_else_pure_returns_elide_else() {
     let src = r#"function f(x: Int): Int {
   if (x < 0) { return 0 } else { return x }
 }
@@ -646,8 +665,252 @@ fn if_else_always_multi_line_blocks() {
     let out = format_src(src).unwrap();
     assert_eq!(
         out,
-        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  } else {\n    return x\n  }\n}\n",
+        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  }\n  return x\n}\n",
         "got:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn if_else_pure_produce_elide_else() {
+    // `produce` is treated like `return` for else-elision (R-FMT-EARLY-RETURN).
+    let src = r#"function f(x: Int): Int {
+  return match x {
+    _ => {
+      if (x < 0) { produce 0 } else { produce x }
+    },
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        !out.contains("} else {"),
+        "else should be elided for pure-produce arms:\n{out}"
+    );
+    assert!(
+        out.contains("produce 0\n      }\n      produce x"),
+        "produce else body should follow if as next statement:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn produce_if_else_pure_produce_elide_else() {
+    // Outer `produce if` packaging must unwrap and flatten like bare `if`.
+    let src = r#"function f(x: Int): Int {
+  return match x {
+    _ => {
+      produce if (x < 0) { produce 0 } else { produce x }
+    },
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        !out.contains("} else {"),
+        "else should be elided for produce-if pure-produce arms:\n{out}"
+    );
+    assert!(
+        !out.contains("produce if"),
+        "outer produce packaging should be dropped:\n{out}"
+    );
+    assert!(
+        out.contains("if (x < 0)")
+            && out.contains("produce 0")
+            && out.contains("produce x"),
+        "expected statement if + produce arms:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn produce_if_nested_elide_else_chain() {
+    // Nested produce-if (validateIpv6Parts shape).
+    let src = r#"function f(n: Int, s: String): Option<String> {
+  return match Some(n) {
+    None => None,
+    Some(n) => {
+      produce if (n > 8) {
+        produce None
+      } else {
+        produce if (n < 8) {
+          produce None
+        } else {
+          produce Some(s)
+        }
+      }
+    },
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        !out.contains("} else {"),
+        "nested produce-if else chain should fully elide:\n{out}"
+    );
+    assert!(
+        !out.contains("produce if"),
+        "no remaining produce-if packaging:\n{out}"
+    );
+    assert!(
+        out.matches("if (n > 8)").count() == 1
+            && out.matches("if (n < 8)").count() == 1
+            && out.contains("produce None")
+            && out.contains("produce Some(s)"),
+        "expected sequenced early-exit ifs:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn if_else_if_pure_returns_elide_else() {
+    let src = r#"function f(x: Int): Int {
+  if (x < 0) { return 0 } else if (x == 0) { return 1 } else { return x }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert_eq!(
+        out,
+        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  }\n  if (x == 0) {\n    return 1\n  }\n  return x\n}\n",
+        "got:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn if_else_match_all_returns_elide_else() {
+    let src = r#"function f(x: Int): Option<Int> {
+  if (x < 0) {
+    return None
+  } else {
+    match x {
+      0 => return Some(0),
+      _ => return Some(x),
+    }
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        !out.contains("} else {"),
+        "else before always-returning match should be elided:\n{out}"
+    );
+    assert!(
+        out.contains("return None\n  }\n  match x {"),
+        "match should follow if as next statement:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+/// Pure analysis for R-FMT-EARLY-RETURN (no format round-trip).
+#[test]
+fn early_return_analysis_matches_law() {
+    use crate::ast::{self, block_always_exits, expr_always_exits, if_both_arms_always_exit};
+    use crate::diag::{FileId, SourceFile, SourceFileInput};
+    use crate::lexer;
+    use crate::parser;
+
+    fn parse_fn_body(src: &str) -> ast::Block {
+        let file = SourceFile::new(SourceFileInput {
+            id: FileId(0),
+            name: "t.ono".into(),
+            text: src.into(),
+        })
+        .unwrap();
+        let lexed = lexer::lex(&file);
+        let parsed = parser::parse(&file, lexed).unwrap();
+        match &parsed.module().decls[0] {
+            ast::Decl::Function(f) => f.body.clone(),
+            _ => panic!("expected function"),
+        }
+    }
+
+    // Sole return always exits.
+    let b = parse_fn_body("function f(): Int { return 1 }\n");
+    assert!(block_always_exits(&b));
+
+    // if without else does not always exit (even when then returns).
+    let b = parse_fn_body(
+        "function f(x: Int): Int {\n  if (x < 0) { return 0 }\n  return x\n}\n",
+    );
+    // whole body exits; isolate the if item
+    let ast::BlockItem::Expr(if_e) = &b.items[0] else {
+        panic!("expected if");
+    };
+    assert!(
+        !expr_always_exits(if_e),
+        "if-without-else must not count as always-exits"
+    );
+    assert!(block_always_exits(&b));
+
+    // both arms return → elidable
+    let b = parse_fn_body(
+        "function f(x: Int): Int {\n  if (x < 0) { return 0 } else { return x }\n}\n",
+    );
+    let ast::BlockItem::Expr(e) = &b.items[0] else {
+        panic!();
+    };
+    let ast::ExprKind::If(i) = &e.kind else {
+        panic!();
+    };
+    assert!(if_both_arms_always_exit(i));
+
+    // indexOfFrom shape: let + if-return + return always exits
+    let b = parse_fn_body(
+        r#"function f(x: Int): Option<Int> {
+  if (x < 0) {
+    return None
+  } else {
+    let y = x + 1
+    if (y == 0) {
+      return Some(0)
+    }
+    return Some(y)
+  }
+}
+"#,
+    );
+    let ast::BlockItem::Expr(e) = &b.items[0] else {
+        panic!();
+    };
+    let ast::ExprKind::If(i) = &e.kind else {
+        panic!();
+    };
+    assert!(
+        if_both_arms_always_exit(i),
+        "else with let + early if + final return must always exit"
+    );
+}
+
+#[test]
+fn if_else_let_then_return_elide_else() {
+    // Like indexOfFrom: else is let + early if-return + final return.
+    let src = r#"function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
+  let hLen = string.length(of: hay)
+  let nLen = string.length(of: needle)
+  if (from + nLen > hLen) {
+    return None
+  } else {
+    let piece = string.slice(of: hay, from: from, to: from + nLen)
+    if (piece == needle) {
+      return Some(from)
+    }
+    return indexOfFrom(hay: hay, needle: needle, from: from + 1)
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        !out.contains("} else {"),
+        "else with let+return tail should be elided:\n{out}"
+    );
+    assert!(
+        out.contains("return None\n  }\n  let piece ="),
+        "else body should become following statements:\n{out}"
+    );
+    assert!(
+        out.contains("return indexOfFrom("),
+        "final recursive return must remain:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
 }
