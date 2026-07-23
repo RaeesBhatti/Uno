@@ -1,8 +1,11 @@
 ; Syntax highlighting for Ono (Zed / nvim compatible)
 ;
-; Capture order: broad bases first, then specific overrides so themes that
-; prefer the last matching capture still see function/constructor/param
-; styles instead of plain variable/type.
+; Keep type / constructor / function scopes disjoint so themes can color them
+; differently:
+;   @type          — type positions (annotations, type decls, generics)
+;   @constant   — ADT constructors in values and patterns (PascalCase calls)
+;   @function      — function decls and camelCase / field calls
+; Do not paint every type_identifier as @type (that collapses constructors).
 
 ; ── Comments ────────────────────────────────────────────────────────────
 (line_comment) @comment
@@ -34,6 +37,7 @@
   "else"
   "match"
   "return"
+  "produce"
   "async"
   "await"
   "extern"
@@ -63,6 +67,7 @@
   "else"
   "match"
   "return"
+  "produce"
   "async"
   "await"
 ] @keyword.control
@@ -117,78 +122,81 @@
   "."
 ] @punctuation.delimiter
 
-; ── Base names (overridden below) ───────────────────────────────────────
+; ── Variables (camelCase ids only; PascalCase is type_identifier) ───────
 (identifier) @variable
-(type_identifier) @type
 (discard) @comment.unused
 
-; Builtin type names (still types; themes may restyle)
-((type_identifier) @type.builtin
-  (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$"))
-
-; ── Types (explicit type positions) ─────────────────────────────────────
+; ── Types — only in type positions ──────────────────────────────────────
 (type_declaration name: (type_identifier) @type)
 (type_constructor name: (type_identifier) @type)
 (type_parameters name: (type_identifier) @type)
-(parameter type: (_) @type)
-(lambda_parameter type: (_) @type)
-(function_declaration return_type: (_) @type)
-(extern_function return_type: (_) @type)
-(let_declaration type: (_) @type)
-(let_statement type: (_) @type)
-(function_type return: (_) @type)
+(type_arguments (type_constructor name: (type_identifier) @type))
+(type_arguments (type_constructor name: (type_identifier) @type.builtin
+  (#match? @type.builtin
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$")))
+(parameter type: (type_constructor name: (type_identifier) @type))
+(parameter type: (type_constructor name: (type_identifier) @type.builtin
+  (#match? @type.builtin
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$")))
+(lambda_parameter type: (type_constructor name: (type_identifier) @type))
+(function_declaration return_type: (type_constructor name: (type_identifier) @type))
+(function_declaration return_type: (type_constructor name: (type_identifier) @type.builtin
+  (#match? @type.builtin
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$")))
+(extern_function return_type: (type_constructor name: (type_identifier) @type))
+(let_declaration type: (type_constructor name: (type_identifier) @type))
+(let_statement type: (type_constructor name: (type_identifier) @type))
+(function_type return: (type_constructor name: (type_identifier) @type))
+(record_type_field type: (type_constructor name: (type_identifier) @type))
+(constructor_field type: (type_constructor name: (type_identifier) @type))
+(import_item name: (type_identifier) @type)
+(import_item "type" name: (type_identifier) @type)
 
-; ── Constructors (defs, patterns, expressions) ──────────────────────────
-(data_constructor name: (type_identifier) @constructor)
-(data_constructor_with_args name: (type_identifier) @constructor)
-(constructor_pattern name: (type_identifier) @constructor)
+; Nested type apps: Result<Int, ParseError> — paint whole tree via type_constructor
+(type_constructor) @type
+((type_constructor name: (type_identifier) @type.builtin)
+  (#match? @type.builtin
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$"))
 
-; Constructor calls: Some(x), Response(status: …), Ok(1)
-(call_expression function: (type_identifier) @constructor)
+; Abstract / alias equation RHS often a type_constructor already covered.
+; Generic params on functions: function f<T>
+(type_parameters (type_identifier) @type)
 
-; Bare nullary constructors in expression slots: None, Get, Red, …
-(let_declaration value: (type_identifier) @constructor)
-(let_statement value: (type_identifier) @constructor)
-(match_arm body: (type_identifier) @constructor)
-(labeled_argument value: (type_identifier) @constructor)
-(arguments (type_identifier) @constructor)
-(list (type_identifier) @constructor)
-(record_field value: (type_identifier) @constructor)
-(binary_expression
-  left: (type_identifier) @constructor)
-(binary_expression
-  right: (type_identifier) @constructor)
-(pipe_expression
-  left: (type_identifier) @constructor)
-(pipe_expression
-  right: (type_identifier) @constructor)
-(return_expression
-  argument: (type_identifier) @constructor)
-(parenthesized_expression
-  expression: (type_identifier) @constructor)
-(propagation_expression
-  argument: (type_identifier) @constructor)
-(unary_expression
-  argument: (type_identifier) @constructor)
-(field_access
-  object: (type_identifier) @constructor)
-(optional_field_access
-  object: (type_identifier) @constructor)
-(block
-  (type_identifier) @constructor)
-(if_expression
-  condition: (type_identifier) @constructor)
-(assert_expression
-  argument: (type_identifier) @constructor)
-(panic_expression
-  argument: (type_identifier) @constructor)
-(inspect_expression
-  argument: (type_identifier) @constructor)
-(lambda_expression
-  body: (type_identifier) @constructor)
+; ── Constructors — values & patterns only (not type annotations) ────────
+(data_constructor name: (type_identifier) @constant)
+(data_constructor_with_args name: (type_identifier) @constant)
+(constructor_pattern name: (type_identifier) @constant)
 
-; ── Functions ───────────────────────────────────────────────────────────
+; Constructor applications: Ok(0), BadRequest(message: "…"), Some(n)
+(call_expression function: (type_identifier) @constant)
+
+; Bare nullary constructors in expression slots: None, Get, Close, …
+(let_declaration value: (type_identifier) @constant)
+(let_statement value: (type_identifier) @constant)
+(match_arm body: (type_identifier) @constant)
+(labeled_argument value: (type_identifier) @constant)
+(arguments (type_identifier) @constant)
+(list (type_identifier) @constant)
+(record_field value: (type_identifier) @constant)
+(binary_expression left: (type_identifier) @constant)
+(binary_expression right: (type_identifier) @constant)
+(pipe_expression left: (type_identifier) @constant)
+(pipe_expression right: (type_identifier) @constant)
+(return_expression argument: (type_identifier) @constant)
+(produce_expression argument: (type_identifier) @constant)
+(parenthesized_expression expression: (type_identifier) @constant)
+(propagation_expression argument: (type_identifier) @constant)
+(unary_expression argument: (type_identifier) @constant)
+(field_access object: (type_identifier) @constant)
+(optional_field_access object: (type_identifier) @constant)
+(block (type_identifier) @constant)
+(if_expression condition: (type_identifier) @constant)
+(assert_expression argument: (type_identifier) @constant)
+(panic_expression argument: (type_identifier) @constant)
+(inspect_expression argument: (type_identifier) @constant)
+(lambda_expression body: (type_identifier) @constant)
+
+; ── Functions — decls + camelCase / module.field calls ──────────────────
 (function_declaration name: (identifier) @function)
 (extern_function foreign_name: (identifier) @function)
 (extern_function name: (identifier) @function)
@@ -202,6 +210,20 @@
 (tagged_template tag: (identifier) @function)
 (tagged_template tag: (field_access field: (identifier) @function))
 
+; Module path of `list.append` / `xs |> list.map` — not plain record access.
+; @variable.special (not @namespace): One Light paints namespace==variable.
+(call_expression
+  function: (field_access object: (identifier) @variable.special))
+(call_expression
+  function: (optional_field_access object: (identifier) @variable.special))
+(pipe_expression
+  right: (field_access object: (identifier) @variable.special))
+(pipe_expression
+  right: (call_expression
+    function: (field_access object: (identifier) @variable.special)))
+(tagged_template
+  tag: (field_access object: (identifier) @variable.special))
+
 ; ── Parameters & properties ─────────────────────────────────────────────
 (parameter name: (identifier) @variable.parameter)
 (lambda_parameter name: (identifier) @variable.parameter)
@@ -209,7 +231,6 @@
 (record_field name: (identifier) @property)
 (record_type_field name: (identifier) @property)
 (constructor_field name: (identifier) @property)
-; Shape fields in patterns: `name: pat` only (not bare payload bindings like Some(n))
 (record_pattern_field
   name: (identifier) @property
   pattern: (_))
@@ -219,7 +240,7 @@
 (field_access field: (identifier) @property)
 (optional_field_access field: (identifier) @property)
 
-; Call/pipe field names win over generic property (re-assert after property)
+; Call/pipe field names win over generic property
 (call_expression function: (field_access field: (identifier) @function))
 (pipe_expression right: (field_access field: (identifier) @function))
 (pipe_expression
@@ -227,15 +248,13 @@
 
 ; ── Modules / imports ───────────────────────────────────────────────────
 (import path: (string) @string.special)
-(import alias: (identifier) @module)
-(import_item name: (type_identifier) @type)
-(import_item "type" name: (type_identifier) @type)
+; Import alias is a module binder (same paint as list. in list.append)
+(import alias: (identifier) @variable.special)
 (extern_declaration path: (string) @string.special)
 (test_declaration name: (string) @string)
 
-; ── Bindings (names stay variables; params already overridden) ──────────
+; ── Bindings ────────────────────────────────────────────────────────────
 (let_declaration name: (identifier) @variable)
 (binding_pattern name: (identifier) @variable)
 (as_pattern name: (identifier) @variable)
-(list_pattern
-  rest: (identifier) @variable)
+(list_pattern rest: (identifier) @variable)

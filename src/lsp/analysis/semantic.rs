@@ -20,7 +20,17 @@ use super::{path_from_uri, try_parse, Document};
 
 // Legend indices (must match protocol::server_capabilities tokenTypes order):
 // function=0, type=1, variable=2, keyword=3, parameter=4, property=5,
-// string=6, number=7, comment=8.
+// string=6, number=7, comment=8, constant=9, variable.special=10.
+//
+// ADT constructors (Ok, Some, BadRequest, …) use `constant`, not `function`
+// and not `enumMember`:
+// - `function` is the bug we fixed (Zed overlays semantic tokens).
+// - `enumMember` maps in Zed themes to `variant`, and One Dark sets
+//   variant == constructor == function (#73ade9) — still invisible.
+// - `constant` is gold (#dfc184) on One Dark — actually distinct.
+//
+// Module binders in `list.append` use `variable.special` (not `namespace`):
+// One Light paints namespace and variable the same (#242529).
 
 const TY_FUNCTION: u32 = 0;
 const TY_TYPE: u32 = 1;
@@ -31,6 +41,8 @@ const TY_PROPERTY: u32 = 5;
 const TY_STRING: u32 = 6;
 const TY_NUMBER: u32 = 7;
 const TY_COMMENT: u32 = 8;
+const TY_CONSTANT: u32 = 9;
+const TY_VARIABLE_SPECIAL: u32 = 10;
 
 /// Absolute token before relative encoding.
 struct AbsToken {
@@ -82,6 +94,7 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokens {
             | TokenKind::Else
             | TokenKind::Match
             | TokenKind::Return
+            | TokenKind::Produce
             | TokenKind::Async
             | TokenKind::Await
             | TokenKind::Extern
@@ -207,6 +220,11 @@ fn encode_relative(tokens: &[AbsToken]) -> Vec<u32> {
 // ─────────────────────────── AST roles ───────────────────────────
 
 fn collect_roles(module: &Module, roles: &mut HashMap<u32, u32>) {
+    for imp in &module.imports {
+        if let ast::ImportKind::Alias(name) = &imp.kind {
+            roles.insert(name.span.start, TY_VARIABLE_SPECIAL);
+        }
+    }
     for decl in &module.decls {
         match decl {
             Decl::Function(f) => {
@@ -236,7 +254,7 @@ fn collect_roles(module: &Module, roles: &mut HashMap<u32, u32>) {
                     roles.insert(g.span.start, TY_TYPE);
                 }
                 for ctor in &t.ctors {
-                    roles.insert(ctor.name.span.start, TY_FUNCTION);
+                    roles.insert(ctor.name.span.start, TY_CONSTANT);
                     match &ctor.kind {
                         ast::CtorKind::Nullary => {}
                         ast::CtorKind::Payload(ty) => collect_type_roles(ty, roles),
@@ -310,7 +328,7 @@ fn collect_lhs_roles(lhs: &LetLhs, roles: &mut HashMap<u32, u32>) {
             }
         }
         LetLhs::Ctor(c) => {
-            roles.insert(c.ctor.span.start, TY_FUNCTION);
+            roles.insert(c.ctor.span.start, TY_CONSTANT);
             for a in &c.args {
                 match a {
                     ast::CtorPatternArg::Named { name, pattern } => {
@@ -334,7 +352,7 @@ fn collect_pattern_roles(pat: &Pattern, roles: &mut HashMap<u32, u32>) {
             collect_pattern_roles(inner, roles);
         }
         PatternKind::Ctor(c) => {
-            roles.insert(c.ctor.span.start, TY_FUNCTION);
+            roles.insert(c.ctor.span.start, TY_CONSTANT);
             for a in &c.args {
                 match a {
                     ast::CtorPatternArg::Named { name, pattern } => {
@@ -381,7 +399,7 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
             roles.entry(expr.span.start).or_insert(TY_VARIABLE);
         }
         ExprKind::CtorName(_) => {
-            roles.insert(expr.span.start, TY_FUNCTION);
+            roles.insert(expr.span.start, TY_CONSTANT);
         }
         ExprKind::Field { base, name } | ExprKind::OptField { base, name } => {
             collect_expr_roles(base, roles);
@@ -393,25 +411,19 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
                 ExprKind::Var(_) => {
                     roles.insert(callee.span.start, TY_FUNCTION);
                 }
-                ExprKind::Field { name, .. } | ExprKind::OptField { name, .. } => {
+                ExprKind::Field { base, name } | ExprKind::OptField { base, name } => {
                     roles.insert(name.span.start, TY_FUNCTION);
+                    // `list` in `list.append(...)` — module path, not a value field.
+                    if matches!(&base.kind, ExprKind::Var(_)) {
+                        roles.insert(base.span.start, TY_VARIABLE_SPECIAL);
+                    } else {
+                        collect_expr_roles(base, roles);
+                    }
                 }
                 ExprKind::CtorName(_) => {
-                    roles.insert(callee.span.start, TY_FUNCTION);
+                    roles.insert(callee.span.start, TY_CONSTANT);
                 }
                 _ => collect_expr_roles(callee, roles),
-            }
-            // Still walk nested structure of non-simple callees.
-            if !matches!(
-                &callee.kind,
-                ExprKind::Var(_) | ExprKind::CtorName(_) | ExprKind::Field { .. } | ExprKind::OptField { .. }
-            ) {
-                // already collected
-            } else if matches!(&callee.kind, ExprKind::Field { .. } | ExprKind::OptField { .. }) {
-                if let ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } = &callee.kind
-                {
-                    collect_expr_roles(base, roles);
-                }
             }
             for a in args {
                 match a {
@@ -462,19 +474,38 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
                 collect_expr_roles(&arm.body, roles);
             }
         }
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::Pipe {
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_roles(lhs, roles);
+            collect_expr_roles(rhs, roles);
+        }
+        ExprKind::Pipe {
             subject: lhs,
             stage: rhs,
             ..
         } => {
             collect_expr_roles(lhs, roles);
-            collect_expr_roles(rhs, roles);
+            // `xs |> list.map(...)` / `xs |> list.map`
+            match &rhs.kind {
+                ExprKind::Field { base, name } | ExprKind::OptField { base, name } => {
+                    roles.insert(name.span.start, TY_FUNCTION);
+                    if matches!(&base.kind, ExprKind::Var(_)) {
+                        roles.insert(base.span.start, TY_VARIABLE_SPECIAL);
+                    } else {
+                        collect_expr_roles(base, roles);
+                    }
+                }
+                ExprKind::Call { .. } => collect_expr_roles(rhs, roles),
+                ExprKind::Var(_) => {
+                    roles.insert(rhs.span.start, TY_FUNCTION);
+                }
+                _ => collect_expr_roles(rhs, roles),
+            }
         }
         ExprKind::Unary { operand, .. }
         | ExprKind::Propagate(operand)
         | ExprKind::Await(operand)
         | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Assert(operand)
         | ExprKind::Inspect(operand) => collect_expr_roles(operand, roles),

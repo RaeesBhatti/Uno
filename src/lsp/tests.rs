@@ -439,6 +439,25 @@ fn hover_keyword_still_works() {
 }
 
 #[test]
+fn hover_produce_keyword() {
+    let src = r#"function f(x: Option<Int>): Int {
+  return match x {
+    None => 0,
+    Some(n) => {
+      produce n
+    },
+  }
+}
+"#;
+    let pos = position_of(src, "produce");
+    let text = hover_session("file:///tmp/hover_produce.ono", src, pos);
+    assert!(
+        text.contains("produce") && (text.contains("expression block") || text.contains("Yield")),
+        "expected produce keyword docs, got: {text}"
+    );
+}
+
+#[test]
 fn hover_top_level_function_still_works() {
     let src =
         "function add(a: Int, b: Int): Int {\n  return a + b\n}\nlet total = add(a: 1, b: 2)\n";
@@ -725,6 +744,7 @@ fn semantic_tokens_legend_and_full_non_empty() {
     let legend = &init["result"]["capabilities"]["semanticTokensProvider"]["legend"];
     let types = legend["tokenTypes"].as_array().unwrap();
     assert!(types.iter().any(|t| t == "function"), "{legend}");
+    assert!(types.iter().any(|t| t == "constant"), "{legend}");
     assert!(types.iter().any(|t| t == "keyword"), "{legend}");
     assert!(types.iter().any(|t| t == "comment"), "{legend}");
     assert_eq!(
@@ -738,6 +758,254 @@ fn semantic_tokens_legend_and_full_non_empty() {
         !data.is_empty() && data.len() % 5 == 0,
         "expected non-empty relative token stream (5-tuples), got {data:?}"
     );
+}
+
+/// Absolute token after decoding LSP relative semantic-token stream.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct SemTok {
+    line: u32,
+    start: u32,
+    length: u32,
+    type_name: String,
+    text: String,
+}
+
+fn decode_semantic_tokens(src: &str, data: &[Value], legend: &[Value]) -> Vec<SemTok> {
+    let lines: Vec<&str> = src.split('\n').collect();
+    let mut out = Vec::new();
+    let mut line = 0u32;
+    let mut start = 0u32;
+    let mut i = 0;
+    while i + 4 < data.len() {
+        let d_line = data[i].as_u64().unwrap() as u32;
+        let d_start = data[i + 1].as_u64().unwrap() as u32;
+        let len = data[i + 2].as_u64().unwrap() as u32;
+        let ty = data[i + 3].as_u64().unwrap() as usize;
+        // data[i+4] = modifiers (ignored)
+        if d_line > 0 {
+            line += d_line;
+            start = d_start;
+        } else {
+            start += d_start;
+        }
+        let type_name = legend
+            .get(ty)
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let text = lines
+            .get(line as usize)
+            .map(|l| {
+                let s = start as usize;
+                let e = (start + len) as usize;
+                l.get(s..e.min(l.len())).unwrap_or("").to_string()
+            })
+            .unwrap_or_default();
+        out.push(SemTok {
+            line,
+            start,
+            length: len,
+            type_name,
+            text,
+        });
+        i += 5;
+    }
+    out
+}
+
+fn tokens_named<'a>(tokens: &'a [SemTok], name: &str) -> Vec<&'a SemTok> {
+    tokens.iter().filter(|t| t.text == name).collect()
+}
+
+fn assert_all_named(tokens: &[SemTok], name: &str, expected_type: &str) {
+    let hits = tokens_named(tokens, name);
+    assert!(
+        !hits.is_empty(),
+        "no semantic token with text `{name}` in {tokens:#?}"
+    );
+    for t in &hits {
+        assert_eq!(
+            t.type_name, expected_type,
+            "`{name}` at {}:{} must be `{expected_type}`, got `{}` (full token {t:?})",
+            t.line, t.start, t.type_name
+        );
+    }
+}
+
+/// Constructors (Ok / Some / None) must not share the semantic `function` type
+/// with real functions — Zed overlays semantic tokens on tree-sitter highlights.
+///
+/// Validates **by identifier text**, not only “some token of each kind exists”.
+#[test]
+fn semantic_tokens_constructors_are_constant_not_function() {
+    // Mirrors the http.ono shape: function calls vs Ok/Err/Some/None/BadRequest.
+    let src = "\
+type ParseError = BadRequest(message: String) | Other
+type Box = Ok(Int) | None
+function contentLengthValue(values: List<String>): Result<Int, ParseError> {
+  return match values {
+    [] => Ok(0),
+    [only] => Some(only),
+    _ => Err(BadRequest(message: \"x\")),
+  }
+}
+function requireBodyLength(body: String, expected: Int): Result<Int, ParseError> {
+  return Ok(0)
+}
+";
+    let mut msgs: Vec<Value> = handshake().to_vec();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///tmp/sem_ctor.ono",
+                "languageId": "ono",
+                "version": 1,
+                "text": src
+            }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 221,
+        "method": "textDocument/semanticTokens/full",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/sem_ctor.ono" }
+        }
+    }));
+    msgs.extend(shutdown_exit());
+
+    let out = run_session(&msgs);
+    let init = out.iter().find(|m| m["id"] == 1).unwrap();
+    let legend = init["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"]
+        .as_array()
+        .unwrap();
+    assert!(
+        legend.iter().any(|t| t == "constant"),
+        "legend must advertise constant: {legend:?}"
+    );
+
+    let resp = out.iter().find(|m| m["id"] == 221).unwrap();
+    let data = resp["result"]["data"].as_array().unwrap();
+    assert!(
+        !data.is_empty() && data.len() % 5 == 0,
+        "relative token stream: {data:?}"
+    );
+
+    let tokens = decode_semantic_tokens(src, data, legend);
+
+    // Functions (decls + would be same type for calls)
+    assert_all_named(&tokens, "contentLengthValue", "function");
+    assert_all_named(&tokens, "requireBodyLength", "function");
+
+    // Types in annotations / type decls — not function
+    assert_all_named(&tokens, "ParseError", "type");
+    assert_all_named(&tokens, "Box", "type");
+    assert_all_named(&tokens, "Result", "type");
+    assert_all_named(&tokens, "List", "type");
+    assert_all_named(&tokens, "String", "type");
+    assert_all_named(&tokens, "Int", "type");
+
+    // ADT constructors — constant everywhere (defs, patterns, values)
+    assert_all_named(&tokens, "BadRequest", "constant");
+    assert_all_named(&tokens, "Other", "constant");
+    assert_all_named(&tokens, "Ok", "constant");
+    assert_all_named(&tokens, "None", "constant");
+    assert_all_named(&tokens, "Some", "constant");
+    assert_all_named(&tokens, "Err", "constant");
+
+    // Hard negative: no constructor text may be classified as function
+    for name in ["Ok", "Err", "Some", "None", "BadRequest", "Other"] {
+        for t in tokens_named(&tokens, name) {
+            assert_ne!(
+                t.type_name, "function",
+                "constructor `{name}` must not be semantic function: {t:?}"
+            );
+        }
+    }
+    // Hard negative: function names must not be constant
+    for name in ["contentLengthValue", "requireBodyLength"] {
+        for t in tokens_named(&tokens, name) {
+            assert_ne!(
+                t.type_name, "constant",
+                "function `{name}` must not be constant: {t:?}"
+            );
+            assert_ne!(
+                t.type_name, "type",
+                "function `{name}` must not be type: {t:?}"
+            );
+        }
+    }
+}
+
+/// `list` in `list.append` is a module binder → semantic `variable.special`
+/// (One Light: namespace == variable, so namespace is invisible there).
+#[test]
+fn semantic_tokens_module_path_is_variable_special() {
+    let src = "\
+import \"ono:list\"
+function f(xs: List<Int>): List<Int> {
+  return list.append(item: 1, onto: xs)
+}
+";
+    let mut msgs: Vec<Value> = handshake().to_vec();
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///tmp/sem_ns.ono",
+                "languageId": "ono",
+                "version": 1,
+                "text": src
+            }
+        }
+    }));
+    msgs.push(json!({
+        "jsonrpc": "2.0",
+        "id": 222,
+        "method": "textDocument/semanticTokens/full",
+        "params": {
+            "textDocument": { "uri": "file:///tmp/sem_ns.ono" }
+        }
+    }));
+    msgs.extend(shutdown_exit());
+
+    let out = run_session(&msgs);
+    let init = out.iter().find(|m| m["id"] == 1).unwrap();
+    let legend = init["result"]["capabilities"]["semanticTokensProvider"]["legend"]
+        ["tokenTypes"]
+        .as_array()
+        .unwrap();
+    assert!(
+        legend.iter().any(|t| t == "variable.special"),
+        "legend must advertise variable.special: {legend:?}"
+    );
+
+    let resp = out.iter().find(|m| m["id"] == 222).unwrap();
+    let data = resp["result"]["data"].as_array().unwrap();
+    let tokens = decode_semantic_tokens(src, data, legend);
+
+    assert_all_named(&tokens, "list", "variable.special");
+    assert_all_named(&tokens, "append", "function");
+    assert_all_named(&tokens, "f", "function");
+    for t in tokens_named(&tokens, "list") {
+        assert_ne!(
+            t.type_name, "variable",
+            "module path must not be plain variable: {t:?}"
+        );
+        assert_ne!(
+            t.type_name, "function",
+            "module path must not be function: {t:?}"
+        );
+        assert_ne!(
+            t.type_name, "namespace",
+            "module path must not use namespace (One Light collision): {t:?}"
+        );
+    }
 }
 
 #[test]
@@ -800,4 +1068,169 @@ fn initialize_advertises_new_providers() {
         .iter()
         .any(|k| k == "quickfix"));
     assert_eq!(caps["semanticTokensProvider"]["full"], true);
+    assert_eq!(caps["documentHighlightProvider"], true);
+}
+
+#[test]
+fn document_highlight_sibling_returns_and_produces() {
+    // Nested if does not create a new return/produce frame — siblings at the
+    // same exit level. Different functions / match arms are different frames.
+    let src = r#"function f(x: Int): Int {
+  if (x < 0) {
+    if (x < -10) {
+      return -1
+    }
+    return 0
+  }
+  return x
+}
+
+function g(x: Option<Int>): Int {
+  return match x {
+    None => {
+      produce 99
+    },
+    Some(n) => {
+      if (n < 0) {
+        produce 0
+      }
+      produce n
+    },
+  }
+}
+"#;
+    let uri = "file:///tmp/hl.ono";
+    let ret_pos = position_of(src, "return 0");
+    let prod_pos = position_of(src, "produce 0");
+    let other_arm_pos = position_of(src, "produce 99");
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ono",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentHighlight",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": ret_pos.line, "character": ret_pos.character }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/documentHighlight",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": prod_pos.line, "character": prod_pos.character }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/documentHighlight",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": other_arm_pos.line, "character": other_arm_pos.character }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+
+    let ret_hl = msgs.iter().find(|m| m["id"] == 2).unwrap();
+    assert!(ret_hl.get("error").is_none(), "{ret_hl}");
+    let ret_arr = ret_hl["result"].as_array().expect("return highlights array");
+    assert_eq!(
+        ret_arr.len(),
+        3,
+        "all three returns in f (nested ifs are same frame), not g: {ret_arr:?}"
+    );
+
+    let prod_hl = msgs.iter().find(|m| m["id"] == 3).unwrap();
+    assert!(prod_hl.get("error").is_none(), "{prod_hl}");
+    let prod_arr = prod_hl["result"].as_array().expect("produce highlights array");
+    assert_eq!(
+        prod_arr.len(),
+        2,
+        "produce 0 and produce n in Some arm only (if is transparent): {prod_arr:?}"
+    );
+
+    let other_hl = msgs.iter().find(|m| m["id"] == 4).unwrap();
+    assert!(other_hl.get("error").is_none(), "{other_hl}");
+    let other_arr = other_hl["result"].as_array().expect("other-arm produce highlights");
+    assert_eq!(
+        other_arr.len(),
+        1,
+        "produce 99 is alone in the None arm — not a sibling of Some's produces: {other_arr:?}"
+    );
+}
+
+#[test]
+fn document_highlight_if_else_chain() {
+    let src = r#"function f(x: Int): Int {
+  if (x < 0) {
+    return 0
+  } else if (x == 0) {
+    return 1
+  } else {
+    return x
+  }
+}
+"#;
+    let uri = "file:///tmp/hl_if.ono";
+    let if_pos = position_of(src, "if (x < 0)");
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ono",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentHighlight",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": if_pos.line, "character": if_pos.character }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let hl = msgs.iter().find(|m| m["id"] == 2).unwrap();
+    assert!(hl.get("error").is_none(), "{hl}");
+    let arr = hl["result"].as_array().expect("if-chain highlights");
+    // if + else + if + else = 4 keyword tokens in the chain
+    assert_eq!(arr.len(), 4, "if/else-if/else chain keywords: {arr:?}");
 }

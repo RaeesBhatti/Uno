@@ -5,9 +5,9 @@ use std::io::{self, BufRead, BufReader, Write};
 use serde_json::Value;
 
 use super::analysis::{
-    code_actions, completion, definition, document_symbols, format_document, hover_in_workspace,
-    prepare_rename, publishable_diagnostics_workspace, references, rename, semantic_tokens_full,
-    signature_help, DocumentStore,
+    code_actions, completion, definition, document_highlights, document_symbols, format_document,
+    hover_in_workspace, prepare_rename, publishable_diagnostics_workspace, references, rename,
+    semantic_tokens_full, signature_help, DocumentStore,
 };
 use super::protocol::{
     self, params_as, server_capabilities, write_message, CodeActionParams,
@@ -226,6 +226,18 @@ fn handle_request(
                 .map(document_symbols)
                 .unwrap_or_default();
             let value = serde_json::to_value(result).unwrap_or(Value::Null);
+            Ok(Some(ResponseMessage::success(id, value)))
+        }
+        "textDocument/documentHighlight" => {
+            let p: TextDocumentPositionParams = match params_as(params) {
+                Ok(p) => p,
+                Err(e) => return Ok(Some(ResponseMessage::failure(id, INVALID_PARAMS, e))),
+            };
+            let result = store
+                .get(&p.text_document.uri)
+                .map(|doc| document_highlights(doc, p.position))
+                .unwrap_or_default();
+            let value = serde_json::to_value(result).unwrap_or(Value::Array(vec![]));
             Ok(Some(ResponseMessage::success(id, value)))
         }
         "textDocument/completion" => {

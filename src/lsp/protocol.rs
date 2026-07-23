@@ -323,6 +323,29 @@ pub struct MarkupContent {
     pub value: String,
 }
 
+/// LSP DocumentHighlightKind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DocumentHighlightKind {
+    Text = 1,
+    Read = 2,
+    Write = 3,
+}
+
+impl Serialize for DocumentHighlightKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentHighlight {
+    pub range: Range,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DocumentHighlightKind>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Hover {
     pub contents: MarkupContent,
@@ -558,6 +581,7 @@ pub struct ServerCapabilities {
     pub hover_provider: bool,
     pub definition_provider: bool,
     pub document_symbol_provider: bool,
+    pub document_highlight_provider: bool,
     pub completion_provider: CompletionOptions,
     pub document_formatting_provider: bool,
     pub signature_help_provider: SignatureHelpOptions,
@@ -613,6 +637,7 @@ pub fn server_capabilities() -> InitializeResult {
             hover_provider: true,
             definition_provider: true,
             document_symbol_provider: true,
+            document_highlight_provider: true,
             completion_provider: CompletionOptions {
                 trigger_characters: &["."],
                 resolve_provider: false,
@@ -642,6 +667,13 @@ pub fn server_capabilities() -> InitializeResult {
                         "string",
                         "number",
                         "comment",
+                        // ADT constructors (Ok, Some, …). Prefer `constant` over
+                        // `enumMember`: Zed maps enumMember→variant, and One Dark
+                        // paints variant the same as function.
+                        "constant",
+                        // Module binder in `list.append` / import `as list`.
+                        // Not `namespace`: One Light equates namespace to variable.
+                        "variable.special",
                     ],
                     token_modifiers: &[],
                 },

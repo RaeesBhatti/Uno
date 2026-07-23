@@ -62,15 +62,22 @@ The extension resolves `ono` as:
 - References, rename (prepare + workspace edits)
 - Code actions (conservative quick-fixes from clear diagnostic hints)
 - Semantic tokens (full document)
+- Document highlight (sibling `return` / `produce` / `if`–`else` chains, identifier reads/writes)
 
 ### After language changes
 
+Prefer the full editor stack (compiler, queries, **grammar parser WASM**, extension):
+
 ```bash
-cargo build --release
-cd tree-sitter-ono && git rev-parse HEAD   # pin in zed-extension/extension.toml if grammar changed
-cd zed-extension && cargo build --release --target wasm32-wasip2
+./scripts/build-all.sh
+# If grammar parser sources changed, also pin the nested repo rev:
+cd tree-sitter-ono && git rev-parse HEAD   # → zed-extension/extension.toml [grammars.ono].rev
 # Zed: reinstall dev extension + language server restart
 ```
+
+`build-all` rebuilds `zed-extension/grammars/ono.wasm` (tree-sitter parser). That is
+**not** the same file as `extension.wasm` (Rust LSP bridge). Shipping new queries
+or nodes (e.g. `produce`) without refreshing the parser WASM breaks highlighting.
 
 ## Smoke tests
 

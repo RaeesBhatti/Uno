@@ -6,6 +6,7 @@
 //! already loaded by import resolution when available as open text).
 
 mod actions;
+mod highlights;
 mod semantic;
 mod symbols;
 
@@ -30,6 +31,7 @@ use super::protocol::{
 };
 
 pub use actions::code_actions;
+pub use highlights::document_highlights;
 pub use semantic::semantic_tokens_full;
 pub use symbols::{prepare_rename, references, rename};
 
@@ -379,6 +381,10 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
     ("else", "Alternate branch of `if`."),
     ("match", "Pattern match expression."),
     ("return", "Early return from the enclosing function (`Never`)."),
+    (
+        "produce",
+        "Yield a value from an expression block (`{ … }`), including braced match arms and `if`/`else` arms (`Never` locally).",
+    ),
     ("async", "Mark a function or test as asynchronous (`Task`)."),
     ("await", "Await a `Task`, yielding `Result`."),
     ("extern", "Declare foreign function bindings."),
@@ -1050,10 +1056,18 @@ fn find_def_in_expr(expr: &Expr, name: &str) -> Option<(u32, u32)> {
             stage: rhs,
             ..
         } => find_def_in_expr(lhs, name).or_else(|| find_def_in_expr(rhs, name)),
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => find_def_in_expr(cond, name)
+            .or_else(|| find_def_in_expr(then_branch, name))
+            .or_else(|| find_def_in_expr(else_branch, name)),
         ExprKind::Unary { operand, .. }
         | ExprKind::Propagate(operand)
         | ExprKind::Await(operand)
         | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Assert(operand)
         | ExprKind::Inspect(operand) => find_def_in_expr(operand, name),
@@ -1217,7 +1231,8 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
 
 const KEYWORDS: &[&str] = &[
     "let", "function", "type", "export", "import", "as", "if", "else", "match", "return",
-    "async", "await", "extern", "test", "panic", "assert", "inspect", "true", "false",
+    "produce", "async", "await", "extern", "test", "panic", "assert", "inspect", "true",
+    "false",
 ];
 
 pub fn completion(doc: &Document, position: Position) -> Vec<CompletionItem> {
@@ -1504,10 +1519,20 @@ fn walk_expr_blocks(
             walk_expr_blocks(lhs, byte, out);
             walk_expr_blocks(rhs, byte, out);
         }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            walk_expr_blocks(cond, byte, out);
+            walk_expr_blocks(then_branch, byte, out);
+            walk_expr_blocks(else_branch, byte, out);
+        }
         ExprKind::Unary { operand, .. }
         | ExprKind::Propagate(operand)
         | ExprKind::Await(operand)
         | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Assert(operand)
         | ExprKind::Inspect(operand)

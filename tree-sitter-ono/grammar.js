@@ -523,6 +523,10 @@ module.exports = grammar({
     return_expression: ($) =>
       prec.right(seq("return", field("argument", $._expression))),
 
+    // Expression-block / match-arm result (R-PRODUCE). Same shape as `return`.
+    produce_expression: ($) =>
+      prec.right(seq("produce", field("argument", $._expression))),
+
     assert_expression: ($) =>
       prec.right(seq("assert", field("argument", $._expression))),
 
@@ -542,6 +546,7 @@ module.exports = grammar({
         $.if_expression,
         $.match_expression,
         $.return_expression,
+        $.produce_expression,
         $.assert_expression,
         $.panic_expression,
         $.inspect_expression,

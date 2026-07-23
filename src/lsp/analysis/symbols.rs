@@ -121,6 +121,7 @@ fn is_keyword(name: &str) -> bool {
             | "else"
             | "match"
             | "return"
+            | "produce"
             | "async"
             | "await"
             | "extern"
@@ -147,7 +148,8 @@ fn is_valid_ident(name: &str) -> bool {
 
 // ─────────────────────────── AST name collection ───────────────────────────
 
-fn collect_name_spans(module: &Module, name: &str, out: &mut Vec<(u32, u32)>) {
+/// Collect all spans of `name` in `module` (declarations and references).
+pub(crate) fn collect_name_spans(module: &Module, name: &str, out: &mut Vec<(u32, u32)>) {
     for imp in &module.imports {
         match &imp.kind {
             ast::ImportKind::Alias(a) if a.name == name => {
@@ -468,10 +470,20 @@ fn collect_expr_names(expr: &Expr, name: &str, out: &mut Vec<(u32, u32)>) {
             collect_expr_names(lhs, name, out);
             collect_expr_names(rhs, name, out);
         }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_names(cond, name, out);
+            collect_expr_names(then_branch, name, out);
+            collect_expr_names(else_branch, name, out);
+        }
         ExprKind::Unary { operand, .. }
         | ExprKind::Propagate(operand)
         | ExprKind::Await(operand)
         | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Assert(operand)
         | ExprKind::Inspect(operand) => collect_expr_names(operand, name, out),
