@@ -1,0 +1,4 @@
+// ono:core — shared types used across the portable standard library.
+
+/// Out-of-range failure for conversions and bounds checks.
+export type OutOfRange = | OutOfRange

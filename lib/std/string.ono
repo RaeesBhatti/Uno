@@ -1,4 +1,4 @@
-// ono:string — string operations (host shim).
+// ono:string — string operations.
 
 extern "./string_shim.mjs" {
   function length as rawLength(of: String): Int

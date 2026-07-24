@@ -1,19 +1,13 @@
 // nodejs/net — minimal Node TCP surface (platform package, Option B).
 // Trust surface: the extern block below + net_shim.mjs.
 //
-// Handles are ordinary abstract types (§3.4). Opacity is the module boundary:
-// outside this file, Conn/Listener have no structure; inside, they equal a
-// private brand. Real Node sockets are supplied only by the shim (trusted extern).
+// Handles are opaque self-brands. Real Node sockets come only from the shim.
 //
 // This module is TCP only: listen / data / read / write / end / destroy / close / port.
 // No HTTP, no framing, no clocks, no protocol buffers.
 
-type ConnBrand = | ConnBrand
-
-type ListenerBrand = | ListenerBrand
-
-export type Conn = ConnBrand
-export type Listener = ListenerBrand
+export type Conn = Conn
+export type Listener = Listener
 
 /// Side-effect completion for net APIs (nullary ADT — R-NO-PROP).
 export type Handled = | Handled

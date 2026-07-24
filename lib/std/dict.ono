@@ -1,18 +1,52 @@
+// ono:dict — immutable dictionaries.
 
-// ono:dict — dictionary helpers (host shim; structural keys).
+import "ono:list"
 
-extern "./dict_shim.mjs" {
-  function empty as rawEmpty<K, V>(): Dict<K, V>
-  function get as rawGet<K, V>(of: Dict<K, V>, key: K): Option<V>
-  function insert as rawInsert<K, V>(of: Dict<K, V>, key: K, value: V): Dict<K, V>
-}
+export type Entry<K, V> = Entry(key: K, value: V)
+
+/// Map from keys of type `K` to values of type `V`.
+export type Dict<K, V> = Dict(entries: List<Entry<K, V>>)
 
 export function empty<K, V>(): Dict<K, V> {
-  return rawEmpty()
+  return Dict(entries: [])
 }
+
 export function get<K, V>(of: Dict<K, V>, key: K): Option<V> {
-  return rawGet(of, key)
+  return getIn(of: of.entries, key)
 }
+
+function getIn<K, V>(of: List<Entry<K, V>>, key: K): Option<V> {
+  return match of {
+    [] => None,
+    [e, ...rest] => match e {
+      Entry(key: k, value: v) => if (k == key) {
+        produce Some(v)
+      } else {
+        produce getIn(of: rest, key)
+      },
+    },
+  }
+}
+
+/// Insert or replace `key`.
 export function insert<K, V>(of: Dict<K, V>, key: K, value: V): Dict<K, V> {
-  return rawInsert(of, key, value)
+  return Dict(
+    entries: list.prepend(
+      item: Entry(key, value),
+      onto: removeKey(of: of.entries, key),
+    ),
+  )
+}
+
+function removeKey<K, V>(of: List<Entry<K, V>>, key: K): List<Entry<K, V>> {
+  return match of {
+    [] => [],
+    [e, ...rest] => match e {
+      Entry(key: k, value: v) => if (k == key) {
+        produce removeKey(of: rest, key)
+      } else {
+        produce list.prepend(item: e, onto: removeKey(of: rest, key))
+      },
+    },
+  }
 }

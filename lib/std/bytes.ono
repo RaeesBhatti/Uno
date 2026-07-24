@@ -1,22 +1,40 @@
+// ono:bytes — byte buffers.
 
-// ono:bytes — byte buffer helpers (host shim).
+/// Contiguous byte sequence (JS `Uint8Array` at the host).
+export type Bytes = Bytes
 
 extern "./bytes_shim.mjs" {
+  function empty as loadEmpty(): Bytes
   function length as rawLength(of: Bytes): Int
   function concat as rawConcat(left: Bytes, right: Bytes): Bytes
   function slice as rawSlice(of: Bytes, from: Int, to: Int): Bytes
   function get as rawGet(of: Bytes, at: Int): Option<Int>
+  function fromUtf8 as rawFromUtf8(of: String): Bytes
+  function toUtf8 as rawToUtf8(of: Bytes): Option<String>
 }
+
+export let empty: Bytes = loadEmpty()
 
 export function length(of: Bytes): Int {
   return rawLength(of)
 }
+
 export function concat(left: Bytes, right: Bytes): Bytes {
   return rawConcat(left, right)
 }
+
 export function slice(of: Bytes, from: Int, to: Int): Bytes {
   return rawSlice(of, from, to)
 }
+
 export function get(of: Bytes, at: Int): Option<Int> {
   return rawGet(of, at)
+}
+
+export function fromUtf8(of: String): Bytes {
+  return rawFromUtf8(of)
+}
+
+export function toUtf8(of: Bytes): Option<String> {
+  return rawToUtf8(of)
 }

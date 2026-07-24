@@ -1,5 +1,4 @@
-
-// ono:task — Task combinators (host Promise shim).
+// ono:task — async Task helpers.
 
 extern "./task_shim.mjs" {
   function map as rawMap<T, U, E>(of: Task<T, E>, transform: (T) => U): Task<U, E>

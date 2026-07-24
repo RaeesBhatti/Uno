@@ -1,6 +1,9 @@
-// ono:decode — JSON-shaped decoders (host shim).
+// ono:decode — decode JSON values into typed data.
 
 import { type JsonValue } from "ono:json"
+
+/// Decoder that produces a value of type `T`.
+export type Decoder<T> = Decoder<T>
 
 export type DecodeError = DecodeError(path: String, message: String)
 

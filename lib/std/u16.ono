@@ -1,19 +1,21 @@
-// ono:u16 — fixed-width abstract brand over Int (host shim).
+// ono:u16 — operations on language type `U16` (0…65535).
 
-export type U16 = Int
+import { type OutOfRange } from "ono:core"
 
 extern "./u16_shim.mjs" {
-  function fromInt as rawFromInt(of: Int): Option<U16>
+  function fromInt as rawFromInt(of: Int): Result<U16, OutOfRange>
   function toInt as rawToInt(of: U16): Int
   function toString as rawToString(of: U16): String
 }
 
-export function fromInt(of: Int): Option<U16> {
+export function fromInt(of: Int): Result<U16, OutOfRange> {
   return rawFromInt(of)
 }
+
 export function toInt(of: U16): Int {
   return rawToInt(of)
 }
+
 export function toString(of: U16): String {
   return rawToString(of)
 }

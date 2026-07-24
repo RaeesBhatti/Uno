@@ -1,4 +1,4 @@
-// ono:int — integer helpers (host shim).
+// ono:int — integers.
 
 export type DivisionByZero = | DivisionByZero
 

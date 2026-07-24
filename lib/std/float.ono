@@ -1,14 +1,22 @@
+// ono:float — operations on language type `Float` (finite only, R-FLOAT-FINITE).
+// The type is built-in. Literals must look like floats (`1.5`, `1e-9`), not ints (`1`).
 
-// ono:float — float helpers (host shim).
+export type NonFinite =
+  | NaN
+  | PosInfinity
+  | NegInfinity
 
 extern "./float_shim.mjs" {
   function toString as rawToString(of: Float): String
-  function getNan as loadNan(): Float
-  function getInfinity as loadInfinity(): Float
+  function fromHost as rawFromHost(of: Float): Result<Float, NonFinite>
 }
 
 export function toString(of: Float): String {
   return rawToString(of)
 }
-export let nan: Float = loadNan()
-export let infinity: Float = loadInfinity()
+
+/// Host boundary: JS number may be non-finite; only finite values become `Float`.
+/// (Not for Ono int→float — use `int.toFloat` for that.)
+export function fromHost(of: Float): Result<Float, NonFinite> {
+  return rawFromHost(of)
+}

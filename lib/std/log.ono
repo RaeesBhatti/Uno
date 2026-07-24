@@ -1,5 +1,5 @@
 
-// ono:log — logging (host console).
+// ono:log — logging.
 
 export type Logged = | Logged
 

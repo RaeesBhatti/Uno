@@ -1,4 +1,4 @@
-// ono:result — portable Result helpers (pure Ono).
+// ono:result — Result helpers.
 
 export function map<T, U, E>(of: Result<T, E>, transform: (T) => U): Result<U, E> {
   return match of | Err(e) => Err(e) | Ok(v) => Ok(transform(v))

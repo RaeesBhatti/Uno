@@ -1,19 +1,22 @@
-// ono:u8 — fixed-width abstract brand over Int (host shim).
+// ono:u8 — operations on language type `U8` (0…255). The type itself is
+// built-in (like `Int`); this package only converts and formats.
 
-export type U8 = Int
+import { type OutOfRange } from "ono:core"
 
 extern "./u8_shim.mjs" {
-  function fromInt as rawFromInt(of: Int): Option<U8>
+  function fromInt as rawFromInt(of: Int): Result<U8, OutOfRange>
   function toInt as rawToInt(of: U8): Int
   function toString as rawToString(of: U8): String
 }
 
-export function fromInt(of: Int): Option<U8> {
+export function fromInt(of: Int): Result<U8, OutOfRange> {
   return rawFromInt(of)
 }
+
 export function toInt(of: U8): Int {
   return rawToInt(of)
 }
+
 export function toString(of: U8): String {
   return rawToString(of)
 }

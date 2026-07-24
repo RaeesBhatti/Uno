@@ -1,8 +1,7 @@
-// ono:json — JSON parse/stringify (host shim).
-// DecodeError lives here too so `ono:json` does not import `ono:decode`
-// (avoids a package cycle; runtime tag matches decode's DecodeError).
+// ono:json — parse and stringify JSON.
 
-export type JsonValue = | JsonValue
+/// Opaque JSON value (use `ono:decode` to extract typed data).
+export type JsonValue = JsonValue
 
 export type DecodeError = DecodeError(path: String, message: String)
 
