@@ -24,6 +24,8 @@ pub enum Type {
     String,
     /// Contiguous bytes (JS `Uint8Array`).
     Bytes,
+    /// Unit type — sole value `void` (R-VOID). Empty success / no payload.
+    Void,
     Never,
     /// Rigid generic parameter introduced by a declaration's `<T, …>`.
     Param(String),
@@ -171,6 +173,7 @@ impl fmt::Display for Type {
             Type::Float => write!(f, "Float"),
             Type::String => write!(f, "String"),
             Type::Bytes => write!(f, "Bytes"),
+            Type::Void => write!(f, "void"),
             Type::Never => write!(f, "Never"),
             Type::Param(n) => write!(f, "{n}"),
             Type::Var(TypeVar(id)) => write!(f, "?{id}"),
@@ -333,7 +336,8 @@ impl Unifier {
             | (Type::UInt, Type::UInt)
             | (Type::Float, Type::Float)
             | (Type::String, Type::String)
-            | (Type::Bytes, Type::Bytes) => Ok(()),
+            | (Type::Bytes, Type::Bytes)
+            | (Type::Void, Type::Void) => Ok(()),
             (Type::Param(x), Type::Param(y)) if x == y => Ok(()),
             (Type::Record(fs), Type::Record(gs)) => {
                 if fs.len() != gs.len() {

@@ -898,3 +898,53 @@ function f(x: Int): Int {
 "#,
     );
 }
+
+// ── R-VOID ─────────────────────────────────────────────────────────────
+
+#[test]
+fn void_result_gate_and_question() {
+    check_ok(
+        r#"
+type E = Bad(message: String)
+
+function gate(x: Int): Result<void, E> {
+  if (x < 0) {
+    return Err(Bad(message: "neg\n"))
+  }
+  return Ok(void)
+}
+
+function useGate(x: Int): Result<Int, E> {
+  try gate(x)
+  return Ok(x)
+}
+"#,
+    );
+}
+
+#[test]
+fn void_as_let_and_match() {
+    check_ok(
+        r#"
+function f(x: Int): void {
+  let v: void = void
+  return match x
+    | 0 => void
+    | _ => v
+}
+"#,
+    );
+}
+
+#[test]
+fn void_not_unifiable_with_int() {
+    let src = r#"
+function f(x: Int): Int {
+  return void
+}
+"#;
+    assert!(
+        !codes(src).is_empty(),
+        "expected type error for return void as Int"
+    );
+}

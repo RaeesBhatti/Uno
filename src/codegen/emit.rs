@@ -362,26 +362,36 @@ impl<'a> Emitter<'a> {
 
     fn emit_import(&self, imp: &Import) -> Result<String, EmitError> {
         let path = &imp.path.value;
-        // Schemes: `ono:list` → internal `std/list` for runtime path.
+        // Schemes: `ono:list` → `lib/std/list.ono` when on the build graph
+        // (emitted under `out/std/`). Unit emit / incomplete graphs fall back
+        // to the bundled `runtime/std/*.mjs` copy so import paths still work.
         let importer_key = crate::check::module_key_for(&self.source_path);
         let resolved_key = crate::check::resolve_import_path(&importer_key, path);
-        let spec = if resolved_key.starts_with("std/") {
+        let std_pkg = std_package_key(&resolved_key, path);
+        let std_on_graph = std_pkg.as_ref().is_some_and(|pkg| {
+            self.user_module_outputs.contains_key(pkg)
+                || self.user_module_outputs.keys().any(|k| {
+                    k.ends_with(&format!("/{pkg}.ono")) || k.ends_with(&format!("{pkg}.ono"))
+                })
+        });
+        let spec = if let Some(pkg) = std_pkg.as_ref().filter(|_| !std_on_graph) {
             runtime_path::import_path_to_runtime(
                 &self.output_path,
                 &self.runtime.out_runtime,
-                &resolved_key,
+                pkg,
             )
         } else {
-            // User / platform module: same resolution as the checker.
+            // User / lib module: same resolution as the checker.
             let resolved = resolve_user_import(&self.source_path, path);
             let key = crate::check::module_key_for(&resolved);
             let target = self
                 .user_module_outputs
                 .get(&key)
+                .or_else(|| self.user_module_outputs.get(&resolved_key))
                 .or_else(|| {
                     // Try matching by file stem / path suffix.
                     self.user_module_outputs.iter().find_map(|(k, v)| {
-                        if k.ends_with(&key) || key.ends_with(k) {
+                        if k.ends_with(&key) || key.ends_with(k) || k.ends_with(&resolved_key) {
                             Some(v)
                         } else {
                             None
@@ -711,7 +721,7 @@ impl<'a> Emitter<'a> {
                     ExprKind::If(ifx) => {
                         return self.emit_if_as_stmts(ifx, true);
                     }
-                    ExprKind::Match { scrutinee, arms } => {
+                    ExprKind::Match { scrutinee, arms, .. } => {
                         return self.emit_match_as_stmts(scrutinee, arms, true);
                     }
                     _ => {}
@@ -726,7 +736,7 @@ impl<'a> Emitter<'a> {
                 ExprKind::If(ifx) => {
                     return self.emit_if_as_stmts(ifx, true);
                 }
-                ExprKind::Match { scrutinee, arms } => {
+                ExprKind::Match { scrutinee, arms, .. } => {
                     return self.emit_match_as_stmts(scrutinee, arms, true);
                 }
                 _ => {}
@@ -858,6 +868,8 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Bool(true) => "true".into(),
             ExprKind::Bool(false) => "false".into(),
+            // Distinct sentinel so Ok(void) is not confused with missing values.
+            ExprKind::Void => "null".into(),
             ExprKind::Str(s) => js_string(s),
             ExprKind::Var(n) => js_ident(n),
             ExprKind::CtorName(n) => {
@@ -886,7 +898,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Lambda { params, body } => self.emit_lambda(params, body),
             ExprKind::Block(b) => self.emit_block_expr(b),
             ExprKind::If(ifx) => self.emit_if_expr(ifx),
-            ExprKind::Match { scrutinee, arms } => self.emit_match_expr(scrutinee, arms),
+            ExprKind::Match { scrutinee, arms, .. } => self.emit_match_expr(scrutinee, arms),
             ExprKind::Binary { op, lhs, rhs } => self.emit_binary(*op, lhs, rhs),
             ExprKind::Unary { op, operand } => self.emit_unary(*op, operand),
             ExprKind::Pipe { op, subject, stage } => self.emit_pipe(*op, subject, stage),
@@ -1291,7 +1303,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_propagate(&mut self, inner: &Expr) -> String {
-        // expr? → __ono.prop(expr) throws {__ono_prop: Err} caught at function boundary.
+        // try expr → __ono.prop(expr) throws {__ono_prop: Err} caught at function boundary.
         let e = self.emit_expr(inner);
         format!("__ono.prop({e})")
     }
@@ -1327,6 +1339,28 @@ fn resolve_user_import(importer: &Path, import_path: &str) -> PathBuf {
     let importer_key = crate::check::module_key_for(importer);
     let key = crate::check::resolve_import_path(&importer_key, import_path);
     PathBuf::from(key)
+}
+
+/// Map a resolved import key / written path to a runtime package id like `std/list`.
+fn std_package_key(resolved_key: &str, written_import: &str) -> Option<String> {
+    if let Some(rest) = written_import.strip_prefix("ono:") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(format!("std/{rest}"));
+        }
+    }
+    if resolved_key.starts_with("std/") && !resolved_key.contains(".ono") {
+        return Some(resolved_key.to_string());
+    }
+    // Absolute path to `…/lib/std/list.ono`
+    let path = Path::new(resolved_key);
+    if path.extension().and_then(|s| s.to_str()) == Some("ono") {
+        if let (Some(stem), Some(parent)) = (path.file_stem(), path.parent()) {
+            if parent.file_name().and_then(|s| s.to_str()) == Some("std") {
+                return Some(format!("std/{}", stem.to_string_lossy()));
+            }
+        }
+    }
+    None
 }
 
 fn indent_block(s: &str, levels: usize) -> String {

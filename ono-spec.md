@@ -24,9 +24,9 @@ Domain nullary ADTs (`Logged`, `Written`, `Handled`, module-local tokens) stay
 where a named proof of progress is needed. **`if` always requires `else`.**
 Language carriers add **`UInt`** and **`Bytes`**; fixed widths live in
 `std/u8`…`std/i32`. `DivisionByZero` is a nullary ADT. **R-NO-PROP:** functions
-must not return pure propositions (`Bool` / Bool-equation abstract / structural
-2-nullary ADTs such as `Yes|No` or `Close|KeepAlive`) — E0410. Params of
-2-nullary types OK. Normative companion: `docs/type-system.md`.*
+must not return pure `Bool` (or Bool-equation abstract types) — E0410. Domain
+ADTs including two-nullary sums are allowed as results. Normative companion:
+`docs/type-system.md`.*
 
 *Changes from 0.8, in brief: **`Dynamic` is removed.** Opacity is abstract types
 (§3.4) and ADTs only. Wire data is `JsonValue` + decoders (`decode.parse` takes

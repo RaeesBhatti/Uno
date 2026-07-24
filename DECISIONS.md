@@ -613,18 +613,10 @@ where noted); R-M2-21…32 arose during detailed planning.
 
 ### Rulings R-M2-49 … R-M2-51 (code-review round 3)
 
-- **R-M2-49 (extern members are monomorphic):** an extern block member
-  signature declares NO type parameters — `function id<T>(x: T): T` inside
-  `extern "m" { … }` is a parse error — E0011 (the extern-member
-  signature-error family, R-M2-24) with message "extern functions cannot
-  declare type parameters" and help "declare the foreign value at a
-  concrete or abstract type (§12.2)". §3.6 puts type parameters on
-  `function` declarations and §12.2 never excludes them, but every §12.2
-  example is monomorphic — the simplest conforming reading (R-NO-DYNAMIC:
-  no `Dynamic` escape hatch). This narrowing is also load-bearing for the
-  frozen AST: `ExternFn` has no generics field, so accepting `<…>` here
-  could not be represented without a schema amendment; if M4 ever needs
-  generic externs it must amend the AST schema and this ruling together.
+- **R-M2-49 (superseded by R-STD-ONO):** extern members **may** declare type
+  parameters (`function map<T, U>(…)`). Polymorphic host kernels are required
+  for portable `ono:*` packages implemented as `.ono` + thin shims. Runtime JS
+  erases parameters; the checker treats them like polymorphic Ono functions.
 - **R-M2-50 (empty record pattern accepted):** `{}` in pattern position
   parses as a record pattern with zero fields (match arms and let-LHS
   alike). Same nothing-to-forbid class as R-M2-34 (empty named-import
@@ -764,7 +756,7 @@ file per named negative, snapshots reviewed by hand before acceptance.
 These accept the M3-plan §1.2–§1.5 defaults as normative. They are the
 product-visible choices that production formatter code may depend on.
 
-- **R-M3-6 (line budget and physical lines):** the width budget is **80
+- **R-M3-6 (line budget and physical lines):** the width budget is **100
   Unicode scalar values** per physical line, including indentation and
   excluding an unrewritable preserved EOL comment. Two-space indentation.
   A raw LF or CRLF inside a template/string carrier terminates the physical
@@ -1004,6 +996,30 @@ product-visible choices that production formatter code may depend on.
   prints ` | ` between alternatives. Tree-sitter: `or_pattern` left-assoc at
   prec 0 under `_pattern`.
 
+- **R-MATCH-BARS (bar-form match):** alternate surface for match bodies —
+  `match scrutinee | arm | arm | …` with a leading `|` before **each** arm
+  (including the first). Equivalent to braced `match scrutinee { arm, … }`.
+  Same arm grammar (`pattern (if guard)? => body`), exhaustiveness, and
+  R-MATCH-NO-RETURN. Or-patterns still use `|` *inside* a pattern before
+  `=>`, so `match o | Some(r) | None => 0 | _ => 1` is two arms (first arm
+  pattern is `Some(r) | None`). Nested bar-form matches in an arm body are
+  **greedy** (they absorb following `| arm` tokens); parenthesize the inner
+  match or use braces when the outer match continues. AST:
+  `MatchStyle::Bars` vs `Braced`. **Bar form is single-line only** in the
+  formatter: when the whole `match s | arm | …` fits the line budget and arms
+  are flat (no comments forcing a break), keep bars on one line; otherwise
+  rewrite to **braced** multi-line match (never multi-line `| arm` layout).
+  Does **not** reuse `?` (ternary / propagate).
+
+- **R-MATCH-IDENTITY (no identity matches):** a `match` is illegal when **every**
+  arm (no guards) rebuilds the scrutinee unchanged — e.g.
+  `match o | None => None | Some(s) => Some(s)`,
+  `match r | Ok(x) => Ok(x) | Err(e) => Err(e)`, or `match x | y => y`.
+  Error **E0803**. Use the scrutinee expression directly. Arms that transform
+  a payload (`Some(s) => Some(s + 1)`) or map to a different value are fine;
+  the ban applies only when **all** arms are pure rebuilds. Trivial block
+  wrappers (`{ produce Some(s) }`) count as rebuilds.
+
 - **R-M5-3 (`?` is Result-only at the operand):** per §7.2, `expr?` requires
   `expr : Result<T, E>` (not bare `Task` — await first, R-M4-2). Propagation
   needs an enclosing function returning `Result<_, E>` or `Task<_, E>` so `E`
@@ -1224,48 +1240,32 @@ trust boundary of pure protocol code.
 
 ## R-URL-2 — No pure proposition returns in `lib/url` (2026-07-21)
 
-Functions in `lib/url/**/*.ono` must not return a pure proposition:
+Functions in `lib/url/**/*.ono` must not return pure **`Bool`** (R-NO-PROP).
+Prefer encode/parse results, domain ADTs that drive different actions, or
+`Option`/`Result` with a used payload. Parameters that were `Bool` flags may
+become domain ADTs (`FragmentPolicy`, `HostParseMode`) as params **or** results.
 
-- No `Bool` return type
-- No 2-ctor type whose only meaning is true/false of a predicate name
-  (`Yes|No`, `In|Out`, `Member|NonMember`, …)
-
-Prefer encode/parse results, multi-arm ADTs that drive different actions, or
-`Option`/`Result` with a used payload. Parameters that were `Bool` flags become
-domain ADTs as **parameters** (`FragmentPolicy`, `HostParseMode`). Scheme
-consequences that would be 2-nullary ADTs are **inlined** at call sites (or
-returned as `Option` / multi-arm kinds / `EncodeSet`), not as function results
-that are pure 2-nullary ADTs — see **R-NO-PROP**.
-
-Internal parser **fields** may still use `Bool` state bits. Stdlib predicates
-are banned under **R-NO-PROP** (use `length == 0`, `match`, Option filter, etc.).
-
-Rationale: proposition returns force callers into if/else on truth; encoding
-the consequence in the return type shifts decisions left and keeps invalid
-states unrepresentable at call sites.
+Internal parser **fields** may still use `Bool` state bits. Stdlib still has no
+`isEmpty`/`isSome` → `Bool` helpers (use `length == 0`, `match`, Option filter).
 
 ## R-NO-PROP — Functions must not return pure propositions (2026-07-22)
 
-**Law:** A function’s result type must not be a pure proposition.
+**Law:** A function’s result type must not be pure **`Bool`**.
 
 1. Result type must not be `Bool` after expansion (including abstract types whose
    equation is `Bool`).
-2. **Structural 2-nullary ADTs** are pure propositions when used as a **result**:
-   an ADT with **exactly two constructors, both nullary** — any names
-   (`Yes|No`, `Close|KeepAlive`, `IncludeFragment|ExcludeFragment`, …).
-   **Parameters, fields, and locals** of such types remain allowed.
-   Wrappers are not peeled: `Result<HttpVersion, E>` / `Option<T>` stay OK
-   (top-level result is not the 2-nullary ADT). Payload-bearing two-ctor sums
-   (`Left(Int)|Right(Int)`) and multi-arm / single-nullary ADTs are not banned.
+2. **Domain ADTs are allowed as results**, including two-nullary sums
+   (`Yes|No`, `Close|KeepAlive`, `IncludeFragment|ExcludeFragment`, …). Prefer
+   named constructors over `Bool` when the arms drive different domain actions.
 3. **Bool remains** for `if` conditions, relational/logical operators, match on
    Bool, `Decoder<Bool>`, and record **fields**.
-4. **Lambdas are functions:** a lambda typed as `(…) -> Bool` or
-   `(…) -> TwoNullary` is E0410. HOFs must not demand `(T) -> Bool`.
+4. **Lambdas are functions:** a lambda typed as `(…) -> Bool` is E0410. HOFs
+   must not demand `(T) -> Bool`. Domain-ADT returns from lambdas are fine.
 5. **Empty success** is a **domain nullary ADT** (or opaque non-Bool brand),
    not abstract Bool and **not** ambient `Done`: `Logged`, `Written`,
    `Handled`, `DivisionByZero`, module-local tokens like `Cancelled`.
 
-Error: **E0410** — `function must not return a pure proposition`.
+Error: **E0410** — `function must not return a pure proposition` (`Bool` only).
 
 Stdlib (breaking):
 
@@ -1282,19 +1282,54 @@ Stdlib (breaking):
 Runtime: nullary ADTs emit `{ tag: "Name" }`. `assert` returns the left operand
 of a comparison (or `true` for a bare Bool condition) — no ambient unit.
 
-## R-NO-DONE — No ambient empty-success type (2026-07-22)
+## R-NO-DONE — No ambient empty-success *token* for programs (2026-07-22; refined R-VOID)
 
-There is **no** ambient unit / empty-success type (`Done`, `Nil`, `Unit`, `Void`).
-No `std/done`, no `done()`, no prelude `Done` ctor.
+There is **no** soft unit token such as `Done` / `done()` / `Nil` forced as the
+default return currency of `main` / tests.
 
-- **`main` / `test`:** any success payload — `() => T`, `() => Result<T, E>`, or
-  `() => Task<T, E>` (async requires `Task`). Prefer domain-meaningful values
-  (`Ok("listening")`, `Ok(0)`, …), not a universal token.
+- **`main` / `test`:** prefer a **domain-meaningful** success payload
+  (`Ok("listening")`, …), not only `Ok(void)` by convention.
 - **`assert`:** checks a Bool condition; type is the left operand of a comparison
   (pass-through), else `Bool`.
 - **Domain tokens stay module-local** when an effect needs a named proof of
   progress (`Logged`, `Written`, `Handled`, `timer.Cancelled`, …).
-- Do **not** reintroduce soft units or Yes|No/Bool returns to fill the gap.
+- **Unit for empty success is `void` (R-VOID)** — not a fake `Int` / `Ok(0)`.
+
+## R-VOID — Keyword unit type and value (2026-07-22)
+
+**`void`** is a reserved keyword for both the **unit type** and its **sole value**.
+
+| Form | Meaning |
+|------|---------|
+| Type annotation `void` | Empty success / no payload |
+| Expression `void` | The only value of type `void` |
+| Pattern `void` | Matches that value |
+| `Result<void, E>` | Fallible gate: ok with nothing, or `Err(E)` |
+| `Ok(void)` | Empty success |
+
+Rules:
+
+- **Not** a pure proposition (R-NO-PROP still bans bare `Bool` returns only).
+- Prefer `Result<void, E>` + `?` for validators that produce no data — do **not**
+  invent `Ok(0)` / dummy `Int`.
+- When success **has** data, return `Result<T, E>` with real `T`.
+- Codegen emits JS `null` for the `void` value (inside `Ok` / as a standalone
+  literal); it is not an open-ended null hole for other Ono types.
+- Do not use `Option<void>` as a bool substitute.
+
+```ono
+function rejectTe(headers: List<Header>): Result<void, ParseError> {
+  return match getHeader(headers, name: "transfer-encoding")
+    | Some(_) => Err(NotImplemented(message: "…\n"))
+    | None => Ok(void)
+}
+
+function finish(...): Result<Request, ParseError> {
+  rejectTe(headers)?
+  // …
+  return Ok(Request(…))
+}
+```
 
 
 ## R-NO-NULLARY-FN — Parameter-less functions are values (2026-07-22)
@@ -1396,6 +1431,43 @@ produce Message(…)
 ```
 
 Does not invent blanks after the final item of a block.
+
+### Blank line before bare exit statements (R-FMT-EXIT-BLANK, 2026-07-24)
+
+When a block item is a **bare** `return` / `produce` / `panic` (the whole
+item, not nested under `if`/`match`), insert a **blank line** above it only
+when **more than one** statement sits above it in the same contiguous run —
+i.e. counting back through previous items until the start of the block or an
+early-exit incomplete `if` (which already owns a blank after it). A single
+statement then exit stays tight.
+
+```text
+// two+ lets above → blank before return
+let conn = …
+let statusLine = …
+let extras = formatExtraHeaders(…)
+
+return statusLine + dateLine + … + response.body
+```
+
+```text
+// only one statement above → no blank
+let x = 1
+return x
+```
+
+Source blank lines immediately before a bare exit are **layout-owned**: the
+formatter drops them and re-inserts only when the rule above requires a blank
+(so a prior over-eager invent or hand blank does not stick).
+
+```text
+if (n > 8) {
+  produce None
+}
+
+// one statement after early-exit blank → no extra blank before produce
+produce Some(…)
+```
 
 ## R-PRODUCE — Expression blocks yield values only via `produce` (2026-07-22)
 
@@ -1527,7 +1599,7 @@ n => {
 - Precedence: looser than `||` / `&&` / arithmetic, tighter than pipes and postfix `?`
   (Pratt lbp 5, rbp 4).
 
-**Disambiguation from postfix `?` (propagate):**
+**Historical note — postfix `?` (propagate) removed by R-TRY:**
 - Shared token `?`.
 - If `?` is followed by a token that can start an expression, the parser
   **speculatively** parses `then : else`. Success → ternary.

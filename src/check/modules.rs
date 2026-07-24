@@ -107,19 +107,6 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
                     continue;
                 }
             };
-            // Builtins never load from disk.
-            if let ImportSpec::Builtin(ref key) = spec {
-                if builtins.contains_key(key) {
-                    continue;
-                }
-                diagnostics.push(Diagnostic {
-                    code: Code::E0502,
-                    span,
-                    message: format!("module not found: `{import_path}`"),
-                    hint: Some(format!("unknown ono package (internal key `{key}`)")),
-                });
-                continue;
-            }
             let resolved = resolve_import_path(
                 modules.get(&key).map(|m| m.path_key.as_str()).unwrap_or(""),
                 &import_path,
@@ -127,7 +114,13 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
             if modules.contains_key(&resolved) {
                 continue;
             }
-            // Filesystem (user `file:` or platform `nodejs:` under lib/).
+            // Still supported for residual signature-only packages (none today).
+            if let ImportSpec::Std(ref pkg) = spec {
+                if builtins.contains_key(pkg) {
+                    continue;
+                }
+            }
+            // Filesystem: `ono:` / `nodejs:` under lib/, or user `file:`.
             let path = PathBuf::from(&resolved);
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
@@ -146,6 +139,10 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
                 }
                 Err(_) => {
                     let hint = match &spec {
+                        ImportSpec::Std(_) => Some(
+                            "ono: package not found under ONO_LIB / lib/std/ (expected `lib/std/<name>.ono`)"
+                                .into(),
+                        ),
                         ImportSpec::Platform(_) => Some(
                             "platform library module not found under ONO_LIB / bundled lib/"
                                 .into(),
@@ -269,13 +266,13 @@ fn clean_path_components(path: &Path) -> PathBuf {
 ///
 /// | Scheme | Example | Resolves to |
 /// |--------|---------|-------------|
-/// | `ono:` | `ono:list` | builtin key `std/list` (portable language packages only) |
+/// | `ono:` | `ono:list` | portable stdlib under `lib/std/list.ono` |
 /// | `nodejs:` | `nodejs:net` | platform package `nodejs/net` under `lib/` |
 /// | `file:` | `file:./http.ono` | filesystem path (`.ono` required) |
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ImportSpec {
-    /// Builtin module key (`std/list`).
-    Builtin(String),
+    /// Portable stdlib package id as stored on disk (`std/list`).
+    Std(String),
     /// Platform package id as stored on disk (`nodejs/net`).
     Platform(String),
     /// Path relative to importer or absolute (`./http`, `/abs/mod`).
@@ -294,7 +291,7 @@ fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
     }
     match scheme {
         "ono" => {
-            // Portable language packages only: `ono:list` → std/list.
+            // Portable language packages: `ono:list` → `lib/std/list.ono`.
             // Host I/O is `nodejs:*` or user `extern` — not `ono:fs` / `ono:web/…`.
             if rest.contains('/') {
                 Err(
@@ -302,7 +299,7 @@ fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
                         .into(),
                 )
             } else {
-                Ok(ImportSpec::Builtin(format!("std/{rest}")))
+                Ok(ImportSpec::Std(format!("std/{rest}")))
             }
         }
         "nodejs" => {
@@ -344,12 +341,11 @@ fn import_path_is_allowed(import_path: &str) -> bool {
 /// Resolve an import path to a stable module path key.
 ///
 /// Written form uses schemes (`ono:list`, `nodejs:net`, `file:./http.ono`).
-/// Internal keys remain `std/list`, filesystem paths, etc. for stdlib / emit.
+/// Resolved keys are filesystem paths for `ono:` / `nodejs:` packages under `lib/`.
 pub fn resolve_import_path(importer_key: &str, import_path: &str) -> String {
     match parse_import_spec(import_path) {
-        Ok(ImportSpec::Builtin(key)) => key,
-        Ok(ImportSpec::Platform(pkg)) => {
-            if let Some(lib_file) = resolve_platform_lib_file(&pkg) {
+        Ok(ImportSpec::Std(pkg)) | Ok(ImportSpec::Platform(pkg)) => {
+            if let Some(lib_file) = resolve_lib_package_file(&pkg) {
                 normalize_path_key(&lib_file)
             } else {
                 // Fall back to package id so missing-lib diagnostics stay clear.
@@ -376,6 +372,14 @@ pub fn is_platform_lib_path(import_path: &str) -> bool {
     import_path.starts_with("nodejs/")
         || import_path
             .strip_prefix("nodejs:")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+/// True when the package id is portable stdlib under `lib/std/` (`std/list`).
+pub fn is_std_lib_path(import_path: &str) -> bool {
+    import_path.starts_with("std/")
+        || import_path
+            .strip_prefix("ono:")
             .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
@@ -432,22 +436,31 @@ fn walk_up_lib(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Map `nodejs/net` → `<lib_root>/nodejs/net.ono` when the file exists.
-fn resolve_platform_lib_file(import_path: &str) -> Option<PathBuf> {
-    if !is_platform_lib_path(import_path) {
+/// Map `nodejs/net` or `std/list` → `<lib_root>/…/*.ono` when the file exists.
+fn resolve_lib_package_file(import_path: &str) -> Option<PathBuf> {
+    if !is_platform_lib_path(import_path) && !is_std_lib_path(import_path) {
         return None;
     }
     let root = lib_root()?;
-    let file = if import_path.ends_with(".ono") {
-        root.join(import_path)
+    let rel = if import_path.starts_with("ono:") {
+        format!("std/{}.ono", import_path.trim_start_matches("ono:"))
+    } else if import_path.ends_with(".ono") {
+        import_path.to_string()
     } else {
-        root.join(format!("{import_path}.ono"))
+        format!("{import_path}.ono")
     };
+    let file = root.join(rel);
     if file.is_file() {
         Some(file)
     } else {
         None
     }
+}
+
+/// Map `nodejs/net` → `<lib_root>/nodejs/net.ono` when the file exists.
+#[allow(dead_code)]
+fn resolve_platform_lib_file(import_path: &str) -> Option<PathBuf> {
+    resolve_lib_package_file(import_path)
 }
 
 /// Relative path of a source file under the lib root, if any (`nodejs/net.ono`).
@@ -608,7 +621,7 @@ mod tests {
         assert!(!import_path_is_allowed("file:http"));
         assert_eq!(
             parse_import_spec("ono:list").unwrap(),
-            ImportSpec::Builtin("std/list".into())
+            ImportSpec::Std("std/list".into())
         );
         assert_eq!(
             parse_import_spec("nodejs:net").unwrap(),

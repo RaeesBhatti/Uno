@@ -1,5 +1,0 @@
-type Connection =
-  | Close
-  | KeepAlive
-
-function connectionFor(unused: Int): Connection { return Close }

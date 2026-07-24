@@ -123,6 +123,20 @@ fn covers(
             Err(vec!["_".into()])
         }
         Type::Never => Ok(()),
+        Type::Void => {
+            // Single inhabitant: `void` or any binding covers.
+            let covered = flat.iter().any(|p| {
+                matches!(
+                    p.kind,
+                    PatternKind::Literal(PatternLit::Void) | PatternKind::Binding(_)
+                )
+            });
+            if covered {
+                Ok(())
+            } else {
+                Err(vec!["void".into()])
+            }
+        }
         Type::Param(_) | Type::Var(_) | Type::Function { .. } => {
             Err(vec!["_".into()])
         }

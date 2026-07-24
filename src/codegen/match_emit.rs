@@ -14,6 +14,7 @@ pub(crate) fn match_condition(scrut: &str, pattern: &Pattern) -> String {
             PatternLit::Str(s) => format!("({scrut}) === {}", js_string(s)),
             PatternLit::Bool(true) => format!("({scrut}) === true"),
             PatternLit::Bool(false) => format!("({scrut}) === false"),
+            PatternLit::Void => format!("({scrut}) === null"),
         },
         PatternKind::Ctor(ctor) => {
             let tag = &ctor.ctor.name;

@@ -148,6 +148,13 @@ impl<'a> Parser<'a> {
                     kind: PatternKind::Literal(PatternLit::Bool(false)),
                 })
             }
+            TokenKind::Void => {
+                let tok = self.bump();
+                Ok(Pattern {
+                    span: tok.span,
+                    kind: PatternKind::Literal(PatternLit::Void),
+                })
+            }
             TokenKind::Float(_) => {
                 let span = self.peek().span;
                 Err(self.error(

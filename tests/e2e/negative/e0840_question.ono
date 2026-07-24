@@ -1,4 +1,4 @@
 function f(unused: Int): Int {
   let r: Result<Int, String> = Ok(1)
-  return r?
+  return try r
 }

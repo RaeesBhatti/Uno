@@ -186,7 +186,7 @@ exposure. Foundations: named `SourceFileInput`; private indivisible
 `LexOutput`/`ParseOutput` with exact-source origin (R-M2-21/R-M3-14);
 `ParseOutput` retains erased `paren_group_spans` for R-M3-9 group retention;
 typed `ParseInputError`; crate-private `strip_spans`; shared infix operator
-table. Style (R-M3-6..9): 80-scalar budget, 2-space indent, spacing/token
+table. Style (R-M3-6..9): 100-scalar budget, 2-space indent, spacing/token
 canon, pipeline wrap before `|>`/`|?>`, list/block/ADT/match/extern layout,
 literal-token carriers (grouped `0xFF` with interior trivia retained),
 record-lambda clarity parens depth-aliased with the record (R-M2-18 / R-M3-9),

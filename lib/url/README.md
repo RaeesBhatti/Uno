@@ -52,18 +52,15 @@ export function parseRequestTarget(target: String): Result<RequestTarget, UrlErr
 - Host: empty, domain (ASCII lowercase), IPv4 (decimal), IPv6 (hex pieces + `::`), opaque
 - Serializer with default-port omission and optional fragment exclusion
 
-## Design rule: no pure proposition returns
+## Design rule: no pure `Bool` returns
 
-No function in `lib/url/**` returns `Bool` or a structural 2-nullary ADT
-(exactly two nullary constructors — any names). Prefer:
+No function in `lib/url/**` returns pure `Bool` (R-NO-PROP). Prefer:
 
 - encode/parse results (`encodeUnit` → literal or `%HH`; `Result`/`Option` with payload)
-- multi-arm kinds that drive different actions (`PathSegmentKind`, `EncodeSet`)
-- domain 2-nullary types as **parameters only** (`FragmentPolicy`, `HostParseMode`)
-- inlined scheme matches / `Option path-sep / special-scheme helpers` separators instead of 2-nullary returns
+- domain ADTs that drive different actions (`PathSegmentKind`, `EncodeSet`,
+  `FragmentPolicy`, `HostParseMode` — including as results when useful)
 
 Internal parser **fields** may still use `Bool` state bits (`atSignSeen`, …).
-Stdlib `string.isEmpty` etc. are outside this module’s control.
 
 See DECISIONS **R-URL-2** / **R-NO-PROP**.
 

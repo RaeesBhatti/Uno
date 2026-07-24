@@ -150,15 +150,12 @@ impl<'a> Checker<'a> {
             .expand_abstract(ty, &self.home, &self.abstracts)
     }
 
-    /// R-NO-PROP: a function **result type** is a pure proposition when it is:
-    /// - `Bool`, or
-    /// - an abstract type whose equation expands to a pure proposition, or
-    /// - an ADT with **exactly two nullary** constructors (any names).
+    /// R-NO-PROP: a function **result type** is a pure proposition when it is
+    /// `Bool`, or an abstract type whose equation expands to `Bool`.
     ///
-    /// Parameters, fields, and locals may still use 2-nullary ADTs.
-    /// Wrappers (`Option`/`Result`/`Task`) are not peeled: the result type itself
-    /// must be the proposition. `Result<T, E>` / `Task<T, E>` stay allowed when `T`
-    /// is not itself a pure proposition.
+    /// Domain ADTs (including two-nullary sums like `Close|KeepAlive`) are
+    /// allowed as results. Wrappers are not peeled: only the top-level result
+    /// type is checked (`Result<Bool, E>` is OK).
     fn is_pure_proposition(&self, ty: &Type) -> bool {
         let ty = self.prune(ty);
         match ty {
@@ -206,41 +203,11 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                // Structural: any 2-nullary ADT (Yes|No, Close|KeepAlive, Aye|Nay, …).
-                if let Some(info) = self.lookup_adt_info(module, name) {
-                    return is_two_nullary_adt(info);
-                }
                 let _ = args;
                 false
             }
             _ => false,
         }
-    }
-
-    /// Resolve `AdtInfo` for a Named type via the ADT table (local + shared
-    /// imports) and type-binding home module.
-    fn lookup_adt_info(&self, module: &str, name: &str) -> Option<&AdtInfo> {
-        if let Some(info) = self.adts.get(&(module.to_string(), name.to_string())) {
-            return Some(info);
-        }
-        if module.is_empty() {
-            if let Some(info) = self.adts.get(&(self.home.clone(), name.to_string())) {
-                return Some(info);
-            }
-        }
-        if let Some(tb) = self.env.lookup_type(name) {
-            if tb.kind == TypeBindingKind::Adt {
-                if module.is_empty()
-                    || module == &tb.home_module
-                    || tb.home_module.is_empty()
-                {
-                    if let Some(info) = self.adts.get(&(tb.home_module.clone(), name.to_string())) {
-                        return Some(info);
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// Emit E0410 when a function/lambda/extern result is a pure proposition.
@@ -279,6 +246,7 @@ impl<'a> Checker<'a> {
     /// Resolve a type expression. `rest_context` enables E0632 for rest positions.
     pub fn resolve_type(&mut self, te: &TypeExpr, rest_context: RestContext) -> Type {
         match &te.kind {
+            TypeExprKind::Void => Type::Void,
             TypeExprKind::Named { name, args } => {
                 let resolved_args: Vec<Type> = args
                     .iter()
@@ -933,7 +901,9 @@ impl<'a> Checker<'a> {
             self.reject_proposition_return(span, &ret);
         }
         // R-NO-NULLARY-FN: no parameters ⇒ use `let` (except entry-point `main`).
-        if f.params.is_empty() && f.name.name != "main" {
+        // Type-parameter-only functions (`empty<K, V>()`) are allowed — they are
+        // constructors for polymorphic values, not ambient “do a thing” tokens.
+        if f.params.is_empty() && f.generics.is_empty() && f.name.name != "main" {
             self.emit(error::nullary_function(f.name.span, &f.name.name));
         }
         self.env.pop();
@@ -955,6 +925,18 @@ impl<'a> Checker<'a> {
     fn declare_extern(&mut self, ext: &ast::ExternDecl) {
         self.extern_type_depth += 1;
         for f in &ext.fns {
+            self.env.push();
+            for g in &f.generics {
+                self.env.define_type(
+                    g.name.clone(),
+                    TypeBinding {
+                        kind: TypeBindingKind::Param,
+                        generics: vec![],
+                        home_module: self.home.clone(),
+                        underlying: None,
+                    },
+                );
+            }
             let mut labels = Vec::new();
             let mut param_types = Vec::new();
             for p in &f.params {
@@ -964,19 +946,22 @@ impl<'a> Checker<'a> {
             let ret = self.resolve_type(&f.return_type, RestContext::Flow);
             // R-NO-PROP applies to extern signatures too.
             self.reject_proposition_return(f.return_type.span, &ret);
+            self.env.pop();
             let protocol = CallProtocol::new(labels, param_types, ret.clone(), true);
             let ty = protocol.positional_function_type();
+            let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
             let (name, name_span) = match &f.rename {
                 Some(r) => (r.name.clone(), r.span),
                 None => (f.foreign_name.name.clone(), f.foreign_name.span),
             };
             self.record_binding(name_span, &name, &ty);
+            // Nullary externs are allowed (host kernels / decoder constants).
             self.env.define_value(
                 name,
                 ValueBinding {
                     ty,
                     protocol: Some(protocol),
-                    generics: vec![], // monomorphic (R-M2-49)
+                    generics,
                 },
             );
         }
@@ -1289,6 +1274,7 @@ impl<'a> Checker<'a> {
             ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::String,
+            ExprKind::Void => Type::Void,
             ExprKind::Var(name) => self.synth_var(expr.span, name),
             ExprKind::CtorName(name) => self.synth_ctor_name(expr.span, name),
             ExprKind::Field { base, name } => self.synth_field(expr.span, base, name),
@@ -1299,7 +1285,7 @@ impl<'a> Checker<'a> {
             // Value position (let RHS, return/produce operand, call arg, …).
             // Incomplete `if` (no final else) is illegal here — R-IF-TOTAL-VALUE.
             ExprKind::If(ifx) => self.synth_if(ifx, /*as_value*/ true),
-            ExprKind::Match { scrutinee, arms } => self.synth_match(scrutinee, arms),
+            ExprKind::Match { scrutinee, arms, .. } => self.synth_match(scrutinee, arms),
             ExprKind::Binary { op, lhs, rhs } => self.synth_binary(expr.span, *op, lhs, rhs),
             ExprKind::Unary { op, operand } => self.synth_unary(expr.span, *op, operand),
             ExprKind::Pipe { op, subject, stage } => self.synth_pipe(expr.span, *op, subject, stage),
@@ -2393,6 +2379,7 @@ impl<'a> Checker<'a> {
                     PatternLit::Int(_) => Type::Int,
                     PatternLit::Str(_) => Type::String,
                     PatternLit::Bool(_) => Type::Bool,
+                    PatternLit::Void => Type::Void,
                 };
                 self.unify(pat.span, ty, &lit_ty);
             }
@@ -2782,6 +2769,11 @@ impl<'a> Checker<'a> {
         }
         for d in exhaust_diags {
             self.emit(d);
+        }
+
+        // R-MATCH-IDENTITY: ban `match x | None => None | Some(s) => Some(s)`.
+        if !arms.is_empty() && arms.iter().all(arm_is_identity) {
+            self.emit(error::identity_match(scrutinee.span));
         }
 
         self.match_depth += 1;
@@ -3175,11 +3167,11 @@ impl<'a> Checker<'a> {
     }
 
     fn synth_propagate(&mut self, span: Span, inner: &Expr) -> Type {
-        // §7.2: `?` requires Result and a prop_err context (function returning Result/Task).
+        // §7.2 / R-TRY: `try e` requires Result and a prop_err context (Result/Task return).
         if self.prop_err.is_none() {
             self.emit(error::question_outside_result(
                 span,
-                "`?` requires an enclosing function that returns `Result<_, E>` or `Task<_, E>`",
+                "`try` requires an enclosing function that returns `Result<_, E>` or `Task<_, E>`",
             ));
         }
         let t = self.synth_expr(inner);
@@ -3197,7 +3189,7 @@ impl<'a> Checker<'a> {
                         self.emit(error::question_outside_result(
                             span,
                             &format!(
-                                "`?` error type mismatch: enclosing function expects `Err` of `{e}`, found `{f}`"
+                                "`try` error type mismatch: enclosing function expects `Err` of `{e}`, found `{f}`"
                             ),
                         ));
                     }
@@ -3207,7 +3199,7 @@ impl<'a> Checker<'a> {
             other => {
                 self.emit(error::question_outside_result(
                     span,
-                    &format!("`?` requires `Result<_, _>`, found `{other}`"),
+                    &format!("`try` requires `Result<_, _>`, found `{other}`"),
                 ));
                 self.unifier.fresh_var()
             }
@@ -3706,13 +3698,85 @@ pub fn check_graph(
     (all_diags, all_protocols, all_type_info)
 }
 
-/// Exactly two constructors, both nullary — structural pure proposition (R-NO-PROP).
-fn is_two_nullary_adt(info: &AdtInfo) -> bool {
-    info.ctors.len() == 2
-        && info
-            .ctors
-            .iter()
-            .all(|c| matches!(c.kind, CtorShape::Nullary))
+/// R-MATCH-IDENTITY: arm rebuilds exactly what the pattern bound.
+fn arm_is_identity(arm: &MatchArm) -> bool {
+    if arm.guard.is_some() {
+        return false;
+    }
+    pattern_rebuilds_expr(&arm.pattern, peel_identity_body(&arm.body))
+}
+
+/// Strip single-item `{ produce e }` / `{ e }` wrappers used as match arms.
+fn peel_identity_body(expr: &Expr) -> &Expr {
+    match &expr.kind {
+        ExprKind::Produce(inner) => peel_identity_body(inner),
+        ExprKind::Block(b) if b.items.len() == 1 => match &b.items[0] {
+            BlockItem::Expr(inner) => peel_identity_body(inner),
+            BlockItem::Let(_) => expr,
+        },
+        _ => expr,
+    }
+}
+
+/// True when `body` is the value that matching `pat` would yield unchanged.
+fn pattern_rebuilds_expr(pat: &Pattern, body: &Expr) -> bool {
+    match &pat.kind {
+        PatternKind::Binding(name) => matches!(&body.kind, ExprKind::Var(n) if n == name),
+        PatternKind::Literal(PatternLit::Void) => matches!(&body.kind, ExprKind::Void),
+        PatternKind::Ctor(cp) => {
+            if cp.args.is_empty() {
+                return matches!(
+                    &body.kind,
+                    ExprKind::CtorName(n) if n == &cp.ctor.name
+                );
+            }
+            let ExprKind::Call { callee, args } = &body.kind else {
+                return false;
+            };
+            let ExprKind::CtorName(cn) = &callee.kind else {
+                return false;
+            };
+            if cn != &cp.ctor.name || args.len() != cp.args.len() {
+                return false;
+            }
+            for (parg, earg) in cp.args.iter().zip(args.iter()) {
+                match (parg, earg) {
+                    (CtorPatternArg::Bare(sub), Arg::Bare(e)) => {
+                        if !pattern_rebuilds_expr(sub, e) {
+                            return false;
+                        }
+                    }
+                    (
+                        CtorPatternArg::Named { name, pattern },
+                        Arg::Labeled { label, value },
+                    ) => {
+                        if name.name != label.name || !pattern_rebuilds_expr(pattern, value) {
+                            return false;
+                        }
+                    }
+                    (
+                        CtorPatternArg::Named { name, pattern },
+                        Arg::Bare(e),
+                    ) => {
+                        // R-ARG-PUN: bare `name` means `name: name`.
+                        if !matches!(&e.kind, ExprKind::Var(v) if v == &name.name) {
+                            return false;
+                        }
+                        if !pattern_rebuilds_expr(pattern, e) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        // Nested as-pattern: `p as n` identity only if body is just `n`.
+        PatternKind::As { name, .. } => {
+            matches!(&body.kind, ExprKind::Var(n) if n == &name.name)
+        }
+        _ => false,
+    }
 }
 
 /// Collect binding names and their definition spans from a pattern AST

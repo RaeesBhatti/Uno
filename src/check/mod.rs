@@ -175,56 +175,19 @@ pub fn check_parsed(
 }
 
 /// Lex, parse, and typecheck a single in-memory source (test helper / simple path).
+///
+/// Uses the module graph so `ono:*` / `nodejs:*` packages under `lib/` resolve
+/// the same way as CLI `check` / `build`.
 pub fn check_source(
     name: &str,
     text: &str,
 ) -> CheckResult {
-    use crate::diag::SourceFileInput;
-    use crate::lexer;
-    use crate::parser;
-
-    let file = match SourceFile::new(SourceFileInput {
-        id: FileId(0),
-        name: name.into(),
+    check_files(vec![CheckFileInput {
+        path: std::path::PathBuf::from(name),
+        display_name: name.into(),
         text: text.into(),
-    }) {
-        Ok(f) => f,
-        Err(e) => {
-            return empty_check_result(vec![Diagnostic {
-                code: crate::diag::Code::E0502,
-                span: crate::diag::Span {
-                    file: FileId(0),
-                    start: 0,
-                    end: 0,
-                },
-                message: format!("cannot load source: {e}"),
-                hint: None,
-            }]);
-        }
-    };
-    let lexed = lexer::lex(&file);
-    if !lexed.diagnostics().is_empty() {
-        return empty_check_result(lexed.diagnostics().to_vec());
-    }
-    let parsed = match parser::parse(&file, lexed) {
-        Ok(p) => p,
-        Err(e) => {
-            return empty_check_result(vec![Diagnostic {
-                code: crate::diag::Code::E0502,
-                span: crate::diag::Span {
-                    file: FileId(0),
-                    start: 0,
-                    end: 0,
-                },
-                message: format!("parse refused: {e}"),
-                hint: None,
-            }]);
-        }
-    };
-    if !parsed.diagnostics().is_empty() {
-        return empty_check_result(parsed.diagnostics().to_vec());
-    }
-    check_module(name, parsed.module())
+        file_id: FileId(0),
+    }])
 }
 
 /// Multi-file typecheck from path+text inputs (builds the module graph).

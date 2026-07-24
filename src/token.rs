@@ -24,6 +24,8 @@ pub enum TokenKind {
     Produce,
     Async,
     Await,
+    /// Prefix Result-propagation (`try e`). Replaces postfix `?` (R-TRY).
+    Try,
     Extern,
     Test,
     Panic,
@@ -31,6 +33,8 @@ pub enum TokenKind {
     Inspect,
     True,
     False,
+    /// Unit type and sole unit value (`void`). R-VOID.
+    Void,
 
     // ── literals (§2.3) ──
     /// Range-checked at lex time to ±(2^53 − 1) (§3.1), so the value fits.
@@ -65,7 +69,7 @@ pub enum TokenKind {
     DotDot,
     /// `...` — record/list spread and rest patterns (§3.2, §4.5).
     Ellipsis,
-    /// `?` — postfix propagation (§7.2).
+    /// `?` — ternary middle (`cond ? then : else`). Not Result-propagation (R-TRY).
     Question,
     /// `?.` — lifted field access; a single token (§4.3, §6.3).
     QuestionDot,
@@ -161,6 +165,7 @@ pub(crate) fn keyword(ident: &str) -> Option<TokenKind> {
         "produce" => TokenKind::Produce,
         "async" => TokenKind::Async,
         "await" => TokenKind::Await,
+        "try" => TokenKind::Try,
         "extern" => TokenKind::Extern,
         "test" => TokenKind::Test,
         "panic" => TokenKind::Panic,
@@ -168,6 +173,7 @@ pub(crate) fn keyword(ident: &str) -> Option<TokenKind> {
         "inspect" => TokenKind::Inspect,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
+        "void" => TokenKind::Void,
         _ => return None,
     })
 }

@@ -154,10 +154,9 @@ A universal unit type lets APIs type-check without modeling outcomes
 | Unreachable / diverging | `Never` |
 
 **Empty success is a nullary ADT (or opaque non-Bool brand), not abstract Bool.**
-Functions must not return pure propositions (`Bool` / Bool-equation abstract /
-structural 2-nullary ADTs such as `Yes|No` or `Close|KeepAlive`) — see R-NO-PROP
-/ E0410. Params/fields/locals of 2-nullary types remain OK. **Bool is for
-conditions**, not APIs.
+Functions must not return pure `Bool` (or Bool-equation abstract types) — see
+R-NO-PROP / E0410. Domain ADTs, including two-nullary sums (`Close|KeepAlive`),
+are allowed as results. **Bool is for conditions**, not APIs.
 
 ```ts
 // deleted.ono
@@ -184,12 +183,11 @@ Why this shape:
 - **`Bool` stays one type** for conditions and comparisons — not a proof carrier.
 - **Nullary ADTs name the outcome**; home modules mint the only inhabitant.
 - **Erasure is a frozen tag object** — readable JS, matchable if needed.
-- Do **not** return `Bool` from a function (E0410); do not return any ADT with
-  exactly two nullary constructors (E0410 — structural 2-nullary ADTs).
+- Do **not** return `Bool` from a function (E0410). Domain ADTs (including
+  two-nullary sums) are fine as results.
 
 **Discouraged:** abstract `type X = Bool` for empty success; `Result<Bool, E>`
-for “done”. Domain 2-ctors (`Close|KeepAlive`) may be **params/locals**, not
-function results.
+for “done”. Prefer named domain constructors over raw `Bool` returns.
 
 **FFI:** A JS function that returns `undefined` is shimmed into Ono as a
 **named token**, `Result`, or `Option` at the boundary—not imported as

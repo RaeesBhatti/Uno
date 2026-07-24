@@ -146,6 +146,20 @@ pub fn redundant_match_arm(span: Span) -> Diagnostic {
     }
 }
 
+/// R-MATCH-IDENTITY: match only rebuilds the scrutinee (`None => None`, `Some(x) => Some(x)`).
+pub fn identity_match(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0803,
+        span,
+        message: "identity match — every arm rebuilds the scrutinee unchanged".into(),
+        hint: Some(
+            "use the scrutinee expression directly instead of matching \
+             `None => None | Some(x) => Some(x)` (or `Ok`/`Err` / binding `x => x`)"
+                .into(),
+        ),
+    }
+}
+
 pub fn incomparable(span: Span, ty: &Type, path: &str) -> Diagnostic {
     let where_ = if path.is_empty() {
         format!("`{ty}`")
@@ -219,16 +233,15 @@ pub fn return_issue(span: Span, message: String, hint: Option<String>) -> Diagno
     }
 }
 
-/// R-NO-PROP: function / lambda / extern result must not be a pure proposition.
+/// R-NO-PROP: function / lambda / extern result must not be pure `Bool`.
 pub fn pure_proposition_return(span: Span) -> Diagnostic {
     Diagnostic {
         code: Code::E0410,
         span,
         message: "function must not return a pure proposition".into(),
         hint: Some(
-            "result type must not be `Bool` or a 2-nullary ADT (exactly two constructors, \
-             both nullary — any names). Use `==`/`if` for tests; pass 2-nullary values as \
-             parameters; return domain data, Option/Result, multi-arm kinds, or 1-nullary tokens"
+            "result type must not be `Bool` (or an abstract type equal to `Bool`). \
+             Use `==`/`if` for tests; return domain ADTs, Option/Result, or other data"
                 .into(),
         ),
     }

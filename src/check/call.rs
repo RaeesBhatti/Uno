@@ -65,6 +65,7 @@ pub fn proven_inert(expr: &Expr) -> bool {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
+        | ExprKind::Void
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => true,
         ExprKind::Lambda { .. } => true,
@@ -228,7 +229,7 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
                 rewrite_else(else_, protocols, warnings);
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             rewrite_expr(scrutinee, protocols, warnings);
             for arm in arms {
                 rewrite_arm(arm, protocols, warnings);
@@ -243,6 +244,7 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
+        | ExprKind::Void
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }

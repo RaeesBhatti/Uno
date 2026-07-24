@@ -113,7 +113,7 @@ pub enum Code {
     E0401,
     /// Cannot unify two types.
     E0402,
-    /// Function must not return a pure proposition (`Bool` or any 2-nullary ADT) (R-NO-PROP).
+    /// Function must not return a pure proposition (`Bool` / Bool-equation abstract) (R-NO-PROP).
     E0410,
     /// Nullary function without parameters (R-NO-NULLARY-FN): use `let` for values.
     E0411,
@@ -142,6 +142,8 @@ pub enum Code {
     E0801,
     /// Redundant match arm (§4.5).
     E0802,
+    /// Identity match — every arm rebuilds the scrutinee unchanged (R-MATCH-IDENTITY).
+    E0803,
     /// Incomparable type for `==` / `!=` (§10.1).
     E0810,
     /// Illegal Dict/Set key type (§10.2).
@@ -204,6 +206,7 @@ impl Code {
             Code::E0714 => "E0714",
             Code::E0801 => "E0801",
             Code::E0802 => "E0802",
+            Code::E0803 => "E0803",
             Code::E0810 => "E0810",
             Code::E0811 => "E0811",
             Code::E0820 => "E0820",

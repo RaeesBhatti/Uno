@@ -315,6 +315,13 @@ impl<'a> Parser<'a> {
                     kind: TypeExprKind::Named { name, args },
                 })
             }
+            TokenKind::Void => {
+                let tok = self.bump();
+                Ok(TypeExpr {
+                    span: tok.span,
+                    kind: TypeExprKind::Void,
+                })
+            }
             TokenKind::LBrace => self.record_type(),
             TokenKind::LParen => self.function_type(),
             TokenKind::LowerIdent(s) => {
@@ -971,19 +978,12 @@ impl<'a> Parser<'a> {
             None
         };
 
-        // Extern members are monomorphic (R-M2-49); reject type parameters with a
-        // pointed diagnostic rather than the generic "expected `(`" path.
-        if matches!(self.peek().kind, TokenKind::Lt) {
-            let span = self.peek().span;
-            return Err(self.error(
-                Code::E0011,
-                span,
-                "extern functions cannot declare type parameters".into(),
-                Some(
-                    "declare the foreign value at a concrete or abstract type (§12.2)".into(),
-                ),
-            ));
-        }
+        // Polymorphic externs are allowed (stdlib in `.ono` + host shim).
+        let generics = if matches!(self.peek().kind, TokenKind::Lt) {
+            self.generic_params()?
+        } else {
+            Vec::new()
+        };
 
         self.expect(&TokenKind::LParen, "to open extern function parameters")?;
         let params = self.with_mode(NewlineMode::Skip, |p| {
@@ -1037,6 +1037,7 @@ impl<'a> Parser<'a> {
             doc: member_doc,
             foreign_name,
             rename,
+            generics,
             params,
             return_type,
         })

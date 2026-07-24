@@ -30,7 +30,8 @@ fn parse_check(src: &str) -> (Module, CallProtocols) {
         "{:?}",
         parsed.diagnostics()
     );
-    let checked = check::check_module("t.ono", parsed.module());
+    // Graph-aware check so `ono:*` packages under lib/std resolve (R-STD-ONO).
+    let checked = check::check_source("t.ono", src);
     assert!(
         !checked.has_errors(),
         "{:?}",
@@ -143,11 +144,11 @@ export function isRead(m: Method): Int {
 }
 
 #[test]
-fn emit_question_uses_prop() {
+fn emit_try_uses_prop() {
     let js = emit_src(
         r#"
 export function unwrap(of: Result<Int, String>): Result<Int, String> {
-  let x = of?
+  let x = try of
   return Ok(x)
 }
 "#,

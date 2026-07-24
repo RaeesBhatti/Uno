@@ -1,11 +1,15 @@
 src/ast.rs|crate::ast|pub(crate)|function|block_always_exits
 src/ast.rs|crate::ast|pub(crate)|function|block_item_is_early_exit_incomplete_if
+src/ast.rs|crate::ast|pub(crate)|function|block_item_is_exit_stmt
 src/ast.rs|crate::ast|pub(crate)|function|early_return_stmt_if
 src/ast.rs|crate::ast|pub(crate)|function|elide_arg_puns_in_module
 src/ast.rs|crate::ast|pub(crate)|function|elide_return_else_in_module
 src/ast.rs|crate::ast|pub(crate)|function|expr_always_exits
 src/ast.rs|crate::ast|pub(crate)|function|if_both_arms_always_exit
 src/ast.rs|crate::ast|pub(crate)|function|is_early_exit_incomplete_if
+src/ast.rs|crate::ast|pub(crate)|function|is_exit_stmt_expr
+src/ast.rs|crate::ast|pub(crate)|function|should_blank_before_exit_stmt
+src/ast.rs|crate::ast|pub(crate)|function|statements_above_exit_without_blank
 src/ast.rs|crate::ast|pub(crate)|function|strip_spans
 src/ast.rs|crate::ast|pub|enum|Arg
 src/ast.rs|crate::ast|pub|enum|BinaryOp
@@ -19,6 +23,7 @@ src/ast.rs|crate::ast|pub|enum|ImportItem
 src/ast.rs|crate::ast|pub|enum|ImportKind
 src/ast.rs|crate::ast|pub|enum|LetLhs
 src/ast.rs|crate::ast|pub|enum|ListRest
+src/ast.rs|crate::ast|pub|enum|MatchStyle
 src/ast.rs|crate::ast|pub|enum|PatternKind
 src/ast.rs|crate::ast|pub|enum|PatternLit
 src/ast.rs|crate::ast|pub|enum|PipeOp
@@ -52,6 +57,7 @@ src/ast.rs|crate::ast|pub|field|ExternDecl::module
 src/ast.rs|crate::ast|pub|field|ExternDecl::span
 src/ast.rs|crate::ast|pub|field|ExternFn::doc
 src/ast.rs|crate::ast|pub|field|ExternFn::foreign_name
+src/ast.rs|crate::ast|pub|field|ExternFn::generics
 src/ast.rs|crate::ast|pub|field|ExternFn::params
 src/ast.rs|crate::ast|pub|field|ExternFn::rename
 src/ast.rs|crate::ast|pub|field|ExternFn::return_type
@@ -234,6 +240,7 @@ src/check/error.rs|crate::check::error|pub|function|e0631_single_ctor_payload
 src/check/error.rs|crate::check::error|pub|function|e0632_record_rest
 src/check/error.rs|crate::check::error|pub|function|extra_label
 src/check/error.rs|crate::check::error|pub|function|field_on_non_record
+src/check/error.rs|crate::check::error|pub|function|identity_match
 src/check/error.rs|crate::check::error|pub|function|illegal_dict_set_key
 src/check/error.rs|crate::check::error|pub|function|incomparable
 src/check/error.rs|crate::check::error|pub|function|missing_label
@@ -313,9 +320,9 @@ src/check/mod.rs|crate::check|pub|method|TypeInfo::type_at
 src/check/mod.rs|crate::check|pub|struct|CheckResult
 src/check/mod.rs|crate::check|pub|struct|TypeAtEntry
 src/check/mod.rs|crate::check|pub|struct|TypeInfo
-src/check/mod.rs|crate::check|pub|use|Type
 src/check/mod.rs|crate::check|pub|use|reorder_args_for_print
 src/check/mod.rs|crate::check|pub|use|resolve_import_path
+src/check/mod.rs|crate::check|pub|use|Type
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::display_name
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::file_id
 src/check/modules.rs|crate::check::modules|pub|field|CheckFileInput::path
@@ -331,6 +338,7 @@ src/check/modules.rs|crate::check::modules|pub|field|ModuleGraph::order
 src/check/modules.rs|crate::check::modules|pub|function|build_graph
 src/check/modules.rs|crate::check::modules|pub|function|import_binding_name
 src/check/modules.rs|crate::check::modules|pub|function|is_platform_lib_path
+src/check/modules.rs|crate::check::modules|pub|function|is_std_lib_path
 src/check/modules.rs|crate::check::modules|pub|function|lib_relative_source
 src/check/modules.rs|crate::check::modules|pub|function|lib_root
 src/check/modules.rs|crate::check::modules|pub|function|normalize_path_key
@@ -483,16 +491,16 @@ src/fmt.rs|crate::fmt|pub|function|format
 src/fmt.rs|crate::fmt|pub|function|format_module
 src/fmt.rs|crate::fmt|pub|method|FormatResult::source
 src/fmt.rs|crate::fmt|pub|method|FormatResult::warnings
+src/fmt.rs|crate::fmt|pub|method|FormattedSource::as_str
 src/fmt.rs|crate::fmt|pub|method|FormatWarning::input_location
 src/fmt.rs|crate::fmt|pub|method|FormatWarning::kind
-src/fmt.rs|crate::fmt|pub|method|FormattedSource::as_str
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::column
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::line
 src/fmt.rs|crate::fmt|pub|method|InputSourceLocation::offset
 src/fmt.rs|crate::fmt|pub|struct|FormatError
 src/fmt.rs|crate::fmt|pub|struct|FormatResult
-src/fmt.rs|crate::fmt|pub|struct|FormatWarning
 src/fmt.rs|crate::fmt|pub|struct|FormattedSource
+src/fmt.rs|crate::fmt|pub|struct|FormatWarning
 src/fmt.rs|crate::fmt|pub|struct|InputSourceLocation
 src/fmt/printer.rs|crate::fmt::printer|pub(super)|method|Printer::emit_module
 src/fmt/printer.rs|crate::fmt::printer|pub(super)|method|Printer::finish
@@ -504,7 +512,9 @@ src/fmt/printer/syntax.rs|crate::fmt::printer::syntax|pub(super)|method|Printer:
 src/fmt/printer/syntax.rs|crate::fmt::printer::syntax|pub(super)|method|Printer::emit_import
 src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|function|max_physical_segment_width
 src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::advance_col_for_flat_expr
+src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_bar_match
 src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_expr
+src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_match_arm
 src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_pattern
 src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_single_ctor_inline
 src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_type

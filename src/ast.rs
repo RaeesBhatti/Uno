@@ -225,6 +225,10 @@ pub struct ExternFn {
     pub foreign_name: LowerName,
     /// `as` rename — the Ono-side binding (§12.2).
     pub rename: Option<LowerName>,
+    /// Type parameters (`function map<T, U>(…)`). Polymorphic externs are
+    /// allowed so portable stdlib can live in `.ono` with a thin host shim
+    /// (R-STD-ONO); runtime JS is untyped so params erase at emit.
+    pub generics: Vec<UpperName>,
     pub params: Vec<Param>,
     pub return_type: TypeExpr,
 }
@@ -256,6 +260,8 @@ pub enum TypeExprKind {
         name: UpperName,
         args: Vec<TypeExpr>,
     },
+    /// Unit type keyword `void` (R-VOID) — empty success / no payload.
+    Void,
     /// `{ x: Float, y: Float }` (§3.2). Legal in flow positions only — the
     /// rest-position ban (E0632) is a check, not a grammar restriction.
     Record(Vec<TypeFieldExpr>),
@@ -290,6 +296,8 @@ pub enum ExprKind {
     Float(f64),
     Bool(bool),
     Str(String),
+    /// Unit value `void` (R-VOID) — sole inhabitant of type `void`.
+    Void,
     /// §2.3 — template literal.
     Template(Template),
     /// camelCase value reference (§4.1). A module name also appears here as
@@ -335,10 +343,11 @@ pub enum ExprKind {
     Block(Block),
     /// §4.2 — `if`; an expression.
     If(IfExpr),
-    /// §4.5 — `match`.
+    /// §4.5 — `match` (braced `{ … }` or bar-form `| arm | arm`, R-MATCH-BARS).
     Match {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
+        style: MatchStyle,
     },
     /// §4.3 — binary operators (a closed set; no user operators, §16).
     Binary {
@@ -358,11 +367,11 @@ pub enum ExprKind {
         subject: Box<Expr>,
         stage: Box<Expr>,
     },
-    /// §7.2 — postfix `?`; loosest postfix level, takes the whole pipeline.
+    /// §7.2 / R-TRY — prefix `try e`; unwraps `Result` or early-returns `Err`.
+    /// Operand is a full expression (includes pipes), matching former postfix `?`.
     Propagate(Box<Expr>),
     /// Conditional expression `cond ? then : else` (R-TERNARY). Right-associative.
-    /// Disambiguated from postfix `?` by lookahead: `?` followed by an
-    /// expression-start is ternary; otherwise postfix propagate.
+    /// `?` is only used for ternary now (R-TRY).
     Ternary {
         cond: Box<Expr>,
         then_branch: Box<Expr>,
@@ -463,6 +472,16 @@ pub struct IfExpr {
 pub enum ElseBranch {
     Block(Block),
     If(Box<IfExpr>),
+}
+
+/// §4.5 — surface form of a `match` body (R-MATCH-BARS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchStyle {
+    /// `match scrutinee { arm, … }`
+    #[default]
+    Braced,
+    /// `match scrutinee | arm | arm | …` (leading `|` before each arm).
+    Bars,
 }
 
 /// §4.5 — one match arm. The guard is ARM-level (`Pro(seats) if seats > 10`),
@@ -604,6 +623,8 @@ pub enum PatternLit {
     Int(i64),
     Str(String),
     Bool(bool),
+    /// Unit pattern `void` (R-VOID).
+    Void,
 }
 
 /// §4.5 — a constructor pattern. `Ctor(x)` with a single bare lowercase
@@ -766,6 +787,57 @@ pub(crate) fn block_item_is_early_exit_incomplete_if(item: &BlockItem) -> bool {
     }
 }
 
+/// Statement-position exit as the whole block item: bare `return` / `produce` /
+/// `panic` (not nested under `if` / `match`). Formatter may insert a blank
+/// above these (R-FMT-EXIT-BLANK).
+pub(crate) fn is_exit_stmt_expr(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Return(_) | ExprKind::Produce(_) | ExprKind::Panic(_)
+    )
+}
+
+/// Block item that is a bare exit statement (see [`is_exit_stmt_expr`]).
+pub(crate) fn block_item_is_exit_stmt(item: &BlockItem) -> bool {
+    match item {
+        BlockItem::Expr(e) => is_exit_stmt_expr(e),
+        BlockItem::Let(_) => false,
+    }
+}
+
+/// How many contiguous items sit immediately above `items[exit_i]` without an
+/// intervening early-exit incomplete `if` (which already owns a blank after it).
+///
+/// Used by R-FMT-EXIT-BLANK: blank above bare exit only when this count is
+/// **greater than one** (two or more statements in the run above the exit).
+pub(crate) fn statements_above_exit_without_blank(items: &[BlockItem], exit_i: usize) -> usize {
+    if exit_i == 0 || exit_i > items.len() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut j = exit_i;
+    while j > 0 {
+        j -= 1;
+        // Early-exit incomplete `if` already gets a blank after it; the run of
+        // "statements above return without a blank" starts after that gap.
+        if block_item_is_early_exit_incomplete_if(&items[j]) {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Whether the formatter should invent a blank above `items[exit_i]` when that
+/// item is a bare exit (R-FMT-EXIT-BLANK).
+pub(crate) fn should_blank_before_exit_stmt(items: &[BlockItem], exit_i: usize) -> bool {
+    if exit_i >= items.len() || !block_item_is_exit_stmt(&items[exit_i]) {
+        return false;
+    }
+    // More than one statement in the contiguous run above the exit.
+    statements_above_exit_without_blank(items, exit_i) > 1
+}
+
 /// Rewrite module bodies so statement-position early-return `if`s match the
 /// printed shape (span-erased AST gate).
 pub(crate) fn elide_return_else_in_module(module: &mut Module) {
@@ -814,7 +886,7 @@ fn elide_arg_puns_in_expr(expr: &mut Expr) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             elide_arg_puns_in_expr(scrutinee);
             for arm in arms {
                 elide_arg_puns_in_expr(&mut arm.body);
@@ -897,6 +969,7 @@ fn elide_arg_puns_in_expr(expr: &mut Expr) {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
+        | ExprKind::Void
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }
@@ -1026,7 +1099,7 @@ fn elide_early_return_in_expr(expr: &mut Expr) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             elide_early_return_in_expr(scrutinee);
             for arm in arms {
                 elide_early_return_in_expr(&mut arm.body);
@@ -1218,6 +1291,9 @@ fn strip_decl(decl: &mut Decl) {
                 if let Some(r) = &mut f.rename {
                     strip_lower(r);
                 }
+                for g in &mut f.generics {
+                    strip_upper(g);
+                }
                 for p in &mut f.params {
                     strip_span(&mut p.span);
                     strip_lower(&mut p.label);
@@ -1260,6 +1336,7 @@ fn strip_type(t: &mut TypeExpr) {
                 strip_type(a);
             }
         }
+        TypeExprKind::Void => {}
         TypeExprKind::Record(fields) => {
             for f in fields {
                 strip_span(&mut f.span);
@@ -1283,6 +1360,7 @@ fn strip_expr(e: &mut Expr) {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
+        | ExprKind::Void
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
         ExprKind::Template(t) => {
@@ -1345,7 +1423,11 @@ fn strip_expr(e: &mut Expr) {
         }
         ExprKind::Block(b) => strip_block(b),
         ExprKind::If(i) => strip_if(i),
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match {
+            scrutinee,
+            arms,
+            style,
+        } => {
             strip_expr(scrutinee);
             for arm in arms {
                 strip_span(&mut arm.span);
@@ -1355,6 +1437,9 @@ fn strip_expr(e: &mut Expr) {
                 }
                 strip_expr(&mut arm.body);
             }
+            // Surface form only: bar vs braces are equivalent for reparse
+            // compare (formatter may rewrite over-budget bars to braces).
+            *style = MatchStyle::Braced;
         }
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Pipe {

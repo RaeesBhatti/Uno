@@ -248,7 +248,7 @@ fn expr_contains_record(e: &Expr) -> bool {
                     ono::ast::BlockItem::Let(l) => expr_contains_record(&l.value),
                 })
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             expr_contains_record(scrutinee) || arms.iter().any(|a| expr_contains_record(&a.body))
         }
         ExprKind::Template(t) => t.rest.iter().any(|(hole, _)| expr_contains_record(hole)),
@@ -296,7 +296,7 @@ fn expr_contains_template_with_hole(e: &Expr) -> bool {
                     ono::ast::BlockItem::Let(l) => expr_contains_template_with_hole(&l.value),
                 })
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             expr_contains_template_with_hole(scrutinee)
                 || arms
                     .iter()
@@ -318,9 +318,9 @@ fn let_value(src: &str) -> Expr {
 }
 
 #[test]
-fn await_then_propagate_grouping() {
-    // `await task.map(of: t, transform: f)?` ≡ Propagate(Await(Call(...)))
-    let e = let_value("let r = await task.map(of: t, transform: f)?\n");
+fn try_await_grouping() {
+    // `try await task.map(of: t, transform: f)` ≡ Propagate(Await(Call(...)))
+    let e = let_value("let r = try await task.map(of: t, transform: f)\n");
     match &e.kind {
         ExprKind::Propagate(inner) => match &inner.kind {
             ExprKind::Await(call) => match &call.kind {
@@ -347,9 +347,9 @@ fn await_then_propagate_grouping() {
 }
 
 #[test]
-fn question_wraps_whole_pipe_chain() {
-    // `x |> f(a) |> g(b) |> h(c)?` ≡ Propagate(Pipe(Pipe(Pipe(...))))
-    let e = let_value("let r = x |> f(a) |> g(b) |> h(c)?\n");
+fn try_wraps_whole_pipe_chain() {
+    // `try x |> f(a) |> g(b) |> h(c)` ≡ Propagate(Pipe(Pipe(Pipe(...))))
+    let e = let_value("let r = try x |> f(a) |> g(b) |> h(c)\n");
     match &e.kind {
         ExprKind::Propagate(inner) => {
             // Three Pipe nodes, left-assoc.

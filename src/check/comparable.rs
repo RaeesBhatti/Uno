@@ -51,6 +51,7 @@ fn check_at(
         | Type::Float
         | Type::String
         | Type::Bytes
+        | Type::Void
         | Type::Never
         | Type::Param(_)
         | Type::Var(_) => Ok(()),

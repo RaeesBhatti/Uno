@@ -2,8 +2,8 @@
 source: tests/corpus.rs
 expression: rendered
 ---
-error[E0016]: mid-expression propagation needs parens
-  --> pipeline_question_mid.ono:1:17
+error[E0001]: expected expression after `?` in ternary
+  --> pipeline_question_mid.ono:2:15
    let v = x |> f? |> g
-                   ^^
-   help: `(e?) + 1`
+                 ^
+   help: `cond ? then : else`, or use `try expr` for Result propagation

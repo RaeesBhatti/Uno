@@ -1129,7 +1129,8 @@ fn render_warnings(path: &Path, warnings: &[fmt::FormatWarning], stderr: &mut Ch
                 )
             }
             FormatWarningKind::PropagationDoesNotTerminateBinding => {
-                "postfix `?` should terminate its binding".into()
+                // Kept for enum stability; no longer emitted (R-TRY).
+                "`try` should terminate its binding".into()
             }
         };
         let _ = writeln!(

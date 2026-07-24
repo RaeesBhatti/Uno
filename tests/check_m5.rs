@@ -205,6 +205,49 @@ function f(x: Int): Int {
     assert!(has_code(src, Code::E0802), "codes: {:?}", codes(src));
 }
 
+#[test]
+fn e0803_identity_option_match() {
+    let src = r#"
+function f(o: Option<Int>): Option<Int> {
+  return match o | None => None | Some(s) => Some(s)
+}
+"#;
+    assert!(has_code(src, Code::E0803), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0803_identity_result_match() {
+    let src = r#"
+function f(r: Result<Int, String>): Result<Int, String> {
+  return match r | Ok(x) => Ok(x) | Err(e) => Err(e)
+}
+"#;
+    assert!(has_code(src, Code::E0803), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0803_identity_binding_match() {
+    let src = r#"
+function f(x: Int): Int {
+  return match x | y => y
+}
+"#;
+    assert!(has_code(src, Code::E0803), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0803_transforming_match_ok() {
+    let src = r#"
+function f(o: Option<Int>): Option<Int> {
+  return match o | None => None | Some(s) => Some(s + 1)
+}
+function g(o: Option<Int>): Int {
+  return match o | None => 0 | Some(s) => s
+}
+"#;
+    check_ok(src);
+}
+
 // ── Or-patterns (R-OR-PATTERN) ────────────────────────────────────────
 
 #[test]
@@ -372,65 +415,64 @@ export function main(): Int {
 }
 
 #[test]
-fn e0410_yes_no_return() {
+fn e0410_yes_no_return_ok() {
+    // Domain 2-nullary ADTs may be function results (R-NO-PROP is Bool-only).
     let src = r#"
 type YesNo = Yes | No
 function f(unused: Int): YesNo { return Yes }
 "#;
-    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+    check_ok(src);
 }
 
 #[test]
-fn e0410_true_false_adt_return() {
+fn e0410_true_false_adt_return_ok() {
     let src = r#"
 type Flag = True | False
 function f(unused: Int): Flag { return True }
 "#;
-    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+    check_ok(src);
 }
 
 #[test]
-fn e0410_on_off_return() {
+fn e0410_on_off_return_ok() {
     let src = r#"
 type Switch = On | Off
 function f(unused: Int): Switch { return On }
 "#;
-    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+    check_ok(src);
 }
 
 #[test]
-fn e0410_success_failure_return() {
+fn e0410_success_failure_return_ok() {
     let src = r#"
 type Outcome = Success | Failure
 function f(unused: Int): Outcome { return Success }
 "#;
-    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+    check_ok(src);
 }
 
 #[test]
-fn e0410_domain_two_ctor_return_banned() {
-    // Structural: any 2-nullary ADT as a function result is E0410 (any names).
+fn e0410_domain_two_ctor_return_ok() {
     let src = r#"
 type Connection = Close | KeepAlive
 function connectionFor(unused: Int): Connection { return Close }
 "#;
-    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+    check_ok(src);
 }
 
 #[test]
-fn e0410_domain_two_ctor_param_ok() {
-    // Params / fields / locals of 2-nullary types remain OK.
+fn e0410_domain_two_ctor_param_and_return_ok() {
     let src = r#"
 type Connection = Close | KeepAlive
 function label(of: Connection): String {
-  return match of {
-    Close => "close",
-    KeepAlive => "keep-alive",
-  }
+  return match of | Close => "close" | KeepAlive => "keep-alive"
+}
+function flip(of: Connection): Connection {
+  return match of | Close => KeepAlive | KeepAlive => Close
 }
 function useLocal(unused: Int): String {
   let c: Connection = Close
-  return label(of: c)
+  return label(of: flip(of: c))
 }
 "#;
     check_ok(src);
@@ -596,26 +638,26 @@ export async function main(): Task<Int, String> { return Ok(0) }
     );
 }
 
-// ── ? / return / async / await (E0840 / E0841) ────────────────────────
+// ── try / return / async / await (E0840 / E0841) ──────────────────────
 
 #[test]
-fn e0840_question_outside_result_function() {
+fn e0840_try_outside_result_function() {
     let src = r#"
 function f(unused: Int): Int {
   let r: Result<Int, String> = Ok(1)
-  return r?
+  return try r
 }
 "#;
     assert!(has_code(src, Code::E0840), "text:\n{}", diag_text(src));
 }
 
 #[test]
-fn e0840_question_inside_lambda() {
+fn e0840_try_inside_lambda() {
     let src = r#"
 function f(unused: Int): Result<Int, String> {
   let g = () => {
     let r: Result<Int, String> = Ok(1)
-    r?
+    try r
   }
   return Ok(g())
 }
@@ -624,12 +666,12 @@ function f(unused: Int): Result<Int, String> {
 }
 
 #[test]
-fn question_in_result_function_ok() {
+fn try_in_result_function_ok() {
     check_ok(
         r#"
 function f(unused: Int): Result<Int, String> {
   let r: Result<Int, String> = Ok(1)
-  return Ok(r?)
+  return Ok(try r)
 }
 "#,
     );
