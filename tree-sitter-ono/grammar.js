@@ -37,18 +37,19 @@
 
 const PREC = {
   // Higher = tighter. Spec §4.3 inverted for tree-sitter.
+  // Ternary is looser than ||/&&/arith, tighter than pipes (R-TERNARY).
   lambda: 1, // =>
   pipe: 2, // |> |?>
-  coalesce: 3, // ??  (right)
-  or: 4, // ||
-  and: 5, // &&
-  eq: 6, // == !=
-  rel: 7, // < <= > >=
-  add: 8, // + -
-  mul: 9, // * / %
-  unary: 10, // ! - await try
-  call: 11, // f()  .  ?.
-  ternary: 1, // cond ? then : else (loose)
+  ternary: 3, // cond ? then : else (right)
+  coalesce: 4, // ??  (right)
+  or: 5, // ||
+  and: 6, // &&
+  eq: 7, // == !=
+  rel: 8, // < <= > >=
+  add: 9, // + -
+  mul: 10, // * / %
+  unary: 11, // ! - await try
+  call: 12, // f()  .  ?.
 };
 
 /**
@@ -259,8 +260,14 @@ module.exports = grammar({
         ")"
       ),
 
+    // R-PRIVATE-FIELD: optional `private` before the field name.
     constructor_field: ($) =>
-      seq(field("name", $.identifier), ":", field("type", $._type)),
+      seq(
+        optional("private"),
+        field("name", $.identifier),
+        ":",
+        field("type", $._type)
+      ),
 
     let_declaration: ($) =>
       seq(
@@ -328,8 +335,8 @@ module.exports = grammar({
     // Spec §4.3 tightest→loosest inverted for tree-sitter (higher = tighter).
     _expression: ($) => choice($.lambda_expression, $._expression_pipe),
 
-    // Pipes |> |?>
-    _expression_pipe: ($) => choice($.pipe_expression, $._expression_coalesce),
+    // Pipes |> |?>  (looser than ternary)
+    _expression_pipe: ($) => choice($.pipe_expression, $._expression_ternary),
 
     pipe_expression: ($) =>
       prec.left(
@@ -337,7 +344,23 @@ module.exports = grammar({
         seq(
           field("left", $._expression_pipe),
           field("operator", choice("|>", "|?>")),
-          field("right", $._expression_coalesce)
+          field("right", $._expression_ternary)
+        )
+      ),
+
+    // cond ? then : else  (R-TERNARY; right-assoc)
+    _expression_ternary: ($) =>
+      choice($.ternary_expression, $._expression_coalesce),
+
+    ternary_expression: ($) =>
+      prec.right(
+        PREC.ternary,
+        seq(
+          field("condition", $._expression_coalesce),
+          "?",
+          field("consequence", $._expression),
+          ":",
+          field("alternative", $._expression_ternary)
         )
       ),
 

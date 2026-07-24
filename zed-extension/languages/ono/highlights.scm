@@ -81,6 +81,10 @@
   "inspect"
 ] @keyword.exception
 
+; Visibility on shape fields (`private items: List<T>`). R-PRIVATE-FIELD.
+"private" @keyword
+"private" @keyword.modifier
+
 ; ── Operators ───────────────────────────────────────────────────────────
 [
   "!"
@@ -101,12 +105,18 @@
   "|>"
   "|?>"
   "?."
+  "?"
   "=>"
   "="
   "..."
   ".."
   "|"
 ] @operator
+
+; Ternary `cond ? then : else` — `?` above; `:` is also a delimiter elsewhere.
+(ternary_expression "?" @operator)
+(ternary_expression
+  ":" @operator)
 
 ; ── Punctuation ─────────────────────────────────────────────────────────
 [
@@ -182,6 +192,9 @@
 (record_field value: (type_identifier) @constant)
 (binary_expression left: (type_identifier) @constant)
 (binary_expression right: (type_identifier) @constant)
+(ternary_expression condition: (type_identifier) @constant)
+(ternary_expression consequence: (type_identifier) @constant)
+(ternary_expression alternative: (type_identifier) @constant)
 (pipe_expression left: (type_identifier) @constant)
 (pipe_expression right: (type_identifier) @constant)
 (return_expression argument: (type_identifier) @constant)

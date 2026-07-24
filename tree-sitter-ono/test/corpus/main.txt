@@ -271,6 +271,8 @@ operators and pipes
 let a = 1 + 2 * 3
 let b = x == y && z != w
 let c = opt ?? fallback
+let d = k == key ? removeKey(of: rest, key) : prepend(item: e, onto: rest)
+let e = a ? b : c ? d : e
 let names = users
   |> list.filter(where: isActive)
   |> list.map(transform: displayName)
@@ -300,6 +302,37 @@ let t = pending |?> timer.cancel
     value: (binary_expression
       left: (identifier)
       right: (identifier)))
+  (let_declaration
+    name: (identifier)
+    value: (ternary_expression
+      condition: (binary_expression
+        left: (identifier)
+        right: (identifier))
+      consequence: (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (labeled_argument
+            label: (identifier)
+            value: (identifier))
+          value: (identifier)))
+      alternative: (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (labeled_argument
+            label: (identifier)
+            value: (identifier))
+          (labeled_argument
+            label: (identifier)
+            value: (identifier))))))
+  (let_declaration
+    name: (identifier)
+    value: (ternary_expression
+      condition: (identifier)
+      consequence: (identifier)
+      alternative: (ternary_expression
+        condition: (identifier)
+        consequence: (identifier)
+        alternative: (identifier))))
   (let_declaration
     name: (identifier)
     value: (pipe_expression
@@ -1198,3 +1231,27 @@ function describe(x: Option<Int>): String {
             name: (type_identifier))
           body: (string
             (string_content)))))))
+
+==================
+private shape field
+==================
+
+export type Set<T> = Set(private items: List<T>)
+
+---
+
+(source_file
+  (type_declaration
+    name: (type_identifier)
+    type_parameters: (type_parameters
+      name: (type_identifier))
+    body: (adt_body
+      (data_constructor_with_args
+        name: (type_identifier)
+        (constructor_field
+          name: (identifier)
+          type: (type_constructor
+            name: (type_identifier)
+            arguments: (type_arguments
+              (type_constructor
+                name: (type_identifier)))))))))
