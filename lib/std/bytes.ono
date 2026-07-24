@@ -8,7 +8,7 @@ extern "./bytes_shim.mjs" {
   function length as rawLength(of: Bytes): Int
   function concat as rawConcat(left: Bytes, right: Bytes): Bytes
   function slice as rawSlice(of: Bytes, from: Int, to: Int): Bytes
-  function get as rawGet(of: Bytes, at: Int): Option<Int>
+  function get as rawGet(of: Bytes, at: Int): Option<U8>
   function fromUtf8 as rawFromUtf8(of: String): Bytes
   function toUtf8 as rawToUtf8(of: Bytes): Option<String>
 }
@@ -27,7 +27,7 @@ export function slice(of: Bytes, from: Int, to: Int): Bytes {
   return rawSlice(of, from, to)
 }
 
-export function get(of: Bytes, at: Int): Option<Int> {
+export function get(of: Bytes, at: Int): Option<U8> {
   return rawGet(of, at)
 }
 

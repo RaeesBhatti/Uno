@@ -2,3 +2,24 @@
 
 /// Out-of-range failure for conversions and bounds checks.
 export type OutOfRange = | OutOfRange
+
+/// Three-way comparison result (replaces sentinel `-1` / `0` / `1` ints).
+export type Ordering =
+  | Less
+  | Equal
+  | Greater
+
+/// JSON / decode failure (path + message). Shared so `ono:json` and `ono:decode`
+/// use one type (avoids a package cycle if either imported the other).
+export type DecodeError = DecodeError(path: String, message: String)
+
+/// Keep or drop an element in `list.filter` (not `Option` — filter must not map).
+export type Filter =
+  | Keep
+  | Drop
+
+/// Failure of numeric `+ - * / %` and unary `-` (R-ARITH-RESULT).
+/// Also ambient in every module (language-level, like `Result`).
+export type ArithError =
+  | Overflow
+  | DivisionByZero

@@ -1,5 +1,7 @@
 // ono:list — list operations.
 
+import { type Filter, Keep, Drop, type Ordering, Less, Equal, Greater } from "ono:core"
+
 extern "./list_shim.mjs" {
   function prepend as rawPrepend<T>(item: T, onto: List<T>): List<T>
 }
@@ -12,8 +14,18 @@ export function head<T>(of: List<T>): Option<T> {
   return match of | [] => None | [x, ..._] => Some(x)
 }
 
-export function length<T>(of: List<T>): Int {
-  return fold(over: of, from: 0, with: (n, ignored) => n + 1)
+export function length<T>(of: List<T>): Result<Int, ArithError> {
+  return lengthGo(of, acc: 0)
+}
+
+function lengthGo<T>(of: List<T>, acc: Int): Result<Int, ArithError> {
+  return match of {
+    [] => Ok(acc),
+    [_, ...xs] => {
+      let next = try acc + 1
+      produce lengthGo(of: xs, acc: next)
+    },
+  }
 }
 
 export function append<T>(item: T, onto: List<T>): List<T> {
@@ -41,12 +53,13 @@ export function map<T, U>(of: List<T>, transform: (T) => U): List<U> {
   }
 }
 
-export function filter<T>(of: List<T>, where: (T) => Option<T>): List<T> {
+/// Keep elements for which `where` returns `Keep` (does not transform).
+export function filter<T>(of: List<T>, where: (T) => Filter): List<T> {
   return match of {
     [] => [],
     [x, ...xs] => {
       let rest = filter(of: xs, where)
-      produce match where(x) | None => rest | Some(v) => prepend(item: v, onto: rest)
+      produce match where(x) | Drop => rest | Keep => prepend(item: x, onto: rest)
     },
   }
 }
@@ -62,17 +75,12 @@ export function fold<T, A>(over: List<T>, from: A, with: (A, T) => A): A {
 export function find<T>(of: List<T>, item: T): Option<T> {
   return match of {
     [] => None,
-    [x, ...xs] => if (x == item) {
-      produce Some(x)
-    } else {
-      produce find(of: xs, item)
-    },
+    [x, ...xs] => x == item ? Some(x) : find(of: xs, item),
   }
 }
 
-/// Stable merge sort. `by(a, b)` returns negative / zero / positive like
-/// language comparisons will; until then callers pass e.g. `string.compare`.
-export function sort<T>(of: List<T>, by: (T, T) => Int): List<T> {
+/// Stable merge sort. `by` returns `Ordering` (e.g. `string.compare`).
+export function sort<T>(of: List<T>, by: (T, T) => Ordering): List<T> {
   return match of {
     [] => [],
     [x] => [x],
@@ -91,23 +99,25 @@ type Split<T> = Split(left: List<T>, right: List<T>)
 function splitHalf<T>(of: List<T>, left: List<T>, right: List<T>, toLeft: Bool): Split<T> {
   return match of {
     [] => Split(left: reverse(of: left), right: reverse(of: right)),
-    [x, ...xs] => if (toLeft) {
-      produce splitHalf(of: xs, left: prepend(item: x, onto: left), right, toLeft: false)
-    } else {
+    [x, ...xs] => {
+      if (toLeft) {
+        produce splitHalf(of: xs, left: prepend(item: x, onto: left), right, toLeft: false)
+      }
+
       produce splitHalf(of: xs, left, right: prepend(item: x, onto: right), toLeft: true)
     },
   }
 }
 
-function merge<T>(left: List<T>, right: List<T>, by: (T, T) => Int): List<T> {
+function merge<T>(left: List<T>, right: List<T>, by: (T, T) => Ordering): List<T> {
   return match left {
     [] => right,
     [x, ...xs] => match right {
       [] => left,
-      [y, ...ys] => if (by(x, y) <= 0) {
-        produce prepend(item: x, onto: merge(left: xs, right, by))
-      } else {
-        produce prepend(item: y, onto: merge(left, right: ys, by))
+      [y, ...ys] => match by(x, y) {
+        Greater => prepend(item: y, onto: merge(left, right: ys, by)),
+        Less => prepend(item: x, onto: merge(left: xs, right, by)),
+        Equal => prepend(item: x, onto: merge(left: xs, right, by)),
       },
     },
   }

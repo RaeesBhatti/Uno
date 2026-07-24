@@ -1,11 +1,19 @@
-// ono:string — string operations.
+// ono:string — string operations + operator protocol (R-OP-OVERLOAD / R-TEMPLATE-TOSTRING).
+
+import { type Ordering } from "ono:core"
 
 extern "./string_shim.mjs" {
   function length as rawLength(of: String): Int
   function utf16Length as rawUtf16Length(of: String): Int
   function slice as rawSlice(of: String, from: Int, to: Int): String
-  function compare as rawCompare(left: String, right: String): Int
+  function compare as rawCompare(left: String, right: String): Ordering
   function concat as rawConcat(left: String, right: String): String
+  function add as rawAdd(left: String, right: String): String
+  function eq as rawEq(left: String, right: String): Bool
+  function lt as rawLt(left: String, right: String): Bool
+  function le as rawLe(left: String, right: String): Bool
+  function gt as rawGt(left: String, right: String): Bool
+  function ge as rawGe(left: String, right: String): Bool
 }
 
 export function length(of: String): Int {
@@ -17,9 +25,35 @@ export function utf16Length(of: String): Int {
 export function slice(of: String, from: Int, to: Int): String {
   return rawSlice(of, from, to)
 }
-export function compare(left: String, right: String): Int {
+export function compare(left: String, right: String): Ordering {
   return rawCompare(left, right)
 }
 export function concat(left: String, right: String): String {
   return rawConcat(left, right)
+}
+
+/// String concatenation — surface `+` desugars here (R-OP-OVERLOAD).
+export function add(left: String, right: String): String {
+  return rawAdd(left, right)
+}
+
+export function eq(left: String, right: String): Bool {
+  return rawEq(left, right)
+}
+export function lt(left: String, right: String): Bool {
+  return rawLt(left, right)
+}
+export function le(left: String, right: String): Bool {
+  return rawLe(left, right)
+}
+export function gt(left: String, right: String): Bool {
+  return rawGt(left, right)
+}
+export function ge(left: String, right: String): Bool {
+  return rawGe(left, right)
+}
+
+/// Identity — untagged templates hole `String` via toString (R-TEMPLATE-TOSTRING).
+export function toString(of: String): String {
+  return of
 }

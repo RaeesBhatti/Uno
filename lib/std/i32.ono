@@ -1,11 +1,67 @@
-// ono:i32 — operations on language type `I32` (−2147483648…2147483647).
+// ono:i32 — protocol methods for language type `I32` (R-OP-OVERLOAD / R-TOBOOL / R-TEMPLATE-TOSTRING).
+// Implementations are host shims; operators desugar to these exports.
 
 import { type OutOfRange } from "ono:core"
 
 extern "./i32_shim.mjs" {
+  function add as rawAdd(left: I32, right: I32): Result<I32, ArithError>
+  function sub as rawSub(left: I32, right: I32): Result<I32, ArithError>
+  function mul as rawMul(left: I32, right: I32): Result<I32, ArithError>
+  function div as rawDiv(left: I32, right: I32): Result<I32, ArithError>
+  function rem as rawRem(left: I32, right: I32): Result<I32, ArithError>
+  function neg as rawNeg(of: I32): Result<I32, ArithError>
+  function eq as rawEq(left: I32, right: I32): Bool
+  function lt as rawLt(left: I32, right: I32): Bool
+  function le as rawLe(left: I32, right: I32): Bool
+  function gt as rawGt(left: I32, right: I32): Bool
+  function ge as rawGe(left: I32, right: I32): Bool
   function fromInt as rawFromInt(of: Int): Result<I32, OutOfRange>
   function toInt as rawToInt(of: I32): Int
   function toString as rawToString(of: I32): String
+}
+
+export function add(left: I32, right: I32): Result<I32, ArithError> {
+  return rawAdd(left, right)
+}
+
+export function sub(left: I32, right: I32): Result<I32, ArithError> {
+  return rawSub(left, right)
+}
+
+export function mul(left: I32, right: I32): Result<I32, ArithError> {
+  return rawMul(left, right)
+}
+
+export function div(left: I32, right: I32): Result<I32, ArithError> {
+  return rawDiv(left, right)
+}
+
+export function rem(left: I32, right: I32): Result<I32, ArithError> {
+  return rawRem(left, right)
+}
+
+export function neg(of: I32): Result<I32, ArithError> {
+  return rawNeg(of)
+}
+
+export function eq(left: I32, right: I32): Bool {
+  return rawEq(left, right)
+}
+
+export function lt(left: I32, right: I32): Bool {
+  return rawLt(left, right)
+}
+
+export function le(left: I32, right: I32): Bool {
+  return rawLe(left, right)
+}
+
+export function gt(left: I32, right: I32): Bool {
+  return rawGt(left, right)
+}
+
+export function ge(left: I32, right: I32): Bool {
+  return rawGe(left, right)
 }
 
 export function fromInt(of: Int): Result<I32, OutOfRange> {

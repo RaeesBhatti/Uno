@@ -1,17 +1,74 @@
-// ono:uint — unsigned integers.
+// ono:uint — protocol methods for language type `UInt` (R-OP-OVERLOAD / R-TOBOOL / R-TEMPLATE-TOSTRING).
+// Implementations are host shims; operators desugar to these exports.
 
 import { type OutOfRange } from "ono:core"
 
 extern "./uint_shim.mjs" {
+  function add as rawAdd(left: UInt, right: UInt): Result<UInt, ArithError>
+  function sub as rawSub(left: UInt, right: UInt): Result<UInt, ArithError>
+  function mul as rawMul(left: UInt, right: UInt): Result<UInt, ArithError>
+  function div as rawDiv(left: UInt, right: UInt): Result<UInt, ArithError>
+  function rem as rawRem(left: UInt, right: UInt): Result<UInt, ArithError>
+  function neg as rawNeg(of: UInt): Result<UInt, ArithError>
+  function eq as rawEq(left: UInt, right: UInt): Bool
+  function lt as rawLt(left: UInt, right: UInt): Bool
+  function le as rawLe(left: UInt, right: UInt): Bool
+  function gt as rawGt(left: UInt, right: UInt): Bool
+  function ge as rawGe(left: UInt, right: UInt): Bool
   function fromInt as rawFromInt(of: Int): Result<UInt, OutOfRange>
   function toInt as rawToInt(of: UInt): Int
   function toString as rawToString(of: UInt): String
+}
+
+export function add(left: UInt, right: UInt): Result<UInt, ArithError> {
+  return rawAdd(left, right)
+}
+
+export function sub(left: UInt, right: UInt): Result<UInt, ArithError> {
+  return rawSub(left, right)
+}
+
+export function mul(left: UInt, right: UInt): Result<UInt, ArithError> {
+  return rawMul(left, right)
+}
+
+export function div(left: UInt, right: UInt): Result<UInt, ArithError> {
+  return rawDiv(left, right)
+}
+
+export function rem(left: UInt, right: UInt): Result<UInt, ArithError> {
+  return rawRem(left, right)
+}
+
+export function neg(of: UInt): Result<UInt, ArithError> {
+  return rawNeg(of)
+}
+
+export function eq(left: UInt, right: UInt): Bool {
+  return rawEq(left, right)
+}
+
+export function lt(left: UInt, right: UInt): Bool {
+  return rawLt(left, right)
+}
+
+export function le(left: UInt, right: UInt): Bool {
+  return rawLe(left, right)
+}
+
+export function gt(left: UInt, right: UInt): Bool {
+  return rawGt(left, right)
+}
+
+export function ge(left: UInt, right: UInt): Bool {
+  return rawGe(left, right)
 }
 
 export function fromInt(of: Int): Result<UInt, OutOfRange> {
   return rawFromInt(of)
 }
 
+/// Alias of `fromInt` (historical name).
 export function from(of: Int): Result<UInt, OutOfRange> {
   return rawFromInt(of)
 }

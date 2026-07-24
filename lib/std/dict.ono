@@ -2,13 +2,18 @@
 
 import "ono:list"
 
+/// One key/value pair for `from` / construction helpers.
+/// Forging entries does not open the dict: `Dict`'s representation is private.
 export type Entry<K, V> = Entry(key: K, value: V)
 
 /// Map from keys of type `K` to values of type `V`.
-export type Dict<K, V> = Dict(entries: List<Entry<K, V>>)
+/// Representation is private: use `from` / `get` / `insert`.
+export type Dict<K, V> = Dict(private entries: List<Entry<K, V>>)
 
-export function empty<K, V>(): Dict<K, V> {
-  return Dict(entries: [])
+/// Build a dict from entries. Later entries win on duplicate keys.
+/// Empty dict: `from(entries: [])`.
+export function from<K, V>(entries: List<Entry<K, V>>): Dict<K, V> {
+  return foldInsert(of: entries, into: Dict(entries: []))
 }
 
 export function get<K, V>(of: Dict<K, V>, key: K): Option<V> {
@@ -18,35 +23,31 @@ export function get<K, V>(of: Dict<K, V>, key: K): Option<V> {
 function getIn<K, V>(of: List<Entry<K, V>>, key: K): Option<V> {
   return match of {
     [] => None,
-    [e, ...rest] => match e {
-      Entry(key: k, value: v) => if (k == key) {
-        produce Some(v)
-      } else {
-        produce getIn(of: rest, key)
-      },
-    },
+    [e, ...rest] => e.key == key ? Some(e.value) : getIn(of: rest, key),
   }
 }
 
 /// Insert or replace `key`.
 export function insert<K, V>(of: Dict<K, V>, key: K, value: V): Dict<K, V> {
-  return Dict(
-    entries: list.prepend(
-      item: Entry(key, value),
-      onto: removeKey(of: of.entries, key),
-    ),
-  )
+  return Dict(entries: list.prepend(item: Entry(key, value), onto: removeKey(of: of.entries, key)))
 }
 
 function removeKey<K, V>(of: List<Entry<K, V>>, key: K): List<Entry<K, V>> {
   return match of {
     [] => [],
-    [e, ...rest] => match e {
-      Entry(key: k, value: v) => if (k == key) {
+    [e, ...rest] => {
+      if (e.key == key) {
         produce removeKey(of: rest, key)
-      } else {
-        produce list.prepend(item: e, onto: removeKey(of: rest, key))
-      },
+      }
+
+      produce list.prepend(item: e, onto: removeKey(of: rest, key))
     },
+  }
+}
+
+function foldInsert<K, V>(of: List<Entry<K, V>>, into: Dict<K, V>): Dict<K, V> {
+  return match of {
+    [] => into,
+    [e, ...rest] => foldInsert(of: rest, into: insert(of: into, key: e.key, value: e.value)),
   }
 }

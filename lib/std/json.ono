@@ -1,9 +1,9 @@
 // ono:json — parse and stringify JSON.
 
+import { type DecodeError } from "ono:core"
+
 /// Opaque JSON value (use `ono:decode` to extract typed data).
 export type JsonValue = JsonValue
-
-export type DecodeError = DecodeError(path: String, message: String)
 
 extern "./json_shim.mjs" {
   function parse as rawParse(of: String): Result<JsonValue, DecodeError>

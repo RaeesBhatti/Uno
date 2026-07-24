@@ -3,10 +3,13 @@
 import "ono:list"
 
 /// Set of unique values of type `T`.
-export type Set<T> = Set(items: List<T>)
+/// Representation is private: use `from` / `insert` / `find` / `toList`.
+export type Set<T> = Set(private items: List<T>)
 
-export function empty<T>(): Set<T> {
-  return Set(items: [])
+/// Build a set from a list. Duplicates are dropped (membership uses `==`).
+/// Empty set: `from(items: [])`.
+export function from<T>(items: List<T>): Set<T> {
+  return foldInsert(of: items, into: Set(items: []))
 }
 
 export function insert<T>(of: Set<T>, item: T): Set<T> {
@@ -20,7 +23,14 @@ export function find<T>(of: Set<T>, item: T): Option<T> {
   return list.find(of: of.items, item)
 }
 
-/// Escape hatch when a plain sequence is needed (no longer a set).
+/// Project to a list (loses set identity). Prefer staying in `Set` when possible.
 export function toList<T>(of: Set<T>): List<T> {
   return of.items
+}
+
+function foldInsert<T>(of: List<T>, into: Set<T>): Set<T> {
+  return match of {
+    [] => into,
+    [x, ...rest] => foldInsert(of: rest, into: insert(of: into, item: x)),
+  }
 }

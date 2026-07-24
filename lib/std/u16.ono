@@ -1,11 +1,67 @@
-// ono:u16 — operations on language type `U16` (0…65535).
+// ono:u16 — protocol methods for language type `U16` (R-OP-OVERLOAD / R-TOBOOL / R-TEMPLATE-TOSTRING).
+// Implementations are host shims; operators desugar to these exports.
 
 import { type OutOfRange } from "ono:core"
 
 extern "./u16_shim.mjs" {
+  function add as rawAdd(left: U16, right: U16): Result<U16, ArithError>
+  function sub as rawSub(left: U16, right: U16): Result<U16, ArithError>
+  function mul as rawMul(left: U16, right: U16): Result<U16, ArithError>
+  function div as rawDiv(left: U16, right: U16): Result<U16, ArithError>
+  function rem as rawRem(left: U16, right: U16): Result<U16, ArithError>
+  function neg as rawNeg(of: U16): Result<U16, ArithError>
+  function eq as rawEq(left: U16, right: U16): Bool
+  function lt as rawLt(left: U16, right: U16): Bool
+  function le as rawLe(left: U16, right: U16): Bool
+  function gt as rawGt(left: U16, right: U16): Bool
+  function ge as rawGe(left: U16, right: U16): Bool
   function fromInt as rawFromInt(of: Int): Result<U16, OutOfRange>
   function toInt as rawToInt(of: U16): Int
   function toString as rawToString(of: U16): String
+}
+
+export function add(left: U16, right: U16): Result<U16, ArithError> {
+  return rawAdd(left, right)
+}
+
+export function sub(left: U16, right: U16): Result<U16, ArithError> {
+  return rawSub(left, right)
+}
+
+export function mul(left: U16, right: U16): Result<U16, ArithError> {
+  return rawMul(left, right)
+}
+
+export function div(left: U16, right: U16): Result<U16, ArithError> {
+  return rawDiv(left, right)
+}
+
+export function rem(left: U16, right: U16): Result<U16, ArithError> {
+  return rawRem(left, right)
+}
+
+export function neg(of: U16): Result<U16, ArithError> {
+  return rawNeg(of)
+}
+
+export function eq(left: U16, right: U16): Bool {
+  return rawEq(left, right)
+}
+
+export function lt(left: U16, right: U16): Bool {
+  return rawLt(left, right)
+}
+
+export function le(left: U16, right: U16): Bool {
+  return rawLe(left, right)
+}
+
+export function gt(left: U16, right: U16): Bool {
+  return rawGt(left, right)
+}
+
+export function ge(left: U16, right: U16): Bool {
+  return rawGe(left, right)
 }
 
 export function fromInt(of: Int): Result<U16, OutOfRange> {

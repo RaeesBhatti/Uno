@@ -1,5 +1,8 @@
-// ono:float — operations on language type `Float` (finite only, R-FLOAT-FINITE).
-// The type is built-in. Literals must look like floats (`1.5`, `1e-9`), not ints (`1`).
+// ono:float — protocol methods for language type `Float` (R-OP-OVERLOAD).
+// Finite only (R-FLOAT-FINITE). Literals must look like floats (`1.5`, `1e-9`).
+
+/// Opaque host number (may be non-finite). Only constructed at the host boundary.
+export type JsNumber = JsNumber
 
 export type NonFinite =
   | NaN
@@ -7,16 +10,70 @@ export type NonFinite =
   | NegInfinity
 
 extern "./float_shim.mjs" {
+  function add as rawAdd(left: Float, right: Float): Result<Float, ArithError>
+  function sub as rawSub(left: Float, right: Float): Result<Float, ArithError>
+  function mul as rawMul(left: Float, right: Float): Result<Float, ArithError>
+  function div as rawDiv(left: Float, right: Float): Result<Float, ArithError>
+  function rem as rawRem(left: Float, right: Float): Result<Float, ArithError>
+  function neg as rawNeg(of: Float): Result<Float, ArithError>
+  function eq as rawEq(left: Float, right: Float): Bool
+  function lt as rawLt(left: Float, right: Float): Bool
+  function le as rawLe(left: Float, right: Float): Bool
+  function gt as rawGt(left: Float, right: Float): Bool
+  function ge as rawGe(left: Float, right: Float): Bool
   function toString as rawToString(of: Float): String
-  function fromHost as rawFromHost(of: Float): Result<Float, NonFinite>
+  function fromHost as rawFromHost(of: JsNumber): Result<Float, NonFinite>
+}
+
+export function add(left: Float, right: Float): Result<Float, ArithError> {
+  return rawAdd(left, right)
+}
+
+export function sub(left: Float, right: Float): Result<Float, ArithError> {
+  return rawSub(left, right)
+}
+
+export function mul(left: Float, right: Float): Result<Float, ArithError> {
+  return rawMul(left, right)
+}
+
+export function div(left: Float, right: Float): Result<Float, ArithError> {
+  return rawDiv(left, right)
+}
+
+export function rem(left: Float, right: Float): Result<Float, ArithError> {
+  return rawRem(left, right)
+}
+
+export function neg(of: Float): Result<Float, ArithError> {
+  return rawNeg(of)
+}
+
+export function eq(left: Float, right: Float): Bool {
+  return rawEq(left, right)
+}
+
+export function lt(left: Float, right: Float): Bool {
+  return rawLt(left, right)
+}
+
+export function le(left: Float, right: Float): Bool {
+  return rawLe(left, right)
+}
+
+export function gt(left: Float, right: Float): Bool {
+  return rawGt(left, right)
+}
+
+export function ge(left: Float, right: Float): Bool {
+  return rawGe(left, right)
 }
 
 export function toString(of: Float): String {
   return rawToString(of)
 }
 
-/// Host boundary: JS number may be non-finite; only finite values become `Float`.
-/// (Not for Ono int→float — use `int.toFloat` for that.)
-export function fromHost(of: Float): Result<Float, NonFinite> {
+/// Classify a host JS number into finite `Float` or `NonFinite`.
+export function fromHost(of: JsNumber): Result<Float, NonFinite> {
   return rawFromHost(of)
 }
