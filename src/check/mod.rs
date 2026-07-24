@@ -12,18 +12,26 @@ mod comparable;
 mod env;
 mod error;
 mod exhaust;
+mod fixed_width;
 mod infer;
+mod intrinsics;
 mod modules;
 mod stdlib;
 mod ty;
+
+pub use intrinsics::{
+    BYTES_MODULE, DECODE_MODULE, LIST_MODULE, OPTION_MODULE, RESULT_MODULE, TASK_MODULE,
+    is_std_intrinsic_type_name, module_for_intrinsic_type,
+};
 
 pub use call::{
     CallProtocol, CallProtocols, ReorderWarning, normalize_call_arg_order, proven_inert,
     reorder_args_for_print,
 };
+pub use fixed_width::{FixedWidthLits, apply_fixed_width_literal_wraps};
 pub use modules::{
     CheckFileInput, ModuleGraph, build_graph, import_binding_name, is_platform_lib_path,
-    lib_relative_source, lib_root, normalize_path_key, resolve_import_path,
+    lib_relative_source, lib_root, normalize_path_key, primary_module_key, resolve_import_path,
 };
 pub use ty::Type;
 
@@ -89,6 +97,8 @@ pub struct CheckResult {
     type_info_by_module: HashMap<String, TypeInfo>,
     /// Single-module convenience: type info for the primary file.
     type_info: TypeInfo,
+    /// Fixed-width int literal coercions (span start → ctor name) per module.
+    fixed_width_lits_by_module: HashMap<String, FixedWidthLits>,
 }
 
 impl CheckResult {
@@ -123,6 +133,15 @@ impl CheckResult {
     pub fn type_info_for(&self, module_path: &str) -> Option<&TypeInfo> {
         self.type_info_by_module.get(module_path)
     }
+
+    /// Fixed-width literal wraps for a module (apply before emit).
+    pub fn fixed_width_lits_for(&self, module_path: &str) -> Option<&FixedWidthLits> {
+        self.fixed_width_lits_by_module.get(module_path)
+    }
+
+    pub fn fixed_width_lits_by_module_map(&self) -> &HashMap<String, FixedWidthLits> {
+        &self.fixed_width_lits_by_module
+    }
 }
 
 fn empty_check_result(diagnostics: Vec<Diagnostic>) -> CheckResult {
@@ -132,6 +151,7 @@ fn empty_check_result(diagnostics: Vec<Diagnostic>) -> CheckResult {
         protocols: CallProtocols::new(),
         type_info_by_module: HashMap::new(),
         type_info: TypeInfo::default(),
+        fixed_width_lits_by_module: HashMap::new(),
     }
 }
 
@@ -144,7 +164,7 @@ pub fn check_module(
     module: &Module,
 ) -> CheckResult {
     let builtins = builtin_modules();
-    let (diagnostics, protocols, _, type_info) =
+    let (diagnostics, protocols, _, type_info, fixed_width_lits) =
         check_one(module_path.to_string(), module, &builtins, &[]);
     CheckResult {
         diagnostics,
@@ -160,6 +180,11 @@ pub fn check_module(
             m
         },
         type_info,
+        fixed_width_lits_by_module: {
+            let mut m = HashMap::new();
+            m.insert(module_path.to_string(), fixed_width_lits);
+            m
+        },
     }
 }
 
@@ -204,7 +229,8 @@ pub fn check_files_from_graph(graph: &ModuleGraph) -> CheckResult {
         .cloned()
         .or_else(|| graph.modules.keys().next().cloned())
         .unwrap_or_default();
-    let (diagnostics, protocols_by_module, type_info_by_module) = check_graph(graph);
+    let (diagnostics, protocols_by_module, type_info_by_module, fixed_width_lits_by_module) =
+        check_graph(graph);
     let protocols = protocols_by_module
         .get(&primary)
         .cloned()
@@ -219,6 +245,7 @@ pub fn check_files_from_graph(graph: &ModuleGraph) -> CheckResult {
         protocols,
         type_info_by_module,
         type_info,
+        fixed_width_lits_by_module,
     }
 }
 
@@ -252,6 +279,8 @@ pub fn check_paths(paths: &[PathBuf]) -> CheckResult {
 }
 
 /// Build a path key for an in-memory or on-disk file.
+///
+/// `lib/std/*` and `lib/nodejs/*` use stable package ids (`std/list`).
 pub fn module_key_for(path: &std::path::Path) -> String {
-    normalize_path_key(path)
+    modules::primary_module_key(path)
 }

@@ -178,7 +178,10 @@ pub fn build_program(input: BuildProgramInput<'_>) -> Result<BuildOutput, EmitEr
 /// User sources: `<out>/<stem>.mjs`. Platform library sources under `lib/`
 /// nest as `<out>/<lib-relative-stem>.mjs` (e.g. `out/nodejs/net.mjs`).
 fn module_output_path(out_dir: &Path, source_path: &Path, module_path: &str) -> PathBuf {
-    let _ = module_path;
+    // Stable package ids (`std/list`, `nodejs/net`) nest under out/.
+    if module_path.starts_with("std/") || module_path.starts_with("nodejs/") {
+        return out_dir.join(format!("{module_path}.mjs"));
+    }
     if let Some(rel) = crate::check::lib_relative_source(source_path) {
         let mut mjs = rel;
         mjs.set_extension("mjs");
@@ -363,8 +366,8 @@ impl<'a> Emitter<'a> {
     fn emit_import(&self, imp: &Import) -> Result<String, EmitError> {
         let path = &imp.path.value;
         // Schemes: `ono:list` → `lib/std/list.ono` when on the build graph
-        // (emitted under `out/std/`). Unit emit / incomplete graphs fall back
-        // to the bundled `runtime/std/*.mjs` copy so import paths still work.
+        // (emitted under `out/std/`). Incomplete graphs fall back to
+        // `lib/runtime/std/*.mjs` (copied to `out/runtime/std/`).
         let importer_key = crate::check::module_key_for(&self.source_path);
         let resolved_key = crate::check::resolve_import_path(&importer_key, path);
         let std_pkg = std_package_key(&resolved_key, path);
@@ -486,16 +489,13 @@ impl<'a> Emitter<'a> {
             let name = js_ident(&ctor.name.name);
             match &ctor.kind {
                 CtorKind::Nullary => {
-                    if multi {
-                        out.push_str(&format!(
-                            "{export}const {name} = __ono.nullaryCtor({});\n",
-                            js_string(&ctor.name.name)
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "{export}const {name} = __ono.freeze({{}});\n"
-                        ));
-                    }
+                    // Always tag nullary ctors (including single-ctor ADTs) so
+                    // match and host shims share one representation.
+                    let _ = multi;
+                    out.push_str(&format!(
+                        "{export}const {name} = __ono.nullaryCtor({});\n",
+                        js_string(&ctor.name.name)
+                    ));
                 }
                 CtorKind::Payload(_) => {
                     out.push_str(&format!(

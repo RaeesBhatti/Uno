@@ -16,6 +16,7 @@ use super::env::{
 };
 use super::error;
 use super::exhaust::{self, ExhaustCtx, ExhaustResult};
+use super::fixed_width::{self, FixedWidthLits};
 use super::modules::{self, ModuleGraph};
 use super::stdlib;
 use super::ty::{
@@ -43,6 +44,8 @@ pub struct Checker<'a> {
     pub protocols: CallProtocols,
     /// Span → type entries for IDE hover (bindings + expressions).
     pub type_entries: Vec<TypeAtEntry>,
+    /// Int literals coerced to fixed-width types (span start → ctor name).
+    pub fixed_width_lits: FixedWidthLits,
     pub builtins: &'a HashMap<String, ModuleBinding>,
     /// Expected error type for `?` propagation (from enclosing Result/Task).
     pub prop_err: Option<Type>,
@@ -94,6 +97,7 @@ impl<'a> Checker<'a> {
             diagnostics: Vec::new(),
             protocols: CallProtocols::new(),
             type_entries: Vec::new(),
+            fixed_width_lits: FixedWidthLits::new(),
             builtins,
             prop_err: None,
             return_ty: None,
@@ -157,6 +161,14 @@ impl<'a> Checker<'a> {
     /// allowed as results. Wrappers are not peeled: only the top-level result
     /// type is checked (`Result<Bool, E>` is OK).
     fn is_pure_proposition(&self, ty: &Type) -> bool {
+        self.is_pure_proposition_rec(ty, &mut std::collections::HashSet::new())
+    }
+
+    fn is_pure_proposition_rec(
+        &self,
+        ty: &Type,
+        visiting: &mut std::collections::HashSet<(String, String)>,
+    ) -> bool {
         let ty = self.prune(ty);
         match ty {
             Type::Bool => true,
@@ -165,13 +177,20 @@ impl<'a> Checker<'a> {
                 ref module,
                 ref args,
             } => {
-                if let Some(info) = self.abstracts.get(&(module.clone(), name.clone())) {
+                let key = (module.clone(), name.clone());
+                if !visiting.insert(key.clone()) {
+                    // Self-equation abstract (`type T = T`): not Bool.
+                    return false;
+                }
+                if let Some(info) = self.abstracts.get(&key) {
                     let mut map = std::collections::HashMap::new();
                     for (param, arg) in info.params.iter().zip(args.iter()) {
                         map.insert(param.clone(), arg.clone());
                     }
                     let underlying = ty::substitute_params(&info.underlying, &map);
-                    return self.is_pure_proposition(&underlying);
+                    let r = self.is_pure_proposition_rec(&underlying, visiting);
+                    visiting.remove(&key);
+                    return r;
                 }
                 if let Some(tb) = self.env.lookup_type(name) {
                     if tb.kind == TypeBindingKind::Abstract {
@@ -180,7 +199,9 @@ impl<'a> Checker<'a> {
                             || tb.home_module.is_empty()
                         {
                             if let Some(und) = &tb.underlying {
-                                return self.is_pure_proposition(und);
+                                let r = self.is_pure_proposition_rec(und, visiting);
+                                visiting.remove(&key);
+                                return r;
                             }
                         }
                     }
@@ -189,7 +210,9 @@ impl<'a> Checker<'a> {
                     if let Some(tb) = mod_bind.type_exports.get(name) {
                         if tb.kind == TypeBindingKind::Abstract {
                             if let Some(und) = &tb.underlying {
-                                return self.is_pure_proposition(und);
+                                let r = self.is_pure_proposition_rec(und, visiting);
+                                visiting.remove(&key);
+                                return r;
                             }
                         }
                     }
@@ -198,11 +221,14 @@ impl<'a> Checker<'a> {
                     if let Some(tb) = mod_bind.type_exports.get(name) {
                         if tb.kind == TypeBindingKind::Abstract {
                             if let Some(und) = &tb.underlying {
-                                return self.is_pure_proposition(und);
+                                let r = self.is_pure_proposition_rec(und, visiting);
+                                visiting.remove(&key);
+                                return r;
                             }
                         }
                     }
                 }
+                visiting.remove(&key);
                 let _ = args;
                 false
             }
@@ -280,8 +306,11 @@ impl<'a> Checker<'a> {
                                 "Int" => Type::Int,
                                 "UInt" => Type::UInt,
                                 "Float" => Type::Float,
+                                "U8" => Type::U8,
+                                "U16" => Type::U16,
+                                "U32" => Type::U32,
+                                "I32" => Type::I32,
                                 "String" => Type::String,
-                                "Bytes" => Type::Bytes,
                                 "Option" => {
                                     let inner = resolved_args
                                         .first()
@@ -307,32 +336,6 @@ impl<'a> Checker<'a> {
                                         .unwrap_or_else(|| self.unifier.fresh_var());
                                     Type::list(inner)
                                 }
-                                "Dict" => {
-                                    let k = resolved_args
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| self.unifier.fresh_var());
-                                    let v = resolved_args
-                                        .get(1)
-                                        .cloned()
-                                        .unwrap_or_else(|| self.unifier.fresh_var());
-                                    self.check_dict_set_key(
-                                        args.first().map(|t| t.span).unwrap_or(te.span),
-                                        &k,
-                                    );
-                                    Type::dict(k, v)
-                                }
-                                "Set" => {
-                                    let inner = resolved_args
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| self.unifier.fresh_var());
-                                    self.check_dict_set_key(
-                                        args.first().map(|t| t.span).unwrap_or(te.span),
-                                        &inner,
-                                    );
-                                    Type::set(inner)
-                                }
                                 "Task" => {
                                     let ok = resolved_args
                                         .first()
@@ -344,13 +347,7 @@ impl<'a> Checker<'a> {
                                         .unwrap_or_else(|| self.unifier.fresh_var());
                                     Type::task(ok, err)
                                 }
-                                "Decoder" => {
-                                    let inner = resolved_args
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| self.unifier.fresh_var());
-                                    Type::decoder(inner)
-                                }
+                                // Decoder lives in `ono:decode` (import), not the prelude.
                                 other => Type::Named {
                                     name: other.into(),
                                     module: b.home_module.clone(),
@@ -373,6 +370,22 @@ impl<'a> Checker<'a> {
                                     ),
                                     hint: None,
                                 });
+                            }
+                            // R-ALIGN-7 / E0811: std `Dict`/`Set` key restrictions.
+                            if name.name == "Dict" {
+                                if let Some(k) = resolved_args.first() {
+                                    self.check_dict_set_key(
+                                        args.first().map(|t| t.span).unwrap_or(te.span),
+                                        k,
+                                    );
+                                }
+                            } else if name.name == "Set" {
+                                if let Some(k) = resolved_args.first() {
+                                    self.check_dict_set_key(
+                                        args.first().map(|t| t.span).unwrap_or(te.span),
+                                        k,
+                                    );
+                                }
                             }
                             Type::Named {
                                 name: name.name.clone(),
@@ -796,6 +809,19 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_abstract(&mut self, abs: &ast::TypeAbstractDecl) {
+        let params: Vec<String> = abs.generics.iter().map(|g| g.name.clone()).collect();
+        // Forward-declare so the RHS can name this type for self-brands
+        // (`export type JsonValue = JsonValue`, `type Decoder<T> = Decoder<T>`).
+        self.env.define_type(
+            abs.name.name.clone(),
+            TypeBinding {
+                kind: TypeBindingKind::Abstract,
+                generics: params.clone(),
+                home_module: self.home.clone(),
+                underlying: None,
+            },
+        );
+
         self.env.push();
         for g in &abs.generics {
             self.env.define_type(
@@ -808,11 +834,41 @@ impl<'a> Checker<'a> {
                 },
             );
         }
-        // Abstract RHS may be a record — that is the naming act (R1 exempt).
+        // Self-brands resolve to Named(this) via the forward binding above;
+        // expand_abstract / is_pure_proposition treat that cycle as opaque.
         let underlying = self.resolve_type(&abs.underlying, RestContext::Flow);
         self.env.pop();
 
-        let params: Vec<String> = abs.generics.iter().map(|g| g.name.clone()).collect();
+        // R-NO-TYPE-EQ: only self-brands are allowed as abstract equations.
+        // Holders use ADTs (`UserId(val: Int)`); variants use `| A | B(...)`.
+        if !is_self_brand_equation(&abs.name.name, &params, &underlying) {
+            self.emit(error::e0633_type_equation(abs.span, &abs.name.name));
+            // Still bind as an opaque self-brand so later refs don't cascade E0300.
+            let opaque = Type::Named {
+                module: self.home.clone(),
+                name: abs.name.name.clone(),
+                args: params.iter().map(|p| Type::Param(p.clone())).collect(),
+            };
+            self.abstracts.insert(
+                (self.home.clone(), abs.name.name.clone()),
+                AbstractInfo {
+                    home_module: self.home.clone(),
+                    params: params.clone(),
+                    underlying: opaque.clone(),
+                },
+            );
+            self.env.define_type(
+                abs.name.name.clone(),
+                TypeBinding {
+                    kind: TypeBindingKind::Abstract,
+                    generics: params,
+                    home_module: self.home.clone(),
+                    underlying: Some(opaque),
+                },
+            );
+            return;
+        }
+
         self.abstracts.insert(
             (self.home.clone(), abs.name.name.clone()),
             AbstractInfo {
@@ -1262,10 +1318,44 @@ impl<'a> Checker<'a> {
                 self.expect(expr.span, &expected, &found);
             }
             _ => {
+                if self.try_fixed_width_int_literal(expr, expected) {
+                    return;
+                }
                 let found = self.synth_expr(expr);
                 self.expect(expr.span, expected, &found);
             }
         }
+    }
+
+    /// Accept `120` / `-1` when expected is `U8`…`I32` and the value is in range.
+    /// Records a wrap for AST rewrite before emit. Returns true if handled.
+    fn try_fixed_width_int_literal(&mut self, expr: &Expr, expected: &Type) -> bool {
+        let expected = self.expand(expected);
+        let expected = self.prune(&expected);
+        let Some((ctor, min, max)) = fixed_width::fixed_width_range(&expected) else {
+            return false;
+        };
+        let Some((value, span)) = fixed_width::int_literal_value(expr) else {
+            return false;
+        };
+        if value < min || value > max {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span,
+                message: format!(
+                    "integer literal `{value}` is outside the range of `{ctor}` ({min}…{max})"
+                ),
+                hint: Some(format!(
+                    "use a literal in {min}…{max}, or `{ctor}.fromInt` for non-literal values"
+                )),
+            });
+            // Still record as expected type so later uses don't cascade.
+            self.record_type_at(expr.span, &expected, None);
+            return true;
+        }
+        // Language carrier: runtime is the number itself (no wrap map).
+        self.record_type_at(expr.span, &expected, None);
+        true
     }
 
     pub fn synth_expr(&mut self, expr: &Expr) -> Type {
@@ -1332,9 +1422,12 @@ impl<'a> Checker<'a> {
                     let _ = self.synth_expr(inner);
                     return Type::Never;
                 }
-                let t = self.synth_expr(inner);
                 match self.return_ty.clone() {
+                    Some(expected) if self.try_fixed_width_int_literal(inner, &expected) => {
+                        return Type::Never;
+                    }
                     Some(expected) => {
+                        let t = self.synth_expr(inner);
                         if self
                             .unifier
                             .unify(&expected, &t, &self.home, &self.abstracts)
@@ -1361,6 +1454,15 @@ impl<'a> Checker<'a> {
                 Type::Never
             }
             ExprKind::Produce(inner) => {
+                let expected_fw = self.produce_stack.last().map(|f| f.expected.clone());
+                if let Some(expected) = expected_fw {
+                    if self.try_fixed_width_int_literal(inner, &expected) {
+                        if let Some(frame) = self.produce_stack.last_mut() {
+                            frame.used = true;
+                        }
+                        return Type::Never;
+                    }
+                }
                 let t = self.synth_expr(inner);
                 match self.produce_stack.last_mut() {
                     Some(frame) => {
@@ -3569,10 +3671,23 @@ pub fn check_one(
     module: &Module,
     builtins: &HashMap<String, ModuleBinding>,
     prebound: &[(String, ModuleBinding)],
-) -> (Vec<Diagnostic>, CallProtocols, ModuleBinding, TypeInfo) {
-    let (diags, protocols, exports, type_info, _adts, _abstracts) =
-        check_one_with_shared(home, module, builtins, prebound, &AdtTable::new(), &AbstractTable::new());
-    (diags, protocols, exports, type_info)
+) -> (
+    Vec<Diagnostic>,
+    CallProtocols,
+    ModuleBinding,
+    TypeInfo,
+    FixedWidthLits,
+) {
+    let (diags, protocols, exports, type_info, _adts, _abstracts, fixed_width_lits) =
+        check_one_with_shared(
+            home,
+            module,
+            builtins,
+            prebound,
+            &AdtTable::new(),
+            &AbstractTable::new(),
+        );
+    (diags, protocols, exports, type_info, fixed_width_lits)
 }
 
 fn check_one_with_shared(
@@ -3589,6 +3704,7 @@ fn check_one_with_shared(
     TypeInfo,
     AdtTable,
     AbstractTable,
+    FixedWidthLits,
 ) {
     let mut checker = Checker::new(home.clone(), builtins);
     // Seed with dependency definitions so `match` on imported ADTs is exhaustive
@@ -3612,6 +3728,7 @@ fn check_one_with_shared(
         type_info,
         checker.adts,
         checker.abstracts,
+        checker.fixed_width_lits,
     )
 }
 
@@ -3622,10 +3739,12 @@ pub fn check_graph(
     Vec<Diagnostic>,
     HashMap<String, CallProtocols>,
     HashMap<String, TypeInfo>,
+    HashMap<String, FixedWidthLits>,
 ) {
     let mut all_diags = graph.diagnostics.clone();
     let mut all_protocols = HashMap::new();
     let mut all_type_info = HashMap::new();
+    let mut all_fixed_width = HashMap::new();
     let mut checked_exports: HashMap<String, ModuleBinding> = HashMap::new();
     // Shared across the graph: ADT/abstract tables keyed by (home_module, name).
     // Without this, a consumer matching an imported ADT only has local ctors and
@@ -3674,14 +3793,15 @@ pub fn check_graph(
                 }
             }
         }
-        let (diags, protocols, exports, type_info, adts, abstracts) = check_one_with_shared(
-            key.clone(),
-            &loaded.module,
-            &graph.builtins,
-            &prebound,
-            &shared_adts,
-            &shared_abstracts,
-        );
+        let (diags, protocols, exports, type_info, adts, abstracts, fixed_width_lits) =
+            check_one_with_shared(
+                key.clone(),
+                &loaded.module,
+                &graph.builtins,
+                &prebound,
+                &shared_adts,
+                &shared_abstracts,
+            );
         // Merge this module's definitions for dependents.
         for (k, v) in adts {
             shared_adts.insert(k, v);
@@ -3692,13 +3812,29 @@ pub fn check_graph(
         all_diags.extend(diags);
         all_protocols.insert(key.clone(), protocols);
         all_type_info.insert(key.clone(), type_info);
+        all_fixed_width.insert(key.clone(), fixed_width_lits);
         checked_exports.insert(key, exports);
     }
 
-    (all_diags, all_protocols, all_type_info)
+    (all_diags, all_protocols, all_type_info, all_fixed_width)
 }
 
 /// R-MATCH-IDENTITY: arm rebuilds exactly what the pattern bound.
+/// True for `type T = T` / `type T<A, B> = T<A, B>` (opaque self-brand).
+fn is_self_brand_equation(type_name: &str, params: &[String], underlying: &Type) -> bool {
+    match underlying {
+        Type::Named { name, args, .. } if name == type_name && args.len() == params.len() => {
+            if params.is_empty() {
+                return true;
+            }
+            args.iter().zip(params.iter()).all(|(arg, param)| {
+                matches!(arg, Type::Param(p) if p == param)
+            })
+        }
+        _ => false,
+    }
+}
+
 fn arm_is_identity(arm: &MatchArm) -> bool {
     if arm.guard.is_some() {
         return false;

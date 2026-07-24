@@ -129,6 +129,8 @@ pub enum Code {
     E0631,
     /// Anonymous record in a rest position (§3.2 R1–R3).
     E0632,
+    /// Type equation to another type banned — use an ADT holder or self-brand (R-NO-TYPE-EQ).
+    E0633,
     /// Wrong or unlabeled argument at a declared-function call (§5.1 E0711).
     E0711,
     /// Missing required label at a declared-function call (§5.1).
@@ -200,6 +202,7 @@ impl Code {
             Code::E0601 => "E0601",
             Code::E0631 => "E0631",
             Code::E0632 => "E0632",
+            Code::E0633 => "E0633",
             Code::E0711 => "E0711",
             Code::E0712 => "E0712",
             Code::E0713 => "E0713",

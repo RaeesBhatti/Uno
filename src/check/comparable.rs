@@ -4,6 +4,8 @@
 //! functions and `Task` are never comparable; abstract
 //! types inherit the underlying type's capability.
 
+use std::collections::HashSet;
+
 use super::ty::{
     AbstractTable, AdtTable, CtorShape, Type, Unifier,
 };
@@ -48,9 +50,12 @@ fn check_at(
         Type::Bool
         | Type::Int
         | Type::UInt
+        | Type::U8
+        | Type::U16
+        | Type::U32
+        | Type::I32
         | Type::Float
         | Type::String
-        | Type::Bytes
         | Type::Void
         | Type::Never
         | Type::Param(_)
@@ -184,22 +189,50 @@ pub fn is_legal_dict_set_key(
     home: &str,
     abstracts: &AbstractTable,
 ) -> bool {
+    is_legal_dict_set_key_rec(ty, unifier, home, abstracts, &mut HashSet::new())
+}
+
+fn is_legal_dict_set_key_rec(
+    ty: &Type,
+    unifier: &Unifier,
+    home: &str,
+    abstracts: &AbstractTable,
+    visiting: &mut HashSet<(String, String)>,
+) -> bool {
     let ty = unifier.expand_abstract(ty, home, abstracts);
     let ty = unifier.prune(&ty);
     match ty {
-        Type::Int | Type::UInt | Type::String | Type::Bool => true,
+        Type::Int
+        | Type::UInt
+        | Type::U8
+        | Type::U16
+        | Type::U32
+        | Type::I32
+        | Type::String
+        | Type::Bool => true,
         Type::Named {
             ref name,
             ref module,
             ref args,
         } => {
-            if let Some(info) = abstracts.get(&(module.clone(), name.clone())) {
+            let key = (module.clone(), name.clone());
+            if !visiting.insert(key.clone()) {
+                // Self-equation brand (e.g. `type Bytes = Bytes`) is not a key type.
+                return false;
+            }
+            if let Some(info) = abstracts.get(&key) {
                 let mut map = std::collections::HashMap::new();
                 for (param, arg) in info.params.iter().zip(args.iter()) {
                     map.insert(param.clone(), arg.clone());
                 }
                 let underlying = super::ty::substitute_params(&info.underlying, &map);
-                return is_legal_dict_set_key(&underlying, unifier, home, abstracts);
+                return is_legal_dict_set_key_rec(
+                    &underlying,
+                    unifier,
+                    home,
+                    abstracts,
+                    visiting,
+                );
             }
             false
         }

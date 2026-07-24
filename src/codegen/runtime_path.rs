@@ -1,4 +1,9 @@
 //! Runtime root resolution and copy into the build output directory (R-M6-2).
+//!
+//! Source layout: `lib/runtime/` next to `lib/std/` and `lib/nodejs/`.
+//! Build layout:  `out/runtime/` next to `out/std/` and `out/nodejs/`.
+//! Hand-written shims use ordinary relative ESM (`../runtime/ono_runtime.mjs`);
+//! the compiler does not rewrite those imports — only preserves the layout.
 
 use std::path::{Path, PathBuf};
 
@@ -8,19 +13,18 @@ pub const DEFAULT_OUT_DIR: &str = "dist";
 /// How emitted modules locate `runtime/` (copied under out, or absolute).
 #[derive(Debug, Clone)]
 pub struct RuntimeLayout {
-    /// Absolute path to the source runtime tree (contains `std/`, `web/`, …).
+    /// Absolute path to the source runtime tree (`lib/runtime`, …).
     pub source_root: PathBuf,
-    /// Absolute path where runtime is available for node imports after build
-    /// (`out/runtime` when copied).
+    /// Absolute path where runtime is available after build (`out/runtime`).
     pub out_runtime: PathBuf,
 }
 
-/// Resolve the compiler's bundled runtime directory.
+/// Resolve the compiler's bundled runtime directory (`lib/runtime`).
 ///
 /// Order:
-/// 1. `ONO_RUNTIME` env var when set and valid
-/// 2. `CARGO_MANIFEST_DIR/runtime` (dev / `cargo test`)
-/// 3. Directory next to the running executable: `../runtime` or `./runtime`
+/// 1. `ONO_RUNTIME` when set and valid
+/// 2. `CARGO_MANIFEST_DIR/lib/runtime` (dev / `cargo test`)
+/// 3. Next to the executable: `lib/runtime`, `../lib/runtime`, `./runtime`
 pub fn resolve_runtime_root() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("ONO_RUNTIME") {
         let path = PathBuf::from(&p);
@@ -31,18 +35,18 @@ pub fn resolve_runtime_root() -> Result<PathBuf, String> {
             "ONO_RUNTIME is set but is not a valid runtime root: {p}"
         ));
     }
-    // Dev: workspace root next to Cargo.toml.
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime");
     if is_runtime_dir(&manifest) {
         return Ok(std::fs::canonicalize(&manifest).unwrap_or(manifest));
     }
-    // Binary-adjacent: try next to current_exe.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             for candidate in [
+                dir.join("lib/runtime"),
+                dir.join("../lib/runtime"),
+                dir.join("../../lib/runtime"),
                 dir.join("runtime"),
                 dir.join("../runtime"),
-                dir.join("../../runtime"),
             ] {
                 if is_runtime_dir(&candidate) {
                     return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
@@ -51,13 +55,12 @@ pub fn resolve_runtime_root() -> Result<PathBuf, String> {
         }
     }
     Err(
-        "cannot locate Ono runtime/ directory; set ONO_RUNTIME or run from the workspace"
-            .into(),
+        "cannot locate lib/runtime/; set ONO_RUNTIME or run from the workspace".into(),
     )
 }
 
 fn is_runtime_dir(path: &Path) -> bool {
-    path.join("ono_runtime.mjs").is_file() && path.join("std").is_dir()
+    path.join("ono_runtime.mjs").is_file()
 }
 
 /// Copy the entire runtime tree into `out_dir/runtime`.
@@ -85,15 +88,14 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
         } else if ty.is_file() {
             std::fs::copy(&from, &to)?;
         }
-        // Skip symlinks / special files.
     }
     Ok(())
 }
 
 /// Relative ESM import path from an emitted module file to a runtime module.
 ///
-/// `from_file` is the absolute path of the `.mjs` being emitted.
-/// `runtime_mod` is e.g. `std/list` (no extension).
+/// Used only for **compiler-emitted** imports. Hand-written shims use fixed
+/// relative paths in source; they are not rewritten.
 pub(crate) fn import_path_to_runtime(from_file: &Path, out_runtime: &Path, runtime_mod: &str) -> String {
     let from_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
     let target = out_runtime.join(format!("{runtime_mod}.mjs"));
@@ -116,20 +118,15 @@ fn ensure_relative_prefix(rel: &str) -> String {
     }
 }
 
-/// Minimal relative path from `from_dir` to `to` (both absolute preferred).
 fn pathdiff_relative(from_dir: &Path, to: &Path) -> String {
-    let from = std::fs::canonicalize(from_dir)
-        .unwrap_or_else(|_| from_dir.to_path_buf());
+    let from = std::fs::canonicalize(from_dir).unwrap_or_else(|_| from_dir.to_path_buf());
     let to = if to.exists() {
         std::fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf())
+    } else if let (Some(parent), Some(name)) = (to.parent(), to.file_name()) {
+        let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        parent.join(name)
     } else {
-        // Target may not exist yet; canonicalize parent + join name.
-        if let (Some(parent), Some(name)) = (to.parent(), to.file_name()) {
-            let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-            parent.join(name)
-        } else {
-            to.to_path_buf()
-        }
+        to.to_path_buf()
     };
 
     let from_comps: Vec<_> = from.components().collect();

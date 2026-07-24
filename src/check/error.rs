@@ -64,8 +64,26 @@ pub fn e0631_single_ctor_payload(span: Span, type_name: &str) -> Diagnostic {
     Diagnostic {
         code: Code::E0631,
         span,
-        message: "a single-constructor type with an unnamed payload adds a wrapper where the language has a wall".into(),
-        hint: Some(format!("type {type_name} = Int   (§3.4 abstract type)")),
+        message: "a single-constructor type with an unnamed payload needs a field name".into(),
+        hint: Some(format!(
+            "type {type_name} = {type_name}(val: Int)  — name the payload field"
+        )),
+    }
+}
+
+/// `type A = B` where `B` is another type (not a self-brand, not an ADT).
+pub fn e0633_type_equation(span: Span, type_name: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0633,
+        span,
+        message: format!(
+            "type `{type_name}` cannot be defined as an equation to another type"
+        ),
+        hint: Some(format!(
+            "use an ADT holder (`type {type_name} = {type_name}(val: Int)`), \
+             variants (`type {type_name} = | A | B(x: Int)`), \
+             or a self-brand (`type {type_name} = {type_name}`) for host opaques"
+        )),
     }
 }
 

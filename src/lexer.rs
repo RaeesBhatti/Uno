@@ -613,7 +613,10 @@ impl<'a> Lexer<'a> {
                         "Float literal `{}` overflows to Infinity",
                         truncate_lexeme(&cleaned)
                     ),
-                    Some("there are no Infinity literals; use `float.infinity` (§3.1)".into()),
+                    Some(
+                        "Float is finite only (R-FLOAT-FINITE); there are no Infinity/NaN literals"
+                            .into(),
+                    ),
                 ),
             }
         } else {
@@ -1556,7 +1559,12 @@ mod tests {
     fn float_overflow_to_infinity_rejected() {
         let d = diags("1e999");
         assert_eq!(d[0].code, Code::E0007);
-        assert!(d[0].hint.as_deref().unwrap().contains("float.infinity"));
+        assert!(
+            d[0].hint
+                .as_deref()
+                .unwrap()
+                .contains("finite")
+        );
     }
 
     #[test]

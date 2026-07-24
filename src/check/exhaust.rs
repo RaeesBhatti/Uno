@@ -114,12 +114,15 @@ fn covers(
                 Err(missing)
             }
         }
-        Type::UInt | Type::Bytes => {
-            // Infinite domains like Int — only a catch-all exhausts.
-            Err(vec!["_".into()])
-        }
-        Type::Int | Type::String | Type::Float => {
-            // Infinite (or IEEE) domains — only a catch-all exhausts.
+        Type::Int
+        | Type::UInt
+        | Type::U8
+        | Type::U16
+        | Type::U32
+        | Type::I32
+        | Type::String
+        | Type::Float => {
+            // Infinite (or IEEE / large fixed) domains — only a catch-all exhausts.
             Err(vec!["_".into()])
         }
         Type::Never => Ok(()),
@@ -202,7 +205,7 @@ fn covers(
                     let elem = args.first().cloned().unwrap_or(Type::Never);
                     cover_list(&elem, &flat, ctx, depth)
                 }
-                "Task" | "Dict" | "Set" | "Decoder" | "JsonValue" => {
+                "Task" | "Dict" | "Set" | "Decoder" | "JsonValue" | "Bytes" => {
                     Err(vec!["_".into()])
                 }
                 _ => {

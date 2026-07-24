@@ -3,7 +3,7 @@
 //! One schema for checker-internal types. Invalid combinations (e.g. Never in
 //! user annotations) are rejected at resolve time rather than constructed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Identity of a unification variable (fresh per instantiation site).
@@ -22,8 +22,12 @@ pub enum Type {
     UInt,
     Float,
     String,
-    /// Contiguous bytes (JS `Uint8Array`).
-    Bytes,
+    /// Fixed-width language carriers (R-FIXED-WIDTH): distinct from `Int`,
+    /// runtime is still a JS number — not an ADT wrapper over `Int`.
+    U8,
+    U16,
+    U32,
+    I32,
     /// Unit type — sole value `void` (R-VOID). Empty success / no payload.
     Void,
     Never,
@@ -47,59 +51,75 @@ pub enum Type {
 }
 
 impl Type {
+    /// `Option[T]` owned by `std/option` (R-STD-INTRINSIC).
     pub fn option(inner: Type) -> Type {
         Type::Named {
             name: "Option".into(),
-            module: String::new(),
+            module: super::intrinsics::OPTION_MODULE.into(),
             args: vec![inner],
         }
     }
 
+    /// `Result[T, E]` owned by `std/result`.
     pub fn result(ok: Type, err: Type) -> Type {
         Type::Named {
             name: "Result".into(),
-            module: String::new(),
+            module: super::intrinsics::RESULT_MODULE.into(),
             args: vec![ok, err],
         }
     }
 
+    /// `List[T]` — language sequence type, keyed as `std/list` for ops package.
     pub fn list(inner: Type) -> Type {
         Type::Named {
             name: "List".into(),
-            module: String::new(),
+            module: super::intrinsics::LIST_MODULE.into(),
             args: vec![inner],
         }
     }
 
+    /// `Task[T, E]` owned by `std/task` (async/await).
     pub fn task(ok: Type, err: Type) -> Type {
         Type::Named {
             name: "Task".into(),
-            module: String::new(),
+            module: super::intrinsics::TASK_MODULE.into(),
             args: vec![ok, err],
         }
     }
 
+    /// Library `Dict` — prefer `ono:dict`; key left empty only for legacy tests.
     pub fn dict(key: Type, value: Type) -> Type {
         Type::Named {
             name: "Dict".into(),
-            module: String::new(),
+            module: "std/dict".into(),
             args: vec![key, value],
         }
     }
 
+    /// Library `Set` — prefer `ono:set`.
     pub fn set(inner: Type) -> Type {
         Type::Named {
             name: "Set".into(),
-            module: String::new(),
+            module: "std/set".into(),
             args: vec![inner],
         }
     }
 
+    /// `Decoder[T]` owned by `std/decode` (import from `ono:decode`).
     pub fn decoder(inner: Type) -> Type {
         Type::Named {
             name: "Decoder".into(),
-            module: String::new(),
+            module: super::intrinsics::DECODE_MODULE.into(),
             args: vec![inner],
+        }
+    }
+
+    /// `Bytes` owned by `std/bytes` (import from `ono:bytes`).
+    pub fn bytes() -> Type {
+        Type::Named {
+            name: "Bytes".into(),
+            module: super::intrinsics::BYTES_MODULE.into(),
+            args: vec![],
         }
     }
 
@@ -172,7 +192,10 @@ impl fmt::Display for Type {
             Type::UInt => write!(f, "UInt"),
             Type::Float => write!(f, "Float"),
             Type::String => write!(f, "String"),
-            Type::Bytes => write!(f, "Bytes"),
+            Type::U8 => write!(f, "U8"),
+            Type::U16 => write!(f, "U16"),
+            Type::U32 => write!(f, "U32"),
+            Type::I32 => write!(f, "I32"),
             Type::Void => write!(f, "void"),
             Type::Never => write!(f, "Never"),
             Type::Param(n) => write!(f, "{n}"),
@@ -270,6 +293,18 @@ impl Unifier {
 
     /// Expand abstract types whose home module is `home` (equation in scope).
     pub fn expand_abstract(&self, ty: &Type, home: &str, abstracts: &AbstractTable) -> Type {
+        self.expand_abstract_rec(ty, home, abstracts, &mut HashSet::new())
+    }
+
+    /// Expand home-module abstract equations. `visiting` breaks self-referential
+    /// cycles such as `type JsonValue = JsonValue` (otherwise stack overflow).
+    fn expand_abstract_rec(
+        &self,
+        ty: &Type,
+        home: &str,
+        abstracts: &AbstractTable,
+        visiting: &mut HashSet<(String, String)>,
+    ) -> Type {
         let ty = self.prune(ty);
         match ty {
             Type::Named {
@@ -277,14 +312,26 @@ impl Unifier {
                 ref module,
                 ref args,
             } => {
-                if let Some(info) = abstracts.get(&(module.clone(), name.clone())) {
+                let key = (module.clone(), name.clone());
+                if let Some(info) = abstracts.get(&key) {
                     if info.home_module == home {
+                        if !visiting.insert(key.clone()) {
+                            // Cycle: leave the named abstract opaque.
+                            return Type::Named {
+                                name: name.clone(),
+                                module: module.clone(),
+                                args: args.clone(),
+                            };
+                        }
                         let mut map = HashMap::new();
                         for (param, arg) in info.params.iter().zip(args.iter()) {
                             map.insert(param.clone(), arg.clone());
                         }
                         let underlying = substitute_params(&info.underlying, &map);
-                        return self.expand_abstract(&underlying, home, abstracts);
+                        let expanded =
+                            self.expand_abstract_rec(&underlying, home, abstracts, visiting);
+                        visiting.remove(&key);
+                        return expanded;
                     }
                 }
                 Type::Named {
@@ -292,22 +339,22 @@ impl Unifier {
                     module: module.clone(),
                     args: args
                         .iter()
-                        .map(|a| self.expand_abstract(a, home, abstracts))
+                        .map(|a| self.expand_abstract_rec(a, home, abstracts, visiting))
                         .collect(),
                 }
             }
             Type::Record(fields) => Type::Record(
                 fields
                     .into_iter()
-                    .map(|(n, t)| (n, self.expand_abstract(&t, home, abstracts)))
+                    .map(|(n, t)| (n, self.expand_abstract_rec(&t, home, abstracts, visiting)))
                     .collect(),
             ),
             Type::Function { params, ret } => Type::Function {
                 params: params
                     .into_iter()
-                    .map(|p| self.expand_abstract(&p, home, abstracts))
+                    .map(|p| self.expand_abstract_rec(&p, home, abstracts, visiting))
                     .collect(),
-                ret: Box::new(self.expand_abstract(&ret, home, abstracts)),
+                ret: Box::new(self.expand_abstract_rec(&ret, home, abstracts, visiting)),
             },
             other => other,
         }
@@ -336,7 +383,10 @@ impl Unifier {
             | (Type::UInt, Type::UInt)
             | (Type::Float, Type::Float)
             | (Type::String, Type::String)
-            | (Type::Bytes, Type::Bytes)
+            | (Type::U8, Type::U8)
+            | (Type::U16, Type::U16)
+            | (Type::U32, Type::U32)
+            | (Type::I32, Type::I32)
             | (Type::Void, Type::Void) => Ok(()),
             (Type::Param(x), Type::Param(y)) if x == y => Ok(()),
             (Type::Record(fs), Type::Record(gs)) => {
@@ -387,11 +437,13 @@ impl Unifier {
                     args: a2,
                 },
             ) => {
-                // Ambient builtins share the empty module key; treat name+arity
-                // equality for ambient/builtin types, and module+name for user types.
-                let same = if (m1.is_empty() || m2.is_empty())
-                    && is_ambient_type_name(&n1)
-                    && is_ambient_type_name(&n2)
+                // Std intrinsic types unify by name when both modules are the
+                // canonical package (or legacy empty key during migration).
+                let same = if n1 == n2 && super::intrinsics::is_std_intrinsic_type_name(&n1) {
+                    intrinsic_modules_compatible(&m1, &m2, &n1)
+                } else if (m1.is_empty() || m2.is_empty())
+                    && is_language_scalar_name(&n1)
+                    && is_language_scalar_name(&n2)
                 {
                     n1 == n2
                 } else {
@@ -437,27 +489,21 @@ fn occurs(var: TypeVar, ty: &Type, u: &Unifier) -> bool {
     }
 }
 
-fn is_ambient_type_name(name: &str) -> bool {
+/// Language scalar / non-std Named leftovers that still use empty module keys.
+fn is_language_scalar_name(name: &str) -> bool {
     matches!(
         name,
-        "Bool"
-            | "Int"
-            | "UInt"
-            | "Float"
-            | "String"
-            | "Bytes"
-            | "Never"
-            | "Option"
-            | "Result"
-            | "List"
-            | "Dict"
-            | "Set"
-            | "Task"
-
-            | "Decoder"
-            | "JsonValue"
-            | "DecodeError"
+        "Bool" | "Int" | "UInt" | "Float" | "String" | "Never"
     )
+}
+
+fn intrinsic_modules_compatible(m1: &str, m2: &str, name: &str) -> bool {
+    if m1 == m2 {
+        return true;
+    }
+    // Legacy empty home unifies with the canonical package id.
+    let canon = super::intrinsics::module_for_intrinsic_type(name).unwrap_or("");
+    (m1.is_empty() && m2 == canon) || (m2.is_empty() && m1 == canon)
 }
 
 /// Abstract-type definition table keyed by `(home_module, name)`.
@@ -602,6 +648,34 @@ mod tests {
             ("x".into(), Type::Int),
         ]);
         assert!(u.unify(&a, &b, "", &abstracts).is_ok());
+    }
+
+    #[test]
+    fn expand_self_equation_stops() {
+        let abstracts = {
+            let mut abstracts = AbstractTable::new();
+            abstracts.insert(
+                ("".into(), "Bogus".into()),
+                AbstractInfo {
+                    home_module: "".into(),
+                    params: vec![],
+                    underlying: Type::Named {
+                        name: "Bogus".into(),
+                        module: "".into(),
+                        args: vec![],
+                    },
+                },
+            );
+            abstracts
+        };
+        let u = Unifier::new();
+        let t = Type::Named {
+            name: "Bogus".into(),
+            module: "".into(),
+            args: vec![],
+        };
+        let e = u.expand_abstract(&t, "", &abstracts);
+        assert_eq!(e, t);
     }
 
     #[test]

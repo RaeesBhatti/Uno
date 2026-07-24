@@ -13,7 +13,10 @@ use super::stdlib;
 
 /// One loaded source module (user file or already-parsed).
 pub struct LoadedModule {
+    /// Stable module identity (`std/list`, absolute `file:` path, …).
     pub path_key: String,
+    /// Filesystem path used to read the source (and sibling shims).
+    pub source_path: PathBuf,
     pub file: SourceFile,
     pub module: Module,
     pub parse_diagnostics: Vec<Diagnostic>,
@@ -60,9 +63,10 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
 
     // Parse all primary inputs first.
     for input in inputs {
-        let path_key = normalize_path_key(&input.path);
+        let path_key = primary_module_key(&input.path);
         match load_from_text(
             path_key.clone(),
+            input.path.clone(),
             input.file_id,
             input.display_name,
             input.text,
@@ -121,12 +125,24 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
                 }
             }
             // Filesystem: `ono:` / `nodejs:` under lib/, or user `file:`.
-            let path = PathBuf::from(&resolved);
-            match std::fs::read_to_string(&path) {
+            // Package keys are stable ids (`std/list`); load content from lib root.
+            let file_path = match &spec {
+                ImportSpec::Std(_) | ImportSpec::Platform(_) => {
+                    resolve_lib_package_file(&resolved).unwrap_or_else(|| PathBuf::from(&resolved))
+                }
+                _ => PathBuf::from(&resolved),
+            };
+            match std::fs::read_to_string(&file_path) {
                 Ok(text) => {
                     let file_id = FileId(modules.len() as u32 + 1);
-                    let display = path.as_os_str().to_os_string();
-                    match load_from_text(resolved.clone(), file_id, display, text) {
+                    let display = file_path.as_os_str().to_os_string();
+                    match load_from_text(
+                        resolved.clone(),
+                        file_path.clone(),
+                        file_id,
+                        display,
+                        text,
+                    ) {
                         Ok(loaded) => {
                             diagnostics.extend(loaded.parse_diagnostics.iter().cloned());
                             modules.insert(resolved.clone(), loaded);
@@ -174,6 +190,7 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
 
 fn load_from_text(
     path_key: String,
+    source_path: PathBuf,
     file_id: FileId,
     display_name: std::ffi::OsString,
     text: String,
@@ -202,6 +219,7 @@ fn load_from_text(
         let diags = lexed.diagnostics().to_vec();
         return Ok(LoadedModule {
             path_key,
+            source_path,
             file,
             module: Module {
                 imports: vec![],
@@ -213,6 +231,7 @@ fn load_from_text(
     match parser::parse(&file, lexed) {
         Ok(parsed) => Ok(LoadedModule {
             path_key,
+            source_path,
             file,
             module: parsed.module().clone(),
             parse_diagnostics: parsed.diagnostics().to_vec(),
@@ -341,17 +360,14 @@ fn import_path_is_allowed(import_path: &str) -> bool {
 /// Resolve an import path to a stable module path key.
 ///
 /// Written form uses schemes (`ono:list`, `nodejs:net`, `file:./http.ono`).
-/// Resolved keys are filesystem paths for `ono:` / `nodejs:` packages under `lib/`.
+///
+/// **R-STD-INTRINSIC:** `ono:` and `nodejs:` packages use **stable package ids**
+/// as keys (`std/list`, `nodejs/net`) — not absolute filesystem paths — so type
+/// home modules match syntax wiring and stay independent of `ONO_LIB` layout.
+/// `file:` imports still resolve to filesystem path keys.
 pub fn resolve_import_path(importer_key: &str, import_path: &str) -> String {
     match parse_import_spec(import_path) {
-        Ok(ImportSpec::Std(pkg)) | Ok(ImportSpec::Platform(pkg)) => {
-            if let Some(lib_file) = resolve_lib_package_file(&pkg) {
-                normalize_path_key(&lib_file)
-            } else {
-                // Fall back to package id so missing-lib diagnostics stay clear.
-                pkg
-            }
-        }
+        Ok(ImportSpec::Std(pkg)) | Ok(ImportSpec::Platform(pkg)) => pkg,
         Ok(ImportSpec::File(path_spec)) => {
             // Extension is required by `parse_import_spec` (`.ono`).
             let importer = Path::new(importer_key);
@@ -365,6 +381,30 @@ pub fn resolve_import_path(importer_key: &str, import_path: &str) -> String {
             normalize_path_key(&base.join(format!("{import_path}.ono")))
         }
     }
+}
+
+/// Path key for a primary source file: `lib/std/foo.ono` → `std/foo`, else normalize.
+pub fn primary_module_key(path: &Path) -> String {
+    if let Some(rel) = lib_relative_source(path) {
+        let s = rel.to_string_lossy();
+        if let Some(stem) = s.strip_suffix(".ono") {
+            if stem.starts_with("std/") || stem.starts_with("nodejs/") {
+                return stem.to_string();
+            }
+        }
+    }
+    // Also match non-canonicalized paths under a known lib root.
+    if let Some(root) = lib_root() {
+        if let Ok(rel) = path.strip_prefix(&root) {
+            let s = rel.to_string_lossy();
+            if let Some(stem) = s.strip_suffix(".ono") {
+                if stem.starts_with("std/") || stem.starts_with("nodejs/") {
+                    return stem.to_string();
+                }
+            }
+        }
+    }
+    normalize_path_key(path)
 }
 
 /// True when the **resolved** key / package id is a platform library (`nodejs/…`).

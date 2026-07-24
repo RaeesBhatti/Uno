@@ -1,21 +1,21 @@
 //! Portable `ono:*` packages load from `lib/std/*.ono` (R-STD-ONO).
 //!
-//! Ambient prelude types/constructors (`Option`, `Some`, `List`, …) remain
-//! installed here. Residual [`builtin_modules`] is empty — signatures come
-//! from typechecking the `.ono` sources on the module graph.
+//! **R-STD-INTRINSIC:** syntax-wired types (`Option`, `Result`, `Task`, `List`)
+//! are re-exported into the root scope with `home_module` = their std package
+//! id (same identity as the package, not a parallel definition).
+//! `Decoder` / `Dict` / `Set` are normal packages — authors import them.
 
 use std::collections::HashMap;
 
 use super::env::{
     CtorBinding, CtorBindingKind, ModuleBinding, TypeBinding, TypeBindingKind, ValueBinding,
 };
+use super::intrinsics::{
+    LIST_MODULE, OPTION_MODULE, RESULT_MODULE, TASK_MODULE,
+};
 use super::ty::Type;
 
 /// Residual signature-only packages (empty after R-STD-ONO).
-///
-/// Portable `ono:*` packages load from `lib/std/*.ono`. Ambient prelude types
-/// and constructors remain in [`install_prelude`]. Host I/O is `nodejs:*` /
-/// user `extern` (R-NO-HOST-STD), not `ono:`.
 pub fn builtin_modules() -> HashMap<String, ModuleBinding> {
     HashMap::new()
 }
@@ -24,47 +24,57 @@ fn t_param(name: &str) -> Type {
     Type::Param(name.into())
 }
 
-/// Ambient prelude type names (always in scope).
+/// Names available in every module without an import.
+///
+/// Scalars and list syntax; plus `Option` / `Result` / `Task` (and their
+/// constructors) so `try`, `await`, and option operators work out of the box.
+/// Package types such as `Dict` and `Decoder` are not listed here.
 pub fn install_prelude(
     types: &mut HashMap<String, TypeBinding>,
     ctors: &mut HashMap<String, CtorBinding>,
     values: &mut HashMap<String, ValueBinding>,
 ) {
-    for (name, kind) in [
-        ("Bool", TypeBindingKind::Builtin),
-        ("Int", TypeBindingKind::Builtin),
-        ("UInt", TypeBindingKind::Builtin),
-        ("Float", TypeBindingKind::Builtin),
-        ("String", TypeBindingKind::Builtin),
-        ("Bytes", TypeBindingKind::Builtin),
-        ("Option", TypeBindingKind::Builtin),
-        ("Result", TypeBindingKind::Builtin),
-        ("List", TypeBindingKind::Builtin),
-        ("Dict", TypeBindingKind::Builtin),
-        ("Set", TypeBindingKind::Builtin),
-        ("Task", TypeBindingKind::Builtin),
-
-        ("Decoder", TypeBindingKind::Builtin),
+    // Pure language carriers (no std package owns these types).
+    // `Bytes` lives in `ono:bytes` (not always in scope).
+    // Scalars + fixed-width carriers (R-FIXED-WIDTH). Not ADT wrappers.
+    for name in [
+        "Bool", "Int", "UInt", "Float", "String", "U8", "U16", "U32", "I32",
     ] {
-        let generics = match name {
-            "Option" | "List" | "Set" | "Decoder" => vec!["T".into()],
-            "Result" | "Task" | "Dict" => vec!["T".into(), "E".into()],
-            _ => vec![],
-        };
-        // Dict uses K,V
-        let generics = if name == "Dict" {
-            vec!["K".into(), "V".into()]
-        } else if name == "Result" || name == "Task" {
-            vec!["T".into(), "E".into()]
-        } else {
-            generics
-        };
         types.insert(
             name.into(),
             TypeBinding {
-                kind,
-                generics,
+                kind: TypeBindingKind::Builtin,
+                generics: vec![],
                 home_module: String::new(),
+                underlying: None,
+            },
+        );
+    }
+
+    // List: language literal/pattern type; ops live in `ono:list`.
+    types.insert(
+        "List".into(),
+        TypeBinding {
+            kind: TypeBindingKind::Builtin,
+            generics: vec!["T".into()],
+            home_module: LIST_MODULE.into(),
+            underlying: None,
+        },
+    );
+
+    // Option / Result / Task: std package identity, re-exported for zero-import
+    // use with `try` / `await` / `?.` / patterns.
+    for (name, home, generics) in [
+        ("Option", OPTION_MODULE, vec!["T".into()]),
+        ("Result", RESULT_MODULE, vec!["T".into(), "E".into()]),
+        ("Task", TASK_MODULE, vec!["T".into(), "E".into()]),
+    ] {
+        types.insert(
+            name.into(),
+            TypeBinding {
+                kind: TypeBindingKind::Builtin,
+                generics,
+                home_module: home.into(),
                 underlying: None,
             },
         );
@@ -72,20 +82,19 @@ pub fn install_prelude(
 
     // R-VOID: unit is the keyword type/value `void` (not Done/done).
 
-    // Prelude constructors: Some, None, Ok, Err (payload/nullary — no labels).
+    // Prelude constructors: Some, None, Ok, Err — home matches owning package.
     let some_result = Type::option(t_param("T"));
     ctors.insert(
         "Some".into(),
         CtorBinding {
             type_name: "Option".into(),
-            home_module: String::new(),
+            home_module: OPTION_MODULE.into(),
             generics: vec!["T".into()],
             kind: CtorBindingKind::Payload(t_param("T")),
             result: some_result.clone(),
-            protocol: None, // payload: bare arg
+            protocol: None,
         },
     );
-    // Also as value (constructors are functions)
     values.insert(
         "Some".into(),
         ValueBinding {
@@ -102,7 +111,7 @@ pub fn install_prelude(
         "None".into(),
         CtorBinding {
             type_name: "Option".into(),
-            home_module: String::new(),
+            home_module: OPTION_MODULE.into(),
             generics: vec!["T".into()],
             kind: CtorBindingKind::Nullary,
             result: Type::option(t_param("T")),
@@ -123,7 +132,7 @@ pub fn install_prelude(
         "Ok".into(),
         CtorBinding {
             type_name: "Result".into(),
-            home_module: String::new(),
+            home_module: RESULT_MODULE.into(),
             generics: vec!["T".into(), "E".into()],
             kind: CtorBindingKind::Payload(t_param("T")),
             result: ok_result.clone(),
@@ -147,7 +156,7 @@ pub fn install_prelude(
         "Err".into(),
         CtorBinding {
             type_name: "Result".into(),
-            home_module: String::new(),
+            home_module: RESULT_MODULE.into(),
             generics: vec!["T".into(), "E".into()],
             kind: CtorBindingKind::Payload(t_param("E")),
             result: err_result.clone(),

@@ -630,7 +630,8 @@ fn build_cmd(
 
     // Emit: only clean modules.
     let mut build_modules = Vec::new();
-    // Keep Module owned data alive.
+    let fixed_width_by_module = checked.fixed_width_lits_by_module_map();
+    // Keep Module owned data alive (with fixed-width literal wraps applied).
     let owned: Vec<(String, PathBuf, Module, CallProtocols)> = graph
         .order
         .iter()
@@ -640,13 +641,12 @@ fn build_cmd(
                 .get(key)
                 .cloned()
                 .unwrap_or_default();
-            let source_path = PathBuf::from(&loaded.path_key);
-            Some((
-                key.clone(),
-                source_path,
-                loaded.module.clone(),
-                protos,
-            ))
+            let source_path = loaded.source_path.clone();
+            let mut module = loaded.module.clone();
+            if let Some(wraps) = fixed_width_by_module.get(key) {
+                check::apply_fixed_width_literal_wraps(&mut module, wraps);
+            }
+            Some((key.clone(), source_path, module, protos))
         })
         .collect();
 

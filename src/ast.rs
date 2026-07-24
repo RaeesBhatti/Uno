@@ -174,8 +174,9 @@ pub struct CtorField {
     pub ty: TypeExpr,
 }
 
-/// §3.4 — an abstract type: `type UserId = Int` (RHS an existing type, not a
-/// constructor list). `type Tagged<T> = T` is a generic abstract type (§3.6).
+/// Self-brand abstract type: `type Bytes = Bytes` or `type Decoder<T> = Decoder<T>`.
+/// Equations to *other* types (`type UserId = Int`) are rejected (E0633 / R-NO-TYPE-EQ).
+/// Holders use ADTs: `type UserId = UserId(val: Int)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeAbstractDecl {
     pub span: Span,
