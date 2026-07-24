@@ -220,6 +220,19 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// Drop all trivia that starts before `before` without emitting.
+    /// Only for layout rewrites that already inhibit when comments are present
+    /// (R-FMT-COND-ARM / R-MATCH-BARS); never use across comment-bearing spans.
+    fn skip_all_trivia_until(&mut self, before: u32) {
+        while self.trivia_i < self.trivia.len() {
+            let t = &self.trivia[self.trivia_i];
+            if t.span.start >= before {
+                break;
+            }
+            self.trivia_i += 1;
+        }
+    }
+
     /// Emit every remaining trivia whose span ends at or before `before`.
     fn emit_trivia_before(&mut self, before: u32) -> Result<(), FormatError> {
         while self.trivia_i < self.trivia.len() {

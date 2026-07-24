@@ -49,6 +49,9 @@ fn labeled_arg_is_pun(label: &ast::LowerName, value: &Expr, has_trivia_between: 
 // R-FMT-EARLY-RETURN: `ast::if_both_arms_always_exit` / `block_always_exits`
 // (`return` and `produce` are equivalent for else-elision). Statement forms:
 // bare `if` and `produce if` (outer produce unwrapped).
+//
+// R-FMT-COND-ARM: match-arm pure conditionals prefer ternary when flat width
+// fits the line budget; otherwise early-return produce block (form 3).
 
 /// Parent context carries operand side so equal-precedence parentheses follow
 /// associativity (ono-spec §4.3).
@@ -853,6 +856,9 @@ impl<'a> Printer<'a> {
             if i > 0 {
                 flat_w += 2;
             }
+            if f.private {
+                flat_w += "private ".chars().count();
+            }
             flat_w += f.name.name.chars().count() + 2 + self.measure_flat_type(&f.ty);
         }
         let force = self.has_trivia_in(list_open, list_close);
@@ -861,6 +867,9 @@ impl<'a> Printer<'a> {
             for (i, f) in fields.iter().enumerate() {
                 if i > 0 {
                     self.push_str(", ")?;
+                }
+                if f.private {
+                    self.push_str("private ")?;
                 }
                 self.push_str(&f.name.name)?;
                 self.emit_side_aware_colon(f.name.span.end, f.ty.span.start, |me| {
@@ -875,6 +884,9 @@ impl<'a> Printer<'a> {
             self.force_newline()?;
             self.emit_trivia_before(f.span.start)?;
             self.prepare_indented_line()?;
+            if f.private {
+                self.push_str("private ")?;
+            }
             self.push_str(&f.name.name)?;
             self.emit_side_aware_colon(f.name.span.end, f.ty.span.start, |me| me.emit_type(&f.ty))?;
             self.emit_trailing_comma_side_aware(f.span.end)?;
@@ -3144,8 +3156,78 @@ impl<'a> Printer<'a> {
         // Side-aware `=>` so arrow-right trivia retains the arrow (R-M3-5).
         let indent_before = self.indent;
         self.emit_infix_op_with_trivia(left_end, arm.body.span.start, "=>")?;
-        self.emit_expr(&arm.body, ParentCtx::Root)?;
+        self.emit_match_arm_body(&arm.body)?;
         self.indent = indent_before;
+        Ok(())
+    }
+
+    /// R-FMT-COND-ARM: pure cond arms → ternary when they fit, else form-3
+    /// early-return block; non-pure always-exit bare `if` → form-3 wrap.
+    fn emit_match_arm_body(&mut self, body: &Expr) -> Result<(), FormatError> {
+        let inhibit = self.has_comment_trivia_in(body.span.start, body.span.end);
+        if !inhibit {
+            if let Some((cond, then_e, else_e)) = ast::pure_cond_arm_branches(body) {
+                let tern_w = self
+                    .measure_flat_expr(cond)
+                    .saturating_add(3)
+                    .saturating_add(self.measure_flat_expr(then_e))
+                    .saturating_add(3)
+                    .saturating_add(self.measure_flat_expr(else_e));
+                // Drop source blanks between if/else/form-3 parts so they cannot
+                // leak into invented layout (comments already inhibit this path).
+                self.skip_all_trivia_until(body.span.end);
+                if self.col.saturating_add(tern_w) <= LINE_BUDGET {
+                    self.emit_expr(cond, ParentCtx::Root)?;
+                    self.push_str(" ? ")?;
+                    self.emit_expr(then_e, ParentCtx::Root)?;
+                    self.push_str(" : ")?;
+                    self.emit_expr(else_e, ParentCtx::Root)?;
+                    return Ok(());
+                }
+                // Over budget: braced early-return produce block.
+                self.emit_invented_match_arm_early_block(cond, then_e, else_e)?;
+                return Ok(());
+            }
+
+            // Non-pure always-exit `if` stays expression-`if` (or ordinary
+            // statement flatten when already braced). Wrapping bare non-pure
+            // ifs into form-3 changes span-erased AST without a gate normalize.
+        }
+        self.emit_expr(body, ParentCtx::Root)
+    }
+
+    /// Invent `{ if (c) { produce T } \n\n produce E }` for over-budget pure arms.
+    fn emit_invented_match_arm_early_block(
+        &mut self,
+        cond: &Expr,
+        then_e: &Expr,
+        else_e: &Expr,
+    ) -> Result<(), FormatError> {
+        self.push_str("{")?;
+        self.indent += 1;
+        self.force_newline()?;
+        self.prepare_indented_line()?;
+        self.push_str("if (")?;
+        self.emit_expr(cond, ParentCtx::Root)?;
+        self.push_str(") {")?;
+        self.indent += 1;
+        self.force_newline()?;
+        self.prepare_indented_line()?;
+        self.push_str("produce ")?;
+        self.emit_expr(then_e, ParentCtx::Root)?;
+        self.indent = self.indent.saturating_sub(1);
+        self.force_newline()?;
+        self.emit_indent()?;
+        self.push_str("}")?;
+        self.emit_blank()?;
+        self.force_newline()?;
+        self.prepare_indented_line()?;
+        self.push_str("produce ")?;
+        self.emit_expr(else_e, ParentCtx::Root)?;
+        self.indent = self.indent.saturating_sub(1);
+        self.force_newline()?;
+        self.emit_indent()?;
+        self.push_str("}")?;
         Ok(())
     }
 

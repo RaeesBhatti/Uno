@@ -509,6 +509,7 @@ impl<'a> Printer<'a> {
     }
 
     /// Flat width of one bar-form match arm: `Pat [if g] => body`.
+    /// R-FMT-COND-ARM: pure conditionals measure as ternary, not as vertical `if`.
     pub(super) fn measure_flat_match_arm(&self, arm: &MatchArm) -> usize {
         let mut w = self.measure_flat_pattern(&arm.pattern);
         if let Some(g) = &arm.guard {
@@ -516,7 +517,19 @@ impl<'a> Printer<'a> {
             w = w.saturating_add(self.measure_flat_expr(g));
         }
         w = w.saturating_add(4); // ` => `
-        w.saturating_add(self.measure_flat_expr(&arm.body))
+        w.saturating_add(self.measure_flat_match_arm_body(&arm.body))
+    }
+
+    fn measure_flat_match_arm_body(&self, body: &Expr) -> usize {
+        if let Some((cond, then_e, else_e)) = ast::pure_cond_arm_branches(body) {
+            return self
+                .measure_flat_expr(cond)
+                .saturating_add(3)
+                .saturating_add(self.measure_flat_expr(then_e))
+                .saturating_add(3)
+                .saturating_add(self.measure_flat_expr(else_e));
+        }
+        self.measure_flat_expr(body)
     }
 
     /// Flat width of `match scrutinee | arm | arm | …` (including `match `).

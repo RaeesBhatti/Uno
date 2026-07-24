@@ -720,8 +720,8 @@ fn if_else_pure_returns_elide_else() {
 }
 
 #[test]
-fn if_else_pure_produce_elide_else() {
-    // `produce` is treated like `return` for else-elision (R-FMT-EARLY-RETURN).
+fn if_else_pure_produce_becomes_ternary_when_fits() {
+    // R-FMT-COND-ARM: pure dual-produce if/else on a match arm → ternary when flat.
     let src = r#"function f(x: Int): Int {
   return match x {
     _ => {
@@ -732,19 +732,19 @@ fn if_else_pure_produce_elide_else() {
 "#;
     let out = format_src(src).unwrap();
     assert!(
-        !out.contains("} else {"),
-        "else should be elided for pure-produce arms:\n{out}"
+        out.contains("_ => x < 0 ? 0 : x,"),
+        "pure produce if/else should become ternary when it fits:\n{out}"
     );
     assert!(
-        out.contains("produce 0\n      }\n\n      produce x"),
-        "produce else body should follow if after a blank:\n{out}"
+        !out.contains("produce"),
+        "ternary arms need no produce:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
 }
 
 #[test]
-fn produce_if_else_pure_produce_elide_else() {
-    // Outer `produce if` packaging must unwrap and flatten like bare `if`.
+fn produce_if_else_pure_produce_becomes_ternary_when_fits() {
+    // Outer `produce if` packaging unwraps into the same pure-cond shape.
     let src = r#"function f(x: Int): Int {
   return match x {
     _ => {
@@ -755,18 +755,40 @@ fn produce_if_else_pure_produce_elide_else() {
 "#;
     let out = format_src(src).unwrap();
     assert!(
-        !out.contains("} else {"),
-        "else should be elided for produce-if pure-produce arms:\n{out}"
+        out.contains("_ => x < 0 ? 0 : x,"),
+        "produce-if pure arms should become ternary when they fit:\n{out}"
     );
     assert!(
-        !out.contains("produce if"),
-        "outer produce packaging should be dropped:\n{out}"
+        !out.contains("produce if") && !out.contains("produce 0"),
+        "no remaining produce packaging:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn pure_cond_arm_over_budget_becomes_early_return_block() {
+    // R-FMT-COND-ARM: when ternary does not fit, print form-3 early produce.
+    let src = r#"function f(k: String, key: String, rest: List<String>, e: String): List<String> {
+  return match e {
+    _ => if (k == key) {
+      produce veryLongFunctionNameThatForcesTheTernaryOverBudget(of: rest, key)
+    } else {
+      produce anotherVeryLongFunctionNameThatAlsoForcesOverBudget(item: e, onto: rest, key)
+    },
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        !out.contains(" ? "),
+        "over-budget pure arm must not stay ternary:\n{out}"
     );
     assert!(
-        out.contains("if (x < 0)")
-            && out.contains("produce 0")
-            && out.contains("produce x"),
-        "expected statement if + produce arms:\n{out}"
+        out.contains("if (k == key)")
+            && out.contains("produce veryLongFunctionNameThatForcesTheTernaryOverBudget")
+            && out.contains("produce anotherVeryLongFunctionNameThatAlsoForcesOverBudget")
+            && !out.contains("} else {"),
+        "expected form-3 early-return produce block:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
 }
