@@ -965,7 +965,7 @@ product-visible choices that production formatter code may depend on.
   - `E0802` redundant match arm (prior unguarded arms already total)
   - `E0810` incomparable type for `==`/`!=` (§10.1) — message names field path
   - `E0811` illegal Dict/Set key type (§10.2)
-  - `E0820` template hole outside default display set (§2.3)
+  - `E0820` template hole missing `toString(of: T): String` in T's home (R-TEMPLATE-TOSTRING / §2.3)
   - `E0830` exported `main` wrong shape (§8.5)
   - `E0840` `?` outside Result/Task-propagating context or wrong Err type
   - `E0841` `return` type mismatch or `return` outside a function
@@ -1019,6 +1019,13 @@ product-visible choices that production formatter code may depend on.
   a payload (`Some(s) => Some(s + 1)`) or map to a different value are fine;
   the ban applies only when **all** arms are pure rebuilds. Trivial block
   wrappers (`{ produce Some(s) }`) count as rebuilds.
+
+- **R-MATCH-MULTI-ARM (no single-case matches):** a `match` must cover **at
+  least two cases**. Or-pattern alternatives count separately
+  (`true | false => 1` is two cases, one arm). A single-case match only
+  unpacks — it is not control flow. Error **E0804**. Prefer nested patterns
+  (`[Entry(key: k, value: v), ...rest]`), `let` / field access on single-ctor
+  shapes, or a real multi-way branch. Applies to braced and bar-form matches.
 
 - **R-M5-3 (`?` is Result-only at the operand):** per §7.2, `expr?` requires
   `expr : Result<T, E>` (not bare `Task` — await first, R-M4-2). Propagation
@@ -1179,7 +1186,8 @@ See `.context/type-system-align/PLAN.md` for full plan.
 - **R-ALIGN-6:** Arithmetic closed per carrier; `String+String` for `+`; no cross-carrier ops.
 - **R-ALIGN-7:** Dict/Set keys: Int, UInt, String, Bool.
 - **R-ALIGN-8:** Effect APIs return domain proofs or payloads (not unit).
-- **R-ALIGN-9:** `DivisionByZero` is not Nil-based.
+- **R-ALIGN-9:** Integer `/` and `%` are language operators (panic on zero);
+  there is no `int.dividedBy` Result API.
 
 ## R-NO-CELL — Cell removed (2026-07-21)
 
@@ -1221,8 +1229,8 @@ Host capabilities use **`nodejs:*`** (e.g. `nodejs:net`) or user **`extern`**.
 Authors import dictionaries and sets when they need them:
 
 ```ono
-import { type Dict, empty, get, insert } from "ono:dict"
-import { type Set, empty, insert, find } from "ono:set"
+import "ono:dict"   // dict.from / dict.get / dict.insert
+import "ono:set"    // set.from / set.insert / set.find
 ```
 
 They are ordinary std packages (not always-in-scope names like `List` or `Option`).
@@ -1307,7 +1315,7 @@ Internal parser **fields** may still use `Bool` state bits. Stdlib still has no
    must not demand `(T) -> Bool`. Domain-ADT returns from lambdas are fine.
 5. **Empty success** is a **domain nullary ADT** (or opaque non-Bool brand),
    not abstract Bool and **not** ambient `Done`: `Logged`, `Written`,
-   `Handled`, `DivisionByZero`, module-local tokens like `Cancelled`.
+   `Handled`, `OutOfRange`, module-local tokens like `Cancelled`.
 
 Error: **E0410** — `function must not return a pure proposition` (`Bool` only).
 
@@ -1354,6 +1362,188 @@ let i = u8.toInt(of: b)
 ```
 
 Packages `ono:u8`…`ono:i32` export **ops only** (no `export type U8 = …`).
+
+### R-FIXED-WIDTH-ARITH — superseded by R-ARITH-RESULT (2026-07-24)
+
+Fixed-width carriers still participate in `+ - * / %` and comparisons. Arithmetic
+no longer silently widens to `Int`; see **R-ARITH-RESULT** below.
+
+## R-TEMPLATE-TOSTRING — untagged template holes via home `toString` (2026-07-24)
+
+Supersedes the closed default display set `{String, Int, Float, Bool}`.
+
+**Rule.** An untagged template `` `…${e}…` `` has type `String`. For each hole
+expression of type `T` (after pruning / expansion):
+
+1. Resolve T's **home module**: language scalars and fixed-width carriers map
+   to companion packages (`Bool`→`std/bool`, `Int`→`std/int`, `UInt`→`std/uint`,
+   `Float`→`std/float`, `String`→`std/string`, `U8`…`I32`→`std/u8`…); named
+   types use `Named.module` (defining module).
+2. That module must provide `toString(of: T): String` — a single parameter
+   labeled `of`, returning `String` (polymorphic schemes instantiate).
+3. Same-module types may use a local (not necessarily exported) `toString`;
+   other modules require an **export**. Language companions are always
+   available without an import (known catalog when the package is not on the
+   check graph).
+4. Types with no home — anonymous records, function types, `void`, free
+   params — cannot be holes (E0820). `Never` / unsolved vars are inert.
+
+**Desugar / codegen.** Each hole becomes a call to the resolved `toString`;
+the default tag concatenates already-`String` holes. Authors define display
+for their types by exporting `toString` from the type's module — no open
+Display typeclass, no silent inventing of string forms.
+
+**Negative space.** Tagged templates are unchanged (tag's `holes: List<H>`).
+`inspect` remains the explicit debug printer when no home `toString` exists.
+
+## R-ARITH-OVERLOAD — type-directed arithmetic operators (2026-07-24)
+
+Supersedes resolving `+ - * / %` / unary `-` solely via a language lub table
+(R-ARITH-RESULT’s Ok-type table). **Return type is still typically
+`Result<_, ArithError>`** for language scalars; what changes is *which*
+implementation runs.
+
+**Rule.** Surface arithmetic is sugar for functions named `add` / `sub` /
+`mul` / `div` / `rem` / `neg`:
+
+1. Synth operand types `L` and `R` (full type identity: language tags, or
+   `Named { module, name, args }` for user types).
+2. Candidate homes = `Home(L) ∪ Home(R)` (companions for language scalars;
+   defining module for named types).
+3. Collect exports (and local defs) named with the op method whose
+   **parameter types unify** with `(L, R)` (or `(T,)` for `neg`).
+4. **0** matches → error (no overload). **1** → that function’s return type.
+   **2+** → ambiguous.
+5. Language-scalar pairs also have a finite **intrinsic matrix** (same type
+   identities) when std packages are not on the graph — not name mangling.
+
+**Overloading.** Multiple `function add(…)` declarations in one module are
+allowed when signatures differ by type identity. Duplicate equivalent
+signatures are rejected. Codegen mangles JS names as `add`, `add$1`, …
+
+**Open world.** A user `type Int = …` in module `foo` is **not** language
+`Int`; it only participates if `foo` exports a matching `add`. Two modules
+may each export `type Point` with different `add` implementations — resolution
+uses `module` keys, never the spelling of the type name.
+
+**Also on this protocol (R-OP-OVERLOAD extension):**
+
+| Surface | Method | Typical ret |
+|---------|--------|-------------|
+| `String + String` | `add` on `std/string` | `String` |
+| `==` | `eq` | `Bool` |
+| `!=` | `eq` then invert | `Bool` |
+| `< <= > >=` | `lt` / `le` / `gt` / `ge` | `Bool` |
+
+Language scalars / String have a finite intrinsic matrix. User types export
+the methods they support. Structural `==`/`!=` remains as a **fallback** for
+comparable composites (records/ADTs) when no home `eq` exists; incomparable
+types still E0810.
+
+**Std protocol implementations (2026-07-24):** language operators desugar to
+`ono:int` / `ono:string` / `ono:bool` / fixed-width packages **exports**, not
+to ad-hoc runtime builtins at the call site. Checked arithmetic/compare/bool
+helpers live in `lib/std/*_shim.mjs` (and `lib/runtime/std/*.mjs` fallbacks);
+codegen imports those packages and calls `add` / `eq` / `toBool` / …. The
+checker still has an intrinsic signature matrix for typecheck without
+importing companions; the **implementations** are std, not Rust.
+
+**R-TOBOOL** — boolean operators use home `toBool`:
+
+```text
+a && b  ⟹  Home(A).toBool(of: a) && Home(B).toBool(of: b)
+a || b  ⟹  Home(A).toBool(of: a) || Home(B).toBool(of: b)
+!a      ⟹  !Home(A).toBool(of: a)
+```
+
+The outer `&&` / `||` / `!` stay **primitive Bool** ops (short-circuit preserved).
+Language `Bool` has identity `toBool` (`std/bool`). User types export
+`toBool(of: T): Bool` to participate. Result of `&&` / `||` / `!` is always `Bool`.
+
+**Negative space.** No `addU8`-style name protocols. `??` / pipes stay
+language-level for now.
+
+## R-ARITH-RESULT — numeric arithmetic yields `Result` (2026-07-24)
+
+All numeric `+ - * / %` and non-literal unary `-` type as
+`Result<Ok, ArithError>` where `ArithError = | Overflow | DivisionByZero`
+(language ambient; also exported from `ono:core`).
+
+**Ok type** is the least upper bound of the operand types:
+
+| Operands | Ok |
+|----------|-----|
+| `U8` op `U8` | `U8` |
+| `U16` op `U16` | `U16` |
+| `U32` op `U32` | `U32` |
+| `I32` op `I32` | `I32` |
+| fixed-width different sizes | larger width (`U8`+`U16`→`U16`) |
+| `U32` op `I32` | `Int` (signedness) |
+| any integer-family + `Int` | `Int` |
+| `UInt` op `UInt` | `UInt` |
+| `Float` op `Float` | `Float` |
+
+No cross-lane mix (`UInt`/`Float` with fixed-width/`Int`) without an explicit
+conversion. String `+` remains concatenation → `String` (not `Result`).
+
+```ono
+let a: U8 = 10
+let b: U8 = 255
+let c: Result<U8, ArithError> = a + b       // Ok stays U8; 10+255 → Err(Overflow)
+
+let d = 300                                  // Int
+let e: Result<Int, ArithError> = b + d       // lub is Int
+// let f: Result<U8, ArithError> = b + d     // type error — Ok must be Int
+
+let q = try a / b                            // in a Result-returning function
+```
+
+Literal shapes (`42`, `-42`, `1.5`) stay bare numbers (unary `-` on a numeric
+literal is not `Result`). Runtime checks the Ok domain (fixed-width bounds or
+safe-integer / finite float); failures are `Err`, not panics.
+
+Division by zero is **data** (`Err(DivisionByZero)`), not E0413. Path-fact
+refinement for nonzero divisors is no longer required for typechecking `/` `%`.
+
+
+## R-STD-SURFACE — portable std honesty (2026-07-24)
+
+Follow-ups after private fields / pure collections:
+
+| Item | Rule |
+|------|------|
+| `dict.Entry` | **Not exported** — package-private rep |
+| `ono:core` | Shared `OutOfRange`, `Ordering`, `Filter` (`Keep`/`Drop`), `DecodeError` |
+| `list.filter` | `(T) => Filter` — keep/drop only, no map-as-filter |
+| `list.sort` / `string.compare` | `Ordering`, not sentinel `Int` (int ordering is `<` / `>` / `==`) |
+| `bytes.get` | `Option<U8>` |
+| `float.fromHost` | Takes `JsNumber` (host brand), not `Float` |
+| `json` / `decode` errors | One `DecodeError` from `ono:core` |
+| `decode.shape` / `record` | Documented trust surface (field/ctor alignment not proven) |
+
+## R-PRIVATE-FIELD — private shape fields (2026-07-24)
+
+Shape constructors may mark fields `private`:
+
+```ono
+export type Set<T> = Set(private items: List<T>)
+```
+
+| Who | `.items` | `Set(items: …)` | `match … { Set(items) => … }` |
+|-----|----------|-----------------|--------------------------------|
+| Defining module | yes | yes | yes |
+| Outside | **E0634** | unbound ctor (not exported) | unbound ctor |
+
+Rules:
+
+1. A constructor with **any** private field is **not exported** (type may still
+   be exported). Outside code uses the package API only.
+2. Private field access and private field patterns are allowed **only** in the
+   defining module (`home_module`).
+3. Public fields on the same shape remain visible outside (if the ctor is
+   exported — which requires **no** private fields on that ctor).
+
+This is how `ono:set` / `ono:dict` hide representation while staying pure Ono.
 
 
 ## R-FLOAT-FINITE — `Float` is finite only (2026-07-24)
@@ -1715,6 +1905,36 @@ n => {
 
 **Not** a substitute for statement `if`/`else` with multi-step arms; those still
 use braces + `produce`/`return` (R-PRODUCE / R-RETURN-REQUIRED).
+
+## R-FMT-COND-ARM — Match-arm pure conditionals (2026-07-24)
+
+Match-arm bodies that are total pure conditionals print in this order:
+
+1. **Ternary** when both branches are pure expressions (no `produce` / block /
+   multi-step control) **and** the full `pat => cond ? then : else` fits the
+   line budget (100).
+2. **Early-return produce block** when the ternary does not fit, or when both
+   arms always exit via `produce`/`panic` but are not pure enough for ternary:
+
+   ```ono
+   pat => {
+     if (cond) {
+       produce then
+     }
+
+     produce else
+   },
+   ```
+
+3. **Full `if`/`else`** only when (1) and (2) do not apply.
+
+Recognized pure shapes (including wrappers): dual-`produce` `if`/`else`, outer
+`produce if` packaging, form-3 early-return blocks, and ternary itself.
+Comments in the arm body inhibit the rewrite. Span-erased AST gate normalizes
+these pure shapes to ternary so budget-dependent print (ternary vs form 3)
+still compares equal.
+
+Companion: R-TERNARY, R-FMT-EARLY-RETURN, R-PRODUCE.
 
 ## R-FMT-EARLY-RETURN + produce (2026-07-22)
 

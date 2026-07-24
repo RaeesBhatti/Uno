@@ -3,7 +3,10 @@ import "ono:task"
 
 async function work(of: Int): Task<Int, String> {
   if (of > 0) {
-    return Ok(of * 2)
+    return match of * 2 {
+      Ok(n) => Ok(n),
+      Err(_) => Err("arith"),
+    }
   }
 
   return Err("non-positive")

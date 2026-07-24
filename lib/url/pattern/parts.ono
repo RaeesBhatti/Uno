@@ -113,9 +113,7 @@ export function parsePatternString(
   encodeKind: EncodeKind,
 ): Result<List<Part>, ParsePatternError> {
   return match tokenize.tokenize(input, policy: Strict) {
-    Err(e) => match e {
-      TokenizeInvalid(message) => Err(PatternTokenize(message)),
-    },
+    Err(TokenizeInvalid(message)) => Err(PatternTokenize(message)),
     Ok(tokens) => {
       let segRe = generateSegmentWildcardRegexp(options)
       let p0 = PatternParser(
@@ -150,36 +148,40 @@ function parseLoop(
   p: PatternParser,
   options: PatternOptions,
 ): Result<PatternParser, ParsePatternError> {
-  let n = list.length(of: p.tokens)
-  if (p.index >= n) {
-    return Err(PatternSyntax(message: "unexpected end of tokens"))
-  }
+  return match list.length(of: p.tokens) {
+    Err(_) => Err(PatternSyntax(message: "arithmetic error")),
+    Ok(n) => {
+      if (p.index >= n) {
+        produce Err(PatternSyntax(message: "unexpected end of tokens"))
+      }
 
-  // Sequence: char? name? regexp|wildcard? → matching group
-  let charTok = tryConsume(p, ty: TokChar)
-  let p1 = charTok.parser
-  let nameTok = tryConsume(p: p1, ty: TokName)
-  let p2 = nameTok.parser
-  let reWild = tryConsumeRegexpOrWildcard(p: p2, nameToken: nameTok.token)
-  let p3 = reWild.parser
+      // Sequence: char? name? regexp|wildcard? → matching group
+      let charTok = tryConsume(p, ty: TokChar)
+      let p1 = charTok.parser
+      let nameTok = tryConsume(p: p1, ty: TokName)
+      let p2 = nameTok.parser
+      let reWild = tryConsumeRegexpOrWildcard(p: p2, nameToken: nameTok.token)
+      let p3 = reWild.parser
 
-  return match nameTok.token {
-    Some(_) => parseMatchingGroup(
-      p: p3,
-      options,
-      charTok: charTok.token,
-      nameTok: nameTok.token,
-      reWild: reWild.token,
-    ),
-    None => match reWild.token {
-      Some(_) => parseMatchingGroup(
-        p: p3,
-        options,
-        charTok: charTok.token,
-        nameTok: nameTok.token,
-        reWild: reWild.token,
-      ),
-      None => parseFixedOrGroup(p: p3, options, charTok: charTok.token),
+      produce match nameTok.token {
+        Some(_) => parseMatchingGroup(
+          p: p3,
+          options,
+          charTok: charTok.token,
+          nameTok: nameTok.token,
+          reWild: reWild.token,
+        ),
+        None => match reWild.token {
+          Some(_) => parseMatchingGroup(
+            p: p3,
+            options,
+            charTok: charTok.token,
+            nameTok: nameTok.token,
+            reWild: reWild.token,
+          ),
+          None => parseFixedOrGroup(p: p3, options, charTok: charTok.token),
+        },
+      }
     },
   }
 }
@@ -304,18 +306,21 @@ function tryConsume(p: PatternParser, ty: TokenType): Consumed {
     None => Consumed(parser: p, token: None),
     Some(tok) => match tokenTypeEq(a: tok.ty, b: ty) {
       None => Consumed(parser: p, token: None),
-      Some(_) => Consumed(
-        parser: PatternParser(
-          tokens: p.tokens,
-          encodeKind: p.encodeKind,
-          segmentWildcardRegexp: p.segmentWildcardRegexp,
-          parts: p.parts,
-          pendingFixed: p.pendingFixed,
-          index: p.index + 1,
-          nextNumericName: p.nextNumericName,
+      Some(_) => match p.index + 1 {
+        Err(_) => Consumed(parser: p, token: None),
+        Ok(nextIndex) => Consumed(
+          parser: PatternParser(
+            tokens: p.tokens,
+            encodeKind: p.encodeKind,
+            segmentWildcardRegexp: p.segmentWildcardRegexp,
+            parts: p.parts,
+            pendingFixed: p.pendingFixed,
+            index: nextIndex,
+            nextNumericName: p.nextNumericName,
+          ),
+          token: Some(tok),
         ),
-        token: Some(tok),
-      ),
+      },
     },
   }
 }
@@ -377,22 +382,40 @@ function applyEncode(kind: EncodeKind, value: String): Result<String, String> {
 
   return match kind {
     EncodeIdentity => Ok(value),
-    EncodeAsProtocol => Ok(asciiLowerFixed(s: value, from: 0, acc: "")),
-    EncodeAsUserinfo => Ok(percent.percentEncode(input: value, set: EncodeUserinfo)),
-    EncodeAsHostname => Ok(asciiLowerFixed(s: value, from: 0, acc: "")),
-    EncodeAsPathname => Ok(percent.percentEncode(input: value, set: EncodePath)),
-    EncodeAsSearch => Ok(percent.percentEncode(input: value, set: EncodeQuery)),
-    EncodeAsHash => Ok(percent.percentEncode(input: value, set: EncodeFragment)),
+    EncodeAsProtocol => match asciiLowerFixed(s: value, from: 0, acc: "") {
+      Ok(s) => Ok(s),
+      Err(_) => Err("arithmetic error"),
+    },
+    EncodeAsUserinfo => match percent.percentEncode(input: value, set: EncodeUserinfo) {
+      Ok(s) => Ok(s),
+      Err(_) => Err("arithmetic error"),
+    },
+    EncodeAsHostname => match asciiLowerFixed(s: value, from: 0, acc: "") {
+      Ok(s) => Ok(s),
+      Err(_) => Err("arithmetic error"),
+    },
+    EncodeAsPathname => match percent.percentEncode(input: value, set: EncodePath) {
+      Ok(s) => Ok(s),
+      Err(_) => Err("arithmetic error"),
+    },
+    EncodeAsSearch => match percent.percentEncode(input: value, set: EncodeQuery) {
+      Ok(s) => Ok(s),
+      Err(_) => Err("arithmetic error"),
+    },
+    EncodeAsHash => match percent.percentEncode(input: value, set: EncodeFragment) {
+      Ok(s) => Ok(s),
+      Err(_) => Err("arithmetic error"),
+    },
   }
 }
 
-function asciiLowerFixed(s: String, from: Int, acc: String): String {
+function asciiLowerFixed(s: String, from: Int, acc: String): Result<String, ArithError> {
   let len = string.length(of: s)
   if (from >= len) {
-    return acc
+    return Ok(acc)
   }
 
-  let ch = string.slice(of: s, from, to: from + 1)
+  let ch = string.slice(of: s, from, to: try from + 1)
   let low = match ch {
     "A" => "a",
     "B" => "b",
@@ -423,7 +446,7 @@ function asciiLowerFixed(s: String, from: Int, acc: String): String {
     _ => ch,
   }
 
-  return asciiLowerFixed(s, from: from + 1, acc: acc + low)
+  return asciiLowerFixed(s, from: try from + 1, acc: acc + low)
 }
 
 function maybeAddPending(p: PatternParser): Result<PatternParser, ParsePatternError> {
@@ -628,22 +651,25 @@ function resolveName(
     },
     None => match reWild {
       None => Ok(Named(parser: p, name: "")),
-      Some(_) => {
-        let name = int.toString(of: p.nextNumericName)
-        let p2 = PatternParser(
-          tokens: p.tokens,
-          encodeKind: p.encodeKind,
-          segmentWildcardRegexp: p.segmentWildcardRegexp,
-          parts: p.parts,
-          pendingFixed: p.pendingFixed,
-          index: p.index,
-          nextNumericName: p.nextNumericName + 1,
-        )
+      Some(_) => match p.nextNumericName + 1 {
+        Err(_) => Err(PatternSyntax(message: "arithmetic error")),
+        Ok(nextNum) => {
+          let name = int.toString(of: p.nextNumericName)
+          let p2 = PatternParser(
+            tokens: p.tokens,
+            encodeKind: p.encodeKind,
+            segmentWildcardRegexp: p.segmentWildcardRegexp,
+            parts: p.parts,
+            pendingFixed: p.pendingFixed,
+            index: p.index,
+            nextNumericName: nextNum,
+          )
 
-        produce match isDuplicateName(parts: p2.parts, name) {
-          Some(n) => Err(PatternDuplicateName(name: n)),
-          None => Ok(Named(parser: p2, name)),
-        }
+          produce match isDuplicateName(parts: p2.parts, name) {
+            Some(n) => Err(PatternDuplicateName(name: n)),
+            None => Ok(Named(parser: p2, name)),
+          }
+        },
       },
     },
   }
@@ -652,9 +678,11 @@ function resolveName(
 function isDuplicateName(parts: List<Part>, name: String): Option<String> {
   return match parts {
     [] => None,
-    [h, ...rest] => if (string.length(of: h.name) != 0 && h.name == name) {
-      produce Some(name)
-    } else {
+    [h, ...rest] => {
+      if (string.length(of: h.name) != 0 && h.name == name) {
+        produce Some(name)
+      }
+
       produce isDuplicateName(parts: rest, name)
     },
   }
@@ -682,7 +710,10 @@ function nthToken(tokens: List<Token>, i: Int, at: Int): Option<Token> {
     [h, ...rest] => if (at == i) {
       produce Some(h)
     } else {
-      produce nthToken(tokens: rest, i, at: at + 1)
+      produce match at + 1 {
+        Err(_) => None,
+        Ok(nextAt) => nthToken(tokens: rest, i, at: nextAt),
+      }
     },
   }
 }
@@ -712,14 +743,10 @@ export function matchParts(
   input: String,
   options: PatternOptions,
 ): Option<Dict<String, String>> {
-  let st0 = MatchState(pos: 0, groups: dict.empty())
+  let st0 = MatchState(pos: 0, groups: dict.from(entries: []))
   return match matchFrom(parts, input, options, st: st0) {
     None => None,
-    Some(st) => if (st.pos == string.length(of: input)) {
-      produce Some(st.groups)
-    } else {
-      produce None
-    },
+    Some(st) => st.pos == string.length(of: input) ? Some(st.groups) : None,
   }
 }
 
@@ -796,16 +823,19 @@ function matchRepeatAcc(
         produce tryEnds(ends: ends2, rest, input, options)
       }
 
-      produce matchRepeatAcc(
-        part,
-        input,
-        options,
-        st: st2,
-        min,
-        rest,
-        count: count + 1,
-        ends: ends2,
-      )
+      produce match count + 1 {
+        Err(_) => None,
+        Ok(nextCount) => matchRepeatAcc(
+          part,
+          input,
+          options,
+          st: st2,
+          min,
+          rest,
+          count: nextCount,
+          ends: ends2,
+        ),
+      }
     },
   }
 }
@@ -872,14 +902,18 @@ function matchFixed(
   // call matchPartOnce for FixedText with ModNone; optional fixed uses matchFrom.
   let vlen = string.length(of: value)
   let ilen = string.length(of: input)
-  if (st.pos + vlen > ilen) {
-    return None
-  }
 
-  let slice = string.slice(of: input, from: st.pos, to: st.pos + vlen)
-  return match textEq(a: slice, b: value, ignoreCase: options.ignoreCase) {
-    None => None,
-    Some(_) => Some(MatchState(pos: st.pos + vlen, groups: st.groups)),
+  return match st.pos + vlen {
+    Err(_) => None,
+    Ok(end) => if (end > ilen) {
+      produce None
+    } else {
+      let slice = string.slice(of: input, from: st.pos, to: end)
+      produce match textEq(a: slice, b: value, ignoreCase: options.ignoreCase) {
+        None => None,
+        Some(_) => Some(MatchState(pos: end, groups: st.groups)),
+      }
+    },
   }
 }
 
@@ -962,45 +996,43 @@ function takeUntilDelim(input: String, pos: Int, delim: String, acc: String): Op
     return Some(Capture(value: acc, end: pos))
   }
 
-  let ch = string.slice(of: input, from: pos, to: pos + 1)
-  if (string.length(of: delim) != 0 && ch == delim) {
-    if (string.length(of: acc) == 0) {
-      return None
-    }
+  return match pos + 1 {
+    Err(_) => None,
+    Ok(nextPos) => {
+      let ch = string.slice(of: input, from: pos, to: nextPos)
+      if (string.length(of: delim) != 0 && ch == delim) {
+        if (string.length(of: acc) == 0) {
+          produce None
+        }
 
-    return Some(Capture(value: acc, end: pos))
+        produce Some(Capture(value: acc, end: pos))
+      }
+
+      produce takeUntilDelim(input, pos: nextPos, delim, acc: acc + ch)
+    },
   }
-
-  return takeUntilDelim(input, pos: pos + 1, delim, acc: acc + ch)
 }
 
 function textEq(a: String, b: String, ignoreCase: IgnoreCase): Option<String> {
   return match ignoreCase {
-    CaseSensitive => if (a == b) {
-      produce Some(a)
-    } else {
-      produce None
-    },
-    IgnoreCaseMatch => {
-      // ASCII-only case fold for Phase 1.
-      let al = asciiLowerString(s: a, from: 0, acc: "")
-      let bl = asciiLowerString(s: b, from: 0, acc: "")
-      if (al == bl) {
-        produce Some(a)
-      }
-
-      produce None
+    CaseSensitive => a == b ? Some(a) : None,
+    IgnoreCaseMatch => match asciiLowerString(s: a, from: 0, acc: "") {
+      Err(_) => None,
+      Ok(al) => match asciiLowerString(s: b, from: 0, acc: "") {
+        Err(_) => None,
+        Ok(bl) => al == bl ? Some(a) : None,
+      },
     },
   }
 }
 
-function asciiLowerString(s: String, from: Int, acc: String): String {
+function asciiLowerString(s: String, from: Int, acc: String): Result<String, ArithError> {
   let len = string.length(of: s)
   if (from >= len) {
-    return acc
+    return Ok(acc)
   }
 
-  let ch = string.slice(of: s, from, to: from + 1)
+  let ch = string.slice(of: s, from, to: try from + 1)
   let low = match ch {
     "A" => "a",
     "B" => "b",
@@ -1031,26 +1063,33 @@ function asciiLowerString(s: String, from: Int, acc: String): String {
     _ => ch,
   }
 
-  return asciiLowerString(s, from: from + 1, acc: acc + low)
+  return asciiLowerString(s, from: try from + 1, acc: acc + low)
 }
 
 // ── Generate pattern string (simplified) ───────────────────────────────
 
-export function generatePatternString(parts: List<Part>, options: PatternOptions): String {
+export function generatePatternString(
+  parts: List<Part>,
+  options: PatternOptions,
+): Result<String, ArithError> {
   return generateFrom(parts, options, acc: "")
 }
 
-function generateFrom(parts: List<Part>, options: PatternOptions, acc: String): String {
+function generateFrom(
+  parts: List<Part>,
+  options: PatternOptions,
+  acc: String,
+): Result<String, ArithError> {
   return match parts {
-    [] => acc,
-    [part, ...rest] => {
-      let piece = partToString(part, options)
-      produce generateFrom(parts: rest, options, acc: acc + piece)
+    [] => Ok(acc),
+    [part, ...rest] => match partToString(part, options) {
+      Err(e) => Err(e),
+      Ok(piece) => generateFrom(parts: rest, options, acc: acc + piece),
     },
   }
 }
 
-function partToString(part: Part, options: PatternOptions): String {
+function partToString(part: Part, options: PatternOptions): Result<String, ArithError> {
   let mod = match part.modifier {
     ModNone => "",
     ModOptional => "?",
@@ -1058,43 +1097,46 @@ function partToString(part: Part, options: PatternOptions): String {
     ModOneOrMore => "+",
   }
   return match part.ty {
-    FixedText => escapePatternText(text: part.value) + mod,
+    FixedText => match escapePatternText(text: part.value) {
+      Err(e) => Err(e),
+      Ok(esc) => Ok(esc + mod),
+    },
     SegmentWildcard => {
       let body = part.prefix + ":" + part.name + part.suffix
       if (string.length(of: part.prefix) != 0 || string.length(of: part.suffix) != 0) {
-        produce "{" + body + "}" + mod
+        produce Ok("{" + body + "}" + mod)
       }
 
-      produce body + mod
+      produce Ok(body + mod)
     },
     FullWildcard => {
       let body = part.prefix + "*" + part.suffix
       if (string.length(of: part.prefix) != 0 || string.length(of: part.suffix) != 0) {
-        produce "{" + body + "}" + mod
+        produce Ok("{" + body + "}" + mod)
       }
 
       if (string.length(of: part.name) != 0) {
         // named full wildcard is rare; emit as *
-        produce "*" + mod
+        produce Ok("*" + mod)
       }
 
-      produce "*" + mod
+      produce Ok("*" + mod)
     },
-    PartRegexp => ":" + part.name + "(" + part.value + ")" + mod,
+    PartRegexp => Ok(":" + part.name + "(" + part.value + ")" + mod),
   }
 }
 
-function escapePatternText(text: String): String {
+function escapePatternText(text: String): Result<String, ArithError> {
   return escapeFrom(text, from: 0, acc: "")
 }
 
-function escapeFrom(text: String, from: Int, acc: String): String {
+function escapeFrom(text: String, from: Int, acc: String): Result<String, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return acc
+    return Ok(acc)
   }
 
-  let ch = string.slice(of: text, from, to: from + 1)
+  let ch = string.slice(of: text, from, to: try from + 1)
   let needs = match ch {
     "+" => Some("\\+"),
     "*" => Some("\\*"),
@@ -1109,5 +1151,5 @@ function escapeFrom(text: String, from: Int, acc: String): String {
   }
   let piece = match needs | None => ch | Some(e) => e
 
-  return escapeFrom(text, from: from + 1, acc: acc + piece)
+  return escapeFrom(text, from: try from + 1, acc: acc + piece)
 }

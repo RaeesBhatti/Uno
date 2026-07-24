@@ -28,12 +28,14 @@ Also covered by the matrix (not duplicated here):
 | `e0311_field_non_record.ono` | E0311 |
 | `e0401_type_mismatch.ono` | E0401 |
 | `e0402_cannot_unify.ono` | E0402 |
+| `e0413_div_by_zero.ono` | E0413 |
 | `cycle/a.ono` (+ `b.ono`) | E0501 |
 | `e0502_module_not_found.ono` | E0502 |
 | `e0601_unknown_field.ono` | E0601 |
 | `e0631_single_ctor_payload.ono` | E0631 |
 | `e0632_record_rest.ono` | E0632 |
 | `e0633_type_equation.ono` | E0633 |
+| `e0634_private_field.ono` | E0634 |
 | `e0711_wrong_label.ono` | E0711 |
 | `e0712_missing_label.ono` | E0712 |
 | `e0713_extra_label.ono` | E0713 |

@@ -208,12 +208,16 @@ fn stdlib_exports_align_with_sources() {
     // Value exports in lib/std/*.ono (and host shims still used as fallback).
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ono_pairs = [
-        ("std/int", &["toString", "toFloat", "dividedBy", "compare"][..]),
+        ("std/int", &["toString", "toFloat"][..]),
         ("std/float", &["toString", "fromHost"][..]),
         (
             "std/string",
-            &["length", "utf16Length", "slice", "compare", "concat"][..],
+            &[
+                "length", "utf16Length", "slice", "compare", "concat", "add", "eq", "lt",
+                "le", "gt", "ge", "toString",
+            ][..],
         ),
+        ("std/bool", &["toString", "toBool"][..]),
         (
             "std/list",
             &[
@@ -221,8 +225,8 @@ fn stdlib_exports_align_with_sources() {
                 "find",
             ][..],
         ),
-        ("std/dict", &["get", "insert", "empty"][..]),
-        ("std/set", &["insert", "find", "empty", "toList"][..]),
+        ("std/dict", &["get", "insert", "from"][..]),
+        ("std/set", &["insert", "find", "from", "toList"][..]),
         ("std/option", &["map", "unwrapOr"][..]),
         ("std/result", &["map", "mapErr"][..]),
         ("std/task", &["map", "mapErr"][..]),

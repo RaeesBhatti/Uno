@@ -1,1 +1,3 @@
-function routeOptions(): Int { return 0 }
+function routeOptions(): Int {
+  return 0
+}

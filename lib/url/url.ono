@@ -68,69 +68,74 @@ export function parseAbsolute(input: String): Result<Url, UrlError> {
   return parse(input, base: None)
 }
 
-export function serialize(url: Url, fragment: FragmentPolicy): String {
+export function serialize(url: Url, fragment: FragmentPolicy): Result<String, ArithError> {
   let out = url.scheme + ":"
   return match url.host {
     None => {
-      let withQuery = out |> appendPathSerial(url, hostNull: true) |> appendQuery(query: url.query)
+      let withPath = try appendPathSerial(out, url, hostNull: true)
+      let withQuery = appendQuery(out: withPath, query: url.query)
+
       produce match fragment {
-        ExcludeFragment => withQuery,
-        IncludeFragment => withQuery |> appendFragment(fragment: url.fragment),
+        ExcludeFragment => Ok(withQuery),
+        IncludeFragment => Ok(appendFragment(out: withQuery, fragment: url.fragment)),
       }
     },
     Some(h) => {
-      let authority = "//" + serializeAuthority(url, hostValue: h)
-      let withQuery = out + authority
-        |> appendPathSerial(url, hostNull: false)
-        |> appendQuery(query: url.query)
+      let authority = try serializeAuthority(url, hostValue: h)
+      let withAuth = out + "//" + authority
+      let withPath = try appendPathSerial(out: withAuth, url, hostNull: false)
+      let withQuery = appendQuery(out: withPath, query: url.query)
 
       produce match fragment {
-        ExcludeFragment => withQuery,
-        IncludeFragment => withQuery |> appendFragment(fragment: url.fragment),
+        ExcludeFragment => Ok(withQuery),
+        IncludeFragment => Ok(appendFragment(out: withQuery, fragment: url.fragment)),
       }
     },
   }
 }
-
-export function pathname(url: Url): String {
+export function pathname(url: Url): Result<String, ArithError> {
   return match url.path {
-    PathOpaque(s) => s,
+    PathOpaque(s) => Ok(s),
     PathList(segs) => serializePathList(segs, scheme: url.scheme),
   }
 }
-
 export function search(url: Url): String {
   return match url.query | None => "" | Some(q) => "?" + q
 }
 
-export function hostString(url: Url): String {
-  return match url.host | None => "" | Some(h) => host.serialize(host: h)
+export function hostString(url: Url): Result<String, ArithError> {
+  return match url.host {
+    None => Ok(""),
+    Some(h) => host.serialize(host: h),
+  }
 }
-
-/// HTTP request-target: origin-form, absolute-form, or asterisk-form `*`.
 export function parseRequestTarget(target: String): Result<RequestTarget, UrlError> {
   if (target == "*") {
     return Ok(RequestTarget(path: "*", query: ""))
   }
 
-  let first = charAt(text: target, i: 0)
-  if (first == "/") {
-    // origin-form: path [?query] — not a full URL; parse as path+query only.
-    return parseOriginForm(target)
-  }
+  return match charAt(text: target, i: 0) {
+    Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+    Ok(first) => {
+      if (first == "/") {
+        // origin-form: path [?query] — not a full URL; parse as path+query only.
+        produce parseOriginForm(target)
+      }
 
-  // absolute-form: full URL
-  return match parseAbsolute(input: target) {
-    Err(e) => Err(e),
-    Ok(url) => {
-      let p = pathname(url)
-      let q = match url.query | None => "" | Some(s) => s
-
-      produce Ok(RequestTarget(path: p, query: q))
+      // absolute-form: full URL
+      produce match parseAbsolute(input: target) {
+        Err(e) => Err(e),
+        Ok(url) => match pathname(url) {
+          Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+          Ok(p) => {
+            let q = match url.query | None => "" | Some(s) => s
+            produce Ok(RequestTarget(path: p, query: q))
+          },
+        },
+      }
     },
   }
 }
-
 // ── Scheme consequences (inlined; no soft unit returns) ────────────────
 
 /// Some(scheme) when the scheme is a WHATWG special scheme.
@@ -144,16 +149,8 @@ function specialScheme(scheme: String): Option<String> {
 /// True path-separator character under the scheme's rules, as Some(c).
 function pathSepChar(c: String, scheme: String): Option<String> {
   return match specialScheme(scheme) {
-    Some(_) => if (c == "/" || c == "\\") {
-      produce Some(c)
-    } else {
-      produce None
-    },
-    None => if (c == "/") {
-      produce Some(c)
-    } else {
-      produce None
-    },
+    Some(_) => c == "/" || c == "\\" ? Some(c) : None,
+    None => c == "/" ? Some(c) : None,
   }
 }
 
@@ -226,69 +223,79 @@ type Parser =
   )
 
 function basicParse(input: String, base: Option<Url>): Result<Url, UrlError> {
-  let trimmed = trimC0Space(text: input)
-  let cleaned = removeAsciiTabNewline(text: trimmed)
-  let p = Parser(
-    input: cleaned,
-    pointer: 0,
-    state: SchemeStart,
-    buffer: "",
-    atSignSeen: false,
-    passwordTokenSeen: false,
-    insideBrackets: false,
-    url: emptyUrl,
-    base,
-  )
-
-  return runParser(p)
+  return match trimC0Space(text: input) {
+    Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+    Ok(trimmed) => match removeAsciiTabNewline(text: trimmed) {
+      Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+      Ok(cleaned) => {
+        let p = Parser(
+          input: cleaned,
+          pointer: 0,
+          state: SchemeStart,
+          buffer: "",
+          atSignSeen: false,
+          passwordTokenSeen: false,
+          insideBrackets: false,
+          url: emptyUrl,
+          base,
+        )
+        produce runParser(p)
+      },
+    },
+  }
 }
 
 function runParser(p: Parser): Result<Url, UrlError> {
   return match p.state {
     Finished => Ok(p.url),
     Fail(e) => Err(e),
-    _ => {
-      let c = codePointAt(p)
-      let next = step(p, c)
-
-      produce runParser(p: next)
+    _ => match codePointAt(p) {
+      Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+      Ok(c) => {
+        let next = step(p, c)
+        produce runParser(p: next)
+      },
     },
   }
 }
 
 /// Current code point, or empty string for EOF.
-function codePointAt(p: Parser): String {
+function codePointAt(p: Parser): Result<String, ArithError> {
   let len = string.length(of: p.input)
   if (p.pointer >= len) {
-    return ""
+    return Ok("")
   }
 
-  return string.slice(of: p.input, from: p.pointer, to: p.pointer + 1)
+  return Ok(string.slice(of: p.input, from: p.pointer, to: try p.pointer + 1))
 }
 
 /// Slice of `n` code points starting after the current pointer, if in bounds.
-function peekAfter(p: Parser, n: Int): Option<String> {
-  let from = p.pointer + 1
+function peekAfter(p: Parser, n: Int): Result<Option<String>, ArithError> {
+  let from = try p.pointer + 1
   let len = string.length(of: p.input)
-  if (from + n > len) {
-    return None
+  let end = try from + n
+  if (end > len) {
+    return Ok(None)
   }
 
-  return Some(string.slice(of: p.input, from, to: from + n))
+  return Ok(Some(string.slice(of: p.input, from, to: end)))
 }
 
 function advance(p: Parser): Parser {
-  return Parser(
-    input: p.input,
-    pointer: p.pointer + 1,
-    state: p.state,
-    buffer: p.buffer,
-    atSignSeen: p.atSignSeen,
-    passwordTokenSeen: p.passwordTokenSeen,
-    insideBrackets: p.insideBrackets,
-    url: p.url,
-    base: p.base,
-  )
+  return match p.pointer + 1 {
+    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Ok(next) => Parser(
+      input: p.input,
+      pointer: next,
+      state: p.state,
+      buffer: p.buffer,
+      atSignSeen: p.atSignSeen,
+      passwordTokenSeen: p.passwordTokenSeen,
+      insideBrackets: p.insideBrackets,
+      url: p.url,
+      base: p.base,
+    ),
+  }
 }
 
 function withState(p: Parser, state: State): Parser {
@@ -414,19 +421,22 @@ function stepScheme(p: Parser, c: String): Parser {
 
           produce match specialScheme(scheme) {
             Some(_) => match p.base {
-              Some(baseUrl) => if (baseUrl.scheme == scheme) {
-                produce p1 |> withState(state: SpecialRelativeOrAuthority) |> advance
-              } else {
+              Some(baseUrl) => {
+                if (baseUrl.scheme == scheme) {
+                  produce p1 |> withState(state: SpecialRelativeOrAuthority) |> advance
+                }
+
                 produce p1 |> withState(state: SpecialAuthoritySlashes) |> advance
               },
               None => p1 |> withState(state: SpecialAuthoritySlashes) |> advance,
             },
             None => match peekAfter(p: p1, n: 1) {
-              Some("/") => {
+              Err(_) => withState(p: p1, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+              Ok(Some("/")) => {
                 let p2 = p1 |> withState(state: PathOrAuthority)
                 produce p2 |> advance |> advance
               },
-              _ => {
+              Ok(_) => {
                 let url2 = setPath(url: p1.url, path: PathOpaque(""))
                 produce p1 |> withUrl(url: url2) |> withState(state: OpaquePath) |> advance
               },
@@ -477,9 +487,11 @@ function stepNoScheme(p: Parser, c: String): Parser {
           state: Fail(UrlParseFailure(message: "missing-scheme-non-relative-URL")),
         )
       },
-      PathList(_) => if (baseUrl.scheme == "file") {
-        produce p |> withState(state: File) |> step(c)
-      } else {
+      PathList(_) => {
+        if (baseUrl.scheme == "file") {
+          produce p |> withState(state: File) |> step(c)
+        }
+
         produce p |> withState(state: Relative) |> step(c)
       },
     },
@@ -489,8 +501,9 @@ function stepNoScheme(p: Parser, c: String): Parser {
 function stepSpecialRelativeOrAuthority(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Some("/") => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
-      _ => p |> withState(state: Relative) |> step(c),
+      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
+      Ok(_) => p |> withState(state: Relative) |> step(c),
     }
   }
 
@@ -610,8 +623,9 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
 function stepSpecialAuthoritySlashes(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Some("/") => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
-      _ => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c),
+      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
+      Ok(_) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c),
     }
   }
 
@@ -686,39 +700,49 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
     return withUrl(p, url: url1)
   }
 
-  let ch = string.slice(of: p.buffer, from, to: from + 1)
-  if (ch == ":" && !p.passwordTokenSeen) {
-    let p1 = setFlags(
-      p,
-      atSignSeen: p.atSignSeen,
-      passwordTokenSeen: true,
-      insideBrackets: p.insideBrackets,
-    )
-    return applyUserinfoFrom(p: p1, from: from + 1, username, password)
-  }
+  return match from + 1 {
+    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Ok(nextFrom) => {
+      let ch = string.slice(of: p.buffer, from, to: nextFrom)
+      if (ch == ":" && !p.passwordTokenSeen) {
+        let p1 = setFlags(
+          p,
+          atSignSeen: p.atSignSeen,
+          passwordTokenSeen: true,
+          insideBrackets: p.insideBrackets,
+        )
+        produce applyUserinfoFrom(p: p1, from: nextFrom, username, password)
+      }
 
-  let encoded = percent.percentEncode(input: ch, set: EncodeUserinfo)
-  if (p.passwordTokenSeen) {
-    return applyUserinfoFrom(p, from: from + 1, username, password: password + encoded)
-  }
+      produce match percent.percentEncode(input: ch, set: EncodeUserinfo) {
+        Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+        Ok(encoded) => {
+          if (p.passwordTokenSeen) {
+            produce applyUserinfoFrom(p, from: nextFrom, username, password: password + encoded)
+          }
 
-  return applyUserinfoFrom(p, from: from + 1, username: username + encoded, password)
+          produce applyUserinfoFrom(p, from: nextFrom, username: username + encoded, password)
+        },
+      }
+    },
+  }
 }
-
 function rewindBy(p: Parser, n: Int): Parser {
-  return Parser(
-    input: p.input,
-    pointer: p.pointer - n,
-    state: p.state,
-    buffer: p.buffer,
-    atSignSeen: p.atSignSeen,
-    passwordTokenSeen: p.passwordTokenSeen,
-    insideBrackets: p.insideBrackets,
-    url: p.url,
-    base: p.base,
-  )
+  return match p.pointer - n {
+    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Ok(ptr) => Parser(
+      input: p.input,
+      pointer: ptr,
+      state: p.state,
+      buffer: p.buffer,
+      atSignSeen: p.atSignSeen,
+      passwordTokenSeen: p.passwordTokenSeen,
+      insideBrackets: p.insideBrackets,
+      url: p.url,
+      base: p.base,
+    ),
+  }
 }
-
 function stepHost(p: Parser, c: String): Parser {
   if (c == ":" && !p.insideBrackets) {
     if (string.length(of: p.buffer) == 0) {
@@ -768,9 +792,11 @@ function stepHost(p: Parser, c: String): Parser {
 
 function hostDelimiter(p: Parser, c: String): Parser {
   return match specialScheme(scheme: p.url.scheme) {
-    Some(_) => if (string.length(of: p.buffer) == 0) {
-      produce withState(p, state: Fail(UrlHostMissing))
-    } else {
+    Some(_) => {
+      if (string.length(of: p.buffer) == 0) {
+        produce withState(p, state: Fail(UrlHostMissing))
+      }
+
       produce finishHostBuffer(p, c)
     },
     None => finishHostBuffer(p, c),
@@ -819,14 +845,11 @@ function stepPort(p: Parser, c: String): Parser {
 function portDelimiter(p: Parser, c: String): Parser {
   if (string.length(of: p.buffer) != 0) {
     return match parsePortNumber(text: p.buffer) {
-      None => withState(p, state: Fail(UrlPortOutOfRange)),
-      Some(port) => {
+      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Ok(None) => withState(p, state: Fail(UrlPortOutOfRange)),
+      Ok(Some(port)) => {
         let portOpt = match defaultPort(scheme: p.url.scheme) {
-          Some(d) => if (port == d) {
-            produce None
-          } else {
-            produce Some(port)
-          },
+          Some(d) => port == d ? None : Some(port),
           None => Some(port),
         }
         let url1 = setPort(url: p.url, port: portOpt)
@@ -839,18 +862,13 @@ function portDelimiter(p: Parser, c: String): Parser {
 
   return p |> withState(state: PathStart) |> step(c)
 }
-
-function parsePortNumber(text: String): Option<Int> {
+function parsePortNumber(text: String): Result<Option<Int>, ArithError> {
   return match parseNonNeg(text) {
-    None => None,
-    Some(n) => if (n > 65535) {
-      produce None
-    } else {
-      produce Some(n)
-    },
+    Err(e) => Err(e),
+    Ok(None) => Ok(None),
+    Ok(Some(n)) => n > 65535 ? Ok(None) : Ok(Some(n)),
   }
 }
-
 function stepFile(p: Parser, c: String): Parser {
   let url0 = setScheme(url: p.url, scheme: "file")
   let url1 = setHost(url: url0, hostValue: Some(Empty))
@@ -946,9 +964,11 @@ function stepFileHost(p: Parser, c: String): Parser {
 
 function stepPathStart(p: Parser, c: String): Parser {
   return match specialScheme(scheme: p.url.scheme) {
-    Some(_) => if (c == "/" || c == "\\") {
-      produce p |> withState(state: Path) |> advance
-    } else {
+    Some(_) => {
+      if (c == "/" || c == "\\") {
+        produce p |> withState(state: Path) |> advance
+      }
+
       produce p |> withState(state: Path) |> step(c)
     },
     None => {
@@ -982,13 +1002,12 @@ function stepPath(p: Parser, c: String): Parser {
 
   return match pathSepChar(c, scheme: p.url.scheme) {
     Some(_) => pathDelimiter(p, c),
-    None => {
-      let encoded = percent.percentEncode(input: c, set: EncodePath)
-      produce p |> withBuffer(buffer: p.buffer + encoded) |> advance
+    None => match percent.percentEncode(input: c, set: EncodePath) {
+      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Ok(encoded) => p |> withBuffer(buffer: p.buffer + encoded) |> advance,
     },
   }
 }
-
 function pathDelimiter(p: Parser, c: String): Parser {
   // flush buffer as segment
   let p1 = flushPathSegment(p)
@@ -1024,39 +1043,43 @@ type PathSegmentKind =
   | SingleDot
   | LiteralSegment(String)
 
-function pathSegmentKind(seg: String): PathSegmentKind {
-  return match seg |> percent.asciiLower {
-    ".." => DoubleDot,
-    "%2e." => DoubleDot,
-    ".%2e" => DoubleDot,
-    "%2e%2e" => DoubleDot,
-    "." => SingleDot,
-    "%2e" => SingleDot,
-    other => LiteralSegment(other),
+function pathSegmentKind(seg: String): Result<PathSegmentKind, ArithError> {
+  return match percent.asciiLower(text: seg) {
+    Err(e) => Err(e),
+    Ok(lower) => Ok(
+      match lower {
+        ".." => DoubleDot,
+        "%2e." => DoubleDot,
+        ".%2e" => DoubleDot,
+        "%2e%2e" => DoubleDot,
+        "." => SingleDot,
+        "%2e" => SingleDot,
+        other => LiteralSegment(other),
+      },
+    ),
   }
 }
-
 function flushPathSegment(p: Parser): Parser {
   let seg = p.buffer
   return match pathSegmentKind(seg) {
-    DoubleDot => {
+    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Ok(DoubleDot) => {
       // Empty PathList after shorten serializes as `/` for special schemes
       // (see serializePathList); no phantom "" segment.
       let path1 = shortenPath(path: p.url.path)
       produce withUrl(p, url: setPath(url: p.url, path: path1))
     },
-    SingleDot => {
+    Ok(SingleDot) => {
       // Single-dot is a no-op on the path list; empty still serializes as `/`.
       produce withUrl(p, url: setPath(url: p.url, path: p.url.path))
     },
-    LiteralSegment(_) => {
+    Ok(LiteralSegment(_)) => {
       // Use original seg (not lowercased) for storage.
       let path1 = appendSegment(path: p.url.path, seg)
       produce withUrl(p, url: setPath(url: p.url, path: path1))
     },
   }
 }
-
 function shortenPath(path: Path): Path {
   return match path {
     PathOpaque(s) => PathOpaque(s),
@@ -1094,43 +1117,50 @@ function stepOpaquePath(p: Parser, c: String): Parser {
     return withState(p, state: Finished)
   }
 
-  let encoded = percent.percentEncode(input: c, set: EncodeC0)
-  let path1 = match p.url.path {
-    PathOpaque(s) => PathOpaque(s + encoded),
-    PathList(_) => PathOpaque(encoded),
+  return match percent.percentEncode(input: c, set: EncodeC0) {
+    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Ok(encoded) => {
+      let path1 = match p.url.path {
+        PathOpaque(s) => PathOpaque(s + encoded),
+        PathList(_) => PathOpaque(encoded),
+      }
+      produce p |> withUrl(url: setPath(url: p.url, path: path1)) |> advance
+    },
   }
-
-  return p |> withUrl(url: setPath(url: p.url, path: path1)) |> advance
 }
-
 function stepQuery(p: Parser, c: String): Parser {
   if (c == "" || c == "#") {
     let set = queryEncodeSet(scheme: p.url.scheme)
-    let encoded = percent.percentEncode(input: p.buffer, set)
-    let url1 = setQuery(url: p.url, query: Some(encoded))
-    let p1 = p |> withUrl(url: url1) |> withBuffer(buffer: "")
-    if (c == "#") {
-      let url2 = setFragment(url: p1.url, fragment: Some(""))
-      return p1 |> withUrl(url: url2) |> withState(state: Fragment) |> advance
-    }
+    return match percent.percentEncode(input: p.buffer, set) {
+      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Ok(encoded) => {
+        let url1 = setQuery(url: p.url, query: Some(encoded))
+        let p1 = p |> withUrl(url: url1) |> withBuffer(buffer: "")
+        if (c == "#") {
+          let url2 = setFragment(url: p1.url, fragment: Some(""))
+          produce p1 |> withUrl(url: url2) |> withState(state: Fragment) |> advance
+        }
 
-    return p1 |> withState(state: Finished)
+        produce p1 |> withState(state: Finished)
+      },
+    }
   }
 
   return p |> withBuffer(buffer: p.buffer + c) |> advance
 }
-
 function stepFragment(p: Parser, c: String): Parser {
   if (c == "") {
-    let encoded = percent.percentEncode(input: p.buffer, set: EncodeFragment)
-    let url1 = setFragment(url: p.url, fragment: Some(encoded))
-
-    return p |> withUrl(url: url1) |> withState(state: Finished)
+    return match percent.percentEncode(input: p.buffer, set: EncodeFragment) {
+      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Ok(encoded) => {
+        let url1 = setFragment(url: p.url, fragment: Some(encoded))
+        produce p |> withUrl(url: url1) |> withState(state: Finished)
+      },
+    }
   }
 
   return p |> withBuffer(buffer: p.buffer + c) |> advance
 }
-
 // ── URL field setters ──────────────────────────────────────────────────
 
 function setScheme(url: Url, scheme: String): Url {
@@ -1213,7 +1243,7 @@ function setFragment(url: Url, fragment: Option<String>): Url {
 
 // ── Serializer helpers ─────────────────────────────────────────────────
 
-function serializeAuthority(url: Url, hostValue: Host): String {
+function serializeAuthority(url: Url, hostValue: Host): Result<String, ArithError> {
   let cred = if (string.length(of: url.username) == 0 && string.length(of: url.password) == 0) {
     produce ""
   } else {
@@ -1224,42 +1254,51 @@ function serializeAuthority(url: Url, hostValue: Host): String {
     }
     produce url.username + pass + "@"
   }
-  let h = host.serialize(host: hostValue)
+  let h = try host.serialize(host: hostValue)
   let port = match url.port | None => "" | Some(n) => ":" + int.toString(of: n)
 
-  return cred + h + port
+  return Ok(cred + h + port)
 }
-
-function appendPathSerial(out: String, url: Url, hostNull: Bool): String {
+function appendPathSerial(out: String, url: Url, hostNull: Bool): Result<String, ArithError> {
   return match url.path {
-    PathOpaque(s) => out + s,
+    PathOpaque(s) => Ok(out + s),
     PathList(segs) => {
       produce match specialScheme(scheme: url.scheme) {
-        None => if (hostNull && list.length(of: segs) > 1) {
-          produce match list.head(of: segs) {
-            Some("") => {
-              // prevent accidental authority
-              produce out + "/." + serializePathList(segs, scheme: url.scheme)
-            },
-            _ => out + serializePathList(segs, scheme: url.scheme),
+        None => {
+          let n = try list.length(of: segs)
+          if (hostNull && n > 1) {
+            produce match list.head(of: segs) {
+              Some("") => {
+                // prevent accidental authority
+                let path = try serializePathList(segs, scheme: url.scheme)
+                produce Ok(out + "/." + path)
+              },
+              _ => {
+                let path = try serializePathList(segs, scheme: url.scheme)
+                produce Ok(out + path)
+              },
+            }
           }
-        } else {
-          produce out + serializePathList(segs, scheme: url.scheme)
+
+          let path = try serializePathList(segs, scheme: url.scheme)
+          produce Ok(out + path)
         },
-        Some(_) => out + serializePathList(segs, scheme: url.scheme),
+        Some(_) => {
+          let path = try serializePathList(segs, scheme: url.scheme)
+          produce Ok(out + path)
+        },
       }
     },
   }
 }
-
-function serializePathList(segs: List<String>, scheme: String): String {
-  if (list.length(of: segs) == 0) {
-    return match specialScheme(scheme) | Some(_) => "/" | None => ""
+function serializePathList(segs: List<String>, scheme: String): Result<String, ArithError> {
+  let n = try list.length(of: segs)
+  if (n == 0) {
+    return Ok(match specialScheme(scheme) | Some(_) => "/" | None => "")
   }
 
-  return serializePathFrom(segs, acc: "")
+  return Ok(serializePathFrom(segs, acc: ""))
 }
-
 function serializePathFrom(segs: List<String>, acc: String): String {
   return match segs {
     [] => acc,
@@ -1283,212 +1322,164 @@ function appendFragment(out: String, fragment: Option<String>): String {
 function parseOriginForm(target: String): Result<RequestTarget, UrlError> {
   // Split on first ? ; path must be a single absolute-path (not // or /\)
   return match indexOf(hay: target, needle: "?") {
-    None => match originFormPath(path: target) {
+    Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+    Ok(None) => match originFormPath(path: target) {
       Err(e) => Err(e),
       Ok(path) => {
         // Normalize path via a synthetic absolute parse; fail closed on error.
         produce match parseAbsolute(input: "http://_placeholder.invalid" + path) {
-          Ok(url) => Ok(RequestTarget(path: pathname(url), query: "")),
+          Ok(url) => match pathname(url) {
+            Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+            Ok(p) => Ok(RequestTarget(path: p, query: "")),
+          },
           Err(_) => Err(UrlInvalidRequestTarget),
         }
       },
     },
-    Some(q) => {
-      let pathPart = string.slice(of: target, from: 0, to: q)
-      let queryPart = string.slice(of: target, from: q + 1, to: string.length(of: target))
+    Ok(Some(q)) => match q + 1 {
+      Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+      Ok(qNext) => {
+        let pathPart = string.slice(of: target, from: 0, to: q)
+        let queryPart = string.slice(of: target, from: qNext, to: string.length(of: target))
 
-      produce match originFormPath(path: pathPart) {
-        Err(e) => Err(e),
-        Ok(path) => match parseAbsolute(
-          input: "http://_placeholder.invalid" + path + "?" + queryPart,
-        ) {
-          Ok(url) => {
-            let qOut = match url.query | None => "" | Some(s) => s
-            produce Ok(RequestTarget(path: pathname(url), query: qOut))
+        produce match originFormPath(path: pathPart) {
+          Err(e) => Err(e),
+          Ok(path) => match parseAbsolute(
+            input: "http://_placeholder.invalid" + path + "?" + queryPart,
+          ) {
+            Ok(url) => {
+              let qOut = match url.query | None => "" | Some(s) => s
+              produce match pathname(url) {
+                Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+                Ok(p) => Ok(RequestTarget(path: p, query: qOut)),
+              }
+            },
+            Err(_) => Err(UrlInvalidRequestTarget),
           },
-          Err(_) => Err(UrlInvalidRequestTarget),
-        },
+        }
+      },
+    },
+  }
+}
+function originFormPath(path: String): Result<String, UrlError> {
+  return match charAt(text: path, i: 0) {
+    Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+    Ok(first) => {
+      if (string.length(of: path) == 0 || first != "/") {
+        produce Err(UrlInvalidRequestTarget)
+      }
+
+      produce match charAt(text: path, i: 1) {
+        Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
+        Ok(second) => second == "/" || second == "\\" ? Err(UrlInvalidRequestTarget) : Ok(path),
       }
     },
   }
 }
-
-/// Accept a valid origin-form path string, or UrlInvalidRequestTarget.
-function originFormPath(path: String): Result<String, UrlError> {
-  if (string.length(of: path) == 0 || charAt(text: path, i: 0) != "/") {
-    return Err(UrlInvalidRequestTarget)
-  }
-
-  let second = charAt(text: path, i: 1)
-  if (second == "/" || second == "\\") {
-    return Err(UrlInvalidRequestTarget)
-  }
-
-  return Ok(path)
-}
-
 // ── String utilities ───────────────────────────────────────────────────
 
-function charAt(text: String, i: Int): String {
+function charAt(text: String, i: Int): Result<String, ArithError> {
   if (i < 0 || i >= string.length(of: text)) {
-    return ""
+    return Ok("")
   }
 
-  return string.slice(of: text, from: i, to: i + 1)
+  return Ok(string.slice(of: text, from: i, to: try i + 1))
 }
-
-function indexOf(hay: String, needle: String): Option<Int> {
+function indexOf(hay: String, needle: String): Result<Option<Int>, ArithError> {
   return indexOfFrom(hay, needle, from: 0)
 }
-
-function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
+function indexOfFrom(hay: String, needle: String, from: Int): Result<Option<Int>, ArithError> {
   let hLen = string.length(of: hay)
   let nLen = string.length(of: needle)
-  if (from + nLen > hLen) {
-    return None
+  let end = try from + nLen
+  if (end > hLen) {
+    return Ok(None)
   }
 
-  let piece = string.slice(of: hay, from, to: from + nLen)
+  let piece = string.slice(of: hay, from, to: end)
   if (piece == needle) {
-    return Some(from)
+    return Ok(Some(from))
   }
 
-  return indexOfFrom(hay, needle, from: from + 1)
+  return indexOfFrom(hay, needle, from: try from + 1)
 }
-
-function trimC0Space(text: String): String {
-  let start = skipC0SpaceStart(text, from: 0)
-  let end = skipC0SpaceEnd(text, to: string.length(of: text))
+function trimC0Space(text: String): Result<String, ArithError> {
+  let start = try skipC0SpaceStart(text, from: 0)
+  let end = try skipC0SpaceEnd(text, to: string.length(of: text))
   if (start >= end) {
-    return ""
+    return Ok("")
   }
 
-  return string.slice(of: text, from: start, to: end)
+  return Ok(string.slice(of: text, from: start, to: end))
 }
-
-function skipC0SpaceStart(text: String, from: Int): Int {
+function skipC0SpaceStart(text: String, from: Int): Result<Int, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return from
+    return Ok(from)
   }
 
-  let ch = charAt(text, i: from)
+  let ch = try charAt(text, i: from)
   return match ch {
-    "\u{0}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{1}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{2}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{3}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{4}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{5}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{6}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{7}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{8}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{9}" => skipC0SpaceStart(text, from: from + 1),
-    "\n" => skipC0SpaceStart(text, from: from + 1),
-    "\u{B}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{C}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{D}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{E}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{F}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{10}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{11}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{12}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{13}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{14}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{15}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{16}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{17}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{18}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{19}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{1A}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{1B}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{1C}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{1D}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{1E}" => skipC0SpaceStart(text, from: from + 1),
-    "\u{1F}" => skipC0SpaceStart(text, from: from + 1),
-    " " => skipC0SpaceStart(text, from: from + 1),
-    _ => from,
+    "\u{0}" | "\u{1}" | "\u{2}" | "\u{3}" | "\u{4}" | "\u{5}" | "\u{6}" | "\u{7}" | "\u{8}" | "\u{9}" | "\n" | "\u{B}" | "\u{C}" | "\u{D}" | "\u{E}" | "\u{F}" | "\u{10}" | "\u{11}" | "\u{12}" | "\u{13}" | "\u{14}" | "\u{15}" | "\u{16}" | "\u{17}" | "\u{18}" | "\u{19}" | "\u{1A}" | "\u{1B}" | "\u{1C}" | "\u{1D}" | "\u{1E}" | "\u{1F}" | " " => skipC0SpaceStart(
+      text,
+      from: try from + 1,
+    ),
+    _ => Ok(from),
   }
 }
-
-function skipC0SpaceEnd(text: String, to: Int): Int {
+function skipC0SpaceEnd(text: String, to: Int): Result<Int, ArithError> {
   if (to <= 0) {
-    return 0
+    return Ok(0)
   }
 
-  let ch = charAt(text, i: to - 1)
+  let prev = try to - 1
+  let ch = try charAt(text, i: prev)
+
   return match ch {
-    "\u{0}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{1}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{2}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{3}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{4}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{5}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{6}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{7}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{8}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{9}" => skipC0SpaceEnd(text, to: to - 1),
-    "\n" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{B}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{C}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{D}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{E}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{F}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{10}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{11}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{12}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{13}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{14}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{15}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{16}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{17}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{18}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{19}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{1A}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{1B}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{1C}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{1D}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{1E}" => skipC0SpaceEnd(text, to: to - 1),
-    "\u{1F}" => skipC0SpaceEnd(text, to: to - 1),
-    " " => skipC0SpaceEnd(text, to: to - 1),
-    _ => to,
+    "\u{0}" | "\u{1}" | "\u{2}" | "\u{3}" | "\u{4}" | "\u{5}" | "\u{6}" | "\u{7}" | "\u{8}" | "\u{9}" | "\n" | "\u{B}" | "\u{C}" | "\u{D}" | "\u{E}" | "\u{F}" | "\u{10}" | "\u{11}" | "\u{12}" | "\u{13}" | "\u{14}" | "\u{15}" | "\u{16}" | "\u{17}" | "\u{18}" | "\u{19}" | "\u{1A}" | "\u{1B}" | "\u{1C}" | "\u{1D}" | "\u{1E}" | "\u{1F}" | " " => skipC0SpaceEnd(
+      text,
+      to: prev,
+    ),
+    _ => Ok(to),
   }
 }
-
-function removeAsciiTabNewline(text: String): String {
+function removeAsciiTabNewline(text: String): Result<String, ArithError> {
   return removeTabNlFrom(text, from: 0, acc: "")
 }
-
-function removeTabNlFrom(text: String, from: Int, acc: String): String {
+function removeTabNlFrom(text: String, from: Int, acc: String): Result<String, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return acc
+    return Ok(acc)
   }
 
-  let ch = charAt(text, i: from)
+  let ch = try charAt(text, i: from)
   if (ch == "\u{9}" || ch == "\n" || ch == "\u{D}") {
-    return removeTabNlFrom(text, from: from + 1, acc)
+    return removeTabNlFrom(text, from: try from + 1, acc)
   }
 
-  return removeTabNlFrom(text, from: from + 1, acc: acc + ch)
+  return removeTabNlFrom(text, from: try from + 1, acc: acc + ch)
 }
-
-function parseNonNeg(text: String): Option<Int> {
+function parseNonNeg(text: String): Result<Option<Int>, ArithError> {
   if (string.length(of: text) == 0) {
-    return None
+    return Ok(None)
   }
 
   return parseNonNegFrom(text, from: 0, acc: 0)
 }
-
-function parseNonNegFrom(text: String, from: Int, acc: Int): Option<Int> {
+function parseNonNegFrom(text: String, from: Int, acc: Int): Result<Option<Int>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return Some(acc)
+    return Ok(Some(acc))
   }
 
-  return match percent.digitValue(ch: charAt(text, i: from)) {
-    None => None,
-    Some(d) => parseNonNegFrom(text, from: from + 1, acc: acc * 10 + d),
+  let ch = try charAt(text, i: from)
+  return match percent.digitValue(ch) {
+    None => Ok(None),
+    Some(d) => {
+      let scaled = try acc * 10
+      let next = try scaled + d
+
+      produce parseNonNegFrom(text, from: try from + 1, acc: next)
+    },
   }
 }

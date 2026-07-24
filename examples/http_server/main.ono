@@ -103,21 +103,24 @@ async function serveMessage(
     Ok(req) => {
       let response = http.handle(req, fileResponse: static.fileResponse)
       // Connection is a domain ADT (Close | KeepAlive).
+      // ArithError from header scan → Close (fail closed).
       let connection = match http.headerHasToken(
         headers: req.headers,
         name: "connection",
         token: "close",
       ) {
-        Some(_) => Close,
-        None => match req.version {
+        Err(_) => Close,
+        Ok(Some(_)) => Close,
+        Ok(None) => match req.version {
           Http11 => KeepAlive,
           Http10 => match http.headerHasToken(
             headers: req.headers,
             name: "connection",
             token: "keep-alive",
           ) {
-            Some(_) => KeepAlive,
-            None => Close,
+            Err(_) => Close,
+            Ok(Some(_)) => KeepAlive,
+            Ok(None) => Close,
           },
         },
       }

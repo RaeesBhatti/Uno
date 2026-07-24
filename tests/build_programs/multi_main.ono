@@ -3,7 +3,7 @@ import "file:./helper.ono"
 import "ono:log"
 
 export function main(): Int {
-  assert helper.double(of: 21) == 42
+  assert match helper.double(of: 21) | Ok(n) => n == 42 | Err(_) => false
   log.info(message: "multi ok")
 
   return 0

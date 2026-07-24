@@ -1,6 +1,6 @@
 import "ono:decode"
 import "ono:json"
-import { type DecodeError } from "ono:decode"
+import { type DecodeError } from "ono:core"
 import { type JsonValue } from "ono:json"
 
 function readUser(

@@ -1,5 +1,6 @@
 // Spec §17-style showcase without host packages (no web/http / fs / timer).
 import "ono:list"
+import { Keep, Drop } from "ono:core"
 import "ono:log"
 import "ono:string"
 import "ono:json"
@@ -18,9 +19,9 @@ function activeNames(of: List<Row>): List<String> {
       where: (
         u,
       ) => if (u.active) {
-        produce Some(u)
+        produce Keep
       } else {
-        produce None
+        produce Drop
       },
     )
     |> list.map(transform: (u) => u.name)
@@ -47,7 +48,12 @@ export function main(): Result<Int, String> {
       produce Ok(0)
     },
     many => {
-      log.info(message: `${list.length(of: many)} users online`)
+      let n = match list.length(of: many) {
+        Ok(v) => v,
+        Err(_) => 0,
+      }
+      log.info(message: `${n} users online`)
+
       produce Ok(0)
     },
   }
@@ -59,9 +65,9 @@ test "inactive users are excluded" {
       where: (
         u,
       ) => if (u.active) {
-        produce Some(u)
+        produce Keep
       } else {
-        produce None
+        produce Drop
       },
     )
     |> list.map(transform: (u) => u.name)

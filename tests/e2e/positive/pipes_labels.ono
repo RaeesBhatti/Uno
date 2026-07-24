@@ -1,15 +1,25 @@
 import "ono:list"
 import "ono:log"
 
-function add(left: Int, right: Int): Int {
+function add(left: Int, right: Int): Result<Int, ArithError> {
   return left + right
 }
 
-export function main(): Int {
+export function main(): Result<Int, ArithError> {
   let xs = [1, 2, 3]
-  let sum = xs |> list.fold(from: 0, with: (acc, n) => add(left: acc, right: n))
+  let sum = try xs
+    |> list.fold(
+      from: Ok(0),
+      with: (
+        acc,
+        n,
+      ) => match acc {
+        Err(e) => Err(e),
+        Ok(a) => add(left: a, right: n),
+      },
+    )
   assert sum == 6
   log.info(message: "pipes labels ok")
 
-  return 0
+  return Ok(0)
 }

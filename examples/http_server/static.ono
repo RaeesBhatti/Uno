@@ -13,8 +13,9 @@ export let siteRoot: String = "examples/http_server/public"
 /// Map a URL path to an HTTP Response (200 / 403 / 404 / 500).
 export function fileResponse(urlPath: String): Response {
   return match safeRelative(urlPath) {
-    None => http.forbidden(message: "invalid path\n"),
-    Some(rel) => {
+    Err(_) => http.internalError(message: "path resolution error\n"),
+    Ok(None) => http.forbidden(message: "invalid path\n"),
+    Ok(Some(rel)) => {
       let disk = joinRoot(root: siteRoot, rel)
       produce serveDisk(disk, urlPath)
     },
@@ -45,9 +46,12 @@ function serveIndex(disk: String): Response {
 }
 
 function readFile(disk: String, urlPath: String): Response {
-  return match fs.readText(path: disk) {
-    Err(e) => mapIoError(err: e),
-    Ok(body) => http.ok(body, contentType: contentTypeFor(urlPath)),
+  return match contentTypeFor(urlPath) {
+    Err(_) => http.internalError(message: "content-type resolution error\n"),
+    Ok(ct) => match fs.readText(path: disk) {
+      Err(e) => mapIoError(err: e),
+      Ok(body) => http.ok(body, contentType: ct),
+    },
   }
 }
 
@@ -62,10 +66,10 @@ function mapIoError(err: IoError): Response {
 
 /// Reject `..`, empty segments after strip, and non-relative shapes.
 /// Leading `/` is stripped. `""` or `"/"` → `"."` (site root).
-function safeRelative(urlPath: String): Option<String> {
+function safeRelative(urlPath: String): Result<Option<String>, ArithError> {
   let trimmed = stripLeadingSlashes(text: urlPath)
   if (string.length(of: trimmed) == 0) {
-    return Some(".")
+    return Ok(Some("."))
   }
 
   return validateSegments(text: trimmed, from: 0, acc: "")
@@ -85,26 +89,32 @@ function stripLeadingSlashes(text: String): String {
   return text
 }
 
-function validateSegments(text: String, from: Int, acc: String): Option<String> {
+function validateSegments(
+  text: String,
+  from: Int,
+  acc: String,
+): Result<Option<String>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
     if (string.length(of: acc) == 0) {
-      return Some(".")
+      return Ok(Some("."))
     }
 
-    return Some(acc)
+    return Ok(Some(acc))
   }
 
   return match nextSegment(text, from) {
-    None => None,
-    Some(seg) => {
+    Err(e) => Err(e),
+    Ok(None) => Ok(None),
+    Ok(Some(seg)) => {
       if (seg.part == "" || seg.part == "." || seg.part == "..") {
-        produce None
+        produce Ok(None)
       }
 
       produce match segmentOk(text: seg.part) {
-        None => None,
-        Some(_) => {
+        Err(e) => Err(e),
+        Ok(None) => Ok(None),
+        Ok(Some(_)) => {
           let nextAcc = if (string.length(of: acc) == 0) {
             produce seg.part
           } else {
@@ -117,39 +127,46 @@ function validateSegments(text: String, from: Int, acc: String): Option<String> 
   }
 }
 
-function nextSegment(text: String, from: Int): Option<{ part: String, next: Int }> {
+function nextSegment(
+  text: String,
+  from: Int,
+): Result<Option<{ part: String, next: Int }>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return None
+    return Ok(None)
   }
 
   return match indexOfFrom(hay: text, needle: "/", from) {
-    None => Some({ part: string.slice(of: text, from, to: len), next: len }),
-    Some(at) => {
+    Err(e) => Err(e),
+    Ok(None) => Ok(Some({ part: string.slice(of: text, from, to: len), next: len })),
+    Ok(Some(at)) => {
       if (at == from) {
-        produce None
+        produce Ok(None)
       }
 
-      produce Some({ part: string.slice(of: text, from, to: at), next: at + 1 })
+      produce match at + 1 {
+        Err(e) => Err(e),
+        Ok(next) => Ok(Some({ part: string.slice(of: text, from, to: at), next: next })),
+      }
     },
   }
 }
 
 /// Allow letters, digits, dot, underscore, hyphen only (per path segment).
-function segmentOk(text: String): Option<String> {
+function segmentOk(text: String): Result<Option<String>, ArithError> {
   return segmentOkFrom(text, from: 0)
 }
 
-function segmentOkFrom(text: String, from: Int): Option<String> {
+function segmentOkFrom(text: String, from: Int): Result<Option<String>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return Some(text)
+    return Ok(Some(text))
   }
 
-  let ch = string.slice(of: text, from, to: from + 1)
+  let ch = string.slice(of: text, from, to: try from + 1)
   return match segCharClass(ch) {
-    None => None,
-    Some(_) => segmentOkFrom(text, from: from + 1),
+    None => Ok(None),
+    Some(_) => segmentOkFrom(text, from: try from + 1),
   }
 }
 
@@ -174,54 +191,61 @@ function joinRoot(root: String, rel: String): String {
   return root + "/" + rel
 }
 
-function contentTypeFor(urlPath: String): String {
+function contentTypeFor(urlPath: String): Result<String, ArithError> {
   return match extensionOf(urlPath) {
-    "html" => "text/html; charset=utf-8",
-    "htm" => "text/html; charset=utf-8",
-    "css" => "text/css; charset=utf-8",
-    "js" => "text/javascript; charset=utf-8",
-    "json" => "application/json",
-    "txt" => "text/plain; charset=utf-8",
-    "svg" => "image/svg+xml",
-    "md" => "text/markdown; charset=utf-8",
-    _ => "application/octet-stream",
+    Err(e) => Err(e),
+    Ok(ext) => Ok(
+      match ext {
+        "html" => "text/html; charset=utf-8",
+        "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "md" => "text/markdown; charset=utf-8",
+        _ => "application/octet-stream",
+      },
+    ),
   }
 }
 
-function extensionOf(urlPath: String): String {
+function extensionOf(urlPath: String): Result<String, ArithError> {
   let len = string.length(of: urlPath)
   return extensionFrom(urlPath, i: len)
 }
 
-function extensionFrom(urlPath: String, i: Int): String {
+function extensionFrom(urlPath: String, i: Int): Result<String, ArithError> {
   if (i <= 0) {
-    return ""
+    return Ok("")
   }
 
-  let ch = string.slice(of: urlPath, from: i - 1, to: i)
+  let prev = try i - 1
+  let ch = string.slice(of: urlPath, from: prev, to: i)
   if (ch == "/") {
-    return ""
+    return Ok("")
   }
 
   if (ch == ".") {
     let end = urlPath |> string.length
-    return urlPath |> string.slice(from: i, to: end)
+    return Ok(urlPath |> string.slice(from: i, to: end))
   }
 
-  return extensionFrom(urlPath, i: i - 1)
+  return extensionFrom(urlPath, i: prev)
 }
 
-function indexOfFrom(hay: String, needle: String, from: Int): Option<Int> {
+function indexOfFrom(hay: String, needle: String, from: Int): Result<Option<Int>, ArithError> {
   let hLen = string.length(of: hay)
   let nLen = string.length(of: needle)
-  if (from + nLen > hLen) {
-    return None
+  let end = try from + nLen
+  if (end > hLen) {
+    return Ok(None)
   }
 
-  let piece = string.slice(of: hay, from, to: from + nLen)
+  let piece = string.slice(of: hay, from, to: end)
   if (piece == needle) {
-    return Some(from)
+    return Ok(Some(from))
   }
 
-  return indexOfFrom(hay, needle, from: from + 1)
+  return indexOfFrom(hay, needle, from: try from + 1)
 }

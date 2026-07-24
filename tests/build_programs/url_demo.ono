@@ -17,17 +17,21 @@ export function main(): Int {
     Err(e) => panic("parse absolute failed"),
     Ok(u) => {
       assert u.scheme == "https"
-      assert url.pathname(url: u) == "/a/b"
+      assert match url.pathname(url: u) | Ok(s) => s == "/a/b" | Err(_) => false
       assert url.search(url: u) == "?x=1"
-      assert url.hostString(url: u) == "example.com"
+      assert match url.hostString(url: u) | Ok(s) => s == "example.com" | Err(_) => false
       match u.port {
         Some(8080) => assert true,
         _ => panic("expected port 8080"),
       }
-      let s = url.serialize(url: u, fragment: IncludeFragment)
-      assert s == "https://example.com:8080/a/b?x=1#h"
-      let noFrag = url.serialize(url: u, fragment: ExcludeFragment)
-      assert noFrag == "https://example.com:8080/a/b?x=1"
+      match url.serialize(url: u, fragment: IncludeFragment) {
+        Err(_) => panic("serialize with fragment failed"),
+        Ok(s) => assert s == "https://example.com:8080/a/b?x=1#h",
+      }
+      match url.serialize(url: u, fragment: ExcludeFragment) {
+        Err(_) => panic("serialize without fragment failed"),
+        Ok(noFrag) => assert noFrag == "https://example.com:8080/a/b?x=1",
+      }
 
       produce 0
     },
@@ -41,8 +45,10 @@ export function main(): Int {
         None => assert true,
         Some(_) => panic("default https port must be omitted from record"),
       }
-      let s = url.serialize(url: u, fragment: ExcludeFragment)
-      assert s == "https://example.com/x"
+      match url.serialize(url: u, fragment: ExcludeFragment) {
+        Err(_) => panic("serialize https default port failed"),
+        Ok(s) => assert s == "https://example.com/x",
+      }
 
       produce 0
     },
@@ -56,8 +62,10 @@ export function main(): Int {
         None => assert true,
         Some(_) => panic("default http port must be omitted from record"),
       }
-      let s = url.serialize(url: u, fragment: ExcludeFragment)
-      assert s == "http://example.com/y"
+      match url.serialize(url: u, fragment: ExcludeFragment) {
+        Err(_) => panic("serialize http default port failed"),
+        Ok(s) => assert s == "http://example.com/y",
+      }
 
       produce 0
     },
@@ -69,8 +77,10 @@ export function main(): Int {
     Ok(u) => {
       assert u.username == "user"
       assert u.password == "pass"
-      let s = url.serialize(url: u, fragment: ExcludeFragment)
-      assert s == "https://user:pass@example.com/secret"
+      match url.serialize(url: u, fragment: ExcludeFragment) {
+        Err(_) => panic("serialize credentials failed"),
+        Ok(s) => assert s == "https://user:pass@example.com/secret",
+      }
 
       produce 0
     },
@@ -79,13 +89,13 @@ export function main(): Int {
   // Path . / .. normalization
   match url.parseAbsolute(input: "http://ex.com/a/b/../c/./d") {
     Err(_) => panic("path normalize parse failed"),
-    Ok(u) => assert url.pathname(url: u) == "/a/c/d",
+    Ok(u) => assert match url.pathname(url: u) | Ok(s) => s == "/a/c/d" | Err(_) => false,
   }
 
   // Percent-encoded .. segment normalizes
   match url.parseAbsolute(input: "http://ex.com/a/b/%2e%2e/c") {
     Err(_) => panic("%2e%2e path parse failed"),
-    Ok(u) => assert url.pathname(url: u) == "/a/c",
+    Ok(u) => assert match url.pathname(url: u) | Ok(s) => s == "/a/c" | Err(_) => false,
   }
 
   // Relative resolve with base
@@ -94,9 +104,9 @@ export function main(): Int {
     Ok(base) => match url.parse(input: "../other?q=1", base: Some(base)) {
       Err(_) => panic("relative parse failed"),
       Ok(u) => {
-        assert url.pathname(url: u) == "/other"
+        assert match url.pathname(url: u) | Ok(s) => s == "/other" | Err(_) => false
         assert url.search(url: u) == "?q=1"
-        assert url.hostString(url: u) == "example.com"
+        assert match url.hostString(url: u) | Ok(s) => s == "example.com" | Err(_) => false
 
         produce 0
       },
@@ -106,19 +116,19 @@ export function main(): Int {
   // IPv4 host
   match url.parseAbsolute(input: "http://127.0.0.1/hi") {
     Err(_) => panic("ipv4 parse failed"),
-    Ok(u) => assert url.hostString(url: u) == "127.0.0.1",
+    Ok(u) => assert match url.hostString(url: u) | Ok(s) => s == "127.0.0.1" | Err(_) => false,
   }
 
   // IPv6 host
   match url.parseAbsolute(input: "http://[::1]/") {
     Err(_) => panic("ipv6 parse failed"),
-    Ok(u) => assert url.hostString(url: u) == "[::1]",
+    Ok(u) => assert match url.hostString(url: u) | Ok(s) => s == "[::1]" | Err(_) => false,
   }
 
   // Percent-encoded path segment preserved / encoded
   match url.parseAbsolute(input: "http://ex.com/a%20b") {
     Err(_) => panic("percent path parse failed"),
-    Ok(u) => assert url.pathname(url: u) == "/a%20b",
+    Ok(u) => assert match url.pathname(url: u) | Ok(s) => s == "/a%20b" | Err(_) => false,
   }
 
   // Failure: empty host for https

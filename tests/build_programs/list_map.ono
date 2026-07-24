@@ -1,21 +1,23 @@
 import "ono:list"
+import { Keep, Drop } from "ono:core"
 import "ono:log"
 
-export function main(): Int {
+export function main(): Result<Int, ArithError> {
   let xs = [1, 2, 3, 4, 5]
   let doubled = xs |> list.map(transform: (n) => n * 2)
-  let evens = doubled
+  let doubledOk = doubled |> list.map(transform: (r) => match r | Ok(m) => m | Err(_) => 0)
+  let evens = doubledOk
     |> list.filter(
       where: (
         n,
-      ) => if (n % 4 == 0) {
-        produce Some(n)
-      } else {
-        produce None
+      ) => match n % 4 {
+        Ok(r) => r == 0 ? Keep : Drop,
+        Err(_) => Drop,
       },
     )
-  assert list.length(of: evens) == 2
+  let len = try list.length(of: evens)
+  assert len == 2
   log.info(message: "list map ok")
 
-  return 0
+  return Ok(0)
 }

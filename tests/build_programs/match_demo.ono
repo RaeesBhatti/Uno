@@ -19,7 +19,7 @@ export function main(): Int {
     },
     [x, ...rest] => {
       assert x == 1
-      assert listLength(of: rest) == 2
+      assert match listLength(of: rest) | Ok(n) => n == 2 | Err(_) => false
 
       produce 0
     },
@@ -29,6 +29,12 @@ export function main(): Int {
   return 0
 }
 
-function listLength(of: List<Int>): Int {
-  return match of | [] => 0 | [_, ...rest] => 1 + listLength(of: rest)
+function listLength(of: List<Int>): Result<Int, ArithError> {
+  return match of {
+    [] => Ok(0),
+    [_, ...rest] => {
+      let n = try listLength(of: rest)
+      produce 1 + n
+    },
+  }
 }

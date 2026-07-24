@@ -45,9 +45,9 @@ export function tokenize(
   let t0 = Tokenizer(input, policy, tokens: [], index: 0, nextIndex: 0, codePoint: "")
   return match tokenizeLoop(t: t0) {
     Err(e) => Err(e),
-    Ok(t) => {
-      let tEnd = addTokenDefaultLen(t, ty: TokEnd, nextPosition: t.index, valuePosition: t.index)
-      produce Ok(tEnd.tokens)
+    Ok(t) => match addTokenDefaultLen(t, ty: TokEnd, nextPosition: t.index, valuePosition: t.index) {
+      Err(e) => Err(e),
+      Ok(tEnd) => Ok(tEnd.tokens),
     },
   }
 }
@@ -58,59 +58,79 @@ function tokenizeLoop(t: Tokenizer): Result<Tokenizer, TokenizeError> {
     return Ok(t)
   }
 
-  let t1 = seekGet(t, index: t.index)
-  let c = t1.codePoint
+  return match seekGet(t, index: t.index) {
+    Err(e) => Err(e),
+    Ok(t1) => {
+      let c = t1.codePoint
 
-  if (c == "*") {
-    let t2 = addTokenDefaultPosLen(t: t1, ty: TokAsterisk)
-    return tokenizeLoop(t: t2)
-  }
+      if (c == "*") {
+        produce match addTokenDefaultPosLen(t: t1, ty: TokAsterisk) {
+          Err(e) => Err(e),
+          Ok(t2) => tokenizeLoop(t: t2),
+        }
+      }
 
-  if (c == "+" || c == "?") {
-    let t2 = addTokenDefaultPosLen(t: t1, ty: TokOtherModifier)
-    return tokenizeLoop(t: t2)
-  }
+      if (c == "+" || c == "?") {
+        produce match addTokenDefaultPosLen(t: t1, ty: TokOtherModifier) {
+          Err(e) => Err(e),
+          Ok(t2) => tokenizeLoop(t: t2),
+        }
+      }
 
-  if (c == "\\") {
-    if (t1.index == len - 1) {
-      return match processError(t: t1, nextPosition: t1.nextIndex, valuePosition: t1.index) {
+      if (c == "\\") {
+        produce match len - 1 {
+          Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+          Ok(last) => if (t1.index == last) {
+            produce match processError(t: t1, nextPosition: t1.nextIndex, valuePosition: t1.index) {
+              Err(e) => Err(e),
+              Ok(t2) => tokenizeLoop(t: t2),
+            }
+          } else {
+            let escapedIndex = t1.nextIndex
+            produce match getNext(t: t1) {
+              Err(e) => Err(e),
+              Ok(t2) => match addTokenDefaultLen(
+                t: t2,
+                ty: TokEscapedChar,
+                nextPosition: t2.nextIndex,
+                valuePosition: escapedIndex,
+              ) {
+                Err(e) => Err(e),
+                Ok(t3) => tokenizeLoop(t: t3),
+              },
+            }
+          },
+        }
+      }
+
+      if (c == "{") {
+        produce match addTokenDefaultPosLen(t: t1, ty: TokOpen) {
+          Err(e) => Err(e),
+          Ok(t2) => tokenizeLoop(t: t2),
+        }
+      }
+
+      if (c == "}") {
+        produce match addTokenDefaultPosLen(t: t1, ty: TokClose) {
+          Err(e) => Err(e),
+          Ok(t2) => tokenizeLoop(t: t2),
+        }
+      }
+
+      if (c == ":") {
+        produce tokenizeName(t: t1)
+      }
+
+      if (c == "(") {
+        produce tokenizeRegexp(t: t1)
+      }
+
+      produce match addTokenDefaultPosLen(t: t1, ty: TokChar) {
         Err(e) => Err(e),
         Ok(t2) => tokenizeLoop(t: t2),
       }
-    }
-
-    let escapedIndex = t1.nextIndex
-    let t2 = getNext(t: t1)
-    let t3 = addTokenDefaultLen(
-      t: t2,
-      ty: TokEscapedChar,
-      nextPosition: t2.nextIndex,
-      valuePosition: escapedIndex,
-    )
-
-    return tokenizeLoop(t: t3)
+    },
   }
-
-  if (c == "{") {
-    let t2 = addTokenDefaultPosLen(t: t1, ty: TokOpen)
-    return tokenizeLoop(t: t2)
-  }
-
-  if (c == "}") {
-    let t2 = addTokenDefaultPosLen(t: t1, ty: TokClose)
-    return tokenizeLoop(t: t2)
-  }
-
-  if (c == ":") {
-    return tokenizeName(t: t1)
-  }
-
-  if (c == "(") {
-    return tokenizeRegexp(t: t1)
-  }
-
-  let t2 = addTokenDefaultPosLen(t: t1, ty: TokChar)
-  return tokenizeLoop(t: t2)
 }
 
 function tokenizeName(t: Tokenizer): Result<Tokenizer, TokenizeError> {
@@ -131,13 +151,15 @@ function tokenizeName(t: Tokenizer): Result<Tokenizer, TokenizeError> {
         }
       }
 
-      let t2 = addTokenDefaultLen(
+      produce match addTokenDefaultLen(
         t: scanned.t,
         ty: TokName,
         nextPosition: scanned.namePosition,
         valuePosition: nameStart,
-      )
-      produce tokenizeLoop(t: t2)
+      ) {
+        Err(e) => Err(e),
+        Ok(t2) => tokenizeLoop(t: t2),
+      }
     },
   }
 }
@@ -154,16 +176,19 @@ function scanName(
     return Ok(NameScan(t, namePosition))
   }
 
-  let t1 = seekGet(t, index: namePosition)
-  let pos = if (namePosition == nameStart) {
-    produce NameFirst
-  } else {
-    produce NameRest
-  }
-
-  return match validNameCodePoint(ch: t1.codePoint, pos) {
-    None => Ok(NameScan(t: t1, namePosition)),
-    Some(_) => scanName(t: t1, namePosition: t1.nextIndex, nameStart),
+  return match seekGet(t, index: namePosition) {
+    Err(e) => Err(e),
+    Ok(t1) => {
+      let pos = if (namePosition == nameStart) {
+        produce NameFirst
+      } else {
+        produce NameRest
+      }
+      produce match validNameCodePoint(ch: t1.codePoint, pos) {
+        None => Ok(NameScan(t: t1, namePosition)),
+        Some(_) => scanName(t: t1, namePosition: t1.nextIndex, nameStart),
+      }
+    },
   }
 }
 
@@ -281,26 +306,35 @@ function tokenizeRegexp(t: Tokenizer): Result<Tokenizer, TokenizeError> {
         }
       }
 
-      let regexpLength = scanned.regexpPosition - regexpStart - 1
-      if (regexpLength == 0) {
-        produce match processError(
-          t: scanned.t,
-          nextPosition: regexpStart,
-          valuePosition: scanned.t.index,
-        ) {
-          Err(e) => Err(e),
-          Ok(t2) => tokenizeLoop(t: t2),
-        }
-      }
+      produce match scanned.regexpPosition - regexpStart {
+        Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+        Ok(diff) => match diff - 1 {
+          Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+          Ok(regexpLength) => {
+            if (regexpLength == 0) {
+              produce match processError(
+                t: scanned.t,
+                nextPosition: regexpStart,
+                valuePosition: scanned.t.index,
+              ) {
+                Err(e) => Err(e),
+                Ok(t2) => tokenizeLoop(t: t2),
+              }
+            }
 
-      let t2 = addToken(
-        t: scanned.t,
-        ty: TokRegexp,
-        nextPosition: scanned.regexpPosition,
-        valuePosition: regexpStart,
-        valueLength: regexpLength,
-      )
-      produce tokenizeLoop(t: t2)
+            produce match addToken(
+              t: scanned.t,
+              ty: TokRegexp,
+              nextPosition: scanned.regexpPosition,
+              valuePosition: regexpStart,
+              valueLength: regexpLength,
+            ) {
+              Err(e) => Err(e),
+              Ok(t2) => tokenizeLoop(t: t2),
+            }
+          },
+        },
+      }
     },
   }
 }
@@ -318,89 +352,96 @@ function scanRegexp(
     return Ok(RegexpScan(t, depth, regexpPosition, error: false))
   }
 
-  let t1 = seekGet(t, index: regexpPosition)
-  let c = t1.codePoint
+  return match seekGet(t, index: regexpPosition) {
+    Err(e) => Err(e),
+    Ok(t1) => {
+      let c = t1.codePoint
 
-  // Non-ASCII rejected in regexp bodies (spec).
-  if (string.utf16Length(of: c) != 1) {
-    return match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
-      Err(e) => Err(e),
-      Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
-    }
-  }
-
-  // Reject (? at start of regexp (spec).
-  if (regexpPosition == regexpStart && c == "?") {
-    return match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
-      Err(e) => Err(e),
-      Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
-    }
-  }
-
-  if (c == "\\") {
-    if (regexpPosition == len - 1) {
-      return match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
-        Err(e) => Err(e),
-        Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
+      // Non-ASCII rejected in regexp bodies (spec).
+      if (string.utf16Length(of: c) != 1) {
+        produce match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
+          Err(e) => Err(e),
+          Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
+        }
       }
-    }
 
-    let t2 = getNext(t: t1)
-    // after escape, consume escaped char into regexp body
-    return scanRegexp(t: t2, depth, regexpPosition: t2.nextIndex, regexpStart)
-  }
-
-  if (c == ")") {
-    let newDepth = depth - 1
-    if (newDepth == 0) {
-      return Ok(RegexpScan(t: t1, depth: 0, regexpPosition: t1.nextIndex, error: false))
-    }
-
-    return scanRegexp(t: t1, depth: newDepth, regexpPosition: t1.nextIndex, regexpStart)
-  }
-
-  if (c == "(") {
-    // Spec: after `(`, next must not introduce invalid forms via `?` check at
-    // equal start only; nested open increments depth. Also rejects trailing
-    // `(` before end.
-    if (regexpPosition == len - 1) {
-      return match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
-        Err(e) => Err(e),
-        Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
+      // Reject (? at start of regexp (spec).
+      if (regexpPosition == regexpStart && c == "?") {
+        produce match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
+          Err(e) => Err(e),
+          Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
+        }
       }
-    }
 
-    let temporaryPosition = t1.nextIndex
-    let t2 = getNext(t: t1)
-    if (t2.codePoint != "?") {
-      // Spec requires error if the code point after `(` is not `?` in a
-      // particular branch — see WHATWG tokenize for `(`. For nested groups
-      // that are not `(?`, Chromium treats bare `(` as increasing depth.
-      // We follow the common case: nested `(` increases depth without requiring `?`.
-      let tBack = Tokenizer(
-        input: t1.input,
-        policy: t1.policy,
-        tokens: t1.tokens,
-        index: t1.index,
-        nextIndex: temporaryPosition,
-        codePoint: t1.codePoint,
-      )
-      return scanRegexp(t: tBack, depth: depth + 1, regexpPosition: temporaryPosition, regexpStart)
-    }
+      if (c == "\\") {
+        produce match len - 1 {
+          Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+          Ok(last) => if (regexpPosition == last) {
+            produce match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
+              Err(e) => Err(e),
+              Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
+            }
+          } else {
+            produce match getNext(t: t1) {
+              Err(e) => Err(e),
+              Ok(t2) => scanRegexp(t: t2, depth, regexpPosition: t2.nextIndex, regexpStart),
+            }
+          },
+        }
+      }
 
-    // `(?` — leave nextIndex as after `(`, continue scanning from `?`
-    let tBack2 = Tokenizer(
-      input: t1.input,
-      policy: t1.policy,
-      tokens: t1.tokens,
-      index: t1.index,
-      nextIndex: temporaryPosition,
-      codePoint: t1.codePoint,
-    )
-    return scanRegexp(t: tBack2, depth: depth + 1, regexpPosition: temporaryPosition, regexpStart)
+      if (c == ")") {
+        produce match depth - 1 {
+          Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+          Ok(newDepth) => {
+            if (newDepth == 0) {
+              produce Ok(RegexpScan(t: t1, depth: 0, regexpPosition: t1.nextIndex, error: false))
+            }
+
+            produce scanRegexp(t: t1, depth: newDepth, regexpPosition: t1.nextIndex, regexpStart)
+          },
+        }
+      }
+
+      if (c == "(") {
+        produce match len - 1 {
+          Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+          Ok(last) => if (regexpPosition == last) {
+            produce match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
+              Err(e) => Err(e),
+              Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
+            }
+          } else {
+            let temporaryPosition = t1.nextIndex
+            produce match getNext(t: t1) {
+              Err(e) => Err(e),
+              Ok(t2) => {
+                let tBack = Tokenizer(
+                  input: t1.input,
+                  policy: t1.policy,
+                  tokens: t1.tokens,
+                  index: t1.index,
+                  nextIndex: temporaryPosition,
+                  codePoint: t1.codePoint,
+                )
+                produce match depth + 1 {
+                  Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+                  Ok(newDepth) => scanRegexp(
+                    t: tBack,
+                    depth: newDepth,
+                    regexpPosition: temporaryPosition,
+                    regexpStart,
+                  ),
+                }
+              },
+            }
+          },
+        }
+      }
+
+      produce scanRegexp(t: t1, depth, regexpPosition: t1.nextIndex, regexpStart)
+    },
   }
-
-  return scanRegexp(t: t1, depth, regexpPosition: t1.nextIndex, regexpStart)
 }
 
 function processError(
@@ -410,35 +451,44 @@ function processError(
 ): Result<Tokenizer, TokenizeError> {
   return match t.policy {
     Strict => Err(TokenizeInvalid(message: "invalid pattern token")),
-    Lenient => Ok(addTokenDefaultLen(t, ty: TokInvalidChar, nextPosition, valuePosition)),
+    Lenient => addTokenDefaultLen(t, ty: TokInvalidChar, nextPosition, valuePosition),
   }
 }
 
-function getNext(t: Tokenizer): Tokenizer {
+function getNext(t: Tokenizer): Result<Tokenizer, TokenizeError> {
   let len = string.length(of: t.input)
   if (t.nextIndex >= len) {
-    return Tokenizer(
-      input: t.input,
-      policy: t.policy,
-      tokens: t.tokens,
-      index: t.index,
-      nextIndex: t.nextIndex,
-      codePoint: "",
+    return Ok(
+      Tokenizer(
+        input: t.input,
+        policy: t.policy,
+        tokens: t.tokens,
+        index: t.index,
+        nextIndex: t.nextIndex,
+        codePoint: "",
+      ),
     )
   }
 
-  let cp = string.slice(of: t.input, from: t.nextIndex, to: t.nextIndex + 1)
-  return Tokenizer(
-    input: t.input,
-    policy: t.policy,
-    tokens: t.tokens,
-    index: t.index,
-    nextIndex: t.nextIndex + 1,
-    codePoint: cp,
-  )
+  return match t.nextIndex + 1 {
+    Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+    Ok(next) => {
+      let cp = string.slice(of: t.input, from: t.nextIndex, to: next)
+      produce Ok(
+        Tokenizer(
+          input: t.input,
+          policy: t.policy,
+          tokens: t.tokens,
+          index: t.index,
+          nextIndex: next,
+          codePoint: cp,
+        ),
+      )
+    },
+  }
 }
 
-function seekGet(t: Tokenizer, index: Int): Tokenizer {
+function seekGet(t: Tokenizer, index: Int): Result<Tokenizer, TokenizeError> {
   let t1 = Tokenizer(
     input: t.input,
     policy: t.policy,
@@ -456,18 +506,25 @@ function addToken(
   nextPosition: Int,
   valuePosition: Int,
   valueLength: Int,
-): Tokenizer {
-  let value = string.slice(of: t.input, from: valuePosition, to: valuePosition + valueLength)
-  let tok = Token(ty, index: t.index, value)
+): Result<Tokenizer, TokenizeError> {
+  return match valuePosition + valueLength {
+    Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+    Ok(end) => {
+      let value = string.slice(of: t.input, from: valuePosition, to: end)
+      let tok = Token(ty, index: t.index, value)
 
-  return Tokenizer(
-    input: t.input,
-    policy: t.policy,
-    tokens: list.append(item: tok, onto: t.tokens),
-    index: nextPosition,
-    nextIndex: t.nextIndex,
-    codePoint: t.codePoint,
-  )
+      produce Ok(
+        Tokenizer(
+          input: t.input,
+          policy: t.policy,
+          tokens: list.append(item: tok, onto: t.tokens),
+          index: nextPosition,
+          nextIndex: t.nextIndex,
+          codePoint: t.codePoint,
+        ),
+      )
+    },
+  }
 }
 
 function addTokenDefaultLen(
@@ -475,11 +532,13 @@ function addTokenDefaultLen(
   ty: TokenType,
   nextPosition: Int,
   valuePosition: Int,
-): Tokenizer {
-  let computedLength = nextPosition - valuePosition
-  return addToken(t, ty, nextPosition, valuePosition, valueLength: computedLength)
+): Result<Tokenizer, TokenizeError> {
+  return match nextPosition - valuePosition {
+    Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+    Ok(computedLength) => addToken(t, ty, nextPosition, valuePosition, valueLength: computedLength),
+  }
 }
 
-function addTokenDefaultPosLen(t: Tokenizer, ty: TokenType): Tokenizer {
+function addTokenDefaultPosLen(t: Tokenizer, ty: TokenType): Result<Tokenizer, TokenizeError> {
   return addTokenDefaultLen(t, ty, nextPosition: t.nextIndex, valuePosition: t.index)
 }

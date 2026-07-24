@@ -227,19 +227,48 @@ function f(r: Result<Int, String>): Result<Int, String> {
 
 #[test]
 fn e0803_identity_binding_match() {
+    // Multi-arm identity rebuild of an ADT (not single-arm E0804).
     let src = r#"
-function f(x: Int): Int {
-  return match x | y => y
+type Flag = On | Off
+
+function f(x: Flag): Flag {
+  return match x | On => On | Off => Off
 }
 "#;
     assert!(has_code(src, Code::E0803), "text:\n{}", diag_text(src));
 }
 
 #[test]
+fn e0804_single_arm_match() {
+    let src = r#"
+type Entry = Entry(key: String, value: Int)
+
+function f(e: Entry): String {
+  return match e {
+    Entry(key: k, value: v) => k,
+  }
+}
+"#;
+    assert!(has_code(src, Code::E0804), "text:\n{}", diag_text(src));
+}
+
+#[test]
+fn e0804_single_arm_bar_form() {
+    let src = r#"
+function f(x: Int): Int {
+  return match x | y => y + 1
+}
+"#;
+    assert!(has_code(src, Code::E0804), "text:\n{}", diag_text(src));
+}
+
+#[test]
 fn e0803_transforming_match_ok() {
     let src = r#"
 function f(o: Option<Int>): Option<Int> {
-  return match o | None => None | Some(s) => Some(s + 1)
+  return match o
+    | None => None
+    | Some(s) => match s + 1 | Ok(n) => Some(n) | Err(_) => None
 }
 function g(o: Option<Int>): Int {
   return match o | None => 0 | Some(s) => s
@@ -551,10 +580,136 @@ function f(d: Dict<UserId, String>): Int { return 0 }
     assert!(has_code(src, Code::E0633), "codes: {:?}", codes(src));
 }
 
+// ── toBool (R-TOBOOL) ─────────────────────────────────────────────────
+
+#[test]
+fn to_bool_language_bool_ok() {
+    check_ok(
+        r#"
+function f(a: Bool, b: Bool): Int {
+  return if (a && b || !a) { produce 1 } else { produce 0 }
+}
+"#,
+    );
+}
+
+#[test]
+fn to_bool_user_type_ok() {
+    check_ok(
+        r#"
+export type Flag = Flag(on: Bool)
+
+export function toBool(of: Flag): Bool {
+  return of.on
+}
+
+function f(x: Flag, y: Flag): Int {
+  return if (x && y && !x) { produce 1 } else { produce 0 }
+}
+"#,
+    );
+}
+
+#[test]
+fn to_bool_missing_errors() {
+    let src = r#"
+export type Flag = Flag(on: Bool)
+
+function f(x: Flag): Int {
+  return if (!x) { produce 1 } else { produce 0 }
+}
+"#;
+    let text = diag_text(src);
+    assert!(
+        text.contains("toBool") || has_code(src, Code::E0401),
+        "text:\n{text}"
+    );
+}
+
+// ── Arithmetic overloads (R-ARITH-OVERLOAD) ────────────────────────────
+
+#[test]
+fn arith_user_type_add_ok() {
+    check_ok(
+        r#"
+export type Cents = Cents(value: Int)
+
+export function add(left: Cents, right: Cents): Result<Cents, ArithError> {
+  return match left.value + right.value
+    | Ok(n) => Ok(Cents(value: n))
+    | Err(e) => Err(e)
+}
+
+function f(a: Cents, b: Cents): Result<Cents, ArithError> {
+  return a + b
+}
+"#,
+    );
+}
+
+#[test]
+fn arith_user_type_without_add_errors() {
+    let src = r#"
+export type Cents = Cents(value: Int)
+
+function f(a: Cents, b: Cents): Result<Cents, ArithError> {
+  return a + b
+}
+"#;
+    let text = diag_text(src);
+    assert!(
+        text.contains("no `add` overload") || has_code(src, Code::E0401),
+        "text:\n{text}"
+    );
+}
+
+#[test]
+fn arith_same_name_types_are_distinct_by_module() {
+    // Language Int still has +; a user type also named Int is a different identity
+    // and does not get language Int arithmetic unless its home exports add.
+    let src = r#"
+export type Int = Int(raw: String)
+
+function f(a: Int, b: Int): Result<Int, ArithError> {
+  return a + b
+}
+"#;
+    let text = diag_text(src);
+    assert!(
+        text.contains("no `add` overload") || has_code(src, Code::E0401),
+        "user Int must not use language Int add; text:\n{text}"
+    );
+}
+
+#[test]
+fn arith_overload_two_signatures_same_module() {
+    check_ok(
+        r#"
+export type Money = Money(cents: Int)
+
+export function add(left: Money, right: Money): Result<Money, ArithError> {
+  return Ok(left)
+}
+
+export function add(left: Money, right: Int): Result<Money, ArithError> {
+  return Ok(left)
+}
+
+function f(m: Money, n: Int): Result<Money, ArithError> {
+  return m + n
+}
+
+function g(a: Money, b: Money): Result<Money, ArithError> {
+  return a + b
+}
+"#,
+    );
+}
+
 // ── Templates (E0820) ─────────────────────────────────────────────────
 
 #[test]
-fn e0820_template_hole_user_type() {
+fn e0820_template_hole_user_type_without_to_string() {
     let src = r#"
 type User = User(name: String)
 
@@ -564,7 +719,22 @@ function f(u: User): String { return `hello ${u}` }
 }
 
 #[test]
-fn template_display_set_ok() {
+fn template_user_type_with_to_string_ok() {
+    check_ok(
+        r#"
+export type User = User(name: String)
+
+export function toString(of: User): String {
+  return of.name
+}
+
+function f(u: User): String { return `hello ${u}` }
+"#,
+    );
+}
+
+#[test]
+fn template_to_string_set_ok() {
     check_ok(
         r#"
 function f(unused: Int): String {

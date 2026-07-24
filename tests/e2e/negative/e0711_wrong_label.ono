@@ -1,3 +1,7 @@
-function greet(name: String): String { return name }
+function greet(name: String): String {
+  return name
+}
 
-function f(unused: Int): String { return greet("hi") }
+function f(unused: Int): String {
+  return greet("hi")
+}

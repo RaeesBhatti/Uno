@@ -5,8 +5,8 @@ export function main(): Int {
   assert msg == "hello world"
   let name = "Ono"
   assert ("hi " + name + "!" == "hi Ono!")
-  // Int + still arithmetic
-  assert 1 + 2 == 3
+  // Int + yields Result (R-ARITH-RESULT)
+  assert match 1 + 2 | Ok(n) => n == 3 | Err(_) => false
 
   return 0
 }

@@ -316,6 +316,7 @@ fn type_error_cases() -> Vec<(&'static str, &'static str)> {
         ("e0801_non_exhaustive.ono", "E0801"),
         ("e0802_redundant_arm.ono", "E0802"),
         ("e0803_identity_match.ono", "E0803"),
+        ("e0804_single_arm_match.ono", "E0804"),
         ("e0810_incomparable.ono", "E0810"),
         ("e0811_dict_key.ono", "E0811"),
         ("e0820_template_hole.ono", "E0820"),

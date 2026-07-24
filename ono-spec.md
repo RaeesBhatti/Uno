@@ -23,7 +23,7 @@ value. **R-NO-DONE:** no ambient empty-success type (`Done` / `done()` / `std/do
 Domain nullary ADTs (`Logged`, `Written`, `Handled`, module-local tokens) stay
 where a named proof of progress is needed. **`if` always requires `else`.**
 Language carriers add **`UInt`** and **`Bytes`**; fixed widths live in
-`std/u8`…`std/i32`. `DivisionByZero` is a nullary ADT. **R-NO-PROP:** functions
+`std/u8`…`std/i32`. **R-NO-PROP:** functions
 must not return pure `Bool` (or Bool-equation abstract types) — E0410. Domain
 ADTs including two-nullary sums are allowed as results. Normative companion:
 `docs/type-system.md`.*
@@ -62,9 +62,9 @@ always addressed: `module.verb(...)` or same-file bare calls, chained with pipes
 subject is the only unlabeled flow, and it is unwritten (`x |> f(...)` fills `f`'s
 first parameter). Postfix `?` now scopes over an entire pipeline (the rebind idiom
 retires); the Option-pipe `|?>` runs a stage only under `Some`, with the
-flattening law. Templates are tag functions: the built-in default tag accepts the
-closed display set {String, Int, Float, Bool}; custom tags are named at the
-expression. The old §6 resolution machinery (home modules as method sets,
+flattening law. Templates are tag functions: the built-in default tag accepts any hole type
+`T` whose home module exports `toString(of: T): String`; custom tags are named
+at the expression. The old §6 resolution machinery (home modules as method sets,
 collision bans, method-miss errors) is deleted wholesale, not replaced.*
 
 > Ono is a small, sound, expression-oriented functional language with a syntax
@@ -164,10 +164,14 @@ against what the tag accepts:
 
 - An **untagged** template uses the **built-in default rule** — it is not a tag
   function (no function type could accept the heterogeneous set): it produces
-  `String` and accepts holes of the **closed display set** `{String, Int,
-  Float, Bool}`, a fixed language rule, the same mechanism as operator typing
-  (§4.3). Any other hole type is a compile error (`` `${user}` `` requires a
-  conversion the reader can see, e.g. `` `${inspect(user)}` ``).
+  `String`. Each hole of type `T` is legal only when the module that owns `T`
+  defines `toString(of: T): String` (**R-TEMPLATE-TOSTRING**): language
+  scalars / fixed-width carriers use their companion packages (`std/int`,
+  `std/string`, …); named types (ADT / abstract) use the type's home module.
+  The hole desugars to that call, so stringification is always a named
+  function the reader can find. Types with no home (anonymous records,
+  functions, `void`) cannot be holes; missing `toString` is E0820 (convert
+  explicitly, e.g. `` `${inspect(user)}` ``).
 - A **tagged** template names its tag at the expression — a same-file or
   module-qualified **declared function**, so the meaning is on the page. The
   tag contract is a *declaration requirement*, not a type: the tag's
@@ -243,17 +247,19 @@ their operands are exempt from the labeling rule the way operator operands are.
 | Type | Companion module | Semantics |
 |---|---|---|
 | `Bool` | `std/bool` | `true` / `false` |
-| `Int` | `std/int` | JS safe-integer semantics: integral values in ±(2⁵³−1), stored as JS numbers. Literals outside the range are a **compile error**. Overflow at runtime **panics** (checked adds — the compiler elides checks it can prove safe). `/` truncates toward zero; `/` and `%` by zero **panic** (division by zero is a bug; use `int.dividedBy(of: a, by: b) : Result<Int, DivisionByZero>` when it isn't — `std/int` exports nullary ADT `DivisionByZero` with value `divisionByZero`). Integral literals are always `Int` (never `UInt`). |
+| `Int` | `std/int` | JS safe-integer semantics: integral values in ±(2⁵³−1), stored as JS numbers. Literals outside the range are a **compile error**. Numeric `+ - * / %` and non-literal unary `-` yield **`Result<Ok, ArithError>`** (R-ARITH-RESULT): overflow and division-by-zero are `Err`, not panics; Ok type is the lub of the operands (fixed-width preserved when both sides match). `/` truncates toward zero. Helpers: `int.toString`, `int.toFloat`. |
 | `UInt` | `std/uint` | Safe integer ≥ 0 (same JS number carrier). No bare integral literal of this type — use `uint.fromInt` / `uint.from`. Arithmetic is closed: `UInt` op `UInt` only. |
 | `Float` | `std/float` | IEEE-754 double. `0.0 / 0.0` is `NaN`; `1.0 / 0.0` is `Infinity`. `float.nan`, `float.infinity` are provided; there are no NaN/Infinity literals. |
 | `String` | `std/string` | The JS string type. `string.length` and all `std/string` functions count **Unicode code points** unless a function's doc says otherwise; `string.utf16Length` exposes the raw JS length for FFI work. Strings are immutable. |
 | `Bytes` | `std/bytes` | Contiguous bytes → JS `Uint8Array`. Construct via `std/bytes` (no dedicated literal in v1). Not a Dict/Set key. |
 | `Never` | — | The type of expressions that do not produce a value: `panic(…)`, `return e`, and the propagation arm of `?`. `Never` unifies with every type — this is what makes `let x = if (c) { return Err(e) } else { 42 }` well-typed (`x : Int`). `Never` cannot be named in annotations. There is **no** `Nil` / unit type. |
 
-A **companion module** is documentation, not semantics: it says where the
-stdlib's functions *for* a type live (`int.toString`, `string.compare`) — it
-confers nothing on the type. The only semantic role a module plays for a type is
-the abstraction equation scope of §3.4.
+A **companion module** names where the stdlib's functions *for* a language
+scalar live (`int.toString`, `string.compare`). That association is **semantic
+for untagged templates** (R-TEMPLATE-TOSTRING): default-tag holes of type `T`
+require `toString(of: T): String` on T's companion / home module. Otherwise the
+companion confers nothing on the type. The only other semantic role a module
+plays for a type is the abstraction equation scope of §3.4.
 
 No implicit coercion exists anywhere. `1 + 1.5` and `"n = " + 3` are type errors.
 
@@ -541,13 +547,15 @@ deliberately. Consequences, straight from the table with no exceptions:
 
 Other rules:
 
-- Arithmetic `+ - * / %`: both operands `Int`, both `UInt`, or both `Float` —
-  no cross-carrier arithmetic. `+` additionally concatenates `String + String`.
-  These are **built-in resolutions over a closed set**, not user-extensible
-  overloading; when the operand type is undetermined (`(a, b) => a + b` with no
-  context), defaulting is to `Int` (or a compile error when that fails). Abstract
-  types are outside the closed set outside their home module (§3.4). Bitwise ops
-  live on fixed-width / `Bytes` modules, not bare `Int`/`UInt`/`Float`.
+- Arithmetic `+ - * / %` (and non-literal unary `-`): numeric operands in the
+  same lane (`UInt`/`Float` closed; integer family `U8`…`I32`/`Int` with Ok =
+  lub). Result type is **`Result<Ok, ArithError>`** (R-ARITH-RESULT). `+`
+  additionally concatenates `String + String` → `String`. These are **built-in
+  resolutions over a closed set**, not user-extensible overloading; when the
+  operand type is undetermined (`(a, b) => a + b` with no context), defaulting is
+  to `Int` (or a compile error when that fails). Abstract types are outside the
+  closed set outside their home module (§3.4). Bitwise ops live on fixed-width /
+  `Bytes` modules, not bare `Int`/`UInt`/`Float`.
 - `== !=`: structural equality, §10.
 - `&& || !`: `Bool` only, short-circuit.
 - `?.` and `?` are single tokens. `x?.f` never lexes as `x ? .f`.
@@ -1264,7 +1272,7 @@ Conventions (normative):
 - No stdlib function throws; panics only on documented API misuse (§7.4).
 - **Variadics are named `List` parameters**: a function that would be variadic
   elsewhere takes one — `task.all(of: […])`, `string.concat(parts: […])`,
-  `dict.from(entries: […])`. Arity families (`par2`/`par3`/…) are variadics in
+  `dict.from(entries: […])`, `set.from(items: […])`. Arity families (`par2`/`par3`/…) are variadics in
   costume and fail review.
 - **The two-position naming principle**: a function is read in two positions —
   the fully-labeled plain call `module.verb(of: subject, label: arg)` and the
@@ -1517,8 +1525,8 @@ subjects are unwritten; each `?` takes the whole pipeline on its left and
 terminates its binding (§4.3, §7.2); every dot in the program reads a field —
 `u.active` and `u.name` on the shape type `Row`, `e.message` and `e.path` on
 `DecodeError` (§6.1, §13, §12.1); the template holes `only`
-(String) and `list.length(of: many)` (Int) are accepted by the default tag's
-closed display set (§2.3); **the wire rows rest in a `List`, so the flow/rest
+(String) and an `Int` length are accepted by the default tag via home
+`toString` (R-TEMPLATE-TOSTRING / §2.3); **the wire rows rest in a `List`, so the flow/rest
 rule forces their name** — `Row` — and `decode.shape` targets it (§3.2 R2,
 §12.1); the test fixture is a `List<Row>` for the same reason; lambdas are
 typed by the signatures of the functions receiving them (§6.2); `main` matches

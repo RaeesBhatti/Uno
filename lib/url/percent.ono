@@ -22,11 +22,11 @@ export type EncodeSet =
   | EncodePath
   | EncodeUserinfo
 
-export function percentEncode(input: String, set: EncodeSet): String {
+export function percentEncode(input: String, set: EncodeSet): Result<String, ArithError> {
   return percentEncodeFrom(input, set, from: 0, acc: "")
 }
 
-export function percentDecode(input: String): String {
+export function percentDecode(input: String): Result<String, ArithError> {
   return percentDecodeFrom(input, from: 0, acc: "")
 }
 
@@ -151,7 +151,7 @@ export function asciiLowerChar(ch: String): String {
   }
 }
 
-export function asciiLower(text: String): String {
+export function asciiLower(text: String): Result<String, ArithError> {
   return asciiLowerFrom(text, from: 0, acc: "")
 }
 
@@ -319,9 +319,9 @@ export function asciiCharToByte(ch: String): Option<Int> {
 
 /// Encode one code point for `set`: either the character itself or `%HH`.
 /// Non-ASCII scalars are left unchanged (ASCII-first limitation).
-function encodeUnit(ch: String, set: EncodeSet): String {
+function encodeUnit(ch: String, set: EncodeSet): Result<String, ArithError> {
   return match asciiCharToByte(ch) {
-    None => ch,
+    None => Ok(ch),
     Some(b) => match set {
       EncodeC0 => encodeC0Unit(ch, b),
       EncodeFragment => encodeFragmentUnit(ch, b),
@@ -333,16 +333,16 @@ function encodeUnit(ch: String, set: EncodeSet): String {
   }
 }
 
-function encodeC0Unit(ch: String, b: Int): String {
+function encodeC0Unit(ch: String, b: Int): Result<String, ArithError> {
   // C0 controls, DEL, and bytes outside printable ASCII U+0020…U+007E.
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
 
-  return ch
+  return Ok(ch)
 }
 
-function encodeFragmentUnit(ch: String, b: Int): String {
+function encodeFragmentUnit(ch: String, b: Int): Result<String, ArithError> {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
@@ -353,11 +353,11 @@ function encodeFragmentUnit(ch: String, b: Int): String {
     "<" => percentEncodeByte(byte: b),
     ">" => percentEncodeByte(byte: b),
     "`" => percentEncodeByte(byte: b),
-    _ => ch,
+    _ => Ok(ch),
   }
 }
 
-function encodeQueryUnit(ch: String, b: Int): String {
+function encodeQueryUnit(ch: String, b: Int): Result<String, ArithError> {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
@@ -368,11 +368,11 @@ function encodeQueryUnit(ch: String, b: Int): String {
     "#" => percentEncodeByte(byte: b),
     "<" => percentEncodeByte(byte: b),
     ">" => percentEncodeByte(byte: b),
-    _ => ch,
+    _ => Ok(ch),
   }
 }
 
-function encodeSpecialQueryUnit(ch: String, b: Int): String {
+function encodeSpecialQueryUnit(ch: String, b: Int): Result<String, ArithError> {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
@@ -384,11 +384,11 @@ function encodeSpecialQueryUnit(ch: String, b: Int): String {
     "<" => percentEncodeByte(byte: b),
     ">" => percentEncodeByte(byte: b),
     "'" => percentEncodeByte(byte: b),
-    _ => ch,
+    _ => Ok(ch),
   }
 }
 
-function encodePathUnit(ch: String, b: Int): String {
+function encodePathUnit(ch: String, b: Int): Result<String, ArithError> {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
@@ -404,11 +404,11 @@ function encodePathUnit(ch: String, b: Int): String {
     "`" => percentEncodeByte(byte: b),
     "{" => percentEncodeByte(byte: b),
     "}" => percentEncodeByte(byte: b),
-    _ => ch,
+    _ => Ok(ch),
   }
 }
 
-function encodeUserinfoUnit(ch: String, b: Int): String {
+function encodeUserinfoUnit(ch: String, b: Int): Result<String, ArithError> {
   if (b < 32 || b > 126) {
     return percentEncodeByte(byte: b)
   }
@@ -433,57 +433,67 @@ function encodeUserinfoUnit(ch: String, b: Int): String {
     "\\" => percentEncodeByte(byte: b),
     "]" => percentEncodeByte(byte: b),
     "|" => percentEncodeByte(byte: b),
-    _ => ch,
+    _ => Ok(ch),
   }
 }
 
-function percentEncodeFrom(input: String, set: EncodeSet, from: Int, acc: String): String {
+function percentEncodeFrom(
+  input: String,
+  set: EncodeSet,
+  from: Int,
+  acc: String,
+): Result<String, ArithError> {
   let len = string.length(of: input)
   if (from >= len) {
-    return acc
+    return Ok(acc)
   }
 
-  let ch = string.slice(of: input, from, to: from + 1)
-  return percentEncodeFrom(input, set, from: from + 1, acc: acc + encodeUnit(ch, set))
+  let ch = string.slice(of: input, from, to: try from + 1)
+  let unit = try encodeUnit(ch, set)
+
+  return percentEncodeFrom(input, set, from: try from + 1, acc: acc + unit)
 }
 
-function percentDecodeFrom(input: String, from: Int, acc: String): String {
+function percentDecodeFrom(input: String, from: Int, acc: String): Result<String, ArithError> {
   let len = string.length(of: input)
   if (from >= len) {
-    return acc
+    return Ok(acc)
   }
 
-  let ch = string.slice(of: input, from, to: from + 1)
-  if (ch == "%" && from + 2 < len) {
-    let h1 = string.slice(of: input, from: from + 1, to: from + 2)
-    let h2 = string.slice(of: input, from: from + 2, to: from + 3)
+  let ch = string.slice(of: input, from, to: try from + 1)
+  let fromPlus2 = try from + 2
+  if (ch == "%" && fromPlus2 < len) {
+    let h1 = string.slice(of: input, from: try from + 1, to: fromPlus2)
+    let h2 = string.slice(of: input, from: fromPlus2, to: try from + 3)
 
     return match hexDigitValue(ch: h1) {
-      None => percentDecodeFrom(input, from: from + 1, acc: acc + ch),
+      None => percentDecodeFrom(input, from: try from + 1, acc: acc + ch),
       Some(v1) => match hexDigitValue(ch: h2) {
-        None => percentDecodeFrom(input, from: from + 1, acc: acc + ch),
+        None => percentDecodeFrom(input, from: try from + 1, acc: acc + ch),
         Some(v2) => {
-          let byte = v1 * 16 + v2
+          let scaled = try v1 * 16
+          let byte = try scaled + v2
+
           produce match asciiByteToChar(byte) {
             None => {
               // Non-ASCII byte: keep the three characters.
-              produce percentDecodeFrom(input, from: from + 3, acc: acc + "%" + h1 + h2)
+              produce percentDecodeFrom(input, from: try from + 3, acc: acc + "%" + h1 + h2)
             },
-            Some(decoded) => percentDecodeFrom(input, from: from + 3, acc: acc + decoded),
+            Some(decoded) => percentDecodeFrom(input, from: try from + 3, acc: acc + decoded),
           }
         },
       },
     }
   }
 
-  return percentDecodeFrom(input, from: from + 1, acc: acc + ch)
+  return percentDecodeFrom(input, from: try from + 1, acc: acc + ch)
 }
 
-function percentEncodeByte(byte: Int): String {
-  let hi = byte / 16
-  let lo = byte % 16
+function percentEncodeByte(byte: Int): Result<String, ArithError> {
+  let hi = try byte / 16
+  let lo = try byte % 16
 
-  return "%" + hexChar(nibble: hi) + hexChar(nibble: lo)
+  return Ok("%" + hexChar(nibble: hi) + hexChar(nibble: lo))
 }
 
 function hexChar(nibble: Int): String {
@@ -508,14 +518,14 @@ function hexChar(nibble: Int): String {
   }
 }
 
-function asciiLowerFrom(text: String, from: Int, acc: String): String {
+function asciiLowerFrom(text: String, from: Int, acc: String): Result<String, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return acc
+    return Ok(acc)
   }
 
-  let ch = string.slice(of: text, from, to: from + 1)
-  return asciiLowerFrom(text, from: from + 1, acc: acc + asciiLowerChar(ch))
+  let ch = string.slice(of: text, from, to: try from + 1)
+  return asciiLowerFrom(text, from: try from + 1, acc: acc + asciiLowerChar(ch))
 }
 
 function asciiByteToCharUnchecked(byte: Int): String {

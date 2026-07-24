@@ -7,9 +7,7 @@ type Mode =
 
 function g(r: {}): Int {
   let {} = r
-  return match r {
-    {} => 1,
-  }
+  return 1
 }
 
 function h(of: Mode): String {

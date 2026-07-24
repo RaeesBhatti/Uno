@@ -2,26 +2,33 @@
 import "ono:list"
 import "ono:log"
 
-function sum(of: List<Int>, acc: Int): Int {
-  return match of | [] => acc | [x, ...rest] => sum(of: rest, acc: acc + x)
+function sum(of: List<Int>, acc: Int): Result<Int, ArithError> {
+  return match of {
+    [] => Ok(acc),
+    [x, ...rest] => {
+      let next = try acc + x
+      produce sum(of: rest, acc: next)
+    },
+  }
 }
 
-function range(from: Int, to: Int, acc: List<Int>): List<Int> {
+function range(from: Int, to: Int, acc: List<Int>): Result<List<Int>, ArithError> {
   if (from >= to) {
-    return acc
+    return Ok(acc)
   }
 
-  return range(from: from + 1, to, acc: list.prepend(item: from, onto: acc))
+  let next = try from + 1
+  return range(from: next, to, acc: list.prepend(item: from, onto: acc))
 }
 
-export function main(): Int {
+export function main(): Result<Int, ArithError> {
   // Depth must exceed V8's recursion limit without self-tail → while
   // (node overflows recursive list sum around ~8k frames on this host).
-  let xs = range(from: 0, to: 10000, acc: [])
-  let total = sum(of: xs, acc: 0)
+  let xs = try range(from: 0, to: 10000, acc: [])
+  let total = try sum(of: xs, acc: 0)
   // 0..9999 sum = 9999*10000/2 = 49995000
   assert total == 49995000
   log.info(message: "tail ok")
 
-  return 0
+  return Ok(0)
 }

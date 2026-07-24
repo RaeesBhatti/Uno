@@ -138,12 +138,13 @@ fn known_receiver_via_list_filter() {
     check_ok(
         r#"
 import "ono:list"
+import { Keep, Drop } from "ono:core"
 
 type Row = Row(name: String, active: Bool)
 
 function activeNames(of: List<Row>): List<String> {
   return of
-    |> list.filter(where: (u) => if (u.active) { produce Some(u) } else { produce None })
+    |> list.filter(where: (u) => if (u.active) { produce Keep } else { produce Drop })
     |> list.map(transform: (u) => u.name)
 }
 "#,
@@ -196,9 +197,9 @@ function f(unused: Int): Int { return add(left: 1, left: 2) }
 fn punning_and_labels_ok() {
     check_ok(
         r#"
-function add(left: Int, right: Int): Int { return left + right }
+function add(left: Int, right: Int): Result<Int, ArithError> { return left + right }
 
-function f(unused: Int): Int {
+function f(unused: Int): Result<Int, ArithError> {
   let left = 1
   let right = 2
   return add(left, right)
@@ -213,10 +214,10 @@ function f(unused: Int): Int {
 fn operators_int_and_bool() {
     check_ok(
         r#"
-function f(unused: Int): Int {
-  let a = 1 + 2 * 3
+function f(unused: Int): Result<Int, ArithError> {
+  let a = try 1 + try 2 * 3
   let b = a > 0 && true
-  return if (!b || false) { produce 1 } else { produce 0 }
+  return if (!b || false) { produce Ok(1) } else { produce Ok(0) }
 }
 "#,
     );
@@ -460,9 +461,9 @@ fn call_protocol_recorded_for_declared_call() {
     let r = check::check_source(
         "t.ono",
         r#"
-function add(left: Int, right: Int): Int { return left + right }
+function add(left: Int, right: Int): Result<Int, ArithError> { return left + right }
 
-function f(unused: Int): Int { return add(right: 2, left: 1) }
+function f(unused: Int): Result<Int, ArithError> { return add(right: 2, left: 1) }
 "#,
     );
     assert!(
@@ -553,7 +554,7 @@ function bad(unused: Int): String { return "a" - "b" }
 fn int_plus_int_still_works() {
     check_ok(
         r#"
-function add(a: Int, b: Int): Int { return a + b }
+function add(a: Int, b: Int): Result<Int, ArithError> { return a + b }
 "#,
     );
 }
@@ -700,10 +701,8 @@ fn statement_if_produce_siblings_same_arm_type_ok() {
         r#"
 function g(x: Int): Option<Int> {
   return match x {
+    n if n > 8 => None,
     n => {
-      if (n > 8) {
-        produce None
-      }
       if (n < 0) {
         if (n < -10) {
           produce None
@@ -844,12 +843,8 @@ function f(x: Int): Int {
 
 function g(x: Int): Int {
   return match x {
-    n => {
-      if (n < 0) {
-        produce 0
-      }
-      produce n
-    },
+    n if n < 0 => 0,
+    n => n,
   }
 }
 "#,
@@ -915,7 +910,7 @@ function f(x: Int): Int {
 fn value_if_with_produce_both_arms_ok() {
     check_ok(
         r#"
-function f(x: Int): Int {
+function f(x: Int): Result<Int, ArithError> {
   let y = if (x < 0) {
     produce 0
   } else {
@@ -988,6 +983,243 @@ function f(x: JsonValue): JsonValue {
 }
 "#,
     );
+}
+
+// ── Result arithmetic (R-ARITH-RESULT) ────────────────────────────────
+
+#[test]
+fn div_by_literal_zero_is_ok_result() {
+    // Division by zero is a runtime Err, not a type error.
+    check_ok(
+        r#"
+function f(unused: Int): Result<Int, ArithError> {
+  return 12 / 0
+}
+"#,
+    );
+}
+
+#[test]
+fn div_by_unknown_var_is_ok_result() {
+    check_ok(
+        r#"
+function f(b: Int): Result<Int, ArithError> {
+  return 12 / b
+}
+"#,
+    );
+}
+
+#[test]
+fn rem_by_literal_zero_is_ok_result() {
+    check_ok(
+        r#"
+function f(unused: Int): Result<Int, ArithError> {
+  return 12 % 0
+}
+"#,
+    );
+}
+
+#[test]
+fn div_by_nonzero_literal_ok() {
+    check_ok(
+        r#"
+function f(unused: Int): Result<Int, ArithError> {
+  return 12 / 3
+}
+"#,
+    );
+}
+
+#[test]
+fn div_after_ne_zero_and_else_ok() {
+    check_ok(
+        r#"
+function f(a: Int, b: Int): Result<Int, ArithError> {
+  return if (b != 0) {
+    produce a / b
+  } else {
+    produce Ok(0)
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn float_div_by_literal_zero_is_ok_result() {
+    check_ok(
+        r#"
+function f(unused: Int): Result<Float, ArithError> {
+  return 1.0 / 0.0
+}
+"#,
+    );
+}
+
+#[test]
+fn float_div_by_unknown_is_ok_result() {
+    check_ok(
+        r#"
+function f(d: Float): Result<Float, ArithError> {
+  return 1.0 / d
+}
+"#,
+    );
+}
+
+#[test]
+fn float_div_after_ne_zero_ok() {
+    check_ok(
+        r#"
+function f(a: Float, d: Float): Result<Float, ArithError> {
+  if (d != 0.0) {
+    return a / d
+  }
+  return Ok(0.0)
+}
+"#,
+    );
+}
+
+#[test]
+fn float_div_nonzero_literal_ok() {
+    check_ok(
+        r#"
+function f(unused: Int): Result<Float, ArithError> {
+  return 12.0 / 3.0
+}
+"#,
+    );
+}
+
+// ── fixed-width arithmetic keeps width; mix uses lub (R-ARITH-RESULT) ─
+
+#[test]
+fn u8_add_yields_result_u8() {
+    check_ok(
+        r#"
+function f(unused: Int): Result<U8, ArithError> {
+  let a: U8 = 200
+  let b: U8 = 100
+  return a + b
+}
+"#,
+    );
+}
+
+#[test]
+fn u8_div_by_nonzero_literal_ok() {
+    check_ok(
+        r#"
+function f(unused: Int): Result<Int, ArithError> {
+  let a: U8 = 12
+  return a / 3
+}
+"#,
+    );
+}
+
+#[test]
+fn u8_div_by_u8_is_ok_result() {
+    check_ok(
+        r#"
+function f(a: U8, b: U8): Result<U8, ArithError> {
+  return a / b
+}
+"#,
+    );
+}
+
+#[test]
+fn u8_div_after_ne_zero_ok() {
+    check_ok(
+        r#"
+function f(a: U8, b: U8): Result<U8, ArithError> {
+  if (b != 0) {
+    return a / b
+  }
+  let z: U8 = 0
+  return Ok(z)
+}
+"#,
+    );
+}
+
+#[test]
+fn u8_plus_int_yields_result_int() {
+    check_ok(
+        r#"
+function f(a: U8, n: Int): Result<Int, ArithError> {
+  return a + n
+}
+"#,
+    );
+}
+
+#[test]
+fn u8_plus_int_not_assignable_to_result_u8() {
+    // Ok type must be the larger size (Int), not U8.
+    let src = r#"
+function f(a: U8, n: Int): Result<U8, ArithError> {
+  return a + n
+}
+"#;
+    let cs = codes(src);
+    assert!(
+        cs.contains(&Code::E0401) || cs.contains(&Code::E0841),
+        "codes: {cs:?}"
+    );
+}
+
+#[test]
+fn u8_sum_assignable_to_result_u8() {
+    check_ok(
+        r#"
+function f(unused: Int): Result<U8, ArithError> {
+  let a: U8 = 10
+  let b: U8 = 20
+  return a + b
+}
+"#,
+    );
+}
+
+// ── private shape fields (R-PRIVATE-FIELD) ────────────────────────────
+
+#[test]
+fn private_field_ok_inside_defining_module() {
+    check_ok(
+        r#"
+export type Box = Box(private items: List<Int>)
+
+export function wrap(items: List<Int>): Box {
+  return Box(items: items)
+}
+
+export function len(of: Box): Int {
+  return match of.items {
+    [] => 0,
+    _ => 1,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn private_field_denied_outside_module() {
+    let src = r#"
+import "ono:set"
+
+export function main(): Int {
+  let s = set.from(items: [])
+  let xs = s.items
+  return 0
+}
+"#;
+    assert!(has_code(src, Code::E0634), "codes: {:?}", codes(src));
 }
 
 // ── fixed-width int literal coercion ──────────────────────────────────

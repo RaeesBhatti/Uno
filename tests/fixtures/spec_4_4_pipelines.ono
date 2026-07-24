@@ -1,23 +1,28 @@
 // Pipeline illustration (no timer/DOM — pure list/option).
 import "ono:list"
+import { Keep, Drop } from "ono:core"
 
 function doubleHead(of: List<Int>): Option<Int> {
   return match list.head(of) {
     None => None,
-    Some(n) => Some(n * 2),
+    Some(n) => match n * 2 {
+      Ok(m) => Some(m),
+      Err(_) => None,
+    },
   }
 }
 
 function wrapper(unused: Int): Option<Int> {
   let users = [1, 2, 3]
     |> list.map(transform: (n) => n + 1)
+    |> list.map(transform: (r) => match r | Ok(m) => m | Err(_) => 0)
     |> list.filter(
       where: (
         n,
       ) => if (n > 2) {
-        produce Some(n)
+        produce Keep
       } else {
-        produce None
+        produce Drop
       },
     )
   return doubleHead(of: users)

@@ -40,17 +40,7 @@ export function parse(input: String, mode: HostParseMode): Result<Host, HostErro
 
   let first = string.slice(of: input, from: 0, to: 1)
   if (first == "[") {
-    let len = string.length(of: input)
-    let last = string.slice(of: input, from: len - 1, to: len)
-    if (last != "]") {
-      return Err(HostIpv6Unclosed)
-    }
-
-    let inner = string.slice(of: input, from: 1, to: len - 1)
-    return match parseIpv6(input: inner) {
-      None => Err(HostInvalid),
-      Some(addr) => Ok(Ipv6(addr)),
-    }
+    return parseBracketedIpv6(input)
   }
 
   return match mode {
@@ -59,13 +49,38 @@ export function parse(input: String, mode: HostParseMode): Result<Host, HostErro
   }
 }
 
-export function serialize(host: Host): String {
+function parseBracketedIpv6(input: String): Result<Host, HostError> {
+  let len = string.length(of: input)
+  return match len - 1 {
+    Err(_) => Err(HostInvalid),
+    Ok(lastIdx) => {
+      let last = string.slice(of: input, from: lastIdx, to: len)
+      if (last != "]") {
+        produce Err(HostIpv6Unclosed)
+      }
+
+      produce match len - 1 {
+        Err(_) => Err(HostInvalid),
+        Ok(end) => {
+          let inner = string.slice(of: input, from: 1, to: end)
+          produce match parseIpv6(input: inner) {
+            Err(_) => Err(HostInvalid),
+            Ok(None) => Err(HostInvalid),
+            Ok(Some(addr)) => Ok(Ipv6(addr)),
+          }
+        },
+      }
+    },
+  }
+}
+
+export function serialize(host: Host): Result<String, ArithError> {
   return match host {
-    Empty => "",
-    Domain(d) => d,
-    Opaque(o) => o,
+    Empty => Ok(""),
+    Domain(d) => Ok(d),
+    Opaque(o) => Ok(o),
     Ipv4(n) => serializeIpv4(addr: n),
-    Ipv6(s) => "[" + s + "]",
+    Ipv6(s) => Ok("[" + s + "]"),
   }
 }
 
@@ -73,18 +88,22 @@ export function serialize(host: Host): String {
 
 function parseDomainOrIpv4(input: String): Result<Host, HostError> {
   return match firstForbiddenHostCodePoint(text: input) {
-    Some(_) => Err(HostForbiddenCodePoint),
-    None => match firstNonAscii(text: input) {
-      Some(_) => Err(HostInvalid),
-      None => {
-        let lower = input |> percent.asciiLower
-        produce match tryParseIpv4(input: lower) {
-          Some(n) => Ok(Ipv4(n)),
-          None => match trailingNumericLabel(text: lower) {
-            Some(_) => Err(HostInvalid),
-            None => Ok(Domain(lower)),
+    Err(_) => Err(HostInvalid),
+    Ok(Some(_)) => Err(HostForbiddenCodePoint),
+    Ok(None) => match firstNonAscii(text: input) {
+      Err(_) => Err(HostInvalid),
+      Ok(Some(_)) => Err(HostInvalid),
+      Ok(None) => match percent.asciiLower(text: input) {
+        Err(_) => Err(HostInvalid),
+        Ok(lower) => match tryParseIpv4(input: lower) {
+          Err(_) => Err(HostInvalid),
+          Ok(Some(n)) => Ok(Ipv4(n)),
+          Ok(None) => match trailingNumericLabel(text: lower) {
+            Err(_) => Err(HostInvalid),
+            Ok(Some(_)) => Err(HostInvalid),
+            Ok(None) => Ok(Domain(lower)),
           },
-        }
+        },
       },
     },
   }
@@ -92,104 +111,113 @@ function parseDomainOrIpv4(input: String): Result<Host, HostError> {
 
 function parseOpaque(input: String): Result<Host, HostError> {
   return match firstForbiddenHostCodePoint(text: input) {
-    Some(_) => Err(HostForbiddenCodePoint),
-    None => {
-      let encoded = percent.percentEncode(input, set: EncodeC0)
-      produce Ok(Opaque(encoded))
+    Err(_) => Err(HostInvalid),
+    Ok(Some(_)) => Err(HostForbiddenCodePoint),
+    Ok(None) => match percent.percentEncode(input, set: EncodeC0) {
+      Err(_) => Err(HostInvalid),
+      Ok(encoded) => Ok(Opaque(encoded)),
     },
   }
 }
 
 /// First forbidden host code point, if any (payload is the character).
-function firstForbiddenHostCodePoint(text: String): Option<String> {
+function firstForbiddenHostCodePoint(text: String): Result<Option<String>, ArithError> {
   return firstForbiddenFrom(text, from: 0)
 }
 
-function firstForbiddenFrom(text: String, from: Int): Option<String> {
+function firstForbiddenFrom(text: String, from: Int): Result<Option<String>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return None
+    return Ok(None)
   }
 
-  let ch = string.slice(of: text, from, to: from + 1)
+  let ch = string.slice(of: text, from, to: try from + 1)
   return match ch {
-    "\u{0}" => Some(ch),
-    "\u{9}" => Some(ch),
-    "\n" => Some(ch),
-    "\u{D}" => Some(ch),
-    " " => Some(ch),
-    "#" => Some(ch),
-    "/" => Some(ch),
-    ":" => Some(ch),
-    "<" => Some(ch),
-    ">" => Some(ch),
-    "?" => Some(ch),
-    "@" => Some(ch),
-    "[" => Some(ch),
-    "\\" => Some(ch),
-    "]" => Some(ch),
-    "^" => Some(ch),
-    "|" => Some(ch),
-    _ => firstForbiddenFrom(text, from: from + 1),
+    "\u{0}" => Ok(Some(ch)),
+    "\u{9}" => Ok(Some(ch)),
+    "\n" => Ok(Some(ch)),
+    "\u{D}" => Ok(Some(ch)),
+    " " => Ok(Some(ch)),
+    "#" => Ok(Some(ch)),
+    "/" => Ok(Some(ch)),
+    ":" => Ok(Some(ch)),
+    "<" => Ok(Some(ch)),
+    ">" => Ok(Some(ch)),
+    "?" => Ok(Some(ch)),
+    "@" => Ok(Some(ch)),
+    "[" => Ok(Some(ch)),
+    "\\" => Ok(Some(ch)),
+    "]" => Ok(Some(ch)),
+    "^" => Ok(Some(ch)),
+    "|" => Ok(Some(ch)),
+    _ => firstForbiddenFrom(text, from: try from + 1),
   }
 }
 
 /// First non-ASCII scalar, if any (payload is the character).
-function firstNonAscii(text: String): Option<String> {
+function firstNonAscii(text: String): Result<Option<String>, ArithError> {
   return firstNonAsciiFrom(text, from: 0)
 }
 
-function firstNonAsciiFrom(text: String, from: Int): Option<String> {
+function firstNonAsciiFrom(text: String, from: Int): Result<Option<String>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return None
+    return Ok(None)
   }
 
-  let ch = string.slice(of: text, from, to: from + 1)
+  let ch = string.slice(of: text, from, to: try from + 1)
   return match percent.asciiCharToByte(ch) {
-    None => Some(ch),
-    Some(_) => firstNonAsciiFrom(text, from: from + 1),
+    None => Ok(Some(ch)),
+    Some(_) => firstNonAsciiFrom(text, from: try from + 1),
   }
 }
 
 // ── IPv4 ───────────────────────────────────────────────────────────────
 
-function tryParseIpv4(input: String): Option<Int> {
-  let parts = splitDots(text: input)
-  let n = list.length(of: parts)
+function tryParseIpv4(input: String): Result<Option<Int>, ArithError> {
+  let parts = try splitDots(text: input)
+  let n = try list.length(of: parts)
   if (n < 1 || n > 4) {
-    return None
+    return Ok(None)
   }
 
   return parseIpv4Parts(parts, index: 0, acc: 0)
 }
 
-function parseIpv4Parts(parts: List<String>, index: Int, acc: Int): Option<Int> {
+function parseIpv4Parts(
+  parts: List<String>,
+  index: Int,
+  acc: Int,
+): Result<Option<Int>, ArithError> {
   return match parts {
-    [] => Some(acc),
+    [] => Ok(Some(acc)),
     [part, ...rest] => {
-      let remaining = list.length(of: rest)
+      let remaining = try list.length(of: rest)
       produce match parseIpv4Number(text: part) {
-        None => None,
-        Some(num) => {
+        Err(e) => Err(e),
+        Ok(None) => Ok(None),
+        Ok(Some(num)) => {
           if (remaining == 0) {
             let maxLast = ipv4LastMax(partsBefore: index)
             if (num > maxLast) {
-              produce None
+              produce Ok(None)
             }
 
-            produce Some(acc + num)
+            produce match acc + num {
+              Err(e) => Err(e),
+              Ok(sum) => Ok(Some(sum)),
+            }
           }
 
           if (num > 255) {
-            produce None
+            produce Ok(None)
           }
 
-          produce parseIpv4Parts(
-            parts: rest,
-            index: index + 1,
-            acc: acc + num * pow256(exp: remaining),
-          )
+          let pow = pow256(exp: remaining)
+          let scaled = try num * pow
+          let nextAcc = try acc + scaled
+
+          produce parseIpv4Parts(parts: rest, index: try index + 1, acc: nextAcc)
         },
       }
     },
@@ -226,37 +254,42 @@ function pow256(exp: Int): Int {
   return 1
 }
 
-function parseIpv4Number(text: String): Option<Int> {
+function parseIpv4Number(text: String): Result<Option<Int>, ArithError> {
   if (string.length(of: text) == 0) {
-    return None
+    return Ok(None)
   }
 
   return parseDecimal(text, from: 0, acc: 0)
 }
 
-function parseDecimal(text: String, from: Int, acc: Int): Option<Int> {
+function parseDecimal(text: String, from: Int, acc: Int): Result<Option<Int>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return Some(acc)
+    return Ok(Some(acc))
   }
 
-  let ch = string.slice(of: text, from, to: from + 1)
+  let ch = string.slice(of: text, from, to: try from + 1)
   return match percent.digitValue(ch) {
-    None => None,
-    Some(d) => parseDecimal(text, from: from + 1, acc: acc * 10 + d),
+    None => Ok(None),
+    Some(d) => {
+      let nextAcc = try acc * 10
+      let nextAcc2 = try nextAcc + d
+
+      produce parseDecimal(text, from: try from + 1, acc: nextAcc2)
+    },
   }
 }
 
 /// Trailing label that is an ASCII number string (ends-in-a-number check).
 /// Returns the label when present so callers can fail domain parse.
-function trailingNumericLabel(text: String): Option<String> {
-  let parts = splitDots(text)
+function trailingNumericLabel(text: String): Result<Option<String>, ArithError> {
+  let parts = try splitDots(text)
   return match lastPart(parts) {
-    None => None,
+    None => Ok(None),
     Some(last) => {
       if (string.length(of: last) == 0) {
         produce match penultimatePart(parts) {
-          None => None,
+          None => Ok(None),
           Some(p) => asciiNumberString(text: p),
         }
       }
@@ -267,50 +300,55 @@ function trailingNumericLabel(text: String): Option<String> {
 }
 
 /// If `of` is non-empty and all digits, return it; otherwise None.
-function asciiNumberString(text: String): Option<String> {
+function asciiNumberString(text: String): Result<Option<String>, ArithError> {
   if (string.length(of: text) == 0) {
-    return None
+    return Ok(None)
   }
 
   return allDigitsOrNone(text, from: 0)
 }
 
-function allDigitsOrNone(text: String, from: Int): Option<String> {
+function allDigitsOrNone(text: String, from: Int): Result<Option<String>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return Some(text)
+    return Ok(Some(text))
   }
 
-  let ch = string.slice(of: text, from, to: from + 1)
+  let ch = string.slice(of: text, from, to: try from + 1)
   return match percent.digitValue(ch) {
-    None => None,
-    Some(_) => allDigitsOrNone(text, from: from + 1),
+    None => Ok(None),
+    Some(_) => allDigitsOrNone(text, from: try from + 1),
   }
 }
 
-function splitDots(text: String): List<String> {
+function splitDots(text: String): Result<List<String>, ArithError> {
   return splitDotsFrom(of: text, from: 0, start: 0, acc: [])
 }
 
-function splitDotsFrom(of: String, from: Int, start: Int, acc: List<String>): List<String> {
+function splitDotsFrom(
+  of: String,
+  from: Int,
+  start: Int,
+  acc: List<String>,
+): Result<List<String>, ArithError> {
   let len = string.length(of)
   if (from >= len) {
     let piece = string.slice(of, from: start, to: from)
-    return list.append(item: piece, onto: acc)
+    return Ok(list.append(item: piece, onto: acc))
   }
 
-  let ch = string.slice(of, from, to: from + 1)
+  let ch = string.slice(of, from, to: try from + 1)
   if (ch == ".") {
     let piece = string.slice(of, from: start, to: from)
     return splitDotsFrom(
       of,
-      from: from + 1,
-      start: from + 1,
+      from: try from + 1,
+      start: try from + 1,
       acc: list.append(item: piece, onto: acc),
     )
   }
 
-  return splitDotsFrom(of, from: from + 1, start, acc)
+  return splitDotsFrom(of, from: try from + 1, start, acc)
 }
 
 function lastPart(parts: List<String>): Option<String> {
@@ -330,141 +368,162 @@ function penultimatePart(parts: List<String>): Option<String> {
   }
 }
 
-function serializeIpv4(addr: Int): String {
-  let b0 = addr / 16777216 % 256
-  let b1 = addr / 65536 % 256
-  let b2 = addr / 256 % 256
-  let b3 = addr % 256
+function serializeIpv4(addr: Int): Result<String, ArithError> {
+  let q0 = try addr / 16777216
+  let b0 = try q0 % 256
+  let q1 = try addr / 65536
+  let b1 = try q1 % 256
+  let q2 = try addr / 256
+  let b2 = try q2 % 256
+  let b3 = try addr % 256
 
-  return int.toString(of: b0) + "." + int.toString(of: b1) + "." + int.toString(of: b2) + "." + int.toString(
-    of: b3,
+  return Ok(
+    int.toString(of: b0) + "." + int.toString(of: b1) + "." + int.toString(of: b2) + "." + int.toString(
+      of: b3,
+    ),
   )
 }
 
 // ── IPv6 (simplified) ──────────────────────────────────────────────────
 
-function parseIpv6(input: String): Option<String> {
+function parseIpv6(input: String): Result<Option<String>, ArithError> {
   if (string.length(of: input) == 0) {
-    return None
+    return Ok(None)
   }
 
   return parseIpv6Pieces(input)
 }
 
-function parseIpv6Pieces(input: String): Option<String> {
-  let raw = splitColons(text: input)
-  let emptyCount = countEmpty(parts: raw)
+function parseIpv6Pieces(input: String): Result<Option<String>, ArithError> {
+  let raw = try splitColons(text: input)
+  let emptyCount = try countEmpty(parts: raw)
   if (emptyCount > 2) {
-    return None
+    return Ok(None)
   }
 
   return validateIpv6Parts(parts: raw, input)
 }
 
-function validateIpv6Parts(parts: List<String>, input: String): Option<String> {
+function validateIpv6Parts(parts: List<String>, input: String): Result<Option<String>, ArithError> {
   return match checkPieces(parts, pieceCount: 0) {
-    None => None,
-    Some(n) => {
+    Err(e) => Err(e),
+    Ok(None) => Ok(None),
+    Ok(Some(n)) => {
       if (n > 8) {
-        produce None
+        produce Ok(None)
       }
 
       if (n < 8) {
         produce match indexOfSubstring(hay: input, needle: "::", from: 0) {
-          None => None,
-          Some(_) => Some(input |> percent.asciiLower),
+          Err(e) => Err(e),
+          Ok(None) => Ok(None),
+          Ok(Some(_)) => match percent.asciiLower(text: input) {
+            Err(e) => Err(e),
+            Ok(lower) => Ok(Some(lower)),
+          },
         }
       }
 
-      produce Some(input |> percent.asciiLower)
+      produce match percent.asciiLower(text: input) {
+        Err(e) => Err(e),
+        Ok(lower) => Ok(Some(lower)),
+      }
     },
   }
 }
 
-function indexOfSubstring(hay: String, needle: String, from: Int): Option<Int> {
+function indexOfSubstring(hay: String, needle: String, from: Int): Result<Option<Int>, ArithError> {
   let hLen = string.length(of: hay)
   let nLen = string.length(of: needle)
-  if (from + nLen > hLen) {
-    return None
+  let end = try from + nLen
+  if (end > hLen) {
+    return Ok(None)
   }
 
-  let piece = string.slice(of: hay, from, to: from + nLen)
+  let piece = string.slice(of: hay, from, to: end)
   if (piece == needle) {
-    return Some(from)
+    return Ok(Some(from))
   }
 
-  return indexOfSubstring(hay, needle, from: from + 1)
+  return indexOfSubstring(hay, needle, from: try from + 1)
 }
 
-function checkPieces(parts: List<String>, pieceCount: Int): Option<Int> {
+function checkPieces(parts: List<String>, pieceCount: Int): Result<Option<Int>, ArithError> {
   return match parts {
-    [] => Some(pieceCount),
+    [] => Ok(Some(pieceCount)),
     [p, ...rest] => {
       if (string.length(of: p) == 0) {
         produce checkPieces(parts: rest, pieceCount)
       }
 
       produce match parseHexPiece(text: p) {
-        None => None,
-        Some(_) => checkPieces(parts: rest, pieceCount: pieceCount + 1),
+        Err(e) => Err(e),
+        Ok(None) => Ok(None),
+        Ok(Some(_)) => checkPieces(parts: rest, pieceCount: try pieceCount + 1),
       }
     },
   }
 }
 
 /// Valid IPv6 hex piece (1–4 hex digits): returns the piece, else None.
-function parseHexPiece(text: String): Option<String> {
+function parseHexPiece(text: String): Result<Option<String>, ArithError> {
   let len = string.length(of: text)
   if (len < 1 || len > 4) {
-    return None
+    return Ok(None)
   }
 
   return allHexOrNone(text, from: 0)
 }
 
-function allHexOrNone(text: String, from: Int): Option<String> {
+function allHexOrNone(text: String, from: Int): Result<Option<String>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
-    return Some(text)
+    return Ok(Some(text))
   }
 
-  let ch = string.slice(of: text, from, to: from + 1)
+  let ch = string.slice(of: text, from, to: try from + 1)
   return match percent.hexDigitValue(ch) {
-    None => None,
-    Some(_) => allHexOrNone(text, from: from + 1),
+    None => Ok(None),
+    Some(_) => allHexOrNone(text, from: try from + 1),
   }
 }
 
-function splitColons(text: String): List<String> {
+function splitColons(text: String): Result<List<String>, ArithError> {
   return splitColonsFrom(of: text, from: 0, start: 0, acc: [])
 }
 
-function splitColonsFrom(of: String, from: Int, start: Int, acc: List<String>): List<String> {
+function splitColonsFrom(
+  of: String,
+  from: Int,
+  start: Int,
+  acc: List<String>,
+): Result<List<String>, ArithError> {
   let len = string.length(of)
   if (from >= len) {
     let piece = string.slice(of, from: start, to: from)
-    return list.append(item: piece, onto: acc)
+    return Ok(list.append(item: piece, onto: acc))
   }
 
-  let ch = string.slice(of, from, to: from + 1)
+  let ch = string.slice(of, from, to: try from + 1)
   if (ch == ":") {
     let piece = string.slice(of, from: start, to: from)
     return splitColonsFrom(
       of,
-      from: from + 1,
-      start: from + 1,
+      from: try from + 1,
+      start: try from + 1,
       acc: list.append(item: piece, onto: acc),
     )
   }
 
-  return splitColonsFrom(of, from: from + 1, start, acc)
+  return splitColonsFrom(of, from: try from + 1, start, acc)
 }
 
-function countEmpty(parts: List<String>): Int {
+function countEmpty(parts: List<String>): Result<Int, ArithError> {
   return match parts {
-    [] => 0,
+    [] => Ok(0),
     [p, ...rest] => if (string.length(of: p) == 0) {
-      produce 1 + countEmpty(parts: rest)
+      let restCount = try countEmpty(parts: rest)
+      produce 1 + restCount
     } else {
       produce countEmpty(parts: rest)
     },

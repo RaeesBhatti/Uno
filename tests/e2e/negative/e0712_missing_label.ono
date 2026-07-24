@@ -1,3 +1,7 @@
-function add(left: Int, right: Int): Int { return left + right }
+function add(left: Int, right: Int): Int {
+  return left + right
+}
 
-function f(unused: Int): Int { return add(left: 1) }
+function f(unused: Int): Int {
+  return add(left: 1)
+}

@@ -5,13 +5,24 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ono::ast::Module;
-use ono::check::{self, CallProtocols};
+use ono::check::{
+    self, ArithDomains, ArithOpTargets, CallProtocols, TemplateToStrings, ToBoolTargets,
+};
 use ono::codegen::{self, EmitInput, RuntimeLayout};
 use ono::diag::{FileId, SourceFile, SourceFileInput};
 use ono::lexer;
 use ono::parser;
 
-fn parse_check(src: &str) -> (Module, CallProtocols) {
+fn parse_check(
+    src: &str,
+) -> (
+    Module,
+    CallProtocols,
+    ArithDomains,
+    ArithOpTargets,
+    TemplateToStrings,
+    ToBoolTargets,
+) {
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
         name: "t.ono".into(),
@@ -37,11 +48,35 @@ fn parse_check(src: &str) -> (Module, CallProtocols) {
         "{:?}",
         checked.diagnostics()
     );
-    (parsed.module().clone(), checked.protocols().clone())
+    let domains = checked
+        .arith_domains_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
+    let ts = checked
+        .template_to_strings_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
+    let ops = checked
+        .arith_op_targets_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
+    let tb = checked
+        .to_bool_targets_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
+    (
+        parsed.module().clone(),
+        checked.protocols().clone(),
+        domains,
+        ops,
+        ts,
+        tb,
+    )
 }
 
 fn emit_src(src: &str) -> String {
-    let (module, protocols) = parse_check(src);
+    let (module, protocols, arith_domains, arith_op_targets, template_to_strings, to_bool_targets) =
+        parse_check(src);
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("codegen_emit");
     std::fs::create_dir_all(&out).unwrap();
     let runtime_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime");
@@ -63,6 +98,10 @@ fn emit_src(src: &str) -> String {
         output_path: &output_path,
         module: &module,
         protocols: &protocols,
+        arith_domains: &arith_domains,
+        arith_op_targets: &arith_op_targets,
+        template_to_strings: &template_to_strings,
+        to_bool_targets: &to_bool_targets,
         user_module_outputs: &user,
         runtime: &runtime,
     })
@@ -161,10 +200,13 @@ export function unwrap(of: Result<Int, String>): Result<Int, String> {
 fn emit_self_tail_uses_while() {
     let js = emit_src(
         r#"
-export function sum(of: List<Int>, acc: Int): Int {
+export function sum(of: List<Int>, acc: Int): Result<Int, ArithError> {
   return match of {
-    [] => acc,
-    [x, ...rest] => sum(of: rest, acc: acc + x),
+    [] => Ok(acc),
+    [x, ...rest] => {
+      let next = try acc + x
+      produce sum(of: rest, acc: next)
+    },
   }
 }
 "#,
@@ -174,14 +216,15 @@ export function sum(of: List<Int>, acc: Int): Int {
 }
 
 #[test]
-fn emit_string_plus_uses_num_add() {
+fn emit_string_plus_uses_string_add() {
     let js = emit_src(
         r#"
 export function greet(name: String): String { return "hello " + name }
 "#,
     );
-    // Same helper as Int+; runtime branches on string (§4.3).
-    assert!(js.contains("__ono.numAdd"), "{js}");
+    // R-OP-OVERLOAD: String+String calls std/string.add (not raw numAdd).
+    assert!(js.contains("string.add") || js.contains("__ts_string.add"), "{js}");
+    assert!(!js.contains("__ono.numAdd"), "{js}");
 }
 
 #[test]
@@ -190,7 +233,7 @@ fn emit_labeled_call_positional() {
         r#"
 import "ono:list"
 
-export function go(xs: List<Int>): Int { return list.length(of: xs) }
+export function go(xs: List<Int>): Result<Int, ArithError> { return list.length(of: xs) }
 "#,
     );
     // length(of: xs) → positional length(xs); module field access may parenthesize.
@@ -245,20 +288,21 @@ export function p(unused: Int): { x: Int, y: Int } { return { x: 1, y: 2 } }
 #[test]
 fn emit_strips_type_only_named_imports() {
     // Abstract / ADT type names erase at runtime; only ctors need ESM bindings.
-    // Emitting `import { DivisionByZero }` would fail under node (no such export).
     let js = emit_src(
         r#"
-import { type DivisionByZero } from "ono:int"
-import "ono:int"
+import { type OutOfRange } from "ono:core"
+import "ono:u8"
 
-export function go(unused: Int): DivisionByZero { return int.divisionByZero }
+export function go(unused: Int): Result<U8, OutOfRange> {
+  return u8.fromInt(of: 300)
+}
 "#,
     );
     assert!(
-        !js.contains("import { DivisionByZero }") && !js.contains("{ DivisionByZero }"),
+        !js.contains("import { OutOfRange }") && !js.contains("{ OutOfRange }"),
         "type-only import must not emit a JS binding:\n{js}"
     );
-    assert!(js.contains("std/int"), "{js}");
+    assert!(js.contains("std/u8") || js.contains("std/core"), "{js}");
 }
 
 #[test]
@@ -276,9 +320,12 @@ fn named_ctor_import_from_user_module_builds() {
   | Circle(radius: Float)
   | Rect(w: Float, h: Float)
 
-export function area(of: Shape): Float {
+export function area(of: Shape): Result<Float, ArithError> {
   return match of {
-    Circle(radius: r) => 3.14 * r * r,
+    Circle(radius: r) => {
+      let r2 = try r * r
+      produce 3.14 * r2
+    },
     Rect(w: w, h: h) => w * h,
   }
 }
@@ -294,7 +341,7 @@ import "ono:log"
 
 export function main(): Int {
   let s = Circle(radius: 2.0)
-  assert shapes.area(of: s) > 0.0
+  assert match shapes.area(of: s) | Ok(a) => a > 0.0 | Err(_) => false
   log.info(message: "named ok")
   return 0
 }
