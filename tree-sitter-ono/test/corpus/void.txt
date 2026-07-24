@@ -1,0 +1,30 @@
+==================
+void type and value
+==================
+
+function gate(x: Int): Result<void, String> {
+  return Ok(void)
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier)
+      arguments: (type_arguments
+        (void)
+        (type_constructor
+          name: (type_identifier))))
+    body: (block
+      (return_expression
+        argument: (call_expression
+          function: (type_identifier)
+          arguments: (arguments
+            value: (void)))))))

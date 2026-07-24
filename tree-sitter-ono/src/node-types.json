@@ -103,10 +103,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -132,6 +128,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -217,10 +217,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -246,6 +242,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -401,10 +401,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -430,6 +426,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -538,6 +538,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -703,6 +707,10 @@
           {
             "type": "unary_expression",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       }
@@ -813,10 +821,6 @@
           "named": true
         },
         {
-          "type": "propagation_expression",
-          "named": true
-        },
-        {
           "type": "record",
           "named": true
         },
@@ -842,6 +846,10 @@
         },
         {
           "type": "unary_expression",
+          "named": true
+        },
+        {
+          "type": "void",
           "named": true
         }
       ]
@@ -957,6 +965,10 @@
           {
             "type": "type_identifier",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       }
@@ -990,6 +1002,10 @@
           },
           {
             "type": "type_constructor",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -1169,6 +1185,10 @@
           {
             "type": "type_constructor",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       }
@@ -1258,6 +1278,10 @@
           },
           {
             "type": "type_constructor",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -1379,6 +1403,10 @@
           {
             "type": "type_identifier",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       }
@@ -1433,6 +1461,10 @@
           {
             "type": "type_constructor",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       },
@@ -1467,6 +1499,10 @@
           {
             "type": "type_constructor",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       }
@@ -1485,6 +1521,10 @@
         },
         {
           "type": "type_constructor",
+          "named": true
+        },
+        {
+          "type": "void",
           "named": true
         }
       ]
@@ -1589,10 +1629,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -1618,6 +1654,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -1786,10 +1826,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -1815,6 +1851,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -1916,10 +1956,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -1945,6 +1981,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -2036,10 +2076,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -2065,6 +2101,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -2114,6 +2154,10 @@
           {
             "type": "type_constructor",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       }
@@ -2162,6 +2206,10 @@
           },
           {
             "type": "type_constructor",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -2247,10 +2295,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -2276,6 +2320,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -2339,6 +2387,10 @@
           {
             "type": "type_constructor",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       },
@@ -2423,10 +2475,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -2452,6 +2500,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -2543,10 +2595,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -2572,6 +2620,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -2657,10 +2709,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -2686,6 +2734,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -2768,6 +2820,10 @@
         },
         {
           "type": "string",
+          "named": true
+        },
+        {
+          "type": "void",
           "named": true
         }
       ]
@@ -2858,10 +2914,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -2887,6 +2939,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -2972,10 +3028,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -3001,6 +3053,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -3130,10 +3186,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -3159,6 +3211,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -3279,6 +3335,10 @@
           },
           {
             "type": "type_identifier",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -3452,10 +3512,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -3481,6 +3537,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -3515,6 +3575,10 @@
           },
           {
             "type": "type_constructor",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -3621,10 +3685,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -3650,6 +3710,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -3762,6 +3826,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -3879,6 +3947,10 @@
           {
             "type": "unary_expression",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       }
@@ -3969,10 +4041,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -3999,117 +4067,9 @@
           {
             "type": "unary_expression",
             "named": true
-          }
-        ]
-      }
-    }
-  },
-  {
-    "type": "propagation_expression",
-    "named": true,
-    "fields": {
-      "argument": {
-        "multiple": false,
-        "required": true,
-        "types": [
-          {
-            "type": "assert_expression",
-            "named": true
           },
           {
-            "type": "binary_expression",
-            "named": true
-          },
-          {
-            "type": "block",
-            "named": true
-          },
-          {
-            "type": "boolean",
-            "named": true
-          },
-          {
-            "type": "call_expression",
-            "named": true
-          },
-          {
-            "type": "field_access",
-            "named": true
-          },
-          {
-            "type": "float",
-            "named": true
-          },
-          {
-            "type": "identifier",
-            "named": true
-          },
-          {
-            "type": "if_expression",
-            "named": true
-          },
-          {
-            "type": "inspect_expression",
-            "named": true
-          },
-          {
-            "type": "integer",
-            "named": true
-          },
-          {
-            "type": "list",
-            "named": true
-          },
-          {
-            "type": "match_expression",
-            "named": true
-          },
-          {
-            "type": "optional_field_access",
-            "named": true
-          },
-          {
-            "type": "panic_expression",
-            "named": true
-          },
-          {
-            "type": "parenthesized_expression",
-            "named": true
-          },
-          {
-            "type": "pipe_expression",
-            "named": true
-          },
-          {
-            "type": "produce_expression",
-            "named": true
-          },
-          {
-            "type": "record",
-            "named": true
-          },
-          {
-            "type": "return_expression",
-            "named": true
-          },
-          {
-            "type": "string",
-            "named": true
-          },
-          {
-            "type": "tagged_template",
-            "named": true
-          },
-          {
-            "type": "template",
-            "named": true
-          },
-          {
-            "type": "type_identifier",
-            "named": true
-          },
-          {
-            "type": "unary_expression",
+            "type": "void",
             "named": true
           }
         ]
@@ -4201,10 +4161,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -4230,6 +4186,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -4341,10 +4301,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -4370,6 +4326,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -4489,6 +4449,10 @@
           {
             "type": "type_constructor",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       }
@@ -4579,10 +4543,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -4608,6 +4568,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -4764,6 +4728,10 @@
           {
             "type": "type_identifier",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       },
@@ -4883,10 +4851,6 @@
             "named": true
           },
           {
-            "type": "propagation_expression",
-            "named": true
-          },
-          {
             "type": "record",
             "named": true
           },
@@ -4912,6 +4876,10 @@
           },
           {
             "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -4962,6 +4930,10 @@
         },
         {
           "type": "type_constructor",
+          "named": true
+        },
+        {
+          "type": "void",
           "named": true
         }
       ]
@@ -5015,6 +4987,10 @@
           },
           {
             "type": "type_constructor",
+            "named": true
+          },
+          {
+            "type": "void",
             "named": true
           }
         ]
@@ -5156,6 +5132,10 @@
           {
             "type": "unary_expression",
             "named": true
+          },
+          {
+            "type": "void",
+            "named": true
           }
         ]
       },
@@ -5173,6 +5153,10 @@
           },
           {
             "type": "await",
+            "named": false
+          },
+          {
+            "type": "try",
             "named": false
           }
         ]
@@ -5288,10 +5272,6 @@
   },
   {
     "type": ">=",
-    "named": false
-  },
-  {
-    "type": "?",
     "named": false
   },
   {
@@ -5433,11 +5413,19 @@
     "named": false
   },
   {
+    "type": "try",
+    "named": false
+  },
+  {
     "type": "type",
     "named": false
   },
   {
     "type": "type_identifier",
+    "named": true
+  },
+  {
+    "type": "void",
     "named": true
   },
   {

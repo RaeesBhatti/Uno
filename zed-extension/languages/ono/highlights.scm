@@ -15,6 +15,7 @@
 (integer) @number
 (float) @number
 (boolean) @boolean
+(void) @keyword
 (string) @string
 (string_content) @string
 (escape_sequence) @string.escape
@@ -40,6 +41,7 @@
   "produce"
   "async"
   "await"
+  "try"
   "extern"
   "test"
   "panic"
@@ -70,6 +72,7 @@
   "produce"
   "async"
   "await"
+  "try"
 ] @keyword.control
 
 [
@@ -97,7 +100,6 @@
   "??"
   "|>"
   "|?>"
-  "?"
   "?."
   "=>"
   "="
@@ -185,7 +187,7 @@
 (return_expression argument: (type_identifier) @constant)
 (produce_expression argument: (type_identifier) @constant)
 (parenthesized_expression expression: (type_identifier) @constant)
-(propagation_expression argument: (type_identifier) @constant)
+
 (unary_expression argument: (type_identifier) @constant)
 (field_access object: (type_identifier) @constant)
 (optional_field_access object: (type_identifier) @constant)

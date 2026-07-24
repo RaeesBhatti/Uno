@@ -338,7 +338,7 @@ let s = user.name
 let o = user?.email
 let u = User(name: "ana", active: true)
 let v = User(..u, active: false)
-let p = result?
+let p = try result
 
 ---
 
@@ -387,7 +387,7 @@ let p = result?
           value: (boolean)))))
   (let_declaration
     name: (identifier)
-    value: (propagation_expression
+    value: (unary_expression
       argument: (identifier))))
 
 ==================
@@ -526,6 +526,55 @@ function band(b: Band): String {
             (discard))
           body: (string
             (string_content)))))))
+
+==================
+match bar form
+==================
+
+function toResult(o: Option<Int>): Result<Int, Unit> {
+  return match o | Some(r) => Ok(r) | None => Err(Unit)
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier)
+          arguments: (type_arguments
+            (type_constructor
+              name: (type_identifier))))))
+    return_type: (type_constructor
+      name: (type_identifier)
+      arguments: (type_arguments
+        (type_constructor
+          name: (type_identifier))
+        (type_constructor
+          name: (type_identifier))))
+    body: (block
+      (return_expression
+        argument: (match_expression
+          value: (identifier)
+          (match_arm
+            pattern: (constructor_pattern
+              name: (type_identifier)
+              (constructor_pattern_field
+                name: (identifier)))
+            body: (call_expression
+              function: (type_identifier)
+              arguments: (arguments
+                value: (identifier))))
+          (match_arm
+            pattern: (constructor_pattern
+              name: (type_identifier))
+            body: (call_expression
+              function: (type_identifier)
+              arguments: (arguments
+                value: (type_identifier)))))))))
 
 ==================
 patterns
@@ -833,7 +882,7 @@ unary await return
 ==================
 
 async function fetchNames(): Task<List<String>, String> {
-  let resp = await http.get(url: "/api")?
+  let resp = try await http.get(url: "/api")
   if (!ready) {
     return Err(msg)
   }
@@ -860,7 +909,7 @@ async function fetchNames(): Task<List<String>, String> {
       (let_statement
         pattern: (binding_pattern
           name: (identifier))
-        value: (propagation_expression
+        value: (unary_expression
           argument: (unary_expression
             argument: (call_expression
               function: (field_access

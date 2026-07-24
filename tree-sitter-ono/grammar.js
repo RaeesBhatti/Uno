@@ -38,17 +38,17 @@
 const PREC = {
   // Higher = tighter. Spec §4.3 inverted for tree-sitter.
   lambda: 1, // =>
-  question: 2, // postfix ?
-  pipe: 3, // |> |?>
-  coalesce: 4, // ??  (right)
-  or: 5, // ||
-  and: 6, // &&
-  eq: 7, // == !=
-  rel: 8, // < <= > >=
-  add: 9, // + -
-  mul: 10, // * / %
-  unary: 11, // ! - await
-  call: 12, // f()  .  ?.
+  pipe: 2, // |> |?>
+  coalesce: 3, // ??  (right)
+  or: 4, // ||
+  and: 5, // &&
+  eq: 6, // == !=
+  rel: 7, // < <= > >=
+  add: 8, // + -
+  mul: 9, // * / %
+  unary: 10, // ! - await try
+  call: 11, // f()  .  ?.
+  ternary: 1, // cond ? then : else (loose)
 };
 
 /**
@@ -121,6 +121,9 @@ module.exports = grammar({
       token.immediate(choice(/\\[ntr\\"\\]/, /\\u\{[0-9a-fA-F]+\}/)),
 
     boolean: (_) => choice("true", "false"),
+
+    // Unit type + value (R-VOID). Keyword form in both type and expression position.
+    void: (_) => "void",
 
     // Templates (§2.3). The literal always starts with a backtick so it never
     // conflicts with field access. Tagged forms are `expr` + template, like JS.
@@ -298,7 +301,7 @@ module.exports = grammar({
 
     // ── Types ──────────────────────────────────────────────────────────
     _type: ($) =>
-      choice($.type_constructor, $.record_type, $.function_type),
+      choice($.type_constructor, $.record_type, $.function_type, $.void),
 
     type_constructor: ($) =>
       prec.right(
@@ -323,20 +326,7 @@ module.exports = grammar({
     // ── Expressions ────────────────────────────────────────────────────
     // Layered so unary/binary/call conflicts resolve by precedence.
     // Spec §4.3 tightest→loosest inverted for tree-sitter (higher = tighter).
-    _expression: ($) => choice($.lambda_expression, $._expression_question),
-
-    // Postfix ? (loosest postfix — below pipes)
-    _expression_question: ($) =>
-      choice(
-        $.propagation_expression,
-        $._expression_pipe
-      ),
-
-    propagation_expression: ($) =>
-      prec.left(
-        PREC.question,
-        seq(field("argument", $._expression_pipe), "?")
-      ),
+    _expression: ($) => choice($.lambda_expression, $._expression_pipe),
 
     // Pipes |> |?>
     _expression_pipe: ($) => choice($.pipe_expression, $._expression_coalesce),
@@ -398,10 +388,13 @@ module.exports = grammar({
       prec.right(
         PREC.unary,
         seq(
-          field("operator", choice("!", "-", "await")),
+          field("operator", choice("!", "-", "await", "try")),
           field("argument", $._expression_unary)
         )
       ),
+
+    // Prefix try also allows a full pipe operand (compiler uses min_bp 0).
+    // Represented as unary_expression with operator try for highlighting.
 
     // Calls, field access, tagged templates (tightest)
     _expression_call: ($) =>
@@ -497,19 +490,29 @@ module.exports = grammar({
         )
       ),
 
+    // Braced: `match e { arm, … }` or bar-form: `match e | arm | arm` (R-MATCH-BARS).
+    // prec.right: nested bar-matches greedily absorb following `| arm` tokens
+    // (same as the compiler); prefer continuing arms over ending the match.
     match_expression: ($) =>
-      seq(
-        "match",
-        field("value", $._expression),
-        "{",
-        optional(
-          seq(
-            $.match_arm,
-            repeat(seq(optional(","), $.match_arm)),
-            optional(",")
+      prec.right(
+        seq(
+          "match",
+          field("value", $._expression),
+          choice(
+            seq(
+              "{",
+              optional(
+                seq(
+                  $.match_arm,
+                  repeat(seq(optional(","), $.match_arm)),
+                  optional(",")
+                )
+              ),
+              "}"
+            ),
+            seq("|", $.match_arm, repeat(seq("|", $.match_arm)))
           )
-        ),
-        "}"
+        )
       ),
 
     match_arm: ($) =>
@@ -554,6 +557,7 @@ module.exports = grammar({
         $.float,
         $.string,
         $.boolean,
+        $.void,
         $.identifier,
         $.type_identifier
       ),
@@ -647,7 +651,7 @@ module.exports = grammar({
 
     binding_pattern: ($) => field("name", $.identifier),
 
-    literal_pattern: ($) => choice($.integer, $.string, $.boolean),
+    literal_pattern: ($) => choice($.integer, $.string, $.boolean, $.void),
 
     constructor_pattern: ($) =>
       prec.right(
