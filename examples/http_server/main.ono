@@ -66,7 +66,7 @@ async function serveConn(conn: Conn, buf: String): Task<String, String> {
 async function serve(conn: Conn, buf: String): Task<String, NetError> {
   return match http.feed(buf) {
     NeedMore => {
-      let chunkOpt = await net.read(of: conn, max: readMax)?
+      let chunkOpt = try await net.read(of: conn, max: readMax)
       produce match chunkOpt {
         None => {
           net.end(of: conn)
@@ -80,11 +80,7 @@ async function serve(conn: Conn, buf: String): Task<String, NetError> {
       produce Ok("closed")
     },
     Reject(response, consume, connection) => {
-      let data = http.formatResponse(
-        response,
-        connection,
-        date: httpDatePlaceholder,
-      )
+      let data = http.formatResponse(response, connection, date: httpDatePlaceholder)
       produce await afterRespond(conn, buf, data, consume, connection)
     },
     Message(raw, consume) => await serveMessage(conn, buf, raw, consume),
@@ -100,16 +96,13 @@ async function serveMessage(
   return match http.parseMessage(raw) {
     Err(err) => {
       let response = http.responseForError(err)
-      let data = http.formatResponse(
-        response,
-        connection: Close,
-        date: httpDatePlaceholder,
-      )
+      let data = http.formatResponse(response, connection: Close, date: httpDatePlaceholder)
+
       produce await afterRespond(conn, buf, data, consume, connection: Close)
     },
     Ok(req) => {
       let response = http.handle(req, fileResponse: static.fileResponse)
-      // Connection is a 2-nullary domain ADT — OK as a local, not as a return.
+      // Connection is a domain ADT (Close | KeepAlive).
       let connection = match http.headerHasToken(
         headers: req.headers,
         name: "connection",
@@ -128,11 +121,8 @@ async function serveMessage(
           },
         },
       }
-      let data = http.formatResponse(
-        response,
-        connection,
-        date: httpDatePlaceholder,
-      )
+      let data = http.formatResponse(response, connection, date: httpDatePlaceholder)
+
       produce await afterRespond(conn, buf, data, consume, connection)
     },
   }
@@ -145,18 +135,14 @@ async function afterRespond(
   consume: Int,
   connection: Connection,
 ): Task<String, NetError> {
-  let written = net.write(of: conn, data)?
+  let written = try net.write(of: conn, data)
   return match connection {
     Close => {
       net.end(of: conn)
       produce Ok("closed")
     },
     KeepAlive => {
-      let rest = string.slice(
-        of: buf,
-        from: consume,
-        to: string.length(of: buf),
-      )
+      let rest = string.slice(of: buf, from: consume, to: string.length(of: buf))
       // Stay in the NetError-typed loop; serveConn is only the outer boundary.
       produce await serve(conn, buf: rest)
     },

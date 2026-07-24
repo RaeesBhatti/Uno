@@ -2,14 +2,7 @@
 // Site root is process-relative (run server from the monorepo root).
 
 import "nodejs:fs"
-import {
-  type IoError,
-  NotFound,
-  Permission,
-  File,
-  Directory,
-  Missing,
-} from "nodejs:fs"
+import { type IoError, NotFound, Permission, File, Directory, Missing } from "nodejs:fs"
 import "file:./http.ono"
 import { type Response } from "file:./http.ono"
 import "ono:string"
@@ -92,11 +85,7 @@ function stripLeadingSlashes(text: String): String {
   return text
 }
 
-function validateSegments(
-  text: String,
-  from: Int,
-  acc: String,
-): Option<String> {
+function validateSegments(text: String, from: Int, acc: String): Option<String> {
   let len = string.length(of: text)
   if (from >= len) {
     if (string.length(of: acc) == 0) {
@@ -128,10 +117,7 @@ function validateSegments(
   }
 }
 
-function nextSegment(
-  text: String,
-  from: Int,
-): Option<{ part: String, next: Int }> {
+function nextSegment(text: String, from: Int): Option<{ part: String, next: Int }> {
   let len = string.length(of: text)
   if (from >= len) {
     return None

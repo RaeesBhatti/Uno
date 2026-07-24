@@ -17,6 +17,7 @@ function f(x: Int, y: Int): Int {
   let xs = [1, 2, 3]
   let r = { a: 1, b: 2 }
   let g = (a, b) => a
+
   return match xs {
     [h, t] => h,
     [only] => only,

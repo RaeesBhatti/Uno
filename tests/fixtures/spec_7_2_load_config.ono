@@ -1,4 +1,4 @@
-// Pipeline / ? illustration (no host fs — pure Result chain).
+// Pipeline / try illustration (no host fs — pure Result chain).
 import "ono:json"
 import "ono:decode"
 import "ono:result"
@@ -9,11 +9,10 @@ type ConfigError =
   | BadShape
 
 function loadConfig(raw: String): Result<Config, ConfigError> {
-  let parsed = raw |> json.parse |> result.mapErr(to: (e) => ParseError)?
-  let config = parsed
-    |> decode.parse(
-      using: decode.shape(of: Config, fields: { port: decode.int }),
-    )
-    |> result.mapErr(to: (e) => BadShape)?
+  let parsed = try raw |> json.parse |> result.mapErr(to: (e) => ParseError)
+  let config = try parsed
+    |> decode.parse(using: decode.shape(of: Config, fields: { port: decode.int }))
+    |> result.mapErr(to: (e) => BadShape)
+
   return Ok(config)
 }

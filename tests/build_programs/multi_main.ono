@@ -5,5 +5,6 @@ import "ono:log"
 export function main(): Int {
   assert helper.double(of: 21) == 42
   log.info(message: "multi ok")
+
   return 0
 }

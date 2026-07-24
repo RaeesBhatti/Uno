@@ -3,10 +3,7 @@ import "ono:list"
 import "ono:log"
 
 function sum(of: List<Int>, acc: Int): Int {
-  return match of {
-    [] => acc,
-    [x, ...rest] => sum(of: rest, acc: acc + x),
-  }
+  return match of | [] => acc | [x, ...rest] => sum(of: rest, acc: acc + x)
 }
 
 function range(from: Int, to: Int, acc: List<Int>): List<Int> {
@@ -25,5 +22,6 @@ export function main(): Int {
   // 0..9999 sum = 9999*10000/2 = 49995000
   assert total == 49995000
   log.info(message: "tail ok")
+
   return 0
 }

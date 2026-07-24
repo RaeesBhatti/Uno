@@ -2,16 +2,9 @@
 import "ono:dict"
 import "ono:option"
 import "file:../../lib/url/pattern/pattern.ono"
-import {
-  Matched,
-  NoMatch,
-  UrlPatternInit,
-} from "file:../../lib/url/pattern/pattern.ono"
+import { Matched, NoMatch, UrlPatternInit } from "file:../../lib/url/pattern/pattern.ono"
 import "file:../../lib/url/pattern/parts.ono"
-import {
-  CaseSensitive,
-  EncodeIdentity,
-} from "file:../../lib/url/pattern/parts.ono"
+import { CaseSensitive, EncodeIdentity } from "file:../../lib/url/pattern/parts.ono"
 
 export function main(): Int {
   // Pathname-only style via full constructor string
@@ -22,11 +15,7 @@ export function main(): Int {
   ) {
     Err(e) => panic("create pattern failed"),
     Ok(pat) => {
-      match pattern.exec(
-        pattern: pat,
-        input: "https://example.com/products/shoes",
-        baseURL: None,
-      ) {
+      match pattern.exec(pattern: pat, input: "https://example.com/products/shoes", baseURL: None) {
         None => panic("expected match for /products/shoes"),
         Some(r) => {
           assert r.pathname.input == "/products/shoes"
@@ -34,24 +23,17 @@ export function main(): Int {
             None => panic("missing category group"),
             Some(v) => assert v == "products",
           }
+
           produce 0
         },
       }
 
-      match pattern.exec(
-        pattern: pat,
-        input: "https://example.com/",
-        baseURL: None,
-      ) {
+      match pattern.exec(pattern: pat, input: "https://example.com/", baseURL: None) {
         None => assert true,
         Some(_) => panic("bare / must not match :category/*"),
       }
 
-      match pattern.exec(
-        pattern: pat,
-        input: "http://example.com/products/x",
-        baseURL: None,
-      ) {
+      match pattern.exec(pattern: pat, input: "http://example.com/products/x", baseURL: None) {
         None => assert true,
         Some(_) => panic("http must not match https pattern"),
       }
@@ -76,11 +58,7 @@ export function main(): Int {
     options: CaseSensitive,
   ) {
     Err(_) => panic("createFromInit failed"),
-    Ok(pat) => match pattern.exec(
-      pattern: pat,
-      input: "https://example.com/42",
-      baseURL: None,
-    ) {
+    Ok(pat) => match pattern.exec(pattern: pat, input: "https://example.com/42", baseURL: None) {
       None => panic("expected /:id match"),
       Some(r) => match dict.get(of: r.pathname.groups, key: "id") {
         None => panic("missing id"),
@@ -93,18 +71,10 @@ export function main(): Int {
   }
 
   // Fixed path
-  match pattern.create(
-    input: "https://example.com/about",
-    baseURL: None,
-    options: CaseSensitive,
-  ) {
+  match pattern.create(input: "https://example.com/about", baseURL: None, options: CaseSensitive) {
     Err(_) => panic("fixed create failed"),
     Ok(pat) => {
-      match pattern.matchUrlString(
-        pattern: pat,
-        input: "https://example.com/about",
-        baseURL: None,
-      ) {
+      match pattern.matchUrlString(pattern: pat, input: "https://example.com/about", baseURL: None) {
         NoMatch => panic("about should match"),
         Matched(_) => assert true,
       }
@@ -116,6 +86,7 @@ export function main(): Int {
         NoMatch => assert true,
         Matched(_) => panic("extra path must not match fixed about"),
       }
+
       produce 0
     },
   }

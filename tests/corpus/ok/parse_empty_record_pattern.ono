@@ -1,6 +1,6 @@
 // R-M2-50: empty record pattern `{}` in match arms and let-LHS.
 // R-M2-51: expression-position nullary-constructor call `Upper()` parses as Call.
-// 2-nullary ADTs are fine as params/locals; returns of them are E0410 (R-NO-PROP).
+// Domain ADTs (including 2-nullary) are fine as params/locals/returns; Bool returns are E0410.
 type Mode =
   | Active
   | Idle

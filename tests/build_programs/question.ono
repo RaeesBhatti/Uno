@@ -9,7 +9,7 @@ function mayFail(flag: Bool): Result<Int, String> {
 }
 
 function pipeline(flag: Bool): Result<Int, String> {
-  let x = mayFail(flag)?
+  let x = try mayFail(flag)
   return Ok(x + 1)
 }
 
@@ -29,5 +29,6 @@ export function main(): Int {
     },
   }
   log.info(message: "question ok")
+
   return 0
 }

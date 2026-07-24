@@ -33,15 +33,9 @@ export type HostParseMode =
   | OpaqueMode
 
 /// Host parser. DomainMode → domain/IPv4/IPv6; OpaqueMode → opaque-host rules.
-export function parse(
-  input: String,
-  mode: HostParseMode,
-): Result<Host, HostError> {
+export function parse(input: String, mode: HostParseMode): Result<Host, HostError> {
   if (string.length(of: input) == 0) {
-    return match mode {
-      OpaqueMode => Ok(Empty),
-      DomainMode => Err(HostEmpty),
-    }
+    return match mode | OpaqueMode => Ok(Empty) | DomainMode => Err(HostEmpty)
   }
 
   let first = string.slice(of: input, from: 0, to: 1)
@@ -170,11 +164,7 @@ function tryParseIpv4(input: String): Option<Int> {
   return parseIpv4Parts(parts, index: 0, acc: 0)
 }
 
-function parseIpv4Parts(
-  parts: List<String>,
-  index: Int,
-  acc: Int,
-): Option<Int> {
+function parseIpv4Parts(parts: List<String>, index: Int, acc: Int): Option<Int> {
   return match parts {
     [] => Some(acc),
     [part, ...rest] => {
@@ -302,12 +292,7 @@ function splitDots(text: String): List<String> {
   return splitDotsFrom(of: text, from: 0, start: 0, acc: [])
 }
 
-function splitDotsFrom(
-  of: String,
-  from: Int,
-  start: Int,
-  acc: List<String>,
-): List<String> {
+function splitDotsFrom(of: String, from: Int, start: Int, acc: List<String>): List<String> {
   let len = string.length(of)
   if (from >= len) {
     let piece = string.slice(of, from: start, to: from)
@@ -350,9 +335,10 @@ function serializeIpv4(addr: Int): String {
   let b1 = addr / 65536 % 256
   let b2 = addr / 256 % 256
   let b3 = addr % 256
-  return int.toString(of: b0) + "." + int.toString(of: b1) + "." + int.toString(
-    of: b2,
-  ) + "." + int.toString(of: b3)
+
+  return int.toString(of: b0) + "." + int.toString(of: b1) + "." + int.toString(of: b2) + "." + int.toString(
+    of: b3,
+  )
 }
 
 // ── IPv6 (simplified) ──────────────────────────────────────────────────
@@ -362,10 +348,7 @@ function parseIpv6(input: String): Option<String> {
     return None
   }
 
-  return match parseIpv6Pieces(input) {
-    None => None,
-    Some(canon) => Some(canon),
-  }
+  return parseIpv6Pieces(input)
 }
 
 function parseIpv6Pieces(input: String): Option<String> {
@@ -456,12 +439,7 @@ function splitColons(text: String): List<String> {
   return splitColonsFrom(of: text, from: 0, start: 0, acc: [])
 }
 
-function splitColonsFrom(
-  of: String,
-  from: Int,
-  start: Int,
-  acc: List<String>,
-): List<String> {
+function splitColonsFrom(of: String, from: Int, start: Int, acc: List<String>): List<String> {
   let len = string.length(of)
   if (from >= len) {
     let piece = string.slice(of, from: start, to: from)

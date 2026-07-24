@@ -16,5 +16,6 @@ export function main(): Int {
     )
   assert list.length(of: evens) == 2
   log.info(message: "list map ok")
+
   return 0
 }

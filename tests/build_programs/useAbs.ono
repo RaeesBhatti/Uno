@@ -6,5 +6,6 @@ export function main(): Int {
   let x = userid.wrap(of: 1)
   assert userid.unwrap(of: x) == 1
   log.info(message: "abs ok")
+
   return 0
 }

@@ -24,10 +24,7 @@ export let handled: Handled = Handled
 export type NetError = NetError(message: String)
 
 extern "./net_shim.mjs" {
-  function listen as rawListen(
-    port: Int,
-    onConn: (Conn) => Handled,
-  ): Result<Listener, NetError>
+  function listen as rawListen(port: Int, onConn: (Conn) => Handled): Result<Listener, NetError>
 
   function port as rawPort(of: Listener): Int
 
@@ -44,14 +41,17 @@ extern "./net_shim.mjs" {
   function destroy as rawDestroy(of: Conn): Handled
 }
 
-export function listen(
-  port: Int,
-  onConn: (Conn) => Handled,
-): Result<Listener, NetError> { return rawListen(port, onConn) }
+export function listen(port: Int, onConn: (Conn) => Handled): Result<Listener, NetError> {
+  return rawListen(port, onConn)
+}
 
-export function port(of: Listener): Int { return rawPort(of) }
+export function port(of: Listener): Int {
+  return rawPort(of)
+}
 
-export function close(of: Listener): Handled { return rawClose(of) }
+export function close(of: Listener): Handled {
+  return rawClose(of)
+}
 
 export function onData(of: Conn, handle: (String) => Handled): Handled {
   return rawOnData(of, handle)
@@ -67,7 +67,11 @@ export function write(of: Conn, data: String): Result<Handled, NetError> {
   return rawWrite(of, data)
 }
 
-export function end(of: Conn): Handled { return rawEnd(of) }
+export function end(of: Conn): Handled {
+  return rawEnd(of)
+}
 
 /// Hard-close the connection (errors / protocol Kill).
-export function destroy(of: Conn): Handled { return rawDestroy(of) }
+export function destroy(of: Conn): Handled {
+  return rawDestroy(of)
+}

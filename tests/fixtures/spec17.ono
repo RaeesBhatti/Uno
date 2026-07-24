@@ -9,10 +9,7 @@ import "ono:result"
 type Row = Row(name: String, active: Bool)
 
 let decodeUsers = decode.list(
-  of: decode.shape(
-    of: Row,
-    fields: { name: decode.string, active: decode.bool },
-  ),
+  of: decode.shape(of: Row, fields: { name: decode.string, active: decode.bool }),
 )
 
 function activeNames(of: List<Row>): List<String> {
@@ -31,14 +28,15 @@ function activeNames(of: List<Row>): List<String> {
 }
 
 export function main(): Result<Int, String> {
-  let payload = json.parse(
+  let payload = try json.parse(
     of: "[{\"name\":\"ana\",\"active\":true},{\"name\":\"bo\",\"active\":false}]",
   )
-    |> result.mapErr(to: (e) => "json: " + e.message)?
-  let users = payload
+    |> result.mapErr(to: (e) => "json: " + e.message)
+  let users = try payload
     |> decode.parse(using: decodeUsers)
-    |> result.mapErr(to: (e) => "decode at " + e.path)?
+    |> result.mapErr(to: (e) => "decode at " + e.path)
   let names = activeNames(of: users)
+
   return match names {
     [] => {
       log.info(message: "nobody's here")

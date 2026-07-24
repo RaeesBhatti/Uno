@@ -1,3 +1,7 @@
 export type UserId = Int
-export function wrap(of: Int): UserId { return of }
-export function unwrap(of: UserId): Int { return of }
+export function wrap(of: Int): UserId {
+  return of
+}
+export function unwrap(of: UserId): Int {
+  return of
+}

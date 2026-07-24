@@ -42,23 +42,11 @@ export function tokenize(
   input: String,
   policy: TokenizePolicy,
 ): Result<List<Token>, TokenizeError> {
-  let t0 = Tokenizer(
-    input,
-    policy,
-    tokens: [],
-    index: 0,
-    nextIndex: 0,
-    codePoint: "",
-  )
+  let t0 = Tokenizer(input, policy, tokens: [], index: 0, nextIndex: 0, codePoint: "")
   return match tokenizeLoop(t: t0) {
     Err(e) => Err(e),
     Ok(t) => {
-      let tEnd = addTokenDefaultLen(
-        t,
-        ty: TokEnd,
-        nextPosition: t.index,
-        valuePosition: t.index,
-      )
+      let tEnd = addTokenDefaultLen(t, ty: TokEnd, nextPosition: t.index, valuePosition: t.index)
       produce Ok(tEnd.tokens)
     },
   }
@@ -85,11 +73,7 @@ function tokenizeLoop(t: Tokenizer): Result<Tokenizer, TokenizeError> {
 
   if (c == "\\") {
     if (t1.index == len - 1) {
-      return match processError(
-        t: t1,
-        nextPosition: t1.nextIndex,
-        valuePosition: t1.index,
-      ) {
+      return match processError(t: t1, nextPosition: t1.nextIndex, valuePosition: t1.index) {
         Err(e) => Err(e),
         Ok(t2) => tokenizeLoop(t: t2),
       }
@@ -103,6 +87,7 @@ function tokenizeLoop(t: Tokenizer): Result<Tokenizer, TokenizeError> {
       nextPosition: t2.nextIndex,
       valuePosition: escapedIndex,
     )
+
     return tokenizeLoop(t: t3)
   }
 
@@ -131,6 +116,7 @@ function tokenizeLoop(t: Tokenizer): Result<Tokenizer, TokenizeError> {
 function tokenizeName(t: Tokenizer): Result<Tokenizer, TokenizeError> {
   let namePosition = t.nextIndex
   let nameStart = namePosition
+
   return match scanName(t, namePosition, nameStart) {
     Err(e) => Err(e),
     Ok(scanned) => {
@@ -174,6 +160,7 @@ function scanName(
   } else {
     produce NameRest
   }
+
   return match validNameCodePoint(ch: t1.codePoint, pos) {
     None => Ok(NameScan(t: t1, namePosition)),
     Some(_) => scanName(t: t1, namePosition: t1.nextIndex, nameStart),
@@ -275,6 +262,7 @@ function tokenizeRegexp(t: Tokenizer): Result<Tokenizer, TokenizeError> {
   let depth = 1
   let regexpPosition = t.nextIndex
   let regexpStart = regexpPosition
+
   return match scanRegexp(t, depth, regexpPosition, regexpStart) {
     Err(e) => Err(e),
     Ok(scanned) => {
@@ -317,8 +305,7 @@ function tokenizeRegexp(t: Tokenizer): Result<Tokenizer, TokenizeError> {
   }
 }
 
-type RegexpScan =
-  | RegexpScan(t: Tokenizer, depth: Int, regexpPosition: Int, error: Bool)
+type RegexpScan = RegexpScan(t: Tokenizer, depth: Int, regexpPosition: Int, error: Bool)
 
 function scanRegexp(
   t: Tokenizer,
@@ -336,11 +323,7 @@ function scanRegexp(
 
   // Non-ASCII rejected in regexp bodies (spec).
   if (string.utf16Length(of: c) != 1) {
-    return match processError(
-      t: t1,
-      nextPosition: regexpStart,
-      valuePosition: t1.index,
-    ) {
+    return match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
       Err(e) => Err(e),
       Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
     }
@@ -348,11 +331,7 @@ function scanRegexp(
 
   // Reject (? at start of regexp (spec).
   if (regexpPosition == regexpStart && c == "?") {
-    return match processError(
-      t: t1,
-      nextPosition: regexpStart,
-      valuePosition: t1.index,
-    ) {
+    return match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
       Err(e) => Err(e),
       Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
     }
@@ -360,11 +339,7 @@ function scanRegexp(
 
   if (c == "\\") {
     if (regexpPosition == len - 1) {
-      return match processError(
-        t: t1,
-        nextPosition: regexpStart,
-        valuePosition: t1.index,
-      ) {
+      return match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
         Err(e) => Err(e),
         Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
       }
@@ -378,17 +353,10 @@ function scanRegexp(
   if (c == ")") {
     let newDepth = depth - 1
     if (newDepth == 0) {
-      return Ok(
-        RegexpScan(t: t1, depth: 0, regexpPosition: t1.nextIndex, error: false),
-      )
+      return Ok(RegexpScan(t: t1, depth: 0, regexpPosition: t1.nextIndex, error: false))
     }
 
-    return scanRegexp(
-      t: t1,
-      depth: newDepth,
-      regexpPosition: t1.nextIndex,
-      regexpStart,
-    )
+    return scanRegexp(t: t1, depth: newDepth, regexpPosition: t1.nextIndex, regexpStart)
   }
 
   if (c == "(") {
@@ -396,11 +364,7 @@ function scanRegexp(
     // equal start only; nested open increments depth. Also rejects trailing
     // `(` before end.
     if (regexpPosition == len - 1) {
-      return match processError(
-        t: t1,
-        nextPosition: regexpStart,
-        valuePosition: t1.index,
-      ) {
+      return match processError(t: t1, nextPosition: regexpStart, valuePosition: t1.index) {
         Err(e) => Err(e),
         Ok(t2) => Ok(RegexpScan(t: t2, depth, regexpPosition, error: true)),
       }
@@ -421,12 +385,7 @@ function scanRegexp(
         nextIndex: temporaryPosition,
         codePoint: t1.codePoint,
       )
-      return scanRegexp(
-        t: tBack,
-        depth: depth + 1,
-        regexpPosition: temporaryPosition,
-        regexpStart,
-      )
+      return scanRegexp(t: tBack, depth: depth + 1, regexpPosition: temporaryPosition, regexpStart)
     }
 
     // `(?` — leave nextIndex as after `(`, continue scanning from `?`
@@ -438,12 +397,7 @@ function scanRegexp(
       nextIndex: temporaryPosition,
       codePoint: t1.codePoint,
     )
-    return scanRegexp(
-      t: tBack2,
-      depth: depth + 1,
-      regexpPosition: temporaryPosition,
-      regexpStart,
-    )
+    return scanRegexp(t: tBack2, depth: depth + 1, regexpPosition: temporaryPosition, regexpStart)
   }
 
   return scanRegexp(t: t1, depth, regexpPosition: t1.nextIndex, regexpStart)
@@ -456,9 +410,7 @@ function processError(
 ): Result<Tokenizer, TokenizeError> {
   return match t.policy {
     Strict => Err(TokenizeInvalid(message: "invalid pattern token")),
-    Lenient => Ok(
-      addTokenDefaultLen(t, ty: TokInvalidChar, nextPosition, valuePosition),
-    ),
+    Lenient => Ok(addTokenDefaultLen(t, ty: TokInvalidChar, nextPosition, valuePosition)),
   }
 }
 
@@ -505,12 +457,9 @@ function addToken(
   valuePosition: Int,
   valueLength: Int,
 ): Tokenizer {
-  let value = string.slice(
-    of: t.input,
-    from: valuePosition,
-    to: valuePosition + valueLength,
-  )
+  let value = string.slice(of: t.input, from: valuePosition, to: valuePosition + valueLength)
   let tok = Token(ty, index: t.index, value)
+
   return Tokenizer(
     input: t.input,
     policy: t.policy,
@@ -528,20 +477,9 @@ function addTokenDefaultLen(
   valuePosition: Int,
 ): Tokenizer {
   let computedLength = nextPosition - valuePosition
-  return addToken(
-    t,
-    ty,
-    nextPosition,
-    valuePosition,
-    valueLength: computedLength,
-  )
+  return addToken(t, ty, nextPosition, valuePosition, valueLength: computedLength)
 }
 
 function addTokenDefaultPosLen(t: Tokenizer, ty: TokenType): Tokenizer {
-  return addTokenDefaultLen(
-    t,
-    ty,
-    nextPosition: t.nextIndex,
-    valuePosition: t.index,
-  )
+  return addTokenDefaultLen(t, ty, nextPosition: t.nextIndex, valuePosition: t.index)
 }

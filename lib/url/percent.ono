@@ -437,24 +437,14 @@ function encodeUserinfoUnit(ch: String, b: Int): String {
   }
 }
 
-function percentEncodeFrom(
-  input: String,
-  set: EncodeSet,
-  from: Int,
-  acc: String,
-): String {
+function percentEncodeFrom(input: String, set: EncodeSet, from: Int, acc: String): String {
   let len = string.length(of: input)
   if (from >= len) {
     return acc
   }
 
   let ch = string.slice(of: input, from, to: from + 1)
-  return percentEncodeFrom(
-    input,
-    set,
-    from: from + 1,
-    acc: acc + encodeUnit(ch, set),
-  )
+  return percentEncodeFrom(input, set, from: from + 1, acc: acc + encodeUnit(ch, set))
 }
 
 function percentDecodeFrom(input: String, from: Int, acc: String): String {
@@ -467,6 +457,7 @@ function percentDecodeFrom(input: String, from: Int, acc: String): String {
   if (ch == "%" && from + 2 < len) {
     let h1 = string.slice(of: input, from: from + 1, to: from + 2)
     let h2 = string.slice(of: input, from: from + 2, to: from + 3)
+
     return match hexDigitValue(ch: h1) {
       None => percentDecodeFrom(input, from: from + 1, acc: acc + ch),
       Some(v1) => match hexDigitValue(ch: h2) {
@@ -476,17 +467,9 @@ function percentDecodeFrom(input: String, from: Int, acc: String): String {
           produce match asciiByteToChar(byte) {
             None => {
               // Non-ASCII byte: keep the three characters.
-              produce percentDecodeFrom(
-                input,
-                from: from + 3,
-                acc: acc + "%" + h1 + h2,
-              )
+              produce percentDecodeFrom(input, from: from + 3, acc: acc + "%" + h1 + h2)
             },
-            Some(decoded) => percentDecodeFrom(
-              input,
-              from: from + 3,
-              acc: acc + decoded,
-            ),
+            Some(decoded) => percentDecodeFrom(input, from: from + 3, acc: acc + decoded),
           }
         },
       },
@@ -499,6 +482,7 @@ function percentDecodeFrom(input: String, from: Int, acc: String): String {
 function percentEncodeByte(byte: Int): String {
   let hi = byte / 16
   let lo = byte % 16
+
   return "%" + hexChar(nibble: hi) + hexChar(nibble: lo)
 }
 

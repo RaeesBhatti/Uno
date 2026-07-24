@@ -28,6 +28,7 @@ export function main(): Int {
       assert s == "https://example.com:8080/a/b?x=1#h"
       let noFrag = url.serialize(url: u, fragment: ExcludeFragment)
       assert noFrag == "https://example.com:8080/a/b?x=1"
+
       produce 0
     },
   }
@@ -42,6 +43,7 @@ export function main(): Int {
       }
       let s = url.serialize(url: u, fragment: ExcludeFragment)
       assert s == "https://example.com/x"
+
       produce 0
     },
   }
@@ -56,6 +58,7 @@ export function main(): Int {
       }
       let s = url.serialize(url: u, fragment: ExcludeFragment)
       assert s == "http://example.com/y"
+
       produce 0
     },
   }
@@ -68,6 +71,7 @@ export function main(): Int {
       assert u.password == "pass"
       let s = url.serialize(url: u, fragment: ExcludeFragment)
       assert s == "https://user:pass@example.com/secret"
+
       produce 0
     },
   }
@@ -93,6 +97,7 @@ export function main(): Int {
         assert url.pathname(url: u) == "/other"
         assert url.search(url: u) == "?q=1"
         assert url.hostString(url: u) == "example.com"
+
         produce 0
       },
     },
@@ -134,6 +139,7 @@ export function main(): Int {
     Ok(t) => {
       assert t.path == "/health"
       assert t.query == "x=1"
+
       produce 0
     },
   }
@@ -144,6 +150,7 @@ export function main(): Int {
     Ok(t) => {
       assert t.path == "/health"
       assert t.query == ""
+
       produce 0
     },
   }
@@ -187,6 +194,7 @@ export function main(): Int {
     Ok(t) => {
       assert t.path == "/a/c"
       assert t.query == ""
+
       produce 0
     },
   }
@@ -197,6 +205,7 @@ export function main(): Int {
     Ok(t) => {
       assert t.path == "*"
       assert t.query == ""
+
       produce 0
     },
   }
@@ -207,6 +216,7 @@ export function main(): Int {
     Ok(t) => {
       assert t.path == "/hello"
       assert t.query == "a=1"
+
       produce 0
     },
   }
@@ -230,5 +240,6 @@ export function main(): Int {
   }
 
   log.info(message: "url demo ok")
+
   return 0
 }

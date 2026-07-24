@@ -2,6 +2,7 @@
 function demo(x: Option<Int>, r: { a: Int, b: Int }, xs: List<Int>): Int {
   let { a, b } = r
   let User(name, age) = getUser()
+
   return match xs {
     [head, ...rest] => head,
     [only] => only,
@@ -9,6 +10,7 @@ function demo(x: Option<Int>, r: { a: Int, b: Int }, xs: List<Int>): Int {
     [] => 0,
     many => many,
   }
+
   return match x {
     Some(v) if v > 0 => v,
     Some(v) => 0 - v,

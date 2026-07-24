@@ -8,5 +8,6 @@ export function main(): Int {
   let sum = xs |> list.fold(from: 0, with: (acc, n) => add(left: acc, right: n))
   assert sum == 6
   log.info(message: "pipes labels ok")
+
   return 0
 }

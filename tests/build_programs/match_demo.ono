@@ -20,16 +20,15 @@ export function main(): Int {
     [x, ...rest] => {
       assert x == 1
       assert listLength(of: rest) == 2
+
       produce 0
     },
   }
   log.info(message: "match ok")
+
   return 0
 }
 
 function listLength(of: List<Int>): Int {
-  return match of {
-    [] => 0,
-    [_, ...rest] => 1 + listLength(of: rest),
-  }
+  return match of | [] => 0 | [_, ...rest] => 1 + listLength(of: rest)
 }

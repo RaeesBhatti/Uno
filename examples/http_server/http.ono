@@ -61,7 +61,7 @@ export type ParseError =
   | HttpVersionNotSupported(message: String)
 
 /// Connection policy after a response (domain ADT). OK as a param/local;
-/// must not be a function result (R-NO-PROP / structural 2-nullary).
+/// is a domain ADT (may be params, locals, or results).
 export type Connection =
   | Close
   | KeepAlive
@@ -126,6 +126,7 @@ export function parseMessage(raw: String): Result<Request, ParseError> {
         from: headerEndAt + string.length(of: headerEnd),
         to: string.length(of: raw),
       )
+
       produce match indexOf(hay: head, needle: crlf) {
         None => parseRequestLineOnly(line: head, body),
         Some(lineEnd) => {
@@ -135,6 +136,7 @@ export function parseMessage(raw: String): Result<Request, ParseError> {
             from: lineEnd + string.length(of: crlf),
             to: string.length(of: head),
           )
+
           produce parseAfterRequestLine(line, headerBlock, body)
         },
       }
@@ -145,16 +147,8 @@ export function parseMessage(raw: String): Result<Request, ParseError> {
 /// Map a parse failure to a Response (always Connection: close at the call site).
 export function responseForError(err: ParseError): Response {
   return match err {
-    BadRequest(message) => textError(
-      status: 400,
-      reason: "Bad Request",
-      body: message,
-    ),
-    NotImplemented(message) => textError(
-      status: 501,
-      reason: "Not Implemented",
-      body: message,
-    ),
+    BadRequest(message) => textError(status: 400, reason: "Bad Request", body: message),
+    NotImplemented(message) => textError(status: 501, reason: "Not Implemented", body: message),
     HttpVersionNotSupported(message) => textError(
       status: 505,
       reason: "HTTP Version Not Supported",
@@ -164,15 +158,8 @@ export function responseForError(err: ParseError): Response {
 }
 
 /// Serialize a response. `connection` selects Connection header; `date` is an HTTP-date.
-export function formatResponse(
-  response: Response,
-  connection: Connection,
-  date: String,
-): String {
-  let conn = match connection {
-    Close => "close",
-    KeepAlive => "keep-alive",
-  }
+export function formatResponse(response: Response, connection: Connection, date: String): String {
+  let conn = match connection | Close => "close" | KeepAlive => "keep-alive"
   let statusLine = `HTTP/1.1 ${response.status} ${response.reason}` + crlf
   let dateLine = "Date: " + date + crlf
   let connLine = "Connection: " + conn + crlf
@@ -183,6 +170,7 @@ export function formatResponse(
     produce "Content-Type: " + response.contentType + crlf
   }
   let extras = formatExtraHeaders(headers: response.extraHeaders)
+
   return statusLine + dateLine + connLine + typeLine + clLine + extras + crlf + response.body
 }
 
@@ -197,11 +185,7 @@ export function ok(body: String, contentType: String): Response {
   )
 }
 
-export let notFound: Response = textError(
-  status: 404,
-  reason: "Not Found",
-  body: "not found\n",
-)
+export let notFound: Response = textError(status: 404, reason: "Not Found", body: "not found\n")
 
 export function badRequest(message: String): Response {
   return textError(status: 400, reason: "Bad Request", body: message)
@@ -240,12 +224,8 @@ export function getHeader(headers: List<Header>, name: String): Option<String> {
 
 /// Some(token) when header `name` is a comma-list containing `token`
 /// (ASCII case-insensitive). Used by callers that decide Connection policy
-/// as a local (2-nullary ADTs must not be function results).
-export function headerHasToken(
-  headers: List<Header>,
-  name: String,
-  token: String,
-): Option<String> {
+/// as a local (or function result — domain ADT, not Bool).
+export function headerHasToken(headers: List<Header>, name: String, token: String): Option<String> {
   return match getHeader(headers, name) {
     None => None,
     Some(value) => findToken(value, token),
@@ -254,10 +234,7 @@ export function headerHasToken(
 
 /// Route by method + path. GET/HEAD use `fileResponse` for disk files after
 /// fixed routes; pure protocol stays here, filesystem is supplied by the caller.
-export function handle(
-  req: Request,
-  fileResponse: (String) => Response,
-): Response {
+export function handle(req: Request, fileResponse: (String) => Response): Response {
   return match req.method {
     Get => routeGet(path: req.path, fileResponse),
     Head => dropBody(response: routeGet(path: req.path, fileResponse)),
@@ -270,11 +247,7 @@ export function handle(
 
 // ── 3b. Feed helpers (framing) ─────────────────────────────────────────
 
-function feedWithHeaders(
-  buf: String,
-  headerEndAt: Int,
-  headerBytes: Int,
-): Feed {
+function feedWithHeaders(buf: String, headerEndAt: Int, headerBytes: Int): Feed {
   let head = string.slice(of: buf, from: 0, to: headerEndAt)
   return match headerFieldsOf(head) {
     None => Kill,
@@ -380,10 +353,7 @@ function formatExtraHeaders(headers: List<Header>): String {
 
 // ── 4. Parse pipeline ──────────────────────────────────────────────────
 
-function parseRequestLineOnly(
-  line: String,
-  body: String,
-): Result<Request, ParseError> {
+function parseRequestLineOnly(line: String, body: String): Result<Request, ParseError> {
   return parseAfterRequestLine(line, headerBlock: "", body)
 }
 
@@ -392,8 +362,9 @@ function parseAfterRequestLine(
   headerBlock: String,
   body: String,
 ): Result<Request, ParseError> {
-  let parts = parseRequestLine(line)?
-  let headers = parseHeaderBlock(block: headerBlock)?
+  let parts = try parseRequestLine(line)
+  let headers = try parseHeaderBlock(block: headerBlock)
+
   return finishRequest(
     method: parts.method,
     version: parts.version,
@@ -410,67 +381,45 @@ function finishRequest(
   headers: List<Header>,
   body: String,
 ): Result<Request, ParseError> {
-  let noTe = rejectTransferEncoding(headers)?
-  let clOk = validateContentLength(headers, body)?
+  try rejectTransferEncoding(headers)
+  try validateContentLength(headers, body)
   let host = getHeader(headers, name: "host")
-  let hostOk = requireHost(version, host)?
-  let tq = url.parseRequestTarget(target)
-    |> result.mapErr(
-      to: (ignored) => BadRequest(message: "invalid request-target\n"),
-    )?
-  // noTe / clOk / hostOk: empty-success Int proofs from validators (R-NO-DONE).
-  return Ok(
-    Request(
-      method,
-      version,
-      path: tq.path,
-      query: tq.query,
-      headers,
-      body,
-      host,
-    ),
-  )
+  try requireHost(version, host)
+  let tq = try url.parseRequestTarget(target)
+    |> result.mapErr(to: (ignored) => BadRequest(message: "invalid request-target\n"))
+
+  return Ok(Request(method, version, path: tq.path, query: tq.query, headers, body, host))
 }
 
 /// TE is recognized but not implemented (501 at parse, framing still headers-only).
-function rejectTransferEncoding(
-  headers: List<Header>,
-): Result<Int, ParseError> {
+function rejectTransferEncoding(headers: List<Header>): Result<void, ParseError> {
   return match getHeader(headers, name: "transfer-encoding") {
-    Some(_) => Err(
-      NotImplemented(message: "Transfer-Encoding not implemented\n"),
-    ),
-    None => Ok(0),
+    Some(_) => Err(NotImplemented(message: "Transfer-Encoding not implemented\n")),
+    None => Ok(void),
   }
 }
 
-function requireHost(
-  version: HttpVersion,
-  host: Option<String>,
-): Result<Int, ParseError> {
+function requireHost(version: HttpVersion, host: Option<String>): Result<void, ParseError> {
   return match version {
-    Http10 => Ok(0),
+    Http10 => Ok(void),
     Http11 => match host {
       None => Err(BadRequest(message: "Host header required\n")),
       Some(h) => if (string.length(of: h) == 0) {
         produce Err(BadRequest(message: "Host header required\n"))
       } else {
-        produce Ok(0)
+        produce Ok(void)
       },
     },
   }
 }
 
-function validateContentLength(
-  headers: List<Header>,
-  body: String,
-): Result<Int, ParseError> {
+function validateContentLength(headers: List<Header>, body: String): Result<void, ParseError> {
   return match collectHeaderValues(headers, name: "content-length") {
-    [] => Ok(0),
+    [] => Ok(void),
     [only] => match only |> trimOws |> parseNonNegInt {
       None => Err(BadRequest(message: "invalid Content-Length\n")),
       Some(n) => if (n == string.length(of: body)) {
-        produce Ok(0)
+        produce Ok(void)
       } else {
         produce Err(BadRequest(message: "Content-Length does not match body\n"))
       },
@@ -479,10 +428,7 @@ function validateContentLength(
   }
 }
 
-function collectHeaderValues(
-  headers: List<Header>,
-  name: String,
-): List<String> {
+function collectHeaderValues(headers: List<Header>, name: String): List<String> {
   return list.fold(
     over: headers,
     from: [],
@@ -507,14 +453,8 @@ function parseRequestLine(line: String): Result<LineParts, ParseError> {
         produce Err(BadRequest(message: "malformed request line\n"))
       }
 
-      let version = parseVersion(token: versionToken)?
-      produce Ok(
-        LineParts(
-          method: parseMethod(token: methodToken),
-          target: targetToken,
-          version,
-        ),
-      )
+      let version = try parseVersion(token: versionToken)
+      produce Ok(LineParts(method: parseMethod(token: methodToken), target: targetToken, version))
     },
     _ => Err(BadRequest(message: "malformed request line\n")),
   }
@@ -524,9 +464,7 @@ function parseVersion(token: String): Result<HttpVersion, ParseError> {
   return match token {
     "HTTP/1.0" => Ok(Http10),
     "HTTP/1.1" => Ok(Http11),
-    other => Err(
-      HttpVersionNotSupported(message: "unsupported version: " + other + "\n"),
-    ),
+    other => Err(HttpVersionNotSupported(message: "unsupported version: " + other + "\n")),
   }
 }
 
@@ -568,7 +506,7 @@ function parseHeaderLines(
         produce Ok(acc)
       }
 
-      let h = parseHeaderLine(line)?
+      let h = try parseHeaderLine(line)
       produce Ok(list.append(item: h, onto: acc))
     },
     Some(at) => {
@@ -579,12 +517,8 @@ function parseHeaderLines(
         produce Err(BadRequest(message: "malformed headers\n"))
       }
 
-      let h = parseHeaderLine(line)?
-      produce parseHeaderLines(
-        block,
-        from: next,
-        acc: list.append(item: h, onto: acc),
-      )
+      let h = try parseHeaderLine(line)
+      produce parseHeaderLines(block, from: next, acc: list.append(item: h, onto: acc))
     },
   }
 }
@@ -601,9 +535,7 @@ function parseHeaderLine(line: String): Result<Header, ParseError> {
             produce Err(BadRequest(message: "malformed headers\n"))
           }
 
-          let value = line
-            |> string.slice(from: colon + 1, to: string.length(of: line))
-            |> trimOws
+          let value = line |> string.slice(from: colon + 1, to: string.length(of: line)) |> trimOws
           produce Ok(Header(name, value))
         },
       }
@@ -626,11 +558,7 @@ function findToken(value: String, token: String): Option<String> {
   return findTokenFrom(value, token, from: 0)
 }
 
-function findTokenFrom(
-  value: String,
-  token: String,
-  from: Int,
-): Option<String> {
+function findTokenFrom(value: String, token: String, from: Int): Option<String> {
   let len = string.length(of: value)
   if (from >= len) {
     return None
@@ -676,11 +604,7 @@ function splitSpace(text: String): List<String> {
   return splitSpaceFrom(text, from: 0, acc: [])
 }
 
-function splitSpaceFrom(
-  text: String,
-  from: Int,
-  acc: List<String>,
-): List<String> {
+function splitSpaceFrom(text: String, from: Int, acc: List<String>): List<String> {
   let len = string.length(of: text)
   if (from >= len) {
     return acc
@@ -690,11 +614,7 @@ function splitSpaceFrom(
     None => acc,
     Some(start) => {
       let part = takeUntilSpace(text, from: start)
-      produce splitSpaceFrom(
-        text,
-        from: part.next,
-        acc: list.append(item: part.token, onto: acc),
-      )
+      produce splitSpaceFrom(text, from: part.next, acc: list.append(item: part.token, onto: acc))
     },
   }
 }
@@ -717,11 +637,7 @@ function takeUntilSpace(text: String, from: Int): { token: String, next: Int } {
   return takeUntilSpaceAt(text, at: from, start: from)
 }
 
-function takeUntilSpaceAt(
-  text: String,
-  at: Int,
-  start: Int,
-): { token: String, next: Int } {
+function takeUntilSpaceAt(text: String, at: Int, start: Int): { token: String, next: Int } {
   let end = string.length(of: text)
   if (at >= end || charAt(text, i: at) == " ") {
     return { token: string.slice(of: text, from: start, to: at), next: at }
@@ -791,10 +707,7 @@ function indexOfSpaceOrTabFrom(text: String, from: Int): Option<Int> {
 }
 
 /// Some(left) when ASCII-lowered forms are equal; None otherwise.
-function namesEqualIgnoreAsciiCase(
-  left: String,
-  right: String,
-): Option<String> {
+function namesEqualIgnoreAsciiCase(left: String, right: String): Option<String> {
   if (asciiLower(text: left) == asciiLower(text: right)) {
     return Some(left)
   }

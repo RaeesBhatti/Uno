@@ -106,8 +106,7 @@ export type UrlPatternInit =
     baseURL: Option<String>,
   )
 
-export type ComponentResult =
-  | ComponentResult(input: String, groups: Dict<String, String>)
+export type ComponentResult = ComponentResult(input: String, groups: Dict<String, String>)
 
 export type UrlPatternResult =
   | UrlPatternResult(
@@ -197,10 +196,7 @@ type Processed =
     hash: String,
   )
 
-function processInit(
-  init: UrlPatternInit,
-  mode: ProcessMode,
-): Result<Processed, PatternError> {
+function processInit(init: UrlPatternInit, mode: ProcessMode): Result<Processed, PatternError> {
   // Apply base URL for missing components (simplified §3.2).
   let baseParsed = match init.baseURL {
     None => OkNone,
@@ -209,7 +205,6 @@ function processInit(
       Ok(u) => OkUrl(u),
     },
   }
-
   return match baseParsed {
     ErrBase => Err(PatternBaseInvalid),
     OkNone => finishProcess(init, base: None, mode),
@@ -229,28 +224,19 @@ function finishProcess(
 ): Result<Processed, PatternError> {
   let protocol = pick(
     direct: init.protocol,
-    fromBase: match base {
-      None => None,
-      Some(u) => Some(u.scheme),
-    },
+    fromBase: match base | None => None | Some(u) => Some(u.scheme),
     defaultPattern: "*",
     mode,
   )
   let username = pick(
     direct: init.username,
-    fromBase: match base {
-      None => None,
-      Some(u) => Some(u.username),
-    },
+    fromBase: match base | None => None | Some(u) => Some(u.username),
     defaultPattern: "*",
     mode,
   )
   let password = pick(
     direct: init.password,
-    fromBase: match base {
-      None => None,
-      Some(u) => Some(u.password),
-    },
+    fromBase: match base | None => None | Some(u) => Some(u.password),
     defaultPattern: "*",
     mode,
   )
@@ -280,10 +266,7 @@ function finishProcess(
     direct: init.search,
     fromBase: match base {
       None => None,
-      Some(u) => match u.query {
-        None => Some(""),
-        Some(q) => Some(q),
-      },
+      Some(u) => match u.query | None => Some("") | Some(q) => Some(q),
     },
     defaultPattern: "*",
     mode,
@@ -292,28 +275,14 @@ function finishProcess(
     direct: init.hash,
     fromBase: match base {
       None => None,
-      Some(u) => match u.fragment {
-        None => Some(""),
-        Some(f) => Some(f),
-      },
+      Some(u) => match u.fragment | None => Some("") | Some(f) => Some(f),
     },
     defaultPattern: "*",
     mode,
   )
 
   // Spec: missing components for pattern mode default to "*".
-  return Ok(
-    Processed(
-      protocol,
-      username,
-      password,
-      hostname,
-      port,
-      pathname,
-      search,
-      hash,
-    ),
-  )
+  return Ok(Processed(protocol, username, password, hostname, port, pathname, search, hash))
 }
 
 function pick(
@@ -326,26 +295,16 @@ function pick(
     Some(s) => s,
     None => match fromBase {
       Some(s) => s,
-      None => match mode {
-        ModePattern => defaultPattern,
-        ModeUrl => "",
-      },
+      None => match mode | ModePattern => defaultPattern | ModeUrl => "",
     },
   }
 }
 
-function pickPathname(
-  init: UrlPatternInit,
-  base: Option<Url>,
-  mode: ProcessMode,
-): String {
+function pickPathname(init: UrlPatternInit, base: Option<Url>, mode: ProcessMode): String {
   return match init.pathname {
     Some(s) => s,
     None => match base {
-      None => match mode {
-        ModePattern => "*",
-        ModeUrl => "",
-      },
+      None => match mode | ModePattern => "*" | ModeUrl => "",
       Some(u) => {
         // Relative resolution for pattern pathnames is simplified: use base path.
         produce url.pathname(url: u)
@@ -365,10 +324,7 @@ function compilePattern(
   let caseOpts = parts.defaultOptions(ignoreCase: ign)
 
   // Default port empty when special scheme default (simplified).
-  let portStr = stripDefaultPort(
-    protocol: processed.protocol,
-    port: processed.port,
-  )
+  let portStr = stripDefaultPort(protocol: processed.protocol, port: processed.port)
 
   return match compileComponent(
     input: processed.protocol,
@@ -475,6 +431,7 @@ function compileComponent(
       let patternString = parts.generatePatternString(parts: partList, options)
       let names = collectNames(partList, acc: [])
       let hasRe = partsHaveRegexp(partList)
+
       produce Ok(
         Component(
           patternString,
@@ -493,9 +450,7 @@ function mapParseErr(e: ParsePatternError): PatternError {
     PatternTokenize(message) => PatternInvalid(message),
     PatternSyntax(message) => PatternInvalid(message),
     PatternCustomRegexp(message) => PatternUnsupportedRegexp(message),
-    PatternDuplicateName(name) => PatternInvalid(
-      message: "duplicate name: " + name,
-    ),
+    PatternDuplicateName(name) => PatternInvalid(message: "duplicate name: " + name),
     PatternEncode(message) => PatternInvalid(message),
   }
 }
@@ -506,10 +461,7 @@ function collectNames(partList: List<Part>, acc: List<String>): List<String> {
     [h, ...rest] => if (string.length(of: h.name) == 0) {
       produce collectNames(partList: rest, acc)
     } else {
-      produce collectNames(
-        partList: rest,
-        acc: list.append(item: h.name, onto: acc),
-      )
+      produce collectNames(partList: rest, acc: list.append(item: h.name, onto: acc))
     },
   }
 }
@@ -560,14 +512,13 @@ function asciiLowerString(s: String, from: Int, acc: String): String {
     "Z" => "z",
     _ => ch,
   }
+
   return asciiLowerString(s, from: from + 1, acc: acc + low)
 }
 
 // ── Constructor string parsing (subset of §1.6) ────────────────────────
 
-function parseConstructorString(
-  input: String,
-): Result<UrlPatternInit, PatternError> {
+function parseConstructorString(input: String): Result<UrlPatternInit, PatternError> {
   return match tokenize.tokenize(input, policy: Lenient) {
     Err(_) => Err(PatternInvalid(message: "constructor string tokenize failed")),
     Ok(tokens) => {
@@ -604,6 +555,7 @@ function parseConstructorString(
               ),
             },
           }
+
           produce Ok(r2)
         },
       }
@@ -668,29 +620,17 @@ function ctorLoop(p: CtorParser): Result<CtorParser, PatternError> {
       TokEnd => ctorAtEnd(p),
       _ => match isOpen(tok) {
         Some(_) => {
-          let p2 = withIndex(
-            p,
-            i: p.tokenIndex + 1,
-            groupDepth: p.groupDepth + 1,
-          )
+          let p2 = withIndex(p, i: p.tokenIndex + 1, groupDepth: p.groupDepth + 1)
           produce ctorLoop(p: p2)
         },
         None => if (p.groupDepth > 0) {
           produce match isClose(tok) {
             Some(_) => {
-              let p2 = withIndex(
-                p,
-                i: p.tokenIndex + 1,
-                groupDepth: p.groupDepth - 1,
-              )
+              let p2 = withIndex(p, i: p.tokenIndex + 1, groupDepth: p.groupDepth - 1)
               produce ctorLoop(p: p2)
             },
             None => {
-              let p2 = withIndex(
-                p,
-                i: p.tokenIndex + 1,
-                groupDepth: p.groupDepth,
-              )
+              let p2 = withIndex(p, i: p.tokenIndex + 1, groupDepth: p.groupDepth)
               produce ctorLoop(p: p2)
             },
           }
@@ -735,10 +675,7 @@ function ctorAtEnd(p: CtorParser): Result<CtorParser, PatternError> {
   }
 }
 
-function ctorStateStep(
-  p: CtorParser,
-  tok: Token,
-): Result<CtorParser, PatternError> {
+function ctorStateStep(p: CtorParser, tok: Token): Result<CtorParser, PatternError> {
   return match p.state {
     CtorInit => match isProtocolSuffix(p) {
       Some(_) => {
@@ -761,15 +698,9 @@ function ctorStateStep(
             _ => CtorPathname,
           },
         }
-        let skip = match nextAuthority {
-          Some(_) => 3,
-          None => 1,
-        }
-        let p2 = changeState(
-          p: withSpecial(p, s: special),
-          state: nextState,
-          skip,
-        )
+        let skip = match nextAuthority | Some(_) => 3 | None => 1
+        let p2 = changeState(p: withSpecial(p, s: special), state: nextState, skip)
+
         produce ctorLoop(p: p2)
       },
       None => {
@@ -798,11 +729,7 @@ function ctorStateStep(
               produce ctorLoop(p: p2)
             },
             None => {
-              let p2 = withIndex(
-                p,
-                i: p.tokenIndex + 1,
-                groupDepth: p.groupDepth,
-              )
+              let p2 = withIndex(p, i: p.tokenIndex + 1, groupDepth: p.groupDepth)
               produce ctorLoop(p: p2)
             },
           },
@@ -838,21 +765,15 @@ function ctorStateStep(
     CtorHostname => match isIpv6Open(p) {
       Some(_) => {
         let p2 = withIpv6(p, d: p.ipv6Depth + 1)
-        let p3 = withIndex(
-          p: p2,
-          i: p2.tokenIndex + 1,
-          groupDepth: p2.groupDepth,
-        )
+        let p3 = withIndex(p: p2, i: p2.tokenIndex + 1, groupDepth: p2.groupDepth)
+
         produce ctorLoop(p: p3)
       },
       None => match isIpv6Close(p) {
         Some(_) => {
           let p2 = withIpv6(p, d: p.ipv6Depth - 1)
-          let p3 = withIndex(
-            p: p2,
-            i: p2.tokenIndex + 1,
-            groupDepth: p2.groupDepth,
-          )
+          let p3 = withIndex(p: p2, i: p2.tokenIndex + 1, groupDepth: p2.groupDepth)
+
           produce ctorLoop(p: p3)
         },
         None => match isPortPrefix(p) {
@@ -879,11 +800,7 @@ function ctorStateStep(
                   produce ctorLoop(p: p2)
                 },
                 None => {
-                  let p2 = withIndex(
-                    p,
-                    i: p.tokenIndex + 1,
-                    groupDepth: p.groupDepth,
-                  )
+                  let p2 = withIndex(p, i: p.tokenIndex + 1, groupDepth: p.groupDepth)
                   produce ctorLoop(p: p2)
                 },
               },
@@ -953,13 +870,10 @@ function changeState(p: CtorParser, state: CtorState, skip: Int): CtorParser {
     CtorInit => p.result,
     CtorAuthority => p.result,
     CtorDone => p.result,
-    _ => setComponent(
-      init: p.result,
-      state: p.state,
-      value: makeComponentString(p),
-    ),
+    _ => setComponent(init: p.result, state: p.state, value: makeComponentString(p)),
   }
   let start = p.tokenIndex + skip
+
   return CtorParser(
     input: p.input,
     tokens: p.tokens,
@@ -1008,20 +922,12 @@ function makeComponentString(p: CtorParser): String {
     None => "",
     Some(startTok) => match nthTok(tokens: p.tokens, i: p.tokenIndex, at: 0) {
       None => "",
-      Some(endTok) => string.slice(
-        of: p.input,
-        from: startTok.index,
-        to: endTok.index,
-      ),
+      Some(endTok) => string.slice(of: p.input, from: startTok.index, to: endTok.index),
     },
   }
 }
 
-function setComponent(
-  init: UrlPatternInit,
-  state: CtorState,
-  value: String,
-): UrlPatternInit {
+function setComponent(init: UrlPatternInit, state: CtorState, value: String): UrlPatternInit {
   return match state {
     CtorProtocol => UrlPatternInit(
       protocol: Some(value),
@@ -1172,7 +1078,6 @@ function computeSpecial(p: CtorParser): SpecialFlag {
       return SpecialYes
     }
   }
-
   return SpecialNo
 }
 
@@ -1195,10 +1100,7 @@ function isOpen(tok: Token): Option<String> {
 }
 
 function isClose(tok: Token): Option<String> {
-  return match tok.ty {
-    TokClose => Some("}"),
-    _ => None,
-  }
+  return match tok.ty | TokClose => Some("}") | _ => None
 }
 
 /// Spec: non-special pattern char with value ":" (char | escaped-char | invalid-char).
@@ -1206,11 +1108,7 @@ function isProtocolSuffix(p: CtorParser): Option<String> {
   return isNonSpecialChar(p, index: p.tokenIndex, value: ":")
 }
 
-function isNonSpecialChar(
-  p: CtorParser,
-  index: Int,
-  value: String,
-): Option<String> {
+function isNonSpecialChar(p: CtorParser, index: Int, value: String): Option<String> {
   return match nthTok(tokens: p.tokens, i: index, at: 0) {
     None => None,
     Some(tok) => if (tok.value != value) {
@@ -1296,7 +1194,6 @@ export function matchUrlString(
       Ok(u) => Some(u),
     },
   }
-
   // If base parse failed but base was given, no match.
   return match baseURL {
     Some(_) => match base {
@@ -1318,28 +1215,15 @@ export function matchUrl(pattern: UrlPattern, u: Url): MatchOutcome {
   return matchComponents(pattern, u, inputs: [])
 }
 
-function matchComponents(
-  pattern: UrlPattern,
-  u: Url,
-  inputs: List<String>,
-): MatchOutcome {
+function matchComponents(pattern: UrlPattern, u: Url, inputs: List<String>): MatchOutcome {
   let protocol = u.scheme
   let username = u.username
   let password = u.password
   let hostname = url.hostString(url: u)
-  let port = match u.port {
-    None => "",
-    Some(n) => int.toString(of: n),
-  }
+  let port = match u.port | None => "" | Some(n) => int.toString(of: n)
   let pathname = url.pathname(url: u)
-  let search = match u.query {
-    None => "",
-    Some(q) => q,
-  }
-  let hash = match u.fragment {
-    None => "",
-    Some(f) => f,
-  }
+  let search = match u.query | None => "" | Some(q) => q
+  let hash = match u.fragment | None => "" | Some(f) => f
 
   return match matchOne(c: pattern.protocol, input: protocol) {
     None => NoMatch,
@@ -1353,10 +1237,7 @@ function matchComponents(
             None => NoMatch,
             Some(portR) => match matchOne(c: pattern.pathname, input: pathname) {
               None => NoMatch,
-              Some(pathnameR) => match matchOne(
-                c: pattern.search,
-                input: search,
-              ) {
+              Some(pathnameR) => match matchOne(c: pattern.search, input: search) {
                 None => NoMatch,
                 Some(searchR) => match matchOne(c: pattern.hash, input: hash) {
                   None => NoMatch,
