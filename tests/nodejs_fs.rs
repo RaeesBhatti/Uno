@@ -107,7 +107,7 @@ export function main(): Result<String, String> {{
     assert!(out.join("nodejs/fs.mjs").is_file());
     assert!(out.join("nodejs/fs_shim.mjs").is_file());
 
-    let run_main = root().join("runtime/run_main.mjs");
+    let run_main = root().join("lib/runtime/run_main.mjs");
     let status = Command::new("node")
         .arg(&run_main)
         .arg(out.join("main.mjs"))

@@ -1,7 +1,9 @@
-export type UserId = Int
+export type UserId = UserId(val: Int)
+
 export function wrap(of: Int): UserId {
-  return of
+  return UserId(val: of)
 }
+
 export function unwrap(of: UserId): Int {
-  return of
+  return of.val
 }

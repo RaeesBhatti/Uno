@@ -44,7 +44,7 @@ fn emit_src(src: &str) -> String {
     let (module, protocols) = parse_check(src);
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("codegen_emit");
     std::fs::create_dir_all(&out).unwrap();
-    let runtime_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime");
+    let runtime_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime");
     let runtime_out = out.join("runtime");
     // Ensure runtime exists for path resolution (copy once).
     if !runtime_out.join("ono_runtime.mjs").is_file() {
@@ -325,7 +325,7 @@ export function main(): Int {
         String::from_utf8_lossy(&stdout),
         String::from_utf8_lossy(&stderr)
     );
-    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/run_main.mjs");
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
     let status = std::process::Command::new("node")
         .arg(&run_main)
         .arg(out.join("use.mjs"))

@@ -1,1 +1,5 @@
-function f(d: Dict<Float, Int>): Int { return 0 }
+import { type Dict } from "ono:dict"
+
+function f(d: Dict<Float, Int>): Int {
+  return 0
+}

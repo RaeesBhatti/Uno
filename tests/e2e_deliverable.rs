@@ -163,7 +163,7 @@ fn assert_build_clean(path: &Path, out: &Path) {
 }
 
 fn assert_node_main(mjs: &Path) {
-    let run_main = root().join("runtime/run_main.mjs");
+    let run_main = root().join("lib/runtime/run_main.mjs");
     let status = Command::new("node")
         .arg(&run_main)
         .arg(mjs)
@@ -308,6 +308,7 @@ fn type_error_cases() -> Vec<(&'static str, &'static str)> {
         ("e0601_unknown_field.ono", "E0601"),
         ("e0631_single_ctor_payload.ono", "E0631"),
         ("e0632_record_rest.ono", "E0632"),
+        ("e0633_type_equation.ono", "E0633"),
         ("e0711_wrong_label.ono", "E0711"),
         ("e0712_missing_label.ono", "E0712"),
         ("e0713_extra_label.ono", "E0713"),
@@ -617,10 +618,8 @@ fn type_dirty_parse_clean_fmt_may_format_r_m7_2() {
 
 #[test]
 fn stdlib_export_alignment_still_holds() {
-    // Keep the M6 export alignment invariant as part of the deliverable gate.
-    let runtime = root().join("runtime");
+    // Pure std packages are lib/std/*.ono; exports live there.
     let pairs = [
-        ("std/bool", &[][..]),
         ("std/list", &["map", "filter", "fold", "length", "find"][..]),
         ("std/result", &["map", "mapErr"][..]),
         ("std/task", &["map", "mapErr"][..]),
@@ -630,17 +629,13 @@ fn stdlib_export_alignment_still_holds() {
         ("std/refine", &["intInRange", "uintInRange"][..]),
     ];
     for (mod_path, names) in pairs {
-        let file = runtime.join(format!("{mod_path}.mjs"));
+        let file = root().join("lib").join(format!("{mod_path}.ono"));
         let text = std::fs::read_to_string(&file).unwrap_or_else(|e| {
             panic!("missing {}: {e}", file.display());
         });
         for name in names {
-            let ok = text.contains(&format!("function {name}"))
-                || text.contains(&format!("const {name}"))
-                || text.contains(&format!("as {name}"))
-                || text.contains(&format!("export function {name}"))
-                || text.contains(&format!("export const {name}"))
-                || (name == &"new" && text.contains("as new"));
+            let ok = text.contains(&format!("export function {name}"))
+                || text.contains(&format!("export let {name}"));
             assert!(ok, "export `{name}` not found in {}", file.display());
         }
     }

@@ -388,7 +388,7 @@ export let decoder: Decoder<Percentage> =
 
 ```ts
 // ids.ono
-export type UserId = Int
+export type UserId = UserId(val: Int)
 
 export function parse(of: Int): Result<UserId, _> { /* > 0 */ }
 export function toInt(id: UserId): Int { id }

@@ -82,7 +82,7 @@ fn urlpattern_demo_builds_and_runs() {
     );
 
     let entry = find_entry(&out);
-    let run_main = root().join("runtime/run_main.mjs");
+    let run_main = root().join("lib/runtime/run_main.mjs");
     let output = Command::new("node")
         .arg(&run_main)
         .arg(&entry)
@@ -118,7 +118,7 @@ fn url_demo_builds_and_runs() {
     );
 
     let entry = find_entry(&out);
-    let run_main = root().join("runtime/run_main.mjs");
+    let run_main = root().join("lib/runtime/run_main.mjs");
     let output = Command::new("node")
         .arg(&run_main)
         .arg(&entry)

@@ -60,7 +60,7 @@ fn build_and_run(program: &str, out_label: &str) {
         "runtime not copied"
     );
 
-    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/run_main.mjs");
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
     let status = Command::new("node")
         .arg(&run_main)
         .arg(&mjs)
@@ -167,7 +167,7 @@ fn node_multi_file() {
     );
     assert!(out.join("multi_main.mjs").is_file());
     assert!(out.join("helper.mjs").is_file());
-    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/run_main.mjs");
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
     let status = Command::new("node")
         .arg(&run_main)
         .arg(out.join("multi_main.mjs"))
@@ -191,7 +191,7 @@ fn build_spec17_emits() {
         "spec17 must emit\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(out.join("spec17.mjs").is_file());
-    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/run_main.mjs");
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
     let status = Command::new("node")
         .arg(&run_main)
         .arg(out.join("spec17.mjs"))
@@ -204,63 +204,56 @@ fn build_spec17_emits() {
 }
 
 #[test]
-fn stdlib_exports_align_with_mjs() {
-    // Every value export name in stdlib.rs modules must appear as export in .mjs.
-    let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime");
-    let pairs = [
-        ("std/bool", &[][..]),
-        ("std/int", &["divisionByZero", "toString", "toFloat", "dividedBy", "compare"]),
-        ("std/float", &["nan", "infinity", "toString"]),
-        ("std/string", &["length", "utf16Length", "slice", "compare", "concat"]),
+fn stdlib_exports_align_with_sources() {
+    // Value exports in lib/std/*.ono (and host shims still used as fallback).
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ono_pairs = [
+        ("std/int", &["toString", "toFloat", "dividedBy", "compare"][..]),
+        ("std/float", &["toString", "fromHost"][..]),
+        (
+            "std/string",
+            &["length", "utf16Length", "slice", "compare", "concat"][..],
+        ),
         (
             "std/list",
             &[
-                "map", "filter", "fold", "length", "sort", "head", "prepend",
-                "append", "find",
-            ],
+                "map", "filter", "fold", "length", "sort", "head", "prepend", "append",
+                "find",
+            ][..],
         ),
-        ("std/dict", &["get", "insert", "empty"]),
-        ("std/set", &["insert", "find", "empty"]),
-        ("std/option", &["map", "unwrapOr"]),
-        ("std/result", &["map", "mapErr"]),
-        ("std/task", &["map", "mapErr"]),
-
+        ("std/dict", &["get", "insert", "empty"][..]),
+        ("std/set", &["insert", "find", "empty", "toList"][..]),
+        ("std/option", &["map", "unwrapOr"][..]),
+        ("std/result", &["map", "mapErr"][..]),
+        ("std/task", &["map", "mapErr"][..]),
         (
             "std/decode",
             &[
-                "DecodeError", "int", "float", "string", "bool", "list", "option",
-                "parse", "map", "attempt", "shape", "record",
-            ],
+                "int", "float", "string", "bool", "list", "option", "parse", "map",
+                "attempt", "shape", "record",
+            ][..],
         ),
-        ("std/json", &["parse", "stringify"]),
-        ("std/log", &["info", "warn", "error", "debug"]),
-        ("std/uint", &["fromInt", "from", "toInt", "toString"]),
-        ("std/bytes", &["empty", "length", "concat", "slice", "fromUtf8", "toUtf8"]),
-        ("std/u8", &["fromInt", "toInt", "toString"]),
-        ("std/u16", &["fromInt", "toInt", "toString"]),
-        ("std/u32", &["fromInt", "toInt", "toString"]),
-        ("std/i32", &["fromInt", "toInt", "toString"]),
-        ("std/refine", &["intInRange", "uintInRange"]),
+        ("std/json", &["parse", "stringify"][..]),
+        ("std/log", &["info", "warn", "error"][..]),
+        ("std/uint", &["fromInt", "from", "toInt", "toString"][..]),
+        (
+            "std/bytes",
+            &["empty", "length", "concat", "slice", "fromUtf8", "toUtf8"][..],
+        ),
+        ("std/u8", &["fromInt", "toInt", "toString"][..]),
+        ("std/u16", &["fromInt", "toInt", "toString"][..]),
+        ("std/u32", &["fromInt", "toInt", "toString"][..]),
+        ("std/i32", &["fromInt", "toInt", "toString"][..]),
+        ("std/refine", &["intInRange", "uintInRange"][..]),
     ];
-    for (mod_path, names) in pairs {
-        let file = runtime.join(format!("{mod_path}.mjs"));
+    for (mod_path, names) in ono_pairs {
+        let file = root.join("lib").join(format!("{mod_path}.ono"));
         let text = std::fs::read_to_string(&file).unwrap_or_else(|e| {
             panic!("missing {}: {e}", file.display());
         });
         for name in names {
-            // export function name | export const name | export { name as new }
-            let ok = text.contains(&format!("function {name}"))
-                || text.contains(&format!("const {name}"))
-                || text.contains(&format!(" {name},"))
-                || text.contains(&format!(" {name} "))
-                || text.contains(&format!("as {name}"))
-                || text.contains(&format!("export {{ {name}"))
-                || text.contains(&format!("export {{{name}"))
-                || text.contains(&format!(", {name}"))
-                || text.contains(&format!("export function {name}"))
-                || text.contains(&format!("export const {name}"))
-                || text.contains(&format!("export {{ new_ as new }}"))
-                || (name == &"new" && text.contains("as new"));
+            let ok = text.contains(&format!("export function {name}"))
+                || text.contains(&format!("export let {name}"));
             assert!(
                 ok,
                 "export `{name}` not found in {}",

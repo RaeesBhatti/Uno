@@ -142,7 +142,7 @@ duplicating them (law 6).
   hex and exponent parts too; hex prefix is `0x`/`0X` with digits
   case-insensitive; `0x` with no digits is a lex error. Float literals that
   round to ±Infinity under f64 (`1e999`) are lex errors with a hint pointing
-  at `float.infinity` (§3.1: no Infinity literals). Dot and exponent
+  as non-finite (R-FLOAT-FINITE: no Infinity/NaN as `Float`). Dot and exponent
   backoff: a `.` is part of a Float only when immediately followed by a
   digit — `1.` lexes as Int then Dot, `1.foo` as Int, Dot, LowerIdent, `.5`
   as Dot then Int, `1..` as Int then DotDot (dot-family munch order
@@ -1037,17 +1037,20 @@ product-visible choices that production formatter code may depend on.
   Result (R-M4-2). Foreign rejected promises are outside this contract
   (extern trust surface).
 
-- **R-M6-2 (runtime path):** `ono build` copies the bundled `runtime/` tree
-  into `<out>/runtime/`. Emitted modules import via relative ESM paths to
-  that copy. Override the source tree with `ONO_RUNTIME` (must contain
-  `ono_runtime.mjs` and `std/`). Dev fallback: `CARGO_MANIFEST_DIR/runtime`.
+- **R-M6-2 (runtime path):** Source lives at `lib/runtime/` (next to `lib/std/`).
+  `ono build` copies it to `<out>/runtime/`. Hand-written shims under `lib/std`
+  and `lib/nodejs` use ordinary relative imports
+  (`../runtime/ono_runtime.mjs`); the compiler does not rewrite them. Emitted
+  modules use relative paths into `<out>/runtime/`. Override with `ONO_RUNTIME`
+  (directory containing `ono_runtime.mjs`). Dev fallback:
+  `CARGO_MANIFEST_DIR/lib/runtime`.
 
 - **R-M6-3 (`ono build` CLI):** `ono build <file.ono>... [--out <dir>]` with
   default `--out` = `dist`. Lex → parse → typecheck (module graph). On any
   diagnostic: render like `check`, exit 1, **write nothing**. On success:
   emit one `.mjs` per user module (basename under out), copy runtime, exit 0.
   Usage/IO: exit 2. Entry `main` is not auto-invoked by the emitted module;
-  use `node runtime/run_main.mjs <out/entry.mjs>` (or the copy under out).
+  use `node lib/runtime/run_main.mjs <out/entry.mjs>` (or `out/runtime/run_main.mjs`).
 
 - **R-M6-4 (`web/http` mock):** fixture-grade only. `http.get` resolves to
   `Ok` with a deterministic body (active/inactive users) so §17 `main` runs
@@ -1103,7 +1106,7 @@ product-visible choices that production formatter code may depend on.
 - **R-NODEJS-1 (platform packages as Ono modules + Option B extern wrappers):**
   Host-specific APIs (`nodejs/*`) are **real Ono modules** under `lib/`, not
   entries in `src/check/stdlib.rs`. Portable `std/*` stays in the runtime
-  signature table + `runtime/std/`; Node is a **host for the shim**, not the
+  signature table + `lib/runtime/std/` fallback; Node is a **host for the shim**, not the
   language. Each platform package uses **Option B**: an `extern "./…_shim.mjs"`
   block with `function foreign as rawX(…)` plus thin `export function x(…)`
   wrappers that call `rawX`. Apps import `"nodejs/net"`; they do not redeclare
@@ -1171,7 +1174,8 @@ See `.context/type-system-align/PLAN.md` for full plan.
 - **R-ALIGN-4:** Incomplete `if` (no final `else`) is **statement-only** when
   then always exits (`return` / `produce` / `panic`). See **R-IF-TOTAL-VALUE**
   and **R-FMT-EARLY-RETURN**.
-- **R-ALIGN-5:** Builtins add `UInt`, `Bytes`; fixed widths in `std/u8`…`std/i32`.
+- **R-ALIGN-5:** Builtin adds `UInt`; `Bytes` is `ono:bytes`; fixed widths in
+  `std/u8`…`std/i32`.
 - **R-ALIGN-6:** Arithmetic closed per carrier; `String+String` for `+`; no cross-carrier ops.
 - **R-ALIGN-7:** Dict/Set keys: Int, UInt, String, Bool.
 - **R-ALIGN-8:** Effect APIs return domain proofs or payloads (not unit).
@@ -1211,6 +1215,46 @@ Removed from the language stdlib table and runtime:
 `ono:*` is **portable** only (data, decode, log, done, fixed-width, …).
 Host capabilities use **`nodejs:*`** (e.g. `nodejs:net`) or user **`extern`**.
 §17 showcase (`tests/fixtures/spec17.ono`) is pure portable std + json/decode.
+
+## R-STD-DICT-SET — `Dict` / `Set` live in packages (2026-07-23)
+
+Authors import dictionaries and sets when they need them:
+
+```ono
+import { type Dict, empty, get, insert } from "ono:dict"
+import { type Set, empty, insert, find } from "ono:set"
+```
+
+They are ordinary std packages (not always-in-scope names like `List` or `Option`).
+Key restriction **E0811** still applies (`Dict<Float, _>` / `Set<Float>` illegal).
+
+## R-STD-INTRINSIC — Syntax maps to std packages (2026-07-23)
+
+**Principle (for implementers):** type identity for syntax-wired carriers is a
+**stable package id** (`std/option`, …), not an empty-home ghost type. The root
+scope may re-export a few of those names so authors can write everyday code
+without imports; that re-export is the same type, not a second definition.
+
+**What authors see:**
+
+| Always available | Import when needed |
+|------------------|--------------------|
+| `Bool`, `Int`, `Float`, `String`, `List`, `void` | `ono:dict`, `ono:set` |
+| `Option` / `Some` / `None` | `ono:bytes` (`Bytes`, …) |
+| `Result` / `Ok` / `Err` | `ono:decode` (`Decoder`, …) |
+| `Task` (for `async` / `await`) | package helpers (`ono:list` functions, …) |
+
+Syntax contracts (implementer wiring):
+
+| Surface | Package id |
+|---------|------------|
+| `?.` `??` `\|?>` | `std/option` |
+| `try` | `std/result` |
+| `async` / `await` | `std/task` |
+| `[…]` list patterns | `List` (ops in `ono:list`) |
+
+Module graph keys for `ono:` / `nodejs:` packages are package ids (`std/list`,
+`nodejs/net`), not absolute filesystem paths.
 
 ## R-RETURN-REQUIRED — Function bodies must return (2026-07-21)
 
@@ -1281,6 +1325,67 @@ Stdlib (breaking):
 
 Runtime: nullary ADTs emit `{ tag: "Name" }`. `assert` returns the left operand
 of a comparison (or `true` for a bare Bool condition) — no ambient unit.
+
+## R-FIXED-WIDTH — Language carriers `U8`…`I32` (2026-07-22)
+
+`U8`, `U16`, `U32`, and `I32` are **language types** (like `Int` / `UInt`), not
+stdlib ADTs. They are **not** “an `Int` in a field.” Runtime values are numbers;
+the type system tracks width.
+
+| Type | Range |
+|------|--------|
+| `U8` | 0…255 |
+| `U16` | 0…65535 |
+| `U32` | 0…2³²−1 |
+| `I32` | −2³¹…2³¹−1 |
+
+**Literals** (when expected type is fixed-width):
+
+```ono
+let other: U8 = 120   // ok — literal in range
+let some: U8 = 1024   // E0401 — outside 0…255
+```
+
+**Non-literals:** `Int` and `U8` never unify. Use `ono:u8` ops:
+
+```ono
+let b = try u8.fromInt(of: n)   // Result<U8, OutOfRange>
+let i = u8.toInt(of: b)
+```
+
+Packages `ono:u8`…`ono:i32` export **ops only** (no `export type U8 = …`).
+
+
+## R-FLOAT-FINITE — `Float` is finite only (2026-07-24)
+
+`Float` is a **language type** meaning a **finite** IEEE-754 value (no NaN, no
+±Infinity).
+
+| Form | Status |
+|------|--------|
+| `1.5`, `0.0`, `1e-9` | `Float` (lexer rejects overflow-to-Infinity) |
+| `1`, `42` as `Float` | **No** — Int and Float do not coerce; use `int.toFloat` |
+| `float.nan` / `float.infinity` as `Float` | **Removed** — not inhabitants of `Float` |
+| Host/JSON numbers | `float.fromHost` / `decode.float` → `Result` / error if non-finite |
+
+Non-finite host values are `NonFinite` (`NaN` \| `PosInfinity` \| `NegInfinity`)
+via `ono:float`, not `Float`.
+
+
+## R-NO-TYPE-EQ — No `type A = B` to another type (2026-07-22)
+
+**Law:** A type declaration must not define `A` as an **equation to a different
+type** (`type UserId = Int`, `type Flag = Bool`, `type Conn = ConnBrand`).
+
+| Form | Status |
+|------|--------|
+| ADT variants | **OK** — `type Method = \| Get \| Post \| Other(name: String)` |
+| Single-ctor holder | **OK** — `type UserId = UserId(val: Int)` (named fields) |
+| Self-brand | **OK** — `type Bytes = Bytes`, `type Conn = Conn` (host opaque) |
+| Equation to another type | **E0633** — banned |
+
+Hold a value under a new name with an ADT field, not an abstract equation.
+Self-brands remain for host values with no Ono structure (sockets, `Bytes`).
 
 ## R-NO-DONE — No ambient empty-success *token* for programs (2026-07-22; refined R-VOID)
 

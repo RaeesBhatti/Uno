@@ -34,6 +34,15 @@ fn check_ok(src: &str) {
     );
 }
 
+fn diag_text(src: &str) -> String {
+    let r = check::check_source("test.ono", src);
+    r.diagnostics()
+        .iter()
+        .map(|d| format!("{}: {}", d.code.as_str(), d.message))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 // ── E0631 single-ctor unnamed payload (R-M2-35) ──────────────────────
 
 #[test]
@@ -81,8 +90,8 @@ fn e0632_type_decl_record_field() {
 }
 
 #[test]
-fn abstract_over_record_is_ok() {
-    check_ok("type Token = { hash: String, expires: Int }\n");
+fn named_shape_type_is_ok() {
+    check_ok("type Token = Token(hash: String, expires: Int)\n");
 }
 
 // ── E0601 / E0311 field access ────────────────────────────────────────
@@ -225,17 +234,36 @@ function f(unused: Int): Int { return 1 + "x" }
     );
 }
 
-// ── abstract types ────────────────────────────────────────────────────
+// ── type holders (ADT) vs banned equations ────────────────────────────
 
 #[test]
-fn abstract_equation_inside_home() {
+fn type_holder_adt_ok() {
     check_ok(
         r#"
+type UserId = UserId(val: Int)
+
+function parse(n: Int): UserId { return UserId(val: n) }
+
+function toInt(id: UserId): Int { return id.val }
+"#,
+    );
+}
+
+#[test]
+fn e0633_type_equation_to_int_rejected() {
+    let src = r#"
 type UserId = Int
+function f(unused: Int): Int { return 0 }
+"#;
+    assert!(has_code(src, Code::E0633), "codes: {:?}", codes(src));
+}
 
-function parse(n: Int): UserId { return n }
-
-function toInt(id: UserId): Int { return id }
+#[test]
+fn self_brand_abstract_ok() {
+    check_ok(
+        r#"
+export type Handle = Handle
+function id(h: Handle): Handle { return h }
 "#,
     );
 }
@@ -946,5 +974,100 @@ function f(x: Int): Int {
     assert!(
         !codes(src).is_empty(),
         "expected type error for return void as Int"
+    );
+}
+
+#[test]
+fn self_equation_abstract_is_opaque_brand() {
+    // `type T = T` is a legal opaque brand (lib/std/json.ono `JsonValue`).
+    check_ok(
+        r#"
+export type JsonValue = JsonValue
+function f(x: JsonValue): JsonValue {
+  return x
+}
+"#,
+    );
+}
+
+// ── fixed-width int literal coercion ──────────────────────────────────
+
+#[test]
+fn u8_literal_in_range_ok() {
+    check_ok(
+        r#"
+import "ono:u8"
+
+export function main(): Int {
+  let other: U8 = 120
+  return u8.toInt(of: other)
+}
+"#,
+    );
+}
+
+#[test]
+fn u8_literal_out_of_range_is_error() {
+    let src = r#"
+export function main(): Int {
+  let some: U8 = 1024
+  return 0
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
+    let text = diag_text(src);
+    assert!(
+        text.contains("1024") && text.contains("U8"),
+        "diag should mention range: {text}"
+    );
+}
+
+#[test]
+fn i32_negative_literal_ok() {
+    check_ok(
+        r#"
+import "ono:i32"
+
+export function main(): Int {
+  let n: I32 = -1
+  return i32.toInt(of: n)
+}
+"#,
+    );
+}
+
+#[test]
+fn float_literal_ok_int_literal_not_float() {
+    check_ok(
+        r#"
+export function main(): Float {
+  let a: Float = 123.3231
+  return a
+}
+"#,
+    );
+    let src = r#"
+export function main(): Float {
+  let b: Float = 1
+  return b
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn u8_is_not_int() {
+    let src = r#"
+export function main(): Int {
+  let x: U8 = 1
+  return x
+}
+"#;
+    // Return-type mismatches use E0841.
+    assert!(has_code(src, Code::E0841), "codes: {:?}", codes(src));
+    let text = diag_text(src);
+    assert!(
+        text.contains("U8") && text.contains("Int"),
+        "diag: {text}"
     );
 }

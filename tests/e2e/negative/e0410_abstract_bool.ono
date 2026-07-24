@@ -1,3 +1,4 @@
-export type Flag = Bool
-
-function f(unused: Int): Flag { return true }
+// E0410: function must not return Bool (R-NO-PROP).
+function f(unused: Int): Bool {
+  return true
+}

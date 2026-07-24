@@ -66,7 +66,7 @@ impl Drop for ServerGuard {
 }
 
 fn spawn_server(out: &Path) -> ServerGuard {
-    let run_main = root().join("runtime/run_main.mjs");
+    let run_main = root().join("lib/runtime/run_main.mjs");
     let main_mjs = out.join("main.mjs");
     // cwd = monorepo root so `examples/http_server/public` resolves for static files.
     let child = Command::new("node")

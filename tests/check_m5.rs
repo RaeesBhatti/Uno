@@ -386,12 +386,12 @@ function f(unused: Int): Bool { return true }
 }
 
 #[test]
-fn e0410_abstract_bool_return() {
+fn e0633_equation_to_bool_rejected() {
     let src = r#"
 export type Flag = Bool
 function f(unused: Int): Flag { return true }
 "#;
-    assert!(has_code(src, Code::E0410), "text:\n{}", diag_text(src));
+    assert!(has_code(src, Code::E0633), "text:\n{}", diag_text(src));
 }
 
 #[test]
@@ -510,11 +510,12 @@ function f(unused: Int): Choice { return Left(1) }
     check_ok(src);
 }
 
-// ── Dict/Set keys (E0811) ─────────────────────────────────────────────
+// ── Dict/Set keys (E0811) — types from ono:dict / ono:set ─────────────
 
 #[test]
 fn e0811_dict_float_key() {
     let src = r#"
+import { type Dict } from "ono:dict"
 function f(d: Dict<Float, Int>): Int { return 0 }
 "#;
     assert!(has_code(src, Code::E0811), "codes: {:?}", codes(src));
@@ -523,6 +524,7 @@ function f(d: Dict<Float, Int>): Int { return 0 }
 #[test]
 fn e0811_set_float_element() {
     let src = r#"
+import { type Set } from "ono:set"
 function f(s: Set<Float>): Int { return 0 }
 "#;
     assert!(has_code(src, Code::E0811), "codes: {:?}", codes(src));
@@ -532,20 +534,21 @@ function f(s: Set<Float>): Int { return 0 }
 fn dict_string_key_ok() {
     check_ok(
         r#"
+import { type Dict } from "ono:dict"
 function f(d: Dict<String, Int>): Int { return 0 }
 "#,
     );
 }
 
 #[test]
-fn abstract_int_key_ok() {
-    check_ok(
-        r#"
+fn e0633_dict_key_equation_rejected() {
+    let src = r#"
+import { type Dict } from "ono:dict"
 type UserId = Int
 
 function f(d: Dict<UserId, String>): Int { return 0 }
-"#,
-    );
+"#;
+    assert!(has_code(src, Code::E0633), "codes: {:?}", codes(src));
 }
 
 // ── Templates (E0820) ─────────────────────────────────────────────────

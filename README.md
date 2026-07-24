@@ -46,13 +46,13 @@ stable `E0xxx` codes and exits 1 on any error.
 ### `ono build`
 
 Typechecks the entry file(s) and their import graph, then emits one readable
-`.mjs` per Ono module under `--out` (default `dist`) and copies `runtime/`
+`.mjs` per Ono module under `--out` (default `dist`) and copies `lib/runtime/` into `<out>/runtime/`
 beside the output. **Dirty gate:** any lex/parse/type diagnostic → exit 1 and
 **no files written**.
 
 ```sh
 ono build tests/build_programs/list_cell.ono --out /tmp/ono-out
-node runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
+node lib/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
 # or: node /tmp/ono-out/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
 ```
 
@@ -72,7 +72,7 @@ signatures). Today: **`nodejs/net`** — minimal Node TCP (`listen` / `port` /
 ```sh
 # Echo server example (listens on 8787)
 ono build examples/echo_server/main.ono --out /tmp/ono-echo
-node runtime/run_main.mjs /tmp/ono-echo/main.mjs
+node lib/runtime/run_main.mjs /tmp/ono-echo/main.mjs
 ```
 
 Emit places platform modules under `out/nodejs/…` and copies sibling shims
@@ -122,12 +122,12 @@ extension** from `zed-extension/` and put `target/release` on `PATH` (or set
 | `tests/e2e/positive/` | Feature-gap closed programs |
 | `tests/e2e/negative/` | One on-disk fixture per type diagnostic family + dirty gates |
 | `tests/e2e/README.md` | Inventory table |
-| `tests/build_programs/` | Runnable programs (node via `runtime/run_main.mjs`) |
+| `tests/build_programs/` | Runnable programs (node via `lib/runtime/run_main.mjs`) |
 | `tests/fixtures/` | Spec-derived fixtures (§17 + snippets) |
 | `tests/corpus/{ok,err}/` | Parse corpus + diagnostic snapshots |
 
 ```sh
 ono check tests/fixtures/spec17.ono
 ono build tests/build_programs/list_cell.ono --out /tmp/ono-out
-node runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
+node lib/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
 ```

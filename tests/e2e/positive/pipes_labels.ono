@@ -1,7 +1,9 @@
 import "ono:list"
 import "ono:log"
 
-function add(left: Int, right: Int): Int { return left + right }
+function add(left: Int, right: Int): Int {
+  return left + right
+}
 
 export function main(): Int {
   let xs = [1, 2, 3]
