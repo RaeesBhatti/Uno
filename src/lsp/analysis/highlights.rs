@@ -1,23 +1,18 @@
 //! `textDocument/documentHighlight` — related occurrences under the cursor.
 //!
-//! Exit keywords (`return`, `produce`, `panic`) highlight **siblings at the
-//! same exit level**, not every same keyword in the file or function:
+//! **Unified rule:** highlight peers under the **tightest owning scope** for
+//! that construct — never “same string in the whole file” for nested kinds.
 //!
-//! - `return` / `panic` — every site of that keyword that exits the **same
-//!   function or test**. Nested `if` / `match` / blocks do not create a new
-//!   return frame, so a `return` three `if`s deep is a sibling of a top-level
-//!   `return` in the same function. `return` and `panic` are not mixed.
-//! - `produce` — every site that fills the **same expression-block frame**.
-//!   `if` / `else` branch braces are transparent (early-exit nesting stays at
-//!   the outer level). A new frame starts at match-arm braces, standalone
-//!   `{ … }`, and other non-if expression blocks — so produces in different
-//!   match arms are not siblings. A value-`if` with no outer block invents one
-//!   frame for the whole if-chain so both arms' produces group together.
-//!
-//! Other primitives:
-//! - `if` / `else` — the if / else-if / else chain containing the cursor
-//! - identifiers — same-file name occurrences (declaration = Write, uses = Read)
-//! - remaining keywords — same token kind within the enclosing function/test
+//! | Kind | Scope |
+//! |------|--------|
+//! | identifiers | same name (Write at def, Read at use) |
+//! | `return` / `panic` | same function/test exit frame |
+//! | `produce` | same expression-block frame (`if`/`else` transparent) |
+//! | `if` / `else` | same if / else-if / else chain |
+//! | `match` / arm `=>` / bar `\|` | **that** match: keyword + arm delimiters |
+//! | `await` / `try` / `assert` / `inspect` / `true` / `false` / `void` / `let` | enclosing callable when inside one; else module |
+//! | `async` | enclosing function/test header+body (usually one site) |
+//! | `import` / `export` / `type` / `function` / `test` / `extern` / `as` | module (file) |
 
 use crate::ast::{
     self, Block, BlockItem, Decl, ElseBranch, Expr, ExprKind, Module,
@@ -52,26 +47,46 @@ pub fn document_highlights(doc: &Document, position: Position) -> Vec<DocumentHi
     };
 
     match &tok.kind {
+        // Exit frames
         TokenKind::Return => exit_sibling_highlights(doc, tokens, byte, ExitKind::Return),
         TokenKind::Panic => exit_sibling_highlights(doc, tokens, byte, ExitKind::Panic),
         TokenKind::Produce => exit_sibling_highlights(doc, tokens, byte, ExitKind::Produce),
+        // Control construct
         TokenKind::If | TokenKind::Else => if_chain_highlights(doc, tokens, byte),
-        TokenKind::Assert | TokenKind::Await | TokenKind::Match => {
-            function_scope_keyword_highlights(doc, tokens, byte, &tok.kind)
+        TokenKind::Match => match_construct_highlights(doc, tokens, byte),
+        // Arm structure of the innermost match containing the cursor.
+        TokenKind::FatArrow => match_construct_highlights(doc, tokens, byte),
+        TokenKind::Pipe => {
+            // `|` is also used in ADT type decls — only treat as match-arm
+            // when the cursor sits inside a match expression.
+            if try_parse(doc).is_some_and(|p| {
+                let mut found = None;
+                find_innermost_match(&p.module, byte, &mut found);
+                found.is_some()
+            }) {
+                match_construct_highlights(doc, tokens, byte)
+            } else {
+                Vec::new()
+            }
         }
-        TokenKind::LowerIdent(_) | TokenKind::UpperIdent(_) => identifier_highlights(doc, byte),
-        TokenKind::True
+        // Callable (or module when outside any function/test)
+        TokenKind::Await
+        | TokenKind::Try
+        | TokenKind::Assert
+        | TokenKind::Inspect
+        | TokenKind::True
         | TokenKind::False
-        | TokenKind::Async
-        | TokenKind::Let
-        | TokenKind::Function
-        | TokenKind::Type
+        | TokenKind::Void
+        | TokenKind::Let => callable_or_module_keyword_highlights(doc, tokens, byte, &tok.kind),
+        TokenKind::Async => async_keyword_highlights(doc, tokens, byte),
+        // Module-level declarations
+        TokenKind::Import
         | TokenKind::Export
-        | TokenKind::Import
-        | TokenKind::As
-        | TokenKind::Extern
+        | TokenKind::Type
+        | TokenKind::Function
         | TokenKind::Test
-        | TokenKind::Inspect => same_kind_in_range(
+        | TokenKind::Extern
+        | TokenKind::As => same_kind_in_range(
             doc,
             tokens,
             0,
@@ -79,6 +94,7 @@ pub fn document_highlights(doc: &Document, position: Position) -> Vec<DocumentHi
             &tok.kind,
             DocumentHighlightKind::Text,
         ),
+        TokenKind::LowerIdent(_) | TokenKind::UpperIdent(_) => identifier_highlights(doc, byte),
         _ => Vec::new(),
     }
 }
@@ -357,7 +373,7 @@ fn walk_expr_exits(
             walk_block_exits(b, /*is_produce_frame*/ true, kind, stack, sites);
         }
         ExprKind::If(i) => walk_if_exits(i, kind, stack, sites),
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             walk_expr_exits(scrutinee, kind, stack, sites);
             for arm in arms {
                 if let Some(g) = &arm.guard {
@@ -450,8 +466,9 @@ fn keyword_span_for(expr: &Expr, word: &str) -> Option<(u32, u32)> {
     }
 }
 
-// ═══════════════════════ function-scope (non-exit) keywords ═══════════════════════
+// ═══════════════════════ callable / module / match construct ═══════════════════════
 
+/// Body span of the innermost function/test containing `byte`.
 fn enclosing_callable_body_span(module: &Module, byte: u32) -> Option<(u32, u32)> {
     for decl in &module.decls {
         match decl {
@@ -475,13 +492,38 @@ fn enclosing_callable_body_span(module: &Module, byte: u32) -> Option<(u32, u32)
     None
 }
 
-fn function_scope_keyword_highlights(
+/// Full declaration span (header + body) for async / header keywords.
+fn enclosing_callable_decl_span(module: &Module, byte: u32) -> Option<(u32, u32)> {
+    for decl in &module.decls {
+        match decl {
+            Decl::Function(f)
+                if span_contains(f.span.start, f.span.end, byte)
+                    || span_contains(f.body.span.start, f.body.span.end, byte) =>
+            {
+                return Some((f.span.start, f.span.end.max(f.body.span.end)));
+            }
+            Decl::Test(t)
+                if span_contains(t.span.start, t.span.end, byte)
+                    || span_contains(t.body.span.start, t.body.span.end, byte) =>
+            {
+                return Some((t.span.start, t.span.end.max(t.body.span.end)));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `await` / `try` / `assert` / `inspect` / bools / `void` / `let`:
+/// peers in the enclosing callable; module-wide only when outside any callable.
+fn callable_or_module_keyword_highlights(
     doc: &Document,
     tokens: &[Token],
     byte: u32,
     kind: &TokenKind,
 ) -> Vec<DocumentHighlight> {
     let Some(parsed) = try_parse(doc) else {
+        // Degraded: prefer not whole-file — still use full buffer if unparsed.
         return same_kind_in_range(
             doc,
             tokens,
@@ -492,8 +534,283 @@ fn function_scope_keyword_highlights(
         );
     };
     let (start, end) = enclosing_callable_body_span(&parsed.module, byte)
+        .or_else(|| enclosing_callable_decl_span(&parsed.module, byte))
         .unwrap_or((0, doc.text.len() as u32));
     same_kind_in_range(doc, tokens, start, end, kind, DocumentHighlightKind::Text)
+}
+
+/// `async` — only sites in the enclosing function/test (typically one header).
+fn async_keyword_highlights(doc: &Document, tokens: &[Token], byte: u32) -> Vec<DocumentHighlight> {
+    let Some(parsed) = try_parse(doc) else {
+        if let Some(tok) = token_at(tokens, byte) {
+            return vec![highlight_range(
+                doc,
+                tok.span.start,
+                tok.span.end,
+                DocumentHighlightKind::Text,
+            )];
+        }
+        return Vec::new();
+    };
+    let Some((start, end)) = enclosing_callable_decl_span(&parsed.module, byte) else {
+        if let Some(tok) = token_at(tokens, byte) {
+            return vec![highlight_range(
+                doc,
+                tok.span.start,
+                tok.span.end,
+                DocumentHighlightKind::Text,
+            )];
+        }
+        return Vec::new();
+    };
+    same_kind_in_range(
+        doc,
+        tokens,
+        start,
+        end,
+        &TokenKind::Async,
+        DocumentHighlightKind::Text,
+    )
+}
+
+/// Innermost match containing the cursor: `match` keyword + arm delimiters
+/// (`=>` per arm, leading `|` for bar-form arms).
+fn match_construct_highlights(
+    doc: &Document,
+    tokens: &[Token],
+    byte: u32,
+) -> Vec<DocumentHighlight> {
+    let Some(parsed) = try_parse(doc) else {
+        if let Some(tok) = token_at(tokens, byte) {
+            return vec![highlight_range(
+                doc,
+                tok.span.start,
+                tok.span.end,
+                DocumentHighlightKind::Text,
+            )];
+        }
+        return Vec::new();
+    };
+    let mut found: Option<MatchSite> = None;
+    find_innermost_match(&parsed.module, byte, &mut found);
+    let Some(site) = found else {
+        if let Some(tok) = token_at(tokens, byte) {
+            return vec![highlight_range(
+                doc,
+                tok.span.start,
+                tok.span.end,
+                DocumentHighlightKind::Text,
+            )];
+        }
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+
+    // `match` keyword
+    if let Some(t) = last_token_before(tokens, site.scrutinee_start.saturating_add(1), |k| {
+        matches!(k, TokenKind::Match)
+    }) {
+        if t.span.start >= site.expr_start && t.span.start <= site.expr_start.saturating_add(8) {
+            out.push(highlight_range(
+                doc,
+                t.span.start,
+                t.span.end,
+                DocumentHighlightKind::Text,
+            ));
+        }
+    }
+    if out.is_empty() {
+        if let Some(t) = tokens
+            .iter()
+            .find(|t| matches!(t.kind, TokenKind::Match) && t.span.start == site.expr_start)
+        {
+            out.push(highlight_range(
+                doc,
+                t.span.start,
+                t.span.end,
+                DocumentHighlightKind::Text,
+            ));
+        }
+    }
+
+    // Arm structure: `=>` before each body; optional leading `|` before each pattern.
+    for arm in &site.arms {
+        if let Some(t) = last_token_before(tokens, arm.body_start.saturating_add(1), |k| {
+            matches!(k, TokenKind::FatArrow)
+        }) {
+            if t.span.start >= site.expr_start && t.span.end <= site.expr_end {
+                out.push(highlight_range(
+                    doc,
+                    t.span.start,
+                    t.span.end,
+                    DocumentHighlightKind::Text,
+                ));
+            }
+        }
+        if let Some(t) = last_token_before(tokens, arm.pattern_start.saturating_add(1), |k| {
+            matches!(k, TokenKind::Pipe)
+        }) {
+            // Leading bar only when it sits inside this match and immediately
+            // before the pattern (bar-form arms / multi-arm `|`).
+            if t.span.start >= site.expr_start
+                && t.span.end <= site.expr_end
+                && t.span.end <= arm.pattern_start.saturating_add(1)
+                && arm.pattern_start.saturating_sub(t.span.end) <= 4
+            {
+                out.push(highlight_range(
+                    doc,
+                    t.span.start,
+                    t.span.end,
+                    DocumentHighlightKind::Text,
+                ));
+            }
+        }
+    }
+
+    out.sort_by_key(|h| (h.range.start.line, h.range.start.character));
+    out.dedup_by(|a, b| a.range == b.range);
+    out
+}
+
+#[derive(Clone)]
+struct MatchArmMarks {
+    pattern_start: u32,
+    body_start: u32,
+}
+
+#[derive(Clone)]
+struct MatchSite {
+    expr_start: u32,
+    expr_end: u32,
+    scrutinee_start: u32,
+    arms: Vec<MatchArmMarks>,
+}
+
+fn find_innermost_match(module: &Module, byte: u32, out: &mut Option<MatchSite>) {
+    for decl in &module.decls {
+        match decl {
+            Decl::Function(f) => walk_block_for_match(&f.body, byte, out),
+            Decl::Test(t) => walk_block_for_match(&t.body, byte, out),
+            Decl::Let(l) => walk_expr_for_match(&l.value, byte, out),
+            _ => {}
+        }
+    }
+}
+
+fn walk_block_for_match(block: &Block, byte: u32, out: &mut Option<MatchSite>) {
+    for item in &block.items {
+        match item {
+            BlockItem::Let(l) => walk_expr_for_match(&l.value, byte, out),
+            BlockItem::Expr(e) => walk_expr_for_match(e, byte, out),
+        }
+    }
+}
+
+fn walk_expr_for_match(expr: &Expr, byte: u32, out: &mut Option<MatchSite>) {
+    match &expr.kind {
+        ExprKind::Match { scrutinee, arms, .. } => {
+            if span_contains(expr.span.start, expr.span.end, byte) {
+                let site = MatchSite {
+                    expr_start: expr.span.start,
+                    expr_end: expr.span.end,
+                    scrutinee_start: scrutinee.span.start,
+                    arms: arms
+                        .iter()
+                        .map(|a| MatchArmMarks {
+                            pattern_start: a.pattern.span.start,
+                            body_start: a.body.span.start,
+                        })
+                        .collect(),
+                };
+                let tighter = out.as_ref().map_or(true, |prev| {
+                    (site.expr_end - site.expr_start) <= (prev.expr_end - prev.expr_start)
+                });
+                if tighter {
+                    *out = Some(site);
+                }
+            }
+            walk_expr_for_match(scrutinee, byte, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    walk_expr_for_match(g, byte, out);
+                }
+                walk_expr_for_match(&arm.body, byte, out);
+            }
+        }
+        ExprKind::Block(b) => walk_block_for_match(b, byte, out),
+        ExprKind::If(i) => walk_if_for_match(i, byte, out),
+        ExprKind::Lambda { body, .. } => walk_expr_for_match(body, byte, out),
+        ExprKind::Call { callee, args } => {
+            walk_expr_for_match(callee, byte, out);
+            for a in args {
+                match a {
+                    ast::Arg::Labeled { value, .. }
+                    | ast::Arg::Bare(value)
+                    | ast::Arg::Spread(value) => walk_expr_for_match(value, byte, out),
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
+            walk_expr_for_match(lhs, byte, out);
+            walk_expr_for_match(rhs, byte, out);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            walk_expr_for_match(cond, byte, out);
+            walk_expr_for_match(then_branch, byte, out);
+            walk_expr_for_match(else_branch, byte, out);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Propagate(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
+        | ExprKind::Panic(operand)
+        | ExprKind::Assert(operand)
+        | ExprKind::Inspect(operand) => walk_expr_for_match(operand, byte, out),
+        ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
+            walk_expr_for_match(base, byte, out);
+        }
+        ExprKind::Record(items) => {
+            for it in items {
+                match it {
+                    ast::RecordItem::Field { value, .. } | ast::RecordItem::Spread(value) => {
+                        walk_expr_for_match(value, byte, out);
+                    }
+                }
+            }
+        }
+        ExprKind::List(els) => {
+            for e in els {
+                walk_expr_for_match(e, byte, out);
+            }
+        }
+        ExprKind::Template(t) => {
+            for (hole, _) in &t.rest {
+                walk_expr_for_match(hole, byte, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_if_for_match(i: &ast::IfExpr, byte: u32, out: &mut Option<MatchSite>) {
+    walk_expr_for_match(&i.cond, byte, out);
+    walk_block_for_match(&i.then, byte, out);
+    match &i.else_ {
+        Some(ElseBranch::Block(b)) => walk_block_for_match(b, byte, out),
+        Some(ElseBranch::If(inner)) => walk_if_for_match(inner, byte, out),
+        None => {}
+    }
 }
 
 // ═══════════════════════ if / else chain ═══════════════════════
@@ -562,7 +879,7 @@ fn walk_expr_for_if(expr: &Expr, byte: u32, out: &mut Option<ast::IfExpr>) {
             }
         }
         ExprKind::Block(b) => walk_block_for_if(b, byte, out),
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             walk_expr_for_if(scrutinee, byte, out);
             for arm in arms {
                 walk_expr_for_if(&arm.body, byte, out);

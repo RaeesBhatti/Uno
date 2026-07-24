@@ -387,6 +387,7 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
     ),
     ("async", "Mark a function or test as asynchronous (`Task`)."),
     ("await", "Await a `Task`, yielding `Result`."),
+    ("try", "Unwrap a `Result`, or early-return `Err` (R-TRY)."),
     ("extern", "Declare foreign function bindings."),
     ("test", "Declare a test block (type-checked, not run by `ono`)."),
     ("panic", "Abort with a message (`Never`)."),
@@ -394,6 +395,10 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
     ("inspect", "Render any value as `String`."),
     ("true", "Boolean true."),
     ("false", "Boolean false."),
+    (
+        "void",
+        "Unit type and sole unit value — empty success / no payload (`Result<void, E>`, `Ok(void)`).",
+    ),
 ];
 
 /// Single-document hover (no multi-file import resolution).
@@ -743,6 +748,7 @@ fn format_function_hover(f: &FunctionDecl) -> String {
 
 pub(crate) fn type_expr_display(t: &TypeExpr) -> String {
     match &t.kind {
+        TypeExprKind::Void => "void".into(),
         TypeExprKind::Named { name, args } => {
             if args.is_empty() {
                 name.name.clone()
@@ -1014,7 +1020,7 @@ fn find_def_in_expr(expr: &Expr, name: &str) -> Option<(u32, u32)> {
                 None => None,
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             if let Some(s) = find_def_in_expr(scrutinee, name) {
                 return Some(s);
             }
@@ -1231,8 +1237,8 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
 
 const KEYWORDS: &[&str] = &[
     "let", "function", "type", "export", "import", "as", "if", "else", "match", "return",
-    "produce", "async", "await", "extern", "test", "panic", "assert", "inspect", "true",
-    "false",
+    "produce", "async", "await", "try", "extern", "test", "panic", "assert", "inspect", "true",
+    "false", "void",
 ];
 
 pub fn completion(doc: &Document, position: Position) -> Vec<CompletionItem> {
@@ -1488,7 +1494,7 @@ fn walk_expr_blocks(
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             walk_expr_blocks(scrutinee, byte, out);
             for arm in arms {
                 if arm.span.start <= byte && byte <= arm.span.end {

@@ -1234,3 +1234,164 @@ fn document_highlight_if_else_chain() {
     // if + else + if + else = 4 keyword tokens in the chain
     assert_eq!(arr.len(), 4, "if/else-if/else chain keywords: {arr:?}");
 }
+
+#[test]
+fn document_highlight_tightest_scope_match_and_await() {
+    // `match` = that construct's keyword + arm `=>` (not nested matches);
+    // `await` = same callable, not the other function.
+    let src = r#"async function f(x: Option<Int>): Task<Int, String> {
+  let a = await t1
+  return match x {
+    None => {
+      produce match y {
+        _ => 0,
+      }
+    },
+    Some(n) => {
+      produce n
+    },
+  }
+}
+
+async function g(unused: Int): Task<Int, String> {
+  let b = await t2
+  return Ok(b)
+}
+"#;
+    let uri = "file:///tmp/hl_scope.ono";
+    let outer_match = position_of(src, "match x");
+    let inner_match = position_of(src, "match y");
+    let await_f = position_of(src, "await t1");
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ono",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentHighlight",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": outer_match.line, "character": outer_match.character }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/documentHighlight",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": inner_match.line, "character": inner_match.character }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/documentHighlight",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": await_f.line, "character": await_f.character }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+
+    let outer_hl = msgs.iter().find(|m| m["id"] == 2).unwrap();
+    assert!(outer_hl.get("error").is_none(), "{outer_hl}");
+    let outer_arr = outer_hl["result"].as_array().expect("outer match");
+    // Outer match: `match` + `=>` for None arm + `=>` for Some arm.
+    // Nested match y's `match`/`=>` are a different construct (not included).
+    assert_eq!(
+        outer_arr.len(),
+        3,
+        "outer match keyword + two arm => : {outer_arr:?}"
+    );
+
+    let inner_hl = msgs.iter().find(|m| m["id"] == 3).unwrap();
+    assert!(inner_hl.get("error").is_none(), "{inner_hl}");
+    let inner_arr = inner_hl["result"].as_array().expect("inner match");
+    // Inner match: `match` + one `=>` for `_` arm only.
+    assert_eq!(
+        inner_arr.len(),
+        2,
+        "inner match keyword + one arm => : {inner_arr:?}"
+    );
+
+    let await_hl = msgs.iter().find(|m| m["id"] == 4).unwrap();
+    assert!(await_hl.get("error").is_none(), "{await_hl}");
+    let await_arr = await_hl["result"].as_array().expect("await highlights");
+    assert_eq!(
+        await_arr.len(),
+        1,
+        "await t1 only in f — not await t2 in g: {await_arr:?}"
+    );
+}
+
+#[test]
+fn document_highlight_match_bar_arms() {
+    // Bar-form match: highlight `match`, each leading `|`, and each `=>`.
+    let src = r#"function f(x: Option<Int>): Int {
+  return match x | None => 0 | Some(n) => n
+}
+"#;
+    let uri = "file:///tmp/hl_bar_match.ono";
+    let match_pos = position_of(src, "match x");
+    let msgs = run_session(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "processId": null, "rootUri": null, "capabilities": {} }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "ono",
+                    "version": 1,
+                    "text": src
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentHighlight",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": match_pos.line, "character": match_pos.character }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let hl = msgs.iter().find(|m| m["id"] == 2).unwrap();
+    assert!(hl.get("error").is_none(), "{hl}");
+    let arr = hl["result"].as_array().expect("bar match highlights");
+    // match + 2× `|` + 2× `=>` = 5
+    assert_eq!(
+        arr.len(),
+        5,
+        "bar match: keyword + two | + two => : {arr:?}"
+    );
+}

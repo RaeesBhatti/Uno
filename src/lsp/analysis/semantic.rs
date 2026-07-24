@@ -103,7 +103,8 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokens {
             | TokenKind::Assert
             | TokenKind::Inspect
             | TokenKind::True
-            | TokenKind::False => TY_KEYWORD,
+            | TokenKind::False
+            | TokenKind::Void => TY_KEYWORD,
             TokenKind::Int(_) | TokenKind::Float(_) => TY_NUMBER,
             TokenKind::Str(_)
             | TokenKind::TemplateHead(_)
@@ -464,7 +465,7 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             collect_expr_roles(scrutinee, roles);
             for arm in arms {
                 collect_pattern_roles(&arm.pattern, roles);
@@ -536,6 +537,7 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
 
 fn collect_type_roles(ty: &TypeExpr, roles: &mut HashMap<u32, u32>) {
     match &ty.kind {
+        TypeExprKind::Void => {}
         TypeExprKind::Named { name, args } => {
             roles.insert(name.span.start, TY_TYPE);
             for a in args {

@@ -124,6 +124,7 @@ fn is_keyword(name: &str) -> bool {
             | "produce"
             | "async"
             | "await"
+            | "try"
             | "extern"
             | "test"
             | "panic"
@@ -131,6 +132,7 @@ fn is_keyword(name: &str) -> bool {
             | "inspect"
             | "true"
             | "false"
+            | "void"
             | "from"
     )
 }
@@ -451,7 +453,7 @@ fn collect_expr_names(expr: &Expr, name: &str, out: &mut Vec<(u32, u32)>) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             collect_expr_names(scrutinee, name, out);
             for arm in arms {
                 collect_pattern_names(&arm.pattern, name, out);
@@ -535,6 +537,7 @@ fn collect_expr_names(expr: &Expr, name: &str, out: &mut Vec<(u32, u32)>) {
 
 fn collect_type_expr_names(ty: &TypeExpr, name: &str, out: &mut Vec<(u32, u32)>) {
     match &ty.kind {
+        TypeExprKind::Void => {}
         TypeExprKind::Named { name: n, args } => {
             if n.name == name {
                 out.push((n.span.start, n.span.end));
