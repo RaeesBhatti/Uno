@@ -71,6 +71,21 @@ pub fn e0631_single_ctor_payload(span: Span, type_name: &str) -> Diagnostic {
     }
 }
 
+/// Private field access / pattern / construction outside the defining module.
+pub fn e0634_private_field(span: Span, type_name: &str, field: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0634,
+        span,
+        message: format!(
+            "field `{field}` of `{type_name}` is private to its defining module"
+        ),
+        hint: Some(
+            "use the package API to work with this value; private fields are not part of the public surface"
+                .into(),
+        ),
+    }
+}
+
 /// `type A = B` where `B` is another type (not a self-brand, not an ADT).
 pub fn e0633_type_equation(span: Span, type_name: &str) -> Diagnostic {
     Diagnostic {
@@ -178,6 +193,21 @@ pub fn identity_match(span: Span) -> Diagnostic {
     }
 }
 
+/// R-MATCH-MULTI-ARM: a match with fewer than two arms is pure destructuring.
+pub fn single_arm_match(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0804,
+        span,
+        message: "match must have at least two arms".into(),
+        hint: Some(
+            "a one-arm match only unpacks — nest the pattern in the outer match \
+             (`[Entry(key: k, value: v), ...rest]`), use `let` / field access, \
+             or add another arm if you need a real branch"
+                .into(),
+        ),
+    }
+}
+
 pub fn incomparable(span: Span, ty: &Type, path: &str) -> Diagnostic {
     let where_ = if path.is_empty() {
         format!("`{ty}`")
@@ -212,9 +242,12 @@ pub fn template_hole_type(span: Span, ty: &Type) -> Diagnostic {
         code: Code::E0820,
         span,
         message: format!(
-            "template hole has type `{ty}`, which is not in the default display set {{String, Int, Float, Bool}}"
+            "template hole has type `{ty}`, which has no `toString(of: {ty}): String` in its home module"
         ),
-        hint: Some("convert explicitly, e.g. `${inspect(value)}` (§2.3)".into()),
+        hint: Some(
+            "export `toString(of: T): String` from the module that defines `T`, or convert explicitly (e.g. `${inspect(value)}`) (§2.3)"
+                .into(),
+        ),
     }
 }
 

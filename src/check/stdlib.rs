@@ -104,6 +104,7 @@ pub fn install_prelude(
             },
             protocol: None,
             generics: vec!["T".into()],
+            overload_index: 0,
         },
     );
 
@@ -124,6 +125,7 @@ pub fn install_prelude(
             ty: Type::option(t_param("T")),
             protocol: None,
             generics: vec!["T".into()],
+            overload_index: 0,
         },
     );
 
@@ -148,6 +150,7 @@ pub fn install_prelude(
             },
             protocol: None,
             generics: vec!["T".into(), "E".into()],
+            overload_index: 0,
         },
     );
 
@@ -172,6 +175,41 @@ pub fn install_prelude(
             },
             protocol: None,
             generics: vec!["T".into(), "E".into()],
+            overload_index: 0,
         },
     );
+
+    // R-ARITH-RESULT: ArithError is language ambient (also exported from ono:core).
+    let arith_err = Type::arith_error();
+    types.insert(
+        "ArithError".into(),
+        TypeBinding {
+            kind: TypeBindingKind::Adt,
+            generics: vec![],
+            home_module: "std/core".into(),
+            underlying: None,
+        },
+    );
+    for name in ["Overflow", "DivisionByZero"] {
+        ctors.insert(
+            name.into(),
+            CtorBinding {
+                type_name: "ArithError".into(),
+                home_module: "std/core".into(),
+                generics: vec![],
+                kind: CtorBindingKind::Nullary,
+                result: arith_err.clone(),
+                protocol: None,
+            },
+        );
+        values.insert(
+            name.into(),
+            ValueBinding {
+                ty: arith_err.clone(),
+                protocol: None,
+                generics: vec![],
+                overload_index: 0,
+        },
+        );
+    }
 }

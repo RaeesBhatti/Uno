@@ -1223,6 +1223,7 @@ fn kind_eq_payload_free(a: &TokenKind, b: &TokenKind) -> bool {
                 | TokenKind::Produce
                 | TokenKind::Async
                 | TokenKind::Await
+                | TokenKind::Try
                 | TokenKind::Extern
                 | TokenKind::Test
                 | TokenKind::Panic
@@ -1230,6 +1231,8 @@ fn kind_eq_payload_free(a: &TokenKind, b: &TokenKind) -> bool {
                 | TokenKind::Inspect
                 | TokenKind::True
                 | TokenKind::False
+                | TokenKind::Void
+                | TokenKind::Private
                 | TokenKind::LParen
                 | TokenKind::RParen
                 | TokenKind::LBracket
@@ -1320,6 +1323,7 @@ fn describe_kind(kind: &TokenKind) -> String {
         TokenKind::True => "`true`".into(),
         TokenKind::False => "`false`".into(),
         TokenKind::Void => "`void`".into(),
+        TokenKind::Private => "`private`".into(),
         TokenKind::LParen => "`(`".into(),
         TokenKind::RParen => "`)`".into(),
         TokenKind::LBracket => "`[`".into(),

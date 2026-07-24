@@ -201,6 +201,15 @@ fn covers(
                         depth,
                     )
                 }
+                "ArithError" => cover_ctors(
+                    &[
+                        ("Overflow", CtorData::Nullary),
+                        ("DivisionByZero", CtorData::Nullary),
+                    ],
+                    &flat,
+                    ctx,
+                    depth,
+                ),
                 "List" => {
                     let elem = args.first().cloned().unwrap_or(Type::Never);
                     cover_list(&elem, &flat, ctx, depth)

@@ -629,10 +629,22 @@ fn build_cmd(
     }
 
     // Emit: only clean modules.
-    let mut build_modules = Vec::new();
     let fixed_width_by_module = checked.fixed_width_lits_by_module_map();
+    let arith_domains_by_module = checked.arith_domains_by_module_map();
+    let template_to_strings_by_module = checked.template_to_strings_by_module_map();
+    let arith_op_targets_by_module = checked.arith_op_targets_by_module_map();
+    let to_bool_targets_by_module = checked.to_bool_targets_by_module_map();
     // Keep Module owned data alive (with fixed-width literal wraps applied).
-    let owned: Vec<(String, PathBuf, Module, CallProtocols)> = graph
+    let owned: Vec<(
+        String,
+        PathBuf,
+        Module,
+        CallProtocols,
+        check::ArithDomains,
+        check::ArithOpTargets,
+        check::TemplateToStrings,
+        check::ToBoolTargets,
+    )> = graph
         .order
         .iter()
         .filter_map(|key| {
@@ -641,25 +653,35 @@ fn build_cmd(
                 .get(key)
                 .cloned()
                 .unwrap_or_default();
+            let domains = arith_domains_by_module
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let ops = arith_op_targets_by_module
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let ts = template_to_strings_by_module
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let tb = to_bool_targets_by_module
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
             let source_path = loaded.source_path.clone();
             let mut module = loaded.module.clone();
             if let Some(wraps) = fixed_width_by_module.get(key) {
                 check::apply_fixed_width_literal_wraps(&mut module, wraps);
             }
-            Some((key.clone(), source_path, module, protos))
+            Some((key.clone(), source_path, module, protos, domains, ops, ts, tb))
         })
         .collect();
 
     // Also include modules not in order (shouldn't happen when clean).
     let mut seen: HashMap<String, ()> = HashMap::new();
-    for (key, source_path, module, protos) in &owned {
+    for (key, _source_path, _module, _protos, _domains, _ops, _ts, _tb) in &owned {
         seen.insert(key.clone(), ());
-        build_modules.push(codegen::BuildModule {
-            module_path: key.clone(),
-            source_path: source_path.clone(),
-            module,
-            protocols: protos,
-        });
     }
     for (key, loaded) in &graph.modules {
         if seen.contains_key(key) {
@@ -676,11 +698,15 @@ fn build_cmd(
     // The BuildModule borrows from `owned`; build now.
     let modules_for_build: Vec<codegen::BuildModule<'_>> = owned
         .iter()
-        .map(|(key, source_path, module, protos)| codegen::BuildModule {
+        .map(|(key, source_path, module, protos, domains, ops, ts, tb)| codegen::BuildModule {
             module_path: key.clone(),
             source_path: source_path.clone(),
             module,
             protocols: protos,
+            arith_domains: domains,
+            arith_op_targets: ops,
+            template_to_strings: ts,
+            to_bool_targets: tb,
         })
         .collect();
 

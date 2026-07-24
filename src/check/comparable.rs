@@ -137,9 +137,10 @@ fn check_at(
                             )?;
                         }
                         CtorShape::Shape(fields) => {
-                            for (fname, ft) in fields {
-                                let child = join_path(path, &format!("{}.{}", ctor.name, fname));
-                                let ft = instantiate_ctor_payload(ft, &adt.params, args);
+                            for f in fields {
+                                let child =
+                                    join_path(path, &format!("{}.{}", ctor.name, f.name));
+                                let ft = instantiate_ctor_payload(&f.ty, &adt.params, args);
                                 check_at(
                                     &ft,
                                     &child,

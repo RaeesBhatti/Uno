@@ -69,6 +69,21 @@ impl Type {
         }
     }
 
+    /// Language ambient `ArithError` (overflow / division-by-zero). Home is
+    /// `std/core` so it unifies with the same ADT when defined/exported there.
+    pub fn arith_error() -> Type {
+        Type::Named {
+            name: "ArithError".into(),
+            module: "std/core".into(),
+            args: vec![],
+        }
+    }
+
+    /// `Result[Ok, ArithError]` — type of numeric `+ - * / %` and unary `-`.
+    pub fn arith_result(ok: Type) -> Type {
+        Type::result(ok, Type::arith_error())
+    }
+
     /// `List[T]` — language sequence type, keyed as `std/list` for ops package.
     pub fn list(inner: Type) -> Type {
         Type::Named {
@@ -255,6 +270,20 @@ impl Unifier {
             subst: HashMap::new(),
             next_var: 0,
         }
+    }
+
+    /// Snapshot substitution map (for trial unifications that may fail).
+    pub fn subst_snapshot(&self) -> HashMap<TypeVar, Type> {
+        self.subst.clone()
+    }
+
+    pub fn next_var_snapshot(&self) -> u32 {
+        self.next_var
+    }
+
+    pub fn restore_snapshot(&mut self, subst: HashMap<TypeVar, Type>, next_var: u32) {
+        self.subst = subst;
+        self.next_var = next_var;
     }
 
     pub fn fresh_var(&mut self) -> Type {
@@ -535,11 +564,19 @@ pub struct CtorInfo {
 pub enum CtorShape {
     Nullary,
     Payload(Type),
-    Shape(Vec<(String, Type)>),
+    Shape(Vec<ShapeField>),
+}
+
+/// Named field of a shape constructor, with optional module privacy.
+#[derive(Debug, Clone)]
+pub struct ShapeField {
+    pub name: String,
+    pub ty: Type,
+    pub private: bool,
 }
 
 impl AdtInfo {
-    pub fn single_shape_fields(&self) -> Option<&[(String, Type)]> {
+    pub fn single_shape_fields(&self) -> Option<&[ShapeField]> {
         if self.ctors.len() != 1 {
             return None;
         }

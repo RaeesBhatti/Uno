@@ -119,6 +119,8 @@ pub enum Code {
     E0411,
     /// `produce` / multi-op expression-block result rules (R-PRODUCE).
     E0412,
+    /// Division or remainder by a proven-zero divisor (R-FLOW-REFINE).
+    E0413,
     /// Cycle in the module import graph (§11.3).
     E0501,
     /// Imported module path not found.
@@ -131,6 +133,8 @@ pub enum Code {
     E0632,
     /// Type equation to another type banned — use an ADT holder or self-brand (R-NO-TYPE-EQ).
     E0633,
+    /// Private shape field used outside its defining module (R-PRIVATE-FIELD).
+    E0634,
     /// Wrong or unlabeled argument at a declared-function call (§5.1 E0711).
     E0711,
     /// Missing required label at a declared-function call (§5.1).
@@ -146,11 +150,13 @@ pub enum Code {
     E0802,
     /// Identity match — every arm rebuilds the scrutinee unchanged (R-MATCH-IDENTITY).
     E0803,
+    /// Single-arm match — no branching (R-MATCH-MULTI-ARM).
+    E0804,
     /// Incomparable type for `==` / `!=` (§10.1).
     E0810,
     /// Illegal Dict/Set key type (§10.2).
     E0811,
-    /// Template hole type not in the default display set (§2.3).
+    /// Template hole has no `toString(of: T): String` in T's home module (§2.3).
     E0820,
     /// Exported `main` has an illegal shape (§8.5).
     E0830,
@@ -197,12 +203,14 @@ impl Code {
             Code::E0410 => "E0410",
             Code::E0411 => "E0411",
             Code::E0412 => "E0412",
+            Code::E0413 => "E0413",
             Code::E0501 => "E0501",
             Code::E0502 => "E0502",
             Code::E0601 => "E0601",
             Code::E0631 => "E0631",
             Code::E0632 => "E0632",
             Code::E0633 => "E0633",
+            Code::E0634 => "E0634",
             Code::E0711 => "E0711",
             Code::E0712 => "E0712",
             Code::E0713 => "E0713",
@@ -210,6 +218,7 @@ impl Code {
             Code::E0801 => "E0801",
             Code::E0802 => "E0802",
             Code::E0803 => "E0803",
+            Code::E0804 => "E0804",
             Code::E0810 => "E0810",
             Code::E0811 => "E0811",
             Code::E0820 => "E0820",

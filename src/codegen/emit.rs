@@ -8,7 +8,10 @@ use crate::ast::{
     FunctionDecl, IfExpr, Import, ImportKind, ImportItem, LambdaParam, LetDecl, LetLhs, Module,
     PipeOp, RecordItem, TemplateTag, TypeAdtDecl, UnaryOp,
 };
-use crate::check::{CallProtocol, CallProtocols, import_binding_name};
+use crate::check::{
+    ArithDomain, ArithDomains, ArithOpTargets, CallProtocol, CallProtocols, TemplateToStrings,
+    ToBoolTargets, import_binding_name,
+};
 
 use super::match_emit::{bind_pattern, js_ident, js_string, match_condition};
 use super::runtime_path::{
@@ -68,6 +71,14 @@ pub struct EmitInput<'a> {
     pub output_path: &'a Path,
     pub module: &'a Module,
     pub protocols: &'a CallProtocols,
+    /// Numeric arithmetic Ok domains (span start → domain) for bounds checks.
+    pub arith_domains: &'a ArithDomains,
+    /// Operator spans → type-directed overload targets (R-ARITH-OVERLOAD).
+    pub arith_op_targets: &'a ArithOpTargets,
+    /// Untagged template holes → `toString` targets (R-TEMPLATE-TOSTRING).
+    pub template_to_strings: &'a TemplateToStrings,
+    /// Operand spans → `toBool` targets (R-TOBOOL).
+    pub to_bool_targets: &'a ToBoolTargets,
     /// path_key → output `.mjs` path for user modules.
     pub user_module_outputs: &'a HashMap<String, PathBuf>,
     /// Runtime layout (copied under out).
@@ -111,6 +122,10 @@ pub struct BuildModule<'a> {
     pub source_path: PathBuf,
     pub module: &'a Module,
     pub protocols: &'a CallProtocols,
+    pub arith_domains: &'a ArithDomains,
+    pub arith_op_targets: &'a ArithOpTargets,
+    pub template_to_strings: &'a TemplateToStrings,
+    pub to_bool_targets: &'a ToBoolTargets,
 }
 
 /// Emit every module under `out_dir` and copy runtime. Does **not** typecheck.
@@ -154,6 +169,10 @@ pub fn build_program(input: BuildProgramInput<'_>) -> Result<BuildOutput, EmitEr
             output_path: &output_path,
             module: m.module,
             protocols: m.protocols,
+            arith_domains: m.arith_domains,
+            arith_op_targets: m.arith_op_targets,
+            template_to_strings: m.template_to_strings,
+            to_bool_targets: m.to_bool_targets,
             user_module_outputs: &user_module_outputs,
             runtime: &runtime,
         })?;
@@ -251,6 +270,10 @@ fn copy_sibling_mjs_shims(
 struct Emitter<'a> {
     module: &'a Module,
     protocols: &'a CallProtocols,
+    arith_domains: &'a ArithDomains,
+    arith_op_targets: &'a ArithOpTargets,
+    template_to_strings: &'a TemplateToStrings,
+    to_bool_targets: &'a ToBoolTargets,
     output_path: PathBuf,
     source_path: PathBuf,
     user_module_outputs: &'a HashMap<String, PathBuf>,
@@ -265,6 +288,10 @@ struct Emitter<'a> {
     in_tail_loop: bool,
     // ADT shape field labels for constructor-spread emission.
     shape_fields: HashMap<String, Vec<String>>,
+    /// Synthetic imports for template `toString` (module path → JS alias).
+    to_string_imports: HashMap<String, String>,
+    /// How many functions with each name already emitted (overload mangling).
+    fn_overload_counts: HashMap<String, u32>,
 }
 
 impl<'a> Emitter<'a> {
@@ -292,6 +319,10 @@ impl<'a> Emitter<'a> {
         Emitter {
             module: input.module,
             protocols: input.protocols,
+            arith_domains: input.arith_domains,
+            arith_op_targets: input.arith_op_targets,
+            template_to_strings: input.template_to_strings,
+            to_bool_targets: input.to_bool_targets,
             output_path: input.output_path.to_path_buf(),
             source_path: input.source_path.to_path_buf(),
             user_module_outputs: input.user_module_outputs,
@@ -301,7 +332,18 @@ impl<'a> Emitter<'a> {
             current_params: Vec::new(),
             in_tail_loop: false,
             shape_fields,
+            to_string_imports: HashMap::new(),
+            fn_overload_counts: HashMap::new(),
         }
+    }
+
+    fn arith_domain_arg(&self, span_start: u32) -> String {
+        let domain = self
+            .arith_domains
+            .get(&span_start)
+            .copied()
+            .unwrap_or(ArithDomain::Int);
+        format!("\"{}\"", domain.as_str())
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -346,6 +388,19 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // Synthetic imports for template-hole toString (collected during body emit).
+        let mut ts_imports = String::new();
+        let mut paths: Vec<_> = self.to_string_imports.keys().cloned().collect();
+        paths.sort();
+        for module_path in paths {
+            let alias = self.to_string_imports[&module_path].clone();
+            let spec = self.import_spec_for_module_path(&module_path)?;
+            ts_imports.push_str(&format!(
+                "import * as {alias} from {};\n",
+                js_string(&spec)
+            ));
+        }
+
         let mut out = String::new();
         // Runtime import (helpers + prelude ctors).
         let rt = runtime_path::import_path_to_runtime(
@@ -357,10 +412,66 @@ impl<'a> Emitter<'a> {
             "import * as __ono from {};\n",
             js_string(&rt)
         ));
-        out.push_str("const { Some, None, Ok, Err, string: __template } = __ono;\n");
+        out.push_str(
+            "const { Some, None, Ok, Err, Overflow, DivisionByZero, string: __template } = __ono;\n",
+        );
         out.push('\n');
+        out.push_str(&ts_imports);
         out.push_str(&body);
         Ok(out)
+    }
+
+    /// Resolve a package/module path key to a relative ESM import specifier.
+    fn import_spec_for_module_path(&self, module_path: &str) -> Result<String, EmitError> {
+        if let Some(rest) = module_path.strip_prefix("std/") {
+            let pkg = format!("std/{rest}");
+            let std_on_graph = self.user_module_outputs.contains_key(&pkg)
+                || self.user_module_outputs.keys().any(|k| {
+                    k.ends_with(&format!("/{pkg}.ono")) || k.ends_with(&format!("{pkg}.ono"))
+                });
+            if std_on_graph {
+                if let Some(out) = self.user_module_outputs.get(&pkg) {
+                    return Ok(runtime_path::import_path_between(&self.output_path, out));
+                }
+                // Fall through to runtime copy when graph key shape differs.
+            }
+            return Ok(runtime_path::import_path_to_runtime(
+                &self.output_path,
+                &self.runtime.out_runtime,
+                &pkg,
+            ));
+        }
+        if let Some(out) = self.user_module_outputs.get(module_path) {
+            return Ok(runtime_path::import_path_between(&self.output_path, out));
+        }
+        // Suffix match (absolute path keys).
+        if let Some((_, out)) = self.user_module_outputs.iter().find(|(k, _)| {
+            k.ends_with(module_path) || module_path.ends_with(k.as_str())
+        }) {
+            return Ok(runtime_path::import_path_between(&self.output_path, out));
+        }
+        Err(EmitError::new(format!(
+            "internal: no emit target for template toString module `{module_path}`"
+        )))
+    }
+
+    fn ensure_to_string_alias(&mut self, module_path: &str) -> String {
+        if let Some(a) = self.to_string_imports.get(module_path) {
+            return a.clone();
+        }
+        let raw = module_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(module_path)
+            .trim_end_matches(".ono");
+        let stem: String = raw
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let alias = format!("__ts_{stem}");
+        self.to_string_imports
+            .insert(module_path.to_string(), alias.clone());
+        alias
     }
 
     fn emit_import(&self, imp: &Import) -> Result<String, EmitError> {
@@ -492,10 +603,21 @@ impl<'a> Emitter<'a> {
                     // Always tag nullary ctors (including single-ctor ADTs) so
                     // match and host shims share one representation.
                     let _ = multi;
-                    out.push_str(&format!(
-                        "{export}const {name} = __ono.nullaryCtor({});\n",
-                        js_string(&ctor.name.name)
-                    ));
+                    // Prelude already binds Some/None/Ok/Err/Overflow/DivisionByZero
+                    // from __ono — re-export that binding instead of redeclaring.
+                    if matches!(
+                        ctor.name.name.as_str(),
+                        "Some" | "None" | "Ok" | "Err" | "Overflow" | "DivisionByZero"
+                    ) {
+                        if adt.export {
+                            out.push_str(&format!("export {{ {name} }};\n"));
+                        }
+                    } else {
+                        out.push_str(&format!(
+                            "{export}const {name} = __ono.nullaryCtor({});\n",
+                            js_string(&ctor.name.name)
+                        ));
+                    }
                 }
                 CtorKind::Payload(_) => {
                     out.push_str(&format!(
@@ -553,7 +675,17 @@ impl<'a> Emitter<'a> {
     fn emit_function(&mut self, f: &FunctionDecl) -> String {
         let export = if f.export { "export " } else { "" };
         let async_kw = if f.is_async { "async " } else { "" };
-        let name = js_ident(&f.name.name);
+        // R-ARITH-OVERLOAD: same source name may emit as `add`, `add$1`, …
+        let idx = *self.fn_overload_counts.get(&f.name.name).unwrap_or(&0);
+        *self
+            .fn_overload_counts
+            .entry(f.name.name.clone())
+            .or_insert(0) += 1;
+        let name = if idx == 0 {
+            js_ident(&f.name.name)
+        } else {
+            format!("{}${}", js_ident(&f.name.name), idx)
+        };
         let params: Vec<String> = f
             .params
             .iter()
@@ -899,8 +1031,10 @@ impl<'a> Emitter<'a> {
             ExprKind::Block(b) => self.emit_block_expr(b),
             ExprKind::If(ifx) => self.emit_if_expr(ifx),
             ExprKind::Match { scrutinee, arms, .. } => self.emit_match_expr(scrutinee, arms),
-            ExprKind::Binary { op, lhs, rhs } => self.emit_binary(*op, lhs, rhs),
-            ExprKind::Unary { op, operand } => self.emit_unary(*op, operand),
+            ExprKind::Binary { op, lhs, rhs } => {
+                self.emit_binary(expr.span, *op, lhs, rhs)
+            }
+            ExprKind::Unary { op, operand } => self.emit_unary(expr.span, *op, operand),
             ExprKind::Pipe { op, subject, stage } => self.emit_pipe(*op, subject, stage),
             ExprKind::Propagate(inner) => self.emit_propagate(inner),
             ExprKind::Ternary {
@@ -1160,25 +1294,84 @@ impl<'a> Emitter<'a> {
         format!("(() => {{\n{stmts}}})()")
     }
 
-    fn emit_binary(&mut self, op: BinaryOp, lhs: &Expr, rhs: &Expr) -> String {
+    fn emit_binary(
+        &mut self,
+        span: crate::diag::Span,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) -> String {
         let l = self.emit_expr(lhs);
         let r = self.emit_expr(rhs);
+        let span_key = (span.start, span.end);
+        // Type-directed overload (R-OP-OVERLOAD): user/local methods, or
+        // language-scalar intrinsics (std/* / structural eq).
+        if let Some(target) = self.arith_op_targets.get(&span_key) {
+            let call = if target.local {
+                let name = if target.overload_index == 0 {
+                    target.method.clone()
+                } else {
+                    format!("{}${}", target.method, target.overload_index)
+                };
+                format!("{name}(({l}), ({r}))")
+            } else if target.module_path.is_empty() {
+                // Structural `eq` fallback for comparable ADTs/records.
+                format!("__ono.eq(({l}), ({r}))")
+            } else {
+                // Std / user packages: call protocol exports (shim implementations).
+                // Overload index selects mangled name (`add`, `add$1`, …).
+                let name = if target.overload_index == 0 {
+                    target.method.clone()
+                } else {
+                    format!("{}${}", target.method, target.overload_index)
+                };
+                let alias = self.ensure_to_string_alias(&target.module_path);
+                format!("{alias}.{name}(({l}), ({r}))")
+            };
+            return if target.invert {
+                format!("(!({call}))")
+            } else {
+                call
+            };
+        }
         match op {
-            // Int-checked when both operands are safe integers; else JS number ops
-            // (Float). Overflow panics for Int domain (R-M6 / §3.1).
-            BinaryOp::Add => format!("__ono.numAdd(({l}), ({r}))"),
-            BinaryOp::Sub => format!("__ono.numSub(({l}), ({r}))"),
-            BinaryOp::Mul => format!("__ono.numMul(({l}), ({r}))"),
-            BinaryOp::Div => format!("__ono.numDiv(({l}), ({r}))"),
-            BinaryOp::Rem => format!("__ono.numRem(({l}), ({r}))"),
+            // Fallback when no target was recorded (should be rare after typecheck).
+            BinaryOp::Add => {
+                let d = self.arith_domain_arg(span.start);
+                format!("__ono.numAdd(({l}), ({r}), {d})")
+            }
+            BinaryOp::Sub => {
+                let d = self.arith_domain_arg(span.start);
+                format!("__ono.numSub(({l}), ({r}), {d})")
+            }
+            BinaryOp::Mul => {
+                let d = self.arith_domain_arg(span.start);
+                format!("__ono.numMul(({l}), ({r}), {d})")
+            }
+            BinaryOp::Div => {
+                let d = self.arith_domain_arg(span.start);
+                format!("__ono.numDiv(({l}), ({r}), {d})")
+            }
+            BinaryOp::Rem => {
+                let d = self.arith_domain_arg(span.start);
+                format!("__ono.numRem(({l}), ({r}), {d})")
+            }
             BinaryOp::Lt => format!("(({l}) < ({r}))"),
             BinaryOp::Le => format!("(({l}) <= ({r}))"),
             BinaryOp::Gt => format!("(({l}) > ({r}))"),
             BinaryOp::Ge => format!("(({l}) >= ({r}))"),
             BinaryOp::Eq => format!("__ono.eq(({l}), ({r}))"),
             BinaryOp::Ne => format!("(!__ono.eq(({l}), ({r})))"),
-            BinaryOp::And => format!("(({l}) && ({r}))"),
-            BinaryOp::Or => format!("(({l}) || ({r}))"),
+            BinaryOp::And => {
+                let lb = self.emit_to_bool_operand(lhs, &l);
+                let rb = self.emit_to_bool_operand(rhs, &r);
+                format!("(({lb}) && ({rb}))")
+            }
+            BinaryOp::Or => {
+                let lb = self.emit_to_bool_operand(lhs, &l);
+                let rb = self.emit_to_bool_operand(rhs, &r);
+                format!("(({lb}) || ({rb}))")
+            }
             BinaryOp::Coalesce => {
                 let t = self.fresh("c");
                 format!(
@@ -1188,11 +1381,53 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn emit_unary(&mut self, op: UnaryOp, operand: &Expr) -> String {
+    /// Wrap an already-emitted operand with `toBool` when required (R-TOBOOL).
+    fn emit_to_bool_operand(&mut self, operand: &Expr, emitted: &str) -> String {
+        let key = (operand.span.start, operand.span.end);
+        let Some(target) = self.to_bool_targets.get(&key) else {
+            return emitted.to_string();
+        };
+        if target.identity {
+            return emitted.to_string();
+        }
+        if target.local {
+            return format!("toBool({emitted})");
+        }
+        let alias = self.ensure_to_string_alias(&target.module_path);
+        format!("{alias}.toBool({emitted})")
+    }
+
+    fn emit_unary(&mut self, span: crate::diag::Span, op: UnaryOp, operand: &Expr) -> String {
         let e = self.emit_expr(operand);
         match op {
-            UnaryOp::Not => format!("(!({e}))"),
-            UnaryOp::Neg => format!("__ono.numNeg(({e}))"),
+            UnaryOp::Not => {
+                let b = self.emit_to_bool_operand(operand, &e);
+                format!("(!({b}))")
+            }
+            UnaryOp::Neg => {
+                let key = (span.start, span.end);
+                if let Some(target) = self.arith_op_targets.get(&key) {
+                    if target.local {
+                        let name = if target.overload_index == 0 {
+                            target.method.clone()
+                        } else {
+                            format!("{}${}", target.method, target.overload_index)
+                        };
+                        return format!("{name}({e})");
+                    }
+                    if !target.module_path.is_empty() {
+                        let name = if target.overload_index == 0 {
+                            target.method.clone()
+                        } else {
+                            format!("{}${}", target.method, target.overload_index)
+                        };
+                        let alias = self.ensure_to_string_alias(&target.module_path);
+                        return format!("{alias}.{name}({e})");
+                    }
+                }
+                // Literal `-n` — bare number, not Result.
+                format!("(-({e}))")
+            }
         }
     }
 
@@ -1312,8 +1547,27 @@ impl<'a> Emitter<'a> {
         let mut parts = Vec::new();
         parts.push(js_string(&t.head.value));
         let mut holes = Vec::new();
+        let untagged = t.tag.is_none();
         for (hole, text) in &t.rest {
-            holes.push(self.emit_expr(hole));
+            let raw = self.emit_expr(hole);
+            let hole_js = if untagged {
+                // R-TEMPLATE-TOSTRING: hole is `toString(of: value)`.
+                if let Some(target) = self.template_to_strings.get(&hole.span.start) {
+                    if target.local {
+                        format!("toString({raw})")
+                    } else {
+                        let alias = self.ensure_to_string_alias(&target.module_path);
+                        format!("{alias}.toString({raw})")
+                    }
+                } else {
+                    // Typecheck should have recorded every legal hole; identity
+                    // only for residual Never / unsolved paths.
+                    raw
+                }
+            } else {
+                raw
+            };
+            holes.push(hole_js);
             parts.push(js_string(&text.value));
         }
         let parts_js = format!("__ono.list([{}])", parts.join(", "));

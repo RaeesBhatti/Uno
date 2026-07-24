@@ -166,10 +166,13 @@ pub enum CtorKind {
     Nullary,
 }
 
-/// §3.3 — a named constructor parameter, `w: Float`.
+/// §3.3 — a named constructor parameter, `w: Float` or `private items: List<T>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CtorField {
     pub span: Span,
+    /// When true, only the defining module may construct with this field,
+    /// read it via `.`, or bind it in a pattern (R-PRIVATE-FIELD).
+    pub private: bool,
     pub name: LowerName,
     pub ty: TypeExpr,
 }
@@ -852,6 +855,120 @@ pub(crate) fn elide_return_else_in_module(module: &mut Module) {
     }
 }
 
+/// Rewrite pure match-arm conditionals to ternary for the span-erased AST gate
+/// (R-FMT-COND-ARM). Printer may emit ternary (fits) or early-return block
+/// (over budget); both normalize to the same ternary structure here.
+pub(crate) fn elide_pure_cond_arm_to_ternary_in_module(module: &mut Module) {
+    for decl in &mut module.decls {
+        match decl {
+            Decl::Function(f) => elide_pure_cond_arm_in_block(&mut f.body),
+            Decl::Test(t) => elide_pure_cond_arm_in_block(&mut t.body),
+            Decl::Let(l) => elide_pure_cond_arm_in_expr(&mut l.value),
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+        }
+    }
+}
+
+/// True when `expr` is legal as a ternary branch (no multi-step / produce /
+/// control-block body). Nested ternaries are allowed.
+pub(crate) fn is_ternary_branch_expr(expr: &Expr) -> bool {
+    !matches!(
+        expr.kind,
+        ExprKind::Block(_)
+            | ExprKind::If(_)
+            | ExprKind::Match { .. }
+            | ExprKind::Produce(_)
+            | ExprKind::Return(_)
+            | ExprKind::Panic(_)
+            | ExprKind::Assert(_)
+    )
+}
+
+/// If `block` is exactly one `produce e` item, return `e`.
+pub(crate) fn single_produce_payload(block: &Block) -> Option<&Expr> {
+    match block.items.as_slice() {
+        [BlockItem::Expr(e)] => match &e.kind {
+            ExprKind::Produce(inner) => Some(inner),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Pure conditional branches for R-FMT-COND-ARM: `(cond, then, else)` payloads
+/// without `produce` wrappers. Accepts ternary, dual-`produce` if/else, outer
+/// `produce if` packaging, single-item wrappers, and form-3 early-return blocks.
+pub(crate) fn pure_cond_arm_branches(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    match &expr.kind {
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } if is_ternary_branch_expr(then_branch) && is_ternary_branch_expr(else_branch) => {
+            Some((cond, then_branch, else_branch))
+        }
+        ExprKind::If(i) => pure_if_produce_branches(i),
+        ExprKind::Produce(inner) => pure_cond_arm_branches(inner),
+        ExprKind::Block(b) => pure_cond_arm_branches_in_block(b),
+        _ => None,
+    }
+}
+
+fn pure_if_produce_branches(i: &IfExpr) -> Option<(&Expr, &Expr, &Expr)> {
+    let then_p = single_produce_payload(&i.then)?;
+    let ElseBranch::Block(eb) = i.else_.as_ref()? else {
+        return None;
+    };
+    let else_p = single_produce_payload(eb)?;
+    if is_ternary_branch_expr(then_p) && is_ternary_branch_expr(else_p) {
+        Some((&i.cond, then_p, else_p))
+    } else {
+        None
+    }
+}
+
+fn pure_cond_arm_branches_in_block(b: &Block) -> Option<(&Expr, &Expr, &Expr)> {
+    match b.items.as_slice() {
+        [BlockItem::Expr(e)] => pure_cond_arm_branches(e),
+        // Form 3 after else-elision: `if (c) { produce T }` then `produce E`.
+        [BlockItem::Expr(if_e), BlockItem::Expr(prod_e)] => {
+            let ExprKind::If(i) = &if_e.kind else {
+                return None;
+            };
+            if i.else_.is_some() {
+                return None;
+            }
+            let then_p = single_produce_payload(&i.then)?;
+            let ExprKind::Produce(else_p) = &prod_e.kind else {
+                return None;
+            };
+            if is_ternary_branch_expr(then_p) && is_ternary_branch_expr(else_p) {
+                Some((&i.cond, then_p, else_p))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Bare (or single-wrapper) always-exit `if` for match-arm form-3 rewrite.
+/// Multi-item blocks are left to ordinary block emission.
+pub(crate) fn bare_match_arm_early_return_if(expr: &Expr) -> Option<&IfExpr> {
+    match &expr.kind {
+        ExprKind::If(i) if if_both_arms_always_exit(i) => Some(i),
+        ExprKind::Produce(inner) => match &inner.kind {
+            ExprKind::If(i) if if_both_arms_always_exit(i) => Some(i),
+            _ => None,
+        },
+        ExprKind::Block(b) => match b.items.as_slice() {
+            [BlockItem::Expr(e)] => bare_match_arm_early_return_if(e),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Rewrite `label: name` call args to bare `name` when `name` is a variable
 /// equal to the label (R-ARG-PUN). Matches formatter output for the span-erased
 /// AST gate.
@@ -1178,6 +1295,247 @@ fn elide_early_return_in_expr_if(i: &mut IfExpr) {
         Some(ElseBranch::Block(b)) => elide_early_return_in_block(b),
         Some(ElseBranch::If(n)) => elide_early_return_in_expr_if(n),
         None => {}
+    }
+}
+
+fn elide_pure_cond_arm_in_block(block: &mut Block) {
+    for item in &mut block.items {
+        match item {
+            BlockItem::Let(l) => elide_pure_cond_arm_in_expr(&mut l.value),
+            BlockItem::Expr(e) => elide_pure_cond_arm_in_expr(e),
+        }
+    }
+}
+
+fn elide_pure_cond_arm_in_expr(expr: &mut Expr) {
+    // Recurse first so nested pure forms collapse before parent decisions.
+    match &mut expr.kind {
+        ExprKind::Block(b) => elide_pure_cond_arm_in_block(b),
+        ExprKind::If(i) => {
+            elide_pure_cond_arm_in_expr(&mut i.cond);
+            elide_pure_cond_arm_in_block(&mut i.then);
+            match &mut i.else_ {
+                Some(ElseBranch::Block(b)) => elide_pure_cond_arm_in_block(b),
+                Some(ElseBranch::If(n)) => elide_pure_cond_arm_in_expr_if_nested_pure(n),
+                None => {}
+            }
+        }
+        ExprKind::Match { scrutinee, arms, .. } => {
+            elide_pure_cond_arm_in_expr(scrutinee);
+            for arm in arms {
+                elide_pure_cond_arm_in_expr(&mut arm.body);
+                if let Some(g) = &mut arm.guard {
+                    elide_pure_cond_arm_in_expr(g);
+                }
+            }
+        }
+        ExprKind::Lambda { body, .. } => elide_pure_cond_arm_in_expr(body),
+        ExprKind::Call { callee, args } => {
+            elide_pure_cond_arm_in_expr(callee);
+            for a in args {
+                match a {
+                    Arg::Labeled { value, .. } | Arg::Bare(value) | Arg::Spread(value) => {
+                        elide_pure_cond_arm_in_expr(value)
+                    }
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
+            elide_pure_cond_arm_in_expr(lhs);
+            elide_pure_cond_arm_in_expr(rhs);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            elide_pure_cond_arm_in_expr(cond);
+            elide_pure_cond_arm_in_expr(then_branch);
+            elide_pure_cond_arm_in_expr(else_branch);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Propagate(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
+        | ExprKind::Panic(operand)
+        | ExprKind::Assert(operand)
+        | ExprKind::Inspect(operand) => elide_pure_cond_arm_in_expr(operand),
+        ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
+            elide_pure_cond_arm_in_expr(base)
+        }
+        ExprKind::Record(items) => {
+            for it in items {
+                match it {
+                    RecordItem::Field { value, .. } | RecordItem::Spread(value) => {
+                        elide_pure_cond_arm_in_expr(value)
+                    }
+                }
+            }
+        }
+        ExprKind::List(elems) => {
+            for e in elems {
+                elide_pure_cond_arm_in_expr(e);
+            }
+        }
+        ExprKind::Template(t) => {
+            for (hole, _) in &mut t.rest {
+                elide_pure_cond_arm_in_expr(hole);
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(ternary) = take_pure_cond_as_ternary(expr) {
+        *expr = ternary;
+    }
+}
+
+fn elide_pure_cond_arm_in_expr_if_nested_pure(i: &mut IfExpr) {
+    elide_pure_cond_arm_in_expr(&mut i.cond);
+    elide_pure_cond_arm_in_block(&mut i.then);
+    match &mut i.else_ {
+        Some(ElseBranch::Block(b)) => elide_pure_cond_arm_in_block(b),
+        Some(ElseBranch::If(n)) => elide_pure_cond_arm_in_expr_if_nested_pure(n),
+        None => {}
+    }
+}
+
+/// If `expr` is a pure conditional (if/else produce, form-3 block, produce-if,
+/// or already-ternary is left alone), return an owned ternary expression.
+fn take_pure_cond_as_ternary(expr: &mut Expr) -> Option<Expr> {
+    // Already ternary: nothing to rewrite at this node.
+    if matches!(expr.kind, ExprKind::Ternary { .. }) {
+        return None;
+    }
+    // Use shared classifier first (borrows).
+    if pure_cond_arm_branches(expr).is_none() {
+        return None;
+    }
+    match &mut expr.kind {
+        ExprKind::If(i) => take_pure_if_as_ternary(i),
+        ExprKind::Produce(inner) => take_pure_cond_as_ternary(inner),
+        ExprKind::Block(b) => take_pure_block_as_ternary(b),
+        _ => None,
+    }
+}
+
+fn take_pure_if_as_ternary(i: &mut IfExpr) -> Option<Expr> {
+    let then_p = single_produce_payload(&i.then)?;
+    let ElseBranch::Block(eb) = i.else_.as_ref()? else {
+        return None;
+    };
+    let else_p = single_produce_payload(eb)?;
+    if !is_ternary_branch_expr(then_p) || !is_ternary_branch_expr(else_p) {
+        return None;
+    }
+    let cond = std::mem::replace(
+        &mut i.cond,
+        Box::new(Expr {
+            span: dummy_span(),
+            kind: ExprKind::Bool(false),
+        }),
+    );
+    let then_block = std::mem::replace(
+        &mut i.then,
+        Block {
+            span: dummy_span(),
+            items: vec![],
+        },
+    );
+    let else_branch = i.else_.take()?;
+    let ElseBranch::Block(else_block) = else_branch else {
+        return None;
+    };
+    let then_inner = take_single_produce_owned(then_block)?;
+    let else_inner = take_single_produce_owned(else_block)?;
+    Some(Expr {
+        span: dummy_span(),
+        kind: ExprKind::Ternary {
+            cond,
+            then_branch: Box::new(then_inner),
+            else_branch: Box::new(else_inner),
+        },
+    })
+}
+
+fn take_pure_block_as_ternary(b: &mut Block) -> Option<Expr> {
+    match b.items.as_mut_slice() {
+        [BlockItem::Expr(e)] => take_pure_cond_as_ternary(e),
+        [BlockItem::Expr(if_e), BlockItem::Expr(prod_e)] => {
+            let ExprKind::If(i) = &mut if_e.kind else {
+                return None;
+            };
+            if i.else_.is_some() {
+                return None;
+            }
+            let then_p = single_produce_payload(&i.then)?;
+            let ExprKind::Produce(_) = &prod_e.kind else {
+                return None;
+            };
+            if !is_ternary_branch_expr(then_p) {
+                return None;
+            }
+            // Validate else payload purity before taking.
+            let else_inner_ref = match &prod_e.kind {
+                ExprKind::Produce(inner) if is_ternary_branch_expr(inner) => inner,
+                _ => return None,
+            };
+            let _ = else_inner_ref;
+            let cond = std::mem::replace(
+                &mut i.cond,
+                Box::new(Expr {
+                    span: dummy_span(),
+                    kind: ExprKind::Bool(false),
+                }),
+            );
+            let then_block = std::mem::replace(
+                &mut i.then,
+                Block {
+                    span: dummy_span(),
+                    items: vec![],
+                },
+            );
+            let then_inner = take_single_produce_owned(then_block)?;
+            let else_inner = match std::mem::replace(
+                &mut prod_e.kind,
+                ExprKind::Bool(false),
+            ) {
+                ExprKind::Produce(inner) => *inner,
+                _ => return None,
+            };
+            Some(Expr {
+                span: dummy_span(),
+                kind: ExprKind::Ternary {
+                    cond,
+                    then_branch: Box::new(then_inner),
+                    else_branch: Box::new(else_inner),
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+fn take_single_produce_owned(block: Block) -> Option<Expr> {
+    match block.items.as_slice() {
+        [BlockItem::Expr(e)] => match &e.kind {
+            ExprKind::Produce(_) => {}
+            _ => return None,
+        },
+        _ => return None,
+    }
+    match block.items.into_iter().next() {
+        Some(BlockItem::Expr(e)) => match e.kind {
+            ExprKind::Produce(inner) => Some(*inner),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

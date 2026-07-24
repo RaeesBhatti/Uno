@@ -16,11 +16,16 @@ use super::env::{
 };
 use super::error;
 use super::exhaust::{self, ExhaustCtx, ExhaustResult};
-use super::fixed_width::{self, FixedWidthLits};
+use super::arith_overload::{self, ArithOpTarget, ArithOpTargets};
+use super::fixed_width::{self, ArithDomain, ArithDomains, FixedWidthLits};
+use super::flow::{self, IntFact};
 use super::modules::{self, ModuleGraph};
 use super::stdlib;
+use super::to_bool::{self, ToBoolTarget, ToBoolTargets};
+use super::to_string::{self, TemplateToString, TemplateToStrings};
 use super::ty::{
-    self, AbstractInfo, AbstractTable, AdtInfo, AdtTable, CtorInfo, CtorShape, Type, Unifier,
+    self, AbstractInfo, AbstractTable, AdtInfo, AdtTable, CtorInfo, CtorShape, ShapeField, Type,
+    Unifier,
     storage_holds_anonymous_record,
 };
 use super::{TypeAtEntry, TypeInfo};
@@ -46,6 +51,14 @@ pub struct Checker<'a> {
     pub type_entries: Vec<TypeAtEntry>,
     /// Int literals coerced to fixed-width types (span start → ctor name).
     pub fixed_width_lits: FixedWidthLits,
+    /// Numeric arithmetic Ok domains (span start → domain) for codegen bounds.
+    pub arith_domains: ArithDomains,
+    /// Operator spans → resolved overload targets (R-ARITH-OVERLOAD).
+    pub arith_op_targets: ArithOpTargets,
+    /// Untagged template holes → resolved `toString` targets (R-TEMPLATE-TOSTRING).
+    pub template_to_strings: TemplateToStrings,
+    /// Operand spans → resolved `toBool` targets (R-TOBOOL).
+    pub to_bool_targets: ToBoolTargets,
     pub builtins: &'a HashMap<String, ModuleBinding>,
     /// Expected error type for `?` propagation (from enclosing Result/Task).
     pub prop_err: Option<Type>,
@@ -66,6 +79,9 @@ pub struct Checker<'a> {
     /// When > 0, unbound named types in type expressions are treated as
     /// opaque foreign types (§12.2 trusted extern surface) rather than E0300.
     pub extern_type_depth: usize,
+    /// Path-sensitive facts about integer bindings (R-FLOW-REFINE).
+    /// Each frame is a nested `if`/`else` (or ternary) refinement scope.
+    path_facts: Vec<HashMap<String, IntFact>>,
 }
 
 impl<'a> Checker<'a> {
@@ -98,6 +114,10 @@ impl<'a> Checker<'a> {
             protocols: CallProtocols::new(),
             type_entries: Vec::new(),
             fixed_width_lits: FixedWidthLits::new(),
+            arith_domains: ArithDomains::new(),
+            arith_op_targets: ArithOpTargets::new(),
+            template_to_strings: TemplateToStrings::new(),
+            to_bool_targets: ToBoolTargets::new(),
             builtins,
             prop_err: None,
             return_ty: None,
@@ -105,11 +125,266 @@ impl<'a> Checker<'a> {
             match_depth: 0,
             in_async: false,
             extern_type_depth: 0,
+            path_facts: Vec::new(),
         }
     }
 
     fn emit(&mut self, d: Diagnostic) {
         self.diagnostics.push(d);
+    }
+
+    fn with_path_facts<R>(
+        &mut self,
+        facts: HashMap<String, IntFact>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let pushed = !facts.is_empty();
+        if pushed {
+            self.path_facts.push(facts);
+        }
+        let r = f(self);
+        if pushed {
+            self.path_facts.pop();
+        }
+        r
+    }
+
+    /// Type-directed resolution of binary operators on the overload protocol
+    /// (R-ARITH-OVERLOAD / R-OP-OVERLOAD): arith, `String+String`, `==`/`!=`,
+    /// and ordering.
+    fn resolve_binary_arith(
+        &mut self,
+        span: Span,
+        op: BinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        lt: &Type,
+        rt: &Type,
+    ) -> Option<Type> {
+        let method = arith_overload::binary_method(op)?;
+        let invert = arith_overload::op_inverts(op);
+
+        // Soft-default free vars: prefer Int for numeric/order; String if the
+        // other side is already String (concat / string compare).
+        let mut lt = lt.clone();
+        let mut rt = rt.clone();
+        if matches!(lt, Type::Var(_)) {
+            if matches!(rt, Type::String) {
+                self.expect(lhs.span, &Type::String, &lt);
+                lt = Type::String;
+            } else if !matches!(rt, Type::Bool) {
+                self.expect(lhs.span, &Type::Int, &lt);
+                lt = Type::Int;
+            }
+        }
+        if matches!(rt, Type::Var(_)) {
+            if matches!(lt, Type::String) {
+                self.expect(rhs.span, &Type::String, &rt);
+                rt = Type::String;
+            } else if !matches!(lt, Type::Bool) {
+                self.expect(rhs.span, &Type::Int, &rt);
+                rt = Type::Int;
+            }
+        }
+
+        let homes = arith_overload::binary_search_homes(&lt, &rt, &self.home);
+        let mut matches: Vec<(ArithOpTarget, Type)> = Vec::new();
+
+        for home in &homes {
+            self.collect_arith_matches(
+                method,
+                &[lt.clone(), rt.clone()],
+                home,
+                invert,
+                &mut matches,
+            );
+        }
+
+        if matches.is_empty() {
+            for io in arith_overload::intrinsic_op_overloads() {
+                if io.method != method {
+                    continue;
+                }
+                let Some(right_ty) = &io.right else {
+                    continue;
+                };
+                if self.types_compatible(&io.left, &lt)
+                    && self.types_compatible(right_ty, &rt)
+                {
+                    let local = io.home == self.home;
+                    matches.push((
+                        ArithOpTarget {
+                            module_path: io.home.into(),
+                            method: method.into(),
+                            overload_index: 0,
+                            local,
+                            invert,
+                        },
+                        io.ret.clone(),
+                    ));
+                }
+            }
+            matches.dedup_by(|a, b| {
+                a.0.module_path == b.0.module_path
+                    && a.0.method == b.0.method
+                    && a.0.invert == b.0.invert
+                    && type_display_key(&a.1) == type_display_key(&b.1)
+            });
+        }
+
+        // Structural `==` / `!=` for comparable composite types (records/ADTs)
+        // when no home `eq` overload exists. Incomparable → E0810; mismatch → E0402.
+        if matches.is_empty() && matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            if self
+                .unifier
+                .unify(&lt, &rt, &self.home, &self.abstracts)
+                .is_ok()
+            {
+                let unified = self.prune(&lt);
+                match comparable::check_comparable(
+                    &unified,
+                    &self.unifier,
+                    &self.home,
+                    &self.abstracts,
+                    &self.adts,
+                ) {
+                    Ok(()) => {
+                        self.arith_op_targets.insert(
+                            (span.start, span.end),
+                            ArithOpTarget {
+                                module_path: String::new(),
+                                method: "eq".into(),
+                                overload_index: 0,
+                                local: false,
+                                invert,
+                            },
+                        );
+                        return Some(Type::Bool);
+                    }
+                    Err(bad) => {
+                        self.emit(error::incomparable(span, &bad.ty, &bad.path));
+                        return Some(Type::Bool);
+                    }
+                }
+            } else {
+                self.emit(error::cannot_unify(span, &lt, &rt));
+                return Some(Type::Bool);
+            }
+        }
+
+        match matches.len() {
+            0 => None,
+            1 => {
+                let (target, ret) = matches.pop().unwrap();
+                if let Type::Named { name, args, .. } = self.prune(&ret) {
+                    if name == "Result" && args.len() == 2 {
+                        if let Some(domain) = ArithDomain::from_type(&args[0]) {
+                            self.arith_domains.insert(span.start, domain);
+                        }
+                    }
+                }
+                self.arith_op_targets.insert((span.start, span.end), target);
+                Some(ret)
+            }
+            _ => {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!(
+                        "ambiguous `{method}` for `{}` and `{}`: multiple matching overloads",
+                        type_display_key(&lt),
+                        type_display_key(&rt)
+                    ),
+                    hint: Some(
+                        "define only one overload for this pair on Home(left) or Home(right)"
+                            .into(),
+                    ),
+                });
+                Some(self.unifier.fresh_var())
+            }
+        }
+    }
+
+    fn collect_arith_matches(
+        &mut self,
+        method: &str,
+        arg_tys: &[Type],
+        home: &str,
+        invert: bool,
+        matches: &mut Vec<(ArithOpTarget, Type)>,
+    ) {
+        let local = home == self.home;
+        if local {
+            if let Some(vs) = self.env.lookup_values(method) {
+                let vs = vs.to_vec();
+                for b in vs {
+                    if let Some(ret) = arith_overload::binding_matches_args(
+                        &b,
+                        arg_tys,
+                        &mut self.unifier,
+                        &self.home,
+                        &self.abstracts,
+                    ) {
+                        matches.push((
+                            ArithOpTarget {
+                                module_path: home.into(),
+                                method: method.into(),
+                                overload_index: b.overload_index,
+                                local: true,
+                                invert,
+                            },
+                            ret,
+                        ));
+                    }
+                }
+            }
+        }
+        let overloads: Option<Vec<ValueBinding>> = self
+            .env
+            .module_by_path(home)
+            .and_then(|m| m.export_overloads(method).map(|s| s.to_vec()))
+            .or_else(|| {
+                self.builtins
+                    .get(home)
+                    .and_then(|m| m.export_overloads(method).map(|s| s.to_vec()))
+            });
+        if let Some(vs) = overloads {
+            for b in vs {
+                if let Some(ret) = arith_overload::binding_matches_args(
+                    &b,
+                    arg_tys,
+                    &mut self.unifier,
+                    &self.home,
+                    &self.abstracts,
+                ) {
+                    if matches.iter().any(|(t, _)| {
+                        t.module_path == home
+                            && t.method == method
+                            && t.overload_index == b.overload_index
+                    }) {
+                        continue;
+                    }
+                    matches.push((
+                        ArithOpTarget {
+                            module_path: home.into(),
+                            method: method.into(),
+                            overload_index: b.overload_index,
+                            local: false,
+                            invert,
+                        },
+                        ret,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Record Ok domain for codegen and build `Result<ok, ArithError>`.
+    fn arith_result_at(&mut self, span: Span, ok: Type) -> Type {
+        if let Some(domain) = ArithDomain::from_type(&ok) {
+            self.arith_domains.insert(span.start, domain);
+        }
+        Type::arith_result(ok)
     }
 
     /// Record a type for a source span (expression or binding).
@@ -237,7 +512,28 @@ impl<'a> Checker<'a> {
     }
 
     /// Emit E0410 when a function/lambda/extern result is a pure proposition.
+    ///
+    /// Exception: operator-protocol methods that must return `Bool`
+    /// (`toBool`, `eq`, `lt`, `le`, `gt`, `ge`) — R-TOBOOL / R-OP-OVERLOAD.
     fn reject_proposition_return(&mut self, span: Span, ret: &Type) {
+        self.reject_proposition_return_named(span, ret, None);
+    }
+
+    fn reject_proposition_return_named(
+        &mut self,
+        span: Span,
+        ret: &Type,
+        fn_name: Option<&str>,
+    ) {
+        if matches!(
+            fn_name,
+            Some("toBool" | "eq" | "lt" | "le" | "gt" | "ge")
+        ) {
+            let ret = self.prune(ret);
+            if matches!(ret, Type::Bool) {
+                return;
+            }
+        }
         if self.is_pure_proposition(ret) {
             self.emit(error::pure_proposition_return(span));
         }
@@ -646,7 +942,7 @@ impl<'a> Checker<'a> {
                                                         Type::Function {
                                                             params: fs
                                                                 .iter()
-                                                                .map(|(_, t)| t.clone())
+                                                                .map(|f| f.ty.clone())
                                                                 .collect(),
                                                             ret: Box::new(cb.result.clone()),
                                                         }
@@ -655,6 +951,7 @@ impl<'a> Checker<'a> {
                                             },
                                             protocol: cb.protocol.clone(),
                                             generics: cb.generics.clone(),
+                                            overload_index: 0,
                                         },
                                     );
                                 } else if let Some(tb) = mod_bind.type_exports.get(&n.name) {
@@ -722,7 +1019,11 @@ impl<'a> Checker<'a> {
                             self.emit(error::e0632_record_rest(f.ty.span));
                         }
                         let t = self.resolve_type(&f.ty, RestContext::TypeDeclRest);
-                        fs.push((f.name.name.clone(), t));
+                        fs.push(ShapeField {
+                            name: f.name.name.clone(),
+                            ty: t,
+                            private: f.private,
+                        });
                     }
                     CtorShape::Shape(fs)
                 }
@@ -775,8 +1076,8 @@ impl<'a> Checker<'a> {
                     },
                 ),
                 CtorShape::Shape(fs) => {
-                    let labels: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
-                    let pts: Vec<Type> = fs.iter().map(|(_, t)| t.clone()).collect();
+                    let labels: Vec<String> = fs.iter().map(|f| f.name.clone()).collect();
+                    let pts: Vec<Type> = fs.iter().map(|f| f.ty.clone()).collect();
                     let proto = CallProtocol::new(labels, pts.clone(), result_ty.clone(), true);
                     let vty = proto.positional_function_type();
                     (
@@ -803,6 +1104,7 @@ impl<'a> Checker<'a> {
                     ty: value_ty,
                     protocol,
                     generics: params.clone(),
+                    overload_index: 0,
                 },
             );
         }
@@ -954,7 +1256,7 @@ impl<'a> Checker<'a> {
                 .as_ref()
                 .map(|t| t.span)
                 .unwrap_or(f.name.span);
-            self.reject_proposition_return(span, &ret);
+            self.reject_proposition_return_named(span, &ret, Some(&f.name.name));
         }
         // R-NO-NULLARY-FN: no parameters ⇒ use `let` (except entry-point `main`).
         // Type-parameter-only functions (`empty<K, V>()`) are allowed — they are
@@ -968,14 +1270,29 @@ impl<'a> Checker<'a> {
         let protocol = CallProtocol::new(labels, param_types.clone(), ret.clone(), true);
         let ty = protocol.positional_function_type();
         self.record_binding(f.name.span, &f.name.name, &ty);
-        self.env.define_value(
+        let def = self.env.define_value(
             f.name.name.clone(),
             ValueBinding {
                 ty,
                 protocol: Some(protocol),
                 generics,
+                overload_index: 0,
             },
         );
+        if def == super::env::DefineValueResult::DuplicateSignature {
+            self.emit(Diagnostic {
+                code: Code::E0300,
+                span: f.name.span,
+                message: format!(
+                    "duplicate overload for `{}`: another declaration has the same parameter types",
+                    f.name.name
+                ),
+                hint: Some(
+                    "overloads are distinguished by type identity of parameters, not by name"
+                        .into(),
+                ),
+            });
+        }
     }
 
     fn declare_extern(&mut self, ext: &ast::ExternDecl) {
@@ -1000,16 +1317,32 @@ impl<'a> Checker<'a> {
                 param_types.push(self.resolve_type(&p.ty, RestContext::Flow));
             }
             let ret = self.resolve_type(&f.return_type, RestContext::Flow);
-            // R-NO-PROP applies to extern signatures too.
-            self.reject_proposition_return(f.return_type.span, &ret);
-            self.env.pop();
-            let protocol = CallProtocol::new(labels, param_types, ret.clone(), true);
-            let ty = protocol.positional_function_type();
-            let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
             let (name, name_span) = match &f.rename {
                 Some(r) => (r.name.clone(), r.span),
                 None => (f.foreign_name.name.clone(), f.foreign_name.span),
             };
+            // R-NO-PROP: protocol methods may return Bool (foreign or local name).
+            let protocol_name = f.foreign_name.name.as_str();
+            let is_bool_protocol = |n: &str| {
+                matches!(n, "toBool" | "eq" | "lt" | "le" | "gt" | "ge")
+                    || n.ends_with("Eq")
+                    || n.ends_with("Lt")
+                    || n.ends_with("Le")
+                    || n.ends_with("Gt")
+                    || n.ends_with("Ge")
+            };
+            let exempt = is_bool_protocol(protocol_name) || is_bool_protocol(name.as_str());
+            if !exempt {
+                self.reject_proposition_return_named(
+                    f.return_type.span,
+                    &ret,
+                    Some(&name),
+                );
+            }
+            self.env.pop();
+            let protocol = CallProtocol::new(labels, param_types, ret.clone(), true);
+            let ty = protocol.positional_function_type();
+            let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
             self.record_binding(name_span, &name, &ty);
             // Nullary externs are allowed (host kernels / decoder constants).
             self.env.define_value(
@@ -1018,7 +1351,7 @@ impl<'a> Checker<'a> {
                     ty,
                     protocol: Some(protocol),
                     generics,
-                },
+                 overload_index: 0, },
             );
         }
         self.extern_type_depth -= 1;
@@ -1066,15 +1399,21 @@ impl<'a> Checker<'a> {
                 ty,
                 protocol: None,
                 generics: vec![],
+                overload_index: 0,
             },
         );
     }
 
     fn check_function_body(&mut self, f: &FunctionDecl) {
-        let binding = self.env.lookup_value(&f.name.name).cloned();
-        let Some(binding) = binding else {
+        // Overload set for this name (must not use first overload for every body).
+        let overloads = self
+            .env
+            .lookup_values(&f.name.name)
+            .map(|vs| vs.to_vec())
+            .unwrap_or_default();
+        if overloads.is_empty() {
             return;
-        };
+        }
         self.env.push();
         for g in &f.generics {
             self.env.define_type(
@@ -1087,6 +1426,30 @@ impl<'a> Checker<'a> {
                 },
             );
         }
+        // Resolve param types with generics in scope, then select matching overload.
+        let decl_params: Vec<Type> = f
+            .params
+            .iter()
+            .map(|p| self.resolve_type(&p.ty, RestContext::Flow))
+            .collect();
+        let binding = overloads
+            .iter()
+            .find(|b| {
+                let Type::Function { params, .. } = &b.ty else {
+                    return false;
+                };
+                params.len() == decl_params.len()
+                    && params
+                        .iter()
+                        .zip(decl_params.iter())
+                        .all(|(a, b)| super::env::type_shape_eq(a, b))
+            })
+            .cloned()
+            .or_else(|| overloads.first().cloned());
+        let Some(binding) = binding else {
+            self.env.pop();
+            return;
+        };
         if let Some(proto) = &binding.protocol {
             for (param, ty) in f.params.iter().zip(proto.param_types.iter()) {
                 self.record_binding(param.label.span, &param.label.name, ty);
@@ -1096,6 +1459,7 @@ impl<'a> Checker<'a> {
                         ty: ty.clone(),
                         protocol: None,
                         generics: vec![],
+                        overload_index: 0,
                     },
                 );
             }
@@ -1154,7 +1518,11 @@ impl<'a> Checker<'a> {
             // (avoid duplicate E0410).
             if f.return_type.is_none() {
                 let sealed = self.prune(&proto.return_type);
-                self.reject_proposition_return(f.name.span, &sealed);
+                self.reject_proposition_return_named(
+                    f.name.span,
+                    &sealed,
+                    Some(&f.name.name),
+                );
             }
         }
         self.return_ty = None;
@@ -1267,6 +1635,7 @@ impl<'a> Checker<'a> {
                                     ty: pty,
                                     protocol: None,
                                     generics: vec![],
+                                    overload_index: 0,
                                 },
                             );
                         }
@@ -1386,8 +1755,9 @@ impl<'a> Checker<'a> {
                 else_branch,
             } => {
                 self.check_expr(cond, &Type::Bool);
-                let t = self.synth_expr(then_branch);
-                let e = self.synth_expr(else_branch);
+                let cf = flow::facts_from_condition(cond);
+                let t = self.with_path_facts(cf.on_true, |me| me.synth_expr(then_branch));
+                let e = self.with_path_facts(cf.on_false, |me| me.synth_expr(else_branch));
                 self.unify(else_branch.span, &t, &e);
                 self.prune(&t)
             }
@@ -1624,7 +1994,7 @@ impl<'a> Checker<'a> {
                     ret: Box::new(c.result.clone()),
                 },
                 CtorBindingKind::Shape(fs) => Type::Function {
-                    params: fs.iter().map(|(_, t)| t.clone()).collect(),
+                    params: fs.iter().map(|f| f.ty.clone()).collect(),
                     ret: Box::new(c.result.clone()),
                 },
             };
@@ -1649,19 +2019,22 @@ impl<'a> Checker<'a> {
                     &Type::module_marker(&mb.path),
                     Some(mod_name.clone()),
                 );
-                if let Some(vb) = mb.exports.get(&name.name) {
-                    let ty = vb.ty.clone();
-                    let gens = vb.generics.clone();
-                    let protocol = vb.protocol.clone();
-                    // Store protocol for call sites that use this field as callee —
-                    // actual recording happens in synth_call when callee is Field.
-                    let _ = protocol;
-                    let ty = if gens.is_empty() {
-                        ty
+                if let Some(overloads) = mb.export_overloads(&name.name) {
+                    // Single overload → its type; multiple → only usable as a call
+                    // (operator / call resolution picks by argument types).
+                    let vb = &overloads[0];
+                    let ty = if overloads.len() == 1 {
+                        let ty = vb.ty.clone();
+                        let gens = vb.generics.clone();
+                        if gens.is_empty() {
+                            ty
+                        } else {
+                            ty::instantiate(&gens, &ty, &mut self.unifier)
+                        }
                     } else {
-                        ty::instantiate(&gens, &ty, &mut self.unifier)
+                        // Placeholder function type; real choice is at the call.
+                        vb.ty.clone()
                     };
-                    // Field name span (not whole `mod.field`) for accurate hover.
                     self.record_type_at(name.span, &ty, Some(name.name.clone()));
                     return ty;
                 }
@@ -1674,7 +2047,7 @@ impl<'a> Checker<'a> {
                             ret: Box::new(cb.result.clone()),
                         },
                         CtorBindingKind::Shape(fs) => Type::Function {
-                            params: fs.iter().map(|(_, t)| t.clone()).collect(),
+                            params: fs.iter().map(|f| f.ty.clone()).collect(),
                             ret: Box::new(cb.result.clone()),
                         },
                     };
@@ -1717,13 +2090,19 @@ impl<'a> Checker<'a> {
             args,
         } = &base_ty
         {
-            if let Some(ft) = self.shape_field_type(ty_name, module, args, &name.name) {
-                return ft;
-            }
-            // If we know it's a shape type but the field is missing:
-            if self.is_shape_type(ty_name, module) {
-                self.emit(error::unknown_field(name.span, &base_ty, &name.name));
-                return self.unifier.fresh_var();
+            match self.shape_field_type(ty_name, module, args, &name.name) {
+                Ok(Some(ft)) => return ft,
+                Err(()) => {
+                    self.emit(error::e0634_private_field(name.span, ty_name, &name.name));
+                    return self.unifier.fresh_var();
+                }
+                Ok(None) => {
+                    // If we know it's a shape type but the field is missing:
+                    if self.is_shape_type(ty_name, module) {
+                        self.emit(error::unknown_field(name.span, &base_ty, &name.name));
+                        return self.unifier.fresh_var();
+                    }
+                }
             }
             // Abstract over record inside home: expand already done.
         }
@@ -1783,7 +2162,7 @@ impl<'a> Checker<'a> {
             args,
         } = &ty
         {
-            if let Some(ft) = self.shape_field_type(ty_name, module, args, &name.name) {
+            if let Ok(Some(ft)) = self.shape_field_type(ty_name, module, args, &name.name) {
                 return ft;
             }
         }
@@ -1791,14 +2170,20 @@ impl<'a> Checker<'a> {
         self.unifier.fresh_var()
     }
 
+    /// Whether the current module may see a private field of `home_module`.
+    fn can_see_private_fields(&self, home_module: &str) -> bool {
+        self.home == home_module
+    }
+
     /// Field type for a single-constructor shape, from local ADTs or ctor bindings.
+    /// Returns `Err(())` when the field exists but is private outside its home.
     fn shape_field_type(
         &self,
         ty_name: &str,
         module: &str,
         args: &[Type],
         field: &str,
-    ) -> Option<Type> {
+    ) -> Result<Option<Type>, ()> {
         let key = (module.to_string(), ty_name.to_string());
         if let Some(adt) = self.adts.get(&key) {
             if let Some(fields) = adt.single_shape_fields() {
@@ -1806,10 +2191,13 @@ impl<'a> Checker<'a> {
                 for (p, a) in adt.params.iter().zip(args.iter()) {
                     map.insert(p.clone(), a.clone());
                 }
-                if let Some((_, ft)) = fields.iter().find(|(n, _)| n == field) {
-                    return Some(ty::substitute_params(ft, &map));
+                if let Some(f) = fields.iter().find(|f| f.name == field) {
+                    if f.private && !self.can_see_private_fields(module) {
+                        return Err(());
+                    }
+                    return Ok(Some(ty::substitute_params(&f.ty, &map)));
                 }
-                return None;
+                return Ok(None);
             }
         }
         // Stdlib / imported shape: ctor name usually equals type name.
@@ -1820,28 +2208,39 @@ impl<'a> Checker<'a> {
                     for (p, a) in c.generics.iter().zip(args.iter()) {
                         map.insert(p.clone(), a.clone());
                     }
-                    if let Some((_, ft)) = fields.iter().find(|(n, _)| n == field) {
-                        return Some(ty::substitute_params(ft, &map));
+                    if let Some(f) = fields.iter().find(|f| f.name == field) {
+                        if f.private && !self.can_see_private_fields(&c.home_module) {
+                            return Err(());
+                        }
+                        return Ok(Some(ty::substitute_params(&f.ty, &map)));
                     }
                 }
             }
         }
-        // Search imported modules for the type's home ctor exports.
-        // (Ctor may not be in local scope for type-only knowledge.)
+        // Search imported modules / shared ADT table for the type's home.
         if let Some(fields) = self.module_shape_fields(module, ty_name) {
-            if let Some((_, ft)) = fields.iter().find(|(n, _)| n == field) {
-                return Some(ft.clone());
+            if let Some(f) = fields.iter().find(|f| f.name == field) {
+                if f.private && !self.can_see_private_fields(module) {
+                    return Err(());
+                }
+                return Ok(Some(f.ty.clone()));
             }
         }
-        None
+        Ok(None)
     }
 
-    /// Shape fields of a single-ctor ADT exported from a module (stdlib or user).
+    /// Shape fields of a single-ctor ADT (from shared ADT table or exports).
     fn module_shape_fields(
         &self,
         module_path: &str,
         ty_name: &str,
-    ) -> Option<Vec<(String, Type)>> {
+    ) -> Option<Vec<ShapeField>> {
+        let key = (module_path.to_string(), ty_name.to_string());
+        if let Some(adt) = self.adts.get(&key) {
+            if let Some(fields) = adt.single_shape_fields() {
+                return Some(fields.to_vec());
+            }
+        }
         if let Some(mb) = self.builtins.get(module_path) {
             if let Some(c) = mb.ctor_exports.get(ty_name) {
                 if let CtorBindingKind::Shape(fields) = &c.kind {
@@ -2010,7 +2409,7 @@ impl<'a> Checker<'a> {
                                 p.positional_function_type()
                             } else {
                                 Type::Function {
-                                    params: fs.iter().map(|(_, t)| t.clone()).collect(),
+                                    params: fs.iter().map(|f| f.ty.clone()).collect(),
                                     ret: Box::new(c.result.clone()),
                                 }
                             }
@@ -2047,7 +2446,12 @@ impl<'a> Checker<'a> {
                             &Type::module_marker(&mb.path),
                             Some(mod_name.clone()),
                         );
-                        if let Some(vb) = mb.exports.get(&name.name) {
+                        if let Some(overloads) = mb.export_overloads(&name.name) {
+                            // Prefer the first overload for protocol scaffolding;
+                            // call-site argument checking still unifies with params.
+                            // Full type-directed pick happens in `resolve_call_overloads`
+                            // when argument types are known (operators + labeled calls).
+                            let vb = &overloads[0];
                             let gens = vb.generics.clone();
                             let protocol = vb.protocol.clone();
                             let ty = vb.ty.clone();
@@ -2222,6 +2626,7 @@ impl<'a> Checker<'a> {
                     ty: ty.clone(),
                     protocol: None,
                     generics: vec![],
+                    overload_index: 0,
                 },
             );
             pts.push(ty);
@@ -2375,6 +2780,7 @@ impl<'a> Checker<'a> {
                         ty: ty.clone(),
                         protocol: None,
                         generics: vec![],
+                        overload_index: 0,
                     },
                 );
             }
@@ -2393,6 +2799,7 @@ impl<'a> Checker<'a> {
                                             ty: ft.clone(),
                                             protocol: None,
                                             generics: vec![],
+                                            overload_index: 0,
                                         },
                                     );
                                 } else {
@@ -2473,6 +2880,7 @@ impl<'a> Checker<'a> {
                         ty: ty.clone(),
                         protocol: None,
                         generics: vec![],
+                        overload_index: 0,
                     },
                 );
             }
@@ -2501,6 +2909,7 @@ impl<'a> Checker<'a> {
                                             ty: ft.clone(),
                                             protocol: None,
                                             generics: vec![],
+                                            overload_index: 0,
                                         },
                                     );
                                 }
@@ -2536,6 +2945,7 @@ impl<'a> Checker<'a> {
                                     ty: list_ty,
                                     protocol: None,
                                     generics: vec![],
+                                    overload_index: 0,
                                 },
                             );
                         }
@@ -2552,6 +2962,7 @@ impl<'a> Checker<'a> {
                         ty: ty.clone(),
                         protocol: None,
                         generics: vec![],
+                        overload_index: 0,
                     },
                 );
             }
@@ -2648,6 +3059,7 @@ impl<'a> Checker<'a> {
                     ty: binding_ty,
                     protocol: None,
                     generics: vec![],
+                    overload_index: 0,
                 },
             );
         }
@@ -2704,7 +3116,7 @@ impl<'a> Checker<'a> {
                 let (fields, result) = if ctor.generics.is_empty() {
                     (fields.clone(), ctor.result.clone())
                 } else {
-                    let field_params: Vec<Type> = fields.iter().map(|(_, t)| t.clone()).collect();
+                    let field_params: Vec<Type> = fields.iter().map(|f| f.ty.clone()).collect();
                     let inst = ty::instantiate(
                         &ctor.generics,
                         &Type::Function {
@@ -2715,10 +3127,14 @@ impl<'a> Checker<'a> {
                     );
                     match inst {
                         Type::Function { params, ret } => {
-                            let fs: Vec<(String, Type)> = fields
+                            let fs: Vec<ShapeField> = fields
                                 .iter()
                                 .zip(params.iter())
-                                .map(|((n, _), t)| (n.clone(), t.clone()))
+                                .map(|(f, t)| ShapeField {
+                                    name: f.name.clone(),
+                                    ty: t.clone(),
+                                    private: f.private,
+                                })
                                 .collect();
                             (fs, *ret)
                         }
@@ -2729,9 +3145,17 @@ impl<'a> Checker<'a> {
                 for arg in &cp.args {
                     match arg {
                         CtorPatternArg::Named { name, pattern } => {
-                            if let Some((_, ft)) = fields.iter().find(|(n, _)| n == &name.name) {
-                                let ft = self.prune(ft);
-                                self.bind_pattern(pattern, &ft);
+                            if let Some(f) = fields.iter().find(|f| f.name == name.name) {
+                                if f.private && !self.can_see_private_fields(&ctor.home_module) {
+                                    self.emit(error::e0634_private_field(
+                                        name.span,
+                                        &ctor.type_name,
+                                        &name.name,
+                                    ));
+                                } else {
+                                    let ft = self.prune(&f.ty);
+                                    self.bind_pattern(pattern, &ft);
+                                }
                             } else {
                                 self.emit(error::unknown_field(name.span, ty, &name.name));
                             }
@@ -2739,9 +3163,19 @@ impl<'a> Checker<'a> {
                         CtorPatternArg::Bare(sub) => {
                             // Pun: binding name = field name.
                             if let PatternKind::Binding(n) = &sub.kind {
-                                if let Some((_, ft)) = fields.iter().find(|(f, _)| f == n) {
-                                    let ft = self.prune(ft);
-                                    self.bind_pattern(sub, &ft);
+                                if let Some(f) = fields.iter().find(|f| f.name == *n) {
+                                    if f.private
+                                        && !self.can_see_private_fields(&ctor.home_module)
+                                    {
+                                        self.emit(error::e0634_private_field(
+                                            sub.span,
+                                            &ctor.type_name,
+                                            n,
+                                        ));
+                                    } else {
+                                        let ft = self.prune(&f.ty);
+                                        self.bind_pattern(sub, &ft);
+                                    }
                                 }
                             }
                         }
@@ -2771,13 +3205,16 @@ impl<'a> Checker<'a> {
     ///   (`return` / `produce` / `panic`); typed `Never`, false falls through.
     fn synth_if(&mut self, ifx: &ast::IfExpr, as_value: bool) -> Type {
         self.check_expr(&ifx.cond, &Type::Bool);
+        let cond_facts = flow::facts_from_condition(&ifx.cond);
         // B1: value-`if` arms are value regions (own produce frame). Statement-`if`
         // braces are transparent — `produce` targets the enclosing value region.
-        let then_ty = if as_value {
-            self.synth_expr_block(&ifx.then)
-        } else {
-            self.synth_control_block(&ifx.then)
-        };
+        let then_ty = self.with_path_facts(cond_facts.on_true.clone(), |me| {
+            if as_value {
+                me.synth_expr_block(&ifx.then)
+            } else {
+                me.synth_control_block(&ifx.then)
+            }
+        });
 
         if as_value && !Self::if_has_final_else(ifx) {
             self.emit(Diagnostic {
@@ -2791,7 +3228,7 @@ impl<'a> Checker<'a> {
             });
             // Still walk any `else if` tail so nested diagnostics surface.
             if let Some(ElseBranch::If(inner)) = &ifx.else_ {
-                let _ = self.synth_if(inner, true);
+                let _ = self.with_path_facts(cond_facts.on_false, |me| me.synth_if(inner, true));
             }
             return Type::Never;
         }
@@ -2822,16 +3259,19 @@ impl<'a> Checker<'a> {
                 }
             }
             Some(ElseBranch::Block(b)) => {
-                let else_ty = if as_value {
-                    self.synth_expr_block(b)
-                } else {
-                    self.synth_control_block(b)
-                };
+                let else_ty = self.with_path_facts(cond_facts.on_false, |me| {
+                    if as_value {
+                        me.synth_expr_block(b)
+                    } else {
+                        me.synth_control_block(b)
+                    }
+                });
                 self.unify(b.span, &then_ty, &else_ty);
                 self.prune(&then_ty)
             }
             Some(ElseBranch::If(inner)) => {
-                let else_ty = self.synth_if(inner, as_value);
+                let else_ty =
+                    self.with_path_facts(cond_facts.on_false, |me| me.synth_if(inner, as_value));
                 self.unify(ifx.cond.span, &then_ty, &else_ty);
                 self.prune(&then_ty)
             }
@@ -2873,6 +3313,12 @@ impl<'a> Checker<'a> {
             self.emit(d);
         }
 
+        // R-MATCH-MULTI-ARM: ban matches with fewer than two *cases*
+        // (or-pattern alternatives count separately).
+        if match_case_count(arms) < 2 {
+            self.emit(error::single_arm_match(scrutinee.span));
+        }
+
         // R-MATCH-IDENTITY: ban `match x | None => None | Some(s) => Some(s)`.
         if !arms.is_empty() && arms.iter().all(arm_is_identity) {
             self.emit(error::identity_match(scrutinee.span));
@@ -2904,99 +3350,76 @@ impl<'a> Checker<'a> {
 
     fn synth_binary(&mut self, span: Span, op: BinaryOp, lhs: &Expr, rhs: &Expr) -> Type {
         match op {
-            // §4.3: `+` is Int/Float arithmetic and also String concatenation.
-            // Sub/Mul/Div/Rem are numeric only (closed set, not user-overloaded).
-            BinaryOp::Add => {
+            // Overload protocol: + - * / % == != < <= > >= (R-OP-OVERLOAD).
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
                 let lt = self.synth_expr(lhs);
                 let rt = self.synth_expr(rhs);
                 let lt = self.prune(&self.expand(&lt));
                 let rt = self.prune(&self.expand(&rt));
-                match (&lt, &rt) {
-                    (Type::Int, Type::Int) => Type::Int,
-                    (Type::UInt, Type::UInt) => Type::UInt,
-                    (Type::Float, Type::Float) => Type::Float,
-                    (Type::String, Type::String) => Type::String,
-                    // One side known String: force the other (incl. type vars).
-                    (Type::String, _) => {
-                        self.expect(rhs.span, &Type::String, &rt);
-                        Type::String
-                    }
-                    (_, Type::String) => {
-                        self.expect(lhs.span, &Type::String, &lt);
-                        Type::String
-                    }
-                    // Undetermined operands: no polymorphic defaulting beyond Int
-                    // (same policy as other arithmetic when no context).
-                    (Type::Var(_), _) | (_, Type::Var(_)) => {
-                        self.expect(lhs.span, &Type::Int, &lt);
-                        self.expect(rhs.span, &Type::Int, &rt);
-                        Type::Int
-                    }
-                    _ => {
-                        self.emit(error::type_mismatch(span, &lt, &rt));
-                        self.unifier.fresh_var()
-                    }
+                if let Some(ty) = self.resolve_binary_arith(span, op, lhs, rhs, &lt, &rt) {
+                    return ty;
                 }
-            }
-            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
-                let lt = self.synth_expr(lhs);
-                let rt = self.synth_expr(rhs);
-                let lt = self.prune(&self.expand(&lt));
-                let rt = self.prune(&self.expand(&rt));
-                match (&lt, &rt) {
-                    (Type::Int, Type::Int) => Type::Int,
-                    (Type::UInt, Type::UInt) => Type::UInt,
-                    (Type::Float, Type::Float) => Type::Float,
-                    (Type::Var(_), _) => {
-                        self.expect(lhs.span, &Type::Int, &lt);
-                        self.expect(rhs.span, &Type::Int, &rt);
-                        Type::Int
-                    }
-                    (_, Type::Var(_)) => {
-                        self.expect(lhs.span, &Type::Int, &lt);
-                        self.expect(rhs.span, &Type::Int, &rt);
-                        Type::Int
-                    }
-                    _ => {
-                        self.emit(error::type_mismatch(span, &lt, &rt));
-                        self.unifier.fresh_var()
-                    }
-                }
-            }
-            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                let lt = self.synth_expr(lhs);
-                let rt = self.synth_expr(rhs);
-                let lt = self.prune(&self.expand(&lt));
-                let rt = self.prune(&self.expand(&rt));
-                match (&lt, &rt) {
-                    (Type::Int, Type::Int) | (Type::UInt, Type::UInt) | (Type::Float, Type::Float) | (Type::String, Type::String) => {
-                        Type::Bool
-                    }
-                    _ => {
-                        self.unify(span, &lt, &rt);
-                        Type::Bool
-                    }
-                }
-            }
-            BinaryOp::Eq | BinaryOp::Ne => {
-                let lt = self.synth_expr(lhs);
-                let rt = self.synth_expr(rhs);
-                self.unify(span, &lt, &rt);
-                let unified = self.prune(&lt);
-                if let Err(bad) = comparable::check_comparable(
-                    &unified,
-                    &self.unifier,
-                    &self.home,
-                    &self.abstracts,
-                    &self.adts,
+                let method = arith_overload::binary_method(op).unwrap_or("?");
+                let surface = match op {
+                    BinaryOp::Ne => "!=",
+                    BinaryOp::Eq => "==",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Le => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Ge => ">=",
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Rem => "%",
+                    _ => method,
+                };
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!(
+                        "no `{method}` overload for `{surface}` on `{}` and `{}`",
+                        type_display_key(&lt),
+                        type_display_key(&rt)
+                    ),
+                    hint: Some(
+                        "export the operator method from Home(left) or Home(right) (R-OP-OVERLOAD)"
+                            .into(),
+                    ),
+                });
+                // Eq/order failures still often want Bool for fewer cascades.
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
                 ) {
-                    self.emit(error::incomparable(span, &bad.ty, &bad.path));
+                    Type::Bool
+                } else {
+                    self.unifier.fresh_var()
                 }
-                Type::Bool
             }
             BinaryOp::And | BinaryOp::Or => {
-                self.check_expr(lhs, &Type::Bool);
-                self.check_expr(rhs, &Type::Bool);
+                // R-TOBOOL: a && b ⟹ toBool(a) && toBool(b) (short-circuit preserved).
+                let lt = self.synth_expr(lhs);
+                let rt = self.synth_expr(rhs);
+                let lt = self.prune(&self.expand(&lt));
+                let rt = self.prune(&self.expand(&rt));
+                self.require_to_bool(lhs.span, &lt);
+                self.require_to_bool(rhs.span, &rt);
                 Type::Bool
             }
             BinaryOp::Coalesce => {
@@ -3023,25 +3446,110 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn synth_unary(&mut self, _span: Span, op: UnaryOp, operand: &Expr) -> Type {
+    fn synth_unary(&mut self, span: Span, op: UnaryOp, operand: &Expr) -> Type {
         match op {
             UnaryOp::Not => {
-                self.check_expr(operand, &Type::Bool);
+                // R-TOBOOL: !a ⟹ !toBool(of: a)
+                let t = self.synth_expr(operand);
+                let t = self.prune(&self.expand(&t));
+                self.require_to_bool(operand.span, &t);
                 Type::Bool
             }
             UnaryOp::Neg => {
+                // Literal shapes (`-42`, `-1.5`) stay bare numbers so they
+                // participate in fixed-width literal coercion and annotations.
+                if matches!(&operand.kind, ExprKind::Int(_) | ExprKind::Float(_)) {
+                    let t = self.synth_expr(operand);
+                    let t = self.prune(&self.expand(&t));
+                    return match t {
+                        Type::Int => Type::Int,
+                        Type::Float => Type::Float,
+                        Type::Var(_) => {
+                            self.expect(operand.span, &Type::Int, &t);
+                            Type::Int
+                        }
+                        other => {
+                            self.emit(error::type_mismatch(operand.span, &Type::Int, &other));
+                            Type::Int
+                        }
+                    };
+                }
+                // Non-literal: resolve `neg(of: T)` by type (R-ARITH-OVERLOAD).
                 let t = self.synth_expr(operand);
-                let t = self.prune(&self.expand(&t));
-                match t {
-                    Type::Int => Type::Int,
-                    Type::Float => Type::Float,
-                    Type::Var(_) => {
-                        self.expect(operand.span, &Type::Int, &t);
-                        Type::Int
+                let mut t = self.prune(&self.expand(&t));
+                if matches!(t, Type::Var(_)) {
+                    self.expect(operand.span, &Type::Int, &t);
+                    t = Type::Int;
+                }
+                let method = arith_overload::unary_neg_method();
+                let mut matches: Vec<(ArithOpTarget, Type)> = Vec::new();
+                if let Some(home) = arith_overload::unary_search_home(&t, &self.home) {
+                    self.collect_arith_matches(
+                        method,
+                        &[t.clone()],
+                        &home,
+                        /*invert*/ false,
+                        &mut matches,
+                    );
+                }
+                if matches.is_empty() {
+                    for io in arith_overload::intrinsic_op_overloads() {
+                        if io.method != method || io.right.is_some() {
+                            continue;
+                        }
+                        if self.types_compatible(&io.left, &t) {
+                            matches.push((
+                                ArithOpTarget {
+                                    module_path: io.home.into(),
+                                    method: method.into(),
+                                    overload_index: 0,
+                                    local: io.home == self.home,
+                                    invert: false,
+                                },
+                                io.ret.clone(),
+                            ));
+                        }
                     }
-                    other => {
-                        self.emit(error::type_mismatch(operand.span, &Type::Int, &other));
-                        Type::Int
+                }
+                match matches.len() {
+                    1 => {
+                        let (target, ret) = matches.pop().unwrap();
+                        if let Type::Named { name, args, .. } = self.prune(&ret) {
+                            if name == "Result" && !args.is_empty() {
+                                if let Some(domain) = ArithDomain::from_type(&args[0]) {
+                                    self.arith_domains.insert(span.start, domain);
+                                }
+                            }
+                        }
+                        self.arith_op_targets.insert((span.start, span.end), target);
+                        ret
+                    }
+                    0 => {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span,
+                            message: format!(
+                                "no `neg` overload for `{}`",
+                                type_display_key(&t)
+                            ),
+                            hint: Some(
+                                "export `function neg(of: T): …` from Home(T) (R-ARITH-OVERLOAD)"
+                                    .into(),
+                            ),
+                        });
+                        self.arith_result_at(span, Type::Int)
+                    }
+                    _ => {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span,
+                            message: format!(
+                                "ambiguous `neg` for `{}`",
+                                type_display_key(&t)
+                            ),
+                            hint: None,
+                        });
+                        self.unifier.fresh_var()
                     }
                 }
             }
@@ -3427,22 +3935,239 @@ impl<'a> Checker<'a> {
     }
 
     fn synth_template(&mut self, t: &ast::Template) -> Type {
-        // §2.3: untagged → String with closed display set; tagged → tag function.
+        // §2.3 / R-TEMPLATE-TOSTRING: untagged → String when each hole type T
+        // has `toString(of: T): String` in T's home module; tagged → tag fn.
         if let Some(tag) = &t.tag {
             return self.synth_tagged_template(tag, t);
         }
-        // Default tag: holes ∈ {String, Int, Float, Bool} → String.
         for (hole, _) in &t.rest {
             let ht = self.synth_expr(hole);
             let ht = self.prune(&self.expand(&ht));
-            if !matches!(
-                ht,
-                Type::String | Type::Int | Type::Float | Type::Bool | Type::Var(_) | Type::Never
-            ) {
-                self.emit(error::template_hole_type(hole.span, &ht));
+            // Unsolved vars / Never: no value to display (or not yet known).
+            if matches!(ht, Type::Var(_) | Type::Never) {
+                continue;
+            }
+            match self.resolve_template_to_string(&ht) {
+                Some(target) => {
+                    self.template_to_strings
+                        .insert(hole.span.start, target);
+                }
+                None => self.emit(error::template_hole_type(hole.span, &ht)),
             }
         }
         Type::String
+    }
+
+    /// Record `toBool` for an operand of `!` / `&&` / `||`, or emit an error.
+    fn require_to_bool(&mut self, span: Span, ty: &Type) {
+        let ty = self.prune(&self.expand(ty));
+        if matches!(ty, Type::Var(_) | Type::Never) {
+            // Soft-default free vars toward Bool for boolean contexts.
+            if matches!(ty, Type::Var(_)) {
+                self.expect(span, &Type::Bool, &ty);
+                self.to_bool_targets.insert(
+                    (span.start, span.end),
+                    ToBoolTarget {
+                        module_path: "std/bool".into(),
+                        local: false,
+                        identity: true,
+                    },
+                );
+            }
+            return;
+        }
+        match self.resolve_to_bool(&ty) {
+            Some(target) => {
+                self.to_bool_targets
+                    .insert((span.start, span.end), target);
+            }
+            None => {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!(
+                        "no `toBool(of: {ty}): Bool` in the home module of `{ty}`"
+                    ),
+                    hint: Some(
+                        "export `function toBool(of: T): Bool` from the module that defines `T` (R-TOBOOL)"
+                            .into(),
+                    ),
+                });
+            }
+        }
+    }
+
+    /// Resolve `toBool(of: ty): Bool` on Home(ty).
+    fn resolve_to_bool(&mut self, ty: &Type) -> Option<ToBoolTarget> {
+        let companion = to_string::companion_module(ty, &self.home)?;
+        let local = companion == self.home;
+
+        if local {
+            let binding = self.env.lookup_value("toBool")?.clone();
+            if self.binding_is_to_bool_for(&binding, ty) {
+                return Some(ToBoolTarget {
+                    module_path: companion,
+                    local: true,
+                    identity: false,
+                });
+            }
+            return None;
+        }
+
+        if let Some(binding) = self.lookup_module_export(&companion, "toBool") {
+            if self.binding_is_to_bool_for(&binding, ty) {
+                return Some(ToBoolTarget {
+                    module_path: companion,
+                    local: false,
+                    identity: false,
+                });
+            }
+            return None;
+        }
+
+        // Language Bool: identity toBool without import.
+        if to_bool::known_std_to_bool_identity(&companion)
+            && self.types_compatible(&Type::Bool, ty)
+        {
+            return Some(ToBoolTarget {
+                module_path: companion,
+                local: false,
+                identity: true,
+            });
+        }
+        None
+    }
+
+    fn binding_is_to_bool_for(&mut self, binding: &ValueBinding, ty: &Type) -> bool {
+        if let Some(proto) = &binding.protocol {
+            if proto.labels.len() != 1 || proto.labels[0] != "of" {
+                return false;
+            }
+        }
+        let saved_subst = self.unifier.subst_snapshot();
+        let saved_next = self.unifier.next_var_snapshot();
+        let fty = if binding.generics.is_empty() {
+            binding.ty.clone()
+        } else {
+            ty::instantiate(&binding.generics, &binding.ty, &mut self.unifier)
+        };
+        let fty = self.prune(&fty);
+        let ok = match fty {
+            Type::Function { params, ret } if params.len() == 1 => {
+                self.unifier
+                    .unify(&params[0], ty, &self.home, &self.abstracts)
+                    .is_ok()
+                    && self
+                        .unifier
+                        .unify(&ret, &Type::Bool, &self.home, &self.abstracts)
+                        .is_ok()
+            }
+            _ => false,
+        };
+        self.unifier.restore_snapshot(saved_subst, saved_next);
+        ok
+    }
+
+    /// Resolve `toString(of: hole_ty): String` on the home module of `hole_ty`.
+    ///
+    /// Any type is allowed as a hole when its home defines that function —
+    /// language scalars (companion packages), ADTs, abstracts, etc.
+    fn resolve_template_to_string(&mut self, hole_ty: &Type) -> Option<TemplateToString> {
+        let companion = to_string::companion_module(hole_ty, &self.home)?;
+        let local = companion == self.home;
+
+        if local {
+            let binding = self.env.lookup_value("toString")?.clone();
+            if self.binding_is_to_string_for(&binding, hole_ty) {
+                return Some(TemplateToString {
+                    module_path: companion,
+                    local: true,
+                });
+            }
+            return None;
+        }
+
+        // Prefer a real export when the home module is on the graph / imported.
+        if let Some(binding) = self.lookup_module_export(&companion, "toString") {
+            if self.binding_is_to_string_for(&binding, hole_ty) {
+                return Some(TemplateToString {
+                    module_path: companion,
+                    local: false,
+                });
+            }
+            return None;
+        }
+
+        // Language companions always provide `toString` even without an import
+        // (single-file checks, no package on the graph yet).
+        if let Some(expected) = to_string::known_std_to_string_param(&companion) {
+            if self.types_compatible(&expected, hole_ty) {
+                return Some(TemplateToString {
+                    module_path: companion,
+                    local: false,
+                });
+            }
+        }
+        None
+    }
+
+    fn lookup_module_export(&self, module_path: &str, name: &str) -> Option<ValueBinding> {
+        if let Some(b) = self.builtins.get(module_path) {
+            if let Some(v) = b.export(name) {
+                return Some(v.clone());
+            }
+        }
+        if let Some(b) = self.env.module_by_path(module_path) {
+            if let Some(v) = b.export(name) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    /// Whether `binding` is usable as `toString(of: hole_ty): String`.
+    ///
+    /// Trial-only: unifier state is restored after the check either way.
+    fn binding_is_to_string_for(&mut self, binding: &ValueBinding, hole_ty: &Type) -> bool {
+        if let Some(proto) = &binding.protocol {
+            if proto.labels.len() != 1 || proto.labels[0] != "of" {
+                return false;
+            }
+        }
+        let saved_subst = self.unifier.subst_snapshot();
+        let saved_next = self.unifier.next_var_snapshot();
+        let ty = if binding.generics.is_empty() {
+            binding.ty.clone()
+        } else {
+            ty::instantiate(&binding.generics, &binding.ty, &mut self.unifier)
+        };
+        let ty = self.prune(&ty);
+        let ok = match ty {
+            Type::Function { params, ret } if params.len() == 1 => {
+                self.unifier
+                    .unify(&params[0], hole_ty, &self.home, &self.abstracts)
+                    .is_ok()
+                    && self
+                        .unifier
+                        .unify(&ret, &Type::String, &self.home, &self.abstracts)
+                        .is_ok()
+            }
+            _ => false,
+        };
+        // Discard trial bindings (success only needed a yes/no).
+        self.unifier.restore_snapshot(saved_subst, saved_next);
+        ok
+    }
+
+    fn types_compatible(&mut self, left: &Type, right: &Type) -> bool {
+        let saved_subst = self.unifier.subst_snapshot();
+        let saved_next = self.unifier.next_var_snapshot();
+        let ok = self
+            .unifier
+            .unify(left, right, &self.home, &self.abstracts)
+            .is_ok();
+        self.unifier.restore_snapshot(saved_subst, saved_next);
+        ok
     }
 
     fn synth_tagged_template(&mut self, tag: &ast::TemplateTag, t: &ast::Template) -> Type {
@@ -3475,7 +4200,7 @@ impl<'a> Checker<'a> {
                     self.emit(error::unbound(module.span, "module", &module.name));
                     return Type::String;
                 };
-                if let Some(b) = mb.exports.get(&name.name).cloned() {
+                if let Some(b) = mb.export(&name.name).cloned() {
                     let ty = if b.generics.is_empty() {
                         b.ty.clone()
                     } else {
@@ -3600,20 +4325,21 @@ pub enum RestContext {
 
 /// Collect exports from a checked module AST + checker env.
 pub fn collect_exports(module: &Module, checker: &Checker<'_>) -> ModuleBinding {
-    let mut exports = HashMap::new();
+    let mut exports: HashMap<String, Vec<ValueBinding>> = HashMap::new();
     let mut type_exports = HashMap::new();
     let mut ctor_exports = HashMap::new();
 
     for decl in &module.decls {
         match decl {
             Decl::Function(f) if f.export => {
-                if let Some(b) = checker.env.lookup_value(&f.name.name) {
-                    exports.insert(f.name.name.clone(), b.clone());
+                // Full overload set for this name (type-directed resolution).
+                if let Some(vs) = checker.env.lookup_values(&f.name.name) {
+                    exports.insert(f.name.name.clone(), vs.to_vec());
                 }
             }
             Decl::Let(l) if l.export => {
                 if let Some(b) = checker.env.lookup_value(&l.name.name) {
-                    exports.insert(l.name.name.clone(), b.clone());
+                    exports.insert(l.name.name.clone(), vec![b.clone()]);
                 }
             }
             Decl::TypeAdt(t) if t.export => {
@@ -3621,11 +4347,20 @@ pub fn collect_exports(module: &Module, checker: &Checker<'_>) -> ModuleBinding 
                     type_exports.insert(t.name.name.clone(), b.clone());
                 }
                 for c in &t.ctors {
+                    // Constructors with any private field stay module-private
+                    // so outside code cannot forge or match-open the rep.
+                    let has_private = match &c.kind {
+                        CtorKind::Shape(fields) => fields.iter().any(|f| f.private),
+                        _ => false,
+                    };
+                    if has_private {
+                        continue;
+                    }
                     if let Some(cb) = checker.env.lookup_ctor(&c.name.name) {
                         ctor_exports.insert(c.name.name.clone(), cb.clone());
                     }
                     if let Some(vb) = checker.env.lookup_value(&c.name.name) {
-                        exports.insert(c.name.name.clone(), vb.clone());
+                        exports.insert(c.name.name.clone(), vec![vb.clone()]);
                     }
                 }
             }
@@ -3676,18 +4411,45 @@ pub fn check_one(
     CallProtocols,
     ModuleBinding,
     TypeInfo,
+    AdtTable,
     FixedWidthLits,
+    ArithDomains,
+    TemplateToStrings,
+    ArithOpTargets,
+    ToBoolTargets,
 ) {
-    let (diags, protocols, exports, type_info, _adts, _abstracts, fixed_width_lits) =
-        check_one_with_shared(
-            home,
-            module,
-            builtins,
-            prebound,
-            &AdtTable::new(),
-            &AbstractTable::new(),
-        );
-    (diags, protocols, exports, type_info, fixed_width_lits)
+    let (
+        diags,
+        protocols,
+        exports,
+        type_info,
+        adts,
+        _abstracts,
+        fixed_width_lits,
+        arith_domains,
+        template_to_strings,
+        arith_op_targets,
+        to_bool_targets,
+    ) = check_one_with_shared(
+        home,
+        module,
+        builtins,
+        prebound,
+        &AdtTable::new(),
+        &AbstractTable::new(),
+    );
+    (
+        diags,
+        protocols,
+        exports,
+        type_info,
+        adts,
+        fixed_width_lits,
+        arith_domains,
+        template_to_strings,
+        arith_op_targets,
+        to_bool_targets,
+    )
 }
 
 fn check_one_with_shared(
@@ -3705,6 +4467,10 @@ fn check_one_with_shared(
     AdtTable,
     AbstractTable,
     FixedWidthLits,
+    ArithDomains,
+    TemplateToStrings,
+    ArithOpTargets,
+    ToBoolTargets,
 ) {
     let mut checker = Checker::new(home.clone(), builtins);
     // Seed with dependency definitions so `match` on imported ADTs is exhaustive
@@ -3729,6 +4495,10 @@ fn check_one_with_shared(
         checker.adts,
         checker.abstracts,
         checker.fixed_width_lits,
+        checker.arith_domains,
+        checker.template_to_strings,
+        checker.arith_op_targets,
+        checker.to_bool_targets,
     )
 }
 
@@ -3740,11 +4510,21 @@ pub fn check_graph(
     HashMap<String, CallProtocols>,
     HashMap<String, TypeInfo>,
     HashMap<String, FixedWidthLits>,
+    HashMap<String, ArithDomains>,
+    HashMap<String, TemplateToStrings>,
+    HashMap<String, ArithOpTargets>,
+    HashMap<String, ToBoolTargets>,
+    HashMap<(String, String), Vec<super::ShapeFieldInfo>>,
+    HashMap<String, Vec<super::ModuleExportInfo>>,
 ) {
     let mut all_diags = graph.diagnostics.clone();
     let mut all_protocols = HashMap::new();
     let mut all_type_info = HashMap::new();
     let mut all_fixed_width = HashMap::new();
+    let mut all_arith_domains = HashMap::new();
+    let mut all_template_to_strings = HashMap::new();
+    let mut all_arith_op_targets = HashMap::new();
+    let mut all_to_bool_targets = HashMap::new();
     let mut checked_exports: HashMap<String, ModuleBinding> = HashMap::new();
     // Shared across the graph: ADT/abstract tables keyed by (home_module, name).
     // Without this, a consumer matching an imported ADT only has local ctors and
@@ -3793,15 +4573,26 @@ pub fn check_graph(
                 }
             }
         }
-        let (diags, protocols, exports, type_info, adts, abstracts, fixed_width_lits) =
-            check_one_with_shared(
-                key.clone(),
-                &loaded.module,
-                &graph.builtins,
-                &prebound,
-                &shared_adts,
-                &shared_abstracts,
-            );
+        let (
+            diags,
+            protocols,
+            exports,
+            type_info,
+            adts,
+            abstracts,
+            fixed_width_lits,
+            arith_domains,
+            template_to_strings,
+            arith_op_targets,
+            to_bool_targets,
+        ) = check_one_with_shared(
+            key.clone(),
+            &loaded.module,
+            &graph.builtins,
+            &prebound,
+            &shared_adts,
+            &shared_abstracts,
+        );
         // Merge this module's definitions for dependents.
         for (k, v) in adts {
             shared_adts.insert(k, v);
@@ -3813,10 +4604,38 @@ pub fn check_graph(
         all_protocols.insert(key.clone(), protocols);
         all_type_info.insert(key.clone(), type_info);
         all_fixed_width.insert(key.clone(), fixed_width_lits);
+        all_arith_domains.insert(key.clone(), arith_domains);
+        all_template_to_strings.insert(key.clone(), template_to_strings);
+        all_arith_op_targets.insert(key.clone(), arith_op_targets);
+        all_to_bool_targets.insert(key.clone(), to_bool_targets);
         checked_exports.insert(key, exports);
     }
 
-    (all_diags, all_protocols, all_type_info, all_fixed_width)
+    let shape_fields = super::shape_fields_from_adts(&shared_adts);
+    let mut module_exports: HashMap<String, Vec<super::ModuleExportInfo>> = HashMap::new();
+    for (path, mb) in &graph.builtins {
+        module_exports.insert(path.clone(), super::module_exports_from_binding(mb));
+    }
+    for (path, mb) in &checked_exports {
+        module_exports.insert(path.clone(), super::module_exports_from_binding(mb));
+    }
+    (
+        all_diags,
+        all_protocols,
+        all_type_info,
+        all_fixed_width,
+        all_arith_domains,
+        all_template_to_strings,
+        all_arith_op_targets,
+        all_to_bool_targets,
+        shape_fields,
+        module_exports,
+    )
+}
+
+/// Stable display key for diagnostics (includes module for Named types).
+fn type_display_key(ty: &Type) -> String {
+    format!("{ty}")
 }
 
 /// R-MATCH-IDENTITY: arm rebuilds exactly what the pattern bound.
@@ -3832,6 +4651,18 @@ fn is_self_brand_equation(type_name: &str, params: &[String], underlying: &Type)
             })
         }
         _ => false,
+    }
+}
+
+/// Number of distinct cases in a match (or-pattern alts count as separate cases).
+fn match_case_count(arms: &[MatchArm]) -> usize {
+    arms.iter().map(|a| pattern_case_count(&a.pattern)).sum()
+}
+
+fn pattern_case_count(pat: &Pattern) -> usize {
+    match &pat.kind {
+        PatternKind::Or(alts) => alts.iter().map(pattern_case_count).sum(),
+        _ => 1,
     }
 }
 

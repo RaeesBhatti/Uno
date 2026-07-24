@@ -35,6 +35,8 @@ pub enum TokenKind {
     False,
     /// Unit type and sole unit value (`void`). R-VOID.
     Void,
+    /// Shape-field privacy (`private items: List<T>`). R-PRIVATE-FIELD.
+    Private,
 
     // ── literals (§2.3) ──
     /// Range-checked at lex time to ±(2^53 − 1) (§3.1), so the value fits.
@@ -174,6 +176,7 @@ pub(crate) fn keyword(ident: &str) -> Option<TokenKind> {
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "void" => TokenKind::Void,
+        "private" => TokenKind::Private,
         _ => return None,
     })
 }

@@ -815,13 +815,22 @@ impl<'a> Parser<'a> {
                 ));
             }
 
-            // Shape vs Payload by lookahead: LowerIdent + Colon → named field path.
-            let is_named_field = matches!(p.peek().kind, TokenKind::LowerIdent(_))
-                && matches!(p.nth(1).kind, TokenKind::Colon);
+            // Shape vs Payload by lookahead:
+            //   LowerIdent + Colon → named field
+            //   `private` + LowerIdent + Colon → private named field
+            let is_named_field = match &p.peek().kind {
+                TokenKind::LowerIdent(_) => matches!(p.nth(1).kind, TokenKind::Colon),
+                TokenKind::Private => {
+                    matches!(p.nth(1).kind, TokenKind::LowerIdent(_))
+                        && matches!(p.nth(2).kind, TokenKind::Colon)
+                }
+                _ => false,
+            };
 
             if is_named_field {
                 let mut fields = Vec::new();
                 loop {
+                    let private = p.eat(&TokenKind::Private);
                     let field_name = p.expect_lower("as a constructor field name")?;
                     p.expect(&TokenKind::Colon, "after a constructor field name")?;
                     let ty = p.type_expr()?;
@@ -832,6 +841,7 @@ impl<'a> Parser<'a> {
                     };
                     fields.push(CtorField {
                         span,
+                        private,
                         name: field_name,
                         ty,
                     });
@@ -840,8 +850,16 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         // After comma: must continue with another named field.
-                        let next_named = matches!(p.peek().kind, TokenKind::LowerIdent(_))
-                            && matches!(p.nth(1).kind, TokenKind::Colon);
+                        let next_named = match &p.peek().kind {
+                            TokenKind::LowerIdent(_) => {
+                                matches!(p.nth(1).kind, TokenKind::Colon)
+                            }
+                            TokenKind::Private => {
+                                matches!(p.nth(1).kind, TokenKind::LowerIdent(_))
+                                    && matches!(p.nth(2).kind, TokenKind::Colon)
+                            }
+                            _ => false,
+                        };
                         if !next_named {
                             let span = p.peek().span;
                             return Err(p.error(
@@ -2261,7 +2279,7 @@ mod tests {
             out.diagnostics()
         );
 
-        assert_eq!(out.module().imports.len(), 6, "expected 6 imports");
+        assert_eq!(out.module().imports.len(), 7, "expected 7 imports");
 
         let has_row = out.module().decls.iter().any(|d| match d {
             Decl::TypeAdt(t) => t.name.name == "Row",
@@ -2316,5 +2334,27 @@ mod tests {
             "expected a test decl, got {:?}",
             out.module().decls
         );
+    }
+}
+
+#[cfg(test)]
+mod private_field_tests {
+    use super::super::test_util::parse_src;
+    use crate::ast::{CtorKind, Decl};
+
+    #[test]
+    fn private_shape_field_parses() {
+        let m = parse_src("export type Set<T> = Set(private items: List<T>)\n");
+        assert!(m.module.decls.len() > 0, "diags={:?}", m.diagnostics);
+        match &m.module.decls[0] {
+            Decl::TypeAdt(t) => match &t.ctors[0].kind {
+                CtorKind::Shape(fields) => {
+                    assert!(fields[0].private);
+                    assert_eq!(fields[0].name.name, "items");
+                }
+                other => panic!("expected shape, got {:?}", other),
+            },
+            other => panic!("expected adt, got {:?}", other),
+        }
     }
 }
