@@ -16,7 +16,7 @@ use crate::lexer::{self, Trivia, TriviaKind};
 use crate::operator::{self};
 use crate::parser::{self, ParseOutput};
 
-const LINE_BUDGET: usize = 80;
+const LINE_BUDGET: usize = 100;
 
 // ─────────────────────────── public surface ───────────────────────────
 
@@ -793,6 +793,7 @@ fn expr_kind_name(k: &ExprKind) -> &'static str {
         ExprKind::Float(_) => "Float",
         ExprKind::Str(_) => "Str",
         ExprKind::Bool(_) => "Bool",
+        ExprKind::Void => "Void",
         ExprKind::Var(_) => "Var",
         ExprKind::CtorName(_) => "CtorName",
         ExprKind::Template(_) => "Template",
@@ -1141,7 +1142,7 @@ fn collect_expr_carriers(
                 }
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             collect_expr_carriers(text, scrutinee, tokens, out);
             for arm in arms {
                 collect_pattern_carriers(text, &arm.pattern, tokens, out);
@@ -1151,7 +1152,7 @@ fn collect_expr_carriers(
                 collect_expr_carriers(text, &arm.body, tokens, out);
             }
         }
-        ExprKind::Bool(_) | ExprKind::Var(_) | ExprKind::CtorName(_) => {}
+        ExprKind::Bool(_) | ExprKind::Void | ExprKind::Var(_) | ExprKind::CtorName(_) => {}
     }
 }
 
@@ -1605,6 +1606,11 @@ fn collect_decl_landmarks(
             for (j, f) in e.fns.iter().enumerate() {
                 let fp = format!("{path}.extern.fn.{j}");
                 lm.push(landmark(f.span.start, fp.clone(), "start"));
+                for (gi, g) in f.generics.iter().enumerate() {
+                    let gp = format!("{fp}.generic.{gi}");
+                    lm.push(landmark(g.span.start, gp.clone(), "start"));
+                    lm.push(landmark(g.span.end, gp, "ListElementTerminator"));
+                }
                 // Parameter colons are delimiter roles for side-aware trivia.
                 for (k, p) in f.params.iter().enumerate() {
                     let pp = format!("{fp}.param.{k}");
@@ -1709,6 +1715,7 @@ fn collect_type_landmarks(text: &str, t: &TypeExpr, path: &str, lm: &mut Vec<Syn
                 collect_type_landmarks(text, a, &format!("{path}.targ.{i}"), lm);
             }
         }
+        TypeExprKind::Void => {}
         TypeExprKind::Record(fields) => {
             if let Some(open) = find_spelling_offset(text, t.span.start, t.span.end, "{") {
                 lm.push(landmark(open, path, "opener"));
@@ -1934,7 +1941,7 @@ fn direct_child_expr_spans(expr: &Expr) -> Vec<(u32, u32)> {
             }
         }
         ExprKind::Lambda { body, .. } => push(body),
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             push(scrutinee);
             for arm in arms {
                 if let Some(g) = &arm.guard {
@@ -1952,7 +1959,7 @@ fn direct_child_expr_spans(expr: &Expr) -> Vec<(u32, u32)> {
         | ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_)
-        | ExprKind::Bool(_)
+        | ExprKind::Bool(_) | ExprKind::Void
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }
@@ -2250,7 +2257,7 @@ fn collect_expr_landmarks(
                 .unwrap_or(expr.span.end.saturating_sub(1).max(open));
             lm.push(landmark(close, path, "closer"));
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             collect_expr_landmarks(
                 text,
                 scrutinee,
@@ -2508,6 +2515,7 @@ fn collect_expr_landmarks(
         | ExprKind::Float(_)
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
+        | ExprKind::Void
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }
@@ -2767,66 +2775,17 @@ fn walk_block_warnings(
     }
 }
 
-/// Locate the source `?` token for a Propagate node via provenance-verified
-/// tokens (R-M3-10). Never scans raw text for `?` (comment/carrier decoys).
-/// Token work is O(log T + K) via binary search to the operand end, not O(T)
-/// full-vector scans per site.
-fn propagation_question_offset(tokens: &[crate::token::Token], inner: &Expr, expr: &Expr) -> u32 {
-    #[cfg(test)]
-    fn bump_inspects(n: u64) {
-        PROPAGATION_TOKEN_INSPECTS.with(|c| c.set(c.get().saturating_add(n)));
-    }
-    #[cfg(not(test))]
-    fn bump_inspects(_n: u64) {}
-
-    // First token with start >= inner.span.end (monotone binary search).
-    let start_i = tokens.partition_point(|t| t.span.start < inner.span.end);
-    bump_inspects((tokens.len().ilog2() as u64).saturating_add(1));
-    for t in &tokens[start_i..] {
-        bump_inspects(1);
-        if t.span.start >= expr.span.end {
-            break;
-        }
-        if matches!(t.kind, crate::token::TokenKind::Question) && t.span.end <= expr.span.end {
-            // Leftmost `?` after the operand (this Propagate's postfix).
-            return t.span.start;
-        }
-    }
-    // Fallback: last Question token inside the full propagate span.
-    let end_i = tokens.partition_point(|t| t.span.start < expr.span.end);
-    bump_inspects((tokens.len().ilog2() as u64).saturating_add(1));
-    let from = tokens.partition_point(|t| t.span.start < expr.span.start);
-    bump_inspects((tokens.len().ilog2() as u64).saturating_add(1));
-    for t in tokens[from..end_i].iter().rev() {
-        bump_inspects(1);
-        if matches!(t.kind, crate::token::TokenKind::Question) && t.span.end <= expr.span.end {
-            return t.span.start;
-        }
-    }
-    expr.span.end.saturating_sub(1)
-}
-
-#[cfg(test)]
-thread_local! {
-    static PROPAGATION_TOKEN_INSPECTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 fn walk_expr_warnings(
     expr: &Expr,
     sites: &mut Vec<(u32, FormatWarningKind)>,
     root: WarningExprRoot,
     tokens: &[crate::token::Token],
 ) {
+    let _root = root;
     match &expr.kind {
         ExprKind::Propagate(inner) => {
-            let q_offset = propagation_question_offset(tokens, inner, expr);
-            if !matches!(root, WarningExprRoot::LetInitializer) {
-                sites.push((
-                    q_offset,
-                    FormatWarningKind::PropagationDoesNotTerminateBinding,
-                ));
-            }
-            // Nested: the inner expression is NOT a binding root.
+            // R-TRY: prefix `try` is valid as a statement (void gates) and as a
+            // let initializer — no "must terminate binding" warning.
             walk_expr_warnings(inner, sites, WarningExprRoot::Other, tokens);
         }
         ExprKind::Field { base, .. }
@@ -2913,7 +2872,7 @@ fn walk_expr_warnings(
                 }
             }
         }
-        ExprKind::Match { scrutinee, arms } => {
+        ExprKind::Match { scrutinee, arms, .. } => {
             walk_expr_warnings(scrutinee, sites, WarningExprRoot::Other, tokens);
             for arm in arms {
                 if let Some(g) = &arm.guard {
@@ -2931,6 +2890,7 @@ fn walk_expr_warnings(
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
+        | ExprKind::Void
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }

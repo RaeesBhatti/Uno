@@ -5,8 +5,8 @@ use super::super::Printer;
 use super::{ParentCtx, paren_needed};
 use crate::ast::{
     self, Arg, Block, BlockItem, Ctor, CtorKind, CtorPatternArg, ElseBranch, Expr, ExprKind,
-    ListRest, Pattern, PatternKind, PatternLit, PipeOp, RecordFieldPattern, RecordItem, Template,
-    TemplateTag, TypeExpr, TypeExprKind, UnaryOp,
+    ListRest, MatchArm, MatchStyle, Pattern, PatternKind, PatternLit, PipeOp, RecordFieldPattern,
+    RecordItem, Template, TemplateTag, TypeExpr, TypeExprKind, UnaryOp,
 };
 use crate::diag::Span;
 use crate::operator::{self};
@@ -76,6 +76,7 @@ impl<'a> Printer<'a> {
 
     pub(super) fn measure_flat_type(&self, t: &TypeExpr) -> usize {
         match &t.kind {
+            TypeExprKind::Void => 4,
             TypeExprKind::Named { name, args } => {
                 let mut w = name.name.chars().count();
                 if !args.is_empty() {
@@ -152,6 +153,7 @@ impl<'a> Printer<'a> {
             PatternKind::Binding(n) => n.chars().count(),
             PatternKind::Literal(PatternLit::Bool(true)) => 4,
             PatternKind::Literal(PatternLit::Bool(false)) => 5,
+            PatternKind::Literal(PatternLit::Void) => 4,
             PatternKind::Literal(PatternLit::Int(_)) | PatternKind::Literal(PatternLit::Str(_)) => {
                 max_physical_segment_width(self.file.text(), p.span)
             }
@@ -363,6 +365,7 @@ impl<'a> Printer<'a> {
             ExprKind::Template(t) => self.measure_flat_template(t),
             ExprKind::Bool(true) => 4,
             ExprKind::Bool(false) => 5,
+            ExprKind::Void => 4,
             ExprKind::Var(n) | ExprKind::CtorName(n) => n.chars().count(),
             ExprKind::Field { base, name } => {
                 self.measure_flat_expr_in_ctx(base, ParentCtx::Postfix)
@@ -439,13 +442,8 @@ impl<'a> Printer<'a> {
                 op_w + self.measure_flat_expr_in_ctx(operand, ParentCtx::UnaryOperand)
             }
             ExprKind::Propagate(inner) => {
-                // Nested propagate emits `(inner)?` — count the mandatory
-                // parentheses in every flat-width path (R-M3-7/8).
-                if matches!(inner.kind, ExprKind::Propagate(_)) {
-                    2 + self.measure_flat_expr(inner) + 1
-                } else {
-                    self.measure_flat_expr_in_ctx(inner, ParentCtx::PropagateInner) + 1
-                }
+                // R-TRY: `try ` + operand (prefix, like await).
+                4 + self.measure_flat_expr_in_ctx(inner, ParentCtx::PropagateInner)
             }
             ExprKind::Await(inner) => {
                 6 + self.measure_flat_expr_in_ctx(inner, ParentCtx::UnaryOperand) // "await "
@@ -495,12 +493,46 @@ impl<'a> Printer<'a> {
                 // comma list (R-M3-8).
                 usize::MAX / 4
             }
-            // Matches are always vertical (R-M3-8); never report a fictitious
-            // flat width that would embed them in a one-item flat block.
-            ExprKind::Match { .. } => usize::MAX / 4,
+            // Braced matches are always vertical (R-M3-8). Bar-form matches
+            // may be flat when every arm fits on one line (R-MATCH-BARS).
+            ExprKind::Match {
+                scrutinee,
+                arms,
+                style,
+            } => match style {
+                MatchStyle::Bars => self.measure_flat_bar_match(scrutinee, arms),
+                MatchStyle::Braced => usize::MAX / 4,
+            },
             // If/else arms are always multi-line; never treat `if` as flat-fit.
             ExprKind::If(_) => usize::MAX / 4,
         }
+    }
+
+    /// Flat width of one bar-form match arm: `Pat [if g] => body`.
+    pub(super) fn measure_flat_match_arm(&self, arm: &MatchArm) -> usize {
+        let mut w = self.measure_flat_pattern(&arm.pattern);
+        if let Some(g) = &arm.guard {
+            w = w.saturating_add(4); // ` if `
+            w = w.saturating_add(self.measure_flat_expr(g));
+        }
+        w = w.saturating_add(4); // ` => `
+        w.saturating_add(self.measure_flat_expr(&arm.body))
+    }
+
+    /// Flat width of `match scrutinee | arm | arm | …` (including `match `).
+    /// Returns a huge width when any arm cannot be written flat.
+    pub(super) fn measure_flat_bar_match(&self, scrutinee: &Expr, arms: &[MatchArm]) -> usize {
+        let mut w: usize = 6; // `match `
+        w = w.saturating_add(self.measure_flat_expr(scrutinee));
+        for arm in arms {
+            let arm_w = self.measure_flat_match_arm(arm);
+            if arm_w >= usize::MAX / 4 {
+                return usize::MAX / 4;
+            }
+            w = w.saturating_add(3); // ` | `
+            w = w.saturating_add(arm_w);
+        }
+        w
     }
 
     /// Structural flat width of an `if` (including else / else-if chains).
@@ -667,32 +699,21 @@ impl<'a> Printer<'a> {
                 *col = col.saturating_add(5);
                 *col > LINE_BUDGET
             }
+            ExprKind::Void => {
+                *col = col.saturating_add(4);
+                *col > LINE_BUDGET
+            }
             ExprKind::Var(n) | ExprKind::CtorName(n) => {
                 *col = col.saturating_add(n.chars().count());
                 *col > LINE_BUDGET
             }
             ExprKind::Propagate(inner) => {
-                if matches!(inner.kind, ExprKind::Propagate(_)) {
-                    *col = col.saturating_add(1); // (
-                    if *col > LINE_BUDGET {
-                        return true;
-                    }
-                    if self.advance_col_for_flat_expr(col, inner) {
-                        return true;
-                    }
-                    *col = col.saturating_add(1); // )
-                    if *col > LINE_BUDGET {
-                        return true;
-                    }
-                    *col = col.saturating_add(1); // ?
-                    return *col > LINE_BUDGET;
-                }
-                // Emission uses PropagateInner — count required groups (R-M3-9).
-                if self.advance_col_for_flat_expr_in_ctx(col, inner, ParentCtx::PropagateInner) {
+                // `try ` + operand
+                *col = col.saturating_add(4);
+                if *col > LINE_BUDGET {
                     return true;
                 }
-                *col = col.saturating_add(1);
-                *col > LINE_BUDGET
+                self.advance_col_for_flat_expr_in_ctx(col, inner, ParentCtx::PropagateInner)
             }
             ExprKind::Call { callee, args } => {
                 if self.advance_col_for_flat_expr_in_ctx(col, callee, ParentCtx::Postfix) {
@@ -931,8 +952,48 @@ impl<'a> Printer<'a> {
                 // Multi-item / let blocks are vertical owners.
                 true
             }
-            ExprKind::Match { .. } => true, // always vertical
-            ExprKind::If(_) => true,        // always multi-line then/else arms
+            ExprKind::Match {
+                scrutinee,
+                arms,
+                style,
+            } => match style {
+                MatchStyle::Bars => {
+                    // `match ` already counted by caller? No — full expr width.
+                    *col = col.saturating_add(6); // `match `
+                    if *col > LINE_BUDGET {
+                        return true;
+                    }
+                    if self.advance_col_for_flat_expr(col, scrutinee) {
+                        return true;
+                    }
+                    for arm in arms {
+                        *col = col.saturating_add(3); // ` | `
+                        if *col > LINE_BUDGET {
+                            return true;
+                        }
+                        *col = col.saturating_add(self.measure_flat_pattern(&arm.pattern));
+                        if let Some(g) = &arm.guard {
+                            *col = col.saturating_add(4); // ` if `
+                            if self.advance_col_for_flat_expr(col, g) {
+                                return true;
+                            }
+                        }
+                        *col = col.saturating_add(4); // ` => `
+                        if *col > LINE_BUDGET {
+                            return true;
+                        }
+                        if self.advance_col_for_flat_expr(col, &arm.body) {
+                            return true;
+                        }
+                        if *col > LINE_BUDGET {
+                            return true;
+                        }
+                    }
+                    *col > LINE_BUDGET
+                }
+                MatchStyle::Braced => true, // always vertical
+            },
+            ExprKind::If(_) => true, // always multi-line then/else arms
         }
     }
 

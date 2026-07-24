@@ -6,15 +6,15 @@ use super::super::{
     FormatError, LINE_BUDGET, TriviaLineClass, expr_owned_group_layers, find_matching_delim_close,
     find_matching_delim_open, find_spelling_offset, find_spelling_offset_nearest_before,
     gap_is_immediate_exterior, literal_kind_pred, literal_token_span_within,
-    propagation_question_offset,
+
 };
 use super::Printer;
 use super::{BetweenLayout, EmitMode};
 use crate::ast::{
     self, Arg, BinaryOp, Block, BlockItem, Ctor, CtorKind, CtorPattern, CtorPatternArg, Decl,
     ElseBranch, Expr, ExprKind, Import, ImportItem, ImportKind, LetLhs, ListRest, MatchArm,
-    Pattern, PatternKind, PatternLit, PipeOp, RecordFieldPattern, RecordItem, RecordPattern,
-    Template, TemplateTag, TypeExpr, TypeExprKind, UnaryOp,
+    MatchStyle, Pattern, PatternKind, PatternLit, PipeOp, RecordFieldPattern, RecordItem,
+    RecordPattern, Template, TemplateTag, TypeExpr, TypeExprKind, UnaryOp,
 };
 use crate::diag::Span;
 use crate::lexer::{Trivia, TriviaKind};
@@ -100,12 +100,8 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
         | ExprKind::Produce(_)
                 | ExprKind::Assert(_)
         ),
-        // Pipeline under `?` stays unparenthesized (ono-spec §4.3 / §6.4).
-        // Binary under `?` also stays unparenthesized: `a + b?` is
-        // Propagate(Add(a,b)); parenthesizing would be redundant (R-M3-9).
-        // return/assert capture lowest-precedence operands (R-M2-25 / R-M3-9):
-        // `(return a)?` and `(return a) |> b` must keep their groups.
-        // If/match are primary and self-delimiting — no synthesized groups.
+        // R-TRY: `try` takes a full expression operand (pipes stay bare).
+        // return/assert as try operands need groups so they don't swallow the rest.
         ParentCtx::PropagateInner => matches!(
             expr.kind,
             ExprKind::Lambda { .. } | ExprKind::Return(_)
@@ -117,14 +113,9 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
                 let pipe = operator::infix_operator_for_kind(InfixOperatorKind::Pipe(PipeOp::Pipe));
                 my.lbp() < pipe.lbp()
             }
-            // Unparenthesized postfix `?` cannot be followed by a pipe (R-M2-16);
-            // retain/synthesize a group around a propagated pipeline subject.
+            // Prefix `try` is looser than pipes: Pipe(Try(a), f) needs `(try a) |> f`
+            // so it does not reparse as `try (a |> f)`. `await` is tight — no group.
             ExprKind::Propagate(_) => true,
-            ExprKind::Await(inner) | ExprKind::Unary { operand: inner, .. }
-                if matches!(inner.kind, ExprKind::Propagate(_)) =>
-            {
-                true
-            }
             // If/match are primary expressions; their blocks delimit them
             // without a surrounding group (R-M3-9 / ordinary parenthesis rule).
             ExprKind::Lambda { .. } | ExprKind::Return(_)
@@ -164,9 +155,10 @@ fn bin_operand_needs_paren(expr: &Expr, parent_op: BinaryOp, side: OperandSide) 
                 _ => false,
             }
         }
-        // Postfix `?` is looser than every binary (ono-spec §4.3): a
-        // Propagate used as a binary operand needs an operand group
-        // (`(e?) + 1`), or the `?` would capture the whole binary instead.
+        // Prefix `try` is looser than binaries: `(try e) + 1` must keep the
+        // group or it reparses as `try (e + 1)`. `x + try e` also needs a
+        // group on the right for the same reason when printing Try as the
+        // binary operand.
         ExprKind::Propagate(_) => true,
         // R-M2-25: return/assert capture a full lowest-precedence operand.
         // Without groups, `(return a) + b` would reparse as `return (a + b)`.
@@ -243,7 +235,8 @@ impl<'a> Printer<'a> {
                     self.emit_type(rt)?;
                 }
                 self.push_str(" ")?;
-                self.emit_block(&f.body)?;
+                // Function bodies are never one-line `{ expr }` (readability).
+                self.emit_block_layout(&f.body, true)?;
             }
             Decl::TypeAdt(t) => {
                 self.emit_docs(&t.doc)?;
@@ -313,14 +306,21 @@ impl<'a> Printer<'a> {
                             self.push_str(" as ")?;
                             self.push_str(&r.name)?;
                         }
+                        let after_name = f
+                            .rename
+                            .as_ref()
+                            .map(|r| r.span.end)
+                            .unwrap_or(f.foreign_name.span.end);
+                        // Closer-owned suffix `>(` when generics are present (R-M3-8).
+                        self.emit_generics(&f.generics, after_name, f.span.end, 1)?;
                         self.push_str("(")?;
                         let paren = find_matching_delim_open(
                             &self.tokens,
-                            f.foreign_name.span.end,
+                            after_name,
                             f.span.end,
                             crate::token::TokenKind::LParen,
                         )
-                        .unwrap_or(f.foreign_name.span.end);
+                        .unwrap_or(after_name);
                         let close = find_matching_delim_close(
                             &self.tokens,
                             paren,
@@ -355,7 +355,8 @@ impl<'a> Printer<'a> {
                 self.push_str("test ")?;
                 self.emit_string_lit(&t.name)?;
                 self.push_str(" ")?;
-                self.emit_block(&t.body)?;
+                // Test bodies are never one-line `{ expr }` (same as functions).
+                self.emit_block_layout(&t.body, true)?;
             }
         }
         Ok(())
@@ -601,7 +602,7 @@ impl<'a> Printer<'a> {
         list_close: u32,
         // Width of the complete closer-owned suffix after the parameter list
         // interior (e.g. `): Return {` for declarations, `): Return` for
-        // extern members). Measured against the 80-scalar budget (R-M3-8).
+        // extern members). Measured against the line budget (R-M3-6/8).
         closer_suffix_width: usize,
     ) -> Result<(), FormatError> {
         if params.is_empty() {
@@ -705,7 +706,7 @@ impl<'a> Printer<'a> {
             let has_mid = self.has_trivia_in(after_eq, c.span.start);
             // A fitting single constructor stays inline; a non-fitting one
             // (including nullary) takes the multi-ctor vertical leading-bar
-            // form so the complete declaration respects the 80-scalar budget
+            // form so the complete declaration respects the line budget
             // (R-M3-8). Nullary retains its disambiguating bar in both forms.
             let force_vertical =
                 !has_mid && self.col + self.measure_flat_single_ctor_inline(c) > LINE_BUDGET;
@@ -898,6 +899,9 @@ impl<'a> Printer<'a> {
         closer_suffix_width: usize,
     ) -> Result<(), FormatError> {
         match &t.kind {
+            TypeExprKind::Void => {
+                self.push_str("void")?;
+            }
             TypeExprKind::Named { name, args } => {
                 self.push_str(&name.name)?;
                 if !args.is_empty() {
@@ -1115,13 +1119,11 @@ impl<'a> Printer<'a> {
         self.emit_block_layout(block, false)
     }
 
-    /// Emit a block. When `force_vertical` is true (if/else arms), never use
-    /// the one-line `{ expr }` form — prefer:
+    /// Emit a block. When `force_vertical` is true (function/test bodies,
+    /// if/else arms), never use the one-line `{ expr }` form — prefer:
     /// ```text
-    /// if (cond) {
-    ///   body
-    /// } else {
-    ///   body
+    /// function f(): Int {
+    ///   return 1
     /// }
     /// ```
     fn emit_block_layout(
@@ -1136,7 +1138,7 @@ impl<'a> Printer<'a> {
             return Ok(());
         }
         // One-item comment-free blocks may be flat when they fit (R-M3-8),
-        // except if/else arms which are always multi-line for readability.
+        // except function/test bodies and if/else arms (always multi-line).
         // Matches are always vertical owners — never embed in a flat block.
         // Physical-segment fitting: a carrier hard break alone must not force
         // an otherwise-flat one-item block vertical (R-M3-6).
@@ -1161,6 +1163,13 @@ impl<'a> Printer<'a> {
         self.push_str("{")?;
         self.indent += 1;
         for (i, item) in block.items.iter().enumerate() {
+            // R-FMT-EXIT-BLANK: blank above bare return/produce/panic only when
+            // more than one statement sits above it in the same contiguous run
+            // (no intervening early-exit-if blank). Layout owns this blank —
+            // source blank lines before the exit are dropped (see emit path).
+            if ast::should_blank_before_exit_stmt(&block.items, i) {
+                self.emit_blank()?;
+            }
             self.force_newline()?;
             match item {
                 BlockItem::Let(l) => {
@@ -1192,6 +1201,12 @@ impl<'a> Printer<'a> {
                     self.emit_eol_after(l.span.end)?;
                 }
                 BlockItem::Expr(e) => {
+                    // Bare exit spacing is layout-owned (R-FMT-EXIT-BLANK). Skip
+                    // source blank lines so a previous over-eager invent (or
+                    // hand blank) does not stick when the rule says tight.
+                    if ast::is_exit_stmt_expr(e) {
+                        self.skip_blank_trivia_until(e.span.start);
+                    }
                     self.emit_trivia_before(e.span.start)?;
                     self.prepare_indented_line()?;
                     // R-FMT-EARLY-RETURN: statement-position `if` / `produce if`
@@ -1341,6 +1356,7 @@ impl<'a> Printer<'a> {
                 self.emit_raw_literal(expr)?;
             }
             ExprKind::Bool(b) => self.push_str(if *b { "true" } else { "false" })?,
+            ExprKind::Void => self.push_str("void")?,
             ExprKind::Var(n) | ExprKind::CtorName(n) => self.push_str(n)?,
             ExprKind::Template(t) => self.emit_template(t)?,
             ExprKind::Field { base, name } => {
@@ -1459,9 +1475,13 @@ impl<'a> Printer<'a> {
                 self.push_str(" : ")?;
                 self.emit_expr(else_branch, ParentCtx::Root)?;
             }
-            ExprKind::Match { scrutinee, arms } => {
+            ExprKind::Match {
+                scrutinee,
+                arms,
+                style,
+            } => {
                 // Scrutinee boundary is parser Skip-legal for comments after
-                // `match` and before the body `{` (R-M3-5).
+                // `match` and before the body (R-M3-5).
                 self.push_str("match")?;
                 let match_end = {
                     let text = self.file.text();
@@ -1492,67 +1512,82 @@ impl<'a> Printer<'a> {
                     self.push_str(" ")?;
                     self.emit_expr(scrutinee, ParentCtx::Root)?;
                 }
-                // Trivia between scrutinee and `{` stays before the body.
-                let brace = find_spelling_offset(
-                    self.file.text(),
-                    scrutinee.span.end,
-                    arms.first().map(|a| a.span.start).unwrap_or(expr.span.end),
-                    "{",
-                )
-                .unwrap_or(scrutinee.span.end);
-                if self.has_unconsumed_trivia_in(scrutinee.span.end, brace) {
-                    let emitted_eol = self.emit_eol_after(scrutinee.span.end)?;
-                    self.emit_trivia_between(
-                        scrutinee.span.end,
-                        brace,
-                        BetweenLayout::BeforeKeyword,
-                    )?;
-                    if emitted_eol || self.col > 0 {
+                match style {
+                    MatchStyle::Bars => {
+                        // R-MATCH-BARS: bar form is **single-line only**.
+                        // When it cannot fit flat, rewrite as braced match
+                        // (no multi-line `| arm` layout).
+                        self.emit_bar_match_arms(scrutinee, arms)?;
+                    }
+                    MatchStyle::Braced => {
+                        // Trivia between scrutinee and `{` stays before the body.
+                        let brace = find_spelling_offset(
+                            self.file.text(),
+                            scrutinee.span.end,
+                            arms.first().map(|a| a.span.start).unwrap_or(expr.span.end),
+                            "{",
+                        )
+                        .unwrap_or(scrutinee.span.end);
+                        if self.has_unconsumed_trivia_in(scrutinee.span.end, brace) {
+                            let emitted_eol = self.emit_eol_after(scrutinee.span.end)?;
+                            self.emit_trivia_between(
+                                scrutinee.span.end,
+                                brace,
+                                BetweenLayout::BeforeKeyword,
+                            )?;
+                            if emitted_eol || self.col > 0 {
+                                self.force_newline()?;
+                                self.emit_indent()?;
+                            }
+                            self.push_str("{")?;
+                        } else {
+                            self.push_str(" {")?;
+                        }
+                        self.indent += 1;
+                        for arm in arms {
+                            self.force_newline()?;
+                            self.emit_trivia_before(arm.span.start)?;
+                            self.prepare_indented_line()?;
+                            self.emit_match_arm(arm)?;
+                            self.emit_trailing_comma_side_aware(arm.span.end)?;
+                        }
+                        // Provenance-matched brace closer — erased outer groups widen
+                        // `expr.span` through `)`, so `span.end - 1` is the outer `)`
+                        // and would pull post-`}` comments inside the match (R-M3-5/9).
+                        let brace = find_matching_delim_open(
+                            &self.tokens,
+                            scrutinee.span.end,
+                            expr.span.end,
+                            crate::token::TokenKind::LBrace,
+                        )
+                        .or_else(|| {
+                            find_spelling_offset(
+                                self.file.text(),
+                                scrutinee.span.end,
+                                expr.span.end,
+                                "{",
+                            )
+                        })
+                        .unwrap_or(scrutinee.span.end);
+                        let closer = find_matching_delim_close(
+                            &self.tokens,
+                            brace,
+                            expr.span.end,
+                            crate::token::TokenKind::LBrace,
+                            crate::token::TokenKind::RBrace,
+                        )
+                        .unwrap_or(
+                            arms.last()
+                                .map(|a| a.span.end)
+                                .unwrap_or(scrutinee.span.end),
+                        );
+                        self.emit_pre_closer_trivia(closer)?;
+                        self.indent = self.indent.saturating_sub(1);
                         self.force_newline()?;
                         self.emit_indent()?;
+                        self.push_str("}")?;
                     }
-                    self.push_str("{")?;
-                } else {
-                    self.push_str(" {")?;
                 }
-                self.indent += 1;
-                for arm in arms {
-                    self.force_newline()?;
-                    self.emit_trivia_before(arm.span.start)?;
-                    self.prepare_indented_line()?;
-                    self.emit_match_arm(arm)?;
-                    self.emit_trailing_comma_side_aware(arm.span.end)?;
-                }
-                // Provenance-matched brace closer — erased outer groups widen
-                // `expr.span` through `)`, so `span.end - 1` is the outer `)`
-                // and would pull post-`}` comments inside the match (R-M3-5/9).
-                let brace = find_matching_delim_open(
-                    &self.tokens,
-                    scrutinee.span.end,
-                    expr.span.end,
-                    crate::token::TokenKind::LBrace,
-                )
-                .or_else(|| {
-                    find_spelling_offset(self.file.text(), scrutinee.span.end, expr.span.end, "{")
-                })
-                .unwrap_or(scrutinee.span.end);
-                let closer = find_matching_delim_close(
-                    &self.tokens,
-                    brace,
-                    expr.span.end,
-                    crate::token::TokenKind::LBrace,
-                    crate::token::TokenKind::RBrace,
-                )
-                .unwrap_or(
-                    arms.last()
-                        .map(|a| a.span.end)
-                        .unwrap_or(scrutinee.span.end),
-                );
-                self.emit_pre_closer_trivia(closer)?;
-                self.indent = self.indent.saturating_sub(1);
-                self.force_newline()?;
-                self.emit_indent()?;
-                self.push_str("}")?;
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 self.emit_expr(lhs, ParentCtx::BinLeft(*op))?;
@@ -1608,30 +1643,9 @@ impl<'a> Printer<'a> {
                 self.emit_pipeline(*op, subject, stage, enclosing_suffix)?;
             }
             ExprKind::Propagate(inner) => {
-                // Nested propagate needs paren: (g()?)?
-                // Pipelines stay unparenthesized under `?` (ono-spec §4.3/§6.4).
-                // When the inner propagate already retains a source group named
-                // by trivia, that group is the nested-propagate delimiter —
-                // do not synthesize a second pair (R-M3-9 / R-M3-5).
-                if matches!(inner.kind, ExprKind::Propagate(_)) {
-                    if self.should_retain_group(inner) {
-                        self.emit_expr(inner, ParentCtx::Root)?;
-                    } else {
-                        self.push_str("(")?;
-                        self.emit_expr(inner, ParentCtx::Root)?;
-                        self.push_str(")")?;
-                    }
-                } else {
-                    self.emit_expr(inner, ParentCtx::PropagateInner)?;
-                }
-                // Locate `?` via token provenance — erased outer groups widen
-                // `expr.span` through the closer, so `span.end - 1` is the
-                // outer `)`, not the postfix (R-M3-5/9). Right edge is the
-                // byte after `?` so trailing interior trivia stays with the
-                // retained-group trail, not AfterOperator of `?`.
-                let q_start = propagation_question_offset(&self.tokens, inner, expr);
-                let q_end = q_start.saturating_add(1);
-                self.emit_postfix_op_with_trivia(inner.span.end, q_end.max(inner.span.end), "?")?;
+                // R-TRY: prefix `try e` (same emit shape as `await`).
+                self.push_str("try")?;
+                self.emit_keyword_operand_gap(expr.span.start, inner, ParentCtx::PropagateInner)?;
             }
             ExprKind::Await(inner) => {
                 self.push_str("await")?;
@@ -2270,9 +2284,16 @@ impl<'a> Printer<'a> {
         match &expr.kind {
             ExprKind::Binary { lhs, .. } | ExprKind::Pipe { subject: lhs, .. } => lhs.span.start,
             ExprKind::Ternary { cond, .. } => cond.span.start,
-            ExprKind::Propagate(inner)
-            | ExprKind::Field { base: inner, .. }
-            | ExprKind::OptField { base: inner, .. } => inner.span.start,
+            ExprKind::Propagate(inner) => find_spelling_offset(
+                self.file.text(),
+                expr.span.start,
+                inner.span.start,
+                "try",
+            )
+            .unwrap_or(expr.span.start),
+            ExprKind::Field { base: inner, .. } | ExprKind::OptField { base: inner, .. } => {
+                inner.span.start
+            }
             ExprKind::Unary { op, operand } => {
                 let spelling = match op {
                     UnaryOp::Not => "!",
@@ -2332,6 +2353,10 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Bool(false) => {
                 find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "false")
+                    .unwrap_or(expr.span.start.saturating_add(1))
+            }
+            ExprKind::Void => {
+                find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "void")
                     .unwrap_or(expr.span.start.saturating_add(1))
             }
             // Composite forms: first real token of the form, not the outer
@@ -2405,17 +2430,11 @@ impl<'a> Printer<'a> {
             // Erased outer groups widen `expr.span` through `)`; trailing
             // interior trivia sits after the real core, not at the closer.
             // Never use `span.end - 1` here — that is the outer `)` (R-M3-9).
-            ExprKind::Propagate(inner) => {
-                // Postfix `?` is part of the core; locate via provenance so
-                // erased outer groups and same-line trailing comments cannot
-                // hide the real token (R-M3-5/9).
-                let q = propagation_question_offset(&self.tokens, inner, expr);
-                q.saturating_add(1)
-            }
-            ExprKind::Unary { operand: inner, .. }
+            ExprKind::Propagate(inner)
+            | ExprKind::Unary { operand: inner, .. }
             | ExprKind::Await(inner)
             | ExprKind::Return(inner)
-        | ExprKind::Produce(inner)
+            | ExprKind::Produce(inner)
             | ExprKind::Assert(inner) => inner.span.end,
             ExprKind::Field { name, .. } | ExprKind::OptField { name, .. } => name.span.end,
             ExprKind::If(i) => {
@@ -2454,6 +2473,11 @@ impl<'a> Printer<'a> {
             ExprKind::Bool(false) => {
                 find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "false")
                     .map(|s| s.saturating_add(5))
+                    .unwrap_or(expr.span.end.saturating_sub(1))
+            }
+            ExprKind::Void => {
+                find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "void")
+                    .map(|s| s.saturating_add(4))
                     .unwrap_or(expr.span.end.saturating_sub(1))
             }
             ExprKind::Var(n) | ExprKind::CtorName(n) => {
@@ -2552,7 +2576,7 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Lambda { body, .. } => body.span.end,
             ExprKind::Block(b) => b.span.end,
-            ExprKind::Match { scrutinee, arms } => {
+            ExprKind::Match { scrutinee, arms, .. } => {
                 let brace = find_matching_delim_open(
                     &self.tokens,
                     scrutinee.span.end,
@@ -2787,6 +2811,9 @@ impl<'a> Printer<'a> {
                     self.emit_trivia_between(else_end, body_start, BetweenLayout::BeforeKeyword)?;
                 }
                 for (j, item) in b.items.iter().enumerate() {
+                    if ast::should_blank_before_exit_stmt(&b.items, j) {
+                        self.emit_blank()?;
+                    }
                     self.force_newline()?;
                     match item {
                         BlockItem::Let(l) => {
@@ -2803,6 +2830,9 @@ impl<'a> Printer<'a> {
                             self.emit_eol_after(l.span.end)?;
                         }
                         BlockItem::Expr(ex) => {
+                            if ast::is_exit_stmt_expr(ex) {
+                                self.skip_blank_trivia_until(ex.span.start);
+                            }
                             self.emit_trivia_before(ex.span.start)?;
                             self.prepare_indented_line()?;
                             if let Some(inner) = ast::early_return_stmt_if(ex) {
@@ -3006,6 +3036,72 @@ impl<'a> Printer<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Emit bar-form match arms as a single line, or as a **braced** match
+    /// when they cannot fit (R-MATCH-BARS: no multi-line `| arm` layout).
+    fn emit_bar_match_arms(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<(), FormatError> {
+        // Comments between scrutinee/arms force braced so comment side is kept.
+        let mut use_braces = false;
+        let mut cursor = scrutinee.span.end;
+        for arm in arms {
+            if self.has_comment_trivia_in(cursor, arm.span.start) {
+                use_braces = true;
+                break;
+            }
+            cursor = arm.span.end;
+        }
+        // Any arm that cannot be written flat (multi-op block, nested if, …).
+        if !use_braces {
+            for arm in arms {
+                if self.measure_flat_match_arm(arm) >= usize::MAX / 4 {
+                    use_braces = true;
+                    break;
+                }
+            }
+        }
+        // Flat width from current column through the whole bar match tail.
+        // Scrutinee is already emitted; remaining is ` | arm | arm …`.
+        if !use_braces {
+            let mut flat_tail = 0usize;
+            for arm in arms {
+                flat_tail = flat_tail.saturating_add(3); // ` | `
+                flat_tail = flat_tail.saturating_add(self.measure_flat_match_arm(arm));
+            }
+            if self.col.saturating_add(flat_tail) > LINE_BUDGET {
+                use_braces = true;
+            }
+        }
+
+        if !use_braces {
+            for arm in arms {
+                self.push_str(" | ")?;
+                // Drop blank lines between arms when collapsing to one line.
+                self.skip_blank_trivia_until(arm.span.start);
+                self.emit_match_arm(arm)?;
+            }
+            return Ok(());
+        }
+
+        // Invent braces (layout-owned). Arms keep commas like braced match.
+        self.push_str(" {")?;
+        self.indent += 1;
+        for arm in arms {
+            self.force_newline()?;
+            self.emit_trivia_before(arm.span.start)?;
+            self.prepare_indented_line()?;
+            self.emit_match_arm(arm)?;
+            self.push_str(",")?;
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.force_newline()?;
+        self.emit_indent()?;
+        self.push_str("}")?;
         Ok(())
     }
 
@@ -3666,6 +3762,7 @@ impl<'a> Printer<'a> {
             PatternKind::Literal(lit) => match lit {
                 PatternLit::Int(_) | PatternLit::Str(_) => self.emit_raw_span(p.span)?,
                 PatternLit::Bool(b) => self.push_str(if *b { "true" } else { "false" })?,
+                PatternLit::Void => self.push_str("void")?,
             },
             PatternKind::Ctor(c) => self.emit_ctor_pattern(c)?,
             PatternKind::Record(r) => self.emit_record_pattern(r)?,

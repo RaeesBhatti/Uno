@@ -203,6 +203,23 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
+    /// Advance past blank-line trivia that starts before `before` without
+    /// emitting it. Used when collapsing multi-line bar-match source to a
+    /// single-line bar form (R-MATCH-BARS); comments force braced rewrite.
+    fn skip_blank_trivia_until(&mut self, before: u32) {
+        while self.trivia_i < self.trivia.len() {
+            let t = &self.trivia[self.trivia_i];
+            if t.span.start >= before {
+                break;
+            }
+            if t.kind == TriviaKind::BlankLine {
+                self.trivia_i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Emit every remaining trivia whose span ends at or before `before`.
     fn emit_trivia_before(&mut self, before: u32) -> Result<(), FormatError> {
         while self.trivia_i < self.trivia.len() {

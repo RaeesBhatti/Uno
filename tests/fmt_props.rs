@@ -113,8 +113,8 @@ fn arb_expr(depth: u32) -> BoxedStrategy<String> {
         // Field / opt-field
         (arb_lower(), arb_lower()).prop_map(|(a, b)| format!("{a}.{b}")),
         (arb_lower(), arb_lower()).prop_map(|(a, b)| format!("{a}?.{b}")),
-        // Propagate
-        arb_lower().prop_map(|e| format!("{e}?")),
+        // try (R-TRY)
+        arb_lower().prop_map(|e| format!("try {e}")),
         // Lambda — body leaf or grouped to avoid trailing operator glue
         (arb_lower(), leaf.clone()).prop_map(|(p, b)| format!("({p}) => {b}")),
         // Record-bodied lambda (formatter adds clarity parens)
@@ -261,7 +261,7 @@ fn arb_body_decl() -> impl Strategy<Value = String> {
         // pipeline with optional stage
         (arb_lower(), arb_lower()).prop_map(|(a, f)| format!("let x = {a} |?> {f}\n")),
         // nested propagate
-        Just("let x = (g()?)?\n".into()),
+        Just("let x = try try g()\n".into()),
         // R-M2-25 groups
         Just("let x = (return a) + b\n".into()),
         Just("let x = (assert a) && b\n".into()),
@@ -521,7 +521,7 @@ fn non_skippable_regressions() {
         "let x = 1 // keep\n",
         "// keep\nlet x = 1\n",
         "function f(unused: Int): Int {\n  a\n  (-b)\n}\n",
-        "let raw = path |> json.parse |> result.mapErr(to: ParseError)?\n",
+        "let raw = try path |> json.parse |> result.mapErr(to: ParseError)\n",
         "type Opt<T> = Some(T) | None\n",
         // ListRest::Wildcard (`..._`) — clean reparse, carriers, trivia, idempotence.
         "let x = match xs { [head, ..._] => head }\n",

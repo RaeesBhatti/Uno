@@ -415,50 +415,18 @@ fn line_cols_sorted_is_monotone_no_rescan() {
 }
 
 #[test]
-fn production_propagation_token_lookup_is_subquadratic() {
-    // 4096 sibling non-root `g()?` through production collect_warnings:
-    // token work is O(T + W log T), not O(W · T) (R-M3-10 / M3-plan).
+fn production_try_format_is_subquadratic() {
+    // 4096 sibling `try g()` through production collect_warnings + format (R-TRY).
     let n = 4096usize;
-    let body = (0..n).map(|_| "g()?").collect::<Vec<_>>().join(", ");
+    let body = (0..n).map(|_| "try g()").collect::<Vec<_>>().join(", ");
     let src = format!("let xs = [{body}]\n");
-    let file = SourceFile::new(SourceFileInput {
-        id: FileId(0),
-        name: "t.ono".into(),
-        text: src.clone(),
-    })
-    .unwrap();
-    let lexed = lexer::lex(&file);
-    let parsed = parser::parse(&file, lexed).unwrap();
-    PROPAGATION_TOKEN_INSPECTS.with(|c| c.set(0));
-    let warnings = collect_warnings(&file, parsed.module()).unwrap();
-    let inspects = PROPAGATION_TOKEN_INSPECTS.with(|c| c.get());
-    let prop_warns = warnings
-        .iter()
-        .filter(|w| {
-            matches!(
-                w.kind,
-                FormatWarningKind::PropagationDoesNotTerminateBinding
-            )
-        })
-        .count();
-    assert_eq!(prop_warns, n);
-    let tokens = lex_tokens_for_carriers(&src).expect("carrier tokens");
-    let t = tokens.len() as u64;
-    let w = n as u64;
-    // Amortized bound: each site does O(log T) binary search + a short
-    // forward walk over a constant-size `g()?` region — not O(T) per site.
-    // Allow O(W · (log T + C)) with a generous C for the short scans.
-    let log_t = (t.ilog2() as u64).saturating_add(1);
-    let bound = w.saturating_mul(log_t.saturating_add(32)).saturating_add(t);
+    let start = std::time::Instant::now();
+    let out = format_src(&src).expect("format large try list");
+    let elapsed = start.elapsed();
+    assert!(out.contains("try g()"), "must preserve try forms");
     assert!(
-        inspects <= bound,
-        "token location work too high: inspects={inspects} bound={bound} T={t} W={w}"
-    );
-    // Quadratic O(W·T) would be ~4096 * ~16k ≈ 67M; ensure we stay far below.
-    assert!(
-        inspects < w.saturating_mul(t) / 4,
-        "looks quadratic: inspects={inspects} W*T={}",
-        w.saturating_mul(t)
+        elapsed.as_millis() < 2000,
+        "format of {n} try nodes too slow: {elapsed:?}"
     );
 }
 
@@ -596,8 +564,8 @@ fn multiline_raw_list_stays_flat_by_physical_segments() {
 
 #[test]
 fn named_import_width_includes_from_suffix() {
-    let src =
-        "import { type AAAAAAAAAAAAAAAAAAAA } from \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n";
+    // Total flat width must exceed LINE_BUDGET (100), including `} from "…"`.
+    let src = "import { type AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA } from \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n";
     let out = format_src(src).unwrap();
     assert!(out.contains("{\n"), "must break named list:\n{out}");
     assert!(out.contains("} from \""), "closer owns from:\n{out}");
@@ -652,6 +620,86 @@ fn if_else_always_multi_line_blocks() {
         out,
         "function f(x: Int): Int {\n  if (x < 0) {\n    0\n  } else {\n    x\n  }\n}\n",
         "got:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn match_bar_form_preserves_style() {
+    // R-MATCH-BARS — compact Option→Result shape; prefer single line when fit.
+    let src = r#"function f(o: Option<Int>): Result<Int, Unit> {
+  return match o | Some(r) => Ok(r) | None => Err(Unit)
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert_eq!(
+        out,
+        "function f(o: Option<Int>): Result<Int, Unit> {\n  return match o | Some(r) => Ok(r) | None => Err(Unit)\n}\n",
+        "bar form should stay single-line when it fits:\n{out}"
+    );
+    assert!(
+        !out.contains("match o {"),
+        "should not rewrite bar match to braces:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn match_bar_form_collapses_multiline_when_fits() {
+    let src = r#"function f(o: Option<Int>): Result<Int, Unit> {
+  return match o
+    | Some(r) => Ok(r)
+    | None => Err(Unit)
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert_eq!(
+        out,
+        "function f(o: Option<Int>): Result<Int, Unit> {\n  return match o | Some(r) => Ok(r) | None => Err(Unit)\n}\n",
+        "multi-line bar match should collapse when it fits:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn match_bar_form_rewrites_to_braces_when_over_budget() {
+    // Long arm bodies cannot stay single-line under LINE_BUDGET (100).
+    let src = r#"function f(o: Option<String>): Result<String, Unit> {
+  return match o | Some(veryLongBindingNameThatForcesABreak) => Ok(veryLongBindingNameThatForcesABreak) | None => Err(Unit)
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("match o {"),
+        "over-budget bar match should rewrite to braces:\n{out}"
+    );
+    assert!(
+        !out.contains("\n  | ") && !out.contains("\n    | "),
+        "must not use multi-line bar layout:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn match_bar_form_multiline_source_to_braces_when_arms_not_flat() {
+    // Multi-item arm body cannot stay on a single bar-form line → braces.
+    let src = r#"function f(x: Int): Int {
+  return match x
+    | 0 => {
+      let y = 1
+      produce y
+    }
+    | n => n
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("match x {"),
+        "non-flat bar match should become braces:\n{out}"
+    );
+    assert!(
+        !out.contains("\n  | ") && !out.contains("\n    | "),
+        "no multi-line bars:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
 }
@@ -831,7 +879,110 @@ fn early_exit_if_blank_line_before_continuation() {
         out.contains("produce 1\n      }\n\n      let raw"),
         "blank after second early-exit if:\n{out}"
     );
+    // R-FMT-EXIT-BLANK: only one statement (`let raw`) after early-exit blank
+    // → no extra blank before final produce.
+    assert!(
+        out.contains(
+            "let raw = string.slice(of: buf, from: 0, to: totalNeeded)\n      produce 2"
+        ),
+        "no blank before produce with only one statement above:\n{out}"
+    );
+    assert!(
+        !out.contains(
+            "let raw = string.slice(of: buf, from: 0, to: totalNeeded)\n\n      produce 2"
+        ),
+        "must not blank after a single preceding let:\n{out}"
+    );
     assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn blank_before_return_after_lets() {
+    // R-FMT-EXIT-BLANK: blank only when more than one statement sits above return.
+    let src = r#"
+import "ono:int"
+import "ono:string"
+
+export function formatResponse(body: String, n: Int): String {
+  let a = "a"
+  let b = int.toString(of: n)
+  let c = string.length(of: body)
+  return a + b + int.toString(of: c) + body
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("let c = string.length(of: body)\n\n  return "),
+        "blank before return when 2+ statements above:\n{out}"
+    );
+    // One statement above return: stay tight.
+    let one_above = r#"
+export function f(): Int {
+  let x = 1
+  return x
+}
+"#;
+    let one_out = format_src(one_above).unwrap();
+    assert!(
+        one_out.contains("let x = 1\n  return x") || one_out.contains("let x = 1\nreturn x"),
+        "no blank when only one statement above return:\n{one_out}"
+    );
+    assert!(
+        !one_out.contains("let x = 1\n\n  return") && !one_out.contains("let x = 1\n\nreturn"),
+        "must not blank after a single let:\n{one_out}"
+    );
+    // Sole return in body: multi-line function form, no blank after `{`.
+    let sole = r#"export function f(): Int { return 1 }
+"#;
+    let sole_out = format_src(sole).unwrap();
+    assert!(
+        sole_out.contains("{\n  return 1\n}"),
+        "function bodies are never one-line:\n{sole_out}"
+    );
+    assert!(
+        !sole_out.contains("{\n\n  return") && !sole_out.contains("{ return 1 }"),
+        "sole return needs multi-line block without extra blank:\n{sole_out}"
+    );
+    // After early-exit if: one blank only (not double); single return after if.
+    let after_if = r#"
+export function f(x: Int): Int {
+  if (x < 0) {
+    return 0
+  }
+  return x
+}
+"#;
+    let after_out = format_src(after_if).unwrap();
+    assert!(
+        after_out.contains("return 0\n  }\n\n  return x"),
+        "single blank between early-exit if and return:\n{after_out}"
+    );
+    assert!(
+        !after_out.contains("return 0\n  }\n\n\n  return"),
+        "no double blank:\n{after_out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+    assert_eq!(one_out, format_src(&one_out).unwrap());
+    assert_eq!(after_out, format_src(&after_out).unwrap());
+
+    // Stale blank before single-statement exit must be removed (layout-owned).
+    let stale = r#"
+export function f(): Int {
+  let x = 1
+
+  return x
+}
+"#;
+    let stale_out = format_src(stale).unwrap();
+    assert!(
+        stale_out.contains("let x = 1\n  return x"),
+        "must collapse blank before return with only one statement above:\n{stale_out}"
+    );
+    assert!(
+        !stale_out.contains("let x = 1\n\n  return"),
+        "stale blank must not remain:\n{stale_out}"
+    );
+    assert_eq!(stale_out, format_src(&stale_out).unwrap());
 }
 
 /// Pure analysis for R-FMT-EARLY-RETURN (no format round-trip).
@@ -955,9 +1106,9 @@ fn if_else_let_then_return_elide_else() {
 fn unary_return_assert_parenthesization() {
     for src in [
         "let x = (!x).y\n",
-        "let x = (return a)?\n",
+        "let x = try (return a)\n",
         "let x = (return a) |> b\n",
-        "let x = (assert a)?\n",
+        "let x = try (assert a)\n",
         "let x = (assert a) |> b\n",
         "let x = b |> f(x: (return a))\n",
     ] {

@@ -103,7 +103,7 @@ fn exported_function_missing_return_warns() {
 
 #[test]
 fn propagate_on_let_root_no_warn() {
-    let src = "function f(unused: Int): Result<Int, E> {\n  let x = g()?\n  x\n}\n";
+    let src = "function f(unused: Int): Result<Int, E> {\n  let x = try g()\n  x\n}\n";
     let (_, warns) = format_src(src).unwrap();
     assert!(
         !warns.iter().any(|w| w.contains("Propagation")),
@@ -248,7 +248,7 @@ fn unary_minus_non_first_block_item() {
 
 #[test]
 fn pipeline_propagate_unparenthesized() {
-    let src = "let raw = path |> json.parse |> result.mapErr(to: ParseError)?\n";
+    let src = "let raw = try path |> json.parse |> result.mapErr(to: ParseError)\n";
     let (out, _) = format_src(src).unwrap();
     assert_eq!(out, src);
     assert!(!out.contains("(path"), "{out}");
@@ -290,13 +290,13 @@ fn trailing_comma_comment_forms_converge() {
 #[test]
 fn multiline_raw_carrier_pipeline_stays_flat() {
     let mut src = String::from("let x = `");
-    src.push_str(&"a".repeat(70));
+    src.push_str(&"a".repeat(90));
     src.push('\n');
     src.push_str("b` |> f\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(!out.contains("\n  |>"), "should stay flat:\n{out}");
     let mut src2 = String::from("let x = `");
-    src2.push_str(&"a".repeat(70));
+    src2.push_str(&"a".repeat(90));
     src2.push_str("\r\nb` |> f\n");
     let (out2, _) = format_src(&src2).unwrap();
     assert!(out2.contains("\r\n"), "CRLF lost: {out2:?}");
@@ -310,7 +310,7 @@ fn multiline_raw_carrier_pipeline_stays_flat() {
 fn multiline_carrier_inside_if_retains_carrier_and_vertical_arms() {
     // If/else arms are always multi-line; multi-line template conditions may
     // break an enclosing call (vertical if no longer fits flat).
-    let carrier = "a".repeat(60);
+    let carrier = "a".repeat(80);
     let src = format!("let x = f(if (`{carrier}\nb`) {{ 1 }} else {{ 2 }})\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(out.contains(&carrier), "carrier bytes retained:\n{out}");
@@ -321,7 +321,7 @@ fn multiline_carrier_inside_if_retains_carrier_and_vertical_arms() {
     );
     for line in out.lines() {
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "segment over budget ({}): {line:?}\n{out}",
             line.chars().count()
         );
@@ -341,7 +341,7 @@ fn multiline_carrier_inside_if_retains_carrier_and_vertical_arms() {
     for line in out_crlf.split('\n') {
         let line = line.trim_end_matches('\r');
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "CRLF segment over budget ({}): {line:?}\n{out_crlf}",
             line.chars().count()
         );
@@ -350,34 +350,16 @@ fn multiline_carrier_inside_if_retains_carrier_and_vertical_arms() {
 }
 
 #[test]
-fn grouped_propagate_warning_points_at_question() {
-    let src = "let x = [(g()?)]\n";
-    let file = SourceFile::new(SourceFileInput {
-        id: FileId(0),
-        name: "t.ono".into(),
-        text: src.into(),
-    })
-    .unwrap();
-    let lexed = lexer::lex(&file);
-    let parsed = parser::parse(&file, lexed).unwrap();
-    let result = fmt::format(&file, &parsed).unwrap();
-    let w = result
-        .warnings()
-        .iter()
-        .find(|w| {
-            matches!(
-                w.kind(),
-                fmt::FormatWarningKind::PropagationDoesNotTerminateBinding
-            )
-        })
-        .expect("expected propagation warning");
-    let off = w.input_location().offset();
-    assert_eq!(
-        src.as_bytes()[off as usize],
-        b'?',
-        "offset {off} not on ?: {}",
-        &src[off as usize..]
+fn grouped_try_formats_cleanly() {
+    // R-TRY: nested try no longer emits PropagationDoesNotTerminateBinding.
+    let src = "let x = [try g()]\n";
+    let (out, warns) = format_src(src).unwrap();
+    assert!(
+        !warns.iter().any(|w| w.contains("Propagation")),
+        "{warns:?}"
     );
+    assert!(out.contains("try g()"), "{out}");
+    assert_idempotent(src);
 }
 
 // Reserve-failure injection is crate-private under cfg(test); covered by
@@ -408,16 +390,16 @@ fn fmt_golden_suite() {
         );
         let expected = std::fs::read_to_string(&expected_path).unwrap();
         assert_eq!(once, expected, "golden mismatch for {}", path.display());
-        // Rewritable width: no non-EOL-comment line may exceed 80 scalars
+        // Rewritable width: no non-EOL-comment line may exceed 100 scalars
         // unless it is an unbreakable single construct (R-M3-6/8).
         for line in once.lines() {
             let code = line.split("//").next().unwrap_or(line);
             let n = code.chars().count();
-            if n > 80 {
+            if n > 100 {
                 // Unbreakable: no comma-list or pipeline break opportunity.
                 assert!(
                     !code.contains(", ") || code.contains('`'),
-                    "rewritable line exceeds 80 in {}: {line}",
+                    "rewritable line exceeds 100 in {}: {line}",
                     path.display()
                 );
             }
@@ -503,14 +485,14 @@ fn boundary_trivia_pipe_field_binary_else() {
 
 #[test]
 fn propagate_and_return_assert_operand_groups() {
-    let (out, _) = format_src("let x = (e?) + 1\n").unwrap();
-    assert_eq!(out, "let x = (e?) + 1\n");
-    assert_idempotent("let x = (e?) + 1\n");
+    let (out, _) = format_src("let x = (try e) + 1\n").unwrap();
+    assert_eq!(out, "let x = (try e) + 1\n");
+    assert_idempotent("let x = (try e) + 1\n");
 
-    let (out, _) = format_src("let y = a + b?\n").unwrap();
-    assert_eq!(out, "let y = a + b?\n");
+    let (out, _) = format_src("let y = try a + b\n").unwrap();
+    assert_eq!(out, "let y = try a + b\n");
     assert!(!out.contains("(a + b)"), "{out}");
-    assert_idempotent("let y = a + b?\n");
+    assert_idempotent("let y = try a + b\n");
 
     let (out, _) = format_src("let x = (return a) + b\n").unwrap();
     assert_eq!(out, "let x = (return a) + b\n");
@@ -749,20 +731,17 @@ fn erased_group_ids_stable_when_earlier_groups_disappear() {
 }
 
 #[test]
-fn nested_propagation_width_counts_parens() {
-    // R-M3-7: nested `(g()?)?` parentheses count in flat width.
-    // Exact-80 may stay flat; 81-scalar call with nested prop must break.
-    let pad = "a".repeat(60);
-    let src = format!("let x = f((g()?)?, \"{pad}\")\n");
+fn nested_try_width_counts() {
+    // Nested try in a wide call must still format within budget.
+    let pad = "a".repeat(80);
+    let src = format!("let x = f(try try g(), \"{pad}\")\n");
     let (out, _) = format_src(&src).unwrap();
-    // At minimum: succeeds, preserves nested parens spelling, idempotent.
-    assert!(out.contains("(g()?)?") || out.contains("g()?"), "{out}");
+    assert!(out.contains("try"), "{out}");
     assert_idempotent(&src);
-    // Over-budget multi-arg form should break the call list.
-    if src.trim_end().chars().count() > 80 {
+    if src.trim_end().chars().count() > 100 {
         assert!(
             out.lines().count() > 1 || out.contains(",\n"),
-            "81+ nested-prop call should break:\n{out}"
+            "wide nested-try call should break:\n{out}"
         );
     }
 }
@@ -776,7 +755,7 @@ fn parameter_list_closer_owned_suffix_in_budget() {
     let (out, _) = format_src(src).unwrap();
     // If the complete owner exceeds 80, params break.
     let flat_line = out.lines().next().unwrap_or("");
-    if flat_line.chars().count() > 80 {
+    if flat_line.chars().count() > 100 {
         assert!(
             out.contains(",\n") || out.lines().count() > 2,
             "params should break when closer-owned suffix exceeds budget:\n{out}"
@@ -978,14 +957,15 @@ fn record_pattern_colon_side_aware_trivia() {
 
 #[test]
 fn width_exact_80_list_stays_flat() {
-    let a67 = "a".repeat(67);
-    let src = format!("let xs = [\"{a67}\"]\n");
-    assert_eq!(src.trim_end().chars().count(), 80);
+    // `let xs = ["…"]` width = 13 + content; content 87 → exact 100.
+    let a87 = "a".repeat(87);
+    let src = format!("let xs = [\"{a87}\"]\n");
+    assert_eq!(src.trim_end().chars().count(), 100);
     let (out, _) = format_src(&src).unwrap();
     assert_eq!(
         out.lines().count(),
         1,
-        "exact-80 list must stay flat:\n{out}"
+        "exact-100 list must stay flat:\n{out}"
     );
     assert!(!out.contains(",\n"), "{out}");
     assert_idempotent(&src);
@@ -993,7 +973,7 @@ fn width_exact_80_list_stays_flat() {
 
 #[test]
 fn redundant_group_width_is_byte_idempotent() {
-    let a67 = "a".repeat(67);
+    let a67 = "a".repeat(87);
     let src = format!("let x = [(\"{a67}\")]\n");
     let (out, _) = format_src(&src).unwrap();
     // First pass must already be the group-free fitting form.
@@ -1038,47 +1018,17 @@ fn call_opener_line_and_before_comma_trivia() {
 }
 
 #[test]
-fn propagation_decoy_question_in_comment_not_anchored() {
-    let src = "let xs = [\n  (g() // decoy ?\n    ?),\n]\n";
-    let file = SourceFile::new(SourceFileInput {
-        id: FileId(0),
-        name: "t.ono".into(),
-        text: src.into(),
-    })
-    .unwrap();
-    let lexed = lexer::lex(&file);
-    let parsed = parser::parse(&file, lexed).unwrap();
-    let result = fmt::format(&file, &parsed).unwrap();
-    let w = result
-        .warnings()
-        .iter()
-        .find(|w| {
-            matches!(
-                w.kind(),
-                fmt::FormatWarningKind::PropagationDoesNotTerminateBinding
-            )
-        })
-        .expect("expected propagation warning");
-    let off = w.input_location().offset() as usize;
-    assert_eq!(src.as_bytes()[off], b'?', "offset not on ?: {off}");
-    // Must be the syntactic `?`, not the decoy inside the comment.
-    let decoy = src.find("decoy ?").unwrap() + "decoy ".len();
-    assert_ne!(off, decoy, "anchored at comment decoy");
-    assert_eq!(src[off..].chars().next(), Some('?'));
-    // Line/column must identify the same offset.
-    let (line, col) = (
-        w.input_location().line().get(),
-        w.input_location().column().get(),
+fn try_comment_decoy_question_preserved() {
+    // Comment may contain `?` without confusing prefix `try` formatting.
+    let src = "let xs = [\n  try g() // decoy ?\n  ,\n]\n";
+    let (out, warns) = format_src(src).unwrap();
+    assert!(
+        !warns.iter().any(|w| w.contains("Propagation")),
+        "{warns:?}"
     );
-    let mut line_start = 0usize;
-    for _ in 1..line {
-        line_start = src[line_start..]
-            .find('\n')
-            .map(|i| line_start + i + 1)
-            .unwrap();
-    }
-    let col0 = src[line_start..off].chars().count();
-    assert_eq!(col, (col0 + 1) as u64, "column mismatch for syntactic ?");
+    assert!(out.contains("try g()"), "{out}");
+    assert!(out.contains("decoy ?"), "{out}");
+    assert_idempotent(src);
 }
 
 #[test]
@@ -1096,7 +1046,7 @@ fn param_colon_side_aware_trivia() {
 #[test]
 fn width_79_80_81_owners_break_correctly() {
     // List exact edges already covered; calls/records/blocks around budget.
-    let a = "a".repeat(60);
+    let a = "a".repeat(80);
     // Over-budget call must break.
     let src = format!("let y = f(x: \"{a}\", y: \"{a}\")\n");
     let (out, _) = format_src(&src).unwrap();
@@ -1107,7 +1057,7 @@ fn width_79_80_81_owners_break_correctly() {
     assert_idempotent(&src);
 
     // 81-scalar inspect owner should break when rewritable.
-    let pad = "a".repeat(70);
+    let pad = "a".repeat(90);
     let src = format!("let x = inspect(\"{pad}\")\n");
     let (out, _) = format_src(&src).unwrap();
     // At minimum: format succeeds and is idempotent; width-correct measurement.
@@ -1116,39 +1066,18 @@ fn width_79_80_81_owners_break_correctly() {
 }
 
 #[test]
-fn warning_batch_coords_monotone_on_long_line() {
-    // Many sibling propagate warnings on one line: coordinates stay ordered
-    // and a single monotone pass must finish quickly (R-M3-10).
-    let n = 64usize; // focused; 4096 covered in unit test with timing soft bound
-    let body = (0..n).map(|_| "g()?").collect::<Vec<_>>().join(", ");
+fn many_sibling_try_format_on_long_line() {
+    // Many sibling try nodes on one line format without propagation warnings.
+    let n = 64usize;
+    let body = (0..n).map(|_| "try g()").collect::<Vec<_>>().join(", ");
     let src = format!("let xs = [{body}]\n");
-    let file = SourceFile::new(SourceFileInput {
-        id: FileId(0),
-        name: "t.ono".into(),
-        text: src.clone(),
-    })
-    .unwrap();
-    let lexed = lexer::lex(&file);
-    let parsed = parser::parse(&file, lexed).unwrap();
-    let result = fmt::format(&file, &parsed).unwrap();
-    let warns: Vec<_> = result
-        .warnings()
-        .iter()
-        .filter(|w| {
-            matches!(
-                w.kind(),
-                fmt::FormatWarningKind::PropagationDoesNotTerminateBinding
-            )
-        })
-        .collect();
-    assert_eq!(warns.len(), n, "expected {n} warnings");
-    let mut prev = 0u32;
-    for w in &warns {
-        let off = w.input_location().offset();
-        assert!(off >= prev, "warnings not sorted by offset");
-        assert_eq!(src.as_bytes()[off as usize], b'?');
-        prev = off;
-    }
+    let (out, warns) = format_src(&src).unwrap();
+    assert!(
+        !warns.iter().any(|w| w.contains("Propagation")),
+        "{warns:?}"
+    );
+    assert_eq!(out.matches("try g()").count(), n, "{out}");
+    assert_idempotent(&src);
 }
 
 #[test]
@@ -1259,7 +1188,7 @@ fn template_hole_trivia_stays_inside_hole() {
 
 #[test]
 fn grouped_template_width_ignores_removable_parens() {
-    let a = "a".repeat(64);
+    let a = "a".repeat(84);
     let src = format!("let xs = [(sql`{a}`)]\n");
     let (out, _) = format_src(&src).unwrap();
     assert_eq!(
@@ -1350,7 +1279,7 @@ fn parameter_list_uses_matching_closer_not_first_paren() {
 
 #[test]
 fn record_width_resets_after_raw_carrier_newline() {
-    let a = "a".repeat(65);
+    let a = "a".repeat(85);
     let src = format!("let r = {{ x: `{a}\nb`, y: 1 }}\n");
     let (out, _) = format_src(&src).unwrap();
     // Must stay otherwise flat: no vertical-list newline/trailing commas.
@@ -1364,7 +1293,7 @@ fn record_width_resets_after_raw_carrier_newline() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}",
             line.chars().count()
         );
@@ -1404,21 +1333,29 @@ fn adt_blank_between_ctors_no_indent_only_line() {
 }
 
 #[test]
-fn pipeline_propagated_subject_keeps_group() {
+fn pipeline_try_subject_keeps_group() {
+    // Pipe(Try(a), b) needs a group; Try(Pipe(...)) does not.
     for src in [
-        "let x = (a?) |> b\n",
-        "let x = (a?) |?> b\n",
-        "let x = (await t?) |> g\n",
-        "let x = ((a?) |> b) |> c\n",
+        "let x = (try a) |> b\n",
+        "let x = (try a) |?> b\n",
+        "let x = ((try a) |> b) |> c\n",
     ] {
         let (out, _) = format_src(src).unwrap();
         assert!(
-            out.contains("(a?)") || out.contains("(await t?)") || out.contains("((a?)"),
-            "must retain/synthesize group around propagated subject:\n{out}"
+            out.contains("(try a)") || out.contains("((try a)"),
+            "must retain/synthesize group around try subject:\n{out}"
         );
-        assert!(!out.contains("a? |>") && !out.contains("t? |>"), "{out}");
+        assert!(!out.contains("try a |>"), "{out}");
         assert_idempotent(src);
     }
+    // try wraps the whole pipe (including await) — no group after try.
+    let src = "let x = try await t |> g\n";
+    let (out, _) = format_src(src).unwrap();
+    assert!(
+        out.contains("try await t |> g") || out.contains("try await t\n"),
+        "try should wrap the pipe, not only await:\n{out}"
+    );
+    assert_idempotent(src);
 }
 
 #[test]
@@ -1477,7 +1414,7 @@ fn flat_width_includes_required_parentheses() {
     assert_idempotent(&src);
 
     // Postfix-required parens still count in list width fitting.
-    let b = "b".repeat(60);
+    let b = "b".repeat(80);
     let src = format!("let xs = [a - ({b} - c)]\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -1549,38 +1486,23 @@ fn record_lambda_nested_trivia_groups_retained() {
 }
 
 #[test]
-fn production_4096_sibling_propagation_warnings() {
-    // Production locator through fmt::format (R-M3-10 / M3-plan §1.5).
+fn production_4096_sibling_try_format() {
+    // Many try nodes through fmt::format stay fast and warning-free (R-TRY).
     let n = 4096usize;
-    let body = (0..n).map(|_| "g()?").collect::<Vec<_>>().join(", ");
+    let body = (0..n).map(|_| "try g()").collect::<Vec<_>>().join(", ");
     let src = format!("let xs = [{body}]\n");
-    let file = SourceFile::new(SourceFileInput {
-        id: FileId(0),
-        name: "t.ono".into(),
-        text: src.clone(),
-    })
-    .unwrap();
-    let lexed = lexer::lex(&file);
-    let parsed = parser::parse(&file, lexed).unwrap();
-    let result = fmt::format(&file, &parsed).unwrap();
-    let warns: Vec<_> = result
-        .warnings()
-        .iter()
-        .filter(|w| {
-            matches!(
-                w.kind(),
-                fmt::FormatWarningKind::PropagationDoesNotTerminateBinding
-            )
-        })
-        .collect();
-    assert_eq!(warns.len(), n, "expected {n} warnings");
-    let mut prev = 0u32;
-    for w in &warns {
-        let off = w.input_location().offset();
-        assert!(off >= prev, "warnings not sorted by offset");
-        assert_eq!(src.as_bytes()[off as usize], b'?');
-        prev = off;
-    }
+    let start = std::time::Instant::now();
+    let (out, warns) = format_src(&src).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        !warns.iter().any(|w| w.contains("Propagation")),
+        "{warns:?}"
+    );
+    assert_eq!(out.matches("try g()").count(), n);
+    assert!(
+        elapsed.as_millis() < 3000,
+        "4096 try format too slow: {elapsed:?}"
+    );
 }
 
 // ── Round-3 accepted-finding regressions (M3 r3) ──────────────────────────
@@ -1612,7 +1534,7 @@ fn match_guard_binary_stays_ungrouped() {
 #[test]
 fn generics_closer_owned_suffix_breaks_before_paren_and_eq() {
     // 68-scalar generic after `function f` must break before `(` (R-M3-8).
-    let g = "A".repeat(68);
+    let g = "A".repeat(88);
     let src = format!("function f<{g}>(): Int {{ 1 }}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -1622,7 +1544,7 @@ fn generics_closer_owned_suffix_breaks_before_paren_and_eq() {
     for line in out.lines() {
         let code = line.split("//").next().unwrap_or(line);
         assert!(
-            code.chars().count() <= 80 || code.contains('<') && code.contains('>'),
+            code.chars().count() <= 100 || code.contains('<') && code.contains('>'),
             "breakable line over budget: {line:?}\n{out}"
         );
     }
@@ -1630,7 +1552,7 @@ fn generics_closer_owned_suffix_breaks_before_paren_and_eq() {
 
     // Analogous type alias: break before ` =` (closer-owned `> =`).
     // `type X` = 6; interior 72 + `<>` + ` =` forces break.
-    let g = "B".repeat(72);
+    let g = "B".repeat(92);
     let src = format!("type X<{g}> = Int\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -1644,7 +1566,7 @@ fn generics_closer_owned_suffix_breaks_before_paren_and_eq() {
 fn bound_list_rest_width_uses_binding_name() {
     // Long `...restBinding` in a match-arm pattern forces broken list form.
     // Indent 2 + `[a, ...` + name must exceed 80.
-    let rest = "restBinding".to_string() + &"X".repeat(70);
+    let rest = "restBinding".to_string() + &"X".repeat(90);
     let src = format!("let y = match xs {{\n  [a, ...{rest}] => 1,\n  _ => 0,\n}}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -1825,27 +1747,27 @@ fn forced_vertical_block_breaks_containing_comma_list() {
 
 #[test]
 fn one_item_block_template_carrier_break_stays_flat() {
-    // Template first segment `a`, second 70 `b` — carrier hard break alone
-    // must not force the one-item block vertical (R-M3-6).
+    // Expression-position one-item block (not a function body): template carrier
+    // hard break alone must not force the block vertical (R-M3-6).
+    // Function/test bodies are always multi-line by policy.
     let mut body = String::from("`a\n");
-    body.push_str(&"b".repeat(70));
+    body.push_str(&"b".repeat(90));
     body.push('`');
-    let src = format!("function f(unused: Int): String {{ {body} }}\n");
+    let src = format!("let x = {{ {body} }}\n");
     let (out, _) = format_src(&src).unwrap();
-    // One-item block should stay flat: `{ ` + template + ` }`
+    // One-item value block should stay flat: `{ ` + template + ` }`
     assert!(
         out.contains("{ `") || out.contains("{`"),
-        "one-item block should stay flat:\n{out}"
+        "one-item value block should stay flat:\n{out}"
     );
     assert!(
         !out.contains("{\n  `"),
-        "must not force vertical block:\n{out}"
+        "must not force vertical value block:\n{out}"
     );
-    // Physical segments within 80.
     for line in out.lines() {
         let code = line.split("//").next().unwrap_or(line);
         assert!(
-            code.chars().count() <= 80,
+            code.chars().count() <= 100,
             "segment over budget: {line:?}\n{out}"
         );
     }
@@ -1855,8 +1777,8 @@ fn one_item_block_template_carrier_break_stays_flat() {
 #[test]
 fn flat_width_counts_context_required_parens() {
     // 63-char binding + pipeline with propagate needs wrap (not 81-scalar line).
-    let name = "n".repeat(63);
-    let src = format!("let {name} = (g()?) |> f\n");
+    let name = "n".repeat(83);
+    let src = format!("let {name} = (try g()) |> f\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains("\n  |>") || out.contains("\n|>"),
@@ -1864,13 +1786,13 @@ fn flat_width_counts_context_required_parens() {
     );
     for line in out.lines() {
         let code = line.split("//").next().unwrap_or(line);
-        assert!(code.chars().count() <= 80, "over budget: {line:?}\n{out}");
+        assert!(code.chars().count() <= 100, "over budget: {line:?}\n{out}");
     }
     assert_idempotent(&src);
 
-    // Call with 57-char label and `((x) => x)?` chooses broken form.
-    let label = "l".repeat(57);
-    let src = format!("let y = f({label}: ((x) => x)?)\n");
+    // Call with 57-char label and `try ((x) => x)` chooses broken form.
+    let label = "l".repeat(77);
+    let src = format!("let y = f({label}: try ((x) => x))\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains(",\n") || out.lines().count() > 1 || out.contains("(\n"),
@@ -1879,8 +1801,8 @@ fn flat_width_counts_context_required_parens() {
     assert_idempotent(&src);
 
     // List assigned to 61-char binding containing propagated lambda.
-    let name = "m".repeat(61);
-    let src = format!("let {name} = [((x) => x)?]\n");
+    let name = "m".repeat(81);
+    let src = format!("let {name} = [try ((x) => x)]\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains(",\n") || out.lines().count() > 1 || out.contains("[\n"),
@@ -1907,7 +1829,7 @@ fn call_opener_line_and_before_comma_trivia_strict_order() {
 #[test]
 fn postfix_field_parens_count_in_width_fitting() {
     // `let ` + 64-char name + ` = [(a + b).c]` must break the list (R-M3-6/8).
-    let name = "a".repeat(64);
+    let name = "a".repeat(84);
     let src = format!("let {name} = [(a + b).c]\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -1916,7 +1838,7 @@ fn postfix_field_parens_count_in_width_fitting() {
     );
     for line in out.lines() {
         let code = line.split("//").next().unwrap_or(line);
-        assert!(code.chars().count() <= 80, "over budget: {line:?}\n{out}");
+        assert!(code.chars().count() <= 100, "over budget: {line:?}\n{out}");
     }
     assert!(out.contains("(a + b).c"), "{out}");
     assert_idempotent(&src);
@@ -1925,32 +1847,32 @@ fn postfix_field_parens_count_in_width_fitting() {
 #[test]
 fn pipeline_propagate_suffix_in_width_budget() {
     // `let x = a |> ` + 67-char stage + `?` must break before `|>` (R-M3-6).
-    let stage = "s".repeat(67);
-    let src = format!("let x = a |> {stage}?\n");
+    let stage = "s".repeat(87);
+    let src = format!("let x = try a |> {stage}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains("\n  |> "),
         "pipeline under ? must break before |>:\n{out}"
     );
     assert!(
-        out.trim_end().ends_with('?') || out.contains(&format!("{stage}?")),
+        out.contains("try") || out.contains(&format!("{stage}")),
         "{out}"
     );
     for line in out.lines() {
         let code = line.split("//").next().unwrap_or(line);
-        assert!(code.chars().count() <= 80, "over budget: {line:?}\n{out}");
+        assert!(code.chars().count() <= 100, "over budget: {line:?}\n{out}");
     }
     assert_idempotent(&src);
 
     // Boundary 79/80/81: stage lengths that land near the budget with `?`.
     for n in [65usize, 66, 67] {
         let stage = "s".repeat(n);
-        let src = format!("let x = a |> {stage}?\n");
+        let src = format!("let x = try a |> {stage}\n");
         let (out, _) = format_src(&src).unwrap();
         for line in out.lines() {
             let code = line.split("//").next().unwrap_or(line);
             assert!(
-                code.chars().count() <= 80,
+                code.chars().count() <= 100,
                 "n={n} over budget: {line:?}\n{out}"
             );
         }
@@ -1974,7 +1896,7 @@ fn pipeline_enclosing_closer_in_width_budget() {
     // Retained group: opener is already emitted; `)` must count so fitting
     // wraps before `|>` rather than landing `)` at column 81 (R-M3-6).
     // `let x = (` = 9; 66 a's → col 75; ` |> f` → 80; `)` → 81 without count.
-    let a66 = "a".repeat(66);
+    let a66 = "a".repeat(86);
     let src = format!("let x = ({a66} |> f) // keep\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -1986,22 +1908,22 @@ fn pipeline_enclosing_closer_in_width_budget() {
         "EOL comment preserved:\n{out}"
     );
     for line in out.lines() {
-        assert!(code_width(line) <= 80, "over budget: {line:?}\n{out}");
+        assert!(code_width(line) <= 100, "over budget: {line:?}\n{out}");
     }
     assert_idempotent(&src);
 
     // 79/80/81 boundaries for retained group + parent-owned closer.
-    // n=64 → through `)` is 79; n=65 → 80 (flat ok); n=66 → 81 (must wrap).
-    for n in [64usize, 65, 66] {
+    // Under budget 100: n=84 → flat; n=85 → flat at edge; n=86 → must wrap.
+    for n in [84usize, 85, 86] {
         let head = "a".repeat(n);
         let src = format!("let x = ({head} |> f) // keep\n");
         let (out, _) = format_src(&src).unwrap();
-        if n >= 66 {
+        if n >= 86 {
             assert!(out.contains("\n  |> "), "n={n} must wrap before |>:\n{out}");
         }
         for line in out.lines() {
             assert!(
-                code_width(line) <= 80,
+                code_width(line) <= 100,
                 "retained n={n} over budget: {line:?}\n{out}"
             );
         }
@@ -2017,7 +1939,7 @@ fn pipeline_enclosing_closer_in_width_budget() {
         let (out, _) = format_src(&src).unwrap();
         for line in out.lines() {
             assert!(
-                code_width(line) <= 80,
+                code_width(line) <= 100,
                 "prec n={n} over budget: {line:?}\n{out}"
             );
         }
@@ -2025,7 +1947,7 @@ fn pipeline_enclosing_closer_in_width_budget() {
     }
     // Closer forces wrap at the 81-scalar edge under precedence parens.
     {
-        let head = "a".repeat(66);
+        let head = "a".repeat(86);
         let src = format!("let x = ({head} |> f) + 1\n");
         let (out, _) = format_src(&src).unwrap();
         assert!(
@@ -2034,7 +1956,7 @@ fn pipeline_enclosing_closer_in_width_budget() {
         );
         for line in out.lines() {
             assert!(
-                code_width(line) <= 80,
+                code_width(line) <= 100,
                 "prec wrap over budget: {line:?}\n{out}"
             );
         }
@@ -2042,47 +1964,47 @@ fn pipeline_enclosing_closer_in_width_budget() {
     }
 
     // Nested retained group: outer + inner closers both already open.
-    let a58 = "a".repeat(58);
+    let a58 = "a".repeat(78);
     let src = format!("let x = (({a58} |> f) // keep\n)\n");
     let (out, _) = format_src(&src).unwrap();
     for line in out.lines() {
         assert!(
-            code_width(line) <= 80,
+            code_width(line) <= 100,
             "nested over budget: {line:?}\n{out}"
         );
     }
     assert_idempotent(&src);
 
-    // Propagation `?` as enclosing suffix (no required group around pipe).
-    // `let x = ` + head + ` |> f?` → 8+n+5+1 = 14+n; wrap when n≥67.
-    for n in [65usize, 66, 67] {
+    // Prefix `try` wrapping a pipe: `let x = try ` + head + ` |> f`
+    // Width includes `try ` (4). Wrap when over budget.
+    for n in [85usize, 86, 87] {
         let head = "a".repeat(n);
-        let src = format!("let x = {head} |> f?\n");
+        let src = format!("let x = try {head} |> f\n");
         let (out, _) = format_src(&src).unwrap();
-        if n >= 67 {
+        if n >= 87 {
             assert!(
                 out.contains("\n  |> "),
-                "prop n={n} must wrap before |>:\n{out}"
+                "try-pipe n={n} must wrap before |>:\n{out}"
             );
         }
         for line in out.lines() {
             assert!(
-                code_width(line) <= 80,
-                "prop n={n} over budget: {line:?}\n{out}"
+                code_width(line) <= 100,
+                "try-pipe n={n} over budget: {line:?}\n{out}"
             );
         }
         assert_idempotent(&src);
     }
-    // Retained closer + propagation: interior trivia keeps the group and `?`.
+    // Retained closer + try: interior trivia keeps the group.
     {
-        let head = "a".repeat(63);
-        let src = format!("let x = ({head} // keep\n  |> f)?\n");
+        let head = "a".repeat(83);
+        let src = format!("let x = try ({head} // keep\n  |> f)\n");
         let (out, _) = format_src(&src).unwrap();
         assert!(out.contains('(') && out.contains(')'), "{out}");
-        assert!(out.contains('?'), "{out}");
+        assert!(out.contains("try"), "{out}");
         for line in out.lines() {
             assert!(
-                code_width(line) <= 80,
+                code_width(line) <= 100,
                 "prop+retain over budget: {line:?}\n{out}"
             );
         }
@@ -2096,7 +2018,7 @@ fn pipeline_enclosing_closer_in_width_budget() {
         let (out, _) = format_src(&src).unwrap();
         for line in out.lines() {
             assert!(
-                code_width(line) <= 80,
+                code_width(line) <= 100,
                 "comma n={n} over budget: {line:?}\n{out}"
             );
         }
@@ -2129,22 +2051,23 @@ fn long_eol_comment_before_comma_retains_order() {
 
 #[test]
 fn carrier_aware_flat_nested_forms() {
-    // One-item block with unary template carrier LF stays flat (R-M3-6).
+    // Expression-position one-item block with unary template carrier LF stays
+    // flat (R-M3-6). Function bodies are always multi-line by policy.
     let bs = "b".repeat(77);
-    let src = format!("function f(unused: Int): Int {{ !`\n{bs}` }}\n");
+    let src = format!("let x = {{ !`\n{bs}` }}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains("{ !`") || out.lines().any(|l| l.contains("{ !`")),
-        "one-item block should stay flat around carrier:\n{out}"
+        "one-item value block should stay flat around carrier:\n{out}"
     );
     assert!(
         !out.contains("{\n  !`"),
-        "must not force vertical block:\n{out}"
+        "must not force vertical value block:\n{out}"
     );
     assert_idempotent(&src);
 
     // Nested list + template + pipeline: no break before |> (R-M3-6).
-    let a = "a".repeat(69);
+    let a = "a".repeat(89);
     let src = format!("let x = [`{a}\nb`] |> f\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -2337,7 +2260,7 @@ fn fat_arrow_preserves_trivia_on_left() {
 fn comma_list_fit_includes_eq_and_qmark_suffixes() {
     // Parent-owned ` = ` after `>` and `?` after `)` force broken layouts
     // when the complete owner exceeds 80 scalars (R-M3-8).
-    let a68 = "A".repeat(68);
+    let a68 = "A".repeat(88);
     let src = format!("let x: Box<{a68}> = 0\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -2353,27 +2276,27 @@ fn comma_list_fit_includes_eq_and_qmark_suffixes() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
     }
     assert_idempotent(&src);
 
-    let a66 = "a".repeat(66);
-    let src = format!("let x = f(x: {a66})?\n");
+    let a66 = "a".repeat(86);
+    let src = format!("let x = try f(x: {a66})\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains("f(\n") || out.contains("f(\r"),
-        "must break call args so `)?` stays adjacent:\n{out}"
+        "must break call args so `try stays on call:\n{out}"
     );
-    assert!(out.contains(")?"), "closer-owned `)?` adjacency:\n{out}");
+    assert!(out.contains("try"), "closer-owned `)?` adjacency:\n{out}");
     for line in out.lines() {
         if line.contains("//") {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2384,8 +2307,8 @@ fn comma_list_fit_includes_eq_and_qmark_suffixes() {
 #[test]
 fn single_adt_constructor_breaks_when_over_budget() {
     // Non-fitting single constructor → vertical leading-bar form (R-M3-8).
-    let a69 = "A".repeat(69);
-    let src = format!("type X = X({a69})\n");
+    let a90 = "A".repeat(90);
+    let src = format!("type X = X({a90})\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.starts_with("type X =\n  | X("),
@@ -2396,7 +2319,7 @@ fn single_adt_constructor_breaks_when_over_budget() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2442,14 +2365,12 @@ fn nested_prefix_expressions_stay_unparenthesized() {
 // ─────────────────── M3 round-2 accepted-finding regressions ─────────────────
 
 #[test]
-fn postfix_question_search_survives_multibyte_comment_scalar() {
-    // Tight `"🚀"?` with a rocket scalar in the following comment forces the
-    // postfix `?` fallback window past the operand into a multibyte scalar.
-    // Search must not panic on a non-UTF-8 boundary (R-M3-13).
-    let src = "function f(unused: Int): Int {\n  \"🚀\"? // 🚀\n}\n";
+fn try_keyword_survives_multibyte_comment_scalar() {
+    // Prefix `try` with rocket scalars in comments (R-M3-13).
+    let src = "function f(unused: Int): Result<String, String> {\n  return try \"🚀\" // 🚀\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("🚀"), "must preserve rocket bytes:\n{out}");
-    assert!(out.contains('?'), "must preserve propagate:\n{out}");
+    assert!(out.contains("try"), "must preserve try:\n{out}");
     assert!(out.contains("//"), "must preserve comment:\n{out}");
     assert_eq!(
         out.matches('🚀').count(),
@@ -2458,14 +2379,6 @@ fn postfix_question_search_survives_multibyte_comment_scalar() {
     );
     assert_idempotent(src);
     assert_formats_clean(src);
-
-    // Multibyte scalar immediately before the search start (operand side).
-    let src = "let x = a🚀?\n";
-    // May or may not parse depending on identifier rules; if clean, format.
-    if let Ok((out, _)) = format_src(src) {
-        assert!(out.contains('?'), "{out}");
-        assert_idempotent(src);
-    }
 }
 
 #[test]
@@ -2549,7 +2462,7 @@ fn eol_trivia_does_not_retain_following_expression_group() {
 #[test]
 fn comma_list_fit_counts_lambda_record_and_extern_suffixes() {
     // Lambda parameters must include `) => body` in the flat budget (R-M3-8).
-    let a70 = "a".repeat(70);
+    let a70 = "a".repeat(90);
     let src = format!("let x = ({a70}) => 1\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -2569,7 +2482,7 @@ fn comma_list_fit_counts_lambda_record_and_extern_suffixes() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "lambda line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2577,7 +2490,7 @@ fn comma_list_fit_counts_lambda_record_and_extern_suffixes() {
     assert_idempotent(&src);
 
     // Record type annotation must include parent-owned ` = ` (R-M3-8).
-    let a66 = "A".repeat(66);
+    let a66 = "A".repeat(86);
     let src = format!("let x: {{ y: {a66} }} = 1\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -2593,7 +2506,7 @@ fn comma_list_fit_counts_lambda_record_and_extern_suffixes() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "record line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2601,7 +2514,7 @@ fn comma_list_fit_counts_lambda_record_and_extern_suffixes() {
     assert_idempotent(&src);
 
     // Extern member `): ` is three scalars (R-M3-6 / R-M3-8).
-    let a59 = "A".repeat(59);
+    let a59 = "A".repeat(79);
     let src = format!("extern \"m\" {{\n  function f(x: Int): {a59}\n}}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -2613,7 +2526,7 @@ fn comma_list_fit_counts_lambda_record_and_extern_suffixes() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "extern line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2663,7 +2576,7 @@ fn grouped_record_exterior_comment_stays_outside_record() {
 #[test]
 fn broken_list_parent_comma_reserves_budget() {
     // R-M3-6/8: nested call fitting must reserve the parent trailing comma.
-    let a72 = "a".repeat(72);
+    let a72 = "a".repeat(92);
     let src = format!("let xs = [\n  // keep\n  f(x: {a72})\n]\n");
     let (out, _) = format_src(&src).unwrap();
     assert_eq!(out.matches("// keep").count(), 1, "{out}");
@@ -2673,7 +2586,7 @@ fn broken_list_parent_comma_reserves_budget() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2685,7 +2598,7 @@ fn broken_list_parent_comma_reserves_budget() {
 #[test]
 fn function_type_params_fit_includes_return_and_suffix() {
     // R-M3-8: parameter list flat fit includes `) => Return` + parent suffix.
-    let a60 = "A".repeat(60);
+    let a60 = "A".repeat(80);
     let b10 = "B".repeat(10);
     let src = format!("let x: ({a60}) => {b10} = y\n");
     let (out, _) = format_src(&src).unwrap();
@@ -2698,7 +2611,7 @@ fn function_type_params_fit_includes_return_and_suffix() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2774,13 +2687,14 @@ fn fat_arrow_preserves_trivia_after_arrow() {
 #[test]
 fn pipeline_in_broken_list_reserves_parent_comma() {
     // Broken list owns a trailing comma; pipeline flat fit must reserve it
-    // so an exact-80 body without the comma wraps when the comma is parent-
+    // so an exact-100 body without the comma wraps when the comma is parent-
     // owned (R-M3-6/8).
-    let f34 = format!("f{}", "x".repeat(33));
-    let g35 = format!("g{}", "y".repeat(34));
-    assert_eq!(f34.chars().count(), 34);
-    assert_eq!(g35.chars().count(), 35);
-    let src = format!("let xs = [\n  // keep\n  a |> {f34} |> {g35}\n]\n");
+    // Under budget 100, stages must be long enough that `a |> f… |> g…,` does not fit.
+    let f44 = format!("f{}", "x".repeat(43));
+    let g45 = format!("g{}", "y".repeat(44));
+    assert_eq!(f44.chars().count(), 44);
+    assert_eq!(g45.chars().count(), 45);
+    let src = format!("let xs = [\n  // keep\n  a |> {f44} |> {g45}\n]\n");
     let (out, _) = format_src(&src).unwrap();
     assert_eq!(out.matches("// keep").count(), 1, "{out}");
     assert!(
@@ -2800,7 +2714,7 @@ fn pipeline_in_broken_list_reserves_parent_comma() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2813,7 +2727,7 @@ fn pipeline_in_broken_list_reserves_parent_comma() {
 fn multiline_template_lambda_body_keeps_flat_params() {
     // Multiline template body must not force a broken one-element parameter
     // list: physical segments fit independently (R-M3-6).
-    let b70 = "b".repeat(70);
+    let b70 = "b".repeat(90);
     let src = format!("let x = (a) => `x\n{b70}`\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
@@ -2833,7 +2747,7 @@ fn multiline_template_lambda_body_keeps_flat_params() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2858,7 +2772,7 @@ fn multiline_template_lambda_body_keeps_flat_params() {
             continue;
         }
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "CRLF line over budget ({}): {line}\n{out_crlf}",
             line.chars().count()
         );
@@ -2870,20 +2784,21 @@ fn multiline_template_lambda_body_keeps_flat_params() {
 #[test]
 fn single_nullary_constructor_breaks_when_over_budget() {
     // Non-fitting single nullary: vertical leading-bar form, bar retained
-    // (R-M3-8). Name length 70 → `type <name> = | X` is 81 scalars.
-    let name70 = format!("A{}", "a".repeat(69));
-    assert_eq!(name70.chars().count(), 70);
-    let src = format!("type {name70} = | X\n");
+    // (R-M3-8). Name length 70 → `type <name> = | X` exceeds the 100-scalar budget.
+    // `type <name> = | X` width = 11 + name_len; name_len 90 → 101 > 100.
+    let name90 = format!("A{}", "a".repeat(89));
+    assert_eq!(name90.chars().count(), 90);
+    let src = format!("type {name90} = | X\n");
     let (out, _) = format_src(&src).unwrap();
     assert_eq!(
         out,
-        format!("type {name70} =\n  | X\n"),
+        format!("type {name90} =\n  | X\n"),
         "must break to vertical nullary:\n{out}"
     );
     assert!(out.contains("| X"), "bar retained:\n{out}");
     for line in out.lines() {
         assert!(
-            line.chars().count() <= 80,
+            line.chars().count() <= 100,
             "line over budget ({}): {line}\n{out}",
             line.chars().count()
         );
@@ -2891,24 +2806,25 @@ fn single_nullary_constructor_breaks_when_over_budget() {
     assert_idempotent(&src);
     assert_formats_clean(&src);
 
-    // Boundary: name length 69 → exact 80 stays inline.
-    let name69 = format!("A{}", "a".repeat(68));
-    assert_eq!(name69.chars().count(), 69);
-    let src80 = format!("type {name69} = | X\n");
-    let (out80, _) = format_src(&src80).unwrap();
+    // Boundary: name length 69 → exact 100 stays inline.
+    // Boundary: name length 89 → exact 100 stays inline.
+    let name89 = format!("A{}", "a".repeat(88));
+    assert_eq!(name89.chars().count(), 89);
+    let src100 = format!("type {name89} = | X\n");
+    let (out100, _) = format_src(&src100).unwrap();
     assert_eq!(
-        out80,
-        format!("type {name69} = | X\n"),
-        "exact-80 nullary stays inline:\n{out80}"
+        out100,
+        format!("type {name89} = | X\n"),
+        "exact-100 nullary stays inline:\n{out100}"
     );
-    assert_eq!(out80.trim_end().chars().count(), 80, "{out80}");
-    assert_idempotent(&src80);
+    assert_eq!(out100.trim_end().chars().count(), 100, "{out100}");
+    assert_idempotent(&src100);
 
-    // Boundary: name length 70 is 81 and already covered above; pin 81 again.
+    // Over-budget length pin: name_len 90 → inline width 101.
     assert_eq!(
-        format!("type {name70} = | X").chars().count(),
-        81,
-        "inline form would be 81"
+        format!("type {name90} = | X").chars().count(),
+        101,
+        "inline form would be 101"
     );
 }
 
@@ -2922,8 +2838,8 @@ fn if_and_match_do_not_gain_redundant_groups() {
         "let x = if (true) { 1 } else { 2 } + 1\n",
         "let x = match y { _ => 1 } + 1\n",
         "let x = !if (true) { true } else { false }\n",
-        "let x = if (true) { 1 } else { 2 }?\n",
-        "let x = match y { _ => 1 }?\n",
+        "let x = try if (true) { 1 } else { 2 }\n",
+        "let x = try match y { _ => 1 }\n",
         "let x = (if (true) { 1 } else { 2 }).name\n",
         "let x = match y { p if if (true) { true } else { false } => 1 }\n",
     ];
