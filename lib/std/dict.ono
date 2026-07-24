@@ -1,0 +1,18 @@
+
+// ono:dict — dictionary helpers (host shim; structural keys).
+
+extern "./dict_shim.mjs" {
+  function empty as rawEmpty<K, V>(): Dict<K, V>
+  function get as rawGet<K, V>(of: Dict<K, V>, key: K): Option<V>
+  function insert as rawInsert<K, V>(of: Dict<K, V>, key: K, value: V): Dict<K, V>
+}
+
+export function empty<K, V>(): Dict<K, V> {
+  return rawEmpty()
+}
+export function get<K, V>(of: Dict<K, V>, key: K): Option<V> {
+  return rawGet(of, key)
+}
+export function insert<K, V>(of: Dict<K, V>, key: K, value: V): Dict<K, V> {
+  return rawInsert(of, key, value)
+}

@@ -1,0 +1,18 @@
+
+// ono:uint — unsigned integer helpers (host shim).
+
+extern "./uint_shim.mjs" {
+  function fromInt as rawFromInt(of: Int): Option<UInt>
+  function toInt as rawToInt(of: UInt): Int
+  function toString as rawToString(of: UInt): String
+}
+
+export function fromInt(of: Int): Option<UInt> {
+  return rawFromInt(of)
+}
+export function toInt(of: UInt): Int {
+  return rawToInt(of)
+}
+export function toString(of: UInt): String {
+  return rawToString(of)
+}

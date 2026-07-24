@@ -1,0 +1,59 @@
+// ono:list — portable List helpers.
+// Host kernel: length / prepend / append / sort / find (`list_shim.mjs`).
+// Algorithms: map / filter / fold / head (pure Ono).
+
+extern "./list_shim.mjs" {
+  function length as rawLength<T>(of: List<T>): Int
+  function prepend as rawPrepend<T>(item: T, onto: List<T>): List<T>
+  function append as rawAppend<T>(item: T, onto: List<T>): List<T>
+  function sort as rawSort<T>(of: List<T>, by: (T, T) => Int): List<T>
+  function find as rawFind<T>(of: List<T>, item: T): Option<T>
+}
+
+export function length<T>(of: List<T>): Int {
+  return rawLength(of)
+}
+
+export function prepend<T>(item: T, onto: List<T>): List<T> {
+  return rawPrepend(item, onto)
+}
+
+export function append<T>(item: T, onto: List<T>): List<T> {
+  return rawAppend(item, onto)
+}
+
+export function sort<T>(of: List<T>, by: (T, T) => Int): List<T> {
+  return rawSort(of, by)
+}
+
+export function find<T>(of: List<T>, item: T): Option<T> {
+  return rawFind(of, item)
+}
+
+export function head<T>(of: List<T>): Option<T> {
+  return match of | [] => None | [x, ..._] => Some(x)
+}
+
+export function map<T, U>(of: List<T>, transform: (T) => U): List<U> {
+  return match of {
+    [] => [],
+    [x, ...xs] => prepend(item: transform(x), onto: map(of: xs, transform)),
+  }
+}
+
+export function filter<T>(of: List<T>, where: (T) => Option<T>): List<T> {
+  return match of {
+    [] => [],
+    [x, ...xs] => {
+      let rest = filter(of: xs, where)
+      produce match where(x) | None => rest | Some(v) => prepend(item: v, onto: rest)
+    },
+  }
+}
+
+export function fold<T, A>(over: List<T>, from: A, with: (A, T) => A): A {
+  return match over {
+    [] => from,
+    [x, ...xs] => fold(over: xs, from: with(from, x), with),
+  }
+}

@@ -1,0 +1,18 @@
+
+// ono:set — set helpers (host shim).
+
+extern "./set_shim.mjs" {
+  function empty as rawEmpty<T>(): Set<T>
+  function insert as rawInsert<T>(of: Set<T>, item: T): Set<T>
+  function find as rawFind<T>(of: Set<T>, item: T): Option<T>
+}
+
+export function empty<T>(): Set<T> {
+  return rawEmpty()
+}
+export function insert<T>(of: Set<T>, item: T): Set<T> {
+  return rawInsert(of, item)
+}
+export function find<T>(of: Set<T>, item: T): Option<T> {
+  return rawFind(of, item)
+}

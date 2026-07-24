@@ -1,0 +1,3 @@
+
+// ono:bool — reserved portable package (operators are language-level).
+// No exports; import is legal for documentation / future hooks.

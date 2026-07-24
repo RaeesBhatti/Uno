@@ -1,0 +1,14 @@
+
+// ono:refine — range refinement (host shim).
+
+extern "./refine_shim.mjs" {
+  function intInRange as rawIntInRange(of: Int, min: Int, max: Int): Option<Int>
+  function uintInRange as rawUintInRange(of: UInt, min: UInt, max: UInt): Option<UInt>
+}
+
+export function intInRange(of: Int, min: Int, max: Int): Option<Int> {
+  return rawIntInRange(of, min, max)
+}
+export function uintInRange(of: UInt, min: UInt, max: UInt): Option<UInt> {
+  return rawUintInRange(of, min, max)
+}

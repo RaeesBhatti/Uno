@@ -1,0 +1,19 @@
+// ono:u32 — fixed-width abstract brand over Int (host shim).
+
+export type U32 = Int
+
+extern "./u32_shim.mjs" {
+  function fromInt as rawFromInt(of: Int): Option<U32>
+  function toInt as rawToInt(of: U32): Int
+  function toString as rawToString(of: U32): String
+}
+
+export function fromInt(of: Int): Option<U32> {
+  return rawFromInt(of)
+}
+export function toInt(of: U32): Int {
+  return rawToInt(of)
+}
+export function toString(of: U32): String {
+  return rawToString(of)
+}

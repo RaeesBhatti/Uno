@@ -1,0 +1,9 @@
+// ono:option — portable Option helpers (pure Ono).
+
+export function map<T, U>(of: Option<T>, transform: (T) => U): Option<U> {
+  return match of | None => None | Some(v) => Some(transform(v))
+}
+
+export function unwrapOr<T>(of: Option<T>, default: T): T {
+  return match of | None => default | Some(v) => v
+}

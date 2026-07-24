@@ -1,0 +1,14 @@
+
+// ono:task — Task combinators (host Promise shim).
+
+extern "./task_shim.mjs" {
+  function map as rawMap<T, U, E>(of: Task<T, E>, transform: (T) => U): Task<U, E>
+  function mapErr as rawMapErr<T, E, F>(of: Task<T, E>, to: (E) => F): Task<T, F>
+}
+
+export function map<T, U, E>(of: Task<T, E>, transform: (T) => U): Task<U, E> {
+  return rawMap(of, transform)
+}
+export function mapErr<T, E, F>(of: Task<T, E>, to: (E) => F): Task<T, F> {
+  return rawMapErr(of, to)
+}

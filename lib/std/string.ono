@@ -1,0 +1,25 @@
+// ono:string — string operations (host shim).
+
+extern "./string_shim.mjs" {
+  function length as rawLength(of: String): Int
+  function utf16Length as rawUtf16Length(of: String): Int
+  function slice as rawSlice(of: String, from: Int, to: Int): String
+  function compare as rawCompare(left: String, right: String): Int
+  function concat as rawConcat(left: String, right: String): String
+}
+
+export function length(of: String): Int {
+  return rawLength(of)
+}
+export function utf16Length(of: String): Int {
+  return rawUtf16Length(of)
+}
+export function slice(of: String, from: Int, to: Int): String {
+  return rawSlice(of, from, to)
+}
+export function compare(left: String, right: String): Int {
+  return rawCompare(left, right)
+}
+export function concat(left: String, right: String): String {
+  return rawConcat(left, right)
+}

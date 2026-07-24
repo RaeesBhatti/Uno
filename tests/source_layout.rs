@@ -74,7 +74,9 @@ const AUTHORIZED_PRINTER_MOVES: &[&str] = &[
     "src/fmt/printer/syntax.rs|crate::fmt::printer::syntax|pub(super)|method|Printer::emit_import",
     "src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|function|max_physical_segment_width",
     "src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::advance_col_for_flat_expr",
+    "src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_bar_match",
     "src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_expr",
+    "src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_match_arm",
     "src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_pattern",
     "src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_single_ctor_inline",
     "src/fmt/printer/syntax/measure.rs|crate::fmt::printer::syntax::measure|pub(super)|method|Printer::measure_flat_type",
@@ -2641,7 +2643,9 @@ pub(super) fn max_physical_segment_width() {}
 
 impl crate::fmt::printer::Printer {
     pub(super) fn advance_col_for_flat_expr() {}
+    pub(super) fn measure_flat_bar_match() {}
     pub(super) fn measure_flat_expr() {}
+    pub(super) fn measure_flat_match_arm() {}
     pub(super) fn measure_flat_pattern() {}
     pub(super) fn measure_flat_single_ctor_inline() {}
     pub(super) fn measure_flat_type() {}

@@ -1,0 +1,25 @@
+// ono:int — integer helpers (host shim).
+
+export type DivisionByZero = | DivisionByZero
+
+export let divisionByZero: DivisionByZero = DivisionByZero
+
+extern "./int_shim.mjs" {
+  function toString as rawToString(of: Int): String
+  function toFloat as rawToFloat(of: Int): Float
+  function dividedBy as rawDividedBy(of: Int, by: Int): Result<Int, DivisionByZero>
+  function compare as rawCompare(left: Int, right: Int): Int
+}
+
+export function toString(of: Int): String {
+  return rawToString(of)
+}
+export function toFloat(of: Int): Float {
+  return rawToFloat(of)
+}
+export function dividedBy(of: Int, by: Int): Result<Int, DivisionByZero> {
+  return rawDividedBy(of, by)
+}
+export function compare(left: Int, right: Int): Int {
+  return rawCompare(left, right)
+}

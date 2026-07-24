@@ -1,0 +1,52 @@
+// ono:decode — JSON-shaped decoders (host shim).
+
+import { type JsonValue } from "ono:json"
+
+export type DecodeError = DecodeError(path: String, message: String)
+
+extern "./decode_shim.mjs" {
+  function int as loadInt(): Decoder<Int>
+  function float as loadFloat(): Decoder<Float>
+  function string as loadString(): Decoder<String>
+  function bool as loadBool(): Decoder<Bool>
+  function list as rawList<T>(of: Decoder<T>): Decoder<List<T>>
+  function option as rawOption<T>(of: Decoder<T>): Decoder<Option<T>>
+  function parse as rawParse<T>(of: JsonValue, using: Decoder<T>): Result<T, DecodeError>
+  function map as rawMap<T, U>(of: Decoder<T>, transform: (T) => U): Decoder<U>
+  function attempt as rawAttempt<T, U, E>(of: Decoder<T>, with: (T) => Result<U, E>): Decoder<U>
+  function shape as rawShape<T, F, C>(of: C, fields: F): Decoder<T>
+  function record as rawRecord<T, F>(fields: F): Decoder<T>
+}
+
+export let int: Decoder<Int> = loadInt()
+export let float: Decoder<Float> = loadFloat()
+export let string: Decoder<String> = loadString()
+export let bool: Decoder<Bool> = loadBool()
+
+export function list<T>(of: Decoder<T>): Decoder<List<T>> {
+  return rawList(of)
+}
+
+export function option<T>(of: Decoder<T>): Decoder<Option<T>> {
+  return rawOption(of)
+}
+
+export function parse<T>(of: JsonValue, using: Decoder<T>): Result<T, DecodeError> {
+  return rawParse(of, using)
+}
+
+export function map<T, U>(of: Decoder<T>, transform: (T) => U): Decoder<U> {
+  return rawMap(of, transform)
+}
+
+export function attempt<T, U, E>(of: Decoder<T>, with: (T) => Result<U, E>): Decoder<U> {
+  return rawAttempt(of, with)
+}
+
+export function shape<T, F, C>(of: C, fields: F): Decoder<T> {
+  return rawShape(of, fields)
+}
+
+export function record<T, F>(fields: F): Decoder<T> {
+  return rawRecord(fields)
+}

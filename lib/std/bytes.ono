@@ -1,0 +1,22 @@
+
+// ono:bytes — byte buffer helpers (host shim).
+
+extern "./bytes_shim.mjs" {
+  function length as rawLength(of: Bytes): Int
+  function concat as rawConcat(left: Bytes, right: Bytes): Bytes
+  function slice as rawSlice(of: Bytes, from: Int, to: Int): Bytes
+  function get as rawGet(of: Bytes, at: Int): Option<Int>
+}
+
+export function length(of: Bytes): Int {
+  return rawLength(of)
+}
+export function concat(left: Bytes, right: Bytes): Bytes {
+  return rawConcat(left, right)
+}
+export function slice(of: Bytes, from: Int, to: Int): Bytes {
+  return rawSlice(of, from, to)
+}
+export function get(of: Bytes, at: Int): Option<Int> {
+  return rawGet(of, at)
+}

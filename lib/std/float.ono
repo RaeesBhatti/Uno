@@ -1,0 +1,14 @@
+
+// ono:float — float helpers (host shim).
+
+extern "./float_shim.mjs" {
+  function toString as rawToString(of: Float): String
+  function getNan as loadNan(): Float
+  function getInfinity as loadInfinity(): Float
+}
+
+export function toString(of: Float): String {
+  return rawToString(of)
+}
+export let nan: Float = loadNan()
+export let infinity: Float = loadInfinity()

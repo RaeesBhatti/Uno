@@ -1,0 +1,20 @@
+
+// ono:log — logging (host console).
+
+export type Logged = | Logged
+
+extern "./log_shim.mjs" {
+  function info as rawInfo(message: String): Logged
+  function warn as rawWarn(message: String): Logged
+  function error as rawError(message: String): Logged
+}
+
+export function info(message: String): Logged {
+  return rawInfo(message)
+}
+export function warn(message: String): Logged {
+  return rawWarn(message)
+}
+export function error(message: String): Logged {
+  return rawError(message)
+}

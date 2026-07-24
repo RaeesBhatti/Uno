@@ -1,0 +1,20 @@
+// ono:json — JSON parse/stringify (host shim).
+// DecodeError lives here too so `ono:json` does not import `ono:decode`
+// (avoids a package cycle; runtime tag matches decode's DecodeError).
+
+export type JsonValue = | JsonValue
+
+export type DecodeError = DecodeError(path: String, message: String)
+
+extern "./json_shim.mjs" {
+  function parse as rawParse(of: String): Result<JsonValue, DecodeError>
+  function stringify as rawStringify(of: JsonValue): String
+}
+
+export function parse(of: String): Result<JsonValue, DecodeError> {
+  return rawParse(of)
+}
+
+export function stringify(of: JsonValue): String {
+  return rawStringify(of)
+}
