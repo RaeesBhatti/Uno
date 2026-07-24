@@ -133,6 +133,7 @@ fn is_keyword(name: &str) -> bool {
             | "true"
             | "false"
             | "void"
+            | "private"
             | "from"
     )
 }

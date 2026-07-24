@@ -773,15 +773,433 @@ pub(crate) fn type_expr_display(t: &TypeExpr) -> String {
 
 // ─────────────────────────── definition ───────────────────────────
 
+/// Single-document go-to-definition (current file only).
 pub fn definition(doc: &Document, position: Position) -> Option<Location> {
+    definition_in_workspace(None, doc, position)
+}
+
+/// Go-to-definition across open buffers and on-disk `ono:` / `nodejs:` packages.
+///
+/// Resolves:
+/// - local functions / types / ctors / params / lets / match bindings
+/// - `mod.export` (e.g. `list.map` → `lib/std/list.ono`)
+/// - bare imported names when the defining module is open or under `lib/`
+pub fn definition_in_workspace(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    position: Position,
+) -> Option<Location> {
     let byte = position_to_byte(&doc.text, position)?;
     let ident = ident_at(&doc.text, byte)?;
+
+    // `list.map` / `dict.from` — jump to the export in the bound module.
+    if let Some(base) = member_base_name(&doc.text, &ident) {
+        if let Some(loc) = definition_of_module_member(store, doc, &base, &ident.name) {
+            return Some(loc);
+        }
+        // Shape field: `e.key` → field name on the type definition.
+        if let Some(loc) = definition_of_shape_field(store, doc, &base, &ident.name, ident.start) {
+            return Some(loc);
+        }
+    }
+
+    // Local definition in this file.
+    if let Some(parsed) = try_parse(doc) {
+        if let Some(span) = find_def_span(&parsed.module, &ident.name) {
+            return Some(Location {
+                uri: doc.uri.clone(),
+                range: span_to_range(&doc.text, span.0, span.1),
+            });
+        }
+        // Named import / plain import binder → defining module (file or export).
+        if let Some(loc) = definition_via_import(store, doc, &parsed.module, &ident.name) {
+            return Some(loc);
+        }
+    }
+
+    // Other open buffers: exported symbol with this name.
+    if let Some(store) = store {
+        for other in store.documents() {
+            if other.uri == doc.uri {
+                continue;
+            }
+            let Some(parsed) = try_parse(other) else {
+                continue;
+            };
+            if let Some(span) = find_export_def_span(&parsed.module, &ident.name) {
+                return Some(Location {
+                    uri: other.uri.clone(),
+                    range: span_to_range(&other.text, span.0, span.1),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Identifier immediately before `.` / `?.` when `ident` is the member name.
+fn member_base_name(text: &str, ident: &IdentAt) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = ident.start as usize;
+    while i > 0 && b[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || b[i - 1] != b'.' {
+        return None;
+    }
+    i -= 1;
+    if i > 0 && b[i - 1] == b'?' {
+        i -= 1;
+    }
+    while i > 0 && b[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    let end = i;
+    let mut start = i;
+    while start > 0 && is_ident_byte(b[start - 1]) {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    Some(text[start..end].to_string())
+}
+
+fn definition_of_module_member(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    module_binder: &str,
+    export_name: &str,
+) -> Option<Location> {
     let parsed = try_parse(doc)?;
-    let span = find_def_span(&parsed.module, &ident.name)?;
+    let import_path = import_path_for_binder(&parsed.module, module_binder)?;
+    let from_key = check::module_key_for(std::path::Path::new(&path_from_uri(&doc.uri)));
+    let dep_key = check::resolve_import_path(&from_key, &import_path);
+    location_of_export(store, &dep_key, export_name)
+}
+
+fn import_path_for_binder(module: &Module, binder: &str) -> Option<String> {
+    use crate::ast::ImportKind;
+    for imp in &module.imports {
+        match &imp.kind {
+            ImportKind::Plain => {
+                if check::import_binding_name(imp).as_deref() == Some(binder) {
+                    return Some(imp.path.value.clone());
+                }
+            }
+            ImportKind::Alias(a) if a.name == binder => {
+                return Some(imp.path.value.clone());
+            }
+            ImportKind::Named(_) => {}
+            ImportKind::Alias(_) => {}
+        }
+    }
+    None
+}
+
+fn definition_via_import(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    module: &Module,
+    name: &str,
+) -> Option<Location> {
+    use crate::ast::ImportKind;
+    // Named import `{ type Foo, Bar }` → defining module export.
+    for imp in &module.imports {
+        if let ImportKind::Named(items) = &imp.kind {
+            for item in items {
+                let n = match item {
+                    ast::ImportItem::Type(n) | ast::ImportItem::Ctor(n) => n.name.as_str(),
+                };
+                if n == name {
+                    let from_key =
+                        check::module_key_for(std::path::Path::new(&path_from_uri(&doc.uri)));
+                    let dep_key = check::resolve_import_path(&from_key, &imp.path.value);
+                    return location_of_export(store, &dep_key, name);
+                }
+            }
+        }
+    }
+    // Bare module binder (`list` in `import "ono:list"`) → package file.
+    if let Some(import_path) = import_path_for_binder(module, name) {
+        let from_key = check::module_key_for(std::path::Path::new(&path_from_uri(&doc.uri)));
+        let dep_key = check::resolve_import_path(&from_key, &import_path);
+        return location_of_module_file(store, &dep_key);
+    }
+    None
+}
+
+fn location_of_export(
+    store: Option<&DocumentStore>,
+    dep_key: &str,
+    export_name: &str,
+) -> Option<Location> {
+    // Open buffers first.
+    if let Some(store) = store {
+        for other in store.documents() {
+            let other_key = check::module_key_for(std::path::Path::new(&path_from_uri(&other.uri)));
+            if other_key != dep_key && !uri_matches_module_key(&other.uri, dep_key) {
+                continue;
+            }
+            let Some(parsed) = try_parse(other) else {
+                continue;
+            };
+            if let Some(span) = find_export_def_span(&parsed.module, export_name) {
+                return Some(Location {
+                    uri: other.uri.clone(),
+                    range: span_to_range(&other.text, span.0, span.1),
+                });
+            }
+        }
+    }
+    // On-disk std / nodejs package.
+    let path = module_key_to_source_path(dep_key)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let uri = path_to_file_uri(&path);
+    let doc = Document {
+        uri: uri.clone(),
+        version: 0,
+        text,
+    };
+    let parsed = try_parse(&doc)?;
+    let span = find_export_def_span(&parsed.module, export_name)?;
     Some(Location {
-        uri: doc.uri.clone(),
+        uri,
         range: span_to_range(&doc.text, span.0, span.1),
     })
+}
+
+fn location_of_module_file(store: Option<&DocumentStore>, dep_key: &str) -> Option<Location> {
+    if let Some(store) = store {
+        for other in store.documents() {
+            let other_key = check::module_key_for(std::path::Path::new(&path_from_uri(&other.uri)));
+            if other_key == dep_key || uri_matches_module_key(&other.uri, dep_key) {
+                return Some(Location {
+                    uri: other.uri.clone(),
+                    range: Range {
+                        start: Position {
+                            line: 0,
+                            character: 0,
+                        },
+                        end: Position {
+                            line: 0,
+                            character: 0,
+                        },
+                    },
+                });
+            }
+        }
+    }
+    let path = module_key_to_source_path(dep_key)?;
+    Some(Location {
+        uri: path_to_file_uri(&path),
+        range: Range {
+            start: Position {
+                line: 0,
+                character: 0,
+            },
+            end: Position {
+                line: 0,
+                character: 0,
+            },
+        },
+    })
+}
+
+fn module_key_to_source_path(dep_key: &str) -> Option<PathBuf> {
+    // `std/list` → `$LIB/std/list.ono`; filesystem keys already end in `.ono`.
+    if dep_key.ends_with(".ono") {
+        let p = PathBuf::from(dep_key);
+        return p.is_file().then_some(p);
+    }
+    let root = check::lib_root()?;
+    let file = root.join(format!("{dep_key}.ono"));
+    file.is_file().then_some(file)
+}
+
+fn uri_matches_module_key(uri: &str, dep_key: &str) -> bool {
+    let path = path_from_uri(uri);
+    path.ends_with(&format!("{dep_key}.ono")) || path.contains(&format!("/{dep_key}.ono"))
+}
+
+fn path_to_file_uri(path: &std::path::Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("file://{}", abs.display())
+}
+
+/// Jump to a shape field name on the type of `base` (e.g. `e.key` → `key` in `Entry`).
+fn definition_of_shape_field(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    base_name: &str,
+    field_name: &str,
+    field_byte: u32,
+) -> Option<Location> {
+    let _ = field_byte;
+    // Typecheck to learn the type of `base_name` near the use site.
+    let path_str = path_from_uri(&doc.uri);
+    let result = match store {
+        Some(store) if !store.is_empty() => {
+            let docs = store.documents();
+            let mut inputs = Vec::with_capacity(docs.len());
+            for (i, d) in docs.iter().enumerate() {
+                let p = path_from_uri(&d.uri);
+                inputs.push(CheckFileInput {
+                    path: PathBuf::from(&p),
+                    display_name: PathBuf::from(&p).into_os_string(),
+                    text: d.text.clone(),
+                    file_id: FileId(i as u32),
+                });
+            }
+            check::check_files(inputs)
+        }
+        _ => check::check_source(&path_str, &doc.text),
+    };
+    let module_key = check::module_key_for(std::path::Path::new(&path_str));
+    let type_info = result
+        .type_info_for(&module_key)
+        .or_else(|| result.type_info_for(&path_str))
+        .unwrap_or_else(|| result.type_info());
+
+    // Prefer a named binding for `base_name`.
+    let entry = type_info
+        .entries()
+        .iter()
+        .filter(|e| e.name.as_deref() == Some(base_name))
+        .min_by_key(|e| e.end.saturating_sub(e.start))?;
+
+    let check::Type::Named {
+        name: ty_name,
+        module: home,
+        ..
+    } = &entry.ty
+    else {
+        return None;
+    };
+    // Confirm the field exists (and is visible).
+    let fields = result.fields_for(&entry.ty, &module_key);
+    if !fields.iter().any(|(n, _)| n == field_name) {
+        return None;
+    }
+
+    // Same file first (local ADTs).
+    if let Some(parsed) = try_parse(doc) {
+        if let Some(loc) = shape_field_in_module(&parsed.module, &doc.text, &doc.uri, ty_name, field_name)
+        {
+            return Some(loc);
+        }
+    }
+
+    // Locate the type ADT and the field label in source (other buffers / lib).
+    location_of_shape_field_source(store, home, ty_name, field_name)
+}
+
+fn shape_field_in_module(
+    parsed: &Module,
+    text: &str,
+    uri: &str,
+    type_name: &str,
+    field_name: &str,
+) -> Option<Location> {
+    for decl in &parsed.decls {
+        if let Decl::TypeAdt(t) = decl {
+            if t.name.name != type_name {
+                continue;
+            }
+            for ctor in &t.ctors {
+                if let ast::CtorKind::Shape(fields) = &ctor.kind {
+                    for f in fields {
+                        if f.name.name == field_name {
+                            return Some(Location {
+                                uri: uri.to_string(),
+                                range: span_to_range(text, f.name.span.start, f.name.span.end),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn location_of_shape_field_source(
+    store: Option<&DocumentStore>,
+    home_module: &str,
+    type_name: &str,
+    field_name: &str,
+) -> Option<Location> {
+    if let Some(store) = store {
+        for other in store.documents() {
+            let other_key = check::module_key_for(std::path::Path::new(&path_from_uri(&other.uri)));
+            if other_key != home_module && !uri_matches_module_key(&other.uri, home_module) {
+                continue;
+            }
+            let Some(parsed) = try_parse(other) else {
+                continue;
+            };
+            if let Some(loc) =
+                shape_field_in_module(&parsed.module, &other.text, &other.uri, type_name, field_name)
+            {
+                return Some(loc);
+            }
+        }
+    }
+
+    let path = module_key_to_source_path(home_module)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let uri = path_to_file_uri(&path);
+    let doc = Document {
+        uri: uri.clone(),
+        version: 0,
+        text,
+    };
+    let parsed = try_parse(&doc)?;
+    shape_field_in_module(&parsed.module, &doc.text, &uri, type_name, field_name)
+}
+
+/// Exported declaration span (for cross-module jumps).
+fn find_export_def_span(module: &Module, name: &str) -> Option<(u32, u32)> {
+    for decl in &module.decls {
+        match decl {
+            Decl::Function(f) if f.export && f.name.name == name => {
+                return Some((f.name.span.start, f.name.span.end));
+            }
+            Decl::TypeAdt(t) if t.export && t.name.name == name => {
+                return Some((t.name.span.start, t.name.span.end));
+            }
+            Decl::TypeAbstract(t) if t.export && t.name.name == name => {
+                return Some((t.name.span.start, t.name.span.end));
+            }
+            Decl::Let(l) if l.export && l.name.name == name => {
+                return Some((l.name.span.start, l.name.span.end));
+            }
+            Decl::TypeAdt(t) if t.export => {
+                for ctor in &t.ctors {
+                    if ctor.name.name == name {
+                        return Some((ctor.name.span.start, ctor.name.span.end));
+                    }
+                }
+            }
+            Decl::Extern(e) => {
+                for f in &e.fns {
+                    let (ono_name, span) = match &f.rename {
+                        Some(r) => (r.name.as_str(), (r.span.start, r.span.end)),
+                        None => (
+                            f.foreign_name.name.as_str(),
+                            (f.foreign_name.span.start, f.foreign_name.span.end),
+                        ),
+                    };
+                    if ono_name == name {
+                        return Some(span);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(crate) fn find_def_span(module: &Module, name: &str) -> Option<(u32, u32)> {
@@ -1238,10 +1656,27 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
 const KEYWORDS: &[&str] = &[
     "let", "function", "type", "export", "import", "as", "if", "else", "match", "return",
     "produce", "async", "await", "try", "extern", "test", "panic", "assert", "inspect", "true",
-    "false", "void",
+    "false", "void", "private",
 ];
 
+/// Single-document completion (no multi-file import resolution).
 pub fn completion(doc: &Document, position: Position) -> Vec<CompletionItem> {
+    completion_in_workspace(None, doc, position)
+}
+
+/// Completion with multi-file typecheck when a document store is available.
+pub fn completion_in_workspace(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    position: Position,
+) -> Vec<CompletionItem> {
+    let byte = position_to_byte(&doc.text, position).unwrap_or(0);
+
+    // After `.` / `?.`: type-directed fields or module exports — never keywords.
+    if let Some(ctx) = field_complete_ctx(&doc.text, byte) {
+        return member_completions(store, doc, &ctx).unwrap_or_default();
+    }
+
     let mut items: Vec<CompletionItem> = KEYWORDS
         .iter()
         .map(|k| CompletionItem {
@@ -1252,7 +1687,6 @@ pub fn completion(doc: &Document, position: Position) -> Vec<CompletionItem> {
         })
         .collect();
 
-    let byte = position_to_byte(&doc.text, position).unwrap_or(0);
     if let Some(parsed) = try_parse(doc) {
         let mut names: Vec<(String, CompletionItemKind, Option<String>)> = Vec::new();
         collect_module_completions(&parsed.module, &mut names);
@@ -1270,6 +1704,181 @@ pub fn completion(doc: &Document, position: Position) -> Vec<CompletionItem> {
         }
     }
     items
+}
+
+/// Cursor is in a field-access position: `base.|` or `base.par|`.
+struct FieldCompleteCtx {
+    /// Exclusive end of the base expression (byte just before `.` or `?.`).
+    base_end: u32,
+    /// Partial field name typed after the dot (may be empty).
+    partial: String,
+    /// Exclusive end of `.` / `?.` (start of partial).
+    after_dot: u32,
+}
+
+fn field_complete_ctx(text: &str, byte: u32) -> Option<FieldCompleteCtx> {
+    let b = text.as_bytes();
+    let mut i = (byte as usize).min(b.len());
+    // Walk back through a partial field identifier.
+    while i > 0 {
+        let c = b[i - 1];
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            i -= 1;
+        } else {
+            break;
+        }
+    }
+    let partial_start = i;
+    let partial = text[partial_start..(byte as usize).min(text.len())].to_string();
+    if i == 0 || b[i - 1] != b'.' {
+        return None;
+    }
+    i -= 1; // consume `.`
+    // Optional `?.`
+    let base_end = if i > 0 && b[i - 1] == b'?' {
+        (i - 1) as u32
+    } else {
+        i as u32
+    };
+    if base_end == 0 {
+        return None;
+    }
+    Some(FieldCompleteCtx {
+        base_end,
+        partial,
+        after_dot: partial_start as u32,
+    })
+}
+
+fn looks_like_label_start(s: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return false;
+    }
+    for c in chars {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            continue;
+        }
+        return c == ':';
+    }
+    false
+}
+
+/// Make incomplete `base.|` / `base.par|` parseable for typecheck.
+fn patch_field_completion(text: &str, ctx: &FieldCompleteCtx) -> String {
+    let after_partial = (ctx.after_dot as usize).saturating_add(ctx.partial.len());
+    let after_partial = after_partial.min(text.len());
+    let mut out = String::with_capacity(text.len() + 16);
+    out.push_str(&text[..ctx.after_dot as usize]);
+    // Must be a legal lower-case identifier (leading `_` is discard-only).
+    out.push_str("onoComplete");
+    let rest = &text[after_partial..];
+    let trimmed = rest.trim_start();
+    let ws_len = rest.len().saturating_sub(trimmed.len());
+    if looks_like_label_start(trimmed) {
+        out.push(',');
+        out.push_str(&rest[..ws_len]);
+        out.push_str(trimmed);
+    } else {
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Shape/record fields or module exports after `.` / `?.`.
+fn member_completions(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    ctx: &FieldCompleteCtx,
+) -> Option<Vec<CompletionItem>> {
+    let patched = patch_field_completion(&doc.text, ctx);
+    let path_str = path_from_uri(&doc.uri);
+    let result = match store {
+        Some(store) if !store.is_empty() => {
+            let docs = store.documents();
+            let mut inputs = Vec::with_capacity(docs.len());
+            for (i, d) in docs.iter().enumerate() {
+                let p = path_from_uri(&d.uri);
+                let text = if d.uri == doc.uri {
+                    patched.clone()
+                } else {
+                    d.text.clone()
+                };
+                inputs.push(CheckFileInput {
+                    path: PathBuf::from(&p),
+                    display_name: PathBuf::from(&p).into_os_string(),
+                    text,
+                    file_id: FileId(i as u32),
+                });
+            }
+            check::check_files(inputs)
+        }
+        _ => check::check_source(&path_str, &patched),
+    };
+
+    let module_key = check::module_key_for(std::path::Path::new(&path_str));
+    let type_info = result
+        .type_info_for(&module_key)
+        .or_else(|| result.type_info_for(&path_str))
+        .unwrap_or_else(|| result.type_info());
+
+    // Type of the base expression: tightest named entry ending at `base_end`,
+    // else any entry covering the last byte of the base.
+    let base_byte = ctx.base_end.saturating_sub(1);
+    let entry = type_info
+        .entries()
+        .iter()
+        .filter(|e| e.end == ctx.base_end && e.start < e.end)
+        .min_by_key(|e| e.end.saturating_sub(e.start))
+        .or_else(|| type_info.type_at(base_byte))?;
+
+    let partial = ctx.partial.as_str();
+
+    // `list.` / `dict.` / imported module binders.
+    if let Some(mod_path) = entry.ty.module_marker_path() {
+        let mut items: Vec<CompletionItem> = result
+            .exports_for_module(mod_path)
+            .iter()
+            .filter(|e| partial.is_empty() || e.name.starts_with(partial))
+            .map(|e| CompletionItem {
+                label: e.name.clone(),
+                kind: Some(if e.is_function {
+                    CompletionItemKind::Function
+                } else {
+                    CompletionItemKind::EnumMember
+                }),
+                detail: Some(e.ty_display.clone()),
+                insert_text: None,
+            })
+            .collect();
+        items.sort_by(|a, b| a.label.cmp(&b.label));
+        return if items.is_empty() { None } else { Some(items) };
+    }
+
+    let fields = result.fields_for(&entry.ty, &module_key);
+    if fields.is_empty() {
+        return None;
+    }
+
+    let mut items: Vec<CompletionItem> = fields
+        .into_iter()
+        .filter(|(name, _)| partial.is_empty() || name.starts_with(partial))
+        .map(|(name, ty)| CompletionItem {
+            label: name,
+            kind: Some(CompletionItemKind::Field),
+            detail: Some(ty),
+            insert_text: None,
+        })
+        .collect();
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
+    }
 }
 
 fn collect_module_completions(
@@ -1570,13 +2179,93 @@ fn walk_expr_blocks(
 // ─────────────────────────── signature help ───────────────────────────
 
 pub fn signature_help(doc: &Document, position: Position) -> Option<SignatureHelp> {
+    signature_help_in_workspace(None, doc, position)
+}
+
+/// Signature help with multi-file typecheck (for `list.map(…)` etc.).
+pub fn signature_help_in_workspace(
+    store: Option<&DocumentStore>,
+    doc: &Document,
+    position: Position,
+) -> Option<SignatureHelp> {
     let byte = position_to_byte(&doc.text, position)?;
-    let parsed = try_parse(doc)?;
-    let (fn_name, active_param) = find_call_context(&doc.text, byte)?;
-    let f = parsed.module.decls.iter().find_map(|d| match d {
-        Decl::Function(f) if f.name.name == fn_name => Some(f),
-        _ => None,
-    })?;
+    let (callee, active_param) = find_call_context(&doc.text, byte)?;
+
+    // Prefer local function declaration (full labeled params).
+    if let Some(parsed) = try_parse(doc) {
+        if let Some(f) = parsed.module.decls.iter().find_map(|d| match d {
+            Decl::Function(f) if f.name.name == callee.method => Some(f),
+            _ => None,
+        }) {
+            // Only if not a module-qualified call (`list.map` is not the local `map`).
+            if callee.module.is_none() {
+                return Some(signature_from_function_decl(f, active_param));
+            }
+        }
+    }
+
+    // Type-directed: use type-at of the method (or bare) name.
+    let path_str = path_from_uri(&doc.uri);
+    let result = match store {
+        Some(store) if !store.is_empty() => {
+            let docs = store.documents();
+            let mut inputs = Vec::with_capacity(docs.len());
+            for (i, d) in docs.iter().enumerate() {
+                let p = path_from_uri(&d.uri);
+                inputs.push(CheckFileInput {
+                    path: PathBuf::from(&p),
+                    display_name: PathBuf::from(&p).into_os_string(),
+                    text: d.text.clone(),
+                    file_id: FileId(i as u32),
+                });
+            }
+            check::check_files(inputs)
+        }
+        _ => check::check_source(&path_str, &doc.text),
+    };
+    let module_key = check::module_key_for(std::path::Path::new(&path_str));
+    let type_info = result
+        .type_info_for(&module_key)
+        .or_else(|| result.type_info_for(&path_str))
+        .unwrap_or_else(|| result.type_info());
+
+    // Method name span ends at callee.method_end; look up type there.
+    let method_byte = callee.method_end.saturating_sub(1);
+    let entry = type_info
+        .entries()
+        .iter()
+        .filter(|e| {
+            e.name.as_deref() == Some(callee.method.as_str())
+                && e.start <= method_byte
+                && method_byte < e.end
+        })
+        .min_by_key(|e| e.end.saturating_sub(e.start))
+        .or_else(|| type_info.type_at(method_byte))?;
+
+    let ty_str = entry.ty.to_string();
+    let label = match &callee.module {
+        Some(m) => format!("{}.{}: {}", m, callee.method, ty_str),
+        None => format!("{}: {}", callee.method, ty_str),
+    };
+    // Prefer labeled protocol when the checker recorded one on the type entry.
+    let parameters = signature_params_from_type_display(&ty_str);
+    let active = if parameters.is_empty() {
+        None
+    } else {
+        Some(active_param.min(parameters.len().saturating_sub(1) as u32))
+    };
+    Some(SignatureHelp {
+        signatures: vec![SignatureInformation {
+            label,
+            documentation: None,
+            parameters: Some(parameters),
+        }],
+        active_signature: Some(0),
+        active_parameter: active,
+    })
+}
+
+fn signature_from_function_decl(f: &FunctionDecl, active_param: u32) -> SignatureHelp {
     let mut label = format!("{}(", f.name.name);
     let mut parameters = Vec::new();
     for (i, p) in f.params.iter().enumerate() {
@@ -1597,7 +2286,7 @@ pub fn signature_help(doc: &Document, position: Position) -> Option<SignatureHel
     } else {
         Some(active_param.min(parameters.len().saturating_sub(1) as u32))
     };
-    Some(SignatureHelp {
+    SignatureHelp {
         signatures: vec![SignatureInformation {
             label,
             documentation: None,
@@ -1605,12 +2294,63 @@ pub fn signature_help(doc: &Document, position: Position) -> Option<SignatureHel
         }],
         active_signature: Some(0),
         active_parameter: active,
-    })
+    }
 }
 
-/// Find the innermost call `name(` whose paren range covers `byte`.
-/// Returns (function name, active parameter index by comma count).
-fn find_call_context(text: &str, byte: u32) -> Option<(String, u32)> {
+/// Best-effort param labels from a function type display string.
+fn signature_params_from_type_display(ty: &str) -> Vec<ParameterInformation> {
+    // `(A, B) => R` or similar — extract inside first `(…)` before `=>`.
+    let Some(open) = ty.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = ty[open + 1..].find(')') else {
+        return Vec::new();
+    };
+    let inner = &ty[open + 1..open + 1 + close];
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    // Split on commas at depth 0 (rough).
+    let mut params = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'(' | b'[' | b'<' => depth += 1,
+            b')' | b']' | b'>' => depth -= 1,
+            b',' if depth == 0 => {
+                let p = inner[start..i].trim();
+                if !p.is_empty() {
+                    params.push(ParameterInformation {
+                        label: p.to_string(),
+                    });
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let p = inner[start..].trim();
+    if !p.is_empty() {
+        params.push(ParameterInformation {
+            label: p.to_string(),
+        });
+    }
+    params
+}
+
+/// Callee of the innermost call covering the cursor.
+struct CallCallee {
+    /// Module binder when `mod.method(`, else `None`.
+    module: Option<String>,
+    method: String,
+    /// Exclusive end byte of the method/function name.
+    method_end: u32,
+}
+
+/// Find the innermost call `name(` / `mod.name(` whose paren range covers `byte`.
+fn find_call_context(text: &str, byte: u32) -> Option<(CallCallee, u32)> {
     let b = byte as usize;
     if b > text.len() {
         return None;
@@ -1641,10 +2381,38 @@ fn find_call_context(text: &str, byte: u32) -> Option<(String, u32)> {
                     if start == end {
                         return None;
                     }
-                    let name = text[start..end].to_string();
+                    let method = text[start..end].to_string();
+                    let method_end = end as u32;
+                    // Optional `module.` before the method.
+                    let mut module = None;
+                    let mut k = start;
+                    while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                        k -= 1;
+                    }
+                    if k > 0 && bytes[k - 1] == b'.' {
+                        k -= 1;
+                        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+                            k -= 1;
+                        }
+                        let mod_end = k;
+                        let mut mod_start = k;
+                        while mod_start > 0 && is_ident_byte(bytes[mod_start - 1]) {
+                            mod_start -= 1;
+                        }
+                        if mod_start < mod_end {
+                            module = Some(text[mod_start..mod_end].to_string());
+                        }
+                    }
                     // Count top-level commas between '(' and cursor.
                     let active = count_active_param(&text[i + 1..b]);
-                    return Some((name, active));
+                    return Some((
+                        CallCallee {
+                            module,
+                            method,
+                            method_end,
+                        },
+                        active,
+                    ));
                 }
                 depth -= 1;
             }

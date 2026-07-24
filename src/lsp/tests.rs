@@ -324,6 +324,114 @@ fn position_of(src: &str, needle: &str) -> Position {
     }
 }
 
+#[test]
+fn field_completion_after_dot_on_shape() {
+    // `e.` after list-pattern binding of Entry should offer `key` / `value`,
+    // not keywords (screenshot regression).
+    let src = r#"export type Entry<K, V> = Entry(key: K, value: V)
+
+function foldInsert<K, V>(of: List<Entry<K, V>>, into: Entry<K, V>): Entry<K, V> {
+  return match of {
+    [] => into,
+    [e, ...rest] => insert(of: into, key: e., value: e.value),
+  }
+}
+
+function insert<K, V>(of: Entry<K, V>, key: K, value: V): Entry<K, V> {
+  return Entry(key, value)
+}
+"#;
+    // Position of the incomplete field after `e.` in `key: e.`
+    let line = src
+        .lines()
+        .position(|l| l.contains("key: e."))
+        .expect("target line");
+    let line_text = src.lines().nth(line).unwrap();
+    let character = line_text.find("key: e.").unwrap() + "key: e.".len();
+    let pos = Position {
+        line: line as u32,
+        character: character as u32,
+    };
+
+    let doc = super::analysis::Document {
+        uri: "file:///tmp/field_complete.ono".into(),
+        version: 1,
+        text: src.into(),
+    };
+    let items = super::analysis::completion_in_workspace(None, &doc, pos);
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert!(
+        labels.contains(&"key") && labels.contains(&"value"),
+        "expected shape fields, got {labels:?}"
+    );
+    assert!(
+        !labels.contains(&"function") && !labels.contains(&"async"),
+        "field context must not spam keywords: {labels:?}"
+    );
+}
+
+#[test]
+fn module_export_completion_after_dot() {
+    let src = r#"import "ono:list"
+
+function main(): Int {
+  let xs = list.
+  return 0
+}
+"#;
+    let line = src.lines().position(|l| l.contains("list.")).unwrap();
+    let line_text = src.lines().nth(line).unwrap();
+    let character = line_text.find("list.").unwrap() + "list.".len();
+    let pos = Position {
+        line: line as u32,
+        character: character as u32,
+    };
+    let doc = super::analysis::Document {
+        uri: "file:///tmp/mod_complete.ono".into(),
+        version: 1,
+        text: src.into(),
+    };
+    let items = super::analysis::completion_in_workspace(None, &doc, pos);
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert!(
+        labels.contains(&"map") || labels.contains(&"length") || labels.contains(&"prepend"),
+        "expected list exports after list., got {labels:?}"
+    );
+    assert!(
+        !labels.contains(&"function") && !labels.contains(&"async"),
+        "module. context must not spam keywords: {labels:?}"
+    );
+}
+
+#[test]
+fn after_dot_does_not_fall_through_to_keywords() {
+    // Unknown base type after `.` → empty list, not keywords.
+    let src = r#"function main(): Int {
+  let n: Int = 1
+  let x = n.
+  return 0
+}
+"#;
+    let line = src.lines().position(|l| l.contains("n.")).unwrap();
+    let line_text = src.lines().nth(line).unwrap();
+    let character = line_text.find("n.").unwrap() + "n.".len();
+    let pos = Position {
+        line: line as u32,
+        character: character as u32,
+    };
+    let doc = super::analysis::Document {
+        uri: "file:///tmp/int_dot.ono".into(),
+        version: 1,
+        text: src.into(),
+    };
+    let items = super::analysis::completion_in_workspace(None, &doc, pos);
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert!(
+        !labels.contains(&"function") && !labels.contains(&"let"),
+        "Int. must not offer keywords: {labels:?}"
+    );
+}
+
 fn hover_session(uri: &str, src: &str, position: Position) -> String {
     let msgs = run_session(&[
         json!({
@@ -625,6 +733,85 @@ fn multi_file_import_diagnostics_across_open_buffers() {
         "multi-file open buffers should resolve import; got codes {codes:?} full={main_diag}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn definition_jumps_to_module_export() {
+    // `list.map` → definition of `map` in lib/std/list.ono
+    let src = r#"import "ono:list"
+
+function main(): Int {
+  let xs: List<Int> = []
+  let _ = list.map(of: xs, transform: (n: Int) => n)
+  return 0
+}
+"#;
+    let doc = super::analysis::Document {
+        uri: "file:///tmp/def_mod.ono".into(),
+        version: 1,
+        text: src.into(),
+    };
+    // Position on `map` in `list.map`
+    let line = src.lines().position(|l| l.contains("list.map")).unwrap();
+    let line_text = src.lines().nth(line).unwrap();
+    let character = line_text.find("list.map").unwrap() + "list.".len();
+    let pos = Position {
+        line: line as u32,
+        character: character as u32,
+    };
+    let loc = super::analysis::definition_in_workspace(None, &doc, pos)
+        .expect("definition of list.map");
+    assert!(
+        loc.uri.contains("list.ono") || loc.uri.contains("std/list"),
+        "expected jump into list.ono, got {}",
+        loc.uri
+    );
+}
+
+#[test]
+fn definition_jumps_to_shape_field() {
+    let src = r#"export type Entry = Entry(key: String, value: Int)
+
+function f(e: Entry): String {
+  return e.key
+}
+"#;
+    let doc = super::analysis::Document {
+        uri: "file:///tmp/def_field.ono".into(),
+        version: 1,
+        text: src.into(),
+    };
+    let line = src.lines().position(|l| l.contains("e.key")).unwrap();
+    let line_text = src.lines().nth(line).unwrap();
+    let character = line_text.find("e.key").unwrap() + "e.".len();
+    let pos = Position {
+        line: line as u32,
+        character: character as u32,
+    };
+    let loc = super::analysis::definition_in_workspace(None, &doc, pos)
+        .expect("definition of e.key");
+    assert_eq!(
+        loc.range.start.line, 0,
+        "field key should be defined on the type line: {loc:?}"
+    );
+}
+
+#[test]
+fn definition_jumps_to_local_function() {
+    let src = "function add(a: Int, b: Int): Int {\n  return a + b\n}\nfunction main(): Int {\n  return add(a: 1, b: 2)\n}\n";
+    let doc = super::analysis::Document {
+        uri: "file:///tmp/def_local.ono".into(),
+        version: 1,
+        text: src.into(),
+    };
+    // `add` in the call on line 4
+    let pos = Position {
+        line: 4,
+        character: 9,
+    };
+    let loc = super::analysis::definition_in_workspace(None, &doc, pos)
+        .expect("definition of add");
+    assert_eq!(loc.range.start.line, 0);
 }
 
 #[test]

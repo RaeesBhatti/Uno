@@ -5,9 +5,10 @@ use std::io::{self, BufRead, BufReader, Write};
 use serde_json::Value;
 
 use super::analysis::{
-    code_actions, completion, definition, document_highlights, document_symbols, format_document,
-    hover_in_workspace, prepare_rename, publishable_diagnostics_workspace, references, rename,
-    semantic_tokens_full, signature_help, DocumentStore,
+    code_actions, completion_in_workspace, definition_in_workspace, document_highlights,
+    document_symbols, format_document, hover_in_workspace, prepare_rename,
+    publishable_diagnostics_workspace, references, rename, semantic_tokens_full,
+    signature_help_in_workspace, DocumentStore,
 };
 use super::protocol::{
     self, params_as, server_capabilities, write_message, CodeActionParams,
@@ -202,7 +203,7 @@ fn handle_request(
             };
             let result = store
                 .get(&p.text_document.uri)
-                .and_then(|doc| definition(doc, p.position));
+                .and_then(|doc| definition_in_workspace(Some(store), doc, p.position));
             let value = serde_json::to_value(result).unwrap_or(Value::Null);
             Ok(Some(ResponseMessage::success(id, value)))
         }
@@ -247,7 +248,7 @@ fn handle_request(
             };
             let result = store
                 .get(&p.text_document.uri)
-                .map(|doc| completion(doc, p.position))
+                .map(|doc| completion_in_workspace(Some(store), doc, p.position))
                 .unwrap_or_default();
             let value = serde_json::to_value(result).unwrap_or(Value::Null);
             Ok(Some(ResponseMessage::success(id, value)))
@@ -285,7 +286,7 @@ fn handle_request(
             };
             let result = store
                 .get(&p.text_document.uri)
-                .and_then(|doc| signature_help(doc, p.position));
+                .and_then(|doc| signature_help_in_workspace(Some(store), doc, p.position));
             let value = serde_json::to_value(result).unwrap_or(Value::Null);
             Ok(Some(ResponseMessage::success(id, value)))
         }
