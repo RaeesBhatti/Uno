@@ -5,12 +5,14 @@
 //! - Language scalars / fixed-width carriers → companion package (`std/int`, …)
 //! - Named types (ADT / abstract) → the type's home module
 //!
-//! Codegen calls that function for each hole so stringification is never
-//! invented by a closed display set.
+//! Resolution is **type-directed** on Home(T): every export/local named
+//! `toString` is a candidate; the overload whose sole `of` parameter unifies
+//! with T wins (same open-world rule as R-TOBOOL / R-OP-OVERLOAD).
 
 use std::collections::HashMap;
 
-use super::ty::Type;
+use super::env::ValueBinding;
+use super::ty::{AbstractTable, Type, Unifier};
 
 /// Span start of a template hole → resolved `toString` target.
 pub type TemplateToStrings = HashMap<u32, TemplateToString>;
@@ -22,6 +24,8 @@ pub struct TemplateToString {
     pub module_path: String,
     /// True when `toString` is defined in the module being checked (bare call).
     pub local: bool,
+    /// Index within the home module's `toString` overload set (codegen mangle).
+    pub overload_index: u32,
 }
 
 /// Companion package for a language scalar / fixed-width carrier, or home of a
@@ -69,5 +73,75 @@ pub fn known_std_to_string_param(module_path: &str) -> Option<Type> {
         "std/u32" => Some(Type::U32),
         "std/i32" => Some(Type::I32),
         _ => None,
+    }
+}
+
+/// JS export name for a `toString` overload (matches R-OP-OVERLOAD mangling).
+pub fn mangled_to_string_name(overload_index: u32) -> String {
+    if overload_index == 0 {
+        "toString".into()
+    } else {
+        format!("toString${overload_index}")
+    }
+}
+
+/// Whether `binding` is usable as `toString(of: hole_ty): String` (trial unify).
+pub fn binding_is_to_string_for(
+    binding: &ValueBinding,
+    hole_ty: &Type,
+    unifier: &mut Unifier,
+    home: &str,
+    abstracts: &AbstractTable,
+) -> bool {
+    if let Some(proto) = &binding.protocol {
+        if proto.labels.len() != 1 || proto.labels[0] != "of" {
+            return false;
+        }
+    }
+    let saved_subst = unifier.subst_snapshot();
+    let saved_next = unifier.next_var_snapshot();
+    let ty = if binding.generics.is_empty() {
+        binding.ty.clone()
+    } else {
+        super::ty::instantiate(&binding.generics, &binding.ty, unifier)
+    };
+    let ty = unifier.prune(&ty);
+    let ok = match ty {
+        Type::Function { params, ret } if params.len() == 1 => {
+            unifier.unify(&params[0], hole_ty, home, abstracts).is_ok()
+                && unifier.unify(&ret, &Type::String, home, abstracts).is_ok()
+        }
+        _ => false,
+    };
+    unifier.restore_snapshot(saved_subst, saved_next);
+    ok
+}
+
+/// Collect matching `toString` overloads for `hole_ty` from a binding set.
+pub fn collect_to_string_matches(
+    bindings: &[ValueBinding],
+    hole_ty: &Type,
+    module_path: &str,
+    local: bool,
+    unifier: &mut Unifier,
+    home: &str,
+    abstracts: &AbstractTable,
+    out: &mut Vec<TemplateToString>,
+) {
+    for b in bindings {
+        if !binding_is_to_string_for(b, hole_ty, unifier, home, abstracts) {
+            continue;
+        }
+        let already = out
+            .iter()
+            .any(|t| t.module_path == module_path && t.overload_index == b.overload_index);
+        if already {
+            continue;
+        }
+        out.push(TemplateToString {
+            module_path: module_path.into(),
+            local,
+            overload_index: b.overload_index,
+        });
     }
 }

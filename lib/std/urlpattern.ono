@@ -108,6 +108,18 @@ export type UrlPatternInit =
     baseURL: Option<String>,
   )
 
+let emptyPatternInit = UrlPatternInit(
+  protocol: None,
+  username: None,
+  password: None,
+  hostname: None,
+  port: None,
+  pathname: None,
+  search: None,
+  hash: None,
+  baseURL: None,
+)
+
 export type ComponentResult = ComponentResult(input: String, groups: Dict<String, String>)
 
 export type UrlPatternResult =
@@ -168,19 +180,11 @@ export function create(
         ),
       }
       // Relative constructor string requires base.
-      produce match init1.protocol {
-        Some(hit) => {
-          discard hit
-          produce createFromInit(init: init1, options)
-        },
-        None => match init1.baseURL {
-          None => Err(PatternBaseRequired),
-          Some(noted) => {
-            discard noted
-            produce createFromInit(init: init1, options)
-          },
-        },
+      if (init1.protocol || init1.baseURL) {
+        produce createFromInit(init: init1, options)
       }
+
+      produce Err(PatternBaseRequired)
     },
   }
 }
@@ -557,7 +561,7 @@ function parseConstructorString(input: String): Result<UrlPatternInit, PatternEr
       let p0 = CtorParser(
         input,
         tokens,
-        result: emptyInit(pad: 0),
+        result: emptyPatternInit,
         componentStart: 0,
         tokenIndex: 0,
         groupDepth: 0,
@@ -570,28 +574,20 @@ function parseConstructorString(input: String): Result<UrlPatternInit, PatternEr
         Ok(p) => {
           // Hostname set without port → empty port (default port intent).
           let r = p.result
-          let r2 = match r.hostname {
-            None => r,
-            Some(discarded) => {
-              discard discarded
-              produce match r.port {
-              Some(hit) => {
-                discard hit
-                produce r
-              },
-              None => UrlPatternInit(
-                protocol: r.protocol,
-                username: r.username,
-                password: r.password,
-                hostname: r.hostname,
-                port: Some(""),
-                pathname: r.pathname,
-                search: r.search,
-                hash: r.hash,
-                baseURL: r.baseURL,
-              ),
-            }
-            },
+          let r2 = if (r.hostname && !r.port) {
+            produce UrlPatternInit(
+              protocol: r.protocol,
+              username: r.username,
+              password: r.password,
+              hostname: r.hostname,
+              port: Some(""),
+              pathname: r.pathname,
+              search: r.search,
+              hash: r.hash,
+              baseURL: r.baseURL,
+            )
+          } else {
+            produce r
           }
 
           produce Ok(r2)
@@ -599,21 +595,6 @@ function parseConstructorString(input: String): Result<UrlPatternInit, PatternEr
       }
     },
   }
-}
-
-function emptyInit(pad: Int): UrlPatternInit {
-  discard pad
-  return UrlPatternInit(
-    protocol: None,
-    username: None,
-    password: None,
-    hostname: None,
-    port: None,
-    pathname: None,
-    search: None,
-    hash: None,
-    baseURL: None,
-  )
 }
 
 type SpecialFlag =
@@ -657,31 +638,27 @@ function ctorLoop(p: CtorParser): Result<CtorParser, PatternError> {
     None => Ok(p),
     Some(tok) => match tok.ty {
       TokEnd => ctorAtEnd(p),
-      _ => match isOpen(tok) {
-        Some(noted) => {
-          discard noted
+      _ => {
+        if (isOpen(tok)) {
           let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
           let g = try p.groupDepth + 1 |> result.mapErr(to: toPatternArith)
 
           produce ctorLoop(p: withIndex(p, i, groupDepth: g))
-        },
-        None => if (p.groupDepth > 0) {
-          produce match isClose(tok) {
-            Some(seen) => {
-              discard seen
-              let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
-              let g = try p.groupDepth - 1 |> result.mapErr(to: toPatternArith)
+        }
 
-              produce ctorLoop(p: withIndex(p, i, groupDepth: g))
-            },
-            None => {
-              let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
-              produce ctorLoop(p: withIndex(p, i, groupDepth: p.groupDepth))
-            },
+        if (p.groupDepth > 0) {
+          if (isClose(tok)) {
+            let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
+            let g = try p.groupDepth - 1 |> result.mapErr(to: toPatternArith)
+
+            produce ctorLoop(p: withIndex(p, i, groupDepth: g))
           }
-        } else {
-          produce ctorStateStep(p, tok)
-        },
+
+          let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
+          produce ctorLoop(p: withIndex(p, i, groupDepth: p.groupDepth))
+        }
+
+        produce ctorStateStep(p)
       },
     },
   }
@@ -692,24 +669,18 @@ function ctorAtEnd(p: CtorParser): Result<CtorParser, PatternError> {
     CtorInit => {
       // Relative: pathname / search / hash
       let pRew = rewind(p)
-      produce match isHashPrefix(p: pRew) {
-        Some(payload) => {
-          discard payload
-          let p2 = try changeState(p: pRew, state: CtorHash, skip: 1)
-          produce ctorLoop(p: p2)
-        },
-        None => match isSearchPrefix(p: pRew) {
-          Some(discarded) => {
-            discard discarded
-            let p2 = try changeState(p: pRew, state: CtorSearch, skip: 1)
-            produce ctorLoop(p: p2)
-          },
-          None => {
-            let p2 = try changeState(p: pRew, state: CtorPathname, skip: 0)
-            produce ctorLoop(p: p2)
-          },
-        },
+      if (isHashPrefix(p: pRew)) {
+        let p2 = try changeState(p: pRew, state: CtorHash, skip: 1)
+        produce ctorLoop(p: p2)
       }
+
+      if (isSearchPrefix(p: pRew)) {
+        let p2 = try changeState(p: pRew, state: CtorSearch, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      let p2 = try changeState(p: pRew, state: CtorPathname, skip: 0)
+      produce ctorLoop(p: p2)
     },
     CtorAuthority => {
       let p2 = rewindSetState(p, state: CtorHostname)
@@ -722,213 +693,155 @@ function ctorAtEnd(p: CtorParser): Result<CtorParser, PatternError> {
   }
 }
 
-function ctorStateStep(p: CtorParser, tok: Token): Result<CtorParser, PatternError> {
-  discard tok
+function ctorStateStep(p: CtorParser): Result<CtorParser, PatternError> {
   return match p.state {
-    CtorInit => match isProtocolSuffix(p) {
-      Some(hit) => {
-        discard hit
+    CtorInit => {
+      if (isProtocolSuffix(p)) {
         let p2 = rewindSetState(p, state: CtorProtocol)
         produce ctorLoop(p: p2)
-      },
-      None => {
-        let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-        produce ctorLoop(p: p2)
-      },
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
     },
-    CtorProtocol => match isProtocolSuffix(p) {
-      Some(noted) => {
-        discard noted
+    CtorProtocol => {
+      if (isProtocolSuffix(p)) {
         let special = try computeSpecial(p)
         let nextAuthority = nextIsAuthoritySlashes(p)
-        let nextState = match nextAuthority {
-          Some(seen) => {
-            discard seen
-            produce CtorAuthority
-          },
-          None => match special {
+        let nextState = if (nextAuthority) {
+          produce CtorAuthority
+        } else {
+          produce match special {
             SpecialYes => CtorAuthority,
             _ => CtorPathname,
-          },
+          }
         }
-        let skip = match nextAuthority | Some(payload) => {
-                discard payload
-                produce 3
-              }| None => 1
+        let skip = nextAuthority ? 3 : 1
         let p2 = try changeState(p: withSpecial(p, s: special), state: nextState, skip)
 
         produce ctorLoop(p: p2)
-      },
-      None => {
-        let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-        produce ctorLoop(p: p2)
-      },
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
     },
-    CtorAuthority => match isIdentityTerminator(p) {
-      Some(discarded) => {
-        discard discarded
+    CtorAuthority => {
+      if (isIdentityTerminator(p)) {
         let p2 = rewindSetState(p, state: CtorUsername)
         produce ctorLoop(p: p2)
-      },
-      None => match isPathnameStart(p) {
-        Some(hit) => {
-          discard hit
-          let p2 = rewindSetState(p, state: CtorHostname)
-          produce ctorLoop(p: p2)
-        },
-        None => match isSearchPrefix(p) {
-          Some(noted) => {
-            discard noted
-            let p2 = rewindSetState(p, state: CtorHostname)
-            produce ctorLoop(p: p2)
-          },
-          None => match isHashPrefix(p) {
-            Some(seen) => {
-              discard seen
-              let p2 = rewindSetState(p, state: CtorHostname)
-              produce ctorLoop(p: p2)
-            },
-            None => {
-              let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-              produce ctorLoop(p: p2)
-            },
-          },
-        },
-      },
+      }
+
+      if (isPathnameStart(p) || isSearchPrefix(p) || isHashPrefix(p)) {
+        let p2 = rewindSetState(p, state: CtorHostname)
+        produce ctorLoop(p: p2)
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
     },
-    CtorUsername => match isPasswordPrefix(p) {
-      Some(payload) => {
-        discard payload
+    CtorUsername => {
+      if (isPasswordPrefix(p)) {
         let p2 = try changeState(p, state: CtorPassword, skip: 1)
         produce ctorLoop(p: p2)
-      },
-      None => match isIdentityTerminator(p) {
-        Some(discarded) => {
-          discard discarded
-          let p2 = try changeState(p, state: CtorHostname, skip: 1)
-          produce ctorLoop(p: p2)
-        },
-        None => {
-          let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-          produce ctorLoop(p: p2)
-        },
-      },
-    },
-    CtorPassword => match isIdentityTerminator(p) {
-      Some(hit) => {
-        discard hit
+      }
+
+      if (isIdentityTerminator(p)) {
         let p2 = try changeState(p, state: CtorHostname, skip: 1)
         produce ctorLoop(p: p2)
-      },
-      None => {
-        let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-        produce ctorLoop(p: p2)
-      },
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
     },
-    CtorHostname => match isIpv6Open(p) {
-      Some(noted) => {
-        discard noted
+    CtorPassword => {
+      if (isIdentityTerminator(p)) {
+        let p2 = try changeState(p, state: CtorHostname, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
+    },
+    CtorHostname => {
+      if (isIpv6Open(p)) {
         let p3 = try bumpIpv6(p, delta: 1)
         produce ctorLoop(p: p3)
-      },
-      None => match isIpv6Close(p) {
-        Some(seen) => {
-          discard seen
-          let p3 = try bumpIpv6(p, delta: -1)
-          produce ctorLoop(p: p3)
-        },
-        None => match isPortPrefix(p) {
-          Some(payload) => {
-            discard payload
-            produce if (p.ipv6Depth == 0) {
-            let p2 = try changeState(p, state: CtorPort, skip: 1)
-            produce ctorLoop(p: p2)
-          } else {
-            let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-            produce ctorLoop(p: p2)
-          }
-          },
-          None => match isPathnameStart(p) {
-            Some(discarded) => {
-              discard discarded
-              let p2 = try changeState(p, state: CtorPathname, skip: 0)
-              produce ctorLoop(p: p2)
-            },
-            None => match isSearchPrefix(p) {
-              Some(hit) => {
-                discard hit
-                let p2 = try changeState(p, state: CtorSearch, skip: 1)
-                produce ctorLoop(p: p2)
-              },
-              None => match isHashPrefix(p) {
-                Some(noted) => {
-                  discard noted
-                  let p2 = try changeState(p, state: CtorHash, skip: 1)
-                  produce ctorLoop(p: p2)
-                },
-                None => {
-                  let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-                  produce ctorLoop(p: p2)
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-    CtorPort => match isPathnameStart(p) {
-      Some(seen) => {
-        discard seen
-        let p2 = try changeState(p, state: CtorPathname, skip: 0)
-        produce ctorLoop(p: p2)
-      },
-      None => match isSearchPrefix(p) {
-        Some(payload) => {
-          discard payload
-          let p2 = try changeState(p, state: CtorSearch, skip: 1)
+      }
+
+      if (isIpv6Close(p)) {
+        let p3 = try bumpIpv6(p, delta: -1)
+        produce ctorLoop(p: p3)
+      }
+
+      if (isPortPrefix(p)) {
+        if (p.ipv6Depth == 0) {
+          let p2 = try changeState(p, state: CtorPort, skip: 1)
           produce ctorLoop(p: p2)
-        },
-        None => match isHashPrefix(p) {
-          Some(discarded) => {
-            discard discarded
-            let p2 = try changeState(p, state: CtorHash, skip: 1)
-            produce ctorLoop(p: p2)
-          },
-          None => {
-            let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-            produce ctorLoop(p: p2)
-          },
-        },
-      },
-    },
-    CtorPathname => match isSearchPrefix(p) {
-      Some(hit) => {
-        discard hit
-        let p2 = try changeState(p, state: CtorSearch, skip: 1)
-        produce ctorLoop(p: p2)
-      },
-      None => match isHashPrefix(p) {
-        Some(noted) => {
-          discard noted
-          let p2 = try changeState(p, state: CtorHash, skip: 1)
-          produce ctorLoop(p: p2)
-        },
-        None => {
-          let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
-          produce ctorLoop(p: p2)
-        },
-      },
-    },
-    CtorSearch => match isHashPrefix(p) {
-      Some(seen) => {
-        discard seen
-        let p2 = try changeState(p, state: CtorHash, skip: 1)
-        produce ctorLoop(p: p2)
-      },
-      None => {
+        }
+
         let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
         produce ctorLoop(p: p2)
-      },
+      }
+
+      if (isPathnameStart(p)) {
+        let p2 = try changeState(p, state: CtorPathname, skip: 0)
+        produce ctorLoop(p: p2)
+      }
+
+      if (isSearchPrefix(p)) {
+        let p2 = try changeState(p, state: CtorSearch, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      if (isHashPrefix(p)) {
+        let p2 = try changeState(p, state: CtorHash, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
+    },
+    CtorPort => {
+      if (isPathnameStart(p)) {
+        let p2 = try changeState(p, state: CtorPathname, skip: 0)
+        produce ctorLoop(p: p2)
+      }
+
+      if (isSearchPrefix(p)) {
+        let p2 = try changeState(p, state: CtorSearch, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      if (isHashPrefix(p)) {
+        let p2 = try changeState(p, state: CtorHash, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
+    },
+    CtorPathname => {
+      if (isSearchPrefix(p)) {
+        let p2 = try changeState(p, state: CtorSearch, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      if (isHashPrefix(p)) {
+        let p2 = try changeState(p, state: CtorHash, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
+    },
+    CtorSearch => {
+      if (isHashPrefix(p)) {
+        let p2 = try changeState(p, state: CtorHash, skip: 1)
+        produce ctorLoop(p: p2)
+      }
+
+      let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
+      produce ctorLoop(p: p2)
     },
     CtorHash => {
       let p2 = try advanceIndex(p, groupDepth: p.groupDepth)
@@ -1183,6 +1096,9 @@ function nthTok(tokens: List<Token>, i: Int, at: Int): Option<Token> {
   }
 }
 
+/// Presence helpers return `Option` (not pure Bool — R-NO-PROP). Use
+/// `if (isOpen(tok))` via Option `toBool` (R-TOBOOL).
+
 function isOpen(tok: Token): Option<String> {
   return match tok.ty {
     TokOpen => Some("{"),
@@ -1196,10 +1112,10 @@ function isClose(tok: Token): Option<String> {
 
 /// Spec: non-special pattern char with value ":" (char | escaped-char | invalid-char).
 function isProtocolSuffix(p: CtorParser): Option<String> {
-  return isNonSpecialChar(p, index: p.tokenIndex, value: ":")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: ":")
 }
 
-function isNonSpecialChar(p: CtorParser, index: Int, value: String): Option<String> {
+function hasNonSpecialChar(p: CtorParser, index: Int, value: String): Option<String> {
   return match nthTok(tokens: p.tokens, i: index, at: 0) {
     None => None,
     Some(tok) => if (tok.value != value) {
@@ -1220,58 +1136,58 @@ function nextIsAuthoritySlashes(p: CtorParser): Option<String> {
     Err(discarded) => panic(
       "nextIsAuthoritySlashes: tokenIndex+1 overflow: " + inspect(discarded)
     ),
-    Ok(i1) => match isNonSpecialChar(p, index: i1, value: "/") {
-      None => None,
-      Some(hit) => {
-        discard hit
-        produce match p.tokenIndex + 2 {
-          Err(noted) => panic(
-            "nextIsAuthoritySlashes: tokenIndex+2 overflow: " + inspect(noted)
-          ),
-          Ok(i2) => match isNonSpecialChar(p, index: i2, value: "/") {
-            None => None,
-            Some(seen) => {
-              discard seen
-              produce Some("//")
-            },
-          },
-        }
-      },
+    Ok(i1) => {
+      if (!hasNonSpecialChar(p, index: i1, value: "/")) {
+        produce None
+      }
+
+      produce match p.tokenIndex + 2 {
+        Err(noted) => panic(
+          "nextIsAuthoritySlashes: tokenIndex+2 overflow: " + inspect(noted)
+        ),
+        Ok(i2) => {
+          if (hasNonSpecialChar(p, index: i2, value: "/")) {
+            produce Some("//")
+          }
+
+          produce None
+        },
+      }
     },
   }
 }
 
 function isIdentityTerminator(p: CtorParser): Option<String> {
-  return isNonSpecialChar(p, index: p.tokenIndex, value: "@")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: "@")
 }
 
 function isPasswordPrefix(p: CtorParser): Option<String> {
-  return isNonSpecialChar(p, index: p.tokenIndex, value: ":")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: ":")
 }
 
 function isPortPrefix(p: CtorParser): Option<String> {
-  return isNonSpecialChar(p, index: p.tokenIndex, value: ":")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: ":")
 }
 
 function isPathnameStart(p: CtorParser): Option<String> {
-  return isNonSpecialChar(p, index: p.tokenIndex, value: "/")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: "/")
 }
 
 function isSearchPrefix(p: CtorParser): Option<String> {
   // Spec also allows "?" token that is not a char in some cases; Phase 1: non-special only.
-  return isNonSpecialChar(p, index: p.tokenIndex, value: "?")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: "?")
 }
 
 function isHashPrefix(p: CtorParser): Option<String> {
-  return isNonSpecialChar(p, index: p.tokenIndex, value: "#")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: "#")
 }
 
 function isIpv6Open(p: CtorParser): Option<String> {
-  return isNonSpecialChar(p, index: p.tokenIndex, value: "[")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: "[")
 }
 
 function isIpv6Close(p: CtorParser): Option<String> {
-  return isNonSpecialChar(p, index: p.tokenIndex, value: "]")
+  return hasNonSpecialChar(p, index: p.tokenIndex, value: "]")
 }
 
 // ── Match / exec / test ────────────────────────────────────────────────

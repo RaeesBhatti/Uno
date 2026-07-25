@@ -79,6 +79,7 @@ export function fold<T, A>(over: List<T>, from: A, with: (A, T) => A): A {
 }
 
 /// First element equal to `item` under `==`, if any.
+/// Presence checks use Option `toBool`: `if (find(...)) { … }` (R-TOBOOL).
 export function find<T>(of: List<T>, item: T): Option<T> {
   return match of {
     [] => None,

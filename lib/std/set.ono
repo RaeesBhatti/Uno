@@ -13,13 +13,11 @@ export function from<T>(items: List<T>): Set<T> {
 }
 
 export function insert<T>(of: Set<T>, item: T): Set<T> {
-  return match list.find(of: of.items, item) {
-    Some(hit) => {
-      discard hit
-      produce of
-    },
-    None => Set(items: list.prepend(item, onto: of.items)),
+  // Presence via Option `toBool` (R-TOBOOL) — no pure-Bool contains helper.
+  if (list.find(of: of.items, item)) {
+    return of
   }
+  return Set(items: list.prepend(item, onto: of.items))
 }
 
 export function find<T>(of: Set<T>, item: T): Option<T> {

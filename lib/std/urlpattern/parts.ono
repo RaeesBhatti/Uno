@@ -163,31 +163,17 @@ function parseLoop(
       let reWild = tryConsumeRegexpOrWildcard(p: p2, nameToken: nameTok.token)
       let p3 = reWild.parser
 
-      produce match nameTok.token {
-        Some(noted) => {
-          discard noted
-          produce parseMatchingGroup(
-            p: p3,
-            options,
-            charTok: charTok.token,
-            nameTok: nameTok.token,
-            reWild: reWild.token,
-          )
-        },
-        None => match reWild.token {
-          Some(seen) => {
-            discard seen
-            produce parseMatchingGroup(
-              p: p3,
-              options,
-              charTok: charTok.token,
-              nameTok: nameTok.token,
-              reWild: reWild.token,
-            )
-          },
-          None => parseFixedOrGroup(p: p3, options, charTok: charTok.token),
-        },
+      if (nameTok.token || reWild.token) {
+        produce parseMatchingGroup(
+          p: p3,
+          options,
+          charTok: charTok.token,
+          nameTok: nameTok.token,
+          reWild: reWild.token,
+        )
       }
+
+      produce parseFixedOrGroup(p: p3, options, charTok: charTok.token)
     },
   }
 }
@@ -267,34 +253,32 @@ function parseOpenGroup(
   options: PatternOptions,
 ): Result<PatternParser, ParsePatternError> {
   let openTok = tryConsume(p, ty: TokOpen)
-  return match openTok.token {
-    Some(payload) => {
-      discard payload
-      let text1 = consumeText(p: openTok.parser)
-      let nameTok = tryConsume(p: text1.parser, ty: TokName)
-      let reWild = tryConsumeRegexpOrWildcard(p: nameTok.parser, nameToken: nameTok.token)
-      let text2 = consumeText(p: reWild.parser)
+  if (openTok.token) {
+    let text1 = consumeText(p: openTok.parser)
+    let nameTok = tryConsume(p: text1.parser, ty: TokName)
+    let reWild = tryConsumeRegexpOrWildcard(p: nameTok.parser, nameToken: nameTok.token)
+    let text2 = consumeText(p: reWild.parser)
 
-      produce match consumeRequired(p: text2.parser, ty: TokClose) {
-        Err(e) => Err(e),
-        Ok(pClose) => {
-          let modTok = tryConsumeModifier(p: pClose)
-          produce addPart(
-            p: modTok.parser,
-            prefix: text1.text,
-            nameTok: nameTok.token,
-            reWild: reWild.token,
-            suffix: text2.text,
-            modifierTok: modTok.token,
-            options,
-          )
-        },
-      }
-    },
-    None => match maybeAddPending(p) {
+    return match consumeRequired(p: text2.parser, ty: TokClose) {
       Err(e) => Err(e),
-      Ok(p2) => consumeRequired(p: p2, ty: TokEnd),
-    },
+      Ok(pClose) => {
+        let modTok = tryConsumeModifier(p: pClose)
+        produce addPart(
+          p: modTok.parser,
+          prefix: text1.text,
+          nameTok: nameTok.token,
+          reWild: reWild.token,
+          suffix: text2.text,
+          modifierTok: modTok.token,
+          options,
+        )
+      },
+    }
+  }
+
+  return match maybeAddPending(p) {
+    Err(e) => Err(e),
+    Ok(p2) => consumeRequired(p: p2, ty: TokEnd),
   }
 }
 
@@ -370,8 +354,8 @@ function consumeRequired(
   let c = tryConsume(p, ty)
   return match c.token {
     None => Err(PatternSyntax(message: "expected token")),
-    Some(seen) => {
-      discard seen
+    Some(tok) => {
+      discard tok
       produce Ok(c.parser)
     },
   }
@@ -669,8 +653,8 @@ function resolveName(
     },
     None => match reWild {
       None => Ok(Named(parser: p, name: "")),
-      Some(discarded) => {
-        discard discarded
+      Some(nameTok) => {
+        discard nameTok
         produce match p.nextNumericName + 1 {
           Err(err) => Err(PatternSyntax(message: arithErrorMessage(error: err))),
           Ok(nextNum) => {

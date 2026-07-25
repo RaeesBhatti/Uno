@@ -1292,13 +1292,13 @@ trust boundary of pure protocol code.
 
 ## R-URL-2 — No pure proposition returns in `lib/url` (2026-07-21)
 
-Functions in `lib/std/url/**` and `lib/std/urlpattern/**` must not return pure **`Bool`** (R-NO-PROP).
-Prefer encode/parse results, domain ADTs that drive different actions, or
-`Option`/`Result` with a used payload. Parameters that were `Bool` flags may
-become domain ADTs (`FragmentPolicy`, `HostParseMode`) as params **or** results.
+Functions in `lib/std/url/**` and `lib/std/urlpattern/**` must not return pure
+**`Bool`** (R-NO-PROP). Prefer encode/parse results, domain ADTs that drive
+different actions, or `Option`/`Result` with a used payload. Presence checks
+return `Option` and use R-TOBOOL in boolean contexts: `if (specialScheme(s))`,
+`if (pathSepChar(c, scheme: …))`, `if (isOpen(tok))`.
 
-Internal parser **fields** may still use `Bool` state bits. Stdlib still has no
-`isEmpty`/`isSome` → `Bool` helpers (use `length == 0`, `match`, Option filter).
+Internal parser **fields** may still use `Bool` state bits.
 
 ## R-NO-PROP — Functions must not return pure propositions (2026-07-22)
 
@@ -1309,30 +1309,28 @@ Internal parser **fields** may still use `Bool` state bits. Stdlib still has no
 2. **Domain ADTs are allowed as results**, including two-nullary sums
    (`Yes|No`, `Close|KeepAlive`, `IncludeFragment|ExcludeFragment`, …). Prefer
    named constructors over `Bool` when the arms drive different domain actions.
-3. **Bool remains** for `if` conditions, relational/logical operators, match on
-   Bool, `Decoder<Bool>`, and record **fields**.
+3. **Bool remains** for `if` conditions (via R-TOBOOL on non-Bool operands),
+   relational/logical operators, match on Bool, `Decoder<Bool>`, and record
+   **fields**.
 4. **Lambdas are functions:** a lambda typed as `(…) -> Bool` is E0410. HOFs
    must not demand `(T) -> Bool`. Domain-ADT returns from lambdas are fine.
 5. **Empty success** is a **domain nullary ADT** (or opaque non-Bool brand),
    not abstract Bool and **not** ambient `Done`: `Logged`, `Written`,
    `Handled`, `OutOfRange`, module-local tokens like `Cancelled`.
+6. **Exception:** home `toBool` / `eq` / order ops / `has` may return `Bool`
+   (R-TOBOOL / R-OP-OVERLOAD).
 
 Error: **E0410** — `function must not return a pure proposition` (`Bool` only).
 
-Stdlib (breaking):
+Presence without pure-Bool APIs:
 
-| Old | New |
-|-----|-----|
-| `string.isEmpty` / `list.isEmpty` | removed; use `length == 0` |
-| `list.filter(where: (T)->Bool)` | `list.filter(where: (T)->Option<T>)` |
-| `list.contains` / `set.contains` → Bool | `list.find` / `set.find` → `Option<T>` |
-| `option.isSome` / `result.isOk` | removed; use `match` |
-| `std/bool` not/and/or | removed (operators remain) |
-| `float.isNaN` | removed |
-| `refine.*InRange` → Bool | → `Option` of the value |
+| Pattern | Notes |
+|---------|--------|
+| `if (find(...))` / `if (opt)` | Option `toBool` (Some → true, None → false) |
+| `specialScheme` / `pathSepChar` → `Option` | not pure Bool helpers |
+| Domain ADTs for multi-action branches | preferred over bare Bool |
 
-Runtime: nullary ADTs emit `{ tag: "Name" }`. `assert` returns the left operand
-of a comparison (or `true` for a bare Bool condition) — no ambient unit.
+Runtime: nullary ADTs emit `{ tag: "Name" }`.
 
 ## R-FIXED-WIDTH — Language carriers `U8`…`I32` (2026-07-22)
 
@@ -1448,17 +1446,23 @@ codegen imports those packages and calls `add` / `eq` / `toBool` / …. The
 checker still has an intrinsic signature matrix for typecheck without
 importing companions; the **implementations** are std, not Rust.
 
-**R-TOBOOL** — boolean operators use home `toBool`:
+**R-TOBOOL** — boolean *contexts* use home `toBool`:
 
 ```text
 a && b  ⟹  Home(A).toBool(of: a) && Home(B).toBool(of: b)
 a || b  ⟹  Home(A).toBool(of: a) || Home(B).toBool(of: b)
 !a      ⟹  !Home(A).toBool(of: a)
+if (a) / a ? … : …  ⟹  Home(A).toBool(of: a) as the condition
 ```
 
 The outer `&&` / `||` / `!` stay **primitive Bool** ops (short-circuit preserved).
-Language `Bool` has identity `toBool` (`std/bool`). User types export
-`toBool(of: T): Bool` to participate. Result of `&&` / `||` / `!` is always `Bool`.
+**Open world (same as R-OP-OVERLOAD):** Home(T) may export any number of
+`toBool` overloads; resolution unifies the sole `of` parameter with T (codegen
+mangles `toBool`, `toBool$1`, …). Authors enable a type for boolean contexts by
+exporting `toBool(of: T): Bool` from T's module — no Rust catalog of types.
+Language `Bool` has identity `toBool` without import (`std/bool`). Ambient
+`Option` may use `std/option.toBool` without an import (R-STD-INTRINSIC).
+Result of `&&` / `||` / `!` is always `Bool`.
 
 **Negative space.** No `addU8`-style name protocols. `??` / pipes stay
 language-level for now.

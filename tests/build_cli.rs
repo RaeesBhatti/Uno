@@ -239,7 +239,7 @@ fn stdlib_exports_align_with_sources() {
         ),
         ("std/dict", &["get", "insert", "from"][..]),
         ("std/set", &["insert", "find", "from", "toList"][..]),
-        ("std/option", &["map", "unwrapOr"][..]),
+        ("std/option", &["map", "toBool"][..]),
         ("std/result", &["map", "mapErr"][..]),
         ("std/task", &["map", "mapErr"][..]),
         (

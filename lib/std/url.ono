@@ -171,6 +171,7 @@ export function parseRequestTarget(target: String): Result<RequestTarget, UrlErr
 // ── Scheme consequences (inlined; no soft unit returns) ────────────────
 
 /// Some(scheme) when the scheme is a WHATWG special scheme.
+/// Presence: `if (specialScheme(scheme))` via Option `toBool` (R-TOBOOL).
 function specialScheme(scheme: String): Option<String> {
   return match scheme {
     "ftp" | "file" | "http" | "https" | "ws" | "wss" => Some(scheme),
@@ -178,15 +179,13 @@ function specialScheme(scheme: String): Option<String> {
   }
 }
 
-/// True path-separator character under the scheme's rules, as Some(c).
+/// Path-separator under the scheme's rules, as Some(c).
+/// Presence: `if (pathSepChar(c, scheme: …))` via Option `toBool`.
 function pathSepChar(c: String, scheme: String): Option<String> {
-  return match specialScheme(scheme) {
-    Some(hit) => {
-      discard hit
-      produce c == "/" || c == "\\" ? Some(c) : None
-    },
-    None => c == "/" ? Some(c) : None,
+  if (specialScheme(scheme)) {
+    return c == "/" || c == "\\" ? Some(c) : None
   }
+  return c == "/" ? Some(c) : None
 }
 
 function queryEncodeSet(scheme: String): EncodeSet {
@@ -439,70 +438,66 @@ function stepSchemeStart(p: Parser, c: String): Parser {
 function stepScheme(p: Parser, c: String): Parser {
   return match percent.asciiAlphaLower(ch: c) {
     Some(lower) => p |> withBuffer(buffer: p.buffer + lower) |> advance,
-    None => match percent.digitValue(ch: c) {
-      Some(seen) => {
-        discard seen
-        produce p
-      }|> withBuffer(buffer: p.buffer + c) |> advance,
-      None => {
-        if (c == "+" || c == "-" || c == ".") {
-          produce p |> withBuffer(buffer: p.buffer + c) |> advance
+    None => {
+      if (percent.digitValue(ch: c)) {
+        produce p |> withBuffer(buffer: p.buffer + c) |> advance
+      }
+
+      if (c == "+" || c == "-" || c == ".") {
+        produce p |> withBuffer(buffer: p.buffer + c) |> advance
+      }
+
+      if (c == ":") {
+        let scheme = p.buffer
+        let url1 = setScheme(url: p.url, scheme)
+        let p1 = p |> withBuffer(buffer: "") |> withUrl(url: url1)
+        if (scheme == "file") {
+          produce p1 |> withState(state: File) |> advance
         }
 
-        if (c == ":") {
-          let scheme = p.buffer
-          let url1 = setScheme(url: p.url, scheme)
-          let p1 = p |> withBuffer(buffer: "") |> withUrl(url: url1)
-          if (scheme == "file") {
-            produce p1 |> withState(state: File) |> advance
+        if (specialScheme(scheme)) {
+          produce match p.base {
+            Some(baseUrl) => {
+              if (baseUrl.scheme == scheme) {
+                produce p1 |> withState(state: SpecialRelativeOrAuthority) |> advance
+              }
+
+              produce p1 |> withState(state: SpecialAuthoritySlashes) |> advance
+            },
+            None => p1 |> withState(state: SpecialAuthoritySlashes) |> advance,
           }
+        }
 
-          produce match specialScheme(scheme) {
-            Some(payload) => {
-              discard payload
-              produce match p.base {
-              Some(baseUrl) => {
-                if (baseUrl.scheme == scheme) {
-                  produce p1 |> withState(state: SpecialRelativeOrAuthority) |> advance
-                }
-
-                produce p1 |> withState(state: SpecialAuthoritySlashes) |> advance
-              },
-              None => p1 |> withState(state: SpecialAuthoritySlashes) |> advance,
+        produce match peekAfter(p: p1, n: 1) {
+          Err(discarded) => failArith(p: p1, error: discarded),
+          Ok(ch) => {
+            if ((ch ?? "") == "/") {
+              let p2 = p1 |> withState(state: PathOrAuthority)
+              produce p2 |> advance |> advance
             }
-            },
-            None => match peekAfter(p: p1, n: 1) {
-              Err(discarded) => failArith(p: p1, error: discarded),
-              Ok(Some("/")) => {
-                let p2 = p1 |> withState(state: PathOrAuthority)
-                produce p2 |> advance |> advance
-              },
-              Ok(hit) => {
-                discard hit
-                let url2 = setPath(url: p1.url, path: PathOpaque(""))
-                produce p1 |> withUrl(url: url2) |> withState(state: OpaquePath) |> advance
-              },
-            },
-          }
+
+            let url2 = setPath(url: p1.url, path: PathOpaque(""))
+            produce p1 |> withUrl(url: url2) |> withState(state: OpaquePath) |> advance
+          },
         }
+      }
 
-        // not a scheme — restart as no-scheme
-        let p1 = withBuffer(p, buffer: "")
-        let p2 = p1 |> withState(state: NoScheme)
+      // not a scheme — restart as no-scheme
+      let p1 = withBuffer(p, buffer: "")
+      let p2 = p1 |> withState(state: NoScheme)
 
-        // start over from beginning
-        produce Parser(
-          input: p2.input,
-          pointer: 0,
-          state: NoScheme,
-          buffer: "",
-          atSignSeen: false,
-          passwordTokenSeen: false,
-          insideBrackets: false,
-          url: emptyUrl,
-          base: p2.base,
-        )
-      },
+      // start over from beginning
+      produce Parser(
+        input: p2.input,
+        pointer: 0,
+        state: NoScheme,
+        buffer: "",
+        atSignSeen: false,
+        passwordTokenSeen: false,
+        insideBrackets: false,
+        url: emptyUrl,
+        base: p2.base,
+      )
     },
   }
 }
@@ -513,24 +508,24 @@ function stepNoScheme(p: Parser, c: String): Parser {
     Some(baseUrl) => match baseUrl.path {
       PathOpaque(noted) => {
         discard noted
-        produce if (c == "#") {
-        let url1 = Url(
-          scheme: baseUrl.scheme,
-          username: "",
-          password: "",
-          host: None,
-          port: None,
-          path: baseUrl.path,
-          query: baseUrl.query,
-          fragment: Some(""),
-        )
-        produce p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
-      } else {
+        if (c == "#") {
+          let url1 = Url(
+            scheme: baseUrl.scheme,
+            username: "",
+            password: "",
+            host: None,
+            port: None,
+            path: baseUrl.path,
+            query: baseUrl.query,
+            fragment: Some(""),
+          )
+          produce p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
+        }
+
         produce withState(
           p,
           state: Fail(UrlParseFailure(message: "missing-scheme-non-relative-URL")),
         )
-      }
       },
       PathList(seen) => {
         discard seen
@@ -548,11 +543,13 @@ function stepSpecialRelativeOrAuthority(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
       Err(payload) => failArith(p, error: payload),
-      Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
-      Ok(discarded) => {
-        discard discarded
-        produce p
-      }|> withState(state: Relative) |> step(c),
+      Ok(ch) => {
+        if ((ch ?? "") == "/") {
+          produce p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance
+        }
+
+        produce p |> withState(state: Relative) |> step(c)
+      },
     }
   }
 
@@ -618,27 +615,23 @@ function stepRelative(p: Parser, c: String): Parser {
         produce p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
       }
 
-      produce match pathSepChar(c, scheme: baseUrl.scheme) {
-        Some(hit) => {
-          discard hit
-          // only `\` for special schemes reaches here ( `/` handled above)
-          produce p |> withUrl(url: url0) |> withState(state: RelativeSlash) |> advance
-        },
-        None => {
-          // copy base, pop last path segment, then path state
-          let url1 = Url(
-            scheme: baseUrl.scheme,
-            username: baseUrl.username,
-            password: baseUrl.password,
-            host: baseUrl.host,
-            port: baseUrl.port,
-            path: shortenPath(path: baseUrl.path),
-            query: None,
-            fragment: None,
-          )
-          produce p |> withUrl(url: url1) |> withState(state: Path) |> step(c)
-        },
+      if (pathSepChar(c, scheme: baseUrl.scheme)) {
+        // only `\` for special schemes reaches here ( `/` handled above)
+        produce p |> withUrl(url: url0) |> withState(state: RelativeSlash) |> advance
       }
+
+      // copy base, pop last path segment, then path state
+      let url1 = Url(
+        scheme: baseUrl.scheme,
+        username: baseUrl.username,
+        password: baseUrl.password,
+        host: baseUrl.host,
+        port: baseUrl.port,
+        path: shortenPath(path: baseUrl.path),
+        query: None,
+        fragment: None,
+      )
+      produce p |> withUrl(url: url1) |> withState(state: Path) |> step(c)
     },
   }
 }
@@ -647,28 +640,24 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
   return match p.base {
     None => withState(p, state: Fail(UrlParseFailure(message: "relative-without-base"))),
     Some(baseUrl) => {
-      produce match pathSepChar(c, scheme: baseUrl.scheme) {
-        Some(noted) => {
-          discard noted
-          produce p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance
-        },
-        None => {
-          let url1 = Url(
-            scheme: baseUrl.scheme,
-            username: baseUrl.username,
-            password: baseUrl.password,
-            host: baseUrl.host,
-            port: baseUrl.port,
-            path: PathList([]),
-            query: None,
-            fragment: None,
-          )
-          // keep scheme from base
-          let url2 = setScheme(url: url1, scheme: baseUrl.scheme)
-
-          produce p |> withUrl(url: url2) |> withState(state: Path) |> step(c)
-        },
+      if (pathSepChar(c, scheme: baseUrl.scheme)) {
+        produce p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance
       }
+
+      let url1 = Url(
+        scheme: baseUrl.scheme,
+        username: baseUrl.username,
+        password: baseUrl.password,
+        host: baseUrl.host,
+        port: baseUrl.port,
+        path: PathList([]),
+        query: None,
+        fragment: None,
+      )
+      // keep scheme from base
+      let url2 = setScheme(url: url1, scheme: baseUrl.scheme)
+
+      produce p |> withUrl(url: url2) |> withState(state: Path) |> step(c)
     },
   }
 }
@@ -677,11 +666,13 @@ function stepSpecialAuthoritySlashes(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
       Err(seen) => failArith(p, error: seen),
-      Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
-      Ok(payload) => {
-        discard payload
-        produce p
-      }|> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c),
+      Ok(ch) => {
+        if ((ch ?? "") == "/") {
+          produce p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance
+        }
+
+        produce p |> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c)
+      },
     }
   }
 
@@ -718,13 +709,10 @@ function stepAuthority(p: Parser, c: String): Parser {
     return authorityDelimiter(p)
   }
 
-  return match pathSepChar(c, scheme: p.url.scheme) {
-    Some(discarded) => {
-      discard discarded
-      produce authorityDelimiter(p)
-    },
-    None => p |> withBuffer(buffer: p.buffer + c) |> advance,
+  if (pathSepChar(c, scheme: p.url.scheme)) {
+    return authorityDelimiter(p)
   }
+  return p |> withBuffer(buffer: p.buffer + c) |> advance
 }
 
 function authorityDelimiter(p: Parser): Parser {
@@ -825,45 +813,38 @@ function stepHost(p: Parser, c: String): Parser {
     return hostDelimiter(p, c)
   }
 
-  return match pathSepChar(c, scheme: p.url.scheme) {
-    Some(payload) => {
-      discard payload
-      produce hostDelimiter(p, c)
-    },
-    None => {
-      let inside = if (c == "[") {
-        produce true
-      } else {
-        if (c == "]") {
-          produce false
-        }
-
-        produce p.insideBrackets
-      }
-      let p1 = setFlags(
-        p,
-        atSignSeen: p.atSignSeen,
-        passwordTokenSeen: p.passwordTokenSeen,
-        insideBrackets: inside,
-      )
-
-      produce p1 |> withBuffer(buffer: p1.buffer + c) |> advance
-    },
+  if (pathSepChar(c, scheme: p.url.scheme)) {
+    return hostDelimiter(p, c)
   }
+
+  let inside = if (c == "[") {
+    produce true
+  } else {
+    if (c == "]") {
+      produce false
+    }
+
+    produce p.insideBrackets
+  }
+  let p1 = setFlags(
+    p,
+    atSignSeen: p.atSignSeen,
+    passwordTokenSeen: p.passwordTokenSeen,
+    insideBrackets: inside,
+  )
+
+  return p1 |> withBuffer(buffer: p1.buffer + c) |> advance
 }
 
 function hostDelimiter(p: Parser, c: String): Parser {
-  return match specialScheme(scheme: p.url.scheme) {
-    Some(discarded) => {
-      discard discarded
-      if (string.length(of: p.buffer) == 0) {
-        produce withState(p, state: Fail(UrlHostMissing))
-      }
+  if (specialScheme(scheme: p.url.scheme)) {
+    if (string.length(of: p.buffer) == 0) {
+      return withState(p, state: Fail(UrlHostMissing))
+    }
 
-      produce finishHostBuffer(p, c)
-    },
-    None => finishHostBuffer(p, c),
+    return finishHostBuffer(p, c)
   }
+  return finishHostBuffer(p, c)
 }
 
 function finishHostBuffer(p: Parser, c: String): Parser {
@@ -879,13 +860,7 @@ function finishHostBuffer(p: Parser, c: String): Parser {
 }
 
 function parseHostBuffer(buffer: String, scheme: String): Result<Host, UrlError> {
-  let mode = match specialScheme(scheme) {
-    Some(hit) => {
-      discard hit
-      produce DomainMode
-    },
-    None => OpaqueMode,
-  }
+  let mode = specialScheme(scheme) ? DomainMode : OpaqueMode
   return match host.parse(input: buffer, mode) {
     Ok(h) => Ok(h),
     Err(e) => Err(toUrlHost(error: e)),
@@ -893,25 +868,19 @@ function parseHostBuffer(buffer: String, scheme: String): Result<Host, UrlError>
 }
 
 function stepPort(p: Parser, c: String): Parser {
-  return match percent.digitValue(ch: c) {
-    Some(seen) => {
-      discard seen
-      produce p
-    }|> withBuffer(buffer: p.buffer + c) |> advance,
-    None => {
-      if (c == "" || c == "?" || c == "#") {
-        produce portDelimiter(p, c)
-      }
-
-      produce match pathSepChar(c, scheme: p.url.scheme) {
-        Some(payload) => {
-          discard payload
-          produce portDelimiter(p, c)
-        },
-        None => withState(p, state: Fail(UrlParseFailure(message: "port-invalid"))),
-      }
-    },
+  if (percent.digitValue(ch: c)) {
+    return p |> withBuffer(buffer: p.buffer + c) |> advance
   }
+
+  if (c == "" || c == "?" || c == "#") {
+    return portDelimiter(p, c)
+  }
+
+  if (pathSepChar(c, scheme: p.url.scheme)) {
+    return portDelimiter(p, c)
+  }
+
+  return withState(p, state: Fail(UrlParseFailure(message: "port-invalid")))
 }
 
 function portDelimiter(p: Parser, c: String): Parser {
@@ -1035,37 +1004,33 @@ function stepFileHost(p: Parser, c: String): Parser {
 }
 
 function stepPathStart(p: Parser, c: String): Parser {
-  return match specialScheme(scheme: p.url.scheme) {
-    Some(noted) => {
-      discard noted
-      if (c == "/" || c == "\\") {
-        produce p |> withState(state: Path) |> advance
-      }
+  if (specialScheme(scheme: p.url.scheme)) {
+    if (c == "/" || c == "\\") {
+      return p |> withState(state: Path) |> advance
+    }
 
-      produce p |> withState(state: Path) |> step(c)
-    },
-    None => {
-      if (c == "?") {
-        let url1 = setQuery(url: p.url, query: Some(""))
-        produce p |> withUrl(url: url1) |> withState(state: Query) |> advance
-      }
-
-      if (c == "#") {
-        let url1 = setFragment(url: p.url, fragment: Some(""))
-        produce p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
-      }
-
-      if (c != "") {
-        if (c != "/") {
-          produce p |> withState(state: Path) |> step(c)
-        }
-
-        produce p |> withState(state: Path) |> advance
-      }
-
-      produce withState(p, state: Finished)
-    },
+    return p |> withState(state: Path) |> step(c)
   }
+
+  if (c == "?") {
+    let url1 = setQuery(url: p.url, query: Some(""))
+    return p |> withUrl(url: url1) |> withState(state: Query) |> advance
+  }
+
+  if (c == "#") {
+    let url1 = setFragment(url: p.url, fragment: Some(""))
+    return p |> withUrl(url: url1) |> withState(state: Fragment) |> advance
+  }
+
+  if (c != "") {
+    if (c != "/") {
+      return p |> withState(state: Path) |> step(c)
+    }
+
+    return p |> withState(state: Path) |> advance
+  }
+
+  return withState(p, state: Finished)
 }
 
 function stepPath(p: Parser, c: String): Parser {
@@ -1073,48 +1038,41 @@ function stepPath(p: Parser, c: String): Parser {
     return pathDelimiter(p, c)
   }
 
-  return match pathSepChar(c, scheme: p.url.scheme) {
-    Some(seen) => {
-      discard seen
-      produce pathDelimiter(p, c)
-    },
-    None => match percent.percentEncode(input: c, set: EncodePath) {
-      Err(payload) => failArith(p, error: payload),
-      Ok(encoded) => p |> withBuffer(buffer: p.buffer + encoded) |> advance,
-    },
+  if (pathSepChar(c, scheme: p.url.scheme)) {
+    return pathDelimiter(p, c)
+  }
+  return match percent.percentEncode(input: c, set: EncodePath) {
+    Err(payload) => failArith(p, error: payload),
+    Ok(encoded) => p |> withBuffer(buffer: p.buffer + encoded) |> advance,
   }
 }
 function pathDelimiter(p: Parser, c: String): Parser {
   // flush buffer as segment
   let p1 = flushPathSegment(p)
-  return match pathSepChar(c, scheme: p1.url.scheme) {
-    Some(discarded) => {
-      discard discarded
-      produce p1
-    }|> withBuffer(buffer: "") |> advance,
-    None => {
-      if (c == "?") {
-        let url1 = setQuery(url: p1.url, query: Some(""))
-        produce p1
-          |> withBuffer(buffer: "")
-          |> withUrl(url: url1)
-          |> withState(state: Query)
-          |> advance
-      }
-
-      if (c == "#") {
-        let url1 = setFragment(url: p1.url, fragment: Some(""))
-        produce p1
-          |> withBuffer(buffer: "")
-          |> withUrl(url: url1)
-          |> withState(state: Fragment)
-          |> advance
-      }
-
-      // EOF
-      produce p1 |> withBuffer(buffer: "") |> withState(state: Finished)
-    },
+  if (pathSepChar(c, scheme: p1.url.scheme)) {
+    return p1 |> withBuffer(buffer: "") |> advance
   }
+
+  if (c == "?") {
+    let url1 = setQuery(url: p1.url, query: Some(""))
+    return p1
+      |> withBuffer(buffer: "")
+      |> withUrl(url: url1)
+      |> withState(state: Query)
+      |> advance
+  }
+
+  if (c == "#") {
+    let url1 = setFragment(url: p1.url, fragment: Some(""))
+    return p1
+      |> withBuffer(buffer: "")
+      |> withUrl(url: url1)
+      |> withState(state: Fragment)
+      |> advance
+  }
+
+  // EOF
+  return p1 |> withBuffer(buffer: "") |> withState(state: Finished)
 }
 
 type PathSegmentKind =
@@ -1150,9 +1108,9 @@ function flushPathSegment(p: Parser): Parser {
       // Single-dot is a no-op on the path list; empty still serializes as `/`.
       produce withUrl(p, url: setPath(url: p.url, path: p.url.path))
     },
-    Ok(LiteralSegment(nestedNoted)) => {
-      discard nestedNoted
-      // Use original seg (not lowercased) for storage.
+    Ok(LiteralSegment(lowered)) => {
+      // Kind uses lowercased text; store the original segment.
+      discard lowered
       let path1 = appendSegment(path: p.url.path, seg)
       produce withUrl(p, url: setPath(url: p.url, path: path1))
     },
@@ -1206,8 +1164,9 @@ function stepOpaquePath(p: Parser, c: String): Parser {
     Ok(encoded) => {
       let path1 = match p.url.path {
         PathOpaque(s) => PathOpaque(s + encoded),
-        PathList(payload) => {
-          discard payload
+        PathList(segs) => {
+          // Opaque-path state should not hold a list; start fresh opaque.
+          discard segs
           produce PathOpaque(encoded)
         },
       }
@@ -1350,42 +1309,35 @@ function appendPathSerial(out: String, url: Url, hostNull: Bool): Result<String,
   return match url.path {
     PathOpaque(s) => Ok(out + s),
     PathList(segs) => {
-      produce match specialScheme(scheme: url.scheme) {
-        None => {
-          let n = try list.length(of: segs)
-          if (hostNull && n > 1) {
-            produce match list.head(of: segs) {
-              Some("") => {
-                // prevent accidental authority
-                let path = try serializePathList(segs, scheme: url.scheme)
-                produce Ok(out + "/." + path)
-              },
-              _ => {
-                let path = try serializePathList(segs, scheme: url.scheme)
-                produce Ok(out + path)
-              },
-            }
-          }
-
-          let path = try serializePathList(segs, scheme: url.scheme)
-          produce Ok(out + path)
-        },
-        Some(noted) => {
-          discard noted
-          let path = try serializePathList(segs, scheme: url.scheme)
-          produce Ok(out + path)
-        },
+      if (specialScheme(scheme: url.scheme)) {
+        let path = try serializePathList(segs, scheme: url.scheme)
+        produce Ok(out + path)
       }
+
+      let n = try list.length(of: segs)
+      if (hostNull && n > 1) {
+        produce match list.head(of: segs) {
+          Some("") => {
+            // prevent accidental authority
+            let path = try serializePathList(segs, scheme: url.scheme)
+            produce Ok(out + "/." + path)
+          },
+          _ => {
+            let path = try serializePathList(segs, scheme: url.scheme)
+            produce Ok(out + path)
+          },
+        }
+      }
+
+      let path = try serializePathList(segs, scheme: url.scheme)
+      produce Ok(out + path)
     },
   }
 }
 function serializePathList(segs: List<String>, scheme: String): Result<String, ArithError> {
   let n = try list.length(of: segs)
   if (n == 0) {
-    return Ok(match specialScheme(scheme) | Some(seen) => {
-          discard seen
-          produce "/"
-        }| None => "")
+    return Ok(specialScheme(scheme) ? "/" : "")
   }
 
   return Ok(serializePathFrom(segs, acc: ""))

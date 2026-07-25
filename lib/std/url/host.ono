@@ -91,19 +91,13 @@ export function serialize(host: Host): Result<String, ArithError> {
 
 function parseDomainOrIpv4(input: String): Result<Host, HostError> {
   let forbidden = try firstForbiddenHostCodePoint(text: input) |> result.mapErr(to: toHostInvalid)
-  if (match forbidden | Some(hit) => {
-    discard hit
-    produce true
-  } | None => false) {
+  if (forbidden) {
     return Err(HostForbiddenCodePoint)
   }
 
   // Domain mode is ASCII-only (no IDNA / UTS46).
   let nonAscii = try firstNonAscii(text: input) |> result.mapErr(to: toHostInvalid)
-  if (match nonAscii | Some(hit) => {
-    discard hit
-    produce true
-  } | None => false) {
+  if (nonAscii) {
     return Err(HostInvalid)
   }
 
@@ -117,23 +111,18 @@ function parseDomainOrIpv4(input: String): Result<Host, HostError> {
     Some(n) => Ok(Ipv4(n)),
     None => {
       let trailing = try trailingNumericLabel(text: lower) |> result.mapErr(to: toHostInvalid)
-      produce match trailing {
-        Some(hit) => {
-          discard hit
-          produce Err(HostInvalid)
-        },
-        None => Ok(Domain(lower)),
+      if (trailing) {
+        produce Err(HostInvalid)
       }
+
+      produce Ok(Domain(lower))
     },
   }
 }
 
 function parseOpaque(input: String): Result<Host, HostError> {
   let forbidden = try firstForbiddenHostCodePoint(text: input) |> result.mapErr(to: toHostInvalid)
-  if (match forbidden | Some(hit) => {
-    discard hit
-    produce true
-  } | None => false) {
+  if (forbidden) {
     return Err(HostForbiddenCodePoint)
   }
 
@@ -187,13 +176,10 @@ function firstNonAsciiFrom(text: String, from: Int): Result<Option<String>, Arit
   }
 
   let ch = string.slice(of: text, from, to: try from + 1)
-  return match percent.asciiCharToByte(ch) {
-    None => Ok(Some(ch)),
-    Some(hit) => {
-      discard hit
-      produce firstNonAsciiFrom(text, from: try from + 1)
-    },
+  if (percent.asciiCharToByte(ch)) {
+    return firstNonAsciiFrom(text, from: try from + 1)
   }
+  return Ok(Some(ch))
 }
 
 // ── IPv4 ───────────────────────────────────────────────────────────────
@@ -339,13 +325,10 @@ function allDigitsOrNone(text: String, from: Int): Result<Option<String>, ArithE
   }
 
   let ch = string.slice(of: text, from, to: try from + 1)
-  return match percent.digitValue(ch) {
-    None => Ok(None),
-    Some(hit) => {
-      discard hit
-      produce allDigitsOrNone(text, from: try from + 1)
-    },
+  if (!percent.digitValue(ch)) {
+    return Ok(None)
   }
+  return allDigitsOrNone(text, from: try from + 1)
 }
 
 function splitDots(text: String): Result<List<String>, ArithError> {
@@ -455,9 +438,11 @@ function validateIpv6Parts(parts: List<String>, input: String): Result<Option<St
       if (n < 8) {
         produce match indexOfSubstring(hay: input, needle: "::", from: 0) {
           Err(e) => Err(e),
-          Ok(None) => Ok(None),
-          Ok(Some(hit)) => {
-            discard hit
+          Ok(found) => {
+            if (!found) {
+              produce Ok(None)
+            }
+
             produce match percent.asciiLower(text: input) {
               Err(e) => Err(e),
               Ok(lower) => Ok(Some(lower)),
@@ -500,9 +485,11 @@ function checkPieces(parts: List<String>, pieceCount: Int): Result<Option<Int>, 
 
       produce match parseHexPiece(text: p) {
         Err(e) => Err(e),
-        Ok(None) => Ok(None),
-        Ok(Some(hit)) => {
-          discard hit
+        Ok(piece) => {
+          if (!piece) {
+            produce Ok(None)
+          }
+
           produce checkPieces(parts: rest, pieceCount: try pieceCount + 1)
         },
       }
@@ -527,13 +514,10 @@ function allHexOrNone(text: String, from: Int): Result<Option<String>, ArithErro
   }
 
   let ch = string.slice(of: text, from, to: try from + 1)
-  return match percent.hexDigitValue(ch) {
-    None => Ok(None),
-    Some(hit) => {
-      discard hit
-      produce allHexOrNone(text, from: try from + 1)
-    },
+  if (!percent.hexDigitValue(ch)) {
+    return Ok(None)
   }
+  return allHexOrNone(text, from: try from + 1)
 }
 
 function splitColons(text: String): Result<List<String>, ArithError> {

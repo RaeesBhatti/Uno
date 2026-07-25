@@ -836,7 +836,7 @@ containing field access on undetermined receivers, `+` on undetermined operands
 > `x?.f` requires `x : Option<T>` and `f` a field of `T`. Under `Some`, reads
 > the field; if the field's own type is `Option<U>`, the result **flattens** to
 > `Option<U>`; otherwise `Option<R>`. A `?.` chain's tail short-circuits as a
-> whole; `??` is `option.unwrapOr` as an operator (right-associative, so
+> whole; `??` defaults an `Option` (right-associative, so
 > `a ?? b ?? c` requires `b : Option<T>`, `c : T`).
 
 ```ts

@@ -577,21 +577,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Emit E0410 when a function/lambda/extern result is a pure proposition.
-    ///
-    /// Exception: operator-protocol methods that must return `Bool`
-    /// (`toBool`, `eq`, `lt`, `le`, `gt`, `ge`) — R-TOBOOL / R-OP-OVERLOAD.
+    /// E0410 pure-Bool results; exempt `toBool`/`eq`/order/`has` (R-TOBOOL / R-OP-OVERLOAD).
     fn reject_proposition_return(&mut self, span: Span, ret: &Type) {
         self.reject_proposition_return_named(span, ret, None);
     }
 
     fn reject_proposition_return_named(&mut self, span: Span, ret: &Type, fn_name: Option<&str>) {
-        if matches!(
-            fn_name,
-            Some("toBool" | "eq" | "lt" | "le" | "gt" | "ge" | "has")
-        ) {
-            let ret = self.prune(ret);
-            if matches!(ret, Type::Bool) {
+        if matches!(fn_name, Some("toBool" | "eq" | "lt" | "le" | "gt" | "ge" | "has")) {
+            if matches!(self.prune(ret), Type::Bool) {
                 return;
             }
         }
@@ -599,7 +592,6 @@ impl<'a> Checker<'a> {
             self.emit(error::pure_proposition_return(span));
         }
     }
-
     fn unify(&mut self, span: Span, left: &Type, right: &Type) {
         if self
             .unifier
@@ -1870,7 +1862,10 @@ impl<'a> Checker<'a> {
                 then_branch,
                 else_branch,
             } => {
-                self.check_expr(cond, &Type::Bool);
+                // R-TOBOOL: condition uses home `toBool` (not only language Bool).
+                let ct = self.synth_expr(cond);
+                let ct = self.prune(&self.expand(&ct));
+                self.require_to_bool(cond.span, &ct);
                 let cf = flow::facts_from_condition(cond);
                 let t = self.with_path_facts(cf.on_true, |me| me.synth_expr(then_branch));
                 let e = self.with_path_facts(cf.on_false, |me| me.synth_expr(else_branch));
@@ -3495,7 +3490,10 @@ impl<'a> Checker<'a> {
     ///   `if (c) { … }` without else is allowed only when then always exits
     ///   (`return` / `produce` / `panic`); typed `Never`, false falls through.
     fn synth_if(&mut self, ifx: &ast::IfExpr, as_value: bool) -> Type {
-        self.check_expr(&ifx.cond, &Type::Bool);
+        // R-TOBOOL: condition uses home `toBool` (not only language Bool).
+        let ct = self.synth_expr(&ifx.cond);
+        let ct = self.prune(&self.expand(&ct));
+        self.require_to_bool(ifx.cond.span, &ct);
         let cond_facts = flow::facts_from_condition(&ifx.cond);
         // B1: value-`if` arms are value regions (own produce frame). Statement-`if`
         // braces are transparent — `produce` targets the enclosing value region.
@@ -4355,7 +4353,7 @@ impl<'a> Checker<'a> {
         Type::String
     }
 
-    /// Record `toBool` for an operand of `!` / `&&` / `||`, or emit an error.
+    /// Record `toBool` for an operand of `!` / `&&` / `||` / `if` / `?:`, or emit an error.
     fn require_to_bool(&mut self, span: Span, ty: &Type) {
         let ty = self.prune(&self.expand(ty));
         if matches!(ty, Type::Var(_) | Type::Never) {
@@ -4368,12 +4366,13 @@ impl<'a> Checker<'a> {
                         module_path: "std/bool".into(),
                         local: false,
                         identity: true,
+                        overload_index: 0,
                     },
                 );
             }
             return;
         }
-        match self.resolve_to_bool(&ty) {
+        match self.resolve_to_bool(span, &ty) {
             Some(target) => {
                 self.to_bool_targets.insert((span.start, span.end), target);
             }
@@ -4393,165 +4392,153 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Resolve `toBool(of: ty): Bool` on Home(ty).
-    fn resolve_to_bool(&mut self, ty: &Type) -> Option<ToBoolTarget> {
+    /// Resolve `toBool(of: ty): Bool` on Home(ty) via type-directed overload search.
+    fn resolve_to_bool(&mut self, span: Span, ty: &Type) -> Option<ToBoolTarget> {
         let companion = to_string::companion_module(ty, &self.home)?;
         let local = companion == self.home;
+        let mut matches: Vec<ToBoolTarget> = Vec::new();
 
         if local {
-            let binding = self.env.lookup_value("toBool")?.clone();
-            if self.binding_is_to_bool_for(&binding, ty) {
-                return Some(ToBoolTarget {
-                    module_path: companion,
-                    local: true,
-                    identity: false,
-                });
+            if let Some(vs) = self.env.lookup_values("toBool") {
+                let vs = vs.to_vec();
+                to_bool::collect_to_bool_matches(
+                    &vs,
+                    ty,
+                    &companion,
+                    true,
+                    &mut self.unifier,
+                    &self.home,
+                    &self.abstracts,
+                    &mut matches,
+                );
             }
-            return None;
         }
 
-        if let Some(binding) = self.lookup_module_export(&companion, "toBool") {
-            if self.binding_is_to_bool_for(&binding, ty) {
-                return Some(ToBoolTarget {
-                    module_path: companion,
-                    local: false,
-                    identity: false,
-                });
-            }
-            return None;
+        let overloads: Option<Vec<ValueBinding>> = self
+            .env
+            .module_by_path(&companion)
+            .and_then(|m| m.export_overloads("toBool").map(|s| s.to_vec()))
+            .or_else(|| {
+                self.builtins
+                    .get(&companion)
+                    .and_then(|m| m.export_overloads("toBool").map(|s| s.to_vec()))
+            });
+        if let Some(vs) = overloads {
+            to_bool::collect_to_bool_matches(
+                &vs,
+                ty,
+                &companion,
+                false,
+                &mut self.unifier,
+                &self.home,
+                &self.abstracts,
+                &mut matches,
+            );
         }
 
-        // Language Bool: identity toBool without import.
+        match matches.len() {
+            1 => return matches.pop(),
+            n if n > 1 => {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!(
+                        "ambiguous `toBool` for `{ty}`: multiple matching overloads"
+                    ),
+                    hint: Some(
+                        "define only one `toBool(of: T): Bool` for this type on its home module"
+                            .into(),
+                    ),
+                });
+                return matches.pop();
+            }
+            _ => {}
+        }
+
         if to_bool::known_std_to_bool_identity(&companion) && self.types_compatible(&Type::Bool, ty)
         {
             return Some(ToBoolTarget {
                 module_path: companion,
                 local: false,
                 identity: true,
+                overload_index: 0,
+            });
+        }
+
+        if to_bool::known_std_to_bool_module(&companion)
+            && matches!(&ty, Type::Named { name, .. } if name == "Option")
+        {
+            return Some(ToBoolTarget {
+                module_path: companion,
+                local: false,
+                identity: false,
+                overload_index: 0,
             });
         }
         None
     }
 
-    fn binding_is_to_bool_for(&mut self, binding: &ValueBinding, ty: &Type) -> bool {
-        if let Some(proto) = &binding.protocol {
-            if proto.labels.len() != 1 || proto.labels[0] != "of" {
-                return false;
-            }
-        }
-        let saved_subst = self.unifier.subst_snapshot();
-        let saved_next = self.unifier.next_var_snapshot();
-        let fty = if binding.generics.is_empty() {
-            binding.ty.clone()
-        } else {
-            ty::instantiate(&binding.generics, &binding.ty, &mut self.unifier)
-        };
-        let fty = self.prune(&fty);
-        let ok = match fty {
-            Type::Function { params, ret } if params.len() == 1 => {
-                self.unifier
-                    .unify(&params[0], ty, &self.home, &self.abstracts)
-                    .is_ok()
-                    && self
-                        .unifier
-                        .unify(&ret, &Type::Bool, &self.home, &self.abstracts)
-                        .is_ok()
-            }
-            _ => false,
-        };
-        self.unifier.restore_snapshot(saved_subst, saved_next);
-        ok
-    }
-
-    /// Resolve `toString(of: hole_ty): String` on the home module of `hole_ty`.
-    ///
-    /// Any type is allowed as a hole when its home defines that function —
-    /// language scalars (companion packages), ADTs, abstracts, etc.
+    /// Resolve `toString(of: hole_ty): String` on Home(hole_ty) (overload-aware).
     fn resolve_template_to_string(&mut self, hole_ty: &Type) -> Option<TemplateToString> {
         let companion = to_string::companion_module(hole_ty, &self.home)?;
         let local = companion == self.home;
+        let mut matches: Vec<TemplateToString> = Vec::new();
 
         if local {
-            let binding = self.env.lookup_value("toString")?.clone();
-            if self.binding_is_to_string_for(&binding, hole_ty) {
-                return Some(TemplateToString {
-                    module_path: companion,
-                    local: true,
-                });
+            if let Some(vs) = self.env.lookup_values("toString") {
+                let vs = vs.to_vec();
+                to_string::collect_to_string_matches(
+                    &vs,
+                    hole_ty,
+                    &companion,
+                    true,
+                    &mut self.unifier,
+                    &self.home,
+                    &self.abstracts,
+                    &mut matches,
+                );
             }
-            return None;
         }
 
-        // Prefer a real export when the home module is on the graph / imported.
-        if let Some(binding) = self.lookup_module_export(&companion, "toString") {
-            if self.binding_is_to_string_for(&binding, hole_ty) {
-                return Some(TemplateToString {
-                    module_path: companion,
-                    local: false,
-                });
-            }
-            return None;
+        let overloads: Option<Vec<ValueBinding>> = self
+            .env
+            .module_by_path(&companion)
+            .and_then(|m| m.export_overloads("toString").map(|s| s.to_vec()))
+            .or_else(|| {
+                self.builtins
+                    .get(&companion)
+                    .and_then(|m| m.export_overloads("toString").map(|s| s.to_vec()))
+            });
+        if let Some(vs) = overloads {
+            to_string::collect_to_string_matches(
+                &vs,
+                hole_ty,
+                &companion,
+                false,
+                &mut self.unifier,
+                &self.home,
+                &self.abstracts,
+                &mut matches,
+            );
         }
 
-        // Language companions always provide `toString` even without an import
-        // (single-file checks, no package on the graph yet).
+        match matches.len() {
+            1 => return matches.pop(),
+            n if n > 1 => return matches.pop(), // ambiguous rare; pick one
+            _ => {}
+        }
+
+        // Language companions without import (intrinsic matrix).
         if let Some(expected) = to_string::known_std_to_string_param(&companion) {
             if self.types_compatible(&expected, hole_ty) {
                 return Some(TemplateToString {
                     module_path: companion,
                     local: false,
+                    overload_index: 0,
                 });
             }
         }
         None
-    }
-
-    fn lookup_module_export(&self, module_path: &str, name: &str) -> Option<ValueBinding> {
-        if let Some(b) = self.builtins.get(module_path) {
-            if let Some(v) = b.export(name) {
-                return Some(v.clone());
-            }
-        }
-        if let Some(b) = self.env.module_by_path(module_path) {
-            if let Some(v) = b.export(name) {
-                return Some(v.clone());
-            }
-        }
-        None
-    }
-
-    /// Whether `binding` is usable as `toString(of: hole_ty): String`.
-    ///
-    /// Trial-only: unifier state is restored after the check either way.
-    fn binding_is_to_string_for(&mut self, binding: &ValueBinding, hole_ty: &Type) -> bool {
-        if let Some(proto) = &binding.protocol {
-            if proto.labels.len() != 1 || proto.labels[0] != "of" {
-                return false;
-            }
-        }
-        let saved_subst = self.unifier.subst_snapshot();
-        let saved_next = self.unifier.next_var_snapshot();
-        let ty = if binding.generics.is_empty() {
-            binding.ty.clone()
-        } else {
-            ty::instantiate(&binding.generics, &binding.ty, &mut self.unifier)
-        };
-        let ty = self.prune(&ty);
-        let ok = match ty {
-            Type::Function { params, ret } if params.len() == 1 => {
-                self.unifier
-                    .unify(&params[0], hole_ty, &self.home, &self.abstracts)
-                    .is_ok()
-                    && self
-                        .unifier
-                        .unify(&ret, &Type::String, &self.home, &self.abstracts)
-                        .is_ok()
-            }
-            _ => false,
-        };
-        // Discard trial bindings (success only needed a yes/no).
-        self.unifier.restore_snapshot(saved_subst, saved_next);
-        ok
     }
 
     fn types_compatible(&mut self, left: &Type, right: &Type) -> bool {

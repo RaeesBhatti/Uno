@@ -11,7 +11,7 @@ use crate::ast::{
 use crate::check::{
     ArithDomain, ArithDomains, ArithOpTargets, CallProtocol, CallProtocols, DictLitAsDict,
     EmptyDictLits, IndexTarget, IndexTargets, TemplateToStrings, ToBoolTargets,
-    import_binding_name,
+    import_binding_name, mangled_to_bool_name, mangled_to_string_name,
 };
 
 use super::match_emit::{bind_pattern, js_ident, js_string, match_condition};
@@ -903,7 +903,8 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_if_as_stmts(&mut self, ifx: &IfExpr, as_return: bool) -> String {
-        let cond = self.emit_expr(&ifx.cond);
+        let cond_raw = self.emit_expr(&ifx.cond);
+        let cond = self.emit_to_bool_operand(&ifx.cond, &cond_raw);
         let mut out = format!("  if ({cond}) {{\n");
         out.push_str(&indent_block(
             &self.emit_block_items_with_return(&ifx.then, as_return),
@@ -1052,7 +1053,8 @@ impl<'a> Emitter<'a> {
                 then_branch,
                 else_branch,
             } => {
-                let c = self.emit_expr(cond);
+                let c_raw = self.emit_expr(cond);
+                let c = self.emit_to_bool_operand(cond, &c_raw);
                 let t = self.emit_expr(then_branch);
                 let e = self.emit_expr(else_branch);
                 format!("(({c}) ? ({t}) : ({e}))")
@@ -1326,7 +1328,8 @@ impl<'a> Emitter<'a> {
 
     fn emit_if_expr(&mut self, ifx: &IfExpr) -> String {
         // Prefer expression form when simple; else IIFE with statements.
-        let cond = self.emit_expr(&ifx.cond);
+        let cond_raw = self.emit_expr(&ifx.cond);
+        let cond = self.emit_to_bool_operand(&ifx.cond, &cond_raw);
         let then_e = self.block_to_expr_code(&ifx.then);
         let else_e = match &ifx.else_ {
             None => "undefined".into(),
@@ -1447,11 +1450,12 @@ impl<'a> Emitter<'a> {
         if target.identity {
             return emitted.to_string();
         }
+        let name = mangled_to_bool_name(target.overload_index);
         if target.local {
-            return format!("toBool({emitted})");
+            return format!("{name}({emitted})");
         }
         let alias = self.ensure_to_string_alias(&target.module_path);
-        format!("{alias}.toBool({emitted})")
+        format!("{alias}.{name}({emitted})")
     }
 
     fn emit_unary(&mut self, span: crate::diag::Span, op: UnaryOp, operand: &Expr) -> String {
@@ -1608,13 +1612,14 @@ impl<'a> Emitter<'a> {
         for (hole, text) in &t.rest {
             let raw = self.emit_expr(hole);
             let hole_js = if untagged {
-                // R-TEMPLATE-TOSTRING: hole is `toString(of: value)`.
+                // R-TEMPLATE-TOSTRING: hole is `toString(of: value)` (overload-aware).
                 if let Some(target) = self.template_to_strings.get(&hole.span.start) {
+                    let name = mangled_to_string_name(target.overload_index);
                     if target.local {
-                        format!("toString({raw})")
+                        format!("{name}({raw})")
                     } else {
                         let alias = self.ensure_to_string_alias(&target.module_path);
-                        format!("{alias}.toString({raw})")
+                        format!("{alias}.{name}({raw})")
                     }
                 } else {
                     // Typecheck should have recorded every legal hole; identity

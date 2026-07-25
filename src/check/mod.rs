@@ -42,8 +42,8 @@ pub use modules::{
     CheckFileInput, ModuleGraph, build_graph, import_binding_name, is_platform_lib_path,
     lib_relative_source, lib_root, normalize_path_key, primary_module_key, resolve_import_path,
 };
-pub use to_bool::{ToBoolTarget, ToBoolTargets};
-pub use to_string::{TemplateToString, TemplateToStrings};
+pub use to_bool::{ToBoolTarget, ToBoolTargets, mangled_to_bool_name};
+pub use to_string::{TemplateToString, TemplateToStrings, mangled_to_string_name};
 pub use ty::Type;
 
 use std::collections::HashMap;
