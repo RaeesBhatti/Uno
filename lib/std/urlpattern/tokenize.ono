@@ -30,8 +30,8 @@ export type TokenizeError = TokenizeInvalid(message: String)
 /// Map arithmetic failures onto tokenize errors (`try` / `result.mapErr`).
 function toTokenizeArith(error: ArithError): TokenizeError {
   return match error {
-    Overflow => TokenizeInvalid(message: "arithmetic error"),
-    DivisionByZero => TokenizeInvalid(message: "arithmetic error"),
+    Overflow => TokenizeInvalid(message: "overflow"),
+    DivisionByZero => TokenizeInvalid(message: "division by zero"),
   }
 }
 
@@ -398,10 +398,7 @@ function getNext(t: Tokenizer): Result<Tokenizer, TokenizeError> {
   }
 
   return match t.nextIndex + 1 {
-    Err(noted) => {
-      discard noted
-      produce Err(TokenizeInvalid(message: "arithmetic error"))
-    },
+    Err(err) => Err(toTokenizeArith(error: err)),
     Ok(next) => {
       let cp = string.slice(of: t.input, from: t.nextIndex, to: next)
       produce Ok(

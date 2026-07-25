@@ -1,20 +1,24 @@
 import "ono:log"
 
-function mayFail(flag: Bool): Result<Int, String> {
+type Fail =
+  | Nope
+  | ArithFail
+
+function mayFail(flag: Bool): Result<Int, Fail> {
   if (flag) {
     return Ok(42)
   }
 
-  return Err("nope")
+  return Err(Nope)
 }
 
-function pipeline(flag: Bool): Result<Int, String> {
+function pipeline(flag: Bool): Result<Int, Fail> {
   let x = try mayFail(flag)
   return match x + 1 {
     Ok(v) => Ok(v),
     Err(e) => {
       discard e
-      produce Err("arith")
+      produce Err(ArithFail)
     },
   }
 }
@@ -33,7 +37,7 @@ export function main(): Int {
   match pipeline(flag: false) {
     Ok(v) => panic("expected Err: " + inspect(v)),
     Err(e) => {
-      if (!(e == "nope")) {
+      if (!(e == Nope)) {
         panic("assertion failed")
       }
 

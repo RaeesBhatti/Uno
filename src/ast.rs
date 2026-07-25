@@ -873,6 +873,151 @@ pub(crate) fn elide_return_else_in_module(module: &mut Module) {
     }
 }
 
+/// R-FMT-RESULT-TRY: normalize identity-`Err` Result matches to try-form for
+/// the span-erased AST gate (same expansion the printer emits).
+pub(crate) fn elide_result_try_in_module(module: &mut Module) {
+    for decl in &mut module.decls {
+        match decl {
+            Decl::Function(f) => elide_result_try_in_block(&mut f.body),
+            Decl::Test(t) => elide_result_try_in_block(&mut t.body),
+            Decl::Let(l) => elide_result_try_in_expr(&mut l.value),
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+        }
+    }
+}
+
+fn elide_result_try_in_block(block: &mut Block) {
+    let mut out: Vec<BlockItem> = Vec::with_capacity(block.items.len());
+    for item in std::mem::take(&mut block.items) {
+        match item {
+            BlockItem::Let(mut l) => {
+                elide_result_try_in_expr(&mut l.value);
+                out.push(BlockItem::Let(l));
+            }
+            BlockItem::Expr(mut e) => {
+                if let Some(expanded) = expand_return_result_try(&e) {
+                    // Recurse into expanded items (Ok body may nest matches).
+                    for mut it in expanded {
+                        match &mut it {
+                            BlockItem::Let(l) => elide_result_try_in_expr(&mut l.value),
+                            BlockItem::Expr(ex) => elide_result_try_in_expr(ex),
+                        }
+                        out.push(it);
+                    }
+                    continue;
+                }
+                elide_result_try_in_expr(&mut e);
+                out.push(BlockItem::Expr(e));
+            }
+        }
+    }
+    block.items = out;
+}
+
+fn elide_result_try_in_expr(expr: &mut Expr) {
+    match &mut expr.kind {
+        ExprKind::Block(b) => elide_result_try_in_block(b),
+        ExprKind::If(i) => {
+            elide_result_try_in_block(&mut i.then);
+            match &mut i.else_ {
+                Some(ElseBranch::Block(b)) => elide_result_try_in_block(b),
+                Some(ElseBranch::If(n)) => elide_result_try_in_expr_if(n),
+                None => {}
+            }
+        }
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            elide_result_try_in_expr(scrutinee);
+            for arm in arms {
+                elide_result_try_in_expr(&mut arm.body);
+                if let Some(g) = &mut arm.guard {
+                    elide_result_try_in_expr(g);
+                }
+            }
+        }
+        ExprKind::Lambda { body, .. } => elide_result_try_in_expr(body),
+        ExprKind::Call { callee, args } => {
+            elide_result_try_in_expr(callee);
+            for a in args {
+                match a {
+                    Arg::Labeled { value, .. } | Arg::Bare(value) | Arg::Spread(value) => {
+                        elide_result_try_in_expr(value)
+                    }
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
+            elide_result_try_in_expr(lhs);
+            elide_result_try_in_expr(rhs);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            elide_result_try_in_expr(cond);
+            elide_result_try_in_expr(then_branch);
+            elide_result_try_in_expr(else_branch);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Propagate(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
+        | ExprKind::Panic(operand)
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => elide_result_try_in_expr(operand),
+        ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
+            elide_result_try_in_expr(base)
+        }
+        ExprKind::Index { base, index } => {
+            elide_result_try_in_expr(base);
+            elide_result_try_in_expr(index);
+        }
+        ExprKind::Record(items) => {
+            for it in items {
+                match it {
+                    RecordItem::Field { value, .. } | RecordItem::Spread(value) => {
+                        elide_result_try_in_expr(value)
+                    }
+                }
+            }
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                elide_result_try_in_expr(&mut e.key);
+                elide_result_try_in_expr(&mut e.value);
+            }
+        }
+        ExprKind::List(elems) => {
+            for e in elems {
+                elide_result_try_in_expr(e);
+            }
+        }
+        ExprKind::Template(t) => {
+            for (hole, _) in &mut t.rest {
+                elide_result_try_in_expr(hole);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn elide_result_try_in_expr_if(i: &mut IfExpr) {
+    elide_result_try_in_block(&mut i.then);
+    match &mut i.else_ {
+        Some(ElseBranch::Block(b)) => elide_result_try_in_block(b),
+        Some(ElseBranch::If(n)) => elide_result_try_in_expr_if(n),
+        None => {}
+    }
+}
+
 /// Rewrite pure match-arm conditionals to ternary for the span-erased AST gate
 /// (R-FMT-COND-ARM). Printer may emit ternary (fits) or early-return block
 /// (over budget); both normalize to the same ternary structure here.
@@ -1129,6 +1274,210 @@ fn elide_arg_puns_in_expr_if_nested(i: &mut IfExpr) {
         Some(ElseBranch::Block(b)) => elide_arg_puns_in_block(b),
         Some(ElseBranch::If(n)) => elide_arg_puns_in_expr_if_nested(n),
         None => {}
+    }
+}
+
+/// A `match` over `Result` with an identity `Err(e) => Err(e)` arm and an
+/// `Ok(bind) => body` arm (R-FMT-RESULT-TRY). `try` propagates the error; the
+/// Ok body becomes statements after `let bind = try scrutinee`.
+#[derive(Debug)]
+pub(crate) struct ResultTryRewrite<'a> {
+    pub scrutinee: &'a Expr,
+    pub ok_bind: &'a str,
+    pub ok_body: &'a Expr,
+}
+
+/// Detect `match scrut { Ok(x) => body, Err(e) => Err(e) }` (either arm order,
+/// braced or bars). Guards ban the rewrite.
+pub(crate) fn result_match_identity_err(expr: &Expr) -> Option<ResultTryRewrite<'_>> {
+    let ExprKind::Match {
+        scrutinee, arms, ..
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if arms.len() != 2 {
+        return None;
+    }
+    if arms.iter().any(|a| a.guard.is_some()) {
+        return None;
+    }
+    let mut ok: Option<(&str, &Expr)> = None;
+    let mut err_ok = false;
+    for arm in arms {
+        if let Some(name) = single_ctor_binding(&arm.pattern, "Ok") {
+            if ok.is_some() {
+                return None;
+            }
+            ok = Some((name, &arm.body));
+        } else if single_ctor_binding(&arm.pattern, "Err").is_some() {
+            if !is_identity_err_body(&arm.pattern, &arm.body) {
+                return None;
+            }
+            if err_ok {
+                return None;
+            }
+            err_ok = true;
+        } else {
+            return None;
+        }
+    }
+    let (ok_bind, ok_body) = ok?;
+    if !err_ok {
+        return None;
+    }
+    Some(ResultTryRewrite {
+        scrutinee,
+        ok_bind,
+        ok_body,
+    })
+}
+
+/// `return match …` with identity-Err Result shape (statement rewrite target).
+pub(crate) fn return_result_match_try(expr: &Expr) -> Option<ResultTryRewrite<'_>> {
+    match &expr.kind {
+        ExprKind::Return(inner) => result_match_identity_err(inner),
+        _ => None,
+    }
+}
+
+fn single_ctor_binding<'a>(pat: &'a Pattern, ctor: &str) -> Option<&'a str> {
+    match &pat.kind {
+        PatternKind::Ctor(cp) if cp.ctor.name == ctor && cp.args.len() == 1 => {
+            match &cp.args[0] {
+                CtorPatternArg::Bare(inner) => match &inner.kind {
+                    PatternKind::Binding(name) => Some(name.as_str()),
+                    _ => None,
+                },
+                CtorPatternArg::Named { pattern, .. } => match &pattern.kind {
+                    PatternKind::Binding(name) => Some(name.as_str()),
+                    _ => None,
+                },
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `Err(e) => Err(e)` or `Err(e) => { produce Err(e) }` (same binding).
+fn is_identity_err_body(pat: &Pattern, body: &Expr) -> bool {
+    let Some(err_name) = single_ctor_binding(pat, "Err") else {
+        return false;
+    };
+    let body = unwrap_single_produce_block(body);
+    is_err_wrap_of_var(body, err_name)
+}
+
+fn unwrap_single_produce_block(expr: &Expr) -> &Expr {
+    match &expr.kind {
+        ExprKind::Block(b) => match b.items.as_slice() {
+            [BlockItem::Expr(e)] => match &e.kind {
+                ExprKind::Produce(inner) => inner,
+                _ => e,
+            },
+            _ => expr,
+        },
+        ExprKind::Produce(inner) => inner,
+        _ => expr,
+    }
+}
+
+fn is_err_wrap_of_var(expr: &Expr, name: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            let ExprKind::CtorName(c) = &callee.kind else {
+                return false;
+            };
+            if c != "Err" || args.len() != 1 {
+                return false;
+            }
+            match &args[0] {
+                Arg::Bare(v) | Arg::Labeled { value: v, .. } => match &v.kind {
+                    ExprKind::Var(n) => n == name,
+                    _ => false,
+                },
+                Arg::Spread(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Expand `return match Result …` with identity Err into try-form block items
+/// (for printer + span-erased AST gate).
+pub(crate) fn expand_return_result_try(ret_expr: &Expr) -> Option<Vec<BlockItem>> {
+    let rw = return_result_match_try(ret_expr)?;
+    Some(expand_result_try_items(rw, /*as_return*/ true))
+}
+
+fn expand_result_try_items(rw: ResultTryRewrite<'_>, as_return: bool) -> Vec<BlockItem> {
+    let ds = dummy_span();
+    let mut items = Vec::new();
+    // `let ok_bind = try scrutinee`
+    let try_expr = Expr {
+        span: ds,
+        kind: ExprKind::Propagate(Box::new(rw.scrutinee.clone())),
+    };
+    items.push(BlockItem::Let(BlockLet {
+        span: ds,
+        lhs: LetLhs::Name(LowerName {
+            name: rw.ok_bind.to_string(),
+            span: ds,
+        }),
+        annotation: None,
+        value: try_expr,
+    }));
+    // Ok arm body → statements
+    append_ok_body_items(&mut items, rw.ok_body, as_return);
+    items
+}
+
+fn append_ok_body_items(out: &mut Vec<BlockItem>, body: &Expr, as_return: bool) {
+    let ds = dummy_span();
+    match &body.kind {
+        ExprKind::Block(b) => {
+            let n = b.items.len();
+            for (i, item) in b.items.iter().enumerate() {
+                let is_last = i + 1 == n;
+                match item {
+                    BlockItem::Let(l) => out.push(BlockItem::Let(l.clone())),
+                    BlockItem::Expr(e) => {
+                        if is_last && as_return {
+                            match &e.kind {
+                                ExprKind::Produce(inner) => {
+                                    out.push(BlockItem::Expr(Expr {
+                                        span: ds,
+                                        kind: ExprKind::Return(inner.clone()),
+                                    }));
+                                }
+                                ExprKind::Return(_) => out.push(BlockItem::Expr(e.clone())),
+                                _ => {
+                                    // bare final expr under return match → return it
+                                    out.push(BlockItem::Expr(Expr {
+                                        span: ds,
+                                        kind: ExprKind::Return(Box::new(e.clone())),
+                                    }));
+                                }
+                            }
+                        } else {
+                            // Intermediate produce is unusual; keep as-is.
+                            out.push(BlockItem::Expr(e.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            // Single expression Ok arm
+            if as_return {
+                out.push(BlockItem::Expr(Expr {
+                    span: ds,
+                    kind: ExprKind::Return(Box::new(body.clone())),
+                }));
+            } else {
+                out.push(BlockItem::Expr(body.clone()));
+            }
+        }
     }
 }
 

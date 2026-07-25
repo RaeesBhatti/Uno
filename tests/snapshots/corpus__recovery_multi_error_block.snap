@@ -3,11 +3,11 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0025]: return requires an operand
-  --> recovery_multi_error_block.ono:2:3
+  --> recovery_multi_error_block.ono:3:3
      return
      ^^^^^^
    help: `return` needs an operand expression
 error[E0025]: `panic` requires exactly one operand, found zero
-  --> recovery_multi_error_block.ono:3:3
+  --> recovery_multi_error_block.ono:4:3
      panic()
      ^^^^^^^

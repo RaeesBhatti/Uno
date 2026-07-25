@@ -2166,3 +2166,40 @@ Rationale: `assert` was sugar with a non-obvious result type (Bool / pass-throug
 on comparisons). Prefer explicit `if` + `panic` so failure paths and types are
 obvious. Tests and demos migrated accordingly. Runtime helper `__ono.assert`
 is also removed.
+
+## R-RESULT-ERR — Result/Task error type is never a scalar (2026-07-24)
+
+The error type parameter `E` of `Result<T, E>` and `Task<T, E>` must **not** be a
+language scalar:
+
+- banned: `Bool`, `Int`, `UInt`, `Float`, `String`, fixed-width integers, `void`
+- allowed: domain ADTs (including nullary tokens), other named types, and open
+  generics (`E` as a type parameter)
+
+Rationale: scalar `Err` strings/ints encourage unstructured failure and hide
+exhaustiveness; error ADTs make invalid states unrepresentable and match
+stdlib patterns (`DecodeError`, `IoError`, `ArithError`).
+
+Diagnostic: **E0416** at the `Result`/`Task` type application site.
+
+## R-FMT-RESULT-TRY — Identity-Err Result matches format as `try` (2026-07-24)
+
+When a statement is:
+
+```ono
+return match <scrutinee> {
+  Ok(x) => <body>,
+  Err(e) => Err(e),
+}
+```
+
+(or the bar form / reverse arm order), and the `Err` arm only rewraps the same
+binding, the formatter rewrites to:
+
+```ono
+let x = try <scrutinee>
+// statements from <body>; final `produce Ok(…)` becomes `return Ok(…)`
+```
+
+Rationale: identity error arms are pure `?`/`try` noise; Prefer the prefix form
+that encodes propagation without a two-arm match.

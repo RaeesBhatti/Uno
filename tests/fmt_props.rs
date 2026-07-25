@@ -128,12 +128,12 @@ fn arb_expr(depth: u32) -> BoxedStrategy<String> {
         // Unary
         arb_lower().prop_map(|e| format!("!{e}")),
         arb_lower().prop_map(|e| format!("-{e}")),
-        // return / assert / await / inspect / panic — leaf operands only so
+        // return / discard / await / inspect / panic — leaf operands only so
         // they never absorb a following `* 0` from composition at module level
         // incorrectly... actually module composition is separate statements.
         // Still restrict to leaves to avoid `return a |> b` dirty forms.
         leaf.clone().prop_map(|e| format!("return {e}")),
-        leaf.clone().prop_map(|e| format!("assert {e}")),
+        leaf.clone().prop_map(|e| format!("discard {e}")),
         arb_lower().prop_map(|e| format!("await {e}")),
         arb_lower().prop_map(|e| format!("inspect({e})")),
         arb_lower().prop_map(|e| format!("panic({e})")),
@@ -239,8 +239,8 @@ fn arb_body_decl() -> impl Strategy<Value = String> {
             .prop_map(|(n, f, t)| { format!("type {n} = {{ {f}: {t} }}\n") }),
         // type generic
         (arb_upper(), arb_upper()).prop_map(|(n, p)| format!("type {n}<{p}> = {p}\n")),
-        // test
-        arb_expr(1).prop_map(|e| format!("test \"t\" {{ assert {e} }}\n")),
+        // test (panic is Never; valid sole statement / final expression)
+        arb_expr(1).prop_map(|e| format!("test \"t\" {{ panic({e}) }}\n")),
         // extern
         (arb_lower(), arb_upper())
             .prop_map(|(f, t)| { format!("extern \"m\" {{ function {f}(x: {t}): {t} }}\n") }),

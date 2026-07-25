@@ -434,7 +434,7 @@ it to an abstract type with an invoker. Revisit trigger recorded in §16.)
 | Type | Companion module | Notes |
 |---|---|---|
 | `Option<T>` | `std/option` | `Some(T) \| None` — payload/nullary forms |
-| `Result<T, E>` | `std/result` | `Ok(T) \| Err(E)` |
+| `Result<T, E>` | `std/result` | `Ok(T) \| Err(E)`; **`E` must not be a language scalar** (R-RESULT-ERR / E0416) |
 | `List<T>` | `std/list` | immutable, array-backed; literal `[1, 2, 3]` |
 | `Dict<K, V>` | `std/dict` | immutable map; `K` restricted, §10.2 |
 | `Set<T>` | `std/set` | immutable set; `T` restricted as Dict keys, §10.2 |

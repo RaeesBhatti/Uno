@@ -1119,13 +1119,13 @@ fn if_else_let_then_return_elide_else() {
 }
 
 #[test]
-fn unary_return_assert_parenthesization() {
+fn unary_return_panic_parenthesization() {
     for src in [
         "let x = (!x).y\n",
         "let x = try (return a)\n",
         "let x = (return a) |> b\n",
-        "let x = try (assert a)\n",
-        "let x = (assert a) |> b\n",
+        "let x = try (panic(a))\n",
+        "let x = (panic(a)) |> b\n",
         "let x = b |> f(x: (return a))\n",
     ] {
         let out = format_src(src).unwrap_or_else(|e| panic!("{src}: {e}"));

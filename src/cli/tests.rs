@@ -361,7 +361,8 @@ impl Write for FailingWriter {
 
 fn ok_fixture(name: &str) -> OsString {
     let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, "let x = 1\n").unwrap();
+    // export so the binding is used (R-RELEVANT).
+    std::fs::write(&path, "export let x = 1\n").unwrap();
     path.into_os_string()
 }
 
@@ -1317,7 +1318,8 @@ fn cleanup_foreign_restore_does_not_overwrite_new_destination() {
 fn check_escapes_path_with_spaces() {
     let dir = std::env::temp_dir();
     let path = dir.join("ono has space.ono");
-    std::fs::write(&path, "let x = 1\n").unwrap();
+    // export so the binding is used (R-RELEVANT).
+    std::fs::write(&path, "export let x = 1\n").unwrap();
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run(CliInvocation {

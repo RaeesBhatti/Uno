@@ -33,7 +33,8 @@ fn tmp(name: &str, bytes: &[u8]) -> String {
 
 #[test]
 fn lexable_file_exits_zero() {
-    let f = tmp("ok.ono", b"let x = 1\n");
+    // export so the binding is used (R-RELEVANT).
+    let f = tmp("ok.ono", b"export let x = 1\n");
     let (code, out, err) = run_cli(&["check", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("ok"));
@@ -128,7 +129,8 @@ fn zero_file_check_is_usage_error() {
 
 #[test]
 fn fmt_formats_and_build_emits() {
-    let f = tmp("app.ono", b"let x = 1\n");
+    // export so build typechecks clean under R-RELEVANT.
+    let f = tmp("app.ono", b"export let x = 1\n");
     let (code, out, err) = run_cli(&["fmt", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     // already canonical — silent
@@ -201,7 +203,8 @@ fn run_bin(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn real_binary_honors_the_exit_code_contract() {
-    let ok = tmp("bin-ok.ono", b"let x = 1\n");
+    // export so check/build typecheck clean under R-RELEVANT.
+    let ok = tmp("bin-ok.ono", b"export let x = 1\n");
     let bad = tmp("bin-bad.ono", b"let x = 1;\n");
 
     let out = run_bin(&["check", &ok]);
@@ -294,7 +297,8 @@ fn fmt_flag_grammar_refusals() {
 fn check_and_fmt_escape_paths_with_spaces_and_quotes() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let spaced = dir.join("has space.ono");
-    std::fs::write(&spaced, b"let x = 1\n").unwrap();
+    // export so check typechecks clean under R-RELEVANT.
+    std::fs::write(&spaced, b"export let x = 1\n").unwrap();
     let (code, out, err) = run_cli(&["check", spaced.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains(": ok"), "{out}");

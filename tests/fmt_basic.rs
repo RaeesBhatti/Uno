@@ -2864,3 +2864,58 @@ fn if_and_match_do_not_gain_redundant_groups() {
     assert_idempotent(src);
     assert_formats_clean(src);
 }
+
+
+#[test]
+fn result_match_identity_err_becomes_try() {
+    let src = r#"type E = E(message: String)
+function listen(port: Int): Result<Int, E> {
+  return Ok(port)
+}
+export function main(): Result<String, E> {
+  return match listen(port: 1) {
+    Ok(hit) => {
+      discard hit
+      produce Ok("listening")
+    },
+    Err(e) => Err(e),
+  }
+}
+"#;
+    let (out, _) = format_src(src).unwrap();
+    assert!(
+        out.contains("let hit = try listen(port: 1)"),
+        "expected try rewrite:\n{out}"
+    );
+    assert!(
+        !out.contains("match listen"),
+        "match should be gone:\n{out}"
+    );
+    assert!(
+        out.contains("return Ok(\"listening\")"),
+        "Ok body should become return:\n{out}"
+    );
+    assert_idempotent(&out);
+}
+
+#[test]
+fn result_match_err_transformed_not_try() {
+    // Err arm is not identity — keep match.
+    let src = r#"type E = | A | B
+function f(r: Result<Int, E>): Result<Int, E> {
+  return match r {
+    Ok(v) => Ok(v),
+    Err(e) => match e {
+      A => Err(B),
+      B => Err(A),
+    },
+  }
+}
+"#;
+    let (out, _) = format_src(src).unwrap();
+    assert!(
+        out.contains("match r"),
+        "non-identity Err must stay as match:\n{out}"
+    );
+    assert_idempotent(&out);
+}

@@ -62,29 +62,43 @@ fn read_text_and_entry_roundtrip() {
 import {{ File, Directory, Missing, NotFound }} from "nodejs:fs"
 import "ono:log"
 
-export function main(): Result<String, String> {{
+type Fail =
+  | EntryFailed
+  | EmptyFile
+  | ReadFailed
+  | BadBody
+  | ExpectedFile
+  | MissingPath
+
+export function main(): Result<String, Fail> {{
   return match fs.entry(path: "{abs_s}") {{
-    Err(e) => Err("entry failed"),
+    Err(e) => {{
+      discard e
+      produce Err(EntryFailed)
+    }},
     Ok(ent) => match ent {{
       File(size) => {{
         produce if (size < 1) {{
-          produce Err("empty file")
+          produce Err(EmptyFile)
         }} else {{
           produce match fs.readText(path: "{abs_s}") {{
-            Err(e) => Err("read failed"),
+            Err(e) => {{
+              discard e
+              produce Err(ReadFailed)
+            }},
             Ok(body) => {{
               produce if (body == "fs-ok\n") {{
                 log.info(message: "fs read ok")
                 produce Ok("ok")
               }} else {{
-                produce Err("bad body")
+                produce Err(BadBody)
               }}
             }},
           }}
         }}
       }},
-      Directory => Err("expected file"),
-      Missing => Err("missing"),
+      Directory => Err(ExpectedFile),
+      Missing => Err(MissingPath),
     }},
   }}
 }}

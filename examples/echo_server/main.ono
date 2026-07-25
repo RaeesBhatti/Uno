@@ -1,18 +1,15 @@
 // TCP echo server using nodejs/net (platform package via extern + wrappers).
 import "nodejs:net"
-import { type Conn, type Handled } from "nodejs:net"
+import { type Conn, type Handled, type NetError } from "nodejs:net"
 import "ono:log"
 import "ono:result"
 
-export function main(): Result<String, String> {
-  return match net.listen(port: 8787, onConn) {
-    Ok(hit) => {
-      discard hit
-      log.info(message: "echo listening on 8787")
-      produce Ok("listening")
-    },
-    Err(e) => Err(e.message),
-  }
+export function main(): Result<String, NetError> {
+  let hit = try net.listen(port: 8787, onConn)
+  discard hit
+  log.info(message: "echo listening on 8787")
+
+  return Ok("listening")
 }
 
 function onConn(conn: Conn): Handled {

@@ -1226,6 +1226,13 @@ impl<'a> Printer<'a> {
                     }
                     self.emit_trivia_before(e.span.start)?;
                     self.prepare_indented_line()?;
+                    // R-FMT-RESULT-TRY: `return match Result { Ok(x)=>…, Err(e)=>Err(e) }`
+                    // → `let x = try …` + Ok-arm statements.
+                    if let Some(items) = ast::expand_return_result_try(e) {
+                        self.emit_expanded_block_items(&items)?;
+                        self.emit_eol_after(e.span.end)?;
+                        continue;
+                    }
                     // R-FMT-EARLY-RETURN: statement-position `if` / `produce if`
                     // where both arms always exit → drop outer `produce` and
                     // `else`, sequence else body after.
@@ -2797,6 +2804,45 @@ impl<'a> Printer<'a> {
         let kw_end = i as u32;
         if self.has_unconsumed_trivia_in(kw_end, inner.span.start) {
             self.emit_trivia_between(kw_end, inner.span.start, BetweenLayout::AfterOperator)?;
+        }
+        Ok(())
+    }
+
+    /// Emit synthetic block items from R-FMT-RESULT-TRY (dummy spans — no trivia).
+    fn emit_expanded_block_items(&mut self, items: &[BlockItem]) -> Result<(), FormatError> {
+        for (j, item) in items.iter().enumerate() {
+            if j > 0 {
+                self.force_newline()?;
+            }
+            if ast::should_blank_before_exit_stmt(items, j) {
+                self.emit_blank()?;
+                self.force_newline()?;
+            }
+            self.prepare_indented_line()?;
+            match item {
+                BlockItem::Let(l) => {
+                    self.push_str("let ")?;
+                    self.emit_let_lhs(&l.lhs)?;
+                    if let Some(a) = &l.annotation {
+                        self.push_str(": ")?;
+                        self.emit_type(a)?;
+                    }
+                    self.push_str(" = ")?;
+                    self.emit_expr(&l.value, ParentCtx::Root)?;
+                }
+                BlockItem::Expr(ex) => {
+                    if let Some(items2) = ast::expand_return_result_try(ex) {
+                        self.emit_expanded_block_items(&items2)?;
+                        continue;
+                    }
+                    if let Some(inner) = ast::early_return_stmt_if(ex) {
+                        self.emit_produce_if_early_return_prefix(ex, inner)?;
+                        self.emit_if_early_return(inner)?;
+                        continue;
+                    }
+                    self.emit_expr(ex, ParentCtx::Root)?;
+                }
+            }
         }
         Ok(())
     }

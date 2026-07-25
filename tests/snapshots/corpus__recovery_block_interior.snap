@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: expected an expression, found `,`
-  --> recovery_block_interior.ono:4:5
+  --> recovery_block_interior.ono:5:5
        ,
        ^

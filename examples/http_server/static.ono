@@ -14,12 +14,18 @@ type PathSegment = PathSegment(part: String, next: Int)
 export let siteRoot: String = "examples/http_server/public"
 
 /// Map a URL path to an HTTP Response (200 / 403 / 404 / 500).
+function arithMessage(error: ArithError): String {
+  return match error {
+    Overflow => "overflow",
+    DivisionByZero => "division by zero",
+  }
+}
+
 export function fileResponse(urlPath: String): Response {
   return match safeRelative(urlPath) {
-    Err(hit) => {
-      discard hit
-      produce http.internalError(message: "path resolution error\n")
-    },
+    Err(err) => http.internalError(
+      message: "path resolution error: " + arithMessage(error: err) + "\n",
+    ),
     Ok(None) => http.forbidden(message: "invalid path\n"),
     Ok(Some(rel)) => {
       let disk = joinRoot(root: siteRoot, rel)
@@ -59,10 +65,9 @@ function serveIndex(disk: String): Response {
 
 function readFile(disk: String, urlPath: String): Response {
   return match contentTypeFor(urlPath) {
-    Err(noted) => {
-      discard noted
-      produce http.internalError(message: "content-type resolution error\n")
-    },
+    Err(err) => http.internalError(
+      message: "content-type resolution error: " + arithMessage(error: err) + "\n",
+    ),
     Ok(ct) => match fs.readText(path: disk) {
       Err(e) => mapIoError(err: e),
       Ok(body) => http.ok(body, contentType: ct),
@@ -71,14 +76,10 @@ function readFile(disk: String, urlPath: String): Response {
 }
 
 function mapIoError(err: IoError): Response {
-  // Imported ADT: residual `_` required outside the defining module.
   return match err {
-    NotFound(message) => {
-      discard message
-      produce http.notFound
-    },
+    NotFound(message) => http.notFoundMessage(message: message),
     Permission(message) => http.forbidden(message: message + "\n"),
-    _ => http.internalError(message: "filesystem error\n"),
+    other => http.internalError(message: "filesystem error: " + inspect(other) + "\n"),
   }
 }
 

@@ -358,6 +358,20 @@ pub fn pure_proposition_return(span: Span) -> Diagnostic {
     }
 }
 
+/// R-RESULT-ERR: `Result`/`Task` error type must not be a language scalar.
+pub fn scalar_result_error(span: Span, wrapper: &str, err: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0416,
+        span,
+        message: format!("`{wrapper}` error type must not be the scalar `{err}`"),
+        hint: Some(
+            "use a domain error ADT for `Err` (e.g. `IoError`, `DecodeError`); \
+             scalars (`String`, `Int`, `Bool`, …) are not valid error types (R-RESULT-ERR)"
+                .into(),
+        ),
+    }
+}
+
 /// R-PRODUCE: `produce` legality / multi-op block must produce.
 pub fn produce_issue(span: Span, message: String, hint: Option<String>) -> Diagnostic {
     Diagnostic {

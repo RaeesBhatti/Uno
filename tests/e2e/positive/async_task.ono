@@ -1,31 +1,31 @@
 import "ono:log"
 import "ono:task"
 
-async function work(of: Int): Task<Int, String> {
+type Fail =
+  | NonPositive
+  | ArithFail
+
+async function work(of: Int): Task<Int, Fail> {
   if (of > 0) {
     return match of * 2 {
       Ok(n) => Ok(n),
       Err(e) => {
         discard e
-        produce Err("arith")
+        produce Err(ArithFail)
       },
     }
   }
 
-  return Err("non-positive")
+  return Err(NonPositive)
 }
 
-export async function main(): Task<Int, String> {
+export async function main(): Task<Int, Fail> {
   let r = await work(of: 21)
-  return match r {
-    Ok(n) => {
-      if (!(n == 42)) {
-        panic("assertion failed")
-      }
-
-      log.info(message: "async task ok")
-      produce Ok(0)
-    },
-    Err(e) => Err(e),
+  let n = try r
+  if (!(n == 42)) {
+    panic("assertion failed")
   }
+
+  log.info(message: "async task ok")
+  return Ok(0)
 }

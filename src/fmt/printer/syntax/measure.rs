@@ -468,7 +468,7 @@ impl<'a> Printer<'a> {
                 6 + self.measure_flat_expr_in_ctx(inner, ParentCtx::UnaryOperand) // "await "
             }
             ExprKind::Return(inner) | ExprKind::Produce(inner) => {
-                // R-M2-25: return/assert capture a full lowest-precedence operand;
+                // R-M2-25: return/produce capture a full lowest-precedence operand;
                 // do not parenthesize binaries under the keyword (R-M3-9).
                 7 + self.measure_flat_expr(inner)
             }
@@ -961,7 +961,7 @@ impl<'a> Printer<'a> {
                 self.advance_col_for_flat_expr_in_ctx(col, inner, ParentCtx::UnaryOperand)
             }
             ExprKind::Return(inner) | ExprKind::Produce(inner) => {
-                *col = col.saturating_add(7); // "return " / "assert "
+                *col = col.saturating_add(7); // "return " / "produce "
                 if *col > LINE_BUDGET {
                     return true;
                 }

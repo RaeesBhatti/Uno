@@ -220,8 +220,9 @@ export function isRead(m: Method): Int {
 #[test]
 fn emit_try_uses_prop() {
     let js = emit_src(
-        r#"
-export function unwrap(of: Result<Int, String>): Result<Int, String> {
+        r#"type Fail = | Fail
+
+export function unwrap(of: Result<Int, Fail>): Result<Int, Fail> {
   let x = try of
   return Ok(x)
 }

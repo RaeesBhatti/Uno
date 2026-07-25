@@ -14,6 +14,15 @@ import "ono:result"
 import "file:./url/percent.ono"
 import "file:./url/host.ono"
 import { type Host, Domain, Empty } from "file:./url/host.ono"
+import {
+  type HostError,
+  HostEmpty,
+  HostInvalid,
+  HostIpv6Unclosed,
+  HostForbiddenCodePoint,
+  HostOverflow,
+  HostDivisionByZero,
+} from "file:./url/host.ono"
 import { type HostParseMode, DomainMode, OpaqueMode } from "file:./url/host.ono"
 import {
   type EncodeSet,
@@ -61,8 +70,32 @@ export type FragmentPolicy =
 /// Map arithmetic failures onto URL parse failure (`try` / `result.mapErr`).
 function toUrlArith(error: ArithError): UrlError {
   return match error {
-    Overflow => UrlParseFailure(message: "arithmetic error"),
-    DivisionByZero => UrlParseFailure(message: "arithmetic error"),
+    Overflow => UrlParseFailure(message: "overflow"),
+    DivisionByZero => UrlParseFailure(message: "division by zero"),
+  }
+}
+
+/// Map host-parse failures onto URL errors, preserving the cause.
+function toUrlHost(error: HostError): UrlError {
+  return match error {
+    HostEmpty => UrlHostMissing,
+    HostInvalid => UrlInvalidHost,
+    HostIpv6Unclosed => UrlParseFailure(message: "IPv6 address not closed"),
+    HostForbiddenCodePoint => UrlParseFailure(message: "forbidden host code point"),
+    HostOverflow => UrlParseFailure(message: "overflow"),
+    HostDivisionByZero => UrlParseFailure(message: "division by zero"),
+  }
+}
+
+/// When embedding a URL parse failure inside request-target validation.
+function asRequestTargetError(error: UrlError): UrlError {
+  return match error {
+    UrlInvalidRequestTarget => error,
+    UrlParseFailure(message) => UrlParseFailure(message: "invalid request-target: " + message),
+    UrlMissingScheme => UrlParseFailure(message: "invalid request-target: missing scheme"),
+    UrlHostMissing => UrlParseFailure(message: "invalid request-target: missing host"),
+    UrlPortOutOfRange => UrlParseFailure(message: "invalid request-target: port out of range"),
+    UrlInvalidHost => UrlParseFailure(message: "invalid request-target: invalid host"),
   }
 }
 
@@ -275,17 +308,14 @@ function peekAfter(p: Parser, n: Int): Result<Option<String>, ArithError> {
   return Ok(Some(string.slice(of: p.input, from, to: end)))
 }
 
-/// Fail the parser with a generic arithmetic error (overflow / div0).
-function failArith(p: Parser): Parser {
-  return failArith(p)
+/// Fail the parser, preserving the arithmetic error as a URL parse failure.
+function failArith(p: Parser, error: ArithError): Parser {
+  return withState(p, state: Fail(toUrlArith(error)))
 }
 
 function advance(p: Parser): Parser {
   return match p.pointer + 1 {
-    Err(noted) => {
-      discard noted
-      produce failArith(p)
-    },
+    Err(noted) => failArith(p, error: noted),
     Ok(next) => Parser(
       input: p.input,
       pointer: next,
@@ -442,10 +472,7 @@ function stepScheme(p: Parser, c: String): Parser {
             }
             },
             None => match peekAfter(p: p1, n: 1) {
-              Err(discarded) => {
-                discard discarded
-                produce failArith(p: p1)
-              },
+              Err(discarded) => failArith(p: p1, error: discarded),
               Ok(Some("/")) => {
                 let p2 = p1 |> withState(state: PathOrAuthority)
                 produce p2 |> advance |> advance
@@ -520,10 +547,7 @@ function stepNoScheme(p: Parser, c: String): Parser {
 function stepSpecialRelativeOrAuthority(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Err(payload) => {
-        discard payload
-        produce failArith(p)
-      },
+      Err(payload) => failArith(p, error: payload),
       Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
       Ok(discarded) => {
         discard discarded
@@ -652,10 +676,7 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
 function stepSpecialAuthoritySlashes(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Err(seen) => {
-        discard seen
-        produce failArith(p)
-      },
+      Err(seen) => failArith(p, error: seen),
       Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
       Ok(payload) => {
         discard payload
@@ -739,10 +760,7 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
   }
 
   return match from + 1 {
-    Err(hit) => {
-      discard hit
-      produce failArith(p)
-    },
+    Err(hit) => failArith(p, error: hit),
     Ok(nextFrom) => {
       let ch = string.slice(of: p.buffer, from, to: nextFrom)
       if (ch == ":" && !p.passwordTokenSeen) {
@@ -756,10 +774,7 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
       }
 
       produce match percent.percentEncode(input: ch, set: EncodeUserinfo) {
-        Err(noted) => {
-          discard noted
-          produce failArith(p)
-        },
+        Err(noted) => failArith(p, error: noted),
         Ok(encoded) => {
           if (p.passwordTokenSeen) {
             produce applyUserinfoFrom(p, from: nextFrom, username, password: password + encoded)
@@ -773,10 +788,7 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
 }
 function rewindBy(p: Parser, n: Int): Parser {
   return match p.pointer - n {
-    Err(seen) => {
-      discard seen
-      produce failArith(p)
-    },
+    Err(seen) => failArith(p, error: seen),
     Ok(ptr) => Parser(
       input: p.input,
       pointer: ptr,
@@ -876,10 +888,7 @@ function parseHostBuffer(buffer: String, scheme: String): Result<Host, UrlError>
   }
   return match host.parse(input: buffer, mode) {
     Ok(h) => Ok(h),
-    Err(noted) => {
-      discard noted
-      produce Err(UrlInvalidHost)
-    },
+    Err(e) => Err(toUrlHost(error: e)),
   }
 }
 
@@ -908,10 +917,7 @@ function stepPort(p: Parser, c: String): Parser {
 function portDelimiter(p: Parser, c: String): Parser {
   if (string.length(of: p.buffer) != 0) {
     return match parsePortNumber(text: p.buffer) {
-      Err(discarded) => {
-        discard discarded
-        produce failArith(p)
-      },
+      Err(discarded) => failArith(p, error: discarded),
       Ok(None) => withState(p, state: Fail(UrlPortOutOfRange)),
       Ok(Some(port)) => {
         let portOpt = match defaultPort(scheme: p.url.scheme) {
@@ -1008,10 +1014,7 @@ function stepFileHost(p: Parser, c: String): Parser {
     }
 
     return match host.parse(input: p.buffer, mode: DomainMode) {
-      Err(hit) => {
-        discard hit
-        produce withState(p, state: Fail(UrlInvalidHost))
-      },
+      Err(e) => withState(p, state: Fail(toUrlHost(error: e))),
       Ok(parsedHost) => {
         let host1 = match parsedHost {
           Domain("localhost") => Empty,
@@ -1076,10 +1079,7 @@ function stepPath(p: Parser, c: String): Parser {
       produce pathDelimiter(p, c)
     },
     None => match percent.percentEncode(input: c, set: EncodePath) {
-      Err(payload) => {
-        discard payload
-        produce failArith(p)
-      },
+      Err(payload) => failArith(p, error: payload),
       Ok(encoded) => p |> withBuffer(buffer: p.buffer + encoded) |> advance,
     },
   }
@@ -1139,10 +1139,7 @@ function pathSegmentKind(seg: String): Result<PathSegmentKind, ArithError> {
 function flushPathSegment(p: Parser): Parser {
   let seg = p.buffer
   return match pathSegmentKind(seg) {
-    Err(hit) => {
-      discard hit
-      produce failArith(p)
-    },
+    Err(hit) => failArith(p, error: hit),
     Ok(DoubleDot) => {
       // Empty PathList after shorten serializes as `/` for special schemes
       // (see serializePathList); no phantom "" segment.
@@ -1205,10 +1202,7 @@ function stepOpaquePath(p: Parser, c: String): Parser {
   }
 
   return match percent.percentEncode(input: c, set: EncodeC0) {
-    Err(seen) => {
-      discard seen
-      produce failArith(p)
-    },
+    Err(seen) => failArith(p, error: seen),
     Ok(encoded) => {
       let path1 = match p.url.path {
         PathOpaque(s) => PathOpaque(s + encoded),
@@ -1225,10 +1219,7 @@ function stepQuery(p: Parser, c: String): Parser {
   if (c == "" || c == "#") {
     let set = queryEncodeSet(scheme: p.url.scheme)
     return match percent.percentEncode(input: p.buffer, set) {
-      Err(discarded) => {
-        discard discarded
-        produce failArith(p)
-      },
+      Err(discarded) => failArith(p, error: discarded),
       Ok(encoded) => {
         let url1 = setQuery(url: p.url, query: Some(encoded))
         let p1 = p |> withUrl(url: url1) |> withBuffer(buffer: "")
@@ -1247,10 +1238,7 @@ function stepQuery(p: Parser, c: String): Parser {
 function stepFragment(p: Parser, c: String): Parser {
   if (c == "") {
     return match percent.percentEncode(input: p.buffer, set: EncodeFragment) {
-      Err(hit) => {
-        discard hit
-        produce failArith(p)
-      },
+      Err(hit) => failArith(p, error: hit),
       Ok(encoded) => {
         let url1 = setFragment(url: p.url, fragment: Some(encoded))
         produce p |> withUrl(url: url1) |> withState(state: Finished)
@@ -1430,10 +1418,7 @@ function parseOriginForm(target: String): Result<RequestTarget, UrlError> {
       let path = try originFormPath(path: target)
       // Normalize path via a synthetic absolute parse; fail closed on error.
       produce match parseAbsolute(input: "http://_placeholder.invalid" + path) {
-        Err(payload) => {
-          discard payload
-          produce Err(UrlInvalidRequestTarget)
-        },
+        Err(e) => Err(asRequestTargetError(error: e)),
         Ok(url) => {
           let p = try pathname(url) |> result.mapErr(to: toUrlArith)
           produce Ok(RequestTarget(path: p, query: ""))
@@ -1447,10 +1432,7 @@ function parseOriginForm(target: String): Result<RequestTarget, UrlError> {
       let path = try originFormPath(path: pathPart)
 
       produce match parseAbsolute(input: "http://_placeholder.invalid" + path + "?" + queryPart) {
-        Err(discarded) => {
-          discard discarded
-          produce Err(UrlInvalidRequestTarget)
-        },
+        Err(e) => Err(asRequestTargetError(error: e)),
         Ok(url) => {
           let qOut = match url.query | None => "" | Some(s) => s
           let p = try pathname(url) |> result.mapErr(to: toUrlArith)

@@ -19,6 +19,7 @@ mod index_access;
 mod infer;
 mod intrinsics;
 mod modules;
+mod pattern_util;
 mod relevant;
 mod stdlib;
 mod to_bool;

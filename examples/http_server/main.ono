@@ -32,17 +32,14 @@ let readMax: Int = 65536
 
 // ── Entry ──────────────────────────────────────────────────────────────
 
-export function main(): Result<String, String> {
-  return match net.listen(port: listenPort, onConn) {
-    Ok(hit) => {
-      discard hit
-      log.info(
-        message: `http://127.0.0.1:${listenPort}  (static ${static.siteRoot}, /health, POST /echo)`,
-      )
-      produce Ok("listening")
-    },
-    Err(e) => Err(e.message),
-  }
+export function main(): Result<String, NetError> {
+  let hit = try net.listen(port: listenPort, onConn)
+  discard hit
+  log.info(
+    message: `http://127.0.0.1:${listenPort}  (static ${static.siteRoot}, /health, POST /echo)`,
+  )
+
+  return Ok("listening")
 }
 
 // ── Connection lifecycle ───────────────────────────────────────────────
@@ -54,12 +51,12 @@ function onConn(conn: Conn): Handled {
 }
 
 /// Cleanup boundary: destroy the socket on any Err from the inner loop.
-async function serveConn(conn: Conn, buf: String): Task<String, String> {
+async function serveConn(conn: Conn, buf: String): Task<String, NetError> {
   return match await serve(conn, buf) {
     Ok(s) => Ok(s),
     Err(e) => {
       net.destroy(of: conn)
-      produce Err(e.message)
+      produce Err(e)
     },
   }
 }
@@ -76,7 +73,8 @@ async function serve(conn: Conn, buf: String): Task<String, NetError> {
         Some(chunk) => await serve(conn, buf: buf + chunk),
       }
     },
-    Kill => {
+    Kill(message) => {
+      log.error(message: "protocol kill: " + message)
       net.destroy(of: conn)
       produce Ok("closed")
     },
@@ -104,14 +102,14 @@ async function serveMessage(
     Ok(req) => {
       let response = http.handle(req, fileResponse: static.fileResponse)
       // Connection is a domain ADT (Close | KeepAlive).
-      // ArithError from header scan → Close (fail closed).
+      // ArithError from header scan → log + Close (fail closed with cause).
       let connection = match http.headerHasToken(
         headers: req.headers,
         name: "connection",
         token: "close",
       ) {
         Err(noted) => {
-          discard noted
+          log.error(message: "connection header scan failed: " + inspect(noted))
           produce Close
         },
         Ok(Some(nestedHit)) => {
@@ -126,7 +124,7 @@ async function serveMessage(
             token: "keep-alive",
           ) {
             Err(seen) => {
-              discard seen
+              log.error(message: "connection header scan failed: " + inspect(seen))
               produce Close
             },
             Ok(Some(nestedNoted)) => {
@@ -153,6 +151,7 @@ async function afterRespond(
 ): Task<String, NetError> {
   let written = try net.write(of: conn, data)
   discard written
+
   return match connection {
     Close => {
       net.end(of: conn)

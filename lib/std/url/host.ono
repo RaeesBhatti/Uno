@@ -14,11 +14,11 @@ import "ono:result"
 import "file:./percent.ono"
 import { EncodeC0 } from "file:./percent.ono"
 
-/// Collapse `ArithError` into host parse failure (used with `result.mapErr`).
+/// Map arithmetic failures onto host parse errors (used with `result.mapErr`).
 function toHostInvalid(error: ArithError): HostError {
   return match error {
-    Overflow => HostInvalid,
-    DivisionByZero => HostInvalid,
+    Overflow => HostOverflow,
+    DivisionByZero => HostDivisionByZero,
   }
 }
 
@@ -34,6 +34,8 @@ export type HostError =
   | HostInvalid
   | HostIpv6Unclosed
   | HostForbiddenCodePoint
+  | HostOverflow
+  | HostDivisionByZero
 
 /// Selects host-parse algorithm: special-scheme domain/IPv4/IPv6 vs opaque-host.
 export type HostParseMode =

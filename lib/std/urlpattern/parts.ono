@@ -149,10 +149,7 @@ function parseLoop(
   options: PatternOptions,
 ): Result<PatternParser, ParsePatternError> {
   return match list.length(of: p.tokens) {
-    Err(hit) => {
-      discard hit
-      produce Err(PatternSyntax(message: "arithmetic error"))
-    },
+    Err(err) => Err(PatternSyntax(message: arithErrorMessage(error: err))),
     Ok(n) => {
       if (p.index >= n) {
         produce Err(PatternSyntax(message: "unexpected end of tokens"))
@@ -170,23 +167,23 @@ function parseLoop(
         Some(noted) => {
           discard noted
           produce parseMatchingGroup(
-          p: p3,
-          options,
-          charTok: charTok.token,
-          nameTok: nameTok.token,
-          reWild: reWild.token,
-        )
-        },
-        None => match reWild.token {
-          Some(seen) => {
-            discard seen
-            produce parseMatchingGroup(
             p: p3,
             options,
             charTok: charTok.token,
             nameTok: nameTok.token,
             reWild: reWild.token,
           )
+        },
+        None => match reWild.token {
+          Some(seen) => {
+            discard seen
+            produce parseMatchingGroup(
+              p: p3,
+              options,
+              charTok: charTok.token,
+              nameTok: nameTok.token,
+              reWild: reWild.token,
+            )
           },
           None => parseFixedOrGroup(p: p3, options, charTok: charTok.token),
         },
@@ -319,23 +316,20 @@ function tryConsume(p: PatternParser, ty: TokenType): Consumed {
       Some(discarded) => {
         discard discarded
         produce match p.index + 1 {
-        Err(hit) => {
-          discard hit
-          produce Consumed(parser: p, token: None)
-        },
-        Ok(nextIndex) => Consumed(
-          parser: PatternParser(
-            tokens: p.tokens,
-            encodeKind: p.encodeKind,
-            segmentWildcardRegexp: p.segmentWildcardRegexp,
-            parts: p.parts,
-            pendingFixed: p.pendingFixed,
-            index: nextIndex,
-            nextNumericName: p.nextNumericName,
+          Err(hit) => panic("tryConsume: index overflow: " + inspect(hit)),
+          Ok(nextIndex) => Consumed(
+            parser: PatternParser(
+              tokens: p.tokens,
+              encodeKind: p.encodeKind,
+              segmentWildcardRegexp: p.segmentWildcardRegexp,
+              parts: p.parts,
+              pendingFixed: p.pendingFixed,
+              index: nextIndex,
+              nextNumericName: p.nextNumericName,
+            ),
+            token: Some(tok),
           ),
-          token: Some(tok),
-        ),
-      }
+        }
       },
     },
   }
@@ -403,55 +397,27 @@ function consumeTextAcc(p: PatternParser, acc: String): TextConsumed {
   }
 }
 
-function applyEncode(kind: EncodeKind, value: String): Result<String, String> {
+/// Human-readable text for arithmetic failures (overflow / div-by-zero).
+function arithErrorMessage(error: ArithError): String {
+  return match error {
+    Overflow => "overflow",
+    DivisionByZero => "division by zero",
+  }
+}
+
+function applyEncode(kind: EncodeKind, value: String): Result<String, ArithError> {
   if (string.length(of: value) == 0) {
     return Ok(value)
   }
 
   return match kind {
     EncodeIdentity => Ok(value),
-    EncodeAsProtocol => match asciiLowerFixed(s: value, from: 0, acc: "") {
-      Ok(s) => Ok(s),
-      Err(payload) => {
-        discard payload
-        produce Err("arithmetic error")
-      },
-    },
-    EncodeAsUserinfo => match percent.percentEncode(input: value, set: EncodeUserinfo) {
-      Ok(s) => Ok(s),
-      Err(discarded) => {
-        discard discarded
-        produce Err("arithmetic error")
-      },
-    },
-    EncodeAsHostname => match asciiLowerFixed(s: value, from: 0, acc: "") {
-      Ok(s) => Ok(s),
-      Err(hit) => {
-        discard hit
-        produce Err("arithmetic error")
-      },
-    },
-    EncodeAsPathname => match percent.percentEncode(input: value, set: EncodePath) {
-      Ok(s) => Ok(s),
-      Err(noted) => {
-        discard noted
-        produce Err("arithmetic error")
-      },
-    },
-    EncodeAsSearch => match percent.percentEncode(input: value, set: EncodeQuery) {
-      Ok(s) => Ok(s),
-      Err(seen) => {
-        discard seen
-        produce Err("arithmetic error")
-      },
-    },
-    EncodeAsHash => match percent.percentEncode(input: value, set: EncodeFragment) {
-      Ok(s) => Ok(s),
-      Err(payload) => {
-        discard payload
-        produce Err("arithmetic error")
-      },
-    },
+    EncodeAsProtocol => asciiLowerFixed(s: value, from: 0, acc: ""),
+    EncodeAsUserinfo => percent.percentEncode(input: value, set: EncodeUserinfo),
+    EncodeAsHostname => asciiLowerFixed(s: value, from: 0, acc: ""),
+    EncodeAsPathname => percent.percentEncode(input: value, set: EncodePath),
+    EncodeAsSearch => percent.percentEncode(input: value, set: EncodeQuery),
+    EncodeAsHash => percent.percentEncode(input: value, set: EncodeFragment),
   }
 }
 
@@ -501,7 +467,7 @@ function maybeAddPending(p: PatternParser): Result<PatternParser, ParsePatternEr
   }
 
   return match applyEncode(kind: p.encodeKind, value: p.pendingFixed) {
-    Err(msg) => Err(PatternEncode(message: msg)),
+    Err(err) => Err(PatternEncode(message: arithErrorMessage(error: err))),
     Ok(encoded) => {
       let part = Part(
         ty: FixedText,
@@ -562,7 +528,9 @@ function addPart(
               }
 
               produce match applyEncode(kind: p2.encodeKind, value: prefix) {
-                Err(msg) => Err(PatternEncode(message: msg)),
+                Err(err) => {
+                  produce Err(PatternEncode(message: arithErrorMessage(error: err)))
+                },
                 Ok(encoded) => {
                   let part = Part(
                     ty: FixedText,
@@ -629,9 +597,13 @@ function addNamedPart(
           produce match nameResult {
             Err(e) => Err(e),
             Ok(named) => match applyEncode(kind: p2.encodeKind, value: prefix) {
-              Err(msg) => Err(PatternEncode(message: msg)),
+              Err(err) => {
+                produce Err(PatternEncode(message: arithErrorMessage(error: err)))
+              },
               Ok(encPrefix) => match applyEncode(kind: p2.encodeKind, value: suffix) {
-                Err(msg) => Err(PatternEncode(message: msg)),
+                Err(err) => {
+                  produce Err(PatternEncode(message: arithErrorMessage(error: err)))
+                },
                 Ok(encSuffix) => {
                   let part = Part(
                     ty: cls.ty,
@@ -700,28 +672,25 @@ function resolveName(
       Some(discarded) => {
         discard discarded
         produce match p.nextNumericName + 1 {
-        Err(hit) => {
-          discard hit
-          produce Err(PatternSyntax(message: "arithmetic error"))
-        },
-        Ok(nextNum) => {
-          let name = int.toString(of: p.nextNumericName)
-          let p2 = PatternParser(
-            tokens: p.tokens,
-            encodeKind: p.encodeKind,
-            segmentWildcardRegexp: p.segmentWildcardRegexp,
-            parts: p.parts,
-            pendingFixed: p.pendingFixed,
-            index: p.index,
-            nextNumericName: nextNum,
-          )
+          Err(err) => Err(PatternSyntax(message: arithErrorMessage(error: err))),
+          Ok(nextNum) => {
+            let name = int.toString(of: p.nextNumericName)
+            let p2 = PatternParser(
+              tokens: p.tokens,
+              encodeKind: p.encodeKind,
+              segmentWildcardRegexp: p.segmentWildcardRegexp,
+              parts: p.parts,
+              pendingFixed: p.pendingFixed,
+              index: p.index,
+              nextNumericName: nextNum,
+            )
 
-          produce match isDuplicateName(parts: p2.parts, name) {
-            Some(n) => Err(PatternDuplicateName(name: n)),
-            None => Ok(Named(parser: p2, name)),
-          }
-        },
-      }
+            produce match isDuplicateName(parts: p2.parts, name) {
+              Some(n) => Err(PatternDuplicateName(name: n)),
+              None => Ok(Named(parser: p2, name)),
+            }
+          },
+        }
       },
     },
   }
@@ -763,10 +732,7 @@ function nthToken(tokens: List<Token>, i: Int, at: Int): Option<Token> {
       produce Some(h)
     } else {
       produce match at + 1 {
-        Err(noted) => {
-          discard noted
-          produce None
-        },
+        Err(noted) => panic("nthToken: index overflow: " + inspect(noted)),
         Ok(nextAt) => nthToken(tokens: rest, i, at: nextAt),
       }
     },
@@ -879,10 +845,7 @@ function matchRepeatAcc(
       }
 
       produce match count + 1 {
-        Err(seen) => {
-          discard seen
-          produce None
-        },
+        Err(seen) => panic("matchRepeatAcc: count overflow: " + inspect(seen)),
         Ok(nextCount) => matchRepeatAcc(
           part,
           input,
@@ -964,10 +927,7 @@ function matchFixed(
   let ilen = string.length(of: input)
 
   return match st.pos + vlen {
-    Err(payload) => {
-      discard payload
-      produce None
-    },
+    Err(payload) => panic("matchFixedText: pos overflow: " + inspect(payload)),
     Ok(end) => if (end > ilen) {
       produce None
     } else {
@@ -1063,10 +1023,7 @@ function takeUntilDelim(input: String, pos: Int, delim: String, acc: String): Op
   }
 
   return match pos + 1 {
-    Err(hit) => {
-      discard hit
-      produce None
-    },
+    Err(hit) => panic("takeUntilDelim: pos overflow: " + inspect(hit)),
     Ok(nextPos) => {
       let ch = string.slice(of: input, from: pos, to: nextPos)
       if (string.length(of: delim) != 0 && ch == delim) {
@@ -1086,15 +1043,9 @@ function textEq(a: String, b: String, ignoreCase: IgnoreCase): Option<String> {
   return match ignoreCase {
     CaseSensitive => a == b ? Some(a) : None,
     IgnoreCaseMatch => match asciiLowerString(s: a, from: 0, acc: "") {
-      Err(noted) => {
-        discard noted
-        produce None
-      },
+      Err(noted) => panic("textEq: asciiLower failed: " + inspect(noted)),
       Ok(al) => match asciiLowerString(s: b, from: 0, acc: "") {
-        Err(seen) => {
-          discard seen
-          produce None
-        },
+        Err(seen) => panic("textEq: asciiLower failed: " + inspect(seen)),
         Ok(bl) => al == bl ? Some(a) : None,
       },
     },
@@ -1172,6 +1123,7 @@ function partToString(part: Part, options: PatternOptions): Result<String, Arith
     ModZeroOrMore => "*",
     ModOneOrMore => "+",
   }
+
   return match part.ty {
     FixedText => match escapePatternText(text: part.value) {
       Err(e) => Err(e),

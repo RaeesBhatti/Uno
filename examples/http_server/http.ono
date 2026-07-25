@@ -74,7 +74,23 @@ export type Feed =
   | NeedMore
   | Message(raw: String, consume: Int)
   | Reject(response: Response, consume: Int, connection: Connection)
-  | Kill
+  | Kill(message: String)
+
+/// Text for arithmetic failures used in framing / parse paths.
+function arithMessage(error: ArithError): String {
+  return match error {
+    Overflow => "overflow",
+    DivisionByZero => "division by zero",
+  }
+}
+
+function killArith(error: ArithError, context: String): Feed {
+  return Kill(message: context + ": " + arithMessage(error: error))
+}
+
+function badRequestArith(error: ArithError, context: String): ParseError {
+  return BadRequest(message: context + ": " + arithMessage(error: error) + "\n")
+}
 
 // ── 2. Wire constants + limits ─────────────────────────────────────────
 // Ono has no `\r` escape; CR is U+000D.
@@ -99,19 +115,13 @@ let allowMethods: String = "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH"
 /// All Content-Length / Transfer-Encoding / size-limit decisions live here.
 export function feed(buf: String): Feed {
   return match indexOf(hay: buf, needle: headerEnd) {
-    Err(hit) => {
-      discard hit
-      produce Kill
-    },
-    Ok(None) => string.length(of: buf) > maxHeaderBytes ? Kill : NeedMore,
+    Err(hit) => killArith(error: hit, context: "framing"),
+    Ok(None) => string.length(of: buf) > maxHeaderBytes ? Kill(message: "header block exceeds limit") : NeedMore,
     Ok(Some(headerEndAt)) => match headerEndAt + string.length(of: headerEnd) {
-      Err(noted) => {
-        discard noted
-        produce Kill
-      },
+      Err(noted) => killArith(error: noted, context: "framing"),
       Ok(headerBytes) => {
         if (headerBytes > maxHeaderBytes) {
-          produce Kill
+          produce Kill(message: "header block exceeds limit")
         }
 
         produce feedWithHeaders(buf, headerEndAt, headerBytes)
@@ -121,31 +131,19 @@ export function feed(buf: String): Feed {
 }
 export function parseMessage(raw: String): Result<Request, ParseError> {
   return match indexOf(hay: raw, needle: headerEnd) {
-    Err(seen) => {
-      discard seen
-      produce Err(BadRequest(message: "incomplete header block\n"))
-    },
+    Err(seen) => Err(badRequestArith(error: seen, context: "incomplete header block")),
     Ok(None) => Err(BadRequest(message: "incomplete header block\n")),
     Ok(Some(headerEndAt)) => match headerEndAt + string.length(of: headerEnd) {
-      Err(payload) => {
-        discard payload
-        produce Err(BadRequest(message: "incomplete header block\n"))
-      },
+      Err(payload) => Err(badRequestArith(error: payload, context: "incomplete header block")),
       Ok(bodyStart) => {
         let head = string.slice(of: raw, from: 0, to: headerEndAt)
         let body = string.slice(of: raw, from: bodyStart, to: string.length(of: raw))
 
         produce match indexOf(hay: head, needle: crlf) {
-          Err(discarded) => {
-            discard discarded
-            produce Err(BadRequest(message: "malformed request line\n"))
-          },
+          Err(discarded) => Err(badRequestArith(error: discarded, context: "malformed request line")),
           Ok(None) => parseRequestLineOnly(line: head, body),
           Ok(Some(lineEnd)) => match lineEnd + string.length(of: crlf) {
-            Err(hit) => {
-              discard hit
-              produce Err(BadRequest(message: "malformed headers\n"))
-            },
+            Err(hit) => Err(badRequestArith(error: hit, context: "malformed headers")),
             Ok(headerStart) => {
               let line = string.slice(of: head, from: 0, to: lineEnd)
               let headerBlock = string.slice(
@@ -208,6 +206,10 @@ export function badRequest(message: String): Response {
   return textError(status: 400, reason: "Bad Request", body: message)
 }
 
+export function notFoundMessage(message: String): Response {
+  return textError(status: 404, reason: "Not Found", body: message + "\n")
+}
+
 export function forbidden(message: String): Response {
   return textError(status: 403, reason: "Forbidden", body: message)
 }
@@ -262,19 +264,20 @@ export function handle(req: Request, fileResponse: (String) => Response): Respon
 
 // ── 3b. Feed helpers (framing) ─────────────────────────────────────────
 
+function parseErrorText(error: ParseError): String {
+  return match error {
+    BadRequest(message) => message,
+    NotImplemented(message) => message,
+    HttpVersionNotSupported(message) => message,
+  }
+}
+
 function feedWithHeaders(buf: String, headerEndAt: Int, headerBytes: Int): Feed {
   let head = string.slice(of: buf, from: 0, to: headerEndAt)
   return match headerFieldsOf(head) {
-    Err(noted) => {
-      discard noted
-      produce Kill
-    },
-    Ok(None) => Kill,
-    Ok(Some(headers)) => match getHeader(headers, name: "transfer-encoding") {
-      Err(seen) => {
-        discard seen
-        produce Kill
-      },
+    Err(e) => Kill(message: parseErrorText(error: e)),
+    Ok(headers) => match getHeader(headers, name: "transfer-encoding") {
+      Err(seen) => killArith(error: seen, context: "framing"),
       Ok(Some(nestedNoted)) => {
         discard nestedNoted
         // Do not interpret chunked body; deliver headers-only so parse → 501.
@@ -282,21 +285,15 @@ function feedWithHeaders(buf: String, headerEndAt: Int, headerBytes: Int): Feed 
         produce Message(raw, consume: headerBytes)
       },
       Ok(None) => match contentLengthOf(headers) {
-        Err(payload) => {
-          discard payload
-          produce Kill
-        },
-        Ok(None) => Kill,
+        Err(payload) => killArith(error: payload, context: "framing"),
+        Ok(None) => Kill(message: "invalid Content-Length"),
         Ok(Some(bodyLen)) => {
           if (bodyLen > maxBodyBytes) {
-            produce Kill
+            produce Kill(message: "body exceeds limit")
           }
 
           produce match headerBytes + bodyLen {
-            Err(discarded) => {
-              discard discarded
-              produce Kill
-            },
+            Err(discarded) => killArith(error: discarded, context: "framing"),
             Ok(totalNeeded) => {
               if (string.length(of: buf) < totalNeeded) {
                 produce NeedMore
@@ -311,25 +308,23 @@ function feedWithHeaders(buf: String, headerEndAt: Int, headerBytes: Int): Feed 
     },
   }
 }
-function headerFieldsOf(head: String): Result<Option<List<Header>>, ArithError> {
+
+/// Header block after the request line. Arith and parse failures stay as ParseError.
+function headerFieldsOf(head: String): Result<List<Header>, ParseError> {
   return match indexOf(hay: head, needle: crlf) {
-    Err(e) => Err(e),
-    Ok(None) => Ok(Some([])),
+    Err(e) => Err(badRequestArith(error: e, context: "framing")),
+    Ok(None) => Ok([]),
     Ok(Some(lineEnd)) => match lineEnd + string.length(of: crlf) {
-      Err(e) => Err(e),
+      Err(e) => Err(badRequestArith(error: e, context: "framing")),
       Ok(headerStart) => {
         let headerBlock = string.slice(of: head, from: headerStart, to: string.length(of: head))
-        produce match parseHeaderBlock(block: headerBlock) {
-          Ok(headers) => Ok(Some(headers)),
-          Err(hit) => {
-            discard hit
-            produce Ok(None)
-          },
-        }
+        produce parseHeaderBlock(block: headerBlock)
       },
     },
   }
 }
+
+/// None = missing/invalid/ambiguous Content-Length (caller kills with that reason).
 function contentLengthOf(headers: List<Header>): Result<Option<Int>, ArithError> {
   return match collectHeaderValues(headers, name: "content-length") {
     Err(e) => Err(e),
@@ -338,8 +333,8 @@ function contentLengthOf(headers: List<Header>): Result<Option<Int>, ArithError>
       Err(e) => Err(e),
       Ok(t) => parseNonNegInt(text: t),
     },
-    Ok(noted) => {
-      discard noted
+    Ok(multiple) => {
+      discard multiple
       produce Ok(None)
     },
   }
@@ -424,25 +419,16 @@ function finishRequest(
   try rejectTransferEncoding(headers)
   try validateContentLength(headers, body)
   let host = try getHeader(headers, name: "host")
-    |> result.mapErr(to: (ignored) => {
-      discard ignored
-      produce BadRequest(message: "malformed headers\n")
-    })
+    |> result.mapErr(to: (e) => BadRequest(message: "malformed headers: " + inspect(e) + "\n"))
   try requireHost(version, host)
   let tq = try url.parseRequestTarget(target)
-    |> result.mapErr(to: (ignored) => {
-      discard ignored
-      produce BadRequest(message: "invalid request-target\n")
-    })
+    |> result.mapErr(to: (e) => BadRequest(message: "invalid request-target: " + inspect(e) + "\n"))
 
   return Ok(Request(method, version, path: tq.path, query: tq.query, headers, body, host))
 }
 function rejectTransferEncoding(headers: List<Header>): Result<void, ParseError> {
   return match getHeader(headers, name: "transfer-encoding") {
-    Err(seen) => {
-      discard seen
-      produce Err(BadRequest(message: "malformed headers\n"))
-    },
+    Err(seen) => Err(badRequestArith(error: seen, context: "malformed headers")),
     Ok(Some(nestedSeen)) => {
       discard nestedSeen
       produce Err(NotImplemented(message: "Transfer-Encoding not implemented\n"))
@@ -468,21 +454,12 @@ function requireHost(version: HttpVersion, host: Option<String>): Result<void, P
 
 function validateContentLength(headers: List<Header>, body: String): Result<void, ParseError> {
   return match collectHeaderValues(headers, name: "content-length") {
-    Err(payload) => {
-      discard payload
-      produce Err(BadRequest(message: "invalid Content-Length\n"))
-    },
+    Err(payload) => Err(badRequestArith(error: payload, context: "invalid Content-Length")),
     Ok([]) => Ok(void),
     Ok([only]) => match trimOws(text: only) {
-      Err(discarded) => {
-        discard discarded
-        produce Err(BadRequest(message: "invalid Content-Length\n"))
-      },
+      Err(discarded) => Err(badRequestArith(error: discarded, context: "invalid Content-Length")),
       Ok(t) => match parseNonNegInt(text: t) {
-        Err(hit) => {
-          discard hit
-          produce Err(BadRequest(message: "invalid Content-Length\n"))
-        },
+        Err(hit) => Err(badRequestArith(error: hit, context: "invalid Content-Length")),
         Ok(None) => Err(BadRequest(message: "invalid Content-Length\n")),
         Ok(Some(n)) => {
           if (n == string.length(of: body)) {
@@ -531,10 +508,7 @@ type LineParts = LineParts(method: Method, target: String, version: HttpVersion)
 
 function parseRequestLine(line: String): Result<LineParts, ParseError> {
   return match splitSpace(text: line) {
-    Err(seen) => {
-      discard seen
-      produce Err(BadRequest(message: "malformed request line\n"))
-    },
+    Err(seen) => Err(badRequestArith(error: seen, context: "malformed request line")),
     Ok([methodToken, targetToken, versionToken]) => {
       if (string.length(of: methodToken) == 0 || string.length(of: targetToken) == 0 || string.length(
         of: versionToken,
@@ -591,10 +565,7 @@ function parseHeaderLines(
   }
 
   return match indexOfFrom(hay: block, needle: crlf, from) {
-    Err(discarded) => {
-      discard discarded
-      produce Err(BadRequest(message: "malformed headers\n"))
-    },
+    Err(discarded) => Err(badRequestArith(error: discarded, context: "malformed headers")),
     Ok(None) => {
       let line = string.slice(of: block, from, to: len)
       if (string.length(of: line) == 0) {
@@ -605,10 +576,7 @@ function parseHeaderLines(
       produce Ok(list.append(item: h, onto: acc))
     },
     Ok(Some(at)) => match at + string.length(of: crlf) {
-      Err(hit) => {
-        discard hit
-        produce Err(BadRequest(message: "malformed headers\n"))
-      },
+      Err(hit) => Err(badRequestArith(error: hit, context: "malformed headers")),
       Ok(next) => {
         let line = string.slice(of: block, from, to: at)
         if (string.length(of: line) == 0) {
@@ -624,18 +592,12 @@ function parseHeaderLines(
 }
 function parseHeaderLine(line: String): Result<Header, ParseError> {
   return match indexOf(hay: line, needle: ":") {
-    Err(noted) => {
-      discard noted
-      produce Err(BadRequest(message: "malformed headers\n"))
-    },
+    Err(noted) => Err(badRequestArith(error: noted, context: "malformed headers")),
     Ok(None) => Err(BadRequest(message: "malformed headers\n")),
     Ok(Some(colon)) => {
       let name = string.slice(of: line, from: 0, to: colon)
       produce match indexOfSpaceOrTab(text: name) {
-        Err(seen) => {
-          discard seen
-          produce Err(BadRequest(message: "malformed headers\n"))
-        },
+        Err(seen) => Err(badRequestArith(error: seen, context: "malformed headers")),
         Ok(Some(nestedNoted)) => {
           discard nestedNoted
           produce Err(BadRequest(message: "malformed headers\n"))
@@ -646,17 +608,11 @@ function parseHeaderLine(line: String): Result<Header, ParseError> {
           }
 
           produce match colon + 1 {
-            Err(payload) => {
-              discard payload
-              produce Err(BadRequest(message: "malformed headers\n"))
-            },
+            Err(payload) => Err(badRequestArith(error: payload, context: "malformed headers")),
             Ok(valueStart) => match trimOws(
               text: string.slice(of: line, from: valueStart, to: string.length(of: line)),
             ) {
-              Err(discarded) => {
-                discard discarded
-                produce Err(BadRequest(message: "malformed headers\n"))
-              },
+              Err(discarded) => Err(badRequestArith(error: discarded, context: "malformed headers")),
               Ok(value) => Ok(Header(name, value)),
             },
           }

@@ -465,6 +465,9 @@ fn validate_candidate(
     let mut right = reparsed.module().clone();
     ast::elide_return_else_in_module(&mut left);
     ast::elide_return_else_in_module(&mut right);
+    // R-FMT-RESULT-TRY: identity-Err Result matches normalize to try-form.
+    ast::elide_result_try_in_module(&mut left);
+    ast::elide_result_try_in_module(&mut right);
     // R-FMT-COND-ARM: pure if/else produce, form-3 early-return, and ternary
     // are one equivalence class for match-arm conditionals.
     ast::elide_pure_cond_arm_to_ternary_in_module(&mut left);

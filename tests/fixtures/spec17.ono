@@ -9,6 +9,10 @@ import "ono:result"
 
 type Row = Row(name: String, active: Bool)
 
+type DemoError =
+  | JsonFailed(message: String)
+  | DecodeFailed(message: String)
+
 let decodeUsers = decode.list(
   of: decode.shape(of: Row, fields: { name: decode.string, active: decode.bool }),
 )
@@ -28,14 +32,14 @@ function activeNames(of: List<Row>): List<String> {
     |> list.sort(by: string.compare)
 }
 
-export function main(): Result<Int, String> {
+export function main(): Result<Int, DemoError> {
   let payload = try json.parse(
     of: "[{\"name\":\"ana\",\"active\":true},{\"name\":\"bo\",\"active\":false}]",
   )
-    |> result.mapErr(to: (e) => "json: " + e.message)
+    |> result.mapErr(to: (e) => JsonFailed(message: "json: " + e.message))
   let users = try payload
     |> decode.parse(using: decodeUsers)
-    |> result.mapErr(to: (e) => "decode at " + e.path)
+    |> result.mapErr(to: (e) => DecodeFailed(message: "decode at " + e.path))
   let names = activeNames(of: users)
 
   return match names {
