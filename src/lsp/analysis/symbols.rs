@@ -14,9 +14,9 @@ use crate::ast::{
 };
 
 use super::super::protocol::{
-    position_to_byte, span_to_range, Location, Position, Range, TextEdit, WorkspaceEdit,
+    Location, Position, Range, TextEdit, WorkspaceEdit, position_to_byte, span_to_range,
 };
-use super::{ident_at, try_parse, Document, DocumentStore};
+use super::{Document, DocumentStore, ident_at, try_parse};
 
 /// Find references to the symbol at `position` across open documents.
 pub fn references(
@@ -36,8 +36,7 @@ pub fn references(
     };
 
     // Prefer definition span in the origin file so we can exclude it when asked.
-    let def_span = try_parse(doc)
-        .and_then(|p| super::find_def_span(&p.module, &ident.name));
+    let def_span = try_parse(doc).and_then(|p| super::find_def_span(&p.module, &ident.name));
 
     let mut out = Vec::new();
     for other in store.documents() {
@@ -408,6 +407,16 @@ fn collect_expr_names(expr: &Expr, name: &str, out: &mut Vec<(u32, u32)>) {
                 out.push((field.span.start, field.span.end));
             }
         }
+        ExprKind::Index { base, index } => {
+            collect_expr_names(base, name, out);
+            collect_expr_names(index, name, out);
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                collect_expr_names(&e.key, name, out);
+                collect_expr_names(&e.value, name, out);
+            }
+        }
         ExprKind::Call { callee, args } => {
             collect_expr_names(callee, name, out);
             for a in args {
@@ -454,7 +463,9 @@ fn collect_expr_names(expr: &Expr, name: &str, out: &mut Vec<(u32, u32)>) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             collect_expr_names(scrutinee, name, out);
             for arm in arms {
                 collect_pattern_names(&arm.pattern, name, out);
@@ -493,10 +504,7 @@ fn collect_expr_names(expr: &Expr, name: &str, out: &mut Vec<(u32, u32)>) {
         ExprKind::Record(items) => {
             for item in items {
                 match item {
-                    ast::RecordItem::Field {
-                        name: field,
-                        value,
-                    } => {
+                    ast::RecordItem::Field { name: field, value } => {
                         if field.name == name {
                             out.push((field.span.start, field.span.end));
                         }

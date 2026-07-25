@@ -831,6 +831,15 @@ mod framing_tests {
                 character: 3
             }
         );
-        assert_eq!(position_to_byte(text, Position { line: 0, character: 3 }), Some(after_emoji as u32));
+        assert_eq!(
+            position_to_byte(
+                text,
+                Position {
+                    line: 0,
+                    character: 3
+                }
+            ),
+            Some(after_emoji as u32)
+        );
     }
 }

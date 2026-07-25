@@ -14,18 +14,16 @@
 //! | `async` | enclosing function/test header+body (usually one site) |
 //! | `import` / `export` / `type` / `function` / `test` / `extern` / `as` | module (file) |
 
-use crate::ast::{
-    self, Block, BlockItem, Decl, ElseBranch, Expr, ExprKind, Module,
-};
+use crate::ast::{self, Block, BlockItem, Decl, ElseBranch, Expr, ExprKind, Module};
 use crate::diag::{FileId, SourceFile, SourceFileInput};
 use crate::lexer;
 use crate::token::{Token, TokenKind};
 
 use super::super::protocol::{
-    position_to_byte, span_to_range, DocumentHighlight, DocumentHighlightKind, Position,
+    DocumentHighlight, DocumentHighlightKind, Position, position_to_byte, span_to_range,
 };
 use super::symbols::collect_name_spans;
-use super::{ident_at, try_parse, Document};
+use super::{Document, ident_at, try_parse};
 
 /// Document highlights for the token / identifier at `position`.
 pub fn document_highlights(doc: &Document, position: Position) -> Vec<DocumentHighlight> {
@@ -260,7 +258,9 @@ fn collect_exit_sites(module: &Module, kind: ExitKind, sites: &mut Vec<(u32, u32
                     end: f.body.span.end,
                 });
                 // Function body is a statement block — no produce frame.
-                walk_block_exits(&f.body, /*is_produce_frame*/ false, kind, &mut stack, sites);
+                walk_block_exits(
+                    &f.body, /*is_produce_frame*/ false, kind, &mut stack, sites,
+                );
                 stack.return_frame = prev;
             }
             Decl::Test(t) => {
@@ -319,7 +319,9 @@ fn walk_if_exits(
         stack.produce_frame = Some(Frame { start, end });
     }
 
-    walk_block_exits(&ifx.then, /*is_produce_frame*/ false, kind, stack, sites);
+    walk_block_exits(
+        &ifx.then, /*is_produce_frame*/ false, kind, stack, sites,
+    );
     match &ifx.else_ {
         Some(ElseBranch::Block(b)) => {
             walk_block_exits(b, false, kind, stack, sites);
@@ -373,7 +375,9 @@ fn walk_expr_exits(
             walk_block_exits(b, /*is_produce_frame*/ true, kind, stack, sites);
         }
         ExprKind::If(i) => walk_if_exits(i, kind, stack, sites),
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             walk_expr_exits(scrutinee, kind, stack, sites);
             for arm in arms {
                 if let Some(g) = &arm.guard {
@@ -430,6 +434,16 @@ fn walk_expr_exits(
         | ExprKind::Inspect(operand) => walk_expr_exits(operand, kind, stack, sites),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             walk_expr_exits(base, kind, stack, sites);
+        }
+        ExprKind::Index { base, index } => {
+            walk_expr_exits(base, kind, stack, sites);
+            walk_expr_exits(index, kind, stack, sites);
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                walk_expr_exits(&e.key, kind, stack, sites);
+                walk_expr_exits(&e.value, kind, stack, sites);
+            }
         }
         ExprKind::Record(items) => {
             for it in items {
@@ -709,7 +723,9 @@ fn walk_block_for_match(block: &Block, byte: u32, out: &mut Option<MatchSite>) {
 
 fn walk_expr_for_match(expr: &Expr, byte: u32, out: &mut Option<MatchSite>) {
     match &expr.kind {
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             if span_contains(expr.span.start, expr.span.end, byte) {
                 let site = MatchSite {
                     expr_start: expr.span.start,
@@ -779,6 +795,16 @@ fn walk_expr_for_match(expr: &Expr, byte: u32, out: &mut Option<MatchSite>) {
         | ExprKind::Inspect(operand) => walk_expr_for_match(operand, byte, out),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             walk_expr_for_match(base, byte, out);
+        }
+        ExprKind::Index { base, index } => {
+            walk_expr_for_match(base, byte, out);
+            walk_expr_for_match(index, byte, out);
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                walk_expr_for_match(&e.key, byte, out);
+                walk_expr_for_match(&e.value, byte, out);
+            }
         }
         ExprKind::Record(items) => {
             for it in items {
@@ -879,7 +905,9 @@ fn walk_expr_for_if(expr: &Expr, byte: u32, out: &mut Option<ast::IfExpr>) {
             }
         }
         ExprKind::Block(b) => walk_block_for_if(b, byte, out),
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             walk_expr_for_if(scrutinee, byte, out);
             for arm in arms {
                 walk_expr_for_if(&arm.body, byte, out);
@@ -927,6 +955,16 @@ fn walk_expr_for_if(expr: &Expr, byte: u32, out: &mut Option<ast::IfExpr>) {
         | ExprKind::Inspect(operand) => walk_expr_for_if(operand, byte, out),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             walk_expr_for_if(base, byte, out)
+        }
+        ExprKind::Index { base, index } => {
+            walk_expr_for_if(base, byte, out);
+            walk_expr_for_if(index, byte, out);
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                walk_expr_for_if(&e.key, byte, out);
+                walk_expr_for_if(&e.value, byte, out);
+            }
         }
         ExprKind::Record(items) => {
             for it in items {
@@ -981,9 +1019,8 @@ fn collect_if_chain_keyword_highlights(
     ifx: &ast::IfExpr,
     out: &mut Vec<DocumentHighlight>,
 ) {
-    if let Some(t) = last_token_before(tokens, ifx.cond.span.start, |k| {
-        matches!(k, TokenKind::If)
-    }) {
+    if let Some(t) = last_token_before(tokens, ifx.cond.span.start, |k| matches!(k, TokenKind::If))
+    {
         out.push(highlight_range(
             doc,
             t.span.start,
@@ -994,9 +1031,9 @@ fn collect_if_chain_keyword_highlights(
     match &ifx.else_ {
         None => {}
         Some(ElseBranch::Block(b)) => {
-            if let Some(t) = last_token_before(tokens, b.span.start, |k| {
-                matches!(k, TokenKind::Else)
-            }) {
+            if let Some(t) =
+                last_token_before(tokens, b.span.start, |k| matches!(k, TokenKind::Else))
+            {
                 out.push(highlight_range(
                     doc,
                     t.span.start,

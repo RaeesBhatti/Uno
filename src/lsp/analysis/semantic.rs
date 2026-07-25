@@ -15,8 +15,8 @@ use crate::diag::{FileId, SourceFile, SourceFileInput};
 use crate::lexer::{self, TriviaKind};
 use crate::token::TokenKind;
 
-use super::super::protocol::{byte_to_position, SemanticTokens};
-use super::{path_from_uri, try_parse, Document};
+use super::super::protocol::{SemanticTokens, byte_to_position};
+use super::{Document, path_from_uri, try_parse};
 
 // Legend indices (must match protocol::server_capabilities tokenTypes order):
 // function=0, type=1, variable=2, keyword=3, parameter=4, property=5,
@@ -77,7 +77,13 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokens {
 
     for trivia in lexed.trivia() {
         if matches!(trivia.kind, TriviaKind::Comment | TriviaKind::DocComment) {
-            push_span_tokens(&doc.text, trivia.span.start, trivia.span.end, TY_COMMENT, &mut abs);
+            push_span_tokens(
+                &doc.text,
+                trivia.span.start,
+                trivia.span.end,
+                TY_COMMENT,
+                &mut abs,
+            );
         }
     }
 
@@ -111,10 +117,7 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokens {
             | TokenKind::TemplateMiddle(_)
             | TokenKind::TemplateTail(_)
             | TokenKind::TemplateComplete(_) => TY_STRING,
-            TokenKind::LowerIdent(_) => roles
-                .get(&tok.span.start)
-                .copied()
-                .unwrap_or(TY_VARIABLE),
+            TokenKind::LowerIdent(_) => roles.get(&tok.span.start).copied().unwrap_or(TY_VARIABLE),
             TokenKind::UpperIdent(_) => roles.get(&tok.span.start).copied().unwrap_or(TY_TYPE),
             // Punctuation / operators are not colored as semantic tokens.
             _ => continue,
@@ -147,13 +150,7 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokens {
     }
 }
 
-fn push_span_tokens(
-    text: &str,
-    start: u32,
-    end: u32,
-    token_type: u32,
-    out: &mut Vec<AbsToken>,
-) {
+fn push_span_tokens(text: &str, start: u32, end: u32, token_type: u32, out: &mut Vec<AbsToken>) {
     let start = start.min(end);
     let end = end.max(start);
     if start as usize >= text.len() {
@@ -407,6 +404,16 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
             roles.insert(name.span.start, TY_PROPERTY);
             // Callee of a call via field is often a function — refined below in Call.
         }
+        ExprKind::Index { base, index } => {
+            collect_expr_roles(base, roles);
+            collect_expr_roles(index, roles);
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                collect_expr_roles(&e.key, roles);
+                collect_expr_roles(&e.value, roles);
+            }
+        }
         ExprKind::Call { callee, args } => {
             match &callee.kind {
                 ExprKind::Var(_) => {
@@ -465,7 +472,9 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             collect_expr_roles(scrutinee, roles);
             for arm in arms {
                 collect_pattern_roles(&arm.pattern, roles);

@@ -2,9 +2,9 @@
 
 use std::io::Cursor;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::protocol::{read_message, write_message, Position};
+use super::protocol::{Position, read_message, write_message};
 use super::server;
 
 fn encode(msg: &Value) -> Vec<u8> {
@@ -66,10 +66,7 @@ fn initialize_handshake_and_shutdown() {
     assert!(msgs.len() >= 2, "{msgs:?}");
     let init = &msgs[0];
     assert_eq!(init["id"], 1);
-    assert_eq!(
-        init["result"]["capabilities"]["positionEncoding"],
-        "utf-16"
-    );
+    assert_eq!(init["result"]["capabilities"]["positionEncoding"], "utf-16");
     assert_eq!(
         init["result"]["capabilities"]["textDocumentSync"]["change"],
         1
@@ -135,10 +132,7 @@ fn did_open_publishes_diagnostics() {
     let list = diags["params"]["diagnostics"].as_array().unwrap();
     assert!(!list.is_empty(), "{diags}");
     assert_eq!(diags["params"]["uri"], "file:///tmp/bad.ono");
-    assert!(
-        list.iter().any(|d| d["source"] == "ono"),
-        "{list:?}"
-    );
+    assert!(list.iter().any(|d| d["source"] == "ono"), "{list:?}");
 }
 
 #[test]
@@ -536,6 +530,26 @@ fn hover_local_let_is_int() {
 }
 
 #[test]
+fn hover_module_let_shows_inferred_type() {
+    // Unannotated module-level let must show the checker type, not bare `let name`.
+    let src = r#"
+let digits = {
+  "0": 0,
+  "1": 1,
+}
+export function main(): Option<Int> {
+  return digits["0"]
+}
+"#;
+    let pos = position_of(src, "digits =");
+    let text = hover_session("file:///tmp/hover_mod_let.ono", src, pos);
+    assert!(
+        text.contains("digits") && text.contains("Record<") && text.contains("Int"),
+        "expected digits: Record<String, Int> = {{ … }}, got: {text}"
+    );
+}
+
+#[test]
 fn hover_keyword_still_works() {
     let src = "function add(a: Int, b: Int): Int {\n  return a + b\n}\n";
     let pos = position_of(src, "function");
@@ -724,10 +738,7 @@ fn multi_file_import_diagnostics_across_open_buffers() {
         .find(|m| m["params"]["uri"] == main_uri)
         .expect("main diagnostics");
     let list = main_diag["params"]["diagnostics"].as_array().unwrap();
-    let codes: Vec<&str> = list
-        .iter()
-        .filter_map(|d| d["code"].as_str())
-        .collect();
+    let codes: Vec<&str> = list.iter().filter_map(|d| d["code"].as_str()).collect();
     assert!(
         !codes.iter().any(|c| *c == "E0502"),
         "multi-file open buffers should resolve import; got codes {codes:?} full={main_diag}"
@@ -759,8 +770,8 @@ function main(): Int {
         line: line as u32,
         character: character as u32,
     };
-    let loc = super::analysis::definition_in_workspace(None, &doc, pos)
-        .expect("definition of list.map");
+    let loc =
+        super::analysis::definition_in_workspace(None, &doc, pos).expect("definition of list.map");
     assert!(
         loc.uri.contains("list.ono") || loc.uri.contains("std/list"),
         "expected jump into list.ono, got {}",
@@ -788,8 +799,8 @@ function f(e: Entry): String {
         line: line as u32,
         character: character as u32,
     };
-    let loc = super::analysis::definition_in_workspace(None, &doc, pos)
-        .expect("definition of e.key");
+    let loc =
+        super::analysis::definition_in_workspace(None, &doc, pos).expect("definition of e.key");
     assert_eq!(
         loc.range.start.line, 0,
         "field key should be defined on the type line: {loc:?}"
@@ -809,8 +820,7 @@ fn definition_jumps_to_local_function() {
         line: 4,
         character: 9,
     };
-    let loc = super::analysis::definition_in_workspace(None, &doc, pos)
-        .expect("definition of add");
+    let loc = super::analysis::definition_in_workspace(None, &doc, pos).expect("definition of add");
     assert_eq!(loc.range.start.line, 0);
 }
 
@@ -846,10 +856,7 @@ fn references_finds_def_and_use() {
     let out = run_session(&msgs);
     let resp = out.iter().find(|m| m["id"] == 20).unwrap();
     let locs = resp["result"].as_array().expect("references result array");
-    assert!(
-        locs.len() >= 2,
-        "expected def + use, got {locs:?}"
-    );
+    assert!(locs.len() >= 2, "expected def + use, got {locs:?}");
     assert!(
         locs.iter().any(|l| l["range"]["start"]["line"] == 0),
         "expected declaration on line 0: {locs:?}"
@@ -894,10 +901,7 @@ fn rename_rewrites_references() {
         .as_array()
         .expect("workspace edit changes");
     assert!(edits.len() >= 2, "expected ≥2 rename edits, got {edits:?}");
-    assert!(
-        edits.iter().all(|e| e["newText"] == "sum"),
-        "{edits:?}"
-    );
+    assert!(edits.iter().all(|e| e["newText"] == "sum"), "{edits:?}");
 }
 
 #[test]
@@ -1066,8 +1070,7 @@ function requireBodyLength(body: String, expected: Int): Result<Int, ParseError>
 
     let out = run_session(&msgs);
     let init = out.iter().find(|m| m["id"] == 1).unwrap();
-    let legend = init["result"]["capabilities"]["semanticTokensProvider"]["legend"]
-        ["tokenTypes"]
+    let legend = init["result"]["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"]
         .as_array()
         .unwrap();
     assert!(
@@ -1163,8 +1166,7 @@ function f(xs: List<Int>): List<Int> {
 
     let out = run_session(&msgs);
     let init = out.iter().find(|m| m["id"] == 1).unwrap();
-    let legend = init["result"]["capabilities"]["semanticTokensProvider"]["legend"]
-        ["tokenTypes"]
+    let legend = init["result"]["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"]
         .as_array()
         .unwrap();
     assert!(
@@ -1249,11 +1251,13 @@ fn initialize_advertises_new_providers() {
     let caps = &msgs[0]["result"]["capabilities"];
     assert_eq!(caps["referencesProvider"], true);
     assert_eq!(caps["renameProvider"]["prepareProvider"], true);
-    assert!(caps["codeActionProvider"]["codeActionKinds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|k| k == "quickfix"));
+    assert!(
+        caps["codeActionProvider"]["codeActionKinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "quickfix")
+    );
     assert_eq!(caps["semanticTokensProvider"]["full"], true);
     assert_eq!(caps["documentHighlightProvider"], true);
 }
@@ -1343,7 +1347,9 @@ function g(x: Option<Int>): Int {
 
     let ret_hl = msgs.iter().find(|m| m["id"] == 2).unwrap();
     assert!(ret_hl.get("error").is_none(), "{ret_hl}");
-    let ret_arr = ret_hl["result"].as_array().expect("return highlights array");
+    let ret_arr = ret_hl["result"]
+        .as_array()
+        .expect("return highlights array");
     assert_eq!(
         ret_arr.len(),
         3,
@@ -1352,7 +1358,9 @@ function g(x: Option<Int>): Int {
 
     let prod_hl = msgs.iter().find(|m| m["id"] == 3).unwrap();
     assert!(prod_hl.get("error").is_none(), "{prod_hl}");
-    let prod_arr = prod_hl["result"].as_array().expect("produce highlights array");
+    let prod_arr = prod_hl["result"]
+        .as_array()
+        .expect("produce highlights array");
     assert_eq!(
         prod_arr.len(),
         2,
@@ -1361,7 +1369,9 @@ function g(x: Option<Int>): Int {
 
     let other_hl = msgs.iter().find(|m| m["id"] == 4).unwrap();
     assert!(other_hl.get("error").is_none(), "{other_hl}");
-    let other_arr = other_hl["result"].as_array().expect("other-arm produce highlights");
+    let other_arr = other_hl["result"]
+        .as_array()
+        .expect("other-arm produce highlights");
     assert_eq!(
         other_arr.len(),
         1,

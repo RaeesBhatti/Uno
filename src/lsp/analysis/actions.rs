@@ -3,9 +3,7 @@
 //! Conservative: only emit a workspace edit when a diagnostic hint is a clear
 //! single-identifier or single-token replacement for the diagnostic span.
 
-use super::super::protocol::{
-    CodeAction, Diagnostic, Position, Range, TextEdit, WorkspaceEdit,
-};
+use super::super::protocol::{CodeAction, Diagnostic, Position, Range, TextEdit, WorkspaceEdit};
 use super::Document;
 
 /// Compute code actions for diagnostics overlapping `range`.
@@ -130,8 +128,13 @@ fn is_simple_token(s: &str) -> bool {
     if s.contains(char::is_whitespace) || s.contains('…') || s.contains('—') {
         return false;
     }
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '(' | ')' | ':' | '<' | '>' | ',' | '|' | '?' | '!'))
+    s.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '_' | '.' | '(' | ')' | ':' | '<' | '>' | ',' | '|' | '?' | '!'
+            )
+    })
 }
 
 fn ranges_overlap(a: Range, b: Range) -> bool {

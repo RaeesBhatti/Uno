@@ -24,10 +24,9 @@ use crate::lexer;
 use crate::parser;
 
 use super::protocol::{
-    byte_to_position, position_to_byte, span_to_range, CompletionItem, CompletionItemKind,
-    Diagnostic, DiagnosticSeverity, DocumentSymbol, Hover, Location, MarkupContent,
-    ParameterInformation, Position, Range, SignatureHelp, SignatureInformation, SymbolKind,
-    TextEdit,
+    CompletionItem, CompletionItemKind, Diagnostic, DiagnosticSeverity, DocumentSymbol, Hover,
+    Location, MarkupContent, ParameterInformation, Position, Range, SignatureHelp,
+    SignatureInformation, SymbolKind, TextEdit, byte_to_position, position_to_byte, span_to_range,
 };
 
 pub use actions::code_actions;
@@ -60,14 +59,8 @@ impl DocumentStore {
     }
 
     pub fn open(&mut self, uri: String, version: i32, text: String) {
-        self.docs.insert(
-            uri.clone(),
-            Document {
-                uri,
-                version,
-                text,
-            },
-        );
+        self.docs
+            .insert(uri.clone(), Document { uri, version, text });
     }
 
     pub fn change_full(&mut self, uri: &str, version: i32, text: String) -> bool {
@@ -154,7 +147,9 @@ fn from_hex(b: u8) -> Option<u8> {
 /// All open `.ono` buffers are passed to `check::check_files` so cross-buffer
 /// imports resolve. Diagnostics belonging to non-open (disk-loaded) modules
 /// are dropped — the client only has open URIs.
-pub fn publishable_diagnostics_workspace(store: &DocumentStore) -> Vec<(String, i32, Vec<Diagnostic>)> {
+pub fn publishable_diagnostics_workspace(
+    store: &DocumentStore,
+) -> Vec<(String, i32, Vec<Diagnostic>)> {
     let docs = store.documents();
     if docs.is_empty() {
         return Vec::new();
@@ -166,10 +161,7 @@ pub fn publishable_diagnostics_workspace(store: &DocumentStore) -> Vec<(String, 
         let path_str = path_from_uri(&doc.uri);
         let path = PathBuf::from(&path_str);
         let file_id = FileId(i as u32);
-        file_id_to_uri.insert(
-            i as u32,
-            (doc.uri.clone(), doc.version, doc.text.clone()),
-        );
+        file_id_to_uri.insert(i as u32, (doc.uri.clone(), doc.version, doc.text.clone()));
         inputs.push(CheckFileInput {
             path,
             display_name: PathBuf::from(&path_str).into_os_string(),
@@ -375,12 +367,18 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
     ("function", "Declare a labeled-parameter function."),
     ("type", "Declare an ADT or abstract type."),
     ("export", "Mark a declaration as exported from this module."),
-    ("import", "Import another module or named types/constructors."),
+    (
+        "import",
+        "Import another module or named types/constructors.",
+    ),
     ("as", "Rename an import or bind a pattern alias."),
     ("if", "Conditional expression."),
     ("else", "Alternate branch of `if`."),
     ("match", "Pattern match expression."),
-    ("return", "Early return from the enclosing function (`Never`)."),
+    (
+        "return",
+        "Early return from the enclosing function (`Never`).",
+    ),
     (
         "produce",
         "Yield a value from an expression block (`{ … }`), including braced match arms and `if`/`else` arms (`Never` locally).",
@@ -389,7 +387,10 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
     ("await", "Await a `Task`, yielding `Result`."),
     ("try", "Unwrap a `Result`, or early-return `Err` (R-TRY)."),
     ("extern", "Declare foreign function bindings."),
-    ("test", "Declare a test block (type-checked, not run by `ono`)."),
+    (
+        "test",
+        "Declare a test block (type-checked, not run by `ono`).",
+    ),
     ("panic", "Abort with a message (`Never`)."),
     ("assert", "Assert a condition or panic."),
     ("inspect", "Render any value as `String`."),
@@ -452,14 +453,7 @@ pub fn hover_in_workspace(
     }
 
     // Checker type-at-position for locals, params, and other uses.
-    if let Some(value) = hover_type_at(
-        store,
-        doc,
-        byte,
-        &ident.name,
-        ident.start,
-        ident.end,
-    ) {
+    if let Some(value) = hover_type_at(store, doc, byte, &ident.name, ident.start, ident.end) {
         return Some(Hover {
             contents: MarkupContent {
                 kind: "markdown",
@@ -555,7 +549,7 @@ fn hover_type_at(
         return Some(format_module_hover(ident_name, path));
     }
 
-    let ty_str = entry.ty.to_string();
+    let ty_str = entry.display_pretty();
     let value = match &entry.name {
         Some(n) => format!("```ono\n{n}: {ty_str}\n```"),
         None => format!("```ono\n{ty_str}\n```"),
@@ -609,14 +603,8 @@ fn hover_from_module(module: &Module, name: &str) -> Option<String> {
                     type_expr_display(&t.underlying)
                 ));
             }
-            Decl::Let(l) if l.name.name == name => {
-                let ann = l
-                    .annotation
-                    .as_ref()
-                    .map(|t| format!(": {}", type_expr_display(t)))
-                    .unwrap_or_default();
-                return Some(format!("```ono\nlet {}{}\n```", l.name.name, ann));
-            }
+            // Module / local `let`: skip here — `hover_type_at` supplies inferred
+            // or annotated types from type_info (bare `let name` is not useful).
             Decl::TypeAdt(t) => {
                 for ctor in &t.ctors {
                     if ctor.name.name == name {
@@ -758,11 +746,15 @@ pub(crate) fn type_expr_display(t: &TypeExpr) -> String {
             }
         }
         TypeExprKind::Record(fields) => {
+            // Parsed for recovery; illegal as a type (R-RECORD-VALUE-ONLY / E0632).
             let parts: Vec<String> = fields
                 .iter()
                 .map(|f| format!("{}: {}", f.name.name, type_expr_display(&f.ty)))
                 .collect();
-            format!("{{ {} }}", parts.join(", "))
+            format!(
+                "{{ {} }} /* illegal type — use a named shape */",
+                parts.join(", ")
+            )
         }
         TypeExprKind::Function { params, ret } => {
             let ps: Vec<String> = params.iter().map(type_expr_display).collect();
@@ -1085,7 +1077,8 @@ fn definition_of_shape_field(
 
     // Same file first (local ADTs).
     if let Some(parsed) = try_parse(doc) {
-        if let Some(loc) = shape_field_in_module(&parsed.module, &doc.text, &doc.uri, ty_name, field_name)
+        if let Some(loc) =
+            shape_field_in_module(&parsed.module, &doc.text, &doc.uri, ty_name, field_name)
         {
             return Some(loc);
         }
@@ -1139,9 +1132,13 @@ fn location_of_shape_field_source(
             let Some(parsed) = try_parse(other) else {
                 continue;
             };
-            if let Some(loc) =
-                shape_field_in_module(&parsed.module, &other.text, &other.uri, type_name, field_name)
-            {
+            if let Some(loc) = shape_field_in_module(
+                &parsed.module,
+                &other.text,
+                &other.uri,
+                type_name,
+                field_name,
+            ) {
                 return Some(loc);
             }
         }
@@ -1371,9 +1368,7 @@ fn find_def_in_pattern(pat: &Pattern, name: &str) -> Option<(u32, u32)> {
             }
             if let Some(rest) = &l.rest {
                 match rest {
-                    ast::ListRest::Binding(n) if n.name == name => {
-                        Some((n.span.start, n.span.end))
-                    }
+                    ast::ListRest::Binding(n) if n.name == name => Some((n.span.start, n.span.end)),
                     ast::ListRest::Binding(_) | ast::ListRest::Wildcard(_) => None,
                 }
             } else {
@@ -1438,7 +1433,9 @@ fn find_def_in_expr(expr: &Expr, name: &str) -> Option<(u32, u32)> {
                 None => None,
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             if let Some(s) = find_def_in_expr(scrutinee, name) {
                 return Some(s);
             }
@@ -1498,6 +1495,19 @@ fn find_def_in_expr(expr: &Expr, name: &str) -> Option<(u32, u32)> {
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             find_def_in_expr(base, name)
         }
+        ExprKind::Index { base, index } => {
+            find_def_in_expr(base, name).or_else(|| find_def_in_expr(index, name))
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                if let Some(s) =
+                    find_def_in_expr(&e.key, name).or_else(|| find_def_in_expr(&e.value, name))
+                {
+                    return Some(s);
+                }
+            }
+            None
+        }
         ExprKind::Record(items) => {
             for item in items {
                 match item {
@@ -1545,11 +1555,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
                     detail: f.return_type.as_ref().map(type_expr_display),
                     kind: SymbolKind::Function,
                     range: span_to_range(&doc.text, f.span.start, f.span.end),
-                    selection_range: span_to_range(
-                        &doc.text,
-                        f.name.span.start,
-                        f.name.span.end,
-                    ),
+                    selection_range: span_to_range(&doc.text, f.name.span.start, f.name.span.end),
                     children: Vec::new(),
                 });
             }
@@ -1574,11 +1580,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
                     detail: None,
                     kind: SymbolKind::Enum,
                     range: span_to_range(&doc.text, t.span.start, t.span.end),
-                    selection_range: span_to_range(
-                        &doc.text,
-                        t.name.span.start,
-                        t.name.span.end,
-                    ),
+                    selection_range: span_to_range(&doc.text, t.name.span.start, t.name.span.end),
                     children,
                 });
             }
@@ -1588,11 +1590,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
                     detail: Some(type_expr_display(&t.underlying)),
                     kind: SymbolKind::Struct,
                     range: span_to_range(&doc.text, t.span.start, t.span.end),
-                    selection_range: span_to_range(
-                        &doc.text,
-                        t.name.span.start,
-                        t.name.span.end,
-                    ),
+                    selection_range: span_to_range(&doc.text, t.name.span.start, t.name.span.end),
                     children: Vec::new(),
                 });
             }
@@ -1602,11 +1600,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
                     detail: l.annotation.as_ref().map(type_expr_display),
                     kind: SymbolKind::Variable,
                     range: span_to_range(&doc.text, l.span.start, l.span.end),
-                    selection_range: span_to_range(
-                        &doc.text,
-                        l.name.span.start,
-                        l.name.span.end,
-                    ),
+                    selection_range: span_to_range(&doc.text, l.name.span.start, l.name.span.end),
                     children: Vec::new(),
                 });
             }
@@ -1616,11 +1610,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
                     detail: None,
                     kind: SymbolKind::Method,
                     range: span_to_range(&doc.text, t.span.start, t.span.end),
-                    selection_range: span_to_range(
-                        &doc.text,
-                        t.name.span.start,
-                        t.name.span.end,
-                    ),
+                    selection_range: span_to_range(&doc.text, t.name.span.start, t.name.span.end),
                     children: Vec::new(),
                 });
             }
@@ -1874,11 +1864,7 @@ fn member_completions(
         })
         .collect();
     items.sort_by(|a, b| a.label.cmp(&b.label));
-    if items.is_empty() {
-        None
-    } else {
-        Some(items)
-    }
+    if items.is_empty() { None } else { Some(items) }
 }
 
 fn collect_module_completions(
@@ -1996,10 +1982,7 @@ fn collect_block_lets(
     }
 }
 
-fn push_lhs_names(
-    lhs: &LetLhs,
-    out: &mut Vec<(String, CompletionItemKind, Option<String>)>,
-) {
+fn push_lhs_names(lhs: &LetLhs, out: &mut Vec<(String, CompletionItemKind, Option<String>)>) {
     match lhs {
         LetLhs::Name(n) => out.push((n.name.clone(), CompletionItemKind::Variable, None)),
         LetLhs::Record(r) => {
@@ -2025,10 +2008,7 @@ fn push_lhs_names(
     }
 }
 
-fn push_pattern_names(
-    pat: &Pattern,
-    out: &mut Vec<(String, CompletionItemKind, Option<String>)>,
-) {
+fn push_pattern_names(pat: &Pattern, out: &mut Vec<(String, CompletionItemKind, Option<String>)>) {
     match &pat.kind {
         PatternKind::Binding(n) => out.push((n.clone(), CompletionItemKind::Variable, None)),
         PatternKind::As { inner, name } => {
@@ -2103,7 +2083,9 @@ fn walk_expr_blocks(
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             walk_expr_blocks(scrutinee, byte, out);
             for arm in arms {
                 if arm.span.start <= byte && byte <= arm.span.end {
@@ -2153,6 +2135,16 @@ fn walk_expr_blocks(
         | ExprKind::Inspect(operand)
         | ExprKind::Field { base: operand, .. }
         | ExprKind::OptField { base: operand, .. } => walk_expr_blocks(operand, byte, out),
+        ExprKind::Index { base, index } => {
+            walk_expr_blocks(base, byte, out);
+            walk_expr_blocks(index, byte, out);
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                walk_expr_blocks(&e.key, byte, out);
+                walk_expr_blocks(&e.value, byte, out);
+            }
+        }
         ExprKind::Record(items) => {
             for item in items {
                 match item {
@@ -2242,7 +2234,7 @@ pub fn signature_help_in_workspace(
         .min_by_key(|e| e.end.saturating_sub(e.start))
         .or_else(|| type_info.type_at(method_byte))?;
 
-    let ty_str = entry.ty.to_string();
+    let ty_str = entry.display_pretty();
     let label = match &callee.module {
         Some(m) => format!("{}.{}: {}", m, callee.method, ty_str),
         None => format!("{}: {}", callee.method, ty_str),

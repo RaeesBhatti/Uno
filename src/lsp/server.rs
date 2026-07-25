@@ -5,17 +5,17 @@ use std::io::{self, BufRead, BufReader, Write};
 use serde_json::Value;
 
 use super::analysis::{
-    code_actions, completion_in_workspace, definition_in_workspace, document_highlights,
-    document_symbols, format_document, hover_in_workspace, prepare_rename,
+    DocumentStore, code_actions, completion_in_workspace, definition_in_workspace,
+    document_highlights, document_symbols, format_document, hover_in_workspace, prepare_rename,
     publishable_diagnostics_workspace, references, rename, semantic_tokens_full,
-    signature_help_in_workspace, DocumentStore,
+    signature_help_in_workspace,
 };
 use super::protocol::{
-    self, params_as, server_capabilities, write_message, CodeActionParams,
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    IncomingMessage, NotificationMessage, PublishDiagnosticsParams, ReferenceParams, RenameParams,
-    RequestId, ResponseMessage, TextDocumentPositionParams, INVALID_PARAMS, INVALID_REQUEST,
-    METHOD_NOT_FOUND, PARSE_ERROR, REQUEST_FAILED, SERVER_NOT_INITIALIZED,
+    self, CodeActionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, INVALID_PARAMS, INVALID_REQUEST, IncomingMessage, METHOD_NOT_FOUND,
+    NotificationMessage, PARSE_ERROR, PublishDiagnosticsParams, REQUEST_FAILED, ReferenceParams,
+    RenameParams, RequestId, ResponseMessage, SERVER_NOT_INITIALIZED, TextDocumentPositionParams,
+    params_as, server_capabilities, write_message,
 };
 
 /// Server lifecycle state.
@@ -67,27 +67,16 @@ pub fn run(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Result<()>
         match (msg.id.clone(), msg.method.as_deref()) {
             // ── requests ──
             (Some(id), Some(method)) => {
-                let response = handle_request(
-                    &mut phase,
-                    &mut store,
-                    writer,
-                    id,
-                    method,
-                    msg.params,
-                )?;
+                let response =
+                    handle_request(&mut phase, &mut store, writer, id, method, msg.params)?;
                 if let Some(resp) = response {
                     send_response(writer, &resp)?;
                 }
             }
             // ── notifications ──
             (None, Some(method)) => {
-                let should_exit = handle_notification(
-                    &mut phase,
-                    &mut store,
-                    writer,
-                    method,
-                    msg.params,
-                )?;
+                let should_exit =
+                    handle_notification(&mut phase, &mut store, writer, method, msg.params)?;
                 if should_exit {
                     return Ok(());
                 }
@@ -190,9 +179,9 @@ fn handle_request(
                 Ok(p) => p,
                 Err(e) => return Ok(Some(ResponseMessage::failure(id, INVALID_PARAMS, e))),
             };
-            let result = store.get(&p.text_document.uri).and_then(|doc| {
-                hover_in_workspace(Some(store), doc, p.position)
-            });
+            let result = store
+                .get(&p.text_document.uri)
+                .and_then(|doc| hover_in_workspace(Some(store), doc, p.position));
             let value = serde_json::to_value(result).unwrap_or(Value::Null);
             Ok(Some(ResponseMessage::success(id, value)))
         }
@@ -222,10 +211,7 @@ fn handle_request(
                     )));
                 }
             };
-            let result = store
-                .get(&uri)
-                .map(document_symbols)
-                .unwrap_or_default();
+            let result = store.get(&uri).map(document_symbols).unwrap_or_default();
             let value = serde_json::to_value(result).unwrap_or(Value::Null);
             Ok(Some(ResponseMessage::success(id, value)))
         }
@@ -462,8 +448,11 @@ fn handle_notification(
                 );
                 return Ok(false);
             }
-            if !store.change_full(&p.text_document.uri, p.text_document.version, change.text.clone())
-            {
+            if !store.change_full(
+                &p.text_document.uri,
+                p.text_document.version,
+                change.text.clone(),
+            ) {
                 // Unknown doc — open implicitly so diagnostics still work.
                 store.open(
                     p.text_document.uri.clone(),
