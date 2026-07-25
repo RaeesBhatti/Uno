@@ -106,6 +106,33 @@ pub fn e0633_type_equation(span: Span, type_name: &str) -> Diagnostic {
     }
 }
 
+/// Named value binding never used (R-RELEVANT).
+pub fn e0414_unused_binding(span: Span, name: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0414,
+        span,
+        message: format!("unused binding `{name}`"),
+        hint: Some(format!(
+            "every named value must be used at least once (R-RELEVANT); \
+             use the value, or write `discard {name}` to discard it explicitly"
+        )),
+    }
+}
+
+/// Pattern `_` / `..._` discards a value (R-RELEVANT — silent discard banned).
+pub fn e0415_discard_wildcard(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0415,
+        span,
+        message: "pattern discards a value".into(),
+        hint: Some(
+            "bind a name and use it, or write `discard name` (R-RELEVANT); \
+             silent `_` is not allowed"
+                .into(),
+        ),
+    }
+}
+
 pub fn e0632_record_rest(span: Span) -> Diagnostic {
     Diagnostic {
         code: Code::E0632,

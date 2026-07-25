@@ -95,7 +95,7 @@ Parses major Ono constructs from the spec:
 - Literals: int / float / hex, strings with escapes, templates with `${}`, tagged templates
 - Operators including `|>` `|?>` `?.` `??` `==` `!=` and arithmetic / logic
 - Declarations: import forms, `function`, `type` ADT / abstract, `let`, `extern`, `test`
-- Expressions: labeled calls, records, blocks, lists, match, lambdas, if/else, field access, pipes, `await`, `return`, `assert`, `panic`, `inspect`
+- Expressions: labeled calls, records, blocks, lists, match, lambdas, if/else, field access, pipes, `await`, `return`, `produce`, `discard`, `panic`, `inspect`
 
 ## Newline / continuation (§2.4)
 

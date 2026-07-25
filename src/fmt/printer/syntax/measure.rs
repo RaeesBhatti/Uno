@@ -467,10 +467,14 @@ impl<'a> Printer<'a> {
             ExprKind::Await(inner) => {
                 6 + self.measure_flat_expr_in_ctx(inner, ParentCtx::UnaryOperand) // "await "
             }
-            ExprKind::Return(inner) | ExprKind::Produce(inner) | ExprKind::Assert(inner) => {
+            ExprKind::Return(inner) | ExprKind::Produce(inner) => {
                 // R-M2-25: return/assert capture a full lowest-precedence operand;
                 // do not parenthesize binaries under the keyword (R-M3-9).
                 7 + self.measure_flat_expr(inner)
+            }
+            ExprKind::Discard(inner) => {
+                // "discard " = 8
+                8 + self.measure_flat_expr(inner)
             }
             ExprKind::Panic(inner) | ExprKind::Inspect(inner) => {
                 // "panic("/")" / "inspect("/")" = 7 + inner + 1 closer?
@@ -956,12 +960,19 @@ impl<'a> Printer<'a> {
                 }
                 self.advance_col_for_flat_expr_in_ctx(col, inner, ParentCtx::UnaryOperand)
             }
-            ExprKind::Return(inner) | ExprKind::Produce(inner) | ExprKind::Assert(inner) => {
+            ExprKind::Return(inner) | ExprKind::Produce(inner) => {
                 *col = col.saturating_add(7); // "return " / "assert "
                 if *col > LINE_BUDGET {
                     return true;
                 }
                 // Full lowest-precedence operand — no forced UnaryOperand parens.
+                self.advance_col_for_flat_expr(col, inner)
+            }
+            ExprKind::Discard(inner) => {
+                *col = col.saturating_add(8); // "discard "
+                if *col > LINE_BUDGET {
+                    return true;
+                }
                 self.advance_col_for_flat_expr(col, inner)
             }
             ExprKind::Panic(inner) | ExprKind::Inspect(inner) => {

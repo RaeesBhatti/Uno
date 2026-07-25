@@ -392,8 +392,8 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
         "Declare a test block (type-checked, not run by `ono`).",
     ),
     ("panic", "Abort with a message (`Never`)."),
-    ("assert", "Assert a condition or panic."),
     ("inspect", "Render any value as `String`."),
+    ("discard", "Intentionally discard a value (R-RELEVANT)."),
     ("true", "Boolean true."),
     ("false", "Boolean false."),
     (
@@ -1490,8 +1490,8 @@ fn find_def_in_expr(expr: &Expr, name: &str) -> Option<(u32, u32)> {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => find_def_in_expr(operand, name),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => find_def_in_expr(operand, name),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             find_def_in_expr(base, name)
         }
@@ -1645,7 +1645,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
 
 const KEYWORDS: &[&str] = &[
     "let", "function", "type", "export", "import", "as", "if", "else", "match", "return",
-    "produce", "async", "await", "try", "extern", "test", "panic", "assert", "inspect", "true",
+    "produce", "async", "await", "try", "extern", "test", "panic", "inspect", "discard", "true",
     "false", "void", "private",
 ];
 
@@ -2131,8 +2131,8 @@ fn walk_expr_blocks(
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
         | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand)
         | ExprKind::Field { base: operand, .. }
         | ExprKind::OptField { base: operand, .. } => walk_expr_blocks(operand, byte, out),
         ExprKind::Index { base, index } => {

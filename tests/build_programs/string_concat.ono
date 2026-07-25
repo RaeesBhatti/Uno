@@ -2,11 +2,25 @@
 
 export function main(): Int {
   let msg = "hello" + " " + "world"
-  assert msg == "hello world"
+  if (!(msg == "hello world")) {
+    panic("assertion failed")
+  }
+
   let name = "Ono"
-  assert ("hi " + name + "!" == "hi Ono!")
+  if (!("hi " + name + "!" == "hi Ono!")) {
+    panic("assertion failed")
+  }
+
   // Int + yields Result (R-ARITH-RESULT)
-  assert match 1 + 2 | Ok(n) => n == 3 | Err(_) => false
+  if (!match 1 + 2 {
+    Ok(n) => n == 3,
+    Err(e) => {
+      discard e
+      produce false
+    },
+  }) {
+    panic("assertion failed")
+  }
 
   return 0
 }

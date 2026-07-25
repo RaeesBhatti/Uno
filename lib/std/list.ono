@@ -11,7 +11,13 @@ export function prepend<T>(item: T, onto: List<T>): List<T> {
 }
 
 export function head<T>(of: List<T>): Option<T> {
-  return match of | [] => None | [x, ..._] => Some(x)
+  return match of {
+    [] => None,
+    [x, ...xs] => {
+      discard xs
+      produce Some(x)
+    },
+  }
 }
 
 export function length<T>(of: List<T>): Result<Int, ArithError> {
@@ -21,7 +27,8 @@ export function length<T>(of: List<T>): Result<Int, ArithError> {
 function lengthGo<T>(of: List<T>, acc: Int): Result<Int, ArithError> {
   return match of {
     [] => Ok(acc),
-    [_, ...xs] => {
+    [x, ...xs] => {
+      discard x
       let next = try acc + 1
       produce lengthGo(of: xs, acc: next)
     },

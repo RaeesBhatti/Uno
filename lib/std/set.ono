@@ -14,7 +14,10 @@ export function from<T>(items: List<T>): Set<T> {
 
 export function insert<T>(of: Set<T>, item: T): Set<T> {
   return match list.find(of: of.items, item) {
-    Some(_) => of,
+    Some(hit) => {
+      discard hit
+      produce of
+    },
     None => Set(items: list.prepend(item, onto: of.items)),
   }
 }

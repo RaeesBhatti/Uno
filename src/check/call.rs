@@ -116,8 +116,8 @@ pub fn proven_inert(expr: &Expr) -> bool {
         | ExprKind::Return(_)
         | ExprKind::Produce(_)
         | ExprKind::Panic(_)
-        | ExprKind::Assert(_)
-        | ExprKind::Inspect(_) => false,
+        | ExprKind::Inspect(_)
+        | ExprKind::Discard(_) => false,
     }
 }
 
@@ -200,8 +200,8 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
         | ExprKind::Return(base)
         | ExprKind::Produce(base)
         | ExprKind::Panic(base)
-        | ExprKind::Assert(base)
-        | ExprKind::Inspect(base) => rewrite_expr(base, protocols, warnings),
+        | ExprKind::Inspect(base)
+        | ExprKind::Discard(base) => rewrite_expr(base, protocols, warnings),
         ExprKind::Index { base, index } => {
             rewrite_expr(base, protocols, warnings);
             rewrite_expr(index, protocols, warnings);

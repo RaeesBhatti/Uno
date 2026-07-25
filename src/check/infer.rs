@@ -1950,67 +1950,13 @@ impl<'a> Checker<'a> {
                 self.expect(inner.span, &Type::String, &t);
                 Type::Never
             }
-            ExprKind::Assert(inner) => {
-                // `assert` checks a Bool condition (comparisons included). Result
-                // type is Bool so match arms of pure asserts unify; it is not a
-                // function return (R-NO-PROP does not apply to keyword forms).
-                match &inner.kind {
-                    ExprKind::Binary {
-                        op:
-                            op @ (BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge),
-                        lhs,
-                        rhs,
-                    } => {
-                        let lt = self.synth_expr(lhs);
-                        let rt = self.synth_expr(rhs);
-                        match op {
-                            BinaryOp::Eq | BinaryOp::Ne => {
-                                self.unify(inner.span, &lt, &rt);
-                                let unified = self.prune(&lt);
-                                if let Err(bad) = comparable::check_comparable(
-                                    &unified,
-                                    &self.unifier,
-                                    &self.home,
-                                    &self.abstracts,
-                                    &self.adts,
-                                ) {
-                                    self.emit(error::incomparable(inner.span, &bad.ty, &bad.path));
-                                }
-                            }
-                            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                                let lt_p = self.prune(&self.expand(&lt));
-                                let rt_p = self.prune(&self.expand(&rt));
-                                match (&lt_p, &rt_p) {
-                                    (Type::Int, Type::Int)
-                                    | (Type::UInt, Type::UInt)
-                                    | (Type::Float, Type::Float) => {}
-                                    (Type::Var(_), _) | (_, Type::Var(_)) => {
-                                        self.expect(lhs.span, &Type::Int, &lt);
-                                        self.expect(rhs.span, &Type::Int, &rt);
-                                    }
-                                    _ => {
-                                        self.emit(error::type_mismatch(inner.span, &lt, &rt));
-                                    }
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-                        Type::Bool
-                    }
-                    _ => {
-                        self.check_expr(inner, &Type::Bool);
-                        Type::Bool
-                    }
-                }
-            }
             ExprKind::Inspect(inner) => {
                 let _ = self.synth_expr(inner);
                 Type::String
+            }
+            ExprKind::Discard(inner) => {
+                let _ = self.synth_expr(inner);
+                Type::Void
             }
             ExprKind::Record(items) => self.synth_record(expr.span, items),
             ExprKind::DictLit(entries) => self.synth_dict_lit(expr.span, entries),
@@ -4906,6 +4852,8 @@ fn check_one_with_shared(
         checker.install_user_module(alias.clone(), binding.clone());
     }
     checker.check_module(module);
+    // R-RELEVANT: every named binding used ≥1; silent `_` banned (`discard e` OK).
+    super::relevant::check_module_relevant(module, &mut checker.diagnostics);
     let exports = collect_exports(module, &checker);
     let type_info = checker.finalize_type_info();
     (

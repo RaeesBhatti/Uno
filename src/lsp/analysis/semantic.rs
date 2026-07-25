@@ -103,14 +103,16 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokens {
             | TokenKind::Produce
             | TokenKind::Async
             | TokenKind::Await
+            | TokenKind::Try
             | TokenKind::Extern
             | TokenKind::Test
             | TokenKind::Panic
-            | TokenKind::Assert
             | TokenKind::Inspect
+            | TokenKind::Discard
             | TokenKind::True
             | TokenKind::False
-            | TokenKind::Void => TY_KEYWORD,
+            | TokenKind::Void
+            | TokenKind::Private => TY_KEYWORD,
             TokenKind::Int(_) | TokenKind::Float(_) => TY_NUMBER,
             TokenKind::Str(_)
             | TokenKind::TemplateHead(_)
@@ -517,8 +519,8 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => collect_expr_roles(operand, roles),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => collect_expr_roles(operand, roles),
         ExprKind::Record(items) => {
             for item in items {
                 match item {

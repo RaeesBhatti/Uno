@@ -5,3 +5,8 @@ let f = (
   [...rest] => rest,
   _ => v,
 }
+
+export function main(): Int {
+  discard f
+  return 0
+}

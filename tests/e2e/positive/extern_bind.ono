@@ -18,6 +18,15 @@ function maybe(useForeign: Bool, n: Int): Result<Int, ArithError> {
 }
 
 export function main(): Int {
-  assert match maybe(useForeign: false, n: 21) | Ok(v) => v == 42 | Err(_) => false
+  if (!match maybe(useForeign: false, n: 21) {
+    Ok(v) => v == 42,
+    Err(e) => {
+      discard e
+      produce false
+    },
+  }) {
+    panic("assertion failed")
+  }
+
   return 0
 }

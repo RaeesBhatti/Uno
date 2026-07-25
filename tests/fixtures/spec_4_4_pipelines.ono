@@ -7,15 +7,29 @@ function doubleHead(of: List<Int>): Option<Int> {
     None => None,
     Some(n) => match n * 2 {
       Ok(m) => Some(m),
-      Err(_) => None,
+      Err(e) => {
+        discard e
+        produce None
+      },
     },
   }
 }
 
 function wrapper(unused: Int): Option<Int> {
+  discard unused
   let users = [1, 2, 3]
     |> list.map(transform: (n) => n + 1)
-    |> list.map(transform: (r) => match r | Ok(m) => m | Err(_) => 0)
+    |> list.map(
+      transform: (
+        r,
+      ) => match r {
+        Ok(m) => m,
+        Err(e) => {
+          discard e
+          produce 0
+        },
+      },
+    )
     |> list.filter(
       where: (
         n,
@@ -25,5 +39,6 @@ function wrapper(unused: Int): Option<Int> {
         produce Drop
       },
     )
+
   return doubleHead(of: users)
 }

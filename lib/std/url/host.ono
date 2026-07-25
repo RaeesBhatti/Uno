@@ -89,13 +89,19 @@ export function serialize(host: Host): Result<String, ArithError> {
 
 function parseDomainOrIpv4(input: String): Result<Host, HostError> {
   let forbidden = try firstForbiddenHostCodePoint(text: input) |> result.mapErr(to: toHostInvalid)
-  if (match forbidden | Some(_) => true | None => false) {
+  if (match forbidden | Some(hit) => {
+    discard hit
+    produce true
+  } | None => false) {
     return Err(HostForbiddenCodePoint)
   }
 
   // Domain mode is ASCII-only (no IDNA / UTS46).
   let nonAscii = try firstNonAscii(text: input) |> result.mapErr(to: toHostInvalid)
-  if (match nonAscii | Some(_) => true | None => false) {
+  if (match nonAscii | Some(hit) => {
+    discard hit
+    produce true
+  } | None => false) {
     return Err(HostInvalid)
   }
 
@@ -109,14 +115,23 @@ function parseDomainOrIpv4(input: String): Result<Host, HostError> {
     Some(n) => Ok(Ipv4(n)),
     None => {
       let trailing = try trailingNumericLabel(text: lower) |> result.mapErr(to: toHostInvalid)
-      produce match trailing | Some(_) => Err(HostInvalid) | None => Ok(Domain(lower))
+      produce match trailing {
+        Some(hit) => {
+          discard hit
+          produce Err(HostInvalid)
+        },
+        None => Ok(Domain(lower)),
+      }
     },
   }
 }
 
 function parseOpaque(input: String): Result<Host, HostError> {
   let forbidden = try firstForbiddenHostCodePoint(text: input) |> result.mapErr(to: toHostInvalid)
-  if (match forbidden | Some(_) => true | None => false) {
+  if (match forbidden | Some(hit) => {
+    discard hit
+    produce true
+  } | None => false) {
     return Err(HostForbiddenCodePoint)
   }
 
@@ -172,7 +187,10 @@ function firstNonAsciiFrom(text: String, from: Int): Result<Option<String>, Arit
   let ch = string.slice(of: text, from, to: try from + 1)
   return match percent.asciiCharToByte(ch) {
     None => Ok(Some(ch)),
-    Some(_) => firstNonAsciiFrom(text, from: try from + 1),
+    Some(hit) => {
+      discard hit
+      produce firstNonAsciiFrom(text, from: try from + 1)
+    },
   }
 }
 
@@ -321,7 +339,10 @@ function allDigitsOrNone(text: String, from: Int): Result<Option<String>, ArithE
   let ch = string.slice(of: text, from, to: try from + 1)
   return match percent.digitValue(ch) {
     None => Ok(None),
-    Some(_) => allDigitsOrNone(text, from: try from + 1),
+    Some(hit) => {
+      discard hit
+      produce allDigitsOrNone(text, from: try from + 1)
+    },
   }
 }
 
@@ -359,16 +380,28 @@ function lastPart(parts: List<String>): Option<String> {
   return match parts {
     [] => None,
     [only] => Some(only),
-    [_, ...rest] => lastPart(parts: rest),
+    [hit, ...rest] => {
+      discard hit
+      produce lastPart(parts: rest)
+    },
   }
 }
 
 function penultimatePart(parts: List<String>): Option<String> {
   return match parts {
     [] => None,
-    [_] => None,
-    [a, _] => Some(a),
-    [_, ...rest] => penultimatePart(parts: rest),
+    [hit] => {
+      discard hit
+      produce None
+    },
+    [a, hit] => {
+      discard hit
+      produce Some(a)
+    },
+    [hit, ...rest] => {
+      discard hit
+      produce penultimatePart(parts: rest)
+    },
   }
 }
 
@@ -421,9 +454,12 @@ function validateIpv6Parts(parts: List<String>, input: String): Result<Option<St
         produce match indexOfSubstring(hay: input, needle: "::", from: 0) {
           Err(e) => Err(e),
           Ok(None) => Ok(None),
-          Ok(Some(_)) => match percent.asciiLower(text: input) {
-            Err(e) => Err(e),
-            Ok(lower) => Ok(Some(lower)),
+          Ok(Some(hit)) => {
+            discard hit
+            produce match percent.asciiLower(text: input) {
+              Err(e) => Err(e),
+              Ok(lower) => Ok(Some(lower)),
+            }
           },
         }
       }
@@ -463,7 +499,10 @@ function checkPieces(parts: List<String>, pieceCount: Int): Result<Option<Int>, 
       produce match parseHexPiece(text: p) {
         Err(e) => Err(e),
         Ok(None) => Ok(None),
-        Ok(Some(_)) => checkPieces(parts: rest, pieceCount: try pieceCount + 1),
+        Ok(Some(hit)) => {
+          discard hit
+          produce checkPieces(parts: rest, pieceCount: try pieceCount + 1)
+        },
       }
     },
   }
@@ -488,7 +527,10 @@ function allHexOrNone(text: String, from: Int): Result<Option<String>, ArithErro
   let ch = string.slice(of: text, from, to: try from + 1)
   return match percent.hexDigitValue(ch) {
     None => Ok(None),
-    Some(_) => allHexOrNone(text, from: try from + 1),
+    Some(hit) => {
+      discard hit
+      produce allHexOrNone(text, from: try from + 1)
+    },
   }
 }
 

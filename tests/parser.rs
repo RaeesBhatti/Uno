@@ -86,15 +86,14 @@ fn spec17_ast_spot_asserts() {
     let text = std::fs::read_to_string(path).expect("spec17.ono");
     let module = parse_clean("spec17.ono", &text);
 
-    // 6 imports.
-    assert_eq!(module.imports.len(), 6, "expected 6 imports");
-    for imp in &module.imports {
-        assert!(
-            matches!(imp.kind, ImportKind::Plain),
-            "§17 imports are plain: {:?}",
-            imp.kind
-        );
-    }
+    // 6 plain + 1 named (`Keep`/`Drop` from ono:core).
+    assert_eq!(module.imports.len(), 7, "expected 7 imports");
+    let named = module
+        .imports
+        .iter()
+        .filter(|imp| matches!(imp.kind, ImportKind::Named(_)))
+        .count();
+    assert_eq!(named, 1, "expected one named import");
 
     // `Row` shape decl (TypeAdt with a Shape ctor).
     let row = module
@@ -231,8 +230,8 @@ fn expr_contains_record(e: &Expr) -> bool {
         | ExprKind::Await(inner)
         | ExprKind::Return(inner)
         | ExprKind::Panic(inner)
-        | ExprKind::Assert(inner)
         | ExprKind::Inspect(inner)
+        | ExprKind::Discard(inner)
         | ExprKind::Unary { operand: inner, .. } => expr_contains_record(inner),
         ExprKind::Binary { lhs, rhs, .. } => expr_contains_record(lhs) || expr_contains_record(rhs),
         ExprKind::Lambda { body, .. } => expr_contains_record(body),
@@ -277,8 +276,8 @@ fn expr_contains_template_with_hole(e: &Expr) -> bool {
         | ExprKind::Await(inner)
         | ExprKind::Return(inner)
         | ExprKind::Panic(inner)
-        | ExprKind::Assert(inner)
         | ExprKind::Inspect(inner)
+        | ExprKind::Discard(inner)
         | ExprKind::Unary { operand: inner, .. } => expr_contains_template_with_hole(inner),
         ExprKind::Binary { lhs, rhs, .. } => {
             expr_contains_template_with_hole(lhs) || expr_contains_template_with_hole(rhs)

@@ -2800,7 +2800,7 @@
         ]
       }
     },
-    "assert_expression": {
+    "discard_expression": {
       "type": "PREC_RIGHT",
       "value": 0,
       "content": {
@@ -2808,7 +2808,7 @@
         "members": [
           {
             "type": "STRING",
-            "value": "assert"
+            "value": "discard"
           },
           {
             "type": "FIELD",
@@ -2912,7 +2912,7 @@
         },
         {
           "type": "SYMBOL",
-          "name": "assert_expression"
+          "name": "discard_expression"
         },
         {
           "type": "SYMBOL",

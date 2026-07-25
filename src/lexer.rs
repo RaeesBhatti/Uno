@@ -1289,7 +1289,7 @@ mod tests {
     // of π.
     #[allow(clippy::approx_constant)]
     fn every_token_kind_lexes() {
-        let src = "let function type export import as if else match return produce async await try extern test panic assert inspect true false void private\n\
+        let src = "let function type export import as if else match return produce async await try extern test panic inspect discard true false void private\n\
                    foo Bar from 42 1_000_000 0xFF 3.14 6.02e23 \"hi\" `t` `a${x}b${y}c` sql`q`\n\
                    ( ) [ ] { } , : _\n\
                    a . b .. c ... d ? e ?. f ?? g | h |> i |?> j || k && l => m == n != o <= p >= q < r > s ! t = u + v - w * x0 / y0 % z0\n";
@@ -1311,8 +1311,8 @@ mod tests {
             K::Extern,
             K::Test,
             K::Panic,
-            K::Assert,
             K::Inspect,
+            K::Discard,
             K::True,
             K::False,
             K::Void,

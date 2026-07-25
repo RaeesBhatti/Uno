@@ -121,6 +121,10 @@ pub enum Code {
     E0412,
     /// Division or remainder by a proven-zero divisor (R-FLOW-REFINE).
     E0413,
+    /// Unused named value binding (R-RELEVANT).
+    E0414,
+    /// Pattern wildcard discards a value (R-RELEVANT — no escape hatch).
+    E0415,
     /// Cycle in the module import graph (§11.3).
     E0501,
     /// Imported module path not found.
@@ -204,6 +208,8 @@ impl Code {
             Code::E0411 => "E0411",
             Code::E0412 => "E0412",
             Code::E0413 => "E0413",
+            Code::E0414 => "E0414",
+            Code::E0415 => "E0415",
             Code::E0501 => "E0501",
             Code::E0502 => "E0502",
             Code::E0601 => "E0601",

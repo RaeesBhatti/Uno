@@ -1,4 +1,5 @@
 function f(unused: Int): Int {
+  discard unused
   let handlers = { onClick: (x: Int) => 0 }
   return if (handlers == handlers) {
     0

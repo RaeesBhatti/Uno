@@ -27,8 +27,10 @@ export function main(): Result<Int, ArithError> {
   let xs = try range(from: 0, to: 10000, acc: [])
   let total = try sum(of: xs, acc: 0)
   // 0..9999 sum = 9999*10000/2 = 49995000
-  assert total == 49995000
-  log.info(message: "tail ok")
+  if (!(total == 49995000)) {
+    panic("assertion failed")
+  }
 
+  log.info(message: "tail ok")
   return Ok(0)
 }

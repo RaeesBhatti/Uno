@@ -140,6 +140,9 @@ export function main(): Int {
   let xs = [1, 2, 3]
   let s = "hi"
   let b = true
+  discard xs
+  discard s
+  discard b
   return 0
 }
 "#,
@@ -157,7 +160,10 @@ fn emit_match_and_option() {
 export function describe(of: Option<Int>): String {
   return match of {
     None => "none",
-    Some(n) => "some",
+    Some(n) => {
+      discard n
+      produce "some"
+    },
   }
 }
 "#,
@@ -279,13 +285,16 @@ export function go(xs: List<Int>): Result<Int, ArithError> { return list.length(
 fn emit_strips_tests() {
     let js = emit_src(
         r#"
-export function f(unused: Int): Int { return 1 }
+export function f(unused: Int): Int {
+  discard unused
+  return 1
+}
 
-test "skipped" { return assert true }
+test "skipped" { return true }
 "#,
     );
     assert!(!js.contains("skipped"), "{js}");
-    assert!(!js.contains("assert true"), "{js}");
+    assert!(!js.contains("return true"), "{js}");
 }
 
 #[test]
@@ -297,9 +306,15 @@ type Opt =
   | Present(Int)
   | Missing
 
-export function origin(unused: Int): Point { return Point(x: 0, y: 0) }
+export function origin(unused: Int): Point {
+  discard unused
+  return Point(x: 0, y: 0)
+}
 
-export function miss(unused: Int): Opt { return Missing }
+export function miss(unused: Int): Opt {
+  discard unused
+  return Missing
+}
 "#,
     );
     // Single-ctor: record (no tag helper shapeCtor with tag) — Point uses record.
@@ -312,6 +327,7 @@ fn emit_record_frozen() {
     let js = emit_src(
         r#"
 export function p(unused: Int): Int {
+  discard unused
   let r = { x: 1, y: 2 }
   return r.x
 }
@@ -329,6 +345,7 @@ import { type OutOfRange } from "ono:core"
 import "ono:u8"
 
 export function go(unused: Int): Result<U8, OutOfRange> {
+  discard unused
   return u8.fromInt(of: 300)
 }
 "#,
@@ -374,7 +391,15 @@ import "ono:log"
 
 export function main(): Int {
   let s = Circle(radius: 2.0)
-  assert match shapes.area(of: s) | Ok(a) => a > 0.0 | Err(_) => false
+  if (!(match shapes.area(of: s) {
+    Ok(a) => a > 0.0,
+    Err(e) => {
+      discard e
+      produce false
+    },
+  })) {
+    panic("assertion failed")
+  }
   log.info(message: "named ok")
   return 0
 }

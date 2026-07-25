@@ -59,7 +59,10 @@ type Opt =
   | None
   | Some(Int)
 
-function f(unused: Int): Opt { return Some(1) }
+function f(unused: Int): Opt {
+  discard unused
+  return Some(1)
+}
 "#,
     );
 }
@@ -73,6 +76,7 @@ fn private_module_let_record_value_ok() {
         r#"
 let point = { x: 1, y: 2 }
 function getX(unused: Int): Int {
+  discard unused
   return point.x
 }
 "#,
@@ -103,6 +107,7 @@ function origin(unused: Int): { x: Int, y: Int } {
 fn e0632_record_as_let_annotation() {
     let src = r#"
 function f(unused: Int): Int {
+  discard unused
   let p: { x: Int } = { x: 1 }
   return p.x
 }
@@ -145,6 +150,7 @@ export function digitValue(ch: String): Option<Int> {
 fn e0632_list_of_records() {
     let src = r#"
 function f(unused: Int): Int {
+  discard unused
   let xs = [{ name: "ana" }]
   return 0
 }
@@ -172,6 +178,7 @@ function getX(of: Point): Int {
   return of.x
 }
 export function origin(unused: Int): Point {
+  discard unused
   return Point(x: 0, y: 0)
 }
 "#,
@@ -184,6 +191,7 @@ export function origin(unused: Int): Point {
 fn e0601_unknown_field_on_record() {
     let src = r#"
 function f(unused: Int): Int {
+  discard unused
   let p = { x: 1, y: 2 }
   return p.z
 }
@@ -208,7 +216,10 @@ function f(xs: List<Int>): List<Int> { return xs.filter(where: (x) => x > 0) }
 #[test]
 fn e0311_unknown_receiver_on_lambda() {
     let src = r#"
-function f(unused: Int): (Int) => Int { return (u) => u.name }
+function f(unused: Int): (Int) => Int {
+  discard unused
+  return (u) => u.name
+}
 "#;
     let cs = codes(src);
     assert!(
@@ -242,7 +253,10 @@ fn e0711_unlabeled_arg_to_declared_function() {
     let src = r#"
 function greet(name: String): String { return name }
 
-function f(unused: Int): String { return greet("hi") }
+function f(unused: Int): String {
+  discard unused
+  return greet("hi")
+}
 "#;
     assert!(has_code(src, Code::E0711), "codes: {:?}", codes(src));
 }
@@ -252,7 +266,10 @@ fn e0712_missing_label() {
     let src = r#"
 function add(left: Int, right: Int): Int { return left + right }
 
-function f(unused: Int): Int { return add(left: 1) }
+function f(unused: Int): Int {
+  discard unused
+  return add(left: 1)
+}
 "#;
     assert!(has_code(src, Code::E0712), "codes: {:?}", codes(src));
 }
@@ -262,7 +279,10 @@ fn e0713_extra_label() {
     let src = r#"
 function add(left: Int, right: Int): Int { return left + right }
 
-function f(unused: Int): Int { return add(left: 1, right: 2, extra: 3) }
+function f(unused: Int): Int {
+  discard unused
+  return add(left: 1, right: 2, extra: 3)
+}
 "#;
     assert!(has_code(src, Code::E0713), "codes: {:?}", codes(src));
 }
@@ -272,7 +292,10 @@ fn e0714_duplicate_label() {
     let src = r#"
 function add(left: Int, right: Int): Int { return left + right }
 
-function f(unused: Int): Int { return add(left: 1, left: 2) }
+function f(unused: Int): Int {
+  discard unused
+  return add(left: 1, left: 2)
+}
 "#;
     assert!(has_code(src, Code::E0714), "codes: {:?}", codes(src));
 }
@@ -284,6 +307,7 @@ fn punning_and_labels_ok() {
 function add(left: Int, right: Int): Result<Int, ArithError> { return left + right }
 
 function f(unused: Int): Result<Int, ArithError> {
+  discard unused
   let left = 1
   let right = 2
   return add(left, right)
@@ -299,6 +323,7 @@ fn operators_int_and_bool() {
     check_ok(
         r#"
 function f(unused: Int): Result<Int, ArithError> {
+  discard unused
   let a = try 1 + try 2 * 3
   let b = a > 0 && true
   return if (!b || false) { produce Ok(1) } else { produce Ok(0) }
@@ -310,7 +335,10 @@ function f(unused: Int): Result<Int, ArithError> {
 #[test]
 fn operator_type_error_int_plus_string() {
     let src = r#"
-function f(unused: Int): Int { return 1 + "x" }
+function f(unused: Int): Int {
+  discard unused
+  return 1 + "x"
+}
 "#;
     let cs = codes(src);
     assert!(
@@ -338,7 +366,10 @@ function toInt(id: UserId): Int { return id.val }
 fn e0633_type_equation_to_int_rejected() {
     let src = r#"
 type UserId = Int
-function f(unused: Int): Int { return 0 }
+function f(unused: Int): Int {
+  discard unused
+  return 0
+}
 "#;
     assert!(has_code(src, Code::E0633), "codes: {:?}", codes(src));
 }
@@ -358,7 +389,10 @@ function id(h: Handle): Handle { return h }
 #[test]
 fn e0300_unbound_value() {
     let src = r#"
-function f(unused: Int): Int { return missing }
+function f(unused: Int): Int {
+  discard unused
+  return missing
+}
 "#;
     assert!(has_code(src, Code::E0300), "codes: {:?}", codes(src));
 }
@@ -535,7 +569,7 @@ fn multi_file_import_cycle_is_e0501() {
 
 #[test]
 fn simple_module_let_int_ok() {
-    check_ok("let x = 1\n");
+    check_ok("export let x = 1\n");
 }
 
 #[test]
@@ -545,7 +579,10 @@ fn call_protocol_recorded_for_declared_call() {
         r#"
 function add(left: Int, right: Int): Result<Int, ArithError> { return left + right }
 
-function f(unused: Int): Result<Int, ArithError> { return add(right: 2, left: 1) }
+function f(unused: Int): Result<Int, ArithError> {
+  discard unused
+  return add(right: 2, left: 1)
+}
 "#,
     );
     assert!(
@@ -616,7 +653,10 @@ function greet(name: String): String { return "hello " + name + "!" }
 #[test]
 fn string_plus_int_is_error() {
     let src = r#"
-function bad(unused: Int): String { return "n=" + 1 }
+function bad(unused: Int): String {
+  discard unused
+  return "n=" + 1
+}
 "#;
     assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
 }
@@ -624,7 +664,10 @@ function bad(unused: Int): String { return "n=" + 1 }
 #[test]
 fn string_minus_string_is_error() {
     let src = r#"
-function bad(unused: Int): String { return "a" - "b" }
+function bad(unused: Int): String {
+  discard unused
+  return "a" - "b"
+}
 "#;
     assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
 }
@@ -1072,6 +1115,7 @@ fn div_by_literal_zero_is_ok_result() {
     check_ok(
         r#"
 function f(unused: Int): Result<Int, ArithError> {
+  discard unused
   return 12 / 0
 }
 "#,
@@ -1094,6 +1138,7 @@ fn rem_by_literal_zero_is_ok_result() {
     check_ok(
         r#"
 function f(unused: Int): Result<Int, ArithError> {
+  discard unused
   return 12 % 0
 }
 "#,
@@ -1105,6 +1150,7 @@ fn div_by_nonzero_literal_ok() {
     check_ok(
         r#"
 function f(unused: Int): Result<Int, ArithError> {
+  discard unused
   return 12 / 3
 }
 "#,
@@ -1131,6 +1177,7 @@ fn float_div_by_literal_zero_is_ok_result() {
     check_ok(
         r#"
 function f(unused: Int): Result<Float, ArithError> {
+  discard unused
   return 1.0 / 0.0
 }
 "#,
@@ -1167,6 +1214,7 @@ fn float_div_nonzero_literal_ok() {
     check_ok(
         r#"
 function f(unused: Int): Result<Float, ArithError> {
+  discard unused
   return 12.0 / 3.0
 }
 "#,
@@ -1180,6 +1228,7 @@ fn u8_add_yields_result_u8() {
     check_ok(
         r#"
 function f(unused: Int): Result<U8, ArithError> {
+  discard unused
   let a: U8 = 200
   let b: U8 = 100
   return a + b
@@ -1193,6 +1242,7 @@ fn u8_div_by_nonzero_literal_ok() {
     check_ok(
         r#"
 function f(unused: Int): Result<Int, ArithError> {
+  discard unused
   let a: U8 = 12
   return a / 3
 }
@@ -1257,6 +1307,7 @@ fn u8_sum_assignable_to_result_u8() {
     check_ok(
         r#"
 function f(unused: Int): Result<U8, ArithError> {
+  discard unused
   let a: U8 = 10
   let b: U8 = 20
   return a + b
@@ -1389,8 +1440,11 @@ import "ono:record"
 export function main(): Option<Int> {
   let r = { a: 1, b: 2 }
   let k = "a"
-  assert record.has(of: r, key: k)
+  if (!record.has(of: r, key: k)) {
+    panic("assertion failed")
+  }
   let viaIndex = r[k]
+  discard viaIndex
   return record.get(of: r, key: "b")
 }
 "#,
@@ -1433,9 +1487,14 @@ export function main(): Option<Int> {
   let r = { a: 1, b: 2 }
   let i: Int = 0
   let u: U8 = 1
-  assert !record.has(of: r, key: i)
-  assert !record.has(of: r, key: u)
+  if (record.has(of: r, key: i)) {
+    panic("assertion failed")
+  }
+  if (record.has(of: r, key: u)) {
+    panic("assertion failed")
+  }
   let viaIndex = r[i]
+  discard viaIndex
   return record.get(of: r, key: u)
 }
 "#,

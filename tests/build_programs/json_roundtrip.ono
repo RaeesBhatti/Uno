@@ -9,10 +9,12 @@ export function main(): Int {
   return match parsed {
     Ok(v) => {
       let s = json.stringify(of: v)
-      assert s == "[1,2,3]"
+      if (!(s == "[1,2,3]")) {
+        panic("assertion failed")
+      }
 
       produce 0
     },
-    Err(_) => panic("json parse failed"),
+    Err(e) => panic("json parse failed: " + inspect(e)),
   }
 }

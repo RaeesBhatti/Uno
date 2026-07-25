@@ -567,7 +567,7 @@ impl<'a> Parser<'a> {
             TokenKind::LBrace => self.record_or_block(),
             TokenKind::Return => self.return_expr(),
             TokenKind::Produce => self.produce_expr(),
-            TokenKind::Assert => self.assert_expr(),
+            TokenKind::Discard => self.discard_expr(),
             TokenKind::Panic => self.panic_or_inspect_expr(true),
             TokenKind::Inspect => self.panic_or_inspect_expr(false),
             TokenKind::If => self.if_expr(),
@@ -645,13 +645,21 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `assert e` — full `expr_bp(0)` operand (R-M2-25).
-    fn assert_expr(&mut self) -> PResult<Expr> {
-        let start = self.bump().span; // `assert`
+    /// `discard e` — mark value intentionally unused (R-RELEVANT). Full operand.
+    fn discard_expr(&mut self) -> PResult<Expr> {
+        let start = self.bump().span; // `discard`
+        if is_bare_return_follower(&self.peek().kind) {
+            return Err(self.error(
+                Code::E0025,
+                start,
+                "discard requires an operand".into(),
+                Some("`discard` needs an operand expression".into()),
+            ));
+        }
         let operand = self.expr_bp(0)?;
         Ok(Expr {
             span: span_join(start, operand.span),
-            kind: ExprKind::Assert(Box::new(operand)),
+            kind: ExprKind::Discard(Box::new(operand)),
         })
     }
 
@@ -1650,7 +1658,7 @@ fn can_start_expr(kind: &TokenKind) -> bool {
             | TokenKind::Match
             | TokenKind::Async
             | TokenKind::Panic
-            | TokenKind::Assert
+            | TokenKind::Discard
             | TokenKind::Inspect
             | TokenKind::TemplateHead(_)
             | TokenKind::TemplateComplete(_)
@@ -1877,21 +1885,11 @@ mod tests {
             other => panic!("expected Return, got {other:?}"),
         }
 
-        // `assert x == 1` = Assert(Eq(...))
-        let e = expr_of("assert x == 1");
+        // `discard x` = Discard(Var)
+        let e = expr_of("discard x");
         match &e.kind {
-            ExprKind::Assert(inner) => match &inner.kind {
-                ExprKind::Binary {
-                    op: BinaryOp::Eq,
-                    lhs,
-                    rhs,
-                } => {
-                    assert_var(lhs, "x");
-                    assert_int(rhs, 1);
-                }
-                other => panic!("expected Eq, got {other:?}"),
-            },
-            other => panic!("expected Assert, got {other:?}"),
+            ExprKind::Discard(inner) => assert_var(inner, "x"),
+            other => panic!("expected Discard, got {other:?}"),
         }
 
         // `panic(msg)` / `inspect(user)`

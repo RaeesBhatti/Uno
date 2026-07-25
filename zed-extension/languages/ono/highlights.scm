@@ -45,8 +45,8 @@
   "extern"
   "test"
   "panic"
-  "assert"
   "inspect"
+  "discard"
 ] @keyword
 
 [
@@ -73,11 +73,11 @@
   "async"
   "await"
   "try"
+  "discard"
 ] @keyword.control
 
 [
   "panic"
-  "assert"
   "inspect"
 ] @keyword.exception
 
@@ -218,7 +218,7 @@
 (map_entry value: (type_identifier) @constant)
 (block (type_identifier) @constant)
 (if_expression condition: (type_identifier) @constant)
-(assert_expression argument: (type_identifier) @constant)
+(discard_expression argument: (type_identifier) @constant)
 (panic_expression argument: (type_identifier) @constant)
 (inspect_expression argument: (type_identifier) @constant)
 (lambda_expression body: (type_identifier) @constant)

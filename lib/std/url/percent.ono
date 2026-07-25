@@ -655,6 +655,3 @@ function asciiLowerFrom(text: String, from: Int, acc: String): Result<String, Ar
   return asciiLowerFrom(text, from: try from + 1, acc: acc + asciiLowerChar(ch))
 }
 
-function asciiByteToCharUnchecked(byte: Int): String {
-  return match asciiByteToCharTable[byte] | Some(c) => c | None => "?"
-}

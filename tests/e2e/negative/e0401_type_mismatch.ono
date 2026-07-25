@@ -1,4 +1,5 @@
 function f(unused: Int): Int {
+  discard unused
   let x: Int = "no"
   return x
 }

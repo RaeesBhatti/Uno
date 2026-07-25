@@ -12,9 +12,14 @@ function seatsOf(p: Plan): Int {
 }
 
 export function main(): Int {
-  assert seatsOf(p: Free) == 0
-  assert seatsOf(p: Pro(seats: 5)) == 5
-  log.info(message: "adt match ok")
+  if (!(seatsOf(p: Free) == 0)) {
+    panic("assertion failed")
+  }
 
+  if (!(seatsOf(p: Pro(seats: 5)) == 5)) {
+    panic("assertion failed")
+  }
+
+  log.info(message: "adt match ok")
   return 0
 }

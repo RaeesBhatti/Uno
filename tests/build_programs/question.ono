@@ -12,22 +12,31 @@ function pipeline(flag: Bool): Result<Int, String> {
   let x = try mayFail(flag)
   return match x + 1 {
     Ok(v) => Ok(v),
-    Err(_) => Err("arith"),
+    Err(e) => {
+      discard e
+      produce Err("arith")
+    },
   }
 }
 
 export function main(): Int {
   match pipeline(flag: true) {
     Ok(n) => {
-      assert n == 43
+      if (!(n == 43)) {
+        panic("assertion failed")
+      }
+
       produce 0
     },
-    Err(_) => panic("expected Ok"),
+    Err(e) => panic("expected Ok: " + inspect(e)),
   }
   match pipeline(flag: false) {
-    Ok(_) => panic("expected Err"),
+    Ok(v) => panic("expected Err: " + inspect(v)),
     Err(e) => {
-      assert e == "nope"
+      if (!(e == "nope")) {
+        panic("assertion failed")
+      }
+
       produce 0
     },
   }

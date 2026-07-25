@@ -148,7 +148,10 @@ function specialScheme(scheme: String): Option<String> {
 /// True path-separator character under the scheme's rules, as Some(c).
 function pathSepChar(c: String, scheme: String): Option<String> {
   return match specialScheme(scheme) {
-    Some(_) => c == "/" || c == "\\" ? Some(c) : None,
+    Some(hit) => {
+      discard hit
+      produce c == "/" || c == "\\" ? Some(c) : None
+    },
     None => c == "/" ? Some(c) : None,
   }
 }
@@ -279,7 +282,10 @@ function failArith(p: Parser): Parser {
 
 function advance(p: Parser): Parser {
   return match p.pointer + 1 {
-    Err(_) => failArith(p),
+    Err(noted) => {
+      discard noted
+      produce failArith(p)
+    },
     Ok(next) => Parser(
       input: p.input,
       pointer: next,
@@ -378,7 +384,10 @@ function step(p: Parser, c: String): Parser {
     Query => stepQuery(p, c),
     Fragment => stepFragment(p, c),
     Finished => p,
-    Fail(e) => p,
+    Fail(e) => {
+      discard e
+      produce p
+    },
   }
 }
 
@@ -401,7 +410,10 @@ function stepScheme(p: Parser, c: String): Parser {
   return match percent.asciiAlphaLower(ch: c) {
     Some(lower) => p |> withBuffer(buffer: p.buffer + lower) |> advance,
     None => match percent.digitValue(ch: c) {
-      Some(_) => p |> withBuffer(buffer: p.buffer + c) |> advance,
+      Some(seen) => {
+        discard seen
+        produce p
+      }|> withBuffer(buffer: p.buffer + c) |> advance,
       None => {
         if (c == "+" || c == "-" || c == ".") {
           produce p |> withBuffer(buffer: p.buffer + c) |> advance
@@ -416,7 +428,9 @@ function stepScheme(p: Parser, c: String): Parser {
           }
 
           produce match specialScheme(scheme) {
-            Some(_) => match p.base {
+            Some(payload) => {
+              discard payload
+              produce match p.base {
               Some(baseUrl) => {
                 if (baseUrl.scheme == scheme) {
                   produce p1 |> withState(state: SpecialRelativeOrAuthority) |> advance
@@ -425,14 +439,19 @@ function stepScheme(p: Parser, c: String): Parser {
                 produce p1 |> withState(state: SpecialAuthoritySlashes) |> advance
               },
               None => p1 |> withState(state: SpecialAuthoritySlashes) |> advance,
+            }
             },
             None => match peekAfter(p: p1, n: 1) {
-              Err(_) => failArith(p: p1),
+              Err(discarded) => {
+                discard discarded
+                produce failArith(p: p1)
+              },
               Ok(Some("/")) => {
                 let p2 = p1 |> withState(state: PathOrAuthority)
                 produce p2 |> advance |> advance
               },
-              Ok(_) => {
+              Ok(hit) => {
+                discard hit
                 let url2 = setPath(url: p1.url, path: PathOpaque(""))
                 produce p1 |> withUrl(url: url2) |> withState(state: OpaquePath) |> advance
               },
@@ -465,7 +484,9 @@ function stepNoScheme(p: Parser, c: String): Parser {
   return match p.base {
     None => withState(p, state: Fail(UrlMissingScheme)),
     Some(baseUrl) => match baseUrl.path {
-      PathOpaque(_) => if (c == "#") {
+      PathOpaque(noted) => {
+        discard noted
+        produce if (c == "#") {
         let url1 = Url(
           scheme: baseUrl.scheme,
           username: "",
@@ -482,8 +503,10 @@ function stepNoScheme(p: Parser, c: String): Parser {
           p,
           state: Fail(UrlParseFailure(message: "missing-scheme-non-relative-URL")),
         )
+      }
       },
-      PathList(_) => {
+      PathList(seen) => {
+        discard seen
         if (baseUrl.scheme == "file") {
           produce p |> withState(state: File) |> step(c)
         }
@@ -497,9 +520,15 @@ function stepNoScheme(p: Parser, c: String): Parser {
 function stepSpecialRelativeOrAuthority(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Err(_) => failArith(p),
+      Err(payload) => {
+        discard payload
+        produce failArith(p)
+      },
       Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
-      Ok(_) => p |> withState(state: Relative) |> step(c),
+      Ok(discarded) => {
+        discard discarded
+        produce p
+      }|> withState(state: Relative) |> step(c),
     }
   }
 
@@ -566,7 +595,8 @@ function stepRelative(p: Parser, c: String): Parser {
       }
 
       produce match pathSepChar(c, scheme: baseUrl.scheme) {
-        Some(_) => {
+        Some(hit) => {
+          discard hit
           // only `\` for special schemes reaches here ( `/` handled above)
           produce p |> withUrl(url: url0) |> withState(state: RelativeSlash) |> advance
         },
@@ -594,7 +624,10 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
     None => withState(p, state: Fail(UrlParseFailure(message: "relative-without-base"))),
     Some(baseUrl) => {
       produce match pathSepChar(c, scheme: baseUrl.scheme) {
-        Some(_) => { produce p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance },
+        Some(noted) => {
+          discard noted
+          produce p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance
+        },
         None => {
           let url1 = Url(
             scheme: baseUrl.scheme,
@@ -619,9 +652,15 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
 function stepSpecialAuthoritySlashes(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Err(_) => failArith(p),
+      Err(seen) => {
+        discard seen
+        produce failArith(p)
+      },
       Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
-      Ok(_) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c),
+      Ok(payload) => {
+        discard payload
+        produce p
+      }|> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c),
     }
   }
 
@@ -659,7 +698,10 @@ function stepAuthority(p: Parser, c: String): Parser {
   }
 
   return match pathSepChar(c, scheme: p.url.scheme) {
-    Some(_) => authorityDelimiter(p),
+    Some(discarded) => {
+      discard discarded
+      produce authorityDelimiter(p)
+    },
     None => p |> withBuffer(buffer: p.buffer + c) |> advance,
   }
 }
@@ -697,7 +739,10 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
   }
 
   return match from + 1 {
-    Err(_) => failArith(p),
+    Err(hit) => {
+      discard hit
+      produce failArith(p)
+    },
     Ok(nextFrom) => {
       let ch = string.slice(of: p.buffer, from, to: nextFrom)
       if (ch == ":" && !p.passwordTokenSeen) {
@@ -711,7 +756,10 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
       }
 
       produce match percent.percentEncode(input: ch, set: EncodeUserinfo) {
-        Err(_) => failArith(p),
+        Err(noted) => {
+          discard noted
+          produce failArith(p)
+        },
         Ok(encoded) => {
           if (p.passwordTokenSeen) {
             produce applyUserinfoFrom(p, from: nextFrom, username, password: password + encoded)
@@ -725,7 +773,10 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
 }
 function rewindBy(p: Parser, n: Int): Parser {
   return match p.pointer - n {
-    Err(_) => failArith(p),
+    Err(seen) => {
+      discard seen
+      produce failArith(p)
+    },
     Ok(ptr) => Parser(
       input: p.input,
       pointer: ptr,
@@ -763,7 +814,10 @@ function stepHost(p: Parser, c: String): Parser {
   }
 
   return match pathSepChar(c, scheme: p.url.scheme) {
-    Some(_) => hostDelimiter(p, c),
+    Some(payload) => {
+      discard payload
+      produce hostDelimiter(p, c)
+    },
     None => {
       let inside = if (c == "[") {
         produce true
@@ -788,7 +842,8 @@ function stepHost(p: Parser, c: String): Parser {
 
 function hostDelimiter(p: Parser, c: String): Parser {
   return match specialScheme(scheme: p.url.scheme) {
-    Some(_) => {
+    Some(discarded) => {
+      discard discarded
       if (string.length(of: p.buffer) == 0) {
         produce withState(p, state: Fail(UrlHostMissing))
       }
@@ -813,25 +868,37 @@ function finishHostBuffer(p: Parser, c: String): Parser {
 
 function parseHostBuffer(buffer: String, scheme: String): Result<Host, UrlError> {
   let mode = match specialScheme(scheme) {
-    Some(_) => DomainMode,
+    Some(hit) => {
+      discard hit
+      produce DomainMode
+    },
     None => OpaqueMode,
   }
   return match host.parse(input: buffer, mode) {
     Ok(h) => Ok(h),
-    Err(_) => Err(UrlInvalidHost),
+    Err(noted) => {
+      discard noted
+      produce Err(UrlInvalidHost)
+    },
   }
 }
 
 function stepPort(p: Parser, c: String): Parser {
   return match percent.digitValue(ch: c) {
-    Some(_) => p |> withBuffer(buffer: p.buffer + c) |> advance,
+    Some(seen) => {
+      discard seen
+      produce p
+    }|> withBuffer(buffer: p.buffer + c) |> advance,
     None => {
       if (c == "" || c == "?" || c == "#") {
         produce portDelimiter(p, c)
       }
 
       produce match pathSepChar(c, scheme: p.url.scheme) {
-        Some(_) => portDelimiter(p, c),
+        Some(payload) => {
+          discard payload
+          produce portDelimiter(p, c)
+        },
         None => withState(p, state: Fail(UrlParseFailure(message: "port-invalid"))),
       }
     },
@@ -841,7 +908,10 @@ function stepPort(p: Parser, c: String): Parser {
 function portDelimiter(p: Parser, c: String): Parser {
   if (string.length(of: p.buffer) != 0) {
     return match parsePortNumber(text: p.buffer) {
-      Err(_) => failArith(p),
+      Err(discarded) => {
+        discard discarded
+        produce failArith(p)
+      },
       Ok(None) => withState(p, state: Fail(UrlPortOutOfRange)),
       Ok(Some(port)) => {
         let portOpt = match defaultPort(scheme: p.url.scheme) {
@@ -938,7 +1008,10 @@ function stepFileHost(p: Parser, c: String): Parser {
     }
 
     return match host.parse(input: p.buffer, mode: DomainMode) {
-      Err(_) => withState(p, state: Fail(UrlInvalidHost)),
+      Err(hit) => {
+        discard hit
+        produce withState(p, state: Fail(UrlInvalidHost))
+      },
       Ok(parsedHost) => {
         let host1 = match parsedHost {
           Domain("localhost") => Empty,
@@ -960,7 +1033,8 @@ function stepFileHost(p: Parser, c: String): Parser {
 
 function stepPathStart(p: Parser, c: String): Parser {
   return match specialScheme(scheme: p.url.scheme) {
-    Some(_) => {
+    Some(noted) => {
+      discard noted
       if (c == "/" || c == "\\") {
         produce p |> withState(state: Path) |> advance
       }
@@ -997,9 +1071,15 @@ function stepPath(p: Parser, c: String): Parser {
   }
 
   return match pathSepChar(c, scheme: p.url.scheme) {
-    Some(_) => pathDelimiter(p, c),
+    Some(seen) => {
+      discard seen
+      produce pathDelimiter(p, c)
+    },
     None => match percent.percentEncode(input: c, set: EncodePath) {
-      Err(_) => failArith(p),
+      Err(payload) => {
+        discard payload
+        produce failArith(p)
+      },
       Ok(encoded) => p |> withBuffer(buffer: p.buffer + encoded) |> advance,
     },
   }
@@ -1008,7 +1088,10 @@ function pathDelimiter(p: Parser, c: String): Parser {
   // flush buffer as segment
   let p1 = flushPathSegment(p)
   return match pathSepChar(c, scheme: p1.url.scheme) {
-    Some(_) => p1 |> withBuffer(buffer: "") |> advance,
+    Some(discarded) => {
+      discard discarded
+      produce p1
+    }|> withBuffer(buffer: "") |> advance,
     None => {
       if (c == "?") {
         let url1 = setQuery(url: p1.url, query: Some(""))
@@ -1056,7 +1139,10 @@ function pathSegmentKind(seg: String): Result<PathSegmentKind, ArithError> {
 function flushPathSegment(p: Parser): Parser {
   let seg = p.buffer
   return match pathSegmentKind(seg) {
-    Err(_) => failArith(p),
+    Err(hit) => {
+      discard hit
+      produce failArith(p)
+    },
     Ok(DoubleDot) => {
       // Empty PathList after shorten serializes as `/` for special schemes
       // (see serializePathList); no phantom "" segment.
@@ -1067,7 +1153,8 @@ function flushPathSegment(p: Parser): Parser {
       // Single-dot is a no-op on the path list; empty still serializes as `/`.
       produce withUrl(p, url: setPath(url: p.url, path: p.url.path))
     },
-    Ok(LiteralSegment(_)) => {
+    Ok(LiteralSegment(nestedNoted)) => {
+      discard nestedNoted
       // Use original seg (not lowercased) for storage.
       let path1 = appendSegment(path: p.url.path, seg)
       produce withUrl(p, url: setPath(url: p.url, path: path1))
@@ -1083,7 +1170,10 @@ function shortenPath(path: Path): Path {
 
 function appendSegment(path: Path, seg: String): Path {
   return match path {
-    PathOpaque(_) => PathList([seg]),
+    PathOpaque(noted) => {
+      discard noted
+      produce PathList([seg])
+    },
     PathList(segs) => PathList(list.append(item: seg, onto: segs)),
   }
 }
@@ -1091,7 +1181,10 @@ function appendSegment(path: Path, seg: String): Path {
 function dropLast(items: List<String>): List<String> {
   return match items {
     [] => [],
-    [_] => [],
+    [only] => {
+      discard only
+      produce []
+    },
     [h, ...rest] => list.prepend(item: h, onto: dropLast(items: rest)),
   }
 }
@@ -1112,11 +1205,17 @@ function stepOpaquePath(p: Parser, c: String): Parser {
   }
 
   return match percent.percentEncode(input: c, set: EncodeC0) {
-    Err(_) => failArith(p),
+    Err(seen) => {
+      discard seen
+      produce failArith(p)
+    },
     Ok(encoded) => {
       let path1 = match p.url.path {
         PathOpaque(s) => PathOpaque(s + encoded),
-        PathList(_) => PathOpaque(encoded),
+        PathList(payload) => {
+          discard payload
+          produce PathOpaque(encoded)
+        },
       }
       produce p |> withUrl(url: setPath(url: p.url, path: path1)) |> advance
     },
@@ -1126,7 +1225,10 @@ function stepQuery(p: Parser, c: String): Parser {
   if (c == "" || c == "#") {
     let set = queryEncodeSet(scheme: p.url.scheme)
     return match percent.percentEncode(input: p.buffer, set) {
-      Err(_) => failArith(p),
+      Err(discarded) => {
+        discard discarded
+        produce failArith(p)
+      },
       Ok(encoded) => {
         let url1 = setQuery(url: p.url, query: Some(encoded))
         let p1 = p |> withUrl(url: url1) |> withBuffer(buffer: "")
@@ -1145,7 +1247,10 @@ function stepQuery(p: Parser, c: String): Parser {
 function stepFragment(p: Parser, c: String): Parser {
   if (c == "") {
     return match percent.percentEncode(input: p.buffer, set: EncodeFragment) {
-      Err(_) => failArith(p),
+      Err(hit) => {
+        discard hit
+        produce failArith(p)
+      },
       Ok(encoded) => {
         let url1 = setFragment(url: p.url, fragment: Some(encoded))
         produce p |> withUrl(url: url1) |> withState(state: Finished)
@@ -1277,7 +1382,8 @@ function appendPathSerial(out: String, url: Url, hostNull: Bool): Result<String,
           let path = try serializePathList(segs, scheme: url.scheme)
           produce Ok(out + path)
         },
-        Some(_) => {
+        Some(noted) => {
+          discard noted
           let path = try serializePathList(segs, scheme: url.scheme)
           produce Ok(out + path)
         },
@@ -1288,7 +1394,10 @@ function appendPathSerial(out: String, url: Url, hostNull: Bool): Result<String,
 function serializePathList(segs: List<String>, scheme: String): Result<String, ArithError> {
   let n = try list.length(of: segs)
   if (n == 0) {
-    return Ok(match specialScheme(scheme) | Some(_) => "/" | None => "")
+    return Ok(match specialScheme(scheme) | Some(seen) => {
+          discard seen
+          produce "/"
+        }| None => "")
   }
 
   return Ok(serializePathFrom(segs, acc: ""))
@@ -1321,7 +1430,10 @@ function parseOriginForm(target: String): Result<RequestTarget, UrlError> {
       let path = try originFormPath(path: target)
       // Normalize path via a synthetic absolute parse; fail closed on error.
       produce match parseAbsolute(input: "http://_placeholder.invalid" + path) {
-        Err(_) => Err(UrlInvalidRequestTarget),
+        Err(payload) => {
+          discard payload
+          produce Err(UrlInvalidRequestTarget)
+        },
         Ok(url) => {
           let p = try pathname(url) |> result.mapErr(to: toUrlArith)
           produce Ok(RequestTarget(path: p, query: ""))
@@ -1335,7 +1447,10 @@ function parseOriginForm(target: String): Result<RequestTarget, UrlError> {
       let path = try originFormPath(path: pathPart)
 
       produce match parseAbsolute(input: "http://_placeholder.invalid" + path + "?" + queryPart) {
-        Err(_) => Err(UrlInvalidRequestTarget),
+        Err(discarded) => {
+          discard discarded
+          produce Err(UrlInvalidRequestTarget)
+        },
         Ok(url) => {
           let qOut = match url.query | None => "" | Some(s) => s
           let p = try pathname(url) |> result.mapErr(to: toUrlArith)

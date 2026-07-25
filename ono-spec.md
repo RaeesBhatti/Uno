@@ -231,11 +231,11 @@ directly after `{` in expression position is a record field.)
 
 ```
 let function type export import from as if else match return
-async await extern test panic assert inspect true false
+async await extern test panic inspect discard true false
 ```
 
 `from` is contextual: reserved only inside `import` forms; elsewhere it is an
-ordinary identifier. `panic`, `assert`, and `inspect` are **keyword
+ordinary identifier. `panic` and `inspect` are **keyword
 expression-forms** with call-like syntax (§7.4, §10.3), not stdlib functions —
 their operands are exempt from the labeling rule the way operator operands are.
 
@@ -933,8 +933,8 @@ stages are a deliberate, documented cost (no type classes ⇒ no `From`).
 ### 7.4 Panics
 
 `panic("message")` (a keyword expression-form of type `Never`) aborts the program
-with a stack trace; `assert cond` is sugar for `if (!cond) { panic("assertion
-failed: <source text>") }` and is kept in production builds. Panics are for bugs:
+with a stack trace. There is no `assert` keyword — write an explicit
+`if (!cond) { panic("…") }` when a condition must hold. Panics are for bugs:
 
 - **language-level**: Int overflow, `/`/`%` by zero, `StackExhausted` (§5.4),
   undeclared extern throws (§12.3 — the bug is the binding's);
@@ -1320,18 +1320,17 @@ Conventions (normative):
 ```ts
 test "sorting is stable" {
   let out = sample |> list.sortBy(key: byAge)
-  assert list.map(of: out, transform: (u) => u.name) == ["ana", "bo", "cy"]
+  // check: list.map(of: out, transform: (u) => u.name) == ["ana", "bo", "cy"]
 }
 ```
 
 A `test` block is checked like `main`: any coherent success payload
 `() => T` / `Result<T, E>` / `Task<T, E>` (async); every path must `return`.
 `?` and `return` target the block. A test **fails on panic or on an `Err`
-result/completion**, printed via `inspect`. When `assert x == y` is rejected
-because the type is incomparable (§10.1), the error suggests comparing a
-projection. `assert` on a comparison is typed as the left operand (pass-through).
-Test blocks live next to code, are stripped from non-test builds, and run under
-`ono test`.
+result/completion**, printed via `inspect`. Prefer explicit
+`if (!(x == y)) { panic("…") }` (or a `return` of a `Result`) over hidden
+checks. Test blocks live next to code, are stripped from non-test builds, and
+run under `ono test`.
 
 ---
 
@@ -1512,7 +1511,7 @@ test "inactive users are excluded" {
   let out = [Row(name: "ana", active: true), Row(name: "bo", active: false)]
     |> list.filter(where: (u) => if (u.active) { Some(u) } else { None })
     |> list.map(transform: (u) => u.name)
-  assert out == ["ana"]
+  // check: out == ["ana"]
 }
 ```
 
@@ -1530,5 +1529,5 @@ terminates its binding (§4.3, §7.2); every dot in the program reads a field �
 rule forces their name** — `Row` — and `decode.shape` targets it (§3.2 R2,
 §12.1); the test fixture is a `List<Row>` for the same reason; lambdas are
 typed by the signatures of the functions receiving them (§6.2); `main` matches
-§8.5; the test block returns a real success payload; `assert` compares comparable
-types (§13.1, §10.1).
+§8.5; the test block returns a real success payload; equality checks use
+comparable types (§13.1, §10.1).

@@ -29,8 +29,9 @@ pub enum TokenKind {
     Extern,
     Test,
     Panic,
-    Assert,
     Inspect,
+    /// Intentionally discard a value under R-RELEVANT (`discard e`).
+    Discard,
     True,
     False,
     /// Unit type and sole unit value (`void`). R-VOID.
@@ -171,8 +172,8 @@ pub(crate) fn keyword(ident: &str) -> Option<TokenKind> {
         "extern" => TokenKind::Extern,
         "test" => TokenKind::Test,
         "panic" => TokenKind::Panic,
-        "assert" => TokenKind::Assert,
         "inspect" => TokenKind::Inspect,
+        "discard" => TokenKind::Discard,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "void" => TokenKind::Void,

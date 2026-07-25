@@ -1,4 +1,5 @@
 function f(unused: Int): Int {
+  discard unused
   if (c) {
     1
   }

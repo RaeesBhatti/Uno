@@ -88,7 +88,7 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
                 | ExprKind::Lambda { .. }
                 | ExprKind::Return(_)
                 | ExprKind::Produce(_)
-                | ExprKind::Assert(_)
+                | ExprKind::Discard(_)
         ),
         ParentCtx::Postfix => matches!(
             expr.kind,
@@ -100,16 +100,16 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
                 | ExprKind::Await(_)
                 | ExprKind::Return(_)
                 | ExprKind::Produce(_)
-                | ExprKind::Assert(_)
+                | ExprKind::Discard(_)
         ),
         // R-TRY: `try` takes a full expression operand (pipes stay bare).
-        // return/assert as try operands need groups so they don't swallow the rest.
+        // return as try operands need groups so they don't swallow the rest.
         ParentCtx::PropagateInner => matches!(
             expr.kind,
             ExprKind::Lambda { .. }
                 | ExprKind::Return(_)
                 | ExprKind::Produce(_)
-                | ExprKind::Assert(_)
+                | ExprKind::Discard(_)
         ),
         ParentCtx::PipeLeft | ParentCtx::PipeRight => match &expr.kind {
             ExprKind::Binary { op, .. } => {
@@ -125,7 +125,7 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
             ExprKind::Lambda { .. }
             | ExprKind::Return(_)
             | ExprKind::Produce(_)
-            | ExprKind::Assert(_) => true,
+            | ExprKind::Discard(_) => true,
             _ => false,
         },
         ParentCtx::BinLeft(parent_op) => {
@@ -166,9 +166,11 @@ fn bin_operand_needs_paren(expr: &Expr, parent_op: BinaryOp, side: OperandSide) 
         // group on the right for the same reason when printing Try as the
         // binary operand.
         ExprKind::Propagate(_) => true,
-        // R-M2-25: return/assert capture a full lowest-precedence operand.
+        // R-M2-25: return capture a full lowest-precedence operand.
         // Without groups, `(return a) + b` would reparse as `return (a + b)`.
-        ExprKind::Return(_) | ExprKind::Produce(_) | ExprKind::Assert(_) => true,
+        ExprKind::Return(_) | ExprKind::Produce(_) | ExprKind::Discard(_) => {
+            true
+        }
         // Pipe and lambda bind more loosely / cannot stand bare as binary
         // operands. If/match are primary expressions whose closing blocks
         // delimit them — no synthesized groups (R-M3-9).
@@ -1686,8 +1688,9 @@ impl<'a> Printer<'a> {
                 self.push_str("panic")?;
                 self.emit_paren_operand("panic", expr, inner)?;
             }
-            ExprKind::Assert(inner) => {
-                self.push_str("assert")?;
+
+            ExprKind::Discard(inner) => {
+                self.push_str("discard")?;
                 self.emit_keyword_operand_gap(expr.span.start, inner, ParentCtx::Root)?;
             }
             ExprKind::Inspect(inner) => {
@@ -1761,7 +1764,7 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
-    /// Trivia between a keyword (`await`/`return`/`assert`) and its operand.
+    /// Trivia between a keyword (`await`/`return`) and its operand.
     fn emit_keyword_operand_gap(
         &mut self,
         kw_start: u32,
@@ -2344,15 +2347,14 @@ impl<'a> Printer<'a> {
                 "produce",
             )
             .unwrap_or(expr.span.start),
-            ExprKind::Assert(inner) => find_spelling_offset(
+            ExprKind::Discard(inner) => find_spelling_offset(
                 self.file.text(),
                 expr.span.start,
                 inner.span.start,
-                "assert",
+                "discard",
             )
             .unwrap_or(expr.span.start),
             ExprKind::If(i) => {
-                // `if` keyword at group interior start for a grouped if-expr.
                 find_spelling_offset(self.file.text(), expr.span.start, i.cond.span.start, "if")
                     .unwrap_or(i.cond.span.start)
             }
@@ -2454,7 +2456,7 @@ impl<'a> Printer<'a> {
             | ExprKind::Await(inner)
             | ExprKind::Return(inner)
             | ExprKind::Produce(inner)
-            | ExprKind::Assert(inner) => inner.span.end,
+            | ExprKind::Discard(inner) => inner.span.end,
             ExprKind::Field { name, .. } | ExprKind::OptField { name, .. } => name.span.end,
             ExprKind::Index { index, .. } => index.span.end.saturating_add(1), // `]`
             ExprKind::If(i) => {

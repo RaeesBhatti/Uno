@@ -1227,8 +1227,8 @@ fn kind_eq_payload_free(a: &TokenKind, b: &TokenKind) -> bool {
                 | TokenKind::Extern
                 | TokenKind::Test
                 | TokenKind::Panic
-                | TokenKind::Assert
                 | TokenKind::Inspect
+                | TokenKind::Discard
                 | TokenKind::True
                 | TokenKind::False
                 | TokenKind::Void
@@ -1318,8 +1318,8 @@ fn describe_kind(kind: &TokenKind) -> String {
         TokenKind::Extern => "`extern`".into(),
         TokenKind::Test => "`test`".into(),
         TokenKind::Panic => "`panic`".into(),
-        TokenKind::Assert => "`assert`".into(),
         TokenKind::Inspect => "`inspect`".into(),
+        TokenKind::Discard => "`discard`".into(),
         TokenKind::True => "`true`".into(),
         TokenKind::False => "`false`".into(),
         TokenKind::Void => "`void`".into(),

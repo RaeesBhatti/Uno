@@ -864,7 +864,10 @@ extern "./dom-shim.js" {
 }
 
 test "inactive users are excluded" {
-  assert out == ["ana"]
+  if (!(out == ["ana"])) {
+    panic("assertion failed")
+  }
+  discard pad
 }
 
 ---
@@ -903,12 +906,20 @@ test "inactive users are excluded" {
     name: (string
       (string_content))
     body: (block
-      (assert_expression
-        argument: (binary_expression
-          left: (identifier)
-          right: (list
-            element: (string
-              (string_content))))))))
+      (if_expression
+        condition: (unary_expression
+          argument: (parenthesized_expression
+            expression: (binary_expression
+              left: (identifier)
+              right: (list
+                element: (string
+                  (string_content))))))
+        consequence: (block
+          (panic_expression
+            argument: (string
+              (string_content)))))
+      (discard_expression
+        argument: (identifier)))))
 
 ==================
 unary await return

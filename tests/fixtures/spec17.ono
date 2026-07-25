@@ -50,7 +50,10 @@ export function main(): Result<Int, String> {
     many => {
       let n = match list.length(of: many) {
         Ok(v) => v,
-        Err(_) => 0,
+        Err(err) => {
+          discard err
+          produce 0
+        },
       }
       log.info(message: `${n} users online`)
 
@@ -71,5 +74,9 @@ test "inactive users are excluded" {
       },
     )
     |> list.map(transform: (u) => u.name)
-  return assert out == ["ana"]
+  return if (!(out == ["ana"])) {
+    produce panic("assertion failed")
+  } else {
+    produce true
+  }
 }

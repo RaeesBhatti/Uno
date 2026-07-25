@@ -1,0 +1,10 @@
+function f(pad: Int): Int {
+  discard pad
+  return match Some(1) {
+    Some(hit) => {
+      discard hit
+      produce 0
+    },
+    None => 1,
+  }
+}

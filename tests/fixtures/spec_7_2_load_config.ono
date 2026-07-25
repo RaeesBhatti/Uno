@@ -9,10 +9,26 @@ type ConfigError =
   | BadShape
 
 function loadConfig(raw: String): Result<Config, ConfigError> {
-  let parsed = try raw |> json.parse |> result.mapErr(to: (e) => ParseError)
+  let parsed = try raw
+    |> json.parse
+    |> result.mapErr(
+      to: (
+        e,
+      ) => {
+        discard e
+        produce ParseError
+      },
+    )
   let config = try parsed
     |> decode.parse(using: decode.shape(of: Config, fields: { port: decode.int }))
-    |> result.mapErr(to: (e) => BadShape)
+    |> result.mapErr(
+      to: (
+        e,
+      ) => {
+        discard e
+        produce BadShape
+      },
+    )
 
   return Ok(config)
 }

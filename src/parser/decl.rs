@@ -2059,7 +2059,9 @@ mod tests {
 
     #[test]
     fn test_decl_ast() {
-        let out = parse_src("test \"adds\" { assert add(a: 1, b: 2) == 3 }\n");
+        let out = parse_src(
+            "test \"adds\" {\n  if (!(add(a: 1, b: 2) == 3)) {\n    panic(\"assertion failed\")\n  }\n}\n",
+        );
         let t = test_decl_of(&out);
         assert!(!t.is_async);
         assert!(t.doc.is_empty());
@@ -2067,24 +2069,11 @@ mod tests {
         assert_eq!(t.body.items.len(), 1);
         match &t.body.items[0] {
             BlockItem::Expr(e) => match &e.kind {
-                ExprKind::Assert(inner) => match &inner.kind {
-                    ExprKind::Binary {
-                        op: BinaryOp::Eq,
-                        lhs,
-                        rhs,
-                    } => {
-                        match &lhs.kind {
-                            ExprKind::Call { callee, args } => {
-                                assert_var(callee, "add");
-                                assert_eq!(args.len(), 2);
-                            }
-                            other => panic!("expected call add(...), got {other:?}"),
-                        }
-                        assert_int(rhs, 3);
-                    }
-                    other => panic!("expected == comparison, got {other:?}"),
-                },
-                other => panic!("expected Assert, got {other:?}"),
+                ExprKind::If(ifx) => {
+                    assert!(ifx.else_.is_none());
+                    assert_eq!(ifx.then.items.len(), 1);
+                }
+                other => panic!("expected If, got {other:?}"),
             },
             other => panic!("expected body Expr, got {other:?}"),
         }

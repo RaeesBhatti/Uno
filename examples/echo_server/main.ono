@@ -6,7 +6,8 @@ import "ono:result"
 
 export function main(): Result<String, String> {
   return match net.listen(port: 8787, onConn) {
-    Ok(_) => {
+    Ok(hit) => {
+      discard hit
       log.info(message: "echo listening on 8787")
       produce Ok("listening")
     },
@@ -21,7 +22,10 @@ function onConn(conn: Conn): Handled {
       chunk,
     ) => {
       produce match net.write(of: conn, data: chunk) {
-        Ok(_) => net.end(of: conn),
+        Ok(noted) => {
+          discard noted
+          produce net.end(of: conn)
+        },
         Err(e) => {
           log.error(message: e.message)
           produce net.end(of: conn)

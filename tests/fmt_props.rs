@@ -264,7 +264,7 @@ fn arb_body_decl() -> impl Strategy<Value = String> {
         Just("let x = try try g()\n".into()),
         // R-M2-25 groups
         Just("let x = (return a) + b\n".into()),
-        Just("let x = (assert a) && b\n".into()),
+        Just("let x = (discard a) && b\n".into()),
         // width-edge list
         (20usize..35).prop_map(|n| {
             let body = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");

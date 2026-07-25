@@ -1073,31 +1073,12 @@ impl<'a> Emitter<'a> {
             ExprKind::Panic(inner) => {
                 format!("__ono.panic({})", self.emit_expr(inner))
             }
-            ExprKind::Assert(inner) => {
-                // R-NO-DONE: pass through the left operand of a comparison; else true.
-                match &inner.kind {
-                    ExprKind::Binary {
-                        op:
-                            BinaryOp::Eq
-                            | BinaryOp::Ne
-                            | BinaryOp::Lt
-                            | BinaryOp::Le
-                            | BinaryOp::Gt
-                            | BinaryOp::Ge,
-                        lhs,
-                        ..
-                    } => {
-                        let cond = self.emit_expr(inner);
-                        let pass = self.emit_expr(lhs);
-                        format!("__ono.assert(({cond}), ({pass}))")
-                    }
-                    _ => {
-                        format!("__ono.assert(({}), true)", self.emit_expr(inner))
-                    }
-                }
-            }
             ExprKind::Inspect(inner) => {
                 format!("__ono.inspect({})", self.emit_expr(inner))
+            }
+            ExprKind::Discard(inner) => {
+                // Evaluate for any side effects, then yield JS undefined (Ono void).
+                format!("(void ({}), undefined)", self.emit_expr(inner))
             }
             ExprKind::Template(t) => self.emit_template(t),
         }

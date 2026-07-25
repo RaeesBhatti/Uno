@@ -406,7 +406,7 @@ where noted); R-M2-21…32 arose during detailed planning.
   and the code emitted a bare E0011); any OTHER token ends the expression
   normally, so `match f(x)? { … }` and `f(e?, x)` parse.
 - **R-M2-17:** `panic`/`inspect` take exactly one parenthesized operand
-  (zero/two/unparenthesized → E0025); `return`/`assert` take a bare full
+  (zero/two/unparenthesized → E0025); `return` takes a bare full
   expression (see R-M2-25).
 - **R-M2-18 (nesting depth):** ONE depth counter shared by
   expression/type/pattern/block recursion, limit 500; exceeding it emits
@@ -480,7 +480,7 @@ where noted); R-M2-21…32 arose during detailed planning.
   `x?.Ctor` — hint: `import { type T, Ctor } from "…"`) · E0027 wrong
   spread form for context (`f(...u)`→`..u`; `{ ..p }`→`...p`; `[...xs]`
   lists have no spread).
-- **R-M2-25:** `return` and `assert` parse a full lowest-precedence
+- **R-M2-25:** `return` parses a full lowest-precedence
   operand: `return a + b` ≡ `return (a + b)`; `x ?? return Err(e)` groups
   as `x ?? (return Err(e))`.
 - **R-M2-26:** `<` after an expression is always the comparison operator —
@@ -771,7 +771,7 @@ product-visible choices that production formatter code may depend on.
 - **R-M3-7 (canonical spacing and tokens):**
   - label/field/annotation: `name: value`
   - binary, pipe, `=`, `=>`: one space on each side
-  - `await`, `return`, `assert`, `as`: one following space (`await task`, never
+  - `await`, `return`, `as`: one following space (`await task`, never
     `awaittask`)
   - `!`, unary `-`, `.`, `?.`, postfix `?`, spreads/rest: tight
   - calls/lists/templates: tight delimiters; `${expr}` for holes
@@ -825,7 +825,7 @@ product-visible choices that production formatter code may depend on.
   equivalence; unavailable when syntax/comment/doc content exists). Outside
   exact raw carriers, generate LF and remove BOM. Derive ordinary parentheses
   from the shared §4.3 operator table. Retain/synthesize groups for R-M2-25
-  `return`/`assert` operand capture, R-M2-29 guard lambdas, repeated
+  `return` operand capture, R-M2-29 guard lambdas, repeated
   propagation, record-bodied lambda clarity, and non-first-item unary `-`.
   Retain source groups whose opener/closer is named by immediately interior or
   exterior trivia, or whose Skip context is required to preserve an anchored
@@ -1692,7 +1692,6 @@ default return currency of `main` / tests.
 
 - **`main` / `test`:** prefer a **domain-meaningful** success payload
   (`Ok("listening")`, …), not only `Ok(void)` by convention.
-- **`assert`:** checks a Bool condition; type is the left operand of a comparison
   (pass-through), else `Bool`.
 - **Domain tokens stay module-local** when an effect needs a named proof of
   progress (`Logged`, `Written`, `Handled`, `timer.Cancelled`, …).
@@ -2102,3 +2101,68 @@ Token(ty, index: t.index, value)
   prints as `name` (no trivia between label and value). Different names stay
   labeled (`ty: t`).
 - **Not** record-literal field puns (records still require `field: expr`).
+
+## R-RELEVANT — Named values must be used; silent discard banned (2026-07-24)
+
+Every named value binding (params, locals, pattern binds, non-export module
+lets) must be **used ≥1** in its scope (Relevant default). Intent:
+
+- Unused binds and silent `_` often hide real bugs (dropped errors, ignored
+  match payloads, dead pipeline steps).
+- There is **no** affine/copy qualifier escape hatch.
+
+### Silent discard is illegal
+
+- Pattern `_` and list rest `..._` are **E0415** (except a top-level match arm
+  pattern that is solely `_`, which does not bind a name — the scrutinee is
+  already used by `match`).
+- Nested discards such as `Some(_)`, `Err(_)`, `[_, ...xs]` are always E0415.
+
+### Explicit discard
+
+Keyword expression **`discard e`**:
+
+- Parses like `return e` (full operand, no required parens).
+- Typechecks as **`void`**; synthesizes `e` (so free vars / type errors still
+  surface).
+- Counts as a **use** of every binding mentioned in `e` for R-RELEVANT.
+- Codegen: evaluate `e` for side effects, yield JS `undefined` (Ono `void`).
+
+```ono
+match list.find(of: items, item) {
+  Some(hit) => {
+    discard hit
+    produce items
+  },
+  None => list.prepend(item, onto: items),
+}
+```
+
+### Module surface
+
+- Function **names** are treated as used (declarations / helpers); dead private
+  functions are not R-RELEVANT’s job.
+- **Export** module lets are used (public API). Non-export lets must be
+  referenced or `discard`ed.
+
+### Diagnostics
+
+- **E0414** unused binding — hint suggests `discard name`.
+- **E0415** pattern discards a value — bind a name and use it, or `discard name`.
+
+
+## R-NO-ASSERT — No `assert` keyword (2026-07-24)
+
+The language keyword **`assert` is removed**. Checks that used to write
+`assert cond` use an explicit control-flow form:
+
+```ono
+if (!cond) {
+  panic("assertion failed")
+}
+```
+
+Rationale: `assert` was sugar with a non-obvious result type (Bool / pass-through
+on comparisons). Prefer explicit `if` + `panic` so failure paths and types are
+obvious. Tests and demos migrated accordingly. Runtime helper `__ono.assert`
+is also removed.

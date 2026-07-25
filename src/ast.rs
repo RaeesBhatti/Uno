@@ -402,10 +402,11 @@ pub enum ExprKind {
     Produce(Box<Expr>),
     /// §7.4 — keyword expression-form, type `Never`.
     Panic(Box<Expr>),
-    /// §7.4 — `assert cond` (sugar for `if (!cond) { panic(…) }`).
-    Assert(Box<Expr>),
     /// §10.3 — keyword expression-form; renders any value, returns String.
     Inspect(Box<Expr>),
+    /// R-RELEVANT — intentionally discard a value (`discard e`). Type `void`.
+    /// Counts as a use of every binding mentioned in `e`; silent `_` remains illegal.
+    Discard(Box<Expr>),
 }
 
 /// §2.3 — a template in the alternating representation
@@ -897,7 +898,6 @@ pub(crate) fn is_ternary_branch_expr(expr: &Expr) -> bool {
             | ExprKind::Produce(_)
             | ExprKind::Return(_)
             | ExprKind::Panic(_)
-            | ExprKind::Assert(_)
     )
 }
 
@@ -1078,8 +1078,8 @@ fn elide_arg_puns_in_expr(expr: &mut Expr) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => elide_arg_puns_in_expr(operand),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => elide_arg_puns_in_expr(operand),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             elide_arg_puns_in_expr(base)
         }
@@ -1292,8 +1292,8 @@ fn elide_early_return_in_expr(expr: &mut Expr) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => elide_early_return_in_expr(operand),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => elide_early_return_in_expr(operand),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             elide_early_return_in_expr(base)
         }
@@ -1397,8 +1397,8 @@ fn elide_pure_cond_arm_in_expr(expr: &mut Expr) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => elide_pure_cond_arm_in_expr(operand),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => elide_pure_cond_arm_in_expr(operand),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             elide_pure_cond_arm_in_expr(base)
         }
@@ -1864,8 +1864,8 @@ fn strip_expr(e: &mut Expr) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => strip_expr(operand),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => strip_expr(operand),
     }
 }
 

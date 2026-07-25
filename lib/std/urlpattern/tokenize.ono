@@ -160,7 +160,10 @@ function scanName(
 
   return match validNameCodePoint(ch: t1.codePoint, pos) {
     None => Ok(NameScan(t: t1, namePosition)),
-    Some(_) => scanName(t: t1, namePosition: t1.nextIndex, nameStart),
+    Some(hit) => {
+      discard hit
+      produce scanName(t: t1, namePosition: t1.nextIndex, nameStart)
+    },
   }
 }
 
@@ -351,6 +354,7 @@ function scanRegexp(
 
     let temporaryPosition = t1.nextIndex
     let t2 = try getNext(t: t1)
+    discard t2
     let tBack = Tokenizer(
       input: t1.input,
       policy: t1.policy,
@@ -394,7 +398,10 @@ function getNext(t: Tokenizer): Result<Tokenizer, TokenizeError> {
   }
 
   return match t.nextIndex + 1 {
-    Err(_) => Err(TokenizeInvalid(message: "arithmetic error")),
+    Err(noted) => {
+      discard noted
+      produce Err(TokenizeInvalid(message: "arithmetic error"))
+    },
     Ok(next) => {
       let cp = string.slice(of: t.input, from: t.nextIndex, to: next)
       produce Ok(

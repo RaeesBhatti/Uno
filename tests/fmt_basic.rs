@@ -498,9 +498,9 @@ fn propagate_and_return_assert_operand_groups() {
     assert_eq!(out, "let x = (return a) + b\n");
     assert_idempotent("let x = (return a) + b\n");
 
-    let (out, _) = format_src("let x = (assert a) && b\n").unwrap();
-    assert_eq!(out, "let x = (assert a) && b\n");
-    assert_idempotent("let x = (assert a) && b\n");
+    let (out, _) = format_src("let x = (discard a) && b\n").unwrap();
+    assert_eq!(out, "let x = (discard a) && b\n");
+    assert_idempotent("let x = (discard a) && b\n");
 }
 
 #[test]
@@ -1403,7 +1403,7 @@ fn own_line_else_continuation_indent() {
 
 #[test]
 fn flat_width_includes_required_parentheses() {
-    // R-M2-25: return/assert do not parenthesize full operands. A 79-scalar
+    // R-M2-25: return does not parenthesize full operands. A 79-scalar
     // return binary stays flat; longer bodies still break the one-item block.
     let a = "a".repeat(46);
     let src = format!("function f(unused: Int): Int {{ return {a} + b }}\n");
@@ -1429,11 +1429,11 @@ fn flat_width_includes_required_parentheses() {
     assert_idempotent(&src);
 
     let a = "a".repeat(46);
-    let src = format!("function f(unused: Int): Int {{ assert {a} + b }}\n");
+    let src = format!("function f(unused: Int): Int {{ discard {a} + b }}\n");
     let (out, _) = format_src(&src).unwrap();
     assert!(
-        out.contains("assert a") && !out.contains("assert (a"),
-        "assert operand must stay ungrouped:\n{out}"
+        out.contains("discard a") && !out.contains("discard (a"),
+        "discard operand must stay ungrouped:\n{out}"
     );
     assert_idempotent(&src);
 }
@@ -2126,11 +2126,11 @@ fn return_assert_no_unnecessary_operand_parens() {
     assert!(!out.contains("return (a"), "{out}");
     assert_idempotent(src);
 
-    let src = "let y = assert a == b\n";
+    let src = "let y = discard a == b\n";
     let (out, _) = format_src(src).unwrap();
     assert!(
-        out.contains("assert a == b"),
-        "no group around assert operand:\n{out}"
+        out.contains("discard a == b"),
+        "no group around discard operand:\n{out}"
     );
     assert_idempotent(src);
 

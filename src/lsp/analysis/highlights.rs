@@ -10,7 +10,7 @@
 //! | `produce` | same expression-block frame (`if`/`else` transparent) |
 //! | `if` / `else` | same if / else-if / else chain |
 //! | `match` / arm `=>` / bar `\|` | **that** match: keyword + arm delimiters |
-//! | `await` / `try` / `assert` / `inspect` / `true` / `false` / `void` / `let` | enclosing callable when inside one; else module |
+//! | `await` / `try` / `inspect` / `discard` / `true` / `false` / `void` / `let` | enclosing callable when inside one; else module |
 //! | `async` | enclosing function/test header+body (usually one site) |
 //! | `import` / `export` / `type` / `function` / `test` / `extern` / `as` | module (file) |
 
@@ -70,8 +70,8 @@ pub fn document_highlights(doc: &Document, position: Position) -> Vec<DocumentHi
         // Callable (or module when outside any function/test)
         TokenKind::Await
         | TokenKind::Try
-        | TokenKind::Assert
         | TokenKind::Inspect
+        | TokenKind::Discard
         | TokenKind::True
         | TokenKind::False
         | TokenKind::Void
@@ -430,8 +430,8 @@ fn walk_expr_exits(
         ExprKind::Unary { operand, .. }
         | ExprKind::Propagate(operand)
         | ExprKind::Await(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => walk_expr_exits(operand, kind, stack, sites),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => walk_expr_exits(operand, kind, stack, sites),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             walk_expr_exits(base, kind, stack, sites);
         }
@@ -528,7 +528,7 @@ fn enclosing_callable_decl_span(module: &Module, byte: u32) -> Option<(u32, u32)
     None
 }
 
-/// `await` / `try` / `assert` / `inspect` / bools / `void` / `let`:
+/// `await` / `try` / `inspect` / `discard` / bools / `void` / `let`:
 /// peers in the enclosing callable; module-wide only when outside any callable.
 fn callable_or_module_keyword_highlights(
     doc: &Document,
@@ -791,8 +791,8 @@ fn walk_expr_for_match(expr: &Expr, byte: u32, out: &mut Option<MatchSite>) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => walk_expr_for_match(operand, byte, out),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => walk_expr_for_match(operand, byte, out),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             walk_expr_for_match(base, byte, out);
         }
@@ -951,8 +951,8 @@ fn walk_expr_for_if(expr: &Expr, byte: u32, out: &mut Option<ast::IfExpr>) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Assert(operand)
-        | ExprKind::Inspect(operand) => walk_expr_for_if(operand, byte, out),
+        | ExprKind::Inspect(operand)
+        | ExprKind::Discard(operand) => walk_expr_for_if(operand, byte, out),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             walk_expr_for_if(base, byte, out)
         }

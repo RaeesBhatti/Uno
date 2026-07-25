@@ -18,8 +18,10 @@ export function main(): Result<Int, ArithError> {
         Ok(a) => add(left: a, right: n),
       },
     )
-  assert sum == 6
-  log.info(message: "pipes labels ok")
+  if (!(sum == 6)) {
+    panic("assertion failed")
+  }
 
+  log.info(message: "pipes labels ok")
   return Ok(0)
 }

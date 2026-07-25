@@ -3,5 +3,6 @@ function add(left: Int, right: Int): Int {
 }
 
 function f(unused: Int): Int {
+  discard unused
   return add(left: 1, right: 2, extra: 3)
 }

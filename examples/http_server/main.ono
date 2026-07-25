@@ -34,7 +34,8 @@ let readMax: Int = 65536
 
 export function main(): Result<String, String> {
   return match net.listen(port: listenPort, onConn) {
-    Ok(_) => {
+    Ok(hit) => {
+      discard hit
       log.info(
         message: `http://127.0.0.1:${listenPort}  (static ${static.siteRoot}, /health, POST /echo)`,
       )
@@ -109,8 +110,14 @@ async function serveMessage(
         name: "connection",
         token: "close",
       ) {
-        Err(_) => Close,
-        Ok(Some(_)) => Close,
+        Err(noted) => {
+          discard noted
+          produce Close
+        },
+        Ok(Some(nestedHit)) => {
+          discard nestedHit
+          produce Close
+        },
         Ok(None) => match req.version {
           Http11 => KeepAlive,
           Http10 => match http.headerHasToken(
@@ -118,8 +125,14 @@ async function serveMessage(
             name: "connection",
             token: "keep-alive",
           ) {
-            Err(_) => Close,
-            Ok(Some(_)) => KeepAlive,
+            Err(seen) => {
+              discard seen
+              produce Close
+            },
+            Ok(Some(nestedNoted)) => {
+              discard nestedNoted
+              produce KeepAlive
+            },
             Ok(None) => Close,
           },
         },
@@ -139,6 +152,7 @@ async function afterRespond(
   connection: Connection,
 ): Task<String, NetError> {
   let written = try net.write(of: conn, data)
+  discard written
   return match connection {
     Close => {
       net.end(of: conn)
