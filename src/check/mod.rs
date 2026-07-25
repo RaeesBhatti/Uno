@@ -15,6 +15,7 @@ mod error;
 mod exhaust;
 mod fixed_width;
 mod flow;
+mod index_access;
 mod infer;
 mod intrinsics;
 mod modules;
@@ -28,20 +29,19 @@ pub use intrinsics::{
     is_std_intrinsic_type_name, module_for_intrinsic_type,
 };
 
+pub use arith_overload::{ArithOpTarget, ArithOpTargets};
 pub use call::{
     CallProtocol, CallProtocols, ReorderWarning, normalize_call_arg_order, proven_inert,
     reorder_args_for_print,
 };
-pub use fixed_width::{
-    ArithDomain, ArithDomains, FixedWidthLits, apply_fixed_width_literal_wraps,
-};
-pub use arith_overload::{ArithOpTarget, ArithOpTargets};
-pub use to_bool::{ToBoolTarget, ToBoolTargets};
-pub use to_string::{TemplateToString, TemplateToStrings};
+pub use fixed_width::{ArithDomain, ArithDomains, FixedWidthLits, apply_fixed_width_literal_wraps};
+pub use index_access::{DictLitAsDict, EmptyDictLits, IndexTarget, IndexTargets};
 pub use modules::{
     CheckFileInput, ModuleGraph, build_graph, import_binding_name, is_platform_lib_path,
     lib_relative_source, lib_root, normalize_path_key, primary_module_key, resolve_import_path,
 };
+pub use to_bool::{ToBoolTarget, ToBoolTargets};
+pub use to_string::{TemplateToString, TemplateToStrings};
 pub use ty::Type;
 
 use std::collections::HashMap;
@@ -60,6 +60,17 @@ pub struct TypeAtEntry {
     pub end: u32,
     pub ty: Type,
     pub name: Option<String>,
+    /// Declaration-order parameter labels for function types (hover shows
+    /// `item: T` instead of bare `T`).
+    pub param_labels: Option<Vec<String>>,
+}
+
+impl TypeAtEntry {
+    /// User-facing type string, with param labels when available.
+    pub fn display_pretty(&self) -> String {
+        self.ty
+            .display_pretty_with_labels(self.param_labels.as_deref())
+    }
 }
 
 /// Public shape field for IDE field completion (after `.` / `?.`).
@@ -133,6 +144,12 @@ pub struct CheckResult {
     arith_op_targets_by_module: HashMap<String, ArithOpTargets>,
     /// Operand spans → resolved `toBool` targets per module (R-TOBOOL).
     to_bool_targets_by_module: HashMap<String, ToBoolTargets>,
+    /// Index expression spans → Record/Dict get targets (R-RECORD-INDEX).
+    index_targets_by_module: HashMap<String, IndexTargets>,
+    /// Empty `{}` spans typed as Dict (R-DICT-LITERAL).
+    empty_dict_lits_by_module: HashMap<String, EmptyDictLits>,
+    /// Non-empty expression-key braces typed as Dict (not default Record).
+    dict_lit_as_dict_by_module: HashMap<String, DictLitAsDict>,
     /// Single-ctor shape fields keyed by `(home_module, type_name)`.
     shape_fields: HashMap<(String, String), Vec<ShapeFieldInfo>>,
     /// Exported values/ctors per module path (`std/list`, …) for `mod.` completion.
@@ -154,7 +171,7 @@ impl CheckResult {
         match ty {
             Type::Record(fields) => fields
                 .iter()
-                .map(|(n, t)| (n.clone(), t.to_string()))
+                .map(|(n, t)| (n.clone(), t.display_pretty()))
                 .collect(),
             Type::Named { name, module, .. } => {
                 let Some(fields) = self.shape_fields.get(&(module.clone(), name.clone())) else {
@@ -244,6 +261,30 @@ impl CheckResult {
     pub fn to_bool_targets_by_module_map(&self) -> &HashMap<String, ToBoolTargets> {
         &self.to_bool_targets_by_module
     }
+
+    pub fn index_targets_for(&self, module_path: &str) -> Option<&IndexTargets> {
+        self.index_targets_by_module.get(module_path)
+    }
+
+    pub fn index_targets_by_module_map(&self) -> &HashMap<String, IndexTargets> {
+        &self.index_targets_by_module
+    }
+
+    pub fn empty_dict_lits_for(&self, module_path: &str) -> Option<&EmptyDictLits> {
+        self.empty_dict_lits_by_module.get(module_path)
+    }
+
+    pub fn empty_dict_lits_by_module_map(&self) -> &HashMap<String, EmptyDictLits> {
+        &self.empty_dict_lits_by_module
+    }
+
+    pub fn dict_lit_as_dict_for(&self, module_path: &str) -> Option<&DictLitAsDict> {
+        self.dict_lit_as_dict_by_module.get(module_path)
+    }
+
+    pub fn dict_lit_as_dict_by_module_map(&self) -> &HashMap<String, DictLitAsDict> {
+        &self.dict_lit_as_dict_by_module
+    }
 }
 
 fn empty_check_result(diagnostics: Vec<Diagnostic>) -> CheckResult {
@@ -258,6 +299,9 @@ fn empty_check_result(diagnostics: Vec<Diagnostic>) -> CheckResult {
         template_to_strings_by_module: HashMap::new(),
         arith_op_targets_by_module: HashMap::new(),
         to_bool_targets_by_module: HashMap::new(),
+        index_targets_by_module: HashMap::new(),
+        empty_dict_lits_by_module: HashMap::new(),
+        dict_lit_as_dict_by_module: HashMap::new(),
         shape_fields: HashMap::new(),
         module_exports: HashMap::new(),
     }
@@ -275,7 +319,7 @@ pub(crate) fn shape_fields_from_adts(
                     .iter()
                     .map(|f| ShapeFieldInfo {
                         name: f.name.clone(),
-                        ty_display: f.ty.to_string(),
+                        ty_display: f.ty.display_pretty(),
                         private: f.private,
                     })
                     .collect(),
@@ -285,18 +329,18 @@ pub(crate) fn shape_fields_from_adts(
     out
 }
 
-pub(crate) fn module_exports_from_binding(
-    mb: &env::ModuleBinding,
-) -> Vec<ModuleExportInfo> {
+pub(crate) fn module_exports_from_binding(mb: &env::ModuleBinding) -> Vec<ModuleExportInfo> {
     let mut out = Vec::new();
     for (name, overloads) in &mb.exports {
         let ty_display = overloads
             .first()
             .map(|v| {
+                let labels = v.protocol.as_ref().map(|p| p.labels.as_slice());
+                let pretty = v.ty.display_pretty_with_labels(labels);
                 if overloads.len() > 1 {
-                    format!("{} (+{} overloads)", v.ty, overloads.len() - 1)
+                    format!("{pretty} (+{} overloads)", overloads.len() - 1)
                 } else {
-                    v.ty.to_string()
+                    pretty
                 }
             })
             .unwrap_or_else(|| "…".into());
@@ -309,7 +353,7 @@ pub(crate) fn module_exports_from_binding(
     for (name, ctor) in &mb.ctor_exports {
         out.push(ModuleExportInfo {
             name: name.clone(),
-            ty_display: ctor.result.to_string(),
+            ty_display: ctor.result.display_pretty(),
             is_function: false,
         });
     }
@@ -321,10 +365,7 @@ pub(crate) fn module_exports_from_binding(
 ///
 /// `module_path` is the stable key used for home-module abstraction equations
 /// (typically the normalized filesystem path, or a synthetic name in tests).
-pub fn check_module(
-    module_path: &str,
-    module: &Module,
-) -> CheckResult {
+pub fn check_module(module_path: &str, module: &Module) -> CheckResult {
     let builtins = builtin_modules();
     let (
         diagnostics,
@@ -337,6 +378,9 @@ pub fn check_module(
         template_to_strings,
         arith_op_targets,
         to_bool_targets,
+        index_targets,
+        empty_dict_lits,
+        dict_lit_as_dict,
     ) = check_one(module_path.to_string(), module, &builtins, &[]);
     let mut module_exports = HashMap::new();
     for (path, mb) in &builtins {
@@ -385,6 +429,21 @@ pub fn check_module(
             m.insert(module_path.to_string(), to_bool_targets);
             m
         },
+        index_targets_by_module: {
+            let mut m = HashMap::new();
+            m.insert(module_path.to_string(), index_targets);
+            m
+        },
+        empty_dict_lits_by_module: {
+            let mut m = HashMap::new();
+            m.insert(module_path.to_string(), empty_dict_lits);
+            m
+        },
+        dict_lit_as_dict_by_module: {
+            let mut m = HashMap::new();
+            m.insert(module_path.to_string(), dict_lit_as_dict);
+            m
+        },
         shape_fields: shape_fields_from_adts(&adts),
         module_exports,
     }
@@ -392,11 +451,7 @@ pub fn check_module(
 
 /// Typecheck one source file: parse is the caller's responsibility; this only
 /// runs the checker on a clean module. Prefer [`check_source`] for the full path.
-pub fn check_parsed(
-    file: &SourceFile,
-    module: &Module,
-    module_path: &str,
-) -> CheckResult {
+pub fn check_parsed(file: &SourceFile, module: &Module, module_path: &str) -> CheckResult {
     let _ = file;
     check_module(module_path, module)
 }
@@ -405,10 +460,7 @@ pub fn check_parsed(
 ///
 /// Uses the module graph so `ono:*` / `nodejs:*` packages under `lib/` resolve
 /// the same way as CLI `check` / `build`.
-pub fn check_source(
-    name: &str,
-    text: &str,
-) -> CheckResult {
+pub fn check_source(name: &str, text: &str) -> CheckResult {
     check_files(vec![CheckFileInput {
         path: std::path::PathBuf::from(name),
         display_name: name.into(),
@@ -440,6 +492,9 @@ pub fn check_files_from_graph(graph: &ModuleGraph) -> CheckResult {
         template_to_strings_by_module,
         arith_op_targets_by_module,
         to_bool_targets_by_module,
+        index_targets_by_module,
+        empty_dict_lits_by_module,
+        dict_lit_as_dict_by_module,
         shape_fields,
         module_exports,
     ) = check_graph(graph);
@@ -462,6 +517,9 @@ pub fn check_files_from_graph(graph: &ModuleGraph) -> CheckResult {
         template_to_strings_by_module,
         arith_op_targets_by_module,
         to_bool_targets_by_module,
+        index_targets_by_module,
+        empty_dict_lits_by_module,
+        dict_lit_as_dict_by_module,
         shape_fields,
         module_exports,
     }

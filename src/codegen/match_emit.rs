@@ -1,8 +1,6 @@
 //! Match compilation → chained conditionals on tag / length / literals (§14).
 
-use crate::ast::{
-    CtorPatternArg, ListRest, Pattern, PatternKind, PatternLit, RecordFieldPattern,
-};
+use crate::ast::{CtorPatternArg, ListRest, Pattern, PatternKind, PatternLit, RecordFieldPattern};
 
 /// JS condition that tests whether `scrut` matches `pattern` (no bindings).
 /// Bindings are emitted separately via [`bind_pattern`].
@@ -80,9 +78,7 @@ pub(crate) fn match_condition(scrut: &str, pattern: &Pattern) -> String {
             }
         }
         PatternKind::Record(rec) => {
-            let mut parts = vec![format!(
-                "(({scrut}) && typeof ({scrut}) === \"object\")"
-            )];
+            let mut parts = vec![format!("(({scrut}) && typeof ({scrut}) === \"object\")")];
             for f in &rec.fields {
                 match f {
                     RecordFieldPattern::Pun(n) => {
@@ -194,10 +190,7 @@ fn bind_pattern_into(scrut: &str, pattern: &Pattern, out: &mut Vec<String>) {
                                 }
                             }
                         } else if let PatternKind::Binding(b) = &p.kind {
-                            out.push(format!(
-                                "const {} = ({scrut}).{b};",
-                                js_ident(b)
-                            ));
+                            out.push(format!("const {} = ({scrut}).{b};", js_ident(b)));
                         } else {
                             bind_pattern_into(scrut, p, out);
                         }
@@ -239,10 +232,7 @@ fn bind_pattern_into(scrut: &str, pattern: &Pattern, out: &mut Vec<String>) {
             }
         }
         PatternKind::As { inner, name } => {
-            out.push(format!(
-                "const {} = ({scrut});",
-                js_ident(&name.name)
-            ));
+            out.push(format!("const {} = ({scrut});", js_ident(&name.name)));
             bind_pattern_into(scrut, inner, out);
         }
         PatternKind::Or(alts) => {
@@ -365,13 +355,12 @@ pub(crate) fn js_ident(name: &str) -> String {
     // Ono idents are already JS-safe camelCase / PascalCase; only reserve words.
     match name {
         "new" | "class" | "default" | "import" | "export" | "await" | "yield" | "enum"
-        | "extends" | "super" | "static" | "implements" | "package" | "private"
-        | "protected" | "public" | "interface" | "void" | "delete" | "typeof"
-        | "instanceof" | "in" | "of" | "with" | "eval" | "arguments" | "let"
-        | "const" | "var" | "function" | "return" | "if" | "else" | "switch"
-        | "case" | "break" | "continue" | "for" | "while" | "do" | "try"
-        | "catch" | "finally" | "throw" | "debugger" | "this" | "null"
-        | "true" | "false" | "undefined" => format!("_{name}"),
+        | "extends" | "super" | "static" | "implements" | "package" | "private" | "protected"
+        | "public" | "interface" | "void" | "delete" | "typeof" | "instanceof" | "in" | "of"
+        | "with" | "eval" | "arguments" | "let" | "const" | "var" | "function" | "return"
+        | "if" | "else" | "switch" | "case" | "break" | "continue" | "for" | "while" | "do"
+        | "try" | "catch" | "finally" | "throw" | "debugger" | "this" | "null" | "true"
+        | "false" | "undefined" => format!("_{name}"),
         _ => name.to_string(),
     }
 }

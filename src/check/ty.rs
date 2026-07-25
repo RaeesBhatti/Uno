@@ -161,9 +161,7 @@ impl Type {
 
     pub fn module_marker_path(&self) -> Option<&str> {
         match self {
-            Type::Named { name, module, args }
-                if name == "__module" && args.is_empty() =>
-            {
+            Type::Named { name, module, args } if name == "__module" && args.is_empty() => {
                 Some(module.as_str())
             }
             _ => None,
@@ -199,6 +197,39 @@ impl Type {
     }
 }
 
+impl Type {
+    /// User-facing display: free unification vars become `T`, `U`, `V`, … instead
+    /// of `?11`. Declared params keep their names. Use for hover / completion.
+    pub fn display_pretty(&self) -> String {
+        self.display_pretty_with_labels(None)
+    }
+
+    /// Like [`display_pretty`], but function params are shown as `label: Type`
+    /// when `labels` is present and parallel to the parameter list.
+    pub fn display_pretty_with_labels(&self, labels: Option<&[String]>) -> String {
+        let polished = polish_free_vars(self);
+        match (&polished, labels) {
+            (Type::Function { params, ret }, Some(labs))
+                if labs.len() == params.len() && !labs.is_empty() =>
+            {
+                let mut s = String::from("(");
+                for (i, (lab, ty)) in labs.iter().zip(params.iter()).enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    s.push_str(lab);
+                    s.push_str(": ");
+                    s.push_str(&ty.to_string());
+                }
+                s.push_str(") => ");
+                s.push_str(&ret.to_string());
+                s
+            }
+            _ => polished.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -215,16 +246,7 @@ impl fmt::Display for Type {
             Type::Never => write!(f, "Never"),
             Type::Param(n) => write!(f, "{n}"),
             Type::Var(TypeVar(id)) => write!(f, "?{id}"),
-            Type::Record(fields) => {
-                write!(f, "{{")?;
-                for (i, (n, t)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{n}: {t}")?;
-                }
-                write!(f, "}}")
-            }
+            Type::Record(fields) => fmt_record_type(f, fields),
             Type::Function { params, ret } => {
                 write!(f, "(")?;
                 for (i, p) in params.iter().enumerate() {
@@ -235,7 +257,9 @@ impl fmt::Display for Type {
                 }
                 write!(f, ") => {ret}")
             }
-            Type::Named { name, module, args, .. } => {
+            Type::Named {
+                name, module, args, ..
+            } => {
                 if name == "__module" && args.is_empty() {
                     // Hover-friendly: show package path, not the internal marker.
                     return write!(f, "module {module}");
@@ -254,6 +278,202 @@ impl fmt::Display for Type {
                 Ok(())
             }
         }
+    }
+}
+
+/// Soft cap for record type strings in hover / diagnostics (characters).
+const RECORD_DISPLAY_BUDGET: usize = 96;
+
+/// Display a structural record for humans / IDE hover.
+///
+/// Homogeneous → `Record<K, V> { a, b, c, ... N fields }` (pack names into budget).
+/// Heterogeneous → `{ a: Int, b: String, ... N fields }` under the same budget.
+fn fmt_record_type(f: &mut fmt::Formatter<'_>, fields: &[(String, Type)]) -> fmt::Result {
+    if fields.is_empty() {
+        return write!(f, "{{}}");
+    }
+
+    let homogeneous = fields.windows(2).all(|w| w[0].1 == w[1].1);
+    if homogeneous {
+        let key_ty = classify_record_key_type(fields.iter().map(|(n, _)| n.as_str()));
+        let val_ty = fields[0].1.to_string();
+        let head = format!("Record<{key_ty}, {val_ty}> {{ ");
+        let pieces: Vec<String> = fields
+            .iter()
+            .map(|(n, _)| format_record_key(n, key_ty))
+            .collect();
+        return write!(f, "{}", pack_record_fields(&head, &pieces, fields.len()));
+    }
+
+    let head = "{ ".to_string();
+    let pieces: Vec<String> = fields
+        .iter()
+        .map(|(n, t)| format!("{n}: {t}"))
+        .collect();
+    write!(f, "{}", pack_record_fields(&head, &pieces, fields.len()))
+}
+
+/// Pack as many `pieces` as fit in [`RECORD_DISPLAY_BUDGET`] after `head`.
+///
+/// - All fit → `head` + joined pieces + ` }`
+/// - Truncated → `head` + shown + `, ... N fields }` (`N` = total field count)
+fn pack_record_fields(head: &str, pieces: &[String], total: usize) -> String {
+    let trunc_suffix = format!(", ... {total} fields }}");
+    let full_suffix = " }";
+
+    // Prefer the largest prefix of `pieces` that fits the budget.
+    for n in (1..=pieces.len()).rev() {
+        let body = pieces[..n].join(", ");
+        let suffix = if n == total {
+            full_suffix
+        } else {
+            trunc_suffix.as_str()
+        };
+        let s = format!("{head}{body}{suffix}");
+        if s.len() <= RECORD_DISPLAY_BUDGET {
+            return s;
+        }
+    }
+
+    // Even one full piece is too long — hard-truncate the first key/field.
+    let room = RECORD_DISPLAY_BUDGET
+        .saturating_sub(head.len())
+        .saturating_sub(trunc_suffix.len())
+        .max(1);
+    let first = pieces.first().map(String::as_str).unwrap_or("?");
+    let cut: String = if first.chars().count() > room {
+        let mut t: String = first.chars().take(room.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    } else {
+        first.to_string()
+    };
+    format!("{head}{cut}{trunc_suffix}")
+}
+
+/// Infer the dynamic-key family used for a closed record’s field names.
+fn classify_record_key_type<'a>(names: impl Iterator<Item = &'a str>) -> &'static str {
+    let names: Vec<&str> = names.collect();
+    if names.is_empty() {
+        return "String";
+    }
+    if names.iter().all(|n| *n == "true" || *n == "false") {
+        return "Bool";
+    }
+    if names.iter().all(|n| is_int_field_name(n)) {
+        return "Int";
+    }
+    "String"
+}
+
+fn is_int_field_name(n: &str) -> bool {
+    let s = n.strip_prefix('-').unwrap_or(n);
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn format_record_key(name: &str, key_ty: &str) -> String {
+    match key_ty {
+        "Int" | "Bool" => name.to_string(),
+        _ if is_bare_ident_key(name) => name.to_string(),
+        _ => {
+            let mut s = String::from("\"");
+            for ch in name.chars() {
+                match ch {
+                    '\\' => s.push_str("\\\\"),
+                    '"' => s.push_str("\\\""),
+                    '\n' => s.push_str("\\n"),
+                    '\r' => s.push_str("\\r"),
+                    '\t' => s.push_str("\\t"),
+                    c if c.is_control() => s.push_str(&format!("\\u{{{:x}}}", c as u32)),
+                    c => s.push(c),
+                }
+            }
+            s.push('"');
+            s
+        }
+    }
+}
+
+fn is_bare_ident_key(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Replace free unification vars with `T`, `U`, `V`, `T1`, … (stable by first
+/// appearance). For IDE display of polymorphic / partially solved types.
+pub fn polish_free_vars(ty: &Type) -> Type {
+    let mut free = Vec::new();
+    collect_free_vars(ty, &mut free);
+    if free.is_empty() {
+        return ty.clone();
+    }
+    let map: HashMap<TypeVar, Type> = free
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (*v, Type::Param(pretty_type_var_name(i))))
+        .collect();
+    apply_var_subst(ty, &map)
+}
+
+fn pretty_type_var_name(i: usize) -> String {
+    const LETTERS: &[&str] = &["T", "U", "V", "W", "X", "Y", "Z"];
+    if i < LETTERS.len() {
+        LETTERS[i].to_string()
+    } else {
+        format!("T{}", i - LETTERS.len() + 1)
+    }
+}
+
+fn collect_free_vars(ty: &Type, out: &mut Vec<TypeVar>) {
+    match ty {
+        Type::Var(v) => {
+            if !out.contains(v) {
+                out.push(*v);
+            }
+        }
+        Type::Record(fields) => {
+            for (_, t) in fields {
+                collect_free_vars(t, out);
+            }
+        }
+        Type::Function { params, ret } => {
+            for p in params {
+                collect_free_vars(p, out);
+            }
+            collect_free_vars(ret, out);
+        }
+        Type::Named { args, .. } => {
+            for a in args {
+                collect_free_vars(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_var_subst(ty: &Type, map: &HashMap<TypeVar, Type>) -> Type {
+    match ty {
+        Type::Var(v) => map.get(v).cloned().unwrap_or_else(|| Type::Var(*v)),
+        Type::Record(fields) => Type::Record(
+            fields
+                .iter()
+                .map(|(n, t)| (n.clone(), apply_var_subst(t, map)))
+                .collect(),
+        ),
+        Type::Function { params, ret } => Type::Function {
+            params: params.iter().map(|p| apply_var_subst(p, map)).collect(),
+            ret: Box::new(apply_var_subst(ret, map)),
+        },
+        Type::Named { name, module, args } => Type::Named {
+            name: name.clone(),
+            module: module.clone(),
+            args: args.iter().map(|a| apply_var_subst(a, map)).collect(),
+        },
+        other => other.clone(),
     }
 }
 
@@ -520,10 +740,7 @@ fn occurs(var: TypeVar, ty: &Type, u: &Unifier) -> bool {
 
 /// Language scalar / non-std Named leftovers that still use empty module keys.
 fn is_language_scalar_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Bool" | "Int" | "UInt" | "Float" | "String" | "Never"
-    )
+    matches!(name, "Bool" | "Int" | "UInt" | "Float" | "String" | "Never")
 }
 
 fn intrinsic_modules_compatible(m1: &str, m2: &str, name: &str) -> bool {
@@ -598,7 +815,10 @@ pub fn instantiate(params: &[String], body: &Type, unifier: &mut Unifier) -> Typ
 
 pub fn substitute_params(ty: &Type, map: &HashMap<String, Type>) -> Type {
     match ty {
-        Type::Param(n) => map.get(n).cloned().unwrap_or_else(|| Type::Param(n.clone())),
+        Type::Param(n) => map
+            .get(n)
+            .cloned()
+            .unwrap_or_else(|| Type::Param(n.clone())),
         Type::Record(fs) => Type::Record(
             fs.iter()
                 .map(|(n, t)| (n.clone(), substitute_params(t, map)))
@@ -608,11 +828,7 @@ pub fn substitute_params(ty: &Type, map: &HashMap<String, Type>) -> Type {
             params: params.iter().map(|p| substitute_params(p, map)).collect(),
             ret: Box::new(substitute_params(ret, map)),
         },
-        Type::Named {
-            name,
-            module,
-            args,
-        } => Type::Named {
+        Type::Named { name, module, args } => Type::Named {
             name: name.clone(),
             module: module.clone(),
             args: args.iter().map(|a| substitute_params(a, map)).collect(),
@@ -627,9 +843,7 @@ pub fn contains_anonymous_record(ty: &Type, unifier: &Unifier) -> bool {
     match ty {
         Type::Record(_) => true,
         Type::Function { params, ret } => {
-            params
-                .iter()
-                .any(|p| contains_anonymous_record(p, unifier))
+            params.iter().any(|p| contains_anonymous_record(p, unifier))
                 || contains_anonymous_record(&ret, unifier)
         }
         Type::Named { args, .. } => args.iter().any(|a| contains_anonymous_record(a, unifier)),
@@ -641,9 +855,7 @@ pub fn contains_anonymous_record(ty: &Type, unifier: &Unifier) -> bool {
 pub fn storage_holds_anonymous_record(ty: &Type, unifier: &Unifier) -> bool {
     let ty = unifier.prune(ty);
     match ty {
-        Type::Named { name, args, .. }
-            if matches!(name.as_str(), "List" | "Dict" | "Set") =>
-        {
+        Type::Named { name, args, .. } if matches!(name.as_str(), "List" | "Dict" | "Set") => {
             args.iter().any(|a| contains_anonymous_record(a, unifier))
         }
         Type::Named { args, .. } => args
@@ -676,14 +888,8 @@ mod tests {
     fn unify_records_order_insensitive() {
         let mut u = Unifier::new();
         let abstracts = AbstractTable::new();
-        let a = Type::Record(vec![
-            ("x".into(), Type::Int),
-            ("y".into(), Type::Bool),
-        ]);
-        let b = Type::Record(vec![
-            ("y".into(), Type::Bool),
-            ("x".into(), Type::Int),
-        ]);
+        let a = Type::Record(vec![("x".into(), Type::Int), ("y".into(), Type::Bool)]);
+        let b = Type::Record(vec![("y".into(), Type::Bool), ("x".into(), Type::Int)]);
         assert!(u.unify(&a, &b, "", &abstracts).is_ok());
     }
 
@@ -721,5 +927,76 @@ mod tests {
         let abstracts = AbstractTable::new();
         assert!(u.unify(&Type::Never, &Type::Int, "", &abstracts).is_ok());
         assert!(u.unify(&Type::String, &Type::Never, "", &abstracts).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod pretty_tests {
+    use super::*;
+
+    #[test]
+    fn polish_free_vars_to_t() {
+        let t = Type::Function {
+            params: vec![Type::Var(TypeVar(11)), Type::list(Type::Var(TypeVar(11)))],
+            ret: Box::new(Type::list(Type::Var(TypeVar(11)))),
+        };
+        assert_eq!(t.display_pretty(), "(T, List<T>) => List<T>");
+    }
+
+    #[test]
+    fn declared_params_stay() {
+        let t = Type::Function {
+            params: vec![Type::Param("T".into()), Type::list(Type::Param("T".into()))],
+            ret: Box::new(Type::list(Type::Param("T".into()))),
+        };
+        assert_eq!(t.display_pretty(), "(T, List<T>) => List<T>");
+    }
+
+    #[test]
+    fn labels_shown_on_function() {
+        let t = Type::Function {
+            params: vec![Type::Param("T".into()), Type::list(Type::Param("T".into()))],
+            ret: Box::new(Type::list(Type::Param("T".into()))),
+        };
+        let labels = ["item".into(), "onto".into()];
+        assert_eq!(
+            t.display_pretty_with_labels(Some(&labels)),
+            "(item: T, onto: List<T>) => List<T>"
+        );
+    }
+
+    #[test]
+    fn homogeneous_record_displays_as_record_kv() {
+        let t = Type::Record(vec![("a".into(), Type::Int), ("b".into(), Type::Int)]);
+        assert_eq!(
+            t.display_pretty(),
+            "Record<String, Int> { a, b }"
+        );
+    }
+
+    #[test]
+    fn int_key_record_displays_record_int_v() {
+        let t = Type::Record(vec![("0".into(), Type::String), ("1".into(), Type::String)]);
+        assert_eq!(
+            t.display_pretty(),
+            "Record<Int, String> { 0, 1 }"
+        );
+    }
+
+    #[test]
+    fn large_homogeneous_record_packs_keys_into_budget() {
+        let fields: Vec<_> = (0..52).map(|i| (format!("k{i}"), Type::Int)).collect();
+        let t = Type::Record(fields);
+        let s = t.display_pretty();
+        assert!(s.starts_with("Record<String, Int> { "), "{s}");
+        assert!(s.contains("k0"), "{s}");
+        assert!(s.contains("... 52 fields }"), "{s}");
+        assert!(s.len() <= RECORD_DISPLAY_BUDGET, "len={} s={s}", s.len());
+    }
+
+    #[test]
+    fn heterogeneous_record_keeps_structural_form() {
+        let t = Type::Record(vec![("a".into(), Type::Int), ("b".into(), Type::String)]);
+        assert_eq!(t.display_pretty(), "{ a: Int, b: String }");
     }
 }

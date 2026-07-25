@@ -115,7 +115,7 @@ impl<'a> Parser<'a> {
         let mut links: u32 = 0;
 
         loop {
-            // Level-1 postfix (lbp 21): call / field / opt-field.
+            // Level-1 postfix (lbp 21): call / field / opt-field / index.
             // Template-tag fold is T5 — adjacent template after an expr falls
             // through and ends this loop.
             if min_bp <= 21 {
@@ -133,6 +133,26 @@ impl<'a> Parser<'a> {
                             kind: ExprKind::Call {
                                 callee: Box::new(lhs),
                                 args,
+                            },
+                        };
+                        continue;
+                    }
+                    TokenKind::LBracket => {
+                        let link_span = self.peek().span;
+                        self.check_link_depth(link_span, &mut links)?;
+                        self.bump(); // `[`
+                        let index = self.expr_bp(0)?;
+                        let end_tok =
+                            self.expect(&TokenKind::RBracket, "to close an index expression")?;
+                        lhs = Expr {
+                            span: Span {
+                                file: lhs.span.file,
+                                start: lhs.span.start,
+                                end: end_tok.span.end,
+                            },
+                            kind: ExprKind::Index {
+                                base: Box::new(lhs),
+                                index: Box::new(index),
                             },
                         };
                         continue;
@@ -721,12 +741,13 @@ impl<'a> Parser<'a> {
             // plus the interior `expr_bp` so 498 lists around it fail while
             // 498 ungrouped `{}` stay clean. Non-record groups keep a single
             // `expr_bp` frame so the 499/500 pure-group boundary holds.
-            let is_record = matches!(p.peek().kind, TokenKind::LBrace) && p.is_record_open();
-            let alias = p.lambda_body_root && is_record;
+            let is_map_lit = matches!(p.peek().kind, TokenKind::LBrace)
+                && (p.is_record_open() || p.is_dict_open());
+            let alias = p.lambda_body_root && is_map_lit;
             p.lambda_body_root = false;
             let inner = if alias {
                 p.expr_bp_inner(0)?
-            } else if is_record {
+            } else if is_map_lit {
                 p.with_depth(start, |p| p.expr_bp(0))?
             } else {
                 p.expr_bp(0)?
@@ -904,8 +925,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `{` → record literal when `is_record_open`; else block (§2.5).
+    /// `{` → record / dict literal when classified; else block (§2.5).
     fn record_or_block(&mut self) -> PResult<Expr> {
+        if self.is_dict_open() {
+            return self.dict_literal();
+        }
         if self.is_record_open() {
             self.record_literal()
         } else {
@@ -1031,14 +1055,14 @@ impl<'a> Parser<'a> {
                 None,
             ));
         }
-        if self.is_record_open() {
+        if self.is_record_open() || self.is_dict_open() {
             let span = self.peek().span;
             match pos {
                 BlockPos::IfBranch => {
                     return Err(self.error(
                         Code::E0017,
                         span,
-                        "this brace opens a record literal, but an `if`/`else` branch must be a block"
+                        "this brace opens a record or dict literal, but an `if`/`else` branch must be a block"
                             .into(),
                         Some("a branch needs a non-empty block with a value".into()),
                     ));
@@ -1144,9 +1168,8 @@ impl<'a> Parser<'a> {
         let scrutinee = self.expr()?;
         match &self.peek().kind {
             TokenKind::LBrace => {
-                let (arms, end_byte) = self.with_mode(
-                    NewlineMode::Skip,
-                    |p| -> PResult<(Vec<MatchArm>, u32)> {
+                let (arms, end_byte) =
+                    self.with_mode(NewlineMode::Skip, |p| -> PResult<(Vec<MatchArm>, u32)> {
                         p.expect(&TokenKind::LBrace, "to open a match body")?;
                         let mut arms = Vec::new();
                         if matches!(p.peek().kind, TokenKind::RBrace) {
@@ -1171,8 +1194,7 @@ impl<'a> Parser<'a> {
                         }
                         let end_tok = p.expect(&TokenKind::RBrace, "to close a match body")?;
                         Ok((arms, end_tok.span.end))
-                    },
-                )?;
+                    })?;
                 Ok(Expr {
                     span: Span {
                         file: start.file,
@@ -1187,9 +1209,8 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Pipe => {
-                let (arms, end_byte) = self.with_mode(
-                    NewlineMode::Skip,
-                    |p| -> PResult<(Vec<MatchArm>, u32)> {
+                let (arms, end_byte) =
+                    self.with_mode(NewlineMode::Skip, |p| -> PResult<(Vec<MatchArm>, u32)> {
                         let mut arms = Vec::new();
                         loop {
                             p.expect(&TokenKind::Pipe, "to introduce a match arm")?;
@@ -1200,8 +1221,7 @@ impl<'a> Parser<'a> {
                                 return Ok((arms, end));
                             }
                         }
-                    },
-                )?;
+                    })?;
                 if arms.is_empty() {
                     let span = self.peek().span;
                     return Err(self.error(
@@ -1230,9 +1250,7 @@ impl<'a> Parser<'a> {
                 Err(self.error(
                     Code::E0011,
                     span,
-                    format!(
-                        "expected `{{` or `|` to open a match body, found {found}"
-                    ),
+                    format!("expected `{{` or `|` to open a match body, found {found}"),
                     None,
                 ))
             }
@@ -1391,6 +1409,97 @@ impl<'a> Parser<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Dict literal when the first key is an **expression** form, not `ident:`
+    /// (R-DICT-LITERAL): `"a":`, `1:`, `true:`, …
+    /// Empty `{}` stays a record (empty dict needs a type annotation on `{}`).
+    fn is_dict_open(&self) -> bool {
+        let start = self.raw_pos_of_peek();
+        if !matches!(
+            self.tokens.get(start).map(|t| &t.kind),
+            Some(TokenKind::LBrace)
+        ) {
+            return false;
+        }
+        let mut i = start + 1;
+        while i < self.tokens.len() && matches!(self.tokens[i].kind, TokenKind::Newline) {
+            i += 1;
+        }
+        // Literal / keyword keys followed immediately by `:` (Skip-mode style).
+        match self.tokens.get(i).map(|t| &t.kind) {
+            Some(
+                TokenKind::Str(_)
+                | TokenKind::Int(_)
+                | TokenKind::Float(_)
+                | TokenKind::True
+                | TokenKind::False,
+            ) => matches!(
+                self.tokens.get(i + 1).map(|t| &t.kind),
+                Some(TokenKind::Colon)
+            ),
+            _ => false,
+        }
+    }
+
+    /// Dict literal in Skip mode: `key_expr : value_expr` pairs (expression keys).
+    fn dict_literal(&mut self) -> PResult<Expr> {
+        use crate::ast::DictLitEntry;
+        let start = self.peek().span;
+        self.with_mode(NewlineMode::Skip, |p| {
+            p.expect(&TokenKind::LBrace, "to open a dict literal")?;
+            let mut entries = Vec::new();
+            if !matches!(p.peek().kind, TokenKind::RBrace) {
+                loop {
+                    // Identifier `name:` is a record field — not legal inside a
+                    // dict literal (key form decides; no mixing).
+                    if matches!(p.peek().kind, TokenKind::LowerIdent(_))
+                        && matches!(p.nth(1).kind, TokenKind::Colon)
+                    {
+                        let span = p.peek().span;
+                        return Err(p.error(
+                            Code::E0011,
+                            span,
+                            "dict literal keys must be expressions (e.g. `\"a\": …`), not bare field names"
+                                .into(),
+                            Some(
+                                "use `{ a: 1 }` for a record, or quote the key: `{ \"a\": 1 }`"
+                                    .into(),
+                            ),
+                        ));
+                    }
+                    if matches!(p.peek().kind, TokenKind::Ellipsis | TokenKind::DotDot) {
+                        let span = p.peek().span;
+                        return Err(p.error(
+                            Code::E0011,
+                            span,
+                            "dict literals do not support spread".into(),
+                            Some("build with `dict.from` / `dict.insert` instead".into()),
+                        ));
+                    }
+                    let key = p.expr_bp(0)?;
+                    p.expect(&TokenKind::Colon, "after a dict literal key")?;
+                    let value = p.expr_bp(0)?;
+                    entries.push(DictLitEntry { key, value });
+                    if p.eat(&TokenKind::Comma) {
+                        if matches!(p.peek().kind, TokenKind::RBrace) {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let end_tok = p.expect(&TokenKind::RBrace, "to close a dict literal")?;
+            Ok(Expr {
+                span: Span {
+                    file: start.file,
+                    start: start.start,
+                    end: end_tok.span.end,
+                },
+                kind: ExprKind::DictLit(entries),
+            })
+        })
     }
 
     /// Record literal in Skip mode: `name: expr` or `...expr`; `..expr` → E0027.
@@ -1871,10 +1980,7 @@ mod tests {
         // Right-associative: a ? b : c ? d : e
         let e = expr_of("true ? 1 : false ? 2 : 3");
         match &e.kind {
-            ExprKind::Ternary {
-                else_branch,
-                ..
-            } => match &else_branch.kind {
+            ExprKind::Ternary { else_branch, .. } => match &else_branch.kind {
                 ExprKind::Ternary { .. } => {}
                 other => panic!("expected nested Ternary else, got {other:?}"),
             },
@@ -2632,7 +2738,9 @@ mod tests {
     fn t5_match_two_arms_and_trailing_comma() {
         let e = expr_of("match x { Some(v) => v, None => 0 }");
         match &e.kind {
-            ExprKind::Match { scrutinee, arms, .. } => {
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
                 assert_var(scrutinee, "x");
                 assert_eq!(arms.len(), 2);
                 assert!(arms[0].guard.is_none());
@@ -2823,7 +2931,9 @@ mod tests {
     fn t5_match_scrutinee_record_r_m2_27() {
         let e = expr_of("match { a: 1 } { r => r }");
         match &e.kind {
-            ExprKind::Match { scrutinee, arms, .. } => {
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
                 match &scrutinee.kind {
                     ExprKind::Record(items) => {
                         assert_eq!(items.len(), 1);

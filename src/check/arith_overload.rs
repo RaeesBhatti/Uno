@@ -296,11 +296,7 @@ pub(crate) fn binding_matches_args(
                     break;
                 }
             }
-            if ok {
-                Some(unifier.prune(&ret))
-            } else {
-                None
-            }
+            if ok { Some(unifier.prune(&ret)) } else { None }
         }
         _ => None,
     };

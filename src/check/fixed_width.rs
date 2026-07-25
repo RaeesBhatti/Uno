@@ -83,10 +83,7 @@ pub(crate) fn fixed_width_range(ty: &Type) -> Option<(&'static str, i64, i64)> {
 
 /// Types that participate in integer comparisons with Int (not UInt/Float lanes).
 pub(crate) fn widens_to_int(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Int | Type::U8 | Type::U16 | Type::U32 | Type::I32
-    )
+    matches!(ty, Type::Int | Type::U8 | Type::U16 | Type::U32 | Type::I32)
 }
 
 /// Rank for integer-family lub: higher = larger Ok type.
@@ -118,10 +115,7 @@ pub(crate) fn numeric_lub(lt: &Type, rt: &Type) -> Option<Type> {
         (Type::UInt, Type::UInt) => Some(Type::UInt),
         (a, b) if is_int_family(a) && is_int_family(b) => {
             // Signedness conflict at 32-bit: promote to Int.
-            if matches!(
-                (a, b),
-                (Type::U32, Type::I32) | (Type::I32, Type::U32)
-            ) {
+            if matches!((a, b), (Type::U32, Type::I32) | (Type::I32, Type::U32)) {
                 return Some(Type::Int);
             }
             let ra = int_family_rank(a).unwrap();

@@ -47,11 +47,9 @@ pub fn companion_module(ty: &Type, current_home: &str) -> Option<String> {
         }
         // Never is inert (does not produce a value at runtime).
         Type::Never => None,
-        Type::Void
-        | Type::Param(_)
-        | Type::Var(_)
-        | Type::Record(_)
-        | Type::Function { .. } => None,
+        Type::Void | Type::Param(_) | Type::Var(_) | Type::Record(_) | Type::Function { .. } => {
+            None
+        }
     }
 }
 

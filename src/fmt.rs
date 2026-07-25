@@ -725,6 +725,21 @@ fn first_expr_difference(left: &Expr, right: &Expr, path: &str) -> Option<String
             first_expr_difference(b1, b2, &format!("{path}.base"))
         }
         (
+            ExprKind::Index {
+                base: b1,
+                index: i1,
+            },
+            ExprKind::Index {
+                base: b2,
+                index: i2,
+            },
+        ) => {
+            if let Some(d) = first_expr_difference(b1, b2, &format!("{path}.base")) {
+                return Some(d);
+            }
+            first_expr_difference(i1, i2, &format!("{path}.index"))
+        }
+        (
             ExprKind::Call {
                 callee: c1,
                 args: a1,
@@ -747,6 +762,28 @@ fn first_expr_difference(left: &Expr, right: &Expr, path: &str) -> Option<String
             for (i, (x, y)) in a1.iter().zip(a2.iter()).enumerate() {
                 if x != y {
                     return Some(format!("path {path}.args[{i}]: argument mismatch"));
+                }
+            }
+            None
+        }
+        (ExprKind::DictLit(a), ExprKind::DictLit(b)) => {
+            if a.len() != b.len() {
+                return Some(format!(
+                    "path {path}.entries: length left={} right={}",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                if let Some(d) =
+                    first_expr_difference(&x.key, &y.key, &format!("{path}.entries[{i}].key"))
+                {
+                    return Some(d);
+                }
+                if let Some(d) =
+                    first_expr_difference(&x.value, &y.value, &format!("{path}.entries[{i}].value"))
+                {
+                    return Some(d);
                 }
             }
             None
@@ -803,8 +840,10 @@ fn expr_kind_name(k: &ExprKind) -> &'static str {
         ExprKind::Template(_) => "Template",
         ExprKind::Field { .. } => "Field",
         ExprKind::OptField { .. } => "OptField",
+        ExprKind::Index { .. } => "Index",
         ExprKind::List(_) => "List",
         ExprKind::Record(_) => "Record",
+        ExprKind::DictLit(_) => "DictLit",
         ExprKind::Call { .. } => "Call",
         ExprKind::Binary { .. } => "Binary",
         ExprKind::Pipe { .. } => "Pipe",
@@ -1082,6 +1121,10 @@ fn collect_expr_carriers(
         | ExprKind::Panic(base)
         | ExprKind::Assert(base)
         | ExprKind::Inspect(base) => collect_expr_carriers(text, base, tokens, out),
+        ExprKind::Index { base, index } => {
+            collect_expr_carriers(text, base, tokens, out);
+            collect_expr_carriers(text, index, tokens, out);
+        }
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Pipe {
             subject: lhs,
@@ -1124,6 +1167,12 @@ fn collect_expr_carriers(
                 }
             }
         }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                collect_expr_carriers(text, &e.key, tokens, out);
+                collect_expr_carriers(text, &e.value, tokens, out);
+            }
+        }
         ExprKind::Lambda { body, .. } => collect_expr_carriers(text, body, tokens, out),
         ExprKind::Block(b) => collect_block_carriers(text, b, tokens, out),
         ExprKind::If(i) => {
@@ -1146,7 +1195,9 @@ fn collect_expr_carriers(
                 }
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             collect_expr_carriers(text, scrutinee, tokens, out);
             for arm in arms {
                 collect_pattern_carriers(text, &arm.pattern, tokens, out);
@@ -1208,9 +1259,7 @@ fn collect_pattern_carriers(
                 collect_pattern_carriers(text, a, tokens, out);
             }
         }
-        PatternKind::Wildcard
-        | PatternKind::Binding(_)
-        | PatternKind::Literal(_) => {}
+        PatternKind::Wildcard | PatternKind::Binding(_) | PatternKind::Literal(_) => {}
     }
 }
 
@@ -1932,6 +1981,10 @@ fn direct_child_expr_spans(expr: &Expr) -> Vec<(u32, u32)> {
             }
         }
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => push(base),
+        ExprKind::Index { base, index } => {
+            push(base);
+            push(index);
+        }
         ExprKind::List(els) => {
             for e in els {
                 push(e);
@@ -1944,8 +1997,16 @@ fn direct_child_expr_spans(expr: &Expr) -> Vec<(u32, u32)> {
                 }
             }
         }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                push(&e.key);
+                push(&e.value);
+            }
+        }
         ExprKind::Lambda { body, .. } => push(body),
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             push(scrutinee);
             for arm in arms {
                 if let Some(g) = &arm.guard {
@@ -1963,7 +2024,8 @@ fn direct_child_expr_spans(expr: &Expr) -> Vec<(u32, u32)> {
         | ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Str(_)
-        | ExprKind::Bool(_) | ExprKind::Void
+        | ExprKind::Bool(_)
+        | ExprKind::Void
         | ExprKind::Var(_)
         | ExprKind::CtorName(_) => {}
     }
@@ -2261,7 +2323,42 @@ fn collect_expr_landmarks(
                 .unwrap_or(expr.span.end.saturating_sub(1).max(open));
             lm.push(landmark(close, path, "closer"));
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::DictLit(entries) => {
+            let open = find_spelling_offset(text, expr.span.start, expr.span.end, "{")
+                .unwrap_or(expr.span.start);
+            lm.push(landmark(open, path, "opener"));
+            let mut prev_end = open.saturating_add(1);
+            for (i, e) in entries.iter().enumerate() {
+                let ip = format!("{path}.entry.{i}");
+                collect_expr_landmarks(
+                    text,
+                    &e.key,
+                    &format!("{ip}.key"),
+                    lm,
+                    group_counter,
+                    group_index,
+                    retained_groups,
+                );
+                lm.push(landmark(e.key.span.end, ip.clone(), "colon"));
+                collect_expr_landmarks(
+                    text,
+                    &e.value,
+                    &format!("{ip}.value"),
+                    lm,
+                    group_counter,
+                    group_index,
+                    retained_groups,
+                );
+                lm.push(landmark(e.value.span.end, ip, "ListElementTerminator"));
+                prev_end = e.value.span.end;
+            }
+            let close = find_spelling_offset(text, prev_end, expr.span.end, "}")
+                .unwrap_or(expr.span.end.saturating_sub(1).max(open));
+            lm.push(landmark(close, path, "closer"));
+        }
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             collect_expr_landmarks(
                 text,
                 scrutinee,
@@ -2501,6 +2598,26 @@ fn collect_expr_landmarks(
             if let Some(dot) = find_spelling_offset(text, base.span.end, name.span.start, "?.") {
                 lm.push(landmark(dot + 2, path, "ListElementTerminator"));
             }
+        }
+        ExprKind::Index { base, index } => {
+            collect_expr_landmarks(
+                text,
+                base,
+                &format!("{path}.base"),
+                lm,
+                group_counter,
+                group_index,
+                retained_groups,
+            );
+            collect_expr_landmarks(
+                text,
+                index,
+                &format!("{path}.index"),
+                lm,
+                group_counter,
+                group_index,
+                retained_groups,
+            );
         }
         ExprKind::Template(t) => {
             for (i, (hole, _)) in t.rest.iter().enumerate() {
@@ -2803,6 +2920,16 @@ fn walk_expr_warnings(
         | ExprKind::Inspect(base) => {
             walk_expr_warnings(base, sites, WarningExprRoot::Other, tokens)
         }
+        ExprKind::Index { base, index } => {
+            walk_expr_warnings(base, sites, WarningExprRoot::Other, tokens);
+            walk_expr_warnings(index, sites, WarningExprRoot::Other, tokens);
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                walk_expr_warnings(&e.key, sites, WarningExprRoot::Other, tokens);
+                walk_expr_warnings(&e.value, sites, WarningExprRoot::Other, tokens);
+            }
+        }
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Pipe {
             subject: lhs,
@@ -2845,6 +2972,12 @@ fn walk_expr_warnings(
                 }
             }
         }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                walk_expr_warnings(&e.key, sites, WarningExprRoot::Other, tokens);
+                walk_expr_warnings(&e.value, sites, WarningExprRoot::Other, tokens);
+            }
+        }
         ExprKind::Lambda { body, .. } => {
             walk_expr_warnings(body, sites, WarningExprRoot::Other, tokens)
         }
@@ -2876,7 +3009,9 @@ fn walk_expr_warnings(
                 }
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             walk_expr_warnings(scrutinee, sites, WarningExprRoot::Other, tokens);
             for arm in arms {
                 if let Some(g) = &arm.guard {

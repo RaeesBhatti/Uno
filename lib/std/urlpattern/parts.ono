@@ -9,8 +9,8 @@ import "ono:option"
 import "ono:result"
 import "ono:dict"
 import { type Dict } from "ono:dict"
-import "file:../percent.ono"
-import { EncodePath, EncodeQuery, EncodeFragment, EncodeUserinfo } from "file:../percent.ono"
+import "file:../url/percent.ono"
+import { EncodePath, EncodeQuery, EncodeFragment, EncodeUserinfo } from "file:../url/percent.ono"
 import "file:./tokenize.ono"
 import {
   type Token,

@@ -6,9 +6,7 @@
 
 use std::collections::HashSet;
 
-use super::ty::{
-    AbstractTable, AdtTable, CtorShape, Type, Unifier,
-};
+use super::ty::{AbstractTable, AdtTable, CtorShape, Type, Unifier};
 
 /// Result of a comparability check. `path` is a dotted field/component path
 /// naming the first incomparable component (empty when the root type itself
@@ -95,15 +93,7 @@ fn check_at(
                         map.insert(param.clone(), arg.clone());
                     }
                     let underlying = super::ty::substitute_params(&info.underlying, &map);
-                    return check_at(
-                        &underlying,
-                        path,
-                        unifier,
-                        home,
-                        abstracts,
-                        adts,
-                        depth + 1,
-                    );
+                    return check_at(&underlying, path, unifier, home, abstracts, adts, depth + 1);
                 }
             }
             // Builtin structural containers: recurse into args.
@@ -126,30 +116,13 @@ fn check_at(
                             let child = join_path(path, &ctor.name);
                             // Instantiate payload params with args.
                             let p = instantiate_ctor_payload(p, &adt.params, args);
-                            check_at(
-                                &p,
-                                &child,
-                                unifier,
-                                home,
-                                abstracts,
-                                adts,
-                                depth + 1,
-                            )?;
+                            check_at(&p, &child, unifier, home, abstracts, adts, depth + 1)?;
                         }
                         CtorShape::Shape(fields) => {
                             for f in fields {
-                                let child =
-                                    join_path(path, &format!("{}.{}", ctor.name, f.name));
+                                let child = join_path(path, &format!("{}.{}", ctor.name, f.name));
                                 let ft = instantiate_ctor_payload(&f.ty, &adt.params, args);
-                                check_at(
-                                    &ft,
-                                    &child,
-                                    unifier,
-                                    home,
-                                    abstracts,
-                                    adts,
-                                    depth + 1,
-                                )?;
+                                check_at(&ft, &child, unifier, home, abstracts, adts, depth + 1)?;
                             }
                         }
                     }
@@ -193,6 +166,57 @@ pub fn is_legal_dict_set_key(
     is_legal_dict_set_key_rec(ty, unifier, home, abstracts, &mut HashSet::new())
 }
 
+/// Key types legal for dynamic record `has` / `get` / `r[k]` (R-RECORD-INDEX):
+/// `String` and all integer-family carriers (`Int`, `UInt`, `U8`…`I32`), or an
+/// abstract type over one of those. (Not `Bool` / `Float`.)
+pub fn is_legal_record_key(
+    ty: &Type,
+    unifier: &Unifier,
+    home: &str,
+    abstracts: &AbstractTable,
+) -> bool {
+    is_legal_record_key_rec(ty, unifier, home, abstracts, &mut HashSet::new())
+}
+
+fn is_legal_record_key_rec(
+    ty: &Type,
+    unifier: &Unifier,
+    home: &str,
+    abstracts: &AbstractTable,
+    visiting: &mut HashSet<(String, String)>,
+) -> bool {
+    let ty = unifier.expand_abstract(ty, home, abstracts);
+    let ty = unifier.prune(&ty);
+    match ty {
+        Type::Int | Type::UInt | Type::U8 | Type::U16 | Type::U32 | Type::I32 | Type::String => {
+            true
+        }
+        Type::Named {
+            ref name,
+            ref module,
+            ref args,
+        } => {
+            let key = (module.clone(), name.clone());
+            if !visiting.insert(key.clone()) {
+                return false;
+            }
+            if let Some(info) = abstracts.get(&key) {
+                let mut map = std::collections::HashMap::new();
+                for (param, arg) in info.params.iter().zip(args.iter()) {
+                    map.insert(param.clone(), arg.clone());
+                }
+                let underlying = super::ty::substitute_params(&info.underlying, &map);
+                let ok = is_legal_record_key_rec(&underlying, unifier, home, abstracts, visiting);
+                visiting.remove(&key);
+                return ok;
+            }
+            visiting.remove(&key);
+            false
+        }
+        _ => false,
+    }
+}
+
 fn is_legal_dict_set_key_rec(
     ty: &Type,
     unifier: &Unifier,
@@ -227,13 +251,7 @@ fn is_legal_dict_set_key_rec(
                     map.insert(param.clone(), arg.clone());
                 }
                 let underlying = super::ty::substitute_params(&info.underlying, &map);
-                return is_legal_dict_set_key_rec(
-                    &underlying,
-                    unifier,
-                    home,
-                    abstracts,
-                    visiting,
-                );
+                return is_legal_dict_set_key_rec(&underlying, unifier, home, abstracts, visiting);
             }
             false
         }
@@ -244,8 +262,8 @@ fn is_legal_dict_set_key_rec(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::ty::{AbstractInfo, Unifier};
+    use super::*;
 
     #[test]
     fn function_field_is_incomparable_with_path() {

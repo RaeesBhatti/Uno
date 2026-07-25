@@ -617,8 +617,7 @@ fn if_else_always_multi_line_blocks() {
 "#;
     let out = format_src(src).unwrap();
     assert_eq!(
-        out,
-        "function f(x: Int): Int {\n  if (x < 0) {\n    0\n  } else {\n    x\n  }\n}\n",
+        out, "function f(x: Int): Int {\n  if (x < 0) {\n    0\n  } else {\n    x\n  }\n}\n",
         "got:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
@@ -712,8 +711,7 @@ fn if_else_pure_returns_elide_else() {
 "#;
     let out = format_src(src).unwrap();
     assert_eq!(
-        out,
-        "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  }\n\n  return x\n}\n",
+        out, "function f(x: Int): Int {\n  if (x < 0) {\n    return 0\n  }\n\n  return x\n}\n",
         "got:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
@@ -904,9 +902,7 @@ fn early_exit_if_blank_line_before_continuation() {
     // R-FMT-EXIT-BLANK: only one statement (`let raw`) after early-exit blank
     // → no extra blank before final produce.
     assert!(
-        out.contains(
-            "let raw = string.slice(of: buf, from: 0, to: totalNeeded)\n      produce 2"
-        ),
+        out.contains("let raw = string.slice(of: buf, from: 0, to: totalNeeded)\n      produce 2"),
         "no blank before produce with only one statement above:\n{out}"
     );
     assert!(
@@ -1035,9 +1031,7 @@ fn early_return_analysis_matches_law() {
     assert!(block_always_exits(&b));
 
     // if without else does not always exit (even when then returns).
-    let b = parse_fn_body(
-        "function f(x: Int): Int {\n  if (x < 0) { return 0 }\n  return x\n}\n",
-    );
+    let b = parse_fn_body("function f(x: Int): Int {\n  if (x < 0) { return 0 }\n  return x\n}\n");
     // whole body exits; isolate the if item
     let ast::BlockItem::Expr(if_e) = &b.items[0] else {
         panic!("expected if");
@@ -1308,4 +1302,3 @@ function make(t: String, v: String): Token {
         "different names must stay labeled:\n{out}"
     );
 }
-

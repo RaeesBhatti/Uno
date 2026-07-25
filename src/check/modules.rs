@@ -103,10 +103,7 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
                         code: Code::E0502,
                         span,
                         message: format!("invalid import `{import_path}`: {msg}"),
-                        hint: Some(
-                            "examples: `ono:list`, `nodejs:net`, `file:./http.ono`"
-                                .into(),
-                        ),
+                        hint: Some("examples: `ono:list`, `nodejs:net`, `file:./http.ono`".into()),
                     });
                     continue;
                 }
@@ -130,7 +127,17 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
                 ImportSpec::Std(_) | ImportSpec::Platform(_) => {
                     resolve_lib_package_file(&resolved).unwrap_or_else(|| PathBuf::from(&resolved))
                 }
-                _ => PathBuf::from(&resolved),
+                ImportSpec::File(_) => {
+                    // Package-relative `file:./x.ono` may resolve to a lib key
+                    // (`url/percent`); load from lib_root when present.
+                    resolve_lib_package_file(&resolved)
+                        .or_else(|| {
+                            // Absolute / project-relative filesystem path.
+                            let p = PathBuf::from(&resolved);
+                            p.is_file().then_some(p)
+                        })
+                        .unwrap_or_else(|| PathBuf::from(&resolved))
+                }
             };
             match std::fs::read_to_string(&file_path) {
                 Ok(text) => {
@@ -285,12 +292,12 @@ fn clean_path_components(path: &Path) -> PathBuf {
 ///
 /// | Scheme | Example | Resolves to |
 /// |--------|---------|-------------|
-/// | `ono:` | `ono:list` | portable stdlib under `lib/std/list.ono` |
+/// | `ono:` | `ono:list` | portable package under `lib/std/` |
 /// | `nodejs:` | `nodejs:net` | platform package `nodejs/net` under `lib/` |
 /// | `file:` | `file:./http.ono` | filesystem path (`.ono` required) |
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ImportSpec {
-    /// Portable stdlib package id as stored on disk (`std/list`).
+    /// Portable package id under `lib/std/` (`std/list`, `std/url`, …).
     Std(String),
     /// Platform package id as stored on disk (`nodejs/net`).
     Platform(String),
@@ -298,27 +305,34 @@ enum ImportSpec {
     File(String),
 }
 
+/// Map a single-segment `ono:` name to its stable package key under `lib/std/`.
+///
+/// Public entry is always `lib/std/{name}.ono` → key `std/{name}`
+/// (e.g. `ono:list`, `ono:url`, `ono:urlpattern`). Multi-file helpers live in
+/// `lib/std/{name}/` and are loaded via `file:./{name}/…` from the entry.
+fn resolve_ono_package_key(name: &str) -> String {
+    format!("std/{name}")
+}
+
 /// Parse `ono:` / `nodejs:` / `file:` import strings.
 fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
     let Some((scheme, rest)) = import_path.split_once(':') else {
-        return Err(
-            "imports must use a scheme (`ono:…`, `nodejs:…`, or `file:…`)".into(),
-        );
+        return Err("imports must use a scheme (`ono:…`, `nodejs:…`, or `file:…`)".into());
     };
     if rest.is_empty() {
         return Err(format!("empty path after `{scheme}:`"));
     }
     match scheme {
         "ono" => {
-            // Portable language packages: `ono:list` → `lib/std/list.ono`.
+            // Portable packages: single name only (`ono:list`, `ono:url`).
             // Host I/O is `nodejs:*` or user `extern` — not `ono:fs` / `ono:web/…`.
             if rest.contains('/') {
                 Err(
-                    "ono: packages are a single name (`ono:list`); host APIs use `nodejs:…` or `file:…`/`extern`"
+                    "ono: packages are a single name (`ono:list`, `ono:url`); host APIs use `nodejs:…` or `file:…`/`extern`"
                         .into(),
                 )
             } else {
-                Ok(ImportSpec::Std(format!("std/{rest}")))
+                Ok(ImportSpec::Std(resolve_ono_package_key(rest)))
             }
         }
         "nodejs" => {
@@ -328,10 +342,7 @@ fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
             Ok(ImportSpec::Platform(format!("nodejs/{rest}")))
         }
         "file" => {
-            if !(rest.starts_with("./")
-                || rest.starts_with("../")
-                || rest.starts_with('/'))
-            {
+            if !(rest.starts_with("./") || rest.starts_with("../") || rest.starts_with('/')) {
                 return Err(
                     "file: path must be relative (`file:./http.ono`) or absolute (`file:/…/x.ono`)"
                         .into(),
@@ -339,8 +350,7 @@ fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
             }
             if !rest.ends_with(".ono") {
                 return Err(
-                    "file: path must include the `.ono` extension (`file:./http.ono`)"
-                        .into(),
+                    "file: path must include the `.ono` extension (`file:./http.ono`)".into(),
                 );
             }
             Ok(ImportSpec::File(rest.to_string()))
@@ -359,21 +369,17 @@ fn import_path_is_allowed(import_path: &str) -> bool {
 
 /// Resolve an import path to a stable module path key.
 ///
-/// Written form uses schemes (`ono:list`, `nodejs:net`, `file:./http.ono`).
+/// Written form uses schemes (`ono:list`, `ono:url`, `nodejs:net`, `file:./http.ono`).
 ///
 /// **R-STD-INTRINSIC:** `ono:` and `nodejs:` packages use **stable package ids**
-/// as keys (`std/list`, `nodejs/net`) — not absolute filesystem paths — so type
-/// home modules match syntax wiring and stay independent of `ONO_LIB` layout.
-/// `file:` imports still resolve to filesystem path keys.
+/// as keys (`std/list`, `std/url`, `nodejs/net`) — not absolute filesystem
+/// paths — so type home modules match syntax wiring and stay independent of
+/// `ONO_LIB` layout. `file:` imports resolve to package keys when under `lib/`,
+/// else filesystem path keys.
 pub fn resolve_import_path(importer_key: &str, import_path: &str) -> String {
     match parse_import_spec(import_path) {
         Ok(ImportSpec::Std(pkg)) | Ok(ImportSpec::Platform(pkg)) => pkg,
-        Ok(ImportSpec::File(path_spec)) => {
-            // Extension is required by `parse_import_spec` (`.ono`).
-            let importer = Path::new(importer_key);
-            let base = importer.parent().unwrap_or_else(|| Path::new("."));
-            normalize_path_key(&base.join(&path_spec))
-        }
+        Ok(ImportSpec::File(path_spec)) => resolve_file_import_key(importer_key, &path_spec),
         Err(_) => {
             // Caller should have rejected; keep previous relative join as last resort.
             let importer = Path::new(importer_key);
@@ -383,14 +389,50 @@ pub fn resolve_import_path(importer_key: &str, import_path: &str) -> String {
     }
 }
 
-/// Path key for a primary source file: `lib/std/foo.ono` → `std/foo`, else normalize.
+/// Resolve a `file:` import to a stable module key.
+fn resolve_file_import_key(importer_key: &str, path_spec: &str) -> String {
+    // Prefer resolving relative to the importer's real file under lib/ when the
+    // importer is a package key (`std/url`) or an absolute path under lib.
+    if let Some(joined) = resolve_file_import_path(importer_key, path_spec) {
+        if let Some(rel) = lib_relative_source(&joined) {
+            let s = rel.to_string_lossy();
+            if let Some(stem) = s.strip_suffix(".ono") {
+                return stem.to_string();
+            }
+        }
+        return normalize_path_key(&joined);
+    }
+    let importer = Path::new(importer_key);
+    let base = importer.parent().unwrap_or_else(|| Path::new("."));
+    normalize_path_key(&base.join(path_spec))
+}
+
+/// Filesystem path for a `file:` import relative to the importer module.
+fn resolve_file_import_path(importer_key: &str, path_spec: &str) -> Option<PathBuf> {
+    // Package key importer: `std/url` → lib/std/url.ono
+    if let Some(root) = lib_root() {
+        let as_pkg_file = root.join(format!("{importer_key}.ono"));
+        if as_pkg_file.is_file() {
+            let base = as_pkg_file.parent()?;
+            return Some(clean_path_components(&base.join(path_spec)));
+        }
+    }
+    // Absolute / existing filesystem importer key.
+    let importer = Path::new(importer_key);
+    if importer.is_file() || importer_key.ends_with(".ono") {
+        let base = importer.parent().unwrap_or_else(|| Path::new("."));
+        return Some(clean_path_components(&base.join(path_spec)));
+    }
+    None
+}
+
+/// Path key for a primary source file: `lib/std/foo.ono` → `std/foo`,
+/// `lib/std/url/host.ono` → `std/url/host`, else normalize.
 pub fn primary_module_key(path: &Path) -> String {
     if let Some(rel) = lib_relative_source(path) {
         let s = rel.to_string_lossy();
         if let Some(stem) = s.strip_suffix(".ono") {
-            if stem.starts_with("std/") || stem.starts_with("nodejs/") {
-                return stem.to_string();
-            }
+            return stem.to_string();
         }
     }
     // Also match non-canonicalized paths under a known lib root.
@@ -398,9 +440,7 @@ pub fn primary_module_key(path: &Path) -> String {
         if let Ok(rel) = path.strip_prefix(&root) {
             let s = rel.to_string_lossy();
             if let Some(stem) = s.strip_suffix(".ono") {
-                if stem.starts_with("std/") || stem.starts_with("nodejs/") {
-                    return stem.to_string();
-                }
+                return stem.to_string();
             }
         }
     }
@@ -415,7 +455,7 @@ pub fn is_platform_lib_path(import_path: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
-/// True when the package id is portable stdlib under `lib/std/` (`std/list`).
+/// True when the package id is portable under `lib/std/` (`std/list`, `std/url`, …).
 pub fn is_std_lib_path(import_path: &str) -> bool {
     import_path.starts_with("std/")
         || import_path
@@ -476,25 +516,19 @@ fn walk_up_lib(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Map `nodejs/net` or `std/list` → `<lib_root>/…/*.ono` when the file exists.
+/// Map package keys (`nodejs/net`, `std/list`, `std/url`) → `<lib_root>/…/*.ono`.
 fn resolve_lib_package_file(import_path: &str) -> Option<PathBuf> {
-    if !is_platform_lib_path(import_path) && !is_std_lib_path(import_path) {
-        return None;
-    }
     let root = lib_root()?;
     let rel = if import_path.starts_with("ono:") {
-        format!("std/{}.ono", import_path.trim_start_matches("ono:"))
+        let name = import_path.trim_start_matches("ono:");
+        format!("{}.ono", resolve_ono_package_key(name))
     } else if import_path.ends_with(".ono") {
         import_path.to_string()
     } else {
         format!("{import_path}.ono")
     };
-    let file = root.join(rel);
-    if file.is_file() {
-        Some(file)
-    } else {
-        None
-    }
+    let file = root.join(&rel);
+    if file.is_file() { Some(file) } else { None }
 }
 
 /// Map `nodejs/net` → `<lib_root>/nodejs/net.ono` when the file exists.
@@ -662,6 +696,14 @@ mod tests {
         assert_eq!(
             parse_import_spec("ono:list").unwrap(),
             ImportSpec::Std("std/list".into())
+        );
+        assert_eq!(
+            parse_import_spec("ono:url").unwrap(),
+            ImportSpec::Std("std/url".into())
+        );
+        assert_eq!(
+            parse_import_spec("ono:urlpattern").unwrap(),
+            ImportSpec::Std("std/urlpattern".into())
         );
         assert_eq!(
             parse_import_spec("nodejs:net").unwrap(),

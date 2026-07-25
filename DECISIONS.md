@@ -1272,12 +1272,12 @@ body-as-value (no `return`). Self-tail form is `return self(...)`.
 
 ## R-URL-1 — Pure Ono WHATWG URL subset (2026-07-21)
 
-`lib/url/` is a **pure Ono** implementation of a coherent subset of the WHATWG
+`ono:url` (`lib/std/url.ono`) is a **pure Ono** implementation of a coherent subset of the WHATWG
 URL Standard (basic URL parser, host parser/serializer, percent-encode sets,
 URL serializer). No JS / Node imports inside `lib/url/*`.
 
-- **Placement:** `lib/url/{percent,host,url}.ono`; apps import
-  `file:…/lib/url/url.ono`.
+- **Placement:** `lib/std/url.ono + lib/std/url/{percent,host}.ono`; apps import
+  `ono:url`.
 - **No IDNA:** non-ASCII domains fail; domains are ASCII-lowercased only.
 - **ASCII-first percent coding:** encode sets use ASCII tables; `%HH` decode
   expands only ASCII bytes (no multi-byte UTF-8 reassembly).
@@ -1292,7 +1292,7 @@ trust boundary of pure protocol code.
 
 ## R-URL-2 — No pure proposition returns in `lib/url` (2026-07-21)
 
-Functions in `lib/url/**/*.ono` must not return pure **`Bool`** (R-NO-PROP).
+Functions in `lib/std/url/**` and `lib/std/urlpattern/**` must not return pure **`Bool`** (R-NO-PROP).
 Prefer encode/parse results, domain ADTs that drive different actions, or
 `Option`/`Result` with a used payload. Parameters that were `Bool` flags may
 become domain ADTs (`FragmentPolicy`, `HostParseMode`) as params **or** results.
@@ -1462,6 +1462,114 @@ Language `Bool` has identity `toBool` (`std/bool`). User types export
 
 **Negative space.** No `addU8`-style name protocols. `??` / pipes stay
 language-level for now.
+
+## R-DICT-LITERAL — dict map sugar (2026-07-24)
+
+**Parse** separates identifier fields from expression keys. **Typing:**
+**untyped braces are always Record** (when keys are compile-time literals);
+**Dict requires a type annotation**. Empty `{}` with no annotation is an error.
+
+| Surface | Untyped (`let a = …`) | With `Dict` annotation |
+|---------|----------------------|-------------------------|
+| `{ a: 1 }` | Record | Error (use expression keys) |
+| `{ "a": 1, "b": 2 }` | **Record** | **Dict** |
+| `{ 1: "x" }` | **Record** (field `"1"`) | Dict |
+| `{ true: 0 }` | **Record** (field `"true"`) | Dict |
+| `{}` | **Type error** | **Empty dict only** |
+
+Empty **records** (value or type `{}`) are banned. The only legal empty map
+is empty **Dict**.
+
+```ono
+let a = { "a": "123", "b": "123we" }   // Record
+let b = { 1: "x" }                     // Record; access via b[1] / record.get
+let d: Dict<String, String> = { "a": "1" }  // Dict — annotation required
+// let e = {}                          // error — not a record
+// type Empty = {}                     // error — empty record type banned
+let empty: Dict<String, Int> = {}      // ok — empty Dict
+```
+
+Rules:
+- Untyped non-empty expression-key map → Record if every key is a **literal**
+  (string / int / bool); field name is the key’s spelling.
+- Non-literal keys without `Dict` annotation → type error.
+- Dict only when expected type is `Dict` (including empty `{}` with Dict type).
+- Empty `{}` → empty Dict only when annotated `Dict<…>`; never an empty record.
+- Empty record **type** `{}` is a type error.
+- Index sugar `d[k]` → `dict.get` / record dynamic get remains (R-RECORD-INDEX).
+
+## R-RECORD-VALUE-ONLY — anonymous records are values, never types (2026-07-24)
+
+**Law:** `{ … }` may appear only as a **value** (literal). It must never appear
+as a **type expression** (parameters, returns, annotations, type-decl fields,
+`Option<{…}>`, etc.).
+
+| Form | Rule |
+|------|------|
+| `let p = { x: 1 }` (value, incl. private module-level) | **OK** — inferred `Type::Record` |
+| `let p: { x: Int } = …` | **E0632** — written record type |
+| `function f(p: { x: Int })` / `(): { x: Int }` | **E0632** |
+| `Option<{ x: Int }>` / `Result<{…}, E>` | **E0632** |
+| `List<{…}>` / Dict·Set of records | **E0632** (R2 + value-only) |
+| `export let p = { x: 1 }` | **E0632** — public API seal |
+| Named shape `type Point = Point(x: Int)` | **OK** — use for signatures |
+
+Checker: `resolve_type` rejects `TypeExprKind::Record` with
+“anonymous records cannot be used as types”. Export seal still rejects
+exported bindings whose **inferred** type contains an anonymous record.
+
+```ono
+// OK
+let digits = { "0": 0, "1": 1 }
+export function digitValue(ch: String): Option<Int> {
+  return digits[ch]
+}
+
+type Point = Point(x: Int, y: Int)
+export function origin(unused: Int): Point {
+  return Point(x: 0, y: 0)
+}
+
+// E0632
+function bad(p: { x: Int }): Int { return p.x }
+export let leak = { x: 1 }
+```
+
+Lookup tables in `lib/std/url/percent.ono` are private module record **values**.
+
+Supersedes the weaker “private rest + export seal only” reading of R3: the
+primary law is **value vs type**, not flow vs rest.
+
+## R-RECORD-INDEX — dynamic record keys + `[]` (2026-07-24)
+
+Records stay **immutable, compile-time shapes** with static access (`r.port`).
+Runtime keys already exist on the frozen object; the language now exposes them:
+
+```ono
+import "ono:record"
+
+let r = { a: 1, b: 2 }
+record.has(of: r, key: "a")     // Bool — own property
+record.get(of: r, key: k)       // Option<Int> when all fields share Int
+r[k]                            // sugar for get → Option<_>
+```
+
+**`get` / `[]` typing:** key is **`String` or any integer-family type**
+(`Int`, `UInt`, `U8`, `U16`, `U32`, `I32`, or an abstract over one of those).
+Integers are **stringified** for property lookup (runtime object keys are
+strings). Value is `Option<V>` only when every field type unifies to a single
+`V` (homogeneous records). Heterogeneous fields → type error; use static
+`.field` or `Dict<K, V>`. Empty record → `Option` of a free var (always `None`
+at runtime). Not `Bool` / `Float` as record keys.
+
+**`[]` also works on `Dict`:** `d[k]` → `dict.get(of: d, key: k)` → `Option<V>`
+with key type `K`.
+
+**Not unified with Dict.** Records = fixed labels; Dict = open maps. Shape ADTs
+are not records for dynamic get (use fields / match).
+
+Package: `ono:record` (`lib/std/record.ono` + shim). Index sugar does not
+require an import (codegen pulls `std/record` / `std/dict` as needed).
 
 ## R-ARITH-RESULT — numeric arithmetic yields `Result` (2026-07-24)
 
@@ -1965,10 +2073,10 @@ without braces) is **not** rewritten.
 ## R-URLPATTERN-1 — Pure Ono URL Pattern Phase 1 (2026-07-22)
 
 Implement a pure Ono subset of the [URL Pattern Standard](https://urlpattern.spec.whatwg.org/)
-under `lib/url/pattern/`. Spec snapshots live in `.context/urlpattern/`.
+as `ono:urlpattern` (`lib/std/urlpattern.ono`). Spec snapshots live in `.context/urlpattern/`.
 
 **In scope:** tokenize, part-list parse/match, constructor-string create, component
-init, `exec` / `matchUrl` against `lib/url` parses. Matching uses an explicit part-list
+init, `exec` / `matchUrl` against `ono:url` parses. Matching uses an explicit part-list
 matcher (spec allows non-RegExp matching when there are no custom regexp groups).
 
 **Out of scope (Phase 1):** custom regexp groups (`PatternUnsupportedRegexp`), full ES

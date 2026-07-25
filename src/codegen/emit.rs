@@ -5,18 +5,17 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::{
     Arg, BinaryOp, Block, BlockItem, CtorKind, Decl, ElseBranch, Expr, ExprKind, ExternDecl,
-    FunctionDecl, IfExpr, Import, ImportKind, ImportItem, LambdaParam, LetDecl, LetLhs, Module,
+    FunctionDecl, IfExpr, Import, ImportItem, ImportKind, LambdaParam, LetDecl, LetLhs, Module,
     PipeOp, RecordItem, TemplateTag, TypeAdtDecl, UnaryOp,
 };
 use crate::check::{
-    ArithDomain, ArithDomains, ArithOpTargets, CallProtocol, CallProtocols, TemplateToStrings,
-    ToBoolTargets, import_binding_name,
+    ArithDomain, ArithDomains, ArithOpTargets, CallProtocol, CallProtocols, DictLitAsDict,
+    EmptyDictLits, IndexTarget, IndexTargets, TemplateToStrings, ToBoolTargets,
+    import_binding_name,
 };
 
 use super::match_emit::{bind_pattern, js_ident, js_string, match_condition};
-use super::runtime_path::{
-    self, RuntimeLayout, copy_runtime_into, resolve_runtime_root,
-};
+use super::runtime_path::{self, RuntimeLayout, copy_runtime_into, resolve_runtime_root};
 use super::tail::{is_self_call, needs_tail_loop};
 
 /// Forms that must emit as statements inside a block so `return` / self-tail
@@ -79,6 +78,12 @@ pub struct EmitInput<'a> {
     pub template_to_strings: &'a TemplateToStrings,
     /// Operand spans → `toBool` targets (R-TOBOOL).
     pub to_bool_targets: &'a ToBoolTargets,
+    /// Index spans → Record/Dict get targets (R-RECORD-INDEX).
+    pub index_targets: &'a IndexTargets,
+    /// Empty `{}` spans typed as Dict (R-DICT-LITERAL).
+    pub empty_dict_lits: &'a EmptyDictLits,
+    /// Expression-key braces typed as Dict (not default Record).
+    pub dict_lit_as_dict: &'a DictLitAsDict,
     /// path_key → output `.mjs` path for user modules.
     pub user_module_outputs: &'a HashMap<String, PathBuf>,
     /// Runtime layout (copied under out).
@@ -126,17 +131,16 @@ pub struct BuildModule<'a> {
     pub arith_op_targets: &'a ArithOpTargets,
     pub template_to_strings: &'a TemplateToStrings,
     pub to_bool_targets: &'a ToBoolTargets,
+    pub index_targets: &'a IndexTargets,
+    pub empty_dict_lits: &'a EmptyDictLits,
+    pub dict_lit_as_dict: &'a DictLitAsDict,
 }
 
 /// Emit every module under `out_dir` and copy runtime. Does **not** typecheck.
 pub fn build_program(input: BuildProgramInput<'_>) -> Result<BuildOutput, EmitError> {
     let out_dir = input.out_dir.to_path_buf();
-    std::fs::create_dir_all(&out_dir).map_err(|e| {
-        EmitError::new(format!(
-            "cannot create out dir {}: {e}",
-            out_dir.display()
-        ))
-    })?;
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| EmitError::new(format!("cannot create out dir {}: {e}", out_dir.display())))?;
 
     let source_root = resolve_runtime_root().map_err(EmitError::new)?;
     let out_runtime = copy_runtime_into(&out_dir, &source_root).map_err(EmitError::new)?;
@@ -159,9 +163,8 @@ pub fn build_program(input: BuildProgramInput<'_>) -> Result<BuildOutput, EmitEr
             .cloned()
             .ok_or_else(|| EmitError::new("internal: missing output path"))?;
         if let Some(parent) = output_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                EmitError::new(format!("cannot create {}: {e}", parent.display()))
-            })?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| EmitError::new(format!("cannot create {}: {e}", parent.display())))?;
         }
         let result = emit_module(EmitInput {
             module_path: &m.module_path,
@@ -173,12 +176,14 @@ pub fn build_program(input: BuildProgramInput<'_>) -> Result<BuildOutput, EmitEr
             arith_op_targets: m.arith_op_targets,
             template_to_strings: m.template_to_strings,
             to_bool_targets: m.to_bool_targets,
+            index_targets: m.index_targets,
+            empty_dict_lits: m.empty_dict_lits,
+            dict_lit_as_dict: m.dict_lit_as_dict,
             user_module_outputs: &user_module_outputs,
             runtime: &runtime,
         })?;
-        std::fs::write(&output_path, result.source.as_bytes()).map_err(|e| {
-            EmitError::new(format!("cannot write {}: {e}", output_path.display()))
-        })?;
+        std::fs::write(&output_path, result.source.as_bytes())
+            .map_err(|e| EmitError::new(format!("cannot write {}: {e}", output_path.display())))?;
         // Platform lib modules may ship sibling `*.mjs` shims (extern targets).
         // Copy them next to the emitted file; never overwrite the emitted module.
         copy_sibling_mjs_shims(&m.source_path, &output_path)?;
@@ -218,19 +223,14 @@ fn module_output_path(out_dir: &Path, source_path: &Path, module_path: &str) -> 
 ///
 /// Skips any file whose name equals the emitted module basename so a
 /// same-named source `.mjs` cannot clobber the Ono emit product.
-fn copy_sibling_mjs_shims(
-    source_path: &Path,
-    output_path: &Path,
-) -> Result<(), EmitError> {
+fn copy_sibling_mjs_shims(source_path: &Path, output_path: &Path) -> Result<(), EmitError> {
     let Some(src_dir) = source_path.parent() else {
         return Ok(());
     };
     let Some(out_dir) = output_path.parent() else {
         return Ok(());
     };
-    let emitted_name = output_path
-        .file_name()
-        .map(|s| s.to_os_string());
+    let emitted_name = output_path.file_name().map(|s| s.to_os_string());
     let entries = match std::fs::read_dir(src_dir) {
         Ok(e) => e,
         Err(e) => {
@@ -274,6 +274,9 @@ struct Emitter<'a> {
     arith_op_targets: &'a ArithOpTargets,
     template_to_strings: &'a TemplateToStrings,
     to_bool_targets: &'a ToBoolTargets,
+    index_targets: &'a IndexTargets,
+    empty_dict_lits: &'a EmptyDictLits,
+    dict_lit_as_dict: &'a DictLitAsDict,
     output_path: PathBuf,
     source_path: PathBuf,
     user_module_outputs: &'a HashMap<String, PathBuf>,
@@ -323,6 +326,9 @@ impl<'a> Emitter<'a> {
             arith_op_targets: input.arith_op_targets,
             template_to_strings: input.template_to_strings,
             to_bool_targets: input.to_bool_targets,
+            index_targets: input.index_targets,
+            empty_dict_lits: input.empty_dict_lits,
+            dict_lit_as_dict: input.dict_lit_as_dict,
             output_path: input.output_path.to_path_buf(),
             source_path: input.source_path.to_path_buf(),
             user_module_outputs: input.user_module_outputs,
@@ -395,10 +401,7 @@ impl<'a> Emitter<'a> {
         for module_path in paths {
             let alias = self.to_string_imports[&module_path].clone();
             let spec = self.import_spec_for_module_path(&module_path)?;
-            ts_imports.push_str(&format!(
-                "import * as {alias} from {};\n",
-                js_string(&spec)
-            ));
+            ts_imports.push_str(&format!("import * as {alias} from {};\n", js_string(&spec)));
         }
 
         let mut out = String::new();
@@ -408,10 +411,7 @@ impl<'a> Emitter<'a> {
             &self.runtime.out_runtime,
             "ono_runtime",
         );
-        out.push_str(&format!(
-            "import * as __ono from {};\n",
-            js_string(&rt)
-        ));
+        out.push_str(&format!("import * as __ono from {};\n", js_string(&rt)));
         out.push_str(
             "const { Some, None, Ok, Err, Overflow, DivisionByZero, string: __template } = __ono;\n",
         );
@@ -445,9 +445,11 @@ impl<'a> Emitter<'a> {
             return Ok(runtime_path::import_path_between(&self.output_path, out));
         }
         // Suffix match (absolute path keys).
-        if let Some((_, out)) = self.user_module_outputs.iter().find(|(k, _)| {
-            k.ends_with(module_path) || module_path.ends_with(k.as_str())
-        }) {
+        if let Some((_, out)) = self
+            .user_module_outputs
+            .iter()
+            .find(|(k, _)| k.ends_with(module_path) || module_path.ends_with(k.as_str()))
+        {
             return Ok(runtime_path::import_path_between(&self.output_path, out));
         }
         Err(EmitError::new(format!(
@@ -489,11 +491,7 @@ impl<'a> Emitter<'a> {
                 })
         });
         let spec = if let Some(pkg) = std_pkg.as_ref().filter(|_| !std_on_graph) {
-            runtime_path::import_path_to_runtime(
-                &self.output_path,
-                &self.runtime.out_runtime,
-                pkg,
-            )
+            runtime_path::import_path_to_runtime(&self.output_path, &self.runtime.out_runtime, pkg)
         } else {
             // User / lib module: same resolution as the checker.
             let resolved = resolve_user_import(&self.source_path, path);
@@ -575,11 +573,7 @@ impl<'a> Emitter<'a> {
             if foreign == local {
                 bindings.push(js_ident(local));
             } else {
-                bindings.push(format!(
-                    "{} as {}",
-                    js_ident(foreign),
-                    js_ident(local)
-                ));
+                bindings.push(format!("{} as {}", js_ident(foreign), js_ident(local)));
             }
         }
         if !bindings.is_empty() {
@@ -626,10 +620,8 @@ impl<'a> Emitter<'a> {
                     ));
                 }
                 CtorKind::Shape(fields) => {
-                    let params: Vec<String> = fields
-                        .iter()
-                        .map(|f| js_ident(&f.name.name))
-                        .collect();
+                    let params: Vec<String> =
+                        fields.iter().map(|f| js_ident(&f.name.name)).collect();
                     let param_list = params.join(", ");
                     if multi {
                         let field_obj = fields
@@ -686,11 +678,7 @@ impl<'a> Emitter<'a> {
         } else {
             format!("{}${}", js_ident(&f.name.name), idx)
         };
-        let params: Vec<String> = f
-            .params
-            .iter()
-            .map(|p| js_ident(&p.label.name))
-            .collect();
+        let params: Vec<String> = f.params.iter().map(|p| js_ident(&p.label.name)).collect();
         let param_list = params.join(", ");
 
         self.current_fn = Some(f.name.name.clone());
@@ -853,7 +841,9 @@ impl<'a> Emitter<'a> {
                     ExprKind::If(ifx) => {
                         return self.emit_if_as_stmts(ifx, true);
                     }
-                    ExprKind::Match { scrutinee, arms, .. } => {
+                    ExprKind::Match {
+                        scrutinee, arms, ..
+                    } => {
                         return self.emit_match_as_stmts(scrutinee, arms, true);
                     }
                     _ => {}
@@ -868,7 +858,9 @@ impl<'a> Emitter<'a> {
                 ExprKind::If(ifx) => {
                     return self.emit_if_as_stmts(ifx, true);
                 }
-                ExprKind::Match { scrutinee, arms, .. } => {
+                ExprKind::Match {
+                    scrutinee, arms, ..
+                } => {
                     return self.emit_match_as_stmts(scrutinee, arms, true);
                 }
                 _ => {}
@@ -902,7 +894,7 @@ impl<'a> Emitter<'a> {
             }
         }
         // Params are const in JS — we need `let` for tail-loop params.
-        // Handled by rewriting function params as let at loop start... 
+        // Handled by rewriting function params as let at loop start...
         // Actually we declared them as function params (const binding of
         // params in JS is reassignment-allowed for parameters!).
         // In JS, function parameters can be reassigned. Good.
@@ -930,10 +922,7 @@ impl<'a> Emitter<'a> {
             }
             Some(ElseBranch::If(inner)) => {
                 out.push_str(" else {\n");
-                out.push_str(&indent_block(
-                    &self.emit_if_as_stmts(inner, as_return),
-                    1,
-                ));
+                out.push_str(&indent_block(&self.emit_if_as_stmts(inner, as_return), 1));
                 out.push_str("  }\n");
             }
         }
@@ -1011,6 +1000,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Field { base, name } => {
                 format!("({}).{}", self.emit_expr(base), name.name)
             }
+            ExprKind::Index { base, index } => self.emit_index(expr.span, base, index),
             ExprKind::OptField { base, name } => {
                 // x?.f with Option flattening.
                 let b = self.emit_expr(base);
@@ -1021,7 +1011,27 @@ impl<'a> Emitter<'a> {
                     name.name
                 )
             }
-            ExprKind::Record(items) => self.emit_record(items),
+            ExprKind::Record(items) => {
+                if items.is_empty()
+                    && self
+                        .empty_dict_lits
+                        .contains(&(expr.span.start, expr.span.end))
+                {
+                    let alias = self.ensure_to_string_alias("std/dict");
+                    format!("{alias}.from(__ono.list([]))")
+                } else {
+                    self.emit_record(items)
+                }
+            }
+            ExprKind::DictLit(entries) => {
+                let key = (expr.span.start, expr.span.end);
+                if self.dict_lit_as_dict.contains(&key) {
+                    self.emit_dict_lit(entries)
+                } else {
+                    // Default: record with string-literal field names.
+                    self.emit_dict_lit_as_record(entries)
+                }
+            }
             ExprKind::List(xs) => {
                 let elems: Vec<String> = xs.iter().map(|e| self.emit_expr(e)).collect();
                 format!("__ono.list([{}])", elems.join(", "))
@@ -1030,10 +1040,10 @@ impl<'a> Emitter<'a> {
             ExprKind::Lambda { params, body } => self.emit_lambda(params, body),
             ExprKind::Block(b) => self.emit_block_expr(b),
             ExprKind::If(ifx) => self.emit_if_expr(ifx),
-            ExprKind::Match { scrutinee, arms, .. } => self.emit_match_expr(scrutinee, arms),
-            ExprKind::Binary { op, lhs, rhs } => {
-                self.emit_binary(expr.span, *op, lhs, rhs)
-            }
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => self.emit_match_expr(scrutinee, arms),
+            ExprKind::Binary { op, lhs, rhs } => self.emit_binary(expr.span, *op, lhs, rhs),
             ExprKind::Unary { op, operand } => self.emit_unary(expr.span, *op, operand),
             ExprKind::Pipe { op, subject, stage } => self.emit_pipe(*op, subject, stage),
             ExprKind::Propagate(inner) => self.emit_propagate(inner),
@@ -1093,6 +1103,76 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// `{ "a": 1, … }` typed as Dict → `dict.from([Entry…])` (R-DICT-LITERAL).
+    fn emit_dict_lit(&mut self, entries: &[crate::ast::DictLitEntry]) -> String {
+        let alias = self.ensure_to_string_alias("std/dict");
+        let mut parts = Vec::new();
+        for e in entries {
+            let k = self.emit_expr(&e.key);
+            let v = self.emit_expr(&e.value);
+            // Entry is a single-ctor shape: frozen `{ key, value }` (matches
+            // both emitted `dict.ono` and runtime `dict.from` which reads
+            // `.key` / `.value`).
+            parts.push(format!("__ono.record({{ key: {k}, value: {v} }})"));
+        }
+        format!("{alias}.from(__ono.list([{}]))", parts.join(", "))
+    }
+
+    /// Untyped map braces → record (literal keys become property names).
+    fn emit_dict_lit_as_record(&mut self, entries: &[crate::ast::DictLitEntry]) -> String {
+        let mut fields = Vec::new();
+        for e in entries {
+            let key_js = match &e.key.kind {
+                ExprKind::Str(s) => {
+                    // Prefer bare ident when JS-safe; else quoted string key.
+                    let id = js_ident(s);
+                    if id == *s
+                        && s.chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    {
+                        id
+                    } else {
+                        js_string(s)
+                    }
+                }
+                ExprKind::Int(n) => n.to_string(),
+                ExprKind::Bool(true) => "true".into(),
+                ExprKind::Bool(false) => "false".into(),
+                _ => {
+                    let k = self.emit_expr(&e.key);
+                    let v = self.emit_expr(&e.value);
+                    fields.push(format!("[{k}]: {v}"));
+                    continue;
+                }
+            };
+            let v = self.emit_expr(&e.value);
+            fields.push(format!("{key_js}: {v}"));
+        }
+        format!("__ono.record({{ {} }})", fields.join(", "))
+    }
+
+    fn emit_index(&mut self, span: crate::diag::Span, base: &Expr, index: &Expr) -> String {
+        let b = self.emit_expr(base);
+        let i = self.emit_expr(index);
+        let key = (span.start, span.end);
+        match self.index_targets.get(&key) {
+            Some(IndexTarget::RecordGet) => {
+                let alias = self.ensure_to_string_alias("std/record");
+                format!("{alias}.get({b}, {i})")
+            }
+            Some(IndexTarget::DictGet { .. }) => {
+                let alias = self.ensure_to_string_alias("std/dict");
+                format!("{alias}.get({b}, {i})")
+            }
+            None => {
+                // Typecheck should always record a target; fall back to record get.
+                let alias = self.ensure_to_string_alias("std/record");
+                format!("{alias}.get({b}, {i})")
+            }
+        }
+    }
+
     fn emit_record(&mut self, items: &[RecordItem]) -> String {
         // Handle spreads: Object.assign then freeze.
         let mut has_spread = false;
@@ -1121,11 +1201,7 @@ impl<'a> Emitter<'a> {
                     parts.push(self.emit_expr(e));
                 }
                 RecordItem::Field { name, value } => {
-                    parts.push(format!(
-                        "{{ {}: {} }}",
-                        name.name,
-                        self.emit_expr(value)
-                    ));
+                    parts.push(format!("{{ {}: {} }}", name.name, self.emit_expr(value)));
                 }
             }
         }
@@ -1136,7 +1212,7 @@ impl<'a> Emitter<'a> {
         // Self-tail in loop is handled at statement level; here ordinary call.
         let cal = self.emit_expr(callee);
         let ordered = self.order_call_args(span_start, args);
-        // Constructor spread: Object.assign base + overrides then ctor? 
+        // Constructor spread: Object.assign base + overrides then ctor?
         // For shape update User(..u, active: false) — args contain Spread.
         let has_spread = args.iter().any(|a| matches!(a, Arg::Spread(_)));
         if has_spread {
@@ -1147,7 +1223,7 @@ impl<'a> Emitter<'a> {
 
     fn emit_ctor_spread_call(&mut self, callee: &Expr, args: &[Arg]) -> String {
         // Build field object from spreads + labeled, then call ctor with positional
-        // fields if we know shape; else Object.assign and pass as single? 
+        // fields if we know shape; else Object.assign and pass as single?
         // Shape ctors take positional field values.
         let cal = self.emit_expr(callee);
         let mut assign_parts = vec!["{}".to_string()];
@@ -1635,5 +1711,3 @@ fn indent_block(s: &str, levels: usize) -> String {
             "\n"
         }
 }
-
-

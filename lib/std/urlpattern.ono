@@ -1,5 +1,5 @@
 // WHATWG URL Pattern — pure Ono Phase 1 subset.
-// See lib/url/README.md and .context/urlpattern/docs/.
+// See lib/std/urlpattern/README.md and .context/urlpattern/docs/.
 //
 // In scope: tokenize, parse part lists, part-list matching (no custom regexp),
 // create from shorthand string or component init, exec/test against URL strings.
@@ -12,18 +12,17 @@ import "ono:option"
 import "ono:result"
 import "ono:dict"
 import { type Dict } from "ono:dict"
-import "file:../url.ono"
-import "file:../percent.ono"
-import "file:../host.ono"
-import { type Url, IncludeFragment, ExcludeFragment } from "file:../url.ono"
+import "ono:url"
+import { type Url, IncludeFragment, ExcludeFragment } from "ono:url"
+import "file:./url/percent.ono"
 import {
   type EncodeSet,
   EncodePath,
   EncodeQuery,
   EncodeFragment,
   EncodeUserinfo,
-} from "file:../percent.ono"
-import "file:./parts.ono"
+} from "file:./url/percent.ono"
+import "file:./urlpattern/parts.ono"
 import {
   type Part,
   type PatternOptions,
@@ -49,8 +48,8 @@ import {
   EncodeAsPathname,
   EncodeAsSearch,
   EncodeAsHash,
-} from "file:./parts.ono"
-import "file:./tokenize.ono"
+} from "file:./urlpattern/parts.ono"
+import "file:./urlpattern/tokenize.ono"
 import {
   type Token,
   type TokenType,
@@ -67,7 +66,7 @@ import {
   TokInvalidChar,
   Strict,
   Lenient,
-} from "file:./tokenize.ono"
+} from "file:./urlpattern/tokenize.ono"
 
 // ── Public types ───────────────────────────────────────────────────────
 
@@ -132,6 +131,14 @@ export type PatternError =
 export type MatchOutcome =
   | Matched(UrlPatternResult)
   | NoMatch
+
+/// Map arithmetic failures onto pattern errors (`try` / `result.mapErr`).
+function toPatternArith(error: ArithError): PatternError {
+  return match error {
+    Overflow => PatternInvalid(message: "arithmetic error"),
+    DivisionByZero => PatternInvalid(message: "arithmetic error"),
+  }
+}
 
 // ── Create ─────────────────────────────────────────────────────────────
 
@@ -294,9 +301,9 @@ function finishProcess(
 function hostFromBase(base: Option<Url>): Result<Option<String>, PatternError> {
   return match base {
     None => Ok(None),
-    Some(u) => match url.hostString(url: u) {
-      Ok(s) => Ok(Some(s)),
-      Err(_) => Err(PatternInvalid(message: "arithmetic error")),
+    Some(u) => {
+      let s = try url.hostString(url: u) |> result.mapErr(to: toPatternArith)
+      produce Ok(Some(s))
     },
   }
 }
@@ -325,11 +332,8 @@ function pickPathname(
     Some(s) => Ok(s),
     None => match base {
       None => Ok(match mode | ModePattern => "*" | ModeUrl => ""),
-      Some(u) => match url.pathname(url: u) {
-        // Relative resolution for pattern pathnames is simplified: use base path.
-        Ok(p) => Ok(p),
-        Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-      },
+      // Relative resolution for pattern pathnames is simplified: use base path.
+      Some(u) => url.pathname(url: u) |> result.mapErr(to: toPatternArith),
     },
   }
 }
@@ -446,27 +450,16 @@ function compileComponent(
   encodeKind: EncodeKind,
   options: PatternOptions,
 ): Result<Component, PatternError> {
-  return match parts.parsePatternString(input, options, encodeKind) {
-    Err(e) => Err(mapParseErr(e)),
-    Ok(partList) => match parts.generatePatternString(parts: partList, options) {
-      Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-      Ok(patternString) => match partsHaveRegexp(partList) {
-        Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-        Ok(hasRe) => {
-          let names = collectNames(partList, acc: [])
-          produce Ok(
-            Component(
-              patternString,
-              parts: partList,
-              options,
-              groupNames: names,
-              regexpGroupCount: hasRe,
-            ),
-          )
-        },
-      },
-    },
-  }
+  let partList = try parts.parsePatternString(input, options, encodeKind)
+    |> result.mapErr(to: mapParseErr)
+  let patternString = try parts.generatePatternString(parts: partList, options)
+    |> result.mapErr(to: toPatternArith)
+  let hasRe = try partsHaveRegexp(partList) |> result.mapErr(to: toPatternArith)
+  let names = collectNames(partList, acc: [])
+
+  return Ok(
+    Component(patternString, parts: partList, options, groupNames: names, regexpGroupCount: hasRe),
+  )
 }
 
 function mapParseErr(e: ParsePatternError): PatternError {
@@ -638,52 +631,39 @@ type CtorParser =
   )
 
 function ctorLoop(p: CtorParser): Result<CtorParser, PatternError> {
-  return match list.length(of: p.tokens) {
-    Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-    Ok(n) => if (p.tokenIndex >= n) {
-      produce Ok(p)
-    } else {
-      produce match nthTok(tokens: p.tokens, i: p.tokenIndex, at: 0) {
-        None => Ok(p),
-        Some(tok) => match tok.ty {
-          TokEnd => ctorAtEnd(p),
-          _ => match isOpen(tok) {
-            Some(_) => match p.tokenIndex + 1 {
-              Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-              Ok(i) => match p.groupDepth + 1 {
-                Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-                Ok(g) => {
-                  let p2 = withIndex(p, i, groupDepth: g)
-                  produce ctorLoop(p: p2)
-                },
-              },
-            },
-            None => if (p.groupDepth > 0) {
-              produce match isClose(tok) {
-                Some(_) => match p.tokenIndex + 1 {
-                  Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-                  Ok(i) => match p.groupDepth - 1 {
-                    Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-                    Ok(g) => {
-                      let p2 = withIndex(p, i, groupDepth: g)
-                      produce ctorLoop(p: p2)
-                    },
-                  },
-                },
-                None => match p.tokenIndex + 1 {
-                  Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-                  Ok(i) => {
-                    let p2 = withIndex(p, i, groupDepth: p.groupDepth)
-                    produce ctorLoop(p: p2)
-                  },
-                },
-              }
-            } else {
-              produce ctorStateStep(p, tok)
-            },
-          },
+  let n = try list.length(of: p.tokens) |> result.mapErr(to: toPatternArith)
+  if (p.tokenIndex >= n) {
+    return Ok(p)
+  }
+
+  return match nthTok(tokens: p.tokens, i: p.tokenIndex, at: 0) {
+    None => Ok(p),
+    Some(tok) => match tok.ty {
+      TokEnd => ctorAtEnd(p),
+      _ => match isOpen(tok) {
+        Some(_) => {
+          let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
+          let g = try p.groupDepth + 1 |> result.mapErr(to: toPatternArith)
+
+          produce ctorLoop(p: withIndex(p, i, groupDepth: g))
         },
-      }
+        None => if (p.groupDepth > 0) {
+          produce match isClose(tok) {
+            Some(_) => {
+              let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
+              let g = try p.groupDepth - 1 |> result.mapErr(to: toPatternArith)
+
+              produce ctorLoop(p: withIndex(p, i, groupDepth: g))
+            },
+            None => {
+              let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
+              produce ctorLoop(p: withIndex(p, i, groupDepth: p.groupDepth))
+            },
+          }
+        } else {
+          produce ctorStateStep(p, tok)
+        },
+      },
     },
   }
 }
@@ -914,22 +894,21 @@ function changeState(p: CtorParser, state: CtorState, skip: Int): Result<CtorPar
     CtorDone => p.result,
     _ => setComponent(init: p.result, state: p.state, value: makeComponentString(p)),
   }
-  return match p.tokenIndex + skip {
-    Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-    Ok(start) => Ok(
-      CtorParser(
-        input: p.input,
-        tokens: p.tokens,
-        result: r1,
-        componentStart: start,
-        tokenIndex: start,
-        groupDepth: p.groupDepth,
-        ipv6Depth: p.ipv6Depth,
-        special: p.special,
-        state,
-      ),
+  let start = try p.tokenIndex + skip |> result.mapErr(to: toPatternArith)
+
+  return Ok(
+    CtorParser(
+      input: p.input,
+      tokens: p.tokens,
+      result: r1,
+      componentStart: start,
+      tokenIndex: start,
+      groupDepth: p.groupDepth,
+      ipv6Depth: p.ipv6Depth,
+      special: p.special,
+      state,
     ),
-  }
+  )
 }
 
 function rewind(p: CtorParser): CtorParser {
@@ -1067,33 +1046,23 @@ function setComponent(init: UrlPatternInit, state: CtorState, value: String): Ur
 }
 
 function advanceIndex(p: CtorParser, groupDepth: Int): Result<CtorParser, PatternError> {
-  return match p.tokenIndex + 1 {
-    Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-    Ok(i) => Ok(withIndex(p, i, groupDepth)),
-  }
+  let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
+  return Ok(withIndex(p, i, groupDepth))
 }
 
 function bumpGroup(p: CtorParser, delta: Int): Result<CtorParser, PatternError> {
-  return match p.groupDepth + delta {
-    Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-    Ok(gd) => match p.tokenIndex + 1 {
-      Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-      Ok(i) => Ok(withIndex(p, i, groupDepth: gd)),
-    },
-  }
+  let gd = try p.groupDepth + delta |> result.mapErr(to: toPatternArith)
+  let i = try p.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
+
+  return Ok(withIndex(p, i, groupDepth: gd))
 }
 
 function bumpIpv6(p: CtorParser, delta: Int): Result<CtorParser, PatternError> {
-  return match p.ipv6Depth + delta {
-    Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-    Ok(d) => {
-      let p2 = withIpv6(p, d)
-      produce match p2.tokenIndex + 1 {
-        Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-        Ok(i) => Ok(withIndex(p: p2, i, groupDepth: p2.groupDepth)),
-      }
-    },
-  }
+  let d = try p.ipv6Depth + delta |> result.mapErr(to: toPatternArith)
+  let p2 = withIpv6(p, d)
+  let i = try p2.tokenIndex + 1 |> result.mapErr(to: toPatternArith)
+
+  return Ok(withIndex(p: p2, i, groupDepth: p2.groupDepth))
 }
 
 function withIndex(p: CtorParser, i: Int, groupDepth: Int): CtorParser {
@@ -1140,27 +1109,20 @@ function withIpv6(p: CtorParser, d: Int): CtorParser {
 
 function computeSpecial(p: CtorParser): Result<SpecialFlag, PatternError> {
   let proto = makeComponentString(p)
-  return match asciiLowerString(s: proto, from: 0, acc: "") {
-    Err(_) => Err(PatternInvalid(message: "arithmetic error")),
-    Ok(low) => {
-      // If protocol pattern is exact special scheme (no wildcards).
-      if (low == "http" || low == "https" || low == "ws" || low == "wss" || low == "ftp" || low == "file") {
-        produce Ok(SpecialYes)
-      }
-
-      if (string.length(of: low) >= 4) {
-        // Patterns like `http{s}?` — treat as special for authority parsing.
-        let head = string.slice(of: low, from: 0, to: 4)
-        if (head == "http") {
-          produce Ok(SpecialYes)
-        }
-
-        produce Ok(SpecialNo)
-      }
-
-      produce Ok(SpecialNo)
-    },
+  let low = try asciiLowerString(s: proto, from: 0, acc: "") |> result.mapErr(to: toPatternArith)
+  // If protocol pattern is exact special scheme (no wildcards).
+  if (low == "http" || low == "https" || low == "ws" || low == "wss" || low == "ftp" || low == "file") {
+    return Ok(SpecialYes)
   }
+
+  if (string.length(of: low) >= 4) {
+    // Patterns like `http{s}?` — treat as special for authority parsing.
+    let head = string.slice(of: low, from: 0, to: 4)
+    if (head == "http") {
+      return Ok(SpecialYes)
+    }
+  }
+  return Ok(SpecialNo)
 }
 
 function nthTok(tokens: List<Token>, i: Int, at: Int): Option<Token> {

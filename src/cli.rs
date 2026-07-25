@@ -21,8 +21,7 @@ use crate::lexer;
 use crate::lsp;
 use crate::parser;
 
-const USAGE: &str =
-    "usage: ono <check|fmt|build|lsp> ...\n  check|fmt <file.ono>...\n  build <file.ono>... [--out <dir>]\n  lsp";
+const USAGE: &str = "usage: ono <check|fmt|build|lsp> ...\n  check|fmt <file.ono>...\n  build <file.ono>... [--out <dir>]\n  lsp";
 const FMT_USAGE: &str = "usage: ono fmt [--check] <file.ono>...";
 const BUILD_USAGE: &str = "usage: ono build <file.ono>... [--out <dir>]";
 const LSP_USAGE: &str = "usage: ono lsp";
@@ -261,7 +260,6 @@ fn dispatch(
     }
 }
 
-
 /// `ono lsp` — Language Server Protocol over stdio.
 ///
 /// Takes no file arguments. Extra args are a usage error (exit 2). The server
@@ -273,10 +271,7 @@ fn lsp_cmd(
     stderr: &mut CheckedWriter<'_>,
 ) -> i32 {
     if !args.is_empty() {
-        let _ = writeln!(
-            stderr,
-            "error: `ono lsp` takes no arguments\n{LSP_USAGE}"
-        );
+        let _ = writeln!(stderr, "error: `ono lsp` takes no arguments\n{LSP_USAGE}");
         return 2;
     }
     // Drop the CheckedWriter lock on stdout/stderr before the server claims
@@ -634,6 +629,9 @@ fn build_cmd(
     let template_to_strings_by_module = checked.template_to_strings_by_module_map();
     let arith_op_targets_by_module = checked.arith_op_targets_by_module_map();
     let to_bool_targets_by_module = checked.to_bool_targets_by_module_map();
+    let index_targets_by_module = checked.index_targets_by_module_map();
+    let empty_dict_lits_by_module = checked.empty_dict_lits_by_module_map();
+    let dict_lit_as_dict_by_module = checked.dict_lit_as_dict_by_module_map();
     // Keep Module owned data alive (with fixed-width literal wraps applied).
     let owned: Vec<(
         String,
@@ -644,15 +642,15 @@ fn build_cmd(
         check::ArithOpTargets,
         check::TemplateToStrings,
         check::ToBoolTargets,
+        check::IndexTargets,
+        check::EmptyDictLits,
+        check::DictLitAsDict,
     )> = graph
         .order
         .iter()
         .filter_map(|key| {
             let loaded = graph.modules.get(key)?;
-            let protos = protocols_by_module
-                .get(key)
-                .cloned()
-                .unwrap_or_default();
+            let protos = protocols_by_module.get(key).cloned().unwrap_or_default();
             let domains = arith_domains_by_module
                 .get(key)
                 .cloned()
@@ -669,28 +667,49 @@ fn build_cmd(
                 .get(key)
                 .cloned()
                 .unwrap_or_default();
+            let ix = index_targets_by_module
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let ed = empty_dict_lits_by_module
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            let dd = dict_lit_as_dict_by_module
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
             let source_path = loaded.source_path.clone();
             let mut module = loaded.module.clone();
             if let Some(wraps) = fixed_width_by_module.get(key) {
                 check::apply_fixed_width_literal_wraps(&mut module, wraps);
             }
-            Some((key.clone(), source_path, module, protos, domains, ops, ts, tb))
+            Some((
+                key.clone(),
+                source_path,
+                module,
+                protos,
+                domains,
+                ops,
+                ts,
+                tb,
+                ix,
+                ed,
+                dd,
+            ))
         })
         .collect();
 
     // Also include modules not in order (shouldn't happen when clean).
     let mut seen: HashMap<String, ()> = HashMap::new();
-    for (key, _source_path, _module, _protos, _domains, _ops, _ts, _tb) in &owned {
+    for (key, _source_path, _module, _protos, _domains, _ops, _ts, _tb, _ix, _ed, _dd) in &owned {
         seen.insert(key.clone(), ());
     }
     for (key, loaded) in &graph.modules {
         if seen.contains_key(key) {
             continue;
         }
-        let protos = protocols_by_module
-            .get(key)
-            .cloned()
-            .unwrap_or_default();
+        let protos = protocols_by_module.get(key).cloned().unwrap_or_default();
         // Need owned storage — push into owned-like local.
         let _ = (key, loaded, protos);
     }
@@ -698,16 +717,23 @@ fn build_cmd(
     // The BuildModule borrows from `owned`; build now.
     let modules_for_build: Vec<codegen::BuildModule<'_>> = owned
         .iter()
-        .map(|(key, source_path, module, protos, domains, ops, ts, tb)| codegen::BuildModule {
-            module_path: key.clone(),
-            source_path: source_path.clone(),
-            module,
-            protocols: protos,
-            arith_domains: domains,
-            arith_op_targets: ops,
-            template_to_strings: ts,
-            to_bool_targets: tb,
-        })
+        .map(
+            |(key, source_path, module, protos, domains, ops, ts, tb, ix, ed, dd)| {
+                codegen::BuildModule {
+                    module_path: key.clone(),
+                    source_path: source_path.clone(),
+                    module,
+                    protocols: protos,
+                    arith_domains: domains,
+                    arith_op_targets: ops,
+                    template_to_strings: ts,
+                    to_bool_targets: tb,
+                    index_targets: ix,
+                    empty_dict_lits: ed,
+                    dict_lit_as_dict: dd,
+                }
+            },
+        )
         .collect();
 
     // Ensure entry files that are the only inputs appear even if order empty.

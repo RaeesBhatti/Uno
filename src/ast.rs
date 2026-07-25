@@ -324,9 +324,19 @@ pub enum ExprKind {
         base: Box<Expr>,
         name: LowerName,
     },
+    /// Dynamic index `base[index]` — desugars to `get` on Record / Dict
+    /// (R-RECORD-INDEX). Result is typically `Option<_>`.
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
     /// §3.2 — record literal `{ x: 1.0, ...p }`. Fields and spreads only —
     /// no puns in record literals (DECISIONS.md; puns are call-site syntax).
     Record(Vec<RecordItem>),
+    /// Dict literal `{ "a": 1, 2: true }` — **expression** keys (R-DICT-LITERAL).
+    /// Distinct from records (`{ a: 1 }` uses identifier field names).
+    /// Desugars to `dict.from(entries: [Entry(key:, value:), …])`.
+    DictLit(Vec<DictLitEntry>),
     /// §2.3/§3.5 — list literal `[1, 2, 3]`.
     List(Vec<Expr>),
     /// §5.1 — a call. Arguments are the `Arg` enum: exactly one
@@ -434,6 +444,13 @@ pub enum RecordItem {
     Field { name: LowerName, value: Expr },
     /// `...point` — spread update (§3.2).
     Spread(Expr),
+}
+
+/// One entry of a dict literal `{ key: value, … }` (expression key).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DictLitEntry {
+    pub key: Expr,
+    pub value: Expr,
 }
 
 /// §5.1 — one written argument. Exactly ONE representation per surface form;
@@ -1004,7 +1021,9 @@ fn elide_arg_puns_in_expr(expr: &mut Expr) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             elide_arg_puns_in_expr(scrutinee);
             for arm in arms {
                 elide_arg_puns_in_expr(&mut arm.body);
@@ -1064,6 +1083,10 @@ fn elide_arg_puns_in_expr(expr: &mut Expr) {
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             elide_arg_puns_in_expr(base)
         }
+        ExprKind::Index { base, index } => {
+            elide_arg_puns_in_expr(base);
+            elide_arg_puns_in_expr(index);
+        }
         ExprKind::Record(items) => {
             for it in items {
                 match it {
@@ -1071,6 +1094,12 @@ fn elide_arg_puns_in_expr(expr: &mut Expr) {
                         elide_arg_puns_in_expr(value)
                     }
                 }
+            }
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                elide_arg_puns_in_expr(&mut e.key);
+                elide_arg_puns_in_expr(&mut e.value);
             }
         }
         ExprKind::List(xs) => {
@@ -1217,7 +1246,9 @@ fn elide_early_return_in_expr(expr: &mut Expr) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             elide_early_return_in_expr(scrutinee);
             for arm in arms {
                 elide_early_return_in_expr(&mut arm.body);
@@ -1320,7 +1351,9 @@ fn elide_pure_cond_arm_in_expr(expr: &mut Expr) {
                 None => {}
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             elide_pure_cond_arm_in_expr(scrutinee);
             for arm in arms {
                 elide_pure_cond_arm_in_expr(&mut arm.body);
@@ -1502,10 +1535,7 @@ fn take_pure_block_as_ternary(b: &mut Block) -> Option<Expr> {
                 },
             );
             let then_inner = take_single_produce_owned(then_block)?;
-            let else_inner = match std::mem::replace(
-                &mut prod_e.kind,
-                ExprKind::Bool(false),
-            ) {
+            let else_inner = match std::mem::replace(&mut prod_e.kind, ExprKind::Bool(false)) {
                 ExprKind::Produce(inner) => *inner,
                 _ => return None,
             };
@@ -1742,6 +1772,10 @@ fn strip_expr(e: &mut Expr) {
             strip_expr(base);
             strip_lower(name);
         }
+        ExprKind::Index { base, index } => {
+            strip_expr(base);
+            strip_expr(index);
+        }
         ExprKind::Record(items) => {
             for item in items {
                 match item {
@@ -1751,6 +1785,12 @@ fn strip_expr(e: &mut Expr) {
                     }
                     RecordItem::Spread(v) => strip_expr(v),
                 }
+            }
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                strip_expr(&mut e.key);
+                strip_expr(&mut e.value);
             }
         }
         ExprKind::List(els) => {

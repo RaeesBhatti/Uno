@@ -1,5 +1,5 @@
 // WHATWG URL record + basic URL parser / serializer (subset).
-// Pure Ono: no JS, no Node. See lib/url/README.md for scope and deferred items.
+// Pure Ono: no JS, no Node. See lib/std/url/README.md for scope and deferred items.
 //
 // No pure-proposition returns (R-NO-PROP): scheme consequences are inlined
 // via match on scheme / Option separators; EncodeSet has many arms (OK);
@@ -11,10 +11,10 @@ import "ono:int"
 import "ono:list"
 import "ono:option"
 import "ono:result"
-import "file:./percent.ono"
-import "file:./host.ono"
-import { type Host, Domain, Empty } from "file:./host.ono"
-import { type HostParseMode, DomainMode, OpaqueMode } from "file:./host.ono"
+import "file:./url/percent.ono"
+import "file:./url/host.ono"
+import { type Host, Domain, Empty } from "file:./url/host.ono"
+import { type HostParseMode, DomainMode, OpaqueMode } from "file:./url/host.ono"
 import {
   type EncodeSet,
   EncodeC0,
@@ -23,7 +23,7 @@ import {
   EncodeSpecialQuery,
   EncodeFragment,
   EncodeUserinfo,
-} from "file:./percent.ono"
+} from "file:./url/percent.ono"
 
 // ── Public types ───────────────────────────────────────────────────────
 
@@ -57,6 +57,14 @@ export type RequestTarget = RequestTarget(path: String, query: String)
 export type FragmentPolicy =
   | IncludeFragment
   | ExcludeFragment
+
+/// Map arithmetic failures onto URL parse failure (`try` / `result.mapErr`).
+function toUrlArith(error: ArithError): UrlError {
+  return match error {
+    Overflow => UrlParseFailure(message: "arithmetic error"),
+    DivisionByZero => UrlParseFailure(message: "arithmetic error"),
+  }
+}
 
 // ── Public API ─────────────────────────────────────────────────────────
 
@@ -114,27 +122,18 @@ export function parseRequestTarget(target: String): Result<RequestTarget, UrlErr
     return Ok(RequestTarget(path: "*", query: ""))
   }
 
-  return match charAt(text: target, i: 0) {
-    Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-    Ok(first) => {
-      if (first == "/") {
-        // origin-form: path [?query] — not a full URL; parse as path+query only.
-        produce parseOriginForm(target)
-      }
-
-      // absolute-form: full URL
-      produce match parseAbsolute(input: target) {
-        Err(e) => Err(e),
-        Ok(url) => match pathname(url) {
-          Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-          Ok(p) => {
-            let q = match url.query | None => "" | Some(s) => s
-            produce Ok(RequestTarget(path: p, query: q))
-          },
-        },
-      }
-    },
+  let first = try charAt(text: target, i: 0) |> result.mapErr(to: toUrlArith)
+  if (first == "/") {
+    // origin-form: path [?query] — not a full URL; parse as path+query only.
+    return parseOriginForm(target)
   }
+
+  // absolute-form: full URL
+  let url = try parseAbsolute(input: target)
+  let p = try pathname(url) |> result.mapErr(to: toUrlArith)
+  let q = match url.query | None => "" | Some(s) => s
+
+  return Ok(RequestTarget(path: p, query: q))
 }
 // ── Scheme consequences (inlined; no soft unit returns) ────────────────
 
@@ -223,38 +222,30 @@ type Parser =
   )
 
 function basicParse(input: String, base: Option<Url>): Result<Url, UrlError> {
-  return match trimC0Space(text: input) {
-    Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-    Ok(trimmed) => match removeAsciiTabNewline(text: trimmed) {
-      Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-      Ok(cleaned) => {
-        let p = Parser(
-          input: cleaned,
-          pointer: 0,
-          state: SchemeStart,
-          buffer: "",
-          atSignSeen: false,
-          passwordTokenSeen: false,
-          insideBrackets: false,
-          url: emptyUrl,
-          base,
-        )
-        produce runParser(p)
-      },
-    },
-  }
+  let trimmed = try trimC0Space(text: input) |> result.mapErr(to: toUrlArith)
+  let cleaned = try removeAsciiTabNewline(text: trimmed) |> result.mapErr(to: toUrlArith)
+  let p = Parser(
+    input: cleaned,
+    pointer: 0,
+    state: SchemeStart,
+    buffer: "",
+    atSignSeen: false,
+    passwordTokenSeen: false,
+    insideBrackets: false,
+    url: emptyUrl,
+    base,
+  )
+
+  return runParser(p)
 }
 
 function runParser(p: Parser): Result<Url, UrlError> {
   return match p.state {
     Finished => Ok(p.url),
     Fail(e) => Err(e),
-    _ => match codePointAt(p) {
-      Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-      Ok(c) => {
-        let next = step(p, c)
-        produce runParser(p: next)
-      },
+    _ => {
+      let c = try codePointAt(p) |> result.mapErr(to: toUrlArith)
+      produce runParser(p: step(p, c))
     },
   }
 }
@@ -281,9 +272,14 @@ function peekAfter(p: Parser, n: Int): Result<Option<String>, ArithError> {
   return Ok(Some(string.slice(of: p.input, from, to: end)))
 }
 
+/// Fail the parser with a generic arithmetic error (overflow / div0).
+function failArith(p: Parser): Parser {
+  return failArith(p)
+}
+
 function advance(p: Parser): Parser {
   return match p.pointer + 1 {
-    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Err(_) => failArith(p),
     Ok(next) => Parser(
       input: p.input,
       pointer: next,
@@ -431,7 +427,7 @@ function stepScheme(p: Parser, c: String): Parser {
               None => p1 |> withState(state: SpecialAuthoritySlashes) |> advance,
             },
             None => match peekAfter(p: p1, n: 1) {
-              Err(_) => withState(p: p1, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+              Err(_) => failArith(p: p1),
               Ok(Some("/")) => {
                 let p2 = p1 |> withState(state: PathOrAuthority)
                 produce p2 |> advance |> advance
@@ -501,7 +497,7 @@ function stepNoScheme(p: Parser, c: String): Parser {
 function stepSpecialRelativeOrAuthority(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Err(_) => failArith(p),
       Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
       Ok(_) => p |> withState(state: Relative) |> step(c),
     }
@@ -623,7 +619,7 @@ function stepRelativeSlash(p: Parser, c: String): Parser {
 function stepSpecialAuthoritySlashes(p: Parser, c: String): Parser {
   if (c == "/") {
     return match peekAfter(p, n: 1) {
-      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Err(_) => failArith(p),
       Ok(Some("/")) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> advance,
       Ok(_) => p |> withState(state: SpecialAuthorityIgnoreSlashes) |> step(c),
     }
@@ -701,7 +697,7 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
   }
 
   return match from + 1 {
-    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Err(_) => failArith(p),
     Ok(nextFrom) => {
       let ch = string.slice(of: p.buffer, from, to: nextFrom)
       if (ch == ":" && !p.passwordTokenSeen) {
@@ -715,7 +711,7 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
       }
 
       produce match percent.percentEncode(input: ch, set: EncodeUserinfo) {
-        Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+        Err(_) => failArith(p),
         Ok(encoded) => {
           if (p.passwordTokenSeen) {
             produce applyUserinfoFrom(p, from: nextFrom, username, password: password + encoded)
@@ -729,7 +725,7 @@ function applyUserinfoFrom(p: Parser, from: Int, username: String, password: Str
 }
 function rewindBy(p: Parser, n: Int): Parser {
   return match p.pointer - n {
-    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Err(_) => failArith(p),
     Ok(ptr) => Parser(
       input: p.input,
       pointer: ptr,
@@ -845,7 +841,7 @@ function stepPort(p: Parser, c: String): Parser {
 function portDelimiter(p: Parser, c: String): Parser {
   if (string.length(of: p.buffer) != 0) {
     return match parsePortNumber(text: p.buffer) {
-      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Err(_) => failArith(p),
       Ok(None) => withState(p, state: Fail(UrlPortOutOfRange)),
       Ok(Some(port)) => {
         let portOpt = match defaultPort(scheme: p.url.scheme) {
@@ -1003,7 +999,7 @@ function stepPath(p: Parser, c: String): Parser {
   return match pathSepChar(c, scheme: p.url.scheme) {
     Some(_) => pathDelimiter(p, c),
     None => match percent.percentEncode(input: c, set: EncodePath) {
-      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Err(_) => failArith(p),
       Ok(encoded) => p |> withBuffer(buffer: p.buffer + encoded) |> advance,
     },
   }
@@ -1044,25 +1040,23 @@ type PathSegmentKind =
   | LiteralSegment(String)
 
 function pathSegmentKind(seg: String): Result<PathSegmentKind, ArithError> {
-  return match percent.asciiLower(text: seg) {
-    Err(e) => Err(e),
-    Ok(lower) => Ok(
-      match lower {
-        ".." => DoubleDot,
-        "%2e." => DoubleDot,
-        ".%2e" => DoubleDot,
-        "%2e%2e" => DoubleDot,
-        "." => SingleDot,
-        "%2e" => SingleDot,
-        other => LiteralSegment(other),
-      },
-    ),
-  }
+  let lower = try percent.asciiLower(text: seg)
+  return Ok(
+    match lower {
+      ".." => DoubleDot,
+      "%2e." => DoubleDot,
+      ".%2e" => DoubleDot,
+      "%2e%2e" => DoubleDot,
+      "." => SingleDot,
+      "%2e" => SingleDot,
+      other => LiteralSegment(other),
+    },
+  )
 }
 function flushPathSegment(p: Parser): Parser {
   let seg = p.buffer
   return match pathSegmentKind(seg) {
-    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Err(_) => failArith(p),
     Ok(DoubleDot) => {
       // Empty PathList after shorten serializes as `/` for special schemes
       // (see serializePathList); no phantom "" segment.
@@ -1118,7 +1112,7 @@ function stepOpaquePath(p: Parser, c: String): Parser {
   }
 
   return match percent.percentEncode(input: c, set: EncodeC0) {
-    Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+    Err(_) => failArith(p),
     Ok(encoded) => {
       let path1 = match p.url.path {
         PathOpaque(s) => PathOpaque(s + encoded),
@@ -1132,7 +1126,7 @@ function stepQuery(p: Parser, c: String): Parser {
   if (c == "" || c == "#") {
     let set = queryEncodeSet(scheme: p.url.scheme)
     return match percent.percentEncode(input: p.buffer, set) {
-      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Err(_) => failArith(p),
       Ok(encoded) => {
         let url1 = setQuery(url: p.url, query: Some(encoded))
         let p1 = p |> withUrl(url: url1) |> withBuffer(buffer: "")
@@ -1151,7 +1145,7 @@ function stepQuery(p: Parser, c: String): Parser {
 function stepFragment(p: Parser, c: String): Parser {
   if (c == "") {
     return match percent.percentEncode(input: p.buffer, set: EncodeFragment) {
-      Err(_) => withState(p, state: Fail(UrlParseFailure(message: "arithmetic error"))),
+      Err(_) => failArith(p),
       Ok(encoded) => {
         let url1 = setFragment(url: p.url, fragment: Some(encoded))
         produce p |> withUrl(url: url1) |> withState(state: Finished)
@@ -1321,60 +1315,50 @@ function appendFragment(out: String, fragment: Option<String>): String {
 /// and must not be accepted as request-targets (HTTP request-smuggling risk).
 function parseOriginForm(target: String): Result<RequestTarget, UrlError> {
   // Split on first ? ; path must be a single absolute-path (not // or /\)
-  return match indexOf(hay: target, needle: "?") {
-    Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-    Ok(None) => match originFormPath(path: target) {
-      Err(e) => Err(e),
-      Ok(path) => {
-        // Normalize path via a synthetic absolute parse; fail closed on error.
-        produce match parseAbsolute(input: "http://_placeholder.invalid" + path) {
-          Ok(url) => match pathname(url) {
-            Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-            Ok(p) => Ok(RequestTarget(path: p, query: "")),
-          },
-          Err(_) => Err(UrlInvalidRequestTarget),
-        }
-      },
+  let qAt = try indexOf(hay: target, needle: "?") |> result.mapErr(to: toUrlArith)
+  return match qAt {
+    None => {
+      let path = try originFormPath(path: target)
+      // Normalize path via a synthetic absolute parse; fail closed on error.
+      produce match parseAbsolute(input: "http://_placeholder.invalid" + path) {
+        Err(_) => Err(UrlInvalidRequestTarget),
+        Ok(url) => {
+          let p = try pathname(url) |> result.mapErr(to: toUrlArith)
+          produce Ok(RequestTarget(path: p, query: ""))
+        },
+      }
     },
-    Ok(Some(q)) => match q + 1 {
-      Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-      Ok(qNext) => {
-        let pathPart = string.slice(of: target, from: 0, to: q)
-        let queryPart = string.slice(of: target, from: qNext, to: string.length(of: target))
+    Some(q) => {
+      let qNext = try q + 1 |> result.mapErr(to: toUrlArith)
+      let pathPart = string.slice(of: target, from: 0, to: q)
+      let queryPart = string.slice(of: target, from: qNext, to: string.length(of: target))
+      let path = try originFormPath(path: pathPart)
 
-        produce match originFormPath(path: pathPart) {
-          Err(e) => Err(e),
-          Ok(path) => match parseAbsolute(
-            input: "http://_placeholder.invalid" + path + "?" + queryPart,
-          ) {
-            Ok(url) => {
-              let qOut = match url.query | None => "" | Some(s) => s
-              produce match pathname(url) {
-                Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-                Ok(p) => Ok(RequestTarget(path: p, query: qOut)),
-              }
-            },
-            Err(_) => Err(UrlInvalidRequestTarget),
-          },
-        }
-      },
+      produce match parseAbsolute(input: "http://_placeholder.invalid" + path + "?" + queryPart) {
+        Err(_) => Err(UrlInvalidRequestTarget),
+        Ok(url) => {
+          let qOut = match url.query | None => "" | Some(s) => s
+          let p = try pathname(url) |> result.mapErr(to: toUrlArith)
+
+          produce Ok(RequestTarget(path: p, query: qOut))
+        },
+      }
     },
   }
 }
-function originFormPath(path: String): Result<String, UrlError> {
-  return match charAt(text: path, i: 0) {
-    Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-    Ok(first) => {
-      if (string.length(of: path) == 0 || first != "/") {
-        produce Err(UrlInvalidRequestTarget)
-      }
 
-      produce match charAt(text: path, i: 1) {
-        Err(_) => Err(UrlParseFailure(message: "arithmetic error")),
-        Ok(second) => second == "/" || second == "\\" ? Err(UrlInvalidRequestTarget) : Ok(path),
-      }
-    },
+function originFormPath(path: String): Result<String, UrlError> {
+  let first = try charAt(text: path, i: 0) |> result.mapErr(to: toUrlArith)
+  if (string.length(of: path) == 0 || first != "/") {
+    return Err(UrlInvalidRequestTarget)
   }
+
+  let second = try charAt(text: path, i: 1) |> result.mapErr(to: toUrlArith)
+  if (second == "/" || second == "\\") {
+    return Err(UrlInvalidRequestTarget)
+  }
+
+  return Ok(path)
 }
 // ── String utilities ───────────────────────────────────────────────────
 

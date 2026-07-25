@@ -1560,12 +1560,7 @@ mod tests {
     fn float_overflow_to_infinity_rejected() {
         let d = diags("1e999");
         assert_eq!(d[0].code, Code::E0007);
-        assert!(
-            d[0].hint
-                .as_deref()
-                .unwrap()
-                .contains("finite")
-        );
+        assert!(d[0].hint.as_deref().unwrap().contains("finite"));
     }
 
     #[test]

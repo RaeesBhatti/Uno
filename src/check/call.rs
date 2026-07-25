@@ -74,7 +74,12 @@ pub fn proven_inert(expr: &Expr) -> bool {
             RecordItem::Field { value, .. } => proven_inert(value),
             RecordItem::Spread(e) => proven_inert(e),
         }),
+        ExprKind::DictLit(entries) => entries
+            .iter()
+            .all(|e| proven_inert(&e.key) && proven_inert(&e.value)),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => proven_inert(base),
+        // Index is `get` sugar — not proven-inert (lookup / user code path).
+        ExprKind::Index { .. } => false,
         ExprKind::Unary {
             op: UnaryOp::Not | UnaryOp::Neg,
             operand,
@@ -143,7 +148,10 @@ pub fn normalize_call_arg_order(
 }
 
 /// Apply protocols to rewrite a module's call argument order in place.
-pub fn reorder_args_for_print(module: &mut Module, protocols: &CallProtocols) -> Vec<ReorderWarning> {
+pub fn reorder_args_for_print(
+    module: &mut Module,
+    protocols: &CallProtocols,
+) -> Vec<ReorderWarning> {
     let mut warnings = Vec::new();
     for decl in &mut module.decls {
         rewrite_decl(decl, protocols, &mut warnings);
@@ -194,7 +202,16 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
         | ExprKind::Panic(base)
         | ExprKind::Assert(base)
         | ExprKind::Inspect(base) => rewrite_expr(base, protocols, warnings),
-        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Pipe { subject: lhs, stage: rhs, .. } => {
+        ExprKind::Index { base, index } => {
+            rewrite_expr(base, protocols, warnings);
+            rewrite_expr(index, protocols, warnings);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
             rewrite_expr(lhs, protocols, warnings);
             rewrite_expr(rhs, protocols, warnings);
         }
@@ -220,6 +237,12 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
                 }
             }
         }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                rewrite_expr(&mut e.key, protocols, warnings);
+                rewrite_expr(&mut e.value, protocols, warnings);
+            }
+        }
         ExprKind::Lambda { body, .. } => rewrite_expr(body, protocols, warnings),
         ExprKind::Block(b) => rewrite_block(b, protocols, warnings),
         ExprKind::If(ifx) => {
@@ -229,7 +252,9 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
                 rewrite_else(else_, protocols, warnings);
             }
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             rewrite_expr(scrutinee, protocols, warnings);
             for arm in arms {
                 rewrite_arm(arm, protocols, warnings);
@@ -250,7 +275,11 @@ fn rewrite_expr(expr: &mut Expr, protocols: &CallProtocols, warnings: &mut Vec<R
     }
 }
 
-fn rewrite_else(else_: &mut ElseBranch, protocols: &CallProtocols, warnings: &mut Vec<ReorderWarning>) {
+fn rewrite_else(
+    else_: &mut ElseBranch,
+    protocols: &CallProtocols,
+    warnings: &mut Vec<ReorderWarning>,
+) {
     match else_ {
         ElseBranch::Block(b) => rewrite_block(b, protocols, warnings),
         ElseBranch::If(ifx) => {
@@ -342,7 +371,9 @@ fn reorder_args(
         if written_order != sorted {
             warnings.push(ReorderWarning {
                 span: call_span,
-                message: "reordering labeled arguments changes evaluation order of non-inert arguments".into(),
+                message:
+                    "reordering labeled arguments changes evaluation order of non-inert arguments"
+                        .into(),
             });
         }
     }

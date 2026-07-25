@@ -9,6 +9,7 @@ use crate::ast::{
 };
 use crate::diag::{Code, Diagnostic, Span};
 
+use super::arith_overload::{self, ArithOpTarget, ArithOpTargets};
 use super::call::{CallProtocol, CallProtocols};
 use super::comparable;
 use super::env::{
@@ -16,17 +17,16 @@ use super::env::{
 };
 use super::error;
 use super::exhaust::{self, ExhaustCtx, ExhaustResult};
-use super::arith_overload::{self, ArithOpTarget, ArithOpTargets};
 use super::fixed_width::{self, ArithDomain, ArithDomains, FixedWidthLits};
 use super::flow::{self, IntFact};
+use super::index_access::{DictLitAsDict, EmptyDictLits, IndexTarget, IndexTargets};
 use super::modules::{self, ModuleGraph};
 use super::stdlib;
 use super::to_bool::{self, ToBoolTarget, ToBoolTargets};
 use super::to_string::{self, TemplateToString, TemplateToStrings};
 use super::ty::{
     self, AbstractInfo, AbstractTable, AdtInfo, AdtTable, CtorInfo, CtorShape, ShapeField, Type,
-    Unifier,
-    storage_holds_anonymous_record,
+    Unifier, storage_holds_anonymous_record,
 };
 use super::{TypeAtEntry, TypeInfo};
 
@@ -59,6 +59,12 @@ pub struct Checker<'a> {
     pub template_to_strings: TemplateToStrings,
     /// Operand spans → resolved `toBool` targets (R-TOBOOL).
     pub to_bool_targets: ToBoolTargets,
+    /// Index expression spans → Record/Dict get target (R-RECORD-INDEX).
+    pub index_targets: IndexTargets,
+    /// Empty `{}` spans typed as Dict (R-DICT-LITERAL).
+    pub empty_dict_lits: EmptyDictLits,
+    /// Expression-key braces typed as Dict (not default Record).
+    pub dict_lit_as_dict: DictLitAsDict,
     pub builtins: &'a HashMap<String, ModuleBinding>,
     /// Expected error type for `?` propagation (from enclosing Result/Task).
     pub prop_err: Option<Type>,
@@ -118,6 +124,9 @@ impl<'a> Checker<'a> {
             arith_op_targets: ArithOpTargets::new(),
             template_to_strings: TemplateToStrings::new(),
             to_bool_targets: ToBoolTargets::new(),
+            index_targets: IndexTargets::new(),
+            empty_dict_lits: EmptyDictLits::new(),
+            dict_lit_as_dict: DictLitAsDict::new(),
             builtins,
             prop_err: None,
             return_ty: None,
@@ -208,9 +217,7 @@ impl<'a> Checker<'a> {
                 let Some(right_ty) = &io.right else {
                     continue;
                 };
-                if self.types_compatible(&io.left, &lt)
-                    && self.types_compatible(right_ty, &rt)
-                {
+                if self.types_compatible(&io.left, &lt) && self.types_compatible(right_ty, &rt) {
                     let local = io.home == self.home;
                     matches.push((
                         ArithOpTarget {
@@ -389,6 +396,27 @@ impl<'a> Checker<'a> {
 
     /// Record a type for a source span (expression or binding).
     fn record_type_at(&mut self, span: Span, ty: &Type, name: Option<String>) {
+        self.record_type_at_full(span, ty, name, None);
+    }
+
+    /// Record a function type with declaration-order parameter labels for hover.
+    fn record_function_type_at(
+        &mut self,
+        span: Span,
+        ty: &Type,
+        name: Option<String>,
+        labels: Option<Vec<String>>,
+    ) {
+        self.record_type_at_full(span, ty, name, labels);
+    }
+
+    fn record_type_at_full(
+        &mut self,
+        span: Span,
+        ty: &Type,
+        name: Option<String>,
+        param_labels: Option<Vec<String>>,
+    ) {
         if span.start >= span.end {
             return;
         }
@@ -397,6 +425,7 @@ impl<'a> Checker<'a> {
             end: span.end,
             ty: self.unifier.prune(ty),
             name,
+            param_labels,
         });
     }
 
@@ -406,6 +435,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Snapshot type entries with current substitutions applied (end of check).
+    /// Free unification vars are polished to `T`/`U`/… for IDE display.
     fn finalize_type_info(&self) -> TypeInfo {
         let entries = self
             .type_entries
@@ -413,8 +443,9 @@ impl<'a> Checker<'a> {
             .map(|e| TypeAtEntry {
                 start: e.start,
                 end: e.end,
-                ty: self.unifier.prune(&e.ty),
+                ty: ty::polish_free_vars(&self.unifier.prune(&e.ty)),
                 name: e.name.clone(),
+                param_labels: e.param_labels.clone(),
             })
             .collect();
         TypeInfo::from_entries(entries)
@@ -519,15 +550,10 @@ impl<'a> Checker<'a> {
         self.reject_proposition_return_named(span, ret, None);
     }
 
-    fn reject_proposition_return_named(
-        &mut self,
-        span: Span,
-        ret: &Type,
-        fn_name: Option<&str>,
-    ) {
+    fn reject_proposition_return_named(&mut self, span: Span, ret: &Type, fn_name: Option<&str>) {
         if matches!(
             fn_name,
-            Some("toBool" | "eq" | "lt" | "le" | "gt" | "ge")
+            Some("toBool" | "eq" | "lt" | "le" | "gt" | "ge" | "has")
         ) {
             let ret = self.prune(ret);
             if matches!(ret, Type::Bool) {
@@ -707,10 +733,7 @@ impl<'a> Checker<'a> {
                     }
                 };
                 // E0632 R2: storage builtins holding records.
-                if matches!(
-                    name.name.as_str(),
-                    "List" | "Dict" | "Set"
-                ) {
+                if matches!(name.name.as_str(), "List" | "Dict" | "Set") {
                     for (i, a) in resolved_args.iter().enumerate() {
                         if ty::contains_anonymous_record(a, &self.unifier) {
                             let span = args.get(i).map(|t| t.span).unwrap_or(te.span);
@@ -730,34 +753,12 @@ impl<'a> Checker<'a> {
                 }
                 ty
             }
-            TypeExprKind::Record(fields) => {
-                if rest_context == RestContext::Rest {
-                    self.emit(error::e0632_record_rest(te.span));
-                }
-                let mut out = Vec::new();
-                let mut seen = HashSet::new();
-                for f in fields {
-                    if !seen.insert(f.name.name.clone()) {
-                        self.emit(error::duplicate_label(f.name.span, &f.name.name));
-                    }
-                    // Nested record fields are still flow for the outer record
-                    // literal type, but R1 bans records inside type decls —
-                    // caller sets Rest for that case via field recursion.
-                    let field_ctx = if rest_context == RestContext::TypeDeclRest {
-                        RestContext::TypeDeclRest
-                    } else {
-                        RestContext::Flow
-                    };
-                    if field_ctx == RestContext::TypeDeclRest {
-                        // R1: fields of declared types cannot be records.
-                        if matches!(f.ty.kind, TypeExprKind::Record(_)) {
-                            self.emit(error::e0632_record_rest(f.ty.span));
-                        }
-                    }
-                    let t = self.resolve_type(&f.ty, field_ctx);
-                    out.push((f.name.name.clone(), t));
-                }
-                Type::Record(out)
+            TypeExprKind::Record(_fields) => {
+                // R-RECORD-VALUE-ONLY: `{ … }` is never a type expression.
+                // Values may still be record literals; inference uses Type::Record.
+                let _ = rest_context;
+                self.emit(error::e0632_record_as_type(te.span));
+                Type::Never
             }
             TypeExprKind::Function { params, ret } => {
                 let ps: Vec<Type> = params
@@ -811,6 +812,35 @@ impl<'a> Checker<'a> {
                 Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
             }
         }
+
+        // 5. R3 seal: anonymous records may rest privately, not on the public surface.
+        self.seal_module_exports(module);
+    }
+
+    /// Reject exported functions/lets whose types contain anonymous records.
+    fn seal_module_exports(&mut self, module: &Module) {
+        for decl in &module.decls {
+            match decl {
+                Decl::Function(f) if f.export => {
+                    if let Some(vs) = self.env.lookup_values(&f.name.name) {
+                        for v in vs {
+                            if ty::contains_anonymous_record(&v.ty, &self.unifier) {
+                                self.emit(error::e0632_record_public_api(f.name.span));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Decl::Let(l) if l.export => {
+                    if let Some(b) = self.env.lookup_value(&l.name.name) {
+                        if ty::contains_anonymous_record(&b.ty, &self.unifier) {
+                            self.emit(error::e0632_record_public_api(l.name.span));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn check_dict_set_key(&mut self, span: Span, key: &Type) {
@@ -824,11 +854,7 @@ impl<'a> Checker<'a> {
         // §8.5 / R-NO-DONE: exported main is () => T | () => Result<T, E> | () => Task<T, E>
         // for any success payload T (no ambient unit / Done).
         if !f.params.is_empty() {
-            let params: Vec<Type> = f
-                .params
-                .iter()
-                .map(|_| self.unifier.fresh_var())
-                .collect();
+            let params: Vec<Type> = f.params.iter().map(|_| self.unifier.fresh_var()).collect();
             let ret = self.unifier.fresh_var();
             let found = Type::Function {
                 params,
@@ -877,9 +903,7 @@ impl<'a> Checker<'a> {
                         self.env.define_module(name, b);
                     } else if let Some(existing) = self.env.lookup_module(
                         // already installed?
-                        modules::import_binding_name(imp)
-                            .as_deref()
-                            .unwrap_or(""),
+                        modules::import_binding_name(imp).as_deref().unwrap_or(""),
                     ) {
                         let _ = existing;
                     } else {
@@ -1006,18 +1030,12 @@ impl<'a> Checker<'a> {
             let shape = match &ctor.kind {
                 CtorKind::Nullary => CtorShape::Nullary,
                 CtorKind::Payload(te) => {
-                    // R1: payload in type decl cannot be a record.
-                    if matches!(te.kind, TypeExprKind::Record(_)) {
-                        self.emit(error::e0632_record_rest(te.span));
-                    }
+                    // Record types banned everywhere (R-RECORD-VALUE-ONLY); resolve emits E0632.
                     CtorShape::Payload(self.resolve_type(te, RestContext::TypeDeclRest))
                 }
                 CtorKind::Shape(fields) => {
                     let mut fs = Vec::new();
                     for f in fields {
-                        if matches!(f.ty.kind, TypeExprKind::Record(_)) {
-                            self.emit(error::e0632_record_rest(f.ty.span));
-                        }
                         let t = self.resolve_type(&f.ty, RestContext::TypeDeclRest);
                         fs.push(ShapeField {
                             name: f.name.name.clone(),
@@ -1062,11 +1080,7 @@ impl<'a> Checker<'a> {
 
         for (ctor_ast, info) in adt.ctors.iter().zip(ctor_infos.iter()) {
             let (kind, protocol, value_ty) = match &info.kind {
-                CtorShape::Nullary => (
-                    CtorBindingKind::Nullary,
-                    None,
-                    result_ty.clone(),
-                ),
+                CtorShape::Nullary => (CtorBindingKind::Nullary, None, result_ty.clone()),
                 CtorShape::Payload(p) => (
                     CtorBindingKind::Payload(p.clone()),
                     None,
@@ -1080,11 +1094,7 @@ impl<'a> Checker<'a> {
                     let pts: Vec<Type> = fs.iter().map(|f| f.ty.clone()).collect();
                     let proto = CallProtocol::new(labels, pts.clone(), result_ty.clone(), true);
                     let vty = proto.positional_function_type();
-                    (
-                        CtorBindingKind::Shape(fs.clone()),
-                        Some(proto),
-                        vty,
-                    )
+                    (CtorBindingKind::Shape(fs.clone()), Some(proto), vty)
                 }
             };
             self.env.define_ctor(
@@ -1324,7 +1334,7 @@ impl<'a> Checker<'a> {
             // R-NO-PROP: protocol methods may return Bool (foreign or local name).
             let protocol_name = f.foreign_name.name.as_str();
             let is_bool_protocol = |n: &str| {
-                matches!(n, "toBool" | "eq" | "lt" | "le" | "gt" | "ge")
+                matches!(n, "toBool" | "eq" | "lt" | "le" | "gt" | "ge" | "has")
                     || n.ends_with("Eq")
                     || n.ends_with("Lt")
                     || n.ends_with("Le")
@@ -1333,11 +1343,7 @@ impl<'a> Checker<'a> {
             };
             let exempt = is_bool_protocol(protocol_name) || is_bool_protocol(name.as_str());
             if !exempt {
-                self.reject_proposition_return_named(
-                    f.return_type.span,
-                    &ret,
-                    Some(&name),
-                );
+                self.reject_proposition_return_named(f.return_type.span, &ret, Some(&name));
             }
             self.env.pop();
             let protocol = CallProtocol::new(labels, param_types, ret.clone(), true);
@@ -1351,7 +1357,8 @@ impl<'a> Checker<'a> {
                     ty,
                     protocol: Some(protocol),
                     generics,
-                 overload_index: 0, },
+                    overload_index: 0,
+                },
             );
         }
         self.extern_type_depth -= 1;
@@ -1369,29 +1376,26 @@ impl<'a> Checker<'a> {
                 hint: None,
             });
         }
+        // R3: private module-level records may rest. R2 still bans storage of
+        // anonymous records. Export seal (below / seal_module_exports) keeps
+        // records off the public API.
         let ty = if let Some(ann) = &l.annotation {
-            // R3: module-level let type cannot be an anonymous record.
-            if matches!(ann.kind, TypeExprKind::Record(_)) {
-                self.emit(error::e0632_record_rest(ann.span));
-            }
-            let expected = self.resolve_type(ann, RestContext::Rest);
-            if ty::contains_anonymous_record(&expected, &self.unifier)
-                && matches!(self.prune(&expected), Type::Record(_))
-            {
+            let expected = self.resolve_type(ann, RestContext::Flow);
+            if storage_holds_anonymous_record(&expected, &self.unifier) {
                 self.emit(error::e0632_record_rest(ann.span));
             }
             self.check_expr(&l.value, &expected);
             expected
         } else {
             let found = self.synth_expr(&l.value);
-            if matches!(self.prune(&found), Type::Record(_)) {
-                self.emit(error::e0632_record_rest(l.value.span));
-            }
             if storage_holds_anonymous_record(&found, &self.unifier) {
                 self.emit(error::e0632_record_rest(l.value.span));
             }
             found
         };
+        if l.export && ty::contains_anonymous_record(&ty, &self.unifier) {
+            self.emit(error::e0632_record_public_api(l.name.span));
+        }
         self.record_binding(l.name.span, &l.name.name, &ty);
         self.env.define_value(
             l.name.name.clone(),
@@ -1518,11 +1522,7 @@ impl<'a> Checker<'a> {
             // (avoid duplicate E0410).
             if f.return_type.is_none() {
                 let sealed = self.prune(&proto.return_type);
-                self.reject_proposition_return_named(
-                    f.name.span,
-                    &sealed,
-                    Some(&f.name.name),
-                );
+                self.reject_proposition_return_named(f.name.span, &sealed, Some(&f.name.name));
             }
         }
         self.return_ty = None;
@@ -1654,22 +1654,96 @@ impl<'a> Checker<'a> {
             ExprKind::Record(items) => {
                 let expected = self.expand(expected);
                 let expected = self.prune(&expected);
+                // Empty `{}` is only legal as empty Dict (never empty record).
+                if items.is_empty() {
+                    if let Type::Named { name, args, .. } = &expected {
+                        if name == "Dict" && args.len() == 2 {
+                            if !comparable::is_legal_dict_set_key(
+                                &args[0],
+                                &self.unifier,
+                                &self.home,
+                                &self.abstracts,
+                            ) {
+                                self.emit(error::illegal_dict_set_key(expr.span, &args[0]));
+                            }
+                            self.empty_dict_lits
+                                .insert((expr.span.start, expr.span.end));
+                            self.record_type_at(expr.span, &expected, None);
+                            return;
+                        }
+                    }
+                    self.emit(Diagnostic {
+                        code: Code::E0401,
+                        span: expr.span,
+                        message: "empty `{}` is not a record; only empty Dict is allowed".into(),
+                        hint: Some(
+                            "write `let d: Dict<K, V> = {}` or `dict.from(entries: [])`".into(),
+                        ),
+                    });
+                    return;
+                }
                 if let Type::Record(exp_fields) = &expected {
                     self.check_record_literal(expr.span, items, exp_fields);
+                } else if let Type::Named { name, .. } = &expected {
+                    if name == "Dict" {
+                        self.emit(Diagnostic {
+                            code: Code::E0401,
+                            span: expr.span,
+                            message: "dict literals use expression keys (e.g. `{ \"a\": 1 }`), not bare field names"
+                                .into(),
+                            hint: Some(
+                                "write `{ \"a\": 1 }` or `dict.from(entries: […])`; `{ a: 1 }` is a record"
+                                    .into(),
+                            ),
+                        });
+                    } else {
+                        let found = self.synth_expr(expr);
+                        self.expect(expr.span, &expected, &found);
+                    }
                 } else {
                     let found = self.synth_expr(expr);
                     self.expect(expr.span, &expected, &found);
                 }
             }
+            ExprKind::DictLit(entries) => {
+                let expected = self.expand(expected);
+                let expected = self.prune(&expected);
+                // Dict only with an explicit Dict expected type (R-DICT-LITERAL).
+                if let Type::Named { name, args, .. } = &expected {
+                    if name == "Dict" && args.len() == 2 {
+                        let key_ty = args[0].clone();
+                        let val_ty = args[1].clone();
+                        if !comparable::is_legal_dict_set_key(
+                            &key_ty,
+                            &self.unifier,
+                            &self.home,
+                            &self.abstracts,
+                        ) {
+                            self.emit(error::illegal_dict_set_key(expr.span, &key_ty));
+                        }
+                        for e in entries {
+                            self.check_expr(&e.key, &key_ty);
+                            self.check_expr(&e.value, &val_ty);
+                        }
+                        self.dict_lit_as_dict
+                            .insert((expr.span.start, expr.span.end));
+                        self.record_type_at(expr.span, &expected, None);
+                        return;
+                    }
+                }
+                // Expected record: string-ident keys as fields.
+                if let Type::Record(exp_fields) = &expected {
+                    self.check_dict_lit_as_record(expr.span, entries, exp_fields);
+                    self.record_type_at(expr.span, &expected, None);
+                    return;
+                }
+                let found = self.synth_dict_lit(expr.span, entries);
+                self.expect(expr.span, &expected, &found);
+            }
             ExprKind::List(elems) => {
                 let expected = self.expand(expected);
                 let expected = self.prune(&expected);
-                if let Type::Named {
-                    name,
-                    args,
-                    ..
-                } = &expected
-                {
+                if let Type::Named { name, args, .. } = &expected {
                     if name == "List" && args.len() == 1 {
                         let elem_ty = &args[0];
                         if ty::contains_anonymous_record(elem_ty, &self.unifier)
@@ -1738,16 +1812,21 @@ impl<'a> Checker<'a> {
             ExprKind::CtorName(name) => self.synth_ctor_name(expr.span, name),
             ExprKind::Field { base, name } => self.synth_field(expr.span, base, name),
             ExprKind::OptField { base, name } => self.synth_opt_field(expr.span, base, name),
+            ExprKind::Index { base, index } => self.synth_index(expr.span, base, index),
             ExprKind::Call { callee, args } => self.synth_call(expr.span, callee, args),
             ExprKind::Lambda { params, body } => self.synth_lambda(params, body),
             ExprKind::Block(b) => self.synth_expr_block(b),
             // Value position (let RHS, return/produce operand, call arg, …).
             // Incomplete `if` (no final else) is illegal here — R-IF-TOTAL-VALUE.
             ExprKind::If(ifx) => self.synth_if(ifx, /*as_value*/ true),
-            ExprKind::Match { scrutinee, arms, .. } => self.synth_match(scrutinee, arms),
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => self.synth_match(scrutinee, arms),
             ExprKind::Binary { op, lhs, rhs } => self.synth_binary(expr.span, *op, lhs, rhs),
             ExprKind::Unary { op, operand } => self.synth_unary(expr.span, *op, operand),
-            ExprKind::Pipe { op, subject, stage } => self.synth_pipe(expr.span, *op, subject, stage),
+            ExprKind::Pipe { op, subject, stage } => {
+                self.synth_pipe(expr.span, *op, subject, stage)
+            }
             ExprKind::Propagate(inner) => self.synth_propagate(expr.span, inner),
             ExprKind::Ternary {
                 cond,
@@ -1900,11 +1979,7 @@ impl<'a> Checker<'a> {
                                     &self.abstracts,
                                     &self.adts,
                                 ) {
-                                    self.emit(error::incomparable(
-                                        inner.span,
-                                        &bad.ty,
-                                        &bad.path,
-                                    ));
+                                    self.emit(error::incomparable(inner.span, &bad.ty, &bad.path));
                                 }
                             }
                             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
@@ -1938,6 +2013,7 @@ impl<'a> Checker<'a> {
                 Type::String
             }
             ExprKind::Record(items) => self.synth_record(expr.span, items),
+            ExprKind::DictLit(entries) => self.synth_dict_lit(expr.span, entries),
             ExprKind::List(elems) => self.synth_list(expr.span, elems),
             ExprKind::Template(t) => self.synth_template(t),
         };
@@ -2023,24 +2099,28 @@ impl<'a> Checker<'a> {
                     // Single overload → its type; multiple → only usable as a call
                     // (operator / call resolution picks by argument types).
                     let vb = &overloads[0];
-                    let ty = if overloads.len() == 1 {
-                        let ty = vb.ty.clone();
-                        let gens = vb.generics.clone();
-                        if gens.is_empty() {
-                            ty
-                        } else {
-                            ty::instantiate(&gens, &ty, &mut self.unifier)
-                        }
+                    let scheme = vb.ty.clone();
+                    let gens = vb.generics.clone();
+                    let labels = vb.protocol.as_ref().map(|p| p.labels.clone());
+                    // Record declared scheme + labels for hover
+                    // (`item: T, onto: List<T>`), not the instantiated `?11` form.
+                    self.record_function_type_at(
+                        name.span,
+                        &scheme,
+                        Some(name.name.clone()),
+                        labels,
+                    );
+                    let ty = if gens.is_empty() || overloads.len() > 1 {
+                        scheme
                     } else {
-                        // Placeholder function type; real choice is at the call.
-                        vb.ty.clone()
+                        ty::instantiate(&gens, &scheme, &mut self.unifier)
                     };
-                    self.record_type_at(name.span, &ty, Some(name.name.clone()));
                     return ty;
                 }
                 if let Some(cb) = mb.ctor_exports.get(&name.name) {
                     let gens = cb.generics.clone();
-                    let ty = match &cb.kind {
+                    let labels = cb.protocol.as_ref().map(|p| p.labels.clone());
+                    let scheme = match &cb.kind {
                         CtorBindingKind::Nullary => cb.result.clone(),
                         CtorBindingKind::Payload(p) => Type::Function {
                             params: vec![p.clone()],
@@ -2051,12 +2131,17 @@ impl<'a> Checker<'a> {
                             ret: Box::new(cb.result.clone()),
                         },
                     };
+                    self.record_function_type_at(
+                        name.span,
+                        &scheme,
+                        Some(name.name.clone()),
+                        labels,
+                    );
                     let ty = if gens.is_empty() {
-                        ty
+                        scheme
                     } else {
-                        ty::instantiate(&gens, &ty, &mut self.unifier)
+                        ty::instantiate(&gens, &scheme, &mut self.unifier)
                     };
-                    self.record_type_at(name.span, &ty, Some(name.name.clone()));
                     return ty;
                 }
                 self.emit(error::unbound(name.span, "export", &name.name));
@@ -2110,6 +2195,210 @@ impl<'a> Checker<'a> {
         // Hint for method-style mistakes on builtins.
         self.emit(error::unknown_field(name.span, &base_ty, &name.name));
         self.unifier.fresh_var()
+    }
+
+    /// `record.has` / `record.get` when the callee is the `ono:record` package.
+    fn synth_record_package_call(
+        &mut self,
+        span: Span,
+        callee: &Expr,
+        args: &[Arg],
+    ) -> Option<Type> {
+        let ExprKind::Field { base, name } = &callee.kind else {
+            return None;
+        };
+        let ExprKind::Var(mod_name) = &base.kind else {
+            return None;
+        };
+        let mb = self.env.lookup_module(mod_name)?;
+        // Graph key for `import "ono:record"` is `std/record`.
+        if mb.path != "std/record" {
+            return None;
+        }
+        let method = name.name.as_str();
+        if method != "has" && method != "get" {
+            return None;
+        }
+
+        let mut of_expr: Option<&Expr> = None;
+        let mut key_expr: Option<&Expr> = None;
+        for arg in args {
+            match arg {
+                Arg::Labeled { label, value } if label.name == "of" => of_expr = Some(value),
+                Arg::Labeled { label, value } if label.name == "key" => key_expr = Some(value),
+                Arg::Bare(e) if of_expr.is_none() => of_expr = Some(e),
+                Arg::Bare(e) if key_expr.is_none() => key_expr = Some(e),
+                Arg::Labeled { label, .. } => {
+                    self.emit(error::wrong_label(label.span, &label.name, "record method"));
+                }
+                Arg::Spread(e) => {
+                    self.emit(Diagnostic {
+                        code: Code::E0711,
+                        span: e.span,
+                        message: "spread is only valid for shape-constructor calls".into(),
+                        hint: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let (Some(of_e), Some(key_e)) = (of_expr, key_expr) else {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span,
+                message: format!("`record.{method}` requires labels `of` and `key`"),
+                hint: None,
+            });
+            return Some(self.unifier.fresh_var());
+        };
+
+        let of_ty = self.synth_expr(of_e);
+        let of_ty = self.expand(&of_ty);
+        let of_ty = self.prune(&of_ty);
+        let Type::Record(fields) = of_ty else {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span: of_e.span,
+                message: format!(
+                    "`record.{method}` requires a record, found `{}`",
+                    self.prune(&of_ty)
+                ),
+                hint: Some("use static `.field` access, or `Dict` for open maps".into()),
+            });
+            return Some(self.unifier.fresh_var());
+        };
+
+        let key_ty = self.synth_expr(key_e);
+        let key_ty = self.prune(&key_ty);
+        if !comparable::is_legal_record_key(&key_ty, &self.unifier, &self.home, &self.abstracts) {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span: key_e.span,
+                message: format!(
+                    "record key must be String or an integer type (Int, UInt, U8…I32), found `{key_ty}`"
+                ),
+                hint: Some(
+                    "field names are strings at runtime; integer keys are stringified for lookup"
+                        .into(),
+                ),
+            });
+        }
+
+        // Record protocol for arg reorder / signature help.
+        let ret_ty = if method == "has" {
+            Type::Bool
+        } else {
+            match self.record_uniform_value_type(span, &fields) {
+                Some(v) => Type::option(v),
+                None => Type::option(self.unifier.fresh_var()),
+            }
+        };
+        let proto = CallProtocol::new(
+            vec!["of".into(), "key".into()],
+            vec![Type::Record(fields), key_ty],
+            ret_ty.clone(),
+            true,
+        );
+        self.protocols.insert(span.start, proto);
+        Some(ret_ty)
+    }
+
+    /// `base[index]` → `get` on Record or Dict (R-RECORD-INDEX).
+    fn synth_index(&mut self, span: Span, base: &Expr, index: &Expr) -> Type {
+        let base_ty = self.synth_expr(base);
+        let base_ty = self.expand(&base_ty);
+        let base_ty = self.prune(&base_ty);
+
+        // Dict<K, V>[key] → Option<V>
+        if let Type::Named { name, module, args } = &base_ty {
+            if name == "Dict" && args.len() == 2 {
+                let key_ty = args[0].clone();
+                let val_ty = args[1].clone();
+                self.check_expr(index, &key_ty);
+                self.index_targets.insert(
+                    (span.start, span.end),
+                    IndexTarget::DictGet {
+                        module: module.clone(),
+                    },
+                );
+                return Type::option(val_ty);
+            }
+        }
+
+        // Record[key: String|int] → Option<V> when all fields share V
+        if let Type::Record(fields) = &base_ty {
+            let key_ty = self.synth_expr(index);
+            let key_ty = self.prune(&key_ty);
+            if !comparable::is_legal_record_key(&key_ty, &self.unifier, &self.home, &self.abstracts)
+            {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span: index.span,
+                    message: format!(
+                        "record index key must be String or an integer type (Int, UInt, U8…I32), found `{key_ty}`"
+                    ),
+                    hint: Some(
+                        "field names are strings at runtime; integer keys are stringified for lookup"
+                            .into(),
+                    ),
+                });
+            }
+            match self.record_uniform_value_type(span, fields) {
+                Some(v) => {
+                    self.index_targets
+                        .insert((span.start, span.end), IndexTarget::RecordGet);
+                    return Type::option(v);
+                }
+                None => {
+                    // Error already emitted when heterogeneous / empty handled.
+                    return Type::option(self.unifier.fresh_var());
+                }
+            }
+        }
+
+        self.emit(Diagnostic {
+            code: Code::E0401,
+            span,
+            message: format!("index `[]` requires a record or `Dict`, found `{base_ty}`"),
+            hint: Some(
+                "use `r.field` for static fields, `dict.get` / `record.get`, or a Dict literal"
+                    .into(),
+            ),
+        });
+        self.unifier.fresh_var()
+    }
+
+    /// All record fields must share one value type for dynamic `get` / `[]`.
+    /// Empty record → `Option` of a fresh var (always `None` at runtime).
+    fn record_uniform_value_type(&mut self, span: Span, fields: &[(String, Type)]) -> Option<Type> {
+        if fields.is_empty() {
+            return Some(self.unifier.fresh_var());
+        }
+        let mut acc = fields[0].1.clone();
+        for (name, ft) in fields.iter().skip(1) {
+            let ft = ft.clone();
+            if self
+                .unifier
+                .unify(&acc, &ft, &self.home, &self.abstracts)
+                .is_err()
+            {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!(
+                        "dynamic record get requires uniform field types; `{name}` has `{ft}`, earlier fields have `{}`",
+                        self.prune(&acc)
+                    ),
+                    hint: Some(
+                        "use static field access (`.name`), or store the data in `Dict<K, V>`"
+                            .into(),
+                    ),
+                });
+                return None;
+            }
+            acc = self.prune(&acc);
+        }
+        Some(self.prune(&acc))
     }
 
     fn synth_opt_field(&mut self, span: Span, base: &Expr, name: &ast::LowerName) -> Type {
@@ -2230,11 +2519,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Shape fields of a single-ctor ADT (from shared ADT table or exports).
-    fn module_shape_fields(
-        &self,
-        module_path: &str,
-        ty_name: &str,
-    ) -> Option<Vec<ShapeField>> {
+    fn module_shape_fields(&self, module_path: &str, ty_name: &str) -> Option<Vec<ShapeField>> {
         let key = (module_path.to_string(), ty_name.to_string());
         if let Some(adt) = self.adts.get(&key) {
             if let Some(fields) = adt.single_shape_fields() {
@@ -2284,6 +2569,12 @@ impl<'a> Checker<'a> {
         // Resolve callee + optional protocol.
         let (callee_ty, protocol) = self.resolve_callee(callee);
 
+        // R-RECORD-INDEX: `record.has` / `record.get` need record-shaped `of`
+        // and (for get) a uniform field value type — not free type params alone.
+        if let Some(ret) = self.synth_record_package_call(span, callee, args) {
+            return ret;
+        }
+
         if let Some(proto) = protocol {
             // Labeled call protocol.
             let proto = self.instantiate_protocol(&proto);
@@ -2301,7 +2592,11 @@ impl<'a> Checker<'a> {
                     match arg {
                         Arg::Bare(e) => bare_vals.push(e),
                         Arg::Labeled { label, .. } => {
-                            self.emit(error::wrong_label(label.span, &label.name, "function value"));
+                            self.emit(error::wrong_label(
+                                label.span,
+                                &label.name,
+                                "function value",
+                            ));
                         }
                         Arg::Spread(e) => {
                             self.emit(Diagnostic {
@@ -2376,11 +2671,14 @@ impl<'a> Checker<'a> {
                 if let Some(b) = self.env.lookup_value(name) {
                     let protocol = b.protocol.clone();
                     let gens = b.generics.clone();
-                    let ty = b.ty.clone();
+                    let scheme = b.ty.clone();
+                    let labels = protocol.as_ref().map(|p| p.labels.clone());
+                    // Hover shows declared scheme + labels, not `?11`.
+                    self.record_function_type_at(callee.span, &scheme, Some(name.clone()), labels);
                     let ty = if gens.is_empty() {
-                        ty
+                        scheme
                     } else {
-                        ty::instantiate(&gens, &ty, &mut self.unifier)
+                        ty::instantiate(&gens, &scheme, &mut self.unifier)
                     };
                     let protocol = protocol.map(|p| {
                         if gens.is_empty() {
@@ -2389,7 +2687,6 @@ impl<'a> Checker<'a> {
                             self.instantiate_protocol_with(&p, &gens)
                         }
                     });
-                    self.record_type_at(callee.span, &ty, Some(name.clone()));
                     return (ty, protocol);
                 }
                 (self.synth_expr(callee), None)
@@ -2398,7 +2695,8 @@ impl<'a> Checker<'a> {
                 if let Some(c) = self.env.lookup_ctor(name).cloned() {
                     let gens = c.generics.clone();
                     let protocol = c.protocol.clone();
-                    let ty = match &c.kind {
+                    let labels = protocol.as_ref().map(|p| p.labels.clone());
+                    let scheme = match &c.kind {
                         CtorBindingKind::Nullary => c.result.clone(),
                         CtorBindingKind::Payload(p) => Type::Function {
                             params: vec![p.clone()],
@@ -2415,10 +2713,11 @@ impl<'a> Checker<'a> {
                             }
                         }
                     };
+                    self.record_function_type_at(callee.span, &scheme, Some(name.clone()), labels);
                     let ty = if gens.is_empty() {
-                        ty
+                        scheme
                     } else {
-                        ty::instantiate(&gens, &ty, &mut self.unifier)
+                        ty::instantiate(&gens, &scheme, &mut self.unifier)
                     };
                     let protocol = protocol.map(|p| {
                         if gens.is_empty() {
@@ -2432,7 +2731,6 @@ impl<'a> Checker<'a> {
                         CtorBindingKind::Payload(_) | CtorBindingKind::Nullary => None,
                         CtorBindingKind::Shape(_) => protocol,
                     };
-                    self.record_type_at(callee.span, &ty, Some(name.clone()));
                     return (ty, protocol);
                 }
                 (self.synth_expr(callee), None)
@@ -2454,11 +2752,25 @@ impl<'a> Checker<'a> {
                             let vb = &overloads[0];
                             let gens = vb.generics.clone();
                             let protocol = vb.protocol.clone();
-                            let ty = vb.ty.clone();
+                            let scheme = vb.ty.clone();
+                            let labels = protocol.as_ref().map(|p| p.labels.clone());
+                            // Scheme + labels for hover: `(item: T, onto: List<T>) => …`
+                            self.record_function_type_at(
+                                name.span,
+                                &scheme,
+                                Some(name.name.clone()),
+                                labels.clone(),
+                            );
+                            self.record_function_type_at(
+                                callee.span,
+                                &scheme,
+                                Some(name.name.clone()),
+                                labels,
+                            );
                             let ty = if gens.is_empty() {
-                                ty
+                                scheme
                             } else {
-                                ty::instantiate(&gens, &ty, &mut self.unifier)
+                                ty::instantiate(&gens, &scheme, &mut self.unifier)
                             };
                             let protocol = protocol.map(|p| {
                                 if gens.is_empty() {
@@ -2467,9 +2779,6 @@ impl<'a> Checker<'a> {
                                     self.instantiate_protocol_with(&p, &gens)
                                 }
                             });
-                            self.record_type_at(name.span, &ty, Some(name.name.clone()));
-                            // Also record full field-access span as the export type.
-                            self.record_type_at(callee.span, &ty, Some(name.name.clone()));
                             return (ty, protocol);
                         }
                     }
@@ -3164,8 +3473,7 @@ impl<'a> Checker<'a> {
                             // Pun: binding name = field name.
                             if let PatternKind::Binding(n) = &sub.kind {
                                 if let Some(f) = fields.iter().find(|f| f.name == *n) {
-                                    if f.private
-                                        && !self.can_see_private_fields(&ctor.home_module)
+                                    if f.private && !self.can_see_private_fields(&ctor.home_module)
                                     {
                                         self.emit(error::e0634_private_field(
                                             sub.span,
@@ -3528,10 +3836,7 @@ impl<'a> Checker<'a> {
                         self.emit(Diagnostic {
                             code: Code::E0401,
                             span,
-                            message: format!(
-                                "no `neg` overload for `{}`",
-                                type_display_key(&t)
-                            ),
+                            message: format!("no `neg` overload for `{}`", type_display_key(&t)),
                             hint: Some(
                                 "export `function neg(of: T): …` from Home(T) (R-ARITH-OVERLOAD)"
                                     .into(),
@@ -3543,10 +3848,7 @@ impl<'a> Checker<'a> {
                         self.emit(Diagnostic {
                             code: Code::E0401,
                             span,
-                            message: format!(
-                                "ambiguous `neg` for `{}`",
-                                type_display_key(&t)
-                            ),
+                            message: format!("ambiguous `neg` for `{}`", type_display_key(&t)),
                             hint: None,
                         });
                         self.unifier.fresh_var()
@@ -3556,13 +3858,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn synth_pipe(
-        &mut self,
-        span: Span,
-        op: ast::PipeOp,
-        subject: &Expr,
-        stage: &Expr,
-    ) -> Type {
+    fn synth_pipe(&mut self, span: Span, op: ast::PipeOp, subject: &Expr, stage: &Expr) -> Type {
         let subject_ty = self.synth_expr(subject);
         match op {
             ast::PipeOp::Pipe => self.apply_pipe(span, &subject_ty, stage),
@@ -3577,9 +3873,7 @@ impl<'a> Checker<'a> {
                         // Flatten if stage returns Option.
                         match out {
                             Type::Named {
-                                name: n,
-                                args: a,
-                                ..
+                                name: n, args: a, ..
                             } if n == "Option" && a.len() == 1 => Type::option(a[0].clone()),
                             other => Type::option(other),
                         }
@@ -3823,7 +4117,9 @@ impl<'a> Checker<'a> {
                 code: Code::E0401,
                 span,
                 message: "`await` is only legal inside an `async function`".into(),
-                hint: Some("mark the enclosing function `async` and return `Task<_, _>` (§8.2)".into()),
+                hint: Some(
+                    "mark the enclosing function `async` and return `Task<_, _>` (§8.2)".into(),
+                ),
             });
         }
         let t = self.synth_expr(inner);
@@ -3845,6 +4141,16 @@ impl<'a> Checker<'a> {
     }
 
     fn synth_record(&mut self, span: Span, items: &[RecordItem]) -> Type {
+        // Empty `{}` is never a record (only empty Dict with annotation).
+        if items.is_empty() {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span,
+                message: "empty `{}` is not a record; only empty Dict is allowed".into(),
+                hint: Some("write `let d: Dict<K, V> = {}` or `dict.from(entries: [])`".into()),
+            });
+            return Type::Record(vec![]);
+        }
         let mut fields: Vec<(String, Type)> = Vec::new();
         let mut seen = HashSet::new();
         let mut spread_ty: Option<Type> = None;
@@ -3879,14 +4185,119 @@ impl<'a> Checker<'a> {
         Type::Record(fields)
     }
 
+    /// Untyped expression-key braces → **Record** (R-DICT-LITERAL).
+    /// `Dict` only when checked against an expected `Dict` type.
+    fn synth_dict_lit(&mut self, span: Span, entries: &[ast::DictLitEntry]) -> Type {
+        if entries.is_empty() {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span,
+                message: "empty `{}` needs a type annotation".into(),
+                hint: Some("write `let d: Dict<K, V> = {}` or `dict.from(entries: [])`".into()),
+            });
+            return Type::Record(vec![]);
+        }
+        if let Some(fields) = self.try_synth_dict_lit_as_record(span, entries) {
+            return Type::Record(fields);
+        }
+        self.emit(Diagnostic {
+            code: Code::E0401,
+            span,
+            message: "record map keys must be compile-time literals (string, int, or bool)".into(),
+            hint: Some(
+                "use literal keys for a record, or annotate as `Dict<K, V>` for dynamic keys"
+                    .into(),
+            ),
+        });
+        for e in entries {
+            let _ = self.synth_expr(&e.key);
+            let _ = self.synth_expr(&e.value);
+        }
+        Type::Record(vec![])
+    }
+
+    /// Every key is a Str / Int / Bool literal → record fields (name = key spelling).
+    fn try_synth_dict_lit_as_record(
+        &mut self,
+        span: Span,
+        entries: &[ast::DictLitEntry],
+    ) -> Option<Vec<(String, Type)>> {
+        let _ = span;
+        let mut fields: Vec<(String, Type)> = Vec::new();
+        let mut seen = HashSet::new();
+        for e in entries {
+            let Some(name) = literal_key_field_name(&e.key) else {
+                return None;
+            };
+            if !seen.insert(name.clone()) {
+                self.emit(error::duplicate_label(e.key.span, &name));
+            }
+            let t = self.synth_expr(&e.value);
+            fields.push((name, t));
+        }
+        Some(fields)
+    }
+
+    fn check_dict_lit_as_record(
+        &mut self,
+        span: Span,
+        entries: &[ast::DictLitEntry],
+        expected: &[(String, Type)],
+    ) {
+        let exp_map: HashMap<&str, &Type> = expected.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        let mut seen = HashSet::new();
+        for e in entries {
+            let Some(name) = literal_key_field_name(&e.key) else {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span: e.key.span,
+                    message: "record map keys must be compile-time literals (string, int, or bool)"
+                        .into(),
+                    hint: Some("use a literal key, or annotate the whole map as `Dict<…>`".into()),
+                });
+                let _ = self.synth_expr(&e.value);
+                continue;
+            };
+            seen.insert(name.clone());
+            if let Some(et) = exp_map.get(name.as_str()) {
+                self.check_expr(&e.value, et);
+            } else {
+                self.emit(error::unknown_field(
+                    e.key.span,
+                    &Type::Record(expected.to_vec()),
+                    &name,
+                ));
+                let _ = self.synth_expr(&e.value);
+            }
+        }
+        for (n, _) in expected {
+            if !seen.contains(n) {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!("missing field `{n}` in record literal"),
+                    hint: None,
+                });
+            }
+        }
+    }
+
     fn check_record_literal(
         &mut self,
         span: Span,
         items: &[RecordItem],
         expected: &[(String, Type)],
     ) {
-        let exp_map: HashMap<&str, &Type> =
-            expected.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        if expected.is_empty() {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span,
+                message: "empty record type is not allowed".into(),
+                hint: Some("use a non-empty record, or `Dict<K, V>` for an empty map".into()),
+            });
+            return;
+        }
+        let exp_map: HashMap<&str, &Type> = expected.iter().map(|(n, t)| (n.as_str(), t)).collect();
         let mut seen = HashSet::new();
         for item in items {
             match item {
@@ -3895,7 +4306,11 @@ impl<'a> Checker<'a> {
                     if let Some(et) = exp_map.get(name.name.as_str()) {
                         self.check_expr(value, et);
                     } else {
-                        self.emit(error::unknown_field(name.span, &Type::Record(expected.to_vec()), &name.name));
+                        self.emit(error::unknown_field(
+                            name.span,
+                            &Type::Record(expected.to_vec()),
+                            &name.name,
+                        ));
                     }
                 }
                 RecordItem::Spread(e) => {
@@ -3949,8 +4364,7 @@ impl<'a> Checker<'a> {
             }
             match self.resolve_template_to_string(&ht) {
                 Some(target) => {
-                    self.template_to_strings
-                        .insert(hole.span.start, target);
+                    self.template_to_strings.insert(hole.span.start, target);
                 }
                 None => self.emit(error::template_hole_type(hole.span, &ht)),
             }
@@ -3978,8 +4392,7 @@ impl<'a> Checker<'a> {
         }
         match self.resolve_to_bool(&ty) {
             Some(target) => {
-                self.to_bool_targets
-                    .insert((span.start, span.end), target);
+                self.to_bool_targets.insert((span.start, span.end), target);
             }
             None => {
                 self.emit(Diagnostic {
@@ -4026,8 +4439,7 @@ impl<'a> Checker<'a> {
         }
 
         // Language Bool: identity toBool without import.
-        if to_bool::known_std_to_bool_identity(&companion)
-            && self.types_compatible(&Type::Bool, ty)
+        if to_bool::known_std_to_bool_identity(&companion) && self.types_compatible(&Type::Bool, ty)
         {
             return Some(ToBoolTarget {
                 module_path: companion,
@@ -4235,11 +4647,7 @@ impl<'a> Checker<'a> {
                 });
                 return proto.return_type;
             }
-            self.expect(
-                t_span,
-                &proto.param_types[0],
-                &Type::list(Type::String),
-            );
+            self.expect(t_span, &proto.param_types[0], &Type::list(Type::String));
             let holes_idx = proto.labels.iter().position(|l| l == "holes");
             let hole_elem = if let Some(i) = holes_idx {
                 match self.prune(&proto.param_types[i]) {
@@ -4317,7 +4725,8 @@ impl<'a> Checker<'a> {
 pub enum RestContext {
     /// Flow: records legal.
     Flow,
-    /// Rest (module let type, etc.): bare records banned.
+    /// Rest positions that still ban bare records (legacy / storage-adjacent).
+    /// Module-level private lets use [`Flow`]; public escape is sealed separately.
     Rest,
     /// Inside type declarations (R1): records banned except abstract RHS.
     TypeDeclRest,
@@ -4417,6 +4826,9 @@ pub fn check_one(
     TemplateToStrings,
     ArithOpTargets,
     ToBoolTargets,
+    IndexTargets,
+    EmptyDictLits,
+    DictLitAsDict,
 ) {
     let (
         diags,
@@ -4430,6 +4842,9 @@ pub fn check_one(
         template_to_strings,
         arith_op_targets,
         to_bool_targets,
+        index_targets,
+        empty_dict_lits,
+        dict_lit_as_dict,
     ) = check_one_with_shared(
         home,
         module,
@@ -4449,6 +4864,9 @@ pub fn check_one(
         template_to_strings,
         arith_op_targets,
         to_bool_targets,
+        index_targets,
+        empty_dict_lits,
+        dict_lit_as_dict,
     )
 }
 
@@ -4471,6 +4889,9 @@ fn check_one_with_shared(
     TemplateToStrings,
     ArithOpTargets,
     ToBoolTargets,
+    IndexTargets,
+    EmptyDictLits,
+    DictLitAsDict,
 ) {
     let mut checker = Checker::new(home.clone(), builtins);
     // Seed with dependency definitions so `match` on imported ADTs is exhaustive
@@ -4499,6 +4920,9 @@ fn check_one_with_shared(
         checker.template_to_strings,
         checker.arith_op_targets,
         checker.to_bool_targets,
+        checker.index_targets,
+        checker.empty_dict_lits,
+        checker.dict_lit_as_dict,
     )
 }
 
@@ -4514,6 +4938,9 @@ pub fn check_graph(
     HashMap<String, TemplateToStrings>,
     HashMap<String, ArithOpTargets>,
     HashMap<String, ToBoolTargets>,
+    HashMap<String, IndexTargets>,
+    HashMap<String, EmptyDictLits>,
+    HashMap<String, DictLitAsDict>,
     HashMap<(String, String), Vec<super::ShapeFieldInfo>>,
     HashMap<String, Vec<super::ModuleExportInfo>>,
 ) {
@@ -4525,6 +4952,9 @@ pub fn check_graph(
     let mut all_template_to_strings = HashMap::new();
     let mut all_arith_op_targets = HashMap::new();
     let mut all_to_bool_targets = HashMap::new();
+    let mut all_index_targets = HashMap::new();
+    let mut all_empty_dict_lits = HashMap::new();
+    let mut all_dict_lit_as_dict = HashMap::new();
     let mut checked_exports: HashMap<String, ModuleBinding> = HashMap::new();
     // Shared across the graph: ADT/abstract tables keyed by (home_module, name).
     // Without this, a consumer matching an imported ADT only has local ctors and
@@ -4585,6 +5015,9 @@ pub fn check_graph(
             template_to_strings,
             arith_op_targets,
             to_bool_targets,
+            index_targets,
+            empty_dict_lits,
+            dict_lit_as_dict,
         ) = check_one_with_shared(
             key.clone(),
             &loaded.module,
@@ -4608,6 +5041,9 @@ pub fn check_graph(
         all_template_to_strings.insert(key.clone(), template_to_strings);
         all_arith_op_targets.insert(key.clone(), arith_op_targets);
         all_to_bool_targets.insert(key.clone(), to_bool_targets);
+        all_index_targets.insert(key.clone(), index_targets);
+        all_empty_dict_lits.insert(key.clone(), empty_dict_lits);
+        all_dict_lit_as_dict.insert(key.clone(), dict_lit_as_dict);
         checked_exports.insert(key, exports);
     }
 
@@ -4628,6 +5064,9 @@ pub fn check_graph(
         all_template_to_strings,
         all_arith_op_targets,
         all_to_bool_targets,
+        all_index_targets,
+        all_empty_dict_lits,
+        all_dict_lit_as_dict,
         shape_fields,
         module_exports,
     )
@@ -4638,6 +5077,18 @@ fn type_display_key(ty: &Type) -> String {
     format!("{ty}")
 }
 
+/// Compile-time key → record field name for untyped / record-typed maps.
+/// Strings use their content; ints/bools use their surface spelling.
+fn literal_key_field_name(key: &Expr) -> Option<String> {
+    match &key.kind {
+        ExprKind::Str(s) => Some(s.clone()),
+        ExprKind::Int(n) => Some(n.to_string()),
+        ExprKind::Bool(true) => Some("true".into()),
+        ExprKind::Bool(false) => Some("false".into()),
+        _ => None,
+    }
+}
+
 /// R-MATCH-IDENTITY: arm rebuilds exactly what the pattern bound.
 /// True for `type T = T` / `type T<A, B> = T<A, B>` (opaque self-brand).
 fn is_self_brand_equation(type_name: &str, params: &[String], underlying: &Type) -> bool {
@@ -4646,9 +5097,9 @@ fn is_self_brand_equation(type_name: &str, params: &[String], underlying: &Type)
             if params.is_empty() {
                 return true;
             }
-            args.iter().zip(params.iter()).all(|(arg, param)| {
-                matches!(arg, Type::Param(p) if p == param)
-            })
+            args.iter()
+                .zip(params.iter())
+                .all(|(arg, param)| matches!(arg, Type::Param(p) if p == param))
         }
         _ => false,
     }
@@ -4713,18 +5164,12 @@ fn pattern_rebuilds_expr(pat: &Pattern, body: &Expr) -> bool {
                             return false;
                         }
                     }
-                    (
-                        CtorPatternArg::Named { name, pattern },
-                        Arg::Labeled { label, value },
-                    ) => {
+                    (CtorPatternArg::Named { name, pattern }, Arg::Labeled { label, value }) => {
                         if name.name != label.name || !pattern_rebuilds_expr(pattern, value) {
                             return false;
                         }
                     }
-                    (
-                        CtorPatternArg::Named { name, pattern },
-                        Arg::Bare(e),
-                    ) => {
+                    (CtorPatternArg::Named { name, pattern }, Arg::Bare(e)) => {
                         // R-ARG-PUN: bare `name` means `name: name`.
                         if !matches!(&e.kind, ExprKind::Var(v) if v == &name.name) {
                             return false;

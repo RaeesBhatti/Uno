@@ -14,6 +14,14 @@ import "ono:result"
 import "file:./percent.ono"
 import { EncodeC0 } from "file:./percent.ono"
 
+/// Collapse `ArithError` into host parse failure (used with `result.mapErr`).
+function toHostInvalid(error: ArithError): HostError {
+  return match error {
+    Overflow => HostInvalid,
+    DivisionByZero => HostInvalid,
+  }
+}
+
 export type Host =
   | Domain(String)
   | Ipv4(Int)
@@ -51,26 +59,19 @@ export function parse(input: String, mode: HostParseMode): Result<Host, HostErro
 
 function parseBracketedIpv6(input: String): Result<Host, HostError> {
   let len = string.length(of: input)
-  return match len - 1 {
-    Err(_) => Err(HostInvalid),
-    Ok(lastIdx) => {
-      let last = string.slice(of: input, from: lastIdx, to: len)
-      if (last != "]") {
-        produce Err(HostIpv6Unclosed)
-      }
+  let lastIdx = try len - 1 |> result.mapErr(to: toHostInvalid)
+  let last = string.slice(of: input, from: lastIdx, to: len)
+  if (last != "]") {
+    return Err(HostIpv6Unclosed)
+  }
 
-      produce match len - 1 {
-        Err(_) => Err(HostInvalid),
-        Ok(end) => {
-          let inner = string.slice(of: input, from: 1, to: end)
-          produce match parseIpv6(input: inner) {
-            Err(_) => Err(HostInvalid),
-            Ok(None) => Err(HostInvalid),
-            Ok(Some(addr)) => Ok(Ipv6(addr)),
-          }
-        },
-      }
-    },
+  let end = try len - 1 |> result.mapErr(to: toHostInvalid)
+  let inner = string.slice(of: input, from: 1, to: end)
+  let addr = try parseIpv6(input: inner) |> result.mapErr(to: toHostInvalid)
+
+  return match addr {
+    None => Err(HostInvalid),
+    Some(a) => Ok(Ipv6(a)),
   }
 }
 
@@ -87,37 +88,40 @@ export function serialize(host: Host): Result<String, ArithError> {
 // ── Domain / IPv4 ──────────────────────────────────────────────────────
 
 function parseDomainOrIpv4(input: String): Result<Host, HostError> {
-  return match firstForbiddenHostCodePoint(text: input) {
-    Err(_) => Err(HostInvalid),
-    Ok(Some(_)) => Err(HostForbiddenCodePoint),
-    Ok(None) => match firstNonAscii(text: input) {
-      Err(_) => Err(HostInvalid),
-      Ok(Some(_)) => Err(HostInvalid),
-      Ok(None) => match percent.asciiLower(text: input) {
-        Err(_) => Err(HostInvalid),
-        Ok(lower) => match tryParseIpv4(input: lower) {
-          Err(_) => Err(HostInvalid),
-          Ok(Some(n)) => Ok(Ipv4(n)),
-          Ok(None) => match trailingNumericLabel(text: lower) {
-            Err(_) => Err(HostInvalid),
-            Ok(Some(_)) => Err(HostInvalid),
-            Ok(None) => Ok(Domain(lower)),
-          },
-        },
-      },
+  let forbidden = try firstForbiddenHostCodePoint(text: input) |> result.mapErr(to: toHostInvalid)
+  if (match forbidden | Some(_) => true | None => false) {
+    return Err(HostForbiddenCodePoint)
+  }
+
+  // Domain mode is ASCII-only (no IDNA / UTS46).
+  let nonAscii = try firstNonAscii(text: input) |> result.mapErr(to: toHostInvalid)
+  if (match nonAscii | Some(_) => true | None => false) {
+    return Err(HostInvalid)
+  }
+
+  let lower = try percent.asciiLower(text: input) |> result.mapErr(to: toHostInvalid)
+
+  // Whole-string IPv4 wins; otherwise domain — unless a trailing numeric
+  // label would be an "ends-in-a-number" form (reject as invalid host).
+  let asIpv4 = try tryParseIpv4(input: lower) |> result.mapErr(to: toHostInvalid)
+
+  return match asIpv4 {
+    Some(n) => Ok(Ipv4(n)),
+    None => {
+      let trailing = try trailingNumericLabel(text: lower) |> result.mapErr(to: toHostInvalid)
+      produce match trailing | Some(_) => Err(HostInvalid) | None => Ok(Domain(lower))
     },
   }
 }
 
 function parseOpaque(input: String): Result<Host, HostError> {
-  return match firstForbiddenHostCodePoint(text: input) {
-    Err(_) => Err(HostInvalid),
-    Ok(Some(_)) => Err(HostForbiddenCodePoint),
-    Ok(None) => match percent.percentEncode(input, set: EncodeC0) {
-      Err(_) => Err(HostInvalid),
-      Ok(encoded) => Ok(Opaque(encoded)),
-    },
+  let forbidden = try firstForbiddenHostCodePoint(text: input) |> result.mapErr(to: toHostInvalid)
+  if (match forbidden | Some(_) => true | None => false) {
+    return Err(HostForbiddenCodePoint)
   }
+
+  let encoded = try percent.percentEncode(input, set: EncodeC0) |> result.mapErr(to: toHostInvalid)
+  return Ok(Opaque(encoded))
 }
 
 /// First forbidden host code point, if any (payload is the character).

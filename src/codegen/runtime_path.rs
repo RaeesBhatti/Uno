@@ -54,9 +54,7 @@ pub fn resolve_runtime_root() -> Result<PathBuf, String> {
             }
         }
     }
-    Err(
-        "cannot locate lib/runtime/; set ONO_RUNTIME or run from the workspace".into(),
-    )
+    Err("cannot locate lib/runtime/; set ONO_RUNTIME or run from the workspace".into())
 }
 
 fn is_runtime_dir(path: &Path) -> bool {
@@ -96,7 +94,11 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
 ///
 /// Used only for **compiler-emitted** imports. Hand-written shims use fixed
 /// relative paths in source; they are not rewritten.
-pub(crate) fn import_path_to_runtime(from_file: &Path, out_runtime: &Path, runtime_mod: &str) -> String {
+pub(crate) fn import_path_to_runtime(
+    from_file: &Path,
+    out_runtime: &Path,
+    runtime_mod: &str,
+) -> String {
     let from_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
     let target = out_runtime.join(format!("{runtime_mod}.mjs"));
     let rel = pathdiff_relative(from_dir, &target);

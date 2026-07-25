@@ -10,9 +10,7 @@ use std::collections::HashMap;
 use super::env::{
     CtorBinding, CtorBindingKind, ModuleBinding, TypeBinding, TypeBindingKind, ValueBinding,
 };
-use super::intrinsics::{
-    LIST_MODULE, OPTION_MODULE, RESULT_MODULE, TASK_MODULE,
-};
+use super::intrinsics::{LIST_MODULE, OPTION_MODULE, RESULT_MODULE, TASK_MODULE};
 use super::ty::Type;
 
 /// Residual signature-only packages (empty after R-STD-ONO).
@@ -209,7 +207,7 @@ pub fn install_prelude(
                 protocol: None,
                 generics: vec![],
                 overload_index: 0,
-        },
+            },
         );
     }
 }

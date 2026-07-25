@@ -35,7 +35,9 @@ pub fn unknown_field(span: Span, ty: &Type, field: &str) -> Diagnostic {
     Diagnostic {
         code: Code::E0601,
         span,
-        message: format!("`{ty}` has no field `{field}` — the dot reads data, it does not call functions"),
+        message: format!(
+            "`{ty}` has no field `{field}` — the dot reads data, it does not call functions"
+        ),
         hint: Some(format!(
             "use a qualified call if you meant behavior: `value |> module.fn(…)`"
         )),
@@ -46,7 +48,9 @@ pub fn field_on_non_record(span: Span, ty: &Type) -> Diagnostic {
     Diagnostic {
         code: Code::E0311,
         span,
-        message: format!("field access requires a record or single-constructor shape, found `{ty}`"),
+        message: format!(
+            "field access requires a record or single-constructor shape, found `{ty}`"
+        ),
         hint: None,
     }
 }
@@ -56,7 +60,9 @@ pub fn unknown_receiver(span: Span) -> Diagnostic {
         code: Code::E0311,
         span,
         message: "field access on undetermined receiver — annotate the parameter".into(),
-        hint: Some("e.g. `(u: { name: String }) => u.name`".into()),
+        hint: Some(
+            "e.g. declare `type User = User(name: String)` and write `(u: User) => u.name`".into(),
+        ),
     }
 }
 
@@ -91,9 +97,7 @@ pub fn e0633_type_equation(span: Span, type_name: &str) -> Diagnostic {
     Diagnostic {
         code: Code::E0633,
         span,
-        message: format!(
-            "type `{type_name}` cannot be defined as an equation to another type"
-        ),
+        message: format!("type `{type_name}` cannot be defined as an equation to another type"),
         hint: Some(format!(
             "use an ADT holder (`type {type_name} = {type_name}(val: Int)`), \
              variants (`type {type_name} = | A | B(x: Int)`), \
@@ -107,7 +111,36 @@ pub fn e0632_record_rest(span: Span) -> Diagnostic {
         code: Code::E0632,
         span,
         message: "a record here needs a name".into(),
-        hint: Some("declare a type and use it, or keep the record in a flow position (§3.2)".into()),
+        hint: Some(
+            "anonymous records are values only — use a record literal, or declare a named type for signatures (§3.2)"
+                .into(),
+        ),
+    }
+}
+
+/// Written `{ … }` in type position (R-RECORD-VALUE-ONLY).
+pub fn e0632_record_as_type(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0632,
+        span,
+        message: "anonymous records cannot be used as types".into(),
+        hint: Some(
+            "use a record value `{ field: expr, … }`, or declare a named type \
+             (`type Point = Point(x: Int, y: Int)`) for parameters, returns, and annotations (§3.2)"
+                .into(),
+        ),
+    }
+}
+
+/// Record value exported or record type on the public surface (R3 seal).
+pub fn e0632_record_public_api(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0632,
+        span,
+        message: "anonymous record cannot appear in the module's public API".into(),
+        hint: Some(
+            "do not export record values; declare a named type for any public shape (§3.2)".into(),
+        ),
     }
 }
 

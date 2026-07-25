@@ -11,6 +11,4 @@ pub use emit::{
     BuildModule, BuildOutput, BuildProgramInput, EmitError, EmitInput, EmitResult, build_program,
     emit_module,
 };
-pub use runtime_path::{
-    DEFAULT_OUT_DIR, RuntimeLayout, copy_runtime_into, resolve_runtime_root,
-};
+pub use runtime_path::{DEFAULT_OUT_DIR, RuntimeLayout, copy_runtime_into, resolve_runtime_root};

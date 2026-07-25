@@ -7,9 +7,7 @@
 
 use crate::ast::{CtorPatternArg, Pattern, PatternKind, PatternLit};
 
-use super::ty::{
-    AbstractTable, AdtTable, CtorInfo, CtorShape, Type, Unifier,
-};
+use super::ty::{AbstractTable, AdtTable, CtorInfo, CtorShape, Type, Unifier};
 
 /// Context needed to resolve ADT / abstract structure.
 pub struct ExhaustCtx<'a> {
@@ -39,7 +37,11 @@ pub fn is_catch_all(pat: &Pattern) -> bool {
 }
 
 /// Check that `patterns` (unguarded only) cover every value of `scrut_ty`.
-pub fn check_exhaustive(scrut_ty: &Type, patterns: &[&Pattern], ctx: &ExhaustCtx<'_>) -> ExhaustResult {
+pub fn check_exhaustive(
+    scrut_ty: &Type,
+    patterns: &[&Pattern],
+    ctx: &ExhaustCtx<'_>,
+) -> ExhaustResult {
     match covers(scrut_ty, patterns, ctx, 0) {
         Ok(()) => ExhaustResult::Exhaustive,
         Err(missing) => ExhaustResult::Missing(missing),
@@ -140,9 +142,7 @@ fn covers(
                 Err(vec!["void".into()])
             }
         }
-        Type::Param(_) | Type::Var(_) | Type::Function { .. } => {
-            Err(vec!["_".into()])
-        }
+        Type::Param(_) | Type::Var(_) | Type::Function { .. } => Err(vec!["_".into()]),
         Type::Record(_) => {
             // A record pattern always matches values of that closed record type
             // (subset field matching). Any unguarded record arm covers.
@@ -228,10 +228,8 @@ fn covers(
                                 (c.name.clone(), data)
                             })
                             .collect();
-                        let refs: Vec<(&str, CtorData)> = specs
-                            .iter()
-                            .map(|(n, d)| (n.as_str(), d.clone()))
-                            .collect();
+                        let refs: Vec<(&str, CtorData)> =
+                            specs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
                         cover_ctors(&refs, &flat, ctx, depth)
                     } else {
                         // Unknown named type (foreign): catch-all only.
@@ -397,9 +395,7 @@ fn length_fully_covered(
             if lp.rest.is_none() && lp.elements.len() == len {
                 arms.push(lp.elements.as_slice());
             }
-            if lp.rest.is_some()
-                && lp.elements.len() <= len
-                && lp.elements.iter().all(is_catch_all)
+            if lp.rest.is_some() && lp.elements.len() <= len && lp.elements.iter().all(is_catch_all)
             {
                 return true;
             }
@@ -432,9 +428,7 @@ fn flatten_pat(pat: &Pattern) -> Vec<&Pattern> {
 }
 
 /// Patterns that count toward exhaustiveness (no guard).
-pub fn unguarded_patterns<'a>(
-    arms: &'a [crate::ast::MatchArm],
-) -> Vec<&'a Pattern> {
+pub fn unguarded_patterns<'a>(arms: &'a [crate::ast::MatchArm]) -> Vec<&'a Pattern> {
     arms.iter()
         .filter(|a| a.guard.is_none())
         .map(|a| &a.pattern)
@@ -443,10 +437,10 @@ pub fn unguarded_patterns<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ty::Unifier;
     use super::*;
     use crate::ast::{ListPattern, ListRest, LowerName, MatchArm, UpperName};
     use crate::diag::{FileId, Span};
-    use super::super::ty::Unifier;
 
     fn span() -> Span {
         Span {
@@ -480,11 +474,7 @@ mod tests {
         }
     }
 
-    fn ctx<'a>(
-        u: &'a Unifier,
-        abstracts: &'a AbstractTable,
-        adts: &'a AdtTable,
-    ) -> ExhaustCtx<'a> {
+    fn ctx<'a>(u: &'a Unifier, abstracts: &'a AbstractTable, adts: &'a AdtTable) -> ExhaustCtx<'a> {
         ExhaustCtx {
             home: "",
             unifier: u,
@@ -518,10 +508,7 @@ mod tests {
         let adts = AdtTable::new();
         let c = ctx(&u, &abstracts, &adts);
         let empty = list_pat(vec![], None);
-        let rest = list_pat(
-            vec![],
-            Some(ListRest::Wildcard(span())),
-        );
+        let rest = list_pat(vec![], Some(ListRest::Wildcard(span())));
         let ty = Type::list(Type::Int);
         assert!(matches!(
             check_exhaustive(&ty, &[&empty], &c),

@@ -37,14 +37,14 @@ handles are abstract brands. No `decode.dynamic`.*
 parameter list now formally denotes an anonymous record type — labels are its
 fields, the body receives it destructured, calls construct it, and **call-site
 punning** follows (`addEvens(first, second)` — bare identifiers are puns, never
-positions). Return types may be records; the pipe fills the first-declared
-field. Anonymous records are confined to flow positions — parameters, returns,
-locals, and the carriers `Option`/`Result`/`Task` — and banned where data
-rests: declared-type fields (R1), the storage builtins `List`/`Dict`/`Set`/
-and module-level `let`s (R3), all E0632. (Former `Cell` storage is gone.) Shape types gain
-constructor-spread update (`User(..u, active: false)`); `decode.shape` targets
-declared shapes wherever decoded data rests; variadics are named `List`
-parameters; hot tasks make bind-then-await the heterogeneous parallelism idiom.*
+positions). The pipe fills the first-declared field. **Anonymous records are
+values only** (§3.2): `{ field: expr }` literals are fine; `{ field: Type }` in
+type position is **E0632**. Named shapes carry structure across signatures and
+exports. Storage builtins still ban anonymous record *elements* (R2). (Former
+`Cell` storage is gone.) Shape types gain constructor-spread update
+(`User(..u, active: false)`); `decode.shape` targets declared shapes wherever
+decoded data rests; variadics are named `List` parameters; hot tasks make
+bind-then-await the heterogeneous parallelism idiom.*
 
 *Changes from 0.6, in brief: **the trust surface is developer-owned.** Extern
 declarations may claim any Ono type and are trusted as written — the language
@@ -97,9 +97,10 @@ A Ono program that compiles has these properties:
 7. **A name is a claim.** Every `type` declaration creates identity: possession of
    an abstract value is proof it passed through its home module's API (§3.4).
    There is no named transparency — anonymous types (§3.2) are the only
-   transparent ones. And anonymity has a domain: **it may flow, but not rest** —
-   anonymous records live at function boundaries and the locals between them;
-   data that rests must be declared (§3.2).
+   transparent ones. **Anonymous records are values only** (§3.2): you may write
+   `{ x: 1 }` as a literal (including private module-level `let`s) but never as a
+   type (`{ x: Int }` in parameters, returns, or annotations). Shapes that need
+   a type use a named declaration.
 
 Two design laws govern every feature:
 
@@ -271,46 +272,42 @@ let moved = { ...point, x: 3.0 }        // spread update: same fields, same type
 let { x, y } = moved                    // destructuring — irrefutable in let (§4.5)
 ```
 
-> **Anonymity may flow, but not rest.** A record is *a call's worth of data in
-> motion*: parameters, returns, and the locals and carriers between calls. Data
-> that rests — stored, kept, exported — is an identity claim and must be a
-> declared type (§3.3, §3.4). The checks run on fully-instantiated type
-> expressions, so generics inherit the rules automatically.
+> **Anonymous records are values only.** A written `{ … }` is always a **value**
+> (literal). It is never a type expression. Inference may still give a value a
+> structural record type; you simply cannot *write* that type. When a shape needs
+> a name in a signature or on the public API, declare a type (§3.3).
 
-**Flow positions** (record types legal): function parameter lists — which
-*denote* record types (§5.1) — and return types, including under the
-**carriers** `Option`, `Result`, `Task`; local `let` bindings and destructures;
-record literals, punning, and spread at calls and returns; generic **function**
-instantiations (a fold's accumulator: `list.fold(over: xs, from: { sum: 0,
-count: 0 }, with: …)`); lambda parameter annotations; `extern` signatures
-(§12.2); records nested in records.
+**Value positions** (legal): record literals, punning, and spread; local and
+**private module-level** `let` bindings that *hold* record values; destructuring
+patterns (`let { x, y } = r`, empty `let {} = r`); fold accumulators built as
+values (`from: { sum: 0, count: 0 }`); nested record values. Parameter *lists*
+still *denote* an anonymous record for labeling (§5.1) — that is call-site sugar,
+not a written `{ x: Int }` type.
 
-**Rest positions** (error E0632 — *"a record here needs a name"*):
+**E0632 — anonymous records cannot be used as types / need a name:**
 
-- **R1 — inside `type` declarations**: no record fields, no record payloads;
-  declared types are named all the way down. (Exempt: the RHS of an abstract
-  type — `type Token = { hash: String }` — where the declaration *is* the
-  naming act, §3.4.)
-- **R2 — as an argument of the storage builtins** `List`, `Dict`, `Set`,
-  wherever the type occurs, however deep, written or inferred:
-  `[{ name: "ana" }]` and `List<Task<{ a: Int }>>`
-  are all E0632. Collections force names — even on the wire (`decode.shape`,
-  §12.1).
-- **R3 — as the type of a module-level `let`** (exported or not). Module
-  lifetime is rest.
+- **R0 — never as a type.** `{ field: Type }` is **E0632** in parameters,
+  returns, annotations, type-decl fields, and under `Option`/`Result`/…  
+  Use a value literal or a named type (`type Point = Point(x: Int, y: Int)`).
+- **R1 — inside `type` declarations**: same as R0 for nested records.
+  Self-brands remain `type Bytes = Bytes` only (§3.4 / R-NO-TYPE-EQ).
+- **R2 — storage builtins** `List` / `Dict` / `Set`: no anonymous record
+  elements, written or inferred (`[{ name: "ana" }]` is E0632).
+- **R3 — public API.** Private module-level record **values** may rest
+  (`let digits = { "0": 0, … }`). **Exported** bindings must not have an
+  anonymous record type. To export a shape, name it.
 
-Unchanged mechanics:
+Mechanics:
 
 - Records are structural (same field names and types — same type) and closed;
   spread update may neither add, remove, nor retype fields. **Records cannot be
-  named** — there are no type aliases (§16); the moment data deserves a name,
-  it deserves identity.
+  named as type aliases** (§16); a named shape is an ADT (§3.3).
 - Dot on a record is field access (§6). Field types may be functions;
   `handlers.cancel(t)` is field access followed by an ordinary call of a function
-  *value* (positional, §5.2) — unambiguous, because the dot has no other meaning.
+  *value* (positional, §5.2).
 - Inference note: `(p) => p.x` alone has no principal type (records are closed,
-  no row polymorphism). It types when context supplies `p`'s type (§6.2); otherwise
-  annotate.
+  no row polymorphism). Annotate with a **named** type, or let a call site fix
+  `p` from a record **value** context.
 
 ### 3.3 ADTs — declared public structure
 
@@ -1392,10 +1389,14 @@ error[E0631]: single-constructor type with an unnamed payload
                  ^^^^^^^^^^^ a wrapper where the language has a wall
    help: type UserId = Int   — abstract outside this module, no runtime cost (§3.4)
 
-error[E0632]: records may not rest — a record here needs a name
-   let sessions = { user: name, started: now }   // if module-level: E0632 R3
-   help: declare it:  type Session = Session(user: String, started: Int)
-                      Session(user: name, started: now)
+error[E0632]: anonymous records cannot be used as types
+   function f(p: { x: Int }): Int { return p.x }
+                 ^^^^^^^^^^
+   help: use a record value, or declare type Point = Point(x: Int) for signatures
+
+error[E0632]: anonymous record cannot appear in the module's public API
+   export let sessions = { user: name, started: now }
+   help: keep the binding private, or declare a named type for the public surface
 
 error[E0711]: unlabeled argument in call to `http.get`
    http.get("/api/users")
@@ -1460,10 +1461,9 @@ module-tier dot, and built-in member tables were each specified, reviewed, and
 rejected against the mental-execution law: resolution-by-type is hidden OO,
 resolution-by-scope is a reference check, and a member table is a second stdlib
 in the reader's head. The dot reads data. Behavior is addressed. · **resting
-anonymous records** (0.2–0.7) — records are now boundary types (§3.2):
-anonymity may flow (parameters, returns, locals, carriers) but not rest
-(declared-type fields, storage builtins, module-level `let`s — E0632); a
-literal that wants to be a type must become one.
+anonymous records** (0.2–0.8) — records are **values only** (§3.2 R0): literals
+and inference, never written types; private module-level values may rest; public
+API and storage require named types (E0632).
 
 ---
 

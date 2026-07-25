@@ -377,6 +377,12 @@ impl<'a> Printer<'a> {
                     + 2
                     + name.name.chars().count()
             }
+            ExprKind::Index { base, index } => {
+                self.measure_flat_expr_in_ctx(base, ParentCtx::Postfix)
+                    + 1 // [
+                    + self.measure_flat_expr(index)
+                    + 1 // ]
+            }
             ExprKind::List(els) => {
                 let mut w = 2; // []
                 for (i, e) in els.iter().enumerate() {
@@ -402,6 +408,19 @@ impl<'a> Printer<'a> {
                         }
                         RecordItem::Spread(v) => w += 3 + self.measure_flat_expr(v),
                     }
+                }
+                w
+            }
+            ExprKind::DictLit(entries) => {
+                if entries.is_empty() {
+                    return 2;
+                }
+                let mut w = 4;
+                for (i, e) in entries.iter().enumerate() {
+                    if i > 0 {
+                        w += 2;
+                    }
+                    w += self.measure_flat_expr(&e.key) + 2 + self.measure_flat_expr(&e.value);
                 }
                 w
             }
@@ -782,6 +801,20 @@ impl<'a> Printer<'a> {
                 *col = col.saturating_add(dots + name.name.chars().count());
                 *col > LINE_BUDGET
             }
+            ExprKind::Index { base, index } => {
+                if self.advance_col_for_flat_expr_in_ctx(col, base, ParentCtx::Postfix) {
+                    return true;
+                }
+                *col = col.saturating_add(1); // [
+                if *col > LINE_BUDGET {
+                    return true;
+                }
+                if self.advance_col_for_flat_expr(col, index) {
+                    return true;
+                }
+                *col = col.saturating_add(1); // ]
+                *col > LINE_BUDGET
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 if self.advance_col_for_flat_expr_in_ctx(col, lhs, ParentCtx::BinLeft(*op)) {
                     return true;
@@ -850,6 +883,33 @@ impl<'a> Printer<'a> {
                     }
                 }
                 *col = col.saturating_add(1); // ]
+                *col > LINE_BUDGET
+            }
+            ExprKind::DictLit(entries) => {
+                if entries.is_empty() {
+                    *col = col.saturating_add(2);
+                    return *col > LINE_BUDGET;
+                }
+                *col = col.saturating_add(2);
+                if *col > LINE_BUDGET {
+                    return true;
+                }
+                for (i, e) in entries.iter().enumerate() {
+                    if i > 0 {
+                        *col = col.saturating_add(2);
+                    }
+                    if self.advance_col_for_flat_expr(col, &e.key) {
+                        return true;
+                    }
+                    *col = col.saturating_add(2);
+                    if self.advance_col_for_flat_expr(col, &e.value) {
+                        return true;
+                    }
+                    if *col > LINE_BUDGET {
+                        return true;
+                    }
+                }
+                *col = col.saturating_add(2);
                 *col > LINE_BUDGET
             }
             ExprKind::Record(items) => {

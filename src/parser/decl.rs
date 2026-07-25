@@ -1543,7 +1543,10 @@ mod tests {
                 assert_eq!(e.fns[2].params.len(), 2);
                 assert_eq!(e.fns[2].params[0].label.name, "node");
                 assert_eq!(e.fns[2].params[1].label.name, "text");
-                assert!(matches!(e.fns[2].return_type.kind, TypeExprKind::Named { .. }));
+                assert!(matches!(
+                    e.fns[2].return_type.kind,
+                    TypeExprKind::Named { .. }
+                ));
             }
             other => panic!("expected Extern, got {other:?}"),
         }
@@ -1635,7 +1638,10 @@ mod tests {
                 assert_eq!(e.module.value, "m");
                 assert_eq!(e.fns.len(), 1);
                 assert_eq!(e.fns[0].foreign_name.name, "f");
-                assert!(matches!(e.fns[0].return_type.kind, TypeExprKind::Named { .. }));
+                assert!(matches!(
+                    e.fns[0].return_type.kind,
+                    TypeExprKind::Named { .. }
+                ));
             }
             other => panic!("expected Extern, got {other:?}"),
         }

@@ -6,7 +6,6 @@ use super::super::{
     FormatError, LINE_BUDGET, TriviaLineClass, expr_owned_group_layers, find_matching_delim_close,
     find_matching_delim_open, find_spelling_offset, find_spelling_offset_nearest_before,
     gap_is_immediate_exterior, literal_kind_pred, literal_token_span_within,
-
 };
 use super::Printer;
 use super::{BetweenLayout, EmitMode};
@@ -88,7 +87,7 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
                 | ExprKind::Propagate(_)
                 | ExprKind::Lambda { .. }
                 | ExprKind::Return(_)
-        | ExprKind::Produce(_)
+                | ExprKind::Produce(_)
                 | ExprKind::Assert(_)
         ),
         ParentCtx::Postfix => matches!(
@@ -100,15 +99,17 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
                 | ExprKind::Lambda { .. }
                 | ExprKind::Await(_)
                 | ExprKind::Return(_)
-        | ExprKind::Produce(_)
+                | ExprKind::Produce(_)
                 | ExprKind::Assert(_)
         ),
         // R-TRY: `try` takes a full expression operand (pipes stay bare).
         // return/assert as try operands need groups so they don't swallow the rest.
         ParentCtx::PropagateInner => matches!(
             expr.kind,
-            ExprKind::Lambda { .. } | ExprKind::Return(_)
-        | ExprKind::Produce(_) | ExprKind::Assert(_)
+            ExprKind::Lambda { .. }
+                | ExprKind::Return(_)
+                | ExprKind::Produce(_)
+                | ExprKind::Assert(_)
         ),
         ParentCtx::PipeLeft | ParentCtx::PipeRight => match &expr.kind {
             ExprKind::Binary { op, .. } => {
@@ -121,8 +122,10 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
             ExprKind::Propagate(_) => true,
             // If/match are primary expressions; their blocks delimit them
             // without a surrounding group (R-M3-9 / ordinary parenthesis rule).
-            ExprKind::Lambda { .. } | ExprKind::Return(_)
-        | ExprKind::Produce(_) | ExprKind::Assert(_) => true,
+            ExprKind::Lambda { .. }
+            | ExprKind::Return(_)
+            | ExprKind::Produce(_)
+            | ExprKind::Assert(_) => true,
             _ => false,
         },
         ParentCtx::BinLeft(parent_op) => {
@@ -1258,9 +1261,7 @@ impl<'a> Printer<'a> {
             }
             // After early-exit incomplete `if` (then exits; false falls
             // through), blank line before the next sibling statement.
-            if i + 1 < block.items.len()
-                && ast::block_item_is_early_exit_incomplete_if(item)
-            {
+            if i + 1 < block.items.len() && ast::block_item_is_early_exit_incomplete_if(item) {
                 self.emit_blank()?;
             }
         }
@@ -1385,8 +1386,17 @@ impl<'a> Printer<'a> {
                 self.push_str(&name.name)?;
                 self.indent = indent_before;
             }
+            ExprKind::Index { base, index } => {
+                let indent_before = self.indent;
+                self.emit_expr(base, ParentCtx::Postfix)?;
+                self.push_str("[")?;
+                self.emit_expr(index, ParentCtx::Root)?;
+                self.push_str("]")?;
+                self.indent = indent_before;
+            }
             ExprKind::List(els) => self.emit_expr_list(els, expr.span)?,
             ExprKind::Record(items) => self.emit_record_lit(items, expr.span)?,
+            ExprKind::DictLit(entries) => self.emit_dict_lit(entries, expr.span)?,
             ExprKind::Call { callee, args } => {
                 let indent_before = self.indent;
                 self.emit_expr(callee, ParentCtx::Postfix)?;
@@ -2296,16 +2306,13 @@ impl<'a> Printer<'a> {
         match &expr.kind {
             ExprKind::Binary { lhs, .. } | ExprKind::Pipe { subject: lhs, .. } => lhs.span.start,
             ExprKind::Ternary { cond, .. } => cond.span.start,
-            ExprKind::Propagate(inner) => find_spelling_offset(
-                self.file.text(),
-                expr.span.start,
-                inner.span.start,
-                "try",
-            )
-            .unwrap_or(expr.span.start),
-            ExprKind::Field { base: inner, .. } | ExprKind::OptField { base: inner, .. } => {
-                inner.span.start
+            ExprKind::Propagate(inner) => {
+                find_spelling_offset(self.file.text(), expr.span.start, inner.span.start, "try")
+                    .unwrap_or(expr.span.start)
             }
+            ExprKind::Field { base: inner, .. }
+            | ExprKind::OptField { base: inner, .. }
+            | ExprKind::Index { base: inner, .. } => inner.span.start,
             ExprKind::Unary { op, operand } => {
                 let spelling = match op {
                     UnaryOp::Not => "!",
@@ -2384,7 +2391,7 @@ impl<'a> Printer<'a> {
             )
             .or_else(|| find_spelling_offset(self.file.text(), expr.span.start, expr.span.end, "["))
             .unwrap_or(expr.span.start.saturating_add(1)),
-            ExprKind::Record(_) => find_matching_delim_open(
+            ExprKind::Record(_) | ExprKind::DictLit(_) => find_matching_delim_open(
                 &self.tokens,
                 expr.span.start,
                 expr.span.end,
@@ -2449,6 +2456,7 @@ impl<'a> Printer<'a> {
             | ExprKind::Produce(inner)
             | ExprKind::Assert(inner) => inner.span.end,
             ExprKind::Field { name, .. } | ExprKind::OptField { name, .. } => name.span.end,
+            ExprKind::Index { index, .. } => index.span.end.saturating_add(1), // `]`
             ExprKind::If(i) => {
                 if let Some(e) = &i.else_ {
                     match e {
@@ -2534,7 +2542,7 @@ impl<'a> Printer<'a> {
                 .unwrap_or(expr.span.end.saturating_sub(1));
                 close.saturating_add(1)
             }
-            ExprKind::Record(_) => {
+            ExprKind::Record(_) | ExprKind::DictLit(_) => {
                 let open = find_matching_delim_open(
                     &self.tokens,
                     expr.span.start,
@@ -2588,7 +2596,9 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Lambda { body, .. } => body.span.end,
             ExprKind::Block(b) => b.span.end,
-            ExprKind::Match { scrutinee, arms, .. } => {
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
                 let brace = find_matching_delim_open(
                     &self.tokens,
                     scrutinee.span.end,
@@ -2812,9 +2822,8 @@ impl<'a> Printer<'a> {
                 debug_assert!(ast::block_always_exits(b));
                 // Preserve comments between `}` and `else` / else body.
                 let body_start = b.span.start;
-                let else_kw =
-                    find_spelling_offset(self.file.text(), then_end, body_start, "else")
-                        .unwrap_or(body_start);
+                let else_kw = find_spelling_offset(self.file.text(), then_end, body_start, "else")
+                    .unwrap_or(body_start);
                 if self.has_unconsumed_trivia_in(then_end, else_kw) {
                     self.emit_trivia_between(then_end, else_kw, BetweenLayout::BeforeKeyword)?;
                 }
@@ -2858,24 +2867,17 @@ impl<'a> Printer<'a> {
                             self.emit_eol_after(ex.span.end)?;
                         }
                     }
-                    if j + 1 < b.items.len()
-                        && ast::block_item_is_early_exit_incomplete_if(item)
-                    {
+                    if j + 1 < b.items.len() && ast::block_item_is_early_exit_incomplete_if(item) {
                         self.emit_blank()?;
                     }
                 }
             }
             ElseBranch::If(inner) => {
-                let body_start = find_spelling_offset(
-                    self.file.text(),
-                    then_end,
-                    inner.cond.span.start,
-                    "if",
-                )
-                .unwrap_or(inner.cond.span.start);
-                let else_kw =
-                    find_spelling_offset(self.file.text(), then_end, body_start, "else")
-                        .unwrap_or(body_start);
+                let body_start =
+                    find_spelling_offset(self.file.text(), then_end, inner.cond.span.start, "if")
+                        .unwrap_or(inner.cond.span.start);
+                let else_kw = find_spelling_offset(self.file.text(), then_end, body_start, "else")
+                    .unwrap_or(body_start);
                 if self.has_unconsumed_trivia_in(then_end, else_kw) {
                     self.emit_trivia_between(then_end, else_kw, BetweenLayout::BeforeKeyword)?;
                 }
@@ -2899,11 +2901,7 @@ impl<'a> Printer<'a> {
         self.emit_if_with_else(i, true)
     }
 
-    fn emit_if_with_else(
-        &mut self,
-        i: &ast::IfExpr,
-        emit_else: bool,
-    ) -> Result<(), FormatError> {
+    fn emit_if_with_else(&mut self, i: &ast::IfExpr, emit_else: bool) -> Result<(), FormatError> {
         // Condition parens are Skip-mode: parser-legal trivia after `(` and
         // before/after the condition must be emitted at those boundaries
         // (R-M3-5). Illegal Keep-mode breaks are not invented.
@@ -2999,9 +2997,8 @@ impl<'a> Printer<'a> {
                 };
                 // Prefer the source `else` keyword so trivia between `}` and `else`
                 // is attributed correctly (including `else if`).
-                let else_kw =
-                    find_spelling_offset(self.file.text(), then_end, body_start, "else")
-                        .unwrap_or(body_start);
+                let else_kw = find_spelling_offset(self.file.text(), then_end, body_start, "else")
+                    .unwrap_or(body_start);
                 let else_end = else_kw.saturating_add(4); // "else"
                 // Trivia between `}` and `else` forces own-line `else` (R-M3-8).
                 // Canonical retained-group shape indents `else` by one continuation
@@ -3746,6 +3743,113 @@ impl<'a> Printer<'a> {
             prev_end = after;
         }
         // Pre-closer own-line trivia stays inside the record (R-M3-5).
+        self.emit_pre_closer_trivia(closer)?;
+        self.indent = self.indent.saturating_sub(1);
+        self.force_newline()?;
+        self.emit_indent()?;
+        self.push_str("}")?;
+        Ok(())
+    }
+
+    /// Dict literal `{ "a": 1, … }` (expression keys; R-DICT-LITERAL).
+    fn emit_dict_lit(
+        &mut self,
+        entries: &[crate::ast::DictLitEntry],
+        span: Span,
+    ) -> Result<(), FormatError> {
+        let open = find_matching_delim_open(
+            &self.tokens,
+            span.start,
+            span.end,
+            crate::token::TokenKind::LBrace,
+        )
+        .or_else(|| find_spelling_offset(self.file.text(), span.start, span.end, "{"))
+        .unwrap_or(span.start);
+        let close = find_matching_delim_close(
+            &self.tokens,
+            open,
+            span.end,
+            crate::token::TokenKind::LBrace,
+            crate::token::TokenKind::RBrace,
+        )
+        .or_else(|| {
+            find_spelling_offset_nearest_before(
+                self.file.text(),
+                open.saturating_add(1),
+                span.end,
+                "}",
+            )
+        })
+        .unwrap_or(span.end.saturating_sub(1).max(open));
+        let after_open = open.saturating_add(1);
+        let closer = close.max(after_open);
+        if entries.is_empty() {
+            if self.has_trivia_in(after_open, closer) {
+                self.push_str("{")?;
+                self.emit_empty_delimiter_interior(after_open, closer)?;
+                self.push_str("}")?;
+            } else {
+                self.push_str("{}")?;
+            }
+            return Ok(());
+        }
+        let force_break = self.has_trivia_in(after_open, closer.saturating_add(1));
+        let mut col = self.col.saturating_add(2);
+        let mut exceeds = false;
+        for (i, e) in entries.iter().enumerate() {
+            if i > 0 {
+                col = col.saturating_add(2);
+            }
+            if self.advance_col_for_flat_expr(&mut col, &e.key) {
+                exceeds = true;
+                break;
+            }
+            col = col.saturating_add(2); // ": "
+            if self.advance_col_for_flat_expr(&mut col, &e.value) {
+                exceeds = true;
+                break;
+            }
+            if col > LINE_BUDGET {
+                exceeds = true;
+                break;
+            }
+        }
+        if col.saturating_add(2 + self.parent_owned_suffix) > LINE_BUDGET {
+            exceeds = true;
+        }
+        let broken = force_break || exceeds;
+        if !broken {
+            self.push_str("{ ")?;
+            for (i, e) in entries.iter().enumerate() {
+                if i > 0 {
+                    self.push_str(", ")?;
+                }
+                self.emit_expr(&e.key, ParentCtx::Root)?;
+                self.push_str(": ")?;
+                self.emit_expr(&e.value, ParentCtx::Root)?;
+            }
+            self.push_str(" }")?;
+            return Ok(());
+        }
+        self.push_str("{")?;
+        self.emit_eol_after(after_open)?;
+        self.indent += 1;
+        let mut prev_end = after_open;
+        for e in entries {
+            self.force_newline()?;
+            self.emit_trivia_before(e.key.span.start)?;
+            self.prepare_indented_line()?;
+            let prev_suffix = self.parent_owned_suffix;
+            self.parent_owned_suffix = 1;
+            self.emit_expr(&e.key, ParentCtx::Root)?;
+            self.emit_side_aware_colon(e.key.span.end, e.value.span.start, |me| {
+                me.emit_expr(&e.value, ParentCtx::Root)
+            })?;
+            self.parent_owned_suffix = prev_suffix;
+            self.emit_trailing_comma_side_aware(e.value.span.end)?;
+            prev_end = e.value.span.end;
+        }
+        let _ = prev_end;
         self.emit_pre_closer_trivia(closer)?;
         self.indent = self.indent.saturating_sub(1);
         self.force_newline()?;
