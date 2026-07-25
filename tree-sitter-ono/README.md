@@ -4,6 +4,13 @@ Tree-sitter grammar for the [Ono](../ono-spec.md) programming language.
 
 Provides parsing + query files for editor support (Zed, Neovim, Helix, etc.).
 
+**Language alignment (highlights):**
+- Index `base[index]`, map entries `{ "a": 1 }`, ternary — full grammar + queries
+- **R-RECORD-VALUE-ONLY:** written `{ field: Type }` still *parses* as
+  `record_type` for recovery, but `highlights.scm` marks it `@comment.error`
+  (typecheck E0632). Record *values* `{ field: expr }` / map entries highlight
+  normally.
+
 **Zed:** the monorepo extension at `../zed-extension/languages/ono/` must keep
 the same query files as `queries/` here (copy after edits). Pin
 `../zed-extension/extension.toml` `[grammars.ono].rev` to this repo’s `HEAD`

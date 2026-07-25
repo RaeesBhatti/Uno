@@ -28,6 +28,14 @@
 (parameter) @parameter.inside
 (lambda_parameter) @parameter.inside
 (labeled_argument) @parameter.inside
+(map_entry) @parameter.inside
+(record_field) @parameter.inside
+
+; Index / map structure
+(index_expression) @entry.around
+(index_expression index: (_) @entry.inside)
+(record) @class.around
+(map_entry) @entry.around
 
 ; Blocks
 (block) @block.around

@@ -307,6 +307,9 @@ module.exports = grammar({
       ),
 
     // ── Types ──────────────────────────────────────────────────────────
+    // R-RECORD-VALUE-ONLY: written `{ field: Type }` is illegal in Ono types
+    // (typecheck E0632). `record_type` remains in the grammar so the editor
+    // still builds a tree for recovery/highlights; queries paint it as error.
     _type: ($) =>
       choice($.type_constructor, $.record_type, $.function_type, $.void),
 
@@ -419,13 +422,14 @@ module.exports = grammar({
     // Prefix try also allows a full pipe operand (compiler uses min_bp 0).
     // Represented as unary_expression with operator try for highlighting.
 
-    // Calls, field access, tagged templates (tightest)
+    // Calls, field access, index, tagged templates (tightest)
     _expression_call: ($) =>
       choice(
         $.call_expression,
         $.tagged_template,
         $.field_access,
         $.optional_field_access,
+        $.index_expression,
         $._primary
       ),
 
@@ -469,6 +473,18 @@ module.exports = grammar({
           field("object", $._expression_call),
           "?.",
           field("field", $.identifier)
+        )
+      ),
+
+    // `base[index]` — Dict/record dynamic get (R-RECORD-INDEX / R-DICT-LITERAL).
+    index_expression: ($) =>
+      prec(
+        PREC.call,
+        seq(
+          field("object", $._expression_call),
+          "[",
+          field("index", $._expression),
+          "]"
         )
       ),
 
@@ -603,8 +619,9 @@ module.exports = grammar({
         field("value", $._expression)
       ),
 
-    // Records: { x: 1, ...rest } / {} / punned { x }
+    // Records / maps: { x: 1, ...rest } / { "a": 1, 2: "x" } / {} / punned { x }
     // Prefer record when first interior looks like a field (dynamic prec).
+    // Expression keys (string/int/bool/paren) are `map_entry` (R-DICT-LITERAL).
     record: ($) =>
       prec.dynamic(
         1,
@@ -622,12 +639,35 @@ module.exports = grammar({
       ),
 
     _record_item: ($) =>
-      choice($.record_field, seq("...", field("spread", $._expression))),
+      choice(
+        $.record_field,
+        $.map_entry,
+        seq("...", field("spread", $._expression))
+      ),
 
+    // Identifier fields (static record): `name: value` or pun `name`.
     record_field: ($) =>
       seq(
         field("name", $.identifier),
         optional(seq(":", field("value", $._expression)))
+      ),
+
+    // Expression keys (map / untyped record-from-literals): `"a": v`, `1: v`, …
+    // Keys limited so `ident: v` stays `record_field` (no GLR fight).
+    map_entry: ($) =>
+      seq(
+        field(
+          "key",
+          choice(
+            $.string,
+            $.integer,
+            $.float,
+            $.boolean,
+            $.parenthesized_expression
+          )
+        ),
+        ":",
+        field("value", $._expression)
       ),
 
     list: ($) =>

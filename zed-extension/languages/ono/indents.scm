@@ -7,6 +7,7 @@
 (match_expression "{" "}" @end) @indent
 (block "{" "}" @end) @indent
 (record "{" "}" @end) @indent
+(index_expression "[" "]" @end) @indent
 (function_declaration body: (_) @indent)
 (if_expression consequence: (_) @indent)
 (if_expression alternative: (_) @indent)

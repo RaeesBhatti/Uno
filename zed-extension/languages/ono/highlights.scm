@@ -118,6 +118,15 @@
 (ternary_expression
   ":" @operator)
 
+; Index `base[index]` brackets (R-RECORD-INDEX).
+(index_expression
+  "[" @punctuation.bracket
+  "]" @punctuation.bracket)
+
+; Map entry colon (expression keys in `{ "a": 1 }` / `{ 1: "x" }`).
+(map_entry
+  ":" @punctuation.delimiter)
+
 ; ── Punctuation ─────────────────────────────────────────────────────────
 [
   "("
@@ -145,21 +154,21 @@
 (type_arguments (type_constructor name: (type_identifier) @type))
 (type_arguments (type_constructor name: (type_identifier) @type.builtin
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$")))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
 (parameter type: (type_constructor name: (type_identifier) @type))
 (parameter type: (type_constructor name: (type_identifier) @type.builtin
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$")))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
 (lambda_parameter type: (type_constructor name: (type_identifier) @type))
 (function_declaration return_type: (type_constructor name: (type_identifier) @type))
 (function_declaration return_type: (type_constructor name: (type_identifier) @type.builtin
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$")))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
 (extern_function return_type: (type_constructor name: (type_identifier) @type))
 (let_declaration type: (type_constructor name: (type_identifier) @type))
 (let_statement type: (type_constructor name: (type_identifier) @type))
 (function_type return: (type_constructor name: (type_identifier) @type))
-(record_type_field type: (type_constructor name: (type_identifier) @type))
+; record_type_field: not highlighted as a legal type (R-RECORD-VALUE-ONLY below)
 (constructor_field type: (type_constructor name: (type_identifier) @type))
 (import_item name: (type_identifier) @type)
 (import_item "type" name: (type_identifier) @type)
@@ -168,7 +177,7 @@
 (type_constructor) @type
 ((type_constructor name: (type_identifier) @type.builtin)
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue)$"))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$"))
 
 ; Abstract / alias equation RHS often a type_constructor already covered.
 ; Generic params on functions: function f<T>
@@ -204,6 +213,9 @@
 (unary_expression argument: (type_identifier) @constant)
 (field_access object: (type_identifier) @constant)
 (optional_field_access object: (type_identifier) @constant)
+(index_expression object: (type_identifier) @constant)
+(index_expression index: (type_identifier) @constant)
+(map_entry value: (type_identifier) @constant)
 (block (type_identifier) @constant)
 (if_expression condition: (type_identifier) @constant)
 (assert_expression argument: (type_identifier) @constant)
@@ -244,7 +256,6 @@
 (lambda_parameter name: (identifier) @variable.parameter)
 (labeled_argument label: (identifier) @property)
 (record_field name: (identifier) @property)
-(record_type_field name: (identifier) @property)
 (constructor_field name: (identifier) @property)
 (record_pattern_field
   name: (identifier) @property
@@ -254,6 +265,22 @@
   pattern: (_))
 (field_access field: (identifier) @property)
 (optional_field_access field: (identifier) @property)
+
+; Map keys that are string/number literals keep literal scopes; paren keys too.
+(map_entry key: (string) @string)
+(map_entry key: (integer) @number)
+(map_entry key: (float) @number)
+(map_entry key: (boolean) @boolean)
+
+; ── Illegal written record types (R-RECORD-VALUE-ONLY / E0632) ──────────
+; Still parsed for recovery; paint as error so the editor matches the law:
+; `{ … }` is a value, never a type. Prefer named shapes for signatures.
+(record_type) @comment.error
+(record_type
+  "{" @comment.error
+  "}" @comment.error)
+(record_type_field name: (identifier) @comment.error)
+(record_type_field type: (_) @comment.error)
 
 ; Call/pipe field names win over generic property
 (call_expression function: (field_access field: (identifier) @function))

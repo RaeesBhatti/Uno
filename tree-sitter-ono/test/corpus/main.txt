@@ -1255,3 +1255,117 @@ export type Set<T> = Set(private items: List<T>)
             arguments: (type_arguments
               (type_constructor
                 name: (type_identifier)))))))))
+
+==================
+index expression
+==================
+
+let v = d[k]
+let w = r["a"]
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (index_expression
+      object: (identifier)
+      index: (identifier)))
+  (let_declaration
+    name: (identifier)
+    value: (index_expression
+      object: (identifier)
+      index: (string
+        (string_content)))))
+
+==================
+map entry string and int keys
+==================
+
+let a = { "a": "123", 1: "x" }
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (record
+      (map_entry
+        key: (string
+          (string_content))
+        value: (string
+          (string_content)))
+      (map_entry
+        key: (integer)
+        value: (string
+          (string_content))))))
+
+==================
+ternary expression
+==================
+
+let x = c ? 1 : 0
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (ternary_expression
+      condition: (identifier)
+      consequence: (integer)
+      alternative: (integer))))
+
+==================
+record type still parses for recovery
+==================
+
+// Written record types are illegal (R-RECORD-VALUE-ONLY) but remain in the
+// grammar so editors can highlight and recover; typecheck emits E0632.
+function f(p: { x: Int }): Int {
+  return p.x
+}
+
+---
+
+(source_file
+  (line_comment)
+  (line_comment)
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (record_type
+          (record_type_field
+            name: (identifier)
+            type: (type_constructor
+              name: (type_identifier))))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (return_expression
+        argument: (field_access
+          object: (identifier)
+          field: (identifier))))))
+
+==================
+module level record value table
+==================
+
+let digits = { "0": 0, "1": 1 }
+
+---
+
+(source_file
+  (let_declaration
+    name: (identifier)
+    value: (record
+      (map_entry
+        key: (string
+          (string_content))
+        value: (integer))
+      (map_entry
+        key: (string
+          (string_content))
+        value: (integer)))))
