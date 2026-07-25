@@ -135,12 +135,7 @@ fn fmt_formats_and_build_emits() {
     assert!(!out.contains("formatted"), "{out}");
     let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_build_app");
     let _ = std::fs::remove_dir_all(&out_dir);
-    let (code, out, err) = run_cli(&[
-        "build",
-        &f,
-        "--out",
-        out_dir.to_str().unwrap(),
-    ]);
+    let (code, out, err) = run_cli(&["build", &f, "--out", out_dir.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
     assert!(out.contains("emitted") || out.contains("build:"), "{out}");
 }
@@ -221,13 +216,13 @@ fn real_binary_honors_the_exit_code_contract() {
     // build needs --out to avoid writing into CWD; still exit 0 on clean.
     let bout = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_bin_build");
     let _ = std::fs::remove_dir_all(&bout);
-    let out = run_bin(&[
-        "build",
-        &ok,
-        "--out",
-        bout.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run_bin(&["build", &ok, "--out", bout.to_str().unwrap()]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(run_bin(&[]).status.code(), Some(2));
 }
 

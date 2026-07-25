@@ -6,7 +6,7 @@ A production-minded **HTTP/1.1 subset** demo with **static files**:
 - **Read-only files** in `nodejs:fs` (`entry` / `readText`)
 - **Request framing, parse, routing, response formatting** pure Ono in `http.ono`
 - **Path safety + content types** pure Ono in `static.ono`
-- **Request-target / path / query** via pure Ono WHATWG URL subset (`lib/url`)
+- **Request-target / path / query** via pure Ono WHATWG URL subset (`ono:url`)
 - **Buffering** pure Ono (`buf: String` parameters in an async serve loop)
 
 ## Run

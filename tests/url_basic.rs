@@ -1,4 +1,4 @@
-//! Pure Ono WHATWG URL library (`lib/url`) — typecheck + runtime demo.
+//! Pure Ono WHATWG URL library (`ono:url` / `ono:urlpattern`) — typecheck + demo.
 //!
 //! Authority: R-URL-1 / `.context/url/PLAN.md`.
 
@@ -39,23 +39,23 @@ fn tmp_out(label: &str) -> PathBuf {
 
 #[test]
 fn lib_url_typechecks() {
-    let path = root().join("lib/url/url.ono");
+    let path = root().join("lib/std/url.ono");
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
         code, 0,
-        "lib/url/url.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
+        "lib/std/url.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
 #[test]
 fn lib_url_modules_typecheck_individually() {
     for rel in [
-        "lib/url/percent.ono",
-        "lib/url/host.ono",
-        "lib/url/url.ono",
-        "lib/url/pattern/tokenize.ono",
-        "lib/url/pattern/parts.ono",
-        "lib/url/pattern/pattern.ono",
+        "lib/std/url/percent.ono",
+        "lib/std/url/host.ono",
+        "lib/std/url.ono",
+        "lib/std/urlpattern/tokenize.ono",
+        "lib/std/urlpattern/parts.ono",
+        "lib/std/urlpattern.ono",
     ] {
         let path = root().join(rel);
         let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);

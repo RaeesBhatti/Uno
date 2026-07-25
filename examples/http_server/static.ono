@@ -7,6 +7,9 @@ import "file:./http.ono"
 import { type Response } from "file:./http.ono"
 import "ono:string"
 
+/// One path segment and the index just past it (or end of string).
+type PathSegment = PathSegment(part: String, next: Int)
+
 /// Directory under the process cwd that holds public files.
 export let siteRoot: String = "examples/http_server/public"
 
@@ -127,10 +130,7 @@ function validateSegments(
   }
 }
 
-function nextSegment(
-  text: String,
-  from: Int,
-): Result<Option<{ part: String, next: Int }>, ArithError> {
+function nextSegment(text: String, from: Int): Result<Option<PathSegment>, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {
     return Ok(None)
@@ -138,7 +138,7 @@ function nextSegment(
 
   return match indexOfFrom(hay: text, needle: "/", from) {
     Err(e) => Err(e),
-    Ok(None) => Ok(Some({ part: string.slice(of: text, from, to: len), next: len })),
+    Ok(None) => Ok(Some(PathSegment(part: string.slice(of: text, from, to: len), next: len))),
     Ok(Some(at)) => {
       if (at == from) {
         produce Ok(None)
@@ -146,7 +146,7 @@ function nextSegment(
 
       produce match at + 1 {
         Err(e) => Err(e),
-        Ok(next) => Ok(Some({ part: string.slice(of: text, from, to: at), next: next })),
+        Ok(next) => Ok(Some(PathSegment(part: string.slice(of: text, from, to: at), next))),
       }
     },
   }

@@ -94,10 +94,7 @@ fn nodejs_net_tcp_echo_roundtrip() {
         "--out",
         out.to_str().unwrap(),
     ]);
-    assert_eq!(
-        code, 0,
-        "build failed\nstdout: {stdout}\nstderr: {stderr}"
-    );
+    assert_eq!(code, 0, "build failed\nstdout: {stdout}\nstderr: {stderr}");
 
     let net_mjs = out.join("nodejs/net.mjs");
     assert!(net_mjs.is_file(), "missing {}", net_mjs.display());
@@ -181,10 +178,7 @@ process.exit(0);
         "TCP round-trip failed status={:?}\nstdout: {stdout}\nstderr: {stderr}",
         output.status
     );
-    assert!(
-        stdout.contains("ok"),
-        "expected ok line, stdout: {stdout}"
-    );
+    assert!(stdout.contains("ok"), "expected ok line, stdout: {stdout}");
 }
 
 /// `file://` URL for a path so Node can import from an absolute location.
@@ -209,10 +203,7 @@ fn nodejs_net_pull_read_roundtrip() {
         "--out",
         out.to_str().unwrap(),
     ]);
-    assert_eq!(
-        code, 0,
-        "build failed\nstdout: {stdout}\nstderr: {stderr}"
-    );
+    assert_eq!(code, 0, "build failed\nstdout: {stdout}\nstderr: {stderr}");
 
     let net_mjs = out.join("nodejs/net.mjs");
     let driver = out.join("_pull_read_roundtrip.mjs");

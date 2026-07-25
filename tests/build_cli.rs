@@ -48,7 +48,10 @@ fn build_and_run(program: &str, out_label: &str) {
         code, 0,
         "build failed for {program}\nstdout: {stdout}\nstderr: {stderr}"
     );
-    assert!(stdout.contains("emitted") || stdout.contains("build:"), "{stdout}");
+    assert!(
+        stdout.contains("emitted") || stdout.contains("build:"),
+        "{stdout}"
+    );
 
     let stem = src.file_stem().unwrap().to_str().unwrap();
     let mjs = out.join(format!("{stem}.mjs"));
@@ -117,7 +120,10 @@ fn build_dirty_writes_nothing() {
 fn build_usage_exit_two() {
     let (code, _, err) = run_cli(&["build"]);
     assert_eq!(code, 2);
-    assert!(err.contains("at least one") || err.contains("usage"), "{err}");
+    assert!(
+        err.contains("at least one") || err.contains("usage"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -161,10 +167,7 @@ fn node_multi_file() {
         "--out",
         out.to_str().unwrap(),
     ]);
-    assert_eq!(
-        code, 0,
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(out.join("multi_main.mjs").is_file());
     assert!(out.join("helper.mjs").is_file());
     let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
@@ -213,16 +216,25 @@ fn stdlib_exports_align_with_sources() {
         (
             "std/string",
             &[
-                "length", "utf16Length", "slice", "compare", "concat", "add", "eq", "lt",
-                "le", "gt", "ge", "toString",
+                "length",
+                "utf16Length",
+                "slice",
+                "compare",
+                "concat",
+                "add",
+                "eq",
+                "lt",
+                "le",
+                "gt",
+                "ge",
+                "toString",
             ][..],
         ),
         ("std/bool", &["toString", "toBool"][..]),
         (
             "std/list",
             &[
-                "map", "filter", "fold", "length", "sort", "head", "prepend", "append",
-                "find",
+                "map", "filter", "fold", "length", "sort", "head", "prepend", "append", "find",
             ][..],
         ),
         ("std/dict", &["get", "insert", "from"][..]),
@@ -233,8 +245,8 @@ fn stdlib_exports_align_with_sources() {
         (
             "std/decode",
             &[
-                "int", "float", "string", "bool", "list", "option", "parse", "map",
-                "attempt", "shape", "record",
+                "int", "float", "string", "bool", "list", "option", "parse", "map", "attempt",
+                "shape", "record",
             ][..],
         ),
         ("std/json", &["parse", "stringify"][..]),
@@ -258,11 +270,7 @@ fn stdlib_exports_align_with_sources() {
         for name in names {
             let ok = text.contains(&format!("export function {name}"))
                 || text.contains(&format!("export let {name}"));
-            assert!(
-                ok,
-                "export `{name}` not found in {}",
-                file.display()
-            );
+            assert!(ok, "export `{name}` not found in {}", file.display());
         }
     }
 }

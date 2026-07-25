@@ -348,7 +348,12 @@ function f(x: Option<Int>): Int {
   }
 }
 "#;
-    assert!(has_code(src, Code::E0401), "codes: {:?}\n{}", codes(src), diag_text(src));
+    assert!(
+        has_code(src, Code::E0401),
+        "codes: {:?}\n{}",
+        codes(src),
+        diag_text(src)
+    );
     let text = diag_text(src);
     assert!(
         text.to_lowercase().contains("bind") || text.contains("or-pattern"),
@@ -366,7 +371,12 @@ function f(x: Option<Int>): Int {
   }
 }
 "#;
-    assert!(has_code(src, Code::E0401), "codes: {:?}\n{}", codes(src), diag_text(src));
+    assert!(
+        has_code(src, Code::E0401),
+        "codes: {:?}\n{}",
+        codes(src),
+        diag_text(src)
+    );
 }
 
 // ── Equality comparability (E0810) ────────────────────────────────────

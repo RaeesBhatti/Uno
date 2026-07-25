@@ -13,7 +13,7 @@ import "ono:string"
 import "ono:int"
 import "ono:list"
 import "ono:result"
-import "file:../../lib/url/url.ono"
+import "ono:url"
 
 // ── 1. Types ───────────────────────────────────────────────────────────
 
@@ -32,6 +32,9 @@ export type HttpVersion =
   | Http11
 
 export type Header = Header(name: String, value: String)
+
+/// Span of non-space text: the token and the index just past it.
+type SpaceToken = SpaceToken(token: String, next: Int)
 
 export type Request =
   | Request(
@@ -98,13 +101,7 @@ let allowMethods: String = "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH"
 export function feed(buf: String): Feed {
   return match indexOf(hay: buf, needle: headerEnd) {
     Err(_) => Kill,
-    Ok(None) => {
-      if (string.length(of: buf) > maxHeaderBytes) {
-        produce Kill
-      }
-
-      produce NeedMore
-    },
+    Ok(None) => string.length(of: buf) > maxHeaderBytes ? Kill : NeedMore,
     Ok(Some(headerEndAt)) => match headerEndAt + string.length(of: headerEnd) {
       Err(_) => Kill,
       Ok(headerBytes) => {
@@ -410,9 +407,11 @@ function requireHost(version: HttpVersion, host: Option<String>): Result<void, P
     Http10 => Ok(void),
     Http11 => match host {
       None => Err(BadRequest(message: "Host header required\n")),
-      Some(h) => if (string.length(of: h) == 0) {
-        produce Err(BadRequest(message: "Host header required\n"))
-      } else {
+      Some(h) => {
+        if (string.length(of: h) == 0) {
+          produce Err(BadRequest(message: "Host header required\n"))
+        }
+
         produce Ok(void)
       },
     },
@@ -428,9 +427,11 @@ function validateContentLength(headers: List<Header>, body: String): Result<void
       Ok(t) => match parseNonNegInt(text: t) {
         Err(_) => Err(BadRequest(message: "invalid Content-Length\n")),
         Ok(None) => Err(BadRequest(message: "invalid Content-Length\n")),
-        Ok(Some(n)) => if (n == string.length(of: body)) {
-          produce Ok(void)
-        } else {
+        Ok(Some(n)) => {
+          if (n == string.length(of: body)) {
+            produce Ok(void)
+          }
+
           produce Err(BadRequest(message: "Content-Length does not match body\n"))
         },
       },
@@ -678,22 +679,18 @@ function skipSpaces(text: String, from: Int): Result<Option<Int>, ArithError> {
 
   return Ok(Some(from))
 }
-function takeUntilSpace(text: String, from: Int): Result<{ token: String, next: Int }, ArithError> {
+function takeUntilSpace(text: String, from: Int): Result<SpaceToken, ArithError> {
   return takeUntilSpaceAt(text, at: from, start: from)
 }
-function takeUntilSpaceAt(
-  text: String,
-  at: Int,
-  start: Int,
-): Result<{ token: String, next: Int }, ArithError> {
+function takeUntilSpaceAt(text: String, at: Int, start: Int): Result<SpaceToken, ArithError> {
   let end = string.length(of: text)
   if (at >= end) {
-    return Ok({ token: string.slice(of: text, from: start, to: at), next: at })
+    return Ok(SpaceToken(token: string.slice(of: text, from: start, to: at), next: at))
   }
 
   let ch = try charAt(text, i: at)
   if (ch == " ") {
-    return Ok({ token: string.slice(of: text, from: start, to: at), next: at })
+    return Ok(SpaceToken(token: string.slice(of: text, from: start, to: at), next: at))
   }
 
   return takeUntilSpaceAt(text, at: try at + 1, start)

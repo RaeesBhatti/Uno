@@ -120,7 +120,8 @@ fn corpus_err_all() -> Vec<PathBuf> {
 fn assert_check_clean(path: &Path) {
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
-        code, 0,
+        code,
+        0,
         "check failed for {}\nstdout: {stdout}\nstderr: {stderr}",
         path.display()
     );
@@ -129,7 +130,8 @@ fn assert_check_clean(path: &Path) {
 fn assert_fmt_check_clean(path: &Path) {
     let (code, stdout, stderr) = run_cli(&["fmt", "--check", path.to_str().unwrap()]);
     assert_eq!(
-        code, 0,
+        code,
+        0,
         "fmt --check failed for {}\nstdout: {stdout}\nstderr: {stderr}",
         path.display()
     );
@@ -143,7 +145,8 @@ fn assert_build_clean(path: &Path, out: &Path) {
         out.to_str().unwrap(),
     ]);
     assert_eq!(
-        code, 0,
+        code,
+        0,
         "build failed for {}\nstdout: {stdout}\nstderr: {stderr}",
         path.display()
     );
@@ -188,7 +191,10 @@ fn positive_closed_fixtures_check_fmt_build() {
     for path in closed_fixtures() {
         assert_check_clean(&path);
         assert_fmt_check_clean(&path);
-        let out = tmp_dir(&format!("fix-{}", path.file_stem().unwrap().to_str().unwrap()));
+        let out = tmp_dir(&format!(
+            "fix-{}",
+            path.file_stem().unwrap().to_str().unwrap()
+        ));
         assert_build_clean(&path, &out);
         if has_export_main(&path) {
             let stem = path.file_stem().unwrap().to_str().unwrap();
@@ -203,7 +209,10 @@ fn positive_build_programs_check_fmt_build_node() {
         // helper.ono / userid.ono are libraries (no main) — still check/fmt/build.
         assert_check_clean(&path);
         assert_fmt_check_clean(&path);
-        let out = tmp_dir(&format!("bp-{}", path.file_stem().unwrap().to_str().unwrap()));
+        let out = tmp_dir(&format!(
+            "bp-{}",
+            path.file_stem().unwrap().to_str().unwrap()
+        ));
         assert_build_clean(&path, &out);
         if has_export_main(&path) {
             let stem = path.file_stem().unwrap().to_str().unwrap();
@@ -217,7 +226,10 @@ fn positive_e2e_programs_check_fmt_build_node() {
     for path in e2e_positive() {
         assert_check_clean(&path);
         assert_fmt_check_clean(&path);
-        let out = tmp_dir(&format!("e2e-{}", path.file_stem().unwrap().to_str().unwrap()));
+        let out = tmp_dir(&format!(
+            "e2e-{}",
+            path.file_stem().unwrap().to_str().unwrap()
+        ));
         assert_build_clean(&path, &out);
         if has_export_main(&path) {
             let stem = path.file_stem().unwrap().to_str().unwrap();
@@ -267,7 +279,8 @@ fn incomplete_fixtures_fmt_only_and_type_reject() {
         assert_fmt_check_clean(&path);
         let (code, _, stderr) = run_cli(&["check", path.to_str().unwrap()]);
         assert_eq!(
-            code, 1,
+            code,
+            1,
             "incomplete fixture {} should type-reject: {stderr}",
             path.display()
         );
@@ -338,10 +351,15 @@ fn negative_type_families_check_and_build_no_emit() {
     let base = root().join("tests/e2e/negative");
     for (name, code) in type_error_cases() {
         let path = base.join(name);
-        assert!(path.is_file(), "missing negative fixture {}", path.display());
+        assert!(
+            path.is_file(),
+            "missing negative fixture {}",
+            path.display()
+        );
         let (c, _, stderr) = run_cli(&["check", path.to_str().unwrap()]);
         assert_eq!(
-            c, 1,
+            c,
+            1,
             "check should reject {} with {code}: {stderr}",
             path.display()
         );
@@ -359,7 +377,8 @@ fn negative_type_families_check_and_build_no_emit() {
             out.to_str().unwrap(),
         ]);
         assert_eq!(
-            b, 1,
+            b,
+            1,
             "build should reject {} with {code}: {berr}",
             path.display()
         );
@@ -410,20 +429,23 @@ fn dirty_lex_parse_fmt_never_rewrites_build_writes_nothing() {
         let before = std::fs::read(&path).unwrap();
         let (fc, _, ferr) = run_cli(&["fmt", path.to_str().unwrap()]);
         assert_eq!(
-            fc, 1,
+            fc,
+            1,
             "fmt dirty should exit 1 for {}: {ferr}",
             path.display()
         );
         let after = std::fs::read(&path).unwrap();
         assert_eq!(
-            before, after,
+            before,
+            after,
             "fmt must not rewrite dirty {}",
             path.display()
         );
 
         let (cc, _, cerr) = run_cli(&["check", path.to_str().unwrap()]);
         assert_eq!(
-            cc, 1,
+            cc,
+            1,
             "check dirty should exit 1 for {}: {cerr}",
             path.display()
         );
@@ -441,7 +463,8 @@ fn dirty_lex_parse_fmt_never_rewrites_build_writes_nothing() {
             out.to_str().unwrap(),
         ]);
         assert_eq!(
-            bc, 1,
+            bc,
+            1,
             "build dirty should exit 1 for {}: {berr}",
             path.display()
         );
@@ -459,14 +482,8 @@ fn dirty_lex_parse_fmt_never_rewrites_build_writes_nothing() {
 fn corpus_err_dirty_gates_sample() {
     // Full corpus/err is snapshot-tested by tests/corpus.rs. Here we pin the
     // cross-tool dirty gate on a representative sample + assert no silent fmt.
-    let sample: Vec<PathBuf> = corpus_err_all()
-        .into_iter()
-        .take(12)
-        .collect();
-    assert!(
-        sample.len() >= 12,
-        "corpus/err should have many files"
-    );
+    let sample: Vec<PathBuf> = corpus_err_all().into_iter().take(12).collect();
+    assert!(sample.len() >= 12, "corpus/err should have many files");
     for path in sample {
         let before = std::fs::read(&path).unwrap();
         let (fc, _, _) = run_cli(&["fmt", path.to_str().unwrap()]);
@@ -478,11 +495,7 @@ fn corpus_err_dirty_gates_sample() {
             path.display()
         );
         let (cc, _, cerr) = run_cli(&["check", path.to_str().unwrap()]);
-        assert_eq!(
-            cc, 1,
-            "check dirty {}: {cerr}",
-            path.display()
-        );
+        assert_eq!(cc, 1, "check dirty {}: {cerr}", path.display());
         let out = tmp_dir(&format!(
             "cerr-{}",
             path.file_stem().unwrap().to_str().unwrap()
@@ -598,10 +611,7 @@ fn type_dirty_parse_clean_fmt_may_format_r_m7_2() {
     std::fs::write(&copy, b"function f(unused: Int):Int{\n  missing\n}\n").unwrap();
     let before = std::fs::read(&copy).unwrap();
     let (fc, _, ferr) = run_cli(&["fmt", copy.to_str().unwrap()]);
-    assert_eq!(
-        fc, 0,
-        "type-dirty parse-clean may format (R-M7-2): {ferr}"
-    );
+    assert_eq!(fc, 0, "type-dirty parse-clean may format (R-M7-2): {ferr}");
     let after = std::fs::read(&copy).unwrap();
     assert_ne!(before, after, "expected fmt to rewrite spacing");
     // build still refuses

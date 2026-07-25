@@ -1,10 +1,10 @@
-// Runtime smoke checks for lib/url/pattern (URL Pattern Phase 1).
+// Runtime smoke checks for ono:urlpattern (URL Pattern Phase 1).
 import "ono:dict"
 import "ono:option"
-import "file:../../lib/url/pattern/pattern.ono"
-import { Matched, NoMatch, UrlPatternInit } from "file:../../lib/url/pattern/pattern.ono"
-import "file:../../lib/url/pattern/parts.ono"
-import { CaseSensitive, EncodeIdentity } from "file:../../lib/url/pattern/parts.ono"
+import "ono:urlpattern" as pattern
+import { Matched, NoMatch, UrlPatternInit } from "ono:urlpattern"
+import "file:../../lib/std/urlpattern/parts.ono" as parts
+import { CaseSensitive, EncodeIdentity } from "file:../../lib/std/urlpattern/parts.ono"
 
 export function main(): Int {
   // Pathname-only style via full constructor string

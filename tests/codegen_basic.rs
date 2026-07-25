@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use ono::ast::Module;
 use ono::check::{
-    self, ArithDomains, ArithOpTargets, CallProtocols, TemplateToStrings, ToBoolTargets,
+    self, ArithDomains, ArithOpTargets, CallProtocols, DictLitAsDict, EmptyDictLits, IndexTargets,
+    TemplateToStrings, ToBoolTargets,
 };
 use ono::codegen::{self, EmitInput, RuntimeLayout};
 use ono::diag::{FileId, SourceFile, SourceFileInput};
@@ -22,6 +23,9 @@ fn parse_check(
     ArithOpTargets,
     TemplateToStrings,
     ToBoolTargets,
+    IndexTargets,
+    EmptyDictLits,
+    DictLitAsDict,
 ) {
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
@@ -30,11 +34,7 @@ fn parse_check(
     })
     .unwrap();
     let lexed = lexer::lex(&file);
-    assert!(
-        lexed.diagnostics().is_empty(),
-        "{:?}",
-        lexed.diagnostics()
-    );
+    assert!(lexed.diagnostics().is_empty(), "{:?}", lexed.diagnostics());
     let parsed = parser::parse(&file, lexed).unwrap();
     assert!(
         parsed.diagnostics().is_empty(),
@@ -43,11 +43,7 @@ fn parse_check(
     );
     // Graph-aware check so `ono:*` packages under lib/std resolve (R-STD-ONO).
     let checked = check::check_source("t.ono", src);
-    assert!(
-        !checked.has_errors(),
-        "{:?}",
-        checked.diagnostics()
-    );
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics());
     let domains = checked
         .arith_domains_for("t.ono")
         .cloned()
@@ -64,6 +60,18 @@ fn parse_check(
         .to_bool_targets_for("t.ono")
         .cloned()
         .unwrap_or_default();
+    let ix = checked
+        .index_targets_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
+    let ed = checked
+        .empty_dict_lits_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
+    let dd = checked
+        .dict_lit_as_dict_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
     (
         parsed.module().clone(),
         checked.protocols().clone(),
@@ -71,12 +79,24 @@ fn parse_check(
         ops,
         ts,
         tb,
+        ix,
+        ed,
+        dd,
     )
 }
 
 fn emit_src(src: &str) -> String {
-    let (module, protocols, arith_domains, arith_op_targets, template_to_strings, to_bool_targets) =
-        parse_check(src);
+    let (
+        module,
+        protocols,
+        arith_domains,
+        arith_op_targets,
+        template_to_strings,
+        to_bool_targets,
+        index_targets,
+        empty_dict_lits,
+        dict_lit_as_dict,
+    ) = parse_check(src);
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("codegen_emit");
     std::fs::create_dir_all(&out).unwrap();
     let runtime_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime");
@@ -102,6 +122,9 @@ fn emit_src(src: &str) -> String {
         arith_op_targets: &arith_op_targets,
         template_to_strings: &template_to_strings,
         to_bool_targets: &to_bool_targets,
+        index_targets: &index_targets,
+        empty_dict_lits: &empty_dict_lits,
+        dict_lit_as_dict: &dict_lit_as_dict,
         user_module_outputs: &user,
         runtime: &runtime,
     })
@@ -139,7 +162,10 @@ export function describe(of: Option<Int>): String {
 }
 "#,
     );
-    assert!(js.contains(".tag === \"None\"") || js.contains("tag === \"None\""), "{js}");
+    assert!(
+        js.contains(".tag === \"None\"") || js.contains("tag === \"None\""),
+        "{js}"
+    );
     assert!(js.contains("Some") || js.contains("tag"), "{js}");
 }
 
@@ -156,7 +182,10 @@ export function special(scheme: String): Int {
 "#,
     );
     // Disjunction of string equality tests.
-    assert!(js.contains("=== \"ftp\"") || js.contains("=== 'ftp'"), "{js}");
+    assert!(
+        js.contains("=== \"ftp\"") || js.contains("=== 'ftp'"),
+        "{js}"
+    );
     assert!(js.contains("||"), "{js}");
     assert!(js.contains("http"), "{js}");
 }
@@ -223,7 +252,10 @@ export function greet(name: String): String { return "hello " + name }
 "#,
     );
     // R-OP-OVERLOAD: String+String calls std/string.add (not raw numAdd).
-    assert!(js.contains("string.add") || js.contains("__ts_string.add"), "{js}");
+    assert!(
+        js.contains("string.add") || js.contains("__ts_string.add"),
+        "{js}"
+    );
     assert!(!js.contains("__ono.numAdd"), "{js}");
 }
 
@@ -279,7 +311,10 @@ export function miss(unused: Int): Opt { return Missing }
 fn emit_record_frozen() {
     let js = emit_src(
         r#"
-export function p(unused: Int): { x: Int, y: Int } { return { x: 1, y: 2 } }
+export function p(unused: Int): Int {
+  let r = { x: 1, y: 2 }
+  return r.x
+}
 "#,
     );
     assert!(js.contains("__ono.record"), "{js}");
@@ -308,10 +343,8 @@ export function go(unused: Int): Result<U8, OutOfRange> {
 #[test]
 fn named_ctor_import_from_user_module_builds() {
     // Multi-file named constructor import must load + emit + run under node.
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "named_ctor_{}",
-        std::process::id()
-    ));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("named_ctor_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -379,4 +412,40 @@ export function main(): Int {
         .status()
         .expect("node");
     assert!(status.success(), "node failed: {status:?}");
+}
+
+#[test]
+fn emit_record_index_uses_record_get() {
+    let js = emit_src(
+        r#"
+export function main(): Option<Int> {
+  let r = { a: 1, b: 2 }
+  let k = "a"
+  return r[k]
+}
+"#,
+    );
+    assert!(
+        js.contains("record") && js.contains(".get("),
+        "expected record.get for index: {js}"
+    );
+}
+
+#[test]
+fn emit_dict_literal() {
+    let js = emit_src(
+        r#"
+import "ono:dict"
+import { type Dict } from "ono:dict"
+
+export function main(): Dict<String, Int> {
+  let d: Dict<String, Int> = { "a": 1, "b": 2 }
+  return d
+}
+"#,
+    );
+    assert!(
+        js.contains(".from(") && js.contains("key:") && js.contains("value:"),
+        "expected dict.from with Entry-shaped records: {js}"
+    );
 }

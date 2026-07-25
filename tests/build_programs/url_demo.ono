@@ -1,7 +1,7 @@
-// Runtime smoke checks for lib/url (WHATWG subset).
+// Runtime smoke checks for ono:url (WHATWG subset).
 import "ono:log"
 import "ono:option"
-import "file:../../lib/url/url.ono"
+import "ono:url"
 import {
   type Url,
   IncludeFragment,
@@ -9,7 +9,7 @@ import {
   UrlHostMissing,
   UrlPortOutOfRange,
   UrlInvalidRequestTarget,
-} from "file:../../lib/url/url.ono"
+} from "ono:url"
 
 export function main(): Int {
   // Absolute URL with port, path, query, fragment

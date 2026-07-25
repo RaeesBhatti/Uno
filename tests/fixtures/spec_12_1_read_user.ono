@@ -3,15 +3,12 @@ import "ono:json"
 import { type DecodeError } from "ono:core"
 import { type JsonValue } from "ono:json"
 
-function readUser(
-  wire: JsonValue,
-): Result<{ id: Int, name: String, email: Option<String> }, DecodeError> {
-  let decodeUser = decode.record(
-    fields: { // local: a record decoder is flow (§3.2 —
-      id: decode.int, // at module level this let would be E0632)
-      name: decode.string,
-      email: decode.option(of: decode.string),
-    },
+type User = User(id: Int, name: String, email: Option<String>)
+
+function readUser(wire: JsonValue): Result<User, DecodeError> {
+  let decodeUser = decode.shape(
+    of: User,
+    fields: { id: decode.int, name: decode.string, email: decode.option(of: decode.string) },
   )
   return wire |> decode.parse(using: decodeUser)
 }

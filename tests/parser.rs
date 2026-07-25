@@ -248,9 +248,9 @@ fn expr_contains_record(e: &Expr) -> bool {
                     ono::ast::BlockItem::Let(l) => expr_contains_record(&l.value),
                 })
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
-            expr_contains_record(scrutinee) || arms.iter().any(|a| expr_contains_record(&a.body))
-        }
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => expr_contains_record(scrutinee) || arms.iter().any(|a| expr_contains_record(&a.body)),
         ExprKind::Template(t) => t.rest.iter().any(|(hole, _)| expr_contains_record(hole)),
         _ => false,
     }
@@ -296,7 +296,9 @@ fn expr_contains_template_with_hole(e: &Expr) -> bool {
                     ono::ast::BlockItem::Let(l) => expr_contains_template_with_hole(&l.value),
                 })
         }
-        ExprKind::Match { scrutinee, arms, .. } => {
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
             expr_contains_template_with_hole(scrutinee)
                 || arms
                     .iter()

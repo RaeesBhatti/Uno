@@ -429,10 +429,10 @@ fn fixtures_and_corpus_ok_are_already_canonical() {
             }
             saw += 1;
             let src = std::fs::read_to_string(&path).unwrap();
-            let (once, _) =
-                format_src(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let (once, _) = format_src(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert_eq!(
-                src, once,
+                src,
+                once,
                 "{} is not canonical under ono fmt — reformat and commit",
                 path.display()
             );
@@ -1157,7 +1157,8 @@ fn block_match_extern_precloser_trivia_stays_inside() {
     assert_eq!(out.matches("// keep").count(), 1, "{out}");
     assert_idempotent(src);
 
-    let src = "extern \"m\" {\n  function a(unused: Int): Int\n\n  function b(unused: Int): Int\n}\n";
+    let src =
+        "extern \"m\" {\n  function a(unused: Int): Int\n\n  function b(unused: Int): Int\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert_eq!(
         out,

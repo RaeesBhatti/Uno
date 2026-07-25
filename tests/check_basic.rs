@@ -64,12 +64,81 @@ function f(unused: Int): Opt { return Some(1) }
     );
 }
 
-// ── E0632 anonymous record rest ───────────────────────────────────────
+// ── E0632 anonymous records: values only ──────────────────────────────
 
 #[test]
-fn e0632_module_let_record() {
-    let src = "let point = { x: 1, y: 2 }\n";
+fn private_module_let_record_value_ok() {
+    // Record values may rest privately; never written as types.
+    check_ok(
+        r#"
+let point = { x: 1, y: 2 }
+function getX(unused: Int): Int {
+  return point.x
+}
+"#,
+    );
+}
+
+#[test]
+fn e0632_record_as_param_type() {
+    let src = r#"
+function getX(of: { x: Int, y: Int }): Int {
+  return of.x
+}
+"#;
     assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0632_record_as_return_type() {
+    let src = r#"
+function origin(unused: Int): { x: Int, y: Int } {
+  return { x: 0, y: 0 }
+}
+"#;
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0632_record_as_let_annotation() {
+    let src = r#"
+function f(unused: Int): Int {
+  let p: { x: Int } = { x: 1 }
+  return p.x
+}
+"#;
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0632_record_nested_in_option_type() {
+    let src = r#"
+function wrap(n: Int): Option<{ n: Int }> {
+  return Some({ n: n })
+}
+"#;
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn e0632_export_let_record() {
+    let src = "export let point = { x: 1, y: 2 }\n";
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn private_record_used_by_exported_fn_ok() {
+    check_ok(
+        r#"
+let digits = {
+  "0": 0,
+  "1": 1,
+}
+export function digitValue(ch: String): Option<Int> {
+  return digits[ch]
+}
+"#,
+    );
 }
 
 #[test]
@@ -92,6 +161,21 @@ fn e0632_type_decl_record_field() {
 #[test]
 fn named_shape_type_is_ok() {
     check_ok("type Token = Token(hash: String, expires: Int)\n");
+}
+
+#[test]
+fn named_shape_replaces_record_type() {
+    check_ok(
+        r#"
+type Point = Point(x: Int, y: Int)
+function getX(of: Point): Int {
+  return of.x
+}
+export function origin(unused: Int): Point {
+  return Point(x: 0, y: 0)
+}
+"#,
+    );
 }
 
 // ── E0601 / E0311 field access ────────────────────────────────────────
@@ -412,10 +496,8 @@ fn normalize_call_arg_order_reorders_labels() {
 
 #[test]
 fn multi_file_import_cycle_is_e0501() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "ono_cycle_{}",
-        std::process::id()
-    ));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ono_cycle_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let a = dir.join("a.ono");
     let b = dir.join("b.ono");
@@ -517,10 +599,7 @@ fn complete_fixtures_typecheck_clean() {
 #[test]
 fn e0631_negative_from_r_m2_35() {
     // PLAN M4 owes this negative (R-M2-35).
-    assert!(has_code(
-        "type Token = Token(String)\n",
-        Code::E0631
-    ));
+    assert!(has_code("type Token = Token(String)\n", Code::E0631));
 }
 
 // ── §4.3 String + String concatenation ───────────────────────────────
@@ -1298,8 +1377,208 @@ export function main(): Int {
     // Return-type mismatches use E0841.
     assert!(has_code(src, Code::E0841), "codes: {:?}", codes(src));
     let text = diag_text(src);
-    assert!(
-        text.contains("U8") && text.contains("Int"),
-        "diag: {text}"
+    assert!(text.contains("U8") && text.contains("Int"), "diag: {text}");
+}
+
+#[test]
+fn record_index_and_has_get() {
+    check_ok(
+        r#"
+import "ono:record"
+
+export function main(): Option<Int> {
+  let r = { a: 1, b: 2 }
+  let k = "a"
+  assert record.has(of: r, key: k)
+  let viaIndex = r[k]
+  return record.get(of: r, key: "b")
+}
+"#,
     );
+}
+
+#[test]
+fn record_index_heterogeneous_rejected() {
+    let src = r#"
+export function main(): Option<Int> {
+  let r = { a: 1, b: "x" }
+  return r["a"]
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn dict_index_ok() {
+    check_ok(
+        r#"
+import "ono:dict"
+import { type Entry, Entry } from "ono:dict"
+
+export function main(): Option<Int> {
+  let d = dict.from(entries: [Entry(key: "a", value: 1)])
+  return d["a"]
+}
+"#,
+    );
+}
+
+#[test]
+fn record_int_and_fixed_width_keys() {
+    check_ok(
+        r#"
+import "ono:record"
+
+export function main(): Option<Int> {
+  let r = { a: 1, b: 2 }
+  let i: Int = 0
+  let u: U8 = 1
+  assert !record.has(of: r, key: i)
+  assert !record.has(of: r, key: u)
+  let viaIndex = r[i]
+  return record.get(of: r, key: u)
+}
+"#,
+    );
+}
+
+#[test]
+fn record_float_key_rejected() {
+    let src = r#"
+import "ono:record"
+
+export function main(): Bool {
+  let r = { a: 1 }
+  return record.has(of: r, key: 1.5)
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn record_bool_key_rejected() {
+    let src = r#"
+export function main(): Option<Int> {
+  let r = { a: 1 }
+  return r[true]
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn dict_literal_string_keys() {
+    check_ok(
+        r#"
+import "ono:dict"
+import { type Dict } from "ono:dict"
+
+export function main(): Option<String> {
+  let d: Dict<String, String> = { "a": "1", "b": "2" }
+  return d["a"]
+}
+"#,
+    );
+}
+
+#[test]
+fn dict_literal_synth_without_annotation_is_record() {
+    check_ok(
+        r#"
+export function main(): Int {
+  let a = { "a": "123", "b": "123we" }
+  return if (a.a == "123") { produce 1 } else { produce 0 }
+}
+"#,
+    );
+}
+
+#[test]
+fn untyped_int_key_map_is_record() {
+    check_ok(
+        r#"
+import "ono:record"
+
+export function main(): Option<String> {
+  let r = { 1: "x" }
+  return r[1]
+}
+"#,
+    );
+}
+
+#[test]
+fn untyped_empty_braces_is_error() {
+    let src = r#"
+export function main(): Int {
+  let e = {}
+  return 0
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn empty_record_type_is_error() {
+    // Written record types (including empty) are E0632 — values only.
+    let src = r#"
+export function main(): Int {
+  let r: {} = { a: 1 }
+  return 0
+}
+"#;
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn empty_braces_as_empty_record_expected_is_error() {
+    // Written `{ x: Int }` type is banned; bare `{}` is not a record value.
+    let src = r#"
+export function main(): Int {
+  let r: { x: Int } = {}
+  return 0
+}
+"#;
+    assert!(has_code(src, Code::E0632), "codes: {:?}", codes(src));
+}
+
+#[test]
+fn dict_literal_empty_needs_annotation() {
+    check_ok(
+        r#"
+import "ono:dict"
+import { type Dict } from "ono:dict"
+
+export function main(): Dict<String, Int> {
+  let d: Dict<String, Int> = {}
+  return d
+}
+"#,
+    );
+}
+
+#[test]
+fn record_stays_ident_fields() {
+    check_ok(
+        r#"
+export function main(): Int {
+  let r = { a: 1, b: 2 }
+  return r.a
+}
+"#,
+    );
+}
+
+#[test]
+fn dict_annotation_on_record_fields_errors() {
+    let src = r#"
+import "ono:dict"
+import { type Dict } from "ono:dict"
+
+export function main(): Dict<String, Int> {
+  let d: Dict<String, Int> = { a: 1 }
+  return d
+}
+"#;
+    assert!(has_code(src, Code::E0401), "codes: {:?}", codes(src));
 }
