@@ -3,6 +3,6 @@ function greet(name: String): String {
 }
 
 function f(unused: Int): String {
-  discard unused
+  unused
   return greet("hi")
 }

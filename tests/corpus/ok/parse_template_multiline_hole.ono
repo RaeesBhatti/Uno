@@ -4,12 +4,12 @@
 let x = `a${match 1 + 2 {
   Ok(n) => n,
   Err(e) => {
-    discard e
+    e
     produce 0
   },
 }}b`
 
 export function main(): Int {
-  discard x
+  x
   return 0
 }

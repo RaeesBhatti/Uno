@@ -569,12 +569,6 @@ module.exports = grammar({
     produce_expression: ($) =>
       prec.right(seq("produce", field("argument", $._expression))),
 
-    // R-RELEVANT: intentional unused value (`discard e`). Same shape as `return`.
-    // Node name is `discard_expression` so it does not collide with pattern
-    // `discard` (`_`).
-    discard_expression: ($) =>
-      prec.right(seq("discard", field("argument", $._expression))),
-
     panic_expression: ($) =>
       seq("panic", "(", field("argument", $._expression), ")"),
 
@@ -592,7 +586,6 @@ module.exports = grammar({
         $.match_expression,
         $.return_expression,
         $.produce_expression,
-        $.discard_expression,
         $.panic_expression,
         $.inspect_expression,
         $.integer,

@@ -114,20 +114,22 @@ pub fn e0414_unused_binding(span: Span, name: &str) -> Diagnostic {
         message: format!("unused binding `{name}`"),
         hint: Some(format!(
             "every named value must be used at least once (R-RELEVANT); \
-             use the value, or write `discard {name}` to discard it explicitly"
+             use the value, or ignore a match/let payload with `_` in a pattern \
+             (not `let _ = {name}` — that does not count as a use; \
+             parameters cannot be named `_`)"
         )),
     }
 }
 
-/// Pattern `_` / `..._` discards a value (R-RELEVANT — silent discard banned).
-pub fn e0415_discard_wildcard(span: Span) -> Diagnostic {
+/// Same-scope rebind of a value name (R-NO-REBIND). `_` is exempt.
+pub fn e0417_duplicate_binding(span: Span, name: &str) -> Diagnostic {
     Diagnostic {
-        code: Code::E0415,
+        code: Code::E0417,
         span,
-        message: "pattern discards a value".into(),
+        message: format!("duplicate binding `{name}`"),
         hint: Some(
-            "bind a name and use it, or write `discard name` (R-RELEVANT); \
-             silent `_` is not allowed"
+            "a name may be bound only once in the same scope (R-NO-REBIND); \
+             choose a different name, bind as `_` to ignore, or nest a block to shadow"
                 .into(),
         ),
     }
@@ -279,7 +281,7 @@ pub fn incomparable(span: Span, ty: &Type, path: &str) -> Diagnostic {
         span,
         message: format!("type {where_} is not comparable with `==` / `!=`"),
         hint: Some(
-            "functions and Task are never comparable; \
+            "functions and AsyncResult are never comparable; \
              pass an explicit comparison function for generics (§10.1)"
                 .into(),
         ),
@@ -316,7 +318,7 @@ pub fn bad_main_shape(span: Span, found: &Type) -> Diagnostic {
         code: Code::E0830,
         span,
         message: format!(
-            "exported `main` must be `() => T`, `() => Result<T, E>`, or `() => Task<T, E>` (any success payload; no params), found `{found}`"
+            "exported `main` must be `() => T`, `() => Result<T, E>`, or `() => AsyncResult<T, E>` (any success payload; no params), found `{found}`"
         ),
         hint: Some("§8.5 entry-point shapes (R-NO-DONE)".into()),
     }
@@ -328,7 +330,7 @@ pub fn question_outside_result(span: Span, detail: &str) -> Diagnostic {
         span,
         message: detail.into(),
         hint: Some(
-            "`?` is legal only in a function whose return type is Result or Task; \
+            "`?` is legal only in a function whose return type is Result or AsyncResult; \
              inside lambdas keep the Result and combine (§7.2)"
                 .into(),
         ),
@@ -358,7 +360,7 @@ pub fn pure_proposition_return(span: Span) -> Diagnostic {
     }
 }
 
-/// R-RESULT-ERR: `Result`/`Task` error type must not be a language scalar.
+/// R-RESULT-ERR: `Result`/`AsyncResult` error type must not be a language scalar.
 pub fn scalar_result_error(span: Span, wrapper: &str, err: &str) -> Diagnostic {
     Diagnostic {
         code: Code::E0416,

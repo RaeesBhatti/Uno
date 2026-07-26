@@ -156,11 +156,11 @@ function parseLoop(
       }
 
       // Sequence: char? name? regexp|wildcard? → matching group
-      let charTok = tryConsume(p, ty: TokChar)
+      let charTok = try tryConsume(p, ty: TokChar)
       let p1 = charTok.parser
-      let nameTok = tryConsume(p: p1, ty: TokName)
+      let nameTok = try tryConsume(p: p1, ty: TokName)
       let p2 = nameTok.parser
-      let reWild = tryConsumeRegexpOrWildcard(p: p2, nameToken: nameTok.token)
+      let reWild = try tryConsumeRegexpOrWildcard(p: p2, nameToken: nameTok.token)
       let p3 = reWild.parser
 
       if (nameTok.token || reWild.token) {
@@ -201,21 +201,18 @@ function parseMatchingGroup(
     produce PendingPrefix(parser: p, prefix: prefix0)
   }
 
-  return match maybeAddPending(p: prefix1.parser) {
-    Err(e) => Err(e),
-    Ok(p2) => {
-      let modTok = tryConsumeModifier(p: p2)
-      produce addPart(
-        p: modTok.parser,
-        prefix: prefix1.prefix,
-        nameTok,
-        reWild,
-        suffix: "",
-        modifierTok: modTok.token,
-        options,
-      )
-    },
-  }
+  let p2 = try maybeAddPending(p: prefix1.parser)
+  let modTok = try tryConsumeModifier(p: p2)
+
+  return addPart(
+    p: modTok.parser,
+    prefix: prefix1.prefix,
+    nameTok,
+    reWild,
+    suffix: "",
+    modifierTok: modTok.token,
+    options,
+  )
 }
 
 type PendingPrefix = PendingPrefix(parser: PatternParser, prefix: String)
@@ -226,8 +223,8 @@ function parseFixedOrGroup(
   charTok: Option<Token>,
 ): Result<PatternParser, ParsePatternError> {
   let fixedTok0 = charTok
-  let fixed1 = match fixedTok0 {
-    Some(t) => Consumed(parser: p, token: Some(t)),
+  let fixed1 = try match fixedTok0 {
+    Some(t) => Ok(Consumed(parser: p, token: Some(t))),
     None => tryConsume(p, ty: TokEscapedChar),
   }
 
@@ -252,34 +249,29 @@ function parseOpenGroup(
   p: PatternParser,
   options: PatternOptions,
 ): Result<PatternParser, ParsePatternError> {
-  let openTok = tryConsume(p, ty: TokOpen)
+  let openTok = try tryConsume(p, ty: TokOpen)
   if (openTok.token) {
-    let text1 = consumeText(p: openTok.parser)
-    let nameTok = tryConsume(p: text1.parser, ty: TokName)
-    let reWild = tryConsumeRegexpOrWildcard(p: nameTok.parser, nameToken: nameTok.token)
-    let text2 = consumeText(p: reWild.parser)
+    let text1 = try consumeText(p: openTok.parser)
+    let nameTok = try tryConsume(p: text1.parser, ty: TokName)
+    let reWild = try tryConsumeRegexpOrWildcard(p: nameTok.parser, nameToken: nameTok.token)
+    let text2 = try consumeText(p: reWild.parser)
 
-    return match consumeRequired(p: text2.parser, ty: TokClose) {
-      Err(e) => Err(e),
-      Ok(pClose) => {
-        let modTok = tryConsumeModifier(p: pClose)
-        produce addPart(
-          p: modTok.parser,
-          prefix: text1.text,
-          nameTok: nameTok.token,
-          reWild: reWild.token,
-          suffix: text2.text,
-          modifierTok: modTok.token,
-          options,
-        )
-      },
-    }
+    let pClose = try consumeRequired(p: text2.parser, ty: TokClose)
+    let modTok = try tryConsumeModifier(p: pClose)
+
+    return addPart(
+      p: modTok.parser,
+      prefix: text1.text,
+      nameTok: nameTok.token,
+      reWild: reWild.token,
+      suffix: text2.text,
+      modifierTok: modTok.token,
+      options,
+    )
   }
 
-  return match maybeAddPending(p) {
-    Err(e) => Err(e),
-    Ok(p2) => consumeRequired(p: p2, ty: TokEnd),
-  }
+  let p2 = try maybeAddPending(p)
+  return consumeRequired(p: p2, ty: TokEnd)
 }
 
 // After addPart, continue loop unless we just finished at end.
@@ -292,90 +284,87 @@ function continueAfterPart(
 
 type Consumed = Consumed(parser: PatternParser, token: Option<Token>)
 
-function tryConsume(p: PatternParser, ty: TokenType): Consumed {
+function tryConsume(p: PatternParser, ty: TokenType): Result<Consumed, ParsePatternError> {
   return match tokenAt(p) {
-    None => Consumed(parser: p, token: None),
-    Some(tok) => match tokenTypeEq(a: tok.ty, b: ty) {
-      None => Consumed(parser: p, token: None),
-      Some(discarded) => {
-        discard discarded
+    None => Ok(Consumed(parser: p, token: None)),
+    Some(tok) => {
+      if (tokenTypeEq(a: tok.ty, b: ty)) {
         produce match p.index + 1 {
-          Err(hit) => panic("tryConsume: index overflow: " + inspect(hit)),
-          Ok(nextIndex) => Consumed(
-            parser: PatternParser(
-              tokens: p.tokens,
-              encodeKind: p.encodeKind,
-              segmentWildcardRegexp: p.segmentWildcardRegexp,
-              parts: p.parts,
-              pendingFixed: p.pendingFixed,
-              index: nextIndex,
-              nextNumericName: p.nextNumericName,
+          Err(hit) => Err(PatternSyntax(message: arithErrorMessage(error: hit))),
+          Ok(nextIndex) => Ok(
+            Consumed(
+              parser: PatternParser(
+                tokens: p.tokens,
+                encodeKind: p.encodeKind,
+                segmentWildcardRegexp: p.segmentWildcardRegexp,
+                parts: p.parts,
+                pendingFixed: p.pendingFixed,
+                index: nextIndex,
+                nextNumericName: p.nextNumericName,
+              ),
+              token: Some(tok),
             ),
-            token: Some(tok),
           ),
         }
-      },
+      }
+
+      produce Ok(Consumed(parser: p, token: None))
     },
   }
 }
 
-function tryConsumeModifier(p: PatternParser): Consumed {
-  let other = tryConsume(p, ty: TokOtherModifier)
-  return match other.token {
-    Some(t) => {
-      discard t
-      produce other
-    },
-    None => tryConsume(p: other.parser, ty: TokAsterisk),
+function tryConsumeModifier(p: PatternParser): Result<Consumed, ParsePatternError> {
+  let other = try tryConsume(p, ty: TokOtherModifier)
+  if (other.token) {
+    return Ok(other)
   }
+
+  return tryConsume(p: other.parser, ty: TokAsterisk)
 }
 
-function tryConsumeRegexpOrWildcard(p: PatternParser, nameToken: Option<Token>): Consumed {
-  let re = tryConsume(p, ty: TokRegexp)
-  return match re.token {
-    Some(t) => {
-      discard t
-      produce re
-    },
-    None => match nameToken {
-      Some(noted) => {
-        discard noted
-        produce re
-      },
-      None => tryConsume(p: re.parser, ty: TokAsterisk),
-    },
+function tryConsumeRegexpOrWildcard(
+  p: PatternParser,
+  nameToken: Option<Token>,
+): Result<Consumed, ParsePatternError> {
+  let re = try tryConsume(p, ty: TokRegexp)
+  if (re.token) {
+    return Ok(re)
   }
+
+  if (nameToken) {
+    return Ok(re)
+  }
+
+  return tryConsume(p: re.parser, ty: TokAsterisk)
 }
 
 function consumeRequired(
   p: PatternParser,
   ty: TokenType,
 ): Result<PatternParser, ParsePatternError> {
-  let c = tryConsume(p, ty)
-  return match c.token {
-    None => Err(PatternSyntax(message: "expected token")),
-    Some(tok) => {
-      discard tok
-      produce Ok(c.parser)
-    },
+  let c = try tryConsume(p, ty)
+  if (c.token) {
+    return Ok(c.parser)
   }
+
+  return Err(PatternSyntax(message: "expected token"))
 }
 
 type TextConsumed = TextConsumed(parser: PatternParser, text: String)
 
-function consumeText(p: PatternParser): TextConsumed {
+function consumeText(p: PatternParser): Result<TextConsumed, ParsePatternError> {
   return consumeTextAcc(p, acc: "")
 }
 
-function consumeTextAcc(p: PatternParser, acc: String): TextConsumed {
-  let ch = tryConsume(p, ty: TokChar)
+function consumeTextAcc(p: PatternParser, acc: String): Result<TextConsumed, ParsePatternError> {
+  let ch = try tryConsume(p, ty: TokChar)
   return match ch.token {
     Some(tok) => consumeTextAcc(p: ch.parser, acc: acc + tok.value),
     None => {
-      let esc = tryConsume(p: ch.parser, ty: TokEscapedChar)
+      let esc = try tryConsume(p: ch.parser, ty: TokEscapedChar)
       produce match esc.token {
         Some(tok) => consumeTextAcc(p: esc.parser, acc: acc + tok.value),
-        None => TextConsumed(parser: esc.parser, text: acc),
+        None => Ok(TextConsumed(parser: esc.parser, text: acc)),
       }
     },
   }
@@ -512,9 +501,7 @@ function addPart(
               }
 
               produce match applyEncode(kind: p2.encodeKind, value: prefix) {
-                Err(err) => {
-                  produce Err(PatternEncode(message: arithErrorMessage(error: err)))
-                },
+                Err(err) => { produce Err(PatternEncode(message: arithErrorMessage(error: err))) },
                 Ok(encoded) => {
                   let part = Part(
                     ty: FixedText,
@@ -556,64 +543,53 @@ function addNamedPart(
   modifier: PartModifier,
   options: PatternOptions,
 ): Result<PatternParser, ParsePatternError> {
-  return match maybeAddPending(p) {
-    Err(e) => Err(e),
-    Ok(p2) => {
-      let regexpValue0 = match reWild {
-        None => p2.segmentWildcardRegexp,
-        Some(tok) => match tok.ty {
-          TokAsterisk => ".*",
-          TokRegexp => tok.value,
-          _ => p2.segmentWildcardRegexp,
-        },
-      }
+  let p2 = try maybeAddPending(p)
+  let regexpValue0 = match reWild {
+    None => p2.segmentWildcardRegexp,
+    Some(tok) => match tok.ty {
+      TokAsterisk => ".*",
+      TokRegexp => tok.value,
+      _ => p2.segmentWildcardRegexp,
+    },
+  }
 
-      // Phase 1: reject custom regexp bodies.
-      let classified = classifyRegexpValue(
-        regexpValue: regexpValue0,
-        segmentWildcardRegexp: p2.segmentWildcardRegexp,
-      )
+  // Phase 1: reject custom regexp bodies.
+  let classified = classifyRegexpValue(
+    regexpValue: regexpValue0,
+    segmentWildcardRegexp: p2.segmentWildcardRegexp,
+  )
 
-      produce match classified {
-        Err(e) => Err(e),
-        Ok(cls) => {
-          let nameResult = resolveName(p: p2, nameTok, reWild)
-          produce match nameResult {
-            Err(e) => Err(e),
-            Ok(named) => match applyEncode(kind: p2.encodeKind, value: prefix) {
-              Err(err) => {
-                produce Err(PatternEncode(message: arithErrorMessage(error: err)))
-              },
-              Ok(encPrefix) => match applyEncode(kind: p2.encodeKind, value: suffix) {
-                Err(err) => {
-                  produce Err(PatternEncode(message: arithErrorMessage(error: err)))
-                },
-                Ok(encSuffix) => {
-                  let part = Part(
-                    ty: cls.ty,
-                    value: cls.value,
-                    modifier,
-                    name: named.name,
-                    prefix: encPrefix,
-                    suffix: encSuffix,
-                  )
-                  let p3 = PatternParser(
-                    tokens: named.parser.tokens,
-                    encodeKind: named.parser.encodeKind,
-                    segmentWildcardRegexp: named.parser.segmentWildcardRegexp,
-                    parts: list.append(item: part, onto: named.parser.parts),
-                    pendingFixed: "",
-                    index: named.parser.index,
-                    nextNumericName: named.parser.nextNumericName,
-                  )
+  let cls = try classified
 
-                  produce continueAfterPart(p: p3, options)
-                },
-              },
-            },
-          }
-        },
-      }
+  let nameResult = resolveName(p: p2, nameTok, reWild)
+
+  let named = try nameResult
+
+  return match applyEncode(kind: p2.encodeKind, value: prefix) {
+    Err(err) => { produce Err(PatternEncode(message: arithErrorMessage(error: err))) },
+    Ok(encPrefix) => match applyEncode(kind: p2.encodeKind, value: suffix) {
+      Err(err) => { produce Err(PatternEncode(message: arithErrorMessage(error: err))) },
+      Ok(encSuffix) => {
+        let part = Part(
+          ty: cls.ty,
+          value: cls.value,
+          modifier,
+          name: named.name,
+          prefix: encPrefix,
+          suffix: encSuffix,
+        )
+        let p3 = PatternParser(
+          tokens: named.parser.tokens,
+          encodeKind: named.parser.encodeKind,
+          segmentWildcardRegexp: named.parser.segmentWildcardRegexp,
+          parts: list.append(item: part, onto: named.parser.parts),
+          pendingFixed: "",
+          index: named.parser.index,
+          nextNumericName: named.parser.nextNumericName,
+        )
+
+        produce continueAfterPart(p: p3, options)
+      },
     },
   }
 }
@@ -651,31 +627,31 @@ function resolveName(
       Some(n) => Err(PatternDuplicateName(name: n)),
       None => Ok(Named(parser: p, name: tok.value)),
     },
-    None => match reWild {
-      None => Ok(Named(parser: p, name: "")),
-      Some(nameTok) => {
-        discard nameTok
-        produce match p.nextNumericName + 1 {
-          Err(err) => Err(PatternSyntax(message: arithErrorMessage(error: err))),
-          Ok(nextNum) => {
-            let name = int.toString(of: p.nextNumericName)
-            let p2 = PatternParser(
-              tokens: p.tokens,
-              encodeKind: p.encodeKind,
-              segmentWildcardRegexp: p.segmentWildcardRegexp,
-              parts: p.parts,
-              pendingFixed: p.pendingFixed,
-              index: p.index,
-              nextNumericName: nextNum,
-            )
+    None => {
+      if (!reWild) {
+        produce Ok(Named(parser: p, name: ""))
+      }
 
-            produce match isDuplicateName(parts: p2.parts, name) {
-              Some(n) => Err(PatternDuplicateName(name: n)),
-              None => Ok(Named(parser: p2, name)),
-            }
-          },
-        }
-      },
+      produce match p.nextNumericName + 1 {
+        Err(err) => Err(PatternSyntax(message: arithErrorMessage(error: err))),
+        Ok(nextNum) => {
+          let name = int.toString(of: p.nextNumericName)
+          let p2 = PatternParser(
+            tokens: p.tokens,
+            encodeKind: p.encodeKind,
+            segmentWildcardRegexp: p.segmentWildcardRegexp,
+            parts: p.parts,
+            pendingFixed: p.pendingFixed,
+            index: p.index,
+            nextNumericName: nextNum,
+          )
+
+          produce match isDuplicateName(parts: p2.parts, name) {
+            Some(n) => Err(PatternDuplicateName(name: n)),
+            None => Ok(Named(parser: p2, name)),
+          }
+        },
+      }
     },
   }
 }
@@ -716,7 +692,7 @@ function nthToken(tokens: List<Token>, i: Int, at: Int): Option<Token> {
       produce Some(h)
     } else {
       produce match at + 1 {
-        Err(noted) => panic("nthToken: index overflow: " + inspect(noted)),
+        Err(_) => None,
         Ok(nextAt) => nthToken(tokens: rest, i, at: nextAt),
       }
     },
@@ -829,7 +805,7 @@ function matchRepeatAcc(
       }
 
       produce match count + 1 {
-        Err(seen) => panic("matchRepeatAcc: count overflow: " + inspect(seen)),
+        Err(_) => None,
         Ok(nextCount) => matchRepeatAcc(
           part,
           input,
@@ -884,7 +860,7 @@ function matchPartOnce(
   st: MatchState,
 ): Option<MatchState> {
   return match part.ty {
-    FixedText => matchFixed(value: part.value, modifier: part.modifier, input, options, st),
+    FixedText => matchFixed(value: part.value, input, options, st),
     SegmentWildcard => matchGroup(part, input, options, st, kind: KindSegment),
     FullWildcard => matchGroup(part, input, options, st, kind: KindFull),
     PartRegexp => None,
@@ -897,32 +873,27 @@ type GroupKind =
 
 function matchFixed(
   value: String,
-  modifier: PartModifier,
   input: String,
   options: PatternOptions,
   st: MatchState,
 ): Option<MatchState> {
-  // Fixed-text with ModNone is the common case; optional fixed handled via modifier
-  // on the part at matchFrom level for optional/repeat. Here only ModNone parts
-  // call matchPartOnce for FixedText with ModNone; optional fixed uses matchFrom.
-  discard modifier
-  discard options
+  // Modifiers for fixed text are handled in matchFrom (optional/repeat).
   let vlen = string.length(of: value)
   let ilen = string.length(of: input)
 
   return match st.pos + vlen {
-    Err(payload) => panic("matchFixedText: pos overflow: " + inspect(payload)),
-    Ok(end) => if (end > ilen) {
-      produce None
-    } else {
-      let slice = string.slice(of: input, from: st.pos, to: end)
-      produce match textEq(a: slice, b: value, ignoreCase: options.ignoreCase) {
-        None => None,
-        Some(discarded) => {
-          discard discarded
-          produce Some(MatchState(pos: end, groups: st.groups))
-        },
+    Err(_) => None,
+    Ok(end) => {
+      if (end > ilen) {
+        produce None
       }
+
+      let slice = string.slice(of: input, from: st.pos, to: end)
+      if (textEq(a: slice, b: value, ignoreCase: options.ignoreCase)) {
+        produce Some(MatchState(pos: end, groups: st.groups))
+      }
+
+      produce None
     },
   }
 }
@@ -944,7 +915,7 @@ function matchGroup(
         Some(cap) => {
           let st2 = MatchState(
             pos: cap.end,
-            groups: dict.insert(of: st1.groups, key: part.name, value: cap.value),
+            groups: dict.insert(dict: st1.groups, key: part.name, value: cap.value),
           )
           produce matchPrefix(prefix: part.suffix, input, options, st: st2)
         },
@@ -964,7 +935,7 @@ function matchPrefix(
     return Some(st)
   }
 
-  return matchFixed(value: prefix, modifier: ModNone, input, options, st)
+  return matchFixed(value: prefix, input, options, st)
 }
 
 type Capture = Capture(value: String, end: Int)
@@ -1007,7 +978,7 @@ function takeUntilDelim(input: String, pos: Int, delim: String, acc: String): Op
   }
 
   return match pos + 1 {
-    Err(hit) => panic("takeUntilDelim: pos overflow: " + inspect(hit)),
+    Err(_) => None,
     Ok(nextPos) => {
       let ch = string.slice(of: input, from: pos, to: nextPos)
       if (string.length(of: delim) != 0 && ch == delim) {
@@ -1027,9 +998,9 @@ function textEq(a: String, b: String, ignoreCase: IgnoreCase): Option<String> {
   return match ignoreCase {
     CaseSensitive => a == b ? Some(a) : None,
     IgnoreCaseMatch => match asciiLowerString(s: a, from: 0, acc: "") {
-      Err(noted) => panic("textEq: asciiLower failed: " + inspect(noted)),
+      Err(_) => None,
       Ok(al) => match asciiLowerString(s: b, from: 0, acc: "") {
-        Err(seen) => panic("textEq: asciiLower failed: " + inspect(seen)),
+        Err(_) => None,
         Ok(bl) => al == bl ? Some(a) : None,
       },
     },
@@ -1078,36 +1049,27 @@ function asciiLowerString(s: String, from: Int, acc: String): Result<String, Ari
 
 // ── Generate pattern string (simplified) ───────────────────────────────
 
-export function generatePatternString(
-  parts: List<Part>,
-  options: PatternOptions,
-): Result<String, ArithError> {
-  return generateFrom(parts, options, acc: "")
+export function generatePatternString(parts: List<Part>): Result<String, ArithError> {
+  return generateFrom(parts, acc: "")
 }
 
-function generateFrom(
-  parts: List<Part>,
-  options: PatternOptions,
-  acc: String,
-): Result<String, ArithError> {
+function generateFrom(parts: List<Part>, acc: String): Result<String, ArithError> {
   return match parts {
     [] => Ok(acc),
-    [part, ...rest] => match partToString(part, options) {
+    [part, ...rest] => match partToString(part) {
       Err(e) => Err(e),
-      Ok(piece) => generateFrom(parts: rest, options, acc: acc + piece),
+      Ok(piece) => generateFrom(parts: rest, acc: acc + piece),
     },
   }
 }
 
-function partToString(part: Part, options: PatternOptions): Result<String, ArithError> {
-  discard options
+function partToString(part: Part): Result<String, ArithError> {
   let mod = match part.modifier {
     ModNone => "",
     ModOptional => "?",
     ModZeroOrMore => "*",
     ModOneOrMore => "+",
   }
-
   return match part.ty {
     FixedText => match escapePatternText(text: part.value) {
       Err(e) => Err(e),

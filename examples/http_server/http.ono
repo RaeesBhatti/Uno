@@ -85,11 +85,11 @@ function arithMessage(error: ArithError): String {
 }
 
 function killArith(error: ArithError, context: String): Feed {
-  return Kill(message: context + ": " + arithMessage(error: error))
+  return Kill(message: context + ": " + arithMessage(error))
 }
 
 function badRequestArith(error: ArithError, context: String): ParseError {
-  return BadRequest(message: context + ": " + arithMessage(error: error) + "\n")
+  return BadRequest(message: context + ": " + arithMessage(error) + "\n")
 }
 
 // ── 2. Wire constants + limits ─────────────────────────────────────────
@@ -116,7 +116,13 @@ let allowMethods: String = "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH"
 export function feed(buf: String): Feed {
   return match indexOf(hay: buf, needle: headerEnd) {
     Err(hit) => killArith(error: hit, context: "framing"),
-    Ok(None) => string.length(of: buf) > maxHeaderBytes ? Kill(message: "header block exceeds limit") : NeedMore,
+    Ok(None) => {
+      if (string.length(of: buf) > maxHeaderBytes) {
+        produce Kill(message: "header block exceeds limit")
+      }
+
+      produce NeedMore
+    },
     Ok(Some(headerEndAt)) => match headerEndAt + string.length(of: headerEnd) {
       Err(noted) => killArith(error: noted, context: "framing"),
       Ok(headerBytes) => {
@@ -140,7 +146,9 @@ export function parseMessage(raw: String): Result<Request, ParseError> {
         let body = string.slice(of: raw, from: bodyStart, to: string.length(of: raw))
 
         produce match indexOf(hay: head, needle: crlf) {
-          Err(discarded) => Err(badRequestArith(error: discarded, context: "malformed request line")),
+          Err(discarded) => Err(
+            badRequestArith(error: discarded, context: "malformed request line"),
+          ),
           Ok(None) => parseRequestLineOnly(line: head, body),
           Ok(Some(lineEnd)) => match lineEnd + string.length(of: crlf) {
             Err(hit) => Err(badRequestArith(error: hit, context: "malformed headers")),
@@ -244,10 +252,10 @@ export function headerHasToken(
   headers: List<Header>,
   name: String,
   token: String,
-): Result<Option<String>, ArithError> {
+): Result<Bool, ArithError> {
   return match getHeader(headers, name) {
     Err(e) => Err(e),
-    Ok(None) => Ok(None),
+    Ok(None) => Ok(false),
     Ok(Some(value)) => findToken(value, token),
   }
 }
@@ -278,32 +286,34 @@ function feedWithHeaders(buf: String, headerEndAt: Int, headerBytes: Int): Feed 
     Err(e) => Kill(message: parseErrorText(error: e)),
     Ok(headers) => match getHeader(headers, name: "transfer-encoding") {
       Err(seen) => killArith(error: seen, context: "framing"),
-      Ok(Some(nestedNoted)) => {
-        discard nestedNoted
-        // Do not interpret chunked body; deliver headers-only so parse → 501.
-        let raw = string.slice(of: buf, from: 0, to: headerBytes)
-        produce Message(raw, consume: headerBytes)
-      },
-      Ok(None) => match contentLengthOf(headers) {
-        Err(payload) => killArith(error: payload, context: "framing"),
-        Ok(None) => Kill(message: "invalid Content-Length"),
-        Ok(Some(bodyLen)) => {
-          if (bodyLen > maxBodyBytes) {
-            produce Kill(message: "body exceeds limit")
-          }
+      Ok(te) => {
+        if (te) {
+          // Do not interpret chunked body; deliver headers-only so parse → 501.
+          let raw = string.slice(of: buf, from: 0, to: headerBytes)
+          produce Message(raw, consume: headerBytes)
+        }
 
-          produce match headerBytes + bodyLen {
-            Err(discarded) => killArith(error: discarded, context: "framing"),
-            Ok(totalNeeded) => {
-              if (string.length(of: buf) < totalNeeded) {
-                produce NeedMore
-              }
+        produce match contentLengthOf(headers) {
+          Err(payload) => killArith(error: payload, context: "framing"),
+          Ok(None) => Kill(message: "invalid Content-Length"),
+          Ok(Some(bodyLen)) => {
+            if (bodyLen > maxBodyBytes) {
+              produce Kill(message: "body exceeds limit")
+            }
 
-              let raw = string.slice(of: buf, from: 0, to: totalNeeded)
-              produce Message(raw, consume: totalNeeded)
-            },
-          }
-        },
+            produce match headerBytes + bodyLen {
+              Err(discarded) => killArith(error: discarded, context: "framing"),
+              Ok(totalNeeded) => {
+                if (string.length(of: buf) < totalNeeded) {
+                  produce NeedMore
+                }
+
+                let raw = string.slice(of: buf, from: 0, to: totalNeeded)
+                produce Message(raw, consume: totalNeeded)
+              },
+            }
+          },
+        }
       },
     },
   }
@@ -333,8 +343,13 @@ function contentLengthOf(headers: List<Header>): Result<Option<Int>, ArithError>
       Err(e) => Err(e),
       Ok(t) => parseNonNegInt(text: t),
     },
-    Ok(multiple) => {
-      discard multiple
+    Ok(vals) => {
+      // Ambiguous: more than one Content-Length value.
+      let n = try list.length(of: vals)
+      if (n > 1) {
+        produce Ok(None)
+      }
+
       produce Ok(None)
     },
   }
@@ -429,11 +444,7 @@ function finishRequest(
 function rejectTransferEncoding(headers: List<Header>): Result<void, ParseError> {
   return match getHeader(headers, name: "transfer-encoding") {
     Err(seen) => Err(badRequestArith(error: seen, context: "malformed headers")),
-    Ok(Some(nestedSeen)) => {
-      discard nestedSeen
-      produce Err(NotImplemented(message: "Transfer-Encoding not implemented\n"))
-    },
-    Ok(None) => Ok(void),
+    Ok(te) => te ? Err(NotImplemented(message: "Transfer-Encoding not implemented\n")) : Ok(void),
   }
 }
 function requireHost(version: HttpVersion, host: Option<String>): Result<void, ParseError> {
@@ -470,8 +481,13 @@ function validateContentLength(headers: List<Header>, body: String): Result<void
         },
       },
     },
-    Ok(noted) => {
-      discard noted
+    Ok(vals) => {
+      let n = try list.length(of: vals)
+        |> result.mapErr(to: (e) => badRequestArith(error: e, context: "invalid Content-Length"))
+      if (n > 1) {
+        produce Err(BadRequest(message: "multiple Content-Length headers\n"))
+      }
+
       produce Err(BadRequest(message: "multiple Content-Length headers\n"))
     },
   }
@@ -492,15 +508,12 @@ function collectHeaderValuesFrom(
     [] => Ok(acc),
     [h, ...rest] => match namesEqualIgnoreAsciiCase(left: h.name, right: name) {
       Err(e) => Err(e),
-      Ok(Some(nestedHit)) => {
-        discard nestedHit
-        produce collectHeaderValuesFrom(
+      Ok(true) => collectHeaderValuesFrom(
         headers: rest,
         name,
         acc: list.append(item: h.value, onto: acc),
-      )
-      },
-      Ok(None) => collectHeaderValuesFrom(headers: rest, name, acc),
+      ),
+      Ok(false) => collectHeaderValuesFrom(headers: rest, name, acc),
     },
   }
 }
@@ -519,8 +532,13 @@ function parseRequestLine(line: String): Result<LineParts, ParseError> {
       let version = try parseVersion(token: versionToken)
       produce Ok(LineParts(method: parseMethod(token: methodToken), target: targetToken, version))
     },
-    Ok(payload) => {
-      discard payload
+    Ok(tokens) => {
+      let n = try list.length(of: tokens)
+        |> result.mapErr(to: (e) => badRequestArith(error: e, context: "malformed request line"))
+      if (n != 3) {
+        produce Err(BadRequest(message: "malformed request line\n"))
+      }
+
       produce Err(BadRequest(message: "malformed request line\n"))
     },
   }
@@ -598,11 +616,11 @@ function parseHeaderLine(line: String): Result<Header, ParseError> {
       let name = string.slice(of: line, from: 0, to: colon)
       produce match indexOfSpaceOrTab(text: name) {
         Err(seen) => Err(badRequestArith(error: seen, context: "malformed headers")),
-        Ok(Some(nestedNoted)) => {
-          discard nestedNoted
-          produce Err(BadRequest(message: "malformed headers\n"))
-        },
-        Ok(None) => {
+        Ok(ws) => {
+          if (ws) {
+            produce Err(BadRequest(message: "malformed headers\n"))
+          }
+
           if (string.length(of: name) == 0) {
             produce Err(BadRequest(message: "malformed headers\n"))
           }
@@ -626,25 +644,18 @@ function getHeaderFrom(headers: List<Header>, name: String): Result<Option<Strin
     [] => Ok(None),
     [h, ...rest] => match namesEqualIgnoreAsciiCase(left: h.name, right: name) {
       Err(e) => Err(e),
-      Ok(Some(nestedSeen)) => {
-        discard nestedSeen
-        produce Ok(Some(h.value))
-      },
-      Ok(None) => getHeaderFrom(headers: rest, name),
+      Ok(true) => Ok(Some(h.value)),
+      Ok(false) => getHeaderFrom(headers: rest, name),
     },
   }
 }
-function findToken(value: String, token: String): Result<Option<String>, ArithError> {
+function findToken(value: String, token: String): Result<Bool, ArithError> {
   return findTokenFrom(value, token, from: 0)
 }
-function findTokenFrom(
-  value: String,
-  token: String,
-  from: Int,
-): Result<Option<String>, ArithError> {
+function findTokenFrom(value: String, token: String, from: Int): Result<Bool, ArithError> {
   let len = string.length(of: value)
   if (from >= len) {
-    return Ok(None)
+    return Ok(false)
   }
 
   return match indexOfFrom(hay: value, needle: ",", from) {
@@ -662,8 +673,8 @@ function findTokenFrom(
         Err(e) => Err(e),
         Ok(piece) => match namesEqualIgnoreAsciiCase(left: piece, right: token) {
           Err(e) => Err(e),
-          Ok(Some(t)) => Ok(Some(t)),
-          Ok(None) => findTokenFrom(value, token, from: try at + 1),
+          Ok(true) => Ok(true),
+          Ok(false) => findTokenFrom(value, token, from: try at + 1),
         },
       }
     },
@@ -798,17 +809,11 @@ function indexOfSpaceOrTabFrom(text: String, from: Int): Result<Option<Int>, Ari
 
   return indexOfSpaceOrTabFrom(text, from: try from + 1)
 }
-function namesEqualIgnoreAsciiCase(
-  left: String,
-  right: String,
-): Result<Option<String>, ArithError> {
+function namesEqualIgnoreAsciiCase(left: String, right: String): Result<Bool, ArithError> {
   let l = try asciiLower(text: left)
   let r = try asciiLower(text: right)
-  if (l == r) {
-    return Ok(Some(left))
-  }
 
-  return Ok(None)
+  return Ok(l == r)
 }
 function asciiLower(text: String): Result<String, ArithError> {
   return asciiLowerFrom(text, from: 0, acc: "")

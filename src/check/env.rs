@@ -51,12 +51,17 @@ impl Scope {
             slot.push(b);
             return DefineValueResult::Overloaded;
         }
-        // Non-function or mixed: replace the slot (prior shadowing behavior).
+        // Same-scope rebind illegal (R-NO-REBIND); nest a scope to shadow.
+        DefineValueResult::DuplicateBinding
+    }
+
+    /// Replace value slot (ADT ctor re-assert of ambient prelude names).
+    pub fn force_define_value(&mut self, name: String, binding: ValueBinding) {
         let mut b = binding;
         b.overload_index = 0;
+        let slot = self.values.entry(name).or_default();
         slot.clear();
         slot.push(b);
-        DefineValueResult::Replaced
     }
 
     pub fn define_type(&mut self, name: String, binding: TypeBinding) {
@@ -103,8 +108,12 @@ impl Scope {
 pub enum DefineValueResult {
     Inserted,
     Overloaded,
+    /// Prior same-scope rebind path; no longer mutates the slot (R-NO-REBIND).
+    #[allow(dead_code)]
     Replaced,
     DuplicateSignature,
+    /// Name already bound in this scope (let/param/pattern); not an overload.
+    DuplicateBinding,
 }
 
 /// Rough structural equality of function schemes for duplicate-overload detection.
@@ -217,6 +226,10 @@ impl Env {
 
     pub fn define_value(&mut self, name: String, binding: ValueBinding) -> DefineValueResult {
         self.current_mut().define_value(name, binding)
+    }
+
+    pub fn force_define_value(&mut self, name: String, binding: ValueBinding) {
+        self.current_mut().force_define_value(name, binding)
     }
 
     pub fn define_type(&mut self, name: String, binding: TypeBinding) {

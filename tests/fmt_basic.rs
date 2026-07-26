@@ -103,7 +103,9 @@ fn exported_function_missing_return_warns() {
 
 #[test]
 fn propagate_on_let_root_no_warn() {
-    let src = "function f(unused: Int): Result<Int, E> {\n  let x = try g()\n  x\n}\n";
+    let src = "function f(unused: Int): Result<Int, E> {
+  unused
+\n  let x = try g()\n  x\n}\n";
     let (_, warns) = format_src(src).unwrap();
     assert!(
         !warns.iter().any(|w| w.contains("Propagation")),
@@ -240,7 +242,9 @@ fn equal_prec_parens_left_and_right_assoc() {
 
 #[test]
 fn unary_minus_non_first_block_item() {
-    let src = "function f(unused: Int): Int {\n  a\n  (-b)\n}\n";
+    let src = "function f(unused: Int): Int {
+  unused
+\n  a\n  (-b)\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert_eq!(out, src);
     assert_idempotent(src);
@@ -498,9 +502,10 @@ fn propagate_and_return_assert_operand_groups() {
     assert_eq!(out, "let x = (return a) + b\n");
     assert_idempotent("let x = (return a) + b\n");
 
-    let (out, _) = format_src("let x = (discard a) && b\n").unwrap();
-    assert_eq!(out, "let x = (discard a) && b\n");
-    assert_idempotent("let x = (discard a) && b\n");
+    // Bare identifier needs no group (was `(discard a)` before discard removal).
+    let (out, _) = format_src("let x = (a) && b\n").unwrap();
+    assert_eq!(out, "let x = a && b\n");
+    assert_idempotent("let x = (a) && b\n");
 }
 
 #[test]
@@ -543,7 +548,9 @@ fn record_lambda_clarity_depth_alias_at_496() {
         .spawn(|| {
             let inner = "(x) => { value: x }";
             let nested = format!("{}{}{}", "[".repeat(496), inner, "]".repeat(496));
-            let src = format!("function f(unused: Int): Int {{ {nested} }}\n");
+            let src = format!(
+                "function f(unused: Int): Int {{\n  unused\n  {nested}\n}}\n"
+            );
             let file = SourceFile::new(SourceFileInput {
                 id: FileId(0),
                 name: "depth.ono".into(),
@@ -788,8 +795,12 @@ fn leading_interior_trivia_retained_for_composite_groups() {
             "let x = (\n  // keep\n  () => 1\n)\n", // empty param list stays flat
         ),
         (
-            "function f(unused: Int): Int {\n  let x = (\n  // keep\n  { 1 }\n)\n  x\n}\n",
-            "function f(unused: Int): Int {\n  let x = (\n    // keep\n    { 1 }\n  )\n  x\n}\n",
+            "function f(unused: Int): Int {
+  unused
+\n  let x = (\n  // keep\n  { 1 }\n)\n  x\n}\n",
+            "function f(unused: Int): Int {
+  unused
+\n  let x = (\n    // keep\n    { 1 }\n  )\n  x\n}\n",
         ),
         (
             "let x = (\n  // keep\n  match y { _ => 1 }\n)\n",
@@ -944,7 +955,9 @@ fn grouped_leaf_and_unary_trailing_interior_comments() {
 
 #[test]
 fn record_pattern_colon_side_aware_trivia() {
-    let src = "function f(unused: Int): Int {\n  let { name: // keep\n    value } = r\n  1\n}\n";
+    let src = "function f(unused: Int): Int {
+  unused
+\n  let { name: // keep\n    value } = r\n  1\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("name:"), "{out}");
     assert!(out.contains("// keep"), "{out}");
@@ -1144,7 +1157,9 @@ fn record_lambda_depth_alias_boundaries() {
 
 #[test]
 fn block_match_extern_precloser_trivia_stays_inside() {
-    let src = "function f(unused: Int): Int {\n  1\n  // keep\n}\n";
+    let src = "function f(unused: Int): Int {
+  unused
+\n  1\n  // keep\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("1\n  // keep\n}"), "{out}");
     assert_eq!(out.matches("// keep").count(), 1, "{out}");
@@ -1224,7 +1239,9 @@ fn pattern_comma_list_trivia_owners() {
     assert_idempotent(src);
 
     // Constructor named arg with colon trivia.
-    let src = "function f(unused: Int): Int {\n  let C(name: // keep\n    y) = z\n  1\n}\n";
+    let src = "function f(unused: Int): Int {
+  unused
+\n  let C(name: // keep\n    y) = z\n  1\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("name: // keep"), "{out}");
     assert!(out.contains("y,"), "{out}");
@@ -1406,7 +1423,9 @@ fn flat_width_includes_required_parentheses() {
     // R-M2-25: return does not parenthesize full operands. A 79-scalar
     // return binary stays flat; longer bodies still break the one-item block.
     let a = "a".repeat(46);
-    let src = format!("function f(unused: Int): Int {{ return {a} + b }}\n");
+    let src = format!(
+        "function f(unused: Int): Int {{\n  unused\n  return {a} + b\n}}\n"
+    );
     let (out, _) = format_src(&src).unwrap();
     assert!(
         out.contains("return a") && !out.contains("return (a"),
@@ -1429,11 +1448,13 @@ fn flat_width_includes_required_parentheses() {
     assert_idempotent(&src);
 
     let a = "a".repeat(46);
-    let src = format!("function f(unused: Int): Int {{ discard {a} + b }}\n");
+    let src = format!(
+        "function f(unused: Int): Int {{\n  unused\n  {a} + b\n}}\n"
+    );
     let (out, _) = format_src(&src).unwrap();
     assert!(
-        out.contains("discard a") && !out.contains("discard (a"),
-        "discard operand must stay ungrouped:\n{out}"
+        out.contains("a") && !out.contains("(a"),
+        "operand must stay ungrouped:\n{out}"
     );
     assert_idempotent(&src);
 }
@@ -2126,11 +2147,11 @@ fn return_assert_no_unnecessary_operand_parens() {
     assert!(!out.contains("return (a"), "{out}");
     assert_idempotent(src);
 
-    let src = "let y = discard a == b\n";
+    let src = "let y = a == b\n";
     let (out, _) = format_src(src).unwrap();
     assert!(
-        out.contains("discard a == b"),
-        "no group around discard operand:\n{out}"
+        out.contains("a == b"),
+        "no group around operand:\n{out}"
     );
     assert_idempotent(src);
 
@@ -2146,7 +2167,9 @@ fn return_assert_no_unnecessary_operand_parens() {
 
 #[test]
 fn match_guard_and_pattern_prefix_trivia() {
-    let src = "function f(unused: Int): Int { match x {\np if //c\ntrue => 1\n} }\n";
+    let src = "function f(unused: Int): Int {
+  unused
+ match x {\np if //c\ntrue => 1\n} }\n";
     let (out, _) = format_src(src).unwrap();
     let if_kw = out.find(" if").or_else(|| out.find("\nif")).expect(&out);
     let c = out.find("//c").expect(&out);
@@ -2154,7 +2177,9 @@ fn match_guard_and_pattern_prefix_trivia() {
     assert!(if_kw < c && c < tru, "if < comment < guard:\n{out}");
     assert_idempotent(src);
 
-    let src = "function f(unused: Int): Int { match xs {\n[... // keep\nrest] => 1\n} }\n";
+    let src = "function f(unused: Int): Int {
+  unused
+ match xs {\n[... // keep\nrest] => 1\n} }\n";
     let (out, _) = format_src(src).unwrap();
     let ell = out.find("...").expect(&out);
     let keep = out.find("// keep").expect(&out);
@@ -2163,7 +2188,9 @@ fn match_guard_and_pattern_prefix_trivia() {
     assert_eq!(out.matches("// keep").count(), 1, "{out}");
     assert_idempotent(src);
 
-    let src = "function f(unused: Int): Int { match x {\nSome // keep\n(value) => 1\n} }\n";
+    let src = "function f(unused: Int): Int {
+  unused
+ match x {\nSome // keep\n(value) => 1\n} }\n";
     let (out, _) = format_src(src).unwrap();
     let some = out.find("Some").expect(&out);
     let keep = out.find("// keep").expect(&out);
@@ -2218,7 +2245,7 @@ fn side_aware_comma_on_non_expr_owners() {
     assert_idempotent(src);
 
     // Declared params.
-    let src = "function f(\n  x: Int // keep\n,\n): Int { x }\n";
+    let src = "function f(\n  x: Int // keep\n, \n): Int { x }\n";
     let (out, _) = format_src(src).unwrap();
     let keep = out.find("// keep").expect(&out);
     let comma = out[keep..].find(',').map(|i| keep + i).expect(&out);
@@ -2368,7 +2395,9 @@ fn nested_prefix_expressions_stay_unparenthesized() {
 #[test]
 fn try_keyword_survives_multibyte_comment_scalar() {
     // Prefix `try` with rocket scalars in comments (R-M3-13).
-    let src = "function f(unused: Int): Result<String, String> {\n  return try \"🚀\" // 🚀\n}\n";
+    let src = "function f(unused: Int): Result<String, String> {
+  unused
+\n  return try \"🚀\" // 🚀\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(out.contains("🚀"), "must preserve rocket bytes:\n{out}");
     assert!(out.contains("try"), "must preserve try:\n{out}");
@@ -2406,7 +2435,9 @@ fn list_comment_stays_after_bracket_inside_group() {
 fn blank_line_terminates_leading_exterior_group_attachment() {
     // A blank line is not immediate exterior adjacency; redundant parens drop
     // while the intentional blank is preserved (R-M3-9).
-    let src = "function f(unused: Int): Int {\n  // c\n\n  (1)\n}\n";
+    let src = "function f(unused: Int): Int {
+  unused
+\n  // c\n\n  (1)\n}\n";
     let (out, _) = format_src(src).unwrap();
     assert!(
         !out.contains("(1)"),
@@ -2440,9 +2471,13 @@ fn blank_line_terminates_leading_exterior_group_attachment() {
 fn eol_trivia_does_not_retain_following_expression_group() {
     // `// c` is EOL trivia of `1` (SyntaxAnchor/TriviaLineClass), not exterior
     // naming of the following group opener — drop redundant parens (R-M3-9).
-    let src = "function f(unused: Int): Int {\n  1 // c\n  (2)\n}\n";
+    let src = "function f(unused: Int): Int {
+  unused
+\n  1 // c\n  (2)\n}\n";
     let (out, _) = format_src(src).unwrap();
-    assert_eq!(out, "function f(unused: Int): Int {\n  1 // c\n  2\n}\n");
+    assert_eq!(out, "function f(unused: Int): Int {
+  unused
+\n  1 // c\n  2\n}\n");
     assert_idempotent(src);
     assert_formats_clean(src);
 
@@ -2875,7 +2910,7 @@ function listen(port: Int): Result<Int, E> {
 export function main(): Result<String, E> {
   return match listen(port: 1) {
     Ok(hit) => {
-      discard hit
+      hit
       produce Ok("listening")
     },
     Err(e) => Err(e),

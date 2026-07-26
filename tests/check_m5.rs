@@ -186,7 +186,7 @@ function f(xs: List<Int>): Int {
   return match xs {
     [] => 0,
     [x, ...rest] => {
-      discard rest
+      rest
       produce x
     },
   }
@@ -273,7 +273,7 @@ function f(o: Option<Int>): Option<Int> {
   return match o
     | None => None
     | Some(s) => match s + 1 | Ok(n) => Some(n) | Err(e) => {
-      discard e
+      e
       produce None
     }
 }
@@ -392,7 +392,7 @@ function f(x: Option<Int>): Int {
 fn e0810_function_field_not_comparable() {
     let src = r#"
 function f(unused: Int): Int {
-  discard unused
+  unused
   let handlers = { onClick: (x: Int) => 0 }
   return if (handlers == handlers) { produce 0 } else { produce 0 }
 }
@@ -409,12 +409,14 @@ function f(unused: Int): Int {
 fn e0810_task_not_comparable() {
     let src = r#"type Fail = | Fail
 
-async function work(unused: Int): Task<Int, Fail> {
-  discard unused
+async function work(unused: Int): AsyncResult<Int, Fail> {
+  unused
   return Ok(1)
 }
 
-function f(unused: Int): Int { return if (work() == work()) { produce 0 } else { produce 0 } }
+function f(unused: Int): Int {
+  unused
+ return if (work() == work()) { produce 0 } else { produce 0 } }
 "#;
     assert!(has_code(src, Code::E0810), "text:\n{}", diag_text(src));
 }
@@ -424,7 +426,7 @@ fn comparable_int_ok() {
     check_ok(
         r#"
 function f(unused: Int): Int {
-  discard unused
+  unused
   return if (1 == 2) { produce 1 } else { produce 0 }
 }
 "#,
@@ -435,7 +437,7 @@ function f(unused: Int): Int {
 fn e0410_function_must_not_return_bool() {
     let src = r#"
 function f(unused: Int): Bool {
-  discard unused
+  unused
   return true
 }
 "#;
@@ -447,7 +449,7 @@ fn e0633_equation_to_bool_rejected() {
     let src = r#"
 export type Flag = Bool
 function f(unused: Int): Flag {
-  discard unused
+  unused
   return true
 }
 "#;
@@ -480,7 +482,7 @@ fn e0410_yes_no_return_ok() {
     let src = r#"
 type YesNo = Yes | No
 function f(unused: Int): YesNo {
-  discard unused
+  unused
   return Yes
 }
 "#;
@@ -492,7 +494,7 @@ fn e0410_true_false_adt_return_ok() {
     let src = r#"
 type Flag = True | False
 function f(unused: Int): Flag {
-  discard unused
+  unused
   return True
 }
 "#;
@@ -504,7 +506,7 @@ fn e0410_on_off_return_ok() {
     let src = r#"
 type Switch = On | Off
 function f(unused: Int): Switch {
-  discard unused
+  unused
   return On
 }
 "#;
@@ -516,7 +518,7 @@ fn e0410_success_failure_return_ok() {
     let src = r#"
 type Outcome = Success | Failure
 function f(unused: Int): Outcome {
-  discard unused
+  unused
   return Success
 }
 "#;
@@ -528,7 +530,7 @@ fn e0410_domain_two_ctor_return_ok() {
     let src = r#"
 type Connection = Close | KeepAlive
 function connectionFor(unused: Int): Connection {
-  discard unused
+  unused
   return Close
 }
 "#;
@@ -546,7 +548,7 @@ function flip(of: Connection): Connection {
   return match of | Close => KeepAlive | KeepAlive => Close
 }
 function useLocal(unused: Int): String {
-  discard unused
+  unused
   let c: Connection = Close
   return label(of: flip(of: c))
 }
@@ -573,7 +575,7 @@ fn e0410_single_nullary_ok() {
     let src = r#"
 type DoneLocal = | DoneLocal
 function f(unused: Int): DoneLocal {
-  discard unused
+  unused
   return DoneLocal
 }
 "#;
@@ -586,7 +588,7 @@ fn e0410_payload_two_ctor_ok() {
     let src = r#"
 type Choice = Left(Int) | Right(Int)
 function f(unused: Int): Choice {
-  discard unused
+  unused
   return Left(1)
 }
 "#;
@@ -619,7 +621,7 @@ fn dict_string_key_ok() {
         r#"
 import { type Dict } from "ono:dict"
 function f(d: Dict<String, Int>): Int {
-  discard d
+  d
   return 0
 }
 "#,
@@ -745,12 +747,12 @@ fn arith_overload_two_signatures_same_module() {
 export type Money = Money(cents: Int)
 
 export function add(left: Money, right: Money): Result<Money, ArithError> {
-  discard right
+  right
   return Ok(left)
 }
 
 export function add(left: Money, right: Int): Result<Money, ArithError> {
-  discard right
+  right
   return Ok(left)
 }
 
@@ -797,7 +799,7 @@ fn template_to_string_set_ok() {
     check_ok(
         r#"
 function f(unused: Int): String {
-  discard unused
+  unused
   let n = 1
   let b = true
   let s = "x"
@@ -813,13 +815,13 @@ fn custom_template_tag_ok() {
     check_ok(
         r#"
 function sql(parts: List<String>, holes: List<String>): String {
-  discard parts
-  discard holes
+  parts
+  holes
   return "query"
 }
 
 function f(unused: Int): String {
-  discard unused
+  unused
   return sql`select ${"x"}`
 }
 "#,
@@ -873,7 +875,7 @@ fn main_task_ok() {
     check_ok(
         r#"type Fail = | Fail
 
-export async function main(): Task<Int, Fail> { return Ok(0) }
+export async function main(): AsyncResult<Int, Fail> { return Ok(0) }
 "#,
     );
 }
@@ -885,7 +887,7 @@ fn e0840_try_outside_result_function() {
     let src = r#"type Fail = | Fail
 
 function f(unused: Int): Int {
-  discard unused
+  unused
   let r: Result<Int, Fail> = Ok(1)
   return try r
 }
@@ -898,7 +900,7 @@ fn e0840_try_inside_lambda() {
     let src = r#"type Fail = | Fail
 
 function f(unused: Int): Result<Int, Fail> {
-  discard unused
+  unused
   let g = () => {
     let r: Result<Int, Fail> = Ok(1)
     try r
@@ -915,7 +917,7 @@ fn try_in_result_function_ok() {
         r#"type Fail = | Fail
 
 function f(unused: Int): Result<Int, Fail> {
-  discard unused
+  unused
   let r: Result<Int, Fail> = Ok(1)
   return Ok(try r)
 }
@@ -927,7 +929,7 @@ function f(unused: Int): Result<Int, Fail> {
 fn e0841_return_type_mismatch() {
     let src = r#"
 function f(unused: Int): Int {
-  discard unused
+  unused
   return "no"
 }
 "#;
@@ -938,7 +940,7 @@ function f(unused: Int): Int {
 fn e0841_return_inside_lambda() {
     let src = r#"
 function f(unused: Int): Int {
-  discard unused
+  unused
   let g = () => { return 1 }
   return g()
 }
@@ -950,13 +952,13 @@ function f(unused: Int): Int {
 fn await_outside_async_fails() {
     let src = r#"type Fail = | Fail
 
-async function work(unused: Int): Task<Int, Fail> {
-  discard unused
+async function work(unused: Int): AsyncResult<Int, Fail> {
+  unused
   return Ok(1)
 }
 
 function f(unused: Int): Result<Int, Fail> {
-  discard unused
+  unused
   return await work()
 }
 "#;
@@ -968,13 +970,13 @@ fn await_in_async_yields_result() {
     check_ok(
         r#"type Fail = | Fail
 
-async function work(unused: Int): Task<Int, Fail> {
-  discard unused
+async function work(unused: Int): AsyncResult<Int, Fail> {
+  unused
   return Ok(1)
 }
 
-async function f(unused: Int): Task<Int, Fail> {
-  discard unused
+async function f(unused: Int): AsyncResult<Int, Fail> {
+  unused
   let r = await work(unused: 0)
   return r
 }
@@ -987,8 +989,8 @@ fn async_body_is_result_not_task() {
     check_ok(
         r#"type Fail = | Fail
 
-async function f(unused: Int): Task<Int, Fail> {
-  discard unused
+async function f(unused: Int): AsyncResult<Int, Fail> {
+  unused
   return Ok(1)
 }
 "#,
@@ -1049,7 +1051,7 @@ export function main(): Int { return 0 }
 fn e0416_scalar_result_error() {
     let src = r#"
 function f(unused: Int): Result<Int, String> {
-  discard unused
+  unused
   return Ok(0)
 }
 "#;
@@ -1059,8 +1061,8 @@ function f(unused: Int): Result<Int, String> {
 #[test]
 fn e0416_scalar_task_error() {
     let src = r#"
-async function f(unused: Int): Task<Int, String> {
-  discard unused
+async function f(unused: Int): AsyncResult<Int, String> {
+  unused
   return Ok(0)
 }
 "#;
@@ -1073,7 +1075,7 @@ fn e0416_adt_error_ok() {
         r#"
 type Fail = | Fail
 function f(unused: Int): Result<Int, Fail> {
-  discard unused
+  unused
   return Ok(0)
 }
 "#,

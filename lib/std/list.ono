@@ -10,27 +10,24 @@ export function prepend<T>(item: T, onto: List<T>): List<T> {
   return rawPrepend(item, onto)
 }
 
+/// Unary view — `of` reads as "head of list" / "length of list".
 export function head<T>(of: List<T>): Option<T> {
   return match of {
     [] => None,
-    [x, ...xs] => {
-      discard xs
-      produce Some(x)
-    },
+    [x, ..._] => Some(x),
   }
 }
 
 export function length<T>(of: List<T>): Result<Int, ArithError> {
-  return lengthGo(of, acc: 0)
+  return lengthGo(rest: of, acc: 0)
 }
 
-function lengthGo<T>(of: List<T>, acc: Int): Result<Int, ArithError> {
-  return match of {
+function lengthGo<T>(rest: List<T>, acc: Int): Result<Int, ArithError> {
+  return match rest {
     [] => Ok(acc),
-    [x, ...xs] => {
-      discard x
+    [_, ...xs] => {
       let next = try acc + 1
-      produce lengthGo(of: xs, acc: next)
+      produce lengthGo(rest: xs, acc: next)
     },
   }
 }
@@ -43,29 +40,30 @@ export function append<T>(item: T, onto: List<T>): List<T> {
 }
 
 export function reverse<T>(of: List<T>): List<T> {
-  return reverseGo(of, acc: [])
+  return reverseGo(rest: of, acc: [])
 }
 
-function reverseGo<T>(of: List<T>, acc: List<T>): List<T> {
-  return match of {
+function reverseGo<T>(rest: List<T>, acc: List<T>): List<T> {
+  return match rest {
     [] => acc,
-    [x, ...xs] => reverseGo(of: xs, acc: prepend(item: x, onto: acc)),
+    [x, ...xs] => reverseGo(rest: xs, acc: prepend(item: x, onto: acc)),
   }
 }
 
-export function map<T, U>(of: List<T>, transform: (T) => U): List<U> {
-  return match of {
+/// Traversal — `over` matches `fold(over: …)`.
+export function map<T, U>(over: List<T>, transform: (T) => U): List<U> {
+  return match over {
     [] => [],
-    [x, ...xs] => prepend(item: transform(x), onto: map(of: xs, transform)),
+    [x, ...xs] => prepend(item: transform(x), onto: map(over: xs, transform)),
   }
 }
 
 /// Keep elements for which `where` returns `Keep` (does not transform).
-export function filter<T>(of: List<T>, where: (T) => Filter): List<T> {
-  return match of {
+export function filter<T>(over: List<T>, where: (T) => Filter): List<T> {
+  return match over {
     [] => [],
     [x, ...xs] => {
-      let rest = filter(of: xs, where)
+      let rest = filter(over: xs, where)
       produce match where(x) | Drop => rest | Keep => prepend(item: x, onto: rest)
     },
   }
@@ -80,22 +78,44 @@ export function fold<T, A>(over: List<T>, from: A, with: (A, T) => A): A {
 
 /// First element equal to `item` under `==`, if any.
 /// Presence checks use Option `toBool`: `if (find(...)) { … }` (R-TOBOOL).
-export function find<T>(of: List<T>, item: T): Option<T> {
+export function find<T>(in: List<T>, item: T): Option<T> {
+  return match in {
+    [] => None,
+    [x, ...xs] => x == item ? Some(x) : find(in: xs, item),
+  }
+}
+
+/// Rest after the first element, if any.
+export function tail<T>(of: List<T>): Option<List<T>> {
   return match of {
     [] => None,
-    [x, ...xs] => x == item ? Some(x) : find(of: xs, item),
+    [_, ...xs] => Some(xs),
+  }
+}
+
+/// Last element, if any.
+export function last<T>(of: List<T>): Option<T> {
+  return head(of: reverse(of))
+}
+
+/// All elements except the last (empty stays empty).
+export function dropLast<T>(of: List<T>): List<T> {
+  return match of {
+    [] => [],
+    [_] => [],
+    [h, ...rest] => prepend(item: h, onto: dropLast(of: rest)),
   }
 }
 
 /// Stable merge sort. `by` returns `Ordering` (e.g. `string.compare`).
-export function sort<T>(of: List<T>, by: (T, T) => Ordering): List<T> {
-  return match of {
+export function sort<T>(over: List<T>, by: (T, T) => Ordering): List<T> {
+  return match over {
     [] => [],
     [x] => [x],
     _ => {
-      let parts = splitHalf(of, left: [], right: [], toLeft: true)
-      let leftSorted = sort(of: parts.left, by)
-      let rightSorted = sort(of: parts.right, by)
+      let parts = splitHalf(rest: over, left: [], right: [], toLeft: true)
+      let leftSorted = sort(over: parts.left, by)
+      let rightSorted = sort(over: parts.right, by)
 
       produce merge(left: leftSorted, right: rightSorted, by)
     },
@@ -104,15 +124,15 @@ export function sort<T>(of: List<T>, by: (T, T) => Ordering): List<T> {
 
 type Split<T> = Split(left: List<T>, right: List<T>)
 
-function splitHalf<T>(of: List<T>, left: List<T>, right: List<T>, toLeft: Bool): Split<T> {
-  return match of {
+function splitHalf<T>(rest: List<T>, left: List<T>, right: List<T>, toLeft: Bool): Split<T> {
+  return match rest {
     [] => Split(left: reverse(of: left), right: reverse(of: right)),
     [x, ...xs] => {
       if (toLeft) {
-        produce splitHalf(of: xs, left: prepend(item: x, onto: left), right, toLeft: false)
+        produce splitHalf(rest: xs, left: prepend(item: x, onto: left), right, toLeft: false)
       }
 
-      produce splitHalf(of: xs, left, right: prepend(item: x, onto: right), toLeft: true)
+      produce splitHalf(rest: xs, left, right: prepend(item: x, onto: right), toLeft: true)
     },
   }
 }

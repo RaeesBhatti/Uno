@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 /// Where `base[index]` should lower.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexTarget {
-    /// `record.get(of, key)` — language record, key is String.
+    /// `record.get(record, key)` — language record, key is String.
     RecordGet,
-    /// `dict.get(of, key)` — package Dict; `module` is the Dict type's home.
+    /// `dict.get(dict, key)` — package Dict; `module` is the Dict type's home.
     DictGet { module: String },
 }
 

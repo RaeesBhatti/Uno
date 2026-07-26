@@ -8,10 +8,7 @@ export function map<T, U>(of: Option<T>, transform: (T) => U): Option<U> {
 /// `Some` is true; `None` is false.
 export function toBool<T>(of: Option<T>): Bool {
   return match of {
-    Some(hit) => {
-      discard hit
-      produce true
-    },
+    Some(_) => true,
     None => false,
   }
 }

@@ -8,8 +8,8 @@
 pub const OPTION_MODULE: &str = "std/option";
 /// Portable package that owns `Result` / `Ok` / `Err`.
 pub const RESULT_MODULE: &str = "std/result";
-/// Portable package that owns `Task` (async/await).
-pub const TASK_MODULE: &str = "std/task";
+/// Portable package that owns `AsyncResult` (async/await).
+pub const ASYNC_RESULT_MODULE: &str = "std/asyncresult";
 /// Portable package that owns list **functions**; list **type** is language-shaped.
 pub const LIST_MODULE: &str = "std/list";
 /// Portable package that owns `Decoder`.
@@ -21,7 +21,7 @@ pub const BYTES_MODULE: &str = "std/bytes";
 pub fn is_std_intrinsic_type_name(name: &str) -> bool {
     matches!(
         name,
-        "Option" | "Result" | "Task" | "List" | "Decoder" | "Bytes"
+        "Option" | "Result" | "AsyncResult" | "List" | "Decoder" | "Bytes"
     )
 }
 
@@ -30,7 +30,7 @@ pub fn module_for_intrinsic_type(name: &str) -> Option<&'static str> {
     match name {
         "Option" => Some(OPTION_MODULE),
         "Result" => Some(RESULT_MODULE),
-        "Task" => Some(TASK_MODULE),
+        "AsyncResult" => Some(ASYNC_RESULT_MODULE),
         "List" => Some(LIST_MODULE),
         "Decoder" => Some(DECODE_MODULE),
         "Bytes" => Some(BYTES_MODULE),

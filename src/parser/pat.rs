@@ -403,6 +403,13 @@ impl<'a> Parser<'a> {
     /// classes). Anything else → E0011 naming the three admissible forms.
     pub(crate) fn let_lhs(&mut self) -> PResult<LetLhs> {
         match &self.peek().kind {
+            TokenKind::Underscore => {
+                let tok = self.bump();
+                Ok(LetLhs::Name(crate::ast::LowerName {
+                    name: "_".into(),
+                    span: tok.span,
+                }))
+            }
             TokenKind::LowerIdent(_) => {
                 let name = self.expect_lower("as a let binding")?;
                 Ok(LetLhs::Name(name))

@@ -1,7 +1,7 @@
 type Fail = | Fail
 
 function f(unused: Int): Int {
-  discard unused
+  unused
   let r: Result<Int, Fail> = Ok(1)
   return try r
 }

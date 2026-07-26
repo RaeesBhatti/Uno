@@ -57,7 +57,7 @@ node lib/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
 ```
 
 `run_main.mjs` imports the module and awaits exported `main()` when present.
-`Task` values are Promises of Result-shaped objects; domain errors resolve as
+`AsyncResult` values are Promises of Result-shaped objects; domain errors resolve as
 `Err`, never as JS rejections.
 
 Set `ONO_RUNTIME` to override where the compiler finds the runtime tree

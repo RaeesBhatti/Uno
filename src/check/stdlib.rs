@@ -1,6 +1,6 @@
 //! Portable `ono:*` packages load from `lib/std/*.ono` (R-STD-ONO).
 //!
-//! **R-STD-INTRINSIC:** syntax-wired types (`Option`, `Result`, `Task`, `List`)
+//! **R-STD-INTRINSIC:** syntax-wired types (`Option`, `Result`, `AsyncResult`, `List`)
 //! are re-exported into the root scope with `home_module` = their std package
 //! id (same identity as the package, not a parallel definition).
 //! `Decoder` / `Dict` / `Set` are normal packages — authors import them.
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use super::env::{
     CtorBinding, CtorBindingKind, ModuleBinding, TypeBinding, TypeBindingKind, ValueBinding,
 };
-use super::intrinsics::{LIST_MODULE, OPTION_MODULE, RESULT_MODULE, TASK_MODULE};
+use super::intrinsics::{LIST_MODULE, OPTION_MODULE, RESULT_MODULE, ASYNC_RESULT_MODULE};
 use super::ty::Type;
 
 /// Residual signature-only packages (empty after R-STD-ONO).
@@ -24,7 +24,7 @@ fn t_param(name: &str) -> Type {
 
 /// Names available in every module without an import.
 ///
-/// Scalars and list syntax; plus `Option` / `Result` / `Task` (and their
+/// Scalars and list syntax; plus `Option` / `Result` / `AsyncResult` (and their
 /// constructors) so `try`, `await`, and option operators work out of the box.
 /// Package types such as `Dict` and `Decoder` are not listed here.
 pub fn install_prelude(
@@ -60,12 +60,12 @@ pub fn install_prelude(
         },
     );
 
-    // Option / Result / Task: std package identity, re-exported for zero-import
+    // Option / Result / AsyncResult: std package identity, re-exported for zero-import
     // use with `try` / `await` / `?.` / patterns.
     for (name, home, generics) in [
         ("Option", OPTION_MODULE, vec!["T".into()]),
         ("Result", RESULT_MODULE, vec!["T".into(), "E".into()]),
-        ("Task", TASK_MODULE, vec!["T".into(), "E".into()]),
+        ("AsyncResult", ASYNC_RESULT_MODULE, vec!["T".into(), "E".into()]),
     ] {
         types.insert(
             name.into(),

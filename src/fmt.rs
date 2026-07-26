@@ -716,8 +716,7 @@ fn first_expr_difference(left: &Expr, right: &Expr, path: &str) -> Option<String
         | (ExprKind::Return(a), ExprKind::Return(b))
         | (ExprKind::Produce(a), ExprKind::Produce(b))
         | (ExprKind::Panic(a), ExprKind::Panic(b))
-        | (ExprKind::Inspect(a), ExprKind::Inspect(b))
-        | (ExprKind::Discard(a), ExprKind::Discard(b)) => {
+        | (ExprKind::Inspect(a), ExprKind::Inspect(b)) => {
             first_expr_difference(a, b, &format!("{path}.inner"))
         }
         (ExprKind::Field { base: b1, name: n1 }, ExprKind::Field { base: b2, name: n2 })
@@ -858,7 +857,6 @@ fn expr_kind_name(k: &ExprKind) -> &'static str {
         ExprKind::Produce(_) => "Produce",
         ExprKind::Panic(_) => "Panic",
         ExprKind::Inspect(_) => "Inspect",
-        ExprKind::Discard(_) => "Discard",
         ExprKind::Lambda { .. } => "Lambda",
         ExprKind::Block(_) => "Block",
         ExprKind::If(_) => "If",
@@ -1122,8 +1120,7 @@ fn collect_expr_carriers(
         | ExprKind::Return(base)
         | ExprKind::Produce(base)
         | ExprKind::Panic(base)
-        | ExprKind::Inspect(base)
-        | ExprKind::Discard(base) => collect_expr_carriers(text, base, tokens, out),
+        | ExprKind::Inspect(base) => collect_expr_carriers(text, base, tokens, out),
         ExprKind::Index { base, index } => {
             collect_expr_carriers(text, base, tokens, out);
             collect_expr_carriers(text, index, tokens, out);
@@ -1971,8 +1968,7 @@ fn direct_child_expr_spans(expr: &Expr) -> Vec<(u32, u32)> {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Inspect(operand)
-        | ExprKind::Discard(operand) => push(operand),
+        | ExprKind::Inspect(operand) => push(operand),
         ExprKind::Call { callee, args } => {
             push(callee);
             for a in args {
@@ -2561,8 +2557,7 @@ fn collect_expr_landmarks(
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Inspect(operand)
-        | ExprKind::Discard(operand) => {
+        | ExprKind::Inspect(operand) => {
             collect_expr_landmarks(
                 text,
                 operand,
@@ -2919,8 +2914,7 @@ fn walk_expr_warnings(
         | ExprKind::Return(base)
         | ExprKind::Produce(base)
         | ExprKind::Panic(base)
-        | ExprKind::Inspect(base)
-        | ExprKind::Discard(base) => {
+        | ExprKind::Inspect(base) => {
             walk_expr_warnings(base, sites, WarningExprRoot::Other, tokens)
         }
         ExprKind::Index { base, index } => {

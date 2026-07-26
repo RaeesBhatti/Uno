@@ -27,7 +27,7 @@ mod to_string;
 mod ty;
 
 pub use intrinsics::{
-    BYTES_MODULE, DECODE_MODULE, LIST_MODULE, OPTION_MODULE, RESULT_MODULE, TASK_MODULE,
+    BYTES_MODULE, DECODE_MODULE, LIST_MODULE, OPTION_MODULE, RESULT_MODULE, ASYNC_RESULT_MODULE,
     is_std_intrinsic_type_name, module_for_intrinsic_type,
 };
 

@@ -46,7 +46,6 @@
   "test"
   "panic"
   "inspect"
-  "discard"
 ] @keyword
 
 [
@@ -73,7 +72,6 @@
   "async"
   "await"
   "try"
-  "discard"
 ] @keyword.control
 
 [
@@ -154,16 +152,16 @@
 (type_arguments (type_constructor name: (type_identifier) @type))
 (type_arguments (type_constructor name: (type_identifier) @type.builtin
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|AsyncResult|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
 (parameter type: (type_constructor name: (type_identifier) @type))
 (parameter type: (type_constructor name: (type_identifier) @type.builtin
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|AsyncResult|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
 (lambda_parameter type: (type_constructor name: (type_identifier) @type))
 (function_declaration return_type: (type_constructor name: (type_identifier) @type))
 (function_declaration return_type: (type_constructor name: (type_identifier) @type.builtin
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|AsyncResult|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
 (extern_function return_type: (type_constructor name: (type_identifier) @type))
 (let_declaration type: (type_constructor name: (type_identifier) @type))
 (let_statement type: (type_constructor name: (type_identifier) @type))
@@ -177,7 +175,7 @@
 (type_constructor) @type
 ((type_constructor name: (type_identifier) @type.builtin)
   (#match? @type.builtin
-    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|Task|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$"))
+    "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|AsyncResult|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$"))
 
 ; Abstract / alias equation RHS often a type_constructor already covered.
 ; Generic params on functions: function f<T>

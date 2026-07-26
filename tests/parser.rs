@@ -231,7 +231,6 @@ fn expr_contains_record(e: &Expr) -> bool {
         | ExprKind::Return(inner)
         | ExprKind::Panic(inner)
         | ExprKind::Inspect(inner)
-        | ExprKind::Discard(inner)
         | ExprKind::Unary { operand: inner, .. } => expr_contains_record(inner),
         ExprKind::Binary { lhs, rhs, .. } => expr_contains_record(lhs) || expr_contains_record(rhs),
         ExprKind::Lambda { body, .. } => expr_contains_record(body),
@@ -277,7 +276,6 @@ fn expr_contains_template_with_hole(e: &Expr) -> bool {
         | ExprKind::Return(inner)
         | ExprKind::Panic(inner)
         | ExprKind::Inspect(inner)
-        | ExprKind::Discard(inner)
         | ExprKind::Unary { operand: inner, .. } => expr_contains_template_with_hole(inner),
         ExprKind::Binary { lhs, rhs, .. } => {
             expr_contains_template_with_hole(lhs) || expr_contains_template_with_hole(rhs)

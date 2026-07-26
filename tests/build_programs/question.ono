@@ -17,7 +17,7 @@ function pipeline(flag: Bool): Result<Int, Fail> {
   return match x + 1 {
     Ok(v) => Ok(v),
     Err(e) => {
-      discard e
+      e
       produce Err(ArithFail)
     },
   }

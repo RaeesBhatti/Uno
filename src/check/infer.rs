@@ -13,7 +13,8 @@ use super::arith_overload::{self, ArithOpTarget, ArithOpTargets};
 use super::call::{CallProtocol, CallProtocols};
 use super::comparable;
 use super::env::{
-    CtorBinding, CtorBindingKind, Env, ModuleBinding, TypeBinding, TypeBindingKind, ValueBinding,
+    CtorBinding, CtorBindingKind, DefineValueResult, Env, ModuleBinding, TypeBinding,
+    TypeBindingKind, ValueBinding,
 };
 use super::error;
 use super::pattern_util::{
@@ -70,9 +71,9 @@ pub struct Checker<'a> {
     /// Expression-key braces typed as Dict (not default Record).
     pub dict_lit_as_dict: DictLitAsDict,
     pub builtins: &'a HashMap<String, ModuleBinding>,
-    /// Expected error type for `?` propagation (from enclosing Result/Task).
+    /// Expected error type for `?` propagation (from enclosing Result/AsyncResult).
     pub prop_err: Option<Type>,
-    /// Expected return type for `return` (function payload; Task peeled for async).
+    /// Expected return type for `return` (function payload; AsyncResult peeled for async).
     pub return_ty: Option<Type>,
     /// Stack of produce frames for **value regions** (R-PRODUCE / B1).
     /// Value regions: match-arm `{…}`, standalone value `{…}`, value-`if`/`else`
@@ -438,6 +439,18 @@ impl<'a> Checker<'a> {
         self.record_type_at(span, ty, Some(name.to_string()));
     }
 
+    fn define_value_at(&mut self, name: String, span: Span, binding: ValueBinding) -> DefineValueResult {
+        // `_` is not a real binding (R-RELEVANT / R-NO-REBIND exempt).
+        if name == "_" {
+            return DefineValueResult::Inserted;
+        }
+        let r = self.env.define_value(name.clone(), binding);
+        if r == DefineValueResult::DuplicateBinding {
+            self.emit(error::e0417_duplicate_binding(span, &name));
+        }
+        r
+    }
+
     /// Snapshot type entries with current substitutions applied (end of check).
     /// Free unification vars are polished to `T`/`U`/… for IDE display.
     fn finalize_type_info(&self) -> TypeInfo {
@@ -546,7 +559,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Language scalars (R-RESULT-ERR): not valid as `Result`/`Task` error types.
+    /// Language scalars (R-RESULT-ERR): not valid as `Result`/`AsyncResult` error types.
     fn is_language_scalar(&self, ty: &Type) -> bool {
         let ty = self.expand(&self.prune(ty));
         matches!(
@@ -564,7 +577,7 @@ impl<'a> Checker<'a> {
         )
     }
 
-    /// R-RESULT-ERR: reject scalar `E` in `Result<T, E>` / `Task<T, E>`.
+    /// R-RESULT-ERR: reject scalar `E` in `Result<T, E>` / `AsyncResult<T, E>`.
     fn reject_scalar_result_error(&mut self, span: Span, wrapper: &str, err: &Type) {
         let err = self.prune(err);
         // Generics / unsolved vars are not yet concrete scalars.
@@ -686,7 +699,7 @@ impl<'a> Checker<'a> {
                                         .unwrap_or_else(|| self.unifier.fresh_var());
                                     Type::list(inner)
                                 }
-                                "Task" => {
+                                "AsyncResult" => {
                                     let ok = resolved_args
                                         .first()
                                         .cloned()
@@ -695,8 +708,8 @@ impl<'a> Checker<'a> {
                                         .get(1)
                                         .cloned()
                                         .unwrap_or_else(|| self.unifier.fresh_var());
-                                    self.reject_scalar_result_error(te.span, "Task", &err);
-                                    Type::task(ok, err)
+                                    self.reject_scalar_result_error(te.span, "AsyncResult", &err);
+                                    Type::async_result(ok, err)
                                 }
                                 // Decoder lives in `ono:decode` (import), not the prelude.
                                 other => Type::Named {
@@ -880,7 +893,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_main_shape(&mut self, f: &FunctionDecl) {
-        // §8.5 / R-NO-DONE: exported main is () => T | () => Result<T, E> | () => Task<T, E>
+        // §8.5 / R-NO-DONE: exported main is () => T | () => Result<T, E> | () => AsyncResult<T, E>
         // for any success payload T (no ambient unit / Done).
         if !f.params.is_empty() {
             let params: Vec<Type> = f.params.iter().map(|_| self.unifier.fresh_var()).collect();
@@ -904,7 +917,7 @@ impl<'a> Checker<'a> {
         };
         let ok = match &ret {
             Type::Named { name, args, .. } if name == "Result" && args.len() == 2 => !f.is_async,
-            Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => f.is_async,
+            Type::Named { name, args, .. } if name == "AsyncResult" && args.len() == 2 => f.is_async,
             _ => !f.is_async,
         };
         if !ok {
@@ -979,8 +992,9 @@ impl<'a> Checker<'a> {
                                 if let Some(cb) = mod_bind.ctor_exports.get(&n.name) {
                                     self.env.define_ctor(n.name.clone(), cb.clone());
                                     // Constructors are also values.
-                                    self.env.define_value(
+                                    self.define_value_at(
                                         n.name.clone(),
+                                        n.span,
                                         ValueBinding {
                                             ty: match &cb.kind {
                                                 CtorBindingKind::Nullary => cb.result.clone(),
@@ -1137,7 +1151,8 @@ impl<'a> Checker<'a> {
                     protocol: protocol.clone(),
                 },
             );
-            self.env.define_value(
+            // Force: ambient prelude may already install these (e.g. ArithError).
+            self.env.force_define_value(
                 ctor_ast.name.name.clone(),
                 ValueBinding {
                     ty: value_ty,
@@ -1257,13 +1272,13 @@ impl<'a> Checker<'a> {
         } else {
             self.unifier.fresh_var()
         };
-        // §8.1: async functions return Task<T, E>.
+        // §8.1: async functions return AsyncResult<T, E>.
         let ret = if f.is_async {
             match self.prune(&ret) {
-                Type::Named { name, .. } if name == "Task" => ret,
+                Type::Named { name, .. } if name == "AsyncResult" => ret,
                 other => {
                     if f.return_type.is_none() {
-                        Type::task(other, self.unifier.fresh_var())
+                        Type::async_result(other, self.unifier.fresh_var())
                     } else {
                         self.emit(Diagnostic {
                             code: Code::E0401,
@@ -1273,14 +1288,14 @@ impl<'a> Checker<'a> {
                                 .map(|t| t.span)
                                 .unwrap_or(f.name.span),
                             message: format!(
-                                "async function must return `Task<_, _>`, found `{other}`"
+                                "async function must return `AsyncResult<_, _>`, found `{other}`"
                             ),
                             hint: Some(
-                                "write `async function f(…): Task<T, E>` and produce `Result<T, E>` in the body (§8.1)"
+                                "write `async function f(…): AsyncResult<T, E>` and produce `Result<T, E>` in the body (§8.1)"
                                     .into(),
                             ),
                         });
-                        Type::task(other, self.unifier.fresh_var())
+                        Type::async_result(other, self.unifier.fresh_var())
                     }
                 }
             }
@@ -1288,7 +1303,7 @@ impl<'a> Checker<'a> {
             ret
         };
         // R-NO-PROP: declared function result must not be pure Bool / Bool-equation abstract.
-        // Wrappers (Result/Task/Option) are fine even if a payload is Bool.
+        // Wrappers (Result/AsyncResult/Option) are fine even if a payload is Bool.
         {
             let span = f
                 .return_type
@@ -1309,8 +1324,9 @@ impl<'a> Checker<'a> {
         let protocol = CallProtocol::new(labels, param_types.clone(), ret.clone(), true);
         let ty = protocol.positional_function_type();
         self.record_binding(f.name.span, &f.name.name, &ty);
-        let def = self.env.define_value(
+        let def = self.define_value_at(
             f.name.name.clone(),
+            f.name.span,
             ValueBinding {
                 ty,
                 protocol: Some(protocol),
@@ -1318,7 +1334,7 @@ impl<'a> Checker<'a> {
                 overload_index: 0,
             },
         );
-        if def == super::env::DefineValueResult::DuplicateSignature {
+        if def == DefineValueResult::DuplicateSignature {
             self.emit(Diagnostic {
                 code: Code::E0300,
                 span: f.name.span,
@@ -1380,8 +1396,9 @@ impl<'a> Checker<'a> {
             let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
             self.record_binding(name_span, &name, &ty);
             // Nullary externs are allowed (host kernels / decoder constants).
-            self.env.define_value(
-                name,
+            self.define_value_at(
+                name.clone(),
+                name_span,
                 ValueBinding {
                     ty,
                     protocol: Some(protocol),
@@ -1426,8 +1443,9 @@ impl<'a> Checker<'a> {
             self.emit(error::e0632_record_public_api(l.name.span));
         }
         self.record_binding(l.name.span, &l.name.name, &ty);
-        self.env.define_value(
+        self.define_value_at(
             l.name.name.clone(),
+            l.name.span,
             ValueBinding {
                 ty,
                 protocol: None,
@@ -1486,8 +1504,9 @@ impl<'a> Checker<'a> {
         if let Some(proto) = &binding.protocol {
             for (param, ty) in f.params.iter().zip(proto.param_types.iter()) {
                 self.record_binding(param.label.span, &param.label.name, ty);
-                self.env.define_value(
+                self.define_value_at(
                     param.label.name.clone(),
+                    param.label.span,
                     ValueBinding {
                         ty: ty.clone(),
                         protocol: None,
@@ -1499,7 +1518,7 @@ impl<'a> Checker<'a> {
             // `return e` expects the body payload type (Result for async, declared otherwise).
             let body_payload = if f.is_async {
                 match self.prune(&proto.return_type) {
-                    Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
+                    Type::Named { name, args, .. } if name == "AsyncResult" && args.len() == 2 => {
                         Type::result(args[0].clone(), args[1].clone())
                     }
                     other => other,
@@ -1508,12 +1527,12 @@ impl<'a> Checker<'a> {
                 proto.return_type.clone()
             };
             self.return_ty = Some(body_payload.clone());
-            // Set prop_err from Result/Task return (§7.2).
+            // Set prop_err from Result/AsyncResult return (§7.2).
             self.prop_err = match self.prune(&proto.return_type) {
                 Type::Named { name, args, .. } if name == "Result" && args.len() == 2 => {
                     Some(args[1].clone())
                 }
-                Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
+                Type::Named { name, args, .. } if name == "AsyncResult" && args.len() == 2 => {
                     Some(args[1].clone())
                 }
                 _ => None,
@@ -1658,8 +1677,9 @@ impl<'a> Checker<'a> {
                                 });
                             }
                             self.record_binding(p.name.span, &p.name.name, &pty);
-                            self.env.define_value(
+                            self.define_value_at(
                                 p.name.name.clone(),
+                                p.name.span,
                                 ValueBinding {
                                     ty: pty,
                                     protocol: None,
@@ -1986,10 +2006,6 @@ impl<'a> Checker<'a> {
                 let _ = self.synth_expr(inner);
                 Type::String
             }
-            ExprKind::Discard(inner) => {
-                let _ = self.synth_expr(inner);
-                Type::Void
-            }
             ExprKind::Record(items) => self.synth_record(expr.span, items),
             ExprKind::DictLit(entries) => self.synth_dict_lit(expr.span, entries),
             ExprKind::List(elems) => self.synth_list(expr.span, elems),
@@ -2198,13 +2214,15 @@ impl<'a> Checker<'a> {
             return None;
         }
 
-        let mut of_expr: Option<&Expr> = None;
+        let mut record_expr: Option<&Expr> = None;
         let mut key_expr: Option<&Expr> = None;
         for arg in args {
             match arg {
-                Arg::Labeled { label, value } if label.name == "of" => of_expr = Some(value),
+                Arg::Labeled { label, value } if label.name == "record" => {
+                    record_expr = Some(value)
+                }
                 Arg::Labeled { label, value } if label.name == "key" => key_expr = Some(value),
-                Arg::Bare(e) if of_expr.is_none() => of_expr = Some(e),
+                Arg::Bare(e) if record_expr.is_none() => record_expr = Some(e),
                 Arg::Bare(e) if key_expr.is_none() => key_expr = Some(e),
                 Arg::Labeled { label, .. } => {
                     self.emit(error::wrong_label(label.span, &label.name, "record method"));
@@ -2220,26 +2238,26 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
-        let (Some(of_e), Some(key_e)) = (of_expr, key_expr) else {
+        let (Some(rec_e), Some(key_e)) = (record_expr, key_expr) else {
             self.emit(Diagnostic {
                 code: Code::E0401,
                 span,
-                message: format!("`record.{method}` requires labels `of` and `key`"),
+                message: format!("`record.{method}` requires labels `record` and `key`"),
                 hint: None,
             });
             return Some(self.unifier.fresh_var());
         };
 
-        let of_ty = self.synth_expr(of_e);
-        let of_ty = self.expand(&of_ty);
-        let of_ty = self.prune(&of_ty);
-        let Type::Record(fields) = of_ty else {
+        let rec_ty = self.synth_expr(rec_e);
+        let rec_ty = self.expand(&rec_ty);
+        let rec_ty = self.prune(&rec_ty);
+        let Type::Record(fields) = rec_ty else {
             self.emit(Diagnostic {
                 code: Code::E0401,
-                span: of_e.span,
+                span: rec_e.span,
                 message: format!(
                     "`record.{method}` requires a record, found `{}`",
-                    self.prune(&of_ty)
+                    self.prune(&rec_ty)
                 ),
                 hint: Some("use static `.field` access, or `Dict` for open maps".into()),
             });
@@ -2272,7 +2290,7 @@ impl<'a> Checker<'a> {
             }
         };
         let proto = CallProtocol::new(
-            vec!["of".into(), "key".into()],
+            vec!["record".into(), "key".into()],
             vec![Type::Record(fields), key_ty],
             ret_ty.clone(),
             true,
@@ -2547,8 +2565,8 @@ impl<'a> Checker<'a> {
         // Resolve callee + optional protocol.
         let (callee_ty, protocol) = self.resolve_callee(callee);
 
-        // R-RECORD-INDEX: `record.has` / `record.get` need record-shaped `of`
-        // and (for get) a uniform field value type — not free type params alone.
+        // R-RECORD-INDEX: `record.has` / `record.get` need a record-shaped
+        // `record:` arg and (for get) a uniform field value type.
         if let Some(ret) = self.synth_record_package_call(span, callee, args) {
             return ret;
         }
@@ -2907,8 +2925,9 @@ impl<'a> Checker<'a> {
                 });
             }
             self.record_binding(p.name.span, &p.name.name, &ty);
-            self.env.define_value(
+            self.define_value_at(
                 p.name.name.clone(),
+                p.name.span,
                 ValueBinding {
                     ty: ty.clone(),
                     protocol: None,
@@ -3061,8 +3080,9 @@ impl<'a> Checker<'a> {
                     });
                 }
                 self.record_binding(n.span, &n.name, ty);
-                self.env.define_value(
+                self.define_value_at(
                     n.name.clone(),
+                    n.span,
                     ValueBinding {
                         ty: ty.clone(),
                         protocol: None,
@@ -3080,8 +3100,9 @@ impl<'a> Checker<'a> {
                             RecordFieldPattern::Pun(n) => {
                                 if let Some((_, ft)) = fields.iter().find(|(f, _)| f == &n.name) {
                                     self.record_binding(n.span, &n.name, ft);
-                                    self.env.define_value(
+                                    self.define_value_at(
                                         n.name.clone(),
+                                        n.span,
                                         ValueBinding {
                                             ty: ft.clone(),
                                             protocol: None,
@@ -3161,8 +3182,9 @@ impl<'a> Checker<'a> {
             PatternKind::Binding(name) => {
                 // PatternKind::Binding carries a bare String; the pattern span is the name.
                 self.record_binding(pat.span, name, ty);
-                self.env.define_value(
+                self.define_value_at(
                     name.clone(),
+                    pat.span,
                     ValueBinding {
                         ty: ty.clone(),
                         protocol: None,
@@ -3190,8 +3212,9 @@ impl<'a> Checker<'a> {
                             RecordFieldPattern::Pun(n) => {
                                 if let Some((_, ft)) = fields.iter().find(|(f, _)| f == &n.name) {
                                     self.record_binding(n.span, &n.name, ft);
-                                    self.env.define_value(
+                                    self.define_value_at(
                                         n.name.clone(),
+                                        n.span,
                                         ValueBinding {
                                             ty: ft.clone(),
                                             protocol: None,
@@ -3226,8 +3249,9 @@ impl<'a> Checker<'a> {
                         ListRest::Binding(n) => {
                             let list_ty = Type::list(elem);
                             self.record_binding(n.span, &n.name, &list_ty);
-                            self.env.define_value(
+                            self.define_value_at(
                                 n.name.clone(),
+                                n.span,
                                 ValueBinding {
                                     ty: list_ty,
                                     protocol: None,
@@ -3243,8 +3267,9 @@ impl<'a> Checker<'a> {
             PatternKind::As { inner, name } => {
                 self.bind_pattern(inner, ty);
                 self.record_binding(name.span, &name.name, ty);
-                self.env.define_value(
+                self.define_value_at(
                     name.name.clone(),
+                    name.span,
                     ValueBinding {
                         ty: ty.clone(),
                         protocol: None,
@@ -3278,7 +3303,7 @@ impl<'a> Checker<'a> {
             let mut name_spans: Vec<(String, Span)> = Vec::new();
             collect_pattern_binding_spans(alt, &mut name_spans);
             // Dedup while preserving first span (same name twice in one alt is
-            // already a shadowing issue handled by define_value overwrite).
+            // E0417 from define_value_at during bind_pattern).
             let mut seen = HashSet::new();
             let mut names: Vec<(String, Type, Span)> = Vec::new();
             for (name, name_span) in name_spans {
@@ -3340,8 +3365,9 @@ impl<'a> Checker<'a> {
         for (name, binding_ty, name_span) in first {
             let binding_ty = self.prune(binding_ty);
             self.record_binding(*name_span, name, &binding_ty);
-            self.env.define_value(
+            self.define_value_at(
                 name.clone(),
+                *name_span,
                 ValueBinding {
                     ty: binding_ty,
                     protocol: None,
@@ -4052,11 +4078,11 @@ impl<'a> Checker<'a> {
     }
 
     fn synth_propagate(&mut self, span: Span, inner: &Expr) -> Type {
-        // §7.2 / R-TRY: `try e` requires Result and a prop_err context (Result/Task return).
+        // §7.2 / R-TRY: `try e` requires Result and a prop_err context (Result/AsyncResult return).
         if self.prop_err.is_none() {
             self.emit(error::question_outside_result(
                 span,
-                "`try` requires an enclosing function that returns `Result<_, E>` or `Task<_, E>`",
+                "`try` requires an enclosing function that returns `Result<_, E>` or `AsyncResult<_, E>`",
             ));
         }
         let t = self.synth_expr(inner);
@@ -4092,28 +4118,28 @@ impl<'a> Checker<'a> {
     }
 
     fn synth_await(&mut self, span: Span, inner: &Expr) -> Type {
-        // §8.2: await t requires Task<T, E> → Result<T, E>; only inside async.
+        // §8.2: await t requires AsyncResult<T, E> → Result<T, E>; only inside async.
         if !self.in_async {
             self.emit(Diagnostic {
                 code: Code::E0401,
                 span,
                 message: "`await` is only legal inside an `async function`".into(),
                 hint: Some(
-                    "mark the enclosing function `async` and return `Task<_, _>` (§8.2)".into(),
+                    "mark the enclosing function `async` and return `AsyncResult<_, _>` (§8.2)".into(),
                 ),
             });
         }
         let t = self.synth_expr(inner);
         let t = self.prune(&t);
         match t {
-            Type::Named { name, args, .. } if name == "Task" && args.len() == 2 => {
+            Type::Named { name, args, .. } if name == "AsyncResult" && args.len() == 2 => {
                 Type::result(args[0].clone(), args[1].clone())
             }
             other => {
                 self.emit(Diagnostic {
                     code: Code::E0401,
                     span,
-                    message: format!("`await` requires `Task<_, _>`, found `{other}`"),
+                    message: format!("`await` requires `AsyncResult<_, _>`, found `{other}`"),
                     hint: None,
                 });
                 self.unifier.fresh_var()
@@ -4803,7 +4829,7 @@ fn check_one_with_shared(
         checker.install_user_module(alias.clone(), binding.clone());
     }
     checker.check_module(module);
-    // R-RELEVANT: every named binding used ≥1; silent `_` banned (`discard e` OK).
+    // R-RELEVANT: every named binding used ≥1 (`_` / `let _` exempt).
     super::relevant::check_module_relevant(module, &mut checker.diagnostics);
     let exports = collect_exports(module, &checker);
     let type_info = checker.finalize_type_info();

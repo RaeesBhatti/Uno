@@ -608,7 +608,9 @@ fn type_dirty_parse_clean_fmt_may_format_r_m7_2() {
     let dir = tmp_dir("type-dirty-fmt");
     let copy = dir.join("e0300.ono");
     // Non-canonical spacing so fmt actually rewrites.
-    std::fs::write(&copy, b"function f(unused: Int):Int{\n  missing\n}\n").unwrap();
+    std::fs::write(&copy, b"function f(unused: Int):Int{
+  unused
+\n  missing\n}\n").unwrap();
     let before = std::fs::read(&copy).unwrap();
     let (fc, _, ferr) = run_cli(&["fmt", copy.to_str().unwrap()]);
     assert_eq!(fc, 0, "type-dirty parse-clean may format (R-M7-2): {ferr}");
@@ -633,7 +635,7 @@ fn stdlib_export_alignment_still_holds() {
     let pairs = [
         ("std/list", &["map", "filter", "fold", "length", "find"][..]),
         ("std/result", &["map", "mapErr"][..]),
-        ("std/task", &["map", "mapErr"][..]),
+        ("std/asyncresult", &["map", "mapErr"][..]),
         ("std/uint", &["fromInt", "from", "toInt"][..]),
         ("std/bytes", &["empty", "length", "concat"][..]),
         ("std/u8", &["fromInt", "toInt"][..]),

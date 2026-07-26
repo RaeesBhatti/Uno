@@ -1,10 +1,7 @@
-function f(pad: Int): Int {
-  discard pad
-  return match Some(1) {
-    Some(hit) => {
-      discard hit
-      produce 0
-    },
+// Pattern `_` at use sites (match payloads) is the ignore form.
+function f(x: Int): Int {
+  return match Some(x) {
+    Some(_) => 0,
     None => 1,
   }
 }

@@ -73,7 +73,7 @@ type Fail =
 export function main(): Result<String, Fail> {{
   return match fs.entry(path: "{abs_s}") {{
     Err(e) => {{
-      discard e
+      e
       produce Err(EntryFailed)
     }},
     Ok(ent) => match ent {{
@@ -83,7 +83,7 @@ export function main(): Result<String, Fail> {{
         }} else {{
           produce match fs.readText(path: "{abs_s}") {{
             Err(e) => {{
-              discard e
+              e
               produce Err(ReadFailed)
             }},
             Ok(body) => {{

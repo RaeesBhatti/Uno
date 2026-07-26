@@ -1,2 +1,2 @@
-// R-M2-45: `_` is not a lambda parameter → E0011.
+// `_` is not a lambda parameter (definition site; R-M2-45).
 let f = (_) => 1

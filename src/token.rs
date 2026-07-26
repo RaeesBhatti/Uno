@@ -30,8 +30,6 @@ pub enum TokenKind {
     Test,
     Panic,
     Inspect,
-    /// Intentionally discard a value under R-RELEVANT (`discard e`).
-    Discard,
     True,
     False,
     /// Unit type and sole unit value (`void`). R-VOID.
@@ -173,7 +171,6 @@ pub(crate) fn keyword(ident: &str) -> Option<TokenKind> {
         "test" => TokenKind::Test,
         "panic" => TokenKind::Panic,
         "inspect" => TokenKind::Inspect,
-        "discard" => TokenKind::Discard,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "void" => TokenKind::Void,

@@ -393,7 +393,6 @@ const KEYWORD_DOCS: &[(&str, &str)] = &[
     ),
     ("panic", "Abort with a message (`Never`)."),
     ("inspect", "Render any value as `String`."),
-    ("discard", "Intentionally discard a value (R-RELEVANT)."),
     ("true", "Boolean true."),
     ("false", "Boolean false."),
     (
@@ -1490,8 +1489,7 @@ fn find_def_in_expr(expr: &Expr, name: &str) -> Option<(u32, u32)> {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Inspect(operand)
-        | ExprKind::Discard(operand) => find_def_in_expr(operand, name),
+        | ExprKind::Inspect(operand) => find_def_in_expr(operand, name),
         ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
             find_def_in_expr(base, name)
         }
@@ -1645,7 +1643,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
 
 const KEYWORDS: &[&str] = &[
     "let", "function", "type", "export", "import", "as", "if", "else", "match", "return",
-    "produce", "async", "await", "try", "extern", "test", "panic", "inspect", "discard", "true",
+    "produce", "async", "await", "try", "extern", "test", "panic", "inspect", "true",
     "false", "void", "private",
 ];
 
@@ -1763,7 +1761,7 @@ fn patch_field_completion(text: &str, ctx: &FieldCompleteCtx) -> String {
     let after_partial = after_partial.min(text.len());
     let mut out = String::with_capacity(text.len() + 16);
     out.push_str(&text[..ctx.after_dot as usize]);
-    // Must be a legal lower-case identifier (leading `_` is discard-only).
+    // Must be a legal lower-case identifier (leading `_` is the wildcard).
     out.push_str("onoComplete");
     let rest = &text[after_partial..];
     let trimmed = rest.trim_start();
@@ -2132,7 +2130,6 @@ fn walk_expr_blocks(
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Inspect(operand)
-        | ExprKind::Discard(operand)
         | ExprKind::Field { base: operand, .. }
         | ExprKind::OptField { base: operand, .. } => walk_expr_blocks(operand, byte, out),
         ExprKind::Index { base, index } => {

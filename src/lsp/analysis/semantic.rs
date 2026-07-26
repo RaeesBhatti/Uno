@@ -108,7 +108,6 @@ pub fn semantic_tokens_full(doc: &Document) -> SemanticTokens {
             | TokenKind::Test
             | TokenKind::Panic
             | TokenKind::Inspect
-            | TokenKind::Discard
             | TokenKind::True
             | TokenKind::False
             | TokenKind::Void
@@ -519,8 +518,7 @@ fn collect_expr_roles(expr: &Expr, roles: &mut HashMap<u32, u32>) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Inspect(operand)
-        | ExprKind::Discard(operand) => collect_expr_roles(operand, roles),
+        | ExprKind::Inspect(operand) => collect_expr_roles(operand, roles),
         ExprKind::Record(items) => {
             for item in items {
                 match item {

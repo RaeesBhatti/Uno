@@ -23,7 +23,7 @@ export function main(): Int {
       if (!match url.pathname(url: u) {
         Ok(s) => s == "/a/b",
         Err(e) => {
-          discard e
+          e
           produce false
         },
       }) {
@@ -37,7 +37,7 @@ export function main(): Int {
       if (!match url.hostString(url: u) {
         Ok(s) => s == "example.com",
         Err(e) => {
-          discard e
+          e
           produce false
         },
       }) {
@@ -141,7 +141,7 @@ export function main(): Int {
     Ok(u) => if (!match url.pathname(url: u) {
       Ok(s) => s == "/a/c/d",
       Err(e) => {
-        discard e
+        e
         produce false
       },
     }) {
@@ -157,7 +157,7 @@ export function main(): Int {
     Ok(u) => if (!match url.pathname(url: u) {
       Ok(s) => s == "/a/c",
       Err(e) => {
-        discard e
+        e
         produce false
       },
     }) {
@@ -176,7 +176,7 @@ export function main(): Int {
         if (!match url.pathname(url: u) {
           Ok(s) => s == "/other",
           Err(e) => {
-            discard e
+            e
             produce false
           },
         }) {
@@ -190,7 +190,7 @@ export function main(): Int {
         if (!match url.hostString(url: u) {
           Ok(s) => s == "example.com",
           Err(e) => {
-            discard e
+            e
             produce false
           },
         }) {
@@ -208,7 +208,7 @@ export function main(): Int {
     Ok(u) => if (!match url.hostString(url: u) {
       Ok(s) => s == "127.0.0.1",
       Err(e) => {
-        discard e
+        e
         produce false
       },
     }) {
@@ -224,7 +224,7 @@ export function main(): Int {
     Ok(u) => if (!match url.hostString(url: u) {
       Ok(s) => s == "[::1]",
       Err(e) => {
-        discard e
+        e
         produce false
       },
     }) {
@@ -240,7 +240,7 @@ export function main(): Int {
     Ok(u) => if (!match url.pathname(url: u) {
       Ok(s) => s == "/a%20b",
       Err(e) => {
-        discard e
+        e
         produce false
       },
     }) {
@@ -254,7 +254,7 @@ export function main(): Int {
   match url.parseAbsolute(input: "https://#frag") {
     Ok(v) => panic("expected host-missing failure: " + inspect(v)),
     Err(e) => {
-      discard e
+      e
       produce true
     },
   }
@@ -263,7 +263,7 @@ export function main(): Int {
   match url.parseAbsolute(input: "http://ex.com:99999/") {
     Ok(v) => panic("expected port-out-of-range: " + inspect(v)),
     Err(e) => {
-      discard e
+      e
       produce true
     },
   }
@@ -322,7 +322,7 @@ export function main(): Int {
   match url.parseRequestTarget(target: "") {
     Ok(v) => panic("expected empty request-target rejection: " + inspect(v)),
     Err(e) => {
-      discard e
+      e
       produce true
     },
   }

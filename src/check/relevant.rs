@@ -1,13 +1,13 @@
-//! R-RELEVANT: every named value binding must be used ≥1 time (default).
-//! Silent pattern wildcards (`_`, `..._`) are errors.
-//! Intentional discard is only via the keyword expression `discard e`.
+//! R-RELEVANT: every **named** value binding must be used ≥1 time (default).
+//! Pattern wildcards (`_`, `..._`) and `let _ = e` bind nothing and are exempt.
+//! Same-scope rebind of `_` is also exempt (R-NO-REBIND).
 
 use std::collections::HashMap;
 
 use crate::ast::{
     Arg, Block, BlockItem, BlockLet, CtorPattern, CtorPatternArg, Decl, DictLitEntry, ElseBranch,
-    Expr, ExprKind, FunctionDecl, LetLhs, ListRest, MatchArm, Module, Pattern, PatternKind,
-    RecordFieldPattern, RecordItem, RecordPattern,
+    Expr, ExprKind, LetLhs, ListRest, MatchArm, Module, Pattern, PatternKind, RecordFieldPattern,
+    RecordItem, RecordPattern,
 };
 use crate::diag::{Diagnostic, Span};
 
@@ -17,12 +17,9 @@ use super::error;
 pub fn check_module_relevant(module: &Module, diags: &mut Vec<Diagnostic>) {
     let mut stack = ScopeStack::new();
 
-    // Module-level function / let names.
     for decl in &module.decls {
         match decl {
             Decl::Function(f) => {
-                // Function *names* are declarations (module surface / helpers).
-                // R-RELEVANT targets params, locals, and pattern binds.
                 stack.bind(f.name.name.clone(), f.name.span, true);
             }
             Decl::Let(l) => {
@@ -55,16 +52,20 @@ pub fn check_module_relevant(module: &Module, diags: &mut Vec<Diagnostic>) {
         }
     }
 
-    stack.pop_flush(diags); // module scope
+    stack.pop_flush(diags);
 }
 
 fn check_block_in(block: &Block, stack: &mut ScopeStack, diags: &mut Vec<Diagnostic>) {
     for item in &block.items {
         match item {
             BlockItem::Let(l) => {
-                use_expr(&l.value, stack);
+                // `let _ = e` must not count free vars in `e` as Relevant uses
+                // (no R-RELEVANT workaround via discard-assign).
+                if !is_wildcard_let(l) {
+                    use_expr(&l.value, stack);
+                }
                 check_expr_nested(&l.value, stack, diags);
-                bind_let_lhs(l, stack, diags);
+                bind_let_lhs(l, stack);
             }
             BlockItem::Expr(e) => {
                 use_expr(e, stack);
@@ -74,11 +75,15 @@ fn check_block_in(block: &Block, stack: &mut ScopeStack, diags: &mut Vec<Diagnos
     }
 }
 
-fn bind_let_lhs(l: &BlockLet, stack: &mut ScopeStack, diags: &mut Vec<Diagnostic>) {
+fn is_wildcard_let(l: &BlockLet) -> bool {
+    matches!(&l.lhs, LetLhs::Name(n) if n.name == "_")
+}
+
+fn bind_let_lhs(l: &BlockLet, stack: &mut ScopeStack) {
     match &l.lhs {
         LetLhs::Name(n) => stack.bind(n.name.clone(), n.span, false),
-        LetLhs::Record(rp) => bind_record_pattern(rp, stack, diags),
-        LetLhs::Ctor(cp) => bind_ctor_pattern(cp, stack, diags),
+        LetLhs::Record(rp) => bind_record_pattern(rp, stack),
+        LetLhs::Ctor(cp) => bind_ctor_pattern(cp, stack),
     }
 }
 
@@ -114,14 +119,7 @@ fn use_expr(expr: &Expr, stack: &mut ScopeStack) {
             use_expr(then_branch, stack);
             use_expr(else_branch, stack);
         }
-        ExprKind::Block(b) => {
-            for item in &b.items {
-                match item {
-                    BlockItem::Let(l) => use_expr(&l.value, stack),
-                    BlockItem::Expr(e) => use_expr(e, stack),
-                }
-            }
-        }
+        ExprKind::Block(b) => use_block_shallow(b, stack),
         ExprKind::If(i) => {
             use_expr(&i.cond, stack);
             use_block_shallow(&i.then, stack);
@@ -158,8 +156,7 @@ fn use_expr(expr: &Expr, stack: &mut ScopeStack) {
         | ExprKind::Return(inner)
         | ExprKind::Produce(inner)
         | ExprKind::Panic(inner)
-        | ExprKind::Inspect(inner)
-        | ExprKind::Discard(inner) => use_expr(inner, stack),
+        | ExprKind::Inspect(inner) => use_expr(inner, stack),
         ExprKind::Template(t) => {
             for (hole, _) in &t.rest {
                 use_expr(hole, stack);
@@ -177,7 +174,11 @@ fn use_expr(expr: &Expr, stack: &mut ScopeStack) {
 fn use_block_shallow(block: &Block, stack: &mut ScopeStack) {
     for item in &block.items {
         match item {
-            BlockItem::Let(l) => use_expr(&l.value, stack),
+            BlockItem::Let(l) => {
+                if !is_wildcard_let(l) {
+                    use_expr(&l.value, stack);
+                }
+            }
             BlockItem::Expr(e) => use_expr(e, stack),
         }
     }
@@ -261,11 +262,8 @@ fn check_expr_nested(expr: &Expr, stack: &mut ScopeStack, diags: &mut Vec<Diagno
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
         | ExprKind::Inspect(operand)
-        | ExprKind::Discard(operand)
         | ExprKind::Field { base: operand, .. }
-        | ExprKind::OptField { base: operand, .. } => {
-            check_expr_nested(operand, stack, diags)
-        }
+        | ExprKind::OptField { base: operand, .. } => check_expr_nested(operand, stack, diags),
         ExprKind::Index { base, index } => {
             check_expr_nested(base, stack, diags);
             check_expr_nested(index, stack, diags);
@@ -328,7 +326,7 @@ fn check_else_nested(
 
 fn check_match_arm(arm: &MatchArm, stack: &mut ScopeStack, diags: &mut Vec<Diagnostic>) {
     stack.push();
-    bind_pattern(&arm.pattern, stack, diags, true);
+    bind_pattern(&arm.pattern, stack);
     if let Some(g) = &arm.guard {
         use_expr(g, stack);
         check_expr_nested(g, stack, diags);
@@ -343,109 +341,52 @@ fn check_match_arm(arm: &MatchArm, stack: &mut ScopeStack, diags: &mut Vec<Diagn
     stack.pop_flush(diags);
 }
 
-fn bind_pattern(
-    pat: &Pattern,
-    stack: &mut ScopeStack,
-    diags: &mut Vec<Diagnostic>,
-    allow_top_wildcard: bool,
-) {
+fn bind_pattern(pat: &Pattern, stack: &mut ScopeStack) {
     match &pat.kind {
-        PatternKind::Wildcard => {
-            if !allow_top_wildcard {
-                diags.push(error::e0415_discard_wildcard(pat.span));
-            }
-        }
+        PatternKind::Wildcard => {}
         PatternKind::Binding(name) => stack.bind(name.clone(), pat.span, false),
         PatternKind::Literal(_) => {}
-        PatternKind::Ctor(cp) => bind_ctor_pattern(cp, stack, diags),
-        PatternKind::Record(rp) => bind_record_pattern(rp, stack, diags),
+        PatternKind::Ctor(cp) => bind_ctor_pattern(cp, stack),
+        PatternKind::Record(rp) => bind_record_pattern(rp, stack),
         PatternKind::List(lp) => {
             for e in &lp.elements {
-                bind_pattern(e, stack, diags, false);
+                bind_pattern(e, stack);
             }
             if let Some(rest) = &lp.rest {
                 match rest {
                     ListRest::Binding(n) => stack.bind(n.name.clone(), n.span, false),
-                    ListRest::Wildcard(span) => {
-                        diags.push(error::e0415_discard_wildcard(*span));
-                    }
+                    ListRest::Wildcard(_) => {}
                 }
             }
         }
         PatternKind::As { inner, name } => {
-            bind_pattern(inner, stack, diags, false);
+            bind_pattern(inner, stack);
             stack.bind(name.name.clone(), name.span, false);
         }
         PatternKind::Or(alts) => {
             if let Some(first) = alts.first() {
-                bind_pattern(first, stack, diags, allow_top_wildcard);
-            }
-            for alt in alts.iter().skip(1) {
-                reject_wildcards(alt, diags, allow_top_wildcard);
+                bind_pattern(first, stack);
             }
         }
     }
 }
 
-fn bind_ctor_pattern(cp: &CtorPattern, stack: &mut ScopeStack, diags: &mut Vec<Diagnostic>) {
+fn bind_ctor_pattern(cp: &CtorPattern, stack: &mut ScopeStack) {
     for arg in &cp.args {
         match arg {
             CtorPatternArg::Named { pattern, .. } | CtorPatternArg::Bare(pattern) => {
-                bind_pattern(pattern, stack, diags, false);
+                bind_pattern(pattern, stack);
             }
         }
     }
 }
 
-fn bind_record_pattern(rp: &RecordPattern, stack: &mut ScopeStack, diags: &mut Vec<Diagnostic>) {
+fn bind_record_pattern(rp: &RecordPattern, stack: &mut ScopeStack) {
     for fp in &rp.fields {
         match fp {
             RecordFieldPattern::Pun(n) => stack.bind(n.name.clone(), n.span, false),
-            RecordFieldPattern::Named { pattern, .. } => {
-                bind_pattern(pattern, stack, diags, false);
-            }
+            RecordFieldPattern::Named { pattern, .. } => bind_pattern(pattern, stack),
         }
-    }
-}
-
-fn reject_wildcards(pat: &Pattern, diags: &mut Vec<Diagnostic>, allow_top_wildcard: bool) {
-    match &pat.kind {
-        PatternKind::Wildcard => {
-            if !allow_top_wildcard {
-                diags.push(error::e0415_discard_wildcard(pat.span));
-            }
-        }
-        PatternKind::Ctor(cp) => {
-            for arg in &cp.args {
-                match arg {
-                    CtorPatternArg::Named { pattern, .. } | CtorPatternArg::Bare(pattern) => {
-                        reject_wildcards(pattern, diags, false);
-                    }
-                }
-            }
-        }
-        PatternKind::Record(rp) => {
-            for fp in &rp.fields {
-                if let RecordFieldPattern::Named { pattern, .. } = fp {
-                    reject_wildcards(pattern, diags, false);
-                }
-            }
-        }
-        PatternKind::List(lp) => {
-            for e in &lp.elements {
-                reject_wildcards(e, diags, false);
-            }
-            if let Some(ListRest::Wildcard(span)) = &lp.rest {
-                diags.push(error::e0415_discard_wildcard(*span));
-            }
-        }
-        PatternKind::As { inner, .. } => reject_wildcards(inner, diags, false),
-        PatternKind::Or(alts) => {
-            for a in alts {
-                reject_wildcards(a, diags, allow_top_wildcard);
-            }
-        }
-        PatternKind::Binding(_) | PatternKind::Literal(_) => {}
     }
 }
 
@@ -465,6 +406,9 @@ impl ScopeStack {
     }
 
     fn bind(&mut self, name: String, span: Span, already_used: bool) {
+        if name == "_" {
+            return;
+        }
         self.frames
             .last_mut()
             .unwrap()
@@ -472,6 +416,9 @@ impl ScopeStack {
     }
 
     fn mark_used(&mut self, name: &str) {
+        if name == "_" {
+            return;
+        }
         for frame in self.frames.iter_mut().rev() {
             if let Some((_, used)) = frame.get_mut(name) {
                 *used = true;

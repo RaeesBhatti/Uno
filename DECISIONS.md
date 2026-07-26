@@ -595,9 +595,11 @@ where noted); R-M2-21…32 arose during detailed planning.
   although §4.5's examples list only exact and head-rest forms — simplest
   conforming reading (`[h, ...t]` minus required heads). Pinned by ok
   fixture `parse_list_rest_headless.ono`.
-- **R-M2-45 (`_` is not a lambda parameter):** `(_) => 1` is E0011
-  ("expected a lowercase name as a lambda parameter") — lambda parameters
-  are binders, and the pattern grammar's wildcard has no binding to offer.
+- **R-M2-45 (`_` is not a definition-site binder):** `(_) => 1`,
+  `function f(_: Int)`, and `extern` parameter `_` are E0011 ("expected a
+  lowercase name …") — definition sites require real lowercase names.
+  Pattern `_` / `let _ = e` remain the only ignore forms (use sites; see
+  R-RELEVANT).
 - **R-M2-46 (empty extern block accepted):** `extern "m" { }` parses with
   zero members (same class as R-M2-34's empty named-import list: nothing
   is erased; a later milestone can lint or reject without parser change).
@@ -942,9 +944,9 @@ product-visible choices that production formatter code may depend on.
   Spec examples use E0711–E0713; E0714 is the duplicate-label sibling.
   Lex/parse codes remain E0001–E0027. Hints only when the edit is right (§15).
 
-- **R-M4-2 (await yields Result):** per §8.2, `await t` with `t : Task<T, E>`
+- **R-M4-2 (await yields Result):** per §8.2, `await t` with `t : AsyncResult<T, E>`
   synthesizes `Result<T, E>` (not bare `T`). Async function bodies produce
-  `Result<T, E>` values while the declared return type is `Task<T, E>` (§8.1).
+  `Result<T, E>` values while the declared return type is `AsyncResult<T, E>` (§8.1).
 
 - **R-M4-3 (call protocols / reorder):** resolved declared-function and shape
   constructor calls record a `CallProtocol` (declaration-order labels) keyed by
@@ -967,7 +969,7 @@ product-visible choices that production formatter code may depend on.
   - `E0811` illegal Dict/Set key type (§10.2)
   - `E0820` template hole missing `toString(of: T): String` in T's home (R-TEMPLATE-TOSTRING / §2.3)
   - `E0830` exported `main` wrong shape (§8.5)
-  - `E0840` `?` outside Result/Task-propagating context or wrong Err type
+  - `E0840` `?` outside Result/AsyncResult-propagating context or wrong Err type
   - `E0841` `return` type mismatch or `return` outside a function
   Hints only when the suggested edit is right (§15).
 
@@ -1028,8 +1030,8 @@ product-visible choices that production formatter code may depend on.
   shapes, or a real multi-way branch. Applies to braced and bar-form matches.
 
 - **R-M5-3 (`?` is Result-only at the operand):** per §7.2, `expr?` requires
-  `expr : Result<T, E>` (not bare `Task` — await first, R-M4-2). Propagation
-  needs an enclosing function returning `Result<_, E>` or `Task<_, E>` so `E`
+  `expr : Result<T, E>` (not bare `AsyncResult` — await first, R-M4-2). Propagation
+  needs an enclosing function returning `Result<_, E>` or `AsyncResult<_, E>` so `E`
   unifies. Lambdas clear `return`/`?`/`await` context (§4.6). Custom template
   tags are declared functions with first param `List<String>` and a `holes:`
   param `List<H>` (§2.3 desugar). Extern free type names remain opaque foreign
@@ -1037,7 +1039,7 @@ product-visible choices that production formatter code may depend on.
 
 ## Codegen + runtime (M6)
 
-- **R-M6-1 (Task representation):** `Task<T, E>` is a JavaScript `Promise`
+- **R-M6-1 (AsyncResult representation):** `AsyncResult<T, E>` is a JavaScript `Promise`
   that **resolves** to a Result-shaped value (`{ tag: "Ok", value }` /
   `{ tag: "Err", value }`) and never rejects for domain errors. `async`
   functions return such promises; `await` is JS `await` and yields the
@@ -1121,21 +1123,25 @@ product-visible choices that production formatter code may depend on.
   (`ONO_LIB` or workspace `lib/`). Emit nests lib modules under
   `out/<lib-relative>.mjs` and copies sibling `*.mjs` shims next to the emit
   product (never overwriting the emitted module). **Minimal TCP surface:**
-  `listen`, `port`, `close`, `onData`, `read`, `write`, `end`, `destroy`, types
-  `Conn` / `Listener` / `NetError` / `Handled`. Host handles are **abstract
-  types** (§3.4) over a private brand ADT (R-NO-DYNAMIC). Opacity is the
-  module boundary; the shim supplies real Node objects under extern trust.
-  Single-ctor `NetError` is tag-free `{ message }` in JS; `Result` /
-  `Option` use `{ tag: "Ok"|"Err"|"Some"|"None", value? }`. `read` is
-  pull-based: `Task<Option<String>, NetError>` (Promise of Result, R-M6-1);
-  at most one outstanding read per Conn. Out of scope here: `nodejs/http`,
-  `std/fs` migration, `--target` flags.
+  `listen`, `close`, `onData`, `read`, `write`, `end`, `destroy`, types
+  `Conn` / `Listener` / `NetError`. `Listener` is
+  `Listener(port: Int, private server: Server)` — bound port is a field (no
+  `port()` helper); host `Server` stays package-private. `listen` is
+  `AsyncResult<Listener, NetError>` and resolves after the OS assigns a port.
+  Fallible empty success is `Result<void, NetError>` (R-VOID); callbacks return
+  `void`. `read` is pull-based `AsyncResult<Option<String>, NetError>` (Promise of
+  Result, R-M6-1); at most one outstanding read per Conn. Single-ctor
+  `NetError` is tag-free `{ message }` in JS; `Result` / `Option` use
+  `{ tag: "Ok"|"Err"|"Some"|"None", value? }`; Ono `void` is JS `null` inside
+  `Ok`. Scope limits: write Ok = accepted by Node’s write API (sync); async
+  EPIPE / backpressure not typed. Out of scope here: `nodejs/http`, `std/fs`
+  migration, `--target` flags.
 
 - **R-HTTP11-1 (HTTP framing in Ono; net is TCP-only; pull-read buffer loop):**
   All HTTP/1.1 protocol logic for `examples/http_server` lives in pure Ono
   (`http.ono`): header-block end detection, Content-Length / Transfer-Encoding
   body sizing, Host rules, keep-alive policy, routing, status generation,
-  limits. `nodejs:net` is **TCP only** (`listen` / `port` / `close` / `onData` /
+  limits. `nodejs:net` is **TCP only** (`listen` / `close` / `onData` /
   `read` / `write` / `end` / `destroy`) and must not parse HTTP, hold a protocol
   buffer, or expose a clock. Buffering is pure Ono: `main.ono` runs an async
   `serveConn(conn, buf: String)` loop — `http.feed(buf)` → on `NeedMore` await
@@ -1177,7 +1183,7 @@ See `.context/type-system-align/PLAN.md` for full plan.
 
 - **R-ALIGN-1:** No `Nil` unit type or value.
 - **R-ALIGN-2:** Empty success = **domain nullary ADT** when needed (`Logged`, `Written`, …), not Bool brand. Ambient `Done` removed by **R-NO-DONE**.
-- **R-ALIGN-3:** `main`/`test` return any success payload `T` | `Result<T,E>` | `Task<T,E>` (**R-NO-DONE**).
+- **R-ALIGN-3:** `main`/`test` return any success payload `T` | `Result<T,E>` | `AsyncResult<T,E>` (**R-NO-DONE**).
 - **R-ALIGN-4:** Incomplete `if` (no final `else`) is **statement-only** when
   then always exits (`return` / `produce` / `panic`). See **R-IF-TOTAL-VALUE**
   and **R-FMT-EARLY-RETURN**.
@@ -1250,7 +1256,7 @@ without imports; that re-export is the same type, not a second definition.
 | `Bool`, `Int`, `Float`, `String`, `List`, `void` | `ono:dict`, `ono:set` |
 | `Option` / `Some` / `None` | `ono:bytes` (`Bytes`, …) |
 | `Result` / `Ok` / `Err` | `ono:decode` (`Decoder`, …) |
-| `Task` (for `async` / `await`) | package helpers (`ono:list` functions, …) |
+| `AsyncResult` (for `async` / `await`) | package helpers (`ono:list` functions, …) |
 
 Syntax contracts (implementer wiring):
 
@@ -1258,7 +1264,7 @@ Syntax contracts (implementer wiring):
 |---------|------------|
 | `?.` `??` `\|?>` | `std/option` |
 | `try` | `std/result` |
-| `async` / `await` | `std/task` |
+| `async` / `await` | `std/asyncresult` |
 | `[…]` list patterns | `List` (ops in `ono:list`) |
 
 Module graph keys for `ono:` / `nodejs:` packages are package ids (`std/list`,
@@ -2106,54 +2112,78 @@ Token(ty, index: t.index, value)
   labeled (`ty: t`).
 - **Not** record-literal field puns (records still require `field: expr`).
 
-## R-RELEVANT — Named values must be used; silent discard banned (2026-07-24)
+## R-RELEVANT — Named values must be used; `_` is the ignore form (2026-07-26)
 
-Every named value binding (params, locals, pattern binds, non-export module
-lets) must be **used ≥1** in its scope (Relevant default). Intent:
+Every **named** value binding (params, locals, pattern binds, non-export module
+lets) must be **used ≥1** in its scope. Intent: unused named binds often hide
+real bugs (dropped errors, ignored match payloads, dead steps).
 
-- Unused binds and silent `_` often hide real bugs (dropped errors, ignored
-  match payloads, dead pipeline steps).
-- There is **no** affine/copy qualifier escape hatch.
+### Ignoring a value: `_` (use sites only)
 
-### Silent discard is illegal
-
-- Pattern `_` and list rest `..._` are **E0415** (except a top-level match arm
-  pattern that is solely `_`, which does not bind a name — the scrutinee is
-  already used by `match`).
-- Nested discards such as `Some(_)`, `Err(_)`, `[_, ...xs]` are always E0415.
-
-### Explicit discard
-
-Keyword expression **`discard e`**:
-
-- Parses like `return e` (full operand, no required parens).
-- Typechecks as **`void`**; synthesizes `e` (so free vars / type errors still
-  surface).
-- Counts as a **use** of every binding mentioned in `e` for R-RELEVANT.
-- Codegen: evaluate `e` for side effects, yield JS `undefined` (Ono `void`).
+- Pattern **`_`** and list rest **`..._`** bind nothing and are exempt from
+  R-RELEVANT (and from R-NO-REBIND). Nested forms like `Some(_)`, `Err(_)`,
+  `[x, ..._]` are legal.
+- **`let _ = e`** evaluates `e` for side effects / nested structure, but
+  **does not count free variables in `e` as Relevant uses**. So `let _ = a`
+  does **not** satisfy R-RELEVANT for `a` (no ignore-via-assign workaround).
+  Multiple `let _ = …` in one scope are fine.
+- **Definition sites cannot use `_` as a binder.** Function parameters, lambda
+  parameters, extern parameters, type-constructor fields, and module-level
+  names require a real lowercase identifier (extends R-M2-45). `_` is only a
+  pattern / `let _` form at **use sites**. An unused named parameter is
+  E0414 — rename the API or use the value.
+- There is **no** `discard` keyword (removed 2026-07-26).
 
 ```ono
 match list.find(of: items, item) {
-  Some(hit) => {
-    discard hit
-    produce items
-  },
+  Some(_) => items,
   None => list.prepend(item, onto: items),
+}
+
+// Parameters are real names and must be used — drop unused API surface:
+function generate(parts: List<Part>): Result<String, ArithError> {
+  return generateFrom(parts, acc: "")
 }
 ```
 
 ### Module surface
 
-- Function **names** are treated as used (declarations / helpers); dead private
-  functions are not R-RELEVANT’s job.
-- **Export** module lets are used (public API). Non-export lets must be
-  referenced or `discard`ed.
+- Function **names** are treated as used (declarations / helpers).
+- **Export** module lets are used (public API). Non-export module lets must be
+  referenced (module-level `let _` is not a definition-site binder).
 
 ### Diagnostics
 
-- **E0414** unused binding — hint suggests `discard name`.
-- **E0415** pattern discards a value — bind a name and use it, or `discard name`.
+- **E0414** unused named binding — use the value, or ignore a match/let
+  payload with `_` in a pattern (not `let _ = name`, and not a `_` parameter).
+- **E0417** duplicate **named** binding in the same scope — see R-NO-REBIND
+  (`_` pattern / `let _` exempt).
 
+
+## R-NO-REBIND — One binding per name per scope (2026-07-26)
+
+A **named** value may be bound **at most once** in a given scope frame
+(function body, block, lambda, match arm). Same-scope rebind is **E0417**:
+
+```ono
+let a = "first"
+let a = "second"   // E0417
+```
+
+**Exempt:** `_` (pattern or `let _ = e`) — not a real binding.
+
+**Allowed:** shadowing an **outer** name by binding the same identifier in a
+**nested** scope (new block, nested function, match arm).
+
+**Not the same as** function overloading: multiple `function` declarations of
+the same name remain legal when parameter type identities differ
+(R-ARITH-OVERLOAD). Non-function values cannot “overload.”
+
+**Rationale:** silent rebind made the first binding unreachable and hid
+R-RELEVANT unused-binding bugs. Prefer a new name, `_`, or an explicit nested
+scope.
+
+**Error:** **E0417** — `duplicate binding \`name\``.
 
 ## R-NO-ASSERT — No `assert` keyword (2026-07-24)
 
@@ -2171,9 +2201,9 @@ on comparisons). Prefer explicit `if` + `panic` so failure paths and types are
 obvious. Tests and demos migrated accordingly. Runtime helper `__ono.assert`
 is also removed.
 
-## R-RESULT-ERR — Result/Task error type is never a scalar (2026-07-24)
+## R-RESULT-ERR — Result/AsyncResult error type is never a scalar (2026-07-24)
 
-The error type parameter `E` of `Result<T, E>` and `Task<T, E>` must **not** be a
+The error type parameter `E` of `Result<T, E>` and `AsyncResult<T, E>` must **not** be a
 language scalar:
 
 - banned: `Bool`, `Int`, `UInt`, `Float`, `String`, fixed-width integers, `void`
@@ -2184,7 +2214,7 @@ Rationale: scalar `Err` strings/ints encourage unstructured failure and hide
 exhaustiveness; error ADTs make invalid states unrepresentable and match
 stdlib patterns (`DecodeError`, `IoError`, `ArithError`).
 
-Diagnostic: **E0416** at the `Result`/`Task` type application site.
+Diagnostic: **E0416** at the `Result`/`AsyncResult` type application site.
 
 ## R-FMT-RESULT-TRY — Identity-Err Result matches format as `try` (2026-07-24)
 

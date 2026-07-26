@@ -158,13 +158,11 @@ function scanName(
     produce NameRest
   }
 
-  return match validNameCodePoint(ch: t1.codePoint, pos) {
-    None => Ok(NameScan(t: t1, namePosition)),
-    Some(hit) => {
-      discard hit
-      produce scanName(t: t1, namePosition: t1.nextIndex, nameStart)
-    },
+  if (validNameCodePoint(ch: t1.codePoint, pos)) {
+    return scanName(t: t1, namePosition: t1.nextIndex, nameStart)
   }
+
+  return Ok(NameScan(t: t1, namePosition))
 }
 
 type NamePos =
@@ -353,19 +351,9 @@ function scanRegexp(
     }
 
     let temporaryPosition = t1.nextIndex
-    let t2 = try getNext(t: t1)
-    discard t2
-    let tBack = Tokenizer(
-      input: t1.input,
-      policy: t1.policy,
-      tokens: t1.tokens,
-      index: t1.index,
-      nextIndex: temporaryPosition,
-      codePoint: t1.codePoint,
-    )
     let newDepth = try depth + 1 |> result.mapErr(to: toTokenizeArith)
 
-    return scanRegexp(t: tBack, depth: newDepth, regexpPosition: temporaryPosition, regexpStart)
+    return scanRegexp(t: t1, depth: newDepth, regexpPosition: temporaryPosition, regexpStart)
   }
 
   return scanRegexp(t: t1, depth, regexpPosition: t1.nextIndex, regexpStart)

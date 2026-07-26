@@ -1,33 +1,44 @@
 // TCP echo server using nodejs/net (platform package via extern + wrappers).
 import "nodejs:net"
-import { type Conn, type Handled, type NetError } from "nodejs:net"
+import { type Conn, type NetError } from "nodejs:net"
 import "ono:log"
-import "ono:result"
+import "ono:int"
 
-export function main(): Result<String, NetError> {
-  let hit = try net.listen(port: 8787, onConn)
-  discard hit
-  log.info(message: "echo listening on 8787")
-
+export async function main(): AsyncResult<String, NetError> {
+  let server = try await net.listen(port: 8787, onConn)
+  log.info(message: "echo listening on " + int.toString(of: server.port))
   return Ok("listening")
 }
 
-function onConn(conn: Conn): Handled {
-  return net.onData(
-    of: conn,
-    handle: (
-      chunk,
-    ) => {
-      produce match net.write(of: conn, data: chunk) {
-        Ok(noted) => {
-          discard noted
-          produce net.end(of: conn)
+function onConn(conn: Conn): void {
+  return match net.onData(
+    conn: conn,
+    handle: (chunk) => {
+      produce match net.write(conn: conn, data: chunk) {
+        Ok(void) => match net.end(conn: conn) {
+          Ok(void) => void,
+          Err(e) => {
+            log.error(message: e.message)
+            produce void
+          },
         },
         Err(e) => {
           log.error(message: e.message)
-          produce net.end(of: conn)
+          produce match net.end(conn: conn) {
+            Ok(void) => void,
+            Err(endErr) => {
+              log.error(message: endErr.message)
+              produce void
+            },
+          }
         },
       }
     },
-  )
+  ) {
+    Ok(void) => void,
+    Err(e) => {
+      log.error(message: e.message)
+      produce void
+    },
+  }
 }

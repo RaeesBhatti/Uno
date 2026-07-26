@@ -15,7 +15,7 @@ export function main(): Int {
   if (!match 1 + 2 {
     Ok(n) => n == 3,
     Err(e) => {
-      discard e
+      e
       produce false
     },
   }) {

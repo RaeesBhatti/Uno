@@ -1,5 +1,5 @@
 function f(unused: Int): Int {
-  discard unused
+  unused
   let xs = [
     1,
     ,

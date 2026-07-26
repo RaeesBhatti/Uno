@@ -1,7 +1,7 @@
 //! Equality comparability (§10.1).
 //!
-//! A type is comparable iff every component is. Functions, `Task`, and
-//! functions and `Task` are never comparable; abstract
+//! A type is comparable iff every component is. Functions, `AsyncResult`, and
+//! functions and `AsyncResult` are never comparable; abstract
 //! types inherit the underlying type's capability.
 
 use std::collections::HashSet;
@@ -75,8 +75,8 @@ fn check_at(
             ref module,
             ref args,
         } => {
-            // Task is never comparable.
-            if name == "Task" {
+            // AsyncResult is never comparable.
+            if name == "AsyncResult" {
                 return Err(Incomparable {
                     path: path.to_string(),
                     ty: ty.clone(),

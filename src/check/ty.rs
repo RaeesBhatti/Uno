@@ -93,11 +93,11 @@ impl Type {
         }
     }
 
-    /// `Task[T, E]` owned by `std/task` (async/await).
-    pub fn task(ok: Type, err: Type) -> Type {
+    /// `AsyncResult[T, E]` owned by `std/asyncresult` (async/await).
+    pub fn async_result(ok: Type, err: Type) -> Type {
         Type::Named {
-            name: "Task".into(),
-            module: super::intrinsics::TASK_MODULE.into(),
+            name: "AsyncResult".into(),
+            module: super::intrinsics::ASYNC_RESULT_MODULE.into(),
             args: vec![ok, err],
         }
     }

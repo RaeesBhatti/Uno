@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: expected a lowercase name as an extern parameter label, found `_`
+  --> extern_underscore_param.ono:3:14
+     function f(_: Int): Int
+                ^

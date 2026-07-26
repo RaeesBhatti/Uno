@@ -142,9 +142,19 @@ export type PatternError =
   | PatternBaseInvalid(message: String)
   | PatternUrlInvalid(message: String)
 
+/// Why match evaluation could not complete (distinct from a pure non-match).
+export type MatchCause =
+  | MatchUrlError(UrlError)
+  | MatchArithError(ArithError)
+
+/// Result of matching a pattern against input.
+/// - `Matched` — all components matched
+/// - `NoMatch` — components did not match (no error)
+/// - `MatchFailed` — evaluation blocked (unparseable input, serialize arith, …)
 export type MatchOutcome =
   | Matched(UrlPatternResult)
   | NoMatch
+  | MatchFailed(MatchCause)
 
 /// Map arithmetic failures onto pattern errors (`try` / `result.mapErr`).
 function toPatternArith(error: ArithError): PatternError {
@@ -162,31 +172,27 @@ export function create(
   baseURL: Option<String>,
   options: IgnoreCase,
 ): Result<UrlPattern, PatternError> {
-  return match parseConstructorString(input) {
-    Err(e) => Err(e),
-    Ok(init0) => {
-      let init1 = match baseURL {
-        None => init0,
-        Some(b) => UrlPatternInit(
-          protocol: init0.protocol,
-          username: init0.username,
-          password: init0.password,
-          hostname: init0.hostname,
-          port: init0.port,
-          pathname: init0.pathname,
-          search: init0.search,
-          hash: init0.hash,
-          baseURL: Some(b),
-        ),
-      }
-      // Relative constructor string requires base.
-      if (init1.protocol || init1.baseURL) {
-        produce createFromInit(init: init1, options)
-      }
-
-      produce Err(PatternBaseRequired)
-    },
+  let init0 = try parseConstructorString(input)
+  let init1 = match baseURL {
+    None => init0,
+    Some(b) => UrlPatternInit(
+      protocol: init0.protocol,
+      username: init0.username,
+      password: init0.password,
+      hostname: init0.hostname,
+      port: init0.port,
+      pathname: init0.pathname,
+      search: init0.search,
+      hash: init0.hash,
+      baseURL: Some(b),
+    ),
   }
+  // Relative constructor string requires base.
+  if (init1.protocol || init1.baseURL) {
+    return createFromInit(init: init1, options)
+  }
+
+  return Err(PatternBaseRequired)
 }
 
 /// Create from explicit per-component patterns (URLPatternInit).
@@ -194,10 +200,8 @@ export function createFromInit(
   init: UrlPatternInit,
   options: IgnoreCase,
 ): Result<UrlPattern, PatternError> {
-  return match processInit(init, mode: ModePattern) {
-    Err(e) => Err(e),
-    Ok(processed) => compilePattern(processed, options),
-  }
+  let processed = try processInit(init, mode: ModePattern)
+  return compilePattern(processed, options)
 }
 
 type ProcessMode =
@@ -261,53 +265,51 @@ function finishProcess(
     mode,
   )
 
-  return match hostFromBase(base) {
-    Err(e) => Err(e),
-    Ok(hostnameBase) => {
-      let hostname = pick(direct: init.hostname, fromBase: hostnameBase, defaultPattern: "*", mode)
-      let port = pick(
-        direct: init.port,
-        fromBase: match base {
-          None => None,
-          Some(u) => match u.port {
-            None => Some(""),
-            Some(n) => Some(int.toString(of: n)),
-          },
-        },
-        defaultPattern: "*",
-        mode,
-      )
-
-      produce match pickPathname(init, base, mode) {
-        Err(e) => Err(e),
-        Ok(pathname) => {
-          let search = pick(
-            direct: init.search,
-            fromBase: match base {
-              None => None,
-              Some(u) => match u.query | None => Some("") | Some(q) => Some(q),
-            },
-            defaultPattern: "*",
-            mode,
-          )
-          let hash = pick(
-            direct: init.hash,
-            fromBase: match base {
-              None => None,
-              Some(u) => match u.fragment | None => Some("") | Some(f) => Some(f),
-            },
-            defaultPattern: "*",
-            mode,
-          )
-
-          // Spec: missing components for pattern mode default to "*".
-          produce Ok(
-            Processed(protocol, username, password, hostname, port, pathname, search, hash),
-          )
-        },
-      }
+  let hostnameBase = try hostFromBase(base)
+  let hostname = pick(direct: init.hostname, fromBase: hostnameBase, defaultPattern: "*", mode)
+  let port = pick(
+    direct: init.port,
+    fromBase: match base {
+      None => None,
+      Some(u) => match u.port {
+        None => Some(""),
+        Some(n) => Some(int.toString(of: n)),
+      },
     },
-  }
+    defaultPattern: "*",
+    mode,
+  )
+
+  let pathname = try pickPathname(
+
+    init,
+    base,
+    mode,
+  )
+  let search = pick(
+    direct: init.search,
+    fromBase: match base {
+      None => None,
+      Some(u) => match u.query | None => Some("") | Some(q) => Some(q),
+    },
+    defaultPattern: "*",
+    mode,
+  )
+  let hash = pick(
+    direct: init.hash,
+    fromBase: match base {
+      None => None,
+      Some(u) => match u.fragment | None => Some("") | Some(f) => Some(f),
+    },
+    defaultPattern: "*",
+    mode,
+  )
+
+  return Ok(
+
+    // Spec: missing components for pattern mode default to "*".
+    Processed(protocol, username, password, hostname, port, pathname, search, hash),
+  )
 }
 
 function hostFromBase(base: Option<Url>): Result<Option<String>, PatternError> {
@@ -363,74 +365,44 @@ function compilePattern(
   // Default port empty when special scheme default (simplified).
   let portStr = stripDefaultPort(protocol: processed.protocol, port: processed.port)
 
-  return match compileComponent(
+  let protocol = try compileComponent(
     input: processed.protocol,
     encodeKind: EncodeAsProtocol,
     options: defOpts,
-  ) {
-    Err(e) => Err(e),
-    Ok(protocol) => match compileComponent(
-      input: processed.username,
-      encodeKind: EncodeAsUserinfo,
-      options: defOpts,
-    ) {
-      Err(e) => Err(e),
-      Ok(username) => match compileComponent(
-        input: processed.password,
-        encodeKind: EncodeAsUserinfo,
-        options: defOpts,
-      ) {
-        Err(e) => Err(e),
-        Ok(password) => match compileComponent(
-          input: processed.hostname,
-          encodeKind: EncodeAsHostname,
-          options: hostOpts,
-        ) {
-          Err(e) => Err(e),
-          Ok(hostname) => match compileComponent(
-            input: portStr,
-            encodeKind: EncodeIdentity,
-            options: defOpts,
-          ) {
-            Err(e) => Err(e),
-            Ok(port) => match compileComponent(
-              input: processed.pathname,
-              encodeKind: EncodeAsPathname,
-              options: pathOpts,
-            ) {
-              Err(e) => Err(e),
-              Ok(pathname) => match compileComponent(
-                input: processed.search,
-                encodeKind: EncodeAsSearch,
-                options: caseOpts,
-              ) {
-                Err(e) => Err(e),
-                Ok(search) => match compileComponent(
-                  input: processed.hash,
-                  encodeKind: EncodeAsHash,
-                  options: caseOpts,
-                ) {
-                  Err(e) => Err(e),
-                  Ok(hash) => Ok(
-                    UrlPattern(
-                      protocol,
-                      username,
-                      password,
-                      hostname,
-                      port,
-                      pathname,
-                      search,
-                      hash,
-                    ),
-                  ),
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  }
+  )
+  let username = try compileComponent(
+    input: processed.username,
+    encodeKind: EncodeAsUserinfo,
+    options: defOpts,
+  )
+  let password = try compileComponent(
+    input: processed.password,
+    encodeKind: EncodeAsUserinfo,
+    options: defOpts,
+  )
+  let hostname = try compileComponent(
+    input: processed.hostname,
+    encodeKind: EncodeAsHostname,
+    options: hostOpts,
+  )
+  let port = try compileComponent(input: portStr, encodeKind: EncodeIdentity, options: defOpts)
+  let pathname = try compileComponent(
+    input: processed.pathname,
+    encodeKind: EncodeAsPathname,
+    options: pathOpts,
+  )
+  let search = try compileComponent(
+    input: processed.search,
+    encodeKind: EncodeAsSearch,
+    options: caseOpts,
+  )
+  let hash = try compileComponent(
+    input: processed.hash,
+    encodeKind: EncodeAsHash,
+    options: caseOpts,
+  )
+
+  return Ok(UrlPattern(protocol, username, password, hostname, port, pathname, search, hash))
 }
 
 function stripDefaultPort(protocol: String, port: String): String {
@@ -464,7 +436,7 @@ function compileComponent(
 ): Result<Component, PatternError> {
   let partList = try parts.parsePatternString(input, options, encodeKind)
     |> result.mapErr(to: mapParseErr)
-  let patternString = try parts.generatePatternString(parts: partList, options)
+  let patternString = try parts.generatePatternString(parts: partList)
     |> result.mapErr(to: toPatternArith)
   let hasRe = try partsHaveRegexp(partList) |> result.mapErr(to: toPatternArith)
   let names = collectNames(partList, acc: [])
@@ -1089,7 +1061,8 @@ function nthTok(tokens: List<Token>, i: Int, at: Int): Option<Token> {
       produce Some(h)
     } else {
       produce match at + 1 {
-        Err(payload) => panic("nthTok: index overflow: " + inspect(payload)),
+        // Index walk soft-fails on arith overflow (no token).
+        Err(_) => None,
         Ok(nextAt) => nthTok(tokens: rest, i, at: nextAt),
       }
     },
@@ -1133,25 +1106,15 @@ function hasNonSpecialChar(p: CtorParser, index: Int, value: String): Option<Str
 
 function nextIsAuthoritySlashes(p: CtorParser): Option<String> {
   return match p.tokenIndex + 1 {
-    Err(discarded) => panic(
-      "nextIsAuthoritySlashes: tokenIndex+1 overflow: " + inspect(discarded)
-    ),
+    Err(_) => None,
     Ok(i1) => {
       if (!hasNonSpecialChar(p, index: i1, value: "/")) {
         produce None
       }
 
       produce match p.tokenIndex + 2 {
-        Err(noted) => panic(
-          "nextIsAuthoritySlashes: tokenIndex+2 overflow: " + inspect(noted)
-        ),
-        Ok(i2) => {
-          if (hasNonSpecialChar(p, index: i2, value: "/")) {
-            produce Some("//")
-          }
-
-          produce None
-        },
+        Err(_) => None,
+        Ok(i2) => hasNonSpecialChar(p, index: i2, value: "/") ? Some("//") : None,
       }
     },
   }
@@ -1193,57 +1156,37 @@ function isIpv6Close(p: CtorParser): Option<String> {
 // ── Match / exec / test ────────────────────────────────────────────────
 
 /// Execute pattern against a URL string (optional base for relative input).
+/// WHATWG-style: pure non-match **and** evaluation failure both become `None`.
 export function exec(
   pattern: UrlPattern,
   input: String,
   baseURL: Option<String>,
 ): Option<UrlPatternResult> {
   return match matchUrlString(pattern, input, baseURL) {
-    NoMatch => None,
     Matched(r) => Some(r),
+    NoMatch => None,
+    // Collapse cause at the Option boundary (spec: invalid input → no result).
+    MatchFailed(_) => None,
   }
 }
 
-/// Like exec but as MatchOutcome (Matched | NoMatch).
+/// Like exec but as MatchOutcome — keeps evaluation failures distinct from NoMatch.
 export function matchUrlString(
   pattern: UrlPattern,
   input: String,
   baseURL: Option<String>,
 ): MatchOutcome {
-  let base = match baseURL {
-    None => None,
-    Some(b) => match url.parseAbsolute(input: b) {
-      Err(payload) => {
-        discard payload
-        produce None
-      },
-      Ok(u) => Some(u),
-    },
-  }
-  // If base parse failed but base was given, no match.
   return match baseURL {
-    Some(discarded) => {
-      discard discarded
-      produce match base {
-      None => NoMatch,
-      Some(hit) => {
-        discard hit
-        produce match url.parse(input, base) {
-        Err(noted) => {
-          discard noted
-          produce NoMatch
-        },
-        Ok(u) => matchComponents(pattern, u, inputs: [input]),
-      }
-      },
-    }
-    },
     None => match url.parseAbsolute(input) {
-      Err(seen) => {
-        discard seen
-        produce NoMatch
-      },
+      Err(e) => MatchFailed(MatchUrlError(e)),
       Ok(u) => matchComponents(pattern, u, inputs: [input]),
+    },
+    Some(b) => match url.parseAbsolute(input: b) {
+      Err(e) => MatchFailed(MatchUrlError(e)),
+      Ok(baseUrl) => match url.parse(input, base: Some(baseUrl)) {
+        Err(e) => MatchFailed(MatchUrlError(e)),
+        Ok(u) => matchComponents(pattern, u, inputs: [input]),
+      },
     },
   }
 }
@@ -1254,6 +1197,18 @@ export function matchUrl(pattern: UrlPattern, u: Url): MatchOutcome {
 }
 
 function matchComponents(pattern: UrlPattern, u: Url, inputs: List<String>): MatchOutcome {
+  // `try` requires Result; Err carries the public MatchOutcome directly.
+  return match matchComponentsResult(pattern, u, inputs) {
+    Ok(r) => Matched(r),
+    Err(outcome) => outcome,
+  }
+}
+
+function matchComponentsResult(
+  pattern: UrlPattern,
+  u: Url,
+  inputs: List<String>,
+): Result<UrlPatternResult, MatchOutcome> {
   let protocol = u.scheme
   let username = u.username
   let password = u.password
@@ -1261,57 +1216,38 @@ function matchComponents(pattern: UrlPattern, u: Url, inputs: List<String>): Mat
   let search = match u.query | None => "" | Some(q) => q
   let hash = match u.fragment | None => "" | Some(f) => f
 
-  return match url.hostString(url: u) {
-    Err(payload) => panic("matchComponents: hostString failed: " + inspect(payload)),
-    Ok(hostname) => match url.pathname(url: u) {
-      Err(discarded) => panic(
-        "matchComponents: pathname failed: " + inspect(discarded)
-      ),
-      Ok(pathname) => match matchOne(c: pattern.protocol, input: protocol) {
-        None => NoMatch,
-        Some(protocolR) => match matchOne(c: pattern.username, input: username) {
-          None => NoMatch,
-          Some(usernameR) => match matchOne(c: pattern.password, input: password) {
-            None => NoMatch,
-            Some(passwordR) => match matchOne(c: pattern.hostname, input: hostname) {
-              None => NoMatch,
-              Some(hostnameR) => match matchOne(c: pattern.port, input: port) {
-                None => NoMatch,
-                Some(portR) => match matchOne(c: pattern.pathname, input: pathname) {
-                  None => NoMatch,
-                  Some(pathnameR) => match matchOne(c: pattern.search, input: search) {
-                    None => NoMatch,
-                    Some(searchR) => match matchOne(c: pattern.hash, input: hash) {
-                      None => NoMatch,
-                      Some(hashR) => Matched(
-                        UrlPatternResult(
-                          inputs,
-                          protocol: protocolR,
-                          username: usernameR,
-                          password: passwordR,
-                          hostname: hostnameR,
-                          port: portR,
-                          pathname: pathnameR,
-                          search: searchR,
-                          hash: hashR,
-                        ),
-                      ),
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  }
+  let hostname = try url.hostString(url: u)
+    |> result.mapErr(to: (e) => MatchFailed(MatchArithError(e)))
+  let pathname = try url.pathname(url: u)
+    |> result.mapErr(to: (e) => MatchFailed(MatchArithError(e)))
+  let protocolR = try matchOne(c: pattern.protocol, input: protocol)
+  let usernameR = try matchOne(c: pattern.username, input: username)
+  let passwordR = try matchOne(c: pattern.password, input: password)
+  let hostnameR = try matchOne(c: pattern.hostname, input: hostname)
+  let portR = try matchOne(c: pattern.port, input: port)
+  let pathnameR = try matchOne(c: pattern.pathname, input: pathname)
+  let searchR = try matchOne(c: pattern.search, input: search)
+  let hashR = try matchOne(c: pattern.hash, input: hash)
+
+  return Ok(
+    UrlPatternResult(
+      inputs,
+      protocol: protocolR,
+      username: usernameR,
+      password: passwordR,
+      hostname: hostnameR,
+      port: portR,
+      pathname: pathnameR,
+      search: searchR,
+      hash: hashR,
+    ),
+  )
 }
 
-function matchOne(c: Component, input: String): Option<ComponentResult> {
+function matchOne(c: Component, input: String): Result<ComponentResult, MatchOutcome> {
   return match parts.matchParts(parts: c.parts, input, options: c.options) {
-    None => None,
-    Some(groups) => Some(ComponentResult(input, groups)),
+    None => Err(NoMatch),
+    Some(groups) => Ok(ComponentResult(input, groups)),
   }
 }
 

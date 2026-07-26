@@ -8,7 +8,7 @@ function doubleHead(of: List<Int>): Option<Int> {
     Some(n) => match n * 2 {
       Ok(m) => Some(m),
       Err(e) => {
-        discard e
+        e
         produce None
       },
     },
@@ -16,7 +16,7 @@ function doubleHead(of: List<Int>): Option<Int> {
 }
 
 function wrapper(unused: Int): Option<Int> {
-  discard unused
+  unused
   let users = [1, 2, 3]
     |> list.map(transform: (n) => n + 1)
     |> list.map(
@@ -25,7 +25,7 @@ function wrapper(unused: Int): Option<Int> {
       ) => match r {
         Ok(m) => m,
         Err(e) => {
-          discard e
+          e
           produce 0
         },
       },

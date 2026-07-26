@@ -12,7 +12,7 @@ export function main(): Result<Int, ArithError> {
       ) => match r {
         Ok(m) => m,
         Err(e) => {
-          discard e
+          e
           produce 0
         },
       },
@@ -24,7 +24,7 @@ export function main(): Result<Int, ArithError> {
       ) => match n % 4 {
         Ok(r) => r == 0 ? Keep : Drop,
         Err(e) => {
-          discard e
+          e
           produce Drop
         },
       },

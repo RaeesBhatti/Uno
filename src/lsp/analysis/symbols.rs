@@ -128,7 +128,6 @@ fn is_keyword(name: &str) -> bool {
             | "test"
             | "panic"
             | "inspect"
-            | "discard"
             | "true"
             | "false"
             | "void"
@@ -499,8 +498,7 @@ fn collect_expr_names(expr: &Expr, name: &str, out: &mut Vec<(u32, u32)>) {
         | ExprKind::Return(operand)
         | ExprKind::Produce(operand)
         | ExprKind::Panic(operand)
-        | ExprKind::Inspect(operand)
-        | ExprKind::Discard(operand) => collect_expr_names(operand, name, out),
+        | ExprKind::Inspect(operand) => collect_expr_names(operand, name, out),
         ExprKind::Record(items) => {
             for item in items {
                 match item {

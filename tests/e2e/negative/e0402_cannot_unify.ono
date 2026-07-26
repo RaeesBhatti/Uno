@@ -1,5 +1,5 @@
 function f(unused: Int): Int {
-  discard unused
+  unused
   return if (1 == "x") {
     1
   } else {

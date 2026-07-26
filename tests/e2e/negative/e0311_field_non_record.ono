@@ -1,4 +1,4 @@
 function f(unused: Int): (Int) => Int {
-  discard unused
+  unused
   return (u) => u.name
 }

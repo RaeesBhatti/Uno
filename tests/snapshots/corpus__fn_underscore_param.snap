@@ -1,0 +1,8 @@
+---
+source: tests/corpus.rs
+expression: rendered
+---
+error[E0011]: expected a lowercase name as a function parameter label, found `_`
+  --> fn_underscore_param.ono:2:12
+   function f(_: Int): Int {
+              ^

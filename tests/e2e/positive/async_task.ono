@@ -1,16 +1,16 @@
 import "ono:log"
-import "ono:task"
+import "ono:asyncresult"
 
 type Fail =
   | NonPositive
   | ArithFail
 
-async function work(of: Int): Task<Int, Fail> {
+async function work(of: Int): AsyncResult<Int, Fail> {
   if (of > 0) {
     return match of * 2 {
       Ok(n) => Ok(n),
       Err(e) => {
-        discard e
+        e
         produce Err(ArithFail)
       },
     }
@@ -19,7 +19,7 @@ async function work(of: Int): Task<Int, Fail> {
   return Err(NonPositive)
 }
 
-export async function main(): Task<Int, Fail> {
+export async function main(): AsyncResult<Int, Fail> {
   let r = await work(of: 21)
   let n = try r
   if (!(n == 42)) {

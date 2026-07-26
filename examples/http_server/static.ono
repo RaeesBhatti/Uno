@@ -2,7 +2,7 @@
 // Site root is process-relative (run server from the monorepo root).
 
 import "nodejs:fs"
-import { type IoError, NotFound, Permission, File, Directory, Missing } from "nodejs:fs"
+import { type IoError, type Entry, NotFound, Permission, File, Directory, Missing } from "nodejs:fs"
 import "file:./http.ono"
 import { type Response } from "file:./http.ono"
 import "ono:string"
@@ -34,16 +34,27 @@ export function fileResponse(urlPath: String): Response {
   }
 }
 
+/// Tag-only Entry discrimination (residual discard home for File size).
+type EntryForm =
+  | EntryIsFile
+  | EntryIsDirectory
+  | EntryIsMissing
+
+function entryForm(ent: Entry): EntryForm {
+  return match ent {
+    File(_) => EntryIsFile,
+    Directory => EntryIsDirectory,
+    Missing => EntryIsMissing,
+  }
+}
+
 function serveDisk(disk: String, urlPath: String): Response {
   return match fs.entry(path: disk) {
     Err(e) => mapIoError(err: e),
-    Ok(ent) => match ent {
-      Missing => http.notFound,
-      File(size) => {
-        discard size
-        produce readFile(disk, urlPath)
-      },
-      Directory => serveIndex(disk),
+    Ok(ent) => match entryForm(ent) {
+      EntryIsMissing => http.notFound,
+      EntryIsFile => readFile(disk, urlPath),
+      EntryIsDirectory => serveIndex(disk),
     },
   }
 }
@@ -52,13 +63,10 @@ function serveIndex(disk: String): Response {
   let indexPath = disk + "/index.html"
   return match fs.entry(path: indexPath) {
     Err(e) => mapIoError(err: e),
-    Ok(ent) => match ent {
-      File(size) => {
-        discard size
-        produce readFile(disk: indexPath, urlPath: "/index.html")
-      },
-      Directory => http.notFound,
-      Missing => http.notFound,
+    Ok(ent) => match entryForm(ent) {
+      EntryIsFile => readFile(disk: indexPath, urlPath: "/index.html"),
+      EntryIsDirectory => http.notFound,
+      EntryIsMissing => http.notFound,
     },
   }
 }
@@ -77,7 +85,7 @@ function readFile(disk: String, urlPath: String): Response {
 
 function mapIoError(err: IoError): Response {
   return match err {
-    NotFound(message) => http.notFoundMessage(message: message),
+    NotFound(message) => http.notFoundMessage(message),
     Permission(message) => http.forbidden(message: message + "\n"),
     other => http.internalError(message: "filesystem error: " + inspect(other) + "\n"),
   }
@@ -132,15 +140,18 @@ function validateSegments(
 
       produce match segmentOk(text: seg.part) {
         Err(e) => Err(e),
-        Ok(None) => Ok(None),
-        Ok(Some(nestedHit)) => {
-          discard nestedHit
-          let nextAcc = if (string.length(of: acc) == 0) {
-            produce seg.part
-          } else {
-            produce acc + "/" + seg.part
+        Ok(status) => {
+          // Presence only — valid segment text is already `seg.part`.
+          if (status) {
+            let nextAcc = if (string.length(of: acc) == 0) {
+              produce seg.part
+            } else {
+              produce acc + "/" + seg.part
+            }
+            produce validateSegments(text, from: seg.next, acc: nextAcc)
           }
-          produce validateSegments(text, from: seg.next, acc: nextAcc)
+
+          produce Ok(None)
         },
       }
     },
@@ -181,16 +192,15 @@ function segmentOkFrom(text: String, from: Int): Result<Option<String>, ArithErr
   }
 
   let ch = string.slice(of: text, from, to: try from + 1)
-  return match segCharClass(ch) {
-    None => Ok(None),
-    Some(seen) => {
-      discard seen
-      produce segmentOkFrom(text, from: try from + 1)
-    },
+  // Presence only (R-TOBOOL); payload is the char already bound as `ch`.
+  if (segCharClass(ch)) {
+    return segmentOkFrom(text, from: try from + 1)
   }
+
+  return Ok(None)
 }
 
-/// Some(ch) when allowed in a path segment; None otherwise.
+/// Some(ch) when allowed in a path segment; None otherwise (callers use `if`).
 function segCharClass(ch: String): Option<String> {
   if (ch == "." || ch == "_" || ch == "-") {
     return Some(ch)
@@ -212,22 +222,20 @@ function joinRoot(root: String, rel: String): String {
 }
 
 function contentTypeFor(urlPath: String): Result<String, ArithError> {
-  return match extensionOf(urlPath) {
-    Err(e) => Err(e),
-    Ok(ext) => Ok(
-      match ext {
-        "html" => "text/html; charset=utf-8",
-        "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
-        "json" => "application/json",
-        "txt" => "text/plain; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "md" => "text/markdown; charset=utf-8",
-        _ => "application/octet-stream",
-      },
-    ),
-  }
+  let ext = try extensionOf(urlPath)
+  return Ok(
+    match ext {
+      "html" => "text/html; charset=utf-8",
+      "htm" => "text/html; charset=utf-8",
+      "css" => "text/css; charset=utf-8",
+      "js" => "text/javascript; charset=utf-8",
+      "json" => "application/json",
+      "txt" => "text/plain; charset=utf-8",
+      "svg" => "image/svg+xml",
+      "md" => "text/markdown; charset=utf-8",
+      _ => "application/octet-stream",
+    },
+  )
 }
 
 function extensionOf(urlPath: String): Result<String, ArithError> {

@@ -755,7 +755,12 @@ impl<'a> Emitter<'a> {
         let value = self.emit_expr(&bl.value);
         match &bl.lhs {
             LetLhs::Name(n) => {
+                if n.name == "_" {
+                    format!("  void ({value});
+")
+                } else {
                 format!("  const {} = {value};\n", js_ident(&n.name))
+                }
             }
             LetLhs::Record(rec) => {
                 let tmp = self.fresh("rec");
@@ -1077,10 +1082,6 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Inspect(inner) => {
                 format!("__ono.inspect({})", self.emit_expr(inner))
-            }
-            ExprKind::Discard(inner) => {
-                // Evaluate for any side effects, then yield JS undefined (Ono void).
-                format!("(void ({}), undefined)", self.emit_expr(inner))
             }
             ExprKind::Template(t) => self.emit_template(t),
         }

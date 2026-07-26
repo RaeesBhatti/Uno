@@ -185,6 +185,7 @@ function pathSepChar(c: String, scheme: String): Option<String> {
   if (specialScheme(scheme)) {
     return c == "/" || c == "\\" ? Some(c) : None
   }
+
   return c == "/" ? Some(c) : None
 }
 
@@ -413,10 +414,7 @@ function step(p: Parser, c: String): Parser {
     Query => stepQuery(p, c),
     Fragment => stepFragment(p, c),
     Finished => p,
-    Fail(e) => {
-      discard e
-      produce p
-    },
+    Fail(e) => withState(p, state: Fail(e)),
   }
 }
 
@@ -506,8 +504,7 @@ function stepNoScheme(p: Parser, c: String): Parser {
   return match p.base {
     None => withState(p, state: Fail(UrlMissingScheme)),
     Some(baseUrl) => match baseUrl.path {
-      PathOpaque(noted) => {
-        discard noted
+      PathOpaque(_) => {
         if (c == "#") {
           let url1 = Url(
             scheme: baseUrl.scheme,
@@ -527,8 +524,7 @@ function stepNoScheme(p: Parser, c: String): Parser {
           state: Fail(UrlParseFailure(message: "missing-scheme-non-relative-URL")),
         )
       },
-      PathList(seen) => {
-        discard seen
+      PathList(_) => {
         if (baseUrl.scheme == "file") {
           produce p |> withState(state: File) |> step(c)
         }
@@ -712,6 +708,7 @@ function stepAuthority(p: Parser, c: String): Parser {
   if (pathSepChar(c, scheme: p.url.scheme)) {
     return authorityDelimiter(p)
   }
+
   return p |> withBuffer(buffer: p.buffer + c) |> advance
 }
 
@@ -844,6 +841,7 @@ function hostDelimiter(p: Parser, c: String): Parser {
 
     return finishHostBuffer(p, c)
   }
+
   return finishHostBuffer(p, c)
 }
 
@@ -1041,6 +1039,7 @@ function stepPath(p: Parser, c: String): Parser {
   if (pathSepChar(c, scheme: p.url.scheme)) {
     return pathDelimiter(p, c)
   }
+
   return match percent.percentEncode(input: c, set: EncodePath) {
     Err(payload) => failArith(p, error: payload),
     Ok(encoded) => p |> withBuffer(buffer: p.buffer + encoded) |> advance,
@@ -1055,11 +1054,7 @@ function pathDelimiter(p: Parser, c: String): Parser {
 
   if (c == "?") {
     let url1 = setQuery(url: p1.url, query: Some(""))
-    return p1
-      |> withBuffer(buffer: "")
-      |> withUrl(url: url1)
-      |> withState(state: Query)
-      |> advance
+    return p1 |> withBuffer(buffer: "") |> withUrl(url: url1) |> withState(state: Query) |> advance
   }
 
   if (c == "#") {
@@ -1075,10 +1070,11 @@ function pathDelimiter(p: Parser, c: String): Parser {
   return p1 |> withBuffer(buffer: "") |> withState(state: Finished)
 }
 
+/// Kind only — literal text is the original buffer segment (not lowercased).
 type PathSegmentKind =
   | DoubleDot
   | SingleDot
-  | LiteralSegment(String)
+  | LiteralSegment
 
 function pathSegmentKind(seg: String): Result<PathSegmentKind, ArithError> {
   let lower = try percent.asciiLower(text: seg)
@@ -1090,7 +1086,7 @@ function pathSegmentKind(seg: String): Result<PathSegmentKind, ArithError> {
       "%2e%2e" => DoubleDot,
       "." => SingleDot,
       "%2e" => SingleDot,
-      other => LiteralSegment(other),
+      _ => LiteralSegment,
     },
   )
 }
@@ -1108,39 +1104,26 @@ function flushPathSegment(p: Parser): Parser {
       // Single-dot is a no-op on the path list; empty still serializes as `/`.
       produce withUrl(p, url: setPath(url: p.url, path: p.url.path))
     },
-    Ok(LiteralSegment(lowered)) => {
-      // Kind uses lowercased text; store the original segment.
-      discard lowered
-      let path1 = appendSegment(path: p.url.path, seg)
-      produce withUrl(p, url: setPath(url: p.url, path: path1))
+    Ok(LiteralSegment) => match appendSegment(path: p.url.path, seg) {
+      Err(e) => withState(p, state: Fail(e)),
+      Ok(path1) => withUrl(p, url: setPath(url: p.url, path: path1)),
     },
   }
 }
 function shortenPath(path: Path): Path {
   return match path {
     PathOpaque(s) => PathOpaque(s),
-    PathList(segs) => PathList(dropLast(items: segs)),
+    PathList(segs) => PathList(list.dropLast(of: segs)),
   }
 }
 
-function appendSegment(path: Path, seg: String): Path {
+/// Append a path-list segment. Opaque paths cannot gain segments (parser invariant).
+function appendSegment(path: Path, seg: String): Result<Path, UrlError> {
   return match path {
-    PathOpaque(noted) => {
-      discard noted
-      produce PathList([seg])
-    },
-    PathList(segs) => PathList(list.append(item: seg, onto: segs)),
-  }
-}
-
-function dropLast(items: List<String>): List<String> {
-  return match items {
-    [] => [],
-    [only] => {
-      discard only
-      produce []
-    },
-    [h, ...rest] => list.prepend(item: h, onto: dropLast(items: rest)),
+    PathOpaque(opaque) => Err(
+      UrlParseFailure(message: "cannot append path segment to opaque path: " + opaque),
+    ),
+    PathList(segs) => Ok(PathList(list.append(item: seg, onto: segs))),
   }
 }
 
@@ -1161,16 +1144,17 @@ function stepOpaquePath(p: Parser, c: String): Parser {
 
   return match percent.percentEncode(input: c, set: EncodeC0) {
     Err(seen) => failArith(p, error: seen),
-    Ok(encoded) => {
-      let path1 = match p.url.path {
-        PathOpaque(s) => PathOpaque(s + encoded),
-        PathList(segs) => {
-          // Opaque-path state should not hold a list; start fresh opaque.
-          discard segs
-          produce PathOpaque(encoded)
-        },
-      }
-      produce p |> withUrl(url: setPath(url: p.url, path: path1)) |> advance
+    Ok(encoded) => match p.url.path {
+      PathOpaque(s) => {
+        let path1 = PathOpaque(s + encoded)
+        produce p |> withUrl(url: setPath(url: p.url, path: path1)) |> advance
+      },
+      PathList(segs) => withState(
+        p,
+        state: Fail(
+          UrlParseFailure(message: "opaque-path state must not hold PathList: " + inspect(segs)),
+        ),
+      ),
     },
   }
 }

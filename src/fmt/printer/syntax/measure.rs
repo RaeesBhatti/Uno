@@ -472,10 +472,6 @@ impl<'a> Printer<'a> {
                 // do not parenthesize binaries under the keyword (R-M3-9).
                 7 + self.measure_flat_expr(inner)
             }
-            ExprKind::Discard(inner) => {
-                // "discard " = 8
-                8 + self.measure_flat_expr(inner)
-            }
             ExprKind::Panic(inner) | ExprKind::Inspect(inner) => {
                 // "panic("/")" / "inspect("/")" = 7 + inner + 1 closer?
                 // "inspect(" = 8, ")" = 1 → 9 + inner. Spelling is keyword + (expr).
@@ -966,13 +962,6 @@ impl<'a> Printer<'a> {
                     return true;
                 }
                 // Full lowest-precedence operand — no forced UnaryOperand parens.
-                self.advance_col_for_flat_expr(col, inner)
-            }
-            ExprKind::Discard(inner) => {
-                *col = col.saturating_add(8); // "discard "
-                if *col > LINE_BUDGET {
-                    return true;
-                }
                 self.advance_col_for_flat_expr(col, inner)
             }
             ExprKind::Panic(inner) | ExprKind::Inspect(inner) => {

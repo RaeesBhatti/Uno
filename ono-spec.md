@@ -19,7 +19,7 @@ platform concern (e.g. `onDataUntil`), not app-side cells.*
 
 *Changes from 0.9, in brief: **`Nil` is removed.** There is no unit type or
 value. **R-NO-DONE:** no ambient empty-success type (`Done` / `done()` / `std/done`).
-`main` / `test` return any success payload `T` | `Result<T, E>` | `Task<T, E>`.
+`main` / `test` return any success payload `T` | `Result<T, E>` | `AsyncResult<T, E>`.
 Domain nullary ADTs (`Logged`, `Written`, `Handled`, module-local tokens) stay
 where a named proof of progress is needed. **`if` always requires `else`.**
 Language carriers add **`UInt`** and **`Bytes`**; fixed widths live in
@@ -364,7 +364,7 @@ changes it.
 ```ts
 type UserId = Int
 type Token  = { hash: String, expires: Int }
-type Handler = (Request) => Task<Response, HttpError>
+type Handler = (Request) => AsyncResult<Response, HttpError>
 ```
 
 > `type Name = T`, where the right-hand side is an existing type (not a
@@ -438,7 +438,7 @@ it to an abstract type with an invoker. Revisit trigger recorded in §16.)
 | `List<T>` | `std/list` | immutable, array-backed; literal `[1, 2, 3]` |
 | `Dict<K, V>` | `std/dict` | immutable map; `K` restricted, §10.2 |
 | `Set<T>` | `std/set` | immutable set; `T` restricted as Dict keys, §10.2 |
-| `Task<T, E>` | `std/task` | typed future, §8 |
+| `AsyncResult<T, E>` | `std/asyncresult` | typed future, §8 |
 | `Decoder<T>` | `std/decode` | wire-value refiner, §12.1 |
 | `JsonValue` | `std/json` | closed JSON grammar, §13 |
 
@@ -906,7 +906,7 @@ function loadConfig(path: String): Result<Config, ConfigError> {
 `expr?` requires `expr : Result<T, E>`; it evaluates to `T` on `Ok` and otherwise
 early-exits with `Err(e)` — from the nearest enclosing `function` (whose declared/
 inferred error type must unify with `E`; convert with `result.mapErr` first). In
-`async` functions the exit early-completes the `Task` with `Err(e)` (§8.1).
+`async` functions the exit early-completes the `AsyncResult` with `Err(e)` (§8.1).
 Because `?` is looser than pipes (§4.3), it takes the whole pipeline on its left.
 
 **`?` is legal exactly where `return` is** (§4.6): directly in a `function` body,
@@ -943,18 +943,18 @@ with a stack trace. There is no `assert` keyword — write an explicit
 
 ---
 
-## 8. Async: Task
+## 8. Async: AsyncResult
 
 ### 8.1 The type
 
-`Task<T, E>` is a typed future that completes `Ok(T)` or `Err(E)` — never an
-untyped rejection. `async function f(...): Task<T, E>` bodies produce
+`AsyncResult<T, E>` is a typed future that completes `Ok(T)` or `Err(E)` — never an
+untyped rejection. `async function f(...): AsyncResult<T, E>` bodies produce
 `Result<T, E>` values (`Ok(...)`/`Err(...)`), and calling `f` starts the task.
 Inside an `async` function, `?` early-completes the task with `Err(e)`.
 
 ### 8.2 `await`
 
-> `await t` requires `t : Task<T, E>` and evaluates to **`Result<T, E>`**.
+> `await t` requires `t : AsyncResult<T, E>` and evaluates to **`Result<T, E>`**.
 > Legal only inside `async` functions.
 
 Making `await` yield the `Result` (rather than magically unwrapping) is what makes
@@ -980,7 +980,7 @@ its address, so there is no spelling that silently picks the other one.
 
 ### 8.4 Combinators and cancellation
 
-`task.all : (List<Task<T, E>>) => Task<List<T>, E>` — first `Err` wins;
+`task.all : (List<AsyncResult<T, E>>) => AsyncResult<List<T>, E>` — first `Err` wins;
 cancellation is **requested** for the rest, and each observes it at its next
 `await` point; a task with no remaining `await` points runs to completion and its
 result is discarded. `task.race`, `task.map`, `task.mapErr` likewise. Cancellation
@@ -1009,7 +1009,7 @@ explicitly via `task.controller()`.
 ### 8.5 Entry point
 
 An executable module exports `main`, of type `() => T`, `() => Result<T, E>`,
-or `() => Task<T, E>` for any success payload `T` (R-NO-DONE: no ambient unit).
+or `() => AsyncResult<T, E>` for any success payload `T` (R-NO-DONE: no ambient unit).
 The runtime runs it; an `Err` is printed via `inspect` (§10.3) and the process
 exits with status 1. Non-`Err` success values (including bare `T` and `Ok(T)`)
 exit cleanly.
@@ -1045,7 +1045,7 @@ abstract type is a different type from its underlying, outside its home module).
 every component type is (an abstract type inherits
 its underlying type's comparability — the *equation* is hidden, the *capability*
 is not, so `UserId == UserId` works everywhere). `==` at a type containing a
-function or `Task` anywhere in its structure is a compile error, and the
+function or `AsyncResult` anywhere in its structure is a compile error, and the
 message names the offending field path. Normative cases:
 
 | Type | `==` means |
@@ -1054,7 +1054,7 @@ message names the offending field path. Normative cases:
 | `Float` | IEEE: `NaN == NaN` is **false**; `-0.0 == 0.0` is **true** |
 | records, ADTs, `Option`, `Result`, `List`, `Dict`, `Set` | recursive structural equality of contents (components must be comparable) |
 | abstract types | the underlying type's equality (same values, same answer) |
-| functions, `Task` | **compile error** — not comparable |
+| functions, `AsyncResult` | **compile error** — not comparable |
 
 So `handlers == handlers` (a record with a function-valued field, §3.2) is rejected
 at compile time with the field path. Generic code that needs equality takes a
@@ -1220,8 +1220,8 @@ Every extern call is wrapped: **a synchronous throw from an extern function
 panics**, carrying the JS error's message — an undeclared throw is a bug *in the
 binding*. (This is not a trust policy but a representation fact: Ono has no
 exceptions, so an escaping throw has no type to arrive at.) Bindings that expect
-throws catch on the JS side and return encoded results, or declare `Task`. A
-rejected foreign Promise completes the `Task` with `Err` at the declared error
+throws catch on the JS side and return encoded results, or declare `AsyncResult`. A
+rejected foreign Promise completes the `AsyncResult` with `Err` at the declared error
 type (`web/http` uses `HttpError`, §13).
 
 ### 12.4 Functions across the boundary
@@ -1254,7 +1254,7 @@ and every written argument's name is call-site syntax (§5.1). Core modules:
 
 ```
 std/bool  std/int  std/uint  std/float  std/string  std/bytes
-std/list  std/dict  std/set  std/option  std/result  std/task
+std/list  std/dict  std/set  std/option  std/result  std/asyncresult
 std/decode  std/json  std/log  std/refine
 std/u8  std/u16  std/u32  std/i32
 ```
@@ -1325,7 +1325,7 @@ test "sorting is stable" {
 ```
 
 A `test` block is checked like `main`: any coherent success payload
-`() => T` / `Result<T, E>` / `Task<T, E>` (async); every path must `return`.
+`() => T` / `Result<T, E>` / `AsyncResult<T, E>` (async); every path must `return`.
 `?` and `return` target the block. A test **fails on panic or on an `Err`
 result/completion**, printed via `inspect`. Prefer explicit
 `if (!(x == y)) { panic("…") }` (or a `return` of a `Result`) over hidden

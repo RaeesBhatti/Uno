@@ -55,7 +55,7 @@ export function main(): Result<Int, DemoError> {
       let n = match list.length(of: many) {
         Ok(v) => v,
         Err(err) => {
-          discard err
+          err
           produce 0
         },
       }

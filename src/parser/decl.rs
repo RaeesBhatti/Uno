@@ -1095,7 +1095,7 @@ mod tests {
     #[test]
     fn type_handler_function_rhs_verbatim() {
         // ono-spec.md §3.4 line 333, verbatim.
-        let out = parse_src("type Handler = (Request) => Task<Response, HttpError>\n");
+        let out = parse_src("type Handler = (Request) => AsyncResult<Response, HttpError>\n");
         let t = type_abstract(&out);
         assert_eq!(t.name.name, "Handler");
         match &t.underlying.kind {
@@ -1104,12 +1104,12 @@ mod tests {
                 named_ty(&params[0], "Request");
                 match &ret.kind {
                     TypeExprKind::Named { name, args } => {
-                        assert_eq!(name.name, "Task");
+                        assert_eq!(name.name, "AsyncResult");
                         assert_eq!(args.len(), 2);
                         named_ty(&args[0], "Response");
                         named_ty(&args[1], "HttpError");
                     }
-                    other => panic!("expected Named Task, got {other:?}"),
+                    other => panic!("expected Named AsyncResult, got {other:?}"),
                 }
             }
             other => panic!("expected Function, got {other:?}"),
@@ -1988,7 +1988,7 @@ mod tests {
 
     #[test]
     fn function_async_is_async_true() {
-        let out = parse_src("async function f(): Task<Int, Err> { 0 }\n");
+        let out = parse_src("async function f(): AsyncResult<Int, Err> { 0 }\n");
         let f = function_decl_of(&out);
         assert!(f.is_async);
         assert!(!f.export);
@@ -1997,12 +1997,12 @@ mod tests {
         match f.return_type.as_ref() {
             Some(te) => match &te.kind {
                 TypeExprKind::Named { name, args } => {
-                    assert_eq!(name.name, "Task");
+                    assert_eq!(name.name, "AsyncResult");
                     assert_eq!(args.len(), 2);
                     assert!(matches!(args[0].kind, TypeExprKind::Named { .. }));
                     named_ty(&args[1], "Err");
                 }
-                other => panic!("expected Task<Int, Err>, got {other:?}"),
+                other => panic!("expected AsyncResult<Int, Err>, got {other:?}"),
             },
             None => panic!("expected return type"),
         }
@@ -2124,7 +2124,7 @@ mod tests {
 
     #[test]
     fn export_async_function_sets_both_flags() {
-        let out = parse_src("export async function main(): Task<Int, String> { Ok(0) }\n");
+        let out = parse_src("export async function main(): AsyncResult<Int, String> { Ok(0) }\n");
         let f = function_decl_of(&out);
         assert!(f.export);
         assert!(f.is_async);

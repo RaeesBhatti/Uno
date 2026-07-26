@@ -362,31 +362,13 @@ function splitDotsFrom(
 }
 
 function lastPart(parts: List<String>): Option<String> {
-  return match parts {
-    [] => None,
-    [only] => Some(only),
-    [hit, ...rest] => {
-      discard hit
-      produce lastPart(parts: rest)
-    },
-  }
+  return list.last(of: parts)
 }
 
 function penultimatePart(parts: List<String>): Option<String> {
-  return match parts {
-    [] => None,
-    [hit] => {
-      discard hit
-      produce None
-    },
-    [a, hit] => {
-      discard hit
-      produce Some(a)
-    },
-    [hit, ...rest] => {
-      discard hit
-      produce penultimatePart(parts: rest)
-    },
+  return match list.tail(of: list.reverse(of: parts)) {
+    None => None,
+    Some(rest) => list.head(of: rest),
   }
 }
 

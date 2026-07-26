@@ -1436,7 +1436,7 @@ fn document_highlight_if_else_chain() {
 fn document_highlight_tightest_scope_match_and_await() {
     // `match` = that construct's keyword + arm `=>` (not nested matches);
     // `await` = same callable, not the other function.
-    let src = r#"async function f(x: Option<Int>): Task<Int, String> {
+    let src = r#"async function f(x: Option<Int>): AsyncResult<Int, String> {
   let a = await t1
   return match x {
     None => {
@@ -1450,7 +1450,7 @@ fn document_highlight_tightest_scope_match_and_await() {
   }
 }
 
-async function g(unused: Int): Task<Int, String> {
+async function g(unused: Int): AsyncResult<Int, String> {
   let b = await t2
   return Ok(b)
 }

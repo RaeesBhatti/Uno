@@ -453,7 +453,7 @@ touched.
 Files: `src/parser.rs` only.
 Spec: §3.2 record types (:229), §3.3 (:278-326), §3.4 (:328-341; fence
 interior :331-333, the Handler line itself :333:
-`type Handler = (Request) => Task<Response, HttpError>`), §3.6
+`type Handler = (Request) => AsyncResult<Response, HttpError>`), §3.6
 (:422-437), §12.2 (:1118-1159). Rulings R-M2-3, R-M2-4, R-M2-5, R-M2-18,
 R-M2-20; export legality (E0022) and PLAN.md item 2/3.
 

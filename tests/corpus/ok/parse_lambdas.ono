@@ -5,7 +5,7 @@ let typed = (
   x: Int,
   y: String,
 ) => {
-  discard y
+  y
   produce x
 }
 let zero = () => 0
@@ -15,13 +15,13 @@ let nested = (f) => (x) => f(x)
 
 // R-RELEVANT: module lets must be observed.
 export function main(): Int {
-  discard id
-  discard add
-  discard typed
-  discard zero
-  discard recordParen
-  discard recordBare
-  discard nested
+  id
+  add
+  typed
+  zero
+  recordParen
+  recordBare
+  nested
 
   return 0
 }

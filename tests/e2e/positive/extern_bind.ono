@@ -21,7 +21,7 @@ export function main(): Int {
   if (!match maybe(useForeign: false, n: 21) {
     Ok(v) => v == 42,
     Err(e) => {
-      discard e
+      e
       produce false
     },
   }) {

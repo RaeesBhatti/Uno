@@ -18,7 +18,7 @@ JSON layering.*
   `Bytes`. Fixed widths (`U8`…`I32`) are abstract types in std.
 - **Empty success:** domain nullary ADT tokens (`Logged`, `Written`, …) when
   a named proof is needed — **no** ambient `Done`/`std/done` (R-NO-DONE).
-  `main` returns any `T` | `Result<T, E>` | `Task<T, E>`.
+  `main` returns any `T` | `Result<T, E>` | `AsyncResult<T, E>`.
 - **`if` requires `else`.** There is no unit-typed one-armed `if`.
 
 ## 1. Goals
@@ -150,7 +150,7 @@ A universal unit type lets APIs type-check without modeling outcomes
 | Success with payload `T`, or error `E` | `Result<T, E>` |
 | Success with **no** payload, or error `E` | `Result<Proof, E>` where `Proof` is a **nullary ADT** token |
 | Side-effecting operation | Return a **named token**, an updated value, `Result`, or `Option` — not void |
-| `main` / process entry | e.g. `Result<T, E>` or `Task<T, E>` for any payload `T` — not `Nil`/`Done` |
+| `main` / process entry | e.g. `Result<T, E>` or `AsyncResult<T, E>` for any payload `T` — not `Nil`/`Done` |
 | Unreachable / diverging | `Never` |
 
 **Empty success is a nullary ADT (or opaque non-Bool brand), not abstract Bool.**
@@ -420,7 +420,7 @@ Built-ins used with carriers and brands:
 | `List<T>` | Immutable, array-backed; `T` must be a real type (no unit filler) |
 | `Dict<K, V>` | `K` restricted (comparable); prefer not to use raw `Float` keys |
 | `Set<T>` | Same key restrictions as `Dict` |
-| `Task<T, E>` | Typed future; completes `Ok(T)` or `Err(E)` — same no-unit rule as `Result` |
+| `AsyncResult<T, E>` | Typed future; completes `Ok(T)` or `Err(E)` — same no-unit rule as `Result` |
 
 
 Records, **declared ADTs**, abstract-over-record/function handles, generics, and
@@ -428,7 +428,7 @@ bidirectional checking follow the language core (`ono-spec.md`, adjusted for
 no `Nil`, one `Bool`, no anonymous unions).
 
 **Anonymity may flow, not rest:** anonymous records are for parameters,
-returns, locals, and carriers (`Option` / `Result` / `Task`). Data that rests
+returns, locals, and carriers (`Option` / `Result` / `AsyncResult`). Data that rests
 uses declared types (including brands and shapes).
 
 ### 10.1 Empty success pattern
@@ -598,7 +598,7 @@ std/decode      Decoder (incl. bool)
 std/option      Option, None, Some, helpers
 std/result      Result, Ok, Err, helpers
 
-(+ List Dict Set Task Decoder; user ADTs)
+(+ List Dict Set AsyncResult Decoder; user ADTs)
 ```
 
 Optional later std brands (same mechanism as userland): e.g. `Port`,

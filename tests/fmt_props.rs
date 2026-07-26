@@ -128,12 +128,12 @@ fn arb_expr(depth: u32) -> BoxedStrategy<String> {
         // Unary
         arb_lower().prop_map(|e| format!("!{e}")),
         arb_lower().prop_map(|e| format!("-{e}")),
-        // return / discard / await / inspect / panic — leaf operands only so
+        // return / await / inspect / panic — leaf operands only so
         // they never absorb a following `* 0` from composition at module level
         // incorrectly... actually module composition is separate statements.
         // Still restrict to leaves to avoid `return a |> b` dirty forms.
         leaf.clone().prop_map(|e| format!("return {e}")),
-        leaf.clone().prop_map(|e| format!("discard {e}")),
+        leaf.clone().prop_map(|e| format!("{e}")),
         arb_lower().prop_map(|e| format!("await {e}")),
         arb_lower().prop_map(|e| format!("inspect({e})")),
         arb_lower().prop_map(|e| format!("panic({e})")),
@@ -252,11 +252,15 @@ fn arb_body_decl() -> impl Strategy<Value = String> {
             .prop_map(|(a, x, b, y)| { format!("let {a} = {x}\n\nlet {b} = {y}\n") }),
         // match expression in function — generated patterns (M3-plan T6)
         (arb_lower(), arb_pattern(1), arb_int_lit()).prop_map(|(s, p, e)| {
-            format!("function f(unused: Int): Int {{ match {s} {{ {p} => {e} }} }}\n")
+            format!(
+                "function f(unused: Int): Int {{\n  unused\n  match {s} {{ {p} => {e} }}\n}}\n"
+            )
         }),
         // match with guard and boundary trivia after `if`
         (arb_lower(), arb_pattern(0), arb_comment(), arb_int_lit()).prop_map(|(s, p, c, e)| {
-            format!("function f(unused: Int): Int {{ match {s} {{ {p} if {c}\ntrue => {e} }} }}\n")
+            format!(
+                "function f(unused: Int): Int {{\n  unused\n  match {s} {{ {p} if {c}\ntrue => {e} }}\n}}\n"
+            )
         }),
         // pipeline with optional stage
         (arb_lower(), arb_lower()).prop_map(|(a, f)| format!("let x = {a} |?> {f}\n")),
@@ -264,7 +268,7 @@ fn arb_body_decl() -> impl Strategy<Value = String> {
         Just("let x = try try g()\n".into()),
         // R-M2-25 groups
         Just("let x = (return a) + b\n".into()),
-        Just("let x = (discard a) && b\n".into()),
+        Just("let x = (a) && b\n".into()),
         // width-edge list
         (20usize..35).prop_map(|n| {
             let body = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
@@ -520,7 +524,9 @@ fn non_skippable_regressions() {
         "let x = (a ?? b) ?? c\n",
         "let x = 1 // keep\n",
         "// keep\nlet x = 1\n",
-        "function f(unused: Int): Int {\n  a\n  (-b)\n}\n",
+        "function f(unused: Int): Int {
+  unused
+\n  a\n  (-b)\n}\n",
         "let raw = try path |> json.parse |> result.mapErr(to: ParseError)\n",
         "type Opt<T> = Some(T) | None\n",
         // ListRest::Wildcard (`..._`) — clean reparse, carriers, trivia, idempotence.

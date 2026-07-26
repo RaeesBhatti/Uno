@@ -9,29 +9,30 @@ export type Set<T> = Set(private items: List<T>)
 /// Build a set from a list. Duplicates are dropped (membership uses `==`).
 /// Empty set: `from(items: [])`.
 export function from<T>(items: List<T>): Set<T> {
-  return foldInsert(of: items, into: Set(items: []))
+  return foldInsert(items, into: Set(items: []))
 }
 
-export function insert<T>(of: Set<T>, item: T): Set<T> {
-  // Presence via Option `toBool` (R-TOBOOL) — no pure-Bool contains helper.
-  if (list.find(of: of.items, item)) {
-    return of
+export function insert<T>(set: Set<T>, item: T): Set<T> {
+  // Presence via Option `toBool` (R-TOBOOL).
+  if (list.find(in: set.items, item)) {
+    return set
   }
-  return Set(items: list.prepend(item, onto: of.items))
+
+  return Set(items: list.prepend(item, onto: set.items))
 }
 
-export function find<T>(of: Set<T>, item: T): Option<T> {
-  return list.find(of: of.items, item)
+export function find<T>(set: Set<T>, item: T): Option<T> {
+  return list.find(in: set.items, item)
 }
 
 /// Project to a list (loses set identity). Prefer staying in `Set` when possible.
-export function toList<T>(of: Set<T>): List<T> {
-  return of.items
+export function toList<T>(set: Set<T>): List<T> {
+  return set.items
 }
 
-function foldInsert<T>(of: List<T>, into: Set<T>): Set<T> {
-  return match of {
+function foldInsert<T>(items: List<T>, into: Set<T>): Set<T> {
+  return match items {
     [] => into,
-    [x, ...rest] => foldInsert(of: rest, into: insert(of: into, item: x)),
+    [x, ...rest] => foldInsert(items: rest, into: insert(set: into, item: x)),
   }
 }

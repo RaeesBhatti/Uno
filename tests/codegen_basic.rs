@@ -140,9 +140,9 @@ export function main(): Int {
   let xs = [1, 2, 3]
   let s = "hi"
   let b = true
-  discard xs
-  discard s
-  discard b
+  xs
+  s
+  b
   return 0
 }
 "#,
@@ -161,7 +161,7 @@ export function describe(of: Option<Int>): String {
   return match of {
     None => "none",
     Some(n) => {
-      discard n
+      n
       produce "some"
     },
   }
@@ -287,7 +287,7 @@ fn emit_strips_tests() {
     let js = emit_src(
         r#"
 export function f(unused: Int): Int {
-  discard unused
+  unused
   return 1
 }
 
@@ -308,12 +308,12 @@ type Opt =
   | Missing
 
 export function origin(unused: Int): Point {
-  discard unused
+  unused
   return Point(x: 0, y: 0)
 }
 
 export function miss(unused: Int): Opt {
-  discard unused
+  unused
   return Missing
 }
 "#,
@@ -328,7 +328,7 @@ fn emit_record_frozen() {
     let js = emit_src(
         r#"
 export function p(unused: Int): Int {
-  discard unused
+  unused
   let r = { x: 1, y: 2 }
   return r.x
 }
@@ -346,7 +346,7 @@ import { type OutOfRange } from "ono:core"
 import "ono:u8"
 
 export function go(unused: Int): Result<U8, OutOfRange> {
-  discard unused
+  unused
   return u8.fromInt(of: 300)
 }
 "#,
@@ -395,7 +395,7 @@ export function main(): Int {
   if (!(match shapes.area(of: s) {
     Ok(a) => a > 0.0,
     Err(e) => {
-      discard e
+      e
       produce false
     },
   })) {

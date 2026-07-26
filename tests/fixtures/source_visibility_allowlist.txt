@@ -250,6 +250,7 @@ src/check/env.rs|crate::check::env|pub|method|Env::define_ctor
 src/check/env.rs|crate::check::env|pub|method|Env::define_module
 src/check/env.rs|crate::check::env|pub|method|Env::define_type
 src/check/env.rs|crate::check::env|pub|method|Env::define_value
+src/check/env.rs|crate::check::env|pub|method|Env::force_define_value
 src/check/env.rs|crate::check::env|pub|method|Env::is_module_name
 src/check/env.rs|crate::check::env|pub|method|Env::lookup_ctor
 src/check/env.rs|crate::check::env|pub|method|Env::lookup_module
@@ -267,6 +268,7 @@ src/check/env.rs|crate::check::env|pub|method|Scope::define_ctor
 src/check/env.rs|crate::check::env|pub|method|Scope::define_module
 src/check/env.rs|crate::check::env|pub|method|Scope::define_type
 src/check/env.rs|crate::check::env|pub|method|Scope::define_value
+src/check/env.rs|crate::check::env|pub|method|Scope::force_define_value
 src/check/env.rs|crate::check::env|pub|method|Scope::get_ctor
 src/check/env.rs|crate::check::env|pub|method|Scope::get_module
 src/check/env.rs|crate::check::env|pub|method|Scope::get_type
@@ -285,7 +287,7 @@ src/check/error.rs|crate::check::error|pub|function|bad_main_shape
 src/check/error.rs|crate::check::error|pub|function|cannot_unify
 src/check/error.rs|crate::check::error|pub|function|duplicate_label
 src/check/error.rs|crate::check::error|pub|function|e0414_unused_binding
-src/check/error.rs|crate::check::error|pub|function|e0415_discard_wildcard
+src/check/error.rs|crate::check::error|pub|function|e0417_duplicate_binding
 src/check/error.rs|crate::check::error|pub|function|e0631_single_ctor_payload
 src/check/error.rs|crate::check::error|pub|function|e0632_record_as_type
 src/check/error.rs|crate::check::error|pub|function|e0632_record_public_api
@@ -383,12 +385,12 @@ src/check/infer.rs|crate::check::infer|pub|method|Checker::resolve_type
 src/check/infer.rs|crate::check::infer|pub|method|Checker::synth_expr
 src/check/infer.rs|crate::check::infer|pub|struct|Checker
 src/check/infer.rs|crate::check::infer|pub|struct|ProduceFrame
+src/check/intrinsics.rs|crate::check::intrinsics|pub|const|ASYNC_RESULT_MODULE
 src/check/intrinsics.rs|crate::check::intrinsics|pub|const|BYTES_MODULE
 src/check/intrinsics.rs|crate::check::intrinsics|pub|const|DECODE_MODULE
 src/check/intrinsics.rs|crate::check::intrinsics|pub|const|LIST_MODULE
 src/check/intrinsics.rs|crate::check::intrinsics|pub|const|OPTION_MODULE
 src/check/intrinsics.rs|crate::check::intrinsics|pub|const|RESULT_MODULE
-src/check/intrinsics.rs|crate::check::intrinsics|pub|const|TASK_MODULE
 src/check/intrinsics.rs|crate::check::intrinsics|pub|function|is_std_intrinsic_type_name
 src/check/intrinsics.rs|crate::check::intrinsics|pub|function|module_for_intrinsic_type
 src/check/mod.rs|crate::check|pub(crate)|function|module_exports_from_binding
@@ -445,12 +447,12 @@ src/check/mod.rs|crate::check|pub|struct|ModuleExportInfo
 src/check/mod.rs|crate::check|pub|struct|ShapeFieldInfo
 src/check/mod.rs|crate::check|pub|struct|TypeAtEntry
 src/check/mod.rs|crate::check|pub|struct|TypeInfo
-src/check/mod.rs|crate::check|pub|use|mangled_to_string_name
 src/check/mod.rs|crate::check|pub|use|ArithOpTargets
 src/check/mod.rs|crate::check|pub|use|IndexTargets
-src/check/mod.rs|crate::check|pub|use|mangled_to_bool_name
 src/check/mod.rs|crate::check|pub|use|Type
 src/check/mod.rs|crate::check|pub|use|apply_fixed_width_literal_wraps
+src/check/mod.rs|crate::check|pub|use|mangled_to_bool_name
+src/check/mod.rs|crate::check|pub|use|mangled_to_string_name
 src/check/mod.rs|crate::check|pub|use|module_for_intrinsic_type
 src/check/mod.rs|crate::check|pub|use|reorder_args_for_print
 src/check/mod.rs|crate::check|pub|use|resolve_import_path
@@ -504,13 +506,13 @@ src/check/to_bool.rs|crate::check::to_bool|pub|function|mangled_to_bool_name
 src/check/to_bool.rs|crate::check::to_bool|pub|struct|ToBoolTarget
 src/check/to_bool.rs|crate::check::to_bool|pub|type|ToBoolTargets
 src/check/to_string.rs|crate::check::to_string|pub|field|TemplateToString::local
-src/check/to_string.rs|crate::check::to_string|pub|function|mangled_to_string_name
-src/check/to_string.rs|crate::check::to_string|pub|function|collect_to_string_matches
-src/check/to_string.rs|crate::check::to_string|pub|function|binding_is_to_string_for
-src/check/to_string.rs|crate::check::to_string|pub|field|TemplateToString::overload_index
 src/check/to_string.rs|crate::check::to_string|pub|field|TemplateToString::module_path
+src/check/to_string.rs|crate::check::to_string|pub|field|TemplateToString::overload_index
+src/check/to_string.rs|crate::check::to_string|pub|function|binding_is_to_string_for
+src/check/to_string.rs|crate::check::to_string|pub|function|collect_to_string_matches
 src/check/to_string.rs|crate::check::to_string|pub|function|companion_module
 src/check/to_string.rs|crate::check::to_string|pub|function|known_std_to_string_param
+src/check/to_string.rs|crate::check::to_string|pub|function|mangled_to_string_name
 src/check/to_string.rs|crate::check::to_string|pub|struct|TemplateToString
 src/check/to_string.rs|crate::check::to_string|pub|type|TemplateToStrings
 src/check/ty.rs|crate::check::ty|pub|enum|CtorShape
@@ -535,6 +537,7 @@ src/check/ty.rs|crate::check::ty|pub|method|AdtInfo::single_shape_fields
 src/check/ty.rs|crate::check::ty|pub|method|Type::arith_error
 src/check/ty.rs|crate::check::ty|pub|method|Type::arith_result
 src/check/ty.rs|crate::check::ty|pub|method|Type::as_record_fields
+src/check/ty.rs|crate::check::ty|pub|method|Type::async_result
 src/check/ty.rs|crate::check::ty|pub|method|Type::bytes
 src/check/ty.rs|crate::check::ty|pub|method|Type::decoder
 src/check/ty.rs|crate::check::ty|pub|method|Type::dict
@@ -550,7 +553,6 @@ src/check/ty.rs|crate::check::ty|pub|method|Type::named_name
 src/check/ty.rs|crate::check::ty|pub|method|Type::option
 src/check/ty.rs|crate::check::ty|pub|method|Type::result
 src/check/ty.rs|crate::check::ty|pub|method|Type::set
-src/check/ty.rs|crate::check::ty|pub|method|Type::task
 src/check/ty.rs|crate::check::ty|pub|method|Unifier::expand_abstract
 src/check/ty.rs|crate::check::ty|pub|method|Unifier::fresh_var
 src/check/ty.rs|crate::check::ty|pub|method|Unifier::new

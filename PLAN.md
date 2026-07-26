@@ -99,7 +99,7 @@ node's fetch makes it cheap). These do not gate the deliverable definition.
       (owes the negative test — R-M2-35), dot rules E0601/E0311, operators,
       stdlib signature table (core modules).
 - [x] M5 (iteration 5): type checker II — match exhaustiveness, `?`/`return`/
-      `async`/`await`/Task, equality comparability, Dict/Set key constraint,
+      `async`/`await`/AsyncResult, equality comparability, Dict/Set key constraint,
       templates, extern blocks, `main` shapes, remaining E-codes, error
       message polish to the §15 budget.
 - [x] M6 (iteration 6): codegen + runtime — ESM emission per §14
@@ -254,7 +254,7 @@ function-boundary catch; match → chained conditionals on tag/length/literals;
 `src/check/stdlib.rs`; shared helpers in `runtime/ono_runtime.mjs`;
 `ono build <file.ono>... [--out <dir>]` (default `dist`) with R-M2-22 dirty
 gate (no emit on any diagnostics); node execution of `tests/build_programs/*`
-and §17 `spec17.ono` under mock `web/http`. Task = Promise resolving to
+and §17 `spec17.ono` under mock `web/http`. AsyncResult = Promise resolving to
 Result-shaped value (R-M6-1). Cuts reaffirmed: no `.d.ts`, no source maps,
 no `ono test` runner (tests stripped from emit).
 

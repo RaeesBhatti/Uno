@@ -214,7 +214,7 @@ fn covers(
                     let elem = args.first().cloned().unwrap_or(Type::Never);
                     cover_list(&elem, &flat, ctx, depth)
                 }
-                "Task" | "Dict" | "Set" | "Decoder" | "JsonValue" | "Bytes" => {
+                "AsyncResult" | "Dict" | "Set" | "Decoder" | "JsonValue" | "Bytes" => {
                     Err(vec!["_".into()])
                 }
                 _ => {

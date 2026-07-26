@@ -126,7 +126,7 @@ let tagged = sql`select * from ${table}`
 functions
 ==================
 
-export async function main(): Task<Int, String> {
+export async function main(): AsyncResult<Int, String> {
   Ok(true)
 }
 
@@ -176,7 +176,7 @@ type abstract and adt
 
 type UserId = Int
 type Token = { hash: String, expires: Int }
-type Handler = (Request) => Task<Response, HttpError>
+type Handler = (Request) => AsyncResult<Response, HttpError>
 
 type Plan =
   | Free
@@ -867,7 +867,7 @@ test "inactive users are excluded" {
   if (!(out == ["ana"])) {
     panic("assertion failed")
   }
-  discard pad
+  let _ = pad
 }
 
 ---
@@ -918,14 +918,15 @@ test "inactive users are excluded" {
           (panic_expression
             argument: (string
               (string_content)))))
-      (discard_expression
-        argument: (identifier)))))
+      (let_declaration
+        name: (discard)
+        value: (identifier)))))
 
 ==================
 unary await return
 ==================
 
-async function fetchNames(): Task<List<String>, String> {
+async function fetchNames(): AsyncResult<List<String>, String> {
   let resp = try await http.get(url: "/api")
   if (!ready) {
     return Err(msg)

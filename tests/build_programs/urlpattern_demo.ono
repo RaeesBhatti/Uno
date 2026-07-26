@@ -2,7 +2,7 @@
 import "ono:dict"
 import "ono:option"
 import "ono:urlpattern" as pattern
-import { Matched, NoMatch, UrlPatternInit } from "ono:urlpattern"
+import { Matched, MatchFailed, NoMatch, UrlPatternInit } from "ono:urlpattern"
 import "file:../../lib/std/urlpattern/parts.ono" as parts
 import { CaseSensitive, EncodeIdentity } from "file:../../lib/std/urlpattern/parts.ono"
 
@@ -22,7 +22,7 @@ export function main(): Int {
             panic("assertion failed")
           }
 
-          match dict.get(of: r.pathname.groups, key: "category") {
+          match dict.get(dict: r.pathname.groups, key: "category") {
             None => panic("missing category group"),
             Some(v) => if (!(v == "products")) {
               produce panic("assertion failed")
@@ -66,7 +66,7 @@ export function main(): Int {
     Err(e) => panic("createFromInit failed: " + inspect(e)),
     Ok(pat) => match pattern.exec(pattern: pat, input: "https://example.com/42", baseURL: None) {
       None => panic("expected /:id match"),
-      Some(r) => match dict.get(of: r.pathname.groups, key: "id") {
+      Some(r) => match dict.get(dict: r.pathname.groups, key: "id") {
         None => panic("missing id"),
         Some(v) => {
           if (!(v == "42")) {
@@ -85,8 +85,9 @@ export function main(): Int {
     Ok(pat) => {
       match pattern.matchUrlString(pattern: pat, input: "https://example.com/about", baseURL: None) {
         NoMatch => panic("about should match"),
+        MatchFailed(c) => panic("about match failed: " + inspect(c)),
         Matched(v) => {
-          discard v
+          v
           produce true
         },
       }
@@ -96,6 +97,7 @@ export function main(): Int {
         baseURL: None,
       ) {
         NoMatch => true,
+        MatchFailed(c) => panic("extra match failed: " + inspect(c)),
         Matched(v) => panic("extra path must not match fixed about: " + inspect(v)),
       }
 
@@ -116,7 +118,7 @@ export function main(): Int {
       options: parts.pathnameOptions(ignoreCase: CaseSensitive),
     ) {
       None => panic("part match failed"),
-      Some(g) => match dict.get(of: g, key: "foo") {
+      Some(g) => match dict.get(dict: g, key: "foo") {
         None => panic("no foo"),
         Some(v) => {
           if (!(v == "hi")) {

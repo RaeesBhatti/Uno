@@ -41,7 +41,7 @@ For **every** positive program source below, automated tests must prove:
    - ADTs + match exhaustiveness (positive)
    - pipes + labels
    - `?` / Result
-   - async/await + Task
+   - async/await + AsyncResult
    - Cell mutation
    - abstract types
    - extern (typecheck + emit bind)

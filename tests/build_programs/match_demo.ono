@@ -5,7 +5,7 @@ export function describe(of: Option<Int>): String {
     None => "none",
     Some(0) => "zero",
     Some(n) => {
-      discard n
+      n
       produce "other"
     },
   }
@@ -37,7 +37,7 @@ export function main(): Int {
       if (!match listLength(of: rest) {
         Ok(n) => n == 2,
         Err(e) => {
-          discard e
+          e
           produce false
         },
       }) {
@@ -56,7 +56,7 @@ function listLength(of: List<Int>): Result<Int, ArithError> {
   return match of {
     [] => Ok(0),
     [head, ...rest] => {
-      discard head
+      head
       let n = try listLength(of: rest)
 
       produce 1 + n

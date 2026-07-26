@@ -8,7 +8,7 @@ type Mode =
   | Idle
 
 function g(unused: Int): Int {
-  discard unused
+  unused
   let r = { x: 1 }
   let {} = r
 
@@ -23,7 +23,7 @@ function h(of: Mode): String {
 }
 
 function callNullary(unused: Int): String {
-  discard unused
+  unused
   let m = Active()
 
   return h(of: m)

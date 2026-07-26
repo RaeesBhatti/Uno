@@ -123,10 +123,12 @@ pub enum Code {
     E0413,
     /// Unused named value binding (R-RELEVANT).
     E0414,
-    /// Pattern wildcard discards a value (R-RELEVANT — no escape hatch).
+    /// Reserved (was pattern wildcard ban under old R-RELEVANT).
     E0415,
-    /// `Result`/`Task` error type must not be a language scalar (R-RESULT-ERR).
+    /// `Result`/`AsyncResult` error type must not be a language scalar (R-RESULT-ERR).
     E0416,
+    /// Duplicate value binding in the same scope (R-NO-REBIND).
+    E0417,
     /// Cycle in the module import graph (§11.3).
     E0501,
     /// Imported module path not found.
@@ -213,6 +215,7 @@ impl Code {
             Code::E0414 => "E0414",
             Code::E0415 => "E0415",
             Code::E0416 => "E0416",
+            Code::E0417 => "E0417",
             Code::E0501 => "E0501",
             Code::E0502 => "E0502",
             Code::E0601 => "E0601",

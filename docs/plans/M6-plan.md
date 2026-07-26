@@ -49,7 +49,7 @@ Record any M6-specific silent-spec choices as **R-M6-*** in DECISIONS.md.
 | abstract type | **underlying representation only** (erasure) |
 | `Cell<T>` | `{ value: T }` (mutable `.value`; not frozen) |
 | `Option` / `Result` | multi-ctor ADT tags `Some`/`None`, `Ok`/`Err` |
-| `Task<T,E>` | `Promise` resolving to Result-shaped value **or** a thin runtime
+| `AsyncResult<T,E>` | `Promise` resolving to Result-shaped value **or** a thin runtime
   wrapper — pick one, document R-M6; must preserve `await` → Result (R-M4-2)
   and `?` after await |
 
@@ -96,7 +96,7 @@ runtime helper used by emitted `==` (or inline for primitives).
   value from the enclosing function; on `Ok` yield `value`.
 - **`match`**: emit if/else or switch on `tag`, list length, literals; bind
   pattern variables via destructuring / temps.
-- **`await`**: await Task/Promise; produce Result per R-M4-2.
+- **`await`**: await AsyncResult/Promise; produce Result per R-M4-2.
 - **`return` / `panic` / `assert` / `inspect`**: map to return / runtime panic /
   assert / inspect helpers.
 - Operators: map §4.3 table to JS; use runtime for checked int ops where needed.
@@ -126,7 +126,7 @@ Implement JS for every export the checker knows about in:
 | `std/set` | `runtime/std/set.mjs` |
 | `std/option` | `runtime/std/option.mjs` |
 | `std/result` | `runtime/std/result.mjs` |
-| `std/task` | `runtime/std/task.mjs` |
+| `std/asyncresult` | `runtime/std/asyncresult.mjs` |
 | `std/cell` | `runtime/std/cell.mjs` |
 | `std/decode` | `runtime/std/decode.mjs` |
 | `std/json` | `runtime/std/json.mjs` |
@@ -236,7 +236,7 @@ Do **not** invent a second AST; consume `ast::Module` + `CallProtocols`.
 ## 8. Docs updates
 
 - `PLAN.md`: tick M6; rewrite section as DONE with file list + DoD.
-- `DECISIONS.md`: R-M6-* (out dir, Task representation, runtime path, build
+- `DECISIONS.md`: R-M6-* (out dir, AsyncResult representation, runtime path, build
   CLI, cuts reaffirmed for maps/.d.ts).
 - `README.md`: `ono build` usage + how to run under node.
 

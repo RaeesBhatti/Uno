@@ -5,7 +5,7 @@
 // Inner serve / serveMessage / afterRespond: use `?` freely with NetError.
 
 import "nodejs:net"
-import { type Conn, type Handled, type NetError } from "nodejs:net"
+import { type Conn, type NetError } from "nodejs:net"
 import "file:./http.ono"
 import {
   NeedMore,
@@ -32,11 +32,10 @@ let readMax: Int = 65536
 
 // ── Entry ──────────────────────────────────────────────────────────────
 
-export function main(): Result<String, NetError> {
-  let hit = try net.listen(port: listenPort, onConn)
-  discard hit
+export async function main(): AsyncResult<String, NetError> {
+  let server = try await net.listen(port: listenPort, onConn)
   log.info(
-    message: `http://127.0.0.1:${listenPort}  (static ${static.siteRoot}, /health, POST /echo)`,
+    message: `http://127.0.0.1:${server.port}  (static ${static.siteRoot}, /health, POST /echo)`,
   )
 
   return Ok("listening")
@@ -44,30 +43,30 @@ export function main(): Result<String, NetError> {
 
 // ── Connection lifecycle ───────────────────────────────────────────────
 
-function onConn(conn: Conn): Handled {
-  // Fire-and-forget: Task is hot (§8.4); result discarded from sync callback.
+function onConn(conn: Conn): void {
+  // Fire-and-forget: AsyncResult is hot (§8.4); result not awaited from sync callback.
   serveConn(conn, buf: "")
-  return net.handled
+  return void
 }
 
 /// Cleanup boundary: destroy the socket on any Err from the inner loop.
-async function serveConn(conn: Conn, buf: String): Task<String, NetError> {
+async function serveConn(conn: Conn, buf: String): AsyncResult<String, NetError> {
   return match await serve(conn, buf) {
     Ok(s) => Ok(s),
     Err(e) => {
-      net.destroy(of: conn)
+      try net.destroy(conn)
       produce Err(e)
     },
   }
 }
 
-async function serve(conn: Conn, buf: String): Task<String, NetError> {
+async function serve(conn: Conn, buf: String): AsyncResult<String, NetError> {
   return match http.feed(buf) {
     NeedMore => {
-      let chunkOpt = try await net.read(of: conn, max: readMax)
+      let chunkOpt = try await net.read(conn, max: readMax)
       produce match chunkOpt {
         None => {
-          net.end(of: conn)
+          try net.end(conn)
           produce Ok("closed")
         },
         Some(chunk) => await serve(conn, buf: buf + chunk),
@@ -75,7 +74,8 @@ async function serve(conn: Conn, buf: String): Task<String, NetError> {
     },
     Kill(message) => {
       log.error(message: "protocol kill: " + message)
-      net.destroy(of: conn)
+      try net.destroy(conn)
+
       produce Ok("closed")
     },
     Reject(response, consume, connection) => {
@@ -91,7 +91,7 @@ async function serveMessage(
   buf: String,
   raw: String,
   consume: Int,
-): Task<String, NetError> {
+): AsyncResult<String, NetError> {
   return match http.parseMessage(raw) {
     Err(err) => {
       let response = http.responseForError(err)
@@ -112,11 +112,8 @@ async function serveMessage(
           log.error(message: "connection header scan failed: " + inspect(noted))
           produce Close
         },
-        Ok(Some(nestedHit)) => {
-          discard nestedHit
-          produce Close
-        },
-        Ok(None) => match req.version {
+        Ok(true) => Close,
+        Ok(false) => match req.version {
           Http11 => KeepAlive,
           Http10 => match http.headerHasToken(
             headers: req.headers,
@@ -127,11 +124,8 @@ async function serveMessage(
               log.error(message: "connection header scan failed: " + inspect(seen))
               produce Close
             },
-            Ok(Some(nestedNoted)) => {
-              discard nestedNoted
-              produce KeepAlive
-            },
-            Ok(None) => Close,
+            Ok(true) => KeepAlive,
+            Ok(false) => Close,
           },
         },
       }
@@ -148,13 +142,11 @@ async function afterRespond(
   data: String,
   consume: Int,
   connection: Connection,
-): Task<String, NetError> {
-  let written = try net.write(of: conn, data)
-  discard written
-
+): AsyncResult<String, NetError> {
+  try net.write(conn, data)
   return match connection {
     Close => {
-      net.end(of: conn)
+      try net.end(conn)
       produce Ok("closed")
     },
     KeepAlive => {

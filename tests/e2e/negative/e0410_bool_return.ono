@@ -1,4 +1,4 @@
 function f(unused: Int): Bool {
-  discard unused
+  unused
   return true
 }

@@ -7,6 +7,6 @@ let f = (
 }
 
 export function main(): Int {
-  discard f
+  f
   return 0
 }
