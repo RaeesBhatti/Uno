@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use ono::ast::Module;
 use ono::check::{
     self, ArithDomains, ArithOpTargets, CallProtocols, DictLitAsDict, EmptyDictLits, IndexTargets,
-    TemplateToStrings, ToBoolTargets,
+    PayloadUnwraps, TemplateToStrings, ToBoolTargets,
 };
 use ono::codegen::{self, EmitInput, RuntimeLayout};
 use ono::diag::{FileId, SourceFile, SourceFileInput};
@@ -26,6 +26,7 @@ fn parse_check(
     IndexTargets,
     EmptyDictLits,
     DictLitAsDict,
+    PayloadUnwraps,
 ) {
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
@@ -72,6 +73,10 @@ fn parse_check(
         .dict_lit_as_dict_for("t.ono")
         .cloned()
         .unwrap_or_default();
+    let pu = checked
+        .payload_unwraps_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
     (
         parsed.module().clone(),
         checked.protocols().clone(),
@@ -82,6 +87,7 @@ fn parse_check(
         ix,
         ed,
         dd,
+        pu,
     )
 }
 
@@ -96,6 +102,7 @@ fn emit_src(src: &str) -> String {
         index_targets,
         empty_dict_lits,
         dict_lit_as_dict,
+        payload_unwraps,
     ) = parse_check(src);
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("codegen_emit");
     std::fs::create_dir_all(&out).unwrap();
@@ -125,6 +132,7 @@ fn emit_src(src: &str) -> String {
         index_targets: &index_targets,
         empty_dict_lits: &empty_dict_lits,
         dict_lit_as_dict: &dict_lit_as_dict,
+        payload_unwraps: &payload_unwraps,
         user_module_outputs: &user,
         runtime: &runtime,
     })
@@ -173,6 +181,25 @@ export function describe(of: Option<Int>): String {
         "{js}"
     );
     assert!(js.contains("Some") || js.contains("tag"), "{js}");
+}
+
+#[test]
+fn emit_option_if_payload_unwrap() {
+    // R-FLOW-REFINE: after `if (o)`, uses of `o` are the payload (`.value`).
+    let js = emit_src(
+        r#"
+export function f(o: Option<Int>): Int {
+  if (o) {
+    return o
+  }
+  return 0
+}
+"#,
+    );
+    assert!(
+        js.contains(".value"),
+        "expected payload unwrap .value in emit:\n{js}"
+    );
 }
 
 #[test]

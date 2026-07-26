@@ -1110,9 +1110,9 @@ function f(x: JsonValue): JsonValue {
 // ── Result arithmetic (R-ARITH-RESULT) ────────────────────────────────
 
 #[test]
-fn div_by_literal_zero_is_ok_result() {
-    // Division by zero is a runtime Err, not a type error.
-    check_ok(
+fn div_by_literal_zero_is_e0413() {
+    // Proven-zero divisor is E0413 (R-FLOW-REFINE); unknown stays Result.
+    let cs = codes(
         r#"
 function f(unused: Int): Result<Int, ArithError> {
   unused
@@ -1120,6 +1120,7 @@ function f(unused: Int): Result<Int, ArithError> {
 }
 "#,
     );
+    assert!(cs.contains(&Code::E0413), "codes: {cs:?}");
 }
 
 #[test]
@@ -1134,8 +1135,8 @@ function f(b: Int): Result<Int, ArithError> {
 }
 
 #[test]
-fn rem_by_literal_zero_is_ok_result() {
-    check_ok(
+fn rem_by_literal_zero_is_e0413() {
+    let cs = codes(
         r#"
 function f(unused: Int): Result<Int, ArithError> {
   unused
@@ -1143,6 +1144,23 @@ function f(unused: Int): Result<Int, ArithError> {
 }
 "#,
     );
+    assert!(cs.contains(&Code::E0413), "codes: {cs:?}");
+}
+
+#[test]
+fn div_in_zero_branch_is_e0413() {
+    let cs = codes(
+        r#"
+function f(a: Int, b: Int): Result<Int, ArithError> {
+  return if (b == 0) {
+    produce a / b
+  } else {
+    produce Ok(0)
+  }
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0413), "codes: {cs:?}");
 }
 
 #[test]
@@ -1173,8 +1191,8 @@ function f(a: Int, b: Int): Result<Int, ArithError> {
 }
 
 #[test]
-fn float_div_by_literal_zero_is_ok_result() {
-    check_ok(
+fn float_div_by_literal_zero_is_e0413() {
+    let cs = codes(
         r#"
 function f(unused: Int): Result<Float, ArithError> {
   unused
@@ -1182,6 +1200,7 @@ function f(unused: Int): Result<Float, ArithError> {
 }
 "#,
     );
+    assert!(cs.contains(&Code::E0413), "codes: {cs:?}");
 }
 
 #[test]
@@ -1311,6 +1330,626 @@ function f(unused: Int): Result<U8, ArithError> {
   let a: U8 = 10
   let b: U8 = 20
   return a + b
+}
+"#,
+    );
+}
+
+// ── R-FLOW-REFINE: Option / ADT payload narrowing ─────────────────────
+
+#[test]
+fn option_if_narrows_to_payload() {
+    check_ok(
+        r#"
+function f(o: Option<Int>): Int {
+  if (o) {
+    return o
+  }
+  return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn option_if_else_keeps_option() {
+    // else branch: o is still Option — cannot return as Int.
+    let cs = codes(
+        r#"
+function f(o: Option<Int>): Int {
+  if (o) {
+    return 1
+  } else {
+    return o
+  }
+}
+"#,
+    );
+    assert!(
+        cs.contains(&Code::E0401) || cs.contains(&Code::E0841),
+        "codes: {cs:?}"
+    );
+}
+
+#[test]
+fn option_ne_none_narrows() {
+    check_ok(
+        r#"
+function f(o: Option<String>): String {
+  if (o != None) {
+    return o
+  }
+  return ""
+}
+"#,
+    );
+}
+
+#[test]
+fn option_eq_none_else_narrows() {
+    check_ok(
+        r#"
+function f(o: Option<Int>): Int {
+  if (o == None) {
+    return 0
+  } else {
+    return o
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn option_ternary_narrows() {
+    check_ok(
+        r#"
+function f(o: Option<Int>): Int {
+  return o ? o : 0
+}
+"#,
+    );
+}
+
+#[test]
+fn option_not_swaps_narrowing() {
+    check_ok(
+        r#"
+function f(o: Option<Int>): Int {
+  if (!o) {
+    return 0
+  } else {
+    return o
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn match_some_narrows_scrutinee() {
+    check_ok(
+        r#"
+function f(o: Option<Int>): Int {
+  return match o {
+    Some(_) => o,
+    None => 0,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn match_ok_narrows_scrutinee() {
+    check_ok(
+        r#"
+type Fail = Fail
+function f(r: Result<Int, Fail>): Int {
+  return match r {
+    Ok(_) => r,
+    Err(_) => 0,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn match_err_narrows_scrutinee() {
+    check_ok(
+        r#"
+function f(r: Result<Int, ArithError>): ArithError {
+  return match r {
+    Ok(_) => DivisionByZero,
+    Err(_) => r,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn user_adt_payload_match_uses_pattern_bind() {
+    // User ADTs do not smart-cast the scrutinee to the payload (only Option/Result).
+    check_ok(
+        r#"
+type Box = Full(Int) | Empty
+
+function f(b: Box): Int {
+  return match b {
+    Full(n) => n,
+    Empty => 0,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn option_without_test_stays_option() {
+    let cs = codes(
+        r#"
+function f(o: Option<Int>): Int {
+  return o
+}
+"#,
+    );
+    assert!(
+        cs.contains(&Code::E0401) || cs.contains(&Code::E0841),
+        "codes: {cs:?}"
+    );
+}
+
+// ── R-FLOW-DEAD: always-true / always-false conditions ────────────────
+
+#[test]
+fn if_true_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  if (true) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn if_false_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  if (false) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn let_false_eq_true_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a = false
+  if (a == true) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn let_false_eq_false_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a = false
+  if (a == false) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn path_zero_then_ne_zero_is_e0805() {
+    let cs = codes(
+        r#"
+function f(a: Int, b: Int): Int {
+  if (b == 0) {
+    if (b != 0) {
+      return a
+    }
+    return 0
+  }
+  return 1
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn bool_param_if_not_constant() {
+    // Parameters are not const — legal either way.
+    check_ok(
+        r#"
+function f(a: Bool): Int {
+  if (a == true) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn let_int_eq_same_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a = 5
+  if (a == 5) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn let_int_eq_other_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a = 5
+  if (a == 6) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn let_string_eq_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let s = "hi"
+  if (s == "hi") {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn let_none_if_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let o: Option<Int> = None
+  if (o) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn let_some_ne_none_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let o = Some(1)
+  if (o != None) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn int_param_eq_not_constant() {
+    check_ok(
+        r#"
+function f(a: Int): Int {
+  if (a == 5) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn path_eq_five_then_eq_six_is_e0805() {
+    let cs = codes(
+        r#"
+function f(a: Int): Int {
+  if (a == 5) {
+    if (a == 6) {
+      return 1
+    }
+    return 2
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn field_path_const_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let r = { x: 5 }
+  if (r.x == 5) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn field_path_narrow_from_param() {
+    // nested always-false on shape field path
+    let cs = codes(
+        r#"
+type Rec = Rec(x: Int)
+function f(r: Rec): Int {
+  if (r.x == 5) {
+    if (r.x == 6) {
+      return 1
+    }
+    return 2
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn ne_then_eq_is_e0805() {
+    let cs = codes(
+        r#"
+function f(a: Int): Int {
+  if (a != 5) {
+    if (a == 5) {
+      return 1
+    }
+    return 2
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn relational_const_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a = 3
+  if (a < 5) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn arith_let_const_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a = 2 + 3
+  if (a == 5) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn and_short_circuit_false_facts() {
+    // if (true && a == 5) then a is 5
+    let cs = codes(
+        r#"
+function f(a: Int): Int {
+  if (true && a == 5) {
+    if (a == 6) {
+      return 1
+    }
+    return 2
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn match_const_scrutinee_impossible_arm() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let b = true
+  return match b {
+    true => 1,
+    false => 0,
+  }
+}
+"#,
+    );
+    assert!(
+        cs.contains(&Code::E0806),
+        "expected impossible false arm E0806, codes: {cs:?}"
+    );
+    assert!(
+        !cs.contains(&Code::E0802),
+        "const-scrutinee dead arm is E0806, not E0802: {cs:?}"
+    );
+}
+
+#[test]
+fn match_const_scrutinee_pattern_bind() {
+    // Some(5): n is const 5 → if (n == 5) is E0805; None arm impossible → E0806
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let o = Some(5)
+  return match o {
+    Some(n) => if (n == 5) { produce 1 } else { produce 0 },
+    None => 0,
+  }
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+    assert!(cs.contains(&Code::E0806), "codes: {cs:?}");
+}
+
+#[test]
+fn dict_string_index_const_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let d: Dict<String, Int> = { "a": 1 }
+  if (d["a"] == 1) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn u8_const_eq_int_literal_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a: U8 = 5
+  if (a == 5) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn float_neg_zero_eq_zero_is_e0805() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a = -0.0
+  if (a == 0.0) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn match_guard_dead_condition() {
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let a = 5
+  return match a {
+    n if n == 5 => 1,
+    _ => 0,
+  }
+}
+"#,
+    );
+    // guard n == 5 always true after binding from const 5... n is bound to a which is 5
+    // pattern Binding n matches any, const bind n=5 from scrut, guard always true
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn option_field_if_narrows() {
+    check_ok(
+        r#"
+type Wrap = Wrap(o: Option<Int>)
+function f(r: Wrap): Int {
+  if (r.o) {
+    return r.o
+  }
+  return 0
 }
 "#,
     );

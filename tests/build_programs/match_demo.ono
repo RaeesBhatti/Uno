@@ -11,20 +11,9 @@ export function describe(of: Option<Int>): String {
   }
 }
 
-export function main(): Int {
-  if (!(describe(of: None) == "none")) {
-    panic("assertion failed")
-  }
-
-  if (!(describe(of: Some(0)) == "zero")) {
-    panic("assertion failed")
-  }
-
-  if (!(describe(of: Some(3)) == "other")) {
-    panic("assertion failed")
-  }
-
-  match [1, 2, 3] {
+/// Match a list parameter (not a const literal) so arms stay live under R-FLOW-DEAD.
+function checkList(xs: List<Int>): Int {
+  return match xs {
     [] => {
       log.info(message: "empty")
       produce 0
@@ -47,6 +36,22 @@ export function main(): Int {
       produce 0
     },
   }
+}
+
+export function main(): Int {
+  if (!(describe(of: None) == "none")) {
+    panic("assertion failed")
+  }
+
+  if (!(describe(of: Some(0)) == "zero")) {
+    panic("assertion failed")
+  }
+
+  if (!(describe(of: Some(3)) == "other")) {
+    panic("assertion failed")
+  }
+
+  checkList(xs: [1, 2, 3])
   log.info(message: "match ok")
 
   return 0

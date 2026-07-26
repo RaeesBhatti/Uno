@@ -23,7 +23,7 @@ use super::pattern_util::{
 };
 use super::exhaust::{self, ExhaustCtx, ExhaustResult};
 use super::fixed_width::{self, ArithDomain, ArithDomains, FixedWidthLits};
-use super::flow::{self, IntFact};
+use super::flow::{self, CondConst, PathFact, PathKey, PayloadUnwraps};
 use super::index_access::{DictLitAsDict, EmptyDictLits, IndexTarget, IndexTargets};
 use super::modules::{self, ModuleGraph};
 use super::stdlib;
@@ -90,9 +90,13 @@ pub struct Checker<'a> {
     /// When > 0, unbound named types in type expressions are treated as
     /// opaque foreign types (§12.2 trusted extern surface) rather than E0300.
     pub extern_type_depth: usize,
-    /// Path-sensitive facts about integer bindings (R-FLOW-REFINE).
-    /// Each frame is a nested `if`/`else` (or ternary) refinement scope.
-    path_facts: Vec<HashMap<String, IntFact>>,
+    /// Path-sensitive facts about access paths (R-FLOW-REFINE).
+    /// Each frame is a nested `if`/`else`/ternary/match-arm refinement scope.
+    path_facts: Vec<HashMap<PathKey, PathFact>>,
+    /// Expr spans that must codegen as `.value` (payload unwrap).
+    pub payload_unwraps: PayloadUnwraps,
+    /// Scope stack of known constants for paths (R-FLOW-DEAD / ConstValue).
+    const_values: flow::ConstScopes,
 }
 
 impl<'a> Checker<'a> {
@@ -140,6 +144,9 @@ impl<'a> Checker<'a> {
             in_async: false,
             extern_type_depth: 0,
             path_facts: Vec::new(),
+            payload_unwraps: PayloadUnwraps::new(),
+            // Root scope for module-level constants.
+            const_values: vec![HashMap::new()],
         }
     }
 
@@ -147,9 +154,19 @@ impl<'a> Checker<'a> {
         self.diagnostics.push(d);
     }
 
+    fn push_scope(&mut self) {
+        self.env.push();
+        self.const_values.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.const_values.pop();
+        self.env.pop();
+    }
+
     fn with_path_facts<R>(
         &mut self,
-        facts: HashMap<String, IntFact>,
+        facts: HashMap<PathKey, PathFact>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let pushed = !facts.is_empty();
@@ -161,6 +178,140 @@ impl<'a> Checker<'a> {
             self.path_facts.pop();
         }
         r
+    }
+
+    /// Binding type after path refinements (Payload facts override env).
+    fn lookup_refined_ty(&self, name: &str) -> Option<Type> {
+        let path = PathKey::var(name);
+        if let Some(ty) = flow::refined_payload(&path, &self.path_facts) {
+            return Some(ty);
+        }
+        self.env.lookup_value(name).map(|b| {
+            if b.generics.is_empty() {
+                b.ty.clone()
+            } else {
+                b.ty.clone()
+            }
+        })
+    }
+
+    /// Type of an expression path after payload refinement.
+    fn lookup_path_ty(&self, path: &PathKey) -> Option<Type> {
+        if let Some(ty) = flow::refined_payload(path, &self.path_facts) {
+            return Some(ty);
+        }
+        match path {
+            PathKey::Var(n) => self.lookup_refined_ty(n),
+            PathKey::Field { base, name } => {
+                let base_ty = self.lookup_path_ty(base)?;
+                let base_ty = self.prune(&self.expand(&base_ty));
+                match base_ty {
+                    Type::Record(fs) => fs
+                        .into_iter()
+                        .find(|(f, _)| f == name)
+                        .map(|(_, t)| t),
+                    Type::Named { name: ty_name, module, args } => {
+                        let key = (module, ty_name);
+                        let adt = self.adts.get(&key)?;
+                        let fields = adt.single_shape_fields()?;
+                        let mut map = HashMap::new();
+                        for (p, a) in adt.params.iter().zip(args.iter()) {
+                            map.insert(p.clone(), a.clone());
+                        }
+                        fields.iter().find(|f| &f.name == name).map(|f| {
+                            ty::substitute_params(&f.ty, &map)
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            PathKey::Index { base, index } => {
+                let base_ty = self.lookup_path_ty(base)?;
+                let base_ty = self.prune(&self.expand(&base_ty));
+                match (&base_ty, index) {
+                    (
+                        Type::Named { name, args, .. },
+                        flow::PathIndex::Int(_),
+                    ) if name == "List" && args.len() == 1 => Some(args[0].clone()),
+                    (
+                        Type::Named { name, args, .. },
+                        _,
+                    ) if name == "Dict" && args.len() == 2 => Some(args[1].clone()),
+                    (Type::Record(fs), flow::PathIndex::String(s)) => fs
+                        .iter()
+                        .find(|(f, _)| f == s)
+                        .map(|(_, t)| t.clone()),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Condition facts using current env + path refinements.
+    fn cond_facts(&self, cond: &Expr) -> flow::CondFacts {
+        let lookup = |name: &str| self.lookup_refined_ty(name);
+        let mut facts = flow::facts_from_condition(cond, &lookup, &self.path_facts, &self.const_values);
+        // Option presence on field/index paths: if (r.opt) when path type is Option.
+        if let Some(path) = flow::expr_path(cond, &self.path_facts, &self.const_values) {
+            if let Some(ty) = self.lookup_path_ty(&path) {
+                if let Some(payload) = flow::option_payload(&self.prune(&self.expand(&ty))) {
+                    let opt_facts = flow::facts_option_presence(path, payload);
+                    for (k, v) in opt_facts.on_true {
+                        facts.on_true.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
+        facts
+    }
+
+    /// R-FLOW-DEAD: emit E0805 when the condition is statically constant.
+    fn reject_dead_condition(&mut self, cond: &Expr) {
+        match flow::condition_constness(cond, &self.path_facts, &self.const_values) {
+            CondConst::AlwaysTrue => self.emit(error::dead_condition(cond.span, true)),
+            CondConst::AlwaysFalse => self.emit(error::dead_condition(cond.span, false)),
+            CondConst::Unknown => {}
+        }
+    }
+
+    /// Record `let name = <const tree>` for R-FLOW-DEAD.
+    fn note_const_from_expr(&mut self, name: &str, value: &Expr) {
+        self.note_const_from_expr_ty(name, value, None);
+    }
+
+    fn note_const_from_expr_ty(&mut self, name: &str, value: &Expr, ty: Option<&Type>) {
+        if name == "_" {
+            return;
+        }
+        let Some(mut cv) = flow::eval_const(value, &self.path_facts, &self.const_values) else {
+            return;
+        };
+        if let Some(t) = ty {
+            cv = flow::coerce_const_to_type(cv, &self.prune(&self.expand(t)));
+        }
+        if let Some(frame) = self.const_values.last_mut() {
+            frame.insert(PathKey::var(name), cv);
+        }
+    }
+
+    fn note_const_binds(&mut self, binds: HashMap<String, flow::ConstValue>) {
+        if let Some(frame) = self.const_values.last_mut() {
+            for (name, cv) in binds {
+                if name != "_" {
+                    frame.insert(PathKey::var(name), cv);
+                }
+            }
+        }
+    }
+
+    /// If `expr` is a path with Payload refinement, record unwrap for codegen.
+    fn maybe_payload_unwrap(&mut self, expr: &Expr) -> Option<Type> {
+        let path = flow::expr_path(expr, &self.path_facts, &self.const_values)?;
+        let ty = flow::refined_payload(&path, &self.path_facts)?;
+        if expr.span.start < expr.span.end {
+            self.payload_unwraps.insert((expr.span.start, expr.span.end));
+        }
+        Some(ty)
     }
 
     /// Type-directed resolution of binary operators on the overload protocol
@@ -1055,7 +1206,7 @@ impl<'a> Checker<'a> {
         }
 
         // Enter generic params.
-        self.env.push();
+        self.push_scope();
         for g in &adt.generics {
             self.env.define_type(
                 g.name.clone(),
@@ -1094,7 +1245,7 @@ impl<'a> Checker<'a> {
                 kind: shape,
             });
         }
-        self.env.pop();
+        self.pop_scope();
 
         let params: Vec<String> = adt.generics.iter().map(|g| g.name.clone()).collect();
         let result_ty = Type::Named {
@@ -1178,7 +1329,7 @@ impl<'a> Checker<'a> {
             },
         );
 
-        self.env.push();
+        self.push_scope();
         for g in &abs.generics {
             self.env.define_type(
                 g.name.clone(),
@@ -1193,7 +1344,7 @@ impl<'a> Checker<'a> {
         // Self-brands resolve to Named(this) via the forward binding above;
         // expand_abstract / is_pure_proposition treat that cycle as opaque.
         let underlying = self.resolve_type(&abs.underlying, RestContext::Flow);
-        self.env.pop();
+        self.pop_scope();
 
         // R-NO-TYPE-EQ: only self-brands are allowed as abstract equations.
         // Holders use ADTs (`UserId(val: Int)`); variants use `| A | B(...)`.
@@ -1245,7 +1396,7 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_function_sig(&mut self, f: &FunctionDecl) {
-        self.env.push();
+        self.push_scope();
         for g in &f.generics {
             self.env.define_type(
                 g.name.clone(),
@@ -1318,7 +1469,7 @@ impl<'a> Checker<'a> {
         if f.params.is_empty() && f.generics.is_empty() && f.name.name != "main" {
             self.emit(error::nullary_function(f.name.span, &f.name.name));
         }
-        self.env.pop();
+        self.pop_scope();
 
         let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
         let protocol = CallProtocol::new(labels, param_types.clone(), ret.clone(), true);
@@ -1353,7 +1504,7 @@ impl<'a> Checker<'a> {
     fn declare_extern(&mut self, ext: &ast::ExternDecl) {
         self.extern_type_depth += 1;
         for f in &ext.fns {
-            self.env.push();
+            self.push_scope();
             for g in &f.generics {
                 self.env.define_type(
                     g.name.clone(),
@@ -1390,7 +1541,7 @@ impl<'a> Checker<'a> {
             if !exempt {
                 self.reject_proposition_return_named(f.return_type.span, &ret, Some(&name));
             }
-            self.env.pop();
+            self.pop_scope();
             let protocol = CallProtocol::new(labels, param_types, ret.clone(), true);
             let ty = protocol.positional_function_type();
             let generics: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
@@ -1443,6 +1594,7 @@ impl<'a> Checker<'a> {
             self.emit(error::e0632_record_public_api(l.name.span));
         }
         self.record_binding(l.name.span, &l.name.name, &ty);
+        self.note_const_from_expr_ty(&l.name.name, &l.value, Some(&ty));
         self.define_value_at(
             l.name.name.clone(),
             l.name.span,
@@ -1465,7 +1617,7 @@ impl<'a> Checker<'a> {
         if overloads.is_empty() {
             return;
         }
-        self.env.push();
+        self.push_scope();
         for g in &f.generics {
             self.env.define_type(
                 g.name.clone(),
@@ -1498,7 +1650,7 @@ impl<'a> Checker<'a> {
             .cloned()
             .or_else(|| overloads.first().cloned());
         let Some(binding) = binding else {
-            self.env.pop();
+            self.pop_scope();
             return;
         };
         if let Some(proto) = &binding.protocol {
@@ -1576,13 +1728,13 @@ impl<'a> Checker<'a> {
         self.return_ty = None;
         self.prop_err = None;
         self.in_async = false;
-        self.env.pop();
+        self.pop_scope();
     }
 
     fn check_test(&mut self, t: &ast::TestDecl) {
         // §13.1 / R-NO-DONE: test body accepts any coherent success payload
         // (same shapes as main); every path must `return`.
-        self.env.push();
+        self.push_scope();
         let ret = self.unifier.fresh_var();
         self.return_ty = Some(ret);
         self.prop_err = None;
@@ -1612,7 +1764,7 @@ impl<'a> Checker<'a> {
         self.return_ty = None;
         self.prop_err = None;
         self.in_async = false;
-        self.env.pop();
+        self.pop_scope();
     }
 
     // ── expressions: synth / check ────────────────────────────────────
@@ -1656,7 +1808,7 @@ impl<'a> Checker<'a> {
                         }
                         // R-NO-PROP: lambda elaborated as Function must not return Bool.
                         self.reject_proposition_return(expr.span, &ret);
-                        self.env.push();
+                        self.push_scope();
                         for (p, ty) in params.iter().zip(exp_params.iter()) {
                             let pty = if let Some(ann) = &p.annotation {
                                 let a = self.resolve_type(ann, RestContext::Flow);
@@ -1689,7 +1841,7 @@ impl<'a> Checker<'a> {
                             );
                         }
                         self.check_expr(body, &ret);
-                        self.env.pop();
+                        self.pop_scope();
                     }
                     _ => {
                         let found = self.synth_expr(expr);
@@ -1859,9 +2011,22 @@ impl<'a> Checker<'a> {
             ExprKind::Void => Type::Void,
             ExprKind::Var(name) => self.synth_var(expr.span, name),
             ExprKind::CtorName(name) => self.synth_ctor_name(expr.span, name),
-            ExprKind::Field { base, name } => self.synth_field(expr.span, base, name),
+            ExprKind::Field { base, name } => {
+                // Payload-refined path (e.g. after `if (r.opt)` then `r.opt` is T).
+                if let Some(ty) = self.maybe_payload_unwrap(expr) {
+                    ty
+                } else {
+                    self.synth_field(expr.span, base, name)
+                }
+            }
             ExprKind::OptField { base, name } => self.synth_opt_field(expr.span, base, name),
-            ExprKind::Index { base, index } => self.synth_index(expr.span, base, index),
+            ExprKind::Index { base, index } => {
+                if let Some(ty) = self.maybe_payload_unwrap(expr) {
+                    ty
+                } else {
+                    self.synth_index(expr.span, base, index)
+                }
+            }
             ExprKind::Call { callee, args } => self.synth_call(expr.span, callee, args),
             ExprKind::Lambda { params, body } => self.synth_lambda(params, body),
             ExprKind::Block(b) => self.synth_expr_block(b),
@@ -1886,7 +2051,8 @@ impl<'a> Checker<'a> {
                 let ct = self.synth_expr(cond);
                 let ct = self.prune(&self.expand(&ct));
                 self.require_to_bool(cond.span, &ct);
-                let cf = flow::facts_from_condition(cond);
+                self.reject_dead_condition(cond);
+                let cf = self.cond_facts(cond);
                 let t = self.with_path_facts(cf.on_true, |me| me.synth_expr(then_branch));
                 let e = self.with_path_facts(cf.on_false, |me| me.synth_expr(else_branch));
                 self.unify(else_branch.span, &t, &e);
@@ -2031,6 +2197,13 @@ impl<'a> Checker<'a> {
                 hint: Some(format!("use `{name}.fn(…)` for a qualified call")),
             });
             return self.unifier.fresh_var();
+        }
+        // R-FLOW-REFINE: path-refined payload type (Option/Result/ADT unwrap).
+        if let Some(ty) = flow::refined_payload(&PathKey::var(name), &self.path_facts) {
+            if span.start < span.end {
+                self.payload_unwraps.insert((span.start, span.end));
+            }
+            return ty;
         }
         if let Some(b) = self.env.lookup_value(name) {
             let ty = b.ty.clone();
@@ -2905,7 +3078,7 @@ impl<'a> Checker<'a> {
         let saved_async = self.in_async;
         self.in_async = false;
 
-        self.env.push();
+        self.push_scope();
         let mut pts = Vec::new();
         for p in params {
             let ty = if let Some(ann) = &p.annotation {
@@ -2940,7 +3113,7 @@ impl<'a> Checker<'a> {
         let ret = self.synth_expr(body);
         // R-NO-PROP: lambda as Function value must not return a pure proposition.
         self.reject_proposition_return(body.span, &ret);
-        self.env.pop();
+        self.pop_scope();
 
         self.return_ty = saved_return;
         self.prop_err = saved_prop;
@@ -2982,7 +3155,7 @@ impl<'a> Checker<'a> {
             });
         }
 
-        self.env.push();
+        self.push_scope();
         let mut last: Option<Type> = None;
         let n = block.items.len();
         for (i, item) in block.items.iter().enumerate() {
@@ -2999,6 +3172,10 @@ impl<'a> Checker<'a> {
                         self.bind_let_lhs(&l.lhs, &found);
                         found
                     };
+                    // R-FLOW-DEAD: track `let x = <const tree>` (typed brands).
+                    if let LetLhs::Name(n) = &l.lhs {
+                        self.note_const_from_expr_ty(&n.name, &l.value, Some(&ty));
+                    }
                     let _ = ty;
                     if i + 1 == n {
                         last = None;
@@ -3019,7 +3196,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        self.env.pop();
+        self.pop_scope();
 
         if push_produce_frame {
             // Value region: every path must `produce` (or `return`/`panic` where
@@ -3298,7 +3475,7 @@ impl<'a> Checker<'a> {
         // pattern AST; types from the temporary env after binding each alt.
         let mut alt_bindings: Vec<Vec<(String, Type, Span)>> = Vec::with_capacity(alts.len());
         for alt in alts {
-            self.env.push();
+            self.push_scope();
             self.bind_pattern(alt, ty);
             let mut name_spans: Vec<(String, Span)> = Vec::new();
             collect_pattern_binding_spans(alt, &mut name_spans);
@@ -3318,7 +3495,7 @@ impl<'a> Checker<'a> {
                 names.push((name, binding_ty, name_span));
             }
             names.sort_by(|a, b| a.0.cmp(&b.0));
-            self.env.pop();
+            self.pop_scope();
             alt_bindings.push(names);
         }
 
@@ -3520,7 +3697,8 @@ impl<'a> Checker<'a> {
         let ct = self.synth_expr(&ifx.cond);
         let ct = self.prune(&self.expand(&ct));
         self.require_to_bool(ifx.cond.span, &ct);
-        let cond_facts = flow::facts_from_condition(&ifx.cond);
+        self.reject_dead_condition(&ifx.cond);
+        let cond_facts = self.cond_facts(&ifx.cond);
         // B1: value-`if` arms are value regions (own produce frame). Statement-`if`
         // braces are transparent — `produce` targets the enclosing value region.
         let then_ty = self.with_path_facts(cond_facts.on_true.clone(), |me| {
@@ -3639,25 +3817,68 @@ impl<'a> Checker<'a> {
             self.emit(error::identity_match(scrutinee.span));
         }
 
+        let scrut_path =
+            flow::expr_path(scrutinee, &self.path_facts, &self.const_values);
+        let scrut_ty_pruned = self.prune(&self.expand(&scrut_ty));
+        let scrut_const =
+            flow::eval_const(scrutinee, &self.path_facts, &self.const_values);
+
+        // R-FLOW-DEAD: impossible arm when scrutinee is a known constant (E0806).
+        // Distinct from E0802 (arm covered by earlier patterns).
+        if let Some(cv) = &scrut_const {
+            for arm in arms {
+                if flow::pattern_matches_const(&arm.pattern, cv) == Some(false) {
+                    self.emit(error::impossible_match_arm(
+                        arm.pattern.span,
+                        &cv.display(),
+                    ));
+                }
+            }
+        }
+
         self.match_depth += 1;
         for arm in arms {
-            self.env.push();
+            self.push_scope();
             self.bind_pattern(&arm.pattern, &scrut_ty);
-            if let Some(g) = &arm.guard {
-                self.check_expr(g, &Type::Bool);
+            // Pattern binds from const scrutinee (e.g. Some(x) when scrut is Some(5)).
+            if let Some(cv) = &scrut_const {
+                self.note_const_binds(flow::pattern_const_binds(&arm.pattern, cv));
             }
-            // Braced arm bodies are expression blocks (must `produce`).
-            // Bare single-expression arms are ordinary expressions (no `produce`).
-            // R-MATCH-NO-RETURN: `return` is illegal under match_depth > 0.
-            let body_ty = match &arm.body.kind {
-                ExprKind::Block(b) => self.synth_expr_block(b),
-                _ => self.synth_expr(&arm.body),
+
+            let arm_facts = if let Some(path) = &scrut_path {
+                flow::facts_from_match_pattern(
+                    path,
+                    &arm.pattern,
+                    &scrut_ty_pruned,
+                    &self.adts,
+                    scrut_const.as_ref(),
+                )
+            } else {
+                HashMap::new()
             };
+
+            // Body under pattern facts; guard checked with those facts, then
+            // guard-true facts refine the body further.
+            let body_ty = self.with_path_facts(arm_facts, |me| {
+                let guard_true = if let Some(g) = &arm.guard {
+                    me.reject_dead_condition(g);
+                    let gf = me.cond_facts(g);
+                    me.check_expr(g, &Type::Bool);
+                    gf.on_true
+                } else {
+                    HashMap::new()
+                };
+                me.with_path_facts(guard_true, |me2| match &arm.body.kind {
+                    ExprKind::Block(b) => me2.synth_expr_block(b),
+                    _ => me2.synth_expr(&arm.body),
+                })
+            });
+
             match &result {
                 None => result = Some(body_ty),
                 Some(prev) => self.unify(arm.body.span, prev, &body_ty),
             }
-            self.env.pop();
+            self.pop_scope();
         }
         self.match_depth -= 1;
         result.unwrap_or(Type::Never)
@@ -3681,6 +3902,13 @@ impl<'a> Checker<'a> {
                 let rt = self.synth_expr(rhs);
                 let lt = self.prune(&self.expand(&lt));
                 let rt = self.prune(&self.expand(&rt));
+                // R-FLOW-REFINE: proven-zero divisor is always Err(DivisionByZero).
+                if matches!(op, BinaryOp::Div | BinaryOp::Rem)
+                    && flow::divisor_status(rhs, &self.path_facts, &self.const_values)
+                        == flow::DivisorStatus::Zero
+                {
+                    self.emit(error::div_by_proven_zero(span));
+                }
                 if let Some(ty) = self.resolve_binary_arith(span, op, lhs, rhs, &lt, &rt) {
                     return ty;
                 }
@@ -4752,6 +4980,7 @@ pub fn check_one(
     IndexTargets,
     EmptyDictLits,
     DictLitAsDict,
+    PayloadUnwraps,
 ) {
     let (
         diags,
@@ -4768,6 +4997,7 @@ pub fn check_one(
         index_targets,
         empty_dict_lits,
         dict_lit_as_dict,
+        payload_unwraps,
     ) = check_one_with_shared(
         home,
         module,
@@ -4790,6 +5020,7 @@ pub fn check_one(
         index_targets,
         empty_dict_lits,
         dict_lit_as_dict,
+        payload_unwraps,
     )
 }
 
@@ -4815,6 +5046,7 @@ fn check_one_with_shared(
     IndexTargets,
     EmptyDictLits,
     DictLitAsDict,
+    PayloadUnwraps,
 ) {
     let mut checker = Checker::new(home.clone(), builtins);
     // Seed with dependency definitions so `match` on imported ADTs is exhaustive
@@ -4848,6 +5080,7 @@ fn check_one_with_shared(
         checker.index_targets,
         checker.empty_dict_lits,
         checker.dict_lit_as_dict,
+        checker.payload_unwraps,
     )
 }
 
@@ -4866,6 +5099,7 @@ pub fn check_graph(
     HashMap<String, IndexTargets>,
     HashMap<String, EmptyDictLits>,
     HashMap<String, DictLitAsDict>,
+    HashMap<String, PayloadUnwraps>,
     HashMap<(String, String), Vec<super::ShapeFieldInfo>>,
     HashMap<String, Vec<super::ModuleExportInfo>>,
 ) {
@@ -4880,6 +5114,7 @@ pub fn check_graph(
     let mut all_index_targets = HashMap::new();
     let mut all_empty_dict_lits = HashMap::new();
     let mut all_dict_lit_as_dict = HashMap::new();
+    let mut all_payload_unwraps = HashMap::new();
     let mut checked_exports: HashMap<String, ModuleBinding> = HashMap::new();
     // Shared across the graph: ADT/abstract tables keyed by (home_module, name).
     // Without this, a consumer matching an imported ADT only has local ctors and
@@ -4943,6 +5178,7 @@ pub fn check_graph(
             index_targets,
             empty_dict_lits,
             dict_lit_as_dict,
+            payload_unwraps,
         ) = check_one_with_shared(
             key.clone(),
             &loaded.module,
@@ -4969,6 +5205,7 @@ pub fn check_graph(
         all_index_targets.insert(key.clone(), index_targets);
         all_empty_dict_lits.insert(key.clone(), empty_dict_lits);
         all_dict_lit_as_dict.insert(key.clone(), dict_lit_as_dict);
+        all_payload_unwraps.insert(key.clone(), payload_unwraps);
         checked_exports.insert(key, exports);
     }
 
@@ -4992,6 +5229,7 @@ pub fn check_graph(
         all_index_targets,
         all_empty_dict_lits,
         all_dict_lit_as_dict,
+        all_payload_unwraps,
         shape_fields,
         module_exports,
     )

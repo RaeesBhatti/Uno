@@ -330,6 +330,8 @@ fn type_error_cases() -> Vec<(&'static str, &'static str)> {
         ("e0802_redundant_arm.ono", "E0802"),
         ("e0803_identity_match.ono", "E0803"),
         ("e0804_single_arm_match.ono", "E0804"),
+        ("e0805_dead_condition.ono", "E0805"),
+        ("e0806_impossible_match_arm.ono", "E0806"),
         ("e0810_incomparable.ono", "E0810"),
         ("e0811_dict_key.ono", "E0811"),
         ("e0820_template_hole.ono", "E0820"),
@@ -343,6 +345,7 @@ fn type_error_cases() -> Vec<(&'static str, &'static str)> {
         ("e0412_statement_if_produce_type.ono", "E0412"),
         ("e0412_incomplete_if_produce.ono", "E0412"),
         ("e0410_abstract_bool.ono", "E0410"),
+        ("e0413_div_by_zero.ono", "E0413"),
     ]
 }
 

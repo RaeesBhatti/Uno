@@ -31,6 +31,19 @@ pub fn cannot_unify(span: Span, left: &Type, right: &Type) -> Diagnostic {
     }
 }
 
+/// `/` or `%` with a divisor proven zero on this path (R-FLOW-REFINE).
+pub fn div_by_proven_zero(span: Span) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0413,
+        span,
+        message: "division or remainder by a proven-zero divisor".into(),
+        hint: Some(
+            "this path always yields `Err(DivisionByZero)`; use a nonzero divisor or handle zero before dividing"
+                .into(),
+        ),
+    }
+}
+
 pub fn unknown_field(span: Span, ty: &Type, field: &str) -> Diagnostic {
     Diagnostic {
         code: Code::E0601,
@@ -265,6 +278,44 @@ pub fn single_arm_match(span: Span) -> Diagnostic {
             "a one-arm match only unpacks — nest the pattern in the outer match \
              (`[Entry(key: k, value: v), ...rest]`), use `let` / field access, \
              or add another arm if you need a real branch"
+                .into(),
+        ),
+    }
+}
+
+/// R-FLOW-DEAD: condition is statically always true or always false.
+pub fn dead_condition(span: Span, always_true: bool) -> Diagnostic {
+    let (message, hint) = if always_true {
+        (
+            "condition is always true on this path".into(),
+            "remove the `if` / ternary and keep the then branch, or use a non-constant condition"
+                .into(),
+        )
+    } else {
+        (
+            "condition is always false on this path".into(),
+            "remove the `if` / ternary and keep the else branch (or delete dead code), or use a non-constant condition"
+                .into(),
+        )
+    };
+    Diagnostic {
+        code: Code::E0805,
+        span,
+        message,
+        hint: Some(hint),
+    }
+}
+
+/// R-FLOW-DEAD: match arm cannot match a known-constant scrutinee.
+pub fn impossible_match_arm(span: Span, scrutinee_display: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0806,
+        span,
+        message: format!(
+            "match arm can never match: scrutinee is always `{scrutinee_display}` on this path"
+        ),
+        hint: Some(
+            "remove this arm, or use a non-constant scrutinee (E0802 is for arms covered by earlier patterns)"
                 .into(),
         ),
     }

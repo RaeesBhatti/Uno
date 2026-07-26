@@ -1620,8 +1620,125 @@ Literal shapes (`42`, `-42`, `1.5`) stay bare numbers (unary `-` on a numeric
 literal is not `Result`). Runtime checks the Ok domain (fixed-width bounds or
 safe-integer / finite float); failures are `Err`, not panics.
 
-Division by zero is **data** (`Err(DivisionByZero)`), not E0413. Path-fact
-refinement for nonzero divisors is no longer required for typechecking `/` `%`.
+Division by zero is **data** (`Err(DivisionByZero)`) when the divisor is not
+statically known to be zero. A **proven-zero** divisor (literal `0` / `0.0`, or
+a binding with path fact `Zero` from `x == 0` / `x != 0`) is **E0413** — the
+operation is dead certainty of `Err(DivisionByZero)`. Unknown and proven-nonzero
+divisors stay `Result` (no obligation to prove nonzero).
+
+## R-FLOW-REFINE — path facts + payload narrowing (2026-07-26)
+
+Control-flow path facts on local bindings (`if` / `else` / ternary / `match`
+arms when the scrutinee is a simple variable):
+
+| Fact | From | Effect |
+|------|------|--------|
+| `Zero` / `NonZero` | `x == 0`, `x != 0` (and float `0.0`) | `/` `%` → E0413 if proven zero |
+| Payload `T` | bare `opt` (`Option` `toBool`), `opt != None` / `opt == None`, `!opt`, match arm `Some`/`Ok`/`Err`/user payload ctor | binding typed as `T`; codegen emits `.value` at uses |
+
+```ono
+function f(o: Option<Int>, b: Int): Int {
+  if (o) { return o }          // o : Int in then
+  if (b != 0) { return try 1 / b }
+  // return 1 / 0              // E0413
+  return match o | Some(_) => o | None => 0
+}
+```
+
+Not refined: callback parameters, non-var conditions, shape-ctor whole values,
+or anonymous unions. Match still binds pattern payloads; scrutinee narrowing is
+additive for simple-var scrutinees.
+
+## R-FLOW-DEAD — ban proven-constant conditions (2026-07-26)
+
+A condition of `if` / `else if` / ternary that is **statically always true or
+always false** on the current path is **E0805**. Knowledge is a single
+**`ConstValue` tree** (comparable constants), not Bool-only:
+
+| `ConstValue` | Examples |
+|--------------|----------|
+| Bool / Int / Float / String / void | `true`, `5`, `1.0`, `"hi"`, `void` |
+| Ctor | `None`, `Some(1)`, `Ok(…)`, user nullary/payload ctors with const args |
+| Record / List | `{ x: 1 }`, `[1, 2]` when every field/elem is const |
+
+Sources:
+
+| Source | Example |
+|--------|---------|
+| Literal / ctor tree as condition | `if (true)`, `if (false)` |
+| `let x = <const>` | `let a = 5` then `if (a == 5)` / `if (a == 6)` |
+| Path equality | after `if (a == 5)` then `if (a == 6)` |
+| Path Int Zero/NonZero | after `if (b == 0)` then `if (b != 0)` |
+| Option truthiness | `let o = None` then `if (o)` |
+
+```ono
+let a = 5
+// if (a == 5) { … }   // E0805 always true
+// if (a == 6) { … }   // E0805 always false
+
+let s = "hi"
+// if (s == "hi") { … } // E0805
+
+let o = None
+// if (o) { … }         // E0805 always false
+
+function f(n: Int): Int {
+  if (n == 5) { return 1 }  // OK — parameter is not const
+  return 0
+}
+```
+
+### Path keys (fields / indices)
+
+Facts and constants are keyed by **access paths**, not only bare names:
+
+| Path | Example |
+|------|---------|
+| Var | `a` |
+| Field | `r.x`, `wrap.o` |
+| Index | `xs[0]` (const `Int` / fixed-width), `d["k"]` (const `String` key) |
+
+```ono
+type Rec = Rec(x: Int)
+function f(r: Rec): Int {
+  if (r.x == 5) {
+    // if (r.x == 6) { … }  // E0805
+    return 2
+  }
+  return 0
+}
+```
+
+### Also covered
+
+| Feature | Behavior |
+|---------|----------|
+| Relational ops | `a < 5` etc. when both sides const → E0805 |
+| `NotEqual` | after `a != 5`, `a == 5` is E0805 |
+| Arith fold | `let a = 2 + 3` then `a == 5` → E0805 (checked int/float ops) |
+| `&&` / `\|\|` | RHS facts under short-circuit path; limited false/true split |
+| Match guards | E0805 on always-true/false guards; guard-true facts refine body |
+| Const scrutinee | impossible arm → **E0806** (not E0802); pattern binds get consts |
+| Option fields | `if (r.o)` narrows `r.o` to payload (codegen `.value`) |
+| Match scrutinee payload | **Option / Result only** — user ADTs keep the ADT type; use pattern binds |
+| Numeric identity | `U8`/`U16`/…/`UInt` compare equal to same-magnitude `Int`; float uses IEEE `==` (`0.0 == -0.0`) |
+| Dict const | `let d: Dict<String, Int> = { "a": 1 }` then `d["a"] == 1` → E0805 |
+
+**E0802 vs E0805 vs E0806**
+
+| Code | When |
+|------|------|
+| E0802 | Arm covered by **earlier patterns** (exhaustiveness redundancy) |
+| E0805 | `if` / ternary / **guard** condition always true or false |
+| E0806 | Arm can never match because the **scrutinee is a known constant** |
+
+Payload smart-cast of the scrutinee binding applies only to `Option` / `Result`
+(not arbitrary ADTs like `Path`), so `match path { PathOpaque(_) => path }` still
+types `path` as `Path`.
+
+Does **not** ban: non-constant parameters, results of calls without binding,
+abstract/host values, callback-parameter CFA, non-const indices, or full
+boolean SAT.
 
 
 ## R-STD-SURFACE — portable std honesty (2026-07-24)

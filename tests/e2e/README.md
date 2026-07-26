@@ -29,6 +29,8 @@ Also covered by the matrix (not duplicated here):
 | `e0401_type_mismatch.ono` | E0401 |
 | `e0402_cannot_unify.ono` | E0402 |
 | `e0413_div_by_zero.ono` | E0413 |
+| `e0805_dead_condition.ono` | E0805 |
+| `e0806_impossible_match_arm.ono` | E0806 |
 | `cycle/a.ono` (+ `b.ono`) | E0501 |
 | `e0502_module_not_found.ono` | E0502 |
 | `e0601_unknown_field.ono` | E0601 |

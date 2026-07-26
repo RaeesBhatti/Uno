@@ -10,7 +10,7 @@ use crate::ast::{
 };
 use crate::check::{
     ArithDomain, ArithDomains, ArithOpTargets, CallProtocol, CallProtocols, DictLitAsDict,
-    EmptyDictLits, IndexTarget, IndexTargets, TemplateToStrings, ToBoolTargets,
+    EmptyDictLits, IndexTarget, IndexTargets, PayloadUnwraps, TemplateToStrings, ToBoolTargets,
     import_binding_name, mangled_to_bool_name, mangled_to_string_name,
 };
 
@@ -84,6 +84,8 @@ pub struct EmitInput<'a> {
     pub empty_dict_lits: &'a EmptyDictLits,
     /// Expression-key braces typed as Dict (not default Record).
     pub dict_lit_as_dict: &'a DictLitAsDict,
+    /// Var use spans that must emit `.value` (R-FLOW-REFINE payload unwrap).
+    pub payload_unwraps: &'a PayloadUnwraps,
     /// path_key → output `.mjs` path for user modules.
     pub user_module_outputs: &'a HashMap<String, PathBuf>,
     /// Runtime layout (copied under out).
@@ -134,6 +136,7 @@ pub struct BuildModule<'a> {
     pub index_targets: &'a IndexTargets,
     pub empty_dict_lits: &'a EmptyDictLits,
     pub dict_lit_as_dict: &'a DictLitAsDict,
+    pub payload_unwraps: &'a PayloadUnwraps,
 }
 
 /// Emit every module under `out_dir` and copy runtime. Does **not** typecheck.
@@ -179,6 +182,7 @@ pub fn build_program(input: BuildProgramInput<'_>) -> Result<BuildOutput, EmitEr
             index_targets: m.index_targets,
             empty_dict_lits: m.empty_dict_lits,
             dict_lit_as_dict: m.dict_lit_as_dict,
+            payload_unwraps: m.payload_unwraps,
             user_module_outputs: &user_module_outputs,
             runtime: &runtime,
         })?;
@@ -277,6 +281,7 @@ struct Emitter<'a> {
     index_targets: &'a IndexTargets,
     empty_dict_lits: &'a EmptyDictLits,
     dict_lit_as_dict: &'a DictLitAsDict,
+    payload_unwraps: &'a PayloadUnwraps,
     output_path: PathBuf,
     source_path: PathBuf,
     user_module_outputs: &'a HashMap<String, PathBuf>,
@@ -329,6 +334,7 @@ impl<'a> Emitter<'a> {
             index_targets: input.index_targets,
             empty_dict_lits: input.empty_dict_lits,
             dict_lit_as_dict: input.dict_lit_as_dict,
+            payload_unwraps: input.payload_unwraps,
             output_path: input.output_path.to_path_buf(),
             source_path: input.source_path.to_path_buf(),
             user_module_outputs: input.user_module_outputs,
@@ -998,15 +1004,45 @@ impl<'a> Emitter<'a> {
             // Distinct sentinel so Ok(void) is not confused with missing values.
             ExprKind::Void => "null".into(),
             ExprKind::Str(s) => js_string(s),
-            ExprKind::Var(n) => js_ident(n),
+            ExprKind::Var(n) => {
+                let id = js_ident(n);
+                // R-FLOW-REFINE: path-narrowed payload uses — emit `.value`.
+                if self
+                    .payload_unwraps
+                    .contains(&(expr.span.start, expr.span.end))
+                {
+                    format!("({id}).value")
+                } else {
+                    id
+                }
+            }
             ExprKind::CtorName(n) => {
                 // Nullary prelude / module ctors used as values.
                 js_ident(n)
             }
             ExprKind::Field { base, name } => {
-                format!("({}).{}", self.emit_expr(base), name.name)
+                let access = format!("({}).{}", self.emit_expr(base), name.name);
+                // R-FLOW-REFINE: payload-narrowed field use.
+                if self
+                    .payload_unwraps
+                    .contains(&(expr.span.start, expr.span.end))
+                {
+                    format!("({access}).value")
+                } else {
+                    access
+                }
             }
-            ExprKind::Index { base, index } => self.emit_index(expr.span, base, index),
+            ExprKind::Index { base, index } => {
+                let access = self.emit_index(expr.span, base, index);
+                if self
+                    .payload_unwraps
+                    .contains(&(expr.span.start, expr.span.end))
+                {
+                    format!("({access}).value")
+                } else {
+                    access
+                }
+            }
             ExprKind::OptField { base, name } => {
                 // x?.f with Option flattening.
                 let b = self.emit_expr(base);
