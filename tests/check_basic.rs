@@ -1955,6 +1955,154 @@ function f(r: Wrap): Int {
     );
 }
 
+#[test]
+fn dynamic_index_refines_after_index_const() {
+    // After i is const 0, xs[i] is the same path as xs[0].
+    let cs = codes(
+        r#"
+function f(unused: Int): Int {
+  unused
+  let xs = [10, 20]
+  let i = 0
+  if (xs[i] == 10) {
+    return 1
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn dynamic_index_path_fact_from_param() {
+    let cs = codes(
+        r#"
+function f(xs: List<Int>, i: Int): Int {
+  if (i == 0) {
+    if (xs[i] == 5) {
+      if (xs[i] == 6) {
+        return 1
+      }
+      return 2
+    }
+    return 3
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn and_false_meet_keeps_shared_facts() {
+    // (a == 0 && b == 0) false does not prove a == 0 alone.
+    check_ok(
+        r#"
+function f(a: Int, b: Int): Int {
+  if (a == 0 && b == 0) {
+    return 1
+  } else {
+    if (a == 0) {
+      return 2
+    }
+    return 3
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn and_true_refines_both() {
+    let cs = codes(
+        r#"
+function f(a: Int, b: Int): Int {
+  if (a == 5 && b == 6) {
+    if (a == 7) {
+      return 1
+    }
+    return 2
+  }
+  return 0
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn or_false_refines_both_false() {
+    let cs = codes(
+        r#"
+function f(a: Int, b: Int): Int {
+  if (a == 0 || b == 0) {
+    return 1
+  } else {
+    if (a == 0) {
+      return 2
+    }
+    return 3
+  }
+}
+"#,
+    );
+    assert!(cs.contains(&Code::E0805), "codes: {cs:?}");
+}
+
+#[test]
+fn custom_tobool_presence_narrows() {
+    check_ok(
+        r#"
+type Slot = Empty | Full(Int)
+
+function toBool(of: Slot): Bool {
+  return match of {
+    Empty => false,
+    Full(_) => true,
+  }
+}
+
+function f(s: Slot): Int {
+  if (s) {
+    return s
+  }
+  return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn custom_tobool_three_ctor_no_narrow() {
+    // Three ctors: presence payload not inferred — s stays Slot in then.
+    let cs = codes(
+        r#"
+type Slot = Empty | Full(Int) | Partial(Int)
+
+function toBool(of: Slot): Bool {
+  return match of {
+    Empty => false,
+    Full(_) => true,
+    Partial(_) => true,
+  }
+}
+
+function f(s: Slot): Int {
+  if (s) {
+    return s
+  }
+  return 0
+}
+"#,
+    );
+    assert!(
+        cs.contains(&Code::E0401) || cs.contains(&Code::E0841),
+        "codes: {cs:?}"
+    );
+}
+
 // ── private shape fields (R-PRIVATE-FIELD) ────────────────────────────
 
 #[test]

@@ -25,14 +25,16 @@ use super::ty::{AdtTable, CtorShape, Type, substitute_params};
 
 // ── PathKey ────────────────────────────────────────────────────────────
 
-/// Const index key for path facts (`xs[0]`, `d["k"]`).
+/// Index key for path facts: const `xs[0]` / `d["k"]`, or dynamic `xs[i]`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PathIndex {
     Int(i64),
     String(String),
+    /// Index expression is itself a path (`xs[i]` when `i` is not yet const).
+    Dyn(Box<PathKey>),
 }
 
-/// Access path for path facts and constants (`x`, `r.x`, `xs[0]`, `d["k"]`).
+/// Access path for path facts and constants (`x`, `r.x`, `xs[0]`, `d["k"]`, `xs[i]`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PathKey {
     Var(String),
@@ -66,7 +68,10 @@ impl PathKey {
     }
 }
 
-/// Best-effort path of an expression (var / field / const-index chain).
+/// Best-effort path of an expression (var / field / index chain).
+///
+/// Dynamic indexes (`xs[i]`) use [`PathIndex::Dyn`] until `i` is a known
+/// constant, then collapse to [`PathIndex::Int`] / [`PathIndex::String`].
 pub(crate) fn expr_path(
     expr: &Expr,
     facts: &[HashMap<PathKey, PathFact>],
@@ -80,9 +85,19 @@ pub(crate) fn expr_path(
         }
         ExprKind::Index { base, index } => {
             let b = expr_path(base, facts, consts)?;
-            let idx = eval_const(index, facts, consts)?;
-            let pi = path_index_from_const(&idx)?;
-            Some(b.index(pi))
+            // Prefer const index (including when the index path is refined).
+            if let Some(cv) = eval_const(index, facts, consts) {
+                if let Some(pi) = path_index_from_const(&cv) {
+                    return Some(b.index(pi));
+                }
+            }
+            let ip = expr_path(index, facts, consts)?;
+            if let Some(cv) = known_const_path(&ip, facts, consts) {
+                if let Some(pi) = path_index_from_const(&cv) {
+                    return Some(b.index(pi));
+                }
+            }
+            Some(b.index(PathIndex::Dyn(Box::new(ip))))
         }
         _ => None,
     }
@@ -356,6 +371,9 @@ impl ConstValue {
                 }
                 None
             }
+            // Dyn indexes cannot project from a base const without resolving
+            // the index path first (see known_const_path).
+            (_, PathIndex::Dyn(_)) => None,
             _ => None,
         }
     }
@@ -633,10 +651,19 @@ pub(crate) fn known_const_path(
             let base_cv = known_const_path(base, facts, consts)?;
             base_cv.project_field(name)
         }
-        PathKey::Index { base, index } => {
-            let base_cv = known_const_path(base, facts, consts)?;
-            base_cv.project_index(index)
-        }
+        PathKey::Index { base, index } => match index {
+            PathIndex::Dyn(ip) => {
+                // Resolve dynamic index to a const key, then project.
+                let ic = known_const_path(ip, facts, consts)?;
+                let pi = path_index_from_const(&ic)?;
+                let base_cv = known_const_path(base, facts, consts)?;
+                base_cv.project_index(&pi)
+            }
+            pi => {
+                let base_cv = known_const_path(base, facts, consts)?;
+                base_cv.project_index(pi)
+            }
+        },
     }
 }
 
@@ -708,41 +735,53 @@ pub(crate) fn facts_from_condition(
                 }
             }
             BinaryOp::And => {
+                // A && B:
+                //   true  → A true ∧ B true (B under A true)
+                //   false → (A false) ∨ (A true ∧ B false)  → meet of both paths
                 let l = facts_from_condition(lhs, lookup, facts, consts);
-                // RHS under LHS true facts (short-circuit).
-                let mut stacked = facts.to_vec();
+                let mut stacked_true = facts.to_vec();
                 if !l.on_true.is_empty() {
-                    stacked.push(l.on_true.clone());
+                    stacked_true.push(l.on_true.clone());
                 }
-                let r = facts_from_condition(rhs, lookup, &stacked, consts);
+                let r = facts_from_condition(rhs, lookup, &stacked_true, consts);
                 merge_facts(&mut out.on_true, l.on_true.clone());
-                merge_facts(&mut out.on_true, r.on_true);
-                // Limited false split: if LHS always true, false facts = RHS false.
+                merge_facts(&mut out.on_true, r.on_true.clone());
+
                 match condition_constness(lhs, facts, consts) {
                     CondConst::AlwaysTrue => {
                         out.on_false = r.on_false;
                     }
                     CondConst::AlwaysFalse => {
-                        // whole && is false; LHS false facts apply
                         out.on_false = l.on_false;
                     }
                     CondConst::Unknown => {
-                        // if RHS always true, false = LHS false
-                        if condition_constness(rhs, &stacked, consts) == CondConst::AlwaysTrue {
+                        // Path 1: A false
+                        let path1 = l.on_false.clone();
+                        // Path 2: A true ∧ B false
+                        let mut path2 = l.on_true.clone();
+                        merge_facts(&mut path2, r.on_false);
+                        out.on_false = meet_facts(path1, path2);
+                        // Degenerate: if RHS is always true, false ⇒ A false only
+                        if condition_constness(rhs, &stacked_true, consts) == CondConst::AlwaysTrue
+                        {
                             out.on_false = l.on_false;
                         }
                     }
                 }
             }
             BinaryOp::Or => {
+                // A || B:
+                //   false → A false ∧ B false (B under A false)
+                //   true  → (A true) ∨ (A false ∧ B true)  → meet of both paths
                 let l = facts_from_condition(lhs, lookup, facts, consts);
-                let mut stacked = facts.to_vec();
+                let mut stacked_false = facts.to_vec();
                 if !l.on_false.is_empty() {
-                    stacked.push(l.on_false.clone());
+                    stacked_false.push(l.on_false.clone());
                 }
-                let r = facts_from_condition(rhs, lookup, &stacked, consts);
+                let r = facts_from_condition(rhs, lookup, &stacked_false, consts);
                 merge_facts(&mut out.on_false, l.on_false.clone());
-                merge_facts(&mut out.on_false, r.on_false);
+                merge_facts(&mut out.on_false, r.on_false.clone());
+
                 match condition_constness(lhs, facts, consts) {
                     CondConst::AlwaysFalse => {
                         out.on_true = r.on_true;
@@ -751,7 +790,13 @@ pub(crate) fn facts_from_condition(
                         out.on_true = l.on_true;
                     }
                     CondConst::Unknown => {
-                        if condition_constness(rhs, &stacked, consts) == CondConst::AlwaysFalse {
+                        let path1 = l.on_true.clone();
+                        let mut path2 = l.on_false.clone();
+                        merge_facts(&mut path2, r.on_true);
+                        out.on_true = meet_facts(path1, path2);
+                        if condition_constness(rhs, &stacked_false, consts)
+                            == CondConst::AlwaysFalse
+                        {
                             out.on_true = l.on_true;
                         }
                     }
@@ -1066,6 +1111,48 @@ fn merge_facts(dst: &mut HashMap<PathKey, PathFact>, src: HashMap<PathKey, PathF
     }
 }
 
+/// Facts that hold on **both** alternative paths (meet / intersection).
+///
+/// Used for the false side of `A && B` and the true side of `A || B`, where
+/// control can arrive via either disjunct.
+fn meet_facts(
+    a: HashMap<PathKey, PathFact>,
+    b: HashMap<PathKey, PathFact>,
+) -> HashMap<PathKey, PathFact> {
+    let mut out = HashMap::new();
+    for (k, va) in a {
+        if let Some(vb) = b.get(&k) {
+            if let Some(m) = meet_path_fact(&va, vb) {
+                out.insert(k, m);
+            }
+        }
+    }
+    out
+}
+
+fn meet_path_fact(a: &PathFact, b: &PathFact) -> Option<PathFact> {
+    match (a, b) {
+        (PathFact::Const(x), PathFact::Const(y)) if x.eq_const(y) => {
+            Some(PathFact::Const(x.clone()))
+        }
+        (PathFact::Int(x), PathFact::Int(y)) if x == y => Some(PathFact::Int(*x)),
+        (PathFact::NotEqual(x), PathFact::NotEqual(y)) if x.eq_const(y) => {
+            Some(PathFact::NotEqual(x.clone()))
+        }
+        (PathFact::Payload(x), PathFact::Payload(y)) if type_shape_eq(x, y) => {
+            Some(PathFact::Payload(x.clone()))
+        }
+        // Const implies Int fact when magnitudes agree.
+        (PathFact::Const(c), PathFact::Int(f)) | (PathFact::Int(f), PathFact::Const(c)) => {
+            match (c.as_int_fact(), f) {
+                (Some(cf), f) if cf == *f => Some(PathFact::Int(*f)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn is_none_ctor(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::CtorName(n) if n == "None")
 }
@@ -1138,6 +1225,68 @@ pub(crate) fn option_payload(ty: &Type) -> Option<Type> {
         }
         _ => None,
     }
+}
+
+/// Payload type for **presence** narrowing when `toBool` is true.
+///
+/// - `Option[T]` → `T` (prelude)
+/// - User ADT with **exactly two** constructors: one nullary + one single
+///   payload `P` → `P` (custom `toBool` presence types)
+///
+/// Shape ctors and multi-payload ADTs are not auto-narrowed.
+pub(crate) fn presence_payload(ty: &Type, adts: &AdtTable) -> Option<Type> {
+    if let Some(p) = option_payload(ty) {
+        return Some(p);
+    }
+    let Type::Named {
+        name,
+        module,
+        args,
+    } = ty
+    else {
+        return None;
+    };
+    // Result is multi-payload both ways — not a presence type.
+    if name == "Result" || name == "AsyncResult" {
+        return None;
+    }
+    let adt = adts.get(&(module.clone(), name.clone()))?;
+    if adt.ctors.len() != 2 {
+        return None;
+    }
+    let mut saw_nullary = false;
+    let mut payload: Option<Type> = None;
+    for c in &adt.ctors {
+        match &c.kind {
+            CtorShape::Nullary => {
+                if saw_nullary {
+                    return None;
+                }
+                saw_nullary = true;
+            }
+            CtorShape::Payload(p) => {
+                if payload.is_some() {
+                    return None;
+                }
+                let mut map = HashMap::new();
+                for (param, arg) in adt.params.iter().zip(args.iter()) {
+                    map.insert(param.clone(), arg.clone());
+                }
+                payload = Some(substitute_params(p, &map));
+            }
+            CtorShape::Shape(_) => return None,
+        }
+    }
+    if saw_nullary {
+        payload
+    } else {
+        None
+    }
+}
+
+/// Facts for bare-path presence (`if (x)` when `x` has a presence payload).
+pub(crate) fn facts_presence(path: PathKey, payload: Type) -> CondFacts {
+    facts_option_presence(path, payload)
 }
 
 pub(crate) fn payload_from_pattern(

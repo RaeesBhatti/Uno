@@ -1696,7 +1696,7 @@ Facts and constants are keyed by **access paths**, not only bare names:
 |------|---------|
 | Var | `a` |
 | Field | `r.x`, `wrap.o` |
-| Index | `xs[0]` (const `Int` / fixed-width), `d["k"]` (const `String` key) |
+| Index | `xs[0]`, `d["k"]` (const keys); `xs[i]` when `i` is a path (collapses to const key once `i` is known) |
 
 ```ono
 type Rec = Rec(x: Int)
@@ -1723,6 +1723,8 @@ function f(r: Rec): Int {
 | Match scrutinee payload | **Option / Result only** — user ADTs keep the ADT type; use pattern binds |
 | Numeric identity | `U8`/`U16`/…/`UInt` compare equal to same-magnitude `Int`; float uses IEEE `==` (`0.0 == -0.0`) |
 | Dict const | `let d: Dict<String, Int> = { "a": 1 }` then `d["a"] == 1` → E0805 |
+| `&&` / `\|\|` split | true of `A && B` = both true; false = meet of `(A false)` and `(A true ∧ B false)`; dual for `\|\|` |
+| Custom `toBool` presence | ADT with **exactly** nullary + single-payload ctors and a home `toBool` → true branch payload-narrows like Option |
 
 **E0802 vs E0805 vs E0806**
 

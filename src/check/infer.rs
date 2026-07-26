@@ -7,7 +7,7 @@ use crate::ast::{
     ExprKind, FunctionDecl, ImportItem, ImportKind, LetLhs, ListRest, MatchArm, Module, Pattern,
     PatternKind, PatternLit, RecordFieldPattern, RecordItem, TypeExpr, TypeExprKind, UnaryOp,
 };
-use crate::diag::{Code, Diagnostic, Span};
+use crate::diag::{Code, Diagnostic, FileId, Span};
 
 use super::arith_overload::{self, ArithOpTarget, ArithOpTargets};
 use super::call::{CallProtocol, CallProtocols};
@@ -233,6 +233,11 @@ impl<'a> Checker<'a> {
                         Type::Named { name, args, .. },
                         flow::PathIndex::Int(_),
                     ) if name == "List" && args.len() == 1 => Some(args[0].clone()),
+                    // Dynamic list index: element type is still List's param.
+                    (
+                        Type::Named { name, args, .. },
+                        flow::PathIndex::Dyn(_),
+                    ) if name == "List" && args.len() == 1 => Some(args[0].clone()),
                     (
                         Type::Named { name, args, .. },
                         _,
@@ -247,17 +252,38 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether `ty` has a resolvable `toBool` (no diagnostics kept).
+    fn type_has_to_bool(&mut self, ty: &Type) -> bool {
+        let ty = self.prune(&self.expand(ty));
+        if matches!(ty, Type::Bool) {
+            return true;
+        }
+        let n = self.diagnostics.len();
+        let dummy = Span {
+            file: FileId(0),
+            start: 0,
+            end: 0,
+        };
+        let ok = self.resolve_to_bool(dummy, &ty).is_some();
+        self.diagnostics.truncate(n);
+        ok
+    }
+
     /// Condition facts using current env + path refinements.
-    fn cond_facts(&self, cond: &Expr) -> flow::CondFacts {
+    fn cond_facts(&mut self, cond: &Expr) -> flow::CondFacts {
         let lookup = |name: &str| self.lookup_refined_ty(name);
-        let mut facts = flow::facts_from_condition(cond, &lookup, &self.path_facts, &self.const_values);
-        // Option presence on field/index paths: if (r.opt) when path type is Option.
+        let mut facts =
+            flow::facts_from_condition(cond, &lookup, &self.path_facts, &self.const_values);
+        // Presence on path: Option, or 2-ctor ADT with toBool (nullary + payload).
         if let Some(path) = flow::expr_path(cond, &self.path_facts, &self.const_values) {
             if let Some(ty) = self.lookup_path_ty(&path) {
-                if let Some(payload) = flow::option_payload(&self.prune(&self.expand(&ty))) {
-                    let opt_facts = flow::facts_option_presence(path, payload);
-                    for (k, v) in opt_facts.on_true {
-                        facts.on_true.entry(k).or_insert(v);
+                let ty = self.prune(&self.expand(&ty));
+                if let Some(payload) = flow::presence_payload(&ty, &self.adts) {
+                    if self.type_has_to_bool(&ty) {
+                        let pres = flow::facts_presence(path, payload);
+                        for (k, v) in pres.on_true {
+                            facts.on_true.entry(k).or_insert(v);
+                        }
                     }
                 }
             }
