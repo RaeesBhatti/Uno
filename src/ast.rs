@@ -1507,6 +1507,20 @@ pub(crate) fn early_return_stmt_if(expr: &Expr) -> Option<&IfExpr> {
     }
 }
 
+/// Match-arm body that is an always-exit value-`if` (bare, `produce if`, or a
+/// single-item block wrapping either). R-FMT-COND-ARM form-3 elides `else`.
+pub(crate) fn match_arm_always_exit_if(expr: &Expr) -> Option<&IfExpr> {
+    match &expr.kind {
+        ExprKind::If(i) if if_both_arms_always_exit(i) => Some(i),
+        ExprKind::Produce(inner) => match_arm_always_exit_if(inner),
+        ExprKind::Block(b) => match b.items.as_slice() {
+            [BlockItem::Expr(e)] => match_arm_always_exit_if(e),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn early_return_stmt_if_mut(expr: &mut Expr) -> Option<&mut IfExpr> {
     // Two-step so we only take `&mut IfExpr` when the predicate holds.
     if early_return_stmt_if(expr).is_none() {
@@ -1550,6 +1564,51 @@ fn dummy_span() -> Span {
         start: 0,
         end: 0,
     }
+}
+
+/// Match-arm always-exit `if`/`else` → form-3 block for the span-erased AST gate.
+/// Returns true when `body` was rewritten.
+fn rewrite_match_arm_always_exit_if_to_form3(body: &mut Expr) -> bool {
+    // Peel single-item block / outer `produce` packaging.
+    loop {
+        match &mut body.kind {
+            ExprKind::Block(b) if b.items.len() == 1 => {
+                let Some(BlockItem::Expr(inner)) = b.items.pop() else {
+                    break;
+                };
+                *body = inner;
+            }
+            ExprKind::Produce(inner)
+                if matches!(inner.kind, ExprKind::If(ref i) if if_both_arms_always_exit(i)) =>
+            {
+                let owned = std::mem::replace(
+                    inner,
+                    Box::new(Expr {
+                        span: dummy_span(),
+                        kind: ExprKind::Bool(false),
+                    }),
+                );
+                *body = *owned;
+            }
+            _ => break,
+        }
+    }
+    if early_return_stmt_if(body).is_none() {
+        return false;
+    }
+    let Some(i) = early_return_stmt_if_mut(body) else {
+        return false;
+    };
+    let mut items = Vec::new();
+    flatten_early_return_if(&mut items, i);
+    *body = Expr {
+        span: dummy_span(),
+        kind: ExprKind::Block(Block {
+            span: dummy_span(),
+            items,
+        }),
+    };
+    true
 }
 
 /// `if (c) { A } else { B }` → `if (c) { A }` then items of `B` (recurses on
@@ -1613,7 +1672,14 @@ fn elide_early_return_in_expr(expr: &mut Expr) {
         } => {
             elide_early_return_in_expr(scrutinee);
             for arm in arms {
-                elide_early_return_in_expr(&mut arm.body);
+                // R-FMT-COND-ARM form-3: match-arm always-exit if/else → braced
+                // early-return shape (aligns with printer).
+                if rewrite_match_arm_always_exit_if_to_form3(&mut arm.body) {
+                    // Recurse into the new block (and nested always-exit ifs).
+                    elide_early_return_in_expr(&mut arm.body);
+                } else {
+                    elide_early_return_in_expr(&mut arm.body);
+                }
                 if let Some(g) = &mut arm.guard {
                     elide_early_return_in_expr(g);
                 }

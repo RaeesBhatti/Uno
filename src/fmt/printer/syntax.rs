@@ -3265,8 +3265,29 @@ impl<'a> Printer<'a> {
                 self.emit_invented_match_arm_early_block(cond, then_e, else_e)?;
                 return Ok(());
             }
+            // Non-pure always-exit value-`if` on the arm (e.g. then has `let` +
+            // `produce`): elide `else` into form-3 early-return block.
+            if let Some(if_e) = ast::match_arm_always_exit_if(body) {
+                self.skip_all_trivia_until(body.span.end);
+                self.emit_match_arm_always_exit_form3(if_e)?;
+                return Ok(());
+            }
         }
         self.emit_expr(body, ParentCtx::Root)
+    }
+
+    /// `{ if (c) { … } \n\n <else body items> }` for always-exit match-arm ifs.
+    fn emit_match_arm_always_exit_form3(&mut self, i: &ast::IfExpr) -> Result<(), FormatError> {
+        self.push_str("{")?;
+        self.indent += 1;
+        self.force_newline()?;
+        self.prepare_indented_line()?;
+        self.emit_if_early_return(i)?;
+        self.indent = self.indent.saturating_sub(1);
+        self.force_newline()?;
+        self.emit_indent()?;
+        self.push_str("}")?;
+        Ok(())
     }
 
     /// Invent `{ if (c) { produce T } \n\n produce E }` for over-budget pure arms.

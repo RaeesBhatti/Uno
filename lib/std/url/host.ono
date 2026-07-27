@@ -177,6 +177,7 @@ function firstNonAsciiFrom(text: String, from: Int): Result<Option<String>, Arit
   if (percent.asciiCharToByte(ch)) {
     return firstNonAsciiFrom(text, from: try from + 1)
   }
+
   return Ok(Some(ch))
 }
 
@@ -326,6 +327,7 @@ function allDigitsOrNone(text: String, from: Int): Result<Option<String>, ArithE
   if (!percent.digitValue(ch)) {
     return Ok(None)
   }
+
   return allDigitsOrNone(text, from: try from + 1)
 }
 
@@ -465,13 +467,7 @@ function checkPieces(parts: List<String>, pieceCount: Int): Result<Option<Int>, 
 
       produce match parseHexPiece(text: p) {
         Err(e) => Err(e),
-        Ok(piece) => {
-          if (!piece) {
-            produce Ok(None)
-          }
-
-          produce checkPieces(parts: rest, pieceCount: try pieceCount + 1)
-        },
+        Ok(piece) => !piece ? Ok(None) : checkPieces(parts: rest, pieceCount: try pieceCount + 1),
       }
     },
   }
@@ -497,6 +493,7 @@ function allHexOrNone(text: String, from: Int): Result<Option<String>, ArithErro
   if (!percent.hexDigitValue(ch)) {
     return Ok(None)
   }
+
   return allHexOrNone(text, from: try from + 1)
 }
 
@@ -533,10 +530,12 @@ function splitColonsFrom(
 function countEmpty(parts: List<String>): Result<Int, ArithError> {
   return match parts {
     [] => Ok(0),
-    [p, ...rest] => if (string.length(of: p) == 0) {
-      let restCount = try countEmpty(parts: rest)
-      produce 1 + restCount
-    } else {
+    [p, ...rest] => {
+      if (string.length(of: p) == 0) {
+        let restCount = try countEmpty(parts: rest)
+        produce 1 + restCount
+      }
+
       produce countEmpty(parts: rest)
     },
   }

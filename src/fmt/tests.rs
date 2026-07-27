@@ -835,6 +835,37 @@ fn pure_cond_arm_over_budget_becomes_early_return_block() {
 }
 
 #[test]
+fn match_arm_nonpure_always_exit_if_becomes_form3() {
+    // Then has let + produce; else is produce — elide else into form-3.
+    let src = r#"import "ono:string"
+import "ono:list"
+
+function countEmpty(parts: List<String>): Result<Int, ArithError> {
+  return match parts {
+    [] => Ok(0),
+    [p, ...rest] => if (string.length(of: p) == 0) {
+      let restCount = try countEmpty(parts: rest)
+      produce 1 + restCount
+    } else {
+      produce countEmpty(parts: rest)
+    },
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("[p, ...rest] => {")
+            && out.contains("if (string.length(of: p) == 0)")
+            && out.contains("let restCount = try countEmpty(parts: rest)")
+            && out.contains("produce 1 + restCount")
+            && out.contains("produce countEmpty(parts: rest)")
+            && !out.contains("} else {"),
+        "expected form-3 match-arm early-return (no else):\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
 fn produce_if_nested_elide_else_chain() {
     // Nested produce-if (validateIpv6Parts shape).
     let src = r#"function f(n: Int, s: String): Option<String> {

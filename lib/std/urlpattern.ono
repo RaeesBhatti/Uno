@@ -331,9 +331,11 @@ function pick(
   if (direct) {
     return direct
   }
+
   if (fromBase) {
     return fromBase
   }
+
   return match mode | ModePattern => defaultPattern | ModeUrl => ""
 }
 
@@ -345,9 +347,11 @@ function pickPathname(
   if (init.pathname) {
     return Ok(init.pathname)
   }
+
   if (base == None) {
     return Ok(match mode | ModePattern => "*" | ModeUrl => "")
   }
+
   return url.pathname(url: base) |> result.mapErr(to: toPatternArith)
 }
 
@@ -1090,9 +1094,11 @@ function isProtocolSuffix(p: CtorParser): Option<String> {
 function hasNonSpecialChar(p: CtorParser, index: Int, value: String): Option<String> {
   return match nthTok(tokens: p.tokens, i: index, at: 0) {
     None => None,
-    Some(tok) => if (tok.value != value) {
-      produce None
-    } else {
+    Some(tok) => {
+      if (tok.value != value) {
+        produce None
+      }
+
       produce match tok.ty {
         TokChar => Some(value),
         TokEscapedChar => Some(value),

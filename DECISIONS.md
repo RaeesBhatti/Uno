@@ -2227,21 +2227,26 @@ print as ternary when the flat form fits the line budget (100).
 
 ### Match-arm bodies
 
-1. **Ternary** when `pat => cond ? then : else` fits.
-2. **Early-return produce block** when over budget (or arms are always-exit but
-   not pure enough for ternary):
+1. **Ternary** when both arms are pure single-`produce` and `pat => cond ? then : else` fits.
+2. **Early-return produce block (form 3)** when:
+   - pure dual-`produce` over budget, **or**
+   - the arm body is an always-exit value-`if`/`else` that is **not** pure enough
+     for ternary (e.g. then has `let` + `produce`):
 
    ```ono
+   // pure over budget, or non-pure always-exit:
    pat => {
      if (cond) {
-       produce then
+       let restCount = try countEmpty(parts: rest)
+       produce 1 + restCount
      }
 
-     produce else
+     produce countEmpty(parts: rest)
    },
    ```
 
-3. **Full `if`/`else`** only when (1) and (2) do not apply.
+3. **Full `if`/`else`** only when (1) and (2) do not apply (e.g. then does not
+   always exit).
 
 ### Expression-position `if` (2026-07-26)
 
