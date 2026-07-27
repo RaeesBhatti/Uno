@@ -13,7 +13,7 @@ use super::arith_overload::{self, ArithOpTarget, ArithOpTargets};
 use super::call::{CallProtocol, CallProtocols};
 use super::comparable;
 use super::env::{
-    CtorBinding, CtorBindingKind, DefineValueResult, Env, ModuleBinding, TypeBinding,
+    AdtSubsetInfo, CtorBinding, CtorBindingKind, DefineValueResult, Env, ModuleBinding, TypeBinding,
     TypeBindingKind, ValueBinding,
 };
 use super::error;
@@ -41,6 +41,14 @@ pub struct ProduceFrame {
     /// True once a `produce` is seen; return/panic-only blocks leave this false
     /// so the block type is `Never` rather than an unconstrained var.
     pub used: bool,
+}
+
+/// Parent ADT + allowed tags (declared subset or structural residual).
+struct CtorSetView {
+    parent_module: String,
+    parent_name: String,
+    ctors: Vec<String>,
+    args: Vec<Type>,
 }
 
 /// Mutable checker state for one module.
@@ -795,15 +803,172 @@ impl<'a> Checker<'a> {
     }
 
     fn expect(&mut self, span: Span, expected: &Type, found: &Type) {
+        let e = self.prune(expected);
+        let f = self.prune(found);
+        // R-ADT-SUBSET: subset ≤ parent (same family, tags ⊆).
+        if self.is_adt_subset_of(&f, &e) {
+            return;
+        }
         if self
             .unifier
-            .unify(expected, found, &self.home, &self.abstracts)
+            .unify(&e, &f, &self.home, &self.abstracts)
             .is_err()
         {
-            let e = self.prune(expected);
-            let f = self.prune(found);
+            let e = self.prune(&e);
+            let f = self.prune(&f);
             self.emit(error::type_mismatch(span, &e, &f));
         }
+    }
+
+    /// Whether `found` is an ADT subset of `expected` (or equal subset family).
+    ///
+    /// Handles declared subsets ([`TypeBindingKind::AdtSubset`]) and structural
+    /// [`Type::CtorSet`] residuals (R-MATCH-RESIDUAL).
+    fn is_adt_subset_of(&self, found: &Type, expected: &Type) -> bool {
+        let Some(f) = self.ctor_set_view(found) else {
+            return false;
+        };
+        // found ≤ parent ADT (same family; type args compared loosely — caller
+        // unifies when needed).
+        if let Type::Named {
+            name: en_name,
+            module: en_mod,
+            args: en_args,
+        } = expected
+        {
+            if f.parent_module == *en_mod
+                && f.parent_name == *en_name
+                && (f.args.is_empty() && en_args.is_empty()
+                    || f.args.len() == en_args.len())
+            {
+                return true;
+            }
+        }
+        // found ≤ expected subset / ctor-set if same parent and tags ⊆
+        if let Some(e) = self.ctor_set_view(expected) {
+            return f.parent_module == e.parent_module
+                && f.parent_name == e.parent_name
+                && f.ctors.iter().all(|c| e.ctors.contains(c))
+                && f.args.len() == e.args.len();
+        }
+        false
+    }
+
+    /// View a named ADT subset or structural [`Type::CtorSet`] as parent + tags.
+    fn ctor_set_view(&self, ty: &Type) -> Option<CtorSetView> {
+        match self.prune(ty) {
+            Type::CtorSet {
+                parent_module,
+                parent_name,
+                ctors,
+                args,
+            } => Some(CtorSetView {
+                parent_module,
+                parent_name,
+                ctors,
+                args,
+            }),
+            Type::Named {
+                name,
+                module,
+                args,
+            } => {
+                let info = self.subset_info(&module, &name)?;
+                Some(CtorSetView {
+                    parent_module: info.parent_module,
+                    parent_name: info.parent_name,
+                    ctors: info.ctors,
+                    args,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn subset_info(&self, module: &str, name: &str) -> Option<AdtSubsetInfo> {
+        let tb = self.env.lookup_type(name)?;
+        if tb.kind != TypeBindingKind::AdtSubset {
+            return None;
+        }
+        // `Type::Named.module` is the subset decl's home; imports keep that key.
+        if tb.home_module != module {
+            return None;
+        }
+        tb.subset.clone()
+    }
+
+    /// If `expected` is an ADT subset and `expr` constructs an allowed parent ctor, accept.
+    fn check_subset_ctor_intro(&mut self, expr: &Expr, expected: &Type) -> bool {
+        let expected = self.prune(expected);
+        let Type::Named {
+            name: exp_name,
+            module: exp_mod,
+            args: exp_args,
+        } = &expected
+        else {
+            return false;
+        };
+        if !exp_args.is_empty() {
+            return false;
+        }
+        let Some(info) = self.subset_info(exp_mod, exp_name) else {
+            // Try lookup by name only (imported subset: module key is subset home).
+            let Some(tb) = self.env.lookup_type(exp_name) else {
+                return false;
+            };
+            if tb.kind != TypeBindingKind::AdtSubset {
+                return false;
+            }
+            let Some(info) = tb.subset.clone() else {
+                return false;
+            };
+            return self.check_subset_ctor_intro_with(expr, &expected, &info);
+        };
+        self.check_subset_ctor_intro_with(expr, &expected, &info)
+    }
+
+    fn check_subset_ctor_intro_with(
+        &mut self,
+        expr: &Expr,
+        expected: &Type,
+        info: &AdtSubsetInfo,
+    ) -> bool {
+        let ctor_name = match &expr.kind {
+            ExprKind::CtorName(n) => n.clone(),
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::CtorName(n) => n.clone(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if !info.ctors.iter().any(|c| c == &ctor_name) {
+            return false;
+        }
+        // Typecheck as parent ADT value (ctor result type).
+        let parent_ty = Type::Named {
+            name: info.parent_name.clone(),
+            module: info.parent_module.clone(),
+            args: vec![],
+        };
+        // Avoid recursion through check_subset_ctor_intro: synth then unify with parent.
+        let found = match &expr.kind {
+            ExprKind::CtorName(n) => self.synth_ctor_name(expr.span, n),
+            ExprKind::Call { callee, args } => self.synth_call(expr.span, callee, args),
+            _ => return false,
+        };
+        let found = self.prune(&found);
+        // Accept if found is parent or already subset.
+        if self
+            .unifier
+            .unify(&parent_ty, &found, &self.home, &self.abstracts)
+            .is_ok()
+        {
+            return true;
+        }
+        if self.is_adt_subset_of(&found, expected) {
+            return true;
+        }
+        false
     }
 
     // ── type expressions ──────────────────────────────────────────────
@@ -896,7 +1061,9 @@ impl<'a> Checker<'a> {
                                 },
                             }
                         }
-                        TypeBindingKind::Adt | TypeBindingKind::Abstract => {
+                        TypeBindingKind::Adt
+                        | TypeBindingKind::AdtSubset
+                        | TypeBindingKind::Abstract => {
                             let module = b.home_module.clone();
                             let expected_arity = b.generics.len();
                             if resolved_args.len() != expected_arity {
@@ -999,11 +1166,14 @@ impl<'a> Checker<'a> {
         // 1. Imports
         self.bind_imports(module);
 
-        // 2. Type declarations (ADT + abstract) — order-independent hoist.
+        // 2. Type declarations in source order so subsets see prior ADTs and
+        // later ADTs can use subset types in payloads (R-ADT-SUBSET).
+        // Parent ADTs must appear before subsets; subsets before uses in other ADTs.
         for decl in &module.decls {
             match decl {
                 Decl::TypeAdt(adt) => self.declare_adt(adt),
                 Decl::TypeAbstract(abs) => self.declare_abstract(abs),
+                Decl::TypeSubset(s) => self.declare_subset(s),
                 _ => {}
             }
         }
@@ -1028,7 +1198,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Decl::Test(t) => self.check_test(t),
-                Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+                Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
             }
         }
 
@@ -1241,6 +1411,7 @@ impl<'a> Checker<'a> {
                     generics: vec![],
                     home_module: self.home.clone(),
                     underlying: None,
+                subset: None,
                 },
             );
         }
@@ -1295,6 +1466,7 @@ impl<'a> Checker<'a> {
                 generics: params.clone(),
                 home_module: self.home.clone(),
                 underlying: None,
+                subset: None,
             },
         );
 
@@ -1341,6 +1513,256 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Unify match scrutinee with a constructor's result type.
+    /// R-ADT-SUBSET / R-MATCH-RESIDUAL: subset or ctor-set scrutinee matches
+    /// parent ctors when the tag is allowed.
+    fn unify_pattern_scrutinee_with_ctor(
+        &mut self,
+        span: Span,
+        scrut_ty: &Type,
+        ctor_result: &Type,
+        ctor_name: &str,
+    ) {
+        let scrut = self.prune(scrut_ty);
+        let result = self.prune(ctor_result);
+        // Scrutinee is subset / residual of parent ADT that owns this ctor.
+        if self.is_adt_subset_of(&scrut, &result) {
+            if let Some(view) = self.ctor_set_view(&scrut) {
+                if view.ctors.iter().any(|c| c == ctor_name) {
+                    // Unify parent type arguments (Option/Result/generic ADTs).
+                    if let Type::Named { args: pargs, .. } = &result {
+                        for (a, b) in view.args.iter().zip(pargs.iter()) {
+                            self.unify(span, a, b);
+                        }
+                    }
+                    return;
+                }
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span,
+                    message: format!(
+                        "constructor `{ctor_name}` is not in residual type `{scrut}`"
+                    ),
+                    hint: Some(format!(
+                        "remaining constructors: {}",
+                        view.ctors.join(", ")
+                    )),
+                });
+                return;
+            }
+        }
+        self.unify(span, &scrut, &result);
+    }
+
+    /// Type for a match arm's pattern after prior unguarded arms (R-MATCH-RESIDUAL).
+    ///
+    /// Patterns bind against residual constructors when the scrutinee is a finite
+    /// ADT / ctor-set. Catch-all bindings may further unwrap Option/Result to the
+    /// payload when only that ctor remains. Infinite domains keep the original type.
+    fn match_arm_pattern_ty(
+        &mut self,
+        scrut_ty: &Type,
+        prior: &[&Pattern],
+        pat: &Pattern,
+    ) -> Type {
+        let scrut_ty = self.prune(&self.expand(scrut_ty));
+        let residual = {
+            let ctx = ExhaustCtx {
+                home: &self.home,
+                unifier: &self.unifier,
+                abstracts: &self.abstracts,
+                adts: &self.adts,
+            };
+            exhaust::residual_adt_ctors(&scrut_ty, prior, &ctx)
+        };
+        let Some(res) = residual else {
+            return scrut_ty;
+        };
+        if res.remaining.is_empty() {
+            return Type::Never;
+        }
+        // Unchanged coverage — keep the original type (named ADT / subset / Option).
+        let same_set = res.remaining.len() == res.all.len()
+            && res.remaining.iter().all(|c| res.all.iter().any(|a| a == c));
+        if same_set {
+            return scrut_ty;
+        }
+
+        // Residual is always of the **parent ADT** for declared subsets, so
+        // `{ Head } of HttpMethod` not `{ Head } of CacheableHttp`.
+        let (parent_module, parent_name, parent_args) =
+            if let Type::Named { name, module, args } = &scrut_ty {
+                if let Some(info) = self.subset_info(module, name) {
+                    (info.parent_module, info.parent_name, args.clone())
+                } else {
+                    (res.parent_module.clone(), res.parent_name.clone(), res.args.clone())
+                }
+            } else if let Type::CtorSet {
+                parent_module,
+                parent_name,
+                args,
+                ..
+            } = &scrut_ty
+            {
+                (
+                    parent_module.clone(),
+                    parent_name.clone(),
+                    args.clone(),
+                )
+            } else {
+                (res.parent_module.clone(), res.parent_name.clone(), res.args.clone())
+            };
+
+        let residual_ty = Type::ctor_set(
+            parent_module.clone(),
+            parent_name.clone(),
+            res.remaining.clone(),
+            parent_args.clone(),
+        );
+
+        // Catch-all only: Option/Result sole remaining payload ctor → payload type.
+        if exhaust::is_catch_all(pat) && res.remaining.len() == 1 {
+            let tag = res.remaining[0].as_str();
+            if parent_name == "Option" && tag == "Some" {
+                if let Some(p) = parent_args.first() {
+                    return p.clone();
+                }
+            }
+            if parent_name == "Result" {
+                if tag == "Ok" {
+                    if let Some(p) = parent_args.first() {
+                        return p.clone();
+                    }
+                }
+                if tag == "Err" {
+                    if let Some(p) = parent_args.get(1) {
+                        return p.clone();
+                    }
+                }
+            }
+        }
+        residual_ty
+    }
+
+    /// `type S = { C… } of Parent` (R-ADT-SUBSET). Parent may be imported.
+    fn declare_subset(&mut self, sub: &ast::TypeSubsetDecl) {
+        // Resolve parent type (must be an ADT, possibly from another module).
+        let parent_ty = self.resolve_type(&sub.parent, RestContext::TypeDeclRest);
+        let parent_ty = self.prune(&self.expand(&parent_ty));
+        let Type::Named {
+            name: parent_name,
+            module: parent_module,
+            args: parent_args,
+        } = parent_ty.clone()
+        else {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span: sub.parent.span,
+                message: format!(
+                    "ADT subset parent must be an ADT type, found `{parent_ty}`"
+                ),
+                hint: Some(
+                    "write `type Name = { Ctor, … } of SomeAdt` where `SomeAdt` is a multi-constructor type"
+                        .into(),
+                ),
+            });
+            return;
+        };
+        if !parent_args.is_empty() {
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span: sub.parent.span,
+                message: "ADT subset of a generic parent is not supported yet (R-ADT-SUBSET)".into(),
+                hint: Some("use a monomorphic ADT as the parent".into()),
+            });
+            return;
+        }
+
+        let Some(parent_adt) = self.adts.get(&(parent_module.clone(), parent_name.clone())).cloned()
+        else {
+            // Parent might be abstract or unresolved.
+            let kind = self
+                .env
+                .lookup_type(&parent_name)
+                .map(|b| b.kind)
+                .unwrap_or(TypeBindingKind::Abstract);
+            let msg = if kind == TypeBindingKind::Abstract {
+                format!("`{parent_name}` is abstract; only ADTs can be subset parents")
+            } else {
+                format!("unknown ADT `{parent_name}` for subset parent")
+            };
+            self.emit(Diagnostic {
+                code: Code::E0401,
+                span: sub.parent.span,
+                message: msg,
+                hint: None,
+            });
+            return;
+        };
+
+        let parent_ctor_names: Vec<&str> =
+            parent_adt.ctors.iter().map(|c| c.name.as_str()).collect();
+        let mut filtered = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for c in &sub.ctors {
+            if !seen.insert(c.name.clone()) {
+                self.emit(Diagnostic {
+                    code: Code::E0401,
+                    span: c.span,
+                    message: format!("duplicate constructor `{}` in ADT subset", c.name),
+                    hint: None,
+                });
+                continue;
+            }
+            match parent_adt.ctors.iter().find(|pc| pc.name == c.name) {
+                Some(info) => filtered.push(info.clone()),
+                None => {
+                    self.emit(Diagnostic {
+                        code: Code::E0401,
+                        span: c.span,
+                        message: format!(
+                            "`{}` is not a constructor of `{parent_name}`",
+                            c.name
+                        ),
+                        hint: Some(format!(
+                            "parent constructors: {}",
+                            parent_ctor_names.join(", ")
+                        )),
+                    });
+                }
+            }
+        }
+        if filtered.is_empty() {
+            return;
+        }
+
+        let subset_ctors: Vec<String> = filtered.iter().map(|c| c.name.clone()).collect();
+
+        // Exhaust / match treat the subset as its own ADT with filtered ctors.
+        self.adts.insert(
+            (self.home.clone(), sub.name.name.clone()),
+            AdtInfo {
+                params: vec![],
+                ctors: filtered,
+            },
+        );
+
+        self.env.define_type(
+            sub.name.name.clone(),
+            TypeBinding {
+                kind: TypeBindingKind::AdtSubset,
+                generics: vec![],
+                home_module: self.home.clone(),
+                underlying: None,
+                subset: Some(AdtSubsetInfo {
+                    parent_module: parent_module.clone(),
+                    parent_name: parent_name.clone(),
+                    ctors: subset_ctors,
+                }),
+            },
+        );
+    }
+
     fn declare_abstract(&mut self, abs: &ast::TypeAbstractDecl) {
         let params: Vec<String> = abs.generics.iter().map(|g| g.name.clone()).collect();
         // Forward-declare so the RHS can name this type for self-brands
@@ -1352,6 +1774,7 @@ impl<'a> Checker<'a> {
                 generics: params.clone(),
                 home_module: self.home.clone(),
                 underlying: None,
+                subset: None,
             },
         );
 
@@ -1364,6 +1787,7 @@ impl<'a> Checker<'a> {
                     generics: vec![],
                     home_module: self.home.clone(),
                     underlying: None,
+                subset: None,
                 },
             );
         }
@@ -1397,6 +1821,7 @@ impl<'a> Checker<'a> {
                     generics: params,
                     home_module: self.home.clone(),
                     underlying: Some(opaque),
+            subset: None,
                 },
             );
             return;
@@ -1417,6 +1842,7 @@ impl<'a> Checker<'a> {
                 generics: params,
                 home_module: self.home.clone(),
                 underlying: Some(underlying),
+            subset: None,
             },
         );
     }
@@ -1431,6 +1857,7 @@ impl<'a> Checker<'a> {
                     generics: vec![],
                     home_module: self.home.clone(),
                     underlying: None,
+                subset: None,
                 },
             );
         }
@@ -1539,6 +1966,7 @@ impl<'a> Checker<'a> {
                         generics: vec![],
                         home_module: self.home.clone(),
                         underlying: None,
+                subset: None,
                     },
                 );
             }
@@ -1652,6 +2080,7 @@ impl<'a> Checker<'a> {
                     generics: vec![],
                     home_module: self.home.clone(),
                     underlying: None,
+                subset: None,
                 },
             );
         }
@@ -1796,6 +2225,11 @@ impl<'a> Checker<'a> {
     // ── expressions: synth / check ────────────────────────────────────
 
     pub fn check_expr(&mut self, expr: &Expr, expected: &Type) {
+        // R-ADT-SUBSET: parent ctors inhabit subset types when the tag is allowed.
+        if self.check_subset_ctor_intro(expr, expected) {
+            self.record_type_at(expr.span, expected, None);
+            return;
+        }
         match &expr.kind {
             ExprKind::Lambda { params, body } => {
                 // §4.6 / §7.2: lambdas are not early-exit contexts.
@@ -1987,6 +2421,12 @@ impl<'a> Checker<'a> {
                 let found = self.synth_expr(expr);
                 self.expect(expr.span, &expected, &found);
             }
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
+                self.check_match(scrutinee, arms, expected);
+                self.record_type_at(expr.span, expected, None);
+            }
             _ => {
                 if self.try_fixed_width_int_literal(expr, expected) {
                     return;
@@ -2120,19 +2560,32 @@ impl<'a> Checker<'a> {
                         return Type::Never;
                     }
                     Some(expected) => {
-                        let t = self.synth_expr(inner);
-                        if self
-                            .unifier
-                            .unify(&expected, &t, &self.home, &self.abstracts)
-                            .is_err()
-                        {
+                        // R-ADT-SUBSET ctor intro (e.g. `return Get` as subset).
+                        if self.check_subset_ctor_intro(inner, &expected) {
+                            // ok
+                        } else if matches!(inner.kind, ExprKind::Match { .. }) {
+                            // Check mode so match arms see the expected type
+                            // (residual catch-alls / ctor intro per arm).
+                            self.check_expr(inner, &expected);
+                        } else {
+                            let t = self.synth_expr(inner);
                             let e = self.prune(&expected);
                             let f = self.prune(&t);
-                            self.emit(error::return_issue(
-                                inner.span,
-                                format!("return type mismatch: expected `{e}`, found `{f}`"),
-                                None,
-                            ));
+                            if self.is_adt_subset_of(&f, &e) {
+                                // subset ≤ parent (returning subset where parent expected)
+                            } else if self
+                                .unifier
+                                .unify(&e, &f, &self.home, &self.abstracts)
+                                .is_err()
+                            {
+                                let e = self.prune(&e);
+                                let f = self.prune(&f);
+                                self.emit(error::return_issue(
+                                    inner.span,
+                                    format!("return type mismatch: expected `{e}`, found `{f}`"),
+                                    None,
+                                ));
+                            }
                         }
                     }
                     None => {
@@ -3154,7 +3607,7 @@ impl<'a> Checker<'a> {
     /// Function / test body: statement block. Paths use `return`/`panic`.
     /// `produce` is illegal here (`produce_stack` empty).
     fn synth_block(&mut self, block: &Block) -> Type {
-        self.synth_block_inner(block, /*expression_block*/ false)
+        self.synth_block_inner(block, /*expression_block*/ false).0
     }
 
     /// Value-region expression block `{ … }` (match-arm braces, standalone
@@ -3162,17 +3615,36 @@ impl<'a> Checker<'a> {
     /// region **only** via `produce e`. Statement-`if`/`else` braces are not
     /// value regions (see [`Self::synth_control_block`]).
     fn synth_expr_block(&mut self, block: &Block) -> Type {
-        self.synth_block_inner(block, /*push_produce_frame*/ true)
+        self.synth_block_inner(block, /*push_produce_frame*/ true).0
     }
 
     /// Control-flow block body (statement-`if`/`else` braces). Does **not**
     /// install a produce frame — `produce` targets the enclosing value region
     /// (B1 / transparent statement-if). Same item walk as a function body.
-    fn synth_control_block(&mut self, block: &Block) -> Type {
+    ///
+    /// Returns `(block_type, residual_path_facts)` where residual facts hold
+    /// if control falls through the end of the block (stacked early-exit `if`s).
+    fn synth_control_block(
+        &mut self,
+        block: &Block,
+    ) -> (Type, HashMap<PathKey, PathFact>) {
         self.synth_block_inner(block, /*push_produce_frame*/ false)
     }
 
-    fn synth_block_inner(&mut self, block: &Block, push_produce_frame: bool) -> Type {
+    /// Like [`Self::synth_expr_block`] but also returns fall-through residual
+    /// path facts (for statement-`if` residual join).
+    fn synth_expr_block_with_residual(
+        &mut self,
+        block: &Block,
+    ) -> (Type, HashMap<PathKey, PathFact>) {
+        self.synth_block_inner(block, /*push_produce_frame*/ true)
+    }
+
+    fn synth_block_inner(
+        &mut self,
+        block: &Block,
+        push_produce_frame: bool,
+    ) -> (Type, HashMap<PathKey, PathFact>) {
         // Value regions push a frame. Function bodies and statement-if braces do not.
         if push_produce_frame {
             self.produce_stack.push(ProduceFrame {
@@ -3183,6 +3655,9 @@ impl<'a> Checker<'a> {
 
         self.push_scope();
         let mut last: Option<Type> = None;
+        // Residual path-fact frames from early-exit / one-sided statement `if`s.
+        // Active for subsequent items; merged into the block's fall-through residual.
+        let mut residual_frames: usize = 0;
         let n = block.items.len();
         for (i, item) in block.items.iter().enumerate() {
             match item {
@@ -3213,7 +3688,15 @@ impl<'a> Checker<'a> {
                     // RHS / return / etc. still goes through `synth_expr` →
                     // value position.
                     let t = match &e.kind {
-                        ExprKind::If(ifx) => self.synth_if(ifx, /*as_value*/ false),
+                        ExprKind::If(ifx) => {
+                            let (ty, residual) =
+                                self.synth_if_with_residual(ifx, /*as_value*/ false);
+                            if !residual.is_empty() {
+                                self.path_facts.push(residual);
+                                residual_frames += 1;
+                            }
+                            ty
+                        }
                         _ => self.synth_expr(e),
                     };
                     if i + 1 == n {
@@ -3222,9 +3705,20 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // Merge residual frames for parent (e.g. after `if` when this is a then/else arm).
+        let mut block_residual = HashMap::new();
+        if residual_frames > 0 {
+            let start = self.path_facts.len().saturating_sub(residual_frames);
+            for frame in &self.path_facts[start..] {
+                flow::merge_facts(&mut block_residual, frame.clone());
+            }
+            for _ in 0..residual_frames {
+                self.path_facts.pop();
+            }
+        }
         self.pop_scope();
 
-        if push_produce_frame {
+        let ty = if push_produce_frame {
             // Value region: every path must `produce` (or `return`/`panic` where
             // legal). Incomplete `if (c) { produce e }` alone does not cover the
             // false path — same always-exits analysis as function bodies.
@@ -3265,7 +3759,14 @@ impl<'a> Checker<'a> {
         } else {
             // Function body or transparent statement-if body.
             last.unwrap_or(Type::Never)
-        }
+        };
+        // No fall-through residual when the block always exits.
+        let residual = if crate::ast::block_always_exits(block) {
+            HashMap::new()
+        } else {
+            block_residual
+        };
+        (ty, residual)
     }
 
     fn bind_let_lhs(&mut self, lhs: &LetLhs, ty: &Type) {
@@ -3598,7 +4099,7 @@ impl<'a> Checker<'a> {
                 } else {
                     ty::instantiate(&ctor.generics, &ctor.result, &mut self.unifier)
                 };
-                self.unify(cp.span, ty, &result);
+                self.unify_pattern_scrutinee_with_ctor(cp.span, ty, &result, &cp.ctor.name);
             }
             CtorBindingKind::Payload(p) => {
                 let (payload, result) = if ctor.generics.is_empty() {
@@ -3619,7 +4120,7 @@ impl<'a> Checker<'a> {
                         _ => (p.clone(), ctor.result.clone()),
                     }
                 };
-                self.unify(cp.span, ty, &result);
+                self.unify_pattern_scrutinee_with_ctor(cp.span, ty, &result, &cp.ctor.name);
                 // Pick up substitutions from unifying with the scrutinee.
                 let payload = self.prune(&payload);
                 if let Some(CtorPatternArg::Bare(sub)) = cp.args.first() {
@@ -3657,7 +4158,7 @@ impl<'a> Checker<'a> {
                         _ => (fields.clone(), ctor.result.clone()),
                     }
                 };
-                self.unify(cp.span, ty, &result);
+                self.unify_pattern_scrutinee_with_ctor(cp.span, ty, &result, &cp.ctor.name);
                 for arg in &cp.args {
                     match arg {
                         CtorPatternArg::Named { name, pattern } => {
@@ -3709,16 +4210,26 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Type an `if` expression.
+    /// Type an `if` expression (value position discards residual facts).
+    fn synth_if(&mut self, ifx: &ast::IfExpr, as_value: bool) -> Type {
+        self.synth_if_with_residual(ifx, as_value).0
+    }
+
+    /// Type an `if` and return path facts that hold on fall-through after it.
     ///
     /// - `as_value == true` (R-IF-TOTAL-VALUE): used as a value (let RHS,
     ///   `return`/`produce` operand, call arg, bare match arm, …). The chain
     ///   **must** end with `else`; incomplete `if` is a type error (false has
-    ///   no value — never bind `undefined`).
+    ///   no value — never bind `undefined`). Residual is always empty.
     /// - `as_value == false` (statement / R-FMT-EARLY-RETURN): block item.
     ///   `if (c) { … }` without else is allowed only when then always exits
-    ///   (`return` / `produce` / `panic`); typed `Never`, false falls through.
-    fn synth_if(&mut self, ifx: &ast::IfExpr, as_value: bool) -> Type {
+    ///   (`return` / `produce` / `panic`); typed `Never`, false falls through
+    ///   with `on_false` residual facts for subsequent statements.
+    fn synth_if_with_residual(
+        &mut self,
+        ifx: &ast::IfExpr,
+        as_value: bool,
+    ) -> (Type, HashMap<PathKey, PathFact>) {
         // R-TOBOOL: condition uses home `toBool` (not only language Bool).
         let ct = self.synth_expr(&ifx.cond);
         let ct = self.prune(&self.expand(&ct));
@@ -3727,9 +4238,9 @@ impl<'a> Checker<'a> {
         let cond_facts = self.cond_facts(&ifx.cond);
         // B1: value-`if` arms are value regions (own produce frame). Statement-`if`
         // braces are transparent — `produce` targets the enclosing value region.
-        let then_ty = self.with_path_facts(cond_facts.on_true.clone(), |me| {
+        let (then_ty, then_residual) = self.with_path_facts(cond_facts.on_true.clone(), |me| {
             if as_value {
-                me.synth_expr_block(&ifx.then)
+                me.synth_expr_block_with_residual(&ifx.then)
             } else {
                 me.synth_control_block(&ifx.then)
             }
@@ -3749,7 +4260,7 @@ impl<'a> Checker<'a> {
             if let Some(ElseBranch::If(inner)) = &ifx.else_ {
                 let _ = self.with_path_facts(cond_facts.on_false, |me| me.synth_if(inner, true));
             }
-            return Type::Never;
+            return (Type::Never, HashMap::new());
         }
 
         match &ifx.else_ {
@@ -3769,35 +4280,97 @@ impl<'a> Checker<'a> {
                                 .into(),
                         ),
                     });
-                    then_ty
+                    (then_ty, HashMap::new())
                 } else if then_exits {
-                    // False path falls through; no value is produced by the if.
-                    Type::Never
+                    // False path falls through with complementary condition facts.
+                    let residual = if as_value {
+                        HashMap::new()
+                    } else {
+                        flow::residual_after_stmt_if(
+                            true,
+                            false,
+                            cond_facts.on_true,
+                            cond_facts.on_false,
+                            HashMap::new(),
+                            HashMap::new(),
+                        )
+                    };
+                    (Type::Never, residual)
                 } else {
-                    then_ty
+                    (then_ty, HashMap::new())
                 }
             }
             Some(ElseBranch::Block(b)) => {
-                let else_ty = self.with_path_facts(cond_facts.on_false, |me| {
-                    if as_value {
-                        me.synth_expr_block(b)
-                    } else {
-                        me.synth_control_block(b)
-                    }
-                });
+                let (else_ty, else_residual) =
+                    self.with_path_facts(cond_facts.on_false.clone(), |me| {
+                        if as_value {
+                            me.synth_expr_block_with_residual(b)
+                        } else {
+                            me.synth_control_block(b)
+                        }
+                    });
                 self.unify(b.span, &then_ty, &else_ty);
-                self.prune(&then_ty)
+                let ty = self.prune(&then_ty);
+                let residual = if as_value {
+                    HashMap::new()
+                } else {
+                    let then_exits = crate::ast::block_always_exits(&ifx.then);
+                    let else_exits = crate::ast::block_always_exits(b);
+                    flow::residual_after_stmt_if(
+                        then_exits,
+                        else_exits,
+                        cond_facts.on_true,
+                        cond_facts.on_false,
+                        then_residual,
+                        else_residual,
+                    )
+                };
+                (ty, residual)
             }
             Some(ElseBranch::If(inner)) => {
-                let else_ty =
-                    self.with_path_facts(cond_facts.on_false, |me| me.synth_if(inner, as_value));
+                let (else_ty, else_residual) =
+                    self.with_path_facts(cond_facts.on_false.clone(), |me| {
+                        me.synth_if_with_residual(inner, as_value)
+                    });
                 self.unify(ifx.cond.span, &then_ty, &else_ty);
-                self.prune(&then_ty)
+                let ty = self.prune(&then_ty);
+                let residual = if as_value {
+                    HashMap::new()
+                } else {
+                    let then_exits = crate::ast::block_always_exits(&ifx.then);
+                    // Nested `else if` chain always exits only when every arm does
+                    // (requires a final `else`).
+                    let else_exits = crate::ast::if_both_arms_always_exit(inner);
+                    flow::residual_after_stmt_if(
+                        then_exits,
+                        else_exits,
+                        cond_facts.on_true,
+                        cond_facts.on_false,
+                        then_residual,
+                        else_residual,
+                    )
+                };
+                (ty, residual)
             }
         }
     }
 
     fn synth_match(&mut self, scrutinee: &Expr, arms: &[MatchArm]) -> Type {
+        self.match_common(scrutinee, arms, None)
+    }
+
+    fn check_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], expected: &Type) {
+        let _ = self.match_common(scrutinee, arms, Some(expected));
+    }
+
+    /// Shared match checking. When `expected` is set, each arm body is checked
+    /// against it (residual catch-alls and ctor intro see the target type).
+    fn match_common(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        expected: Option<&Type>,
+    ) -> Type {
         let scrut_ty = self.synth_expr(scrutinee);
         let mut result: Option<Type> = None;
 
@@ -3863,9 +4436,35 @@ impl<'a> Checker<'a> {
         }
 
         self.match_depth += 1;
+        // R-MATCH-RESIDUAL: each arm binds against constructors still uncovered
+        // by prior *unguarded* arms (guards do not eliminate constructors).
+        let mut prior_unguarded_for_bind: Vec<&Pattern> = Vec::new();
         for arm in arms {
+            // Singleton residual: ban catch-all — force the remaining ctor by name.
+            if exhaust::is_catch_all(&arm.pattern) {
+                let residual = {
+                    let ctx = ExhaustCtx {
+                        home: &self.home,
+                        unifier: &self.unifier,
+                        abstracts: &self.abstracts,
+                        adts: &self.adts,
+                    };
+                    let scrut = self.prune(&self.expand(&scrut_ty));
+                    exhaust::residual_adt_ctors(&scrut, &prior_unguarded_for_bind, &ctx)
+                };
+                if let Some(res) = residual {
+                    if res.remaining.len() == 1 {
+                        self.emit(error::singleton_residual_catchall(
+                            arm.pattern.span,
+                            &res.remaining[0],
+                        ));
+                    }
+                }
+            }
             self.push_scope();
-            self.bind_pattern(&arm.pattern, &scrut_ty);
+            let arm_pat_ty =
+                self.match_arm_pattern_ty(&scrut_ty, &prior_unguarded_for_bind, &arm.pattern);
+            self.bind_pattern(&arm.pattern, &arm_pat_ty);
             // Pattern binds from const scrutinee (e.g. Some(x) when scrut is Some(5)).
             if let Some(cv) = &scrut_const {
                 self.note_const_binds(flow::pattern_const_binds(&arm.pattern, cv));
@@ -3894,20 +4493,86 @@ impl<'a> Checker<'a> {
                 } else {
                     HashMap::new()
                 };
-                me.with_path_facts(guard_true, |me2| match &arm.body.kind {
-                    ExprKind::Block(b) => me2.synth_expr_block(b),
-                    _ => me2.synth_expr(&arm.body),
+                me.with_path_facts(guard_true, |me2| {
+                    if let Some(exp) = expected {
+                        match &arm.body.kind {
+                            ExprKind::Block(b) => {
+                                // Value block: produce must match expected.
+                                let t = me2.synth_expr_block(b);
+                                me2.expect(arm.body.span, exp, &t);
+                                me2.prune(exp)
+                            }
+                            _ => {
+                                me2.check_expr(&arm.body, exp);
+                                me2.prune(exp)
+                            }
+                        }
+                    } else {
+                        match &arm.body.kind {
+                            ExprKind::Block(b) => me2.synth_expr_block(b),
+                            _ => me2.synth_expr(&arm.body),
+                        }
+                    }
                 })
             });
 
             match &result {
                 None => result = Some(body_ty),
-                Some(prev) => self.unify(arm.body.span, prev, &body_ty),
+                Some(prev) => {
+                    result = Some(self.join_match_arm_types(arm.body.span, prev, &body_ty));
+                }
+            }
+            if arm.guard.is_none() {
+                prior_unguarded_for_bind.push(&arm.pattern);
             }
             self.pop_scope();
         }
         self.match_depth -= 1;
-        result.unwrap_or(Type::Never)
+        if let Some(exp) = expected {
+            self.prune(exp)
+        } else {
+            result.unwrap_or(Type::Never)
+        }
+    }
+
+    /// Join match-arm result types: residual ctor-sets widen to a common parent
+    /// or to the larger residual; otherwise unify.
+    fn join_match_arm_types(&mut self, span: Span, left: &Type, right: &Type) -> Type {
+        let l = self.prune(left);
+        let r = self.prune(right);
+        if super::env::type_shape_eq(&l, &r) {
+            return l;
+        }
+        // residual ≤ parent (or smaller residual ≤ larger residual / parent)
+        if self.is_adt_subset_of(&l, &r) {
+            return r;
+        }
+        if self.is_adt_subset_of(&r, &l) {
+            return l;
+        }
+        // Two residuals of the same parent → union of tags (still a residual).
+        if let (Some(vl), Some(vr)) = (self.ctor_set_view(&l), self.ctor_set_view(&r)) {
+            if vl.parent_module == vr.parent_module
+                && vl.parent_name == vr.parent_name
+                && vl.args.len() == vr.args.len()
+            {
+                let mut tags = vl.ctors.clone();
+                for c in &vr.ctors {
+                    if !tags.iter().any(|t| t == c) {
+                        tags.push(c.clone());
+                    }
+                }
+                // Unify type args.
+                let mut args = vl.args.clone();
+                for (a, b) in args.iter_mut().zip(vr.args.iter()) {
+                    self.unify(span, a, b);
+                    *a = self.prune(a);
+                }
+                return Type::ctor_set(vl.parent_module, vl.parent_name, tags, args);
+            }
+        }
+        self.unify(span, &l, &r);
+        self.prune(&l)
     }
 
     fn synth_binary(&mut self, span: Span, op: BinaryOp, lhs: &Expr, rhs: &Expr) -> Type {

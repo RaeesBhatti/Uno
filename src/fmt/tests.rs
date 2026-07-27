@@ -741,6 +741,49 @@ fn if_else_pure_produce_becomes_ternary_when_fits() {
 }
 
 #[test]
+fn let_pure_if_else_produce_becomes_ternary_when_fits() {
+    // R-FMT-COND-ARM expression-position: let RHS pure dual-produce → ternary.
+    let src = r#"function f(x: Option<Int>): Int {
+  let q = if (x) {
+    produce x
+  } else {
+    produce 0
+  }
+  return q
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("let q = x ? x : 0"),
+        "let pure if/else produce should become ternary:\n{out}"
+    );
+    assert!(
+        !out.contains("produce"),
+        "ternary needs no produce:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn return_pure_if_else_produce_becomes_ternary_when_fits() {
+    let src = r#"function f(urlQuery: Option<String>): String {
+  return if (urlQuery) {
+    produce urlQuery
+  } else {
+    produce ""
+  }
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("return urlQuery ? urlQuery : \"\""),
+        "return pure if/else produce should become ternary:\n{out}"
+    );
+    assert!(!out.contains("produce"), "no produce left:\n{out}");
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
 fn produce_if_else_pure_produce_becomes_ternary_when_fits() {
     // Outer `produce if` packaging unwraps into the same pure-cond shape.
     let src = r#"function f(x: Int): Int {

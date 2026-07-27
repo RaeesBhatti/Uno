@@ -99,6 +99,9 @@ pub enum Decl {
     Function(FunctionDecl),
     TypeAdt(TypeAdtDecl),
     TypeAbstract(TypeAbstractDecl),
+    /// Constructor subset of an existing ADT: `type C = { Get, Head } of HttpMethod`.
+    /// May be declared outside the parent's home module (R-ADT-SUBSET).
+    TypeSubset(TypeSubsetDecl),
     Let(LetDecl),
     Extern(ExternDecl),
     Test(TestDecl),
@@ -188,6 +191,20 @@ pub struct TypeAbstractDecl {
     pub name: UpperName,
     pub generics: Vec<UpperName>,
     pub underlying: TypeExpr,
+}
+
+/// ADT constructor subset: `type CacheableHttp = { Get, Head } of HttpMethod`.
+/// Shares representation with the parent ADT; subtyping is tag-set inclusion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeSubsetDecl {
+    pub span: Span,
+    pub export: bool,
+    pub doc: Vec<DocLine>,
+    pub name: UpperName,
+    /// Visible constructor names from the parent ADT (non-empty).
+    pub ctors: Vec<UpperName>,
+    /// Parent ADT type expression (typically a bare name; args allowed for generics).
+    pub parent: TypeExpr,
 }
 
 /// §4.1/§11.1 — a module-level `let`. The LHS is a single plain NAME, not a
@@ -865,7 +882,7 @@ pub(crate) fn elide_return_else_in_module(module: &mut Module) {
             Decl::Function(f) => elide_early_return_in_block(&mut f.body),
             Decl::Test(t) => elide_early_return_in_block(&mut t.body),
             Decl::Let(l) => elide_early_return_in_expr(&mut l.value),
-            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
         }
     }
 }
@@ -878,7 +895,7 @@ pub(crate) fn elide_result_try_in_module(module: &mut Module) {
             Decl::Function(f) => elide_result_try_in_block(&mut f.body),
             Decl::Test(t) => elide_result_try_in_block(&mut t.body),
             Decl::Let(l) => elide_result_try_in_expr(&mut l.value),
-            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
         }
     }
 }
@@ -1014,16 +1031,17 @@ fn elide_result_try_in_expr_if(i: &mut IfExpr) {
     }
 }
 
-/// Rewrite pure match-arm conditionals to ternary for the span-erased AST gate
-/// (R-FMT-COND-ARM). Printer may emit ternary (fits) or early-return block
-/// (over budget); both normalize to the same ternary structure here.
+/// Rewrite pure dual-`produce` conditionals to ternary for the span-erased AST
+/// gate (R-FMT-COND-ARM). Covers match-arm bodies and expression-position value
+/// `if` (let RHS, return operand, …). Printer may emit ternary (fits) or keep
+/// multi-line `if` / form-3 (over budget); both normalize to ternary here.
 pub(crate) fn elide_pure_cond_arm_to_ternary_in_module(module: &mut Module) {
     for decl in &mut module.decls {
         match decl {
             Decl::Function(f) => elide_pure_cond_arm_in_block(&mut f.body),
             Decl::Test(t) => elide_pure_cond_arm_in_block(&mut t.body),
             Decl::Let(l) => elide_pure_cond_arm_in_expr(&mut l.value),
-            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
         }
     }
 }
@@ -1136,7 +1154,7 @@ pub(crate) fn elide_arg_puns_in_module(module: &mut Module) {
             Decl::Function(f) => elide_arg_puns_in_block(&mut f.body),
             Decl::Test(t) => elide_arg_puns_in_block(&mut t.body),
             Decl::Let(l) => elide_arg_puns_in_expr(&mut l.value),
-            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
         }
     }
 }
@@ -2001,6 +2019,15 @@ fn strip_decl(decl: &mut Decl) {
                 strip_upper(g);
             }
             strip_type(&mut t.underlying);
+        }
+        Decl::TypeSubset(t) => {
+            strip_span(&mut t.span);
+            strip_doc(&mut t.doc);
+            strip_upper(&mut t.name);
+            for c in &mut t.ctors {
+                strip_upper(c);
+            }
+            strip_type(&mut t.parent);
         }
         Decl::Let(l) => {
             strip_span(&mut l.span);

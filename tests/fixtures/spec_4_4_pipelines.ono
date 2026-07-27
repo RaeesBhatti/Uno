@@ -30,15 +30,7 @@ function wrapper(unused: Int): Option<Int> {
         },
       },
     )
-    |> list.filter(
-      where: (
-        n,
-      ) => if (n > 2) {
-        produce Keep
-      } else {
-        produce Drop
-      },
-    )
+    |> list.filter(where: (n) => n > 2 ? Keep : Drop)
 
   return doubleHead(of: users)
 }

@@ -163,7 +163,7 @@ fn rewrite_decl(decl: &mut Decl, protocols: &CallProtocols, warnings: &mut Vec<R
         Decl::Function(f) => rewrite_block(&mut f.body, protocols, warnings),
         Decl::Let(l) => rewrite_expr(&mut l.value, protocols, warnings),
         Decl::Test(t) => rewrite_block(&mut t.body, protocols, warnings),
-        Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+        Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
     }
 }
 

@@ -273,6 +273,13 @@ fn collect_roles(module: &Module, roles: &mut HashMap<u32, u32>) {
                 }
                 collect_type_roles(&t.underlying, roles);
             }
+            Decl::TypeSubset(t) => {
+                roles.insert(t.name.span.start, TY_TYPE);
+                for c in &t.ctors {
+                    roles.insert(c.span.start, TY_CONSTANT);
+                }
+                collect_type_roles(&t.parent, roles);
+            }
             Decl::Test(t) => collect_block_roles(&t.body, roles),
             Decl::Extern(e) => {
                 for f in &e.fns {

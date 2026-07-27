@@ -469,7 +469,7 @@ fn validate_candidate(
     ast::elide_result_try_in_module(&mut left);
     ast::elide_result_try_in_module(&mut right);
     // R-FMT-COND-ARM: pure if/else produce, form-3 early-return, and ternary
-    // are one equivalence class for match-arm conditionals.
+    // are one equivalence class (match arms + expression-position value if).
     ast::elide_pure_cond_arm_to_ternary_in_module(&mut left);
     ast::elide_pure_cond_arm_to_ternary_in_module(&mut right);
     // R-ARG-PUN: `label: label` prints as bare `label` — normalize both trees.
@@ -616,6 +616,7 @@ fn decl_kind_name(d: &Decl) -> &'static str {
         Decl::Function(_) => "Function",
         Decl::TypeAdt(_) => "TypeAdt",
         Decl::TypeAbstract(_) => "TypeAbstract",
+        Decl::TypeSubset(_) => "TypeSubset",
         Decl::Let(_) => "Let",
         Decl::Extern(_) => "Extern",
         Decl::Test(_) => "Test",
@@ -1053,7 +1054,7 @@ fn collect_decl_carriers(
         Decl::Function(f) => {
             collect_block_carriers(text, &f.body, tokens, out);
         }
-        Decl::TypeAdt(_) | Decl::TypeAbstract(_) => {}
+        Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) => {}
         Decl::Let(l) => collect_expr_carriers(text, &l.value, tokens, out),
         Decl::Extern(e) => push_string_lit_carrier(text, &e.module, out),
         Decl::Test(t) => {
@@ -1756,6 +1757,9 @@ fn collect_decl_landmarks(
                 lm.push(landmark(g.span.end, gp, "ListElementTerminator"));
             }
             collect_type_landmarks(text, &t.underlying, &format!("{path}.underlying"), lm);
+        }
+        Decl::TypeSubset(t) => {
+            collect_type_landmarks(text, &t.parent, &format!("{path}.parent"), lm);
         }
     }
 }
@@ -2790,6 +2794,7 @@ fn collect_decl_docs(module: &Module) -> Vec<Vec<String>> {
                 Decl::Function(f) => &f.doc,
                 Decl::TypeAdt(t) => &t.doc,
                 Decl::TypeAbstract(t) => &t.doc,
+                Decl::TypeSubset(t) => &t.doc,
                 Decl::Let(l) => &l.doc,
                 Decl::Extern(e) => &e.doc,
                 Decl::Test(t) => &t.doc,
@@ -2827,7 +2832,7 @@ fn collect_warnings(file: &SourceFile, module: &Module) -> Result<Vec<FormatWarn
             Decl::Test(t) => {
                 walk_block_warnings(&t.body, &mut sites, WarningExprRoot::Other, &tokens)
             }
-            Decl::Function(_) | Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+            Decl::Function(_) | Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
         }
     }
 
@@ -3351,6 +3356,7 @@ fn decl_start(d: &Decl) -> u32 {
         Decl::Function(f) => f.span.start,
         Decl::TypeAdt(t) => t.span.start,
         Decl::TypeAbstract(t) => t.span.start,
+        Decl::TypeSubset(t) => t.span.start,
         Decl::Let(l) => l.span.start,
         Decl::Extern(e) => e.span.start,
         Decl::Test(t) => t.span.start,
@@ -3362,6 +3368,7 @@ fn decl_end(d: &Decl) -> u32 {
         Decl::Function(f) => f.span.end,
         Decl::TypeAdt(t) => t.span.end,
         Decl::TypeAbstract(t) => t.span.end,
+        Decl::TypeSubset(t) => t.span.end,
         Decl::Let(l) => l.span.end,
         Decl::Extern(e) => e.span.end,
         Decl::Test(t) => t.span.end,

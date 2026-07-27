@@ -416,6 +416,17 @@ pub fn hover_in_workspace(
     let byte = position_to_byte(&doc.text, position)?;
     let ident = ident_at(&doc.text, byte)?;
     let range = Some(span_to_range(&doc.text, ident.start, ident.end));
+    // Type entries use half-open `[start, end)`. Cursors often sit *after* the
+    // last character of a token (exclusive end). `ident_at` snaps left into the
+    // identifier, but the raw cursor byte is still outside the type span — so
+    // probe a byte guaranteed to lie inside the ident (and its type entry).
+    let type_probe = if byte >= ident.end {
+        ident.end.saturating_sub(1).max(ident.start)
+    } else if byte < ident.start {
+        ident.start
+    } else {
+        byte
+    };
 
     if let Some((_, doc_line)) = KEYWORD_DOCS.iter().find(|(k, _)| *k == ident.name) {
         return Some(Hover {
@@ -452,7 +463,9 @@ pub fn hover_in_workspace(
     }
 
     // Checker type-at-position for locals, params, and other uses.
-    if let Some(value) = hover_type_at(store, doc, byte, &ident.name, ident.start, ident.end) {
+    if let Some(value) =
+        hover_type_at(store, doc, type_probe, &ident.name, ident.start, ident.end)
+    {
         return Some(Hover {
             contents: MarkupContent {
                 kind: "markdown",
@@ -1592,6 +1605,23 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
                     children: Vec::new(),
                 });
             }
+            Decl::TypeSubset(t) => {
+                out.push(DocumentSymbol {
+                    name: t.name.name.clone(),
+                    detail: Some(format!(
+                        "{{ {} }} of …",
+                        t.ctors
+                            .iter()
+                            .map(|c| c.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                    kind: SymbolKind::Enum,
+                    range: span_to_range(&doc.text, t.span.start, t.span.end),
+                    selection_range: span_to_range(&doc.text, t.name.span.start, t.name.span.end),
+                    children: Vec::new(),
+                });
+            }
             Decl::Let(l) => {
                 out.push(DocumentSymbol {
                     name: l.name.name.clone(),
@@ -1890,6 +1920,18 @@ fn collect_module_completions(
                 t.name.name.clone(),
                 CompletionItemKind::Struct,
                 Some(type_expr_display(&t.underlying)),
+            )),
+            Decl::TypeSubset(t) => out.push((
+                t.name.name.clone(),
+                CompletionItemKind::Enum,
+                Some(format!(
+                    "{{ {} }} of …",
+                    t.ctors
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
             )),
             Decl::Let(l) => out.push((
                 l.name.name.clone(),

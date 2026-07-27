@@ -4,7 +4,8 @@ use super::expr::BlockPos;
 use super::{NewlineMode, PResult, Parser, describe_kind};
 use crate::ast::{
     Ctor, CtorField, CtorKind, Decl, DocLine, ExternDecl, ExternFn, FunctionDecl, LetDecl, Param,
-    TestDecl, TypeAbstractDecl, TypeAdtDecl, TypeExpr, TypeExprKind, TypeFieldExpr, UpperName,
+    TestDecl, TypeAbstractDecl, TypeAdtDecl, TypeSubsetDecl, TypeExpr, TypeExprKind, TypeFieldExpr,
+    UpperName,
 };
 use crate::diag::{Code, Span};
 use crate::token::{Token, TokenKind};
@@ -674,8 +675,37 @@ impl<'a> Parser<'a> {
                     ctors,
                 }))
             }
-            // `{`, `(`, or `Int` → abstract type (via type_expr)
-            TokenKind::LBrace | TokenKind::LParen => {
+            // `{ Ctor, … } of Parent` → ADT subset (R-ADT-SUBSET); else `{`/`(` type_expr abstract.
+            TokenKind::LBrace => {
+                if self.is_subset_type_rhs() {
+                    return self.finish_type_subset(decl_start, export, doc, name, generics);
+                }
+                let underlying = self.type_expr()?;
+                if matches!(self.peek().kind, TokenKind::Pipe) {
+                    let span = self.peek().span;
+                    return Err(self.error(
+                        Code::E0014,
+                        span,
+                        "`|` after a non-constructor type expression; \
+                         constructor lists start with a bare name or leading `|`"
+                            .into(),
+                        None,
+                    ));
+                }
+                Ok(Decl::TypeAbstract(TypeAbstractDecl {
+                    span: Span {
+                        file: decl_start.file,
+                        start: decl_start.start,
+                        end: underlying.span.end,
+                    },
+                    export,
+                    doc,
+                    name,
+                    generics,
+                    underlying,
+                }))
+            }
+            TokenKind::LParen => {
                 let underlying = self.type_expr()?;
                 // `|` after any other type expression → E0014 (R-M2-3)
                 if matches!(self.peek().kind, TokenKind::Pipe) {
@@ -787,6 +817,124 @@ impl<'a> Parser<'a> {
                 }))
             }
         }
+    }
+
+    /// Lookahead: `{ Upper, Upper, … } of` → ADT subset (R-ADT-SUBSET).
+    fn is_subset_type_rhs(&self) -> bool {
+        if !matches!(self.peek().kind, TokenKind::LBrace) {
+            return false;
+        }
+        // `{` then UpperIdent (ctor) … `}` then `of` (LowerIdent).
+        let mut i = 1usize;
+        // skip optional leading whitespace tokens — tokens are already split
+        if !matches!(self.nth(i).kind, TokenKind::UpperIdent(_)) {
+            return false;
+        }
+        i += 1;
+        loop {
+            match &self.nth(i).kind {
+                TokenKind::Comma => {
+                    i += 1;
+                    if !matches!(self.nth(i).kind, TokenKind::UpperIdent(_)) {
+                        // trailing comma then `}` ok
+                        if matches!(self.nth(i).kind, TokenKind::RBrace) {
+                            i += 1;
+                            break;
+                        }
+                        return false;
+                    }
+                    i += 1;
+                }
+                TokenKind::RBrace => {
+                    i += 1;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        matches!(&self.nth(i).kind, TokenKind::LowerIdent(s) if s == "of")
+    }
+
+    fn finish_type_subset(
+        &mut self,
+        decl_start: Span,
+        export: bool,
+        doc: Vec<DocLine>,
+        name: UpperName,
+        generics: Vec<UpperName>,
+    ) -> PResult<Decl> {
+        if !generics.is_empty() {
+            let span = generics[0].span;
+            return Err(self.error(
+                Code::E0011,
+                span,
+                "ADT subset types cannot have type parameters (R-ADT-SUBSET)".into(),
+                Some("write `type Name = { Ctor, … } of Parent` without `<…>`".into()),
+            ));
+        }
+        self.expect(&TokenKind::LBrace, "to start an ADT subset")?;
+        let mut ctors = Vec::new();
+        if !matches!(self.peek().kind, TokenKind::RBrace) {
+            loop {
+                ctors.push(self.expect_upper("as a constructor name in an ADT subset")?);
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek().kind, TokenKind::RBrace) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        let rbrace_tok = self.expect(&TokenKind::RBrace, "to close an ADT subset")?;
+        // Contextual `of` (like import `from`).
+        let of_tok = self.peek().clone();
+        match &of_tok.kind {
+            TokenKind::LowerIdent(s) if s == "of" => {
+                self.bump();
+            }
+            _ => {
+                return Err(self.error(
+                    Code::E0011,
+                    of_tok.span,
+                    "expected `of` after `{ … }` in an ADT subset type".into(),
+                    Some("write `type Name = { Ctor, … } of ParentAdt`".into()),
+                ));
+            }
+        }
+        let parent = self.type_expr()?;
+        if ctors.is_empty() {
+            return Err(self.error(
+                Code::E0011,
+                rbrace_tok.span,
+                "ADT subset must list at least one constructor".into(),
+                Some("write `{ Get, Head } of HttpMethod`".into()),
+            ));
+        }
+        // Duplicate ctor names
+        let mut seen = std::collections::HashSet::new();
+        for c in &ctors {
+            if !seen.insert(c.name.clone()) {
+                return Err(self.error(
+                    Code::E0011,
+                    c.span,
+                    format!("duplicate constructor `{}` in ADT subset", c.name),
+                    None,
+                ));
+            }
+        }
+        Ok(Decl::TypeSubset(TypeSubsetDecl {
+            span: Span {
+                file: decl_start.file,
+                start: decl_start.start,
+                end: parent.span.end,
+            },
+            export,
+            doc,
+            name,
+            ctors,
+            parent,
+        }))
     }
 
     /// One ADT constructor: Shape / Payload / Nullary (§3.3).

@@ -268,6 +268,23 @@ impl<'a> Printer<'a> {
                 self.push_str(" = ")?;
                 self.emit_type(&t.underlying)?;
             }
+            Decl::TypeSubset(t) => {
+                self.emit_docs(&t.doc)?;
+                if t.export {
+                    self.push_str("export ")?;
+                }
+                self.push_str("type ")?;
+                self.push_str(&t.name.name)?;
+                self.push_str(" = { ")?;
+                for (i, c) in t.ctors.iter().enumerate() {
+                    if i > 0 {
+                        self.push_str(", ")?;
+                    }
+                    self.push_str(&c.name)?;
+                }
+                self.push_str(" } of ")?;
+                self.emit_type(&t.parent)?;
+            }
             Decl::Let(l) => {
                 self.emit_docs(&l.doc)?;
                 if l.export {
@@ -1157,7 +1174,10 @@ impl<'a> Printer<'a> {
         // an otherwise-flat one-item block vertical (R-M3-6).
         if !force_vertical && block.items.len() == 1 {
             if let BlockItem::Expr(e) = &block.items[0] {
-                let always_vertical = matches!(e.kind, ExprKind::Match { .. } | ExprKind::If(_));
+                // Pure dual-`produce` if may flatten as ternary (R-FMT-COND-ARM).
+                let always_vertical = matches!(e.kind, ExprKind::Match { .. })
+                    || (matches!(e.kind, ExprKind::If(_))
+                        && ast::pure_cond_arm_branches(e).is_none());
                 // Interior trivia forces vertical form.
                 let has_interior = self.has_trivia_in(block.span.start, block.span.end);
                 if !always_vertical && !has_interior {
@@ -1489,7 +1509,17 @@ impl<'a> Printer<'a> {
                 self.indent = indent_before;
             }
             ExprKind::Block(b) => self.emit_block(b)?,
-            ExprKind::If(i) => self.emit_if(i)?,
+            ExprKind::If(i) => {
+                // R-FMT-COND-ARM: expression-position pure dual-`produce` if/else
+                // (`let x = if … else …`, `return if …`) → ternary when it fits.
+                // Statement-position early-return flatten is handled separately
+                // before `emit_expr` and is not rewritten here.
+                if self.try_emit_pure_cond_as_ternary(expr)? {
+                    // emitted
+                } else {
+                    self.emit_if(i)?;
+                }
+            }
             ExprKind::Ternary {
                 cond,
                 then_branch,
@@ -3190,37 +3220,51 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
+    /// R-FMT-COND-ARM: pure dual-`produce` if/else (or equivalent) as ternary
+    /// when it fits the line budget. Returns `true` if emitted.
+    ///
+    /// Used for expression-position `if` and for the fit path of match-arm
+    /// pure conditionals. Over-budget match arms use form-3 separately.
+    fn try_emit_pure_cond_as_ternary(&mut self, expr: &Expr) -> Result<bool, FormatError> {
+        if self.has_comment_trivia_in(expr.span.start, expr.span.end) {
+            return Ok(false);
+        }
+        let Some((cond, then_e, else_e)) = ast::pure_cond_arm_branches(expr) else {
+            return Ok(false);
+        };
+        let tern_w = self
+            .measure_flat_expr(cond)
+            .saturating_add(3)
+            .saturating_add(self.measure_flat_expr(then_e))
+            .saturating_add(3)
+            .saturating_add(self.measure_flat_expr(else_e));
+        if self.col.saturating_add(tern_w) > LINE_BUDGET {
+            return Ok(false);
+        }
+        // Drop source blanks between if/else parts so they cannot leak into
+        // invented ternary layout (comments already inhibit this path).
+        self.skip_all_trivia_until(expr.span.end);
+        self.emit_expr(cond, ParentCtx::Root)?;
+        self.push_str(" ? ")?;
+        self.emit_expr(then_e, ParentCtx::Root)?;
+        self.push_str(" : ")?;
+        self.emit_expr(else_e, ParentCtx::Root)?;
+        Ok(true)
+    }
+
     /// R-FMT-COND-ARM: pure cond arms → ternary when they fit, else form-3
     /// early-return block; non-pure always-exit bare `if` → form-3 wrap.
     fn emit_match_arm_body(&mut self, body: &Expr) -> Result<(), FormatError> {
-        let inhibit = self.has_comment_trivia_in(body.span.start, body.span.end);
-        if !inhibit {
+        if self.try_emit_pure_cond_as_ternary(body)? {
+            return Ok(());
+        }
+        // Over-budget pure cond: form-3 early-return produce block (match arms only).
+        if !self.has_comment_trivia_in(body.span.start, body.span.end) {
             if let Some((cond, then_e, else_e)) = ast::pure_cond_arm_branches(body) {
-                let tern_w = self
-                    .measure_flat_expr(cond)
-                    .saturating_add(3)
-                    .saturating_add(self.measure_flat_expr(then_e))
-                    .saturating_add(3)
-                    .saturating_add(self.measure_flat_expr(else_e));
-                // Drop source blanks between if/else/form-3 parts so they cannot
-                // leak into invented layout (comments already inhibit this path).
                 self.skip_all_trivia_until(body.span.end);
-                if self.col.saturating_add(tern_w) <= LINE_BUDGET {
-                    self.emit_expr(cond, ParentCtx::Root)?;
-                    self.push_str(" ? ")?;
-                    self.emit_expr(then_e, ParentCtx::Root)?;
-                    self.push_str(" : ")?;
-                    self.emit_expr(else_e, ParentCtx::Root)?;
-                    return Ok(());
-                }
-                // Over budget: braced early-return produce block.
                 self.emit_invented_match_arm_early_block(cond, then_e, else_e)?;
                 return Ok(());
             }
-
-            // Non-pure always-exit `if` stays expression-`if` (or ordinary
-            // statement flatten when already braced). Wrapping bare non-pure
-            // ifs into form-3 changes span-erased AST without a gate normalize.
         }
         self.emit_expr(body, ParentCtx::Root)
     }

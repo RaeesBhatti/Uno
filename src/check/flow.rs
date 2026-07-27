@@ -1105,7 +1105,7 @@ fn path_vs_none(
     try_side(lhs, rhs).or_else(|| try_side(rhs, lhs))
 }
 
-fn merge_facts(dst: &mut HashMap<PathKey, PathFact>, src: HashMap<PathKey, PathFact>) {
+pub(crate) fn merge_facts(dst: &mut HashMap<PathKey, PathFact>, src: HashMap<PathKey, PathFact>) {
     for (k, v) in src {
         dst.insert(k, v);
     }
@@ -1114,8 +1114,9 @@ fn merge_facts(dst: &mut HashMap<PathKey, PathFact>, src: HashMap<PathKey, PathF
 /// Facts that hold on **both** alternative paths (meet / intersection).
 ///
 /// Used for the false side of `A && B` and the true side of `A || B`, where
-/// control can arrive via either disjunct.
-fn meet_facts(
+/// control can arrive via either disjunct. Also used for residual facts after
+/// a statement-`if` when control can fall through from either arm.
+pub(crate) fn meet_facts(
     a: HashMap<PathKey, PathFact>,
     b: HashMap<PathKey, PathFact>,
 ) -> HashMap<PathKey, PathFact> {
@@ -1128,6 +1129,41 @@ fn meet_facts(
         }
     }
     out
+}
+
+/// Path facts that hold after a statement-`if` when control falls through.
+///
+/// - Then always exits, else may fall through → false-path facts (+ else residual).
+/// - Else always exits, then may fall through → true-path facts (+ then residual).
+/// - Both can fall through → meet of the two paths.
+/// - Both always exit → empty (no fall-through).
+///
+/// Incomplete early-exit `if (c) { return … }` is the first case with empty
+/// else residual: residual is just `on_false`.
+pub(crate) fn residual_after_stmt_if(
+    then_exits: bool,
+    else_exits: bool,
+    on_true: HashMap<PathKey, PathFact>,
+    on_false: HashMap<PathKey, PathFact>,
+    then_residual: HashMap<PathKey, PathFact>,
+    else_residual: HashMap<PathKey, PathFact>,
+) -> HashMap<PathKey, PathFact> {
+    let then_path = {
+        let mut m = on_true;
+        merge_facts(&mut m, then_residual);
+        m
+    };
+    let else_path = {
+        let mut m = on_false;
+        merge_facts(&mut m, else_residual);
+        m
+    };
+    match (then_exits, else_exits) {
+        (true, true) => HashMap::new(),
+        (true, false) => else_path,
+        (false, true) => then_path,
+        (false, false) => meet_facts(then_path, else_path),
+    }
 }
 
 fn meet_path_fact(a: &PathFact, b: &PathFact) -> Option<PathFact> {

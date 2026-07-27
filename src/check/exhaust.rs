@@ -238,6 +238,21 @@ fn covers(
                 }
             }
         }
+        Type::CtorSet {
+            ref parent_module,
+            ref parent_name,
+            ref ctors,
+            ref args,
+        } => {
+            let specs = adt_ctor_specs(parent_module, parent_name, args, ctors, ctx)
+                .unwrap_or_default();
+            if specs.is_empty() {
+                return Err(vec!["_".into()]);
+            }
+            let refs: Vec<(&str, CtorData)> =
+                specs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+            cover_ctors(&refs, &flat, ctx, depth)
+        }
     }
 }
 
@@ -433,6 +448,211 @@ pub fn unguarded_patterns<'a>(arms: &'a [crate::ast::MatchArm]) -> Vec<&'a Patte
         .filter(|a| a.guard.is_none())
         .map(|a| &a.pattern)
         .collect()
+}
+
+/// ADT (or ctor-set) constructor names still uncovered by `prior` unguarded patterns.
+///
+/// Used to type catch-all bindings as a residual [`Type::CtorSet`] (R-MATCH-RESIDUAL).
+/// Returns `None` when the scrutinee is not a finite ADT / ctor-set (Int, String, …).
+/// Returns `Some(empty)` when every constructor is fully covered (redundant catch-all).
+pub fn residual_adt_ctors(
+    scrut_ty: &Type,
+    prior: &[&Pattern],
+    ctx: &ExhaustCtx<'_>,
+) -> Option<ResidualAdt> {
+    if prior.iter().any(|p| is_catch_all(p)) {
+        // Prior catch-all covers everything — residual empty.
+        return residual_from_ty(scrut_ty, ctx, Vec::new());
+    }
+
+    let ty = ctx.unifier.expand_abstract(scrut_ty, ctx.home, ctx.abstracts);
+    let ty = ctx.unifier.prune(&ty);
+
+    let (parent_module, parent_name, args, all_ctor_names) = match &ty {
+        Type::CtorSet {
+            parent_module,
+            parent_name,
+            ctors,
+            args,
+        } => (
+            parent_module.clone(),
+            parent_name.clone(),
+            args.clone(),
+            ctors.clone(),
+        ),
+        Type::Named {
+            name,
+            module,
+            args,
+        } => {
+            // Built-in multi-ctor ADTs.
+            let builtin: Option<Vec<String>> = match name.as_str() {
+                "Option" => Some(vec!["None".into(), "Some".into()]),
+                "Result" => Some(vec!["Ok".into(), "Err".into()]),
+                "ArithError" => Some(vec!["Overflow".into(), "DivisionByZero".into()]),
+                _ => None,
+            };
+            if let Some(names) = builtin {
+                (module.clone(), name.clone(), args.clone(), names)
+            } else if let Some(adt) = ctx.adts.get(&(module.clone(), name.clone())) {
+                let names: Vec<String> = adt.ctors.iter().map(|c| c.name.clone()).collect();
+                (module.clone(), name.clone(), args.clone(), names)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    if all_ctor_names.is_empty() {
+        return None;
+    }
+
+    // A constructor is residual if it is still missing under prior patterns.
+    let specs = adt_ctor_specs(&parent_module, &parent_name, &args, &all_ctor_names, ctx)?;
+    let refs: Vec<(&str, CtorData)> = specs
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.clone()))
+        .collect();
+    let flat: Vec<&Pattern> = prior.iter().flat_map(|p| flatten_pat(p)).collect();
+    let mut remaining = Vec::new();
+    match cover_ctors(&refs, &flat, ctx, 0) {
+        Ok(()) => {
+            // Fully covered — empty residual.
+        }
+        Err(missing) => {
+            // missing may be `Some(_)` or `Some(…)` — take the ctor name prefix.
+            for m in missing {
+                let ctor = m.split('(').next().unwrap_or(&m).to_string();
+                if all_ctor_names.iter().any(|c| c == &ctor) && !remaining.contains(&ctor) {
+                    remaining.push(ctor);
+                }
+            }
+        }
+    }
+
+    Some(ResidualAdt {
+        parent_module,
+        parent_name,
+        args,
+        remaining,
+        all: all_ctor_names,
+    })
+}
+
+/// Residual constructor set after prior unguarded match arms.
+#[derive(Debug, Clone)]
+pub struct ResidualAdt {
+    pub parent_module: String,
+    pub parent_name: String,
+    pub args: Vec<Type>,
+    /// Constructors not fully covered yet (empty = nothing left).
+    pub remaining: Vec<String>,
+    /// Full constructor set of the scrutinee (parent ADT or prior ctor-set).
+    pub all: Vec<String>,
+}
+
+fn residual_from_ty(
+    scrut_ty: &Type,
+    ctx: &ExhaustCtx<'_>,
+    remaining: Vec<String>,
+) -> Option<ResidualAdt> {
+    let ty = ctx.unifier.expand_abstract(scrut_ty, ctx.home, ctx.abstracts);
+    let ty = ctx.unifier.prune(&ty);
+    match ty {
+        Type::CtorSet {
+            parent_module,
+            parent_name,
+            ctors,
+            args,
+        } => Some(ResidualAdt {
+            parent_module,
+            parent_name,
+            args,
+            remaining,
+            all: ctors,
+        }),
+        Type::Named { name, module, args } => {
+            let all = if let Some(adt) = ctx.adts.get(&(module.clone(), name.clone())) {
+                adt.ctors.iter().map(|c| c.name.clone()).collect()
+            } else {
+                match name.as_str() {
+                    "Option" => vec!["None".into(), "Some".into()],
+                    "Result" => vec!["Ok".into(), "Err".into()],
+                    "ArithError" => vec!["Overflow".into(), "DivisionByZero".into()],
+                    _ => return None,
+                }
+            };
+            Some(ResidualAdt {
+                parent_module: module,
+                parent_name: name,
+                args,
+                remaining,
+                all,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn adt_ctor_specs(
+    module: &str,
+    name: &str,
+    args: &[Type],
+    ctor_names: &[String],
+    ctx: &ExhaustCtx<'_>,
+) -> Option<Vec<(String, CtorData)>> {
+    match name {
+        "Option" => {
+            let inner = args.first().cloned().unwrap_or(Type::Never);
+            Some(
+                ctor_names
+                    .iter()
+                    .filter_map(|n| match n.as_str() {
+                        "None" => Some((n.clone(), CtorData::Nullary)),
+                        "Some" => Some((n.clone(), CtorData::Payload(inner.clone()))),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        }
+        "Result" => {
+            let ok = args.first().cloned().unwrap_or(Type::Never);
+            let err = args.get(1).cloned().unwrap_or(Type::Never);
+            Some(
+                ctor_names
+                    .iter()
+                    .filter_map(|n| match n.as_str() {
+                        "Ok" => Some((n.clone(), CtorData::Payload(ok.clone()))),
+                        "Err" => Some((n.clone(), CtorData::Payload(err.clone()))),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        }
+        "ArithError" => Some(
+            ctor_names
+                .iter()
+                .map(|n| (n.clone(), CtorData::Nullary))
+                .collect(),
+        ),
+        _ => {
+            let adt = ctx.adts.get(&(module.to_string(), name.to_string()))?;
+            Some(
+                ctor_names
+                    .iter()
+                    .filter_map(|n| {
+                        adt.ctors.iter().find(|c| &c.name == n).map(|c| {
+                            (
+                                c.name.clone(),
+                                ctor_data_instantiated(c, &adt.params, args),
+                            )
+                        })
+                    })
+                    .collect(),
+            )
+        }
+    }
 }
 
 #[cfg(test)]

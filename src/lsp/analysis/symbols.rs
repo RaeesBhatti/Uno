@@ -243,6 +243,17 @@ fn collect_decl_names(decl: &Decl, name: &str, out: &mut Vec<(u32, u32)>) {
             }
             collect_type_expr_names(&t.underlying, name, out);
         }
+        Decl::TypeSubset(t) => {
+            if t.name.name == name {
+                out.push((t.name.span.start, t.name.span.end));
+            }
+            for c in &t.ctors {
+                if c.name == name {
+                    out.push((c.span.start, c.span.end));
+                }
+            }
+            collect_type_expr_names(&t.parent, name, out);
+        }
         Decl::Test(t) => {
             collect_block_names(&t.body, name, out);
         }

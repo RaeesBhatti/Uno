@@ -49,6 +49,14 @@ pub fn companion_module(ty: &Type, current_home: &str) -> Option<String> {
                 Some(module.clone())
             }
         }
+        // Residual ctor-set: equality / toString live on the parent ADT's home.
+        Type::CtorSet { parent_module, .. } => {
+            if parent_module.is_empty() {
+                Some(current_home.to_string())
+            } else {
+                Some(parent_module.clone())
+            }
+        }
         // Never is inert (does not produce a value at runtime).
         Type::Never => None,
         Type::Void | Type::Param(_) | Type::Var(_) | Type::Record(_) | Type::Function { .. } => {

@@ -321,6 +321,20 @@ pub fn impossible_match_arm(span: Span, scrutinee_display: &str) -> Diagnostic {
     }
 }
 
+/// R-MATCH-RESIDUAL: catch-all when only one constructor remains — write it.
+pub fn singleton_residual_catchall(span: Span, ctor: &str) -> Diagnostic {
+    Diagnostic {
+        code: Code::E0807,
+        span,
+        message: format!(
+            "catch-all is not allowed when only `{ctor}` remains — name the constructor"
+        ),
+        hint: Some(format!(
+            "write an explicit `{ctor}` / `{ctor}(…)` arm instead of `_` or a bare binding"
+        )),
+    }
+}
+
 pub fn incomparable(span: Span, ty: &Type, path: &str) -> Diagnostic {
     let where_ = if path.is_empty() {
         format!("`{ty}`")

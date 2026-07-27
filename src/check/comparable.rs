@@ -132,6 +132,37 @@ fn check_at(
             // Unknown named / foreign: treat as comparable (opaque foreign).
             Ok(())
         }
+        Type::CtorSet {
+            ref parent_module,
+            ref parent_name,
+            ref ctors,
+            ref args,
+        } => {
+            // Residual / structural subset: same rules as parent ADT, only listed ctors.
+            if let Some(adt) = adts.get(&(parent_module.clone(), parent_name.clone())) {
+                for ctor in &adt.ctors {
+                    if !ctors.iter().any(|c| c == &ctor.name) {
+                        continue;
+                    }
+                    match &ctor.kind {
+                        CtorShape::Nullary => {}
+                        CtorShape::Payload(p) => {
+                            let child = join_path(path, &ctor.name);
+                            let p = instantiate_ctor_payload(p, &adt.params, args);
+                            check_at(&p, &child, unifier, home, abstracts, adts, depth + 1)?;
+                        }
+                        CtorShape::Shape(fields) => {
+                            for f in fields {
+                                let child = join_path(path, &format!("{}.{}", ctor.name, f.name));
+                                let ft = instantiate_ctor_payload(&f.ty, &adt.params, args);
+                                check_at(&ft, &child, unifier, home, abstracts, adts, depth + 1)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 }
 

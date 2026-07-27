@@ -530,6 +530,40 @@ fn hover_local_let_is_int() {
 }
 
 #[test]
+fn hover_at_trailing_edge_of_ident_still_shows_type() {
+    // Cursor often sits just past the last character of a token (half-open end).
+    // That must still resolve the binding type, not fall back to bare `` `name` ``.
+    let src = r#"function main(): Int {
+  let asIpv4 = 1
+  return asIpv4
+}
+"#;
+    let byte = byte_of(src, "asIpv4 =") + "asIpv4".len() as u32; // exclusive end
+    let mut line = 0u32;
+    let mut col = 0u32;
+    for (i, ch) in src.char_indices() {
+        if i as u32 >= byte {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    let pos = Position {
+        line,
+        character: col,
+    };
+    let text = hover_session("file:///tmp/hover_edge.ono", src, pos);
+    assert!(
+        text.contains("asIpv4") && text.contains("Int") && !text.trim().eq("`asIpv4`"),
+        "expected asIpv4: Int at trailing edge, got: {text}"
+    );
+}
+
+#[test]
 fn hover_module_let_shows_inferred_type() {
     // Unannotated module-level let must show the checker type, not bare `let name`.
     let src = r#"

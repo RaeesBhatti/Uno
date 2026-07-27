@@ -191,6 +191,26 @@ pub fn type_shape_eq(a: &Type, b: &Type) -> bool {
                 && a1.len() == a2.len()
                 && a1.iter().zip(a2.iter()).all(|(x, y)| type_shape_eq(x, y))
         }
+        (
+            Type::CtorSet {
+                parent_module: m1,
+                parent_name: n1,
+                ctors: c1,
+                args: a1,
+            },
+            Type::CtorSet {
+                parent_module: m2,
+                parent_name: n2,
+                ctors: c2,
+                args: a2,
+            },
+        ) => {
+            m1 == m2
+                && n1 == n2
+                && c1 == c2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2.iter()).all(|(x, y)| type_shape_eq(x, y))
+        }
         _ => false,
     }
 }
@@ -349,11 +369,24 @@ pub struct TypeBinding {
     pub home_module: String,
     /// For abstract types: underlying type (params as Type::Param).
     pub underlying: Option<Type>,
+    /// For [`TypeBindingKind::AdtSubset`]: parent ADT + allowed constructors.
+    pub subset: Option<AdtSubsetInfo>,
+}
+
+/// Metadata for `type S = { C… } of Parent` (R-ADT-SUBSET).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdtSubsetInfo {
+    pub parent_module: String,
+    pub parent_name: String,
+    /// Allowed constructor names (subset of parent's).
+    pub ctors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeBindingKind {
     Adt,
+    /// Constructor subset of another ADT (may be declared outside parent home).
+    AdtSubset,
     Abstract,
     Builtin,
     /// Rigid generic parameter in scope.

@@ -48,9 +48,42 @@ pub enum Type {
         module: ModuleKey,
         args: Vec<Type>,
     },
+    /// Non-empty constructor subset of a named ADT (match residual, or a
+    /// structural view of a declared subset). Always **of** a parent ADT —
+    /// not a freestanding untagged union (R-ADT-SUBSET / R-MATCH-RESIDUAL).
+    CtorSet {
+        parent_module: ModuleKey,
+        parent_name: String,
+        /// Non-empty, sorted unique constructor names ⊆ parent.
+        ctors: Vec<String>,
+        /// Type arguments of the parent application (usually empty).
+        args: Vec<Type>,
+    },
 }
 
 impl Type {
+    /// Build a [`Type::CtorSet`] with sorted unique ctor names.
+    pub fn ctor_set(
+        parent_module: impl Into<ModuleKey>,
+        parent_name: impl Into<String>,
+        ctors: Vec<String>,
+        args: Vec<Type>,
+    ) -> Type {
+        let mut ctors = ctors;
+        ctors.sort();
+        ctors.dedup();
+        debug_assert!(
+            !ctors.is_empty(),
+            "CtorSet must be non-empty (use Never for empty residual)"
+        );
+        Type::CtorSet {
+            parent_module: parent_module.into(),
+            parent_name: parent_name.into(),
+            ctors,
+            args,
+        }
+    }
+
     /// `Option[T]` owned by `std/option` (R-STD-INTRINSIC).
     pub fn option(inner: Type) -> Type {
         Type::Named {
@@ -277,6 +310,32 @@ impl fmt::Display for Type {
                 }
                 Ok(())
             }
+            Type::CtorSet {
+                parent_name,
+                ctors,
+                args,
+                ..
+            } => {
+                write!(f, "{{ ")?;
+                for (i, c) in ctors.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{c}")?;
+                }
+                write!(f, " }} of {parent_name}")?;
+                if !args.is_empty() {
+                    write!(f, "<")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{a}")?;
+                    }
+                    write!(f, ">")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -446,7 +505,7 @@ fn collect_free_vars(ty: &Type, out: &mut Vec<TypeVar>) {
             }
             collect_free_vars(ret, out);
         }
-        Type::Named { args, .. } => {
+        Type::Named { args, .. } | Type::CtorSet { args, .. } => {
             for a in args {
                 collect_free_vars(a, out);
             }
@@ -471,6 +530,17 @@ fn apply_var_subst(ty: &Type, map: &HashMap<TypeVar, Type>) -> Type {
         Type::Named { name, module, args } => Type::Named {
             name: name.clone(),
             module: module.clone(),
+            args: args.iter().map(|a| apply_var_subst(a, map)).collect(),
+        },
+        Type::CtorSet {
+            parent_module,
+            parent_name,
+            ctors,
+            args,
+        } => Type::CtorSet {
+            parent_module: parent_module.clone(),
+            parent_name: parent_name.clone(),
+            ctors: ctors.clone(),
             args: args.iter().map(|a| apply_var_subst(a, map)).collect(),
         },
         other => other.clone(),
@@ -534,6 +604,17 @@ impl Unifier {
             Type::Named { name, module, args } => Type::Named {
                 name: name.clone(),
                 module: module.clone(),
+                args: args.iter().map(|a| self.prune(a)).collect(),
+            },
+            Type::CtorSet {
+                parent_module,
+                parent_name,
+                ctors,
+                args,
+            } => Type::CtorSet {
+                parent_module: parent_module.clone(),
+                parent_name: parent_name.clone(),
+                ctors: ctors.clone(),
                 args: args.iter().map(|a| self.prune(a)).collect(),
             },
             other => other.clone(),
@@ -604,6 +685,20 @@ impl Unifier {
                     .map(|p| self.expand_abstract_rec(&p, home, abstracts, visiting))
                     .collect(),
                 ret: Box::new(self.expand_abstract_rec(&ret, home, abstracts, visiting)),
+            },
+            Type::CtorSet {
+                parent_module,
+                parent_name,
+                ctors,
+                args,
+            } => Type::CtorSet {
+                parent_module,
+                parent_name,
+                ctors,
+                args: args
+                    .into_iter()
+                    .map(|a| self.expand_abstract_rec(&a, home, abstracts, visiting))
+                    .collect(),
             },
             other => other,
         }
@@ -706,6 +801,28 @@ impl Unifier {
                 }
                 Ok(())
             }
+            (
+                Type::CtorSet {
+                    parent_module: m1,
+                    parent_name: n1,
+                    ctors: c1,
+                    args: a1,
+                },
+                Type::CtorSet {
+                    parent_module: m2,
+                    parent_name: n2,
+                    ctors: c2,
+                    args: a2,
+                },
+            ) => {
+                if m1 != m2 || n1 != n2 || c1 != c2 || a1.len() != a2.len() {
+                    return Err(UnifyError::Mismatch);
+                }
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify_raw(x, y)?;
+                }
+                Ok(())
+            }
             _ => Err(UnifyError::Mismatch),
         }
     }
@@ -733,7 +850,9 @@ fn occurs(var: TypeVar, ty: &Type, u: &Unifier) -> bool {
         Type::Function { params, ret } => {
             params.iter().any(|p| occurs(var, p, u)) || occurs(var, &ret, u)
         }
-        Type::Named { args, .. } => args.iter().any(|a| occurs(var, a, u)),
+        Type::Named { args, .. } | Type::CtorSet { args, .. } => {
+            args.iter().any(|a| occurs(var, a, u))
+        }
         _ => false,
     }
 }
@@ -833,6 +952,17 @@ pub fn substitute_params(ty: &Type, map: &HashMap<String, Type>) -> Type {
             module: module.clone(),
             args: args.iter().map(|a| substitute_params(a, map)).collect(),
         },
+        Type::CtorSet {
+            parent_module,
+            parent_name,
+            ctors,
+            args,
+        } => Type::CtorSet {
+            parent_module: parent_module.clone(),
+            parent_name: parent_name.clone(),
+            ctors: ctors.clone(),
+            args: args.iter().map(|a| substitute_params(a, map)).collect(),
+        },
         other => other.clone(),
     }
 }
@@ -846,7 +976,9 @@ pub fn contains_anonymous_record(ty: &Type, unifier: &Unifier) -> bool {
             params.iter().any(|p| contains_anonymous_record(p, unifier))
                 || contains_anonymous_record(&ret, unifier)
         }
-        Type::Named { args, .. } => args.iter().any(|a| contains_anonymous_record(a, unifier)),
+        Type::Named { args, .. } | Type::CtorSet { args, .. } => {
+            args.iter().any(|a| contains_anonymous_record(a, unifier))
+        }
         _ => false,
     }
 }

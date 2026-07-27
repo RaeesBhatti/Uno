@@ -1626,6 +1626,70 @@ a binding with path fact `Zero` from `x == 0` / `x != 0`) is **E0413** — the
 operation is dead certainty of `Err(DivisionByZero)`. Unknown and proven-nonzero
 divisors stay `Result` (no obligation to prove nonzero).
 
+## R-ADT-SUBSET — constructor subsets of an ADT (2026-07-26)
+
+Name a **non-empty subset** of an existing ADT's constructors as a new type.
+May be declared **outside** the parent's home module (only visibility-gated).
+
+```ono
+type HttpMethod = Get | Head | Post | Delete | Connect | Patch
+
+// Anywhere `HttpMethod` and the listed ctors are visible:
+type CacheableHttp = { Get, Head } of HttpMethod
+
+// Composition (local siblings) stays a normal ADT:
+type CacheableMethod =
+  | Http(CacheableHttp)
+  | Purge
+  | Cached(Bytes)
+```
+
+| Rule | Detail |
+|------|--------|
+| Syntax | `type Name = { Ctor, … } of Parent` (`of` is contextual, like `from`) |
+| Parent | Monomorphic ADT (generics deferred) |
+| Ctors | Must be constructors of the parent; no duplicates; non-empty |
+| Representation | Same tags/payloads as the parent (no wrapper) |
+| Subtyping | Subset ≤ parent; subset ≤ subset′ iff tags ⊆ |
+| Intro | Parent ctors in the allowed set inhabit the subset (e.g. `Get` as `CacheableHttp`) |
+| Exhaust | Relative to the listed constructors only |
+| Decl order | Parent ADT before subset; subset before uses in later ADT fields |
+
+Does **not** invent freestanding anonymous unions: every subset is **of** a named parent.
+
+## R-MATCH-RESIDUAL — catch-all typed as remaining constructors (2026-07-26)
+
+After prior **unguarded** match arms fully cover some constructors of a finite
+ADT (or of a declared subset / residual ctor-set), later patterns bind against
+the **residual** constructor set:
+
+```ono
+type HttpMethod = Get | Head | Post | Delete
+
+function f(m: HttpMethod): { Post, Delete } of HttpMethod {
+  return match m {
+    Get => Post,
+    Head => Delete,
+    other => other,   // other : { Post, Delete } of HttpMethod  (≥ 2 remaining)
+  }
+}
+```
+
+| Rule | Detail |
+|------|--------|
+| Source | Prior unguarded arms only (guards do not eliminate constructors) |
+| Representation | Structural `CtorSet` — always **of** a named parent (same family as R-ADT-SUBSET) |
+| Subtyping | Residual ≤ parent ADT; residual ≤ declared subset iff tags ⊆ |
+| Full coverage | Residual empty → `Never` (arm is already redundant / E0802) |
+| No elimination | Residual equals full set → keep original scrutinee type |
+| **Singleton residual** | Only **one** ctor left → catch-all (`_`, bare bind) is **E0807**; write the ctor explicitly |
+| Option / Result catch-all | Sole remaining payload ctor would be singleton residual → **E0807** (use `Some(x)` / `Ok(x)` / `Err(e)`) |
+| Nested match | Residual can be matched; exhaustiveness is relative to remaining ctors |
+| Or-patterns | `Get \| Head` eliminates both before a later catch-all |
+
+Display: `{ Post, Delete } of HttpMethod`. Not a freestanding untagged union.
+
+
 ## R-FLOW-REFINE — path facts + payload narrowing (2026-07-26)
 
 Control-flow path facts on local bindings (`if` / `else` / ternary / `match`
@@ -1644,6 +1708,20 @@ function f(o: Option<Int>, b: Int): Int {
   return match o | Some(_) => o | None => 0
 }
 ```
+
+**Statement residual (fall-through):** after a statement-`if`, path facts that
+hold on every fall-through path are kept for later statements in the same block:
+
+| Shape | Residual |
+|-------|----------|
+| `if (c) { return … }` (no else, then exits) | `on_false` of `c` |
+| then exits, else may fall through | `on_false` (+ else residual) |
+| else exits, then may fall through | `on_true` (+ then residual) |
+| both may fall through | meet of both paths |
+| both always exit | none |
+
+Stacked early-exit `if`s accumulate (e.g. two `== None` guards refine both
+bindings for the rest of the function).
 
 Not refined: callback parameters, non-var conditions, shape-ctor whole values,
 or anonymous unions. Match still binds pattern payloads; scrutinee narrowing is
@@ -2142,15 +2220,16 @@ n => {
 **Not** a substitute for statement `if`/`else` with multi-step arms; those still
 use braces + `produce`/`return` (R-PRODUCE / R-RETURN-REQUIRED).
 
-## R-FMT-COND-ARM — Match-arm pure conditionals (2026-07-24)
+## R-FMT-COND-ARM — Pure dual-`produce` conditionals → ternary (2026-07-24; extended 2026-07-26)
 
-Match-arm bodies that are total pure conditionals print in this order:
+Total pure conditionals (both arms a single `produce` of a ternary-legal expr)
+print as ternary when the flat form fits the line budget (100).
 
-1. **Ternary** when both branches are pure expressions (no `produce` / block /
-   multi-step control) **and** the full `pat => cond ? then : else` fits the
-   line budget (100).
-2. **Early-return produce block** when the ternary does not fit, or when both
-   arms always exit via `produce`/`panic` but are not pure enough for ternary:
+### Match-arm bodies
+
+1. **Ternary** when `pat => cond ? then : else` fits.
+2. **Early-return produce block** when over budget (or arms are always-exit but
+   not pure enough for ternary):
 
    ```ono
    pat => {
@@ -2164,11 +2243,26 @@ Match-arm bodies that are total pure conditionals print in this order:
 
 3. **Full `if`/`else`** only when (1) and (2) do not apply.
 
+### Expression-position `if` (2026-07-26)
+
+Same pure shape on a **value** `if` (let RHS, `return`/`produce` operand, call
+arg, nested expression) also rewrites to ternary when it fits:
+
+```ono
+let q = if (url.query) { produce url.query } else { produce "" }
+// →
+let q = url.query ? url.query : ""
+```
+
+When over budget, keep the multi-line value-`if` (no form-3 invent outside
+match arms). **Statement-position** `if` is unchanged (R-FMT-EARLY-RETURN still
+flattens always-exit statement `if`/`else`).
+
 Recognized pure shapes (including wrappers): dual-`produce` `if`/`else`, outer
 `produce if` packaging, form-3 early-return blocks, and ternary itself.
-Comments in the arm body inhibit the rewrite. Span-erased AST gate normalizes
-these pure shapes to ternary so budget-dependent print (ternary vs form 3)
-still compares equal.
+Comments in the rewritten span inhibit the rewrite. Span-erased AST gate
+normalizes these pure shapes to ternary so budget-dependent print still
+compares equal.
 
 Companion: R-TERNARY, R-FMT-EARLY-RETURN, R-PRODUCE.
 

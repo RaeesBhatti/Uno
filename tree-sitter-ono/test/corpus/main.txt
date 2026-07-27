@@ -918,8 +918,9 @@ test "inactive users are excluded" {
           (panic_expression
             argument: (string
               (string_content)))))
-      (let_declaration
-        name: (discard)
+      (let_statement
+        pattern: (wildcard_pattern
+          (discard))
         value: (identifier)))))
 
 ==================

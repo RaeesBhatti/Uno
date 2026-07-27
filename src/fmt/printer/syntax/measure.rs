@@ -522,8 +522,19 @@ impl<'a> Printer<'a> {
                 MatchStyle::Bars => self.measure_flat_bar_match(scrutinee, arms),
                 MatchStyle::Braced => usize::MAX / 4,
             },
-            // If/else arms are always multi-line; never treat `if` as flat-fit.
-            ExprKind::If(_) => usize::MAX / 4,
+            // If/else arms are multi-line unless pure dual-`produce` (R-FMT-COND-ARM
+            // measures as ternary width so outer lambdas/calls can stay flat).
+            ExprKind::If(_) => {
+                if let Some((cond, then_e, else_e)) = ast::pure_cond_arm_branches(expr) {
+                    self.measure_flat_expr(cond)
+                        .saturating_add(3)
+                        .saturating_add(self.measure_flat_expr(then_e))
+                        .saturating_add(3)
+                        .saturating_add(self.measure_flat_expr(else_e))
+                } else {
+                    usize::MAX / 4
+                }
+            }
         }
     }
 
@@ -1066,7 +1077,27 @@ impl<'a> Printer<'a> {
                 }
                 MatchStyle::Braced => true, // always vertical
             },
-            ExprKind::If(_) => true, // always multi-line then/else arms
+            ExprKind::If(_) => {
+                // Pure dual-`produce` if/else advances as ternary (R-FMT-COND-ARM).
+                if let Some((cond, then_e, else_e)) = ast::pure_cond_arm_branches(expr) {
+                    if self.advance_col_for_flat_expr(col, cond) {
+                        return true;
+                    }
+                    *col = col.saturating_add(3); // ` ? `
+                    if *col > LINE_BUDGET {
+                        return true;
+                    }
+                    if self.advance_col_for_flat_expr(col, then_e) {
+                        return true;
+                    }
+                    *col = col.saturating_add(3); // ` : `
+                    if *col > LINE_BUDGET {
+                        return true;
+                    }
+                    return self.advance_col_for_flat_expr(col, else_e);
+                }
+                true // non-pure if/else arms are always multi-line
+            }
         }
     }
 

@@ -164,6 +164,8 @@ pub enum Code {
     E0805,
     /// Match arm can never match: scrutinee is a known constant (R-FLOW-DEAD).
     E0806,
+    /// Catch-all when only one constructor remains (R-MATCH-RESIDUAL).
+    E0807,
     /// Incomparable type for `==` / `!=` (§10.1).
     E0810,
     /// Illegal Dict/Set key type (§10.2).
@@ -237,6 +239,7 @@ impl Code {
             Code::E0804 => "E0804",
             Code::E0805 => "E0805",
             Code::E0806 => "E0806",
+            Code::E0807 => "E0807",
             Code::E0810 => "E0810",
             Code::E0811 => "E0811",
             Code::E0820 => "E0820",

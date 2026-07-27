@@ -2,7 +2,16 @@
 // Site root is process-relative (run server from the monorepo root).
 
 import "nodejs:fs"
-import { type IoError, type Entry, NotFound, Permission, File, Directory, Missing } from "nodejs:fs"
+import {
+  type IoError,
+  type Entry,
+  NotFound,
+  Permission,
+  IoError,
+  File,
+  Directory,
+  Missing,
+} from "nodejs:fs"
 import "file:./http.ono"
 import { type Response } from "file:./http.ono"
 import "ono:string"
@@ -87,7 +96,7 @@ function mapIoError(err: IoError): Response {
   return match err {
     NotFound(message) => http.notFoundMessage(message),
     Permission(message) => http.forbidden(message: message + "\n"),
-    other => http.internalError(message: "filesystem error: " + inspect(other) + "\n"),
+    IoError(message) => http.internalError(message: "filesystem error: " + message + "\n"),
   }
 }
 

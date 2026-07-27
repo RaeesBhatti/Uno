@@ -59,6 +59,11 @@ pub fn collect_exports(module: &Module, checker: &Checker<'_>) -> ModuleBinding 
                     type_exports.insert(t.name.name.clone(), b.clone());
                 }
             }
+            Decl::TypeSubset(t) if t.export => {
+                if let Some(b) = checker.env.lookup_type(&t.name.name) {
+                    type_exports.insert(t.name.name.clone(), b.clone());
+                }
+            }
             Decl::Extern(e) => {
                 for f in &e.fns {
                     let name = f

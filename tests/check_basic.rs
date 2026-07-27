@@ -1352,6 +1352,106 @@ function f(o: Option<Int>): Int {
 }
 
 #[test]
+fn option_early_exit_none_narrows_fallthrough() {
+    // Residual on_false after early-exit `if` must refine the rest of the block.
+    check_ok(
+        r#"
+function f(o: Option<Int>): Int {
+  if (o == None) {
+    return 0
+  }
+  return o
+}
+"#,
+    );
+}
+
+#[test]
+fn option_early_exit_not_narrows_fallthrough() {
+    check_ok(
+        r#"
+function f(o: Option<Int>): Int {
+  if (!o) {
+    return 0
+  }
+  return o
+}
+"#,
+    );
+}
+
+#[test]
+fn option_else_exits_then_fallthrough_narrows() {
+    // Fall-through only from then → residual is on_true (payload).
+    check_ok(
+        r#"
+function f(o: Option<Int>): Int {
+  if (o) {
+    void
+  } else {
+    return 0
+  }
+  return o
+}
+"#,
+    );
+}
+
+#[test]
+fn chained_early_exit_refines_both() {
+    check_ok(
+        r#"
+function f(a: Option<Int>, b: Option<Int>): List<Int> {
+  if (a == None) {
+    return []
+  }
+  if (b == None) {
+    return []
+  }
+  return [a, b]
+}
+"#,
+    );
+}
+
+#[test]
+fn early_exit_zero_divisor_fallthrough() {
+    // After `if (x == 0) { return }`, x is NonZero — `/` is still Result, not E0413.
+    check_ok(
+        r#"
+function f(x: Int): Result<Int, ArithError> {
+  if (x == 0) {
+    return Err(DivisionByZero)
+  }
+  return Ok(try 1 / x)
+}
+"#,
+    );
+}
+
+#[test]
+fn early_exit_const_dead_on_fallthrough() {
+    // Residual Const/NotEqual on fall-through enables E0805.
+    let cs = codes(
+        r#"
+function f(x: Int): Int {
+  if (x == 5) {
+    return 1
+  }
+  if (x == 5) {
+    return 2
+  }
+  return 0
+}
+"#,
+    );
+    assert!(
+        cs.contains(&Code::E0805),
+        "expected E0805 on fall-through x==5 after early exit, got {cs:?}"
+    );
+}
+
+#[test]
 fn option_if_else_keeps_option() {
     // else branch: o is still Option — cannot return as Int.
     let cs = codes(
@@ -2099,6 +2199,282 @@ function f(s: Slot): Int {
     );
     assert!(
         cs.contains(&Code::E0401) || cs.contains(&Code::E0841),
+        "codes: {cs:?}"
+    );
+}
+
+// ── R-ADT-SUBSET: type S = { C… } of Parent ───────────────────────────
+
+#[test]
+fn adt_subset_parse_and_assign() {
+    check_ok(
+        r#"
+type HttpMethod = Get | Head | Post | Delete
+
+type CacheableHttp = { Get, Head } of HttpMethod
+
+function log(m: HttpMethod): Int {
+  m
+  return 0
+}
+
+function handle(m: CacheableHttp): Int {
+  // subset ≤ parent
+  log(m: m)
+  return match m {
+    Get => 1,
+    Head => 2,
+  }
+}
+
+function intro(unused: Int): CacheableHttp {
+  unused
+  return Get
+}
+"#,
+    );
+}
+
+#[test]
+fn adt_subset_rejects_disallowed_ctor() {
+    let cs = codes(
+        r#"
+type HttpMethod = Get | Head | Post
+
+type CacheableHttp = { Get, Head } of HttpMethod
+
+function bad(unused: Int): CacheableHttp {
+  unused
+  return Post
+}
+"#,
+    );
+    assert!(
+        cs.contains(&Code::E0401) || cs.contains(&Code::E0841),
+        "Post must not inhabit CacheableHttp, codes: {cs:?}"
+    );
+}
+
+#[test]
+fn adt_subset_exhaust_only_listed() {
+    check_ok(
+        r#"
+type HttpMethod = Get | Head | Post
+
+type CacheableHttp = { Get, Head } of HttpMethod
+
+function f(m: CacheableHttp): Int {
+  return match m {
+    Get => 1,
+    Head => 2,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn adt_subset_nested_composition() {
+    check_ok(
+        r#"
+type HttpMethod = Get | Head | Post | Delete
+
+type CacheableHttp = { Get, Head } of HttpMethod
+
+type Bytes = Bytes
+
+type CacheableMethod =
+  | Http(CacheableHttp)
+  | Purge
+  | Cached(Bytes)
+
+function f(m: CacheableMethod): Int {
+  return match m {
+    Http(Get) => 1,
+    Http(Head) => 2,
+    Purge => 3,
+    Cached(b) => {
+      b
+      produce 4
+    },
+  }
+}
+
+function g(unused: Int): CacheableMethod {
+  unused
+  return Http(Get)
+}
+"#,
+    );
+}
+
+#[test]
+fn adt_subset_unknown_ctor_errors() {
+    let cs = codes(
+        r#"
+type HttpMethod = Get | Head
+
+type Bad = { Get, Patch } of HttpMethod
+"#,
+    );
+    assert!(cs.contains(&Code::E0401), "codes: {cs:?}");
+}
+
+// ── R-MATCH-RESIDUAL: catch-all typed as remaining constructors ────────
+
+#[test]
+fn match_residual_catchall_is_ctor_set() {
+    check_ok(
+        r#"
+type HttpMethod = Get | Head | Post | Delete
+
+type Rest = { Post, Delete } of HttpMethod
+
+function f(m: HttpMethod): Rest {
+  return match m {
+    Get => Post,
+    Head => Delete,
+    other => other,
+  }
+}
+
+function g(m: HttpMethod): HttpMethod {
+  return match m {
+    Get => Post,
+    other => other,
+  }
+}
+
+function nested(m: HttpMethod): Int {
+  return match m {
+    Get => 1,
+    Head => 2,
+    other => match other {
+      Post => 3,
+      Delete => 4,
+    },
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn match_residual_or_pattern_covers() {
+    check_ok(
+        r#"
+type HttpMethod = Get | Head | Post | Delete
+
+type Rest = { Post, Delete } of HttpMethod
+
+function f(m: HttpMethod): Int {
+  return match m {
+    Get | Head => 1,
+    _ => 2,
+  }
+}
+
+function asRest(m: HttpMethod): Rest {
+  return match m {
+    Get | Head => Post,
+    other => other,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn match_residual_guard_does_not_eliminate() {
+    // Guarded arm does not shrink residual for later catch-all.
+    check_ok(
+        r#"
+type HttpMethod = Get | Head | Post
+
+function f(m: HttpMethod, flag: Bool): HttpMethod {
+  return match m {
+    Get if flag => Get,
+    other => other,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn match_residual_option_catchall_after_none_is_e0807() {
+    // Sole remaining ctor is `Some` — catch-all banned; write `Some(x)`.
+    let cs = codes(
+        r#"
+function f(o: Option<Int>): Int {
+  return match o {
+    None => 0,
+    other => other,
+  }
+}
+"#,
+    );
+    assert!(
+        cs.contains(&Code::E0807),
+        "expected E0807 singleton residual catch-all, got {cs:?}"
+    );
+}
+
+#[test]
+fn match_residual_singleton_catchall_is_e0807() {
+    let cs = codes(
+        r#"
+type Path = PathOpaque(String) | PathList(String)
+
+function shorten(path: Path): Path {
+  return match path {
+    PathList(s) => PathList(s),
+    other => other,
+  }
+}
+"#,
+    );
+    assert!(
+        cs.contains(&Code::E0807),
+        "expected E0807 when only PathOpaque remains, got {cs:?}"
+    );
+}
+
+#[test]
+fn match_residual_singleton_uses_explicit_ctor() {
+    check_ok(
+        r#"
+type Path = PathOpaque(String) | PathList(String)
+
+function shorten(path: Path): String {
+  return match path {
+    PathList(s) => s,
+    PathOpaque(s) => s,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn match_residual_rejects_eliminated_ctor() {
+    let cs = codes(
+        r#"
+type HttpMethod = Get | Head | Post
+
+function f(m: HttpMethod): Int {
+  return match m {
+    Get => 1,
+    Head => 2,
+    Get => 3,
+    Post => 4,
+  }
+}
+"#,
+    );
+    // Second Get is redundant (E0802); may also residual-reject.
+    assert!(
+        cs.contains(&Code::E0802) || cs.contains(&Code::E0401),
         "codes: {cs:?}"
     );
 }

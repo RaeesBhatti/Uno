@@ -45,6 +45,7 @@ pub fn install_prelude(
                 generics: vec![],
                 home_module: String::new(),
                 underlying: None,
+            subset: None,
             },
         );
     }
@@ -57,6 +58,7 @@ pub fn install_prelude(
             generics: vec!["T".into()],
             home_module: LIST_MODULE.into(),
             underlying: None,
+            subset: None,
         },
     );
 
@@ -74,6 +76,7 @@ pub fn install_prelude(
                 generics,
                 home_module: home.into(),
                 underlying: None,
+            subset: None,
             },
         );
     }
@@ -186,6 +189,7 @@ pub fn install_prelude(
             generics: vec![],
             home_module: "std/core".into(),
             underlying: None,
+            subset: None,
         },
     );
     for name in ["Overflow", "DivisionByZero"] {

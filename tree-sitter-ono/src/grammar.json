@@ -2800,27 +2800,6 @@
         ]
       }
     },
-    "discard_expression": {
-      "type": "PREC_RIGHT",
-      "value": 0,
-      "content": {
-        "type": "SEQ",
-        "members": [
-          {
-            "type": "STRING",
-            "value": "discard"
-          },
-          {
-            "type": "FIELD",
-            "name": "argument",
-            "content": {
-              "type": "SYMBOL",
-              "name": "_expression"
-            }
-          }
-        ]
-      }
-    },
     "panic_expression": {
       "type": "SEQ",
       "members": [
@@ -2909,10 +2888,6 @@
         {
           "type": "SYMBOL",
           "name": "produce_expression"
-        },
-        {
-          "type": "SYMBOL",
-          "name": "discard_expression"
         },
         {
           "type": "SYMBOL",

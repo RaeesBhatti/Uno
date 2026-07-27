@@ -141,7 +141,10 @@ export function pathname(url: Url): Result<String, ArithError> {
   }
 }
 export function search(url: Url): String {
-  return match url.query | None => "" | Some(q) => "?" + q
+  if (url.query) {
+    return "?" + url.query
+  }
+  return ""
 }
 
 export function hostString(url: Url): Result<String, ArithError> {
@@ -164,7 +167,7 @@ export function parseRequestTarget(target: String): Result<RequestTarget, UrlErr
   // absolute-form: full URL
   let url = try parseAbsolute(input: target)
   let p = try pathname(url) |> result.mapErr(to: toUrlArith)
-  let q = match url.query | None => "" | Some(s) => s
+  let q = url.query ? url.query : ""
 
   return Ok(RequestTarget(path: p, query: q))
 }
@@ -1285,7 +1288,7 @@ function serializeAuthority(url: Url, hostValue: Host): Result<String, ArithErro
     produce url.username + pass + "@"
   }
   let h = try host.serialize(host: hostValue)
-  let port = match url.port | None => "" | Some(n) => ":" + int.toString(of: n)
+  let port = url.port ? ":" + int.toString(of: url.port) : ""
 
   return Ok(cred + h + port)
 }
@@ -1334,11 +1337,17 @@ function serializePathFrom(segs: List<String>, acc: String): String {
 }
 
 function appendQuery(out: String, query: Option<String>): String {
-  return match query | None => out | Some(q) => out + "?" + q
+  if (query) {
+    return out + "?" + query
+  }
+  return out
 }
 
 function appendFragment(out: String, fragment: Option<String>): String {
-  return match fragment | None => out | Some(f) => out + "#" + f
+  if (fragment) {
+    return out + "#" + fragment
+  }
+  return out
 }
 
 // ── Origin-form request target ─────────────────────────────────────────

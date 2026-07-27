@@ -396,7 +396,7 @@ impl<'a> Emitter<'a> {
                 Decl::Test(_) => {
                     // Stripped from build output (project cut / §13.1).
                 }
-                Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::Extern(_) => {}
+                Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
             }
         }
 
