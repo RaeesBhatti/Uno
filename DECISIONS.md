@@ -1212,15 +1212,31 @@ Bare import ids are only for standard/platform packages (`std/…`, `web/…`,
 `nodejs/…`). All other modules must be written as relative (`./…`, `../…`) or
 absolute (`/…`) filesystem paths. `import "http"` is E0502; use `import "./http"`.
 
-## R-IMPORT-SCHEME — Import schemes ono: / nodejs: / file: (2026-07-21)
+## R-IMPORT-SCHEME — Import schemes ono: / web: / nodejs: / file: (2026-07-21; web: 2026-07-27)
 
 All imports use a URI-like scheme:
-- `ono:list` — portable language packages only (internal key `std/list`)
-- `nodejs:net` — Node platform packages under `lib/nodejs/`
-- `file:./http.ono`, `file:../x.ono`, `file:/abs/mod.ono` — user modules only;
-  the `.ono` extension is **required** (no implicit suffix)
+- `ono:list` — portable language packages (disk: `lib/std/ono/list.ono`, key `std/ono/list`)
+- `web:crypto` — Web API packages (disk: `lib/std/web/crypto.ono`, key `std/web/crypto`)
+- `nodejs:net` — Node host packages (disk: `lib/std/nodejs/net.ono`, key `std/nodejs/net`)
+- `file:./http.ono` — user modules (`.ono` extension required)
 
-Bare `std/…`, `nodejs/…`, `./…`, or `http` are E0502. Nested `ono:web/…` is invalid.
+**On-disk layout** (`ONO_LIB` / `lib/`):
+
+```
+lib/
+  std/
+    ono/       # portable (import scheme ono:)
+    web/       # Web APIs (import scheme web:)
+    nodejs/    # Node OS I/O (import scheme nodejs:)
+  runtime/     # hand-written JS runtime + fallback std copies
+```
+
+**`web:*`:** `crypto`, `ui`, `app`. **`nodejs:*`:** `net`, `fs`, `env`, `process`,
+`pty`, `watch`, `http_client`, `time`, `browser`, `sse`. **`ono:*`:** portable
+data/decode/form/postgres wire, etc.
+
+Bare `std/…`, `web/…`, `nodejs/…`, `./…`, or `http` are E0502. Nested `ono:web/…`
+is invalid — use `web:crypto`.
 
 ## R-NO-HOST-STD — No host I/O under `ono:` (2026-07-21)
 
@@ -1228,10 +1244,11 @@ Removed from the language stdlib table and runtime:
 
 - `std/fs` / `ono:fs`
 - `std/timer` / `ono:timer`
-- `web/http` / `ono:web/http`
+- nested `ono:web/…` (use scheme `web:` instead)
 
 `ono:*` is **portable** only (data, decode, log, done, fixed-width, …).
-Host capabilities use **`nodejs:*`** (e.g. `nodejs:net`) or user **`extern`**.
+Web capabilities use **`web:*`** (e.g. `web:crypto`, `web:ui`).
+Node OS I/O uses **`nodejs:*`** (e.g. `nodejs:net`) or user **`extern`**.
 §17 showcase (`tests/fixtures/spec17.ono`) is pure portable std + json/decode.
 
 ## R-STD-DICT-SET — `Dict` / `Set` live in packages (2026-07-23)
@@ -2224,7 +2241,7 @@ n => {
 **Not** a substitute for statement `if`/`else` with multi-step arms; those still
 use braces + `produce`/`return` (R-PRODUCE / R-RETURN-REQUIRED).
 
-## R-JSX — JSX desugar to `ono:ui` (2026-07-26)
+## R-JSX — JSX desugar to `web:ui` (2026-07-26)
 
 JSX is sugar for calls; **no new runtime AST kinds**.
 
@@ -2238,7 +2255,7 @@ JSX is sugar for calls; **no new runtime AST kinds**.
 
 Rules:
 
-- Requires `import "ono:ui"` (binder `ui`) and `Prop` in scope (`import { Prop } from "ono:ui"`).
+- Requires `import "web:ui"` (binder `ui`) and `Prop` in scope (`import { Prop } from "web:ui"`).
 - **No raw text** between tags (lexer stays single-mode); use `{"…"}` or expressions.
 - Attribute names may be hyphenated (`data-id`).
 - Use HTML attribute names (`class`, `for` — not React's `className` / `htmlFor`).
@@ -2268,6 +2285,36 @@ span coercion and codegen emits `Text(s)` (`payloadCtor("Text", …)`). A `VNode
 hole (e.g. `{body}`) is left alone. So `{todo.title}` and `{body}` both work
 without `{[body]}` escapes.
 
+## R-PG-ONO — Postgres client in Ono (2026-07-27)
+
+Database access follows the same boundary as HTTP: **protocol in Ono, transport
+in a thin platform package**.
+
+| Layer | Location | Responsibility |
+|-------|----------|----------------|
+| TCP | `nodejs:net` (`connect`, `readBytes`, `writeBytes`) | Binary-safe socket only |
+| Wire + SCRAM | `ono:postgres` | Startup, SCRAM-SHA-256, simple Query, row parse |
+| Crypto primitives | `web:crypto` | SHA-256 / HMAC / PBKDF2 / random (not a DB SDK) |
+| Bytes | `ono:bytes` | BE ints, buffers for framing |
+| ORM | app / `orm.ono` | SQL text + bind + domain mapping |
+
+**Not allowed:** wrapping `node-postgres` (or similar) as the driver and calling
+that “the Postgres client.” That would put business protocol in JS.
+
+**No JS pg client shim.** Do not add `postgres_shim.mjs`, row/JSON client
+helpers in JS, or any host module that speaks the Postgres wire protocol or
+owns query results. The only JS surface for DB connectivity is the existing
+network connection abstraction (`nodejs:net` binary TCP). Row decode, SQL
+binding, SCRAM, and framing live in Ono.
+
+**Philosophy (apply everywhere):** JS shims are for true host I/O only
+(sockets, filesystem, clock, OS crypto primitives, DOM, process env, file
+watch). Anything that is a *protocol* or *domain algorithm* (HTTP framing,
+Postgres wire, ORM, auth session logic, routing, HTML) is implemented in Ono.
+
+`freeze` must not deep-freeze Node sockets or `Uint8Array` so `Client(conn, buf)`
+ADTs remain usable.
+
 ## R-HTTP-CONTENT-LENGTH — UTF-8 octets (2026-07-26)
 
 HTTP `Content-Length` is the body size in **bytes**. Ono `string.length` counts
@@ -2281,7 +2328,7 @@ assumed ASCII so header code points == octets).
 Use `string.utf8ByteLength` when setting `contentLength` on responses
 (`http.ok`, error bodies, …).
 
-## R-APP-RESUME — Resumable fullstack TEA (`ono:app`) (2026-07-26)
+## R-APP-RESUME — Resumable fullstack TEA (`web:app`) (2026-07-26)
 
 Generic app framework inspired by [Qwik](https://qwik.dev/) **resumability**,
 shaped by Ono laws (§9.2 no mutable Ono values; explicit boundaries).

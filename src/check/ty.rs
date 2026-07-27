@@ -11,7 +11,7 @@ use std::fmt;
 pub struct TypeVar(pub u32);
 
 /// Module path key for named types (`""` = ambient/current-file local until
-/// qualified; `"std/list"` = stdlib; filesystem paths for user modules).
+/// qualified; `"std/ono/list"` = stdlib; filesystem paths for user modules).
 pub type ModuleKey = String;
 
 /// Checker type (bidirectional inference carrier).
@@ -84,7 +84,7 @@ impl Type {
         }
     }
 
-    /// `Option[T]` owned by `std/option` (R-STD-INTRINSIC).
+    /// `Option[T]` owned by `std/ono/option` (R-STD-INTRINSIC).
     pub fn option(inner: Type) -> Type {
         Type::Named {
             name: "Option".into(),
@@ -93,7 +93,7 @@ impl Type {
         }
     }
 
-    /// `Result[T, E]` owned by `std/result`.
+    /// `Result[T, E]` owned by `std/ono/result`.
     pub fn result(ok: Type, err: Type) -> Type {
         Type::Named {
             name: "Result".into(),
@@ -103,11 +103,11 @@ impl Type {
     }
 
     /// Language ambient `ArithError` (overflow / division-by-zero). Home is
-    /// `std/core` so it unifies with the same ADT when defined/exported there.
+    /// `std/ono/core` so it unifies with the same ADT when defined/exported there.
     pub fn arith_error() -> Type {
         Type::Named {
             name: "ArithError".into(),
-            module: "std/core".into(),
+            module: "std/ono/core".into(),
             args: vec![],
         }
     }
@@ -117,7 +117,7 @@ impl Type {
         Type::result(ok, Type::arith_error())
     }
 
-    /// `List[T]` — language sequence type, keyed as `std/list` for ops package.
+    /// `List[T]` — language sequence type, keyed as `std/ono/list` for ops package.
     pub fn list(inner: Type) -> Type {
         Type::Named {
             name: "List".into(),
@@ -126,7 +126,7 @@ impl Type {
         }
     }
 
-    /// `AsyncResult[T, E]` owned by `std/asyncresult` (async/await).
+    /// `AsyncResult[T, E]` owned by `std/ono/asyncresult` (async/await).
     pub fn async_result(ok: Type, err: Type) -> Type {
         Type::Named {
             name: "AsyncResult".into(),
@@ -139,7 +139,7 @@ impl Type {
     pub fn dict(key: Type, value: Type) -> Type {
         Type::Named {
             name: "Dict".into(),
-            module: "std/dict".into(),
+            module: "std/ono/dict".into(),
             args: vec![key, value],
         }
     }
@@ -148,12 +148,12 @@ impl Type {
     pub fn set(inner: Type) -> Type {
         Type::Named {
             name: "Set".into(),
-            module: "std/set".into(),
+            module: "std/ono/set".into(),
             args: vec![inner],
         }
     }
 
-    /// `Decoder[T]` owned by `std/decode` (import from `ono:decode`).
+    /// `Decoder[T]` owned by `std/ono/decode` (import from `ono:decode`).
     pub fn decoder(inner: Type) -> Type {
         Type::Named {
             name: "Decoder".into(),
@@ -162,7 +162,7 @@ impl Type {
         }
     }
 
-    /// `Bytes` owned by `std/bytes` (import from `ono:bytes`).
+    /// `Bytes` owned by `std/ono/bytes` (import from `ono:bytes`).
     pub fn bytes() -> Type {
         Type::Named {
             name: "Bytes".into(),

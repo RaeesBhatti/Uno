@@ -1,6 +1,6 @@
 # Ono Todo — resumable TEA + HTTP server
 
-Pure **model + update + view + decode** on `ono:app`, served by a thin
+Pure **model + update + view + decode** on `web:app`, served by a thin
 **HTTP/1.1** loop (`nodejs:net` + pure `http.ono`).
 
 **This is a teaching demo, not production fullstack.** No TLS, auth, persistence,
@@ -19,7 +19,7 @@ browser  ──GET /──►  server.ono  ──renderSsr(initial)──►  ap
 |-------|------|
 | `main.ono` | TEA app + `boot` / JSX `document` + `renderSsr` / CLI `main` |
 | `server.ono` | TCP listen on 127.0.0.1 + HTTP loop + todo-only routes |
-| `ono:app` | Resume wire VNodes (`ssrMount` / `resume`) — no document shell |
+| `web:app` | Resume wire VNodes (`ssrMount` / `resume`) — no document shell |
 | `http_server/http.ono` | pure protocol |
 | `http_server/static.ono` | safe paths + MIME (incl. `.mjs`) |
 

@@ -208,11 +208,15 @@ pub fn build_program(input: BuildProgramInput<'_>) -> Result<BuildOutput, EmitEr
 /// Output path for an emitted module.
 ///
 /// User sources: `<out>/<stem>.mjs`. Platform library sources under `lib/`
-/// nest as `<out>/<lib-relative-stem>.mjs` (e.g. `out/nodejs/net.mjs`).
+/// nest as `<out>/<lib-relative-stem>.mjs` (e.g. `out/std/nodejs/net.mjs`).
 fn module_output_path(out_dir: &Path, source_path: &Path, module_path: &str) -> PathBuf {
-    // Stable package ids (`std/list`, `nodejs/net`) nest under out/.
-    if module_path.starts_with("std/") || module_path.starts_with("nodejs/") {
+    // Stable package ids (`std/ono/list`, `std/web/crypto`, `std/nodejs/net`) nest under out/.
+    if module_path.starts_with("std/") {
         return out_dir.join(format!("{module_path}.mjs"));
+    }
+    // Legacy keys (pre-layout) if any remain.
+    if module_path.starts_with("web/") || module_path.starts_with("nodejs/") {
+        return out_dir.join(format!("std/{module_path}.mjs"));
     }
     if let Some(rel) = crate::check::lib_relative_source(source_path) {
         let mut mjs = rel;
@@ -490,7 +494,7 @@ impl<'a> Emitter<'a> {
 
     fn emit_import(&self, imp: &Import) -> Result<String, EmitError> {
         let path = &imp.path.value;
-        // Schemes: `ono:list` → `lib/std/list.ono` when on the build graph
+        // Schemes: `ono:list` → `lib/std/ono/list.ono` when on the build graph
         // (emitted under `out/std/`). Incomplete graphs fall back to
         // `lib/runtime/std/*.mjs` (copied to `out/runtime/std/`).
         let importer_key = crate::check::module_key_for(&self.source_path);
@@ -1079,7 +1083,7 @@ impl<'a> Emitter<'a> {
                         .empty_dict_lits
                         .contains(&(expr.span.start, expr.span.end))
                 {
-                    let alias = self.ensure_to_string_alias("std/dict");
+                    let alias = self.ensure_to_string_alias("std/ono/dict");
                     format!("{alias}.from(__ono.list([]))")
                 } else {
                     self.emit_record(items)
@@ -1145,7 +1149,7 @@ impl<'a> Emitter<'a> {
 
     /// `{ "a": 1, … }` typed as Dict → `dict.from([Entry…])` (R-DICT-LITERAL).
     fn emit_dict_lit(&mut self, entries: &[crate::ast::DictLitEntry]) -> String {
-        let alias = self.ensure_to_string_alias("std/dict");
+        let alias = self.ensure_to_string_alias("std/ono/dict");
         let mut parts = Vec::new();
         for e in entries {
             let k = self.emit_expr(&e.key);
@@ -1198,16 +1202,16 @@ impl<'a> Emitter<'a> {
         let key = (span.start, span.end);
         match self.index_targets.get(&key) {
             Some(IndexTarget::RecordGet) => {
-                let alias = self.ensure_to_string_alias("std/record");
+                let alias = self.ensure_to_string_alias("std/ono/record");
                 format!("{alias}.get({b}, {i})")
             }
             Some(IndexTarget::DictGet { .. }) => {
-                let alias = self.ensure_to_string_alias("std/dict");
+                let alias = self.ensure_to_string_alias("std/ono/dict");
                 format!("{alias}.get({b}, {i})")
             }
             None => {
                 // Typecheck should always record a target; fall back to record get.
-                let alias = self.ensure_to_string_alias("std/record");
+                let alias = self.ensure_to_string_alias("std/ono/record");
                 format!("{alias}.get({b}, {i})")
             }
         }
@@ -1714,22 +1718,35 @@ fn resolve_user_import(importer: &Path, import_path: &str) -> PathBuf {
     PathBuf::from(key)
 }
 
-/// Map a resolved import key / written path to a runtime package id like `std/list`.
+/// Map a resolved import key / written path to a runtime package id like `std/ono/list`.
 fn std_package_key(resolved_key: &str, written_import: &str) -> Option<String> {
     if let Some(rest) = written_import.strip_prefix("ono:") {
         if !rest.is_empty() && !rest.contains('/') {
-            return Some(format!("std/{rest}"));
+            return Some(format!("std/ono/{rest}"));
+        }
+    }
+    if let Some(rest) = written_import.strip_prefix("web:") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(format!("std/web/{rest}"));
+        }
+    }
+    if let Some(rest) = written_import.strip_prefix("nodejs:") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(format!("std/nodejs/{rest}"));
         }
     }
     if resolved_key.starts_with("std/") && !resolved_key.contains(".ono") {
         return Some(resolved_key.to_string());
     }
-    // Absolute path to `…/lib/std/list.ono`
+    // Absolute path under lib/std/{ono,nodejs,web}/…
     let path = Path::new(resolved_key);
     if path.extension().and_then(|s| s.to_str()) == Some("ono") {
-        if let (Some(stem), Some(parent)) = (path.file_stem(), path.parent()) {
-            if parent.file_name().and_then(|s| s.to_str()) == Some("std") {
-                return Some(format!("std/{}", stem.to_string_lossy()));
+        if let Some(rel) = crate::check::lib_relative_source(path) {
+            let s = rel.to_string_lossy();
+            if let Some(stem) = s.strip_suffix(".ono") {
+                if stem.starts_with("std/") {
+                    return Some(stem.to_string());
+                }
             }
         }
     }

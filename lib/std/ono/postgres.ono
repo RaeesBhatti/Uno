@@ -1,0 +1,667 @@
+// ono:postgres — PostgreSQL client in Ono over nodejs:net (binary TCP).
+// Protocol + results in Ono; only the socket is the net platform package.
+// Auth: SCRAM-SHA-256 via web:crypto (Web Crypto API; not a DB SDK).
+
+import "nodejs:net"
+import { type Conn, type NetError } from "nodejs:net"
+import "ono:bytes"
+import { type Bytes } from "ono:bytes"
+import "web:crypto"
+import { type CryptoError, CryptoError } from "web:crypto"
+import "ono:string"
+import "ono:int"
+import "ono:list"
+
+export type PgError =
+  | Net(NetError)
+  | Protocol(message: String)
+  | Auth(message: String)
+  | Sql(message: String)
+  | Crypto(message: String)
+
+/// Session: TCP conn + unread byte buffer (immutable updates).
+export type Client = Client(conn: Conn, buf: Bytes)
+
+export type Row = Row(cells: List<String>)
+
+export type QueryResult = QueryResult(
+  fields: List<String>,
+  rows: List<Row>,
+  commandTag: String,
+)
+
+export type ConnectOpts = ConnectOpts(
+  host: String,
+  port: Int,
+  user: String,
+  password: String,
+  database: String,
+)
+
+type WireMsg = WireMsg(tag: Int, body: Bytes)
+type Inbox = Inbox(client: Client, msg: WireMsg)
+
+/// TCP connect + startup + authentication until ReadyForQuery.
+export async function connect(opts: ConnectOpts): AsyncResult<Client, PgError> {
+  let sockRes = await net.connect(host: opts.host, port: opts.port)
+  return match sockRes {
+    Err(e) => Err(Net(e)),
+    Ok(sock) => {
+      let client = Client(conn: sock, buf: bytes.empty)
+      let client2 = try writeAll(client, data: buildStartup(user: opts.user, database: opts.database))
+      produce await authUntilReady(client: client2, opts: opts)
+    },
+  }
+}
+
+/// Simple Query protocol. Text-format cells.
+export async function query(
+  client: Client,
+  sql: String,
+): AsyncResult<QueryResult, PgError> {
+  let c1 = try writeAll(client, data: buildQuery(sql: sql))
+  return await collectResult(client: c1, fields: [], rows: [], tag: "")
+}
+
+export async function close(client: Client): AsyncResult<void, PgError> {
+  let term = bytes.concat(left: bytes.u8(of: 88), right: bytes.i32Be(of: 4))
+  let c1 = try writeAll(client, data: term)
+  try net.end(conn: c1.conn) |> mapNetR
+  return Ok(void)
+}
+
+// ── Auth ───────────────────────────────────────────────────────────────
+
+async function authUntilReady(
+  client: Client,
+  opts: ConnectOpts,
+): AsyncResult<Client, PgError> {
+  let inbox = try await readMsg(client)
+  return match inbox.msg.tag {
+    82 => await onAuth(client: inbox.client, opts: opts, body: inbox.msg.body),
+    69 => Err(Sql(message: errorFields(body: inbox.msg.body))),
+    other => Err(Protocol(message: "startup tag " + int.toString(of: other))),
+  }
+}
+
+async function onAuth(
+  client: Client,
+  opts: ConnectOpts,
+  body: Bytes,
+): AsyncResult<Client, PgError> {
+  let code = try i32(b: body, at: 0)
+  return match code {
+    0 => await drainUntilReady(client: client),
+    3 => {
+      let c1 = try writeAll(client: client, data: buildPassword(password: opts.password))
+      produce await authUntilReady(client: c1, opts: opts)
+    },
+    10 => await scramBegin(client: client, opts: opts, body: body),
+    other => Err(Auth(message: "unsupported auth " + int.toString(of: other))),
+  }
+}
+
+async function scramBegin(
+  client: Client,
+  opts: ConnectOpts,
+  body: Bytes,
+): AsyncResult<Client, PgError> {
+  let mechs = utf8Rest(b: body, from: 4)
+  if (contains(s: mechs, needle: "SCRAM-SHA-256") == 0) {
+    return Err(Auth(message: "no SCRAM-SHA-256 in: " + mechs))
+  }
+
+  let clientNonce = crypto.encodeBase64(of: crypto.randomBytes(n: 18))
+  let bare = "n=" + saslUser(user: opts.user) + ",r=" + clientNonce
+  let first = "n,," + bare
+  let c1 = try writeAll(client, data: buildSaslInitial(mechanism: "SCRAM-SHA-256", clientFirst: first))
+  return await scramContinue(client: c1, opts: opts, clientNonce: clientNonce, bare: bare)
+}
+
+async function scramContinue(
+  client: Client,
+  opts: ConnectOpts,
+  clientNonce: String,
+  bare: String,
+): AsyncResult<Client, PgError> {
+  let inbox = try await readMsg(client)
+  if (inbox.msg.tag == 69) {
+    return Err(Sql(message: errorFields(body: inbox.msg.body)))
+  }
+
+  if (inbox.msg.tag != 82) {
+    return Err(Protocol(message: "expected SASLContinue"))
+  }
+
+  let code = try i32(b: inbox.msg.body, at: 0)
+  if (code != 11) {
+    return Err(Auth(message: "want SASLContinue code 11, got " + int.toString(of: code)))
+  }
+
+  let serverFirst = utf8Rest(b: inbox.msg.body, from: 4)
+  let r = scramAttr(msg: serverFirst, key: "r")
+  let sB64 = scramAttr(msg: serverFirst, key: "s")
+  let iStr = scramAttr(msg: serverFirst, key: "i")
+  if (hasPrefix(s: r, prefix: clientNonce) == 0) {
+    return Err(Auth(message: "bad server nonce"))
+  }
+
+  let iterations = match int.fromString(of: iStr) {
+    Ok(n) => n,
+    Err(_) => 0,
+  }
+  if (iterations <= 0) {
+    return Err(Auth(message: "bad iteration count"))
+  }
+
+  let salt = try crypto.decodeBase64(of: sB64) |> mapCrypto
+  let saltedR = await crypto.pbkdf2Sha256(
+    password: bytes.fromUtf8(of: opts.password),
+    salt: salt,
+    iterations: iterations,
+    keyLen: 32,
+  )
+  let salted = try mapCrypto(r: saltedR)
+  let clientKeyR = await crypto.hmacSha256(
+    key: salted,
+    data: bytes.fromUtf8(of: "Client Key"),
+  )
+  let clientKey = try mapCrypto(r: clientKeyR)
+  let storedKeyR = await crypto.sha256(of: clientKey)
+  let storedKey = try mapCrypto(r: storedKeyR)
+  let withoutProof = "c=biws,r=" + r
+  let authMsg = bare + "," + serverFirst + "," + withoutProof
+  let clientSigR = await crypto.hmacSha256(
+    key: storedKey,
+    data: bytes.fromUtf8(of: authMsg),
+  )
+  let clientSig = try mapCrypto(r: clientSigR)
+  let proof = try crypto.xorBytes(left: clientKey, right: clientSig) |> mapCrypto
+  let clientFinal = withoutProof + ",p=" + crypto.encodeBase64(of: proof)
+  let c1 = try writeAll(client: inbox.client, data: buildSaslResponse(clientFinal: clientFinal))
+  return await scramAfterFinal(client: c1, opts: opts)
+}
+
+async function scramAfterFinal(
+  client: Client,
+  opts: ConnectOpts,
+): AsyncResult<Client, PgError> {
+  let inbox = try await readMsg(client)
+  if (inbox.msg.tag == 69) {
+    return Err(Sql(message: errorFields(body: inbox.msg.body)))
+  }
+
+  if (inbox.msg.tag != 82) {
+    return Err(Protocol(message: "expected auth after SCRAM client-final"))
+  }
+
+  let code = try i32(b: inbox.msg.body, at: 0)
+  // 12 = SASLFinal, 0 = AuthenticationOk
+  if (code == 12) {
+    return await authUntilReady(client: inbox.client, opts: opts)
+  }
+
+  if (code == 0) {
+    return await drainUntilReady(client: inbox.client)
+  }
+
+  return Err(Auth(message: "after SCRAM: code " + int.toString(of: code)))
+}
+
+async function drainUntilReady(client: Client): AsyncResult<Client, PgError> {
+  let inbox = try await readMsg(client)
+  return match inbox.msg.tag {
+    90 => Ok(inbox.client),
+    83 => await drainUntilReady(client: inbox.client),
+    75 => await drainUntilReady(client: inbox.client),
+    78 => await drainUntilReady(client: inbox.client),
+    82 => await drainUntilReady(client: inbox.client),
+    69 => Err(Sql(message: errorFields(body: inbox.msg.body))),
+    other => Err(Protocol(message: "drain tag " + int.toString(of: other))),
+  }
+}
+
+// ── Query ──────────────────────────────────────────────────────────────
+
+async function collectResult(
+  client: Client,
+  fields: List<String>,
+  rows: List<Row>,
+  tag: String,
+): AsyncResult<QueryResult, PgError> {
+  let inbox = try await readMsg(client)
+  return match inbox.msg.tag {
+    84 => {
+      let fs = parseFieldNames(body: inbox.msg.body)
+      produce await collectResult(client: inbox.client, fields: fs, rows: rows, tag: tag)
+    },
+    68 => {
+      let row = parseDataRow(body: inbox.msg.body)
+      produce await collectResult(
+        client: inbox.client,
+        fields,
+        rows: list.append(item: row, onto: rows),
+        tag,
+      )
+    },
+    67 => {
+      let t = cstr(b: inbox.msg.body, at: 0)
+      produce await collectResult(client: inbox.client, fields: fields, rows: rows, tag: t)
+    },
+    90 => Ok(QueryResult(fields, rows, commandTag: tag)),
+    110 => await collectResult(client: inbox.client, fields: fields, rows: rows, tag: tag),
+    73 => await collectResult(client: inbox.client, fields: fields, rows: rows, tag: tag),
+    78 => await collectResult(client: inbox.client, fields: fields, rows: rows, tag: tag),
+    69 => Err(Sql(message: errorFields(body: inbox.msg.body))),
+    other => Err(Protocol(message: "result tag " + int.toString(of: other))),
+  }
+}
+
+// ── Framing ────────────────────────────────────────────────────────────
+
+function writeAll(client: Client, data: Bytes): Result<Client, PgError> {
+  return match net.writeBytes(conn: client.conn, data) {
+    Ok(_) => Ok(client),
+    Err(e) => Err(Net(e)),
+  }
+}
+
+async function readMsg(client: Client): AsyncResult<Inbox, PgError> {
+  let c1 = try await fill(client: client, need: 5)
+  let tag = try u8(b: c1.buf, at: 0)
+  let len = try i32(b: c1.buf, at: 1)
+  if (len < 4) {
+    return Err(Protocol(message: "bad length"))
+  }
+
+  let total = match 1 + len | Ok(v) => v | Err(_) => 5
+  let c2 = try await fill(client: c1, need: total)
+  let body = bytes.slice(of: c2.buf, from: 5, to: total)
+  let rest = bytes.slice(of: c2.buf, from: total, to: bytes.length(of: c2.buf))
+  let next = Client(conn: c2.conn, buf: rest)
+  return Ok(Inbox(client: next, msg: WireMsg(tag, body)))
+}
+
+async function fill(client: Client, need: Int): AsyncResult<Client, PgError> {
+  if (bytes.length(of: client.buf) >= need) {
+    return Ok(client)
+  }
+
+  let chunkRes = await net.readBytes(conn: client.conn, max: 65536)
+  let chunkOpt = try match chunkRes {
+    Ok(v) => Ok(v),
+    Err(e) => Err(Net(e)),
+  }
+  return match chunkOpt {
+    None => Err(Protocol(message: "connection closed")),
+    Some(chunk) => {
+      let merged = bytes.concat(left: client.buf, right: chunk)
+      produce await fill(client: Client(conn: client.conn, buf: merged), need: need)
+    },
+  }
+}
+
+// ── Build frontend messages ────────────────────────────────────────────
+
+function cat(left: Bytes, right: Bytes): Bytes {
+  return bytes.concat(left: left, right: right)
+}
+
+function buildStartup(user: String, database: String): Bytes {
+  let body = cat(
+    left: bytes.i32Be(of: 196608),
+    right: cat(
+      left: cstrBytes(s: "user"),
+      right: cat(
+        left: cstrBytes(s: user),
+        right: cat(
+          left: cstrBytes(s: "database"),
+          right: cat(left: cstrBytes(s: database), right: bytes.u8(of: 0)),
+        ),
+      ),
+    ),
+  )
+  let len = match bytes.length(of: body) + 4 | Ok(v) => v | Err(_) => 0
+  return cat(left: bytes.i32Be(of: len), right: body)
+}
+
+function buildQuery(sql: String): Bytes {
+  let body = cstrBytes(s: sql)
+  let len = match bytes.length(of: body) + 4 | Ok(v) => v | Err(_) => 0
+  return cat(left: bytes.u8(of: 81), right: cat(left: bytes.i32Be(of: len), right: body))
+}
+
+function buildPassword(password: String): Bytes {
+  let body = cstrBytes(s: password)
+  let len = match bytes.length(of: body) + 4 | Ok(v) => v | Err(_) => 0
+  return cat(left: bytes.u8(of: 112), right: cat(left: bytes.i32Be(of: len), right: body))
+}
+
+function buildSaslInitial(mechanism: String, clientFirst: String): Bytes {
+  let mech = cstrBytes(s: mechanism)
+  let first = bytes.fromUtf8(of: clientFirst)
+  let firstLen = bytes.i32Be(of: bytes.length(of: first))
+  let body = cat(left: mech, right: cat(left: firstLen, right: first))
+  let len = match bytes.length(of: body) + 4 | Ok(v) => v | Err(_) => 0
+  return cat(left: bytes.u8(of: 112), right: cat(left: bytes.i32Be(of: len), right: body))
+}
+
+function buildSaslResponse(clientFinal: String): Bytes {
+  let body = bytes.fromUtf8(of: clientFinal)
+  let len = match bytes.length(of: body) + 4 | Ok(v) => v | Err(_) => 0
+  return cat(left: bytes.u8(of: 112), right: cat(left: bytes.i32Be(of: len), right: body))
+}
+
+function cstrBytes(s: String): Bytes {
+  return bytes.concat(left: bytes.fromUtf8(of: s), right: bytes.u8(of: 0))
+}
+
+// ── Parse backend ──────────────────────────────────────────────────────
+
+function parseFieldNames(body: Bytes): List<String> {
+  let n = match i16(b: body, at: 0) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  return parseFields(body, at: 2, left: n, acc: [])
+}
+
+function parseFields(
+  body: Bytes,
+  at: Int,
+  left: Int,
+  acc: List<String>,
+): List<String> {
+  if (left <= 0) {
+    return listReverse(xs: acc)
+  }
+
+  let name = cstr(b: body, at: at)
+  let nameLen = match string.length(of: name) + 1 | Ok(v) => v | Err(_) => 1
+  // name\0 + 18 bytes field meta
+  let mid = match at + nameLen | Ok(v) => v | Err(_) => at
+  let next = match mid + 18 | Ok(v) => v | Err(_) => mid
+  let left2 = match left - 1 | Ok(v) => v | Err(_) => 0
+  return parseFields(body: body, at: next, left: left2, acc: list.prepend(item: name, onto: acc))
+}
+
+function parseDataRow(body: Bytes): Row {
+  let n = match i16(b: body, at: 0) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  return Row(cells: parseCells(body, at: 2, left: n, acc: []))
+}
+
+function parseCells(
+  body: Bytes,
+  at: Int,
+  left: Int,
+  acc: List<String>,
+): List<String> {
+  if (left <= 0) {
+    return listReverse(xs: acc)
+  }
+
+  let len = match i32(b: body, at: at) {
+    Ok(v) => v,
+    Err(_) => -1,
+  }
+  let left2 = match left - 1 | Ok(v) => v | Err(_) => 0
+  if (len < 0) {
+    let next = match at + 4 | Ok(v) => v | Err(_) => at
+    return parseCells(body: body, at: next, left: left2, acc: list.prepend(item: "", onto: acc))
+  }
+
+  let start = match at + 4 | Ok(v) => v | Err(_) => at
+  let end = match start + len | Ok(v) => v | Err(_) => start
+  let cell = match bytes.toUtf8(of: bytes.slice(of: body, from: start, to: end)) {
+    Some(s) => s,
+    None => "",
+  }
+  return parseCells(body: body, at: end, left: left2, acc: list.prepend(item: cell, onto: acc))
+}
+
+function errorFields(body: Bytes): String {
+  return parseErr(body, at: 0, acc: "")
+}
+
+function parseErr(body: Bytes, at: Int, acc: String): String {
+  if (at >= bytes.length(of: body)) {
+    return acc
+  }
+
+  let code = match u8(b: body, at: at) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  if (code == 0) {
+    return acc
+  }
+
+  let next = match at + 1 | Ok(v) => v | Err(_) => at
+  let val = cstr(b: body, at: next)
+  let skip = match string.length(of: val) + 1 | Ok(v) => v | Err(_) => 1
+  let at2 = match next + skip | Ok(v) => v | Err(_) => next
+  let piece = match code {
+    77 => val, // M message
+    67 => "[" + val + "] ", // C sqlstate
+    _ => "",
+  }
+  return parseErr(body, at: at2, acc: acc + piece)
+}
+
+// ── Byte helpers ───────────────────────────────────────────────────────
+
+function i32(b: Bytes, at: Int): Result<Int, PgError> {
+  return match bytes.readI32Be(of: b, at) {
+    Ok(n) => Ok(n),
+    Err(_) => Err(Protocol(message: "i32 OOB")),
+  }
+}
+
+function i16(b: Bytes, at: Int): Result<Int, PgError> {
+  return match bytes.readI16Be(of: b, at) {
+    Ok(n) => Ok(n),
+    Err(_) => Err(Protocol(message: "i16 OOB")),
+  }
+}
+
+function u8(b: Bytes, at: Int): Result<Int, PgError> {
+  return match bytes.readU8(of: b, at) {
+    Ok(n) => Ok(n),
+    Err(_) => Err(Protocol(message: "u8 OOB")),
+  }
+}
+
+function cstr(b: Bytes, at: Int): String {
+  return cstrGo(b: b, start: at, i: at)
+}
+
+function cstrGo(b: Bytes, start: Int, i: Int): String {
+  if (i >= bytes.length(of: b)) {
+    return match bytes.toUtf8(of: bytes.slice(of: b, from: start, to: i)) {
+      Some(s) => s,
+      None => "",
+    }
+  }
+
+  return match bytes.readU8(of: b, at: i) {
+    Ok(0) => match bytes.toUtf8(of: bytes.slice(of: b, from: start, to: i)) {
+      Some(s) => s,
+      None => "",
+    },
+    Ok(_) => {
+      let j = match i + 1 | Ok(v) => v | Err(_) => i
+      produce cstrGo(b: b, start: start, i: j)
+    },
+    Err(_) => "",
+  }
+}
+
+function utf8Rest(b: Bytes, from: Int): String {
+  return match bytes.toUtf8(of: bytes.slice(of: b, from, to: bytes.length(of: b))) {
+    Some(s) => s,
+    None => "",
+  }
+}
+
+// ── SCRAM / string utils ───────────────────────────────────────────────
+
+function saslUser(user: String): String {
+  // Escape = and , per RFC 5802
+  return replace2(
+    s: replace2(s: user, from: "=", to: "=3D"),
+    from: ",",
+    to: "=2C",
+  )
+}
+
+function scramAttr(msg: String, key: String): String {
+  return scramFind(msg: msg, prefix: key + "=", from: 0)
+}
+
+function scramFind(msg: String, prefix: String, from: Int): String {
+  let len = string.length(of: msg)
+  if (from >= len) {
+    return ""
+  }
+
+  let rest = string.slice(of: msg, from: from, to: len)
+  if (hasPrefix(s: rest, prefix: prefix) == 1) {
+    let start = match from + string.length(of: prefix) | Ok(v) => v | Err(_) => from
+    return takeUntilComma(s: msg, from: start)
+  }
+
+  let comma = indexOfChar(s: msg, ch: ",", from: from)
+  if (comma < 0) {
+    return ""
+  }
+
+  let next = match comma + 1 | Ok(v) => v | Err(_) => len
+  return scramFind(msg: msg, prefix: prefix, from: next)
+}
+
+function takeUntilComma(s: String, from: Int): String {
+  let comma = indexOfChar(s: s, ch: ",", from: from)
+  let to = if (comma < 0) {
+    produce string.length(of: s)
+  } else {
+    produce comma
+  }
+  return string.slice(of: s, from: from, to: to)
+}
+
+function indexOfChar(s: String, ch: String, from: Int): Int {
+  return indexGo(s: s, ch: ch, i: from, len: string.length(of: s))
+}
+
+function indexGo(s: String, ch: String, i: Int, len: Int): Int {
+  if (i >= len) {
+    return -1
+  }
+
+  let next = match i + 1 | Ok(v) => v | Err(_) => len
+  let c = string.slice(of: s, from: i, to: next)
+  if (c == ch) {
+    return i
+  }
+
+  return indexGo(s: s, ch: ch, i: next, len: len)
+}
+
+function hasPrefix(s: String, prefix: String): Int {
+  let n = string.length(of: prefix)
+  if (string.length(of: s) < n) {
+    return 0
+  }
+
+  if (string.slice(of: s, from: 0, to: n) == prefix) {
+    return 1
+  }
+
+  return 0
+}
+
+function contains(s: String, needle: String): Int {
+  return containsGo(s: s, needle: needle, i: 0)
+}
+
+function containsGo(s: String, needle: String, i: Int): Int {
+  let n = string.length(of: needle)
+  let len = string.length(of: s)
+  if (i > len) {
+    return 0
+  }
+
+  let rest = match len - i | Ok(v) => v | Err(_) => 0
+  if (rest < n) {
+    return 0
+  }
+
+  let to = match i + n | Ok(v) => v | Err(_) => i
+  if (string.slice(of: s, from: i, to: to) == needle) {
+    return 1
+  }
+
+  let next = match i + 1 | Ok(v) => v | Err(_) => len
+  return containsGo(s: s, needle: needle, i: next)
+}
+
+function replace2(s: String, from: String, to: String): String {
+  return replaceGo(s: s, from: from, to: to, i: 0, acc: "")
+}
+
+function replaceGo(s: String, from: String, to: String, i: Int, acc: String): String {
+  let len = string.length(of: s)
+  let fl = string.length(of: from)
+  if (i >= len) {
+    return acc
+  }
+
+  let rest = match len - i | Ok(v) => v | Err(_) => 0
+  if (rest >= fl) {
+    let end = match i + fl | Ok(v) => v | Err(_) => i
+    if (string.slice(of: s, from: i, to: end) == from) {
+      return replaceGo(s: s, from: from, to: to, i: end, acc: acc + to)
+    }
+  }
+
+  let next = match i + 1 | Ok(v) => v | Err(_) => len
+  let ch = string.slice(of: s, from: i, to: next)
+  return replaceGo(s: s, from: from, to: to, i: next, acc: acc + ch)
+}
+
+function listReverse(xs: List<String>): List<String> {
+  return list.reverse(of: xs)
+}
+
+// ── Error maps ─────────────────────────────────────────────────────────
+
+function mapNet(r: Result<Conn, NetError>): Result<Conn, PgError> {
+  return match r {
+    Ok(v) => Ok(v),
+    Err(e) => Err(Net(e)),
+  }
+}
+
+function mapNetOpt(r: Result<Option<Bytes>, NetError>): Result<Option<Bytes>, PgError> {
+  return match r {
+    Ok(v) => Ok(v),
+    Err(e) => Err(Net(e)),
+  }
+}
+
+function mapNetR(r: Result<void, NetError>): Result<void, PgError> {
+  return match r {
+    Ok(_) => Ok(void),
+    Err(e) => Err(Net(e)),
+  }
+}
+
+function mapCrypto(r: Result<Bytes, CryptoError>): Result<Bytes, PgError> {
+  return match r {
+    Ok(v) => Ok(v),
+    Err(CryptoError(message)) => Err(Crypto(message)),
+  }
+}

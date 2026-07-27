@@ -782,7 +782,7 @@ fn multi_file_import_diagnostics_across_open_buffers() {
 
 #[test]
 fn definition_jumps_to_module_export() {
-    // `list.map` → definition of `map` in lib/std/list.ono
+    // `list.map` → definition of `map` in lib/std/ono/list.ono
     let src = r#"import "ono:list"
 
 function main(): Int {
@@ -807,7 +807,7 @@ function main(): Int {
     let loc =
         super::analysis::definition_in_workspace(None, &doc, pos).expect("definition of list.map");
     assert!(
-        loc.uri.contains("list.ono") || loc.uri.contains("std/list"),
+        loc.uri.contains("list.ono") || loc.uri.contains("std/ono/list"),
         "expected jump into list.ono, got {}",
         loc.uri
     );

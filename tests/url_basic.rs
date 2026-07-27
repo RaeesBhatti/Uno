@@ -39,23 +39,23 @@ fn tmp_out(label: &str) -> PathBuf {
 
 #[test]
 fn lib_url_typechecks() {
-    let path = root().join("lib/std/url.ono");
+    let path = root().join("lib/std/ono/url.ono");
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
         code, 0,
-        "lib/std/url.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
+        "lib/std/ono/url.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
 #[test]
 fn lib_url_modules_typecheck_individually() {
     for rel in [
-        "lib/std/url/percent.ono",
-        "lib/std/url/host.ono",
-        "lib/std/url.ono",
-        "lib/std/urlpattern/tokenize.ono",
-        "lib/std/urlpattern/parts.ono",
-        "lib/std/urlpattern.ono",
+        "lib/std/ono/url/percent.ono",
+        "lib/std/ono/url/host.ono",
+        "lib/std/ono/url.ono",
+        "lib/std/ono/urlpattern/tokenize.ono",
+        "lib/std/ono/urlpattern/parts.ono",
+        "lib/std/ono/urlpattern.ono",
     ] {
         let path = root().join(rel);
         let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);

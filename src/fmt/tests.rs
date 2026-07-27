@@ -1474,8 +1474,8 @@ fn jsx_surface_preserved_on_format() {
     // R-JSX: AST is desugared `ui.el` calls, but the formatter re-emits surface
     // JSX. Invented string carriers (tag/attr names) must not corrupt print.
     let src = r#"
-import "ono:ui"
-import { type VNode, type Prop, Prop } from "ono:ui"
+import "web:ui"
+import { type VNode, type Prop, Prop } from "web:ui"
 
 function row(cls: String, mark: String): VNode {
   return (

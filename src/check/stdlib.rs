@@ -187,7 +187,7 @@ pub fn install_prelude(
         TypeBinding {
             kind: TypeBindingKind::Adt,
             generics: vec![],
-            home_module: "std/core".into(),
+            home_module: "std/ono/core".into(),
             underlying: None,
             subset: None,
         },
@@ -197,7 +197,7 @@ pub fn install_prelude(
             name.into(),
             CtorBinding {
                 type_name: "ArithError".into(),
-                home_module: "std/core".into(),
+                home_module: "std/ono/core".into(),
                 generics: vec![],
                 kind: CtorBindingKind::Nullary,
                 result: arith_err.clone(),

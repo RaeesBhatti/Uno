@@ -29,8 +29,8 @@ fn root() -> PathBuf {
 #[test]
 fn jsx_smoke_typechecks_and_renders() {
     let src = r#"
-import "ono:ui"
-import { type Prop, Prop } from "ono:ui"
+import "web:ui"
+import { type Prop, Prop } from "web:ui"
 
 export function main(): String {
   let tree = <div class="hi" data-x="1">{"Hello"}</div>

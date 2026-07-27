@@ -1,0 +1,269 @@
+// web:ui — virtual DOM nodes for JSX desugar + HTML rendering + browser apps.
+//
+// JSX lowers to:
+//   <div class="x">{"hi"}</div>  →  ui.el(tag: "div", props: […], children: […])
+//   <TodoItem todo={t} />            →  todoItem(todo: t)  (PascalCase → camelCase)
+//   <>…</>                           →  ui.frag(children: […])
+//
+// Children are nested tags or `{ expr }` only (no raw text between tags).
+//
+// Interactivity (R-UI-APP): pure `view` + `update`; mutable model only in the
+// DOM shim. Wire events with `data-action` / `data-payload` attributes, then
+// `decode: (UiEvent) => Option<Msg>` into app messages.
+
+import "ono:string"
+
+export type Prop = Prop(name: String, value: String)
+
+export type VNode =
+  // Field is `name` (not `tag`) so the runtime ADT discriminant is not overwritten.
+  | El(name: String, props: List<Prop>, children: List<VNode>)
+  | Text(String)
+  | Frag(children: List<VNode>)
+
+/// Browser event delivered by `startApp` (from `data-action` / `data-payload`).
+export type UiEvent =
+  | Click(action: String, payload: String)
+  | Input(action: String, payload: String, value: String)
+  | Submit(action: String, payload: String, value: String)
+
+extern "./ui_dom_shim.mjs" {
+  // Host owns: query root, listeners, `innerHTML`, mutable model cell, focus restore.
+  // Ono owns: DOM kind → UiEvent → decode → update (`step` below).
+  // `skipFirstPaint`: true when the root already holds SSR HTML (resumability).
+  function startApp as rawStartApp<Model>(
+    root: String,
+    initial: Model,
+    viewHtml: (Model) => String,
+    step: (Model, String, String, String, String) => Option<Model>,
+    skipFirstPaint: Bool,
+  ): void
+  // Validate names; throw (Ono panic) if unsafe — never emit unescaped injection.
+  function requireSafeTagName(of: String): void
+  function requireSafeAttrName(of: String): void
+}
+
+/// Host element (lowercase JSX tags).
+export function el(tag: String, props: List<Prop>, children: List<VNode>): VNode {
+  return El(name: tag, props, children)
+}
+
+/// Text node (string holes and literal text).
+export function text(of: String): VNode {
+  return Text(of)
+}
+
+/// Fragment `<>…</>`.
+export function frag(children: List<VNode>): VNode {
+  return Frag(children)
+}
+
+/// Render a tree to an HTML string (no DOM). Safe for SSR / CLI demos.
+export function renderHtml(node: VNode): String {
+  return match node {
+    Text(s) => escapeHtml(s),
+    Frag(children: cs) => renderChildren(cs),
+    El(name, props, children) => renderEl(name, props, children),
+  }
+}
+
+/// Apply one browser event: map wire kind → `UiEvent` → `decode` → `update`.
+/// Returns `None` when the kind is unknown or `decode` rejects the event.
+///
+/// `kind` is the host wire string: `"click"` | `"input"` | `"submit"`.
+export function applyDomEvent<Model, Msg>(
+  model: Model,
+  kind: String,
+  action: String,
+  payload: String,
+  value: String,
+  decode: (UiEvent) => Option<Msg>,
+  update: (Model, Msg) => Model,
+): Option<Model> {
+  let event: Option<UiEvent> = match kind {
+    "click" => Some(Click(action: action, payload: payload)),
+    "input" => Some(Input(action: action, payload: payload, value: value)),
+    "submit" => Some(Submit(action: action, payload: payload, value: value)),
+    _ => None,
+  }
+
+  return match event {
+    None => None,
+    Some(ev) => match decode(ev) {
+      None => None,
+      Some(msg) => Some(update(model, msg)),
+    },
+  }
+}
+
+/// Mount an interactive app at `root` (CSS selector). Mutable model is held only
+/// in the browser shim (§9.2). TEA step logic lives here; the shim only does DOM I/O.
+///
+/// Event protocol on the rendered HTML:
+/// - `[data-action]` click → `Click(action, payload)` (`data-payload` optional)
+/// - `input`/`textarea` with `[data-action]` → `Input(action, payload, value)`
+/// - `form[data-action]` submit → `Submit(action, payload, value)`
+///
+/// Prefer `web:app` `resume` for SSR + resumable boot. This entry always paints
+/// once from `initial` (CSR).
+export function startApp<Model, Msg>(
+  root: String,
+  initial: Model,
+  view: (Model) => VNode,
+  update: (Model, Msg) => Model,
+  decode: (UiEvent) => Option<Msg>,
+): void {
+  let viewHtml = (m: Model) => renderHtml(node: view(m))
+  let step = (
+    m: Model,
+    kind: String,
+    action: String,
+    payload: String,
+    value: String,
+  ) => applyDomEvent(
+    model: m,
+    kind: kind,
+    action: action,
+    payload: payload,
+    value: value,
+    decode: decode,
+    update: update,
+  )
+  let skipFirstPaint = false
+  rawStartApp(root, initial, viewHtml, step, skipFirstPaint)
+
+  return void
+}
+
+/// Like `startApp`, but when `skipFirstPaint` is true the existing DOM under
+/// `root` is kept until the first message (SSR resume — R-APP-RESUME).
+export function startAppResumed<Model, Msg>(
+  root: String,
+  initial: Model,
+  view: (Model) => VNode,
+  update: (Model, Msg) => Model,
+  decode: (UiEvent) => Option<Msg>,
+  skipFirstPaint: Bool,
+): void {
+  let viewHtml = (m: Model) => renderHtml(node: view(m))
+  let step = (
+    m: Model,
+    kind: String,
+    action: String,
+    payload: String,
+    value: String,
+  ) => applyDomEvent(
+    model: m,
+    kind: kind,
+    action: action,
+    payload: payload,
+    value: value,
+    decode: decode,
+    update: update,
+  )
+  rawStartApp(root, initial, viewHtml, step, skipFirstPaint)
+
+  return void
+}
+
+function renderEl(name: String, props: List<Prop>, children: List<VNode>): String {
+  requireSafeTagName(of: name)
+
+  return match name {
+    "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => "<" + name + renderProps(
+      props,
+    ) + " />",
+    // script/style are raw-text elements: do not HTML-entity-escape body (JSON/JS/CSS
+    // must round-trip). Only break `</script` / `</style` sequences.
+    "script" | "style" => "<" + name + renderProps(props) + ">" + renderRawTextChildren(cs: children) + "</" + name + ">",
+    _ => "<" + name + renderProps(props) + ">" + renderChildren(cs: children) + "</" + name + ">",
+  }
+}
+
+function renderChildren(cs: List<VNode>): String {
+  return match cs | [] => "" | [h, ...rest] => renderHtml(node: h) + renderChildren(cs: rest)
+}
+
+/// Children of raw-text elements (`script` / `style`): text is breakout-escaped only.
+/// Nested non-`Text` children are rejected (invalid state for raw-text elements).
+function renderRawTextChildren(cs: List<VNode>): String {
+  return match cs {
+    [] => "",
+    [Text(s), ...rest] => escapeRawText(s: s) + renderRawTextChildren(cs: rest),
+    [El(_, _, _), ..._] => panic("ui.renderHtml: script/style children must be text only"),
+    [Frag(_), ..._] => panic("ui.renderHtml: script/style children must be text only"),
+    _ => panic("ui.renderHtml: script/style children must be text only"),
+  }
+}
+
+/// Prevent `</script` / `</style` from closing the element during HTML parse.
+function escapeRawText(s: String): String {
+  return match replaceCloseAngleSlash(s, from: 0, acc: "") {
+    Ok(out) => out,
+    Err(_) => panic("ui.renderHtml: escape failed (arithmetic)"),
+  }
+}
+
+function replaceCloseAngleSlash(s: String, from: Int, acc: String): Result<String, ArithError> {
+  let len = string.length(of: s)
+  if (from >= len) {
+    return Ok(acc)
+  }
+
+  let restLen = match len - from | Ok(v) => v | Err(_) => 0
+  if (restLen >= 2) {
+    let two = string.slice(of: s, from, to: match from + 2 | Ok(v) => v | Err(_) => from)
+    if (two == "</") {
+      let next = try from + 1
+      return replaceCloseAngleSlash(s, from: next, acc: acc + "<\\/")
+    }
+  }
+
+  let next = try from + 1
+  let ch = string.slice(of: s, from, to: next)
+
+  return replaceCloseAngleSlash(s, from: next, acc: acc + ch)
+}
+
+function renderProps(props: List<Prop>): String {
+  return match props {
+    [] => "",
+    [Prop(name, value), ...rest] => {
+      requireSafeAttrName(of: name)
+      produce " " + name + "=\"" + escapeAttr(s: value) + "\"" + renderProps(props: rest)
+    },
+    // List exhaust: rest after head always covered; keep wildcard for checker.
+    _ => "",
+  }
+}
+
+function escapeHtml(s: String): String {
+  return match escapeFrom(s, from: 0, acc: "") {
+    Ok(out) => out,
+    Err(_) => panic("ui.renderHtml: escape failed (arithmetic)"),
+  }
+}
+
+function escapeAttr(s: String): String {
+  return escapeHtml(s)
+}
+
+function escapeFrom(s: String, from: Int, acc: String): Result<String, ArithError> {
+  let len = string.length(of: s)
+  if (from >= len) {
+    return Ok(acc)
+  }
+
+  let next = try from + 1
+  let ch = string.slice(of: s, from, to: next)
+  let piece = match ch {
+    "&" => "&amp;",
+    "<" => "&lt;",
+    ">" => "&gt;",
+    "\"" => "&quot;",
+    "'" => "&#39;",
+    other => other,
+  }
+
+  return escapeFrom(s, from: next, acc: acc + piece)
+}

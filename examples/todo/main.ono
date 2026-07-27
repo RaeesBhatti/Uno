@@ -1,4 +1,4 @@
-// Todo — pure TEA on `ono:app` (SSR + resumable client boot).
+// Todo — pure TEA on `web:app` (SSR + resumable client boot).
 //
 //   ono build examples/todo/main.ono --out examples/todo/dist
 //
@@ -9,9 +9,9 @@
 // Live CSR from empty shell (examples/todo/index.html):
 //   cd examples/todo && python3 -m http.server 8766
 
-import "ono:ui"
-import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit } from "ono:ui"
-import "ono:app"
+import "web:ui"
+import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit } from "web:ui"
+import "web:app"
 import "ono:list"
 import { Keep, Drop } from "ono:core"
 import "ono:string"
@@ -182,7 +182,7 @@ export function boot(root: String): void {
 }
 
 /// Full HTML document for this app. Chrome (viewport, title, styles) is JSX
-/// here; `ono:app` only supplies the resume mount fragment.
+/// here; `web:app` only supplies the resume mount fragment.
 export function renderSsr(model: Model): String {
   // DOCTYPE is not an element — prefix the rendered tree.
   return "<!DOCTYPE html>\n" + ui.renderHtml(node: document(model: model))

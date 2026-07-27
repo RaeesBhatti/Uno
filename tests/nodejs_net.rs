@@ -1,7 +1,7 @@
-//! nodejs/net platform package — real TCP round-trip after `ono build`.
+//! std/nodejs/net platform package — real TCP round-trip after `ono build`.
 //!
 //! Authority: R-NODEJS-1 / `.context/ono-nodejs-net/COORDINATION.md`.
-//! Builds `lib/nodejs/net.ono` (via the echo example graph) and exercises
+//! Builds `lib/std/nodejs/net.ono` (via the echo example graph) and exercises
 //! listen / onData / write / end / close over a real localhost socket.
 
 use std::ffi::OsString;
@@ -41,11 +41,11 @@ fn tmp_out(label: &str) -> PathBuf {
 
 #[test]
 fn lib_nodejs_net_typechecks() {
-    let path = root().join("lib/nodejs/net.ono");
+    let path = root().join("lib/std/nodejs/net.ono");
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
         code, 0,
-        "lib/nodejs/net.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
+        "lib/std/nodejs/net.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
@@ -69,15 +69,15 @@ fn echo_server_builds_with_nested_net_and_shim() {
         out.join("main.mjs").display()
     );
     assert!(
-        out.join("nodejs/net.mjs").is_file(),
-        "platform module must nest under out/nodejs/net.mjs"
+        out.join("std/nodejs/net.mjs").is_file(),
+        "platform module must nest under out/std/nodejs/net.mjs"
     );
     assert!(
-        out.join("nodejs/net_shim.mjs").is_file(),
+        out.join("std/nodejs/net_shim.mjs").is_file(),
         "sibling shim net_shim.mjs must be copied next to emitted net.mjs"
     );
     // Emitted product must not be overwritten by a same-named source mjs.
-    let emitted = std::fs::read_to_string(out.join("nodejs/net.mjs")).unwrap();
+    let emitted = std::fs::read_to_string(out.join("std/nodejs/net.mjs")).unwrap();
     assert!(
         emitted.contains("rawListen") || emitted.contains("net_shim"),
         "emitted net.mjs should be Ono wrappers, got:\n{emitted}"
@@ -96,7 +96,7 @@ fn nodejs_net_tcp_echo_roundtrip() {
     ]);
     assert_eq!(code, 0, "build failed\nstdout: {stdout}\nstderr: {stderr}");
 
-    let net_mjs = out.join("nodejs/net.mjs");
+    let net_mjs = out.join("std/nodejs/net.mjs");
     assert!(net_mjs.is_file(), "missing {}", net_mjs.display());
 
     // Drive the emitted package from Node: real TCP, port 0, echo once, close.
@@ -111,7 +111,7 @@ import * as onoNet from {net_url:?};
 
 const payload = "hello-ono-net";
 
-const listenResult = onoNet.listen(0, (conn) => {{
+const listenResult = await onoNet.listen(0, (conn) => {{
   onoNet.onData(conn, (chunk) => {{
     const w = onoNet.write(conn, chunk);
     if (!w || w.tag !== "Ok") {{
@@ -205,7 +205,7 @@ fn nodejs_net_pull_read_roundtrip() {
     ]);
     assert_eq!(code, 0, "build failed\nstdout: {stdout}\nstderr: {stderr}");
 
-    let net_mjs = out.join("nodejs/net.mjs");
+    let net_mjs = out.join("std/nodejs/net.mjs");
     let driver = out.join("_pull_read_roundtrip.mjs");
     let net_url = path_to_file_url(&net_mjs);
     std::fs::write(
@@ -217,7 +217,7 @@ import * as onoNet from {net_url:?};
 
 const payload = "pull-read-chunk";
 
-const listenResult = onoNet.listen(0, async (conn) => {{
+const listenResult = await onoNet.listen(0, async (conn) => {{
   const r = await onoNet.read(conn, 65536);
   if (!r || r.tag !== "Ok") {{
     console.error("read failed", r);

@@ -636,13 +636,13 @@ fn type_dirty_parse_clean_fmt_may_format_r_m7_2() {
 fn stdlib_export_alignment_still_holds() {
     // Pure std packages are lib/std/*.ono; exports live there.
     let pairs = [
-        ("std/list", &["map", "filter", "fold", "length", "find"][..]),
-        ("std/result", &["map", "mapErr"][..]),
-        ("std/asyncresult", &["map", "mapErr"][..]),
-        ("std/uint", &["fromInt", "from", "toInt"][..]),
-        ("std/bytes", &["empty", "length", "concat"][..]),
-        ("std/u8", &["fromInt", "toInt"][..]),
-        ("std/refine", &["intInRange", "uintInRange"][..]),
+        ("std/ono/list", &["map", "filter", "fold", "length", "find"][..]),
+        ("std/ono/result", &["map", "mapErr"][..]),
+        ("std/ono/asyncresult", &["map", "mapErr"][..]),
+        ("std/ono/uint", &["fromInt", "from", "toInt"][..]),
+        ("std/ono/bytes", &["empty", "length", "concat"][..]),
+        ("std/ono/u8", &["fromInt", "toInt"][..]),
+        ("std/ono/refine", &["intInRange", "uintInRange"][..]),
     ];
     for (mod_path, names) in pairs {
         let file = root().join("lib").join(format!("{mod_path}.ono"));

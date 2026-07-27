@@ -28,7 +28,7 @@ pub type ArithOpTargets = HashMap<(u32, u32), ArithOpTarget>;
 /// Where to call the resolved operator function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArithOpTarget {
-    /// Home module path of the winning export (`std/int`, user path, …).
+    /// Home module path of the winning export (`std/ono/int`, user path, …).
     pub module_path: String,
     /// Function name (`add`, `eq`, `lt`, …).
     pub method: String,
@@ -90,18 +90,18 @@ pub(crate) fn intrinsic_op_overloads() -> Vec<IntrinsicOverload> {
         left: String,
         right: Some(String),
         ret: String,
-        home: "std/string",
+        home: "std/ono/string",
     });
 
     // ── Numeric arithmetic ─────────────────────────────────────────────
     let carriers: &[(&str, Type)] = &[
-        ("std/int", Int),
-        ("std/uint", UInt),
-        ("std/float", Float),
-        ("std/u8", U8),
-        ("std/u16", U16),
-        ("std/u32", U32),
-        ("std/i32", I32),
+        ("std/ono/int", Int),
+        ("std/ono/uint", UInt),
+        ("std/ono/float", Float),
+        ("std/ono/u8", U8),
+        ("std/ono/u16", U16),
+        ("std/ono/u32", U32),
+        ("std/ono/i32", I32),
     ];
     for (home, ty) in carriers {
         for method in ["add", "sub", "mul", "div", "rem"] {
@@ -130,14 +130,14 @@ pub(crate) fn intrinsic_op_overloads() -> Vec<IntrinsicOverload> {
                 left: fw.clone(),
                 right: Some(Int),
                 ret: Type::arith_result(Int),
-                home: "std/int",
+                home: "std/ono/int",
             });
             out.push(IntrinsicOverload {
                 method,
                 left: Int,
                 right: Some(fw.clone()),
                 ret: Type::arith_result(Int),
-                home: "std/int",
+                home: "std/ono/int",
             });
         }
         for a in fixed {
@@ -150,7 +150,7 @@ pub(crate) fn intrinsic_op_overloads() -> Vec<IntrinsicOverload> {
                     left: a.clone(),
                     right: Some(b.clone()),
                     ret: Type::arith_result(Int),
-                    home: "std/int",
+                    home: "std/ono/int",
                 });
             }
         }
@@ -158,15 +158,15 @@ pub(crate) fn intrinsic_op_overloads() -> Vec<IntrinsicOverload> {
 
     // ── Equality (`eq` → Bool) ─────────────────────────────────────────
     let eq_homes: &[(&str, Type)] = &[
-        ("std/bool", Bool),
-        ("std/int", Int),
-        ("std/uint", UInt),
-        ("std/float", Float),
-        ("std/string", String),
-        ("std/u8", U8),
-        ("std/u16", U16),
-        ("std/u32", U32),
-        ("std/i32", I32),
+        ("std/ono/bool", Bool),
+        ("std/ono/int", Int),
+        ("std/ono/uint", UInt),
+        ("std/ono/float", Float),
+        ("std/ono/string", String),
+        ("std/ono/u8", U8),
+        ("std/ono/u16", U16),
+        ("std/ono/u32", U32),
+        ("std/ono/i32", I32),
     ];
     for (home, ty) in eq_homes {
         out.push(IntrinsicOverload {
@@ -177,21 +177,21 @@ pub(crate) fn intrinsic_op_overloads() -> Vec<IntrinsicOverload> {
             home,
         });
     }
-    // Cross fixed-width / Int equality (widened compare), owned by std/int.
+    // Cross fixed-width / Int equality (widened compare), owned by std/ono/int.
     for fw in fixed {
         out.push(IntrinsicOverload {
             method: "eq",
             left: fw.clone(),
             right: Some(Int),
             ret: Bool,
-            home: "std/int",
+            home: "std/ono/int",
         });
         out.push(IntrinsicOverload {
             method: "eq",
             left: Int,
             right: Some(fw.clone()),
             ret: Bool,
-            home: "std/int",
+            home: "std/ono/int",
         });
     }
     for a in fixed {
@@ -204,21 +204,21 @@ pub(crate) fn intrinsic_op_overloads() -> Vec<IntrinsicOverload> {
                 left: a.clone(),
                 right: Some(b.clone()),
                 ret: Bool,
-                home: "std/int",
+                home: "std/ono/int",
             });
         }
     }
 
     // ── Ordering (`lt`/`le`/`gt`/`ge` → Bool) ──────────────────────────
     let ord_homes: &[(&str, Type)] = &[
-        ("std/int", Int),
-        ("std/uint", UInt),
-        ("std/float", Float),
-        ("std/string", String),
-        ("std/u8", U8),
-        ("std/u16", U16),
-        ("std/u32", U32),
-        ("std/i32", I32),
+        ("std/ono/int", Int),
+        ("std/ono/uint", UInt),
+        ("std/ono/float", Float),
+        ("std/ono/string", String),
+        ("std/ono/u8", U8),
+        ("std/ono/u16", U16),
+        ("std/ono/u32", U32),
+        ("std/ono/i32", I32),
     ];
     for (home, ty) in ord_homes {
         for method in ["lt", "le", "gt", "ge"] {
@@ -238,14 +238,14 @@ pub(crate) fn intrinsic_op_overloads() -> Vec<IntrinsicOverload> {
                 left: fw.clone(),
                 right: Some(Int),
                 ret: Bool,
-                home: "std/int",
+                home: "std/ono/int",
             });
             out.push(IntrinsicOverload {
                 method,
                 left: Int,
                 right: Some(fw.clone()),
                 ret: Bool,
-                home: "std/int",
+                home: "std/ono/int",
             });
         }
         for a in fixed {
@@ -258,7 +258,7 @@ pub(crate) fn intrinsic_op_overloads() -> Vec<IntrinsicOverload> {
                     left: a.clone(),
                     right: Some(b.clone()),
                     ret: Bool,
-                    home: "std/int",
+                    home: "std/ono/int",
                 });
             }
         }

@@ -1096,7 +1096,7 @@ function f(x: Int): Int {
 
 #[test]
 fn self_equation_abstract_is_opaque_brand() {
-    // `type T = T` is a legal opaque brand (lib/std/json.ono `JsonValue`).
+    // `type T = T` is a legal opaque brand (lib/std/ono/json.ono `JsonValue`).
     check_ok(
         r#"
 export type JsonValue = JsonValue

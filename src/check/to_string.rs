@@ -2,7 +2,7 @@
 //!
 //! An untagged template hole of type `T` is legal only when the module that
 //! owns `T` defines `toString(of: T): String`:
-//! - Language scalars / fixed-width carriers → companion package (`std/int`, …)
+//! - Language scalars / fixed-width carriers → companion package (`std/ono/int`, …)
 //! - Named types (ADT / abstract) → the type's home module
 //!
 //! Resolution is **type-directed** on Home(T): every export/local named
@@ -20,7 +20,7 @@ pub type TemplateToStrings = HashMap<u32, TemplateToString>;
 /// Where to call `toString` for one untagged template hole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateToString {
-    /// Module path key (`std/int`, `std/option`, user path key, …).
+    /// Module path key (`std/ono/int`, `std/ono/option`, user path key, …).
     pub module_path: String,
     /// True when `toString` is defined in the module being checked (bare call).
     pub local: bool,
@@ -33,15 +33,15 @@ pub struct TemplateToString {
 /// functions, `void`, free vars after pruning, …).
 pub fn companion_module(ty: &Type, current_home: &str) -> Option<String> {
     match ty {
-        Type::Bool => Some("std/bool".into()),
-        Type::Int => Some("std/int".into()),
-        Type::UInt => Some("std/uint".into()),
-        Type::Float => Some("std/float".into()),
-        Type::String => Some("std/string".into()),
-        Type::U8 => Some("std/u8".into()),
-        Type::U16 => Some("std/u16".into()),
-        Type::U32 => Some("std/u32".into()),
-        Type::I32 => Some("std/i32".into()),
+        Type::Bool => Some("std/ono/bool".into()),
+        Type::Int => Some("std/ono/int".into()),
+        Type::UInt => Some("std/ono/uint".into()),
+        Type::Float => Some("std/ono/float".into()),
+        Type::String => Some("std/ono/string".into()),
+        Type::U8 => Some("std/ono/u8".into()),
+        Type::U16 => Some("std/ono/u16".into()),
+        Type::U32 => Some("std/ono/u32".into()),
+        Type::I32 => Some("std/ono/i32".into()),
         Type::Named { module, .. } => {
             if module.is_empty() {
                 Some(current_home.to_string())
@@ -71,15 +71,15 @@ pub fn companion_module(ty: &Type, current_home: &str) -> Option<String> {
 /// tests, no import) so language scalars still typecheck as template holes.
 pub fn known_std_to_string_param(module_path: &str) -> Option<Type> {
     match module_path {
-        "std/bool" => Some(Type::Bool),
-        "std/int" => Some(Type::Int),
-        "std/uint" => Some(Type::UInt),
-        "std/float" => Some(Type::Float),
-        "std/string" => Some(Type::String),
-        "std/u8" => Some(Type::U8),
-        "std/u16" => Some(Type::U16),
-        "std/u32" => Some(Type::U32),
-        "std/i32" => Some(Type::I32),
+        "std/ono/bool" => Some(Type::Bool),
+        "std/ono/int" => Some(Type::Int),
+        "std/ono/uint" => Some(Type::UInt),
+        "std/ono/float" => Some(Type::Float),
+        "std/ono/string" => Some(Type::String),
+        "std/ono/u8" => Some(Type::U8),
+        "std/ono/u16" => Some(Type::U16),
+        "std/ono/u32" => Some(Type::U32),
+        "std/ono/i32" => Some(Type::I32),
         _ => None,
     }
 }

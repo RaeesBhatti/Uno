@@ -37,11 +37,11 @@ fn tmp_out(label: &str) -> PathBuf {
 
 #[test]
 fn lib_nodejs_fs_typechecks() {
-    let path = root().join("lib/nodejs/fs.ono");
+    let path = root().join("lib/std/nodejs/fs.ono");
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
         code, 0,
-        "lib/nodejs/fs.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
+        "lib/std/nodejs/fs.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
@@ -118,8 +118,8 @@ export function main(): Result<String, Fail> {{
         code, 0,
         "fs demo build failed\nstdout: {stdout}\nstderr: {stderr}"
     );
-    assert!(out.join("nodejs/fs.mjs").is_file());
-    assert!(out.join("nodejs/fs_shim.mjs").is_file());
+    assert!(out.join("std/nodejs/fs.mjs").is_file());
+    assert!(out.join("std/nodejs/fs_shim.mjs").is_file());
 
     let run_main = root().join("lib/runtime/run_main.mjs");
     let status = Command::new("node")

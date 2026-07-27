@@ -161,7 +161,7 @@ pub struct CheckResult {
     vnode_string_coercions_by_module: HashMap<String, VnodeStringCoercions>,
     /// Single-ctor shape fields keyed by `(home_module, type_name)`.
     shape_fields: HashMap<(String, String), Vec<ShapeFieldInfo>>,
-    /// Exported values/ctors per module path (`std/list`, …) for `mod.` completion.
+    /// Exported values/ctors per module path (`std/ono/list`, …) for `mod.` completion.
     module_exports: HashMap<String, Vec<ModuleExportInfo>>,
 }
 
@@ -196,7 +196,7 @@ impl CheckResult {
         }
     }
 
-    /// Value/ctor exports of a module path (e.g. `std/list` for `list.`).
+    /// Value/ctor exports of a module path (e.g. `std/ono/list` for `list.`).
     pub fn exports_for_module(&self, module_path: &str) -> &[ModuleExportInfo] {
         self.module_exports
             .get(module_path)
@@ -601,7 +601,7 @@ pub fn check_paths(paths: &[PathBuf]) -> CheckResult {
 
 /// Build a path key for an in-memory or on-disk file.
 ///
-/// `lib/std/*` and `lib/nodejs/*` use stable package ids (`std/list`).
+/// `lib/std/*` and `lib/nodejs/*` use stable package ids (`std/ono/list`).
 pub fn module_key_for(path: &std::path::Path) -> String {
     modules::primary_module_key(path)
 }

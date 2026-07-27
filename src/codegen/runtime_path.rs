@@ -1,8 +1,8 @@
 //! Runtime root resolution and copy into the build output directory (R-M6-2).
 //!
-//! Source layout: `lib/runtime/` next to `lib/std/` and `lib/nodejs/`.
-//! Build layout:  `out/runtime/` next to `out/std/` and `out/nodejs/`.
-//! Hand-written shims use ordinary relative ESM (`../runtime/ono_runtime.mjs`);
+//! Source layout: `lib/runtime/` next to `lib/std/{ono,nodejs,web}/`.
+//! Build layout:  `out/runtime/` next to `out/std/{ono,nodejs,web}/`.
+//! Hand-written shims use ordinary relative ESM (`../../runtime/ono_runtime.mjs`);
 //! the compiler does not rewrite those imports — only preserves the layout.
 
 use std::path::{Path, PathBuf};

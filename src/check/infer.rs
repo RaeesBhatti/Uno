@@ -1278,7 +1278,7 @@ impl<'a> Checker<'a> {
     fn bind_imports(&mut self, module: &Module) {
         for imp in &module.imports {
             let path = &imp.path.value;
-            // `ono:list` → internal key `std/list` for the signature table.
+            // `ono:list` → internal key `std/ono/list` for the signature table.
             let resolved = modules::resolve_import_path(&self.home, path);
             let binding = self
                 .builtins
@@ -2468,11 +2468,15 @@ impl<'a> Checker<'a> {
     ) -> bool {
         let expected = self.prune(&self.expand(expected));
         let found = self.prune(&self.expand(found));
-        // Only `ono:ui` / `std/ui` VNode — not a user ADT that happens to share the name.
+        // Only `web:ui` / `std/web/ui` (legacy: `web:ui` / `std/ono/ui`) VNode — not a user ADT.
         let is_vnode = matches!(
             &expected,
             Type::Named { name, module, .. }
-                if name == "VNode" && (module == "std/ui" || module.ends_with("/std/ui"))
+                if name == "VNode"
+                    && (module == "std/web/ui"
+                        || module.ends_with("/std/web/ui")
+                        || module == "std/ono/ui"
+                        || module.ends_with("/std/ono/ui"))
         );
         if !is_vnode {
             return false;
@@ -2914,8 +2918,8 @@ impl<'a> Checker<'a> {
             return None;
         };
         let mb = self.env.lookup_module(mod_name)?;
-        // Graph key for `import "ono:record"` is `std/record`.
-        if mb.path != "std/record" {
+        // Graph key for `import "ono:record"` is `std/ono/record`.
+        if mb.path != "std/ono/record" {
             return None;
         }
         let method = name.name.as_str();
@@ -5367,7 +5371,7 @@ impl<'a> Checker<'a> {
                 self.to_bool_targets.insert(
                     (span.start, span.end),
                     ToBoolTarget {
-                        module_path: "std/bool".into(),
+                        module_path: "std/ono/bool".into(),
                         local: false,
                         identity: true,
                         overload_index: 0,
@@ -5897,7 +5901,7 @@ pub fn check_graph(
         let mut prebound = Vec::new();
         for imp in &loaded.module.imports {
             let path = &imp.path.value;
-            // Same resolution as graph load / topo (`ono:list` → `std/list`).
+            // Same resolution as graph load / topo (`ono:list` → `std/ono/list`).
             let dep_key = modules::resolve_import_path(&key, path);
             if graph.builtins.contains_key(&dep_key) {
                 continue;

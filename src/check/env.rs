@@ -413,7 +413,7 @@ pub enum CtorBindingKind {
 
 #[derive(Debug, Clone)]
 pub struct ModuleBinding {
-    /// Canonical module path (`std/list`, absolute/normalized user path).
+    /// Canonical module path (`std/ono/list`, absolute/normalized user path).
     pub path: String,
     /// Exported value names → overload sets (type-directed resolution).
     pub exports: HashMap<String, Vec<ValueBinding>>,

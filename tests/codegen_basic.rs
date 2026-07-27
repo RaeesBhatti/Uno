@@ -285,7 +285,7 @@ fn emit_string_plus_uses_string_add() {
 export function greet(name: String): String { return "hello " + name }
 "#,
     );
-    // R-OP-OVERLOAD: String+String calls std/string.add (not raw numAdd).
+    // R-OP-OVERLOAD: String+String calls std/ono/string.add (not raw numAdd).
     assert!(
         js.contains("string.add") || js.contains("__ts_string.add"),
         "{js}"
@@ -382,7 +382,7 @@ export function go(unused: Int): Result<U8, OutOfRange> {
         !js.contains("import { OutOfRange }") && !js.contains("{ OutOfRange }"),
         "type-only import must not emit a JS binding:\n{js}"
     );
-    assert!(js.contains("std/u8") || js.contains("std/core"), "{js}");
+    assert!(js.contains("std/ono/u8") || js.contains("std/ono/core"), "{js}");
 }
 
 #[test]

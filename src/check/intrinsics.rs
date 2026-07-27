@@ -1,21 +1,21 @@
 //! Language ↔ std wiring (R-STD-INTRINSIC).
 //!
-//! Syntax and type rules refer to **stable package ids** (`std/option`, …), not
+//! Syntax and type rules refer to **stable package ids** (`std/ono/option`, …), not
 //! ghost ambient types with empty `home_module`. The prelude may re-export these
 //! names into scope; the **identity** of each type is the std package.
 
 /// Portable package that owns `Option` / `Some` / `None`.
-pub const OPTION_MODULE: &str = "std/option";
+pub const OPTION_MODULE: &str = "std/ono/option";
 /// Portable package that owns `Result` / `Ok` / `Err`.
-pub const RESULT_MODULE: &str = "std/result";
+pub const RESULT_MODULE: &str = "std/ono/result";
 /// Portable package that owns `AsyncResult` (async/await).
-pub const ASYNC_RESULT_MODULE: &str = "std/asyncresult";
+pub const ASYNC_RESULT_MODULE: &str = "std/ono/asyncresult";
 /// Portable package that owns list **functions**; list **type** is language-shaped.
-pub const LIST_MODULE: &str = "std/list";
+pub const LIST_MODULE: &str = "std/ono/list";
 /// Portable package that owns `Decoder`.
-pub const DECODE_MODULE: &str = "std/decode";
+pub const DECODE_MODULE: &str = "std/ono/decode";
 /// Portable package that owns `Bytes`.
-pub const BYTES_MODULE: &str = "std/bytes";
+pub const BYTES_MODULE: &str = "std/ono/bytes";
 
 /// Names whose type identity is owned by a fixed std package (syntax-wired).
 pub fn is_std_intrinsic_type_name(name: &str) -> bool {

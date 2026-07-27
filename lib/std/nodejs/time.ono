@@ -1,0 +1,10 @@
+// nodejs:time — wall-clock host only (OS / Date.now).
+
+extern "./time_shim.mjs" {
+  function nowMs as rawNow(unused: Int): Int
+}
+
+/// Unix epoch milliseconds from the host clock.
+export function nowMs(unused: Int): Int {
+  return rawNow(unused: unused)
+}

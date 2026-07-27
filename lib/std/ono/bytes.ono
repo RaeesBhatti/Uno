@@ -1,0 +1,85 @@
+// ono:bytes — byte buffers.
+
+import { type OutOfRange } from "ono:core"
+
+/// Contiguous byte sequence (JS `Uint8Array` at the host).
+export type Bytes = Bytes
+
+extern "./bytes_shim.mjs" {
+  function empty as loadEmpty(): Bytes
+  function length as rawLength(of: Bytes): Int
+  function concat as rawConcat(left: Bytes, right: Bytes): Bytes
+  function slice as rawSlice(of: Bytes, from: Int, to: Int): Bytes
+  function get as rawGet(of: Bytes, at: Int): Option<U8>
+  function fromUtf8 as rawFromUtf8(of: String): Bytes
+  function toUtf8 as rawToUtf8(of: Bytes): Option<String>
+  /// Build from a list of 0…255 ints (wire codecs).
+  function fromIntList as rawFromIntList(of: List<Int>): Bytes
+  function toIntList as rawToIntList(of: Bytes): List<Int>
+  function u8 as rawU8(of: Int): Bytes
+  function i32Be as rawI32Be(of: Int): Bytes
+  function i16Be as rawI16Be(of: Int): Bytes
+  function readI32Be as rawReadI32Be(of: Bytes, at: Int): Result<Int, OutOfRange>
+  function readI16Be as rawReadI16Be(of: Bytes, at: Int): Result<Int, OutOfRange>
+  function readU8 as rawReadU8(of: Bytes, at: Int): Result<Int, OutOfRange>
+}
+
+export let empty: Bytes = loadEmpty()
+
+export function length(of: Bytes): Int {
+  return rawLength(of)
+}
+
+export function concat(left: Bytes, right: Bytes): Bytes {
+  return rawConcat(left, right)
+}
+
+export function slice(of: Bytes, from: Int, to: Int): Bytes {
+  return rawSlice(of, from, to)
+}
+
+export function get(of: Bytes, at: Int): Option<U8> {
+  return rawGet(of, at)
+}
+
+export function fromUtf8(of: String): Bytes {
+  return rawFromUtf8(of)
+}
+
+export function toUtf8(of: Bytes): Option<String> {
+  return rawToUtf8(of)
+}
+
+export function fromIntList(of: List<Int>): Bytes {
+  return rawFromIntList(of)
+}
+
+export function toIntList(of: Bytes): List<Int> {
+  return rawToIntList(of)
+}
+
+export function u8(of: Int): Bytes {
+  return rawU8(of)
+}
+
+export function i32Be(of: Int): Bytes {
+  return rawI32Be(of)
+}
+
+export function i16Be(of: Int): Bytes {
+  return rawI16Be(of)
+}
+
+export function readI32Be(of: Bytes, at: Int): Result<Int, OutOfRange> {
+  return rawReadI32Be(of, at)
+}
+
+export function readI16Be(of: Bytes, at: Int): Result<Int, OutOfRange> {
+  return rawReadI16Be(of, at)
+}
+
+export function readU8(of: Bytes, at: Int): Result<Int, OutOfRange> {
+  return rawReadU8(of, at)
+}
+
+

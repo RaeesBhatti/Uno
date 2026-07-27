@@ -589,8 +589,17 @@ fn format_module_hover(binder: &str, import_path: &str) -> String {
     // Prefer the written scheme path when available; else map internal keys.
     let shown = if import_path.contains(':') {
         import_path.to_string()
-    } else if let Some(rest) = import_path.strip_prefix("std/") {
+    } else if let Some(rest) = import_path.strip_prefix("std/ono/") {
         format!("ono:{rest}")
+    } else if let Some(rest) = import_path.strip_prefix("std/web/") {
+        format!("web:{rest}")
+    } else if let Some(rest) = import_path.strip_prefix("std/nodejs/") {
+        format!("nodejs:{rest}")
+    } else if let Some(rest) = import_path.strip_prefix("std/") {
+        // legacy flat std/
+        format!("ono:{rest}")
+    } else if let Some(rest) = import_path.strip_prefix("web/") {
+        format!("web:{rest}")
     } else if let Some(rest) = import_path.strip_prefix("nodejs/") {
         format!("nodejs:{rest}")
     } else {
@@ -786,7 +795,7 @@ pub fn definition(doc: &Document, position: Position) -> Option<Location> {
 ///
 /// Resolves:
 /// - local functions / types / ctors / params / lets / match bindings
-/// - `mod.export` (e.g. `list.map` → `lib/std/list.ono`)
+/// - `mod.export` (e.g. `list.map` → `lib/std/ono/list.ono`)
 /// - bare imported names when the defining module is open or under `lib/`
 pub fn definition_in_workspace(
     store: Option<&DocumentStore>,
@@ -1012,7 +1021,7 @@ fn location_of_module_file(store: Option<&DocumentStore>, dep_key: &str) -> Opti
 }
 
 fn module_key_to_source_path(dep_key: &str) -> Option<PathBuf> {
-    // `std/list` → `$LIB/std/list.ono`; filesystem keys already end in `.ono`.
+    // `std/ono/list` → `$LIB/std/ono/list.ono`; filesystem keys already end in `.ono`.
     if dep_key.ends_with(".ono") {
         let p = PathBuf::from(dep_key);
         return p.is_file().then_some(p);

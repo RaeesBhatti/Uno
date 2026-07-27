@@ -25,7 +25,7 @@ pub type ToBoolTargets = HashMap<(u32, u32), ToBoolTarget>;
 /// Where to call `toBool` for one operand of a boolean context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToBoolTarget {
-    /// Home module path (`std/bool`, user path, …).
+    /// Home module path (`std/ono/bool`, user path, …).
     pub module_path: String,
     /// True when `toBool` is defined in the module being checked.
     pub local: bool,
@@ -38,7 +38,7 @@ pub struct ToBoolTarget {
 /// Whether `module_path` is known to export identity `toBool(of: Bool): Bool`
 /// without the package on the graph.
 pub fn known_std_to_bool_identity(module_path: &str) -> bool {
-    module_path == "std/bool"
+    module_path == "std/ono/bool"
 }
 
 /// Whether `module_path` is an R-STD-INTRINSIC package that may export `toBool`
@@ -47,7 +47,7 @@ pub fn known_std_to_bool_identity(module_path: &str) -> bool {
 /// Not a closed list of *types* — only packages whose types are ambient. The
 /// actual function still comes from the package implementation at codegen.
 pub fn known_std_to_bool_module(module_path: &str) -> bool {
-    module_path == "std/option"
+    module_path == "std/ono/option"
 }
 
 /// JS export name for a `toBool` overload (matches R-OP-OVERLOAD mangling).

@@ -1,0 +1,123 @@
+// nodejs/net — minimal Node TCP surface (platform package, Option B).
+// Trust surface: the extern block below + net_shim.mjs.
+//
+// Handles are opaque at the module boundary. Real Node objects live only in
+// private fields / the shim.
+//
+// TCP only: listen / connect / onData / read / write / readBytes / writeBytes /
+// end / destroy / close.
+//
+// Wire protocols (e.g. Postgres) use binary readBytes/writeBytes. HTTP demos
+// may use UTF-8 string read/write on accepted sockets.
+//
+// Fallibility:
+
+import "ono:bytes"
+import { type Bytes } from "ono:bytes"
+// - listen → AsyncResult (resolves after bound port is known)
+// - write / end / close / destroy / onData → Result (empty success is void)
+// - read → AsyncResult (pull path reports NetError)
+//
+// Scope limits (documented):
+// - write Ok = accepted by Node's write API (sync path), not peer delivery.
+// - Callback body panics stay panics (program bugs), not NetError.
+
+/// Node net.Server brand (package-private; only as Listener's private field).
+type Server = Server
+
+/// Listening TCP server: public bound `port`, private host handle.
+export type Listener = Listener(port: Int, private server: Server)
+
+export type Conn = Conn
+
+export type NetError = NetError(message: String)
+
+extern "./net_shim.mjs" {
+  function listen as rawListen(port: Int, onConn: (Conn) => void): AsyncResult<Listener, NetError>
+  function listenAt as rawListenAt(
+    host: String,
+    port: Int,
+    onConn: (Conn) => void,
+  ): AsyncResult<Listener, NetError>
+
+  /// Outbound TCP client (binary-safe; no UTF-8 socket encoding).
+  function connect as rawConnect(host: String, port: Int): AsyncResult<Conn, NetError>
+
+  function close as rawClose(server: Server): Result<void, NetError>
+
+  function onData as rawOnData(conn: Conn, handle: (String) => void): Result<void, NetError>
+
+  function read as rawRead(conn: Conn, max: Int): AsyncResult<Option<String>, NetError>
+
+  function write as rawWrite(conn: Conn, data: String): Result<void, NetError>
+
+  /// Binary pull-read (Buffers / `ono:bytes`). Prefer for wire protocols.
+  function readBytes as rawReadBytes(conn: Conn, max: Int): AsyncResult<Option<Bytes>, NetError>
+
+  function writeBytes as rawWriteBytes(conn: Conn, data: Bytes): Result<void, NetError>
+
+  function end as rawEnd(conn: Conn): Result<void, NetError>
+
+  function destroy as rawDestroy(conn: Conn): Result<void, NetError>
+}
+
+/// Bind and listen on all interfaces. Resolves Ok(Listener) only after the OS
+/// has assigned a port (so `listener.port` is always the bound port, including
+/// when request was 0).
+export function listen(port: Int, onConn: (Conn) => void): AsyncResult<Listener, NetError> {
+  return rawListen(port, onConn)
+}
+
+/// Bind and listen on a specific host (e.g. `"127.0.0.1"` for loopback-only).
+export function listenAt(
+  host: String,
+  port: Int,
+  onConn: (Conn) => void,
+): AsyncResult<Listener, NetError> {
+  return rawListenAt(host, port, onConn)
+}
+
+/// Connect as a TCP client. Socket is binary (no `setEncoding`); use
+/// `readBytes` / `writeBytes` for framed protocols.
+export function connect(host: String, port: Int): AsyncResult<Conn, NetError> {
+  return rawConnect(host, port)
+}
+
+export function close(listener: Listener): Result<void, NetError> {
+  // Private field `server` only accessible in this module (R-PRIVATE-FIELD).
+  return rawClose(server: listener.server)
+}
+
+export function onData(conn: Conn, handle: (String) => void): Result<void, NetError> {
+  return rawOnData(conn, handle)
+}
+
+/// Pull one UTF-8 string chunk (at most `max` code units), or None on EOF.
+/// At most one outstanding read per Conn (v1). AsyncResult resolves Ok/Err (R-M6-1).
+export function read(conn: Conn, max: Int): AsyncResult<Option<String>, NetError> {
+  return rawRead(conn, max)
+}
+
+/// Queue `data` on the socket. Ok(void) = accepted by Node's write API.
+export function write(conn: Conn, data: String): Result<void, NetError> {
+  return rawWrite(conn, data)
+}
+
+/// Pull up to `max` raw bytes (or None on EOF). Binary-safe; for protocol clients.
+export function readBytes(conn: Conn, max: Int): AsyncResult<Option<Bytes>, NetError> {
+  return rawReadBytes(conn, max)
+}
+
+/// Write raw bytes. Ok(void) = accepted by Node's write API.
+export function writeBytes(conn: Conn, data: Bytes): Result<void, NetError> {
+  return rawWriteBytes(conn, data)
+}
+
+export function end(conn: Conn): Result<void, NetError> {
+  return rawEnd(conn)
+}
+
+/// Hard-close the connection (errors / protocol Kill).
+export function destroy(conn: Conn): Result<void, NetError> {
+  return rawDestroy(conn)
+}

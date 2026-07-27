@@ -87,7 +87,7 @@ fn build_clean_emits_mjs() {
     ]);
     assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
     assert!(out.join("list_map.mjs").is_file());
-    assert!(out.join("runtime/std/list.mjs").is_file());
+    assert!(out.join("runtime/std/ono/list.mjs").is_file());
 }
 
 #[test]
@@ -211,10 +211,10 @@ fn stdlib_exports_align_with_sources() {
     // Value exports in lib/std/*.ono (and host shims still used as fallback).
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ono_pairs = [
-        ("std/int", &["toString", "toFloat"][..]),
-        ("std/float", &["toString", "fromHost"][..]),
+        ("std/ono/int", &["toString", "toFloat"][..]),
+        ("std/ono/float", &["toString", "fromHost"][..]),
         (
-            "std/string",
+            "std/ono/string",
             &[
                 "length",
                 "utf16Length",
@@ -230,37 +230,37 @@ fn stdlib_exports_align_with_sources() {
                 "toString",
             ][..],
         ),
-        ("std/bool", &["toString", "toBool"][..]),
+        ("std/ono/bool", &["toString", "toBool"][..]),
         (
-            "std/list",
+            "std/ono/list",
             &[
                 "map", "filter", "fold", "length", "sort", "head", "prepend", "append", "find",
             ][..],
         ),
-        ("std/dict", &["get", "insert", "from"][..]),
-        ("std/set", &["insert", "find", "from", "toList"][..]),
-        ("std/option", &["map", "toBool"][..]),
-        ("std/result", &["map", "mapErr"][..]),
-        ("std/asyncresult", &["map", "mapErr"][..]),
+        ("std/ono/dict", &["get", "insert", "from"][..]),
+        ("std/ono/set", &["insert", "find", "from", "toList"][..]),
+        ("std/ono/option", &["map", "toBool"][..]),
+        ("std/ono/result", &["map", "mapErr"][..]),
+        ("std/ono/asyncresult", &["map", "mapErr"][..]),
         (
-            "std/decode",
+            "std/ono/decode",
             &[
                 "int", "float", "string", "bool", "list", "option", "parse", "map", "attempt",
                 "shape", "record",
             ][..],
         ),
-        ("std/json", &["parse", "stringify"][..]),
-        ("std/log", &["info", "warn", "error"][..]),
-        ("std/uint", &["fromInt", "from", "toInt", "toString"][..]),
+        ("std/ono/json", &["parse", "stringify"][..]),
+        ("std/ono/log", &["info", "warn", "error"][..]),
+        ("std/ono/uint", &["fromInt", "from", "toInt", "toString"][..]),
         (
-            "std/bytes",
+            "std/ono/bytes",
             &["empty", "length", "concat", "slice", "fromUtf8", "toUtf8"][..],
         ),
-        ("std/u8", &["fromInt", "toInt", "toString"][..]),
-        ("std/u16", &["fromInt", "toInt", "toString"][..]),
-        ("std/u32", &["fromInt", "toInt", "toString"][..]),
-        ("std/i32", &["fromInt", "toInt", "toString"][..]),
-        ("std/refine", &["intInRange", "uintInRange"][..]),
+        ("std/ono/u8", &["fromInt", "toInt", "toString"][..]),
+        ("std/ono/u16", &["fromInt", "toInt", "toString"][..]),
+        ("std/ono/u32", &["fromInt", "toInt", "toString"][..]),
+        ("std/ono/i32", &["fromInt", "toInt", "toString"][..]),
+        ("std/ono/refine", &["intInRange", "uintInRange"][..]),
     ];
     for (mod_path, names) in ono_pairs {
         let file = root.join("lib").join(format!("{mod_path}.ono"));
