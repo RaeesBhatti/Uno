@@ -103,6 +103,8 @@ pub struct Checker<'a> {
     path_facts: Vec<HashMap<PathKey, PathFact>>,
     /// Expr spans that must codegen as `.value` (payload unwrap).
     pub payload_unwraps: PayloadUnwraps,
+    /// String exprs checked against `VNode` (JSX children) → emit as `Text`.
+    pub vnode_string_coercions: super::VnodeStringCoercions,
     /// Scope stack of known constants for paths (R-FLOW-DEAD / ConstValue).
     const_values: flow::ConstScopes,
 }
@@ -153,6 +155,7 @@ impl<'a> Checker<'a> {
             extern_type_depth: 0,
             path_facts: Vec::new(),
             payload_unwraps: PayloadUnwraps::new(),
+            vnode_string_coercions: super::VnodeStringCoercions::new(),
             // Root scope for module-level constants.
             const_values: vec![HashMap::new()],
         }
@@ -1401,6 +1404,21 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let params: Vec<String> = adt.generics.iter().map(|g| g.name.clone()).collect();
+
+        // Forward-declare so recursive ADTs can name themselves in payloads
+        // (`type VNode = El(… List<VNode> …)`).
+        self.env.define_type(
+            adt.name.name.clone(),
+            TypeBinding {
+                kind: TypeBindingKind::Adt,
+                generics: params.clone(),
+                home_module: self.home.clone(),
+                underlying: None,
+                subset: None,
+            },
+        );
+
         // Enter generic params.
         self.push_scope();
         for g in &adt.generics {
@@ -1444,7 +1462,6 @@ impl<'a> Checker<'a> {
         }
         self.pop_scope();
 
-        let params: Vec<String> = adt.generics.iter().map(|g| g.name.clone()).collect();
         let result_ty = Type::Named {
             name: adt.name.name.clone(),
             module: self.home.clone(),
@@ -1459,6 +1476,7 @@ impl<'a> Checker<'a> {
             },
         );
 
+        // Refresh binding (same identity; ctors now fully resolved in adts table).
         self.env.define_type(
             adt.name.name.clone(),
             TypeBinding {
@@ -2432,9 +2450,40 @@ impl<'a> Checker<'a> {
                     return;
                 }
                 let found = self.synth_expr(expr);
+                if self.try_string_as_vnode_child(expr, expected, &found) {
+                    return;
+                }
                 self.expect(expr.span, expected, &found);
             }
         }
+    }
+
+    /// R-JSX: a `String` expression in a `VNode` slot (e.g. JSX child hole)
+    /// is accepted and recorded for codegen as `Text(s)`.
+    fn try_string_as_vnode_child(
+        &mut self,
+        expr: &Expr,
+        expected: &Type,
+        found: &Type,
+    ) -> bool {
+        let expected = self.prune(&self.expand(expected));
+        let found = self.prune(&self.expand(found));
+        // Only `ono:ui` / `std/ui` VNode — not a user ADT that happens to share the name.
+        let is_vnode = matches!(
+            &expected,
+            Type::Named { name, module, .. }
+                if name == "VNode" && (module == "std/ui" || module.ends_with("/std/ui"))
+        );
+        if !is_vnode {
+            return false;
+        }
+        if !matches!(found, Type::String) {
+            return false;
+        }
+        self.vnode_string_coercions
+            .insert((expr.span.start, expr.span.end));
+        self.record_type_at(expr.span, &expected, None);
+        true
     }
 
     /// Accept `120` / `-1` when expected is `U8`…`I32` and the value is in range.
@@ -2569,22 +2618,27 @@ impl<'a> Checker<'a> {
                             self.check_expr(inner, &expected);
                         } else {
                             let t = self.synth_expr(inner);
-                            let e = self.prune(&expected);
-                            let f = self.prune(&t);
-                            if self.is_adt_subset_of(&f, &e) {
-                                // subset ≤ parent (returning subset where parent expected)
-                            } else if self
-                                .unifier
-                                .unify(&e, &f, &self.home, &self.abstracts)
-                                .is_err()
-                            {
-                                let e = self.prune(&e);
-                                let f = self.prune(&f);
-                                self.emit(error::return_issue(
-                                    inner.span,
-                                    format!("return type mismatch: expected `{e}`, found `{f}`"),
-                                    None,
-                                ));
+                            // R-JSX: `return s` with return type `VNode` lifts String→Text.
+                            if self.try_string_as_vnode_child(inner, &expected, &t) {
+                                // ok
+                            } else {
+                                let e = self.prune(&expected);
+                                let f = self.prune(&t);
+                                if self.is_adt_subset_of(&f, &e) {
+                                    // subset ≤ parent (returning subset where parent expected)
+                                } else if self
+                                    .unifier
+                                    .unify(&e, &f, &self.home, &self.abstracts)
+                                    .is_err()
+                                {
+                                    let e = self.prune(&e);
+                                    let f = self.prune(&f);
+                                    self.emit(error::return_issue(
+                                        inner.span,
+                                        format!("return type mismatch: expected `{e}`, found `{f}`"),
+                                        None,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -2614,7 +2668,10 @@ impl<'a> Checker<'a> {
                     Some(frame) => {
                         frame.used = true;
                         let expected = frame.expected.clone();
-                        if self
+                        // R-JSX: `produce s` when the value region expects `VNode`.
+                        if self.try_string_as_vnode_child(inner, &expected, &t) {
+                            // ok
+                        } else if self
                             .unifier
                             .unify(&expected, &t, &self.home, &self.abstracts)
                             .is_err()
@@ -3524,11 +3581,13 @@ impl<'a> Checker<'a> {
         let allow_missing = !spreads.is_empty();
         for (i, label) in proto.labels.iter().enumerate() {
             if let Some(val) = provided.get(label) {
-                let found = self.synth_expr(val);
-                self.expect(val.span, &proto.param_types[i], &found);
+                // Bidirectional check so expected `List<VNode>` element-checks
+                // children (R-JSX String→Text lift via try_string_as_vnode_child).
+                self.check_expr(val, &proto.param_types[i]);
                 // Pin Decoder element type from a shape/ctor `of:` argument
                 // (`decode.shape(of: Row, …) : Decoder<Row>`).
                 if label == "of" {
+                    let found = self.synth_expr(val);
                     if let Type::Named {
                         name: ret_name,
                         args: ret_args,
@@ -5672,6 +5731,7 @@ pub fn check_one(
     EmptyDictLits,
     DictLitAsDict,
     PayloadUnwraps,
+    super::VnodeStringCoercions,
 ) {
     let (
         diags,
@@ -5689,6 +5749,7 @@ pub fn check_one(
         empty_dict_lits,
         dict_lit_as_dict,
         payload_unwraps,
+        vnode_string_coercions,
     ) = check_one_with_shared(
         home,
         module,
@@ -5712,6 +5773,7 @@ pub fn check_one(
         empty_dict_lits,
         dict_lit_as_dict,
         payload_unwraps,
+        vnode_string_coercions,
     )
 }
 
@@ -5738,6 +5800,7 @@ fn check_one_with_shared(
     EmptyDictLits,
     DictLitAsDict,
     PayloadUnwraps,
+    super::VnodeStringCoercions,
 ) {
     let mut checker = Checker::new(home.clone(), builtins);
     // Seed with dependency definitions so `match` on imported ADTs is exhaustive
@@ -5772,6 +5835,7 @@ fn check_one_with_shared(
         checker.empty_dict_lits,
         checker.dict_lit_as_dict,
         checker.payload_unwraps,
+        checker.vnode_string_coercions,
     )
 }
 
@@ -5791,6 +5855,7 @@ pub fn check_graph(
     HashMap<String, EmptyDictLits>,
     HashMap<String, DictLitAsDict>,
     HashMap<String, PayloadUnwraps>,
+    HashMap<String, super::VnodeStringCoercions>,
     HashMap<(String, String), Vec<super::ShapeFieldInfo>>,
     HashMap<String, Vec<super::ModuleExportInfo>>,
 ) {
@@ -5806,6 +5871,7 @@ pub fn check_graph(
     let mut all_empty_dict_lits = HashMap::new();
     let mut all_dict_lit_as_dict = HashMap::new();
     let mut all_payload_unwraps = HashMap::new();
+    let mut all_vnode_string_coercions = HashMap::new();
     let mut checked_exports: HashMap<String, ModuleBinding> = HashMap::new();
     // Shared across the graph: ADT/abstract tables keyed by (home_module, name).
     // Without this, a consumer matching an imported ADT only has local ctors and
@@ -5870,6 +5936,7 @@ pub fn check_graph(
             empty_dict_lits,
             dict_lit_as_dict,
             payload_unwraps,
+            vnode_string_coercions,
         ) = check_one_with_shared(
             key.clone(),
             &loaded.module,
@@ -5897,6 +5964,7 @@ pub fn check_graph(
         all_empty_dict_lits.insert(key.clone(), empty_dict_lits);
         all_dict_lit_as_dict.insert(key.clone(), dict_lit_as_dict);
         all_payload_unwraps.insert(key.clone(), payload_unwraps);
+        all_vnode_string_coercions.insert(key.clone(), vnode_string_coercions);
         checked_exports.insert(key, exports);
     }
 
@@ -5921,6 +5989,7 @@ pub fn check_graph(
         all_empty_dict_lits,
         all_dict_lit_as_dict,
         all_payload_unwraps,
+        all_vnode_string_coercions,
         shape_fields,
         module_exports,
     )

@@ -1145,6 +1145,281 @@ pub(crate) fn bare_match_arm_early_return_if(expr: &Expr) -> Option<&IfExpr> {
     }
 }
 
+/// R-FMT-PIPE-CHAIN: nested unary labeled calls rewrite to pipelines.
+///
+/// `int.toString(of: string.length(of: html))`  →  `html |> string.length |> int.toString`
+///
+/// A link is a `Call` with exactly one labeled argument (no bare/spread) whose
+/// callee is a pipe-stage shape (`Var` / field chain / `CtorName`). Chains of
+/// **two or more** stages normalize to left-associative `|>` so the format
+/// span-erased gate accepts the rewrite.
+pub(crate) fn elide_unary_of_chain_to_pipe_in_module(module: &mut Module) {
+    for decl in &mut module.decls {
+        match decl {
+            Decl::Function(f) => elide_unary_of_chain_in_block(&mut f.body),
+            Decl::Test(t) => elide_unary_of_chain_in_block(&mut t.body),
+            Decl::Let(l) => elide_unary_of_chain_in_expr(&mut l.value),
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
+        }
+    }
+}
+
+/// If `expr` is a nested unary labeled call chain of length ≥ 2, return
+/// `(subject, stages)` where stages are callees in application order
+/// (innermost first).
+pub(crate) fn unary_pipe_chain_parts(expr: &Expr) -> Option<(&Expr, Vec<&Expr>)> {
+    let ExprKind::Call { callee, args } = &expr.kind else {
+        return None;
+    };
+    unary_pipe_chain_from_call(callee, args)
+}
+
+/// Same as [`unary_pipe_chain_parts`] from a top-level call's callee/args.
+pub(crate) fn unary_pipe_chain_from_call<'a>(
+    callee: &'a Expr,
+    args: &'a [Arg],
+) -> Option<(&'a Expr, Vec<&'a Expr>)> {
+    let mut stages: Vec<&Expr> = Vec::new();
+    if !is_pipe_stage_callee(callee) {
+        return None;
+    }
+    let [Arg::Labeled { value, .. }] = args else {
+        return None;
+    };
+    stages.push(callee);
+    let mut cur = value;
+    loop {
+        let ExprKind::Call {
+            callee: c,
+            args: a,
+        } = &cur.kind
+        else {
+            break;
+        };
+        if !is_pipe_stage_callee(c) {
+            break;
+        }
+        let [Arg::Labeled { value: v, .. }] = a.as_slice() else {
+            break;
+        };
+        stages.push(c);
+        cur = v;
+    }
+    if stages.len() < 2 {
+        return None;
+    }
+    stages.reverse(); // innermost stage first
+    Some((cur, stages))
+}
+
+fn is_pipe_stage_callee(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Var(_) | ExprKind::CtorName(_) => true,
+        ExprKind::Field { base, .. } => is_pipe_stage_field_base(base),
+        _ => false,
+    }
+}
+
+fn is_pipe_stage_field_base(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field { base, .. } => is_pipe_stage_field_base(base),
+        _ => false,
+    }
+}
+
+fn elide_unary_of_chain_in_block(block: &mut Block) {
+    for item in &mut block.items {
+        match item {
+            BlockItem::Let(l) => elide_unary_of_chain_in_expr(&mut l.value),
+            BlockItem::Expr(e) => elide_unary_of_chain_in_expr(e),
+        }
+    }
+}
+
+fn elide_unary_of_chain_in_expr(expr: &mut Expr) {
+    // Rewrite outermost unary chains first so inner nested calls are peeled in
+    // one pass (rewriting children first would collapse inner links and leave
+    // the outer call as a single-arg call over a pipe).
+    if unary_pipe_chain_parts(expr).is_some() {
+        let span = expr.span;
+        let mut stages: Vec<Expr> = Vec::new();
+        let mut cur = std::mem::replace(
+            expr,
+            Expr {
+                span: dummy_span(),
+                kind: ExprKind::Void,
+            },
+        );
+        loop {
+            match cur.kind {
+                ExprKind::Call { callee, mut args } if is_pipe_stage_callee(&callee) => {
+                    if args.len() != 1 {
+                        *expr = Expr {
+                            span,
+                            kind: ExprKind::Call { callee, args },
+                        };
+                        // continue walking children below
+                        break;
+                    }
+                    match args.pop() {
+                        Some(Arg::Labeled { value, .. }) => {
+                            stages.push(*callee);
+                            cur = value;
+                        }
+                        other => {
+                            if let Some(a) = other {
+                                args.push(a);
+                            }
+                            *expr = Expr {
+                                span,
+                                kind: ExprKind::Call { callee, args },
+                            };
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    // Build pipeline; walk children of subject/stages after.
+                    stages.reverse();
+                    if stages.len() >= 2 {
+                        let mut acc = cur;
+                        for stage in stages {
+                            acc = Expr {
+                                span,
+                                kind: ExprKind::Pipe {
+                                    op: PipeOp::Pipe,
+                                    subject: Box::new(acc),
+                                    stage: Box::new(stage),
+                                },
+                            };
+                        }
+                        *expr = acc;
+                    } else {
+                        *expr = cur;
+                    }
+                    // Walk the rewritten tree (subject / stages / nested).
+                    elide_unary_of_chain_walk_children(expr);
+                    return;
+                }
+            }
+        }
+        // Fall through if peel aborted mid-way with a restored Call.
+    }
+    elide_unary_of_chain_walk_children(expr);
+}
+
+fn elide_unary_of_chain_walk_children(expr: &mut Expr) {
+    match &mut expr.kind {
+        ExprKind::Block(b) => elide_unary_of_chain_in_block(b),
+        ExprKind::If(i) => {
+            elide_unary_of_chain_in_expr(&mut i.cond);
+            elide_unary_of_chain_in_block(&mut i.then);
+            match &mut i.else_ {
+                Some(ElseBranch::Block(b)) => elide_unary_of_chain_in_block(b),
+                Some(ElseBranch::If(n)) => elide_unary_of_chain_in_expr_if(n),
+                None => {}
+            }
+        }
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            elide_unary_of_chain_in_expr(scrutinee);
+            for arm in arms {
+                elide_unary_of_chain_in_expr(&mut arm.body);
+                if let Some(g) = &mut arm.guard {
+                    elide_unary_of_chain_in_expr(g);
+                }
+            }
+        }
+        ExprKind::Lambda { body, .. } => elide_unary_of_chain_in_expr(body),
+        ExprKind::Call { callee, args } => {
+            elide_unary_of_chain_in_expr(callee);
+            for a in args.iter_mut() {
+                match a {
+                    Arg::Labeled { value, .. } | Arg::Bare(value) | Arg::Spread(value) => {
+                        elide_unary_of_chain_in_expr(value);
+                    }
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
+            elide_unary_of_chain_in_expr(lhs);
+            elide_unary_of_chain_in_expr(rhs);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            elide_unary_of_chain_in_expr(cond);
+            elide_unary_of_chain_in_expr(then_branch);
+            elide_unary_of_chain_in_expr(else_branch);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Propagate(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
+        | ExprKind::Panic(operand)
+        | ExprKind::Inspect(operand) => elide_unary_of_chain_in_expr(operand),
+        ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
+            elide_unary_of_chain_in_expr(base);
+        }
+        ExprKind::Index { base, index } => {
+            elide_unary_of_chain_in_expr(base);
+            elide_unary_of_chain_in_expr(index);
+        }
+        ExprKind::Record(items) => {
+            for it in items {
+                match it {
+                    RecordItem::Field { value, .. } | RecordItem::Spread(value) => {
+                        elide_unary_of_chain_in_expr(value);
+                    }
+                }
+            }
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                elide_unary_of_chain_in_expr(&mut e.key);
+                elide_unary_of_chain_in_expr(&mut e.value);
+            }
+        }
+        ExprKind::List(xs) => {
+            for x in xs {
+                elide_unary_of_chain_in_expr(x);
+            }
+        }
+        ExprKind::Template(t) => {
+            for (hole, _) in &mut t.rest {
+                elide_unary_of_chain_in_expr(hole);
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Void
+        | ExprKind::Var(_)
+        | ExprKind::CtorName(_) => {}
+    }
+}
+
+fn elide_unary_of_chain_in_expr_if(i: &mut IfExpr) {
+    elide_unary_of_chain_in_expr(&mut i.cond);
+    elide_unary_of_chain_in_block(&mut i.then);
+    match &mut i.else_ {
+        Some(ElseBranch::Block(b)) => elide_unary_of_chain_in_block(b),
+        Some(ElseBranch::If(n)) => elide_unary_of_chain_in_expr_if(n),
+        None => {}
+    }
+}
+
 /// Rewrite `label: name` call args to bare `name` when `name` is a variable
 /// equal to the label (R-ARG-PUN). Matches formatter output for the span-erased
 /// AST gate.

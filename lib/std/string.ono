@@ -2,9 +2,16 @@
 
 import { type Ordering } from "ono:core"
 
+/// Errors from UTF-8 framing helpers (`utf8Prefix`).
+export type Utf8Error = | ShortInput | InvalidLength
+
 extern "./string_shim.mjs" {
   function length as rawLength(of: String): Int
   function utf16Length as rawUtf16Length(of: String): Int
+  function utf8ByteLength as rawUtf8ByteLength(of: String): Int
+  /// First `byteCount` UTF-8 octets of `of` as a String (exact prefix).
+  /// Err(`ShortInput`) when `of` has fewer than `byteCount` octets.
+  function utf8Prefix as rawUtf8Prefix(of: String, byteCount: Int): Result<String, Utf8Error>
   function slice as rawSlice(of: String, from: Int, to: Int): String
   function compare as rawCompare(left: String, right: String): Ordering
   function concat as rawConcat(left: String, right: String): String
@@ -22,6 +29,18 @@ export function length(of: String): Int {
 export function utf16Length(of: String): Int {
   return rawUtf16Length(of)
 }
+
+/// UTF-8 **byte** length (HTTP `Content-Length`, wire sizes). Prefer `length` for code points.
+export function utf8ByteLength(of: String): Int {
+  return rawUtf8ByteLength(of)
+}
+
+/// Prefix of `of` spanning exactly `byteCount` UTF-8 octets.
+/// Used for HTTP body framing when the socket is UTF-8 decoded but CL is octets.
+export function utf8Prefix(of: String, byteCount: Int): Result<String, Utf8Error> {
+  return rawUtf8Prefix(of, byteCount)
+}
+
 export function slice(of: String, from: Int, to: Int): String {
   return rawSlice(of, from, to)
 }

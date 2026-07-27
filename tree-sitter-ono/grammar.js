@@ -588,6 +588,10 @@ module.exports = grammar({
         $.produce_expression,
         $.panic_expression,
         $.inspect_expression,
+        // R-JSX: elements / fragments as primaries (desugar in compiler).
+        $.jsx_element,
+        $.jsx_self_closing_element,
+        $.jsx_fragment,
         $.integer,
         $.float,
         $.string,
@@ -595,6 +599,78 @@ module.exports = grammar({
         $.void,
         $.identifier,
         $.type_identifier
+      ),
+
+    // ── JSX (R-JSX) — structural only; compiler desugars to ui.* calls ──
+    // Children: nested elements or `{ expr }` (no raw text nodes — matches compiler).
+
+    jsx_element: ($) =>
+      prec(
+        PREC.call,
+        seq(
+          field("open", $.jsx_opening_element),
+          field("children", repeat($._jsx_child)),
+          field("close", $.jsx_closing_element)
+        )
+      ),
+
+    jsx_self_closing_element: ($) =>
+      prec(
+        PREC.call,
+        seq(
+          "<",
+          field("name", $._jsx_element_name),
+          repeat(field("attribute", $.jsx_attribute)),
+          "/>"
+        )
+      ),
+
+    jsx_fragment: ($) =>
+      prec(
+        PREC.call,
+        seq("<>", field("children", repeat($._jsx_child)), "</>")
+      ),
+
+    jsx_opening_element: ($) =>
+      seq(
+        "<",
+        field("name", $._jsx_element_name),
+        repeat(field("attribute", $.jsx_attribute)),
+        ">"
+      ),
+
+    jsx_closing_element: ($) =>
+      seq("</", field("name", $._jsx_element_name), ">"),
+
+    _jsx_element_name: ($) => choice($.identifier, $.type_identifier),
+
+    // `class`, `data-id`, `aria-label`, …
+    jsx_attribute_name: (_) =>
+      token(prec(1, /[a-z_][a-zA-Z0-9_]*(-[a-zA-Z0-9_]+)*/)),
+
+    jsx_attribute: ($) =>
+      seq(
+        field("name", $.jsx_attribute_name),
+        optional(
+          seq(
+            "=",
+            field(
+              "value",
+              choice($.string, $.jsx_expression)
+            )
+          )
+        )
+      ),
+
+    jsx_expression: ($) =>
+      seq("{", field("expression", $._expression), "}"),
+
+    _jsx_child: ($) =>
+      choice(
+        $.jsx_element,
+        $.jsx_self_closing_element,
+        $.jsx_fragment,
+        $.jsx_expression
       ),
 
     parenthesized_expression: ($) =>

@@ -1382,3 +1382,233 @@ let digits = { "0": 0, "1": 1 }
         key: (string
           (string_content))
         value: (integer)))))
+
+
+==================
+jsx host element
+==================
+
+function f(): VNode {
+  return <div class="hi">{"Hello"}</div>
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (return_expression
+        argument: (jsx_element
+          open: (jsx_opening_element
+            name: (identifier)
+            attribute: (jsx_attribute
+              name: (jsx_attribute_name)
+              value: (string
+                (string_content))))
+          children: (jsx_expression
+            expression: (string
+              (string_content)))
+          close: (jsx_closing_element
+            name: (identifier)))))))
+
+==================
+jsx self closing and fragment
+==================
+
+function g(): VNode {
+  return <><img src="x" /><TodoItem title={"t"} /></>
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (return_expression
+        argument: (jsx_fragment
+          children: (jsx_self_closing_element
+            name: (identifier)
+            attribute: (jsx_attribute
+              name: (jsx_attribute_name)
+              value: (string
+                (string_content))))
+          children: (jsx_self_closing_element
+            name: (type_identifier)
+            attribute: (jsx_attribute
+              name: (jsx_attribute_name)
+              value: (jsx_expression
+                expression: (string
+                  (string_content))))))))))
+
+==================
+jsx data attribute hyphen
+==================
+
+function h(t: Todo): VNode {
+  return <li data-id={t.id} />
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (return_expression
+        argument: (jsx_self_closing_element
+          name: (identifier)
+          attribute: (jsx_attribute
+            name: (jsx_attribute_name)
+            value: (jsx_expression
+              expression: (field_access
+                object: (identifier)
+                field: (identifier)))))))))
+
+==================
+jsx coexists with comparison
+==================
+
+function f(n: Int): VNode {
+  if (n < 0) {
+    return <span />
+  }
+  return <div />
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (if_expression
+        condition: (binary_expression
+          left: (identifier)
+          right: (integer))
+        consequence: (block
+          (return_expression
+            argument: (jsx_self_closing_element
+              name: (identifier)))))
+      (return_expression
+        argument: (jsx_self_closing_element
+          name: (identifier))))))
+
+==================
+jsx multi-line class type and nested
+==================
+
+function view(model: Model): VNode {
+  return <div class="app">
+    <input
+      class="draft-input"
+      type="text"
+      value={model.draft}
+      data-action="draft"
+    />
+    <button type="submit" class="btn">{"Add"}</button>
+    <ul class="todos">{list.map(over: items, transform: row)}</ul>
+  </div>
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (return_expression
+        argument: (jsx_element
+          open: (jsx_opening_element
+            name: (identifier)
+            attribute: (jsx_attribute
+              name: (jsx_attribute_name)
+              value: (string
+                (string_content))))
+          children: (jsx_self_closing_element
+            name: (identifier)
+            attribute: (jsx_attribute
+              name: (jsx_attribute_name)
+              value: (string
+                (string_content)))
+            attribute: (jsx_attribute
+              name: (jsx_attribute_name)
+              value: (string
+                (string_content)))
+            attribute: (jsx_attribute
+              name: (jsx_attribute_name)
+              value: (jsx_expression
+                expression: (field_access
+                  object: (identifier)
+                  field: (identifier))))
+            attribute: (jsx_attribute
+              name: (jsx_attribute_name)
+              value: (string
+                (string_content))))
+          children: (jsx_element
+            open: (jsx_opening_element
+              name: (identifier)
+              attribute: (jsx_attribute
+                name: (jsx_attribute_name)
+                value: (string
+                  (string_content)))
+              attribute: (jsx_attribute
+                name: (jsx_attribute_name)
+                value: (string
+                  (string_content))))
+            children: (jsx_expression
+              expression: (string
+                (string_content)))
+            close: (jsx_closing_element
+              name: (identifier)))
+          children: (jsx_element
+            open: (jsx_opening_element
+              name: (identifier)
+              attribute: (jsx_attribute
+                name: (jsx_attribute_name)
+                value: (string
+                  (string_content))))
+            children: (jsx_expression
+              expression: (call_expression
+                function: (field_access
+                  object: (identifier)
+                  field: (identifier))
+                arguments: (arguments
+                  (labeled_argument
+                    label: (identifier)
+                    value: (identifier))
+                  (labeled_argument
+                    label: (identifier)
+                    value: (identifier)))))
+            close: (jsx_closing_element
+              name: (identifier)))
+          close: (jsx_closing_element
+            name: (identifier)))))))

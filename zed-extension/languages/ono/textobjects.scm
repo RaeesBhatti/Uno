@@ -37,6 +37,23 @@
 (record) @class.around
 (map_entry) @entry.around
 
+; JSX (R-JSX) — elements as class-scale; attrs as params; hole expr as entry
+(jsx_element) @class.around
+(jsx_element
+  open: (jsx_opening_element)
+  children: (_)* @class.inside
+  close: (jsx_closing_element))
+(jsx_self_closing_element) @class.around
+(jsx_fragment) @class.around
+(jsx_fragment
+  children: (_)* @class.inside)
+(jsx_attribute) @parameter.inside
+(jsx_opening_element
+  attribute: (jsx_attribute)+ @parameter.inside)
+(jsx_self_closing_element
+  attribute: (jsx_attribute)+ @parameter.inside)
+(jsx_expression expression: (_) @entry.inside)
+
 ; Blocks
 (block) @block.around
 (block (_) @block.inside)

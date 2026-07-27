@@ -793,7 +793,9 @@ product-visible choices that production formatter code may depend on.
   extern parameters, constructor fields, function-type parameters, record-type
   fields, constructor/record/list patterns, and match arms. Forced vertical
   owners:
-  - matches are always vertical, one arm per line
+  - matches are vertical (one arm per line in braces) **unless** they fit as
+    single-line bar form `match s | arm | arm` (R-MATCH-BARS); braced sources
+    that fit rewrite to bars, and over-budget bars rewrite to braces
   - multi-constructor ADTs are vertical with leading `|`
   - a fitting single constructor is inline; a single nullary constructor
     retains its disambiguating bar (`type X = | X`)
@@ -1007,10 +1009,12 @@ product-visible choices that production formatter code may depend on.
   pattern is `Some(r) | None`). Nested bar-form matches in an arm body are
   **greedy** (they absorb following `| arm` tokens); parenthesize the inner
   match or use braces when the outer match continues. AST:
-  `MatchStyle::Bars` vs `Braced`. **Bar form is single-line only** in the
+  `MatchStyle::Bars` vs `Braced`. **Bar form is the single-line layout** in the
   formatter: when the whole `match s | arm | …` fits the line budget and arms
-  are flat (no comments forcing a break), keep bars on one line; otherwise
-  rewrite to **braced** multi-line match (never multi-line `| arm` layout).
+  are flat (no comments forcing a break), print bars on one line — including
+  when the source was braced. Otherwise print **braced** multi-line match
+  (never multi-line `| arm` layout). Span-erased AST gate treats bar vs brace
+  as equivalent (`strip_spans` normalizes style to Braced).
   Does **not** reuse `?` (ternary / propagate).
 
 - **R-MATCH-IDENTITY (no identity matches):** a `match` is illegal when **every**
@@ -2219,6 +2223,162 @@ n => {
 
 **Not** a substitute for statement `if`/`else` with multi-step arms; those still
 use braces + `produce`/`return` (R-PRODUCE / R-RETURN-REQUIRED).
+
+## R-JSX — JSX desugar to `ono:ui` (2026-07-26)
+
+JSX is sugar for calls; **no new runtime AST kinds**.
+
+| Surface | Desugars to |
+|---------|-------------|
+| `<div a="b">{"x"}</div>` | `ui.el(tag: "div", props: [Prop(name: "a", value: "b")], children: [ui.text(of: "x")])` |
+| `<TodoItem title={t} />` | `todoItem(title: t)` — PascalCase → camelCase callee |
+| `<>…</>` | `ui.frag(children: […])` |
+| `{list.map(…)}` as sole child | used as the whole `children` list |
+| `{todo.title}` / other string-ish | bare expr; **String→Text at check/codegen** (not desugar) |
+
+Rules:
+
+- Requires `import "ono:ui"` (binder `ui`) and `Prop` in scope (`import { Prop } from "ono:ui"`).
+- **No raw text** between tags (lexer stays single-mode); use `{"…"}` or expressions.
+- Attribute names may be hyphenated (`data-id`).
+- Use HTML attribute names (`class`, `for` — not React's `className` / `htmlFor`).
+- Attr values must be `String` (`Prop`). Int/bool *literals* coerce at desugar;
+  expressions pass through (do not wrap in `inspect` — it JSON-quotes strings).
+- Host tags are lowercase; components are PascalCase functions (camelCase after desugar).
+- Tree type is the declared ADT `VNode` (not an untagged ReactNode union).
+
+Companion package: `lib/std/ui.ono` (`el` / `text` / `frag` / `renderHtml` /
+`startApp`).
+
+**Formatter:** print reverses the desugar for `ui.el` / `ui.frag` / `ui.text`
+(and `Prop` attr lists) so format keeps surface JSX. Hand-written `ui.el(…)`
+calls that match the desugar shape are also printed as JSX (one style).
+
+**JSX attribute names:** reserved keywords are legal as attr names so HTML
+`type="text"` / `type="submit"` parse (keyword token → name string).
+
+**Document shell:** `<!DOCTYPE html>` is not an element — prefix it as a string
+and render the rest with JSX (`<html>…</html>`).
+
+**Children / text (R-JSX lift):** parse-time desugar does **not** decide
+text-vs-node for holes. Only **literals** (`{"hi"}`, `{1}`, `{true}`) become
+`ui.text` at desugar. All other holes stay bare expressions. When checking a
+`VNode` expected type against a `String` found type, the checker records a
+span coercion and codegen emits `Text(s)` (`payloadCtor("Text", …)`). A `VNode`
+hole (e.g. `{body}`) is left alone. So `{todo.title}` and `{body}` both work
+without `{[body]}` escapes.
+
+## R-HTTP-CONTENT-LENGTH — UTF-8 octets (2026-07-26)
+
+HTTP `Content-Length` is the body size in **bytes**. Ono `string.length` counts
+**Unicode code points**. Non-ASCII responses (e.g. mjs with `…` in comments, or
+HTML with em dash) were truncated when `Content-Length` used `string.length`.
+
+**Request path:** when the socket is UTF-8 decoded, body framing uses
+`string.utf8ByteLength` / `string.utf8Prefix` against CL octets (headers still
+assumed ASCII so header code points == octets).
+
+Use `string.utf8ByteLength` when setting `contentLength` on responses
+(`http.ok`, error bodies, …).
+
+## R-APP-RESUME — Resumable fullstack TEA (`ono:app`) (2026-07-26)
+
+Generic app framework inspired by [Qwik](https://qwik.dev/) **resumability**,
+shaped by Ono laws (§9.2 no mutable Ono values; explicit boundaries).
+
+### What “resume” means here
+
+| Piece | Role |
+|-------|------|
+| Pure TEA | `initial` / `update` / `view` / `decode` — no framework mutability |
+| Declarative events | `data-action` / `data-payload` (no handler closures to serialize) |
+| SSR mount | `app.ssrRoot` / `ssrState` / `ssrBoot` / `ssrMount` as **VNodes** — no document shell |
+| Client boot | `app.resume` → model from state blob (or `initial`); **skip first paint** when `data-ono-ssr="1"` and root has content |
+| First interaction | `update` + paint; clear SSR marker |
+
+Unlike Qwik, we do **not** serialize fine-grained QRLs or lazy-load closures:
+listeners are pure data attributes; the only serialized app value is the **model**.
+That matches Ono’s “invalid states unrepresentable” + immutable model better than
+rehydrating closures.
+
+**Document chrome is app-owned JSX.** Viewport, title, lang, styles, and layout
+are not framework decisions — the app wraps `ssrMount` in a JSX document and
+calls `ui.renderHtml` (DOCTYPE is the only string prefix; it is not an element).
+
+`ui.renderHtml` treats `script` / `style` as raw-text elements (breakout-escape
+only) so state JSON and boot JS round-trip. Tag/attr **names** are validated;
+escape failures panic (never emit unescaped input). Resume **skip-first-paint**
+only when the state blob decodes successfully — corrupt/missing state logs and
+repaints from `initial` (no model/DOM desync).
+
+### API (`lib/std/app.ono`)
+
+- `encodeState` / `decodeState` — JSON of Ono runtime shapes (trust surface)
+- `ssrRoot` / `ssrState` / `ssrBoot` / `ssrMount` — resume wire **VNodes**
+- `resume(root, stateElementId, initial, view, update, decode)` — client entry
+- `stateElementId` — default id for the state blob (`"ono-state"`)
+
+`ui.startApp` remains CSR (always paints). Shim `skipFirstPaint` supports the
+resume path.
+
+### Example
+
+`examples/todo` — `boot` → `app.resume`; `renderSsr` is JSX `<html>…` around
+`app.ssrMount`.
+
+## R-UI-APP — Elm-style browser apps (2026-07-26)
+
+Interactive UI keeps Ono immutable (§9.2): **mutable model cell lives only in
+the DOM shim** (`ui_dom_shim.mjs`). TEA step logic is Ono (`ui.applyDomEvent`:
+wire kind → `UiEvent` → `decode` → `update`). The shim is DOM I/O only
+(listeners, `innerHTML`, focus restore). App code supplies pure `view` /
+`update` plus `decode: (UiEvent) => Option<Msg>`.
+
+```ono
+ui.startApp(
+  root: "#app",
+  initial: model,
+  view: view,
+  update: update,
+  decode: decodeEvent,
+)
+```
+
+Event wire protocol on rendered HTML (no handler props in JSX yet):
+
+| DOM | `UiEvent` |
+|-----|-----------|
+| click `[data-action]` (not input/textarea) | `Click(action, payload)` |
+| `input`/`textarea` `[data-action]` | `Input(action, payload, value)` |
+| `form[data-action]` submit | `Submit(action, payload, value)` |
+
+`data-payload` is optional (default `""`). Re-render is full `innerHTML` of the
+root; focus + selection on the same `data-action` field are restored.
+
+Companion: `int.fromString` for decoding integer payloads.
+
+## R-FMT-PIPE-CHAIN — Nested unary labeled calls → `|>` (2026-07-26)
+
+Nested single-argument labeled calls rewrite to left-associative pipelines:
+
+```ono
+int.toString(of: string.length(of: html))
+// →
+html |> string.length |> int.toString
+```
+
+Rules:
+
+- Each link is a `Call` with **exactly one** labeled argument (no bare/spread).
+- Callee is a pipe-stage shape: `Var`, field chain (`m.f`), or `CtorName`.
+- **Depth ≥ 2** (single-arg calls stay labeled: `int.toString(of: n)`).
+- Stages print bare (no empty `()`): `string.length`, not `string.length()`.
+- Under binary/`+` etc., the invented pipeline is parenthesized.
+- Comments inside the call span inhibit the rewrite.
+- Span-erased gate: both trees elide via `elide_unary_of_chain_to_pipe_in_module`.
+
+Multi-arg calls (`string.slice(of: s, from: a, to: b)`) are not auto-piped
+from nesting alone (first-param subject still needs an explicit `|>`).
 
 ## R-FMT-COND-ARM — Pure dual-`produce` conditionals → ternary (2026-07-24; extended 2026-07-26)
 

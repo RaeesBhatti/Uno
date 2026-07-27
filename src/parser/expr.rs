@@ -8,6 +8,16 @@ use crate::ast::{
 use crate::diag::{Code, Span};
 use crate::token::TokenKind;
 
+/// JSX tag kind after desugar.
+enum JsxTag {
+    /// Lowercase host tag → `ui.el(tag: "div", …)`.
+    Host(String),
+    /// PascalCase component → call `todoItem(…)` (first letter lowercased).
+    Component(String),
+    /// `<>…</>` → `ui.frag(children: […])`.
+    Fragment,
+}
+
 /// Selector for R-M2-9 wording in required-block positions.
 pub(super) enum BlockPos {
     IfBranch,
@@ -572,6 +582,9 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.if_expr(),
             TokenKind::Match => self.match_expr(),
             TokenKind::TemplateHead(_) | TokenKind::TemplateComplete(_) => self.template(None),
+            // JSX: primary `<` only when followed by a tag name or `>` (fragment).
+            // Comparison `a < b` is infix after a primary, not this path.
+            TokenKind::Lt if self.looks_like_jsx() => self.jsx_element(),
             TokenKind::Async => {
                 // R-M2-28: no async lambdas; `async` only marks function/test.
                 let span = self.peek().span;
@@ -604,6 +617,301 @@ impl<'a> Parser<'a> {
                 ))
             }
         }
+    }
+
+    // ─────────────────────────── JSX (desugar to ui.* calls) ─────────────────
+
+    /// True when `<` begins JSX: next token is a tag name or `>` (fragment).
+    fn looks_like_jsx(&self) -> bool {
+        // `peek()` is `<`. Look at the following non-newline token via raw cursor.
+        let mut i = self.pos + 1;
+        while i < self.tokens.len() {
+            match &self.tokens[i].kind {
+                TokenKind::Newline => {
+                    i += 1;
+                    continue;
+                }
+                TokenKind::LowerIdent(_) | TokenKind::UpperIdent(_) | TokenKind::Gt => {
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Parse a JSX element / fragment and desugar to `ui.el` / component call / `ui.frag`.
+    ///
+    /// Children are only nested tags and `{ expr }` holes (no raw text — avoids a
+    /// second lexer mode). String/int/bool/void literals in holes become `ui.text`.
+    fn jsx_element(&mut self) -> PResult<Expr> {
+        self.with_mode(NewlineMode::Skip, |p| p.jsx_element_inner())
+    }
+
+    fn jsx_element_inner(&mut self) -> PResult<Expr> {
+        let start = self.expect(&TokenKind::Lt, "to open a JSX tag")?.span;
+
+        // Fragment: <>…</>
+        if matches!(self.peek().kind, TokenKind::Gt) {
+            self.bump(); // `>`
+            let children = self.jsx_children(JsxTag::Fragment)?;
+            // </
+            self.expect(&TokenKind::Lt, "to close a JSX fragment")?;
+            self.expect(&TokenKind::Slash, "in `</>`")?;
+            let end = self.expect(&TokenKind::Gt, "to finish `</>`")?.span;
+            return Ok(jsx_frag_call(children, span_join(start, end)));
+        }
+
+        let tag = match &self.peek().kind {
+            TokenKind::LowerIdent(n) => {
+                let name = n.clone();
+                self.bump();
+                JsxTag::Host(name)
+            }
+            TokenKind::UpperIdent(n) => {
+                let name = n.clone();
+                self.bump();
+                JsxTag::Component(name)
+            }
+            other => {
+                let found = describe_kind(other);
+                let span = self.peek().span;
+                return Err(self.error(
+                    Code::E0011,
+                    span,
+                    format!("expected a JSX tag name, found {found}"),
+                    Some("use `<div>…</div>`, `<TodoItem … />`, or `<>…</>`".into()),
+                ));
+            }
+        };
+
+        let (props, self_closing, attrs_end) = self.jsx_attrs()?;
+        if self_closing {
+            let end = attrs_end;
+            let children = Vec::new();
+            return Ok(jsx_open_call(&tag, props, children, span_join(start, end)));
+        }
+
+        let children = self.jsx_children(tag_ref(&tag))?;
+        // Closing tag </name>
+        self.expect(&TokenKind::Lt, "to close a JSX element")?;
+        self.expect(&TokenKind::Slash, "in a JSX closing tag")?;
+        match &tag {
+            JsxTag::Host(open) => {
+                let close = self.expect_lower("as a JSX closing tag name")?;
+                if close.name != *open {
+                    return Err(self.error(
+                        Code::E0011,
+                        close.span,
+                        format!(
+                            "JSX closing tag `{}` does not match opening `{open}`",
+                            close.name
+                        ),
+                        None,
+                    ));
+                }
+            }
+            JsxTag::Component(open) => {
+                let close_tok = self.peek().clone();
+                match &close_tok.kind {
+                    TokenKind::UpperIdent(n) => {
+                        let n = n.clone();
+                        let span = close_tok.span;
+                        self.bump();
+                        if n != *open {
+                            return Err(self.error(
+                                Code::E0011,
+                                span,
+                                format!("JSX closing tag `{n}` does not match opening `{open}`"),
+                                None,
+                            ));
+                        }
+                    }
+                    other => {
+                        let found = describe_kind(other);
+                        return Err(self.error(
+                            Code::E0011,
+                            close_tok.span,
+                            format!("expected JSX closing tag `{open}`, found {found}"),
+                            None,
+                        ));
+                    }
+                }
+            }
+            JsxTag::Fragment => unreachable!("fragment handled above"),
+        }
+        let end = self.expect(&TokenKind::Gt, "to finish a JSX closing tag")?.span;
+        Ok(jsx_open_call(&tag, props, children, span_join(start, end)))
+    }
+
+    /// Attributes until `>` or `/>`. Returns (prop list expr elements, self_closing, end span).
+    fn jsx_attrs(&mut self) -> PResult<(Vec<Expr>, bool, Span)> {
+        let mut props: Vec<Expr> = Vec::new();
+        loop {
+            match &self.peek().kind {
+                TokenKind::Slash => {
+                    self.bump();
+                    let end = self.expect(&TokenKind::Gt, "after `/` in self-closing JSX")?.span;
+                    return Ok((props, true, end));
+                }
+                TokenKind::Gt => {
+                    let end = self.bump().span;
+                    return Ok((props, false, end));
+                }
+                // Attr names: lowercase idents, or keywords used as HTML names (`type`, `as`, …).
+                k if jsx_attr_name_start(k) => {
+                    let name = self.jsx_attr_name()?;
+                    let value = if matches!(self.peek().kind, TokenKind::Eq) {
+                        self.bump(); // `=`
+                        match &self.peek().kind {
+                            TokenKind::Str(s) => {
+                                let s = s.clone();
+                                let span = self.peek().span;
+                                self.bump();
+                                Expr {
+                                    span,
+                                    kind: ExprKind::Str(s),
+                                }
+                            }
+                            TokenKind::LBrace => {
+                                self.bump(); // `{`
+                                let e = self.expr()?;
+                                self.expect(&TokenKind::RBrace, "to close a JSX attribute expression")?;
+                                e
+                            }
+                            other => {
+                                let found = describe_kind(other);
+                                let span = self.peek().span;
+                                return Err(self.error(
+                                    Code::E0011,
+                                    span,
+                                    format!(
+                                        "expected a string or `{{ expr }}` after `=` in JSX, found {found}"
+                                    ),
+                                    None,
+                                ));
+                            }
+                        }
+                    } else {
+                        // Boolean attribute: `disabled` → "true"
+                        Expr {
+                            span: name.span,
+                            kind: ExprKind::Str("true".into()),
+                        }
+                    };
+                    // Coerce non-string attr values via string template? MVP: only strings
+                    // at typecheck — wrap non-str with inspect or require string.
+                    let value = jsx_attr_value_as_string(value);
+                    props.push(jsx_prop_ctor(name.name, value, name.span));
+                }
+                other => {
+                    let found = describe_kind(other);
+                    let span = self.peek().span;
+                    return Err(self.error(
+                        Code::E0011,
+                        span,
+                        format!("expected a JSX attribute, `/>`, or `>`, found {found}"),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Attribute name: `class`, keyword HTML names (`type`), or hyphenated
+    /// `data-id` (HTML data attributes). Keywords are allowed so `type="text"`
+    /// is legal even though `type` is reserved in expression position.
+    fn jsx_attr_name(&mut self) -> PResult<LowerName> {
+        let first = self.expect_jsx_attr_name_part("as a JSX attribute name")?;
+        let mut name = first.name;
+        let mut end = first.span.end;
+        while matches!(self.peek().kind, TokenKind::Minus) {
+            self.bump(); // `-`
+            let part = self.expect_jsx_attr_name_part("after `-` in a JSX attribute name")?;
+            name.push('-');
+            name.push_str(&part.name);
+            end = part.span.end;
+        }
+        Ok(LowerName {
+            name,
+            span: Span {
+                file: first.span.file,
+                start: first.span.start,
+                end,
+            },
+        })
+    }
+
+    fn expect_jsx_attr_name_part(&mut self, ctx: &str) -> PResult<LowerName> {
+        match &self.peek().kind {
+            TokenKind::LowerIdent(n) => {
+                let name = n.clone();
+                let span = self.peek().span;
+                self.bump();
+                Ok(LowerName { name, span })
+            }
+            k if jsx_keyword_attr_name(k).is_some() => {
+                let name = jsx_keyword_attr_name(k).unwrap().to_string();
+                let span = self.peek().span;
+                self.bump();
+                Ok(LowerName { name, span })
+            }
+            other => {
+                let found = describe_kind(other);
+                let span = self.peek().span;
+                Err(self.error(
+                    Code::E0011,
+                    span,
+                    format!("expected a JSX attribute name {ctx}, found {found}"),
+                    None,
+                ))
+            }
+        }
+    }
+
+    fn jsx_children(&mut self, open: JsxTag) -> PResult<Vec<Expr>> {
+        let _ = open;
+        let mut kids: Vec<Expr> = Vec::new();
+        loop {
+            // End of children: `</`
+            if matches!(self.peek().kind, TokenKind::Lt)
+                && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Slash))
+            {
+                break;
+            }
+            match &self.peek().kind {
+                TokenKind::Lt => {
+                    kids.push(self.jsx_element_inner()?);
+                }
+                TokenKind::LBrace => {
+                    self.bump(); // `{`
+                    let e = self.expr()?;
+                    self.expect(&TokenKind::RBrace, "to close a JSX child expression")?;
+                    kids.push(jsx_wrap_child(e));
+                }
+                TokenKind::Eof => {
+                    return Err(self.error(
+                        Code::E0011,
+                        self.peek().span,
+                        "unclosed JSX element".into(),
+                        Some("add a matching closing tag".into()),
+                    ));
+                }
+                other => {
+                    let found = describe_kind(other);
+                    let span = self.peek().span;
+                    return Err(self.error(
+                        Code::E0011,
+                        span,
+                        format!(
+                            "unexpected {found} in JSX children; use nested tags or `{{ expr }}` (raw text is not allowed)"
+                        ),
+                        Some("write `{\"hello\"}` or `{ui.text(of: name)}` instead of bare text".into()),
+                    ));
+                }
+            }
+        }
+        Ok(kids)
     }
 
     /// `return e` — full `expr_bp(0)` operand (R-M2-25). Bare `return` → E0025
@@ -1633,6 +1941,7 @@ fn can_start_expr(kind: &TokenKind) -> bool {
             | TokenKind::LParen
             | TokenKind::LBrace
             | TokenKind::LBracket
+            | TokenKind::Lt // JSX element / fragment
             | TokenKind::Bang
             | TokenKind::Minus
             | TokenKind::Await
@@ -1645,6 +1954,307 @@ fn can_start_expr(kind: &TokenKind) -> bool {
             | TokenKind::TemplateHead(_)
             | TokenKind::TemplateComplete(_)
     )
+}
+
+// ── JSX desugar helpers (no new AST kinds) ─────────────────────────────
+
+/// Token can begin a JSX attribute name (lowercase ident or reserved word).
+fn jsx_attr_name_start(kind: &TokenKind) -> bool {
+    matches!(kind, TokenKind::LowerIdent(_)) || jsx_keyword_attr_name(kind).is_some()
+}
+
+/// Map reserved keywords to their HTML attribute spelling when used as attr names.
+fn jsx_keyword_attr_name(kind: &TokenKind) -> Option<&'static str> {
+    match kind {
+        TokenKind::Type => Some("type"),
+        TokenKind::As => Some("as"),
+        TokenKind::Let => Some("let"),
+        TokenKind::If => Some("if"),
+        TokenKind::Else => Some("else"),
+        TokenKind::Match => Some("match"),
+        TokenKind::Return => Some("return"),
+        TokenKind::Produce => Some("produce"),
+        TokenKind::Async => Some("async"),
+        TokenKind::Await => Some("await"),
+        TokenKind::Try => Some("try"),
+        TokenKind::Extern => Some("extern"),
+        TokenKind::Test => Some("test"),
+        TokenKind::Panic => Some("panic"),
+        TokenKind::Inspect => Some("inspect"),
+        TokenKind::True => Some("true"),
+        TokenKind::False => Some("false"),
+        TokenKind::Void => Some("void"),
+        TokenKind::Private => Some("private"),
+        TokenKind::Function => Some("function"),
+        TokenKind::Export => Some("export"),
+        TokenKind::Import => Some("import"),
+        _ => None,
+    }
+}
+
+fn tag_ref(tag: &JsxTag) -> JsxTag {
+    match tag {
+        JsxTag::Host(s) => JsxTag::Host(s.clone()),
+        JsxTag::Component(s) => JsxTag::Component(s.clone()),
+        JsxTag::Fragment => JsxTag::Fragment,
+    }
+}
+
+fn ui_member(method: &str, span: Span) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::Field {
+            base: Box::new(Expr {
+                span,
+                kind: ExprKind::Var("ui".into()),
+            }),
+            name: LowerName {
+                name: method.into(),
+                span,
+            },
+        },
+    }
+}
+
+fn labeled_arg(label: &str, value: Expr) -> Arg {
+    let span = value.span;
+    Arg::Labeled {
+        label: LowerName {
+            name: label.into(),
+            span,
+        },
+        value,
+    }
+}
+
+fn jsx_prop_ctor(name: String, value: Expr, span: Span) -> Expr {
+    Expr {
+        span: span_join(span, value.span),
+        kind: ExprKind::Call {
+            callee: Box::new(Expr {
+                span,
+                kind: ExprKind::CtorName("Prop".into()),
+            }),
+            args: vec![
+                labeled_arg("name", Expr {
+                    span,
+                    kind: ExprKind::Str(name),
+                }),
+                labeled_arg("value", value),
+            ],
+        },
+    }
+}
+
+/// Attribute values must be `String` for `Prop` / `renderHtml`.
+/// Coerce int/bool *literals* to strings; leave other expressions as-is so
+/// `class={cls}` keeps the raw String (do **not** wrap in `inspect` —
+/// `inspect` JSON-quotes strings and would emit `class="&quot;…&quot;"`).
+/// Non-String expressions are a type error at the call site (R-JSX).
+fn jsx_attr_value_as_string(value: Expr) -> Expr {
+    match &value.kind {
+        ExprKind::Str(_) => value,
+        ExprKind::Int(n) => Expr {
+            span: value.span,
+            kind: ExprKind::Str(n.to_string()),
+        },
+        ExprKind::Bool(b) => Expr {
+            span: value.span,
+            kind: ExprKind::Str(if *b { "true".into() } else { "false".into() }),
+        },
+        _ => value,
+    }
+}
+
+/// True when `e` is likely a `List<VNode>` (use as the whole `children` list).
+///
+/// Only list literals and list-producing calls/pipes (`map` / `filter` /
+/// `append` / `prepend`). Bare pipes like `{title |> string.trim}` must **not**
+/// be treated as children lists (they are single string/node holes).
+fn is_likely_vnode_list(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::List(_) => true,
+        ExprKind::Call { callee, .. } => is_list_producing_callee(callee),
+        // Pipes are left-associated: only treat as a children list when some
+        // stage is a list combinator (`map` / `filter` / …).
+        ExprKind::Pipe { subject, stage, .. } => {
+            is_list_producing_stage(stage) || is_likely_vnode_list(subject)
+        }
+        _ => false,
+    }
+}
+
+fn is_list_producing_callee(callee: &Expr) -> bool {
+    match &callee.kind {
+        ExprKind::Field { name, .. } => {
+            matches!(name.name.as_str(), "map" | "filter" | "append" | "prepend")
+        }
+        _ => false,
+    }
+}
+
+fn is_list_producing_stage(stage: &Expr) -> bool {
+    match &stage.kind {
+        ExprKind::Field { name, .. } => {
+            matches!(name.name.as_str(), "map" | "filter" | "append" | "prepend")
+        }
+        ExprKind::Call { callee, .. } => is_list_producing_callee(callee),
+        _ => false,
+    }
+}
+
+/// Build the `children` argument: a lone list-producing expr is used as-is;
+/// otherwise wrap each child and build a list.
+fn jsx_children_arg(kids: Vec<Expr>, span: Span) -> Expr {
+    if kids.len() == 1 && is_likely_vnode_list(&kids[0]) {
+        return kids.into_iter().next().unwrap();
+    }
+    Expr {
+        span,
+        kind: ExprKind::List(kids.into_iter().map(jsx_wrap_child).collect()),
+    }
+}
+
+/// Coerce a JSX child to a list element for `children: List<VNode>`.
+///
+/// **Only literals** become `ui.text` here (syntax-unambiguous). All other
+/// holes stay as written: `String` holes are lifted to `Text` by type-directed
+/// coercion at check/codegen (R-JSX); `VNode` holes pass through unchanged.
+/// Parse-time must not guess text vs node (no `ui.text` on vars/fields).
+fn jsx_wrap_child(e: Expr) -> Expr {
+    match &e.kind {
+        ExprKind::Str(_) => {
+            let span = e.span;
+            Expr {
+                span,
+                kind: ExprKind::Call {
+                    callee: Box::new(ui_member("text", span)),
+                    args: vec![labeled_arg("of", e)],
+                },
+            }
+        }
+        ExprKind::Int(n) => {
+            let span = e.span;
+            Expr {
+                span,
+                kind: ExprKind::Call {
+                    callee: Box::new(ui_member("text", span)),
+                    args: vec![labeled_arg(
+                        "of",
+                        Expr {
+                            span,
+                            kind: ExprKind::Str(n.to_string()),
+                        },
+                    )],
+                },
+            }
+        }
+        ExprKind::Bool(b) => {
+            let span = e.span;
+            Expr {
+                span,
+                kind: ExprKind::Call {
+                    callee: Box::new(ui_member("text", span)),
+                    args: vec![labeled_arg(
+                        "of",
+                        Expr {
+                            span,
+                            kind: ExprKind::Str(if *b { "true".into() } else { "false".into() }),
+                        },
+                    )],
+                },
+            }
+        }
+        // Nested trees, calls, vars, fields, pipes, … — leave bare for typing.
+        _ => e,
+    }
+}
+
+fn jsx_frag_call(children: Vec<Expr>, span: Span) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::Call {
+            callee: Box::new(ui_member("frag", span)),
+            args: vec![labeled_arg("children", jsx_children_arg(children, span))],
+        },
+    }
+}
+
+fn jsx_open_call(tag: &JsxTag, props: Vec<Expr>, children: Vec<Expr>, span: Span) -> Expr {
+    match tag {
+        JsxTag::Fragment => jsx_frag_call(children, span),
+        JsxTag::Host(name) => Expr {
+            span,
+            kind: ExprKind::Call {
+                callee: Box::new(ui_member("el", span)),
+                args: vec![
+                    labeled_arg(
+                        "tag",
+                        Expr {
+                            span,
+                            kind: ExprKind::Str(name.clone()),
+                        },
+                    ),
+                    labeled_arg(
+                        "props",
+                        Expr {
+                            span,
+                            kind: ExprKind::List(props),
+                        },
+                    ),
+                    labeled_arg("children", jsx_children_arg(children, span)),
+                ],
+            },
+        },
+        JsxTag::Component(name) => {
+            let fn_name = decapitalize(name);
+            let mut args: Vec<Arg> = props
+                .into_iter()
+                .filter_map(|p| {
+                    // Prop(name: "x", value: v) → labeled arg x: v
+                    match &p.kind {
+                        ExprKind::Call { args, .. } if args.len() == 2 => {
+                            let n = match &args[0] {
+                                Arg::Labeled { value, .. } => match &value.kind {
+                                    ExprKind::Str(s) => Some(s.clone()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }?;
+                            let v = match &args[1] {
+                                Arg::Labeled { value, .. } => value.clone(),
+                                Arg::Bare(value) => value.clone(),
+                                _ => return None,
+                            };
+                            Some(labeled_arg(&n, v))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            if !children.is_empty() {
+                args.push(labeled_arg("children", jsx_children_arg(children, span)));
+            }
+            Expr {
+                span,
+                kind: ExprKind::Call {
+                    callee: Box::new(Expr {
+                        span,
+                        kind: ExprKind::Var(fn_name),
+                    }),
+                    args,
+                },
+            }
+        }
+    }
+}
+
+fn decapitalize(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) => c.to_lowercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 impl<'a> Parser<'a> {

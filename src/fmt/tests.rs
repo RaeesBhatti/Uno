@@ -276,8 +276,13 @@ fn match_guard_lambda_retains_outer_group() {
     let src = "let y = match x { _ if ((z) => z) => 1, _ => 2 }\n";
     let out = format_src(src).expect("format");
     assert!(
-        out.contains("_ if ((z) => z) => 1,"),
+        out.contains("_ if ((z) => z) => 1"),
         "expected guard lambda group:\n{out}"
+    );
+    // Fits as single-line bars (R-MATCH-BARS).
+    assert!(
+        out.contains("match x | _ if ((z) => z) => 1 | _ => 2"),
+        "expected bar form when flat:\n{out}"
     );
     let twice = format_src(&out).expect("second");
     assert_eq!(out, twice);
@@ -661,6 +666,29 @@ fn match_bar_form_collapses_multiline_when_fits() {
 }
 
 #[test]
+fn match_braced_rewrites_to_bars_when_fits() {
+    // Simple Result unwrap-or match: braced source → single-line bars.
+    let src = r#"function f(id: Int): Int {
+  let n = match id + 1 {
+    Ok(v) => v,
+    Err(_) => id,
+  }
+  return n
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("let n = match id + 1 | Ok(v) => v | Err(_) => id"),
+        "braced match should become single-line bars when it fits:\n{out}"
+    );
+    assert!(
+        !out.contains("match id + 1 {"),
+        "should not keep multi-line braces:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
 fn match_bar_form_rewrites_to_braces_when_over_budget() {
     // Long arm bodies cannot stay single-line under LINE_BUDGET (100).
     let src = r#"function f(o: Option<String>): Result<String, Unit> {
@@ -730,8 +758,12 @@ fn if_else_pure_produce_becomes_ternary_when_fits() {
 "#;
     let out = format_src(src).unwrap();
     assert!(
-        out.contains("_ => x < 0 ? 0 : x,"),
+        out.contains("_ => x < 0 ? 0 : x"),
         "pure produce if/else should become ternary when it fits:\n{out}"
+    );
+    assert!(
+        out.contains("match x | _ => x < 0 ? 0 : x"),
+        "simple match should be single-line bars:\n{out}"
     );
     assert!(
         !out.contains("produce"),
@@ -796,8 +828,12 @@ fn produce_if_else_pure_produce_becomes_ternary_when_fits() {
 "#;
     let out = format_src(src).unwrap();
     assert!(
-        out.contains("_ => x < 0 ? 0 : x,"),
+        out.contains("_ => x < 0 ? 0 : x"),
         "produce-if pure arms should become ternary when they fit:\n{out}"
+    );
+    assert!(
+        out.contains("match x | _ => x < 0 ? 0 : x"),
+        "simple match should be single-line bars:\n{out}"
     );
     assert!(
         !out.contains("produce if") && !out.contains("produce 0"),
@@ -938,8 +974,12 @@ fn if_else_match_all_returns_elide_else() {
         "else before always-returning match should be elided:\n{out}"
     );
     assert!(
-        out.contains("return None\n  }\n\n  match x {"),
+        out.contains("return None\n  }\n\n  match x"),
         "match should follow if after a blank:\n{out}"
+    );
+    assert!(
+        out.contains("match x | 0 => return Some(0) | _ => return Some(x)"),
+        "simple match should be single-line bars:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
 }
@@ -986,6 +1026,58 @@ fn early_exit_if_blank_line_before_continuation() {
         "must not blank after a single preceding let:\n{out}"
     );
     assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn nested_unary_calls_rewrite_to_pipe_chain() {
+    // R-FMT-PIPE-CHAIN: two+ nested single-arg labeled calls → `|>`.
+    let src = r#"
+import "ono:int"
+import "ono:string"
+
+export function main(): String {
+  let html = "hi"
+  return int.toString(of: string.length(of: html))
+}
+"#;
+    let out = format_src(src).unwrap();
+    assert!(
+        out.contains("html |> string.length |> int.toString"),
+        "nested unary of-calls should pipe:\n{out}"
+    );
+    assert!(
+        !out.contains("int.toString(of: string.length"),
+        "must not keep nested call form:\n{out}"
+    );
+    // Single-arg stays labeled (not a chain).
+    let single = r#"
+import "ono:int"
+export function f(n: Int): String {
+  return int.toString(of: n)
+}
+"#;
+    let single_out = format_src(single).unwrap();
+    assert!(
+        single_out.contains("int.toString(of: n)"),
+        "single unary call stays labeled:\n{single_out}"
+    );
+    // Binary operand needs parens around the invented pipeline.
+    let in_add = r#"
+import "ono:int"
+import "ono:string"
+export function f(html: String): String {
+  return "bytes: " + int.toString(of: string.length(of: html))
+}
+"#;
+    let add_out = format_src(in_add).unwrap();
+    assert!(
+        add_out.contains("\"bytes: \" + (html |> string.length |> int.toString)")
+            || add_out.contains("\"bytes: \" +(html |> string.length |> int.toString)"),
+        "pipe under + needs grouping:\n{add_out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+    assert_eq!(single_out, format_src(&single_out).unwrap());
+    assert_eq!(add_out, format_src(&add_out).unwrap());
 }
 
 #[test]
@@ -1375,4 +1467,67 @@ function make(t: String, v: String): Token {
         out.contains("Token(ty: t, index: 0, value: v)"),
         "different names must stay labeled:\n{out}"
     );
+}
+
+#[test]
+fn jsx_surface_preserved_on_format() {
+    // R-JSX: AST is desugared `ui.el` calls, but the formatter re-emits surface
+    // JSX. Invented string carriers (tag/attr names) must not corrupt print.
+    let src = r#"
+import "ono:ui"
+import { type VNode, type Prop, Prop } from "ono:ui"
+
+function row(cls: String, mark: String): VNode {
+  return (
+    <li class={cls} data-id={1}>
+      <span class="mark">{mark}</span>
+    </li>
+  )
+}
+"#;
+    let out = format_src(src).expect("format jsx");
+    assert!(
+        out.contains("<li")
+            && out.contains("class={cls}")
+            && out.contains("data-id=")
+            && out.contains("<span")
+            && out.contains("{mark}")
+            && !out.contains("ui.el"),
+        "expected surface JSX, not ui.el calls:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn produce_if_with_match_else_becomes_form3() {
+    // Else arm is match — not ternary-legal — but still always-exit produce if
+    // as a block item → R-FMT-EARLY-RETURN form-3.
+    let src = r#"
+function countOpen(items: List<Todo>): Int {
+  return match items {
+    [] => 0,
+    [t, ...rest] => {
+      let n = countOpen(items: rest)
+      produce if (t.done) {
+        produce n
+      } else {
+        produce match n + 1 {
+          Ok(v) => v,
+          Err(_) => n,
+        }
+      }
+    },
+  }
+}
+"#;
+    let out = format_src(src).expect("format");
+    assert!(
+        out.contains("if (t.done)")
+            && out.contains("produce n")
+            && out.contains("produce match n + 1")
+            && !out.contains("} else {")
+            && !out.contains("produce if"),
+        "expected form-3 early-return (no else / no produce if):\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
 }

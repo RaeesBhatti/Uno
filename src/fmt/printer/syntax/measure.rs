@@ -1,11 +1,13 @@
 //! Read-only flat/physical layout measurement.
 
-use super::super::super::{LINE_BUDGET, literal_kind_pred, literal_token_span_within};
+use super::super::super::{
+    LINE_BUDGET, literal_kind_pred, literal_token_span_within, string_literal_spelling,
+};
 use super::super::Printer;
 use super::{ParentCtx, paren_needed};
 use crate::ast::{
     self, Arg, Block, BlockItem, Ctor, CtorKind, CtorPatternArg, ElseBranch, Expr, ExprKind,
-    ListRest, MatchArm, MatchStyle, Pattern, PatternKind, PatternLit, PipeOp, RecordFieldPattern,
+    ListRest, MatchArm, Pattern, PatternKind, PatternLit, PipeOp, RecordFieldPattern,
     RecordItem, Template, TemplateTag, TypeExpr, TypeExprKind, UnaryOp,
 };
 use crate::diag::Span;
@@ -354,7 +356,13 @@ impl<'a> Printer<'a> {
     #[allow(dead_code)]
     pub(super) fn measure_flat_expr(&self, expr: &Expr) -> usize {
         match &expr.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => {
+            ExprKind::Str(s) => {
+                // Value-matched provenance or synthesized spelling (R-JSX).
+                let spelling =
+                    string_literal_spelling(self.file.text(), &self.tokens, expr.span, s);
+                spelling.chars().count()
+            }
+            ExprKind::Int(_) | ExprKind::Float(_) => {
                 // Provenance-verified token span only — group-widened spans
                 // must not inflate measurement (idempotence at width edges).
                 let pred = literal_kind_pred(expr).unwrap_or(|_| false);
@@ -425,8 +433,21 @@ impl<'a> Printer<'a> {
                 w
             }
             ExprKind::Call { callee, args } => {
-                2 + self.measure_flat_expr_in_ctx(callee, ParentCtx::Postfix)
-                    + self.measure_args_flat(args)
+                // R-FMT-PIPE-CHAIN: nested unary labeled calls print as `|>`.
+                if let Some((subject, stages)) = ast::unary_pipe_chain_from_call(callee, args) {
+                    let mut w = self.measure_flat_expr_in_ctx(subject, ParentCtx::PipeLeft);
+                    for st in stages {
+                        w = w
+                            .saturating_add(1)
+                            .saturating_add(2)
+                            .saturating_add(1)
+                            .saturating_add(self.measure_flat_expr_in_ctx(st, ParentCtx::PipeRight));
+                    }
+                    w
+                } else {
+                    2 + self.measure_flat_expr_in_ctx(callee, ParentCtx::Postfix)
+                        + self.measure_args_flat(args)
+                }
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 self.measure_flat_expr_in_ctx(lhs, ParentCtx::BinLeft(*op))
@@ -512,16 +533,14 @@ impl<'a> Printer<'a> {
                 // comma list (R-M3-8).
                 usize::MAX / 4
             }
-            // Braced matches are always vertical (R-M3-8). Bar-form matches
-            // may be flat when every arm fits on one line (R-MATCH-BARS).
+            // Matches measure as single-line bar form when every arm is flat
+            // (R-MATCH-BARS); otherwise vertical (huge width). Source style is
+            // irrelevant — braced rewrites to bars when they fit.
             ExprKind::Match {
                 scrutinee,
                 arms,
-                style,
-            } => match style {
-                MatchStyle::Bars => self.measure_flat_bar_match(scrutinee, arms),
-                MatchStyle::Braced => usize::MAX / 4,
-            },
+                style: _,
+            } => self.measure_flat_bar_match(scrutinee, arms),
             // If/else arms are multi-line unless pure dual-`produce` (R-FMT-COND-ARM
             // measures as ternary width so outer lambdas/calls can stay flat).
             ExprKind::If(_) => {
@@ -725,7 +744,13 @@ impl<'a> Printer<'a> {
     /// nested carriers reset columns rather than aggregating max-width.
     pub(super) fn advance_col_for_flat_expr(&self, col: &mut usize, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => {
+            ExprKind::Str(s) => {
+                let spelling =
+                    string_literal_spelling(self.file.text(), &self.tokens, expr.span, s);
+                *col = col.saturating_add(spelling.chars().count());
+                *col > LINE_BUDGET
+            }
+            ExprKind::Int(_) | ExprKind::Float(_) => {
                 // Provenance-verified token span only — group-widened spans
                 // must not inflate flat fitting (idempotence at width edges).
                 let pred = literal_kind_pred(expr).unwrap_or(|_| false);
@@ -759,6 +784,21 @@ impl<'a> Printer<'a> {
                 self.advance_col_for_flat_expr_in_ctx(col, inner, ParentCtx::PropagateInner)
             }
             ExprKind::Call { callee, args } => {
+                if let Some((subject, stages)) = ast::unary_pipe_chain_from_call(callee, args) {
+                    if self.advance_col_for_flat_expr_in_ctx(col, subject, ParentCtx::PipeLeft) {
+                        return true;
+                    }
+                    for st in stages {
+                        *col = col.saturating_add(1 + 2 + 1); // " |> "
+                        if *col > LINE_BUDGET {
+                            return true;
+                        }
+                        if self.advance_col_for_flat_expr_in_ctx(col, st, ParentCtx::PipeRight) {
+                            return true;
+                        }
+                    }
+                    return *col > LINE_BUDGET;
+                }
                 if self.advance_col_for_flat_expr_in_ctx(col, callee, ParentCtx::Postfix) {
                     return true;
                 }
@@ -1036,47 +1076,48 @@ impl<'a> Printer<'a> {
                 // Multi-item / let blocks are vertical owners.
                 true
             }
+            // Bar and braced share one flat form: `match s | arm | arm …`
+            // (R-MATCH-BARS). Non-flat arms return huge width → force vertical.
             ExprKind::Match {
                 scrutinee,
                 arms,
-                style,
-            } => match style {
-                MatchStyle::Bars => {
-                    // `match ` already counted by caller? No — full expr width.
-                    *col = col.saturating_add(6); // `match `
+                style: _,
+            } => {
+                *col = col.saturating_add(6); // `match `
+                if *col > LINE_BUDGET {
+                    return true;
+                }
+                if self.advance_col_for_flat_expr(col, scrutinee) {
+                    return true;
+                }
+                for arm in arms {
+                    if self.measure_flat_match_arm(arm) >= usize::MAX / 4 {
+                        return true;
+                    }
+                    *col = col.saturating_add(3); // ` | `
                     if *col > LINE_BUDGET {
                         return true;
                     }
-                    if self.advance_col_for_flat_expr(col, scrutinee) {
+                    *col = col.saturating_add(self.measure_flat_pattern(&arm.pattern));
+                    if let Some(g) = &arm.guard {
+                        *col = col.saturating_add(4); // ` if `
+                        if self.advance_col_for_flat_expr(col, g) {
+                            return true;
+                        }
+                    }
+                    *col = col.saturating_add(4); // ` => `
+                    if *col > LINE_BUDGET {
                         return true;
                     }
-                    for arm in arms {
-                        *col = col.saturating_add(3); // ` | `
-                        if *col > LINE_BUDGET {
-                            return true;
-                        }
-                        *col = col.saturating_add(self.measure_flat_pattern(&arm.pattern));
-                        if let Some(g) = &arm.guard {
-                            *col = col.saturating_add(4); // ` if `
-                            if self.advance_col_for_flat_expr(col, g) {
-                                return true;
-                            }
-                        }
-                        *col = col.saturating_add(4); // ` => `
-                        if *col > LINE_BUDGET {
-                            return true;
-                        }
-                        if self.advance_col_for_flat_expr(col, &arm.body) {
-                            return true;
-                        }
-                        if *col > LINE_BUDGET {
-                            return true;
-                        }
+                    if self.advance_col_for_flat_expr(col, &arm.body) {
+                        return true;
                     }
-                    *col > LINE_BUDGET
+                    if *col > LINE_BUDGET {
+                        return true;
+                    }
                 }
-                MatchStyle::Braced => true, // always vertical
-            },
+                *col > LINE_BUDGET
+            }
             ExprKind::If(_) => {
                 // Pure dual-`produce` if/else advances as ternary (R-FMT-COND-ARM).
                 if let Some((cond, then_e, else_e)) = ast::pure_cond_arm_branches(expr) {

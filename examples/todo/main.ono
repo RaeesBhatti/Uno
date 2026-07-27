@@ -1,0 +1,221 @@
+// Todo — pure TEA on `ono:app` (SSR + resumable client boot).
+//
+//   ono build examples/todo/main.ono --out examples/todo/dist
+//
+// SSR document (resumable HTML):
+//   node lib/runtime/run_main.mjs examples/todo/dist/main.mjs > examples/todo/dist/index.html
+//   cd examples/todo/dist && python3 -m http.server 8766
+//
+// Live CSR from empty shell (examples/todo/index.html):
+//   cd examples/todo && python3 -m http.server 8766
+
+import "ono:ui"
+import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit } from "ono:ui"
+import "ono:app"
+import "ono:list"
+import { Keep, Drop } from "ono:core"
+import "ono:string"
+import "ono:int"
+import "ono:log"
+
+// ── Model ──────────────────────────────────────────────────────────────
+
+export type Todo = Todo(id: Int, title: String, done: Bool)
+
+export type Model = Model(nextId: Int, items: List<Todo>, draft: String)
+
+export type Msg =
+  | SetDraft(String)
+  | Add
+  /// Commit a title from form submit (live DOM value), not only prior Input.
+  | AddFrom(String)
+  | Toggle(id: Int)
+  | ClearDone
+
+export let initial: Model = Model(
+  nextId: 3,
+  items: [
+    Todo(id: 1, title: "Learn Ono JSX", done: false),
+    Todo(id: 2, title: "Ship a todo demo", done: false),
+  ],
+  draft: "",
+)
+
+export function update(model: Model, msg: Msg): Model {
+  return match msg {
+    SetDraft(s) => Model(nextId: model.nextId, items: model.items, draft: s),
+    Add => addTodo(model: model, title: model.draft),
+    AddFrom(title) => addTodo(model: model, title: title),
+    Toggle(id) => Model(
+      nextId: model.nextId,
+      items: list.map(
+        over: model.items,
+        transform: (t: Todo) => t.id == id ? Todo(id: t.id, title: t.title, done: !t.done) : t,
+      ),
+      draft: model.draft,
+    ),
+    ClearDone => Model(
+      nextId: model.nextId,
+      items: list.filter(over: model.items, where: (t: Todo) => t.done ? Drop : Keep),
+      draft: model.draft,
+    ),
+  }
+}
+
+function addTodo(model: Model, title: String): Model {
+  if (string.length(of: title) == 0) {
+    return model
+  }
+
+  let id = model.nextId
+  // Never reuse ids on overflow (invalid multi-id state).
+  let n = match id + 1 {
+    Ok(v) => v,
+    Err(_) => panic("todo: nextId overflow"),
+  }
+  let item = Todo(id, title: title, done: false)
+
+  return Model(nextId: n, items: list.append(item, onto: model.items), draft: "")
+}
+
+/// Map DOM events (`data-action` / `data-payload`) to messages.
+export function decodeEvent(event: UiEvent): Option<Msg> {
+  return match event {
+    Click(action, payload) => match action {
+      "toggle" => match int.fromString(of: payload) | Ok(id) => Some(Toggle(id)) | Err(_) => None,
+      "add" => Some(Add),
+      "clear" => Some(ClearDone),
+      _ => None,
+    },
+    Input(action, _, value) => match action | "draft" => Some(SetDraft(value)) | _ => None,
+    // Use the live field value so autofill / submit without a prior input event still works.
+    Submit(action, _, value) => match action {
+      "add" => Some(AddFrom(value)),
+      _ => None,
+    },
+  }
+}
+
+// ── View (JSX) ─────────────────────────────────────────────────────────
+
+function todoRow(todo: Todo): VNode {
+  let cls = todo.done ? "todo done" : "todo"
+  let mark = todo.done ? "[x]" : "[ ]"
+  let idStr = int.toString(of: todo.id)
+
+  return <li class={cls} data-id={idStr} data-action="toggle" data-payload={idStr}>
+    <span class="mark">{mark}</span>
+    <span class="title">{todo.title}</span>
+  </li>
+}
+
+function todoList(items: List<Todo>): VNode {
+  return match items {
+    [] => <p class="empty">{"Nothing here — add a todo."}</p>,
+    _ => <ul class="todos">{list.map(over: items, transform: todoRow)}</ul>,
+  }
+}
+
+export function view(model: Model): VNode {
+  let open = countOpen(items: model.items)
+  let openLabel = int.toString(of: open) + " open"
+
+  return <div class="app">
+    <header>
+      <h1>{"Ono todos"}</h1>
+      <p class="sub">{openLabel}</p>
+    </header>
+    <section class="panel">
+      <form class="composer" data-action="add">
+        <input
+          class="draft-input"
+          type="text"
+          placeholder="What needs doing?"
+          value={model.draft}
+          data-action="draft"
+        />
+        <button type="submit" class="btn" data-action="add">
+          {"Add"}
+        </button>
+      </form>
+      {todoList(items: model.items)}
+      <p class="toolbar">
+        <button type="button" class="btn ghost" data-action="clear">
+          {"Clear done"}
+        </button>
+      </p>
+    </section>
+    <footer>
+      <p>{"Resumable TEA via ono:app — SSR HTML + state blob, no handler hydration."}</p>
+    </footer>
+  </div>
+}
+
+function countOpen(items: List<Todo>): Int {
+  return match items {
+    [] => 0,
+    [t, ...rest] => {
+      let n = countOpen(items: rest)
+      if (t.done) {
+        produce n
+      }
+
+      produce match n + 1 | Ok(v) => v | Err(_) => n
+    },
+  }
+}
+
+let pageStyles: String = "body{font-family:system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem;background:#0f1419;color:#e7ecf3}" + "h1{font-size:1.5rem;margin:0 0 .25rem}" + ".sub{color:#8b9bb4;margin:0 0 1.5rem}" + ".panel{background:#1a2332;border-radius:12px;padding:1rem 1.25rem}" + ".composer{display:flex;gap:.5rem;margin-bottom:1rem}" + ".draft-input{flex:1;background:#243044;border:1px solid #2a3548;border-radius:8px;color:#e7ecf3;padding:.55rem .75rem;font:inherit}" + ".draft-input:focus{outline:2px solid #6ea8fe;outline-offset:1px}" + ".btn{background:#3d6df0;border:none;border-radius:8px;color:#fff;padding:.55rem .9rem;font:inherit;cursor:pointer}" + ".btn:hover{filter:brightness(1.08)}" + ".btn.ghost{background:transparent;border:1px solid #2a3548;color:#8b9bb4}" + ".toolbar{margin:.75rem 0 0;display:flex;justify-content:flex-end}" + ".todos{list-style:none;padding:0;margin:0}" + ".todo{display:flex;gap:.75rem;padding:.55rem 0;border-bottom:1px solid #2a3548;cursor:pointer}" + ".todo:hover{background:#1f2a3d}" + ".todo.done .title{opacity:.45;text-decoration:line-through}" + ".mark{width:1.75rem;color:#6ea8fe;font-family:ui-monospace,monospace}" + ".empty{color:#8b9bb4;margin:0}" + "footer{margin-top:1.5rem;color:#6b7a90;font-size:.9rem}"
+
+/// Browser entry: resume from SSR state blob when present (R-APP-RESUME).
+export function boot(root: String): void {
+  app.resume(
+    root: root,
+    stateElementId: app.stateElementId,
+    initial: initial,
+    view: view,
+    update: update,
+    decode: decodeEvent,
+  )
+
+  return void
+}
+
+/// Full HTML document for this app. Chrome (viewport, title, styles) is JSX
+/// here; `ono:app` only supplies the resume mount fragment.
+export function renderSsr(model: Model): String {
+  // DOCTYPE is not an element — prefix the rendered tree.
+  return "<!DOCTYPE html>\n" + ui.renderHtml(node: document(model: model))
+}
+
+function document(model: Model): VNode {
+  return <html lang="en">
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>{"Ono Todo"}</title>
+      <style>{pageStyles}</style>
+    </head>
+    <body>
+      {app.ssrMount(
+        rootId: "app",
+        model: model,
+        view: view,
+        entryModule: "./main.mjs",
+        stateElementId: app.stateElementId,
+      )}
+    </body>
+  </html>
+}
+
+/// CLI demo: scripted history → resumable HTML document.
+export function main(): String {
+  let m0 = initial
+  let m1 = update(model: m0, msg: SetDraft("Write the README"))
+  let m2 = update(model: m1, msg: Add)
+  let m3 = update(model: m2, msg: Toggle(id: 1))
+  let html = renderSsr(model: m3)
+  log.info(message: "todo ssr bytes: " + (html |> string.length |> int.toString))
+
+  return html
+}

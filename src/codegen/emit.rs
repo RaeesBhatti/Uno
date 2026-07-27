@@ -11,7 +11,7 @@ use crate::ast::{
 use crate::check::{
     ArithDomain, ArithDomains, ArithOpTargets, CallProtocol, CallProtocols, DictLitAsDict,
     EmptyDictLits, IndexTarget, IndexTargets, PayloadUnwraps, TemplateToStrings, ToBoolTargets,
-    import_binding_name, mangled_to_bool_name, mangled_to_string_name,
+    VnodeStringCoercions, import_binding_name, mangled_to_bool_name, mangled_to_string_name,
 };
 
 use super::match_emit::{bind_pattern, js_ident, js_string, match_condition};
@@ -86,6 +86,8 @@ pub struct EmitInput<'a> {
     pub dict_lit_as_dict: &'a DictLitAsDict,
     /// Var use spans that must emit `.value` (R-FLOW-REFINE payload unwrap).
     pub payload_unwraps: &'a PayloadUnwraps,
+    /// String exprs in VNode position → emit as `Text(…)` (R-JSX).
+    pub vnode_string_coercions: &'a VnodeStringCoercions,
     /// path_key → output `.mjs` path for user modules.
     pub user_module_outputs: &'a HashMap<String, PathBuf>,
     /// Runtime layout (copied under out).
@@ -137,6 +139,7 @@ pub struct BuildModule<'a> {
     pub empty_dict_lits: &'a EmptyDictLits,
     pub dict_lit_as_dict: &'a DictLitAsDict,
     pub payload_unwraps: &'a PayloadUnwraps,
+    pub vnode_string_coercions: &'a VnodeStringCoercions,
 }
 
 /// Emit every module under `out_dir` and copy runtime. Does **not** typecheck.
@@ -183,6 +186,7 @@ pub fn build_program(input: BuildProgramInput<'_>) -> Result<BuildOutput, EmitEr
             empty_dict_lits: m.empty_dict_lits,
             dict_lit_as_dict: m.dict_lit_as_dict,
             payload_unwraps: m.payload_unwraps,
+            vnode_string_coercions: m.vnode_string_coercions,
             user_module_outputs: &user_module_outputs,
             runtime: &runtime,
         })?;
@@ -282,6 +286,7 @@ struct Emitter<'a> {
     empty_dict_lits: &'a EmptyDictLits,
     dict_lit_as_dict: &'a DictLitAsDict,
     payload_unwraps: &'a PayloadUnwraps,
+    vnode_string_coercions: &'a VnodeStringCoercions,
     output_path: PathBuf,
     source_path: PathBuf,
     user_module_outputs: &'a HashMap<String, PathBuf>,
@@ -335,6 +340,7 @@ impl<'a> Emitter<'a> {
             empty_dict_lits: input.empty_dict_lits,
             dict_lit_as_dict: input.dict_lit_as_dict,
             payload_unwraps: input.payload_unwraps,
+            vnode_string_coercions: input.vnode_string_coercions,
             output_path: input.output_path.to_path_buf(),
             source_path: input.source_path.to_path_buf(),
             user_module_outputs: input.user_module_outputs,
@@ -981,6 +987,20 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_expr(&mut self, expr: &Expr) -> String {
+        let out = self.emit_expr_inner(expr);
+        // R-JSX: String in a VNode child slot → Text payload at runtime.
+        // Key by full span so `todo.title` does not collide with base `todo`.
+        if self
+            .vnode_string_coercions
+            .contains(&(expr.span.start, expr.span.end))
+        {
+            format!("__ono.payloadCtor(\"Text\", ({out}))")
+        } else {
+            out
+        }
+    }
+
+    fn emit_expr_inner(&mut self, expr: &Expr) -> String {
         match &expr.kind {
             ExprKind::Int(n) => n.to_string(),
             ExprKind::Float(f) => {

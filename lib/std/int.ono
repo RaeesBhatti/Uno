@@ -6,6 +6,9 @@ import "ono:u16"
 import "ono:u32"
 import "ono:i32"
 
+/// Failure of `int.fromString` (non-integer text or out of safe range).
+export type ParseError = | InvalidInt
+
 extern "./int_shim.mjs" {
   function add as rawAdd(left: Int, right: Int): Result<Int, ArithError>
   function sub as rawSub(left: Int, right: Int): Result<Int, ArithError>
@@ -30,6 +33,7 @@ extern "./int_shim.mjs" {
   function mixGe as rawMixGe(left: Int, right: Int): Bool
   function toString as rawToString(of: Int): String
   function toFloat as rawToFloat(of: Int): Float
+  function fromString as rawFromString(of: String): Result<Int, ParseError>
 }
 
 export function add(left: Int, right: Int): Result<Int, ArithError> {
@@ -882,4 +886,9 @@ export function toString(of: Int): String {
 
 export function toFloat(of: Int): Float {
   return rawToFloat(of)
+}
+
+/// Parse a base-10 integer string (`"-42"`, `"0"`). Rejects empty, floats, and junk.
+export function fromString(of: String): Result<Int, ParseError> {
+  return rawFromString(of)
 }

@@ -1,2 +1,7 @@
 ; Language injections for Ono.
-; No embedded languages yet — file present so Zed has a stable query set.
+; Comment injection keeps editor comment features consistent; no embedded languages yet.
+((line_comment) @injection.content
+  (#set! injection.language "comment"))
+
+((doc_comment) @injection.content
+  (#set! injection.language "comment"))

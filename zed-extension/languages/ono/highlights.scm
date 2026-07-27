@@ -297,3 +297,68 @@
 (binding_pattern name: (identifier) @variable)
 (as_pattern name: (identifier) @variable)
 (list_pattern rest: (identifier) @variable)
+
+; ── JSX (R-JSX) — last so tag/attr scopes win over generic punctuation ──
+; Capture names align with Zed TSX (`@tag.jsx`, `@attribute.jsx`, …) so
+; themes color Ono JSX like TypeScript. Omitted on purpose: raw `jsx_text`
+; (Ono has none), member tags (`<Foo.Bar>` not in grammar).
+
+; Angle brackets (not comparison operators in expression position).
+(jsx_opening_element
+  [
+    "<"
+    ">"
+  ] @punctuation.bracket.jsx)
+(jsx_closing_element
+  [
+    "</"
+    ">"
+  ] @punctuation.bracket.jsx)
+(jsx_self_closing_element
+  [
+    "<"
+    "/>"
+  ] @punctuation.bracket.jsx)
+(jsx_fragment
+  [
+    "<>"
+    "</>"
+  ] @punctuation.bracket.jsx)
+
+; Host tags: lowercase identifiers → @tag.jsx (Zed TSX).
+(jsx_opening_element
+  name: (identifier) @tag.jsx
+  (#match? @tag.jsx "^[a-z][^.]*$"))
+(jsx_closing_element
+  name: (identifier) @tag.jsx
+  (#match? @tag.jsx "^[a-z][^.]*$"))
+(jsx_self_closing_element
+  name: (identifier) @tag.jsx
+  (#match? @tag.jsx "^[a-z][^.]*$"))
+
+; Components: PascalCase is a type_identifier in our grammar (Zed paints
+; components as @type + @tag.component.jsx).
+(jsx_opening_element
+  name: (type_identifier) @type @tag.component.jsx)
+(jsx_closing_element
+  name: (type_identifier) @type @tag.component.jsx)
+(jsx_self_closing_element
+  name: (type_identifier) @type @tag.component.jsx)
+
+; HTML-style attrs: class, data-id, type, … (not React className).
+(jsx_attribute_name) @attribute.jsx
+(jsx_attribute
+  "=" @punctuation.delimiter.jsx)
+(jsx_attribute
+  value: (string) @string)
+(jsx_attribute
+  value: (string
+    (string_content) @string))
+
+; Expression holes: braces special (TSX leaves these generic; special is
+; clearer for Ono's `{expr}`-only children). Nested expr keeps normal captures.
+(jsx_expression
+  [
+    "{"
+    "}"
+  ] @punctuation.special)

@@ -101,7 +101,7 @@ export let headerEnd: String = "\u{D}\n\u{D}\n"
 /// Max header block size (including trailing CRLF CRLF).
 export let maxHeaderBytes: Int = 8192
 
-/// Max request body size (UTF-8 string length; demo approximation of octets).
+/// Max request body size in **UTF-8 octets** (matches HTTP Content-Length).
 export let maxBodyBytes: Int = 1048576
 
 let textPlain: String = "text/plain; charset=utf-8"
@@ -203,7 +203,8 @@ export function ok(body: String, contentType: String): Response {
     reason: "OK",
     contentType,
     body,
-    contentLength: string.length(of: body),
+    // Wire size is UTF-8 octets, not Unicode code points (R-HTTP-CONTENT-LENGTH).
+    contentLength: string.utf8ByteLength(of: body),
     extraHeaders: [],
   )
 }
@@ -231,7 +232,7 @@ export let methodNotAllowed: Response = Response(
   reason: "Method Not Allowed",
   contentType: textPlain,
   body: "method not allowed\n",
-  contentLength: string.length(of: "method not allowed\n"),
+  contentLength: string.utf8ByteLength(of: "method not allowed\n"),
   extraHeaders: [Header(name: "Allow", value: allowMethods)],
 )
 
@@ -297,19 +298,31 @@ function feedWithHeaders(buf: String, headerEndAt: Int, headerBytes: Int): Feed 
           Err(payload) => killArith(error: payload, context: "framing"),
           Ok(None) => Kill(message: "invalid Content-Length"),
           Ok(Some(bodyLen)) => {
+            // Content-Length is UTF-8 octets. Headers are treated as ASCII
+            // (headerBytes code points == octets). Body framing uses
+            // utf8ByteLength / utf8Prefix — not code-point length.
             if (bodyLen > maxBodyBytes) {
               produce Kill(message: "body exceeds limit")
             }
 
-            produce match headerBytes + bodyLen {
-              Err(discarded) => killArith(error: discarded, context: "framing"),
-              Ok(totalNeeded) => {
-                if (string.length(of: buf) < totalNeeded) {
-                  produce NeedMore
-                }
+            let bufLen = string.length(of: buf)
+            if (bufLen < headerBytes) {
+              produce NeedMore
+            }
 
-                let raw = string.slice(of: buf, from: 0, to: totalNeeded)
-                produce Message(raw, consume: totalNeeded)
+            let bodySoFar = string.slice(of: buf, from: headerBytes, to: bufLen)
+            let haveBytes = string.utf8ByteLength(of: bodySoFar)
+            if (haveBytes < bodyLen) {
+              produce NeedMore
+            }
+
+            produce match string.utf8Prefix(of: bodySoFar, byteCount: bodyLen) {
+              Err(_) => Kill(message: "framing: body prefix failed"),
+              Ok(bodyExact) => {
+                let head = string.slice(of: buf, from: 0, to: headerBytes)
+                let raw = head + bodyExact
+                let consume = string.length(of: raw)
+                produce Message(raw, consume)
               },
             }
           },
@@ -371,7 +384,8 @@ function routePost(path: String, body: String): Response {
   }
 }
 
-function dropBody(response: Response): Response {
+/// HEAD responses: keep Content-Length of the GET body, empty body.
+export function dropBody(response: Response): Response {
   return Response(
     status: response.status,
     reason: response.reason,
@@ -388,7 +402,7 @@ function textError(status: Int, reason: String, body: String): Response {
     reason,
     contentType: textPlain,
     body,
-    contentLength: string.length(of: body),
+    contentLength: string.utf8ByteLength(of: body),
     extraHeaders: [],
   )
 }
@@ -473,7 +487,8 @@ function validateContentLength(headers: List<Header>, body: String): Result<void
         Err(hit) => Err(badRequestArith(error: hit, context: "invalid Content-Length")),
         Ok(None) => Err(BadRequest(message: "invalid Content-Length\n")),
         Ok(Some(n)) => {
-          if (n == string.length(of: body)) {
+          // CL is octets; body is a UTF-8-decoded string.
+          if (n == string.utf8ByteLength(of: body)) {
             produce Ok(void)
           }
 

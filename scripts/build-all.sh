@@ -59,34 +59,102 @@ for f in highlights brackets indents locals outline textobjects; do
   fi
 done
 
-if [[ "$SKIP_GRAMMAR" -eq 0 ]]; then
-  if command -v npx >/dev/null 2>&1 && [[ -d tree-sitter-ono ]]; then
-    log "tree-sitter generate + test"
-    (
-      cd tree-sitter-ono
-      npx --yes tree-sitter generate
-      npx --yes tree-sitter test
-    )
+# Zed checks out the pinned grammar into zed-extension/grammars/ono (gitignored).
+# A dirty tree there blocks `git checkout <rev>` and the whole language fails to load.
+if [[ -d zed-extension/grammars/ono/.git ]] || [[ -f zed-extension/grammars/ono/.git ]]; then
+  if [[ -n "$(git -C zed-extension/grammars/ono status --porcelain 2>/dev/null || true)" ]]; then
+    log "reset dirty zed-extension/grammars/ono checkout (Zed needs a clean pin)"
+    git -C zed-extension/grammars/ono reset --hard HEAD >/dev/null
+    git -C zed-extension/grammars/ono clean -fd >/dev/null
+  fi
+fi
 
-    # Parser WASM is separate from extension.wasm (Rust LSP bridge). Stale
-    # grammars/ono.wasm + new queries (e.g. produce_expression) breaks
-    # highlighting entirely. Always rebuild when grammar is not skipped.
-    log "tree-sitter build --wasm → zed-extension/grammars/ono.wasm"
-    mkdir -p zed-extension/grammars
-    (
-      cd tree-sitter-ono
-      # Remove prior artifact so we never copy a stale file on failure.
-      rm -f tree-sitter-ono.wasm
-      npx --yes tree-sitter build --wasm
-      if [[ ! -f tree-sitter-ono.wasm ]]; then
-        echo "error: tree-sitter build --wasm did not produce tree-sitter-ono.wasm" >&2
-        exit 1
+if [[ "$SKIP_GRAMMAR" -eq 0 ]]; then
+  if ! command -v npx >/dev/null 2>&1; then
+    echo "error: npx required for grammar build (or pass --skip-grammar)" >&2
+    exit 1
+  fi
+  if [[ ! -d tree-sitter-ono ]]; then
+    echo "error: tree-sitter-ono/ missing (or pass --skip-grammar)" >&2
+    exit 1
+  fi
+
+  log "tree-sitter generate + test"
+  (
+    cd tree-sitter-ono
+    if [[ -x node_modules/.bin/tree-sitter ]]; then
+      TS=./node_modules/.bin/tree-sitter
+    else
+      # Prefer lockfile-installed CLI when present; else npx.
+      if [[ -f package-lock.json ]]; then
+        npm ci --silent 2>/dev/null || npm install --silent
       fi
-      cp -f tree-sitter-ono.wasm ../zed-extension/grammars/ono.wasm
-    )
-    log "wrote zed-extension/grammars/ono.wasm ($(wc -c < zed-extension/grammars/ono.wasm | tr -d ' ') bytes)"
+      if [[ -x node_modules/.bin/tree-sitter ]]; then
+        TS=./node_modules/.bin/tree-sitter
+      else
+        TS="npx --no-install tree-sitter"
+        # Fall back to fetch only if local install failed.
+        if ! $TS --version >/dev/null 2>&1; then
+          TS="npx --yes tree-sitter"
+        fi
+      fi
+    fi
+    $TS generate
+    $TS test
+  )
+
+  # Parser WASM is separate from extension.wasm (Rust LSP bridge). Stale
+  # grammars/ono.wasm + new queries (e.g. produce_expression) breaks
+  # highlighting entirely. Always rebuild when grammar is not skipped.
+  log "tree-sitter build --wasm → zed-extension/grammars/ono.wasm"
+  mkdir -p zed-extension/grammars
+  (
+    cd tree-sitter-ono
+    rm -f tree-sitter-ono.wasm
+    if [[ -x node_modules/.bin/tree-sitter ]]; then
+      TS=./node_modules/.bin/tree-sitter
+    else
+      TS="npx --yes tree-sitter"
+    fi
+    $TS build --wasm
+    if [[ ! -f tree-sitter-ono.wasm ]]; then
+      echo "error: tree-sitter build --wasm did not produce tree-sitter-ono.wasm" >&2
+      exit 1
+    fi
+    cp -f tree-sitter-ono.wasm ../zed-extension/grammars/ono.wasm
+  )
+  log "wrote zed-extension/grammars/ono.wasm ($(wc -c < zed-extension/grammars/ono.wasm | tr -d ' ') bytes)"
+
+  # Pin Zed grammar to this checkout's absolute path + HEAD rev so Install Dev
+  # Extension works on any machine after build-all (no stale/other-user paths).
+  if [[ -d tree-sitter-ono/.git ]] || [[ -f tree-sitter-ono/.git ]]; then
+    GRAMMAR_REV="$(git -C tree-sitter-ono rev-parse HEAD)"
+    GRAMMAR_URL="file://${ROOT}/tree-sitter-ono"
+    log "pin zed-extension/extension.toml grammars.ono rev=${GRAMMAR_REV}"
+    python3 - "$ROOT/zed-extension/extension.toml" "$GRAMMAR_URL" "$GRAMMAR_REV" <<'PY'
+import re, sys
+path, url, rev = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path, encoding="utf-8").read()
+text2, n1 = re.subn(
+    r'(?m)^repository = ".*"$',
+    f'repository = "{url}"',
+    text,
+    count=1,
+)
+text3, n2 = re.subn(
+    r'(?m)^rev = ".*"$',
+    f'rev = "{rev}"',
+    text2,
+    count=1,
+)
+if n1 != 1 or n2 != 1:
+    sys.stderr.write(f"error: failed to pin extension.toml (repo={n1}, rev={n2})\n")
+    sys.exit(1)
+open(path, "w", encoding="utf-8").write(text3)
+PY
   else
-    log "skip grammar regenerate (npx or tree-sitter-ono missing)"
+    echo "error: tree-sitter-ono is not a git checkout; cannot pin rev" >&2
+    exit 1
   fi
 else
   log "skip grammar (--skip-grammar)"

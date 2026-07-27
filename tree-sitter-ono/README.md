@@ -95,7 +95,13 @@ Parses major Ono constructs from the spec:
 - Literals: int / float / hex, strings with escapes, templates with `${}`, tagged templates
 - Operators including `|>` `|?>` `?.` `??` `==` `!=` and arithmetic / logic
 - Declarations: import forms, `function`, `type` ADT / abstract, `let`, `extern`, `test`
-- Expressions: labeled calls, records, blocks, lists, match, lambdas, if/else, field access, pipes, `await`, `return`, `produce`, `discard`, `panic`, `inspect`
+- Expressions: labeled calls, records, blocks, lists, match, lambdas, if/else, field access, pipes, `await`, `return`, `produce`, `panic`, `inspect`, **JSX** (`jsx_element` / fragment / attrs; R-JSX)
+  - Host tags + PascalCase components, fragments `<>…</>`
+  - Attrs: HTML names (`class`, `type`, hyphenated `data-id`), string or `{expr}` values
+  - Children: nested tags or `{ expr }` only (no raw text)
+  - Coexists with comparisons (`n < 0`)
+  - Highlights align with Zed TSX captures (`@tag.jsx`, `@tag.component.jsx`,
+    `@attribute.jsx`, `@punctuation.bracket.jsx`) where the grammar supports them
 
 ## Newline / continuation (§2.4)
 

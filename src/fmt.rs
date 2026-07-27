@@ -475,6 +475,9 @@ fn validate_candidate(
     // R-ARG-PUN: `label: label` prints as bare `label` — normalize both trees.
     ast::elide_arg_puns_in_module(&mut left);
     ast::elide_arg_puns_in_module(&mut right);
+    // R-FMT-PIPE-CHAIN: nested unary labeled calls ↔ left-assoc `|>` pipelines.
+    ast::elide_unary_of_chain_to_pipe_in_module(&mut left);
+    ast::elide_unary_of_chain_to_pipe_in_module(&mut right);
     ast::strip_spans(&mut left);
     ast::strip_spans(&mut right);
     if left != right {
@@ -995,6 +998,89 @@ fn literal_kind_pred(expr: &Expr) -> Option<fn(&crate::token::TokenKind) -> bool
     }
 }
 
+/// Raw spelling of a string expression for print / measure / carrier gates.
+///
+/// Prefer a provenance-matched `Str` token whose **cooked** value equals the
+/// AST string (group-widened spans still resolve to the real token). When no
+/// such token exists — invented nodes from desugars (R-JSX tag/attr names,
+/// coerced attr values) — synthesize a double-quoted literal so the printer
+/// never slices unrelated source bytes (`class`, first string in a JSX
+/// subtree, …).
+pub(crate) fn string_literal_spelling(
+    text: &str,
+    tokens: &[crate::token::Token],
+    outer: Span,
+    value: &str,
+) -> String {
+    if let Some(span) = matching_str_token_span(tokens, outer, value) {
+        let start = span.start as usize;
+        let end = span.end as usize;
+        if start <= end
+            && end <= text.len()
+            && text.is_char_boundary(start)
+            && text.is_char_boundary(end)
+        {
+            return text[start..end].to_string();
+        }
+    }
+    synthesize_string_literal(value)
+}
+
+/// Span of a `Str` token inside `outer` whose cooked payload equals `value`.
+fn matching_str_token_span(
+    tokens: &[crate::token::Token],
+    outer: Span,
+    value: &str,
+) -> Option<Span> {
+    let start_i = tokens.partition_point(|t| t.span.start < outer.start);
+    let mut best: Option<Span> = None;
+    for t in &tokens[start_i..] {
+        if t.span.start >= outer.end {
+            break;
+        }
+        if t.span.end > outer.end {
+            continue;
+        }
+        let crate::token::TokenKind::Str(s) = &t.kind else {
+            continue;
+        };
+        if s != value {
+            continue;
+        }
+        match best {
+            None => best = Some(t.span),
+            Some(prev) => {
+                let tw = t.span.end - t.span.start;
+                let pw = prev.end - prev.start;
+                if tw < pw || (tw == pw && t.span.start < prev.start) {
+                    best = Some(t.span);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Double-quoted literal spelling for an invented string (escapes: `\n \t \\ \" \u{…}`).
+fn synthesize_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn lex_tokens_for_carriers(text: &str) -> Result<Vec<crate::token::Token>, FormatError> {
     // Test-only: inject line-index reservation refusal for carrier provenance
     // reconstruction (R-M3-13). Absent from production builds.
@@ -1099,12 +1185,11 @@ fn collect_expr_carriers(
             .unwrap_or(expr.span);
             push_span_carrier(text, span, "float", out);
         }
-        ExprKind::Str(_) => {
-            let span = literal_token_span_within(tokens, expr.span, |k| {
-                matches!(k, crate::token::TokenKind::Str(_))
-            })
-            .unwrap_or(expr.span);
-            push_span_carrier(text, span, "string", out);
+        ExprKind::Str(s) => {
+            out.push(RawCarrier {
+                role: "string",
+                bytes: string_literal_spelling(text, tokens, expr.span, s),
+            });
         }
         ExprKind::Template(t) => {
             push_span_carrier(text, t.head.span, "template_head", out);

@@ -6,6 +6,7 @@ use super::super::{
     FormatError, LINE_BUDGET, TriviaLineClass, expr_owned_group_layers, find_matching_delim_close,
     find_matching_delim_open, find_spelling_offset, find_spelling_offset_nearest_before,
     gap_is_immediate_exterior, literal_kind_pred, literal_token_span_within,
+    string_literal_spelling,
 };
 use super::Printer;
 use super::{BetweenLayout, EmitMode};
@@ -51,6 +52,9 @@ fn labeled_arg_is_pun(label: &ast::LowerName, value: &Expr, has_trivia_between: 
 //
 // R-FMT-COND-ARM: match-arm pure conditionals prefer ternary when flat width
 // fits the line budget; otherwise early-return produce block (form 3).
+//
+// R-JSX: formatter re-emits `ui.el` / `ui.frag` / `ui.text` as surface JSX so
+// the sugar is not lost on format (AST remains desugared calls).
 
 /// Parent context carries operand side so equal-precedence parentheses follow
 /// associativity (ono-spec §4.3).
@@ -130,6 +134,152 @@ fn paren_needed(expr: &Expr, parent: ParentCtx) -> bool {
         ParentCtx::BinRight(parent_op) => {
             bin_operand_needs_paren(expr, parent_op, OperandSide::Right)
         }
+    }
+}
+
+/// Recognized desugar shape for surface JSX re-print (R-JSX).
+enum JsxSurface<'a> {
+    /// `ui.el(tag: "div", props: [...], children: …)`
+    El {
+        tag: &'a str,
+        props: Vec<JsxProp<'a>>,
+        children: JsxChildren<'a>,
+    },
+    /// `ui.frag(children: …)`
+    Frag(JsxChildren<'a>),
+    /// `ui.text(of: e)`
+    Text(&'a Expr),
+}
+
+enum JsxChildren<'a> {
+    /// Explicit list of child expressions (including empty → self-closing).
+    List(&'a [Expr]),
+    /// Sole list-producing child used as the whole `children` arg (e.g. `list.map`).
+    Sole(&'a Expr),
+}
+
+struct JsxProp<'a> {
+    name: &'a str,
+    value: JsxAttrValue<'a>,
+}
+
+enum JsxAttrValue<'a> {
+    String(&'a Expr),
+    Expr(&'a Expr),
+    /// Desugared from bare boolean attr (`disabled` → value `"true"`).
+    BoolTrue,
+}
+
+/// Match `ui.el` / `ui.frag` / `ui.text` call shapes from JSX desugar.
+fn jsx_surface(expr: &Expr) -> Option<JsxSurface<'_>> {
+    let ExprKind::Call { callee, args } = &expr.kind else {
+        return None;
+    };
+    let method = ui_member_name(callee)?;
+    match method {
+        "text" => {
+            let of = labeled_arg_value(args, "of")?;
+            Some(JsxSurface::Text(of))
+        }
+        "frag" => {
+            let kids = labeled_arg_value(args, "children")?;
+            Some(JsxSurface::Frag(jsx_children(kids)?))
+        }
+        "el" => {
+            let tag_e = labeled_arg_value(args, "tag")?;
+            let ExprKind::Str(tag) = &tag_e.kind else {
+                return None;
+            };
+            let props_e = labeled_arg_value(args, "props")?;
+            let ExprKind::List(prop_items) = &props_e.kind else {
+                return None;
+            };
+            let mut props = Vec::with_capacity(prop_items.len());
+            for p in prop_items {
+                props.push(jsx_prop(p)?);
+            }
+            let kids = labeled_arg_value(args, "children")?;
+            Some(JsxSurface::El {
+                tag,
+                props,
+                children: jsx_children(kids)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn ui_member_name(callee: &Expr) -> Option<&str> {
+    let ExprKind::Field { base, name } = &callee.kind else {
+        return None;
+    };
+    let ExprKind::Var(v) = &base.kind else {
+        return None;
+    };
+    if v != "ui" {
+        return None;
+    }
+    Some(name.name.as_str())
+}
+
+fn labeled_arg_value<'a>(args: &'a [Arg], label: &str) -> Option<&'a Expr> {
+    for a in args {
+        if let Arg::Labeled { label: l, value } = a {
+            if l.name == label {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn jsx_children(expr: &Expr) -> Option<JsxChildren<'_>> {
+    match &expr.kind {
+        ExprKind::List(items) => Some(JsxChildren::List(items.as_slice())),
+        // Sole list-producing child (map/filter/…) kept as a single hole.
+        _ => Some(JsxChildren::Sole(expr)),
+    }
+}
+
+fn jsx_prop(expr: &Expr) -> Option<JsxProp<'_>> {
+    let ExprKind::Call { callee, args } = &expr.kind else {
+        return None;
+    };
+    // Prop(…) — CtorName or Var.
+    let is_prop = match &callee.kind {
+        ExprKind::CtorName(n) | ExprKind::Var(n) => n == "Prop",
+        _ => false,
+    };
+    if !is_prop {
+        return None;
+    }
+    let name_e = labeled_arg_value(args, "name")?;
+    let ExprKind::Str(name) = &name_e.kind else {
+        return None;
+    };
+    let value_e = labeled_arg_value(args, "value")?;
+    let value = match &value_e.kind {
+        ExprKind::Str(s) if s == "true" && name_is_boolean_attr(name) => JsxAttrValue::BoolTrue,
+        ExprKind::Str(_) => JsxAttrValue::String(value_e),
+        // Desugar wraps non-string attr values in `inspect` — peel for surface.
+        ExprKind::Inspect(inner) => JsxAttrValue::Expr(inner),
+        _ => JsxAttrValue::Expr(value_e),
+    };
+    Some(JsxProp { name, value })
+}
+
+fn name_is_boolean_attr(_name: &str) -> bool {
+    // Bare attrs desugar to value "true". Only treat as bool when re-emitting
+    // would be ambiguous with class="true" etc. Prefer explicit string for
+    // ordinary string attrs; never invent bare form unless name was boolean-only.
+    // Conservative: never emit bare bool (always print value="true").
+    false
+}
+
+fn str_expr_value(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Str(s) => Some(s.as_str()),
+        _ => None,
     }
 }
 
@@ -1423,44 +1573,52 @@ impl<'a> Printer<'a> {
             ExprKind::Record(items) => self.emit_record_lit(items, expr.span)?,
             ExprKind::DictLit(entries) => self.emit_dict_lit(entries, expr.span)?,
             ExprKind::Call { callee, args } => {
-                let indent_before = self.indent;
-                self.emit_expr(callee, ParentCtx::Postfix)?;
-                // Opener is the actual `(` token (R-M3-5 EOL ownership), not
-                // `callee.span.end` which still includes the gap before `(`.
-                // Matching token-depth closer — erased outer groups widen
-                // `expr.span` and must not own the call's argument list (R-M3-5/9).
-                let paren = find_matching_delim_open(
-                    &self.tokens,
-                    callee.span.end,
-                    expr.span.end,
-                    crate::token::TokenKind::LParen,
-                )
-                .or_else(|| {
-                    find_spelling_offset(self.file.text(), callee.span.end, expr.span.end, "(")
-                })
-                .unwrap_or(callee.span.end);
-                let list_close = find_matching_delim_close(
-                    &self.tokens,
-                    paren,
-                    expr.span.end,
-                    crate::token::TokenKind::LParen,
-                    crate::token::TokenKind::RParen,
-                )
-                .unwrap_or(expr.span.end.saturating_sub(1).max(paren.saturating_add(1)));
-                // Parser-legal trivia between callee and `(` (Skip postfix).
-                self.emit_boundary_trivia_before_delim(callee.span.end, paren)?;
-                self.push_str("(")?;
-                let list_open = paren.saturating_add(1);
-                // Propagation appends `?`; parent-owned commas append after
-                // the closer — both participate in the flat fit (R-M3-6/8).
-                let closer_suffix = self.parent_owned_suffix
-                    + match parent {
-                        ParentCtx::PropagateInner => 1,
-                        _ => 0,
-                    };
-                self.emit_args(args, list_open, list_close, closer_suffix)?;
-                self.push_str(")")?;
-                self.indent = indent_before;
+                // R-JSX: re-emit `ui.el` / `ui.frag` / `ui.text` as surface JSX
+                // so format preserves XML-style sugar (AST stays desugared).
+                if self.try_emit_jsx(expr)? {
+                    // emitted
+                } else if self.try_emit_unary_call_chain_as_pipe(expr, parent, needs_paren)? {
+                    // R-FMT-PIPE-CHAIN: nested unary labeled calls → `|>`
+                } else {
+                    let indent_before = self.indent;
+                    self.emit_expr(callee, ParentCtx::Postfix)?;
+                    // Opener is the actual `(` token (R-M3-5 EOL ownership), not
+                    // `callee.span.end` which still includes the gap before `(`.
+                    // Matching token-depth closer — erased outer groups widen
+                    // `expr.span` and must not own the call's argument list (R-M3-5/9).
+                    let paren = find_matching_delim_open(
+                        &self.tokens,
+                        callee.span.end,
+                        expr.span.end,
+                        crate::token::TokenKind::LParen,
+                    )
+                    .or_else(|| {
+                        find_spelling_offset(self.file.text(), callee.span.end, expr.span.end, "(")
+                    })
+                    .unwrap_or(callee.span.end);
+                    let list_close = find_matching_delim_close(
+                        &self.tokens,
+                        paren,
+                        expr.span.end,
+                        crate::token::TokenKind::LParen,
+                        crate::token::TokenKind::RParen,
+                    )
+                    .unwrap_or(expr.span.end.saturating_sub(1).max(paren.saturating_add(1)));
+                    // Parser-legal trivia between callee and `(` (Skip postfix).
+                    self.emit_boundary_trivia_before_delim(callee.span.end, paren)?;
+                    self.push_str("(")?;
+                    let list_open = paren.saturating_add(1);
+                    // Propagation appends `?`; parent-owned commas append after
+                    // the closer — both participate in the flat fit (R-M3-6/8).
+                    let closer_suffix = self.parent_owned_suffix
+                        + match parent {
+                            ParentCtx::PropagateInner => 1,
+                            _ => 0,
+                        };
+                    self.emit_args(args, list_open, list_close, closer_suffix)?;
+                    self.push_str(")")?;
+                    self.indent = indent_before;
+                }
             }
             ExprKind::Lambda { params, body } => {
                 self.push_str("(")?;
@@ -1577,6 +1735,11 @@ impl<'a> Printer<'a> {
                         self.emit_bar_match_arms(scrutinee, arms)?;
                     }
                     MatchStyle::Braced => {
+                        // Prefer single-line bar form when arms are flat and fit
+                        // (same rule as bars → braces over budget, reversed).
+                        if self.try_emit_braced_match_as_bars(scrutinee, arms)? {
+                            // emitted as ` | arm | arm …`
+                        } else {
                         // Trivia between scrutinee and `{` stays before the body.
                         let brace = find_spelling_offset(
                             self.file.text(),
@@ -1643,6 +1806,7 @@ impl<'a> Printer<'a> {
                         self.force_newline()?;
                         self.emit_indent()?;
                         self.push_str("}")?;
+                        } // else: vertical braces
                     }
                 }
             }
@@ -3110,6 +3274,62 @@ impl<'a> Printer<'a> {
         Ok(())
     }
 
+    /// Whether bar-form arms fit on the current line (scrutinee already printed).
+    /// Comments in the match body, non-flat arms, or over-budget width force braces
+    /// so side-aware trivia (e.g. `=> // keep`) is preserved.
+    fn match_arms_fit_as_bars(&self, scrutinee: &Expr, arms: &[MatchArm]) -> bool {
+        let body_end = arms
+            .last()
+            .map(|a| a.span.end)
+            .unwrap_or(scrutinee.span.end);
+        // Any comment from after the scrutinee through the last arm (gaps,
+        // arm interiors, arrow sides) keeps multi-line braces.
+        if self.has_comment_trivia_in(scrutinee.span.end, body_end) {
+            return false;
+        }
+        for arm in arms {
+            if self.measure_flat_match_arm(arm) >= usize::MAX / 4 {
+                return false;
+            }
+        }
+        let mut flat_tail = 0usize;
+        for arm in arms {
+            flat_tail = flat_tail.saturating_add(3); // ` | `
+            flat_tail = flat_tail.saturating_add(self.measure_flat_match_arm(arm));
+        }
+        self.col.saturating_add(flat_tail) <= LINE_BUDGET
+    }
+
+    /// Emit ` | arm | arm …` (scrutinee already printed). Layout-owned; blanks dropped.
+    fn emit_match_arms_as_bars(&mut self, arms: &[MatchArm]) -> Result<(), FormatError> {
+        for arm in arms {
+            self.push_str(" | ")?;
+            // Drop blank lines between arms when collapsing to one line.
+            self.skip_blank_trivia_until(arm.span.start);
+            self.emit_match_arm(arm)?;
+        }
+        Ok(())
+    }
+
+    /// Braced source → single-line bars when fit (R-MATCH-BARS reverse).
+    fn try_emit_braced_match_as_bars(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<bool, FormatError> {
+        if !self.match_arms_fit_as_bars(scrutinee, arms) {
+            return Ok(false);
+        }
+        // Invented bar layout: drop source braces / blanks / arm commas.
+        self.skip_all_trivia_until(
+            arms.last()
+                .map(|a| a.span.end)
+                .unwrap_or(scrutinee.span.end),
+        );
+        self.emit_match_arms_as_bars(arms)?;
+        Ok(true)
+    }
+
     /// Emit bar-form match arms as a single line, or as a **braced** match
     /// when they cannot fit (R-MATCH-BARS: no multi-line `| arm` layout).
     fn emit_bar_match_arms(
@@ -3117,46 +3337,8 @@ impl<'a> Printer<'a> {
         scrutinee: &Expr,
         arms: &[MatchArm],
     ) -> Result<(), FormatError> {
-        // Comments between scrutinee/arms force braced so comment side is kept.
-        let mut use_braces = false;
-        let mut cursor = scrutinee.span.end;
-        for arm in arms {
-            if self.has_comment_trivia_in(cursor, arm.span.start) {
-                use_braces = true;
-                break;
-            }
-            cursor = arm.span.end;
-        }
-        // Any arm that cannot be written flat (multi-op block, nested if, …).
-        if !use_braces {
-            for arm in arms {
-                if self.measure_flat_match_arm(arm) >= usize::MAX / 4 {
-                    use_braces = true;
-                    break;
-                }
-            }
-        }
-        // Flat width from current column through the whole bar match tail.
-        // Scrutinee is already emitted; remaining is ` | arm | arm …`.
-        if !use_braces {
-            let mut flat_tail = 0usize;
-            for arm in arms {
-                flat_tail = flat_tail.saturating_add(3); // ` | `
-                flat_tail = flat_tail.saturating_add(self.measure_flat_match_arm(arm));
-            }
-            if self.col.saturating_add(flat_tail) > LINE_BUDGET {
-                use_braces = true;
-            }
-        }
-
-        if !use_braces {
-            for arm in arms {
-                self.push_str(" | ")?;
-                // Drop blank lines between arms when collapsing to one line.
-                self.skip_blank_trivia_until(arm.span.start);
-                self.emit_match_arm(arm)?;
-            }
-            return Ok(());
+        if self.match_arms_fit_as_bars(scrutinee, arms) {
+            return self.emit_match_arms_as_bars(arms);
         }
 
         // Invent braces (layout-owned). Arms keep commas like braced match.
@@ -3218,6 +3400,406 @@ impl<'a> Printer<'a> {
         self.emit_match_arm_body(&arm.body)?;
         self.indent = indent_before;
         Ok(())
+    }
+
+    /// R-JSX: print desugared `ui.el` / `ui.frag` / `ui.text` as surface JSX.
+    /// Returns `true` when the shape matched and was emitted.
+    fn try_emit_jsx(&mut self, expr: &Expr) -> Result<bool, FormatError> {
+        if self.has_comment_trivia_in(expr.span.start, expr.span.end) {
+            return Ok(false);
+        }
+        match jsx_surface(expr) {
+            Some(JsxSurface::Text(inner)) => {
+                // Bare `ui.text` only appears as a child; still printable as `{e}`.
+                self.skip_all_trivia_until(expr.span.end);
+                self.push_str("{")?;
+                self.emit_expr(inner, ParentCtx::Root)?;
+                self.push_str("}")?;
+                Ok(true)
+            }
+            Some(JsxSurface::Frag(children)) => {
+                self.skip_all_trivia_until(expr.span.end);
+                self.emit_jsx_fragment(&children)?;
+                Ok(true)
+            }
+            Some(JsxSurface::El {
+                tag,
+                props,
+                children,
+            }) => {
+                self.skip_all_trivia_until(expr.span.end);
+                self.emit_jsx_element(tag, &props, &children)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn emit_jsx_fragment(&mut self, children: &JsxChildren<'_>) -> Result<(), FormatError> {
+        let flat = self.jsx_children_flat_width(children);
+        // `<>` + children + `</>`
+        let total = 2usize.saturating_add(flat).saturating_add(3);
+        if self.col.saturating_add(total) <= LINE_BUDGET && !self.jsx_children_force_vertical(children)
+        {
+            self.push_str("<>")?;
+            self.emit_jsx_children_flat(children)?;
+            self.push_str("</>")?;
+            return Ok(());
+        }
+        self.push_str("<>")?;
+        self.indent += 1;
+        self.emit_jsx_children_vertical(children)?;
+        self.indent = self.indent.saturating_sub(1);
+        self.force_newline()?;
+        self.emit_indent()?;
+        self.push_str("</>")?;
+        Ok(())
+    }
+
+    fn emit_jsx_element(
+        &mut self,
+        tag: &str,
+        props: &[JsxProp<'_>],
+        children: &JsxChildren<'_>,
+    ) -> Result<(), FormatError> {
+        let self_closing = matches!(children, JsxChildren::List(items) if items.is_empty());
+        let attrs_w = self.jsx_attrs_flat_width(props);
+        let open_w = 1usize
+            .saturating_add(tag.chars().count())
+            .saturating_add(attrs_w)
+            .saturating_add(if self_closing { 3 } else { 1 }); // ` />` or `>`
+        if self_closing {
+            if self.col.saturating_add(open_w) <= LINE_BUDGET {
+                self.push_str("<")?;
+                self.push_str(tag)?;
+                self.emit_jsx_attrs_flat(props)?;
+                self.push_str(" />")?;
+            } else {
+                self.push_str("<")?;
+                self.push_str(tag)?;
+                self.indent += 1;
+                self.emit_jsx_attrs_vertical(props)?;
+                self.indent = self.indent.saturating_sub(1);
+                self.force_newline()?;
+                self.emit_indent()?;
+                self.push_str("/>")?;
+            }
+            return Ok(());
+        }
+        let kids_w = self.jsx_children_flat_width(children);
+        let close_w = 2usize.saturating_add(tag.chars().count()).saturating_add(1); // `</tag>`
+        let total = open_w.saturating_add(kids_w).saturating_add(close_w);
+        let vertical = self.col.saturating_add(total) > LINE_BUDGET
+            || self.jsx_children_force_vertical(children)
+            || props.len() > 2;
+        if !vertical {
+            self.push_str("<")?;
+            self.push_str(tag)?;
+            self.emit_jsx_attrs_flat(props)?;
+            self.push_str(">")?;
+            self.emit_jsx_children_flat(children)?;
+            self.push_str("</")?;
+            self.push_str(tag)?;
+            self.push_str(">")?;
+            return Ok(());
+        }
+        // Multi-line element.
+        self.push_str("<")?;
+        self.push_str(tag)?;
+        if props.is_empty() {
+            self.push_str(">")?;
+        } else if self.col.saturating_add(1).saturating_add(attrs_w).saturating_add(1)
+            <= LINE_BUDGET
+        {
+            self.emit_jsx_attrs_flat(props)?;
+            self.push_str(">")?;
+        } else {
+            self.indent += 1;
+            self.emit_jsx_attrs_vertical(props)?;
+            self.indent = self.indent.saturating_sub(1);
+            self.force_newline()?;
+            self.emit_indent()?;
+            self.push_str(">")?;
+        }
+        self.indent += 1;
+        self.emit_jsx_children_vertical(children)?;
+        self.indent = self.indent.saturating_sub(1);
+        self.force_newline()?;
+        self.emit_indent()?;
+        self.push_str("</")?;
+        self.push_str(tag)?;
+        self.push_str(">")?;
+        Ok(())
+    }
+
+    fn emit_jsx_attrs_flat(&mut self, props: &[JsxProp<'_>]) -> Result<(), FormatError> {
+        for p in props {
+            self.push_str(" ")?;
+            self.emit_jsx_attr(p)?;
+        }
+        Ok(())
+    }
+
+    fn emit_jsx_attrs_vertical(&mut self, props: &[JsxProp<'_>]) -> Result<(), FormatError> {
+        for p in props {
+            self.force_newline()?;
+            self.emit_indent()?;
+            self.emit_jsx_attr(p)?;
+        }
+        Ok(())
+    }
+
+    fn emit_jsx_attr(&mut self, p: &JsxProp<'_>) -> Result<(), FormatError> {
+        self.push_str(p.name)?;
+        match p.value {
+            JsxAttrValue::String(s) => {
+                let Some(val) = str_expr_value(s) else {
+                    self.push_str("={")?;
+                    self.emit_expr(s, ParentCtx::Root)?;
+                    self.push_str("}")?;
+                    return Ok(());
+                };
+                self.push_str("=")?;
+                let spelling =
+                    string_literal_spelling(self.file.text(), &self.tokens, s.span, val);
+                self.push_str(&spelling)?;
+            }
+            JsxAttrValue::Expr(e) => {
+                self.push_str("={")?;
+                self.emit_expr(e, ParentCtx::Root)?;
+                self.push_str("}")?;
+            }
+            JsxAttrValue::BoolTrue => {
+                // Bare boolean attribute.
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_jsx_children_flat(&mut self, children: &JsxChildren<'_>) -> Result<(), FormatError> {
+        match children {
+            JsxChildren::List(items) => {
+                for c in *items {
+                    self.emit_jsx_child(c)?;
+                }
+            }
+            JsxChildren::Sole(e) => {
+                self.push_str("{")?;
+                self.emit_expr(e, ParentCtx::Root)?;
+                self.push_str("}")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_jsx_children_vertical(&mut self, children: &JsxChildren<'_>) -> Result<(), FormatError> {
+        match children {
+            JsxChildren::List(items) => {
+                for c in *items {
+                    self.force_newline()?;
+                    self.emit_indent()?;
+                    self.emit_jsx_child(c)?;
+                }
+            }
+            JsxChildren::Sole(e) => {
+                self.force_newline()?;
+                self.emit_indent()?;
+                self.push_str("{")?;
+                self.emit_expr(e, ParentCtx::Root)?;
+                self.push_str("}")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_jsx_child(&mut self, expr: &Expr) -> Result<(), FormatError> {
+        match jsx_surface(expr) {
+            Some(JsxSurface::Text(inner)) => {
+                self.push_str("{")?;
+                self.emit_expr(inner, ParentCtx::Root)?;
+                self.push_str("}")?;
+            }
+            Some(JsxSurface::Frag(children)) => self.emit_jsx_fragment(&children)?,
+            Some(JsxSurface::El {
+                tag,
+                props,
+                children,
+            }) => {
+                self.emit_jsx_element(tag, &props, &children)?;
+            }
+            None => {
+                // Non-surface child (Call/Match/Var/String field/…). Print `{e}`;
+                // type-directed Text lift handles String vs VNode (R-JSX).
+                self.push_str("{")?;
+                self.emit_expr(expr, ParentCtx::Root)?;
+                self.push_str("}")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn jsx_attrs_flat_width(&self, props: &[JsxProp<'_>]) -> usize {
+        let mut w = 0usize;
+        for p in props {
+            w = w.saturating_add(1); // space
+            w = w.saturating_add(p.name.chars().count());
+            match p.value {
+                JsxAttrValue::String(s) => {
+                    w = w.saturating_add(1); // =
+                    if let Some(val) = str_expr_value(s) {
+                        w = w.saturating_add(
+                            string_literal_spelling(self.file.text(), &self.tokens, s.span, val)
+                                .chars()
+                                .count(),
+                        );
+                    } else {
+                        w = w.saturating_add(2).saturating_add(self.measure_flat_expr(s)).saturating_add(1);
+                    }
+                }
+                JsxAttrValue::Expr(e) => {
+                    w = w.saturating_add(2); // ={
+                    w = w.saturating_add(self.measure_flat_expr(e));
+                    w = w.saturating_add(1); // }
+                }
+                JsxAttrValue::BoolTrue => {}
+            }
+        }
+        w
+    }
+
+    fn jsx_children_flat_width(&self, children: &JsxChildren<'_>) -> usize {
+        match children {
+            JsxChildren::List(items) => {
+                let mut w = 0usize;
+                for c in *items {
+                    w = w.saturating_add(self.jsx_child_flat_width(c));
+                }
+                w
+            }
+            JsxChildren::Sole(e) => 1usize
+                .saturating_add(self.measure_flat_expr(e))
+                .saturating_add(1),
+        }
+    }
+
+    fn jsx_child_flat_width(&self, expr: &Expr) -> usize {
+        match jsx_surface(expr) {
+            Some(JsxSurface::Text(inner)) => 1usize
+                .saturating_add(self.measure_flat_expr(inner))
+                .saturating_add(1),
+            Some(JsxSurface::Frag(children)) => 2usize
+                .saturating_add(self.jsx_children_flat_width(&children))
+                .saturating_add(3),
+            Some(JsxSurface::El { tag, props, children }) => {
+                let self_closing = matches!(children, JsxChildren::List(items) if items.is_empty());
+                let attrs = self.jsx_attrs_flat_width(&props);
+                let open = 1usize
+                    .saturating_add(tag.chars().count())
+                    .saturating_add(attrs)
+                    .saturating_add(if self_closing { 3 } else { 1 });
+                if self_closing {
+                    return open;
+                }
+                open
+                    .saturating_add(self.jsx_children_flat_width(&children))
+                    .saturating_add(2)
+                    .saturating_add(tag.chars().count())
+                    .saturating_add(1)
+            }
+            None => 1usize
+                .saturating_add(self.measure_flat_expr(expr))
+                .saturating_add(1),
+        }
+    }
+
+    fn jsx_children_force_vertical(&self, children: &JsxChildren<'_>) -> bool {
+        match children {
+            JsxChildren::List(items) => {
+                items.len() > 1
+                    || items.iter().any(|c| {
+                        matches!(
+                            jsx_surface(c),
+                            Some(JsxSurface::El { .. } | JsxSurface::Frag(_))
+                        ) && self.jsx_child_flat_width(c) > 40
+                    })
+            }
+            JsxChildren::Sole(_) => false,
+        }
+    }
+
+    /// R-FMT-PIPE-CHAIN: nested unary labeled calls as a left-assoc pipeline.
+    ///
+    /// `int.toString(of: string.length(of: html))` → `html |> string.length |> int.toString`
+    ///
+    /// Only chains of length ≥ 2. Single-arg calls stay labeled. Skips when
+    /// comments sit inside the call span (preserve layout).
+    ///
+    /// `outer_paren_open` is true when `emit_expr` already opened a group for
+    /// this node (source retained group / precedence). When false and a pipe
+    /// would need grouping in `parent`, this path wraps with `(` / `)`.
+    fn try_emit_unary_call_chain_as_pipe(
+        &mut self,
+        expr: &Expr,
+        parent: ParentCtx,
+        outer_paren_open: bool,
+    ) -> Result<bool, FormatError> {
+        if self.has_comment_trivia_in(expr.span.start, expr.span.end) {
+            return Ok(false);
+        }
+        let Some((subject, stages)) = ast::unary_pipe_chain_parts(expr) else {
+            return Ok(false);
+        };
+        // Parenthesize when a bare pipeline would reparse wrong under `parent`
+        // and the outer emit path did not already open a group for this node.
+        let pipe_needs = match parent {
+            ParentCtx::Root | ParentCtx::LambdaBody | ParentCtx::PropagateInner => false,
+            ParentCtx::PipeLeft | ParentCtx::PipeRight => false,
+            ParentCtx::MatchGuard => false,
+            ParentCtx::BinLeft(_)
+            | ParentCtx::BinRight(_)
+            | ParentCtx::UnaryOperand
+            | ParentCtx::Postfix => true,
+        };
+        let wrap = pipe_needs && !outer_paren_open;
+        if wrap {
+            self.push_str("(")?;
+        }
+        // Invented `|>` — skip source blanks between nested calls.
+        self.skip_all_trivia_until(expr.span.end);
+        self.emit_expr(subject, ParentCtx::PipeLeft)?;
+        let mut force_broken = false;
+        let mut flat_w = self.measure_flat_expr(subject);
+        for st in &stages {
+            flat_w = flat_w
+                .saturating_add(1)
+                .saturating_add(2) // "|>"
+                .saturating_add(1)
+                .saturating_add(self.measure_flat_expr(st));
+        }
+        if wrap {
+            flat_w = flat_w.saturating_add(2);
+        }
+        if self.col.saturating_add(flat_w) > LINE_BUDGET {
+            force_broken = true;
+        }
+        if !force_broken {
+            for st in stages {
+                self.push_str(" |> ")?;
+                self.emit_expr(st, ParentCtx::PipeRight)?;
+            }
+        } else {
+            self.indent += 1;
+            for st in stages {
+                self.ensure_newline()?;
+                self.push_str("|> ")?;
+                self.emit_expr(st, ParentCtx::PipeRight)?;
+            }
+            self.indent = self.indent.saturating_sub(1);
+        }
+        if wrap {
+            self.push_str(")")?;
+        }
+        Ok(true)
     }
 
     /// R-FMT-COND-ARM: pure dual-`produce` if/else (or equivalent) as ternary
@@ -4408,21 +4990,38 @@ impl<'a> Printer<'a> {
         // widen through parentheses and interior trivia; carriers must still
         // be the Int/Float/Str token bytes alone. Group retention is handled
         // by `emit_expr` via `paren_group_spans` (R-M3-9).
-        let span = match &expr.kind {
-            ExprKind::Int(_) => literal_token_span_within(&self.tokens, expr.span, |k| {
-                matches!(k, crate::token::TokenKind::Int(_))
-            }),
-            ExprKind::Float(_) => literal_token_span_within(&self.tokens, expr.span, |k| {
-                matches!(k, crate::token::TokenKind::Float(_))
-            }),
-            ExprKind::Str(_) => literal_token_span_within(&self.tokens, expr.span, |k| {
-                matches!(k, crate::token::TokenKind::Str(_))
-            }),
-            _ => None,
+        //
+        // Strings also require a **value match** (R-JSX desugar invents
+        // `Str` nodes whose spans cover non-string source — e.g. tag names
+        // and bare attr names). Unmatched strings are synthesized.
+        match &expr.kind {
+            ExprKind::Str(s) => {
+                let raw =
+                    string_literal_spelling(self.file.text(), &self.tokens, expr.span, s);
+                self.push_str(&raw)?;
+                return Ok(());
+            }
+            ExprKind::Int(_) => {
+                let span = literal_token_span_within(&self.tokens, expr.span, |k| {
+                    matches!(k, crate::token::TokenKind::Int(_))
+                })
+                .unwrap_or(expr.span);
+                let raw = self.slice(span)?.to_string();
+                self.push_str(&raw)?;
+            }
+            ExprKind::Float(_) => {
+                let span = literal_token_span_within(&self.tokens, expr.span, |k| {
+                    matches!(k, crate::token::TokenKind::Float(_))
+                })
+                .unwrap_or(expr.span);
+                let raw = self.slice(span)?.to_string();
+                self.push_str(&raw)?;
+            }
+            _ => {
+                let raw = self.slice(expr.span)?.to_string();
+                self.push_str(&raw)?;
+            }
         }
-        .unwrap_or(expr.span);
-        let raw = self.slice(span)?.to_string();
-        self.push_str(&raw)?;
         Ok(())
     }
 

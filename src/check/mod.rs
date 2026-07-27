@@ -37,7 +37,9 @@ pub use call::{
     reorder_args_for_print,
 };
 pub use fixed_width::{ArithDomain, ArithDomains, FixedWidthLits, apply_fixed_width_literal_wraps};
-pub use index_access::{DictLitAsDict, EmptyDictLits, IndexTarget, IndexTargets};
+pub use index_access::{
+    DictLitAsDict, EmptyDictLits, IndexTarget, IndexTargets, VnodeStringCoercions,
+};
 pub use modules::{
     CheckFileInput, ModuleGraph, build_graph, import_binding_name, is_platform_lib_path,
     lib_relative_source, lib_root, normalize_path_key, primary_module_key, resolve_import_path,
@@ -155,6 +157,8 @@ pub struct CheckResult {
     dict_lit_as_dict_by_module: HashMap<String, DictLitAsDict>,
     /// Var use spans that codegen as `.value` (R-FLOW-REFINE payload unwrap).
     payload_unwraps_by_module: HashMap<String, PayloadUnwraps>,
+    /// String exprs in VNode position → codegen as `Text(…)` (R-JSX).
+    vnode_string_coercions_by_module: HashMap<String, VnodeStringCoercions>,
     /// Single-ctor shape fields keyed by `(home_module, type_name)`.
     shape_fields: HashMap<(String, String), Vec<ShapeFieldInfo>>,
     /// Exported values/ctors per module path (`std/list`, …) for `mod.` completion.
@@ -298,6 +302,16 @@ impl CheckResult {
     pub fn payload_unwraps_by_module_map(&self) -> &HashMap<String, PayloadUnwraps> {
         &self.payload_unwraps_by_module
     }
+
+    pub fn vnode_string_coercions_for(&self, module_path: &str) -> Option<&VnodeStringCoercions> {
+        self.vnode_string_coercions_by_module.get(module_path)
+    }
+
+    pub fn vnode_string_coercions_by_module_map(
+        &self,
+    ) -> &HashMap<String, VnodeStringCoercions> {
+        &self.vnode_string_coercions_by_module
+    }
 }
 
 fn empty_check_result(diagnostics: Vec<Diagnostic>) -> CheckResult {
@@ -316,6 +330,7 @@ fn empty_check_result(diagnostics: Vec<Diagnostic>) -> CheckResult {
         empty_dict_lits_by_module: HashMap::new(),
         dict_lit_as_dict_by_module: HashMap::new(),
         payload_unwraps_by_module: HashMap::new(),
+        vnode_string_coercions_by_module: HashMap::new(),
         shape_fields: HashMap::new(),
         module_exports: HashMap::new(),
     }
@@ -396,6 +411,7 @@ pub fn check_module(module_path: &str, module: &Module) -> CheckResult {
         empty_dict_lits,
         dict_lit_as_dict,
         payload_unwraps,
+        vnode_string_coercions,
     ) = check_one(module_path.to_string(), module, &builtins, &[]);
     let mut module_exports = HashMap::new();
     for (path, mb) in &builtins {
@@ -464,6 +480,11 @@ pub fn check_module(module_path: &str, module: &Module) -> CheckResult {
             m.insert(module_path.to_string(), payload_unwraps);
             m
         },
+        vnode_string_coercions_by_module: {
+            let mut m = HashMap::new();
+            m.insert(module_path.to_string(), vnode_string_coercions);
+            m
+        },
         shape_fields: shape_fields_from_adts(&adts),
         module_exports,
     }
@@ -516,6 +537,7 @@ pub fn check_files_from_graph(graph: &ModuleGraph) -> CheckResult {
         empty_dict_lits_by_module,
         dict_lit_as_dict_by_module,
         payload_unwraps_by_module,
+        vnode_string_coercions_by_module,
         shape_fields,
         module_exports,
     ) = check_graph(graph);
@@ -542,6 +564,7 @@ pub fn check_files_from_graph(graph: &ModuleGraph) -> CheckResult {
         empty_dict_lits_by_module,
         dict_lit_as_dict_by_module,
         payload_unwraps_by_module,
+        vnode_string_coercions_by_module,
         shape_fields,
         module_exports,
     }
