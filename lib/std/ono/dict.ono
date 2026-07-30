@@ -34,6 +34,11 @@ export function insert<K, V>(dict: Dict<K, V>, key: K, value: V): Dict<K, V> {
   )
 }
 
+/// Project to an entry list (loses dict identity). Prefer staying in `Dict` when possible.
+export function toList<K, V>(dict: Dict<K, V>): List<Entry<K, V>> {
+  return dict.entries
+}
+
 function removeKey<K, V>(entries: List<Entry<K, V>>, key: K): List<Entry<K, V>> {
   return match entries {
     [] => [],

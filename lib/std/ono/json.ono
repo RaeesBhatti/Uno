@@ -1,13 +1,23 @@
-// ono:json — parse and stringify JSON.
+// ono:json — parse, construct, and stringify JSON (closed wire values).
+//
+// Build with constructors (`string` / `object` / …), then `stringify`.
+// Decode via `ono:decode` after `parse`.
 
 import { type DecodeError } from "ono:core"
+import { type Dict } from "ono:dict"
 
-/// Opaque JSON value (use `ono:decode` to extract typed data).
+/// Opaque JSON value (host representation; use constructors + `stringify` / `parse`).
 export type JsonValue = JsonValue
 
 extern "./json_shim.mjs" {
   function parse as rawParse(of: String): Result<JsonValue, DecodeError>
   function stringify as rawStringify(of: JsonValue): String
+  function string as rawString(of: String): JsonValue
+  function int as rawInt(of: Int): JsonValue
+  function bool as rawBool(of: Bool): JsonValue
+  function nullValue as rawNull(unused: Int): JsonValue
+  function array as rawArray(of: List<JsonValue>): JsonValue
+  function object as rawObject(entries: Dict<String, JsonValue>): JsonValue
 }
 
 export function parse(of: String): Result<JsonValue, DecodeError> {
@@ -16,4 +26,32 @@ export function parse(of: String): Result<JsonValue, DecodeError> {
 
 export function stringify(of: JsonValue): String {
   return rawStringify(of)
+}
+
+// ── Constructors (typed instances → JsonValue) ─────────────────────────
+
+export function string(of: String): JsonValue {
+  return rawString(of)
+}
+
+export function int(of: Int): JsonValue {
+  return rawInt(of)
+}
+
+export function bool(of: Bool): JsonValue {
+  return rawBool(of)
+}
+
+/// JSON `null`.
+export function nullValue(unused: Int): JsonValue {
+  return rawNull(unused: unused)
+}
+
+export function array(of: List<JsonValue>): JsonValue {
+  return rawArray(of)
+}
+
+/// Object from a string-key dict of JSON values (later keys win).
+export function object(entries: Dict<String, JsonValue>): JsonValue {
+  return rawObject(entries)
 }
