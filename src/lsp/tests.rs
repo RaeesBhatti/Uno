@@ -673,6 +673,57 @@ export function formatResponse(of: Response): String { return of.body }
 }
 
 #[test]
+fn hover_and_symbols_for_adt_subset() {
+    // R-ADT-SUBSET: hover shows `{ Ctor, … } of Parent`; symbols list members.
+    let src = r#"type HttpMethod = Get | Head | Post | Delete
+
+type CacheableHttp = { Get, Head } of HttpMethod
+
+export function handle(m: CacheableHttp): Int {
+  return match m {
+    Get => 1,
+    Head => 2,
+  }
+}
+"#;
+    let pos = position_of(src, "m: CacheableHttp");
+    let pos = Position {
+        line: pos.line,
+        character: pos.character + "m: ".len() as u32,
+    };
+    let text = hover_session("file:///tmp/hover_subset.ono", src, pos);
+    assert!(
+        text.contains("type CacheableHttp")
+            && text.contains("{ Get, Head } of HttpMethod")
+            && text.contains("R-ADT-SUBSET"),
+        "expected subset hover, got: {text}"
+    );
+
+    // Document symbols include the subset and its listed constructors.
+    use super::analysis::{Document, document_symbols};
+    let doc = Document {
+        uri: "file:///tmp/hover_subset.ono".into(),
+        version: 1,
+        text: src.into(),
+    };
+    let symbols = document_symbols(&doc);
+    let subset = symbols
+        .iter()
+        .find(|s| s.name == "CacheableHttp")
+        .expect("CacheableHttp symbol");
+    assert!(
+        subset
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("Get") && d.contains("Head") && d.contains("HttpMethod")),
+        "subset detail: {:?}",
+        subset.detail
+    );
+    let child_names: Vec<&str> = subset.children.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(child_names, vec!["Get", "Head"], "subset children: {child_names:?}");
+}
+
+#[test]
 fn position_round_trip_ascii() {
     use super::protocol::{byte_to_position, position_to_byte};
     let text = "let x = 1\nlet y = 2\n";

@@ -1103,6 +1103,9 @@ fn find_name_def_span(module: &Module, name: &str) -> Option<(u32, u32)> {
             Decl::TypeAbstract(t) if t.name.name == name => {
                 return Some((t.name.span.start, t.name.span.end));
             }
+            Decl::TypeSubset(t) if t.name.name == name => {
+                return Some((t.name.span.start, t.name.span.end));
+            }
             _ => {}
         }
     }

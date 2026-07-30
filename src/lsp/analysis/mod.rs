@@ -624,6 +624,9 @@ fn hover_from_module(module: &Module, name: &str) -> Option<String> {
                     type_expr_display(&t.underlying)
                 ));
             }
+            Decl::TypeSubset(t) if t.name.name == name => {
+                return Some(format_type_subset_hover(t));
+            }
             // Module / local `let`: skip here — `hover_type_at` supplies inferred
             // or annotated types from type_info (bare `let name` is not useful).
             Decl::TypeAdt(t) => {
@@ -634,6 +637,14 @@ fn hover_from_module(module: &Module, name: &str) -> Option<String> {
                             t.name.name,
                             format_ctor(ctor)
                         ));
+                    }
+                }
+            }
+            Decl::TypeSubset(t) => {
+                // Hover on a listed ctor name still points at the subset decl.
+                for c in &t.ctors {
+                    if c.name == name {
+                        return Some(format_type_subset_hover(t));
                     }
                 }
             }
@@ -657,6 +668,34 @@ fn hover_from_module(module: &Module, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn format_type_subset_hover(t: &ast::TypeSubsetDecl) -> String {
+    let mut s = String::from("```ono\n");
+    if t.export {
+        s.push_str("export ");
+    }
+    s.push_str("type ");
+    s.push_str(&t.name.name);
+    s.push_str(" = { ");
+    for (i, c) in t.ctors.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&c.name);
+    }
+    s.push_str(" } of ");
+    s.push_str(&type_expr_display(&t.parent));
+    s.push_str("\n```");
+    if !t.doc.is_empty() {
+        s.push_str("\n\n");
+        for line in &t.doc {
+            s.push_str(line.text.trim_start_matches('/').trim());
+            s.push('\n');
+        }
+    }
+    s.push_str("\n_ADT constructor subset (R-ADT-SUBSET)._");
+    s
 }
 
 fn format_type_adt_hover(t: &ast::TypeAdtDecl) -> String {
@@ -1190,6 +1229,9 @@ fn find_export_def_span(module: &Module, name: &str) -> Option<(u32, u32)> {
             Decl::TypeAbstract(t) if t.export && t.name.name == name => {
                 return Some((t.name.span.start, t.name.span.end));
             }
+            Decl::TypeSubset(t) if t.export && t.name.name == name => {
+                return Some((t.name.span.start, t.name.span.end));
+            }
             Decl::Let(l) if l.export && l.name.name == name => {
                 return Some((l.name.span.start, l.name.span.end));
             }
@@ -1230,6 +1272,9 @@ pub(crate) fn find_def_span(module: &Module, name: &str) -> Option<(u32, u32)> {
                 return Some((t.name.span.start, t.name.span.end));
             }
             Decl::TypeAbstract(t) if t.name.name == name => {
+                return Some((t.name.span.start, t.name.span.end));
+            }
+            Decl::TypeSubset(t) if t.name.name == name => {
                 return Some((t.name.span.start, t.name.span.end));
             }
             Decl::Let(l) if l.name.name == name => {
@@ -1615,10 +1660,22 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
                 });
             }
             Decl::TypeSubset(t) => {
+                let parent = type_expr_display(&t.parent);
+                let mut children = Vec::new();
+                for c in &t.ctors {
+                    children.push(DocumentSymbol {
+                        name: c.name.clone(),
+                        detail: Some(format!("of {parent}")),
+                        kind: SymbolKind::EnumMember,
+                        range: span_to_range(&doc.text, c.span.start, c.span.end),
+                        selection_range: span_to_range(&doc.text, c.span.start, c.span.end),
+                        children: Vec::new(),
+                    });
+                }
                 out.push(DocumentSymbol {
                     name: t.name.name.clone(),
                     detail: Some(format!(
-                        "{{ {} }} of …",
+                        "{{ {} }} of {parent}",
                         t.ctors
                             .iter()
                             .map(|c| c.name.as_str())
@@ -1628,7 +1685,7 @@ pub fn document_symbols(doc: &Document) -> Vec<DocumentSymbol> {
                     kind: SymbolKind::Enum,
                     range: span_to_range(&doc.text, t.span.start, t.span.end),
                     selection_range: span_to_range(&doc.text, t.name.span.start, t.name.span.end),
-                    children: Vec::new(),
+                    children,
                 });
             }
             Decl::Let(l) => {
