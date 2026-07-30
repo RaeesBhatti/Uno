@@ -7,6 +7,7 @@ Full language support is delivered as:
 | Tree-sitter grammar | `tree-sitter-ono/` |
 | Language server | `ono lsp` (`src/lsp/`) |
 | Zed extension | `zed-extension/` |
+| `.ono` file icon | `zed-extension/icons/ono.svg` + `icon_themes/ono.json` |
 | Design docs / refs | `.context/zed-ono/` |
 
 **Query source of truth:** `tree-sitter-ono/queries/*.scm` — keep

@@ -4,6 +4,7 @@ Language support for [Ono](https://github.com/ono-lang/ono) in [Zed](https://zed
 
 - Tree-sitter syntax highlighting, brackets, indents, outline, textobjects
 - Language server via the `ono` CLI: **`ono lsp`**
+- File icon for `.ono` sources (icon theme **Ono**)
 
 ## Prerequisites
 
@@ -48,8 +49,22 @@ macOS GUI apps often miss shell `PATH`. Prefer launching Zed from a terminal (`z
    - Syntax highlighting
    - Outline / symbols
    - LSP diagnostics, hover, go-to-definition, formatting, completion (when `ono` is available)
+   - The teal Ono file icon in the project panel (after selecting the icon theme — see below)
 
 If you already had a published “Ono” extension, the dev install overrides it.
+
+### File icon
+
+Zed resolves sidebar icons from the **active icon theme**, not from language
+metadata. This extension ships a minimal theme that maps `.ono` → `icons/ono.svg`.
+
+1. Reinstall / reload the dev extension (so `icon_themes` is picked up).
+2. Command palette → **icon theme: toggle** (or **zed: select icon theme**).
+3. Choose **Ono**.
+
+Other file types fall back to Zed’s default icons while this theme is active.
+If you prefer a full icon pack (e.g. Material), that pack must map the `ono`
+suffix itself — Zed does not merge suffixes across themes.
 
 ### Reloading after changes
 
@@ -60,9 +75,11 @@ If you already had a published “Ono” extension, the dev install overrides it
 
 ```
 zed-extension/
-  extension.toml          # id, grammar, language server
+  extension.toml          # id, grammar, language server, icon themes
   Cargo.toml              # zed_extension_api → cdylib
   src/lib.rs              # language_server_command → `ono lsp`
+  icons/ono.svg           # .ono file icon
+  icon_themes/ono.json    # maps suffix "ono" → icons/ono.svg
   languages/ono/
     config.toml
     highlights.scm

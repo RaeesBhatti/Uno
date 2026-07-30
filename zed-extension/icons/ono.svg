@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!--
+    Ono file icon — rounded tile + bold O (grey).
+    Large ring for 16px sidebars.
+  -->
+  <rect x="2" y="2" width="20" height="20" rx="5" fill="#9CA3AF"/>
+  <path
+    fill="#1F2937"
+    fill-rule="evenodd"
+    clip-rule="evenodd"
+    d="M12 4.75a7.25 7.25 0 1 0 0 14.5 7.25 7.25 0 0 0 0-14.5ZM12 8.25a3.75 3.75 0 1 0 0 7.5 3.75 3.75 0 0 0 0-7.5Z"
+  />
+</svg>
