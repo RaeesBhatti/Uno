@@ -241,6 +241,31 @@ fn jsx_children(expr: &Expr) -> Option<JsxChildren<'_>> {
     }
 }
 
+fn is_jsx_embed_tag(tag: &str) -> bool {
+    tag == "script" || tag == "style"
+}
+
+/// Free-text surface is valid when every child is text, splice, or nested JSX.
+fn jsx_free_text_children_printable(items: &[Expr]) -> bool {
+    items.iter().all(|c| match jsx_surface(c) {
+        Some(JsxSurface::Text(_) | JsxSurface::El { .. } | JsxSurface::Frag(_)) => true,
+        None => true, // bare splice
+    })
+}
+
+/// Prefer free-text print when there is at least one string text node (or embed-style body).
+fn jsx_children_has_free_text(items: &[Expr]) -> bool {
+    items.iter().any(|c| match jsx_surface(c) {
+        Some(JsxSurface::Text(inner)) => matches!(&inner.kind, ExprKind::Str(_)),
+        _ => false,
+    })
+}
+
+/// Escape free text so the lexer does not re-open splices / (for raw) mishandle body.
+fn escape_jsx_free_text(s: &str, _raw_embed: bool) -> String {
+    s.replace("${", "\\${")
+}
+
 fn jsx_prop(expr: &Expr) -> Option<JsxProp<'_>> {
     let ExprKind::Call { callee, args } = &expr.kind else {
         return None;
@@ -1577,6 +1602,8 @@ impl<'a> Printer<'a> {
                 // so format preserves XML-style sugar (AST stays desugared).
                 if self.try_emit_jsx(expr)? {
                     // emitted
+                } else if self.try_emit_dict_from_as_lit(expr)? {
+                    // R-FMT-DICT-FROM: `dict.from(entries: [Entry…])` → `{ … }`
                 } else if self.try_emit_unary_call_chain_as_pipe(expr, parent, needs_paren)? {
                     // R-FMT-PIPE-CHAIN: nested unary labeled calls → `|>`
                 } else {
@@ -3410,11 +3437,15 @@ impl<'a> Printer<'a> {
         }
         match jsx_surface(expr) {
             Some(JsxSurface::Text(inner)) => {
-                // Bare `ui.text` only appears as a child; still printable as `{e}`.
+                // Bare `ui.text` as a child: free text or `${e}` (never `{e}`).
                 self.skip_all_trivia_until(expr.span.end);
-                self.push_str("{")?;
-                self.emit_expr(inner, ParentCtx::Root)?;
-                self.push_str("}")?;
+                if let ExprKind::Str(s) = &inner.kind {
+                    self.push_str(&escape_jsx_free_text(s, false))?;
+                } else {
+                    self.push_str("${")?;
+                    self.emit_expr(inner, ParentCtx::Root)?;
+                    self.push_str("}")?;
+                }
                 Ok(true)
             }
             Some(JsxSurface::Frag(children)) => {
@@ -3486,6 +3517,12 @@ impl<'a> Printer<'a> {
             }
             return Ok(());
         }
+        // Free text surface when children are text / splices / nested JSX only.
+        if let JsxChildren::List(items) = children {
+            if jsx_free_text_children_printable(items) && jsx_children_has_free_text(items) {
+                return self.emit_jsx_free_text_element(tag, props, items);
+            }
+        }
         let kids_w = self.jsx_children_flat_width(children);
         let close_w = 2usize.saturating_add(tag.chars().count()).saturating_add(1); // `</tag>`
         let total = open_w.saturating_add(kids_w).saturating_add(close_w);
@@ -3529,6 +3566,109 @@ impl<'a> Printer<'a> {
         self.push_str("</")?;
         self.push_str(tag)?;
         self.push_str(">")?;
+        Ok(())
+    }
+
+    /// Print free-text JSX: `Hello ${name}` / nested tags / raw script bodies.
+    fn emit_jsx_free_text_element(
+        &mut self,
+        tag: &str,
+        props: &[JsxProp<'_>],
+        items: &[Expr],
+    ) -> Result<(), FormatError> {
+        let body_has_nl = items.iter().any(|c| match jsx_surface(c) {
+            Some(JsxSurface::Text(inner)) => {
+                matches!(&inner.kind, ExprKind::Str(s) if s.contains('\n'))
+            }
+            Some(JsxSurface::El { .. } | JsxSurface::Frag(_)) => true,
+            _ => false,
+        });
+        let raw_embed = is_jsx_embed_tag(tag);
+        self.push_str("<")?;
+        self.push_str(tag)?;
+        let attrs_w = self.jsx_attrs_flat_width(props);
+        if props.is_empty() {
+            self.push_str(">")?;
+        } else if self.col.saturating_add(1).saturating_add(attrs_w).saturating_add(1) <= LINE_BUDGET
+        {
+            self.emit_jsx_attrs_flat(props)?;
+            self.push_str(">")?;
+        } else {
+            self.indent += 1;
+            self.emit_jsx_attrs_vertical(props)?;
+            self.indent = self.indent.saturating_sub(1);
+            self.force_newline()?;
+            self.emit_indent()?;
+            self.push_str(">")?;
+        }
+        if body_has_nl && !raw_embed {
+            // Nested multi-line trees: indent children like ordinary JSX.
+            self.indent += 1;
+            for c in items {
+                match jsx_surface(c) {
+                    Some(JsxSurface::Text(inner))
+                        if matches!(&inner.kind, ExprKind::Str(s) if s.contains('\n')) =>
+                    {
+                        // Preserve multi-line free text as written (no extra indent).
+                        self.emit_jsx_free_text_child(c, raw_embed)?;
+                    }
+                    Some(JsxSurface::Text(inner)) if matches!(&inner.kind, ExprKind::Str(_)) => {
+                        self.force_newline()?;
+                        self.emit_indent()?;
+                        self.emit_jsx_free_text_child(c, raw_embed)?;
+                    }
+                    Some(JsxSurface::El { .. } | JsxSurface::Frag(_)) => {
+                        self.force_newline()?;
+                        self.emit_indent()?;
+                        self.emit_jsx_child(c)?;
+                    }
+                    _ => {
+                        self.force_newline()?;
+                        self.emit_indent()?;
+                        self.emit_jsx_free_text_child(c, raw_embed)?;
+                    }
+                }
+            }
+            self.indent = self.indent.saturating_sub(1);
+            self.force_newline()?;
+            self.emit_indent()?;
+        } else {
+            for c in items {
+                match jsx_surface(c) {
+                    Some(JsxSurface::El { .. } | JsxSurface::Frag(_)) => self.emit_jsx_child(c)?,
+                    _ => self.emit_jsx_free_text_child(c, raw_embed)?,
+                }
+            }
+            if body_has_nl {
+                self.force_newline()?;
+                self.emit_indent()?;
+            }
+        }
+        self.push_str("</")?;
+        self.push_str(tag)?;
+        self.push_str(">")?;
+        Ok(())
+    }
+
+    fn emit_jsx_free_text_child(&mut self, expr: &Expr, raw_embed: bool) -> Result<(), FormatError> {
+        match jsx_surface(expr) {
+            Some(JsxSurface::Text(inner)) => {
+                if let ExprKind::Str(s) = &inner.kind {
+                    self.push_str(&escape_jsx_free_text(s, raw_embed))?;
+                } else {
+                    // Dynamic text: `${e}` in free-text / embed surface.
+                    self.push_str("${")?;
+                    self.emit_expr(inner, ParentCtx::Root)?;
+                    self.push_str("}")?;
+                }
+            }
+            _ => {
+                // Bare splice / expression in free-text position.
+                self.push_str("${")?;
+                self.emit_expr(expr, ParentCtx::Root)?;
+                self.push_str("}")?;
+            }
+        }
         Ok(())
     }
 
@@ -3584,7 +3724,7 @@ impl<'a> Printer<'a> {
                 }
             }
             JsxChildren::Sole(e) => {
-                self.push_str("{")?;
+                self.push_str("${")?;
                 self.emit_expr(e, ParentCtx::Root)?;
                 self.push_str("}")?;
             }
@@ -3604,7 +3744,7 @@ impl<'a> Printer<'a> {
             JsxChildren::Sole(e) => {
                 self.force_newline()?;
                 self.emit_indent()?;
-                self.push_str("{")?;
+                self.push_str("${")?;
                 self.emit_expr(e, ParentCtx::Root)?;
                 self.push_str("}")?;
             }
@@ -3615,9 +3755,13 @@ impl<'a> Printer<'a> {
     fn emit_jsx_child(&mut self, expr: &Expr) -> Result<(), FormatError> {
         match jsx_surface(expr) {
             Some(JsxSurface::Text(inner)) => {
-                self.push_str("{")?;
-                self.emit_expr(inner, ParentCtx::Root)?;
-                self.push_str("}")?;
+                if let ExprKind::Str(s) = &inner.kind {
+                    self.push_str(&escape_jsx_free_text(s, false))?;
+                } else {
+                    self.push_str("${")?;
+                    self.emit_expr(inner, ParentCtx::Root)?;
+                    self.push_str("}")?;
+                }
             }
             Some(JsxSurface::Frag(children)) => self.emit_jsx_fragment(&children)?,
             Some(JsxSurface::El {
@@ -3628,9 +3772,8 @@ impl<'a> Printer<'a> {
                 self.emit_jsx_element(tag, &props, &children)?;
             }
             None => {
-                // Non-surface child (Call/Match/Var/String field/…). Print `{e}`;
-                // type-directed Text lift handles String vs VNode (R-JSX).
-                self.push_str("{")?;
+                // Non-surface child: `${e}` only (R-JSX-TEXT).
+                self.push_str("${")?;
                 self.emit_expr(expr, ParentCtx::Root)?;
                 self.push_str("}")?;
             }
@@ -3737,6 +3880,72 @@ impl<'a> Printer<'a> {
     /// `outer_paren_open` is true when `emit_expr` already opened a group for
     /// this node (source retained group / precedence). When false and a pipe
     /// would need grouping in `parent`, this path wraps with `(` / `)`.
+    /// R-FMT-DICT-FROM: print `dict.from(entries: [Entry(key:, value:), …])`
+    /// as a dict literal. Invented braces — skip source trivia (comments
+    /// inhibit). Returns `true` if emitted.
+    fn try_emit_dict_from_as_lit(&mut self, expr: &Expr) -> Result<bool, FormatError> {
+        if self.has_comment_trivia_in(expr.span.start, expr.span.end) {
+            return Ok(false);
+        }
+        let Some(pairs) = ast::dict_from_lit_entries(expr) else {
+            return Ok(false);
+        };
+        // Drop source blanks between `dict.from` / list / Entry so they cannot
+        // leak into invented `{ … }` layout.
+        self.skip_all_trivia_until(expr.span.end);
+
+        if pairs.is_empty() {
+            self.push_str("{}")?;
+            return Ok(true);
+        }
+
+        let mut flat_w: usize = 4; // "{ " … " }"
+        for (i, (k, v)) in pairs.iter().enumerate() {
+            if i > 0 {
+                flat_w = flat_w.saturating_add(2); // ", "
+            }
+            flat_w = flat_w
+                .saturating_add(self.measure_flat_expr(k))
+                .saturating_add(2) // ": "
+                .saturating_add(self.measure_flat_expr(v));
+        }
+        flat_w = flat_w.saturating_add(self.parent_owned_suffix);
+        let broken = self.col.saturating_add(flat_w) > LINE_BUDGET;
+
+        if !broken {
+            self.push_str("{ ")?;
+            for (i, (k, v)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    self.push_str(", ")?;
+                }
+                self.emit_expr(k, ParentCtx::Root)?;
+                self.push_str(": ")?;
+                self.emit_expr(v, ParentCtx::Root)?;
+            }
+            self.push_str(" }")?;
+            return Ok(true);
+        }
+
+        self.push_str("{")?;
+        self.indent += 1;
+        for (k, v) in &pairs {
+            self.force_newline()?;
+            self.prepare_indented_line()?;
+            let prev_suffix = self.parent_owned_suffix;
+            self.parent_owned_suffix = 1;
+            self.emit_expr(k, ParentCtx::Root)?;
+            self.push_str(": ")?;
+            self.emit_expr(v, ParentCtx::Root)?;
+            self.push_str(",")?;
+            self.parent_owned_suffix = prev_suffix;
+        }
+        self.indent = self.indent.saturating_sub(1);
+        self.force_newline()?;
+        self.emit_indent()?;
+        self.push_str("}")?;
+        Ok(true)
+    }
+
     fn try_emit_unary_call_chain_as_pipe(
         &mut self,
         expr: &Expr,

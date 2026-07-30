@@ -478,6 +478,9 @@ fn validate_candidate(
     // R-FMT-PIPE-CHAIN: nested unary labeled calls ↔ left-assoc `|>` pipelines.
     ast::elide_unary_of_chain_to_pipe_in_module(&mut left);
     ast::elide_unary_of_chain_to_pipe_in_module(&mut right);
+    // R-FMT-DICT-FROM: `dict.from(entries: [Entry…])` ↔ `{ key: value, … }`.
+    ast::elide_dict_from_to_lit_in_module(&mut left);
+    ast::elide_dict_from_to_lit_in_module(&mut right);
     ast::strip_spans(&mut left);
     ast::strip_spans(&mut right);
     if left != right {

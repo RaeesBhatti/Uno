@@ -37,12 +37,19 @@
 (record) @class.around
 (map_entry) @entry.around
 
-; JSX (R-JSX) — elements as class-scale; attrs as params; hole expr as entry
+; JSX (R-JSX / R-JSX-TEXT / R-JSX-EMBED)
+; elements as class-scale; attrs as params; attr/child holes as entry
 (jsx_element) @class.around
 (jsx_element
   open: (jsx_opening_element)
   children: (_)* @class.inside
   close: (jsx_closing_element))
+(jsx_script_element) @class.around
+(jsx_script_element
+  body: (jsx_embed_body)? @class.inside)
+(jsx_style_element) @class.around
+(jsx_style_element
+  body: (jsx_embed_body)? @class.inside)
 (jsx_self_closing_element) @class.around
 (jsx_fragment) @class.around
 (jsx_fragment
@@ -52,7 +59,13 @@
   attribute: (jsx_attribute)+ @parameter.inside)
 (jsx_self_closing_element
   attribute: (jsx_attribute)+ @parameter.inside)
+(jsx_script_element
+  attribute: (jsx_attribute)+ @parameter.inside)
+(jsx_style_element
+  attribute: (jsx_attribute)+ @parameter.inside)
+; Attr hole `{expr}` and child splice `${expr}`
 (jsx_expression expression: (_) @entry.inside)
+(jsx_splice expression: (_) @entry.inside)
 
 ; Blocks
 (block) @block.around

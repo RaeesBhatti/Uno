@@ -8,6 +8,10 @@
   "type" @context
   name: (type_identifier) @name) @item
 
+; R-ADT-SUBSET constructors listed in `{ Ctor, … } of Parent`
+(subset_body
+  name: (type_identifier) @name) @item
+
 (let_declaration
   "let" @context
   name: (identifier) @name) @item

@@ -433,8 +433,24 @@ impl<'a> Printer<'a> {
                 w
             }
             ExprKind::Call { callee, args } => {
-                // R-FMT-PIPE-CHAIN: nested unary labeled calls print as `|>`.
-                if let Some((subject, stages)) = ast::unary_pipe_chain_from_call(callee, args) {
+                // R-FMT-DICT-FROM: `dict.from(entries: [Entry…])` prints as `{ … }`.
+                if let Some(pairs) = ast::dict_from_lit_entries_from_call(callee, args) {
+                    if pairs.is_empty() {
+                        2
+                    } else {
+                        let mut w = 4;
+                        for (i, (k, v)) in pairs.iter().enumerate() {
+                            if i > 0 {
+                                w += 2;
+                            }
+                            w += self.measure_flat_expr(k) + 2 + self.measure_flat_expr(v);
+                        }
+                        w
+                    }
+                } else if let Some((subject, stages)) =
+                    // R-FMT-PIPE-CHAIN: nested unary labeled calls print as `|>`.
+                    ast::unary_pipe_chain_from_call(callee, args)
+                {
                     let mut w = self.measure_flat_expr_in_ctx(subject, ParentCtx::PipeLeft);
                     for st in stages {
                         w = w
@@ -784,6 +800,33 @@ impl<'a> Printer<'a> {
                 self.advance_col_for_flat_expr_in_ctx(col, inner, ParentCtx::PropagateInner)
             }
             ExprKind::Call { callee, args } => {
+                if let Some(pairs) = ast::dict_from_lit_entries_from_call(callee, args) {
+                    if pairs.is_empty() {
+                        *col = col.saturating_add(2);
+                        return *col > LINE_BUDGET;
+                    }
+                    *col = col.saturating_add(2); // "{ "
+                    for (i, (k, v)) in pairs.iter().enumerate() {
+                        if i > 0 {
+                            *col = col.saturating_add(2); // ", "
+                            if *col > LINE_BUDGET {
+                                return true;
+                            }
+                        }
+                        if self.advance_col_for_flat_expr(col, k) {
+                            return true;
+                        }
+                        *col = col.saturating_add(2); // ": "
+                        if *col > LINE_BUDGET {
+                            return true;
+                        }
+                        if self.advance_col_for_flat_expr(col, v) {
+                            return true;
+                        }
+                    }
+                    *col = col.saturating_add(2); // " }"
+                    return *col > LINE_BUDGET;
+                }
                 if let Some((subject, stages)) = ast::unary_pipe_chain_from_call(callee, args) {
                     if self.advance_col_for_flat_expr_in_ctx(col, subject, ParentCtx::PipeLeft) {
                         return true;

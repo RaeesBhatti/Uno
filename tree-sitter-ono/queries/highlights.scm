@@ -147,6 +147,17 @@
 
 ; ── Types — only in type positions ──────────────────────────────────────
 (type_declaration name: (type_identifier) @type)
+; R-ADT-SUBSET: `{ Get, Head } of HttpMethod`
+(subset_body
+  name: (type_identifier) @constant)
+(subset_body
+  "of" @keyword)
+(subset_body
+  parent: (type_constructor name: (type_identifier) @type))
+(subset_body
+  parent: (type_constructor name: (type_identifier) @type.builtin
+    (#match? @type.builtin
+      "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|AsyncResult|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
 (type_constructor name: (type_identifier) @type)
 (type_parameters name: (type_identifier) @type)
 (type_arguments (type_constructor name: (type_identifier) @type))
@@ -298,10 +309,11 @@
 (as_pattern name: (identifier) @variable)
 (list_pattern rest: (identifier) @variable)
 
-; ── JSX (R-JSX) — last so tag/attr scopes win over generic punctuation ──
-; Capture names align with Zed TSX (`@tag.jsx`, `@attribute.jsx`, …) so
-; themes color Ono JSX like TypeScript. Omitted on purpose: raw `jsx_text`
-; (Ono has none), member tags (`<Foo.Bar>` not in grammar).
+; ── JSX (R-JSX / R-JSX-TEXT / R-JSX-EMBED) ─────────────────────────────
+; Capture names align with Zed TSX (`@tag.jsx`, `@attribute.jsx`, …).
+; Children: free text + `${expr}` (attrs still use `{expr}`).
+; script/style: jsx_embed_* + language injection (see injections.scm).
+; Not in grammar: member tags (`<Foo.Bar>`).
 
 ; Angle brackets (not comparison operators in expression position).
 (jsx_opening_element
@@ -336,6 +348,12 @@
   name: (identifier) @tag.jsx
   (#match? @tag.jsx "^[a-z][^.]*$"))
 
+; script / style open+close names (dedicated embed nodes; close has no name field).
+(jsx_script_element
+  (identifier) @tag.jsx)
+(jsx_style_element
+  (identifier) @tag.jsx)
+
 ; Components: PascalCase is a type_identifier in our grammar (Zed paints
 ; components as @type + @tag.component.jsx).
 (jsx_opening_element
@@ -355,8 +373,19 @@
   value: (string
     (string_content) @string))
 
-; Expression holes: braces special (TSX leaves these generic; special is
-; clearer for Ono's `{expr}`-only children). Nested expr keeps normal captures.
+; Free text between tags (R-JSX-TEXT). Host-language bodies (script/style)
+; also get a string paint as fallback when injection is unavailable.
+(jsx_text) @string
+(jsx_embed_text) @string
+
+; Child injection: `${expr}` (attrs still use jsx_expression `{expr}`).
+(jsx_splice
+  [
+    "${"
+    "}"
+  ] @punctuation.special)
+
+; Attribute expression braces only (not children).
 (jsx_expression
   [
     "{"

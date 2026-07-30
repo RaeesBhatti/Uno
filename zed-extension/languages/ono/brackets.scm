@@ -43,6 +43,11 @@
   (#set! newline.only)
   (#set! rainbow.exclude))
 
+; Attr hole `{expr}` and child / embed splice `${expr}`
 (jsx_expression
   "{" @open
+  "}" @close)
+
+(jsx_splice
+  "${" @open
   "}" @close)

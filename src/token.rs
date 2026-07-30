@@ -55,6 +55,18 @@ pub enum TokenKind {
     /// list; §2.3 never requires a hole).
     TemplateComplete(String),
 
+    // ── JSX embeds (R-JSX-EMBED): free text inside <script>/<style> ──
+    // Mirror template parts: opaque body text + `${onoExpr}` splices.
+    // Host punctuation (`;`, `'`, `$`, …) is not Ono-lexed; only splice holes are.
+    /// Text before the first `${` in a script/style body.
+    JsxEmbedHead(String),
+    /// Text between `}` of one splice and the next `${`.
+    JsxEmbedMiddle(String),
+    /// Text after the last splice, before `</script>` / `</style>`.
+    JsxEmbedTail(String),
+    /// Hole-free script/style body (may be empty).
+    JsxEmbedComplete(String),
+
     // ── punctuation & operators (§2.3–§4.3) ──
     LParen,
     RParen,

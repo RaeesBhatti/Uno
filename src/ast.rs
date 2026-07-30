@@ -1420,6 +1420,302 @@ fn elide_unary_of_chain_in_expr_if(i: &mut IfExpr) {
     }
 }
 
+// ── R-FMT-DICT-FROM: `dict.from(entries: [Entry…])` ↔ dict literal ────────
+
+/// R-FMT-DICT-FROM: expand form rewrites to `{ key: value, … }` sugar.
+///
+/// `dict.from(entries: [Entry(key: k, value: v), …])`  →  `{ k: v, … }`
+///
+/// Only list-literal `entries` whose every element is a labeled `Entry`
+/// constructor. Comments / non-Entry elements / non-list args inhibit.
+pub(crate) fn elide_dict_from_to_lit_in_module(module: &mut Module) {
+    for decl in &mut module.decls {
+        match decl {
+            Decl::Function(f) => elide_dict_from_in_block(&mut f.body),
+            Decl::Test(t) => elide_dict_from_in_block(&mut t.body),
+            Decl::Let(l) => elide_dict_from_in_expr(&mut l.value),
+            Decl::TypeAdt(_) | Decl::TypeAbstract(_) | Decl::TypeSubset(_) | Decl::Extern(_) => {}
+        }
+    }
+}
+
+/// If `expr` is `dict.from(entries: [Entry(key:, value:), …])`, return the
+/// key/value pairs in list order.
+pub(crate) fn dict_from_lit_entries(expr: &Expr) -> Option<Vec<(&Expr, &Expr)>> {
+    let ExprKind::Call { callee, args } = &expr.kind else {
+        return None;
+    };
+    dict_from_lit_entries_from_call(callee, args)
+}
+
+/// Same as [`dict_from_lit_entries`] from a top-level call's callee/args.
+pub(crate) fn dict_from_lit_entries_from_call<'a>(
+    callee: &'a Expr,
+    args: &'a [Arg],
+) -> Option<Vec<(&'a Expr, &'a Expr)>> {
+    if !is_dict_from_callee(callee) {
+        return None;
+    }
+    let [Arg::Labeled { label, value }] = args else {
+        return None;
+    };
+    if label.name != "entries" {
+        return None;
+    }
+    let ExprKind::List(items) = &value.kind else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let (k, v) = entry_key_value(item)?;
+        out.push((k, v));
+    }
+    Some(out)
+}
+
+fn is_dict_from_callee(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Field { base, name } => {
+            name.name == "from" && matches!(&base.kind, ExprKind::Var(_))
+        }
+        _ => false,
+    }
+}
+
+/// `Entry(key: k, value: v)` — labels required; order free.
+fn entry_key_value(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    let ExprKind::Call { callee, args } = &expr.kind else {
+        return None;
+    };
+    let ExprKind::CtorName(name) = &callee.kind else {
+        return None;
+    };
+    if name != "Entry" {
+        return None;
+    }
+    let mut key: Option<&Expr> = None;
+    let mut value: Option<&Expr> = None;
+    for a in args {
+        match a {
+            Arg::Labeled { label, value: v } if label.name == "key" => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(v);
+            }
+            Arg::Labeled { label, value: v } if label.name == "value" => {
+                if value.is_some() {
+                    return None;
+                }
+                value = Some(v);
+            }
+            _ => return None,
+        }
+    }
+    Some((key?, value?))
+}
+
+fn elide_dict_from_in_block(block: &mut Block) {
+    for item in &mut block.items {
+        match item {
+            BlockItem::Let(l) => elide_dict_from_in_expr(&mut l.value),
+            BlockItem::Expr(e) => elide_dict_from_in_expr(e),
+        }
+    }
+}
+
+fn elide_dict_from_in_expr(expr: &mut Expr) {
+    if dict_from_lit_entries(expr).is_some() {
+        // Peek succeeded — rebuild owned map sugar by taking the call apart.
+        // Empty `{}` is a **Record** in the surface AST (R-DICT-LITERAL /
+        // is_record_open); non-empty expression-key maps are **DictLit**.
+        let span = expr.span;
+        let taken = std::mem::replace(
+            expr,
+            Expr {
+                span: dummy_span(),
+                kind: ExprKind::Void,
+            },
+        );
+        let entries = take_dict_from_entries(taken).unwrap_or_default();
+        *expr = if entries.is_empty() {
+            Expr {
+                span,
+                kind: ExprKind::Record(vec![]),
+            }
+        } else {
+            Expr {
+                span,
+                kind: ExprKind::DictLit(entries),
+            }
+        };
+        elide_dict_from_walk_children(expr);
+        return;
+    }
+    elide_dict_from_walk_children(expr);
+}
+
+/// Own the key/value exprs out of a peeked `dict.from` call.
+fn take_dict_from_entries(expr: Expr) -> Option<Vec<DictLitEntry>> {
+    let ExprKind::Call { args, .. } = expr.kind else {
+        return None;
+    };
+    let mut entries_arg: Option<Expr> = None;
+    for a in args {
+        match a {
+            Arg::Labeled { label, value } if label.name == "entries" => {
+                entries_arg = Some(value);
+            }
+            _ => return None,
+        }
+    }
+    let list_expr = entries_arg?;
+    let ExprKind::List(items) = list_expr.kind else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let ExprKind::Call { args, .. } = item.kind else {
+            return None;
+        };
+        let mut key: Option<Expr> = None;
+        let mut value: Option<Expr> = None;
+        for a in args {
+            match a {
+                Arg::Labeled { label, value: v } if label.name == "key" => {
+                    if key.is_some() {
+                        return None;
+                    }
+                    key = Some(v);
+                }
+                Arg::Labeled { label, value: v } if label.name == "value" => {
+                    if value.is_some() {
+                        return None;
+                    }
+                    value = Some(v);
+                }
+                _ => return None,
+            }
+        }
+        out.push(DictLitEntry {
+            key: key?,
+            value: value?,
+        });
+    }
+    Some(out)
+}
+
+fn elide_dict_from_walk_children(expr: &mut Expr) {
+    match &mut expr.kind {
+        ExprKind::Block(b) => elide_dict_from_in_block(b),
+        ExprKind::If(i) => {
+            elide_dict_from_in_expr(&mut i.cond);
+            elide_dict_from_in_block(&mut i.then);
+            match &mut i.else_ {
+                Some(ElseBranch::Block(b)) => elide_dict_from_in_block(b),
+                Some(ElseBranch::If(n)) => elide_dict_from_in_expr_if(n),
+                None => {}
+            }
+        }
+        ExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            elide_dict_from_in_expr(scrutinee);
+            for arm in arms {
+                elide_dict_from_in_expr(&mut arm.body);
+                if let Some(g) = &mut arm.guard {
+                    elide_dict_from_in_expr(g);
+                }
+            }
+        }
+        ExprKind::Lambda { body, .. } => elide_dict_from_in_expr(body),
+        ExprKind::Call { callee, args } => {
+            elide_dict_from_in_expr(callee);
+            for a in args.iter_mut() {
+                match a {
+                    Arg::Labeled { value, .. } | Arg::Bare(value) | Arg::Spread(value) => {
+                        elide_dict_from_in_expr(value);
+                    }
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Pipe {
+            subject: lhs,
+            stage: rhs,
+            ..
+        } => {
+            elide_dict_from_in_expr(lhs);
+            elide_dict_from_in_expr(rhs);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            elide_dict_from_in_expr(cond);
+            elide_dict_from_in_expr(then_branch);
+            elide_dict_from_in_expr(else_branch);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Propagate(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::Return(operand)
+        | ExprKind::Produce(operand)
+        | ExprKind::Panic(operand)
+        | ExprKind::Inspect(operand) => elide_dict_from_in_expr(operand),
+        ExprKind::Field { base, .. } | ExprKind::OptField { base, .. } => {
+            elide_dict_from_in_expr(base);
+        }
+        ExprKind::Index { base, index } => {
+            elide_dict_from_in_expr(base);
+            elide_dict_from_in_expr(index);
+        }
+        ExprKind::Record(items) => {
+            for it in items {
+                match it {
+                    RecordItem::Field { value, .. } | RecordItem::Spread(value) => {
+                        elide_dict_from_in_expr(value);
+                    }
+                }
+            }
+        }
+        ExprKind::DictLit(entries) => {
+            for e in entries {
+                elide_dict_from_in_expr(&mut e.key);
+                elide_dict_from_in_expr(&mut e.value);
+            }
+        }
+        ExprKind::List(xs) => {
+            for x in xs {
+                elide_dict_from_in_expr(x);
+            }
+        }
+        ExprKind::Template(t) => {
+            for (hole, _) in &mut t.rest {
+                elide_dict_from_in_expr(hole);
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Void
+        | ExprKind::Var(_)
+        | ExprKind::CtorName(_) => {}
+    }
+}
+
+fn elide_dict_from_in_expr_if(i: &mut IfExpr) {
+    elide_dict_from_in_expr(&mut i.cond);
+    elide_dict_from_in_block(&mut i.then);
+    match &mut i.else_ {
+        Some(ElseBranch::Block(b)) => elide_dict_from_in_block(b),
+        Some(ElseBranch::If(n)) => elide_dict_from_in_expr_if(n),
+        None => {}
+    }
+}
+
 /// Rewrite `label: name` call args to bare `name` when `name` is a variable
 /// equal to the label (R-ARG-PUN). Matches formatter output for the span-erased
 /// AST gate.

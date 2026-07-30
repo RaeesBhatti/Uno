@@ -241,18 +241,20 @@ fn build_delim_match(tokens: &[Token]) -> Vec<Option<usize>> {
             TokenKind::LParen
             | TokenKind::LBracket
             | TokenKind::LBrace
-            | TokenKind::TemplateHead(_) => {
+            | TokenKind::TemplateHead(_)
+            | TokenKind::JsxEmbedHead(_) => {
                 stack.push(i);
             }
             TokenKind::RParen
             | TokenKind::RBracket
             | TokenKind::RBrace
-            | TokenKind::TemplateTail(_) => {
+            | TokenKind::TemplateTail(_)
+            | TokenKind::JsxEmbedTail(_) => {
                 if let Some(opener) = stack.pop() {
                     delim_match[opener] = Some(i);
                 }
             }
-            // TemplateMiddle is neutral (net 0 depth); all other kinds too.
+            // TemplateMiddle / JsxEmbedMiddle are neutral (net 0 depth).
             _ => {}
         }
     }
@@ -438,16 +440,16 @@ impl<'a> Parser<'a> {
             TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
                 self.delim_depth = self.delim_depth.saturating_sub(1);
             }
-            TokenKind::TemplateHead(_) => {
+            TokenKind::TemplateHead(_) | TokenKind::JsxEmbedHead(_) => {
                 self.delim_depth = self.delim_depth.saturating_add(1);
             }
-            TokenKind::TemplateTail(_) => {
+            TokenKind::TemplateTail(_) | TokenKind::JsxEmbedTail(_) => {
                 self.delim_depth = self.delim_depth.saturating_sub(1);
             }
-            TokenKind::TemplateMiddle(_) => {
+            TokenKind::TemplateMiddle(_) | TokenKind::JsxEmbedMiddle(_) => {
                 // net 0: closes one hole, opens the next
             }
-            TokenKind::TemplateComplete(_) => {
+            TokenKind::TemplateComplete(_) | TokenKind::JsxEmbedComplete(_) => {
                 // no hole
             }
             _ => {}
@@ -1183,7 +1185,11 @@ fn span_join(a: Span, b: Span) -> Span {
 fn is_closer_kind(kind: &TokenKind) -> bool {
     matches!(
         kind,
-        TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::TemplateTail(_)
+        TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace
+            | TokenKind::TemplateTail(_)
+            | TokenKind::JsxEmbedTail(_)
     )
 }
 
@@ -1300,6 +1306,10 @@ fn describe_kind(kind: &TokenKind) -> String {
         TokenKind::TemplateMiddle(_) => "template middle".into(),
         TokenKind::TemplateTail(_) => "template tail".into(),
         TokenKind::TemplateComplete(_) => "template".into(),
+        TokenKind::JsxEmbedHead(_) => "JSX embed head".into(),
+        TokenKind::JsxEmbedMiddle(_) => "JSX embed middle".into(),
+        TokenKind::JsxEmbedTail(_) => "JSX embed tail".into(),
+        TokenKind::JsxEmbedComplete(_) => "JSX embed body".into(),
         TokenKind::Let => "`let`".into(),
         TokenKind::Function => "`function`".into(),
         TokenKind::Type => "`type`".into(),

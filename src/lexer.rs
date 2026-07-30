@@ -147,6 +147,31 @@ struct TemplateState {
     open: usize,
 }
 
+/// Active JSX element body (R-JSX free text / R-JSX-EMBED): free text + `${` holes.
+/// `brace_depth` counts `{`/`}` tokens inside a splice hole (same as templates).
+struct EmbedState {
+    /// Opening host/component tag name (`script`, `div`, `TodoItem`, …).
+    tag: String,
+    /// Byte offset of the body start (right after the opening `>`).
+    body_open: usize,
+    brace_depth: u32,
+    /// `script` / `style`: raw host text until `</tag>` (string-aware).
+    /// Other tags: normal free text until `</`, nested `<…>`, `{…}`, or `${…}`.
+    raw: bool,
+}
+
+/// How a free-text segment ends when flushed to a token.
+enum JsxTextEnd {
+    /// End of body (or text before `{` / nested tag): Complete or Tail.
+    CompleteOrTail,
+    /// `${` splice starts: Head or Middle.
+    HeadOrMiddle {
+        tag: String,
+        body_open: usize,
+        raw: bool,
+    },
+}
+
 struct Lexer<'a> {
     file: FileId,
     text: &'a str,
@@ -155,6 +180,8 @@ struct Lexer<'a> {
     trivia: Vec<Trivia>,
     diags: Vec<Diagnostic>,
     templates: Vec<TemplateState>,
+    /// Stack of open JSX embed holes (`${` … `}` inside script/style bodies).
+    embeds: Vec<EmbedState>,
     /// Whether the current line has produced a token or comment yet
     /// (blank-line detection for the trivia table).
     line_has_content: bool,
@@ -173,6 +200,7 @@ impl<'a> Lexer<'a> {
             trivia: Vec::new(),
             diags: Vec::new(),
             templates: Vec::new(),
+            embeds: Vec::new(),
             line_has_content: false,
             line_start: 0,
             blank_run: None,
@@ -201,9 +229,12 @@ impl<'a> Lexer<'a> {
                     self.template_text(open, open, true);
                 }
                 '{' => {
-                    // Inside a template hole, `{` TOKENS deepen the hole.
+                    // Inside a template / embed splice hole, `{` TOKENS deepen the hole.
                     if let Some(t) = self.templates.last_mut() {
                         t.brace_depth += 1;
+                    }
+                    if let Some(e) = self.embeds.last_mut() {
+                        e.brace_depth += 1;
                     }
                     self.single(TokenKind::LBrace);
                 }
@@ -211,6 +242,10 @@ impl<'a> Lexer<'a> {
                 '0'..='9' => self.number(),
                 'a'..='z' | 'A'..='Z' => self.ident(),
                 '_' => self.underscore(),
+                // R-JSX: `<Name` / `<>` open an element (free-text / raw body).
+                '<' if self.peek_jsx_open().is_some() => {
+                    self.lex_jsx_element();
+                }
                 _ => self.operator(c),
             }
         }
@@ -226,6 +261,17 @@ impl<'a> Lexer<'a> {
                 self.pos,
                 "unterminated template literal",
                 Some("templates close with a backtick".into()),
+            );
+        }
+        // EOF inside a script/style `${` splice hole (body scanner reports its own
+        // unclosed tag; a dangling hole still needs a diagnostic).
+        while let Some(e) = self.embeds.pop() {
+            self.error(
+                Code::E0011,
+                e.body_open,
+                self.pos,
+                format!("unclosed `${{…}}` splice in `<{}>` embed", e.tag),
+                Some("close the splice with `}`".into()),
             );
         }
         self.flush_blank_run();
@@ -998,23 +1044,716 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// `}` is template-aware: at hole depth 0 of the innermost template it
-    /// resumes template-text scanning; otherwise it is a plain RBrace token
+    /// `}` is template- and embed-aware: at hole depth 0 of the innermost
+    /// template/embed it resumes text scanning; otherwise it is a plain RBrace
     /// (and decrements the hole depth when inside one).
     fn rbrace(&mut self) {
-        let resume = match self.templates.last() {
+        // Templates nest inside ordinary Ono; prefer template resume first.
+        let resume_template = match self.templates.last() {
             Some(t) if t.brace_depth == 0 => Some(t.open),
             _ => None,
         };
-        if let Some(open) = resume {
+        if let Some(open) = resume_template {
             let seg_start = self.pos;
             self.bump();
             self.template_text(open, seg_start, false);
-        } else {
-            if let Some(t) = self.templates.last_mut() {
-                t.brace_depth -= 1;
+            return;
+        }
+        let resume_embed = match self.embeds.last() {
+            Some(e) if e.brace_depth == 0 => Some((e.tag.clone(), e.body_open, e.raw)),
+            _ => None,
+        };
+        // Embed splice holes are finished inside `lex_jsx_element` (so nested
+        // tags do not return mid-hole). A stray depth-0 embed `}` is still an
+        // ordinary RBrace.
+        if let Some((tag, body_open, raw)) = resume_embed {
+            let _ = (tag, body_open, raw);
+            if let Some(e) = self.embeds.last_mut() {
+                e.brace_depth = e.brace_depth.saturating_sub(1);
             }
             self.single(TokenKind::RBrace);
+            return;
+        }
+        if let Some(t) = self.templates.last_mut() {
+            t.brace_depth = t.brace_depth.saturating_sub(1);
+        }
+        if let Some(e) = self.embeds.last_mut() {
+            e.brace_depth = e.brace_depth.saturating_sub(1);
+        }
+        self.single(TokenKind::RBrace);
+    }
+
+    // ── JSX free text / embeds (R-JSX, R-JSX-EMBED) ─────────────────────
+
+    /// True when `<` begins a JSX element or fragment in the lexer.
+    ///
+    /// Host tags (lowercase), components (PascalCase), and `<>` are claimed when
+    /// not in type-argument position: an identifier immediately before `<` means
+    /// `List<Int>` / `f<>`, not JSX.
+    fn peek_jsx_open(&self) -> Option<()> {
+        let rest = &self.text[self.pos..];
+        if !rest.starts_with('<') {
+            return None;
+        }
+        if rest.starts_with("<=") {
+            return None;
+        }
+        // Fragment `<>`, but not empty type/generic args `Foo<>` / `f<>` (ident before).
+        if rest.starts_with("<>") {
+            if self.last_token_is_ident() {
+                return None;
+            }
+            return Some(());
+        }
+        if rest.starts_with("</") {
+            return None;
+        }
+        // `<Name` — letter start; skip if previous token is an ident (type args).
+        let after = &rest[1..];
+        let first = after.chars().next()?;
+        if !first.is_ascii_alphabetic() {
+            return None;
+        }
+        if self.last_token_is_ident() {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Last non-newline token is an identifier (`Foo<>` / `f<>` empty type args).
+    fn last_token_is_ident(&self) -> bool {
+        self.tokens
+            .iter()
+            .rev()
+            .find(|t| !matches!(t.kind, TokenKind::Newline))
+            .is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    TokenKind::UpperIdent(_) | TokenKind::LowerIdent(_)
+                )
+            })
+    }
+
+    /// Lex `</tag>` or `</>` after a finished free-text body.
+    fn lex_jsx_close_tag(&mut self, tag: &str) {
+        if tag.is_empty() {
+            if self.text[self.pos..].starts_with("</>") {
+                self.single(TokenKind::Lt);
+                self.single(TokenKind::Slash);
+                self.single(TokenKind::Gt);
+            } else if self.pos < self.text.len() {
+                self.error(
+                    Code::E0011,
+                    self.pos,
+                    self.pos,
+                    "expected `</>` to close JSX fragment",
+                    None,
+                );
+            }
+            return;
+        }
+        let close = format!("</{tag}>");
+        if !self.text[self.pos..].starts_with(&close) {
+            if self.pos >= self.text.len() {
+                return;
+            }
+            self.error(
+                Code::E0011,
+                self.pos,
+                self.pos,
+                format!("expected `{close}` to close JSX element"),
+                None,
+            );
+            return;
+        }
+        self.single(TokenKind::Lt);
+        self.single(TokenKind::Slash);
+        let close_name_start = self.pos;
+        self.pos += tag.len();
+        let close_first = tag.chars().next().unwrap_or('x');
+        let close_kind = if close_first.is_ascii_uppercase() {
+            TokenKind::UpperIdent(tag.into())
+        } else {
+            TokenKind::LowerIdent(tag.into())
+        };
+        self.push_token(close_kind, close_name_start);
+        self.single(TokenKind::Gt);
+    }
+
+    /// Lex a full JSX element or fragment, including free-text / raw body and
+    /// all `${…}` splices, so nested elements never return mid-hole.
+    fn lex_jsx_element(&mut self) {
+        // Fragment: <>…</>
+        if self.text[self.pos..].starts_with("<>") {
+            self.single(TokenKind::Lt);
+            self.single(TokenKind::Gt);
+            let body_open = self.pos;
+            self.lex_jsx_body_to_end("", body_open, false);
+            self.lex_jsx_close_tag("");
+            return;
+        }
+
+        self.single(TokenKind::Lt);
+        // Tag name
+        let name_start = self.pos;
+        while matches!(self.peek(), Some('a'..='z' | 'A'..='Z' | '0'..='9')) {
+            self.bump();
+        }
+        let tag = self.text[name_start..self.pos].to_string();
+        if tag.is_empty() {
+            self.error(
+                Code::E0011,
+                name_start,
+                self.pos,
+                "expected a JSX tag name after `<`",
+                None,
+            );
+            return;
+        }
+        let first = tag.chars().next().unwrap();
+        let name_kind = if first.is_ascii_uppercase() {
+            TokenKind::UpperIdent(tag.clone())
+        } else {
+            TokenKind::LowerIdent(tag.clone())
+        };
+        self.push_token(name_kind, name_start);
+
+        let self_closing = match self.lex_jsx_open_tag_end() {
+            Some(sc) => sc,
+            None => return,
+        };
+        if self_closing {
+            return;
+        }
+
+        let body_open = self.pos;
+        let raw = tag == "script" || tag == "style";
+        self.lex_jsx_body_to_end(&tag, body_open, raw);
+        self.lex_jsx_close_tag(&tag);
+    }
+
+    /// Run free-text / raw body, including every `${splice}`, until the body ends.
+    fn lex_jsx_body_to_end(&mut self, tag: &str, body_open: usize, raw: bool) {
+        let mut from_head = true;
+        let mut seg = body_open;
+        loop {
+            if raw {
+                self.jsx_raw_body(tag, body_open, seg, from_head);
+            } else {
+                self.jsx_normal_body(tag, body_open, seg, from_head);
+            }
+            // Body finished (Complete/Tail) when no hole for this tag remains.
+            if !self.embeds.last().is_some_and(|e| e.tag == tag) {
+                return;
+            }
+            // Lex Ono tokens of the splice until the closing `}` at hole depth 0.
+            self.lex_jsx_splice_tokens();
+            // Resume body after `}`.
+            if !matches!(self.peek(), Some('}')) {
+                self.error(
+                    Code::E0011,
+                    self.pos,
+                    self.pos,
+                    "expected `}` to close JSX `${…}` splice",
+                    None,
+                );
+                // Drop the open embed so we do not loop forever.
+                self.embeds.pop();
+                return;
+            }
+            let seg_start = self.pos;
+            self.bump(); // `}`
+            // Do not emit RBrace — template-style: the Tail/Middle token spans
+            // from `}` (same as TemplateMiddle/Tail). Parser expects embed
+            // Middle/Tail tokens, not an extra RBrace between expr and text.
+            from_head = false;
+            seg = seg_start;
+            // Clear hole depth; body scanner re-pushes on next `${` or pops on Tail.
+            if let Some(e) = self.embeds.last_mut() {
+                e.brace_depth = 0;
+            }
+        }
+    }
+
+    /// Lex tokens of a `${` splice expression until the matching `}` (not consumed).
+    fn lex_jsx_splice_tokens(&mut self) {
+        loop {
+            match self.peek() {
+                None => return,
+                Some('}') => {
+                    // Depth 0 on the active embed hole → splice ends.
+                    let depth = self.embeds.last().map(|e| e.brace_depth).unwrap_or(0);
+                    if depth == 0 {
+                        return;
+                    }
+                    // Nested `}` inside the splice expr.
+                    if let Some(e) = self.embeds.last_mut() {
+                        e.brace_depth = e.brace_depth.saturating_sub(1);
+                    }
+                    if let Some(t) = self.templates.last_mut() {
+                        t.brace_depth = t.brace_depth.saturating_sub(1);
+                    }
+                    self.single(TokenKind::RBrace);
+                }
+                Some(' ' | '\t') => {
+                    self.bump();
+                }
+                Some('\n') => self.newline(1),
+                Some('\r') if self.peek_at(1) == Some('\n') => self.newline(2),
+                Some('\r') => self.lone_cr_error(false),
+                Some('/') => self.slash(),
+                Some('"') => self.string(),
+                Some('`') => {
+                    let open = self.pos;
+                    self.bump();
+                    self.template_text(open, open, true);
+                }
+                Some('{') => {
+                    if let Some(e) = self.embeds.last_mut() {
+                        e.brace_depth = e.brace_depth.saturating_add(1);
+                    }
+                    if let Some(t) = self.templates.last_mut() {
+                        t.brace_depth = t.brace_depth.saturating_add(1);
+                    }
+                    self.single(TokenKind::LBrace);
+                }
+                Some('0'..='9') => self.number(),
+                Some('a'..='z' | 'A'..='Z') => self.ident(),
+                Some('_') => self.underscore(),
+                Some('<') if self.peek_jsx_open().is_some() => self.lex_jsx_element(),
+                Some(c) => self.operator(c),
+            }
+        }
+    }
+
+    /// After the host tag name: attributes then `>` or `/>`.
+    /// Returns `Some(self_closing)` or `None` on hard failure.
+    fn lex_jsx_open_tag_end(&mut self) -> Option<bool> {
+        let mut brace_depth: u32 = 0;
+        loop {
+            match self.peek() {
+                None => {
+                    self.error(
+                        Code::E0011,
+                        self.pos,
+                        self.pos,
+                        "unclosed JSX opening tag",
+                        Some("add `>` or `/>`".into()),
+                    );
+                    return None;
+                }
+                Some('>') if brace_depth == 0 => {
+                    self.single(TokenKind::Gt);
+                    return Some(false);
+                }
+                Some('/') if brace_depth == 0 && self.peek_at(1) == Some('>') => {
+                    self.single(TokenKind::Slash);
+                    self.single(TokenKind::Gt);
+                    return Some(true);
+                }
+                Some(' ' | '\t') => {
+                    self.bump();
+                }
+                Some('\n') => self.newline(1),
+                Some('\r') if self.peek_at(1) == Some('\n') => self.newline(2),
+                Some('\r') => self.lone_cr_error(false),
+                Some('/') => self.slash(),
+                Some('"') => self.string(),
+                Some('`') => {
+                    let open = self.pos;
+                    self.bump();
+                    self.template_text(open, open, true);
+                }
+                Some('{') => {
+                    brace_depth = brace_depth.saturating_add(1);
+                    if let Some(t) = self.templates.last_mut() {
+                        t.brace_depth += 1;
+                    }
+                    self.single(TokenKind::LBrace);
+                }
+                Some('}') => {
+                    // Prefer template hole resume if any; else attr brace.
+                    let resume_template = match self.templates.last() {
+                        Some(t) if t.brace_depth == 0 => true,
+                        _ => false,
+                    };
+                    if resume_template {
+                        self.rbrace();
+                    } else {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        if let Some(t) = self.templates.last_mut() {
+                            t.brace_depth = t.brace_depth.saturating_sub(1);
+                        }
+                        self.single(TokenKind::RBrace);
+                    }
+                }
+                Some('0'..='9') => self.number(),
+                Some('a'..='z' | 'A'..='Z') => self.ident(),
+                Some('_') => self.underscore(),
+                Some(c) => self.operator(c),
+            }
+        }
+    }
+
+    /// Push a free-text / splice segment token for JSX bodies.
+    fn push_jsx_text_seg(
+        &mut self,
+        value: String,
+        seg_start: usize,
+        from_head: bool,
+        end_kind: JsxTextEnd,
+    ) {
+        let kind = match end_kind {
+            JsxTextEnd::CompleteOrTail => {
+                if from_head {
+                    TokenKind::JsxEmbedComplete(value)
+                } else {
+                    self.embeds.pop();
+                    TokenKind::JsxEmbedTail(value)
+                }
+            }
+            JsxTextEnd::HeadOrMiddle { tag, body_open, raw } => {
+                if from_head {
+                    self.embeds.push(EmbedState {
+                        tag,
+                        body_open,
+                        brace_depth: 0,
+                        raw,
+                    });
+                    TokenKind::JsxEmbedHead(value)
+                } else {
+                    if let Some(e) = self.embeds.last_mut() {
+                        e.brace_depth = 0;
+                    }
+                    TokenKind::JsxEmbedMiddle(value)
+                }
+            }
+        };
+        self.push_token(kind, seg_start);
+    }
+
+    /// Raw body for `script` / `style` (R-JSX-EMBED): free text until `</tag>`,
+    /// string/comment-aware; `${` opens a splice.
+    fn jsx_raw_body(&mut self, tag: &str, body_open: usize, seg_start: usize, from_head: bool) {
+        let close = format!("</{tag}>");
+        let mut value = String::new();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum HostSt {
+            Normal,
+            Dq,
+            Sq,
+            Tmpl,
+            LineComment,
+            BlockComment,
+        }
+        let mut st = HostSt::Normal;
+        let mut tmpl_dollar_depth: u32 = 0;
+
+        loop {
+            let rest = &self.text[self.pos..];
+            if st == HostSt::Normal {
+                if rest.starts_with(&close) {
+                    self.push_jsx_text_seg(value, seg_start, from_head, JsxTextEnd::CompleteOrTail);
+                    return;
+                }
+                if rest.starts_with("\\${") {
+                    self.pos += 1;
+                    value.push('$');
+                    self.pos += 1;
+                    value.push('{');
+                    self.pos += 1;
+                    continue;
+                }
+                if rest.starts_with("${") {
+                    self.pos += 2;
+                    self.push_jsx_text_seg(
+                        value,
+                        seg_start,
+                        from_head,
+                        JsxTextEnd::HeadOrMiddle {
+                            tag: tag.to_string(),
+                            body_open,
+                            raw: true,
+                        },
+                    );
+                    return;
+                }
+            }
+
+            match self.peek() {
+                None => {
+                    if !from_head {
+                        self.embeds.pop();
+                    }
+                    self.error(
+                        Code::E0011,
+                        body_open,
+                        self.pos,
+                        format!("unclosed `<{tag}>` embed"),
+                        Some(format!("add a matching `</{tag}>`").into()),
+                    );
+                    self.push_jsx_text_seg(value, seg_start, from_head, JsxTextEnd::CompleteOrTail);
+                    return;
+                }
+                Some(c) => match st {
+                    HostSt::Normal => match c {
+                        '"' => {
+                            value.push(c);
+                            self.bump();
+                            st = HostSt::Dq;
+                        }
+                        '\'' => {
+                            value.push(c);
+                            self.bump();
+                            st = HostSt::Sq;
+                        }
+                        '`' => {
+                            value.push(c);
+                            self.bump();
+                            st = HostSt::Tmpl;
+                            tmpl_dollar_depth = 0;
+                        }
+                        '/' if self.peek_at(1) == Some('/') => {
+                            value.push('/');
+                            self.bump();
+                            value.push('/');
+                            self.bump();
+                            st = HostSt::LineComment;
+                        }
+                        '/' if self.peek_at(1) == Some('*') => {
+                            value.push('/');
+                            self.bump();
+                            value.push('*');
+                            self.bump();
+                            st = HostSt::BlockComment;
+                        }
+                        '\r' if self.peek_at(1) == Some('\n') => {
+                            self.bump();
+                            self.bump();
+                            value.push('\n');
+                            self.line_has_content = true;
+                            self.line_start = self.pos;
+                        }
+                        '\r' => self.lone_cr_error(false),
+                        '\n' => {
+                            value.push('\n');
+                            self.bump();
+                            self.line_has_content = true;
+                            self.line_start = self.pos;
+                        }
+                        _ => {
+                            value.push(c);
+                            self.bump();
+                        }
+                    },
+                    HostSt::Dq => match c {
+                        '\\' => {
+                            value.push('\\');
+                            self.bump();
+                            if let Some(n) = self.peek() {
+                                value.push(n);
+                                self.bump();
+                            }
+                        }
+                        '"' => {
+                            value.push('"');
+                            self.bump();
+                            st = HostSt::Normal;
+                        }
+                        _ => {
+                            value.push(c);
+                            self.bump();
+                        }
+                    },
+                    HostSt::Sq => match c {
+                        '\\' => {
+                            value.push('\\');
+                            self.bump();
+                            if let Some(n) = self.peek() {
+                                value.push(n);
+                                self.bump();
+                            }
+                        }
+                        '\'' => {
+                            value.push('\'');
+                            self.bump();
+                            st = HostSt::Normal;
+                        }
+                        _ => {
+                            value.push(c);
+                            self.bump();
+                        }
+                    },
+                    HostSt::Tmpl => match c {
+                        '\\' => {
+                            value.push('\\');
+                            self.bump();
+                            if let Some(n) = self.peek() {
+                                value.push(n);
+                                self.bump();
+                            }
+                        }
+                        '`' if tmpl_dollar_depth == 0 => {
+                            value.push('`');
+                            self.bump();
+                            st = HostSt::Normal;
+                        }
+                        '$' if self.peek_at(1) == Some('{') => {
+                            value.push('$');
+                            self.bump();
+                            value.push('{');
+                            self.bump();
+                            tmpl_dollar_depth = tmpl_dollar_depth.saturating_add(1);
+                        }
+                        '}' if tmpl_dollar_depth > 0 => {
+                            value.push('}');
+                            self.bump();
+                            tmpl_dollar_depth = tmpl_dollar_depth.saturating_sub(1);
+                        }
+                        _ => {
+                            value.push(c);
+                            self.bump();
+                        }
+                    },
+                    HostSt::LineComment => match c {
+                        '\n' => {
+                            value.push('\n');
+                            self.bump();
+                            st = HostSt::Normal;
+                            self.line_start = self.pos;
+                        }
+                        '\r' if self.peek_at(1) == Some('\n') => {
+                            self.bump();
+                            self.bump();
+                            value.push('\n');
+                            st = HostSt::Normal;
+                            self.line_start = self.pos;
+                        }
+                        _ => {
+                            value.push(c);
+                            self.bump();
+                        }
+                    },
+                    HostSt::BlockComment => {
+                        if c == '*' && self.peek_at(1) == Some('/') {
+                            value.push('*');
+                            self.bump();
+                            value.push('/');
+                            self.bump();
+                            st = HostSt::Normal;
+                        } else {
+                            value.push(c);
+                            self.bump();
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// Normal JSX body: free text until `</`, nested element, `{expr}`, or `${expr}`.
+    ///
+    /// Unlike raw embeds, `<` that looks like a tag starts a nested element (not text).
+    /// `a < b` with a space after `<` stays text.
+    fn jsx_normal_body(&mut self, tag: &str, body_open: usize, seg_start: usize, from_head: bool) {
+        let mut value = String::new();
+        let mut seg = seg_start;
+        // After a Complete/Tail flush mid-body, subsequent text starts a new Complete chain.
+        let mut head = from_head;
+
+        loop {
+            let rest = &self.text[self.pos..];
+
+            // Close: `</` ends children (fragment closer is `</>`).
+            if rest.starts_with("</") {
+                if !head {
+                    // Splice chain requires a Tail (may be empty).
+                    self.push_jsx_text_seg(value, seg, false, JsxTextEnd::CompleteOrTail);
+                } else if !value.is_empty() {
+                    self.push_jsx_text_seg(value, seg, true, JsxTextEnd::CompleteOrTail);
+                }
+                // else: empty body — no text token
+                return;
+            }
+
+            // Literal `\${`
+            if rest.starts_with("\\${") {
+                self.pos += 1;
+                value.push('$');
+                self.pos += 1;
+                value.push('{');
+                self.pos += 1;
+                continue;
+            }
+
+            // `${` splice (only child-injection syntax; bare `{` is free text)
+            if rest.starts_with("${") {
+                self.pos += 2;
+                self.push_jsx_text_seg(
+                    value,
+                    seg,
+                    head,
+                    JsxTextEnd::HeadOrMiddle {
+                        tag: tag.to_string(),
+                        body_open,
+                        raw: false,
+                    },
+                );
+                return;
+            }
+
+            // Nested JSX element
+            if rest.starts_with('<') && self.peek_jsx_open().is_some() {
+                if !head {
+                    self.push_jsx_text_seg(value, seg, false, JsxTextEnd::CompleteOrTail);
+                } else if !value.is_empty() {
+                    self.push_jsx_text_seg(value, seg, true, JsxTextEnd::CompleteOrTail);
+                }
+                self.lex_jsx_element();
+                value = String::new();
+                seg = self.pos;
+                head = true;
+                continue;
+            }
+
+            match self.peek() {
+                None => {
+                    if !head {
+                        self.embeds.pop();
+                    }
+                    self.error(
+                        Code::E0011,
+                        body_open,
+                        self.pos,
+                        if tag.is_empty() {
+                            "unclosed JSX fragment".into()
+                        } else {
+                            format!("unclosed `<{tag}>` element")
+                        },
+                        Some("add a matching closing tag".into()),
+                    );
+                    self.push_jsx_text_seg(value, seg, head, JsxTextEnd::CompleteOrTail);
+                    return;
+                }
+                Some('\r') if self.peek_at(1) == Some('\n') => {
+                    self.bump();
+                    self.bump();
+                    value.push('\n');
+                    self.line_has_content = true;
+                    self.line_start = self.pos;
+                }
+                Some('\r') => self.lone_cr_error(false),
+                Some('\n') => {
+                    value.push('\n');
+                    self.bump();
+                    self.line_has_content = true;
+                    self.line_start = self.pos;
+                }
+                Some(c) => {
+                    value.push(c);
+                    self.bump();
+                }
+            }
         }
     }
 
@@ -2214,5 +2953,185 @@ mod tests {
         .expect("small test source");
         let rendered = f.render(&o.diagnostics()[0]);
         assert!(rendered.contains("^^^^"), "{rendered}");
+    }
+
+    // ── R-JSX-EMBED: <script>/<style> raw bodies ───────────────────────
+
+    #[test]
+    fn jsx_embed_script_free_text_with_js_punctuation() {
+        // `;`, `'`, `{`, comparisons — host text, not Ono tokens.
+        let k = kinds_ok(
+            r#"<script type="module">
+const x = { a: 1 };
+if (a < b) { boot('ok'); }
+</script>"#,
+        );
+        assert!(
+            k.iter().any(|t| matches!(t, K::JsxEmbedComplete(s) if s.contains("const x"))),
+            "expected JsxEmbedComplete with JS body, got {k:?}"
+        );
+        assert!(
+            k.iter().any(|t| matches!(t, K::LowerIdent(n) if n == "script")),
+            "open tag: {k:?}"
+        );
+        // No unknown-character diagnostics for `;` / `'`.
+        assert!(diags(
+            r#"<script type="module">
+const x = { a: 1 };
+if (a < b) { boot('ok'); }
+</script>"#
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn jsx_embed_script_with_splice() {
+        let k = kinds_ok("<script>boot(${root});</script>");
+        assert_eq!(
+            k,
+            vec![
+                K::Lt,
+                lower("script"),
+                K::Gt,
+                K::JsxEmbedHead("boot(".into()),
+                lower("root"),
+                K::JsxEmbedTail(");".into()),
+                K::Lt,
+                K::Slash,
+                lower("script"),
+                K::Gt,
+            ]
+        );
+    }
+
+    #[test]
+    fn jsx_embed_close_tag_inside_string_is_text() {
+        let k = kinds_ok(r#"<script>const s = "</script>";ok</script>"#);
+        match k.iter().find(|t| matches!(t, K::JsxEmbedComplete(_))) {
+            Some(K::JsxEmbedComplete(s)) => {
+                assert!(s.contains(r#"</script>"#), "body should keep quoted closer: {s:?}");
+                assert!(s.contains("ok"), "{s:?}");
+            }
+            other => panic!("expected complete body, got {other:?} in {k:?}"),
+        }
+    }
+
+    #[test]
+    fn jsx_embed_style_and_self_closing_script() {
+        let k = kinds_ok(r#"<style>.x{color:red}</style><script src="x.js" />"#);
+        assert!(k.iter().any(|t| matches!(t, K::JsxEmbedComplete(s) if s.contains("color"))));
+        // Self-closing has no embed body token.
+        let script_idx = k
+            .iter()
+            .position(|t| matches!(t, K::LowerIdent(n) if n == "script"))
+            .expect("script");
+        assert!(
+            !k[script_idx..].iter().any(|t| matches!(
+                t,
+                K::JsxEmbedComplete(_) | K::JsxEmbedHead(_) | K::JsxEmbedTail(_)
+            )),
+            "self-closing script must not emit embed body: {k:?}"
+        );
+    }
+
+    #[test]
+    fn jsx_embed_escaped_splice_is_literal() {
+        let k = kinds_ok(r#"<script>const s = "\${x}";</script>"#);
+        match k.iter().find(|t| matches!(t, K::JsxEmbedComplete(_))) {
+            Some(K::JsxEmbedComplete(s)) => {
+                assert!(s.contains("${x}"), "literal ${{ after escape: {s:?}");
+            }
+            other => panic!("expected complete body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jsx_normal_free_text_and_splice() {
+        let k = kinds_ok(r#"<p>Hello ${name}!</p>"#);
+        assert_eq!(
+            k,
+            vec![
+                K::Lt,
+                lower("p"),
+                K::Gt,
+                K::JsxEmbedHead("Hello ".into()),
+                lower("name"),
+                K::JsxEmbedTail("!".into()),
+                K::Lt,
+                K::Slash,
+                lower("p"),
+                K::Gt,
+            ]
+        );
+    }
+
+    #[test]
+    fn jsx_normal_nested_and_splice() {
+        let k = kinds_ok(r#"<li><span class="t">${x}</span></li>"#);
+        assert!(k.iter().any(|t| matches!(t, K::LowerIdent(n) if n == "span")));
+        assert!(k.iter().any(|t| matches!(t, K::LowerIdent(n) if n == "x")));
+        assert!(diags(r#"<li><span class="t">${x}</span></li>"#).is_empty());
+    }
+
+    #[test]
+    fn jsx_rejects_bare_brace_child_as_injection() {
+        // Bare `{x}` is free text (or a hard error at parse), not a child hole.
+        // `${x}` is the only injection form for children.
+        let d = diags(r#"function f(x: String): void { return <p>{x}</p> }"#);
+        // Either lex-clean with free-text body `{x}` as literal text, or parse later.
+        // Must not treat as old hole — if only free text, no diag at lex; parse ok with text "{x}".
+        let _ = d;
+        let k = kinds_ok(r#"<p>{x}</p>"#);
+        assert!(
+            k.iter().any(|t| matches!(t, K::JsxEmbedComplete(s) if s.contains('{'))),
+            "bare braces should be free text, not a hole: {k:?}"
+        );
+    }
+
+    #[test]
+    fn jsx_does_not_steal_type_args() {
+        assert!(diags("let x: List<Int> = y\n").is_empty() || {
+            // May fail typecheck later; must not be "unclosed JSX".
+            !diags("let x: List<Int> = y\n")
+                .iter()
+                .any(|d| d.message.contains("unclosed") && d.message.contains("List"))
+        });
+        let d = diags("type Box<> = Int\n");
+        assert!(
+            d.iter().all(|e| !e.message.contains("JSX fragment")),
+            "empty type args must not be a fragment: {d:?}"
+        );
+    }
+
+    #[test]
+    fn jsx_span_with_class_and_splice() {
+        let src = r#"<span class="mark">${mark}</span>"#;
+        let d = diags(src);
+        assert!(d.is_empty(), "unexpected diags: {d:?}");
+        let k = kinds_ok(src);
+        assert!(
+            k.iter().any(|t| matches!(t, K::JsxEmbedHead(_))),
+            "kinds: {k:?}"
+        );
+        assert!(
+            k.iter().any(|t| matches!(t, K::LowerIdent(n) if n == "mark")),
+            "kinds: {k:?}"
+        );
+        assert!(
+            k.iter().any(|t| matches!(t, K::JsxEmbedTail(_))),
+            "kinds: {k:?}"
+        );
+    }
+
+    #[test]
+    fn jsx_li_multiline_nested_splices() {
+        let src = r#"
+return <li class={cls} data-id={idStr}>
+    <span class="mark">${mark}</span>
+    <span class="title">${todo.title}</span>
+  </li>
+"#;
+        let d = diags(src);
+        assert!(d.is_empty(), "unexpected diags: {d:?}");
     }
 }

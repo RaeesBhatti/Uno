@@ -1080,6 +1080,68 @@ export function f(html: String): String {
     assert_eq!(add_out, format_src(&add_out).unwrap());
 }
 
+
+#[test]
+fn dict_from_rewrites_to_dict_literal() {
+    // R-FMT-DICT-FROM: expanded Entry list → `{ key: value, … }` sugar.
+    let src = r#"
+import "ono:dict"
+import { Entry } from "ono:dict"
+
+export function headers(token: String): Dict<String, String> {
+  return dict.from(entries: [
+    Entry(key: "Authorization", value: "Bearer " + token),
+    Entry(key: "Accept", value: "application/json"),
+  ])
+}
+"#;
+    let out = format_src(src).expect("format non-empty dict.from");
+    assert!(
+        out.contains("Authorization"),
+        "dict.from should rewrite to dict lit:\n{out}"
+    );
+    assert!(
+        !out.contains("dict.from"),
+        "must not keep dict.from form:\n{out}"
+    );
+    assert!(
+        !out.contains("Entry("),
+        "must not keep Entry constructors:\n{out}"
+    );
+    // Empty list → `{}`.
+    let empty = r#"
+import "ono:dict"
+export function empty(): Dict<String, Int> {
+  return dict.from(entries: [])
+}
+"#;
+    let empty_out = format_src(empty).expect("format empty dict.from");
+    assert!(
+        empty_out.contains("{}"),
+        "empty dict.from should become {{}}:\n{empty_out}"
+    );
+    assert!(
+        !empty_out.contains("dict.from"),
+        "empty must not keep dict.from:\n{empty_out}"
+    );
+    // Non-list-literal entries: leave alone.
+    let other = r#"
+import "ono:dict"
+import { type Entry } from "ono:dict"
+export function f(xs: List<Entry<String, Int>>): Dict<String, Int> {
+  return dict.from(entries: xs)
+}
+"#;
+    let other_out = format_src(other).expect("format non-literal entries");
+    assert!(
+        other_out.contains("dict.from"),
+        "non-list-literal entries stay as dict.from:\n{other_out}"
+    );
+    assert_eq!(out, format_src(&out).expect("reformat non-empty"));
+    assert_eq!(empty_out, format_src(&empty_out).expect("reformat empty"));
+    assert_eq!(other_out, format_src(&other_out).expect("reformat other"));
+}
+
 #[test]
 fn blank_before_return_after_lets() {
     // R-FMT-EXIT-BLANK: blank only when more than one statement sits above return.
@@ -1480,7 +1542,7 @@ import { type VNode, type Prop, Prop } from "web:ui"
 function row(cls: String, mark: String): VNode {
   return (
     <li class={cls} data-id={1}>
-      <span class="mark">{mark}</span>
+      <span class="mark">${mark}</span>
     </li>
   )
 }
@@ -1491,10 +1553,51 @@ function row(cls: String, mark: String): VNode {
             && out.contains("class={cls}")
             && out.contains("data-id=")
             && out.contains("<span")
-            && out.contains("{mark}")
+            && out.contains("${mark}")
             && !out.contains("ui.el"),
         "expected surface JSX, not ui.el calls:\n{out}"
     );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn jsx_embed_script_surface_with_splice() {
+    // R-JSX-EMBED: free JS body + `${expr}` printed back, not `{expr}` / ui.el.
+    let src = r#"
+import "web:ui"
+import { type VNode, type Prop, Prop } from "web:ui"
+
+function bootScript(root: String): VNode {
+  return <script type="module">boot(${root});</script>
+}
+"#;
+    let out = format_src(src).expect("format embed");
+    assert!(
+        out.contains("<script")
+            && out.contains("boot(${root})")
+            && out.contains("</script>")
+            && !out.contains("ui.el"),
+        "expected embed surface with ${{}} splice:\n{out}"
+    );
+    assert_eq!(out, format_src(&out).unwrap());
+}
+
+#[test]
+fn jsx_free_text_on_normal_tags() {
+    let src = r#"
+import "web:ui"
+import { type VNode, type Prop, Prop } from "web:ui"
+
+function greet(name: String): VNode {
+  return <p>Hello ${name}!</p>
+}
+"#;
+    let out = format_src(src).expect("format free text");
+    assert!(
+        out.contains("<p>Hello ${name}!</p>") || out.contains("Hello ${name}"),
+        "expected free text surface:\n{out}"
+    );
+    assert!(!out.contains("ui.el"), "{out}");
     assert_eq!(out, format_src(&out).unwrap());
 }
 

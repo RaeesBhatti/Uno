@@ -86,23 +86,25 @@ export function resume<Model, Msg>(
 /// SSR-marked mount root: rendered `view(model)` inside `#rootId` with
 /// `data-ono-ssr="1"` so the client can skip the first paint.
 export function ssrRoot<Model>(rootId: String, model: Model, view: (Model) => VNode): VNode {
-  return <div id={rootId} data-ono-ssr="1">{view(model)}</div>
+  return <div id={rootId} data-ono-ssr="1">${view(model)}</div>
 }
 
 /// State script: JSON model for `app.resume`. Place anywhere the boot script
 /// can find by id. Default id is `app.stateElementId`.
 export function ssrState<Model>(model: Model, elementId: String): VNode {
-  return <script type="application/ono-state" id={elementId}>{encodeState(of: model)}</script>
+  // R-JSX-EMBED: free body + `${…}` splice (String→Text at the raw-text boundary).
+  return <script type="application/ono-state" id={elementId}>${encodeState(of: model)}</script>
 }
 
 /// Module boot script: `import { boot } from entryModule; boot(root)`.
 /// `root` is the query selector passed to `boot` / `resume` (e.g. `"#app"`).
 /// The module must export `boot(root: String): void` that calls `app.resume`.
 export function ssrBoot(entryModule: String, root: String): VNode {
-  let src = "import { boot } from " + rawJsStringLiteral(of: entryModule) + ";\n" + "boot(" + rawJsStringLiteral(
-    of: root,
-  ) + ");\n"
-  return <script type="module">{src}</script>
+  // Inline JS with host punctuation; Ono values enter only via `${…}` splices.
+  return <script type="module">
+import { boot } from ${rawJsStringLiteral(of: entryModule)};
+boot(${rawJsStringLiteral(of: root)});
+</script>
 }
 
 /// Root + state + boot as a fragment — no document shell. Apps wrap this in
@@ -115,8 +117,8 @@ export function ssrMount<Model>(
   stateElementId: String,
 ): VNode {
   return <>
-    {ssrRoot(rootId, model, view)}
-    {ssrState(model, elementId: stateElementId)}
-    {ssrBoot(entryModule, root: "#" + rootId)}
+    ${ssrRoot(rootId, model, view)}
+    ${ssrState(model, elementId: stateElementId)}
+    ${ssrBoot(entryModule, root: "#" + rootId)}
   </>
 }

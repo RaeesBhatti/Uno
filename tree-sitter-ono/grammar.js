@@ -6,7 +6,8 @@
  * Spec: ono-spec.md §2 lexical, §3 types, §4 expressions, §5 functions,
  * §11 modules, §12.2 extern, §13.1 tests.
  *
- * Pure JS grammar — no external scanner.
+ * External scanner (`src/scanner.c`): string/comment-aware free text inside
+ * `<script>` / `<style>` so `"</script>"` in a JS string does not end the tag.
  *
  * ── Newline / continuation contract (ono-spec.md §2.4, DECISIONS.md) ──
  *
@@ -74,6 +75,13 @@ module.exports = grammar({
   extras: ($) => [/\s/, $.line_comment, $.doc_comment],
 
   word: ($) => $.identifier,
+
+  // R-JSX-EMBED: script/style body text (string/comment-aware close tags).
+  // Aliased to `jsx_embed_text` in rules so queries stay one name.
+  externals: ($) => [
+    $._jsx_script_embed_text,
+    $._jsx_style_embed_text,
+  ],
 
   // Documented GLR conflicts only. Do not add silent resolve-by-order
   // conflicts; each entry is a real surface ambiguity from the spec.
@@ -224,8 +232,9 @@ module.exports = grammar({
         field("body", $._type_declaration_body)
       ),
 
-    // ADT forms first (more specific), then abstract / record / function types.
-    _type_declaration_body: ($) => choice($.adt_body, $._type),
+    // ADT forms and subset forms first (more specific), then abstract / recovery types.
+    _type_declaration_body: ($) =>
+      choice($.adt_body, $.subset_body, $._type),
 
     adt_body: ($) =>
       choice(
@@ -240,6 +249,21 @@ module.exports = grammar({
         ),
         // Single constructor with payload/shape args: User(name: String)
         $.data_constructor_with_args
+      ),
+
+    // R-ADT-SUBSET: `type Name = { Ctor, … } of Parent`
+    // Constructor names are PascalCase (`type_identifier`). Must beat
+    // `record_type` (`{ field: Type }` with camelCase field names).
+    // `of` is a contextual keyword (same as import `from`).
+    subset_body: ($) =>
+      seq(
+        "{",
+        field("name", $.type_identifier),
+        repeat(seq(",", field("name", $.type_identifier))),
+        optional(","),
+        "}",
+        "of",
+        field("parent", $._type)
       ),
 
     data_constructor: ($) =>
@@ -601,16 +625,21 @@ module.exports = grammar({
         $.type_identifier
       ),
 
-    // ── JSX (R-JSX) — structural only; compiler desugars to ui.* calls ──
-    // Children: nested elements or `{ expr }` (no raw text nodes — matches compiler).
+    // ── JSX (R-JSX / R-JSX-TEXT / R-JSX-EMBED) ──
+    // Host free text + `${expr}` / nested tags (attrs still use `{expr}`).
+    // script/style: dedicated nodes for language injection.
 
     jsx_element: ($) =>
       prec(
         PREC.call,
-        seq(
-          field("open", $.jsx_opening_element),
-          field("children", repeat($._jsx_child)),
-          field("close", $.jsx_closing_element)
+        choice(
+          $.jsx_script_element,
+          $.jsx_style_element,
+          seq(
+            field("open", $.jsx_opening_element),
+            field("children", repeat($._jsx_child)),
+            field("close", $.jsx_closing_element)
+          )
         )
       ),
 
@@ -642,6 +671,61 @@ module.exports = grammar({
     jsx_closing_element: ($) =>
       seq("</", field("name", $._jsx_element_name), ">"),
 
+    // Prefer these over generic jsx_element so free text is not forced into
+    // normal children. Body text uses the external scanner (string/comment-
+    // aware `</script>` / `</style>`, Ono `${…}` splices).
+    jsx_script_element: ($) =>
+      prec(
+        PREC.call + 1,
+        seq(
+          "<",
+          field("name", alias(token(prec(2, "script")), $.identifier)),
+          repeat(field("attribute", $.jsx_attribute)),
+          ">",
+          // Outer alias → jsx_embed_body for queries/injections.
+          field("body", optional(alias($._jsx_script_body, $.jsx_embed_body))),
+          "</",
+          alias(token(prec(2, "script")), $.identifier),
+          ">"
+        )
+      ),
+
+    jsx_style_element: ($) =>
+      prec(
+        PREC.call + 1,
+        seq(
+          "<",
+          field("name", alias(token(prec(2, "style")), $.identifier)),
+          repeat(field("attribute", $.jsx_attribute)),
+          ">",
+          field("body", optional(alias($._jsx_style_body, $.jsx_embed_body))),
+          "</",
+          alias(token(prec(2, "style")), $.identifier),
+          ">"
+        )
+      ),
+
+    // Hidden rules: text tokens aliased to jsx_embed_text for queries.
+    _jsx_script_body: ($) =>
+      repeat1(
+        choice(
+          alias($._jsx_script_embed_text, $.jsx_embed_text),
+          $.jsx_splice
+        )
+      ),
+
+    _jsx_style_body: ($) =>
+      repeat1(
+        choice(
+          alias($._jsx_style_embed_text, $.jsx_embed_text),
+          $.jsx_splice
+        )
+      ),
+
+    // R-JSX-EMBED splice: Ono expression inside `${…}`.
+    jsx_splice: ($) =>
+      seq("${", field("expression", $._expression), "}"),
+
     _jsx_element_name: ($) => choice($.identifier, $.type_identifier),
 
     // `class`, `data-id`, `aria-label`, …
@@ -670,8 +754,14 @@ module.exports = grammar({
         $.jsx_element,
         $.jsx_self_closing_element,
         $.jsx_fragment,
-        $.jsx_expression
+        $.jsx_splice,
+        // Free text (R-JSX-TEXT); approximate token — compiler is authoritative.
+        // Child injection is `${…}` only; `jsx_expression` is attrs only.
+        $.jsx_text
       ),
+
+    // Host free text between tags / holes (not used inside script/style embeds).
+    jsx_text: (_) => token(prec(-1, /([^<{$\n]|\$[^{]|\\\$)+/)),
 
     parenthesized_expression: ($) =>
       seq("(", field("expression", $._expression), ")"),

@@ -1233,7 +1233,6 @@ lib/
 
 **`web:*`:** `crypto`, `ui`, `app`. **`nodejs:*`:** `net`, `fs`, `env`, `process`,
 `pty`, `watch`, `http_client`, `time`, `browser`, `sse`. **`ono:*`:** portable
-data/decode/form/postgres wire, etc.
 
 Bare `std/…`, `web/…`, `nodejs/…`, `./…`, or `http` are E0502. Nested `ono:web/…`
 is invalid — use `web:crypto`.
@@ -2247,16 +2246,17 @@ JSX is sugar for calls; **no new runtime AST kinds**.
 
 | Surface | Desugars to |
 |---------|-------------|
-| `<div a="b">{"x"}</div>` | `ui.el(tag: "div", props: [Prop(name: "a", value: "b")], children: [ui.text(of: "x")])` |
+| `<div a="b">hi</div>` | `ui.el(…, children: [ui.text(of: "hi")])` |
+| `<p>Hello ${name}</p>` | free text + bare splice (String→Text at check) |
 | `<TodoItem title={t} />` | `todoItem(title: t)` — PascalCase → camelCase callee |
 | `<>…</>` | `ui.frag(children: […])` |
-| `{list.map(…)}` as sole child | used as the whole `children` list |
-| `{todo.title}` / other string-ish | bare expr; **String→Text at check/codegen** (not desugar) |
+| `${list.map(…)}` as sole child | used as the whole `children` list |
 
 Rules:
 
 - Requires `import "web:ui"` (binder `ui`) and `Prop` in scope (`import { Prop } from "web:ui"`).
-- **No raw text** between tags (lexer stays single-mode); use `{"…"}` or expressions.
+- **Free text** on tags (see **R-JSX-TEXT** / **R-JSX-EMBED**). Child injection is
+  **`${expr}` only** — bare `{expr}` is not a child hole (attrs still use `attr={expr}`).
 - Attribute names may be hyphenated (`data-id`).
 - Use HTML attribute names (`class`, `for` — not React's `className` / `htmlFor`).
 - Attr values must be `String` (`Prop`). Int/bool *literals* coerce at desugar;
@@ -2277,13 +2277,69 @@ calls that match the desugar shape are also printed as JSX (one style).
 **Document shell:** `<!DOCTYPE html>` is not an element — prefix it as a string
 and render the rest with JSX (`<html>…</html>`).
 
-**Children / text (R-JSX lift):** parse-time desugar does **not** decide
-text-vs-node for holes. Only **literals** (`{"hi"}`, `{1}`, `{true}`) become
-`ui.text` at desugar. All other holes stay bare expressions. When checking a
-`VNode` expected type against a `String` found type, the checker records a
-span coercion and codegen emits `Text(s)` (`payloadCtor("Text", …)`). A `VNode`
-hole (e.g. `{body}`) is left alone. So `{todo.title}` and `{body}` both work
-without `{[body]}` escapes.
+**Children / text (R-JSX lift):** free-text string chunks become `ui.text` at
+desugar. `${expr}` holes stay bare: `String` → `Text` at check/codegen; `VNode`
+/ `List<VNode>` pass through.
+
+## R-JSX-TEXT — free text on host tags (2026-07-27)
+
+Host tags and components accept free-form text children. Type arguments
+(`List<Int>`, `f<>`) are not JSX: an identifier immediately before `<` keeps
+ordinary `Lt` tokens.
+
+### Surface
+
+```ono
+<h1>Ono todos</h1>
+<p>Hello ${name}</p>
+<li>
+  <span class="mark">${mark}</span>
+  <span class="title">${todo.title}</span>
+</li>
+<ul>${list.map(over: items, transform: row)}</ul>
+```
+
+| Piece | Rule |
+|-------|------|
+| Free text | Until `</`, nested `<tag`, or `${` (bare `{` is literal text) |
+| Nested tags | `<` + name starts a nested element |
+| `${expr}` | **Only** child-injection form (String→Text, VNode, or `List<VNode>`) |
+| `{expr}` | **Not** a child hole — use `${expr}`; attrs still use `attr={expr}` |
+| Escape | `\${` → literal `${` |
+| Whitespace | Pure-whitespace text nodes between tags are **dropped** (format-stable) |
+| Comparisons | `a < b` (space after `<`) is not a tag; ident before `<` is type args |
+
+### Lexer
+
+Free-text mode when `<` is not type-arg position. `Foo<>` / `f<>` empty type
+args are not fragments (ident immediately before `<>`).
+
+## R-JSX-EMBED — `<script>` / `<style>` raw free text + `${}` (2026-07-27)
+
+Host tags **`script`** and **`style`** use a **raw** body so inline JS/CSS can
+include Ono-illegal punctuation and nested-looking `<`.
+
+```ono
+<script type="module">
+import { boot } from ${rawJsStringLiteral(of: entry)};
+if (a < b) boot(${rawJsStringLiteral(of: root)});
+</script>
+```
+
+| Piece | Rule |
+|-------|------|
+| Body text | Free-form until matching `</script>` / `</style>` |
+| Injection | **`${onoExpr}` only** (bare `{` is host text in raw bodies) |
+| Escape | `\${` → literal `${` |
+| Strings/comments | String/comment-aware so `"</script>"` in quotes does not end the body |
+| Whitespace | **Kept** (unlike normal tags) |
+| Splice type | `String` → `Text`; use JS-string helpers for safe literals |
+
+### Shared machinery
+
+`JsxEmbedComplete` / `Head` / `Middle` / `Tail` tokens; desugar to `ui.el` +
+`ui.text` / bare splices. Editor: inject `javascript` / `css` on script/style
+bodies; Ono on `${…}`.
 
 ## R-PG-ONO — Postgres client in Ono (2026-07-27)
 
@@ -2403,6 +2459,44 @@ Event wire protocol on rendered HTML (no handler props in JSX yet):
 root; focus + selection on the same `data-action` field are restored.
 
 Companion: `int.fromString` for decoding integer payloads.
+
+## R-FMT-DICT-FROM — `dict.from(entries: [Entry…])` → `{ … }` (2026-07-27)
+
+The expanded form that dict literals desugar to prints back as sugar:
+
+```ono
+dict.from(entries: [
+  Entry(key: "Authorization", value: "Bearer " + token),
+  Entry(key: "Accept", value: "application/json"),
+])
+// →
+{
+  "Authorization": "Bearer " + token,
+  "Accept": "application/json",
+}
+```
+
+```ono
+dict.from(entries: [])
+// →
+{}
+```
+
+Rules:
+
+- Callee is `«var».from` (module alias for `ono:dict`, usually `dict`).
+- Exactly one labeled arg `entries:` whose value is a **list literal**.
+- Every list element is `Entry(key: …, value: …)` (both labels required; order free).
+- Empty list → `{}` (surface AST is empty **Record**; typed as Dict only with
+  expected/`Dict` annotation — same as written `{}`, R-DICT-LITERAL).
+- Non-empty → expression-key **DictLit** (`{ "k": v, … }`).
+- Flat when it fits the line budget; otherwise multi-line with trailing commas.
+- Comments inside the call span inhibit the rewrite.
+- Span-erased gate: both trees elide via `elide_dict_from_to_lit_in_module`.
+
+Typing follows **R-DICT-LITERAL**: untyped `{ "a": 1 }` is a **Record**; Dict
+needs an expected type or annotation (`let d: Dict<String, Int> = { "a": 1 }`).
+Prefer the sugar in typed positions (params, annotations, return checks).
 
 ## R-FMT-PIPE-CHAIN — Nested unary labeled calls → `|>` (2026-07-26)
 

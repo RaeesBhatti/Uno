@@ -12,8 +12,8 @@
 (if_expression consequence: (_) @indent)
 (if_expression alternative: (_) @indent)
 
-; JSX (R-JSX) — mirror HTML extension: open tag ends at `>` / `/>`,
-; element body indents until the matching close tag.
+; JSX (R-JSX / R-JSX-TEXT / R-JSX-EMBED) — mirror HTML: open ends at
+; `>` / `/>`, body indents until the matching close tag.
 (jsx_opening_element
   ">" @end) @indent
 
@@ -24,8 +24,17 @@
   (jsx_opening_element) @start
   (jsx_closing_element)? @end) @indent
 
+; script / style embeds: indent body between tags.
+(jsx_script_element) @indent
+(jsx_style_element) @indent
+
 (jsx_fragment) @indent
 
+; Attr hole `{expr}` and child splice `${expr}`
 (jsx_expression
   "{"
+  "}" @end) @indent
+
+(jsx_splice
+  "${"
   "}" @end) @indent

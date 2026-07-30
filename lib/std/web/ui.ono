@@ -1,17 +1,19 @@
 // web:ui — virtual DOM nodes for JSX desugar + HTML rendering + browser apps.
 //
 // JSX lowers to:
-//   <div class="x">{"hi"}</div>  →  ui.el(tag: "div", props: […], children: […])
+//   <div class="x">hi</div>          →  ui.el(tag: "div", props: […], children: […])
+//   <p>Hello ${name}</p>             →  free text + `${…}` splice
 //   <TodoItem todo={t} />            →  todoItem(todo: t)  (PascalCase → camelCase)
 //   <>…</>                           →  ui.frag(children: […])
 //
-// Children are nested tags or `{ expr }` only (no raw text between tags).
+// Children: free text, nested tags, or `${expr}` (attrs still use attr={expr}).
 //
 // Interactivity (R-UI-APP): pure `view` + `update`; mutable model only in the
 // DOM shim. Wire events with `data-action` / `data-payload` attributes, then
 // `decode: (UiEvent) => Option<Msg>` into app messages.
 
 import "ono:string"
+import "ono:list"
 
 export type Prop = Prop(name: String, value: String)
 
@@ -20,6 +22,13 @@ export type VNode =
   | El(name: String, props: List<Prop>, children: List<VNode>)
   | Text(String)
   | Frag(children: List<VNode>)
+  /// Trusted HTML already rendered by the caller — **not** escaped.
+  /// Use only for SSR composition of pre-escaped fragments (e.g. document
+  /// shell around view HTML). Never pass untrusted input.
+  | Raw(html: String)
+
+/// Only `Text` nodes (R-ADT-SUBSET). Raw-text elements (`script` / `style`) take these.
+export type TextVNode = { Text } of VNode
 
 /// Browser event delivered by `startApp` (from `data-action` / `data-payload`).
 export type UiEvent =
@@ -53,9 +62,19 @@ export function text(of: String): VNode {
   return Text(of)
 }
 
+/// Text node as `TextVNode` (for raw-text element children).
+export function textNode(of: String): TextVNode {
+  return Text(of)
+}
+
 /// Fragment `<>…</>`.
 export function frag(children: List<VNode>): VNode {
   return Frag(children)
+}
+
+/// Trusted pre-rendered HTML (no escaping). See `Raw`.
+export function raw(html: String): VNode {
+  return Raw(html: html)
 }
 
 /// Render a tree to an HTML string (no DOM). Safe for SSR / CLI demos.
@@ -64,6 +83,7 @@ export function renderHtml(node: VNode): String {
     Text(s) => escapeHtml(s),
     Frag(children: cs) => renderChildren(cs),
     El(name, props, children) => renderEl(name, props, children),
+    Raw(html) => html,
   }
 }
 
@@ -175,7 +195,9 @@ function renderEl(name: String, props: List<Prop>, children: List<VNode>): Strin
     ) + " />",
     // script/style are raw-text elements: do not HTML-entity-escape body (JSON/JS/CSS
     // must round-trip). Only break `</script` / `</style` sequences.
-    "script" | "style" => "<" + name + renderProps(props) + ">" + renderRawTextChildren(cs: children) + "</" + name + ">",
+    "script" | "style" => "<" + name + renderProps(props) + ">" + renderRawTextChildren(
+      cs: requireTextChildren(cs: children),
+    ) + "</" + name + ">",
     _ => "<" + name + renderProps(props) + ">" + renderChildren(cs: children) + "</" + name + ">",
   }
 }
@@ -184,15 +206,28 @@ function renderChildren(cs: List<VNode>): String {
   return match cs | [] => "" | [h, ...rest] => renderHtml(node: h) + renderChildren(cs: rest)
 }
 
-/// Children of raw-text elements (`script` / `style`): text is breakout-escaped only.
-/// Nested non-`Text` children are rejected (invalid state for raw-text elements).
-function renderRawTextChildren(cs: List<VNode>): String {
+/// Narrow general children to text-only. Panics on nested `El` / `Frag`
+/// (invalid for raw-text elements). Prefer building `List<TextVNode>` at the source.
+function requireTextChildren(cs: List<VNode>): List<TextVNode> {
+  return match cs {
+    [] => [],
+    [Text(s), ...rest] => list.prepend(
+      item: textNode(of: s),
+      onto: requireTextChildren(cs: rest),
+    ),
+    [_, ..._] => panic("ui.renderHtml: script/style children must be text only"),
+  }
+}
+
+/// Children of raw-text elements (`script` / `style`): only `TextVNode` (R-ADT-SUBSET).
+/// Escape is breakout-only (`</` → `<\\/`), not full HTML entity encoding.
+function renderRawTextChildren(cs: List<TextVNode>): String {
   return match cs {
     [] => "",
-    [Text(s), ...rest] => escapeRawText(s: s) + renderRawTextChildren(cs: rest),
-    [El(_, _, _), ..._] => panic("ui.renderHtml: script/style children must be text only"),
-    [Frag(_), ..._] => panic("ui.renderHtml: script/style children must be text only"),
-    _ => panic("ui.renderHtml: script/style children must be text only"),
+    [n, ...rest] => {
+      let Text(s) = n
+      produce escapeRawText(s: s) + renderRawTextChildren(cs: rest)
+    },
   }
 }
 

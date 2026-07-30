@@ -642,8 +642,10 @@ impl<'a> Parser<'a> {
 
     /// Parse a JSX element / fragment and desugar to `ui.el` / component call / `ui.frag`.
     ///
-    /// Children are only nested tags and `{ expr }` holes (no raw text — avoids a
-    /// second lexer mode). String/int/bool/void literals in holes become `ui.text`.
+    /// Children: free text, `${expr}` splices, and nested tags.
+    /// `script` / `style` use raw free text (R-JSX-EMBED); other tags use normal free text.
+    /// Child injection is **`${expr}` only** — bare `{expr}` is not a child hole
+    /// (attrs still use `attr={expr}`).
     fn jsx_element(&mut self) -> PResult<Expr> {
         self.with_mode(NewlineMode::Skip, |p| p.jsx_element_inner())
     }
@@ -869,8 +871,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Free text, `${…}` splices, and nested tags (no bare `{expr}` children).
     fn jsx_children(&mut self, open: JsxTag) -> PResult<Vec<Expr>> {
-        let _ = open;
+        // Raw embeds keep all whitespace; normal tags drop pure-whitespace text
+        // nodes (inter-tag indentation) so trees stay stable under format.
+        let keep_ws = matches!(&open, JsxTag::Host(n) if n == "script" || n == "style");
         let mut kids: Vec<Expr> = Vec::new();
         loop {
             // End of children: `</`
@@ -880,14 +885,78 @@ impl<'a> Parser<'a> {
                 break;
             }
             match &self.peek().kind {
+                TokenKind::JsxEmbedComplete(s) => {
+                    let s = s.clone();
+                    let span = self.bump().span;
+                    if !s.is_empty() && (keep_ws || !s.chars().all(|c| c.is_whitespace())) {
+                        kids.push(jsx_wrap_child(Expr {
+                            span,
+                            kind: ExprKind::Str(s),
+                        }));
+                    }
+                }
+                TokenKind::JsxEmbedHead(s) => {
+                    let s = s.clone();
+                    let span = self.bump().span;
+                    if !s.is_empty() && (keep_ws || !s.chars().all(|c| c.is_whitespace())) {
+                        kids.push(jsx_wrap_child(Expr {
+                            span,
+                            kind: ExprKind::Str(s),
+                        }));
+                    }
+                    loop {
+                        let e = self.expr_bp(0)?;
+                        kids.push(e);
+                        match &self.peek().kind {
+                            TokenKind::JsxEmbedMiddle(mid) => {
+                                let mid = mid.clone();
+                                let mspan = self.bump().span;
+                                if !mid.is_empty()
+                                    && (keep_ws || !mid.chars().all(|c| c.is_whitespace()))
+                                {
+                                    kids.push(jsx_wrap_child(Expr {
+                                        span: mspan,
+                                        kind: ExprKind::Str(mid),
+                                    }));
+                                }
+                            }
+                            TokenKind::JsxEmbedTail(tail) => {
+                                let tail = tail.clone();
+                                let tspan = self.bump().span;
+                                if !tail.is_empty()
+                                    && (keep_ws || !tail.chars().all(|c| c.is_whitespace()))
+                                {
+                                    kids.push(jsx_wrap_child(Expr {
+                                        span: tspan,
+                                        kind: ExprKind::Str(tail),
+                                    }));
+                                }
+                                break;
+                            }
+                            other => {
+                                let found = describe_kind(other);
+                                let span = self.peek().span;
+                                return Err(self.error(
+                                    Code::E0011,
+                                    span,
+                                    format!("expected JSX free text after `${{…}}` splice, found {found}"),
+                                    Some("close the splice with `}`; free text continues until `</…>`".into()),
+                                ));
+                            }
+                        }
+                    }
+                }
                 TokenKind::Lt => {
                     kids.push(self.jsx_element_inner()?);
                 }
                 TokenKind::LBrace => {
-                    self.bump(); // `{`
-                    let e = self.expr()?;
-                    self.expect(&TokenKind::RBrace, "to close a JSX child expression")?;
-                    kids.push(jsx_wrap_child(e));
+                    let span = self.peek().span;
+                    return Err(self.error(
+                        Code::E0011,
+                        span,
+                        "JSX children use `${expr}` for injection, not `{expr}`".into(),
+                        Some("write `${name}` or free text; attributes still use `attr={expr}`".into()),
+                    ));
                 }
                 TokenKind::Eof => {
                     return Err(self.error(
@@ -904,9 +973,9 @@ impl<'a> Parser<'a> {
                         Code::E0011,
                         span,
                         format!(
-                            "unexpected {found} in JSX children; use nested tags or `{{ expr }}` (raw text is not allowed)"
+                            "unexpected {found} in JSX children; use free text, nested tags, or `${{ expr }}`"
                         ),
-                        Some("write `{\"hello\"}` or `{ui.text(of: name)}` instead of bare text".into()),
+                        Some("example: <p>Hello ${name}</p>".into()),
                     ));
                 }
             }
@@ -2000,6 +2069,8 @@ fn tag_ref(tag: &JsxTag) -> JsxTag {
     }
 }
 
+
+
 fn ui_member(method: &str, span: Span) -> Expr {
     Expr {
         span,
@@ -2298,6 +2369,8 @@ fn is_bare_return_follower(kind: &TokenKind) -> bool {
             | TokenKind::FatArrow
             | TokenKind::TemplateMiddle(_)
             | TokenKind::TemplateTail(_)
+            | TokenKind::JsxEmbedMiddle(_)
+            | TokenKind::JsxEmbedTail(_)
     )
 }
 

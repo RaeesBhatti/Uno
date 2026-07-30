@@ -32,7 +32,8 @@ tree-sitter-ono/
   src/                # generated C parser (via `tree-sitter generate`)
 ```
 
-No external scanner (`scanner.c`) — templates, strings, and comments are pure JS tokens.
+External scanner (`src/scanner.c`) for `<script>` / `<style>` embed text only
+(string/comment-aware close tags + Ono `${…}` boundaries). Everything else is pure JS tokens.
 
 ## Setup
 
@@ -95,13 +96,15 @@ Parses major Ono constructs from the spec:
 - Literals: int / float / hex, strings with escapes, templates with `${}`, tagged templates
 - Operators including `|>` `|?>` `?.` `??` `==` `!=` and arithmetic / logic
 - Declarations: import forms, `function`, `type` ADT / abstract, `let`, `extern`, `test`
-- Expressions: labeled calls, records, blocks, lists, match, lambdas, if/else, field access, pipes, `await`, `return`, `produce`, `panic`, `inspect`, **JSX** (`jsx_element` / fragment / attrs; R-JSX)
+- Expressions: labeled calls, records, blocks, lists, match, lambdas, if/else, field access, pipes, `await`, `return`, `produce`, `panic`, `inspect`, **JSX** (R-JSX / R-JSX-TEXT / R-JSX-EMBED: free text, `${…}` splices, `script`/`style` embeds)
   - Host tags + PascalCase components, fragments `<>…</>`
   - Attrs: HTML names (`class`, `type`, hyphenated `data-id`), string or `{expr}` values
-  - Children: nested tags or `{ expr }` only (no raw text)
+  - Children: free text + `${expr}` splices + nested tags (attrs still `{expr}`)
+  - `script` / `style`: `jsx_embed_body` via external scanner (string/comment-aware
+    `</script>` / `</style>`) + language injection (JS / CSS) + Ono on `${…}` splices
   - Coexists with comparisons (`n < 0`)
   - Highlights align with Zed TSX captures (`@tag.jsx`, `@tag.component.jsx`,
-    `@attribute.jsx`, `@punctuation.bracket.jsx`) where the grammar supports them
+    `@attribute.jsx`, `@punctuation.bracket.jsx`); free text / embeds as `@string`
 
 ## Newline / continuation (§2.4)
 
@@ -124,7 +127,8 @@ construct. Tree-sitter approximation:
 - No call-site type arguments (`f<T>(…)`) — Ono does not use turbofish; keeping `<` free for comparisons is required. Type applications only appear in type position.
 - Block vs record `{ x }` ambiguity uses GLR; empty `{}` is a record (correct); rare pathological cases may need recovery.
 - Generic type-parameter lists on function *declarations* (`function f<T>(…)`) are accepted; compiler-side restrictions may differ.
-- No external scanner: nested template edge cases with unusual escapes may need follow-up.
+- Embed scanner matches the compiler for `"…"`, `'…'`, `` `…` ``, `//`, `/* */`.
+  JS regex literals containing `</script>` are not special-cased (same as compiler).
 - Error recovery is default tree-sitter (`ERROR` / `MISSING` nodes), not Ono-compiler-grade.
 
 ## License

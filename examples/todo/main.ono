@@ -104,15 +104,15 @@ function todoRow(todo: Todo): VNode {
   let idStr = int.toString(of: todo.id)
 
   return <li class={cls} data-id={idStr} data-action="toggle" data-payload={idStr}>
-    <span class="mark">{mark}</span>
-    <span class="title">{todo.title}</span>
+    <span class="mark">${mark}</span>
+    <span class="title">${todo.title}</span>
   </li>
 }
 
 function todoList(items: List<Todo>): VNode {
   return match items {
-    [] => <p class="empty">{"Nothing here — add a todo."}</p>,
-    _ => <ul class="todos">{list.map(over: items, transform: todoRow)}</ul>,
+    [] => <p class="empty">Nothing here — add a todo.</p>,
+    _ => <ul class="todos">${list.map(over: items, transform: todoRow)}</ul>,
   }
 }
 
@@ -122,8 +122,8 @@ export function view(model: Model): VNode {
 
   return <div class="app">
     <header>
-      <h1>{"Ono todos"}</h1>
-      <p class="sub">{openLabel}</p>
+      <h1>Ono todos</h1>
+      <p class="sub">${openLabel}</p>
     </header>
     <section class="panel">
       <form class="composer" data-action="add">
@@ -135,18 +135,18 @@ export function view(model: Model): VNode {
           data-action="draft"
         />
         <button type="submit" class="btn" data-action="add">
-          {"Add"}
+          Add
         </button>
       </form>
-      {todoList(items: model.items)}
+      ${todoList(items: model.items)}
       <p class="toolbar">
         <button type="button" class="btn ghost" data-action="clear">
-          {"Clear done"}
+          Clear done
         </button>
       </p>
     </section>
     <footer>
-      <p>{"Resumable TEA via ono:app — SSR HTML + state blob, no handler hydration."}</p>
+      <p>Resumable TEA via ono:app — SSR HTML + state blob, no handler hydration.</p>
     </footer>
   </div>
 }
@@ -193,11 +193,11 @@ function document(model: Model): VNode {
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
-      <title>{"Ono Todo"}</title>
-      <style>{pageStyles}</style>
+      <title>Ono Todo</title>
+      <style>${pageStyles}</style>
     </head>
     <body>
-      {app.ssrMount(
+      ${app.ssrMount(
         rootId: "app",
         model: model,
         view: view,
