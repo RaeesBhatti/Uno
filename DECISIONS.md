@@ -1231,8 +1231,11 @@ lib/
   runtime/     # hand-written JS runtime + fallback std copies
 ```
 
-**`web:*`:** `crypto`, `ui`, `app`. **`nodejs:*`:** `net`, `fs`, `env`, `process`,
-`pty`, `watch`, `http_client`, `time`, `browser`, `sse`. **`ono:*`:** portable
+**`web:*`:** `crypto`, `ui`, `app`, `http_client` (Fetch). **`nodejs:*`:** `net`,
+`fs`, `env`, `process`, `watch` only (true host/OS primitives).
+**App-specific** hosts (Tilda browser bridge, mid-tool SSE bind, local terminal
+PTY) live in the app tree via `file:…` + `extern`, not in the language stdlib.
+**`ono:*`:** portable data/decode/form/postgres wire, `date` (ECMAScript Date basics), etc.
 
 Bare `std/…`, `web/…`, `nodejs/…`, `./…`, or `http` are E0502. Nested `ono:web/…`
 is invalid — use `web:crypto`.

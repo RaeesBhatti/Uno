@@ -1,0 +1,219 @@
+// ono:date — basics of ECMAScript `Date`.
+// https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date
+//
+// Instant is epoch milliseconds as signed `Int` — same as JS `getTime()` /
+// `Date.now()` (negative = before 1970-01-01T00:00:00.000Z).
+// Invalid Date is still unrepresentable: `parse` returns Result.
+
+/// Instant since 1970-01-01T00:00:00.000Z (`Date.prototype.getTime()`).
+/// May be negative (pre-epoch), matching JS.
+export type Date = Date(ms: Int)
+
+/// Wall-clock fields. Month is 0–11 (January = 0), matching JS `Date`.
+export type Components = Components(
+  year: Int,
+  month: Int,
+  day: Int,
+  hour: Int,
+  minute: Int,
+  second: Int,
+  millisecond: Int,
+)
+
+export type ParseError = ParseError(message: String)
+
+// ── Host boundary ──────────────────────────────────────────────────────
+
+extern "./date_shim.mjs" {
+  function nowMs as rawNowMs(unused: Int): Int
+  function parse as rawParse(of: String): Result<Int, ParseError>
+  function utc as rawUtc(parts: Components): Int
+  function fromLocal as rawFromLocal(parts: Components): Int
+  function getFullYear as rawGetFullYear(ms: Int): Int
+  function getMonth as rawGetMonth(ms: Int): Int
+  function getDate as rawGetDate(ms: Int): Int
+  function getDay as rawGetDay(ms: Int): Int
+  function getHours as rawGetHours(ms: Int): Int
+  function getMinutes as rawGetMinutes(ms: Int): Int
+  function getSeconds as rawGetSeconds(ms: Int): Int
+  function getMilliseconds as rawGetMilliseconds(ms: Int): Int
+  function getUTCFullYear as rawGetUTCFullYear(ms: Int): Int
+  function getUTCMonth as rawGetUTCMonth(ms: Int): Int
+  function getUTCDate as rawGetUTCDate(ms: Int): Int
+  function getUTCDay as rawGetUTCDay(ms: Int): Int
+  function getUTCHours as rawGetUTCHours(ms: Int): Int
+  function getUTCMinutes as rawGetUTCMinutes(ms: Int): Int
+  function getUTCSeconds as rawGetUTCSeconds(ms: Int): Int
+  function getUTCMilliseconds as rawGetUTCMilliseconds(ms: Int): Int
+  function getTimezoneOffset as rawGetTimezoneOffset(ms: Int): Int
+  function toISOString as rawToISOString(ms: Int): String
+  function toUTCString as rawToUTCString(ms: Int): String
+  function toString as rawToString(ms: Int): String
+  function toDateString as rawToDateString(ms: Int): String
+  function toTimeString as rawToTimeString(ms: Int): String
+}
+
+// ── Static (Date.*) ────────────────────────────────────────────────────
+
+/// `Date.now()` — epoch milliseconds from the host clock (always ≥ 0 in practice).
+export function nowMs(unused: Int): Int {
+  return rawNowMs(unused: unused)
+}
+
+/// `new Date()` — current instant.
+export function now(unused: Int): Date {
+  return Date(ms: rawNowMs(unused: unused))
+}
+
+/// `new Date(ms)` — instant from epoch milliseconds (may be negative).
+export function fromTime(ms: Int): Date {
+  return Date(ms: ms)
+}
+
+/// `Date.parse` / `new Date(string)`. Rejects only unparsable input (no Invalid Date).
+/// Pre-epoch strings yield a `Date` with negative `ms`, same as JS.
+export function parse(of: String): Result<Date, ParseError> {
+  return match rawParse(of: of) {
+    Ok(ms) => Ok(Date(ms: ms)),
+    Err(e) => Err(e),
+  }
+}
+
+/// `Date.UTC(...)` — components interpreted as UTC → epoch ms as `Date`.
+export function utc(parts: Components): Date {
+  return Date(ms: rawUtc(parts: parts))
+}
+
+/// `new Date(y, m, d, …)` — components in local time zone.
+export function fromLocal(parts: Components): Date {
+  return Date(ms: rawFromLocal(parts: parts))
+}
+
+// ── Accessors (Date.prototype.*) ───────────────────────────────────────
+
+/// `date.getTime()` / `date.valueOf()` (may be negative).
+export function getTime(date: Date): Int {
+  return date.ms
+}
+
+export function valueOf(date: Date): Int {
+  return date.ms
+}
+
+export function getFullYear(date: Date): Int {
+  return rawGetFullYear(ms: date.ms)
+}
+
+export function getMonth(date: Date): Int {
+  return rawGetMonth(ms: date.ms)
+}
+
+export function getDate(date: Date): Int {
+  return rawGetDate(ms: date.ms)
+}
+
+export function getDay(date: Date): Int {
+  return rawGetDay(ms: date.ms)
+}
+
+export function getHours(date: Date): Int {
+  return rawGetHours(ms: date.ms)
+}
+
+export function getMinutes(date: Date): Int {
+  return rawGetMinutes(ms: date.ms)
+}
+
+export function getSeconds(date: Date): Int {
+  return rawGetSeconds(ms: date.ms)
+}
+
+export function getMilliseconds(date: Date): Int {
+  return rawGetMilliseconds(ms: date.ms)
+}
+
+export function getUTCFullYear(date: Date): Int {
+  return rawGetUTCFullYear(ms: date.ms)
+}
+
+export function getUTCMonth(date: Date): Int {
+  return rawGetUTCMonth(ms: date.ms)
+}
+
+export function getUTCDate(date: Date): Int {
+  return rawGetUTCDate(ms: date.ms)
+}
+
+export function getUTCDay(date: Date): Int {
+  return rawGetUTCDay(ms: date.ms)
+}
+
+export function getUTCHours(date: Date): Int {
+  return rawGetUTCHours(ms: date.ms)
+}
+
+export function getUTCMinutes(date: Date): Int {
+  return rawGetUTCMinutes(ms: date.ms)
+}
+
+export function getUTCSeconds(date: Date): Int {
+  return rawGetUTCSeconds(ms: date.ms)
+}
+
+export function getUTCMilliseconds(date: Date): Int {
+  return rawGetUTCMilliseconds(ms: date.ms)
+}
+
+/// Minutes from local time to UTC (`Date.prototype.getTimezoneOffset`).
+export function getTimezoneOffset(date: Date): Int {
+  return rawGetTimezoneOffset(ms: date.ms)
+}
+
+// ── Formatting ─────────────────────────────────────────────────────────
+
+export function toISOString(date: Date): String {
+  return rawToISOString(ms: date.ms)
+}
+
+export function toUTCString(date: Date): String {
+  return rawToUTCString(ms: date.ms)
+}
+
+export function toString(date: Date): String {
+  return rawToString(ms: date.ms)
+}
+
+export function toDateString(date: Date): String {
+  return rawToDateString(ms: date.ms)
+}
+
+export function toTimeString(date: Date): String {
+  return rawToTimeString(ms: date.ms)
+}
+
+/// `date.toJSON()` — same as `toISOString` for representable instants.
+export function toJSON(date: Date): String {
+  return rawToISOString(ms: date.ms)
+}
+
+// ── Comparison (by epoch ms) ───────────────────────────────────────────
+
+export function eq(left: Date, right: Date): Bool {
+  return left.ms == right.ms
+}
+
+export function lt(left: Date, right: Date): Bool {
+  return left.ms < right.ms
+}
+
+export function le(left: Date, right: Date): Bool {
+  return left.ms <= right.ms
+}
+
+export function gt(left: Date, right: Date): Bool {
+  return left.ms > right.ms
+}
+
+export function ge(left: Date, right: Date): Bool {
+  return left.ms >= right.ms
+}
