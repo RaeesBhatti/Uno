@@ -1044,11 +1044,21 @@ product-visible choices that production formatter code may depend on.
 ## Codegen + runtime (M6)
 
 - **R-M6-1 (AsyncResult representation):** `AsyncResult<T, E>` is a JavaScript `Promise`
-  that **resolves** to a Result-shaped value (`{ tag: "Ok", value }` /
-  `{ tag: "Err", value }`) and never rejects for domain errors. `async`
-  functions return such promises; `await` is JS `await` and yields the
-  Result (R-M4-2). Foreign rejected promises are outside this contract
-  (extern trust surface).
+  that **resolves** to a Result-shaped value (`Ok` / `Err` via R-ADT-SYMBOL) and
+  never rejects for domain errors. `async` functions return such promises;
+  `await` is JS `await` and yields the Result (R-M4-2). Foreign rejected
+  promises are outside this contract (extern trust surface).
+
+- **R-ADT-SYMBOL (constructor tags are unique Symbols, 2026-07-29):** Multi-ctor
+  ADT values are frozen objects whose `tag` field is a **unique Symbol**, never
+  a string. Identity is `Symbol.for("ono.ctor." + name)` via
+  `lib/runtime/ono_runtime.mjs` (`ctorTag`, `nullaryCtor`, `payloadCtor`,
+  `shapeCtor`, prelude `Some`/`None`/`Ok`/`Err`). Match codegen compares
+  `scrut.tag === __ono.ctorTag("Name")`. Shims **must** import constructors /
+  helpers from the shared runtime — no hand-rolled `{ tag: "None" }` objects.
+  Single-ctor shapes remain tag-free records (unchanged). Wire edges that need
+  JSON (e.g. `web:app` state) use `toWire` / `fromWire` to lower/revive Symbol
+  tags as string names.
 
 - **R-M6-2 (runtime path):** Source lives at `lib/runtime/` (next to `lib/std/`).
   `ono build` copies it to `<out>/runtime/`. Hand-written shims under `lib/std`
@@ -1135,9 +1145,9 @@ product-visible choices that production formatter code may depend on.
   Fallible empty success is `Result<void, NetError>` (R-VOID); callbacks return
   `void`. `read` is pull-based `AsyncResult<Option<String>, NetError>` (Promise of
   Result, R-M6-1); at most one outstanding read per Conn. Single-ctor
-  `NetError` is tag-free `{ message }` in JS; `Result` / `Option` use
-  `{ tag: "Ok"|"Err"|"Some"|"None", value? }`; Ono `void` is JS `null` inside
-  `Ok`. Scope limits: write Ok = accepted by Node’s write API (sync); async
+  `NetError` is tag-free `{ message }` in JS; `Result` / `Option` use Symbol
+  tags (R-ADT-SYMBOL); Ono `void` is JS `null` inside `Ok`. Scope limits:
+  write Ok = accepted by Node’s write API (sync); async
   EPIPE / backpressure not typed. Out of scope here: `nodejs/http`, `std/fs`
   migration, `--target` flags.
 

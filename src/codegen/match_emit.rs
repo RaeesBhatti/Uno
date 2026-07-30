@@ -20,17 +20,16 @@ pub(crate) fn match_condition(scrut: &str, pattern: &Pattern) -> String {
             // Single-ctor shapes are tag-free; if args are shape-named we still
             // just check presence. Nullary with no args: tag or bare equality.
             if ctor.args.is_empty() {
-                // Nullary multi-ctor: `{ tag: "None" }` or single-ctor unit.
+                // Nullary multi-ctor: `{ tag: Symbol }` via __ono.ctorTag(name).
                 format!(
-                    "(({scrut}) && typeof ({scrut}) === \"object\" && ({scrut}).tag === {tag})",
+                    "(({scrut}) && typeof ({scrut}) === \"object\" && ({scrut}).tag === __ono.ctorTag({tag}))",
                     tag = js_string(tag)
                 )
             } else {
-                // Discriminate on tag when present; for payload/shape always
-                // multi-ctor ADTs have tags. Single-ctor shape patterns still
-                // typecheck — treat missing tag as success when fields exist.
+                // Discriminate on Symbol tag when present; single-ctor shapes are
+                // tag-free — treat missing tag as success when fields exist.
                 let mut parts = vec![format!(
-                    "(({scrut}) && typeof ({scrut}) === \"object\" && (({scrut}).tag === {tag} || ({scrut}).tag === undefined))",
+                    "(({scrut}) && typeof ({scrut}) === \"object\" && (({scrut}).tag === __ono.ctorTag({tag}) || ({scrut}).tag === undefined))",
                     tag = js_string(tag)
                 )];
                 for arg in &ctor.args {

@@ -1073,7 +1073,7 @@ impl<'a> Emitter<'a> {
                 let tmp = self.fresh("of");
                 // IIFE
                 format!(
-                    "(() => {{ const {tmp} = ({b}); if ({tmp} && {tmp}.tag === \"None\") return None; if (!{tmp} || {tmp}.tag !== \"Some\") return None; const __v = {tmp}.value.{}; return (__v && __v.tag === \"Some\") || (__v && __v.tag === \"None\") ? __v : Some(__v); }})()",
+                    "(() => {{ const {tmp} = ({b}); if (__ono.isNone({tmp})) return None; if (!__ono.isSome({tmp})) return None; const __v = {tmp}.value.{}; return (__ono.isSome(__v) || __ono.isNone(__v)) ? __v : Some(__v); }})()",
                     name.name
                 )
             }
@@ -1496,7 +1496,7 @@ impl<'a> Emitter<'a> {
             BinaryOp::Coalesce => {
                 let t = self.fresh("c");
                 format!(
-                    "(() => {{ const {t} = ({l}); return ({t} && {t}.tag === \"Some\") ? {t}.value : ({r}); }})()"
+                    "(() => {{ const {t} = ({l}); return __ono.isSome({t}) ? {t}.value : ({r}); }})()"
                 )
             }
         }
@@ -1565,7 +1565,7 @@ impl<'a> Emitter<'a> {
                 let t = self.fresh("op");
                 let stage_call = self.emit_pipe_stage_on(&format!("{t}.value"), stage);
                 format!(
-                    "(() => {{ const {t} = ({s}); if (!{t} || {t}.tag !== \"Some\") return None; const __r = {stage_call}; return (__r && (__r.tag === \"Some\" || __r.tag === \"None\")) ? __r : Some(__r); }})()"
+                    "(() => {{ const {t} = ({s}); if (!__ono.isSome({t})) return None; const __r = {stage_call}; return (__ono.isSome(__r) || __ono.isNone(__r)) ? __r : Some(__r); }})()"
                 )
             }
         }

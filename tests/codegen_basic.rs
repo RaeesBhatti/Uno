@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use ono::ast::Module;
 use ono::check::{
     self, ArithDomains, ArithOpTargets, CallProtocols, DictLitAsDict, EmptyDictLits, IndexTargets,
-    PayloadUnwraps, TemplateToStrings, ToBoolTargets,
+    PayloadUnwraps, TemplateToStrings, ToBoolTargets, VnodeStringCoercions,
 };
 use ono::codegen::{self, EmitInput, RuntimeLayout};
 use ono::diag::{FileId, SourceFile, SourceFileInput};
@@ -27,6 +27,7 @@ fn parse_check(
     EmptyDictLits,
     DictLitAsDict,
     PayloadUnwraps,
+    VnodeStringCoercions,
 ) {
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
@@ -77,6 +78,10 @@ fn parse_check(
         .payload_unwraps_for("t.ono")
         .cloned()
         .unwrap_or_default();
+    let vsc = checked
+        .vnode_string_coercions_for("t.ono")
+        .cloned()
+        .unwrap_or_default();
     (
         parsed.module().clone(),
         checked.protocols().clone(),
@@ -88,6 +93,7 @@ fn parse_check(
         ed,
         dd,
         pu,
+        vsc,
     )
 }
 
@@ -103,6 +109,7 @@ fn emit_src(src: &str) -> String {
         empty_dict_lits,
         dict_lit_as_dict,
         payload_unwraps,
+        vnode_string_coercions,
     ) = parse_check(src);
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("codegen_emit");
     std::fs::create_dir_all(&out).unwrap();
@@ -133,6 +140,7 @@ fn emit_src(src: &str) -> String {
         empty_dict_lits: &empty_dict_lits,
         dict_lit_as_dict: &dict_lit_as_dict,
         payload_unwraps: &payload_unwraps,
+        vnode_string_coercions: &vnode_string_coercions,
         user_module_outputs: &user,
         runtime: &runtime,
     })
@@ -177,10 +185,10 @@ export function describe(of: Option<Int>): String {
 "#,
     );
     assert!(
-        js.contains(".tag === \"None\"") || js.contains("tag === \"None\""),
+        js.contains("ctorTag(\"None\")") || js.contains("ctorTag('None')"),
         "{js}"
     );
-    assert!(js.contains("Some") || js.contains("tag"), "{js}");
+    assert!(js.contains("Some") || js.contains("ctorTag"), "{js}");
 }
 
 #[test]
