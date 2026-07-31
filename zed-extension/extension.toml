@@ -18,7 +18,7 @@ language = "Ono"
 # `file://…/tree-sitter-ono` and sets `rev` to tree-sitter-ono HEAD.
 # After manual grammar edits: commit in tree-sitter-ono, then re-run build-all.
 [grammars.ono]
-repository = "file:///PLACEHOLDER/run-scripts-build-all-sh"
+repository = "file:///Users/raeesbhatti/Projects/Ono/tree-sitter-ono"
 rev = "ed51b4e6281481fcf3574f8a03c5241a1f0a9147"
 
 # Future publish (remote grammar once tree-sitter-ono is published):
