@@ -1,0 +1,43 @@
+// native:fs — filesystem read/write (macOS native target).
+// Trust surface: lib/native/native_api.rs (native emit maps by package + foreign name).
+
+import { type Bytes } from "ono:bytes"
+
+/// I/O failure with a host message.
+export type IoError = IoError(message: String)
+
+/// Proof that a write completed.
+export type Written = | Written
+
+extern "rt:native/fs" {
+  function readText as rawReadText(path: String): Result<String, IoError>
+  function writeText as rawWriteText(path: String, contents: String): Result<Written, IoError>
+  function readBytes as rawReadBytes(path: String): Result<Bytes, IoError>
+  function writeBytes as rawWriteBytes(path: String, contents: Bytes): Result<Written, IoError>
+  function exists as rawExists(path: String): Option<Written>
+}
+
+/// Read an entire UTF-8 text file.
+export function readText(path: String): Result<String, IoError> {
+  return rawReadText(path)
+}
+
+/// Write `contents` as UTF-8, replacing the file.
+export function writeText(path: String, contents: String): Result<Written, IoError> {
+  return rawWriteText(path, contents)
+}
+
+/// Read an entire file as bytes.
+export function readBytes(path: String): Result<Bytes, IoError> {
+  return rawReadBytes(path)
+}
+
+/// Write raw bytes, replacing the file.
+export function writeBytes(path: String, contents: Bytes): Result<Written, IoError> {
+  return rawWriteBytes(path, contents)
+}
+
+/// `Some(Written)` when `path` exists; `None` otherwise.
+export function exists(path: String): Option<Written> {
+  return rawExists(path)
+}

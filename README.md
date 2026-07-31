@@ -1,11 +1,13 @@
 # Ono
 
 Typed language tooling: lexer, parser, formatter, type checker, ESM codegen,
-runtime stdlib, and a small Language Server Protocol implementation.
+native macOS codegen, runtime stdlib, and a small Language Server Protocol
+implementation.
 
 **Deliverable status:** M0–M7 complete. `ono check` / `fmt` / `build` handle
 real programs from `ono-spec.md`, reject ill-typed programs with stable error
-codes, and emit ESM that runs under node.
+codes, and emit ESM that runs under node. `ono build --target native` produces
+a Mach-O binary (portable `ono:` + `native:` only).
 
 ## Build
 
@@ -31,7 +33,7 @@ Host triple: **aarch64-apple-darwin** only (compiler/tooling host).
 ```sh
 ono check <file.ono>...              # lex, parse, typecheck (module graph)
 ono fmt [--check] <file.ono>...
-ono build <file.ono>... [--out dir]  # emit ESM (default --out dist)
+ono build <file.ono>... [--out dir] [--target js|native]
 ono lsp                              # Language Server Protocol 3.17 over stdio
 ```
 
@@ -45,10 +47,14 @@ stable `E0xxx` codes and exits 1 on any error.
 
 ### `ono build`
 
-Typechecks the entry file(s) and their import graph, then emits one readable
-`.mjs` per Ono module under `--out` (default `dist`) and copies `lib/runtime/` into `<out>/runtime/`
-beside the output. **Dirty gate:** any lex/parse/type diagnostic → exit 1 and
-**no files written**.
+Typechecks the entry file(s) and their import graph, then emits for the chosen
+`--target` (default **`js`**). **Dirty gate:** any lex/parse/type diagnostic →
+exit 1 and **no files written**.
+
+#### `--target js` (default)
+
+Emits one readable `.mjs` per Ono module under `--out` (default `dist`) and
+copies `lib/runtime/` into `<out>/runtime/` beside the output.
 
 ```sh
 ono build tests/build_programs/list_cell.ono --out /tmp/ono-out
@@ -62,6 +68,26 @@ node lib/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
 
 Set `ONO_RUNTIME` to override where the compiler finds the runtime tree
 (must contain `ono_runtime.mjs` and `std/`).
+
+#### `--target native` (macOS Mach-O)
+
+Emits a single **Rust** amalgamation, links it with `rustc` and `lib/native/`
+(pure Rust runtime: values, `ono:*` shims, `native:*` APIs), and writes a
+runnable binary `<out>/<entry-stem>` (plus `<out>/<entry-stem>.rs` for
+inspection). **Native backend is Rust only.** **Import policy:** only `ono:`,
+`native:`, and `file:` — `web:` and `nodejs:` are **E0503**. Host I/O lives under
+`native:*` (concise surface: `io`, `fs`, `env`, `process`).
+
+```sh
+ono build --target native examples/native/wordcount/main.ono --out /tmp/ono-wc
+/tmp/ono-wc/main /path/to/file.txt
+
+ono build --target native examples/native/json_tool/main.ono --out /tmp/ono-json
+/tmp/ono-json/main /tmp/out.json
+```
+
+Set `ONO_NATIVE_RUNTIME` to override the runtime root (must contain `rt_lib.rs`).
+Set `ONO_RUSTC` to override the Rust compiler (default `rustc`).
 
 ### Platform packages (`nodejs/*`)
 

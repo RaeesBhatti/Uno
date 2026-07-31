@@ -36,7 +36,7 @@ pub fn install_prelude(
     // `Bytes` lives in `ono:bytes` (not always in scope).
     // Scalars + fixed-width carriers (R-FIXED-WIDTH). Not ADT wrappers.
     for name in [
-        "Bool", "Int", "UInt", "Float", "String", "U8", "U16", "U32", "I32",
+        "Bool", "Int", "UInt", "Float", "String", "Never", "U8", "U16", "U32", "I32",
     ] {
         types.insert(
             name.into(),

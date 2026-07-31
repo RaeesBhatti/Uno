@@ -21,9 +21,9 @@ use crate::lexer;
 use crate::lsp;
 use crate::parser;
 
-const USAGE: &str = "usage: ono <check|fmt|build|lsp> ...\n  check|fmt <file.ono>...\n  build <file.ono>... [--out <dir>]\n  lsp";
+const USAGE: &str = "usage: ono <check|fmt|build|lsp> ...\n  check|fmt <file.ono>...\n  build <file.ono>... [--out <dir>] [--target js|native]\n  lsp";
 const FMT_USAGE: &str = "usage: ono fmt [--check] <file.ono>...";
-const BUILD_USAGE: &str = "usage: ono build <file.ono>... [--out <dir>]";
+const BUILD_USAGE: &str = "usage: ono build <file.ono>... [--out <dir>] [--target js|native]";
 const LSP_USAGE: &str = "usage: ono lsp";
 
 // Test-only hooks for R-M3-12 race / same-inode drift intervals.
@@ -498,7 +498,7 @@ fn build_cmd(
     stdout: &mut CheckedWriter<'_>,
     stderr: &mut CheckedWriter<'_>,
 ) -> i32 {
-    let (files, out_dir) = match parse_build_args(args) {
+    let (files, out_dir, target) = match parse_build_args(args) {
         Ok(v) => v,
         Err(msg) => {
             let _ = writeln!(stderr, "error: {msg}\n{BUILD_USAGE}");
@@ -773,35 +773,145 @@ fn build_cmd(
         return 2;
     }
 
-    match codegen::build_program(codegen::BuildProgramInput {
-        out_dir: &out_dir,
-        modules: modules_for_build,
-    }) {
-        Ok(result) => {
-            for p in &result.written {
-                let _ = writeln!(stdout, "{}: emitted", escape_path(p));
-            }
-            let _ = writeln!(
-                stdout,
-                "build: {} module(s) → {}",
-                result.written.len(),
-                escape_path(&result.out_dir)
-            );
-            0
+    // Native target: refuse web:/nodejs: (and unknown schemes).
+    if target == BuildTarget::Native {
+        let mut native_diags = Vec::new();
+        for (key, loaded) in &graph.modules {
+            let imports: Vec<(String, crate::diag::Span)> = loaded
+                .module
+                .imports
+                .iter()
+                .map(|imp| (imp.path.value.clone(), imp.span))
+                .collect();
+            native_diags.extend(crate::native::reject_non_portable_imports(key, &imports));
         }
-        Err(e) => {
-            let _ = writeln!(stderr, "error: {}", e.message());
-            2
+        if !native_diags.is_empty() {
+            let total = native_diags.len();
+            for d in native_diags.iter().take(MAX_RENDERED_DIAGNOSTICS) {
+                let rendered = graph
+                    .modules
+                    .values()
+                    .find(|m| m.file.id() == d.span.file)
+                    .map(|m| m.file.render(d));
+                if let Some(r) = rendered {
+                    let _ = write!(stderr, "{r}");
+                } else {
+                    let _ = writeln!(stderr, "error: {}", d.message);
+                }
+            }
+            let _ = writeln!(stderr, "build: {total} error(s)");
+            return 1;
+        }
+    }
+
+    match target {
+        BuildTarget::Js => {
+            match codegen::build_program(codegen::BuildProgramInput {
+                out_dir: &out_dir,
+                modules: modules_for_build,
+            }) {
+                Ok(result) => {
+                    for p in &result.written {
+                        let _ = writeln!(stdout, "{}: emitted", escape_path(p));
+                    }
+                    let _ = writeln!(
+                        stdout,
+                        "build: {} module(s) → {}",
+                        result.written.len(),
+                        escape_path(&result.out_dir)
+                    );
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(stderr, "error: {}", e.message());
+                    2
+                }
+            }
+        }
+        BuildTarget::Native => {
+            let modules_for_native: Vec<crate::native::NativeBuildModule<'_>> = owned
+                .iter()
+                .map(
+                    |(
+                        key,
+                        source_path,
+                        module,
+                        protos,
+                        domains,
+                        ops,
+                        ts,
+                        tb,
+                        ix,
+                        ed,
+                        dd,
+                        pu,
+                        vsc,
+                    )| {
+                        crate::native::NativeBuildModule {
+                            module_path: key.clone(),
+                            source_path: source_path.clone(),
+                            module,
+                            protocols: protos,
+                            arith_domains: domains,
+                            arith_op_targets: ops,
+                            template_to_strings: ts,
+                            to_bool_targets: tb,
+                            index_targets: ix,
+                            empty_dict_lits: ed,
+                            dict_lit_as_dict: dd,
+                            payload_unwraps: pu,
+                            vnode_string_coercions: vsc,
+                        }
+                    },
+                )
+                .collect();
+            // Entry = first input file's module key.
+            let entry_key = check::primary_module_key(&source_paths[0]);
+            let binary_name = source_paths[0]
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main");
+            match crate::native::build_native_program(crate::native::NativeBuildInput {
+                out_dir: &out_dir,
+                binary_name,
+                modules: modules_for_native,
+                entry_module: &entry_key,
+            }) {
+                Ok(result) => {
+                    let _ = writeln!(
+                        stdout,
+                        "{}: native binary",
+                        escape_path(&result.binary)
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "build: native → {}",
+                        escape_path(&result.out_dir)
+                    );
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(stderr, "error: {}", e.message());
+                    2
+                }
+            }
         }
     }
 }
 
-fn parse_build_args(args: &[OsString]) -> Result<(Vec<PathBuf>, PathBuf), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildTarget {
+    Js,
+    Native,
+}
+
+fn parse_build_args(args: &[OsString]) -> Result<(Vec<PathBuf>, PathBuf, BuildTarget), String> {
     if args.is_empty() {
         return Err("`ono build` needs at least one input file".into());
     }
     let mut files = Vec::new();
     let mut out_dir = PathBuf::from(DEFAULT_OUT_DIR);
+    let mut target = BuildTarget::Js;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -811,6 +921,24 @@ fn parse_build_args(args: &[OsString]) -> Result<(Vec<PathBuf>, PathBuf), String
                 return Err("`--out` requires a directory argument".into());
             };
             out_dir = PathBuf::from(dir);
+            i += 1;
+            continue;
+        }
+        if a == "--target" {
+            i += 1;
+            let Some(t) = args.get(i) else {
+                return Err("`--target` requires `js` or `native`".into());
+            };
+            let ts = t.to_string_lossy();
+            target = match ts.as_ref() {
+                "js" => BuildTarget::Js,
+                "native" => BuildTarget::Native,
+                other => {
+                    return Err(format!(
+                        "unknown build target `{other}` (expected `js` or `native`)"
+                    ));
+                }
+            };
             i += 1;
             continue;
         }
@@ -824,7 +952,7 @@ fn parse_build_args(args: &[OsString]) -> Result<(Vec<PathBuf>, PathBuf), String
     if files.is_empty() {
         return Err("`ono build` needs at least one input file".into());
     }
-    Ok((files, out_dir))
+    Ok((files, out_dir, target))
 }
 
 // ─────────────────────────── fmt ───────────────────────────

@@ -1,0 +1,35 @@
+// native:io — stdout / stderr text I/O (macOS native target).
+// Trust surface: lib/native/native_api.rs (native emit maps by package + foreign name).
+
+/// Proof that a line was written to a stream.
+export type Printed = | Printed
+
+/// Proof that bytes were written (no trailing newline required).
+export type Written = | Written
+
+extern "rt:native/io" {
+  function print as rawPrint(message: String): Printed
+  function eprint as rawEprint(message: String): Printed
+  function write as rawWrite(message: String): Written
+  function ewrite as rawEwrite(message: String): Written
+}
+
+/// Write `message` plus a newline to stdout.
+export function print(message: String): Printed {
+  return rawPrint(message)
+}
+
+/// Write `message` plus a newline to stderr.
+export function eprint(message: String): Printed {
+  return rawEprint(message)
+}
+
+/// Write `message` to stdout without a trailing newline.
+export function write(message: String): Written {
+  return rawWrite(message)
+}
+
+/// Write `message` to stderr without a trailing newline.
+export function ewrite(message: String): Written {
+  return rawEwrite(message)
+}

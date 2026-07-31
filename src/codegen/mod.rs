@@ -5,7 +5,7 @@
 mod emit;
 mod match_emit;
 mod runtime_path;
-mod tail;
+pub(crate) mod tail;
 
 pub use emit::{
     BuildModule, BuildOutput, BuildProgramInput, EmitError, EmitInput, EmitResult, build_program,

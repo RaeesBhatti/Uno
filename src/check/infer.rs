@@ -1018,6 +1018,7 @@ impl<'a> Checker<'a> {
                                 "U32" => Type::U32,
                                 "I32" => Type::I32,
                                 "String" => Type::String,
+                                "Never" => Type::Never,
                                 "Option" => {
                                     let inner = resolved_args
                                         .first()

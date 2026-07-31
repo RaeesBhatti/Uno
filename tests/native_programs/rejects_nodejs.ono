@@ -1,0 +1,6 @@
+// Must fail native build: nodejs: is not portable.
+import "nodejs:fs"
+
+export function main(): Int {
+  return 0
+}

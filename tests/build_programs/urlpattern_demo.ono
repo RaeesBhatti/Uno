@@ -3,8 +3,8 @@ import "ono:dict"
 import "ono:option"
 import "ono:urlpattern" as pattern
 import { Matched, MatchFailed, NoMatch, UrlPatternInit } from "ono:urlpattern"
-import "file:../../lib/std/urlpattern/parts.ono" as parts
-import { CaseSensitive, EncodeIdentity } from "file:../../lib/std/urlpattern/parts.ono"
+import "file:../../lib/std/ono/urlpattern/parts.ono" as parts
+import { CaseSensitive, EncodeIdentity } from "file:../../lib/std/ono/urlpattern/parts.ono"
 
 export function main(): Int {
   // Pathname-only style via full constructor string

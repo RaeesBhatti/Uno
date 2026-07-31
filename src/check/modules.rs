@@ -104,7 +104,7 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
                         span,
                         message: format!("invalid import `{import_path}`: {msg}"),
                         hint: Some(
-                            "examples: `ono:list`, `web:crypto`, `nodejs:net`, `file:./http.ono`"
+                            "examples: `ono:list`, `web:crypto`, `nodejs:net`, `native:io`, `file:./http.ono`"
                                 .into(),
                         ),
                     });
@@ -127,7 +127,7 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
             // Filesystem: `ono:` / `web:` / `nodejs:` under lib/, or user `file:`.
             // Package keys are stable ids (`std/ono/list`, `std/web/crypto`); load content from lib root.
             let file_path = match &spec {
-                ImportSpec::Std(_) | ImportSpec::Platform(_) | ImportSpec::Web(_) => {
+                ImportSpec::Std(_) | ImportSpec::Platform(_) | ImportSpec::Web(_) | ImportSpec::Native(_) => {
                     resolve_lib_package_file(&resolved).unwrap_or_else(|| PathBuf::from(&resolved))
                 }
                 ImportSpec::File(_) => {
@@ -175,6 +175,10 @@ pub fn build_graph(inputs: Vec<CheckFileInput>) -> ModuleGraph {
                         ),
                         ImportSpec::Platform(_) => Some(
                             "nodejs: package not found under ONO_LIB (expected `lib/std/nodejs/<name>.ono`)"
+                                .into(),
+                        ),
+                        ImportSpec::Native(_) => Some(
+                            "native: package not found under ONO_LIB (expected `lib/std/native/<name>.ono`)"
                                 .into(),
                         ),
                         _ => None,
@@ -311,6 +315,8 @@ enum ImportSpec {
     Web(String),
     /// Node platform package id as stored on disk (`std/nodejs/net`).
     Platform(String),
+    /// Native host package id (`std/native/io`, …) — native target only.
+    Native(String),
     /// Path relative to importer or absolute (`./http`, `/abs/mod`).
     File(String),
 }
@@ -328,7 +334,7 @@ fn resolve_ono_package_key(name: &str) -> String {
 fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
     let Some((scheme, rest)) = import_path.split_once(':') else {
         return Err(
-            "imports must use a scheme (`ono:…`, `web:…`, `nodejs:…`, or `file:…`)".into(),
+            "imports must use a scheme (`ono:…`, `web:…`, `nodejs:…`, `native:…`, or `file:…`)".into(),
         );
     };
     if rest.is_empty() {
@@ -359,6 +365,12 @@ fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
             }
             Ok(ImportSpec::Platform(format!("std/nodejs/{rest}")))
         }
+        "native" => {
+            if rest.contains('/') || rest.contains("..") {
+                return Err("native: package must be a single name (`native:io`)".into());
+            }
+            Ok(ImportSpec::Native(format!("std/native/{rest}")))
+        }
         "file" => {
             if !(rest.starts_with("./") || rest.starts_with("../") || rest.starts_with('/')) {
                 return Err(
@@ -374,7 +386,7 @@ fn parse_import_spec(import_path: &str) -> Result<ImportSpec, String> {
             Ok(ImportSpec::File(rest.to_string()))
         }
         other => Err(format!(
-            "unknown import scheme `{other}:` (use `ono:`, `web:`, `nodejs:`, or `file:`)"
+            "unknown import scheme `{other}:` (use `ono:`, `web:`, `nodejs:`, `native:`, or `file:`)"
         )),
     }
 }
@@ -396,7 +408,7 @@ fn import_path_is_allowed(import_path: &str) -> bool {
 /// else filesystem path keys.
 pub fn resolve_import_path(importer_key: &str, import_path: &str) -> String {
     match parse_import_spec(import_path) {
-        Ok(ImportSpec::Std(pkg)) | Ok(ImportSpec::Web(pkg)) | Ok(ImportSpec::Platform(pkg)) => pkg,
+        Ok(ImportSpec::Std(pkg)) | Ok(ImportSpec::Web(pkg)) | Ok(ImportSpec::Platform(pkg)) | Ok(ImportSpec::Native(pkg)) => pkg,
         Ok(ImportSpec::File(path_spec)) => resolve_file_import_key(importer_key, &path_spec),
         Err(_) => {
             // Caller should have rejected; keep previous relative join as last resort.
@@ -471,6 +483,14 @@ pub fn is_platform_lib_path(import_path: &str) -> bool {
         || import_path.starts_with("nodejs/") // legacy key
         || import_path
             .strip_prefix("nodejs:")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+/// True when the package id is a native host library (`std/native/…`).
+pub fn is_native_lib_path(import_path: &str) -> bool {
+    import_path.starts_with("std/native/")
+        || import_path
+            .strip_prefix("native:")
             .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 

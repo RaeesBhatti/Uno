@@ -133,6 +133,8 @@ pub enum Code {
     E0501,
     /// Imported module path not found.
     E0502,
+    /// Import scheme not allowed for the current build target (e.g. `web:` on native).
+    E0503,
     /// Unknown field on a record or single-constructor shape (§6.1).
     E0601,
     /// Single-constructor type with an unnamed payload (R-M2-35 / §3.3).
@@ -224,6 +226,7 @@ impl Code {
             Code::E0417 => "E0417",
             Code::E0501 => "E0501",
             Code::E0502 => "E0502",
+            Code::E0503 => "E0503",
             Code::E0601 => "E0601",
             Code::E0631 => "E0631",
             Code::E0632 => "E0632",

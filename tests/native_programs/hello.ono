@@ -1,0 +1,6 @@
+import "native:io"
+
+export function main(): Int {
+  io.print(message: "hello native")
+  return 0
+}

@@ -23,6 +23,35 @@ duplicating them (law 6).
   `web/http` (deterministic mock) plus thin Node `std/fs` and `std/timer`
   bindings. Broader `web/*` remains out of scope.
 
+## Native macOS target (R-NATIVE-1)
+
+- **`ono build --target native`** typechecks, emits one **Rust** amalgamation, and
+  links a Mach-O binary with `rustc` + pure Rust `lib/native/{rt_lib,value,shims,native_api}.rs`.
+  **Native backend language is Rust only** (not C, not Zig). Default remains
+  `--target js` (ESM). Dirty gate unchanged: no write on diagnostics.
+- **Import policy (E0503):** native builds allow only `ono:`, `native:`, and
+  `file:`. `web:` and `nodejs:` are refused with a stable code and a hint to use
+  `native:` or `--target js`. Scheme parsing accepts `native:` for all commands
+  so `check`/`lsp` can resolve `lib/std/native/*.ono`.
+- **`native:` surface (minimal host API):**
+  - `native:io` — `print` / `eprint` / `write` / `ewrite` → `Printed` | `Written`
+  - `native:fs` — `readText` / `writeText` / `readBytes` / `writeBytes` / `exists`
+    → `Result<…, IoError>` or `Option<Written>`
+  - `native:env` — `args(unused: Int)` / `get(name: String)`
+  - `native:process` — `exit(code: Int): Never`
+  Nullary functions remain illegal; `args` takes a dummy `unused: Int` (same
+  pattern as `ono:date` clocks).
+- **Representation:** one Rust `OnoVal` enum (`Rc` for heap payloads); ADTs/lists/records
+  mirror the JS host enough that pure `ono:` modules share semantics. Operators
+  and common protocol methods call runtime shims even when the std package is
+  not on the module graph (so `Int` arithmetic works without `import "ono:int"`).
+  `?` uses `with_prop` + a thread-local Err stash (no C longjmp).
+- **Async:** `async`/`await` erase to sync on native (no event loop). Prefer
+  sync `main` returning `T` | `Result<T, E>`.
+- **Out of scope for this cut:** Windows/Linux natives, LTO packaging, source
+  maps, linking arbitrary system libraries beyond libc.
+
+
 ## Lexing
 
 - **Newline tokens + the single §2.4 suppression pass.** The lexer emits
