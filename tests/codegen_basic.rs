@@ -466,7 +466,7 @@ export function main(): Int {
         String::from_utf8_lossy(&stdout),
         String::from_utf8_lossy(&stderr)
     );
-    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/web-esm-runner.mjs");
     let status = std::process::Command::new("node")
         .arg(&run_main)
         .arg(out.join("use.mjs"))

@@ -1,6 +1,9 @@
 name = "Ono"
 grammar = "ono"
 path_suffixes = ["ono"]
+# Recognize extensionless executables using either `env ono`, `env -S ono`,
+# or a direct path ending in `/ono`.
+first_line_pattern = "^#![ \\t]*(?:(?:[^ \\t]*/)?env(?:[ \\t]+-S)?[ \\t]+|(?:[^ \\t]*/)?)ono(?:[ \\t]|$)"
 line_comments = ["// ", "/// "]
 tab_size = 2
 hard_tabs = false

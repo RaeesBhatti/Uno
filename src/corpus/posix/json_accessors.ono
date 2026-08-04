@@ -1,0 +1,60 @@
+// POSIX codegen regression for portable JSON accessors.
+import "ono:json" as json
+import { type JsonValue } from "ono:json"
+import "ono:list" as list
+import "posix:io"
+
+export function main(): Int {
+  let parsed = json.parse(
+    of: "{\"method\":\"initialize\",\"id\":7,\"items\":[1],\"text\":\"\\u03bb\\ud83d\\ude80\"}",
+  )
+  return match parsed {
+    Err(_) => 1,
+    Ok(root) => match json.get(of: root, key: "method") {
+      None => 2,
+      Some(methodValue) => match json.asString(of: methodValue) {
+        None => 3,
+        Some(method) => if (method == "initialize") {
+          produce validateFields(root: root)
+        } else {
+          produce 4
+        },
+      },
+    },
+  }
+}
+
+function validateFields(root: JsonValue): Int {
+  return match json.get(of: root, key: "id") {
+    None => 5,
+    Some(idValue) => match json.asInt(of: idValue) {
+      Some(7) => match json.get(of: root, key: "items") {
+        None => 7,
+        Some(itemsValue) => match json.asList(of: itemsValue) {
+          None => 8,
+          Some(items) => match list.length(of: items) {
+            Ok(1) => validateUnicode(root: root),
+            _ => 9,
+          },
+        },
+      },
+      _ => 6,
+    },
+  }
+}
+
+function validateUnicode(root: JsonValue): Int {
+  return match json.get(of: root, key: "text") {
+    None => 10,
+    Some(textValue) => match json.asString(of: textValue) {
+      Some("λ🚀") => match json.parse(of: "\"\\ud800\"") {
+        Err(_) => {
+          let _ = io.print(message: "json accessors and unicode: ok")
+          produce 0
+        },
+        Ok(_) => 12,
+      },
+      _ => 11,
+    },
+  }
+}

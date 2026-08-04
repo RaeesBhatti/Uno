@@ -1,0 +1,26 @@
+// posix:system — shared host error vocabulary for POSIX modules.
+
+/// Stable, portable classification. `code` on `SystemError` retains the host
+/// errno when one exists without making callers depend on it.
+export type ErrorKind =
+  | NotFound
+  | PermissionDenied
+  | AlreadyExists
+  | InvalidInput
+  | InvalidData
+  | TimedOut
+  | BrokenPipe
+  | ResourceLimit
+  | Unsupported
+  | Interrupted
+  | Other
+
+/// A complete error at the POSIX boundary. `operation` is a stable API name;
+/// `subject` is a path, executable, variable, or other relevant input.
+export type SystemError = SystemError(
+  kind: ErrorKind,
+  operation: String,
+  subject: Option<String>,
+  code: Option<Int>,
+  message: String,
+)

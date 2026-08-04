@@ -106,16 +106,17 @@ function parseDomainOrIpv4(input: String): Result<Host, HostError> {
   // Whole-string IPv4 wins; otherwise domain — unless a trailing numeric
   // label would be an "ends-in-a-number" form (reject as invalid host).
   let asIpv4 = try tryParseIpv4(input: lower) |> result.mapErr(to: toHostInvalid)
-  if (asIpv4) {
-    return Ok(Ipv4(asIpv4))
+  return match asIpv4 {
+    Some(address) => Ok(Ipv4(address)),
+    None => {
+      let trailing = try trailingNumericLabel(text: lower) |> result.mapErr(to: toHostInvalid)
+      if (trailing) {
+        produce Err(HostInvalid)
+      } else {
+        produce Ok(Domain(lower))
+      }
+    },
   }
-
-  let trailing = try trailingNumericLabel(text: lower) |> result.mapErr(to: toHostInvalid)
-  if (trailing) {
-    return Err(HostInvalid)
-  }
-
-  return Ok(Domain(lower))
 }
 
 function parseOpaque(input: String): Result<Host, HostError> {

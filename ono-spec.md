@@ -2,15 +2,22 @@
 
 *Draft 0.15 — 2026-07-22. Supersedes draft 0.14. "Ono" remains a working title.*
 
+*Current target model: Ono has exactly two build targets, `posix` and `web`.
+The corresponding host packages are `posix:*` and `web:*`; portable packages
+remain under `ono:*`. The former Node.js target and `nodejs:*` packages have
+been removed.*
+
 *Changes from 0.14, in brief: **Nullary functions are illegal** except `main` and
 `extern` signatures (**E0411** / R-NO-NULLARY-FN). A parameter-less pure body is a
 module `let` value, not a function.*
 
 *Changes from 0.13, in brief: **Host I/O is not language stdlib.** Removed `std/fs`,
 `std/timer`, and `web/http` from the builtin table and runtime. `ono:*` is portable
-only; host APIs use `nodejs:*` or user `extern`. Nested `ono:web/…` is illegal.*
+only; host APIs use target-specific `posix:*` or `web:*` packages. Nested
+`ono:web/…` is illegal.*
 
-*Changes from 0.11, in brief: **Imports use schemes** `ono:`, `nodejs:`, and `file:` (replacing bare `std/…`, `nodejs/…`, and bare/`./` path forms).*
+*Changes from 0.11, in brief: **Imports use schemes** `ono:`, `posix:`, `web:`,
+and `file:` (replacing bare package and path forms).*
 
 *Changes from 0.10, in brief: **`Cell` is removed.** There is no mutable Ono
 value type. Bindings and data are immutable; mutable state lives only inside
@@ -358,6 +365,16 @@ Constructors are functions (`Circle(radius: 2.0)`; as *values* they are called
 positionally, labels living on declarations — §5.2). A user type's **home module**
 is the module whose source text contains its `type` declaration; re-exporting never
 changes it.
+
+A shape field may be marked `private`, for example
+`Handle(private identity: HostIdentity)`. The home module may construct,
+project, and pattern-match that constructor. Every other module receives
+**E0634** if it names the constructor in a construction or pattern, imports the
+constructor by name, or projects the private field. The type itself remains a
+valid public API type. Privacy is preserved in formatted source and module
+metadata; it is not erased after parsing. A private field hides access to its
+value, while an opaque field type separately prevents scalar forgery. POSIX
+resource capabilities require both properties.
 
 ### 3.4 Abstract types — a name is a wall
 
@@ -1089,7 +1106,8 @@ One file = one module. Imports are qualified, and types are always imported
 ```ts
 import "ono:list"                            // binds `list` for qualified calls
 import "ono:option" as opt                   // alias binding
-import "nodejs:net"                          // platform package
+import "web:crypto"                         // web platform package
+import "posix:io"                          // POSIX platform package
 import "file:./http.ono"                              // user module — path form required
 import { type Account, Circle, Rect } from "file:./geo/shapes.ono"
 //        └ types marked `type` ┘  └ constructors, plain ┘   — never functions
@@ -1099,12 +1117,13 @@ import { type Account, Circle, Rect } from "file:./geo/shapes.ono"
 
 - `ono:<name>` — **portable** language packages only (`ono:list` → `std/list`
   signature table and runtime). No nested paths (`ono:web/http` is illegal).
-- `nodejs:<name>` — Node platform packages (`nodejs:net` → `lib/nodejs/net.ono`)
+- `web:<name>` — browser platform packages (`web:crypto` → `lib/std/web/crypto.ono`)
+- `posix:<name>` — POSIX platform packages (`posix:io` → `lib/std/posix/io.ono`)
 - `file:<path>` — user modules; path must be relative (`file:./http.ono`) or absolute,
   and must include the `.ono` extension (no implicit suffix)
   (`file:/…`)
 
-Bare forms (`std/list`, `./http`, `http`, `nodejs/net`) are illegal (E0502). The
+Bare forms (`std/list`, `./http`, `http`, `web/crypto`) are illegal (E0502). The
 binder for a plain import is the last path segment (`ono:list` → `list`,
 `file:./http.ono` → `http`).
 
@@ -1260,7 +1279,7 @@ std/u8  std/u16  std/u32  std/i32
 ```
 
 Host I/O is **not** under `std/` / `ono:` (no `fs`, `timer`, or `web/*` in the
-language table). Use `nodejs:*` platform packages or user `extern`.
+language table). Use `posix:*` or `web:*` platform packages, or user `extern`.
 
 Conventions (normative):
 
@@ -1311,7 +1330,7 @@ Conventions (normative):
   `JsonValue` is ordinary data — `match` on it directly when the structure is
   simple, decode it when a shape is expected. (`decode.int` over JSON refines
   a `JsonNumber` with an integrality check, per §3.1's Int semantics.)
-- **Platform packages** (`nodejs:*`, future hosts) are **not** listed here as
+- **Platform packages** (`posix:*` and `web:*`) are **not** listed here as
   language stdlib. They are Ono modules with `extern` (Option B wrappers) under
   `lib/`, resolved by scheme. See §12.2 for the extern trust model.
 

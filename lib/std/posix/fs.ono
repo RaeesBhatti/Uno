@@ -1,0 +1,139 @@
+// posix:fs — filesystem read/write (POSIX target).
+// Trust surface: provenance-keyed rt:posix/fs adapters in the LLVM runtime.
+
+import { type Bytes } from "ono:bytes"
+import { type IoError, type Written } from "posix:io"
+import { type Path } from "posix:path"
+import { type =ReadStream, type =WriteStream } from "posix:stream"
+import { type SystemError } from "posix:system"
+
+/// Erased runtime representation of an OS file capability. Although POSIX
+/// currently uses an integer, that fact is private to this module and runtime.
+type FileDescriptor = FileDescriptor
+
+/// An owned file descriptor. Its constructors and descriptor are private to
+/// this module; callers can only obtain one from an open operation.
+export type =File =
+  | Reading(private descriptor: FileDescriptor)
+  | Writing(private descriptor: FileDescriptor)
+
+/// State-specific capabilities prevent reads from write-only descriptors and
+/// writes to read-only descriptors while `close` accepts either capability.
+export type =ReadFile = { Reading } of File
+export type =WriteFile = { Writing } of File
+
+/// `read` always returns ownership of the file, including on EOF or failure.
+export type =ReadStep =
+  | ReadChunk(file: =ReadFile, bytes: Bytes)
+  | ReadEnd(file: =ReadFile)
+  | ReadFailed(file: =ReadFile, error: SystemError)
+
+/// `write` reports partial progress and always returns ownership of the file.
+export type =WriteStep =
+  | WriteComplete(file: =WriteFile, bytesWritten: Int)
+  | WriteFailed(file: =WriteFile, bytesWritten: Int, error: SystemError)
+
+/// Proof that ownership was consumed by `close`.
+export type Closed = | Closed
+
+extern "rt:posix/fs" {
+  function readText as rawReadText(path: String): Result<String, IoError>
+  function writeText as rawWriteText(path: String, contents: String): Result<Written, IoError>
+  function readBytes as rawReadBytes(path: String): Result<Bytes, IoError>
+  function writeBytes as rawWriteBytes(path: String, contents: Bytes): Result<Written, IoError>
+  function exists as rawExists(path: String): Option<Written>
+  function openRead as rawOpenRead(path: Path): Result<=ReadFile, SystemError>
+  function createWrite as rawCreateWrite(path: Path): Result<=WriteFile, SystemError>
+  function appendWrite as rawAppendWrite(path: Path): Result<=WriteFile, SystemError>
+  function read as rawRead(file: =ReadFile, maximumBytes: Int): =ReadStep
+  function write as rawWrite(file: =WriteFile, contents: Bytes): =WriteStep
+  function close as rawClose(file: =File): Result<Closed, SystemError>
+  function readBytesBounded as rawReadBytesBounded(
+    path: Path,
+    maximumBytes: Int,
+  ): Result<Bytes, SystemError>
+  function readTextBounded as rawReadTextBounded(
+    path: Path,
+    maximumBytes: Int,
+  ): Result<String, SystemError>
+  function intoReadStream as rawIntoReadStream(file: =ReadFile): =ReadStream
+  function intoWriteStream as rawIntoWriteStream(file: =WriteFile): =WriteStream
+}
+
+/// Read an entire UTF-8 text file.
+export function readText(path: String): Result<String, IoError> {
+  return rawReadText(path)
+}
+
+/// Write `contents` as UTF-8, replacing the file.
+export function writeText(path: String, contents: String): Result<Written, IoError> {
+  return rawWriteText(path, contents)
+}
+
+/// Read an entire file as bytes.
+export function readBytes(path: String): Result<Bytes, IoError> {
+  return rawReadBytes(path)
+}
+
+/// Write raw bytes, replacing the file.
+export function writeBytes(path: String, contents: Bytes): Result<Written, IoError> {
+  return rawWriteBytes(path, contents)
+}
+
+/// `Some(Written)` when `path` exists; `None` otherwise.
+export function exists(path: String): Option<Written> {
+  return rawExists(path)
+}
+
+/// Open an existing file for sequential reads.
+export function openRead(path: Path): Result<=ReadFile, SystemError> {
+  return rawOpenRead(path)
+}
+
+/// Create or truncate a file for sequential writes.
+export function createWrite(path: Path): Result<=WriteFile, SystemError> {
+  return rawCreateWrite(path)
+}
+
+/// Create or open a file and position writes at its end.
+export function appendWrite(path: Path): Result<=WriteFile, SystemError> {
+  return rawAppendWrite(path)
+}
+
+/// Read at most `maximumBytes` (1 through 64 MiB). Ownership is threaded
+/// through every result variant, so EOF and errors cannot leak the handle.
+export function read(file: =ReadFile, maximumBytes: Int): =ReadStep {
+  return rawRead(file, maximumBytes)
+}
+
+/// Write all of `contents` unless the host reports an error. Partial progress
+/// is explicit and the write capability is returned in either case.
+export function write(file: =WriteFile, contents: Bytes): =WriteStep {
+  return rawWrite(file, contents)
+}
+
+/// Close either a read or write capability, consuming it exactly once.
+export function close(file: =File): Result<Closed, SystemError> {
+  return rawClose(file)
+}
+
+/// Read a whole file only when its current size is no larger than the explicit
+/// bound. This is the convenient API; streaming handles remain the robust API.
+export function readBytesBounded(path: Path, maximumBytes: Int): Result<Bytes, SystemError> {
+  return rawReadBytesBounded(path, maximumBytes)
+}
+
+/// Bounded whole-file read with strict UTF-8 validation.
+export function readTextBounded(path: Path, maximumBytes: Int): Result<String, SystemError> {
+  return rawReadTextBounded(path, maximumBytes)
+}
+
+/// Transfer an open read-only file into the generic byte-stream capability.
+export function intoReadStream(file: =ReadFile): =ReadStream {
+  return rawIntoReadStream(file)
+}
+
+/// Transfer an open write-only file into the generic byte-stream capability.
+export function intoWriteStream(file: =WriteFile): =WriteStream {
+  return rawIntoWriteStream(file)
+}

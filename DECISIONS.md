@@ -15,40 +15,97 @@ duplicating them (law 6).
   not silently.
 - **`ono lsp` is delivered** (stdio Language Server Protocol 3.17 subset):
   initialize/shutdown, textDocument sync (full), publishDiagnostics from
-  `check`, formatting via `fmt`, hover, definition (same-file), document
-  symbols, completion (keywords + locals), signature help (best-effort).
+  `check`, formatting via `fmt`, compiler-backed hover/definition, document
+  symbols, scoped/type-aware completion, labeled signature help,
+  references/rename, quick fixes, and semantic tokens. Open `file:` modules
+  form a versioned workspace and dependent diagnostics are republished.
 - **`test` blocks are parsed and type-checked (M5) but never run** (no test
   runner); stripped from builds per §13.1.
-- **`web/*` is not a full DOM surface** (node target). M6 ships fixture-grade
-  `web/http` (deterministic mock) plus thin Node `std/fs` and `std/timer`
-  bindings. Broader `web/*` remains out of scope.
+- **`web:*` is the browser host surface**, not a compatibility layer for a
+  server-side JavaScript target.
 
-## Native macOS target (R-NATIVE-1)
+## Exactly two targets (R-TARGETS-2)
 
-- **`ono build --target native`** typechecks, emits one **Rust** amalgamation, and
-  links a Mach-O binary with `rustc` + pure Rust `lib/native/{rt_lib,value,shims,native_api}.rs`.
-  **Native backend language is Rust only** (not C, not Zig). Default remains
-  `--target js` (ESM). Dirty gate unchanged: no write on diagnostics.
-- **Import policy (E0503):** native builds allow only `ono:`, `native:`, and
-  `file:`. `web:` and `nodejs:` are refused with a stable code and a hint to use
-  `native:` or `--target js`. Scheme parsing accepts `native:` for all commands
-  so `check`/`lsp` can resolve `lib/std/native/*.ono`.
-- **`native:` surface (minimal host API):**
-  - `native:io` — `print` / `eprint` / `write` / `ewrite` → `Printed` | `Written`
-  - `native:fs` — `readText` / `writeText` / `readBytes` / `writeBytes` / `exists`
+- Ono has exactly two build targets: **`posix`** (default) and **`web`**.
+- `posix` emits LLVM IR and a linked executable. Its host modules use
+  `posix:*`; importing `web:*` is rejected before artifact creation.
+- `web` emits browser-compatible ESM. Its host modules use `web:*`; importing
+  `posix:*` is rejected before artifact creation.
+- `ono:*` and `file:*` are available to both targets when their implementations
+  are portable.
+- The former `js` target, `nodejs:*` import scheme, Node stdlib, Node runtime
+  shims, and Node server examples are removed. A JavaScript engine may still be
+  used as a test harness for browser-neutral ESM; it is not an Ono target.
+- Web builds copy only `ono_runtime.mjs` and `runtime/std/ono`; target-specific
+  modules and their extern shims are copied from the checked web module graph.
+  POSIX shims can therefore never leak into a web artifact.
+
+## Selfhost LLVM is the compiler (R-SELFHOST-1)
+
+- **The Ono compiler is selfhosted** under `src/` (`emit_llvm` +
+  `lib/llvm_rt` + clang). There is **no Rust host** (`src/` removed).
+- **Seed binary**: `bin/ono` is the bootstrap root. Rebuild with
+  `./tools/bootstrap.ono`. Absolute zero-binary bootstrap from source alone is
+  impossible.
+- **Fixed-point**: bootstrap builds two temporary stages and compares their IR
+  and binaries. If they differ, it builds a third and requires stage2≡stage3.
+  `ONO_TARGET_TRIPLE` is pinned (default `arm64-apple-macosx14.0.0`). Successful
+  stages are removed; failed `/tmp` stages are retained for diagnosis.
+- **Gating / bootstrap tooling** is shebang Ono under `tools/` (e.g.
+  `./tools/validate.ono`), not bash and not a second prebuilt CLI. Check-parity
+  uses MANIFEST expect (optional second oracle if another `ono` is on PATH).
+  LLVM golden exits are host-free.
+- **`ONO_TARGET_TRIPLE`** sets both IR `target triple` and clang `-target`
+  (`pipeline.clangLinkArgs`). Cross-target tests assert linked binary arch via
+  `file(1)`.
+- **Closures**: `ONO_TAG_FN` with env-first convention and free-var capture
+  (`ono_v_fn_env`). Arity ≤ 3.
+- **`dict.from`**: `ono_dict_from(entries)`; `toList` → `ono_dict_to_list`.
+- **Editor packaging** (`zed-extension/`) may still use Rust/WASM for the
+  Zed host glue only — not the Ono language compiler. Binary discovery prefers
+  `bin/ono` / `~/.local/bin/ono` (selfhost seed), not `target/{release,debug}/ono`.
+  LSP is the selfhost stdio server (`ono lsp`) and advertises diagnostics,
+  formatting, hover/definition/symbols, completion/signature help,
+  references/rename, highlights, semantic tokens, and quick fixes.
+- **Runtime allocation guard**: compiler programs use a bounded arena (384 MiB
+  default). Fixed-point LLVM emission uses an explicit 512 MiB envelope and
+  bootstrap/gate compiler processes are bounded with `timeout(1)`.
+- **LSP wire boundary**: JSON-RPC is structurally parsed once for sync messages
+  by the bounded C JSON runtime. Document text/version/analysis is one
+  immutable snapshot; analysis is cached per version. The parity gate includes
+  a 128 KiB open under a 512 MiB heap ceiling.
+- **Atomic promotion**: compiler/install copies use a same-directory temporary
+  followed by `rename(2)` semantics (`mv`). Never truncate `bin/ono` or an
+  installed Ono executable in place while an editor may have it mapped as an
+  LSP; macOS can otherwise kill launches during Mach-O signature validation.
+
+## POSIX target (R-POSIX-1 / R-POSIX-LLVM)
+
+- **`ono build --target posix`** (selfhost default) emits **LLVM IR** (`.ll`),
+  and links a Mach-O binary with **clang** + **C runtime** `lib/llvm_rt/`
+  (`ono_rt.h` / `ono_rt.c`). No `rustc` anywhere on the compiler or user-program path.
+- Env: `ONO_CLANG` (default `clang`), `ONO_LLVM_RT` (default `lib/llvm_rt`),
+  `ONO_TARGET_TRIPLE` (IR + clang `-target`).
+- Dirty gate unchanged: no write on diagnostics.
+- **Import policy:** POSIX builds allow only `ono:`, `posix:`, and
+  `file:`. `web:` is refused before emission. Scheme parsing accepts `posix:` for all commands
+  so `check`/`lsp` can resolve `lib/std/posix/*.ono`.
+- **`posix:` surface (minimal host API):**
+  - `posix:io` — `print` / `eprint` / `write` / `ewrite` → `Printed` | `Written`
+  - `posix:fs` — `readText` / `writeText` / `readBytes` / `writeBytes` / `exists`
     → `Result<…, IoError>` or `Option<Written>`
-  - `native:env` — `args(unused: Int)` / `get(name: String)`
-  - `native:process` — `exit(code: Int): Never`
+  - `posix:env` — `args(unused: Int)` / `get(name: String)`
+  - `posix:process` — `exit(code: Int): Never`
   Nullary functions remain illegal; `args` takes a dummy `unused: Int` (same
   pattern as `ono:date` clocks).
-- **Representation:** one Rust `OnoVal` enum (`Rc` for heap payloads); ADTs/lists/records
-  mirror the JS host enough that pure `ono:` modules share semantics. Operators
+- **Representation:** one tagged C `OnoVal`; ADTs/lists/records mirror the JS
+  host enough that pure `ono:` modules share semantics. Operators
   and common protocol methods call runtime shims even when the std package is
   not on the module graph (so `Int` arithmetic works without `import "ono:int"`).
   `?` uses `with_prop` + a thread-local Err stash (no C longjmp).
-- **Async:** `async`/`await` erase to sync on native (no event loop). Prefer
+- **Async:** `async`/`await` erase to sync on POSIX (no event loop). Prefer
   sync `main` returning `T` | `Result<T, E>`.
-- **Out of scope for this cut:** Windows/Linux natives, LTO packaging, source
+- **Out of scope for this cut:** Windows, LTO packaging, source
   maps, linking arbitrary system libraries beyond libc.
 
 
@@ -1155,6 +1212,9 @@ product-visible choices that production formatter code may depend on.
 
 ## Platform packages (nodejs)
 
+**Superseded by R-TARGETS-2.** The packages and shims described in this
+historical section no longer exist and `nodejs:` is now E0502.
+
 - **R-NODEJS-1 (platform packages as Ono modules + Option B extern wrappers):**
   Host-specific APIs (`nodejs/*`) are **real Ono modules** under `lib/`, not
   entries in `src/check/stdlib.rs`. Portable `std/*` stays in the runtime
@@ -1909,16 +1969,28 @@ export type Set<T> = Set(private items: List<T>)
 | Who | `.items` | `Set(items: …)` | `match … { Set(items) => … }` |
 |-----|----------|-----------------|--------------------------------|
 | Defining module | yes | yes | yes |
-| Outside | **E0634** | unbound ctor (not exported) | unbound ctor |
+| Outside | **E0634** | **E0634** | **E0634** |
 
 Rules:
 
-1. A constructor with **any** private field is **not exported** (type may still
-   be exported). Outside code uses the package API only.
+1. A constructor with **any** private field is not usable outside its defining
+   module (the type may still be exported). Qualified construction, named
+   constructor imports, and constructor patterns all report **E0634**. Outside
+   code uses the package API only.
 2. Private field access and private field patterns are allowed **only** in the
    defining module (`home_module`).
 3. Public fields on the same shape remain visible outside (if the ctor is
    exported — which requires **no** private fields on that ctor).
+4. Privacy is semantic module metadata, not parser trivia: the AST, formatter,
+   module graph, checker, and editor overview must all preserve it.
+
+POSIX authority uses module-private host brands inside these private fields
+(`FileDescriptor`, `StreamDescriptor`, and `ProcessIdentity`), never `Int`.
+The trusted runtime may erase a brand to a platform scalar at the ABI boundary;
+ordinary Ono code cannot manufacture that scalar into authority. Validated
+scalar values such as timeouts and copyable observations such as `ProcessId`
+remain private scalar wrappers because they do not grant access to a host
+resource.
 
 This is how `ono:set` / `ono:dict` hide representation while staying pure Ono.
 
@@ -2385,6 +2457,10 @@ bodies; Ono on `${…}`.
 
 ## R-PG-ONO — Postgres client in Ono (2026-07-27)
 
+**Superseded by R-TARGETS-2.** This module depended on the removed Node TCP
+transport and has been removed. A future database package needs a target-native
+transport design before it can return.
+
 Database access follows the same boundary as HTTP: **protocol in Ono, transport
 in a thin platform package**.
 
@@ -2798,3 +2874,176 @@ let x = try <scrutinee>
 
 Rationale: identity error arms are pure `?`/`try` noise; Prefer the prefix form
 that encodes propagation without a two-arm match.
+
+## R-LINEAR — `=T` marks linear types; values used exactly once (2026-08-03)
+
+Ono gains **linear types**: values that must be consumed **exactly once** on
+every control-flow path. Linearity is declared **once, on the type**, and the
+`=` sigil is **mandatory, checker-verified surface syntax** everywhere the type
+is written — it carries no semantics of its own and can never disagree with the
+declaration.
+
+```ono
+type =File = File(fd: Int)
+
+function open(path: String): Result<=File, IoError>
+function close(file: =File): Result<void, IoError>
+
+let =file = try io.open(path: p)
+let =out = try io.writeAll(file: file, bytes: payload)   // consumes `file`
+try io.close(file: out)
+```
+
+### Declaration and spelling
+
+- `type =Name = …` declares a linear type. Its constructors produce linear
+  values.
+- Every type-position reference must be spelled `=Name`; bare `Name` is
+  **E0418** (“linear type `File` must be written `=File`”). `=` on a
+  non-linear type is also **E0418**. The sigil is derived and enforced in both
+  directions — one source of truth (law 6), impossible to forget (law 1).
+- **Containment:** a type declaration with a linear field must itself be
+  declared linear (`type =Held = Held(file: =File)`); otherwise **E0418**.
+- An ADT subset carries values of its parent, so a subset of a linear ADT is
+  linear too and must be declared with `type =Subset = { … } of Parent`.
+  Subset linearity is resolved to a fixed point, independent of declaration
+  order and across chains of subsets.
+- A generic application is linear iff any argument is: `Result<=File, IoError>`
+  is itself linear — the obligation starts when `open` returns, not at unwrap.
+
+### Bindings and consumption
+
+- `let =x = e` is **required** when `e`'s type is linear and **forbidden**
+  otherwise (**E0418**). Same for pattern binds: `Ok(=file) => …`.
+- **Use sites are bare** (`io.close(file: file)`); with exactly-once there is
+  no ambiguity about which use consumes.
+- Consuming uses: passing to a `=T` parameter, returning, destructuring in a
+  `match` / single-constructor bind (payload fields carry their own
+  linearity), or `try`/single-match on a linear `Result`. Passing a linear
+  value to a non-`=` parameter is E0418.
+- **No weakening:** `_` patterns and `let _ = e` cannot discharge a linear
+  value (**E0419**). Discard is an explicit consuming function in the type's
+  API (law 4 — a silently dropped handle is a silent error).
+- **Exactly once, per path:** a path that never consumes a linear binding is
+  **E0419**; a second use on any path is **E0420**. All `match` arms must
+  consume the same live linear set.
+- Branch joins track reachability. `return`, `panic`, and calls returning
+  `Never` end their path, so their killed ownership state is not compared with
+  a continuing branch. Short-circuit operators (`&&`, `||`, `??`) and the
+  optional pipe join the executed and skipped paths; consuming only on the
+  conditional path is therefore rejected.
+- A false match guard continues into later arms with the original scrutinee.
+  Until Ono has ownership refinements for guarded fallthrough, a guard may not
+  consume a linear value (**E0421**).
+- **`try` is an early return:** at a `try`, every *other* live linear binding
+  must already be consumed, else **E0419** (“`file` would leak on the `Err`
+  path of this `try`”). A callee that consumed a resource owns its cleanup on
+  its own error path.
+- Reads thread state: consuming APIs return the live resource in `Ok`
+  (`Result<=ReadOut, E>` carrying the file onward). R-NO-REBIND stands —
+  threading uses fresh names.
+
+### Keyword forms (`inspect` / `panic`)
+
+- **`inspect(e)` is not a consumer.** It is a universal debug printer (spec
+  §1072) on free values only. With no borrows in v1, a linear value cannot be
+  *observed* without consuming it, so `inspect` on a linear operand is
+  **E0421** (“cannot `inspect` a linear value — consume it with a function
+  that takes `=File`”). Treating inspect as discharging the obligation would
+  be implicit weakening through the back door — forbidden.
+- **`panic(e)` diverges** (§7.4): the operand is evaluated (a linear operand
+  is consumed), then the process aborts. No continuation path can leak a
+  still-live linear, so panic is left as consuming + path-kill. Sound; not
+  an inspect-shaped sink.
+
+### Function values, shadowing, discarded temporaries
+
+- **`TFun` values are never linear.** Declared functions may take linear
+  parameters; the function value itself is unrestricted (called 0..n times).
+  Lambdas with linear params are rejected separately (E0421). Lambda capture
+  diagnostics use lexical free-variable analysis: an unrelated closure may be
+  created while a resource is live, but a closure that actually refers to the
+  resource is rejected.
+- **Shadowing a still-live linear is E0419.** `lenvBind` replaces by name; a
+  nested `let =x = …` while an outer `x` is still live would drop the outer
+  obligation. Report before replace: “linear value `x` is not consumed
+  (shadowed by a nested binding)”.
+- **A discarded linear temporary in statement position is E0419.** Intermediate
+  block statements discard their value; a linear result that is never bound
+  (and so never tracked in the linear env) is rejected:
+  “linear value is discarded without being consumed”. The last statement of a
+  block is exempt — its value flows to the parent.
+
+### Cross-module linear types
+
+- Linearity is recognized **across module boundaries**. The module graph
+  supplies exported linear type names (`type =File` with `export`) from
+  `file:` dependencies into the importer's linear-name set; imported function
+  protocols also contribute any `TENamed` carrying the surface `=` sigil.
+  An importer that binds an imported linear value and fails to consume it is
+  **E0419** the same as a same-module drop — enforcement must not silently
+  disappear at the boundary (laws 4 and 5).
+- Local `extern` declarations are also inserted into the type environment.
+  Their declared parameter and return protocols therefore enforce ownership
+  exactly like Ono-defined or imported functions; the host boundary never
+  degrades a linear result to an unknown type.
+- **Named type-import spelling:** a named type import of a linear type must be
+  spelled `import { type =File }`. Bare `import { type File }` when `File` is
+  linear is **E0418**; `=` on a free type in a type-import specifier is also
+  **E0418**. Same both-directions discipline as every other type-position
+  reference — the sigil is local, mandatory acknowledgment at the point where
+  the importer takes on the imported API (law 1 / law 5). Value/ctor named
+  imports do not take a surface `=`.
+- Still forbidden (unchanged): module-level / `export` **lets** of linear type
+  (importers can't share an exactly-once obligation on a value). Exporting the
+  **type** itself is allowed and is how cross-module linear APIs are written.
+
+### v1 restrictions (conscious cuts, all **E0421**)
+
+- Linear type arguments only in `Result`/`AsyncResult` positions; `List<=T>`,
+  `Dict<…, =T>`, and linear arguments to user generics are deferred until
+  universe-polymorphic type parameters exist. Inferred list/dictionary
+  literals containing a linear value are rejected as well, so inference cannot
+  bypass the restriction.
+- Projection (`value.field`, optional field access, or indexing) from a linear
+  value is rejected. Without borrows or ownership-aware partial moves it could
+  silently discard the unselected fields; destructure the complete value
+  instead.
+- Lambdas cannot capture linear bindings and cannot take linear parameters
+  (a lambda is an unrestricted value called 0..n times). Declared functions
+  are the only linear producers/consumers.
+- No module-level or `export` lets of linear type (importers can't share an
+  exactly-once obligation).
+- `inspect` on a linear operand (see above).
+
+### Parsing / formatting
+
+- Token `<=` **splits into `<` `=`** where a generic argument list is open and
+  a type is expected (`Result<=File` ≢ comparison), in the speculative style
+  of R-TERNARY's `?` handling. `?.`, `??`, ternary unaffected.
+- `let =x`, `Ok(=x)`: `=` immediately before a lowercase binder in let-head /
+  pattern position is the linear-binder marker.
+- Formatter prints `=` tight to the name (`=File`, `let =file`), never spaced.
+
+### Relationship to existing rules
+
+- R-RELEVANT (E0414) already forbids weakening for free bindings (`_` is
+  explicit weakening); R-LINEAR removes contraction and the `_` escape for
+  linear types. Free types are unchanged.
+- **E0414 suppressed for linear bindings:** when a binding's type is linear
+  (surface `=` binder, annotated linear type, or param/module let whose type
+  is structurally linear), unused-binding **E0414** is not emitted. The more
+  precise **E0419** (“linear value not consumed”) stands alone. E0414's help
+  text advises `_`, which cannot discharge a linear value (itself E0419) —
+  dual codes for one mistake plus wrong guidance violate law 4. Free unused
+  bindings still get E0414 exactly as before.
+- Purely static: no runtime representation; JS and LLVM backends unchanged.
+- Checking is type-directed and runs with/after inference in `check.ono`,
+  separate from the pre-type `checkRelevant` pass (which consults the linear
+  name set only to suppress E0414).
+
+**Errors:** **E0418** spelling/position mismatch (including named type-import
+specifiers) · **E0419** linear value not consumed (dropped, `_`, live at
+`try`, shadowed, or discarded temporary) · **E0420** linear value used more
+than once · **E0421** linear type in unsupported position (v1), including
+`inspect` on a linear operand.

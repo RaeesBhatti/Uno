@@ -91,6 +91,7 @@ Zed extension consumers typically copy or symlink these under `languages/ono/`.
 
 Parses major Ono constructs from the spec:
 
+- Script shebangs (`#!/usr/bin/env ono`) at the start of a source file
 - Comments `//` and `///`
 - Identifiers (camelCase / PascalCase), keywords
 - Literals: int / float / hex, strings with escapes, templates with `${}`, tagged templates

@@ -1,0 +1,24 @@
+// posix:clock — POSIX wall time, monotonic time, and bounded sleeping.
+
+import { type SystemError } from "posix:system"
+
+export type Slept = | Slept
+
+extern "rt:posix/clock" {
+  function unixMilliseconds as rawUnixMilliseconds(unused: Int): Result<Int, SystemError>
+  function monotonicMilliseconds as rawMonotonicMilliseconds(unused: Int): Result<Int, SystemError>
+  function sleepMilliseconds as rawSleepMilliseconds(milliseconds: Int): Result<Slept, SystemError>
+}
+
+export function unixMilliseconds(unused: Int): Result<Int, SystemError> {
+  return rawUnixMilliseconds(unused)
+}
+
+export function monotonicMilliseconds(unused: Int): Result<Int, SystemError> {
+  return rawMonotonicMilliseconds(unused)
+}
+
+/// Sleep for 0 through 24 hours, retrying after host interruptions.
+export function sleepMilliseconds(milliseconds: Int): Result<Slept, SystemError> {
+  return rawSleepMilliseconds(milliseconds)
+}

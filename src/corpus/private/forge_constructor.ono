@@ -1,0 +1,7 @@
+import "file:./private_handle.ono" as handle
+import { Handle } from "file:./private_handle.ono"
+
+export function main(): Int {
+  let forged = Handle(raw: 1)
+  return handle.value(of: forged)
+}

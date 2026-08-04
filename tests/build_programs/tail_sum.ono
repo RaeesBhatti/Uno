@@ -23,7 +23,7 @@ function range(from: Int, to: Int, acc: List<Int>): Result<List<Int>, ArithError
 
 export function main(): Result<Int, ArithError> {
   // Depth must exceed V8's recursion limit without self-tail → while
-  // (node overflows recursive list sum around ~8k frames on this host).
+  // (ordinary ECMAScript recursion overflows around ~8k frames on this host).
   let xs = try range(from: 0, to: 10000, acc: [])
   let total = try sum(of: xs, acc: 0)
   // 0..9999 sum = 9999*10000/2 = 49995000

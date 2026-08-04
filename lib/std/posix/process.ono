@@ -1,0 +1,456 @@
+// posix:process — process control and command spawning (POSIX target).
+// Trust surface: provenance-keyed rt:posix/process adapters in the LLVM runtime.
+
+import { type IoError } from "posix:io"
+import { type Bytes } from "ono:bytes"
+import { type Path } from "posix:path"
+import {
+  type =ReadStream,
+  type =WriteStream,
+  type =Pipe,
+} from "posix:stream"
+import "posix:stream"
+import { type SystemError, InvalidInput } from "posix:system"
+
+/// Erased runtime representation of an OS process identity. It is never
+/// accepted directly from application integers.
+type ProcessIdentity = ProcessIdentity
+
+/// Validated executable lookup. Search-path names cannot contain separators;
+/// exact executables use the opaque validated Path type.
+export type Program =
+  | SearchPath(private name: String)
+  | Executable(path: Path)
+
+/// A host-valid argv element. Empty arguments are valid; embedded NUL is not.
+export type Argument = Argument(private value: String)
+
+export type Command = Command(
+  program: Program,
+  arguments: List<Argument>,
+)
+
+export type EnvironmentVariable = EnvironmentVariable(
+  private name: String,
+  private value: String,
+)
+
+export type Environment =
+  | InheritEnvironment
+  | ExactEnvironment(variables: List<EnvironmentVariable>)
+
+export type WorkingDirectory =
+  | InheritWorkingDirectory
+  | AtDirectory(path: Path)
+
+/// A managed group gives timeout and cancellation operations tree semantics.
+export type ProcessFamily =
+  | ChildProcess
+  | NewProcessGroup
+
+/// Child-side stream capabilities are transferred into `spawn` and consumed
+/// whether spawning succeeds or fails.
+export type =InputSource =
+  | InheritInput
+  | ClosedInput
+  | ReadFrom(stream: =ReadStream)
+
+export type =OutputSink =
+  | InheritOutput
+  | DiscardOutput
+  | WriteTo(stream: =WriteStream)
+
+export type =StandardIo = StandardIo(
+  stdin: =InputSource,
+  stdout: =OutputSink,
+  stderr: =OutputSink,
+)
+
+export type =SpawnRequest = SpawnRequest(
+  command: Command,
+  environment: Environment,
+  workingDirectory: WorkingDirectory,
+  standardIo: =StandardIo,
+  family: ProcessFamily,
+)
+
+/// Runtime authority over one child or one isolated child process group.
+/// The private pid is never accepted as authority by another API.
+export type =Process =
+  | ManagedChild(private pid: ProcessIdentity)
+  | ManagedGroup(private pid: ProcessIdentity)
+
+/// Copyable observation only; signaling requires the linear Process value.
+export type ProcessId = ProcessId(private value: Int)
+
+export type =Spawned = Spawned(process: =Process, id: ProcessId)
+
+export type WaitMode =
+  | BlockUntilExit
+  | CheckWithoutBlocking
+
+export type =WaitStep =
+  | StillRunning(process: =Process)
+  | Finished(status: ExitStatus)
+  | WaitFailed(process: =Process, error: SystemError)
+
+export type PortableSignal =
+  | Interrupt
+  | RequestTermination
+  | ForceTermination
+
+export type =ControlStep =
+  | ControlAccepted(process: =Process)
+  | ControlFailed(process: =Process, error: SystemError)
+
+export type DetachedProcess = DetachedProcess(id: ProcessId)
+
+export type =DetachStep =
+  | Detached(id: ProcessId)
+  | DetachFailed(process: =Process, error: SystemError)
+
+/// The common convenience shape for a bidirectional protocol child.
+export type =InteractiveProcess = InteractiveProcess(
+  process: =Process,
+  id: ProcessId,
+  stdin: =WriteStream,
+  stdout: =ReadStream,
+  stderr: =ReadStream,
+)
+
+/// Canonical finite execution always captures binary output and requires all
+/// resource policy explicitly. This fixed result shape cannot disagree with
+/// the request at runtime.
+export type RunInput =
+  | RunClosedInput
+  | RunInput(bytes: Bytes)
+
+export type RunTimeout = RunTimeout(private milliseconds: Int)
+export type OutputLimit = OutputLimit(private bytes: Int)
+
+export type RunRequest = RunRequest(
+  command: Command,
+  environment: Environment,
+  workingDirectory: WorkingDirectory,
+  input: RunInput,
+  timeout: RunTimeout,
+  stdoutLimit: OutputLimit,
+  stderrLimit: OutputLimit,
+)
+
+export type =RunStatusStep =
+  | RunStatusFinished(status: ExitStatus)
+  | RunStatusWaitFailed(process: =Process, error: SystemError)
+
+/// Outcome of a finished child process.
+export type RunResult = RunResult(exitCode: Int, stdout: String, stderr: String)
+
+/// Why a child stopped, without conflating signals with conventional codes.
+export type ExitStatus =
+  | Exited(code: Int)
+  | Signaled(signal: Int)
+
+/// Complete bounded capture from a child that finished normally.
+export type Capture = Capture(status: ExitStatus, stdout: Bytes, stderr: Bytes)
+
+/// The resource bound that terminated a child. Partial captures are retained.
+export type CaptureLimit =
+  | TimeLimitExceeded
+  | StdoutLimitExceeded
+  | StderrLimitExceeded
+
+export type BoundedOutcome =
+  | Completed(capture: Capture)
+  | LimitExceeded(limit: CaptureLimit, stdout: Bytes, stderr: Bytes)
+
+extern "rt:posix/process" {
+  function programSearch as rawProgramSearch(name: String): Result<Program, SystemError>
+  function argument as rawArgument(value: String): Result<Argument, SystemError>
+  function environmentVariable as rawEnvironmentVariable(
+    name: String,
+    value: String,
+  ): Result<EnvironmentVariable, SystemError>
+  function spawn as rawSpawn(request: =SpawnRequest): Result<=Spawned, SystemError>
+  function wait as rawWait(process: =Process, mode: WaitMode): =WaitStep
+  function signal as rawSignal(process: =Process, signal: PortableSignal): =ControlStep
+  function detach as rawDetach(process: =Process): =DetachStep
+  function runRequest as rawRunRequest(request: RunRequest): Result<BoundedOutcome, SystemError>
+  function exit as rawExit(code: Int): Never
+  function abort as rawAbort(reason: String): Never
+  function run as rawRun(cmd: String, args: List<String>): Result<RunResult, IoError>
+  function runWithInput as rawRunWithInput(
+    cmd: String,
+    args: List<String>,
+    input: String,
+  ): Result<RunResult, IoError>
+  function runInherit as rawRunInherit(cmd: String, args: List<String>): Result<RunResult, IoError>
+  function runBounded as rawRunBounded(
+    cmd: String,
+    args: List<String>,
+    input: Bytes,
+    timeoutMilliseconds: Int,
+    maximumStdoutBytes: Int,
+    maximumStderrBytes: Int,
+  ): Result<BoundedOutcome, SystemError>
+}
+
+export function runTimeout(milliseconds: Int): Result<RunTimeout, SystemError> {
+  return if (milliseconds <= 0 || milliseconds > 86400000) {
+    produce Err(SystemError(
+      kind: InvalidInput,
+      operation: "process.runTimeout",
+      subject: None,
+      code: None,
+      message: "milliseconds must be between 1 and 86400000",
+    ))
+  } else {
+    produce Ok(RunTimeout(milliseconds: milliseconds))
+  }
+}
+
+export function outputLimit(bytes: Int): Result<OutputLimit, SystemError> {
+  return if (bytes < 0 || bytes > 67108864) {
+    produce Err(SystemError(
+      kind: InvalidInput,
+      operation: "process.outputLimit",
+      subject: None,
+      code: None,
+      message: "bytes must be between 0 and 67108864",
+    ))
+  } else {
+    produce Ok(OutputLimit(bytes: bytes))
+  }
+}
+
+/// Run one finite process with file-backed stdin/stdout/stderr, explicit
+/// bounds, exact environment/cwd semantics, and process-group cleanup.
+export function run(request: RunRequest): Result<BoundedOutcome, SystemError> {
+  return rawRunRequest(request)
+}
+
+export function runWithInput(
+  command: Command,
+  environment: Environment,
+  workingDirectory: WorkingDirectory,
+  input: Bytes,
+  timeout: RunTimeout,
+  stdoutLimit: OutputLimit,
+  stderrLimit: OutputLimit,
+): Result<BoundedOutcome, SystemError> {
+  return run(request: RunRequest(
+    command: command,
+    environment: environment,
+    workingDirectory: workingDirectory,
+    input: RunInput(bytes: input),
+    timeout: timeout,
+    stdoutLimit: stdoutLimit,
+    stderrLimit: stderrLimit,
+  ))
+}
+
+/// Validate a bare executable name for PATH lookup.
+export function searchPath(name: String): Result<Program, SystemError> {
+  return rawProgramSearch(name)
+}
+
+/// Select an already validated exact executable path.
+export function executable(path: Path): Program {
+  return Executable(path: path)
+}
+
+/// Validate one argv element.
+export function argument(value: String): Result<Argument, SystemError> {
+  return rawArgument(value)
+}
+
+/// Validate one exact-environment entry.
+export function environmentVariable(
+  name: String,
+  value: String,
+): Result<EnvironmentVariable, SystemError> {
+  return rawEnvironmentVariable(name, value)
+}
+
+/// The sole child-creation primitive. It never invokes a shell. All stream
+/// handles in the request are consumed even when spawning fails.
+export function spawn(request: =SpawnRequest): Result<=Spawned, SystemError> {
+  return rawSpawn(request)
+}
+
+/// Block for completion or check once without blocking. Completion reaps the
+/// child; every nonterminal outcome returns the same linear authority.
+export function wait(process: =Process, mode: WaitMode): =WaitStep {
+  return rawWait(process, mode)
+}
+
+/// Signal the child or, for ManagedGroup, the complete isolated group.
+export function signal(process: =Process, signal: PortableSignal): =ControlStep {
+  return rawSignal(process, signal)
+}
+
+/// Transfer reaping responsibility to the runtime explicitly.
+export function detach(process: =Process): =DetachStep {
+  return rawDetach(process)
+}
+
+/// Copy the observational host identifier. It conveys no signaling authority.
+export function processIdValue(id: ProcessId): Int {
+  let ProcessId(value) = id
+  return value
+}
+
+function waitForRunStatus(process: =Process): =RunStatusStep {
+  return match wait(process: process, mode: BlockUntilExit) {
+    Finished(status) => RunStatusFinished(status: status),
+    StillRunning(=next) => waitForRunStatus(process: next),
+    WaitFailed(=next, error) => RunStatusWaitFailed(process: next, error: error),
+  }
+}
+
+/// Run with the parent's three standard streams. This convenience is pure Ono
+/// over `spawn` and `wait`; a wait failure returns the still-owned process.
+export function runInherited(
+  command: Command,
+  environment: Environment,
+  workingDirectory: WorkingDirectory,
+  family: ProcessFamily,
+): Result<=RunStatusStep, SystemError> {
+  let =request = SpawnRequest(
+    command: command,
+    environment: environment,
+    workingDirectory: workingDirectory,
+    standardIo: StandardIo(
+      stdin: InheritInput,
+      stdout: InheritOutput,
+      stderr: InheritOutput,
+    ),
+    family: family,
+  )
+  return match spawn(request: request) {
+    Err(error) => Err(error),
+    Ok(=spawned) => {
+      let Spawned(process: =child, id: _) = spawned
+      produce Ok(waitForRunStatus(process: child))
+    },
+  }
+}
+
+function closePipe(pipe: =Pipe): Int {
+  let Pipe(read: =read, write: =write) = pipe
+  let _ = stream.close(stream: read)
+  let _ = stream.close(stream: write)
+  return 0
+}
+
+/// Create the conventional three-pipe interactive shape. More specialized
+/// redirection and pipelines should construct streams and call `spawn`
+/// directly so ownership remains visible at the call site.
+export function spawnInteractive(
+  command: Command,
+  environment: Environment,
+  workingDirectory: WorkingDirectory,
+  family: ProcessFamily,
+): Result<=InteractiveProcess, SystemError> {
+  return match stream.pipe(unused: 0) {
+    Err(error) => Err(error),
+    Ok(=stdinPipe) => match stream.pipe(unused: 0) {
+      Err(error) => {
+        let _ = closePipe(pipe: stdinPipe)
+        produce Err(error)
+      },
+      Ok(=stdoutPipe) => match stream.pipe(unused: 0) {
+        Err(error) => {
+          let _ = closePipe(pipe: stdinPipe)
+          let _ = closePipe(pipe: stdoutPipe)
+          produce Err(error)
+        },
+        Ok(=stderrPipe) => {
+          let Pipe(read: =childStdin, write: =parentStdin) = stdinPipe
+          let Pipe(read: =parentStdout, write: =childStdout) = stdoutPipe
+          let Pipe(read: =parentStderr, write: =childStderr) = stderrPipe
+          let =request = SpawnRequest(
+            command: command,
+            environment: environment,
+            workingDirectory: workingDirectory,
+            standardIo: StandardIo(
+              stdin: ReadFrom(stream: childStdin),
+              stdout: WriteTo(stream: childStdout),
+              stderr: WriteTo(stream: childStderr),
+            ),
+            family: family,
+          )
+          produce match spawn(request: request) {
+            Err(error) => {
+              let _ = stream.close(stream: parentStdin)
+              let _ = stream.close(stream: parentStdout)
+              let _ = stream.close(stream: parentStderr)
+              produce Err(error)
+            },
+            Ok(=spawned) => {
+              let Spawned(process: =child, id: id) = spawned
+              produce Ok(InteractiveProcess(
+                process: child,
+                id: id,
+                stdin: parentStdin,
+                stdout: parentStdout,
+                stderr: parentStderr,
+              ))
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Terminate the process with the given exit code. Does not return.
+export function exit(code: Int): Never {
+  return rawExit(code)
+}
+
+/// Terminate abnormally after writing the explicit reason to stderr.
+export function abort(reason: String): Never {
+  return rawAbort(reason)
+}
+
+/// Spawn `cmd` with `args`, capture stdout/stderr, wait for exit.
+export function runLegacy(cmd: String, args: List<String>): Result<RunResult, IoError> {
+  return rawRun(cmd, args)
+}
+
+/// Spawn `cmd` with `args`, provide all of `input` on stdin, capture both
+/// output streams, and wait for exit. Input/output storage is file-backed so
+/// a child cannot deadlock by filling a pipe while its parent is writing.
+export function runWithInputLegacy(
+  cmd: String,
+  args: List<String>,
+  input: String,
+): Result<RunResult, IoError> {
+  return rawRunWithInput(cmd, args, input)
+}
+
+/// Spawn with inherited stdin/stdout/stderr (shebang / `ono run` child programs).
+export function runInheritLegacy(cmd: String, args: List<String>): Result<RunResult, IoError> {
+  return rawRunInherit(cmd, args)
+}
+
+/// Spawn without a shell, use file-backed stdio to prevent pipe deadlocks,
+/// and enforce explicit time/stdout/stderr bounds. On a limit, the complete
+/// child process group is terminated and partial output is returned.
+export function runBounded(
+  cmd: String,
+  args: List<String>,
+  input: Bytes,
+  timeoutMilliseconds: Int,
+  maximumStdoutBytes: Int,
+  maximumStderrBytes: Int,
+): Result<BoundedOutcome, SystemError> {
+  return rawRunBounded(
+    cmd,
+    args,
+    input,
+    timeoutMilliseconds,
+    maximumStdoutBytes,
+    maximumStderrBytes,
+  )
+}

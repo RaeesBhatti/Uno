@@ -1,0 +1,4 @@
+#!/usr/bin/env ono
+function main(): Int {
+  return 0
+}

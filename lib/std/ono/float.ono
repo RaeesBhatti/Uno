@@ -23,6 +23,7 @@ extern "./float_shim.mjs" {
   function ge as rawGe(left: Float, right: Float): Bool
   function toString as rawToString(of: Float): String
   function fromHost as rawFromHost(of: JsNumber): Result<Float, NonFinite>
+  function literalIsFinite as rawLiteralIsFinite(text: String): Bool
 }
 
 export function add(left: Float, right: Float): Result<Float, ArithError> {
@@ -76,4 +77,9 @@ export function toString(of: Float): String {
 /// Classify a host JS number into finite `Float` or `NonFinite`.
 export function fromHost(of: JsNumber): Result<Float, NonFinite> {
   return rawFromHost(of)
+}
+
+/// Lexer boundary: whether a syntactically valid decimal literal is finite.
+export function literalIsFinite(text: String): Bool {
+  return rawLiteralIsFinite(text)
 }

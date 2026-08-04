@@ -1,0 +1,1046 @@
+// Multi-module graph: resolve file: imports, load + order dependencies.
+
+import "ono:list"
+import "ono:string"
+import "posix:fs"
+import "file:./util.ono" as util
+import { type Pred, Yes, No } from "file:./util.ono"
+import "file:./diag.ono" as diag
+import { type Diagnostic, type Span } from "file:./diag.ono"
+import "file:./lexer.ono" as lexer
+import "file:./parser.ono" as parser
+import "file:./check.ono" as check
+import {
+  type ImportedFunction,
+  type ImportedSubset,
+  ImportedFunction,
+  ImportedSubset,
+} from "file:./check.ono"
+import "file:./ast.ono" as ast
+import {
+  type Module,
+  type Import,
+  type Decl,
+  type Ctor,
+  type CtorField,
+  type Param,
+  Param,
+  TENamed,
+  CtorNullary,
+  CtorPayload,
+  CtorShape,
+  ImpPlain,
+  ImpAlias,
+  ImpNamed,
+  DFunction,
+  DLet,
+  DTypeEquation,
+  DTypeSubset,
+  DType,
+  DExtern,
+  DTest,
+} from "file:./ast.ono"
+
+export type LoadedModule = LoadedModule(
+  path: String,
+  source: String,
+  module: Module,
+)
+
+export type LoadResult = LoadResult(
+  modules: List<LoadedModule>,
+  diagnostics: List<String>,
+)
+
+/// Load graph with structural check on every module (for `check` CLI).
+export function loadGraph(entryPath: String): LoadResult {
+  let loaded = loadGo(
+    path: entryPath,
+    visiting: [],
+    loaded: [],
+    diags: [],
+    doCheck: Yes,
+  )
+  let graphErrors = graphDiagnostics(
+    diagnostics: loaded.diagnostics,
+    acc: [],
+  )
+  return match graphErrors {
+    [] => loaded,
+    _ => LoadResult(modules: loaded.modules, diagnostics: graphErrors),
+  }
+}
+
+function graphDiagnostics(diagnostics: List<String>, acc: List<String>): List<String> {
+  return match diagnostics {
+    [] => acc,
+    [message, ...rest] => if (
+      util.contains(s: message, needle: "error[E0501]") == Yes
+      || util.contains(s: message, needle: "error[E0502]") == Yes
+    ) {
+      produce graphDiagnostics(
+        diagnostics: rest,
+        acc: list.append(item: message, onto: acc),
+      )
+    } else {
+      produce graphDiagnostics(diagnostics: rest, acc: acc)
+    },
+  }
+}
+
+/// Load graph parse-only (for `build` / emit). Structural check is ~100×+
+/// slower under the selfhost `V` runtime; emit does not need it.
+export function loadGraphForEmit(entryPath: String): LoadResult {
+  return loadGo(
+    path: entryPath,
+    visiting: [],
+    loaded: [],
+    diags: [],
+    doCheck: No,
+  )
+}
+
+type LoadAcc = LoadAcc(
+  modules: List<LoadedModule>,
+  diagnostics: List<String>,
+  visiting: List<String>,
+)
+
+function loadGo(
+  path: String,
+  visiting: List<String>,
+  loaded: List<LoadedModule>,
+  diags: List<String>,
+  doCheck: Pred,
+): LoadResult {
+  if (alreadyLoaded(path: path, loaded: loaded) == Yes) {
+    return LoadResult(modules: loaded, diagnostics: diags)
+  } else if (isVisiting(path: path, visiting: visiting) == Yes) {
+    return LoadResult(
+      modules: loaded,
+      diagnostics: list.append(
+        item: path + ": error[E0501]: cyclic import",
+        onto: diags,
+      ),
+    )
+  } else {
+    let read = fs.readText(path: path)
+    return match read {
+      Err(e) => LoadResult(
+        modules: loaded,
+        diagnostics: list.append(
+          item: "error[E0502]: module not found: `file:" + path + "`\n  "
+            + path + ": " + e.message,
+          onto: diags,
+        ),
+      ),
+      Ok(source) => {
+        let srcLenNow = string.length(of: source)
+        let lexed = lexer.lex(source: source)
+        let srcLenAfterLex = string.length(of: source)
+        if (srcLenNow != srcLenAfterLex) {
+          // Detect heap corruption of the source buffer during lex.
+          produce LoadResult(
+            modules: loaded,
+            diagnostics: list.append(
+              item: path + ": error: source length changed during lex: before="
+                + util.intToString(n: srcLenNow) + " after="
+                + util.intToString(n: srcLenAfterLex),
+              onto: diags,
+            ),
+          )
+        } else if (match list.length(of: lexed.diagnostics) {
+          Ok(v) => v > 0,
+          Err(_) => false,
+        }) {
+          let report = diag.renderAll(
+            path: path,
+            source: source,
+            diags: lexed.diagnostics,
+          )
+          produce LoadResult(
+            modules: loaded,
+            diagnostics: list.append(item: report, onto: diags),
+          )
+        } else {
+          let parsed = parser.parse(tokens: lexed.tokens)
+          if (match list.length(of: parsed.diagnostics) {
+            Ok(v) => v > 0,
+            Err(_) => false,
+          }) {
+            let report = diag.renderAll(
+              path: path,
+              source: source,
+              diags: parsed.diagnostics,
+            )
+            produce LoadResult(
+              modules: loaded,
+              diagnostics: list.append(item: report, onto: diags),
+            )
+          } else {
+            // Resolve dependencies before checking the importer. When a module
+            // is missing, Rust reports the graph error and does not add local
+            // semantic noise (such as unused bindings) from the importer.
+            let deps = fileDeps(
+              imports: parsed.module.imports,
+              fromPath: path,
+              includeSourceStd: match doCheck { Yes => No, No => Yes },
+            )
+            // Load file: deps first (post-order).
+            let afterDeps = loadDeps(
+              deps: deps,
+              visiting: list.prepend(item: path, onto: visiting),
+              loaded: loaded,
+              diags: diags,
+              doCheck: doCheck,
+            )
+            let d2 = match doCheck {
+              No => afterDeps.diagnostics,
+              Yes => if (depsAllExist(deps: deps) == No) {
+                produce afterDeps.diagnostics
+              } else {
+                let checked = check.checkModuleWithImports(
+                  module: parsed.module,
+                  functions: importedFunctions(
+                    imports: parsed.module.imports,
+                    fromPath: path,
+                    loaded: afterDeps.modules,
+                    acc: [],
+                  ),
+                  linearTypeNames: importedLinearNames(
+                    imports: parsed.module.imports,
+                    fromPath: path,
+                    loaded: afterDeps.modules,
+                    acc: [],
+                  ),
+                  subsets: importedSubsets(
+                    imports: parsed.module.imports,
+                    fromPath: path,
+                    loaded: afterDeps.modules,
+                    acc: [],
+                  ),
+                )
+                produce if (match list.length(of: checked.diagnostics) {
+                  Ok(v) => v > 0,
+                  Err(_) => false,
+                }) {
+                  produce list.append(
+                    item: diag.renderAll(
+                      path: path,
+                      source: source,
+                      diags: checked.diagnostics,
+                    ),
+                    onto: afterDeps.diagnostics,
+                  )
+                } else {
+                  produce afterDeps.diagnostics
+                }
+              },
+            }
+            let nDecls = match list.length(of: parsed.module.decls) {
+              Ok(v) => v,
+              Err(_) => 0,
+            }
+            let nSrc = string.length(of: source)
+            // Non-empty source with zero decls: usually a frontend/runtime bug
+            // (e.g. gen2 lex corrupting the source buffer). Still load the module
+            // so emit diagnostics can report path, but attach a loud error.
+            let diags2 = if (nSrc > 20 && nDecls == 0) {
+              produce list.append(
+                item: path + ": error: parse produced 0 decls for non-empty source (len="
+                  + util.intToString(n: nSrc) + ")",
+                onto: d2,
+              )
+            } else {
+              produce d2
+            }
+            let lm = LoadedModule(
+              path: path,
+              source: source,
+              module: parsed.module,
+            )
+            produce LoadResult(
+              modules: list.append(item: lm, onto: afterDeps.modules),
+              diagnostics: diags2,
+            )
+          }
+        }
+      },
+    }
+  }
+}
+
+function depsAllExist(deps: List<String>): Pred {
+  return match deps {
+    [] => Yes,
+    [path, ...rest] => match fs.exists(path: path) {
+      None => No,
+      Some(_) => depsAllExist(deps: rest),
+    },
+  }
+}
+
+function loadDeps(
+  deps: List<String>,
+  visiting: List<String>,
+  loaded: List<LoadedModule>,
+  diags: List<String>,
+  doCheck: Pred,
+): LoadResult {
+  return match deps {
+    [] => LoadResult(modules: loaded, diagnostics: diags),
+    [d, ...rest] => {
+      let r = loadGo(
+        path: d,
+        visiting: visiting,
+        loaded: loaded,
+        diags: diags,
+        doCheck: doCheck,
+      )
+      produce loadDeps(
+        deps: rest,
+        visiting: visiting,
+        loaded: r.modules,
+        diags: r.diagnostics,
+        doCheck: doCheck,
+      )
+    },
+  }
+}
+
+export function importedFunctionsFor(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+): List<ImportedFunction> {
+  return importedFunctions(
+    imports: imports,
+    fromPath: fromPath,
+    loaded: loaded,
+    acc: [],
+  )
+}
+
+/// Exported linear type names (`type =File`) from `file:` dependencies, for
+/// R-LINEAR cross-module recognition in the importer.
+export function importedLinearNamesFor(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+): List<String> {
+  return importedLinearNames(
+    imports: imports,
+    fromPath: fromPath,
+    loaded: loaded,
+    acc: [],
+  )
+}
+
+export function importedSubsetsFor(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+): List<ImportedSubset> {
+  return importedSubsets(
+    imports: imports,
+    fromPath: fromPath,
+    loaded: loaded,
+    acc: [],
+  )
+}
+
+function importedSubsets(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+  acc: List<ImportedSubset>,
+): List<ImportedSubset> {
+  return match imports {
+    [] => acc,
+    [imp, ...rest] => {
+      let path = importPath(imp: imp)
+      let next = match importedSourcePath(importPath: path, fromPath: fromPath) {
+        None => acc,
+        Some(resolved) => importedSubsetsFromPath(
+          path: resolved,
+          loaded: loaded,
+          acc: acc,
+        ),
+      }
+      produce importedSubsets(
+        imports: rest,
+        fromPath: fromPath,
+        loaded: loaded,
+        acc: next,
+      )
+    },
+  }
+}
+
+function importedSubsetsFromPath(
+  path: String,
+  loaded: List<LoadedModule>,
+  acc: List<ImportedSubset>,
+): List<ImportedSubset> {
+  return match loaded {
+    [] => acc,
+    [module, ...rest] => if (module.path == path) {
+      produce importedSubsetsFromDecls(decls: module.module.decls, acc: acc)
+    } else {
+      produce importedSubsetsFromPath(path: path, loaded: rest, acc: acc)
+    },
+  }
+}
+
+function importedSubsetsFromDecls(
+  decls: List<Decl>,
+  acc: List<ImportedSubset>,
+): List<ImportedSubset> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => {
+      let next = match decl {
+        DTypeSubset(
+          name: name,
+          linear: _,
+          generics: _,
+          constructors: constructors,
+          parent: parent,
+          exported: true,
+          span: _,
+        ) => list.append(
+          item: ImportedSubset(name: name, constructors: constructors, parent: parent),
+          onto: acc,
+        ),
+        _ => acc,
+      }
+      produce importedSubsetsFromDecls(decls: rest, acc: next)
+    },
+  }
+}
+
+function importedLinearNames(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+  acc: List<String>,
+): List<String> {
+  return match imports {
+    [] => acc,
+    [imp, ...rest] => {
+      let path = importPath(imp: imp)
+      let next = match importedSourcePath(importPath: path, fromPath: fromPath) {
+        None => acc,
+        Some(resolved) => importedLinearNamesFromPath(
+          path: resolved,
+          loaded: loaded,
+          acc: acc,
+        ),
+      }
+      produce importedLinearNames(
+        imports: rest,
+        fromPath: fromPath,
+        loaded: loaded,
+        acc: next,
+      )
+    },
+  }
+}
+
+function importedLinearNamesFromPath(
+  path: String,
+  loaded: List<LoadedModule>,
+  acc: List<String>,
+): List<String> {
+  return match loaded {
+    [] => acc,
+    [module, ...rest] => if (module.path == path) {
+      produce exportedLinearNamesFromDecls(decls: module.module.decls, acc: acc)
+    } else {
+      produce importedLinearNamesFromPath(
+        path: path,
+        loaded: rest,
+        acc: acc,
+      )
+    },
+  }
+}
+
+function exportedLinearNamesFromDecls(
+  decls: List<Decl>,
+  acc: List<String>,
+): List<String> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => {
+      let next = match decl {
+        DType(name: name, linear: true, generics: _, ctors: _, exported: true, span: _) =>
+          list.prepend(item: name, onto: acc),
+        DTypeEquation(name: name, linear: true, generics: _, rhs: _, exported: true, span: _) =>
+          list.prepend(item: name, onto: acc),
+        DTypeSubset(
+          name: name,
+          linear: true,
+          generics: _,
+          constructors: _,
+          parent: _,
+          exported: true,
+          span: _,
+        ) => list.prepend(item: name, onto: acc),
+        _ => acc,
+      }
+      produce exportedLinearNamesFromDecls(decls: rest, acc: next)
+    },
+  }
+}
+
+function importedFunctions(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+  acc: List<ImportedFunction>,
+): List<ImportedFunction> {
+  return match imports {
+    [] => acc,
+    [imp, ...rest] => {
+      let path = importPath(imp: imp)
+      let alias = match imp {
+        ImpPlain(path: _, span: _) => moduleAliasFromImportPath(path: path),
+        ImpAlias(path: _, name: name, span: _) => name,
+        ImpNamed(path: _, items: _, span: _) => protocolModuleAlias(importPath: path),
+      }
+      let next = match importedSourcePath(importPath: path, fromPath: fromPath) {
+        None => acc,
+        Some(resolved) => importedFunctionsFromPath(
+          path: resolved,
+          moduleAlias: alias,
+          loaded: loaded,
+          acc: acc,
+        ),
+      }
+      produce importedFunctions(
+        imports: rest,
+        fromPath: fromPath,
+        loaded: loaded,
+        acc: next,
+      )
+    },
+  }
+}
+
+function importedFunctionsFromPath(
+  path: String,
+  moduleAlias: String,
+  loaded: List<LoadedModule>,
+  acc: List<ImportedFunction>,
+): List<ImportedFunction> {
+  return match loaded {
+    [] => acc,
+    [module, ...rest] => if (module.path == path) {
+      produce importedFunctionsFromDecls(
+        decls: module.module.decls,
+        moduleAlias: moduleAlias,
+        acc: acc,
+      )
+    } else {
+      produce importedFunctionsFromPath(
+        path: path,
+        moduleAlias: moduleAlias,
+        loaded: rest,
+        acc: acc,
+      )
+    },
+  }
+}
+
+function importedFunctionsFromDecls(
+  decls: List<Decl>,
+  moduleAlias: String,
+  acc: List<ImportedFunction>,
+): List<ImportedFunction> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => {
+      let next = match decl {
+        DFunction(
+          name: name,
+          generics: _,
+          params: params,
+          ret: ret,
+          body: _,
+          exported: exported,
+          isAsync: _,
+          span: _,
+        ) => if (exported) {
+          produce list.append(
+            item: ImportedFunction(
+              moduleAlias: moduleAlias,
+              name: name,
+              params: params,
+              ret: ret,
+              isConstructor: false,
+              privateFields: [],
+            ),
+            onto: acc,
+          )
+        } else {
+          produce acc
+        },
+        DLet(name: _, linear: _, ty: _, value: _, exported: _, span: _) => acc,
+        DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => acc,
+        DTypeSubset(name: _, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) => acc,
+        DType(
+          name: typeName,
+          linear: linear,
+          generics: _,
+          ctors: ctors,
+          exported: true,
+          span: span,
+        ) => importedCtorFunctions(
+          ctors: ctors,
+          typeName: typeName,
+          linear: linear,
+          moduleAlias: moduleAlias,
+          span: span,
+          acc: acc,
+        ),
+        DType(name: _, linear: _, generics: _, ctors: _, exported: false, span: _) => acc,
+        DExtern(path: _, fns: _, span: _) => acc,
+        DTest(name: _, body: _, span: _) => acc,
+      }
+      produce importedFunctionsFromDecls(
+        decls: rest,
+        moduleAlias: moduleAlias,
+        acc: next,
+      )
+    },
+  }
+}
+
+function importedCtorFunctions(
+  ctors: List<Ctor>,
+  typeName: String,
+  linear: Bool,
+  moduleAlias: String,
+  span: Span,
+  acc: List<ImportedFunction>,
+): List<ImportedFunction> {
+  return match ctors {
+    [] => acc,
+    [ctor, ...rest] => {
+      let imported = match ctor {
+        CtorNullary(name: name) => ImportedFunction(
+          moduleAlias: moduleAlias,
+          name: name,
+          params: [],
+          ret: TENamed(name: typeName, args: [], linear: linear),
+          isConstructor: true,
+          privateFields: [],
+        ),
+        CtorPayload(name: name, ty: ty) => ImportedFunction(
+          moduleAlias: moduleAlias,
+          name: name,
+          params: [Param(name: "", ty: ty, span: span)],
+          ret: TENamed(name: typeName, args: [], linear: linear),
+          isConstructor: true,
+          privateFields: [],
+        ),
+        CtorShape(name: name, fields: fields) => ImportedFunction(
+          moduleAlias: moduleAlias,
+          name: name,
+          params: ctorFieldsToParams(fields: fields, span: span),
+          ret: TENamed(name: typeName, args: [], linear: linear),
+          isConstructor: true,
+          privateFields: privateCtorFieldNames(fields: fields),
+        ),
+      }
+      produce importedCtorFunctions(
+        ctors: rest,
+        typeName: typeName,
+        linear: linear,
+        moduleAlias: moduleAlias,
+        span: span,
+        acc: list.append(item: imported, onto: acc),
+      )
+    },
+  }
+}
+
+function ctorFieldsToParams(fields: List<CtorField>, span: Span): List<Param> {
+  return match fields {
+    [] => [],
+    [CtorField(name: name, ty: ty, isPrivate: _), ...rest] => list.prepend(
+      item: Param(name: name, ty: ty, span: span),
+      onto: ctorFieldsToParams(fields: rest, span: span),
+    ),
+  }
+}
+
+function privateCtorFieldNames(fields: List<CtorField>): List<String> {
+  return match fields {
+    [] => [],
+    [field, ...rest] => if (field.isPrivate) {
+      produce list.prepend(item: field.name, onto: privateCtorFieldNames(fields: rest))
+    } else {
+      produce privateCtorFieldNames(fields: rest)
+    },
+  }
+}
+
+function moduleAliasFromImportPath(path: String): String {
+  let n = string.length(of: path)
+  let cut = moduleAliasLastSep(path: path, i: 0, last: 0)
+  let base = string.slice(of: path, from: cut, to: n)
+  if (util.endsWith(s: base, suffix: ".ono") == Yes) {
+    return string.slice(
+      of: base,
+      from: 0,
+      to: match string.length(of: base) - 4 {
+        Ok(v) => v,
+        Err(_) => string.length(of: base),
+      },
+    )
+  } else {
+    return base
+  }
+}
+
+export function protocolModuleAlias(importPath: String): String {
+  return "__ono_protocol_home_" + moduleAliasFromImportPath(path: importPath)
+}
+
+function moduleAliasLastSep(path: String, i: Int, last: Int): Int {
+  let n = string.length(of: path)
+  if (!(i < n)) {
+    return last
+  } else {
+    let ch = util.charAt(s: path, i: i)
+    let next = match i + 1 { Ok(v) => v, Err(_) => n }
+    return moduleAliasLastSep(
+      path: path,
+      i: next,
+      last: if (ch == "/" || ch == ":") { produce next } else { produce last },
+    )
+  }
+}
+
+function alreadyLoaded(path: String, loaded: List<LoadedModule>): Pred {
+  return match loaded {
+    [] => No,
+    [m, ...rest] => if (m.path == path) {
+      produce Yes
+    } else {
+      produce alreadyLoaded(path: path, loaded: rest)
+    },
+  }
+}
+
+function isVisiting(path: String, visiting: List<String>): Pred {
+  return match list.find(in: visiting, item: path) {
+    Some(_) => Yes,
+    None => No,
+  }
+}
+
+function fileDeps(
+  imports: List<Import>,
+  fromPath: String,
+  includeSourceStd: Pred,
+): List<String> {
+  return fileDepsGo(
+    imports: imports,
+    fromPath: fromPath,
+    includeSourceStd: includeSourceStd,
+    acc: [],
+  )
+}
+
+function fileDepsGo(
+  imports: List<Import>,
+  fromPath: String,
+  includeSourceStd: Pred,
+  acc: List<String>,
+): List<String> {
+  return match imports {
+    [] => acc,
+    [imp, ...rest] => {
+      let path = importPath(imp: imp)
+      if (util.startsWith(s: path, prefix: "file:") == Yes) {
+        if (util.endsWith(s: path, suffix: ".ono") == Yes) {
+          let resolved = resolveFileImport(fromPath: fromPath, importPath: path)
+          produce fileDepsGo(
+            imports: rest,
+            fromPath: fromPath,
+            includeSourceStd: includeSourceStd,
+            acc: list.append(item: resolved, onto: acc),
+          )
+        } else {
+          produce fileDepsGo(
+            imports: rest,
+            fromPath: fromPath,
+            includeSourceStd: includeSourceStd,
+            acc: acc,
+          )
+        }
+      } else {
+        produce match includeSourceStd {
+          No => if (util.startsWith(s: path, prefix: "posix:") == Yes) {
+            produce match sourceBackedStdPath(importPath: path) {
+              None => fileDepsGo(
+                imports: rest,
+                fromPath: fromPath,
+                includeSourceStd: includeSourceStd,
+                acc: acc,
+              ),
+              Some(resolved) => fileDepsGo(
+                imports: rest,
+                fromPath: fromPath,
+                includeSourceStd: includeSourceStd,
+                acc: list.append(item: resolved, onto: acc),
+              ),
+            }
+          } else {
+            produce fileDepsGo(
+              imports: rest,
+              fromPath: fromPath,
+              includeSourceStd: includeSourceStd,
+              acc: acc,
+            )
+          },
+          Yes => match sourceBackedStdPath(importPath: path) {
+            None => fileDepsGo(
+              imports: rest,
+              fromPath: fromPath,
+              includeSourceStd: includeSourceStd,
+              acc: acc,
+            ),
+            Some(resolved) => fileDepsGo(
+              imports: rest,
+              fromPath: fromPath,
+              includeSourceStd: includeSourceStd,
+              acc: list.append(item: resolved, onto: acc),
+            ),
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Resolve standard modules that have Ono source but no precompiled JS runtime.
+/// The existence of the runtime artifact is the source of truth: adding a new
+/// intrinsic does not require maintaining a second compiler-side allowlist.
+function sourceBackedStdPath(importPath: String): Option<String> {
+  let package = if (util.startsWith(s: importPath, prefix: "ono:") == Yes) {
+    produce "ono"
+  } else if (util.startsWith(s: importPath, prefix: "web:") == Yes) {
+    produce "web"
+  } else if (util.startsWith(s: importPath, prefix: "posix:") == Yes) {
+    produce "posix"
+  } else {
+    produce ""
+  }
+  if (package == "") {
+    return None
+  } else {
+    let colon = string.length(of: package)
+    let name = string.slice(
+      of: importPath,
+      from: match colon + 1 { Ok(v) => v, Err(_) => colon },
+      to: string.length(of: importPath),
+    )
+    let runtimePath = "lib/runtime/std/" + package + "/" + name + ".mjs"
+    if (package == "ono" && match fs.exists(path: runtimePath) {
+      Some(_) => true,
+      None => false,
+    }) {
+      return None
+    } else {
+      let sourcePath = "lib/std/" + package + "/" + name + ".ono"
+      return match fs.exists(path: sourcePath) {
+        Some(_) => Some(sourcePath),
+        None => None,
+      }
+    }
+  }
+}
+
+function importedSourcePath(importPath: String, fromPath: String): Option<String> {
+  if (util.startsWith(s: importPath, prefix: "file:") == Yes) {
+    return if (util.endsWith(s: importPath, suffix: ".ono") == Yes) {
+      produce Some(resolveFileImport(fromPath: fromPath, importPath: importPath))
+    } else {
+      produce None
+    }
+  } else {
+    return sourceBackedStdPath(importPath: importPath)
+  }
+}
+
+function importPath(imp: Import): String {
+  return match imp {
+    ImpPlain(path: p, span: _) => p,
+    ImpAlias(path: p, name: _, span: _) => p,
+    ImpNamed(path: p, items: _, span: _) => p,
+  }
+}
+
+/// Resolve `file:./x.ono` relative to the importing file's directory.
+export function resolveFileImport(fromPath: String, importPath: String): String {
+  let rest = string.slice(of: importPath, from: 5, to: string.length(of: importPath))
+  if (util.startsWith(s: rest, prefix: "./") == Yes) {
+    let rel = string.slice(of: rest, from: 2, to: string.length(of: rest))
+    let dir = dirOf(path: fromPath)
+    return normalizePath(path: joinPath(dir: dir, rel: rel))
+  } else if (util.startsWith(s: rest, prefix: "../") == Yes) {
+    let dir = dirOf(path: fromPath)
+    return normalizePath(path: joinPath(dir: dir, rel: rest))
+  } else {
+    return normalizePath(path: rest)
+  }
+}
+
+function normalizePath(path: String): String {
+  let absolute = util.startsWith(s: path, prefix: "/")
+  let parts = normalizePathGo(
+    path: path,
+    i: 0,
+    start: 0,
+    parts: [],
+  )
+  let joined = util.join(parts: parts, sep: "/")
+  return match absolute {
+    Yes => "/" + joined,
+    No => joined,
+  }
+}
+
+function normalizePathGo(
+  path: String,
+  i: Int,
+  start: Int,
+  parts: List<String>,
+): List<String> {
+  let n = string.length(of: path)
+  if (i == n) {
+    let segment = string.slice(of: path, from: start, to: i)
+    return normalizeSegment(segment: segment, parts: parts)
+  } else {
+    let ch = util.charAt(s: path, i: i)
+    let next = match i + 1 { Ok(v) => v, Err(_) => n }
+    if (ch == "/") {
+      let segment = string.slice(of: path, from: start, to: i)
+      return normalizePathGo(
+        path: path,
+        i: next,
+        start: next,
+        parts: normalizeSegment(segment: segment, parts: parts),
+      )
+    } else {
+      return normalizePathGo(path: path, i: next, start: start, parts: parts)
+    }
+  }
+}
+
+function normalizeSegment(segment: String, parts: List<String>): List<String> {
+  if (segment == "" || segment == ".") {
+    return parts
+  } else if (segment == "..") {
+    return dropLastPath(parts: parts)
+  } else {
+    return list.append(item: segment, onto: parts)
+  }
+}
+
+function dropLastPath(parts: List<String>): List<String> {
+  return match parts {
+    [] => [],
+    [_] => [],
+    [head, ...rest] => list.prepend(item: head, onto: dropLastPath(parts: rest)),
+  }
+}
+
+export function dirOf(path: String): String {
+  let slash = lastSlash(path: path, i: 0, last: -1)
+  if (slash < 0) {
+    return "."
+  } else {
+    return string.slice(of: path, from: 0, to: slash)
+  }
+}
+
+function lastSlash(path: String, i: Int, last: Int): Int {
+  let n = string.length(of: path)
+  if (!(i < n)) {
+    return last
+  } else {
+    let ch = util.charAt(s: path, i: i)
+    let i2 = match i + 1 {
+      Ok(v) => v,
+      Err(_) => i,
+    }
+    if (ch == "/") {
+      return lastSlash(path: path, i: i2, last: i)
+    } else {
+      return lastSlash(path: path, i: i2, last: last)
+    }
+  }
+}
+
+function joinPath(dir: String, rel: String): String {
+  if (dir == "." || dir == "") {
+    return rel
+  } else if (util.endsWith(s: dir, suffix: "/") == Yes) {
+    return dir + rel
+  } else {
+    return dir + "/" + rel
+  }
+}
+
+export function pathStem(path: String): String {
+  let base = basename(path: path)
+  if (util.endsWith(s: base, suffix: ".ono") == Yes) {
+    let n = string.length(of: base)
+    return string.slice(of: base, from: 0, to: match n - 4 {
+      Ok(v) => v,
+      Err(_) => n,
+    })
+  } else {
+    return base
+  }
+}
+
+function basename(path: String): String {
+  let n = string.length(of: path)
+  let slash = lastSlash(path: path, i: 0, last: -1)
+  if (slash < 0) {
+    return path
+  } else {
+    let from = match slash + 1 {
+      Ok(v) => v,
+      Err(_) => 0,
+    }
+    return string.slice(of: path, from: from, to: n)
+  }
+}
+
+/// Mangle a filesystem path into a valid Rust identifier prefix.
+export function manglePath(path: String): String {
+  return "m_" + mangleGo(rest: path, acc: "")
+}
+
+function mangleGo(rest: String, acc: String): String {
+  let n = string.length(of: rest)
+  if (n == 0) {
+    return acc
+  } else {
+    let ch = util.charAt(s: rest, i: 0)
+    let more = string.slice(of: rest, from: 1, to: n)
+    let piece = if (util.isIdentContinue(ch: ch) == Yes) {
+      produce ch
+    } else {
+      produce "_"
+    }
+    return mangleGo(rest: more, acc: acc + piece)
+  }
+}

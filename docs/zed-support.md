@@ -5,30 +5,33 @@ Full language support is delivered as:
 | Piece | Location |
 |-------|----------|
 | Tree-sitter grammar | `tree-sitter-ono/` |
-| Language server | `ono lsp` (`src/lsp/`) |
+| Language server | `ono lsp` (selfhosted; `src/pipeline.ono`) |
 | Zed extension | `zed-extension/` |
 | `.ono` file icon | `zed-extension/icons/ono.svg` + `icon_themes/ono.json` |
-| Design docs / refs | `.context/zed-ono/` |
 
 **Query source of truth:** `tree-sitter-ono/queries/*.scm` — keep
 `zed-extension/languages/ono/` copies identical (except extension-only
-`injections.scm` / `overrides.scm` / `config.toml`).
+`overrides.scm` / `config.toml`; `injections.scm` may exist in both).
 
 ## Install (dev)
 
-1. Build the compiler:
+1. Ensure a selfhosted compiler seed:
 
 ```bash
 cd /path/to/Ono
-cargo build --release
-export PATH="$PATH:$(pwd)/target/release"
-# optional explicit override:
-# export ONO_LSP_PATH="$(pwd)/target/release/ono"
+export PATH="$PWD/bin:$PATH"
+# optional install to ~/.local/bin:
+./tools/install.ono
+# optional explicit override for GUI Zed:
+# export ONO_LSP_PATH="$(pwd)/bin/ono"
+ono version
 ```
 
 2. In Zed: **Extensions → Install Dev Extension** → select `zed-extension/`.
 
-3. Open a `.ono` file. Highlighting uses Tree-sitter; intelligence uses `ono lsp`.
+3. Open a `.ono` file or an extensionless script whose first line invokes Ono
+   (for example, `#!/usr/bin/env ono`). Highlighting uses Tree-sitter;
+   diagnostics/format use `ono lsp`.
 
 ### Binary discovery order
 
@@ -36,53 +39,59 @@ The extension resolves `ono` as:
 
 1. `ONO_LSP_PATH` (must be an existing file)
 2. `worktree.which("ono")`
-3. `$HOME/.cargo/bin/ono`
-4. Walk up from the worktree root for `target/release/ono` then `target/debug/ono`
+3. `$HOME/.local/bin/ono` (`./tools/install.ono` default)
+4. Walk up from the worktree root for `bin/ono`
 5. `/usr/local/bin/ono`, `/opt/homebrew/bin/ono`
+
+macOS GUI apps often miss shell `PATH`. Prefer launching Zed from a terminal
+(`zed .`), installing to `~/.local/bin`, or setting `ONO_LSP_PATH`.
+
+The extension sets `ONO_STACK_SIZE=268435456` on the language server process
+(unless already set) so larger buffers typecheck reliably.
 
 ## Features
 
 ### Tree-sitter (editor structure)
 
-- Syntax highlighting (keywords refined, constructors in value position, modules,
-  builtins, pipes/calls)
-- Brackets (incl. quotes with rainbow exclude), indents, outline, textobjects, locals
-- Multi-line continuations: leading `|>` / `|?>`, leading-`|` ADT constructors,
-  match arms across newlines (corpus-tested)
+- Syntax highlighting, brackets, indents, outline, textobjects, locals
+- Extensionless shebang-script detection; the shebang is highlighted as a
+  comment and preserved by format document
+- Multi-line continuations (pipes, ADT `|`, match arms) — corpus-tested in
+  `tree-sitter-ono/`
 
 ### LSP (`ono lsp`)
 
-- Diagnostics (typecheck + parse/lex), multi-file via open buffers + on-disk imports
-  (including platform packages under `lib/`)
-- Import schemes: `ono:…` (stdlib), `nodejs:…` (platform), `file:./….ono` (user modules; extension required)
-- Format document (`ono fmt` semantics)
-- **Hover with type-at-position** (locals, params, match bindings, expressions —
-  from the checker, not only top-level decls)
-- Go-to-definition, document symbols
-- Completion (keywords + locals), signature help
-- References, rename (prepare + workspace edits)
-- Code actions (conservative quick-fixes from clear diagnostic hints)
-- Semantic tokens (full document)
-- Document highlight (sibling `return` / `produce` / `if`–`else` chains, identifier reads/writes)
+- **Diagnostics** on open/change (buffer text preferred; else on-disk path)
+- **Format document** (full-document `formatSource`)
+- Hover and definition for declarations, local bindings, constructors, open
+  buffers, imports, and source-backed standard-library modules
+- Scope/type-aware completion, labeled signature help, symbols and highlights
+- Open-workspace references/rename, conservative quick fixes, AST-refined
+  semantic tokens, and versioned cross-file diagnostics
+
+See [ono-lsp.md](./ono-lsp.md) for the capability matrix.
 
 ### After language changes
 
-Prefer the full editor stack (compiler, queries, **grammar parser WASM**, extension):
-
 ```bash
-./scripts/build-all.sh
-# If grammar parser sources changed, also pin the nested repo rev:
-cd tree-sitter-ono && git rev-parse HEAD   # → zed-extension/extension.toml [grammars.ono].rev
+export PATH="$PWD/bin:$PATH"
+./tools/build-all.ono            # compiler + grammar/query + extension WASMs
 # Zed: reinstall dev extension + language server restart
 ```
 
-`build-all` rebuilds `zed-extension/grammars/ono.wasm` (tree-sitter parser). That is
-**not** the same file as `extension.wasm` (Rust LSP bridge). Shipping new queries
-or nodes (e.g. `produce`) without refreshing the parser WASM breaks highlighting.
+`build-all.ono` creates an ignored snapshot repository from the current grammar
+sources and pins `extension.toml` automatically, so committing the nested
+grammar first is not required for local development.
+
+Grammar WASM (`zed-extension/grammars/ono.wasm`) is the Tree-sitter parser —
+**not** `extension.wasm` (Rust LSP bridge). Shipping new queries or nodes
+without refreshing the parser WASM breaks highlighting.
 
 ## Smoke tests
 
 ```bash
+export PATH="$PWD/bin:$PATH"
+
 # Grammar
 cd tree-sitter-ono && npx tree-sitter test
 
@@ -91,24 +100,20 @@ for f in highlights brackets indents locals outline textobjects; do
   diff -q tree-sitter-ono/queries/$f.scm zed-extension/languages/ono/$f.scm
 done
 
-# LSP handshake
-BODY='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}'
-LEN=$(printf %s "$BODY" | wc -c | tr -d ' ')
-printf "Content-Length: %s\r\n\r\n%s" "$LEN" "$BODY" | ono lsp
+# LSP diagnostics gate
+./tools/lsp-smoke.ono ./bin/ono
+./tools/lsp-parity-client.ono ./bin/ono
 
-# Compiler suite (includes LSP unit tests; currently 21 under lsp::)
-cargo test --lib lsp
-cargo test
+# Extension typecheck (optional)
+cd zed-extension && cargo check --target wasm32-wasip2
 ```
 
 ## Known gaps
 
-- Grammar models §2.4 *continuation* (pipes, ADT `|`, match arms) but not
-  Keep-mode *termination* — statement-adjacent forms may parse more liberally
-  than the compiler (see `tree-sitter-ono/grammar.js` header).
-- No debugger or `ono test` runner integration in the editor.
-- Extension grammar `rev` must be bumped after grammar **parser** commits
-  (`cd tree-sitter-ono && git rev-parse HEAD`). Query-only changes live under
-  `languages/ono/` (and should match `tree-sitter-ono/queries/`); reinstall or
-  reload the dev extension after query edits.
+- Grammar models §2.4 *continuation* more liberally than the compiler in some
+  statement-adjacent forms (see `tree-sitter-ono/grammar.js` header).
+- The LSP indexes open buffers and their source-backed imports, not every
+  unrelated file on disk persistently.
+- No debugger or test-runner integration.
+- Extension grammar `rev` must be bumped after grammar **parser** commits.
 - Publishing to the Zed extension gallery is intentionally out of scope for now.

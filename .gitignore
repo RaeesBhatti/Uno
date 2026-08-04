@@ -10,3 +10,13 @@ zed-extension/grammars/
 # Local junk
 libtest_vis.rlib
 output.json
+
+# Local compiler/build output
+dist/
+
+# Editor / OS
+.DS_Store
+.metadata_never_index
+*.swp
+.idea/
+.vscode/

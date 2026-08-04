@@ -1,0 +1,4800 @@
+// POSIX LLVM IR codegen — multi-module amalgamation for selfhost.
+// Links with lib/llvm_rt (C) via clang — no rustc, no V runtime.
+
+import "ono:list"
+import "ono:string"
+import { type Ordering, Less, Equal, Greater } from "ono:core"
+import "posix:fs"
+import "posix:io"
+import "posix:env"
+import "file:./util.ono" as util
+import { type Pred, Yes, No } from "file:./util.ono"
+import { type Span, Span } from "file:./diag.ono"
+import {
+  type Module,
+  type Decl,
+  type Expr,
+  type Param,
+  type Import,
+  type Ctor,
+  type CtorField,
+  type Pattern,
+  type ExternFn,
+  type BinOp,
+  type PipeOp,
+  type UnaOp,
+  DFunction,
+  DLet,
+  DTypeEquation,
+  DTypeSubset,
+  DType,
+  DExtern,
+  DTest,
+  ImpPlain,
+  ImpAlias,
+  ImpNamed,
+  EInt,
+  EFloat,
+  EBool,
+  EStr,
+  ETemplate,
+  EVar,
+  ECall,
+  EBinary,
+  EUnary,
+  EIf,
+  ETernary,
+  EMatch,
+  EBlock,
+  ELet,
+  ELetPattern,
+  ELambda,
+  EList,
+  ERecord,
+  EDict,
+  EField,
+  EOptionalField,
+  EIndex,
+  EPipe,
+  ETry,
+  EAwait,
+  EReturn,
+  EProduce,
+  EPanic,
+  EInspect,
+  CtorNullary,
+  CtorPayload,
+  CtorShape,
+  PWild,
+  PBind,
+  PLitInt,
+  PLitStr,
+  PLitBool,
+  PLitVoid,
+  PCtor,
+  PList,
+  OpAdd,
+  OpSub,
+  OpMul,
+  OpDiv,
+  OpRem,
+  OpEq,
+  OpNe,
+  OpLt,
+  OpLe,
+  OpGt,
+  OpGe,
+  OpAnd,
+  OpOr,
+  OpCoalesce,
+  PipeNormal,
+  PipeOptional,
+  UNeg,
+  UNot,
+} from "file:./ast.ono"
+import "file:./modules.ono" as modules
+import "file:./check.ono" as check
+import { type LoadedModule, LoadedModule } from "file:./modules.ono"
+
+type Alias = Alias(name: String, prefix: String)
+type FnSig = FnSig(mangled: String, params: List<String>)
+type Local = Local(name: String, slot: String)
+type EmitSt = EmitSt(
+  code: String,
+  tmp: Int,
+  strs: List<String>,
+  entryMain: String,
+  hasMain: Pred,
+  /// Locals already allocated in the current function (`%name.addr`).
+  bound: List<String>,
+  /// Lexical name → unique alloca slot, newest binding first.
+  locals: List<Local>,
+  /// Index in `code` right after current function's `entry:\n` (body starts here).
+  /// Used to hoist allocas so they dominate every match/if arm. -1 = none.
+  entryAt: Int,
+  /// Pending entry-block allocas for the current function (flushed on finish).
+  entryAllocas: String,
+  /// Function already emitted `ret` (early `return`); do not emit a second ret.
+  fnDone: Pred,
+  /// Mangled function name → param names (for labeled-arg reorder).
+  sigs: List<FnSig>,
+  /// Deferred lambda defines (appended at module end).
+  pendingFns: String,
+)
+
+function markFnDone(st: EmitSt): EmitSt {
+  return EmitSt(
+    code: st.code,
+    tmp: st.tmp,
+    strs: st.strs,
+    entryMain: st.entryMain,
+    hasMain: st.hasMain,
+    bound: st.bound,
+    locals: st.locals,
+    entryAt: st.entryAt,
+    entryAllocas: st.entryAllocas,
+    fnDone: Yes,
+    sigs: st.sigs,
+    pendingFns: st.pendingFns,
+  )
+}
+
+function clearFnDone(st: EmitSt): EmitSt {
+  return EmitSt(
+    code: st.code,
+    tmp: st.tmp,
+    strs: st.strs,
+    entryMain: st.entryMain,
+    hasMain: st.hasMain,
+    bound: st.bound,
+    locals: st.locals,
+    entryAt: st.entryAt,
+    entryAllocas: st.entryAllocas,
+    fnDone: No,
+    sigs: st.sigs,
+    pendingFns: st.pendingFns,
+  )
+}
+
+function manglePath(path: String): String {
+  return modules.manglePath(path: path)
+}
+
+function resolveFileImport(fromPath: String, importPath: String): String {
+  return modules.resolveFileImport(fromPath: fromPath, importPath: importPath)
+}
+
+/// Single-module emit.
+export function emitModule(module: Module, sourcePath: String): String {
+  let lm = LoadedModule(path: sourcePath, source: "", module: module)
+  return emitProgram(mods: [lm], entryPath: sourcePath)
+}
+
+/// Full program → LLVM IR text.
+export function emitProgram(mods: List<LoadedModule>, entryPath: String): String {
+  let nMods = match list.length(of: mods) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  // Emit modules BEFORE other allocations — gen2 O2 has been observed to lose
+  // list contents if heavy EmitSt work happens first (stack/heap pressure).
+  let st0 = EmitSt(
+    code: "",
+    tmp: 0,
+    strs: [],
+    entryMain: "",
+    hasMain: No,
+    bound: [],
+    locals: [],
+    entryAt: -1,
+    entryAllocas: "",
+    fnDone: No,
+    sigs: [],
+    pendingFns: "",
+  )
+  let stMods = emitAllMods(mods: mods, allMods: mods, entryPath: entryPath, st: st0)
+  // Intern core tags after module bodies so string indices for Less..Drop stay 0..4
+  // only if no prior intern — modules intern many strings first, so resolve by name.
+  let st1 = internCoreTags(st: stMods)
+  let coreAliases = emitCoreCtorAliases(st: st1)
+  let decls = "declare %OnoVal @ono_list_dropLast(%OnoVal)\n"
+    + "declare %OnoVal @ono_result_map(%OnoVal, %OnoVal)\n"
+    + "declare %OnoVal @ono_result_mapErr(%OnoVal, %OnoVal)\n"
+    + "declare void @ono_panic_match(%OnoVal)\n"
+    + "declare void @ono_panic_val(%OnoVal)\n"
+    + "declare %OnoVal @ono_inspect(%OnoVal)\n"
+    + "declare %OnoVal @ono_index_get(%OnoVal, %OnoVal)\n"
+    + "declare %OnoVal @ono_string_utf16Length(%OnoVal)\n"
+    + "declare %OnoVal @ono_string_fromCodePoint(%OnoVal)\n"
+    + "declare %OnoVal @ono_string_utf16ColumnAtUtf8Offset(%OnoVal, %OnoVal)\n"
+    + "declare %OnoVal @ono_string_utf8OffsetAtUtf16Position(%OnoVal, %OnoVal, %OnoVal)\n"
+    + "declare %OnoVal @ono_float_literalIsFinite(%OnoVal)\n"
+    + runtimeDecls(seed: 0)
+    + posixExtendedRuntimeDecls(seed: 0)
+  let strs = emitStrConsts(strs: st1.strs, acc: "", i: 0)
+  let mainFn = if (st1.entryMain == "") {
+    produce manglePath(path: entryPath) + "_ono_main"
+  } else {
+    produce st1.entryMain
+  }
+  let boot = emitMainBoot(entryMangled: mainFn)
+  let codeLen = string.length(of: st1.code)
+  let aliasOut = emitGlobalCtorAliases(mods: mods, acc: "", seen: [], collisions: [])
+  let collHdr = if (match list.length(of: aliasOut.collisions) {
+    Ok(v) => v > 0,
+    Err(_) => false,
+  }) {
+    produce "; ERROR: duplicate global ctor aliases (would silently mis-bind ADTs): "
+      + util.join(parts: aliasOut.collisions, sep: ", ") + "\n"
+  } else {
+    produce ""
+  }
+  return collHdr
+    + "; generated by ono-self (llvm)\n"
+    + "; entry: " + entryPath + "\n"
+    + "; modules: " + util.intToString(n: nMods)
+    + " code_len: " + util.intToString(n: codeLen)
+    + " has_main: " + st1.entryMain + "\n"
+    + "target triple = \"" + hostTargetTriple(seed: 0) + "\"\n\n"
+    + "%OnoVal = type { i64, i64 }\n\n"
+    + decls + "\n"
+    + "@.str.nonex = private unnamed_addr constant [21 x i8] c\"non-exhaustive match\\00\"\n"
+    + strs + "\n"
+    + st1.code + "\n"
+    + st1.pendingFns + "\n"
+    + coreAliases + "\n"
+    + aliasOut.text + "\n"
+    + boot
+}
+
+/// Host triple for clang. Override with `ONO_TARGET_TRIPLE` (no process spawn —
+/// keeps emit pure and fixed-point stable). Default matches bootstrap Macs.
+function hostTargetTriple(seed: Int): String {
+  if (seed < 0) {
+    return "arm64-apple-macosx14.0.0"
+  } else {
+    return match env.get(name: "ONO_TARGET_TRIPLE") {
+      None => "arm64-apple-macosx14.0.0",
+      Some(t) => if (string.length(of: t) > 0) {
+        produce t
+      } else {
+        produce "arm64-apple-macosx14.0.0"
+      },
+    }
+  }
+}
+
+function internCoreTags(st: EmitSt): EmitSt {
+  return internStr(
+    st: internStr(
+      st: internStr(
+        st: internStr(
+          st: internStr(
+            st: internStr(
+              st: internStr(st: st, s: "Less"),
+              s: "Equal",
+            ),
+            s: "Greater",
+          ),
+          s: "Keep",
+        ),
+        s: "Drop",
+      ),
+      s: "Overflow",
+    ),
+    s: "DivisionByZero",
+  )
+}
+
+/// Nullary ADTs from ono:core (not loaded as file: modules).
+/// Prefer fixed indices from internCoreTags; fall back to strId if interning moved.
+function emitCoreCtorAliases(st: EmitSt): String {
+  return coreGet(st: st, name: "Less", fallback: 0)
+    + coreGet(st: st, name: "Equal", fallback: 1)
+    + coreGet(st: st, name: "Greater", fallback: 2)
+    + coreGet(st: st, name: "Keep", fallback: 3)
+    + coreGet(st: st, name: "Drop", fallback: 4)
+    + coreGet(st: st, name: "Overflow", fallback: 5)
+    + coreGet(st: st, name: "DivisionByZero", fallback: 6)
+}
+
+function coreGet(st: EmitSt, name: String, fallback: Int): String {
+  let found = strId(st: st, s: name)
+  let id = if (found < 0) {
+    produce fallback
+  } else {
+    produce found
+  }
+  return coreGetFixed(name: name, id: id)
+}
+
+function coreGetFixed(name: String, id: Int): String {
+  return "define %OnoVal @" + name + "_get() {\nentry:\n"
+    + "  %r = call %OnoVal @ono_v_adt0(ptr @.str." + util.intToString(n: id) + ")\n"
+    + "  ret %OnoVal %r\n}\n\n"
+    + "define %OnoVal @" + name + "() {\nentry:\n"
+    + "  %r = call %OnoVal @" + name + "_get()\n"
+    + "  ret %OnoVal %r\n}\n\n"
+}
+
+function runtimeDecls(seed: Int): String {
+  if (seed < 0) {
+    return ""
+  } else {
+    return "declare %OnoVal @ono_v_unit()\ndeclare %OnoVal @ono_v_int(i64)\ndeclare %OnoVal @ono_v_bool(i1)\ndeclare %OnoVal @ono_v_float(double)\ndeclare %OnoVal @ono_v_float_bits(i64)\ndeclare %OnoVal @ono_v_float_from_str(ptr, i64)\ndeclare %OnoVal @ono_v_str(ptr, i64)\ndeclare %OnoVal @ono_v_none()\ndeclare %OnoVal @ono_v_some(%OnoVal)\ndeclare %OnoVal @ono_v_ok(%OnoVal)\ndeclare %OnoVal @ono_v_err(%OnoVal)\ndeclare i1 @ono_option_is_some(%OnoVal)\ndeclare %OnoVal @ono_option_unwrap(%OnoVal)\ndeclare %OnoVal @ono_option_flatten(%OnoVal)\ndeclare %OnoVal @ono_v_list(ptr, i64)\ndeclare %OnoVal @ono_v_adt0(ptr)\ndeclare %OnoVal @ono_v_adt1(ptr, %OnoVal)\ndeclare %OnoVal @ono_v_rec(ptr, ptr, ptr, i64)\ndeclare %OnoVal @ono_v_fn(ptr, i64)\ndeclare %OnoVal @ono_v_fn_env(ptr, i64, %OnoVal)\ndeclare %OnoVal @ono_apply1(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_apply2(%OnoVal, %OnoVal, %OnoVal)\ndeclare %OnoVal @ono_apply3(%OnoVal, %OnoVal, %OnoVal, %OnoVal)\ndeclare i64 @ono_as_int(%OnoVal)\ndeclare i1 @ono_as_bool(%OnoVal)\ndeclare ptr @ono_as_cstr(%OnoVal)\ndeclare i64 @ono_string_len(%OnoVal)\ndeclare %OnoVal @ono_string_length(%OnoVal)\ndeclare %OnoVal @ono_string_utf8ByteLength(%OnoVal)\ndeclare %OnoVal @ono_string_firstUtf8Byte(%OnoVal)\ndeclare %OnoVal @ono_string_slice(%OnoVal, %OnoVal, %OnoVal)\ndeclare %OnoVal @ono_string_compare(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_string_concat(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_string_add(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_int_toString(%OnoVal)\ndeclare %OnoVal @ono_int_fromString(%OnoVal)\ndeclare %OnoVal @ono_field(%OnoVal, ptr)\ndeclare %OnoVal @ono_optional_field(%OnoVal, ptr)\ndeclare %OnoVal @ono_list_get(%OnoVal, i64)\ndeclare i64 @ono_list_len(%OnoVal)\ndeclare %OnoVal @ono_list_prepend(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_list_append(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_list_drop(%OnoVal, i64)\ndeclare %OnoVal @ono_list_head(%OnoVal)\ndeclare %OnoVal @ono_list_tail(%OnoVal)\ndeclare %OnoVal @ono_list_reverse(%OnoVal)\ndeclare %OnoVal @ono_list_last(%OnoVal)\ndeclare %OnoVal @ono_list_find(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_list_map(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_list_filter(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_list_fold(%OnoVal, %OnoVal, %OnoVal)\ndeclare %OnoVal @ono_list_sort(%OnoVal, %OnoVal)\ndeclare i1 @ono_is_tag(%OnoVal, ptr)\ndeclare %OnoVal @ono_tag_arg(%OnoVal, i64)\ndeclare %OnoVal @ono_rt_add(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_sub(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_mul(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_div(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_rem(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_eq(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_ne(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_lt(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_le(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_gt(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_ge(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_and(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_or(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_rt_not(%OnoVal)\ndeclare %OnoVal @ono_rt_neg(%OnoVal)\ndeclare i32 @ono_main_exit_code(%OnoVal)\ndeclare void @ono_panic(ptr)\ndeclare void @ono_set_argv(i32, ptr)\ndeclare i32 @ono_run_main(ptr)\ndeclare %OnoVal @ono_posix_print(%OnoVal)\ndeclare %OnoVal @ono_posix_eprint(%OnoVal)\ndeclare %OnoVal @ono_posix_write(%OnoVal)\ndeclare %OnoVal @ono_posix_ewrite(%OnoVal)\ndeclare %OnoVal @ono_posix_read_text(%OnoVal)\ndeclare %OnoVal @ono_posix_read_stdin(%OnoVal)\ndeclare %OnoVal @ono_posix_read_lsp_message(%OnoVal)\ndeclare %OnoVal @ono_posix_write_text(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_posix_exists(%OnoVal)\ndeclare %OnoVal @ono_posix_args(%OnoVal)\ndeclare %OnoVal @ono_posix_env_get(%OnoVal)\ndeclare %OnoVal @ono_posix_exit(%OnoVal)\ndeclare %OnoVal @ono_posix_process_run(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_posix_process_run_with_input(%OnoVal, %OnoVal, %OnoVal)\ndeclare %OnoVal @ono_posix_process_run_inherit(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_bytes_empty()\ndeclare %OnoVal @ono_bytes_from_utf8(%OnoVal)\ndeclare %OnoVal @ono_bytes_to_utf8(%OnoVal)\ndeclare %OnoVal @ono_bytes_length(%OnoVal)\ndeclare %OnoVal @ono_bytes_concat(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_dict_empty()\ndeclare %OnoVal @ono_dict_from(%OnoVal)\ndeclare %OnoVal @ono_dict_insert(%OnoVal, %OnoVal, %OnoVal)\ndeclare %OnoVal @ono_dict_get(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_dict_to_list(%OnoVal)\ndeclare %OnoVal @ono_json_parse(%OnoVal)\ndeclare %OnoVal @ono_json_stringify(%OnoVal)\ndeclare %OnoVal @ono_json_string(%OnoVal)\ndeclare %OnoVal @ono_json_int(%OnoVal)\ndeclare %OnoVal @ono_json_bool(%OnoVal)\ndeclare %OnoVal @ono_json_null(%OnoVal)\ndeclare %OnoVal @ono_json_array(%OnoVal)\ndeclare %OnoVal @ono_json_object(%OnoVal)\ndeclare %OnoVal @ono_json_get(%OnoVal, %OnoVal)\ndeclare %OnoVal @ono_json_as_string(%OnoVal)\ndeclare %OnoVal @ono_json_as_int(%OnoVal)\ndeclare %OnoVal @ono_json_as_list(%OnoVal)\n"
+  }
+}
+
+function posixExtendedRuntimeDecls(seed: Int): String {
+  if (seed == 0) {
+    return "declare %OnoVal @ono_posix_read_bytes(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_write_bytes(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_path_from_string(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_path_display(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_path_join(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_path_current_directory(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_open_read(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_create_write(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_append_write(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_read(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_write(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_close(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_read_bytes_bounded(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_read_text_bounded(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_run_bounded(%OnoVal, %OnoVal, %OnoVal, %OnoVal, %OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_stream_pipe(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_stream_duplicate_read(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_stream_duplicate_write(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_stream_read(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_stream_write(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_stream_close(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_stream_wait(%OnoVal, %OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_into_read_stream(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_fs_into_write_stream(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_program_search(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_argument(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_environment_variable(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_spawn(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_wait(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_signal(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_detach(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_process_run_request(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_abort(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_clock_unix_milliseconds(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_clock_monotonic_milliseconds(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_clock_sleep_milliseconds(%OnoVal)\n"
+      + "declare %OnoVal @ono_posix_random_bytes(%OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_slice(%OnoVal, %OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_get(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_from_int_list(%OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_to_int_list(%OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_u8(%OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_i32_be(%OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_i16_be(%OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_read_i32_be(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_read_i16_be(%OnoVal, %OnoVal)\n"
+      + "declare %OnoVal @ono_bytes_read_u8(%OnoVal, %OnoVal)\n"
+  } else {
+    return ""
+  }
+}
+
+/// Unprefixed ctor wrappers so cross-module uses resolve (same role as emit_native aliases).
+/// Walk modules last→first so the entry module wins name collisions (deps load first).
+/// Duplicate names after the first are recorded in `collisions` (fail-loud at emitProgram).
+type CtorAliasOut = CtorAliasOut(text: String, collisions: List<String>)
+type AliasAcc = AliasAcc(acc: String, seen: List<String>, collisions: List<String>)
+
+function emitGlobalCtorAliases(
+  mods: List<LoadedModule>,
+  acc: String,
+  seen: List<String>,
+  collisions: List<String>,
+): CtorAliasOut {
+  let r = emitGlobalCtorAliasesRev(
+    mods: list.reverse(of: mods),
+    acc: acc,
+    seen: seen,
+    collisions: collisions,
+  )
+  return CtorAliasOut(text: r.acc, collisions: r.collisions)
+}
+
+function emitGlobalCtorAliasesRev(
+  mods: List<LoadedModule>,
+  acc: String,
+  seen: List<String>,
+  collisions: List<String>,
+): AliasAcc {
+  return match mods {
+    [] => AliasAcc(acc: acc, seen: seen, collisions: collisions),
+    [m, ...rest] => {
+      let prefix = manglePath(path: m.path)
+      let r = emitModCtorAliases(
+        decls: m.module.decls,
+        prefix: prefix,
+        acc: acc,
+        seen: seen,
+        collisions: collisions,
+      )
+      produce emitGlobalCtorAliasesRev(
+        mods: rest,
+        acc: r.acc,
+        seen: r.seen,
+        collisions: r.collisions,
+      )
+    },
+  }
+}
+
+function emitModCtorAliases(
+  decls: List<Decl>,
+  prefix: String,
+  acc: String,
+  seen: List<String>,
+  collisions: List<String>,
+): AliasAcc {
+  return match decls {
+    [] => AliasAcc(acc: acc, seen: seen, collisions: collisions),
+    [d, ...rest] => match d {
+      DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => emitModCtorAliases(
+        decls: rest,
+        prefix: prefix,
+        acc: acc,
+        seen: seen,
+        collisions: collisions,
+      ),
+      DTypeSubset(name: _, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) =>
+        emitModCtorAliases(
+          decls: rest,
+          prefix: prefix,
+          acc: acc,
+          seen: seen,
+          collisions: collisions,
+        ),
+      DType(name: _, linear: _, generics: _, ctors: ctors, exported: _, span: _) => {
+        let r = emitCtorAliasList(
+          ctors: ctors,
+          prefix: prefix,
+          acc: acc,
+          seen: seen,
+          collisions: collisions,
+        )
+        produce emitModCtorAliases(
+          decls: rest,
+          prefix: prefix,
+          acc: r.acc,
+          seen: r.seen,
+          collisions: r.collisions,
+        )
+      },
+      _ => emitModCtorAliases(
+        decls: rest,
+        prefix: prefix,
+        acc: acc,
+        seen: seen,
+        collisions: collisions,
+      ),
+    },
+  }
+}
+
+function nameInList(name: String, xs: List<String>): Pred {
+  return match xs {
+    [] => No,
+    [x, ...rest] => if (x == name) {
+      produce Yes
+    } else {
+      produce nameInList(name: name, xs: rest)
+    },
+  }
+}
+
+function emitCtorAliasList(
+  ctors: List<Ctor>,
+  prefix: String,
+  acc: String,
+  seen: List<String>,
+  collisions: List<String>,
+): AliasAcc {
+  return match ctors {
+    [] => AliasAcc(acc: acc, seen: seen, collisions: collisions),
+    [c, ...rest] => {
+      let name = match c {
+        CtorNullary(name: n) => n,
+        CtorPayload(name: n, ty: _) => n,
+        CtorShape(name: n, fields: _) => n,
+      }
+      if (nameInList(name: name, xs: seen) == Yes) {
+        // Fail-loud record — do not silently drop (historical ExprR footgun).
+        produce emitCtorAliasList(
+          ctors: rest,
+          prefix: prefix,
+          acc: acc,
+          seen: seen,
+          collisions: list.append(item: name, onto: collisions),
+        )
+      } else {
+        let piece = match c {
+          CtorNullary(name: n) =>
+            "define %OnoVal @" + n + "_get() {\nentry:\n"
+              + "  %r = call %OnoVal @" + prefix + "_" + n + "_get()\n"
+              + "  ret %OnoVal %r\n}\n\n"
+              + "define %OnoVal @" + n + "() {\nentry:\n"
+              + "  %r = call %OnoVal @" + prefix + "_" + n + "_get()\n"
+              + "  ret %OnoVal %r\n}\n\n",
+          CtorPayload(name: n, ty: _) =>
+            "define %OnoVal @" + n + "(%OnoVal %a0) {\nentry:\n"
+              + "  %r = call %OnoVal @" + prefix + "_" + n + "(%OnoVal %a0)\n"
+              + "  ret %OnoVal %r\n}\n\n",
+          CtorShape(name: n, fields: fields) => {
+            let names = fieldNames(fields: fields, acc: [])
+            let ar = match list.length(of: names) {
+              Ok(v) => v,
+              Err(_) => 0,
+            }
+            let params = shapeParams(n: ar, i: 0, acc: "")
+            let args = shapeArgs(n: ar, i: 0, acc: "")
+            produce "define %OnoVal @" + n + "(" + params + ") {\nentry:\n"
+              + "  %r = call %OnoVal @" + prefix + "_" + n + "(" + args + ")\n"
+              + "  ret %OnoVal %r\n}\n\n"
+          },
+        }
+        produce emitCtorAliasList(
+          ctors: rest,
+          prefix: prefix,
+          acc: acc + piece,
+          seen: list.append(item: name, onto: seen),
+          collisions: collisions,
+        )
+      }
+    },
+  }
+}
+
+function shapeArgs(n: Int, i: Int, acc: String): String {
+  if (!(i < n)) {
+    return acc
+  } else {
+    let piece = "%OnoVal %a" + util.intToString(n: i)
+    let next = if (acc == "") {
+      produce piece
+    } else {
+      produce acc + ", " + piece
+    }
+    return shapeArgs(
+      n: n,
+      i: match i + 1 {
+        Ok(v) => v,
+        Err(_) => i,
+      },
+      acc: next,
+    )
+  }
+}
+
+
+function emitMainBoot(entryMangled: String): String {
+  return "\ndefine i32 @main(i32 %argc, ptr %argv) {\n"
+    + "  call void @ono_set_argv(i32 %argc, ptr %argv)\n"
+    + "  %c = call i32 @ono_run_main(ptr @" + entryMangled + ")\n"
+    + "  ret i32 %c\n"
+    + "}\n"
+}
+
+function emitStrConsts(strs: List<String>, acc: String, i: Int): String {
+  return match list.head(of: strs) {
+    None => acc,
+    Some(s) => {
+      let rest = match list.tail(of: strs) {
+        None => [],
+        Some(xs) => xs,
+      }
+      // LLVM array size is UTF-8 bytes + NUL (must match host emit.rs).
+      let blen = string.utf8ByteLength(of: s)
+      let n = match blen + 1 {
+        Ok(v) => v,
+        Err(_) => 1,
+      }
+      let esc = escapeLlvmStr(s: s)
+      let line = "@.str." + util.intToString(n: i) + " = private unnamed_addr constant ["
+        + util.intToString(n: n) + " x i8] c\"" + esc + "\\00\"\n"
+      produce emitStrConsts(
+        strs: rest,
+        acc: acc + line,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+      )
+    },
+  }
+}
+
+function escapeLlvmStr(s: String): String {
+  return escapeLlvmGo(rest: s, acc: "")
+}
+
+/// LLVM IR string constants: printable ASCII as-is; `\`, `"`, and controls as `\XX` hex.
+/// Must match host `src/llvm/emit.rs` — `\"` / `\\` are not valid LLVM escapes here.
+function escapeLlvmGo(rest: String, acc: String): String {
+  let n = string.length(of: rest)
+  if (n == 0) {
+    return acc
+  } else {
+    let ch = util.charAt(s: rest, i: 0)
+    let more = string.slice(of: rest, from: 1, to: n)
+    let byte = string.firstUtf8Byte(of: ch)
+    let piece = if (ch == "\\") {
+      produce "\\5C"
+    } else if (ch == "\"") {
+      produce "\\22"
+    } else if (byte >= 0 && byte < 32) {
+      produce llvmC0Escape(byte: byte)
+    } else {
+      produce ch
+    }
+    return escapeLlvmGo(rest: more, acc: acc + piece)
+  }
+}
+
+function llvmC0Escape(byte: Int): String {
+  if (byte < 16) {
+    return "\\0" + llvmHexDigit(n: byte)
+  } else {
+    return "\\1" + llvmHexDigit(n: match byte - 16 { Ok(value) => value, Err(_) => 0 })
+  }
+}
+
+function llvmHexDigit(n: Int): String {
+  return match n {
+    0 => "0", 1 => "1", 2 => "2", 3 => "3",
+    4 => "4", 5 => "5", 6 => "6", 7 => "7",
+    8 => "8", 9 => "9", 10 => "A", 11 => "B",
+    12 => "C", 13 => "D", 14 => "E", 15 => "F",
+    _ => "0",
+  }
+}
+
+function internStr(st: EmitSt, s: String): EmitSt {
+  let idx = findStr(strs: st.strs, s: s, i: 0)
+  if (idx >= 0) {
+    return st
+  } else {
+    return EmitSt(
+      code: st.code,
+      tmp: st.tmp,
+      strs: list.append(item: s, onto: st.strs),
+      entryMain: st.entryMain,
+      hasMain: st.hasMain,
+      bound: st.bound,
+      locals: st.locals,
+      entryAt: st.entryAt,
+      entryAllocas: st.entryAllocas,
+      fnDone: st.fnDone,
+      sigs: st.sigs,
+      pendingFns: st.pendingFns,
+    )
+  }
+}
+
+function findStr(strs: List<String>, s: String, i: Int): Int {
+  // head/tail — avoid list-pattern match on long intern tables under LLVM.
+  return match list.head(of: strs) {
+    None => -1,
+    Some(h) => if (h == s) {
+      produce i
+    } else {
+      let rest = match list.tail(of: strs) {
+        None => [],
+        Some(xs) => xs,
+      }
+      produce findStr(
+        strs: rest,
+        s: s,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+      )
+    },
+  }
+}
+
+function strId(st: EmitSt, s: String): Int {
+  return findStr(strs: st.strs, s: s, i: 0)
+}
+
+function fresh(st: EmitSt): EmitSt {
+  return EmitSt(
+    code: st.code,
+    tmp: match st.tmp + 1 {
+      Ok(v) => v,
+      Err(_) => st.tmp,
+    },
+    strs: st.strs,
+    entryMain: st.entryMain,
+    hasMain: st.hasMain,
+    bound: st.bound,
+    locals: st.locals,
+    entryAt: st.entryAt,
+    entryAllocas: st.entryAllocas,
+    fnDone: st.fnDone,
+    sigs: st.sigs,
+    pendingFns: st.pendingFns,
+  )
+}
+
+/// Allocate a unique entry-block slot for every lexical binding. Reusing a
+/// name-derived slot made `Some(path)` overwrite an outer `path`, and bindings
+/// from one match arm leaked into later arms. The newest mapping is resolved
+/// first and scope exits restore the prior mapping list.
+function bindLocal(st: EmitSt, name: String, val: String): EmitSt {
+  let id = rsIdent(name: name)
+  let slot = "%" + id + ".addr." + util.intToString(n: st.tmp)
+  let st1 = fresh(st: st)
+  let bound2 = if (nameInList(name: id, xs: st.bound) == Yes) {
+    produce st.bound
+  } else {
+    produce list.append(item: id, onto: st.bound)
+  }
+  let st2 = EmitSt(
+    code: st1.code,
+    tmp: st1.tmp,
+    strs: st1.strs,
+    entryMain: st1.entryMain,
+    hasMain: st1.hasMain,
+    bound: bound2,
+    locals: list.prepend(item: Local(name: id, slot: slot), onto: st1.locals),
+    entryAt: st1.entryAt,
+    entryAllocas: st1.entryAllocas + "  " + slot + " = alloca %OnoVal\n",
+    fnDone: st1.fnDone,
+    sigs: st1.sigs,
+    pendingFns: st1.pendingFns,
+  )
+  return appendCode(st: st2, line: "  store %OnoVal " + val + ", ptr " + slot + "\n")
+}
+
+function restoreLocals(st: EmitSt, locals: List<Local>): EmitSt {
+  return EmitSt(
+    code: st.code,
+    tmp: st.tmp,
+    strs: st.strs,
+    entryMain: st.entryMain,
+    hasMain: st.hasMain,
+    bound: st.bound,
+    locals: locals,
+    entryAt: st.entryAt,
+    entryAllocas: st.entryAllocas,
+    fnDone: st.fnDone,
+    sigs: st.sigs,
+    pendingFns: st.pendingFns,
+  )
+}
+
+function lookupLocalSlot(locals: List<Local>, name: String): Option<String> {
+  return match locals {
+    [] => None,
+    [local, ...rest] => if (local.name == name) {
+      produce Some(local.slot)
+    } else {
+      produce lookupLocalSlot(locals: rest, name: name)
+    },
+  }
+}
+
+/// Splice pending entry allocas after `entryAt` and clear the buffer.
+function flushEntryAllocas(st: EmitSt): EmitSt {
+  if (st.entryAllocas == "" || st.entryAt < 0) {
+    return EmitSt(
+      code: st.code,
+      tmp: st.tmp,
+      strs: st.strs,
+      entryMain: st.entryMain,
+      hasMain: st.hasMain,
+      bound: st.bound,
+      locals: st.locals,
+      entryAt: -1,
+      entryAllocas: "",
+      fnDone: st.fnDone,
+      sigs: st.sigs,
+      pendingFns: st.pendingFns,
+    )
+  } else {
+    let before = string.slice(of: st.code, from: 0, to: st.entryAt)
+    let rest = string.slice(
+      of: st.code,
+      from: st.entryAt,
+      to: string.length(of: st.code),
+    )
+    return EmitSt(
+      code: before + st.entryAllocas + rest,
+      tmp: st.tmp,
+      strs: st.strs,
+      entryMain: st.entryMain,
+      hasMain: st.hasMain,
+      bound: st.bound,
+      locals: st.locals,
+      entryAt: -1,
+      entryAllocas: "",
+      fnDone: st.fnDone,
+      sigs: st.sigs,
+      pendingFns: st.pendingFns,
+    )
+  }
+}
+
+function tmpName(st: EmitSt): String {
+  return "%t" + util.intToString(n: st.tmp)
+}
+
+function appendCode(st: EmitSt, line: String): EmitSt {
+  return EmitSt(
+    code: st.code + line,
+    tmp: st.tmp,
+    strs: st.strs,
+    entryMain: st.entryMain,
+    hasMain: st.hasMain,
+    bound: st.bound,
+    locals: st.locals,
+    entryAt: st.entryAt,
+    entryAllocas: st.entryAllocas,
+    fnDone: st.fnDone,
+    sigs: st.sigs,
+    pendingFns: st.pendingFns,
+  )
+}
+
+function rsIdent(name: String): String {
+  let kws = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn",
+    "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
+    "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "main", "box", "try", "yield",
+    "field", "call", "args",
+  ]
+  return rsIdentGo(name: name, kws: kws)
+}
+
+function rsIdentGo(name: String, kws: List<String>): String {
+  return match kws {
+    [] => name,
+    [k, ...rest] => if (name == k) {
+      produce "ono_" + name
+    } else {
+      produce rsIdentGo(name: name, kws: rest)
+    },
+  }
+}
+
+function emitAllMods(
+  mods: List<LoadedModule>,
+  allMods: List<LoadedModule>,
+  entryPath: String,
+  st: EmitSt,
+): EmitSt {
+  // Walk via last + reverse/tail (checkPath already uses list.last successfully).
+  return match list.last(of: mods) {
+    None => {
+      produce appendCode(st: st, line: "; emitAllMods: empty\n")
+    },
+    Some(m) => {
+      // dropLast without pure pattern match: reverse, drop head, reverse.
+      let rev = list.reverse(of: mods)
+      let rest = match list.tail(of: rev) {
+        None => [],
+        Some(xs) => list.reverse(of: xs),
+      }
+      let lowered = check.lowerModuleForCodegenWithImports(
+        module: m.module,
+        functions: modules.importedFunctionsFor(
+          imports: m.module.imports,
+          fromPath: m.path,
+          loaded: allMods,
+        ),
+      )
+      let prefix = manglePath(path: m.path)
+      let aliases = buildAliases(imports: lowered.imports, fromPath: m.path)
+      // Emit rest first (deps), then this module.
+      let stRest = emitAllMods(
+        mods: rest,
+        allMods: allMods,
+        entryPath: entryPath,
+        st: st,
+      )
+      let st1 = emitTypeHelpers(decls: lowered.decls, prefix: prefix, st: stRest)
+      // Pre-register all function param labels so forward/cross-ref labeled
+      // calls reorder correctly (bodies still emit in source order).
+      let st1b = registerFnSigs(decls: lowered.decls, prefix: prefix, st: st1)
+      let st2 = emitDecls(
+        decls: lowered.decls,
+        prefix: prefix,
+        aliases: aliases,
+        entryPath: entryPath,
+        modPath: m.path,
+        st: st1b,
+      )
+      produce st2
+    },
+  }
+}
+
+function buildAliases(imports: List<Import>, fromPath: String): List<Alias> {
+  return buildAliasesGo(imports: imports, fromPath: fromPath, acc: [])
+}
+
+function buildAliasesGo(
+  imports: List<Import>,
+  fromPath: String,
+  acc: List<Alias>,
+): List<Alias> {
+  return match imports {
+    [] => acc,
+    [imp, ...rest] => {
+      let path = match imp {
+        ImpPlain(path: p, span: _) => p,
+        ImpAlias(path: p, name: _, span: _) => p,
+        ImpNamed(path: p, items: _, span: _) => p,
+      }
+      let alias = match imp {
+        ImpPlain(path: p, span: _) => moduleAliasFromPath(path: p),
+        ImpAlias(path: _, name: n, span: _) => n,
+        ImpNamed(path: p, items: _, span: _) => modules.protocolModuleAlias(importPath: p),
+      }
+      if (util.startsWith(s: path, prefix: "file:") == Yes) {
+        let resolved = resolveFileImport(fromPath: fromPath, importPath: path)
+        let pref = manglePath(path: resolved)
+        produce buildAliasesGo(
+          imports: rest,
+          fromPath: fromPath,
+          acc: list.append(item: Alias(name: alias, prefix: pref), onto: acc),
+        )
+      } else if (util.startsWith(s: path, prefix: "ono:") == Yes) {
+        let name = string.slice(of: path, from: 4, to: string.length(of: path))
+        let pref = match fs.exists(path: "lib/runtime/std/ono/" + name + ".mjs") {
+          Some(_) => "ono_" + name,
+          None => manglePath(path: "lib/std/ono/" + name + ".ono"),
+        }
+        produce buildAliasesGo(
+          imports: rest,
+          fromPath: fromPath,
+          acc: list.append(item: Alias(name: alias, prefix: pref), onto: acc),
+        )
+      } else if (util.startsWith(s: path, prefix: "posix:") == Yes) {
+        let name = string.slice(of: path, from: 6, to: string.length(of: path))
+        let pref = manglePath(path: "lib/std/posix/" + name + ".ono")
+        produce buildAliasesGo(
+          imports: rest,
+          fromPath: fromPath,
+          acc: list.append(item: Alias(name: alias, prefix: pref), onto: acc),
+        )
+      } else {
+        produce buildAliasesGo(imports: rest, fromPath: fromPath, acc: acc)
+      }
+    },
+  }
+}
+
+function moduleAliasFromPath(path: String): String {
+  let n = string.length(of: path)
+  let cut = lastSep(path: path, i: 0, last: 0)
+  let base = string.slice(of: path, from: cut, to: n)
+  if (util.endsWith(s: base, suffix: ".ono") == Yes) {
+    let m = string.length(of: base)
+    return string.slice(of: base, from: 0, to: match m - 4 {
+      Ok(v) => v,
+      Err(_) => m,
+    })
+  } else {
+    return base
+  }
+}
+
+function lastSep(path: String, i: Int, last: Int): Int {
+  let n = string.length(of: path)
+  if (!(i < n)) {
+    return last
+  } else {
+    let ch = util.charAt(s: path, i: i)
+    let i2 = match i + 1 {
+      Ok(v) => v,
+      Err(_) => i,
+    }
+    if (ch == "/" || ch == ":") {
+      return lastSep(path: path, i: i2, last: i2)
+    } else {
+      return lastSep(path: path, i: i2, last: last)
+    }
+  }
+}
+
+function lookupAlias(aliases: List<Alias>, name: String): Option<String> {
+  return match aliases {
+    [] => None,
+    [a, ...rest] => if (a.name == name) {
+      produce Some(a.prefix)
+    } else {
+      produce lookupAlias(aliases: rest, name: name)
+    },
+  }
+}
+
+function emitTypeHelpers(decls: List<Decl>, prefix: String, st: EmitSt): EmitSt {
+  return match list.last(of: decls) {
+    None => st,
+    Some(d) => {
+      let rev = list.reverse(of: decls)
+      let rest = match list.tail(of: rev) {
+        None => [],
+        Some(xs) => list.reverse(of: xs),
+      }
+      let st0 = emitTypeHelpers(decls: rest, prefix: prefix, st: st)
+      produce emitTypeHelper(d: d, prefix: prefix, st: st0)
+    },
+  }
+}
+
+function emitTypeHelper(d: Decl, prefix: String, st: EmitSt): EmitSt {
+  return match d {
+    DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => st,
+    DTypeSubset(name: _, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) => st,
+    DType(name: _, linear: _, generics: _, ctors: ctors, exported: _, span: _) => emitCtors(ctors: ctors, prefix: prefix, st: st),
+    _ => st,
+  }
+}
+
+function emitCtors(ctors: List<Ctor>, prefix: String, st: EmitSt): EmitSt {
+  return match list.last(of: ctors) {
+    None => st,
+    Some(c) => {
+      let rev = list.reverse(of: ctors)
+      let rest = match list.tail(of: rev) {
+        None => [],
+        Some(xs) => list.reverse(of: xs),
+      }
+      let st0 = emitCtors(ctors: rest, prefix: prefix, st: st)
+      produce emitCtor(c: c, prefix: prefix, st: st0)
+    },
+  }
+}
+
+function emitCtor(c: Ctor, prefix: String, st: EmitSt): EmitSt {
+  return match c {
+    CtorNullary(name: name) => {
+      let st1 = internStr(st: st, s: name)
+      let id = strId(st: st1, s: name)
+      let get = "define %OnoVal @" + prefix + "_" + name + "_get() {\n"
+        + "entry:\n"
+        + "  %r = call %OnoVal @ono_v_adt0(ptr @.str." + util.intToString(n: id) + ")\n"
+        + "  ret %OnoVal %r\n}\n\n"
+      let fn = "define %OnoVal @" + prefix + "_" + name + "() {\n"
+        + "entry:\n"
+        + "  %r = call %OnoVal @" + prefix + "_" + name + "_get()\n"
+        + "  ret %OnoVal %r\n}\n\n"
+      produce appendCode(st: st1, line: get + fn)
+    },
+    CtorPayload(name: name, ty: _) => {
+      let st1 = internStr(st: st, s: name)
+      let id = strId(st: st1, s: name)
+      let fn = "define %OnoVal @" + prefix + "_" + name + "(%OnoVal %a0) {\n"
+        + "entry:\n"
+        + "  %r = call %OnoVal @ono_v_adt1(ptr @.str." + util.intToString(n: id)
+        + ", %OnoVal %a0)\n"
+        + "  ret %OnoVal %r\n}\n\n"
+      produce appendCode(st: st1, line: fn)
+    },
+    CtorShape(name: name, fields: fields) => {
+      let st1 = internStr(st: st, s: name)
+      let names = fieldNames(fields: fields, acc: [])
+      let n = match list.length(of: names) {
+        Ok(v) => v,
+        Err(_) => 0,
+      }
+      let st2 = internFieldNames(names: names, st: st1)
+      // Register field labels under module-prefixed and bare names so labeled
+      // ctor calls reorder even across modules (unprefixed global alias).
+      let st2a = registerSig(st: st2, mangled: prefix + "_" + name, params: names)
+      let st2b = registerSig(st: st2a, mangled: name, params: names)
+      let params = shapeParams(n: n, i: 0, acc: "")
+      let stores = shapeStores(names: names, st: st2b, i: 0, acc: "", n: n)
+      let id = strId(st: st2b, s: name)
+      let fn = "define %OnoVal @" + prefix + "_" + name + "(" + params + ") {\n"
+        + "entry:\n"
+        + "  %keys = alloca [" + util.intToString(n: n) + " x ptr]\n"
+        + "  %vals = alloca [" + util.intToString(n: n) + " x %OnoVal]\n"
+        + stores
+        + "  %r = call %OnoVal @ono_v_rec(ptr @.str." + util.intToString(n: id)
+        + ", ptr %keys, ptr %vals, i64 " + util.intToString(n: n) + ")\n"
+        + "  ret %OnoVal %r\n}\n\n"
+      produce appendCode(st: st2b, line: fn)
+    },
+  }
+}
+
+function fieldNames(fields: List<CtorField>, acc: List<String>): List<String> {
+  return match fields {
+    [] => acc,
+    [f, ...rest] => fieldNames(fields: rest, acc: list.append(item: f.name, onto: acc)),
+  }
+}
+
+function internFieldNames(names: List<String>, st: EmitSt): EmitSt {
+  return match names {
+    [] => st,
+    [n, ...rest] => internFieldNames(names: rest, st: internStr(st: st, s: n)),
+  }
+}
+
+function shapeParams(n: Int, i: Int, acc: String): String {
+  if (!(i < n)) {
+    return acc
+  } else {
+    let piece = "%OnoVal %a" + util.intToString(n: i)
+    let next = if (acc == "") {
+      produce piece
+    } else {
+      produce acc + ", " + piece
+    }
+    return shapeParams(
+      n: n,
+      i: match i + 1 {
+        Ok(v) => v,
+        Err(_) => i,
+      },
+      acc: next,
+    )
+  }
+}
+
+function shapeStores(
+  names: List<String>,
+  st: EmitSt,
+  i: Int,
+  acc: String,
+  n: Int,
+): String {
+  return match names {
+    [] => acc,
+    [name, ...rest] => {
+      let id = strId(st: st, s: name)
+      let nn = util.intToString(n: n)
+      let ii = util.intToString(n: i)
+      let piece = "  %kp" + ii + " = getelementptr [" + nn + " x ptr], ptr %keys, i64 0, i64 "
+        + ii + "\n"
+        + "  store ptr @.str." + util.intToString(n: id) + ", ptr %kp" + ii + "\n"
+        + "  %vp" + ii + " = getelementptr [" + nn + " x %OnoVal], ptr %vals, i64 0, i64 "
+        + ii + "\n"
+        + "  store %OnoVal %a" + ii + ", ptr %vp" + ii + "\n"
+      produce shapeStores(
+        names: rest,
+        st: st,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+        acc: acc + piece,
+        n: n,
+      )
+    },
+  }
+}
+
+function emitDecls(
+  decls: List<Decl>,
+  prefix: String,
+  aliases: List<Alias>,
+  entryPath: String,
+  modPath: String,
+  st: EmitSt,
+): EmitSt {
+  return match list.last(of: decls) {
+    None => st,
+    Some(d) => {
+      let rev = list.reverse(of: decls)
+      let rest = match list.tail(of: rev) {
+        None => [],
+        Some(xs) => list.reverse(of: xs),
+      }
+      let st0 = emitDecls(
+        decls: rest,
+        prefix: prefix,
+        aliases: aliases,
+        entryPath: entryPath,
+        modPath: modPath,
+        st: st,
+      )
+      produce emitDecl(
+        d: d,
+        prefix: prefix,
+        aliases: aliases,
+        entryPath: entryPath,
+        modPath: modPath,
+        st: st0,
+      )
+    },
+  }
+}
+
+function emitDecl(
+  d: Decl,
+  prefix: String,
+  aliases: List<Alias>,
+  entryPath: String,
+  modPath: String,
+  st: EmitSt,
+): EmitSt {
+  return match d {
+    DFunction(name: name, generics: _, params: params, ret: _, body: body, exported: _, isAsync: _, span: _) => {
+      let mangled = if (name == "main") {
+        produce prefix + "_ono_main"
+      } else {
+        produce prefix + "_" + rsIdent(name: name)
+      }
+      let st1 = if (name == "main" && modPath == entryPath) {
+        produce EmitSt(
+          code: st.code,
+          tmp: st.tmp,
+          strs: st.strs,
+          entryMain: mangled,
+          hasMain: Yes,
+          bound: st.bound,
+          locals: st.locals,
+          entryAt: st.entryAt,
+          entryAllocas: st.entryAllocas,
+          fnDone: st.fnDone,
+          sigs: st.sigs,
+          pendingFns: st.pendingFns,
+        )
+      } else if (name == "main" && st.entryMain == "") {
+        produce EmitSt(
+          code: st.code,
+          tmp: st.tmp,
+          strs: st.strs,
+          entryMain: mangled,
+          hasMain: Yes,
+          bound: st.bound,
+          locals: st.locals,
+          entryAt: st.entryAt,
+          entryAllocas: st.entryAllocas,
+          fnDone: st.fnDone,
+          sigs: st.sigs,
+          pendingFns: st.pendingFns,
+        )
+      } else {
+        produce st
+      }
+      // FnSig already registered in registerFnSigs (pre-pass).
+      let paramList = emitParamList(params: params, i: 0, acc: "")
+      let header = "define %OnoVal @" + mangled + "(" + paramList + ") {\nentry:\n"
+        + "  %zero_val = call %OnoVal @ono_v_unit()\n"
+      // entryAt = position after header so pending allocas splice in before body.
+      let codeWithHeader = st1.code + header
+      let stEntry = EmitSt(
+        code: codeWithHeader,
+        tmp: 0,
+        strs: st1.strs,
+        entryMain: st1.entryMain,
+        hasMain: st1.hasMain,
+        bound: [],
+        locals: [],
+        entryAt: string.length(of: codeWithHeader),
+        entryAllocas: "",
+        fnDone: No,
+        sigs: st1.sigs,
+        pendingFns: st1.pendingFns,
+      )
+      let st2 = emitParamBindsSt(params: params, i: 0, st: stEntry)
+      let br = emitBlock(items: body, prefix: prefix, aliases: aliases, st: st2)
+      let closed = if (br.st.fnDone == Yes) {
+        // Early `return` already emitted `ret`.
+        produce appendCode(st: br.st, line: "}\n\n")
+      } else {
+        produce appendCode(st: br.st, line: "  ret %OnoVal " + br.val + "\n}\n\n")
+      }
+      produce flushEntryAllocas(st: closed)
+    },
+    DLet(name: name, linear: _, ty: _, value: value, exported: _, span: _) => {
+      let mangled = prefix + "_get_" + rsIdent(name: name)
+      let header = "define %OnoVal @" + mangled + "() {\nentry:\n"
+        + "  %zero_val = call %OnoVal @ono_v_unit()\n"
+      let codeWithHeader = st.code + header
+      let st1 = EmitSt(
+        code: codeWithHeader,
+        tmp: 0,
+        strs: st.strs,
+        entryMain: st.entryMain,
+        hasMain: st.hasMain,
+        bound: [],
+        locals: [],
+        entryAt: string.length(of: codeWithHeader),
+        entryAllocas: "",
+        fnDone: No,
+        sigs: st.sigs,
+        pendingFns: st.pendingFns,
+      )
+      let er = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st1)
+      let closed = if (er.st.fnDone == Yes) {
+        produce appendCode(st: er.st, line: "}\n\n")
+      } else {
+        produce appendCode(st: er.st, line: "  ret %OnoVal " + er.val + "\n}\n\n")
+      }
+      produce flushEntryAllocas(st: closed)
+    },
+    DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => st,
+    DTypeSubset(name: _, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) => st,
+    DType(name: _, linear: _, generics: _, ctors: _, exported: _, span: _) => st,
+    DExtern(path: path, fns: fns, span: _) => emitExternAdapters(
+      path: path,
+      fns: fns,
+      prefix: prefix,
+      st: st,
+    ),
+    DTest(name: _, body: _, span: _) => st,
+  }
+}
+
+function paramNames(params: List<Param>, acc: List<String>): List<String> {
+  return match params {
+    [] => acc,
+    [p, ...rest] => paramNames(
+      params: rest,
+      acc: list.append(item: p.name, onto: acc),
+    ),
+  }
+}
+
+/// Emit module-local adapters for the trusted POSIX ABI. Calls inside the
+/// source-backed POSIX module then resolve like ordinary local functions;
+/// they are never selected merely because a user function happens to be named
+/// `print`, `write`, or `run`.
+function emitExternAdapters(
+  path: String,
+  fns: List<ExternFn>,
+  prefix: String,
+  st: EmitSt,
+): EmitSt {
+  return match fns {
+    [] => st,
+    [f, ...rest] => {
+      let symbol = posixExternSymbol(path: path, foreign: f.foreign)
+      let next = if (symbol == "") {
+        // JavaScript/file externs belong to their platform emitter. POSIX
+        // runtime externs must be registered explicitly in posixExternSymbol.
+        produce st
+      } else {
+        let local = match f.rename {
+          Some(name) => name,
+          None => f.foreign,
+        }
+        let mangled = prefix + "_" + rsIdent(name: local)
+        let params = emitParamList(params: f.params, i: 0, acc: "")
+        let args = emitExternArgRefs(params: f.params, i: 0, acc: "")
+        let body = "define %OnoVal @" + mangled + "(" + params + ") {\n"
+          + "entry:\n"
+          + "  %r = call %OnoVal @" + symbol + "(" + args + ")\n"
+          + "  ret %OnoVal %r\n"
+          + "}\n\n"
+        produce appendCode(st: st, line: body)
+      }
+      produce emitExternAdapters(path: path, fns: rest, prefix: prefix, st: next)
+    },
+  }
+}
+
+function emitExternArgRefs(params: List<Param>, i: Int, acc: String): String {
+  return match params {
+    [] => acc,
+    [_, ...rest] => {
+      let arg = "%OnoVal %arg" + util.intToString(n: i)
+      produce emitExternArgRefs(
+        params: rest,
+        i: match i + 1 { Ok(v) => v, Err(_) => i },
+        acc: if (acc == "") { produce arg } else { produce acc + ", " + arg },
+      )
+    },
+  }
+}
+
+/// Single POSIX ABI registry, keyed by extern provenance rather than local
+/// Ono identifiers.
+function posixExternSymbol(path: String, foreign: String): String {
+  if (path == "rt:posix/io") {
+    return if (foreign == "print") { produce "ono_posix_print" } else if (foreign == "eprint") { produce "ono_posix_eprint" } else if (foreign == "write") { produce "ono_posix_write" } else if (foreign == "ewrite") { produce "ono_posix_ewrite" } else if (foreign == "readStdin") { produce "ono_posix_read_stdin" } else if (foreign == "readLspMessage") { produce "ono_posix_read_lsp_message" } else { produce "" }
+  } else if (path == "rt:posix/fs") {
+    return if (foreign == "readText") { produce "ono_posix_read_text" } else if (foreign == "writeText") { produce "ono_posix_write_text" } else if (foreign == "readBytes") { produce "ono_posix_read_bytes" } else if (foreign == "writeBytes") { produce "ono_posix_write_bytes" } else if (foreign == "exists") { produce "ono_posix_exists" } else if (foreign == "openRead") { produce "ono_posix_fs_open_read" } else if (foreign == "createWrite") { produce "ono_posix_fs_create_write" } else if (foreign == "appendWrite") { produce "ono_posix_fs_append_write" } else if (foreign == "read") { produce "ono_posix_fs_read" } else if (foreign == "write") { produce "ono_posix_fs_write" } else if (foreign == "close") { produce "ono_posix_fs_close" } else if (foreign == "readBytesBounded") { produce "ono_posix_fs_read_bytes_bounded" } else if (foreign == "readTextBounded") { produce "ono_posix_fs_read_text_bounded" } else if (foreign == "intoReadStream") { produce "ono_posix_fs_into_read_stream" } else if (foreign == "intoWriteStream") { produce "ono_posix_fs_into_write_stream" } else { produce "" }
+  } else if (path == "rt:posix/stream") {
+    return if (foreign == "pipe") { produce "ono_posix_stream_pipe" } else if (foreign == "duplicateRead") { produce "ono_posix_stream_duplicate_read" } else if (foreign == "duplicateWrite") { produce "ono_posix_stream_duplicate_write" } else if (foreign == "read") { produce "ono_posix_stream_read" } else if (foreign == "write") { produce "ono_posix_stream_write" } else if (foreign == "close") { produce "ono_posix_stream_close" } else if (foreign == "wait") { produce "ono_posix_stream_wait" } else if (foreign == "waitRead") { produce "ono_posix_stream_wait" } else if (foreign == "waitWrite") { produce "ono_posix_stream_wait" } else { produce "" }
+  } else if (path == "rt:posix/env") {
+    return if (foreign == "args") { produce "ono_posix_args" } else if (foreign == "get") { produce "ono_posix_env_get" } else { produce "" }
+  } else if (path == "rt:posix/process") {
+    return if (foreign == "exit") { produce "ono_posix_exit" } else if (foreign == "abort") { produce "ono_posix_abort" } else if (foreign == "run") { produce "ono_posix_process_run" } else if (foreign == "runWithInput") { produce "ono_posix_process_run_with_input" } else if (foreign == "runInherit") { produce "ono_posix_process_run_inherit" } else if (foreign == "runBounded") { produce "ono_posix_process_run_bounded" } else if (foreign == "runRequest") { produce "ono_posix_process_run_request" } else if (foreign == "programSearch") { produce "ono_posix_process_program_search" } else if (foreign == "argument") { produce "ono_posix_process_argument" } else if (foreign == "environmentVariable") { produce "ono_posix_process_environment_variable" } else if (foreign == "spawn") { produce "ono_posix_process_spawn" } else if (foreign == "wait") { produce "ono_posix_process_wait" } else if (foreign == "signal") { produce "ono_posix_process_signal" } else if (foreign == "detach") { produce "ono_posix_process_detach" } else { produce "" }
+  } else if (path == "rt:posix/path") {
+    return if (foreign == "fromString") { produce "ono_posix_path_from_string" } else if (foreign == "display") { produce "ono_posix_path_display" } else if (foreign == "join") { produce "ono_posix_path_join" } else if (foreign == "currentDirectory") { produce "ono_posix_path_current_directory" } else { produce "" }
+  } else if (path == "rt:posix/clock") {
+    return if (foreign == "unixMilliseconds") { produce "ono_posix_clock_unix_milliseconds" } else if (foreign == "monotonicMilliseconds") { produce "ono_posix_clock_monotonic_milliseconds" } else if (foreign == "sleepMilliseconds") { produce "ono_posix_clock_sleep_milliseconds" } else { produce "" }
+  } else if (path == "rt:posix/random") {
+    return if (foreign == "bytes") { produce "ono_posix_random_bytes" } else { produce "" }
+  } else {
+    return ""
+  }
+}
+
+function registerSig(st: EmitSt, mangled: String, params: List<String>): EmitSt {
+  return EmitSt(
+    code: st.code,
+    tmp: st.tmp,
+    strs: st.strs,
+    entryMain: st.entryMain,
+    hasMain: st.hasMain,
+    bound: st.bound,
+    locals: st.locals,
+    entryAt: st.entryAt,
+    entryAllocas: st.entryAllocas,
+    fnDone: st.fnDone,
+    sigs: list.append(item: FnSig(mangled: mangled, params: params), onto: st.sigs),
+    pendingFns: st.pendingFns,
+  )
+}
+
+/// Collect DFunction param labels before body emit (forward labeled calls).
+function registerFnSigs(decls: List<Decl>, prefix: String, st: EmitSt): EmitSt {
+  return match decls {
+    [] => st,
+    [d, ...rest] => {
+      let st1 = match d {
+        DFunction(name: name, generics: _, params: params, ret: _, body: _, exported: _, isAsync: _, span: _) => {
+          // Must match emitDecl main mangling (`_ono_main`).
+          let mangled = if (name == "main") {
+            produce prefix + "_ono_main"
+          } else {
+            produce prefix + "_" + rsIdent(name: name)
+          }
+          let pnames = paramNames(params: params, acc: [])
+          produce registerSig(st: st, mangled: mangled, params: pnames)
+        },
+        DExtern(path: path, fns: fns, span: _) => registerExternSigs(
+          path: path,
+          fns: fns,
+          prefix: prefix,
+          st: st,
+        ),
+        _ => st,
+      }
+      produce registerFnSigs(decls: rest, prefix: prefix, st: st1)
+    },
+  }
+}
+
+function registerExternSigs(
+  path: String,
+  fns: List<ExternFn>,
+  prefix: String,
+  st: EmitSt,
+): EmitSt {
+  return match fns {
+    [] => st,
+    [f, ...rest] => {
+      let local = match f.rename {
+        Some(name) => name,
+        None => f.foreign,
+      }
+      let next = if (posixExternSymbol(path: path, foreign: f.foreign) == "") {
+        produce st
+      } else {
+        produce registerSig(
+          st: st,
+          mangled: prefix + "_" + rsIdent(name: local),
+          params: paramNames(params: f.params, acc: []),
+        )
+      }
+      produce registerExternSigs(path: path, fns: rest, prefix: prefix, st: next)
+    },
+  }
+}
+
+function emitParamList(params: List<Param>, i: Int, acc: String): String {
+  return match params {
+    [] => acc,
+    [_, ...rest] => {
+      let piece = "%OnoVal %arg" + util.intToString(n: i)
+      let next = if (acc == "") {
+        produce piece
+      } else {
+        produce acc + ", " + piece
+      }
+      produce emitParamList(
+        params: rest,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+        acc: next,
+      )
+    },
+  }
+}
+
+function lookupSig(sigs: List<FnSig>, mangled: String): Option<List<String>> {
+  return match sigs {
+    [] => None,
+    [s, ...rest] => if (s.mangled == mangled) {
+      produce Some(s.params)
+    } else {
+      produce lookupSig(sigs: rest, mangled: mangled)
+    },
+  }
+}
+
+/// Reorder labeled args to declaration order.
+/// Empty labels (pipe subject / bare) fill the next missing proto slot in order.
+function orderLabeledArgs(
+  labels: List<String>,
+  vals: List<String>,
+  proto: List<String>,
+): Option<List<String>> {
+  return orderLabeledGo(labels: labels, vals: vals, proto: proto, acc: [], used: [])
+}
+
+type FoundArg = FoundArg(val: String, idx: Int)
+
+function orderLabeledGo(
+  labels: List<String>,
+  vals: List<String>,
+  proto: List<String>,
+  acc: List<String>,
+  used: List<Int>,
+): Option<List<String>> {
+  return match proto {
+    [] => if (unusedNonEmptyLabel(labels: labels, used: used, i: 0) == Yes) {
+      // Extra labeled args not in the proto — refuse silent drop.
+      produce None
+    } else {
+      produce Some(acc)
+    },
+    [pname, ...prest] => match findExactLabeled(
+      labels: labels,
+      vals: vals,
+      want: pname,
+      i: 0,
+      used: used,
+    ) {
+      Some(f) => orderLabeledGo(
+        labels: labels,
+        vals: vals,
+        proto: prest,
+        acc: list.append(item: f.val, onto: acc),
+        used: list.append(item: f.idx, onto: used),
+      ),
+      None => match findBareLabeled(labels: labels, vals: vals, i: 0, used: used) {
+        None => None,
+        Some(f) => orderLabeledGo(
+          labels: labels,
+          vals: vals,
+          proto: prest,
+          acc: list.append(item: f.val, onto: acc),
+          used: list.append(item: f.idx, onto: used),
+        ),
+      },
+    },
+  }
+}
+
+function idxUsed(used: List<Int>, i: Int): Pred {
+  return match used {
+    [] => No,
+    [u, ...rest] => if (u == i) {
+      produce Yes
+    } else {
+      produce idxUsed(used: rest, i: i)
+    },
+  }
+}
+
+function findExactLabeled(
+  labels: List<String>,
+  vals: List<String>,
+  want: String,
+  i: Int,
+  used: List<Int>,
+): Option<FoundArg> {
+  return match labels {
+    [] => None,
+    [lab, ...lrest] => match vals {
+      [] => None,
+      [v, ...vrest] => {
+        let i2 = match i + 1 {
+          Ok(n) => n,
+          Err(_) => i,
+        }
+        produce if (lab == want && idxUsed(used: used, i: i) == No) {
+          produce Some(FoundArg(val: v, idx: i))
+        } else {
+          produce findExactLabeled(
+            labels: lrest,
+            vals: vrest,
+            want: want,
+            i: i2,
+            used: used,
+          )
+        }
+      },
+    },
+  }
+}
+
+function findBareLabeled(
+  labels: List<String>,
+  vals: List<String>,
+  i: Int,
+  used: List<Int>,
+): Option<FoundArg> {
+  return match labels {
+    [] => None,
+    [lab, ...lrest] => match vals {
+      [] => None,
+      [v, ...vrest] => {
+        let i2 = match i + 1 {
+          Ok(n) => n,
+          Err(_) => i,
+        }
+        produce if (lab == "" && idxUsed(used: used, i: i) == No) {
+          produce Some(FoundArg(val: v, idx: i))
+        } else {
+          produce findBareLabeled(labels: lrest, vals: vrest, i: i2, used: used)
+        }
+      },
+    },
+  }
+}
+
+function unusedNonEmptyLabel(labels: List<String>, used: List<Int>, i: Int): Pred {
+  return match labels {
+    [] => No,
+    [lab, ...rest] => {
+      let i2 = match i + 1 {
+        Ok(n) => n,
+        Err(_) => i,
+      }
+      produce if (lab != "" && idxUsed(used: used, i: i) == No) {
+        produce Yes
+      } else {
+        produce unusedNonEmptyLabel(labels: rest, used: used, i: i2)
+      }
+    },
+  }
+}
+
+function anyNonEmptyLabel(labels: List<String>): Pred {
+  return match labels {
+    [] => No,
+    [lab, ...rest] => if (lab == "") {
+      produce anyNonEmptyLabel(labels: rest)
+    } else {
+      produce Yes
+    },
+  }
+}
+
+function stdlibProto(pref: String, name: String): Option<List<String>> {
+  return if (pref == "ono_string") {
+    produce if (name == "slice" || name == "rawSlice") {
+      produce Some(["of", "from", "to"])
+    } else if (name == "compare" || name == "rawCompare") {
+      produce Some(["left", "right"])
+    } else if (name == "concat" || name == "rawConcat" || name == "add" || name == "rawAdd") {
+      produce Some(["left", "right"])
+    } else if (name == "length" || name == "rawLength" || name == "utf8ByteLength"
+      || name == "rawUtf8ByteLength" || name == "firstUtf8Byte"
+      || name == "rawFirstUtf8Byte") {
+      produce Some(["of"])
+    } else {
+      produce None
+    }
+  } else if (pref == "ono_list") {
+    produce if (name == "prepend" || name == "rawPrepend" || name == "append" || name == "rawAppend") {
+      produce Some(["item", "onto"])
+    } else if (name == "length" || name == "rawLength" || name == "head" || name == "tail"
+      || name == "reverse" || name == "last") {
+      produce Some(["of"])
+    } else if (name == "find" || name == "rawFind") {
+      produce Some(["in", "item"])
+    } else if (name == "map") {
+      produce Some(["over", "transform"])
+    } else if (name == "filter") {
+      produce Some(["over", "where"])
+    } else if (name == "fold") {
+      produce Some(["over", "from", "with"])
+    } else if (name == "sort") {
+      produce Some(["over", "by"])
+    } else {
+      produce None
+    }
+  } else if (pref == "ono_int") {
+    // lib/std/ono/int.ono: toString/fromString take `of:` (not `value:`).
+    produce if (name == "toString" || name == "fromString" || name == "rawToString" || name == "rawFromString") {
+      produce Some(["of"])
+    } else if (name == "add" || name == "sub" || name == "mul" || name == "div" || name == "rem"
+      || name == "rawAdd" || name == "rawSub" || name == "rawMul" || name == "rawDiv" || name == "rawRem"
+      || name == "mixAdd" || name == "mixSub" || name == "mixMul" || name == "mixDiv") {
+      produce Some(["left", "right"])
+    } else {
+      produce None
+    }
+  } else if (pref == "ono_bytes") {
+    produce if (name == "fromUtf8" || name == "rawFromUtf8" || name == "toUtf8"
+      || name == "rawToUtf8" || name == "length" || name == "rawLength") {
+      produce Some(["of"])
+    } else if (name == "concat" || name == "rawConcat") {
+      produce Some(["left", "right"])
+    } else {
+      produce None
+    }
+  } else if (pref == "ono_dict") {
+    produce if (name == "insert") {
+      produce Some(["dict", "key", "value"])
+    } else if (name == "get") {
+      produce Some(["dict", "key"])
+    } else if (name == "from") {
+      produce Some(["entries"])
+    } else {
+      produce None
+    }
+  } else if (pref == "ono_json") {
+    produce if (name == "parse" || name == "rawParse" || name == "stringify"
+      || name == "rawStringify" || name == "string" || name == "rawString"
+      || name == "int" || name == "rawInt" || name == "bool" || name == "rawBool"
+      || name == "array" || name == "rawArray") {
+      produce Some(["of"])
+    } else if (name == "nullValue" || name == "rawNull") {
+      produce Some(["unused"])
+    } else if (name == "object" || name == "rawObject") {
+      produce Some(["entries"])
+    } else if (name == "get" || name == "rawGet") {
+      produce Some(["of", "key"])
+    } else if (name == "asString" || name == "rawAsString"
+      || name == "asInt" || name == "rawAsInt"
+      || name == "asList" || name == "rawAsList") {
+      produce Some(["of"])
+    } else {
+      produce None
+    }
+  } else if (util.startsWith(s: pref, prefix: "native_") == Yes) {
+    // lib/std/posix/{io,fs,env,process}.ono — multi-arg surfaces used by pipeline.
+    produce if (name == "writeText" || name == "rawWriteText" || name == "writeBytes"
+      || name == "rawWriteBytes") {
+      produce Some(["path", "contents"])
+    } else if (name == "run" || name == "rawRun") {
+      produce Some(["cmd", "args"])
+    } else if (name == "runWithInput" || name == "rawRunWithInput") {
+      produce Some(["cmd", "args", "input"])
+    } else if (name == "print" || name == "rawPrint" || name == "eprint" || name == "rawEprint"
+      || name == "write" || name == "rawWrite" || name == "ewrite" || name == "rawEwrite") {
+      produce Some(["message"])
+    } else if (name == "readText" || name == "rawReadText" || name == "readBytes"
+      || name == "rawReadBytes" || name == "exists" || name == "rawExists") {
+      produce Some(["path"])
+    } else if (name == "get" || name == "rawGet") {
+      produce Some(["name"])
+    } else if (name == "exit" || name == "rawExit") {
+      produce Some(["code"])
+    } else if (name == "args" || name == "rawArgs" || name == "readStdin"
+      || name == "rawReadStdin" || name == "readLspMessage"
+      || name == "rawReadLspMessage") {
+      produce Some(["unused"])
+    } else {
+      produce None
+    }
+  } else {
+    produce None
+  }
+}
+
+function emitParamBindsSt(params: List<Param>, i: Int, st: EmitSt): EmitSt {
+  return match params {
+    [] => st,
+    [p, ...rest] => {
+      let ii = util.intToString(n: i)
+      let st1 = bindLocal(st: st, name: p.name, val: "%arg" + ii)
+      produce emitParamBindsSt(
+        params: rest,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+        st: st1,
+      )
+    },
+  }
+}
+
+type LlvmER = LlvmER(st: EmitSt, val: String)
+
+/// Fail-loud (Agents.md §4) — never invent unit success for missing ops.
+function emitBad(st: EmitSt): LlvmER {
+  let st1 = appendCode(
+    st: st,
+    line: "  call void @ono_panic(ptr @.str.nonex)\n  unreachable\n",
+  )
+  return LlvmER(st: markFnDone(st: st1), val: "%zero_val")
+}
+
+function emitBlock(
+  items: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  return emitBlockGo(items: items, prefix: prefix, aliases: aliases, st: st, last: "%zero_val")
+}
+
+function emitBlockGo(
+  items: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+  last: String,
+): LlvmER {
+  if (st.fnDone == Yes) {
+    return LlvmER(st: st, val: last)
+  } else {
+    return match items {
+      [] => LlvmER(st: st, val: last),
+      [e, ...rest] => match e {
+        ELet(name: name, linear: _, ty: _, value: value, span: _) => {
+          let er = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st)
+          let st1 = bindLocal(st: er.st, name: name, val: er.val)
+          produce emitBlockGo(
+            items: rest,
+            prefix: prefix,
+            aliases: aliases,
+            st: st1,
+            last: er.val,
+          )
+        },
+        ELetPattern(pat: pat, value: value, span: _) => {
+          let er = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st)
+          let bound = emitPatBinds(pat: pat, scr: er.val, st: er.st)
+          produce emitBlockGo(
+            items: rest,
+            prefix: prefix,
+            aliases: aliases,
+            st: bound,
+            last: er.val,
+          )
+        },
+        EReturn(inner: inner, span: _) => {
+          // True function exit (the old host emitted `return`; LLVM needs `ret`).
+          let er = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+          let st1 = appendCode(
+            st: er.st,
+            line: "  ret %OnoVal " + er.val + "\n",
+          )
+          // Drop dead code after return.
+          produce LlvmER(st: markFnDone(st: st1), val: er.val)
+        },
+        EProduce(inner: inner, span: _) => {
+          // Block result: use value as last; if no more items, block ends with it.
+          let er = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+          produce match rest {
+            [] => LlvmER(st: er.st, val: er.val),
+            _ => emitBlockGo(
+              items: rest,
+              prefix: prefix,
+              aliases: aliases,
+              st: er.st,
+              last: er.val,
+            ),
+          }
+        },
+        _ => {
+          let er = emitExpr(e: e, prefix: prefix, aliases: aliases, st: st)
+          produce if (er.st.fnDone == Yes) {
+            produce LlvmER(st: er.st, val: er.val)
+          } else {
+            produce emitBlockGo(
+              items: rest,
+              prefix: prefix,
+              aliases: aliases,
+              st: er.st,
+              last: er.val,
+            )
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Match-arm value region. `produce` exits the whole arm, including when it
+/// appears inside a nested statement `if`; it is not an ordinary expression.
+function emitArmBlock(
+  items: List<Expr>,
+  slot: String,
+  endL: String,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+  last: String,
+): LlvmER {
+  if (st.fnDone == Yes) {
+    return LlvmER(st: st, val: last)
+  } else {
+    return match items {
+      [] => LlvmER(st: st, val: last),
+      [e, ...rest] => match e {
+        ELet(name: name, linear: _, ty: _, value: value, span: _) => {
+          let er = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st)
+          let st1 = bindLocal(st: er.st, name: name, val: er.val)
+          produce emitArmBlock(
+            items: rest,
+            slot: slot,
+            endL: endL,
+            prefix: prefix,
+            aliases: aliases,
+            st: st1,
+            last: er.val,
+          )
+        },
+        ELetPattern(pat: pat, value: value, span: _) => {
+          let er = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st)
+          let bound = emitPatBinds(pat: pat, scr: er.val, st: er.st)
+          produce emitArmBlock(
+            items: rest,
+            slot: slot,
+            endL: endL,
+            prefix: prefix,
+            aliases: aliases,
+            st: bound,
+            last: er.val,
+          )
+        },
+        EReturn(inner: inner, span: _) => {
+          let er = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+          let st1 = appendCode(st: er.st, line: "  ret %OnoVal " + er.val + "\n")
+          produce LlvmER(st: markFnDone(st: st1), val: er.val)
+        },
+        EProduce(inner: inner, span: _) => {
+          let er = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+          let st1 = appendCode(
+            st: er.st,
+            line: "  store %OnoVal " + er.val + ", ptr " + slot + "\n"
+              + "  br label %" + endL + "\n",
+          )
+          produce LlvmER(st: markFnDone(st: st1), val: er.val)
+        },
+        EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
+          let ir = emitArmIf(
+            cond: cond,
+            thenItems: thenItems,
+            elseItems: elseItems,
+            slot: slot,
+            endL: endL,
+            prefix: prefix,
+            aliases: aliases,
+            st: st,
+          )
+          produce if (ir.st.fnDone == Yes) {
+            produce ir
+          } else {
+            produce emitArmBlock(
+              items: rest,
+              slot: slot,
+              endL: endL,
+              prefix: prefix,
+              aliases: aliases,
+              st: ir.st,
+              last: ir.val,
+            )
+          }
+        },
+        EBlock(items: nested, span: _) => {
+          let ir = emitArmBlock(
+            items: nested,
+            slot: slot,
+            endL: endL,
+            prefix: prefix,
+            aliases: aliases,
+            st: st,
+            last: last,
+          )
+          produce if (ir.st.fnDone == Yes) {
+            produce ir
+          } else {
+            produce emitArmBlock(
+              items: rest,
+              slot: slot,
+              endL: endL,
+              prefix: prefix,
+              aliases: aliases,
+              st: ir.st,
+              last: ir.val,
+            )
+          }
+        },
+        _ => {
+          let er = emitExpr(e: e, prefix: prefix, aliases: aliases, st: st)
+          produce if (er.st.fnDone == Yes) {
+            produce er
+          } else {
+            produce emitArmBlock(
+              items: rest,
+              slot: slot,
+              endL: endL,
+              prefix: prefix,
+              aliases: aliases,
+              st: er.st,
+              last: er.val,
+            )
+          }
+        },
+      },
+    }
+  }
+}
+
+function emitArmIf(
+  cond: Expr,
+  thenItems: List<Expr>,
+  elseItems: List<Expr>,
+  slot: String,
+  endL: String,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let cr = emitExpr(e: cond, prefix: prefix, aliases: aliases, st: st)
+  let st1 = fresh(st: cr.st)
+  let raw = tmpName(st: cr.st)
+  let id = util.intToString(n: cr.st.tmp)
+  let thenL = "arm.if.then." + id
+  let elseL = "arm.if.else." + id
+  let joinL = "arm.if.end." + id
+  let st2 = appendCode(
+    st: st1,
+    line: "  " + raw + " = call i1 @ono_as_bool(%OnoVal " + cr.val + ")\n"
+      + "  br i1 " + raw + ", label %" + thenL + ", label %" + elseL + "\n"
+      + thenL + ":\n",
+  )
+  let th = emitArmBlock(
+    items: thenItems,
+    slot: slot,
+    endL: endL,
+    prefix: prefix,
+    aliases: aliases,
+    st: st2,
+    last: "%zero_val",
+  )
+  let thenDone = th.st.fnDone
+  let st3 = if (thenDone == Yes) {
+    produce appendCode(st: clearFnDone(st: th.st), line: elseL + ":\n")
+  } else {
+    produce appendCode(
+      st: th.st,
+      line: "  br label %" + joinL + "\n" + elseL + ":\n",
+    )
+  }
+  let el = emitArmBlock(
+    items: elseItems,
+    slot: slot,
+    endL: endL,
+    prefix: prefix,
+    aliases: aliases,
+    st: st3,
+    last: "%zero_val",
+  )
+  let elseDone = el.st.fnDone
+  if (thenDone == Yes && elseDone == Yes) {
+    return LlvmER(st: markFnDone(st: clearFnDone(st: el.st)), val: "%zero_val")
+  } else if (elseDone == Yes) {
+    return LlvmER(
+      st: appendCode(st: clearFnDone(st: el.st), line: joinL + ":\n"),
+      val: "%zero_val",
+    )
+  } else {
+    return LlvmER(
+      st: appendCode(
+        st: clearFnDone(st: el.st),
+        line: "  br label %" + joinL + "\n" + joinL + ":\n",
+      ),
+      val: el.val,
+    )
+  }
+}
+
+function emitExpr(
+  e: Expr,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  return match e {
+    EInt(value: v, span: _) => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @ono_v_int(i64 " + util.intToString(n: v) + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    EFloat(value: text, span: _) => {
+      // Parse lexeme at runtime — never silent 0.0 (Agents.md §4).
+      let st1 = internStr(st: st, s: text)
+      let id = strId(st: st1, s: text)
+      let blen = string.utf8ByteLength(of: text)
+      let st2 = fresh(st: st1)
+      let t = tmpName(st: st1)
+      let st3 = appendCode(
+        st: st2,
+        line: "  " + t + " = call %OnoVal @ono_v_float_from_str(ptr @.str."
+          + util.intToString(n: id) + ", i64 " + util.intToString(n: blen) + ")\n",
+      )
+      produce LlvmER(st: st3, val: t)
+    },
+    EBool(value: v, span: _) => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let b = if (v) {
+        produce "1"
+      } else {
+        produce "0"
+      }
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @ono_v_bool(i1 " + b + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    EStr(value: v, span: _) => emitStringLiteral(value: v, st: st),
+    ETemplate(tag: tag, parts: parts, holes: holes, span: span) => match tag {
+      None => emitTemplate(
+        parts: parts,
+        holes: holes,
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      ),
+      Some(callee) => emitExpr(
+        e: EPipe(
+          op: PipeNormal,
+          subject: templatePartsExpr(parts: parts, span: span),
+          stage: ECall(
+            callee: callee,
+            argLabels: ["holes"],
+            argVals: [EList(items: holes, span: span)],
+            span: span,
+          ),
+          span: span,
+        ),
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      ),
+    },
+    EVar(name: name, span: _) => emitVar(name: name, prefix: prefix, st: st),
+    ECall(callee: callee, argLabels: labels, argVals: vals, span: _) =>
+      emitCall(
+        callee: callee,
+        labels: labels,
+        vals: vals,
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      ),
+    EBinary(op: OpCoalesce, left: left, right: right, span: _) =>
+      emitCoalesce(left: left, right: right, prefix: prefix, aliases: aliases, st: st),
+    EBinary(op: OpAnd, left: left, right: right, span: _) => emitLogical(
+      left: left,
+      right: right,
+      evaluateRightWhen: true,
+      shortcut: false,
+      prefix: prefix,
+      aliases: aliases,
+      st: st,
+    ),
+    EBinary(op: OpOr, left: left, right: right, span: _) => emitLogical(
+      left: left,
+      right: right,
+      evaluateRightWhen: false,
+      shortcut: true,
+      prefix: prefix,
+      aliases: aliases,
+      st: st,
+    ),
+    EBinary(op: op, left: left, right: right, span: _) => {
+      let l = emitExpr(e: left, prefix: prefix, aliases: aliases, st: st)
+      let r = emitExpr(e: right, prefix: prefix, aliases: aliases, st: l.st)
+      produce match binRt(op: op) {
+        None => emitBad(st: r.st),
+        Some(rt) => {
+          let st1 = fresh(st: r.st)
+          let t = tmpName(st: r.st)
+          let st2 = appendCode(
+            st: st1,
+            line: "  " + t + " = call %OnoVal @" + rt + "(%OnoVal " + l.val + ", %OnoVal "
+              + r.val + ")\n",
+          )
+          produce LlvmER(st: st2, val: t)
+        },
+      }
+    },
+    EUnary(op: op, operand: operand, span: _) => {
+      let o = emitExpr(e: operand, prefix: prefix, aliases: aliases, st: st)
+      let st1 = fresh(st: o.st)
+      let t = tmpName(st: o.st)
+      let rt = match op {
+        UNeg => "ono_rt_neg",
+        UNot => "ono_rt_not",
+      }
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @" + rt + "(%OnoVal " + o.val + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+      emitIf(
+        cond: cond,
+        thenItems: thenItems,
+        elseItems: elseItems,
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      ),
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) =>
+      emitIf(
+        cond: cond,
+        thenItems: [thenExpr],
+        elseItems: [elseExpr],
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      ),
+    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: _) =>
+      emitMatch(
+        scrut: scrut,
+        pats: pats,
+        guards: guards,
+        bodies: bodies,
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      ),
+    EBlock(items: items, span: _) => {
+      let localsBefore = st.locals
+      let blockResult = emitBlock(items: items, prefix: prefix, aliases: aliases, st: st)
+      produce LlvmER(
+        st: restoreLocals(st: blockResult.st, locals: localsBefore),
+        val: blockResult.val,
+      )
+    },
+    ELet(name: name, linear: _, ty: _, value: value, span: _) => {
+      let er = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st)
+      let st1 = bindLocal(st: er.st, name: name, val: er.val)
+      produce LlvmER(st: st1, val: er.val)
+    },
+    ELetPattern(pat: pat, value: value, span: _) => {
+      let er = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st)
+      produce LlvmER(
+        st: emitPatBinds(pat: pat, scr: er.val, st: er.st),
+        val: er.val,
+      )
+    },
+    EList(items: items, span: _) => emitList(items: items, prefix: prefix, aliases: aliases, st: st),
+    EField(base: base, name: name, span: _) => {
+      let b = emitExpr(e: base, prefix: prefix, aliases: aliases, st: st)
+      let st1 = internStr(st: b.st, s: name)
+      let id = strId(st: st1, s: name)
+      let st2 = fresh(st: st1)
+      let t = tmpName(st: st1)
+      let st3 = appendCode(
+        st: st2,
+        line: "  " + t + " = call %OnoVal @ono_field(%OnoVal " + b.val + ", ptr @.str."
+          + util.intToString(n: id) + ")\n",
+      )
+      produce LlvmER(st: st3, val: t)
+    },
+    EOptionalField(base: base, name: name, span: _) => {
+      let b = emitExpr(e: base, prefix: prefix, aliases: aliases, st: st)
+      let st1 = internStr(st: b.st, s: name)
+      let id = strId(st: st1, s: name)
+      let st2 = fresh(st: st1)
+      let t = tmpName(st: st1)
+      let st3 = appendCode(
+        st: st2,
+        line: "  " + t + " = call %OnoVal @ono_optional_field(%OnoVal " + b.val
+          + ", ptr @.str." + util.intToString(n: id) + ")\n",
+      )
+      produce LlvmER(st: st3, val: t)
+    },
+    EIndex(base: base, index: index, span: _) => {
+      let b = emitExpr(e: base, prefix: prefix, aliases: aliases, st: st)
+      let i = emitExpr(e: index, prefix: prefix, aliases: aliases, st: b.st)
+      produce emitRuntime2(rt: "ono_index_get", args: [b.val, i.val], st: i.st)
+    },
+    EPipe(op: op, subject: subject, stage: stage, span: _) => match op {
+      PipeNormal => emitPipeStage(
+        subject: subject,
+        stage: stage,
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      ),
+      PipeOptional => emitOptionalPipe(
+        subject: subject,
+        stage: stage,
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      ),
+    },
+    ETry(inner: inner, span: _) => {
+      // `e?` — unwrap Ok (tag 6); on Err (or non-Ok) early-return the whole value
+      // (true Result propagation, matching the old Rust backend's `prop`).
+      let ir = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+      let st1 = fresh(st: ir.st)
+      let tag = tmpName(st: ir.st)
+      let st2 = fresh(st: st1)
+      let isOk = tmpName(st: st1)
+      let id = util.intToString(n: ir.st.tmp)
+      let okL = "try.ok." + id
+      let errL = "try.err." + id
+      let st3 = appendCode(
+        st: st2,
+        line: "  " + tag + " = extractvalue %OnoVal " + ir.val + ", 0\n"
+          + "  " + isOk + " = icmp eq i64 " + tag + ", 6\n"
+          + "  br i1 " + isOk + ", label %" + okL + ", label %" + errL + "\n"
+          + errL + ":\n"
+          + "  ret %OnoVal " + ir.val + "\n"
+          + okL + ":\n",
+      )
+      let st4 = fresh(st: st3)
+      let out = tmpName(st: st3)
+      let st5 = appendCode(
+        st: st4,
+        line: "  " + out + " = call %OnoVal @ono_tag_arg(%OnoVal " + ir.val + ", i64 0)\n",
+      )
+      // err path returned; ok path continues (fnDone stays No).
+      produce LlvmER(st: st5, val: out)
+    },
+    // POSIX Ono tasks are direct values (the old Rust backend also
+    // lowered await as identity); preserving the node still matters to JS,
+    // formatting, checking, and editor analysis.
+    EAwait(inner: inner, span: _) => emitExpr(
+      e: inner,
+      prefix: prefix,
+      aliases: aliases,
+      st: st,
+    ),
+    EReturn(inner: inner, span: _) => {
+      // Nested `return` still exits the function (block items also handle this).
+      let er = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+      let stR = appendCode(st: er.st, line: "  ret %OnoVal " + er.val + "\n")
+      produce LlvmER(st: markFnDone(st: stR), val: er.val)
+    },
+    EProduce(inner: inner, span: _) => {
+      produce emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+    },
+    EPanic(inner: inner, span: _) => {
+      let message = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+      let st1 = appendCode(
+        st: message.st,
+        line: "  call void @ono_panic_val(%OnoVal " + message.val + ")\n  unreachable\n",
+      )
+      produce LlvmER(st: markFnDone(st: st1), val: "%zero_val")
+    },
+    EInspect(inner: inner, span: _) => {
+      let value = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st)
+      let st1 = fresh(st: value.st)
+      let out = tmpName(st: value.st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + out + " = call %OnoVal @ono_inspect(%OnoVal " + value.val + ")\n",
+      )
+      produce LlvmER(st: st2, val: out)
+    },
+    ELambda(params: params, body: body, span: _) => emitLambda(
+      params: params,
+      body: body,
+      prefix: prefix,
+      aliases: aliases,
+      st: st,
+    ),
+    ERecord(names: names, vals: vals, span: _) =>
+      emitRecord(names: names, vals: vals, prefix: prefix, aliases: aliases, st: st),
+    EDict(keys: keys, vals: vals, span: span) => {
+      let entries = emitExpr(
+        e: EList(
+          items: dictEntryExprs(keys: keys, vals: vals, span: span),
+          span: span,
+        ),
+        prefix: prefix,
+        aliases: aliases,
+        st: st,
+      )
+      let st1 = fresh(st: entries.st)
+      let out = tmpName(st: entries.st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + out + " = call %OnoVal @ono_dict_from(%OnoVal " + entries.val + ")\n",
+      )
+      produce LlvmER(st: st2, val: out)
+    },
+  }
+}
+
+function dictEntryExprs(
+  keys: List<Expr>,
+  vals: List<Expr>,
+  span: Span,
+): List<Expr> {
+  return match keys {
+    [] => [],
+    [key, ...keyRest] => match vals {
+      [] => [],
+      [value, ...valueRest] => list.prepend(
+        item: ERecord(
+          names: ["key", "value"],
+          vals: [key, value],
+          span: span,
+        ),
+        onto: dictEntryExprs(keys: keyRest, vals: valueRest, span: span),
+      ),
+    },
+  }
+}
+
+function emitStringLiteral(value: String, st: EmitSt): LlvmER {
+  let st1 = internStr(st: st, s: value)
+  let id = strId(st: st1, s: value)
+  let st2 = fresh(st: st1)
+  let out = tmpName(st: st1)
+  let len = string.utf8ByteLength(of: value)
+  let st3 = appendCode(
+    st: st2,
+    line: "  " + out + " = call %OnoVal @ono_v_str(ptr @.str." + util.intToString(n: id)
+      + ", i64 " + util.intToString(n: len) + ")\n",
+  )
+  return LlvmER(st: st3, val: out)
+}
+
+function templatePartsExpr(parts: List<String>, span: Span): Expr {
+  return EList(items: templatePartStrings(parts: parts, span: span), span: span)
+}
+
+function templatePartStrings(parts: List<String>, span: Span): List<Expr> {
+  return match parts {
+    [] => [],
+    [part, ...rest] => list.prepend(
+      item: EStr(value: part, span: span),
+      onto: templatePartStrings(parts: rest, span: span),
+    ),
+  }
+}
+
+function emitTemplate(
+  parts: List<String>,
+  holes: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  return match parts {
+    [] => emitBad(st: st),
+    [head, ...rest] => {
+      let first = emitStringLiteral(value: head, st: st)
+      produce emitTemplateRest(
+        parts: rest,
+        holes: holes,
+        prefix: prefix,
+        aliases: aliases,
+        st: first.st,
+        acc: first.val,
+      )
+    },
+  }
+}
+
+function emitTemplateRest(
+  parts: List<String>,
+  holes: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+  acc: String,
+): LlvmER {
+  return match holes {
+    [] => match parts {
+      [] => LlvmER(st: st, val: acc),
+      _ => emitBad(st: st),
+    },
+    [hole, ...holeRest] => match parts {
+      [] => emitBad(st: st),
+      [textPart, ...partRest] => {
+        let holeResult = emitExpr(
+          e: hole,
+          prefix: prefix,
+          aliases: aliases,
+          st: st,
+        )
+        let st1 = fresh(st: holeResult.st)
+        let withHole = tmpName(st: holeResult.st)
+        let st2 = appendCode(
+          st: st1,
+          line: "  " + withHole + " = call %OnoVal @ono_rt_add(%OnoVal " + acc
+            + ", %OnoVal " + holeResult.val + ")\n",
+        )
+        let textResult = emitStringLiteral(value: textPart, st: st2)
+        let st3 = fresh(st: textResult.st)
+        let withText = tmpName(st: textResult.st)
+        let st4 = appendCode(
+          st: st3,
+          line: "  " + withText + " = call %OnoVal @ono_rt_add(%OnoVal " + withHole
+            + ", %OnoVal " + textResult.val + ")\n",
+        )
+        produce emitTemplateRest(
+          parts: partRest,
+          holes: holeRest,
+          prefix: prefix,
+          aliases: aliases,
+          st: st4,
+          acc: withText,
+        )
+      },
+    },
+  }
+}
+
+/// Lambda → top-level define + `ono_v_fn` / `ono_v_fn_env` box (arity 0–3).
+/// Code always takes `%env` first (list of free outer locals), then user args.
+/// Free names are those used in the body that are bound in the enclosing scope
+/// (`st.bound`) and not lambda parameters — true capturing closures.
+function emitLambda(
+  params: List<Param>,
+  body: Expr,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let arity = match list.length(of: params) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  if (arity > 3) {
+    return emitBad(st: st)
+  } else {
+    let id = util.intToString(n: st.tmp)
+    let st0 = fresh(st: st)
+    let lamName = "lam." + prefix + "." + id
+    let pnames = paramNameList(params: params, acc: [])
+    let frees = freeVarsExpr(
+      e: body,
+      bound: pnames,
+      outer: st0.bound,
+      acc: [],
+    )
+    let paramList = emitLamParamList(params: params)
+    let header = "define %OnoVal @" + lamName + "(" + paramList + ") {\nentry:\n"
+      + "  %zero_val = call %OnoVal @ono_v_unit()\n"
+    let stEntry = EmitSt(
+      code: header,
+      tmp: 0,
+      strs: st0.strs,
+      entryMain: st0.entryMain,
+      hasMain: st0.hasMain,
+      bound: [],
+      locals: [],
+      entryAt: string.length(of: header),
+      entryAllocas: "",
+      fnDone: No,
+      sigs: st0.sigs,
+      pendingFns: "",
+    )
+    let stCap = emitCaptureBinds(frees: frees, st: stEntry, i: 0)
+    let stB = emitParamBindsSt(params: params, i: 0, st: stCap)
+    let br = match body {
+      EBlock(items: items, span: _) =>
+        emitBlock(items: items, prefix: prefix, aliases: aliases, st: stB),
+      _ => emitExpr(e: body, prefix: prefix, aliases: aliases, st: stB),
+    }
+    let closed = if (br.st.fnDone == Yes) {
+      produce appendCode(st: br.st, line: "}\n\n")
+    } else {
+      produce appendCode(st: br.st, line: "  ret %OnoVal " + br.val + "\n}\n\n")
+    }
+    let flushed = flushEntryAllocas(st: closed)
+    // Parent keeps original code; lambda body goes to pendingFns.
+    let stP = EmitSt(
+      code: st0.code,
+      tmp: st0.tmp,
+      strs: flushed.strs,
+      entryMain: st0.entryMain,
+      hasMain: st0.hasMain,
+      bound: st0.bound,
+      locals: st0.locals,
+      entryAt: st0.entryAt,
+      entryAllocas: st0.entryAllocas,
+      fnDone: st0.fnDone,
+      sigs: st0.sigs,
+      pendingFns: st0.pendingFns + flushed.code,
+    )
+    let envR = emitEnvList(names: frees, st: stP)
+    let st1 = fresh(st: envR.st)
+    let t = tmpName(st: envR.st)
+    let nFree = match list.length(of: frees) {
+      Ok(v) => v,
+      Err(_) => 0,
+    }
+    let boxLine = if (nFree == 0) {
+      produce "  " + t + " = call %OnoVal @ono_v_fn(ptr @" + lamName + ", i64 "
+        + util.intToString(n: arity) + ")\n"
+    } else {
+      produce "  " + t + " = call %OnoVal @ono_v_fn_env(ptr @" + lamName + ", i64 "
+        + util.intToString(n: arity) + ", %OnoVal " + envR.val + ")\n"
+    }
+    let st2 = appendCode(st: st1, line: boxLine)
+    return LlvmER(st: st2, val: t)
+  }
+}
+
+function emitLamParamList(params: List<Param>): String {
+  let rest = emitParamList(params: params, i: 0, acc: "")
+  if (rest == "") {
+    return "%OnoVal %env"
+  } else {
+    return "%OnoVal %env, " + rest
+  }
+}
+
+function paramNameList(params: List<Param>, acc: List<String>): List<String> {
+  return match params {
+    [] => acc,
+    [p, ...rest] => paramNameList(
+      params: rest,
+      acc: list.append(item: rsIdent(name: p.name), onto: acc),
+    ),
+  }
+}
+
+function addUnique(name: String, acc: List<String>): List<String> {
+  if (nameInList(name: name, xs: acc) == Yes) {
+    return acc
+  } else {
+    return list.append(item: name, onto: acc)
+  }
+}
+
+function freeVarsExpr(
+  e: Expr,
+  bound: List<String>,
+  outer: List<String>,
+  acc: List<String>,
+): List<String> {
+  return match e {
+    EInt(value: _, span: _) => acc,
+    EFloat(value: _, span: _) => acc,
+    EBool(value: _, span: _) => acc,
+    EStr(value: _, span: _) => acc,
+    ETemplate(tag: tag, parts: _, holes: holes, span: _) => {
+      let withTag = match tag {
+        None => acc,
+        Some(callee) => freeVarsExpr(e: callee, bound: bound, outer: outer, acc: acc),
+      }
+      produce freeVarsList(xs: holes, bound: bound, outer: outer, acc: withTag)
+    },
+    EVar(name: name, span: _) => {
+      let id = rsIdent(name: name)
+      if (nameInList(name: id, xs: bound) == Yes) {
+        produce acc
+      } else if (nameInList(name: id, xs: outer) == Yes) {
+        produce addUnique(name: id, acc: acc)
+      } else {
+        produce acc
+      }
+    },
+    ECall(callee: c, argLabels: _, argVals: vs, span: _) => freeVarsList(
+      xs: vs,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsExpr(e: c, bound: bound, outer: outer, acc: acc),
+    ),
+    EBinary(op: _, left: l, right: r, span: _) => freeVarsExpr(
+      e: r,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsExpr(e: l, bound: bound, outer: outer, acc: acc),
+    ),
+    EUnary(op: _, operand: o, span: _) =>
+      freeVarsExpr(e: o, bound: bound, outer: outer, acc: acc),
+    EIf(cond: c, thenItems: th, elseItems: el, span: _) => freeVarsList(
+      xs: el,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsList(
+        xs: th,
+        bound: bound,
+        outer: outer,
+        acc: freeVarsExpr(e: c, bound: bound, outer: outer, acc: acc),
+      ),
+    ),
+    ETernary(cond: c, thenExpr: th, elseExpr: el, span: _) => freeVarsExpr(
+      e: el,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsExpr(
+        e: th,
+        bound: bound,
+        outer: outer,
+        acc: freeVarsExpr(e: c, bound: bound, outer: outer, acc: acc),
+      ),
+    ),
+    EMatch(scrut: s, pats: ps, guards: gs, bodies: bs, span: _) => freeVarsMatch(
+      pats: ps,
+      guards: gs,
+      bodies: bs,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsExpr(e: s, bound: bound, outer: outer, acc: acc),
+    ),
+    EBlock(items: items, span: _) =>
+      freeVarsBlock(items: items, bound: bound, outer: outer, acc: acc),
+    ELet(name: _, linear: _, ty: _, value: v, span: _) =>
+      freeVarsExpr(e: v, bound: bound, outer: outer, acc: acc),
+    ELetPattern(pat: _, value: v, span: _) =>
+      freeVarsExpr(e: v, bound: bound, outer: outer, acc: acc),
+    ELambda(params: ps, body: b, span: _) => freeVarsExpr(
+      e: b,
+      bound: paramNameList(params: ps, acc: bound),
+      outer: outer,
+      acc: acc,
+    ),
+    EList(items: items, span: _) =>
+      freeVarsList(xs: items, bound: bound, outer: outer, acc: acc),
+    ERecord(names: _, vals: vs, span: _) =>
+      freeVarsList(xs: vs, bound: bound, outer: outer, acc: acc),
+    EDict(keys: keys, vals: vals, span: _) => freeVarsList(
+      xs: vals,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsList(xs: keys, bound: bound, outer: outer, acc: acc),
+    ),
+    EField(base: b, name: _, span: _) =>
+      freeVarsExpr(e: b, bound: bound, outer: outer, acc: acc),
+    EOptionalField(base: b, name: _, span: _) =>
+      freeVarsExpr(e: b, bound: bound, outer: outer, acc: acc),
+    EIndex(base: b, index: i, span: _) => freeVarsExpr(
+      e: i,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsExpr(e: b, bound: bound, outer: outer, acc: acc),
+    ),
+    EPipe(op: _, subject: s, stage: stg, span: _) => freeVarsExpr(
+      e: stg,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsExpr(e: s, bound: bound, outer: outer, acc: acc),
+    ),
+    ETry(inner: i, span: _) =>
+      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
+    EAwait(inner: i, span: _) =>
+      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
+    EReturn(inner: i, span: _) =>
+      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
+    EProduce(inner: i, span: _) =>
+      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
+    EPanic(inner: i, span: _) =>
+      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
+    EInspect(inner: i, span: _) =>
+      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
+  }
+}
+
+function freeVarsList(
+  xs: List<Expr>,
+  bound: List<String>,
+  outer: List<String>,
+  acc: List<String>,
+): List<String> {
+  return match xs {
+    [] => acc,
+    [e, ...rest] => freeVarsList(
+      xs: rest,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsExpr(e: e, bound: bound, outer: outer, acc: acc),
+    ),
+  }
+}
+
+function freeVarsBlock(
+  items: List<Expr>,
+  bound: List<String>,
+  outer: List<String>,
+  acc: List<String>,
+): List<String> {
+  return match items {
+    [] => acc,
+    [ELet(name: name, linear: _, ty: _, value: v, span: _), ...rest] => {
+      let id = rsIdent(name: name)
+      let acc1 = freeVarsExpr(e: v, bound: bound, outer: outer, acc: acc)
+      produce freeVarsBlock(
+        items: rest,
+        bound: list.append(item: id, onto: bound),
+        outer: outer,
+        acc: acc1,
+      )
+    },
+    [ELetPattern(pat: pat, value: v, span: _), ...rest] => {
+      let acc1 = freeVarsExpr(e: v, bound: bound, outer: outer, acc: acc)
+      produce freeVarsBlock(
+        items: rest,
+        bound: patternBinds(p: pat, acc: bound),
+        outer: outer,
+        acc: acc1,
+      )
+    },
+    [e, ...rest] => freeVarsBlock(
+      items: rest,
+      bound: bound,
+      outer: outer,
+      acc: freeVarsExpr(e: e, bound: bound, outer: outer, acc: acc),
+    ),
+  }
+}
+
+function freeVarsMatch(
+  pats: List<Pattern>,
+  guards: List<Option<Expr>>,
+  bodies: List<Expr>,
+  bound: List<String>,
+  outer: List<String>,
+  acc: List<String>,
+): List<String> {
+  return match pats {
+    [] => acc,
+    [p, ...prest] => match guards {
+      [] => acc,
+      [guard, ...grest] => match bodies {
+        [] => acc,
+        [b, ...brest] => {
+          let bnds = patternBinds(p: p, acc: bound)
+          let acc1 = match guard {
+            None => acc,
+            Some(condition) => freeVarsExpr(
+              e: condition,
+              bound: bnds,
+              outer: outer,
+              acc: acc,
+            ),
+          }
+          let acc2 = freeVarsExpr(e: b, bound: bnds, outer: outer, acc: acc1)
+          produce freeVarsMatch(
+            pats: prest,
+            guards: grest,
+            bodies: brest,
+            bound: bound,
+            outer: outer,
+            acc: acc2,
+          )
+        },
+      },
+    },
+  }
+}
+
+function patternBinds(p: Pattern, acc: List<String>): List<String> {
+  return match p {
+    PWild => acc,
+    PBind(name: name, linear: _) => list.append(item: rsIdent(name: name), onto: acc),
+    PLitInt(value: _) => acc,
+    PLitStr(value: _) => acc,
+    PLitBool(value: _) => acc,
+    PLitVoid => acc,
+    PCtor(name: _, args: args) => patternBindsList(ps: args, acc: acc),
+    PList(items: items, rest: rest) => {
+      let acc1 = patternBindsList(ps: items, acc: acc)
+      produce match rest {
+        None => acc1,
+        Some(n) => list.append(item: rsIdent(name: n), onto: acc1),
+      }
+    },
+  }
+}
+
+function patternBindsList(ps: List<Pattern>, acc: List<String>): List<String> {
+  return match ps {
+    [] => acc,
+    [p, ...rest] => patternBindsList(ps: rest, acc: patternBinds(p: p, acc: acc)),
+  }
+}
+
+/// Unpack captured env list into local slots at lambda entry.
+function emitCaptureBinds(frees: List<String>, st: EmitSt, i: Int): EmitSt {
+  return match frees {
+    [] => st,
+    [name, ...rest] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @ono_list_get(%OnoVal %env, i64 "
+          + util.intToString(n: i) + ")\n",
+      )
+      let st3 = bindLocal(st: st2, name: name, val: t)
+      produce emitCaptureBinds(
+        frees: rest,
+        st: st3,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+      )
+    },
+  }
+}
+
+/// Pack outer local values into an env list for `ono_v_fn_env`.
+function emitEnvList(names: List<String>, st: EmitSt): LlvmER {
+  let n = match list.length(of: names) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  if (n == 0) {
+    let st1 = fresh(st: st)
+    let t = tmpName(st: st)
+    let st2 = appendCode(
+      st: st1,
+      line: "  " + t + " = call %OnoVal @ono_v_list(ptr null, i64 0)\n",
+    )
+    return LlvmER(st: st2, val: t)
+  } else {
+    let st1 = fresh(st: st)
+    let arr = tmpName(st: st)
+    let st2 = appendCode(
+      st: st1,
+      line: "  " + arr + " = alloca [" + util.intToString(n: n) + " x %OnoVal]\n",
+    )
+    let st3 = emitEnvStores(names: names, st: st2, arr: arr, i: 0, n: n)
+    let st4 = fresh(st: st3)
+    let t = tmpName(st: st3)
+    let st5 = appendCode(
+      st: st4,
+      line: "  " + t + " = call %OnoVal @ono_v_list(ptr " + arr + ", i64 "
+        + util.intToString(n: n) + ")\n",
+    )
+    return LlvmER(st: st5, val: t)
+  }
+}
+
+function emitEnvStores(
+  names: List<String>,
+  st: EmitSt,
+  arr: String,
+  i: Int,
+  n: Int,
+): EmitSt {
+  return match names {
+    [] => st,
+    [name, ...rest] => {
+      produce match lookupLocalSlot(locals: st.locals, name: name) {
+        None => appendCode(
+          st: st,
+          line: "  call void @ono_panic(ptr @.str.nonex)\n  unreachable\n",
+        ),
+        Some(localSlot) => {
+          let st1 = fresh(st: st)
+          let v = tmpName(st: st)
+          let p = tmpName(st: st1)
+          let st2 = fresh(st: st1)
+          let st3 = appendCode(
+            st: st2,
+            line: "  " + v + " = load %OnoVal, ptr " + localSlot + "\n"
+              + "  " + p + " = getelementptr [" + util.intToString(n: n)
+              + " x %OnoVal], ptr " + arr + ", i64 0, i64 "
+              + util.intToString(n: i) + "\n"
+              + "  store %OnoVal " + v + ", ptr " + p + "\n",
+          )
+          produce emitEnvStores(
+            names: rest,
+            st: st3,
+            arr: arr,
+            i: match i + 1 {
+              Ok(v2) => v2,
+              Err(_) => i,
+            },
+            n: n,
+          )
+        },
+      }
+    },
+  }
+}
+
+function emitApply(
+  fnVal: String,
+  args: List<String>,
+  st: EmitSt,
+): LlvmER {
+  return match args {
+    [a] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @ono_apply1(%OnoVal " + fnVal
+          + ", %OnoVal " + a + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    [a, b] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @ono_apply2(%OnoVal " + fnVal
+          + ", %OnoVal " + a + ", %OnoVal " + b + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    [a, b, c] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @ono_apply3(%OnoVal " + fnVal
+          + ", %OnoVal " + a + ", %OnoVal " + b + ", %OnoVal " + c + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    [] => {
+      // Nullary: treat as direct call of boxed unit-arity fn via apply1(unit).
+      let st1 = fresh(st: st)
+      let u = tmpName(st: st)
+      let st2 = fresh(st: st1)
+      let t = tmpName(st: st1)
+      let st3 = appendCode(
+        st: st2,
+        line: "  " + u + " = call %OnoVal @ono_v_unit()\n"
+          + "  " + t + " = call %OnoVal @ono_apply1(%OnoVal " + fnVal
+          + ", %OnoVal " + u + ")\n",
+      )
+      produce LlvmER(st: st3, val: t)
+    },
+    _ => emitBad(st: st),
+  }
+}
+
+function isLocalBound(st: EmitSt, name: String): Pred {
+  return match lookupLocalSlot(locals: st.locals, name: name) {
+    Some(_) => Yes,
+    None => No,
+  }
+}
+
+function binRt(op: BinOp): Option<String> {
+  return match op {
+    OpAdd => Some("ono_rt_add"),
+    OpSub => Some("ono_rt_sub"),
+    OpMul => Some("ono_rt_mul"),
+    OpDiv => Some("ono_rt_div"),
+    OpRem => Some("ono_rt_rem"),
+    OpEq => Some("ono_rt_eq"),
+    OpNe => Some("ono_rt_ne"),
+    OpLt => Some("ono_rt_lt"),
+    OpLe => Some("ono_rt_le"),
+    OpGt => Some("ono_rt_gt"),
+    OpGe => Some("ono_rt_ge"),
+    OpAnd => Some("ono_rt_and"),
+    OpOr => Some("ono_rt_or"),
+    OpCoalesce => None,
+  }
+}
+
+function emitVar(name: String, prefix: String, st: EmitSt): LlvmER {
+  // Local nullary ctors still use module prefix as a fallback path marker.
+  let localGet = prefix + "_" + name + "_get"
+  if (name == "true") {
+    let st1 = fresh(st: st)
+    let t = tmpName(st: st)
+    let st2 = appendCode(st: st1, line: "  " + t + " = call %OnoVal @ono_v_bool(i1 1)\n")
+    return LlvmER(st: st2, val: t)
+  } else if (name == "false") {
+    let st1 = fresh(st: st)
+    let t = tmpName(st: st)
+    let st2 = appendCode(st: st1, line: "  " + t + " = call %OnoVal @ono_v_bool(i1 0)\n")
+    return LlvmER(st: st2, val: t)
+  } else if (name == "None") {
+    let st1 = fresh(st: st)
+    let t = tmpName(st: st)
+    let st2 = appendCode(st: st1, line: "  " + t + " = call %OnoVal @ono_v_none()\n")
+    return LlvmER(st: st2, val: t)
+  } else if (name == "void") {
+    let st1 = fresh(st: st)
+    let t = tmpName(st: st)
+    let st2 = appendCode(st: st1, line: "  " + t + " = call %OnoVal @ono_v_unit()\n")
+    return LlvmER(st: st2, val: t)
+  } else if (util.isUpperIdent(name: name) == Yes) {
+    // Nullary ctor via unprefixed global alias (cross-module). localGet is a fallback name.
+    let st1 = fresh(st: st)
+    let t = tmpName(st: st)
+    let use = if (localGet == "") {
+      produce name + "_get"
+    } else {
+      produce name + "_get"
+    }
+    let st2 = appendCode(
+      st: st1,
+      line: "  " + t + " = call %OnoVal @" + use + "()\n",
+    )
+    return LlvmER(st: st2, val: t)
+  } else {
+    let id = rsIdent(name: name)
+    return match lookupLocalSlot(locals: st.locals, name: id) {
+      Some(slot) => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+          line: "  " + t + " = load %OnoVal, ptr " + slot + "\n",
+      )
+        produce LlvmER(st: st2, val: t)
+      },
+      None => {
+        let mangled = prefix + "_" + id
+        produce match lookupSig(sigs: st.sigs, mangled: mangled) {
+          Some(params) => emitDirectFunctionValue(
+            mangled: mangled,
+            arity: match list.length(of: params) { Ok(v) => v, Err(_) => 0 },
+            st: st,
+          ),
+          None => {
+            // Module-level let: `prefix_get_name`. If neither local nor get_, fail loud.
+            let st1 = fresh(st: st)
+            let t = tmpName(st: st)
+            let st2 = appendCode(
+              st: st1,
+              line: "  " + t + " = call %OnoVal @" + prefix + "_get_" + id + "()\n",
+            )
+            produce LlvmER(st: st2, val: t)
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Box a declared function as a first-class runtime function. Runtime apply
+/// passes an environment argument first, so a tiny deferred adapter discards
+/// that argument before calling the ordinary direct-call ABI.
+function emitDirectFunctionValue(mangled: String, arity: Int, st: EmitSt): LlvmER {
+  if (arity < 1 || arity > 3) {
+    return emitBad(st: st)
+  } else {
+    let adapter = "fnref." + rsIdent(name: mangled)
+    let definition = if (arity == 1) {
+      produce "define %OnoVal @" + adapter + "(%OnoVal %env, %OnoVal %a0) {\nentry:\n"
+        + "  %r = call %OnoVal @" + mangled + "(%OnoVal %a0)\n"
+        + "  ret %OnoVal %r\n}\n\n"
+    } else if (arity == 2) {
+      produce "define %OnoVal @" + adapter + "(%OnoVal %env, %OnoVal %a0, %OnoVal %a1) {\nentry:\n"
+        + "  %r = call %OnoVal @" + mangled + "(%OnoVal %a0, %OnoVal %a1)\n"
+        + "  ret %OnoVal %r\n}\n\n"
+    } else {
+      produce "define %OnoVal @" + adapter + "(%OnoVal %env, %OnoVal %a0, %OnoVal %a1, %OnoVal %a2) {\nentry:\n"
+        + "  %r = call %OnoVal @" + mangled + "(%OnoVal %a0, %OnoVal %a1, %OnoVal %a2)\n"
+        + "  ret %OnoVal %r\n}\n\n"
+    }
+    let reserved = fresh(st: st)
+    let deferred = EmitSt(
+      code: reserved.code,
+      tmp: reserved.tmp,
+      strs: reserved.strs,
+      entryMain: reserved.entryMain,
+      hasMain: reserved.hasMain,
+      bound: reserved.bound,
+      locals: reserved.locals,
+      entryAt: reserved.entryAt,
+      entryAllocas: reserved.entryAllocas,
+      fnDone: reserved.fnDone,
+      sigs: reserved.sigs,
+      pendingFns: if (util.contains(
+        s: reserved.pendingFns,
+        needle: "define %OnoVal @" + adapter + "(",
+      ) == Yes) {
+        produce reserved.pendingFns
+      } else {
+        produce reserved.pendingFns + definition
+      },
+    )
+    let st1 = fresh(st: deferred)
+    let out = tmpName(st: deferred)
+    let st2 = appendCode(
+      st: st1,
+      line: "  " + out + " = call %OnoVal @ono_v_fn(ptr @" + adapter + ", i64 "
+        + util.intToString(n: arity) + ")\n",
+    )
+    return LlvmER(st: st2, val: out)
+  }
+}
+
+function emitList(
+  items: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let n = match list.length(of: items) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  let st1 = fresh(st: st)
+  let arr = tmpName(st: st)
+  let st2 = appendCode(
+    st: st1,
+    line: "  " + arr + " = alloca [" + util.intToString(n: n) + " x %OnoVal]\n",
+  )
+  let st3 = emitListStores(
+    items: items,
+    prefix: prefix,
+    aliases: aliases,
+    st: st2,
+    arr: arr,
+    i: 0,
+    n: n,
+  )
+  let st4 = fresh(st: st3)
+  let t = tmpName(st: st3)
+  let st5 = appendCode(
+    st: st4,
+    line: "  " + t + " = call %OnoVal @ono_v_list(ptr " + arr + ", i64 "
+      + util.intToString(n: n) + ")\n",
+  )
+  return LlvmER(st: st5, val: t)
+}
+
+function emitListStores(
+  items: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+  arr: String,
+  i: Int,
+  n: Int,
+): EmitSt {
+  return match items {
+    [] => st,
+    [e, ...rest] => {
+      let er = emitExpr(e: e, prefix: prefix, aliases: aliases, st: st)
+      let st1 = fresh(st: er.st)
+      let p = tmpName(st: er.st)
+      let nn = util.intToString(n: n)
+      let ii = util.intToString(n: i)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + p + " = getelementptr [" + nn + " x %OnoVal], ptr " + arr
+          + ", i64 0, i64 " + ii + "\n"
+          + "  store %OnoVal " + er.val + ", ptr " + p + "\n",
+      )
+      produce emitListStores(
+        items: rest,
+        prefix: prefix,
+        aliases: aliases,
+        st: st2,
+        arr: arr,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+        n: n,
+      )
+    },
+  }
+}
+
+function emitRecord(
+  names: List<String>,
+  vals: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let n = match list.length(of: names) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  let st1 = internStr(st: st, s: "")
+  let st2 = internFieldNames(names: names, st: st1)
+  let st3 = fresh(st: st2)
+  let keys = tmpName(st: st2)
+  let st4 = fresh(st: st3)
+  let valsA = tmpName(st: st3)
+  let nn = util.intToString(n: n)
+  let st5 = appendCode(
+    st: st4,
+    line: "  " + keys + " = alloca [" + nn + " x ptr]\n"
+      + "  " + valsA + " = alloca [" + nn + " x %OnoVal]\n",
+  )
+  let st6 = emitRecStores(
+    names: names,
+    vals: vals,
+    prefix: prefix,
+    aliases: aliases,
+    st: st5,
+    keys: keys,
+    valsA: valsA,
+    i: 0,
+    n: n,
+  )
+  let st7 = fresh(st: st6)
+  let t = tmpName(st: st6)
+  let emptyId = strId(st: st7, s: "")
+  let st8 = appendCode(
+    st: st7,
+    line: "  " + t + " = call %OnoVal @ono_v_rec(ptr @.str." + util.intToString(n: emptyId)
+      + ", ptr " + keys + ", ptr " + valsA + ", i64 " + nn + ")\n",
+  )
+  return LlvmER(st: st8, val: t)
+}
+
+function emitRecStores(
+  names: List<String>,
+  vals: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+  keys: String,
+  valsA: String,
+  i: Int,
+  n: Int,
+): EmitSt {
+  return match names {
+    [] => st,
+    [name, ...nrest] => match vals {
+      [] => st,
+      [v, ...vrest] => {
+        let er = emitExpr(e: v, prefix: prefix, aliases: aliases, st: st)
+        let id = strId(st: er.st, s: name)
+        let st1 = fresh(st: er.st)
+        let kp = tmpName(st: er.st)
+        let st2 = fresh(st: st1)
+        let vp = tmpName(st: st1)
+        let nn = util.intToString(n: n)
+        let ii = util.intToString(n: i)
+        let st3 = appendCode(
+          st: st2,
+          line: "  " + kp + " = getelementptr [" + nn + " x ptr], ptr " + keys
+            + ", i64 0, i64 " + ii + "\n"
+            + "  store ptr @.str." + util.intToString(n: id) + ", ptr " + kp + "\n"
+            + "  " + vp + " = getelementptr [" + nn + " x %OnoVal], ptr " + valsA
+            + ", i64 0, i64 " + ii + "\n"
+            + "  store %OnoVal " + er.val + ", ptr " + vp + "\n",
+        )
+        produce emitRecStores(
+          names: nrest,
+          vals: vrest,
+          prefix: prefix,
+          aliases: aliases,
+          st: st3,
+          keys: keys,
+          valsA: valsA,
+          i: match i + 1 {
+            Ok(v) => v,
+            Err(_) => i,
+          },
+          n: n,
+        )
+      },
+    },
+  }
+}
+
+function emitIf(
+  cond: Expr,
+  thenItems: List<Expr>,
+  elseItems: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let c = emitExpr(e: cond, prefix: prefix, aliases: aliases, st: st)
+  let branchLocals = c.st.locals
+  let st1 = fresh(st: c.st)
+  let cb = tmpName(st: c.st)
+  let id = util.intToString(n: c.st.tmp)
+  let thenL = "if.then." + id
+  let elseL = "if.else." + id
+  let endL = "if.end." + id
+  let st2 = fresh(st: st1)
+  let slot = tmpName(st: st1)
+  let st3 = appendCode(
+    st: st2,
+    line: "  " + cb + " = call i1 @ono_as_bool(%OnoVal " + c.val + ")\n"
+      + "  " + slot + " = alloca %OnoVal\n"
+      + "  br i1 " + cb + ", label %" + thenL + ", label %" + elseL + "\n"
+      + thenL + ":\n",
+  )
+  let th = emitBlock(items: thenItems, prefix: prefix, aliases: aliases, st: st3)
+  let thenDone = th.st.fnDone
+  // Reset fnDone so the else arm still emits; then-done is tracked separately.
+  let stThen = restoreLocals(st: clearFnDone(st: th.st), locals: branchLocals)
+  let st4 = if (thenDone == Yes) {
+    produce appendCode(st: stThen, line: elseL + ":\n")
+  } else {
+    produce appendCode(
+      st: stThen,
+      line: "  store %OnoVal " + th.val + ", ptr " + slot + "\n"
+        + "  br label %" + endL + "\n"
+        + elseL + ":\n",
+    )
+  }
+  let el = emitBlock(items: elseItems, prefix: prefix, aliases: aliases, st: st4)
+  let elseDone = el.st.fnDone
+  let stElse = restoreLocals(st: el.st, locals: branchLocals)
+  // When both arms exit the function, the join is unreachable.
+  // When only one arm returns, the other must join at endL — and fnDone must
+  // be cleared so the outer function still emits `ret` for the join value.
+  return if (thenDone == Yes && elseDone == Yes) {
+    produce LlvmER(st: markFnDone(st: stElse), val: "%zero_val")
+  } else {
+    let stJoin = clearFnDone(st: stElse)
+    let st5 = if (elseDone == Yes) {
+      // else returned; then already branched to endL (thenDone was No).
+      produce appendCode(st: stJoin, line: endL + ":\n")
+    } else {
+      produce appendCode(
+        st: stJoin,
+        line: "  store %OnoVal " + el.val + ", ptr " + slot + "\n"
+          + "  br label %" + endL + "\n"
+          + endL + ":\n",
+      )
+    }
+    let st6 = fresh(st: st5)
+    let out = tmpName(st: st5)
+    let st7 = appendCode(st: st6, line: "  " + out + " = load %OnoVal, ptr " + slot + "\n")
+    produce LlvmER(st: st7, val: out)
+  }
+}
+
+function emitCoalesce(
+  left: Expr,
+  right: Expr,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let l = emitExpr(e: left, prefix: prefix, aliases: aliases, st: st)
+  let st1 = fresh(st: l.st)
+  let isSome = tmpName(st: l.st)
+  let id = util.intToString(n: l.st.tmp)
+  let someL = "coalesce.some." + id
+  let noneL = "coalesce.none." + id
+  let endL = "coalesce.end." + id
+  let st2 = fresh(st: st1)
+  let slot = tmpName(st: st1)
+  let st3 = appendCode(
+    st: st2,
+    line: "  " + isSome + " = call i1 @ono_option_is_some(%OnoVal " + l.val + ")\n"
+      + "  " + slot + " = alloca %OnoVal\n"
+      + "  br i1 " + isSome + ", label %" + someL + ", label %" + noneL + "\n"
+      + someL + ":\n",
+  )
+  let st4 = fresh(st: st3)
+  let inner = tmpName(st: st3)
+  let st5 = appendCode(
+    st: st4,
+    line: "  " + inner + " = call %OnoVal @ono_option_unwrap(%OnoVal " + l.val + ")\n"
+      + "  store %OnoVal " + inner + ", ptr " + slot + "\n"
+      + "  br label %" + endL + "\n"
+      + noneL + ":\n",
+  )
+  let r = emitExpr(e: right, prefix: prefix, aliases: aliases, st: st5)
+  let st6 = if (r.st.fnDone == Yes) {
+    produce appendCode(st: clearFnDone(st: r.st), line: endL + ":\n")
+  } else {
+    produce appendCode(
+      st: r.st,
+      line: "  store %OnoVal " + r.val + ", ptr " + slot + "\n"
+        + "  br label %" + endL + "\n"
+        + endL + ":\n",
+    )
+  }
+  let st7 = fresh(st: st6)
+  let out = tmpName(st: st6)
+  let st8 = appendCode(st: st7, line: "  " + out + " = load %OnoVal, ptr " + slot + "\n")
+  return LlvmER(st: st8, val: out)
+}
+
+function emitLogical(
+  left: Expr,
+  right: Expr,
+  evaluateRightWhen: Bool,
+  shortcut: Bool,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let l = emitExpr(e: left, prefix: prefix, aliases: aliases, st: st)
+  let st1 = fresh(st: l.st)
+  let condition = tmpName(st: l.st)
+  let id = util.intToString(n: l.st.tmp)
+  let rightL = "logical.right." + id
+  let shortcutL = "logical.shortcut." + id
+  let endL = "logical.end." + id
+  let st2 = fresh(st: st1)
+  let slot = tmpName(st: st1)
+  let trueLabel = if (evaluateRightWhen) { produce rightL } else { produce shortcutL }
+  let falseLabel = if (evaluateRightWhen) { produce shortcutL } else { produce rightL }
+  let st3 = appendCode(
+    st: st2,
+    line: "  " + condition + " = call i1 @ono_as_bool(%OnoVal " + l.val + ")\n"
+      + "  " + slot + " = alloca %OnoVal\n"
+      + "  br i1 " + condition + ", label %" + trueLabel + ", label %" + falseLabel + "\n"
+      + shortcutL + ":\n",
+  )
+  let st4 = fresh(st: st3)
+  let shortcutVal = tmpName(st: st3)
+  let shortcutBit = if (shortcut) { produce "1" } else { produce "0" }
+  let st5 = appendCode(
+    st: st4,
+    line: "  " + shortcutVal + " = call %OnoVal @ono_v_bool(i1 " + shortcutBit + ")\n"
+      + "  store %OnoVal " + shortcutVal + ", ptr " + slot + "\n"
+      + "  br label %" + endL + "\n"
+      + rightL + ":\n",
+  )
+  let r = emitExpr(e: right, prefix: prefix, aliases: aliases, st: st5)
+  let st6 = if (r.st.fnDone == Yes) {
+    produce appendCode(st: clearFnDone(st: r.st), line: endL + ":\n")
+  } else {
+    let stBool = fresh(st: r.st)
+    let rightBool = tmpName(st: r.st)
+    let stValue = fresh(st: stBool)
+    let rightVal = tmpName(st: stBool)
+    produce appendCode(
+      st: stValue,
+      line: "  " + rightBool + " = call i1 @ono_as_bool(%OnoVal " + r.val + ")\n"
+        + "  " + rightVal + " = call %OnoVal @ono_v_bool(i1 " + rightBool + ")\n"
+        + "  store %OnoVal " + rightVal + ", ptr " + slot + "\n"
+        + "  br label %" + endL + "\n"
+        + endL + ":\n",
+    )
+  }
+  let st7 = fresh(st: st6)
+  let out = tmpName(st: st6)
+  let st8 = appendCode(st: st7, line: "  " + out + " = load %OnoVal, ptr " + slot + "\n")
+  return LlvmER(st: st8, val: out)
+}
+
+function emitPipeStage(
+  subject: Expr,
+  stage: Expr,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  return match stage {
+    ECall(callee: callee, argLabels: labels, argVals: vals, span: _) => emitCall(
+      callee: callee,
+      labels: list.prepend(item: "", onto: labels),
+      vals: list.prepend(item: subject, onto: vals),
+      prefix: prefix,
+      aliases: aliases,
+      st: st,
+    ),
+    _ => emitCall(
+      callee: stage,
+      labels: [""],
+      vals: [subject],
+      prefix: prefix,
+      aliases: aliases,
+      st: st,
+    ),
+  }
+}
+
+function emitOptionalPipe(
+  subject: Expr,
+  stage: Expr,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let s = emitExpr(e: subject, prefix: prefix, aliases: aliases, st: st)
+  let outerLocals = s.st.locals
+  let st1 = fresh(st: s.st)
+  let isSome = tmpName(st: s.st)
+  let id = util.intToString(n: s.st.tmp)
+  let someL = "optpipe.some." + id
+  let noneL = "optpipe.none." + id
+  let endL = "optpipe.end." + id
+  let st2 = fresh(st: st1)
+  let slot = tmpName(st: st1)
+  let st3 = appendCode(
+    st: st2,
+    line: "  " + isSome + " = call i1 @ono_option_is_some(%OnoVal " + s.val + ")\n"
+      + "  " + slot + " = alloca %OnoVal\n"
+      + "  br i1 " + isSome + ", label %" + someL + ", label %" + noneL + "\n"
+      + someL + ":\n",
+  )
+  let st4 = fresh(st: st3)
+  let inner = tmpName(st: st3)
+  let hidden = "__ono_opt_pipe_" + id
+  let st5 = appendCode(
+    st: st4,
+    line: "  " + inner + " = call %OnoVal @ono_option_unwrap(%OnoVal " + s.val + ")\n",
+  )
+  let st6 = bindLocal(st: st5, name: hidden, val: inner)
+  let stageResult = emitPipeStage(
+    subject: EVar(name: hidden, span: Span(start: 0, end: 0)),
+    stage: stage,
+    prefix: prefix,
+    aliases: aliases,
+    st: st6,
+  )
+  let st7 = fresh(st: stageResult.st)
+  let wrapped = tmpName(st: stageResult.st)
+  let st8 = appendCode(
+    st: restoreLocals(st: st7, locals: outerLocals),
+    line: "  " + wrapped + " = call %OnoVal @ono_option_flatten(%OnoVal "
+      + stageResult.val + ")\n"
+      + "  store %OnoVal " + wrapped + ", ptr " + slot + "\n"
+      + "  br label %" + endL + "\n"
+      + noneL + ":\n",
+  )
+  let st9 = fresh(st: st8)
+  let none = tmpName(st: st8)
+  let st10 = appendCode(
+    st: st9,
+    line: "  " + none + " = call %OnoVal @ono_v_none()\n"
+      + "  store %OnoVal " + none + ", ptr " + slot + "\n"
+      + "  br label %" + endL + "\n"
+      + endL + ":\n",
+  )
+  let st11 = fresh(st: st10)
+  let out = tmpName(st: st10)
+  let st12 = appendCode(st: st11, line: "  " + out + " = load %OnoVal, ptr " + slot + "\n")
+  return LlvmER(st: st12, val: out)
+}
+
+function emitCall(
+  callee: Expr,
+  labels: List<String>,
+  vals: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let ar = emitExprList(items: vals, prefix: prefix, aliases: aliases, st: st, acc: [])
+  return match callee {
+    EVar(name: name, span: _) => {
+      if (name == "Some") {
+        produce emitUnaryCtor(rt: "ono_v_some", args: ar.vals, st: ar.st)
+      } else if (name == "Ok") {
+        produce emitUnaryCtor(rt: "ono_v_ok", args: ar.vals, st: ar.st)
+      } else if (name == "Err") {
+        produce emitUnaryCtor(rt: "ono_v_err", args: ar.vals, st: ar.st)
+      } else if (name == "None") {
+        let st1 = fresh(st: ar.st)
+        let t = tmpName(st: ar.st)
+        let st2 = appendCode(st: st1, line: "  " + t + " = call %OnoVal @ono_v_none()\n")
+        produce LlvmER(st: st2, val: t)
+      } else if (isLocalBound(st: ar.st, name: rsIdent(name: name)) == Yes) {
+        // First-class function value in a local slot.
+        let er = emitVar(name: name, prefix: prefix, st: ar.st)
+        produce emitApply(fnVal: er.val, args: ar.vals, st: er.st)
+      } else {
+        let mangled = prefix + "_" + rsIdent(name: name)
+        let ordered = resolveCallArgs(
+          labels: labels,
+          valueExprs: vals,
+          vals: ar.vals,
+          mangled: mangled,
+          pref: "",
+          name: name,
+          st: ar.st,
+        )
+        produce match ordered {
+          None => emitBad(st: ar.st),
+          Some(args) => emitNamedCall(name: name, args: args, prefix: prefix, st: ar.st),
+        }
+      }
+    },
+    EField(base: base, name: name, span: _) => if (name == "get") {
+      produce match labels {
+        ["at"] => match ar.vals {
+          [key] => {
+            let receiver = emitExpr(e: base, prefix: prefix, aliases: aliases, st: ar.st)
+            produce emitRuntime2(
+              rt: "ono_index_get",
+              args: [receiver.val, key],
+              st: receiver.st,
+            )
+          },
+          _ => emitBad(st: ar.st),
+        },
+        _ => emitFieldCall(
+          base: base,
+          name: name,
+          labels: labels,
+          valueExprs: vals,
+          args: ar.vals,
+          prefix: prefix,
+          aliases: aliases,
+          st: ar.st,
+        ),
+      }
+    } else {
+      produce emitFieldCall(
+        base: base,
+        name: name,
+        labels: labels,
+        valueExprs: vals,
+        args: ar.vals,
+        prefix: prefix,
+        aliases: aliases,
+        st: ar.st,
+      )
+    },
+    // First-class: ((n: Int) => ...)(41) or other expression callees
+    _ => {
+      let er = emitExpr(
+        e: callee,
+        prefix: prefix,
+        aliases: aliases,
+        st: ar.st,
+      )
+      produce emitApply(fnVal: er.val, args: ar.vals, st: er.st)
+    },
+  }
+}
+
+function emitFieldCall(
+  base: Expr,
+  name: String,
+  labels: List<String>,
+  valueExprs: List<Expr>,
+  args: List<String>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  return match base {
+      EVar(name: modName, span: _) => match lookupAlias(aliases: aliases, name: modName) {
+        Some(pref) => {
+          let mangled = pref + "_" + rsIdent(name: name)
+          let ordered = resolveCallArgs(
+            labels: labels,
+            valueExprs: valueExprs,
+            vals: args,
+            mangled: mangled,
+            pref: pref,
+            name: name,
+            st: st,
+          )
+          produce match ordered {
+            None => emitBad(st: st),
+            Some(args) => emitPrefixedCall(
+              pref: pref,
+              name: name,
+              args: args,
+              prefix: prefix,
+              st: st,
+            ),
+          }
+        },
+        None => {
+          let ordered = resolveCallArgs(
+            labels: labels,
+            valueExprs: valueExprs,
+            vals: args,
+            mangled: prefix + "_" + rsIdent(name: name),
+            pref: "",
+            name: name,
+            st: st,
+          )
+          produce match ordered {
+            None => emitBad(st: st),
+            Some(args) => emitNamedCall(name: name, args: args, prefix: prefix, st: st),
+          }
+        },
+      },
+      _ => {
+        // e.g. obj.method not supported for first-class apply yet
+        produce emitBad(st: st)
+      },
+  }
+}
+
+function resolveCallArgs(
+  labels: List<String>,
+  valueExprs: List<Expr>,
+  vals: List<String>,
+  mangled: String,
+  pref: String,
+  name: String,
+  st: EmitSt,
+): Option<List<String>> {
+  // Reorder when proto is known. Soft-fail (source order) only when the callee
+  // is unknown. If a proto is known but labels cannot be ordered → None → emitBad.
+  // Prefer: mangled sig → bare name (shape ctors) → stdlib/POSIX protocol.
+  let proto = match lookupSig(sigs: st.sigs, mangled: mangled) {
+    Some(ps) => Some(ps),
+    None => match lookupSig(sigs: st.sigs, mangled: name) {
+      Some(ps) => Some(ps),
+      None => stdlibProto(pref: pref, name: name),
+    },
+  }
+  return match proto {
+    None => Some(vals),
+    Some(ps) => {
+      let actualLabels = effectiveArgLabels(labels: labels, vals: valueExprs, proto: ps)
+      produce if (anyNonEmptyLabel(labels: actualLabels) == No) {
+        produce Some(vals)
+      } else {
+        produce orderLabeledArgs(labels: actualLabels, vals: vals, proto: ps)
+      }
+    },
+  }
+}
+
+/// A bare variable is the label-pun form (`f(value)` means
+/// `f(value: value)`). Other bare expressions remain positional.
+function effectiveArgLabels(
+  labels: List<String>,
+  vals: List<Expr>,
+  proto: List<String>,
+): List<String> {
+  return match labels {
+    [] => [],
+    [label, ...labelRest] => match vals {
+      [] => [],
+      [value, ...valueRest] => list.prepend(
+        item: if (label == "") {
+          produce match value {
+            EVar(name: name, span: _) => if (stringListContains(items: proto, name: name) == Yes) {
+              produce name
+            } else {
+              produce ""
+            },
+            _ => "",
+          }
+        } else {
+          produce label
+        },
+        onto: effectiveArgLabels(labels: labelRest, vals: valueRest, proto: proto),
+      ),
+    },
+  }
+}
+
+function stringListContains(items: List<String>, name: String): Pred {
+  return match items {
+    [] => No,
+    [item, ...rest] => if (item == name) {
+      produce Yes
+    } else {
+      produce stringListContains(items: rest, name: name)
+    },
+  }
+}
+
+type ArgList = ArgList(st: EmitSt, vals: List<String>)
+
+function emitExprList(
+  items: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+  acc: List<String>,
+): ArgList {
+  return match items {
+    [] => ArgList(st: st, vals: acc),
+    [e, ...rest] => {
+      let er = emitExpr(e: e, prefix: prefix, aliases: aliases, st: st)
+      produce emitExprList(
+        items: rest,
+        prefix: prefix,
+        aliases: aliases,
+        st: er.st,
+        acc: list.append(item: er.val, onto: acc),
+      )
+    },
+  }
+}
+
+function emitUnaryCtor(rt: String, args: List<String>, st: EmitSt): LlvmER {
+  return match args {
+    [a, ..._] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @" + rt + "(%OnoVal " + a + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    [] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(st: st1, line: "  " + t + " = call %OnoVal @ono_v_none()\n")
+      produce LlvmER(st: st2, val: t)
+    },
+  }
+}
+
+function emitNamedCall(
+  name: String,
+  args: List<String>,
+  prefix: String,
+  st: EmitSt,
+): LlvmER {
+  if (name == "rawPrepend" || name == "prepend") {
+    return emitRuntime2(rt: "ono_list_prepend", args: args, st: st)
+  } else if (name == "rawAppend" || name == "append") {
+    return emitRuntime2(rt: "ono_list_append", args: args, st: st)
+  } else if (name == "rawAdd") {
+    return emitRuntime2(rt: "ono_rt_add", args: args, st: st)
+  } else if (name == "rawSub") {
+    return emitRuntime2(rt: "ono_rt_sub", args: args, st: st)
+  } else if (name == "rawMul") {
+    return emitRuntime2(rt: "ono_rt_mul", args: args, st: st)
+  } else if (name == "rawDiv") {
+    return emitRuntime2(rt: "ono_rt_div", args: args, st: st)
+  } else if (name == "rawRem") {
+    return emitRuntime2(rt: "ono_rt_rem", args: args, st: st)
+  } else if (name == "rawNeg") {
+    return emitRuntime1(rt: "ono_rt_neg", args: args, st: st)
+  } else if (name == "rawNot") {
+    return emitRuntime1(rt: "ono_rt_not", args: args, st: st)
+  } else if (name == "loadEmpty" || name == "rawEmpty") {
+    let st1 = fresh(st: st)
+    let t = tmpName(st: st)
+    let st2 = appendCode(
+      st: st1,
+      line: "  " + t + " = call %OnoVal @ono_v_list(ptr null, i64 0)\n",
+    )
+    return LlvmER(st: st2, val: t)
+  } else if (util.isUpperIdent(name: name) == Yes) {
+    return emitCtorCall(name: name, args: args, prefix: prefix, st: st)
+  } else {
+    let mangled = prefix + "_" + rsIdent(name: name)
+    return emitFnCall(mangled: mangled, args: args, st: st)
+  }
+}
+
+function emitPrefixedCall(
+  pref: String,
+  name: String,
+  args: List<String>,
+  prefix: String,
+  st: EmitSt,
+): LlvmER {
+  let usePref = if (pref == "") { produce prefix } else { produce pref }
+  if (util.startsWith(s: usePref, prefix: "m_lib_std_native_") == Yes) {
+    // POSIX packages are ordinary source modules. Their private extern
+    // adapters carry the exact `rt:posix/*` provenance to the C ABI; public
+    // names never participate in runtime dispatch.
+    return emitFnCall(mangled: usePref + "_" + rsIdent(name: name), args: args, st: st)
+  } else if (usePref == "ono_result") {
+    if (name == "map") {
+      return emitRuntime2(rt: "ono_result_map", args: args, st: st)
+    } else if (name == "mapErr") {
+      return emitRuntime2(rt: "ono_result_mapErr", args: args, st: st)
+    } else {
+      return emitBad(st: st)
+    }
+  } else if (usePref == "ono_log") {
+    if (name == "info") {
+      return emitRuntime1(rt: "ono_posix_print", args: args, st: st)
+    } else if (name == "warn" || name == "error") {
+      return emitRuntime1(rt: "ono_posix_eprint", args: args, st: st)
+    } else {
+      return emitBad(st: st)
+    }
+  } else if (usePref == "ono_string") {
+    if (name == "length" || name == "rawLength") {
+      return emitStringLength(args: args, st: st)
+    } else if (name == "utf16Length" || name == "rawUtf16Length") {
+      return emitRuntime1(rt: "ono_string_utf16Length", args: args, st: st)
+    } else if (name == "utf8ByteLength" || name == "rawUtf8ByteLength") {
+      return emitRuntime1(rt: "ono_string_utf8ByteLength", args: args, st: st)
+    } else if (name == "firstUtf8Byte" || name == "rawFirstUtf8Byte") {
+      return emitRuntime1(rt: "ono_string_firstUtf8Byte", args: args, st: st)
+    } else if (name == "fromCodePoint" || name == "rawFromCodePoint") {
+      return emitRuntime1(rt: "ono_string_fromCodePoint", args: args, st: st)
+    } else if (name == "utf16ColumnAtUtf8Offset" || name == "rawUtf16ColumnAtUtf8Offset") {
+      return emitRuntime2(rt: "ono_string_utf16ColumnAtUtf8Offset", args: args, st: st)
+    } else if (name == "utf8OffsetAtUtf16Position" || name == "rawUtf8OffsetAtUtf16Position") {
+      return emitRuntime3(rt: "ono_string_utf8OffsetAtUtf16Position", args: args, st: st)
+    } else if (name == "slice" || name == "rawSlice") {
+      return emitRuntime3(rt: "ono_string_slice", args: args, st: st)
+    } else if (name == "compare" || name == "rawCompare") {
+      return emitRuntime2(rt: "ono_string_compare", args: args, st: st)
+    } else if (name == "concat" || name == "rawConcat" || name == "add" || name == "rawAdd") {
+      return emitRuntime2(rt: "ono_string_concat", args: args, st: st)
+    } else {
+      let mangled = usePref + "_" + rsIdent(name: name)
+      return emitFnCall(mangled: mangled, args: args, st: st)
+    }
+  } else if (usePref == "ono_float") {
+    if (name == "literalIsFinite" || name == "rawLiteralIsFinite") {
+      return emitRuntime1(rt: "ono_float_literalIsFinite", args: args, st: st)
+    } else {
+      return emitBad(st: st)
+    }
+  } else if (usePref == "ono_int") {
+    if (name == "toString" || name == "rawToString") {
+      return emitRuntime1(rt: "ono_int_toString", args: args, st: st)
+    } else if (name == "fromString" || name == "rawFromString") {
+      return emitRuntime1(rt: "ono_int_fromString", args: args, st: st)
+    } else if (name == "add" || name == "rawAdd" || name == "mixAdd") {
+      return emitRuntime2(rt: "ono_rt_add", args: args, st: st)
+    } else if (name == "sub" || name == "rawSub" || name == "mixSub") {
+      return emitRuntime2(rt: "ono_rt_sub", args: args, st: st)
+    } else if (name == "mul" || name == "rawMul" || name == "mixMul") {
+      return emitRuntime2(rt: "ono_rt_mul", args: args, st: st)
+    } else if (name == "div" || name == "rawDiv" || name == "mixDiv") {
+      return emitRuntime2(rt: "ono_rt_div", args: args, st: st)
+    } else if (name == "rem" || name == "rawRem") {
+      return emitRuntime2(rt: "ono_rt_rem", args: args, st: st)
+    } else if (name == "neg" || name == "rawNeg") {
+      return emitRuntime1(rt: "ono_rt_neg", args: args, st: st)
+    } else {
+      let mangled = usePref + "_" + rsIdent(name: name)
+      return emitFnCall(mangled: mangled, args: args, st: st)
+    }
+  } else if (usePref == "ono_bytes") {
+    if (name == "empty" || name == "loadEmpty") {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(st: st1, line: "  " + t + " = call %OnoVal @ono_bytes_empty()\n")
+      return LlvmER(st: st2, val: t)
+    } else if (name == "fromUtf8" || name == "rawFromUtf8") {
+      return emitRuntime1(rt: "ono_bytes_from_utf8", args: args, st: st)
+    } else if (name == "toUtf8" || name == "rawToUtf8") {
+      return emitRuntime1(rt: "ono_bytes_to_utf8", args: args, st: st)
+    } else if (name == "length" || name == "rawLength") {
+      return emitRuntime1(rt: "ono_bytes_length", args: args, st: st)
+    } else if (name == "concat" || name == "rawConcat") {
+      return emitRuntime2(rt: "ono_bytes_concat", args: args, st: st)
+    } else if (name == "slice" || name == "rawSlice") {
+      return emitRuntime3(rt: "ono_bytes_slice", args: args, st: st)
+    } else if (name == "get" || name == "rawGet") {
+      return emitRuntime2(rt: "ono_bytes_get", args: args, st: st)
+    } else if (name == "fromIntList" || name == "rawFromIntList") {
+      return emitRuntime1(rt: "ono_bytes_from_int_list", args: args, st: st)
+    } else if (name == "toIntList" || name == "rawToIntList") {
+      return emitRuntime1(rt: "ono_bytes_to_int_list", args: args, st: st)
+    } else if (name == "u8" || name == "rawU8") {
+      return emitRuntime1(rt: "ono_bytes_u8", args: args, st: st)
+    } else if (name == "i32Be" || name == "rawI32Be") {
+      return emitRuntime1(rt: "ono_bytes_i32_be", args: args, st: st)
+    } else if (name == "i16Be" || name == "rawI16Be") {
+      return emitRuntime1(rt: "ono_bytes_i16_be", args: args, st: st)
+    } else if (name == "readI32Be" || name == "rawReadI32Be") {
+      return emitRuntime2(rt: "ono_bytes_read_i32_be", args: args, st: st)
+    } else if (name == "readI16Be" || name == "rawReadI16Be") {
+      return emitRuntime2(rt: "ono_bytes_read_i16_be", args: args, st: st)
+    } else if (name == "readU8" || name == "rawReadU8") {
+      return emitRuntime2(rt: "ono_bytes_read_u8", args: args, st: st)
+    } else {
+      return emitBad(st: st)
+    }
+  } else if (usePref == "ono_dict") {
+    if (name == "empty") {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(st: st1, line: "  " + t + " = call %OnoVal @ono_dict_empty()\n")
+      return LlvmER(st: st2, val: t)
+    } else if (name == "insert") {
+      return emitRuntime3(rt: "ono_dict_insert", args: args, st: st)
+    } else if (name == "get") {
+      return emitRuntime2(rt: "ono_dict_get", args: args, st: st)
+    } else if (name == "from") {
+      return emitRuntime1(rt: "ono_dict_from", args: args, st: st)
+    } else if (name == "toList") {
+      return emitRuntime1(rt: "ono_dict_to_list", args: args, st: st)
+    } else {
+      return emitBad(st: st)
+    }
+  } else if (usePref == "ono_json") {
+    if (name == "parse" || name == "rawParse") {
+      return emitRuntime1(rt: "ono_json_parse", args: args, st: st)
+    } else if (name == "stringify" || name == "rawStringify") {
+      return emitRuntime1(rt: "ono_json_stringify", args: args, st: st)
+    } else if (name == "string" || name == "rawString") {
+      return emitRuntime1(rt: "ono_json_string", args: args, st: st)
+    } else if (name == "int" || name == "rawInt") {
+      return emitRuntime1(rt: "ono_json_int", args: args, st: st)
+    } else if (name == "bool" || name == "rawBool") {
+      return emitRuntime1(rt: "ono_json_bool", args: args, st: st)
+    } else if (name == "nullValue" || name == "rawNull") {
+      return emitRuntime1(rt: "ono_json_null", args: args, st: st)
+    } else if (name == "array" || name == "rawArray") {
+      return emitRuntime1(rt: "ono_json_array", args: args, st: st)
+    } else if (name == "object" || name == "rawObject") {
+      return emitRuntime1(rt: "ono_json_object", args: args, st: st)
+    } else if (name == "get" || name == "rawGet") {
+      return emitRuntime2(rt: "ono_json_get", args: args, st: st)
+    } else if (name == "asString" || name == "rawAsString") {
+      return emitRuntime1(rt: "ono_json_as_string", args: args, st: st)
+    } else if (name == "asInt" || name == "rawAsInt") {
+      return emitRuntime1(rt: "ono_json_as_int", args: args, st: st)
+    } else if (name == "asList" || name == "rawAsList") {
+      return emitRuntime1(rt: "ono_json_as_list", args: args, st: st)
+    } else {
+      return emitBad(st: st)
+    }
+  } else if (usePref == "ono_list") {
+    if (name == "prepend" || name == "rawPrepend") {
+      return emitRuntime2(rt: "ono_list_prepend", args: args, st: st)
+    } else if (name == "append" || name == "rawAppend") {
+      return emitRuntime2(rt: "ono_list_append", args: args, st: st)
+    } else if (name == "length" || name == "rawLength") {
+      return emitListLength(args: args, st: st)
+    } else if (name == "head" || name == "rawHead") {
+      return emitListHead(args: args, st: st)
+    } else if (name == "tail" || name == "rawTail") {
+      return emitRuntime1(rt: "ono_list_tail", args: args, st: st)
+    } else if (name == "reverse" || name == "rawReverse") {
+      return emitRuntime1(rt: "ono_list_reverse", args: args, st: st)
+    } else if (name == "last" || name == "rawLast") {
+      return emitRuntime1(rt: "ono_list_last", args: args, st: st)
+    } else if (name == "find" || name == "rawFind") {
+      return emitRuntime2(rt: "ono_list_find", args: args, st: st)
+    } else if (name == "map") {
+      return emitRuntime2(rt: "ono_list_map", args: args, st: st)
+    } else if (name == "filter") {
+      return emitRuntime2(rt: "ono_list_filter", args: args, st: st)
+    } else if (name == "fold") {
+      return emitRuntime3(rt: "ono_list_fold", args: args, st: st)
+    } else if (name == "sort") {
+      return emitRuntime2(rt: "ono_list_sort", args: args, st: st)
+    } else {
+      let mangled = usePref + "_" + rsIdent(name: name)
+      return emitFnCall(mangled: mangled, args: args, st: st)
+    }
+  } else if (util.startsWith(s: usePref, prefix: "ono_") == Yes) {
+    if (name == "prepend" || name == "rawPrepend") {
+      return emitRuntime2(rt: "ono_list_prepend", args: args, st: st)
+    } else if (name == "append" || name == "rawAppend") {
+      return emitRuntime2(rt: "ono_list_append", args: args, st: st)
+    } else {
+      let mangled = usePref + "_" + rsIdent(name: name)
+      return emitFnCall(mangled: mangled, args: args, st: st)
+    }
+  } else {
+    let mangled = usePref + "_" + rsIdent(name: name)
+    return emitFnCall(mangled: mangled, args: args, st: st)
+  }
+}
+
+function emitStringLength(args: List<String>, st: EmitSt): LlvmER {
+  return match args {
+    [a, ..._] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @ono_string_length(%OnoVal " + a + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    [] => emitBad(st: st),
+  }
+}
+
+function emitRuntime3(rt: String, args: List<String>, st: EmitSt): LlvmER {
+  return match args {
+    [a, b, c, ..._] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @" + rt
+          + "(%OnoVal " + a + ", %OnoVal " + b + ", %OnoVal " + c + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    [a, b] => emitRuntime2(rt: rt, args: [a, b], st: st),
+    [a] => emitRuntime1(rt: rt, args: [a], st: st),
+    [] => emitBad(st: st),
+  }
+}
+
+function emitListLength(args: List<String>, st: EmitSt): LlvmER {
+  return match args {
+    [a, ..._] => {
+      let st1 = fresh(st: st)
+      let n = tmpName(st: st)
+      let st2 = fresh(st: st1)
+      let iv = tmpName(st: st1)
+      let st3 = fresh(st: st2)
+      let t = tmpName(st: st2)
+      let st4 = appendCode(
+        st: st3,
+        line: "  " + n + " = call i64 @ono_list_len(%OnoVal " + a + ")\n"
+          + "  " + iv + " = call %OnoVal @ono_v_int(i64 " + n + ")\n"
+          + "  " + t + " = call %OnoVal @ono_v_ok(%OnoVal " + iv + ")\n",
+      )
+      produce LlvmER(st: st4, val: t)
+    },
+    [] => emitBad(st: st),
+  }
+}
+
+function emitListHead(args: List<String>, st: EmitSt): LlvmER {
+  return emitRuntime1(rt: "ono_list_head", args: args, st: st)
+}
+
+function emitRuntime1(rt: String, args: List<String>, st: EmitSt): LlvmER {
+  return match args {
+    [a, ..._] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @" + rt + "(%OnoVal " + a + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    [] => {
+      let st1 = fresh(st: st)
+      let u = tmpName(st: st)
+      let st2 = fresh(st: st1)
+      let t = tmpName(st: st1)
+      let st3 = appendCode(
+        st: st2,
+        line: "  " + u + " = call %OnoVal @ono_v_unit()\n"
+          + "  " + t + " = call %OnoVal @" + rt + "(%OnoVal " + u + ")\n",
+      )
+      produce LlvmER(st: st3, val: t)
+    },
+  }
+}
+
+function emitRuntime2(rt: String, args: List<String>, st: EmitSt): LlvmER {
+  return match args {
+    [a, b, ..._] => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + t + " = call %OnoVal @" + rt + "(%OnoVal " + a + ", %OnoVal " + b + ")\n",
+      )
+      produce LlvmER(st: st2, val: t)
+    },
+    [a] => emitRuntime1(rt: rt, args: [a], st: st),
+    [] => emitBad(st: st),
+  }
+}
+
+function emitFnCall(mangled: String, args: List<String>, st: EmitSt): LlvmER {
+  let st1 = fresh(st: st)
+  let t = tmpName(st: st)
+  let argStr = joinArgs(args: args, acc: "", first: Yes)
+  let st2 = appendCode(
+    st: st1,
+    line: "  " + t + " = call %OnoVal @" + mangled + "(" + argStr + ")\n",
+  )
+  return LlvmER(st: st2, val: t)
+}
+
+function joinArgs(args: List<String>, acc: String, first: Pred): String {
+  return match args {
+    [] => acc,
+    [a, ...rest] => {
+      let piece = "%OnoVal " + a
+      let next = match first {
+        Yes => piece,
+        No => acc + ", " + piece,
+      }
+      produce joinArgs(args: rest, acc: next, first: No)
+    },
+  }
+}
+
+function emitCtorCall(
+  name: String,
+  args: List<String>,
+  prefix: String,
+  st: EmitSt,
+): LlvmER {
+  let n = match list.length(of: args) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  // Prefer unprefixed global ctor alias (emitGlobalCtorAliases).
+  if (n == 0) {
+    let st1 = fresh(st: st)
+    let t = tmpName(st: st)
+    let st2 = appendCode(
+      st: st1,
+      line: "  " + t + " = call %OnoVal @" + name + "_get()\n",
+    )
+    return LlvmER(st: st2, val: t)
+  } else {
+    // Silence unused-prefix if checker is strict: fall back only if needed later.
+    let mangled = if (prefix == "") {
+      produce name
+    } else {
+      produce name
+    }
+    return emitFnCall(mangled: mangled, args: args, st: st)
+  }
+}
+
+function emitMatch(
+  scrut: Expr,
+  pats: List<Pattern>,
+  guards: List<Option<Expr>>,
+  bodies: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+): LlvmER {
+  let s = emitExpr(e: scrut, prefix: prefix, aliases: aliases, st: st)
+  let st1 = fresh(st: s.st)
+  let slot = tmpName(st: s.st)
+  let id = util.intToString(n: s.st.tmp)
+  let endL = "match.end." + id
+  let st2 = appendCode(st: st1, line: "  " + slot + " = alloca %OnoVal\n")
+  let st3 = emitArms(
+    pats: pats,
+    guards: guards,
+    bodies: bodies,
+    scr: s.val,
+    slot: slot,
+    endL: endL,
+    prefix: prefix,
+    aliases: aliases,
+    st: st2,
+    i: 0,
+  )
+  let st4 = appendCode(
+    st: st3,
+    line: "  call void @ono_panic_match(%OnoVal " + s.val + ")\n  unreachable\n" + endL + ":\n",
+  )
+  let st5 = fresh(st: st4)
+  let out = tmpName(st: st4)
+  let st6 = appendCode(st: st5, line: "  " + out + " = load %OnoVal, ptr " + slot + "\n")
+  return LlvmER(st: st6, val: out)
+}
+
+function emitArms(
+  pats: List<Pattern>,
+  guards: List<Option<Expr>>,
+  bodies: List<Expr>,
+  scr: String,
+  slot: String,
+  endL: String,
+  prefix: String,
+  aliases: List<Alias>,
+  st: EmitSt,
+  i: Int,
+): EmitSt {
+  return match pats {
+    [] => st,
+    [pat, ...prest] => match guards {
+      [] => st,
+      [guard, ...grest] => match bodies {
+      [] => st,
+      [body, ...brest] => {
+        let armLocals = st.locals
+        let id = util.intToString(n: st.tmp) + "." + util.intToString(n: i)
+        let bodyL = "match.arm." + id
+        let nextL = "match.next." + id
+        let cr = emitPatCond(pat: pat, scr: scr, st: clearFnDone(st: st))
+        let st1 = appendCode(
+          st: cr.st,
+          line: "  br i1 " + cr.val + ", label %" + bodyL + ", label %" + nextL + "\n"
+            + bodyL + ":\n",
+        )
+        let st2 = emitPatBinds(pat: pat, scr: scr, st: st1)
+        let stBody = match guard {
+          None => st2,
+          Some(condition) => {
+            let gr = emitExpr(
+              e: condition,
+              prefix: prefix,
+              aliases: aliases,
+              st: st2,
+            )
+            let stG1 = fresh(st: gr.st)
+            let raw = tmpName(st: gr.st)
+            let guardBodyL = "match.guard." + id
+            produce appendCode(
+              st: stG1,
+              line: "  " + raw + " = call i1 @ono_as_bool(%OnoVal " + gr.val + ")\n"
+                + "  br i1 " + raw + ", label %" + guardBodyL + ", label %" + nextL + "\n"
+                + guardBodyL + ":\n",
+            )
+          },
+        }
+        // Prefer emitExpr for arm bodies. Use emitBlock only when the arm is an
+        // explicit block (so early `return` inside `{ ... }` still works).
+        let br = match body {
+          EBlock(items: items, span: _) =>
+            emitArmBlock(
+              items: items,
+              slot: slot,
+              endL: endL,
+              prefix: prefix,
+              aliases: aliases,
+              st: stBody,
+              last: "%zero_val",
+            ),
+          EReturn(inner: inner, span: _) => {
+            let er = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: stBody)
+            let stR = appendCode(
+              st: er.st,
+              line: "  ret %OnoVal " + er.val + "\n",
+            )
+            produce LlvmER(st: markFnDone(st: stR), val: er.val)
+          },
+          _ => emitExpr(e: body, prefix: prefix, aliases: aliases, st: stBody),
+        }
+        let st3WithArmLocals = if (br.st.fnDone == Yes) {
+          produce appendCode(st: clearFnDone(st: br.st), line: nextL + ":\n")
+        } else {
+          produce appendCode(
+            st: br.st,
+            line: "  store %OnoVal " + br.val + ", ptr " + slot + "\n"
+              + "  br label %" + endL + "\n"
+              + nextL + ":\n",
+            )
+        }
+        let st3 = restoreLocals(st: st3WithArmLocals, locals: armLocals)
+        produce emitArms(
+          pats: prest,
+          guards: grest,
+          bodies: brest,
+          scr: scr,
+          slot: slot,
+          endL: endL,
+          prefix: prefix,
+          aliases: aliases,
+          st: st3,
+          i: match i + 1 {
+            Ok(v) => v,
+            Err(_) => i,
+          },
+        )
+      },
+      },
+    },
+  }
+}
+
+type LlvmCR = LlvmCR(st: EmitSt, val: String)
+
+function emitPatCond(pat: Pattern, scr: String, st: EmitSt): LlvmCR {
+  return match pat {
+    PWild => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(st: st1, line: "  " + t + " = add i1 0, 1\n")
+      produce LlvmCR(st: st2, val: t)
+    },
+    PBind(name: _, linear: _) => {
+      let st1 = fresh(st: st)
+      let t = tmpName(st: st)
+      let st2 = appendCode(st: st1, line: "  " + t + " = add i1 0, 1\n")
+      produce LlvmCR(st: st2, val: t)
+    },
+    PLitInt(value: v) => {
+      let st1 = fresh(st: st)
+      let tag = tmpName(st: st)
+      let st2 = fresh(st: st1)
+      let pay = tmpName(st: st1)
+      let st3 = fresh(st: st2)
+      let c1 = tmpName(st: st2)
+      let st4 = fresh(st: st3)
+      let c2 = tmpName(st: st3)
+      let st5 = fresh(st: st4)
+      let c = tmpName(st: st4)
+      let st6 = appendCode(
+        st: st5,
+        line: "  " + tag + " = extractvalue %OnoVal " + scr + ", 0\n"
+          + "  " + pay + " = extractvalue %OnoVal " + scr + ", 1\n"
+          + "  " + c1 + " = icmp eq i64 " + tag + ", 1\n"
+          + "  " + c2 + " = icmp eq i64 " + pay + ", " + util.intToString(n: v) + "\n"
+          + "  " + c + " = and i1 " + c1 + ", " + c2 + "\n",
+      )
+      produce LlvmCR(st: st6, val: c)
+    },
+    PLitBool(value: v) => {
+      let bv = if (v) {
+        produce 1
+      } else {
+        produce 0
+      }
+      let st1 = fresh(st: st)
+      let tag = tmpName(st: st)
+      let st2 = fresh(st: st1)
+      let pay = tmpName(st: st1)
+      let st3 = fresh(st: st2)
+      let c1 = tmpName(st: st2)
+      let st4 = fresh(st: st3)
+      let c2 = tmpName(st: st3)
+      let st5 = fresh(st: st4)
+      let c = tmpName(st: st4)
+      let st6 = appendCode(
+        st: st5,
+        line: "  " + tag + " = extractvalue %OnoVal " + scr + ", 0\n"
+          + "  " + pay + " = extractvalue %OnoVal " + scr + ", 1\n"
+          + "  " + c1 + " = icmp eq i64 " + tag + ", 2\n"
+          + "  " + c2 + " = icmp eq i64 " + pay + ", " + util.intToString(n: bv) + "\n"
+          + "  " + c + " = and i1 " + c1 + ", " + c2 + "\n",
+      )
+      produce LlvmCR(st: st6, val: c)
+    },
+    PLitVoid => {
+      let st1 = fresh(st: st)
+      let tag = tmpName(st: st)
+      let st2 = fresh(st: st1)
+      let c = tmpName(st: st1)
+      let st3 = appendCode(
+        st: st2,
+        line: "  " + tag + " = extractvalue %OnoVal " + scr + ", 0\n"
+          + "  " + c + " = icmp eq i64 " + tag + ", 0\n",
+      )
+      produce LlvmCR(st: st3, val: c)
+    },
+    PLitStr(value: v) => {
+      // Real string equality via runtime compare → Equal tag (not silent false).
+      let st0 = internStr(st: st, s: "Equal")
+      let st1 = internStr(st: st0, s: v)
+      let id = strId(st: st1, s: v)
+      let eid = strId(st: st1, s: "Equal")
+      let blen = string.utf8ByteLength(of: v)
+      let st2 = fresh(st: st1)
+      let lit = tmpName(st: st1)
+      let st3 = fresh(st: st2)
+      let cmp = tmpName(st: st2)
+      let st4 = fresh(st: st3)
+      let t = tmpName(st: st3)
+      let st5 = appendCode(
+        st: st4,
+        line: "  " + lit + " = call %OnoVal @ono_v_str(ptr @.str."
+          + util.intToString(n: id) + ", i64 " + util.intToString(n: blen) + ")\n"
+          + "  " + cmp + " = call %OnoVal @ono_string_compare(%OnoVal " + scr
+          + ", %OnoVal " + lit + ")\n"
+          + "  " + t + " = call i1 @ono_is_tag(%OnoVal " + cmp + ", ptr @.str."
+          + util.intToString(n: eid) + ")\n",
+      )
+      produce LlvmCR(st: st5, val: t)
+    },
+    PCtor(name: name, args: args) => {
+      let st1 = internStr(st: st, s: name)
+      let id = strId(st: st1, s: name)
+      let st2 = fresh(st: st1)
+      let t = tmpName(st: st1)
+      let st3 = appendCode(
+        st: st2,
+        line: "  " + t + " = call i1 @ono_is_tag(%OnoVal " + scr + ", ptr @.str."
+          + util.intToString(n: id) + ")\n",
+      )
+      // Nested pattern conditions (Some(Ok(x))) — optional AND of payload checks.
+      produce emitCtorArgConds(args: args, scr: scr, st: st3, acc: t, i: 0)
+    },
+    PList(items: items, rest: rest) => {
+      let n = match list.length(of: items) {
+        Ok(v) => v,
+        Err(_) => 0,
+      }
+      let st1 = fresh(st: st)
+      let tag = tmpName(st: st)
+      let st2 = fresh(st: st1)
+      let tagKind = tmpName(st: st1)
+      let st3 = fresh(st: st2)
+      let isL = tmpName(st: st2)
+      let st4 = fresh(st: st3)
+      let len = tmpName(st: st3)
+      let st5 = fresh(st: st4)
+      let cLen = tmpName(st: st4)
+      let st6 = fresh(st: st5)
+      let c = tmpName(st: st5)
+      let cmp = match rest {
+        None => "eq",
+        Some(_) => "sge",
+      }
+      let st7 = appendCode(
+        st: st6,
+        line: "  " + tag + " = extractvalue %OnoVal " + scr + ", 0\n"
+          + "  " + tagKind + " = and i64 " + tag + ", 255\n"
+          + "  " + isL + " = icmp eq i64 " + tagKind + ", 8\n"
+          + "  " + len + " = call i64 @ono_list_len(%OnoVal " + scr + ")\n"
+          + "  " + cLen + " = icmp " + cmp + " i64 " + len + ", "
+          + util.intToString(n: n) + "\n"
+          + "  " + c + " = and i1 " + isL + ", " + cLen + "\n",
+      )
+      produce emitListItemConds(items: items, scr: scr, st: st7, acc: c, i: 0)
+    },
+  }
+}
+
+/// AND nested list item conditions onto the list shape/length condition.
+/// `ono_list_get` is total for non-lists and out-of-range indices, so evaluating
+/// these eagerly cannot turn a non-matching pattern into a runtime failure.
+function emitListItemConds(
+  items: List<Pattern>,
+  scr: String,
+  st: EmitSt,
+  acc: String,
+  i: Int,
+): LlvmCR {
+  return match items {
+    [] => LlvmCR(st: st, val: acc),
+    [item, ...rest] => match item {
+      PWild => emitListItemConds(
+        items: rest,
+        scr: scr,
+        st: st,
+        acc: acc,
+        i: match i + 1 { Ok(v) => v, Err(_) => i },
+      ),
+      PBind(name: _, linear: _) => emitListItemConds(
+        items: rest,
+        scr: scr,
+        st: st,
+        acc: acc,
+        i: match i + 1 { Ok(v) => v, Err(_) => i },
+      ),
+      _ => {
+        let st1 = fresh(st: st)
+        let itemValue = tmpName(st: st)
+        let st2 = appendCode(
+          st: st1,
+          line: "  " + itemValue + " = call %OnoVal @ono_list_get(%OnoVal " + scr
+            + ", i64 " + util.intToString(n: i) + ")\n",
+        )
+        let itemCondition = emitPatCond(pat: item, scr: itemValue, st: st2)
+        let st3 = fresh(st: itemCondition.st)
+        let both = tmpName(st: itemCondition.st)
+        let st4 = appendCode(
+          st: st3,
+          line: "  " + both + " = and i1 " + acc + ", " + itemCondition.val + "\n",
+        )
+        produce emitListItemConds(
+          items: rest,
+          scr: scr,
+          st: st4,
+          acc: both,
+          i: match i + 1 { Ok(v) => v, Err(_) => i },
+        )
+      },
+    },
+  }
+}
+
+/// AND nested ctor/list/lit conditions onto payload fields of an ADT/REC.
+function emitCtorArgConds(
+  args: List<Pattern>,
+  scr: String,
+  st: EmitSt,
+  acc: String,
+  i: Int,
+): LlvmCR {
+  return match args {
+    [] => LlvmCR(st: st, val: acc),
+    [a, ...rest] => match a {
+      PWild => emitCtorArgConds(args: rest, scr: scr, st: st, acc: acc, i: match i + 1 {
+        Ok(v) => v,
+        Err(_) => i,
+      }),
+      PBind(name: _, linear: _) => emitCtorArgConds(args: rest, scr: scr, st: st, acc: acc, i: match i + 1 {
+        Ok(v) => v,
+        Err(_) => i,
+      }),
+      _ => {
+        let st1 = fresh(st: st)
+        let av = tmpName(st: st)
+        let st2 = appendCode(
+          st: st1,
+          line: "  " + av + " = call %OnoVal @ono_tag_arg(%OnoVal " + scr + ", i64 "
+            + util.intToString(n: i) + ")\n",
+        )
+        let cr = emitPatCond(pat: a, scr: av, st: st2)
+        let st3 = fresh(st: cr.st)
+        let both = tmpName(st: cr.st)
+        let st4 = appendCode(
+          st: st3,
+          line: "  " + both + " = and i1 " + acc + ", " + cr.val + "\n",
+        )
+        produce emitCtorArgConds(
+          args: rest,
+          scr: scr,
+          st: st4,
+          acc: both,
+          i: match i + 1 {
+            Ok(v) => v,
+            Err(_) => i,
+          },
+        )
+      },
+    },
+  }
+}
+
+function emitPatBinds(pat: Pattern, scr: String, st: EmitSt): EmitSt {
+  return match pat {
+    PWild => st,
+    PBind(name: name, linear: _) => bindLocal(st: st, name: name, val: scr),
+    PLitInt(value: _) => st,
+    PLitStr(value: _) => st,
+    PLitBool(value: _) => st,
+    PLitVoid => st,
+    PCtor(name: _, args: args) => emitCtorBinds(args: args, scr: scr, st: st, i: 0),
+    PList(items: items, rest: rest) => {
+      let st1 = emitListBinds(items: items, scr: scr, st: st, i: 0)
+      produce match rest {
+        None => st1,
+        Some(name) => {
+          let n = match list.length(of: items) {
+            Ok(v) => v,
+            Err(_) => 0,
+          }
+          let st2 = fresh(st: st1)
+          let rv = tmpName(st: st1)
+          let st3 = appendCode(
+            st: st2,
+            line: "  " + rv + " = call %OnoVal @ono_list_drop(%OnoVal " + scr + ", i64 "
+              + util.intToString(n: n) + ")\n",
+          )
+          produce bindLocal(st: st3, name: name, val: rv)
+        },
+      }
+    },
+  }
+}
+
+function emitCtorBinds(args: List<Pattern>, scr: String, st: EmitSt, i: Int): EmitSt {
+  return match args {
+    [] => st,
+    [a, ...rest] => {
+      let st1 = fresh(st: st)
+      let av = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + av + " = call %OnoVal @ono_tag_arg(%OnoVal " + scr + ", i64 "
+          + util.intToString(n: i) + ")\n",
+      )
+      let st3 = emitPatBinds(pat: a, scr: av, st: st2)
+      produce emitCtorBinds(
+        args: rest,
+        scr: scr,
+        st: st3,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+      )
+    },
+  }
+}
+
+function emitListBinds(items: List<Pattern>, scr: String, st: EmitSt, i: Int): EmitSt {
+  return match items {
+    [] => st,
+    [a, ...rest] => {
+      let st1 = fresh(st: st)
+      let av = tmpName(st: st)
+      let st2 = appendCode(
+        st: st1,
+        line: "  " + av + " = call %OnoVal @ono_list_get(%OnoVal " + scr + ", i64 "
+          + util.intToString(n: i) + ")\n",
+      )
+      let st3 = emitPatBinds(pat: a, scr: av, st: st2)
+      produce emitListBinds(
+        items: rest,
+        scr: scr,
+        st: st3,
+        i: match i + 1 {
+          Ok(v) => v,
+          Err(_) => i,
+        },
+      )
+    },
+  }
+}

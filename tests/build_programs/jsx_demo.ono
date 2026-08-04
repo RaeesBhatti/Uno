@@ -1,0 +1,13 @@
+import "web:ui"
+import { Prop } from "web:ui"
+
+export function main(): Int {
+  let tail = [ui.text(of: "!")]
+  let node = <div data-id="7">Hi — ${"there"}${tail}</div>
+  let html = ui.renderHtml(node: node)
+  if (html == "<div data-id=\"7\">Hi — there!</div>") {
+    return 0
+  } else {
+    return 1
+  }
+}

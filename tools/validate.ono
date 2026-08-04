@@ -1,0 +1,19 @@
+#!/usr/bin/env -S ./bin/ono run
+// Run all selfhost gating suites against a compiler binary.
+//
+//   ./tools/validate.ono
+//   ./tools/validate.ono ./bin/ono
+//   ONO_BIN=./bin/ono ./tools/validate.ono
+
+import "file:./lib.ono" as lib
+import "file:./gates.ono" as gates
+
+export function main(): Int {
+  let args = lib.scriptArgs(unused: 0)
+  let ono = lib.resolveOnoFromArgs(args: args)
+  if (lib.ensureOno(bin: ono) != 0) {
+    return 2
+  } else {
+    return gates.validate(ono: ono)
+  }
+}

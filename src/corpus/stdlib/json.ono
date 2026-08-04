@@ -1,0 +1,9 @@
+import "ono:json"
+export function main(): Int {
+  let j = json.int(of: 42)
+  let s = json.stringify(of: j)
+  return match json.parse(of: s) {
+    Ok(_) => 42,
+    Err(_) => 0,
+  }
+}

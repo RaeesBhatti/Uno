@@ -5,12 +5,12 @@ Authority: `docs/plans/M7-plan.md`. The durable gate is
 
 ## Positive (`tests/e2e/positive/`)
 
-| File | Features | check | fmt | build | node |
+| File | Features | check | fmt | web |
 |------|----------|-------|-----|-------|------|
-| `adt_match.ono` | ADT + exhaustive match | ✓ | ✓ | ✓ | ✓ |
-| `async_task.ono` | async/await + Task | ✓ | ✓ | ✓ | ✓ |
-| `pipes_labels.ono` | pipes + labeled calls | ✓ | ✓ | ✓ | ✓ |
-| `extern_bind.ono` | extern typecheck + emit bind | ✓ | ✓ | ✓ | (shim copied) |
+| `adt_match.ono` | ADT + exhaustive match | ✓ | ✓ | ✓ |
+| `async_task.ono` | async/await + Task | ✓ | ✓ | ✓ |
+| `pipes_labels.ono` | pipes + labeled calls | ✓ | ✓ | ✓ |
+| `extern_bind.ono` | extern typecheck + emit bind | ✓ | ✓ | shim copied |
 
 Also covered by the matrix (not duplicated here):
 

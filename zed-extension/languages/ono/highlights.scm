@@ -8,6 +8,7 @@
 ; Do not paint every type_identifier as @type (that collapses constructors).
 
 ; ── Comments ────────────────────────────────────────────────────────────
+(shebang) @comment
 (line_comment) @comment
 (doc_comment) @comment.doc
 

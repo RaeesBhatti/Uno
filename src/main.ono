@@ -1,0 +1,545 @@
+// Self-hosted Ono compiler — CLI entry.
+//
+// Subcommands: check | fmt | build | run | lsp | help | version
+//
+// Script mode (POSIX shebang):
+//   #!/usr/bin/env ono
+//   export function main(): Int { ... }
+//
+//   chmod +x app.ono && ./app.ono args...
+//   # kernel invokes: ono /abs/app.ono args...
+//   # equivalent:     ono run app.ono args...
+
+import "ono:list"
+import "ono:string"
+import "ono:int"
+import "posix:io"
+import "posix:fs"
+import "posix:env"
+import "posix:process"
+import "file:./util.ono" as util
+import { type Pred, Yes, No } from "file:./util.ono"
+import "file:./pipeline.ono" as pipeline
+import { type LspState, type BuildTarget, Posix, Web } from "file:./pipeline.ono"
+
+export function main(): Int {
+  let argv = env.args(unused: 0)
+  return match list.tail(of: argv) {
+    None => {
+      printUsage(seed: 0)
+      produce 2
+    },
+    Some(rest) => match list.head(of: rest) {
+      None => {
+        printUsage(seed: 0)
+        produce 2
+      },
+      Some(cmd) => match list.tail(of: rest) {
+        None => dispatch(cmd: cmd, args: []),
+        Some(args) => dispatch(cmd: cmd, args: args),
+      },
+    },
+  }
+}
+
+function printUsage(seed: Int): Int {
+  if (seed != 0) {
+    io.eprint(message: "printUsage expects the explicit unit sentinel 0")
+  }
+  io.eprint(message: "usage: ono <check|fmt|build|run|lsp|help|version> ...")
+  io.eprint(message: "  check <file.ono>...              typecheck module graph")
+  io.eprint(message: "  fmt [--check] <file.ono>...      format (or check formatting)")
+  io.eprint(message: "  build <file.ono> [--out dir] [--target posix|web]")
+  io.eprint(message: "  run <file.ono> [args...]         check, compile POSIX, exec (shebang)")
+  io.eprint(message: "  lsp                              Language Server (stdio)")
+  io.eprint(message: "  help | version                   about this compiler")
+  io.eprint(message: "")
+  io.eprint(message: "POSIX shebang scripts:")
+  io.eprint(message: "  #!/usr/bin/env ono")
+  io.eprint(message: "  #!/usr/bin/env -S ono run")
+  return 0
+}
+
+function dispatch(cmd: String, args: List<String>): Int {
+  if (cmd == "check") {
+    return cmdCheck(args: args)
+  } else if (cmd == "fmt") {
+    return cmdFmt(args: args)
+  } else if (cmd == "build") {
+    return cmdBuild(args: args)
+  } else if (cmd == "run") {
+    return cmdRun(args: args)
+  } else if (cmd == "lsp") {
+    return cmdLsp(seed: 0)
+  } else if (cmd == "help" || cmd == "-h" || cmd == "--help") {
+    printUsage(seed: 0)
+    return 0
+  } else if (cmd == "version" || cmd == "-V" || cmd == "--version") {
+    io.print(message: "ono 0.1.0 (selfhost llvm)")
+    return 0
+  } else if (isScriptPath(path: cmd) == Yes) {
+    // Shebang / direct: `ono script.ono args...` → run
+    return cmdRun(args: list.prepend(item: cmd, onto: args))
+  } else {
+    io.eprint(message: "unknown subcommand `" + cmd + "`")
+    printUsage(seed: 0)
+    return 2
+  }
+}
+
+/// True when `path` should be treated as a script to run (not a subcommand).
+function isScriptPath(path: String): Pred {
+  if (util.endsWith(s: path, suffix: ".ono") == Yes) {
+    return Yes
+  } else if (util.startsWith(s: path, prefix: "./") == Yes
+    || util.startsWith(s: path, prefix: "/") == Yes
+    || util.startsWith(s: path, prefix: "../") == Yes) {
+    return match fs.exists(path: path) {
+      None => No,
+      Some(_) => Yes,
+    }
+  } else {
+    return No
+  }
+}
+
+/// Check → POSIX compile to a temp dir → exec with remaining argv.
+/// Exit code is the program's process exit code (or 1 on check fail, 2 on tool fail).
+function cmdRun(args: List<String>): Int {
+  return match list.head(of: args) {
+    None => {
+      io.eprint(message: "usage: ono run <file.ono> [args...]")
+      produce 2
+    },
+    Some(path) => {
+      let progArgs = match list.tail(of: args) {
+        None => [],
+        Some(t) => t,
+      }
+      let result = pipeline.checkPath(path: path)
+      if (string.length(of: result.report) > 0) {
+        io.eprint(message: result.report)
+        produce 1
+      } else {
+        let outDir = mktempDir(prefix: "ono-run")
+        if (string.length(of: outDir) == 0) {
+          io.eprint(message: "error: could not create temp dir for ono run")
+          produce 2
+        } else {
+          let bc = pipeline.buildPathQuiet(
+            path: path,
+            outDir: outDir,
+            target: Posix,
+          )
+          if (bc != 0) {
+            produce bc
+          } else {
+            let stem = fileStem(path: path)
+            let bin = outDir + "/" + stem
+            produce execProgram(bin: bin, args: progArgs)
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Run a POSIX binary, relay captured stdout/stderr, return its exit code.
+function execProgram(bin: String, args: List<String>): Int {
+  return match process.runLegacy(cmd: bin, args: args) {
+    Err(e) => {
+      io.eprint(message: "error: exec " + bin + ": " + e.message)
+      produce 2
+    },
+    Ok(r) => relayExit(stdout: r.stdout, stderr: r.stderr, code: r.exitCode),
+  }
+}
+
+function relayExit(stdout: String, stderr: String, code: Int): Int {
+  // write/ewrite: no extra trailing newline (child already framed its output).
+  let outCode = maybeWrite(s: stdout, err: No)
+  if (outCode != 0) {
+    return outCode
+  } else {
+    let errCode = maybeWrite(s: stderr, err: Yes)
+    if (errCode != 0) {
+      return errCode
+    } else {
+      return code
+    }
+  }
+}
+
+function maybeWrite(s: String, err: Pred): Int {
+  if (string.length(of: s) == 0) {
+    return 0
+  } else if (err == Yes) {
+    let _ = io.ewrite(message: s)
+    return 0
+  } else {
+    let _ = io.write(message: s)
+    return 0
+  }
+}
+
+function mktempDir(prefix: String): String {
+  let tmpl = "/tmp/" + prefix + ".XXXXXX"
+  return match process.runLegacy(cmd: "mktemp", args: ["-d", tmpl]) {
+    Err(_) => "",
+    Ok(r) => if (r.exitCode == 0) {
+      produce trimNewline(s: r.stdout)
+    } else {
+      produce ""
+    },
+  }
+}
+
+function trimNewline(s: String): String {
+  let n = string.length(of: s)
+  if (n == 0) {
+    return s
+  } else {
+    let last = string.slice(of: s, from: match n - 1 {
+      Ok(v) => v,
+      Err(_) => 0,
+    }, to: n)
+    if (last == "\n" || last == "\u{D}") {
+      return string.slice(of: s, from: 0, to: match n - 1 {
+        Ok(v) => v,
+        Err(_) => 0,
+      })
+    } else {
+      return s
+    }
+  }
+}
+
+/// Basename without final extension (path/to/app.ono → app).
+function fileStem(path: String): String {
+  let base = pathBasename(path: path)
+  let n = string.length(of: base)
+  return stripDotExt(s: base, i: n)
+}
+
+function pathBasename(path: String): String {
+  return pathBasenameGo(path: path, i: 0, last: 0)
+}
+
+function pathBasenameGo(path: String, i: Int, last: Int): String {
+  let n = string.length(of: path)
+  if (i >= n) {
+    return string.slice(of: path, from: last, to: n)
+  } else {
+    let ch = string.slice(of: path, from: i, to: match i + 1 {
+      Ok(v) => v,
+      Err(_) => n,
+    })
+    let next = match i + 1 {
+      Ok(v) => v,
+      Err(_) => i,
+    }
+    if (ch == "/") {
+      return pathBasenameGo(path: path, i: next, last: next)
+    } else {
+      return pathBasenameGo(path: path, i: next, last: last)
+    }
+  }
+}
+
+function stripDotExt(s: String, i: Int): String {
+  if (i <= 0) {
+    return s
+  } else {
+    let j = match i - 1 {
+      Ok(v) => v,
+      Err(_) => 0,
+    }
+    let ch = string.slice(of: s, from: j, to: i)
+    if (ch == ".") {
+      return string.slice(of: s, from: 0, to: j)
+    } else if (j == 0) {
+      return s
+    } else {
+      return stripDotExt(s: s, i: j)
+    }
+  }
+}
+
+function cmdCheck(args: List<String>): Int {
+  return match list.head(of: args) {
+    None => {
+      io.eprint(message: "usage: ono check <file.ono>...")
+      produce 2
+    },
+    Some(path) => {
+      let code = checkOne(path: path)
+      produce match list.tail(of: args) {
+        None => code,
+        Some(rest) => match list.head(of: rest) {
+          None => code,
+          Some(_) => {
+            let c2 = cmdCheck(args: rest)
+            produce if (code > c2) {
+              produce code
+            } else {
+              produce c2
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+function checkOne(path: String): Int {
+  // Multi-module graph check (file: deps included).
+  let result = pipeline.checkPath(path: path)
+  if (string.length(of: result.report) > 0) {
+    io.eprint(message: result.report)
+    return 1
+  } else {
+    io.print(message: path + ": ok")
+    return 0
+  }
+}
+
+function cmdFmt(args: List<String>): Int {
+  let checkOnly = hasFlag(args: args, flag: "--check")
+  let files = dropFlags(args: args)
+  return match list.head(of: files) {
+    None => {
+      io.eprint(message: "usage: ono fmt [--check] <file.ono>...")
+      produce 2
+    },
+    Some(_) => fmtMany(files: files, checkOnly: checkOnly, code: 0),
+  }
+}
+
+function fmtMany(files: List<String>, checkOnly: Pred, code: Int): Int {
+  return match files {
+    [] => code,
+    [path, ...rest] => {
+      let next = fmtOne(path: path, checkOnly: checkOnly)
+      produce fmtMany(
+        files: rest,
+        checkOnly: checkOnly,
+        code: if (next > code) { produce next } else { produce code },
+      )
+    },
+  }
+}
+
+function fmtOne(path: String, checkOnly: Pred): Int {
+  let read = fs.readText(path: path)
+  return match read {
+    Err(e) => {
+      io.eprint(message: "error: cannot read " + path + ": " + e.message)
+      produce 2
+    },
+    Ok(source) => {
+      let formatted = pipeline.formatSource(source: source)
+      if (checkOnly == Yes) {
+        if (formatted == source) {
+          produce 0
+        } else {
+          io.eprint(message: path + ": needs formatting")
+          produce 1
+        }
+      } else {
+        let w = fs.writeText(path: path, contents: formatted)
+        match w {
+          Err(e) => {
+            io.eprint(message: "error: cannot write " + path + ": " + e.message)
+            produce 2
+          },
+          Ok(_) => {
+            io.print(message: path + ": formatted")
+            produce 0
+          },
+        }
+      }
+    },
+  }
+}
+
+function cmdBuild(args: List<String>): Int {
+  return match parseTarget(args: args) {
+    InvalidBuildTarget(value) => {
+      io.eprint(message: "error: unknown build target `" + value + "` (expected posix or web)")
+      produce 2
+    },
+    ParsedBuildTarget(target) => {
+      let outDir = parseOut(args: args)
+      let files = dropFlags(args: args)
+      produce match list.head(of: files) {
+        None => {
+          io.eprint(message: "usage: ono build <file.ono> [--out dir] [--target posix|web]")
+          produce 2
+        },
+        Some(_) => match files {
+          // A single build already validates its complete module graph before
+          // emission. Avoid retaining a second full check graph in the arena.
+          [path] => buildFiles(files: [path], outDir: outDir, target: target, code: 0),
+          _ => {
+            // For multiple entries, validate all of them before the first write so
+            // a later bad input cannot leave a partial build.
+            let clean = precheckBuildFiles(files: files)
+            produce if (clean != 0) {
+              produce clean
+            } else {
+              produce buildFiles(files: files, outDir: outDir, target: target, code: 0)
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+function precheckBuildFiles(files: List<String>): Int {
+  return match files {
+    [] => 0,
+    [path, ...rest] => {
+      let checked = pipeline.checkPath(path: path)
+      if (string.length(of: checked.report) > 0) {
+        io.eprint(message: checked.report)
+        produce 1
+      } else {
+        produce precheckBuildFiles(files: rest)
+      }
+    },
+  }
+}
+
+function buildFiles(
+  files: List<String>,
+  outDir: String,
+  target: BuildTarget,
+  code: Int,
+): Int {
+  return match files {
+    [] => code,
+    [path, ...rest] => {
+      let built = pipeline.buildPath(path: path, outDir: outDir, target: target)
+      produce if (built != 0) {
+        produce built
+      } else {
+        produce buildFiles(
+          files: rest,
+          outDir: outDir,
+          target: target,
+          code: code,
+        )
+      }
+    },
+  }
+}
+
+function cmdLsp(seed: Int): Int {
+  // Long-running LSP: under `ono lsp`, runtime `readStdin` returns one
+  // Content-Length frame per call (see lib/llvm_rt). Loop until exit / EOF.
+  return lspLoop(seed: seed, state: pipeline.lspInitialState(seed: seed))
+}
+
+function lspLoop(seed: Int, state: LspState): Int {
+  return match io.readStdin(unused: seed) {
+    Err(_) => 0,
+    Ok(body) => {
+      let step = pipeline.lspStateStep(body: body, seed: seed, state: state)
+      let _ = lspWriteReply(reply: step.reply)
+      if (step.done == Yes) {
+        produce 0
+      } else {
+        produce lspLoop(seed: seed, state: step.state)
+      }
+    },
+  }
+}
+
+function lspWriteReply(reply: String): Int {
+  if (string.length(of: reply) == 0) {
+    return 0
+  } else {
+    let _ = io.write(message: reply)
+    return 0
+  }
+}
+
+function hasFlag(args: List<String>, flag: String): Pred {
+  return match args {
+    [] => No,
+    [h, ...t] => if (h == flag) {
+      produce Yes
+    } else {
+      produce hasFlag(args: t, flag: flag)
+    },
+  }
+}
+
+function dropFlags(args: List<String>): List<String> {
+  return dropFlagsGo(args: args, acc: [])
+}
+
+function dropFlagsGo(args: List<String>, acc: List<String>): List<String> {
+  return match args {
+    [] => acc,
+    [h, ...t] => if (h == "--check" || h == "--target" || h == "--out") {
+      if (h == "--target" || h == "--out") {
+        produce match t {
+          [] => acc,
+          [_, ...t2] => dropFlagsGo(args: t2, acc: acc),
+        }
+      } else {
+        produce dropFlagsGo(args: t, acc: acc)
+      }
+    } else if (util.startsWith(s: h, prefix: "-") == Yes) {
+      produce dropFlagsGo(args: t, acc: acc)
+    } else {
+      produce dropFlagsGo(args: t, acc: list.append(item: h, onto: acc))
+    },
+  }
+}
+
+type BuildTargetArgument = ParsedBuildTarget(BuildTarget) | InvalidBuildTarget(String)
+
+function parseTarget(args: List<String>): BuildTargetArgument {
+  return parseTargetGo(args: args, cur: Posix)
+}
+
+function parseTargetGo(args: List<String>, cur: BuildTarget): BuildTargetArgument {
+  return match args {
+    [] => ParsedBuildTarget(cur),
+    [h, ...t] => if (h == "--target") {
+      produce match t {
+        [] => InvalidBuildTarget("<missing>"),
+        [v, ...t2] => if (v == "posix") {
+          produce parseTargetGo(args: t2, cur: Posix)
+        } else if (v == "web") {
+          produce parseTargetGo(args: t2, cur: Web)
+        } else {
+          produce InvalidBuildTarget(v)
+        },
+      }
+    } else {
+      produce parseTargetGo(args: t, cur: cur)
+    },
+  }
+}
+
+function parseOut(args: List<String>): String {
+  return parseOutGo(args: args, cur: "dist")
+}
+
+function parseOutGo(args: List<String>, cur: String): String {
+  return match args {
+    [] => cur,
+    [h, ...t] => if (h == "--out") {
+      produce match t {
+        [] => cur,
+        [v, ...t2] => parseOutGo(args: t2, cur: v),
+      }
+    } else {
+      produce parseOutGo(args: t, cur: cur)
+    },
+  }
+}

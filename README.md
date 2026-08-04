@@ -1,159 +1,161 @@
 # Ono
 
-Typed language tooling: lexer, parser, formatter, type checker, ESM codegen,
-native macOS codegen, runtime stdlib, and a small Language Server Protocol
-implementation.
+Self-hosted typed language tooling: lexer, parser, formatter, type checker,
+browser ESM and **LLVM POSIX** codegen, stdlib, and a Language Server Protocol subset.
 
-**Deliverable status:** M0–M7 complete. `ono check` / `fmt` / `build` handle
-real programs from `ono-spec.md`, reject ill-typed programs with stable error
-codes, and emit ESM that runs under node. `ono build --target native` produces
-a Mach-O binary (portable `ono:` + `native:` only).
+The compiler and **all project tooling** are implemented in Ono (`src/`,
+`tools/`). POSIX binaries link with clang + `lib/llvm_rt`. No Rust/cargo or
+bash scripts are required for day-to-day use after a seed binary exists
+(`bin/ono`).
 
-## Build
+## Requirements
+
+- **clang** (links LLVM IR + C runtime)
+- **macOS arm64** host (default); cross-triple via `ONO_TARGET_TRIPLE`
+- Seed compiler: **`bin/ono`**
+- **Node.js** for development gates and Tree-sitter tooling only; it is not an
+  Ono build target or runtime dependency of emitted web artifacts
+
+## Quick start
 
 ```sh
-# Compiler + LSP + Zed extension (queries + WASM) — prefer this so nothing is forgotten:
-./scripts/build-all.sh
+export PATH="$PWD/bin:$PATH"   # so #!/usr/bin/env ono works
 
-cargo build              # host binary only
-cargo test
-# M7 end-to-end hardening gate only:
-cargo test --test e2e_deliverable
+./bin/ono version
+./bin/ono check path/to/file.ono
+./bin/ono build --target posix app.ono --out dist
+./dist/app
+
+# POSIX shebang scripts (typecheck + compile + run):
+#   #!/usr/bin/env ono
+#   export function main(): Int { ... }
+chmod +x examples/scripts/hello.ono
+./examples/scripts/hello.ono
+# same as:  ono run examples/scripts/hello.ono
+
+# Tooling (shebang scripts — check + compile + run):
+./tools/validate.ono
+./tools/install.ono              # → ~/.local/bin/ono
 ```
 
-`./scripts/build-all.sh` runs `cargo build --release`, syncs tree-sitter
-highlight queries into `zed-extension/`, optionally regenerates the grammar,
-and builds `zed-extension/extension.wasm`. Flags: `--skip-grammar`,
-`--skip-extension` (or `ONO_SKIP_EDITOR=1`).
-
-Host triple: **aarch64-apple-darwin** only (compiler/tooling host).
-
-## CLI
+## Build & bootstrap
 
 ```sh
-ono check <file.ono>...              # lex, parse, typecheck (module graph)
+# Fixed-point rebuild of the compiler + promote bin/ono + run gates
+export ONO_MAX_HEAP_BYTES=536870912 # compiler-sized LLVM emission envelope
+./tools/bootstrap.ono
+
+# Complete developer build: bootstrap, ~/.local/bin install, Tree-sitter,
+# grammar WASM, and Zed extension WASM
+./tools/build-all.ono
+```
+
+`build-all.ono` bounds every compiler/build subprocess. Bootstrap owns and
+removes its successful temporary stages. The editor build snapshots the current grammar into a local ignored Git pin,
+and updates the Zed extension to that exact revision. Use `--skip-grammar`,
+`--skip-extension`, `--skip-install`, or `--prefix PATH` for partial builds.
+
+Bootstrap is adaptive:
+
+```text
+seed → stage1 → stage2
+  stage1 ≡ stage2: validate and promote stage2
+  otherwise: stage2 → stage3, require stage2 ≡ stage3, validate and promote stage3
+```
+
+Stages live under a unique `/tmp/ono-bootstrap.*` directory. Successful stages
+are removed; failed stages are retained with their path printed for diagnosis.
+
+## CLI (`bin/ono`)
+
+```text
+ono check <file.ono>...
 ono fmt [--check] <file.ono>...
-ono build <file.ono>... [--out dir] [--target js|native]
-ono lsp                              # Language Server Protocol 3.17 over stdio
+ono build <file.ono> [--out dir] [--target posix|web]
+ono run <file.ono> [args...]     # check → POSIX compile → exec
+ono <file.ono> [args...]         # same (shebang / direct)
+ono lsp
+ono help | version
 ```
 
-Exit codes: **0** success · **1** diagnostics / needs-formatting · **2** usage / IO.
+### Shebang scripts
 
-### `ono check`
+```ono
+#!/usr/bin/env ono
+import "posix:io"
 
-Lexes, parses, and typechecks each entry through the **module graph** (relative
-imports resolve from the filesystem, same as `build`). Reports diagnostics with
-stable `E0xxx` codes and exits 1 on any error.
-
-### `ono build`
-
-Typechecks the entry file(s) and their import graph, then emits for the chosen
-`--target` (default **`js`**). **Dirty gate:** any lex/parse/type diagnostic →
-exit 1 and **no files written**.
-
-#### `--target js` (default)
-
-Emits one readable `.mjs` per Ono module under `--out` (default `dist`) and
-copies `lib/runtime/` into `<out>/runtime/` beside the output.
+export function main(): Int {
+  io.print(message: "hi")
+  return 0
+}
+```
 
 ```sh
-ono build tests/build_programs/list_cell.ono --out /tmp/ono-out
-node lib/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
-# or: node /tmp/ono-out/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
+chmod +x app.ono
+./app.ono                 # kernel: ono /abs/app.ono
+ono run app.ono arg...    # explicit
 ```
 
-`run_main.mjs` imports the module and awaits exported `main()` when present.
-`AsyncResult` values are Promises of Result-shaped objects; domain errors resolve as
-`Err`, never as JS rejections.
+`ono run` typechecks, compiles to a temporary POSIX binary (quiet), runs it with the
+remaining argv, and returns the program exit code. The lexer ignores a leading
+`#!…` line.
 
-Set `ONO_RUNTIME` to override where the compiler finds the runtime tree
-(must contain `ono_runtime.mjs` and `std/`).
+Exit codes: **0** success · **1** diagnostics · **2** usage / IO · else program code.
 
-#### `--target native` (macOS Mach-O)
+### Build targets
 
-Emits a single **Rust** amalgamation, links it with `rustc` and `lib/native/`
-(pure Rust runtime: values, `ono:*` shims, `native:*` APIs), and writes a
-runnable binary `<out>/<entry-stem>` (plus `<out>/<entry-stem>.rs` for
-inspection). **Native backend is Rust only.** **Import policy:** only `ono:`,
-`native:`, and `file:` — `web:` and `nodejs:` are **E0503**. Host I/O lives under
-`native:*` (concise surface: `io`, `fs`, `env`, `process`).
+- `posix` (default) emits LLVM IR and links a POSIX executable. It accepts
+  `ono:`, `posix:`, and `file:` imports.
+- `web` emits browser-compatible ESM. It accepts `ono:`, `web:`, and `file:`
+  imports and packages only the portable web runtime.
+
+Target boundaries are checked before emission: POSIX builds reject `web:` and
+web builds reject `posix:`. There is no Node.js target or `nodejs:` package.
+
+## Tooling (`tools/*.ono` shebang scripts)
 
 ```sh
-ono build --target native examples/native/wordcount/main.ono --out /tmp/ono-wc
-/tmp/ono-wc/main /path/to/file.txt
-
-ono build --target native examples/native/json_tool/main.ono --out /tmp/ono-json
-/tmp/ono-json/main /tmp/out.json
+./tools/validate.ono [ono]
+./tools/bootstrap.ono [seed]
+./tools/build-all.ono [--skip-grammar|--skip-extension|--skip-install]
+./tools/install.ono [prefix]
+./tools/check-parity.ono
+./tools/closures.ono
+# … see tools/README.md
 ```
 
-Set `ONO_NATIVE_RUNTIME` to override the runtime root (must contain `rt_lib.rs`).
-Set `ONO_RUSTC` to override the Rust compiler (default `rustc`).
+Libraries (`lib.ono`, `gates.ono`) are imported by the scripts — not run directly.
 
-### Platform packages (`nodejs/*`)
-
-Host-specific APIs live under `lib/` as ordinary Ono modules (not stdlib
-signatures). Today: **`nodejs/net`** — minimal Node TCP (`listen` / `port` /
-`close` / `onData` / `write` / `end`). Import and build like any other module:
-
-```sh
-# Echo server example (listens on 8787)
-ono build examples/echo_server/main.ono --out /tmp/ono-echo
-node lib/runtime/run_main.mjs /tmp/ono-echo/main.mjs
-```
-
-Emit places platform modules under `out/nodejs/…` and copies sibling shims
-(e.g. `net_shim.mjs`) beside them. Override the library root with `ONO_LIB`.
-
-### `ono lsp`
-
-Runs a synchronous JSON-RPC language server on **stdin/stdout** (LSP
-`Content-Length` framing). Point an editor at the `ono` binary with args
-`lsp`.
-
-Supported subset:
-
-| Method / notification | Behavior |
-| --- | --- |
-| `initialize` / `initialized` / `shutdown` / `exit` | Lifecycle |
-| `textDocument/didOpen`, `didChange` (full sync), `didClose` | Document store |
-| `textDocument/publishDiagnostics` | From `check::check_source` (codes + UTF-16 ranges) |
-| `textDocument/formatting` | Whole-document `ono fmt` |
-| `textDocument/hover` | Keyword docs + declaration signatures |
-| `textDocument/definition` | Same-file name definitions |
-| `textDocument/documentSymbol` | Functions, types, lets, tests, externs |
-| `textDocument/completion` | Keywords + module/locals in scope |
-| `textDocument/signatureHelp` | Labeled call parameters (best-effort) |
-
-Positions use **UTF-16** code units (`positionEncoding: "utf-16"`).
-
-#### Smoke test
-
-```sh
-# From a shell (header + body). Expect a JSON-RPC initialize result, then exit.
-printf 'Content-Length: 123\r\n\r\n{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}' \
-  | cargo run -q -- lsp
-# Then send initialized / shutdown / exit from a real client, or use the
-# in-process unit tests: cargo test --lib lsp
-```
-
-Editor integration: `./scripts/build-all.sh`, then install the Ono **dev
-extension** from `zed-extension/` and put `target/release` on `PATH` (or set
-`ONO_LSP_PATH`). Language server command: `ono lsp`.
-
-## End-to-end suite (M7)
+## Layout
 
 | Path | Role |
-| --- | --- |
-| `tests/e2e_deliverable.rs` | Durable matrix gate (positive + negative + cross-tool) |
-| `tests/e2e/positive/` | Feature-gap closed programs |
-| `tests/e2e/negative/` | One on-disk fixture per type diagnostic family + dirty gates |
-| `tests/e2e/README.md` | Inventory table |
-| `tests/build_programs/` | Runnable programs (node via `lib/runtime/run_main.mjs`) |
-| `tests/fixtures/` | Spec-derived fixtures (§17 + snippets) |
-| `tests/corpus/{ok,err}/` | Parse corpus + diagnostic snapshots |
+|------|------|
+| `src/` | Compiler (Ono source) |
+| `tools/` | Shebang scripts: validate / bootstrap / install / gates |
+| `bin/ono` | Seed / day-to-day compiler |
+| `lib/llvm_rt/` | C `OnoVal` runtime |
+| `lib/runtime/` | JS runtime |
+| `lib/std/` | Standard library |
+| `zed-extension/` | Zed extension (Tree-sitter + `ono lsp` bridge) |
+| `tree-sitter-ono/` | Grammar + editor queries |
+| `docs/zed-support.md` | Editor install / capabilities |
+| `docs/posix-stdlib.md` | POSIX modules, ownership model, and resource bounds |
 
-```sh
-ono check tests/fixtures/spec17.ono
-ono build tests/build_programs/list_cell.ono --out /tmp/ono-out
-node lib/runtime/run_main.mjs /tmp/ono-out/list_cell.mjs
-```
+## Environment
+
+| Variable | Purpose |
+|----------|---------|
+| `ONO_STACK_SIZE` | Large stack for selfhost rebuilds (`268435456`) |
+| `ONO_MAX_HEAP_BYTES` | Runtime arena guard; default 384 MiB, use 512 MiB for compiler fixed-point builds |
+| `ONO_TIMEOUT_BIN` | `timeout(1)` used to bound compiler/link subprocesses |
+| `ONO_TARGET_TRIPLE` | IR + clang `-target` |
+| `ONO_BIN` | Override compiler path for tools |
+
+## Status
+
+- Selfhost LLVM fixed-point
+- Checker acceptance parity over the extracted Rust corpus; formatter, POSIX/web codegen, runner, and LSP gates
+- Bounded runtime arena with allocation diagnostics on exhaustion (no unbounded compiler growth)
+- Tooling fully in Ono (no bash)
+- Capturing closures, POSIX dict/bytes/JSON, real cross-target
+- Structured POSIX errors, opaque paths, generic linear streams, managed interactive children, and bounded process capture

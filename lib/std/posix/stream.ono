@@ -1,0 +1,140 @@
+// posix:stream — owned POSIX byte streams for files, pipes, and processes.
+// Handles are linear and opaque: transfer, close, or return each exactly once.
+
+import { type Bytes } from "ono:bytes"
+import { type SystemError, InvalidInput } from "posix:system"
+
+/// Erased runtime representation of an OS stream capability. The POSIX ABI
+/// may use an integer descriptor without making integers stream authority.
+type StreamDescriptor = StreamDescriptor
+
+export type =Stream =
+  | StreamReading(private descriptor: StreamDescriptor)
+  | StreamWriting(private descriptor: StreamDescriptor)
+
+export type =ReadStream = { StreamReading } of Stream
+export type =WriteStream = { StreamWriting } of Stream
+
+export type =Pipe = Pipe(read: =ReadStream, write: =WriteStream)
+
+export type =DuplicateReadStep =
+  | DuplicatedRead(original: =ReadStream, duplicate: =ReadStream)
+  | DuplicateReadFailed(stream: =ReadStream, error: SystemError)
+
+export type =DuplicateWriteStep =
+  | DuplicatedWrite(original: =WriteStream, duplicate: =WriteStream)
+  | DuplicateWriteFailed(stream: =WriteStream, error: SystemError)
+
+export type =ReadStep =
+  | StreamData(stream: =ReadStream, bytes: Bytes)
+  | StreamEnd(stream: =ReadStream)
+  | StreamReadWouldBlock(stream: =ReadStream)
+  | StreamReadFailed(stream: =ReadStream, error: SystemError)
+
+export type =WriteStep =
+  | StreamWriteProgress(stream: =WriteStream, bytesWritten: Int)
+  | StreamWriteWouldBlock(stream: =WriteStream)
+  | StreamWriteFailed(stream: =WriteStream, error: SystemError)
+
+/// Closing consumes the capability even when the host close operation fails:
+/// after an interrupted POSIX close, retrying the descriptor is unsafe because
+/// its ownership state is unspecified and the number may already be reused.
+export type CloseStep =
+  | StreamClosed
+  | StreamCloseFailed(error: SystemError)
+
+export type WaitTimeout = WaitTimeout(private milliseconds: Int)
+
+type WaitInterest =
+  | ReadableInterest
+  | WritableInterest
+
+export type =ReadWaitStep =
+  | ReadStreamReady(stream: =ReadStream)
+  | ReadStreamWaitTimedOut(stream: =ReadStream)
+  | ReadStreamWaitFailed(stream: =ReadStream, error: SystemError)
+
+export type =WriteWaitStep =
+  | WriteStreamReady(stream: =WriteStream)
+  | WriteStreamWaitTimedOut(stream: =WriteStream)
+  | WriteStreamWaitFailed(stream: =WriteStream, error: SystemError)
+
+extern "rt:posix/stream" {
+  function pipe as rawPipe(unused: Int): Result<=Pipe, SystemError>
+  function duplicateRead as rawDuplicateRead(stream: =ReadStream): =DuplicateReadStep
+  function duplicateWrite as rawDuplicateWrite(stream: =WriteStream): =DuplicateWriteStep
+  function read as rawRead(stream: =ReadStream, maximumBytes: Int): =ReadStep
+  function write as rawWrite(stream: =WriteStream, contents: Bytes): =WriteStep
+  function close as rawClose(stream: =Stream): CloseStep
+  function wait as rawWaitRead(
+    stream: =ReadStream,
+    interest: WaitInterest,
+    timeout: WaitTimeout,
+  ): =ReadWaitStep
+  function wait as rawWaitWrite(
+    stream: =WriteStream,
+    interest: WaitInterest,
+    timeout: WaitTimeout,
+  ): =WriteWaitStep
+}
+
+/// Create a nonblocking, close-on-exec pipe. `spawn` converts a transferred
+/// child endpoint back to blocking mode before the new program starts.
+export function pipe(unused: Int): Result<=Pipe, SystemError> {
+  return rawPipe(unused)
+}
+
+/// A timeout from immediate polling through 24 hours.
+export function waitTimeout(milliseconds: Int): Result<WaitTimeout, SystemError> {
+  return if (milliseconds < 0 || milliseconds > 86400000) {
+    produce Err(SystemError(
+      kind: InvalidInput,
+      operation: "stream.waitTimeout",
+      subject: None,
+      code: None,
+      message: "milliseconds must be between 0 and 86400000",
+    ))
+  } else {
+    produce Ok(WaitTimeout(milliseconds: milliseconds))
+  }
+}
+
+/// Duplicate while returning both independently owned capabilities.
+export function duplicateRead(stream: =ReadStream): =DuplicateReadStep {
+  return rawDuplicateRead(stream)
+}
+
+/// Duplicate while returning both independently owned capabilities.
+export function duplicateWrite(stream: =WriteStream): =DuplicateWriteStep {
+  return rawDuplicateWrite(stream)
+}
+
+/// Read at most `maximumBytes`. Pipe reads never block; readiness and retry are
+/// explicit. Regular-file streams may complete synchronously.
+export function read(stream: =ReadStream, maximumBytes: Int): =ReadStep {
+  return rawRead(stream, maximumBytes)
+}
+
+/// Attempt one binary write. Partial progress and backpressure are explicit.
+export function write(stream: =WriteStream, contents: Bytes): =WriteStep {
+  return rawWrite(stream, contents)
+}
+
+/// Consume either stream direction exactly once.
+export function close(stream: =Stream): CloseStep {
+  return rawClose(stream)
+}
+
+export function waitReadable(
+  stream: =ReadStream,
+  timeout: WaitTimeout,
+): =ReadWaitStep {
+  return rawWaitRead(stream: stream, interest: ReadableInterest, timeout: timeout)
+}
+
+export function waitWritable(
+  stream: =WriteStream,
+  timeout: WaitTimeout,
+): =WriteWaitStep {
+  return rawWaitWrite(stream: stream, interest: WritableInterest, timeout: timeout)
+}

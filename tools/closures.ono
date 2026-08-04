@@ -1,0 +1,18 @@
+#!/usr/bin/env -S ./bin/ono run
+// Higher-order / capture corpus (expect exit 42).
+//
+//   ./tools/closures.ono
+//   ./tools/closures.ono ./bin/ono
+
+import "file:./lib.ono" as lib
+import "file:./gates.ono" as gates
+
+export function main(): Int {
+  let args = lib.scriptArgs(unused: 0)
+  let ono = lib.resolveOnoFromArgs(args: args)
+  if (lib.ensureOno(bin: ono) != 0) {
+    return 2
+  } else {
+    return gates.closures(ono: ono)
+  }
+}

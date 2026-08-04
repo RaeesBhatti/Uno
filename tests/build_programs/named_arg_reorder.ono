@@ -1,0 +1,16 @@
+import "ono:list"
+
+function select(first: Int, second: Int): Int {
+  second
+  return first
+}
+
+export function main(): Int {
+  let chosen = select(second: 0, first: 42)
+  let values = list.append(onto: [1], item: 2)
+  return if (chosen == 42 && values == [1, 2]) {
+    produce 0
+  } else {
+    produce panic("named arguments were emitted in source order")
+  }
+}

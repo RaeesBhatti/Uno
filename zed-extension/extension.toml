@@ -13,13 +13,12 @@ icon_themes = ["icon_themes/ono.json"]
 name = "Ono LSP"
 language = "Ono"
 
-# Local grammar for Install Dev Extension (nested git repo at tree-sitter-ono/).
-# `./scripts/build-all.sh` rewrites `repository` to this machine's absolute
-# `file://…/tree-sitter-ono` and sets `rev` to tree-sitter-ono HEAD.
-# After manual grammar edits: commit in tree-sitter-ono, then re-run build-all.
+# Checked-in development default. `tools/build-all.ono` replaces this with an
+# ignored snapshot repository containing the current generated grammar sources,
+# then pins its exact revision for Install Dev Extension.
 [grammars.ono]
-repository = "file:///Users/raeesbhatti/Projects/Ono/tree-sitter-ono"
-rev = "ed51b4e6281481fcf3574f8a03c5241a1f0a9147"
+repository = "file:///Users/raeesbhatti/Projects/Ono/zed-extension/grammars/ono-src"
+rev = "b363ba9974870e7c5288e655673ef1b6bed1833b"
 
 # Future publish (remote grammar once tree-sitter-ono is published):
 # [grammars.ono]

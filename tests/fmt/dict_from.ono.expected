@@ -1,0 +1,6 @@
+import "ono:dict"
+import { Entry } from "ono:dict"
+
+function headers(token: String): Dict<String, String> {
+  return { "Authorization": "Bearer " + token, "Accept": "application/json" }
+}

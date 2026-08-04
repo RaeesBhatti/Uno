@@ -1,0 +1,4 @@
+import { length } from "ono:string"
+export function main(): Int {
+  return 0
+}

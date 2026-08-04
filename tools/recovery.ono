@@ -1,0 +1,18 @@
+#!/usr/bin/env -S ./bin/ono run
+// Parser recovery fail-fast suite (malformed sources must exit non-zero).
+//
+//   ./tools/recovery.ono
+//   ./tools/recovery.ono ./bin/ono
+
+import "file:./lib.ono" as lib
+import "file:./gates.ono" as gates
+
+export function main(): Int {
+  let args = lib.scriptArgs(unused: 0)
+  let ono = lib.resolveOnoFromArgs(args: args)
+  if (lib.ensureOno(bin: ono) != 0) {
+    return 2
+  } else {
+    return gates.recoveryFailfast(ono: ono)
+  }
+}

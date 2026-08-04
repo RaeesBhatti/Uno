@@ -9,6 +9,17 @@ extern "./string_shim.mjs" {
   function length as rawLength(of: String): Int
   function utf16Length as rawUtf16Length(of: String): Int
   function utf8ByteLength as rawUtf8ByteLength(of: String): Int
+  function firstUtf8Byte as rawFirstUtf8Byte(of: String): Int
+  function fromCodePoint as rawFromCodePoint(of: Int): String
+  function utf16ColumnAtUtf8Offset as rawUtf16ColumnAtUtf8Offset(
+    text: String,
+    byteOffset: Int,
+  ): Int
+  function utf8OffsetAtUtf16Position as rawUtf8OffsetAtUtf16Position(
+    text: String,
+    line: Int,
+    character: Int,
+  ): Int
   /// First `byteCount` UTF-8 octets of `of` as a String (exact prefix).
   /// Err(`ShortInput`) when `of` has fewer than `byteCount` octets.
   function utf8Prefix as rawUtf8Prefix(of: String, byteCount: Int): Result<String, Utf8Error>
@@ -33,6 +44,29 @@ export function utf16Length(of: String): Int {
 /// UTF-8 **byte** length (HTTP `Content-Length`, wire sizes). Prefer `length` for code points.
 export function utf8ByteLength(of: String): Int {
   return rawUtf8ByteLength(of)
+}
+
+/// First UTF-8 octet, or -1 for an empty string.
+export function firstUtf8Byte(of: String): Int {
+  return rawFirstUtf8Byte(of)
+}
+
+/// Construct one Unicode scalar value. Callers must validate the scalar range.
+export function fromCodePoint(of: Int): String {
+  return rawFromCodePoint(of)
+}
+
+/// LSP geometry without changing normal String indexing semantics.
+export function utf16ColumnAtUtf8Offset(text: String, byteOffset: Int): Int {
+  return rawUtf16ColumnAtUtf8Offset(text, byteOffset)
+}
+
+export function utf8OffsetAtUtf16Position(
+  text: String,
+  line: Int,
+  character: Int,
+): Int {
+  return rawUtf8OffsetAtUtf16Position(text, line, character)
 }
 
 /// Prefix of `of` spanning exactly `byteCount` UTF-8 octets.

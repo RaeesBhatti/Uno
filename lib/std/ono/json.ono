@@ -18,6 +18,10 @@ extern "./json_shim.mjs" {
   function nullValue as rawNull(unused: Int): JsonValue
   function array as rawArray(of: List<JsonValue>): JsonValue
   function object as rawObject(entries: Dict<String, JsonValue>): JsonValue
+  function get as rawGet(of: JsonValue, key: String): Option<JsonValue>
+  function asString as rawAsString(of: JsonValue): Option<String>
+  function asInt as rawAsInt(of: JsonValue): Option<Int>
+  function asList as rawAsList(of: JsonValue): Option<List<JsonValue>>
 }
 
 export function parse(of: String): Result<JsonValue, DecodeError> {
@@ -54,4 +58,22 @@ export function array(of: List<JsonValue>): JsonValue {
 /// Object from a string-key dict of JSON values (later keys win).
 export function object(entries: Dict<String, JsonValue>): JsonValue {
   return rawObject(entries)
+}
+
+/// Safely read an object member. `None` means the value is not an object or
+/// the member is absent; JSON `null` remains a present `JsonValue`.
+export function get(of: JsonValue, key: String): Option<JsonValue> {
+  return rawGet(of: of, key: key)
+}
+
+export function asString(of: JsonValue): Option<String> {
+  return rawAsString(of: of)
+}
+
+export function asInt(of: JsonValue): Option<Int> {
+  return rawAsInt(of: of)
+}
+
+export function asList(of: JsonValue): Option<List<JsonValue>> {
+  return rawAsList(of: of)
 }

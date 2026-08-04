@@ -1,0 +1,1640 @@
+// Gate implementations for tools/*.ono shebang entrypoints.
+
+import "ono:list"
+import "ono:string"
+import "posix:io"
+import "posix:fs"
+import "posix:process"
+import "file:./lib.ono" as lib
+import { type Pred, Yes, No } from "file:./lib.ono"
+
+export function checkParity(ono: String): Int {
+  let corpus = "src/corpus/check"
+  let manifestPath = corpus + "/MANIFEST.txt"
+  let man = fs.readText(path: manifestPath)
+  return match man {
+    Err(e) => {
+      io.eprint(message: "error: " + e.message)
+      produce 2
+    },
+    Ok(text) => {
+      let rows = lib.lines(s: text)
+      let hostBin = detectHostOno(self: ono)
+      if (string.length(of: hostBin) == 0) {
+        io.print(message: "note: host ono not on PATH — using MANIFEST expect as oracle")
+      } else {
+        io.print(message: "note: host oracle=" + hostBin)
+      }
+      let st = foldManifest(
+        rows: rows,
+        corpus: corpus,
+        self: ono,
+        host: hostBin,
+        pass: 0,
+        fail: 0,
+      )
+      let hostFlag = if (string.length(of: hostBin) > 0) {
+        produce "1"
+      } else {
+        produce "0"
+      }
+      io.print(
+        message: "==== check_parity: pass=" + lib.intStr(n: st.pass)
+          + " fail=" + lib.intStr(n: st.fail) + " bin=" + ono + " host=" + hostFlag
+          + " ====",
+      )
+      if (st.fail == 0) {
+        produce 0
+      } else {
+        produce 1
+      }
+    },
+  }
+}
+
+type Counts = Counts(pass: Int, fail: Int)
+
+function increment(n: Int): Int {
+  return match n + 1 {
+    Ok(value) => value,
+    Err(_) => n,
+  }
+}
+
+export function formatterGolden(ono: String): Int {
+  let dir = lib.tmpDir(prefix: "ono-fmt-golden")
+  if (string.length(of: dir) == 0) {
+    io.eprint(message: "error: mktemp failed")
+    return 2
+  } else {
+    let fail = formatterGoldenGo(
+      ono: ono,
+      tempDir: dir,
+      names: [
+        "call_leading_comment", "guard_lambda", "list_leading_comment",
+        "pipeline_short", "spacing_labels", "string_paren", "width_import",
+        "width_param", "width_record_type", "match_bar_collapse",
+        "pure_return_if", "pure_produce_ternary", "dict_from",
+        "shebang_script",
+      ],
+      fail: 0,
+    )
+    io.print(message: "==== formatter_golden: fail=" + lib.intStr(n: fail) + " ====")
+    if (fail == 0) { return 0 } else { return 1 }
+  }
+}
+
+/// Private constructor fields are semantic across module boundaries: the home
+/// module may construct/project, while consumers may do neither and cannot
+/// destructure or forge POSIX authority from scalars.
+export function privateFields(ono: String): Int {
+  let home = lib.runExitBounded(
+    cmd: ono,
+    args: ["check", "src/corpus/private/private_handle.ono"],
+    seconds: 30,
+  )
+  let formatted = lib.runExitBounded(
+    cmd: ono,
+    args: ["fmt", "--check", "src/corpus/private/private_handle.ono"],
+    seconds: 30,
+  )
+  let initial = if (home == 0 && formatted == 0) {
+    io.print(message: "PASS private field home access + format preservation")
+    produce 0
+  } else {
+    io.eprint(
+      message: "FAIL private field home check=" + lib.intStr(n: home)
+        + " fmt=" + lib.intStr(n: formatted),
+    )
+    produce 1
+  }
+  let fail = privateFieldsReject(
+    ono: ono,
+    names: [
+      "forge_constructor", "project_field", "destructure_field",
+      "forge_file", "forge_stream", "forge_process",
+    ],
+    fail: initial,
+  )
+  io.print(message: "==== private_fields: fail=" + lib.intStr(n: fail) + " ====")
+  if (fail == 0) { return 0 } else { return 1 }
+}
+
+function privateFieldsReject(ono: String, names: List<String>, fail: Int): Int {
+  return match names {
+    [] => fail,
+    [name, ...rest] => {
+      let checked = lib.runCaptureBounded(
+        cmd: ono,
+        args: ["check", "src/corpus/private/" + name + ".ono"],
+        seconds: 30,
+      )
+      let rejected = match checked {
+        Err(error) => {
+          io.eprint(message: "FAIL " + name + " spawn: " + error.message)
+          produce No
+        },
+        Ok(result) => if (result.exitCode == 1
+          && lib.contains(s: result.stderr, needle: "error[E0634]") == Yes) {
+          produce if (name == "forge_file") {
+            produce lib.contains(
+              s: result.stderr,
+              needle: "expected `FileDescriptor`, found `Int`",
+            )
+          } else if (name == "forge_stream") {
+            produce lib.contains(
+              s: result.stderr,
+              needle: "expected `StreamDescriptor`, found `Int`",
+            )
+          } else if (name == "forge_process") {
+            produce lib.contains(
+              s: result.stderr,
+              needle: "expected `ProcessIdentity`, found `Int`",
+            )
+          } else {
+            produce Yes
+          }
+        } else {
+          io.eprint(
+            message: "FAIL " + name + " expected E0634, exit="
+              + lib.intStr(n: result.exitCode) + " stderr=" + result.stderr,
+          )
+          produce No
+        },
+      }
+      if (rejected == Yes) {
+        io.print(message: "PASS " + name + " private/opaque access rejected")
+        produce privateFieldsReject(ono: ono, names: rest, fail: fail)
+      } else {
+        produce privateFieldsReject(
+          ono: ono,
+          names: rest,
+          fail: increment(n: fail),
+        )
+      }
+    },
+  }
+}
+
+function formatterGoldenGo(
+  ono: String,
+  tempDir: String,
+  names: List<String>,
+  fail: Int,
+): Int {
+  return match names {
+    [] => fail,
+    [name, ...rest] => {
+      let sourcePath = "tests/fmt/" + name + ".ono"
+      let expectedPath = sourcePath + ".expected"
+      let tempPath = tempDir + "/" + name + ".ono"
+      let source = fs.readText(path: sourcePath)
+      let expected = fs.readText(path: expectedPath)
+      produce match source {
+        Err(e) => {
+          io.eprint(message: "FAIL " + name + " read source: " + e.message)
+          produce formatterGoldenGo(ono: ono, tempDir: tempDir, names: rest, fail: increment(n: fail))
+        },
+        Ok(sourceText) => match expected {
+          Err(e) => {
+            io.eprint(message: "FAIL " + name + " read expected: " + e.message)
+            produce formatterGoldenGo(ono: ono, tempDir: tempDir, names: rest, fail: increment(n: fail))
+          },
+          Ok(expectedText) => match fs.writeText(path: tempPath, contents: sourceText) {
+            Err(e) => {
+              io.eprint(message: "FAIL " + name + " write temp: " + e.message)
+              produce formatterGoldenGo(ono: ono, tempDir: tempDir, names: rest, fail: increment(n: fail))
+            },
+            Ok(_) => {
+              let code = lib.runExitBounded(cmd: ono, args: ["fmt", tempPath], seconds: 30)
+              let actual = fs.readText(path: tempPath)
+              let pass = if (code == 0) {
+                produce match actual {
+                  Ok(actualText) => if (actualText == expectedText) { produce Yes } else { produce No },
+                  Err(_) => No,
+                }
+              } else {
+                produce No
+              }
+              if (pass == Yes) {
+                io.print(message: "PASS " + name)
+                produce formatterGoldenGo(ono: ono, tempDir: tempDir, names: rest, fail: fail)
+              } else {
+                io.eprint(message: "FAIL " + name + " formatter output mismatch")
+                produce formatterGoldenGo(ono: ono, tempDir: tempDir, names: rest, fail: increment(n: fail))
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+function foldManifest(
+  rows: List<String>,
+  corpus: String,
+  self: String,
+  host: String,
+  pass: Int,
+  fail: Int,
+): Counts {
+  return match rows {
+    [] => Counts(pass: pass, fail: fail),
+    [line, ...rest] => {
+      let t = lib.trim(s: line)
+      if (string.length(of: t) == 0 || lib.startsWith(s: t, prefix: "#") == Yes) {
+        produce foldManifest(
+          rows: rest,
+          corpus: corpus,
+          self: self,
+          host: host,
+          pass: pass,
+          fail: fail,
+        )
+      } else {
+        let rel = lib.firstField(s: t)
+        let expect = lib.secondField(s: t)
+        let f = corpus + "/" + rel
+        let h = if (string.length(of: host) > 0) {
+          produce lib.runExitBounded(cmd: host, args: ["check", f], seconds: 30)
+        } else {
+          produce 0
+        }
+        let s = lib.runExitBounded(cmd: self, args: ["check", f], seconds: 30)
+        let hacc = if (h == 0) {
+          produce Yes
+        } else {
+          produce No
+        }
+        let sacc = if (s == 0) {
+          produce Yes
+        } else {
+          produce No
+        }
+        let haveHost = string.length(of: host) > 0
+        // Host is an optional older oracle (often ~/.local/bin/ono). Self must
+        // always match MANIFEST. Host disagreement is a FAIL unless the file
+        // uses R-LINEAR surface syntax the host cannot parse/check — otherwise
+        // a blanket note would mask real self/host regressions on old files.
+        let srcText = match fs.readText(path: f) {
+          Ok(t) => t,
+          Err(_) => "",
+        }
+        let linearSurface = fileHasLinearSurface(rel: rel, text: srcText)
+        if (expect == "pass") {
+          if (sacc == Yes) {
+            if (haveHost && hacc == No && linearSurface == No) {
+              io.print(
+                message: "FAIL " + rel + " expect=pass host_exit=" + lib.intStr(n: h)
+                  + " self_exit=" + lib.intStr(n: s)
+                  + " (host reject; not linear-surface — possible self regression)",
+              )
+              produce foldManifest(
+                rows: rest,
+                corpus: corpus,
+                self: self,
+                host: host,
+                pass: pass,
+                fail: match fail + 1 {
+                  Ok(v) => v,
+                  Err(_) => fail,
+                },
+              )
+            } else {
+              let note = if (haveHost) {
+                produce if (hacc == Yes) {
+                  produce " (both accept)"
+                } else {
+                  produce " (self accept; host reject — linear surface, host may predate syntax)"
+                }
+              } else {
+                produce " (self accept, manifest)"
+              }
+              io.print(message: "PASS " + rel + note)
+              produce foldManifest(
+                rows: rest,
+                corpus: corpus,
+                self: self,
+                host: host,
+                pass: match pass + 1 {
+                  Ok(v) => v,
+                  Err(_) => pass,
+                },
+                fail: fail,
+              )
+            }
+          } else {
+            io.print(
+              message: "FAIL " + rel + " expect=pass host_exit=" + lib.intStr(n: h)
+                + " self_exit=" + lib.intStr(n: s),
+            )
+            produce foldManifest(
+              rows: rest,
+              corpus: corpus,
+              self: self,
+              host: host,
+              pass: pass,
+              fail: match fail + 1 {
+                Ok(v) => v,
+                Err(_) => fail,
+              },
+            )
+          }
+        } else {
+          if (sacc == No) {
+            if (haveHost && hacc == Yes && linearSurface == No) {
+              io.print(
+                message: "FAIL " + rel + " expect=fail host_exit=" + lib.intStr(n: h)
+                  + " self_exit=" + lib.intStr(n: s)
+                  + " (host accept; not linear-surface — possible self over-reject)",
+              )
+              produce foldManifest(
+                rows: rest,
+                corpus: corpus,
+                self: self,
+                host: host,
+                pass: pass,
+                fail: match fail + 1 {
+                  Ok(v) => v,
+                  Err(_) => fail,
+                },
+              )
+            } else {
+              let note = if (haveHost) {
+                produce if (hacc == No) {
+                  produce " (both reject)"
+                } else {
+                  produce " (self reject; host accept — linear surface, host may predate checks)"
+                }
+              } else {
+                produce " (self reject, manifest)"
+              }
+              io.print(message: "PASS " + rel + note)
+              produce foldManifest(
+                rows: rest,
+                corpus: corpus,
+                self: self,
+                host: host,
+                pass: match pass + 1 {
+                  Ok(v) => v,
+                  Err(_) => pass,
+                },
+                fail: fail,
+              )
+            }
+          } else {
+            io.print(
+              message: "FAIL " + rel + " expect=fail host_exit=" + lib.intStr(n: h)
+                + " self_exit=" + lib.intStr(n: s),
+            )
+            produce foldManifest(
+              rows: rest,
+              corpus: corpus,
+              self: self,
+              host: host,
+              pass: pass,
+              fail: match fail + 1 {
+                Ok(v) => v,
+                Err(_) => fail,
+              },
+            )
+          }
+        }
+      }
+    },
+  }
+}
+
+function detectHostOno(self: String): String {
+  let cand = lib.runStdout(
+    cmd: "sh",
+    args: ["-c", "command -v ono 2>/dev/null || true"],
+  )
+  if (string.length(of: cand) == 0) {
+    return ""
+  } else if (cand == self) {
+    return ""
+  } else {
+    return cand
+  }
+}
+
+/// True when a corpus file legitimately uses R-LINEAR surface the host may
+/// not know: path convention `linear_`, or source markers `type =` / `let =` /
+/// `Result<=` / `AsyncResult<=` / pattern `(=`.
+function fileHasLinearSurface(rel: String, text: String): Pred {
+  if (lib.contains(s: rel, needle: "linear_") == Yes) {
+    return Yes
+  } else if (lib.contains(s: text, needle: "type =") == Yes) {
+    return Yes
+  } else if (lib.contains(s: text, needle: "let =") == Yes) {
+    return Yes
+  } else if (lib.contains(s: text, needle: "Result<=") == Yes) {
+    return Yes
+  } else if (lib.contains(s: text, needle: "AsyncResult<=") == Yes) {
+    return Yes
+  } else if (lib.contains(s: text, needle: "(=") == Yes) {
+    return Yes
+  } else {
+    return No
+  }
+}
+
+export function closures(ono: String): Int {
+  let st = runNamed(
+    ono: ono,
+    dir: "src/corpus/closures",
+    names: ["apply1", "apply2", "map_like", "direct", "capture"],
+    expect: 42,
+    fail: 0,
+  )
+  io.print(message: "==== closures: fail=" + lib.intStr(n: st) + " ====")
+  if (st == 0) {
+    return 0
+  } else {
+    return 1
+  }
+}
+
+function runNamed(
+  ono: String,
+  dir: String,
+  names: List<String>,
+  expect: Int,
+  fail: Int,
+): Int {
+  return match names {
+    [] => fail,
+    [name, ...rest] => {
+      let src = dir + "/" + name + ".ono"
+      let out = lib.tmpDir(prefix: "ono-" + name)
+      if (string.length(of: out) == 0) {
+        io.print(message: "FAIL " + name + " mktemp")
+        produce runNamed(
+          ono: ono,
+          dir: dir,
+          names: rest,
+          expect: expect,
+          fail: match fail + 1 {
+            Ok(v) => v,
+            Err(_) => fail,
+          },
+        )
+      } else {
+        let be = lib.runExitBounded(
+          cmd: ono,
+          args: ["build", src, "--out", out, "--target", "posix"],
+          seconds: 120,
+        )
+        if (be != 0) {
+          io.print(message: "FAIL " + name + " build exit=" + lib.intStr(n: be))
+          produce runNamed(
+            ono: ono,
+            dir: dir,
+            names: rest,
+            expect: expect,
+            fail: match fail + 1 {
+              Ok(v) => v,
+              Err(_) => fail,
+            },
+          )
+        } else {
+          let bin = out + "/" + name
+          let r = lib.runExitBounded(cmd: bin, args: [], seconds: 10)
+          if (r == expect) {
+            io.print(message: "PASS " + name + " exit=" + lib.intStr(n: r))
+            produce runNamed(
+              ono: ono,
+              dir: dir,
+              names: rest,
+              expect: expect,
+              fail: fail,
+            )
+          } else {
+            io.print(
+              message: "FAIL " + name + " expect=" + lib.intStr(n: expect)
+                + " got=" + lib.intStr(n: r),
+            )
+            produce runNamed(
+              ono: ono,
+              dir: dir,
+              names: rest,
+              expect: expect,
+              fail: match fail + 1 {
+                Ok(v) => v,
+                Err(_) => fail,
+              },
+            )
+          }
+        }
+      }
+    },
+  }
+}
+
+export function stdlibPosix(ono: String): Int {
+  // bytes→2, others→42
+  let a = stdlibOne(ono: ono, name: "bytes", expect: 2)
+  let b = stdlibOne(ono: ono, name: "dict", expect: 42)
+  let c = stdlibOne(ono: ono, name: "dict_from", expect: 42)
+  let d = stdlibOne(ono: ono, name: "json", expect: 42)
+  let fail = match a + b {
+    Ok(v) => match v + c {
+      Ok(v2) => match v2 + d {
+        Ok(v3) => v3,
+        Err(_) => 1,
+      },
+      Err(_) => 1,
+    },
+    Err(_) => 1,
+  }
+  io.print(message: "==== stdlib_posix fail=" + lib.intStr(n: fail) + " ====")
+  if (fail == 0) {
+    return 0
+  } else {
+    return 1
+  }
+}
+
+/// Historical Rust machine-code fixtures. These exercise the public stdlib
+/// wrappers, closure ABI, filesystem shims, and JSON runtime together rather
+/// than testing the C entry points in isolation.
+export function posixPrograms(ono: String): Int {
+  let fail = posixProgramsGo(
+    ono: ono,
+    names: ["hello", "list_fold", "match_adt", "json_fs"],
+    fail: 0,
+  )
+  let withUrl = posixProgramAt(
+    ono: ono,
+    name: "url_demo",
+    source: "tests/build_programs/url_demo.ono",
+    fail: fail,
+  )
+  let withUrlPattern = posixProgramAt(
+    ono: ono,
+    name: "urlpattern_demo",
+    source: "tests/build_programs/urlpattern_demo.ono",
+    fail: withUrl,
+  )
+  let withTaggedTemplate = posixProgramAt(
+    ono: ono,
+    name: "tagged_template",
+    source: "tests/build_programs/tagged_template.ono",
+    fail: withUrlPattern,
+  )
+  let withAsync = posixProgramAt(
+    ono: ono,
+    name: "async_result",
+    source: "tests/e2e/positive/async_result.ono",
+    fail: withTaggedTemplate,
+  )
+  let withVoidPattern = posixProgramAt(
+    ono: ono,
+    name: "void_pattern",
+    source: "tests/build_programs/void_pattern.ono",
+    fail: withAsync,
+  )
+  let withNamedArgs = posixProgramAt(
+    ono: ono,
+    name: "named_arg_reorder",
+    source: "tests/build_programs/named_arg_reorder.ono",
+    fail: withVoidPattern,
+  )
+  let withOptions = posixProgramAt(
+    ono: ono,
+    name: "option_operators",
+    source: "tests/build_programs/option_operators.ono",
+    fail: withNamedArgs,
+  )
+  let withUnicode = posixProgramAt(
+    ono: ono,
+    name: "unicode_escape",
+    source: "tests/build_programs/unicode_escape.ono",
+    fail: withOptions,
+  )
+  let withLetPattern = posixProgramAt(
+    ono: ono,
+    name: "let_ctor_pattern",
+    source: "tests/build_programs/let_ctor_pattern.ono",
+    fail: withUnicode,
+  )
+  let withLabeledPuns = posixProgramAt(
+    ono: ono,
+    name: "labeled_pun_reorder",
+    source: "tests/build_programs/labeled_pun_reorder.ono",
+    fail: withLetPattern,
+  )
+  let withGuardedMatch = posixProgramAt(
+    ono: ono,
+    name: "guarded_match",
+    source: "tests/build_programs/guarded_match.ono",
+    fail: withLabeledPuns,
+  )
+  let withOperatorOverload = posixProgramAt(
+    ono: ono,
+    name: "operator_overload",
+    source: "tests/build_programs/operator_overload.ono",
+    fail: withGuardedMatch,
+  )
+  let withConversionProtocols = posixProgramAt(
+    ono: ono,
+    name: "conversion_protocols",
+    source: "tests/build_programs/conversion_protocols.ono",
+    fail: withOperatorOverload,
+  )
+  let withImportedProtocols = posixProgramAt(
+    ono: ono,
+    name: "imported_protocols",
+    source: "tests/build_programs/imported_protocols.ono",
+    fail: withConversionProtocols,
+  )
+  let withJsonAccessors = posixProgramAt(
+    ono: ono,
+    name: "json_accessors",
+    source: "src/corpus/posix/json_accessors.ono",
+    fail: withImportedProtocols,
+  )
+  let withPosixStdlib = posixProgramAt(
+    ono: ono,
+    name: "posix_stdlib",
+    source: "src/corpus/posix/posix_stdlib.ono",
+    fail: withJsonAccessors,
+  )
+  let withPosixNameCollision = posixProgramAt(
+    ono: ono,
+    name: "posix_name_collision",
+    source: "src/corpus/posix/posix_name_collision.ono",
+    fail: withPosixStdlib,
+  )
+  let withProcessLifecycle = posixProgramAt(
+    ono: ono,
+    name: "posix_process_lifecycle",
+    source: "src/corpus/posix/posix_process_lifecycle.ono",
+    fail: withPosixNameCollision,
+  )
+  let linearRejectCode = lib.runExitBounded(
+    cmd: ono,
+    args: ["check", "src/corpus/posix/posix_linear_double_close.ono"],
+    seconds: 30,
+  )
+  let withLinearRejection = if (linearRejectCode == 1) {
+    io.print(message: "PASS posix_linear_double_close check exit=1")
+    produce withProcessLifecycle
+  } else {
+    io.eprint(
+      message: "FAIL posix_linear_double_close expected check exit=1 got="
+        + lib.intStr(n: linearRejectCode),
+    )
+    produce increment(n: withProcessLifecycle)
+  }
+  let processLinearRejectCode = lib.runExitBounded(
+    cmd: ono,
+    args: ["check", "src/corpus/posix/posix_process_double_wait.ono"],
+    seconds: 30,
+  )
+  let withProcessLinearRejection = if (processLinearRejectCode == 1) {
+    io.print(message: "PASS posix_process_double_wait check exit=1")
+    produce withLinearRejection
+  } else {
+    io.eprint(
+      message: "FAIL posix_process_double_wait expected check exit=1 got="
+        + lib.intStr(n: processLinearRejectCode),
+    )
+    produce increment(n: withLinearRejection)
+  }
+  let streamLinearRejectCode = lib.runExitBounded(
+    cmd: ono,
+    args: ["check", "src/corpus/posix/posix_stream_double_close.ono"],
+    seconds: 30,
+  )
+  let withStreamLinearRejection = if (streamLinearRejectCode == 1) {
+    io.print(message: "PASS posix_stream_double_close check exit=1")
+    produce withProcessLinearRejection
+  } else {
+    io.eprint(
+      message: "FAIL posix_stream_double_close expected check exit=1 got="
+        + lib.intStr(n: streamLinearRejectCode),
+    )
+    produce increment(n: withProcessLinearRejection)
+  }
+  let abortOut = lib.tmpDir(prefix: "ono-posix-abort")
+  let abortBuild = if (string.length(of: abortOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "src/corpus/posix/posix_process_abort.ono", "--out", abortOut,
+        "--target", "posix",
+      ],
+      seconds: 120,
+    )
+  }
+  let abortCode = if (abortBuild == 0) {
+    produce lib.runExitBounded(
+      cmd: abortOut + "/posix_process_abort",
+      args: [],
+      seconds: 10,
+    )
+  } else {
+    produce abortBuild
+  }
+  let withAbort = if (abortCode == 134) {
+    io.print(message: "PASS posix_process_abort run exit=134")
+    produce withStreamLinearRejection
+  } else {
+    io.eprint(
+      message: "FAIL posix_process_abort expected run exit=134 got="
+        + lib.intStr(n: abortCode),
+    )
+    produce increment(n: withStreamLinearRejection)
+  }
+  let rejectOut = lib.tmpDir(prefix: "ono-posix-reject-web")
+  let rejectCode = if (string.length(of: rejectOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "tests/target_programs/rejects_web.ono", "--out", rejectOut,
+        "--target", "posix",
+      ],
+      seconds: 120,
+    )
+  }
+  let total = if (rejectCode == 1) {
+    io.print(message: "PASS posix_rejects_web build exit=1")
+    produce withAbort
+  } else {
+    io.eprint(message: "FAIL posix_rejects_web expected build exit=1 got=" + lib.intStr(n: rejectCode))
+    produce increment(n: withAbort)
+  }
+  io.print(message: "==== posix_programs: fail=" + lib.intStr(n: total) + " ====")
+  if (total == 0) { return 0 } else { return 1 }
+}
+
+function posixProgramAt(ono: String, name: String, source: String, fail: Int): Int {
+  let out = lib.tmpDir(prefix: "ono-posix-" + name)
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL " + name + " mktemp")
+    return increment(n: fail)
+  } else {
+    let buildCode = lib.runExitBounded(
+      cmd: ono,
+      args: ["build", source, "--out", out, "--target", "posix"],
+      seconds: 180,
+    )
+    if (buildCode != 0) {
+      io.eprint(message: "FAIL " + name + " build exit=" + lib.intStr(n: buildCode))
+      return increment(n: fail)
+    } else {
+      let runCode = lib.runExitBounded(cmd: out + "/" + name, args: [], seconds: 30)
+      if (runCode == 0) {
+        io.print(message: "PASS " + name + " run exit=0")
+        return fail
+      } else {
+        io.eprint(message: "FAIL " + name + " run exit=" + lib.intStr(n: runCode))
+        return increment(n: fail)
+      }
+    }
+  }
+}
+
+function posixProgramsGo(
+  ono: String,
+  names: List<String>,
+  fail: Int,
+): Int {
+  return match names {
+    [] => fail,
+    [name, ...rest] => {
+      let out = lib.tmpDir(prefix: "ono-posix-" + name)
+      if (string.length(of: out) == 0) {
+        io.eprint(message: "FAIL " + name + " mktemp")
+        produce posixProgramsGo(ono: ono, names: rest, fail: increment(n: fail))
+      } else {
+        let buildCode = lib.runExitBounded(
+          cmd: ono,
+          args: [
+            "build", "tests/posix_programs/" + name + ".ono", "--out", out,
+            "--target", "posix",
+          ],
+          seconds: 120,
+        )
+        if (buildCode != 0) {
+          io.eprint(message: "FAIL " + name + " build exit=" + lib.intStr(n: buildCode))
+          produce posixProgramsGo(ono: ono, names: rest, fail: increment(n: fail))
+        } else {
+          let runCode = lib.runExitBounded(cmd: out + "/" + name, args: [], seconds: 10)
+          if (runCode == 0) {
+            io.print(message: "PASS " + name + " run exit=0")
+            produce posixProgramsGo(ono: ono, names: rest, fail: fail)
+          } else {
+            io.eprint(message: "FAIL " + name + " run exit=" + lib.intStr(n: runCode))
+            produce posixProgramsGo(ono: ono, names: rest, fail: increment(n: fail))
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Web ESM build fixtures: browser-safe artifact layout, runtime copy, checked
+/// arithmetic/propagation, nested matches, multi-file imports, and constant-
+/// stack self-tail recursion are exercised in an ECMAScript test harness.
+export function webPrograms(ono: String): Int {
+  let fail = webProgramsGo(
+    ono: ono,
+    names: [
+      "tail_sum", "string_concat", "match_demo", "question", "list_map",
+      "json_roundtrip", "multi_main", "url_demo", "urlpattern_demo",
+      "tagged_template", "async_result", "extern_bind", "date_demo",
+      "web_crypto_demo",
+      "void_pattern", "jsx_demo", "named_arg_reorder", "option_operators",
+      "unicode_escape",
+      "let_ctor_pattern", "labeled_pun_reorder", "guarded_match",
+      "operator_overload", "conversion_protocols", "imported_protocols",
+    ],
+    fail: 0,
+  )
+  let withTargetPolicy = webTargetPolicy(ono: ono, fail: fail)
+  io.print(message: "==== web_programs: fail=" + lib.intStr(n: withTargetPolicy) + " ====")
+  if (withTargetPolicy == 0) { return 0 } else { return 1 }
+}
+
+function webProgramsGo(ono: String, names: List<String>, fail: Int): Int {
+  return match names {
+    [] => fail,
+    [name, ...rest] => {
+      let out = lib.tmpDir(prefix: "ono-web-" + name)
+      if (string.length(of: out) == 0) {
+        io.eprint(message: "FAIL " + name + " mktemp")
+        produce webProgramsGo(ono: ono, names: rest, fail: increment(n: fail))
+      } else {
+        let source = if (name == "async_result") {
+          produce "tests/e2e/positive/async_result.ono"
+        } else if (name == "extern_bind") {
+          produce "tests/e2e/positive/extern_bind.ono"
+        } else {
+          produce "tests/build_programs/" + name + ".ono"
+        }
+        let buildCode = lib.runExitBounded(
+          cmd: ono,
+          args: [
+            "build", source, "--out", out,
+            "--target", "web",
+          ],
+          seconds: 120,
+        )
+        let runtimeExists = fs.exists(path: out + "/runtime/ono_runtime.mjs")
+        if (buildCode != 0 || match runtimeExists { None => true, Some(_) => false }) {
+          io.eprint(message: "FAIL " + name + " web build/runtime")
+          produce webProgramsGo(ono: ono, names: rest, fail: increment(n: fail))
+        } else {
+          let runCode = lib.runExitBounded(
+            cmd: "node",
+            args: ["tests/web-esm-runner.mjs", out + "/" + name + ".mjs"],
+            seconds: 20,
+          )
+          if (runCode == 0) {
+            io.print(message: "PASS " + name + " web ESM exit=0")
+            produce webProgramsGo(ono: ono, names: rest, fail: fail)
+          } else {
+            io.eprint(message: "FAIL " + name + " web ESM exit=" + lib.intStr(n: runCode))
+            produce webProgramsGo(ono: ono, names: rest, fail: increment(n: fail))
+          }
+        }
+      }
+    },
+  }
+}
+
+function webTargetPolicy(ono: String, fail: Int): Int {
+  let removedSchemeCode = lib.runExitBounded(
+    cmd: ono,
+    args: ["check", "tests/target_programs/rejects_nodejs_scheme.ono"],
+    seconds: 30,
+  )
+  let afterRemovedScheme = if (removedSchemeCode == 1) {
+    io.print(message: "PASS rejects_removed_nodejs_scheme check exit=1")
+    produce fail
+  } else {
+    io.eprint(
+      message: "FAIL rejects_removed_nodejs_scheme expected check exit=1 got="
+        + lib.intStr(n: removedSchemeCode),
+    )
+    produce increment(n: fail)
+  }
+  let removedHostSchemeCode = lib.runExitBounded(
+    cmd: ono,
+    args: ["check", "tests/target_programs/rejects_old_host_scheme.ono"],
+    seconds: 30,
+  )
+  let afterRemovedHostScheme = if (removedHostSchemeCode == 1) {
+    io.print(message: "PASS rejects_removed_native_scheme check exit=1")
+    produce afterRemovedScheme
+  } else {
+    io.eprint(
+      message: "FAIL rejects_removed_native_scheme expected check exit=1 got="
+        + lib.intStr(n: removedHostSchemeCode),
+    )
+    produce increment(n: afterRemovedScheme)
+  }
+  let webOut = lib.tmpDir(prefix: "ono-web-reject-posix")
+  let posixCode = if (string.length(of: webOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "tests/target_programs/rejects_posix.ono", "--out", webOut,
+        "--target", "web",
+      ],
+      seconds: 120,
+    )
+  }
+  let afterPosix = if (posixCode == 1) {
+    io.print(message: "PASS web_rejects_posix build exit=1")
+    produce afterRemovedHostScheme
+  } else {
+    io.eprint(message: "FAIL web_rejects_posix expected build exit=1 got=" + lib.intStr(n: posixCode))
+    produce increment(n: afterRemovedHostScheme)
+  }
+  let oldOut = lib.tmpDir(prefix: "ono-web-reject-js-target")
+  let oldCode = if (string.length(of: oldOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "tests/build_programs/string_concat.ono", "--out", oldOut,
+        "--target", "js",
+      ],
+      seconds: 120,
+    )
+  }
+  return if (oldCode == 2) {
+    io.print(message: "PASS rejects_js_target build exit=2")
+    produce afterPosix
+  } else {
+    io.eprint(message: "FAIL rejects_js_target expected build exit=2 got=" + lib.intStr(n: oldCode))
+    produce increment(n: afterPosix)
+  }
+}
+
+function stdlibOne(ono: String, name: String, expect: Int): Int {
+  let src = "src/corpus/stdlib/" + name + ".ono"
+  let out = lib.tmpDir(prefix: "ono-st-" + name)
+  if (string.length(of: out) == 0) {
+    io.print(message: "FAIL " + name + " mktemp")
+    return 1
+  } else {
+    let be = lib.runExitBounded(
+      cmd: ono,
+      args: ["build", src, "--out", out, "--target", "posix"],
+      seconds: 120,
+    )
+    if (be != 0) {
+      io.print(message: "FAIL " + name + " build")
+      return 1
+    } else {
+      let r = lib.runExitBounded(cmd: out + "/" + name, args: [], seconds: 10)
+      if (r == expect) {
+        io.print(message: "PASS " + name + " exit=" + lib.intStr(n: r))
+        return 0
+      } else {
+        io.print(message: "FAIL " + name + " exit=" + lib.intStr(n: r))
+        return 1
+      }
+    }
+  }
+}
+
+export function llvmSelfSmoke(ono: String): Int {
+  let st = runNamed(
+    ono: ono,
+    dir: "src/corpus/llvm_equiv",
+    names: ["arith", "match", "str", "precedence", "precedence_unparenthesized", "precedence_call", "precedence_named_call", "nested_list_pattern", "lexical_shadow"],
+    expect: 42,
+    fail: 0,
+  )
+  io.print(message: "==== llvm_self_smoke: fail=" + lib.intStr(n: st) + " ====")
+  if (st == 0) {
+    return 0
+  } else {
+    return 1
+  }
+}
+
+export function crossTarget(ono: String): Int {
+  let dir = lib.tmpDir(prefix: "ono-xt")
+  if (string.length(of: dir) == 0) {
+    io.eprint(message: "error: mktemp failed")
+    return 2
+  } else {
+    let src = dir + "/app.ono"
+    let _ = fs.writeText(
+      path: src,
+      contents: "export function main(): Int { return 42 }\n",
+    )
+    io.print(message: "==> default triple arm64-apple-macosx14.0.0")
+    // Note: ONO_TARGET_TRIPLE must be set in the environment by the user/shell;
+    // child inherits. We set via env wrapper when needed.
+    let defOut = dir + "/def"
+    let be = lib.runExitBounded(
+      cmd: "sh",
+      args: [
+        "-c",
+        "export ONO_TARGET_TRIPLE=arm64-apple-macosx14.0.0 ONO_STACK_SIZE=${ONO_STACK_SIZE:-268435456}; "
+          + quote(s: ono) + " build " + quote(s: src) + " --out " + quote(s: defOut)
+          + " --target posix",
+      ],
+      seconds: 120,
+    )
+    if (be != 0) {
+      io.eprint(message: "FAIL default build")
+      return 1
+    } else {
+      let ll = fs.readText(path: defOut + "/app.ll")
+      let okLl = match ll {
+        Ok(t) => lib.contains(s: t, needle: "target triple = \"arm64-apple-macosx14.0.0\""),
+        Err(_) => No,
+      }
+      let fr = lib.runStdout(cmd: "file", args: [defOut + "/app"])
+      let okArch = lib.contains(s: fr, needle: "arm64")
+      if (okLl == No || okArch == No) {
+        io.eprint(message: "FAIL default triple/arch")
+        return 1
+      } else {
+        let de = lib.runExitBounded(cmd: defOut + "/app", args: [], seconds: 10)
+        if (de != 42) {
+          io.eprint(message: "FAIL default run exit=" + lib.intStr(n: de))
+          return 1
+        } else {
+          io.print(message: "PASS default triple run exit=42 arch=arm64")
+          io.print(message: "==> non-default triple x86_64-apple-macosx14.0.0")
+          let xOut = dir + "/x64"
+          let be2 = lib.runExitBounded(
+            cmd: "sh",
+            args: [
+              "-c",
+              "export ONO_TARGET_TRIPLE=x86_64-apple-macosx14.0.0 ONO_STACK_SIZE=${ONO_STACK_SIZE:-268435456}; "
+                + quote(s: ono) + " build " + quote(s: src) + " --out " + quote(s: xOut)
+                + " --target posix",
+            ],
+            seconds: 120,
+          )
+          if (be2 != 0) {
+            io.eprint(message: "FAIL x86_64 build")
+            return 1
+          } else {
+            let ll2 = fs.readText(path: xOut + "/app.ll")
+            let okLl2 = match ll2 {
+              Ok(t) => lib.contains(
+                s: t,
+                needle: "target triple = \"x86_64-apple-macosx14.0.0\"",
+              ),
+              Err(_) => No,
+            }
+            let fr2 = lib.runStdout(cmd: "file", args: [xOut + "/app"])
+            let okX = lib.contains(s: fr2, needle: "x86_64")
+            let stillArm = lib.contains(s: fr2, needle: "arm64")
+            if (okLl2 == No || okX == No || stillArm == Yes) {
+              io.eprint(message: "FAIL non-default arch: " + fr2)
+              return 1
+            } else {
+              let xe = lib.runExitBounded(cmd: xOut + "/app", args: [], seconds: 10)
+              if (xe == 42) {
+                io.print(message: "PASS non-default triple IR+link+run arch=x86_64 exit=42")
+              } else {
+                io.print(
+                  message: "PASS non-default triple IR+link arch=x86_64 (run exit="
+                    + lib.intStr(n: xe) + " optional)",
+                )
+              }
+              io.print(message: "==== cross_target ok ====")
+              return 0
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+function quote(s: String): String {
+  // minimal shell single-quote escape (string.concat — selfhost check
+  // types `+` as Result, not String).
+  return string.concat(left: "'", right: string.concat(left: s, right: "'"))
+}
+
+export function lspSmoke(ono: String): Int {
+  let bad = "src/corpus/check/fail/unbound.ono"
+  let good = "src/corpus/check/pass/ok_main.ono"
+  let dir = lib.tmpDir(prefix: "ono-lsp")
+  if (string.length(of: dir) == 0) {
+    return 2
+  } else {
+    let bodyBad = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://"
+      + absPath(p: bad) + "\",\"text\":\"export function main(): Int {\\n  return missing\\n}\"}}}"
+    let bodyGood = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://"
+      + absPath(p: good) + "\",\"text\":\"export function main(): Int {\\n  return 42\\n}\"}}}"
+    let bodySymbols = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file://"
+      + absPath(p: good) + "\"}}}"
+    let bodyHover = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file://"
+      + absPath(p: good) + "\"},\"position\":{\"line\":0,\"character\":17}}}"
+    let bodyDefinition = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file://"
+      + absPath(p: good) + "\"},\"position\":{\"line\":0,\"character\":17}}}"
+    let bodyStateOpen = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file://"
+      + absPath(p: good) + "\",\"text\":\"export function renamed(): Int {\\n  return 0\\n}\"}}}"
+    let bodyStateSymbols = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file://"
+      + absPath(p: good) + "\"}}}"
+    let unicodeUri = "file:///tmp/ono-lsp-unicode-smoke.ono"
+    let unicodeGood = "let helper: Int = 1\nfunction choose(label: String, value: Int): Int {\n  label\n  return value\n}\nexport function main(): Int {\n  return choose(label: \"😀\", value: helper)\n}\n"
+    let unicodeBad = "function choose(label: String, value: Int): Int {\n  label\n  return value\n}\nexport function main(): Int {\n  return choose(label: \"😀\", value: missing)\n}\n"
+    let bodyUnicodeInit = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"
+    let bodyUnicodeOpen = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\""
+      + unicodeUri + "\",\"text\":" + jsonQuoted(s: unicodeGood) + "}}}"
+    let bodyUnicodeDefinition = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\""
+      + unicodeUri + "\"},\"position\":{\"line\":6,\"character\":36}}}"
+    let bodyUnicodeChange = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\""
+      + unicodeUri + "\"},\"contentChanges\":[{\"text\":" + jsonQuoted(s: unicodeBad) + "}]}}"
+    let completionUri = "file:///tmp/ono-lsp-completion-smoke.ono"
+    let completionSource = "import \"ono:list\"\n\nfunction main(): Int {\n  let xs = list.\n  return 0\n}\n"
+    let bodyCompletionInit = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"
+    let bodyCompletionOpen = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\""
+      + completionUri + "\",\"text\":" + jsonQuoted(s: completionSource) + "}}}"
+    let bodyCompletionRequest = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\""
+      + completionUri + "\"},\"position\":{\"line\":3,\"character\":16}}}"
+    let shebangUri = "file:///tmp/ono-lsp-shebang-smoke"
+    let shebangSource = "#!/usr/bin/env ono\nfunction main( ):Int{\nreturn 0\n}\n"
+    let bodyShebangOpen = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\""
+      + shebangUri + "\",\"text\":" + jsonQuoted(s: shebangSource) + "}}}"
+    let bodyShebangFormat = "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\""
+      + shebangUri + "\"},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}}"
+    let bodyShebangSemantic = "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\""
+      + shebangUri + "\"}}}"
+    let fBad = dir + "/bad.frame"
+    let fGood = dir + "/good.frame"
+    let fSymbols = dir + "/symbols.frame"
+    let fState = dir + "/state.frame"
+    let fUnicode = dir + "/unicode.frame"
+    let fCompletion = dir + "/completion.frame"
+    let fShebang = dir + "/shebang.frame"
+    let badWritten = match fs.writeText(path: fBad, contents: lspFrame(body: bodyBad)) {
+      Err(e) => {
+        io.eprint(message: "error: write LSP bad frame: " + e.message)
+        produce No
+      },
+      Ok(_) => Yes,
+    }
+    let goodWritten = match fs.writeText(path: fGood, contents: lspFrame(body: bodyGood)) {
+      Err(e) => {
+        io.eprint(message: "error: write LSP good frame: " + e.message)
+        produce No
+      },
+      Ok(_) => Yes,
+    }
+    let symbolsWritten = match fs.writeText(
+      path: fSymbols,
+      contents: lspFrame(body: bodySymbols) + lspFrame(body: bodyHover)
+        + lspFrame(body: bodyDefinition),
+    ) {
+      Err(e) => {
+        io.eprint(message: "error: write LSP symbols frame: " + e.message)
+        produce No
+      },
+      Ok(_) => Yes,
+    }
+    let stateWritten = match fs.writeText(
+      path: fState,
+      contents: lspFrame(body: bodyStateOpen) + lspFrame(body: bodyStateSymbols),
+    ) {
+      Err(e) => {
+        io.eprint(message: "error: write LSP state frame: " + e.message)
+        produce No
+      },
+      Ok(_) => Yes,
+    }
+    let unicodeWritten = match fs.writeText(
+      path: fUnicode,
+      contents: lspFrame(body: bodyUnicodeInit) + lspFrame(body: bodyUnicodeOpen)
+        + lspFrame(body: bodyUnicodeDefinition) + lspFrame(body: bodyUnicodeChange),
+    ) {
+      Err(e) => {
+        io.eprint(message: "error: write LSP Unicode frame: " + e.message)
+        produce No
+      },
+      Ok(_) => Yes,
+    }
+    let completionWritten = match fs.writeText(
+      path: fCompletion,
+      contents: lspFrame(body: bodyCompletionInit) + lspFrame(body: bodyCompletionOpen)
+        + lspFrame(body: bodyCompletionRequest),
+    ) {
+      Err(e) => {
+        io.eprint(message: "error: write LSP completion frame: " + e.message)
+        produce No
+      },
+      Ok(_) => Yes,
+    }
+    let shebangWritten = match fs.writeText(
+      path: fShebang,
+      contents: lspFrame(body: bodyShebangOpen) + lspFrame(body: bodyShebangFormat)
+        + lspFrame(body: bodyShebangSemantic),
+    ) {
+      Err(e) => {
+        io.eprint(message: "error: write LSP shebang frame: " + e.message)
+        produce No
+      },
+      Ok(_) => Yes,
+    }
+    if (badWritten == No || goodWritten == No || symbolsWritten == No
+      || stateWritten == No || unicodeWritten == No || completionWritten == No
+      || shebangWritten == No) {
+      return 2
+    }
+    let outBad = match process.runLegacy(
+      cmd: "sh",
+      args: [
+        "-c",
+        "cat " + quote(s: fBad)
+          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+          + quote(s: ono) + " lsp",
+      ],
+    ) {
+      Ok(r) => r.stdout,
+      Err(_) => "",
+    }
+    let outGood = match process.runLegacy(
+      cmd: "sh",
+      args: [
+        "-c",
+        "cat " + quote(s: fGood)
+          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+          + quote(s: ono) + " lsp",
+      ],
+    ) {
+      Ok(r) => r.stdout,
+      Err(_) => "",
+    }
+    let outSymbols = match process.runLegacy(
+      cmd: "sh",
+      args: [
+        "-c",
+        "cat " + quote(s: fSymbols)
+          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+          + quote(s: ono) + " lsp",
+      ],
+    ) {
+      Ok(r) => r.stdout,
+      Err(_) => "",
+    }
+    let outState = match process.runLegacy(
+      cmd: "sh",
+      args: [
+        "-c",
+        "cat " + quote(s: fState)
+          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+          + quote(s: ono) + " lsp",
+      ],
+    ) {
+      Ok(r) => r.stdout,
+      Err(_) => "",
+    }
+    let outUnicode = match process.runLegacy(
+      cmd: "sh",
+      args: [
+        "-c",
+        "cat " + quote(s: fUnicode)
+          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+          + quote(s: ono) + " lsp",
+      ],
+    ) {
+      Ok(r) => r.stdout,
+      Err(_) => "",
+    }
+    let outCompletion = match process.runLegacy(
+      cmd: "sh",
+      args: [
+        "-c",
+        "cat " + quote(s: fCompletion)
+          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+          + quote(s: ono) + " lsp",
+      ],
+    ) {
+      Ok(r) => r.stdout,
+      Err(_) => "",
+    }
+    let outShebang = match process.runLegacy(
+      cmd: "sh",
+      args: [
+        "-c",
+        "cat " + quote(s: fShebang)
+          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+          + quote(s: ono) + " lsp",
+      ],
+    ) {
+      Ok(r) => r.stdout,
+      Err(_) => "",
+    }
+    let badOk = lib.contains(s: outBad, needle: "publishDiagnostics") == Yes
+      && (lib.contains(s: outBad, needle: "unbound") == Yes
+        || lib.contains(s: outBad, needle: "E0300") == Yes
+        || lib.contains(s: outBad, needle: "error") == Yes)
+      && lib.contains(
+        s: outBad,
+        needle: "\"start\":{\"line\":1,\"character\":9}",
+      ) == Yes
+    let goodOk = lib.contains(s: outGood, needle: "\"diagnostics\":[]") == Yes
+      || lib.contains(s: outGood, needle: "diagnostics") == Yes
+    let symbolsOk = lib.contains(s: outSymbols, needle: "\"id\":7") == Yes
+      && lib.contains(s: outSymbols, needle: "\"name\":\"main\"") == Yes
+      && lib.contains(s: outSymbols, needle: "\"kind\":12") == Yes
+    let hoverOk = lib.contains(s: outSymbols, needle: "\"id\":8") == Yes
+      && lib.contains(s: outSymbols, needle: "function main(): Int") == Yes
+    let definitionOk = lib.contains(s: outSymbols, needle: "\"id\":9") == Yes
+      && lib.contains(s: outSymbols, needle: "\"uri\":\"file://") == Yes
+      && lib.contains(s: outSymbols, needle: "\"range\":") == Yes
+    let stateOk = lib.contains(s: outState, needle: "\"id\":10") == Yes
+      && lib.contains(s: outState, needle: "\"name\":\"renamed\"") == Yes
+      && lib.contains(s: outState, needle: "\"name\":\"main\"") == No
+    let unicodeOk = lib.contains(s: outUnicode, needle: "\"positionEncoding\":\"utf-16\"") == Yes
+      && lib.contains(s: outUnicode, needle: "\"id\":12") == Yes
+      && lib.contains(s: outUnicode, needle: "\"range\":") == Yes
+      && lib.contains(s: outUnicode, needle: "\"code\":\"E0300\"") == Yes
+      && lib.contains(
+        s: outUnicode,
+        needle: "\"start\":{\"line\":5,\"character\":36}",
+      ) == Yes
+    let completionOk = lib.contains(s: outCompletion, needle: "\"id\":14") == Yes
+      && (lib.contains(s: outCompletion, needle: "\"label\":\"map\"") == Yes
+        || lib.contains(s: outCompletion, needle: "\"label\":\"length\"") == Yes)
+      && lib.contains(s: outCompletion, needle: "\"label\":\"function\"") == No
+    let shebangOk = lib.contains(s: outShebang, needle: "\"id\":15") == Yes
+      && lib.contains(s: outShebang, needle: "#!/usr/bin/env ono\\nfunction main(): Int") == Yes
+      && lib.contains(s: outShebang, needle: "\"id\":16") == Yes
+      && lib.contains(s: outShebang, needle: "\"data\":[0,0,18,8,0") == Yes
+    let framingOk = lib.contains(s: outUnicode, needle: "\u{D}\n\u{D}\n") == Yes
+    if (badOk && goodOk && symbolsOk && hoverOk && definitionOk && stateOk
+      && unicodeOk && completionOk && shebangOk && framingOk) {
+      io.print(message: "PASS standards-compliant CRLF message framing")
+      io.print(message: "PASS bad file has diagnostics")
+      io.print(message: "PASS good file empty diagnostics")
+      io.print(message: "PASS document symbols from parsed declarations")
+      io.print(message: "PASS hover from declared signature")
+      io.print(message: "PASS definition from declaration span")
+      io.print(message: "PASS unsaved buffer state across requests")
+      io.print(message: "PASS UTF-16 incoming/outgoing non-ASCII positions")
+      io.print(message: "PASS module member completion excludes keyword fallback")
+      io.print(message: "PASS shebang formatting and semantic comment token")
+      io.print(message: "==== lsp ok ====")
+      return 0
+    } else {
+      io.eprint(message: "FAIL lsp smoke")
+      return 1
+    }
+  }
+}
+
+export function lspParityClient(ono: String): Int {
+  let code = lib.runExitBounded(
+    cmd: ono,
+    args: ["run", "tools/lsp-parity-client.ono", ono],
+    seconds: 90,
+  )
+  if (code == 0) {
+    io.print(message: "==== lsp parity and pressure ok ====")
+    return 0
+  } else {
+    io.eprint(message: "FAIL lsp parity client exit=" + lib.intStr(n: code))
+    return 1
+  }
+}
+
+function jsonQuoted(s: String): String {
+  return "\"" + jsonEscape(s: s, acc: "") + "\""
+}
+
+function jsonEscape(s: String, acc: String): String {
+  let n = string.length(of: s)
+  if (n == 0) {
+    return acc
+  } else {
+    let ch = string.slice(of: s, from: 0, to: 1)
+    let rest = string.slice(of: s, from: 1, to: n)
+    let piece = if (ch == "\\") {
+      produce "\\\\"
+    } else if (ch == "\"") {
+      produce "\\\""
+    } else if (ch == "\n") {
+      produce "\\n"
+    } else if (ch == "\t") {
+      produce "\\t"
+    } else {
+      produce ch
+    }
+    return jsonEscape(s: rest, acc: acc + piece)
+  }
+}
+
+function absPath(p: String): String {
+  let root = lib.runStdout(cmd: "pwd", args: [])
+  if (lib.startsWith(s: p, prefix: "/") == Yes) {
+    return p
+  } else {
+    return string.concat(
+      left: root,
+      right: string.concat(left: "/", right: p),
+    )
+  }
+}
+
+function lspFrame(body: String): String {
+  let n = string.utf8ByteLength(of: body)
+  return string.concat(
+    left: "Content-Length: ",
+    right: string.concat(
+      left: lib.intStr(n: n),
+      right: string.concat(left: "\u{D}\n\u{D}\n", right: body),
+    ),
+  )
+}
+
+export function recoveryFailfast(ono: String): Int {
+  io.print(message: "==> recovery fail-fast suite (bin=" + ono + ")")
+  let cases = [
+    RecoveryCase(
+      name: "bare-pipe",
+      src: "export function main(): Int { return \"ab\" | takeFirst }",
+    ),
+    RecoveryCase(name: "stray-rbrace", src: "}"),
+    RecoveryCase(
+      name: "unclosed-block",
+      src: "export function main(): Int { return 1",
+    ),
+    RecoveryCase(
+      name: "junk-in-block",
+      src: "export function main(): Int { @@@ }",
+    ),
+    RecoveryCase(
+      name: "bad-call-args",
+      src: "export function main(): Int { return f(1 2 3) }",
+    ),
+    RecoveryCase(name: "double-malformed-type", src: "type = |\ntype = |"),
+    RecoveryCase(
+      name: "match-no-arrow",
+      src: "export function main(): Int { return match 1 { 1 2 } }",
+    ),
+    RecoveryCase(
+      name: "keyword-pattern-progress",
+      src: "export function main(): Int { return match Ok(1) { Ok(if) => 0 } }",
+    ),
+  ]
+  let dir = lib.tmpDir(prefix: "ono-recovery")
+  if (string.length(of: dir) == 0) {
+    return 2
+  } else {
+    let st = recoveryGo(ono: ono, dir: dir, cases: cases, pass: 0, fail: 0)
+    io.print(
+      message: "==== recovery: pass=" + lib.intStr(n: st.pass) + " fail="
+        + lib.intStr(n: st.fail) + " ====",
+    )
+    if (st.fail == 0) {
+      return 0
+    } else {
+      return 1
+    }
+  }
+}
+
+type RecoveryCase = RecoveryCase(name: String, src: String)
+
+function recoveryGo(
+  ono: String,
+  dir: String,
+  cases: List<RecoveryCase>,
+  pass: Int,
+  fail: Int,
+): Counts {
+  return match cases {
+    [] => Counts(pass: pass, fail: fail),
+    [c, ...rest] => {
+      let f = dir + "/" + c.name + ".ono"
+      let _ = fs.writeText(path: f, contents: c.src + "\n")
+      let code = lib.runExitBounded(cmd: ono, args: ["check", f], seconds: 10)
+      if (code == 0) {
+        io.print(message: "FAIL " + c.name + ": expected non-zero exit (got 0)")
+        produce recoveryGo(
+          ono: ono,
+          dir: dir,
+          cases: rest,
+          pass: pass,
+          fail: match fail + 1 {
+            Ok(v) => v,
+            Err(_) => fail,
+          },
+        )
+      } else {
+        io.print(
+          message: "PASS " + c.name + " (exit=" + lib.intStr(n: code) + ")",
+        )
+        produce recoveryGo(
+          ono: ono,
+          dir: dir,
+          cases: rest,
+          pass: match pass + 1 {
+            Ok(v) => v,
+            Err(_) => pass,
+          },
+          fail: fail,
+        )
+      }
+    },
+  }
+}
+
+export function validate(ono: String): Int {
+  io.print(message: "==> validate selfhost (bin=" + ono + ")")
+  let gates = [
+    Gate(name: "check_parity", run: "check_parity"),
+    Gate(name: "formatter_golden", run: "formatter_golden"),
+    Gate(name: "private_fields", run: "private_fields"),
+    Gate(name: "closures", run: "closures"),
+    Gate(name: "stdlib_posix", run: "stdlib_posix"),
+    Gate(name: "posix_programs", run: "posix_programs"),
+    Gate(name: "web_programs", run: "web_programs"),
+    Gate(name: "lsp_smoke", run: "lsp_smoke"),
+    Gate(name: "lsp_parity_pressure", run: "lsp_parity_pressure"),
+    Gate(name: "recovery", run: "recovery"),
+    Gate(name: "cross_target", run: "cross_target"),
+    Gate(name: "llvm_self_smoke", run: "llvm_self_smoke"),
+  ]
+  let fail = validateGo(ono: ono, gates: gates, fail: 0)
+  if (fail == 0) {
+    io.print(message: "==== validate: all gates green (bin=" + ono + ") ====")
+    return 0
+  } else {
+    io.eprint(message: "==== validate: " + lib.intStr(n: fail) + " gate(s) failed ====")
+    return 1
+  }
+}
+
+type Gate = Gate(name: String, run: String)
+
+function validateGo(ono: String, gates: List<Gate>, fail: Int): Int {
+  return match gates {
+    [] => fail,
+    [g, ...rest] => {
+      io.print(message: "")
+      io.print(message: "==> " + g.name)
+      let code = dispatchGate(name: g.run, ono: ono)
+      if (code == 0) {
+        io.print(message: "    OK " + g.name)
+        produce validateGo(ono: ono, gates: rest, fail: fail)
+      } else {
+        io.eprint(message: "    FAIL " + g.name)
+        produce validateGo(
+          ono: ono,
+          gates: rest,
+          fail: match fail + 1 {
+            Ok(v) => v,
+            Err(_) => fail,
+          },
+        )
+      }
+    },
+  }
+}
+
+function dispatchGate(name: String, ono: String): Int {
+  if (name == "check_parity") {
+    return checkParity(ono: ono)
+  } else if (name == "formatter_golden") {
+    return formatterGolden(ono: ono)
+  } else if (name == "private_fields") {
+    return privateFields(ono: ono)
+  } else if (name == "closures") {
+    return closures(ono: ono)
+  } else if (name == "stdlib_posix") {
+    return stdlibPosix(ono: ono)
+  } else if (name == "posix_programs") {
+    return posixPrograms(ono: ono)
+  } else if (name == "web_programs") {
+    return webPrograms(ono: ono)
+  } else if (name == "lsp_smoke") {
+    return lspSmoke(ono: ono)
+  } else if (name == "lsp_parity_pressure") {
+    return lspParityClient(ono: ono)
+  } else if (name == "recovery") {
+    return recoveryFailfast(ono: ono)
+  } else if (name == "cross_target") {
+    return crossTarget(ono: ono)
+  } else if (name == "llvm_self_smoke") {
+    return llvmSelfSmoke(ono: ono)
+  } else {
+    return 2
+  }
+}

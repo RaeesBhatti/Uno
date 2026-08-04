@@ -1,0 +1,51 @@
+// posix:io — stdout / stderr text I/O (POSIX target).
+// Trust surface: provenance-keyed rt:posix/io adapters in the LLVM runtime.
+
+/// Proof that a line was written to a stream.
+export type Printed = | Printed
+
+/// Proof that bytes were written (no trailing newline required).
+export type Written = | Written
+
+/// Failure reading stdin (or other host I/O).
+export type IoError = IoError(message: String)
+
+extern "rt:posix/io" {
+  function print as rawPrint(message: String): Printed
+  function eprint as rawEprint(message: String): Printed
+  function write as rawWrite(message: String): Written
+  function ewrite as rawEwrite(message: String): Written
+  function readStdin as rawReadStdin(unused: Int): Result<String, IoError>
+  function readLspMessage as rawReadLspMessage(unused: Int): Result<String, IoError>
+}
+
+/// Write `message` plus a newline to stdout.
+export function print(message: String): Printed {
+  return rawPrint(message)
+}
+
+/// Write `message` plus a newline to stderr.
+export function eprint(message: String): Printed {
+  return rawEprint(message)
+}
+
+/// Write `message` to stdout without a trailing newline.
+export function write(message: String): Written {
+  return rawWrite(message)
+}
+
+/// Write `message` to stderr without a trailing newline.
+export function ewrite(message: String): Written {
+  return rawEwrite(message)
+}
+
+/// Read all of stdin as UTF-8 (pass `0` for `unused`).
+export function readStdin(unused: Int): Result<String, IoError> {
+  return rawReadStdin(unused)
+}
+
+/// Read one LSP framed message body (`Content-Length` headers + body).
+/// Returns `Err` on EOF or framing error. Pass `0` for `unused`.
+export function readLspMessage(unused: Int): Result<String, IoError> {
+  return rawReadLspMessage(unused)
+}

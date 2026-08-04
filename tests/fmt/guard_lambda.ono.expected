@@ -1,4 +1,1 @@
-let y = match x {
-  _ if ((z) => z) => 1,
-  _ => 2,
-}
+let y = match x | _ if ((z) => z) => 1 | _ => 2

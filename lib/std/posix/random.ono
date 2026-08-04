@@ -1,0 +1,13 @@
+// posix:random — cryptographically secure POSIX host randomness.
+
+import { type Bytes } from "ono:bytes"
+import { type SystemError } from "posix:system"
+
+extern "rt:posix/random" {
+  function bytes as rawBytes(count: Int): Result<Bytes, SystemError>
+}
+
+/// Request 0 through 64 MiB from the operating system CSPRNG.
+export function bytes(count: Int): Result<Bytes, SystemError> {
+  return rawBytes(count)
+}

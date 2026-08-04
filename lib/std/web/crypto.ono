@@ -9,7 +9,7 @@ import "ono:list"
 
 export type CryptoError = | CryptoError(message: String)
 
-// Host kernels: subtle (async) + getRandomValues/base64 (sync, no node:crypto).
+// Host kernels: Web Crypto (async) + getRandomValues/base64 (sync).
 extern "./crypto_shim.mjs" {
   function sha256 as rawSha256(of: Bytes): AsyncResult<Bytes, CryptoError>
   function hmacSha256 as rawHmacSha256(

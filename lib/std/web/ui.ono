@@ -12,7 +12,6 @@
 // DOM shim. Wire events with `data-action` / `data-payload` attributes, then
 // `decode: (UiEvent) => Option<Msg>` into app messages.
 
-import "ono:string"
 import "ono:list"
 
 export type Prop = Prop(name: String, value: String)
@@ -50,6 +49,11 @@ extern "./ui_dom_shim.mjs" {
   // Validate names; throw (Ono panic) if unsafe — never emit unescaped injection.
   function requireSafeTagName(of: String): void
   function requireSafeAttrName(of: String): void
+  // Single-pass host escape (avoids O(n²) pure-Ono char walk freezing paints).
+  function escapeHtml as rawEscapeHtml(of: String): String
+  function escapeRawText as rawEscapeRawText(of: String): String
+  /// JSX hole normalization: String → Text, List<VNode> → Frag, VNode → itself.
+  function coerceNode as rawCoerceNode<T>(of: T): VNode
 }
 
 /// Host element (lowercase JSX tags).
@@ -60,6 +64,10 @@ export function el(tag: String, props: List<Prop>, children: List<VNode>): VNode
 /// Text node (string holes and literal text).
 export function text(of: String): VNode {
   return Text(of)
+}
+
+export function node<T>(of: T): VNode {
+  return rawCoerceNode(of)
 }
 
 /// Text node as `TextVNode` (for raw-text element children).
@@ -224,8 +232,8 @@ function requireTextChildren(cs: List<VNode>): List<TextVNode> {
 function renderRawTextChildren(cs: List<TextVNode>): String {
   return match cs {
     [] => "",
-    [n, ...rest] => {
-      let Text(s) = n
+    [node, ...rest] => {
+      let Text(s) = node
       produce escapeRawText(s: s) + renderRawTextChildren(cs: rest)
     },
   }
@@ -233,31 +241,7 @@ function renderRawTextChildren(cs: List<TextVNode>): String {
 
 /// Prevent `</script` / `</style` from closing the element during HTML parse.
 function escapeRawText(s: String): String {
-  return match replaceCloseAngleSlash(s, from: 0, acc: "") {
-    Ok(out) => out,
-    Err(_) => panic("ui.renderHtml: escape failed (arithmetic)"),
-  }
-}
-
-function replaceCloseAngleSlash(s: String, from: Int, acc: String): Result<String, ArithError> {
-  let len = string.length(of: s)
-  if (from >= len) {
-    return Ok(acc)
-  }
-
-  let restLen = match len - from | Ok(v) => v | Err(_) => 0
-  if (restLen >= 2) {
-    let two = string.slice(of: s, from, to: match from + 2 | Ok(v) => v | Err(_) => from)
-    if (two == "</") {
-      let next = try from + 1
-      return replaceCloseAngleSlash(s, from: next, acc: acc + "<\\/")
-    }
-  }
-
-  let next = try from + 1
-  let ch = string.slice(of: s, from, to: next)
-
-  return replaceCloseAngleSlash(s, from: next, acc: acc + ch)
+  return rawEscapeRawText(of: s)
 }
 
 function renderProps(props: List<Prop>): String {
@@ -273,32 +257,9 @@ function renderProps(props: List<Prop>): String {
 }
 
 function escapeHtml(s: String): String {
-  return match escapeFrom(s, from: 0, acc: "") {
-    Ok(out) => out,
-    Err(_) => panic("ui.renderHtml: escape failed (arithmetic)"),
-  }
+  return rawEscapeHtml(of: s)
 }
 
 function escapeAttr(s: String): String {
   return escapeHtml(s)
-}
-
-function escapeFrom(s: String, from: Int, acc: String): Result<String, ArithError> {
-  let len = string.length(of: s)
-  if (from >= len) {
-    return Ok(acc)
-  }
-
-  let next = try from + 1
-  let ch = string.slice(of: s, from, to: next)
-  let piece = match ch {
-    "&" => "&amp;",
-    "<" => "&lt;",
-    ">" => "&gt;",
-    "\"" => "&quot;",
-    "'" => "&#39;",
-    other => other,
-  }
-
-  return escapeFrom(s, from: next, acc: acc + piece)
 }

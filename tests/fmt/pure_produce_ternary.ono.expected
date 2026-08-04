@@ -1,0 +1,4 @@
+function f(x: Option<Int>): Int {
+  let q = x ? x : 0
+  return q
+}

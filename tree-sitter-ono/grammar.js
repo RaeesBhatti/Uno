@@ -98,9 +98,12 @@ module.exports = grammar({
 
   rules: {
     // ── File ──────────────────────────────────────────────────────────
-    source_file: ($) => repeat(choice($.import, $._declaration)),
+    source_file: ($) =>
+      seq(optional($.shebang), repeat(choice($.import, $._declaration))),
 
     // ── Comments (§2.1) ────────────────────────────────────────────────
+    // Kept out of `extras` so `#!` is only accepted before module items.
+    shebang: (_) => token(seq("#!", /[^\r\n]*/)),
     doc_comment: (_) => token(seq("///", /[^\n]*/)),
     line_comment: (_) => token(seq("//", /[^\n]*/)),
 

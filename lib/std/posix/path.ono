@@ -1,0 +1,34 @@
+// posix:path — validated, opaque POSIX filesystem paths.
+
+import { type SystemError } from "posix:system"
+
+/// A host path with two invariants: it is non-empty and contains no NUL byte.
+/// The representation is private so every Path crosses `fromString`.
+export type Path = Path(private value: String)
+
+extern "rt:posix/path" {
+  function fromString as rawFromString(value: String): Result<Path, SystemError>
+  function display as rawDisplay(path: Path): String
+  function join as rawJoin(base: Path, child: Path): Result<Path, SystemError>
+  function currentDirectory as rawCurrentDirectory(unused: Int): Result<Path, SystemError>
+}
+
+/// Validate a host path. Empty strings and embedded NUL bytes are rejected.
+export function fromString(value: String): Result<Path, SystemError> {
+  return rawFromString(value)
+}
+
+/// Lossless host representation for diagnostics and process arguments.
+export function display(path: Path): String {
+  return rawDisplay(path)
+}
+
+/// Append a relative child path. Absolute children are rejected explicitly.
+export function join(base: Path, child: Path): Result<Path, SystemError> {
+  return rawJoin(base, child)
+}
+
+/// The process current working directory.
+export function currentDirectory(unused: Int): Result<Path, SystemError> {
+  return rawCurrentDirectory(unused)
+}

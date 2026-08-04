@@ -1,0 +1,9 @@
+import "ono:dict"
+export function main(): Int {
+  let d0 = dict.from(entries: [])
+  let d1 = dict.insert(dict: d0, key: "a", value: 41)
+  return match dict.get(dict: d1, key: "a") {
+    Some(v) => match v + 1 { Ok(n) => n, Err(_) => 0 },
+    None => 0,
+  }
+}

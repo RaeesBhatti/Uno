@@ -1,12 +1,6 @@
 // Todo — pure TEA on `web:app` (SSR + resumable client boot).
 //
-//   ono build examples/todo/main.ono --out examples/todo/dist
-//
-// SSR document (resumable HTML):
-//   node lib/runtime/run_main.mjs examples/todo/dist/main.mjs > examples/todo/dist/index.html
-//   cd examples/todo/dist && python3 -m http.server 8766
-//
-// Live CSR from empty shell (examples/todo/index.html):
+//   ono build examples/todo/main.ono --target web --out examples/todo/dist
 //   cd examples/todo && python3 -m http.server 8766
 
 import "web:ui"

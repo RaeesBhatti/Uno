@@ -141,10 +141,10 @@ export function pathname(url: Url): Result<String, ArithError> {
   }
 }
 export function search(url: Url): String {
-  if (url.query) {
-    return "?" + url.query
+  return match url.query {
+    None => "",
+    Some(query) => "?" + query,
   }
-  return ""
 }
 
 export function hostString(url: Url): Result<String, ArithError> {
@@ -167,7 +167,7 @@ export function parseRequestTarget(target: String): Result<RequestTarget, UrlErr
   // absolute-form: full URL
   let url = try parseAbsolute(input: target)
   let p = try pathname(url) |> result.mapErr(to: toUrlArith)
-  let q = url.query ? url.query : ""
+  let q = match url.query { None => "", Some(query) => query }
 
   return Ok(RequestTarget(path: p, query: q))
 }
@@ -1288,7 +1288,10 @@ function serializeAuthority(url: Url, hostValue: Host): Result<String, ArithErro
     produce url.username + pass + "@"
   }
   let h = try host.serialize(host: hostValue)
-  let port = url.port ? ":" + int.toString(of: url.port) : ""
+  let port = match url.port {
+    None => "",
+    Some(number) => ":" + int.toString(of: number),
+  }
 
   return Ok(cred + h + port)
 }
@@ -1337,17 +1340,17 @@ function serializePathFrom(segs: List<String>, acc: String): String {
 }
 
 function appendQuery(out: String, query: Option<String>): String {
-  if (query) {
-    return out + "?" + query
+  return match query {
+    None => out,
+    Some(value) => out + "?" + value,
   }
-  return out
 }
 
 function appendFragment(out: String, fragment: Option<String>): String {
-  if (fragment) {
-    return out + "#" + fragment
+  return match fragment {
+    None => out,
+    Some(value) => out + "#" + value,
   }
-  return out
 }
 
 // ── Origin-form request target ─────────────────────────────────────────
@@ -1438,6 +1441,7 @@ function trimC0Space(text: String): Result<String, ArithError> {
 
   return Ok(string.slice(of: text, from: start, to: end))
 }
+
 function skipC0SpaceStart(text: String, from: Int): Result<Int, ArithError> {
   let len = string.length(of: text)
   if (from >= len) {

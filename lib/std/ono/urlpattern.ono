@@ -328,15 +328,13 @@ function pick(
   defaultPattern: String,
   mode: ProcessMode,
 ): String {
-  if (direct) {
-    return direct
+  return match direct {
+    Some(value) => value,
+    None => match fromBase {
+      Some(value) => value,
+      None => match mode | ModePattern => defaultPattern | ModeUrl => "",
+    },
   }
-
-  if (fromBase) {
-    return fromBase
-  }
-
-  return match mode | ModePattern => defaultPattern | ModeUrl => ""
 }
 
 function pickPathname(
@@ -344,15 +342,13 @@ function pickPathname(
   base: Option<Url>,
   mode: ProcessMode,
 ): Result<String, PatternError> {
-  if (init.pathname) {
-    return Ok(init.pathname)
+  return match init.pathname {
+    Some(pathname) => Ok(pathname),
+    None => match base {
+      None => Ok(match mode | ModePattern => "*" | ModeUrl => ""),
+      Some(urlValue) => url.pathname(url: urlValue) |> result.mapErr(to: toPatternArith),
+    },
   }
-
-  if (base == None) {
-    return Ok(match mode | ModePattern => "*" | ModeUrl => "")
-  }
-
-  return url.pathname(url: base) |> result.mapErr(to: toPatternArith)
 }
 
 function compilePattern(

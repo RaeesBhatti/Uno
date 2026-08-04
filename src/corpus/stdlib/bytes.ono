@@ -1,0 +1,6 @@
+import "ono:bytes"
+export function main(): Int {
+  let b = bytes.fromUtf8(of: "hi")
+  let n = bytes.length(of: b)
+  return n
+}

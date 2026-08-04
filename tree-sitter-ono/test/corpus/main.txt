@@ -1,4 +1,31 @@
 ==================
+shebang script
+==================
+
+#!/usr/bin/env ono
+import "posix:io"
+
+export function main(): Int {
+  return 0
+}
+
+---
+
+(source_file
+  (shebang)
+  (import
+    path: (string
+      (string_content)))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (return_expression
+        argument: (integer)))))
+
+==================
 comments
 ==================
 
@@ -1833,4 +1860,3 @@ const t = `</script>`;
             body: (jsx_embed_body
               (jsx_embed_text))
             (identifier)))))))
-

@@ -1,0 +1,537 @@
+#!/usr/bin/env -S ./bin/ono run
+// Build and install the compiler plus all local editor artifacts.
+//
+//   ./tools/build-all.ono
+//   ./tools/build-all.ono --skip-grammar
+//   ./tools/build-all.ono --skip-extension
+//   ./tools/build-all.ono --skip-install
+//   ./tools/build-all.ono --prefix /usr/local
+//
+// Compiler builds run with an explicit 512 MiB arena ceiling and 256 MiB
+// stack. Every compiler and external build command has a wall-clock bound.
+
+import "ono:list"
+import "ono:string"
+import "posix:io"
+import "posix:env"
+import "posix:fs"
+import "file:./lib.ono" as lib
+import { type Pred, Yes, No } from "file:./lib.ono"
+import "file:./install.ono" as install
+
+type BuildOptions = BuildOptions(
+  skipGrammar: Pred,
+  skipExtension: Pred,
+  skipInstall: Pred,
+  prefix: String,
+)
+
+type ParsedOptions =
+  | Build(options: BuildOptions)
+  | ShowHelp
+  | InvalidOptions(message: String)
+
+type RewriteScan = RewriteScan(
+  text: String,
+  inGrammar: Pred,
+  sectionSeen: Pred,
+  repositorySeen: Pred,
+  revisionSeen: Pred,
+)
+
+type RewriteResult =
+  | Rewritten(text: String)
+  | RewriteFailed(message: String)
+
+export function main(): Int {
+  let defaults = BuildOptions(
+    skipGrammar: No,
+    skipExtension: envFlag(name: "ONO_SKIP_EDITOR"),
+    skipInstall: envFlag(name: "ONO_SKIP_INSTALL"),
+    prefix: install.defaultPrefix(unused: 0),
+  )
+  return match parseOptions(args: lib.scriptArgs(unused: 0), options: defaults) {
+    ShowHelp => {
+      printHelp(unused: 0)
+      produce 0
+    },
+    InvalidOptions(message: message) => {
+      io.eprint(message: "error: " + message)
+      io.eprint(message: "try: ./tools/build-all.ono --help")
+      produce 2
+    },
+    Build(options: options) => buildAll(options: options),
+  }
+}
+
+function parseOptions(args: List<String>, options: BuildOptions): ParsedOptions {
+  return match args {
+    [] => Build(options: options),
+    ["-h", ..._] => ShowHelp,
+    ["--help", ..._] => ShowHelp,
+    ["--skip-grammar", ...rest] => parseOptions(
+      args: rest,
+      options: BuildOptions(
+        skipGrammar: Yes,
+        skipExtension: options.skipExtension,
+        skipInstall: options.skipInstall,
+        prefix: options.prefix,
+      ),
+    ),
+    ["--skip-extension", ...rest] => parseOptions(
+      args: rest,
+      options: BuildOptions(
+        skipGrammar: options.skipGrammar,
+        skipExtension: Yes,
+        skipInstall: options.skipInstall,
+        prefix: options.prefix,
+      ),
+    ),
+    ["--skip-install", ...rest] => parseOptions(
+      args: rest,
+      options: BuildOptions(
+        skipGrammar: options.skipGrammar,
+        skipExtension: options.skipExtension,
+        skipInstall: Yes,
+        prefix: options.prefix,
+      ),
+    ),
+    ["--prefix"] => InvalidOptions(message: "--prefix requires a path"),
+    ["--prefix", prefix, ...rest] => if (string.length(of: prefix) == 0) {
+      produce InvalidOptions(message: "--prefix requires a non-empty path")
+    } else {
+      produce parseOptions(
+        args: rest,
+        options: BuildOptions(
+          skipGrammar: options.skipGrammar,
+          skipExtension: options.skipExtension,
+          skipInstall: options.skipInstall,
+          prefix: prefix,
+        ),
+      )
+    },
+    [unknown, ..._] => InvalidOptions(message: "unknown flag `" + unknown + "`"),
+  }
+}
+
+function envFlag(name: String): Pred {
+  return match env.get(name: name) {
+    Some("1") => Yes,
+    _ => No,
+  }
+}
+
+function printHelp(unused: Int): Int {
+  if (unused != 0) {
+    io.eprint(message: "printHelp expects the explicit unit sentinel 0")
+  }
+  io.print(message: "Build compiler, install Ono, and build Tree-sitter + Zed artifacts.")
+  io.print(message: "")
+  io.print(message: "usage: ./tools/build-all.ono [options]")
+  io.print(message: "")
+  io.print(message: "  --skip-grammar    skip grammar generate/test/WASM/pin")
+  io.print(message: "  --skip-extension  build compiler only (ONO_SKIP_EDITOR=1)")
+  io.print(message: "  --skip-install    do not install Ono (ONO_SKIP_INSTALL=1)")
+  io.print(message: "  --prefix PATH     install under PATH/bin (default ~/.local)")
+  io.print(message: "  -h, --help        show this help")
+  return 0
+}
+
+function buildAll(options: BuildOptions): Int {
+  let root = lib.runStdoutBounded(cmd: "pwd", args: [], seconds: 10)
+  let seed = lib.resolveOno(arg: None)
+  if (string.length(of: root) == 0) {
+    io.eprint(message: "error: cannot determine repository root")
+    return 2
+  } else if (lib.fileExists(path: "src/main.ono") == No
+    || lib.fileExists(path: "zed-extension/extension.toml") == No) {
+    io.eprint(message: "error: run tools/build-all.ono from the Ono repository root")
+    return 2
+  } else if (lib.ensureOno(bin: seed) != 0) {
+    return 2
+  } else {
+    io.print(message: "==> fixed-point compiler bootstrap")
+    let boot = runStep(
+      label: "compiler bootstrap",
+      cmd: "/usr/bin/env",
+      args: [
+        "ONO_MAX_HEAP_BYTES=536870912",
+        "ONO_STACK_SIZE=268435456",
+        seed,
+        "run",
+        "tools/bootstrap.ono",
+        seed,
+      ],
+      seconds: 900,
+    )
+    if (boot != 0) {
+      return boot
+    } else {
+      let installed = if (options.skipInstall == Yes) {
+        io.print(message: "==> skip install (--skip-install / ONO_SKIP_INSTALL=1)")
+        produce 0
+      } else {
+        io.print(message: "==> install bin/ono → " + options.prefix + "/bin/ono")
+        produce install.install(from: "./bin/ono", prefix: options.prefix)
+      }
+      if (installed != 0) {
+        return installed
+      } else if (options.skipExtension == Yes) {
+        io.print(message: "==> skip editor pieces (--skip-extension / ONO_SKIP_EDITOR=1)")
+        io.print(message: "==> build-all complete")
+        io.print(message: "    compiler: " + root + "/bin/ono")
+        return 0
+      } else {
+        return buildEditor(root: root, options: options)
+      }
+    }
+  }
+}
+
+function buildEditor(root: String, options: BuildOptions): Int {
+  io.print(message: "==> sync Tree-sitter queries → Zed")
+  let synced = syncQueries(names: [
+    "highlights", "brackets", "indents", "locals",
+    "outline", "textobjects", "injections",
+  ])
+  if (synced != 0) {
+    return synced
+  } else {
+    let grammar = if (options.skipGrammar == Yes) {
+      io.print(message: "==> skip grammar (--skip-grammar)")
+      produce 0
+    } else {
+      produce buildGrammar(root: root)
+    }
+    if (grammar != 0) {
+      return grammar
+    } else {
+      return buildZedExtension(root: root, grammarBuilt: options.skipGrammar == No)
+    }
+  }
+}
+
+function syncQueries(names: List<String>): Int {
+  return match names {
+    [] => 0,
+    [name, ...rest] => {
+      let source = "tree-sitter-ono/queries/" + name + ".scm"
+      let target = "zed-extension/languages/ono/" + name + ".scm"
+      if (lib.fileExists(path: source) == No) {
+        io.eprint(message: "error: required query missing: " + source)
+        produce 2
+      } else if (lib.cp(from: source, to: target) != 0) {
+        io.eprint(message: "error: query copy failed: " + source + " → " + target)
+        produce 2
+      } else {
+        produce syncQueries(names: rest)
+      }
+    },
+  }
+}
+
+function buildGrammar(root: String): Int {
+  if (lib.fileExists(path: "tree-sitter-ono/package.json") == No) {
+    io.eprint(message: "error: tree-sitter-ono/package.json is missing")
+    return 2
+  } else {
+    let dependencies = if (lib.fileExists(
+      path: "tree-sitter-ono/node_modules/.bin/tree-sitter",
+    ) == Yes) {
+      produce 0
+    } else {
+      produce runStep(
+        label: "install Tree-sitter dependencies",
+        cmd: "npm",
+        args: ["--prefix", "tree-sitter-ono", "ci", "--silent"],
+        seconds: 300,
+      )
+    }
+    if (dependencies != 0) {
+      return dependencies
+    } else if (runStep(
+      label: "Tree-sitter generate",
+      cmd: "npm",
+      args: ["--prefix", "tree-sitter-ono", "run", "generate"],
+      seconds: 120,
+    ) != 0) {
+      return 1
+    } else if (runStep(
+      label: "Tree-sitter corpus",
+      cmd: "npm",
+      args: ["--prefix", "tree-sitter-ono", "test"],
+      seconds: 120,
+    ) != 0) {
+      return 1
+    } else {
+      let cleared = lib.runExit(cmd: "rm", args: [
+        "-f",
+        "tree-sitter-ono/tree-sitter-ono.wasm",
+        "zed-extension/grammars/ono.wasm",
+      ])
+      if (cleared != 0) {
+        io.eprint(message: "error: cannot clear stale grammar WASM artifacts")
+        return 2
+      } else if (runStep(
+        label: "Tree-sitter parser WASM",
+        cmd: "npm",
+        args: ["--prefix", "tree-sitter-ono", "run", "build-wasm"],
+        seconds: 300,
+      ) != 0) {
+        io.eprint(
+          message: "error: grammar WASM needs Emscripten or a running Docker-compatible daemon",
+        )
+        return 1
+      } else if (lib.fileExists(path: "tree-sitter-ono/tree-sitter-ono.wasm") == No) {
+        io.eprint(message: "error: Tree-sitter build did not produce tree-sitter-ono.wasm")
+        return 1
+      } else {
+        let prepared = lib.mkdirp(path: "zed-extension/grammars")
+        if (prepared != 0) {
+          io.eprint(message: "error: cannot prepare zed-extension/grammars")
+          return 2
+        } else if (lib.cp(
+          from: "tree-sitter-ono/tree-sitter-ono.wasm",
+          to: "zed-extension/grammars/ono.wasm",
+        ) != 0) {
+          io.eprint(message: "error: failed to install grammar WASM")
+          return 2
+        } else {
+          return pinGrammar(root: root)
+        }
+      }
+    }
+  }
+}
+
+function pinGrammar(root: String): Int {
+  let pin = "zed-extension/grammars/ono-src"
+  io.print(message: "==> snapshot current grammar → " + pin)
+  let removed = lib.rmrf(path: pin)
+  let made = lib.mkdirp(path: pin)
+  if (removed != 0 || made != 0) {
+    io.eprint(message: "error: cannot prepare grammar pin repository")
+    return 2
+  } else if (runStep(
+    label: "snapshot grammar sources",
+    cmd: "/usr/bin/rsync",
+    args: [
+      "-a", "--delete",
+      "--exclude", ".git",
+      "--exclude", "node_modules",
+      "--exclude", "build",
+      "--exclude", "*.wasm",
+      "tree-sitter-ono/",
+      pin + "/",
+    ],
+    seconds: 60,
+  ) != 0) {
+    return 1
+  } else if (runStep(
+    label: "initialize grammar pin",
+    cmd: "git",
+    args: ["-C", pin, "init", "-q"],
+    seconds: 30,
+  ) != 0) {
+    return 1
+  } else if (runStep(
+    label: "stage grammar pin",
+    cmd: "git",
+    args: ["-C", pin, "add", "-A"],
+    seconds: 30,
+  ) != 0) {
+    return 1
+  } else if (runStep(
+    label: "commit grammar pin",
+    cmd: "git",
+    args: [
+      "-C", pin,
+      "-c", "user.email=ono-build@localhost",
+      "-c", "user.name=Ono Build",
+      "-c", "commit.gpgsign=false",
+      "commit", "-q", "--allow-empty", "-m", "Ono grammar pin for Zed dev extension",
+    ],
+    seconds: 30,
+  ) != 0) {
+    return 1
+  } else {
+    let revision = lib.runStdoutBounded(
+      cmd: "git",
+      args: ["-C", pin, "rev-parse", "HEAD"],
+      seconds: 30,
+    )
+    if (string.length(of: revision) == 0) {
+      io.eprint(message: "error: cannot resolve grammar pin revision")
+      return 1
+    } else {
+      return rewriteGrammarPin(
+        path: "zed-extension/extension.toml",
+        repository: "file://" + root + "/" + pin,
+        revision: revision,
+      )
+    }
+  }
+}
+
+function rewriteGrammarPin(
+  path: String,
+  repository: String,
+  revision: String,
+): Int {
+  if (lib.contains(s: repository, needle: "\"") == Yes) {
+    io.eprint(message: "error: repository path contains an unsupported quote")
+    return 2
+  } else {
+    return match fs.readText(path: path) {
+      Err(e) => {
+        io.eprint(message: "error: read " + path + ": " + e.message)
+        produce 2
+      },
+      Ok(source) => match rewriteGrammarLines(
+        lines: lib.lines(s: source),
+        repository: repository,
+        revision: revision,
+        scan: RewriteScan(
+          text: "",
+          inGrammar: No,
+          sectionSeen: No,
+          repositorySeen: No,
+          revisionSeen: No,
+        ),
+      ) {
+        RewriteFailed(message: message) => {
+          io.eprint(message: "error: " + message)
+          produce 2
+        },
+        Rewritten(text: text) => match fs.writeText(path: path, contents: text) {
+          Err(e) => {
+            io.eprint(message: "error: write " + path + ": " + e.message)
+            produce 2
+          },
+          Ok(_) => {
+            io.print(message: "    grammar rev=" + revision)
+            produce 0
+          },
+        },
+      },
+    }
+  }
+}
+
+function rewriteGrammarLines(
+  lines: List<String>,
+  repository: String,
+  revision: String,
+  scan: RewriteScan,
+): RewriteResult {
+  return match lines {
+    [] => if (scan.sectionSeen == Yes
+      && scan.repositorySeen == Yes
+      && scan.revisionSeen == Yes) {
+      produce Rewritten(text: scan.text)
+    } else {
+      produce RewriteFailed(message: "incomplete [grammars.ono] section in extension.toml")
+    },
+    [line, ...rest] => {
+      let trimmed = lib.trim(s: line)
+      let startsSection = lib.startsWith(s: trimmed, prefix: "[")
+      let isGrammar = trimmed == "[grammars.ono]"
+      let leavingGrammar = scan.inGrammar == Yes && startsSection == Yes && !(isGrammar)
+      let inside = if (isGrammar) {
+        produce Yes
+      } else if (leavingGrammar) {
+        produce No
+      } else {
+        produce scan.inGrammar
+      }
+      let repoLine = inside == Yes
+        && lib.startsWith(s: trimmed, prefix: "repository = ") == Yes
+      let revLine = inside == Yes
+        && lib.startsWith(s: trimmed, prefix: "rev = ") == Yes
+      let rendered = if (repoLine) {
+        produce "repository = \"" + repository + "\""
+      } else if (revLine) {
+        produce "rev = \"" + revision + "\""
+      } else {
+        produce line
+      }
+      produce rewriteGrammarLines(
+        lines: rest,
+        repository: repository,
+        revision: revision,
+        scan: RewriteScan(
+          text: scan.text + rendered + "\n",
+          inGrammar: inside,
+          sectionSeen: if (isGrammar) { produce Yes } else { produce scan.sectionSeen },
+          repositorySeen: if (repoLine) { produce Yes } else { produce scan.repositorySeen },
+          revisionSeen: if (revLine) { produce Yes } else { produce scan.revisionSeen },
+        ),
+      )
+    },
+  }
+}
+
+function buildZedExtension(root: String, grammarBuilt: Bool): Int {
+  let cleared = lib.runExit(cmd: "rm", args: ["-f", "zed-extension/extension.wasm"])
+  if (cleared != 0) {
+    io.eprint(message: "error: cannot clear stale Zed extension WASM")
+    return 2
+  } else if (runStep(
+    label: "install wasm32-wasip2 target",
+    cmd: "rustup",
+    args: ["target", "add", "wasm32-wasip2"],
+    seconds: 300,
+  ) != 0) {
+    return 1
+  } else if (runStep(
+    label: "build Zed extension WASM",
+    cmd: "cargo",
+    args: [
+      "build", "--release", "--target", "wasm32-wasip2",
+      "--manifest-path", "zed-extension/Cargo.toml",
+    ],
+    seconds: 600,
+  ) != 0) {
+    return 1
+  } else {
+    let local = "zed-extension/target/wasm32-wasip2/release/zed_ono.wasm"
+    let workspace = "target/wasm32-wasip2/release/zed_ono.wasm"
+    let source = if (lib.fileExists(path: local) == Yes) {
+      produce local
+    } else {
+      produce workspace
+    }
+    if (lib.fileExists(path: source) == No) {
+      io.eprint(message: "error: cargo did not produce zed_ono.wasm")
+      return 1
+    } else if (lib.cp(from: source, to: "zed-extension/extension.wasm") != 0) {
+      io.eprint(message: "error: failed to install zed-extension/extension.wasm")
+      return 2
+    } else {
+      io.print(message: "==> build-all complete")
+      io.print(message: "    compiler:  " + root + "/bin/ono")
+      if (grammarBuilt) {
+        io.print(message: "    grammar:   " + root + "/zed-extension/grammars/ono.wasm")
+      } else {
+        io.print(message: "    grammar:   skipped")
+      }
+      io.print(message: "    extension: " + root + "/zed-extension/extension.wasm")
+      io.print(message: "    reinstall the Ono dev extension and restart its language server")
+      return 0
+    }
+  }
+}
+
+function runStep(
+  label: String,
+  cmd: String,
+  args: List<String>,
+  seconds: Int,
+): Int {
+  io.print(message: "==> " + label)
+  let code = lib.runInheritBounded(cmd: cmd, args: args, seconds: seconds)
+  if (code != 0) {
+    io.eprint(message: "error: " + label + " failed (exit=" + lib.intStr(n: code) + ")")
+  }
+  return code
+}

@@ -63,7 +63,7 @@ fn build_and_run(program: &str, out_label: &str) {
         "runtime not copied"
     );
 
-    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/web-esm-runner.mjs");
     let status = Command::new("node")
         .arg(&run_main)
         .arg(&mjs)
@@ -170,7 +170,7 @@ fn node_multi_file() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(out.join("multi_main.mjs").is_file());
     assert!(out.join("helper.mjs").is_file());
-    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/web-esm-runner.mjs");
     let status = Command::new("node")
         .arg(&run_main)
         .arg(out.join("multi_main.mjs"))
@@ -194,7 +194,7 @@ fn build_spec17_emits() {
         "spec17 must emit\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(out.join("spec17.mjs").is_file());
-    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime/run_main.mjs");
+    let run_main = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/web-esm-runner.mjs");
     let status = Command::new("node")
         .arg(&run_main)
         .arg(out.join("spec17.mjs"))
