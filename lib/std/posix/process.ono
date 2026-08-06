@@ -10,7 +10,19 @@ import {
   type =Pipe,
 } from "posix:stream"
 import "posix:stream"
-import { type SystemError, InvalidInput } from "posix:system"
+import { type SystemError, SystemError, InvalidInput } from "posix:system"
+import "posix:net" as net
+import {
+  type =Reactor,
+  type ReadChannel,
+  type WriteChannel,
+  ReadChannelAdopted,
+  ReadChannelAdoptFailed,
+  WriteChannelAdopted,
+  WriteChannelAdoptFailed,
+  RegistrationClosed,
+  RegistrationCloseFailed,
+} from "posix:net"
 
 /// Erased runtime representation of an OS process identity. It is never
 /// accepted directly from application integers.
@@ -37,6 +49,10 @@ export type EnvironmentVariable = EnvironmentVariable(
 
 export type Environment =
   | InheritEnvironment
+  /// Start from the parent environment and replace or add each named value.
+  /// This preserves host facilities such as PATH while allowing a caller to
+  /// pass explicit child-only capabilities without mutating its own process.
+  | InheritEnvironmentWith(overrides: List<EnvironmentVariable>)
   | ExactEnvironment(variables: List<EnvironmentVariable>)
 
 export type WorkingDirectory =
@@ -117,6 +133,21 @@ export type =InteractiveProcess = InteractiveProcess(
   stdout: =ReadStream,
   stderr: =ReadStream,
 )
+
+/// A child whose three pipes are registered with the shared reactor. The
+/// process remains linear signaling/reaping authority; channel keys are
+/// generation-checked observations owned by the reactor.
+export type =ReactiveProcess = ReactiveProcess(
+  process: =Process,
+  id: ProcessId,
+  stdin: WriteChannel,
+  stdout: ReadChannel,
+  stderr: ReadChannel,
+)
+
+export type =ReactiveSpawnStep =
+  | ReactiveSpawned(reactor: =Reactor, process: =ReactiveProcess)
+  | ReactiveSpawnFailed(reactor: =Reactor, error: SystemError)
 
 /// Canonical finite execution always captures binary output and requires all
 /// resource policy explicitly. This fixed result shape cannot disagree with
@@ -399,6 +430,154 @@ export function spawnInteractive(
           }
         },
       },
+    },
+  }
+}
+
+function consumeProcess(process: =Process): Int {
+  let =controlled = match signal(
+    process: process,
+    signal: ForceTermination,
+  ) {
+    ControlAccepted(=next) => next,
+    ControlFailed(=next, _) => next,
+  }
+  return match wait(process: controlled, mode: BlockUntilExit) {
+    Finished(_) => 0,
+    StillRunning(=next) => consumeProcess(process: next),
+    WaitFailed(=next, _) => match detach(process: next) {
+      Detached(_) => 0,
+      DetachFailed(=remaining, _) => consumeProcess(process: remaining),
+    },
+  }
+}
+
+function closeReadRegistration(
+  reactor: =Reactor,
+  channel: ReadChannel,
+): =Reactor {
+  return match net.closeReadChannel(reactor: reactor, channel: channel) {
+    RegistrationClosed(=next) => next,
+    RegistrationCloseFailed(=next, _) => next,
+  }
+}
+
+function reactiveAdoptInput(
+  reactor: =Reactor,
+  process: =Process,
+  id: ProcessId,
+  stdin: =WriteStream,
+  stdout: ReadChannel,
+  stderr: ReadChannel,
+): =ReactiveSpawnStep {
+  return match net.adoptWrite(reactor: reactor, stream: stdin) {
+    WriteChannelAdopted(=next, input) => ReactiveSpawned(
+      reactor: next,
+      process: ReactiveProcess(
+        process: process,
+        id: id,
+        stdin: input,
+        stdout: stdout,
+        stderr: stderr,
+      ),
+    ),
+    WriteChannelAdoptFailed(=next, =remaining, error) => {
+      let _ = stream.close(stream: remaining)
+      let =afterStdout = closeReadRegistration(reactor: next, channel: stdout)
+      let =afterStderr = closeReadRegistration(reactor: afterStdout, channel: stderr)
+      let _ = consumeProcess(process: process)
+      produce ReactiveSpawnFailed(reactor: afterStderr, error: error)
+    },
+  }
+}
+
+function reactiveAdoptStderr(
+  reactor: =Reactor,
+  process: =Process,
+  id: ProcessId,
+  stdin: =WriteStream,
+  stdout: ReadChannel,
+  stderr: =ReadStream,
+): =ReactiveSpawnStep {
+  return match net.adoptRead(reactor: reactor, stream: stderr) {
+    ReadChannelAdopted(=next, errorOutput) => reactiveAdoptInput(
+      reactor: next,
+      process: process,
+      id: id,
+      stdin: stdin,
+      stdout: stdout,
+      stderr: errorOutput,
+    ),
+    ReadChannelAdoptFailed(=next, =remaining, error) => {
+      let _ = stream.close(stream: remaining)
+      let _ = stream.close(stream: stdin)
+      let =afterStdout = closeReadRegistration(reactor: next, channel: stdout)
+      let _ = consumeProcess(process: process)
+      produce ReactiveSpawnFailed(reactor: afterStdout, error: error)
+    },
+  }
+}
+
+function reactiveAdoptStdout(
+  reactor: =Reactor,
+  process: =Process,
+  id: ProcessId,
+  stdin: =WriteStream,
+  stdout: =ReadStream,
+  stderr: =ReadStream,
+): =ReactiveSpawnStep {
+  return match net.adoptRead(reactor: reactor, stream: stdout) {
+    ReadChannelAdopted(=next, output) => reactiveAdoptStderr(
+      reactor: next,
+      process: process,
+      id: id,
+      stdin: stdin,
+      stdout: output,
+      stderr: stderr,
+    ),
+    ReadChannelAdoptFailed(=next, =remaining, error) => {
+      let _ = stream.close(stream: remaining)
+      let _ = stream.close(stream: stderr)
+      let _ = stream.close(stream: stdin)
+      let _ = consumeProcess(process: process)
+      produce ReactiveSpawnFailed(reactor: next, error: error)
+    },
+  }
+}
+
+/// Spawn a conventional three-pipe child and atomically transfer all parent
+/// endpoints into the reactor. Every partial failure closes acquired channels,
+/// closes remaining streams, and terminates/reaps the child before returning.
+export function spawnReactive(
+  reactor: =Reactor,
+  command: Command,
+  environment: Environment,
+  workingDirectory: WorkingDirectory,
+  family: ProcessFamily,
+): =ReactiveSpawnStep {
+  return match spawnInteractive(
+    command: command,
+    environment: environment,
+    workingDirectory: workingDirectory,
+    family: family,
+  ) {
+    Err(error) => ReactiveSpawnFailed(reactor: reactor, error: error),
+    Ok(=interactive) => {
+      let InteractiveProcess(
+        process: =child,
+        id: id,
+        stdin: =stdin,
+        stdout: =stdout,
+        stderr: =stderr,
+      ) = interactive
+      produce reactiveAdoptStdout(
+        reactor: reactor,
+        process: child,
+        id: id,
+        stdin: stdin,
+        stdout: stdout,
+        stderr: stderr,
+      )
     },
   }
 }

@@ -1,0 +1,44 @@
+import "ono:crypto" as crypto
+import "posix:fs"
+import "posix:io"
+import "posix:path" as path
+import { type Path } from "posix:path"
+
+export function main(): Int {
+  return match crypto.randomHex(byteCount: 12) {
+    Err(_) => 1,
+    Ok(random) => probe(
+      root: requiredPath(value: "/private/tmp"),
+      child: requiredPath(value: "ono-fs-directory-" + random),
+    ),
+  }
+}
+
+function probe(root: Path, child: Path): Int {
+  return match fs.createDirectoryBeneath(root: root, relative: child) {
+    Err(error) => {
+      io.eprint(message: "createDirectoryBeneath failed: " + inspect(error))
+      produce 2
+    },
+    Ok(_) => {
+      let duplicate = fs.createDirectoryBeneath(root: root, relative: child)
+      let traversal = fs.createDirectoryBeneath(
+        root: root,
+        relative: requiredPath(value: "../escaped"),
+      )
+      let removed = fs.removeEmptyDirectoryBeneath(root: root, relative: child)
+      let missing = fs.removeEmptyDirectoryBeneath(root: root, relative: child)
+      produce match [duplicate, traversal, removed, missing] {
+        [Err(_), Err(_), Ok(_), Err(_)] => 0,
+        _ => 3,
+      }
+    },
+  }
+}
+
+function requiredPath(value: String): Path {
+  return match path.fromString(value: value) {
+    Err(error) => panic(inspect(error)),
+    Ok(found) => found,
+  }
+}

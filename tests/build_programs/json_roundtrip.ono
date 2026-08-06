@@ -1,16 +1,69 @@
 import "ono:json"
+import "ono:dict"
 import "ono:log"
 import "ono:result"
 
 export function main(): Int {
-  let raw = "[1, 2, 3]"
+  let raw = "[1, 2, 3, true]"
   let parsed = json.parse(of: raw)
 
   return match parsed {
     Ok(v) => {
       let s = json.stringify(of: v)
-      if (!(s == "[1,2,3]")) {
+      if (!(s == "[1,2,3,true]")) {
         panic("assertion failed")
+      }
+      let items = match json.asList(of: v) {
+        None => panic("json list projection failed"),
+        Some(found) => found,
+      }
+      match items {
+        [_, _, _, flag] => match json.asBool(of: flag) {
+          Some(true) => void,
+          _ => panic("json bool projection failed"),
+        },
+        _ => panic("json list shape mismatch"),
+      }
+
+      let objectValue = match json.parse(of: "{\"first\":1,\"second\":true}") {
+        Ok(found) => found,
+        Err(e) => panic("json object parse failed: " + inspect(e)),
+      }
+      let members = match json.asObject(of: objectValue) {
+        Some(found) => found,
+        None => panic("json object projection failed"),
+      }
+      match dict.toList(dict: members) {
+        [first, second] => {
+          if (!(first.key == "first" && second.key == "second")) {
+            panic("json object key order changed")
+          }
+          match json.asInt(of: first.value) {
+            Some(1) => void,
+            _ => panic("json object integer member changed"),
+          }
+          match json.asBool(of: second.value) {
+            Some(true) => void,
+            _ => panic("json object boolean member changed"),
+          }
+        },
+        _ => panic("json object member shape mismatch"),
+      }
+
+      let emptyObject = match json.parse(of: "{}") {
+        Ok(found) => found,
+        Err(e) => panic("empty json object parse failed: " + inspect(e)),
+      }
+      match json.asObject(of: emptyObject) {
+        Some(emptyMembers) => match dict.toList(dict: emptyMembers) {
+          [] => void,
+          _ => panic("empty json object gained members"),
+        },
+        None => panic("empty json object was not recognized"),
+      }
+      match json.asObject(of: v) {
+        None => void,
+        Some(_) => panic("json array was accepted as an object"),
       }
 
       produce 0

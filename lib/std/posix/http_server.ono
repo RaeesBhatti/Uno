@@ -1,0 +1,1107 @@
+// posix:http_server — single-owner HTTP/raw-protocol server over posix:net.
+//
+// There is one linear reactor owner. Per-connection buffers are immutable
+// values keyed by opaque connection identity; callbacks never share a socket
+// or database handle. HTTP parsing itself remains portable Ono code.
+
+import "ono:bytes"
+import { type Bytes } from "ono:bytes"
+import "ono:dict" as dict
+import { type Dict, Entry } from "ono:dict"
+import "ono:string"
+import "ono:http" as http
+import {
+  type Request,
+  type Response,
+  type Header,
+  type HttpError,
+  type ConnectionPolicy,
+  type StreamingBody,
+  Close,
+  ContentLengthBody,
+  ChunkedBody,
+  NeedMore,
+  RequestReady,
+  StreamingRequestReady,
+  Rejected,
+} from "ono:http"
+import "posix:net" as net
+import {
+  type =Reactor,
+  type Listener,
+  type Connection,
+  type BindAddress,
+  type Backlog,
+  type Capacity,
+  type WaitTimeout,
+  type Event,
+  type BackgroundTask,
+  ConnectionReady,
+  BackgroundReady,
+  Readable,
+  Writable,
+  Paused,
+} from "posix:net"
+import { type SystemError } from "posix:system"
+
+export type ServerError =
+  | NetworkError(error: SystemError)
+  | ProtocolError(error: HttpError)
+  | RelayFailure(error: RelayError)
+  | InvalidServerState(message: String)
+
+export type ClientEvent =
+  | ClientConnected(connection: Connection)
+  | HttpRequest(connection: Connection, request: Request)
+  /// A request whose body is intentionally not accumulated in memory.
+  /// `request.body` is the already-read prefix and the connection is paused;
+  /// the application must either hand it to a bounded streaming consumer or
+  /// respond and close the connection.
+  | HttpStreamingRequest(
+    connection: Connection,
+    request: Request,
+    framing: StreamingBody,
+  )
+  | HttpRejected(connection: Connection, error: HttpError)
+  | HttpRelayCompleted(
+    connection: Connection,
+    status: Int,
+    uploadedBytes: Int,
+    downloadedBytes: Int,
+  )
+  | HttpRelayFailed(connection: Connection, error: RelayError)
+  | RawData(connection: Connection, bytes: Bytes)
+  | RawWriteCompleted(connection: Connection)
+  | ClientClosed(connection: Connection)
+  /// A readiness event for a registration owned by another protocol state
+  /// machine sharing this reactor (PostgreSQL, TLS, PTY, and so on).
+  | ForeignNetworkEvent(event: Event)
+
+export type =Server = Server(
+  private reactor: =Reactor,
+  private listener: Listener,
+  private clients: Dict<Connection, ClientState>,
+)
+
+/// Linear HTTP protocol state while the shared reactor is being advanced by
+/// another protocol. It cannot be forged or inspected by callers.
+export type =ServerState = ServerState(
+  private listener: Listener,
+  private clients: Dict<Connection, ClientState>,
+)
+
+export type =DetachStep = ServerDetached(
+  reactor: =Reactor,
+  state: =ServerState,
+)
+
+type ClientState =
+  | ReadingHttp(buffer: Bytes)
+  | AwaitingHttpResponse(buffer: Bytes, policy: ConnectionPolicy)
+  | Writing(bytes: Bytes, offset: Int, resume: ResumeAfterWrite)
+  | ReadingRaw
+  | Relaying(task: RelayTask)
+
+export type RelayMethod = | RelayGet | RelayPost
+
+export type RelayHeader = RelayHeader(private name: String, private value: String)
+
+/// An HTTPS relay request owns only the bounded body prefix already read by
+/// the server. The native worker reads the declared remainder directly from
+/// the client socket and writes the upstream response directly back.
+export type RelayRequest = RelayRequest(
+  private method: String,
+  private url: String,
+  private headerBlock: String,
+  private initialBody: Bytes,
+  private remainingBodyBytes: Int,
+  private chunkedBody: Bool,
+  private expectContinue: Bool,
+  private timeoutMilliseconds: Int,
+  private maximumRequestBytes: Int,
+  private maximumResponseBytes: Int,
+)
+
+export type RelayError = RelayError(message: String)
+
+type RelayIdentity = RelayIdentity
+
+type RelayTask = RelayTask(
+  background: BackgroundTask,
+  private identity: RelayIdentity,
+)
+
+type =RelayStartRaw =
+  | RelayRawStarted(reactor: =Reactor, task: RelayTask)
+  | RelayRawStartFailed(reactor: =Reactor, error: RelayError)
+
+type =RelayPollRaw =
+  | RelayRawPending(reactor: =Reactor)
+  | RelayRawCompleted(
+    reactor: =Reactor,
+    status: Int,
+    uploadedBytes: Int,
+    downloadedBytes: Int,
+  )
+  | RelayRawFailed(reactor: =Reactor, error: RelayError)
+
+export type =RelayStep =
+  | RelayStarted(server: =Server)
+  | RelayStartRejected(server: =Server, error: ServerError)
+
+extern "rt:posix/http_relay" {
+  function relayStartRaw as relayStartNative(
+    reactor: =Reactor,
+    connection: Connection,
+    request: RelayRequest,
+  ): =RelayStartRaw
+  function relayPollRaw as relayPollNative(
+    reactor: =Reactor,
+    task: RelayTask,
+    event: Event,
+  ): =RelayPollRaw
+}
+
+type ResumeAfterWrite =
+  | ResumeHttp(buffer: Bytes, policy: ConnectionPolicy)
+  | ResumeRaw(buffer: Bytes)
+
+export type =OpenStep =
+  | ServerOpened(server: =Server)
+  | ServerOpenFailed(reactor: =Reactor, error: ServerError)
+
+export type =PortStep =
+  | ServerPort(server: =Server, port: Int)
+  | ServerPortFailed(server: =Server, error: ServerError)
+
+export type =NextStep =
+  | EventReady(server: =Server, event: ClientEvent)
+  | ServerWaitTimedOut(server: =Server)
+  | ServerFailed(server: =Server, error: ServerError)
+
+export type =ActionStep =
+  | ActionAccepted(server: =Server)
+  | ActionRejected(server: =Server, error: ServerError)
+
+export type ServerClosed = | ServerClosed
+
+/// Temporarily transfer the reactor to another protocol state machine.
+export function detach(server: =Server): =DetachStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return ServerDetached(
+    reactor: reactor,
+    state: ServerState(listener: listener, clients: clients),
+  )
+}
+
+/// Return the shared reactor to the HTTP state machine.
+export function attach(reactor: =Reactor, state: =ServerState): =Server {
+  let ServerState(listener: listener, clients: clients) = state
+  return Server(reactor: reactor, listener: listener, clients: clients)
+}
+
+export function open(
+  reactor: =Reactor,
+  address: BindAddress,
+  backlog: Backlog,
+): =OpenStep {
+  return match net.listen(reactor: reactor, address: address, backlog: backlog) {
+    Listening(=next, listener) => ServerOpened(server: Server(
+      reactor: next,
+      listener: listener,
+      clients: dict.from(entries: []),
+    )),
+    ListenFailed(=next, error) => ServerOpenFailed(
+      reactor: next,
+      error: NetworkError(error: error),
+    ),
+  }
+}
+
+/// Convenience constructor that still validates capacity at the boundary.
+export function create(
+  capacity: Capacity,
+  address: BindAddress,
+  backlog: Backlog,
+): Result<=Server, ServerError> {
+  return match net.create(capacity: capacity) {
+    Err(error) => Err(NetworkError(error: error)),
+    Ok(=reactor) => match open(reactor: reactor, address: address, backlog: backlog) {
+      ServerOpened(=server) => Ok(server),
+      ServerOpenFailed(=afterOpen, error) => {
+        let _ = net.close(reactor: afterOpen)
+        produce Err(error)
+      },
+    },
+  }
+}
+
+export function localPort(server: =Server): =PortStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match net.localPort(reactor: reactor, listener: listener) {
+    LocalPort(=next, port) => ServerPort(
+      server: Server(reactor: next, listener: listener, clients: clients),
+      port: port,
+    ),
+    LocalPortFailed(=next, error) => ServerPortFailed(
+      server: Server(reactor: next, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+  }
+}
+
+/// Construct one explicitly supported Git smart-HTTP relay header. Keeping a
+/// closed allowlist prevents callers from forwarding hop-by-hop framing or an
+/// untrusted Host header to the upstream server.
+export function relayHeader(
+  name: String,
+  value: String,
+): Result<RelayHeader, RelayError> {
+  let allowed = match name {
+    "authorization" | "user-agent" | "content-type" | "content-encoding" |
+    "accept" | "git-protocol" => true,
+    _ => false,
+  }
+  if (!allowed) {
+    return Err(RelayError(message: "header is not allowed by the HTTPS relay: " + name))
+  }
+  return match http.header(name: name, value: value) {
+    Err(error) => Err(RelayError(message: "invalid HTTPS relay header: " + inspect(error))),
+    Ok(_) => Ok(RelayHeader(name: name, value: value)),
+  }
+}
+
+export function relayRequest(
+  method: RelayMethod,
+  url: String,
+  headers: List<RelayHeader>,
+  initialBody: Bytes,
+  framing: StreamingBody,
+  expectContinue: Bool,
+  timeoutMilliseconds: Int,
+  maximumRequestBytes: Int,
+  maximumResponseBytes: Int,
+): Result<RelayRequest, RelayError> {
+  if (string.length(of: url) < 9 || string.length(of: url) > 8192
+    || string.slice(of: url, from: 0, to: 8) != "https://") {
+    return Err(RelayError(message: "relay URL must be an https:// URL of at most 8192 characters"))
+  }
+  let remainingBodyBytes = match framing {
+    ContentLengthBody(remaining) => remaining,
+    ChunkedBody => 0,
+  }
+  if (remainingBodyBytes < 0) {
+    return Err(RelayError(message: "remainingBodyBytes cannot be negative"))
+  }
+  if (timeoutMilliseconds < 1 || timeoutMilliseconds > 300000) {
+    return Err(RelayError(message: "relay timeout must be between 1 and 300000 milliseconds"))
+  }
+  if (maximumRequestBytes < 1 || maximumRequestBytes > 268435456
+    || maximumResponseBytes < 1 || maximumResponseBytes > 268435456) {
+    return Err(RelayError(message: "relay request and response bounds must be between 1 byte and 256 MiB"))
+  }
+  let totalBody = match framing {
+    ChunkedBody => 0,
+    ContentLengthBody(_) => try relayArithmetic(
+      result: bytes.length(of: initialBody) + remainingBodyBytes,
+      message: "relay request body length overflow",
+    ),
+  }
+  if (match framing | ContentLengthBody(_) => totalBody > maximumRequestBytes | ChunkedBody => false) {
+    return Err(RelayError(message: "relay request body exceeds its configured bound"))
+  }
+  if (match method {
+    RelayGet => match framing {
+      ChunkedBody => true,
+      ContentLengthBody(_) => totalBody != 0,
+    },
+    RelayPost => false,
+  }) {
+    return Err(RelayError(message: "GET relay requests cannot carry a body"))
+  }
+  let headerBlock = try serializeRelayHeaders(
+    headers: headers,
+    acc: "",
+    size: 0,
+  )
+  return Ok(RelayRequest(
+    method: match method | RelayGet => "GET" | RelayPost => "POST",
+    url: url,
+    headerBlock: headerBlock,
+    initialBody: initialBody,
+    remainingBodyBytes: remainingBodyBytes,
+    chunkedBody: match framing | ChunkedBody => true | ContentLengthBody(_) => false,
+    expectContinue: expectContinue,
+    timeoutMilliseconds: timeoutMilliseconds,
+    maximumRequestBytes: maximumRequestBytes,
+    maximumResponseBytes: maximumResponseBytes,
+  ))
+}
+
+/// Transfer a paused HTTP connection to the bounded native relay worker. The
+/// worker owns the socket until completion and always closes it; the server
+/// continues servicing unrelated reactor registrations concurrently.
+export function relayHttps(
+  server: =Server,
+  connection: Connection,
+  request: RelayRequest,
+): =RelayStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match dict.get(dict: clients, key: connection) {
+    Some(AwaitingHttpResponse(_, _)) => match relayStartNative(
+      reactor: reactor,
+      connection: connection,
+      request: request,
+    ) {
+      RelayRawStartFailed(=next, error) => RelayStartRejected(
+        server: Server(reactor: next, listener: listener, clients: clients),
+        error: RelayFailure(error: error),
+      ),
+      RelayRawStarted(=next, task) => RelayStarted(server: Server(
+        reactor: next,
+        listener: listener,
+        clients: dict.insert(
+          dict: clients,
+          key: connection,
+          value: Relaying(task: task),
+        ),
+      )),
+    },
+    _ => RelayStartRejected(
+      server: Server(reactor: reactor, listener: listener, clients: clients),
+      error: InvalidServerState(message: "connection is not awaiting an HTTP relay"),
+    ),
+  }
+}
+
+function serializeRelayHeaders(
+  headers: List<RelayHeader>,
+  acc: String,
+  size: Int,
+): Result<String, RelayError> {
+  return match headers {
+    [] => Ok(acc),
+    [RelayHeader(name, value), ...rest] => {
+      let line = name + ": " + value + "\n"
+      let nextSize = try relayArithmetic(
+        result: size + string.utf8ByteLength(of: line),
+        message: "relay header block size overflow",
+      )
+      if (nextSize > 65536) {
+        produce Err(RelayError(message: "relay headers exceed 64 KiB"))
+      } else {
+        produce serializeRelayHeaders(headers: rest, acc: acc + line, size: nextSize)
+      }
+    },
+  }
+}
+
+function relayArithmetic(
+  result: Result<Int, ArithError>,
+  message: String,
+): Result<Int, RelayError> {
+  return match result {
+    Err(_) => Err(RelayError(message: message)),
+    Ok(value) => Ok(value),
+  }
+}
+
+export function next(server: =Server, timeout: WaitTimeout): =NextStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match net.wait(reactor: reactor, timeout: timeout) {
+    WaitTimedOut(=nextReactor) => ServerWaitTimedOut(server: Server(
+      reactor: nextReactor,
+      listener: listener,
+      clients: clients,
+    )),
+    WaitFailed(=nextReactor, error) => ServerFailed(
+      server: Server(reactor: nextReactor, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+    Ready(=nextReactor, event) => handleNetworkEvent(
+      server: Server(reactor: nextReactor, listener: listener, clients: clients),
+      event: event,
+      timeout: timeout,
+    ),
+  }
+}
+
+/// Queue an HTTP response. Only the connection which produced an outstanding
+/// request can transition to writing, preventing double responses.
+export function respond(
+  server: =Server,
+  connection: Connection,
+  response: Response,
+  date: String,
+): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match dict.get(dict: clients, key: connection) {
+    Some(AwaitingHttpResponse(buffer, policy)) => match http.formatResponse(
+      response: response,
+      connection: policy,
+      date: date,
+    ) {
+      Err(error) => ActionRejected(
+        server: Server(reactor: reactor, listener: listener, clients: clients),
+        error: ProtocolError(error: error),
+      ),
+      Ok(wire) => queueWrite(
+        reactor: reactor,
+        listener: listener,
+        clients: clients,
+        connection: connection,
+        wire: wire,
+        resume: ResumeHttp(buffer: buffer, policy: policy),
+      ),
+    },
+    _ => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: clients),
+      error: InvalidServerState(message: "connection is not awaiting an HTTP response"),
+    ),
+  }
+}
+
+/// Queue the headers for a HEAD response. `response` still describes the GET
+/// representation, so Content-Length remains truthful while no body is sent.
+export function respondHead(
+  server: =Server,
+  connection: Connection,
+  response: Response,
+  date: String,
+): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match dict.get(dict: clients, key: connection) {
+    Some(AwaitingHttpResponse(buffer, policy)) => match http.formatHeadResponse(
+      response: response,
+      connection: policy,
+      date: date,
+    ) {
+      Err(error) => ActionRejected(
+        server: Server(reactor: reactor, listener: listener, clients: clients),
+        error: ProtocolError(error: error),
+      ),
+      Ok(wire) => queueWrite(
+        reactor: reactor,
+        listener: listener,
+        clients: clients,
+        connection: connection,
+        wire: wire,
+        resume: ResumeHttp(buffer: buffer, policy: policy),
+      ),
+    },
+    _ => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: clients),
+      error: InvalidServerState(message: "connection is not awaiting an HTTP response"),
+    ),
+  }
+}
+
+/// Atomically queues the 101 response and changes the post-write state to raw
+/// bytes. HTTP and WebSocket parsing therefore cannot both own a connection.
+export function switchProtocol(
+  server: =Server,
+  connection: Connection,
+  headers: List<Header>,
+  date: String,
+): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match dict.get(dict: clients, key: connection) {
+    Some(AwaitingHttpResponse(buffer, policy: _)) => match http.formatSwitchingProtocols(
+      headers: headers,
+      date: date,
+    ) {
+      Err(error) => ActionRejected(
+        server: Server(reactor: reactor, listener: listener, clients: clients),
+        error: ProtocolError(error: error),
+      ),
+      Ok(wire) => queueWrite(
+        reactor: reactor,
+        listener: listener,
+        clients: clients,
+        connection: connection,
+        wire: wire,
+        resume: ResumeRaw(buffer: buffer),
+      ),
+    },
+    _ => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: clients),
+      error: InvalidServerState(message: "connection is not awaiting an HTTP upgrade response"),
+    ),
+  }
+}
+
+export function writeRaw(
+  server: =Server,
+  connection: Connection,
+  contents: Bytes,
+): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match dict.get(dict: clients, key: connection) {
+    Some(ReadingRaw) => queueWrite(
+      reactor: reactor,
+      listener: listener,
+      clients: clients,
+      connection: connection,
+      wire: contents,
+      resume: ResumeRaw(buffer: bytes.empty),
+    ),
+    _ => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: clients),
+      error: InvalidServerState(message: "connection is not in raw protocol mode"),
+    ),
+  }
+}
+
+export function closeClient(server: =Server, connection: Connection): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match dict.get(dict: clients, key: connection) {
+    None => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: clients),
+      error: InvalidServerState(message: "connection is not registered"),
+    ),
+    Some(_) => match net.closeConnection(reactor: reactor, connection: connection) {
+      RegistrationClosed(=next) => ActionAccepted(server: Server(
+        reactor: next,
+        listener: listener,
+        clients: dict.remove(dict: clients, key: connection),
+      )),
+      RegistrationCloseFailed(=next, error) => ActionRejected(
+        server: Server(reactor: next, listener: listener, clients: clients),
+        error: NetworkError(error: error),
+      ),
+    },
+  }
+}
+
+export function close(server: =Server): Result<ServerClosed, ServerError> {
+  let Server(reactor: =reactor, listener: _, clients: _) = server
+  return match net.close(reactor: reactor) {
+    Ok(_) => Ok(ServerClosed),
+    Err(error) => Err(NetworkError(error: error)),
+  }
+}
+
+function handleNetworkEvent(
+  server: =Server,
+  event: Event,
+  timeout: WaitTimeout,
+): =NextStep {
+  return match event {
+    ListenerReady(listener: _) => acceptOne(server: server, timeout: timeout),
+    PendingConnectionReady(connection: _) => EventReady(
+      server: server,
+      event: ForeignNetworkEvent(event: event),
+    ),
+    ConnectionReady(connection, readable, writable, closed) => serviceConnection(
+      server: server,
+      connection: connection,
+      readable: readable,
+      writable: writable,
+      closed: closed,
+      timeout: timeout,
+    ),
+    BackgroundReady(task) => serviceRelayEvent(
+      server: server,
+      event: event,
+      ready: task,
+      timeout: timeout,
+    ),
+    // The reactor is shared with PostgreSQL, subprocess channels, HTTPS
+    // workers, and application-owned sockets. HTTP must return every event it
+    // does not own instead of treating the closed Event ADT as HTTP-exclusive.
+    _ => EventReady(
+      server: server,
+      event: ForeignNetworkEvent(event: event),
+    ),
+  }
+}
+
+type RelayOwner = RelayOwner(connection: Connection, task: RelayTask)
+
+function serviceRelayEvent(
+  server: =Server,
+  event: Event,
+  ready: BackgroundTask,
+  timeout: WaitTimeout,
+): =NextStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match findRelayOwner(
+    entries: dict.toList(dict: clients),
+    ready: ready,
+  ) {
+    None => EventReady(
+      server: Server(reactor: reactor, listener: listener, clients: clients),
+      event: ForeignNetworkEvent(event: event),
+    ),
+    Some(RelayOwner(connection, task)) => match relayPollNative(
+      reactor: reactor,
+      task: task,
+      event: event,
+    ) {
+      RelayRawPending(=afterPoll) => next(
+        server: Server(reactor: afterPoll, listener: listener, clients: clients),
+        timeout: timeout,
+      ),
+      RelayRawCompleted(=next, status, uploadedBytes, downloadedBytes) => EventReady(
+        server: Server(
+          reactor: next,
+          listener: listener,
+          clients: dict.remove(dict: clients, key: connection),
+        ),
+        event: HttpRelayCompleted(
+          connection: connection,
+          status: status,
+          uploadedBytes: uploadedBytes,
+          downloadedBytes: downloadedBytes,
+        ),
+      ),
+      RelayRawFailed(=next, error) => EventReady(
+        server: Server(
+          reactor: next,
+          listener: listener,
+          clients: dict.remove(dict: clients, key: connection),
+        ),
+        event: HttpRelayFailed(connection: connection, error: error),
+      ),
+    },
+  }
+}
+
+function findRelayOwner(
+  entries: List<Entry<Connection, ClientState>>,
+  ready: BackgroundTask,
+): Option<RelayOwner> {
+  return match entries {
+    [] => None,
+    [Entry(connection, state), ...rest] => match state {
+      Relaying(task) => if (task.background == ready) {
+        produce Some(RelayOwner(connection: connection, task: task))
+      } else {
+        produce findRelayOwner(entries: rest, ready: ready)
+      },
+      _ => findRelayOwner(entries: rest, ready: ready),
+    },
+  }
+}
+
+function acceptOne(server: =Server, timeout: WaitTimeout): =NextStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match net.accept(reactor: reactor, listener: listener) {
+    AcceptWouldBlock(=afterAccept) => next(
+      server: Server(reactor: afterAccept, listener: listener, clients: clients),
+      timeout: timeout,
+    ),
+    AcceptFailed(=next, error) => ServerFailed(
+      server: Server(reactor: next, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+    Accepted(=next, connection) => EventReady(
+      server: Server(
+        reactor: next,
+        listener: listener,
+        clients: dict.insert(
+          dict: clients,
+          key: connection,
+          value: ReadingHttp(buffer: bytes.empty),
+        ),
+      ),
+      event: ClientConnected(connection: connection),
+    ),
+  }
+}
+
+function serviceConnection(
+  server: =Server,
+  connection: Connection,
+  readable: Bool,
+  writable: Bool,
+  closed: Bool,
+  timeout: WaitTimeout,
+): =NextStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match dict.get(dict: clients, key: connection) {
+    None => EventReady(
+      server: Server(reactor: reactor, listener: listener, clients: clients),
+      event: ForeignNetworkEvent(event: ConnectionReady(
+        connection: connection,
+        readable: readable,
+        writable: writable,
+        closed: closed,
+      )),
+    ),
+    Some(state) => if (closed) {
+      produce closeForEvent(
+        reactor: reactor,
+        listener: listener,
+        clients: clients,
+        connection: connection,
+      )
+    } else {
+      produce match state {
+        ReadingHttp(buffer) => if (readable) {
+          produce readHttp(
+            reactor: reactor,
+            listener: listener,
+            clients: clients,
+            connection: connection,
+            buffer: buffer,
+            timeout: timeout,
+          )
+        } else {
+          produce next(
+            server: Server(reactor: reactor, listener: listener, clients: clients),
+            timeout: timeout,
+          )
+        },
+        ReadingRaw => if (readable) {
+          produce readRaw(
+            reactor: reactor,
+            listener: listener,
+            clients: clients,
+            connection: connection,
+            timeout: timeout,
+          )
+        } else {
+          produce next(
+            server: Server(reactor: reactor, listener: listener, clients: clients),
+            timeout: timeout,
+          )
+        },
+        Writing(contents, offset, resume) => if (writable) {
+          produce flushWrite(
+            reactor: reactor,
+            listener: listener,
+            clients: clients,
+            connection: connection,
+            contents: contents,
+            offset: offset,
+            resume: resume,
+            timeout: timeout,
+          )
+        } else {
+          produce next(
+            server: Server(reactor: reactor, listener: listener, clients: clients),
+            timeout: timeout,
+          )
+        },
+        AwaitingHttpResponse(_, _) => ServerFailed(
+          server: Server(reactor: reactor, listener: listener, clients: clients),
+          error: InvalidServerState(message: "paused HTTP connection produced readiness"),
+        ),
+        Relaying(_) => ServerFailed(
+          server: Server(reactor: reactor, listener: listener, clients: clients),
+          error: InvalidServerState(message: "relay connection produced socket readiness"),
+        ),
+      }
+    },
+  }
+}
+
+function readHttp(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: Dict<Connection, ClientState>,
+  connection: Connection,
+  buffer: Bytes,
+  timeout: WaitTimeout,
+): =NextStep {
+  return match net.read(reactor: reactor, connection: connection, maximumBytes: 65536) {
+    ReadEnd(=afterRead) => closeForEvent(reactor: afterRead, listener: listener, clients: clients, connection: connection),
+    ReadFailed(=afterRead, error) => ServerFailed(
+      server: Server(reactor: afterRead, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+    ReadWouldBlock(=afterRead) => next(
+      server: Server(reactor: afterRead, listener: listener, clients: clients),
+      timeout: timeout,
+    ),
+    ReadData(=afterRead, chunk) => consumeHttp(
+      server: Server(reactor: afterRead, listener: listener, clients: clients),
+      connection: connection,
+      buffer: bytes.concat(left: buffer, right: chunk),
+      timeout: timeout,
+    ),
+  }
+}
+
+function consumeHttp(
+  server: =Server,
+  connection: Connection,
+  buffer: Bytes,
+  timeout: WaitTimeout,
+): =NextStep {
+  let Server(reactor: =reactor, listener: listener, clients: clients) = server
+  return match http.feed(buffer: buffer) {
+    NeedMore => next(
+      server: Server(
+        reactor: reactor,
+        listener: listener,
+        clients: dict.insert(dict: clients, key: connection, value: ReadingHttp(buffer: buffer)),
+      ),
+      timeout: timeout,
+    ),
+    Rejected(error) => pauseForHttpEvent(
+      reactor: reactor,
+      listener: listener,
+      clients: clients,
+      connection: connection,
+      buffer: bytes.empty,
+      policy: Close,
+      event: HttpRejected(connection: connection, error: error),
+    ),
+    RequestReady(request, rest) => match http.connectionPolicy(request: request) {
+      Err(error) => pauseForHttpEvent(
+        reactor: reactor,
+        listener: listener,
+        clients: clients,
+        connection: connection,
+        buffer: bytes.empty,
+        policy: Close,
+        event: HttpRejected(connection: connection, error: error),
+      ),
+      Ok(policy) => pauseForHttpEvent(
+        reactor: reactor,
+        listener: listener,
+        clients: clients,
+        connection: connection,
+        buffer: rest,
+        policy: policy,
+        event: HttpRequest(connection: connection, request: request),
+      ),
+    },
+    StreamingRequestReady(request, framing, rest) =>
+      pauseForHttpEvent(
+        reactor: reactor,
+        listener: listener,
+        clients: clients,
+        connection: connection,
+        buffer: rest,
+        // A streaming consumer owns the rest of this message. If the
+        // application rejects it, closing is the only framing-safe response.
+        policy: Close,
+        event: HttpStreamingRequest(
+          connection: connection,
+          request: request,
+          framing: framing,
+        ),
+      ),
+  }
+}
+
+function pauseForHttpEvent(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: Dict<Connection, ClientState>,
+  connection: Connection,
+  buffer: Bytes,
+  policy: ConnectionPolicy,
+  event: ClientEvent,
+): =NextStep {
+  return match net.watch(reactor: reactor, connection: connection, interest: Paused) {
+    WatchFailed(=next, error) => ServerFailed(
+      server: Server(reactor: next, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+    Watching(=next) => EventReady(
+      server: Server(
+        reactor: next,
+        listener: listener,
+        clients: dict.insert(
+          dict: clients,
+          key: connection,
+          value: AwaitingHttpResponse(buffer: buffer, policy: policy),
+        ),
+      ),
+      event: event,
+    ),
+  }
+}
+
+function readRaw(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: Dict<Connection, ClientState>,
+  connection: Connection,
+  timeout: WaitTimeout,
+): =NextStep {
+  return match net.read(reactor: reactor, connection: connection, maximumBytes: 65536) {
+    ReadEnd(=next) => closeForEvent(reactor: next, listener: listener, clients: clients, connection: connection),
+    ReadWouldBlock(=afterRead) => next(
+      server: Server(reactor: afterRead, listener: listener, clients: clients),
+      timeout: timeout,
+    ),
+    ReadFailed(=next, error) => ServerFailed(
+      server: Server(reactor: next, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+    ReadData(=next, contents) => EventReady(
+      server: Server(reactor: next, listener: listener, clients: clients),
+      event: RawData(connection: connection, bytes: contents),
+    ),
+  }
+}
+
+function queueWrite(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: Dict<Connection, ClientState>,
+  connection: Connection,
+  wire: Bytes,
+  resume: ResumeAfterWrite,
+): =ActionStep {
+  return match net.watch(reactor: reactor, connection: connection, interest: Writable) {
+    WatchFailed(=next, error) => ActionRejected(
+      server: Server(reactor: next, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+    Watching(=next) => ActionAccepted(server: Server(
+      reactor: next,
+      listener: listener,
+      clients: dict.insert(
+        dict: clients,
+        key: connection,
+        value: Writing(bytes: wire, offset: 0, resume: resume),
+      ),
+    )),
+  }
+}
+
+function flushWrite(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: Dict<Connection, ClientState>,
+  connection: Connection,
+  contents: Bytes,
+  offset: Int,
+  resume: ResumeAfterWrite,
+  timeout: WaitTimeout,
+): =NextStep {
+  return match net.write(
+    reactor: reactor,
+    connection: connection,
+    contents: bytes.slice(of: contents, from: offset, to: bytes.length(of: contents)),
+  ) {
+    WriteFailed(=afterWrite, error) => ServerFailed(
+      server: Server(reactor: afterWrite, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+    WriteWouldBlock(=afterWrite) => next(
+      server: Server(reactor: afterWrite, listener: listener, clients: clients),
+      timeout: timeout,
+    ),
+    WriteProgress(=afterWrite, count) => match offset + count {
+      Err(_) => ServerFailed(
+        server: Server(reactor: afterWrite, listener: listener, clients: clients),
+        error: InvalidServerState(message: "HTTP write offset overflow"),
+      ),
+      Ok(nextOffset) => if (nextOffset < bytes.length(of: contents)) {
+          produce next(
+            server: Server(
+            reactor: afterWrite,
+            listener: listener,
+            clients: dict.insert(
+              dict: clients,
+              key: connection,
+              value: Writing(bytes: contents, offset: nextOffset, resume: resume),
+            ),
+          ),
+          timeout: timeout,
+        )
+      } else {
+        produce resumeAfterWrite(
+          reactor: afterWrite,
+          listener: listener,
+          clients: clients,
+          connection: connection,
+          resume: resume,
+          timeout: timeout,
+        )
+      },
+    },
+  }
+}
+
+function resumeAfterWrite(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: Dict<Connection, ClientState>,
+  connection: Connection,
+  resume: ResumeAfterWrite,
+  timeout: WaitTimeout,
+): =NextStep {
+  return match resume {
+    ResumeRaw(buffer) => match net.watch(reactor: reactor, connection: connection, interest: Readable) {
+      WatchFailed(=next, error) => ServerFailed(
+        server: Server(reactor: next, listener: listener, clients: clients),
+        error: NetworkError(error: error),
+      ),
+      Watching(=next) => if (bytes.length(of: buffer) == 0) {
+        produce EventReady(
+          server: Server(
+            reactor: next,
+            listener: listener,
+            clients: dict.insert(dict: clients, key: connection, value: ReadingRaw),
+          ),
+          event: RawWriteCompleted(connection: connection),
+        )
+      } else {
+        produce EventReady(
+          server: Server(
+            reactor: next,
+            listener: listener,
+            clients: dict.insert(dict: clients, key: connection, value: ReadingRaw),
+          ),
+          event: RawData(connection: connection, bytes: buffer),
+        )
+      },
+    },
+    ResumeHttp(_, Close) => closeForEvent(
+      reactor: reactor,
+      listener: listener,
+      clients: clients,
+      connection: connection,
+    ),
+    ResumeHttp(buffer, _) => match net.watch(
+      reactor: reactor,
+      connection: connection,
+      interest: Readable,
+    ) {
+      WatchFailed(=next, error) => ServerFailed(
+        server: Server(reactor: next, listener: listener, clients: clients),
+        error: NetworkError(error: error),
+      ),
+      Watching(=next) => consumeHttp(
+        server: Server(
+          reactor: next,
+          listener: listener,
+          clients: dict.insert(dict: clients, key: connection, value: ReadingHttp(buffer: buffer)),
+        ),
+        connection: connection,
+        buffer: buffer,
+        timeout: timeout,
+      ),
+    },
+  }
+}
+
+function closeForEvent(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: Dict<Connection, ClientState>,
+  connection: Connection,
+): =NextStep {
+  return match net.closeConnection(reactor: reactor, connection: connection) {
+    RegistrationClosed(=next) => EventReady(
+      server: Server(
+        reactor: next,
+        listener: listener,
+        clients: dict.remove(dict: clients, key: connection),
+      ),
+      event: ClientClosed(connection: connection),
+    ),
+    RegistrationCloseFailed(=next, error) => ServerFailed(
+      server: Server(reactor: next, listener: listener, clients: clients),
+      error: NetworkError(error: error),
+    ),
+  }
+}

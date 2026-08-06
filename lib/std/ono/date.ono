@@ -24,7 +24,7 @@ export type ParseError = ParseError(message: String)
 
 // ── Host boundary ──────────────────────────────────────────────────────
 
-extern "./date_shim.mjs" {
+extern "rt:ono/date" {
   function nowMs as rawNowMs(unused: Int): Int
   function parse as rawParse(of: String): Result<Int, ParseError>
   function utc as rawUtc(parts: Components): Int

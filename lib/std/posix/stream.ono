@@ -2,7 +2,7 @@
 // Handles are linear and opaque: transfer, close, or return each exactly once.
 
 import { type Bytes } from "ono:bytes"
-import { type SystemError, InvalidInput } from "posix:system"
+import { type SystemError, SystemError, InvalidInput } from "posix:system"
 
 /// Erased runtime representation of an OS stream capability. The POSIX ABI
 /// may use an integer descriptor without making integers stream authority.

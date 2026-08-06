@@ -18,7 +18,7 @@ language = "Ono"
 # then pins its exact revision for Install Dev Extension.
 [grammars.ono]
 repository = "file:///Users/raeesbhatti/Projects/Ono/zed-extension/grammars/ono-src"
-rev = "b363ba9974870e7c5288e655673ef1b6bed1833b"
+rev = "c673ed8ebbe4573d7eeeb15ff8bfcfe17b701df7"
 
 # Future publish (remote grammar once tree-sitter-ono is published):
 # [grammars.ono]

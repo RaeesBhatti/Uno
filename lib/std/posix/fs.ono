@@ -52,6 +52,30 @@ extern "rt:posix/fs" {
     path: Path,
     maximumBytes: Int,
   ): Result<Bytes, SystemError>
+  function readBytesBeneath as rawReadBytesBeneath(
+    root: Path,
+    relative: Path,
+    maximumBytes: Int,
+  ): Result<Bytes, SystemError>
+  function readBytesRangeBeneath as rawReadBytesRangeBeneath(
+    root: Path,
+    relative: Path,
+    offset: Int,
+    maximumBytes: Int,
+  ): Result<Bytes, SystemError>
+  function writeBytesBeneath as rawWriteBytesBeneath(
+    root: Path,
+    relative: Path,
+    contents: Bytes,
+  ): Result<Written, SystemError>
+  function createDirectoryBeneath as rawCreateDirectoryBeneath(
+    root: Path,
+    relative: Path,
+  ): Result<Written, SystemError>
+  function removeEmptyDirectoryBeneath as rawRemoveEmptyDirectoryBeneath(
+    root: Path,
+    relative: Path,
+  ): Result<Written, SystemError>
   function readTextBounded as rawReadTextBounded(
     path: Path,
     maximumBytes: Int,
@@ -121,6 +145,76 @@ export function close(file: =File): Result<Closed, SystemError> {
 /// bound. This is the convenient API; streaming handles remain the robust API.
 export function readBytesBounded(path: Path, maximumBytes: Int): Result<Bytes, SystemError> {
   return rawReadBytesBounded(path, maximumBytes)
+}
+
+/// Read a regular file relative to `root` without following symlinks in any
+/// path component. The host traverses with descriptor-relative opens, so a
+/// rename cannot turn source validation into a time-of-check/time-of-use
+/// escape. `relative` must be non-empty, relative, and contain no `.`/`..`.
+export function readBytesBeneath(
+  root: Path,
+  relative: Path,
+  maximumBytes: Int,
+): Result<Bytes, SystemError> {
+  return rawReadBytesBeneath(
+    root: root,
+    relative: relative,
+    maximumBytes: maximumBytes,
+  )
+}
+
+/// Read at most `maximumBytes` from `offset` in a regular workspace-relative
+/// file without following symlinks. Unlike a whole-file read, the file itself
+/// may be larger than the 64 MiB per-operation memory bound.
+export function readBytesRangeBeneath(
+  root: Path,
+  relative: Path,
+  offset: Int,
+  maximumBytes: Int,
+): Result<Bytes, SystemError> {
+  return rawReadBytesRangeBeneath(
+    root: root,
+    relative: relative,
+    offset: offset,
+    maximumBytes: maximumBytes,
+  )
+}
+
+/// Atomically replace a regular file relative to `root` without following
+/// symlinks in any parent component. The host writes a uniquely named file in
+/// the destination directory, flushes it, and renames it into place, so a
+/// failed write cannot leave a partially updated destination. `relative` must
+/// be non-empty, relative, and contain no `.`/`..`; contents are limited to
+/// 64 MiB. Existing non-regular destinations are rejected.
+export function writeBytesBeneath(
+  root: Path,
+  relative: Path,
+  contents: Bytes,
+): Result<Written, SystemError> {
+  return rawWriteBytesBeneath(
+    root: root,
+    relative: relative,
+    contents: contents,
+  )
+}
+
+/// Create one owner-only directory directly beneath an already trusted root.
+/// The child must be a single relative component and creation is exclusive;
+/// an existing path is an error rather than an implicit reuse of old state.
+export function createDirectoryBeneath(
+  root: Path,
+  relative: Path,
+): Result<Written, SystemError> {
+  return rawCreateDirectoryBeneath(root: root, relative: relative)
+}
+
+/// Remove an empty directory created directly beneath `root`, without
+/// following symlinks. Non-empty directories fail explicitly.
+export function removeEmptyDirectoryBeneath(
+  root: Path,
+  relative: Path,
+): Result<Written, SystemError> {
+  return rawRemoveEmptyDirectoryBeneath(root: root, relative: relative)
 }
 
 /// Bounded whole-file read with strict UTF-8 validation.

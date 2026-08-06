@@ -17,6 +17,8 @@ pass/linear_noncapturing_lambda.ono pass
 pass/linear_reordered_arguments.ono pass
 pass/linear_reordered_constructor.ono pass
 pass/linear_function_field.ono pass
+pass/linear_recursive_collection.ono pass
+pass/imported_nominal_identity.ono pass
 fail/unbound.ono fail
 fail/return_type.ono fail
 fail/exhaust_bool.ono fail
@@ -60,3 +62,9 @@ fail/linear_guard_consume.ono fail
 fail/linear_projection.ono fail
 fail/linear_list_literal.ono fail
 fail/linear_subset.ono fail
+fail/ui_list_children.ono fail
+fail/pattern_wrong_adt.ono fail
+fail/imported_generic_wrong_adt.ono fail
+fail/imported_match_nominal_mismatch.ono fail
+fail/generic_argument_consistency.ono fail
+fail/type_only_import_value.ono fail

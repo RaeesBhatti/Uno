@@ -3,11 +3,92 @@
 
 import "ono:string"
 import "ono:int"
+import "ono:bytes"
+import "ono:list"
 import "file:./url/percent.ono" as percent
+
+export type FormError = FormError(message: String)
 
 /// Decode one form-urlencoded component (e.g. value after '=').
 export function decodeComponent(s: String): String {
   return decodeGo(s: s, i: 0, acc: "")
+}
+
+/// Decode a form component as UTF-8 and reject malformed percent escapes.
+/// Request boundaries should use this operation; `decodeComponent` remains a
+/// permissive compatibility helper for existing callers.
+export function decodeComponentStrict(s: String): Result<String, FormError> {
+  return match decodeBytes(s: s, i: 0, reverse: []) {
+    Err(error) => Err(error),
+    Ok(reverse) => match bytes.toUtf8(of: bytes.fromIntList(of: list.reverse(of: reverse))) {
+      None => Err(FormError(message: "percent escapes are not valid UTF-8")),
+      Some(value) => Ok(value),
+    },
+  }
+}
+
+function decodeBytes(
+  s: String,
+  i: Int,
+  reverse: List<Int>,
+): Result<List<Int>, FormError> {
+  let len = string.length(of: s)
+  if (i >= len) {
+    return Ok(reverse)
+  }
+  let next = try formIndex(result: i + 1)
+  let ch = string.slice(of: s, from: i, to: next)
+  if (ch == "+") {
+    return decodeBytes(s: s, i: next, reverse: list.prepend(item: 32, onto: reverse))
+  }
+  if (ch == "%") {
+    let after = try formIndex(result: i + 3)
+    if (after > len) {
+      return Err(FormError(message: "incomplete percent escape"))
+    }
+    let firstAt = try formIndex(result: i + 1)
+    let secondAt = try formIndex(result: i + 2)
+    let first = string.slice(of: s, from: firstAt, to: secondAt)
+    let second = string.slice(of: s, from: secondAt, to: after)
+    return match percent.hexDigitValue(ch: first) {
+      None => Err(FormError(message: "invalid percent escape")),
+      Some(high) => match percent.hexDigitValue(ch: second) {
+        None => Err(FormError(message: "invalid percent escape")),
+        Some(low) => {
+          let scaled = try formIndex(result: high * 16)
+          let byte = try formIndex(result: scaled + low)
+          produce decodeBytes(
+            s: s,
+            i: after,
+            reverse: list.prepend(item: byte, onto: reverse),
+          )
+        },
+      },
+    }
+  }
+  let encoded = bytes.toIntList(of: bytes.fromUtf8(of: ch))
+  return decodeBytes(
+    s: s,
+    i: next,
+    reverse: prependForwardToReverse(values: encoded, reverse: reverse),
+  )
+}
+
+function formIndex(result: Result<Int, ArithError>): Result<Int, FormError> {
+  return match result {
+    Err(_) => Err(FormError(message: "form component index overflow")),
+    Ok(value) => Ok(value),
+  }
+}
+
+function prependForwardToReverse(values: List<Int>, reverse: List<Int>): List<Int> {
+  return match values {
+    [] => reverse,
+    [value, ...rest] => prependForwardToReverse(
+      values: rest,
+      reverse: list.prepend(item: value, onto: reverse),
+    ),
+  }
 }
 
 /// Encode one form-urlencoded component (encodeURIComponent-style).

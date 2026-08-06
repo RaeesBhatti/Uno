@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -12,8 +13,22 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <netdb.h>
+#include <arpa/inet.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <time.h>
+#include <dlfcn.h>
+#if defined(__APPLE__)
+#include <util.h>
+#else
+#include <pty.h>
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+#include <execinfo.h>
+#endif
 
 extern char **environ;
 
@@ -34,6 +49,13 @@ typedef struct OnoStr {
   struct OnoStr *intern_next;
   size_t offset;
 } OnoStr;
+#define ONO_TEXT_BUILDER_MAGIC UINT64_C(0x4f4e4f5442583031)
+typedef struct {
+  uint64_t magic;
+  char *bytes;
+  size_t length;
+  size_t capacity;
+} OnoTextBuilder;
 OnoVal ono_rt_eq(OnoVal a, OnoVal b);
 typedef struct OnoBox {
   OnoVal inner;
@@ -45,6 +67,7 @@ typedef enum {
   ONO_LIST_APPEND,
   ONO_LIST_SLICE,
 } OnoListKind;
+struct OnoListCacheEntry;
 typedef struct OnoList {
   int64_t len;
   struct OnoList *base;
@@ -56,7 +79,19 @@ typedef struct OnoList {
     int64_t offset;
   };
   OnoListKind kind;
+  /* Deep random access is cached only after repeated use and under a global
+   * budget. Derived arrays are evictable and never replace the persistent
+   * spine, so later compiler phases can reclaim the same cache budget. */
+  uint32_t deep_accesses;
+  struct OnoListCacheEntry *cache;
 } OnoList;
+typedef struct OnoListCacheEntry {
+  OnoList *owner;
+  OnoVal *items;
+  size_t bytes;
+  struct OnoListCacheEntry *newer;
+  struct OnoListCacheEntry *older;
+} OnoListCacheEntry;
 typedef struct OnoRecSchema {
   char *name;
   int64_t n;
@@ -94,6 +129,9 @@ static size_t ono_list_prepend_nodes = 0;
 static size_t ono_list_append_nodes = 0;
 static size_t ono_list_slice_nodes = 0;
 static size_t ono_list_flat_bytes = 0;
+static size_t ono_list_cache_bytes = 0;
+static OnoListCacheEntry *ono_list_cache_newest = NULL;
+static OnoListCacheEntry *ono_list_cache_oldest = NULL;
 static size_t ono_box_nodes = 0;
 static size_t ono_record_nodes = 0;
 static size_t ono_function_nodes = 0;
@@ -102,17 +140,7 @@ static OnoStr *ono_string_intern_cache[262144];
 static OnoRecSchema *ono_record_schema_cache[65536];
 static OnoAdt0Cache *ono_adt0_cache[4096];
 
-static void ono_heap_report(void) {
-  fprintf(stderr,
-          "ono runtime: heap used=%zu limit=%zu strings=%zu flat-string-bytes=%zu "
-          "lists=%zu flat-list-bytes=%zu boxes=%zu records=%zu functions=%zu\n",
-          ono_heap_used, ono_heap_limit, ono_string_nodes, ono_string_flat_bytes,
-          ono_list_nodes, ono_list_flat_bytes, ono_box_nodes, ono_record_nodes,
-          ono_function_nodes);
-  fprintf(stderr,
-          "ono runtime: list nodes: arrays=%zu prepends=%zu appends=%zu slices=%zu\n",
-          ono_list_array_nodes, ono_list_prepend_nodes, ono_list_append_nodes,
-          ono_list_slice_nodes);
+static void ono_heap_report_hot_record_schemas(void) {
   for (size_t bucket = 0; bucket < 65536; bucket++) {
     for (OnoRecSchema *schema = ono_record_schema_cache[bucket]; schema;
          schema = schema->next) {
@@ -122,6 +150,53 @@ static void ono_heap_report(void) {
       }
     }
   }
+}
+
+static void ono_list_cache_unlink(OnoListCacheEntry *entry) {
+  if (!entry) return;
+  if (entry->newer) entry->newer->older = entry->older;
+  else ono_list_cache_newest = entry->older;
+  if (entry->older) entry->older->newer = entry->newer;
+  else ono_list_cache_oldest = entry->newer;
+  entry->newer = NULL;
+  entry->older = NULL;
+}
+
+static void ono_list_cache_touch(OnoListCacheEntry *entry) {
+  if (!entry || entry == ono_list_cache_newest) return;
+  ono_list_cache_unlink(entry);
+  entry->older = ono_list_cache_newest;
+  if (ono_list_cache_newest) ono_list_cache_newest->newer = entry;
+  else ono_list_cache_oldest = entry;
+  ono_list_cache_newest = entry;
+}
+
+static void ono_list_cache_evict_oldest(void) {
+  OnoListCacheEntry *entry = ono_list_cache_oldest;
+  if (!entry) return;
+  ono_list_cache_unlink(entry);
+  if (entry->owner && entry->owner->cache == entry) entry->owner->cache = NULL;
+  if (entry->bytes > ono_list_cache_bytes) abort();
+  ono_list_cache_bytes -= entry->bytes;
+  free(entry->items);
+  free(entry);
+}
+
+static void ono_heap_report(void) {
+  size_t total_used = ono_heap_used > SIZE_MAX - ono_list_cache_bytes
+    ? SIZE_MAX : ono_heap_used + ono_list_cache_bytes;
+  fprintf(stderr,
+          "ono runtime: heap used=%zu limit=%zu strings=%zu flat-string-bytes=%zu "
+          "lists=%zu flat-list-bytes=%zu boxes=%zu records=%zu functions=%zu\n",
+          total_used, ono_heap_limit, ono_string_nodes, ono_string_flat_bytes,
+          ono_list_nodes, ono_list_flat_bytes, ono_box_nodes, ono_record_nodes,
+          ono_function_nodes);
+  fprintf(stderr,
+          "ono runtime: list nodes: arrays=%zu prepends=%zu appends=%zu slices=%zu "
+          "evictable-cache-bytes=%zu\n",
+          ono_list_array_nodes, ono_list_prepend_nodes, ono_list_append_nodes,
+          ono_list_slice_nodes, ono_list_cache_bytes);
+  ono_heap_report_hot_record_schemas();
 }
 
 static void ono_heap_configure(void) {
@@ -146,19 +221,29 @@ static void ono_heap_configure(void) {
 
 static void ono_heap_reserve(size_t bytes) {
   ono_heap_configure();
-  if (bytes > ono_heap_limit - ono_heap_used) {
+  while (ono_list_cache_oldest &&
+         (ono_heap_used > ono_heap_limit ||
+          ono_list_cache_bytes > ono_heap_limit - ono_heap_used ||
+          bytes > ono_heap_limit - ono_heap_used - ono_list_cache_bytes)) {
+    ono_list_cache_evict_oldest();
+  }
+  size_t total_used = ono_heap_used > SIZE_MAX - ono_list_cache_bytes
+    ? SIZE_MAX : ono_heap_used + ono_list_cache_bytes;
+  if (total_used > ono_heap_limit || bytes > ono_heap_limit - total_used) {
     fprintf(stderr,
             "ono runtime: heap limit exceeded (used=%zu request=%zu limit=%zu); "
             "possible non-progress loop, or set ONO_MAX_HEAP_BYTES explicitly\n"
             "ono runtime: allocations: strings=%zu flat-string-bytes=%zu "
             "lists=%zu flat-list-bytes=%zu boxes=%zu records=%zu functions=%zu\n",
-            ono_heap_used, bytes, ono_heap_limit, ono_string_nodes,
+            total_used, bytes, ono_heap_limit, ono_string_nodes,
             ono_string_flat_bytes, ono_list_nodes, ono_list_flat_bytes,
             ono_box_nodes, ono_record_nodes, ono_function_nodes);
     fprintf(stderr,
-            "ono runtime: list nodes: arrays=%zu prepends=%zu appends=%zu slices=%zu\n",
+            "ono runtime: list nodes: arrays=%zu prepends=%zu appends=%zu slices=%zu "
+            "evictable-cache-bytes=%zu\n",
             ono_list_array_nodes, ono_list_prepend_nodes,
-            ono_list_append_nodes, ono_list_slice_nodes);
+            ono_list_append_nodes, ono_list_slice_nodes, ono_list_cache_bytes);
+    ono_heap_report_hot_record_schemas();
     fflush(stderr);
     _Exit(70);
   }
@@ -504,37 +589,22 @@ static OnoList *ono_list_new_array(int64_t len) {
   return list;
 }
 
-/*
- * Copy a logical range without recursively materializing each parent. List
- * nodes have one base, so this walk remains iterative even for very long
- * prepend chains created by lexers and parsers.
- */
 static void ono_list_fill(OnoList *list, int64_t offset, int64_t count,
                           OnoVal *destination) {
   int64_t destination_offset = 0;
   while (count > 0) {
     if (!list || offset < 0 || count > list->len - offset) {
-      fprintf(stderr, "ono runtime: invalid persistent list range\n");
-      fflush(stderr);
-      _Exit(70);
-    }
-    if (list->kind == ONO_LIST_ARRAY) {
-      if (!list->items) {
-        fprintf(stderr, "ono runtime: list array has no storage\n");
-        fflush(stderr);
-        _Exit(70);
-      }
-      memcpy(destination + destination_offset, list->items + offset,
-             sizeof(OnoVal) * (size_t)count);
-      return;
+      ono_panic("invalid persistent list range");
     }
     switch (list->kind) {
       case ONO_LIST_ARRAY:
-        abort(); /* handled above */
+        if (!list->items) ono_panic("list array has no storage");
+        memcpy(destination + destination_offset, list->items + offset,
+               sizeof(OnoVal) * (size_t)count);
+        return;
       case ONO_LIST_PREPEND:
         if (offset == 0) {
-          destination[destination_offset] = list->item;
-          destination_offset++;
+          destination[destination_offset++] = list->item;
           count--;
         } else {
           offset--;
@@ -558,15 +628,50 @@ static void ono_list_fill(OnoList *list, int64_t offset, int64_t count,
   }
 }
 
-static OnoVal *ono_list_materialize(OnoList *list) {
-  if (!list || list->len == 0) return NULL;
+static OnoVal *ono_list_try_cache(OnoList *list) {
+  if (!list || list->len <= 0) return NULL;
   if (list->kind == ONO_LIST_ARRAY) return list->items;
-  OnoVal *items = ono_heap_calloc((size_t)list->len, sizeof(OnoVal));
-  ono_list_flat_bytes += (size_t)list->len * sizeof(OnoVal);
+  if (list->cache) {
+    ono_list_cache_touch(list->cache);
+    return list->cache->items;
+  }
+  ono_heap_configure();
+  size_t length = (size_t)list->len;
+  if (length > SIZE_MAX / sizeof(OnoVal)) return NULL;
+  size_t item_bytes = length * sizeof(OnoVal);
+  if (item_bytes > SIZE_MAX - sizeof(OnoListCacheEntry)) return NULL;
+  size_t bytes = item_bytes + sizeof(OnoListCacheEntry);
+  size_t budget = ono_heap_limit / 8;
+  if (budget > 128u * 1024u * 1024u) budget = 128u * 1024u * 1024u;
+  if (bytes > budget || ono_heap_used > ono_heap_limit ||
+      bytes > ono_heap_limit - ono_heap_used) return NULL;
+  while (ono_list_cache_oldest &&
+         (ono_list_cache_bytes > budget - bytes ||
+          ono_list_cache_bytes > ono_heap_limit - ono_heap_used - bytes)) {
+    ono_list_cache_evict_oldest();
+  }
+  if (ono_list_cache_bytes > budget - bytes ||
+      ono_list_cache_bytes > ono_heap_limit - ono_heap_used - bytes) return NULL;
+  OnoVal *items = malloc(item_bytes);
+  if (!items) return NULL;
+  OnoListCacheEntry *entry = malloc(sizeof(OnoListCacheEntry));
+  if (!entry) {
+    free(items);
+    return NULL;
+  }
   ono_list_fill(list, 0, list->len, items);
-  list->kind = ONO_LIST_ARRAY;
-  list->base = NULL;
-  list->items = items;
+  *entry = (OnoListCacheEntry){
+    .owner = list,
+    .items = items,
+    .bytes = bytes,
+    .newer = NULL,
+    .older = ono_list_cache_newest,
+  };
+  if (ono_list_cache_newest) ono_list_cache_newest->newer = entry;
+  else ono_list_cache_oldest = entry;
+  ono_list_cache_newest = entry;
+  list->cache = entry;
+  ono_list_cache_bytes += bytes;
   return items;
 }
 
@@ -642,7 +747,126 @@ OnoVal ono_v_str(const char *s, int64_t len) {
   return ono_string_value(string);
 }
 
+/* Compiler-private mutable text accumulator. Generated application code never
+ * sees this ABI. The self-hosted LLVM emitter otherwise creates one immortal
+ * concat node and one twelve-field EmitSt record for every emitted IR line.
+ * Capacity growth is charged to the ordinary bounded arena even though the
+ * backing allocation uses realloc, so ONO_MAX_HEAP_BYTES remains authoritative.
+ */
+static OnoTextBuilder *ono_compiler_text_builder(OnoVal value) {
+  OnoTextBuilder *builder = (OnoTextBuilder *)(uintptr_t)ono_as_int(value);
+  if (!builder || builder->magic != ONO_TEXT_BUILDER_MAGIC) {
+    ono_panic("invalid compiler text builder");
+  }
+  return builder;
+}
+
+static void ono_compiler_text_builder_reserve(OnoTextBuilder *builder,
+                                               size_t needed) {
+  if (needed <= builder->capacity) return;
+  size_t capacity = builder->capacity == 0 ? 4096 : builder->capacity;
+  while (capacity < needed) {
+    if (capacity > SIZE_MAX / 2) ono_panic("compiler text builder overflow");
+    capacity *= 2;
+  }
+  ono_heap_reserve(capacity - builder->capacity);
+  char *next = realloc(builder->bytes, capacity);
+  if (!next) abort();
+  builder->bytes = next;
+  builder->capacity = capacity;
+}
+
+OnoVal ono_compiler_text_builder_create(OnoVal unused) {
+  (void)unused;
+  OnoTextBuilder *builder = ono_heap_calloc(1, sizeof(OnoTextBuilder));
+  builder->magic = ONO_TEXT_BUILDER_MAGIC;
+  return ono_v_int((int64_t)(uintptr_t)builder);
+}
+
+OnoVal ono_compiler_text_builder_append(OnoVal builder_value, OnoVal text) {
+  OnoTextBuilder *builder = ono_compiler_text_builder(builder_value);
+  size_t length = (size_t)ono_string_len(text);
+  if (length > SIZE_MAX - builder->length - 1) {
+    ono_panic("compiler text builder overflow");
+  }
+  size_t next_length = builder->length + length;
+  ono_compiler_text_builder_reserve(builder, next_length + 1);
+  if (length > 0) {
+    memcpy(builder->bytes + builder->length, ono_as_cstr(text), length);
+  }
+  builder->length = next_length;
+  builder->bytes[builder->length] = '\0';
+  return builder_value;
+}
+
+OnoVal ono_compiler_text_builder_insert(OnoVal builder_value, OnoVal at_value,
+                                         OnoVal text) {
+  OnoTextBuilder *builder = ono_compiler_text_builder(builder_value);
+  int64_t at_raw = ono_as_int(at_value);
+  size_t length = (size_t)ono_string_len(text);
+  if (at_raw < 0 || (uint64_t)at_raw > builder->length) {
+    ono_panic("compiler text builder insertion outside bounds");
+  }
+  if (length > SIZE_MAX - builder->length - 1) {
+    ono_panic("compiler text builder overflow");
+  }
+  size_t at = (size_t)at_raw;
+  size_t next_length = builder->length + length;
+  ono_compiler_text_builder_reserve(builder, next_length + 1);
+  memmove(builder->bytes + at + length, builder->bytes + at,
+          builder->length - at + 1);
+  if (length > 0) memcpy(builder->bytes + at, ono_as_cstr(text), length);
+  builder->length = next_length;
+  return builder_value;
+}
+
+OnoVal ono_compiler_text_builder_length(OnoVal builder_value) {
+  OnoTextBuilder *builder = ono_compiler_text_builder(builder_value);
+  if (builder->length > INT64_MAX) ono_panic("compiler text builder too large");
+  return ono_v_int((int64_t)builder->length);
+}
+
+OnoVal ono_compiler_text_builder_finish(OnoVal builder_value) {
+  OnoTextBuilder *builder = ono_compiler_text_builder(builder_value);
+  OnoVal result = ono_v_str(builder->bytes, (int64_t)builder->length);
+  builder->magic = 0;
+  free(builder->bytes);
+  builder->bytes = NULL;
+  builder->length = 0;
+  builder->capacity = 0;
+  return result;
+}
+
+static bool ono_is_wrapper_tag(int64_t tag) {
+  int64_t outer = tag & INT64_C(0xff);
+  return tag >= 0 && (outer == ONO_TAG_SOME || outer == ONO_TAG_OK ||
+                      outer == ONO_TAG_ERR);
+}
+
+static int64_t ono_outer_tag(OnoVal value) {
+  return ono_is_wrapper_tag(value.tag) ? value.tag & INT64_C(0xff) : value.tag;
+}
+
+static OnoVal ono_wrapper_inner(OnoVal value) {
+  if (!ono_is_wrapper_tag(value.tag)) {
+    ono_panic("value is not an Option or Result wrapper");
+  }
+  if (value.tag > INT64_C(0xff)) {
+    return (OnoVal){(value.tag >> 8) - 1, value.payload};
+  }
+  OnoBox *box = (OnoBox *)(uintptr_t)value.payload;
+  if (!box) ono_panic("wrapper contains an invalid payload");
+  return box->inner;
+}
+
 static OnoVal box_inner(int64_t tag, OnoVal inner) {
+  /* A wrapper has enough spare tag bits to carry the complete non-negative tag
+   * of its immutable inner OnoVal. This includes offset list views and several
+   * nested Result/Option layers; only values whose encoded tag would overflow
+   * retain the boxed representation. */
+  if (inner.tag >= 0 && inner.tag <= (INT64_MAX >> 8) - 1) {
+    return (OnoVal){tag | ((inner.tag + 1) << 8), inner.payload};
+  }
   uint64_t hash = (uint64_t)inner.tag * UINT64_C(0x9e3779b97f4a7c15);
   hash ^= (uint64_t)inner.payload + UINT64_C(0x9e3779b97f4a7c15) +
       (hash << 6) + (hash >> 2);
@@ -666,17 +890,21 @@ OnoVal ono_v_some(OnoVal inner) { return box_inner(ONO_TAG_SOME, inner); }
 OnoVal ono_v_ok(OnoVal inner) { return box_inner(ONO_TAG_OK, inner); }
 OnoVal ono_v_err(OnoVal inner) { return box_inner(ONO_TAG_ERR, inner); }
 
-bool ono_option_is_some(OnoVal value) { return value.tag == ONO_TAG_SOME; }
+bool ono_option_is_some(OnoVal value) {
+  return ono_outer_tag(value) == ONO_TAG_SOME;
+}
 
 OnoVal ono_option_unwrap(OnoVal value) {
-  if (value.tag != ONO_TAG_SOME) ono_panic("Option unwrap requires Some");
-  OnoBox *box = (OnoBox *)(uintptr_t)value.payload;
-  if (!box) ono_panic("Some contains an invalid payload");
-  return box->inner;
+  if (ono_outer_tag(value) != ONO_TAG_SOME) {
+    ono_panic("Option unwrap requires Some");
+  }
+  return ono_wrapper_inner(value);
 }
 
 OnoVal ono_option_flatten(OnoVal value) {
-  if (value.tag == ONO_TAG_SOME || value.tag == ONO_TAG_NONE) return value;
+  if (ono_outer_tag(value) == ONO_TAG_SOME || value.tag == ONO_TAG_NONE) {
+    return value;
+  }
   return ono_v_some(value);
 }
 
@@ -1036,6 +1264,21 @@ OnoVal ono_string_slice(OnoVal s, OnoVal from, OnoVal to) {
   }
   return ono_string_value(slice);
 }
+OnoVal ono_string_contains(OnoVal s, OnoVal substring) {
+  size_t source_length = (size_t)ono_string_len(s);
+  size_t substring_length = (size_t)ono_string_len(substring);
+  if (substring_length == 0) return ono_v_bool(true);
+  if (substring_length > source_length) return ono_v_bool(false);
+  const unsigned char *source = (const unsigned char *)ono_as_cstr(s);
+  const unsigned char *wanted = (const unsigned char *)ono_as_cstr(substring);
+  size_t last = source_length - substring_length;
+  for (size_t at = 0; at <= last; at++) {
+    if (memcmp(source + at, wanted, substring_length) == 0) {
+      return ono_v_bool(true);
+    }
+  }
+  return ono_v_bool(false);
+}
 OnoVal ono_string_compare(OnoVal a, OnoVal b) {
   int c = strcmp(ono_as_cstr(a), ono_as_cstr(b));
   if (c < 0) return ono_v_adt0("Less");
@@ -1070,6 +1313,99 @@ OnoVal ono_int_fromString(OnoVal s) {
   return ono_v_ok(ono_v_int((int64_t)v));
 }
 
+/*
+ * Format a finite IEEE-754 double using the same decimal layout thresholds as
+ * ECMAScript Number::toString/JSON.stringify. For each possible significant
+ * digit count, libc supplies the correctly rounded scientific candidate; the
+ * first candidate that round-trips to the original bits is the shortest one.
+ * We then lay those digits out without an exponent for 1e-6..1e20, matching
+ * the web target. This keeps Float.toString and JSON numeric wires identical
+ * without allocating intermediate runtime values.
+ */
+static int ono_format_finite_float(double value, char output[64]) {
+  if (!isfinite(value)) return -1;
+  if (value == 0.0) {
+    output[0] = '0';
+    output[1] = '\0';
+    return 1;
+  }
+
+  bool negative = signbit(value);
+  double magnitude = negative ? -value : value;
+  char scientific[64];
+  int significant = 17;
+  for (int digits = 1; digits <= 17; digits++) {
+    int written = snprintf(scientific, sizeof scientific, "%.*e", digits - 1,
+                           magnitude);
+    if (written <= 0 || (size_t)written >= sizeof scientific) return -1;
+    char *end = NULL;
+    double parsed = strtod(scientific, &end);
+    if (end && *end == '\0' && float_to_bits(parsed) == float_to_bits(magnitude)) {
+      significant = digits;
+      break;
+    }
+  }
+
+  int written = snprintf(scientific, sizeof scientific, "%.*e", significant - 1,
+                         magnitude);
+  if (written <= 0 || (size_t)written >= sizeof scientific) return -1;
+  char *exponent_at = strchr(scientific, 'e');
+  if (!exponent_at) return -1;
+  char *exponent_end = NULL;
+  long exponent = strtol(exponent_at + 1, &exponent_end, 10);
+  if (!exponent_end || *exponent_end != '\0' || exponent < -400 || exponent > 400)
+    return -1;
+
+  char digits[18];
+  int digit_count = 0;
+  for (char *cursor = scientific; cursor < exponent_at; cursor++) {
+    if (*cursor >= '0' && *cursor <= '9') digits[digit_count++] = *cursor;
+  }
+  if (digit_count != significant) return -1;
+
+  int at = 0;
+  if (negative) output[at++] = '-';
+  long decimal_position = exponent + 1;
+  if (decimal_position > 0 && decimal_position <= 21) {
+    if (decimal_position >= digit_count) {
+      for (int i = 0; i < digit_count; i++) output[at++] = digits[i];
+      for (long i = digit_count; i < decimal_position; i++) output[at++] = '0';
+    } else {
+      for (long i = 0; i < decimal_position; i++) output[at++] = digits[i];
+      output[at++] = '.';
+      for (int i = (int)decimal_position; i < digit_count; i++)
+        output[at++] = digits[i];
+    }
+  } else if (decimal_position <= 0 && decimal_position > -6) {
+    output[at++] = '0';
+    output[at++] = '.';
+    for (long i = 0; i < -decimal_position; i++) output[at++] = '0';
+    for (int i = 0; i < digit_count; i++) output[at++] = digits[i];
+  } else {
+    output[at++] = digits[0];
+    if (digit_count > 1) {
+      output[at++] = '.';
+      for (int i = 1; i < digit_count; i++) output[at++] = digits[i];
+    }
+    output[at++] = 'e';
+    if (exponent >= 0) output[at++] = '+';
+    int exponent_written = snprintf(output + at, 64 - (size_t)at, "%ld", exponent);
+    if (exponent_written <= 0 || exponent_written >= 64 - at) return -1;
+    at += exponent_written;
+  }
+  if (at >= 64) return -1;
+  output[at] = '\0';
+  return at;
+}
+
+OnoVal ono_float_toString(OnoVal value) {
+  if (value.tag != ONO_TAG_FLOAT) ono_panic("Float.toString expected Float");
+  char output[64];
+  int length = ono_format_finite_float(ono_as_float(value), output);
+  if (length < 0) ono_panic("non-finite Float invariant");
+  return ono_v_str(output, length);
+}
+
 OnoVal ono_float_literalIsFinite(OnoVal text) {
   const char *source = ono_as_cstr(text);
   char *end = NULL;
@@ -1079,6 +1415,11 @@ OnoVal ono_float_literalIsFinite(OnoVal text) {
 
 void ono_panic(const char *msg) {
   fprintf(stderr, "ono panic: %s\n", msg ? msg : "(null)");
+#if defined(__APPLE__) || defined(__linux__)
+  void *frames[32];
+  int frame_count = backtrace(frames, 32);
+  backtrace_symbols_fd(frames, frame_count, STDERR_FILENO);
+#endif
   abort();
 }
 
@@ -1092,6 +1433,11 @@ void ono_panic_match(OnoVal value) {
     }
   }
   fprintf(stderr, ")\n");
+#if defined(__APPLE__) || defined(__linux__)
+  void *frames[32];
+  int frame_count = backtrace(frames, 32);
+  backtrace_symbols_fd(frames, frame_count, STDERR_FILENO);
+#endif
   abort();
 }
 
@@ -1102,10 +1448,10 @@ void ono_panic_val(OnoVal value) {
 }
 
 OnoVal ono_field(OnoVal base, const char *name) {
-  if (base.tag == ONO_TAG_SOME || base.tag == ONO_TAG_OK || base.tag == ONO_TAG_ERR) {
+  int64_t outer = ono_outer_tag(base);
+  if (outer == ONO_TAG_SOME || outer == ONO_TAG_OK || outer == ONO_TAG_ERR) {
     if (name && strcmp(name, "value") == 0) {
-      OnoBox *b = (OnoBox *)(uintptr_t)base.payload;
-      return b ? b->inner : ono_v_none();
+      return ono_wrapper_inner(base);
     }
   }
   if (base.tag == ONO_TAG_ADT || base.tag == ONO_TAG_REC) {
@@ -1122,7 +1468,9 @@ OnoVal ono_field(OnoVal base, const char *name) {
 
 OnoVal ono_optional_field(OnoVal option, const char *name) {
   if (option.tag == ONO_TAG_NONE) return ono_v_none();
-  if (option.tag != ONO_TAG_SOME) ono_panic("?. requires an Option value");
+  if (ono_outer_tag(option) != ONO_TAG_SOME) {
+    ono_panic("?. requires an Option value");
+  }
   OnoVal payload = ono_option_unwrap(option);
   return ono_option_flatten(ono_field(payload, name));
 }
@@ -1167,12 +1515,49 @@ OnoVal ono_list_get(OnoVal list, int64_t i) {
   OnoList *L = (OnoList *)(uintptr_t)list.payload;
   int64_t offset = ono_list_value_offset(list);
   if (!L || i < 0 || offset > L->len || i >= L->len - offset) return ono_v_none();
-#if !ONO_OFFSET_LIST_VIEWS
-  if (L->kind == ONO_LIST_SLICE) {
-    return ono_list_get(ono_list_value(L->base), L->offset + i);
+  int64_t at = offset + i;
+  if (L->cache) {
+    ono_list_cache_touch(L->cache);
+    return L->cache->items[at];
   }
-#endif
-  return ono_list_materialize(L)[offset + i];
+  /* A suffix view's logical head can be deep inside its physical root. Test
+   * the physical index so recursive head/tail scans become O(n), not O(n²). */
+  if (L->kind != ONO_LIST_ARRAY && at != 0 && at != L->len - 1) {
+    if (L->deep_accesses < UINT32_MAX) L->deep_accesses++;
+    if (L->deep_accesses >= 2) {
+      OnoVal *cached = ono_list_try_cache(L);
+      if (cached) return cached[at];
+    }
+  }
+  /* Lookup walks the persistent spine without installing a flat cache. A
+   * cache on every historical prepend/append root retained O(n²) copies in
+   * long-lived compiler processes because Ono values currently have process
+   * lifetime. The walk is iterative and allocations stay O(1). */
+  while (L) {
+    if (at < 0 || at >= L->len) return ono_v_none();
+    if (L->cache) {
+      ono_list_cache_touch(L->cache);
+      return L->cache->items[at];
+    }
+    switch (L->kind) {
+      case ONO_LIST_ARRAY:
+        return L->items ? L->items[at] : ono_v_none();
+      case ONO_LIST_PREPEND:
+        if (at == 0) return L->item;
+        at--;
+        L = L->base;
+        break;
+      case ONO_LIST_APPEND:
+        if (at == L->len - 1) return L->item;
+        L = L->base;
+        break;
+      case ONO_LIST_SLICE:
+        at += L->offset;
+        L = L->base;
+        break;
+    }
+  }
+  return ono_v_none();
 }
 int64_t ono_list_len(OnoVal list) {
   if (!ono_val_is_list(list)) return 0;
@@ -1181,9 +1566,12 @@ int64_t ono_list_len(OnoVal list) {
   return L && offset <= L->len ? L->len - offset : 0;
 }
 
-/* Persistent nodes store a node pointer rather than an OnoVal. Materialize a
- * rare offset view before using it as such a base; the dominant parser path
- * only traverses views and never pays this copy. */
+/* Persistent nodes store a node pointer rather than an OnoVal. Preserve an
+ * offset view as one O(1) slice node when it becomes a prepend/append base.
+ * Materializing here made ordinary recursive `map`-shaped code quadratic:
+ * every `[head, ...tail]` step produced an offset view and rebuilding the
+ * result copied the complete remaining tail. On large module graphs that one
+ * mistake accounted for hundreds of MiB of duplicate flat-list arrays. */
 static OnoList *ono_list_node_for_base(OnoVal list) {
   if (!ono_val_is_list(list)) return &ono_empty_list;
   OnoList *source = (OnoList *)(uintptr_t)list.payload;
@@ -1191,9 +1579,10 @@ static OnoList *ono_list_node_for_base(OnoVal list) {
   if (!source || source->len == 0) return &ono_empty_list;
   if (offset == 0) return source;
   int64_t n = ono_list_len(list);
-  OnoList *copy = ono_list_new_array(n);
-  for (int64_t i = 0; i < n; i++) copy->items[i] = ono_list_get(list, i);
-  return copy;
+  OnoList *view = ono_list_new(ONO_LIST_SLICE, n);
+  view->base = source;
+  view->offset = offset;
+  return view;
 }
 OnoVal ono_list_prepend(OnoVal item, OnoVal onto) {
   int64_t n = ono_list_len(onto);
@@ -1419,7 +1808,8 @@ static void ono_inspect_value(OnoInspectBuf *out, OnoVal value, unsigned depth) 
     return;
   }
   char number[64];
-  switch (value.tag) {
+  int64_t inspected_tag = ono_outer_tag(value);
+  switch (inspected_tag) {
     case ONO_TAG_UNIT: ono_inspect_append(out, "void"); return;
     case ONO_TAG_INT:
       snprintf(number, sizeof number, "%lld", (long long)value.payload);
@@ -1437,12 +1827,11 @@ static void ono_inspect_value(OnoInspectBuf *out, OnoVal value, unsigned depth) 
     case ONO_TAG_SOME:
     case ONO_TAG_OK:
     case ONO_TAG_ERR: {
-      const char *name = value.tag == ONO_TAG_SOME ? "Some" :
-                         value.tag == ONO_TAG_OK ? "Ok" : "Err";
-      OnoBox *box = (OnoBox *)(uintptr_t)value.payload;
+      const char *name = inspected_tag == ONO_TAG_SOME ? "Some" :
+                         inspected_tag == ONO_TAG_OK ? "Ok" : "Err";
       ono_inspect_append(out, name);
       ono_inspect_append(out, "(");
-      ono_inspect_value(out, box ? box->inner : ono_v_none(), depth + 1);
+      ono_inspect_value(out, ono_wrapper_inner(value), depth + 1);
       ono_inspect_append(out, ")");
       return;
     }
@@ -1482,9 +1871,10 @@ OnoVal ono_inspect(OnoVal value) {
 bool ono_is_tag(OnoVal v, const char *name) {
   if (!name) return false;
   if (strcmp(name, "None") == 0) return v.tag == ONO_TAG_NONE;
-  if (strcmp(name, "Some") == 0) return v.tag == ONO_TAG_SOME;
-  if (strcmp(name, "Ok") == 0) return v.tag == ONO_TAG_OK;
-  if (strcmp(name, "Err") == 0) return v.tag == ONO_TAG_ERR;
+  int64_t outer = ono_outer_tag(v);
+  if (strcmp(name, "Some") == 0) return outer == ONO_TAG_SOME;
+  if (strcmp(name, "Ok") == 0) return outer == ONO_TAG_OK;
+  if (strcmp(name, "Err") == 0) return outer == ONO_TAG_ERR;
   if (v.tag == ONO_TAG_ADT || v.tag == ONO_TAG_REC) {
     OnoRec *r = (OnoRec *)(uintptr_t)v.payload;
     return r && r->schema->name && strcmp(r->schema->name, name) == 0;
@@ -1492,10 +1882,10 @@ bool ono_is_tag(OnoVal v, const char *name) {
   return false;
 }
 OnoVal ono_tag_arg(OnoVal v, int64_t i) {
-  if (v.tag == ONO_TAG_SOME || v.tag == ONO_TAG_OK || v.tag == ONO_TAG_ERR) {
+  int64_t outer = ono_outer_tag(v);
+  if (outer == ONO_TAG_SOME || outer == ONO_TAG_OK || outer == ONO_TAG_ERR) {
     if (i == 0) {
-      OnoBox *b = (OnoBox *)(uintptr_t)v.payload;
-      return b ? b->inner : ono_v_none();
+      return ono_wrapper_inner(v);
     }
     return ono_v_none();
   }
@@ -1587,6 +1977,12 @@ OnoVal ono_rt_eq(OnoVal a, OnoVal b) {
     }
     return ono_v_bool(true);
   }
+  int64_t outer_a = ono_outer_tag(a);
+  int64_t outer_b = ono_outer_tag(b);
+  if (outer_a != outer_b) return ono_v_bool(false);
+  if (ono_is_wrapper_tag(a.tag) || ono_is_wrapper_tag(b.tag)) {
+    return ono_rt_eq(ono_tag_arg(a, 0), ono_tag_arg(b, 0));
+  }
   if (a.tag != b.tag) return ono_v_bool(false);
   if (a.tag == ONO_TAG_INT || a.tag == ONO_TAG_BOOL) {
     return ono_v_bool(a.payload == b.payload);
@@ -1596,9 +1992,6 @@ OnoVal ono_rt_eq(OnoVal a, OnoVal b) {
   }
   if (a.tag == ONO_TAG_NONE || a.tag == ONO_TAG_UNIT) {
     return ono_v_bool(true);
-  }
-  if (a.tag == ONO_TAG_SOME || a.tag == ONO_TAG_OK || a.tag == ONO_TAG_ERR) {
-    return ono_rt_eq(ono_tag_arg(a, 0), ono_tag_arg(b, 0));
   }
   if (a.tag == ONO_TAG_ADT || a.tag == ONO_TAG_REC) {
     /* Nullary/same-name tags must compare by name, not allocation identity
@@ -1666,12 +2059,16 @@ void ono_eprint(OnoVal v) {
 }
 int ono_main_exit_code(OnoVal v) {
   if (v.tag == ONO_TAG_INT) return (int)v.payload;
-  if (v.tag == ONO_TAG_OK) {
-    OnoBox *b = (OnoBox *)(uintptr_t)v.payload;
-    if (b && b->inner.tag == ONO_TAG_INT) return (int)b->inner.payload;
+  if (ono_outer_tag(v) == ONO_TAG_OK) {
+    OnoVal inner = ono_wrapper_inner(v);
+    if (inner.tag == ONO_TAG_INT) return (int)inner.payload;
     return 0;
   }
-  if (v.tag == ONO_TAG_ERR) return 1;
+  if (ono_outer_tag(v) == ONO_TAG_ERR) {
+    OnoVal detail = ono_inspect(ono_wrapper_inner(v));
+    fprintf(stderr, "ono main returned Err: %s\n", ono_as_cstr(detail));
+    return 1;
+  }
   return 0;
 }
 
@@ -2018,6 +2415,17 @@ OnoVal ono_posix_path_current_directory(OnoVal unused) {
   return ono_v_ok(result);
 }
 
+OnoVal ono_posix_path_canonicalize(OnoVal path) {
+  OnoVal source = ono_path_string(path);
+  char *resolved = realpath(ono_as_cstr(source), NULL);
+  if (!resolved) {
+    return ono_system_errno_result("path.canonicalize", source, errno);
+  }
+  OnoVal result = ono_path_record(ono_v_str(resolved, (int64_t)strlen(resolved)));
+  free(resolved);
+  return ono_v_ok(result);
+}
+
 static OnoVal ono_file_handle(const char *constructor, int descriptor) {
   const char *keys[1] = {"descriptor"};
   OnoVal vals[1] = {ono_v_int(descriptor)};
@@ -2332,6 +2740,2097 @@ OnoVal ono_posix_stream_wait(OnoVal stream, OnoVal interest, OnoVal timeout) {
                    keys, vals, 2);
 }
 
+/* ── Bounded nonblocking TCP reactor ─────────────────────────────────── */
+
+typedef enum {
+  ONO_NET_FREE = 0,
+  ONO_NET_LISTENER,
+  ONO_NET_PENDING,
+  ONO_NET_CONNECTION,
+  ONO_NET_READ_CHANNEL,
+  ONO_NET_WRITE_CHANNEL,
+  ONO_NET_BACKGROUND,
+} OnoNetKind;
+
+typedef struct {
+  int descriptor;
+  uint32_t generation;
+  OnoNetKind kind;
+  short interest;
+  int64_t active_index;
+  void *owner;
+  void (*cancel_owner)(void *);
+} OnoNetSlot;
+
+typedef struct {
+  size_t capacity;
+  size_t active_count;
+  OnoNetSlot *slots;
+  int64_t *active_slots;
+  struct pollfd *poll_descriptors;
+} OnoNetReactor;
+
+static OnoVal ono_net_reactor_value(OnoNetReactor *reactor) {
+  const char *keys[1] = {"identity"};
+  OnoVal values[1] = {ono_v_int((int64_t)(uintptr_t)reactor)};
+  return ono_v_rec("Reactor", keys, values, 1);
+}
+
+static OnoNetReactor *ono_net_reactor(OnoVal value) {
+  return (OnoNetReactor *)(uintptr_t)ono_as_int(ono_field(value, "identity"));
+}
+
+static OnoVal ono_net_token(const char *constructor, OnoNetReactor *reactor,
+                            int64_t slot) {
+  const char *keys[3] = {"reactor", "registration", "generation"};
+  OnoVal values[3] = {
+    ono_v_int((int64_t)(uintptr_t)reactor),
+    ono_v_int(slot),
+    ono_v_int((int64_t)reactor->slots[slot].generation),
+  };
+  return ono_v_rec(constructor, keys, values, 3);
+}
+
+static OnoVal ono_net_error(const char *kind, const char *operation,
+                            int code, const char *message) {
+  return ono_system_error_value(kind, operation, ono_v_unit(), code, message);
+}
+
+static OnoVal ono_net_errno(const char *operation, int code) {
+  return ono_system_errno_value(operation, ono_v_unit(), code);
+}
+
+static OnoVal ono_net_step_error(const char *constructor, OnoVal reactor,
+                                 OnoVal error) {
+  const char *keys[2] = {"reactor", "error"};
+  OnoVal values[2] = {reactor, error};
+  return ono_v_rec(constructor, keys, values, 2);
+}
+
+static bool ono_net_token_slot(OnoNetReactor *reactor, OnoVal token,
+                               OnoNetKind expected, int64_t *slot_out) {
+  if (!reactor) return false;
+  if ((uintptr_t)ono_as_int(ono_field(token, "reactor")) != (uintptr_t)reactor) {
+    return false;
+  }
+  int64_t slot = ono_as_int(ono_field(token, "registration"));
+  int64_t generation = ono_as_int(ono_field(token, "generation"));
+  if (slot < 0 || (size_t)slot >= reactor->capacity) return false;
+  OnoNetSlot *candidate = &reactor->slots[slot];
+  if (candidate->kind != expected || candidate->generation != (uint32_t)generation) {
+    return false;
+  }
+  *slot_out = slot;
+  return true;
+}
+
+static int64_t ono_net_register(OnoNetReactor *reactor, int descriptor,
+                                OnoNetKind kind, short interest) {
+  if (reactor->active_count >= reactor->capacity) return -1;
+  for (size_t i = 0; i < reactor->capacity; i++) {
+    OnoNetSlot *slot = &reactor->slots[i];
+    if (slot->kind != ONO_NET_FREE) continue;
+    if (++slot->generation == 0) ++slot->generation;
+    slot->descriptor = descriptor;
+    slot->kind = kind;
+    slot->interest = interest;
+    slot->active_index = (int64_t)reactor->active_count;
+    slot->owner = NULL;
+    slot->cancel_owner = NULL;
+    reactor->active_slots[reactor->active_count++] = (int64_t)i;
+    return (int64_t)i;
+  }
+  return -1;
+}
+
+static void ono_net_unregister(OnoNetReactor *reactor, int64_t slot_index) {
+  OnoNetSlot *slot = &reactor->slots[slot_index];
+  size_t active_index = (size_t)slot->active_index;
+  size_t last_index = reactor->active_count - 1;
+  if (active_index != last_index) {
+    int64_t moved = reactor->active_slots[last_index];
+    reactor->active_slots[active_index] = moved;
+    reactor->slots[moved].active_index = (int64_t)active_index;
+  }
+  reactor->active_count--;
+  slot->descriptor = -1;
+  slot->kind = ONO_NET_FREE;
+  slot->interest = 0;
+  slot->active_index = -1;
+  slot->owner = NULL;
+  slot->cancel_owner = NULL;
+}
+
+static void ono_net_configure_descriptor(int descriptor) {
+  ono_stream_set_cloexec(descriptor);
+  ono_stream_set_nonblocking(descriptor);
+  ono_stream_disable_sigpipe(descriptor);
+}
+
+static int ono_net_open_bound(OnoVal address, int backlog, int *error_out) {
+  OnoVal host_value = ono_field(address, "host");
+  const char *host = ono_as_cstr(host_value);
+  int64_t port = ono_as_int(ono_field(address, "port"));
+  char service[6];
+  (void)snprintf(service, sizeof service, "%lld", (long long)port);
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_PASSIVE;
+  struct addrinfo *addresses = NULL;
+  int resolved = getaddrinfo(host[0] == '\0' ? NULL : host, service, &hints, &addresses);
+  if (resolved != 0) {
+    *error_out = EINVAL;
+    return -1;
+  }
+  int descriptor = -1;
+  int last_error = EADDRNOTAVAIL;
+  for (struct addrinfo *candidate = addresses; candidate; candidate = candidate->ai_next) {
+    descriptor = socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
+    if (descriptor < 0) {
+      last_error = errno;
+      continue;
+    }
+    int enabled = 1;
+    (void)setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof enabled);
+    if (candidate->ai_family == AF_INET6) {
+      int dual_stack = 0;
+      (void)setsockopt(descriptor, IPPROTO_IPV6, IPV6_V6ONLY,
+                       &dual_stack, sizeof dual_stack);
+    }
+    ono_net_configure_descriptor(descriptor);
+    if (bind(descriptor, candidate->ai_addr, candidate->ai_addrlen) == 0
+        && listen(descriptor, backlog) == 0) {
+      break;
+    }
+    last_error = errno;
+    (void)close(descriptor);
+    descriptor = -1;
+  }
+  freeaddrinfo(addresses);
+  *error_out = descriptor < 0 ? last_error : 0;
+  return descriptor;
+}
+
+OnoVal ono_posix_net_create(OnoVal capacity_value) {
+  int64_t capacity = ono_as_int(ono_field(capacity_value, "value"));
+  if (capacity < 1 || capacity > 65536) {
+    return ono_v_err(ono_net_error("InvalidInput", "net.create", EINVAL,
+                                   "capacity must be between 1 and 65536"));
+  }
+  OnoNetReactor *reactor = calloc(1, sizeof *reactor);
+  if (!reactor) {
+    return ono_v_err(ono_net_error("ResourceLimit", "net.create", ENOMEM,
+                                   "cannot allocate reactor"));
+  }
+  reactor->capacity = (size_t)capacity;
+  reactor->slots = calloc((size_t)capacity, sizeof *reactor->slots);
+  reactor->active_slots = malloc((size_t)capacity * sizeof *reactor->active_slots);
+  reactor->poll_descriptors = malloc((size_t)capacity * sizeof *reactor->poll_descriptors);
+  if (!reactor->slots || !reactor->active_slots || !reactor->poll_descriptors) {
+    free(reactor->poll_descriptors);
+    free(reactor->active_slots);
+    free(reactor->slots);
+    free(reactor);
+    return ono_v_err(ono_net_error("ResourceLimit", "net.create", ENOMEM,
+                                   "cannot allocate bounded reactor storage"));
+  }
+  for (int64_t i = 0; i < capacity; i++) {
+    reactor->slots[i].descriptor = -1;
+    reactor->slots[i].active_index = -1;
+  }
+  return ono_v_ok(ono_net_reactor_value(reactor));
+}
+
+OnoVal ono_posix_net_listen(OnoVal reactor_value, OnoVal address, OnoVal backlog_value) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int backlog = (int)ono_as_int(ono_field(backlog_value, "value"));
+  int error_code = 0;
+  int descriptor = ono_net_open_bound(address, backlog, &error_code);
+  if (descriptor < 0) {
+    return ono_net_step_error("ListenFailed", reactor_value,
+                              ono_net_errno("net.listen", error_code));
+  }
+  int64_t slot = ono_net_register(reactor, descriptor, ONO_NET_LISTENER, POLLIN);
+  if (slot < 0) {
+    (void)close(descriptor);
+    return ono_net_step_error(
+      "ListenFailed", reactor_value,
+      ono_net_error("ResourceLimit", "net.listen", 0, "reactor capacity exhausted"));
+  }
+  const char *keys[2] = {"reactor", "listener"};
+  OnoVal values[2] = {reactor_value, ono_net_token("Listener", reactor, slot)};
+  return ono_v_rec("Listening", keys, values, 2);
+}
+
+OnoVal ono_posix_net_connect(OnoVal reactor_value, OnoVal address) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  OnoVal host_value = ono_field(address, "host");
+  const char *host = ono_as_cstr(host_value);
+  int64_t port = ono_as_int(ono_field(address, "port"));
+  char service[6];
+  (void)snprintf(service, sizeof service, "%lld", (long long)port);
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo *addresses = NULL;
+  int resolved = getaddrinfo(host, service, &hints, &addresses);
+  if (resolved != 0) {
+    return ono_net_step_error(
+      "ConnectFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.connect", EINVAL, gai_strerror(resolved)));
+  }
+  int descriptor = -1;
+  int last_error = ECONNREFUSED;
+  bool connected = false;
+  for (struct addrinfo *candidate = addresses; candidate; candidate = candidate->ai_next) {
+    descriptor = socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
+    if (descriptor < 0) {
+      last_error = errno;
+      continue;
+    }
+    ono_net_configure_descriptor(descriptor);
+    if (connect(descriptor, candidate->ai_addr, candidate->ai_addrlen) == 0) {
+      connected = true;
+      break;
+    }
+    last_error = errno;
+    if (last_error == EINPROGRESS) break;
+    (void)close(descriptor);
+    descriptor = -1;
+  }
+  freeaddrinfo(addresses);
+  if (descriptor < 0) {
+    return ono_net_step_error("ConnectFailed", reactor_value,
+                              ono_net_errno("net.connect", last_error));
+  }
+  OnoNetKind kind = connected ? ONO_NET_CONNECTION : ONO_NET_PENDING;
+  short interest = connected ? POLLIN : POLLOUT;
+  int64_t slot = ono_net_register(reactor, descriptor, kind, interest);
+  if (slot < 0) {
+    (void)close(descriptor);
+    return ono_net_step_error(
+      "ConnectFailed", reactor_value,
+      ono_net_error("ResourceLimit", "net.connect", 0, "reactor capacity exhausted"));
+  }
+  const char *keys[2] = {"reactor", "connection"};
+  OnoVal values[2] = {
+    reactor_value,
+    ono_net_token(connected ? "Connection" : "PendingConnection", reactor, slot),
+  };
+  return ono_v_rec(connected ? "ConnectedImmediately" : "Connecting", keys, values, 2);
+}
+
+OnoVal ono_posix_net_finish_connect(OnoVal reactor_value, OnoVal token) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, token, ONO_NET_PENDING, &slot)) {
+    return ono_net_step_error(
+      "FinishConnectFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.finishConnect", EINVAL,
+                    "pending connection key is stale or belongs to another reactor"));
+  }
+  int socket_error = 0;
+  socklen_t length = sizeof socket_error;
+  if (getsockopt(reactor->slots[slot].descriptor, SOL_SOCKET, SO_ERROR,
+                 &socket_error, &length) != 0) {
+    socket_error = errno;
+  }
+  if (socket_error == EINPROGRESS || socket_error == EALREADY) {
+    const char *keys[2] = {"reactor", "connection"};
+    OnoVal values[2] = {reactor_value, token};
+    return ono_v_rec("ConnectStillPending", keys, values, 2);
+  }
+  if (socket_error != 0) {
+    (void)close(reactor->slots[slot].descriptor);
+    ono_net_unregister(reactor, slot);
+    return ono_net_step_error("FinishConnectFailed", reactor_value,
+                              ono_net_errno("net.finishConnect", socket_error));
+  }
+  reactor->slots[slot].kind = ONO_NET_CONNECTION;
+  reactor->slots[slot].interest = POLLIN;
+  const char *keys[2] = {"reactor", "connection"};
+  OnoVal values[2] = {
+    reactor_value,
+    ono_net_token("Connection", reactor, slot),
+  };
+  return ono_v_rec("Connected", keys, values, 2);
+}
+
+OnoVal ono_posix_net_wait(OnoVal reactor_value, OnoVal timeout_value) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t timeout = ono_as_int(ono_field(timeout_value, "milliseconds"));
+  if (!reactor || timeout < 0 || timeout > 86400000) {
+    return ono_net_step_error(
+      "WaitFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.wait", EINVAL,
+                    "invalid reactor or timeout"));
+  }
+  for (size_t i = 0; i < reactor->active_count; i++) {
+    int64_t slot = reactor->active_slots[i];
+    reactor->poll_descriptors[i].fd = reactor->slots[slot].descriptor;
+    reactor->poll_descriptors[i].events = reactor->slots[slot].interest;
+    reactor->poll_descriptors[i].revents = 0;
+  }
+  int result;
+  do {
+    result = poll(reactor->poll_descriptors, (nfds_t)reactor->active_count,
+                  (int)timeout);
+  } while (result < 0 && errno == EINTR);
+  if (result < 0) {
+    return ono_net_step_error("WaitFailed", reactor_value,
+                              ono_net_errno("net.wait", errno));
+  }
+  if (result == 0) {
+    const char *keys[1] = {"reactor"};
+    OnoVal values[1] = {reactor_value};
+    return ono_v_rec("WaitTimedOut", keys, values, 1);
+  }
+  for (size_t i = 0; i < reactor->active_count; i++) {
+    short revents = reactor->poll_descriptors[i].revents;
+    if (revents == 0) continue;
+    int64_t slot = reactor->active_slots[i];
+    OnoNetSlot *registration = &reactor->slots[slot];
+    OnoVal event;
+    if (registration->kind == ONO_NET_LISTENER) {
+      const char *keys[1] = {"listener"};
+      OnoVal values[1] = {ono_net_token("Listener", reactor, slot)};
+      event = ono_v_rec("ListenerReady", keys, values, 1);
+    } else if (registration->kind == ONO_NET_PENDING) {
+      const char *keys[1] = {"connection"};
+      OnoVal values[1] = {ono_net_token("PendingConnection", reactor, slot)};
+      event = ono_v_rec("PendingConnectionReady", keys, values, 1);
+    } else if (registration->kind == ONO_NET_CONNECTION) {
+      const char *keys[4] = {"connection", "readable", "writable", "closed"};
+      OnoVal values[4] = {
+        ono_net_token("Connection", reactor, slot),
+        ono_v_bool((revents & POLLIN) != 0),
+        ono_v_bool((revents & POLLOUT) != 0),
+        ono_v_bool((revents & (POLLHUP | POLLERR | POLLNVAL)) != 0),
+      };
+      event = ono_v_rec("ConnectionReady", keys, values, 4);
+    } else if (registration->kind == ONO_NET_READ_CHANNEL) {
+      const char *keys[2] = {"channel", "closed"};
+      OnoVal values[2] = {
+        ono_net_token("ReadChannel", reactor, slot),
+        ono_v_bool((revents & (POLLHUP | POLLERR | POLLNVAL)) != 0),
+      };
+      event = ono_v_rec("ReadChannelReady", keys, values, 2);
+    } else if (registration->kind == ONO_NET_WRITE_CHANNEL) {
+      const char *keys[2] = {"channel", "closed"};
+      OnoVal values[2] = {
+        ono_net_token("WriteChannel", reactor, slot),
+        ono_v_bool((revents & (POLLHUP | POLLERR | POLLNVAL)) != 0),
+      };
+      event = ono_v_rec("WriteChannelReady", keys, values, 2);
+    } else {
+      const char *keys[1] = {"task"};
+      OnoVal values[1] = {ono_net_token("BackgroundTask", reactor, slot)};
+      event = ono_v_rec("BackgroundReady", keys, values, 1);
+    }
+    const char *keys[2] = {"reactor", "event"};
+    OnoVal values[2] = {reactor_value, event};
+    return ono_v_rec("Ready", keys, values, 2);
+  }
+  return ono_net_step_error(
+    "WaitFailed", reactor_value,
+    ono_net_error("Other", "net.wait", 0, "poll returned without an event"));
+}
+
+OnoVal ono_posix_net_accept(OnoVal reactor_value, OnoVal listener) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t listener_slot = -1;
+  if (!ono_net_token_slot(reactor, listener, ONO_NET_LISTENER, &listener_slot)) {
+    return ono_net_step_error(
+      "AcceptFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.accept", EINVAL,
+                    "listener key is stale or belongs to another reactor"));
+  }
+  int descriptor;
+  do {
+    descriptor = accept(reactor->slots[listener_slot].descriptor, NULL, NULL);
+  } while (descriptor < 0 && errno == EINTR);
+  if (descriptor < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    const char *keys[1] = {"reactor"};
+    OnoVal values[1] = {reactor_value};
+    return ono_v_rec("AcceptWouldBlock", keys, values, 1);
+  }
+  if (descriptor < 0) {
+    return ono_net_step_error("AcceptFailed", reactor_value,
+                              ono_net_errno("net.accept", errno));
+  }
+  ono_net_configure_descriptor(descriptor);
+  int64_t slot = ono_net_register(reactor, descriptor, ONO_NET_CONNECTION, POLLIN);
+  if (slot < 0) {
+    (void)close(descriptor);
+    return ono_net_step_error(
+      "AcceptFailed", reactor_value,
+      ono_net_error("ResourceLimit", "net.accept", 0, "reactor capacity exhausted"));
+  }
+  const char *keys[2] = {"reactor", "connection"};
+  OnoVal values[2] = {reactor_value, ono_net_token("Connection", reactor, slot)};
+  return ono_v_rec("Accepted", keys, values, 2);
+}
+
+OnoVal ono_posix_net_local_port(OnoVal reactor_value, OnoVal listener) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, listener, ONO_NET_LISTENER, &slot)) {
+    return ono_net_step_error(
+      "LocalPortFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.localPort", EINVAL,
+                    "listener key is stale or belongs to another reactor"));
+  }
+  struct sockaddr_storage address;
+  socklen_t length = sizeof address;
+  if (getsockname(reactor->slots[slot].descriptor,
+                  (struct sockaddr *)&address, &length) != 0) {
+    return ono_net_step_error("LocalPortFailed", reactor_value,
+                              ono_net_errno("net.localPort", errno));
+  }
+  int port = address.ss_family == AF_INET
+    ? ntohs(((struct sockaddr_in *)&address)->sin_port)
+    : address.ss_family == AF_INET6
+      ? ntohs(((struct sockaddr_in6 *)&address)->sin6_port) : 0;
+  if (port == 0) {
+    return ono_net_step_error(
+      "LocalPortFailed", reactor_value,
+      ono_net_error("Other", "net.localPort", 0,
+                    "listener has an unsupported local address family"));
+  }
+  const char *keys[2] = {"reactor", "port"};
+  OnoVal values[2] = {reactor_value, ono_v_int(port)};
+  return ono_v_rec("LocalPort", keys, values, 2);
+}
+
+OnoVal ono_posix_net_read(OnoVal reactor_value, OnoVal connection,
+                          OnoVal maximum_bytes) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, connection, ONO_NET_CONNECTION, &slot)) {
+    return ono_net_step_error(
+      "ReadFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.read", EINVAL,
+                    "connection key is stale or belongs to another reactor"));
+  }
+  int64_t maximum = ono_as_int(maximum_bytes);
+  if (maximum < 1 || maximum > 64 * 1024 * 1024) {
+    return ono_net_step_error(
+      "ReadFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.read", EINVAL,
+                    "maximumBytes must be between 1 and 67108864"));
+  }
+  char *buffer = malloc((size_t)maximum);
+  if (!buffer) {
+    return ono_net_step_error(
+      "ReadFailed", reactor_value,
+      ono_net_error("ResourceLimit", "net.read", ENOMEM, "cannot allocate read buffer"));
+  }
+  ssize_t count;
+  do {
+    count = read(reactor->slots[slot].descriptor, buffer, (size_t)maximum);
+  } while (count < 0 && errno == EINTR);
+  if (count > 0) {
+    OnoVal bytes = ono_v_str(buffer, count);
+    free(buffer);
+    const char *keys[2] = {"reactor", "bytes"};
+    OnoVal values[2] = {reactor_value, bytes};
+    return ono_v_rec("ReadData", keys, values, 2);
+  }
+  free(buffer);
+  if (count == 0) {
+    const char *keys[1] = {"reactor"};
+    OnoVal values[1] = {reactor_value};
+    return ono_v_rec("ReadEnd", keys, values, 1);
+  }
+  if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    const char *keys[1] = {"reactor"};
+    OnoVal values[1] = {reactor_value};
+    return ono_v_rec("ReadWouldBlock", keys, values, 1);
+  }
+  return ono_net_step_error("ReadFailed", reactor_value,
+                            ono_net_errno("net.read", errno));
+}
+
+OnoVal ono_posix_net_write(OnoVal reactor_value, OnoVal connection, OnoVal contents) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, connection, ONO_NET_CONNECTION, &slot)) {
+    return ono_net_step_error(
+      "WriteFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.write", EINVAL,
+                    "connection key is stale or belongs to another reactor"));
+  }
+  ssize_t count;
+  do {
+#ifdef MSG_NOSIGNAL
+    count = send(reactor->slots[slot].descriptor, ono_as_cstr(contents),
+                 (size_t)ono_string_len(contents), MSG_NOSIGNAL);
+#else
+    count = write(reactor->slots[slot].descriptor, ono_as_cstr(contents),
+                  (size_t)ono_string_len(contents));
+#endif
+  } while (count < 0 && errno == EINTR);
+  if (count >= 0) {
+    const char *keys[2] = {"reactor", "bytesWritten"};
+    OnoVal values[2] = {reactor_value, ono_v_int(count)};
+    return ono_v_rec("WriteProgress", keys, values, 2);
+  }
+  if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    const char *keys[1] = {"reactor"};
+    OnoVal values[1] = {reactor_value};
+    return ono_v_rec("WriteWouldBlock", keys, values, 1);
+  }
+  return ono_net_step_error("WriteFailed", reactor_value,
+                            ono_net_errno("net.write", errno));
+}
+
+OnoVal ono_posix_net_watch(OnoVal reactor_value, OnoVal connection, OnoVal interest) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, connection, ONO_NET_CONNECTION, &slot)) {
+    return ono_net_step_error(
+      "WatchFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.watch", EINVAL,
+                    "connection key is stale or belongs to another reactor"));
+  }
+  reactor->slots[slot].interest = ono_is_tag(interest, "Paused") ? 0
+    : ono_is_tag(interest, "Readable") ? POLLIN
+    : ono_is_tag(interest, "Writable") ? POLLOUT : POLLIN | POLLOUT;
+  const char *keys[1] = {"reactor"};
+  OnoVal values[1] = {reactor_value};
+  return ono_v_rec("Watching", keys, values, 1);
+}
+
+static OnoVal ono_net_close_registration(OnoVal reactor_value, OnoVal token,
+                                         OnoNetKind expected, const char *operation) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, token, expected, &slot)) {
+    return ono_net_step_error(
+      "RegistrationCloseFailed", reactor_value,
+      ono_net_error("InvalidInput", operation, EINVAL,
+                    "registration key is stale or belongs to another reactor"));
+  }
+  int descriptor = reactor->slots[slot].descriptor;
+  ono_net_unregister(reactor, slot);
+  if (close(descriptor) != 0) {
+    return ono_net_step_error("RegistrationCloseFailed", reactor_value,
+                              ono_net_errno(operation, errno));
+  }
+  const char *keys[1] = {"reactor"};
+  OnoVal values[1] = {reactor_value};
+  return ono_v_rec("RegistrationClosed", keys, values, 1);
+}
+
+OnoVal ono_posix_net_close_listener(OnoVal reactor, OnoVal listener) {
+  return ono_net_close_registration(reactor, listener, ONO_NET_LISTENER,
+                                    "net.closeListener");
+}
+
+OnoVal ono_posix_net_close_pending(OnoVal reactor, OnoVal connection) {
+  return ono_net_close_registration(reactor, connection, ONO_NET_PENDING,
+                                    "net.closePending");
+}
+
+OnoVal ono_posix_net_close_connection(OnoVal reactor, OnoVal connection) {
+  return ono_net_close_registration(reactor, connection, ONO_NET_CONNECTION,
+                                    "net.closeConnection");
+}
+
+static OnoVal ono_net_adopt_stream(OnoVal reactor_value, OnoVal stream,
+                                   OnoNetKind kind, const char *token_name,
+                                   const char *success_name,
+                                   const char *failure_name,
+                                   const char *operation) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int descriptor = ono_stream_descriptor(stream);
+  if (!reactor || descriptor < 0) {
+    const char *keys[3] = {"reactor", "stream", "error"};
+    OnoVal values[3] = {
+      reactor_value, stream,
+      ono_net_error("InvalidInput", operation, EINVAL, "invalid reactor or stream"),
+    };
+    return ono_v_rec(failure_name, keys, values, 3);
+  }
+  ono_net_configure_descriptor(descriptor);
+  short interest = kind == ONO_NET_READ_CHANNEL ? POLLIN : 0;
+  int64_t slot = ono_net_register(reactor, descriptor, kind, interest);
+  if (slot < 0) {
+    const char *keys[3] = {"reactor", "stream", "error"};
+    OnoVal values[3] = {
+      reactor_value, stream,
+      ono_net_error("ResourceLimit", operation, 0, "reactor capacity exhausted"),
+    };
+    return ono_v_rec(failure_name, keys, values, 3);
+  }
+  const char *keys[2] = {"reactor", "channel"};
+  OnoVal values[2] = {reactor_value, ono_net_token(token_name, reactor, slot)};
+  return ono_v_rec(success_name, keys, values, 2);
+}
+
+OnoVal ono_posix_net_adopt_read(OnoVal reactor, OnoVal stream) {
+  return ono_net_adopt_stream(reactor, stream, ONO_NET_READ_CHANNEL,
+                              "ReadChannel", "ReadChannelAdopted",
+                              "ReadChannelAdoptFailed", "net.adoptRead");
+}
+
+OnoVal ono_posix_net_adopt_write(OnoVal reactor, OnoVal stream) {
+  return ono_net_adopt_stream(reactor, stream, ONO_NET_WRITE_CHANNEL,
+                              "WriteChannel", "WriteChannelAdopted",
+                              "WriteChannelAdoptFailed", "net.adoptWrite");
+}
+
+OnoVal ono_posix_net_read_channel(OnoVal reactor_value, OnoVal channel,
+                                  OnoVal maximum_bytes) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, channel, ONO_NET_READ_CHANNEL, &slot)) {
+    return ono_net_step_error(
+      "ChannelReadFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.readChannel", EINVAL,
+                    "read channel key is stale or belongs to another reactor"));
+  }
+  int64_t maximum = ono_as_int(maximum_bytes);
+  if (maximum < 1 || maximum > 64 * 1024 * 1024) {
+    return ono_net_step_error(
+      "ChannelReadFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.readChannel", EINVAL,
+                    "maximumBytes must be between 1 and 67108864"));
+  }
+  char *buffer = malloc((size_t)maximum);
+  if (!buffer) {
+    return ono_net_step_error(
+      "ChannelReadFailed", reactor_value,
+      ono_net_error("ResourceLimit", "net.readChannel", ENOMEM,
+                    "cannot allocate read buffer"));
+  }
+  ssize_t count;
+  do {
+    count = read(reactor->slots[slot].descriptor, buffer, (size_t)maximum);
+  } while (count < 0 && errno == EINTR);
+  if (count > 0) {
+    OnoVal bytes = ono_v_str(buffer, count);
+    free(buffer);
+    const char *keys[2] = {"reactor", "bytes"};
+    OnoVal values[2] = {reactor_value, bytes};
+    return ono_v_rec("ChannelReadData", keys, values, 2);
+  }
+  free(buffer);
+  const char *keys[1] = {"reactor"};
+  OnoVal values[1] = {reactor_value};
+  if (count == 0) return ono_v_rec("ChannelReadEnd", keys, values, 1);
+  if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    return ono_v_rec("ChannelReadWouldBlock", keys, values, 1);
+  }
+  return ono_net_step_error("ChannelReadFailed", reactor_value,
+                            ono_net_errno("net.readChannel", errno));
+}
+
+OnoVal ono_posix_net_write_channel(OnoVal reactor_value, OnoVal channel,
+                                   OnoVal contents) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, channel, ONO_NET_WRITE_CHANNEL, &slot)) {
+    return ono_net_step_error(
+      "ChannelWriteFailed", reactor_value,
+      ono_net_error("InvalidInput", "net.writeChannel", EINVAL,
+                    "write channel key is stale or belongs to another reactor"));
+  }
+  int64_t length = ono_string_len(contents);
+  ssize_t count;
+  do {
+    count = write(reactor->slots[slot].descriptor, ono_as_cstr(contents),
+                  (size_t)(length < 0 ? 0 : length));
+  } while (count < 0 && errno == EINTR);
+  if (count >= 0) {
+    const char *keys[2] = {"reactor", "bytesWritten"};
+    OnoVal values[2] = {reactor_value, ono_v_int(count)};
+    return ono_v_rec("ChannelWriteProgress", keys, values, 2);
+  }
+  const char *keys[1] = {"reactor"};
+  OnoVal values[1] = {reactor_value};
+  if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    return ono_v_rec("ChannelWriteWouldBlock", keys, values, 1);
+  }
+  return ono_net_step_error("ChannelWriteFailed", reactor_value,
+                            ono_net_errno("net.writeChannel", errno));
+}
+
+static OnoVal ono_net_watch_channel(OnoVal reactor_value, OnoVal channel,
+                                    OnoVal active_value, OnoNetKind kind,
+                                    short interest, const char *operation) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!ono_net_token_slot(reactor, channel, kind, &slot)) {
+    return ono_net_step_error(
+      "WatchFailed", reactor_value,
+      ono_net_error("InvalidInput", operation, EINVAL,
+                    "channel key is stale or belongs to another reactor"));
+  }
+  reactor->slots[slot].interest = ono_as_bool(active_value) ? interest : 0;
+  const char *keys[1] = {"reactor"};
+  OnoVal values[1] = {reactor_value};
+  return ono_v_rec("Watching", keys, values, 1);
+}
+
+OnoVal ono_posix_net_watch_read_channel(OnoVal reactor, OnoVal channel,
+                                        OnoVal active) {
+  return ono_net_watch_channel(reactor, channel, active, ONO_NET_READ_CHANNEL,
+                               POLLIN, "net.watchReadChannel");
+}
+
+OnoVal ono_posix_net_watch_write_channel(OnoVal reactor, OnoVal channel,
+                                         OnoVal active) {
+  return ono_net_watch_channel(reactor, channel, active, ONO_NET_WRITE_CHANNEL,
+                               POLLOUT, "net.watchWriteChannel");
+}
+
+OnoVal ono_posix_net_close_read_channel(OnoVal reactor, OnoVal channel) {
+  return ono_net_close_registration(reactor, channel, ONO_NET_READ_CHANNEL,
+                                    "net.closeReadChannel");
+}
+
+OnoVal ono_posix_net_close_write_channel(OnoVal reactor, OnoVal channel) {
+  return ono_net_close_registration(reactor, channel, ONO_NET_WRITE_CHANNEL,
+                                    "net.closeWriteChannel");
+}
+
+OnoVal ono_posix_net_close(OnoVal reactor_value) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  if (!reactor) {
+    return ono_v_err(ono_net_error("InvalidInput", "net.close", EINVAL,
+                                   "invalid reactor"));
+  }
+  int first_error = 0;
+  while (reactor->active_count > 0) {
+    int64_t slot = reactor->active_slots[reactor->active_count - 1];
+    int descriptor = reactor->slots[slot].descriptor;
+    if (reactor->slots[slot].cancel_owner) {
+      reactor->slots[slot].cancel_owner(reactor->slots[slot].owner);
+    }
+    ono_net_unregister(reactor, slot);
+    if (close(descriptor) != 0 && first_error == 0) first_error = errno;
+  }
+  free(reactor->poll_descriptors);
+  free(reactor->active_slots);
+  free(reactor->slots);
+  free(reactor);
+  if (first_error != 0) return ono_v_err(ono_net_errno("net.close", first_error));
+  return ono_v_ok(ono_v_adt0("ReactorClosed"));
+}
+
+/* ── Bounded asynchronous HTTPS client ──────────────────────────────── */
+
+typedef void OnoCurl;
+typedef struct OnoCurlList OnoCurlList;
+typedef int (*OnoCurlGlobalInitFn)(long);
+typedef OnoCurl *(*OnoCurlEasyInitFn)(void);
+typedef void (*OnoCurlEasyCleanupFn)(OnoCurl *);
+typedef int (*OnoCurlEasySetoptFn)(OnoCurl *, int, ...);
+typedef int (*OnoCurlEasyPerformFn)(OnoCurl *);
+typedef int (*OnoCurlEasyGetinfoFn)(OnoCurl *, int, ...);
+typedef const char *(*OnoCurlEasyStrerrorFn)(int);
+typedef OnoCurlList *(*OnoCurlListAppendFn)(OnoCurlList *, const char *);
+typedef void (*OnoCurlListFreeAllFn)(OnoCurlList *);
+
+typedef struct {
+  void *library;
+  OnoCurlGlobalInitFn global_init;
+  OnoCurlEasyInitFn easy_init;
+  OnoCurlEasyCleanupFn easy_cleanup;
+  OnoCurlEasySetoptFn easy_setopt;
+  OnoCurlEasyPerformFn easy_perform;
+  OnoCurlEasyGetinfoFn easy_getinfo;
+  OnoCurlEasyStrerrorFn easy_strerror;
+  OnoCurlListAppendFn list_append;
+  OnoCurlListFreeAllFn list_free_all;
+  bool ready;
+} OnoCurlProvider;
+
+static OnoCurlProvider ono_curl;
+static pthread_once_t ono_curl_once = PTHREAD_ONCE_INIT;
+
+static bool ono_http_symbol(void *library, const char *name, void *target) {
+  void *symbol = dlsym(library, name);
+  if (!symbol) return false;
+  memcpy(target, &symbol, sizeof symbol);
+  return true;
+}
+
+static void ono_curl_initialize(void) {
+  static const char *candidates[] = {
+#if defined(__APPLE__)
+    "/usr/lib/libcurl.4.dylib",
+    "/opt/homebrew/lib/libcurl.4.dylib",
+    "/usr/local/lib/libcurl.4.dylib",
+    "libcurl.4.dylib", "libcurl.dylib",
+#else
+    "libcurl.so.4", "libcurl.so",
+#endif
+  };
+  memset(&ono_curl, 0, sizeof ono_curl);
+  for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+    ono_curl.library = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (ono_curl.library) break;
+  }
+  if (!ono_curl.library) return;
+#define ONO_LOAD_CURL(field, symbol) \
+  if (!ono_http_symbol(ono_curl.library, symbol, &ono_curl.field)) goto failed
+  ONO_LOAD_CURL(global_init, "curl_global_init");
+  ONO_LOAD_CURL(easy_init, "curl_easy_init");
+  ONO_LOAD_CURL(easy_cleanup, "curl_easy_cleanup");
+  ONO_LOAD_CURL(easy_setopt, "curl_easy_setopt");
+  ONO_LOAD_CURL(easy_perform, "curl_easy_perform");
+  ONO_LOAD_CURL(easy_getinfo, "curl_easy_getinfo");
+  ONO_LOAD_CURL(easy_strerror, "curl_easy_strerror");
+  ONO_LOAD_CURL(list_append, "curl_slist_append");
+  ONO_LOAD_CURL(list_free_all, "curl_slist_free_all");
+#undef ONO_LOAD_CURL
+  if (ono_curl.global_init(3L) != 0) goto failed;
+  ono_curl.ready = true;
+  return;
+failed:
+  dlclose(ono_curl.library);
+  memset(&ono_curl, 0, sizeof ono_curl);
+}
+
+typedef struct {
+  unsigned char *bytes;
+  size_t length;
+  size_t capacity;
+  size_t maximum;
+  bool exceeded;
+} OnoHttpBuffer;
+
+#define ONO_HTTP_TASK_MAGIC UINT64_C(0x4f4e4f4854545031)
+typedef struct {
+  uint64_t magic;
+  pthread_t thread;
+  bool thread_started;
+  volatile sig_atomic_t cancelled;
+  volatile sig_atomic_t done;
+  OnoNetReactor *reactor;
+  int64_t slot;
+  int read_descriptor;
+  int write_descriptor;
+  char *method;
+  char *url;
+  char *header_block;
+  char *proxy_url;
+  char *proxy_header_block;
+  unsigned char *body;
+  size_t body_length;
+  long timeout_milliseconds;
+  size_t maximum_response_bytes;
+  long maximum_redirects;
+  long status;
+  int curl_code;
+  char error[512];
+  OnoHttpBuffer response_headers;
+  OnoHttpBuffer response_body;
+} OnoHttpTask;
+
+enum {
+  ONO_CURLOPT_WRITEDATA = 10001,
+  ONO_CURLOPT_URL = 10002,
+  ONO_CURLOPT_PROXY = 10004,
+  ONO_CURLOPT_ERRORBUFFER = 10010,
+  ONO_CURLOPT_POSTFIELDS = 10015,
+  ONO_CURLOPT_USERAGENT = 10018,
+  ONO_CURLOPT_HTTPHEADER = 10023,
+  ONO_CURLOPT_PROXYHEADER = 10228,
+  ONO_CURLOPT_HEADERDATA = 10029,
+  ONO_CURLOPT_CUSTOMREQUEST = 10036,
+  ONO_CURLOPT_XFERINFODATA = 10057,
+  ONO_CURLOPT_ACCEPT_ENCODING = 10102,
+  ONO_CURLOPT_NOPROXY = 10177,
+  ONO_CURLOPT_FOLLOWLOCATION = 52,
+  ONO_CURLOPT_HTTPPROXYTUNNEL = 61,
+  ONO_CURLOPT_NOPROGRESS = 43,
+  ONO_CURLOPT_MAXREDIRS = 68,
+  ONO_CURLOPT_SSL_VERIFYPEER = 64,
+  ONO_CURLOPT_SSL_VERIFYHOST = 81,
+  ONO_CURLOPT_CAINFO = 10065,
+  ONO_CURLOPT_NOSIGNAL = 99,
+  ONO_CURLOPT_TIMEOUT_MS = 155,
+  ONO_CURLOPT_CONNECTTIMEOUT_MS = 156,
+  ONO_CURLOPT_WRITEFUNCTION = 20011,
+  ONO_CURLOPT_HEADERFUNCTION = 20079,
+  ONO_CURLOPT_XFERINFOFUNCTION = 20219,
+  ONO_CURLOPT_POSTFIELDSIZE_LARGE = 30120,
+  ONO_CURLINFO_RESPONSE_CODE = 0x200002,
+};
+
+static bool ono_http_buffer_append(OnoHttpBuffer *buffer,
+                                   const unsigned char *bytes, size_t length) {
+  if (length > buffer->maximum - buffer->length) {
+    buffer->exceeded = true;
+    return false;
+  }
+  size_t needed = buffer->length + length;
+  if (needed > buffer->capacity) {
+    size_t capacity = buffer->capacity == 0 ? 4096 : buffer->capacity;
+    while (capacity < needed) {
+      if (capacity > buffer->maximum / 2) { capacity = buffer->maximum; break; }
+      capacity *= 2;
+    }
+    unsigned char *grown = realloc(buffer->bytes, capacity == 0 ? 1 : capacity);
+    if (!grown) return false;
+    buffer->bytes = grown;
+    buffer->capacity = capacity;
+  }
+  memcpy(buffer->bytes + buffer->length, bytes, length);
+  buffer->length = needed;
+  return true;
+}
+
+static size_t ono_http_body_callback(char *contents, size_t size, size_t count,
+                                     void *context) {
+  if (size != 0 && count > SIZE_MAX / size) return 0;
+  size_t length = size * count;
+  return ono_http_buffer_append(context, (unsigned char *)contents, length)
+    ? length : 0;
+}
+
+static int ono_http_progress_callback(void *context, long long download_total,
+                                      long long download_now, long long upload_total,
+                                      long long upload_now) {
+  (void)download_total; (void)download_now; (void)upload_total; (void)upload_now;
+  OnoHttpTask *task = context;
+  return task->cancelled ? 1 : 0;
+}
+
+static OnoCurlList *ono_http_header_block(char *header_block) {
+  OnoCurlList *headers = NULL;
+  char *at = header_block;
+  while (at && *at) {
+    char *end = strchr(at, '\n');
+    if (end) *end = '\0';
+    if (*at) {
+      OnoCurlList *next = ono_curl.list_append(headers, at);
+      if (!next) {
+        if (headers) ono_curl.list_free_all(headers);
+        return NULL;
+      }
+      headers = next;
+    }
+    if (!end) break;
+    at = end + 1;
+  }
+  return headers;
+}
+
+static OnoCurlList *ono_http_headers(OnoHttpTask *task) {
+  return ono_http_header_block(task->header_block);
+}
+
+static void *ono_http_worker(void *context) {
+  OnoHttpTask *task = context;
+  OnoCurl *request = ono_curl.easy_init();
+  if (!request) {
+    snprintf(task->error, sizeof task->error, "cannot create native HTTPS request");
+    task->curl_code = -1;
+    goto complete;
+  }
+  OnoCurlList *headers = ono_http_headers(task);
+  if (*task->header_block && !headers) {
+    snprintf(task->error, sizeof task->error, "cannot allocate native HTTPS headers");
+    task->curl_code = -1;
+    ono_curl.easy_cleanup(request);
+    goto complete;
+  }
+  OnoCurlList *proxy_headers = ono_http_header_block(task->proxy_header_block);
+  if (*task->proxy_header_block && !proxy_headers) {
+    snprintf(task->error, sizeof task->error, "cannot allocate CONNECT proxy headers");
+    task->curl_code = -1;
+    if (headers) ono_curl.list_free_all(headers);
+    ono_curl.easy_cleanup(request);
+    goto complete;
+  }
+  task->response_headers.maximum = 262144;
+  task->response_body.maximum = task->maximum_response_bytes;
+  task->error[0] = '\0';
+  ono_curl.easy_setopt(request, ONO_CURLOPT_ERRORBUFFER, task->error);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_URL, task->url);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_CUSTOMREQUEST, task->method);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_HTTPHEADER, headers);
+  if (*task->proxy_url) {
+    ono_curl.easy_setopt(request, ONO_CURLOPT_PROXY, task->proxy_url);
+    /* An explicitly typed proxy must not be silently bypassed by NO_PROXY. */
+    ono_curl.easy_setopt(request, ONO_CURLOPT_NOPROXY, "");
+    ono_curl.easy_setopt(request, ONO_CURLOPT_HTTPPROXYTUNNEL, 1L);
+    ono_curl.easy_setopt(request, ONO_CURLOPT_PROXYHEADER, proxy_headers);
+  }
+  ono_curl.easy_setopt(
+    request,
+    ONO_CURLOPT_POSTFIELDS,
+    task->body_length ? (const void *)task->body : (const void *)""
+  );
+  ono_curl.easy_setopt(request, ONO_CURLOPT_POSTFIELDSIZE_LARGE, (long long)task->body_length);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_TIMEOUT_MS, task->timeout_milliseconds);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_CONNECTTIMEOUT_MS, task->timeout_milliseconds);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_FOLLOWLOCATION, task->maximum_redirects > 0 ? 1L : 0L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_MAXREDIRS, task->maximum_redirects);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_SSL_VERIFYPEER, 1L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_SSL_VERIFYHOST, 2L);
+  const char *ca_bundle = getenv("ONO_TLS_CA_BUNDLE");
+  if (ca_bundle && *ca_bundle) {
+    ono_curl.easy_setopt(request, ONO_CURLOPT_CAINFO, ca_bundle);
+  }
+  ono_curl.easy_setopt(request, ONO_CURLOPT_NOSIGNAL, 1L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_USERAGENT, "Ono/1 native-http-client");
+  ono_curl.easy_setopt(request, ONO_CURLOPT_ACCEPT_ENCODING, "");
+  ono_curl.easy_setopt(request, ONO_CURLOPT_WRITEFUNCTION, ono_http_body_callback);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_WRITEDATA, &task->response_body);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_HEADERFUNCTION, ono_http_body_callback);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_HEADERDATA, &task->response_headers);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_NOPROGRESS, 0L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_XFERINFOFUNCTION, ono_http_progress_callback);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_XFERINFODATA, task);
+  task->curl_code = ono_curl.easy_perform(request);
+  if (task->curl_code == 0) {
+    ono_curl.easy_getinfo(request, ONO_CURLINFO_RESPONSE_CODE, &task->status);
+  } else if (task->error[0] == '\0') {
+    const char *message = ono_curl.easy_strerror(task->curl_code);
+    snprintf(task->error, sizeof task->error, "%s", message ? message : "HTTPS request failed");
+  }
+  if (task->response_body.exceeded) {
+    snprintf(task->error, sizeof task->error, "HTTPS response body exceeded configured bound");
+  } else if (task->response_headers.exceeded) {
+    snprintf(task->error, sizeof task->error, "HTTPS response headers exceeded 256 KiB");
+  }
+  if (headers) ono_curl.list_free_all(headers);
+  if (proxy_headers) ono_curl.list_free_all(proxy_headers);
+  ono_curl.easy_cleanup(request);
+complete:
+  task->done = 1;
+  unsigned char ready = 1;
+  ssize_t ignored = write(task->write_descriptor, &ready, 1);
+  (void)ignored;
+  close(task->write_descriptor);
+  task->write_descriptor = -1;
+  return NULL;
+}
+
+static void ono_http_task_free(OnoHttpTask *task) {
+  if (!task) return;
+  task->magic = 0;
+  free(task->method); free(task->url); free(task->header_block);
+  free(task->proxy_url); free(task->proxy_header_block); free(task->body);
+  free(task->response_headers.bytes); free(task->response_body.bytes);
+  free(task);
+}
+
+static void ono_http_task_cancel_owner(void *owner) {
+  OnoHttpTask *task = owner;
+  if (!task || task->magic != ONO_HTTP_TASK_MAGIC) return;
+  task->cancelled = 1;
+  if (task->thread_started) pthread_join(task->thread, NULL);
+  if (task->write_descriptor >= 0) close(task->write_descriptor);
+  ono_http_task_free(task);
+}
+
+static OnoVal ono_http_error(const char *message) {
+  const char *keys[1] = {"message"};
+  OnoVal values[1] = {ono_v_str(message ? message : "native HTTPS request failed",
+                                (int64_t)strlen(message ? message : "native HTTPS request failed"))};
+  return ono_v_rec("HttpClientError", keys, values, 1);
+}
+
+static OnoVal ono_http_step_error(const char *constructor, OnoVal reactor,
+                                  const char *message) {
+  const char *keys[2] = {"reactor", "error"};
+  OnoVal values[2] = {reactor, ono_http_error(message)};
+  return ono_v_rec(constructor, keys, values, 2);
+}
+
+static char *ono_http_copy_value(OnoVal value, size_t *length_out) {
+  int64_t signed_length = ono_string_len(value);
+  if (signed_length < 0) return NULL;
+  size_t length = (size_t)signed_length;
+  char *copy = malloc(length + 1);
+  if (!copy) return NULL;
+  memcpy(copy, ono_as_cstr(value), length);
+  copy[length] = '\0';
+  if (length_out) *length_out = length;
+  return copy;
+}
+
+OnoVal ono_posix_http_client_start(OnoVal reactor_value, OnoVal request) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  if (!reactor) return ono_http_step_error("RequestStartFailed", reactor_value,
+                                            "invalid reactor");
+  pthread_once(&ono_curl_once, ono_curl_initialize);
+  if (!ono_curl.ready) return ono_http_step_error(
+    "RequestStartFailed", reactor_value, "native libcurl is unavailable");
+  int64_t timeout = ono_as_int(ono_field(request, "timeoutMilliseconds"));
+  int64_t maximum = ono_as_int(ono_field(request, "maximumResponseBytes"));
+  int64_t redirects = ono_as_int(ono_field(request, "maximumRedirects"));
+  OnoVal body_value = ono_field(request, "body");
+  int64_t body_length = ono_string_len(body_value);
+  if (timeout < 1 || timeout > 600000 || maximum < 1 || maximum > 67108864 ||
+      redirects < 0 || redirects > 10 || body_length < 0 || body_length > 67108864) {
+    return ono_http_step_error("RequestStartFailed", reactor_value,
+                               "invalid native HTTPS request bounds");
+  }
+  OnoHttpTask *task = calloc(1, sizeof *task);
+  if (!task) return ono_http_step_error("RequestStartFailed", reactor_value,
+                                         "cannot allocate native HTTPS task");
+  task->magic = ONO_HTTP_TASK_MAGIC;
+  task->reactor = reactor;
+  task->slot = -1;
+  task->read_descriptor = -1;
+  task->write_descriptor = -1;
+  task->timeout_milliseconds = (long)timeout;
+  task->maximum_response_bytes = (size_t)maximum;
+  task->maximum_redirects = (long)redirects;
+  task->method = ono_http_copy_value(ono_field(request, "method"), NULL);
+  task->url = ono_http_copy_value(ono_field(request, "url"), NULL);
+  task->header_block = ono_http_copy_value(ono_field(request, "headerBlock"), NULL);
+  task->proxy_url = ono_http_copy_value(ono_field(request, "proxyUrl"), NULL);
+  task->proxy_header_block = ono_http_copy_value(
+    ono_field(request, "proxyHeaderBlock"), NULL);
+  task->body_length = (size_t)body_length;
+  task->body = malloc(task->body_length == 0 ? 1 : task->body_length);
+  if (!task->method || !task->url || !task->header_block || !task->proxy_url ||
+      !task->proxy_header_block || !task->body) {
+    ono_http_task_free(task);
+    return ono_http_step_error("RequestStartFailed", reactor_value,
+                               "cannot copy native HTTPS request");
+  }
+  if (task->body_length) memcpy(task->body, ono_as_cstr(body_value), task->body_length);
+  int descriptors[2];
+  if (pipe(descriptors) != 0) {
+    ono_http_task_free(task);
+    return ono_http_step_error("RequestStartFailed", reactor_value,
+                               "cannot create HTTPS completion descriptor");
+  }
+  task->read_descriptor = descriptors[0];
+  task->write_descriptor = descriptors[1];
+  ono_net_configure_descriptor(task->read_descriptor);
+  ono_stream_set_cloexec(task->write_descriptor);
+  /* The worker owns this end of the completion pipe. Cancellation can make
+   * the reader disappear before a final notification, which must surface as
+   * EPIPE rather than terminating the entire native Ono process. */
+  ono_stream_disable_sigpipe(task->write_descriptor);
+  int64_t slot = ono_net_register(reactor, task->read_descriptor,
+                                  ONO_NET_BACKGROUND, POLLIN);
+  if (slot < 0) {
+    close(task->read_descriptor); close(task->write_descriptor);
+    ono_http_task_free(task);
+    return ono_http_step_error("RequestStartFailed", reactor_value,
+                               "reactor capacity exhausted");
+  }
+  task->slot = slot;
+  reactor->slots[slot].owner = task;
+  reactor->slots[slot].cancel_owner = ono_http_task_cancel_owner;
+  int thread_error = pthread_create(&task->thread, NULL, ono_http_worker, task);
+  if (thread_error != 0) {
+    reactor->slots[slot].cancel_owner = NULL;
+    ono_net_unregister(reactor, slot);
+    close(task->read_descriptor); close(task->write_descriptor);
+    ono_http_task_free(task);
+    return ono_http_step_error("RequestStartFailed", reactor_value,
+                               "cannot start native HTTPS worker");
+  }
+  task->thread_started = true;
+  OnoVal background = ono_net_token("BackgroundTask", reactor, slot);
+  const char *task_keys[2] = {"background", "identity"};
+  OnoVal task_values[2] = {
+    background,
+    ono_v_int((int64_t)(uintptr_t)task),
+  };
+  OnoVal task_value = ono_v_rec("Task", task_keys, task_values, 2);
+  const char *keys[2] = {"reactor", "task"};
+  OnoVal values[2] = {reactor_value, task_value};
+  return ono_v_rec("RequestStarted", keys, values, 2);
+}
+
+static OnoHttpTask *ono_http_task(OnoVal value) {
+  OnoHttpTask *task = (OnoHttpTask *)(uintptr_t)ono_as_int(ono_field(value, "identity"));
+  return task && task->magic == ONO_HTTP_TASK_MAGIC ? task : NULL;
+}
+
+OnoVal ono_posix_http_client_poll(OnoVal reactor_value, OnoVal task_value,
+                                  OnoVal event) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  OnoHttpTask *task = ono_http_task(task_value);
+  int64_t slot = -1;
+  OnoVal background = ono_field(task_value, "background");
+  if (!reactor || !task || task->reactor != reactor ||
+      !ono_net_token_slot(reactor, background, ONO_NET_BACKGROUND, &slot) ||
+      slot != task->slot) {
+    return ono_http_step_error("RequestFailed", reactor_value,
+                               "invalid or stale native HTTPS task");
+  }
+  if (!ono_is_tag(event, "BackgroundReady") ||
+      !ono_as_bool(ono_rt_eq(ono_field(event, "task"), background)) || !task->done) {
+    const char *keys[2] = {"reactor", "task"};
+    OnoVal values[2] = {reactor_value, task_value};
+    return ono_v_rec("RequestPending", keys, values, 2);
+  }
+  unsigned char byte;
+  ssize_t ignored = read(task->read_descriptor, &byte, 1);
+  (void)ignored;
+  pthread_join(task->thread, NULL);
+  task->thread_started = false;
+  reactor->slots[slot].cancel_owner = NULL;
+  reactor->slots[slot].owner = NULL;
+  ono_net_unregister(reactor, slot);
+  close(task->read_descriptor);
+  task->read_descriptor = -1;
+  if (task->curl_code != 0 || task->error[0] != '\0') {
+    char error[512];
+    snprintf(error, sizeof error, "%s", task->error[0] ? task->error : "native HTTPS request failed");
+    ono_http_task_free(task);
+    return ono_http_step_error("RequestFailed", reactor_value, error);
+  }
+  const char *response_keys[3] = {"status", "headerBlock", "body"};
+  OnoVal response_values[3] = {
+    ono_v_int(task->status),
+    ono_v_str((const char *)task->response_headers.bytes,
+              (int64_t)task->response_headers.length),
+    ono_v_str((const char *)task->response_body.bytes,
+              (int64_t)task->response_body.length),
+  };
+  OnoVal response = ono_v_rec("ClientResponse", response_keys, response_values, 3);
+  ono_http_task_free(task);
+  const char *keys[2] = {"reactor", "response"};
+  OnoVal values[2] = {reactor_value, response};
+  return ono_v_rec("RequestCompleted", keys, values, 2);
+}
+
+OnoVal ono_posix_http_client_cancel(OnoVal reactor_value, OnoVal task_value) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  OnoHttpTask *task = ono_http_task(task_value);
+  int64_t slot = -1;
+  OnoVal background = ono_field(task_value, "background");
+  if (!reactor || !task || task->reactor != reactor ||
+      !ono_net_token_slot(reactor, background, ONO_NET_BACKGROUND, &slot) ||
+      slot != task->slot) {
+    return ono_http_step_error("RequestCancelFailed", reactor_value,
+                               "invalid or stale native HTTPS task");
+  }
+  /* Keep the completion reader alive until the worker observes cancellation
+   * and exits. Closing it first races the worker's final notification and used
+   * to deliver SIGPIPE to the process on Darwin. */
+  task->cancelled = 1;
+  if (task->thread_started) {
+    pthread_join(task->thread, NULL);
+    task->thread_started = false;
+  }
+  reactor->slots[slot].cancel_owner = NULL;
+  reactor->slots[slot].owner = NULL;
+  ono_net_unregister(reactor, slot);
+  close(task->read_descriptor);
+  task->read_descriptor = -1;
+  if (task->write_descriptor >= 0) {
+    close(task->write_descriptor);
+    task->write_descriptor = -1;
+  }
+  ono_http_task_free(task);
+  const char *keys[1] = {"reactor"};
+  OnoVal values[1] = {reactor_value};
+  return ono_v_rec("RequestCancelled", keys, values, 1);
+}
+
+/* ── Bounded streaming HTTPS relay ────────────────────────────────────
+ *
+ * The accepted client descriptor is transferred from its reactor slot to a
+ * native worker. libcurl pulls the declared request body directly from that
+ * descriptor and each response chunk is written directly back. Only the
+ * parser's initial <=64 KiB prefix and libcurl's own bounded chunks are held
+ * in memory, regardless of the configured (currently <=256 MiB) transfer
+ * limit. The connection is deliberately closed after one relay, which makes
+ * downstream response framing unambiguous without buffering Content-Length.
+ */
+
+#define ONO_RELAY_TASK_MAGIC UINT64_C(0x4f4e4f52454c5931)
+#define ONO_CURL_READFUNC_ABORT ((size_t)0x10000000)
+
+enum {
+  ONO_CURLOPT_READDATA = 10009,
+  ONO_CURLOPT_UPLOAD = 46,
+  ONO_CURLOPT_READFUNCTION = 20012,
+  ONO_CURLOPT_INFILESIZE_LARGE = 30115,
+};
+
+typedef struct {
+  uint64_t magic;
+  pthread_t thread;
+  bool thread_started;
+  volatile sig_atomic_t cancelled;
+  volatile sig_atomic_t done;
+  OnoNetReactor *reactor;
+  int64_t slot;
+  int client_descriptor;
+  int read_descriptor;
+  int write_descriptor;
+  char *method;
+  char *url;
+  char *header_block;
+  unsigned char *initial_body;
+  size_t initial_length;
+  size_t initial_offset;
+  size_t remaining_body;
+  bool chunked_body;
+  unsigned char chunk_input[16384];
+  size_t chunk_input_offset;
+  size_t chunk_input_length;
+  size_t chunk_wire_bytes;
+  size_t maximum_chunk_wire_bytes;
+  char chunk_line[8193];
+  size_t chunk_line_length;
+  size_t chunk_remaining;
+  size_t chunk_trailer_bytes;
+  int chunk_state;
+  bool expect_continue;
+  long timeout_milliseconds;
+  int64_t deadline_milliseconds;
+  size_t maximum_request_bytes;
+  size_t maximum_response_bytes;
+  size_t uploaded_bytes;
+  size_t downloaded_bytes;
+  long status;
+  int curl_code;
+  bool response_headers_sent;
+  char content_type[512];
+  char error[512];
+} OnoRelayTask;
+
+static int64_t ono_relay_now_milliseconds(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+  return (int64_t)now.tv_sec * 1000 + (int64_t)(now.tv_nsec / 1000000);
+}
+
+static bool ono_relay_wait(OnoRelayTask *task, short events) {
+  while (!task->cancelled) {
+    int64_t remaining = task->deadline_milliseconds - ono_relay_now_milliseconds();
+    if (remaining <= 0) {
+      snprintf(task->error, sizeof task->error, "HTTPS relay timed out");
+      return false;
+    }
+    int wait = remaining > 1000 ? 1000 : (int)remaining;
+    struct pollfd descriptor = {task->client_descriptor, events, 0};
+    int result;
+    do {
+      result = poll(&descriptor, 1, wait);
+    } while (result < 0 && errno == EINTR);
+    if (result > 0) {
+      if (descriptor.revents & (POLLERR | POLLNVAL)) {
+        snprintf(task->error, sizeof task->error, "client connection failed during HTTPS relay");
+        return false;
+      }
+      if (descriptor.revents & events) return true;
+      if (descriptor.revents & POLLHUP) {
+        snprintf(task->error, sizeof task->error, "client disconnected during HTTPS relay");
+        return false;
+      }
+    } else if (result < 0) {
+      snprintf(task->error, sizeof task->error, "cannot wait for client during HTTPS relay: %s",
+               strerror(errno));
+      return false;
+    }
+  }
+  snprintf(task->error, sizeof task->error, "HTTPS relay was cancelled");
+  return false;
+}
+
+static bool ono_relay_send_all(OnoRelayTask *task, const void *contents,
+                               size_t length) {
+  const unsigned char *bytes = contents;
+  size_t offset = 0;
+  while (offset < length && !task->cancelled) {
+    ssize_t count;
+#ifdef MSG_NOSIGNAL
+    count = send(task->client_descriptor, bytes + offset, length - offset,
+                 MSG_NOSIGNAL);
+#else
+    count = write(task->client_descriptor, bytes + offset, length - offset);
+#endif
+    if (count > 0) {
+      offset += (size_t)count;
+      continue;
+    }
+    if (count < 0 && errno == EINTR) continue;
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      if (ono_relay_wait(task, POLLOUT)) continue;
+      return false;
+    }
+    snprintf(task->error, sizeof task->error,
+             "cannot write relayed response to client: %s",
+             count == 0 ? "connection closed" : strerror(errno));
+    return false;
+  }
+  return offset == length;
+}
+
+static const char *ono_relay_reason(long status) {
+  switch (status) {
+    case 200: return "OK";
+    case 201: return "Created";
+    case 204: return "No Content";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 409: return "Conflict";
+    case 410: return "Gone";
+    case 413: return "Payload Too Large";
+    case 422: return "Unprocessable Content";
+    case 429: return "Too Many Requests";
+    case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    case 504: return "Gateway Timeout";
+    default: return "Upstream Response";
+  }
+}
+
+static bool ono_relay_send_response_head(OnoRelayTask *task) {
+  if (task->response_headers_sent) return true;
+  long status = task->status >= 100 && task->status <= 999 ? task->status : 502;
+  const char *content_type = task->content_type[0]
+    ? task->content_type : "application/octet-stream";
+  char head[1400];
+  int length = snprintf(
+    head, sizeof head,
+    "HTTP/1.1 %ld %s\r\nContent-Type: %s\r\n"
+    "Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+    status, ono_relay_reason(status), content_type);
+  if (length < 0 || (size_t)length >= sizeof head) {
+    snprintf(task->error, sizeof task->error, "upstream response headers exceed relay bound");
+    return false;
+  }
+  if (!ono_relay_send_all(task, head, (size_t)length)) return false;
+  task->response_headers_sent = true;
+  return true;
+}
+
+enum {
+  ONO_RELAY_CHUNK_SIZE,
+  ONO_RELAY_CHUNK_DATA,
+  ONO_RELAY_CHUNK_DATA_CRLF,
+  ONO_RELAY_CHUNK_TRAILERS,
+  ONO_RELAY_CHUNK_DONE,
+};
+
+static ssize_t ono_relay_raw_read(OnoRelayTask *task, void *destination,
+                                  size_t capacity) {
+  if (task->initial_offset < task->initial_length) {
+    size_t available = task->initial_length - task->initial_offset;
+    size_t copied = available < capacity ? available : capacity;
+    memcpy(destination, task->initial_body + task->initial_offset, copied);
+    task->initial_offset += copied;
+    return (ssize_t)copied;
+  }
+  while (!task->cancelled) {
+    ssize_t received = recv(task->client_descriptor, destination, capacity, 0);
+    if (received >= 0) return received;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (ono_relay_wait(task, POLLIN)) continue;
+      return -1;
+    }
+    snprintf(task->error, sizeof task->error,
+             "cannot read relayed request body: %s", strerror(errno));
+    return -1;
+  }
+  snprintf(task->error, sizeof task->error, "HTTPS relay was cancelled");
+  return -1;
+}
+
+static ssize_t ono_relay_chunk_input_read(OnoRelayTask *task, void *destination,
+                                          size_t capacity) {
+  size_t copied = 0;
+  if (task->chunk_input_offset < task->chunk_input_length) {
+    size_t available = task->chunk_input_length - task->chunk_input_offset;
+    copied = available < capacity ? available : capacity;
+    memcpy(destination, task->chunk_input + task->chunk_input_offset, copied);
+    task->chunk_input_offset += copied;
+  } else {
+    ssize_t received = ono_relay_raw_read(task, destination, capacity);
+    if (received <= 0) return received;
+    copied = (size_t)received;
+  }
+  if (copied > task->maximum_chunk_wire_bytes - task->chunk_wire_bytes) {
+    snprintf(task->error, sizeof task->error,
+             "chunked relay framing exceeded configured wire bound");
+    return -1;
+  }
+  task->chunk_wire_bytes += copied;
+  return (ssize_t)copied;
+}
+
+static bool ono_relay_chunk_next_byte(OnoRelayTask *task,
+                                      unsigned char *byte) {
+  if (task->chunk_input_offset == task->chunk_input_length) {
+    ssize_t received = ono_relay_raw_read(task, task->chunk_input,
+                                          sizeof task->chunk_input);
+    if (received <= 0) {
+      if (received == 0) snprintf(task->error, sizeof task->error,
+        "client request body ended inside chunked framing");
+      return false;
+    }
+    task->chunk_input_offset = 0;
+    task->chunk_input_length = (size_t)received;
+  }
+  if (task->chunk_wire_bytes == task->maximum_chunk_wire_bytes) {
+    snprintf(task->error, sizeof task->error,
+             "chunked relay framing exceeded configured wire bound");
+    return false;
+  }
+  *byte = task->chunk_input[task->chunk_input_offset++];
+  task->chunk_wire_bytes++;
+  return true;
+}
+
+static bool ono_relay_chunk_line(OnoRelayTask *task) {
+  task->chunk_line_length = 0;
+  for (;;) {
+    unsigned char byte;
+    if (!ono_relay_chunk_next_byte(task, &byte)) return false;
+    if (task->chunk_line_length >= sizeof task->chunk_line - 1) {
+      snprintf(task->error, sizeof task->error,
+               "chunked relay line exceeds 8192 bytes");
+      return false;
+    }
+    task->chunk_line[task->chunk_line_length++] = (char)byte;
+    if (byte == '\n') {
+      if (task->chunk_line_length < 2 ||
+          task->chunk_line[task->chunk_line_length - 2] != '\r') {
+        snprintf(task->error, sizeof task->error,
+                 "chunked relay line is not CRLF terminated");
+        return false;
+      }
+      task->chunk_line_length -= 2;
+      task->chunk_line[task->chunk_line_length] = '\0';
+      return true;
+    }
+  }
+}
+
+static bool ono_relay_parse_chunk_size(OnoRelayTask *task) {
+  if (!ono_relay_chunk_line(task)) return false;
+  size_t value = 0;
+  size_t digits = 0;
+  for (size_t i = 0; i < task->chunk_line_length; i++) {
+    unsigned char byte = (unsigned char)task->chunk_line[i];
+    if (byte == ';') break;
+    unsigned digit;
+    if (byte >= '0' && byte <= '9') digit = (unsigned)(byte - '0');
+    else if (byte >= 'a' && byte <= 'f') digit = (unsigned)(byte - 'a') + 10;
+    else if (byte >= 'A' && byte <= 'F') digit = (unsigned)(byte - 'A') + 10;
+    else {
+      snprintf(task->error, sizeof task->error, "invalid chunk size");
+      return false;
+    }
+    if (value > (SIZE_MAX - digit) / 16) {
+      snprintf(task->error, sizeof task->error, "chunk size overflow");
+      return false;
+    }
+    value = value * 16 + digit;
+    digits++;
+  }
+  if (digits == 0 || value > task->maximum_request_bytes - task->uploaded_bytes) {
+    snprintf(task->error, sizeof task->error,
+             digits == 0 ? "missing chunk size" :
+             "chunked relay request exceeded configured payload bound");
+    return false;
+  }
+  task->chunk_remaining = value;
+  task->chunk_state = value == 0
+    ? ONO_RELAY_CHUNK_TRAILERS : ONO_RELAY_CHUNK_DATA;
+  return true;
+}
+
+static bool ono_relay_consume_chunk_crlf(OnoRelayTask *task) {
+  unsigned char first, second;
+  if (!ono_relay_chunk_next_byte(task, &first) ||
+      !ono_relay_chunk_next_byte(task, &second)) return false;
+  if (first != '\r' || second != '\n') {
+    snprintf(task->error, sizeof task->error,
+             "chunk data is not followed by CRLF");
+    return false;
+  }
+  task->chunk_state = ONO_RELAY_CHUNK_SIZE;
+  return true;
+}
+
+static bool ono_relay_consume_chunk_trailer(OnoRelayTask *task) {
+  if (!ono_relay_chunk_line(task)) return false;
+  if (task->chunk_line_length > 8192 - task->chunk_trailer_bytes) {
+    snprintf(task->error, sizeof task->error,
+             "chunked relay trailers exceed 8192 bytes");
+    return false;
+  }
+  task->chunk_trailer_bytes += task->chunk_line_length;
+  if (task->chunk_line_length == 0) {
+    task->chunk_state = ONO_RELAY_CHUNK_DONE;
+    return true;
+  }
+  bool colon = false;
+  for (size_t i = 0; i < task->chunk_line_length; i++) {
+    unsigned char byte = (unsigned char)task->chunk_line[i];
+    if (byte == ':') colon = true;
+    if ((byte < 32 && byte != '\t') || byte == 127) {
+      snprintf(task->error, sizeof task->error, "invalid chunk trailer");
+      return false;
+    }
+  }
+  if (!colon) {
+    snprintf(task->error, sizeof task->error, "invalid chunk trailer");
+    return false;
+  }
+  return true;
+}
+
+static size_t ono_relay_read_chunked(char *destination, size_t capacity,
+                                     OnoRelayTask *task) {
+  for (;;) {
+    switch (task->chunk_state) {
+      case ONO_RELAY_CHUNK_SIZE:
+        if (!ono_relay_parse_chunk_size(task)) return ONO_CURL_READFUNC_ABORT;
+        break;
+      case ONO_RELAY_CHUNK_DATA: {
+        size_t wanted = task->chunk_remaining < capacity
+          ? task->chunk_remaining : capacity;
+        ssize_t received = ono_relay_chunk_input_read(task, destination, wanted);
+        if (received <= 0) {
+          if (received == 0) snprintf(task->error, sizeof task->error,
+            "client request body ended inside chunk data");
+          return ONO_CURL_READFUNC_ABORT;
+        }
+        task->chunk_remaining -= (size_t)received;
+        task->uploaded_bytes += (size_t)received;
+        if (task->chunk_remaining == 0)
+          task->chunk_state = ONO_RELAY_CHUNK_DATA_CRLF;
+        return (size_t)received;
+      }
+      case ONO_RELAY_CHUNK_DATA_CRLF:
+        if (!ono_relay_consume_chunk_crlf(task)) return ONO_CURL_READFUNC_ABORT;
+        break;
+      case ONO_RELAY_CHUNK_TRAILERS:
+        if (!ono_relay_consume_chunk_trailer(task)) return ONO_CURL_READFUNC_ABORT;
+        break;
+      case ONO_RELAY_CHUNK_DONE:
+        return 0;
+      default:
+        snprintf(task->error, sizeof task->error, "invalid chunk decoder state");
+        return ONO_CURL_READFUNC_ABORT;
+    }
+  }
+}
+
+static size_t ono_relay_read_callback(char *destination, size_t size,
+                                      size_t count, void *context) {
+  OnoRelayTask *task = context;
+  if (size != 0 && count > SIZE_MAX / size) return ONO_CURL_READFUNC_ABORT;
+  size_t capacity = size * count;
+  if (capacity == 0) return 0;
+  if (task->cancelled) return ONO_CURL_READFUNC_ABORT;
+  if (task->chunked_body)
+    return ono_relay_read_chunked(destination, capacity, task);
+  bool from_initial = task->initial_offset < task->initial_length;
+  if (!from_initial && task->remaining_body == 0) return 0;
+  size_t available = from_initial
+    ? task->initial_length - task->initial_offset : task->remaining_body;
+  size_t wanted = available < capacity ? available : capacity;
+  ssize_t received = ono_relay_raw_read(task, destination, wanted);
+  if (received <= 0) {
+    if (received == 0) snprintf(task->error, sizeof task->error,
+      "client request body ended before Content-Length");
+    return ONO_CURL_READFUNC_ABORT;
+  }
+  if (!from_initial) task->remaining_body -= (size_t)received;
+  task->uploaded_bytes += (size_t)received;
+  return (size_t)received;
+}
+
+static size_t ono_relay_header_callback(char *contents, size_t size,
+                                        size_t count, void *context) {
+  OnoRelayTask *task = context;
+  if (size != 0 && count > SIZE_MAX / size) return 0;
+  size_t length = size * count;
+  if (length >= 5 && memcmp(contents, "HTTP/", 5) == 0) {
+    const char *space = memchr(contents, ' ', length);
+    if (space) task->status = strtol(space + 1, NULL, 10);
+    task->content_type[0] = '\0';
+    return length;
+  }
+  static const char content_type_name[] = "content-type:";
+  if (length > sizeof content_type_name - 1 &&
+      strncasecmp(contents, content_type_name, sizeof content_type_name - 1) == 0) {
+    const char *value = contents + sizeof content_type_name - 1;
+    const char *end = contents + length;
+    while (value < end && (*value == ' ' || *value == '\t')) value++;
+    while (end > value && (end[-1] == '\r' || end[-1] == '\n' ||
+                           end[-1] == ' ' || end[-1] == '\t')) end--;
+    size_t value_length = (size_t)(end - value);
+    if (value_length > 0 && value_length < sizeof task->content_type) {
+      bool valid = true;
+      for (size_t i = 0; i < value_length; i++) {
+        unsigned char byte = (unsigned char)value[i];
+        if ((byte < 32 && byte != 9) || byte == 127) { valid = false; break; }
+      }
+      if (valid) {
+        memcpy(task->content_type, value, value_length);
+        task->content_type[value_length] = '\0';
+      }
+    }
+  }
+  if ((length == 2 && contents[0] == '\r' && contents[1] == '\n') ||
+      (length == 1 && contents[0] == '\n')) {
+    if (task->status >= 100 && task->status < 200) {
+      task->content_type[0] = '\0';
+      return length;
+    }
+    if (!ono_relay_send_response_head(task)) return 0;
+  }
+  return length;
+}
+
+static size_t ono_relay_write_callback(char *contents, size_t size,
+                                       size_t count, void *context) {
+  OnoRelayTask *task = context;
+  if (size != 0 && count > SIZE_MAX / size) return 0;
+  size_t length = size * count;
+  if (length > task->maximum_response_bytes - task->downloaded_bytes) {
+    snprintf(task->error, sizeof task->error,
+             "HTTPS relay response exceeded configured bound");
+    return 0;
+  }
+  if (!ono_relay_send_response_head(task)) return 0;
+  if (!ono_relay_send_all(task, contents, length)) return 0;
+  task->downloaded_bytes += length;
+  return length;
+}
+
+static int ono_relay_progress_callback(void *context, long long download_total,
+                                       long long download_now, long long upload_total,
+                                       long long upload_now) {
+  (void)download_total; (void)download_now; (void)upload_total; (void)upload_now;
+  OnoRelayTask *task = context;
+  if (task->cancelled) return 1;
+  if (ono_relay_now_milliseconds() >= task->deadline_milliseconds) {
+    snprintf(task->error, sizeof task->error, "HTTPS relay timed out");
+    return 1;
+  }
+  return 0;
+}
+
+static OnoCurlList *ono_relay_headers(char *header_block) {
+  OnoCurlList *headers = NULL;
+  char *at = header_block;
+  while (at && *at) {
+    char *end = strchr(at, '\n');
+    if (end) *end = '\0';
+    if (*at) {
+      OnoCurlList *next = ono_curl.list_append(headers, at);
+      if (!next) {
+        if (headers) ono_curl.list_free_all(headers);
+        return NULL;
+      }
+      headers = next;
+    }
+    if (!end) break;
+    at = end + 1;
+  }
+  return headers;
+}
+
+static void ono_relay_best_effort_error(OnoRelayTask *task) {
+  if (task->response_headers_sent || task->cancelled) return;
+  static const char body[] = "upstream Git relay failed\n";
+  char response[512];
+  int length = snprintf(
+    response, sizeof response,
+    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n"
+    "Cache-Control: no-cache\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",
+    sizeof body - 1, body);
+  if (length > 0 && (size_t)length < sizeof response) {
+    (void)ono_relay_send_all(task, response, (size_t)length);
+  }
+}
+
+static void *ono_relay_worker(void *context) {
+  OnoRelayTask *task = context;
+  task->deadline_milliseconds = ono_relay_now_milliseconds() +
+    task->timeout_milliseconds;
+  if (task->expect_continue) {
+    static const char continued[] = "HTTP/1.1 100 Continue\r\n\r\n";
+    if (!ono_relay_send_all(task, continued, sizeof continued - 1)) goto complete;
+  }
+  OnoCurl *request = ono_curl.easy_init();
+  if (!request) {
+    snprintf(task->error, sizeof task->error, "cannot create native HTTPS relay");
+    task->curl_code = -1;
+    goto complete;
+  }
+  OnoCurlList *headers = ono_relay_headers(task->header_block);
+  if (*task->header_block && !headers) {
+    snprintf(task->error, sizeof task->error, "cannot allocate HTTPS relay headers");
+    task->curl_code = -1;
+    ono_curl.easy_cleanup(request);
+    goto complete;
+  }
+  task->error[0] = '\0';
+  ono_curl.easy_setopt(request, ONO_CURLOPT_ERRORBUFFER, task->error);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_URL, task->url);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_CUSTOMREQUEST, task->method);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_HTTPHEADER, headers);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_TIMEOUT_MS, task->timeout_milliseconds);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_CONNECTTIMEOUT_MS, task->timeout_milliseconds);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_FOLLOWLOCATION, 0L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_MAXREDIRS, 0L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_SSL_VERIFYPEER, 1L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_SSL_VERIFYHOST, 2L);
+  const char *ca_bundle = getenv("ONO_TLS_CA_BUNDLE");
+  if (ca_bundle && *ca_bundle) ono_curl.easy_setopt(request, ONO_CURLOPT_CAINFO, ca_bundle);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_NOSIGNAL, 1L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_USERAGENT, "Ono/1 native-http-relay");
+  ono_curl.easy_setopt(request, ONO_CURLOPT_WRITEFUNCTION, ono_relay_write_callback);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_WRITEDATA, task);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_HEADERFUNCTION, ono_relay_header_callback);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_HEADERDATA, task);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_NOPROGRESS, 0L);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_XFERINFOFUNCTION, ono_relay_progress_callback);
+  ono_curl.easy_setopt(request, ONO_CURLOPT_XFERINFODATA, task);
+  size_t total_body = task->initial_length + task->remaining_body;
+  if (strcmp(task->method, "POST") == 0) {
+    ono_curl.easy_setopt(request, ONO_CURLOPT_UPLOAD, 1L);
+    ono_curl.easy_setopt(request, ONO_CURLOPT_READFUNCTION, ono_relay_read_callback);
+    ono_curl.easy_setopt(request, ONO_CURLOPT_READDATA, task);
+    if (!task->chunked_body)
+      ono_curl.easy_setopt(request, ONO_CURLOPT_INFILESIZE_LARGE, (long long)total_body);
+  }
+  task->curl_code = ono_curl.easy_perform(request);
+  if (task->curl_code == 0) {
+    ono_curl.easy_getinfo(request, ONO_CURLINFO_RESPONSE_CODE, &task->status);
+    if (!task->response_headers_sent) (void)ono_relay_send_response_head(task);
+  } else if (task->error[0] == '\0') {
+    const char *message = ono_curl.easy_strerror(task->curl_code);
+    snprintf(task->error, sizeof task->error, "%s",
+             message ? message : "HTTPS relay failed");
+  }
+  if (headers) ono_curl.list_free_all(headers);
+  ono_curl.easy_cleanup(request);
+complete:
+  if (task->error[0] != '\0' || task->curl_code != 0) {
+    ono_relay_best_effort_error(task);
+  }
+  if (task->client_descriptor >= 0) {
+    close(task->client_descriptor);
+    task->client_descriptor = -1;
+  }
+  task->done = 1;
+  unsigned char ready = 1;
+  ssize_t ignored = write(task->write_descriptor, &ready, 1);
+  (void)ignored;
+  close(task->write_descriptor);
+  task->write_descriptor = -1;
+  return NULL;
+}
+
+static void ono_relay_task_free(OnoRelayTask *task) {
+  if (!task) return;
+  task->magic = 0;
+  free(task->method);
+  free(task->url);
+  free(task->header_block);
+  free(task->initial_body);
+  free(task);
+}
+
+static void ono_relay_task_cancel_owner(void *owner) {
+  OnoRelayTask *task = owner;
+  if (!task || task->magic != ONO_RELAY_TASK_MAGIC) return;
+  task->cancelled = 1;
+  if (task->thread_started) pthread_join(task->thread, NULL);
+  if (task->client_descriptor >= 0) close(task->client_descriptor);
+  if (task->write_descriptor >= 0) close(task->write_descriptor);
+  ono_relay_task_free(task);
+}
+
+static OnoVal ono_relay_error(const char *message) {
+  const char *keys[1] = {"message"};
+  const char *text = message ? message : "native HTTPS relay failed";
+  OnoVal values[1] = {ono_v_str(text, (int64_t)strlen(text))};
+  return ono_v_rec("RelayError", keys, values, 1);
+}
+
+static OnoVal ono_relay_step_error(const char *constructor, OnoVal reactor,
+                                   const char *message) {
+  const char *keys[2] = {"reactor", "error"};
+  OnoVal values[2] = {reactor, ono_relay_error(message)};
+  return ono_v_rec(constructor, keys, values, 2);
+}
+
+OnoVal ono_posix_http_relay_start(OnoVal reactor_value, OnoVal connection,
+                                  OnoVal request) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  int64_t slot = -1;
+  if (!reactor || !ono_net_token_slot(reactor, connection, ONO_NET_CONNECTION, &slot)) {
+    return ono_relay_step_error("RelayRawStartFailed", reactor_value,
+                                "invalid or stale relay connection");
+  }
+  pthread_once(&ono_curl_once, ono_curl_initialize);
+  if (!ono_curl.ready) return ono_relay_step_error(
+    "RelayRawStartFailed", reactor_value, "native libcurl is unavailable");
+  int64_t remaining = ono_as_int(ono_field(request, "remainingBodyBytes"));
+  int64_t timeout = ono_as_int(ono_field(request, "timeoutMilliseconds"));
+  int64_t maximum_request = ono_as_int(ono_field(request, "maximumRequestBytes"));
+  int64_t maximum_response = ono_as_int(ono_field(request, "maximumResponseBytes"));
+  bool chunked_body = ono_as_bool(ono_field(request, "chunkedBody"));
+  OnoVal initial_value = ono_field(request, "initialBody");
+  int64_t initial_length = ono_string_len(initial_value);
+  if (remaining < 0 || timeout < 1 || timeout > 300000 ||
+      maximum_request < 1 || maximum_request > 268435456 ||
+      maximum_response < 1 || maximum_response > 268435456 ||
+      initial_length < 0 || initial_length > maximum_request ||
+      remaining > maximum_request - initial_length) {
+    return ono_relay_step_error("RelayRawStartFailed", reactor_value,
+                                "invalid native HTTPS relay bounds");
+  }
+  OnoRelayTask *task = calloc(1, sizeof *task);
+  if (!task) return ono_relay_step_error(
+    "RelayRawStartFailed", reactor_value, "cannot allocate native HTTPS relay");
+  task->magic = ONO_RELAY_TASK_MAGIC;
+  task->reactor = reactor;
+  task->slot = slot;
+  task->client_descriptor = reactor->slots[slot].descriptor;
+  task->read_descriptor = -1;
+  task->write_descriptor = -1;
+  task->remaining_body = (size_t)remaining;
+  task->chunked_body = chunked_body;
+  task->maximum_chunk_wire_bytes = (size_t)maximum_request +
+    (size_t)maximum_request / 2 + 8192;
+  task->chunk_state = ONO_RELAY_CHUNK_SIZE;
+  task->expect_continue = ono_as_bool(ono_field(request, "expectContinue"));
+  task->timeout_milliseconds = (long)timeout;
+  task->maximum_request_bytes = (size_t)maximum_request;
+  task->maximum_response_bytes = (size_t)maximum_response;
+  task->method = ono_http_copy_value(ono_field(request, "method"), NULL);
+  task->url = ono_http_copy_value(ono_field(request, "url"), NULL);
+  task->header_block = ono_http_copy_value(ono_field(request, "headerBlock"), NULL);
+  task->initial_length = (size_t)initial_length;
+  task->initial_body = malloc(task->initial_length == 0 ? 1 : task->initial_length);
+  if (!task->method || !task->url || !task->header_block || !task->initial_body ||
+      (strcmp(task->method, "GET") != 0 && strcmp(task->method, "POST") != 0) ||
+      (strcmp(task->method, "GET") == 0 &&
+       (task->initial_length != 0 || task->remaining_body != 0 ||
+        task->chunked_body))) {
+    task->client_descriptor = -1;
+    ono_relay_task_free(task);
+    return ono_relay_step_error("RelayRawStartFailed", reactor_value,
+                                "invalid native HTTPS relay request");
+  }
+  if (task->initial_length) {
+    memcpy(task->initial_body, ono_as_cstr(initial_value), task->initial_length);
+  }
+  int descriptors[2];
+  if (pipe(descriptors) != 0) {
+    task->client_descriptor = -1;
+    ono_relay_task_free(task);
+    return ono_relay_step_error("RelayRawStartFailed", reactor_value,
+                                "cannot create HTTPS relay completion descriptor");
+  }
+  task->read_descriptor = descriptors[0];
+  task->write_descriptor = descriptors[1];
+  ono_net_configure_descriptor(task->read_descriptor);
+  ono_stream_set_cloexec(task->write_descriptor);
+  ono_stream_disable_sigpipe(task->write_descriptor);
+  reactor->slots[slot].descriptor = task->read_descriptor;
+  reactor->slots[slot].kind = ONO_NET_BACKGROUND;
+  reactor->slots[slot].interest = POLLIN;
+  reactor->slots[slot].owner = task;
+  reactor->slots[slot].cancel_owner = ono_relay_task_cancel_owner;
+  int thread_error = pthread_create(&task->thread, NULL, ono_relay_worker, task);
+  if (thread_error != 0) {
+    reactor->slots[slot].descriptor = task->client_descriptor;
+    reactor->slots[slot].kind = ONO_NET_CONNECTION;
+    reactor->slots[slot].interest = 0;
+    reactor->slots[slot].owner = NULL;
+    reactor->slots[slot].cancel_owner = NULL;
+    close(task->read_descriptor);
+    close(task->write_descriptor);
+    task->read_descriptor = -1;
+    task->write_descriptor = -1;
+    task->client_descriptor = -1;
+    ono_relay_task_free(task);
+    return ono_relay_step_error("RelayRawStartFailed", reactor_value,
+                                "cannot start native HTTPS relay worker");
+  }
+  task->thread_started = true;
+  OnoVal background = ono_net_token("BackgroundTask", reactor, slot);
+  const char *task_keys[2] = {"background", "identity"};
+  OnoVal task_values[2] = {
+    background,
+    ono_v_int((int64_t)(uintptr_t)task),
+  };
+  OnoVal task_value = ono_v_rec("RelayTask", task_keys, task_values, 2);
+  const char *keys[2] = {"reactor", "task"};
+  OnoVal values[2] = {reactor_value, task_value};
+  return ono_v_rec("RelayRawStarted", keys, values, 2);
+}
+
+static OnoRelayTask *ono_relay_task(OnoVal value) {
+  OnoRelayTask *task = (OnoRelayTask *)(uintptr_t)ono_as_int(ono_field(value, "identity"));
+  return task && task->magic == ONO_RELAY_TASK_MAGIC ? task : NULL;
+}
+
+OnoVal ono_posix_http_relay_poll(OnoVal reactor_value, OnoVal task_value,
+                                 OnoVal event) {
+  OnoNetReactor *reactor = ono_net_reactor(reactor_value);
+  OnoRelayTask *task = ono_relay_task(task_value);
+  int64_t slot = -1;
+  OnoVal background = ono_field(task_value, "background");
+  if (!reactor || !task || task->reactor != reactor ||
+      !ono_net_token_slot(reactor, background, ONO_NET_BACKGROUND, &slot) ||
+      slot != task->slot) {
+    return ono_relay_step_error("RelayRawFailed", reactor_value,
+                                "invalid or stale native HTTPS relay");
+  }
+  if (!ono_is_tag(event, "BackgroundReady") ||
+      !ono_as_bool(ono_rt_eq(ono_field(event, "task"), background)) || !task->done) {
+    const char *keys[1] = {"reactor"};
+    OnoVal values[1] = {reactor_value};
+    return ono_v_rec("RelayRawPending", keys, values, 1);
+  }
+  unsigned char byte;
+  ssize_t ignored = read(task->read_descriptor, &byte, 1);
+  (void)ignored;
+  pthread_join(task->thread, NULL);
+  task->thread_started = false;
+  reactor->slots[slot].cancel_owner = NULL;
+  reactor->slots[slot].owner = NULL;
+  ono_net_unregister(reactor, slot);
+  close(task->read_descriptor);
+  task->read_descriptor = -1;
+  bool failed = task->curl_code != 0 || task->error[0] != '\0';
+  long status = task->status;
+  size_t uploaded = task->uploaded_bytes;
+  size_t downloaded = task->downloaded_bytes;
+  char error[512];
+  snprintf(error, sizeof error, "%s",
+           task->error[0] ? task->error : "native HTTPS relay failed");
+  ono_relay_task_free(task);
+  if (failed) return ono_relay_step_error("RelayRawFailed", reactor_value, error);
+  const char *keys[4] = {"reactor", "status", "uploadedBytes", "downloadedBytes"};
+  OnoVal values[4] = {
+    reactor_value,
+    ono_v_int(status),
+    ono_v_int((int64_t)uploaded),
+    ono_v_int((int64_t)downloaded),
+  };
+  return ono_v_rec("RelayRawCompleted", keys, values, 4);
+}
+
 static bool ono_valid_utf8(const unsigned char *bytes, size_t length) {
   size_t i = 0;
   while (i < length) {
@@ -2362,6 +4861,55 @@ static bool ono_valid_utf8(const unsigned char *bytes, size_t length) {
   return true;
 }
 
+static OnoVal ono_fs_read_bounded_descriptor(int descriptor, OnoVal subject,
+                                              int64_t maximum, bool require_utf8,
+                                              const char *operation) {
+  struct stat status;
+  if (fstat(descriptor, &status) != 0) {
+    int error_code = errno; close(descriptor);
+    return ono_system_errno_result(operation, subject, error_code);
+  }
+  if (!S_ISREG(status.st_mode)) {
+    close(descriptor);
+    return ono_v_err(ono_system_error_value("Unsupported", operation, subject,
+                                           0, "bounded whole-file reads require a regular file"));
+  }
+  if (status.st_size < 0 || status.st_size > maximum) {
+    close(descriptor);
+    return ono_system_limit_result(operation, subject, "file exceeds maximumBytes");
+  }
+  size_t capacity = (size_t)maximum + 1;
+  char *buffer = malloc(capacity == 0 ? 1 : capacity);
+  if (!buffer) {
+    close(descriptor);
+    return ono_system_limit_result(operation, subject, "out of memory reading file");
+  }
+  size_t length = 0;
+  while (length < capacity) {
+    ssize_t count = read(descriptor, buffer + length, capacity - length);
+    if (count < 0 && errno == EINTR) continue;
+    if (count < 0) {
+      int error_code = errno; free(buffer); close(descriptor);
+      return ono_system_errno_result(operation, subject, error_code);
+    }
+    if (count == 0) break;
+    length += (size_t)count;
+  }
+  close(descriptor);
+  if (length > (size_t)maximum) {
+    free(buffer);
+    return ono_system_limit_result(operation, subject, "file grew beyond maximumBytes while reading");
+  }
+  if (require_utf8 && !ono_valid_utf8((const unsigned char *)buffer, length)) {
+    free(buffer);
+    return ono_v_err(ono_system_error_value("InvalidData", operation, subject,
+                                           EILSEQ, "file is not valid UTF-8"));
+  }
+  OnoVal result = ono_v_str(buffer, (int64_t)length);
+  free(buffer);
+  return ono_v_ok(result);
+}
+
 static OnoVal ono_fs_read_bounded(OnoVal path, OnoVal maximum_bytes,
                                   bool require_utf8) {
   OnoVal path_string = ono_path_string(path);
@@ -2372,56 +4920,445 @@ static OnoVal ono_fs_read_bounded(OnoVal path, OnoVal maximum_bytes,
                                            EINVAL,
                                            "maximumBytes must be between 0 and 67108864"));
   }
-  int descriptor = open(ono_as_cstr(path_string), O_RDONLY);
+  int descriptor = open(ono_as_cstr(path_string), O_RDONLY | O_CLOEXEC);
   if (descriptor < 0) return ono_system_errno_result(operation, path_string, errno);
+  return ono_fs_read_bounded_descriptor(descriptor, path_string, maximum,
+                                        require_utf8, operation);
+}
+
+OnoVal ono_posix_fs_read_bytes_bounded(OnoVal path, OnoVal maximum_bytes) {
+  return ono_fs_read_bounded(path, maximum_bytes, false);
+}
+
+OnoVal ono_posix_fs_read_bytes_beneath(OnoVal root, OnoVal relative,
+                                       OnoVal maximum_bytes) {
+  const char *operation = "fs.readBytesBeneath";
+  OnoVal root_string = ono_path_string(root);
+  OnoVal relative_string = ono_path_string(relative);
+  const char *relative_path = ono_as_cstr(relative_string);
+  int64_t maximum = ono_as_int(maximum_bytes);
+  if (maximum < 0 || maximum > 64 * 1024 * 1024) {
+    return ono_v_err(ono_system_error_value("InvalidInput", operation, relative_string,
+                                           EINVAL,
+                                           "maximumBytes must be between 0 and 67108864"));
+  }
+  size_t relative_length = strlen(relative_path);
+  if (relative_length == 0 || relative_path[0] == '/' ||
+      relative_path[relative_length - 1] == '/') {
+    return ono_v_err(ono_system_error_value("InvalidInput", operation, relative_string,
+                                           EINVAL,
+                                           "relative path must be non-empty and relative"));
+  }
+
+  int descriptor = open(ono_as_cstr(root_string),
+                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (descriptor < 0) return ono_system_errno_result(operation, root_string, errno);
+
+  char *path_copy = malloc(relative_length + 1);
+  if (!path_copy) {
+    close(descriptor);
+    return ono_system_limit_result(operation, relative_string,
+                                   "out of memory traversing relative path");
+  }
+  memcpy(path_copy, relative_path, relative_length + 1);
+  char *segment = path_copy;
+  for (;;) {
+    char *separator = strchr(segment, '/');
+    bool final = separator == NULL;
+    if (separator) *separator = '\0';
+    if (segment[0] == '\0' || strcmp(segment, ".") == 0 ||
+        strcmp(segment, "..") == 0) {
+      free(path_copy);
+      close(descriptor);
+      return ono_v_err(ono_system_error_value("InvalidInput", operation,
+                                             relative_string, EINVAL,
+                                             "relative path contains an invalid component"));
+    }
+    int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+    if (!final) flags |= O_DIRECTORY;
+    int next_descriptor = openat(descriptor, segment, flags);
+    if (next_descriptor < 0) {
+      int error_code = errno;
+      free(path_copy);
+      close(descriptor);
+      return ono_system_errno_result(operation, relative_string, error_code);
+    }
+    close(descriptor);
+    descriptor = next_descriptor;
+    if (final) break;
+    segment = separator + 1;
+  }
+  free(path_copy);
+  return ono_fs_read_bounded_descriptor(descriptor, relative_string, maximum,
+                                        false, operation);
+}
+
+OnoVal ono_posix_fs_read_bytes_range_beneath(OnoVal root, OnoVal relative,
+                                             OnoVal offset_value,
+                                             OnoVal maximum_bytes) {
+  const char *operation = "fs.readBytesRangeBeneath";
+  OnoVal root_string = ono_path_string(root);
+  OnoVal relative_string = ono_path_string(relative);
+  const char *relative_path = ono_as_cstr(relative_string);
+  int64_t offset = ono_as_int(offset_value);
+  int64_t maximum = ono_as_int(maximum_bytes);
+  if (offset < 0) {
+    return ono_v_err(ono_system_error_value("InvalidInput", operation,
+                                           relative_string, EINVAL,
+                                           "offset must not be negative"));
+  }
+  if (maximum < 0 || maximum > 64 * 1024 * 1024) {
+    return ono_v_err(ono_system_error_value("InvalidInput", operation,
+                                           relative_string, EINVAL,
+                                           "maximumBytes must be between 0 and 67108864"));
+  }
+  off_t host_offset = (off_t)offset;
+  if ((int64_t)host_offset != offset) {
+    return ono_system_limit_result(operation, relative_string,
+                                   "offset is not representable by the host filesystem");
+  }
+  size_t relative_length = strlen(relative_path);
+  if (relative_length == 0 || relative_path[0] == '/' ||
+      relative_path[relative_length - 1] == '/') {
+    return ono_v_err(ono_system_error_value("InvalidInput", operation,
+                                           relative_string, EINVAL,
+                                           "relative path must be non-empty and relative"));
+  }
+
+  int descriptor = open(ono_as_cstr(root_string),
+                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (descriptor < 0) return ono_system_errno_result(operation, root_string, errno);
+  char *path_copy = malloc(relative_length + 1);
+  if (!path_copy) {
+    close(descriptor);
+    return ono_system_limit_result(operation, relative_string,
+                                   "out of memory traversing relative path");
+  }
+  memcpy(path_copy, relative_path, relative_length + 1);
+  char *segment = path_copy;
+  for (;;) {
+    char *separator = strchr(segment, '/');
+    bool final = separator == NULL;
+    if (separator) *separator = '\0';
+    if (segment[0] == '\0' || strcmp(segment, ".") == 0 ||
+        strcmp(segment, "..") == 0) {
+      free(path_copy);
+      close(descriptor);
+      return ono_v_err(ono_system_error_value(
+        "InvalidInput", operation, relative_string, EINVAL,
+        "relative path contains an invalid component"));
+    }
+    int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+    if (!final) flags |= O_DIRECTORY;
+    int next_descriptor = openat(descriptor, segment, flags);
+    if (next_descriptor < 0) {
+      int error_code = errno;
+      free(path_copy);
+      close(descriptor);
+      return ono_system_errno_result(operation, relative_string, error_code);
+    }
+    close(descriptor);
+    descriptor = next_descriptor;
+    if (final) break;
+    segment = separator + 1;
+  }
+  free(path_copy);
+
   struct stat status;
   if (fstat(descriptor, &status) != 0) {
-    int error_code = errno; close(descriptor);
-    return ono_system_errno_result(operation, path_string, error_code);
+    int error_code = errno;
+    close(descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
   }
   if (!S_ISREG(status.st_mode)) {
     close(descriptor);
-    return ono_v_err(ono_system_error_value("Unsupported", operation, path_string,
-                                           0, "bounded whole-file reads require a regular file"));
+    return ono_v_err(ono_system_error_value(
+      "Unsupported", operation, relative_string, 0,
+      "bounded range reads require a regular file"));
   }
-  if (status.st_size < 0 || status.st_size > maximum) {
-    close(descriptor);
-    return ono_system_limit_result(operation, path_string, "file exceeds maximumBytes");
-  }
-  size_t capacity = (size_t)maximum + 1;
+  size_t capacity = (size_t)maximum;
   char *buffer = malloc(capacity == 0 ? 1 : capacity);
   if (!buffer) {
     close(descriptor);
-    return ono_system_limit_result(operation, path_string, "out of memory reading file");
+    return ono_system_limit_result(operation, relative_string,
+                                   "out of memory reading file range");
   }
   size_t length = 0;
   while (length < capacity) {
-    ssize_t count = read(descriptor, buffer + length, capacity - length);
+    if (length > (size_t)INT64_MAX - (size_t)offset) {
+      free(buffer);
+      close(descriptor);
+      return ono_system_limit_result(operation, relative_string,
+                                     "file range offset overflow");
+    }
+    ssize_t count = pread(descriptor, buffer + length, capacity - length,
+                          host_offset + (off_t)length);
     if (count < 0 && errno == EINTR) continue;
     if (count < 0) {
-      int error_code = errno; free(buffer); close(descriptor);
-      return ono_system_errno_result(operation, path_string, error_code);
+      int error_code = errno;
+      free(buffer);
+      close(descriptor);
+      return ono_system_errno_result(operation, relative_string, error_code);
     }
     if (count == 0) break;
     length += (size_t)count;
   }
   close(descriptor);
-  if (length > (size_t)maximum) {
-    free(buffer);
-    return ono_system_limit_result(operation, path_string, "file grew beyond maximumBytes while reading");
-  }
-  if (require_utf8 && !ono_valid_utf8((const unsigned char *)buffer, length)) {
-    free(buffer);
-    return ono_v_err(ono_system_error_value("InvalidData", operation, path_string,
-                                           EILSEQ, "file is not valid UTF-8"));
-  }
   OnoVal result = ono_v_str(buffer, (int64_t)length);
   free(buffer);
   return ono_v_ok(result);
 }
 
-OnoVal ono_posix_fs_read_bytes_bounded(OnoVal path, OnoVal maximum_bytes) {
-  return ono_fs_read_bounded(path, maximum_bytes, false);
+static _Atomic uint64_t ono_fs_atomic_write_sequence = 1;
+
+static bool ono_fs_direct_child(const char *name) {
+  if (!name || !*name || strlen(name) > 255 || strchr(name, '/')) return false;
+  return strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+}
+
+OnoVal ono_posix_fs_create_directory_beneath(OnoVal root, OnoVal relative) {
+  const char *operation = "fs.createDirectoryBeneath";
+  OnoVal root_string = ono_path_string(root);
+  OnoVal relative_string = ono_path_string(relative);
+  const char *name = ono_as_cstr(relative_string);
+  if (!ono_fs_direct_child(name)) {
+    return ono_v_err(ono_system_error_value(
+      "InvalidInput", operation, relative_string, EINVAL,
+      "directory name must be one non-dot relative component"));
+  }
+  int root_descriptor = open(ono_as_cstr(root_string),
+                             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (root_descriptor < 0)
+    return ono_system_errno_result(operation, root_string, errno);
+  if (mkdirat(root_descriptor, name, 0700) != 0) {
+    int error_code = errno;
+    close(root_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  if (fsync(root_descriptor) != 0) {
+    int error_code = errno;
+    (void)unlinkat(root_descriptor, name, AT_REMOVEDIR);
+    close(root_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  close(root_descriptor);
+  return ono_v_ok(ono_v_adt0("Written"));
+}
+
+OnoVal ono_posix_fs_remove_empty_directory_beneath(OnoVal root,
+                                                    OnoVal relative) {
+  const char *operation = "fs.removeEmptyDirectoryBeneath";
+  OnoVal root_string = ono_path_string(root);
+  OnoVal relative_string = ono_path_string(relative);
+  const char *name = ono_as_cstr(relative_string);
+  if (!ono_fs_direct_child(name)) {
+    return ono_v_err(ono_system_error_value(
+      "InvalidInput", operation, relative_string, EINVAL,
+      "directory name must be one non-dot relative component"));
+  }
+  int root_descriptor = open(ono_as_cstr(root_string),
+                             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (root_descriptor < 0)
+    return ono_system_errno_result(operation, root_string, errno);
+  struct stat status;
+  if (fstatat(root_descriptor, name, &status, AT_SYMLINK_NOFOLLOW) != 0) {
+    int error_code = errno;
+    close(root_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  if (!S_ISDIR(status.st_mode)) {
+    close(root_descriptor);
+    return ono_v_err(ono_system_error_value(
+      "Unsupported", operation, relative_string, 0,
+      "target exists and is not a directory"));
+  }
+  if (unlinkat(root_descriptor, name, AT_REMOVEDIR) != 0) {
+    int error_code = errno;
+    close(root_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  if (fsync(root_descriptor) != 0) {
+    int error_code = errno;
+    close(root_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  close(root_descriptor);
+  return ono_v_ok(ono_v_adt0("Written"));
+}
+
+OnoVal ono_posix_fs_write_bytes_beneath(OnoVal root, OnoVal relative,
+                                        OnoVal contents) {
+  const char *operation = "fs.writeBytesBeneath";
+  OnoVal root_string = ono_path_string(root);
+  OnoVal relative_string = ono_path_string(relative);
+  const char *relative_path = ono_as_cstr(relative_string);
+  int64_t contents_length_value = ono_string_len(contents);
+  if (contents_length_value < 0 || contents_length_value > 64 * 1024 * 1024) {
+    return ono_system_limit_result(operation, relative_string,
+                                   "contents exceed the 67108864 byte limit");
+  }
+  size_t relative_length = strlen(relative_path);
+  if (relative_length == 0 || relative_path[0] == '/' ||
+      relative_path[relative_length - 1] == '/') {
+    return ono_v_err(ono_system_error_value("InvalidInput", operation,
+                                           relative_string, EINVAL,
+                                           "relative path must be non-empty and relative"));
+  }
+
+  int parent_descriptor = open(ono_as_cstr(root_string),
+                               O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (parent_descriptor < 0) {
+    return ono_system_errno_result(operation, root_string, errno);
+  }
+
+  char *path_copy = malloc(relative_length + 1);
+  if (!path_copy) {
+    close(parent_descriptor);
+    return ono_system_limit_result(operation, relative_string,
+                                   "out of memory traversing relative path");
+  }
+  memcpy(path_copy, relative_path, relative_length + 1);
+  char *segment = path_copy;
+  char *final_name = NULL;
+  for (;;) {
+    char *separator = strchr(segment, '/');
+    bool final = separator == NULL;
+    if (separator) *separator = '\0';
+    if (segment[0] == '\0' || strcmp(segment, ".") == 0 ||
+        strcmp(segment, "..") == 0) {
+      free(path_copy);
+      close(parent_descriptor);
+      return ono_v_err(ono_system_error_value(
+        "InvalidInput", operation, relative_string, EINVAL,
+        "relative path contains an invalid component"));
+    }
+    if (final) {
+      final_name = segment;
+      break;
+    }
+    int next_descriptor = openat(parent_descriptor, segment,
+                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (next_descriptor < 0) {
+      int error_code = errno;
+      free(path_copy);
+      close(parent_descriptor);
+      return ono_system_errno_result(operation, relative_string, error_code);
+    }
+    close(parent_descriptor);
+    parent_descriptor = next_descriptor;
+    segment = separator + 1;
+  }
+
+  struct stat destination_status;
+  bool destination_exists = false;
+  if (fstatat(parent_descriptor, final_name, &destination_status,
+              AT_SYMLINK_NOFOLLOW) == 0) {
+    destination_exists = true;
+    if (!S_ISREG(destination_status.st_mode)) {
+      free(path_copy);
+      close(parent_descriptor);
+      return ono_v_err(ono_system_error_value(
+        "Unsupported", operation, relative_string, 0,
+        "destination exists and is not a regular file"));
+    }
+  } else if (errno != ENOENT) {
+    int error_code = errno;
+    free(path_copy);
+    close(parent_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+
+  char temporary_name[96];
+  int temporary_descriptor = -1;
+  for (unsigned int attempt = 0; attempt < 128; attempt++) {
+    uint64_t sequence = atomic_fetch_add_explicit(
+      &ono_fs_atomic_write_sequence, 1, memory_order_relaxed);
+    int formatted = snprintf(temporary_name, sizeof(temporary_name),
+                             ".ono-write-%ld-%llu", (long)getpid(),
+                             (unsigned long long)sequence);
+    if (formatted < 0 || (size_t)formatted >= sizeof(temporary_name)) {
+      free(path_copy);
+      close(parent_descriptor);
+      return ono_system_limit_result(operation, relative_string,
+                                     "temporary filename is too large");
+    }
+    temporary_descriptor = openat(parent_descriptor, temporary_name,
+                                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
+                                  O_NOFOLLOW, 0666);
+    if (temporary_descriptor >= 0) break;
+    if (errno != EEXIST) {
+      int error_code = errno;
+      free(path_copy);
+      close(parent_descriptor);
+      return ono_system_errno_result(operation, relative_string, error_code);
+    }
+  }
+  if (temporary_descriptor < 0) {
+    free(path_copy);
+    close(parent_descriptor);
+    return ono_system_limit_result(operation, relative_string,
+                                   "could not allocate a unique temporary file");
+  }
+
+  if (destination_exists &&
+      fchmod(temporary_descriptor, destination_status.st_mode & 07777) != 0) {
+    int error_code = errno;
+    close(temporary_descriptor);
+    unlinkat(parent_descriptor, temporary_name, 0);
+    free(path_copy);
+    close(parent_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+
+  const char *data = ono_as_cstr(contents);
+  size_t contents_length = (size_t)contents_length_value;
+  size_t written = 0;
+  while (written < contents_length) {
+    ssize_t count = write(temporary_descriptor, data + written,
+                          contents_length - written);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) {
+      int error_code = count < 0 ? errno : EIO;
+      close(temporary_descriptor);
+      unlinkat(parent_descriptor, temporary_name, 0);
+      free(path_copy);
+      close(parent_descriptor);
+      return ono_system_errno_result(operation, relative_string, error_code);
+    }
+    written += (size_t)count;
+  }
+  if (fsync(temporary_descriptor) != 0) {
+    int error_code = errno;
+    close(temporary_descriptor);
+    unlinkat(parent_descriptor, temporary_name, 0);
+    free(path_copy);
+    close(parent_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  if (close(temporary_descriptor) != 0) {
+    int error_code = errno;
+    unlinkat(parent_descriptor, temporary_name, 0);
+    free(path_copy);
+    close(parent_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  if (renameat(parent_descriptor, temporary_name,
+               parent_descriptor, final_name) != 0) {
+    int error_code = errno;
+    unlinkat(parent_descriptor, temporary_name, 0);
+    free(path_copy);
+    close(parent_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  if (fsync(parent_descriptor) != 0) {
+    int error_code = errno;
+    free(path_copy);
+    close(parent_descriptor);
+    return ono_system_errno_result(operation, relative_string, error_code);
+  }
+  free(path_copy);
+  close(parent_descriptor);
+  return ono_v_ok(ono_v_adt0("Written"));
 }
 
 OnoVal ono_posix_fs_read_text_bounded(OnoVal path, OnoVal maximum_bytes) {
@@ -2742,56 +5679,365 @@ static void ono_spawn_discard_request_streams(OnoVal request) {
   }
 }
 
-static char **ono_spawn_environment(OnoVal environment, size_t *count_out,
-                                    int *error_out) {
-  *count_out = 0;
-  *error_out = 0;
-  if (ono_is_tag(environment, "InheritEnvironment")) return environ;
-  OnoVal variables = ono_field(environment, "variables");
+static bool ono_environment_entry_has_name(const char *entry,
+                                           const char *name,
+                                           size_t name_length) {
+  return strncmp(entry, name, name_length) == 0 && entry[name_length] == '=';
+}
+
+static bool ono_environment_list_has_name_before(OnoVal variables,
+                                                 int64_t before,
+                                                 OnoVal name) {
+  size_t name_length = (size_t)ono_string_len(name);
+  const char *name_text = ono_as_cstr(name);
+  for (int64_t index = 0; index < before; index++) {
+    OnoVal prior_name = ono_field(ono_list_get(variables, index), "name");
+    if ((size_t)ono_string_len(prior_name) == name_length
+        && memcmp(ono_as_cstr(prior_name), name_text, name_length) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool ono_environment_name_is_overridden(OnoVal variables,
+                                               const char *entry) {
   int64_t count = ono_list_len(variables);
-  if (count < 0 || count > 65535) {
+  for (int64_t index = 0; index < count; index++) {
+    OnoVal name = ono_field(ono_list_get(variables, index), "name");
+    if (ono_environment_entry_has_name(
+          entry, ono_as_cstr(name), (size_t)ono_string_len(name))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool ono_environment_size_add(size_t *total, size_t amount,
+                                     size_t maximum) {
+  if (amount > maximum || *total > maximum - amount) return false;
+  *total += amount;
+  return true;
+}
+
+static char **ono_spawn_environment(OnoVal environment, size_t *count_out,
+                                    bool *borrowed_out, int *error_out) {
+  *count_out = 0;
+  *borrowed_out = false;
+  *error_out = 0;
+  if (ono_is_tag(environment, "InheritEnvironment")) {
+    *borrowed_out = true;
+    return environ;
+  }
+
+  bool inherits = ono_is_tag(environment, "InheritEnvironmentWith");
+  OnoVal variables = ono_field(
+    environment, inherits ? "overrides" : "variables");
+  int64_t variable_count = ono_list_len(variables);
+  if (variable_count < 0 || variable_count > 65535) {
     *error_out = E2BIG;
     return NULL;
   }
-  char **result = calloc((size_t)count + 1, sizeof(char *));
+
+  size_t inherited_count = 0;
+  size_t encoded_bytes = 0;
+  long argument_max_value = sysconf(_SC_ARG_MAX);
+  size_t argument_max = argument_max_value > 0
+    ? (size_t)argument_max_value
+    : (size_t)1048576;
+  if (inherits) {
+    for (size_t index = 0; environ[index] != NULL; index++) {
+      if (ono_environment_name_is_overridden(variables, environ[index])) continue;
+      if (inherited_count == 65535
+          || !ono_environment_size_add(
+            &encoded_bytes, strlen(environ[index]) + 1, argument_max)) {
+        *error_out = E2BIG;
+        return NULL;
+      }
+      inherited_count++;
+    }
+  }
+  if ((size_t)variable_count > 65535 - inherited_count) {
+    *error_out = E2BIG;
+    return NULL;
+  }
+  for (int64_t index = 0; index < variable_count; index++) {
+    OnoVal variable = ono_list_get(variables, index);
+    OnoVal name = ono_field(variable, "name");
+    OnoVal value = ono_field(variable, "value");
+    if (ono_environment_list_has_name_before(variables, index, name)) {
+      *error_out = EINVAL;
+      return NULL;
+    }
+    size_t name_length = (size_t)ono_string_len(name);
+    size_t value_length = (size_t)ono_string_len(value);
+    if (name_length > SIZE_MAX - value_length - 2
+        || !ono_environment_size_add(
+          &encoded_bytes, name_length + value_length + 2, argument_max)) {
+      *error_out = E2BIG;
+      return NULL;
+    }
+  }
+
+  size_t count = inherited_count + (size_t)variable_count;
+  char **result = calloc(count + 1, sizeof(char *));
   if (!result) {
     *error_out = ENOMEM;
     return NULL;
   }
-  for (int64_t i = 0; i < count; i++) {
+  size_t output_index = 0;
+  if (inherits) {
+    for (size_t index = 0; environ[index] != NULL; index++) {
+      if (ono_environment_name_is_overridden(variables, environ[index])) continue;
+      result[output_index] = strdup(environ[index]);
+      if (!result[output_index]) {
+        *error_out = ENOMEM;
+        break;
+      }
+      output_index++;
+    }
+  }
+  for (int64_t i = 0; i < variable_count && *error_out == 0; i++) {
     OnoVal variable = ono_list_get(variables, i);
     OnoVal name = ono_field(variable, "name");
     OnoVal value = ono_field(variable, "value");
     size_t name_length = (size_t)ono_string_len(name);
     size_t value_length = (size_t)ono_string_len(value);
-    if (name_length > SIZE_MAX - value_length - 2) {
-      *error_out = E2BIG;
-      break;
-    }
-    result[i] = malloc(name_length + value_length + 2);
-    if (!result[i]) {
+    result[output_index] = malloc(name_length + value_length + 2);
+    if (!result[output_index]) {
       *error_out = ENOMEM;
       break;
     }
-    memcpy(result[i], ono_as_cstr(name), name_length);
-    result[i][name_length] = '=';
-    memcpy(result[i] + name_length + 1, ono_as_cstr(value), value_length);
-    result[i][name_length + value_length + 1] = '\0';
-    *count_out = (size_t)i + 1;
+    memcpy(result[output_index], ono_as_cstr(name), name_length);
+    result[output_index][name_length] = '=';
+    memcpy(result[output_index] + name_length + 1, ono_as_cstr(value), value_length);
+    result[output_index][name_length + value_length + 1] = '\0';
+    output_index++;
   }
   if (*error_out != 0) {
-    for (size_t i = 0; i < *count_out; i++) free(result[i]);
+    for (size_t i = 0; i < output_index; i++) free(result[i]);
     free(result);
     return NULL;
   }
+  *count_out = count;
   return result;
 }
 
 static void ono_spawn_free_environment(char **environment, size_t count,
-                                       bool inherited) {
-  if (inherited || !environment) return;
+                                       bool borrowed) {
+  if (borrowed || !environment) return;
   for (size_t i = 0; i < count; i++) free(environment[i]);
   free(environment);
+}
+
+OnoVal ono_posix_terminal_spawn(OnoVal request) {
+  const char *operation = "terminal.spawn";
+  OnoVal command = ono_field(request, "command");
+  OnoVal program = ono_field(command, "program");
+  OnoVal arguments = ono_field(command, "arguments");
+  OnoVal executable_value = ono_is_tag(program, "SearchPath")
+    ? ono_field(program, "name")
+    : ono_path_string(ono_field(program, "path"));
+  const char *executable = ono_as_cstr(executable_value);
+  bool search_path = ono_is_tag(program, "SearchPath");
+  OnoVal dimensions = ono_field(request, "dimensions");
+  int64_t columns = ono_as_int(ono_field(dimensions, "columns"));
+  int64_t rows = ono_as_int(ono_field(dimensions, "rows"));
+  if (columns < 1 || columns > 1000 || rows < 1 || rows > 1000) {
+    return ono_v_err(ono_system_error_value(
+      "InvalidInput", operation, executable_value, EINVAL,
+      "terminal columns and rows must each be between 1 and 1000"));
+  }
+  int64_t argument_count = ono_list_len(arguments);
+  if (argument_count < 0 || argument_count > 65535) {
+    return ono_system_limit_result(operation, executable_value,
+                                   "too many process arguments");
+  }
+  char **argv = calloc((size_t)argument_count + 2, sizeof(char *));
+  if (!argv) {
+    return ono_system_limit_result(operation, executable_value,
+                                   "out of memory preparing arguments");
+  }
+  argv[0] = (char *)executable;
+  for (int64_t index = 0; index < argument_count; index++) {
+    argv[index + 1] = (char *)ono_as_cstr(
+      ono_field(ono_list_get(arguments, index), "value"));
+  }
+
+  OnoVal environment_value = ono_field(request, "environment");
+  bool exact_environment = ono_is_tag(environment_value, "ExactEnvironment");
+  if (search_path && exact_environment) {
+    free(argv);
+    return ono_v_err(ono_system_error_value(
+      "Unsupported", operation, executable_value, 0,
+      "PATH lookup with an exact terminal environment is unsupported; use an exact executable path"));
+  }
+  size_t environment_count = 0;
+  bool borrowed_environment = false;
+  int preparation_error = 0;
+  char **environment = ono_spawn_environment(
+    environment_value, &environment_count, &borrowed_environment,
+    &preparation_error);
+  if (!environment) {
+    free(argv);
+    return ono_system_errno_result("terminal.spawn.environment", executable_value,
+                                   preparation_error);
+  }
+  struct winsize size;
+  memset(&size, 0, sizeof(size));
+  size.ws_col = (unsigned short)columns;
+  size.ws_row = (unsigned short)rows;
+  int master_descriptor = -1;
+  int slave_descriptor = -1;
+  char slave_name[1024];
+  memset(slave_name, 0, sizeof(slave_name));
+  if (openpty(&master_descriptor, &slave_descriptor, slave_name, NULL, &size) != 0) {
+    int error_code = errno;
+    ono_spawn_free_environment(environment, environment_count, borrowed_environment);
+    free(argv);
+    return ono_system_errno_result(operation, executable_value, error_code);
+  }
+  close(slave_descriptor);
+  if (master_descriptor < 3) {
+    int elevated = fcntl(master_descriptor, F_DUPFD_CLOEXEC, 3);
+    int error_code = elevated < 0 ? errno : 0;
+    close(master_descriptor);
+    master_descriptor = elevated;
+    if (master_descriptor < 0) {
+      ono_spawn_free_environment(environment, environment_count, borrowed_environment);
+      free(argv);
+      return ono_system_errno_result(operation, executable_value, error_code);
+    }
+  }
+
+  posix_spawn_file_actions_t actions;
+  posix_spawnattr_t attributes;
+  int spawn_error = posix_spawn_file_actions_init(&actions);
+  bool actions_initialized = spawn_error == 0;
+  if (spawn_error == 0) spawn_error = posix_spawnattr_init(&attributes);
+  bool attributes_initialized = spawn_error == 0;
+  if (spawn_error == 0) {
+    spawn_error = posix_spawn_file_actions_addclose(&actions, master_descriptor);
+  }
+  if (spawn_error == 0) {
+    spawn_error = posix_spawn_file_actions_addopen(
+      &actions, STDIN_FILENO, slave_name, O_RDWR, 0);
+  }
+  if (spawn_error == 0) {
+    spawn_error = posix_spawn_file_actions_adddup2(
+      &actions, STDIN_FILENO, STDOUT_FILENO);
+  }
+  if (spawn_error == 0) {
+    spawn_error = posix_spawn_file_actions_adddup2(
+      &actions, STDIN_FILENO, STDERR_FILENO);
+  }
+  OnoVal directory = ono_field(request, "workingDirectory");
+  if (spawn_error == 0 && ono_is_tag(directory, "AtDirectory")) {
+#ifdef __APPLE__
+    OnoVal directory_path = ono_path_string(ono_field(directory, "path"));
+    spawn_error = posix_spawn_file_actions_addchdir_np(
+      &actions, ono_as_cstr(directory_path));
+#else
+    spawn_error = ENOTSUP;
+#endif
+  }
+  short spawn_flags = 0;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+  spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+#ifdef POSIX_SPAWN_SETSID
+  spawn_flags |= POSIX_SPAWN_SETSID;
+#else
+  if (spawn_error == 0) spawn_error = ENOTSUP;
+#endif
+  if (spawn_error == 0) {
+    spawn_error = posix_spawnattr_setflags(&attributes, spawn_flags);
+  }
+  pid_t pid = -1;
+  if (spawn_error == 0) {
+    spawn_error = search_path
+      ? posix_spawnp(&pid, executable, &actions, &attributes, argv, environment)
+      : posix_spawn(&pid, executable, &actions, &attributes, argv, environment);
+  }
+  if (actions_initialized) posix_spawn_file_actions_destroy(&actions);
+  if (attributes_initialized) posix_spawnattr_destroy(&attributes);
+  ono_spawn_free_environment(environment, environment_count, borrowed_environment);
+  free(argv);
+  if (spawn_error != 0) {
+    close(master_descriptor);
+    return ono_system_errno_result(operation, executable_value, spawn_error);
+  }
+  ono_stream_set_cloexec(master_descriptor);
+  ono_stream_set_nonblocking(master_descriptor);
+  int input_descriptor = dup(master_descriptor);
+  int control_descriptor = dup(master_descriptor);
+  if (input_descriptor < 0 || control_descriptor < 0) {
+    int error_code = errno;
+    if (input_descriptor >= 0) close(input_descriptor);
+    if (control_descriptor >= 0) close(control_descriptor);
+    close(master_descriptor);
+    if (kill(-pid, SIGKILL) != 0) (void)kill(pid, SIGKILL);
+    int ignored_status = 0;
+    while (waitpid(pid, &ignored_status, 0) < 0 && errno == EINTR) {}
+    return ono_system_errno_result(operation, executable_value, error_code);
+  }
+  ono_stream_set_cloexec(input_descriptor);
+  ono_stream_set_nonblocking(input_descriptor);
+  ono_stream_disable_sigpipe(input_descriptor);
+  ono_stream_set_cloexec(control_descriptor);
+
+  const char *control_keys[1] = {"descriptor"};
+  OnoVal control_values[1] = {ono_v_int(control_descriptor)};
+  OnoVal control = ono_v_rec("TerminalControl", control_keys, control_values, 1);
+  const char *keys[5] = {"process", "id", "input", "output", "control"};
+  OnoVal values[5] = {
+    ono_process_handle("ManagedGroup", pid),
+    ono_process_id(pid),
+    ono_stream_handle("StreamWriting", input_descriptor),
+    ono_stream_handle("StreamReading", master_descriptor),
+    control,
+  };
+  return ono_v_ok(ono_v_rec("TerminalProcess", keys, values, 5));
+}
+
+OnoVal ono_posix_terminal_resize(OnoVal control, OnoVal columns_value,
+                                 OnoVal rows_value) {
+  int64_t columns = ono_as_int(columns_value);
+  int64_t rows = ono_as_int(rows_value);
+  if (columns < 1 || columns > 1000 || rows < 1 || rows > 1000) {
+    const char *keys[2] = {"control", "error"};
+    OnoVal values[2] = {
+      control,
+      ono_system_error_value("InvalidInput", "terminal.resize", ono_v_unit(),
+                             EINVAL,
+                             "terminal columns and rows must each be between 1 and 1000"),
+    };
+    return ono_v_rec("TerminalResizeFailed", keys, values, 2);
+  }
+  struct winsize size;
+  memset(&size, 0, sizeof(size));
+  size.ws_col = (unsigned short)columns;
+  size.ws_row = (unsigned short)rows;
+  int descriptor = (int)ono_as_int(ono_field(control, "descriptor"));
+  if (ioctl(descriptor, TIOCSWINSZ, &size) != 0) {
+    const char *keys[2] = {"control", "error"};
+    OnoVal values[2] = {
+      control,
+      ono_system_errno_value("terminal.resize", ono_v_unit(), errno),
+    };
+    return ono_v_rec("TerminalResizeFailed", keys, values, 2);
+  }
+  const char *keys[1] = {"control"};
+  OnoVal values[1] = {control};
+  return ono_v_rec("TerminalResized", keys, values, 1);
+}
+
+OnoVal ono_posix_terminal_close_control(OnoVal control) {
+  int descriptor = (int)ono_as_int(ono_field(control, "descriptor"));
+  if (close(descriptor) != 0) {
+    return ono_system_errno_result("terminal.closeControl", ono_v_unit(), errno);
+  }
+  return ono_v_ok(ono_v_adt0("TerminalControlClosed"));
 }
 
 OnoVal ono_posix_process_spawn(OnoVal request) {
@@ -2821,10 +6067,11 @@ OnoVal ono_posix_process_spawn(OnoVal request) {
   }
 
   OnoVal environment_value = ono_field(request, "environment");
-  bool inherited_environment = ono_is_tag(environment_value, "InheritEnvironment");
   size_t environment_count = 0;
+  bool borrowed_environment = false;
   int preparation_error = 0;
   char **environment = ono_spawn_environment(environment_value, &environment_count,
+                                             &borrowed_environment,
                                              &preparation_error);
   if (!environment) {
     ono_spawn_discard_request_streams(request);
@@ -2839,7 +6086,7 @@ OnoVal ono_posix_process_spawn(OnoVal request) {
   int attribute_error = action_error == 0 ? posix_spawnattr_init(&attributes) : 0;
   if (action_error != 0 || attribute_error != 0) {
     if (action_error == 0) posix_spawn_file_actions_destroy(&actions);
-    ono_spawn_free_environment(environment, environment_count, inherited_environment);
+    ono_spawn_free_environment(environment, environment_count, borrowed_environment);
     ono_spawn_discard_request_streams(request);
     free(argv);
     return ono_system_errno_result("process.spawn", executable_value,
@@ -2915,7 +6162,7 @@ OnoVal ono_posix_process_spawn(OnoVal request) {
   ono_spawn_discard_request_streams(request);
   posix_spawn_file_actions_destroy(&actions);
   posix_spawnattr_destroy(&attributes);
-  ono_spawn_free_environment(environment, environment_count, inherited_environment);
+  ono_spawn_free_environment(environment, environment_count, borrowed_environment);
   free(argv);
   if (spawn_error != 0) {
     return ono_system_errno_result("process.spawn", executable_value, spawn_error);
@@ -3425,6 +6672,345 @@ OnoVal ono_posix_clock_sleep_milliseconds(OnoVal milliseconds) {
   return ono_v_ok(ono_v_adt0("Slept"));
 }
 
+/* ── ono:date POSIX kernel ───────────────────────────────────────────── */
+
+typedef struct {
+  int64_t year;
+  int month;
+  int day;
+  int hour;
+  int minute;
+  int second;
+  int millisecond;
+  int weekday;
+} OnoDateParts;
+
+static int64_t ono_floor_div_i64(int64_t value, int64_t divisor) {
+  int64_t quotient = value / divisor;
+  int64_t remainder = value % divisor;
+  return remainder < 0 ? quotient - 1 : quotient;
+}
+
+/* Howard Hinnant's proleptic Gregorian civil calendar algorithms. */
+static int64_t ono_days_from_civil(int64_t year, unsigned month, unsigned day) {
+  year -= month <= 2;
+  int64_t era = (year >= 0 ? year : year - 399) / 400;
+  unsigned yoe = (unsigned)(year - era * 400);
+  unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+
+static void ono_civil_from_days(int64_t days, int64_t *year,
+                                unsigned *month, unsigned *day) {
+  days += 719468;
+  int64_t era = (days >= 0 ? days : days - 146096) / 146097;
+  unsigned doe = (unsigned)(days - era * 146097);
+  unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  int64_t y = (int64_t)yoe + era * 400;
+  unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  unsigned mp = (5 * doy + 2) / 153;
+  *day = doy - (153 * mp + 2) / 5 + 1;
+  *month = mp + (mp < 10 ? 3 : -9);
+  *year = y + (*month <= 2);
+}
+
+static int64_t ono_date_utc_ms_parts(int64_t year, int64_t month_zero,
+                                     int64_t day, int64_t hour,
+                                     int64_t minute, int64_t second,
+                                     int64_t millisecond) {
+  if (year >= 0 && year <= 99) year += 1900;
+  int64_t normalized_year = year + ono_floor_div_i64(month_zero, 12);
+  int64_t normalized_month = month_zero - ono_floor_div_i64(month_zero, 12) * 12;
+  __int128 days = (__int128)ono_days_from_civil(
+    normalized_year, (unsigned)(normalized_month + 1), 1) + day - 1;
+  __int128 total = days * 86400000 + (__int128)hour * 3600000
+    + (__int128)minute * 60000 + (__int128)second * 1000 + millisecond;
+  if (total > INT64_MAX) return INT64_MAX;
+  if (total < INT64_MIN) return INT64_MIN;
+  return (int64_t)total;
+}
+
+static int64_t ono_date_utc_ms(OnoVal parts) {
+  return ono_date_utc_ms_parts(
+    ono_as_int(ono_field(parts, "year")), ono_as_int(ono_field(parts, "month")),
+    ono_as_int(ono_field(parts, "day")), ono_as_int(ono_field(parts, "hour")),
+    ono_as_int(ono_field(parts, "minute")), ono_as_int(ono_field(parts, "second")),
+    ono_as_int(ono_field(parts, "millisecond")));
+}
+
+static void ono_date_utc_parts(int64_t milliseconds, OnoDateParts *parts) {
+  int64_t days = ono_floor_div_i64(milliseconds, 86400000);
+  int64_t within = milliseconds - days * 86400000;
+  unsigned month, day;
+  ono_civil_from_days(days, &parts->year, &month, &day);
+  parts->month = (int)month - 1;
+  parts->day = (int)day;
+  parts->hour = (int)(within / 3600000);
+  within %= 3600000;
+  parts->minute = (int)(within / 60000);
+  within %= 60000;
+  parts->second = (int)(within / 1000);
+  parts->millisecond = (int)(within % 1000);
+  int64_t weekday = (days + 4) % 7;
+  parts->weekday = (int)(weekday < 0 ? weekday + 7 : weekday);
+}
+
+static bool ono_date_local_parts(int64_t milliseconds, OnoDateParts *parts) {
+  int64_t seconds = ono_floor_div_i64(milliseconds, 1000);
+  time_t instant = (time_t)seconds;
+  if ((int64_t)instant != seconds) return false;
+  struct tm local;
+  if (!localtime_r(&instant, &local)) return false;
+  parts->year = local.tm_year + 1900;
+  parts->month = local.tm_mon;
+  parts->day = local.tm_mday;
+  parts->hour = local.tm_hour;
+  parts->minute = local.tm_min;
+  parts->second = local.tm_sec;
+  parts->millisecond = (int)(milliseconds - seconds * 1000);
+  parts->weekday = local.tm_wday;
+  return true;
+}
+
+static OnoVal ono_date_parse_error(const char *source) {
+  const char *prefix = "unparsable date: ";
+  size_t source_length = strlen(source);
+  size_t prefix_length = strlen(prefix);
+  char *message = malloc(prefix_length + source_length + 1);
+  if (!message) abort();
+  memcpy(message, prefix, prefix_length);
+  memcpy(message + prefix_length, source, source_length + 1);
+  const char *keys[1] = {"message"};
+  OnoVal values[1] = {ono_v_str(message, (int64_t)(prefix_length + source_length))};
+  free(message);
+  return ono_v_err(ono_v_rec("ParseError", keys, values, 1));
+}
+
+static bool ono_date_digits(const char *source, size_t length, size_t at,
+                            size_t count, int *out) {
+  if (at > length || count > length - at) return false;
+  int value = 0;
+  for (size_t i = 0; i < count; i++) {
+    char byte = source[at + i];
+    if (byte < '0' || byte > '9') return false;
+    value = value * 10 + byte - '0';
+  }
+  *out = value;
+  return true;
+}
+
+static bool ono_date_leap(int year) {
+  return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+static int ono_date_month_days(int year, int month) {
+  static const int lengths[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  return month == 2 && ono_date_leap(year) ? 29 : lengths[month - 1];
+}
+
+OnoVal ono_date_now_ms(OnoVal unused) {
+  (void)unused;
+  struct timespec now;
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) ono_panic("date.now: clock failed");
+  return ono_v_int((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+OnoVal ono_date_parse(OnoVal input) {
+  const char *source = ono_as_cstr(input);
+  size_t length = (size_t)ono_string_len(input);
+  int year, month, day;
+  if (length < 10 || !ono_date_digits(source, length, 0, 4, &year)
+      || source[4] != '-' || !ono_date_digits(source, length, 5, 2, &month)
+      || source[7] != '-' || !ono_date_digits(source, length, 8, 2, &day)
+      || month < 1 || month > 12 || day < 1
+      || day > ono_date_month_days(year, month)) {
+    return ono_date_parse_error(source);
+  }
+  if (length == 10) {
+    return ono_v_ok(ono_v_int(ono_date_utc_ms_parts(year, month - 1, day, 0, 0, 0, 0)));
+  }
+  if (source[10] != 'T' && source[10] != ' ') return ono_date_parse_error(source);
+  int hour, minute, second = 0, millisecond = 0;
+  if (!ono_date_digits(source, length, 11, 2, &hour) || source[13] != ':'
+      || !ono_date_digits(source, length, 14, 2, &minute)
+      || hour > 23 || minute > 59) return ono_date_parse_error(source);
+  size_t at = 16;
+  if (at < length && source[at] == ':') {
+    if (!ono_date_digits(source, length, at + 1, 2, &second) || second > 59) {
+      return ono_date_parse_error(source);
+    }
+    at += 3;
+  }
+  if (at < length && source[at] == '.') {
+    at++;
+    size_t digits = 0;
+    while (at < length && source[at] >= '0' && source[at] <= '9') {
+      if (digits < 3) millisecond = millisecond * 10 + source[at] - '0';
+      digits++;
+      at++;
+    }
+    if (digits == 0) return ono_date_parse_error(source);
+    if (digits == 1) millisecond *= 100;
+    else if (digits == 2) millisecond *= 10;
+  }
+  int offset_minutes = 0;
+  bool local = at == length;
+  if (!local) {
+    if (source[at] == 'Z' && at + 1 == length) {
+      at++;
+    } else if ((source[at] == '+' || source[at] == '-') && at + 6 == length) {
+      int offset_hour, offset_minute;
+      if (!ono_date_digits(source, length, at + 1, 2, &offset_hour)
+          || source[at + 3] != ':'
+          || !ono_date_digits(source, length, at + 4, 2, &offset_minute)
+          || offset_hour > 23 || offset_minute > 59) {
+        return ono_date_parse_error(source);
+      }
+      offset_minutes = offset_hour * 60 + offset_minute;
+      if (source[at] == '-') offset_minutes = -offset_minutes;
+      at += 6;
+    } else {
+      return ono_date_parse_error(source);
+    }
+  }
+  if (at != length) return ono_date_parse_error(source);
+  int64_t milliseconds;
+  if (local) {
+    struct tm value;
+    memset(&value, 0, sizeof value);
+    value.tm_year = year - 1900;
+    value.tm_mon = month - 1;
+    value.tm_mday = day;
+    value.tm_hour = hour;
+    value.tm_min = minute;
+    value.tm_sec = second;
+    value.tm_isdst = -1;
+    time_t seconds = mktime(&value);
+    if (seconds == (time_t)-1) return ono_date_parse_error(source);
+    milliseconds = (int64_t)seconds * 1000 + millisecond;
+  } else {
+    milliseconds = ono_date_utc_ms_parts(year, month - 1, day, hour, minute,
+                                         second, millisecond)
+      - (int64_t)offset_minutes * 60000;
+  }
+  return ono_v_ok(ono_v_int(milliseconds));
+}
+
+OnoVal ono_date_utc(OnoVal parts) { return ono_v_int(ono_date_utc_ms(parts)); }
+
+OnoVal ono_date_from_local(OnoVal parts) {
+  struct tm value;
+  memset(&value, 0, sizeof value);
+  int64_t year = ono_as_int(ono_field(parts, "year"));
+  if (year >= 0 && year <= 99) year += 1900;
+  value.tm_year = (int)year - 1900;
+  value.tm_mon = (int)ono_as_int(ono_field(parts, "month"));
+  value.tm_mday = (int)ono_as_int(ono_field(parts, "day"));
+  value.tm_hour = (int)ono_as_int(ono_field(parts, "hour"));
+  value.tm_min = (int)ono_as_int(ono_field(parts, "minute"));
+  value.tm_sec = (int)ono_as_int(ono_field(parts, "second"));
+  value.tm_isdst = -1;
+  time_t seconds = mktime(&value);
+  return ono_v_int((int64_t)seconds * 1000
+    + ono_as_int(ono_field(parts, "millisecond")));
+}
+
+static OnoVal ono_date_part(OnoVal milliseconds, int field, bool utc) {
+  OnoDateParts parts;
+  if (utc) ono_date_utc_parts(ono_as_int(milliseconds), &parts);
+  else if (!ono_date_local_parts(ono_as_int(milliseconds), &parts)) {
+    ono_panic("date accessor: instant is outside host range");
+  }
+  int64_t value = field == 0 ? parts.year : field == 1 ? parts.month
+    : field == 2 ? parts.day : field == 3 ? parts.weekday
+    : field == 4 ? parts.hour : field == 5 ? parts.minute
+    : field == 6 ? parts.second : parts.millisecond;
+  return ono_v_int(value);
+}
+
+#define ONO_DATE_ACCESSOR(name, field, utc) \
+  OnoVal name(OnoVal milliseconds) { return ono_date_part(milliseconds, field, utc); }
+ONO_DATE_ACCESSOR(ono_date_get_full_year, 0, false)
+ONO_DATE_ACCESSOR(ono_date_get_month, 1, false)
+ONO_DATE_ACCESSOR(ono_date_get_date, 2, false)
+ONO_DATE_ACCESSOR(ono_date_get_day, 3, false)
+ONO_DATE_ACCESSOR(ono_date_get_hours, 4, false)
+ONO_DATE_ACCESSOR(ono_date_get_minutes, 5, false)
+ONO_DATE_ACCESSOR(ono_date_get_seconds, 6, false)
+ONO_DATE_ACCESSOR(ono_date_get_milliseconds, 7, false)
+ONO_DATE_ACCESSOR(ono_date_get_utc_full_year, 0, true)
+ONO_DATE_ACCESSOR(ono_date_get_utc_month, 1, true)
+ONO_DATE_ACCESSOR(ono_date_get_utc_date, 2, true)
+ONO_DATE_ACCESSOR(ono_date_get_utc_day, 3, true)
+ONO_DATE_ACCESSOR(ono_date_get_utc_hours, 4, true)
+ONO_DATE_ACCESSOR(ono_date_get_utc_minutes, 5, true)
+ONO_DATE_ACCESSOR(ono_date_get_utc_seconds, 6, true)
+ONO_DATE_ACCESSOR(ono_date_get_utc_milliseconds, 7, true)
+#undef ONO_DATE_ACCESSOR
+
+OnoVal ono_date_get_timezone_offset(OnoVal milliseconds) {
+  int64_t ms = ono_as_int(milliseconds);
+  OnoDateParts local;
+  if (!ono_date_local_parts(ms, &local)) {
+    ono_panic("date.getTimezoneOffset: instant is outside host range");
+  }
+  int64_t local_as_utc = ono_date_utc_ms_parts(
+    local.year, local.month, local.day, local.hour, local.minute,
+    local.second, local.millisecond);
+  return ono_v_int((ms - local_as_utc) / 60000);
+}
+
+OnoVal ono_date_to_iso_string(OnoVal milliseconds) {
+  OnoDateParts parts;
+  ono_date_utc_parts(ono_as_int(milliseconds), &parts);
+  char buffer[48];
+  int length = parts.year >= 0 && parts.year <= 9999
+    ? snprintf(buffer, sizeof buffer, "%04lld-%02d-%02dT%02d:%02d:%02d.%03dZ",
+               (long long)parts.year, parts.month + 1, parts.day, parts.hour,
+               parts.minute, parts.second, parts.millisecond)
+    : snprintf(buffer, sizeof buffer, "%+07lld-%02d-%02dT%02d:%02d:%02d.%03dZ",
+               (long long)parts.year, parts.month + 1, parts.day, parts.hour,
+               parts.minute, parts.second, parts.millisecond);
+  return ono_v_str(buffer, length);
+}
+
+OnoVal ono_date_to_utc_string(OnoVal milliseconds) {
+  static const char *weekdays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  static const char *months[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  OnoDateParts parts;
+  ono_date_utc_parts(ono_as_int(milliseconds), &parts);
+  char buffer[48];
+  int length = snprintf(buffer, sizeof buffer, "%s, %02d %s %04lld %02d:%02d:%02d GMT",
+                        weekdays[parts.weekday], parts.day, months[parts.month],
+                        (long long)parts.year, parts.hour, parts.minute, parts.second);
+  return ono_v_str(buffer, length);
+}
+
+static OnoVal ono_date_local_format(OnoVal milliseconds, const char *format) {
+  int64_t seconds = ono_floor_div_i64(ono_as_int(milliseconds), 1000);
+  time_t instant = (time_t)seconds;
+  struct tm local;
+  if ((int64_t)instant != seconds || !localtime_r(&instant, &local)) {
+    ono_panic("date formatting: instant is outside host range");
+  }
+  char buffer[128];
+  size_t length = strftime(buffer, sizeof buffer, format, &local);
+  if (length == 0) ono_panic("date formatting failed");
+  return ono_v_str(buffer, (int64_t)length);
+}
+
+OnoVal ono_date_to_string(OnoVal milliseconds) {
+  return ono_date_local_format(milliseconds, "%a %b %d %Y %H:%M:%S GMT%z (%Z)");
+}
+OnoVal ono_date_to_date_string(OnoVal milliseconds) {
+  return ono_date_local_format(milliseconds, "%a %b %d %Y");
+}
+OnoVal ono_date_to_time_string(OnoVal milliseconds) {
+  return ono_date_local_format(milliseconds, "%H:%M:%S GMT%z (%Z)");
+}
+
 OnoVal ono_posix_random_bytes(OnoVal count) {
   int64_t requested = ono_as_int(count);
   if (requested < 0 || requested > 64 * 1024 * 1024) {
@@ -3456,6 +7042,687 @@ OnoVal ono_posix_random_bytes(OnoVal count) {
   return ono_v_ok(result);
 }
 
+/* ── ono:crypto POSIX kernel (SHA-1/256, HMAC, PBKDF2, codecs) ─────── */
+
+static uint32_t ono_rotl32(uint32_t value, unsigned bits) {
+  return (value << bits) | (value >> (32 - bits));
+}
+
+static void ono_sha1(const unsigned char *data, size_t length,
+                     unsigned char output[20]) {
+  uint32_t state[5] = {
+    0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u,
+  };
+  if (length > (UINT64_MAX - 9) / 8) ono_panic("crypto.sha1 input too large");
+  size_t padded = length + 1;
+  while (padded % 64 != 56) padded++;
+  if (padded > SIZE_MAX - 8) ono_panic("crypto.sha1 input too large");
+  size_t total = padded + 8;
+  unsigned char *message = calloc(total, 1);
+  if (!message) ono_panic("crypto.sha1 workspace allocation failed");
+  if (length > 0) memcpy(message, data, length);
+  message[length] = 0x80;
+  uint64_t bits = (uint64_t)length * 8;
+  for (size_t i = 0; i < 8; i++) message[total - 1 - i] = (unsigned char)(bits >> (i * 8));
+  for (size_t offset = 0; offset < total; offset += 64) {
+    uint32_t words[80];
+    for (size_t i = 0; i < 16; i++) {
+      size_t at = offset + i * 4;
+      words[i] = ((uint32_t)message[at] << 24)
+        | ((uint32_t)message[at + 1] << 16)
+        | ((uint32_t)message[at + 2] << 8) | message[at + 3];
+    }
+    for (size_t i = 16; i < 80; i++) {
+      words[i] = ono_rotl32(words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16], 1);
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
+    for (size_t i = 0; i < 80; i++) {
+      uint32_t f, constant;
+      if (i < 20) { f = (b & c) | ((~b) & d); constant = 0x5a827999u; }
+      else if (i < 40) { f = b ^ c ^ d; constant = 0x6ed9eba1u; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); constant = 0x8f1bbcdcu; }
+      else { f = b ^ c ^ d; constant = 0xca62c1d6u; }
+      uint32_t next = ono_rotl32(a, 5) + f + e + constant + words[i];
+      e = d; d = c; c = ono_rotl32(b, 30); b = a; a = next;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e;
+  }
+  free(message);
+  for (size_t i = 0; i < 5; i++) {
+    output[i * 4] = (unsigned char)(state[i] >> 24);
+    output[i * 4 + 1] = (unsigned char)(state[i] >> 16);
+    output[i * 4 + 2] = (unsigned char)(state[i] >> 8);
+    output[i * 4 + 3] = (unsigned char)state[i];
+  }
+}
+
+typedef struct {
+  uint32_t state[8];
+  uint64_t bit_length;
+  unsigned char block[64];
+  size_t block_length;
+} OnoSha256;
+
+static uint32_t ono_rotr32(uint32_t value, unsigned bits) {
+  return (value >> bits) | (value << (32 - bits));
+}
+
+static void ono_sha256_transform(OnoSha256 *hash, const unsigned char block[64]) {
+  static const uint32_t constants[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u,
+  };
+  uint32_t words[64];
+  for (size_t i = 0; i < 16; i++) {
+    words[i] = ((uint32_t)block[i * 4] << 24)
+      | ((uint32_t)block[i * 4 + 1] << 16)
+      | ((uint32_t)block[i * 4 + 2] << 8) | block[i * 4 + 3];
+  }
+  for (size_t i = 16; i < 64; i++) {
+    uint32_t s0 = ono_rotr32(words[i - 15], 7) ^ ono_rotr32(words[i - 15], 18)
+      ^ (words[i - 15] >> 3);
+    uint32_t s1 = ono_rotr32(words[i - 2], 17) ^ ono_rotr32(words[i - 2], 19)
+      ^ (words[i - 2] >> 10);
+    words[i] = words[i - 16] + s0 + words[i - 7] + s1;
+  }
+  uint32_t a = hash->state[0], b = hash->state[1], c = hash->state[2], d = hash->state[3];
+  uint32_t e = hash->state[4], f = hash->state[5], g = hash->state[6], h = hash->state[7];
+  for (size_t i = 0; i < 64; i++) {
+    uint32_t sum1 = ono_rotr32(e, 6) ^ ono_rotr32(e, 11) ^ ono_rotr32(e, 25);
+    uint32_t choice = (e & f) ^ (~e & g);
+    uint32_t temp1 = h + sum1 + choice + constants[i] + words[i];
+    uint32_t sum0 = ono_rotr32(a, 2) ^ ono_rotr32(a, 13) ^ ono_rotr32(a, 22);
+    uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
+    uint32_t temp2 = sum0 + majority;
+    h = g; g = f; f = e; e = d + temp1;
+    d = c; c = b; b = a; a = temp1 + temp2;
+  }
+  hash->state[0] += a; hash->state[1] += b; hash->state[2] += c; hash->state[3] += d;
+  hash->state[4] += e; hash->state[5] += f; hash->state[6] += g; hash->state[7] += h;
+}
+
+static void ono_sha256_init(OnoSha256 *hash) {
+  static const uint32_t initial[8] = {
+    0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+    0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u,
+  };
+  memcpy(hash->state, initial, sizeof initial);
+  hash->bit_length = 0;
+  hash->block_length = 0;
+}
+
+static void ono_sha256_update(OnoSha256 *hash, const unsigned char *data, size_t length) {
+  for (size_t i = 0; i < length; i++) {
+    hash->block[hash->block_length++] = data[i];
+    if (hash->block_length == 64) {
+      ono_sha256_transform(hash, hash->block);
+      hash->bit_length += 512;
+      hash->block_length = 0;
+    }
+  }
+}
+
+static void ono_sha256_final(OnoSha256 *hash, unsigned char output[32]) {
+  hash->bit_length += hash->block_length * 8;
+  hash->block[hash->block_length++] = 0x80;
+  if (hash->block_length > 56) {
+    while (hash->block_length < 64) hash->block[hash->block_length++] = 0;
+    ono_sha256_transform(hash, hash->block);
+    hash->block_length = 0;
+  }
+  while (hash->block_length < 56) hash->block[hash->block_length++] = 0;
+  for (size_t i = 0; i < 8; i++) {
+    hash->block[63 - i] = (unsigned char)(hash->bit_length >> (i * 8));
+  }
+  ono_sha256_transform(hash, hash->block);
+  for (size_t i = 0; i < 8; i++) {
+    output[i * 4] = (unsigned char)(hash->state[i] >> 24);
+    output[i * 4 + 1] = (unsigned char)(hash->state[i] >> 16);
+    output[i * 4 + 2] = (unsigned char)(hash->state[i] >> 8);
+    output[i * 4 + 3] = (unsigned char)hash->state[i];
+  }
+}
+
+static void ono_sha256(const unsigned char *data, size_t length,
+                       unsigned char output[32]) {
+  OnoSha256 hash;
+  ono_sha256_init(&hash);
+  ono_sha256_update(&hash, data, length);
+  ono_sha256_final(&hash, output);
+}
+
+static void ono_hmac_sha256(const unsigned char *key, size_t key_length,
+                            const unsigned char *data, size_t data_length,
+                            unsigned char output[32]) {
+  unsigned char normalized[64];
+  memset(normalized, 0, sizeof normalized);
+  if (key_length > 64) ono_sha256(key, key_length, normalized);
+  else if (key_length > 0) memcpy(normalized, key, key_length);
+  unsigned char inner_pad[64], outer_pad[64];
+  for (size_t i = 0; i < 64; i++) {
+    inner_pad[i] = normalized[i] ^ 0x36;
+    outer_pad[i] = normalized[i] ^ 0x5c;
+  }
+  OnoSha256 hash;
+  unsigned char inner[32];
+  ono_sha256_init(&hash);
+  ono_sha256_update(&hash, inner_pad, sizeof inner_pad);
+  ono_sha256_update(&hash, data, data_length);
+  ono_sha256_final(&hash, inner);
+  ono_sha256_init(&hash);
+  ono_sha256_update(&hash, outer_pad, sizeof outer_pad);
+  ono_sha256_update(&hash, inner, sizeof inner);
+  ono_sha256_final(&hash, output);
+}
+
+static OnoVal ono_crypto_error(const char *message) {
+  const char *keys[1] = {"message"};
+  OnoVal values[1] = {ono_v_str(message, (int64_t)strlen(message))};
+  return ono_v_err(ono_v_rec("CryptoError", keys, values, 1));
+}
+
+OnoVal ono_crypto_sha256(OnoVal input) {
+  unsigned char digest[32];
+  ono_sha256((const unsigned char *)ono_as_cstr(input),
+             (size_t)ono_string_len(input), digest);
+  return ono_v_ok(ono_v_str((const char *)digest, sizeof digest));
+}
+
+OnoVal ono_crypto_sha1(OnoVal input) {
+  unsigned char digest[20];
+  ono_sha1((const unsigned char *)ono_as_cstr(input),
+           (size_t)ono_string_len(input), digest);
+  return ono_v_ok(ono_v_str((const char *)digest, sizeof digest));
+}
+
+OnoVal ono_crypto_hmac_sha256(OnoVal key, OnoVal data) {
+  unsigned char digest[32];
+  ono_hmac_sha256((const unsigned char *)ono_as_cstr(key),
+                  (size_t)ono_string_len(key),
+                  (const unsigned char *)ono_as_cstr(data),
+                  (size_t)ono_string_len(data), digest);
+  return ono_v_ok(ono_v_str((const char *)digest, sizeof digest));
+}
+
+OnoVal ono_crypto_pbkdf2_sha256(OnoVal password, OnoVal salt,
+                                OnoVal iteration_value, OnoVal length_value) {
+  int64_t iterations = ono_as_int(iteration_value);
+  int64_t output_length = ono_as_int(length_value);
+  if (iterations < 1 || iterations > 1000000) {
+    return ono_crypto_error("crypto.pbkdf2Sha256: iterations must be between 1 and 1000000");
+  }
+  if (output_length < 1 || output_length > 1024) {
+    return ono_crypto_error("crypto.pbkdf2Sha256: keyLength must be between 1 and 1024");
+  }
+  size_t salt_length = (size_t)ono_string_len(salt);
+  if (salt_length > SIZE_MAX - 4) return ono_crypto_error("crypto.pbkdf2Sha256: salt too large");
+  unsigned char *salt_block = malloc(salt_length + 4);
+  unsigned char *output = malloc((size_t)output_length);
+  if (!salt_block || !output) {
+    free(salt_block); free(output);
+    return ono_crypto_error("crypto.pbkdf2Sha256: out of memory");
+  }
+  memcpy(salt_block, ono_as_cstr(salt), salt_length);
+  const unsigned char *password_bytes = (const unsigned char *)ono_as_cstr(password);
+  size_t password_length = (size_t)ono_string_len(password);
+  size_t produced = 0;
+  for (uint32_t block = 1; produced < (size_t)output_length; block++) {
+    salt_block[salt_length] = (unsigned char)(block >> 24);
+    salt_block[salt_length + 1] = (unsigned char)(block >> 16);
+    salt_block[salt_length + 2] = (unsigned char)(block >> 8);
+    salt_block[salt_length + 3] = (unsigned char)block;
+    unsigned char u[32], accumulated[32];
+    ono_hmac_sha256(password_bytes, password_length, salt_block, salt_length + 4, u);
+    memcpy(accumulated, u, sizeof accumulated);
+    for (int64_t round = 1; round < iterations; round++) {
+      ono_hmac_sha256(password_bytes, password_length, u, sizeof u, u);
+      for (size_t i = 0; i < sizeof u; i++) accumulated[i] ^= u[i];
+    }
+    size_t count = (size_t)output_length - produced;
+    if (count > sizeof accumulated) count = sizeof accumulated;
+    memcpy(output + produced, accumulated, count);
+    produced += count;
+  }
+  OnoVal result = ono_v_ok(ono_v_str((const char *)output, output_length));
+  free(output); free(salt_block);
+  return result;
+}
+
+OnoVal ono_crypto_random_bytes(OnoVal count_value) {
+  int64_t count = ono_as_int(count_value);
+  if (count < 0 || count > 64 * 1024 * 1024) {
+    return ono_crypto_error("crypto.randomBytes: count must be between 0 and 67108864");
+  }
+  char *output = malloc(count == 0 ? 1 : (size_t)count);
+  if (!output) return ono_crypto_error("crypto.randomBytes: out of memory");
+  int descriptor = open("/dev/urandom", O_RDONLY);
+  if (descriptor < 0) {
+    free(output);
+    return ono_crypto_error("crypto.randomBytes: cannot open system RNG");
+  }
+  size_t offset = 0;
+  while (offset < (size_t)count) {
+    ssize_t received = read(descriptor, output + offset, (size_t)count - offset);
+    if (received < 0 && errno == EINTR) continue;
+    if (received <= 0) {
+      close(descriptor); free(output);
+      return ono_crypto_error("crypto.randomBytes: system RNG read failed");
+    }
+    offset += (size_t)received;
+  }
+  close(descriptor);
+  OnoVal result = ono_v_ok(ono_v_str(output, count));
+  free(output);
+  return result;
+}
+
+OnoVal ono_crypto_encode_base64(OnoVal input) {
+  static const char alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const unsigned char *data = (const unsigned char *)ono_as_cstr(input);
+  size_t length = (size_t)ono_string_len(input);
+  if (length > (SIZE_MAX - 2) / 3) ono_panic("crypto.encodeBase64: input too large");
+  size_t output_length = ((length + 2) / 3) * 4;
+  char *output = malloc(output_length == 0 ? 1 : output_length);
+  if (!output) abort();
+  size_t at = 0, out = 0;
+  while (at < length) {
+    size_t remaining = length - at;
+    uint32_t value = (uint32_t)data[at] << 16;
+    if (remaining > 1) value |= (uint32_t)data[at + 1] << 8;
+    if (remaining > 2) value |= data[at + 2];
+    output[out++] = alphabet[(value >> 18) & 63];
+    output[out++] = alphabet[(value >> 12) & 63];
+    output[out++] = remaining > 1 ? alphabet[(value >> 6) & 63] : '=';
+    output[out++] = remaining > 2 ? alphabet[value & 63] : '=';
+    at += remaining > 2 ? 3 : remaining;
+  }
+  OnoVal result = ono_v_str(output, (int64_t)output_length);
+  free(output);
+  return result;
+}
+
+static int ono_base64_value(unsigned char byte) {
+  if (byte >= 'A' && byte <= 'Z') return byte - 'A';
+  if (byte >= 'a' && byte <= 'z') return byte - 'a' + 26;
+  if (byte >= '0' && byte <= '9') return byte - '0' + 52;
+  if (byte == '+') return 62;
+  if (byte == '/') return 63;
+  return -1;
+}
+
+OnoVal ono_crypto_decode_base64(OnoVal input) {
+  const unsigned char *source = (const unsigned char *)ono_as_cstr(input);
+  size_t length = (size_t)ono_string_len(input);
+  if (length % 4 != 0) return ono_crypto_error("crypto.decodeBase64: invalid length");
+  size_t padding = length > 0 && source[length - 1] == '=' ? 1 : 0;
+  if (length > 1 && source[length - 2] == '=') padding++;
+  size_t output_length = length / 4 * 3 - padding;
+  unsigned char *output = malloc(output_length == 0 ? 1 : output_length);
+  if (!output) return ono_crypto_error("crypto.decodeBase64: out of memory");
+  size_t out = 0;
+  for (size_t at = 0; at < length; at += 4) {
+    int a = ono_base64_value(source[at]);
+    int b = ono_base64_value(source[at + 1]);
+    int c = source[at + 2] == '=' ? 0 : ono_base64_value(source[at + 2]);
+    int d = source[at + 3] == '=' ? 0 : ono_base64_value(source[at + 3]);
+    bool final = at + 4 == length;
+    bool valid_padding = (!final && source[at + 2] != '=' && source[at + 3] != '=')
+      || (final && !(source[at + 2] == '=' && source[at + 3] != '='));
+    if (a < 0 || b < 0 || c < 0 || d < 0 || !valid_padding) {
+      free(output);
+      return ono_crypto_error("crypto.decodeBase64: invalid character or padding");
+    }
+    uint32_t value = ((uint32_t)a << 18) | ((uint32_t)b << 12)
+      | ((uint32_t)c << 6) | (uint32_t)d;
+    if (out < output_length) output[out++] = (unsigned char)(value >> 16);
+    if (out < output_length) output[out++] = (unsigned char)(value >> 8);
+    if (out < output_length) output[out++] = (unsigned char)value;
+  }
+  OnoVal result = ono_v_ok(ono_v_str((const char *)output, (int64_t)output_length));
+  free(output);
+  return result;
+}
+
+OnoVal ono_crypto_xor(OnoVal left, OnoVal right) {
+  int64_t length = ono_string_len(left);
+  if (length != ono_string_len(right)) return ono_crypto_error("crypto.xor: lengths differ");
+  unsigned char *output = malloc(length == 0 ? 1 : (size_t)length);
+  if (!output) return ono_crypto_error("crypto.xor: out of memory");
+  const unsigned char *a = (const unsigned char *)ono_as_cstr(left);
+  const unsigned char *b = (const unsigned char *)ono_as_cstr(right);
+  for (int64_t i = 0; i < length; i++) output[i] = a[i] ^ b[i];
+  OnoVal result = ono_v_ok(ono_v_str((const char *)output, length));
+  free(output);
+  return result;
+}
+
+OnoVal ono_crypto_secure_equal(OnoVal left, OnoVal right) {
+  int64_t left_length = ono_string_len(left);
+  int64_t right_length = ono_string_len(right);
+  size_t maximum = left_length > right_length ? (size_t)left_length : (size_t)right_length;
+  const unsigned char *a = (const unsigned char *)ono_as_cstr(left);
+  const unsigned char *b = (const unsigned char *)ono_as_cstr(right);
+  unsigned int difference = (unsigned int)(left_length ^ right_length);
+  for (size_t index = 0; index < maximum; index++) {
+    unsigned char av = index < (size_t)left_length ? a[index] : 0;
+    unsigned char bv = index < (size_t)right_length ? b[index] : 0;
+    difference |= (unsigned int)(av ^ bv);
+  }
+  return ono_v_bool(difference == 0);
+}
+
+/* Signature verification is loaded from the host's OpenSSL/libcrypto at the
+ * point of use. This keeps ordinary Ono binaries free from a hard crypto
+ * dependency while still using the platform's maintained, constant-time
+ * implementation for public-key operations. */
+typedef void *(*OnoD2iPubkeyFn)(void **, const unsigned char **, long);
+typedef void *(*OnoMdCtxNewFn)(void);
+typedef void (*OnoMdCtxFreeFn)(void *);
+typedef int (*OnoDigestVerifyInitFn)(void *, void **, const void *, void *, void *);
+typedef int (*OnoDigestVerifyFn)(void *, const unsigned char *, size_t,
+                                const unsigned char *, size_t);
+typedef const void *(*OnoSha256Fn)(void);
+typedef void (*OnoPkeyFreeFn)(void *);
+typedef void *(*OnoCipherCtxNewFn)(void);
+typedef void (*OnoCipherCtxFreeFn)(void *);
+typedef const void *(*OnoAes256GcmFn)(void);
+typedef int (*OnoCipherInitFn)(void *, const void *, void *,
+                              const unsigned char *, const unsigned char *);
+typedef int (*OnoCipherUpdateFn)(void *, unsigned char *, int *,
+                                const unsigned char *, int);
+typedef int (*OnoCipherFinalFn)(void *, unsigned char *, int *);
+typedef int (*OnoCipherCtrlFn)(void *, int, int, void *);
+
+typedef struct {
+  void *library;
+  OnoD2iPubkeyFn d2i_pubkey;
+  OnoMdCtxNewFn md_ctx_new;
+  OnoMdCtxFreeFn md_ctx_free;
+  OnoDigestVerifyInitFn digest_verify_init;
+  OnoDigestVerifyFn digest_verify;
+  OnoSha256Fn sha256;
+  OnoPkeyFreeFn pkey_free;
+  OnoCipherCtxNewFn cipher_ctx_new;
+  OnoCipherCtxFreeFn cipher_ctx_free;
+  OnoAes256GcmFn aes_256_gcm;
+  OnoCipherInitFn encrypt_init;
+  OnoCipherUpdateFn encrypt_update;
+  OnoCipherFinalFn encrypt_final;
+  OnoCipherInitFn decrypt_init;
+  OnoCipherUpdateFn decrypt_update;
+  OnoCipherFinalFn decrypt_final;
+  OnoCipherCtrlFn cipher_ctrl;
+} OnoCryptoProvider;
+
+static bool ono_crypto_symbol(void *library, const char *name, void *target) {
+  void *symbol = dlsym(library, name);
+  if (!symbol) return false;
+  memcpy(target, &symbol, sizeof symbol);
+  return true;
+}
+
+static bool ono_crypto_provider_open(OnoCryptoProvider *provider) {
+  static const char *candidates[] = {
+#if defined(__APPLE__)
+    "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+    "/opt/homebrew/lib/libcrypto.3.dylib",
+    "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+    "/usr/local/lib/libcrypto.3.dylib",
+    "libcrypto.3.dylib", "libcrypto.dylib",
+#else
+    "libcrypto.so.3", "libcrypto.so",
+#endif
+  };
+  memset(provider, 0, sizeof *provider);
+  for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+    provider->library = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (provider->library) break;
+  }
+  if (!provider->library) return false;
+#define ONO_LOAD_CRYPTO(field, symbol) \
+  if (!ono_crypto_symbol(provider->library, symbol, &provider->field)) goto failed
+  ONO_LOAD_CRYPTO(d2i_pubkey, "d2i_PUBKEY");
+  ONO_LOAD_CRYPTO(md_ctx_new, "EVP_MD_CTX_new");
+  ONO_LOAD_CRYPTO(md_ctx_free, "EVP_MD_CTX_free");
+  ONO_LOAD_CRYPTO(digest_verify_init, "EVP_DigestVerifyInit");
+  ONO_LOAD_CRYPTO(digest_verify, "EVP_DigestVerify");
+  ONO_LOAD_CRYPTO(sha256, "EVP_sha256");
+  ONO_LOAD_CRYPTO(pkey_free, "EVP_PKEY_free");
+  ONO_LOAD_CRYPTO(cipher_ctx_new, "EVP_CIPHER_CTX_new");
+  ONO_LOAD_CRYPTO(cipher_ctx_free, "EVP_CIPHER_CTX_free");
+  ONO_LOAD_CRYPTO(aes_256_gcm, "EVP_aes_256_gcm");
+  ONO_LOAD_CRYPTO(encrypt_init, "EVP_EncryptInit_ex");
+  ONO_LOAD_CRYPTO(encrypt_update, "EVP_EncryptUpdate");
+  ONO_LOAD_CRYPTO(encrypt_final, "EVP_EncryptFinal_ex");
+  ONO_LOAD_CRYPTO(decrypt_init, "EVP_DecryptInit_ex");
+  ONO_LOAD_CRYPTO(decrypt_update, "EVP_DecryptUpdate");
+  ONO_LOAD_CRYPTO(decrypt_final, "EVP_DecryptFinal_ex");
+  ONO_LOAD_CRYPTO(cipher_ctrl, "EVP_CIPHER_CTX_ctrl");
+#undef ONO_LOAD_CRYPTO
+  return true;
+failed:
+  dlclose(provider->library);
+  memset(provider, 0, sizeof *provider);
+  return false;
+}
+
+/* OpenSSL's public EVP AEAD control identifiers. Keeping the cipher behind
+ * this tiny, fixed AES-256-GCM boundary avoids making OpenSSL headers or raw
+ * algorithm selection part of Ono's runtime ABI. */
+#define ONO_EVP_CTRL_AEAD_SET_IVLEN 0x9
+#define ONO_EVP_CTRL_AEAD_GET_TAG 0x10
+#define ONO_EVP_CTRL_AEAD_SET_TAG 0x11
+#define ONO_GCM_KEY_BYTES 32
+#define ONO_GCM_NONCE_BYTES 12
+#define ONO_GCM_TAG_BYTES 16
+#define ONO_CRYPTO_MAX_BYTES (64 * 1024 * 1024)
+
+static bool ono_crypto_aead_lengths(OnoVal key, OnoVal nonce, OnoVal payload,
+                                    OnoVal associated_data, bool opening) {
+  int64_t payload_length = ono_string_len(payload);
+  int64_t maximum_payload = opening
+    ? (int64_t)ONO_CRYPTO_MAX_BYTES + ONO_GCM_TAG_BYTES
+    : (int64_t)ONO_CRYPTO_MAX_BYTES;
+  return ono_string_len(key) == ONO_GCM_KEY_BYTES
+    && ono_string_len(nonce) == ONO_GCM_NONCE_BYTES
+    && payload_length >= (opening ? ONO_GCM_TAG_BYTES : 0)
+    && payload_length <= maximum_payload
+    && ono_string_len(associated_data) >= 0
+    && ono_string_len(associated_data) <= ONO_CRYPTO_MAX_BYTES;
+}
+
+OnoVal ono_crypto_aes_256_gcm_seal(OnoVal key, OnoVal nonce,
+                                   OnoVal plaintext, OnoVal associated_data) {
+  if (!ono_crypto_aead_lengths(key, nonce, plaintext, associated_data, false)) {
+    return ono_crypto_error("crypto.aes256GcmSeal: invalid key, nonce, or bounded input length");
+  }
+  OnoCryptoProvider provider;
+  if (!ono_crypto_provider_open(&provider)) {
+    return ono_crypto_error("crypto.aes256GcmSeal: OpenSSL libcrypto 3 is unavailable");
+  }
+  void *context = provider.cipher_ctx_new();
+  int64_t plaintext_length = ono_string_len(plaintext);
+  int64_t aad_length = ono_string_len(associated_data);
+  size_t output_capacity = (size_t)plaintext_length + ONO_GCM_TAG_BYTES;
+  unsigned char *output = malloc(output_capacity == 0 ? 1 : output_capacity);
+  if (!context || !output) {
+    if (context) provider.cipher_ctx_free(context);
+    free(output);
+    dlclose(provider.library);
+    return ono_crypto_error("crypto.aes256GcmSeal: out of memory");
+  }
+  int aad_written = 0, ciphertext_written = 0, final_written = 0;
+  bool ok = provider.encrypt_init(context, provider.aes_256_gcm(), NULL, NULL, NULL) == 1
+    && provider.cipher_ctrl(context, ONO_EVP_CTRL_AEAD_SET_IVLEN,
+                            ONO_GCM_NONCE_BYTES, NULL) == 1
+    && provider.encrypt_init(
+      context, NULL, NULL,
+      (const unsigned char *)ono_as_cstr(key),
+      (const unsigned char *)ono_as_cstr(nonce)) == 1
+    && provider.encrypt_update(
+      context, NULL, &aad_written,
+      (const unsigned char *)ono_as_cstr(associated_data), (int)aad_length) == 1
+    && provider.encrypt_update(
+      context, output, &ciphertext_written,
+      (const unsigned char *)ono_as_cstr(plaintext), (int)plaintext_length) == 1
+    && provider.encrypt_final(context, output + ciphertext_written,
+                              &final_written) == 1;
+  int ciphertext_length = ciphertext_written + final_written;
+  if (ok && ciphertext_length == plaintext_length) {
+    ok = provider.cipher_ctrl(
+      context, ONO_EVP_CTRL_AEAD_GET_TAG, ONO_GCM_TAG_BYTES,
+      output + ciphertext_length) == 1;
+  } else {
+    ok = false;
+  }
+  OnoVal result = ok
+    ? ono_v_ok(ono_v_str((const char *)output,
+                         ciphertext_length + ONO_GCM_TAG_BYTES))
+    : ono_crypto_error("crypto.aes256GcmSeal: encryption failed");
+  provider.cipher_ctx_free(context);
+  free(output);
+  dlclose(provider.library);
+  return result;
+}
+
+OnoVal ono_crypto_aes_256_gcm_open(OnoVal key, OnoVal nonce,
+                                   OnoVal sealed, OnoVal associated_data) {
+  if (!ono_crypto_aead_lengths(key, nonce, sealed, associated_data, true)) {
+    return ono_crypto_error("crypto.aes256GcmOpen: invalid key, nonce, or bounded input length");
+  }
+  OnoCryptoProvider provider;
+  if (!ono_crypto_provider_open(&provider)) {
+    return ono_crypto_error("crypto.aes256GcmOpen: OpenSSL libcrypto 3 is unavailable");
+  }
+  void *context = provider.cipher_ctx_new();
+  int64_t sealed_length = ono_string_len(sealed);
+  int ciphertext_length = (int)(sealed_length - ONO_GCM_TAG_BYTES);
+  int64_t aad_length = ono_string_len(associated_data);
+  unsigned char *output = malloc(ciphertext_length == 0 ? 1 : (size_t)ciphertext_length);
+  if (!context || !output) {
+    if (context) provider.cipher_ctx_free(context);
+    free(output);
+    dlclose(provider.library);
+    return ono_crypto_error("crypto.aes256GcmOpen: out of memory");
+  }
+  const unsigned char *sealed_bytes = (const unsigned char *)ono_as_cstr(sealed);
+  int aad_written = 0, plaintext_written = 0, final_written = 0;
+  bool ok = provider.decrypt_init(context, provider.aes_256_gcm(), NULL, NULL, NULL) == 1
+    && provider.cipher_ctrl(context, ONO_EVP_CTRL_AEAD_SET_IVLEN,
+                            ONO_GCM_NONCE_BYTES, NULL) == 1
+    && provider.decrypt_init(
+      context, NULL, NULL,
+      (const unsigned char *)ono_as_cstr(key),
+      (const unsigned char *)ono_as_cstr(nonce)) == 1
+    && provider.decrypt_update(
+      context, NULL, &aad_written,
+      (const unsigned char *)ono_as_cstr(associated_data), (int)aad_length) == 1
+    && provider.decrypt_update(context, output, &plaintext_written,
+                               sealed_bytes, ciphertext_length) == 1
+    && provider.cipher_ctrl(
+      context, ONO_EVP_CTRL_AEAD_SET_TAG, ONO_GCM_TAG_BYTES,
+      (void *)(sealed_bytes + ciphertext_length)) == 1
+    && provider.decrypt_final(context, output + plaintext_written,
+                              &final_written) == 1;
+  int plaintext_length = plaintext_written + final_written;
+  if (plaintext_length != ciphertext_length) ok = false;
+  OnoVal result = ok
+    ? ono_v_ok(ono_v_str((const char *)output, plaintext_length))
+    : ono_crypto_error("crypto.aes256GcmOpen: authentication failed");
+  provider.cipher_ctx_free(context);
+  free(output);
+  dlclose(provider.library);
+  return result;
+}
+
+static size_t ono_der_integer(const unsigned char *raw, unsigned char *output) {
+  size_t first = 0;
+  while (first < 31 && raw[first] == 0) first++;
+  size_t length = 32 - first;
+  bool pad = (raw[first] & 0x80u) != 0;
+  output[0] = 0x02;
+  output[1] = (unsigned char)(length + (pad ? 1 : 0));
+  size_t at = 2;
+  if (pad) output[at++] = 0;
+  memcpy(output + at, raw + first, length);
+  return at + length;
+}
+
+static size_t ono_ecdsa_raw_to_der(const unsigned char *raw,
+                                   unsigned char output[72]) {
+  unsigned char integers[70];
+  size_t r_length = ono_der_integer(raw, integers);
+  size_t s_length = ono_der_integer(raw + 32, integers + r_length);
+  size_t contents = r_length + s_length;
+  output[0] = 0x30;
+  output[1] = (unsigned char)contents;
+  memcpy(output + 2, integers, contents);
+  return contents + 2;
+}
+
+OnoVal ono_crypto_verify_signature(OnoVal algorithm_value, OnoVal spki_value,
+                                   OnoVal message_value, OnoVal signature_value) {
+  const char *algorithm = ono_as_cstr(algorithm_value);
+  const unsigned char *spki = (const unsigned char *)ono_as_cstr(spki_value);
+  const unsigned char *message = (const unsigned char *)ono_as_cstr(message_value);
+  const unsigned char *signature = (const unsigned char *)ono_as_cstr(signature_value);
+  int64_t spki_length = ono_string_len(spki_value);
+  int64_t message_length = ono_string_len(message_value);
+  int64_t signature_length = ono_string_len(signature_value);
+  bool ed25519 = strcmp(algorithm, "ed25519") == 0;
+  bool p256 = strcmp(algorithm, "ecdsa-p256-sha256") == 0;
+  if (!ed25519 && !p256) return ono_crypto_error("crypto.verifySignature: unsupported algorithm");
+  if ((ed25519 && (spki_length != 44 || signature_length != 64)) ||
+      (p256 && (spki_length != 91 || signature_length < 8 || signature_length > 80))) {
+    return ono_crypto_error("crypto.verifySignature: malformed key or signature length");
+  }
+  if (message_length < 0 || message_length > 64 * 1024 * 1024) {
+    return ono_crypto_error("crypto.verifySignature: message exceeds 64 MiB");
+  }
+  OnoCryptoProvider provider;
+  if (!ono_crypto_provider_open(&provider)) {
+    return ono_crypto_error("crypto.verifySignature: OpenSSL libcrypto 3 is unavailable");
+  }
+  const unsigned char *cursor = spki;
+  void *public_key = provider.d2i_pubkey(NULL, &cursor, (long)spki_length);
+  if (!public_key || cursor != spki + spki_length) {
+    if (public_key) provider.pkey_free(public_key);
+    dlclose(provider.library);
+    return ono_crypto_error("crypto.verifySignature: invalid SubjectPublicKeyInfo");
+  }
+  void *context = provider.md_ctx_new();
+  if (!context) {
+    provider.pkey_free(public_key);
+    dlclose(provider.library);
+    return ono_crypto_error("crypto.verifySignature: cannot allocate verification context");
+  }
+  const void *digest = p256 ? provider.sha256() : NULL;
+  int initialized = provider.digest_verify_init(context, NULL, digest, NULL, public_key);
+  unsigned char der_signature[72];
+  if (p256 && signature_length == 64) {
+    signature_length = (int64_t)ono_ecdsa_raw_to_der(signature, der_signature);
+    signature = der_signature;
+  }
+  int verified = initialized == 1
+    ? provider.digest_verify(context, signature, (size_t)signature_length,
+                             message, (size_t)message_length)
+    : -1;
+  provider.md_ctx_free(context);
+  provider.pkey_free(public_key);
+  dlclose(provider.library);
+  if (initialized != 1 || verified < 0) {
+    return ono_crypto_error("crypto.verifySignature: crypto provider rejected the input");
+  }
+  return ono_v_ok(ono_v_bool(verified == 1));
+}
+
 /* ── Bytes (payload = OnoStr reuse / raw buffer via ONO_TAG_STR-like box) ── */
 /* Represent bytes as STR for simplicity (utf8 payload). */
 
@@ -3480,6 +7747,37 @@ OnoVal ono_bytes_concat(OnoVal a, OnoVal b) {
   return ono_string_concat(a, b);
 }
 
+OnoVal ono_bytes_concat_all(OnoVal chunks) {
+  int64_t count = ono_list_len(chunks);
+  size_t total = 0;
+  for (int64_t index = 0; index < count; index++) {
+    OnoVal chunk = ono_list_get(chunks, index);
+    if (chunk.tag != ONO_TAG_STR) {
+      ono_panic("bytes.concatAll expects Bytes chunks");
+    }
+    size_t length = (size_t)ono_string_len(chunk);
+    if (length > (size_t)INT64_MAX - total) {
+      ono_panic("bytes.concatAll length overflow");
+    }
+    total += length;
+  }
+  if (total == 0) return ono_bytes_empty();
+  OnoStr *result = ono_string_new(ONO_STR_FLAT, total);
+  result->flat = ono_heap_malloc(total + 1);
+  ono_string_flat_bytes += total + 1;
+  size_t offset = 0;
+  for (int64_t index = 0; index < count; index++) {
+    OnoVal chunk = ono_list_get(chunks, index);
+    size_t length = (size_t)ono_string_len(chunk);
+    if (length > 0) {
+      memcpy(result->flat + offset, ono_as_cstr(chunk), length);
+      offset += length;
+    }
+  }
+  result->flat[total] = '\0';
+  return ono_string_value(result);
+}
+
 OnoVal ono_bytes_slice(OnoVal bytes, OnoVal from, OnoVal to) {
   int64_t length = ono_string_len(bytes);
   int64_t start = ono_as_int(from);
@@ -3490,6 +7788,40 @@ OnoVal ono_bytes_slice(OnoVal bytes, OnoVal from, OnoVal to) {
   if (end > length) end = length;
   if (end < start) end = start;
   return ono_v_str(ono_as_cstr(bytes) + start, end - start);
+}
+
+OnoVal ono_bytes_index_of(OnoVal bytes, OnoVal needle, OnoVal from) {
+  const unsigned char *haystack = (const unsigned char *)ono_as_cstr(bytes);
+  const unsigned char *wanted = (const unsigned char *)ono_as_cstr(needle);
+  int64_t haystack_length = ono_string_len(bytes);
+  int64_t wanted_length = ono_string_len(needle);
+  int64_t start = ono_as_int(from);
+  if (start < 0) start = 0;
+  if (start > haystack_length) return ono_v_none();
+  if (wanted_length == 0) return ono_v_some(ono_v_int(start));
+  if (wanted_length > haystack_length - start) return ono_v_none();
+  if (wanted_length == 1) {
+    const unsigned char *found = memchr(haystack + start, wanted[0],
+                                        (size_t)(haystack_length - start));
+    return found ? ono_v_some(ono_v_int((int64_t)(found - haystack)))
+                 : ono_v_none();
+  }
+  size_t skip[256];
+  for (size_t byte = 0; byte < 256; byte++) skip[byte] = (size_t)wanted_length;
+  for (int64_t index = 0; index < wanted_length - 1; index++) {
+    skip[wanted[index]] = (size_t)(wanted_length - 1 - index);
+  }
+  int64_t index = start;
+  int64_t final = haystack_length - wanted_length;
+  while (index <= final) {
+    int64_t offset = wanted_length - 1;
+    while (haystack[index + offset] == wanted[offset]) {
+      if (offset == 0) return ono_v_some(ono_v_int(index));
+      offset--;
+    }
+    index += (int64_t)skip[haystack[index + wanted_length - 1]];
+  }
+  return ono_v_none();
 }
 
 OnoVal ono_bytes_get(OnoVal bytes, OnoVal at) {
@@ -3554,7 +7886,7 @@ OnoVal ono_bytes_read_i32_be(OnoVal bytes, OnoVal at) {
   const unsigned char *data = (const unsigned char *)ono_as_cstr(bytes) + index;
   uint32_t value = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16)
     | ((uint32_t)data[2] << 8) | (uint32_t)data[3];
-  return ono_v_ok(ono_v_int((int64_t)value));
+  return ono_v_ok(ono_v_int((int64_t)(int32_t)value));
 }
 
 OnoVal ono_bytes_read_i16_be(OnoVal bytes, OnoVal at) {
@@ -3562,7 +7894,8 @@ OnoVal ono_bytes_read_i16_be(OnoVal bytes, OnoVal at) {
   int64_t length = ono_string_len(bytes);
   if (index < 0 || index > length - 2) return ono_bytes_out_of_range();
   const unsigned char *data = (const unsigned char *)ono_as_cstr(bytes) + index;
-  return ono_v_ok(ono_v_int(((int64_t)data[0] << 8) | data[1]));
+  uint16_t value = ((uint16_t)data[0] << 8) | data[1];
+  return ono_v_ok(ono_v_int((int64_t)(int16_t)value));
 }
 
 OnoVal ono_bytes_read_u8(OnoVal bytes, OnoVal at) {
@@ -3573,39 +7906,88 @@ OnoVal ono_bytes_read_u8(OnoVal bytes, OnoVal at) {
   return ono_v_ok(ono_v_int(data[index]));
 }
 
-/* ── Dict: list of Entry records {key, value} under ADT name Dict ── */
+/* ── Dict: insertion-ordered Entry records under the opaque Dict wrapper ── */
 static OnoVal dict_entries(OnoVal d) {
   if (d.tag != ONO_TAG_REC && d.tag != ONO_TAG_ADT) return ono_v_list(NULL, 0);
   return ono_field(d, "entries");
 }
 
-OnoVal ono_dict_empty(void) {
+static OnoVal ono_dict_wrap(OnoVal entries) {
   const char *keys[1] = {"entries"};
-  OnoVal vals[1] = {ono_v_list(NULL, 0)};
+  OnoVal vals[1] = {entries};
   return ono_v_rec("Dict", keys, vals, 1);
 }
 
-/* Build Dict from a list of Entry(key,value) records. Later entries win. */
+OnoVal ono_dict_empty(void) { return ono_dict_wrap(ono_v_list(NULL, 0)); }
+
+OnoVal ono_dict_entry(OnoVal key, OnoVal value) {
+  const char *keys[2] = {"key", "value"};
+  OnoVal values[2] = {key, value};
+  return ono_v_rec("Entry", keys, values, 2);
+}
+
+/* Duplicate keys are an invalid value, matching the source/web contract. */
 OnoVal ono_dict_from(OnoVal entries) {
-  OnoVal d = ono_dict_empty();
   int64_t n = ono_list_len(entries);
   for (int64_t i = 0; i < n; i++) {
-    OnoVal e = ono_list_get(entries, i);
-    d = ono_dict_insert(d, ono_field(e, "key"), ono_field(e, "value"));
+    OnoVal key = ono_field(ono_list_get(entries, i), "key");
+    for (int64_t j = 0; j < i; j++) {
+      OnoVal prior = ono_field(ono_list_get(entries, j), "key");
+      if (ono_as_bool(ono_rt_eq(prior, key))) {
+        ono_panic("dict.from: duplicate key");
+      }
+    }
   }
-  return d;
+  return ono_dict_wrap(entries);
 }
 
 OnoVal ono_dict_insert(OnoVal d, OnoVal key, OnoVal val) {
   OnoVal ents = dict_entries(d);
-  /* Prepend Entry(key,value) record */
-  const char *ek[2] = {"key", "value"};
-  OnoVal ev[2] = {key, val};
-  OnoVal entry = ono_v_rec("Entry", ek, ev, 2);
-  OnoVal next = ono_list_prepend(entry, ents);
-  const char *keys[1] = {"entries"};
-  OnoVal vals[1] = {next};
-  return ono_v_rec("Dict", keys, vals, 1);
+  int64_t n = ono_list_len(ents);
+  int64_t found = -1;
+  for (int64_t i = 0; i < n; i++) {
+    OnoVal entry = ono_list_get(ents, i);
+    if (ono_as_bool(ono_rt_eq(ono_field(entry, "key"), key))) {
+      if (ono_as_bool(ono_rt_eq(ono_field(entry, "value"), val))) return d;
+      found = i;
+      break;
+    }
+  }
+
+  if (n == INT64_MAX && found < 0) ono_panic("dict length overflow");
+  int64_t next_length = found < 0 ? n + 1 : n;
+  OnoVal *items = malloc(sizeof(OnoVal) * (size_t)next_length);
+  if (next_length > 0 && !items) abort();
+  for (int64_t i = 0; i < n; i++) items[i] = ono_list_get(ents, i);
+  OnoVal replacement = ono_dict_entry(key, val);
+  if (found < 0) items[n] = replacement;
+  else items[found] = replacement;
+  OnoVal next = ono_v_list(items, next_length);
+  free(items);
+  return ono_dict_wrap(next);
+}
+
+OnoVal ono_dict_remove(OnoVal d, OnoVal key) {
+  OnoVal entries = dict_entries(d);
+  int64_t n = ono_list_len(entries);
+  int64_t found = -1;
+  for (int64_t i = 0; i < n; i++) {
+    OnoVal entry = ono_list_get(entries, i);
+    if (ono_as_bool(ono_rt_eq(ono_field(entry, "key"), key))) {
+      found = i;
+      break;
+    }
+  }
+  if (found < 0) return d;
+  OnoVal *items = malloc(sizeof(OnoVal) * (size_t)(n - 1));
+  if (n > 1 && !items) abort();
+  int64_t out = 0;
+  for (int64_t i = 0; i < n; i++) {
+    if (i != found) items[out++] = ono_list_get(entries, i);
+  }
+  OnoVal next = ono_v_list(items, n - 1);
+  free(items);
+  return ono_dict_wrap(next);
 }
 
 OnoVal ono_dict_get(OnoVal d, OnoVal key) {
@@ -3617,6 +7999,54 @@ OnoVal ono_dict_get(OnoVal d, OnoVal key) {
     if (ono_as_bool(ono_rt_eq(k, key))) return ono_v_some(ono_field(e, "value"));
   }
   return ono_v_none();
+}
+
+OnoVal ono_dict_map(OnoVal d, OnoVal transform) {
+  OnoVal entries = dict_entries(d);
+  int64_t n = ono_list_len(entries);
+  OnoVal *items = malloc(sizeof(OnoVal) * (size_t)n);
+  if (n > 0 && !items) abort();
+  for (int64_t i = 0; i < n; i++) {
+    OnoVal entry = ono_list_get(entries, i);
+    OnoVal key = ono_field(entry, "key");
+    OnoVal value = ono_apply2(transform, key, ono_field(entry, "value"));
+    items[i] = ono_dict_entry(key, value);
+  }
+  OnoVal mapped = ono_v_list(items, n);
+  free(items);
+  return ono_dict_wrap(mapped);
+}
+
+OnoVal ono_dict_has(OnoVal d, OnoVal key) {
+  return ono_v_bool(ono_option_is_some(ono_dict_get(d, key)));
+}
+
+OnoVal ono_dict_length(OnoVal d) {
+  return ono_v_ok(ono_v_int(ono_list_len(dict_entries(d))));
+}
+
+OnoVal ono_dict_filter(OnoVal d, OnoVal predicate) {
+  OnoVal entries = dict_entries(d);
+  int64_t n = ono_list_len(entries);
+  OnoVal *items = malloc(sizeof(OnoVal) * (size_t)n);
+  if (n > 0 && !items) abort();
+  int64_t kept = 0;
+  for (int64_t i = 0; i < n; i++) {
+    OnoVal entry = ono_list_get(entries, i);
+    OnoVal decision = ono_apply1(predicate, ono_field(entry, "value"));
+    if (ono_is_tag(decision, "Keep")) items[kept++] = entry;
+    else if (!ono_is_tag(decision, "Drop")) {
+      free(items);
+      ono_panic("dict.filter predicate must return Keep or Drop");
+    }
+  }
+  if (kept == n) {
+    free(items);
+    return d;
+  }
+  OnoVal filtered = ono_v_list(items, kept);
+  free(items);
+  return ono_dict_wrap(filtered);
 }
 
 OnoVal ono_dict_to_list(OnoVal d) { return dict_entries(d); }
@@ -4039,8 +8469,8 @@ static bool ono_json_stringify_into(OnoVal value, OnoJsonBuffer *buffer, int dep
   } else if (value.tag == ONO_TAG_FLOAT) {
     char number[64];
     double f = ono_as_float(value);
-    if (!isfinite(f)) return false;
-    int written = snprintf(number, sizeof number, "%.17g", f);
+    int written = ono_format_finite_float(f, number);
+    if (written < 0) return false;
     ono_json_buffer_bytes(buffer, number, (size_t)written);
   } else if (value.tag == ONO_TAG_STR) {
     ono_json_quote(value, buffer);
@@ -4061,8 +8491,12 @@ static bool ono_json_stringify_into(OnoVal value, OnoJsonBuffer *buffer, int dep
     if (record && record->schema->name &&
         strcmp(record->schema->name, "JsonInt") == 0)
       return ono_json_stringify_into(ono_field(value, "value"), buffer, depth);
-    OnoVal entries = ono_field(value, "entries");
-    bool is_dict = ono_val_is_list(entries);
+    /* A JSON object is allowed to have a field named `entries`. Only the
+     * nominal Dict wrapper may use the entry-pair encoding; field-shape
+     * detection corrupts ordinary objects such as {"entries": []}. */
+    bool is_dict = record && record->schema->name &&
+        strcmp(record->schema->name, "Dict") == 0;
+    OnoVal entries = is_dict ? ono_field(value, "entries") : ono_v_unit();
     ono_json_buffer_char(buffer, '{');
     int64_t n = is_dict ? ono_list_len(entries)
         : (record ? record->schema->n : 0);
@@ -4097,6 +8531,10 @@ OnoVal ono_json_string(OnoVal s) {
 }
 OnoVal ono_json_int(OnoVal n) {
   if (n.tag != ONO_TAG_INT) ono_panic("json.int: expected Int");
+  return n;
+}
+OnoVal ono_json_float(OnoVal n) {
+  if (n.tag != ONO_TAG_FLOAT) ono_panic("json.float: expected Float");
   return n;
 }
 OnoVal ono_json_bool(OnoVal b) {
@@ -4159,8 +8597,47 @@ OnoVal ono_json_as_int(OnoVal value) {
   return value.tag == ONO_TAG_INT ? ono_v_some(value) : ono_v_none();
 }
 
+OnoVal ono_json_as_float(OnoVal value) {
+  if (value.tag == ONO_TAG_FLOAT) return ono_v_some(value);
+  if (value.tag == ONO_TAG_INT) return ono_v_some(ono_v_float((double)(int64_t)value.payload));
+  return ono_v_none();
+}
+
+OnoVal ono_json_as_bool(OnoVal value) {
+  return value.tag == ONO_TAG_BOOL ? ono_v_some(value) : ono_v_none();
+}
+
 OnoVal ono_json_as_list(OnoVal value) {
   return ono_val_is_list(value) ? ono_v_some(value) : ono_v_none();
+}
+
+OnoVal ono_json_as_object(OnoVal value) {
+  if (value.tag != ONO_TAG_REC && value.tag != ONO_TAG_ADT) {
+    return ono_v_none();
+  }
+  OnoRec *record = (OnoRec *)(uintptr_t)value.payload;
+  if (!record || !record->schema) return ono_v_none();
+  int64_t count = record->schema->n;
+  OnoVal *entries = NULL;
+  if (count > 0) {
+    if ((uint64_t)count > SIZE_MAX / sizeof(OnoVal)) {
+      ono_panic("json.asObject: object is too large");
+    }
+    entries = malloc((size_t)count * sizeof(OnoVal));
+    if (!entries) ono_panic("json.asObject workspace allocation failed");
+  }
+  const char *entry_keys[2] = {"key", "value"};
+  for (int64_t i = 0; i < count; i++) {
+    const char *key = record->schema->keys[i];
+    OnoVal entry_values[2] = {
+      ono_v_str(key ? key : "", (int64_t)strlen(key ? key : "")),
+      record->vals[i],
+    };
+    entries[i] = ono_v_rec("Entry", entry_keys, entry_values, 2);
+  }
+  OnoVal list = ono_v_list(entries, count);
+  free(entries);
+  return ono_v_some(ono_dict_from(list));
 }
 
 OnoVal ono_json_stringify(OnoVal value) {

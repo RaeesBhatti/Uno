@@ -2417,7 +2417,7 @@ ordinary `Lt` tokens.
 |-------|------|
 | Free text | Until `</`, nested `<tag`, or `${` (bare `{` is literal text) |
 | Nested tags | `<` + name starts a nested element |
-| `${expr}` | **Only** child-injection form (String→Text, VNode, or `List<VNode>`) |
+| `${expr}` | **Only** child-injection form (String→Text or VNode; `List` is E0850) |
 | `{expr}` | **Not** a child hole — use `${expr}`; attrs still use `attr={expr}` |
 | Escape | `\${` → literal `${` |
 | Whitespace | Pure-whitespace text nodes between tags are **dropped** (format-stable) |
@@ -2577,6 +2577,39 @@ Event wire protocol on rendered HTML (no handler props in JSX yet):
 root; focus + selection on the same `data-action` field are restored.
 
 Companion: `int.fromString` for decoding integer payloads.
+
+## R-UI-FINE — transactional signals + ordered Dict repetition (2026-08-04)
+
+`web:reactive` and `ui.startFineGrained` supersede full-root painting for new
+interactive applications. The original `startApp` remains for compatibility.
+
+| Layer | Invariant |
+|-------|-----------|
+| State | One complete immutable `Store<Model>` is replaced atomically |
+| Projection | `Signal<T>` records the concrete model paths read by its selector |
+| Invalidation | Structural sharing and ordered-Dict deltas identify changed paths |
+| Equality | Unchanged projected scalar values stop propagation |
+| DOM | A binding owns exactly one text, attribute, or boolean-property sink |
+| Repetition | Only ordered `Dict<K, V>` via `ui.each`; keys own retained DOM ranges |
+| Resume | SSR DOM is structurally validated, subscribed, and retained in place |
+| Failure | Invalid state/DOM logs and rebuilds; it never claims a false resume |
+
+Dynamic `List` values are not valid JSX children (**E0850**). Positional lists
+cannot encode stable row identity; permitting them would make an insertion or
+removal silently invalidate following DOM. Static JSX children and fragments
+remain structural. `list.map` remains a normal data operation, while repeated
+UI uses `Dict` + `ui.each`.
+
+`Dict` is insertion ordered and order participates in its value semantics.
+Replacing an existing key preserves position; inserting a new key appends.
+The web representation carries private direct-successor deltas so a one-key
+replacement updates one row store without scanning or reconciling every row.
+These deltas are an optimization only and are not serialized application data.
+
+The DOM host batches sink writes in a microtask. It never invokes `view` after
+mount/resume. Keyed rows invoke their renderer once when a key first appears;
+retained keys keep their elements, focus, selection, host state, and binding
+subscriptions across value changes and reordering.
 
 ## R-FMT-DICT-FROM — `dict.from(entries: [Entry…])` → `{ … }` (2026-07-27)
 

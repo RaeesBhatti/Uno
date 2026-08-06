@@ -8,12 +8,20 @@ import {
   type =WriteStream,
   type =Pipe,
   type WaitTimeout,
+  StreamClosed,
+  StreamCloseFailed,
 } from "posix:stream"
 import "posix:process"
 import {
   type =Process,
   type ExitStatus,
   type Command,
+  type Program,
+  type Argument,
+  type EnvironmentVariable,
+  type RunTimeout,
+  type OutputLimit,
+  Command,
   BlockUntilExit,
   CheckWithoutBlocking,
   ChildProcess,
@@ -33,6 +41,7 @@ import {
   DetachFailed,
   ForceTermination,
   InheritEnvironment,
+  InheritEnvironmentWith,
   InheritWorkingDirectory,
   NewProcessGroup,
 } from "posix:process"
@@ -59,17 +68,24 @@ function closeInteractiveStreams(
   stdout: =ReadStream,
   stderr: =ReadStream,
 ): Int {
-  let _ = stream.close(stream: stdin)
-  let _ = stream.close(stream: stdout)
-  let _ = stream.close(stream: stderr)
-  return 0
+  return match stream.close(stream: stdin) {
+    StreamClosed => match stream.close(stream: stdout) {
+      StreamClosed => match stream.close(stream: stderr) | StreamClosed => 0 | StreamCloseFailed(_) => 1,
+      StreamCloseFailed(_) => match stream.close(stream: stderr) | StreamClosed => 1 | StreamCloseFailed(_) => 1,
+    },
+    StreamCloseFailed(_) => match stream.close(stream: stdout) {
+      StreamClosed => match stream.close(stream: stderr) | StreamClosed => 1 | StreamCloseFailed(_) => 1,
+      StreamCloseFailed(_) => match stream.close(stream: stderr) | StreamClosed => 1 | StreamCloseFailed(_) => 1,
+    },
+  }
 }
 
 function closeStreamPair(pair: =Pipe): Int {
   let Pipe(read: =read, write: =write) = pair
-  let _ = stream.close(stream: read)
-  let _ = stream.close(stream: write)
-  return 0
+  return match stream.close(stream: read) {
+    StreamClosed => match stream.close(stream: write) | StreamClosed => 0 | StreamCloseFailed(_) => 1,
+    StreamCloseFailed(_) => match stream.close(stream: write) | StreamClosed => 1 | StreamCloseFailed(_) => 1,
+  }
 }
 
 function catCommand(unused: Int): Result<Command, ProbeError> {
@@ -598,6 +614,87 @@ function inheritedProbe(unused: Int): Int {
   }
 }
 
+function inheritedOverridesProbe(unused: Int): Int {
+  if (unused != 0) { return 114 }
+  return match process.searchPath(name: "sh") {
+    Err(_) => 115,
+    Ok(shell) => match process.argument(value: "-c") {
+      Err(_) => 116,
+      Ok(flag) => match process.argument(
+        value: "printf '%s|%s' \"$ONO_OVERRIDE\" \"${PATH:+path}\"",
+      ) {
+        Err(_) => 117,
+        Ok(script) => match process.environmentVariable(
+          name: "ONO_OVERRIDE",
+          value: "child",
+        ) {
+          Err(_) => 118,
+          Ok(variable) => match process.runTimeout(milliseconds: 2000) {
+            Err(_) => 133,
+            Ok(timeout) => match process.outputLimit(bytes: 64) {
+              Err(_) => 134,
+              Ok(limit) => match process.run(request: RunRequest(
+                command: Command(program: shell, arguments: [flag, script]),
+                environment: InheritEnvironmentWith(overrides: [variable]),
+                workingDirectory: InheritWorkingDirectory,
+                input: RunClosedInput,
+                timeout: timeout,
+                stdoutLimit: limit,
+                stderrLimit: limit,
+              )) {
+                Err(_) => 135,
+                Ok(LimitExceeded(_, _, _)) => 136,
+                Ok(Completed(Capture(Exited(0), stdout, stderr))) => if (
+                  bytes.toIntList(of: stdout)
+                    == [99, 104, 105, 108, 100, 124, 112, 97, 116, 104]
+                  && bytes.toIntList(of: stderr) == []
+                ) {
+                  produce duplicateOverrideProbe(
+                    shell: shell,
+                    flag: flag,
+                    script: script,
+                    variable: variable,
+                    timeout: timeout,
+                    limit: limit,
+                  )
+                } else {
+                  produce 137
+                },
+                Ok(Completed(_)) => 138,
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+function duplicateOverrideProbe(
+  shell: Program,
+  flag: Argument,
+  script: Argument,
+  variable: EnvironmentVariable,
+  timeout: RunTimeout,
+  limit: OutputLimit,
+): Int {
+  return match process.environmentVariable(name: "ONO_OVERRIDE", value: "other") {
+    Err(_) => 139,
+    Ok(other) => match process.run(request: RunRequest(
+      command: Command(program: shell, arguments: [flag, script]),
+      environment: InheritEnvironmentWith(overrides: [variable, other]),
+      workingDirectory: InheritWorkingDirectory,
+      input: RunClosedInput,
+      timeout: timeout,
+      stdoutLimit: limit,
+      stderrLimit: limit,
+    )) {
+      Err(_) => 0,
+      Ok(_) => 140,
+    },
+  }
+}
+
 function pipelineProbe(unused: Int): Int {
   if (unused != 0) { return 119 }
   return match path.fromString(value: "/bin/echo") {
@@ -745,7 +842,12 @@ export function main(): Int {
                   if (inherited != 0) {
                     return inherited
                   } else {
-                    return pipelineProbe(unused: 0)
+                    let overrides = inheritedOverridesProbe(unused: 0)
+                    if (overrides != 0) {
+                      return overrides
+                    } else {
+                      return pipelineProbe(unused: 0)
+                    }
                   }
                 }
               }

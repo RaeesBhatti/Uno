@@ -1,0 +1,266 @@
+// posix:http_client — bounded asynchronous HTTPS over the shared reactor.
+// libcurl owns DNS, TLS verification, and HTTP framing on a native worker;
+// completion is delivered through a generation-checked reactor registration.
+// Certificate and hostname verification are mandatory. Deployments using a
+// private PKI may explicitly set ONO_TLS_CA_BUNDLE to a PEM trust bundle;
+// otherwise the host system roots are used.
+
+import "ono:bytes"
+import { type Bytes } from "ono:bytes"
+import "ono:string"
+import {
+  type =Reactor,
+  type BackgroundTask,
+  type Event,
+} from "posix:net"
+
+export type Method =
+  | HttpGet
+  | HttpPost
+  | HttpPut
+  | HttpPatch
+  | HttpDelete
+
+export type ClientHeader = ClientHeader(private name: String, private value: String)
+
+/// Explicit HTTP CONNECT proxy configuration. Proxy headers are sent only to
+/// the proxy during tunnel establishment; they are never forwarded to the
+/// HTTPS origin. TLS verification remains against the origin URL.
+export type ConnectProxy = ConnectProxy(
+  private url: String,
+  private headerBlock: String,
+)
+
+export type ClientRequest = ClientRequest(
+  private method: String,
+  private url: String,
+  private headerBlock: String,
+  private body: Bytes,
+  private timeoutMilliseconds: Int,
+  private maximumResponseBytes: Int,
+  private maximumRedirects: Int,
+  private proxyUrl: String,
+  private proxyHeaderBlock: String,
+)
+
+export type ClientResponse = ClientResponse(
+  status: Int,
+  headerBlock: String,
+  body: Bytes,
+)
+
+export type HttpClientError = HttpClientError(message: String)
+
+type TaskIdentity = TaskIdentity
+
+export type =Task = Task(
+  private background: BackgroundTask,
+  private identity: TaskIdentity,
+)
+
+export type =StartStep =
+  | RequestStarted(reactor: =Reactor, task: =Task)
+  | RequestStartFailed(reactor: =Reactor, error: HttpClientError)
+
+export type =PollStep =
+  | RequestPending(reactor: =Reactor, task: =Task)
+  | RequestCompleted(reactor: =Reactor, response: ClientResponse)
+  | RequestFailed(reactor: =Reactor, error: HttpClientError)
+
+export type =CancelStep =
+  | RequestCancelled(reactor: =Reactor)
+  | RequestCancelFailed(reactor: =Reactor, error: HttpClientError)
+
+extern "rt:posix/http_client" {
+  function start as rawStart(reactor: =Reactor, request: ClientRequest): =StartStep
+  function poll as rawPoll(
+    reactor: =Reactor,
+    task: =Task,
+    event: Event,
+  ): =PollStep
+  function cancel as rawCancel(reactor: =Reactor, task: =Task): =CancelStep
+}
+
+export function header(name: String, value: String): Result<ClientHeader, HttpClientError> {
+  return if (name == "" || string.length(of: name) > 256) {
+    produce invalid(message: "header name must contain 1..256 characters")
+  } else if (string.length(of: value) > 8192) {
+    produce invalid(message: "header value exceeds 8192 characters")
+  } else if (containsLineBreak(text: name, at: 0) == 1 ||
+    containsLineBreak(text: value, at: 0) == 1) {
+    produce invalid(message: "header name and value must not contain line breaks")
+  } else {
+    produce Ok(ClientHeader(name: name, value: value))
+  }
+}
+
+export function request(
+  method: Method,
+  url: String,
+  headers: List<ClientHeader>,
+  body: Bytes,
+  timeoutMilliseconds: Int,
+  maximumResponseBytes: Int,
+  maximumRedirects: Int,
+): Result<ClientRequest, HttpClientError> {
+  return buildRequest(
+    method: method,
+    url: url,
+    headers: headers,
+    body: body,
+    timeoutMilliseconds: timeoutMilliseconds,
+    maximumResponseBytes: maximumResponseBytes,
+    maximumRedirects: maximumRedirects,
+    proxyUrl: "",
+    proxyHeaderBlock: "",
+  )
+}
+
+/// Construct a CONNECT proxy whose URL and authentication/identity headers
+/// are supplied explicitly. This is suitable for policy-enforcing egress
+/// dispatchers such as Tilda Station; it does not read proxy environment
+/// variables and has no implicit credentials.
+export function connectProxy(
+  url: String,
+  headers: List<ClientHeader>,
+): Result<ConnectProxy, HttpClientError> {
+  let length = string.length(of: url)
+  let validScheme = (length >= 8 && string.slice(of: url, from: 0, to: 7) == "http://") ||
+    (length >= 9 && string.slice(of: url, from: 0, to: 8) == "https://")
+  if (!validScheme || length > 8192) {
+    return invalid(message: "CONNECT proxy URL must be an http(s) URL of at most 8192 characters")
+  }
+  let headerBlock = try serializeHeaders(headers: headers, acc: "", size: 0)
+  return Ok(ConnectProxy(url: url, headerBlock: headerBlock))
+}
+
+/// Build a bounded HTTPS request tunneled through an explicit CONNECT proxy.
+/// The origin request headers and CONNECT proxy headers are distinct types at
+/// this boundary so secrets cannot accidentally cross between them.
+export function requestViaConnectProxy(
+  method: Method,
+  url: String,
+  headers: List<ClientHeader>,
+  body: Bytes,
+  timeoutMilliseconds: Int,
+  maximumResponseBytes: Int,
+  maximumRedirects: Int,
+  proxy: ConnectProxy,
+): Result<ClientRequest, HttpClientError> {
+  let ConnectProxy(proxyUrl, proxyHeaderBlock) = proxy
+  return buildRequest(
+    method: method,
+    url: url,
+    headers: headers,
+    body: body,
+    timeoutMilliseconds: timeoutMilliseconds,
+    maximumResponseBytes: maximumResponseBytes,
+    maximumRedirects: maximumRedirects,
+    proxyUrl: proxyUrl,
+    proxyHeaderBlock: proxyHeaderBlock,
+  )
+}
+
+function buildRequest(
+  method: Method,
+  url: String,
+  headers: List<ClientHeader>,
+  body: Bytes,
+  timeoutMilliseconds: Int,
+  maximumResponseBytes: Int,
+  maximumRedirects: Int,
+  proxyUrl: String,
+  proxyHeaderBlock: String,
+): Result<ClientRequest, HttpClientError> {
+  if (string.length(of: url) < 9 || string.length(of: url) > 8192 ||
+    string.slice(of: url, from: 0, to: 8) != "https://") {
+    return invalid(message: "URL must be an https:// URL of at most 8192 characters")
+  }
+  // Long-running coding-model turns can legitimately take several minutes.
+  // Ten minutes matches Tilda's legacy model boundary while remaining finite,
+  // cancellable through the reactor, and far below an unbounded socket wait.
+  if (timeoutMilliseconds < 1 || timeoutMilliseconds > 600000) {
+    return invalid(message: "timeoutMilliseconds must be between 1 and 600000")
+  }
+  if (maximumResponseBytes < 1 || maximumResponseBytes > 67108864) {
+    return invalid(message: "maximumResponseBytes must be between 1 and 67108864")
+  }
+  if (maximumRedirects < 0 || maximumRedirects > 10) {
+    return invalid(message: "maximumRedirects must be between 0 and 10")
+  }
+  let headerBlock = try serializeHeaders(headers: headers, acc: "", size: 0)
+  return Ok(ClientRequest(
+    method: methodName(method: method),
+    url: url,
+    headerBlock: headerBlock,
+    body: body,
+    timeoutMilliseconds: timeoutMilliseconds,
+    maximumResponseBytes: maximumResponseBytes,
+    maximumRedirects: maximumRedirects,
+    proxyUrl: proxyUrl,
+    proxyHeaderBlock: proxyHeaderBlock,
+  ))
+}
+
+export function start(reactor: =Reactor, request: ClientRequest): =StartStep {
+  return rawStart(reactor, request)
+}
+
+export function poll(reactor: =Reactor, task: =Task, event: Event): =PollStep {
+  return rawPoll(reactor, task, event)
+}
+
+export function cancel(reactor: =Reactor, task: =Task): =CancelStep {
+  return rawCancel(reactor, task)
+}
+
+function methodName(method: Method): String {
+  return match method {
+    HttpGet => "GET",
+    HttpPost => "POST",
+    HttpPut => "PUT",
+    HttpPatch => "PATCH",
+    HttpDelete => "DELETE",
+  }
+}
+
+function serializeHeaders(
+  headers: List<ClientHeader>,
+  acc: String,
+  size: Int,
+): Result<String, HttpClientError> {
+  return match headers {
+    [] => Ok(acc),
+    [ClientHeader(name, value), ...rest] => {
+      let line = name + ": " + value + "\n"
+      let nextSize = try headerSize(value: size + string.utf8ByteLength(of: line))
+      if (nextSize > 65536) {
+        produce invalid(message: "serialized request headers exceed 64 KiB")
+      } else {
+        produce serializeHeaders(headers: rest, acc: acc + line, size: nextSize)
+      }
+    },
+  }
+}
+
+function containsLineBreak(text: String, at: Int): Int {
+  if (at >= string.length(of: text)) { return 0 }
+  let next = match at + 1 | Err(_) => string.length(of: text) | Ok(value) => value
+  let char = string.slice(of: text, from: at, to: next)
+  return if (char == "\n" || char == string.fromCodePoint(of: 13)) {
+    produce 1
+  } else {
+    produce containsLineBreak(text: text, at: next)
+  }
+}
+
+function headerSize(value: Result<Int, ArithError>): Result<Int, HttpClientError> {
+  return match value {
+    Err(_) => invalid(message: "header block size overflow"),
+    Ok(found) => Ok(found),
+  }
+}
+
+function invalid<T>(message: String): Result<T, HttpClientError> {
+  return Err(HttpClientError(message: message))
+}

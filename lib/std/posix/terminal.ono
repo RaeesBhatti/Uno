@@ -1,0 +1,114 @@
+// posix:terminal — pseudo-terminal process capabilities.
+//
+// A terminal adds only the host operations absent from posix:process and
+// posix:stream: allocating a controlling PTY and changing its window size.
+// Process signaling/reaping and byte-stream I/O retain their existing types.
+
+import {
+  type Command,
+  type Environment,
+  type WorkingDirectory,
+  type =Process,
+  type ProcessId,
+} from "posix:process"
+import { type =ReadStream, type =WriteStream } from "posix:stream"
+import {
+  type SystemError,
+  SystemError,
+  InvalidInput,
+} from "posix:system"
+
+type TerminalDescriptor = TerminalDescriptor
+
+/// Resize authority is separate from both byte directions, so closing or
+/// registering a stream cannot accidentally discard terminal control.
+export type =TerminalControl = TerminalControl(private descriptor: TerminalDescriptor)
+
+export type TerminalDimensions = TerminalDimensions(
+  private columns: Int,
+  private rows: Int,
+)
+
+export type TerminalSize = TerminalSize(columns: Int, rows: Int)
+
+export type TerminalRequest = TerminalRequest(
+  command: Command,
+  environment: Environment,
+  workingDirectory: WorkingDirectory,
+  dimensions: TerminalDimensions,
+)
+
+/// One terminal process has a single merged output stream, matching POSIX PTY
+/// semantics: stdout and stderr both refer to the controlling terminal.
+export type =TerminalProcess = TerminalProcess(
+  process: =Process,
+  id: ProcessId,
+  input: =WriteStream,
+  output: =ReadStream,
+  control: =TerminalControl,
+)
+
+export type =ResizeStep =
+  | TerminalResized(control: =TerminalControl)
+  | TerminalResizeFailed(control: =TerminalControl, error: SystemError)
+
+export type TerminalControlClosed = | TerminalControlClosed
+
+extern "rt:posix/terminal" {
+  function spawn as rawSpawn(request: TerminalRequest): Result<=TerminalProcess, SystemError>
+  function resize as rawResize(
+    control: =TerminalControl,
+    columns: Int,
+    rows: Int,
+  ): =ResizeStep
+  function closeControl as rawCloseControl(
+    control: =TerminalControl,
+  ): Result<TerminalControlClosed, SystemError>
+}
+
+/// Validate a terminal viewport before it can enter a spawn or resize request.
+export function dimensions(
+  columns: Int,
+  rows: Int,
+): Result<TerminalDimensions, SystemError> {
+  return if (columns < 1 || columns > 1000 || rows < 1 || rows > 1000) {
+    produce Err(SystemError(
+      kind: InvalidInput,
+      operation: "terminal.dimensions",
+      subject: None,
+      code: None,
+      message: "columns and rows must each be between 1 and 1000",
+    ))
+  } else {
+    produce Ok(TerminalDimensions(columns: columns, rows: rows))
+  }
+}
+
+/// Copyable observation of validated dimensions for session listings and
+/// protocol serialization. Resize authority remains in `TerminalControl`.
+export function size(dimensions: TerminalDimensions): TerminalSize {
+  let TerminalDimensions(columns, rows) = dimensions
+  return TerminalSize(columns: columns, rows: rows)
+}
+
+/// Spawn `command` as a session leader with a real controlling pseudo-terminal.
+export function spawn(request: TerminalRequest): Result<=TerminalProcess, SystemError> {
+  return rawSpawn(request)
+}
+
+/// Resize a live PTY, always returning the same linear control capability.
+export function resize(
+  control: =TerminalControl,
+  dimensions: TerminalDimensions,
+): =ResizeStep {
+  let TerminalDimensions(columns, rows) = dimensions
+  return rawResize(control: control, columns: columns, rows: rows)
+}
+
+/// Consume terminal resize authority. Input/output streams and the process
+/// remain independently owned and must be closed/reaped by their owners.
+export function closeControl(
+  control: =TerminalControl,
+): Result<TerminalControlClosed, SystemError> {
+  return rawCloseControl(control)
+}

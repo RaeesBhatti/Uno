@@ -24,6 +24,7 @@ extern "./string_shim.mjs" {
   /// Err(`ShortInput`) when `of` has fewer than `byteCount` octets.
   function utf8Prefix as rawUtf8Prefix(of: String, byteCount: Int): Result<String, Utf8Error>
   function slice as rawSlice(of: String, from: Int, to: Int): String
+  function contains as rawContains(of: String, substring: String): Bool
   function compare as rawCompare(left: String, right: String): Ordering
   function concat as rawConcat(left: String, right: String): String
   function add as rawAdd(left: String, right: String): String
@@ -77,6 +78,9 @@ export function utf8Prefix(of: String, byteCount: Int): Result<String, Utf8Error
 
 export function slice(of: String, from: Int, to: Int): String {
   return rawSlice(of, from, to)
+}
+export function contains(of: String, substring: String): Bool {
+  return rawContains(of, substring)
 }
 export function compare(left: String, right: String): Ordering {
   return rawCompare(left, right)

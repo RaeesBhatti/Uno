@@ -107,7 +107,11 @@ export type CheckResult = CheckResult(diagnostics: List<Diagnostic>)
 /// this boundary.
 export type ImportedFunction = ImportedFunction(
   moduleAlias: String,
+  /// Canonical resolved module path. Unlike a source alias this is stable when
+  /// one file is imported both qualified and through named imports.
+  moduleIdentity: String,
   name: String,
+  generics: List<String>,
   params: List<Param>,
   ret: TypeExpr,
   isConstructor: Bool,
@@ -122,8 +126,13 @@ export type ImportedSubset = ImportedSubset(
   parent: String,
 )
 
+/// Nominal ownership is derived once from constructor exports. Keeping this
+/// compact index separate from the complete function protocol avoids scanning
+/// every imported function for every nested type expression.
+type ImportedOwnedType = ImportedOwnedType(moduleIdentity: String, name: String)
+
 /// Environment of bound names (functions, lets, params, ctors, modules).
-type Env = Env(names: List<String>)
+type Env = Env(names: List<String>, typeNames: List<String>)
 
 /// Lightweight types for selfhost check (host remains full oracle).
 type Ty =
@@ -135,6 +144,13 @@ type Ty =
   | THole
   | TModule(path: String)
   | TNamed(String)
+  /// A declared generic parameter. Unlike THole this preserves equality
+  /// between repeated occurrences such as `(T, T) => T`.
+  | TVar(String)
+  /// User-defined nominal applications retain their arguments. Erasing
+  /// `Step<Workspace>` to `Step` made unrelated constructor patterns appear
+  /// compatible and deferred a type error to a runtime match panic.
+  | TApplied(name: String, args: List<Ty>)
   | TOption(item: Ty)
   | TResult(ok: Ty, err: Ty)
   | TAsyncResult(ok: Ty, err: Ty)
@@ -181,7 +197,7 @@ export function checkModuleWithImports(
   linearTypeNames: List<String>,
   subsets: List<ImportedSubset>,
 ): CheckResult {
-  let env0 = preludeEnv(env: Env(names: []))
+  let env0 = preludeEnv(env: Env(names: [], typeNames: []))
   // E0502: import paths must use a supported scheme.
   let schemeDiags = checkImportSchemes(imports: module.imports, diags: [])
   // Host E0023 parity: named import items must be types/ctors (uppercase).
@@ -212,7 +228,7 @@ export function checkModuleWithImports(
     module: module,
     functions: functions,
     linearTypeNames: linearTypeNames,
-    subsets: subsets,
+    tenv: tenv1,
     diags: diags1,
   )
   return CheckResult(diagnostics: diags)
@@ -275,7 +291,9 @@ export function inferredBindingNominalTypeAt(
     offset: offset,
   ) {
     Some(TNamed(name)) => Some(name),
+    Some(TApplied(name: name, args: _)) => Some(name),
     Some(TOption(item: TNamed(name))) => Some(name),
+    Some(TOption(item: TApplied(name: name, args: _))) => Some(name),
     _ => None,
   }
 }
@@ -837,7 +855,12 @@ function typeDisplay(t: Ty): String {
     TUnit => "void",
     THole => "_",
     TModule(path: path) => "module " + path,
-    TNamed(name) => name,
+    TNamed(name) => nominalSourceName(name: name),
+    TVar(name) => name,
+    TApplied(name: name, args: args) => nominalSourceName(name: name) + "<" + typeDisplayArgs(
+      types: args,
+      acc: "",
+    ) + ">",
     TOption(item: item) => "Option<" + typeDisplay(t: item) + ">",
     TResult(ok: ok, err: err) => "Result<" + typeDisplay(t: ok)
       + ", " + typeDisplay(t: err) + ">",
@@ -854,6 +877,20 @@ function typeDisplay(t: Ty): String {
       params: params,
       acc: "",
     ) + ") => " + typeDisplay(t: ret),
+  }
+}
+
+function typeDisplayArgs(types: List<Ty>, acc: String): String {
+  return match types {
+    [] => acc,
+    [item, ...rest] => typeDisplayArgs(
+      types: rest,
+      acc: if (acc == "") {
+        produce typeDisplay(t: item)
+      } else {
+        produce acc + ", " + typeDisplay(t: item)
+      },
+    ),
   }
 }
 
@@ -1409,8 +1446,65 @@ function privateFieldAccessKey(typeName: String, fieldName: String): String {
   return "__ono_private_field_" + typeName + "_" + fieldName
 }
 
+/// Internal identity for a nominal type declared by an imported module. Source
+/// syntax deliberately stays unqualified (`Config`); the owner is retained in
+/// `Ty` so unrelated modules cannot share field privacy or constructor sets.
+function importedNominalName(moduleAlias: String, name: String): String {
+  return moduleAlias + "::" + name
+}
+
+function importedModuleOwnsType(
+  ownedTypes: List<ImportedOwnedType>,
+  moduleIdentity: String,
+  name: String,
+): Pred {
+  return match ownedTypes {
+    [] => No,
+    [owned, ...rest] => if (owned.moduleIdentity == moduleIdentity
+      && owned.name == name) {
+      produce Yes
+    } else {
+      produce importedModuleOwnsType(
+        ownedTypes: rest,
+        moduleIdentity: moduleIdentity,
+        name: name,
+      )
+    },
+  }
+}
+
+function importedOwnedTypes(functions: List<ImportedFunction>): List<ImportedOwnedType> {
+  return match functions {
+    [] => [],
+    [fn, ...rest] => {
+      let remaining = importedOwnedTypes(functions: rest)
+      let name = importedReturnTypeName(ret: fn.ret)
+      produce if (fn.isConstructor && name != "") {
+        produce list.prepend(
+          item: ImportedOwnedType(moduleIdentity: fn.moduleIdentity, name: name),
+          onto: remaining,
+        )
+      } else {
+        produce remaining
+      }
+    },
+  }
+}
+
 function bindImportedFunctions(
   functions: List<ImportedFunction>,
+  tenv: TypeEnv,
+): TypeEnv {
+  return bindImportedFunctionsGo(
+    functions: functions,
+    ownedTypes: importedOwnedTypes(functions: functions),
+    tenv: tenv,
+  )
+}
+
+function bindImportedFunctionsGo(
+  functions: List<ImportedFunction>,
+  ownedTypes: List<ImportedOwnedType>,
   tenv: TypeEnv,
 ): TypeEnv {
   return match functions {
@@ -1418,8 +1512,18 @@ function bindImportedFunctions(
     [fn, ...rest] => {
       let fnTy = TFun(
         labels: paramLabels(params: fn.params),
-        params: paramTypes(params: fn.params),
-        ret: teToTy(te: fn.ret),
+        params: importedParamTypes(
+          params: fn.params,
+          generics: fn.generics,
+          ownedTypes: ownedTypes,
+          moduleIdentity: fn.moduleIdentity,
+        ),
+        ret: importedTypeExprToTy(
+          te: fn.ret,
+          generics: fn.generics,
+          ownedTypes: ownedTypes,
+          moduleIdentity: fn.moduleIdentity,
+        ),
       )
       let base = bindTy(
         tenv: tenv,
@@ -1452,7 +1556,13 @@ function bindImportedFunctions(
       }
       let withPrivateFields = bindImportedPrivateFields(
         names: fn.privateFields,
-        typeName: importedReturnTypeName(ret: fn.ret),
+        typeName: match importedReturnTypeName(ret: fn.ret) {
+          "" => "",
+          typeName => importedNominalName(
+            moduleAlias: fn.moduleIdentity,
+            name: typeName,
+          ),
+        },
         tenv: constructorAccess,
       )
       // Constructors are unqualified in Ono patterns. Preserve their imported
@@ -1463,14 +1573,24 @@ function bindImportedFunctions(
           tenv: withPrivateFields,
           name: fn.name,
           ty: match fn.params {
-            [] => teToTy(te: fn.ret),
+            [] => importedTypeExprToTy(
+              te: fn.ret,
+              generics: fn.generics,
+              ownedTypes: ownedTypes,
+              moduleIdentity: fn.moduleIdentity,
+            ),
             _ => fnTy,
           },
         )
       } else {
         produce withPrivateFields
       }
-      let protocol = match paramTypes(params: fn.params) {
+      let protocol = match importedParamTypes(
+        params: fn.params,
+        generics: fn.generics,
+        ownedTypes: ownedTypes,
+        moduleIdentity: fn.moduleIdentity,
+      ) {
         [subject] => if (isUnaryProtocolName(name: fn.name) == Yes) {
           produce bindTyKnown(
             tenv: visible,
@@ -1493,8 +1613,37 @@ function bindImportedFunctions(
         },
         _ => visible,
       }
-      produce bindImportedFunctions(functions: rest, tenv: protocol)
+      produce bindImportedFunctionsGo(
+        functions: rest,
+        ownedTypes: ownedTypes,
+        tenv: protocol,
+      )
     },
+  }
+}
+
+function importedParamTypes(
+  params: List<Param>,
+  generics: List<String>,
+  ownedTypes: List<ImportedOwnedType>,
+  moduleIdentity: String,
+): List<Ty> {
+  return match params {
+    [] => [],
+    [param, ...rest] => list.prepend(
+      item: importedTypeExprToTy(
+        te: param.ty,
+        generics: generics,
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+      ),
+      onto: importedParamTypes(
+        params: rest,
+        generics: generics,
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+      ),
+    ),
   }
 }
 
@@ -1631,14 +1780,14 @@ function bindDeclTypes(decls: List<Decl>, tenv: TypeEnv): TypeEnv {
 
 function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
   return match d {
-    DFunction(name: name, generics: _, params: params, ret: ret, body: _, exported: _, isAsync: _, span: _) => {
+    DFunction(name: name, generics: generics, params: params, ret: ret, body: _, exported: _, isAsync: _, span: _) => {
       let fnTy = TFun(
         labels: paramLabels(params: params),
-        params: paramTypesInEnv(params: params, tenv: tenv),
-        ret: teToTy(te: ret),
+        params: paramTypesWithGenerics(params: params, generics: generics),
+        ret: teToTyWithGenerics(te: ret, generics: generics),
       )
       let withName = bindTy(tenv: tenv, name: name, ty: fnTy)
-      let withBinary = match paramTypesInEnv(params: params, tenv: tenv) {
+      let withBinary = match paramTypesWithGenerics(params: params, generics: generics) {
         [left, right] => if (isOperatorMethodName(name: name) == Yes) {
           produce markHasOperators(tenv: bindTy(
             tenv: withName,
@@ -1650,7 +1799,7 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
         },
         _ => withName,
       }
-      produce match paramTypesInEnv(params: params, tenv: tenv) {
+      produce match paramTypesWithGenerics(params: params, generics: generics) {
         [subject] => if (isUnaryProtocolName(name: name) == Yes) {
           produce bindTy(
             tenv: withBinary,
@@ -1704,7 +1853,7 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
       )
     },
     DExtern(path: _, fns: fns, span: _) => bindExternFnTypes(fns: fns, tenv: tenv),
-    DType(name: typeName, linear: _, generics: _, ctors: ctors, exported: _, span: _) => {
+    DType(name: typeName, linear: _, generics: generics, ctors: ctors, exported: _, span: _) => {
       let nominalBase = if (typeName == "Int") {
         produce TypeEnv(
           binds: tenv.binds,
@@ -1742,7 +1891,12 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
           ty: payload,
         ),
       }
-      produce bindCtorTypes(ctors: ctors, typeName: typeName, tenv: withPresence)
+      produce bindCtorTypes(
+        ctors: ctors,
+        typeName: typeName,
+        generics: generics,
+        tenv: withPresence,
+      )
     },
     _ => tenv,
   }
@@ -1927,7 +2081,12 @@ function ctorRecordTy(ctors: List<Ctor>): Ty {
   }
 }
 
-function bindCtorTypes(ctors: List<Ctor>, typeName: String, tenv: TypeEnv): TypeEnv {
+function bindCtorTypes(
+  ctors: List<Ctor>,
+  typeName: String,
+  generics: List<String>,
+  tenv: TypeEnv,
+): TypeEnv {
   return match ctors {
     [] => tenv,
     [ctor, ...rest] => {
@@ -1935,15 +2094,15 @@ function bindCtorTypes(ctors: List<Ctor>, typeName: String, tenv: TypeEnv): Type
         CtorNullary(name: name) => bindTy(
           tenv: tenv,
           name: name,
-          ty: TNamed(typeName),
+          ty: nominalTy(name: typeName, generics: generics),
         ),
         CtorPayload(name: name, ty: payload) => bindTy(
           tenv: tenv,
           name: name,
           ty: TFun(
             labels: [""],
-            params: [teToTy(te: payload)],
-            ret: TNamed(typeName),
+            params: [teToTyWithGenerics(te: payload, generics: generics)],
+            ret: nominalTy(name: typeName, generics: generics),
           ),
         ),
         CtorShape(name: name, fields: fields) => bindTy(
@@ -1951,8 +2110,8 @@ function bindCtorTypes(ctors: List<Ctor>, typeName: String, tenv: TypeEnv): Type
           name: name,
           ty: TFun(
             labels: ctorFieldNames(fields: fields),
-            params: ctorFieldTypes(fields: fields),
-            ret: TNamed(typeName),
+            params: ctorFieldTypesWithGenerics(fields: fields, generics: generics),
+            ret: nominalTy(name: typeName, generics: generics),
           ),
         ),
       }
@@ -1970,7 +2129,12 @@ function bindCtorTypes(ctors: List<Ctor>, typeName: String, tenv: TypeEnv): Type
         ),
         _ => accessible,
       }
-      produce bindCtorTypes(ctors: rest, typeName: typeName, tenv: withFields)
+      produce bindCtorTypes(
+        ctors: rest,
+        typeName: typeName,
+        generics: generics,
+        tenv: withFields,
+      )
     },
   }
 }
@@ -2015,18 +2179,161 @@ function ctorFieldTypes(fields: List<CtorField>): List<Ty> {
   }
 }
 
+function ctorFieldTypesWithGenerics(
+  fields: List<CtorField>,
+  generics: List<String>,
+): List<Ty> {
+  return match fields {
+    [] => [],
+    [field, ...rest] => list.prepend(
+      item: teToTyWithGenerics(te: field.ty, generics: generics),
+      onto: ctorFieldTypesWithGenerics(fields: rest, generics: generics),
+    ),
+  }
+}
+
+function nominalTy(name: String, generics: List<String>): Ty {
+  return match generics {
+    [] => TNamed(name),
+    _ => TApplied(name: name, args: genericTys(names: generics)),
+  }
+}
+
+function genericTys(names: List<String>): List<Ty> {
+  return match names {
+    [] => [],
+    [name, ...rest] => list.prepend(
+      item: TVar(name),
+      onto: genericTys(names: rest),
+    ),
+  }
+}
+
 function teToTy(te: TypeExpr): Ty {
+  return teToTyWithGenerics(te: te, generics: [])
+}
+
+function importedTypeExprToTy(
+  te: TypeExpr,
+  generics: List<String>,
+  ownedTypes: List<ImportedOwnedType>,
+  moduleIdentity: String,
+): Ty {
+  return qualifyImportedTy(
+    ty: teToTyWithGenerics(te: te, generics: generics),
+    ownedTypes: ownedTypes,
+    moduleIdentity: moduleIdentity,
+  )
+}
+
+function qualifyImportedTy(
+  ty: Ty,
+  ownedTypes: List<ImportedOwnedType>,
+  moduleIdentity: String,
+): Ty {
+  return match ty {
+    TNamed(name) => if (importedModuleOwnsType(
+      ownedTypes: ownedTypes,
+      moduleIdentity: moduleIdentity,
+      name: name,
+    ) == Yes) {
+      produce TNamed(importedNominalName(moduleAlias: moduleIdentity, name: name))
+    } else {
+      produce ty
+    },
+    TApplied(name: name, args: args) => TApplied(
+      name: if (importedModuleOwnsType(
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+        name: name,
+      ) == Yes) {
+        produce importedNominalName(moduleAlias: moduleIdentity, name: name)
+      } else {
+        produce name
+      },
+      args: qualifyImportedTys(
+        types: args,
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+      ),
+    ),
+    TOption(item: item) => TOption(item: qualifyImportedTy(
+      ty: item,
+      ownedTypes: ownedTypes,
+      moduleIdentity: moduleIdentity,
+    )),
+    TResult(ok: ok, err: err) => TResult(
+      ok: qualifyImportedTy(ty: ok, ownedTypes: ownedTypes, moduleIdentity: moduleIdentity),
+      err: qualifyImportedTy(ty: err, ownedTypes: ownedTypes, moduleIdentity: moduleIdentity),
+    ),
+    TAsyncResult(ok: ok, err: err) => TAsyncResult(
+      ok: qualifyImportedTy(ty: ok, ownedTypes: ownedTypes, moduleIdentity: moduleIdentity),
+      err: qualifyImportedTy(ty: err, ownedTypes: ownedTypes, moduleIdentity: moduleIdentity),
+    ),
+    TList(item: item) => TList(item: qualifyImportedTy(
+      ty: item,
+      ownedTypes: ownedTypes,
+      moduleIdentity: moduleIdentity,
+    )),
+    TRecord(names: names, fields: fields) => TRecord(
+      names: names,
+      fields: qualifyImportedTys(
+        types: fields,
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+      ),
+    ),
+    TFun(labels: labels, params: params, ret: ret) => TFun(
+      labels: labels,
+      params: qualifyImportedTys(
+        types: params,
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+      ),
+      ret: qualifyImportedTy(
+        ty: ret,
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+      ),
+    ),
+    _ => ty,
+  }
+}
+
+function qualifyImportedTys(
+  types: List<Ty>,
+  ownedTypes: List<ImportedOwnedType>,
+  moduleIdentity: String,
+): List<Ty> {
+  return match types {
+    [] => [],
+    [ty, ...rest] => list.prepend(
+      item: qualifyImportedTy(
+        ty: ty,
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+      ),
+      onto: qualifyImportedTys(
+        types: rest,
+        ownedTypes: ownedTypes,
+        moduleIdentity: moduleIdentity,
+      ),
+    ),
+  }
+}
+
+function teToTyWithGenerics(te: TypeExpr, generics: List<String>): Ty {
   return match te {
     TEHole => THole,
     TEVoid => TUnit,
     TERecord(names: names, fields: fields) => TRecord(
       names: names,
-      fields: typeExprsToTys(types: fields),
+      fields: typeExprsToTysWithGenerics(types: fields, generics: generics),
     ),
     TEFun(params: params, ret: ret) => TFun(
       labels: blankLabels(types: params),
-      params: typeExprsToTys(types: params),
-      ret: teToTy(te: ret),
+      params: typeExprsToTysWithGenerics(types: params, generics: generics),
+      ret: teToTyWithGenerics(te: ret, generics: generics),
     ),
     TENamed(name: name, args: _, linear: _) => if (name == "Int") {
       produce TInt
@@ -2040,33 +2347,74 @@ function teToTy(te: TypeExpr): Ty {
       produce TUnit
     } else if (name == "List") {
       produce match te {
-        TENamed(name: _, args: [item], linear: _) => TList(item: teToTy(te: item)),
+        TENamed(name: _, args: [item], linear: _) => TList(
+          item: teToTyWithGenerics(te: item, generics: generics),
+        ),
         _ => TList(item: THole),
       }
     } else if (name == "Option") {
       produce match te {
-        TENamed(name: _, args: [item], linear: _) => TOption(item: teToTy(te: item)),
+        TENamed(name: _, args: [item], linear: _) => TOption(
+          item: teToTyWithGenerics(te: item, generics: generics),
+        ),
         _ => TOption(item: THole),
       }
     } else if (name == "Result") {
       produce match te {
         TENamed(name: _, args: [ok, err], linear: _) => TResult(
-          ok: teToTy(te: ok),
-          err: teToTy(te: err),
+          ok: teToTyWithGenerics(te: ok, generics: generics),
+          err: teToTyWithGenerics(te: err, generics: generics),
         ),
         _ => TResult(ok: THole, err: THole),
       }
     } else if (name == "AsyncResult") {
       produce match te {
         TENamed(name: _, args: [ok, err], linear: _) => TAsyncResult(
-          ok: teToTy(te: ok),
-          err: teToTy(te: err),
+          ok: teToTyWithGenerics(te: ok, generics: generics),
+          err: teToTyWithGenerics(te: err, generics: generics),
         ),
         _ => TAsyncResult(ok: THole, err: THole),
       }
     } else {
-      produce TNamed(name)
+      produce if (nameInEnv(name: name, names: generics) == Yes) {
+        produce TVar(name)
+      } else {
+        produce match te {
+          TENamed(name: _, args: [], linear: _) => TNamed(name),
+          TENamed(name: _, args: args, linear: _) => TApplied(
+            name: name,
+            args: typeExprsToTysWithGenerics(types: args, generics: generics),
+          ),
+          _ => TNamed(name),
+        }
+      }
     },
+  }
+}
+
+function paramTypesWithGenerics(
+  params: List<Param>,
+  generics: List<String>,
+): List<Ty> {
+  return match params {
+    [] => [],
+    [p, ...rest] => list.prepend(
+      item: teToTyWithGenerics(te: p.ty, generics: generics),
+      onto: paramTypesWithGenerics(params: rest, generics: generics),
+    ),
+  }
+}
+
+function typeExprsToTysWithGenerics(
+  types: List<TypeExpr>,
+  generics: List<String>,
+): List<Ty> {
+  return match types {
+    [] => [],
+    [t, ...rest] => list.prepend(
+      item: teToTyWithGenerics(te: t, generics: generics),
+      onto: typeExprsToTysWithGenerics(types: rest, generics: generics),
+    ),
   }
 }
 
@@ -2231,6 +2579,25 @@ function synthCallCallee(
   vals: List<Expr>,
   tenv: TypeEnv,
 ): Ty {
+  return instantiateFunctionForCall(
+    fnTy: synthRawCallCallee(
+      callee: callee,
+      labels: labels,
+      vals: vals,
+      tenv: tenv,
+    ),
+    labels: labels,
+    vals: vals,
+    tenv: tenv,
+  )
+}
+
+function synthRawCallCallee(
+  callee: Expr,
+  labels: List<String>,
+  vals: List<Expr>,
+  tenv: TypeEnv,
+): Ty {
   return match callee {
     EField(base: EVar(name: moduleName, span: _), name: member, span: _) =>
       match lookupTy(tenv: tenv, name: moduleName) {
@@ -2340,6 +2707,7 @@ function tyEq(a: Ty, b: Ty): Pred {
 /// incorrectly treating each as an unrelated nominal type.
 function isErasedGeneric(t: Ty): Pred {
   return match t {
+    TVar(_) => Yes,
     TNamed(name) => if (string.length(of: name) == 1
       && util.isUpperIdent(name: name) == Yes) {
       produce Yes
@@ -2365,6 +2733,21 @@ function tyEqConcrete(a: Ty, b: Ty): Pred {
     },
     TNamed(n) => match b {
       TNamed(m) => namedTyCompatible(expected: n, actual: m),
+      TApplied(name: m, args: _) => namedTyCompatible(expected: n, actual: m),
+      THole => Yes,
+      _ => No,
+    },
+    TVar(_) => Yes,
+    TApplied(name: an, args: aa) => match b {
+      TApplied(name: bn, args: ba) => if (namedTyCompatible(
+        expected: an,
+        actual: bn,
+      ) == Yes) {
+        produce tyListsEq(a: aa, b: ba)
+      } else {
+        produce No
+      },
+      TNamed(bn) => namedTyCompatible(expected: an, actual: bn),
       THole => Yes,
       _ => No,
     },
@@ -2434,6 +2817,16 @@ function tyEqConcrete(a: Ty, b: Ty): Pred {
 function namedTyCompatible(expected: String, actual: String): Pred {
   if (expected == actual) {
     return Yes
+  } else if (nominalIsQualified(name: expected) == Yes
+    && nominalIsQualified(name: actual) == Yes) {
+    // Two fully resolved imported names are equal only when their defining
+    // module and source name agree. This is the nominal boundary that the old
+    // short-name representation lost.
+    return No
+  } else if (nominalSourceName(name: expected) == nominalSourceName(name: actual)) {
+    // Source annotations and local named imports remain spelled `Config` and
+    // are resolved contextually against an imported `module::Config` value.
+    return Yes
   } else if ((expected == "Result" || expected == "AsyncResult")
     && (actual == "Ok" || actual == "Err")) {
     return Yes
@@ -2446,6 +2839,30 @@ function namedTyCompatible(expected: String, actual: String): Pred {
     return Yes
   } else {
     return No
+  }
+}
+
+function nominalIsQualified(name: String): Pred {
+  return util.contains(s: name, needle: "::")
+}
+
+function nominalSourceName(name: String): String {
+  return nominalSourceNameGo(name: name, i: 0, start: 0)
+}
+
+function nominalSourceNameGo(name: String, i: Int, start: Int): String {
+  let n = string.length(of: name)
+  if (!(i < n)) {
+    return string.slice(of: name, from: start, to: n)
+  } else {
+    let next = match i + 1 { Ok(value) => value, Err(_) => n }
+    if (next < n && util.charAt(s: name, i: i) == ":"
+      && util.charAt(s: name, i: next) == ":") {
+      let after = match next + 1 { Ok(value) => value, Err(_) => n }
+      return nominalSourceNameGo(name: name, i: after, start: after)
+    } else {
+      return nominalSourceNameGo(name: name, i: next, start: start)
+    }
   }
 }
 
@@ -2499,7 +2916,9 @@ function tyName(t: Ty): String {
     TUnit => "Void",
     THole => "?",
     TModule(path: path) => path,
-    TNamed(n) => n,
+    TNamed(n) => nominalSourceName(name: n),
+    TVar(name) => name,
+    TApplied(name: name, args: _) => nominalSourceName(name: name),
     TOption(item: _) => "Option",
     TResult(ok: _, err: _) => "Result",
     TAsyncResult(ok: _, err: _) => "AsyncResult",
@@ -2864,13 +3283,30 @@ function bindMany(names: List<String>, env: Env): Env {
 }
 
 function bind(name: String, env: Env): Env {
-  return Env(names: list.prepend(item: name, onto: env.names))
+  return Env(
+    names: list.prepend(item: name, onto: env.names),
+    typeNames: env.typeNames,
+  )
+}
+
+function bindTypeName(name: String, env: Env): Env {
+  return Env(
+    names: env.names,
+    typeNames: list.prepend(item: name, onto: env.typeNames),
+  )
 }
 
 function isBound(name: String, env: Env): Pred {
   return match list.find(in: env.names, item: name) {
     Some(_) => Yes,
     None => No,
+  }
+}
+
+function isTypeBound(name: String, env: Env): Pred {
+  return match list.find(in: env.typeNames, item: name) {
+    Some(_) => Yes,
+    None => isBound(name: name, env: env),
   }
 }
 
@@ -2894,7 +3330,12 @@ function bindNamedItems(items: List<ImportItem>, env: Env): Env {
   return match items {
     [] => env,
     [item, ...rest] => if (item.isType) {
-      produce bindNamedItems(items: rest, env: bind(name: item.name, env: env))
+      // `type X` makes X available only in type expressions. Constructors and
+      // other runtime values require an explicit bare `X` import.
+      produce bindNamedItems(
+        items: rest,
+        env: bindTypeName(name: item.name, env: env),
+      )
     } else if (util.isUpperIdent(name: item.name) == Yes) {
       produce bindNamedItems(items: rest, env: bind(name: item.name, env: env))
     } else {
@@ -3620,7 +4061,7 @@ function checkTypeExpr(
       // Built-in type names always ok; user types should be bound.
       let d1 = if (isBuiltinType(name: name) == Yes) {
         produce diags
-      } else if (isBound(name: name, env: env) == Yes) {
+      } else if (isTypeBound(name: name, env: env) == Yes) {
         produce diags
       } else {
         produce list.append(
@@ -3969,6 +4410,283 @@ function checkCallArgsAgainst(
 }
 
 type FoundCallArg = FoundCallArg(value: Expr, index: Int)
+
+type GenericBinding = GenericBinding(name: String, ty: Ty)
+type GenericInference = GenericInference(
+  bindings: List<GenericBinding>,
+  consistent: Bool,
+)
+
+function instantiateFunctionForCall(
+  fnTy: Ty,
+  labels: List<String>,
+  vals: List<Expr>,
+  tenv: TypeEnv,
+): Ty {
+  return match fnTy {
+    TFun(labels: expectedLabels, params: params, ret: ret) => {
+      let inferred = inferCallTypes(
+        expectedLabels: expectedLabels,
+        params: params,
+        labels: labels,
+        vals: vals,
+        used: [],
+        tenv: tenv,
+        inference: GenericInference(bindings: [], consistent: true),
+      )
+      produce TFun(
+        labels: expectedLabels,
+        params: substituteTypes(types: params, bindings: inferred.bindings),
+        ret: substituteType(ty: ret, bindings: inferred.bindings),
+      )
+    },
+    _ => fnTy,
+  }
+}
+
+function inferCallTypes(
+  expectedLabels: List<String>,
+  params: List<Ty>,
+  labels: List<String>,
+  vals: List<Expr>,
+  used: List<Int>,
+  tenv: TypeEnv,
+  inference: GenericInference,
+): GenericInference {
+  return match expectedLabels {
+    [] => inference,
+    [expectedLabel, ...labelRest] => match params {
+      [] => inference,
+      [param, ...paramRest] => match findCallArg(
+        expected: expectedLabel,
+        labels: labels,
+        vals: vals,
+        used: used,
+        index: 0,
+      ) {
+        None => inferCallTypes(
+          expectedLabels: labelRest,
+          params: paramRest,
+          labels: labels,
+          vals: vals,
+          used: used,
+          tenv: tenv,
+          inference: inference,
+        ),
+        Some(found) => inferCallTypes(
+          expectedLabels: labelRest,
+          params: paramRest,
+          labels: labels,
+          vals: vals,
+          used: list.prepend(item: found.index, onto: used),
+          tenv: tenv,
+          inference: inferTypeVariables(
+            pattern: param,
+            actual: synthExpr(e: found.value, tenv: tenv),
+            inference: inference,
+          ),
+        ),
+      },
+    },
+  }
+}
+
+function inferTypeVariables(
+  pattern: Ty,
+  actual: Ty,
+  inference: GenericInference,
+): GenericInference {
+  if (!inference.consistent || actual == THole) {
+    return inference
+  } else {
+    return match pattern {
+      TVar(name) => bindGenericInference(name: name, ty: actual, inference: inference),
+      TApplied(name: expectedName, args: expectedArgs) => match actual {
+        TApplied(name: actualName, args: actualArgs) => if (namedTyCompatible(
+          expected: expectedName,
+          actual: actualName,
+        ) == Yes) {
+          produce inferTypeVariableLists(
+            patterns: expectedArgs,
+            actuals: actualArgs,
+            inference: inference,
+          )
+        } else {
+          produce GenericInference(bindings: inference.bindings, consistent: false)
+        },
+        _ => inference,
+      },
+      TOption(item: expected) => match actual {
+        TOption(item: found) => inferTypeVariables(
+          pattern: expected,
+          actual: found,
+          inference: inference,
+        ),
+        _ => inference,
+      },
+      TResult(ok: expectedOk, err: expectedErr) => match actual {
+        TResult(ok: actualOk, err: actualErr) | TAsyncResult(ok: actualOk, err: actualErr) =>
+          inferTypeVariables(
+            pattern: expectedErr,
+            actual: actualErr,
+            inference: inferTypeVariables(
+              pattern: expectedOk,
+              actual: actualOk,
+              inference: inference,
+            ),
+          ),
+        _ => inference,
+      },
+      TAsyncResult(ok: expectedOk, err: expectedErr) => match actual {
+        TResult(ok: actualOk, err: actualErr) | TAsyncResult(ok: actualOk, err: actualErr) =>
+          inferTypeVariables(
+            pattern: expectedErr,
+            actual: actualErr,
+            inference: inferTypeVariables(
+              pattern: expectedOk,
+              actual: actualOk,
+              inference: inference,
+            ),
+          ),
+        _ => inference,
+      },
+      TList(item: expected) => match actual {
+        TList(item: found) => inferTypeVariables(
+          pattern: expected,
+          actual: found,
+          inference: inference,
+        ),
+        _ => inference,
+      },
+      TRecord(names: expectedNames, fields: expectedFields) => match actual {
+        TRecord(names: actualNames, fields: actualFields) => if (
+          stringListsEq(a: expectedNames, b: actualNames) == Yes
+        ) {
+          produce inferTypeVariableLists(
+            patterns: expectedFields,
+            actuals: actualFields,
+            inference: inference,
+          )
+        } else {
+          produce inference
+        },
+        _ => inference,
+      },
+      TFun(labels: _, params: expectedParams, ret: expectedRet) => match actual {
+        TFun(labels: _, params: actualParams, ret: actualRet) => inferTypeVariables(
+          pattern: expectedRet,
+          actual: actualRet,
+          inference: inferTypeVariableLists(
+            patterns: expectedParams,
+            actuals: actualParams,
+            inference: inference,
+          ),
+        ),
+        _ => inference,
+      },
+      _ => inference,
+    }
+  }
+}
+
+function inferTypeVariableLists(
+  patterns: List<Ty>,
+  actuals: List<Ty>,
+  inference: GenericInference,
+): GenericInference {
+  return match patterns {
+    [] => inference,
+    [pattern, ...patternRest] => match actuals {
+      [] => inference,
+      [actual, ...actualRest] => inferTypeVariableLists(
+        patterns: patternRest,
+        actuals: actualRest,
+        inference: inferTypeVariables(
+          pattern: pattern,
+          actual: actual,
+          inference: inference,
+        ),
+      ),
+    },
+  }
+}
+
+function bindGenericInference(
+  name: String,
+  ty: Ty,
+  inference: GenericInference,
+): GenericInference {
+  return match lookupGenericBinding(name: name, bindings: inference.bindings) {
+    None => GenericInference(
+      bindings: list.prepend(
+        item: GenericBinding(name: name, ty: ty),
+        onto: inference.bindings,
+      ),
+      consistent: inference.consistent,
+    ),
+    Some(previous) => GenericInference(
+      bindings: inference.bindings,
+      consistent: tyEq(a: previous, b: ty) == Yes,
+    ),
+  }
+}
+
+function lookupGenericBinding(
+  name: String,
+  bindings: List<GenericBinding>,
+): Option<Ty> {
+  return match bindings {
+    [] => None,
+    [binding, ...rest] => if (binding.name == name) {
+      produce Some(binding.ty)
+    } else {
+      produce lookupGenericBinding(name: name, bindings: rest)
+    },
+  }
+}
+
+function substituteType(ty: Ty, bindings: List<GenericBinding>): Ty {
+  return match ty {
+    TVar(name) => match lookupGenericBinding(name: name, bindings: bindings) {
+      Some(found) => found,
+      None => ty,
+    },
+    TApplied(name: name, args: args) => TApplied(
+      name: name,
+      args: substituteTypes(types: args, bindings: bindings),
+    ),
+    TOption(item: item) => TOption(item: substituteType(ty: item, bindings: bindings)),
+    TResult(ok: ok, err: err) => TResult(
+      ok: substituteType(ty: ok, bindings: bindings),
+      err: substituteType(ty: err, bindings: bindings),
+    ),
+    TAsyncResult(ok: ok, err: err) => TAsyncResult(
+      ok: substituteType(ty: ok, bindings: bindings),
+      err: substituteType(ty: err, bindings: bindings),
+    ),
+    TList(item: item) => TList(item: substituteType(ty: item, bindings: bindings)),
+    TRecord(names: names, fields: fields) => TRecord(
+      names: names,
+      fields: substituteTypes(types: fields, bindings: bindings),
+    ),
+    TFun(labels: labels, params: params, ret: ret) => TFun(
+      labels: labels,
+      params: substituteTypes(types: params, bindings: bindings),
+      ret: substituteType(ty: ret, bindings: bindings),
+    ),
+    _ => ty,
+  }
+}
+
+function substituteTypes(types: List<Ty>, bindings: List<GenericBinding>): List<Ty> {
+  return match types {
+    [] => [],
+    [ty, ...rest] => list.prepend(
+      item: substituteType(ty: ty, bindings: bindings),
+      onto: substituteTypes(types: rest, bindings: bindings),
+    ),
+  }
+}
 
 function callArgIndexUsed(used: List<Int>, index: Int): Pred {
   return match used {
@@ -4626,6 +5344,7 @@ function nominalOperatorType(t: Ty, tenv: TypeEnv): Pred {
   return match t {
     TInt => if (tenv.shadowsInt) { produce Yes } else { produce No },
     TNamed(_) => if (isIntegerTy(t: t) == Yes) { produce No } else { produce Yes },
+    TApplied(name: _, args: _) => Yes,
     _ => No,
   }
 }
@@ -4713,6 +5432,8 @@ function isIntegerTy(t: Ty): Pred {
     } else {
       produce No
     },
+    TVar(_) => No,
+    TApplied(name: _, args: _) => No,
     _ => No,
   }
 }
@@ -4721,6 +5442,8 @@ function tyComparable(t: Ty): Pred {
   return match t {
     TFun(labels: _, params: _, ret: _) => No,
     TAsyncResult(ok: _, err: _) => No,
+    TVar(_) => Yes,
+    TApplied(name: _, args: args) => tysComparable(types: args),
     TList(item: item) => tyComparable(t: item),
     TRecord(names: _, fields: fields) => tysComparable(types: fields),
     _ => Yes,
@@ -5966,6 +6689,17 @@ function synthUnrefinedField(base: Expr, name: String, tenv: TypeEnv): Ty {
         ),
         _ => THole,
       },
+      TApplied(name: typeName, args: _) => match lookupTy(
+        tenv: tenv,
+        name: typeSchemaName(typeName: typeName),
+      ) {
+        TRecord(names: names, fields: fields) => lookupRecordField(
+          names: names,
+          fields: fields,
+          name: name,
+        ),
+        _ => THole,
+      },
       _ => THole,
   }
 }
@@ -5978,6 +6712,17 @@ function lookupFieldType(ty: Ty, name: String, tenv: TypeEnv): Ty {
       name: name,
     ),
     TNamed(typeName) => match lookupTy(
+      tenv: tenv,
+      name: typeSchemaName(typeName: typeName),
+    ) {
+      TRecord(names: names, fields: fields) => lookupRecordField(
+        names: names,
+        fields: fields,
+        name: name,
+      ),
+      _ => THole,
+    },
+    TApplied(name: typeName, args: _) => match lookupTy(
       tenv: tenv,
       name: typeSchemaName(typeName: typeName),
     ) {
@@ -6187,21 +6932,77 @@ function synthMatchBodiesWithPatterns(
   scrutTy: Ty,
   tenv: TypeEnv,
 ): Ty {
+  return synthMatchBodiesWithPatternsGo(
+    scrut: scrut,
+    pats: pats,
+    bodies: bodies,
+    scrutTy: scrutTy,
+    tenv: tenv,
+    found: None,
+  )
+}
+
+/// Synthesize the common concrete type of every reachable match body. `panic`
+/// and other bottom/unknown bodies synthesize as `THole`; they cannot force a
+/// useful later arm to lose its type. The previous first-arm-only rule made
+/// the ubiquitous `Err(error) => panic(error.message), Ok(value) => value`
+/// shape erase `value` to `_`, allowing nominally incompatible calls through.
+function synthMatchBodiesWithPatternsGo(
+  scrut: Expr,
+  pats: List<Pattern>,
+  bodies: List<Expr>,
+  scrutTy: Ty,
+  tenv: TypeEnv,
+  found: Option<Ty>,
+): Ty {
   return match pats {
-    [] => synthMatchBodies(bodies: bodies, tenv: tenv),
-    [pat, ..._] => match bodies {
-      [] => THole,
-      [body, ..._] => {
+    [] => match found | None => THole | Some(ty) => ty,
+    [pat, ...patRest] => match bodies {
+      [] => match found | None => THole | Some(ty) => ty,
+      [body, ...bodyRest] => {
         let refined = refineScrutineePattern(
           scrut: scrut,
           pat: pat,
           scrutTy: scrutTy,
           tenv: tenv,
         )
-        produce synthExpr(
+        let bodyTy = synthExpr(
           e: body,
           tenv: bindPatternTy(pat: pat, ty: scrutTy, tenv: refined),
         )
+        produce if (bodyTy == THole) {
+          produce synthMatchBodiesWithPatternsGo(
+            scrut: scrut,
+            pats: patRest,
+            bodies: bodyRest,
+            scrutTy: scrutTy,
+            tenv: tenv,
+            found: found,
+          )
+        } else {
+          produce match found {
+            None => synthMatchBodiesWithPatternsGo(
+              scrut: scrut,
+              pats: patRest,
+              bodies: bodyRest,
+              scrutTy: scrutTy,
+              tenv: tenv,
+              found: Some(bodyTy),
+            ),
+            Some(prior) => if (tyEq(a: prior, b: bodyTy) == Yes) {
+              produce synthMatchBodiesWithPatternsGo(
+                scrut: scrut,
+                pats: patRest,
+                bodies: bodyRest,
+                scrutTy: scrutTy,
+                tenv: tenv,
+                found: Some(prior),
+              )
+            } else {
+              produce THole
+            },
+          }
+        }
       },
     },
   }
@@ -6277,7 +7078,13 @@ function checkExprStruct(
         span: span,
         diags: d2,
       )
-      produce d3
+      produce rejectPositionalUiChildren(
+        callee: callee,
+        values: vals,
+        tenv: tenv,
+        span: span,
+        diags: d3,
+      )
     },
     EBinary(op: op, left: left, right: right, span: span) => {
       let d1 = checkExprStruct(
@@ -6583,6 +7390,28 @@ function checkExprStruct(
         } else {
           produce d2
         },
+        TApplied(name: typeName, args: _) => if ((match lookupKnown(
+            tenv: tenv,
+            name: privateFieldAccessKey(typeName: typeName, fieldName: name),
+          ) {
+            KBool(value: true) => true,
+            _ => false,
+          }) && hasTyBinding(
+            tenv: tenv,
+            name: typeCtorSetName(typeName: typeName),
+          ) == No) {
+          produce list.append(
+            item: diag.errorHint(
+              code: "E0634",
+              span: span,
+              message: "field `" + name + "` of `" + typeName + "` is private to its defining module",
+              hint: "use the package API; private fields are not part of the public surface",
+            ),
+            onto: d2,
+          )
+        } else {
+          produce d2
+        },
         TFun(labels: _, params: _, ret: _) => d2,
         _ => list.append(
           item: diag.error(
@@ -6604,6 +7433,21 @@ function checkExprStruct(
       )
       let d2 = match synthExpr(e: base, tenv: tenv) {
         TOption(item: TNamed(typeName)) => match lookupKnown(
+          tenv: tenv,
+          name: privateFieldAccessKey(typeName: typeName, fieldName: name),
+        ) {
+          KBool(value: true) => list.append(
+            item: diag.errorHint(
+              code: "E0634",
+              span: span,
+              message: "field `" + name + "` of `" + typeName + "` is private to its defining module",
+              hint: "use the package API; private fields are not part of the public surface",
+            ),
+            onto: d1,
+          ),
+          _ => d1,
+        },
+        TOption(item: TApplied(name: typeName, args: _)) => match lookupKnown(
           tenv: tenv,
           name: privateFieldAccessKey(typeName: typeName, fieldName: name),
         ) {
@@ -6800,6 +7644,37 @@ function checkExprStruct(
       expected: THole,
       diags: diags,
     ),
+  }
+}
+
+/// JSX holes lower to `ui.node(of: value)`. A List has only positional
+/// identity, so allowing List<VNode> here would make insertion/removal silently
+/// invalidate following DOM rows. Repeated UI must flow through `ui.each` over
+/// an ordered Dict whose key is part of the collection value.
+function rejectPositionalUiChildren(
+  callee: Expr,
+  values: List<Expr>,
+  tenv: TypeEnv,
+  span: Span,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match callee {
+    EField(base: EVar(name: "ui", span: _), name: "node", span: _) => match values {
+      [value] => match synthExpr(e: value, tenv: tenv) {
+        TList(item: _) => list.append(
+          item: diag.errorHint(
+            code: "E0850",
+            span: span,
+            message: "List values cannot be used as dynamic UI children",
+            hint: "store repeated values in Dict<K, V> and render them with `ui.each`",
+          ),
+          onto: diags,
+        ),
+        _ => diags,
+      },
+      _ => diags,
+    },
+    _ => diags,
   }
 }
 
@@ -7339,6 +8214,13 @@ function matchCtorNames(scrutTy: Ty, tenv: TypeEnv): Option<List<String>> {
       TRecord(names: names, fields: _) => Some(names),
       _ => None,
     },
+    TApplied(name: typeName, args: _) => match lookupTy(
+      tenv: tenv,
+      name: typeCtorSetName(typeName: typeName),
+    ) {
+      TRecord(names: names, fields: _) => Some(names),
+      _ => None,
+    },
     _ => None,
   }
 }
@@ -7787,10 +8669,17 @@ function checkMatchArms(
       [guard, ...grest] => match bodies {
         [] => diags,
         [body, ...brest] => {
+          let dPattern = checkPatternAgainstType(
+            pat: pat,
+            ty: scrutTy,
+            tenv: tenv,
+            span: exprSpan(e: body),
+            diags: diags,
+          )
           let dPrivate = privatePatternDiagnostics(
             pat: pat,
             tenv: tenv,
-            diags: diags,
+            diags: dPattern,
             span: exprSpan(e: body),
           )
           let env1 = bindPattern(pat: pat, env: env)
@@ -7851,6 +8740,309 @@ function checkMatchArms(
   }
 }
 
+/// A constructor pattern must belong to the scrutinee's nominal ADT. Earlier
+/// checking only used constructor names to bind payloads, which allowed
+/// `Result` to be matched with `Some`/`None` and deferred the failure to a
+/// non-exhaustive runtime panic.
+function checkPatternAgainstType(
+  pat: Pattern,
+  ty: Ty,
+  tenv: TypeEnv,
+  span: Span,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match pat {
+    PCtor(name: name, args: args) => if (name == "Some" || name == "None") {
+      produce match ty {
+        TOption(item: _) => checkPatternPayloads(
+          pats: args,
+          tys: constructorPayloadTypes(name: name, ty: ty, tenv: tenv),
+          tenv: tenv,
+          span: span,
+          diags: diags,
+        ),
+        THole | TVar(_) => diags,
+        _ => incompatibleBuiltinPattern(
+          name: name,
+          expected: "Option",
+          actual: ty,
+          span: span,
+          diags: diags,
+        ),
+      }
+    } else if (name == "Ok" || name == "Err") {
+      produce match ty {
+        TResult(ok: _, err: _) | TAsyncResult(ok: _, err: _) => checkPatternPayloads(
+          pats: args,
+          tys: constructorPayloadTypes(name: name, ty: ty, tenv: tenv),
+          tenv: tenv,
+          span: span,
+          diags: diags,
+        ),
+        THole | TVar(_) => diags,
+        _ => incompatibleBuiltinPattern(
+          name: name,
+          expected: "Result",
+          actual: ty,
+          span: span,
+          diags: diags,
+        ),
+      }
+    } else if (constructorMatchesType(name: name, ty: ty, tenv: tenv) == Yes) {
+      produce checkPatternPayloads(
+        pats: args,
+        tys: constructorPayloadTypes(name: name, ty: ty, tenv: tenv),
+        tenv: tenv,
+        span: span,
+        diags: diags,
+      )
+    } else if (constructorTypeKnown(name: name, tenv: tenv) == Yes) {
+      produce incompatibleNominalPattern(
+        name: name,
+        actual: ty,
+        span: span,
+        diags: diags,
+      )
+    } else {
+      // Some built-in protocol constructors (Ordering, Filter) are supplied
+      // directly by the runtime and have no file-module constructor metadata.
+      // Name resolution diagnoses genuinely unknown constructors separately.
+      produce diags
+    },
+    PList(items: items, rest: _) => match ty {
+      TList(item: itemTy) => checkPatternItemsAgainstType(
+        pats: items,
+        ty: itemTy,
+        tenv: tenv,
+        span: span,
+        diags: diags,
+      ),
+      THole => diags,
+      _ => list.append(
+        item: diag.error(
+          code: "E0401",
+          span: span,
+          message: "list pattern cannot match `" + tyName(t: ty) + "`",
+        ),
+        onto: diags,
+      ),
+    },
+    PLitInt(value: _) => patternLiteralType(
+      expected: TInt,
+      actual: ty,
+      label: "integer",
+      span: span,
+      diags: diags,
+    ),
+    PLitStr(value: _) => patternLiteralType(
+      expected: TStr,
+      actual: ty,
+      label: "string",
+      span: span,
+      diags: diags,
+    ),
+    PLitBool(value: _) => patternLiteralType(
+      expected: TBool,
+      actual: ty,
+      label: "boolean",
+      span: span,
+      diags: diags,
+    ),
+    PLitVoid => patternLiteralType(
+      expected: TUnit,
+      actual: ty,
+      label: "void",
+      span: span,
+      diags: diags,
+    ),
+    _ => diags,
+  }
+}
+
+function incompatibleBuiltinPattern(
+  name: String,
+  expected: String,
+  actual: Ty,
+  span: Span,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return list.append(
+    item: diag.errorHint(
+      code: "E0401",
+      span: span,
+      message: "constructor `" + name + "` does not belong to `" + tyName(t: actual) + "`",
+      hint: "`" + name + "` is a constructor of `" + expected + "`",
+    ),
+    onto: diags,
+  )
+}
+
+function incompatibleNominalPattern(
+  name: String,
+  actual: Ty,
+  span: Span,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match actual {
+    THole | TVar(_) => diags,
+    _ => list.append(
+      item: diag.error(
+        code: "E0401",
+        span: span,
+        message: "constructor `" + name + "` does not belong to `" + tyName(t: actual) + "`",
+      ),
+      onto: diags,
+    ),
+  }
+}
+
+function constructorMatchesType(name: String, ty: Ty, tenv: TypeEnv): Pred {
+  return match lookupConstructorForType(
+    name: name,
+    ty: ty,
+    binds: tenv.binds,
+  ) {
+    THole => No,
+    _ => Yes,
+  }
+}
+
+function lookupConstructorForType(
+  name: String,
+  ty: Ty,
+  binds: List<TypeBind>,
+): Ty {
+  return match binds {
+    [] => THole,
+    [binding, ...rest] => if (binding.name == name
+      && constructorTyMatches(actual: ty, constructorTy: binding.ty) == Yes) {
+      produce binding.ty
+    } else {
+      produce lookupConstructorForType(name: name, ty: ty, binds: rest)
+    },
+  }
+}
+
+function constructorTyMatches(actual: Ty, constructorTy: Ty): Pred {
+  return match constructorTy {
+    TFun(labels: _, params: _, ret: ret) => tyEq(a: ret, b: actual),
+    THole => No,
+    result => tyEq(a: result, b: actual),
+  }
+}
+
+function constructorTypeKnown(name: String, tenv: TypeEnv): Pred {
+  return match lookupTy(tenv: tenv, name: name) {
+    THole => No,
+    _ => Yes,
+  }
+}
+
+function constructorPayloadTypes(name: String, ty: Ty, tenv: TypeEnv): List<Ty> {
+  if (name == "Some") {
+    return match ty | TOption(item: item) => [item] | _ => []
+  } else if (name == "Ok") {
+    return match ty {
+      TResult(ok: ok, err: _) | TAsyncResult(ok: ok, err: _) => [ok],
+      _ => [],
+    }
+  } else if (name == "Err") {
+    return match ty {
+      TResult(ok: _, err: err) | TAsyncResult(ok: _, err: err) => [err],
+      _ => [],
+    }
+  } else {
+    return match lookupConstructorForType(
+      name: name,
+      ty: ty,
+      binds: tenv.binds,
+    ) {
+      TFun(labels: _, params: params, ret: ret) => {
+        let inferred = inferTypeVariables(
+          pattern: ret,
+          actual: ty,
+          inference: GenericInference(bindings: [], consistent: true),
+        )
+        produce substituteTypes(types: params, bindings: inferred.bindings)
+      },
+      _ => [],
+    }
+  }
+}
+
+function checkPatternPayloads(
+  pats: List<Pattern>,
+  tys: List<Ty>,
+  tenv: TypeEnv,
+  span: Span,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match pats {
+    [] => diags,
+    [pat, ...rest] => match tys {
+      [] => diags,
+      [ty, ...typeRest] => checkPatternPayloads(
+        pats: rest,
+        tys: typeRest,
+        tenv: tenv,
+        span: span,
+        diags: checkPatternAgainstType(
+          pat: pat,
+          ty: ty,
+          tenv: tenv,
+          span: span,
+          diags: diags,
+        ),
+      ),
+    },
+  }
+}
+
+function checkPatternItemsAgainstType(
+  pats: List<Pattern>,
+  ty: Ty,
+  tenv: TypeEnv,
+  span: Span,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match pats {
+    [] => diags,
+    [pat, ...rest] => checkPatternItemsAgainstType(
+      pats: rest,
+      ty: ty,
+      tenv: tenv,
+      span: span,
+      diags: checkPatternAgainstType(
+        pat: pat,
+        ty: ty,
+        tenv: tenv,
+        span: span,
+        diags: diags,
+      ),
+    ),
+  }
+}
+
+function patternLiteralType(
+  expected: Ty,
+  actual: Ty,
+  label: String,
+  span: Span,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  if (tyEq(a: expected, b: actual) == Yes) {
+    return diags
+  }
+  return list.append(
+    item: diag.error(
+      code: "E0401",
+      span: span,
+      message: label + " pattern cannot match `" + tyName(t: actual) + "`",
+    ),
+    onto: diags,
+  )
+}
+
 function bindPatternKnown(pat: Pattern, known: Known, tenv: TypeEnv): TypeEnv {
   return match pat {
     PBind(name: name, linear: _) => bindTyKnown(
@@ -7876,6 +9068,13 @@ function residualArmType(
       None => scrutTy,
       Some(constructors) => match scrutTy {
         TNamed(parent) => match lookupTy(
+          tenv: tenv,
+          name: residualSubsetKey(parent: parent, constructors: constructors),
+        ) {
+          THole => scrutTy,
+          subset => subset,
+        },
+        TApplied(name: parent, args: _) => match lookupTy(
           tenv: tenv,
           name: residualSubsetKey(parent: parent, constructors: constructors),
         ) {
@@ -7976,18 +9175,11 @@ function bindPatternTy(pat: Pattern, ty: Ty, tenv: TypeEnv): TypeEnv {
         _ => bindPatternArgsUnknown(pats: args, tenv: tenv),
       }
     } else {
-      // User ADT constructors are ordinary typed bindings. Retain each
-      // payload/shape field type in the arm environment so later checking and
-      // codegen lowering can resolve protocols on values introduced by the
-      // pattern.
-      produce match lookupTy(tenv: tenv, name: name) {
-        TFun(labels: _, params: params, ret: _) => bindPatternTypes(
-          pats: args,
-          tys: params,
-          tenv: tenv,
-        ),
-        _ => bindPatternArgsUnknown(pats: args, tenv: tenv),
-      }
+      produce bindPatternTypes(
+        pats: args,
+        tys: constructorPayloadTypes(name: name, ty: ty, tenv: tenv),
+        tenv: tenv,
+      )
     },
     PList(items: items, rest: rest) => match ty {
       TList(item: itemTy) => {
@@ -8835,6 +10027,14 @@ function inheritLinearSubsetNamesOnce(decls: List<Decl>, names: LinearNames): Li
 function tyIsLinear(ty: Ty, names: LinearNames): Pred {
   return match ty {
     TNamed(name) => linearNamesHas(names: names, name: name),
+    TApplied(name: name, args: args) => if (linearNamesHas(
+      names: names,
+      name: name,
+    ) == Yes) {
+      produce Yes
+    } else {
+      produce tysAnyLinear(tys: args, names: names)
+    },
     // Result/AsyncResult/Option/List are linear iff a type argument is
     // (containment). Function *values* are unrestricted (R-LINEAR v1:
     // declared functions may take linear params; the function itself is not
@@ -9080,7 +10280,7 @@ function checkLinear(
   module: Module,
   functions: List<ImportedFunction>,
   linearTypeNames: List<String>,
-  subsets: List<ImportedSubset>,
+  tenv: TypeEnv,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   // Local decls + exported linear types from imports + linear names appearing
@@ -9089,7 +10289,6 @@ function checkLinear(
   let lin0 = inheritLinearSubsetNames(decls: module.decls, names: declared)
   let lin1 = addLinearNameList(names: linearTypeNames, acc: lin0)
   let lin = harvestLinearFromImportedFns(functions: functions, acc: lin1)
-  let tenv = moduleTypeEnv(module: module, functions: functions, subsets: subsets)
   // Named type-import spelling: `type =File` iff the resolved type is linear.
   let d0 = checkLinearImportSpelling(imports: module.imports, lin: lin, diags: diags)
   let d1 = checkLinearDecls(
@@ -10100,7 +11299,12 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
 /// Best-effort name for E0421 inspect messages (`=File`, not `=TResult…`).
 function tyLinearNameHint(ty: Ty): String {
   return match ty {
-    TNamed(name) => name,
+    TNamed(name) => nominalSourceName(name: name),
+    TVar(name) => name,
+    TApplied(name: name, args: args) => nominalSourceName(name: name) + "<" + typeDisplayArgs(
+      types: args,
+      acc: "",
+    ) + ">",
     TResult(ok: ok, err: _) => tyLinearNameHint(ty: ok),
     TAsyncResult(ok: ok, err: _) => tyLinearNameHint(ty: ok),
     TOption(item: item) => tyLinearNameHint(ty: item),

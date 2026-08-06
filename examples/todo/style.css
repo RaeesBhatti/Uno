@@ -1,0 +1,104 @@
+body {
+  max-width: 40rem;
+  margin: 2rem auto;
+  padding: 0 1rem;
+  background: #0f1419;
+  color: #e7ecf3;
+  font-family: system-ui, sans-serif;
+}
+
+h1 {
+  margin: 0 0 0.25rem;
+  font-size: 1.5rem;
+}
+
+.sub,
+.empty {
+  color: #8b9bb4;
+}
+
+.sub {
+  margin: 0 0 1.5rem;
+}
+
+.panel {
+  padding: 1rem 1.25rem;
+  border-radius: 12px;
+  background: #1a2332;
+}
+
+.composer {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.draft-input {
+  flex: 1;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid #2a3548;
+  border-radius: 8px;
+  outline: none;
+  background: #243044;
+  color: #e7ecf3;
+  font: inherit;
+}
+
+.draft-input:focus {
+  outline: 2px solid #6ea8fe;
+  outline-offset: 1px;
+}
+
+.btn {
+  padding: 0.55rem 0.9rem;
+  border: 0;
+  border-radius: 8px;
+  background: #3d6df0;
+  color: white;
+  font: inherit;
+  cursor: pointer;
+}
+
+.btn:hover {
+  filter: brightness(1.08);
+}
+
+.btn.ghost {
+  border: 1px solid #2a3548;
+  background: transparent;
+  color: #8b9bb4;
+}
+
+.toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0.75rem 0 0;
+}
+
+.todos {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.todo {
+  display: flex;
+  gap: 0.75rem;
+  padding: 0.55rem 0;
+  border-bottom: 1px solid #2a3548;
+}
+
+.todo.done span {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.toggle {
+  accent-color: #6ea8fe;
+}
+
+footer {
+  margin-top: 1.5rem;
+  color: #6b7a90;
+  font-size: 0.9rem;
+}

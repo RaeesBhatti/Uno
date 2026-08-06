@@ -266,27 +266,27 @@ function stripDotExt(s: String, i: Int): String {
 }
 
 function cmdCheck(args: List<String>): Int {
-  return match list.head(of: args) {
-    None => {
+  return match args {
+    [] => {
       io.eprint(message: "usage: ono check <file.ono>...")
       produce 2
     },
-    Some(path) => {
-      let code = checkOne(path: path)
-      produce match list.tail(of: args) {
-        None => code,
-        Some(rest) => match list.head(of: rest) {
-          None => code,
-          Some(_) => {
-            let c2 = cmdCheck(args: rest)
-            produce if (code > c2) {
-              produce code
-            } else {
-              produce c2
-            }
-          },
-        },
-      }
+    // Keep the common single-root path in-process. Each additional root gets a
+    // fresh bounded process because native runtime arenas have process lifetime.
+    [path] => checkOne(path: path),
+    _ => checkManyBounded(files: args, code: 0),
+  }
+}
+
+function checkManyBounded(files: List<String>, code: Int): Int {
+  return match files {
+    [] => code,
+    [path, ...rest] => {
+      let next = pipeline.checkPathBounded(sourcePath: path)
+      produce checkManyBounded(
+        files: rest,
+        code: if (next > code) { produce next } else { produce code },
+      )
     },
   }
 }
@@ -400,10 +400,9 @@ function precheckBuildFiles(files: List<String>): Int {
   return match files {
     [] => 0,
     [path, ...rest] => {
-      let checked = pipeline.checkPath(path: path)
-      if (string.length(of: checked.report) > 0) {
-        io.eprint(message: checked.report)
-        produce 1
+      let checked = pipeline.checkPathBounded(sourcePath: path)
+      if (checked != 0) {
+        produce checked
       } else {
         produce precheckBuildFiles(files: rest)
       }

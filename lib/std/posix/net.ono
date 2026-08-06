@@ -1,0 +1,461 @@
+// posix:net — bounded nonblocking TCP reactor.
+//
+// The reactor is the sole linear owner of native descriptors. Listener and
+// connection values are opaque, generation-checked registration keys: they
+// can be kept in ordinary application state without exposing descriptor
+// integers or allowing a stale key to affect a reused descriptor.
+
+import { type Bytes } from "ono:bytes"
+import { type SystemError, SystemError, InvalidInput } from "posix:system"
+import { type =ReadStream, type =WriteStream } from "posix:stream"
+
+type ReactorIdentity = ReactorIdentity
+type RegistrationIdentity = RegistrationIdentity
+type RegistrationGeneration = RegistrationGeneration
+
+export type =Reactor = Reactor(private identity: ReactorIdentity)
+
+export type Listener = Listener(
+  private reactor: ReactorIdentity,
+  private registration: RegistrationIdentity,
+  private generation: RegistrationGeneration,
+)
+
+export type Connection = Connection(
+  private reactor: ReactorIdentity,
+  private registration: RegistrationIdentity,
+  private generation: RegistrationGeneration,
+)
+
+export type PendingConnection = PendingConnection(
+  private reactor: ReactorIdentity,
+  private registration: RegistrationIdentity,
+  private generation: RegistrationGeneration,
+)
+
+/// Generation-checked readiness token for a bounded native background
+/// operation (for example an outbound TLS HTTP request). The descriptor and
+/// operation identity remain private to the owning protocol module.
+export type BackgroundTask = BackgroundTask(
+  private reactor: ReactorIdentity,
+  private registration: RegistrationIdentity,
+  private generation: RegistrationGeneration,
+)
+
+/// A reactor-owned unidirectional descriptor. Adoption consumes the original
+/// linear stream; the generation-checked key is observational authority only.
+export type ReadChannel = ReadChannel(
+  private reactor: ReactorIdentity,
+  private registration: RegistrationIdentity,
+  private generation: RegistrationGeneration,
+)
+
+export type WriteChannel = WriteChannel(
+  private reactor: ReactorIdentity,
+  private registration: RegistrationIdentity,
+  private generation: RegistrationGeneration,
+)
+
+export type BindAddress = BindAddress(private host: String, private port: Int)
+export type RemoteAddress = RemoteAddress(private host: String, private port: Int)
+export type Backlog = Backlog(private value: Int)
+export type Capacity = Capacity(private value: Int)
+export type WaitTimeout = WaitTimeout(private milliseconds: Int)
+
+export type Watch =
+  | Paused
+  | Readable
+  | Writable
+  | ReadableAndWritable
+
+export type Event =
+  | ListenerReady(listener: Listener)
+  | PendingConnectionReady(connection: PendingConnection)
+  | ConnectionReady(
+    connection: Connection,
+    readable: Bool,
+    writable: Bool,
+    closed: Bool,
+  )
+  | BackgroundReady(task: BackgroundTask)
+  | ReadChannelReady(channel: ReadChannel, closed: Bool)
+  | WriteChannelReady(channel: WriteChannel, closed: Bool)
+
+export type =AdoptReadStep =
+  | ReadChannelAdopted(reactor: =Reactor, channel: ReadChannel)
+  | ReadChannelAdoptFailed(
+    reactor: =Reactor,
+    stream: =ReadStream,
+    error: SystemError,
+  )
+
+export type =AdoptWriteStep =
+  | WriteChannelAdopted(reactor: =Reactor, channel: WriteChannel)
+  | WriteChannelAdoptFailed(
+    reactor: =Reactor,
+    stream: =WriteStream,
+    error: SystemError,
+  )
+
+export type =ChannelReadStep =
+  | ChannelReadData(reactor: =Reactor, bytes: Bytes)
+  | ChannelReadEnd(reactor: =Reactor)
+  | ChannelReadWouldBlock(reactor: =Reactor)
+  | ChannelReadFailed(reactor: =Reactor, error: SystemError)
+
+export type =ChannelWriteStep =
+  | ChannelWriteProgress(reactor: =Reactor, bytesWritten: Int)
+  | ChannelWriteWouldBlock(reactor: =Reactor)
+  | ChannelWriteFailed(reactor: =Reactor, error: SystemError)
+
+export type =ListenStep =
+  | Listening(reactor: =Reactor, listener: Listener)
+  | ListenFailed(reactor: =Reactor, error: SystemError)
+
+export type =ConnectStep =
+  | ConnectedImmediately(reactor: =Reactor, connection: Connection)
+  | Connecting(reactor: =Reactor, connection: PendingConnection)
+  | ConnectFailed(reactor: =Reactor, error: SystemError)
+
+export type =FinishConnectStep =
+  | Connected(reactor: =Reactor, connection: Connection)
+  | ConnectStillPending(reactor: =Reactor, connection: PendingConnection)
+  | FinishConnectFailed(reactor: =Reactor, error: SystemError)
+
+export type =WaitStep =
+  | Ready(reactor: =Reactor, event: Event)
+  | WaitTimedOut(reactor: =Reactor)
+  | WaitFailed(reactor: =Reactor, error: SystemError)
+
+export type =AcceptStep =
+  | Accepted(reactor: =Reactor, connection: Connection)
+  | AcceptWouldBlock(reactor: =Reactor)
+  | AcceptFailed(reactor: =Reactor, error: SystemError)
+
+export type =LocalPortStep =
+  | LocalPort(reactor: =Reactor, port: Int)
+  | LocalPortFailed(reactor: =Reactor, error: SystemError)
+
+export type =ReadStep =
+  | ReadData(reactor: =Reactor, bytes: Bytes)
+  | ReadEnd(reactor: =Reactor)
+  | ReadWouldBlock(reactor: =Reactor)
+  | ReadFailed(reactor: =Reactor, error: SystemError)
+
+export type =WriteStep =
+  | WriteProgress(reactor: =Reactor, bytesWritten: Int)
+  | WriteWouldBlock(reactor: =Reactor)
+  | WriteFailed(reactor: =Reactor, error: SystemError)
+
+export type =WatchStep =
+  | Watching(reactor: =Reactor)
+  | WatchFailed(reactor: =Reactor, error: SystemError)
+
+export type =CloseStep =
+  | RegistrationClosed(reactor: =Reactor)
+  | RegistrationCloseFailed(reactor: =Reactor, error: SystemError)
+
+export type ReactorClosed = | ReactorClosed
+
+extern "rt:posix/net" {
+  function create as rawCreate(capacity: Capacity): Result<=Reactor, SystemError>
+  function listen as rawListen(
+    reactor: =Reactor,
+    address: BindAddress,
+    backlog: Backlog,
+  ): =ListenStep
+  function connect as rawConnect(
+    reactor: =Reactor,
+    address: RemoteAddress,
+  ): =ConnectStep
+  function finishConnect as rawFinishConnect(
+    reactor: =Reactor,
+    connection: PendingConnection,
+  ): =FinishConnectStep
+  function wait as rawWait(reactor: =Reactor, timeout: WaitTimeout): =WaitStep
+  function accept as rawAccept(reactor: =Reactor, listener: Listener): =AcceptStep
+  function localPort as rawLocalPort(
+    reactor: =Reactor,
+    listener: Listener,
+  ): =LocalPortStep
+  function read as rawRead(
+    reactor: =Reactor,
+    connection: Connection,
+    maximumBytes: Int,
+  ): =ReadStep
+  function write as rawWrite(
+    reactor: =Reactor,
+    connection: Connection,
+    contents: Bytes,
+  ): =WriteStep
+  function watch as rawWatch(
+    reactor: =Reactor,
+    connection: Connection,
+    interest: Watch,
+  ): =WatchStep
+  function closeListener as rawCloseListener(
+    reactor: =Reactor,
+    listener: Listener,
+  ): =CloseStep
+  function closePending as rawClosePending(
+    reactor: =Reactor,
+    connection: PendingConnection,
+  ): =CloseStep
+  function closeConnection as rawCloseConnection(
+    reactor: =Reactor,
+    connection: Connection,
+  ): =CloseStep
+  function adoptRead as rawAdoptRead(
+    reactor: =Reactor,
+    stream: =ReadStream,
+  ): =AdoptReadStep
+  function adoptWrite as rawAdoptWrite(
+    reactor: =Reactor,
+    stream: =WriteStream,
+  ): =AdoptWriteStep
+  function readChannel as rawReadChannel(
+    reactor: =Reactor,
+    channel: ReadChannel,
+    maximumBytes: Int,
+  ): =ChannelReadStep
+  function writeChannel as rawWriteChannel(
+    reactor: =Reactor,
+    channel: WriteChannel,
+    contents: Bytes,
+  ): =ChannelWriteStep
+  function watchReadChannel as rawWatchReadChannel(
+    reactor: =Reactor,
+    channel: ReadChannel,
+    active: Bool,
+  ): =WatchStep
+  function watchWriteChannel as rawWatchWriteChannel(
+    reactor: =Reactor,
+    channel: WriteChannel,
+    active: Bool,
+  ): =WatchStep
+  function closeReadChannel as rawCloseReadChannel(
+    reactor: =Reactor,
+    channel: ReadChannel,
+  ): =CloseStep
+  function closeWriteChannel as rawCloseWriteChannel(
+    reactor: =Reactor,
+    channel: WriteChannel,
+  ): =CloseStep
+  function close as rawClose(reactor: =Reactor): Result<ReactorClosed, SystemError>
+}
+
+export function capacity(maximumRegistrations: Int): Result<Capacity, SystemError> {
+  return if (maximumRegistrations < 1 || maximumRegistrations > 65536) {
+    produce Err(invalid(
+      operation: "net.capacity",
+      message: "maximumRegistrations must be between 1 and 65536",
+    ))
+  } else {
+    produce Ok(Capacity(value: maximumRegistrations))
+  }
+}
+
+export function bindAddress(host: String, port: Int): Result<BindAddress, SystemError> {
+  return if (port < 0 || port > 65535) {
+    produce Err(invalid(
+      operation: "net.bindAddress",
+      message: "port must be between 0 and 65535",
+    ))
+  } else {
+    produce Ok(BindAddress(host: host, port: port))
+  }
+}
+
+export function remoteAddress(host: String, port: Int): Result<RemoteAddress, SystemError> {
+  return if (port < 1 || port > 65535) {
+    produce Err(invalid(
+      operation: "net.remoteAddress",
+      message: "port must be between 1 and 65535",
+    ))
+  } else {
+    produce Ok(RemoteAddress(host: host, port: port))
+  }
+}
+
+export function backlog(maximumPending: Int): Result<Backlog, SystemError> {
+  return if (maximumPending < 1 || maximumPending > 4096) {
+    produce Err(invalid(
+      operation: "net.backlog",
+      message: "maximumPending must be between 1 and 4096",
+    ))
+  } else {
+    produce Ok(Backlog(value: maximumPending))
+  }
+}
+
+export function waitTimeout(milliseconds: Int): Result<WaitTimeout, SystemError> {
+  return if (milliseconds < 0 || milliseconds > 86400000) {
+    produce Err(invalid(
+      operation: "net.waitTimeout",
+      message: "milliseconds must be between 0 and 86400000",
+    ))
+  } else {
+    produce Ok(WaitTimeout(milliseconds: milliseconds))
+  }
+}
+
+export function create(capacity: Capacity): Result<=Reactor, SystemError> {
+  return rawCreate(capacity)
+}
+
+export function listen(
+  reactor: =Reactor,
+  address: BindAddress,
+  backlog: Backlog,
+): =ListenStep {
+  return rawListen(reactor, address, backlog)
+}
+
+export function connect(
+  reactor: =Reactor,
+  address: RemoteAddress,
+): =ConnectStep {
+  return rawConnect(reactor, address)
+}
+
+export function finishConnect(
+  reactor: =Reactor,
+  connection: PendingConnection,
+): =FinishConnectStep {
+  return rawFinishConnect(reactor, connection)
+}
+
+export function wait(reactor: =Reactor, timeout: WaitTimeout): =WaitStep {
+  return rawWait(reactor, timeout)
+}
+
+export function accept(reactor: =Reactor, listener: Listener): =AcceptStep {
+  return rawAccept(reactor, listener)
+}
+
+/// Inspect the actual bound port (notably after binding port `0`).
+export function localPort(
+  reactor: =Reactor,
+  listener: Listener,
+): =LocalPortStep {
+  return rawLocalPort(reactor, listener)
+}
+
+export function read(
+  reactor: =Reactor,
+  connection: Connection,
+  maximumBytes: Int,
+): =ReadStep {
+  return rawRead(reactor, connection, maximumBytes)
+}
+
+export function write(
+  reactor: =Reactor,
+  connection: Connection,
+  contents: Bytes,
+): =WriteStep {
+  return rawWrite(reactor, connection, contents)
+}
+
+export function watch(
+  reactor: =Reactor,
+  connection: Connection,
+  interest: Watch,
+): =WatchStep {
+  return rawWatch(reactor, connection, interest)
+}
+
+export function closeListener(
+  reactor: =Reactor,
+  listener: Listener,
+): =CloseStep {
+  return rawCloseListener(reactor, listener)
+}
+
+export function closePending(
+  reactor: =Reactor,
+  connection: PendingConnection,
+): =CloseStep {
+  return rawClosePending(reactor, connection)
+}
+
+export function closeConnection(
+  reactor: =Reactor,
+  connection: Connection,
+): =CloseStep {
+  return rawCloseConnection(reactor, connection)
+}
+
+export function adoptRead(
+  reactor: =Reactor,
+  stream: =ReadStream,
+): =AdoptReadStep {
+  return rawAdoptRead(reactor, stream)
+}
+
+export function adoptWrite(
+  reactor: =Reactor,
+  stream: =WriteStream,
+): =AdoptWriteStep {
+  return rawAdoptWrite(reactor, stream)
+}
+
+export function readChannel(
+  reactor: =Reactor,
+  channel: ReadChannel,
+  maximumBytes: Int,
+): =ChannelReadStep {
+  return rawReadChannel(reactor, channel, maximumBytes)
+}
+
+export function writeChannel(
+  reactor: =Reactor,
+  channel: WriteChannel,
+  contents: Bytes,
+): =ChannelWriteStep {
+  return rawWriteChannel(reactor, channel, contents)
+}
+
+export function watchReadChannel(
+  reactor: =Reactor,
+  channel: ReadChannel,
+  active: Bool,
+): =WatchStep {
+  return rawWatchReadChannel(reactor, channel, active)
+}
+
+export function watchWriteChannel(
+  reactor: =Reactor,
+  channel: WriteChannel,
+  active: Bool,
+): =WatchStep {
+  return rawWatchWriteChannel(reactor, channel, active)
+}
+
+export function closeReadChannel(
+  reactor: =Reactor,
+  channel: ReadChannel,
+): =CloseStep {
+  return rawCloseReadChannel(reactor, channel)
+}
+
+export function closeWriteChannel(
+  reactor: =Reactor,
+  channel: WriteChannel,
+): =CloseStep {
+  return rawCloseWriteChannel(reactor, channel)
+}
+
+export function close(reactor: =Reactor): Result<ReactorClosed, SystemError> {
+  return rawClose(reactor)
+}
+
+function invalid(operation: String, message: String): SystemError {
+  return SystemError(
+    kind: InvalidInput,
+    operation: operation,
+    subject: None,
+    code: None,
+    message: message,
+  )
+}

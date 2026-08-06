@@ -82,6 +82,19 @@ int main(void) {
                 "\xF0\x9F\x98\x80") == 0);
   assert(ono_as_bool(ono_float_literalIsFinite(ono_v_str("1.5e2", 5))));
   assert(!ono_as_bool(ono_float_literalIsFinite(ono_v_str("1e309", 5))));
+  assert(strcmp(ono_as_cstr(ono_float_toString(ono_v_float(0.1))), "0.1") == 0);
+  assert(strcmp(ono_as_cstr(ono_float_toString(ono_v_float(-0.0))), "0") == 0);
+  assert(strcmp(ono_as_cstr(ono_float_toString(ono_v_float(1e-6))),
+                "0.000001") == 0);
+  assert(strcmp(ono_as_cstr(ono_float_toString(ono_v_float(1e-7))),
+                "1e-7") == 0);
+  assert(strcmp(ono_as_cstr(ono_float_toString(ono_v_float(1e20))),
+                "100000000000000000000") == 0);
+  assert(strcmp(ono_as_cstr(ono_float_toString(ono_v_float(1e21))),
+                "1e+21") == 0);
+  assert(strcmp(ono_as_cstr(ono_float_toString(
+                    ono_v_float(1.2345678901234567))),
+                "1.2345678901234567") == 0);
   const char lsp_utf8[] = "a\xF0\x9F\x98\x80" "b\n\xC3\xA9" "x";
   OnoVal lsp_text = ono_v_str(lsp_utf8, (int64_t)(sizeof lsp_utf8 - 1));
   assert(ono_as_int(ono_string_utf16ColumnAtUtf8Offset(

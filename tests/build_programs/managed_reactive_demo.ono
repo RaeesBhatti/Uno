@@ -1,0 +1,45 @@
+import "web:ui"
+import { type VNode, type UiEvent, Click } from "web:ui"
+import "web:reactive" as reactive
+import { type Store } from "web:reactive"
+import "ono:int"
+
+type Model = Model(count: Int)
+type EventError = | EventError
+
+function view(model: Store<Model>): VNode {
+  let count = reactive.select(from: model, project: (value: Model) => value.count)
+  return ui.el(
+    tag: "button",
+    props: [],
+    children: [ui.signalText(of: count, render: (value: Int) => int.toString(of: value))],
+  )
+}
+
+async function handle(state: Store<Model>, event: UiEvent): AsyncResult<void, EventError> {
+  let current = reactive.snapshot(of: state)
+  let increment = match event {
+    Click(action, payload) => if (action == payload) { produce 1 } else { produce 1 },
+    _ => 1,
+  }
+  reactive.replace(
+    in: state,
+    value: Model(count: match current.count + increment | Ok(value) => value | Err(_) => current.count),
+  )
+  return Ok(void)
+}
+
+export function boot(root: String): void {
+  let state = reactive.store(Model(count: 0))
+  ui.startManagedFineGrained(
+    root: root,
+    state: state,
+    view: view,
+    handle: (event: UiEvent) => handle(state: state, event: event),
+  )
+  return void
+}
+
+export function main(): Int {
+  return 0
+}

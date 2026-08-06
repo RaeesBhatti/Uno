@@ -22,6 +22,7 @@ const value = await mod.main();
 if (runtime.isErr(value)) {
   console.error("main returned Err:", value.value);
   process.exitCode = 1;
-} else if (typeof value === "number") {
-  process.exitCode = value;
+} else {
+  const outcome = runtime.isOk(value) ? value.value : value;
+  if (typeof outcome === "number") process.exitCode = outcome;
 }

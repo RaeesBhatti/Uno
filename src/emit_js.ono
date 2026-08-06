@@ -314,7 +314,9 @@ function jsPath(
 }
 
 function hasRuntimeStd(name: String): Pred {
-  return match fs.exists(path: "lib/runtime/std/ono/" + name + ".mjs") {
+  return match fs.exists(path: modules.libraryPath(
+    relative: "runtime/std/ono/" + name + ".mjs",
+  )) {
     Some(_) => Yes,
     None => No,
   }
@@ -382,12 +384,26 @@ function emitCtorJs(c: Ctor): String {
         + name + "\", value); }\n__ono.setLabels(" + jsIdent(name: name) + ", [\"\"]);\n",
     CtorShape(name: name, fields: fields) => {
       let names = fieldNames(fields: fields, acc: [])
-      let params = util.join(parts: names, sep: ", ")
+      let params = ctorParams(names: names, acc: "", first: Yes)
       let props = recordProps(names: names, acc: "", first: Yes)
       produce "export function " + jsIdent(name: name) + "(" + params + ") { return __ono.shapeCtor(\""
         + name + "\", { " + props + " }); }\n__ono.setLabels(" + jsIdent(name: name)
         + ", [" + emitStringItems(items: names, acc: "", first: Yes) + "]);\n"
     },
+  }
+}
+
+function ctorParams(names: List<String>, acc: String, first: Pred): String {
+  return match names {
+    [] => acc,
+    [name, ...rest] => ctorParams(
+      names: rest,
+      acc: match first {
+        Yes => jsIdent(name: name),
+        No => acc + ", " + jsIdent(name: name),
+      },
+      first: No,
+    ),
   }
 }
 
@@ -587,10 +603,16 @@ function emitParamsGo(params: List<Param>, acc: String, first: Pred): String {
 
 function emitExternImport(path: String, fns: List<ExternFn>): String {
   let bindings = emitExternBindings(fns: fns, acc: [])
+  let webPath = if (util.startsWith(s: path, prefix: "rt:ono/") == Yes) {
+    let name = string.slice(of: path, from: 7, to: string.length(of: path))
+    produce "./" + name + "_shim.mjs"
+  } else {
+    produce path
+  }
   return match bindings {
     [] => "",
     _ => "import { " + util.join(parts: bindings, sep: ", ") + " } from \""
-      + jsEscape(s: path) + "\";\n",
+      + jsEscape(s: webPath) + "\";\n",
   }
 }
 
@@ -676,13 +698,58 @@ function emitFunctionIfStatement(
   self: String,
 ): String {
   let thenText = indent + "if (__ono.toBool(" + emitExpr(e: cond) + ")) {\n"
-    + emitFunctionBlock(items: thenItems, indent: indent + "  ", self: self)
+    + emitFunctionStatementBlock(items: thenItems, indent: indent + "  ", self: self)
     + indent + "}"
   return match elseItems {
     [] => thenText + "\n",
     _ => thenText + " else {\n"
-      + emitFunctionBlock(items: elseItems, indent: indent + "  ", self: self)
+      + emitFunctionStatementBlock(items: elseItems, indent: indent + "  ", self: self)
       + indent + "}\n",
+  }
+}
+
+/// Branches of a non-tail `if` are statement contexts. Their implicit final
+/// value and `produce` value are discarded; only an explicit `return` exits
+/// the containing function. Using `emitFunctionBlock` here made the last call
+/// in each branch return from the function and skipped every following item.
+function emitFunctionStatementBlock(
+  items: List<Expr>,
+  indent: String,
+  self: String,
+): String {
+  return match items {
+    [] => "",
+    [e, ...rest] => {
+      let line = match e {
+        ELet(name: name, linear: _, ty: _, value: value, span: _) =>
+          indent + "const " + jsIdent(name: name) + " = " + emitExpr(e: value) + ";\n",
+        ELetPattern(pat: pat, value: value, span: span) =>
+          emitLetPattern(pat: pat, value: value, span: span, indent: indent),
+        EReturn(inner: inner, span: _) =>
+          indent + "return " + emitTailExpr(e: inner, self: self) + ";\n",
+        // `produce` explicitly yields the enclosing value region (match arm
+        // or block IIFE), even when the surrounding `if` itself is non-tail.
+        // Only an implicit final branch expression is discarded here.
+        EProduce(inner: inner, span: _) =>
+          indent + "return " + emitTailExpr(e: inner, self: self) + ";\n",
+        EPanic(inner: inner, span: _) =>
+          indent + "return __ono.panic(" + emitExpr(e: inner) + ");\n",
+        EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+          emitFunctionIfStatement(
+            cond: cond,
+            thenItems: thenItems,
+            elseItems: elseItems,
+            indent: indent,
+            self: self,
+          ),
+        _ => indent + emitExpr(e: e) + ";\n",
+      }
+      produce line + emitFunctionStatementBlock(
+        items: rest,
+        indent: indent,
+        self: self,
+      )
+    },
   }
 }
 
@@ -864,7 +931,11 @@ function emitExpr(e: Expr): String {
     EBinary(op: op, left: left, right: right, span: _) =>
       emitBinary(op: op, left: left, right: right),
     EUnary(op: op, operand: operand, span: _) => match op {
-      UNeg => "__ono.numNeg(" + emitExpr(e: operand) + ", \"Int\")",
+      UNeg => match operand {
+        EInt(value: value, span: _) => "-" + util.intToString(n: value),
+        EFloat(value: value, span: _) => "-" + value,
+        _ => "__ono.numNeg(" + emitExpr(e: operand) + ", \"Int\")",
+      },
       UNot => "(!__ono.toBool(" + emitExpr(e: operand) + "))",
     },
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
@@ -1386,7 +1457,14 @@ function emitListPatConds(
 function emitPatBinds(pat: Pattern, scrut: String, acc: String): String {
   return match pat {
     PWild => acc,
-    PBind(name: name, linear: _) => acc + "    const " + jsIdent(name: name) + " = " + scrut + ";\n",
+    // Some constructor-argument parse paths preserve `_` as a bind spelling.
+    // It is still a wildcard and must never emit a JS declaration (two `_`
+    // payloads in one pattern would otherwise redeclare the same `const`).
+    PBind(name: name, linear: _) => if (name == "_") {
+      produce acc
+    } else {
+      produce acc + "    const " + jsIdent(name: name) + " = " + scrut + ";\n"
+    },
     PLitInt(value: _) => acc,
     PLitStr(value: _) => acc,
     PLitBool(value: _) => acc,

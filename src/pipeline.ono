@@ -22,7 +22,7 @@ import "file:./fmt.ono" as fmt
 import "file:./emit_js.ono" as emitJs
 import "file:./emit_llvm.ono" as emitLlvm
 import "file:./modules.ono" as modules
-import { type LoadedModule } from "file:./modules.ono"
+import { type LoadedModule, LoadedModule } from "file:./modules.ono"
 import "file:./ast.ono" as ast
 import {
   type Module,
@@ -268,7 +268,7 @@ function buildPathOpts(
   target: BuildTarget,
   quiet: Pred,
 ): Int {
-  let checked = runCheckProcess(sourcePath: path)
+  let checked = checkPathBounded(sourcePath: path)
   if (checked != 0) {
     return checked
   }
@@ -337,7 +337,7 @@ function buildPathOpts(
 
 /// Check in a bounded child process. Runtime values currently have process
 /// lifetime, so this also gives check and emit separate arenas.
-function runCheckProcess(sourcePath: String): Int {
+export function checkPathBounded(sourcePath: String): Int {
   let timeoutBin = match env.get(name: "ONO_TIMEOUT_BIN") {
     Some(path) => path,
     None => "/opt/homebrew/bin/timeout",
@@ -466,7 +466,10 @@ function emitWebGraph(
 function copyWebRuntime(runtimeDir: String): Int {
   let shared = process.runLegacy(
     cmd: "cp",
-    args: ["lib/runtime/ono_runtime.mjs", runtimeDir + "/ono_runtime.mjs"],
+    args: [
+      modules.libraryPath(relative: "runtime/ono_runtime.mjs"),
+      runtimeDir + "/ono_runtime.mjs",
+    ],
   )
   return match shared {
     Err(e) => {
@@ -483,7 +486,11 @@ function copyWebRuntime(runtimeDir: String): Int {
       } else {
         let std = process.runLegacy(
           cmd: "cp",
-          args: ["-R", "lib/runtime/std/.", runtimeDir + "/std"],
+          args: [
+            "-R",
+            modules.libraryPath(relative: "runtime/std/."),
+            runtimeDir + "/std",
+          ],
         )
         produce match std {
           Err(e) => {
@@ -603,8 +610,16 @@ function copyExternShims(
   return match decls {
     [] => 0,
     [decl, ...rest] => match decl {
-      DExtern(path: path, fns: _, span: _) => if (util.startsWith(s: path, prefix: "./") == Yes) {
-        let relative = string.slice(of: path, from: 2, to: string.length(of: path))
+      DExtern(path: path, fns: _, span: _) => if (
+        util.startsWith(s: path, prefix: "./") == Yes
+          || util.startsWith(s: path, prefix: "rt:ono/") == Yes
+      ) {
+        let relative = if (util.startsWith(s: path, prefix: "rt:ono/") == Yes) {
+          let name = string.slice(of: path, from: 7, to: string.length(of: path))
+          produce name + "_shim.mjs"
+        } else {
+          produce string.slice(of: path, from: 2, to: string.length(of: path))
+        }
         let source = modules.dirOf(path: sourcePath) + "/" + relative
         let target = outputDir + "/" + relative
         let made = ensureDir(dir: parentDir(path: target))
@@ -758,9 +773,9 @@ function clangLinkArgs(llFile: String, binFile: String): List<String> {
     "-o",
     binFile,
     llFile,
-    "lib/llvm_rt/src/ono_rt.c",
+    modules.libraryPath(relative: "llvm_rt/src/ono_rt.c"),
     "-I",
-    "lib/llvm_rt/include",
+    modules.libraryPath(relative: "llvm_rt/include"),
     "-lpthread",
     "-lm",
   ]
@@ -2040,11 +2055,14 @@ function lspDefinitionInModulePath(
 
 function lspImportSourcePath(fromPath: String, importPath: String): String {
   if (util.startsWith(s: importPath, prefix: "ono:") == Yes) {
-    return "lib/std/ono/" + string.slice(of: importPath, from: 4, to: string.length(of: importPath)) + ".ono"
+    return modules.libraryPath(relative: "std/ono/"
+      + string.slice(of: importPath, from: 4, to: string.length(of: importPath)) + ".ono")
   } else if (util.startsWith(s: importPath, prefix: "web:") == Yes) {
-    return "lib/std/web/" + string.slice(of: importPath, from: 4, to: string.length(of: importPath)) + ".ono"
+    return modules.libraryPath(relative: "std/web/"
+      + string.slice(of: importPath, from: 4, to: string.length(of: importPath)) + ".ono")
   } else if (util.startsWith(s: importPath, prefix: "posix:") == Yes) {
-    return "lib/std/posix/" + string.slice(of: importPath, from: 6, to: string.length(of: importPath)) + ".ono"
+    return modules.libraryPath(relative: "std/posix/"
+      + string.slice(of: importPath, from: 6, to: string.length(of: importPath)) + ".ono")
   } else if (util.startsWith(s: importPath, prefix: "file:") == Yes) {
     return modules.resolveFileImport(fromPath: fromPath, importPath: importPath)
   } else {

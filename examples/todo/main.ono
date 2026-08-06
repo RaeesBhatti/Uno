@@ -1,4 +1,4 @@
-// Todo — pure TEA on `web:app` (SSR + resumable client boot).
+// Todo — transactional state + binding-level DOM updates.
 //
 //   ono build examples/todo/main.ono --target web --out examples/todo/dist
 //   cd examples/todo && python3 -m http.server 8766
@@ -6,7 +6,10 @@
 import "web:ui"
 import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit } from "web:ui"
 import "web:app"
-import "ono:list"
+import "web:reactive" as reactive
+import { type Store, type Signal } from "web:reactive"
+import "ono:dict" as dict
+import { type Dict, Entry } from "ono:dict"
 import { Keep, Drop } from "ono:core"
 import "ono:string"
 import "ono:int"
@@ -16,7 +19,7 @@ import "ono:log"
 
 export type Todo = Todo(id: Int, title: String, done: Bool)
 
-export type Model = Model(nextId: Int, items: List<Todo>, draft: String)
+export type Model = Model(nextId: Int, items: Dict<Int, Todo>, draft: String)
 
 export type Msg =
   | SetDraft(String)
@@ -28,10 +31,10 @@ export type Msg =
 
 export let initial: Model = Model(
   nextId: 3,
-  items: [
-    Todo(id: 1, title: "Learn Ono JSX", done: false),
-    Todo(id: 2, title: "Ship a todo demo", done: false),
-  ],
+  items: dict.from(entries: [
+    Entry(key: 1, value: Todo(id: 1, title: "Learn Ono JSX", done: false)),
+    Entry(key: 2, value: Todo(id: 2, title: "Ship a todo demo", done: false)),
+  ]),
   draft: "",
 )
 
@@ -40,17 +43,24 @@ export function update(model: Model, msg: Msg): Model {
     SetDraft(s) => Model(nextId: model.nextId, items: model.items, draft: s),
     Add => addTodo(model: model, title: model.draft),
     AddFrom(title) => addTodo(model: model, title: title),
-    Toggle(id) => Model(
-      nextId: model.nextId,
-      items: list.map(
-        over: model.items,
-        transform: (t: Todo) => t.id == id ? Todo(id: t.id, title: t.title, done: !t.done) : t,
+    Toggle(id) => match dict.get(dict: model.items, key: id) {
+      None => panic("todo: toggle referenced a missing id"),
+      Some(todo) => Model(
+        nextId: model.nextId,
+        items: dict.insert(
+          dict: model.items,
+          key: id,
+          value: Todo(id: todo.id, title: todo.title, done: !todo.done),
+        ),
+        draft: model.draft,
       ),
-      draft: model.draft,
-    ),
+    },
     ClearDone => Model(
       nextId: model.nextId,
-      items: list.filter(over: model.items, where: (t: Todo) => t.done ? Drop : Keep),
+      items: dict.filter(
+        over: model.items,
+        where: (todo: Todo) => todo.done ? Drop : Keep,
+      ),
       draft: model.draft,
     ),
   }
@@ -69,7 +79,11 @@ function addTodo(model: Model, title: String): Model {
   }
   let item = Todo(id, title: title, done: false)
 
-  return Model(nextId: n, items: list.append(item, onto: model.items), draft: "")
+  return Model(
+    nextId: n,
+    items: dict.insert(dict: model.items, key: id, value: item),
+    draft: "",
+  )
 }
 
 /// Map DOM events (`data-action` / `data-payload`) to messages.
@@ -92,47 +106,99 @@ export function decodeEvent(event: UiEvent): Option<Msg> {
 
 // ── View (JSX) ─────────────────────────────────────────────────────────
 
-function todoRow(todo: Todo): VNode {
-  let cls = todo.done ? "todo done" : "todo"
-  let mark = todo.done ? "[x]" : "[ ]"
-  let idStr = int.toString(of: todo.id)
+function todoRow(id: Int, todo: Store<Todo>): VNode {
+  let done = reactive.select(from: todo, project: (item: Todo) => item.done)
+  let title = reactive.select(from: todo, project: (item: Todo) => item.title)
+  let idStr = int.toString(of: id)
 
-  return <li class={cls} data-id={idStr} data-action="toggle" data-payload={idStr}>
-    <span class="mark">${mark}</span>
-    <span class="title">${todo.title}</span>
-  </li>
+  return ui.el(
+    tag: "li",
+    props: [
+      ui.signalAttr(
+        name: "class",
+        of: done,
+        render: (isDone: Bool) => isDone ? "todo done" : "todo",
+      ),
+      Prop(name: "data-id", value: idStr),
+    ],
+    children: [
+      ui.el(
+        tag: "input",
+        props: [
+          Prop(name: "class", value: "toggle"),
+          Prop(name: "type", value: "checkbox"),
+          Prop(name: "data-action", value: "toggle"),
+          Prop(name: "data-payload", value: idStr),
+          ui.signalBoolProperty(name: "checked", of: done),
+        ],
+        children: [],
+      ),
+      ui.el(
+        tag: "span",
+        props: [Prop(name: "title", value: "Todo title")],
+        children: [ui.signalText(of: title, render: (value: String) => value)],
+      ),
+    ],
+  )
 }
 
-function todoList(items: List<Todo>): VNode {
-  return match items {
-    [] => <p class="empty">Nothing here — add a todo.</p>,
-    _ => <ul class="todos">${list.map(over: items, transform: todoRow)}</ul>,
-  }
+function todoList(
+  items: Signal<Dict<Int, Todo>>,
+  hasItems: Signal<Bool>,
+): VNode {
+  return <>
+    ${ui.el(
+      tag: "p",
+      props: [
+        Prop(name: "class", value: "empty"),
+        ui.signalBoolProperty(name: "hidden", of: hasItems),
+      ],
+      children: [ui.text(of: "Nothing here — add a todo.")],
+    )}
+    ${ui.el(
+      tag: "ul",
+      props: [Prop(name: "class", value: "todos")],
+      children: [ui.each(over: items, render: todoRow)],
+    )}
+  </>
 }
 
-export function view(model: Model): VNode {
-  let open = countOpen(items: model.items)
-  let openLabel = int.toString(of: open) + " open"
+export function view(model: Store<Model>): VNode {
+  let items = reactive.select(from: model, project: (state: Model) => state.items)
+  let draft = reactive.select(from: model, project: (state: Model) => state.draft)
+  let openLabel = reactive.select(
+    from: model,
+    project: (state: Model) => int.toString(of: countOpen(items: state.items)) + " open",
+  )
+  let hasItems = reactive.select(
+    from: model,
+    project: (state: Model) => match dict.length(of: state.items) | Ok(0) => false | Ok(_) => true | Err(_) => panic("todo: item count overflow"),
+  )
+  let draftInput = ui.el(
+    tag: "input",
+    props: [
+      Prop(name: "class", value: "draft-input"),
+      Prop(name: "type", value: "text"),
+      Prop(name: "placeholder", value: "What needs doing?"),
+      Prop(name: "data-action", value: "draft"),
+      ui.signalAttr(name: "value", of: draft, render: (value: String) => value),
+    ],
+    children: [],
+  )
 
   return <div class="app">
     <header>
       <h1>Ono todos</h1>
-      <p class="sub">${openLabel}</p>
+      <p class="sub">${ui.signalText(of: openLabel, render: (value: String) => value)}</p>
     </header>
     <section class="panel">
       <form class="composer" data-action="add">
-        <input
-          class="draft-input"
-          type="text"
-          placeholder="What needs doing?"
-          value={model.draft}
-          data-action="draft"
-        />
+        ${draftInput}
         <button type="submit" class="btn" data-action="add">
           Add
         </button>
       </form>
-      ${todoList(items: model.items)}
+      ${todoList(items: items, hasItems: hasItems)}
       <p class="toolbar">
         <button type="button" class="btn ghost" data-action="clear">
           Clear done
@@ -140,17 +206,21 @@ export function view(model: Model): VNode {
       </p>
     </section>
     <footer>
-      <p>Resumable TEA via ono:app — SSR HTML + state blob, no handler hydration.</p>
+      <p>Transactional Ono state with binding-level DOM updates.</p>
     </footer>
   </div>
 }
 
-function countOpen(items: List<Todo>): Int {
-  return match items {
+function countOpen(items: Dict<Int, Todo>): Int {
+  return countOpenEntries(entries: dict.toList(dict: items))
+}
+
+function countOpenEntries(entries: List<Entry<Int, Todo>>): Int {
+  return match entries {
     [] => 0,
-    [t, ...rest] => {
-      let n = countOpen(items: rest)
-      if (t.done) {
+    [entry, ...rest] => {
+      let n = countOpenEntries(entries: rest)
+      if (entry.value.done) {
         produce n
       }
 
@@ -159,11 +229,9 @@ function countOpen(items: List<Todo>): Int {
   }
 }
 
-let pageStyles: String = "body{font-family:system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem;background:#0f1419;color:#e7ecf3}" + "h1{font-size:1.5rem;margin:0 0 .25rem}" + ".sub{color:#8b9bb4;margin:0 0 1.5rem}" + ".panel{background:#1a2332;border-radius:12px;padding:1rem 1.25rem}" + ".composer{display:flex;gap:.5rem;margin-bottom:1rem}" + ".draft-input{flex:1;background:#243044;border:1px solid #2a3548;border-radius:8px;color:#e7ecf3;padding:.55rem .75rem;font:inherit}" + ".draft-input:focus{outline:2px solid #6ea8fe;outline-offset:1px}" + ".btn{background:#3d6df0;border:none;border-radius:8px;color:#fff;padding:.55rem .9rem;font:inherit;cursor:pointer}" + ".btn:hover{filter:brightness(1.08)}" + ".btn.ghost{background:transparent;border:1px solid #2a3548;color:#8b9bb4}" + ".toolbar{margin:.75rem 0 0;display:flex;justify-content:flex-end}" + ".todos{list-style:none;padding:0;margin:0}" + ".todo{display:flex;gap:.75rem;padding:.55rem 0;border-bottom:1px solid #2a3548;cursor:pointer}" + ".todo:hover{background:#1f2a3d}" + ".todo.done .title{opacity:.45;text-decoration:line-through}" + ".mark{width:1.75rem;color:#6ea8fe;font-family:ui-monospace,monospace}" + ".empty{color:#8b9bb4;margin:0}" + "footer{margin-top:1.5rem;color:#6b7a90;font-size:.9rem}"
-
 /// Browser entry: resume from SSR state blob when present (R-APP-RESUME).
 export function boot(root: String): void {
-  app.resume(
+  app.resumeFineGrained(
     root: root,
     stateElementId: app.stateElementId,
     initial: initial,
@@ -178,26 +246,23 @@ export function boot(root: String): void {
 /// Full HTML document for this app. Chrome (viewport, title, styles) is JSX
 /// here; `web:app` only supplies the resume mount fragment.
 export function renderSsr(model: Model): String {
+  let state = reactive.store(model)
   // DOCTYPE is not an element — prefix the rendered tree.
-  return "<!DOCTYPE html>\n" + ui.renderHtml(node: document(model: model))
+  return "<!DOCTYPE html>\n" + ui.renderHtml(node: document(model: model, state: state))
 }
 
-function document(model: Model): VNode {
+function document(model: Model, state: Store<Model>): VNode {
   return <html lang="en">
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       <title>Ono Todo</title>
-      <style>${pageStyles}</style>
+      <link rel="stylesheet" href="./style.css" />
     </head>
     <body>
-      ${app.ssrMount(
-        rootId: "app",
-        model: model,
-        view: view,
-        entryModule: "./main.mjs",
-        stateElementId: app.stateElementId,
-      )}
+      <div id="app" data-ono-ssr="1">${view(model: state)}</div>
+      ${app.ssrState(model, elementId: app.stateElementId)}
+      ${app.ssrBoot(entryModule: "./dist/main.mjs", root: "#app")}
     </body>
   </html>
 }

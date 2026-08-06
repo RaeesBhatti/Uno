@@ -9,7 +9,9 @@ extern "./bytes_shim.mjs" {
   function empty as loadEmpty(): Bytes
   function length as rawLength(of: Bytes): Int
   function concat as rawConcat(left: Bytes, right: Bytes): Bytes
+  function concatAll as rawConcatAll(chunks: List<Bytes>): Bytes
   function slice as rawSlice(of: Bytes, from: Int, to: Int): Bytes
+  function indexOf as rawIndexOf(in: Bytes, needle: Bytes, from: Int): Option<Int>
   function get as rawGet(of: Bytes, at: Int): Option<U8>
   function fromUtf8 as rawFromUtf8(of: String): Bytes
   function toUtf8 as rawToUtf8(of: Bytes): Option<String>
@@ -34,8 +36,20 @@ export function concat(left: Bytes, right: Bytes): Bytes {
   return rawConcat(left, right)
 }
 
+/// Flatten byte chunks into one contiguous buffer with one result allocation.
+/// This lets bounded streams retain chunks instead of copying a growing
+/// prefix after every read.
+export function concatAll(chunks: List<Bytes>): Bytes {
+  return rawConcatAll(chunks)
+}
+
 export function slice(of: Bytes, from: Int, to: Int): Bytes {
   return rawSlice(of, from, to)
+}
+
+/// First byte offset at or after `from` where the complete `needle` occurs.
+export function indexOf(in: Bytes, needle: Bytes, from: Int): Option<Int> {
+  return rawIndexOf(in: in, needle: needle, from: from)
 }
 
 export function get(of: Bytes, at: Int): Option<U8> {
@@ -81,5 +95,3 @@ export function readI16Be(of: Bytes, at: Int): Result<Int, OutOfRange> {
 export function readU8(of: Bytes, at: Int): Result<Int, OutOfRange> {
   return rawReadU8(of, at)
 }
-
-

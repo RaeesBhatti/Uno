@@ -3,6 +3,8 @@
 import "ono:list"
 import "ono:string"
 import "posix:fs"
+import "posix:env"
+import "posix:path" as hostPath
 import "file:./util.ono" as util
 import { type Pred, Yes, No } from "file:./util.ono"
 import "file:./diag.ono" as diag
@@ -24,6 +26,7 @@ import {
   type Ctor,
   type CtorField,
   type Param,
+  type TypeExpr,
   Param,
   TENamed,
   CtorNullary,
@@ -51,6 +54,32 @@ export type LoadResult = LoadResult(
   modules: List<LoadedModule>,
   diagnostics: List<String>,
 )
+
+/// Root-relative standard-library path. External projects set ONO_LIB to the
+/// compiler distribution's `lib` directory; repository builds use `lib`.
+export function libraryPath(relative: String): String {
+  return match env.get(name: "ONO_LIB") {
+    Some(root) => if (string.length(of: root) > 0) {
+      produce absoluteLibraryRoot(root: root) + "/" + relative
+    } else {
+      produce "lib/" + relative
+    },
+    None => "lib/" + relative,
+  }
+}
+
+/// File imports are resolved relative to their importing module. Preserve the
+/// caller-facing convenience of a relative ONO_LIB without letting that path
+/// be interpreted a second time relative to a standard-library source file.
+function absoluteLibraryRoot(root: String): String {
+  if (util.startsWith(s: root, prefix: "/") == Yes) {
+    return root
+  }
+  return match hostPath.currentDirectory(unused: 0) {
+    Err(_) => root,
+    Ok(directory) => hostPath.display(path: directory) + "/" + root,
+  }
+}
 
 /// Load graph with structural check on every module (for `check` CLI).
 export function loadGraph(entryPath: String): LoadResult {
@@ -433,6 +462,7 @@ function importedLinearNames(
         None => acc,
         Some(resolved) => importedLinearNamesFromPath(
           path: resolved,
+          moduleAlias: resolved,
           loaded: loaded,
           acc: acc,
         ),
@@ -449,16 +479,22 @@ function importedLinearNames(
 
 function importedLinearNamesFromPath(
   path: String,
+  moduleAlias: String,
   loaded: List<LoadedModule>,
   acc: List<String>,
 ): List<String> {
   return match loaded {
     [] => acc,
     [module, ...rest] => if (module.path == path) {
-      produce exportedLinearNamesFromDecls(decls: module.module.decls, acc: acc)
+      produce exportedLinearNamesFromDecls(
+        decls: module.module.decls,
+        moduleAlias: moduleAlias,
+        acc: acc,
+      )
     } else {
       produce importedLinearNamesFromPath(
         path: path,
+        moduleAlias: moduleAlias,
         loaded: rest,
         acc: acc,
       )
@@ -468,6 +504,7 @@ function importedLinearNamesFromPath(
 
 function exportedLinearNamesFromDecls(
   decls: List<Decl>,
+  moduleAlias: String,
   acc: List<String>,
 ): List<String> {
   return match decls {
@@ -475,9 +512,9 @@ function exportedLinearNamesFromDecls(
     [decl, ...rest] => {
       let next = match decl {
         DType(name: name, linear: true, generics: _, ctors: _, exported: true, span: _) =>
-          list.prepend(item: name, onto: acc),
+          list.prepend(item: moduleAlias + "::" + name, onto: acc),
         DTypeEquation(name: name, linear: true, generics: _, rhs: _, exported: true, span: _) =>
-          list.prepend(item: name, onto: acc),
+          list.prepend(item: moduleAlias + "::" + name, onto: acc),
         DTypeSubset(
           name: name,
           linear: true,
@@ -486,10 +523,14 @@ function exportedLinearNamesFromDecls(
           parent: _,
           exported: true,
           span: _,
-        ) => list.prepend(item: name, onto: acc),
+        ) => list.prepend(item: moduleAlias + "::" + name, onto: acc),
         _ => acc,
       }
-      produce exportedLinearNamesFromDecls(decls: rest, acc: next)
+      produce exportedLinearNamesFromDecls(
+        decls: rest,
+        moduleAlias: moduleAlias,
+        acc: next,
+      )
     },
   }
 }
@@ -540,6 +581,7 @@ function importedFunctionsFromPath(
       produce importedFunctionsFromDecls(
         decls: module.module.decls,
         moduleAlias: moduleAlias,
+        moduleIdentity: path,
         acc: acc,
       )
     } else {
@@ -556,6 +598,7 @@ function importedFunctionsFromPath(
 function importedFunctionsFromDecls(
   decls: List<Decl>,
   moduleAlias: String,
+  moduleIdentity: String,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
   return match decls {
@@ -564,7 +607,7 @@ function importedFunctionsFromDecls(
       let next = match decl {
         DFunction(
           name: name,
-          generics: _,
+          generics: generics,
           params: params,
           ret: ret,
           body: _,
@@ -575,7 +618,9 @@ function importedFunctionsFromDecls(
           produce list.append(
             item: ImportedFunction(
               moduleAlias: moduleAlias,
+              moduleIdentity: moduleIdentity,
               name: name,
+              generics: generics,
               params: params,
               ret: ret,
               isConstructor: false,
@@ -592,15 +637,17 @@ function importedFunctionsFromDecls(
         DType(
           name: typeName,
           linear: linear,
-          generics: _,
+          generics: generics,
           ctors: ctors,
           exported: true,
           span: span,
         ) => importedCtorFunctions(
           ctors: ctors,
           typeName: typeName,
+          generics: generics,
           linear: linear,
           moduleAlias: moduleAlias,
+          moduleIdentity: moduleIdentity,
           span: span,
           acc: acc,
         ),
@@ -611,6 +658,7 @@ function importedFunctionsFromDecls(
       produce importedFunctionsFromDecls(
         decls: rest,
         moduleAlias: moduleAlias,
+        moduleIdentity: moduleIdentity,
         acc: next,
       )
     },
@@ -620,8 +668,10 @@ function importedFunctionsFromDecls(
 function importedCtorFunctions(
   ctors: List<Ctor>,
   typeName: String,
+  generics: List<String>,
   linear: Bool,
   moduleAlias: String,
+  moduleIdentity: String,
   span: Span,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
@@ -631,25 +681,43 @@ function importedCtorFunctions(
       let imported = match ctor {
         CtorNullary(name: name) => ImportedFunction(
           moduleAlias: moduleAlias,
+          moduleIdentity: moduleIdentity,
           name: name,
+          generics: generics,
           params: [],
-          ret: TENamed(name: typeName, args: [], linear: linear),
+          ret: TENamed(
+            name: typeName,
+            args: genericTypeArguments(names: generics),
+            linear: linear,
+          ),
           isConstructor: true,
           privateFields: [],
         ),
         CtorPayload(name: name, ty: ty) => ImportedFunction(
           moduleAlias: moduleAlias,
+          moduleIdentity: moduleIdentity,
           name: name,
+          generics: generics,
           params: [Param(name: "", ty: ty, span: span)],
-          ret: TENamed(name: typeName, args: [], linear: linear),
+          ret: TENamed(
+            name: typeName,
+            args: genericTypeArguments(names: generics),
+            linear: linear,
+          ),
           isConstructor: true,
           privateFields: [],
         ),
         CtorShape(name: name, fields: fields) => ImportedFunction(
           moduleAlias: moduleAlias,
+          moduleIdentity: moduleIdentity,
           name: name,
+          generics: generics,
           params: ctorFieldsToParams(fields: fields, span: span),
-          ret: TENamed(name: typeName, args: [], linear: linear),
+          ret: TENamed(
+            name: typeName,
+            args: genericTypeArguments(names: generics),
+            linear: linear,
+          ),
           isConstructor: true,
           privateFields: privateCtorFieldNames(fields: fields),
         ),
@@ -657,12 +725,24 @@ function importedCtorFunctions(
       produce importedCtorFunctions(
         ctors: rest,
         typeName: typeName,
+        generics: generics,
         linear: linear,
         moduleAlias: moduleAlias,
+        moduleIdentity: moduleIdentity,
         span: span,
         acc: list.append(item: imported, onto: acc),
       )
     },
+  }
+}
+
+function genericTypeArguments(names: List<String>): List<TypeExpr> {
+  return match names {
+    [] => [],
+    [name, ...rest] => list.prepend(
+      item: TENamed(name: name, args: [], linear: false),
+      onto: genericTypeArguments(names: rest),
+    ),
   }
 }
 
@@ -849,14 +929,14 @@ function sourceBackedStdPath(importPath: String): Option<String> {
       from: match colon + 1 { Ok(v) => v, Err(_) => colon },
       to: string.length(of: importPath),
     )
-    let runtimePath = "lib/runtime/std/" + package + "/" + name + ".mjs"
+    let runtimePath = libraryPath(relative: "runtime/std/" + package + "/" + name + ".mjs")
     if (package == "ono" && match fs.exists(path: runtimePath) {
       Some(_) => true,
       None => false,
     }) {
       return None
     } else {
-      let sourcePath = "lib/std/" + package + "/" + name + ".ono"
+      let sourcePath = libraryPath(relative: "std/" + package + "/" + name + ".ono")
       return match fs.exists(path: sourcePath) {
         Some(_) => Some(sourcePath),
         None => None,

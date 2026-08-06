@@ -17,16 +17,25 @@
 
 import "web:ui"
 import { type VNode, type Prop, Prop, type UiEvent } from "web:ui"
+import "web:reactive" as reactive
+import { type Store } from "web:reactive"
 import "ono:string"
 import { type DecodeError } from "ono:core"
 
 /// Default element id for the resume state blob (`type="application/ono-state"`).
 export let stateElementId: String = "ono-state"
 
+type LoadedState<T> = LoadedState(model: T, valid: Bool)
+
 extern "./app_shim.mjs" {
   function encodeState as rawEncode<T>(of: T): String
   function decodeState as rawDecode<T>(of: String): Result<T, DecodeError>
   function jsStringLiteral as rawJsStringLiteral(of: String): String
+  function loadFineState as rawLoadFineState<Model>(
+    root: String,
+    stateElementId: String,
+    fallback: Model,
+  ): LoadedState<Model>
   // Host: load state blob + SSR skip flag; TEA step is closed in Ono.
   // Skip-first-paint only when state decodes successfully (fail closed).
   function resumeApp as rawResumeApp<Model>(
@@ -36,6 +45,84 @@ extern "./app_shim.mjs" {
     viewHtml: (Model) => String,
     step: (Model, String, String, String, String) => Option<Model>,
   ): void
+}
+
+/// Resume a binding-level app from its serialized model. A valid SSR state
+/// enables structural DOM reuse; missing/corrupt state explicitly rebuilds
+/// from `initial` so model and DOM cannot diverge.
+export function resumeFineGrained<Model, Msg>(
+  root: String,
+  stateElementId: String,
+  initial: Model,
+  view: (Store<Model>) => VNode,
+  update: (Model, Msg) => Model,
+  decode: (UiEvent) => Option<Msg>,
+): void {
+  let loaded = rawLoadFineState(
+    root: root,
+    stateElementId: stateElementId,
+    fallback: initial,
+  )
+  if (loaded.valid) {
+    ui.resumeFineGrained(
+      root: root,
+      initial: loaded.model,
+      view: view,
+      update: update,
+      decode: decode,
+    )
+  } else {
+    ui.startFineGrained(
+      root: root,
+      initial: loaded.model,
+      view: view,
+      update: update,
+      decode: decode,
+    )
+  }
+
+  return void
+}
+
+/// Resume an effectful fine-grained application. State restoration happens
+/// before the Store is created, so the event handler and every Signal observe
+/// the same atomic root. Invalid state rebuilds explicitly from `initial`.
+export function resumeManagedFineGrained<Model, EventError>(
+  root: String,
+  stateElementId: String,
+  initial: Model,
+  view: (Store<Model>) => VNode,
+  handle: (Store<Model>, UiEvent) => AsyncResult<void, EventError>,
+  initialize: (Store<Model>) => void,
+): void {
+  let loaded = rawLoadFineState(
+    root: root,
+    stateElementId: stateElementId,
+    fallback: initial,
+  )
+  let state = reactive.store(loaded.model)
+  let receive = (event: UiEvent) => handle(state, event)
+  // Bind the branch result so even a compiler predating the non-tail-if
+  // emitter fix cannot return before `initialize` while bootstrapping itself.
+  let resumed = if (loaded.valid) {
+    ui.resumeManagedFineGrained(
+      root: root,
+      state: state,
+      view: view,
+      handle: receive,
+    )
+    produce true
+  } else {
+    ui.startManagedFineGrained(
+      root: root,
+      state: state,
+      view: view,
+      handle: receive,
+    )
+    produce false
+  }
+  initialize(state)
+  return if (resumed) { produce void } else { produce void }
 }
 
 /// Serialize model for the resume blob (JSON of Ono runtime shapes).

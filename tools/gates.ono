@@ -19,12 +19,12 @@ export function checkParity(ono: String): Int {
     },
     Ok(text) => {
       let rows = lib.lines(s: text)
-      let hostBin = detectHostOno(self: ono)
-      if (string.length(of: hostBin) == 0) {
-        io.print(message: "note: host ono not on PATH — using MANIFEST expect as oracle")
-      } else {
-        io.print(message: "note: host oracle=" + hostBin)
-      }
+      // MANIFEST is the checked-in language contract. An arbitrary `ono` on
+      // PATH is commonly the compiler this bootstrap is replacing, so making
+      // it an oracle prevents intentional language changes from being
+      // promoted. Fixed-point stages and the corpus are the independent gates.
+      let hostBin = ""
+      io.print(message: "note: MANIFEST is the language oracle")
       let st = foldManifest(
         rows: rows,
         corpus: corpus,
@@ -638,11 +638,17 @@ export function posixPrograms(ono: String): Int {
     source: "tests/build_programs/operator_overload.ono",
     fail: withGuardedMatch,
   )
+  let withFloatFormat = posixProgramAt(
+    ono: ono,
+    name: "float_format",
+    source: "tests/build_programs/float_format.ono",
+    fail: withOperatorOverload,
+  )
   let withConversionProtocols = posixProgramAt(
     ono: ono,
     name: "conversion_protocols",
     source: "tests/build_programs/conversion_protocols.ono",
-    fail: withOperatorOverload,
+    fail: withFloatFormat,
   )
   let withImportedProtocols = posixProgramAt(
     ono: ono,
@@ -656,11 +662,29 @@ export function posixPrograms(ono: String): Int {
     source: "src/corpus/posix/json_accessors.ono",
     fail: withImportedProtocols,
   )
+  let withJsonEntriesField = posixProgramAt(
+    ono: ono,
+    name: "json_entries_field",
+    source: "tests/build_programs/json_entries_field.ono",
+    fail: withJsonAccessors,
+  )
+  let withIfStatementContinue = posixProgramAt(
+    ono: ono,
+    name: "if_statement_continue",
+    source: "tests/build_programs/if_statement_continue.ono",
+    fail: withJsonEntriesField,
+  )
+  let withNativeJsx = posixProgramAt(
+    ono: ono,
+    name: "jsx_posix",
+    source: "tests/build_programs/jsx_posix.ono",
+    fail: withIfStatementContinue,
+  )
   let withPosixStdlib = posixProgramAt(
     ono: ono,
     name: "posix_stdlib",
     source: "src/corpus/posix/posix_stdlib.ono",
-    fail: withJsonAccessors,
+    fail: withNativeJsx,
   )
   let withPosixNameCollision = posixProgramAt(
     ono: ono,
@@ -674,6 +698,114 @@ export function posixPrograms(ono: String): Int {
     source: "src/corpus/posix/posix_process_lifecycle.ono",
     fail: withPosixNameCollision,
   )
+  let withNetworkReactor = posixProgramAt(
+    ono: ono,
+    name: "net_loopback",
+    source: "src/corpus/posix/net_loopback.ono",
+    fail: withProcessLifecycle,
+  )
+  let withHttpServer = posixProgramAt(
+    ono: ono,
+    name: "http_server_loopback",
+    source: "src/corpus/posix/http_server_loopback.ono",
+    fail: withNetworkReactor,
+  )
+  let withHttpStreamingBody = posixProgramAt(
+    ono: ono,
+    name: "http_server_streaming_body",
+    source: "src/corpus/posix/http_server_streaming_body.ono",
+    fail: withHttpServer,
+  )
+  let withStreamChannels = posixProgramAt(
+    ono: ono,
+    name: "net_stream_channel",
+    source: "src/corpus/posix/net_stream_channel.ono",
+    fail: withHttpStreamingBody,
+  )
+  let withReactiveProcess = posixProgramAt(
+    ono: ono,
+    name: "reactive_process",
+    source: "src/corpus/posix/reactive_process.ono",
+    fail: withStreamChannels,
+  )
+  let withTerminalPty = posixProgramAt(
+    ono: ono,
+    name: "terminal_pty",
+    source: "src/corpus/posix/terminal_pty.ono",
+    fail: withReactiveProcess,
+  )
+  let withSecureFilesystem = posixProgramAt(
+    ono: ono,
+    name: "fs_read_beneath",
+    source: "src/corpus/posix/fs_read_beneath.ono",
+    fail: withTerminalPty,
+  )
+  let withAtomicFilesystem = posixProgramAt(
+    ono: ono,
+    name: "fs_write_beneath",
+    source: "src/corpus/posix/fs_write_beneath.ono",
+    fail: withSecureFilesystem,
+  )
+  let withWorkspaceDirectory = posixProgramAt(
+    ono: ono,
+    name: "fs_directory_beneath",
+    source: "src/corpus/posix/fs_directory_beneath.ono",
+    fail: withAtomicFilesystem,
+  )
+  let withNativeDate = posixProgramAt(
+    ono: ono,
+    name: "date_demo",
+    source: "tests/build_programs/date_demo.ono",
+    fail: withWorkspaceDirectory,
+  )
+  let withNativeCrypto = posixProgramAt(
+    ono: ono,
+    name: "crypto_demo",
+    source: "tests/build_programs/crypto_demo.ono",
+    fail: withNativeDate,
+  )
+  let withAesGcm = posixProgramAt(
+    ono: ono,
+    name: "aes_gcm_demo",
+    source: "tests/build_programs/aes_gcm_demo.ono",
+    fail: withNativeCrypto,
+  )
+  let withWrapperRepresentation = posixProgramAt(
+    ono: ono,
+    name: "wrapper_representation",
+    source: "tests/build_programs/wrapper_representation.ono",
+    fail: withAesGcm,
+  )
+  let withPostgresWire = posixProgramAt(
+    ono: ono,
+    name: "postgres_wire_demo",
+    source: "tests/build_programs/postgres_wire_demo.ono",
+    fail: withWrapperRepresentation,
+  )
+  let withPostgresApi = posixProgramAt(
+    ono: ono,
+    name: "postgres_api_demo",
+    source: "tests/build_programs/postgres_api_demo.ono",
+    fail: withPostgresWire,
+  )
+  let withWebSocket = posixProgramAt(
+    ono: ono,
+    name: "websocket_demo",
+    source: "tests/build_programs/websocket_demo.ono",
+    fail: withPostgresApi,
+  )
+  let withHttp = posixProgramAt(
+    ono: ono,
+    name: "http_demo",
+    source: "tests/build_programs/http_demo.ono",
+    fail: withWebSocket,
+  )
+  let withHttpCancellation = posixProgramAt(
+    ono: ono,
+    name: "http_client_cancel",
+    source: "src/corpus/posix/http_client_cancel.ono",
+    fail: withHttp,
+  )
   let linearRejectCode = lib.runExitBounded(
     cmd: ono,
     args: ["check", "src/corpus/posix/posix_linear_double_close.ono"],
@@ -681,13 +813,13 @@ export function posixPrograms(ono: String): Int {
   )
   let withLinearRejection = if (linearRejectCode == 1) {
     io.print(message: "PASS posix_linear_double_close check exit=1")
-    produce withProcessLifecycle
+    produce withHttpCancellation
   } else {
     io.eprint(
       message: "FAIL posix_linear_double_close expected check exit=1 got="
         + lib.intStr(n: linearRejectCode),
     )
-    produce increment(n: withProcessLifecycle)
+    produce increment(n: withHttpCancellation)
   }
   let processLinearRejectCode = lib.runExitBounded(
     cmd: ono,
@@ -751,6 +883,36 @@ export function posixPrograms(ono: String): Int {
     )
     produce increment(n: withStreamLinearRejection)
   }
+  let runnerExitCode = lib.runExitBounded(
+    cmd: ono,
+    args: ["run", "tests/posix_programs/run_exit_code.ono"],
+    seconds: 120,
+  )
+  let withRunnerExit = if (runnerExitCode == 7) {
+    io.print(message: "PASS ono_run propagates program exit=7")
+    produce withAbort
+  } else {
+    io.eprint(
+      message: "FAIL ono_run expected program exit=7 got="
+        + lib.intStr(n: runnerExitCode),
+    )
+    produce increment(n: withAbort)
+  }
+  let runnerPanicCode = lib.runExitBounded(
+    cmd: ono,
+    args: ["run", "tests/posix_programs/run_panic.ono"],
+    seconds: 120,
+  )
+  let withRunnerPanic = if (runnerPanicCode == 134) {
+    io.print(message: "PASS ono_run propagates panic signal exit=134")
+    produce withRunnerExit
+  } else {
+    io.eprint(
+      message: "FAIL ono_run expected panic exit=134 got="
+        + lib.intStr(n: runnerPanicCode),
+    )
+    produce increment(n: withRunnerExit)
+  }
   let rejectOut = lib.tmpDir(prefix: "ono-posix-reject-web")
   let rejectCode = if (string.length(of: rejectOut) == 0) {
     produce 2
@@ -766,10 +928,10 @@ export function posixPrograms(ono: String): Int {
   }
   let total = if (rejectCode == 1) {
     io.print(message: "PASS posix_rejects_web build exit=1")
-    produce withAbort
+    produce withRunnerPanic
   } else {
     io.eprint(message: "FAIL posix_rejects_web expected build exit=1 got=" + lib.intStr(n: rejectCode))
-    produce increment(n: withAbort)
+    produce increment(n: withRunnerPanic)
   }
   io.print(message: "==== posix_programs: fail=" + lib.intStr(n: total) + " ====")
   if (total == 0) { return 0 } else { return 1 }
@@ -851,15 +1013,66 @@ export function webPrograms(ono: String): Int {
       "tail_sum", "string_concat", "match_demo", "question", "list_map",
       "json_roundtrip", "multi_main", "url_demo", "urlpattern_demo",
       "tagged_template", "async_result", "extern_bind", "date_demo",
-      "web_crypto_demo",
-      "void_pattern", "jsx_demo", "named_arg_reorder", "option_operators",
+      "web_crypto_demo", "crypto_demo", "aes_gcm_demo",
+      "wrapper_representation",
+      "postgres_wire_demo",
+      "websocket_demo",
+      "http_demo",
+      "void_pattern", "jsx_demo", "managed_reactive_demo",
+      "if_statement_continue", "json_entries_field",
+      "named_arg_reorder", "option_operators",
       "unicode_escape",
       "let_ctor_pattern", "labeled_pun_reorder", "guarded_match",
-      "operator_overload", "conversion_protocols", "imported_protocols",
+      "operator_overload", "float_format", "conversion_protocols",
+      "imported_protocols",
     ],
     fail: 0,
   )
-  let withTargetPolicy = webTargetPolicy(ono: ono, fail: fail)
+  let reactiveCode = lib.runExitBounded(
+    cmd: "node",
+    args: ["tests/reactive-runtime.mjs"],
+    seconds: 20,
+  )
+  let withReactive = if (reactiveCode == 0) {
+    io.print(message: "PASS fine-grained reactive invalidation counts")
+    produce fail
+  } else {
+    io.eprint(
+      message: "FAIL fine-grained reactive runtime exit="
+        + lib.intStr(n: reactiveCode),
+    )
+    produce increment(n: fail)
+  }
+  let todoOut = lib.tmpDir(prefix: "ono-web-todo")
+  let todoBuild = if (string.length(of: todoOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "examples/todo/main.ono", "--out", todoOut,
+        "--target", "web",
+      ],
+      seconds: 120,
+    )
+  }
+  let todoRun = if (todoBuild == 0) {
+    produce lib.runExitBounded(
+      cmd: "node",
+      args: ["tests/todo-ssr-runner.mjs", todoOut + "/main.mjs"],
+      seconds: 20,
+    )
+  } else {
+    produce todoBuild
+  }
+  let withTodo = if (todoRun == 0) {
+    io.print(message: "PASS todo SSR/resume example contract")
+    produce withReactive
+  } else {
+    io.eprint(message: "FAIL todo SSR/resume example exit=" + lib.intStr(n: todoRun))
+    produce increment(n: withReactive)
+  }
+  let withTargetPolicy = webTargetPolicy(ono: ono, fail: withTodo)
   io.print(message: "==== web_programs: fail=" + lib.intStr(n: withTargetPolicy) + " ====")
   if (withTargetPolicy == 0) { return 0 } else { return 1 }
 }
@@ -1016,7 +1229,7 @@ export function llvmSelfSmoke(ono: String): Int {
   let st = runNamed(
     ono: ono,
     dir: "src/corpus/llvm_equiv",
-    names: ["arith", "match", "str", "precedence", "precedence_unparenthesized", "precedence_call", "precedence_named_call", "nested_list_pattern", "lexical_shadow"],
+    names: ["arith", "match", "str", "precedence", "precedence_unparenthesized", "precedence_call", "precedence_named_call", "nested_list_pattern", "nested_closure", "function_field_apply", "lambda_symbol_identity", "signature_verify", "lexical_shadow"],
     expect: 42,
     fail: 0,
   )

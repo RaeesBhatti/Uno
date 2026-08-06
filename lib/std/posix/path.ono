@@ -11,6 +11,7 @@ extern "rt:posix/path" {
   function display as rawDisplay(path: Path): String
   function join as rawJoin(base: Path, child: Path): Result<Path, SystemError>
   function currentDirectory as rawCurrentDirectory(unused: Int): Result<Path, SystemError>
+  function canonicalize as rawCanonicalize(path: Path): Result<Path, SystemError>
 }
 
 /// Validate a host path. Empty strings and embedded NUL bytes are rejected.
@@ -31,4 +32,11 @@ export function join(base: Path, child: Path): Result<Path, SystemError> {
 /// The process current working directory.
 export function currentDirectory(unused: Int): Result<Path, SystemError> {
   return rawCurrentDirectory(unused)
+}
+
+/// Resolve an existing path to its absolute, symlink-free host identity.
+/// This is required at capability boundaries where the kernel compares the
+/// resolved vnode path rather than the spelling supplied by the caller.
+export function canonicalize(path: Path): Result<Path, SystemError> {
+  return rawCanonicalize(path)
 }
