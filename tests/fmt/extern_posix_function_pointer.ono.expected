@@ -1,0 +1,22 @@
+extern "<host.h>" for posix {
+  type "void *" as DynamicSymbol
+  type int as CInt(value: Int)
+  storage "struct task" as =Task {
+    zeroed as makeTask(): =Task
+    address as taskAddress(of: *Task): DynamicSymbol
+    end as endTask(of: =Task): void
+  }
+  function type "int (*)(int)" as =DynamicFn {
+    symbol as dynamicFn(of: DynamicSymbol): =DynamicFn
+    call as invoke(fn: *=DynamicFn, value: CInt): CInt
+    end as endDynamicFn(fn: =DynamicFn): void
+  }
+  function type "int (*)(int)" as CallbackFn {
+    call as invokeCallback(fn: CallbackFn, value: CInt): CInt
+  }
+  callback CallbackFn as callbackFn implements reflect
+}
+
+function reflect(value: CInt): CInt {
+  return value
+}

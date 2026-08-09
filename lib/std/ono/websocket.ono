@@ -75,16 +75,16 @@ export async function acceptKey(
 /// reactor. The input is fixed at 60 ASCII bytes after key validation, so this
 /// does not introduce unbounded synchronous hashing work.
 export function acceptKeySync(clientKey: String): Result<String, WebSocketError> {
-  let decoded = match crypto.decodeBase64(of: clientKey) {
-    Err(_) => return Err(WebSocketError(message: "invalid Sec-WebSocket-Key base64")),
-    Ok(value) => value,
-  }
-  if (bytes.length(of: decoded) != 16) {
-    return Err(WebSocketError(message: "Sec-WebSocket-Key must decode to 16 bytes"))
-  }
-  return match crypto.sha1Sync(of: bytes.fromUtf8(of: clientKey + websocketGuid)) {
-    Err(CryptoError(message)) => Err(WebSocketError(message: message)),
-    Ok(value) => Ok(crypto.encodeBase64(of: value)),
+  return match crypto.decodeBase64(of: clientKey) {
+    Err(_) => Err(WebSocketError(message: "invalid Sec-WebSocket-Key base64")),
+    Ok(decoded) => if (bytes.length(of: decoded) != 16) {
+      produce Err(WebSocketError(message: "Sec-WebSocket-Key must decode to 16 bytes"))
+    } else {
+      produce match crypto.sha1Sync(of: bytes.fromUtf8(of: clientKey + websocketGuid)) {
+        Err(CryptoError(message)) => Err(WebSocketError(message: message)),
+        Ok(value) => Ok(crypto.encodeBase64(of: value)),
+      }
+    },
   }
 }
 

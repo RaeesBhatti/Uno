@@ -1028,13 +1028,13 @@ fn complete_fixtures_typecheck_clean() {
 }
 
 #[test]
-fn e0411_nullary_function_banned() {
+fn nullary_function_is_an_explicit_call() {
     let src = r#"
 function routeOptions(): Int {
   return 204
 }
 "#;
-    assert!(has_code(src, Code::E0411), "codes: {:?}", codes(src));
+    check_ok(src);
 }
 
 #[test]

@@ -926,6 +926,14 @@ extern "./dom-shim.js" {
   function setText as shimSetText(node: Element, text: String): String
 }
 
+function parseFallback(source: String): String {
+  return source
+}
+
+extern "./json-shim.mjs" for web implements {
+  parse as parseFallback
+}
+
 test "inactive users are excluded" {
   if (!(out == ["ana"])) {
     panic("assertion failed")
@@ -965,6 +973,24 @@ test "inactive users are excluded" {
             name: (type_identifier))))
       return_type: (type_constructor
         name: (type_identifier))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (type_constructor
+          name: (type_identifier))))
+    return_type: (type_constructor
+      name: (type_identifier))
+    body: (block
+      (return_expression
+        argument: (identifier))))
+  (extern_declaration
+    path: (string
+      (string_content))
+    (extern_implementation
+      foreign_name: (identifier)
+      name: (identifier)))
   (test_declaration
     name: (string
       (string_content))
@@ -985,6 +1011,204 @@ test "inactive users are excluded" {
         pattern: (wildcard_pattern
           (discard))
         value: (identifier)))))
+
+==================
+direct POSIX extern declarations
+==================
+
+extern "./host.h" for posix {
+  type "host_token" as Token
+  type "host_handle" as =Handle
+  constant "HOST_TOKEN" as hostToken: Token
+  function "host_open" as open(seed: Int): =Handle
+  function "host_close" as close(handle: =Handle): Int
+}
+
+---
+
+(source_file
+  (extern_declaration
+    (string
+      (string_content))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier))
+    (extern_posix_constant
+      (string
+        (string_content))
+      (identifier)
+      (extern_posix_type_expression
+        (type_constructor
+          (type_identifier))))
+    (extern_posix_function
+      (string
+        (string_content))
+      (identifier)
+      (extern_posix_parameter_list
+        (extern_posix_parameter
+          (identifier)
+          (extern_posix_type_expression
+            (type_constructor
+              (type_identifier)))))
+      (extern_posix_type_expression
+        (type_constructor
+          (type_identifier))))
+    (extern_posix_function
+      (string
+        (string_content))
+      (identifier)
+      (extern_posix_parameter_list
+        (extern_posix_parameter
+          (identifier)
+          (extern_posix_type_expression
+            (type_constructor
+              (type_identifier)))))
+      (extern_posix_type_expression
+        (type_constructor
+          (type_identifier))))))
+
+==================
+direct POSIX extern borrowed ABI
+==================
+
+extern "<unistd.h>" for posix {
+  type "int" as Descriptor
+  function "write" as hostWrite(descriptor: Descriptor, contents: Bytes): Result<Int, Int> where {
+    contents: borrowedBytes
+    return: "ssize_t"
+    failure: negative(errno)
+  }
+}
+
+---
+
+(source_file
+  (extern_declaration
+    (string
+      (string_content))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier))
+    (extern_posix_function
+      (string
+        (string_content))
+      (identifier)
+      (extern_posix_parameter_list
+        (extern_posix_parameter
+          (identifier)
+          (extern_posix_type_expression
+            (type_constructor
+              (type_identifier))))
+        (extern_posix_parameter
+          (identifier)
+          (extern_posix_type_expression
+            (type_constructor
+              (type_identifier)))))
+      (extern_posix_type_expression
+        (type_constructor
+          (type_identifier)
+          (type_arguments
+            (type_constructor
+              (type_identifier))
+            (type_constructor
+              (type_identifier)))))
+      (extern_posix_where
+        (extern_posix_parameter_mapping
+          (identifier))
+        (extern_posix_return_mapping
+          (string
+            (string_content)))
+        (extern_posix_failure_mapping)))))
+
+==================
+direct POSIX extern raw borrow
+==================
+
+extern "<unistd.h>" for posix {
+  type "size_t" as Size(value: Int)
+  type "void *" as =Storage
+  variable "errno" as hostErrno: Int
+  function "read" as hostRead(destination: *=Storage, capacity: Size): Size
+}
+
+function use(storage: =Storage): Size {
+  return hostRead(destination: *storage, capacity: Size(value: 4))
+}
+
+---
+
+(source_file
+  (extern_declaration
+    (string
+      (string_content))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_carrier
+        (identifier)
+        (type_identifier)))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier))
+    (extern_posix_constant
+      (string
+        (string_content))
+      (identifier)
+      (extern_posix_type_expression
+        (type_constructor
+          (type_identifier))))
+    (extern_posix_function
+      (string
+        (string_content))
+      (identifier)
+      (extern_posix_parameter_list
+        (extern_posix_parameter
+          (identifier)
+          (extern_posix_type_expression
+            (type_constructor
+              (type_identifier))))
+        (extern_posix_parameter
+          (identifier)
+          (extern_posix_type_expression
+            (type_constructor
+              (type_identifier)))))
+      (extern_posix_type_expression
+        (type_constructor
+          (type_identifier)))))
+  (function_declaration
+    (identifier)
+    (parameter_list
+      (parameter
+        (identifier)
+        (type_constructor
+          (type_identifier))))
+    (type_constructor
+      (type_identifier))
+    (block
+      (return_expression
+        (call_expression
+          (identifier)
+          (arguments
+            (labeled_argument
+              (identifier)
+              (unary_expression
+                (identifier)))
+            (labeled_argument
+              (identifier)
+              (call_expression
+                (type_identifier)
+                (arguments
+                  (labeled_argument
+                    (identifier)
+                    (integer)))))))))))
 
 ==================
 unary await return

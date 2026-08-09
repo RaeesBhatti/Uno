@@ -5,7 +5,7 @@ import "posix:fs"
 import "posix:path"
 import { type Path } from "posix:path"
 import "posix:process"
-import { RunResult } from "posix:process"
+import { RunResult, LegacyCleanupFailed } from "posix:process"
 
 export function main(): Int {
   let rootText = "/tmp/ono-fs-write-beneath-" + int.toString(
@@ -61,11 +61,15 @@ function probe(root: Path): Int {
     relative: requiredPath(value: "real/linked-file"),
     contents: bytes.fromUtf8(of: "escape"),
   )
-  return match [first, replacement, readBack, range, escaped, linkedParent, linkedFile] {
-    [Ok(_), Ok(_), Ok(contents), Ok(part), Err(_), Err(_), Err(_)] => if (
-      bytes.toUtf8(of: contents) == Some("replacement") &&
-      bytes.toUtf8(of: part) == Some("ace")
-    ) { produce 0 } else { produce 12 },
+  // Keep results with distinct success types out of one homogeneous List.
+  return match [first, replacement, escaped, linkedParent, linkedFile] {
+    [Ok(_), Ok(_), Err(_), Err(_), Err(_)] => match [readBack, range] {
+      [Ok(contents), Ok(part)] => if (
+        bytes.toUtf8(of: contents) == Some("replacement") &&
+        bytes.toUtf8(of: part) == Some("ace")
+      ) { produce 0 } else { produce 12 },
+      _ => 13,
+    },
     _ => 13,
   }
 }
@@ -73,6 +77,11 @@ function probe(root: Path): Int {
 function commandExit(arguments: List<String>): Int {
   return match process.runLegacy(cmd: "/usr/bin/env", args: arguments) {
     Err(_) => -1,
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "fs_write_beneath.commandExit",
+    ),
     Ok(RunResult(exitCode, _, _)) => exitCode,
   }
 }

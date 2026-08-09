@@ -1,17 +1,9 @@
-// `entries` is an ordinary and legal JSON member name. It must not be
-// confused with the native runtime's nominal Dict storage wrapper.
-
+import "ono:json_value" as json
 import "ono:dict" as dict
 import { Entry } from "ono:dict"
-import "ono:json" as json
+import { JsonArray, JsonObject, JsonString } from "ono:json_value"
 
 export function main(): Int {
-  let encoded = json.stringify(of: json.object(entries: dict.from(entries: [
-    Entry(key: "entries", value: json.array(of: [])),
-    Entry(key: "name", value: json.string(of: "value")),
-  ])))
-  if (encoded == "{\"entries\":[],\"name\":\"value\"}") {
-    return 0
-  }
-  return 1
+  let value = JsonObject({ "entries": JsonArray([]), "name": JsonString("value") })
+  return match json.stringify(value) | Ok("{\"entries\":[],\"name\":\"value\"}") => 0 | _ => 1
 }

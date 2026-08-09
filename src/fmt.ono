@@ -19,6 +19,22 @@ import {
   type CtorField,
   type Pattern,
   type ExternFn,
+  type ExternImpl,
+  type ExternType,
+  type ExternStorageSelector,
+  type ExternStorageOperation,
+  type ExternFunctionOperation,
+  type ExternFunctionType,
+  type ExternCallback,
+  type ExternLayoutField,
+  type ExternConstant,
+  type ExternCFunction,
+  type ExternCParameter,
+  type ExternCParameterPassing,
+  type ExternCFailure,
+  type ExternCPodField,
+  type ExternCPodOutput,
+  type ExternTarget,
   type BinOp,
   type PipeOp,
   type UnaOp,
@@ -28,6 +44,42 @@ import {
   DTypeSubset,
   DType,
   DExtern,
+  DExternTarget,
+  ExternWeb,
+  ExternPosix,
+  ExternImplementations,
+  ExternDeclarations,
+  ExternStorageValue,
+  ExternStorageField,
+  ExternStorageSlot,
+  ExternStorageIndex,
+  ExternStorageIndexedField,
+  ExternStorageZeroed,
+  ExternStorageNull,
+  ExternStorageGet,
+  ExternStorageSet,
+  ExternStorageTake,
+  ExternStorageAddress,
+  ExternViewOffset,
+  ExternViewInterpret,
+  ExternStorageEnd,
+  ExternFunctionSymbol,
+  ExternFunctionCall,
+  ExternFunctionEnd,
+  ExternCFixedFunction,
+  ExternCVariadicFunction,
+  ExternCMacroFunction,
+  ExternCScalar,
+  ExternCBorrowedCString,
+  ExternCBorrowedBytes,
+  ExternCBorrowedOpaque,
+  ExternCNoFailure,
+  ExternCNegativeErrno,
+  ExternCMinusOneErrno,
+  ExternCNonzeroErrno,
+  ExternCNullErrno,
+  ExternCPodField,
+  ExternCPodOutput,
   DTest,
   ImpPlain,
   ImpAlias,
@@ -95,6 +147,8 @@ import {
   PipeOptional,
   UNeg,
   UNot,
+  UBorrow,
+  EExternBorrowAtBytes,
 } from "file:./ast.ono"
 
 export function formatModule(module: Module): String {
@@ -256,8 +310,454 @@ function formatDecl(d: Decl): String {
     DExtern(path: path, fns: fns, span: _) =>
       "extern \"" + util.escapeLiteral(s: path) + "\" {\n"
         + formatExternFns(fns: fns, acc: "") + "}\n",
+    DExternTarget(path: path, target: target, body: body, span: _) => match body {
+      ExternImplementations(implementations) =>
+        "extern \"" + util.escapeLiteral(s: path) + "\" for "
+          + formatExternTarget(target: target) + " implements {\n"
+          + formatExternImplementations(implementations: implementations, acc: "") + "}\n",
+      ExternDeclarations(
+        types: types,
+        functionTypes: functionTypes,
+        constants: constants,
+        callbacks: callbacks,
+        functions: functions,
+      ) =>
+        "extern \"" + util.escapeLiteral(s: path) + "\" for "
+          + formatExternTarget(target: target) + " {\n"
+          + formatExternTypes(types: types, acc: "")
+          + formatExternFunctionTypes(functionTypes: functionTypes, acc: "")
+          + formatExternConstants(constants: constants, acc: "")
+          + formatExternCallbacks(callbacks: callbacks, acc: "")
+          + formatExternCFunctions(functions: functions, acc: "") + "}\n",
+    },
     DTest(name: name, body: body, span: _) =>
       "test \"" + util.escapeLiteral(s: name) + "\" " + formatBlock(items: body),
+  }
+}
+
+function formatExternTypes(types: List<ExternType>, acc: String): String {
+  return match types {
+    [] => acc,
+    [foreignType, ...rest] => {
+      let carrier = match foreignType.carrier {
+        None => "",
+        Some(name) => "(" + name + ": Int)",
+      }
+      let piece = if (foreignType.storage) {
+        produce "  storage " + formatExternForeignName(name: foreignType.foreign)
+          + (if (foreignType.dynamic) { produce " array" } else { produce "" })
+          + " as =" + foreignType.local + " {\n"
+          + formatExternLayoutFields(fields: foreignType.layout)
+          + formatExternStorageOperations(operations: foreignType.operations, acc: "")
+          + "  }\n"
+      } else if (foreignType.view) {
+        produce "  " + (if (foreignType.mutableView) { produce "mutable " } else { produce "" })
+          + "view " + formatExternForeignName(name: foreignType.foreign)
+          + " as " + foreignType.local + " {\n"
+          + formatExternStorageOperations(operations: foreignType.operations, acc: "")
+          + "  }\n"
+      } else {
+        let head = "  " + (if (foreignType.exported) { produce "export " } else { produce "" })
+          + "type " + formatExternForeignName(name: foreignType.foreign) + " as "
+          + (if (foreignType.linear) { produce "=" } else { produce "" })
+          + foreignType.local + carrier
+        produce match foreignType.operations {
+          [] => head + "\n",
+          _ => head + " {\n"
+            + formatExternStorageOperations(operations: foreignType.operations, acc: "")
+            + "  }\n",
+        }
+      }
+      produce formatExternTypes(types: rest, acc: acc + piece)
+    },
+  }
+}
+
+function formatExternLayoutFields(
+  fields: Option<List<ExternLayoutField>>,
+): String {
+  return match fields {
+    None => "",
+    Some(items) => "    layout {\n"
+      + formatExternLayoutFieldItems(fields: items, acc: "")
+      + "    }\n",
+  }
+}
+
+function formatExternLayoutFieldItems(
+  fields: List<ExternLayoutField>,
+  acc: String,
+): String {
+  return match fields {
+    [] => acc,
+    [field, ...rest] => formatExternLayoutFieldItems(
+      fields: rest,
+      acc: acc + "      \"" + util.escapeLiteral(s: field.foreign) + "\": "
+        + formatType(ty: field.ty) + ",\n",
+    ),
+  }
+}
+
+function formatExternFunctionTypes(
+  functionTypes: List<ExternFunctionType>,
+  acc: String,
+): String {
+  return match functionTypes {
+    [] => acc,
+    [functionType, ...rest] => {
+      let linear = if (functionType.linear) { produce "=" } else { produce "" }
+      let piece = "  function type "
+        + formatExternForeignName(name: functionType.foreign)
+        + " as " + linear + functionType.local + " {\n"
+        + formatExternFunctionOperations(
+          operations: functionType.operations,
+          acc: "",
+        )
+        + "  }\n"
+      produce formatExternFunctionTypes(
+        functionTypes: rest,
+        acc: acc + piece,
+      )
+    },
+  }
+}
+
+function formatExternFunctionOperations(
+  operations: List<ExternFunctionOperation>,
+  acc: String,
+): String {
+  return match operations {
+    [] => acc,
+    [operation, ...rest] => {
+      let signature = match operation {
+        ExternFunctionSymbol(signature: signature, parameters: _) => signature,
+        ExternFunctionCall(signature: signature, parameters: _) => signature,
+        ExternFunctionEnd(signature: signature) => signature,
+      }
+      let parameters = match operation {
+        ExternFunctionSymbol(signature: _, parameters: parameters) => parameters,
+        ExternFunctionCall(signature: _, parameters: parameters) => parameters,
+        ExternFunctionEnd(signature: _) => [],
+      }
+      let head = match operation {
+        ExternFunctionSymbol(signature: _, parameters: _) => "symbol",
+        ExternFunctionCall(signature: _, parameters: _) => "call",
+        ExternFunctionEnd(signature: _) => "end",
+      }
+      let piece = formatExternStorageSignature(
+        head: head,
+        signature: signature,
+        parameters: parameters,
+      )
+      produce formatExternFunctionOperations(
+        operations: rest,
+        acc: acc + piece,
+      )
+    },
+  }
+}
+
+function formatExternCallbacks(
+  callbacks: List<ExternCallback>,
+  acc: String,
+): String {
+  return match callbacks {
+    [] => acc,
+    [callback, ...rest] => formatExternCallbacks(
+      callbacks: rest,
+      acc: acc + "  " + (if (callback.threaded) { produce "thread " } else { produce "" })
+        + "callback " + callback.functionType + " as "
+        + callback.local + " implements " + callback.implementation + "\n",
+    ),
+  }
+}
+
+function formatExternStorageOperations(
+  operations: List<ExternStorageOperation>,
+  acc: String,
+): String {
+  return match operations {
+    [] => acc,
+    [operation, ...rest] => {
+      let piece = match operation {
+        ExternStorageZeroed(signature: signature) => formatExternStorageSignature(
+          head: "zeroed",
+          signature: signature,
+          parameters: [],
+        ),
+        ExternStorageNull(signature: signature, parameters: parameters) =>
+          formatExternStorageSignature(
+            head: "null",
+            signature: signature,
+            parameters: parameters,
+          ),
+        ExternStorageGet(selector: selector, signature: signature, parameters: parameters) =>
+          formatExternStorageSignature(
+            head: "get " + formatExternStorageSelector(selector: selector),
+            signature: signature,
+            parameters: parameters,
+          ),
+        ExternStorageSet(selector: selector, signature: signature, parameters: parameters) =>
+          formatExternStorageSignature(
+            head: "set " + formatExternStorageSelector(selector: selector),
+            signature: signature,
+            parameters: parameters,
+          ),
+        ExternStorageTake(selector: selector, signature: signature, parameters: parameters) =>
+          formatExternStorageSignature(
+            head: "take " + formatExternStorageSelector(selector: selector),
+            signature: signature,
+            parameters: parameters,
+          ),
+        ExternStorageAddress(signature: signature, parameters: parameters) =>
+          formatExternStorageSignature(
+            head: "address",
+            signature: signature,
+            parameters: parameters,
+          ),
+        ExternViewOffset(signature: signature) => formatExternStorageSignature(
+          head: "offset",
+          signature: signature,
+          parameters: [],
+        ),
+        ExternViewInterpret(signature: signature) => formatExternStorageSignature(
+          head: "interpret",
+          signature: signature,
+          parameters: [],
+        ),
+        ExternStorageEnd(signature: signature) => formatExternStorageSignature(
+          head: "end",
+          signature: signature,
+          parameters: [],
+        ),
+      }
+      produce formatExternStorageOperations(operations: rest, acc: acc + piece)
+    },
+  }
+}
+
+function formatExternStorageSelector(selector: ExternStorageSelector): String {
+  return match selector {
+    ExternStorageValue => "value",
+    ExternStorageField(name) => "\"" + util.escapeLiteral(s: name) + "\"",
+    ExternStorageSlot(index) => util.intToString(n: index),
+    ExternStorageIndex => "index",
+    ExternStorageIndexedField(name) => "\"" + util.escapeLiteral(s: name)
+      + "\" at index",
+  }
+}
+
+function formatExternStorageSignature(
+  head: String,
+  signature: ExternFn,
+  parameters: List<ExternCParameter>,
+): String {
+  let local = match signature.rename { None => signature.foreign, Some(name) => name }
+  return "    " + head + " as " + local + formatGenerics(names: signature.generics)
+    + "(" + formatExternParams(
+      params: signature.params,
+      mappings: parameters,
+      acc: "",
+      first: Yes,
+    ) + "): " + formatType(ty: signature.ret) + "\n"
+}
+
+function formatExternConstants(constants: List<ExternConstant>, acc: String): String {
+  return match constants {
+    [] => acc,
+    [constant, ...rest] => formatExternConstants(
+      constants: rest,
+      acc: acc + "  " + (if (constant.variable) { produce "variable" } else { produce "constant" })
+        + " " + formatExternForeignName(name: constant.foreign)
+        + " as " + constant.local
+        + ": " + formatType(ty: constant.ty) + "\n",
+    ),
+  }
+}
+
+function formatExternTarget(target: ExternTarget): String {
+  return match target {
+    ExternWeb => "web",
+    ExternPosix => "posix",
+  }
+}
+
+function formatExternCFunctions(
+  functions: List<ExternCFunction>,
+  acc: String,
+): String {
+  return match functions {
+    [] => acc,
+    [foreignFunction, ...rest] => {
+      let ExternCFunction(
+        signature: signature,
+        callKind: callKind,
+        parameters: parameters,
+        returnType: returnType,
+        failure: failure,
+        output: output,
+      ) = foreignFunction
+        let rn = match signature.rename { None => "", Some(name) => " as " + name }
+        let whereBody = formatExternCWhere(
+          parameters: parameters,
+          returnType: returnType,
+          failure: failure,
+          output: output,
+          acc: "",
+        )
+        let head = match callKind {
+          ExternCFixedFunction => "function ",
+          ExternCVariadicFunction => "variadic function ",
+          ExternCMacroFunction => "macro function ",
+        }
+        let piece = "  " + head + formatExternForeignName(name: signature.foreign)
+          + rn + formatGenerics(names: signature.generics)
+          + "(" + formatExternParams(
+            params: signature.params,
+            mappings: parameters,
+            acc: "",
+            first: Yes,
+          ) + "): "
+          + formatType(ty: signature.ret)
+          + (if (whereBody == "") { produce "\n" } else {
+            produce " where {\n" + whereBody + "  }\n"
+          })
+        produce formatExternCFunctions(functions: rest, acc: acc + piece)
+    },
+  }
+}
+
+function formatExternCWhere(
+  parameters: List<ExternCParameter>,
+  returnType: Option<String>,
+  failure: ExternCFailure,
+  output: Option<ExternCPodOutput>,
+  acc: String,
+): String {
+  let withParameters = formatExternCParameters(parameters: parameters, acc: acc)
+  let withReturn = match returnType {
+    None => withParameters,
+    Some(cType) => withParameters + "    return: \"" + util.escapeLiteral(s: cType) + "\"\n",
+  }
+  let withOutput = match output {
+    None => withReturn,
+    Some(pod) => formatExternCPodOutput(output: pod, acc: withReturn),
+  }
+  return match failure {
+    ExternCNoFailure => withOutput,
+    _ => withOutput + "    failure: " + formatExternCFailure(failure: failure) + "(errno)\n",
+  }
+}
+
+function formatExternCPodOutput(output: ExternCPodOutput, acc: String): String {
+  let ExternCPodOutput(
+    cType: cType,
+    maximumBytes: maximumBytes,
+    fields: fields,
+    span: _,
+  ) = output
+  return formatExternCPodFields(
+    fields: fields,
+    acc: acc + "    output: pod(\"" + util.escapeLiteral(s: cType)
+      + "\", maximumBytes: " + util.intToString(n: maximumBytes) + ") {\n",
+  ) + "    }\n"
+}
+
+function formatExternCPodFields(
+  fields: List<ExternCPodField>,
+  acc: String,
+): String {
+  return match fields {
+    [] => acc,
+    [field, ...rest] => {
+      let ExternCPodField(local: local, foreign: foreign, macro: macro, span: _) = field
+      let transform = match macro {
+        None => "",
+        Some(name) => " using \"" + util.escapeLiteral(s: name) + "\"",
+      }
+      produce formatExternCPodFields(
+        fields: rest,
+        acc: acc + "      " + local + ": \"" + util.escapeLiteral(s: foreign)
+          + "\"" + transform + "\n",
+      )
+    },
+  }
+}
+
+function formatExternCParameters(
+  parameters: List<ExternCParameter>,
+  acc: String,
+): String {
+  return match parameters {
+    [] => acc,
+    [parameter, ...rest] => {
+      let ExternCParameter(name: name, passing: passing, span: _) = parameter
+      produce match passing {
+        ExternCBorrowedOpaque => formatExternCParameters(parameters: rest, acc: acc),
+        _ => formatExternCParameters(
+          parameters: rest,
+          acc: acc + "    " + name + ": " + formatExternCPassing(passing: passing) + "\n",
+        ),
+      }
+    },
+  }
+}
+
+function formatExternCPassing(passing: ExternCParameterPassing): String {
+  return match passing {
+    ExternCScalar => "scalar",
+    ExternCBorrowedCString => "borrowedCString",
+    ExternCBorrowedBytes => "borrowedBytes",
+    ExternCBorrowedOpaque => "*",
+  }
+}
+
+function formatExternParams(
+  params: List<Param>,
+  mappings: List<ExternCParameter>,
+  acc: String,
+  first: Pred,
+): String {
+  return match params {
+    [] => acc,
+    [param, ...rest] => {
+      let borrowed = match externFormatPassing(mappings: mappings, name: param.name) {
+        ExternCBorrowedOpaque => "*",
+        _ => "",
+      }
+      let piece = param.name + ": " + borrowed + formatType(ty: param.ty)
+      let next = match first { Yes => piece, No => acc + ", " + piece }
+      produce formatExternParams(
+        params: rest,
+        mappings: mappings,
+        acc: next,
+        first: No,
+      )
+    },
+  }
+}
+
+function externFormatPassing(
+  mappings: List<ExternCParameter>,
+  name: String,
+): ExternCParameterPassing {
+  return match mappings {
+    [] => ExternCScalar,
+    [mapping, ...rest] => if (mapping.name == name) {
+      produce mapping.passing
+    } else {
+      produce externFormatPassing(mappings: rest, name: name)
+    },
+  }
+}
+
+function formatExternCFailure(failure: ExternCFailure): String {
+  return match failure {
+    ExternCNoFailure => "",
+    ExternCNegativeErrno => "negative",
+    ExternCMinusOneErrno => "minusOne",
+    ExternCNonzeroErrno => "nonzero",
+    ExternCNullErrno => "null",
   }
 }
 
@@ -407,11 +907,61 @@ function formatExternFns(fns: List<ExternFn>, acc: String): String {
         None => "",
         Some(n) => " as " + n,
       }
-      let piece = "  function " + f.foreign + rn + formatGenerics(names: f.generics)
+      let piece = "  function " + formatExternForeignName(name: f.foreign)
+        + rn + formatGenerics(names: f.generics)
         + "(" + formatParams(params: f.params)
         + "): " + formatType(ty: f.ret) + "\n"
       produce formatExternFns(fns: rest, acc: acc + piece)
     },
+  }
+}
+
+function formatExternImplementations(
+  implementations: List<ExternImpl>,
+  acc: String,
+): String {
+  return match implementations {
+    [] => acc,
+    [implementation, ...rest] => formatExternImplementations(
+      implementations: rest,
+      acc: acc + "  " + formatExternForeignName(name: implementation.foreign)
+        + (if (implementation.foreign == implementation.local) {
+          produce ""
+        } else {
+          produce " as " + implementation.local
+        }) + "\n",
+    ),
+  }
+}
+
+function formatExternForeignName(name: String): String {
+  return if (externBareName(name: name, at: 0) == Yes) {
+    produce name
+  } else {
+    produce "\"" + util.escapeLiteral(s: name) + "\""
+  }
+}
+
+function externBareName(name: String, at: Int): Pred {
+  if (at >= string.length(of: name)) {
+    return if (at > 0) { produce Yes } else { produce No }
+  }
+  let character = util.charAt(s: name, i: at)
+  let valid = if (character == "_") {
+    produce No
+  } else if (at == 0 && util.isUpperIdent(name: name) == Yes) {
+    produce No
+  } else if (at == 0) {
+    produce util.isIdentStart(ch: character)
+  } else {
+    produce util.isIdentContinue(ch: character)
+  }
+  return match valid {
+    No => No,
+    Yes => externBareName(
+      name: name,
+      at: match at + 1 { Ok(value) => value, Err(_) => string.length(of: name) },
+    ),
   }
 }
 
@@ -626,6 +1176,9 @@ function formatExprAt(e: Expr, indent: String): String {
     },
     EUnary(op: op, operand: operand, span: _) =>
       formatUnaOp(op: op) + formatExprPrec(e: operand, indent: indent, parent: 10),
+    EExternBorrowAtBytes(storage: storage, offset: offset, span: _) => "*"
+      + formatExprPrec(e: storage, indent: indent, parent: 10)
+      + " atBytes " + formatExprPrec(e: offset, indent: indent, parent: 10),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
       produce match fmtPureConditional(thenItems: thenItems, elseItems: elseItems) {
         Some(pure) => formatExprPrec(e: cond, indent: indent, parent: 2) + " ? "
@@ -802,6 +1355,7 @@ function exprPrecedence(e: Expr): Int {
     EMatch(scrut: _, pats: _, guards: _, bodies: _, span: _) => 0,
     ELambda(params: _, body: _, span: _) => 0,
     EUnary(op: _, operand: _, span: _) => 10,
+    EExternBorrowAtBytes(storage: _, offset: _, span: _) => 10,
     ECall(callee: _, argLabels: _, argVals: _, span: _) =>
       if (isNestedUnaryLabeledCall(e: e) == Yes) { produce 1 } else { produce 11 },
     EField(base: _, name: _, span: _) => 11,
@@ -1187,6 +1741,7 @@ function formatUnaOp(op: UnaOp): String {
   return match op {
     UNeg => "-",
     UNot => "!",
+    UBorrow => "*",
   }
 }
 

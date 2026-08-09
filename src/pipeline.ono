@@ -3,13 +3,43 @@
 import "ono:list"
 import "ono:string"
 import "ono:int"
-import "ono:json" as jsonWire
+import "ono:bytes" as bytes
+import { type Bytes } from "ono:bytes"
+import "ono:json_value" as jsonWire
 import "ono:url/percent" as urlPercent
-import { type JsonValue } from "ono:json"
+import "ono:dict" as dict
+import {
+  type Value,
+  JsonArray,
+  JsonBool,
+  JsonInt,
+  JsonObject,
+  JsonString,
+} from "ono:json_value"
 import "posix:io"
-import "posix:fs"
 import "posix:process"
+import {
+  type Argument,
+  BoundedCleanupFailed,
+  Capture,
+  Command,
+  Completed,
+  CompletedWithCleanupErrors,
+  Exited,
+  InheritEnvironment,
+  InheritWorkingDirectory,
+  LegacyCleanupFailed,
+  LimitExceeded,
+  LimitExceededWithCleanupErrors,
+  RunClosedInput,
+  RunRequest,
+  RunResult,
+  Signaled,
+} from "posix:process"
+import { Present, Missing } from "posix:fs"
+import "posix:path" as posixPath
 import "posix:env"
+import "file:./host_fs.ono" as hostFs
 import "file:./util.ono" as util
 import { type Pred, Yes, No } from "file:./util.ono"
 import "file:./diag.ono" as diag
@@ -44,6 +74,9 @@ import {
   DTypeSubset,
   DType,
   DExtern,
+  DExternTarget,
+  ExternWeb,
+  ExternPosix,
   DTest,
   EInt,
   EFloat,
@@ -272,7 +305,10 @@ function buildPathOpts(
   if (checked != 0) {
     return checked
   }
-  let graph = modules.loadGraphForEmit(entryPath: path)
+  let graph = match target {
+    Posix => modules.loadGraphForPosixEmit(entryPath: path),
+    Web => modules.loadGraphForEmit(entryPath: path),
+  }
   if (match list.length(of: graph.diagnostics) {
       Ok(v) => v > 0,
       Err(_) => false,
@@ -358,16 +394,21 @@ export function checkPathBounded(sourcePath: String): Int {
         io.eprint(message: "error: failed to run bounded build precheck: " + e.message)
         produce 2
       },
-      Ok(r) => {
-        if (string.length(of: r.stdout) > 0) {
-          io.print(message: r.stdout)
+      Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+        process: child,
+        errors: errors,
+        operation: "pipeline.checkPathBounded",
+      ),
+      Ok(RunResult(exitCode, stdout, stderr)) => {
+        if (string.length(of: stdout) > 0) {
+          io.print(message: stdout)
         }
-        if (string.length(of: r.stderr) > 0) {
-          io.eprint(message: r.stderr)
+        if (string.length(of: stderr) > 0) {
+          io.eprint(message: stderr)
         }
-        if (r.exitCode == 0) {
+        if (exitCode == 0) {
           produce 0
-        } else if (r.exitCode == 124 || r.exitCode == 137) {
+        } else if (exitCode == 124 || exitCode == 137) {
           io.eprint(message: "error: build precheck exceeded its 120s bound")
           produce 2
         } else {
@@ -423,16 +464,21 @@ export function buildSource(
 }
 
 function ensureDir(dir: String): Int {
-  let run = process.runLegacy(cmd: "mkdir", args: ["-p", dir])
+  let =run = process.runLegacy(cmd: "mkdir", args: ["-p", dir])
   return match run {
     Err(e) => {
       io.eprint(message: "error: mkdir: " + e.message)
       produce 2
     },
-    Ok(r) => if (r.exitCode == 0) {
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "pipeline.ensureDir",
+    ),
+    Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
       produce 0
     } else {
-      io.eprint(message: r.stderr)
+      io.eprint(message: stderr)
       produce 2
     },
   }
@@ -464,7 +510,7 @@ function emitWebGraph(
 }
 
 function copyWebRuntime(runtimeDir: String): Int {
-  let shared = process.runLegacy(
+  let =shared = process.runLegacy(
     cmd: "cp",
     args: [
       modules.libraryPath(relative: "runtime/ono_runtime.mjs"),
@@ -476,15 +522,20 @@ function copyWebRuntime(runtimeDir: String): Int {
       io.eprint(message: "error: copy web runtime: " + e.message)
       produce 2
     },
-    Ok(r) => if (r.exitCode != 0) {
-      io.eprint(message: "error: copy web runtime: " + r.stderr)
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "pipeline.copyWebRuntime.shared",
+    ),
+    Ok(RunResult(exitCode, _, stderr)) => if (exitCode != 0) {
+      io.eprint(message: "error: copy web runtime: " + stderr)
       produce 2
     } else {
       let made = ensureDir(dir: runtimeDir + "/std")
       if (made != 0) {
         produce made
       } else {
-        let std = process.runLegacy(
+        let =std = process.runLegacy(
           cmd: "cp",
           args: [
             "-R",
@@ -497,10 +548,15 @@ function copyWebRuntime(runtimeDir: String): Int {
             io.eprint(message: "error: copy portable web runtime: " + e.message)
             produce 2
           },
-          Ok(sr) => if (sr.exitCode == 0) {
+          Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+            process: child,
+            errors: errors,
+            operation: "pipeline.copyWebRuntime.std",
+          ),
+          Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
             produce 0
           } else {
-            io.eprint(message: "error: copy portable web runtime: " + sr.stderr)
+            io.eprint(message: "error: copy portable web runtime: " + stderr)
             produce 2
           },
         }
@@ -522,46 +578,56 @@ function emitWebGraphGo(
       produce code
     },
     [m, ...rest] => {
-      let layout = jsLayout(path: m.path, outDir: outDir)
-      let made = ensureDir(dir: layout.dir)
-      if (made != 0) {
-        produce made
-      } else {
-        let copiedShims = copyExternShims(
-          decls: m.module.decls,
-          sourcePath: m.path,
-          outputDir: layout.dir,
+      if (m.emitSource == No) {
+        produce emitWebGraphGo(
+          mods: rest,
+          allMods: allMods,
+          outDir: outDir,
+          entryPath: entryPath,
+          code: code,
         )
-        if (copiedShims != 0) {
-          produce copiedShims
+      } else {
+        let layout = jsLayout(path: m.path, outDir: outDir)
+        let made = ensureDir(dir: layout.dir)
+        if (made != 0) {
+          produce made
         } else {
-          let body = emitJs.emitModuleWithImports(
-            module: m.module,
+          let copiedShims = copyExternShims(
+            decls: m.module.decls,
             sourcePath: m.path,
-            runtimePrefix: layout.runtimePrefix,
-            stdPrefix: layout.stdPrefix,
-            functions: modules.importedFunctionsFor(
-              imports: m.module.imports,
-              fromPath: m.path,
-              loaded: allMods,
-            ),
+            outputDir: layout.dir,
           )
-          let w = fs.writeText(path: layout.file, contents: body)
-          produce match w {
-            Err(e) => {
-              io.eprint(message: "error: " + e.message)
-              produce 2
-            },
-            Ok(_) => {
-              io.print(message: layout.file + ": emitted")
-              produce emitWebGraphGo(
-                mods: rest,
-                allMods: allMods,
-                outDir: outDir,
-                entryPath: entryPath,
-                code: code,
-              )
-            },
+          if (copiedShims != 0) {
+            produce copiedShims
+          } else {
+            let body = emitJs.emitModuleWithImports(
+              module: m.module,
+              sourcePath: m.path,
+              runtimePrefix: layout.runtimePrefix,
+              stdPrefix: layout.stdPrefix,
+              functions: modules.importedFunctionsFor(
+                imports: m.module.imports,
+                fromPath: m.path,
+                loaded: allMods,
+              ),
+            )
+            let w = hostFs.writeText(file: layout.file, contents: body)
+            produce match w {
+              Err(e) => {
+                io.eprint(message: "error: " + e.message)
+                produce 2
+              },
+              Ok(_) => {
+                io.print(message: layout.file + ": emitted")
+                produce emitWebGraphGo(
+                  mods: rest,
+                  allMods: allMods,
+                  outDir: outDir,
+                  entryPath: entryPath,
+                  code: code,
+                )
+              },
+            }
           }
         }
       }
@@ -610,44 +676,74 @@ function copyExternShims(
   return match decls {
     [] => 0,
     [decl, ...rest] => match decl {
-      DExtern(path: path, fns: _, span: _) => if (
-        util.startsWith(s: path, prefix: "./") == Yes
-          || util.startsWith(s: path, prefix: "rt:ono/") == Yes
-      ) {
-        let relative = if (util.startsWith(s: path, prefix: "rt:ono/") == Yes) {
-          let name = string.slice(of: path, from: 7, to: string.length(of: path))
-          produce name + "_shim.mjs"
-        } else {
-          produce string.slice(of: path, from: 2, to: string.length(of: path))
-        }
-        let source = modules.dirOf(path: sourcePath) + "/" + relative
-        let target = outputDir + "/" + relative
-        let made = ensureDir(dir: parentDir(path: target))
-        if (made != 0) {
-          produce made
-        } else {
-          produce match process.runLegacy(cmd: "cp", args: [source, target]) {
-            Err(e) => {
-              io.eprint(message: "error: copy extern shim " + source + ": " + e.message)
-              produce 2
-            },
-            Ok(r) => if (r.exitCode == 0) {
-              produce copyExternShims(
-                decls: rest,
-                sourcePath: sourcePath,
-                outputDir: outputDir,
-              )
-            } else {
-              io.eprint(message: "error: copy extern shim " + source + ": " + r.stderr)
-              produce 2
-            },
-          }
-        }
-      } else {
-        produce copyExternShims(decls: rest, sourcePath: sourcePath, outputDir: outputDir)
+      DExtern(path: path, fns: _, span: _) => copyExternShim(
+        path: path,
+        rest: rest,
+        sourcePath: sourcePath,
+        outputDir: outputDir,
+      ),
+      DExternTarget(path: path, target: target, body: _, span: _) => match target {
+        ExternWeb => copyExternShim(
+          path: path,
+          rest: rest,
+          sourcePath: sourcePath,
+          outputDir: outputDir,
+        ),
+        ExternPosix => copyExternShims(
+          decls: rest,
+          sourcePath: sourcePath,
+          outputDir: outputDir,
+        ),
       },
       _ => copyExternShims(decls: rest, sourcePath: sourcePath, outputDir: outputDir),
     },
+  }
+}
+
+function copyExternShim(
+  path: String,
+  rest: List<Decl>,
+  sourcePath: String,
+  outputDir: String,
+): Int {
+  if (util.startsWith(s: path, prefix: "./") == Yes
+    || util.startsWith(s: path, prefix: "rt:ono/") == Yes) {
+    let relative = if (util.startsWith(s: path, prefix: "rt:ono/") == Yes) {
+      let name = string.slice(of: path, from: 7, to: string.length(of: path))
+      produce name + "_shim.mjs"
+    } else {
+      produce string.slice(of: path, from: 2, to: string.length(of: path))
+    }
+    let source = modules.dirOf(path: sourcePath) + "/" + relative
+    let target = outputDir + "/" + relative
+    let made = ensureDir(dir: parentDir(path: target))
+    if (made != 0) {
+      return made
+    } else {
+      return match process.runLegacy(cmd: "cp", args: [source, target]) {
+        Err(e) => {
+          io.eprint(message: "error: copy extern shim " + source + ": " + e.message)
+          produce 2
+        },
+        Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+          process: child,
+          errors: errors,
+          operation: "pipeline.copyExternShim",
+        ),
+        Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
+          produce copyExternShims(
+            decls: rest,
+            sourcePath: sourcePath,
+            outputDir: outputDir,
+          )
+        } else {
+          io.eprint(message: "error: copy extern shim " + source + ": " + stderr)
+          produce 2
+        },
+      }
+    }
+  } else {
+    return copyExternShims(decls: rest, sourcePath: sourcePath, outputDir: outputDir)
   }
 }
 
@@ -737,16 +833,20 @@ function emitLlvmGraph(
 ): Int {
   let stem = modules.pathStem(path: entryPath)
   let llFile = outDir + "/" + stem + ".ll"
+  let externCFile = outDir + "/" + stem + ".extern.c"
   let binFile = outDir + "/" + stem
   let body = emitLlvm.emitProgram(mods: mods, entryPath: entryPath)
+  let externC = emitLlvm.emitPosixExternAdapters(mods: mods)
   if (util.startsWith(s: body, prefix: "; ERROR:") == Yes) {
     io.eprint(message: body)
     return 2
   } else {
     return emitLlvmGraphWrite(
       llFile: llFile,
+      externCFile: externCFile,
       binFile: binFile,
       body: body,
+      externC: externC,
       outDir: outDir,
       quiet: quiet,
     )
@@ -755,7 +855,7 @@ function emitLlvmGraph(
 
 /// Clang argv including `-target` from `ONO_TARGET_TRIPLE` (default arm64 Darwin).
 /// Must match `emit_llvm.hostTargetTriple` so IR triple and object arch agree.
-function clangLinkArgs(llFile: String, binFile: String): List<String> {
+function clangLinkArgs(llFile: String, externCFile: String, binFile: String): List<String> {
   let triple = match env.get(name: "ONO_TARGET_TRIPLE") {
     None => "arm64-apple-macosx14.0.0",
     Some(t) => if (string.length(of: t) > 0) {
@@ -767,49 +867,269 @@ function clangLinkArgs(llFile: String, binFile: String): List<String> {
   return [
     "-O2",
     "-DONO_OFFSET_LIST_VIEWS=1",
+    "-ffunction-sections",
+    "-fdata-sections",
     "-target",
     triple,
     "-Wno-override-module",
+    "-Wl,-dead_strip",
     "-o",
     binFile,
     llFile,
-    modules.libraryPath(relative: "llvm_rt/src/ono_rt.c"),
+    externCFile,
     "-I",
-    modules.libraryPath(relative: "llvm_rt/include"),
+    ".",
     "-lpthread",
     "-lm",
   ]
 }
 
+type LlvmOptResolution =
+  | LlvmOptResolved(path: String)
+  | LlvmOptUnavailable(message: String)
+
+/// Resolve the LLVM verifier to one exact executable path. PATH lookup is not
+/// used here: verifying the emitted module is a required compiler phase, so
+/// the selected LLVM installation must be reproducible and visible in build
+/// diagnostics. Nonstandard toolchains select their verifier explicitly with
+/// `ONO_OPT_BIN`.
+function resolveLlvmOpt(unused: Int): LlvmOptResolution {
+  if (unused != 0) {
+    return LlvmOptUnavailable(message: "LLVM verifier resolution invariant")
+  }
+  return match env.get(name: "ONO_OPT_BIN") {
+    Some(configured) => if (string.length(of: configured) == 0) {
+      produce LlvmOptUnavailable(message: "ONO_OPT_BIN is set but empty")
+    } else {
+      produce requireConfiguredLlvmOpt(path: configured)
+    },
+    None => findDefaultLlvmOpt(candidates: [
+      "/opt/homebrew/opt/llvm/bin/opt",
+      "/usr/local/opt/llvm/bin/opt",
+      "/usr/bin/opt",
+      "/usr/local/bin/opt",
+    ]),
+  }
+}
+
+function requireConfiguredLlvmOpt(path: String): LlvmOptResolution {
+  return match hostFs.presence(file: path) {
+    Err(error) => LlvmOptUnavailable(
+      message: "cannot inspect LLVM verifier `" + path + "`: " + error.message,
+    ),
+    Ok(Missing) => LlvmOptUnavailable(message: "ONO_OPT_BIN does not exist: " + path),
+    Ok(Present) => LlvmOptResolved(path: path),
+  }
+}
+
+function findDefaultLlvmOpt(candidates: List<String>): LlvmOptResolution {
+  return match candidates {
+    [] => LlvmOptUnavailable(
+      message: "LLVM opt was not found in a configured default location; set ONO_OPT_BIN to its exact path",
+    ),
+    [candidate, ...rest] => match hostFs.presence(file: candidate) {
+      Err(error) => LlvmOptUnavailable(
+        message: "cannot inspect LLVM verifier `" + candidate + "`: " + error.message,
+      ),
+      Ok(Present) => LlvmOptResolved(path: candidate),
+      Ok(Missing) => findDefaultLlvmOpt(candidates: rest),
+    },
+  }
+}
+
+type VerifierArgumentsError = VerifierArgumentsError(message: String)
+
+function llvmVerifierArguments(
+  values: List<String>,
+  acc: List<Argument>,
+): Result<List<Argument>, VerifierArgumentsError> {
+  return match values {
+    [] => Ok(list.reverse(of: acc)),
+    [value, ...rest] => match process.argument(value: value) {
+      Err(error) => Err(VerifierArgumentsError(
+        message: "invalid LLVM verifier argument `" + value + "`: " + error.message,
+      )),
+      Ok(argument) => llvmVerifierArguments(
+        values: rest,
+        acc: list.prepend(item: argument, onto: acc),
+      ),
+    },
+  }
+}
+
+function verifierOutput(contents: Bytes): String {
+  return match bytes.toUtf8(of: contents) {
+    Some(text) => text,
+    None => "<LLVM verifier emitted non-UTF-8 diagnostics ("
+      + int.toString(of: bytes.length(of: contents)) + " bytes)>",
+  }
+}
+
+/// Run LLVM's verifier with explicit time and output bounds. A nonzero result
+/// is returned directly to `emitLlvmGraphWrite`; the Clang branch is therefore
+/// unreachable for malformed IR, verifier crashes, missing tools, and resource
+/// limit failures alike.
+function verifyLlvmFile(llFile: String): Int {
+  return match resolveLlvmOpt(unused: 0) {
+    LlvmOptUnavailable(message) => {
+      io.eprint(message: "error: " + message)
+      produce 2
+    },
+    LlvmOptResolved(opt) => match posixPath.fromString(value: opt) {
+      Err(error) => {
+        io.eprint(message: "error: invalid LLVM verifier path `" + opt + "`: " + error.message)
+        produce 2
+      },
+      Ok(optPath) => match llvmVerifierArguments(
+        values: ["-passes=verify", "-disable-output", llFile],
+        acc: [],
+      ) {
+        Err(VerifierArgumentsError(message)) => {
+          io.eprint(message: "error: " + message)
+          produce 2
+        },
+        Ok(arguments) => match process.runTimeout(milliseconds: 30000) {
+          Err(error) => {
+            io.eprint(message: "error: invalid LLVM verifier timeout: " + error.message)
+            produce 2
+          },
+          Ok(timeout) => match process.outputLimit(bytes: 1048576) {
+            Err(error) => {
+              io.eprint(message: "error: invalid LLVM verifier output limit: " + error.message)
+              produce 2
+            },
+            Ok(limit) => match process.run(request: RunRequest(
+              command: Command(
+                program: process.executable(path: optPath),
+                arguments: arguments,
+              ),
+              environment: InheritEnvironment,
+              workingDirectory: InheritWorkingDirectory,
+              input: RunClosedInput,
+              timeout: timeout,
+              stdoutLimit: limit,
+              stderrLimit: limit,
+            )) {
+              Err(error) => {
+                io.eprint(message: "error: LLVM verifier spawn: " + error.message)
+                produce 2
+              },
+              Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+                process: child,
+                errors: errors,
+                operation: "pipeline.verifyLlvmFile",
+              ),
+              Ok(CompletedWithCleanupErrors(Capture(status, stdout, stderr), errors)) => {
+                io.eprint(
+                  message: "error: LLVM verifier cleanup failed: " + inspect(errors)
+                    + "; status=" + inspect(status)
+                    + "; stdout=" + verifierOutput(contents: stdout)
+                    + "; stderr=" + verifierOutput(contents: stderr),
+                )
+                produce 2
+              },
+              Ok(LimitExceededWithCleanupErrors(limitKind, stdout, stderr, errors)) => {
+                io.eprint(
+                  message: "error: LLVM verifier exceeded " + inspect(limitKind)
+                    + " and cleanup failed: " + inspect(errors)
+                    + "; stdout=" + verifierOutput(contents: stdout)
+                    + "; stderr=" + verifierOutput(contents: stderr),
+                )
+                produce 2
+              },
+              Ok(LimitExceeded(limitKind, stdout, stderr)) => {
+                io.eprint(
+                  message: "error: LLVM verifier exceeded " + inspect(limitKind)
+                    + "; stdout=" + verifierOutput(contents: stdout)
+                    + "; stderr=" + verifierOutput(contents: stderr),
+                )
+                produce 2
+              },
+              Ok(Completed(Capture(Exited(0), _, _))) => 0,
+              Ok(Completed(Capture(Exited(code), stdout, stderr))) => {
+                io.eprint(
+                  message: "error: LLVM verifier rejected `" + llFile + "` (exit "
+                    + int.toString(of: code) + ")"
+                    + "; stdout=" + verifierOutput(contents: stdout)
+                    + "; stderr=" + verifierOutput(contents: stderr),
+                )
+                produce 2
+              },
+              Ok(Completed(Capture(Signaled(signal), stdout, stderr))) => {
+                io.eprint(
+                  message: "error: LLVM verifier was terminated by signal "
+                    + int.toString(of: signal)
+                    + "; stdout=" + verifierOutput(contents: stdout)
+                    + "; stderr=" + verifierOutput(contents: stderr),
+                )
+                produce 2
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
 function emitLlvmGraphWrite(
   llFile: String,
+  externCFile: String,
   binFile: String,
   body: String,
+  externC: String,
   outDir: String,
   quiet: Pred,
 ): Int {
-  let w = fs.writeText(path: llFile, contents: body)
+  let w = hostFs.writeText(file: llFile, contents: body)
   return match w {
     Err(e) => {
       io.eprint(message: "error: " + e.message)
       produce 2
     },
-    Ok(_) => {
-      // clang + lib/llvm_rt C runtime (same as host LLVM backend)
+    Ok(_) => if (verifyLlvmFile(llFile: llFile) != 0) {
+      produce 2
+    } else {
+      produce match hostFs.writeText(file: externCFile, contents: externC) {
+      Err(e) => {
+        io.eprint(message: "error: " + e.message)
+        produce 2
+      },
+      Ok(_) => {
+      // The compiler emits the whole runtime in LLVM IR. Clang links only that
+      // IR, its generated exact POSIX adapters, and explicitly named system
+      // libraries; there is no handwritten runtime object.
       // -O2: recursive frontend frames under -O0 smash stack locals (gen2 lex
       // corrupts source). Optimize so selfhost can rebuild itself.
       // Always pass -target matching IR triple (ONO_TARGET_TRIPLE) so a non-default
       // triple produces a real cross binary, not host-arch Mach-O with a fake triple.
-      let run = process.runLegacy(
-        cmd: "clang",
-        args: clangLinkArgs(llFile: llFile, binFile: binFile),
+      let clang = match env.get(name: "ONO_CLANG_BIN") {
+        Some(configured) => configured,
+        None => "clang",
+      }
+      if (string.length(of: clang) == 0) {
+        io.eprint(message: "error: ONO_CLANG_BIN is set but empty")
+        produce 2
+      } else {
+      let =run = process.runLegacy(
+        cmd: clang,
+        args: clangLinkArgs(
+          llFile: llFile,
+          externCFile: externCFile,
+          binFile: binFile,
+        ),
       )
       produce match run {
         Err(e) => {
           io.eprint(message: "error: clang spawn: " + e.message)
           produce 2
         },
-        Ok(r) => if (r.exitCode == 0) {
+        Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+          process: child,
+          errors: errors,
+          operation: "pipeline.emitLlvmGraphWrite.clang",
+        ),
+        Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
           if (quiet == No) {
             io.print(message: binFile + ": POSIX binary")
             io.print(message: "build: posix (llvm) → " + outDir)
@@ -818,9 +1138,12 @@ function emitLlvmGraphWrite(
             produce 0
           }
         } else {
-          io.eprint(message: r.stderr)
+          io.eprint(message: stderr)
           produce 2
         },
+      }
+      }
+      },
       }
     },
   }
@@ -867,7 +1190,7 @@ export function lspStateStep(body: String, seed: Int, state: LspState): LspState
   } else {
     produce body
   }
-  return match jsonWire.parse(of: jsonText) {
+  return match jsonWire.parse(source: jsonText) {
     Err(e) => LspStateStep(
       reply: frame(body: "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":"
         + jsonStringLiteral(s: "parse error: " + e.message) + "}}"),
@@ -924,7 +1247,7 @@ function afterHeadersGo(s: String, i: Int): String {
 }
 
 function lspDispatchJson(
-  root: JsonValue,
+  root: Value,
   jsonText: String,
   seed: Int,
   state: LspState,
@@ -1158,6 +1481,11 @@ function lspAnalyzeSource(
               fromPath: path,
               loaded: lspLoaded,
             ),
+            externTypes: modules.importedExternTypesFor(
+              imports: parsed.module.imports,
+              fromPath: path,
+              loaded: lspLoaded,
+            ),
           )
           let report = match checked.diagnostics {
             [] => "",
@@ -1196,7 +1524,7 @@ function lspLoadedModules(
         produce match analysis.module {
           None => acc,
           Some(module) => list.append(
-            item: LoadedModule(path: path, source: source, module: module),
+            item: LoadedModule(path: path, source: source, module: module, emitSource: Yes),
             onto: acc,
           ),
         }
@@ -1334,6 +1662,7 @@ function lspDeclSymbols(decls: List<Decl>, source: String, acc: String): String 
         DTest(name: name, body: _, span: span) =>
           lspSymbolJson(name: "test \"" + name + "\"", kind: 6, span: span, source: source),
         DExtern(path: _, fns: _, span: _) => "",
+        DExternTarget(path: _, target: _, body: _, span: _) => "",
       }
       let next = if (piece == "") {
         produce acc
@@ -1437,11 +1766,11 @@ function lspRangeJson(source: String, start: Int, end: Int): String {
   let b = diag.lineCol(source: source, offset: end)
   return "{\"start\":{\"line\":" + util.intToString(n: lspZeroBased(n: a.line))
     + ",\"character\":" + util.intToString(
-      n: string.utf16ColumnAtUtf8Offset(text: source, byteOffset: start),
+      n: string.utf16ColumnAtCodePointOffset(text: source, codePointOffset: start),
     )
     + "},\"end\":{\"line\":" + util.intToString(n: lspZeroBased(n: b.line))
     + ",\"character\":" + util.intToString(
-      n: string.utf16ColumnAtUtf8Offset(text: source, byteOffset: end),
+      n: string.utf16ColumnAtCodePointOffset(text: source, codePointOffset: end),
     ) + "}}"
 }
 
@@ -1688,8 +2017,11 @@ function lspModuleFileTarget(
   } else {
     return match lspModuleFileTargetOpen(state: state, path: path, binder: binder) {
       Some(target) => Some(target),
-      None => match fs.readText(path: path) {
-        Err(_) => None,
+      None => match hostFs.readText(file: path, maximumBytes: 16777216) {
+        Err(error) => {
+          io.eprint(message: "error: LSP cannot read " + path + ": " + error.message)
+          produce None
+        },
         Ok(source) => Some(LspDefinitionTarget(
           uri: "file://" + path,
           source: source,
@@ -2028,8 +2360,11 @@ function lspDefinitionInModulePath(
   } else {
     return match lspDefinitionOpenPath(state: state, path: path, name: name) {
       Some(target) => Some(target),
-      None => match fs.readText(path: path) {
-        Err(_) => None,
+      None => match hostFs.readText(file: path, maximumBytes: 16777216) {
+        Err(error) => {
+          io.eprint(message: "error: LSP cannot read " + path + ": " + error.message)
+          produce None
+        },
         Ok(source) => {
           let analysis = checkSource(path: path, source: source)
           produce match analysis.module {
@@ -3550,8 +3885,11 @@ function lspModuleExportCompletions(
   } else {
     return match lspCompletionOpenPath(state: state, path: sourcePath) {
       Some(items) => items,
-      None => match fs.readText(path: sourcePath) {
-        Err(_) => "",
+      None => match hostFs.readText(file: sourcePath, maximumBytes: 16777216) {
+        Err(error) => {
+          io.eprint(message: "error: LSP cannot read " + sourcePath + ": " + error.message)
+          produce ""
+        },
         Ok(source) => match checkSource(path: sourcePath, source: source).module {
           None => "",
           Some(module) => lspCompletionExportDecls(decls: module.decls, acc: ""),
@@ -3878,6 +4216,7 @@ function lspCompletionDecls(decls: List<Decl>, acc: String): String {
         DType(name: name, linear: _, generics: _, ctors: _, exported: _, span: _) =>
           "{\"label\":" + jsonStringLiteral(s: name) + ",\"kind\":7}",
         DExtern(path: _, fns: _, span: _) => "",
+        DExternTarget(path: _, target: _, body: _, span: _) => "",
         DTest(name: _, body: _, span: _) => "",
       }
       let next = if (piece == "") {
@@ -3980,8 +4319,11 @@ function lspSignatureInModulePath(
   } else {
     return match lspSignatureOpenPath(state: state, path: path, name: name) {
       Some(signature) => Some(signature),
-      None => match fs.readText(path: path) {
-        Err(_) => None,
+      None => match hostFs.readText(file: path, maximumBytes: 16777216) {
+        Err(error) => {
+          io.eprint(message: "error: LSP cannot read " + path + ": " + error.message)
+          produce None
+        },
         Ok(source) => match checkSource(path: path, source: source).module {
           None => None,
           Some(module) => lspFindSignature(name: name, decls: module.decls),
@@ -4642,6 +4984,7 @@ function lspSemanticDeclKind(name: String, decls: List<Decl>): Option<Int> {
             produce lspCtorSemanticKind(name: name, ctors: ctors)
           },
         DExtern(path: _, fns: _, span: _) => None,
+        DExternTarget(path: _, target: _, body: _, span: _) => None,
         DTest(name: _, body: _, span: _) => None,
       }
       produce match found {
@@ -4762,13 +5105,13 @@ function lspSemanticAdd(
   let startPos = diag.lineCol(source: source, offset: start)
   let endPos = diag.lineCol(source: source, offset: end)
   let line = lspZeroBased(n: startPos.line)
-  let startCharacter = string.utf16ColumnAtUtf8Offset(
+  let startCharacter = string.utf16ColumnAtCodePointOffset(
     text: source,
-    byteOffset: start,
+    codePointOffset: start,
   )
-  let endCharacter = string.utf16ColumnAtUtf8Offset(
+  let endCharacter = string.utf16ColumnAtCodePointOffset(
     text: source,
-    byteOffset: end,
+    codePointOffset: end,
   )
   let length = if (startPos.line == endPos.line) {
     produce match endCharacter - startCharacter { Ok(v) => v, Err(_) => 0 }
@@ -5228,9 +5571,12 @@ function lspSourceForJson(json: String, state: LspState): String {
         produce if (path == "") {
           produce ""
         } else {
-          produce match fs.readText(path: path) {
+          produce match hostFs.readText(file: path, maximumBytes: 16777216) {
             Ok(s) => s,
-            Err(_) => "",
+            Err(error) => {
+              io.eprint(message: "error: LSP cannot read " + path + ": " + error.message)
+              produce ""
+            },
           }
         }
       },
@@ -5334,6 +5680,7 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
           name: name,
           fns: fns,
         ),
+        DExternTarget(path: _, target: _, body: _, span: _) => None,
       }
       produce match found {
         Some(info) => Some(info),
@@ -5406,6 +5753,7 @@ function lspFindExportDecl(
         ) => exported,
         DType(name: _, linear: _, generics: _, ctors: _, exported: exported, span: _) => exported,
         DExtern(path: _, fns: _, span: _) => true,
+        DExternTarget(path: _, target: _, body: _, span: _) => false,
         DTest(name: _, body: _, span: _) => false,
       }
       let found = if (exportedDecl) {
@@ -5522,7 +5870,7 @@ function lspParams(params: List<Param>, acc: String, first: Pred): String {
 }
 
 function extractJsonInt(json: String, key: String): Int {
-  return match jsonWire.parse(of: json) {
+  return match jsonWire.parse(source: json) {
     Err(_) => 0,
     Ok(root) => match key {
       "line" => jsonIntAt(root: root, path: ["params", "position", "line"]),
@@ -5534,22 +5882,19 @@ function extractJsonInt(json: String, key: String): Int {
 }
 
 function jsonIntPath(json: String, path: List<String>): Int {
-  return match jsonWire.parse(of: json) {
+  return match jsonWire.parse(source: json) {
     Err(_) => 0,
     Ok(root) => jsonIntAt(root: root, path: path),
   }
 }
 
 function jsonPredPath(json: String, path: List<String>): Pred {
-  return match jsonWire.parse(of: json) {
+  return match jsonWire.parse(source: json) {
     Err(_) => No,
     Ok(root) => match jsonAt(root: root, path: path) {
       None => No,
-      Some(value) => if (jsonWire.stringify(of: value) == "true") {
-        produce Yes
-      } else {
-        produce No
-      },
+      Some(JsonBool(true)) => Yes,
+      Some(_) => No,
     },
   }
 }
@@ -5823,9 +6168,10 @@ function escapeJson(s: String, acc: String): String {
 }
 
 /// Extract the LSP fields used by the server from one structurally parsed
-/// message. The C JSON parser decodes strings in linear time.
+/// message. The Ono JSON parser scans UTF-8 bytes and decodes strings through
+/// the bounded text builder in linear time.
 function extractJsonString(json: String, key: String): String {
-  return match jsonWire.parse(of: json) {
+  return match jsonWire.parse(source: json) {
     Err(_) => "",
     Ok(root) => if (key == "method") {
       produce jsonStringAt(root: root, path: ["method"])
@@ -5846,56 +6192,57 @@ function extractJsonString(json: String, key: String): String {
   }
 }
 
-function jsonAt(root: JsonValue, path: List<String>): Option<JsonValue> {
+function jsonAt(root: Value, path: List<String>): Option<Value> {
   return match path {
     [] => Some(root),
-    [key, ...rest] => match jsonWire.get(of: root, key: key) {
-      None => None,
-      Some(value) => jsonAt(root: value, path: rest),
+    [key, ...rest] => match root {
+      JsonObject(fields) => match dict.get(dict: fields, key: key) {
+        None => None,
+        Some(value) => jsonAt(root: value, path: rest),
+      },
+      _ => None,
     },
   }
 }
 
-function jsonStringAt(root: JsonValue, path: List<String>): String {
+function jsonStringAt(root: Value, path: List<String>): String {
   return match jsonAt(root: root, path: path) {
     None => "",
-    Some(value) => match jsonWire.asString(of: value) { None => "", Some(text) => text },
+    Some(JsonString(text)) => text,
+    Some(_) => "",
   }
 }
 
-function jsonIntAt(root: JsonValue, path: List<String>): Int {
+function jsonIntAt(root: Value, path: List<String>): Int {
   return match jsonAt(root: root, path: path) {
     None => 0,
-    Some(value) => match jsonWire.asInt(of: value) { None => 0, Some(number) => number },
+    Some(JsonInt(number)) => number,
+    Some(_) => 0,
   }
 }
 
-function jsonLastChangeText(root: JsonValue): String {
+function jsonLastChangeText(root: Value): String {
   return match jsonAt(root: root, path: ["params", "contentChanges"]) {
     None => "",
-    Some(value) => match jsonWire.asList(of: value) {
-      None => "",
-      Some(changes) => match list.last(of: changes) {
+    Some(JsonArray(changes)) => match list.last(of: changes) {
         None => "",
         Some(change) => jsonStringAt(root: change, path: ["text"]),
-      },
     },
+    Some(_) => "",
   }
 }
 
-function jsonLastChangeHasRange(root: JsonValue): Pred {
+function jsonLastChangeHasRange(root: Value): Pred {
   return match jsonAt(root: root, path: ["params", "contentChanges"]) {
     None => No,
-    Some(value) => match jsonWire.asList(of: value) {
-      None => No,
-      Some(changes) => match list.last(of: changes) {
+    Some(JsonArray(changes)) => match list.last(of: changes) {
         None => No,
         Some(change) => match jsonAt(root: change, path: ["range"]) {
           None => No,
           Some(_) => Yes,
         },
-      },
     },
+    Some(_) => No,
   }
 }
 
@@ -5907,16 +6254,19 @@ function lspLogMessage(severity: Int, message: String): String {
 
 /// Preserve numeric or string JSON-RPC ids exactly. Empty means notification.
 function extractJsonId(json: String): String {
-  return match jsonWire.parse(of: json) {
+  return match jsonWire.parse(source: json) {
     Err(_) => "",
     Ok(root) => jsonId(root: root),
   }
 }
 
-function jsonId(root: JsonValue): String {
-  return match jsonWire.get(of: root, key: "id") {
+function jsonId(root: Value): String {
+  return match jsonAt(root: root, path: ["id"]) {
     None => "",
-    Some(id) => jsonWire.stringify(of: id),
+    Some(id) => match jsonWire.stringify(value: id) {
+      Ok(text) => text,
+      Err(_) => "",
+    },
   }
 }
 

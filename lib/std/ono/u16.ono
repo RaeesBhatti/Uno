@@ -1,77 +1,109 @@
-// ono:u16 — protocol methods for language type `U16` (R-OP-OVERLOAD / R-TOBOOL / R-TEMPLATE-TOSTRING).
-// Implementations are host shims; operators desugar to these exports.
+// ono:u16 — checked protocol methods for the language type `U16`.
 
-import { type OutOfRange } from "ono:core"
+import { OutOfRange } from "ono:core"
+import "file:./fixed_int_kernel.ono" as fixed
 
-extern "./u16_shim.mjs" {
-  function add as rawAdd(left: U16, right: U16): Result<U16, ArithError>
-  function sub as rawSub(left: U16, right: U16): Result<U16, ArithError>
-  function mul as rawMul(left: U16, right: U16): Result<U16, ArithError>
-  function div as rawDiv(left: U16, right: U16): Result<U16, ArithError>
-  function rem as rawRem(left: U16, right: U16): Result<U16, ArithError>
-  function neg as rawNeg(of: U16): Result<U16, ArithError>
-  function eq as rawEq(left: U16, right: U16): Bool
-  function lt as rawLt(left: U16, right: U16): Bool
-  function le as rawLe(left: U16, right: U16): Bool
-  function gt as rawGt(left: U16, right: U16): Bool
-  function ge as rawGe(left: U16, right: U16): Bool
-  function fromInt as rawFromInt(of: Int): Result<U16, OutOfRange>
-  function toInt as rawToInt(of: U16): Int
-  function toString as rawToString(of: U16): String
+extern "rt:ono/fixed_int" {
+  function narrow as narrowUnchecked(of: Int): U16
+  function widen as widenToInt(of: U16): Int
 }
 
 export function add(left: U16, right: U16): Result<U16, ArithError> {
-  return rawAdd(left, right)
+  let value = try fixed.unsignedAdd(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+    maximum: 65535,
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function sub(left: U16, right: U16): Result<U16, ArithError> {
-  return rawSub(left, right)
+  let value = try fixed.unsignedSub(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function mul(left: U16, right: U16): Result<U16, ArithError> {
-  return rawMul(left, right)
+  let value = try fixed.unsignedMul(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+    maximum: 65535,
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function div(left: U16, right: U16): Result<U16, ArithError> {
-  return rawDiv(left, right)
+  let value = try fixed.unsignedDiv(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function rem(left: U16, right: U16): Result<U16, ArithError> {
-  return rawRem(left, right)
+  let value = try fixed.unsignedRem(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function neg(of: U16): Result<U16, ArithError> {
-  return rawNeg(of)
+  let value = try fixed.unsignedNeg(of: widenToInt(of: of))
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function eq(left: U16, right: U16): Bool {
-  return rawEq(left, right)
+  return widenToInt(of: left) == widenToInt(of: right)
 }
 
 export function lt(left: U16, right: U16): Bool {
-  return rawLt(left, right)
+  return widenToInt(of: left) < widenToInt(of: right)
 }
 
 export function le(left: U16, right: U16): Bool {
-  return rawLe(left, right)
+  return widenToInt(of: left) <= widenToInt(of: right)
 }
 
 export function gt(left: U16, right: U16): Bool {
-  return rawGt(left, right)
+  return widenToInt(of: left) > widenToInt(of: right)
 }
 
 export function ge(left: U16, right: U16): Bool {
-  return rawGe(left, right)
+  return widenToInt(of: left) >= widenToInt(of: right)
 }
 
 export function fromInt(of: Int): Result<U16, OutOfRange> {
-  return rawFromInt(of)
+  if (of < 0 || of > 65535) {
+    return Err(OutOfRange)
+  }
+
+  return Ok(narrowUnchecked(of: of))
 }
 
 export function toInt(of: U16): Int {
-  return rawToInt(of)
+  return widenToInt(of: of)
 }
 
 export function toString(of: U16): String {
-  return rawToString(of)
+  return fixed.decimalString(of: widenToInt(of: of))
+}
+
+extern "./u16_shim.mjs" for web implements {
+  add as add
+  sub as sub
+  mul as mul
+  div as div
+  rem as rem
+  neg as neg
+  eq as eq
+  lt as lt
+  le as le
+  gt as gt
+  ge as ge
+  fromInt as fromInt
+  toInt as toInt
+  toString as toString
 }

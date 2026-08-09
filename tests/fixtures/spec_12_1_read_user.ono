@@ -1,14 +1,18 @@
-import "ono:decode"
 import "ono:json"
+import "ono:codec"
+import "ono:schema"
 import { type DecodeError } from "ono:core"
-import { type JsonValue } from "ono:json"
+import { type Schema } from "ono:schema"
 
-type User = User(id: Int, name: String, email: Option<String>)
+type User =
+  | User(id: Int, name: String, email: Option<String>)
 
-function readUser(wire: JsonValue): Result<User, DecodeError> {
-  let decodeUser = decode.shape(
-    of: User,
-    fields: { id: decode.int, name: decode.string, email: decode.option(of: decode.string) },
-  )
-  return wire |> decode.parse(using: decodeUser)
+let user: Schema<User> = schema.shape(
+  { id: schema.required(values: schema.int), name: schema.required(values: schema.string), email: schema.optional(values: schema.string) },
+)
+
+let userJson = json.codec(using: user)
+
+function readUser(wire: String): Result<User, DecodeError> {
+  return codec.decode(input: wire, using: userJson)
 }

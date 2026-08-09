@@ -36,9 +36,10 @@ ADTs including two-nullary sums are allowed as results. Normative companion:
 `docs/type-system.md`.*
 
 *Changes from 0.8, in brief: **`Dynamic` is removed.** Opacity is abstract types
-(§3.4) and ADTs only. Wire data is `JsonValue` + decoders (`decode.parse` takes
-`JsonValue`); extern signatures declare concrete or abstract types; foreign
-handles are abstract brands. No `decode.dynamic`.*
+(§3.4) and ADTs only. Known wire shapes use `Schema<T>` and first-class
+`Codec<Wire, T>` values; genuinely unknown JSON uses the closed
+`ono:json_value.Value` ADT. Extern signatures declare concrete or abstract
+types; foreign handles are abstract brands.*
 
 *Changes from 0.7, in brief: **anonymity may flow, but not rest.** A function's
 parameter list now formally denotes an anonymous record type — labels are its
@@ -49,8 +50,8 @@ values only** (§3.2): `{ field: expr }` literals are fine; `{ field: Type }` in
 type position is **E0632**. Named shapes carry structure across signatures and
 exports. Storage builtins still ban anonymous record *elements* (R2). (Former
 `Cell` storage is gone.) Shape types gain constructor-spread update
-(`User(..u, active: false)`); `decode.shape` targets declared shapes wherever
-decoded data rests; variadics are named `List` parameters; hot tasks make
+(`User(..u, active: false)`); `schema.shape` targets declared shapes;
+variadics are named `List` parameters; hot tasks make
 bind-then-await the heterogeneous parallelism idiom.*
 
 *Changes from 0.6, in brief: **the trust surface is developer-owned.** Extern
@@ -59,8 +60,8 @@ performs no boundary validation; an extern block is its author's assertion that
 the foreign code honors Ono's runtime representations (§12.2). Guarantee 1 is
 reworded honestly: sound modulo extern declarations and panics, with the whole
 trust surface greppable as `extern`. The stdlib ships spec-typed platform
-bindings (`web/*` carries the DOM spec's types); decoders refine wire/`JsonValue`
-data. Extern blocks gain `as`-renames.*
+bindings (`web/*` carries the DOM spec's types); schemas and codecs validate
+wire data. Extern blocks gain `as`-renames.*
 
 *Changes from 0.5, in brief: **the mental-execution law.** Dot-invoked behavior is
 deleted in every variant — the dot reads data, never invokes behavior. Behavior is
@@ -87,11 +88,11 @@ A Ono program that compiles has these properties:
 
 1. **Types are true, up to the trust you extend at the FFI.** Inside the
    language there is no `any`, no cast, no assertion. At the boundary, `extern`
-   declarations are **trusted assertions by their author** (§12.2): the entire
+declarations are **trusted assertions by their author** (§12.2): the entire
    trust surface of a program is its `extern` blocks — explicit, enumerable,
    greppable, developer-owned. Ono is *sound modulo extern declarations and
-   panics*. The stdlib's platform bindings carry the platform's types; decoders
-   (§12.1) refine `JsonValue` and other structured wire data.
+   panics*. The stdlib's platform bindings carry the platform's types; schemas
+   and codecs (§12.1) validate structured wire data.
 2. **Absence is typed.** No `null`, no `undefined`. `Option<T>` is the only encoding
    of "maybe no value."
 3. **Failure is typed.** No exceptions in normal control flow; fallible functions
@@ -398,7 +399,11 @@ export function parse(n: Int): Result<UserId, IdError> {
   if (n > 0) { Ok(n) } else { Err(NotPositive) }   // inside: n IS a UserId
 }
 export function toInt(id: UserId): Int { id }       // identity — erased in output
-export let decoder: Decoder<UserId> = decode.int |> decode.attempt(with: parse)
+export let schema: Schema<UserId> = schema.transform(
+  from: schema.int,
+  decode: parse,
+  encode: toInt,
+)
 ```
 
 ```ts
@@ -425,8 +430,8 @@ Rules and consequences:
   int.toString(of: id) }` (a bare `toString(id: id)` in that body would call
   itself).
 - The home module owns the full lifecycle: constructors-of-sorts (`parse`, `of`),
-  projections (`toInt`), and **the decoder** — outside modules cannot construct,
-  so they cannot decode; exporting `decoder` is the normative convention (§13).
+  projections (`toInt`), and **the schema** — outside modules cannot construct,
+  so they cannot decode; exporting `schema` is the normative convention (§13).
 - Abstracting over a record or function hides it wholly: no field access, no
   calling, outside. An abstract function type is used through an exported
   invoker (`handler.handle(h, request: req)`), which buys representation freedom.
@@ -456,8 +461,9 @@ it to an abstract type with an invoker. Revisit trigger recorded in §16.)
 | `Dict<K, V>` | `std/dict` | immutable map; `K` restricted, §10.2 |
 | `Set<T>` | `std/set` | immutable set; `T` restricted as Dict keys, §10.2 |
 | `AsyncResult<T, E>` | `std/asyncresult` | typed future, §8 |
-| `Decoder<T>` | `std/decode` | wire-value refiner, §12.1 |
-| `JsonValue` | `std/json` | closed JSON grammar, §13 |
+| `Schema<T>` | `ono:schema` | validated structural description, §12.1 |
+| `Field<T>` | `ono:schema` | object-member presence policy, §12.1 |
+| `Codec<Wire, T>` | `ono:codec` | executable bidirectional format mapping, §12.1 |
 
 There are **no tuples**. Where other languages return pairs, Ono returns a record:
 `function divMod(of: Int, by: Int): { div: Int, mod: Int }`. (Names beat positions —
@@ -914,8 +920,8 @@ let el = document.query(selector: "#app") |> option.expect(because: "index.html 
 ```ts
 function loadConfig(path: String): Result<Config, ConfigError> {
   let raw    = path |> fs.read |> result.mapErr(to: IoError)?
-  let parsed = raw |> json.parse |> result.mapErr(to: ParseError)?
-  let config = parsed |> json.decode(using: decodeConfig) |> result.mapErr(to: BadShape)?
+  let config = codec.decode(input: raw, using: configJson)
+    |> result.mapErr(to: BadConfig)?
   Ok(config)
 }
 ```
@@ -1158,42 +1164,63 @@ must be acyclic. The cycle error prints the chain.
 
 > **The trust model in one sentence: the developer decides.** An `extern`
 > declaration is its author's assertion, trusted as written; the stdlib ships
-> platform bindings; decoders refine structured wire data (`JsonValue` and
-> platform payloads). There is **no `Dynamic` type** — opacity is abstract
+> platform bindings; schemas and codecs validate structured wire data. There
+> is **no `Dynamic` type** — opacity is abstract
 > types (§3.4). The language never imposes a trust policy; it makes every
 > trust point visible.
 
-### 12.1 Decoders — refining wire data
+### 12.1 Schemas and codecs — validating wire data
 
 ```ts
-import "ono:decode"
+import "ono:codec"
 import "ono:json"
-import { type JsonValue } from "ono:json"
+import "ono:schema"
+import { type Codec } from "ono:codec"
+import { type Schema } from "ono:schema"
+
+type User = User(id: Int, name: String, email: Option<String>)
+
+let user: Schema<User> = schema.shape({
+  id: schema.required(values: schema.int),
+  name: schema.required(values: schema.string),
+  email: schema.optional(values: schema.string),
+})
+
+let userJson: Codec<String, User> = json.codec(using: user)
 
 function readUser(
-  wire: JsonValue,
-): Result<{ id: Int, name: String, email: Option<String> }, DecodeError> {
-  let decodeUser = decode.record(fields: {   // local: a record decoder is flow (§3.2 —
-    id:    decode.int,                       // at module level this let would be E0632)
-    name:  decode.string,
-    email: decode.option(of: decode.string),
-  })
-  wire |> decode.parse(using: decodeUser)
+  source: String,
+): Result<User, DecodeError> {
+  return codec.decode(input: source, using: userJson)
 }
 ```
 
-`decode.parse(of: JsonValue, using: Decoder<T>) : Result<T, DecodeError>` runs
-a decoder; `std/decode` declares `type DecodeError = DecodeError(path: String,
-message: String)` (shape type — `path` is a JSON-pointer-style location like
-`"users[3].email"`). Decoders compose: `decode.list`, `decode.oneOf`,
-`decode.andThen`, `decode.attempt(with: fn)` (abstract-type decoder pattern,
-§3.4), `decode.map`. `decode.option` maps JS `null`/`undefined` to `None`.
-**`decode.shape(of: Ctor, fields: {…})` decodes into a declared shape type** —
-required wherever decoded data rests (§3.2); `decode.record` remains for
-read-and-immediately-destructure flow. Platform helpers (e.g. `http.json`)
-apply the same `Decoder<T>`s to host payloads. JSON's grammar is `JsonValue`
-(§13); which *shape* the wire has is answered by `match` or decode — not by an
-untyped hole.
+`Schema<T>` is a bidirectional, composable description of valid structural
+data. Its primitive schemas are `schema.int`, `float`, `string`, and `bool`;
+`schema.list`, `dict`, `shape`, `nullable`, and `transform` compose them.
+`schema.transform` is the door into an invariant-preserving abstract or domain
+type: decoding may return `DecodeError`, while encoding back to the structural
+carrier is total.
+
+Object-member presence is not a schema. `schema.required(values:)` and
+`schema.optional(values:)` return `Field<T>` values usable only in
+`schema.shape`. `optional` means an omitted member and maps it to `None`;
+present JSON `null` remains invalid unless the member's value schema is
+`schema.nullable(values:)`. `nullable` returns `Schema<Option<T>>`, so explicit
+null is representable at the root, in lists, dictionaries, and object members.
+
+`Codec<Wire, Value>` is the executable, first-class bidirectional mapping.
+Format modules construct codecs; `ono:codec` alone executes them:
+`codec.decode(input:, using:)` returns `Result<Value, DecodeError>` and
+`codec.encode(value:, using:)` returns `Result<Wire, EncodeError>`.
+`json.codec(using:)` interprets a `Schema<T>` as `Codec<String, T>`.
+JSON text is first parsed into the closed, bounded `json_value.Value` ADT;
+ordinary Ono schema closures then validate that tree into the domain value.
+Encoding performs the inverse traversal before the bounded JSON writer runs.
+Both schema directions reject nesting beyond 256 levels with a structured
+`DecodeError` / `EncodeError`. Native builds keep only the bounded JSON token
+parser and output builder below Ono; web builds replace that same narrow
+boundary with `JSON.parse` / `JSON.stringify`.
 
 ### 12.2 `extern` — trusted declarations
 
@@ -1207,6 +1234,14 @@ extern "./dom-shim.js" {
 extern "luxon" {
   function fromISO(s: String): String       // concrete (or abstract) type only
 }
+
+function rawParse(source: String): Result<Value, DecodeError> {
+  return nativeParse(source: source)         // ordinary Ono/POSIX fallback
+}
+
+extern "./json-value-shim.mjs" for web implements {
+  parse as rawParse                          // foreign export as Ono fallback
+}
 ```
 
 An `extern` declaration may claim **any Ono type** (concrete or abstract), and
@@ -1218,12 +1253,22 @@ The `web/*` stdlib modules are such bindings: platform types, declared once,
 vetted once. Opaque host handles are **abstract types** in their home module
 (§3.4), not a language-level untyped value.
 
-The trade, stated plainly: a wrong extern declaration can corrupt the interior.
+The target-qualified form does not declare another function or repeat a type.
+Each member names a foreign export and the existing, same-module Ono function
+it implements. That Ono function is the single source of truth for its
+signature, documentation, LSP information, and non-web body. A missing fallback,
+an empty implementation block, or two web implementations for one fallback is
+E0503. For a web build the fallback body is not emitted and the imported binding
+takes its place; every other target ignores the block and compiles the fallback.
+Selection is compile-time only: there is no runtime probing or silent fallback.
+Failure to resolve the foreign module is therefore a web build error.
+
+The trade, stated plainly: a wrong extern declaration or target implementation can corrupt the interior.
 Mitigations are structural: the trust surface is the program's `extern` blocks;
-the stdlib is the vetted base layer; decoders refine wire data. Tooling MAY
+the stdlib is the vetted base layer; schemas and codecs validate wire data. Tooling MAY
 offer opt-in `ono dev --check-externs` — debugging aid, never a semantics.
 
-Mechanics: extern functions describe JavaScript, so they are called
+Mechanics: ordinary extern functions describe a target ABI and are called
 **positionally** — labels do not exist at the boundary (declare-and-wrap in a
 labeled Ono function when a binding's call sites deserve better). `as`
 renames the Ono-side binding (avoiding §3.4-style self-reference in wrapper
@@ -1232,6 +1277,107 @@ module — a package that ships its API as a default export is bound through a
 one-line JS shim that re-exports it by name (the same place representation and
 throw-catching shims live, §12.3); Ono itself never expresses a default
 import.
+
+Target implementations preserve the Ono fallback's labels for Ono callers;
+only the selected shim export itself is positional at the foreign boundary.
+The standard library uses this form to keep public codecs in Ono while using
+engine primitives such as `JSON.parse` and controlled `JSON.stringify` inside
+private web shims. Those host primitives are not public stdlib functions.
+
+For POSIX, a direct declaration may instead expose a C header's raw primitives.
+This form is private by default and makes conversions visible in Ono source:
+
+```ono
+extern "./buffer_host.h" for posix {
+  type "int" as =FileDescriptor
+  type "size_t" as HostSize(value: Int)
+  type "ssize_t" as HostSignedSize(value: Int)
+  type "void *" as BufferStorage
+  constant "NULL" as nullStorage: BufferStorage
+  variable "errno" as hostErrno: Int
+  function "read" as hostRead(
+    descriptor: *=FileDescriptor,
+    destination: *BufferStorage,
+    capacity: HostSize,
+  ): HostSignedSize
+}
+```
+
+One module may make an ABI identity available to sibling POSIX modules with
+`export type "int" as =FileDescriptor` inside the direct extern block. An
+explicit `import { type =FileDescriptor } ...` retains the defining module's
+nominal identity, linearity, and original C spelling; it does not expose a
+constructor or integer coercion.
+
+An imported type without a carrier is opaque. An integral carrier declaration
+`type "C" as T(value: Int)` provides exactly the explicit constructor `T(value:
+Int)` and field `value: Int`; both are identity transport, and the generated C
+translation unit statically proves that `C` is an integral one-word type.
+`constant` imports a C constant expression. `variable` evaluates to a fresh read
+of the named host variable at every source use.
+
+`*` is an extern-only scoped borrow. It must appear on both the direct POSIX
+extern parameter and its corresponding named-local call argument. It neither
+dereferences an ordinary opaque value: `destination: *BufferStorage` above still
+has exact C type `void *`, not `void **`. A linear scalar declaration may use
+`descriptor: *=FileDescriptor`; its C parameter remains the declared scalar
+type such as `int`, not `int *`. Addressable external storage instead spells its
+borrowed parameter `output: *Timespec`; there `*` lends the address of the
+storage object. The checker rejects `*` elsewhere, missing or extra markers,
+and borrowing a temporary expression. Calls are synchronous, so the host may
+use the value or address only for that call. Allocation, null handling, `errno`
+snapshotting, retry, ownership, release, and public error construction are
+ordinary Ono code rather than implicit extern behavior.
+
+Caller-owned C memory is available only inside a direct POSIX extern block:
+
+```ono
+storage "struct timespec" as =Timespec {
+  zeroed as makeTimespec(): =Timespec
+  get "tv_sec" as seconds(of: *Timespec): Time
+  set "tv_sec" as setSeconds(of: *Timespec, to: Time): void
+  end as releaseTimespec(of: =Timespec): void
+}
+```
+
+Storage is always private and linear. `zeroed` is its explicit construction;
+`get` and `set` name the only permitted scalar/member/fixed-slot access; and
+`end` explicitly consumes its backing allocation without invoking a C resource
+destructor. Ordinary linear Ono types must represent any initialized/destroyed
+C-resource states. There is no general pointer, offset, or dereference syntax.
+
+`storage "T" array` is bounded dynamic storage of C elements. Its `zeroed`
+constructor takes an explicit `capacity: Int`. Allocation and every `index`
+operation check negative values, multiplication/address overflow, capacity, and
+the configured heap limit. `set index` consumes a linear pointer element into
+the array. `take index` is permitted only for such a linear element and reads
+and clears its slot indivisibly. The compiler does not marshal an Ono list,
+duplicate a string, read `errno`, free an element, or construct a `Result`.
+
+A non-owning, null-terminated host array instead uses `view`:
+
+```ono
+view "char **" as EnvironmentView {
+  get index as entry(of: EnvironmentView, index: Int): CStringPointer
+}
+```
+
+Views are private, non-linear, and POSIX-extern-only. They permit indexed read
+and no construction, mutation, take, or end. A returned element is non-owning;
+Ono must stop at the host sentinel and explicitly duplicate any value it wants
+to retain. Storage and view operations are not general Ono syntax and cannot
+appear outside their enclosing direct POSIX extern declaration.
+
+`*Bytes` passes only a synchronous `const void *` view of immutable byte
+contents. Required byte counts remain separate explicit parameters; the extern
+adapter never manufactures one.
+
+Linearity follows ownership rather than C representation. Owned file, pipe,
+and terminal descriptors are linear and are borrowed by non-consuming host
+operations before being consumed by `close`. Borrowed process-global
+descriptors such as stdout and stderr remain copyable. A PID may likewise be a
+copyable identity stored inside a linear process capability: the identity is
+not itself the authority to signal, detach, or reap the process.
 
 ### 12.3 Exceptions at the boundary
 
@@ -1261,8 +1407,8 @@ objects, `List` a frozen array, `Option<T>`/`Result` tagged objects (§14).
 **Abstract types cross as their underlying representation, and the emitted
 `.d.ts` brands them** (`type UserId = number & { __ono: "UserId" }`) so
 TypeScript consumers inherit the nominal wall. JS `null`/`undefined` at the
-boundary is the shim's job (`Option` / `decode.option`); Ono-exported tagged
-Options round-trip via `decode.record`/`decode.oneOf`.
+boundary is the shim's job; schema optionality applies only to format codecs,
+not arbitrary extern values.
 
 ---
 
@@ -1274,7 +1420,7 @@ and every written argument's name is call-site syntax (§5.1). Core modules:
 ```
 std/bool  std/int  std/uint  std/float  std/string  std/bytes
 std/list  std/dict  std/set  std/option  std/result  std/asyncresult
-std/decode  std/json  std/log  std/refine
+ono/schema  ono/codec  ono/json  ono/json_value  std/log  std/refine
 std/u8  std/u16  std/u32  std/i32
 ```
 
@@ -1298,7 +1444,7 @@ Conventions (normative):
   Exemplars, normative for stdlib style:
   `list.filter(of: xs, where: (T)->Option<T>)` · `list.map(of: xs, transform: f)` ·
   `list.sort(of: xs, by: cmp)` · `list.take(of: xs, count: 10)` ·
-  `result.mapErr(of: r, to: f)` · `decode.parse(of: j, using: d)` ·
+  `result.mapErr(of: r, to: f)` · `codec.decode(input: s, using: c)` ·
   `string.slice(of: s, from: 2, to: 5)` ·
   `string.replacing(of: s, target: "a", with: "b")` ·
   `option.expect(of: o, because: "…")` — a label like `f:` or `arg:` that names
@@ -1306,30 +1452,28 @@ Conventions (normative):
   take `of:`; subjects with a sharper role take its name (`path:`, `message:`).
 - **A module that declares an abstract type exports its lifecycle**: the
   constructors-of-sorts (`parse`, `of`), the projections (`toInt`), and **the
-  decoder** — outside modules cannot construct, so they cannot decode; an
-  abstract type without an exported decoder cannot cross the FFI, and that had
+  schema** — outside modules cannot construct, so they cannot decode; an
+  abstract type without an exported schema cannot cross a codec boundary, and that had
   better be intentional.
-- **`std/json` parses to a closed `JsonValue` ADT** — JSON's value grammar is
-  finite:
+- **Dynamic JSON is separate from typed JSON.** `ono:json` has one job:
+  `json.codec(using: Schema<T>) : Codec<String, T>`. When a program genuinely
+  does not know the shape, `ono:json_value` exposes the finite grammar:
 
   ```ts
-  type JsonValue =
-    | JsonNumber(Float)                  // JSON numbers are IEEE doubles
-    | JsonBool(Bool)
-    | JsonString(String)
+  type Value =
     | JsonNull
-    | JsonList(List<JsonValue>)
-    | JsonDict(Dict<String, JsonValue>)
+    | JsonBool(Bool)
+    | JsonInt(Int)
+    | JsonFloat(Float)
+    | JsonString(String)
+    | JsonArray(List<Value>)
+    | JsonObject(Dict<String, Value>)
   ```
 
-  `json.parse(of: String) : Result<JsonValue, JsonError>` (with
-  `type JsonError = JsonError(position: Int, message: String)` — parse failure
-  is typed, like every failure); `json.decode(of: JsonValue, using:
-  Decoder<T>) : Result<T, DecodeError>` runs the same decoders as the FFI gate
-  over parsed JSON; `json.print(of: JsonValue) : String` writes it back. A
-  `JsonValue` is ordinary data — `match` on it directly when the structure is
-  simple, decode it when a shape is expected. (`decode.int` over JSON refines
-  a `JsonNumber` with an integrality check, per §3.1's Int semantics.)
+  `json_value.parse(source:)` and `json_value.stringify(value:)` are fallible
+  and bounded. `Value` is ordinary data and is inspected with exhaustive
+  pattern matching. It is not part of the typed schema path and should not be
+  allocated merely as an intermediate representation.
 - **Platform packages** (`posix:*` and `web:*`) are **not** listed here as
   language stdlib. They are Ono modules with `extern` (Option B wrappers) under
   `lib/`, resolved by scheme. See §12.2 for the extern trust model.
@@ -1492,15 +1636,18 @@ import "ono:list"
 import "ono:log"
 import "ono:result"
 import "ono:string"
+import "ono:codec"
 import "ono:json"
-import "ono:decode"
+import "ono:schema"
+import { type Schema } from "ono:schema"
 
 type Row = Row(name: String, active: Bool)
 
-let decodeUsers = decode.list(of: decode.shape(of: Row, fields: {
-  name:   decode.string,
-  active: decode.bool,
-}))
+let row: Schema<Row> = schema.shape({
+  name: schema.required(values: schema.string),
+  active: schema.required(values: schema.bool),
+})
+let usersJson = json.codec(using: schema.list(of: row))
 
 function activeNames(of: List<Row>): List<String> {
   return of
@@ -1510,10 +1657,10 @@ function activeNames(of: List<Row>): List<String> {
 }
 
 export function main(): Result<Int, String> {
-  let payload = json.parse(of: "[{\"name\":\"ana\",\"active\":true}]")
-    |> result.mapErr(to: (e) => "json: " + e.message)?
-  let users = payload
-    |> decode.parse(using: decodeUsers)
+  let users = codec.decode(
+    input: "[{\"name\":\"ana\",\"active\":true}]",
+    using: usersJson,
+  )
     |> result.mapErr(to: (e) => "decode at " + e.path)?
   let names = activeNames(of: users)
   match names {
@@ -1545,7 +1692,7 @@ terminates its binding (§4.3, §7.2); every dot in the program reads a field �
 `DecodeError` (§6.1, §13, §12.1); the template holes `only`
 (String) and an `Int` length are accepted by the default tag via home
 `toString` (R-TEMPLATE-TOSTRING / §2.3); **the wire rows rest in a `List`, so the flow/rest
-rule forces their name** — `Row` — and `decode.shape` targets it (§3.2 R2,
+rule forces their name** — `Row` — and `schema.shape` targets it (§3.2 R2,
 §12.1); the test fixture is a `List<Row>` for the same reason; lambdas are
 typed by the signatures of the functions receiving them (§6.2); `main` matches
 §8.5; the test block returns a real success payload; equality checks use

@@ -18,7 +18,7 @@ import {
   type WaitTimeout,
   Ready,
   WaitTimedOut,
-  WaitFailed,
+  ReactorWaitFailed,
 } from "posix:net"
 
 export function main(): Int {
@@ -58,7 +58,7 @@ function awaitResponse(
   timeout: WaitTimeout,
 ): Int {
   return match net.wait(reactor: reactor, timeout: timeout) {
-    WaitFailed(=next, _) => cancelCode(reactor: next, task: task, code: 6),
+    ReactorWaitFailed(=next, _) => cancelCode(reactor: next, task: task, code: 6),
     WaitTimedOut(=next) => cancelCode(reactor: next, task: task, code: 7),
     Ready(=next, event) => match client.poll(
       reactor: next,

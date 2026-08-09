@@ -5,11 +5,14 @@ import "ono:u8"
 import "ono:u16"
 import "ono:u32"
 import "ono:i32"
+import { type Bytes } from "ono:bytes"
+import "ono:bytes" as bytes
+import "file:./fixed_int_kernel.ono" as fixed
 
 /// Failure of `int.fromString` (non-integer text or out of safe range).
 export type ParseError = | InvalidInt
 
-extern "./int_shim.mjs" {
+extern "rt:compiler/int" {
   function add as rawAdd(left: Int, right: Int): Result<Int, ArithError>
   function sub as rawSub(left: Int, right: Int): Result<Int, ArithError>
   function mul as rawMul(left: Int, right: Int): Result<Int, ArithError>
@@ -31,9 +34,48 @@ extern "./int_shim.mjs" {
   function mixLe as rawMixLe(left: Int, right: Int): Bool
   function mixGt as rawMixGt(left: Int, right: Int): Bool
   function mixGe as rawMixGe(left: Int, right: Int): Bool
-  function toString as rawToString(of: Int): String
   function toFloat as rawToFloat(of: Int): Float
-  function fromString as rawFromString(of: String): Result<Int, ParseError>
+}
+
+function rawToString(of: Int): String {
+  return fixed.decimalString(of: of)
+}
+
+function rawFromString(of: String): Result<Int, ParseError> {
+  let encoded = bytes.fromUtf8(of: of)
+  let length = bytes.length(of: encoded)
+  if (length == 0) {
+    return Err(InvalidInt)
+  }
+  let first = byteAt(encoded: encoded, at: 0)
+  let negative = first == 45
+  let start = if (negative) { produce 1 } else { produce 0 }
+  if (start == length) {
+    return Err(InvalidInt)
+  }
+  return match parseNegativeDecimal(
+    encoded: encoded,
+    at: start,
+    end: length,
+    value: 0,
+  ) {
+    Err(_) => Err(InvalidInt),
+    Ok(value) => if (negative) {
+      produce Ok(value)
+    } else {
+      produce match 0 - value {
+        Ok(positive) => Ok(positive),
+        Err(_) => Err(InvalidInt),
+      }
+    },
+  }
+}
+
+// Web builds keep the host's optimized decimal conversion. POSIX executes the
+// checked Ono implementation, including the minimum Int without overflow.
+extern "./int_shim.mjs" for web implements {
+  toString as rawToString
+  fromString as rawFromString
 }
 
 export function add(left: Int, right: Int): Result<Int, ArithError> {
@@ -891,4 +933,60 @@ export function toFloat(of: Int): Float {
 /// Parse a base-10 integer string (`"-42"`, `"0"`). Rejects empty, floats, and junk.
 export function fromString(of: String): Result<Int, ParseError> {
   return rawFromString(of)
+}
+
+function parseNegativeDecimal(
+  encoded: Bytes,
+  at: Int,
+  end: Int,
+  value: Int,
+): Result<Int, ParseError> {
+  if (at == end) {
+    return Ok(value)
+  }
+  let raw = byteAt(encoded: encoded, at: at)
+  if (raw < 48 || raw > 57) {
+    return Err(InvalidInt)
+  }
+  let digit = try decimalSub(left: raw, right: 48)
+  let shifted = try decimalMul(left: value, right: 10)
+  let next = try decimalSub(left: shifted, right: digit)
+  if (next < -9007199254740991) {
+    return Err(InvalidInt)
+  }
+  let nextAt = try decimalAdd(left: at, right: 1)
+  return parseNegativeDecimal(
+    encoded: encoded,
+    at: nextAt,
+    end: end,
+    value: next,
+  )
+}
+
+function decimalAdd(left: Int, right: Int): Result<Int, ParseError> {
+  return match left + right {
+    Ok(value) => Ok(value),
+    Err(_) => Err(InvalidInt),
+  }
+}
+
+function decimalSub(left: Int, right: Int): Result<Int, ParseError> {
+  return match left - right {
+    Ok(value) => Ok(value),
+    Err(_) => Err(InvalidInt),
+  }
+}
+
+function decimalMul(left: Int, right: Int): Result<Int, ParseError> {
+  return match left * right {
+    Ok(value) => Ok(value),
+    Err(_) => Err(InvalidInt),
+  }
+}
+
+function byteAt(encoded: Bytes, at: Int): Int {
+  return match bytes.readU8(of: encoded, at: at) {
+    Ok(value) => value,
+    Err(_) => panic("Int decimal byte index invariant"),
+  }
 }

@@ -7,14 +7,14 @@
 //   ./tools/build-all.ono --skip-install
 //   ./tools/build-all.ono --prefix /usr/local
 //
-// Compiler builds run with an explicit 512 MiB arena ceiling and 256 MiB
+// Compiler builds run with an explicit 384 MiB heap ceiling and 64 MiB
 // stack. Every compiler and external build command has a wall-clock bound.
 
 import "ono:list"
 import "ono:string"
 import "posix:io"
 import "posix:env"
-import "posix:fs"
+import "file:../src/host_fs.ono" as hostFs
 import "file:./lib.ono" as lib
 import { type Pred, Yes, No } from "file:./lib.ono"
 import "file:./install.ono" as install
@@ -155,8 +155,8 @@ function buildAll(options: BuildOptions): Int {
       label: "compiler bootstrap",
       cmd: "/usr/bin/env",
       args: [
-        "ONO_MAX_HEAP_BYTES=536870912",
-        "ONO_STACK_SIZE=268435456",
+        "ONO_MAX_HEAP_BYTES=402653184",
+        "ONO_STACK_SIZE=67108864",
         seed,
         "run",
         "tools/bootstrap.ono",
@@ -382,7 +382,7 @@ function rewriteGrammarPin(
     io.eprint(message: "error: repository path contains an unsupported quote")
     return 2
   } else {
-    return match fs.readText(path: path) {
+    return match hostFs.readText(file: path, maximumBytes: 16777216) {
       Err(e) => {
         io.eprint(message: "error: read " + path + ": " + e.message)
         produce 2
@@ -403,7 +403,7 @@ function rewriteGrammarPin(
           io.eprint(message: "error: " + message)
           produce 2
         },
-        Rewritten(text: text) => match fs.writeText(path: path, contents: text) {
+        Rewritten(text: text) => match hostFs.writeText(file: path, contents: text) {
           Err(e) => {
             io.eprint(message: "error: write " + path + ": " + e.message)
             produce 2

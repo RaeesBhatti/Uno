@@ -1,0 +1,7 @@
+import "ono:schema" as schema
+import { type Schema } from "ono:schema"
+
+type User =
+  | User(id: Int)
+
+let user: Schema<User> = schema.shape({ id: schema.required(values: schema.string) })

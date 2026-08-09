@@ -4,13 +4,19 @@ import "ono:list"
 import "ono:string"
 import "ono:int"
 import "posix:io"
-import "posix:fs"
+import { Present, Missing } from "posix:fs"
 import "posix:env"
 import "posix:process"
+import "file:../src/host_fs.ono" as hostFs
 import { type IoError } from "posix:io"
-import { type RunResult } from "posix:process"
+import { type =RunResult, RunResult, LegacyCleanupFailed } from "posix:process"
 
 export type Pred = | Yes | No
+
+type ContainsStep =
+  | ContainsFound
+  | ContainsAbsent
+  | ContainsContinue(at: Int)
 
 export function startsWith(s: String, prefix: String): Pred {
   let n = string.length(of: prefix)
@@ -32,35 +38,64 @@ export function contains(s: String, needle: String): Pred {
   } else if (nlen > slen) {
     return No
   } else {
-    return containsGo(s: s, needle: needle, i: 0, max: match slen - nlen {
+    return containsChunks(s: s, needle: needle, at: 0, maximum: match slen - nlen {
       Ok(v) => v,
       Err(_) => 0,
     })
   }
 }
 
-function containsGo(s: String, needle: String, i: Int, max: Int): Pred {
-  if (i > max) {
-    return No
+function containsChunks(s: String, needle: String, at: Int, maximum: Int): Pred {
+  return match containsChunk(
+    s: s,
+    needle: needle,
+    at: at,
+    maximum: maximum,
+    fuel: 4096,
+  ) {
+    ContainsFound => Yes,
+    ContainsAbsent => No,
+    ContainsContinue(at: next) => containsChunks(
+      s: s,
+      needle: needle,
+      at: next,
+      maximum: maximum,
+    ),
+  }
+}
+
+function containsChunk(
+  s: String,
+  needle: String,
+  at: Int,
+  maximum: Int,
+  fuel: Int,
+): ContainsStep {
+  if (at > maximum) {
+    return ContainsAbsent
+  }
+  let nlen = string.length(of: needle)
+  let slice = string.slice(of: s, from: at, to: match at + nlen {
+    Ok(v) => v,
+    Err(_) => string.length(of: s),
+  })
+  if (slice == needle) {
+    return ContainsFound
+  }
+  let next = match at + 1 {
+    Ok(v) => v,
+    Err(_) => at,
+  }
+  if (fuel <= 1) {
+    return ContainsContinue(at: next)
   } else {
-    let nlen = string.length(of: needle)
-    let slice = string.slice(of: s, from: i, to: match i + nlen {
-      Ok(v) => v,
-      Err(_) => string.length(of: s),
-    })
-    if (slice == needle) {
-      return Yes
-    } else {
-      return containsGo(
-        s: s,
-        needle: needle,
-        i: match i + 1 {
-          Ok(v) => v,
-          Err(_) => i,
-        },
-        max: max,
-      )
-    }
+    return containsChunk(
+      s: s,
+      needle: needle,
+      at: next,
+      maximum: maximum,
+      fuel: match fuel - 1 { Ok(v) => v, Err(_) => 1 },
+    )
   }
 }
 
@@ -238,7 +273,12 @@ export function secondField(s: String): String {
 /// Run and return exit code (field access only within this match arm).
 export function runExit(cmd: String, args: List<String>): Int {
   return match process.runLegacy(cmd: cmd, args: args) {
-    Ok(r) => r.exitCode,
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "tools.runExit",
+    ),
+    Ok(RunResult(exitCode, _, _)) => exitCode,
     Err(e) => {
       io.eprint(message: "spawn failed: " + e.message)
       produce 2
@@ -270,7 +310,12 @@ export function runExitBounded(
   )
   let boundedArgs = list.prepend(item: "--kill-after=2s", onto: withDuration)
   return match process.runLegacy(cmd: timeoutBin, args: boundedArgs) {
-    Ok(r) => r.exitCode,
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "tools.runExitBounded",
+    ),
+    Ok(RunResult(exitCode, _, _)) => exitCode,
     Err(e) => {
       io.eprint(
         message: "bounded spawn failed: " + e.message + " (timeout=" + timeoutBin + ")",
@@ -287,7 +332,7 @@ export function runCaptureBounded(
   cmd: String,
   args: List<String>,
   seconds: Int,
-): Result<RunResult, IoError> {
+): Result<=RunResult, IoError> {
   let timeoutBin = match env.get(name: "ONO_TIMEOUT_BIN") {
     Some(path) => path,
     None => if (fileExists(path: "/opt/homebrew/bin/timeout") == Yes) {
@@ -326,7 +371,12 @@ export function runInheritBounded(
   )
   let boundedArgs = list.prepend(item: "--kill-after=2s", onto: withDuration)
   return match process.runInheritLegacy(cmd: timeoutBin, args: boundedArgs) {
-    Ok(r) => r.exitCode,
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "tools.runInheritBounded",
+    ),
+    Ok(RunResult(exitCode, _, _)) => exitCode,
     Err(e) => {
       io.eprint(
         message: "bounded spawn failed: " + e.message + " (timeout=" + timeoutBin + ")",
@@ -362,12 +412,17 @@ export function runStdoutBounded(
       io.eprint(message: "bounded spawn failed: " + e.message + " (command=" + cmd + ")")
       produce ""
     },
-    Ok(r) => if (r.exitCode == 0) {
-      produce trim(s: r.stdout)
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "tools.runStdoutBounded",
+    ),
+    Ok(RunResult(exitCode, stdout, stderr)) => if (exitCode == 0) {
+      produce trim(s: stdout)
     } else {
       io.eprint(
-        message: "command failed: " + cmd + " exit=" + intStr(n: r.exitCode)
-          + " " + trim(s: r.stderr),
+        message: "command failed: " + cmd + " exit=" + intStr(n: exitCode)
+          + " " + trim(s: stderr),
       )
       produce ""
     },
@@ -377,8 +432,13 @@ export function runStdoutBounded(
 /// Run and return trimmed stdout when exit code is 0; else empty.
 export function runStdout(cmd: String, args: List<String>): String {
   return match process.runLegacy(cmd: cmd, args: args) {
-    Ok(r) => if (r.exitCode == 0) {
-      produce trim(s: r.stdout)
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "tools.runStdout",
+    ),
+    Ok(RunResult(exitCode, stdout, _)) => if (exitCode == 0) {
+      produce trim(s: stdout)
     } else {
       produce ""
     },
@@ -389,7 +449,12 @@ export function runStdout(cmd: String, args: List<String>): String {
 /// Run; return exit code, and print stderr on failure. Prefer runExit/runStdout.
 export function runOk(cmd: String, args: List<String>): Pred {
   return match process.runLegacy(cmd: cmd, args: args) {
-    Ok(r) => if (r.exitCode == 0) {
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "tools.runOk",
+    ),
+    Ok(RunResult(exitCode, _, _)) => if (exitCode == 0) {
       produce Yes
     } else {
       produce No
@@ -453,19 +518,28 @@ export function tmpDir(prefix: String): String {
       io.eprint(message: "mktemp spawn failed: " + e.message)
       produce ""
     },
-    Ok(res) => if (res.exitCode == 0) {
-      produce trim(s: res.stdout)
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "tools.tmpDir",
+    ),
+    Ok(RunResult(exitCode, stdout, stderr)) => if (exitCode == 0) {
+      produce trim(s: stdout)
     } else {
-      io.eprint(message: "mktemp exit=" + intStr(n: res.exitCode) + " " + res.stderr)
+      io.eprint(message: "mktemp exit=" + intStr(n: exitCode) + " " + stderr)
       produce ""
     },
   }
 }
 
 export function fileExists(path: String): Pred {
-  return match fs.exists(path: path) {
-    None => No,
-    Some(_) => Yes,
+  return match hostFs.presence(file: path) {
+    Ok(Present) => Yes,
+    Ok(Missing) => No,
+    Err(error) => {
+      io.eprint(message: "error: cannot inspect " + path + ": " + error.message)
+      produce No
+    },
   }
 }
 

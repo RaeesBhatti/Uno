@@ -1,77 +1,107 @@
-// ono:i32 — protocol methods for language type `I32` (R-OP-OVERLOAD / R-TOBOOL / R-TEMPLATE-TOSTRING).
-// Implementations are host shims; operators desugar to these exports.
+// ono:i32 — checked protocol methods for the language type `I32`.
 
-import { type OutOfRange } from "ono:core"
+import { OutOfRange } from "ono:core"
+import "file:./fixed_int_kernel.ono" as fixed
 
-extern "./i32_shim.mjs" {
-  function add as rawAdd(left: I32, right: I32): Result<I32, ArithError>
-  function sub as rawSub(left: I32, right: I32): Result<I32, ArithError>
-  function mul as rawMul(left: I32, right: I32): Result<I32, ArithError>
-  function div as rawDiv(left: I32, right: I32): Result<I32, ArithError>
-  function rem as rawRem(left: I32, right: I32): Result<I32, ArithError>
-  function neg as rawNeg(of: I32): Result<I32, ArithError>
-  function eq as rawEq(left: I32, right: I32): Bool
-  function lt as rawLt(left: I32, right: I32): Bool
-  function le as rawLe(left: I32, right: I32): Bool
-  function gt as rawGt(left: I32, right: I32): Bool
-  function ge as rawGe(left: I32, right: I32): Bool
-  function fromInt as rawFromInt(of: Int): Result<I32, OutOfRange>
-  function toInt as rawToInt(of: I32): Int
-  function toString as rawToString(of: I32): String
+extern "rt:ono/fixed_int" {
+  function narrow as narrowUnchecked(of: Int): I32
+  function widen as widenToInt(of: I32): Int
 }
 
 export function add(left: I32, right: I32): Result<I32, ArithError> {
-  return rawAdd(left, right)
+  let value = try fixed.i32Add(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function sub(left: I32, right: I32): Result<I32, ArithError> {
-  return rawSub(left, right)
+  let value = try fixed.i32Sub(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function mul(left: I32, right: I32): Result<I32, ArithError> {
-  return rawMul(left, right)
+  let value = try fixed.i32Mul(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function div(left: I32, right: I32): Result<I32, ArithError> {
-  return rawDiv(left, right)
+  let value = try fixed.i32Div(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function rem(left: I32, right: I32): Result<I32, ArithError> {
-  return rawRem(left, right)
+  let value = try fixed.i32Rem(
+    left: widenToInt(of: left),
+    right: widenToInt(of: right),
+  )
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function neg(of: I32): Result<I32, ArithError> {
-  return rawNeg(of)
+  let value = try fixed.i32Neg(of: widenToInt(of: of))
+  return Ok(narrowUnchecked(of: value))
 }
 
 export function eq(left: I32, right: I32): Bool {
-  return rawEq(left, right)
+  return widenToInt(of: left) == widenToInt(of: right)
 }
 
 export function lt(left: I32, right: I32): Bool {
-  return rawLt(left, right)
+  return widenToInt(of: left) < widenToInt(of: right)
 }
 
 export function le(left: I32, right: I32): Bool {
-  return rawLe(left, right)
+  return widenToInt(of: left) <= widenToInt(of: right)
 }
 
 export function gt(left: I32, right: I32): Bool {
-  return rawGt(left, right)
+  return widenToInt(of: left) > widenToInt(of: right)
 }
 
 export function ge(left: I32, right: I32): Bool {
-  return rawGe(left, right)
+  return widenToInt(of: left) >= widenToInt(of: right)
 }
 
 export function fromInt(of: Int): Result<I32, OutOfRange> {
-  return rawFromInt(of)
+  if (of < -2147483648 || of > 2147483647) {
+    return Err(OutOfRange)
+  }
+
+  return Ok(narrowUnchecked(of: of))
 }
 
 export function toInt(of: I32): Int {
-  return rawToInt(of)
+  return widenToInt(of: of)
 }
 
 export function toString(of: I32): String {
-  return rawToString(of)
+  return fixed.decimalString(of: widenToInt(of: of))
+}
+
+extern "./i32_shim.mjs" for web implements {
+  add as add
+  sub as sub
+  mul as mul
+  div as div
+  rem as rem
+  neg as neg
+  eq as eq
+  lt as lt
+  le as le
+  gt as gt
+  ge as ge
+  fromInt as fromInt
+  toInt as toInt
+  toString as toString
 }

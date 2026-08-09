@@ -1,0 +1,21 @@
+extern "./extern_posix_declarations.h" for posix {
+  type "ono_test_token" as Token
+  type "ono_test_handle" as =Handle
+  constant "ONO_TEST_TOKEN" as testToken: Token
+  constant "ONO_TEST_OFFSET" as testOffset: Int
+  constant "ONO_TEST_ENABLED" as testEnabled: Bool
+  function "ono_test_token_matches" as tokenMatches(token: Token): Bool
+  function "ono_test_open" as open(seed: Int): =Handle
+  function "ono_test_close" as close(handle: =Handle): Int
+}
+
+export function main(): Int {
+  if (tokenMatches(token: testToken) && testEnabled && testOffset == 2) {
+    let =handle = open(seed: 40)
+    let result = close(handle)
+
+    return result == 42 ? 0 : 2
+  }
+
+  return 1
+}

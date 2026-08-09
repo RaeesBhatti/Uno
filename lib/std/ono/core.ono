@@ -9,9 +9,19 @@ export type Ordering =
   | Equal
   | Greater
 
-/// JSON / decode failure (path + message). Shared so `ono:json` and `ono:decode`
-/// use one type (avoids a package cycle if either imported the other).
+/// Structured decode failure. `path` identifies the rejected wire location and
+/// `message` explains the violated schema invariant. Kept in core so format
+/// codecs and schemas share one error type without a package cycle.
 export type DecodeError = DecodeError(path: String, message: String)
+
+/// Failure while validating or serializing an Ono value through a schema.
+export type EncodeError = EncodeError(path: String, message: String)
+
+/// Construct a decode failure outside this module without relying on an
+/// imported union-constructor symbol at the native ABI boundary.
+export function makeDecodeError(path: String, message: String): DecodeError {
+  return DecodeError(path: path, message: message)
+}
 
 /// Keep or drop an element in `list.filter` (not `Option` — filter must not map).
 export type Filter =

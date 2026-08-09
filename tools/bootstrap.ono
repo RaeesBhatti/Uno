@@ -11,7 +11,6 @@
 import "ono:list"
 import "ono:string"
 import "posix:io"
-import "posix:fs"
 import "file:./lib.ono" as lib
 import { type Pred, Yes, No } from "file:./lib.ono"
 import "file:./gates.ono" as gates
@@ -82,13 +81,12 @@ function buildStage(compiler: String, output: String, label: String): Int {
     io.eprint(message: "error: cannot create bootstrap stage " + output)
     return 2
   } else {
-    // 1 GiB: R-LINEAR (and growing check.ono) needs more arena than the
-    // historical 512 MiB when a stage rebuilds the compiler under itself.
+    // Keep compiler-sized builds inside the normal managed-heap ceiling.
     let code = lib.runExitBounded(
       cmd: "/usr/bin/env",
       args: [
-        "ONO_MAX_HEAP_BYTES=1073741824",
-        "ONO_STACK_SIZE=268435456",
+        "ONO_MAX_HEAP_BYTES=402653184",
+        "ONO_STACK_SIZE=67108864",
         compiler,
         "build",
         "src/main.ono",

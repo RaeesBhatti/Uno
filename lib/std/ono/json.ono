@@ -1,104 +1,14 @@
-// ono:json — parse, construct, and stringify JSON (closed wire values).
-//
-// Build with constructors (`string` / `object` / …), then `stringify`.
-// Decode via `ono:decode` after `parse`.
+// ono:json — compile reusable schemas into first-class JSON codecs.
 
-import { type DecodeError } from "ono:core"
-import { type Dict } from "ono:dict"
+import "ono:codec" as codecLib
+import { type Codec } from "ono:codec"
+import { type Schema } from "ono:schema"
+import "ono:json_kernel" as kernel
 
-/// Opaque JSON value (host representation; use constructors + `stringify` / `parse`).
-export type JsonValue = JsonValue
-
-extern "./json_shim.mjs" {
-  function parse as rawParse(of: String): Result<JsonValue, DecodeError>
-  function stringify as rawStringify(of: JsonValue): String
-  function string as rawString(of: String): JsonValue
-  function int as rawInt(of: Int): JsonValue
-  function float as rawFloat(of: Float): JsonValue
-  function bool as rawBool(of: Bool): JsonValue
-  function nullValue as rawNull(unused: Int): JsonValue
-  function array as rawArray(of: List<JsonValue>): JsonValue
-  function object as rawObject(entries: Dict<String, JsonValue>): JsonValue
-  function get as rawGet(of: JsonValue, key: String): Option<JsonValue>
-  function asString as rawAsString(of: JsonValue): Option<String>
-  function asInt as rawAsInt(of: JsonValue): Option<Int>
-  function asFloat as rawAsFloat(of: JsonValue): Option<Float>
-  function asBool as rawAsBool(of: JsonValue): Option<Bool>
-  function asList as rawAsList(of: JsonValue): Option<List<JsonValue>>
-  function asObject as rawAsObject(of: JsonValue): Option<Dict<String, JsonValue>>
-}
-
-export function parse(of: String): Result<JsonValue, DecodeError> {
-  return rawParse(of)
-}
-
-export function stringify(of: JsonValue): String {
-  return rawStringify(of)
-}
-
-// ── Constructors (typed instances → JsonValue) ─────────────────────────
-
-export function string(of: String): JsonValue {
-  return rawString(of)
-}
-
-export function int(of: Int): JsonValue {
-  return rawInt(of)
-}
-
-/// Construct a JSON number from a finite Ono `Float`.
-export function float(of: Float): JsonValue {
-  return rawFloat(of)
-}
-
-export function bool(of: Bool): JsonValue {
-  return rawBool(of)
-}
-
-/// JSON `null`.
-export function nullValue(unused: Int): JsonValue {
-  return rawNull(unused: unused)
-}
-
-export function array(of: List<JsonValue>): JsonValue {
-  return rawArray(of)
-}
-
-/// Object from a string-key dict of JSON values (later keys win).
-export function object(entries: Dict<String, JsonValue>): JsonValue {
-  return rawObject(entries)
-}
-
-/// Safely read an object member. `None` means the value is not an object or
-/// the member is absent; JSON `null` remains a present `JsonValue`.
-export function get(of: JsonValue, key: String): Option<JsonValue> {
-  return rawGet(of: of, key: key)
-}
-
-export function asString(of: JsonValue): Option<String> {
-  return rawAsString(of: of)
-}
-
-export function asInt(of: JsonValue): Option<Int> {
-  return rawAsInt(of: of)
-}
-
-/// Decode a JSON number as a finite `Float`. JSON integers are accepted and
-/// widened so callers can handle the JSON number domain without branching.
-export function asFloat(of: JsonValue): Option<Float> {
-  return rawAsFloat(of: of)
-}
-
-export function asBool(of: JsonValue): Option<Bool> {
-  return rawAsBool(of: of)
-}
-
-export function asList(of: JsonValue): Option<List<JsonValue>> {
-  return rawAsList(of: of)
-}
-
-/// Decode a JSON object into its ordered key/value dictionary. `None`
-/// distinguishes arrays and scalar values from objects, including `{}`.
-export function asObject(of: JsonValue): Option<Dict<String, JsonValue>> {
-  return rawAsObject(of: of)
+/// Interpret a structural schema as a UTF-8 JSON text codec.
+export function codec<T>(using: Schema<T>): Codec<String, T> {
+  return codecLib.make(
+    decode: (input: String) => kernel.decode(input: input, using: using),
+    encode: (value: T) => kernel.encode(value: value, using: using),
+  )
 }

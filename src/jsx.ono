@@ -21,40 +21,110 @@ type AttrR = AttrR(
 )
 type ChildrenR = ChildrenR(ok: Pred, items: String, end: Int, at: Int, message: String)
 
+type ExpandStep =
+  | ExpandDone(result: ExpandResult)
+  | ExpandContinue(pos: Int, segmentStart: Int, acc: String)
+
 export function expand(source: String): ExpandResult {
-  return expandFrom(source: source, pos: 0, acc: "")
+  return expandChunks(source: source, pos: 0, segmentStart: 0, acc: "")
 }
 
-function expandFrom(source: String, pos: Int, acc: String): ExpandResult {
+function expandChunks(
+  source: String,
+  pos: Int,
+  segmentStart: Int,
+  acc: String,
+): ExpandResult {
+  return match expandFrom(
+    source: source,
+    pos: pos,
+    segmentStart: segmentStart,
+    acc: acc,
+    fuel: 4096,
+  ) {
+    ExpandDone(result: result) => result,
+    ExpandContinue(pos: next, segmentStart: nextSegment, acc: nextAcc) => expandChunks(
+      source: source,
+      pos: next,
+      segmentStart: nextSegment,
+      acc: nextAcc,
+    ),
+  }
+}
+
+function expandFrom(
+  source: String,
+  pos: Int,
+  segmentStart: Int,
+  acc: String,
+  fuel: Int,
+): ExpandStep {
   let n = string.length(of: source)
   if (!(pos < n)) {
-    return Expanded(source: acc)
+    return ExpandDone(result: Expanded(
+      source: acc + string.slice(of: source, from: segmentStart, to: pos),
+    ))
   } else if (startsAt(source: source, pos: pos, text: "//") == Yes) {
     let end = lineEnd(source: source, pos: pos)
-    return expandFrom(
+    return continueExpand(
       source: source,
       pos: end,
-      acc: acc + string.slice(of: source, from: pos, to: end),
+      segmentStart: segmentStart,
+      acc: acc,
+      fuel: fuel,
     )
   } else if (util.charAt(s: source, i: pos) == "\"") {
     let end = quotedEnd(source: source, pos: next(i: pos), escaped: No)
-    return expandFrom(
+    return continueExpand(
       source: source,
       pos: end,
-      acc: acc + string.slice(of: source, from: pos, to: end),
+      segmentStart: segmentStart,
+      acc: acc,
+      fuel: fuel,
     )
   } else if (looksLikeJsx(source: source, pos: pos) == Yes) {
     let el = element(source: source, pos: pos)
     if (el.ok == Yes) {
-      return expandFrom(source: source, pos: el.end, acc: acc + el.text)
+      return continueExpand(
+        source: source,
+        pos: el.end,
+        segmentStart: el.end,
+        acc: acc + string.slice(of: source, from: segmentStart, to: pos) + el.text,
+        fuel: fuel,
+      )
     } else {
-      return ExpandFailed(at: el.at, message: el.message)
+      return ExpandDone(result: ExpandFailed(at: el.at, message: el.message))
     }
+  } else {
+    return continueExpand(
+      source: source,
+      pos: next(i: pos),
+      segmentStart: segmentStart,
+      acc: acc,
+      fuel: fuel,
+    )
+  }
+}
+
+function continueExpand(
+  source: String,
+  pos: Int,
+  segmentStart: Int,
+  acc: String,
+  fuel: Int,
+): ExpandStep {
+  if (fuel <= 1) {
+    return ExpandContinue(pos: pos, segmentStart: segmentStart, acc: acc)
   } else {
     return expandFrom(
       source: source,
-      pos: next(i: pos),
-      acc: acc + util.charAt(s: source, i: pos),
+      pos: pos,
+      segmentStart: segmentStart,
+      acc: acc,
+      fuel: match fuel - 1 {
+        Ok(value) => value,
+        Err(_) => 1,
+      },
     )
   }
 }

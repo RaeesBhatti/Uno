@@ -4,7 +4,9 @@ import { Keep, Drop } from "ono:core"
 import "ono:log"
 import "ono:string"
 import "ono:json"
-import "ono:decode"
+import "ono:codec"
+import "ono:schema"
+import { type Schema } from "ono:schema"
 import "ono:result"
 
 type Row = Row(name: String, active: Bool)
@@ -13,9 +15,11 @@ type DemoError =
   | JsonFailed(message: String)
   | DecodeFailed(message: String)
 
-let decodeUsers = decode.list(
-  of: decode.shape(of: Row, fields: { name: decode.string, active: decode.bool }),
-)
+let row: Schema<Row> = schema.shape({
+  name: schema.required(values: schema.string),
+  active: schema.required(values: schema.bool),
+})
+let usersJson = json.codec(using: schema.list(of: row))
 
 function activeNames(of: List<Row>): List<String> {
   return of
@@ -25,13 +29,11 @@ function activeNames(of: List<Row>): List<String> {
 }
 
 export function main(): Result<Int, DemoError> {
-  let payload = try json.parse(
-    of: "[{\"name\":\"ana\",\"active\":true},{\"name\":\"bo\",\"active\":false}]",
+  let users = try codec.decode(
+    input: "[{\"name\":\"ana\",\"active\":true},{\"name\":\"bo\",\"active\":false}]",
+    using: usersJson,
   )
     |> result.mapErr(to: (e) => JsonFailed(message: "json: " + e.message))
-  let users = try payload
-    |> decode.parse(using: decodeUsers)
-    |> result.mapErr(to: (e) => DecodeFailed(message: "decode at " + e.path))
   let names = activeNames(of: users)
 
   return match names {

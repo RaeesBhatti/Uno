@@ -100,7 +100,7 @@ export function resumeManagedFineGrained<Model, EventError>(
     stateElementId: stateElementId,
     fallback: initial,
   )
-  let state = reactive.store(loaded.model)
+  let state = reactive.store(initial: loaded.model)
   let receive = (event: UiEvent) => handle(state, event)
   // Bind the branch result so even a compiler predating the non-tail-if
   // emitter fix cannot return before `initialize` while bootstrapping itself.
@@ -161,6 +161,10 @@ export function resume<Model, Msg>(
     action: action,
     payload: payload,
     value: value,
+    control: false,
+    alt: false,
+    shift: false,
+    meta: false,
     decode: decode,
     update: update,
   )

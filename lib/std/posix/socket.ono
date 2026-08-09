@@ -107,7 +107,7 @@ function awaitConnect(
       let _ = net.close(reactor: afterWait)
       produce AwaitConnectFailed(error: timeoutError(operation: "socket.connect"))
     },
-    WaitFailed(=afterWait, error) => {
+    ReactorWaitFailed(=afterWait, error) => {
       let _ = net.close(reactor: afterWait)
       produce AwaitConnectFailed(error: error)
     },
@@ -157,7 +157,7 @@ function awaitConnectOn(
         error: error,
       ),
     },
-    WaitFailed(=afterWait, error) => match net.closePending(
+    ReactorWaitFailed(=afterWait, error) => match net.closePending(
       reactor: afterWait,
       connection: pending,
     ) {
@@ -297,7 +297,7 @@ function readFrom(
         let _ = net.close(reactor: afterWait)
         produce SocketReadFailed(error: timeoutError(operation: "socket.read"))
       },
-      WaitFailed(=afterWait, error) => {
+      ReactorWaitFailed(=afterWait, error) => {
         let _ = net.close(reactor: afterWait)
         produce SocketReadFailed(error: error)
       },
@@ -390,7 +390,7 @@ function writeFrom(
           let _ = net.close(reactor: afterWait)
           produce SocketWriteFailed(error: timeoutError(operation: "socket.write"))
         },
-        WaitFailed(=afterWait, error) => {
+        ReactorWaitFailed(=afterWait, error) => {
           let _ = net.close(reactor: afterWait)
           produce SocketWriteFailed(error: error)
         },

@@ -20,6 +20,14 @@
   "extern" @context
   path: (string) @name) @item
 
+(extern_posix_function_type
+  "function" @context
+  name: (type_identifier) @name) @item
+
+(extern_posix_callback
+  "callback" @context
+  name: (identifier) @name) @item
+
 (test_declaration
   "test" @context
   name: (string) @name) @item

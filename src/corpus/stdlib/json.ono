@@ -1,9 +1,9 @@
-import "ono:json"
+import "ono:json_value" as json
+import { JsonInt } from "ono:json_value"
+
 export function main(): Int {
-  let j = json.int(of: 42)
-  let s = json.stringify(of: j)
-  return match json.parse(of: s) {
-    Ok(_) => 42,
+  return match json.stringify(value: JsonInt(42)) {
     Err(_) => 0,
+    Ok(text) => match json.parse(source: text) | Ok(JsonInt(42)) => 42 | _ => 0,
   }
 }

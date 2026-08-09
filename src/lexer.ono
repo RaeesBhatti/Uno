@@ -67,6 +67,14 @@ export type LexResult = LexResult(
   diagnostics: List<Diagnostic>,
 )
 
+// Token scanners return to this bounded trampoline instead of recursively
+// retaining one native frame per token in the source file. A chunk still uses
+// ordinary direct Ono calls, but every 256 token transitions it unwinds before
+// continuing. Long compiler modules therefore cannot exhaust the native stack.
+type LexStep =
+  | LexDone(result: LexResult)
+  | LexContinue(pos: Int, tokens: List<Token>, diagnostics: List<Diagnostic>)
+
 export function lex(source: String): LexResult {
   return match jsx.expand(source: source) {
     ExpandFailed(at: at, message: message) => LexResult(
@@ -83,11 +91,28 @@ function lexExpanded(source: String): LexResult {
   // like node shebangs on .js files.
   let start = skipShebang(source: source, pos: 0)
   // Tokens are prepended (O(1) stack) then reversed so append never deep-recurses.
-  let raw = lexGo(source: source, pos: start, tokens: [], diags: [])
+  let raw = lexChunks(source: source, pos: start, tokens: [], diags: [])
   return LexResult(
     tokens: list.reverse(of: raw.tokens),
     diagnostics: list.reverse(of: raw.diagnostics),
   )
+}
+
+function lexChunks(
+  source: String,
+  pos: Int,
+  tokens: List<Token>,
+  diags: List<Diagnostic>,
+): LexResult {
+  return match lexChunk(source: source, pos: pos, tokens: tokens, diags: diags, fuel: 256) {
+    LexDone(result: result) => result,
+    LexContinue(pos: next, tokens: nextTokens, diagnostics: nextDiags) => lexChunks(
+      source: source,
+      pos: next,
+      tokens: nextTokens,
+      diags: nextDiags,
+    ),
+  }
 }
 
 /// If `source` begins with `#!`, return the index just after the first newline
@@ -115,37 +140,40 @@ function skipShebang(source: String, pos: Int): Int {
   }
 }
 
-function lexGo(
+function lexChunk(
   source: String,
   pos: Int,
   tokens: List<Token>,
   diags: List<Diagnostic>,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
   if (!(pos < n)) {
     let tok = Token(kind: TkEof, span: diag.span(start: pos, end: pos))
-    return LexResult(
+    return LexDone(result: LexResult(
       tokens: list.prepend(item: tok, onto: tokens),
       diagnostics: diags,
-    )
+    ))
   } else {
     let ch = util.charAt(s: source, i: pos)
     if (util.isWhitespace(ch) == Yes) {
-      return lexGo(source: source, pos: inc(p: pos), tokens: tokens, diags: diags)
+      return continueLex(source: source, pos: inc(p: pos), tokens: tokens, diags: diags, fuel: fuel)
     } else if (ch == "\n") {
       let tok = Token(kind: TkNewline, span: diag.span(start: pos, end: inc(p: pos)))
-      return lexGo(
+      return continueLex(
         source: source,
         pos: inc(p: pos),
         tokens: list.prepend(item: tok, onto: tokens),
         diags: diags,
+        fuel: fuel,
       )
     } else if (ch == "/" && util.charAt(s: source, i: inc(p: pos)) == "/") {
-      return lexGo(
+      return continueLex(
         source: source,
         pos: skipLine(source: source, pos: pos),
         tokens: tokens,
         diags: diags,
+        fuel: fuel,
       )
     } else if (ch == "/" && util.charAt(s: source, i: inc(p: pos)) == "*") {
       // Host E0008: block comments are not supported.
@@ -154,6 +182,7 @@ function lexGo(
         start: pos,
         tokens: tokens,
         diags: diags,
+        fuel: fuel,
       )
     } else if (ch == "_") {
       // Bare `_` is the wildcard token; `_foo` / `_rm` is E0010 (not an ident).
@@ -162,13 +191,38 @@ function lexGo(
         start: pos,
         tokens: tokens,
         diags: diags,
+        fuel: fuel,
       )
     } else if (util.isAlpha(ch) == Yes) {
-      return lexIdent(source: source, start: pos, pos: pos, tokens: tokens, diags: diags)
+      return lexIdent(
+        source: source,
+        start: pos,
+        pos: pos,
+        tokens: tokens,
+        diags: diags,
+        fuel: fuel,
+      )
     } else if (util.isDigit(ch) == Yes) {
-      return lexNumber(source: source, start: pos, pos: pos, tokens: tokens, diags: diags)
+      return lexNumber(
+        source: source,
+        start: pos,
+        pos: pos,
+        tokens: tokens,
+        diags: diags,
+        fuel: fuel,
+      )
     } else if (ch == "\"") {
-      return lexString(source: source, start: pos, pos: inc(p: pos), acc: "", tokens: tokens, diags: diags)
+      let bodyStart = inc(p: pos)
+      return lexString(
+        source: source,
+        start: pos,
+        pos: bodyStart,
+        segmentStart: bodyStart,
+        acc: "",
+        tokens: tokens,
+        diags: diags,
+        fuel: fuel,
+      )
     } else if (ch == "`") {
       return lexTemplate(
         source: source,
@@ -178,10 +232,34 @@ function lexGo(
         tokens: tokens,
         diags: diags,
         isHead: Yes,
+        fuel: fuel,
       )
     } else {
-      return lexPunct(source: source, pos: pos, tokens: tokens, diags: diags)
+      return lexPunct(source: source, pos: pos, tokens: tokens, diags: diags, fuel: fuel)
     }
+  }
+}
+
+function continueLex(
+  source: String,
+  pos: Int,
+  tokens: List<Token>,
+  diags: List<Diagnostic>,
+  fuel: Int,
+): LexStep {
+  if (fuel <= 1) {
+    return LexContinue(pos: pos, tokens: tokens, diagnostics: diags)
+  } else {
+    return lexChunk(
+      source: source,
+      pos: pos,
+      tokens: tokens,
+      diags: diags,
+      fuel: match fuel - 1 {
+        Ok(value) => value,
+        Err(_) => 1,
+      },
+    )
   }
 }
 
@@ -209,7 +287,8 @@ function lexBlockCommentRejected(
   start: Int,
   tokens: List<Token>,
   diags: List<Diagnostic>,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
   let end = findBlockCommentEnd(source: source, pos: inc(p: inc(p: start)), n: n)
   let d = diag.error(
@@ -217,11 +296,12 @@ function lexBlockCommentRejected(
     span: diag.span(start: start, end: end),
     message: "block comments are not supported",
   )
-  return lexGo(
+  return continueLex(
     source: source,
     pos: end,
     tokens: tokens,
     diags: list.prepend(item: d, onto: diags),
+    fuel: fuel,
   )
 }
 
@@ -246,7 +326,8 @@ function lexUnderscore(
   start: Int,
   tokens: List<Token>,
   diags: List<Diagnostic>,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
   let after = inc(p: start)
   if (after < n && util.isIdentContinue(ch: util.charAt(s: source, i: after)) == Yes) {
@@ -259,20 +340,22 @@ function lexUnderscore(
       message: "`_` cannot start an identifier: `" + text + "`",
       hint: "`_` stands alone only as the wildcard pattern (§4.5)",
     )
-    return lexGo(
+    return continueLex(
       source: source,
       pos: end,
       tokens: tokens,
       diags: list.prepend(item: d, onto: diags),
+      fuel: fuel,
     )
   } else {
     // Bare `_` → lowercase ident so parser can treat `let _` / patterns as wild.
     let tok = Token(kind: TkLower("_"), span: diag.span(start: start, end: after))
-    return lexGo(
+    return continueLex(
       source: source,
       pos: after,
       tokens: list.prepend(item: tok, onto: tokens),
       diags: diags,
+      fuel: fuel,
     )
   }
 }
@@ -294,13 +377,28 @@ function lexIdent(
   pos: Int,
   tokens: List<Token>,
   diags: List<Diagnostic>,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
   let ch = util.charAt(s: source, i: pos)
   if ((pos < n) && util.isAlpha(ch) == Yes) {
-    return lexIdent(source: source, start: start, pos: inc(p: pos), tokens: tokens, diags: diags)
+    return lexIdent(
+      source: source,
+      start: start,
+      pos: inc(p: pos),
+      tokens: tokens,
+      diags: diags,
+      fuel: fuel,
+    )
   } else if ((pos < n) && util.isDigit(ch) == Yes) {
-    return lexIdent(source: source, start: start, pos: inc(p: pos), tokens: tokens, diags: diags)
+    return lexIdent(
+      source: source,
+      start: start,
+      pos: inc(p: pos),
+      tokens: tokens,
+      diags: diags,
+      fuel: fuel,
+    )
   } else if ((pos < n) && ch == "_") {
     // snake_case & friends: `_` is not an identifier character (host E0010).
     let end = consumeIdentRun(source: source, pos: pos)
@@ -311,11 +409,12 @@ function lexIdent(
       message: "`_` is not allowed in identifiers: `" + text + "`",
       hint: "use camelCase identifiers (e.g. `myName`)",
     )
-    return lexGo(
+    return continueLex(
       source: source,
       pos: end,
       tokens: tokens,
       diags: list.prepend(item: d, onto: diags),
+      fuel: fuel,
     )
   } else {
     // A lexer transition must either advance or terminate. Keep this guard at
@@ -328,10 +427,10 @@ function lexIdent(
         span: diag.span(start: start, end: start),
         message: "internal lexer error: identifier scan made no progress",
       )
-      return LexResult(
+      return LexDone(result: LexResult(
         tokens: tokens,
         diagnostics: list.prepend(item: d, onto: diags),
-      )
+      ))
     } else {
       let name = string.slice(of: source, from: start, to: pos)
       let kind = match token.isKeyword(name: name) {
@@ -343,11 +442,12 @@ function lexIdent(
         },
       }
       let tok = Token(kind: kind, span: diag.span(start: start, end: pos))
-      return lexGo(
+      return continueLex(
         source: source,
         pos: pos,
         tokens: list.prepend(item: tok, onto: tokens),
         diags: diags,
+        fuel: fuel,
       )
     }
   }
@@ -359,7 +459,8 @@ function lexNumber(
   pos: Int,
   tokens: List<Token>,
   diags: List<Diagnostic>,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
   // Hex: 0x / 0X
   if (pos < n && util.charAt(s: source, i: pos) == "0") {
@@ -375,6 +476,7 @@ function lexNumber(
           diags: diags,
           digits: 0,
           prevDigit: No,
+          fuel: fuel,
         )
       } else {
         return lexDigitRun(
@@ -385,6 +487,7 @@ function lexNumber(
           diags: diags,
           prevDigit: No,
           isFloat: No,
+          fuel: fuel,
         )
       }
     } else {
@@ -396,6 +499,7 @@ function lexNumber(
         diags: diags,
         prevDigit: No,
         isFloat: No,
+        fuel: fuel,
       )
     }
   } else {
@@ -407,6 +511,7 @@ function lexNumber(
       diags: diags,
       prevDigit: No,
       isFloat: No,
+      fuel: fuel,
     )
   }
 }
@@ -420,7 +525,8 @@ function lexHex(
   diags: List<Diagnostic>,
   digits: Int,
   prevDigit: Pred,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
   if (!(pos < n)) {
     return finishHex(
@@ -430,6 +536,7 @@ function lexHex(
       tokens: tokens,
       diags: diags,
       digits: digits,
+      fuel: fuel,
     )
   } else {
     let ch = util.charAt(s: source, i: pos)
@@ -445,6 +552,7 @@ function lexHex(
           Err(_) => digits,
         },
         prevDigit: Yes,
+        fuel: fuel,
       )
     } else if (ch == "_") {
       let nextPos = inc(p: pos)
@@ -474,6 +582,7 @@ function lexHex(
         diags: d2,
         digits: digits,
         prevDigit: No,
+        fuel: fuel,
       )
     } else {
       return finishHex(
@@ -483,6 +592,7 @@ function lexHex(
         tokens: tokens,
         diags: diags,
         digits: digits,
+        fuel: fuel,
       )
     }
   }
@@ -495,18 +605,20 @@ function finishHex(
   tokens: List<Token>,
   diags: List<Diagnostic>,
   digits: Int,
-): LexResult {
+  fuel: Int,
+): LexStep {
   if (digits == 0) {
     let d = diag.error(
       code: "E0006",
       span: diag.span(start: start, end: pos),
       message: "hex literal needs at least one digit after `0x`",
     )
-    return lexGo(
+    return continueLex(
       source: source,
       pos: pos,
       tokens: tokens,
       diags: list.prepend(item: d, onto: diags),
+      fuel: fuel,
     )
   } else {
     let text = string.slice(of: source, from: start, to: pos)
@@ -515,11 +627,12 @@ function finishHex(
     // keep lexeme as Int via hex digit fold.
     let value = parseHexValue(s: cleaned, i: 2, acc: 0)
     let tok = Token(kind: TkInt(value), span: diag.span(start: start, end: pos))
-    return lexGo(
+    return continueLex(
       source: source,
       pos: pos,
       tokens: list.prepend(item: tok, onto: tokens),
       diags: diags,
+      fuel: fuel,
     )
   }
 }
@@ -605,7 +718,8 @@ function lexDigitRun(
   diags: List<Diagnostic>,
   prevDigit: Pred,
   isFloat: Pred,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
   if (pos < n && util.isDigit(ch: util.charAt(s: source, i: pos)) == Yes) {
     return lexDigitRun(
@@ -616,6 +730,7 @@ function lexDigitRun(
       diags: diags,
       prevDigit: Yes,
       isFloat: isFloat,
+      fuel: fuel,
     )
   } else if (pos < n && util.charAt(s: source, i: pos) == "_") {
     let nextPos = inc(p: pos)
@@ -645,6 +760,7 @@ function lexDigitRun(
       diags: d2,
       prevDigit: No,
       isFloat: isFloat,
+      fuel: fuel,
     )
   } else if (pos < n && util.charAt(s: source, i: pos) == "." && isFloat == No) {
     let next = util.charAt(s: source, i: inc(p: pos))
@@ -657,6 +773,7 @@ function lexDigitRun(
         diags: diags,
         prevDigit: No,
         isFloat: Yes,
+        fuel: fuel,
       )
     } else {
       return finishNumber(
@@ -666,6 +783,7 @@ function lexDigitRun(
         tokens: tokens,
         diags: diags,
         isFloat: isFloat,
+        fuel: fuel,
       )
     }
   } else if (pos < n) {
@@ -693,6 +811,7 @@ function lexDigitRun(
           diags: diags,
           prevDigit: No,
           isFloat: Yes,
+          fuel: fuel,
         )
       } else {
         return finishNumber(
@@ -702,6 +821,7 @@ function lexDigitRun(
           tokens: tokens,
           diags: diags,
           isFloat: isFloat,
+          fuel: fuel,
         )
       }
     } else if ((ch == "e" || ch == "E") && isFloat == Yes) {
@@ -726,6 +846,7 @@ function lexDigitRun(
           diags: diags,
           prevDigit: No,
           isFloat: Yes,
+          fuel: fuel,
         )
       } else {
         return finishNumber(
@@ -735,6 +856,7 @@ function lexDigitRun(
           tokens: tokens,
           diags: diags,
           isFloat: isFloat,
+          fuel: fuel,
         )
       }
     } else {
@@ -745,6 +867,7 @@ function lexDigitRun(
         tokens: tokens,
         diags: diags,
         isFloat: isFloat,
+        fuel: fuel,
       )
     }
   } else {
@@ -755,6 +878,7 @@ function lexDigitRun(
       tokens: tokens,
       diags: diags,
       isFloat: isFloat,
+      fuel: fuel,
     )
   }
 }
@@ -766,7 +890,8 @@ function finishNumber(
   tokens: List<Token>,
   diags: List<Diagnostic>,
   isFloat: Pred,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let text = string.slice(of: source, from: start, to: pos)
   let cleaned = stripUnderscores(s: text, i: 0, acc: "")
   if (isFloat == Yes) {
@@ -774,7 +899,15 @@ function finishNumber(
       kind: TkFloat(cleaned),
       span: diag.span(start: start, end: pos),
     )
-    let d2 = if (float.literalIsFinite(text: cleaned)) {
+    let finite = match float.parseFiniteDecimal(
+      source: cleaned,
+      from: 0,
+      to: string.utf8ByteLength(of: cleaned),
+    ) {
+      Some(_) => Yes,
+      None => No,
+    }
+    let d2 = if (finite == Yes) {
       produce diags
     } else {
       produce list.prepend(
@@ -786,11 +919,12 @@ function finishNumber(
         onto: diags,
       )
     }
-    return lexGo(
+    return continueLex(
       source: source,
       pos: pos,
       tokens: list.prepend(item: tok, onto: tokens),
       diags: d2,
+      fuel: fuel,
     )
   } else {
     // Host E0006: leading zeros ban (`0755`); `0` alone is fine.
@@ -801,11 +935,12 @@ function finishNumber(
         message: "leading zeros are not allowed in numeric literals: `" + text + "`",
         hint: "Ono has no octal literals; use decimal or hex (§2.3)",
       )
-      return lexGo(
+      return continueLex(
         source: source,
         pos: pos,
         tokens: tokens,
         diags: list.prepend(item: d, onto: diags),
+        fuel: fuel,
       )
     } else {
       // Host E0005: Int must fit ±(2^53 − 1). Digit-string compare avoids
@@ -816,11 +951,12 @@ function finishNumber(
           span: diag.span(start: start, end: pos),
           message: "Int literal `" + text + "` is outside ±(2^53 − 1) (§3.1)",
         )
-        return lexGo(
+        return continueLex(
           source: source,
           pos: pos,
           tokens: tokens,
           diags: list.prepend(item: d, onto: diags),
+          fuel: fuel,
         )
       } else {
         let kind = match util.parseIntDecimal(s: cleaned) {
@@ -828,11 +964,12 @@ function finishNumber(
           Err(_) => TkInt(0),
         }
         let tok = Token(kind: kind, span: diag.span(start: start, end: pos))
-        return lexGo(
+        return continueLex(
           source: source,
           pos: pos,
           tokens: list.prepend(item: tok, onto: tokens),
           diags: diags,
+          fuel: fuel,
         )
       }
     }
@@ -911,157 +1048,130 @@ function lexString(
   source: String,
   start: Int,
   pos: Int,
+  segmentStart: Int,
   acc: String,
   tokens: List<Token>,
   diags: List<Diagnostic>,
-): LexResult {
-  // Flattened control flow: every path ends in a single `return` so the
-  // LLVM emitter never has to join a returning arm with a non-returning one
-  // (partial-return if/else leaves a bare if.end under older emitIf).
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
-  return if (!(pos < n)) {
+  if (!(pos < n)) {
     let d = diag.error(code: "E0002", span: diag.span(start: start, end: pos), message: "unterminated string")
-    produce LexResult(tokens: tokens, diagnostics: list.prepend(item: d, onto: diags))
-  } else {
-    produce lexStringBody(
-      source: source,
-      start: start,
-      pos: pos,
-      acc: acc,
+    return LexDone(result: LexResult(
       tokens: tokens,
-      diags: diags,
-      n: n,
-    )
-  }
-}
-
-function lexStringBody(
-  source: String,
-  start: Int,
-  pos: Int,
-  acc: String,
-  tokens: List<Token>,
-  diags: List<Diagnostic>,
-  n: Int,
-): LexResult {
-  let ch = util.charAt(s: source, i: pos)
-  if (ch == "\"") {
-    let tok = Token(kind: TkStr(acc), span: diag.span(start: start, end: inc(p: pos)))
-    return lexGo(
-      source: source,
-      pos: inc(p: pos),
-      tokens: list.prepend(item: tok, onto: tokens),
-      diags: diags,
-    )
+      diagnostics: list.prepend(item: d, onto: diags),
+    ))
   } else {
-    if (ch == "\\") {
-      return lexStringEscape(
+    let ch = util.charAt(s: source, i: pos)
+    if (ch == "\"") {
+      let value = acc + string.slice(of: source, from: segmentStart, to: pos)
+      let tok = Token(kind: TkStr(value), span: diag.span(start: start, end: inc(p: pos)))
+      return continueLex(
+        source: source,
+        pos: inc(p: pos),
+        tokens: list.prepend(item: tok, onto: tokens),
+        diags: diags,
+        fuel: fuel,
+      )
+    } else if (ch == "\n") {
+      let d = diag.error(
+        code: "E0002",
+        span: diag.span(start: start, end: pos),
+        message: "unterminated string",
+      )
+      return LexDone(result: LexResult(
+        tokens: tokens,
+        diagnostics: list.prepend(item: d, onto: diags),
+      ))
+    } else if (ch != "\\") {
+      return lexString(
         source: source,
         start: start,
-        pos: pos,
+        pos: inc(p: pos),
+        segmentStart: segmentStart,
         acc: acc,
         tokens: tokens,
         diags: diags,
-        n: n,
+        fuel: fuel,
       )
     } else {
-      if (ch == "\n") {
+      let escPos = inc(p: pos)
+      if (!(escPos < n)) {
         let d = diag.error(
           code: "E0002",
           span: diag.span(start: start, end: pos),
           message: "unterminated string",
         )
-        return LexResult(tokens: tokens, diagnostics: list.prepend(item: d, onto: diags))
-      } else {
-        return lexString(
-          source: source,
-          start: start,
-          pos: inc(p: pos),
-          acc: acc + ch,
+        return LexDone(result: LexResult(
           tokens: tokens,
-          diags: diags,
-        )
-      }
-    }
-  }
-}
-
-function lexStringEscape(
-  source: String,
-  start: Int,
-  pos: Int,
-  acc: String,
-  tokens: List<Token>,
-  diags: List<Diagnostic>,
-  n: Int,
-): LexResult {
-  let escPos = inc(p: pos)
-  if (!(escPos < n)) {
-    let d = diag.error(
-      code: "E0002",
-      span: diag.span(start: start, end: pos),
-      message: "unterminated string",
-    )
-    return LexResult(tokens: tokens, diagnostics: list.prepend(item: d, onto: diags))
-  } else {
-    let esc = util.charAt(s: source, i: escPos)
-    // Host E0003: only n/t/"/\/u escapes; unknown → error, still recover.
-    if (esc == "u") {
-      let unicode = parseUnicodeEscape(
-        source: source,
-        slash: pos,
-        uPos: escPos,
-        n: n,
-        diags: diags,
-      )
-      return lexString(
-        source: source,
-        start: start,
-        pos: unicode.next,
-        acc: acc + unicode.piece,
-        tokens: tokens,
-        diags: unicode.diagnostics,
-      )
-    } else if (esc == "n" || esc == "t" || esc == "\"" || esc == "\\") {
-      let piece = if (esc == "n") {
-        produce "\n"
+          diagnostics: list.prepend(item: d, onto: diags),
+        ))
       } else {
-        if (esc == "t") {
-          produce "\t"
-        } else {
-          if (esc == "\"") {
-            produce "\""
+        let esc = util.charAt(s: source, i: escPos)
+        let prefix = acc + string.slice(of: source, from: segmentStart, to: pos)
+        // Host E0003: only n/t/"/\/u escapes; unknown → error, still recover.
+        if (esc == "u") {
+          let unicode = parseUnicodeEscape(
+            source: source,
+            slash: pos,
+            uPos: escPos,
+            n: n,
+            diags: diags,
+          )
+          return lexString(
+            source: source,
+            start: start,
+            pos: unicode.next,
+            segmentStart: unicode.next,
+            acc: prefix + unicode.piece,
+            tokens: tokens,
+            diags: unicode.diagnostics,
+            fuel: fuel,
+          )
+        } else if (esc == "n" || esc == "t" || esc == "\"" || esc == "\\") {
+          let piece = if (esc == "n") {
+            produce "\n"
           } else {
-            if (esc == "\\") {
-              produce "\\"
+            if (esc == "t") {
+              produce "\t"
             } else {
-              produce "\\"
+              if (esc == "\"") {
+                produce "\""
+              } else {
+                produce "\\"
+              }
             }
           }
+          let next = inc(p: escPos)
+          return lexString(
+            source: source,
+            start: start,
+            pos: next,
+            segmentStart: next,
+            acc: prefix + piece,
+            tokens: tokens,
+            diags: diags,
+            fuel: fuel,
+          )
+        } else {
+          let d = diag.error(
+            code: "E0003",
+            span: diag.span(start: pos, end: inc(p: escPos)),
+            message: "unknown escape `\\" + esc + "`",
+          )
+          let next = inc(p: escPos)
+          return lexString(
+            source: source,
+            start: start,
+            pos: next,
+            segmentStart: next,
+            acc: prefix,
+            tokens: tokens,
+            diags: list.prepend(item: d, onto: diags),
+            fuel: fuel,
+          )
         }
       }
-      return lexString(
-        source: source,
-        start: start,
-        pos: inc(p: escPos),
-        acc: acc + piece,
-        tokens: tokens,
-        diags: diags,
-      )
-    } else {
-      let d = diag.error(
-        code: "E0003",
-        span: diag.span(start: pos, end: inc(p: escPos)),
-        message: "unknown escape `\\" + esc + "`",
-      )
-      return lexString(
-        source: source,
-        start: start,
-        pos: inc(p: escPos),
-        acc: acc,
-        tokens: tokens,
-        diags: list.prepend(item: d, onto: diags),
-      )
     }
   }
 }
@@ -1195,7 +1305,8 @@ function lexTemplate(
   tokens: List<Token>,
   diags: List<Diagnostic>,
   isHead: Pred,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let n = string.length(of: source)
   if (!(pos < n)) {
     let d = diag.error(
@@ -1203,7 +1314,10 @@ function lexTemplate(
       span: diag.span(start: start, end: pos),
       message: "unterminated template literal",
     )
-    return LexResult(tokens: tokens, diagnostics: list.prepend(item: d, onto: diags))
+    return LexDone(result: LexResult(
+      tokens: tokens,
+      diagnostics: list.prepend(item: d, onto: diags),
+    ))
   } else {
     let ch = util.charAt(s: source, i: pos)
     if (ch == "`") {
@@ -1212,11 +1326,12 @@ function lexTemplate(
         No => TkTemplateTail(acc),
       }
       let tok = Token(kind: kind, span: diag.span(start: start, end: inc(p: pos)))
-      return lexGo(
+      return continueLex(
         source: source,
         pos: inc(p: pos),
         tokens: list.prepend(item: tok, onto: tokens),
         diags: diags,
+        fuel: fuel,
       )
     } else if (ch == "$" && inc(p: pos) < n
       && util.charAt(s: source, i: inc(p: pos)) == "{") {
@@ -1251,6 +1366,7 @@ function lexTemplate(
         tokens: merged,
         diags: d2,
         isHead: No,
+        fuel: fuel,
       )
     } else if (ch == "\\") {
       let esc = util.charAt(s: source, i: inc(p: pos))
@@ -1275,6 +1391,7 @@ function lexTemplate(
         tokens: tokens,
         diags: diags,
         isHead: isHead,
+        fuel: fuel,
       )
     } else {
       return lexTemplate(
@@ -1285,6 +1402,7 @@ function lexTemplate(
         tokens: tokens,
         diags: diags,
         isHead: isHead,
+        fuel: fuel,
       )
     }
   }
@@ -1386,88 +1504,90 @@ function lexPunct(
   pos: Int,
   tokens: List<Token>,
   diags: List<Diagnostic>,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let ch = util.charAt(s: source, i: pos)
   let c1 = util.charAt(s: source, i: inc(p: pos))
   let c2 = util.charAt(s: source, i: inc(p: inc(p: pos)))
   // Multi-char first
   if (ch == "." && c1 == "." && c2 == ".") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: inc(p: pos))), kind: TkEllipsis, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: inc(p: pos))), kind: TkEllipsis, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "." && c1 == ".") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkDotDot, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkDotDot, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "?" && c1 == ".") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkQuestionDot, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkQuestionDot, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "?" && c1 == "?") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkQuestionQuestion, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkQuestionQuestion, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "|" && c1 == "?" && c2 == ">") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: inc(p: pos))), kind: TkPipeQGt, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: inc(p: pos))), kind: TkPipeQGt, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "|" && c1 == ">") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkPipeGt, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkPipeGt, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "|" && c1 == "|") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkPipePipe, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkPipePipe, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "=" && c1 == "=") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkEqEq, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkEqEq, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "!" && c1 == "=") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkBangEq, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkBangEq, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "<" && c1 == "=") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkLtEq, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkLtEq, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == ">" && c1 == "=") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkGtEq, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkGtEq, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "=" && c1 == ">") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkFatArrow, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkFatArrow, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "&" && c1 == "&") {
-    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkAmpAmp, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: inc(p: pos)), kind: TkAmpAmp, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "(") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkLParen, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkLParen, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == ")") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkRParen, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkRParen, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "[") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkLBracket, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkLBracket, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "]") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkRBracket, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkRBracket, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "{") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkLBrace, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkLBrace, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "}") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkRBrace, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkRBrace, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == ",") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkComma, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkComma, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == ":") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkColon, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkColon, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == ".") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkDot, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkDot, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "?") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkQuestion, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkQuestion, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "|") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkPipe, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkPipe, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "+") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkPlus, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkPlus, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "-") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkMinus, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkMinus, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "*") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkStar, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkStar, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "/") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkSlash, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkSlash, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "%") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkPercent, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkPercent, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "<") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkLt, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkLt, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == ">") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkGt, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkGt, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "=") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkEq, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkEq, tokens: tokens, diags: diags, fuel: fuel)
   } else if (ch == "!") {
-    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkBang, tokens: tokens, diags: diags)
+    return emit(source: source, pos: pos, end: inc(p: pos), kind: TkBang, tokens: tokens, diags: diags, fuel: fuel)
   } else {
     let d = diag.error(
       code: "E0001",
       span: diag.span(start: pos, end: inc(p: pos)),
       message: "unknown character",
     )
-    return lexGo(
+    return continueLex(
       source: source,
       pos: inc(p: pos),
       tokens: tokens,
       diags: list.prepend(item: d, onto: diags),
+      fuel: fuel,
     )
   }
 }
@@ -1479,12 +1599,14 @@ function emit(
   kind: TokenKind,
   tokens: List<Token>,
   diags: List<Diagnostic>,
-): LexResult {
+  fuel: Int,
+): LexStep {
   let tok = Token(kind: kind, span: diag.span(start: pos, end: end))
-  return lexGo(
+  return continueLex(
     source: source,
     pos: end,
     tokens: list.prepend(item: tok, onto: tokens),
     diags: diags,
+    fuel: fuel,
   )
 }

@@ -1,19 +1,32 @@
 // End-to-end POSIX process and stream lifecycle coverage.
 import "ono:bytes"
 import { type Bytes } from "ono:bytes"
+import "ono:string"
+import "ono:list"
 import "posix:path"
+import {
+  type SystemError,
+  SystemError,
+  InvalidInput,
+  PermissionDenied,
+} from "posix:system"
 import "posix:stream"
 import {
   type =ReadStream,
   type =WriteStream,
   type =Pipe,
+  type =ChildOutputPipe,
+  type =ChildPipeline,
   type WaitTimeout,
   StreamClosed,
   StreamCloseFailed,
+  DuplicatedChildWrite,
+  DuplicateChildWriteFailed,
 } from "posix:stream"
 import "posix:process"
 import {
   type =Process,
+  type =Spawned,
   type ExitStatus,
   type Command,
   type Program,
@@ -36,9 +49,13 @@ import {
   RunInput,
   WriteTo,
   ReadFrom,
+  SpawnSucceeded,
+  SpawnSucceededWithCleanupErrors,
+  SpawnRejected,
+  InteractiveSpawned,
+  InteractiveSpawnedWithCleanupErrors,
+  InteractiveSpawnRejected,
   Exited,
-  Detached,
-  DetachFailed,
   ForceTermination,
   InheritEnvironment,
   InheritEnvironmentWith,
@@ -47,6 +64,144 @@ import {
 } from "posix:process"
 
 type ProbeError = | ProbeError
+
+function invalidInputResult<T>(
+  result: Result<T, SystemError>,
+  operation: String,
+  subject: String,
+): Int {
+  return match result {
+    Err(SystemError(InvalidInput, actualOperation, Some(actualSubject), None, _)) => {
+      produce if (actualOperation == operation && actualSubject == subject) {
+        produce 0
+      } else {
+        produce 1
+      }
+    },
+    Err(_) => 1,
+    Ok(_) => 1,
+  }
+}
+
+function validationProbe(unused: Int): Int {
+  if (unused != 0) { return 141 }
+  let nul = string.fromCodePoint(of: 0)
+
+  let emptyPath = invalidInputResult(
+    result: path.fromString(value: ""),
+    operation: "path.fromString",
+    subject: "",
+  )
+  if (emptyPath != 0) { return 142 }
+
+  let nulPathValue = "left" + nul + "right"
+  let nulPath = invalidInputResult(
+    result: path.fromString(value: nulPathValue),
+    operation: "path.fromString",
+    subject: nulPathValue,
+  )
+  if (nulPath != 0) { return 143 }
+
+  let joined = match path.fromString(value: "/tmp") {
+    Err(_) => 144,
+    Ok(base) => match path.fromString(value: "ono-child") {
+      Err(_) => 145,
+      Ok(child) => match path.join(base: base, child: child) {
+        Err(_) => 146,
+        Ok(value) => if (path.display(path: value) == "/tmp/ono-child") {
+          produce 0
+        } else {
+          produce 147
+        },
+      },
+    },
+  }
+  if (joined != 0) { return joined }
+
+  let absoluteJoin = match path.fromString(value: "/tmp") {
+    Err(_) => 148,
+    Ok(base) => match path.fromString(value: "/absolute") {
+      Err(_) => 149,
+      Ok(child) => invalidInputResult(
+        result: path.join(base: base, child: child),
+        operation: "path.join",
+        subject: "/absolute",
+      ),
+    },
+  }
+  if (absoluteJoin != 0) { return 150 }
+
+  let emptyProgram = invalidInputResult(
+    result: process.searchPath(name: ""),
+    operation: "process.searchPath",
+    subject: "",
+  )
+  if (emptyProgram != 0) { return 151 }
+
+  let separatedProgram = invalidInputResult(
+    result: process.searchPath(name: "bin/tool"),
+    operation: "process.searchPath",
+    subject: "bin/tool",
+  )
+  if (separatedProgram != 0) { return 152 }
+
+  let nulProgramValue = "to" + nul + "ol"
+  let nulProgram = invalidInputResult(
+    result: process.searchPath(name: nulProgramValue),
+    operation: "process.searchPath",
+    subject: nulProgramValue,
+  )
+  if (nulProgram != 0) { return 153 }
+
+  let emptyArgument = match process.argument(value: "") {
+    Err(_) => 154,
+    Ok(_) => 0,
+  }
+  if (emptyArgument != 0) { return emptyArgument }
+
+  let nulArgumentValue = "arg" + nul
+  let nulArgument = invalidInputResult(
+    result: process.argument(value: nulArgumentValue),
+    operation: "process.argument",
+    subject: nulArgumentValue,
+  )
+  if (nulArgument != 0) { return 155 }
+
+  let emptyEnvironmentName = invalidInputResult(
+    result: process.environmentVariable(name: "", value: "value"),
+    operation: "process.environmentVariable",
+    subject: "",
+  )
+  if (emptyEnvironmentName != 0) { return 156 }
+
+  let equalsEnvironmentName = invalidInputResult(
+    result: process.environmentVariable(name: "BAD=NAME", value: "value"),
+    operation: "process.environmentVariable",
+    subject: "BAD=NAME",
+  )
+  if (equalsEnvironmentName != 0) { return 157 }
+
+  let nulEnvironmentName = "BAD" + nul
+  let invalidEnvironmentName = invalidInputResult(
+    result: process.environmentVariable(name: nulEnvironmentName, value: "value"),
+    operation: "process.environmentVariable",
+    subject: nulEnvironmentName,
+  )
+  if (invalidEnvironmentName != 0) { return 158 }
+
+  let nulEnvironmentValue = "value" + nul
+  let invalidEnvironmentValue = invalidInputResult(
+    result: process.environmentVariable(name: "VALID", value: nulEnvironmentValue),
+    operation: "process.environmentVariable",
+    subject: "VALID",
+  )
+  if (invalidEnvironmentValue != 0) { return 159 }
+
+  return match process.environmentVariable(name: "VALID", value: "") {
+    Err(_) => 160,
+    Ok(_) => 0,
+  }
+}
 
 function reap(processValue: =Process): ExitStatus {
   return match process.wait(process: processValue, mode: BlockUntilExit) {
@@ -88,6 +243,14 @@ function closeStreamPair(pair: =Pipe): Int {
   }
 }
 
+function closeChildPipeline(pair: =ChildPipeline): Int {
+  let ChildPipeline(read: =read, write: =write) = pair
+  return match stream.closeChildRead(stream: read) {
+    StreamClosed => match stream.closeChildWrite(stream: write) | StreamClosed => 0 | StreamCloseFailed(_) => 1,
+    StreamCloseFailed(_) => match stream.closeChildWrite(stream: write) | StreamClosed => 1 | StreamCloseFailed(_) => 1,
+  }
+}
+
 function catCommand(unused: Int): Result<Command, ProbeError> {
   if (unused != 0) { return Err(ProbeError) }
   return match path.fromString(value: "/bin/cat") {
@@ -108,8 +271,24 @@ function interactiveProbe(unused: Int): Int {
       workingDirectory: InheritWorkingDirectory,
       family: NewProcessGroup,
     ) {
-      Err(_) => 11,
-      Ok(=interactive) => {
+      InteractiveSpawnRejected(_) => 11,
+      InteractiveSpawnedWithCleanupErrors(=interactive, _) => {
+        let InteractiveProcess(
+          process: =child,
+          id: _,
+          stdin: =stdin,
+          stdout: =stdout,
+          stderr: =stderr,
+        ) = interactive
+        let _ = closeInteractiveStreams(
+          stdin: stdin,
+          stdout: stdout,
+          stderr: stderr,
+        )
+        let _ = terminateAndReap(processValue: child)
+        produce 11
+      },
+      InteractiveSpawned(=interactive) => {
         let InteractiveProcess(
           process: =child,
           id: _,
@@ -200,18 +379,24 @@ function directProbe(unused: Int): Int {
           Err(_) => 33,
           Ok(script) => match process.environmentVariable(name: "ONO_TEST", value: "ok") {
             Err(_) => 34,
-            Ok(variable) => match stream.pipe(unused: 0) {
+            Ok(variable) => match stream.childOutputPipe(unused: 0) {
               Err(_) => 35,
               Ok(=outputPipe) => {
-                let Pipe(read: =output, write: =outputWriter) = outputPipe
-                let =duplicated = stream.duplicateWrite(stream: outputWriter)
+                let ChildOutputPipe(
+                  parent: =output,
+                  child: =outputWriter,
+                ) = outputPipe
+                let =duplicated = stream.duplicateChildWrite(stream: outputWriter)
                 produce match duplicated {
-                  DuplicateWriteFailed(=original, _) => {
-                    let _ = stream.close(stream: original)
+                  DuplicateChildWriteFailed(=original, _) => {
+                    let _ = stream.closeChildWrite(stream: original)
                     let _ = stream.close(stream: output)
                     produce 36
                   },
-                  DuplicatedWrite(original: =stdoutWriter, duplicate: =stderrWriter) => {
+                  DuplicatedChildWrite(
+                    original: =stdoutWriter,
+                    duplicate: =stderrWriter,
+                  ) => {
                     let =request = SpawnRequest(
                       command: Command(
                         program: process.executable(path: shellPath),
@@ -227,11 +412,17 @@ function directProbe(unused: Int): Int {
                       family: ChildProcess,
                     )
                     produce match process.spawn(request: request) {
-                      Err(_) => {
+                      SpawnRejected(_) => {
                         let _ = stream.close(stream: output)
                         produce 37
                       },
-                      Ok(=spawned) => {
+                      SpawnSucceededWithCleanupErrors(=spawned, _) => {
+                        let Spawned(process: =child, id: _) = spawned
+                        let _ = terminateAndReap(processValue: child)
+                        let _ = stream.close(stream: output)
+                        produce 37
+                      },
+                      SpawnSucceeded(=spawned) => {
                         let Spawned(process: =child, id: _) = spawned
                         let status = reap(processValue: child)
                         let =read = stream.read(stream: output, maximumBytes: 64)
@@ -300,8 +491,13 @@ function controlProbe(unused: Int): Int {
           family: NewProcessGroup,
         )
         produce match process.spawn(request: request) {
-          Err(_) => 52,
-          Ok(=spawned) => {
+          SpawnRejected(_) => 52,
+          SpawnSucceededWithCleanupErrors(=spawned, _) => {
+            let Spawned(process: =child, id: _) = spawned
+            let _ = terminateAndReap(processValue: child)
+            produce 52
+          },
+          SpawnSucceeded(=spawned) => {
             let Spawned(process: =child, id: _) = spawned
             let =checked = process.wait(
               process: child,
@@ -399,43 +595,6 @@ function streamProbe(unused: Int): Int {
   }
 }
 
-function detachProbe(unused: Int): Int {
-  if (unused != 0) { return 74 }
-  return match path.fromString(value: "/usr/bin/true") {
-    Err(_) => 75,
-    Ok(truePath) => {
-      let =request = SpawnRequest(
-        command: Command(
-          program: process.executable(path: truePath),
-          arguments: [],
-        ),
-        environment: InheritEnvironment,
-        workingDirectory: InheritWorkingDirectory,
-        standardIo: StandardIo(
-          stdin: ClosedInput,
-          stdout: DiscardOutput,
-          stderr: DiscardOutput,
-        ),
-        family: ChildProcess,
-      )
-      produce match process.spawn(request: request) {
-        Err(_) => 76,
-        Ok(=spawned) => {
-          let Spawned(process: =child, id: _) = spawned
-          let =detached = process.detach(process: child)
-          produce match detached {
-            Detached(_) => 0,
-            DetachFailed(=remaining, _) => {
-              let _ = reap(processValue: remaining)
-              produce 77
-            },
-          }
-        },
-      }
-    },
-  }
-}
-
 function spawnFailureProbe(unused: Int): Int {
   if (unused != 0) { return 79 }
   return match stream.waitTimeout(milliseconds: 1000) {
@@ -447,10 +606,10 @@ function spawnFailureProbe(unused: Int): Int {
 function spawnFailureProbeWithTimeout(timeout: WaitTimeout): Int {
   return match path.fromString(value: "/definitely/not/an/ono/executable") {
     Err(_) => 81,
-    Ok(missingPath) => match stream.pipe(unused: 0) {
+    Ok(missingPath) => match stream.childOutputPipe(unused: 0) {
       Err(_) => 82,
       Ok(=pair) => {
-        let Pipe(read: =parentRead, write: =childWrite) = pair
+        let ChildOutputPipe(parent: =parentRead, child: =childWrite) = pair
         let =request = SpawnRequest(
           command: Command(
             program: process.executable(path: missingPath),
@@ -466,13 +625,19 @@ function spawnFailureProbeWithTimeout(timeout: WaitTimeout): Int {
           family: ChildProcess,
         )
         produce match process.spawn(request: request) {
-          Ok(=unexpected) => {
+          SpawnSucceeded(=unexpected) => {
             let Spawned(process: =child, id: _) = unexpected
             let _ = terminateAndReap(processValue: child)
             let _ = stream.close(stream: parentRead)
             produce 83
           },
-          Err(_) => {
+          SpawnSucceededWithCleanupErrors(=unexpected, _) => {
+            let Spawned(process: =child, id: _) = unexpected
+            let _ = terminateAndReap(processValue: child)
+            let _ = stream.close(stream: parentRead)
+            produce 83
+          },
+          SpawnRejected(_) => {
             let =ready = stream.waitReadable(stream: parentRead, timeout: timeout)
             produce match ready {
               ReadStreamWaitTimedOut(=next) => {
@@ -537,6 +702,13 @@ function runProbe(unused: Int): Int {
               stderrLimit: limit,
             ) {
               Err(_) => 95,
+              Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+                process: child,
+                errors: errors,
+                operation: "posix_process_lifecycle.runProbe",
+              ),
+              Ok(CompletedWithCleanupErrors(_, _)) => 189,
+              Ok(LimitExceededWithCleanupErrors(_, _, _, _)) => 189,
               Ok(LimitExceeded(_, _, _)) => 96,
               Ok(Completed(Capture(Exited(0), stdout, stderr))) => if (
                 bytes.toIntList(of: stdout) == [97, 0, 98]
@@ -578,10 +750,197 @@ function runLimitProbe(unused: Int): Int {
             stderrLimit: limit,
           )) {
             Err(_) => 104,
+            Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+              process: child,
+              errors: errors,
+              operation: "posix_process_lifecycle.runLimitProbe",
+            ),
+            Ok(CompletedWithCleanupErrors(_, _)) => 190,
+            Ok(LimitExceededWithCleanupErrors(_, _, _, _)) => 190,
             Ok(Completed(_)) => 105,
             Ok(LimitExceeded(TimeLimitExceeded, _, _)) => 0,
             Ok(LimitExceeded(_, _, _)) => 106,
           },
+        },
+      },
+    },
+  }
+}
+
+function doubledBytes(value: Bytes, remaining: Int): Bytes {
+  return if (remaining == 0) {
+    produce value
+  } else {
+    produce doubledBytes(
+      value: bytes.concat(left: value, right: value),
+      remaining: match remaining - 1 | Ok(next) => next | Err(_) => 0,
+    )
+  }
+}
+
+/// The child fills stdout and stderr beyond ordinary pipe capacity before it
+/// consumes stdin. A parent which writes all input before draining output
+/// deadlocks; the nonblocking run loop must advance all three directions.
+function runDuplexProbe(unused: Int): Int {
+  if (unused != 0) { return 161 }
+  return match path.fromString(value: "/bin/sh") {
+    Err(_) => 162,
+    Ok(shellPath) => match process.argument(value: "-c") {
+      Err(_) => 163,
+      Ok(flag) => match process.argument(
+        value: "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; cat",
+      ) {
+        Err(_) => 164,
+        Ok(script) => match process.runTimeout(milliseconds: 5000) {
+          Err(_) => 165,
+          Ok(timeout) => match process.outputLimit(bytes: 300000) {
+            Err(_) => 166,
+            Ok(limit) => match process.runWithInput(
+              command: Command(
+                program: process.executable(path: shellPath),
+                arguments: [flag, script],
+              ),
+              environment: InheritEnvironment,
+              workingDirectory: InheritWorkingDirectory,
+              input: doubledBytes(value: bytes.fromIntList(of: [120]), remaining: 17),
+              timeout: timeout,
+              stdoutLimit: limit,
+              stderrLimit: limit,
+            ) {
+              Err(_) => 167,
+              Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+                process: child,
+                errors: errors,
+                operation: "posix_process_lifecycle.runDuplexProbe",
+              ),
+              Ok(CompletedWithCleanupErrors(_, _)) => 191,
+              Ok(LimitExceededWithCleanupErrors(_, _, _, _)) => 191,
+              Ok(LimitExceeded(_, _, _)) => 168,
+              Ok(Completed(Capture(Exited(0), stdout, stderr))) => if (
+                bytes.length(of: stdout) == 262144
+                && bytes.length(of: stderr) == 131072
+              ) {
+                produce 0
+              } else {
+                produce 169
+              },
+              Ok(Completed(Capture(Exited(_), _, _))) => 170,
+              Ok(Completed(Capture(Signaled(_), _, _))) => 171,
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+function runOutputLimitProbe(unused: Int): Int {
+  if (unused != 0) { return 171 }
+  return match path.fromString(value: "/bin/sh") {
+    Err(_) => 172,
+    Ok(shellPath) => match process.argument(value: "-c") {
+      Err(_) => 173,
+      Ok(flag) => match process.argument(value: "printf abcdef") {
+        Err(_) => 174,
+        Ok(script) => match process.runTimeout(milliseconds: 2000) {
+          Err(_) => 175,
+          Ok(timeout) => match process.outputLimit(bytes: 3) {
+            Err(_) => 176,
+            Ok(limit) => match process.run(request: RunRequest(
+              command: Command(
+                program: process.executable(path: shellPath),
+                arguments: [flag, script],
+              ),
+              environment: InheritEnvironment,
+              workingDirectory: InheritWorkingDirectory,
+              input: RunClosedInput,
+              timeout: timeout,
+              stdoutLimit: limit,
+              stderrLimit: limit,
+            )) {
+              Err(_) => 177,
+              Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+                process: child,
+                errors: errors,
+                operation: "posix_process_lifecycle.runOutputLimitProbe",
+              ),
+              Ok(CompletedWithCleanupErrors(_, _)) => 192,
+              // Darwin may report EPERM when the isolated process group
+              // disappears between the output-limit observation and killpg.
+              // The explicit warning remains visible while the bounded wait
+              // below has still reaped the owned child successfully.
+              Ok(LimitExceededWithCleanupErrors(
+                StdoutLimitExceeded,
+                stdout,
+                stderr,
+                [SystemError(PermissionDenied, "process.signal", None, Some(1), _)],
+              )) => if (
+                bytes.toIntList(of: stdout) == [97, 98, 99]
+                && bytes.length(of: stderr) == 0
+              ) {
+                produce 0
+              } else {
+                produce 179
+              },
+              Ok(LimitExceededWithCleanupErrors(_, _, _, _)) => 192,
+              Ok(Completed(_)) => 178,
+              Ok(LimitExceeded(StdoutLimitExceeded, stdout, stderr)) => if (
+                bytes.toIntList(of: stdout) == [97, 98, 99]
+                && bytes.length(of: stderr) == 0
+              ) {
+                produce 0
+              } else {
+                produce 179
+              },
+              Ok(LimitExceeded(_, _, _)) => 180,
+            },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Exercise the race where a child exits before its readiness observer has
+/// finished registering. WNOWAIT must still wake the reactor without stealing
+/// the later process.wait reap.
+function runShortExitProbe(unused: Int): Int {
+  if (unused != 0) { return 181 }
+  return match path.fromString(value: "/usr/bin/true") {
+    Err(_) => 182,
+    Ok(truePath) => match process.runTimeout(milliseconds: 1000) {
+      Err(_) => 183,
+      Ok(timeout) => match process.outputLimit(bytes: 0) {
+        Err(_) => 184,
+        Ok(limit) => match process.run(request: RunRequest(
+          command: Command(
+            program: process.executable(path: truePath),
+            arguments: [],
+          ),
+          environment: InheritEnvironment,
+          workingDirectory: InheritWorkingDirectory,
+          input: RunClosedInput,
+          timeout: timeout,
+          stdoutLimit: limit,
+          stderrLimit: limit,
+        )) {
+          Err(_) => 185,
+          Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+            process: child,
+            errors: errors,
+            operation: "posix_process_lifecycle.runShortExitProbe",
+          ),
+          Ok(CompletedWithCleanupErrors(_, _)) => 193,
+          Ok(LimitExceededWithCleanupErrors(_, _, _, _)) => 193,
+          Ok(LimitExceeded(_, _, _)) => 186,
+          Ok(Completed(Capture(Exited(0), stdout, stderr))) => if (
+            bytes.length(of: stdout) == 0 && bytes.length(of: stderr) == 0
+          ) {
+            produce 0
+          } else {
+            produce 187
+          },
+          Ok(Completed(_)) => 188,
         },
       },
     },
@@ -609,6 +968,12 @@ function inheritedProbe(unused: Int): Int {
           let _ = reap(processValue: remaining)
           produce 113
         },
+        RunStatusFinishedWithCleanupErrors(_, _) => 194,
+        RunStatusWaitFailedWithCleanupErrors(=remaining, error, errors) => process.abortAfterCleanupFailure(
+          process: remaining,
+          errors: list.prepend(item: error, onto: errors),
+          operation: "posix_process_lifecycle.inheritedProbe",
+        ),
       },
     },
   }
@@ -643,6 +1008,13 @@ function inheritedOverridesProbe(unused: Int): Int {
                 stderrLimit: limit,
               )) {
                 Err(_) => 135,
+                Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+                  process: child,
+                  errors: errors,
+                  operation: "posix_process_lifecycle.inheritedOverridesProbe",
+                ),
+                Ok(CompletedWithCleanupErrors(_, _)) => 195,
+                Ok(LimitExceededWithCleanupErrors(_, _, _, _)) => 195,
                 Ok(LimitExceeded(_, _, _)) => 136,
                 Ok(Completed(Capture(Exited(0), stdout, stderr))) => if (
                   bytes.toIntList(of: stdout)
@@ -690,7 +1062,15 @@ function duplicateOverrideProbe(
       stderrLimit: limit,
     )) {
       Err(_) => 0,
-      Ok(_) => 140,
+      Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+        process: child,
+        errors: errors,
+        operation: "posix_process_lifecycle.duplicateOverrideProbe",
+      ),
+      Ok(Completed(_)) => 140,
+      Ok(CompletedWithCleanupErrors(_, _)) => 140,
+      Ok(LimitExceeded(_, _, _)) => 140,
+      Ok(LimitExceededWithCleanupErrors(_, _, _, _)) => 140,
     },
   }
 }
@@ -707,16 +1087,19 @@ function pipelineProbe(unused: Int): Int {
           Err(_) => 123,
           Ok(lower) => match process.argument(value: "A-Z") {
             Err(_) => 124,
-            Ok(upper) => match stream.pipe(unused: 0) {
+            Ok(upper) => match stream.childPipeline(unused: 0) {
               Err(_) => 125,
-              Ok(=between) => match stream.pipe(unused: 0) {
+              Ok(=between) => match stream.childOutputPipe(unused: 0) {
                 Err(_) => {
-                  let _ = closeStreamPair(pair: between)
+                  let _ = closeChildPipeline(pair: between)
                   produce 126
                 },
                 Ok(=outputPair) => {
-                  let Pipe(read: =secondInput, write: =firstOutput) = between
-                  let Pipe(read: =parentOutput, write: =secondOutput) = outputPair
+                  let ChildPipeline(read: =secondInput, write: =firstOutput) = between
+                  let ChildOutputPipe(
+                    parent: =parentOutput,
+                    child: =secondOutput,
+                  ) = outputPair
                   let =firstRequest = SpawnRequest(
                     command: Command(
                       program: process.executable(path: echoPath),
@@ -732,13 +1115,21 @@ function pipelineProbe(unused: Int): Int {
                     family: ChildProcess,
                   )
                   produce match process.spawn(request: firstRequest) {
-                    Err(_) => {
-                      let _ = stream.close(stream: secondInput)
+                    SpawnRejected(_) => {
+                      let _ = stream.closeChildRead(stream: secondInput)
                       let _ = stream.close(stream: parentOutput)
-                      let _ = stream.close(stream: secondOutput)
+                      let _ = stream.closeChildWrite(stream: secondOutput)
                       produce 127
                     },
-                    Ok(=firstSpawned) => {
+                    SpawnSucceededWithCleanupErrors(=firstSpawned, _) => {
+                      let Spawned(process: =first, id: _) = firstSpawned
+                      let _ = terminateAndReap(processValue: first)
+                      let _ = stream.closeChildRead(stream: secondInput)
+                      let _ = stream.close(stream: parentOutput)
+                      let _ = stream.closeChildWrite(stream: secondOutput)
+                      produce 127
+                    },
+                    SpawnSucceeded(=firstSpawned) => {
                       let Spawned(process: =first, id: _) = firstSpawned
                       let =secondRequest = SpawnRequest(
                         command: Command(
@@ -755,12 +1146,19 @@ function pipelineProbe(unused: Int): Int {
                         family: ChildProcess,
                       )
                       produce match process.spawn(request: secondRequest) {
-                        Err(_) => {
+                        SpawnRejected(_) => {
                           let _ = terminateAndReap(processValue: first)
                           let _ = stream.close(stream: parentOutput)
                           produce 128
                         },
-                        Ok(=secondSpawned) => {
+                        SpawnSucceededWithCleanupErrors(=secondSpawned, _) => {
+                          let Spawned(process: =second, id: _) = secondSpawned
+                          let _ = terminateAndReap(processValue: first)
+                          let _ = terminateAndReap(processValue: second)
+                          let _ = stream.close(stream: parentOutput)
+                          produce 128
+                        },
+                        SpawnSucceeded(=secondSpawned) => {
                           let Spawned(process: =second, id: _) = secondSpawned
                           let firstStatus = reap(processValue: first)
                           let secondStatus = reap(processValue: second)
@@ -806,25 +1204,25 @@ function pipelineProbe(unused: Int): Int {
 }
 
 export function main(): Int {
-  let interactive = interactiveProbe(unused: 0)
-  if (interactive != 0) {
-    return interactive
+  let validation = validationProbe(unused: 0)
+  if (validation != 0) {
+    return validation
   } else {
-    let direct = directProbe(unused: 0)
-    if (direct != 0) {
-      return direct
+    let interactive = interactiveProbe(unused: 0)
+    if (interactive != 0) {
+      return interactive
     } else {
-      let control = controlProbe(unused: 0)
-      if (control != 0) {
-        return control
+      let direct = directProbe(unused: 0)
+      if (direct != 0) {
+        return direct
       } else {
-        let streamCode = streamProbe(unused: 0)
-        if (streamCode != 0) {
-          return streamCode
+        let control = controlProbe(unused: 0)
+        if (control != 0) {
+          return control
         } else {
-          let detached = detachProbe(unused: 0)
-          if (detached != 0) {
-            return detached
+          let streamCode = streamProbe(unused: 0)
+          if (streamCode != 0) {
+            return streamCode
           } else {
             let spawnFailure = spawnFailureProbe(unused: 0)
             if (spawnFailure != 0) {
@@ -838,15 +1236,30 @@ export function main(): Int {
                 if (limitCode != 0) {
                   return limitCode
                 } else {
-                  let inherited = inheritedProbe(unused: 0)
-                  if (inherited != 0) {
-                    return inherited
+                  let duplex = runDuplexProbe(unused: 0)
+                  if (duplex != 0) {
+                    return duplex
                   } else {
-                    let overrides = inheritedOverridesProbe(unused: 0)
-                    if (overrides != 0) {
-                      return overrides
+                    let outputLimit = runOutputLimitProbe(unused: 0)
+                    if (outputLimit != 0) {
+                      return outputLimit
                     } else {
-                      return pipelineProbe(unused: 0)
+                      let shortExit = runShortExitProbe(unused: 0)
+                      if (shortExit != 0) {
+                        return shortExit
+                      } else {
+                        let inherited = inheritedProbe(unused: 0)
+                        if (inherited != 0) {
+                          return inherited
+                        } else {
+                          let overrides = inheritedOverridesProbe(unused: 0)
+                          if (overrides != 0) {
+                            return overrides
+                          } else {
+                            return pipelineProbe(unused: 0)
+                          }
+                        }
+                      }
                     }
                   }
                 }

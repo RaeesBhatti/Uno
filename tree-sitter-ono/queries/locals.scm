@@ -13,6 +13,9 @@
 (binding_pattern name: (identifier) @local.definition)
 (function_declaration name: (identifier) @local.definition.function)
 (type_declaration name: (type_identifier) @local.definition.type)
+(extern_posix_function_type name: (type_identifier) @local.definition.type)
+(extern_posix_function_operation name: (identifier) @local.definition.function)
+(extern_posix_callback name: (identifier) @local.definition)
 (import alias: (identifier) @local.definition.import)
 
 (identifier) @local.reference

@@ -11,7 +11,7 @@ import {
   changeSince,
   from,
   insert,
-} from "../lib/runtime/std/ono/dict.mjs";
+} from "../lib/runtime/std/ono/dict.web.mjs";
 import {
   ctorArg,
   ctorTag,

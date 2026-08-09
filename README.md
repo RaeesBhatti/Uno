@@ -3,14 +3,15 @@
 Self-hosted typed language tooling: lexer, parser, formatter, type checker,
 browser ESM and **LLVM POSIX** codegen, stdlib, and a Language Server Protocol subset.
 
-The compiler and **all project tooling** are implemented in Ono (`src/`,
-`tools/`). POSIX binaries link with clang + `lib/llvm_rt`. No Rust/cargo or
-bash scripts are required for day-to-day use after a seed binary exists
-(`bin/ono`).
+The compiler, native runtime, and **all project tooling** are implemented in
+Ono (`src/`, `lib/std/`, `tools/`). POSIX builds emit the complete runtime as
+LLVM IR plus exact C adapters for explicitly imported host APIs, then link
+those generated files with clang. No handwritten C runtime, Rust/cargo, or
+bash scripts are required after a seed binary exists (`bin/ono`).
 
 ## Requirements
 
-- **clang** (links LLVM IR + C runtime)
+- **clang** (links generated LLVM IR + generated exact POSIX adapters)
 - **macOS arm64** host (default); cross-triple via `ONO_TARGET_TRIPLE`
 - Seed compiler: **`bin/ono`**
 - **Node.js** for development gates and Tree-sitter tooling only; it is not an
@@ -42,7 +43,7 @@ chmod +x examples/scripts/hello.ono
 
 ```sh
 # Fixed-point rebuild of the compiler + promote bin/ono + run gates
-export ONO_MAX_HEAP_BYTES=536870912 # compiler-sized LLVM emission envelope
+export ONO_MAX_HEAP_BYTES=402653184 # compiler-sized LLVM emission envelope
 ./tools/bootstrap.ono
 
 # Complete developer build: bootstrap, ~/.local/bin install, Tree-sitter,
@@ -133,7 +134,6 @@ Libraries (`lib.ono`, `gates.ono`) are imported by the scripts — not run direc
 | `src/` | Compiler (Ono source) |
 | `tools/` | Shebang scripts: validate / bootstrap / install / gates |
 | `bin/ono` | Seed / day-to-day compiler |
-| `lib/llvm_rt/` | C `OnoVal` runtime |
 | `lib/runtime/` | JS runtime |
 | `lib/std/` | Standard library |
 | `zed-extension/` | Zed extension (Tree-sitter + `ono lsp` bridge) |
@@ -145,17 +145,19 @@ Libraries (`lib.ono`, `gates.ono`) are imported by the scripts — not run direc
 
 | Variable | Purpose |
 |----------|---------|
-| `ONO_STACK_SIZE` | Large stack for selfhost rebuilds (`268435456`) |
-| `ONO_MAX_HEAP_BYTES` | Runtime arena guard; default 384 MiB, use 512 MiB for compiler fixed-point builds |
+| `ONO_STACK_SIZE` | Stack bound for selfhost rebuilds (`67108864`) |
+| `ONO_MAX_HEAP_BYTES` | Managed-heap guard; default and compiler fixed-point ceiling: 384 MiB |
 | `ONO_TIMEOUT_BIN` | `timeout(1)` used to bound compiler/link subprocesses |
+| `ONO_OPT_BIN` | Exact LLVM `opt` path used for the mandatory pre-link IR verifier |
+| `ONO_CLANG_BIN` | Override the Clang executable used after successful IR verification |
 | `ONO_TARGET_TRIPLE` | IR + clang `-target` |
 | `ONO_BIN` | Override compiler path for tools |
 
 ## Status
 
-- Selfhost LLVM fixed-point
+- Selfhost LLVM fixed-point with a durable zero-C source/linkage gate
 - Checker acceptance parity over the extracted Rust corpus; formatter, POSIX/web codegen, runner, and LSP gates
-- Bounded runtime arena with allocation diagnostics on exhaustion (no unbounded compiler growth)
+- Compiler-emitted managed heap accounting with allocation diagnostics on exhaustion
 - Tooling fully in Ono (no bash)
 - Capturing closures, POSIX dict/bytes/JSON, real cross-target
 - Structured POSIX errors, opaque paths, generic linear streams, managed interactive children, and bounded process capture

@@ -1,0 +1,156 @@
+==================
+POSIX function pointers, callbacks, and storage addresses
+==================
+
+function reflect(value: CInt): CInt {
+  return value
+}
+
+extern "<host.h>" for posix {
+  type "void *" as DynamicSymbol
+  type "int" as CInt(value: Int)
+
+  storage "struct task" as =Task {
+    zeroed as makeTask(): =Task
+    address as taskAddress(of: *Task): DynamicSymbol
+    end as endTask(of: =Task): void
+  }
+
+  function type "int (*)(int)" as =DynamicFn {
+    symbol as dynamicFn(of: DynamicSymbol): =DynamicFn
+    call as invoke(function: *=DynamicFn, value: CInt): CInt
+    end as endDynamicFn(function: =DynamicFn): void
+  }
+
+  function type "int (*)(int)" as CallbackFn {
+    call as invokeCallback(function: CallbackFn, value: CInt): CInt
+  }
+
+  callback CallbackFn as callbackFn implements reflect
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameter_list
+      (parameter
+        (identifier)
+        (type_constructor
+          (type_identifier))))
+    (type_constructor
+      (type_identifier))
+    (block
+      (return_expression
+        (identifier))))
+  (extern_declaration
+    (string
+      (string_content))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_carrier
+        (identifier)
+        (type_identifier)))
+    (extern_posix_storage
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list)
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (void))))
+    (extern_posix_function_type
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_function_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_function_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_function_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (void))))
+    (extern_posix_function_type
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_function_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier)))))
+    (extern_posix_callback
+      (type_identifier)
+      (identifier)
+      (identifier))))

@@ -343,7 +343,6 @@ fn type_error_cases() -> Vec<(&'static str, &'static str)> {
         ("e0841_incomplete_if_return.ono", "E0841"),
         ("e0841_return_in_value_block.ono", "E0841"),
         ("e0410_bool_return.ono", "E0410"),
-        ("e0411_nullary_fn.ono", "E0411"),
         ("e0412_statement_if_produce_type.ono", "E0412"),
         ("e0412_incomplete_if_produce.ono", "E0412"),
         ("e0410_abstract_bool.ono", "E0410"),

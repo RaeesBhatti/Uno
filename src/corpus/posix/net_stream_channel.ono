@@ -23,7 +23,7 @@ import {
   WatchFailed,
   Ready,
   WaitTimedOut,
-  WaitFailed,
+  ReactorWaitFailed,
   RegistrationClosed,
   RegistrationCloseFailed,
 } from "posix:net"
@@ -108,7 +108,7 @@ function readReady(
         writeChannel: writeChannel,
         code: 23,
       ),
-      WaitFailed(=afterWait, _) => finish(
+      ReactorWaitFailed(=afterWait, _) => finish(
         reactor: afterWait,
         readChannel: readChannel,
         writeChannel: writeChannel,
@@ -195,7 +195,7 @@ function writeReady(
         writeChannel: writeChannel,
         code: 14,
       ),
-      WaitFailed(=afterWait, _) => finish(
+      ReactorWaitFailed(=afterWait, _) => finish(
         reactor: afterWait,
         readChannel: readChannel,
         writeChannel: writeChannel,

@@ -44,10 +44,45 @@
   "await"
   "try"
   "extern"
+  "for"
+  "web"
+  "posix"
+  "implements"
+  "constant"
+  "variable"
+  "storage"
+  "view"
+  "callback"
+  "symbol"
+  "call"
+  "address"
+  "zeroed"
+  "get"
+  "set"
+  "take"
+  "end"
+  "array"
+  "index"
+  "value"
+  "where"
   "test"
   "panic"
   "inspect"
 ] @keyword
+
+[
+  "borrowedCString"
+  "borrowedBytes"
+] @keyword.modifier
+
+[
+  "negative"
+  "minusOne"
+  "nonzero"
+  "null"
+] @function.builtin
+
+"errno" @variable.builtin
 
 [
   "import"
@@ -175,6 +210,7 @@
   (#match? @type.builtin
     "^(Bool|Int|UInt|Float|String|Bytes|Never|List|Dict|Set|Option|Result|AsyncResult|Decoder|JsonValue|U8|U16|U32|I32|ArithError|Ordering|Filter)$")))
 (extern_function return_type: (type_constructor name: (type_identifier) @type))
+(extern_posix_type_expression type: (type_constructor name: (type_identifier) @type))
 (let_declaration type: (type_constructor name: (type_identifier) @type))
 (let_statement type: (type_constructor name: (type_identifier) @type))
 (function_type return: (type_constructor name: (type_identifier) @type))
@@ -236,6 +272,23 @@
 (function_declaration name: (identifier) @function)
 (extern_function foreign_name: (identifier) @function)
 (extern_function name: (identifier) @function)
+(extern_posix_function foreign_name: (identifier) @function)
+(extern_posix_function name: (identifier) @function)
+(extern_implementation foreign_name: (identifier) @function)
+(extern_implementation name: (identifier) @function)
+(extern_posix_type foreign_name: [(identifier) (type_identifier)] @type)
+(extern_posix_type name: (type_identifier) @type)
+(extern_posix_function_type name: (type_identifier) @type)
+(extern_posix_storage name: (type_identifier) @type)
+(extern_posix_view name: (type_identifier) @type)
+(extern_posix_function_operation name: (identifier) @function)
+(extern_posix_storage_operation name: (identifier) @function)
+(extern_posix_view_operation name: (identifier) @function)
+(extern_posix_callback type: (type_identifier) @type)
+(extern_posix_callback name: (identifier) @constant)
+(extern_posix_callback implementation: (identifier) @function)
+(extern_posix_constant foreign_name: [(identifier) (type_identifier)] @constant)
+(extern_posix_constant name: (identifier) @constant)
 (call_expression function: (identifier) @function)
 (call_expression function: (field_access field: (identifier) @function))
 (pipe_expression right: (identifier) @function)

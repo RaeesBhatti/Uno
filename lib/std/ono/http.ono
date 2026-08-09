@@ -288,6 +288,44 @@ export function header(name: String, value: String): Result<Header, HttpError> {
   return Ok(Header(name: normalized, value: value))
 }
 
+/// Serialize explicitly constructed end-to-end headers for a native origin
+/// request. Host and hop-by-hop/framing fields are owned by the URL and HTTP
+/// transport, so callers cannot create two disagreeing sources of truth.
+export function formatOriginRequestHeaders(
+  headers: List<Header>,
+): Result<String, HttpError> {
+  return formatOriginRequestHeadersFrom(headers: headers, acc: "", size: 0)
+}
+
+function formatOriginRequestHeadersFrom(
+  headers: List<Header>,
+  acc: String,
+  size: Int,
+): Result<String, HttpError> {
+  return match headers {
+    [] => Ok(acc),
+    [Header(name, value), ...rest] => {
+      if (name == "host" || name == "expect" || name == "proxy-connection"
+        || name == "keep-alive" || name == "te" || name == "trailer"
+        || name == "upgrade") {
+        produce Err(HttpError(message: "HTTP transport owns request header: " + name))
+      } else {
+        let line = name + ": " + value + "\n"
+        let nextSize = try checkedAdd(left: size, right: string.utf8ByteLength(of: line))
+        if (nextSize > 65536) {
+          produce Err(HttpError(message: "serialized request headers exceed 65536 bytes"))
+        } else {
+          produce formatOriginRequestHeadersFrom(
+            headers: rest,
+            acc: acc + line,
+            size: nextSize,
+          )
+        }
+      }
+    },
+  }
+}
+
 export function response(
   status: Int,
   reason: String,
@@ -349,6 +387,50 @@ export function formatHeadResponse(
     "Content-Length: " + int.toString(of: bytes.length(of: body)) + crlf
   let head = try formatHeaders(headers: headers, acc: start)
   return Ok(bytes.fromUtf8(of: head + crlf))
+}
+
+/// Format a response whose body is streamed until the connection closes.
+/// Upstream framing and hop-by-hop headers are removed in Ono; the native TLS
+/// transport receives only the resulting opaque head bytes.
+export function formatCloseDelimitedResponseHead(
+  status: Int,
+  reason: String,
+  upstreamHeaderBlock: String,
+): Result<Bytes, HttpError> {
+  if (status < 100 || status > 999) {
+    return Err(HttpError(message: "HTTP status must be between 100 and 999"))
+  }
+  try validateReason(reason: reason, at: 0)
+  let parsed = try parseHeaderBlock(
+    block: upstreamHeaderBlock,
+    from: 0,
+    acc: [],
+  )
+  let headers = forwardCloseDelimitedHeaders(headers: parsed, acc: [])
+  let start = "HTTP/1.1 " + int.toString(of: status) + " " + reason + crlf +
+    "Connection: close" + crlf
+  let head = try formatHeaders(headers: headers, acc: start)
+  return Ok(bytes.fromUtf8(of: head + crlf))
+}
+
+function forwardCloseDelimitedHeaders(
+  headers: List<Header>,
+  acc: List<Header>,
+): List<Header> {
+  return match headers {
+    [] => acc,
+    [Header(name, value), ...rest] => if (name == "connection"
+      || name == "keep-alive" || name == "proxy-connection"
+      || name == "transfer-encoding" || name == "content-length"
+      || name == "te" || name == "trailer" || name == "upgrade") {
+      produce forwardCloseDelimitedHeaders(headers: rest, acc: acc)
+    } else {
+      produce forwardCloseDelimitedHeaders(
+        headers: rest,
+        acc: list.append(item: Header(name: name, value: value), onto: acc),
+      )
+    },
+  }
 }
 
 /// Formats the only response shape that transfers a connection to another

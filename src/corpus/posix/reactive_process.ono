@@ -19,7 +19,7 @@ import {
   WatchFailed,
   Ready,
   WaitTimedOut,
-  WaitFailed,
+  ReactorWaitFailed,
   RegistrationClosed,
   RegistrationCloseFailed,
   ReactorClosed,
@@ -34,6 +34,7 @@ import {
   ReactiveProcess,
   ReactiveSpawned,
   ReactiveSpawnFailed,
+  ReactiveSpawnCleanupFailed,
   InheritEnvironment,
   InheritWorkingDirectory,
   NewProcessGroup,
@@ -171,7 +172,7 @@ function drainOutput(
         stderr: stderr,
         code: 21,
       ),
-      WaitFailed(=afterWait, _) => failAfterInput(
+      ReactorWaitFailed(=afterWait, _) => failAfterInput(
         reactor: afterWait,
         child: child,
         stdout: stdout,
@@ -280,7 +281,7 @@ function writeInput(
           stderr: stderr,
           code: 15,
         ),
-        WaitFailed(=afterWait, _) => fail(
+        ReactorWaitFailed(=afterWait, _) => fail(
           reactor: afterWait,
           child: child,
           stdin: stdin,
@@ -360,6 +361,14 @@ export function main(): Int {
             ReactiveSpawnFailed(=next, _) => {
               let _ = net.close(reactor: next)
               produce 5
+            },
+            ReactiveSpawnCleanupFailed(=next, =child, errors) => {
+              let _ = net.close(reactor: next)
+              produce process.abortAfterCleanupFailure(
+                process: child,
+                errors: errors,
+                operation: "reactive_process.spawn",
+              )
             },
             ReactiveSpawned(=next, =child) => runProcess(
               reactor: next,

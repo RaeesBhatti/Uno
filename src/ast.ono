@@ -25,6 +25,10 @@ export type PipeOp =
 export type UnaOp =
   | UNeg
   | UNot
+  /// A synchronous borrow written `*value`. It is valid only as the direct
+  /// argument for a `*Type` parameter of a POSIX extern declaration and is
+  /// erased before code generation.
+  | UBorrow
 
 export type TypeExpr =
   /// `linear` is the surface `=` sigil on this named type (`=File`). The
@@ -61,7 +65,8 @@ export type Pattern =
 /// Expressions. Related lists use parallel lists (labels/pats alongside values).
 export type Expr =
   | EInt(value: Int, span: Span)
-  /// Float lexeme text (source digits). Runtime parses via `ono_v_float_from_str`.
+  /// Float lexeme text (source digits). The LLVM backend emits its finite
+  /// IEEE-754 payload directly after lexical validation.
   | EFloat(value: String, span: Span)
   | EBool(value: Bool, span: Span)
   | EStr(value: String, span: Span)
@@ -75,6 +80,11 @@ export type Expr =
   | ECall(callee: Expr, argLabels: List<String>, argVals: List<Expr>, span: Span)
   | EBinary(op: BinOp, left: Expr, right: Expr, span: Span)
   | EUnary(op: UnaOp, operand: Expr, span: Span)
+  /// A synchronous byte-offset borrow written `*storage atBytes offset`.
+  /// It is accepted only as one direct POSIX extern argument, so the derived
+  /// address cannot be bound, returned, stored, or outlive the linear owner.
+  /// Keeping this as an Expr node avoids a mutually recursive UnaOp/Expr type.
+  | EExternBorrowAtBytes(storage: Expr, offset: Expr, span: Span)
   | EIf(cond: Expr, thenItems: List<Expr>, elseItems: List<Expr>, span: Span)
   | ETernary(cond: Expr, thenExpr: Expr, elseExpr: Expr, span: Span)
   /// Match arm metadata is stored in parallel lists. `None` is an unguarded
@@ -114,6 +124,243 @@ export type ExternFn = ExternFn(
   ret: TypeExpr,
   span: Span,
 )
+
+/// A trusted target implementation for an existing Ono fallback function.
+/// `foreign` is the host export; `local` is the canonical Ono binding.
+export type ExternImpl = ExternImpl(foreign: String, local: String, span: Span)
+
+/// A storage selector is deliberately closed: an extern may name the complete
+/// scalar object, one literal C member, one fixed array slot, or one literal
+/// member of a checked dynamic array element. Ono never receives a general
+/// pointer, offset, or dereference operation.
+export type ExternStorageSelector =
+  | ExternStorageValue
+  | ExternStorageField(String)
+  | ExternStorageSlot(Int)
+  | ExternStorageIndex
+  | ExternStorageIndexedField(String)
+
+/// Explicit operations on caller-owned C storage. The signature is ordinary
+/// Ono source while `parameters` retains the direct-extern `*` markers erased
+/// from TypeExpr by parsing.
+export type ExternStorageOperation =
+  | ExternStorageZeroed(signature: ExternFn)
+  /// Observe whether a borrowed linear opaque host pointer is NULL without
+  /// copying or consuming its sole owner.
+  | ExternStorageNull(
+      signature: ExternFn,
+      parameters: List<ExternCParameter>,
+    )
+  | ExternStorageGet(
+      selector: ExternStorageSelector,
+      signature: ExternFn,
+      parameters: List<ExternCParameter>,
+    )
+  | ExternStorageSet(
+      selector: ExternStorageSelector,
+      signature: ExternFn,
+      parameters: List<ExternCParameter>,
+    )
+  /// `take index` reads one owned pointer element and clears its array slot in
+  /// the same indivisible storage operation, transferring linear ownership to
+  /// the returned Ono host value without duplication.
+  | ExternStorageTake(
+      selector: ExternStorageSelector,
+      signature: ExternFn,
+      parameters: List<ExternCParameter>,
+    )
+  /// Expose the stable address of this storage as one explicitly imported raw
+  /// host observation. Ordinary Ono must keep the owning storage alive for as
+  /// long as the private address can be retained by the host.
+  | ExternStorageAddress(
+      signature: ExternFn,
+      parameters: List<ExternCParameter>,
+    )
+  /// Advance an explicit imported object pointer by a host-sized byte count.
+  /// This operation performs pointer arithmetic only: it does not manufacture
+  /// ownership, attach a bound, or validate the caller's lifetime proof.
+  | ExternViewOffset(signature: ExternFn)
+  /// Interpret one explicitly imported `void *` observation as this view's
+  /// exact C pointer type. It performs no lookup, dereference, or ownership
+  /// transition.
+  | ExternViewInterpret(signature: ExternFn)
+  | ExternStorageEnd(signature: ExternFn)
+
+/// One operation exposed by an exact imported C function-pointer type.
+/// `symbol` performs only the explicitly named POSIX dlsym-address
+/// interpretation; `call` invokes the typed pointer; `end` consumes a linear
+/// dynamic function capability without performing a host call.
+export type ExternFunctionOperation =
+  | ExternFunctionSymbol(
+      signature: ExternFn,
+      parameters: List<ExternCParameter>,
+    )
+  | ExternFunctionCall(
+      signature: ExternFn,
+      parameters: List<ExternCParameter>,
+    )
+  | ExternFunctionEnd(signature: ExternFn)
+
+export type ExternFunctionType = ExternFunctionType(
+  foreign: String,
+  local: String,
+  linear: Bool,
+  operations: List<ExternFunctionOperation>,
+  span: Span,
+)
+
+/// A program-lifetime C callback address implemented by one named ordinary
+/// Ono function. Closures are deliberately not representable here.
+export type ExternCallback = ExternCallback(
+  functionType: String,
+  local: String,
+  implementation: String,
+  /// A foreign-thread callback may run without an Ono thread entry. The
+  /// checker therefore proves its complete reachable implementation uses
+  /// only immediate host scalars/views and direct extern operations.
+  threaded: Bool,
+  span: Span,
+)
+
+/// One named member of caller-owned fixed C storage. Both names and types are
+/// source declarations: the compiler emits the corresponding C struct member
+/// and Clang remains the final ABI checker. No offset or untyped slot exists.
+export type ExternLayoutField = ExternLayoutField(
+  foreign: String,
+  ty: TypeExpr,
+  span: Span,
+)
+
+/// A C type selected by a POSIX extern declaration. Without a carrier the local
+/// Ono type is opaque: source can pass values through matching extern functions,
+/// but cannot construct, inspect, or coerce them. `linear` gives owned handles
+/// the same exactly-once checking as an ordinary `type =Handle` declaration.
+export type ExternType = ExternType(
+  foreign: String,
+  local: String,
+  linear: Bool,
+  /// Exported raw host types retain one nominal identity and one C spelling
+  /// when explicitly imported by another POSIX module. They remain usable
+  /// only in direct extern declarations; ordinary Ono code cannot construct
+  /// or inspect an opaque value.
+  exported: Bool,
+  /// `type "size_t" as Size(value: Int)` exposes an integral C scalar as a
+  /// transparent nominal Ono value. Construction and observation remain
+  /// explicit in source while the generated adapter transports the raw word.
+  carrier: Option<String>,
+  /// `storage` is true only for addressable, caller-owned C storage. Its
+  /// operations state every permitted construction, access, and lifetime end;
+  /// an ordinary opaque/scalar host type has an empty operation list.
+  storage: Bool,
+  /// A view is a non-owning foreign pointer value with indexed read only. It
+  /// has no construction, mutation, take, or lifetime operation.
+  view: Bool,
+  /// Mutation is opt-in at the extern declaration (`mutable view`). It still
+  /// conveys no ownership and exposes only explicitly named set operations.
+  mutableView: Bool,
+  /// Dynamic array storage spells one C element type followed by `array` and
+  /// receives its checked capacity explicitly in the zeroed constructor.
+  dynamic: Bool,
+  /// A fixed storage declaration may own the complete named C struct layout.
+  /// `None` means the type is supplied by the included host header. `Some`
+  /// is always checked non-empty, so declared and absent layouts cannot blur.
+  layout: Option<List<ExternLayoutField>>,
+  operations: List<ExternStorageOperation>,
+  span: Span,
+)
+
+/// A C constant materialized as a private module value. Its explicit Ono type
+/// is the complete conversion contract; C/Clang validates the selected
+/// expression when the POSIX target is built.
+export type ExternConstant = ExternConstant(
+  foreign: String,
+  local: String,
+  ty: TypeExpr,
+  /// Variables are read afresh on every use. Constants and variables share
+  /// the same generated zero-argument getter ABI, but their source semantics
+  /// and formatting remain distinct.
+  variable: Bool,
+  span: Span,
+)
+
+/// How one ordinary Ono parameter is projected into the C call. Scalar
+/// parameters remain one ABI argument. Borrowed views are valid only for the
+/// duration of the call and never escape into Ono values.
+export type ExternCParameterPassing =
+  | ExternCScalar
+  | ExternCBorrowedCString
+  | ExternCBorrowedBytes
+  /// Exact raw host value borrowed for one synchronous call without consuming
+  /// linear ownership. Unlike the String/Bytes projections above this performs
+  /// no conversion, indirection, or expansion.
+  | ExternCBorrowedOpaque
+
+export type ExternCParameter = ExternCParameter(
+  name: String,
+  passing: ExternCParameterPassing,
+  span: Span,
+)
+
+/// Result failures supported by the first POSIX ABI slice. Each predicate is
+/// evaluated against the saved C result after errno has been snapshotted.
+export type ExternCFailure =
+  | ExternCNoFailure
+  | ExternCNegativeErrno
+  | ExternCMinusOneErrno
+  | ExternCNonzeroErrno
+  | ExternCNullErrno
+
+/// One scalar projection from a fixed-size C POD output. `foreign` and the
+/// optional unary `macro` are identifier-only; no general C expression or
+/// pointer is representable in source.
+export type ExternCPodField = ExternCPodField(
+  local: String,
+  foreign: String,
+  macro: Option<String>,
+  span: Span,
+)
+
+/// One trailing, stack-only C out pointer. `maximumBytes` is a source-level
+/// constant enforced again with a generated C static assertion.
+export type ExternCPodOutput = ExternCPodOutput(
+  cType: String,
+  maximumBytes: Int,
+  fields: List<ExternCPodField>,
+  span: Span,
+)
+
+/// A direct C function keeps an ordinary Ono signature while its extern-only
+/// metadata describes host projection and failure conversion.
+export type ExternCCallKind =
+  | ExternCFixedFunction
+  | ExternCVariadicFunction
+  | ExternCMacroFunction
+
+export type ExternCFunction = ExternCFunction(
+  signature: ExternFn,
+  /// Fixed functions have an exact addressable prototype. Variadic functions
+  /// expose one explicit Ono argument list but have only a fixed C prefix.
+  /// Function-like macros are direct expressions and are never addressable.
+  callKind: ExternCCallKind,
+  parameters: List<ExternCParameter>,
+  returnType: Option<String>,
+  failure: ExternCFailure,
+  output: Option<ExternCPodOutput>,
+)
+
+export type ExternTargetBody =
+  | ExternImplementations(List<ExternImpl>)
+  | ExternDeclarations(
+      types: List<ExternType>,
+      functionTypes: List<ExternFunctionType>,
+      constants: List<ExternConstant>,
+      callbacks: List<ExternCallback>,
+      functions: List<ExternCFunction>,
+    )
+
+export type ExternTarget =
+  | ExternWeb
+  | ExternPosix
 
 export type Decl =
   | DFunction(
@@ -165,6 +412,12 @@ export type Decl =
       span: Span,
     )
   | DExtern(path: String, fns: List<ExternFn>, span: Span)
+  | DExternTarget(
+      path: String,
+      target: ExternTarget,
+      body: ExternTargetBody,
+      span: Span,
+    )
   | DTest(name: String, body: List<Expr>, span: Span)
 
 export type Import =

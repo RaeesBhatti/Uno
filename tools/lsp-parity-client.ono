@@ -4,17 +4,25 @@
 // analysis regression cannot freeze the validation host.
 
 import "ono:int"
-import "ono:json" as json
-import { type JsonValue } from "ono:json"
+import "ono:json_value" as json
+import "ono:dict" as dict
+import {
+  type Value,
+  JsonArray,
+  JsonInt,
+  JsonObject,
+  JsonString,
+} from "ono:json_value"
 import "ono:list"
 import "ono:string"
 import "posix:env"
 import "posix:io"
 import "posix:process"
+import { RunResult, LegacyCleanupFailed } from "posix:process"
 import "file:./lib.ono" as lib
 import { type Pred, Yes, No } from "file:./lib.ono"
 
-type Message = Message(root: JsonValue, text: String)
+type Message = Message(root: Value, text: String)
 type ClientError = ClientError(message: String)
 type Check = Check(ok: Pred, label: String)
 
@@ -311,7 +319,7 @@ function runClient(binary: String): Int {
     cmd: timeoutBin,
     args: [
       "--signal=TERM", "--kill-after=3s", "45s", "/usr/bin/env",
-      "ONO_MAX_HEAP_BYTES=536870912", "ONO_STACK_SIZE=268435456", binary, "lsp",
+      "ONO_MAX_HEAP_BYTES=536870912", "ONO_STACK_SIZE=67108864", binary, "lsp",
     ],
     input: frameAll(requests: requests, acc: ""),
   ) {
@@ -319,13 +327,18 @@ function runClient(binary: String): Int {
       io.eprint(message: "error: cannot run bounded LSP server: " + error.message)
       produce 2
     },
-    Ok(result) => if (result.exitCode != 0) {
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "lsp-parity-client.run",
+    ),
+    Ok(RunResult(exitCode, stdout, stderr)) => if (exitCode != 0) {
       io.eprint(
-        message: "error: LSP exited " + int.toString(of: result.exitCode) + "\n" + result.stderr,
+        message: "error: LSP exited " + int.toString(of: exitCode) + "\n" + stderr,
       )
       produce 1
     } else {
-      produce match parseFrames(rest: result.stdout, acc: []) {
+      produce match parseFrames(rest: stdout, acc: []) {
         Err(error) => {
           io.eprint(message: "error: invalid LSP output: " + error.message)
           produce 1
@@ -508,7 +521,7 @@ function parseFrames(rest: String, acc: List<Message>): Result<List<Message>, Cl
         usedBytes: 0,
       ) {
         Err(error) => Err(error),
-        Ok(body) => match json.parse(of: body) {
+        Ok(body) => match json.parse(source: body) {
           Err(_) => Err(ClientError(message: "invalid JSON response body")),
           Ok(root) => {
             let remaining = string.slice(
@@ -587,13 +600,11 @@ function responseContainsAllWithout(
 function responseByIntId(messages: List<Message>, id: Int): Option<Message> {
   return match messages {
     [] => None,
-    [message, ...rest] => match json.get(of: message.root, key: "id") {
-      Some(value) => match json.asInt(of: value) {
-        Some(found) => if (found == id) { produce Some(message) } else {
+    [message, ...rest] => match jsonMember(root: message.root, key: "id") {
+      Some(JsonInt(found)) => if (found == id) { produce Some(message) } else {
           produce responseByIntId(messages: rest, id: id)
-        },
-        None => responseByIntId(messages: rest, id: id),
       },
+      Some(_) => responseByIntId(messages: rest, id: id),
       None => responseByIntId(messages: rest, id: id),
     },
   }
@@ -602,13 +613,11 @@ function responseByIntId(messages: List<Message>, id: Int): Option<Message> {
 function responseByStringId(messages: List<Message>, id: String): Option<Message> {
   return match messages {
     [] => None,
-    [message, ...rest] => match json.get(of: message.root, key: "id") {
-      Some(value) => match json.asString(of: value) {
-        Some(found) => if (found == id) { produce Some(message) } else {
+    [message, ...rest] => match jsonMember(root: message.root, key: "id") {
+      Some(JsonString(found)) => if (found == id) { produce Some(message) } else {
           produce responseByStringId(messages: rest, id: id)
-        },
-        None => responseByStringId(messages: rest, id: id),
       },
+      Some(_) => responseByStringId(messages: rest, id: id),
       None => responseByStringId(messages: rest, id: id),
     },
   }
@@ -660,17 +669,15 @@ function notificationCountGo(
   return match messages {
     [] => No,
     [message, ...rest] => {
-      let matches = match json.get(of: message.root, key: "method") {
-        Some(value) => match json.asString(of: value) {
-          Some(found) => if (found == method
+      let matches = match jsonMember(root: message.root, key: "method") {
+        Some(JsonString(found)) => if (found == method
             && containsAll(text: message.text, needles: required) == Yes
             && containsNone(text: message.text, needles: forbidden) == Yes) {
             produce Yes
           } else {
             produce No
           },
-          None => No,
-        },
+        Some(_) => No,
         None => No,
       }
       let next = match matches {
@@ -692,36 +699,32 @@ function notificationCountGo(
 function resultLocations(messages: List<Message>, id: Int, uri: String, expected: Int): Pred {
   return match responseByIntId(messages: messages, id: id) {
     None => No,
-    Some(message) => match json.get(of: message.root, key: "result") {
+    Some(message) => match jsonMember(root: message.root, key: "result") {
       None => No,
-      Some(result) => match json.asList(of: result) {
-        None => No,
-        Some(items) => match list.length(of: items) {
+      Some(JsonArray(items)) => match list.length(of: items) {
           Ok(length) => if (length == expected && locationsUseUri(items: items, uri: uri) == Yes) {
             produce Yes
           } else {
             produce No
           },
           Err(_) => No,
-        },
       },
+      Some(_) => No,
     },
   }
 }
 
-function locationsUseUri(items: List<JsonValue>, uri: String): Pred {
+function locationsUseUri(items: List<Value>, uri: String): Pred {
   return match items {
     [] => Yes,
-    [item, ...rest] => match json.get(of: item, key: "uri") {
+    [item, ...rest] => match jsonMember(root: item, key: "uri") {
       None => No,
-      Some(value) => match json.asString(of: value) {
-        Some(found) => if (found == uri) {
+      Some(JsonString(found)) => if (found == uri) {
           produce locationsUseUri(items: rest, uri: uri)
         } else {
           produce No
         },
-        None => No,
-      },
+      Some(_) => No,
     },
   }
 }
@@ -729,28 +732,26 @@ function locationsUseUri(items: List<JsonValue>, uri: String): Pred {
 function semanticHasKind(messages: List<Message>, id: Int, kind: Int): Pred {
   return match responseByIntId(messages: messages, id: id) {
     None => No,
-    Some(message) => match json.get(of: message.root, key: "result") {
+    Some(message) => match jsonMember(root: message.root, key: "result") {
       None => No,
-      Some(result) => match json.get(of: result, key: "data") {
+      Some(result) => match jsonMember(root: result, key: "data") {
         None => No,
-        Some(data) => match json.asList(of: data) {
-          None => No,
-          Some(values) => semanticHasKindGo(values: values, index: 0, kind: kind),
-        },
+        Some(JsonArray(values)) => semanticHasKindGo(values: values, index: 0, kind: kind),
+        Some(_) => No,
       },
     },
   }
 }
 
-function semanticHasKindGo(values: List<JsonValue>, index: Int, kind: Int): Pred {
+function semanticHasKindGo(values: List<Value>, index: Int, kind: Int): Pred {
   return match values {
     [] => No,
     [value, ...rest] => {
       let position = match index % 5 { Ok(found) => found, Err(_) => -1 }
       let matches = if (position == 3) {
-        produce match json.asInt(of: value) {
-          Some(found) => if (found == kind) { produce Yes } else { produce No },
-          None => No,
+        produce match value {
+          JsonInt(found) => if (found == kind) { produce Yes } else { produce No },
+          _ => No,
         }
       } else {
         produce No
@@ -764,6 +765,13 @@ function semanticHasKindGo(values: List<JsonValue>, index: Int, kind: Int): Pred
         ),
       }
     },
+  }
+}
+
+function jsonMember(root: Value, key: String): Option<Value> {
+  return match root {
+    JsonObject(fields) => dict.get(dict: fields, key: key),
+    _ => None,
   }
 }
 

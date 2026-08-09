@@ -1,0 +1,276 @@
+==================
+POSIX storage and borrowed view
+==================
+
+extern "<unistd.h>" for posix {
+  type "int" as CInt(value: Int)
+  type "char *" as =OwnedCString
+  type "char *" as CStringPointer
+
+  view "char **" as EnvironmentView {
+    get index as environmentEntry(
+      of: EnvironmentView,
+      index: Int,
+    ): CStringPointer
+  }
+
+  view "struct addrinfo *" as AddressInfoView {
+    get "ai_next" as nextAddress(
+      of: AddressInfoView,
+    ): AddressInfoView
+  }
+
+  storage "int[2]" as =PipeSlots {
+    zeroed as makePipeSlots(): =PipeSlots
+    get 0 as readSlot(of: *PipeSlots): CInt
+    end as releasePipeSlots(of: =PipeSlots): void
+  }
+
+  storage "char *" array as =CStringArray {
+    zeroed as allocate(capacity: Int): =CStringArray
+    set index as put(
+      of: *CStringArray,
+      index: Int,
+      value: =OwnedCString,
+    ): void
+    take index as take(
+      of: *CStringArray,
+      index: Int,
+    ): =OwnedCString
+    end as release(of: =CStringArray): void
+  }
+
+  storage "struct pollfd" array as =PollArray {
+    zeroed as makePollArray(capacity: Int): =PollArray
+    get "fd" at index as descriptor(
+      of: *PollArray,
+      index: Int,
+    ): CInt
+    set "fd" at index as setDescriptor(
+      of: *PollArray,
+      index: Int,
+      value: CInt,
+    ): void
+    end as releasePollArray(of: =PollArray): void
+  }
+}
+
+---
+
+(source_file
+  (extern_declaration
+    (string
+      (string_content))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_carrier
+        (identifier)
+        (type_identifier)))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier))
+    (extern_posix_type
+      (string
+        (string_content))
+      (type_identifier))
+    (extern_posix_view
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_view_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier)))))
+    (extern_posix_view
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_view_operation
+        (string
+          (string_content))
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier)))))
+    (extern_posix_storage
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list)
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_storage_operation
+        (extern_posix_storage_selector
+          (integer))
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (void))))
+    (extern_posix_storage
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_storage_operation
+        (extern_posix_storage_selector)
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (void)))
+      (extern_posix_storage_operation
+        (extern_posix_storage_selector)
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (void))))
+    (extern_posix_storage
+      (string
+        (string_content))
+      (type_identifier)
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_storage_operation
+        (string
+          (string_content))
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (type_constructor
+            (type_identifier))))
+      (extern_posix_storage_operation
+        (string
+          (string_content))
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier))))
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (void)))
+      (extern_posix_storage_operation
+        (identifier)
+        (extern_posix_parameter_list
+          (extern_posix_parameter
+            (identifier)
+            (extern_posix_type_expression
+              (type_constructor
+                (type_identifier)))))
+        (extern_posix_type_expression
+          (void))))))

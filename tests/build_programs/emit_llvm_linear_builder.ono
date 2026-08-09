@@ -1,0 +1,39 @@
+import "ono:string" as string
+import "file:../../src/emit_llvm.ono" as llvm
+import {
+  type Module,
+  Module,
+  DFunction,
+  EInt,
+  TEHole,
+} from "file:../../src/ast.ono"
+import { Span } from "file:../../src/diag.ono"
+
+let nowhere: Span = Span(start: 0, end: 0)
+
+function fixtureModule(): Module {
+  return Module(
+    imports: [],
+    decls: [
+      DFunction(
+        name: "main",
+        generics: [],
+        params: [],
+        ret: TEHole,
+        body: [EInt(value: 42, span: nowhere)],
+        exported: true,
+        isAsync: false,
+        span: nowhere,
+      ),
+    ],
+  )
+}
+
+export function main(): Int {
+  let output = llvm.emitModule(
+    module: fixtureModule(),
+    sourcePath: "fixture.ono",
+  )
+  return string.contains(of: output, fragment: "ret %OnoVal { i64 1, i64 42 }")
+    && string.contains(of: output, fragment: "define i32 @main") ? 42 : 1
+}

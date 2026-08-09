@@ -2,8 +2,33 @@
 
 import { type Filter, Keep, Drop, type Ordering, Less, Equal, Greater } from "ono:core"
 
-extern "./list_shim.mjs" {
-  function prepend as rawPrepend<T>(item: T, onto: List<T>): List<T>
+extern "rt:ono/list" {
+  function prepend as nativePrepend<T>(item: T, onto: List<T>): List<T>
+  function append as nativeAppend<T>(item: T, onto: List<T>): List<T>
+  function length as nativeLength<T>(of: List<T>): Int
+}
+
+function rawPrepend<T>(item: T, onto: List<T>): List<T> {
+  return nativePrepend(item: item, onto: onto)
+}
+
+function rawAppend<T>(item: T, onto: List<T>): List<T> {
+  return nativeAppend(item: item, onto: onto)
+}
+
+function rawReverse<T>(of: List<T>): List<T> {
+  return reverseGo(rest: of, acc: [])
+}
+
+function rawLength<T>(of: List<T>): Int {
+  return nativeLength(of: of)
+}
+
+extern "./list_shim.mjs" for web implements {
+  prepend as rawPrepend
+  append as rawAppend
+  reverse as rawReverse
+  length as rawLength
 }
 
 export function prepend<T>(item: T, onto: List<T>): List<T> {
@@ -19,28 +44,15 @@ export function head<T>(of: List<T>): Option<T> {
 }
 
 export function length<T>(of: List<T>): Result<Int, ArithError> {
-  return lengthGo(rest: of, acc: 0)
-}
-
-function lengthGo<T>(rest: List<T>, acc: Int): Result<Int, ArithError> {
-  return match rest {
-    [] => Ok(acc),
-    [_, ...xs] => {
-      let next = try acc + 1
-      produce lengthGo(rest: xs, acc: next)
-    },
-  }
+  return Ok(rawLength(of: of))
 }
 
 export function append<T>(item: T, onto: List<T>): List<T> {
-  return match onto {
-    [] => [item],
-    [x, ...xs] => prepend(item: x, onto: append(item, onto: xs)),
-  }
+  return rawAppend(item: item, onto: onto)
 }
 
 export function reverse<T>(of: List<T>): List<T> {
-  return reverseGo(rest: of, acc: [])
+  return rawReverse(of: of)
 }
 
 function reverseGo<T>(rest: List<T>, acc: List<T>): List<T> {
@@ -52,19 +64,34 @@ function reverseGo<T>(rest: List<T>, acc: List<T>): List<T> {
 
 /// Traversal — `over` matches `fold(over: …)`.
 export function map<T, U>(over: List<T>, transform: (T) => U): List<U> {
-  return match over {
-    [] => [],
-    [x, ...xs] => prepend(item: transform(x), onto: map(over: xs, transform)),
+  return reverse(of: mapGo(rest: over, transform: transform, acc: []))
+}
+
+function mapGo<T, U>(rest: List<T>, transform: (T) => U, acc: List<U>): List<U> {
+  return match rest {
+    [] => acc,
+    [x, ...xs] => mapGo(
+      rest: xs,
+      transform: transform,
+      acc: prepend(item: transform(x), onto: acc),
+    ),
   }
 }
 
 /// Keep elements for which `where` returns `Keep` (does not transform).
 export function filter<T>(over: List<T>, where: (T) => Filter): List<T> {
-  return match over {
-    [] => [],
+  return reverse(of: filterGo(rest: over, where: where, acc: []))
+}
+
+function filterGo<T>(rest: List<T>, where: (T) => Filter, acc: List<T>): List<T> {
+  return match rest {
+    [] => acc,
     [x, ...xs] => {
-      let rest = filter(over: xs, where)
-      produce match where(x) | Drop => rest | Keep => prepend(item: x, onto: rest)
+      let next = match where(x) {
+        Drop => acc,
+        Keep => prepend(item: x, onto: acc),
+      }
+      produce filterGo(rest: xs, where: where, acc: next)
     },
   }
 }
@@ -100,10 +127,9 @@ export function last<T>(of: List<T>): Option<T> {
 
 /// All elements except the last (empty stays empty).
 export function dropLast<T>(of: List<T>): List<T> {
-  return match of {
+  return match reverse(of: of) {
     [] => [],
-    [_] => [],
-    [h, ...rest] => prepend(item: h, onto: dropLast(of: rest)),
+    [_, ...rest] => reverse(of: rest),
   }
 }
 
@@ -138,14 +164,38 @@ function splitHalf<T>(rest: List<T>, left: List<T>, right: List<T>, toLeft: Bool
 }
 
 function merge<T>(left: List<T>, right: List<T>, by: (T, T) => Ordering): List<T> {
+  return reverse(of: mergeGo(left: left, right: right, by: by, acc: []))
+}
+
+function mergeGo<T>(
+  left: List<T>,
+  right: List<T>,
+  by: (T, T) => Ordering,
+  acc: List<T>,
+): List<T> {
   return match left {
-    [] => right,
+    [] => reverseGo(rest: right, acc: acc),
     [x, ...xs] => match right {
-      [] => left,
+      [] => reverseGo(rest: left, acc: acc),
       [y, ...ys] => match by(x, y) {
-        Greater => prepend(item: y, onto: merge(left, right: ys, by)),
-        Less => prepend(item: x, onto: merge(left: xs, right, by)),
-        Equal => prepend(item: x, onto: merge(left: xs, right, by)),
+        Greater => mergeGo(
+          left: left,
+          right: ys,
+          by: by,
+          acc: prepend(item: y, onto: acc),
+        ),
+        Less => mergeGo(
+          left: xs,
+          right: right,
+          by: by,
+          acc: prepend(item: x, onto: acc),
+        ),
+        Equal => mergeGo(
+          left: xs,
+          right: right,
+          by: by,
+          acc: prepend(item: x, onto: acc),
+        ),
       },
     },
   }

@@ -1,4 +1,5 @@
 import "ono:bytes"
+import "ono:list" as list
 import "ono:string"
 import "posix:path"
 import { type Path } from "posix:path"
@@ -37,6 +38,7 @@ import {
   StreamCloseFailed,
 } from "posix:stream"
 import "posix:terminal" as terminal
+import { type SystemError } from "posix:system"
 import {
   type =TerminalControl,
   type =TerminalProcess,
@@ -44,6 +46,10 @@ import {
   TerminalProcess,
   TerminalResized,
   TerminalResizeFailed,
+  TerminalSpawned,
+  TerminalSpawnedWithCleanupErrors,
+  TerminalSpawnRejected,
+  TerminalSpawnCleanupFailed,
 } from "posix:terminal"
 
 export function main(): Int {
@@ -76,8 +82,16 @@ export function main(): Int {
     workingDirectory: AtDirectory(path: root),
     dimensions: dimensions,
   )) {
-    Err(error) => panic(error.message),
-    Ok(=spawned) => drive(terminalProcess: spawned),
+    TerminalSpawnRejected(error) => panic(error.message),
+    TerminalSpawnCleanupFailed(=child, errors) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "terminal_pty.spawn",
+    ),
+    TerminalSpawned(=spawned) => drive(terminalProcess: spawned),
+    TerminalSpawnedWithCleanupErrors(=spawned, _) => drive(
+      terminalProcess: spawned,
+    ),
   }
 }
 
@@ -259,11 +273,19 @@ function finish(
   collected: String,
 ): Int {
   return match process.wait(process: child, mode: BlockUntilExit) {
-    StillRunning(=next) => finish(
-      child: next, output: output, control: control, collected: collected,
+    StillRunning(=next) => abortFinishFailure(
+      child: next,
+      output: output,
+      control: control,
+      errors: [],
+      operation: "terminal_pty.wait returned StillRunning for BlockUntilExit",
     ),
-    WaitFailed(=next, _) => finish(
-      child: next, output: output, control: control, collected: collected,
+    WaitFailed(=next, error) => abortFinishFailure(
+      child: next,
+      output: output,
+      control: control,
+      errors: [error],
+      operation: "terminal_pty.wait failed",
     ),
     Finished(status) => closeFinished(
       output: output,
@@ -332,10 +354,40 @@ function cleanupRunning(
 
 function reapFailure(child: =Process, code: Int): Int {
   return match process.wait(process: child, mode: BlockUntilExit) {
-    StillRunning(=next) => reapFailure(child: next, code: code),
-    WaitFailed(=next, _) => reapFailure(child: next, code: code),
+    StillRunning(=next) => process.abortAfterCleanupFailure(
+      process: next,
+      errors: [],
+      operation: "terminal_pty.reap returned StillRunning for BlockUntilExit",
+    ),
+    WaitFailed(=next, error) => process.abortAfterCleanupFailure(
+      process: next,
+      errors: [error],
+      operation: "terminal_pty.reap failed",
+    ),
     Finished(_) => code,
   }
+}
+
+function abortFinishFailure(
+  child: =Process,
+  output: =ReadStream,
+  control: =TerminalControl,
+  errors: List<SystemError>,
+  operation: String,
+): Never {
+  let afterOutput = match stream.close(stream: output) {
+    StreamClosed => errors,
+    StreamCloseFailed(error) => list.prepend(item: error, onto: errors),
+  }
+  let allErrors = match terminal.closeControl(control: control) {
+    Ok(_) => afterOutput,
+    Err(error) => list.prepend(item: error, onto: afterOutput),
+  }
+  return process.abortAfterCleanupFailure(
+    process: child,
+    errors: allErrors,
+    operation: operation,
+  )
 }
 
 function contains(text: String, needle: String): Int {

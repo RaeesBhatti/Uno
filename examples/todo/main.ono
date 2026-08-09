@@ -246,7 +246,7 @@ export function boot(root: String): void {
 /// Full HTML document for this app. Chrome (viewport, title, styles) is JSX
 /// here; `web:app` only supplies the resume mount fragment.
 export function renderSsr(model: Model): String {
-  let state = reactive.store(model)
+  let state = reactive.store(initial: model)
   // DOCTYPE is not an element — prefix the rendered tree.
   return "<!DOCTYPE html>\n" + ui.renderHtml(node: document(model: model, state: state))
 }

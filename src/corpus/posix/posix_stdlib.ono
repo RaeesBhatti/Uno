@@ -33,7 +33,7 @@ function writeFixture(pathValue: Path, contents: Bytes): Int {
 }
 
 function invalidTextProbe(filePath: Path): Int {
-  return match fs.readTextBounded(path: filePath, maximumBytes: 4) {
+  return match fs.readText(path: filePath, maximumBytes: 4) {
     Ok(_) => 70,
     Err(SystemError(InvalidData, _, _, _, _)) => 0,
     Err(_) => 71,
@@ -85,7 +85,7 @@ export function main(): Int {
         if (streamCode != 0) {
           produce streamCode
         } else {
-          produce match fs.readBytesBounded(path: filePath, maximumBytes: 4) {
+          produce match fs.readBytes(path: filePath, maximumBytes: 4) {
           Err(_) => 20,
           Ok(read) => if (bytes.toIntList(of: read) != [65, 0, 66, 255]) {
             produce 21

@@ -30,8 +30,8 @@ cannot intercept them. No `ono-tools` binary needs rebuilding.
   daemon, Rust/rustup, and Cargo
 
 ```sh
-export ONO_STACK_SIZE=268435456   # recommended for selfhost rebuilds
-export ONO_MAX_HEAP_BYTES=1073741824 # 1 GiB recommended for bootstrap / compiler-sized LLVM
+export ONO_STACK_SIZE=67108864    # recommended for selfhost rebuilds
+export ONO_MAX_HEAP_BYTES=402653184 # normal and bootstrap managed-heap ceiling
 ```
 
 ## Usage
@@ -60,8 +60,10 @@ Optional first argument (where applicable) is the compiler path. Override with
 |----------|---------|
 | `ONO_BIN` | Default compiler if no path arg |
 | `ONO_STACK_SIZE` | Stack for large selfhost builds |
-| `ONO_MAX_HEAP_BYTES` | Arena cap (1 GiB for bootstrap stages; normal default is 384 MiB) |
+| `ONO_MAX_HEAP_BYTES` | Managed-heap cap (default and bootstrap: 384 MiB) |
 | `ONO_TIMEOUT_BIN` | Path to GNU/coreutils `timeout` used by bounded gate processes |
+| `ONO_OPT_BIN` | Exact LLVM `opt` executable used by the mandatory pre-link verifier |
+| `ONO_CLANG_BIN` | Override the Clang executable entered only after verification succeeds |
 | `ONO_TARGET_TRIPLE` | IR + clang `-target` (cross-target gate sets this itself) |
 | `ONO_SKIP_EDITOR` | `1` skips all Tree-sitter/Zed build steps in `build-all.ono` |
 | `ONO_SKIP_INSTALL` | `1` leaves the promoted compiler only at `bin/ono` |

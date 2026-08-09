@@ -14,9 +14,11 @@ import "ono:list"
 import "ono:string"
 import "ono:int"
 import "posix:io"
-import "posix:fs"
+import { Present, Missing } from "posix:fs"
 import "posix:env"
 import "posix:process"
+import { LegacyCleanupFailed, RunResult } from "posix:process"
+import "file:./host_fs.ono" as hostFs
 import "file:./util.ono" as util
 import { type Pred, Yes, No } from "file:./util.ono"
 import "file:./pipeline.ono" as pipeline
@@ -94,9 +96,13 @@ function isScriptPath(path: String): Pred {
   } else if (util.startsWith(s: path, prefix: "./") == Yes
     || util.startsWith(s: path, prefix: "/") == Yes
     || util.startsWith(s: path, prefix: "../") == Yes) {
-    return match fs.exists(path: path) {
-      None => No,
-      Some(_) => Yes,
+    return match hostFs.presence(file: path) {
+      Ok(Present) => Yes,
+      Ok(Missing) => No,
+      Err(error) => {
+        io.eprint(message: "error: cannot inspect " + path + ": " + error.message)
+        produce No
+      },
     }
   } else {
     return No
@@ -151,7 +157,16 @@ function execProgram(bin: String, args: List<String>): Int {
       io.eprint(message: "error: exec " + bin + ": " + e.message)
       produce 2
     },
-    Ok(r) => relayExit(stdout: r.stdout, stderr: r.stderr, code: r.exitCode),
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "ono.execProgram",
+    ),
+    Ok(RunResult(exitCode, stdout, stderr)) => relayExit(
+      stdout: stdout,
+      stderr: stderr,
+      code: exitCode,
+    ),
   }
 }
 
@@ -173,12 +188,19 @@ function relayExit(stdout: String, stderr: String, code: Int): Int {
 function maybeWrite(s: String, err: Pred): Int {
   if (string.length(of: s) == 0) {
     return 0
-  } else if (err == Yes) {
-    let _ = io.ewrite(message: s)
-    return 0
   } else {
-    let _ = io.write(message: s)
-    return 0
+    let result = if (err == Yes) {
+      produce io.ewrite(message: s)
+    } else {
+      produce io.write(message: s)
+    }
+    return match result {
+      Ok(_) => 0,
+      Err(failure) => {
+        io.eprint(message: "error: output: " + failure.message)
+        produce 2
+      },
+    }
   }
 }
 
@@ -186,8 +208,13 @@ function mktempDir(prefix: String): String {
   let tmpl = "/tmp/" + prefix + ".XXXXXX"
   return match process.runLegacy(cmd: "mktemp", args: ["-d", tmpl]) {
     Err(_) => "",
-    Ok(r) => if (r.exitCode == 0) {
-      produce trimNewline(s: r.stdout)
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "ono.mktempDir",
+    ),
+    Ok(RunResult(exitCode, stdout, _)) => if (exitCode == 0) {
+      produce trimNewline(s: stdout)
     } else {
       produce ""
     },
@@ -272,7 +299,8 @@ function cmdCheck(args: List<String>): Int {
       produce 2
     },
     // Keep the common single-root path in-process. Each additional root gets a
-    // fresh bounded process because native runtime arenas have process lifetime.
+    // fresh bounded process so one slow or crashing graph cannot suppress
+    // diagnostics for the remaining roots.
     [path] => checkOne(path: path),
     _ => checkManyBounded(files: args, code: 0),
   }
@@ -330,7 +358,7 @@ function fmtMany(files: List<String>, checkOnly: Pred, code: Int): Int {
 }
 
 function fmtOne(path: String, checkOnly: Pred): Int {
-  let read = fs.readText(path: path)
+  let read = hostFs.readText(file: path, maximumBytes: 16777216)
   return match read {
     Err(e) => {
       io.eprint(message: "error: cannot read " + path + ": " + e.message)
@@ -346,7 +374,7 @@ function fmtOne(path: String, checkOnly: Pred): Int {
           produce 1
         }
       } else {
-        let w = fs.writeText(path: path, contents: formatted)
+        let w = hostFs.writeText(file: path, contents: formatted)
         match w {
           Err(e) => {
             io.eprint(message: "error: cannot write " + path + ": " + e.message)
@@ -435,18 +463,20 @@ function buildFiles(
 }
 
 function cmdLsp(seed: Int): Int {
-  // Long-running LSP: under `ono lsp`, runtime `readStdin` returns one
-  // Content-Length frame per call (see lib/llvm_rt). Loop until exit / EOF.
+  // Long-running LSP: under `ono lsp`, the Ono POSIX input module returns one
+  // bounded Content-Length frame per call. Loop until exit / EOF.
   return lspLoop(seed: seed, state: pipeline.lspInitialState(seed: seed))
 }
 
 function lspLoop(seed: Int, state: LspState): Int {
-  return match io.readStdin(unused: seed) {
+  return match io.readLspMessage(unused: seed) {
     Err(_) => 0,
     Ok(body) => {
       let step = pipeline.lspStateStep(body: body, seed: seed, state: state)
-      let _ = lspWriteReply(reply: step.reply)
-      if (step.done == Yes) {
+      let writeCode = lspWriteReply(reply: step.reply)
+      if (writeCode != 0) {
+        produce writeCode
+      } else if (step.done == Yes) {
         produce 0
       } else {
         produce lspLoop(seed: seed, state: step.state)
@@ -459,8 +489,13 @@ function lspWriteReply(reply: String): Int {
   if (string.length(of: reply) == 0) {
     return 0
   } else {
-    let _ = io.write(message: reply)
-    return 0
+    return match io.write(message: reply) {
+      Ok(_) => 0,
+      Err(failure) => {
+        io.eprint(message: "error: LSP output: " + failure.message)
+        produce 2
+      },
+    }
   }
 }
 

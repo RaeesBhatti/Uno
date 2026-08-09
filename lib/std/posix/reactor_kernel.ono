@@ -1,0 +1,2148 @@
+// posix:reactor_kernel — Ono-owned bounded POSIX descriptor reactor.
+//
+// This is the complete native implementation behind posix:net. The host
+// boundary is only raw libc calls and explicitly-addressed C storage. Ono owns
+// allocation lifetime, descriptor authority, generations, the free list,
+// active poll order, retry policy, and errno snapshots.
+
+import { type Bytes } from "ono:bytes"
+import "ono:bytes" as bytes
+import "ono:string" as string
+import {
+  type Identity,
+  SameIdentity,
+  DifferentIdentity,
+} from "ono:identity"
+import "ono:identity" as identities
+import { type =Storage } from "ono:managed_storage"
+import { type RawDescriptor } from "posix:descriptor"
+import {
+  type HostInt,
+  type HostSignedSize,
+  type HostSize,
+} from "posix:host_memory"
+
+extern "<stdint.h>" for posix {
+  type "int64_t" as HostWord(value: Int)
+  type "uint16_t" as NetworkPort(value: Int)
+
+  storage "int64_t" array as =SlotWords {
+    zeroed as allocateSlotWords(capacity: Int): =SlotWords
+    get index as slotWord(of: *SlotWords, index: Int): HostWord
+    set index as setSlotWord(of: *SlotWords, index: Int, value: HostWord): void
+    end as releaseSlotWords(of: =SlotWords): void
+  }
+}
+
+extern "<poll.h>" for posix {
+  type "short" as HostShort(value: Int)
+  type "nfds_t" as HostDescriptorCount(value: Int)
+
+  storage "struct pollfd" array as =PollDescriptors {
+    zeroed as allocatePollDescriptors(capacity: Int): =PollDescriptors
+    get "fd" at index as pollDescriptor(
+      of: *PollDescriptors,
+      index: Int,
+    ): RawDescriptor
+    set "fd" at index as setPollDescriptor(
+      of: *PollDescriptors,
+      index: Int,
+      value: RawDescriptor,
+    ): void
+    get "events" at index as pollInterest(
+      of: *PollDescriptors,
+      index: Int,
+    ): HostShort
+    set "events" at index as setPollInterest(
+      of: *PollDescriptors,
+      index: Int,
+      value: HostShort,
+    ): void
+    get "revents" at index as pollResult(
+      of: *PollDescriptors,
+      index: Int,
+    ): HostShort
+    end as releasePollDescriptors(of: =PollDescriptors): void
+  }
+
+  constant "(short)POLLIN" as pollReadable: HostShort
+  constant "(short)POLLOUT" as pollWritable: HostShort
+  constant "(short)(POLLIN | POLLOUT)" as pollReadableAndWritable: HostShort
+  constant "POLLHUP" as pollClosed: HostInt
+  constant "POLLERR" as pollError: HostInt
+  constant "POLLNVAL" as pollInvalid: HostInt
+
+  function "poll" as hostPoll(
+    descriptors: *PollDescriptors,
+    count: HostDescriptorCount,
+    milliseconds: HostInt,
+  ): HostInt
+}
+
+extern "<netdb.h>" for posix {
+  type "struct sockaddr *" as SocketAddressView
+  type "void *" as MutableAddressPointer
+  type "socklen_t *" as SocketLengthPointer
+  type "const char *" as NodePointer
+  type "socklen_t" as HostSocketLength(value: Int)
+
+  view "struct addrinfo *" as AddressInfoView {
+    get "ai_family" as addressFamily(of: AddressInfoView): HostInt
+    get "ai_socktype" as addressSocketType(of: AddressInfoView): HostInt
+    get "ai_protocol" as addressProtocol(of: AddressInfoView): HostInt
+    get "ai_addrlen" as addressLength(of: AddressInfoView): HostSocketLength
+    get "ai_addr" as addressPointer(of: AddressInfoView): SocketAddressView
+    get "ai_next" as nextAddress(of: AddressInfoView): AddressInfoView
+  }
+
+  view "struct sockaddr *" as MutableSocketAddressView {
+    interpret as mutableSocketAddress(of: MutableAddressPointer): MutableSocketAddressView
+  }
+
+  storage "struct addrinfo" as =AddressHints {
+    zeroed as makeAddressHints(): =AddressHints
+    set "ai_family" as setAddressFamily(of: *AddressHints, to: HostInt): void
+    set "ai_socktype" as setAddressSocketType(of: *AddressHints, to: HostInt): void
+    set "ai_flags" as setAddressFlags(of: *AddressHints, to: HostInt): void
+    end as releaseAddressHints(of: =AddressHints): void
+  }
+
+  storage "struct addrinfo *" as =AddressOutput {
+    zeroed as makeAddressOutput(): =AddressOutput
+    get value as resolvedAddresses(of: *AddressOutput): AddressInfoView
+    end as releaseAddressOutput(of: =AddressOutput): void
+  }
+
+  constant "NULL" as noAddress: AddressInfoView
+  constant "NULL" as noNode: NodePointer
+  constant "NULL" as noSocketAddress: SocketAddressView
+  constant "NULL" as noSocketLength: SocketLengthPointer
+  constant "AF_UNSPEC" as anyFamily: HostInt
+  constant "SOCK_STREAM" as streamSocket: HostInt
+  constant "AI_PASSIVE" as passiveAddress: HostInt
+
+  function "getaddrinfo" as resolveAddress(
+    node: *String,
+    service: *String,
+    hints: *AddressHints,
+    output: *AddressOutput,
+  ): HostInt
+  function "getaddrinfo" as resolvePassiveAddress(
+    node: NodePointer,
+    service: *String,
+    hints: *AddressHints,
+    output: *AddressOutput,
+  ): HostInt
+  function "freeaddrinfo" as freeAddresses(addresses: AddressInfoView): void
+}
+
+extern "<sys/socket.h>" for posix {
+  storage "int" as =SocketErrorStorage {
+    zeroed as makeSocketError(): =SocketErrorStorage
+    get value as socketError(of: *SocketErrorStorage): HostInt
+    end as releaseSocketError(of: =SocketErrorStorage): void
+  }
+
+  storage "socklen_t" as =SocketLengthStorage {
+    zeroed as makeSocketLength(): =SocketLengthStorage
+    get value as socketLength(of: *SocketLengthStorage): HostSocketLength
+    set value as setSocketLength(
+      of: *SocketLengthStorage,
+      to: HostSocketLength,
+    ): void
+    end as releaseSocketLength(of: =SocketLengthStorage): void
+  }
+
+  storage "int" as =SocketOptionStorage {
+    zeroed as makeSocketOption(): =SocketOptionStorage
+    set value as setSocketOption(of: *SocketOptionStorage, to: HostInt): void
+    end as releaseSocketOption(of: =SocketOptionStorage): void
+  }
+
+  storage "struct sockaddr_in" as =Ipv4AddressStorage {
+    zeroed as makeIpv4Address(): =Ipv4AddressStorage
+    address as ipv4AddressPointer(of: *Ipv4AddressStorage): MutableAddressPointer
+    get "sin_port" as ipv4Port(of: *Ipv4AddressStorage): NetworkPort
+    end as releaseIpv4Address(of: =Ipv4AddressStorage): void
+  }
+
+  storage "struct sockaddr_in6" as =Ipv6AddressStorage {
+    zeroed as makeIpv6Address(): =Ipv6AddressStorage
+    address as ipv6AddressPointer(of: *Ipv6AddressStorage): MutableAddressPointer
+    get "sin6_port" as ipv6Port(of: *Ipv6AddressStorage): NetworkPort
+    end as releaseIpv6Address(of: =Ipv6AddressStorage): void
+  }
+
+  constant "AF_INET" as ipv4Family: HostInt
+  constant "AF_INET6" as ipv6Family: HostInt
+  constant "SOL_SOCKET" as socketLevel: HostInt
+  constant "SO_REUSEADDR" as reuseAddressOption: HostInt
+  constant "SO_ERROR" as socketErrorOption: HostInt
+  constant "IPPROTO_IPV6" as ipv6Protocol: HostInt
+  constant "IPV6_V6ONLY" as ipv6OnlyOption: HostInt
+  constant "MSG_NOSIGNAL" as noSignalFlag: HostInt
+  constant "(socklen_t)sizeof(int)" as socketOptionBytes: HostSocketLength
+  constant "(socklen_t)sizeof(struct sockaddr_in)" as ipv4AddressBytes: HostSocketLength
+  constant "(socklen_t)sizeof(struct sockaddr_in6)" as ipv6AddressBytes: HostSocketLength
+  constant "-1" as invalidDescriptor: RawDescriptor
+
+  function "socket" as hostSocket(
+    family: HostInt,
+    socketType: HostInt,
+    protocol: HostInt,
+  ): RawDescriptor
+  function "setsockopt" as setSocketOptionRaw(
+    descriptor: RawDescriptor,
+    level: HostInt,
+    option: HostInt,
+    value: *SocketOptionStorage,
+    length: HostSocketLength,
+  ): HostInt
+  function "getsockopt" as getSocketOptionRaw(
+    descriptor: RawDescriptor,
+    level: HostInt,
+    option: HostInt,
+    value: *SocketErrorStorage,
+    length: *SocketLengthStorage,
+  ): HostInt
+  function "bind" as hostBind(
+    descriptor: RawDescriptor,
+    address: SocketAddressView,
+    length: HostSocketLength,
+  ): HostInt
+  function "listen" as hostListen(
+    descriptor: RawDescriptor,
+    backlog: HostInt,
+  ): HostInt
+  function "connect" as hostConnect(
+    descriptor: RawDescriptor,
+    address: SocketAddressView,
+    length: HostSocketLength,
+  ): HostInt
+  function "accept" as hostAccept(
+    descriptor: RawDescriptor,
+    address: SocketAddressView,
+    length: SocketLengthPointer,
+  ): RawDescriptor
+  function "getsockname" as hostIpv4SocketName(
+    descriptor: RawDescriptor,
+    address: MutableSocketAddressView,
+    length: *SocketLengthStorage,
+  ): HostInt
+  function "getsockname" as hostIpv6SocketName(
+    descriptor: RawDescriptor,
+    address: MutableSocketAddressView,
+    length: *SocketLengthStorage,
+  ): HostInt
+  function "send" as hostSend(
+    descriptor: RawDescriptor,
+    contents: *Bytes,
+    length: HostSize,
+    flags: HostInt,
+  ): HostSignedSize
+}
+
+extern "<arpa/inet.h>" for posix {
+  macro function "ntohs" as hostToPort(port: NetworkPort): NetworkPort
+}
+
+extern "<fcntl.h>" for posix {
+  constant "F_GETFD" as getDescriptorFlags: HostInt
+  constant "F_SETFD" as setDescriptorFlags: HostInt
+  constant "FD_CLOEXEC" as closeOnExecFlag: HostInt
+  constant "F_GETFL" as getStatusFlags: HostInt
+  constant "F_SETFL" as setStatusFlags: HostInt
+  constant "O_NONBLOCK" as nonblockingFlag: HostInt
+  constant "F_SETNOSIGPIPE" as setNoSigpipe: HostInt
+
+  variadic function "fcntl" as getFlags(
+    descriptor: RawDescriptor,
+    command: HostInt,
+  ): HostInt
+  variadic function "fcntl" as setFlags(
+    descriptor: RawDescriptor,
+    command: HostInt,
+    flags: HostInt,
+  ): HostInt
+}
+
+extern "<unistd.h>" for posix {
+  function "close" as hostClose(descriptor: RawDescriptor): HostInt
+  function "read" as hostRead(
+    descriptor: RawDescriptor,
+    destination: *Storage,
+    capacity: HostSize,
+  ): HostSignedSize
+  function "write" as hostWrite(
+    descriptor: RawDescriptor,
+    contents: *Bytes,
+    length: HostSize,
+  ): HostSignedSize
+}
+
+extern "<errno.h>" for posix {
+  variable "errno" as hostErrno: HostInt
+  constant "EINVAL" as invalidArgument: HostInt
+  constant "ENOSPC" as noSpace: HostInt
+  constant "EIO" as ioError: HostInt
+  constant "EINTR" as interrupted: HostInt
+  constant "EINPROGRESS" as inProgress: HostInt
+  constant "EALREADY" as alreadyInProgress: HostInt
+  constant "ECONNREFUSED" as connectionRefused: HostInt
+  constant "EADDRNOTAVAIL" as addressUnavailable: HostInt
+  constant "EAFNOSUPPORT" as familyUnsupported: HostInt
+}
+
+export type =Kernel = KernelReactor(
+  private identity: Identity,
+  private words: =SlotWords,
+  private polls: =PollDescriptors,
+  private capacity: Int,
+  private activeCount: Int,
+  private freeHead: Int,
+)
+
+type Registration =
+  | ListenerRegistration(identity: Identity, slot: Int, generation: Int)
+  | PendingRegistration(identity: Identity, slot: Int, generation: Int)
+  | ConnectionRegistration(identity: Identity, slot: Int, generation: Int)
+  | ReadRegistration(identity: Identity, slot: Int, generation: Int)
+  | WriteRegistration(identity: Identity, slot: Int, generation: Int)
+
+export type KernelListener = { ListenerRegistration } of Registration
+export type KernelPendingConnection = { PendingRegistration } of Registration
+export type KernelConnection = { ConnectionRegistration } of Registration
+export type KernelReadChannel = { ReadRegistration } of Registration
+export type KernelWriteChannel = { WriteRegistration } of Registration
+
+export type KernelEvent =
+  | KernelListenerEvent(listener: KernelListener)
+  | KernelPendingEvent(connection: KernelPendingConnection)
+  | KernelConnectionEvent(
+      connection: KernelConnection,
+      readable: Bool,
+      writable: Bool,
+      closed: Bool,
+    )
+  | KernelReadEvent(channel: KernelReadChannel, closed: Bool)
+  | KernelWriteEvent(channel: KernelWriteChannel, closed: Bool)
+
+export type =KernelListenStep =
+  | KernelListening(reactor: =Kernel, listener: KernelListener)
+  | KernelListenFailed(reactor: =Kernel, code: Int)
+
+export type =KernelConnectStep =
+  | KernelConnected(reactor: =Kernel, connection: KernelConnection)
+  | KernelConnecting(reactor: =Kernel, connection: KernelPendingConnection)
+  | KernelConnectFailed(reactor: =Kernel, code: Int)
+
+export type =KernelFinishConnectStep =
+  | KernelConnectionFinished(reactor: =Kernel, connection: KernelConnection)
+  | KernelConnectionPending(reactor: =Kernel, connection: KernelPendingConnection)
+  | KernelFinishConnectFailed(reactor: =Kernel, code: Int)
+
+export type =KernelWaitStep =
+  | KernelReady(reactor: =Kernel, event: KernelEvent)
+  | KernelTimedOut(reactor: =Kernel)
+  | KernelWaitFailed(reactor: =Kernel, code: Int)
+
+export type =KernelAcceptStep =
+  | KernelAccepted(reactor: =Kernel, connection: KernelConnection)
+  | KernelAcceptFailed(reactor: =Kernel, code: Int)
+
+export type =KernelPortStep =
+  | KernelPort(reactor: =Kernel, port: Int)
+  | KernelPortFailed(reactor: =Kernel, code: Int)
+
+export type =KernelReadStep = KernelRead(
+  reactor: =Kernel,
+  storage: =Storage,
+  count: Int,
+  code: Int,
+)
+
+export type =KernelWriteStep = KernelWrite(
+  reactor: =Kernel,
+  count: Int,
+  code: Int,
+)
+
+export type =KernelWatchStep =
+  | KernelWatching(reactor: =Kernel)
+  | KernelWatchFailed(reactor: =Kernel, code: Int)
+
+export type =KernelCloseStep =
+  | KernelRegistrationClosed(reactor: =Kernel)
+  | KernelRegistrationCloseFailed(reactor: =Kernel, code: Int)
+
+export type =KernelAdoptReadStep =
+  | KernelReadAdopted(reactor: =Kernel, channel: KernelReadChannel)
+  | KernelReadAdoptFailed(
+      reactor: =Kernel,
+      descriptor: RawDescriptor,
+      code: Int,
+    )
+
+export type =KernelAdoptWriteStep =
+  | KernelWriteAdopted(reactor: =Kernel, channel: KernelWriteChannel)
+  | KernelWriteAdoptFailed(
+      reactor: =Kernel,
+      descriptor: RawDescriptor,
+      code: Int,
+    )
+
+export type Closed = | Closed
+export type KernelFailure = KernelFailure(code: Int)
+
+type =ResolvedAddresses = ResolvedAddresses(
+  output: =AddressOutput,
+  addresses: AddressInfoView,
+)
+
+type =ResolveStep =
+  | AddressesResolved(addresses: =ResolvedAddresses)
+  | AddressResolutionFailed(code: Int)
+
+type =ListenerOpenStep =
+  | ListenerOpened(descriptor: RawDescriptor, family: Int)
+  | ListenerOpenFailed(code: Int)
+
+type =ConnectionOpenStep =
+  | ConnectionOpened(descriptor: RawDescriptor, family: Int, connected: Bool)
+  | ConnectionOpenFailed(code: Int)
+
+type HostConfiguration =
+  | HostConfigured
+  | HostConfigurationFailed(code: Int)
+
+type FlagPresence =
+  | FlagPresent
+  | FlagAbsent
+
+type =ReadyPoll =
+  | ReadyPollFound(polls: =PollDescriptors, activeIndex: Int, events: Int)
+  | ReadyPollMissing(polls: =PollDescriptors)
+
+// read(2) borrows the allocation only for the direct host call. The linear
+// owner is returned on every outcome so the caller can either publish or
+// release the allocation together with its separate Reservation authority.
+type =InterruptedRead = InterruptedRead(
+  storage: =Storage,
+  count: Int,
+  code: Int,
+)
+
+// Six capacity-sized regions in the one word allocation.
+let generationRegion: Int = 0
+let kindRegion: Int = 1
+let activeIndexRegion: Int = 2
+let freeNextRegion: Int = 3
+let activeSlotRegion: Int = 4
+let familyRegion: Int = 5
+
+let freeKind: Int = 0
+let listenerKind: Int = 1
+let pendingKind: Int = 2
+let connectionKind: Int = 3
+let readKind: Int = 4
+let writeKind: Int = 5
+let nul: String = string.fromCodePoint(of: 0)
+
+export function create(capacity: Int): Result<=Kernel, KernelFailure> {
+  if (capacity < 1 || capacity > 65536) {
+    return Err(KernelFailure(code: invalidArgument.value))
+  }
+  let reactorIdentity = identities.fresh()
+  let wordCapacity = exactMultiply(left: capacity, right: 6)
+  let =words = allocateSlotWords(capacity: wordCapacity)
+  let =polls = allocatePollDescriptors(capacity: capacity)
+  let =initialized = initializeFreeList(words: words, capacity: capacity, slot: 0)
+  return Ok(KernelReactor(
+    identity: reactorIdentity,
+    words: initialized,
+    polls: polls,
+    capacity: capacity,
+    activeCount: 0,
+    freeHead: 0,
+  ))
+}
+
+function initializeFreeList(words: =SlotWords, capacity: Int, slot: Int): =SlotWords {
+  if (slot == capacity) {
+    return words
+  }
+  let next = exactAdd(left: slot, right: 1)
+  setSlotWord(
+    of: *words,
+    index: slotIndex(capacity: capacity, region: freeNextRegion, slot: slot),
+    value: HostWord(value: if (next == capacity) { produce -1 } else { produce next }),
+  )
+  setSlotWord(
+    of: *words,
+    index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot),
+    value: HostWord(value: -1),
+  )
+  return initializeFreeList(
+    words: words,
+    capacity: capacity,
+    slot: next,
+  )
+}
+
+export function listen(
+  reactor: =Kernel,
+  host: String,
+  port: Int,
+  backlog: Int,
+): =KernelListenStep {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let identityValue = identity
+  let =state = KernelReactor(
+    identity: identity,
+    words: words,
+    polls: polls,
+    capacity: capacity,
+    activeCount: activeCount,
+    freeHead: freeHead,
+  )
+  if (string.contains(of: host, substring: nul)
+    || port < 0 || port > 65535 || backlog < 1 || backlog > 4096) {
+    return KernelListenFailed(reactor: state, code: invalidArgument.value)
+  }
+  return match openListener(host: host, port: port, backlog: backlog) {
+    ListenerOpenFailed(code) => KernelListenFailed(reactor: state, code: code),
+    ListenerOpened(descriptor, family) => match register(
+      reactor: state,
+      descriptor: descriptor,
+      kind: listenerKind,
+      interest: pollReadable,
+      family: family,
+    ) {
+      RegistrationFailed(=next, code) => {
+        let _ = hostClose(descriptor: descriptor)
+        produce KernelListenFailed(reactor: next, code: code)
+      },
+      RegistrationAdded(=next, slot, generation, _) => KernelListening(
+        reactor: next,
+        listener: ListenerRegistration(
+          identity: identityValue,
+          slot: slot,
+          generation: generation,
+        ),
+      ),
+    },
+  }
+}
+
+export function connect(
+  reactor: =Kernel,
+  host: String,
+  port: Int,
+): =KernelConnectStep {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let identityValue = identity
+  let =state = KernelReactor(
+    identity: identity,
+    words: words,
+    polls: polls,
+    capacity: capacity,
+    activeCount: activeCount,
+    freeHead: freeHead,
+  )
+  if (string.contains(of: host, substring: nul)
+    || port < 1 || port > 65535) {
+    return KernelConnectFailed(reactor: state, code: invalidArgument.value)
+  }
+  return match openConnection(host: host, port: port) {
+    ConnectionOpenFailed(code) => KernelConnectFailed(reactor: state, code: code),
+    ConnectionOpened(descriptor, family, connected) => {
+      let kind = if (connected) { produce connectionKind } else { produce pendingKind }
+      let interest = if (connected) { produce pollReadable } else { produce pollWritable }
+      produce match register(
+        reactor: state,
+        descriptor: descriptor,
+        kind: kind,
+        interest: interest,
+        family: family,
+      ) {
+        RegistrationFailed(=next, code) => {
+          let _ = hostClose(descriptor: descriptor)
+          produce KernelConnectFailed(reactor: next, code: code)
+        },
+        RegistrationAdded(=next, slot, generation, _) => if (connected) {
+          produce KernelConnected(
+            reactor: next,
+            connection: ConnectionRegistration(
+              identity: identityValue,
+              slot: slot,
+              generation: generation,
+            ),
+          )
+        } else {
+          produce KernelConnecting(
+            reactor: next,
+            connection: PendingRegistration(
+              identity: identityValue,
+              slot: slot,
+              generation: generation,
+            ),
+          )
+        },
+      }
+    },
+  }
+}
+
+export function finishConnect(
+  reactor: =Kernel,
+  connection: KernelPendingConnection,
+): =KernelFinishConnectStep {
+  let PendingRegistration(tokenIdentity, slot, generation) = connection
+  return match descriptorFor(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: pendingKind,
+  ) {
+    DescriptorRejected(=next, code) => KernelFinishConnectFailed(reactor: next, code: code),
+    DescriptorFound(=next, descriptor) => {
+      let =errorStorage = makeSocketError()
+      let =lengthStorage = makeSocketLength()
+      setSocketLength(of: *lengthStorage, to: socketOptionBytes)
+      let status = getSocketOptionRaw(
+        descriptor: descriptor,
+        level: socketLevel,
+        option: socketErrorOption,
+        value: *errorStorage,
+        length: *lengthStorage,
+      ).value
+      let callCode = hostErrno.value
+      let socketCode = socketError(of: *errorStorage).value
+      releaseSocketError(of: errorStorage)
+      releaseSocketLength(of: lengthStorage)
+      produce if (status != 0) {
+        produce failPendingConnection(
+          reactor: next,
+          tokenIdentity: tokenIdentity,
+          slot: slot,
+          generation: generation,
+          code: callCode,
+        )
+      } else if (socketCode == inProgress.value || socketCode == alreadyInProgress.value) {
+        produce KernelConnectionPending(
+          reactor: next,
+          connection: PendingRegistration(
+            identity: tokenIdentity,
+            slot: slot,
+            generation: generation,
+          ),
+        )
+      } else if (socketCode != 0) {
+        produce failPendingConnection(
+          reactor: next,
+          tokenIdentity: tokenIdentity,
+          slot: slot,
+          generation: generation,
+          code: socketCode,
+        )
+      } else {
+        produce match changeKindAndInterest(
+          reactor: next,
+          slot: slot,
+          kind: connectionKind,
+          interest: pollReadable,
+        ) {
+          KernelWatching(=changed) => KernelConnectionFinished(
+            reactor: changed,
+            connection: ConnectionRegistration(
+              identity: tokenIdentity,
+              slot: slot,
+              generation: generation,
+            ),
+          ),
+          KernelWatchFailed(=changed, code) => failPendingConnection(
+            reactor: changed,
+            tokenIdentity: tokenIdentity,
+            slot: slot,
+            generation: generation,
+            code: code,
+          ),
+        }
+      }
+    },
+  }
+}
+
+function failPendingConnection(
+  reactor: =Kernel,
+  tokenIdentity: Identity,
+  slot: Int,
+  generation: Int,
+  code: Int,
+): =KernelFinishConnectStep {
+  return match closeExpected(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: pendingKind,
+  ) {
+    KernelRegistrationClosed(=closed) => KernelFinishConnectFailed(
+      reactor: closed,
+      code: code,
+    ),
+    KernelRegistrationCloseFailed(=closed, _) => KernelFinishConnectFailed(
+      reactor: closed,
+      code: code,
+    ),
+  }
+}
+
+export function wait(reactor: =Kernel, milliseconds: Int): =KernelWaitStep {
+  if (milliseconds < 0 || milliseconds > 86400000) {
+    return KernelWaitFailed(reactor: reactor, code: invalidArgument.value)
+  }
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let status = hostPoll(
+    descriptors: *polls,
+    count: HostDescriptorCount(value: activeCount),
+    milliseconds: HostInt(value: milliseconds),
+  ).value
+  let code = hostErrno.value
+  if (status < 0 && code == interrupted.value) {
+    return wait(reactor: KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      capacity: capacity,
+      activeCount: activeCount,
+      freeHead: freeHead,
+    ), milliseconds: milliseconds)
+  }
+  if (status < 0) {
+    return KernelWaitFailed(reactor: KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      capacity: capacity,
+      activeCount: activeCount,
+      freeHead: freeHead,
+    ), code: code)
+  }
+  if (status == 0) {
+    return KernelTimedOut(reactor: KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      capacity: capacity,
+      activeCount: activeCount,
+      freeHead: freeHead,
+    ))
+  }
+  return match findReadyPoll(polls: polls, activeCount: activeCount, activeIndex: 0) {
+    ReadyPollMissing(=scanned) => KernelWaitFailed(
+      reactor: KernelReactor(
+        identity: identity,
+        words: words,
+        polls: scanned,
+        capacity: capacity,
+        activeCount: activeCount,
+        freeHead: freeHead,
+      ),
+      code: ioError.value,
+    ),
+    ReadyPollFound(=scanned, activeIndex, events) => readyEvent(
+      reactor: KernelReactor(
+        identity: identity,
+        words: words,
+        polls: scanned,
+        capacity: capacity,
+        activeCount: activeCount,
+        freeHead: freeHead,
+      ),
+      activeIndex: activeIndex,
+      events: events,
+    ),
+  }
+}
+
+function findReadyPoll(
+  polls: =PollDescriptors,
+  activeCount: Int,
+  activeIndex: Int,
+): =ReadyPoll {
+  if (activeIndex == activeCount) {
+    return ReadyPollMissing(polls: polls)
+  }
+  let events = pollResult(of: *polls, index: activeIndex).value
+  return if (events == 0) {
+    produce findReadyPoll(
+      polls: polls,
+      activeCount: activeCount,
+      activeIndex: exactAdd(left: activeIndex, right: 1),
+    )
+  } else {
+    produce ReadyPollFound(
+      polls: polls,
+      activeIndex: activeIndex,
+      events: events,
+    )
+  }
+}
+
+function readyEvent(
+  reactor: =Kernel,
+  activeIndex: Int,
+  events: Int,
+): =KernelWaitStep {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let slot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: activeIndex)).value
+  let kind = slotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: slot)).value
+  let generation = slotWord(of: *words, index: slotIndex(capacity: capacity, region: generationRegion, slot: slot)).value
+  let identityValue = identity
+  let readable = match flagPresence(value: events, flag: pollReadable.value) {
+    FlagPresent => true,
+    FlagAbsent => false,
+  }
+  let writable = match flagPresence(value: events, flag: pollWritable.value) {
+    FlagPresent => true,
+    FlagAbsent => false,
+  }
+  let closed = match flagPresence(value: events, flag: pollClosed.value) {
+    FlagPresent => true,
+    FlagAbsent => match flagPresence(value: events, flag: pollError.value) {
+      FlagPresent => true,
+      FlagAbsent => match flagPresence(value: events, flag: pollInvalid.value) {
+        FlagPresent => true,
+        FlagAbsent => false,
+      },
+    },
+  }
+  let =state = KernelReactor(
+    identity: identity,
+    words: words,
+    polls: polls,
+    capacity: capacity,
+    activeCount: activeCount,
+    freeHead: freeHead,
+  )
+  return if (kind == listenerKind) {
+    produce KernelReady(
+      reactor: state,
+      event: KernelListenerEvent(listener: ListenerRegistration(
+        identity: identityValue,
+        slot: slot,
+        generation: generation,
+      )),
+    )
+  } else if (kind == pendingKind) {
+    produce KernelReady(
+      reactor: state,
+      event: KernelPendingEvent(connection: PendingRegistration(
+        identity: identityValue,
+        slot: slot,
+        generation: generation,
+      )),
+    )
+  } else if (kind == connectionKind) {
+    produce KernelReady(
+      reactor: state,
+      event: KernelConnectionEvent(
+        connection: ConnectionRegistration(
+          identity: identityValue,
+          slot: slot,
+          generation: generation,
+        ),
+        readable: readable,
+        writable: writable,
+        closed: closed,
+      ),
+    )
+  } else if (kind == readKind) {
+    produce KernelReady(
+      reactor: state,
+      event: KernelReadEvent(
+        channel: ReadRegistration(
+          identity: identityValue,
+          slot: slot,
+          generation: generation,
+        ),
+        closed: closed,
+      ),
+    )
+  } else if (kind == writeKind) {
+    produce KernelReady(
+      reactor: state,
+      event: KernelWriteEvent(
+        channel: WriteRegistration(
+          identity: identityValue,
+          slot: slot,
+          generation: generation,
+        ),
+        closed: closed,
+      ),
+    )
+  } else {
+    produce KernelWaitFailed(reactor: state, code: ioError.value)
+  }
+}
+
+export function accept(reactor: =Kernel, listener: KernelListener): =KernelAcceptStep {
+  let ListenerRegistration(tokenIdentity, slot, generation) = listener
+  return match descriptorFor(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: listenerKind,
+  ) {
+    DescriptorRejected(=next, code) => KernelAcceptFailed(reactor: next, code: code),
+    DescriptorFound(=next, descriptor) => {
+      let accepted = acceptInterrupted(descriptor: descriptor)
+      let code = hostErrno.value
+      produce if (accepted == invalidDescriptor) {
+        produce KernelAcceptFailed(reactor: next, code: code)
+      } else {
+        let configured = configure(descriptor: accepted, suppressSigpipe: true)
+        produce if (match configured {
+          HostConfigured => false,
+          HostConfigurationFailed(_) => true,
+        }) {
+          let configurationCode = match configured {
+            HostConfigured => invalidArgument.value,
+            HostConfigurationFailed(found) => found,
+          }
+          let _ = hostClose(descriptor: accepted)
+          produce KernelAcceptFailed(reactor: next, code: configurationCode)
+        } else {
+          let DescriptorFamily(=withFamily, family) = descriptorFamily(
+            reactor: next,
+            slot: slot,
+          )
+          produce match register(
+            reactor: withFamily,
+            descriptor: accepted,
+            kind: connectionKind,
+            interest: pollReadable,
+            family: family,
+          ) {
+            RegistrationFailed(=after, registrationCode) => {
+              let _ = hostClose(descriptor: accepted)
+              produce KernelAcceptFailed(reactor: after, code: registrationCode)
+            },
+            RegistrationAdded(=after, acceptedSlot, acceptedGeneration, identityValue) =>
+              KernelAccepted(
+                reactor: after,
+                connection: ConnectionRegistration(
+                  identity: identityValue,
+                  slot: acceptedSlot,
+                  generation: acceptedGeneration,
+                ),
+              ),
+          }
+        }
+      }
+    },
+  }
+}
+
+function acceptInterrupted(descriptor: RawDescriptor): RawDescriptor {
+  let accepted = hostAccept(
+    descriptor: descriptor,
+    address: noSocketAddress,
+    length: noSocketLength,
+  )
+  let code = hostErrno.value
+  return if (accepted == invalidDescriptor && code == interrupted.value) {
+    produce acceptInterrupted(descriptor: descriptor)
+  } else {
+    produce accepted
+  }
+}
+
+export function localPort(reactor: =Kernel, listener: KernelListener): =KernelPortStep {
+  let ListenerRegistration(tokenIdentity, slot, generation) = listener
+  return match descriptorFor(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: listenerKind,
+  ) {
+    DescriptorRejected(=next, code) => KernelPortFailed(reactor: next, code: code),
+    DescriptorFound(=next, descriptor) => {
+      let DescriptorFamily(=withFamily, family) = descriptorFamily(
+        reactor: next,
+        slot: slot,
+      )
+      produce if (family == ipv4Family.value) {
+        produce ipv4LocalPort(reactor: withFamily, descriptor: descriptor)
+      } else if (family == ipv6Family.value) {
+        produce ipv6LocalPort(reactor: withFamily, descriptor: descriptor)
+      } else {
+        produce KernelPortFailed(reactor: withFamily, code: familyUnsupported.value)
+      }
+    },
+  }
+}
+
+function ipv4LocalPort(reactor: =Kernel, descriptor: RawDescriptor): =KernelPortStep {
+  let =address = makeIpv4Address()
+  let =length = makeSocketLength()
+  setSocketLength(of: *length, to: ipv4AddressBytes)
+  let status = hostIpv4SocketName(
+    descriptor: descriptor,
+    address: mutableSocketAddress(
+      of: ipv4AddressPointer(of: *address),
+    ),
+    length: *length,
+  ).value
+  let code = hostErrno.value
+  let networkPort = ipv4Port(of: *address).value
+  releaseIpv4Address(of: address)
+  releaseSocketLength(of: length)
+  return if (status != 0) {
+    produce KernelPortFailed(reactor: reactor, code: code)
+  } else {
+    produce KernelPort(
+      reactor: reactor,
+      port: hostToPort(port: NetworkPort(value: networkPort)).value,
+    )
+  }
+}
+
+function ipv6LocalPort(reactor: =Kernel, descriptor: RawDescriptor): =KernelPortStep {
+  let =address = makeIpv6Address()
+  let =length = makeSocketLength()
+  setSocketLength(of: *length, to: ipv6AddressBytes)
+  let status = hostIpv6SocketName(
+    descriptor: descriptor,
+    address: mutableSocketAddress(
+      of: ipv6AddressPointer(of: *address),
+    ),
+    length: *length,
+  ).value
+  let code = hostErrno.value
+  let networkPort = ipv6Port(of: *address).value
+  releaseIpv6Address(of: address)
+  releaseSocketLength(of: length)
+  return if (status != 0) {
+    produce KernelPortFailed(reactor: reactor, code: code)
+  } else {
+    produce KernelPort(
+      reactor: reactor,
+      port: hostToPort(port: NetworkPort(value: networkPort)).value,
+    )
+  }
+}
+
+export function readConnection(
+  reactor: =Kernel,
+  connection: KernelConnection,
+  destination: =Storage,
+  capacity: Int,
+): =KernelReadStep {
+  let ConnectionRegistration(tokenIdentity, slot, generation) = connection
+  return readExpected(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: connectionKind,
+    destination: destination,
+    capacity: capacity,
+  )
+}
+
+export function readChannel(
+  reactor: =Kernel,
+  channel: KernelReadChannel,
+  destination: =Storage,
+  capacity: Int,
+): =KernelReadStep {
+  let ReadRegistration(tokenIdentity, slot, generation) = channel
+  return readExpected(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: readKind,
+    destination: destination,
+    capacity: capacity,
+  )
+}
+
+function readExpected(
+  reactor: =Kernel,
+  tokenIdentity: Identity,
+  slot: Int,
+  generation: Int,
+  expectedKind: Int,
+  destination: =Storage,
+  capacity: Int,
+): =KernelReadStep {
+  if (capacity < 1 || capacity > 67108864) {
+    return KernelRead(
+      reactor: reactor,
+      storage: destination,
+      count: -1,
+      code: invalidArgument.value,
+    )
+  }
+  return match descriptorFor(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: expectedKind,
+  ) {
+    DescriptorRejected(=next, code) => KernelRead(
+      reactor: next,
+      storage: destination,
+      count: -1,
+      code: code,
+    ),
+    DescriptorFound(=next, descriptor) => {
+      let InterruptedRead(=storage, count, code) = readInterrupted(
+        descriptor: descriptor,
+        destination: destination,
+        capacity: capacity,
+      )
+      produce KernelRead(
+        reactor: next,
+        storage: storage,
+        count: count,
+        code: code,
+      )
+    },
+  }
+}
+
+function readInterrupted(
+  descriptor: RawDescriptor,
+  destination: =Storage,
+  capacity: Int,
+): =InterruptedRead {
+  let result = hostRead(
+    descriptor: descriptor,
+    destination: *destination,
+    capacity: HostSize(value: capacity),
+  ).value
+  let code = hostErrno.value
+  return if (result < 0 && code == interrupted.value) {
+    produce readInterrupted(
+      descriptor: descriptor,
+      destination: destination,
+      capacity: capacity,
+    )
+  } else {
+    produce InterruptedRead(storage: destination, count: result, code: code)
+  }
+}
+
+export function writeConnection(
+  reactor: =Kernel,
+  connection: KernelConnection,
+  contents: Bytes,
+  length: Int,
+): =KernelWriteStep {
+  let ConnectionRegistration(tokenIdentity, slot, generation) = connection
+  return writeExpected(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: connectionKind,
+    contents: contents,
+    length: length,
+    socket: true,
+  )
+}
+
+export function writeChannel(
+  reactor: =Kernel,
+  channel: KernelWriteChannel,
+  contents: Bytes,
+  length: Int,
+): =KernelWriteStep {
+  let WriteRegistration(tokenIdentity, slot, generation) = channel
+  return writeExpected(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: writeKind,
+    contents: contents,
+    length: length,
+    socket: false,
+  )
+}
+
+function writeExpected(
+  reactor: =Kernel,
+  tokenIdentity: Identity,
+  slot: Int,
+  generation: Int,
+  expectedKind: Int,
+  contents: Bytes,
+  length: Int,
+  socket: Bool,
+): =KernelWriteStep {
+  if (length < 0 || length > bytes.length(of: contents)) {
+    return KernelWrite(
+      reactor: reactor,
+      count: -1,
+      code: invalidArgument.value,
+    )
+  }
+  return match descriptorFor(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: expectedKind,
+  ) {
+    DescriptorRejected(=next, code) => KernelWrite(reactor: next, count: -1, code: code),
+    DescriptorFound(=next, descriptor) => {
+      let count = writeInterrupted(
+        descriptor: descriptor,
+        contents: contents,
+        length: length,
+        socket: socket,
+      )
+      let code = hostErrno.value
+      produce KernelWrite(reactor: next, count: count, code: code)
+    },
+  }
+}
+
+function writeInterrupted(
+  descriptor: RawDescriptor,
+  contents: Bytes,
+  length: Int,
+  socket: Bool,
+): Int {
+  let result = if (socket) {
+    produce hostSend(
+      descriptor: descriptor,
+      contents: *contents,
+      length: HostSize(value: length),
+      flags: noSignalFlag,
+    ).value
+  } else {
+    produce hostWrite(
+      descriptor: descriptor,
+      contents: *contents,
+      length: HostSize(value: length),
+    ).value
+  }
+  let code = hostErrno.value
+  return if (result < 0 && code == interrupted.value) {
+    produce writeInterrupted(
+      descriptor: descriptor,
+      contents: contents,
+      length: length,
+      socket: socket,
+    )
+  } else {
+    produce result
+  }
+}
+
+export function watchConnection(
+  reactor: =Kernel,
+  connection: KernelConnection,
+  interest: Int,
+): =KernelWatchStep {
+  let ConnectionRegistration(tokenIdentity, slot, generation) = connection
+  if (interest < 0 || interest > 3) {
+    return KernelWatchFailed(reactor: reactor, code: invalidArgument.value)
+  }
+  let encoded = if (interest == 0) {
+    produce HostShort(value: 0)
+  } else if (interest == 1) {
+    produce pollReadable
+  } else if (interest == 2) {
+    produce pollWritable
+  } else {
+    produce pollReadableAndWritable
+  }
+  return watchExpected(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: connectionKind,
+    interest: encoded,
+  )
+}
+
+export function watchRead(
+  reactor: =Kernel,
+  channel: KernelReadChannel,
+  active: Bool,
+): =KernelWatchStep {
+  let ReadRegistration(tokenIdentity, slot, generation) = channel
+  return watchExpected(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: readKind,
+    interest: if (active) { produce pollReadable } else { produce HostShort(value: 0) },
+  )
+}
+
+export function watchWrite(
+  reactor: =Kernel,
+  channel: KernelWriteChannel,
+  active: Bool,
+): =KernelWatchStep {
+  let WriteRegistration(tokenIdentity, slot, generation) = channel
+  return watchExpected(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: writeKind,
+    interest: if (active) { produce pollWritable } else { produce HostShort(value: 0) },
+  )
+}
+
+function watchExpected(
+  reactor: =Kernel,
+  tokenIdentity: Identity,
+  slot: Int,
+  generation: Int,
+  expectedKind: Int,
+  interest: HostShort,
+): =KernelWatchStep {
+  return match validate(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: expectedKind,
+  ) {
+    RegistrationRejected(=next, code) => KernelWatchFailed(reactor: next, code: code),
+    RegistrationValid(=next) => changeKindAndInterest(
+      reactor: next,
+      slot: slot,
+      kind: expectedKind,
+      interest: interest,
+    ),
+  }
+}
+
+export function closeListener(reactor: =Kernel, listener: KernelListener): =KernelCloseStep {
+  let ListenerRegistration(identity, slot, generation) = listener
+  return closeExpected(
+    reactor: reactor,
+    tokenIdentity: identity,
+    slot: slot,
+    generation: generation,
+    expectedKind: listenerKind,
+  )
+}
+
+export function closePending(
+  reactor: =Kernel,
+  connection: KernelPendingConnection,
+): =KernelCloseStep {
+  let PendingRegistration(identity, slot, generation) = connection
+  return closeExpected(
+    reactor: reactor,
+    tokenIdentity: identity,
+    slot: slot,
+    generation: generation,
+    expectedKind: pendingKind,
+  )
+}
+
+export function closeConnection(
+  reactor: =Kernel,
+  connection: KernelConnection,
+): =KernelCloseStep {
+  let ConnectionRegistration(identity, slot, generation) = connection
+  return closeExpected(
+    reactor: reactor,
+    tokenIdentity: identity,
+    slot: slot,
+    generation: generation,
+    expectedKind: connectionKind,
+  )
+}
+
+export function closeRead(reactor: =Kernel, channel: KernelReadChannel): =KernelCloseStep {
+  let ReadRegistration(identity, slot, generation) = channel
+  return closeExpected(
+    reactor: reactor,
+    tokenIdentity: identity,
+    slot: slot,
+    generation: generation,
+    expectedKind: readKind,
+  )
+}
+
+export function closeWrite(reactor: =Kernel, channel: KernelWriteChannel): =KernelCloseStep {
+  let WriteRegistration(identity, slot, generation) = channel
+  return closeExpected(
+    reactor: reactor,
+    tokenIdentity: identity,
+    slot: slot,
+    generation: generation,
+    expectedKind: writeKind,
+  )
+}
+
+function closeExpected(
+  reactor: =Kernel,
+  tokenIdentity: Identity,
+  slot: Int,
+  generation: Int,
+  expectedKind: Int,
+): =KernelCloseStep {
+  return match descriptorFor(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: expectedKind,
+  ) {
+    DescriptorRejected(=next, code) => KernelRegistrationCloseFailed(
+      reactor: next,
+      code: code,
+    ),
+    DescriptorFound(=next, descriptor) => {
+      let =unregistered = unregister(reactor: next, slot: slot)
+      let status = hostClose(descriptor: descriptor).value
+      let code = hostErrno.value
+      produce if (status == 0) {
+        produce KernelRegistrationClosed(reactor: unregistered)
+      } else {
+        produce KernelRegistrationCloseFailed(reactor: unregistered, code: code)
+      }
+    },
+  }
+}
+
+export function adoptRead(
+  reactor: =Kernel,
+  descriptor: RawDescriptor,
+): =KernelAdoptReadStep {
+  if (descriptor == invalidDescriptor) {
+    return KernelReadAdoptFailed(
+      reactor: reactor,
+      descriptor: descriptor,
+      code: invalidArgument.value,
+    )
+  }
+  let configured = configure(descriptor: descriptor, suppressSigpipe: false)
+  if (match configured { HostConfigured => false, HostConfigurationFailed(_) => true }) {
+    let code = match configured {
+      HostConfigured => invalidArgument.value,
+      HostConfigurationFailed(found) => found,
+    }
+    return KernelReadAdoptFailed(
+      reactor: reactor,
+      descriptor: descriptor,
+      code: code,
+    )
+  }
+  return match register(
+    reactor: reactor,
+    descriptor: descriptor,
+    kind: readKind,
+    interest: pollReadable,
+    family: 0,
+  ) {
+    RegistrationFailed(=next, code) => KernelReadAdoptFailed(
+      reactor: next,
+      descriptor: descriptor,
+      code: code,
+    ),
+    RegistrationAdded(=next, slot, generation, identity) => KernelReadAdopted(
+      reactor: next,
+      channel: ReadRegistration(
+        identity: identity,
+        slot: slot,
+        generation: generation,
+      ),
+    ),
+  }
+}
+
+export function adoptWrite(
+  reactor: =Kernel,
+  descriptor: RawDescriptor,
+): =KernelAdoptWriteStep {
+  if (descriptor == invalidDescriptor) {
+    return KernelWriteAdoptFailed(
+      reactor: reactor,
+      descriptor: descriptor,
+      code: invalidArgument.value,
+    )
+  }
+  let configured = configure(descriptor: descriptor, suppressSigpipe: true)
+  if (match configured { HostConfigured => false, HostConfigurationFailed(_) => true }) {
+    let code = match configured {
+      HostConfigured => invalidArgument.value,
+      HostConfigurationFailed(found) => found,
+    }
+    return KernelWriteAdoptFailed(
+      reactor: reactor,
+      descriptor: descriptor,
+      code: code,
+    )
+  }
+  return match register(
+    reactor: reactor,
+    descriptor: descriptor,
+    kind: writeKind,
+    interest: HostShort(value: 0),
+    family: 0,
+  ) {
+    RegistrationFailed(=next, code) => KernelWriteAdoptFailed(
+      reactor: next,
+      descriptor: descriptor,
+      code: code,
+    ),
+    RegistrationAdded(=next, slot, generation, identity) => KernelWriteAdopted(
+      reactor: next,
+      channel: WriteRegistration(
+        identity: identity,
+        slot: slot,
+        generation: generation,
+      ),
+    ),
+  }
+}
+
+export function close(reactor: =Kernel): Result<Closed, KernelFailure> {
+  return closeAll(reactor: reactor, firstError: 0)
+}
+
+function closeAll(
+  reactor: =Kernel,
+  firstError: Int,
+): Result<Closed, KernelFailure> {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  if (activeCount == 0) {
+    releaseSlotWords(of: words)
+    releasePollDescriptors(of: polls)
+    return if (firstError == 0) {
+      produce Ok(Closed)
+    } else {
+      produce Err(KernelFailure(code: firstError))
+    }
+  }
+  let lastIndex = exactSubtract(left: activeCount, right: 1)
+  let slot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: lastIndex)).value
+  let descriptor = pollDescriptor(of: *polls, index: lastIndex)
+  let =next = unregister(
+    reactor: KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      capacity: capacity,
+      activeCount: activeCount,
+      freeHead: freeHead,
+    ),
+    slot: slot,
+  )
+  let status = hostClose(descriptor: descriptor).value
+  let code = hostErrno.value
+  let nextError = if (status != 0 && firstError == 0) { produce code } else { produce firstError }
+  return closeAll(reactor: next, firstError: nextError)
+}
+
+type =RegisterStep =
+  | RegistrationAdded(
+      reactor: =Kernel,
+      slot: Int,
+      generation: Int,
+      identity: Identity,
+    )
+  | RegistrationFailed(reactor: =Kernel, code: Int)
+
+function register(
+  reactor: =Kernel,
+  descriptor: RawDescriptor,
+  kind: Int,
+  interest: HostShort,
+  family: Int,
+): =RegisterStep {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  if (descriptor == invalidDescriptor) {
+    return RegistrationFailed(
+      reactor: KernelReactor(
+        identity: identity,
+        words: words,
+        polls: polls,
+        capacity: capacity,
+        activeCount: activeCount,
+        freeHead: freeHead,
+      ),
+      code: invalidArgument.value,
+    )
+  }
+  if (freeHead < 0 || activeCount >= capacity) {
+    return RegistrationFailed(
+      reactor: KernelReactor(
+        identity: identity,
+        words: words,
+        polls: polls,
+        capacity: capacity,
+        activeCount: activeCount,
+        freeHead: freeHead,
+      ),
+      code: noSpace.value,
+    )
+  }
+  let nextFree = slotWord(of: *words, index: slotIndex(capacity: capacity, region: freeNextRegion, slot: freeHead)).value
+  let previousGeneration = slotWord(of: *words, index: slotIndex(capacity: capacity, region: generationRegion, slot: freeHead)).value
+  // Never wrap a generation: an ancient token must remain stale forever.
+  // Exhausting one slot retires only that slot and continues through the
+  // bounded free list. Eventually ENOSPC is explicit rather than ABA.
+  if (previousGeneration == 9007199254740991) {
+    return register(
+      reactor: KernelReactor(
+        identity: identity,
+        words: words,
+        polls: polls,
+        capacity: capacity,
+        activeCount: activeCount,
+        freeHead: nextFree,
+      ),
+      descriptor: descriptor,
+      kind: kind,
+      interest: interest,
+      family: family,
+    )
+  }
+  let generation = exactAdd(left: previousGeneration, right: 1)
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: generationRegion, slot: freeHead), value: HostWord(value: generation))
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: freeHead), value: HostWord(value: kind))
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: freeHead), value: HostWord(value: activeCount))
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: familyRegion, slot: freeHead), value: HostWord(value: family))
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: activeCount), value: HostWord(value: freeHead))
+  setPollDescriptor(of: *polls, index: activeCount, value: descriptor)
+  setPollInterest(of: *polls, index: activeCount, value: interest)
+  return RegistrationAdded(
+    reactor: KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      capacity: capacity,
+      activeCount: exactAdd(left: activeCount, right: 1),
+      freeHead: nextFree,
+    ),
+    slot: freeHead,
+    generation: generation,
+    identity: identity,
+  )
+}
+
+function unregister(reactor: =Kernel, slot: Int): =Kernel {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let activeIndex = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot)).value
+  let lastIndex = exactSubtract(left: activeCount, right: 1)
+  if (activeIndex != lastIndex) {
+    let movedSlot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: lastIndex)).value
+    let movedDescriptor = pollDescriptor(of: *polls, index: lastIndex)
+    let movedInterest = pollInterest(of: *polls, index: lastIndex)
+    setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: activeIndex), value: HostWord(value: movedSlot))
+    setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: movedSlot), value: HostWord(value: activeIndex))
+    setPollDescriptor(of: *polls, index: activeIndex, value: movedDescriptor)
+    setPollInterest(of: *polls, index: activeIndex, value: movedInterest)
+  }
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: slot), value: HostWord(value: freeKind))
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot), value: HostWord(value: -1))
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: freeNextRegion, slot: slot), value: HostWord(value: freeHead))
+  return KernelReactor(
+    identity: identity,
+    words: words,
+    polls: polls,
+    capacity: capacity,
+    activeCount: lastIndex,
+    freeHead: slot,
+  )
+}
+
+type =ValidationStep =
+  | RegistrationValid(reactor: =Kernel)
+  | RegistrationRejected(reactor: =Kernel, code: Int)
+
+function validate(
+  reactor: =Kernel,
+  tokenIdentity: Identity,
+  slot: Int,
+  generation: Int,
+  expectedKind: Int,
+): =ValidationStep {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let sameIdentity = match identities.compare(left: identity, right: tokenIdentity) {
+    SameIdentity => true,
+    DifferentIdentity => false,
+  }
+  let inBounds = slot >= 0 && slot < capacity
+  let matches = if (sameIdentity && inBounds) {
+    produce slotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: slot)).value == expectedKind
+      && slotWord(of: *words, index: slotIndex(capacity: capacity, region: generationRegion, slot: slot)).value == generation
+  } else {
+    produce false
+  }
+  let =next = KernelReactor(
+    identity: identity,
+    words: words,
+    polls: polls,
+    capacity: capacity,
+    activeCount: activeCount,
+    freeHead: freeHead,
+  )
+  return if (matches) {
+    produce RegistrationValid(reactor: next)
+  } else {
+    produce RegistrationRejected(reactor: next, code: invalidArgument.value)
+  }
+}
+
+type =DescriptorStep =
+  | DescriptorFound(reactor: =Kernel, descriptor: RawDescriptor)
+  | DescriptorRejected(reactor: =Kernel, code: Int)
+
+function descriptorFor(
+  reactor: =Kernel,
+  tokenIdentity: Identity,
+  slot: Int,
+  generation: Int,
+  expectedKind: Int,
+): =DescriptorStep {
+  return match validate(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: expectedKind,
+  ) {
+    RegistrationRejected(=next, code) => DescriptorRejected(reactor: next, code: code),
+    RegistrationValid(=next) => {
+      let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = next
+      let activeIndex = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot)).value
+      let descriptor = pollDescriptor(of: *polls, index: activeIndex)
+      produce DescriptorFound(
+        reactor: KernelReactor(
+          identity: identity,
+          words: words,
+          polls: polls,
+          capacity: capacity,
+          activeCount: activeCount,
+          freeHead: freeHead,
+        ),
+        descriptor: descriptor,
+      )
+    },
+  }
+}
+
+function changeKindAndInterest(
+  reactor: =Kernel,
+  slot: Int,
+  kind: Int,
+  interest: HostShort,
+): =KernelWatchStep {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let activeIndex = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot)).value
+  if (activeIndex < 0 || activeIndex >= activeCount) {
+    return KernelWatchFailed(
+      reactor: KernelReactor(
+        identity: identity,
+        words: words,
+        polls: polls,
+        capacity: capacity,
+        activeCount: activeCount,
+        freeHead: freeHead,
+      ),
+      code: invalidArgument.value,
+    )
+  }
+  setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: slot), value: HostWord(value: kind))
+  setPollInterest(of: *polls, index: activeIndex, value: interest)
+  return KernelWatching(reactor: KernelReactor(
+    identity: identity,
+    words: words,
+    polls: polls,
+    capacity: capacity,
+    activeCount: activeCount,
+    freeHead: freeHead,
+  ))
+}
+
+type =DescriptorFamily = DescriptorFamily(reactor: =Kernel, family: Int)
+
+function descriptorFamily(reactor: =Kernel, slot: Int): =DescriptorFamily {
+  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let found = slotWord(
+    of: *words,
+    index: slotIndex(capacity: capacity, region: familyRegion, slot: slot),
+  ).value
+  return DescriptorFamily(reactor: KernelReactor(
+    identity: identity,
+    words: words,
+    polls: polls,
+    capacity: capacity,
+    activeCount: activeCount,
+    freeHead: freeHead,
+  ), family: found)
+}
+
+function slotIndex(
+  capacity: Int,
+  region: Int,
+  slot: Int,
+): Int {
+  return exactAdd(left: exactMultiply(left: region, right: capacity), right: slot)
+}
+
+function configure(
+  descriptor: RawDescriptor,
+  suppressSigpipe: Bool,
+): HostConfiguration {
+  let descriptorFlags = getFlags(descriptor: descriptor, command: getDescriptorFlags).value
+  let descriptorFlagsCode = hostErrno.value
+  if (descriptorFlags < 0) {
+    return HostConfigurationFailed(code: descriptorFlagsCode)
+  }
+  let descriptorStatus = setFlags(
+    descriptor: descriptor,
+    command: setDescriptorFlags,
+    flags: HostInt(value: addFlag(
+      value: descriptorFlags,
+      flag: closeOnExecFlag.value,
+    )),
+  ).value
+  let descriptorStatusCode = hostErrno.value
+  if (descriptorStatus < 0) {
+    return HostConfigurationFailed(code: descriptorStatusCode)
+  }
+  let statusFlags = getFlags(descriptor: descriptor, command: getStatusFlags).value
+  let statusFlagsCode = hostErrno.value
+  if (statusFlags < 0) {
+    return HostConfigurationFailed(code: statusFlagsCode)
+  }
+  let nonblockingStatus = setFlags(
+    descriptor: descriptor,
+    command: setStatusFlags,
+    flags: HostInt(value: addFlag(
+      value: statusFlags,
+      flag: nonblockingFlag.value,
+    )),
+  ).value
+  let nonblockingCode = hostErrno.value
+  if (nonblockingStatus < 0) {
+    return HostConfigurationFailed(code: nonblockingCode)
+  }
+  if (!suppressSigpipe) {
+    return HostConfigured
+  }
+  let sigpipeStatus = setFlags(
+    descriptor: descriptor,
+    command: setNoSigpipe,
+    flags: HostInt(value: 1),
+  ).value
+  let sigpipeCode = hostErrno.value
+  return if (sigpipeStatus < 0) {
+    produce HostConfigurationFailed(code: sigpipeCode)
+  } else {
+    produce HostConfigured
+  }
+}
+
+function resolve(host: String, port: Int, passive: Bool): =ResolveStep {
+  let =hints = makeAddressHints()
+  setAddressFamily(of: *hints, to: anyFamily)
+  setAddressSocketType(of: *hints, to: streamSocket)
+  if (passive) {
+    setAddressFlags(of: *hints, to: passiveAddress)
+  }
+  let =output = makeAddressOutput()
+  let service = inspect(port)
+  let status = if (passive && host == "") {
+    produce resolvePassiveAddress(
+      node: noNode,
+      service: *service,
+      hints: *hints,
+      output: *output,
+    ).value
+  } else {
+    produce resolveAddress(
+      node: *host,
+      service: *service,
+      hints: *hints,
+      output: *output,
+    ).value
+  }
+  releaseAddressHints(of: hints)
+  let addresses = resolvedAddresses(of: *output)
+  if (status != 0 || addresses == noAddress) {
+    releaseAddressOutput(of: output)
+    return AddressResolutionFailed(code: invalidArgument.value)
+  }
+  return AddressesResolved(addresses: ResolvedAddresses(
+    output: output,
+    addresses: addresses,
+  ))
+}
+
+function releaseResolved(addresses: =ResolvedAddresses): void {
+  let ResolvedAddresses(=output, view) = addresses
+  freeAddresses(addresses: view)
+  releaseAddressOutput(of: output)
+  return void
+}
+
+function openListener(host: String, port: Int, backlog: Int): =ListenerOpenStep {
+  return match resolve(host: host, port: port, passive: true) {
+    AddressResolutionFailed(code) => ListenerOpenFailed(code: code),
+    AddressesResolved(=addresses) => {
+      let ResolvedAddresses(=output, view) = addresses
+      produce openListenerCandidate(
+        addresses: ResolvedAddresses(output: output, addresses: view),
+        candidate: view,
+        backlog: backlog,
+        lastError: addressUnavailable.value,
+      )
+    },
+  }
+}
+
+function openListenerCandidate(
+  addresses: =ResolvedAddresses,
+  candidate: AddressInfoView,
+  backlog: Int,
+  lastError: Int,
+): =ListenerOpenStep {
+  if (candidate == noAddress) {
+    releaseResolved(addresses: addresses)
+    return ListenerOpenFailed(code: lastError)
+  }
+  let family = addressFamily(of: candidate).value
+  let descriptor = hostSocket(
+    family: HostInt(value: family),
+    socketType: addressSocketType(of: candidate),
+    protocol: addressProtocol(of: candidate),
+  )
+  if (descriptor == invalidDescriptor) {
+    let code = hostErrno.value
+    return openListenerCandidate(
+      addresses: addresses,
+      candidate: nextAddress(of: candidate),
+      backlog: backlog,
+      lastError: code,
+    )
+  }
+  let configured = configureListener(descriptor: descriptor, family: family)
+  if (match configured { HostConfigured => false, HostConfigurationFailed(_) => true }) {
+    let code = match configured {
+      HostConfigured => invalidArgument.value,
+      HostConfigurationFailed(found) => found,
+    }
+    let _ = hostClose(descriptor: descriptor)
+    return openListenerCandidate(
+      addresses: addresses,
+      candidate: nextAddress(of: candidate),
+      backlog: backlog,
+      lastError: code,
+    )
+  }
+  let bound = hostBind(
+    descriptor: descriptor,
+    address: addressPointer(of: candidate),
+    length: addressLength(of: candidate),
+  ).value
+  let bindCode = hostErrno.value
+  let listening = if (bound == 0) {
+    produce hostListen(descriptor: descriptor, backlog: HostInt(value: backlog)).value
+  } else {
+    produce -1
+  }
+  let listenCode = hostErrno.value
+  if (bound == 0 && listening == 0) {
+    releaseResolved(addresses: addresses)
+    return ListenerOpened(descriptor: descriptor, family: family)
+  }
+  let _ = hostClose(descriptor: descriptor)
+  return openListenerCandidate(
+    addresses: addresses,
+    candidate: nextAddress(of: candidate),
+    backlog: backlog,
+    lastError: if (bound != 0) { produce bindCode } else { produce listenCode },
+  )
+}
+
+function openConnection(host: String, port: Int): =ConnectionOpenStep {
+  return match resolve(host: host, port: port, passive: false) {
+    AddressResolutionFailed(code) => ConnectionOpenFailed(code: code),
+    AddressesResolved(=addresses) => {
+      let ResolvedAddresses(=output, view) = addresses
+      produce openConnectionCandidate(
+        addresses: ResolvedAddresses(output: output, addresses: view),
+        candidate: view,
+        lastError: connectionRefused.value,
+      )
+    },
+  }
+}
+
+function openConnectionCandidate(
+  addresses: =ResolvedAddresses,
+  candidate: AddressInfoView,
+  lastError: Int,
+): =ConnectionOpenStep {
+  if (candidate == noAddress) {
+    releaseResolved(addresses: addresses)
+    return ConnectionOpenFailed(code: lastError)
+  }
+  let family = addressFamily(of: candidate).value
+  let descriptor = hostSocket(
+    family: HostInt(value: family),
+    socketType: addressSocketType(of: candidate),
+    protocol: addressProtocol(of: candidate),
+  )
+  if (descriptor == invalidDescriptor) {
+    let code = hostErrno.value
+    return openConnectionCandidate(
+      addresses: addresses,
+      candidate: nextAddress(of: candidate),
+      lastError: code,
+    )
+  }
+  let configured = configure(descriptor: descriptor, suppressSigpipe: true)
+  if (match configured { HostConfigured => false, HostConfigurationFailed(_) => true }) {
+    let code = match configured {
+      HostConfigured => invalidArgument.value,
+      HostConfigurationFailed(found) => found,
+    }
+    let _ = hostClose(descriptor: descriptor)
+    return openConnectionCandidate(
+      addresses: addresses,
+      candidate: nextAddress(of: candidate),
+      lastError: code,
+    )
+  }
+  let status = hostConnect(
+    descriptor: descriptor,
+    address: addressPointer(of: candidate),
+    length: addressLength(of: candidate),
+  ).value
+  let code = hostErrno.value
+  if (status == 0 || code == inProgress.value) {
+    releaseResolved(addresses: addresses)
+    return ConnectionOpened(
+      descriptor: descriptor,
+      family: family,
+      connected: status == 0,
+    )
+  }
+  let _ = hostClose(descriptor: descriptor)
+  return openConnectionCandidate(
+    addresses: addresses,
+    candidate: nextAddress(of: candidate),
+    lastError: code,
+  )
+}
+
+function setIntegerSocketOption(
+  descriptor: RawDescriptor,
+  level: HostInt,
+  option: HostInt,
+  value: Int,
+): HostConfiguration {
+  let =storage = makeSocketOption()
+  setSocketOption(of: *storage, to: HostInt(value: value))
+  let status = setSocketOptionRaw(
+    descriptor: descriptor,
+    level: level,
+    option: option,
+    value: *storage,
+    length: socketOptionBytes,
+  ).value
+  let code = hostErrno.value
+  releaseSocketOption(of: storage)
+  return if (status == 0) {
+    produce HostConfigured
+  } else {
+    produce HostConfigurationFailed(code: code)
+  }
+}
+
+function configureListener(
+  descriptor: RawDescriptor,
+  family: Int,
+): HostConfiguration {
+  return match configure(descriptor: descriptor, suppressSigpipe: true) {
+    HostConfigurationFailed(code) => HostConfigurationFailed(code: code),
+    HostConfigured => match setIntegerSocketOption(
+      descriptor: descriptor,
+      level: socketLevel,
+      option: reuseAddressOption,
+      value: 1,
+    ) {
+      HostConfigurationFailed(code) => HostConfigurationFailed(code: code),
+      HostConfigured => if (family == ipv6Family.value) {
+        produce setIntegerSocketOption(
+          descriptor: descriptor,
+          level: ipv6Protocol,
+          option: ipv6OnlyOption,
+          value: 0,
+        )
+      } else {
+        produce HostConfigured
+      },
+    },
+  }
+}
+
+function flagPresence(value: Int, flag: Int): FlagPresence {
+  if (flag <= 0) {
+    return FlagAbsent
+  }
+  let quotient = match value / flag {
+    Ok(found) => found,
+    Err(_) => 0,
+  }
+  let bit = match quotient % 2 {
+    Ok(found) => found,
+    Err(_) => 0,
+  }
+  return if (bit == 1) { produce FlagPresent } else { produce FlagAbsent }
+}
+
+function addFlag(value: Int, flag: Int): Int {
+  return match flagPresence(value: value, flag: flag) {
+    FlagPresent => value,
+    FlagAbsent => exactAdd(left: value, right: flag),
+  }
+}
+
+function exactAdd(left: Int, right: Int): Int {
+  return match left + right {
+    Ok(value) => value,
+    Err(_) => panic("reactor index addition overflow"),
+  }
+}
+
+function exactSubtract(left: Int, right: Int): Int {
+  return match left - right {
+    Ok(value) => value,
+    Err(_) => panic("reactor index subtraction overflow"),
+  }
+}
+
+function exactMultiply(left: Int, right: Int): Int {
+  return match left * right {
+    Ok(value) => value,
+    Err(_) => panic("reactor index multiplication overflow"),
+  }
+}

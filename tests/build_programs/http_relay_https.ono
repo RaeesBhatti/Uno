@@ -8,15 +8,15 @@ import "ono:string"
 import "posix:http_server" as httpServer
 import {
   type =Server,
-  type RelayError,
-  type RelayHeader,
+  type TransferError,
+  type TransferHeader,
   ClientConnected,
   HttpStreamingRequest,
-  HttpRelayCompleted,
-  HttpRelayFailed,
-  RelayPost,
-  RelayStarted,
-  RelayStartRejected,
+  HttpTransferCompleted,
+  HttpTransferFailed,
+  TransferPost,
+  TransferStarted,
+  TransferStartRejected,
 } from "posix:http_server"
 import "posix:net" as net
 import { type Connection, type WaitTimeout } from "posix:net"
@@ -97,14 +97,14 @@ function startRelay(
   request: Request,
   timeout: WaitTimeout,
 ): Int {
-  return match httpServer.relayRequest(
-    method: RelayPost,
+  return match httpServer.transferRequest(
+    method: TransferPost,
     url: "https://httpbin.org/post",
     headers: [
-      requireHeader(result: httpServer.relayHeader(
+      requireHeader(result: httpServer.transferHeader(
         name: "user-agent", value: "ono-http-relay-smoke/1",
       )),
-      requireHeader(result: httpServer.relayHeader(
+      requireHeader(result: httpServer.transferHeader(
         name: "content-type", value: "application/octet-stream",
       )),
     ],
@@ -116,11 +116,11 @@ function startRelay(
     maximumResponseBytes: 1048576,
   ) {
     Err(_) => finish(server: server, client: client, code: 11),
-    Ok(request) => match httpServer.relayHttps(
+    Ok(request) => match httpServer.transferHttps(
       server: server, connection: connection, request: request,
     ) {
-      RelayStartRejected(=next, _) => finish(server: next, client: client, code: 12),
-      RelayStarted(=next) => awaitRelay(
+      TransferStartRejected(=next, _) => finish(server: next, client: client, code: 12),
+      TransferStarted(=next) => awaitRelay(
         server: next, client: client, timeout: timeout, remaining: 10,
       ),
     },
@@ -135,12 +135,12 @@ function awaitRelay(
 ): Int {
   if (remaining == 0) { return finish(server: server, client: client, code: 13) }
   return match httpServer.next(server: server, timeout: timeout) {
-    EventReady(=next, HttpRelayCompleted(_, 200, 6, downloaded)) => if (downloaded > 0) {
+    EventReady(=next, HttpTransferCompleted(_, 200, 6, downloaded)) => if (downloaded > 0) {
       produce readResponse(server: next, client: client)
     } else {
       produce finish(server: next, client: client, code: 14)
     },
-    EventReady(=next, HttpRelayFailed(_, _)) => finish(server: next, client: client, code: 15),
+    EventReady(=next, HttpTransferFailed(_, _)) => finish(server: next, client: client, code: 15),
     EventReady(=next, _) | ServerWaitTimedOut(=next) => awaitRelay(
       server: next, client: client, timeout: timeout, remaining: previous(value: remaining),
     ),
@@ -165,8 +165,8 @@ function readResponse(server: =Server, client: =Socket): Int {
 }
 
 function requireHeader(
-  result: Result<RelayHeader, RelayError>,
-): RelayHeader {
+  result: Result<TransferHeader, TransferError>,
+): TransferHeader {
   return match result | Err(error) => panic(inspect(error)) | Ok(value) => value
 }
 

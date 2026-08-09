@@ -210,7 +210,7 @@ module.exports = grammar({
         field("name", $.identifier),
         optional(field("type_parameters", $.type_parameters)),
         field("parameters", $.parameter_list),
-        optional(seq(":", field("return_type", $._type))),
+        optional(seq(":", field("return_type", $._type_expression))),
         field("body", $.block)
       ),
 
@@ -219,7 +219,7 @@ module.exports = grammar({
     parameter: ($) =>
       seq(
         field("name", $.identifier),
-        optional(seq(":", field("type", $._type)))
+        optional(seq(":", field("type", $._type_expression)))
       ),
 
     type_parameters: ($) =>
@@ -229,6 +229,7 @@ module.exports = grammar({
       seq(
         optional("export"),
         "type",
+        optional(field("linear", "=")),
         field("name", $.type_identifier),
         optional(field("type_parameters", $.type_parameters)),
         "=",
@@ -237,7 +238,7 @@ module.exports = grammar({
 
     // ADT forms and subset forms first (more specific), then abstract / recovery types.
     _type_declaration_body: ($) =>
-      choice($.adt_body, $.subset_body, $._type),
+      choice($.adt_body, $.subset_body, $._type_expression),
 
     adt_body: ($) =>
       choice(
@@ -266,7 +267,7 @@ module.exports = grammar({
         optional(","),
         "}",
         "of",
-        field("parent", $._type)
+        field("parent", $._type_expression)
       ),
 
     data_constructor: ($) =>
@@ -281,7 +282,7 @@ module.exports = grammar({
             // Shape: name: Type, …
             commaSep1($.constructor_field),
             // Payload: single unnamed type Some(T)
-            field("payload", $._type)
+            field("payload", $._type_expression)
           )
         ),
         ")"
@@ -293,7 +294,7 @@ module.exports = grammar({
         optional("private"),
         field("name", $.identifier),
         ":",
-        field("type", $._type)
+        field("type", $._type_expression)
       ),
 
     let_declaration: ($) =>
@@ -301,7 +302,7 @@ module.exports = grammar({
         optional("export"),
         "let",
         field("name", $.identifier),
-        optional(seq(":", field("type", $._type))),
+        optional(seq(":", field("type", $._type_expression))),
         "=",
         field("value", $._expression)
       ),
@@ -310,9 +311,246 @@ module.exports = grammar({
       seq(
         "extern",
         field("path", $.string),
+        choice(
+          seq("{", repeat($.extern_function), "}"),
+          seq(
+            "for",
+            field("target", choice("web", "posix")),
+            "implements",
+            "{",
+            repeat($.extern_implementation),
+            "}"
+          ),
+          seq(
+            "for",
+            field("target", "posix"),
+            "{",
+            repeat(choice(
+              $.extern_posix_type,
+              $.extern_posix_function_type,
+              $.extern_posix_storage,
+              $.extern_posix_view,
+              $.extern_posix_constant,
+              $.extern_posix_callback,
+              $.extern_posix_function
+            )),
+            "}"
+          )
+        )
+      ),
+
+    extern_implementation: ($) =>
+      seq(
+        field("foreign_name", choice($.identifier, $.string)),
+        optional(seq("as", field("name", $.identifier)))
+      ),
+
+    extern_posix_type: ($) =>
+      seq(
+        "type",
+        field("foreign_name", choice($.identifier, $.type_identifier, $.string)),
+        "as",
+        optional(field("linear", "=")),
+        field("name", $.type_identifier),
+        optional(field("carrier", $.extern_posix_carrier))
+      ),
+
+    extern_posix_carrier: ($) =>
+      seq(
+        "(",
+        field("name", $.identifier),
+        ":",
+        field("type", alias("Int", $.type_identifier)),
+        ")"
+      ),
+
+    extern_posix_storage: ($) =>
+      seq(
+        "storage",
+        field("foreign_name", choice($.identifier, $.type_identifier, $.string)),
+        optional(field("dynamic", "array")),
+        "as",
+        field("linear", "="),
+        field("name", $.type_identifier),
         "{",
-        repeat($.extern_function),
+        repeat(choice($.extern_posix_layout, $.extern_posix_storage_operation)),
         "}"
+      ),
+
+    extern_posix_layout: ($) =>
+      seq(
+        "layout",
+        "{",
+        commaSep1($.extern_posix_layout_field),
+        "}"
+      ),
+
+    extern_posix_layout_field: ($) =>
+      seq(
+        field("foreign_name", $.string),
+        ":",
+        field("type", $.extern_posix_type_expression)
+      ),
+
+    extern_posix_storage_operation: ($) =>
+      choice(
+        seq(
+          field("operation", choice("zeroed", "address", "end")),
+          "as",
+          field("name", $.identifier),
+          field("parameters", $.extern_posix_parameter_list),
+          ":",
+          field("return_type", $.extern_posix_type_expression)
+        ),
+        seq(
+          field("operation", choice("get", "set", "take")),
+          choice(
+            seq(field("selector", $.string), "at", "index"),
+            field("selector", $.extern_posix_storage_selector)
+          ),
+          "as",
+          field("name", $.identifier),
+          field("parameters", $.extern_posix_parameter_list),
+          ":",
+          field("return_type", $.extern_posix_type_expression)
+        )
+      ),
+
+    extern_posix_function_type: ($) =>
+      seq(
+        "function",
+        "type",
+        field("foreign_name", choice($.identifier, $.type_identifier, $.string)),
+        "as",
+        optional(field("linear", "=")),
+        field("name", $.type_identifier),
+        "{",
+        repeat($.extern_posix_function_operation),
+        "}"
+      ),
+
+    extern_posix_function_operation: ($) =>
+      seq(
+        field("operation", choice("symbol", "call", "end")),
+        "as",
+        field("name", $.identifier),
+        field("parameters", $.extern_posix_parameter_list),
+        ":",
+        field("return_type", $.extern_posix_type_expression)
+      ),
+
+    extern_posix_callback: ($) =>
+      seq(
+        "callback",
+        field("type", $.type_identifier),
+        "as",
+        field("name", $.identifier),
+        "implements",
+        field("implementation", $.identifier)
+      ),
+
+    extern_posix_storage_selector: ($) =>
+      choice("value", "index", $.string, $.integer),
+
+    extern_posix_view: ($) =>
+      seq(
+        "view",
+        field("foreign_name", choice($.identifier, $.type_identifier, $.string)),
+        "as",
+        field("name", $.type_identifier),
+        "{",
+        repeat($.extern_posix_view_operation),
+        "}"
+      ),
+
+    extern_posix_view_operation: ($) =>
+      choice(
+        seq(
+          field("operation", choice("get", "set")),
+          field("selector", choice("value", "index", $.string)),
+          "as",
+          field("name", $.identifier),
+          field("parameters", $.extern_posix_parameter_list),
+          ":",
+          field("return_type", $.extern_posix_type_expression)
+        ),
+        seq(
+          field("operation", choice("offset", "interpret")),
+          "as",
+          field("name", $.identifier),
+          field("parameters", $.extern_posix_parameter_list),
+          ":",
+          field("return_type", $.extern_posix_type_expression)
+        )
+      ),
+
+    extern_posix_constant: ($) =>
+      seq(
+        field("kind", choice("constant", "variable")),
+        field("foreign_name", choice($.identifier, $.type_identifier, $.string)),
+        "as",
+        field("name", $.identifier),
+        ":",
+        field("type", $.extern_posix_type_expression)
+      ),
+
+    extern_posix_type_expression: ($) =>
+      seq(optional(field("linear", "=")), field("type", $._type)),
+
+    extern_posix_function: ($) =>
+      seq(
+        "function",
+        field("foreign_name", choice($.identifier, $.string)),
+        optional(seq("as", field("name", $.identifier))),
+        field("parameters", $.extern_posix_parameter_list),
+        optional(seq(
+          ":",
+          field("return_type", $.extern_posix_type_expression)
+        )),
+        optional(field("abi", $.extern_posix_where))
+      ),
+
+    extern_posix_where: ($) =>
+      seq(
+        "where",
+        "{",
+        repeat(choice(
+          $.extern_posix_parameter_mapping,
+          $.extern_posix_return_mapping,
+          $.extern_posix_failure_mapping
+        )),
+        "}"
+      ),
+
+    extern_posix_parameter_mapping: ($) =>
+      seq(
+        field("parameter", $.identifier),
+        ":",
+        field("passing", choice("borrowedCString", "borrowedBytes"))
+      ),
+
+    extern_posix_return_mapping: ($) =>
+      seq("return", ":", field("type", $.string)),
+
+    extern_posix_failure_mapping: ($) =>
+      seq(
+        "failure",
+        ":",
+        field("predicate", choice("negative", "minusOne", "nonzero", "null")),
+        "(",
+        "errno",
+        ")"
+      ),
+
+    extern_posix_parameter_list: ($) =>
+      seq("(", commaSep($.extern_posix_parameter), ")"),
+
+    extern_posix_parameter: ($) =>
+      seq(
+        field("name", $.identifier),
+        ":",
+        optional(field("borrow", "*")),
+        field("type", $.extern_posix_type_expression)
       ),
 
     extern_function: ($) =>
@@ -322,7 +560,7 @@ module.exports = grammar({
         optional(seq("as", field("name", $.identifier))),
         optional(field("type_parameters", $.type_parameters)),
         field("parameters", $.parameter_list),
-        optional(seq(":", field("return_type", $._type)))
+        optional(seq(":", field("return_type", $._type_expression)))
       ),
 
     test_declaration: ($) =>
@@ -340,6 +578,12 @@ module.exports = grammar({
     _type: ($) =>
       choice($.type_constructor, $.record_type, $.function_type, $.void),
 
+    // Linearity is a property of a use of a type, not a separate nominal
+    // type. Keep this rule anonymous so existing editor queries continue to
+    // see the underlying type node directly.
+    _type_expression: ($) =>
+      seq(optional(field("linear", "=")), $._type),
+
     type_constructor: ($) =>
       prec.right(
         seq(
@@ -348,16 +592,22 @@ module.exports = grammar({
         )
       ),
 
-    type_arguments: ($) => seq("<", commaSep1($._type), ">"),
+    type_arguments: ($) => seq("<", commaSep1($._type_expression), ">"),
 
     record_type: ($) => seq("{", commaSep($.record_type_field), "}"),
 
     record_type_field: ($) =>
-      seq(field("name", $.identifier), ":", field("type", $._type)),
+      seq(field("name", $.identifier), ":", field("type", $._type_expression)),
 
     function_type: ($) =>
       prec.right(
-        seq("(", commaSep($._type), ")", "=>", field("return", $._type))
+        seq(
+          "(",
+          commaSep($._type_expression),
+          ")",
+          "=>",
+          field("return", $._type_expression)
+        )
       ),
 
     // ── Expressions ────────────────────────────────────────────────────
@@ -441,7 +691,7 @@ module.exports = grammar({
       prec.right(
         PREC.unary,
         seq(
-          field("operator", choice("!", "-", "await", "try")),
+          field("operator", choice("!", "-", "*", "await", "try")),
           field("argument", $._expression_unary)
         )
       ),
@@ -536,7 +786,7 @@ module.exports = grammar({
     lambda_parameter: ($) =>
       seq(
         field("name", choice($.identifier, $.discard)),
-        optional(seq(":", field("type", $._type)))
+        optional(seq(":", field("type", $._type_expression)))
       ),
 
     if_expression: ($) =>
@@ -779,7 +1029,7 @@ module.exports = grammar({
       seq(
         "let",
         field("pattern", $._pattern),
-        optional(seq(":", field("type", $._type))),
+        optional(seq(":", field("type", $._type_expression))),
         "=",
         field("value", $._expression)
       ),

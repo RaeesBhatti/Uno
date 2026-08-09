@@ -1,6 +1,8 @@
 // Pipeline / try illustration (no host fs — pure Result chain).
 import "ono:json"
-import "ono:decode"
+import "ono:codec"
+import "ono:schema"
+import { type Schema } from "ono:schema"
 import "ono:result"
 
 type Config = Config(port: Int)
@@ -8,9 +10,13 @@ type ConfigError =
   | ParseError
   | BadShape
 
+let config: Schema<Config> = schema.shape({
+  port: schema.required(values: schema.int),
+})
+let configJson = json.codec(using: config)
+
 function loadConfig(raw: String): Result<Config, ConfigError> {
-  let parsed = try raw
-    |> json.parse
+  let configValue = try codec.decode(input: raw, using: configJson)
     |> result.mapErr(
       to: (
         e,
@@ -19,16 +25,5 @@ function loadConfig(raw: String): Result<Config, ConfigError> {
         produce ParseError
       },
     )
-  let config = try parsed
-    |> decode.parse(using: decode.shape(of: Config, fields: { port: decode.int }))
-    |> result.mapErr(
-      to: (
-        e,
-      ) => {
-        e
-        produce BadShape
-      },
-    )
-
-  return Ok(config)
+  return Ok(configValue)
 }

@@ -346,7 +346,7 @@ For each brand:
 2. `parse` / `tryFrom` → `Result<T, E>` (preferred door in)
 3. Projection to carrier when escape is required (`toInt`, …) — identity,
    erased
-4. `decoder: Decoder<T>` when values cross JSON/FFI
+4. `schema: Schema<T>` when values cross structured codec boundaries
 5. Only domain ops that are actually needed (e.g. `meters.add`)
 
 ### 9.2 Shared helpers (std)
@@ -364,16 +364,19 @@ are no const-generic `InRange<1, 65535>` types in v1.
 
 ```ts
 // port.ono
-export type Port = UInt
+export type Port = Int
 
-export function parse(of: UInt): Result<Port, OutOfRange> {
-  refine.uintInRange(of: of, min: 1, max: 65535)
+export function parse(of: Int): Result<Port, OutOfRange> {
+  refine.intInRange(of: of, min: 1, max: 65535)
 }
 
-export function toUInt(port: Port): UInt { port }
+export function toInt(port: Port): Int { port }
 
-export let decoder: Decoder<Port> =
-  decode.uint |> decode.attempt(with: parse)
+export let schema: Schema<Port> = schema.transform(
+  from: schema.int,
+  decode: parse,
+  encode: toInt,
+)
 ```
 
 ```ts
@@ -381,9 +384,13 @@ export let decoder: Decoder<Port> =
 export type Percentage = Float
 
 export function parse(of: Float): Result<Percentage, _> { /* finite, 0…1 */ }
+export function toFloat(value: Percentage): Float { value }
 
-export let decoder: Decoder<Percentage> =
-  decode.float |> decode.attempt(with: parse)
+export let schema: Schema<Percentage> = schema.transform(
+  from: schema.float,
+  decode: parse,
+  encode: toFloat,
+)
 ```
 
 ```ts
@@ -392,18 +399,23 @@ export type UserId = UserId(val: Int)
 
 export function parse(of: Int): Result<UserId, _> { /* > 0 */ }
 export function toInt(id: UserId): Int { id }
-export let decoder: Decoder<UserId> =
-  decode.int |> decode.attempt(with: parse)
+export let schema: Schema<UserId> = schema.transform(
+  from: schema.int,
+  decode: parse,
+  encode: toInt,
+)
 ```
 
 ```ts
 // deleted.ono — empty success proof
 export type Deleted = Bool
 export function deleted(): Deleted { true }
-export let decoder: Decoder<Deleted> =
-  decode.bool |> decode.attempt(with: (b) =>
-    if (b) { Ok(b) } else { Err(ExpectedTrue) }
-  )
+export function toBool(value: Deleted): Bool { value }
+export let schema: Schema<Deleted> = schema.transform(
+  from: schema.bool,
+  decode: (b) => if (b) { Ok(b) } else { Err(ExpectedTrue) },
+  encode: toBool,
+)
 ```
 
 Domain brands encode **meaning** (`Port`), not merely width (`U16`). Width is
@@ -456,71 +468,73 @@ log.info(…)  →  type Logged = | Logged   (nullary ADT; R-NO-PROP)
 Mutable accumulation (buffers, sockets) lives in **platform shims**, not Ono
 values. Exact std signatures favor named outcomes over void.
 
-## 11. JSON
+## 11. Schemas, codecs, and JSON
 
-JSON is a **boundary grammar**, not the app’s type system.
+External formats are **boundary grammars**, not the app’s type system.
 
-### 11.1 Closed tree type
+### 11.1 Schema is the structural contract
+
+`Schema<T>` describes which structural values produce `T` and how a valid `T`
+returns to that structure. Primitive schemas cover `Bool`, `Int`, `Float`, and
+`String`; `list`, `dict`, `object`, `nullable`, and `transform` compose them.
+Domain invariants belong in nominal types and enter a schema through
+`schema.transform`, never through generic validators that still return a plain
+carrier type.
+
+Object-member presence has its own `Field<T>` type:
 
 ```ts
-type JsonValue =
+type User = User(id: Int, nickname: Option<String>, note: Option<String>)
+
+let user: Schema<User> = schema.shape({
+  id: schema.required(values: schema.int),
+  nickname: schema.optional(values: schema.string),
+  note: schema.required(values: schema.nullable(values: schema.string)),
+})
+```
+
+`optional` means the member may be omitted. `nullable` means an explicit wire
+null and remains a real `Schema<Option<T>>`, valid at any position. Missing and
+null are therefore never conflated.
+
+### 11.2 Codecs execute formats
+
+`Codec<Wire, Value>` is a first-class bidirectional mapping:
+
+```ts
+let userJson: Codec<String, User> = json.codec(using: user)
+let decoded = codec.decode(input: source, using: userJson)
+let encoded = codec.encode(value: value, using: userJson)
+```
+
+Decode and encode both return typed errors. Known JSON shapes go directly
+between `String` and the domain value; they do not allocate a dynamic JSON tree.
+Other formats may expose their own `Codec<Wire, Value>` constructors while
+sharing the execution API.
+
+### 11.3 Dynamic JSON is explicit
+
+Only code that genuinely does not know the shape imports `ono:json_value`:
+
+```ts
+type Value =
   | JsonNull
   | JsonBool(Bool)
-  | JsonNumber(Float)              // every JSON number is a double
+  | JsonInt(Int)
+  | JsonFloat(Float)
   | JsonString(String)
-  | JsonArray(List<JsonValue>)
-  | JsonObject(Dict<String, JsonValue>)
+  | JsonArray(List<Value>)
+  | JsonObject(Dict<String, Value>)
 ```
 
-This is a **declared ADT**, not an anonymous union of unrelated types.
+`json_value.parse(source:)` and `json_value.stringify(value:)` are fallible;
+callers inspect `Value` by exhaustive pattern matching. JSON numbers outside
+the safe Ono `Int` range use `JsonFloat`; `NaN` and infinities are rejected.
+Duplicate object keys are rejected and object/Dict insertion order is
+preserved.
 
-No `Int`, `UInt`, `Port`, or `Bytes` as JSON leaves. Those are **decode
-targets**. `JsonNull` is only the JSON null leaf — not an Ono unit type.
-
-### 11.2 Parse / print
-
-```ts
-json.parse(of: String): Result<JsonValue, JsonError>
-json.print(of: JsonValue): String
-```
-
-### 11.3 Decode / encode
-
-```ts
-json.decode(of: JsonValue, using: Decoder<T>): Result<T, DecodeError>
-```
-
-Carrier decoders (std):
-
-```text
-decode.bool
-decode.string, decode.float
-decode.int, decode.uint
-decode.u8, decode.u16, decode.u32, decode.i32
-decode.list, decode.dict / record / shape
-decode.nullable   // JsonNull → None  (Option)
-decode.optional   // missing key → None  (policy named, not silent)
-decode.map, andThen, attempt, oneOf
-```
-
-`decode.bool`: JSON boolean → `Bool`.  
-`decode.int`: `JsonNumber(f)` only if `f` is a safe integer.
-
-Brand modules export `decoder` (and preferably `encoder` / `toJson`) and
-compose into record decoders.
-
-**Binary in JSON:** not a leaf — base64 `String` refined to `Bytes`.
-
-**After successful decode, drop `JsonValue`.** App logic uses carriers and
-brands only.
-
-### 11.4 Number edges
-
-- `1` and `1.0` are the same JSON number; both are `JsonNumber(Float)`;
-  `decode.int` accepts either when safe-integral.
-- Values outside the safe integer range fail `decode.int` (use string IDs for
-  large integers).
-- `NaN` / `Infinity` are not legal JSON — parse errors, never `JsonValue`.
+**Binary in JSON:** not a leaf — base64 is a `String` transformed to a nominal
+`Bytes` representation at the schema boundary.
 
 ## 12. Conversion lattice (carriers)
 
@@ -593,12 +607,14 @@ std/i32         I32
 std/bytes       Bytes
 std/string      string ops
 std/refine      range / non-empty helpers
-std/json        JsonValue, parse, print
-std/decode      Decoder (incl. bool)
+ono/schema      Schema, Field, structural composition
+ono/codec       Codec execution
+ono/json        Schema<T> → Codec<String, T>
+ono/json_value  dynamic JSON Value, parse, stringify
 std/option      Option, None, Some, helpers
 std/result      Result, Ok, Err, helpers
 
-(+ List Dict Set AsyncResult Decoder; user ADTs)
+(+ List Dict Set AsyncResult Schema Codec; user ADTs)
 ```
 
 Optional later std brands (same mechanism as userland): e.g. `Port`,

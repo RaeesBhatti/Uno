@@ -2,9 +2,11 @@
 
 import "ono:list"
 import "ono:string"
-import "posix:fs"
+import "posix:io"
+import { Present, Missing } from "posix:fs"
 import "posix:env"
 import "posix:path" as hostPath
+import "file:./host_fs.ono" as hostFs
 import "file:./util.ono" as util
 import { type Pred, Yes, No } from "file:./util.ono"
 import "file:./diag.ono" as diag
@@ -15,18 +17,22 @@ import "file:./check.ono" as check
 import {
   type ImportedFunction,
   type ImportedSubset,
+  type ImportedExternType,
   ImportedFunction,
   ImportedSubset,
+  ImportedExternType,
 } from "file:./check.ono"
 import "file:./ast.ono" as ast
 import {
   type Module,
   type Import,
+  type ImportItem,
   type Decl,
   type Ctor,
   type CtorField,
   type Param,
   type TypeExpr,
+  type ExternType,
   Param,
   TENamed,
   CtorNullary,
@@ -41,6 +47,8 @@ import {
   DTypeSubset,
   DType,
   DExtern,
+  DExternTarget,
+  ExternDeclarations,
   DTest,
 } from "file:./ast.ono"
 
@@ -48,6 +56,7 @@ export type LoadedModule = LoadedModule(
   path: String,
   source: String,
   module: Module,
+  emitSource: Pred,
 )
 
 export type LoadResult = LoadResult(
@@ -129,6 +138,20 @@ export function loadGraphForEmit(entryPath: String): LoadResult {
   )
 }
 
+/// Native executables have one compiler-owned startup root. It is loaded as a
+/// normal private module so its pthread storage and lifecycle policy remain
+/// Ono source, while no implicit import enters the user's namespace.
+export function loadGraphForPosixEmit(entryPath: String): LoadResult {
+  let program = loadGraphForEmit(entryPath: entryPath)
+  return loadGo(
+    path: libraryPath(relative: "std/posix/startup.ono"),
+    visiting: [],
+    loaded: program.modules,
+    diags: program.diagnostics,
+    doCheck: No,
+  )
+}
+
 type LoadAcc = LoadAcc(
   modules: List<LoadedModule>,
   diagnostics: List<String>,
@@ -153,7 +176,7 @@ function loadGo(
       ),
     )
   } else {
-    let read = fs.readText(path: path)
+    let read = hostFs.readText(file: path, maximumBytes: 16777216)
     return match read {
       Err(e) => LoadResult(
         modules: loaded,
@@ -213,7 +236,6 @@ function loadGo(
             let deps = fileDeps(
               imports: parsed.module.imports,
               fromPath: path,
-              includeSourceStd: match doCheck { Yes => No, No => Yes },
             )
             // Load file: deps first (post-order).
             let afterDeps = loadDeps(
@@ -223,9 +245,16 @@ function loadGo(
               diags: diags,
               doCheck: doCheck,
             )
+            let ownsSource = sourceOwnsTargetImplementation(path: path)
             let d2 = match doCheck {
               No => afterDeps.diagnostics,
-              Yes => if (depsAllExist(deps: deps) == No) {
+              // Canonical runtime modules are parsed as dependency metadata so
+              // their exported signatures drive checking/lowering, but their
+              // fallback source is not the selected implementation. Checking
+              // the file directly still checks it in full.
+              Yes => if (ownsSource == No && match visiting { [] => false, _ => true }) {
+                produce afterDeps.diagnostics
+              } else if (depsAllExist(deps: deps) == No) {
                 produce afterDeps.diagnostics
               } else {
                 let checked = check.checkModuleWithImports(
@@ -243,6 +272,12 @@ function loadGo(
                     acc: [],
                   ),
                   subsets: importedSubsets(
+                    imports: parsed.module.imports,
+                    fromPath: path,
+                    loaded: afterDeps.modules,
+                    acc: [],
+                  ),
+                  externTypes: importedExternTypes(
                     imports: parsed.module.imports,
                     fromPath: path,
                     loaded: afterDeps.modules,
@@ -287,6 +322,7 @@ function loadGo(
               path: path,
               source: source,
               module: parsed.module,
+              emitSource: ownsSource,
             )
             produce LoadResult(
               modules: list.append(item: lm, onto: afterDeps.modules),
@@ -302,9 +338,13 @@ function loadGo(
 function depsAllExist(deps: List<String>): Pred {
   return match deps {
     [] => Yes,
-    [path, ...rest] => match fs.exists(path: path) {
-      None => No,
-      Some(_) => depsAllExist(deps: rest),
+    [path, ...rest] => match hostFs.presence(file: path) {
+      Ok(Present) => depsAllExist(deps: rest),
+      Ok(Missing) => No,
+      Err(error) => {
+        io.eprint(message: "error: cannot inspect " + path + ": " + error.message)
+        produce No
+      },
     },
   }
 }
@@ -376,6 +416,160 @@ export function importedSubsetsFor(
     loaded: loaded,
     acc: [],
   )
+}
+
+/// Raw POSIX types cross a module boundary only through an explicit named type
+/// import. This carries both nominal ownership and the exact C spelling into
+/// direct extern validation and adapter generation.
+export function importedExternTypesFor(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+): List<ImportedExternType> {
+  return importedExternTypes(
+    imports: imports,
+    fromPath: fromPath,
+    loaded: loaded,
+    acc: [],
+  )
+}
+
+function importedExternTypes(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+  acc: List<ImportedExternType>,
+): List<ImportedExternType> {
+  return match imports {
+    [] => acc,
+    [imp, ...rest] => {
+      let next = match imp {
+        ImpNamed(path: path, items: items, span: _) => match importedSourcePath(
+          importPath: path,
+          fromPath: fromPath,
+        ) {
+          None => acc,
+          Some(resolved) => importedExternTypesFromPath(
+            path: resolved,
+            items: items,
+            loaded: loaded,
+            acc: acc,
+          ),
+        },
+        _ => acc,
+      }
+      produce importedExternTypes(
+        imports: rest,
+        fromPath: fromPath,
+        loaded: loaded,
+        acc: next,
+      )
+    },
+  }
+}
+
+function importedExternTypesFromPath(
+  path: String,
+  items: List<ImportItem>,
+  loaded: List<LoadedModule>,
+  acc: List<ImportedExternType>,
+): List<ImportedExternType> {
+  return match loaded {
+    [] => acc,
+    [module, ...rest] => if (module.path == path) {
+      produce importedExternTypesFromDecls(
+        decls: module.module.decls,
+        moduleIdentity: path,
+        items: items,
+        acc: acc,
+      )
+    } else {
+      produce importedExternTypesFromPath(
+        path: path,
+        items: items,
+        loaded: rest,
+        acc: acc,
+      )
+    },
+  }
+}
+
+function importedExternTypesFromDecls(
+  decls: List<Decl>,
+  moduleIdentity: String,
+  items: List<ImportItem>,
+  acc: List<ImportedExternType>,
+): List<ImportedExternType> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => {
+      let next = match decl {
+        DExternTarget(
+          path: _,
+          target: _,
+          body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _),
+          span: _,
+        ) => importedExternTypesFromTypes(
+          types: types,
+          moduleIdentity: moduleIdentity,
+          items: items,
+          acc: acc,
+        ),
+        _ => acc,
+      }
+      produce importedExternTypesFromDecls(
+        decls: rest,
+        moduleIdentity: moduleIdentity,
+        items: items,
+        acc: next,
+      )
+    },
+  }
+}
+
+function importedExternTypesFromTypes(
+  types: List<ExternType>,
+  moduleIdentity: String,
+  items: List<ImportItem>,
+  acc: List<ImportedExternType>,
+): List<ImportedExternType> {
+  return match types {
+    [] => acc,
+    [foreignType, ...rest] => importedExternTypesFromTypes(
+      types: rest,
+      moduleIdentity: moduleIdentity,
+      items: items,
+      acc: if (foreignType.exported && importedTypeItemNamed(
+        items: items,
+        name: foreignType.local,
+      ) == Yes) {
+        produce list.prepend(
+          item: ImportedExternType(
+            moduleIdentity: moduleIdentity,
+            name: foreignType.local,
+            foreign: foreignType.foreign,
+            linear: foreignType.linear,
+            carrier: foreignType.carrier,
+            span: foreignType.span,
+          ),
+          onto: acc,
+        )
+      } else {
+        produce acc
+      },
+    ),
+  }
+}
+
+function importedTypeItemNamed(items: List<ImportItem>, name: String): Pred {
+  return match items {
+    [] => No,
+    [item, ...rest] => if (item.isType && item.name == name) {
+      produce Yes
+    } else {
+      produce importedTypeItemNamed(items: rest, name: name)
+    },
+  }
 }
 
 function importedSubsets(
@@ -524,6 +718,16 @@ function exportedLinearNamesFromDecls(
           exported: true,
           span: _,
         ) => list.prepend(item: moduleAlias + "::" + name, onto: acc),
+        DExternTarget(
+          path: _,
+          target: _,
+          body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _),
+          span: _,
+        ) => exportedLinearExternNames(
+          types: types,
+          moduleAlias: moduleAlias,
+          acc: acc,
+        ),
         _ => acc,
       }
       produce exportedLinearNamesFromDecls(
@@ -532,6 +736,28 @@ function exportedLinearNamesFromDecls(
         acc: next,
       )
     },
+  }
+}
+
+function exportedLinearExternNames(
+  types: List<ExternType>,
+  moduleAlias: String,
+  acc: List<String>,
+): List<String> {
+  return match types {
+    [] => acc,
+    [foreignType, ...rest] => exportedLinearExternNames(
+      types: rest,
+      moduleAlias: moduleAlias,
+      acc: if (foreignType.exported && foreignType.linear) {
+        produce list.prepend(
+          item: moduleAlias + "::" + foreignType.local,
+          onto: acc,
+        )
+      } else {
+        produce acc
+      },
+    ),
   }
 }
 
@@ -624,6 +850,7 @@ function importedFunctionsFromDecls(
               params: params,
               ret: ret,
               isConstructor: false,
+              isValue: false,
               privateFields: [],
             ),
             onto: acc,
@@ -631,7 +858,27 @@ function importedFunctionsFromDecls(
         } else {
           produce acc
         },
-        DLet(name: _, linear: _, ty: _, value: _, exported: _, span: _) => acc,
+        DLet(name: name, linear: _, ty: ty, value: _, exported: exported, span: _) => if (exported) {
+          produce match ty {
+            Some(valueType) => list.append(
+              item: ImportedFunction(
+                moduleAlias: moduleAlias,
+                moduleIdentity: moduleIdentity,
+                name: name,
+                generics: [],
+                params: [],
+                ret: valueType,
+                isConstructor: false,
+                isValue: true,
+                privateFields: [],
+              ),
+              onto: acc,
+            ),
+            None => acc,
+          }
+        } else {
+          produce acc
+        },
         DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => acc,
         DTypeSubset(name: _, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) => acc,
         DType(
@@ -653,6 +900,7 @@ function importedFunctionsFromDecls(
         ),
         DType(name: _, linear: _, generics: _, ctors: _, exported: false, span: _) => acc,
         DExtern(path: _, fns: _, span: _) => acc,
+        DExternTarget(path: _, target: _, body: _, span: _) => acc,
         DTest(name: _, body: _, span: _) => acc,
       }
       produce importedFunctionsFromDecls(
@@ -691,6 +939,7 @@ function importedCtorFunctions(
             linear: linear,
           ),
           isConstructor: true,
+          isValue: false,
           privateFields: [],
         ),
         CtorPayload(name: name, ty: ty) => ImportedFunction(
@@ -705,6 +954,7 @@ function importedCtorFunctions(
             linear: linear,
           ),
           isConstructor: true,
+          isValue: false,
           privateFields: [],
         ),
         CtorShape(name: name, fields: fields) => ImportedFunction(
@@ -719,6 +969,7 @@ function importedCtorFunctions(
             linear: linear,
           ),
           isConstructor: true,
+          isValue: false,
           privateFields: privateCtorFieldNames(fields: fields),
         ),
       }
@@ -825,12 +1076,10 @@ function isVisiting(path: String, visiting: List<String>): Pred {
 function fileDeps(
   imports: List<Import>,
   fromPath: String,
-  includeSourceStd: Pred,
 ): List<String> {
   return fileDepsGo(
     imports: imports,
     fromPath: fromPath,
-    includeSourceStd: includeSourceStd,
     acc: [],
   )
 }
@@ -838,7 +1087,6 @@ function fileDeps(
 function fileDepsGo(
   imports: List<Import>,
   fromPath: String,
-  includeSourceStd: Pred,
   acc: List<String>,
 ): List<String> {
   return match imports {
@@ -851,66 +1099,38 @@ function fileDepsGo(
           produce fileDepsGo(
             imports: rest,
             fromPath: fromPath,
-            includeSourceStd: includeSourceStd,
             acc: list.append(item: resolved, onto: acc),
           )
         } else {
           produce fileDepsGo(
             imports: rest,
             fromPath: fromPath,
-            includeSourceStd: includeSourceStd,
             acc: acc,
           )
         }
       } else {
-        produce match includeSourceStd {
-          No => if (util.startsWith(s: path, prefix: "posix:") == Yes) {
-            produce match sourceBackedStdPath(importPath: path) {
-              None => fileDepsGo(
-                imports: rest,
-                fromPath: fromPath,
-                includeSourceStd: includeSourceStd,
-                acc: acc,
-              ),
-              Some(resolved) => fileDepsGo(
-                imports: rest,
-                fromPath: fromPath,
-                includeSourceStd: includeSourceStd,
-                acc: list.append(item: resolved, onto: acc),
-              ),
-            }
-          } else {
-            produce fileDepsGo(
-              imports: rest,
-              fromPath: fromPath,
-              includeSourceStd: includeSourceStd,
-              acc: acc,
-            )
-          },
-          Yes => match sourceBackedStdPath(importPath: path) {
-            None => fileDepsGo(
-              imports: rest,
-              fromPath: fromPath,
-              includeSourceStd: includeSourceStd,
-              acc: acc,
-            ),
-            Some(resolved) => fileDepsGo(
-              imports: rest,
-              fromPath: fromPath,
-              includeSourceStd: includeSourceStd,
-              acc: list.append(item: resolved, onto: acc),
-            ),
-          },
+        produce match standardSourcePath(importPath: path) {
+          None => fileDepsGo(
+            imports: rest,
+            fromPath: fromPath,
+            acc: acc,
+          ),
+          Some(resolved) => fileDepsGo(
+            imports: rest,
+            fromPath: fromPath,
+            acc: list.append(item: resolved, onto: acc),
+          ),
         }
       }
     },
   }
 }
 
-/// Resolve standard modules that have Ono source but no precompiled JS runtime.
-/// The existence of the runtime artifact is the source of truth: adding a new
-/// intrinsic does not require maintaining a second compiler-side allowlist.
-function sourceBackedStdPath(importPath: String): Option<String> {
+/// Resolve a standard module's source for semantic metadata and, when it owns
+/// the selected target, code generation. Runtime-backed modules still enter
+/// the graph so their exported overloads and protocols remain the single
+/// source of truth for checking and lowering.
+function standardSourcePath(importPath: String): Option<String> {
   let package = if (util.startsWith(s: importPath, prefix: "ono:") == Yes) {
     produce "ono"
   } else if (util.startsWith(s: importPath, prefix: "web:") == Yes) {
@@ -929,19 +1149,49 @@ function sourceBackedStdPath(importPath: String): Option<String> {
       from: match colon + 1 { Ok(v) => v, Err(_) => colon },
       to: string.length(of: importPath),
     )
-    let runtimePath = libraryPath(relative: "runtime/std/" + package + "/" + name + ".mjs")
-    if (package == "ono" && match fs.exists(path: runtimePath) {
-      Some(_) => true,
-      None => false,
-    }) {
-      return None
-    } else {
-      let sourcePath = libraryPath(relative: "std/" + package + "/" + name + ".ono")
-      return match fs.exists(path: sourcePath) {
-        Some(_) => Some(sourcePath),
-        None => None,
-      }
+    let sourcePath = libraryPath(relative: "std/" + package + "/" + name + ".ono")
+    return match hostFs.presence(file: sourcePath) {
+      Ok(Present) => Some(sourcePath),
+      Ok(Missing) => None,
+      Err(error) => {
+        io.eprint(message: "error: cannot inspect " + sourcePath + ": " + error.message)
+        produce None
+      },
     }
+  }
+}
+
+/// A canonical runtime artifact owns target code generation. Its Ono source
+/// remains loaded as metadata, while source-only and `*.web.mjs` override
+/// modules emit their portable POSIX implementation.
+function sourceOwnsTargetImplementation(path: String): Pred {
+  let onoSourceRoot = libraryPath(relative: "std/ono/")
+  if (util.startsWith(s: path, prefix: onoSourceRoot) == No
+    || util.endsWith(s: path, suffix: ".ono") == No) {
+    return Yes
+  }
+
+  let nameWithSuffix = string.slice(
+    of: path,
+    from: string.length(of: onoSourceRoot),
+    to: string.length(of: path),
+  )
+  let name = string.slice(
+    of: nameWithSuffix,
+    from: 0,
+    to: match string.length(of: nameWithSuffix) - 4 {
+      Ok(value) => value,
+      Err(_) => string.length(of: nameWithSuffix),
+    },
+  )
+  let runtimePath = libraryPath(relative: "runtime/std/ono/" + name + ".mjs")
+  return match hostFs.presence(file: runtimePath) {
+    Ok(Present) => No,
+    Ok(Missing) => Yes,
+    Err(error) => {
+      io.eprint(message: "error: cannot inspect " + runtimePath + ": " + error.message)
+      produce No
+    },
   }
 }
 
@@ -953,7 +1203,7 @@ function importedSourcePath(importPath: String, fromPath: String): Option<String
       produce None
     }
   } else {
-    return sourceBackedStdPath(importPath: importPath)
+    return standardSourcePath(importPath: importPath)
   }
 }
 

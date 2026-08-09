@@ -39,11 +39,17 @@ duplicating them (law 6).
 - Web builds copy only `ono_runtime.mjs` and `runtime/std/ono`; target-specific
   modules and their extern shims are copied from the checked web module graph.
   POSIX shims can therefore never leak into a web artifact.
+- A portable module may provide an optimized web host implementation as
+  `runtime/std/ono/<name>.web.mjs`. POSIX compiles the unqualified Ono source;
+  web imports select the qualified artifact. This keeps host optimizations such
+  as `Dict` change metadata without making them part of the native runtime ABI.
 
 ## Selfhost LLVM is the compiler (R-SELFHOST-1)
 
-- **The Ono compiler is selfhosted** under `src/` (`emit_llvm` +
-  `lib/llvm_rt` + clang). There is **no Rust host** (`src/` removed).
+- **The Ono compiler is selfhosted** under `src/`: `emit_llvm` emits the
+  complete native runtime and program IR, while clang validates generated host
+  adapters and links the result. There is no Rust host or handwritten C
+  runtime.
 - **Seed binary**: `bin/ono` is the bootstrap root. Rebuild with
   `./tools/bootstrap.ono`. Absolute zero-binary bootstrap from source alone is
   impossible.
@@ -58,20 +64,25 @@ duplicating them (law 6).
 - **`ONO_TARGET_TRIPLE`** sets both IR `target triple` and clang `-target`
   (`pipeline.clangLinkArgs`). Cross-target tests assert linked binary arch via
   `file(1)`.
-- **Closures**: `ONO_TAG_FN` with env-first convention and free-var capture
-  (`ono_v_fn_env`). Arity ≤ 3.
-- **`dict.from`**: `ono_dict_from(entries)`; `toList` → `ono_dict_to_list`.
+- **Closures**: ARC-managed closure objects use the generated env-first calling
+  convention and retain their captured environment. Arity ≤ 3.
+- **`dict.from`** and dictionary literals are ordinary `Dict(entries)` records;
+  duplicate rejection and dictionary operations live in Ono.
 - **Editor packaging** (`zed-extension/`) may still use Rust/WASM for the
   Zed host glue only — not the Ono language compiler. Binary discovery prefers
   `bin/ono` / `~/.local/bin/ono` (selfhost seed), not `target/{release,debug}/ono`.
   LSP is the selfhost stdio server (`ono lsp`) and advertises diagnostics,
   formatting, hover/definition/symbols, completion/signature help,
   references/rename, highlights, semantic tokens, and quick fixes.
-- **Runtime allocation guard**: compiler programs use a bounded arena (384 MiB
-  default). Fixed-point LLVM emission uses an explicit 512 MiB envelope and
-  bootstrap/gate compiler processes are bounded with `timeout(1)`.
-- **LSP wire boundary**: JSON-RPC is structurally parsed once for sync messages
-  by the bounded C JSON runtime. Document text/version/analysis is one
+- **Runtime memory**: generated ARC owns native managed values. Allocations and
+  adopted host storage reserve their exact live bytes against the configured
+  hard limit, and release that reservation with the final owner. There is no
+  tracing collector or native root-registration ABI. Fixed-point and gate
+  processes remain bounded with `timeout(1)` as independent non-progress
+  protection.
+- **LSP wire boundary**: JSON-RPC is structurally parsed once by the ordinary
+  Ono JSON parser over bounded native text/decimal leaves. Document
+  text/version/analysis is one
   immutable snapshot; analysis is cached per version. The parity gate includes
   a 128 KiB open under a 512 MiB heap ceiling.
 - **Atomic promotion**: compiler/install copies use a same-directory temporary
@@ -81,11 +92,13 @@ duplicating them (law 6).
 
 ## POSIX target (R-POSIX-1 / R-POSIX-LLVM)
 
-- **`ono build --target posix`** (selfhost default) emits **LLVM IR** (`.ll`),
-  and links a Mach-O binary with **clang** + **C runtime** `lib/llvm_rt/`
-  (`ono_rt.h` / `ono_rt.c`). No `rustc` anywhere on the compiler or user-program path.
-- Env: `ONO_CLANG` (default `clang`), `ONO_LLVM_RT` (default `lib/llvm_rt`),
-  `ONO_TARGET_TRIPLE` (IR + clang `-target`).
+- **`ono build --target posix`** (selfhost default) emits **LLVM IR** (`.ll`)
+  containing the program and complete runtime, emits exact C adapters only for
+  declared host APIs, and links those two generated files with **clang** plus
+  named system libraries. No handwritten C runtime and no `rustc` exist on the
+  compiler or user-program path.
+- Env: `ONO_CLANG_BIN` (default `clang`) and `ONO_TARGET_TRIPLE` (IR + clang
+  `-target`).
 - Dirty gate unchanged: no write on diagnostics.
 - **Import policy:** POSIX builds allow only `ono:`, `posix:`, and
   `file:`. `web:` is refused before emission. Scheme parsing accepts `posix:` for all commands
@@ -162,7 +175,7 @@ duplicating them (law 6).
   record-classified and reports E0017 rather than E0027 — accepted: both
   diagnose the construct, and the classifier stays one shared predicate.
   Rationale for the Newline-skipping lookahead: in the spec's
-  own §17 program (ono-spec.md:1433) `decode.shape(of: Row, fields: {` is
+  own §17 program (ono-spec.md) `schema.shape({` is
   followed by a Newline token before `name:`; `name` is not a §2.4
   continuation token, so the Newline survives the suppression pass, and a
   literal reading of §2.5 ("the first token inside is `identifier:` or
@@ -404,6 +417,14 @@ duplicating them (law 6).
   name from the shim module the extern block names. The simplest
   interpretation consistent with the spec's stated mechanism; the schema is
   not widened.
+- **Target implementations extend `extern`; they do not create a parallel FFI.**
+  `extern "./shim.mjs" for web implements { foreign as fallback }` selects a
+  foreign named export in place of an existing same-module Ono function only
+  for web emission. The fallback owns the one signature and remains the native
+  implementation. The AST has a web-specific declaration variant rather than
+  a free-form target string; unsupported targets are therefore unrepresentable.
+  Empty blocks, missing function fallbacks, and duplicate implementations are
+  E0503. Selection is compile-time and missing shims fail the selected build.
 - **`test` is lexed as an unconditional keyword per §2.6**
   (ono-spec.md:198-199), which makes a module bound as `test`
   unaddressable: `import "std/test"` (ono-spec.md:1204, 1286) would bind
@@ -1022,6 +1043,7 @@ product-visible choices that production formatter code may depend on.
   - `E0402` cannot unify
   - `E0501` cycle in module imports (§11.3)
   - `E0502` module not found
+  - `E0503` invalid target extern implementation (empty, missing fallback, or duplicate)
   - `E0601` unknown field (§6.1)
   - `E0631` single-constructor unnamed payload (R-M2-35 / §3.3)
   - `E0632` anonymous record in a rest position (§3.2 R1–R3)
@@ -1059,7 +1081,45 @@ product-visible choices that production formatter code may depend on.
   - `E0830` exported `main` wrong shape (§8.5)
   - `E0840` `?` outside Result/AsyncResult-propagating context or wrong Err type
   - `E0841` `return` type mismatch or `return` outside a function
+  - `E0860` `schema.shape` without an explicit `Schema<T>` annotation
+  - `E0861` `schema.shape` with a non-literal field record or non-shape target
+  - `E0862` `schema.shape` missing a declared shape field
+  - `E0863` `schema.shape` field whose schema produces the wrong type
+  - `E0864` `schema.shape` field not present in the target shape
+
   Hints only when the suggested edit is right (§15).
+
+### Schema/domain boundary
+
+`ono:schema` describes structural wire representation, not application-domain
+meaning. Its primitive leaves correspond to Ono/JSON scalar types; structural
+combinators cover lists, explicit nulls, and named product types. Object-member
+presence is a separate `Field<T>` kind: `schema.required(values:)` and
+`schema.optional(values:)` are legal only inside `schema.shape`, while
+`schema.nullable(values:)` is a `Schema<Option<T>>` valid at any position. This
+makes omitted and present-null values distinct and makes nonsensical uses such
+as an “optional list element” unrepresentable. `schema.dict(values:)` covers homogeneous JSON objects as
+`Dict<String, V>`: decoding rejects duplicate keys and preserves source order;
+encoding preserves Dict insertion order. Arbitrary `Dict<K, V>` is not a JSON
+primitive because JSON object keys are always strings. Canned validators such
+as `email`, `uuid`, or `minLength` do not belong in the schema core because
+returning `Schema<String>` would validate an invariant without making it part
+of the Ono type.
+
+Domain modules instead own opaque nominal types and bridge them with
+`schema.transform(from:, decode:, encode:)`. The forward conversion is partial
+and returns `Result<Value, DecodeError>` because external data is untrusted.
+The reverse conversion is total: a valid `Value` must always have a wire
+representation. This preserves the rule that invalid domain states are
+unrepresentable while keeping the schema runtime domain-agnostic.
+
+Schemas are data descriptions, not executable format operations. `ono:json`
+interprets a `Schema<T>` into a first-class `Codec<String, T>` with
+`json.codec(using:)`; `ono:codec` executes it with `codec.decode(input:,using:)`
+and `codec.encode(value:,using:)`. The generic `Codec<Wire, Value>` abstraction
+lets another format provide its own interpreter without changing schema or
+application code. Genuinely unknown JSON trees use the separate closed ADT in
+`ono:json_value`; typed JSON never passes through that dynamic tree.
 
 - **R-M5-2 (exhaustiveness scope):** unguarded arms only. Catch-alls are `_`
   and bare bindings (`p as name` peels to `p`). Bool requires both literals;
@@ -1202,9 +1262,9 @@ product-visible choices that production formatter code may depend on.
 
 - **R-NO-DYNAMIC (no `Dynamic` type):** `Dynamic` is removed from the
   language and prelude. Opacity is expressed with **abstract types** (§3.4)
-  and ADTs, not an untyped hole. Wire data uses `JsonValue` (`std/json`) and
-  `decode.parse(of: JsonValue, using: Decoder<T>)`; there is no
-  `decode.dynamic`. Extern signatures declare concrete or abstract types
+  and ADTs, not an untyped hole. Known wire shapes use `Schema<T>` and a
+  format `Codec<Wire, T>`; unknown JSON trees use `ono:json_value.Value`.
+  Extern signatures declare concrete or abstract types
   only (hint updated). Host handles (`Timer`, `Response`, `nodejs/net`
   `Conn`/`Listener`) are abstract brands, not `Dynamic`. Rationale: one
   opacity story (module boundary), greppable trust (`extern`), and no
@@ -1347,10 +1407,10 @@ Removed from the language stdlib table and runtime:
 - `std/timer` / `ono:timer`
 - nested `ono:web/…` (use scheme `web:` instead)
 
-`ono:*` is **portable** only (data, decode, log, done, fixed-width, …).
+`ono:*` is **portable** only (data, schema, codecs, log, fixed-width, …).
 Web capabilities use **`web:*`** (e.g. `web:crypto`, `web:ui`).
 Node OS I/O uses **`nodejs:*`** (e.g. `nodejs:net`) or user **`extern`**.
-§17 showcase (`tests/fixtures/spec17.ono`) is pure portable std + json/decode.
+§17 showcase (`tests/fixtures/spec17.ono`) is pure portable std + schema/JSON codec.
 
 ## R-STD-DICT-SET — `Dict` / `Set` live in packages (2026-07-23)
 
@@ -1377,7 +1437,7 @@ without imports; that re-export is the same type, not a second definition.
 |------------------|--------------------|
 | `Bool`, `Int`, `Float`, `String`, `List`, `void` | `ono:dict`, `ono:set` |
 | `Option` / `Some` / `None` | `ono:bytes` (`Bytes`, …) |
-| `Result` / `Ok` / `Err` | `ono:decode` (`Decoder`, …) |
+| `Result` / `Ok` / `Err` | `ono:schema`, `ono:codec` when validating boundaries |
 | `AsyncResult` (for `async` / `await`) | package helpers (`ono:list` functions, …) |
 
 Syntax contracts (implementer wiring):
@@ -1438,7 +1498,7 @@ Internal parser **fields** may still use `Bool` state bits.
    (`Yes|No`, `Close|KeepAlive`, `IncludeFragment|ExcludeFragment`, …). Prefer
    named constructors over `Bool` when the arms drive different domain actions.
 3. **Bool remains** for `if` conditions (via R-TOBOOL on non-Bool operands),
-   relational/logical operators, match on Bool, `Decoder<Bool>`, and record
+   relational/logical operators, match on Bool, `Schema<Bool>`, and record
    **fields**.
 4. **Lambdas are functions:** a lambda typed as `(…) -> Bool` is E0410. HOFs
    must not demand `(T) -> Bool`. Domain-ADT returns from lambdas are fine.
@@ -1955,8 +2015,15 @@ Follow-ups after private fields / pure collections:
 | `list.sort` / `string.compare` | `Ordering`, not sentinel `Int` (int ordering is `<` / `>` / `==`) |
 | `bytes.get` | `Option<U8>` |
 | `float.fromHost` | Takes `JsNumber` (host brand), not `Float` |
-| `json` / `decode` errors | One `DecodeError` from `ono:core` |
-| `decode.shape` / `record` | Documented trust surface (field/ctor alignment not proven) |
+| codec errors | Shared `DecodeError` / `EncodeError` from `ono:core` |
+| `schema.shape` | Compiler proves exact field names and result types against its named target |
+
+`Schema<T>` and `Field<T>` are ordinary Ono closure values. The existing
+`schema.shape` checker lowering specializes heterogeneous named fields into
+typed closures; its reserved helpers remain private to source programs. JSON
+parsing/writing is a narrow target boundary over `json_value.Value`, and schema
+execution has an explicit 256-level structured-error bound on both decode and
+encode.
 
 ## R-PRIVATE-FIELD — private shape fields (2026-07-24)
 
@@ -2005,7 +2072,7 @@ This is how `ono:set` / `ono:dict` hide representation while staying pure Ono.
 | `1.5`, `0.0`, `1e-9` | `Float` (lexer rejects overflow-to-Infinity) |
 | `1`, `42` as `Float` | **No** — Int and Float do not coerce; use `int.toFloat` |
 | `float.nan` / `float.infinity` as `Float` | **Removed** — not inhabitants of `Float` |
-| Host/JSON numbers | `float.fromHost` / `decode.float` → `Result` / error if non-finite |
+| Host/JSON numbers | `float.fromHost` / schema codec → `Result` / error if non-finite |
 
 Non-finite host values are `NonFinite` (`NaN` \| `PosInfinity` \| `NegInfinity`)
 via `ono:float`, not `Float`.

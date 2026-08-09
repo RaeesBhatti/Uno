@@ -3,15 +3,158 @@
 import "ono:list"
 import "ono:string"
 import "posix:io"
-import "posix:fs"
+import { type IoError } from "posix:io"
+import { Present, Missing } from "posix:fs"
 import "posix:process"
+import { type =RunResult, RunResult, LegacyCleanupFailed } from "posix:process"
+import "posix:env"
+import "file:../src/host_fs.ono" as hostFs
 import "file:./lib.ono" as lib
 import { type Pred, Yes, No } from "file:./lib.ono"
+
+/// The native target must be self-contained compiler-emitted LLVM plus exact
+/// generated host adapters. A deleted runtime object, header, route, or
+/// unresolved Ono symbol is a hard regression even when a narrow program can
+/// happen to dead-strip it.
+export function zeroCRuntime(ono: String): Int {
+  let legacyMissing = zeroCRuntimePathsMissing(paths: [
+    "lib/llvm_rt/src/ono_rt.c",
+    "lib/llvm_rt/include/ono_rt.h",
+    "lib/llvm_rt/tests/list_runtime.c",
+    "lib/std/posix/net_host.h",
+    "lib/std/posix/reactor_identity.ono",
+  ])
+  let productionCExit = lib.runExitBounded(
+    cmd: "find",
+    args: [
+      "lib", "src", "tools", "examples", "-type", "f", "(",
+      "-name", "*.c", "-o", "-name", "*.h", ")", "!", "-path",
+      "lib/std/ono/float_decimal_host.h", "-print",
+    ],
+    seconds: 10,
+  )
+  let productionC = lib.runStdoutBounded(
+    cmd: "find",
+    args: [
+      "lib", "src", "tools", "examples", "-type", "f", "(",
+      "-name", "*.c", "-o", "-name", "*.h", ")", "!", "-path",
+      "lib/std/ono/float_decimal_host.h", "-print",
+    ],
+    seconds: 10,
+  )
+  let sourceClean = zeroCRuntimeSourceClean(unused: 0)
+  let declarationHeaderClean = zeroCDeclarationHeaderClean(unused: 0)
+  let nmExit = lib.runExitBounded(cmd: "nm", args: ["-u", ono], seconds: 10)
+  let undefined = lib.runStdoutBounded(cmd: "nm", args: ["-u", ono], seconds: 10)
+  let linkageClean = nmExit == 0 && lib.contains(s: undefined, needle: "_ono_") == No
+  if (legacyMissing == Yes
+    && productionCExit == 0
+    && productionC == ""
+    && sourceClean == Yes
+    && declarationHeaderClean == Yes
+    && linkageClean) {
+    io.print(message: "PASS zero-C runtime source, generated boundary, and linkage")
+    return 0
+  } else {
+    io.eprint(
+      message: "FAIL zero-C runtime legacyMissing=" + zeroCPredLabel(p: legacyMissing)
+        + " productionCExit=" + lib.intStr(n: productionCExit)
+        + " productionC=`" + productionC + "`"
+        + " sourceClean=" + zeroCPredLabel(p: sourceClean)
+        + " declarationHeaderClean=" + zeroCPredLabel(p: declarationHeaderClean)
+        + " nmExit=" + lib.intStr(n: nmExit)
+        + " unresolvedOno="
+        + zeroCPredLabel(p: lib.contains(s: undefined, needle: "_ono_")),
+    )
+    return 1
+  }
+}
+
+function zeroCDeclarationHeaderClean(unused: Int): Pred {
+  if (unused != 0) {
+    return No
+  }
+  let path = "lib/std/ono/float_decimal_host.h"
+  let expected = "#ifndef ONO_FLOAT_DECIMAL_HOST_H\n"
+    + "#define ONO_FLOAT_DECIMAL_HOST_H\n\n"
+    + "#include <locale.h>\n"
+    + "#include <stdlib.h>\n\n"
+    + "#if defined(__APPLE__)\n"
+    + "#include <xlocale.h>\n"
+    + "#endif\n"
+    + "#endif\n"
+  return match hostFs.readText(file: path, maximumBytes: 4096) {
+    Err(error) => {
+      io.eprint(message: "FAIL zero-C declaration header read: " + error.message)
+      produce No
+    },
+    Ok(contents) => if (contents == expected) {
+      produce Yes
+    } else {
+      io.eprint(message: "FAIL zero-C declaration header contains unexpected source")
+      produce No
+    },
+  }
+}
+
+function zeroCPredLabel(p: Pred): String {
+  return match p {
+    Yes => "Yes",
+    No => "No",
+  }
+}
+
+function zeroCRuntimePathsMissing(paths: List<String>): Pred {
+  return match paths {
+    [] => Yes,
+    [path, ...rest] => match hostFs.presence(file: path) {
+      Err(error) => {
+        io.eprint(message: "FAIL zero-C path inspection " + path + ": " + error.message)
+        produce No
+      },
+      Ok(Present) => {
+        io.eprint(message: "FAIL zero-C legacy path exists: " + path)
+        produce No
+      },
+      Ok(Missing) => zeroCRuntimePathsMissing(paths: rest),
+    },
+  }
+}
+
+function zeroCRuntimeSourceClean(unused: Int): Pred {
+  if (unused != 0) {
+    return No
+  }
+  let pipeline = hostFs.readText(file: "src/pipeline.ono", maximumBytes: 16777216)
+  let emitter = hostFs.readText(file: "src/emit_llvm.ono", maximumBytes: 67108864)
+  return match pipeline {
+    Err(error) => {
+      io.eprint(message: "FAIL zero-C pipeline read: " + error.message)
+      produce No
+    },
+    Ok(pipelineSource) => match emitter {
+      Err(error) => {
+        io.eprint(message: "FAIL zero-C emitter read: " + error.message)
+        produce No
+      },
+      Ok(emitterSource) => if (lib.contains(s: pipelineSource, needle: "ono_rt.c") == Yes
+        || lib.contains(s: pipelineSource, needle: "ono_rt.h") == Yes
+        || lib.contains(s: pipelineSource, needle: "lib/llvm_rt") == Yes
+        || lib.contains(s: emitterSource, needle: "rt:posix/") == Yes
+        || lib.contains(s: emitterSource, needle: "ono_run_main") == Yes
+        || lib.contains(s: emitterSource, needle: "ono_posix_net_host_") == Yes) {
+        produce No
+      } else {
+        produce Yes
+      },
+    },
+  }
+}
 
 export function checkParity(ono: String): Int {
   let corpus = "src/corpus/check"
   let manifestPath = corpus + "/MANIFEST.txt"
-  let man = fs.readText(path: manifestPath)
+  let man = hostFs.readText(file: manifestPath, maximumBytes: 1048576)
   return match man {
     Err(e) => {
       io.eprint(message: "error: " + e.message)
@@ -75,7 +218,9 @@ export function formatterGolden(ono: String): Int {
         "pipeline_short", "spacing_labels", "string_paren", "width_import",
         "width_param", "width_record_type", "match_bar_collapse",
         "pure_return_if", "pure_produce_ternary", "dict_from",
-        "shebang_script",
+        "shebang_script", "extern_web_implementation", "extern_posix_implementation",
+        "extern_posix_declarations", "extern_posix_variadic",
+        "extern_posix_storage", "extern_posix_function_pointer",
       ],
       fail: 0,
     )
@@ -124,7 +269,7 @@ function privateFieldsReject(ono: String, names: List<String>, fail: Int): Int {
   return match names {
     [] => fail,
     [name, ...rest] => {
-      let checked = lib.runCaptureBounded(
+      let =checked = lib.runCaptureBounded(
         cmd: ono,
         args: ["check", "src/corpus/private/" + name + ".ono"],
         seconds: 30,
@@ -134,21 +279,28 @@ function privateFieldsReject(ono: String, names: List<String>, fail: Int): Int {
           io.eprint(message: "FAIL " + name + " spawn: " + error.message)
           produce No
         },
-        Ok(result) => if (result.exitCode == 1
-          && lib.contains(s: result.stderr, needle: "error[E0634]") == Yes) {
+        Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+          process: child,
+          errors: errors,
+          operation: "gates.privateFieldsReject",
+        ),
+        Ok(RunResult(exitCode, stdout, stderr)) => {
+          let diagnostics = stderr + "\n" + stdout
+          produce if (exitCode == 1
+          && lib.contains(s: diagnostics, needle: "error[E0634]") == Yes) {
           produce if (name == "forge_file") {
             produce lib.contains(
-              s: result.stderr,
-              needle: "expected `FileDescriptor`, found `Int`",
+              s: diagnostics,
+              needle: "expected `RawDescriptor`, found `Int`",
             )
           } else if (name == "forge_stream") {
             produce lib.contains(
-              s: result.stderr,
-              needle: "expected `StreamDescriptor`, found `Int`",
+              s: diagnostics,
+              needle: "expected `RawDescriptor`, found `Int`",
             )
           } else if (name == "forge_process") {
             produce lib.contains(
-              s: result.stderr,
+              s: diagnostics,
               needle: "expected `ProcessIdentity`, found `Int`",
             )
           } else {
@@ -157,9 +309,10 @@ function privateFieldsReject(ono: String, names: List<String>, fail: Int): Int {
         } else {
           io.eprint(
             message: "FAIL " + name + " expected E0634, exit="
-              + lib.intStr(n: result.exitCode) + " stderr=" + result.stderr,
+              + lib.intStr(n: exitCode) + " diagnostics=" + diagnostics,
           )
           produce No
+        }
         },
       }
       if (rejected == Yes) {
@@ -188,8 +341,8 @@ function formatterGoldenGo(
       let sourcePath = "tests/fmt/" + name + ".ono"
       let expectedPath = sourcePath + ".expected"
       let tempPath = tempDir + "/" + name + ".ono"
-      let source = fs.readText(path: sourcePath)
-      let expected = fs.readText(path: expectedPath)
+      let source = hostFs.readText(file: sourcePath, maximumBytes: 16777216)
+      let expected = hostFs.readText(file: expectedPath, maximumBytes: 16777216)
       produce match source {
         Err(e) => {
           io.eprint(message: "FAIL " + name + " read source: " + e.message)
@@ -200,14 +353,14 @@ function formatterGoldenGo(
             io.eprint(message: "FAIL " + name + " read expected: " + e.message)
             produce formatterGoldenGo(ono: ono, tempDir: tempDir, names: rest, fail: increment(n: fail))
           },
-          Ok(expectedText) => match fs.writeText(path: tempPath, contents: sourceText) {
+          Ok(expectedText) => match hostFs.writeText(file: tempPath, contents: sourceText) {
             Err(e) => {
               io.eprint(message: "FAIL " + name + " write temp: " + e.message)
               produce formatterGoldenGo(ono: ono, tempDir: tempDir, names: rest, fail: increment(n: fail))
             },
             Ok(_) => {
               let code = lib.runExitBounded(cmd: ono, args: ["fmt", tempPath], seconds: 30)
-              let actual = fs.readText(path: tempPath)
+              let actual = hostFs.readText(file: tempPath, maximumBytes: 16777216)
               let pass = if (code == 0) {
                 produce match actual {
                   Ok(actualText) => if (actualText == expectedText) { produce Yes } else { produce No },
@@ -277,9 +430,12 @@ function foldManifest(
         // always match MANIFEST. Host disagreement is a FAIL unless the file
         // uses R-LINEAR surface syntax the host cannot parse/check — otherwise
         // a blanket note would mask real self/host regressions on old files.
-        let srcText = match fs.readText(path: f) {
+        let srcText = match hostFs.readText(file: f, maximumBytes: 16777216) {
           Ok(t) => t,
-          Err(_) => "",
+          Err(error) => {
+            io.eprint(message: "FAIL cannot read " + f + ": " + error.message)
+            produce ""
+          },
         }
         let linearSurface = fileHasLinearSurface(rel: rel, text: srcText)
         if (expect == "pass") {
@@ -539,10 +695,22 @@ export function stdlibPosix(ono: String): Int {
   let b = stdlibOne(ono: ono, name: "dict", expect: 42)
   let c = stdlibOne(ono: ono, name: "dict_from", expect: 42)
   let d = stdlibOne(ono: ono, name: "json", expect: 42)
+  let e = stdlibOne(ono: ono, name: "schema", expect: 42)
+  let f = stdlibOne(ono: ono, name: "schema_import", expect: 42)
+  let g = dictDynamicDuplicateRejects(ono: ono)
   let fail = match a + b {
     Ok(v) => match v + c {
       Ok(v2) => match v2 + d {
-        Ok(v3) => v3,
+        Ok(v3) => match v3 + e {
+          Ok(v4) => match v4 + f {
+            Ok(v5) => match v5 + g {
+              Ok(v6) => v6,
+              Err(_) => 1,
+            },
+            Err(_) => 1,
+          },
+          Err(_) => 1,
+        },
         Err(_) => 1,
       },
       Err(_) => 1,
@@ -668,11 +836,46 @@ export function posixPrograms(ono: String): Int {
     source: "tests/build_programs/json_entries_field.ono",
     fail: withJsonAccessors,
   )
+  let withJsonNativeKernel = posixProgramAtExpected(
+    ono: ono,
+    name: "json_native_kernel",
+    source: "tests/build_programs/json_native_kernel.ono",
+    expected: 42,
+    fail: withJsonEntriesField,
+  )
+  let withBoundedTextKernel = posixProgramAtExpected(
+    ono: ono,
+    name: "bounded_text_kernel",
+    source: "tests/build_programs/bounded_text_kernel.ono",
+    expected: 42,
+    fail: withJsonNativeKernel,
+  )
+  let withLocaleIndependentDecimal = posixProgramAtExpected(
+    ono: ono,
+    name: "json_decimal_locale",
+    source: "tests/build_programs/json_decimal_locale.ono",
+    expected: 42,
+    fail: withBoundedTextKernel,
+  )
+  let withInvalidBuilderByte = posixProgramAtExpected(
+    ono: ono,
+    name: "bounded_text_invalid_byte",
+    source: "tests/build_programs/bounded_text_invalid_byte.ono",
+    expected: 134,
+    fail: withLocaleIndependentDecimal,
+  )
+  let withInvalidBuilderRange = posixProgramAtExpected(
+    ono: ono,
+    name: "bounded_text_invalid_range",
+    source: "tests/build_programs/bounded_text_invalid_range.ono",
+    expected: 134,
+    fail: withInvalidBuilderByte,
+  )
   let withIfStatementContinue = posixProgramAt(
     ono: ono,
     name: "if_statement_continue",
     source: "tests/build_programs/if_statement_continue.ono",
-    fail: withJsonEntriesField,
+    fail: withInvalidBuilderRange,
   )
   let withNativeJsx = posixProgramAt(
     ono: ono,
@@ -680,17 +883,35 @@ export function posixPrograms(ono: String): Int {
     source: "tests/build_programs/jsx_posix.ono",
     fail: withIfStatementContinue,
   )
+  let withWebFallback = posixProgramAt(
+    ono: ono,
+    name: "extern_web_fallback",
+    source: "src/corpus/posix/extern_web_fallback.ono",
+    fail: withNativeJsx,
+  )
   let withPosixStdlib = posixProgramAt(
     ono: ono,
     name: "posix_stdlib",
     source: "src/corpus/posix/posix_stdlib.ono",
-    fail: withNativeJsx,
+    fail: withWebFallback,
+  )
+  let withFsOpenModes = posixProgramAt(
+    ono: ono,
+    name: "fs_open_modes",
+    source: "src/corpus/posix/fs_open_modes.ono",
+    fail: withPosixStdlib,
+  )
+  let withBoundedFilesystem = posixProgramAt(
+    ono: ono,
+    name: "fs_bounded_read",
+    source: "src/corpus/posix/fs_bounded_read.ono",
+    fail: withFsOpenModes,
   )
   let withPosixNameCollision = posixProgramAt(
     ono: ono,
     name: "posix_name_collision",
     source: "src/corpus/posix/posix_name_collision.ono",
-    fail: withPosixStdlib,
+    fail: withBoundedFilesystem,
   )
   let withProcessLifecycle = posixProgramAt(
     ono: ono,
@@ -698,11 +919,17 @@ export function posixPrograms(ono: String): Int {
     source: "src/corpus/posix/posix_process_lifecycle.ono",
     fail: withPosixNameCollision,
   )
+  let withProcessSameDescriptor = posixProgramAt(
+    ono: ono,
+    name: "process_same_fd_cloexec",
+    source: "src/corpus/posix/process_same_fd_cloexec.ono",
+    fail: withProcessLifecycle,
+  )
   let withNetworkReactor = posixProgramAt(
     ono: ono,
     name: "net_loopback",
     source: "src/corpus/posix/net_loopback.ono",
-    fail: withProcessLifecycle,
+    fail: withProcessSameDescriptor,
   )
   let withHttpServer = posixProgramAt(
     ono: ono,
@@ -758,11 +985,17 @@ export function posixPrograms(ono: String): Int {
     source: "tests/build_programs/date_demo.ono",
     fail: withWorkspaceDirectory,
   )
+  let withPortableDate = posixProgramAt(
+    ono: ono,
+    name: "date_parity",
+    source: "tests/build_programs/date_parity.ono",
+    fail: withNativeDate,
+  )
   let withNativeCrypto = posixProgramAt(
     ono: ono,
     name: "crypto_demo",
     source: "tests/build_programs/crypto_demo.ono",
-    fail: withNativeDate,
+    fail: withPortableDate,
   )
   let withAesGcm = posixProgramAt(
     ono: ono,
@@ -770,11 +1003,18 @@ export function posixPrograms(ono: String): Int {
     source: "tests/build_programs/aes_gcm_demo.ono",
     fail: withNativeCrypto,
   )
+  let withCryptoSignatures = posixProgramAtExpected(
+    ono: ono,
+    name: "crypto_signature_provider",
+    source: "tests/build_programs/crypto_signature_provider.ono",
+    expected: 0,
+    fail: withAesGcm,
+  )
   let withWrapperRepresentation = posixProgramAt(
     ono: ono,
     name: "wrapper_representation",
     source: "tests/build_programs/wrapper_representation.ono",
-    fail: withAesGcm,
+    fail: withCryptoSignatures,
   )
   let withPostgresWire = posixProgramAt(
     ono: ono,
@@ -800,11 +1040,433 @@ export function posixPrograms(ono: String): Int {
     source: "tests/build_programs/http_demo.ono",
     fail: withWebSocket,
   )
+  let withExternBorrowed = posixProgramAt(
+    ono: ono,
+    name: "extern_posix_borrowed",
+    source: "tests/build_programs/extern_posix_borrowed.ono",
+    fail: withHttp,
+  )
+  let withExternRawBorrow = posixProgramAt(
+    ono: ono,
+    name: "extern_posix_raw_borrow",
+    source: "tests/build_programs/extern_posix_raw_borrow.ono",
+    fail: withExternBorrowed,
+  )
+  let withExternLinearScalarBorrow = posixProgramAt(
+    ono: ono,
+    name: "extern_posix_linear_scalar_borrow",
+    source: "tests/build_programs/extern_posix_linear_scalar_borrow.ono",
+    fail: withExternRawBorrow,
+  )
+  let withExternBorrowedShortWrite = posixProgramAtWithHeap(
+    ono: ono,
+    name: "extern_posix_borrowed_short_write",
+    source: "tests/build_programs/extern_posix_borrowed_short_write.ono",
+    maximumHeapBytes: "12582912",
+    fail: withExternLinearScalarBorrow,
+  )
+  let withExternScalar = posixProgramAt(
+    ono: ono,
+    name: "extern_posix_scalar",
+    source: "tests/build_programs/extern_posix_scalar.ono",
+    fail: withExternBorrowedShortWrite,
+  )
+  let withExternDeclarations = posixProgramAt(
+    ono: ono,
+    name: "extern_posix_declarations",
+    source: "tests/build_programs/extern_posix_declarations.ono",
+    fail: withExternScalar,
+  )
+  let withExternOpaqueFailure = posixProgramAt(
+    ono: ono,
+    name: "extern_posix_opaque_failure",
+    source: "tests/build_programs/extern_posix_opaque_failure.ono",
+    fail: withExternDeclarations,
+  )
+  let withExternPodOutput = posixProgramAt(
+    ono: ono,
+    name: "extern_posix_pod_output",
+    source: "tests/build_programs/extern_posix_pod_output.ono",
+    fail: withExternOpaqueFailure,
+  )
+  let withBytesReduction = posixProgramAt(
+    ono: ono,
+    name: "bytes_runtime_reduction",
+    source: "tests/build_programs/bytes_runtime_reduction.ono",
+    fail: withExternPodOutput,
+  )
+  let withBytesSliceRetention = posixProgramAtWithHeap(
+    ono: ono,
+    name: "bytes_slice_retention",
+    source: "tests/build_programs/bytes_slice_retention.ono",
+    maximumHeapBytes: "12582912",
+    fail: withBytesReduction,
+  )
+  let withBytesMallocAdoption = posixProgramAtWithHeap(
+    ono: ono,
+    name: "bytes_adopt_malloc",
+    source: "tests/build_programs/bytes_adopt_malloc.ono",
+    maximumHeapBytes: "8388608",
+    fail: withBytesSliceRetention,
+  )
+  let withFixedParity = posixProgramAt(
+    ono: ono,
+    name: "fixed_numeric_parity",
+    source: "tests/build_programs/fixed_numeric_parity.ono",
+    fail: withBytesMallocAdoption,
+  )
+  let withFixedOperators = posixProgramAt(
+    ono: ono,
+    name: "fixed_numeric_operators",
+    source: "tests/build_programs/fixed_numeric_operators.ono",
+    fail: withFixedParity,
+  )
+  let withCollectorWorkspace = posixProgramAtWithHeap(
+    ono: ono,
+    name: "gc_json_workspace",
+    source: "tests/build_programs/gc_json_workspace.ono",
+    maximumHeapBytes: "524288",
+    fail: withFixedOperators,
+  )
+  let withNativeKernelWrappers = posixProgramAtExpected(
+    ono: ono,
+    name: "native_kernel_wrappers",
+    source: "tests/build_programs/native_kernel_wrappers.ono",
+    expected: 42,
+    fail: withCollectorWorkspace,
+  )
+  let withNativeKernelWrapperRejections = posixProgramAtExpected(
+    ono: ono,
+    name: "native_kernel_wrapper_rejections",
+    source: "tests/build_programs/native_kernel_wrapper_rejections.ono",
+    expected: 42,
+    fail: withNativeKernelWrappers,
+  )
+  let withStringContainsNative = posixProgramAtExpected(
+    ono: ono,
+    name: "string_contains_native",
+    source: "tests/build_programs/string_contains_native.ono",
+    expected: 0,
+    fail: withNativeKernelWrapperRejections,
+  )
+  let withBytesPointer = posixProgramAt(
+    ono: ono,
+    name: "extern_posix_bytes_pointer",
+    source: "tests/build_programs/extern_posix_bytes_pointer.ono",
+    fail: withStringContainsNative,
+  )
+  let withSecureCompare = posixProgramAt(
+    ono: ono,
+    name: "crypto_secure_compare",
+    source: "tests/build_programs/crypto_secure_compare.ono",
+    fail: withBytesPointer,
+  )
+  let withCodecNegative = posixProgramAt(
+    ono: ono,
+    name: "crypto_codec_negative",
+    source: "tests/build_programs/crypto_codec_negative.ono",
+    fail: withSecureCompare,
+  )
+  let withCryptoBounds = posixProgramAt(
+    ono: ono,
+    name: "crypto_bounds",
+    source: "tests/build_programs/crypto_bounds.ono",
+    fail: withCodecNegative,
+  )
+  let withCryptoHashVectors = posixProgramAt(
+    ono: ono,
+    name: "crypto_hash_vectors",
+    source: "tests/build_programs/crypto_hash_vectors.ono",
+    fail: withCryptoBounds,
+  )
+  let withRandomBounded = posixProgramAtWithHeap(
+    ono: ono,
+    name: "crypto_random_bounded",
+    source: "tests/build_programs/crypto_random_bounded.ono",
+    maximumHeapBytes: "8388608",
+    fail: withCryptoHashVectors,
+  )
+  let withCodecBounded = posixProgramAtWithHeap(
+    ono: ono,
+    name: "crypto_codec_bounded",
+    source: "tests/build_programs/crypto_codec_bounded.ono",
+    maximumHeapBytes: "100663296",
+    fail: withRandomBounded,
+  )
+  let withStorageRuntime = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_runtime",
+    source: "tests/build_programs/extern_storage_runtime.ono",
+    expected: 42,
+    fail: withCodecBounded,
+  )
+  let withStorageWords = posixProgramAtExpected(
+    ono: ono,
+    name: "u32_primitives",
+    source: "tests/build_programs/u32_primitives.ono",
+    expected: 0,
+    fail: withStorageRuntime,
+  )
+  let withStorageZero = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_zero_capacity",
+    source: "tests/build_programs/extern_storage_zero_capacity.ono",
+    expected: 0,
+    fail: withStorageWords,
+  )
+  let withStorageDoubleSet = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_double_set",
+    source: "tests/build_programs/extern_storage_double_set.ono",
+    expected: 134,
+    fail: withStorageZero,
+  )
+  let withStorageEmptyTake = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_empty_take",
+    source: "tests/build_programs/extern_storage_empty_take.ono",
+    expected: 134,
+    fail: withStorageDoubleSet,
+  )
+  let withStorageOccupiedEnd = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_occupied_end",
+    source: "tests/build_programs/extern_storage_occupied_end.ono",
+    expected: 134,
+    fail: withStorageEmptyTake,
+  )
+  let withStorageOutOfBounds = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_oob",
+    source: "tests/build_programs/extern_storage_oob.ono",
+    expected: 134,
+    fail: withStorageOccupiedEnd,
+  )
+  let withStorageNegativeCapacity = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_negative_capacity",
+    source: "tests/build_programs/extern_storage_negative_capacity.ono",
+    expected: 134,
+    fail: withStorageOutOfBounds,
+  )
+  let withStorageOverflow = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_capacity_overflow",
+    source: "tests/build_programs/extern_storage_capacity_overflow.ono",
+    expected: 134,
+    fail: withStorageNegativeCapacity,
+  )
+  let withStorageHeapLimit = posixProgramAtExpectedWithHeap(
+    ono: ono,
+    name: "extern_storage_runtime",
+    source: "tests/build_programs/extern_storage_runtime.ono",
+    maximumHeapBytes: "50",
+    expected: 134,
+    fail: withStorageOverflow,
+  )
+  let withArcRuntime = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_runtime_probe",
+    source: "tests/build_programs/arc_runtime_probe.ono",
+    expected: 42,
+    fail: withStorageHeapLimit,
+  )
+  let withArcHeapLimit = posixProgramAtExpectedWithHeap(
+    ono: ono,
+    name: "arc_runtime_probe",
+    source: "tests/build_programs/arc_runtime_probe.ono",
+    maximumHeapBytes: "63",
+    expected: 134,
+    fail: withArcRuntime,
+  )
+  let withArcDeepRelease = posixProgramAtExpectedWithStack(
+    ono: ono,
+    name: "arc_deep_release",
+    source: "tests/build_programs/arc_deep_release.ono",
+    stackBytes: "65536",
+    expected: 42,
+    fail: withArcHeapLimit,
+  )
+  let withArcStringLayout = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_string_layout",
+    source: "tests/build_programs/arc_string_layout.ono",
+    expected: 42,
+    fail: withArcDeepRelease,
+  )
+  let withArcWrapperLayout = posixProgramAtExpectedWithStack(
+    ono: ono,
+    name: "arc_wrapper_layout",
+    source: "tests/build_programs/arc_wrapper_layout.ono",
+    stackBytes: "65536",
+    expected: 42,
+    fail: withArcStringLayout,
+  )
+  let withArcNamedLayout = posixProgramAtExpectedWithStack(
+    ono: ono,
+    name: "arc_named_layout",
+    source: "tests/build_programs/arc_named_layout.ono",
+    stackBytes: "65536",
+    expected: 42,
+    fail: withArcWrapperLayout,
+  )
+  let withArcNamedInvalidSchema = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_named_invalid_schema",
+    source: "tests/build_programs/arc_named_invalid_schema.ono",
+    expected: 134,
+    fail: withArcNamedLayout,
+  )
+  let withArcNamedInvalidCount = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_named_invalid_count",
+    source: "tests/build_programs/arc_named_invalid_count.ono",
+    expected: 134,
+    fail: withArcNamedInvalidSchema,
+  )
+  let withArcClosureLayout = posixProgramAtExpectedWithStack(
+    ono: ono,
+    name: "arc_closure_layout",
+    source: "tests/build_programs/arc_closure_layout.ono",
+    stackBytes: "65536",
+    expected: 42,
+    fail: withArcNamedInvalidCount,
+  )
+  let withArcClosureInvalidCode = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_closure_invalid_code",
+    source: "tests/build_programs/arc_closure_invalid_code.ono",
+    expected: 134,
+    fail: withArcClosureLayout,
+  )
+  let withArcClosureInvalidArity = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_closure_invalid_arity",
+    source: "tests/build_programs/arc_closure_invalid_arity.ono",
+    expected: 134,
+    fail: withArcClosureInvalidCode,
+  )
+  let withArcListLayout = posixProgramAtExpectedWithStack(
+    ono: ono,
+    name: "arc_list_layout",
+    source: "tests/build_programs/arc_list_layout.ono",
+    stackBytes: "65536",
+    expected: 42,
+    fail: withArcClosureInvalidArity,
+  )
+  let withArcListInvalidLength = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_list_invalid_length",
+    source: "tests/build_programs/arc_list_invalid_length.ono",
+    expected: 134,
+    fail: withArcListLayout,
+  )
+  let withArcListInvalidIndex = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_list_invalid_index",
+    source: "tests/build_programs/arc_list_invalid_index.ono",
+    expected: 134,
+    fail: withArcListInvalidLength,
+  )
+  let withArcIdentityLayout = posixProgramAtExpected(
+    ono: ono,
+    name: "arc_identity_layout",
+    source: "tests/build_programs/arc_identity_layout.ono",
+    expected: 42,
+    fail: withArcListInvalidIndex,
+  )
+  let withIdentityDirect = posixProgramAtExpected(
+    ono: ono,
+    name: "identity_direct",
+    source: "tests/build_programs/identity_direct.ono",
+    expected: 42,
+    fail: withArcIdentityLayout,
+  )
+  let withEntryArgvExit = posixProgramAtExpected(
+    ono: ono,
+    name: "entry_argv_exit",
+    source: "tests/build_programs/entry_argv_exit.ono",
+    expected: 42,
+    fail: withIdentityDirect,
+  )
+  let withArcStorageLimit = posixProgramAtExpectedWithHeap(
+    ono: ono,
+    name: "arc_storage_combined_limit",
+    source: "tests/build_programs/arc_storage_combined_limit.ono",
+    maximumHeapBytes: "130",
+    expected: 134,
+    fail: withEntryArgvExit,
+  )
+  let withOwnershipCfg = posixProgramAtExpected(
+    ono: ono,
+    name: "ownership_cfg",
+    source: "tests/build_programs/ownership_cfg.ono",
+    expected: 0,
+    fail: withArcStorageLimit,
+  )
+  let withEntropyDirect = posixProgramAtExpectedWithHeap(
+    ono: ono,
+    name: "entropy_direct",
+    source: "tests/build_programs/entropy_direct.ono",
+    maximumHeapBytes: "16777216",
+    expected: 42,
+    fail: withOwnershipCfg,
+  )
+  let withExternFunctionPointerCallback = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_function_pointer_callback",
+    source: "tests/posix_programs/extern_function_pointer_callback.ono",
+    expected: 0,
+    fail: withEntropyDirect,
+  )
+  let withExternStorageAddress = posixProgramAtExpected(
+    ono: ono,
+    name: "extern_storage_address",
+    source: "tests/posix_programs/extern_storage_address.ono",
+    expected: 42,
+    fail: withExternFunctionPointerCallback,
+  )
+  let withClockDirect = posixProgramAtExpected(
+    ono: ono,
+    name: "clock_direct",
+    source: "tests/build_programs/clock_direct.ono",
+    expected: 42,
+    fail: withExternStorageAddress,
+  )
+  let dateLocalOut = lib.tmpDir(prefix: "ono-posix-date-local-parity")
+  let dateLocalBuild = if (string.length(of: dateLocalOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "tests/build_programs/date_local_parity.ono",
+        "--out", dateLocalOut, "--target", "posix",
+      ],
+      seconds: 180,
+    )
+  }
+  let dateLocalRun = if (dateLocalBuild == 0) {
+    produce lib.runExitBounded(
+      cmd: "env",
+      args: ["TZ=UTC", dateLocalOut + "/date_local_parity"],
+      seconds: 30,
+    )
+  } else {
+    produce dateLocalBuild
+  }
+  let withDateLocal = if (dateLocalRun == 0) {
+    io.print(message: "PASS date_local_parity TZ=UTC run exit=0")
+    produce withClockDirect
+  } else {
+    io.eprint(message: "FAIL date_local_parity TZ=UTC exit=" + lib.intStr(n: dateLocalRun))
+    produce increment(n: withClockDirect)
+  }
   let withHttpCancellation = posixProgramAt(
     ono: ono,
     name: "http_client_cancel",
     source: "src/corpus/posix/http_client_cancel.ono",
-    fail: withHttp,
+    fail: withDateLocal,
   )
   let linearRejectCode = lib.runExitBounded(
     cmd: ono,
@@ -926,15 +1588,261 @@ export function posixPrograms(ono: String): Int {
       seconds: 120,
     )
   }
-  let total = if (rejectCode == 1) {
+  let withTargetRejection = if (rejectCode == 1) {
     io.print(message: "PASS posix_rejects_web build exit=1")
     produce withRunnerPanic
   } else {
     io.eprint(message: "FAIL posix_rejects_web expected build exit=1 got=" + lib.intStr(n: rejectCode))
     produce increment(n: withRunnerPanic)
   }
+  let badPrototypeOut = lib.tmpDir(prefix: "ono-posix-bad-prototype")
+  let badPrototypeCode = if (string.length(of: badPrototypeOut) == 0) {
+    produce 0
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "tests/build_programs/extern_posix_bad_prototype.ono",
+        "--out", badPrototypeOut, "--target", "posix",
+      ],
+      seconds: 120,
+    )
+  }
+  let withBadPrototype = if (badPrototypeCode == 2) {
+    io.print(message: "PASS extern_posix_bad_prototype build exit=2")
+    produce withTargetRejection
+  } else {
+    io.eprint(
+      message: "FAIL extern_posix_bad_prototype expected build exit=2 got="
+        + lib.intStr(n: badPrototypeCode),
+    )
+    produce increment(n: withTargetRejection)
+  }
+  let badPodLayoutOut = lib.tmpDir(prefix: "ono-posix-bad-pod-layout")
+  let badPodLayoutCode = if (string.length(of: badPodLayoutOut) == 0) {
+    produce 0
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "tests/build_programs/extern_posix_pod_bad_layout.ono",
+        "--out", badPodLayoutOut, "--target", "posix",
+      ],
+      seconds: 120,
+    )
+  }
+  let withBadPodLayout = if (badPodLayoutCode == 2) {
+    io.print(message: "PASS extern_posix_pod_bad_layout build exit=2")
+    produce withBadPrototype
+  } else {
+    io.eprint(
+      message: "FAIL extern_posix_pod_bad_layout expected build exit=2 got="
+        + lib.intStr(n: badPodLayoutCode),
+    )
+    produce increment(n: withBadPrototype)
+  }
+  let unsignedPodOut = lib.tmpDir(prefix: "ono-posix-pod-unsigned")
+  let unsignedPodCode = if (string.length(of: unsignedPodOut) == 0) {
+    produce 0
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "tests/build_programs/extern_posix_pod_unsigned.ono",
+        "--out", unsignedPodOut, "--target", "posix",
+      ],
+      seconds: 120,
+    )
+  }
+  let withUnsignedPod = if (unsignedPodCode == 2) {
+    io.print(message: "PASS extern_posix_pod_unsigned build exit=2")
+    produce withBadPodLayout
+  } else {
+    io.eprint(
+      message: "FAIL extern_posix_pod_unsigned expected build exit=2 got="
+        + lib.intStr(n: unsignedPodCode),
+    )
+    produce increment(n: withBadPodLayout)
+  }
+  let withOpaquePointerRejection = rejectOpaqueFailureAbi(
+    ono: ono,
+    name: "extern_posix_opaque_failure_pointer",
+    source: "tests/build_programs/extern_posix_opaque_failure_pointer.ono",
+    foreign: "ono_test_pointer_failure",
+    fail: withUnsignedPod,
+  )
+  let withCryptoProviderFailures = cryptoProviderFailures(
+    ono: ono,
+    fail: withOpaquePointerRejection,
+  )
+  let total = rejectOpaqueFailureAbi(
+    ono: ono,
+    name: "extern_posix_opaque_failure_float",
+    source: "tests/build_programs/extern_posix_opaque_failure_float.ono",
+    foreign: "ono_test_float_failure",
+    fail: withCryptoProviderFailures,
+  )
   io.print(message: "==== posix_programs: fail=" + lib.intStr(n: total) + " ====")
   if (total == 0) { return 0 } else { return 1 }
+}
+
+function cryptoProviderFailures(ono: String, fail: Int): Int {
+  let out = lib.tmpDir(prefix: "ono-posix-crypto-provider")
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL crypto provider mktemp")
+    return increment(n: fail)
+  }
+  let built = lib.runExitBounded(
+    cmd: ono,
+    args: [
+      "build", "tests/build_programs/crypto_provider_failure.ono",
+      "--out", out, "--target", "posix",
+    ],
+    seconds: 180,
+  )
+  if (built != 0) {
+    io.eprint(message: "FAIL crypto_provider_failure build exit=" + lib.intStr(n: built))
+    return increment(n: fail)
+  }
+  let binary = out + "/crypto_provider_failure"
+  let normal = lib.runExitBounded(cmd: binary, args: [], seconds: 30)
+  let afterNormal = if (normal == 1) {
+    io.print(message: "PASS crypto provider available without injection")
+    produce fail
+  } else {
+    io.eprint(message: "FAIL crypto provider normal exit=" + lib.intStr(n: normal))
+    produce increment(n: fail)
+  }
+  let platform = lib.runStdoutBounded(cmd: "uname", args: ["-s"], seconds: 10)
+  let extension = if (platform == "Darwin") { produce ".dylib" } else { produce ".so" }
+  let compiler = if (platform == "Darwin") { produce "clang" } else { produce "cc" }
+  let missingLibrary = out + "/missing_library" + extension
+  let missingSymbol = out + "/missing_symbol" + extension
+  let commonFlags = if (platform == "Darwin") {
+    produce ["-std=c11", "-Wall", "-Wextra", "-Werror", "-dynamiclib"]
+  } else {
+    produce ["-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared"]
+  }
+  let libraryCompile = lib.runExitBounded(
+    cmd: compiler,
+    args: list.append(
+      item: missingLibrary,
+      onto: list.append(
+        item: "-o",
+        onto: list.append(
+          item: "tests/build_programs/crypto_provider_missing_library.c",
+          onto: commonFlags,
+        ),
+      ),
+    ),
+    seconds: 30,
+  )
+  let symbolCompile = lib.runExitBounded(
+    cmd: compiler,
+    args: list.append(
+      item: missingSymbol,
+      onto: list.append(
+        item: "-o",
+        onto: list.append(
+          item: "tests/build_programs/crypto_provider_missing_symbol.c",
+          onto: commonFlags,
+        ),
+      ),
+    ),
+    seconds: 30,
+  )
+  let afterCompile = if (libraryCompile == 0 && symbolCompile == 0) {
+    produce afterNormal
+  } else {
+    io.eprint(
+      message: "FAIL crypto provider injection compile library="
+        + lib.intStr(n: libraryCompile) + " symbol=" + lib.intStr(n: symbolCompile),
+    )
+    produce increment(n: afterNormal)
+  }
+  if (libraryCompile != 0 || symbolCompile != 0) {
+    return afterCompile
+  }
+  let preloadName = if (platform == "Darwin") {
+    produce "DYLD_INSERT_LIBRARIES="
+  } else {
+    produce "LD_PRELOAD="
+  }
+  let missingLibraryRun = lib.runExitBounded(
+    cmd: "env",
+    args: [preloadName + missingLibrary, binary],
+    seconds: 30,
+  )
+  let afterLibrary = if (missingLibraryRun == 0) {
+    io.print(message: "PASS crypto provider reports missing library")
+    produce afterCompile
+  } else {
+    io.eprint(
+      message: "FAIL crypto provider missing-library exit="
+        + lib.intStr(n: missingLibraryRun),
+    )
+    produce increment(n: afterCompile)
+  }
+  let missingSymbolRun = lib.runExitBounded(
+    cmd: "env",
+    args: [preloadName + missingSymbol, binary],
+    seconds: 30,
+  )
+  if (missingSymbolRun == 0) {
+    io.print(message: "PASS crypto provider reports missing symbol")
+    return afterLibrary
+  } else {
+    io.eprint(
+      message: "FAIL crypto provider missing-symbol exit=" + lib.intStr(n: missingSymbolRun),
+    )
+    return increment(n: afterLibrary)
+  }
+}
+
+function rejectOpaqueFailureAbi(
+  ono: String,
+  name: String,
+  source: String,
+  foreign: String,
+  fail: Int,
+): Int {
+  let out = lib.tmpDir(prefix: "ono-posix-" + name)
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL " + name + " mktemp")
+    return increment(n: fail)
+  } else {
+    return match lib.runCaptureBounded(
+      cmd: ono,
+      args: ["build", source, "--out", out, "--target", "posix"],
+      seconds: 120,
+    ) {
+      Err(error) => {
+        io.eprint(message: "FAIL " + name + " spawn: " + error.message)
+        produce increment(n: fail)
+      },
+      Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+        process: child,
+        errors: errors,
+        operation: "gates.rejectOpaqueFailureAbi",
+      ),
+      Ok(RunResult(exitCode, stdout, stderr)) => {
+        let expected = "C return of `" + foreign
+          + "` must be integral for its errno failure predicate"
+        let exact = lib.contains(s: stderr, needle: expected) == Yes
+          || lib.contains(s: stdout, needle: expected) == Yes
+        if (exitCode == 2 && exact) {
+          io.print(message: "PASS " + name + " rejected by integral ABI assertion")
+          produce fail
+        } else {
+          io.eprint(
+            message: "FAIL " + name + " expected integral ABI assertion, exit="
+              + lib.intStr(n: exitCode) + " stderr=" + stderr + " stdout=" + stdout,
+          )
+          produce increment(n: fail)
+        }
+      },
+    }
+  }
 }
 
 function posixProgramAt(ono: String, name: String, source: String, fail: Int): Int {
@@ -952,12 +1860,292 @@ function posixProgramAt(ono: String, name: String, source: String, fail: Int): I
       io.eprint(message: "FAIL " + name + " build exit=" + lib.intStr(n: buildCode))
       return increment(n: fail)
     } else {
+      let irClean = if (name == "fixed_numeric_operators") {
+        produce match hostFs.readText(file: out + "/" + name + ".ll", maximumBytes: 67108864) {
+          Err(error) => {
+            io.eprint(message: "FAIL portable Int IR read: " + error.message)
+            produce false
+          },
+          Ok(ir) => if (lib.contains(s: ir, needle: "@ono_int_toString(") == Yes
+            || lib.contains(s: ir, needle: "@ono_int_fromString(") == Yes) {
+            io.eprint(message: "FAIL portable Int program retains native decimal ABI")
+            produce false
+          } else if (lib.contains(s: ir, needle: "_ono_rawToString(") == No
+            || lib.contains(s: ir, needle: "_ono_rawFromString(") == No) {
+            io.eprint(message: "FAIL portable Int program omits Ono decimal algorithms")
+            produce false
+          } else {
+            io.print(message: "PASS Int decimal algorithms execute from Ono source")
+            produce true
+          },
+        }
+      } else {
+        produce true
+      }
+      if (!irClean) {
+        return increment(n: fail)
+      }
       let runCode = lib.runExitBounded(cmd: out + "/" + name, args: [], seconds: 30)
       if (runCode == 0) {
         io.print(message: "PASS " + name + " run exit=0")
         return fail
       } else {
         io.eprint(message: "FAIL " + name + " run exit=" + lib.intStr(n: runCode))
+        return increment(n: fail)
+      }
+    }
+  }
+}
+
+function posixProgramAtExpected(
+  ono: String,
+  name: String,
+  source: String,
+  expected: Int,
+  fail: Int,
+): Int {
+  let out = lib.tmpDir(prefix: "ono-posix-" + name)
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL " + name + " mktemp")
+    return increment(n: fail)
+  } else {
+    let buildCode = lib.runExitBounded(
+      cmd: ono,
+      args: ["build", source, "--out", out, "--target", "posix"],
+      seconds: 180,
+    )
+    if (buildCode != 0) {
+      io.eprint(message: "FAIL " + name + " build exit=" + lib.intStr(n: buildCode))
+      return increment(n: fail)
+    } else {
+      let irClean = if (name == "json_native_kernel") {
+        produce match hostFs.readText(file: out + "/" + name + ".ll", maximumBytes: 67108864) {
+          Err(error) => {
+            io.eprint(message: "FAIL json native-kernel IR read: " + error.message)
+            produce false
+          },
+          Ok(ir) => if (lib.contains(s: ir, needle: "@ono_json_value_parse(") == Yes
+            || lib.contains(s: ir, needle: "@ono_json_value_stringify(") == Yes) {
+            io.eprint(message: "FAIL json native-kernel IR retains native traversal")
+            produce false
+          } else if (lib.contains(
+            s: ir,
+            needle: "define %OnoVal @m_lib_std_ono_json_value_ono_rawParse(",
+          ) == No) {
+            io.eprint(message: "FAIL json native-kernel IR omits source rawParse")
+            produce false
+          } else {
+            io.print(message: "PASS json native-kernel IR uses source traversal")
+            produce true
+          },
+        }
+      } else if (name == "string_contains_native") {
+        produce match hostFs.readText(file: out + "/" + name + ".ll", maximumBytes: 67108864) {
+          Err(error) => {
+            io.eprint(message: "FAIL portable string IR read: " + error.message)
+            produce false
+          },
+          Ok(ir) => if (lib.contains(s: ir, needle: "@ono_string_utf16Length(") == Yes
+            || lib.contains(s: ir, needle: "@ono_string_firstUtf8Byte(") == Yes
+            || lib.contains(s: ir, needle: "@ono_string_fromCodePoint(") == Yes
+            || lib.contains(s: ir, needle: "@ono_string_utf16ColumnAtUtf8Offset(") == Yes
+            || lib.contains(s: ir, needle: "@ono_string_utf8OffsetAtUtf16Position(") == Yes
+            || lib.contains(s: ir, needle: "@ono_string_slice(") == Yes
+            || lib.contains(s: ir, needle: "@ono_string_contains(") == Yes
+            || lib.contains(s: ir, needle: "@ono_string_compare(") == Yes) {
+            io.eprint(message: "FAIL portable string program retains native algorithm ABI")
+            produce false
+          } else if (lib.contains(s: ir, needle: "_ono_rawUtf16Length(") == No
+            || lib.contains(s: ir, needle: "_ono_rawUtf8OffsetAtUtf16Position(") == No) {
+            io.eprint(message: "FAIL portable string program omits Ono source algorithms")
+            produce false
+          } else {
+            io.print(message: "PASS string Unicode algorithms execute from Ono source")
+            produce true
+          },
+        }
+      } else {
+        produce true
+      }
+      if (!irClean) {
+        return increment(n: fail)
+      } else {
+        let runCode = lib.runExitBounded(cmd: out + "/" + name, args: [], seconds: 30)
+        if (runCode == expected) {
+          io.print(message: "PASS " + name + " run exit=" + lib.intStr(n: runCode))
+          return fail
+        } else {
+          io.eprint(
+            message: "FAIL " + name + " expected=" + lib.intStr(n: expected)
+              + " got=" + lib.intStr(n: runCode),
+          )
+          return increment(n: fail)
+        }
+      }
+    }
+  }
+}
+
+function posixProgramAtWithHeap(
+  ono: String,
+  name: String,
+  source: String,
+  maximumHeapBytes: String,
+  fail: Int,
+): Int {
+  let out = lib.tmpDir(prefix: "ono-posix-" + name)
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL " + name + " mktemp")
+    return increment(n: fail)
+  } else {
+    let buildCode = lib.runExitBounded(
+      cmd: ono,
+      args: ["build", source, "--out", out, "--target", "posix"],
+      seconds: 180,
+    )
+    if (buildCode != 0) {
+      io.eprint(message: "FAIL " + name + " build exit=" + lib.intStr(n: buildCode))
+      return increment(n: fail)
+    } else {
+      let irClean = if (name == "bytes_adopt_malloc") {
+        produce match hostFs.readText(
+          file: out + "/" + name + ".ll",
+          maximumBytes: 67108864,
+        ) {
+          Err(error) => {
+            io.eprint(message: "FAIL bytes adoption IR read: " + error.message)
+            produce false
+          },
+          Ok(ir) => if (lib.contains(
+            s: ir,
+            needle: "call %OnoVal @ono_arc_bytes_adopt_malloc_storage(",
+          ) == No || lib.contains(
+            s: ir,
+            needle: "call %OnoVal @ono_bytes_copy_external(",
+          ) == Yes) {
+            io.eprint(message: "FAIL bytes adoption IR copies owned storage")
+            produce false
+          } else {
+            io.print(message: "PASS bytes adoption IR transfers owned storage")
+            produce true
+          },
+        }
+      } else {
+        produce true
+      }
+      if (!irClean) {
+        return increment(n: fail)
+      }
+      let runCode = lib.runExitBounded(
+        cmd: "env",
+        args: [
+          "ONO_MAX_HEAP_BYTES=" + maximumHeapBytes,
+          "ONO_STACK_SIZE=67108864",
+          out + "/" + name,
+        ],
+        seconds: 30,
+      )
+      if (runCode == 0) {
+        io.print(message: "PASS " + name + " low-heap run exit=0")
+        return fail
+      } else {
+        io.eprint(
+          message: "FAIL " + name + " low-heap run exit=" + lib.intStr(n: runCode),
+        )
+        return increment(n: fail)
+      }
+    }
+  }
+}
+
+function posixProgramAtExpectedWithHeap(
+  ono: String,
+  name: String,
+  source: String,
+  maximumHeapBytes: String,
+  expected: Int,
+  fail: Int,
+): Int {
+  let out = lib.tmpDir(prefix: "ono-posix-" + name + "-bounded")
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL " + name + " bounded mktemp")
+    return increment(n: fail)
+  } else {
+    let buildCode = lib.runExitBounded(
+      cmd: ono,
+      args: ["build", source, "--out", out, "--target", "posix"],
+      seconds: 180,
+    )
+    if (buildCode != 0) {
+      io.eprint(message: "FAIL " + name + " bounded build exit=" + lib.intStr(n: buildCode))
+      return increment(n: fail)
+    } else {
+      let runCode = lib.runExitBounded(
+        cmd: "env",
+        args: [
+          "ONO_MAX_HEAP_BYTES=" + maximumHeapBytes,
+          "ONO_STACK_SIZE=67108864",
+          out + "/" + name,
+        ],
+        seconds: 30,
+      )
+      if (runCode == expected) {
+        io.print(
+          message: "PASS " + name + " bounded run exit=" + lib.intStr(n: runCode),
+        )
+        return fail
+      } else {
+        io.eprint(
+          message: "FAIL " + name + " bounded expected=" + lib.intStr(n: expected)
+            + " got=" + lib.intStr(n: runCode),
+        )
+        return increment(n: fail)
+      }
+    }
+  }
+}
+
+function posixProgramAtExpectedWithStack(
+  ono: String,
+  name: String,
+  source: String,
+  stackBytes: String,
+  expected: Int,
+  fail: Int,
+): Int {
+  let out = lib.tmpDir(prefix: "ono-posix-" + name + "-stack")
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL " + name + " stack mktemp")
+    return increment(n: fail)
+  } else {
+    let buildCode = lib.runExitBounded(
+      cmd: ono,
+      args: ["build", source, "--out", out, "--target", "posix"],
+      seconds: 180,
+    )
+    if (buildCode != 0) {
+      io.eprint(message: "FAIL " + name + " stack build exit=" + lib.intStr(n: buildCode))
+      return increment(n: fail)
+    } else {
+      let runCode = lib.runExitBounded(
+        cmd: "env",
+        args: [
+          "ONO_MAX_HEAP_BYTES=402653184",
+          "ONO_STACK_SIZE=" + stackBytes,
+          out + "/" + name,
+        ],
+        seconds: 30,
+      )
+      if (runCode == expected) {
+        io.print(
+          message: "PASS " + name + " stack run exit=" + lib.intStr(n: runCode),
+        )
+        return fail
+      } else {
+        io.eprint(
+          message: "FAIL " + name + " stack expected=" + lib.intStr(n: expected)
+            + " got=" + lib.intStr(n: runCode),
+        )
         return increment(n: fail)
       }
     }
@@ -1012,8 +2200,8 @@ export function webPrograms(ono: String): Int {
     names: [
       "tail_sum", "string_concat", "match_demo", "question", "list_map",
       "json_roundtrip", "multi_main", "url_demo", "urlpattern_demo",
-      "tagged_template", "async_result", "extern_bind", "date_demo",
-      "web_crypto_demo", "crypto_demo", "aes_gcm_demo",
+      "tagged_template", "async_result", "extern_bind", "date_demo", "date_parity",
+      "web_crypto_demo", "crypto_demo", "crypto_hash_vectors", "aes_gcm_demo",
       "wrapper_representation",
       "postgres_wire_demo",
       "websocket_demo",
@@ -1024,10 +2212,42 @@ export function webPrograms(ono: String): Int {
       "unicode_escape",
       "let_ctor_pattern", "labeled_pun_reorder", "guarded_match",
       "operator_overload", "float_format", "conversion_protocols",
-      "imported_protocols",
+      "imported_protocols", "fixed_numeric_operators",
+      "string_contains_native",
+      "extern_web_override",
+      "identity_web",
     ],
     fail: 0,
   )
+  let schemaOut = lib.tmpDir(prefix: "ono-web-schema")
+  let schemaBuild = if (string.length(of: schemaOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "src/corpus/stdlib/schema.ono", "--out", schemaOut,
+        "--target", "web",
+      ],
+      seconds: 120,
+    )
+  }
+  let schemaRun = if (schemaBuild == 0) {
+    produce lib.runExitBounded(
+      cmd: "node",
+      args: ["tests/web-esm-runner.mjs", schemaOut + "/schema.mjs"],
+      seconds: 20,
+    )
+  } else {
+    produce schemaBuild
+  }
+  let withSchema = if (schemaRun == 42) {
+    io.print(message: "PASS schema typed codecs web ESM exit=42")
+    produce fail
+  } else {
+    io.eprint(message: "FAIL schema typed codecs web ESM exit=" + lib.intStr(n: schemaRun))
+    produce increment(n: fail)
+  }
   let reactiveCode = lib.runExitBounded(
     cmd: "node",
     args: ["tests/reactive-runtime.mjs"],
@@ -1035,13 +2255,13 @@ export function webPrograms(ono: String): Int {
   )
   let withReactive = if (reactiveCode == 0) {
     io.print(message: "PASS fine-grained reactive invalidation counts")
-    produce fail
+    produce withSchema
   } else {
     io.eprint(
       message: "FAIL fine-grained reactive runtime exit="
         + lib.intStr(n: reactiveCode),
     )
-    produce increment(n: fail)
+    produce increment(n: withSchema)
   }
   let todoOut = lib.tmpDir(prefix: "ono-web-todo")
   let todoBuild = if (string.length(of: todoOut) == 0) {
@@ -1072,7 +2292,48 @@ export function webPrograms(ono: String): Int {
     io.eprint(message: "FAIL todo SSR/resume example exit=" + lib.intStr(n: todoRun))
     produce increment(n: withReactive)
   }
-  let withTargetPolicy = webTargetPolicy(ono: ono, fail: withTodo)
+  let jsonKernelOut = lib.tmpDir(prefix: "ono-web-json-native-kernel")
+  let jsonKernelBuild = if (string.length(of: jsonKernelOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "tests/build_programs/json_native_kernel.ono",
+        "--out", jsonKernelOut, "--target", "web",
+      ],
+      seconds: 120,
+    )
+  }
+  let jsonKernelRun = if (jsonKernelBuild == 0) {
+    produce lib.runExitBounded(
+      cmd: "node",
+      args: ["tests/web-esm-runner.mjs", jsonKernelOut + "/json_native_kernel.mjs"],
+      seconds: 20,
+    )
+  } else {
+    produce jsonKernelBuild
+  }
+  let withJsonKernel = if (jsonKernelRun == 42) {
+    io.print(message: "PASS JSON grammar parity web ESM exit=42")
+    produce withTodo
+  } else {
+    io.eprint(message: "FAIL JSON grammar parity web ESM exit=" + lib.intStr(n: jsonKernelRun))
+    produce increment(n: withTodo)
+  }
+  let boundedTextWeb = lib.runExitBounded(
+    cmd: "node",
+    args: ["tests/bounded-text-kernel.mjs"],
+    seconds: 20,
+  )
+  let withBoundedText = if (boundedTextWeb == 0) {
+    io.print(message: "PASS bounded text kernel web contract")
+    produce withJsonKernel
+  } else {
+    io.eprint(message: "FAIL bounded text kernel web exit=" + lib.intStr(n: boundedTextWeb))
+    produce increment(n: withJsonKernel)
+  }
+  let withTargetPolicy = webTargetPolicy(ono: ono, fail: withBoundedText)
   io.print(message: "==== web_programs: fail=" + lib.intStr(n: withTargetPolicy) + " ====")
   if (withTargetPolicy == 0) { return 0 } else { return 1 }
 }
@@ -1101,8 +2362,15 @@ function webProgramsGo(ono: String, names: List<String>, fail: Int): Int {
           ],
           seconds: 120,
         )
-        let runtimeExists = fs.exists(path: out + "/runtime/ono_runtime.mjs")
-        if (buildCode != 0 || match runtimeExists { None => true, Some(_) => false }) {
+        let runtimeExists = hostFs.presence(file: out + "/runtime/ono_runtime.mjs")
+        if (buildCode != 0 || match runtimeExists {
+          Ok(Missing) => true,
+          Ok(Present) => false,
+          Err(error) => {
+            io.eprint(message: "FAIL cannot inspect emitted runtime: " + error.message)
+            produce true
+          },
+        }) {
           io.eprint(message: "FAIL " + name + " web build/runtime")
           produce webProgramsGo(ono: ono, names: rest, fail: increment(n: fail))
         } else {
@@ -1175,6 +2443,26 @@ function webTargetPolicy(ono: String, fail: Int): Int {
     io.eprint(message: "FAIL web_rejects_posix expected build exit=1 got=" + lib.intStr(n: posixCode))
     produce increment(n: afterRemovedHostScheme)
   }
+  let missingShimOut = lib.tmpDir(prefix: "ono-web-missing-extern-implementation")
+  let missingShimCode = if (string.length(of: missingShimOut) == 0) {
+    produce 0
+  } else {
+    produce lib.runExitBounded(
+      cmd: ono,
+      args: [
+        "build", "src/corpus/posix/extern_web_fallback.ono", "--out", missingShimOut,
+        "--target", "web",
+      ],
+      seconds: 120,
+    )
+  }
+  let afterMissingShim = if (missingShimCode != 0) {
+    io.print(message: "PASS web_missing_extern_implementation build rejected")
+    produce afterPosix
+  } else {
+    io.eprint(message: "FAIL web_missing_extern_implementation expected build failure")
+    produce increment(n: afterPosix)
+  }
   let oldOut = lib.tmpDir(prefix: "ono-web-reject-js-target")
   let oldCode = if (string.length(of: oldOut) == 0) {
     produce 2
@@ -1190,10 +2478,10 @@ function webTargetPolicy(ono: String, fail: Int): Int {
   }
   return if (oldCode == 2) {
     io.print(message: "PASS rejects_js_target build exit=2")
-    produce afterPosix
+    produce afterMissingShim
   } else {
     io.eprint(message: "FAIL rejects_js_target expected build exit=2 got=" + lib.intStr(n: oldCode))
-    produce increment(n: afterPosix)
+    produce increment(n: afterMissingShim)
   }
 }
 
@@ -1213,6 +2501,65 @@ function stdlibOne(ono: String, name: String, expect: Int): Int {
       io.print(message: "FAIL " + name + " build")
       return 1
     } else {
+      let nativeSurfaceClean = if (name == "dict") {
+        produce match hostFs.readText(file: out + "/" + name + ".ll", maximumBytes: 67108864) {
+          Err(error) => {
+            io.eprint(message: "FAIL dict IR read: " + error.message)
+            produce false
+          },
+          Ok(ir) => if (lib.contains(s: ir, needle: "@ono_dict_from(") == Yes
+            || lib.contains(s: ir, needle: "@ono_dict_entry(") == Yes) {
+            io.eprint(message: "FAIL dict IR retains literal-specific native ABI")
+            produce false
+          } else {
+            io.print(message: "PASS dict IR has no ono_dict_from/ono_dict_entry")
+            produce true
+          },
+        }
+      } else if (name == "bytes") {
+        produce match hostFs.readText(file: out + "/" + name + ".ll", maximumBytes: 67108864) {
+          Err(error) => {
+            io.eprint(message: "FAIL bytes IR read: " + error.message)
+            produce false
+          },
+          Ok(ir) => if (lib.contains(s: ir, needle: "@ono_bytes_concat_all(") == Yes
+            || lib.contains(s: ir, needle: "@ono_bytes_index_of(") == Yes
+            || lib.contains(s: ir, needle: "@ono_bytes_to_int_list(") == Yes
+            || lib.contains(s: ir, needle: "@ono_bytes_u8(") == Yes) {
+            io.eprint(message: "FAIL bytes IR bypasses ordinary Ono implementation")
+            produce false
+          } else {
+            io.print(message: "PASS bytes IR uses ordinary Ono implementations")
+            produce true
+          },
+        }
+      } else if (name == "json") {
+        produce match hostFs.readText(file: out + "/" + name + ".ll", maximumBytes: 67108864) {
+          Err(error) => {
+            io.eprint(message: "FAIL json IR read: " + error.message)
+            produce false
+          },
+          Ok(ir) => if (lib.contains(s: ir, needle: "@ono_json_value_parse(") == Yes
+            || lib.contains(s: ir, needle: "@ono_json_value_stringify(") == Yes) {
+            io.eprint(message: "FAIL json IR retains native grammar/traversal ABI")
+            produce false
+          } else if (lib.contains(
+            s: ir,
+            needle: "define %OnoVal @m_lib_std_ono_json_value_ono_rawParse(",
+          ) == No) {
+            io.eprint(message: "FAIL json IR omits source rawParse implementation")
+            produce false
+          } else {
+            io.print(message: "PASS json IR uses source grammar/traversal")
+            produce true
+          },
+        }
+      } else {
+        produce true
+      }
+      if (!nativeSurfaceClean) {
+        return 1
+      }
       let r = lib.runExitBounded(cmd: out + "/" + name, args: [], seconds: 10)
       if (r == expect) {
         io.print(message: "PASS " + name + " exit=" + lib.intStr(n: r))
@@ -1225,6 +2572,36 @@ function stdlibOne(ono: String, name: String, expect: Int): Int {
   }
 }
 
+/// `dict.from` accepts a dynamic Entry list and must retain its source-level
+/// duplicate validation even though literal construction no longer enters C.
+function dictDynamicDuplicateRejects(ono: String): Int {
+  let out = lib.tmpDir(prefix: "ono-st-dict-duplicate")
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL dict dynamic duplicate mktemp")
+    return 1
+  }
+  let built = lib.runExitBounded(
+    cmd: ono,
+    args: [
+      "build", "tests/build_programs/dict_from_duplicate.ono", "--out", out,
+      "--target", "posix",
+    ],
+    seconds: 120,
+  )
+  if (built != 0) {
+    io.eprint(message: "FAIL dict dynamic duplicate build")
+    return 1
+  }
+  let ran = lib.runExitBounded(cmd: out + "/dict_from_duplicate", args: [], seconds: 10)
+  if (ran == 0) {
+    io.eprint(message: "FAIL dict.from accepted dynamic duplicate keys")
+    return 1
+  } else {
+    io.print(message: "PASS dict.from rejects dynamic duplicate keys")
+    return 0
+  }
+}
+
 export function llvmSelfSmoke(ono: String): Int {
   let st = runNamed(
     ono: ono,
@@ -1233,10 +2610,234 @@ export function llvmSelfSmoke(ono: String): Int {
     expect: 42,
     fail: 0,
   )
-  io.print(message: "==== llvm_self_smoke: fail=" + lib.intStr(n: st) + " ====")
-  if (st == 0) {
+  let scalar = llvmScalarLiteralCanary(ono: ono)
+  let fail = match st + scalar { Ok(value) => value, Err(_) => 1 }
+  io.print(message: "==== llvm_self_smoke: fail=" + lib.intStr(n: fail) + " ====")
+  if (fail == 0) {
     return 0
   } else {
+    return 1
+  }
+}
+
+/// A malformed module must be rejected by LLVM's verifier before the linker
+/// command is even entered. The opt wrapper corrupts the emitted module and
+/// then delegates to the real verifier; the Clang sentinel leaves a marker if
+/// pipeline ordering ever regresses.
+export function llvmVerifier(ono: String): Int {
+  let dir = lib.tmpDir(prefix: "ono-llvm-verifier")
+  if (string.length(of: dir) == 0) {
+    io.eprint(message: "FAIL llvm verifier mktemp")
+    return 2
+  }
+  let source = dir + "/app.ono"
+  let out = dir + "/out"
+  let corruptOpt = dir + "/opt-corrupt"
+  let clangSentinel = dir + "/clang"
+  let clangMarker = dir + "/clang-invoked"
+  let realOpt = match env.get(name: "ONO_OPT_BIN") {
+    Some(path) => path,
+    None => "/opt/homebrew/opt/llvm/bin/opt",
+  }
+  let sourceWritten = hostFs.writeText(
+    file: source,
+    contents: "export function main(): Int { return 42 }\n",
+  )
+  let optWritten = hostFs.writeText(
+    file: corruptOpt,
+    contents: "#!/bin/sh\nset -eu\nprintf 'define i64 @broken() {\\nentry:\\n  ret i1 0\\n}\\n' > \"$3\"\nexec \"$ONO_REAL_OPT_BIN\" \"$@\"\n",
+  )
+  let clangWritten = hostFs.writeText(
+    file: clangSentinel,
+    contents: "#!/bin/sh\nset -eu\nprintf invoked > \"$ONO_CLANG_MARKER\"\nexit 97\n",
+  )
+  let wrote = match sourceWritten {
+    Err(error) => {
+      io.eprint(message: "FAIL llvm verifier source write: " + error.message)
+      produce No
+    },
+    Ok(_) => match optWritten {
+      Err(error) => {
+        io.eprint(message: "FAIL llvm verifier opt wrapper write: " + error.message)
+        produce No
+      },
+      Ok(_) => match clangWritten {
+        Err(error) => {
+          io.eprint(message: "FAIL llvm verifier clang sentinel write: " + error.message)
+          produce No
+        },
+        Ok(_) => Yes,
+      },
+    },
+  }
+  if (wrote == No) {
+    return 2
+  }
+  let realOptPresent = hostFs.presence(file: realOpt)
+  if (match realOptPresent { Ok(Present) => No, _ => Yes } == Yes) {
+    io.eprint(message: "FAIL llvm verifier real opt unavailable: " + realOpt)
+    return 2
+  }
+  let madeExecutable = lib.runExitBounded(
+    cmd: "chmod",
+    args: ["+x", corruptOpt, clangSentinel],
+    seconds: 10,
+  )
+  if (madeExecutable != 0) {
+    io.eprint(message: "FAIL llvm verifier wrapper chmod")
+    return 2
+  }
+  let build = lib.runExitBounded(
+    cmd: "sh",
+    args: [
+      "-c",
+      "export ONO_REAL_OPT_BIN=" + quote(s: realOpt)
+        + " ONO_OPT_BIN=" + quote(s: corruptOpt)
+        + " ONO_CLANG_BIN=" + quote(s: clangSentinel)
+        + " ONO_CLANG_MARKER=" + quote(s: clangMarker)
+        + "; export PATH=" + quote(s: dir) + ":\"$PATH\"; exec "
+        + quote(s: ono) + " build " + quote(s: source) + " --out " + quote(s: out)
+        + " --target posix",
+    ],
+    seconds: 120,
+  )
+  let malformed = match hostFs.readText(file: out + "/app.ll", maximumBytes: 1048576) {
+    Ok(ir) => lib.contains(s: ir, needle: "ret i1 0"),
+    Err(_) => No,
+  }
+  let clangNotInvoked = match hostFs.presence(file: clangMarker) {
+    Ok(Missing) => Yes,
+    _ => No,
+  }
+  let binaryNotProduced = match hostFs.presence(file: out + "/app") {
+    Ok(Missing) => Yes,
+    _ => No,
+  }
+  if (build != 0 && malformed == Yes && clangNotInvoked == Yes && binaryNotProduced == Yes) {
+    io.print(message: "PASS malformed LLVM IR rejected before Clang")
+    return 0
+  } else {
+    io.eprint(
+      message: "FAIL llvm verifier ordering build=" + lib.intStr(n: build)
+        + " malformed=" + inspect(malformed)
+        + " clangNotInvoked=" + inspect(clangNotInvoked)
+        + " binaryNotProduced=" + inspect(binaryNotProduced),
+    )
+    return 1
+  }
+}
+
+/// String literal scanning is one direct tail-recursive state machine. This
+/// source is longer than the emitter literals that previously overflowed the
+/// compiler's native stack through lexString/lexStringBody mutual recursion.
+export function lexerPressure(ono: String): Int {
+  let dir = lib.tmpDir(prefix: "ono-lexer-pressure")
+  if (string.length(of: dir) == 0) {
+    io.eprint(message: "FAIL lexer pressure mktemp")
+    return 2
+  }
+  let payload = doubleLexerPayload(value: "a", remaining: 17)
+  let source = dir + "/long_string.ono"
+  let written = hostFs.writeText(
+    file: source,
+    contents: "export let payload = \"" + payload + "\\n\\u{1F642}\"\n",
+  )
+  return match written {
+    Err(error) => {
+      io.eprint(message: "FAIL lexer pressure source write: " + error.message)
+      produce 2
+    },
+    Ok(_) => {
+      let checked = lib.runExitBounded(
+        cmd: "sh",
+        args: [
+          "-c",
+          "ulimit -s 64; exec " + quote(s: ono) + " check " + quote(s: source),
+        ],
+        seconds: 60,
+      )
+      if (checked == 0) {
+        io.print(message: "PASS 131072-byte escaped string lexes with bounded stack")
+        produce 0
+      } else {
+        io.eprint(message: "FAIL lexer pressure exit=" + lib.intStr(n: checked))
+        produce 1
+      }
+    },
+  }
+}
+
+function doubleLexerPayload(value: String, remaining: Int): String {
+  if (remaining <= 0) {
+    return value
+  } else {
+    return doubleLexerPayload(
+      value: value + value,
+      remaining: match remaining - 1 { Ok(next) => next, Err(_) => 0 },
+    )
+  }
+}
+
+function llvmScalarLiteralCanary(ono: String): Int {
+  let out = lib.tmpDir(prefix: "ono-llvm-scalars")
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL scalar_literals mktemp")
+    return 1
+  }
+  let built = lib.runExitBounded(
+    cmd: ono,
+    args: [
+      "build", "src/corpus/llvm_equiv/scalar_literals.ono", "--out", out,
+      "--target", "posix",
+    ],
+    seconds: 120,
+  )
+  if (built != 0) {
+    io.eprint(message: "FAIL scalar_literals build")
+    return 1
+  }
+  let clean = match hostFs.readText(
+    file: out + "/scalar_literals.ll",
+    maximumBytes: 67108864,
+  ) {
+    Err(error) => {
+      io.eprint(message: "FAIL scalar_literals IR read: " + error.message)
+      produce false
+    },
+    Ok(ir) => if (lib.contains(
+      s: ir,
+      needle: "store %OnoVal { i64 1, i64 42 }, ptr %answer.addr.0",
+    ) == No || lib.contains(
+      s: ir,
+      needle: "store %OnoVal { i64 2, i64 1 }, ptr %enabled.addr.1",
+    ) == No || lib.contains(
+      s: ir,
+      needle: "store %OnoVal { i64 12, i64 bitcast (double 1.0e-6 to i64) }",
+    ) == No || lib.contains(
+      s: ir,
+      needle: "store %OnoVal { i64 0, i64 0 }, ptr %finished.addr.3",
+    ) == No) {
+      io.eprint(message: "FAIL scalar_literals IR does not lower literals directly")
+      produce false
+    } else if (lib.contains(s: ir, needle: "define %OnoVal @ono_v_int(") == No
+      || lib.contains(s: ir, needle: "define i64 @ono_as_int(") == No
+      || lib.contains(s: ir, needle: "define %OnoVal @ono_rt_lt(") == No
+      || lib.contains(s: ir, needle: "define %OnoVal @ono_bytes_length(") == No) {
+      io.eprint(message: "FAIL scalar runtime ABI is not compiler-emitted")
+      produce false
+    } else {
+      produce true
+    },
+  }
+  if (!clean) {
+    return 1
+  }
+  let ran = lib.runExitBounded(cmd: out + "/scalar_literals", args: [], seconds: 10)
+  if (ran == 42) {
+    io.print(message: "PASS scalar_literals direct OnoVal IR exit=42")
+    return 0
+  } else {
+    io.eprint(message: "FAIL scalar_literals exit=" + lib.intStr(n: ran))
     return 1
   }
 }
@@ -1248,8 +2849,8 @@ export function crossTarget(ono: String): Int {
     return 2
   } else {
     let src = dir + "/app.ono"
-    let _ = fs.writeText(
-      path: src,
+    let _ = hostFs.writeText(
+      file: src,
       contents: "export function main(): Int { return 42 }\n",
     )
     io.print(message: "==> default triple arm64-apple-macosx14.0.0")
@@ -1260,7 +2861,7 @@ export function crossTarget(ono: String): Int {
       cmd: "sh",
       args: [
         "-c",
-        "export ONO_TARGET_TRIPLE=arm64-apple-macosx14.0.0 ONO_STACK_SIZE=${ONO_STACK_SIZE:-268435456}; "
+        "export ONO_TARGET_TRIPLE=arm64-apple-macosx14.0.0 ONO_STACK_SIZE=${ONO_STACK_SIZE:-67108864}; "
           + quote(s: ono) + " build " + quote(s: src) + " --out " + quote(s: defOut)
           + " --target posix",
       ],
@@ -1270,7 +2871,7 @@ export function crossTarget(ono: String): Int {
       io.eprint(message: "FAIL default build")
       return 1
     } else {
-      let ll = fs.readText(path: defOut + "/app.ll")
+      let ll = hostFs.readText(file: defOut + "/app.ll", maximumBytes: 67108864)
       let okLl = match ll {
         Ok(t) => lib.contains(s: t, needle: "target triple = \"arm64-apple-macosx14.0.0\""),
         Err(_) => No,
@@ -1293,7 +2894,7 @@ export function crossTarget(ono: String): Int {
             cmd: "sh",
             args: [
               "-c",
-              "export ONO_TARGET_TRIPLE=x86_64-apple-macosx14.0.0 ONO_STACK_SIZE=${ONO_STACK_SIZE:-268435456}; "
+              "export ONO_TARGET_TRIPLE=x86_64-apple-macosx14.0.0 ONO_STACK_SIZE=${ONO_STACK_SIZE:-67108864}; "
                 + quote(s: ono) + " build " + quote(s: src) + " --out " + quote(s: xOut)
                 + " --target posix",
             ],
@@ -1303,7 +2904,7 @@ export function crossTarget(ono: String): Int {
             io.eprint(message: "FAIL x86_64 build")
             return 1
           } else {
-            let ll2 = fs.readText(path: xOut + "/app.ll")
+            let ll2 = hostFs.readText(file: xOut + "/app.ll", maximumBytes: 67108864)
             let okLl2 = match ll2 {
               Ok(t) => lib.contains(
                 s: t,
@@ -1341,6 +2942,32 @@ function quote(s: String): String {
   // minimal shell single-quote escape (string.concat — selfhost check
   // types `+` as Result, not String).
   return string.concat(left: "'", right: string.concat(left: s, right: "'"))
+}
+
+function lspCommandOutput(
+  result: Result<=RunResult, IoError>,
+  operation: String,
+): String {
+  return match result {
+    Err(error) => {
+      io.eprint(message: "FAIL " + operation + " spawn: " + error.message)
+      produce ""
+    },
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: operation,
+    ),
+    Ok(RunResult(exitCode, stdout, stderr)) => if (exitCode == 0) {
+      produce stdout
+    } else {
+      io.eprint(
+        message: "FAIL " + operation + " exit=" + lib.intStr(n: exitCode)
+          + " stderr=" + stderr + " stdout=" + stdout,
+      )
+      produce ""
+    },
+  }
 }
 
 export function lspSmoke(ono: String): Int {
@@ -1396,22 +3023,22 @@ export function lspSmoke(ono: String): Int {
     let fUnicode = dir + "/unicode.frame"
     let fCompletion = dir + "/completion.frame"
     let fShebang = dir + "/shebang.frame"
-    let badWritten = match fs.writeText(path: fBad, contents: lspFrame(body: bodyBad)) {
+    let badWritten = match hostFs.writeText(file: fBad, contents: lspFrame(body: bodyBad)) {
       Err(e) => {
         io.eprint(message: "error: write LSP bad frame: " + e.message)
         produce No
       },
       Ok(_) => Yes,
     }
-    let goodWritten = match fs.writeText(path: fGood, contents: lspFrame(body: bodyGood)) {
+    let goodWritten = match hostFs.writeText(file: fGood, contents: lspFrame(body: bodyGood)) {
       Err(e) => {
         io.eprint(message: "error: write LSP good frame: " + e.message)
         produce No
       },
       Ok(_) => Yes,
     }
-    let symbolsWritten = match fs.writeText(
-      path: fSymbols,
+    let symbolsWritten = match hostFs.writeText(
+      file: fSymbols,
       contents: lspFrame(body: bodySymbols) + lspFrame(body: bodyHover)
         + lspFrame(body: bodyDefinition),
     ) {
@@ -1421,8 +3048,8 @@ export function lspSmoke(ono: String): Int {
       },
       Ok(_) => Yes,
     }
-    let stateWritten = match fs.writeText(
-      path: fState,
+    let stateWritten = match hostFs.writeText(
+      file: fState,
       contents: lspFrame(body: bodyStateOpen) + lspFrame(body: bodyStateSymbols),
     ) {
       Err(e) => {
@@ -1431,8 +3058,8 @@ export function lspSmoke(ono: String): Int {
       },
       Ok(_) => Yes,
     }
-    let unicodeWritten = match fs.writeText(
-      path: fUnicode,
+    let unicodeWritten = match hostFs.writeText(
+      file: fUnicode,
       contents: lspFrame(body: bodyUnicodeInit) + lspFrame(body: bodyUnicodeOpen)
         + lspFrame(body: bodyUnicodeDefinition) + lspFrame(body: bodyUnicodeChange),
     ) {
@@ -1442,8 +3069,8 @@ export function lspSmoke(ono: String): Int {
       },
       Ok(_) => Yes,
     }
-    let completionWritten = match fs.writeText(
-      path: fCompletion,
+    let completionWritten = match hostFs.writeText(
+      file: fCompletion,
       contents: lspFrame(body: bodyCompletionInit) + lspFrame(body: bodyCompletionOpen)
         + lspFrame(body: bodyCompletionRequest),
     ) {
@@ -1453,8 +3080,8 @@ export function lspSmoke(ono: String): Int {
       },
       Ok(_) => Yes,
     }
-    let shebangWritten = match fs.writeText(
-      path: fShebang,
+    let shebangWritten = match hostFs.writeText(
+      file: fShebang,
       contents: lspFrame(body: bodyShebangOpen) + lspFrame(body: bodyShebangFormat)
         + lspFrame(body: bodyShebangSemantic),
     ) {
@@ -1469,90 +3096,90 @@ export function lspSmoke(ono: String): Int {
       || shebangWritten == No) {
       return 2
     }
-    let outBad = match process.runLegacy(
-      cmd: "sh",
-      args: [
-        "-c",
-        "cat " + quote(s: fBad)
-          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
-          + quote(s: ono) + " lsp",
-      ],
-    ) {
-      Ok(r) => r.stdout,
-      Err(_) => "",
-    }
-    let outGood = match process.runLegacy(
-      cmd: "sh",
-      args: [
-        "-c",
-        "cat " + quote(s: fGood)
-          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
-          + quote(s: ono) + " lsp",
-      ],
-    ) {
-      Ok(r) => r.stdout,
-      Err(_) => "",
-    }
-    let outSymbols = match process.runLegacy(
-      cmd: "sh",
-      args: [
-        "-c",
-        "cat " + quote(s: fSymbols)
-          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
-          + quote(s: ono) + " lsp",
-      ],
-    ) {
-      Ok(r) => r.stdout,
-      Err(_) => "",
-    }
-    let outState = match process.runLegacy(
-      cmd: "sh",
-      args: [
-        "-c",
-        "cat " + quote(s: fState)
-          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
-          + quote(s: ono) + " lsp",
-      ],
-    ) {
-      Ok(r) => r.stdout,
-      Err(_) => "",
-    }
-    let outUnicode = match process.runLegacy(
-      cmd: "sh",
-      args: [
-        "-c",
-        "cat " + quote(s: fUnicode)
-          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
-          + quote(s: ono) + " lsp",
-      ],
-    ) {
-      Ok(r) => r.stdout,
-      Err(_) => "",
-    }
-    let outCompletion = match process.runLegacy(
-      cmd: "sh",
-      args: [
-        "-c",
-        "cat " + quote(s: fCompletion)
-          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
-          + quote(s: ono) + " lsp",
-      ],
-    ) {
-      Ok(r) => r.stdout,
-      Err(_) => "",
-    }
-    let outShebang = match process.runLegacy(
-      cmd: "sh",
-      args: [
-        "-c",
-        "cat " + quote(s: fShebang)
-          + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
-          + quote(s: ono) + " lsp",
-      ],
-    ) {
-      Ok(r) => r.stdout,
-      Err(_) => "",
-    }
+    let outBad = lspCommandOutput(
+      result: process.runLegacy(
+        cmd: "sh",
+        args: [
+          "-c",
+          "cat " + quote(s: fBad)
+            + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+            + quote(s: ono) + " lsp",
+        ],
+      ),
+      operation: "gates.lsp.bad",
+    )
+    let outGood = lspCommandOutput(
+      result: process.runLegacy(
+        cmd: "sh",
+        args: [
+          "-c",
+          "cat " + quote(s: fGood)
+            + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+            + quote(s: ono) + " lsp",
+        ],
+      ),
+      operation: "gates.lsp.good",
+    )
+    let outSymbols = lspCommandOutput(
+      result: process.runLegacy(
+        cmd: "sh",
+        args: [
+          "-c",
+          "cat " + quote(s: fSymbols)
+            + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+            + quote(s: ono) + " lsp",
+        ],
+      ),
+      operation: "gates.lsp.symbols",
+    )
+    let outState = lspCommandOutput(
+      result: process.runLegacy(
+        cmd: "sh",
+        args: [
+          "-c",
+          "cat " + quote(s: fState)
+            + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+            + quote(s: ono) + " lsp",
+        ],
+      ),
+      operation: "gates.lsp.state",
+    )
+    let outUnicode = lspCommandOutput(
+      result: process.runLegacy(
+        cmd: "sh",
+        args: [
+          "-c",
+          "cat " + quote(s: fUnicode)
+            + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+            + quote(s: ono) + " lsp",
+        ],
+      ),
+      operation: "gates.lsp.unicode",
+    )
+    let outCompletion = lspCommandOutput(
+      result: process.runLegacy(
+        cmd: "sh",
+        args: [
+          "-c",
+          "cat " + quote(s: fCompletion)
+            + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+            + quote(s: ono) + " lsp",
+        ],
+      ),
+      operation: "gates.lsp.completion",
+    )
+    let outShebang = lspCommandOutput(
+      result: process.runLegacy(
+        cmd: "sh",
+        args: [
+          "-c",
+          "cat " + quote(s: fShebang)
+            + " | \"${ONO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 30s "
+            + quote(s: ono) + " lsp",
+        ],
+      ),
+      operation: "gates.lsp.shebang",
+    )
     let badOk = lib.contains(s: outBad, needle: "publishDiagnostics") == Yes
       && (lib.contains(s: outBad, needle: "unbound") == Yes
         || lib.contains(s: outBad, needle: "E0300") == Yes
@@ -1606,7 +3233,18 @@ export function lspSmoke(ono: String): Int {
       io.print(message: "==== lsp ok ====")
       return 0
     } else {
-      io.eprint(message: "FAIL lsp smoke")
+      io.eprint(
+        message: "FAIL lsp smoke: bad=" + inspect(badOk)
+          + " good=" + inspect(goodOk)
+          + " symbols=" + inspect(symbolsOk)
+          + " hover=" + inspect(hoverOk)
+          + " definition=" + inspect(definitionOk)
+          + " state=" + inspect(stateOk)
+          + " unicode=" + inspect(unicodeOk)
+          + " completion=" + inspect(completionOk)
+          + " shebang=" + inspect(shebangOk)
+          + " framing=" + inspect(framingOk),
+      )
       return 1
     }
   }
@@ -1736,7 +3374,7 @@ function recoveryGo(
     [] => Counts(pass: pass, fail: fail),
     [c, ...rest] => {
       let f = dir + "/" + c.name + ".ono"
-      let _ = fs.writeText(path: f, contents: c.src + "\n")
+      let _ = hostFs.writeText(file: f, contents: c.src + "\n")
       let code = lib.runExitBounded(cmd: ono, args: ["check", f], seconds: 10)
       if (code == 0) {
         io.print(message: "FAIL " + c.name + ": expected non-zero exit (got 0)")
@@ -1772,6 +3410,7 @@ function recoveryGo(
 export function validate(ono: String): Int {
   io.print(message: "==> validate selfhost (bin=" + ono + ")")
   let gates = [
+    Gate(name: "zero_c_runtime", run: "zero_c_runtime"),
     Gate(name: "check_parity", run: "check_parity"),
     Gate(name: "formatter_golden", run: "formatter_golden"),
     Gate(name: "private_fields", run: "private_fields"),
@@ -1784,6 +3423,8 @@ export function validate(ono: String): Int {
     Gate(name: "recovery", run: "recovery"),
     Gate(name: "cross_target", run: "cross_target"),
     Gate(name: "llvm_self_smoke", run: "llvm_self_smoke"),
+    Gate(name: "llvm_verifier", run: "llvm_verifier"),
+    Gate(name: "lexer_pressure", run: "lexer_pressure"),
   ]
   let fail = validateGo(ono: ono, gates: gates, fail: 0)
   if (fail == 0) {
@@ -1823,7 +3464,9 @@ function validateGo(ono: String, gates: List<Gate>, fail: Int): Int {
 }
 
 function dispatchGate(name: String, ono: String): Int {
-  if (name == "check_parity") {
+  if (name == "zero_c_runtime") {
+    return zeroCRuntime(ono: ono)
+  } else if (name == "check_parity") {
     return checkParity(ono: ono)
   } else if (name == "formatter_golden") {
     return formatterGolden(ono: ono)
@@ -1847,6 +3490,10 @@ function dispatchGate(name: String, ono: String): Int {
     return crossTarget(ono: ono)
   } else if (name == "llvm_self_smoke") {
     return llvmSelfSmoke(ono: ono)
+  } else if (name == "llvm_verifier") {
+    return llvmVerifier(ono: ono)
+  } else if (name == "lexer_pressure") {
+    return lexerPressure(ono: ono)
   } else {
     return 2
   }

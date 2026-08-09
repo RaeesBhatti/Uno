@@ -57,7 +57,7 @@ function awaitClient(
         timeout: timeout,
         remaining: previous(value: remaining),
       ),
-      WaitFailed(=afterWait, _) => ClientFailed(reactor: afterWait),
+      ReactorWaitFailed(=afterWait, _) => ClientFailed(reactor: afterWait),
     },
   }
 }
@@ -87,7 +87,7 @@ function awaitServer(
         timeout: timeout,
         remaining: previous(value: remaining),
       ),
-      WaitFailed(=afterWait, _) => ServerFailed(reactor: afterWait),
+      ReactorWaitFailed(=afterWait, _) => ServerFailed(reactor: afterWait),
     },
   }
 }
@@ -155,7 +155,7 @@ function readProbe(
         timeout: timeout,
         remaining: previous(value: remaining),
       ),
-      WaitFailed(=afterWait, _) => ProbeReadFailed(reactor: afterWait),
+      ReactorWaitFailed(=afterWait, _) => ProbeReadFailed(reactor: afterWait),
     },
   }
 }

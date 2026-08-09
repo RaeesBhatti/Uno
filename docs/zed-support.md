@@ -46,7 +46,7 @@ The extension resolves `ono` as:
 macOS GUI apps often miss shell `PATH`. Prefer launching Zed from a terminal
 (`zed .`), installing to `~/.local/bin`, or setting `ONO_LSP_PATH`.
 
-The extension sets `ONO_STACK_SIZE=268435456` on the language server process
+The extension sets `ONO_STACK_SIZE=67108864` on the language server process
 (unless already set) so larger buffers typecheck reliably.
 
 ## Features

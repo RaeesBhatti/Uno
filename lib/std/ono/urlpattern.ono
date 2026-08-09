@@ -545,20 +545,19 @@ function parseConstructorString(input: String): Result<UrlPatternInit, PatternEr
         Ok(p) => {
           // Hostname set without port → empty port (default port intent).
           let r = p.result
-          let r2 = if (r.hostname && !r.port) {
-            produce UrlPatternInit(
+          let r2 = match [r.hostname, r.port] {
+            [Some(hostname), None] => UrlPatternInit(
               protocol: r.protocol,
               username: r.username,
               password: r.password,
-              hostname: r.hostname,
+              hostname: Some(hostname),
               port: Some(""),
               pathname: r.pathname,
               search: r.search,
               hash: r.hash,
               baseURL: r.baseURL,
-            )
-          } else {
-            produce r
+            ),
+            _ => r,
           }
 
           produce Ok(r2)
