@@ -1271,13 +1271,20 @@ export function posixPrograms(ono: String): Int {
     expected: 42,
     fail: withStorageHeapLimit,
   )
+  let withModuleCheckRuntime = posixProgramAtExpected(
+    ono: ono,
+    name: "module_check_runtime",
+    source: "tests/build_programs/module_check_runtime.ono",
+    expected: 42,
+    fail: withArcRuntime,
+  )
   let withArcHeapLimit = posixProgramAtExpectedWithHeap(
     ono: ono,
     name: "arc_runtime_probe",
     source: "tests/build_programs/arc_runtime_probe.ono",
     maximumHeapBytes: "63",
     expected: 134,
-    fail: withArcRuntime,
+    fail: withModuleCheckRuntime,
   )
   let withArcDeepRelease = posixProgramAtExpectedWithStack(
     ono: ono,

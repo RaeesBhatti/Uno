@@ -109,11 +109,15 @@ function stagesEqual(left: String, right: String): Pred {
     cmd: "cmp",
     args: ["-s", left + "/main.ll", right + "/main.ll"],
   )
+  let companion = lib.runExit(
+    cmd: "cmp",
+    args: ["-s", left + "/main.extern.c", right + "/main.extern.c"],
+  )
   let bin = lib.runExit(
     cmd: "cmp",
     args: ["-s", left + "/main", right + "/main"],
   )
-  return if (ir == 0 && bin == 0) { produce Yes } else { produce No }
+  return if (ir == 0 && companion == 0 && bin == 0) { produce Yes } else { produce No }
 }
 
 function finishBootstrap(root: String, compiler: String): Int {
