@@ -150,9 +150,11 @@ function cmdRun(args: List<String>): Int {
   }
 }
 
-/// Run a POSIX binary, relay captured stdout/stderr, return its exit code.
+/// Run a POSIX binary with the caller's standard streams and return its exit
+/// code. Long-running scripts must not enter the bounded-capture polling path:
+/// it delays output and performs work for the entire child lifetime.
 function execProgram(bin: String, args: List<String>): Int {
-  return match process.runLegacy(cmd: bin, args: args) {
+  return match process.runInheritLegacy(cmd: bin, args: args) {
     Err(e) => {
       io.eprint(message: "error: exec " + bin + ": " + e.message)
       produce 2
@@ -162,45 +164,7 @@ function execProgram(bin: String, args: List<String>): Int {
       errors: errors,
       operation: "ono.execProgram",
     ),
-    Ok(RunResult(exitCode, stdout, stderr)) => relayExit(
-      stdout: stdout,
-      stderr: stderr,
-      code: exitCode,
-    ),
-  }
-}
-
-function relayExit(stdout: String, stderr: String, code: Int): Int {
-  // write/ewrite: no extra trailing newline (child already framed its output).
-  let outCode = maybeWrite(s: stdout, err: No)
-  if (outCode != 0) {
-    return outCode
-  } else {
-    let errCode = maybeWrite(s: stderr, err: Yes)
-    if (errCode != 0) {
-      return errCode
-    } else {
-      return code
-    }
-  }
-}
-
-function maybeWrite(s: String, err: Pred): Int {
-  if (string.length(of: s) == 0) {
-    return 0
-  } else {
-    let result = if (err == Yes) {
-      produce io.ewrite(message: s)
-    } else {
-      produce io.write(message: s)
-    }
-    return match result {
-      Ok(_) => 0,
-      Err(failure) => {
-        io.eprint(message: "error: output: " + failure.message)
-        produce 2
-      },
-    }
+    Ok(RunResult(exitCode, _, _)) => exitCode,
   }
 }
 
