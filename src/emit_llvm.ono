@@ -173,7 +173,41 @@ import { type LoadedModule, LoadedModule } from "file:./modules.ono"
 type Alias = Alias(name: String, prefix: String)
 type FnSig = FnSig(mangled: String, params: List<String>)
 type Local = Local(name: String, slot: String)
-type InternedStr = InternedStr(text: String, id: Int)
+type InternedStr =
+  | InternedString(text: String, id: Int, limit: Int)
+  /// Marks the first ID owned by one isolated emission job. New entries are
+  /// prepended before this marker; the shared interner tail remains borrowed.
+  | InternedStringRange(nextId: Int, limit: Int)
+
+type DeclEmitJob = DeclEmitJob(
+  decl: Decl,
+  prefix: String,
+  aliases: List<Alias>,
+  entryPath: String,
+  modPath: String,
+  overridden: List<String>,
+  sigs: List<FnSig>,
+  selectedMain: String,
+  stringFrom: Int,
+  stringTo: Int,
+)
+
+type DeclEmitOutcome = DeclEmitted(
+  code: String,
+  strings: List<InternedStr>,
+  pendingFunctions: String,
+)
+
+type DeclEmitJobs = DeclEmitJobs(jobs: List<DeclEmitJob>, nextStringId: Int)
+
+extern "rt:compiler/module_check" {
+  function availableProcessors as emitAvailableProcessors(unused: Int): Result<Int, Int>
+  function run as runDeclEmitBatch(
+    jobs: List<DeclEmitJob>,
+    operation: (DeclEmitJob) => DeclEmitOutcome,
+    lanes: Int,
+  ): Result<List<DeclEmitOutcome>, Int>
+}
 type EmitMeta = EmitMeta(
   tmp: Int,
   strs: List<InternedStr>,
@@ -350,6 +384,7 @@ let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, _, deferredFunc
     + "%OnoArcListCache = type { i64, i64 }\n"
     + "@ono_arc_live_objects = private global i64 0\n"
     + "@.str.arc.alloc = private unnamed_addr constant [33 x i8] c\"ARC allocation failed or invalid\\00\"\n\n"
+    + "@.str.type_env.layout = private unnamed_addr constant [32 x i8] c\"invalid compiler TypeEnv layout\\00\"\n\n"
     + "@.str.operator.invalid = private unnamed_addr constant [31 x i8] c\"invalid operator operand types\\00\"\n"
     + "@.str.arc.named = private unnamed_addr constant [9 x i8] c\"ArcProbe\\00\"\n"
     + "@.str.arc.other = private unnamed_addr constant [11 x i8] c\"OtherProbe\\00\"\n"
@@ -392,6 +427,7 @@ let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, _, deferredFunc
     + "@.ono.arc.empty.bytes = private unnamed_addr constant [1 x i8] zeroinitializer\n"
     + "@.ono.arc.empty.string = private constant %OnoArcString { %OnoObjectHeader { i64 -1, i64 2, i64 0 }, i64 0, i64 5, i64 3, i64 0, %OnoVal zeroinitializer, ptr @.ono.arc.empty.bytes, ptr null, i64 32, i64 0, ptr null }\n\n"
     + decls + "\n"
+    + runtimeModuleCheckDeclarations(seed: 0)
     + runtimeCoreDefinitions(seed: 0)
     + runtimeOwnedStorageDefinitions(seed: 0)
     + runtimeArcDefinitions(seed: 0)
@@ -428,7 +464,236 @@ export function emitPosixExternAdapters(mods: List<LoadedModule>): String {
     + "void ono_owned_storage_claim_slot(void *, int64_t);\n"
     + "void ono_owned_storage_take_slot(void *, int64_t);\n"
     + "void ono_owned_storage_require_empty(void *);\n\n"
+    + emitModuleCheckRuntime(seed: 0)
+    + emitLlvmUnitRuntime(seed: 0)
     + emitPosixExternModules(mods: mods, allMods: mods, acc: "")
+}
+
+/// Private native executor used only by the self-hosted compiler's finite
+/// module-check batch. The caller's thread participates; N lanes therefore
+/// require only N-1 pthreads. Jobs and the unary operation stay owned by the
+/// synchronous caller until every worker has joined.
+function emitModuleCheckRuntime(seed: Int): String {
+  if (seed < 0) {
+    return ""
+  }
+  return "#include <pthread.h>\n#include <stdatomic.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+    + "#include <unistd.h>\n#include <limits.h>\n\n"
+    + "void ono_arc_retain(OnoVal);\n"
+    + "OnoVal ono_list_get(OnoVal, int64_t);\n"
+    + "int64_t ono_list_len(OnoVal);\n"
+    + "OnoVal ono_apply1(OnoVal, OnoVal);\n"
+    + "OnoVal ono_v_list(OnoVal *, int64_t);\n\n"
+    + "typedef struct OnoModuleCheckBatch {\n"
+    + "  OnoVal jobs;\n  OnoVal operation;\n  int64_t count;\n"
+    + "  _Atomic int64_t next;\n"
+    + "  OnoVal *outcomes;\n} OnoModuleCheckBatch;\n\n"
+    + "static void ono_module_check_report(const char *operation, int code) {\n"
+    + "  dprintf(STDERR_FILENO, \"ono module checks: %s failed with code %d\\n\", operation, code);\n"
+    + "}\n\n"
+    + "static OnoVal ono_module_check_error(const char *operation, int code) {\n"
+    + "  ono_module_check_report(operation, code);\n"
+    + "  return ono_v_err(ono_v_int((int64_t)code));\n"
+    + "}\n\n"
+    + "static void ono_module_check_join_fatal(int code) {\n"
+    + "  ono_module_check_report(\"pthread_join\", code);\n"
+    + "  _Exit(70);\n}\n\n"
+    + "static void *ono_module_check_worker(void *opaque) {\n"
+    + "  OnoModuleCheckBatch *batch = (OnoModuleCheckBatch *)opaque;\n"
+    + "  for (;;) {\n"
+    + "    int64_t index = atomic_fetch_add_explicit(&batch->next, 1, memory_order_relaxed);\n"
+    + "    if (index >= batch->count) return NULL;\n"
+    + "    OnoVal job = ono_list_get(batch->jobs, index);\n"
+    + "    OnoVal outcome = ono_apply1(batch->operation, job);\n"
+    + "    ono_arc_release(job);\n"
+    + "    batch->outcomes[index] = outcome;\n"
+    + "  }\n}\n\n"
+    + "static int ono_module_check_stack_size(size_t *bytes) {\n"
+    + "  const char *configured = getenv(\"ONO_STACK_SIZE\");\n"
+    + "  if (configured == NULL || configured[0] == '\\0') {\n"
+    + "    *bytes = (size_t)67108864;\n    return 0;\n  }\n"
+    + "  errno = 0;\n  char *end = NULL;\n"
+    + "  unsigned long long parsed = strtoull(configured, &end, 10);\n"
+    + "  if (errno != 0) return errno;\n"
+    + "  if (end == configured || *end != '\\0' || parsed == 0 || parsed > (unsigned long long)SIZE_MAX) return EINVAL;\n"
+    + "  *bytes = (size_t)parsed;\n  return 0;\n}\n\n"
+    + "OnoVal ono_module_check_available_processors(OnoVal unused) {\n"
+    + "  (void)unused;\n  errno = 0;\n"
+    + "  long count = sysconf(_SC_NPROCESSORS_ONLN);\n"
+    + "  if (count < 1) { ono_module_check_report(\"sysconf(_SC_NPROCESSORS_ONLN); using one lane\", errno == 0 ? EINVAL : errno); count = 1; }\n"
+    + "  return ono_v_ok(ono_v_int((int64_t)count));\n}\n\n"
+    + "OnoVal ono_module_check_run(OnoVal jobs, OnoVal operation, OnoVal requested_lanes) {\n"
+    + "  int64_t count = ono_list_len(jobs);\n"
+    + "  int64_t lanes = ono_as_int(requested_lanes);\n"
+    + "  if (lanes < 1) return ono_module_check_error(\"invalid lane count\", EINVAL);\n"
+    + "  if (count == 0) {\n"
+    + "    OnoVal empty = ono_v_list(NULL, 0);\n"
+    + "    OnoVal result = ono_v_ok(empty);\n"
+    + "    ono_arc_release(empty);\n    return result;\n  }\n"
+    + "  if (lanes > count) lanes = count;\n"
+    + "  if ((uint64_t)count > SIZE_MAX / sizeof(OnoVal)) return ono_module_check_error(\"outcome allocation size\", EOVERFLOW);\n"
+    + "  OnoVal *outcomes = (OnoVal *)calloc((size_t)count, sizeof(OnoVal));\n"
+    + "  if (outcomes == NULL) return ono_module_check_error(\"outcome allocation\", ENOMEM);\n"
+    + "  int64_t worker_count = lanes - 1;\n"
+    + "  pthread_t *threads = NULL;\n"
+    + "  if (worker_count > 0) {\n"
+    + "    if ((uint64_t)worker_count > SIZE_MAX / sizeof(pthread_t)) { free(outcomes); return ono_module_check_error(\"thread allocation size\", EOVERFLOW); }\n"
+    + "    threads = (pthread_t *)calloc((size_t)worker_count, sizeof(pthread_t));\n"
+    + "    if (threads == NULL) { free(outcomes); return ono_module_check_error(\"thread allocation\", ENOMEM); }\n"
+    + "  }\n"
+    + "  OnoModuleCheckBatch batch = { .jobs = jobs, .operation = operation, .count = count, .next = 0, .outcomes = outcomes };\n"
+    + "  pthread_attr_t attributes;\n"
+    + "  int status = pthread_attr_init(&attributes);\n"
+    + "  if (status != 0) { free(threads); free(outcomes); return ono_module_check_error(\"pthread_attr_init\", status); }\n"
+    + "  size_t stack_size = 0;\n"
+    + "  status = ono_module_check_stack_size(&stack_size);\n"
+    + "  if (status == 0) status = pthread_attr_setstacksize(&attributes, stack_size);\n"
+    + "  if (status != 0) {\n"
+    + "    int destroyed = pthread_attr_destroy(&attributes);\n"
+    + "    if (destroyed != 0) ono_module_check_report(\"pthread_attr_destroy\", destroyed);\n"
+    + "    free(threads); free(outcomes); return ono_module_check_error(\"worker stack configuration\", status);\n  }\n"
+    + "  int64_t created = 0;\n"
+    + "  for (; created < worker_count; created += 1) {\n"
+    + "    status = pthread_create(&threads[created], &attributes, ono_module_check_worker, &batch);\n"
+    + "    if (status != 0) break;\n  }\n"
+    + "  if (status != 0) {\n"
+    + "    ono_module_check_report(\"pthread_create reduced parallelism\", status);\n"
+    + "    status = 0;\n  }\n"
+    + "  (void)ono_module_check_worker(&batch);\n"
+    + "  for (int64_t index = 0; index < created; index += 1) {\n"
+    + "    int joined = pthread_join(threads[index], NULL);\n"
+    + "    if (joined != 0) ono_module_check_join_fatal(joined);\n  }\n"
+    + "  int destroyed = pthread_attr_destroy(&attributes);\n"
+    + "  free(threads);\n"
+    + "  if (destroyed != 0) {\n"
+    + "    for (int64_t index = 0; index < count; index += 1) ono_arc_release(outcomes[index]);\n"
+    + "    free(outcomes);\n"
+    + "    return ono_module_check_error(\"pthread_attr_destroy\", destroyed);\n  }\n"
+    + "  OnoVal values = ono_v_list(outcomes, count);\n"
+    + "  for (int64_t index = 0; index < count; index += 1) ono_arc_release(outcomes[index]);\n"
+    + "  free(outcomes);\n"
+    + "  OnoVal result = ono_v_ok(values);\n"
+    + "  ono_arc_release(values);\n  return result;\n}\n\n"
+}
+
+/// Stream the compiler's verified generated IR into independently optimizable
+/// units. This parser intentionally recognizes only emitProgram's exact shape:
+/// one-line `define` headers and top-level closing braces on their own lines.
+function emitLlvmUnitRuntime(seed: Int): String {
+  if (seed < 0) {
+    return ""
+  }
+  return "typedef struct OnoLlvmFunctionSpan {\n"
+    + "  size_t definition_from;\n  size_t signature_to;\n  size_t definition_to;\n"
+    + "  int64_t unit;\n} OnoLlvmFunctionSpan;\n\n"
+    + "static size_t ono_llvm_units_find(const unsigned char *source, size_t length, const char *needle, size_t needle_length, size_t from) {\n"
+    + "  if (needle_length == 0) return from <= length ? from : SIZE_MAX;\n"
+    + "  if (from > length || needle_length > length - from) return SIZE_MAX;\n"
+    + "  size_t final = length - needle_length;\n"
+    + "  for (size_t at = from; at <= final; at += 1) {\n"
+    + "    if (source[at] == (unsigned char)needle[0] && memcmp(source + at, needle, needle_length) == 0) return at;\n"
+    + "  }\n  return SIZE_MAX;\n}\n\n"
+    + "static int ono_llvm_units_write(FILE *output, const void *bytes, size_t length) {\n"
+    + "  return length == 0 || fwrite(bytes, 1, length, output) == length ? 0 : (errno == 0 ? EIO : errno);\n"
+    + "}\n\n"
+    + "static int ono_llvm_units_write_shared(FILE *output, const unsigned char *source, size_t from, size_t to) {\n"
+    + "  static const char needle[] = \"= private \";\n"
+    + "  static const char replacement[] = \"= linkonce_odr \";\n"
+    + "  size_t cursor = from;\n"
+    + "  while (cursor < to) {\n"
+    + "    size_t newline = ono_llvm_units_find(source, to, \"\\n\", 1, cursor);\n"
+    + "    size_t next = newline == SIZE_MAX ? to : newline + 1;\n"
+    + "    size_t found = source[cursor] == '@' ? ono_llvm_units_find(source, next, needle, sizeof(needle) - 1, cursor) : SIZE_MAX;\n"
+    + "    int code = 0;\n"
+    + "    if (found == SIZE_MAX) {\n"
+    + "      code = ono_llvm_units_write(output, source + cursor, next - cursor);\n"
+    + "    } else {\n"
+    + "      code = ono_llvm_units_write(output, source + cursor, found - cursor);\n"
+    + "      if (code == 0) code = ono_llvm_units_write(output, replacement, sizeof(replacement) - 1);\n"
+    + "      if (code == 0) code = ono_llvm_units_write(output, source + found + sizeof(needle) - 1, next - found - sizeof(needle) + 1);\n"
+    + "    }\n"
+    + "    if (code != 0) return code;\n  cursor = next;\n"
+    + "  }\n  return 0;\n}\n\n"
+    + "static OnoVal ono_llvm_units_error(const char *operation, const char *path, int code) {\n"
+    + "  dprintf(STDERR_FILENO, \"ono LLVM partition: %s `%s` failed with code %d\\n\", operation, path, code);\n"
+    + "  return ono_v_err(ono_v_int((int64_t)code));\n"
+    + "}\n\n"
+    + "OnoVal ono_llvm_units_split(OnoVal input_path_value, OnoVal output_directory_value, OnoVal unit_count_value) {\n"
+    + "  const char *input_path = ono_as_cstr(input_path_value);\n"
+    + "  const char *output_directory = ono_as_cstr(output_directory_value);\n"
+    + "  int64_t unit_count = ono_as_int(unit_count_value);\n"
+    + "  if (unit_count < 2 || (uint64_t)unit_count > SIZE_MAX / sizeof(size_t)) return ono_llvm_units_error(\"invalid unit count\", input_path, EINVAL);\n"
+    + "  FILE *input = fopen(input_path, \"rb\");\n"
+    + "  if (input == NULL) return ono_llvm_units_error(\"open input\", input_path, errno);\n"
+    + "  if (fseek(input, 0, SEEK_END) != 0) { int code = errno == 0 ? EIO : errno; fclose(input); return ono_llvm_units_error(\"seek input\", input_path, code); }\n"
+    + "  long measured = ftell(input);\n"
+    + "  if (measured < 0) { int code = errno == 0 ? EIO : errno; fclose(input); return ono_llvm_units_error(\"measure input\", input_path, code); }\n"
+    + "  if (fseek(input, 0, SEEK_SET) != 0) { int code = errno == 0 ? EIO : errno; fclose(input); return ono_llvm_units_error(\"rewind input\", input_path, code); }\n"
+    + "  size_t source_length = (size_t)measured;\n"
+    + "  if (source_length == SIZE_MAX) { fclose(input); return ono_llvm_units_error(\"input size\", input_path, EOVERFLOW); }\n"
+    + "  unsigned char *source = (unsigned char *)malloc(source_length + 1);\n"
+    + "  if (source == NULL) { fclose(input); return ono_llvm_units_error(\"allocate input\", input_path, ENOMEM); }\n"
+    + "  if (fread(source, 1, source_length, input) != source_length) { int code = errno == 0 ? EIO : errno; free(source); fclose(input); return ono_llvm_units_error(\"read input\", input_path, code); }\n"
+    + "  if (fclose(input) != 0) { int code = errno == 0 ? EIO : errno; free(source); return ono_llvm_units_error(\"close input\", input_path, code); }\n"
+    + "  source[source_length] = 0;\n"
+    + "  size_t capacity = 1024;\n  size_t function_count = 0;\n"
+    + "  OnoLlvmFunctionSpan *functions = (OnoLlvmFunctionSpan *)malloc(capacity * sizeof(OnoLlvmFunctionSpan));\n"
+    + "  if (functions == NULL) { free(source); return ono_llvm_units_error(\"allocate function spans\", input_path, ENOMEM); }\n"
+    + "  size_t cursor = 0;\n"
+    + "  for (;;) {\n"
+    + "    size_t marker = ono_llvm_units_find(source, source_length, \"\\ndefine \", 8, cursor);\n"
+    + "    if (marker == SIZE_MAX) break;\n"
+    + "    size_t definition_from = marker + 1;\n"
+    + "    size_t signature_to = ono_llvm_units_find(source, source_length, \"{\\n\", 2, definition_from + 7);\n"
+    + "    size_t close_at = signature_to == SIZE_MAX ? SIZE_MAX : ono_llvm_units_find(source, source_length, \"\\n}\\n\", 3, signature_to + 2);\n"
+    + "    if (signature_to == SIZE_MAX || close_at == SIZE_MAX) { free(functions); free(source); return ono_llvm_units_error(\"parse generated function\", input_path, EINVAL); }\n"
+    + "    if (function_count == capacity) {\n"
+    + "      if (capacity > SIZE_MAX / 2 || capacity * 2 > SIZE_MAX / sizeof(OnoLlvmFunctionSpan)) { free(functions); free(source); return ono_llvm_units_error(\"grow function spans\", input_path, EOVERFLOW); }\n"
+    + "      capacity *= 2;\n"
+    + "      OnoLlvmFunctionSpan *grown = (OnoLlvmFunctionSpan *)realloc(functions, capacity * sizeof(OnoLlvmFunctionSpan));\n"
+    + "      if (grown == NULL) { free(functions); free(source); return ono_llvm_units_error(\"grow function spans\", input_path, ENOMEM); }\n"
+    + "      functions = grown;\n    }\n"
+    + "    functions[function_count].definition_from = definition_from;\n"
+    + "    functions[function_count].signature_to = signature_to;\n"
+    + "    functions[function_count].definition_to = close_at + 3;\n"
+    + "    functions[function_count].unit = 0;\n"
+    + "    function_count += 1;\n  cursor = close_at + 3;\n  }\n"
+    + "  if (function_count < (size_t)unit_count) { free(functions); free(source); return ono_llvm_units_error(\"function count below unit count\", input_path, EINVAL); }\n"
+    + "  size_t *loads = (size_t *)calloc((size_t)unit_count, sizeof(size_t));\n"
+    + "  if (loads == NULL) { free(functions); free(source); return ono_llvm_units_error(\"allocate unit loads\", input_path, ENOMEM); }\n"
+    + "  for (size_t index = 0; index < function_count; index += 1) {\n"
+    + "    int64_t selected = 0;\n"
+    + "    for (int64_t unit = 1; unit < unit_count; unit += 1) if (loads[unit] < loads[selected]) selected = unit;\n"
+    + "    functions[index].unit = selected;\n"
+    + "    loads[selected] += functions[index].definition_to - functions[index].definition_from;\n  }\n"
+    + "  free(loads);\n"
+    + "  size_t directory_length = strlen(output_directory);\n"
+    + "  if (directory_length > SIZE_MAX - 40) { free(functions); free(source); return ono_llvm_units_error(\"output path size\", output_directory, EOVERFLOW); }\n"
+    + "  char *unit_path = (char *)malloc(directory_length + 40);\n"
+    + "  if (unit_path == NULL) { free(functions); free(source); return ono_llvm_units_error(\"allocate output path\", output_directory, ENOMEM); }\n"
+    + "  for (int64_t unit = 0; unit < unit_count; unit += 1) {\n"
+    + "    int printed = snprintf(unit_path, directory_length + 40, \"%s/unit-%lld.ll\", output_directory, (long long)unit);\n"
+    + "    if (printed < 0 || (size_t)printed >= directory_length + 40) { free(unit_path); free(functions); free(source); return ono_llvm_units_error(\"format output path\", output_directory, EOVERFLOW); }\n"
+    + "    FILE *output = fopen(unit_path, \"wb\");\n"
+    + "    if (output == NULL) { int code = errno; OnoVal error = ono_llvm_units_error(\"open output\", unit_path, code); free(unit_path); free(functions); free(source); return error; }\n"
+    + "    int code = 0;\n  size_t common_from = 0;\n"
+    + "    for (size_t index = 0; index < function_count && code == 0; index += 1) {\n"
+    + "      code = ono_llvm_units_write_shared(output, source, common_from, functions[index].definition_from);\n"
+    + "      common_from = functions[index].definition_to;\n    }\n"
+    + "    if (code == 0) code = ono_llvm_units_write_shared(output, source, common_from, source_length);\n"
+    + "    if (code == 0) code = ono_llvm_units_write(output, \"\\n\", 1);\n"
+    + "    for (size_t index = 0; index < function_count && code == 0; index += 1) if (functions[index].unit != unit) {\n"
+    + "      code = ono_llvm_units_write(output, \"declare \", 8);\n"
+    + "      if (code == 0) code = ono_llvm_units_write(output, source + functions[index].definition_from + 7, functions[index].signature_to - functions[index].definition_from - 7);\n"
+    + "      if (code == 0) code = ono_llvm_units_write(output, \"\\n\", 1);\n    }\n"
+    + "    if (code == 0) code = ono_llvm_units_write(output, \"\\n\", 1);\n"
+    + "    for (size_t index = 0; index < function_count && code == 0; index += 1) if (functions[index].unit == unit) {\n"
+    + "      code = ono_llvm_units_write(output, source + functions[index].definition_from, functions[index].definition_to - functions[index].definition_from);\n    }\n"
+    + "    if (fclose(output) != 0 && code == 0) code = errno == 0 ? EIO : errno;\n"
+    + "    if (code != 0) { OnoVal error = ono_llvm_units_error(\"write output\", unit_path, code); free(unit_path); free(functions); free(source); return error; }\n"
+    + "  }\n"
+    + "  free(unit_path);\n  free(functions);\n  free(source);\n"
+    + "  return ono_v_ok(ono_v_int(unit_count));\n}\n\n"
 }
 
 function emitPosixExternModules(
@@ -3306,6 +3571,17 @@ function runtimeDecls(seed: Int): String {
   }
 }
 
+/// Implemented by the focused POSIX companion translation unit so pthread_t
+/// and pthread_attr_t remain host-header-defined rather than guessed in LLVM.
+function runtimeModuleCheckDeclarations(seed: Int): String {
+  if (seed < 0) {
+    return ""
+  }
+  return "declare %OnoVal @ono_module_check_available_processors(%OnoVal)\n"
+    + "declare %OnoVal @ono_module_check_run(%OnoVal, %OnoVal, %OnoVal)\n"
+    + "declare %OnoVal @ono_llvm_units_split(%OnoVal, %OnoVal, %OnoVal)\n\n"
+}
+
 /// Scalar values are a backend ABI, so their implementation belongs in the
 /// generated LLVM module rather than in the handwritten host runtime.
 function runtimeCoreDefinitions(seed: Int): String {
@@ -3357,6 +3633,72 @@ function runtimeCoreDefinitions(seed: Int): String {
       + "define %OnoVal @ono_string_first_utf8_byte(%OnoVal %value) {\nentry:\n  %length = call i64 @ono_string_len(%OnoVal %value)\n  %empty = icmp eq i64 %length, 0\n  br i1 %empty, label %none, label %some\nsome:\n  %bytes = call ptr @ono_as_bytes(%OnoVal %value)\n  %byte = load i8, ptr %bytes, align 1\n  %unsigned = zext i8 %byte to i64\n  %present = call %OnoVal @ono_v_int(i64 %unsigned)\n  ret %OnoVal %present\nnone:\n  %missing = call %OnoVal @ono_v_int(i64 -1)\n  ret %OnoVal %missing\n}\n\n"
       + "define i64 @ono_string_byte_offset_for_codepoint(%OnoVal %value, i64 %requested) {\nentry:\n  %negative = icmp slt i64 %requested, 0\n  %wanted_nonnegative = select i1 %negative, i64 0, i64 %requested\n  %byte_length = call i64 @ono_string_len(%OnoVal %value)\n  %empty = icmp eq i64 %byte_length, 0\n  br i1 %empty, label %return_empty, label %cached\nreturn_empty:\n  ret i64 0\ncached:\n  %cache = call ptr @ono_arc_string_index_cache(%OnoVal %value)\n  %count_ptr = getelementptr %OnoArcStringCache, ptr %cache, i64 0, i32 1\n  %count = load i64, ptr %count_ptr, align 8\n  %past_count = icmp ugt i64 %wanted_nonnegative, %count\n  %wanted = select i1 %past_count, i64 %count, i64 %wanted_nonnegative\n  %checkpoint_index = udiv i64 %wanted, 32\n  %base_index = mul nuw i64 %checkpoint_index, 32\n  %checkpoints = getelementptr %OnoArcStringCache, ptr %cache, i64 1\n  %checkpoint_ptr = getelementptr i64, ptr %checkpoints, i64 %checkpoint_index\n  %base_offset = load i64, ptr %checkpoint_ptr, align 8\n  %bytes = call ptr @ono_as_bytes(%OnoVal %value)\n  br label %loop\nloop:\n  %at = phi i64 [ %base_offset, %cached ], [ %next_at, %advance ]\n  %index = phi i64 [ %base_index, %cached ], [ %next_index, %advance ]\n  %reached_index = icmp eq i64 %index, %wanted\n  %reached_end = icmp eq i64 %at, %byte_length\n  %done = or i1 %reached_index, %reached_end\n  br i1 %done, label %finish, label %read\nread:\n  %address = getelementptr i8, ptr %bytes, i64 %at\n  %byte = load i8, ptr %address, align 1\n  %ascii = icmp ult i8 %byte, -128\n  %two = icmp ult i8 %byte, -32\n  %three = icmp ult i8 %byte, -16\n  %wide = select i1 %three, i64 3, i64 4\n  %multibyte = select i1 %two, i64 2, i64 %wide\n  %width = select i1 %ascii, i64 1, i64 %multibyte\n  %advanced = add nuw i64 %at, %width\n  %past_end = icmp ugt i64 %advanced, %byte_length\n  %next_at = select i1 %past_end, i64 %byte_length, i64 %advanced\n  %next_index = add nuw i64 %index, 1\n  br label %advance\nadvance:\n  br label %loop\nfinish:\n  ret i64 %at\n}\n\n"
       + "define %OnoVal @ono_string_codepoint_slice(%OnoVal %value, %OnoVal %from_value, %OnoVal %to_value) {\nentry:\n  %raw_from = call i64 @ono_as_int(%OnoVal %from_value)\n  %raw_to = call i64 @ono_as_int(%OnoVal %to_value)\n  %from_negative = icmp slt i64 %raw_from, 0\n  %from = select i1 %from_negative, i64 0, i64 %raw_from\n  %to_before = icmp slt i64 %raw_to, %from\n  %to = select i1 %to_before, i64 %from, i64 %raw_to\n  %start = call i64 @ono_string_byte_offset_for_codepoint(%OnoVal %value, i64 %from)\n  %end = call i64 @ono_string_byte_offset_for_codepoint(%OnoVal %value, i64 %to)\n  %length = sub nuw i64 %end, %start\n  %bytes = call ptr @ono_as_bytes(%OnoVal %value)\n  %begin = getelementptr i8, ptr %bytes, i64 %start\n  %single = icmp eq i64 %length, 1\n  br i1 %single, label %single_byte, label %allocate\nsingle_byte:\n  %byte = load i8, ptr %begin, align 1\n  %ascii = icmp ult i8 %byte, -128\n  br i1 %ascii, label %ascii_lookup, label %allocate\nascii_lookup:\n  %ascii_index = zext i8 %byte to i64\n  %cache_slot = getelementptr [128 x ptr], ptr @ono_ascii_string_cache, i64 0, i64 %ascii_index\n  %cached = load atomic ptr, ptr %cache_slot acquire, align 8\n  %cache_missing = icmp eq ptr %cached, null\n  br i1 %cache_missing, label %ascii_create, label %ascii_existing\nascii_existing:\n  %existing_payload = ptrtoint ptr %cached to i64\n  %existing_tagged = insertvalue %OnoVal zeroinitializer, i64 13, 0\n  %existing_value = insertvalue %OnoVal %existing_tagged, i64 %existing_payload, 1\n  call void @ono_arc_retain(%OnoVal %existing_value)\n  ret %OnoVal %existing_value\nascii_create:\n  %candidate = call %OnoVal @ono_v_str(ptr %begin, i64 1)\n  %candidate_payload = extractvalue %OnoVal %candidate, 1\n  %candidate_header = inttoptr i64 %candidate_payload to ptr\n  %published_pair = cmpxchg ptr %cache_slot, ptr null, ptr %candidate_header acq_rel acquire\n  %prior = extractvalue { ptr, i1 } %published_pair, 0\n  %published = extractvalue { ptr, i1 } %published_pair, 1\n  br i1 %published, label %ascii_published, label %ascii_lost\nascii_published:\n  call void @ono_arc_retain(%OnoVal %candidate)\n  ret %OnoVal %candidate\nascii_lost:\n  call void @ono_arc_release(%OnoVal %candidate)\n  %prior_payload = ptrtoint ptr %prior to i64\n  %prior_tagged = insertvalue %OnoVal zeroinitializer, i64 13, 0\n  %prior_value = insertvalue %OnoVal %prior_tagged, i64 %prior_payload, 1\n  call void @ono_arc_retain(%OnoVal %prior_value)\n  ret %OnoVal %prior_value\nallocate:\n  %result = call %OnoVal @ono_v_str(ptr %begin, i64 %length)\n  ret %OnoVal %result\n}\n\n"
+      // TypeEnv binding buckets are compiler-private prepend lists. Traverse
+      // their immutable nodes without managed pattern projection: callers keep
+      // `binds` alive for the complete synchronous lookup.
+      + "define %OnoVal @ono_type_env_find(%OnoVal %binds, %OnoVal %name) {\nentry:\n"
+      + "  %count = call i64 @ono_arc_list_length(%OnoVal %binds)\n"
+      + "  br label %loop\nloop:\n"
+      + "  %current = phi %OnoVal [ %binds, %entry ], [ %base, %advance ]\n"
+      + "  %remaining = phi i64 [ %count, %entry ], [ %next_remaining, %advance ]\n"
+      + "  %done = icmp eq i64 %remaining, 0\n"
+      + "  br i1 %done, label %absent, label %node\nnode:\n"
+      + "  %tag = extractvalue %OnoVal %current, 0\n"
+      + "  %low_tag = and i64 %tag, 255\n"
+      + "  %tag_valid = icmp eq i64 %low_tag, 14\n"
+      + "  br i1 %tag_valid, label %list, label %failed\nlist:\n"
+      + "  %payload = extractvalue %OnoVal %current, 1\n"
+      + "  %header = inttoptr i64 %payload to ptr\n"
+      + "  %kind_ptr = getelementptr %OnoArcList, ptr %header, i64 0, i32 1\n"
+      + "  %kind = load i64, ptr %kind_ptr, align 8\n"
+      + "  %prepend = icmp eq i64 %kind, 1\n"
+      + "  br i1 %prepend, label %compare, label %failed\ncompare:\n"
+      + "  %item_ptr = getelementptr %OnoArcList, ptr %header, i64 0, i32 4\n"
+      + "  %binding = load %OnoVal, ptr %item_ptr, align 8\n"
+      + "  %binding_tag = extractvalue %OnoVal %binding, 0\n"
+      + "  %binding_low_tag = and i64 %binding_tag, 255\n"
+      + "  %binding_managed = icmp eq i64 %binding_low_tag, 13\n"
+      + "  br i1 %binding_managed, label %binding_object, label %failed\nbinding_object:\n"
+      + "  %binding_payload = extractvalue %OnoVal %binding, 1\n"
+      + "  %binding_header = inttoptr i64 %binding_payload to ptr\n"
+      + "  %binding_kind_ptr = getelementptr %OnoObjectHeader, ptr %binding_header, i64 0, i32 1\n"
+      + "  %binding_kind = load i64, ptr %binding_kind_ptr, align 8\n"
+      + "  %binding_named = icmp eq i64 %binding_kind, 4\n"
+      + "  br i1 %binding_named, label %binding_shape, label %failed\nbinding_shape:\n"
+      + "  %binding_count_ptr = getelementptr %OnoArcNamed, ptr %binding_header, i64 0, i32 2\n"
+      + "  %binding_count = load i64, ptr %binding_count_ptr, align 8\n"
+      + "  %binding_shape_valid = icmp eq i64 %binding_count, 4\n"
+      + "  br i1 %binding_shape_valid, label %binding_fields, label %failed\nbinding_fields:\n"
+      + "  %binding_children = getelementptr %OnoArcNamed, ptr %binding_header, i64 1\n"
+      + "  %binding_name = load %OnoVal, ptr %binding_children, align 8\n"
+      + "  %binding_name_length = call i64 @ono_string_len(%OnoVal %binding_name)\n"
+      + "  %wanted_name_length = call i64 @ono_string_len(%OnoVal %name)\n"
+      + "  %same_length = icmp eq i64 %binding_name_length, %wanted_name_length\n"
+      + "  br i1 %same_length, label %compare_bytes, label %advance\ncompare_bytes:\n"
+      + "  %binding_name_bytes = call ptr @ono_as_bytes(%OnoVal %binding_name)\n"
+      + "  %wanted_name_bytes = call ptr @ono_as_bytes(%OnoVal %name)\n"
+      + "  %order = call i32 @memcmp(ptr %binding_name_bytes, ptr %wanted_name_bytes, i64 %binding_name_length)\n"
+      + "  %equal = icmp eq i32 %order, 0\n"
+      + "  br i1 %equal, label %found, label %advance\nadvance:\n"
+      + "  %base_ptr = getelementptr %OnoArcList, ptr %header, i64 0, i32 3\n"
+      + "  %base = load %OnoVal, ptr %base_ptr, align 8\n"
+      + "  %next_remaining = sub nuw i64 %remaining, 1\n"
+      + "  br label %loop\nfound:\n  ret %OnoVal %binding\n"
+      + "absent:\n  ret %OnoVal zeroinitializer\n"
+      + "failed:\n  call void @ono_panic(ptr @.str.type_env.layout)\n  unreachable\n}\n\n"
+      + "define %OnoVal @ono_type_env_lookup_field(%OnoVal %binds, %OnoVal %name, i64 %index, %OnoVal %fallback) {\nentry:\n"
+      + "  %binding = call %OnoVal @ono_type_env_find(%OnoVal %binds, %OnoVal %name)\n"
+      + "  %tag = extractvalue %OnoVal %binding, 0\n"
+      + "  %found = icmp ne i64 %tag, 0\n"
+      + "  br i1 %found, label %project, label %missing\nproject:\n"
+      + "  %value = call %OnoVal @ono_arc_named_project(%OnoVal %binding, i64 %index)\n"
+      + "  ret %OnoVal %value\nmissing:\n"
+      + "  call void @ono_arc_retain(%OnoVal %fallback)\n"
+      + "  ret %OnoVal %fallback\n}\n\n"
+      + "define %OnoVal @ono_type_env_lookup_ty(%OnoVal %binds, %OnoVal %name, %OnoVal %fallback) {\nentry:\n  %value = call %OnoVal @ono_type_env_lookup_field(%OnoVal %binds, %OnoVal %name, i64 1, %OnoVal %fallback)\n  ret %OnoVal %value\n}\n\n"
+      + "define %OnoVal @ono_type_env_lookup_known(%OnoVal %binds, %OnoVal %name, %OnoVal %fallback) {\nentry:\n  %value = call %OnoVal @ono_type_env_lookup_field(%OnoVal %binds, %OnoVal %name, i64 2, %OnoVal %fallback)\n  ret %OnoVal %value\n}\n\n"
+      + "define %OnoVal @ono_type_env_lookup_undetermined(%OnoVal %binds, %OnoVal %name, %OnoVal %fallback) {\nentry:\n  %value = call %OnoVal @ono_type_env_lookup_field(%OnoVal %binds, %OnoVal %name, i64 3, %OnoVal %fallback)\n  ret %OnoVal %value\n}\n\n"
+      + "define %OnoVal @ono_type_env_has(%OnoVal %binds, %OnoVal %name) {\nentry:\n  %binding = call %OnoVal @ono_type_env_find(%OnoVal %binds, %OnoVal %name)\n  %tag = extractvalue %OnoVal %binding, 0\n  %found = icmp ne i64 %tag, 0\n  %result = call %OnoVal @ono_v_bool(i1 %found)\n  ret %OnoVal %result\n}\n\n"
       + "define %OnoVal @ono_list_length(%OnoVal %value) {\nentry:\n  %length = call i64 @ono_list_len(%OnoVal %value)\n  %tagged = insertvalue %OnoVal zeroinitializer, i64 1, 0\n  %result = insertvalue %OnoVal %tagged, i64 %length, 1\n  ret %OnoVal %result\n}\n\n"
       + "define %OnoVal @ono_bytes_empty() {\nentry:\n  %result = call %OnoVal @ono_v_str(ptr null, i64 0)\n  ret %OnoVal %result\n}\n\n"
       + "define %OnoVal @ono_bytes_from_utf8(%OnoVal %value) {\nentry:\n  %header = call ptr @ono_arc_string_header(%OnoVal %value)\n  call void @ono_arc_retain(%OnoVal %value)\n  ret %OnoVal %value\n}\n\n"
@@ -7597,12 +7939,18 @@ function emitStrConsts(strs: List<InternedStr>): String {
 function emitStrConstsGo(strs: List<InternedStr>, builder: =Builder): =Builder {
   return match list.head(of: strs) {
     None => builder,
-    Some(entry) => {
+    Some(InternedStringRange(nextId: _, limit: _)) => {
       let rest = match list.tail(of: strs) {
         None => [],
         Some(xs) => xs,
       }
-      let InternedStr(s, id) = entry
+      produce emitStrConstsGo(strs: rest, builder: builder)
+    },
+    Some(InternedString(text: s, id: id, limit: _)) => {
+      let rest = match list.tail(of: strs) {
+        None => [],
+        Some(xs) => xs,
+      }
       // LLVM array size is UTF-8 bytes + NUL (must match host emit.rs).
       let blen = string.utf8ByteLength(of: s)
       let n = match blen + 1 {
@@ -7674,12 +8022,27 @@ function internStr(st: =EmitSt, s: String): =EmitSt {
   } else {
     let nextId = match list.head(of: strs) {
       None => 0,
-      Some(InternedStr(_, id)) => match id + 1 { Ok(value) => value, Err(_) => id },
+      Some(InternedStringRange(nextId: value, limit: _)) => value,
+      Some(InternedString(text: _, id: id, limit: _)) => match id + 1 {
+        Ok(value) => value,
+        Err(_) => panic("LLVM string identifier overflow"),
+      },
+    }
+    let limit = match list.head(of: strs) {
+      None => 9007199254740990,
+      Some(InternedStringRange(nextId: _, limit: value)) => value,
+      Some(InternedString(text: _, id: _, limit: value)) => value,
+    }
+    if (!(nextId < limit)) {
+      return panic("LLVM declaration string range exhausted")
     }
     return packState(
       code: code,
       tmp: tmp,
-      strs: list.prepend(item: InternedStr(text: s, id: nextId), onto: strs),
+      strs: list.prepend(
+        item: InternedString(text: s, id: nextId, limit: limit),
+        onto: strs,
+      ),
       entryMain: entryMain,
       hasMain: hasMain,
       bound: bound,
@@ -7697,17 +8060,19 @@ function findStr(strs: List<InternedStr>, s: String): Int {
   // head/tail — avoid list-pattern match on long intern tables under LLVM.
   return match list.head(of: strs) {
     None => -1,
-    Some(InternedStr(text, id)) => if (text == s) {
-      produce id
-    } else {
+    Some(entry) => {
       let rest = match list.tail(of: strs) {
         None => [],
         Some(xs) => xs,
       }
-      produce findStr(
-        strs: rest,
-        s: s,
-      )
+      produce match entry {
+        InternedStringRange(nextId: _, limit: _) => findStr(strs: rest, s: s),
+        InternedString(text: text, id: id, limit: _) => if (text == s) {
+          produce id
+        } else {
+          produce findStr(strs: rest, s: s)
+        },
+      }
     },
   }
 }
@@ -8115,18 +8480,10 @@ function emitAllMods(
         None => [],
         Some(xs) => list.reverse(of: xs),
       }
-      let lowered = check.lowerModuleForCodegenWithImports(
-        module: m.module,
-        functions: modules.importedFunctionsFor(
-          imports: m.module.imports,
-          fromPath: m.path,
-          loaded: allMods,
-        ),
-      )
-      let prefix = manglePath(path: m.path)
-      let aliases = buildAliases(imports: lowered.imports, fromPath: m.path)
-      let overridden = posixImplementationNames(decls: lowered.decls, acc: [])
       // Emit rest first (deps), then this module.
+      // Lower only after the recursive dependency emission has returned. The
+      // previous order retained every lowered module on this recursion stack,
+      // making peak compiler memory proportional to the entire lowered graph.
       let =stRest = emitAllMods(
         mods: rest,
         allMods: allMods,
@@ -8136,6 +8493,17 @@ function emitAllMods(
       if (m.emitSource == No) {
         produce stRest
       } else {
+        let lowered = check.lowerModuleForCodegenWithImports(
+          module: m.module,
+          functions: modules.importedFunctionsFor(
+            imports: m.module.imports,
+            fromPath: m.path,
+            loaded: allMods,
+          ),
+        )
+        let prefix = manglePath(path: m.path)
+        let aliases = buildAliases(imports: lowered.imports, fromPath: m.path)
+        let overridden = posixImplementationNames(decls: lowered.decls, acc: [])
         let importedExternTypes = modules.importedExternTypesFor(
           imports: m.module.imports,
           fromPath: m.path,
@@ -8150,7 +8518,7 @@ function emitAllMods(
         // Pre-register all function param labels so forward/cross-ref labeled
         // calls reorder correctly (bodies still emit in source order).
         let =st1b = registerFnSigs(decls: lowered.decls, prefix: prefix, st: st1)
-        let =st2 = emitDecls(
+        let =st2 = emitDeclsAdaptive(
           decls: lowered.decls,
           prefix: prefix,
           aliases: aliases,
@@ -8629,6 +8997,309 @@ function emitDecls(
         st: st0,
       )
     },
+  }
+}
+
+/// Each declaration receives a private builder, temporary namespace, lexical
+/// state, lambda buffer, and string-ID range. The only shared inputs are
+/// immutable AST/signature/alias lists. Ordered outcomes reconstruct exactly
+/// one deterministic module stream after all pthreads have joined.
+function emitDeclsAdaptive(
+  decls: List<Decl>,
+  prefix: String,
+  aliases: List<Alias>,
+  entryPath: String,
+  modPath: String,
+  overridden: List<String>,
+  st: =EmitSt,
+): =EmitSt {
+  let count = match list.length(of: decls) {
+    Ok(value) => value,
+    Err(_) => panic("LLVM declaration emission count overflow"),
+  }
+  let =selected = selectModuleMainBeforeEmission(
+    decls: decls,
+    prefix: prefix,
+    entryPath: entryPath,
+    modPath: modPath,
+    st: st,
+  )
+  if (count < 8) {
+    return emitDecls(
+      decls: decls,
+      prefix: prefix,
+      aliases: aliases,
+      entryPath: entryPath,
+      modPath: modPath,
+      overridden: overridden,
+      st: selected,
+    )
+  }
+  return match emitAvailableProcessors(unused: 0) {
+    Err(_) => emitDecls(
+      decls: decls,
+      prefix: prefix,
+      aliases: aliases,
+      entryPath: entryPath,
+      modPath: modPath,
+      overridden: overridden,
+      st: selected,
+    ),
+    Ok(processors) => {
+      let lanes = if (processors < count) { produce processors } else { produce count }
+      if (lanes < 2) {
+        produce emitDecls(
+          decls: decls,
+          prefix: prefix,
+          aliases: aliases,
+          entryPath: entryPath,
+          modPath: modPath,
+          overridden: overridden,
+          st: selected,
+        )
+      } else {
+        let EmitSt(=selectedCode, selectedMeta) = selected
+        let firstStringId = nextDeclStringRange(strs: selectedMeta.strs)
+        let DeclEmitJobs(jobs, _) = buildDeclEmitJobs(
+          decls: decls,
+          prefix: prefix,
+          aliases: aliases,
+          entryPath: entryPath,
+          modPath: modPath,
+          overridden: overridden,
+          sigs: selectedMeta.sigs,
+          selectedMain: selectedMeta.entryMain,
+          nextStringId: firstStringId,
+        )
+        produce match runDeclEmitBatch(
+          jobs: jobs,
+          operation: emitDeclJob,
+          lanes: lanes,
+        ) {
+          Err(_) => emitDecls(
+            decls: decls,
+            prefix: prefix,
+            aliases: aliases,
+            entryPath: entryPath,
+            modPath: modPath,
+            overridden: overridden,
+            st: EmitSt(code: selectedCode, meta: selectedMeta),
+          ),
+          Ok(outcomes) => {
+            let outcomeCount = match list.length(of: outcomes) {
+              Ok(value) => value,
+              Err(_) => panic("LLVM emission outcome count overflow"),
+            }
+            if (outcomeCount != count) {
+              textBuilder.discard(builder: selectedCode)
+              produce panic("LLVM emission worker returned an incomplete batch")
+            } else {
+              let =selectedState = EmitSt(code: selectedCode, meta: selectedMeta)
+              produce appendDeclEmitOutcomes(outcomes: outcomes, st: selectedState)
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+function selectModuleMainBeforeEmission(
+  decls: List<Decl>,
+  prefix: String,
+  entryPath: String,
+  modPath: String,
+  st: =EmitSt,
+): =EmitSt {
+  if (moduleDeclaresMain(decls: decls) == No) {
+    return st
+  }
+  let EmitSt(=code, meta) = st
+  let current = meta.entryMain
+  let =viewed = EmitSt(code: code, meta: meta)
+  if (modPath == entryPath || current == "") {
+    return selectEntryMain(st: viewed, mangled: prefix + "_ono_main")
+  }
+  return viewed
+}
+
+function moduleDeclaresMain(decls: List<Decl>): Pred {
+  return match decls {
+    [] => No,
+    [decl, ...rest] => match decl {
+      DFunction(name: "main", generics: _, params: _, ret: _, body: _, exported: _, isAsync: _, span: _) => Yes,
+      _ => moduleDeclaresMain(decls: rest),
+    },
+  }
+}
+
+function nextDeclStringRange(strs: List<InternedStr>): Int {
+  let maximum = maximumInternedStringId(strs: strs, found: -1)
+  return match maximum + 1000000 {
+    Ok(value) => value,
+    Err(_) => panic("LLVM declaration string range overflow"),
+  }
+}
+
+function maximumInternedStringId(strs: List<InternedStr>, found: Int): Int {
+  return match strs {
+    [] => found,
+    [entry, ...rest] => match entry {
+      InternedStringRange(nextId: _, limit: _) => maximumInternedStringId(
+        strs: rest,
+        found: found,
+      ),
+      InternedString(text: _, id: id, limit: _) => maximumInternedStringId(
+        strs: rest,
+        found: if (id > found) { produce id } else { produce found },
+      ),
+    },
+  }
+}
+
+function buildDeclEmitJobs(
+  decls: List<Decl>,
+  prefix: String,
+  aliases: List<Alias>,
+  entryPath: String,
+  modPath: String,
+  overridden: List<String>,
+  sigs: List<FnSig>,
+  selectedMain: String,
+  nextStringId: Int,
+): DeclEmitJobs {
+  return match decls {
+    [] => DeclEmitJobs(jobs: [], nextStringId: nextStringId),
+    [decl, ...rest] => {
+      let stringTo = match nextStringId + 1000000 {
+        Ok(value) => value,
+        Err(_) => panic("LLVM declaration string range overflow"),
+      }
+      let DeclEmitJobs(restJobs, finalStringId) = buildDeclEmitJobs(
+        decls: rest,
+        prefix: prefix,
+        aliases: aliases,
+        entryPath: entryPath,
+        modPath: modPath,
+        overridden: overridden,
+        sigs: sigs,
+        selectedMain: selectedMain,
+        nextStringId: stringTo,
+      )
+      produce DeclEmitJobs(
+        jobs: list.prepend(
+          item: DeclEmitJob(
+            decl: decl,
+            prefix: prefix,
+            aliases: aliases,
+            entryPath: entryPath,
+            modPath: modPath,
+            overridden: overridden,
+            sigs: sigs,
+            selectedMain: selectedMain,
+            stringFrom: nextStringId,
+            stringTo: stringTo,
+          ),
+          onto: restJobs,
+        ),
+        nextStringId: finalStringId,
+      )
+    },
+  }
+}
+
+function emitDeclJob(job: DeclEmitJob): DeclEmitOutcome {
+  let DeclEmitJob(
+    decl, prefix, aliases, entryPath, modPath, overridden, sigs,
+    selectedMain, stringFrom, stringTo,
+  ) = job
+  if (!(stringFrom < stringTo)) {
+    return panic("invalid LLVM declaration string range")
+  }
+  let =initial = packState(
+    code: textBuilder.create(
+      maximumBytes: 9007199254740990,
+      firstAllocationBytes: 4096,
+    ),
+    tmp: 0,
+    strs: [InternedStringRange(nextId: stringFrom, limit: stringTo)],
+    entryMain: selectedMain,
+    hasMain: if (selectedMain == "") { produce No } else { produce Yes },
+    bound: [],
+    locals: [],
+    entryAt: -1,
+    entryAllocas: "",
+    fnDone: No,
+    sigs: sigs,
+    pendingFns: "",
+  )
+  let =emitted = emitDecl(
+    d: decl,
+    prefix: prefix,
+    aliases: aliases,
+    entryPath: entryPath,
+    modPath: modPath,
+    overridden: overridden,
+    st: initial,
+  )
+  let EmitSt(=code, meta) = emitted
+  return DeclEmitted(
+    code: textBuilder.finish(builder: code),
+    strings: declJobStrings(strs: meta.strs),
+    pendingFunctions: meta.pendingFns,
+  )
+}
+
+function declJobStrings(strs: List<InternedStr>): List<InternedStr> {
+  return match strs {
+    [] => panic("LLVM declaration string range marker missing"),
+    [entry, ...rest] => match entry {
+      InternedStringRange(nextId: _, limit: _) => [],
+      InternedString(text: _, id: _, limit: _) => list.prepend(
+        item: entry,
+        onto: declJobStrings(strs: rest),
+      ),
+    },
+  }
+}
+
+function appendDeclEmitOutcomes(
+  outcomes: List<DeclEmitOutcome>,
+  st: =EmitSt,
+): =EmitSt {
+  return match outcomes {
+    [] => st,
+    [DeclEmitted(code: emitted, strings: strings, pendingFunctions: pending), ...rest] => {
+      let EmitSt(=code, meta) = st
+      let =next = packState(
+        code: appendBuilder(builder: code, text: emitted),
+        tmp: meta.tmp,
+        strs: prependInternedStrings(values: strings, onto: meta.strs),
+        entryMain: meta.entryMain,
+        hasMain: meta.hasMain,
+        bound: meta.bound,
+        locals: meta.locals,
+        entryAt: meta.entryAt,
+        entryAllocas: meta.entryAllocas,
+        fnDone: meta.fnDone,
+        sigs: meta.sigs,
+        pendingFns: meta.pendingFns + pending,
+      )
+      produce appendDeclEmitOutcomes(outcomes: rest, st: next)
+    },
+  }
+}
+
+function prependInternedStrings(
+  values: List<InternedStr>,
+  onto: List<InternedStr>,
+): List<InternedStr> {
+  return match values {
+    [] => onto,
+    [value, ...rest] => list.prepend(
+      item: value,
+      onto: prependInternedStrings(values: rest, onto: onto),
+    ),
   }
 }
 
@@ -9182,6 +9853,25 @@ function posixExternSymbol(path: String, foreign: String): String {
     return match foreign {
       "mainThreadCallback" => "ono_startup_main_thread_callback",
       "programExitCode" => "ono_startup_program_exit_code",
+      _ => "",
+    }
+  } else if (path == "rt:compiler/module_check") {
+    return match foreign {
+      "availableProcessors" => "ono_module_check_available_processors",
+      "run" => "ono_module_check_run",
+      _ => "",
+    }
+  } else if (path == "rt:compiler/type_env") {
+    return match foreign {
+      "lookupTy" => "ono_type_env_lookup_ty",
+      "lookupKnown" => "ono_type_env_lookup_known",
+      "lookupUndetermined" => "ono_type_env_lookup_undetermined",
+      "has" => "ono_type_env_has",
+      _ => "",
+    }
+  } else if (path == "rt:compiler/llvm_units") {
+    return match foreign {
+      "split" => "ono_llvm_units_split",
       _ => "",
     }
   } else if (path == "rt:compiler/identity") {
@@ -11624,7 +12314,13 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
   if (arity < 1 || arity > 3) {
     return emitBad(st: st)
   } else {
-    let adapter = "fnref." + rsIdent(name: mangled)
+    let EmitSt(=viewedCode, viewedMeta) = st
+    let =viewed = EmitSt(code: viewedCode, meta: viewedMeta)
+    // Sequential emission de-duplicates this adapter in one pending buffer.
+    // Parallel declarations have independent buffers, so their private range
+    // marker also provides a deterministic symbol namespace.
+    let adapter = "fnref" + declStringRangeNamespace(strs: viewedMeta.strs)
+      + "." + rsIdent(name: mangled)
     let definition = if (arity == 1) {
       produce "define %OnoVal @" + adapter + "(%OnoVal %env, %OnoVal %a0) {\nentry:\n"
         + "  %r = call %OnoVal @" + mangled + "(%OnoVal %a0)\n"
@@ -11638,7 +12334,7 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
         + "  %r = call %OnoVal @" + mangled + "(%OnoVal %a0, %OnoVal %a1, %OnoVal %a2)\n"
         + "  ret %OnoVal %r\n}\n\n"
     }
-    let =reserved = fresh(st: st)
+    let =reserved = fresh(st: viewed)
     let EmitSt(=reservedCode, reservedMeta) = reserved
     let EmitMeta(
       reservedTmp, reservedStrs, reservedEntryMain, reservedHasMain,
@@ -11675,6 +12371,17 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
         + util.intToString(n: arity) + ")\n",
     )
     return LlvmER(st: st2, val: out)
+  }
+}
+
+function declStringRangeNamespace(strs: List<InternedStr>): String {
+  return match strs {
+    [] => "",
+    [entry, ...rest] => match entry {
+      InternedStringRange(nextId: nextId, limit: _) => ".d"
+        + util.intToString(n: nextId),
+      InternedString(text: _, id: _, limit: _) => declStringRangeNamespace(strs: rest),
+    },
   }
 }
 

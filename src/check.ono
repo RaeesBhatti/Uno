@@ -249,11 +249,66 @@ type TypeBind = TypeBind(
   known: Known,
   undeterminedParam: Bool,
 )
+
+/// Type lookup dominates checker time in declaration-heavy modules. Keep each
+/// binding in exactly one name-derived bucket so lookup does not scan every
+/// declaration in the module. Bucketing, insertion, and lookup are private and
+/// share `typeBindBucket`, so a binding cannot be inserted into one partition
+/// and queried from another.
+type TypeBindBucket =
+  | SymbolTypeBinds
+  | AToITypeBinds
+  | JToRTypeBinds
+  | SToZTypeBinds
+
 type TypeEnv = TypeEnv(
-  binds: List<TypeBind>,
+  symbolBinds: List<TypeBind>,
+  aToIBinds: List<TypeBind>,
+  jToRBinds: List<TypeBind>,
+  sToZBinds: List<TypeBind>,
   shadowsInt: Bool,
   hasOperators: Bool,
 )
+
+/// One declaration-lowering job owns its declaration and borrows the immutable
+/// module environment. The native finite-batch runtime joins every worker
+/// before either value can leave scope.
+type CodegenLowerJob = CodegenLowerJob(decl: Decl, tenv: TypeEnv)
+
+extern "rt:compiler/module_check" {
+  function availableProcessors as codegenAvailableProcessors(unused: Int): Result<Int, Int>
+  function run as runCodegenLowerBatch(
+    jobs: List<CodegenLowerJob>,
+    operation: (CodegenLowerJob) => Decl,
+    lanes: Int,
+  ): Result<List<Decl>, Int>
+}
+
+/// Compiler-private lookup over the immutable prepend lists owned by TypeEnv.
+/// The native implementation borrows both arguments and returns a retained
+/// field value, matching an ordinary Ono projection without recursive ARC
+/// traffic for every skipped binding.
+extern "rt:compiler/type_env" {
+  function lookupTy as lookupTyBindNative(
+    binds: List<TypeBind>,
+    name: String,
+    fallback: Ty,
+  ): Ty
+  function lookupKnown as lookupKnownBindNative(
+    binds: List<TypeBind>,
+    name: String,
+    fallback: Known,
+  ): Known
+  function lookupUndetermined as lookupUndeterminedBindNative(
+    binds: List<TypeBind>,
+    name: String,
+    fallback: Bool,
+  ): Bool
+  function has as hasTyBindingNative(
+    binds: List<TypeBind>,
+    name: String,
+  ): Bool
+}
 
 export function checkModule(module: Module): CheckResult {
   return checkModuleWithImports(
@@ -520,10 +575,59 @@ export function lowerModuleForCodegenWithImports(
   functions: List<ImportedFunction>,
 ): Module {
   let tenv = moduleTypeEnv(module: module, functions: functions, subsets: [], externTypes: [])
+  let count = match list.length(of: module.decls) {
+    Ok(value) => value,
+    Err(_) => panic("codegen lowering declaration count overflow"),
+  }
+  // Thread setup is larger than the work in tiny modules. Large modules use
+  // one immutable environment across independent declaration jobs and receive
+  // their results in source order from the synchronous finite-batch runtime.
+  let loweredDecls = if (count < 8) {
+    produce lowerCodegenDecls(decls: module.decls, tenv: tenv)
+  } else {
+    produce match codegenAvailableProcessors(unused: 0) {
+      // The native boundary logs capacity failures. Lowering remains correct
+      // when the caller completes the same independent jobs sequentially.
+      Err(_) => lowerCodegenDecls(decls: module.decls, tenv: tenv),
+      Ok(processors) => {
+        let lanes = if (processors < count) { produce processors } else { produce count }
+        produce if (lanes < 2) {
+          produce lowerCodegenDecls(decls: module.decls, tenv: tenv)
+        } else {
+          produce match runCodegenLowerBatch(
+            jobs: codegenLowerJobs(decls: module.decls, tenv: tenv),
+            operation: lowerCodegenJob,
+            lanes: lanes,
+          ) {
+            Ok(decls) => decls,
+            Err(_) => lowerCodegenDecls(decls: module.decls, tenv: tenv),
+          }
+        }
+      },
+    }
+  }
   return Module(
     imports: module.imports,
-    decls: lowerCodegenDecls(decls: module.decls, tenv: tenv),
+    decls: loweredDecls,
   )
+}
+
+function codegenLowerJobs(
+  decls: List<Decl>,
+  tenv: TypeEnv,
+): List<CodegenLowerJob> {
+  return match decls {
+    [] => [],
+    [decl, ...rest] => list.prepend(
+      item: CodegenLowerJob(decl: decl, tenv: tenv),
+      onto: codegenLowerJobs(decls: rest, tenv: tenv),
+    ),
+  }
+}
+
+function lowerCodegenJob(job: CodegenLowerJob): Decl {
+  let CodegenLowerJob(decl, tenv) = job
+  return lowerCodegenDecl(decl: decl, tenv: tenv)
 }
 
 /// Return the checker-inferred type of the visible local binding at `offset`.
@@ -622,7 +726,14 @@ function moduleTypeEnv(
         tenv: bindImportTypes(
         imports: module.imports,
         tenv: preludeTypeEnv(
-          tenv: TypeEnv(binds: [], shadowsInt: false, hasOperators: false),
+          tenv: TypeEnv(
+            symbolBinds: [],
+            aToIBinds: [],
+            jToRBinds: [],
+            sToZBinds: [],
+            shadowsInt: false,
+            hasOperators: false,
+          ),
         ),
       ),
       ),
@@ -2665,18 +2776,12 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
       }
     },
     DLet(name: name, linear: _, ty: ty, value: value, exported: _, span: _) => match ty {
-      Some(t) => TypeEnv(
-        binds: list.prepend(
-          item: TypeBind(
-            name: name,
-            ty: teToTy(te: t),
-            known: KUnknown,
-            undeterminedParam: false,
-          ),
-          onto: tenv.binds,
-        ),
-        shadowsInt: tenv.shadowsInt,
-        hasOperators: tenv.hasOperators,
+      Some(t) => bindTyState(
+        tenv: tenv,
+        name: name,
+        ty: teToTy(te: t),
+        known: KUnknown,
+        undeterminedParam: false,
       ),
       None => bindTy(tenv: tenv, name: name, ty: synthExpr(e: value, tenv: tenv)),
     },
@@ -2747,7 +2852,10 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
     DType(name: typeName, linear: _, generics: generics, ctors: ctors, exported: _, span: _) => {
       let nominalBase = if (typeName == "Int") {
         produce TypeEnv(
-          binds: tenv.binds,
+          symbolBinds: tenv.symbolBinds,
+          aToIBinds: tenv.aToIBinds,
+          jToRBinds: tenv.jToRBinds,
+          sToZBinds: tenv.sToZBinds,
           shadowsInt: true,
           hasOperators: tenv.hasOperators,
         )
@@ -3966,7 +4074,11 @@ function synthRawCallCallee(
 }
 
 function lookupOldestFunctionTy(name: String, tenv: TypeEnv): Ty {
-  return lookupOldestFunctionTyBinds(binds: tenv.binds, name: name, found: THole)
+  return lookupOldestFunctionTyBinds(
+    binds: typeBindsForName(tenv: tenv, name: name),
+    name: name,
+    found: THole,
+  )
 }
 
 function lookupOldestFunctionTyBinds(
@@ -4271,62 +4383,70 @@ function tyName(t: Ty): String {
 }
 
 function lookupTy(tenv: TypeEnv, name: String): Ty {
-  return lookupTyBinds(binds: tenv.binds, name: name)
+  return lookupTyBinds(binds: typeBindsForName(tenv: tenv, name: name), name: name)
 }
 
 function lookupTyBinds(binds: List<TypeBind>, name: String): Ty {
-  return match binds {
-    [] => THole,
-    [b, ...rest] => if (b.name == name) {
-      produce b.ty
-    } else {
-      produce lookupTyBinds(binds: rest, name: name)
-    },
-  }
+  return lookupTyBindNative(binds: binds, name: name, fallback: THole)
 }
 
 function lookupKnown(tenv: TypeEnv, name: String): Known {
-  return lookupKnownBinds(binds: tenv.binds, name: name)
+  return lookupKnownBinds(binds: typeBindsForName(tenv: tenv, name: name), name: name)
 }
 
 function lookupKnownBinds(binds: List<TypeBind>, name: String): Known {
-  return match binds {
-    [] => KUnknown,
-    [b, ...rest] => if (b.name == name) {
-      produce b.known
-    } else {
-      produce lookupKnownBinds(binds: rest, name: name)
-    },
-  }
+  return lookupKnownBindNative(binds: binds, name: name, fallback: KUnknown)
 }
 
 function hasTyBinding(tenv: TypeEnv, name: String): Pred {
-  return hasTyBindingIn(binds: tenv.binds, name: name)
+  return hasTyBindingIn(binds: typeBindsForName(tenv: tenv, name: name), name: name)
 }
 
 function hasTyBindingIn(binds: List<TypeBind>, name: String): Pred {
-  return match binds {
-    [] => No,
-    [b, ...rest] => if (b.name == name) {
-      produce Yes
-    } else {
-      produce hasTyBindingIn(binds: rest, name: name)
-    },
-  }
+  return if (hasTyBindingNative(binds: binds, name: name)) { produce Yes } else { produce No }
 }
 
 function isUndeterminedParam(tenv: TypeEnv, name: String): Pred {
-  return isUndeterminedParamIn(binds: tenv.binds, name: name)
+  return isUndeterminedParamIn(
+    binds: typeBindsForName(tenv: tenv, name: name),
+    name: name,
+  )
+}
+
+function typeBindBucket(name: String): TypeBindBucket {
+  // These boundaries are one-byte ASCII letters, so lexicographic partitioning
+  // is determined entirely by the first UTF-8 byte. Reading it directly avoids
+  // running the portable collection-based string comparator on every lookup.
+  let first = string.firstUtf8Byte(of: name)
+  if (first < 97) {
+    return SymbolTypeBinds
+  } else if (first < 106) {
+    return AToITypeBinds
+  } else if (first < 115) {
+    return JToRTypeBinds
+  } else {
+    return SToZTypeBinds
+  }
+}
+
+function typeBindsForName(tenv: TypeEnv, name: String): List<TypeBind> {
+  return match typeBindBucket(name: name) {
+    SymbolTypeBinds => tenv.symbolBinds,
+    AToITypeBinds => tenv.aToIBinds,
+    JToRTypeBinds => tenv.jToRBinds,
+    SToZTypeBinds => tenv.sToZBinds,
+  }
 }
 
 function isUndeterminedParamIn(binds: List<TypeBind>, name: String): Pred {
-  return match binds {
-    [] => No,
-    [b, ...rest] => if (b.name == name) {
-      produce if (b.undeterminedParam) { produce Yes } else { produce No }
-    } else {
-      produce isUndeterminedParamIn(binds: rest, name: name)
-    },
+  return if (lookupUndeterminedBindNative(
+    binds: binds,
+    name: name,
+    fallback: false,
+  )) {
+    produce Yes
+  } else {
+    produce No
   }
 }
 
@@ -4336,26 +4456,72 @@ function bindTy(tenv: TypeEnv, name: String, ty: Ty): TypeEnv {
 
 function markHasOperators(tenv: TypeEnv): TypeEnv {
   return TypeEnv(
-    binds: tenv.binds,
+    symbolBinds: tenv.symbolBinds,
+    aToIBinds: tenv.aToIBinds,
+    jToRBinds: tenv.jToRBinds,
+    sToZBinds: tenv.sToZBinds,
     shadowsInt: tenv.shadowsInt,
     hasOperators: true,
   )
 }
 
 function bindTyKnown(tenv: TypeEnv, name: String, ty: Ty, known: Known): TypeEnv {
-  return TypeEnv(
-    binds: list.prepend(
-      item: TypeBind(
-        name: name,
-        ty: ty,
-        known: known,
-        undeterminedParam: false,
-      ),
-      onto: tenv.binds,
-    ),
-    shadowsInt: tenv.shadowsInt,
-    hasOperators: tenv.hasOperators,
+  return bindTyState(
+    tenv: tenv,
+    name: name,
+    ty: ty,
+    known: known,
+    undeterminedParam: false,
   )
+}
+
+function bindTyState(
+  tenv: TypeEnv,
+  name: String,
+  ty: Ty,
+  known: Known,
+  undeterminedParam: Bool,
+): TypeEnv {
+  let binding = TypeBind(
+    name: name,
+    ty: ty,
+    known: known,
+    undeterminedParam: undeterminedParam,
+  )
+  return match typeBindBucket(name: name) {
+    SymbolTypeBinds => TypeEnv(
+      symbolBinds: list.prepend(item: binding, onto: tenv.symbolBinds),
+      aToIBinds: tenv.aToIBinds,
+      jToRBinds: tenv.jToRBinds,
+      sToZBinds: tenv.sToZBinds,
+      shadowsInt: tenv.shadowsInt,
+      hasOperators: tenv.hasOperators,
+    ),
+    AToITypeBinds => TypeEnv(
+      symbolBinds: tenv.symbolBinds,
+      aToIBinds: list.prepend(item: binding, onto: tenv.aToIBinds),
+      jToRBinds: tenv.jToRBinds,
+      sToZBinds: tenv.sToZBinds,
+      shadowsInt: tenv.shadowsInt,
+      hasOperators: tenv.hasOperators,
+    ),
+    JToRTypeBinds => TypeEnv(
+      symbolBinds: tenv.symbolBinds,
+      aToIBinds: tenv.aToIBinds,
+      jToRBinds: list.prepend(item: binding, onto: tenv.jToRBinds),
+      sToZBinds: tenv.sToZBinds,
+      shadowsInt: tenv.shadowsInt,
+      hasOperators: tenv.hasOperators,
+    ),
+    SToZTypeBinds => TypeEnv(
+      symbolBinds: tenv.symbolBinds,
+      aToIBinds: tenv.aToIBinds,
+      jToRBinds: tenv.jToRBinds,
+      sToZBinds: list.prepend(item: binding, onto: tenv.sToZBinds),
+      shadowsInt: tenv.shadowsInt,
+      hasOperators: tenv.hasOperators,
+    ),
+  }
 }
 
 function bindParamTys(params: List<Param>, tenv: TypeEnv): TypeEnv {
@@ -4397,18 +4563,12 @@ function bindParamTysAgainst(
           TEHole => expectedTy,
           _ => teToTy(te: param.ty),
         }
-        let next = TypeEnv(
-          binds: list.prepend(
-            item: TypeBind(
-              name: param.name,
-              ty: contextualTy,
-              known: KUnknown,
-              undeterminedParam: match contextualTy { THole => true, _ => false },
-            ),
-            onto: tenv.binds,
-          ),
-          shadowsInt: tenv.shadowsInt,
-          hasOperators: tenv.hasOperators,
+        let next = bindTyState(
+          tenv: tenv,
+          name: param.name,
+          ty: contextualTy,
+          known: KUnknown,
+          undeterminedParam: match contextualTy { THole => true, _ => false },
         )
         produce bindParamTysAgainst(
           params: paramRest,
@@ -4421,18 +4581,12 @@ function bindParamTysAgainst(
 }
 
 function bindParamTy(tenv: TypeEnv, param: Param): TypeEnv {
-  return TypeEnv(
-    binds: list.prepend(
-      item: TypeBind(
-        name: param.name,
-        ty: teToTyInEnv(te: param.ty, tenv: tenv),
-        known: KUnknown,
-        undeterminedParam: match param.ty { TEHole => true, _ => false },
-      ),
-      onto: tenv.binds,
-    ),
-    shadowsInt: tenv.shadowsInt,
-    hasOperators: tenv.hasOperators,
+  return bindTyState(
+    tenv: tenv,
+    name: param.name,
+    ty: teToTyInEnv(te: param.ty, tenv: tenv),
+    known: KUnknown,
+    undeterminedParam: match param.ty { TEHole => true, _ => false },
   )
 }
 
@@ -15146,7 +15300,7 @@ function constructorMatchesType(name: String, ty: Ty, tenv: TypeEnv): Pred {
   return match lookupConstructorForType(
     name: name,
     ty: ty,
-    binds: tenv.binds,
+    binds: typeBindsForName(tenv: tenv, name: name),
   ) {
     THole => No,
     _ => Yes,
@@ -15201,7 +15355,7 @@ function constructorPayloadTypes(name: String, ty: Ty, tenv: TypeEnv): List<Ty> 
     return match lookupConstructorForType(
       name: name,
       ty: ty,
-      binds: tenv.binds,
+      binds: typeBindsForName(tenv: tenv, name: name),
     ) {
       TFun(labels: _, params: params, ret: ret) => {
         let inferred = inferTypeVariables(

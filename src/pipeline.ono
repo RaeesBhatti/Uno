@@ -94,6 +94,37 @@ import {
   CtorShape,
 } from "file:./ast.ono"
 
+type LlvmUnit = LlvmUnit(directory: String, index: Int)
+
+type LlvmCompileJob = LlvmCompileJob(clang: String, unit: LlvmUnit)
+
+type LlvmCompileOutcome =
+  | LlvmCompiled
+  | LlvmCompileRejected(unitFile: String, report: String)
+
+type LlvmBackendCapacityError = LlvmBackendCapacityError(code: Int)
+
+type LlvmCompileCommandError = LlvmCompileCommandError(message: String)
+
+/// Compiler-private finite batch. This is the same bounded synchronous runtime
+/// used by module checking; only the job and outcome types differ.
+extern "rt:compiler/module_check" {
+  function availableProcessors as compilerAvailableProcessors(unused: Int): Result<Int, Int>
+  function run as runCompilerBatch(
+    jobs: List<LlvmCompileJob>,
+    operation: (LlvmCompileJob) => LlvmCompileOutcome,
+    lanes: Int,
+  ): Result<List<LlvmCompileOutcome>, Int>
+}
+
+extern "rt:compiler/llvm_units" {
+  function split as splitLlvmUnits(
+    inputFile: String,
+    outputDirectory: String,
+    unitCount: Int,
+  ): Result<Int, Int>
+}
+
 export type CheckReport = CheckReport(
   report: String,
   tokenCount: Int,
@@ -853,10 +884,11 @@ function emitLlvmGraph(
   }
 }
 
-/// Clang argv including `-target` from `ONO_TARGET_TRIPLE` (default arm64 Darwin).
-/// Must match `emit_llvm.hostTargetTriple` so IR triple and object arch agree.
-function clangLinkArgs(llFile: String, externCFile: String, binFile: String): List<String> {
-  let triple = match env.get(name: "ONO_TARGET_TRIPLE") {
+function clangTargetTriple(unused: Int): String {
+  if (unused < 0) {
+    return "arm64-apple-macosx14.0.0"
+  }
+  return match env.get(name: "ONO_TARGET_TRIPLE") {
     None => "arm64-apple-macosx14.0.0",
     Some(t) => if (string.length(of: t) > 0) {
       produce t
@@ -864,13 +896,18 @@ function clangLinkArgs(llFile: String, externCFile: String, binFile: String): Li
       produce "arm64-apple-macosx14.0.0"
     },
   }
+}
+
+/// Clang argv including `-target` from `ONO_TARGET_TRIPLE` (default arm64 Darwin).
+/// Must match `emit_llvm.hostTargetTriple` so IR triple and object arch agree.
+function clangLinkArgs(llFile: String, externCFile: String, binFile: String): List<String> {
   return [
     "-O2",
     "-DONO_OFFSET_LIST_VIEWS=1",
     "-ffunction-sections",
     "-fdata-sections",
     "-target",
-    triple,
+    clangTargetTriple(unused: 0),
     "-Wno-override-module",
     "-Wl,-dead_strip",
     "-o",
@@ -882,6 +919,81 @@ function clangLinkArgs(llFile: String, externCFile: String, binFile: String): Li
     "-lpthread",
     "-lm",
   ]
+}
+
+function clangCompileUnitArgs(unit: LlvmUnit): List<String> {
+  return [
+    "-O2",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-target",
+    clangTargetTriple(unused: 0),
+    "-Wno-override-module",
+    "-c",
+    "-o",
+    llvmUnitObjectFile(unit: unit),
+    llvmUnitIrFile(unit: unit),
+  ]
+}
+
+function llvmUnitIrFile(unit: LlvmUnit): String {
+  return unit.directory + "/unit-" + int.toString(of: unit.index) + ".ll"
+}
+
+function llvmUnitObjectFile(unit: LlvmUnit): String {
+  return unit.directory + "/unit-" + int.toString(of: unit.index) + ".o"
+}
+
+function prependObjectFiles(
+  units: List<LlvmUnit>,
+  onto: List<String>,
+): List<String> {
+  return match units {
+    [] => onto,
+    [unit, ...rest] => list.prepend(
+      item: llvmUnitObjectFile(unit: unit),
+      onto: prependObjectFiles(units: rest, onto: onto),
+    ),
+  }
+}
+
+function prependStrings(values: List<String>, onto: List<String>): List<String> {
+  return match values {
+    [] => onto,
+    [value, ...rest] => list.prepend(
+      item: value,
+      onto: prependStrings(values: rest, onto: onto),
+    ),
+  }
+}
+
+function clangObjectLinkArgs(
+  units: List<LlvmUnit>,
+  externCFile: String,
+  binFile: String,
+): List<String> {
+  return prependStrings(
+    values: [
+      // This link step also compiles the generated POSIX adapter/runtime C.
+      // Keep it optimized just like the single-unit clang path.
+      "-O2",
+      "-DONO_OFFSET_LIST_VIEWS=1",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-target",
+      clangTargetTriple(unused: 0),
+      "-Wl,-dead_strip",
+      "-o",
+      binFile,
+    ],
+    onto: prependObjectFiles(units: units, onto: [
+      externCFile,
+      "-I",
+      ".",
+      "-lpthread",
+      "-lm",
+    ]),
+  )
 }
 
 type LlvmOptResolution =
@@ -1072,6 +1184,329 @@ function verifyLlvmFile(llFile: String): Int {
   }
 }
 
+function llvmBackendUnitCount(body: String): Result<Int, LlvmBackendCapacityError> {
+  return match compilerAvailableProcessors(unused: 0) {
+    Err(code) => Err(LlvmBackendCapacityError(code: code)),
+    Ok(processors) => {
+      let bodyBytes = string.utf8ByteLength(of: body)
+      let rounded = match bodyBytes + 2097151 {
+        Ok(value) => value,
+        Err(_) => bodyBytes,
+      }
+      let bySize = match rounded / 2097152 {
+        Ok(value) => value,
+        Err(_) => 1,
+      }
+      let wanted = if (bySize < 1) { produce 1 } else { produce bySize }
+      produce Ok(if (wanted < processors) { produce wanted } else { produce processors })
+    },
+  }
+}
+
+function llvmCompileJobs(
+  units: List<LlvmUnit>,
+  clang: String,
+  reversed: List<LlvmCompileJob>,
+): List<LlvmCompileJob> {
+  return match units {
+    [] => list.reverse(of: reversed),
+    [unit, ...rest] => llvmCompileJobs(
+      units: rest,
+      clang: clang,
+      reversed: list.prepend(item: LlvmCompileJob(clang: clang, unit: unit), onto: reversed),
+    ),
+  }
+}
+
+function llvmUnitIdentities(
+  directory: String,
+  count: Int,
+  index: Int,
+  reversed: List<LlvmUnit>,
+): List<LlvmUnit> {
+  if (index >= count) {
+    return list.reverse(of: reversed)
+  }
+  return llvmUnitIdentities(
+    directory: directory,
+    count: count,
+    index: match index + 1 {
+      Ok(value) => value,
+      Err(_) => panic("LLVM unit index overflow"),
+    },
+    reversed: list.prepend(
+      item: LlvmUnit(directory: directory, index: index),
+      onto: reversed,
+    ),
+  )
+}
+
+function compileLlvmUnit(job: LlvmCompileJob): LlvmCompileOutcome {
+  let irFile = llvmUnitIrFile(unit: job.unit)
+  return match llvmCompileCommand(
+    clang: job.clang,
+    values: clangCompileUnitArgs(unit: job.unit),
+  ) {
+    Err(LlvmCompileCommandError(message)) => LlvmCompileRejected(
+      unitFile: irFile,
+      report: message,
+    ),
+    Ok(command) => match process.runTimeout(milliseconds: 300000) {
+      Err(error) => LlvmCompileRejected(unitFile: irFile, report: error.message),
+      Ok(timeout) => match process.outputLimit(bytes: 4194304) {
+        Err(error) => LlvmCompileRejected(unitFile: irFile, report: error.message),
+        Ok(limit) => match process.run(request: RunRequest(
+          command: command,
+          environment: InheritEnvironment,
+          workingDirectory: InheritWorkingDirectory,
+          input: RunClosedInput,
+          timeout: timeout,
+          stdoutLimit: limit,
+          stderrLimit: limit,
+        )) {
+          Err(error) => LlvmCompileRejected(
+            unitFile: irFile,
+            report: "clang spawn: " + error.message,
+          ),
+          Ok(BoundedCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+            process: child,
+            errors: errors,
+            operation: "pipeline.compileLlvmUnit",
+          ),
+          Ok(Completed(Capture(Exited(0), _, _))) => LlvmCompiled,
+          Ok(Completed(Capture(Exited(code), stdout, stderr))) => LlvmCompileRejected(
+            unitFile: irFile,
+            report: "clang exit " + int.toString(of: code)
+              + llvmCompileOutput(stdout: stdout, stderr: stderr),
+          ),
+          Ok(Completed(Capture(Signaled(signal), stdout, stderr))) => LlvmCompileRejected(
+            unitFile: irFile,
+            report: "clang signal " + int.toString(of: signal)
+              + llvmCompileOutput(stdout: stdout, stderr: stderr),
+          ),
+          Ok(CompletedWithCleanupErrors(capture, errors)) => LlvmCompileRejected(
+            unitFile: irFile,
+            report: "clang cleanup failed: " + inspect(errors)
+              + "; capture=" + inspect(capture),
+          ),
+          Ok(LimitExceeded(kind, stdout, stderr)) => LlvmCompileRejected(
+            unitFile: irFile,
+            report: "clang exceeded " + inspect(kind)
+              + llvmCompileOutput(stdout: stdout, stderr: stderr),
+          ),
+          Ok(LimitExceededWithCleanupErrors(kind, stdout, stderr, errors)) => LlvmCompileRejected(
+            unitFile: irFile,
+            report: "clang exceeded " + inspect(kind) + " and cleanup failed: "
+              + inspect(errors) + llvmCompileOutput(stdout: stdout, stderr: stderr),
+          ),
+        },
+      },
+    },
+  }
+}
+
+function llvmCompileCommand(
+  clang: String,
+  values: List<String>,
+): Result<Command, LlvmCompileCommandError> {
+  let program = if (string.contains(of: clang, substring: "/")) {
+    produce match posixPath.fromString(value: clang) {
+      Err(error) => Err(LlvmCompileCommandError(
+        message: "invalid clang path `" + clang + "`: " + error.message,
+      )),
+      Ok(path) => Ok(process.executable(path: path)),
+    }
+  } else {
+    produce match process.searchPath(name: clang) {
+      Err(error) => Err(LlvmCompileCommandError(
+        message: "invalid clang executable `" + clang + "`: " + error.message,
+      )),
+      Ok(found) => Ok(found),
+    }
+  }
+  return match program {
+    Err(error) => Err(error),
+    Ok(resolved) => match llvmCompileArguments(values: values, acc: []) {
+      Err(error) => Err(error),
+      Ok(arguments) => Ok(Command(program: resolved, arguments: arguments)),
+    },
+  }
+}
+
+function llvmCompileArguments(
+  values: List<String>,
+  acc: List<Argument>,
+): Result<List<Argument>, LlvmCompileCommandError> {
+  return match values {
+    [] => Ok(list.reverse(of: acc)),
+    [value, ...rest] => match process.argument(value: value) {
+      Err(error) => Err(LlvmCompileCommandError(
+        message: "invalid clang argument `" + value + "`: " + error.message,
+      )),
+      Ok(argument) => llvmCompileArguments(
+        values: rest,
+        acc: list.prepend(item: argument, onto: acc),
+      ),
+    },
+  }
+}
+
+function llvmCompileOutput(stdout: Bytes, stderr: Bytes): String {
+  return "; stdout=" + verifierOutput(contents: stdout)
+    + "; stderr=" + verifierOutput(contents: stderr)
+}
+
+function reportLlvmCompileOutcomes(
+  outcomes: List<LlvmCompileOutcome>,
+  failed: Pred,
+): Pred {
+  return match outcomes {
+    [] => failed,
+    [outcome, ...rest] => match outcome {
+      LlvmCompiled => reportLlvmCompileOutcomes(outcomes: rest, failed: failed),
+      LlvmCompileRejected(unitFile, report) => {
+        io.eprint(message: "error: LLVM unit `" + unitFile + "`: " + report)
+        produce reportLlvmCompileOutcomes(outcomes: rest, failed: Yes)
+      },
+    },
+  }
+}
+
+function compileLlvmJobsSequential(
+  jobs: List<LlvmCompileJob>,
+  reversed: List<LlvmCompileOutcome>,
+): List<LlvmCompileOutcome> {
+  return match jobs {
+    [] => list.reverse(of: reversed),
+    [job, ...rest] => compileLlvmJobsSequential(
+      jobs: rest,
+      reversed: list.prepend(item: compileLlvmUnit(job: job), onto: reversed),
+    ),
+  }
+}
+
+function runClangLink(
+  clang: String,
+  args: List<String>,
+  binFile: String,
+  outDir: String,
+  quiet: Pred,
+  operation: String,
+): Int {
+  let =run = process.runLegacy(cmd: clang, args: args)
+  return match run {
+    Err(error) => {
+      io.eprint(message: "error: clang spawn: " + error.message)
+      produce 2
+    },
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: operation,
+    ),
+    Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
+      if (quiet == No) {
+        io.print(message: binFile + ": POSIX binary")
+        io.print(message: "build: posix (llvm) → " + outDir)
+        produce 0
+      } else {
+        produce 0
+      }
+    } else {
+      io.eprint(message: stderr)
+      produce 2
+    },
+  }
+}
+
+function compilePartitionedLlvm(
+  clang: String,
+  llFile: String,
+  externCFile: String,
+  binFile: String,
+  outDir: String,
+  quiet: Pred,
+  unitCount: Int,
+): Int {
+  let objectDirectory = binFile + ".objects"
+  let made = ensureDir(dir: objectDirectory)
+  if (made != 0) {
+    return made
+  }
+  return match splitLlvmUnits(
+    inputFile: llFile,
+    outputDirectory: objectDirectory,
+    unitCount: unitCount,
+  ) {
+    Err(code) => {
+      io.eprint(
+        message: "error: LLVM partition runtime failed with POSIX code "
+          + int.toString(of: code),
+      )
+      produce 2
+    },
+    Ok(written) => if (written != unitCount) {
+      io.eprint(
+        message: "error: LLVM partition runtime wrote " + int.toString(of: written)
+          + " units; expected " + int.toString(of: unitCount),
+      )
+      produce 2
+    } else {
+      let units = llvmUnitIdentities(
+        directory: objectDirectory,
+        count: unitCount,
+        index: 0,
+        reversed: [],
+      )
+      let jobs = llvmCompileJobs(units: units, clang: clang, reversed: [])
+      produce match runCompilerBatch(
+        jobs: jobs,
+        operation: compileLlvmUnit,
+        lanes: unitCount,
+      ) {
+        Err(_) => if (reportLlvmCompileOutcomes(
+          outcomes: compileLlvmJobsSequential(jobs: jobs, reversed: []),
+          failed: No,
+        ) == Yes) {
+          produce 2
+        } else {
+          produce runClangLink(
+            clang: clang,
+            args: clangObjectLinkArgs(
+              units: units,
+              externCFile: externCFile,
+              binFile: binFile,
+            ),
+            binFile: binFile,
+            outDir: outDir,
+            quiet: quiet,
+            operation: "pipeline.compilePartitionedLlvm.link",
+          )
+        },
+        Ok(outcomes) => if (reportLlvmCompileOutcomes(
+          outcomes: outcomes,
+          failed: No,
+        ) == Yes) {
+          produce 2
+        } else {
+          produce runClangLink(
+            clang: clang,
+            args: clangObjectLinkArgs(
+              units: units,
+              externCFile: externCFile,
+              binFile: binFile,
+            ),
+            binFile: binFile,
+            outDir: outDir,
+            quiet: quiet,
+            operation: "pipeline.compilePartitionedLlvm.link",
+          )
+        },
+      }
+    },
+  }
+}
+
 function emitLlvmGraphWrite(
   llFile: String,
   externCFile: String,
@@ -1111,37 +1546,44 @@ function emitLlvmGraphWrite(
         io.eprint(message: "error: ONO_CLANG_BIN is set but empty")
         produce 2
       } else {
-      let =run = process.runLegacy(
-        cmd: clang,
-        args: clangLinkArgs(
-          llFile: llFile,
-          externCFile: externCFile,
-          binFile: binFile,
-        ),
-      )
-      produce match run {
-        Err(e) => {
-          io.eprint(message: "error: clang spawn: " + e.message)
-          produce 2
-        },
-        Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-          process: child,
-          errors: errors,
-          operation: "pipeline.emitLlvmGraphWrite.clang",
-        ),
-        Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
-          if (quiet == No) {
-            io.print(message: binFile + ": POSIX binary")
-            io.print(message: "build: posix (llvm) → " + outDir)
-            produce 0
+        produce match llvmBackendUnitCount(body: body) {
+          Err(LlvmBackendCapacityError(_)) => runClangLink(
+            clang: clang,
+            args: clangLinkArgs(
+              llFile: llFile,
+              externCFile: externCFile,
+              binFile: binFile,
+            ),
+            binFile: binFile,
+            outDir: outDir,
+            quiet: quiet,
+            operation: "pipeline.emitLlvmGraphWrite.clangSequentialFallback",
+          ),
+          Ok(unitCount) => if (unitCount < 2) {
+            produce runClangLink(
+              clang: clang,
+              args: clangLinkArgs(
+                llFile: llFile,
+                externCFile: externCFile,
+                binFile: binFile,
+              ),
+              binFile: binFile,
+              outDir: outDir,
+              quiet: quiet,
+              operation: "pipeline.emitLlvmGraphWrite.clang",
+            )
           } else {
-            produce 0
-          }
-        } else {
-          io.eprint(message: stderr)
-          produce 2
-        },
-      }
+            produce compilePartitionedLlvm(
+              clang: clang,
+              llFile: llFile,
+              externCFile: externCFile,
+              binFile: binFile,
+              outDir: outDir,
+              quiet: quiet,
+              unitCount: unitCount,
+            )
+          },
+        }
       }
       },
       }
@@ -1395,21 +1837,30 @@ function lspStatePut(
 ): LspState {
   let path = uriToPath(uri: uri)
   let without = lspStateRemove(state: state, uri: uri)
+  let analysis = lspAnalyzeSource(
+    path: if (path == "") { produce "buffer.ono" } else { produce path },
+    source: text,
+    workspace: without,
+  )
   let inserted = LspDocument(
     uri: uri,
     text: text,
     version: version,
-    analysis: lspAnalyzeSource(
-      path: if (path == "") { produce "buffer.ono" } else { produce path },
-      source: text,
-      workspace: without,
-    ),
+    analysis: analysis,
     rest: without,
   )
   return match without {
     LspEmpty => inserted,
-    LspDocument(uri: _, text: _, version: _, analysis: _, rest: _) =>
-      lspRefreshAnalyses(state: inserted, workspace: inserted),
+    // The changed document was analyzed above. Refresh only the other open
+    // documents against that new snapshot; re-running the head doubled edit
+    // latency and briefly retained two complete AST/check reports per change.
+    LspDocument(uri: _, text: _, version: _, analysis: _, rest: _) => LspDocument(
+      uri: uri,
+      text: text,
+      version: version,
+      analysis: analysis,
+      rest: lspRefreshAnalyses(state: without, workspace: inserted),
+    ),
   }
 }
 

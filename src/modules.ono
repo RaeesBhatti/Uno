@@ -64,6 +64,33 @@ export type LoadResult = LoadResult(
   diagnostics: List<String>,
 )
 
+/// A module check owns no mutable graph state. Every imported interface is
+/// resolved before execution, so the same job is valid on the caller or on a
+/// worker pthread without consulting a concurrently changing environment.
+type ModuleCheckJob = ModuleCheckJob(
+  loaded: LoadedModule,
+  functions: List<ImportedFunction>,
+  linearTypeNames: List<String>,
+  subsets: List<ImportedSubset>,
+  externTypes: List<ImportedExternType>,
+)
+
+type ModuleCheckOutcome =
+  | ModuleChecked
+  | ModuleRejected(report: String)
+
+/// Compiler-private finite batch. `run` is synchronous: jobs and operation
+/// remain borrowed until every pthread has joined, and the returned list has
+/// exactly one slot for every input job.
+extern "rt:compiler/module_check" {
+  function availableProcessors(unused: Int): Result<Int, Int>
+  function run(
+    jobs: List<ModuleCheckJob>,
+    operation: (ModuleCheckJob) => ModuleCheckOutcome,
+    lanes: Int,
+  ): Result<List<ModuleCheckOutcome>, Int>
+}
+
 /// Root-relative standard-library path. External projects set ONO_LIB to the
 /// compiler distribution's `lib` directory; repository builds use `lib`.
 export function libraryPath(relative: String): String {
@@ -97,15 +124,188 @@ export function loadGraph(entryPath: String): LoadResult {
     visiting: [],
     loaded: [],
     diags: [],
-    doCheck: Yes,
   )
   let graphErrors = graphDiagnostics(
     diagnostics: loaded.diagnostics,
     acc: [],
   )
   return match graphErrors {
-    [] => loaded,
+    [] => checkLoadedGraph(entryPath: entryPath, loaded: loaded),
     _ => LoadResult(modules: loaded.modules, diagnostics: graphErrors),
+  }
+}
+
+function checkLoadedGraph(entryPath: String, loaded: LoadResult): LoadResult {
+  let jobs = moduleCheckJobs(
+    entryPath: entryPath,
+    pending: loaded.modules,
+    allModules: loaded.modules,
+    acc: [],
+  )
+  let count = match list.length(of: jobs) {
+    Ok(value) => value,
+    Err(_) => panic("module check job count overflow"),
+  }
+  if (count < 2) {
+    return LoadResult(
+      modules: loaded.modules,
+      diagnostics: appendModuleCheckDiagnostics(
+        outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
+        diagnostics: loaded.diagnostics,
+      ),
+    )
+  }
+  return match availableProcessors(unused: 0) {
+    // The native boundary has already logged the actionable POSIX failure.
+    // Checking remains correct with one caller lane when optional capacity is
+    // unavailable.
+    Err(_) => LoadResult(
+      modules: loaded.modules,
+      diagnostics: appendModuleCheckDiagnostics(
+        outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
+        diagnostics: loaded.diagnostics,
+      ),
+    ),
+    Ok(processors) => {
+      let moduleLanes = if (processors < count) { produce processors } else { produce count }
+      if (moduleLanes < 2) {
+        produce LoadResult(
+          modules: loaded.modules,
+          diagnostics: appendModuleCheckDiagnostics(
+            outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
+            diagnostics: loaded.diagnostics,
+          ),
+        )
+      } else {
+        produce match run(
+          jobs: jobs,
+          operation: checkModuleJob,
+          lanes: moduleLanes,
+        ) {
+          Err(_) => LoadResult(
+            modules: loaded.modules,
+            diagnostics: appendModuleCheckDiagnostics(
+              outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
+              diagnostics: loaded.diagnostics,
+            ),
+          ),
+          Ok(outcomes) => LoadResult(
+            modules: loaded.modules,
+            diagnostics: appendModuleCheckDiagnostics(
+              outcomes: outcomes,
+              diagnostics: loaded.diagnostics,
+            ),
+          ),
+        }
+      }
+    },
+  }
+}
+
+function moduleCheckJobs(
+  entryPath: String,
+  pending: List<LoadedModule>,
+  allModules: List<LoadedModule>,
+  acc: List<ModuleCheckJob>,
+): List<ModuleCheckJob> {
+  return match pending {
+    [] => acc,
+    [loaded, ...rest] => {
+      let shouldCheck = if (loaded.emitSource == Yes || loaded.path == entryPath) {
+        produce depsAllExist(deps: fileDeps(
+          imports: loaded.module.imports,
+          fromPath: loaded.path,
+        ))
+      } else {
+        produce No
+      }
+      let next = match shouldCheck {
+        No => acc,
+        Yes => list.append(
+          item: ModuleCheckJob(
+            loaded: loaded,
+            functions: importedFunctionsFor(
+              imports: loaded.module.imports,
+              fromPath: loaded.path,
+              loaded: allModules,
+            ),
+            linearTypeNames: importedLinearNamesFor(
+              imports: loaded.module.imports,
+              fromPath: loaded.path,
+              loaded: allModules,
+            ),
+            subsets: importedSubsetsFor(
+              imports: loaded.module.imports,
+              fromPath: loaded.path,
+              loaded: allModules,
+            ),
+            externTypes: importedExternTypesFor(
+              imports: loaded.module.imports,
+              fromPath: loaded.path,
+              loaded: allModules,
+            ),
+          ),
+          onto: acc,
+        ),
+      }
+      produce moduleCheckJobs(
+        entryPath: entryPath,
+        pending: rest,
+        allModules: allModules,
+        acc: next,
+      )
+    },
+  }
+}
+
+function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
+  let checked = check.checkModuleWithImports(
+    module: job.loaded.module,
+    functions: job.functions,
+    linearTypeNames: job.linearTypeNames,
+    subsets: job.subsets,
+    externTypes: job.externTypes,
+  )
+  return if (match list.length(of: checked.diagnostics) {
+    Ok(value) => value > 0,
+    Err(_) => panic("module check diagnostic count overflow"),
+  }) {
+    produce ModuleRejected(report: diag.renderAll(
+      path: job.loaded.path,
+      source: job.loaded.source,
+      diags: checked.diagnostics,
+    ))
+  } else {
+    produce ModuleChecked
+  }
+}
+
+function checkModuleJobsSequential(
+  jobs: List<ModuleCheckJob>,
+  acc: List<ModuleCheckOutcome>,
+): List<ModuleCheckOutcome> {
+  return match jobs {
+    [] => acc,
+    [job, ...rest] => checkModuleJobsSequential(
+      jobs: rest,
+      acc: list.append(item: checkModuleJob(job: job), onto: acc),
+    ),
+  }
+}
+
+function appendModuleCheckDiagnostics(
+  outcomes: List<ModuleCheckOutcome>,
+  diagnostics: List<String>,
+): List<String> {
+  return match outcomes {
+    [] => diagnostics,
+    [outcome, ...rest] => appendModuleCheckDiagnostics(
+      outcomes: rest,
+      diagnostics: match outcome {
+        ModuleChecked => diagnostics,
+        ModuleRejected(report) => list.append(item: report, onto: diagnostics),
+      },
+    ),
   }
 }
 
@@ -134,7 +334,6 @@ export function loadGraphForEmit(entryPath: String): LoadResult {
     visiting: [],
     loaded: [],
     diags: [],
-    doCheck: No,
   )
 }
 
@@ -148,22 +347,14 @@ export function loadGraphForPosixEmit(entryPath: String): LoadResult {
     visiting: [],
     loaded: program.modules,
     diags: program.diagnostics,
-    doCheck: No,
   )
 }
-
-type LoadAcc = LoadAcc(
-  modules: List<LoadedModule>,
-  diagnostics: List<String>,
-  visiting: List<String>,
-)
 
 function loadGo(
   path: String,
   visiting: List<String>,
   loaded: List<LoadedModule>,
   diags: List<String>,
-  doCheck: Pred,
 ): LoadResult {
   if (alreadyLoaded(path: path, loaded: loaded) == Yes) {
     return LoadResult(modules: loaded, diagnostics: diags)
@@ -230,9 +421,8 @@ function loadGo(
               diagnostics: list.append(item: report, onto: diags),
             )
           } else {
-            // Resolve dependencies before checking the importer. When a module
-            // is missing, Rust reports the graph error and does not add local
-            // semantic noise (such as unused bindings) from the importer.
+            // Resolve dependencies before publishing the importer so the
+            // finished graph remains deterministic post-order input to checks.
             let deps = fileDeps(
               imports: parsed.module.imports,
               fromPath: path,
@@ -243,64 +433,8 @@ function loadGo(
               visiting: list.prepend(item: path, onto: visiting),
               loaded: loaded,
               diags: diags,
-              doCheck: doCheck,
             )
             let ownsSource = sourceOwnsTargetImplementation(path: path)
-            let d2 = match doCheck {
-              No => afterDeps.diagnostics,
-              // Canonical runtime modules are parsed as dependency metadata so
-              // their exported signatures drive checking/lowering, but their
-              // fallback source is not the selected implementation. Checking
-              // the file directly still checks it in full.
-              Yes => if (ownsSource == No && match visiting { [] => false, _ => true }) {
-                produce afterDeps.diagnostics
-              } else if (depsAllExist(deps: deps) == No) {
-                produce afterDeps.diagnostics
-              } else {
-                let checked = check.checkModuleWithImports(
-                  module: parsed.module,
-                  functions: importedFunctions(
-                    imports: parsed.module.imports,
-                    fromPath: path,
-                    loaded: afterDeps.modules,
-                    acc: [],
-                  ),
-                  linearTypeNames: importedLinearNames(
-                    imports: parsed.module.imports,
-                    fromPath: path,
-                    loaded: afterDeps.modules,
-                    acc: [],
-                  ),
-                  subsets: importedSubsets(
-                    imports: parsed.module.imports,
-                    fromPath: path,
-                    loaded: afterDeps.modules,
-                    acc: [],
-                  ),
-                  externTypes: importedExternTypes(
-                    imports: parsed.module.imports,
-                    fromPath: path,
-                    loaded: afterDeps.modules,
-                    acc: [],
-                  ),
-                )
-                produce if (match list.length(of: checked.diagnostics) {
-                  Ok(v) => v > 0,
-                  Err(_) => false,
-                }) {
-                  produce list.append(
-                    item: diag.renderAll(
-                      path: path,
-                      source: source,
-                      diags: checked.diagnostics,
-                    ),
-                    onto: afterDeps.diagnostics,
-                  )
-                } else {
-                  produce afterDeps.diagnostics
-                }
-              },
-            }
             let nDecls = match list.length(of: parsed.module.decls) {
               Ok(v) => v,
               Err(_) => 0,
@@ -313,10 +447,10 @@ function loadGo(
               produce list.append(
                 item: path + ": error: parse produced 0 decls for non-empty source (len="
                   + util.intToString(n: nSrc) + ")",
-                onto: d2,
+                onto: afterDeps.diagnostics,
               )
             } else {
-              produce d2
+              produce afterDeps.diagnostics
             }
             let lm = LoadedModule(
               path: path,
@@ -354,7 +488,6 @@ function loadDeps(
   visiting: List<String>,
   loaded: List<LoadedModule>,
   diags: List<String>,
-  doCheck: Pred,
 ): LoadResult {
   return match deps {
     [] => LoadResult(modules: loaded, diagnostics: diags),
@@ -364,14 +497,12 @@ function loadDeps(
         visiting: visiting,
         loaded: loaded,
         diags: diags,
-        doCheck: doCheck,
       )
       produce loadDeps(
         deps: rest,
         visiting: visiting,
         loaded: r.modules,
         diags: r.diagnostics,
-        doCheck: doCheck,
       )
     },
   }
