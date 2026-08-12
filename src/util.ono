@@ -17,16 +17,16 @@ export function predIsYes(p: Pred): Pred {
 
 /// Char at code-point index (empty if out of range).
 export function charAt(s: String, i: Int): String {
-  let n = string.length(of: s)
   if (i < 0) {
     return ""
-  } else if (i < n) {
-    return string.slice(of: s, from: i, to: match i + 1 {
-      Ok(v) => v,
-      Err(_) => n,
-    })
   } else {
-    return ""
+    return match i + 1 {
+      Err(_) => "",
+      // The native slice clamps both endpoints to the source length, so this
+      // produces the same empty result for an out-of-range index without a
+      // separate managed length query and comparison on every source byte.
+      Ok(next) => string.slice(of: s, from: i, to: next),
+    }
   }
 }
 
