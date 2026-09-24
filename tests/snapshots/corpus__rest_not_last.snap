@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0019]: a rest pattern must be last
-  --> rest_not_last.ono:2:13
+  --> rest_not_last.uno:2:13
      [...rest, x] => x,
                ^
    help: move `...rest` to the end of the list pattern

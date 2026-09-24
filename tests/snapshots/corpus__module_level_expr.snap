@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0013]: bare expression at module level (found integer `1`)
-  --> module_level_expr.ono:1:1
+  --> module_level_expr.uno:1:1
    1 + 2
    ^
    help: module level admits only imports and declarations (function, type, let, extern, test)

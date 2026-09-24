@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0001]: expected expression after `?` in ternary
-  --> question_then_fat_arrow.ono:1:10
+  --> question_then_fat_arrow.uno:1:10
    let f = x? => 1
             ^
    help: `cond ? then : else`, or use `try expr` for Result propagation

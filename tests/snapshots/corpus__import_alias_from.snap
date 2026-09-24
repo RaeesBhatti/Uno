@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0023]: `from` is reserved inside import forms and cannot be an import alias
-  --> import_alias_from.ono:1:15
+  --> import_alias_from.uno:1:15
    import "m" as from
                  ^^^^
    help: `from` is contextual (§2.6): choose another alias name

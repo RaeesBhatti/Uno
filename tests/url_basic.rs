@@ -1,4 +1,4 @@
-//! Pure Ono WHATWG URL library (`ono:url` / `ono:urlpattern`) — typecheck + demo.
+//! Pure Uno WHATWG URL library (`uno:url` / `uno:urlpattern`) — typecheck + demo.
 //!
 //! Authority: R-URL-1 / `.context/url/PLAN.md`.
 
@@ -10,9 +10,9 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     let args: Vec<OsString> = args.iter().map(|s| OsString::from(*s)).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = ono::cli::run(ono::cli::CliInvocation {
+    let code = uno::cli::run(uno::cli::CliInvocation {
         args: &args,
-        io: ono::cli::CliIo {
+        io: uno::cli::CliIo {
             stdout: &mut out,
             stderr: &mut err,
         },
@@ -39,23 +39,23 @@ fn tmp_out(label: &str) -> PathBuf {
 
 #[test]
 fn lib_url_typechecks() {
-    let path = root().join("lib/std/ono/url.ono");
+    let path = root().join("lib/std/uno/url.uno");
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
         code, 0,
-        "lib/std/ono/url.ono must typecheck\nstdout: {stdout}\nstderr: {stderr}"
+        "lib/std/uno/url.uno must typecheck\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
 #[test]
 fn lib_url_modules_typecheck_individually() {
     for rel in [
-        "lib/std/ono/url/percent.ono",
-        "lib/std/ono/url/host.ono",
-        "lib/std/ono/url.ono",
-        "lib/std/ono/urlpattern/tokenize.ono",
-        "lib/std/ono/urlpattern/parts.ono",
-        "lib/std/ono/urlpattern.ono",
+        "lib/std/uno/url/percent.uno",
+        "lib/std/uno/url/host.uno",
+        "lib/std/uno/url.uno",
+        "lib/std/uno/urlpattern/tokenize.uno",
+        "lib/std/uno/urlpattern/parts.uno",
+        "lib/std/uno/urlpattern.uno",
     ] {
         let path = root().join(rel);
         let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
@@ -68,7 +68,7 @@ fn lib_url_modules_typecheck_individually() {
 
 #[test]
 fn urlpattern_demo_builds_and_runs() {
-    let src = root().join("tests/build_programs/urlpattern_demo.ono");
+    let src = root().join("tests/build_programs/urlpattern_demo.uno");
     let out = tmp_out("urlpattern_demo");
     let (code, stdout, stderr) = run_cli(&[
         "build",
@@ -99,7 +99,7 @@ fn urlpattern_demo_builds_and_runs() {
 
 #[test]
 fn url_demo_builds_and_runs() {
-    let src = root().join("tests/build_programs/url_demo.ono");
+    let src = root().join("tests/build_programs/url_demo.uno");
     let out = tmp_out("demo");
     let (code, stdout, stderr) = run_cli(&[
         "build",
@@ -159,7 +159,7 @@ fn find_entry(out: &Path) -> PathBuf {
 
 #[test]
 fn http_server_still_typechecks_with_url() {
-    let path = root().join("examples/http_server/main.ono");
+    let path = root().join("examples/http_server/main.uno");
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
         code, 0,

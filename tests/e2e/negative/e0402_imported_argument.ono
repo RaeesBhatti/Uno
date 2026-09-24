@@ -1,6 +1,0 @@
-import "file:../../build_programs/helper.ono"
-
-export function main(): Int {
-  helper.double(of: "twenty-one")
-  return 0
-}

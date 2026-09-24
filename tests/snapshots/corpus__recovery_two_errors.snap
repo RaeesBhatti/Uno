@@ -3,10 +3,10 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: expected an uppercase name as the type name, found `=`
-  --> recovery_two_errors.ono:1:6
+  --> recovery_two_errors.uno:1:6
    type = |
         ^
 error[E0011]: expected an uppercase name as the type name, found `=`
-  --> recovery_two_errors.ono:2:6
+  --> recovery_two_errors.uno:2:6
    type = |
         ^

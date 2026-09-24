@@ -4,16 +4,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ono::ast::{
+use uno::ast::{
     Arg, Block, BlockItem, Decl, Expr, ExprKind, FunctionDecl, LowerName, Module,
 };
-use ono::check::{
+use uno::check::{
     self, CallProtocol, CheckFileInput, Type, normalize_call_arg_order, proven_inert,
 };
-use ono::diag::{Code, FileId, Span};
+use uno::diag::{Code, FileId, Span};
 
 fn codes(src: &str) -> Vec<Code> {
-    let r = check::check_source("test.ono", src);
+    let r = check::check_source("test.uno", src);
     r.diagnostics().iter().map(|d| d.code).collect()
 }
 
@@ -22,7 +22,7 @@ fn has_code(src: &str, code: Code) -> bool {
 }
 
 fn check_ok(src: &str) {
-    let r = check::check_source("test.ono", src);
+    let r = check::check_source("test.uno", src);
     assert!(
         r.diagnostics().is_empty(),
         "expected clean typecheck, got: {:?}",
@@ -34,7 +34,7 @@ fn check_ok(src: &str) {
 }
 
 fn diag_text(src: &str) -> String {
-    let r = check::check_source("test.ono", src);
+    let r = check::check_source("test.uno", src);
     r.diagnostics()
         .iter()
         .map(|d| format!("{}: {}", d.code.as_str(), d.message))
@@ -202,7 +202,7 @@ function f(unused: Int): Int {
 #[test]
 fn e0601_method_style_on_list() {
     let src = r#"
-import "ono:list"
+import "uno:list"
 
 function f(xs: List<Int>): List<Int> { return xs.filter(where: (x) => x > 0) }
 "#;
@@ -232,8 +232,8 @@ function f(unused: Int): (Int) => Int {
 fn known_receiver_via_list_filter() {
     check_ok(
         r#"
-import "ono:list"
-import { Keep, Drop } from "ono:core"
+import "uno:list"
+import { Keep, Drop } from "uno:core"
 
 type Row = Row(name: String, active: Bool)
 
@@ -531,12 +531,12 @@ fn normalize_call_arg_order_reorders_labels() {
 #[test]
 fn multi_file_import_cycle_is_e0501() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("ono_cycle_{}", std::process::id()));
+        .join(format!("uno_cycle_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let a = dir.join("a.ono");
-    let b = dir.join("b.ono");
-    std::fs::write(&a, "import \"file:./b.ono\"\nlet x = 1\n").unwrap();
-    std::fs::write(&b, "import \"file:./a.ono\"\nlet y = 2\n").unwrap();
+    let a = dir.join("a.uno");
+    let b = dir.join("b.uno");
+    std::fs::write(&a, "import \"file:./b.uno\"\nlet x = 1\n").unwrap();
+    std::fs::write(&b, "import \"file:./a.uno\"\nlet y = 2\n").unwrap();
 
     let inputs = vec![
         CheckFileInput {
@@ -575,7 +575,7 @@ fn simple_module_let_int_ok() {
 #[test]
 fn call_protocol_recorded_for_declared_call() {
     let r = check::check_source(
-        "t.ono",
+        "t.uno",
         r#"
 function add(left: Int, right: Int): Result<Int, ArithError> { return left + right }
 
@@ -608,14 +608,14 @@ function f(unused: Int): Result<Int, ArithError> {
 fn complete_fixtures_typecheck_clean() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let files = [
-        "tests/fixtures/spec17.ono",
-        "tests/fixtures/spec_12_1_read_user.ono",
-        "tests/fixtures/spec_12_2_extern.ono",
-        "tests/corpus/ok/literals.ono",
-        "tests/corpus/ok/parse_lambdas.ono",
-        "tests/corpus/ok/parse_extern_empty.ono",
-        "tests/corpus/ok/parse_extern.ono",
-        "tests/corpus/ok/parse_empty_record_pattern.ono",
+        "tests/fixtures/spec17.uno",
+        "tests/fixtures/spec_12_1_read_user.uno",
+        "tests/fixtures/spec_12_2_extern.uno",
+        "tests/corpus/ok/literals.uno",
+        "tests/corpus/ok/parse_lambdas.uno",
+        "tests/corpus/ok/parse_extern_empty.uno",
+        "tests/corpus/ok/parse_extern.uno",
+        "tests/corpus/ok/parse_empty_record_pattern.uno",
     ];
     for rel in files {
         let path = root.join(rel);
@@ -697,7 +697,7 @@ function f(x: Int): Int {
         has_code(src, Code::E0401),
         "incomplete if bound to let must error, codes: {:?}\n{:?}",
         codes(src),
-        check::check_source("test.ono", src)
+        check::check_source("test.uno", src)
             .diagnostics()
             .iter()
             .map(|d| &d.message)
@@ -800,7 +800,7 @@ function bad(x: Int): Int {
   }
 }
 "#;
-    let checked = check::check_source("test.ono", src);
+    let checked = check::check_source("test.uno", src);
     let diags = checked.diagnostics();
     assert!(
         !diags.is_empty(),
@@ -1096,7 +1096,7 @@ function f(x: Int): Int {
 
 #[test]
 fn self_equation_abstract_is_opaque_brand() {
-    // `type T = T` is a legal opaque brand (lib/std/ono/json.ono `JsonValue`).
+    // `type T = T` is a legal opaque brand (lib/std/uno/json.uno `JsonValue`).
     check_ok(
         r#"
 export type JsonValue = JsonValue
@@ -2504,7 +2504,7 @@ export function len(of: Box): Int {
 #[test]
 fn private_field_denied_outside_module() {
     let src = r#"
-import "ono:set"
+import "uno:set"
 
 export function main(): Int {
   let s = set.from(items: [])
@@ -2521,7 +2521,7 @@ export function main(): Int {
 fn u8_literal_in_range_ok() {
     check_ok(
         r#"
-import "ono:u8"
+import "uno:u8"
 
 export function main(): Int {
   let other: U8 = 120
@@ -2551,7 +2551,7 @@ export function main(): Int {
 fn i32_negative_literal_ok() {
     check_ok(
         r#"
-import "ono:i32"
+import "uno:i32"
 
 export function main(): Int {
   let n: I32 = -1
@@ -2598,7 +2598,7 @@ export function main(): Int {
 fn record_index_and_has_get() {
     check_ok(
         r#"
-import "ono:record"
+import "uno:record"
 
 export function main(): Option<Int> {
   let r = { a: 1, b: 2 }
@@ -2629,8 +2629,8 @@ export function main(): Option<Int> {
 fn dict_index_ok() {
     check_ok(
         r#"
-import "ono:dict"
-import { type Entry, Entry } from "ono:dict"
+import "uno:dict"
+import { type Entry, Entry } from "uno:dict"
 
 export function main(): Option<Int> {
   let d = dict.from(entries: [Entry(key: "a", value: 1)])
@@ -2644,7 +2644,7 @@ export function main(): Option<Int> {
 fn record_int_and_fixed_width_keys() {
     check_ok(
         r#"
-import "ono:record"
+import "uno:record"
 
 export function main(): Option<Int> {
   let r = { a: 1, b: 2 }
@@ -2667,7 +2667,7 @@ export function main(): Option<Int> {
 #[test]
 fn record_float_key_rejected() {
     let src = r#"
-import "ono:record"
+import "uno:record"
 
 export function main(): Bool {
   let r = { a: 1 }
@@ -2692,8 +2692,8 @@ export function main(): Option<Int> {
 fn dict_literal_string_keys() {
     check_ok(
         r#"
-import "ono:dict"
-import { type Dict } from "ono:dict"
+import "uno:dict"
+import { type Dict } from "uno:dict"
 
 export function main(): Option<String> {
   let d: Dict<String, String> = { "a": "1", "b": "2" }
@@ -2719,7 +2719,7 @@ export function main(): Int {
 fn untyped_int_key_map_is_record() {
     check_ok(
         r#"
-import "ono:record"
+import "uno:record"
 
 export function main(): Option<String> {
   let r = { 1: "x" }
@@ -2768,8 +2768,8 @@ export function main(): Int {
 fn dict_literal_empty_needs_annotation() {
     check_ok(
         r#"
-import "ono:dict"
-import { type Dict } from "ono:dict"
+import "uno:dict"
+import { type Dict } from "uno:dict"
 
 export function main(): Dict<String, Int> {
   let d: Dict<String, Int> = {}
@@ -2794,8 +2794,8 @@ export function main(): Int {
 #[test]
 fn dict_annotation_on_record_fields_errors() {
     let src = r#"
-import "ono:dict"
-import { type Dict } from "ono:dict"
+import "uno:dict"
+import { type Dict } from "uno:dict"
 
 export function main(): Dict<String, Int> {
   let d: Dict<String, Int> = { a: 1 }

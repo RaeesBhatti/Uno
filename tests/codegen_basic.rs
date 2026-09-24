@@ -4,15 +4,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ono::ast::Module;
-use ono::check::{
+use uno::ast::Module;
+use uno::check::{
     self, ArithDomains, ArithOpTargets, CallProtocols, DictLitAsDict, EmptyDictLits, IndexTargets,
     PayloadUnwraps, TemplateToStrings, ToBoolTargets, VnodeStringCoercions,
 };
-use ono::codegen::{self, EmitInput, RuntimeLayout};
-use ono::diag::{FileId, SourceFile, SourceFileInput};
-use ono::lexer;
-use ono::parser;
+use uno::codegen::{self, EmitInput, RuntimeLayout};
+use uno::diag::{FileId, SourceFile, SourceFileInput};
+use uno::lexer;
+use uno::parser;
 
 fn parse_check(
     src: &str,
@@ -31,7 +31,7 @@ fn parse_check(
 ) {
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
-        name: "t.ono".into(),
+        name: "t.uno".into(),
         text: src.into(),
     })
     .unwrap();
@@ -43,43 +43,43 @@ fn parse_check(
         "{:?}",
         parsed.diagnostics()
     );
-    // Graph-aware check so `ono:*` packages under lib/std resolve (R-STD-ONO).
-    let checked = check::check_source("t.ono", src);
+    // Graph-aware check so `uno:*` packages under lib/std resolve (R-STD-UNO).
+    let checked = check::check_source("t.uno", src);
     assert!(!checked.has_errors(), "{:?}", checked.diagnostics());
     let domains = checked
-        .arith_domains_for("t.ono")
+        .arith_domains_for("t.uno")
         .cloned()
         .unwrap_or_default();
     let ts = checked
-        .template_to_strings_for("t.ono")
+        .template_to_strings_for("t.uno")
         .cloned()
         .unwrap_or_default();
     let ops = checked
-        .arith_op_targets_for("t.ono")
+        .arith_op_targets_for("t.uno")
         .cloned()
         .unwrap_or_default();
     let tb = checked
-        .to_bool_targets_for("t.ono")
+        .to_bool_targets_for("t.uno")
         .cloned()
         .unwrap_or_default();
     let ix = checked
-        .index_targets_for("t.ono")
+        .index_targets_for("t.uno")
         .cloned()
         .unwrap_or_default();
     let ed = checked
-        .empty_dict_lits_for("t.ono")
+        .empty_dict_lits_for("t.uno")
         .cloned()
         .unwrap_or_default();
     let dd = checked
-        .dict_lit_as_dict_for("t.ono")
+        .dict_lit_as_dict_for("t.uno")
         .cloned()
         .unwrap_or_default();
     let pu = checked
-        .payload_unwraps_for("t.ono")
+        .payload_unwraps_for("t.uno")
         .cloned()
         .unwrap_or_default();
     let vsc = checked
-        .vnode_string_coercions_for("t.ono")
+        .vnode_string_coercions_for("t.uno")
         .cloned()
         .unwrap_or_default();
     (
@@ -116,7 +116,7 @@ fn emit_src(src: &str) -> String {
     let runtime_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lib/runtime");
     let runtime_out = out.join("runtime");
     // Ensure runtime exists for path resolution (copy once).
-    if !runtime_out.join("ono_runtime.mjs").is_file() {
+    if !runtime_out.join("uno_runtime.mjs").is_file() {
         codegen::copy_runtime_into(&out, &runtime_src).unwrap();
     }
     let runtime = RuntimeLayout {
@@ -124,10 +124,10 @@ fn emit_src(src: &str) -> String {
         out_runtime: runtime_out,
     };
     let output_path = out.join("t.mjs");
-    let source_path = PathBuf::from("t.ono");
+    let source_path = PathBuf::from("t.uno");
     let user = HashMap::new();
     let result = codegen::emit_module(EmitInput {
-        module_path: "t.ono",
+        module_path: "t.uno",
         source_path: &source_path,
         output_path: &output_path,
         module: &module,
@@ -163,7 +163,7 @@ export function main(): Int {
 }
 "#,
     );
-    assert!(js.contains("__ono.list"), "{js}");
+    assert!(js.contains("__uno.list"), "{js}");
     assert!(js.contains("\"hi\""), "{js}");
     assert!(js.contains("true"), "{js}");
     assert!(js.contains("export function main"), "{js}");
@@ -263,8 +263,8 @@ export function unwrap(of: Result<Int, Fail>): Result<Int, Fail> {
 }
 "#,
     );
-    assert!(js.contains("__ono.prop"), "{js}");
-    assert!(js.contains("__ono_prop"), "{js}");
+    assert!(js.contains("__uno.prop"), "{js}");
+    assert!(js.contains("__uno_prop"), "{js}");
 }
 
 #[test]
@@ -293,19 +293,19 @@ fn emit_string_plus_uses_string_add() {
 export function greet(name: String): String { return "hello " + name }
 "#,
     );
-    // R-OP-OVERLOAD: String+String calls std/ono/string.add (not raw numAdd).
+    // R-OP-OVERLOAD: String+String calls std/uno/string.add (not raw numAdd).
     assert!(
         js.contains("string.add") || js.contains("__ts_string.add"),
         "{js}"
     );
-    assert!(!js.contains("__ono.numAdd"), "{js}");
+    assert!(!js.contains("__uno.numAdd"), "{js}");
 }
 
 #[test]
 fn emit_labeled_call_positional() {
     let js = emit_src(
         r#"
-import "ono:list"
+import "uno:list"
 
 export function go(xs: List<Int>): Result<Int, ArithError> { return list.length(of: xs) }
 "#,
@@ -369,7 +369,7 @@ export function p(unused: Int): Int {
 }
 "#,
     );
-    assert!(js.contains("__ono.record"), "{js}");
+    assert!(js.contains("__uno.record"), "{js}");
 }
 
 #[test]
@@ -377,8 +377,8 @@ fn emit_strips_type_only_named_imports() {
     // Abstract / ADT type names erase at runtime; only ctors need ESM bindings.
     let js = emit_src(
         r#"
-import { type OutOfRange } from "ono:core"
-import "ono:u8"
+import { type OutOfRange } from "uno:core"
+import "uno:u8"
 
 export function go(unused: Int): Result<U8, OutOfRange> {
   unused
@@ -390,7 +390,7 @@ export function go(unused: Int): Result<U8, OutOfRange> {
         !js.contains("import { OutOfRange }") && !js.contains("{ OutOfRange }"),
         "type-only import must not emit a JS binding:\n{js}"
     );
-    assert!(js.contains("std/ono/u8") || js.contains("std/ono/core"), "{js}");
+    assert!(js.contains("std/uno/u8") || js.contains("std/uno/core"), "{js}");
 }
 
 #[test]
@@ -401,7 +401,7 @@ fn named_ctor_import_from_user_module_builds() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        dir.join("shapes.ono"),
+        dir.join("shapes.uno"),
         r#"export type Shape =
   | Circle(radius: Float)
   | Rect(w: Float, h: Float)
@@ -418,12 +418,12 @@ export function area(of: Shape): Result<Float, ArithError> {
 "#,
     )
     .unwrap();
-    let use_path = dir.join("use.ono");
+    let use_path = dir.join("use.uno");
     std::fs::write(
         &use_path,
-        r#"import { Circle } from "file:./shapes.ono"
-import "file:./shapes.ono"
-import "ono:log"
+        r#"import { Circle } from "file:./shapes.uno"
+import "file:./shapes.uno"
+import "uno:log"
 
 export function main(): Int {
   let s = Circle(radius: 2.0)
@@ -452,9 +452,9 @@ export function main(): Int {
     ];
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = ono::cli::run(ono::cli::CliInvocation {
+    let code = uno::cli::run(uno::cli::CliInvocation {
         args: &args,
-        io: ono::cli::CliIo {
+        io: uno::cli::CliIo {
             stdout: &mut stdout,
             stderr: &mut stderr,
         },
@@ -496,8 +496,8 @@ export function main(): Option<Int> {
 fn emit_dict_literal() {
     let js = emit_src(
         r#"
-import "ono:dict"
-import { type Dict } from "ono:dict"
+import "uno:dict"
+import { type Dict } from "uno:dict"
 
 export function main(): Dict<String, Int> {
   let d: Dict<String, Int> = { "a": 1, "b": 2 }

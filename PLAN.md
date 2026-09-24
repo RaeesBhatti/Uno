@@ -1,8 +1,8 @@
-# Ono compiler — living plan
+# Uno compiler — living plan
 
-Deliverable: a Rust CLI `ono` with subcommands `check` (type check), `fmt`
+Deliverable: a Rust CLI `uno` with subcommands `check` (type check), `fmt`
 (format), `build` (compile to ES modules). It must handle real programs from
-`ono-spec.md` (draft 0.8 — the single source of truth),
+`uno-spec.md` (draft 0.8 — the single source of truth),
 reject ill-typed programs with good errors, and emit ESM that runs correctly
 under node. Engineering laws: repository `AGENTS.md`.
 
@@ -62,7 +62,7 @@ Design commitments (apply the ten commandments):
   only when the suggested edit is right (spec §15). Errors never silent
   (commandment 4); collect multiple errors per file where recovery is cheap,
   but never continue past a phase with errors.
-- The stdlib has two halves that must not disagree: Ono-side type signatures
+- The stdlib has two halves that must not disagree: Uno-side type signatures
   (data in `src/check/stdlib.rs`) and JS implementations (`runtime/std/*.mjs`).
   Keep one table listing module/function/type/JS-name and derive both sides'
   tests from it.
@@ -77,7 +77,7 @@ stdlib subset that the spec's examples and reasonable test programs need
 log, plus `std/fs`, `std/timer` as thin node bindings); `main` entry-point
 semantics (§8.5); extern blocks (§12.2–12.4).
 
-Out of scope (record in DECISIONS.md): `ono test` runner, LSP, `ono doc`,
+Out of scope (record in DECISIONS.md): `uno test` runner, LSP, `uno doc`,
 package manager, `.d.ts` emission, source maps, `--check-externs`, `web/*`
 browser modules (node has no DOM; `web/http` optional at the end only if
 node's fetch makes it cheap). These do not gate the deliverable definition.
@@ -89,7 +89,7 @@ node's fetch makes it cheap). These do not gate the deliverable definition.
 - [x] M2 (iteration 2): parser — full grammar, all declaration/expression/
       pattern forms, precedence, record-vs-block, templates; parse the §17
       program and spec snippets.
-- [x] M3 (iteration 3): formatter — `ono fmt` canonical style (§6.4 law,
+- [x] M3 (iteration 3): formatter — `uno fmt` canonical style (§6.4 law,
       label normalization, pipeline wrapping, idempotent). Host
       `aarch64-apple-darwin` only; production `src/**/*.rs` ≤ 5,000 lines
       (`tests/source_layout.rs`).
@@ -104,7 +104,7 @@ node's fetch makes it cheap). These do not gate the deliverable definition.
       message polish to the §15 budget.
 - [x] M6 (iteration 6): codegen + runtime — ESM emission per §14
       representations, self-tail-call elimination, `?` → early return,
-      match compilation, runtime/std/*.mjs, `ono build` + node execution of
+      match compilation, runtime/std/*.mjs, `uno build` + node execution of
       example programs.
 - [x] M7 (iteration 7): hardening — end-to-end: `check`/`fmt`/`build` on a
       suite of spec-derived programs (positive and negative — commandment 10:
@@ -126,7 +126,7 @@ range checks; trivia side-table with `Comment | DocComment | BlankLine`),
 section), `src/diag.rs` (typed codes E0001–E0010, char-counting §15-style
 renderer with tab echo and multi-line clamping), `src/cli.rs`/`src/main.rs`
 (exit-code contract 0/1/2; honest fmt/build stubs), the committed
-`tests/fixtures/spec17.ono` fixture lexing clean under `cargo test`, and
+`tests/fixtures/spec17.uno` fixture lexing clean under `cargo test`, and
 `DECISIONS.md` (now the normative home of every recorded ruling, including
 the newline token-stream contract). 71 tests green in debug and release.
 
@@ -146,7 +146,7 @@ attachment by the R-M2-23 mechanical rule; error recovery on the absolute
 `delim_depth` entry-depth rule with a guaranteed-progress module loop; ONE
 shared depth counter (R-M2-18, limit 500) with the 64 MiB dedicated-thread
 refinement in `main.rs`; newline-separator enforcement between module
-decls / block items / extern members. `ono check` lexes + parses (exit
+decls / block items / extern members. `uno check` lexes + parses (exit
 0/1/2). Rulings R-M2-1…32 + the E0011–E0027 allocation + the fixture
 convention recorded in DECISIONS.md; the newline contract and the
 record-vs-block classifier statement updated in place; review round 2 added
@@ -178,7 +178,7 @@ Shipped: `src/fmt.rs` facade + `src/fmt/printer.rs` +
 `src/fmt/printer/syntax.rs` + `src/fmt/printer/syntax/measure.rs` +
 `src/fmt/tests.rs` + `src/operator.rs` + `src/cli.rs`/`src/cli/tests.rs` +
 fail-closed `tests/source_layout.rs` — syntax-directed canonical
-`ono fmt` (§6.4) over the frozen AST, post-doc-move trivia, and origin-bound
+`uno fmt` (§6.4) over the frozen AST, post-doc-move trivia, and origin-bound
 `SourceFile`. Public `format(file, parsed) -> Result<FormatResult, FormatError>`
 validates every candidate by re-lex/reparse, span-erased AST equality,
 literal-token raw carriers, and monotone trivia-anchor equality before
@@ -193,7 +193,7 @@ record-lambda clarity parens depth-aliased with the record (R-M2-18 / R-M3-9),
 side-aware boundary trivia (R-M3-5), R-M3-3 EOF. Parenthesization follows the
 shared operator table including propagate/return/assert operand groups.
 Warnings (R-M3-10): exported functions missing return types; non-binding-root
-`?`. CLI (R-M3-11/12/13): `run(args: &[OsString], …)`; `ono fmt [--check]
+`?`. CLI (R-M3-11/12/13): `run(args: &[OsString], …)`; `uno fmt [--check]
 <files>`; dirty gate exit 1; one no-follow origin load of metadata+bytes;
 hard-link refusal (R-M3-4); exact host aarch64-apple-darwin;
 identity-conditional temp cleanup with Removed/CleanupFailed/residual
@@ -210,7 +210,7 @@ conforming to PLAN.md M3 DoD and §6.4 syntax-directed laws):
   `BoundTemporaryFile` lifecycle (exclusive 0600 create, bind, write/flush,
   final permissions, sync, dual revalidation, identity-conditional cleanup).
 - Trivia anchors use a monotone O(T+L) source-order merge; optional
-  `.ono.expected` goldens pin exact outputs where committed, otherwise
+  `.uno.expected` goldens pin exact outputs where committed, otherwise
   first/second-pass equality plus style invariants gate the suite.
 - Broken comma-lists wrap when width or interior trivia forces; flat form
   is used when the complete owner fits (R-M3-8).
@@ -225,7 +225,7 @@ E0711–E0714, records flow/rest E0632, single-ctor unnamed payload E0631
 table, stdlib signature table for core modules (+ minimal `web/http` for
 §17), R-M3-1 call protocols + `normalize_call_arg_order` /
 `reorder_args_for_print`, R-M3-2 `ProvenInert` reorder warnings.
-`ono check` typechecks after a clean parse (dirty gate R-M2-21/22; stub
+`uno check` typechecks after a clean parse (dirty gate R-M2-21/22; stub
 note removed). Public surface: `check_module` / `check_files` /
 `check_source` → `CheckResult` with diagnostics + protocols. Rulings
 R-M4-1…4 in DECISIONS.md. Tests: `tests/check_basic.rs` (E0631/E0632/E0601/
@@ -251,20 +251,20 @@ Shipped: ESM codegen (`src/codegen/`) per §14 representations; self-tail-call
 → `while` (lexically same function); `?` → early return via runtime `prop` +
 function-boundary catch; match → chained conditionals on tag/length/literals;
 `runtime/std/*.mjs` (+ `std/fs`, `std/timer`, `web/http`) aligned with
-`src/check/stdlib.rs`; shared helpers in `runtime/ono_runtime.mjs`;
-`ono build <file.ono>... [--out <dir>]` (default `dist`) with R-M2-22 dirty
+`src/check/stdlib.rs`; shared helpers in `runtime/uno_runtime.mjs`;
+`uno build <file.uno>... [--out <dir>]` (default `dist`) with R-M2-22 dirty
 gate (no emit on any diagnostics); node execution of `tests/build_programs/*`
-and §17 `spec17.ono` under mock `web/http`. AsyncResult = Promise resolving to
+and §17 `spec17.uno` under mock `web/http`. AsyncResult = Promise resolving to
 Result-shaped value (R-M6-1). Cuts reaffirmed: no `.d.ts`, no source maps,
-no `ono test` runner (tests stripped from emit).
+no `uno test` runner (tests stripped from emit).
 
 Files: `src/codegen/{mod,emit,match_emit,tail,runtime_path}.rs`,
 `runtime/**`, `tests/codegen_basic.rs`, `tests/build_cli.rs`,
-`tests/build_programs/*.ono`. Rulings R-M6-1…5 in DECISIONS.md.
+`tests/build_programs/*.uno`. Rulings R-M6-1…5 in DECISIONS.md.
 
 ### Definition of done (M6)
 
-- `cargo test` green; `ono build` no longer a stub
+- `cargo test` green; `uno build` no longer a stub
 - ESM matches §14 tags/freeze/erasure; self-tail proven by deep recursion
 - `?` and match proven by node tests; dirty gate never emits on diagnostics
 - Runtime modules aligned with checker signatures; source_layout + allowlist
@@ -278,10 +278,10 @@ programs, corpus/ok parse+fmt + typeclean check), negative matrix (on-disk
 fixtures for every type diagnostic family E0300…E0841 plus E0501 cycle,
 lex/parse dirty gates, CLI exit 2), and cross-tool invariants (fmt→check,
 fmt→build→node, check→build, dirty never mutates, R-M7-2 type-dirty fmt,
-stdlib export alignment). Bug fix: `ono check` now builds the module graph
-per entry so relative imports resolve like `ono build` (R-M7-1). Canonicalized
+stdlib export alignment). Bug fix: `uno check` now builds the module graph
+per entry so relative imports resolve like `uno build` (R-M7-1). Canonicalized
 non-fmt-clean build_programs. Rulings R-M7-1…3 in DECISIONS.md. Inventory:
-`tests/e2e/README.md`, `.context/ono-m7/IMPLEMENTATION-REPORT.md`.
+`tests/e2e/README.md`, `.context/uno-m7/IMPLEMENTATION-REPORT.md`.
 
 ### Definition of done (M7)
 
@@ -293,7 +293,7 @@ non-fmt-clean build_programs. Rulings R-M7-1…3 in DECISIONS.md. Inventory:
 
 ### Hard gate inherited from M2 (R-M2-22)
 
-`ono fmt` on a file with ANY lex or parse diagnostics reports them (same
+`uno fmt` on a file with ANY lex or parse diagnostics reports them (same
 renderer/cap as `check`) and exits 1 — it NEVER rewrites the file. The
 parser DROPS failed constructs from the Module, so formatting a
 parse-dirty file would silently delete the user's declarations (law 4).
@@ -356,12 +356,12 @@ This is the first consumer of the R-M2-22 bar; M4/M6 inherit the same gate.
 
 ### Scope
 
-1. **CLI:** `ono fmt <files>` rewrites files in place when the output
+1. **CLI:** `uno fmt <files>` rewrites files in place when the output
    differs; prints nothing per unchanged file (propose
    `{escaped_path}: formatted` per changed file); `--check` mode (exit 1 if any
    file WOULD change, writing nothing) for CI — spec-silent surface, record the
    exact contract in DECISIONS.md. Lex/parse-dirty files: report + exit 1, never
-   rewrite (the R-M2-22 gate). `ono check` validation, cap, and status semantics
+   rewrite (the R-M2-22 gate). `uno check` validation, cap, and status semantics
    remain unchanged; M3 applies the same escaped-path record format to both
    commands.
 2. **Canonical style (§6.4 examples are the law where shown):** 2-space
@@ -391,7 +391,7 @@ This is the first consumer of the R-M2-22 bar; M4/M6 inherit the same gate.
      exactly once in the output;
    - property test: for arbitrary parse-clean corpus inputs, fmt never
      panics, output reparses clean, idempotent.
-5. **Fixtures:** spec17.ono and every `tests/fixtures/spec_*.ono` format
+5. **Fixtures:** spec17.uno and every `tests/fixtures/spec_*.uno` format
    idempotently; a new `tests/fmt/` golden-file suite (input → expected
    output pairs, insta or committed goldens — decide in M3-plan) covering
    each style rule; negative: fmt on a parse-error file exits 1 and leaves
@@ -415,7 +415,7 @@ adjacency before formatter layout work relies on it · configuration of any kind
 
 - `cargo build` + `cargo test` green, `cargo fmt --check` clean (Rust), zero
   warnings; the fmt golden suite + idempotency/reparse invariants green.
-- `ono fmt` exit contract 0/1/2 tested (clean/would-change/IO), including
+- `uno fmt` exit contract 0/1/2 tested (clean/would-change/IO), including
   the parse-dirty never-rewrites negative.
 - Style choices (line budget, blank-line cap, trailing-comma canon, CLI
   contract) recorded in DECISIONS.md.

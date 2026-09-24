@@ -1,10 +1,10 @@
 [package]
-name = "zed_ono"
+name = "zed_uno"
 version = "0.1.0"
 edition = "2021"
 publish = false
 license = "MIT"
-description = "Zed extension for the Ono programming language"
+description = "Zed extension for the Uno programming language"
 
 [lib]
 crate-type = ["cdylib"]

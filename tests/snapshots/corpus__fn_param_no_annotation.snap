@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: declared-function parameters require a type annotation: `name: Type`
-  --> fn_param_no_annotation.ono:1:13
+  --> fn_param_no_annotation.uno:1:13
    function f(x) { x }
                ^

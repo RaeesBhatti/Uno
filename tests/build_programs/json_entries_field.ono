@@ -1,9 +1,0 @@
-import "ono:json_value" as json
-import "ono:dict" as dict
-import { Entry } from "ono:dict"
-import { JsonArray, JsonObject, JsonString } from "ono:json_value"
-
-export function main(): Int {
-  let value = JsonObject({ "entries": JsonArray([]), "name": JsonString("value") })
-  return match json.stringify(value) | Ok("{\"entries\":[],\"name\":\"value\"}") => 0 | _ => 1
-}

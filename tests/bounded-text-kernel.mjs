@@ -3,8 +3,8 @@ import {
   builderAppendSlice,
   builderCreate,
   builderFinish,
-} from "../lib/std/ono/bounded_text_shim.mjs";
-import { isErr, isOk } from "../lib/runtime/ono_runtime.mjs";
+} from "../lib/std/uno/bounded_text_shim.mjs";
+import { isErr, isOk } from "../lib/runtime/uno_runtime.mjs";
 
 const zero = builderAppendSlice(builderCreate(0), "", 0, 0);
 if (!isOk(zero) || builderFinish(zero.value) !== "") process.exitCode = 1;

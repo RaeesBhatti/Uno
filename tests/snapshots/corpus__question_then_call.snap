@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: expected `:` in ternary `cond ? then : else`, found newline
-  --> question_then_call.ono:1:14
+  --> question_then_call.uno:1:14
    let v = e?(x)
                 ^

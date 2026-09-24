@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0018]: a block must end with an expression
-  --> block_ends_let.ono:3:3
+  --> block_ends_let.uno:3:3
      let x = 1
      ^^^^^^^^^
    help: end with a value expression

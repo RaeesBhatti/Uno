@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0021]: template tags are at most `module.function`
-  --> template_tag_depth.ono:1:14
+  --> template_tag_depth.uno:1:14
    let v = a.b.c`x`
                 ^^^

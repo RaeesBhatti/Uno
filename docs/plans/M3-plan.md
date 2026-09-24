@@ -1,4 +1,4 @@
-# M3 plan — formatter (`ono fmt`)
+# M3 plan — formatter (`uno fmt`)
 
 Status: M3 is reopened for the mandatory host and source-organization
 prerequisite. No remaining formatter change may begin until §4 is green.
@@ -11,14 +11,14 @@ Apply ground truth in this order:
 
 1. The only compiler/tooling build and run host is exactly
    `aarch64-apple-darwin`. First-party support branches, tests, and support
-   claims for every other host are removed. This does not remove Ono
+   claims for every other host are removed. This does not remove Uno
    language-level extern/platform types, web interfaces, ESM/Node output, or
    CRLF source behavior.
 2. Every production `src/**/*.rs` file, including a file containing
    `#[cfg(test)]` code, has at most 5,000 physical lines. A fail-closed
    `tests/source_layout.rs` enforces this before formatter work and at every
    later gate.
-3. `ono-spec.md` defines the language; `PLAN.md` defines milestone scope;
+3. `uno-spec.md` defines the language; `PLAN.md` defines milestone scope;
    `DECISIONS.md` resolves spec-silent cases; `AGENTS.md` defines engineering
    constraints; live source, tests, diagnostics, and commands describe current
    reality.
@@ -196,7 +196,7 @@ code is not reorganized.
    portability wording, POSIX, WASI/`wasip2`, `unix`, standalone uppercase
    `ARM` support vocabulary, and every unsupported-host/architecture term
    currently present (including Solaris and AIX). The exact current
-   `src/ast.rs:459` Ono match-arm comment is the sole uppercase `ARM`
+   `src/ast.rs:459` Uno match-arm comment is the sole uppercase `ARM`
    exclusion; `ARM-level` in every other context is surfaced. Lowercase
    `arm` in ordinary “match arm” prose remains outside the uppercase host
    vocabulary. A Rust `target_arch = "arm"` line is already surfaced by
@@ -275,7 +275,7 @@ re-exports its parent or glob-imports a child. There is no
 
 ### 3.3 Minimum visibility changes
 
-All existing public formatter items remain at `ono::fmt::*` in `src/fmt.rs`.
+All existing public formatter items remain at `uno::fmt::*` in `src/fmt.rs`.
 No `pub use` is added. New modules are declared with private `mod`.
 
 Only these moved items become `pub(super)`:
@@ -605,7 +605,7 @@ No public compatibility re-export is permitted.
 
 The source move must preserve:
 
-- `tests/fmt_basic.rs` and every `tests/fmt/*.ono` canonical output;
+- `tests/fmt_basic.rs` and every `tests/fmt/*.uno` canonical output;
 - `tests/fmt_props.rs`: idempotence, clean reparse, exact span-erased AST and
   vector order, raw carriers, trivia anchors, and warning stability;
 - formatter private validation failures for lex, parse, AST, carrier, trivia,
@@ -699,14 +699,14 @@ claim can be classified away. Each occurrence inside this fixture is
 documentation has no permitted class:
 
 ```sh
-test "$(printf '%s\n' '#[cfg(unix)]' '// Solaris/AIX ABI branch' 'Ono supports ARM and WASI hosts.' 'name = "wasip2"' 'version = "1.0.4+wasi-0.2.12"' '/// (`0600` on POSIX; umask may only narrow)' | rg -c --pcre2 "$M3_HOST_AUDIT_RE")" -eq 6
-test "$(printf '%s\n' 'Ono supports ARM and WASI hosts.' | rg -c --pcre2 "$M3_HOST_AUDIT_RE")" -eq 1
-test "$(printf '%s\n' 'Ono supports ARM-level hosts.' | rg -c --pcre2 "$M3_HOST_AUDIT_RE")" -eq 1
+test "$(printf '%s\n' '#[cfg(unix)]' '// Solaris/AIX ABI branch' 'Uno supports ARM and WASI hosts.' 'name = "wasip2"' 'version = "1.0.4+wasi-0.2.12"' '/// (`0600` on POSIX; umask may only narrow)' | rg -c --pcre2 "$M3_HOST_AUDIT_RE")" -eq 6
+test "$(printf '%s\n' 'Uno supports ARM and WASI hosts.' | rg -c --pcre2 "$M3_HOST_AUDIT_RE")" -eq 1
+test "$(printf '%s\n' 'Uno supports ARM-level hosts.' | rg -c --pcre2 "$M3_HOST_AUDIT_RE")" -eq 1
 ! printf '%s\n' '/// §4.5 — one match arm. The guard is ARM-level (`Pro(seats) if seats > 10`),' | rg --pcre2 "$M3_HOST_AUDIT_RE"
-! printf '%s\n' 'ordinary Ono match arm terminology' | rg --pcre2 "$M3_HOST_AUDIT_RE"
-! printf '%s\t%s\n' 'affirmative-unsupported-support' 'Ono supports ARM and WASI hosts.' |
+! printf '%s\n' 'ordinary Uno match arm terminology' | rg --pcre2 "$M3_HOST_AUDIT_RE"
+! printf '%s\t%s\n' 'affirmative-unsupported-support' 'Uno supports ARM and WASI hosts.' |
   cut -f1 | rg "$M3_HOST_CLASS_RE"
-! printf '%s\t%s\n' 'affirmative-unsupported-support' 'Ono supports ARM-level hosts.' |
+! printf '%s\t%s\n' 'affirmative-unsupported-support' 'Uno supports ARM-level hosts.' |
   cut -f1 | rg "$M3_HOST_CLASS_RE"
 ```
 
@@ -729,7 +729,7 @@ must satisfy:
 3. `fmt(fmt(src)) == fmt(src)` and clean candidate lex/reparse;
 4. exact span-erased `parse(fmt(src)) == parse(src)`, with actionable refusal
    on the first AST/carrier/trivia/origin discrepancy;
-5. `ono fmt [--check] <file.ono>...` exits 0/1/2 exactly, processes all files,
+5. `uno fmt [--check] <file.uno>...` exits 0/1/2 exactly, processes all files,
    never writes dirty/check/refused input, and reports replacement failures;
 6. property tests generate parse-clean syntax and treat dirty generated input
    as generator failure, never a skipped formatter case;

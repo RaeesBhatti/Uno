@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: expected a type, found `true`
-  --> type_union_nil.ono:1:10
+  --> type_union_nil.uno:1:10
    type X = true | false
             ^^^^

@@ -14,9 +14,9 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     let args: Vec<OsString> = args.iter().map(|s| OsString::from(*s)).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = ono::cli::run(ono::cli::CliInvocation {
+    let code = uno::cli::run(uno::cli::CliInvocation {
         args: &args,
-        io: ono::cli::CliIo {
+        io: uno::cli::CliIo {
             stdout: &mut out,
             stderr: &mut err,
         },
@@ -41,11 +41,11 @@ fn tmp_dir(label: &str) -> PathBuf {
     p
 }
 
-fn list_ono(dir: &Path) -> Vec<PathBuf> {
+fn list_uno(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
         .map(|e| e.expect("entry").path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "ono"))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "uno"))
         .collect();
     files.sort();
     files
@@ -57,12 +57,12 @@ fn list_ono(dir: &Path) -> Vec<PathBuf> {
 fn closed_fixtures() -> Vec<PathBuf> {
     let r = root();
     [
-        "tests/fixtures/spec17.ono",
-        "tests/fixtures/spec_4_4_pipelines.ono",
-        "tests/fixtures/spec_7_2_load_config.ono",
-        "tests/fixtures/spec_12_1_read_user.ono",
-        "tests/fixtures/spec_12_2_extern.ono",
-        "tests/fixtures/spec_2_4_leading_pipe_type.ono",
+        "tests/fixtures/spec17.uno",
+        "tests/fixtures/spec_4_4_pipelines.uno",
+        "tests/fixtures/spec_7_2_load_config.uno",
+        "tests/fixtures/spec_12_1_read_user.uno",
+        "tests/fixtures/spec_12_2_extern.uno",
+        "tests/fixtures/spec_2_4_leading_pipe_type.uno",
     ]
     .iter()
     .map(|p| r.join(p))
@@ -73,9 +73,9 @@ fn closed_fixtures() -> Vec<PathBuf> {
 fn incomplete_fixtures() -> Vec<PathBuf> {
     let r = root();
     [
-        "tests/fixtures/spec_2_4_pipeline_continuation.ono",
-        "tests/fixtures/spec_8_3_let_forms.ono",
-        "tests/fixtures/spec_8_4_bind_then_await.ono",
+        "tests/fixtures/spec_2_4_pipeline_continuation.uno",
+        "tests/fixtures/spec_8_3_let_forms.uno",
+        "tests/fixtures/spec_8_4_bind_then_await.uno",
     ]
     .iter()
     .map(|p| r.join(p))
@@ -83,24 +83,24 @@ fn incomplete_fixtures() -> Vec<PathBuf> {
 }
 
 fn build_programs() -> Vec<PathBuf> {
-    list_ono(&root().join("tests/build_programs"))
+    list_uno(&root().join("tests/build_programs"))
 }
 
 fn e2e_positive() -> Vec<PathBuf> {
-    list_ono(&root().join("tests/e2e/positive"))
+    list_uno(&root().join("tests/e2e/positive"))
 }
 
 /// corpus/ok files that currently typecheck clean (R-M7-3 inventory).
 fn corpus_ok_typeclean() -> Vec<PathBuf> {
     let r = root();
     [
-        "tests/corpus/ok/literals.ono",
-        "tests/corpus/ok/parse_empty_record_pattern.ono",
-        "tests/corpus/ok/parse_extern.ono",
-        "tests/corpus/ok/parse_extern_empty.ono",
-        "tests/corpus/ok/parse_lambdas.ono",
-        "tests/corpus/ok/parse_list_rest_headless.ono",
-        "tests/corpus/ok/parse_template_multiline_hole.ono",
+        "tests/corpus/ok/literals.uno",
+        "tests/corpus/ok/parse_empty_record_pattern.uno",
+        "tests/corpus/ok/parse_extern.uno",
+        "tests/corpus/ok/parse_extern_empty.uno",
+        "tests/corpus/ok/parse_lambdas.uno",
+        "tests/corpus/ok/parse_list_rest_headless.uno",
+        "tests/corpus/ok/parse_template_multiline_hole.uno",
     ]
     .iter()
     .map(|p| r.join(p))
@@ -108,11 +108,11 @@ fn corpus_ok_typeclean() -> Vec<PathBuf> {
 }
 
 fn corpus_ok_all() -> Vec<PathBuf> {
-    list_ono(&root().join("tests/corpus/ok"))
+    list_uno(&root().join("tests/corpus/ok"))
 }
 
 fn corpus_err_all() -> Vec<PathBuf> {
-    list_ono(&root().join("tests/corpus/err"))
+    list_uno(&root().join("tests/corpus/err"))
 }
 
 // ── Stage helpers ─────────────────────────────────────────────────────
@@ -159,7 +159,7 @@ fn assert_build_clean(path: &Path, out: &Path) {
         path.display()
     );
     assert!(
-        out.join("runtime/ono_runtime.mjs").is_file(),
+        out.join("runtime/uno_runtime.mjs").is_file(),
         "runtime not copied for {}",
         path.display()
     );
@@ -206,7 +206,7 @@ fn positive_closed_fixtures_check_fmt_build() {
 #[test]
 fn positive_build_programs_check_fmt_build_node() {
     for path in build_programs() {
-        // helper.ono / userid.ono are libraries (no main) — still check/fmt/build.
+        // helper.uno / userid.uno are libraries (no main) — still check/fmt/build.
         assert_check_clean(&path);
         assert_fmt_check_clean(&path);
         let out = tmp_dir(&format!(
@@ -310,43 +310,43 @@ fn incomplete_fixtures_fmt_only_and_type_reject() {
 /// (relative path under tests/e2e/negative, required diagnostic code substring)
 fn type_error_cases() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("e0300_unbound.ono", "E0300"),
-        ("e0311_field_non_record.ono", "E0311"),
-        ("e0401_type_mismatch.ono", "E0401"),
-        ("e0401_incomplete_if_value.ono", "E0401"),
-        ("e0402_cannot_unify.ono", "E0402"),
-        ("e0502_module_not_found.ono", "E0502"),
-        ("e0502_bare_user_import.ono", "E0502"),
-        ("e0502_file_missing_ext.ono", "E0502"),
-        ("e0601_unknown_field.ono", "E0601"),
-        ("e0631_single_ctor_payload.ono", "E0631"),
-        ("e0632_record_rest.ono", "E0632"),
-        ("e0633_type_equation.ono", "E0633"),
-        ("e0711_wrong_label.ono", "E0711"),
-        ("e0712_missing_label.ono", "E0712"),
-        ("e0713_extra_label.ono", "E0713"),
-        ("e0714_duplicate_label.ono", "E0714"),
-        ("e0801_non_exhaustive.ono", "E0801"),
-        ("e0802_redundant_arm.ono", "E0802"),
-        ("e0803_identity_match.ono", "E0803"),
-        ("e0804_single_arm_match.ono", "E0804"),
-        ("e0805_dead_condition.ono", "E0805"),
-        ("e0806_impossible_match_arm.ono", "E0806"),
-        ("e0807_option_residual.ono", "E0807"),
-        ("e0807_adt_residual.ono", "E0807"),
-        ("e0810_incomparable.ono", "E0810"),
-        ("e0811_dict_key.ono", "E0811"),
-        ("e0820_template_hole.ono", "E0820"),
-        ("e0830_bad_main.ono", "E0830"),
-        ("e0840_question.ono", "E0840"),
-        ("e0841_return.ono", "E0841"),
-        ("e0841_incomplete_if_return.ono", "E0841"),
-        ("e0841_return_in_value_block.ono", "E0841"),
-        ("e0410_bool_return.ono", "E0410"),
-        ("e0412_statement_if_produce_type.ono", "E0412"),
-        ("e0412_incomplete_if_produce.ono", "E0412"),
-        ("e0410_abstract_bool.ono", "E0410"),
-        ("e0413_div_by_zero.ono", "E0413"),
+        ("e0300_unbound.uno", "E0300"),
+        ("e0311_field_non_record.uno", "E0311"),
+        ("e0401_type_mismatch.uno", "E0401"),
+        ("e0401_incomplete_if_value.uno", "E0401"),
+        ("e0402_cannot_unify.uno", "E0402"),
+        ("e0502_module_not_found.uno", "E0502"),
+        ("e0502_bare_user_import.uno", "E0502"),
+        ("e0502_file_missing_ext.uno", "E0502"),
+        ("e0601_unknown_field.uno", "E0601"),
+        ("e0631_single_ctor_payload.uno", "E0631"),
+        ("e0632_record_rest.uno", "E0632"),
+        ("e0633_type_equation.uno", "E0633"),
+        ("e0711_wrong_label.uno", "E0711"),
+        ("e0712_missing_label.uno", "E0712"),
+        ("e0713_extra_label.uno", "E0713"),
+        ("e0714_duplicate_label.uno", "E0714"),
+        ("e0801_non_exhaustive.uno", "E0801"),
+        ("e0802_redundant_arm.uno", "E0802"),
+        ("e0803_identity_match.uno", "E0803"),
+        ("e0804_single_arm_match.uno", "E0804"),
+        ("e0805_dead_condition.uno", "E0805"),
+        ("e0806_impossible_match_arm.uno", "E0806"),
+        ("e0807_option_residual.uno", "E0807"),
+        ("e0807_adt_residual.uno", "E0807"),
+        ("e0810_incomparable.uno", "E0810"),
+        ("e0811_dict_key.uno", "E0811"),
+        ("e0820_template_hole.uno", "E0820"),
+        ("e0830_bad_main.uno", "E0830"),
+        ("e0840_question.uno", "E0840"),
+        ("e0841_return.uno", "E0841"),
+        ("e0841_incomplete_if_return.uno", "E0841"),
+        ("e0841_return_in_value_block.uno", "E0841"),
+        ("e0410_bool_return.uno", "E0410"),
+        ("e0412_statement_if_produce_type.uno", "E0412"),
+        ("e0412_incomplete_if_produce.uno", "E0412"),
+        ("e0410_abstract_bool.uno", "E0410"),
+        ("e0413_div_by_zero.uno", "E0413"),
     ]
 }
 
@@ -402,7 +402,7 @@ fn negative_type_families_check_and_build_no_emit() {
 
 #[test]
 fn negative_e0501_import_cycle() {
-    let path = root().join("tests/e2e/negative/cycle/a.ono");
+    let path = root().join("tests/e2e/negative/cycle/a.uno");
     let (c, _, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(c, 1, "cycle should fail check: {stderr}");
     assert!(
@@ -426,8 +426,8 @@ fn negative_e0501_import_cycle() {
 #[test]
 fn dirty_lex_parse_fmt_never_rewrites_build_writes_nothing() {
     let cases = [
-        root().join("tests/e2e/negative/lex_dirty.ono"),
-        root().join("tests/e2e/negative/parse_dirty.ono"),
+        root().join("tests/e2e/negative/lex_dirty.uno"),
+        root().join("tests/e2e/negative/parse_dirty.uno"),
     ];
     for path in cases {
         let before = std::fs::read(&path).unwrap();
@@ -523,16 +523,16 @@ fn cli_usage_and_io_exit_two() {
     assert_eq!(run_cli(&["check"]).0, 2);
     assert_eq!(run_cli(&["fmt"]).0, 2);
     assert_eq!(run_cli(&["build"]).0, 2);
-    assert_eq!(run_cli(&["check", "/no/such/m7.ono"]).0, 2);
-    assert_eq!(run_cli(&["fmt", "/no/such/m7.ono"]).0, 2);
+    assert_eq!(run_cli(&["check", "/no/such/m7.uno"]).0, 2);
+    assert_eq!(run_cli(&["fmt", "/no/such/m7.uno"]).0, 2);
     assert_eq!(
-        run_cli(&["build", "/no/such/m7.ono", "--out", "/tmp/m7-none"]).0,
+        run_cli(&["build", "/no/such/m7.uno", "--out", "/tmp/m7-none"]).0,
         2
     );
 
     // non-utf8
     let dir = tmp_dir("nonutf8");
-    let bad = dir.join("bin.ono");
+    let bad = dir.join("bin.uno");
     std::fs::write(&bad, [0xFF, 0xFE, 0x00, 0x41]).unwrap();
     let (c, _, err) = run_cli(&["check", bad.to_str().unwrap()]);
     assert_eq!(c, 2, "non-utf8 check: {err}");
@@ -554,9 +554,9 @@ fn cli_usage_and_io_exit_two() {
 fn fmt_then_check_closed_programs() {
     // Format (rewrite) a copy, then check still clean.
     let samples = [
-        root().join("tests/build_programs/list_map.ono"),
-        root().join("tests/e2e/positive/adt_match.ono"),
-        root().join("tests/fixtures/spec17.ono"),
+        root().join("tests/build_programs/list_map.uno"),
+        root().join("tests/e2e/positive/adt_match.uno"),
+        root().join("tests/fixtures/spec17.uno"),
     ];
     for src in samples {
         let dir = tmp_dir(&format!(
@@ -578,9 +578,9 @@ fn fmt_then_check_closed_programs() {
 
 #[test]
 fn fmt_then_build_then_node_build_programs() {
-    let src = root().join("tests/build_programs/question.ono");
+    let src = root().join("tests/build_programs/question.uno");
     let dir = tmp_dir("fmt-build-node");
-    let copy = dir.join("question.ono");
+    let copy = dir.join("question.uno");
     std::fs::copy(&src, &copy).unwrap();
     let (fc, _, ferr) = run_cli(&["fmt", copy.to_str().unwrap()]);
     assert_eq!(fc, 0, "fmt: {ferr}");
@@ -592,9 +592,9 @@ fn fmt_then_build_then_node_build_programs() {
 #[test]
 fn check_clean_implies_build_for_closed() {
     let paths = [
-        root().join("tests/build_programs/match_demo.ono"),
-        root().join("tests/e2e/positive/async_task.ono"),
-        root().join("tests/fixtures/spec_2_4_leading_pipe_type.ono"),
+        root().join("tests/build_programs/match_demo.uno"),
+        root().join("tests/e2e/positive/async_task.uno"),
+        root().join("tests/fixtures/spec_2_4_leading_pipe_type.uno"),
     ];
     for path in paths {
         assert_check_clean(&path);
@@ -610,7 +610,7 @@ fn check_clean_implies_build_for_closed() {
 fn type_dirty_parse_clean_fmt_may_format_r_m7_2() {
     // R-M7-2: fmt is syntax-only; type-dirty parse-clean may format.
     let dir = tmp_dir("type-dirty-fmt");
-    let copy = dir.join("e0300.ono");
+    let copy = dir.join("e0300.uno");
     // Non-canonical spacing so fmt actually rewrites.
     std::fs::write(&copy, b"function f(unused: Int):Int{
   unused
@@ -635,18 +635,18 @@ fn type_dirty_parse_clean_fmt_may_format_r_m7_2() {
 
 #[test]
 fn stdlib_export_alignment_still_holds() {
-    // Pure std packages are lib/std/*.ono; exports live there.
+    // Pure std packages are lib/std/*.uno; exports live there.
     let pairs = [
-        ("std/ono/list", &["map", "filter", "fold", "length", "find"][..]),
-        ("std/ono/result", &["map", "mapErr"][..]),
-        ("std/ono/asyncresult", &["map", "mapErr"][..]),
-        ("std/ono/uint", &["fromInt", "from", "toInt"][..]),
-        ("std/ono/bytes", &["empty", "length", "concat"][..]),
-        ("std/ono/u8", &["fromInt", "toInt"][..]),
-        ("std/ono/refine", &["intInRange", "uintInRange"][..]),
+        ("std/uno/list", &["map", "filter", "fold", "length", "find"][..]),
+        ("std/uno/result", &["map", "mapErr"][..]),
+        ("std/uno/asyncresult", &["map", "mapErr"][..]),
+        ("std/uno/uint", &["fromInt", "from", "toInt"][..]),
+        ("std/uno/bytes", &["empty", "length", "concat"][..]),
+        ("std/uno/u8", &["fromInt", "toInt"][..]),
+        ("std/uno/refine", &["intInRange", "uintInRange"][..]),
     ];
     for (mod_path, names) in pairs {
-        let file = root().join("lib").join(format!("{mod_path}.ono"));
+        let file = root().join("lib").join(format!("{mod_path}.uno"));
         let text = std::fs::read_to_string(&file).unwrap_or_else(|e| {
             panic!("missing {}: {e}", file.display());
         });
@@ -669,28 +669,28 @@ fn negative_inventory_covers_required_families() {
             "missing on-disk negative fixture: {name}"
         );
     }
-    assert!(base.join("cycle/a.ono").is_file());
-    assert!(base.join("cycle/b.ono").is_file());
-    assert!(base.join("lex_dirty.ono").is_file());
-    assert!(base.join("parse_dirty.ono").is_file());
+    assert!(base.join("cycle/a.uno").is_file());
+    assert!(base.join("cycle/b.uno").is_file());
+    assert!(base.join("lex_dirty.uno").is_file());
+    assert!(base.join("parse_dirty.uno").is_file());
 }
 
 #[test]
 fn positive_feature_gap_programs_present() {
     let base = root().join("tests/e2e/positive");
     for name in [
-        "adt_match.ono",
-        "async_task.ono",
-        "pipes_labels.ono",
-        "extern_bind.ono",
+        "adt_match.uno",
+        "async_task.uno",
+        "pipes_labels.uno",
+        "extern_bind.uno",
     ] {
         assert!(base.join(name).is_file(), "missing positive: {name}");
     }
     // Feature coverage also via build_programs:
-    assert!(root().join("tests/build_programs/question.ono").is_file());
-    assert!(root().join("tests/build_programs/list_map.ono").is_file());
-    assert!(root().join("tests/build_programs/tail_sum.ono").is_file());
-    assert!(root().join("tests/build_programs/useAbs.ono").is_file());
-    assert!(root().join("tests/build_programs/multi_main.ono").is_file());
-    assert!(root().join("tests/fixtures/spec17.ono").is_file());
+    assert!(root().join("tests/build_programs/question.uno").is_file());
+    assert!(root().join("tests/build_programs/list_map.uno").is_file());
+    assert!(root().join("tests/build_programs/tail_sum.uno").is_file());
+    assert!(root().join("tests/build_programs/useAbs.uno").is_file());
+    assert!(root().join("tests/build_programs/multi_main.uno").is_file());
+    assert!(root().join("tests/fixtures/spec17.uno").is_file());
 }

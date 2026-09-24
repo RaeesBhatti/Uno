@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0019]: negative integer patterns are not allowed (the pattern grammar has no unary minus)
-  --> neg_int_pattern.ono:2:3
+  --> neg_int_pattern.uno:2:3
      -1 => 0,
      ^
    help: match negatives with guards, e.g. `n if n < 0`

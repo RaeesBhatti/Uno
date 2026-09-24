@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: expected an expression, found `|`
-  --> leading_pipe_expr.ono:1:9
+  --> leading_pipe_expr.uno:1:9
    let x = | y
            ^

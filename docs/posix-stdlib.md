@@ -1,9 +1,9 @@
 # POSIX standard library
 
-The POSIX standard library is the source-backed set of `posix:*` Ono modules.
-Public functions are normal Ono functions. Private direct `extern ... for
+The POSIX standard library is the source-backed set of `posix:*` Uno modules.
+Public functions are normal Uno functions. Private direct `extern ... for
 posix` declarations expose indivisible libc operations. Native policy and
-resource ownership are implemented in Ono; no `rt:posix/*` adapter or
+resource ownership are implemented in Uno; no `rt:posix/*` adapter or
 handwritten runtime remains. The compiler resolves externs by their declared
 ABI path and foreign name, never by a coincidental local function name.
 
@@ -24,21 +24,21 @@ ABI path and foreign name, never by a coincidental local function name.
 - `posix:random` provides bounded operating-system CSPRNG output.
 - `posix:http_client` and `posix:http_server` provide bounded asynchronous TLS
   requests and streaming server transfers over the shared reactor. Response
-  validation/filtering and wire-head construction remain in Ono; the native
+  validation/filtering and wire-head construction remain in Uno; the native
   worker owns only libcurl/TLS and bounded descriptor transfer.
 - `posix:env` and `posix:io` provide argv/environment and terminal/LSP I/O.
   The generated entry module captures `argc`/`argv` directly; `posix:env`
   validates and copies those borrowed values without a handwritten host header.
 
-`ono:bytes` preserves arbitrary bytes including NUL. Contiguous storage,
+`uno:bytes` preserves arbitrary bytes including NUL. Contiguous storage,
 slicing, indexed access, and UTF-8 validation are native leaves; balanced
-joining and endian codecs are ordinary Ono.
+joining and endian codecs are ordinary Uno.
 
 ## Files and ownership
 
 `posix:fs` uses one sealed linear parent type and state-specific subsets:
 
-```ono
+```uno
 extern "<sys/stat.h>" for posix {
   type "int" as FileDescriptor
 }
@@ -63,10 +63,10 @@ neither descriptors nor accepted as file authority.
 
 Opening files uses fixed-signature host-header wrappers around variadic
 `open(2)`. The wrappers select `O_RDONLY`, truncating create, or append mode and
-always set close-on-exec; ordinary Ono unwraps the validated `Path`, constructs
+always set close-on-exec; ordinary Uno unwraps the validated `Path`, constructs
 the linear capability, and translates `errno` into contextual `SystemError`.
 
-Whole-file reads are orchestrated in Ono. They require an explicit byte limit,
+Whole-file reads are orchestrated in Uno. They require an explicit byte limit,
 open a linear read capability, use a direct `fstat` POD result to reject
 non-regular or initially oversized files, and retain at most the declared
 number of bytes. After consuming that allowance they request one proof byte so
@@ -77,9 +77,9 @@ Whole-file reads request at most 1 MiB per syscall. The lower-level streaming
 API permits requests up to 64 MiB; applications should normally use much
 smaller chunks. Its remaining native leaf accepts only a descriptor and bound
 and returns `Result<Option<Bytes>, Int>`; EOF, retry, ownership, `ReadStep`, and
-error policy are implemented in Ono.
+error policy are implemented in Uno.
 
-File writes and closes use direct `write(2)` and `close(2)` externs. Ono retries
+File writes and closes use direct `write(2)` and `close(2)` externs. Uno retries
 interrupted and partial writes, preserves progress, consumes capabilities, and
 constructs result and error values. Native `Bytes` slices use bounded-retention
 views for large remainders and copy small results, making repeated short writes
@@ -102,7 +102,7 @@ claim ownership of the same descriptor.
 
 `posix:stream` is the common byte-I/O capability layer used by processes:
 
-```ono
+```uno
 type StreamDescriptor = StreamDescriptor
 
 type =Stream =
@@ -126,7 +126,7 @@ including when POSIX reports an ambiguous interrupted close.
 
 Pipe endpoints are nonblocking in the parent. `process.spawn` changes a
 transferred child endpoint to blocking mode before execution, which preserves
-the conventional stdin/stdout/stderr contract without allowing the Ono parent
+the conventional stdin/stdout/stderr contract without allowing the Uno parent
 to hang accidentally on a pipe operation.
 
 ## Processes
@@ -137,7 +137,7 @@ exact or inherited working directory, explicit standard-I/O ownership, and a
 child-versus-isolated-group choice. It is the only operation that creates a
 child. It consumes every transferred stream even if spawning fails.
 
-```ono
+```uno
 type =InputSource =
   | InheritInput
   | ClosedInput
@@ -153,7 +153,7 @@ type =OutputSink =
 same process; a finished wait returns `ExitStatus` and reaps it. `signal`
 returns ownership whether signaling succeeds or fails. `ManagedGroup` applies
 signals to the isolated group, which gives timeouts process-tree semantics.
-Ono deliberately has no ownership-dropping `detach`: a child is reaped, or the
+Uno deliberately has no ownership-dropping `detach`: a child is reaped, or the
 still-live linear `Process` is returned. Bounded cleanup gives SIGKILL an
 explicit 1000 ms reap window and returns authority if the child remains live.
 There is no invisible detached reaper thread.
@@ -164,7 +164,7 @@ but no application integer can be passed to `wait` or `signal`.
 `ProcessId` is intentionally different: it is a copyable numeric observation
 for logging and correlation and conveys no process-control authority.
 
-`spawnInteractive` is pure Ono over dedicated child endpoint pipes and `spawn`. It
+`spawnInteractive` is pure Uno over dedicated child endpoint pipes and `spawn`. It
 returns one linear value containing the managed process and parent-side stdin,
 stdout, and stderr handles. Specialized redirection and shell pipelines use
 `childInputPipe`, `childOutputPipe`, `childPipeline`, and `spawn` directly.
@@ -178,18 +178,18 @@ are always bounded binary captures. The fixed request/result relationship does
 not require optional output fields. Internally it creates an isolated group by
 calling the same spawn implementation and uses file-backed transport, so large
 stdin plus simultaneous stdout/stderr cannot pipe-deadlock or accumulate in
-the Ono arena. A violated limit force-terminates and reaps the group, returning
+the Uno arena. A violated limit force-terminates and reaps the group, returning
 the bounded partial captures.
 
-`runWithInput`, `runInherited`, and `spawnInteractive` are Ono conveniences.
+`runWithInput`, `runInherited`, and `spawnInteractive` are Uno conveniences.
 `runInherited` is implemented with `spawn` and `wait`; a wait failure returns
 the still-owned child. The old stringly operations are explicitly named
 `runLegacy`, `runWithInputLegacy`, and `runInheritLegacy` while compiler tooling
-migrates to validated `Command` values. These compatibility functions are Ono
+migrates to validated `Command` values. These compatibility functions are Uno
 code over `run`, `spawn`, and `wait`; they do not widen the native ABI. The
 duplicate positional `runBounded` primitive has been removed.
 
-The POSIX LLVM backend has an Ono-owned descriptor reactor with generation and
+The POSIX LLVM backend has a Uno-owned descriptor reactor with generation and
 reactor identities, bounded poll storage, nonblocking descriptor adoption, and
 explicit readiness waits. Interactive streams and HTTP tasks use the same
 linear authority model, so stale or cross-reactor tokens are rejected without
@@ -208,5 +208,5 @@ The POSIX runtime rejects rather than silently expanding these boundaries:
 - random request: 0–64 MiB.
 
 The compiler itself should still be invoked with an outer timeout and
-`ONO_MAX_HEAP_BYTES`; these host limits complement, rather than replace, the
+`UNO_MAX_HEAP_BYTES`; these host limits complement, rather than replace, the
 library's operation-specific bounds.

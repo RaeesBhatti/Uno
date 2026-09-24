@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0027]: record spread is `...p`
-  --> record_dotdot_spread.ono:1:11
+  --> record_dotdot_spread.uno:1:11
    let v = { ..p, x: 1 }
              ^^
    help: write `...p` (three dots), not `..p`

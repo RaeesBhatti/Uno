@@ -1,9 +1,9 @@
 //! Spec-derived corpus harness (PLAN.md: M2 test infrastructure).
 //!
 //! Convention:
-//! - `tests/corpus/ok/*.ono` must come through the pipeline with ZERO
+//! - `tests/corpus/ok/*.uno` must come through the pipeline with ZERO
 //!   diagnostics.
-//! - `tests/corpus/err/*.ono` must produce at least one diagnostic; the full
+//! - `tests/corpus/err/*.uno` must produce at least one diagnostic; the full
 //!   rendered stderr block is snapshot-tested (review with `cargo insta
 //!   review`, or `INSTA_UPDATE=always cargo test` to accept in bulk).
 //!
@@ -11,9 +11,9 @@
 //! pipeline is lex + parse today (phase gate R-M2-21); when the checker (M4)
 //! lands, extend `pipeline` and every corpus file exercises the new phase too.
 
-use ono::diag::{Diagnostic, FileId, SourceFile};
-use ono::lexer;
-use ono::parser;
+use uno::diag::{Diagnostic, FileId, SourceFile};
+use uno::lexer;
+use uno::parser;
 
 /// Stack size for corpus pipeline runs. Parser frames at depth 500 exceed
 /// the default ~2 MiB test-thread stack. Mirrors `src/main.rs`'s dedicated
@@ -43,7 +43,7 @@ where
 /// Phase gate R-M2-21: lex first; if any lex diagnostics, return them without
 /// parsing. Only lex-clean streams are parsed.
 fn pipeline(name: &str, text: String) -> (SourceFile, Vec<Diagnostic>) {
-    let file = SourceFile::new(ono::diag::SourceFileInput {
+    let file = SourceFile::new(uno::diag::SourceFileInput {
         id: FileId(0),
         name: name.into(),
         text: text,
@@ -57,7 +57,7 @@ fn pipeline(name: &str, text: String) -> (SourceFile, Vec<Diagnostic>) {
     (file, parsed.diagnostics().to_vec())
 }
 
-/// All `.ono` files under `tests/corpus/<dir>`, sorted for deterministic
+/// All `.uno` files under `tests/corpus/<dir>`, sorted for deterministic
 /// ordering. An empty or missing directory is a harness bug, not a pass.
 fn corpus_files(dir: &str) -> Vec<std::path::PathBuf> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -66,12 +66,12 @@ fn corpus_files(dir: &str) -> Vec<std::path::PathBuf> {
     let mut files: Vec<_> = std::fs::read_dir(&root)
         .unwrap_or_else(|e| panic!("cannot read corpus dir {}: {e}", root.display()))
         .map(|entry| entry.expect("corpus dir entry").path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "ono"))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "uno"))
         .collect();
     files.sort();
     assert!(
         !files.is_empty(),
-        "corpus dir {} has no .ono files",
+        "corpus dir {} has no .uno files",
         root.display()
     );
     files

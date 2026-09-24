@@ -8,9 +8,9 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     let args: Vec<OsString> = args.iter().map(|s| OsString::from(*s)).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = ono::cli::run(ono::cli::CliInvocation {
+    let code = uno::cli::run(uno::cli::CliInvocation {
         args: &args,
-        io: ono::cli::CliIo {
+        io: uno::cli::CliIo {
             stdout: &mut out,
             stderr: &mut err,
         },
@@ -37,7 +37,7 @@ export function main(): String {
   return ui.renderHtml(node: tree)
 }
 "#;
-    let path = std::env::temp_dir().join(format!("ono_jsx_smoke_{}.ono", std::process::id()));
+    let path = std::env::temp_dir().join(format!("uno_jsx_smoke_{}.uno", std::process::id()));
     std::fs::write(&path, src).unwrap();
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
@@ -45,7 +45,7 @@ export function main(): String {
         "jsx smoke must typecheck\nstdout: {stdout}\nstderr: {stderr}"
     );
 
-    let out = std::env::temp_dir().join(format!("ono_jsx_out_{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("uno_jsx_out_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     let (code, stdout, stderr) = run_cli(&[
         "build",
@@ -88,7 +88,7 @@ export function main(): String {
 
 #[test]
 fn todo_example_typechecks() {
-    let path = root().join("examples/todo/main.ono");
+    let path = root().join("examples/todo/main.uno");
     let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);
     assert_eq!(
         code, 0,

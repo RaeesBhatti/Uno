@@ -1,4 +1,4 @@
-//! `ono build` CLI + node execution of build_programs (M6).
+//! `uno build` CLI + node execution of build_programs (M6).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,9 +8,9 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     let args: Vec<OsString> = args.iter().map(|s| OsString::from(*s)).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = ono::cli::run(ono::cli::CliInvocation {
+    let code = uno::cli::run(uno::cli::CliInvocation {
         args: &args,
-        io: ono::cli::CliIo {
+        io: uno::cli::CliIo {
             stdout: &mut out,
             stderr: &mut err,
         },
@@ -59,7 +59,7 @@ fn build_and_run(program: &str, out_label: &str) {
 
     // Runtime must be copied.
     assert!(
-        out.join("runtime/ono_runtime.mjs").is_file(),
+        out.join("runtime/uno_runtime.mjs").is_file(),
         "runtime not copied"
     );
 
@@ -77,7 +77,7 @@ fn build_and_run(program: &str, out_label: &str) {
 
 #[test]
 fn build_clean_emits_mjs() {
-    let src = programs_dir().join("list_map.ono");
+    let src = programs_dir().join("list_map.uno");
     let out = tmp_out("clean");
     let (code, stdout, stderr) = run_cli(&[
         "build",
@@ -87,13 +87,13 @@ fn build_clean_emits_mjs() {
     ]);
     assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
     assert!(out.join("list_map.mjs").is_file());
-    assert!(out.join("runtime/std/ono/list.mjs").is_file());
+    assert!(out.join("runtime/std/uno/list.mjs").is_file());
 }
 
 #[test]
 fn build_dirty_writes_nothing() {
     let dir = tmp_out("dirty_src");
-    let bad = dir.join("bad.ono");
+    let bad = dir.join("bad.uno");
     std::fs::write(&bad, b"let x = 1;\n").unwrap();
     let out = tmp_out("dirty_out");
     // Pre-create a marker so we can detect writes.
@@ -128,38 +128,38 @@ fn build_usage_exit_two() {
 
 #[test]
 fn node_tail_sum() {
-    build_and_run("tail_sum.ono", "tail");
+    build_and_run("tail_sum.uno", "tail");
 }
 
 #[test]
 fn node_string_concat() {
     // §4.3 String + String
-    build_and_run("string_concat.ono", "strcat");
+    build_and_run("string_concat.uno", "strcat");
 }
 
 #[test]
 fn node_match() {
-    build_and_run("match_demo.ono", "match");
+    build_and_run("match_demo.uno", "match");
 }
 
 #[test]
 fn node_question() {
-    build_and_run("question.ono", "q");
+    build_and_run("question.uno", "q");
 }
 
 #[test]
 fn node_list_map() {
-    build_and_run("list_map.ono", "list");
+    build_and_run("list_map.uno", "list");
 }
 
 #[test]
 fn node_json() {
-    build_and_run("json_roundtrip.ono", "json");
+    build_and_run("json_roundtrip.uno", "json");
 }
 
 #[test]
 fn node_multi_file() {
-    let src = programs_dir().join("multi_main.ono");
+    let src = programs_dir().join("multi_main.uno");
     let out = tmp_out("multi");
     let (code, stdout, stderr) = run_cli(&[
         "build",
@@ -181,7 +181,7 @@ fn node_multi_file() {
 
 #[test]
 fn build_spec17_emits() {
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/spec17.ono");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/spec17.uno");
     let out = tmp_out("spec17");
     let (code, stdout, stderr) = run_cli(&[
         "build",
@@ -208,13 +208,13 @@ fn build_spec17_emits() {
 
 #[test]
 fn stdlib_exports_align_with_sources() {
-    // Value exports in lib/std/*.ono (and host shims still used as fallback).
+    // Value exports in lib/std/*.uno (and host shims still used as fallback).
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let ono_pairs = [
-        ("std/ono/int", &["toString", "toFloat"][..]),
-        ("std/ono/float", &["toString", "fromHost"][..]),
+    let uno_pairs = [
+        ("std/uno/int", &["toString", "toFloat"][..]),
+        ("std/uno/float", &["toString", "fromHost"][..]),
         (
-            "std/ono/string",
+            "std/uno/string",
             &[
                 "length",
                 "utf16Length",
@@ -230,40 +230,40 @@ fn stdlib_exports_align_with_sources() {
                 "toString",
             ][..],
         ),
-        ("std/ono/bool", &["toString", "toBool"][..]),
+        ("std/uno/bool", &["toString", "toBool"][..]),
         (
-            "std/ono/list",
+            "std/uno/list",
             &[
                 "map", "filter", "fold", "length", "sort", "head", "prepend", "append", "find",
             ][..],
         ),
-        ("std/ono/dict", &["get", "insert", "from"][..]),
-        ("std/ono/set", &["insert", "find", "from", "toList"][..]),
-        ("std/ono/option", &["map", "toBool"][..]),
-        ("std/ono/result", &["map", "mapErr"][..]),
-        ("std/ono/asyncresult", &["map", "mapErr"][..]),
+        ("std/uno/dict", &["get", "insert", "from"][..]),
+        ("std/uno/set", &["insert", "find", "from", "toList"][..]),
+        ("std/uno/option", &["map", "toBool"][..]),
+        ("std/uno/result", &["map", "mapErr"][..]),
+        ("std/uno/asyncresult", &["map", "mapErr"][..]),
         (
-            "std/ono/decode",
+            "std/uno/decode",
             &[
                 "int", "float", "string", "bool", "list", "option", "parse", "map", "attempt",
                 "shape", "record",
             ][..],
         ),
-        ("std/ono/json", &["parse", "stringify"][..]),
-        ("std/ono/log", &["info", "warn", "error"][..]),
-        ("std/ono/uint", &["fromInt", "from", "toInt", "toString"][..]),
+        ("std/uno/json", &["parse", "stringify"][..]),
+        ("std/uno/log", &["info", "warn", "error"][..]),
+        ("std/uno/uint", &["fromInt", "from", "toInt", "toString"][..]),
         (
-            "std/ono/bytes",
+            "std/uno/bytes",
             &["empty", "length", "concat", "slice", "fromUtf8", "toUtf8"][..],
         ),
-        ("std/ono/u8", &["fromInt", "toInt", "toString"][..]),
-        ("std/ono/u16", &["fromInt", "toInt", "toString"][..]),
-        ("std/ono/u32", &["fromInt", "toInt", "toString"][..]),
-        ("std/ono/i32", &["fromInt", "toInt", "toString"][..]),
-        ("std/ono/refine", &["intInRange", "uintInRange"][..]),
+        ("std/uno/u8", &["fromInt", "toInt", "toString"][..]),
+        ("std/uno/u16", &["fromInt", "toInt", "toString"][..]),
+        ("std/uno/u32", &["fromInt", "toInt", "toString"][..]),
+        ("std/uno/i32", &["fromInt", "toInt", "toString"][..]),
+        ("std/uno/refine", &["intInRange", "uintInRange"][..]),
     ];
-    for (mod_path, names) in ono_pairs {
-        let file = root.join("lib").join(format!("{mod_path}.ono"));
+    for (mod_path, names) in uno_pairs {
+        let file = root.join("lib").join(format!("{mod_path}.uno"));
         let text = std::fs::read_to_string(&file).unwrap_or_else(|e| {
             panic!("missing {}: {e}", file.display());
         });
@@ -277,9 +277,9 @@ fn stdlib_exports_align_with_sources() {
 
 #[test]
 fn real_binary_build_success() {
-    let src = programs_dir().join("list_map.ono");
+    let src = programs_dir().join("list_map.uno");
     let out = tmp_out("bin");
-    let output = Command::new(env!("CARGO_BIN_EXE_ono"))
+    let output = Command::new(env!("CARGO_BIN_EXE_uno"))
         .args([
             "build",
             src.to_str().unwrap(),

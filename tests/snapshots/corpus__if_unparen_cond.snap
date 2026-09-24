@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: if condition must be parenthesized
-  --> if_unparen_cond.ono:1:12
+  --> if_unparen_cond.uno:1:12
    let v = if c > 0 { c }
               ^
    help: if (cond) { … }

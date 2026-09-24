@@ -1,6 +1,6 @@
 # DECISIONS
 
-Where the spec (`ono-spec.md`, draft 0.8) is silent,
+Where the spec (`uno-spec.md`, draft 0.8) is silent,
 the simplest conforming interpretation is chosen and recorded here — never
 invented silently (ground rules; CLAUDE.md law 4). Entries are normative for
 this implementation; later milestones refine entries in place rather than
@@ -8,12 +8,12 @@ duplicating them (law 6).
 
 ## Scope cuts (iteration budget)
 
-- **No `ono test` runner, `ono doc`, package manager, source maps,
+- **No `uno test` runner, `uno doc`, package manager, source maps,
   `.d.ts` emission, `--check-externs`.** Spec §12.5/§14/§15 mention them; the
-  deliverable definition is `check`/`fmt`/`build` plus a thin `ono lsp`
+  deliverable definition is `check`/`fmt`/`build` plus a thin `uno lsp`
   language-server subset for editor support — remaining items cut consciously,
   not silently.
-- **`ono lsp` is delivered** (stdio Language Server Protocol 3.17 subset):
+- **`uno lsp` is delivered** (stdio Language Server Protocol 3.17 subset):
   initialize/shutdown, textDocument sync (full), publishDiagnostics from
   `check`, formatting via `fmt`, compiler-backed hover/definition, document
   symbols, scoped/type-aware completion, labeled signature help,
@@ -26,52 +26,52 @@ duplicating them (law 6).
 
 ## Exactly two targets (R-TARGETS-2)
 
-- Ono has exactly two build targets: **`posix`** (default) and **`web`**.
+- Uno has exactly two build targets: **`posix`** (default) and **`web`**.
 - `posix` emits LLVM IR and a linked executable. Its host modules use
   `posix:*`; importing `web:*` is rejected before artifact creation.
 - `web` emits browser-compatible ESM. Its host modules use `web:*`; importing
   `posix:*` is rejected before artifact creation.
-- `ono:*` and `file:*` are available to both targets when their implementations
+- `uno:*` and `file:*` are available to both targets when their implementations
   are portable.
 - The former `js` target, `nodejs:*` import scheme, Node stdlib, Node runtime
   shims, and Node server examples are removed. A JavaScript engine may still be
-  used as a test harness for browser-neutral ESM; it is not an Ono target.
-- Web builds copy only `ono_runtime.mjs` and `runtime/std/ono`; target-specific
+  used as a test harness for browser-neutral ESM; it is not a Uno target.
+- Web builds copy only `uno_runtime.mjs` and `runtime/std/uno`; target-specific
   modules and their extern shims are copied from the checked web module graph.
   POSIX shims can therefore never leak into a web artifact.
 - A portable module may provide an optimized web host implementation as
-  `runtime/std/ono/<name>.web.mjs`. POSIX compiles the unqualified Ono source;
+  `runtime/std/uno/<name>.web.mjs`. POSIX compiles the unqualified Uno source;
   web imports select the qualified artifact. This keeps host optimizations such
   as `Dict` change metadata without making them part of the native runtime ABI.
 
 ## Selfhost LLVM is the compiler (R-SELFHOST-1)
 
-- **The Ono compiler is selfhosted** under `src/`: `emit_llvm` emits the
+- **The Uno compiler is selfhosted** under `src/`: `emit_llvm` emits the
   complete native runtime and program IR, while clang validates generated host
   adapters and links the result. There is no Rust host or handwritten C
   runtime.
-- **Seed binary**: `bin/ono` is the bootstrap root. Rebuild with
-  `./tools/bootstrap.ono`. Absolute zero-binary bootstrap from source alone is
+- **Seed binary**: `bin/uno` is the bootstrap root. Rebuild with
+  `./tools/bootstrap.uno`. Absolute zero-binary bootstrap from source alone is
   impossible.
 - **Fixed-point**: bootstrap builds two temporary stages and compares their IR
   and binaries. If they differ, it builds a third and requires stage2≡stage3.
-  `ONO_TARGET_TRIPLE` is pinned (default `arm64-apple-macosx14.0.0`). Successful
+  `UNO_TARGET_TRIPLE` is pinned (default `arm64-apple-macosx14.0.0`). Successful
   stages are removed; failed `/tmp` stages are retained for diagnosis.
-- **Gating / bootstrap tooling** is shebang Ono under `tools/` (e.g.
-  `./tools/validate.ono`), not bash and not a second prebuilt CLI. Check-parity
-  uses MANIFEST expect (optional second oracle if another `ono` is on PATH).
+- **Gating / bootstrap tooling** is shebang Uno under `tools/` (e.g.
+  `./tools/validate.uno`), not bash and not a second prebuilt CLI. Check-parity
+  uses MANIFEST expect (optional second oracle if another `uno` is on PATH).
   LLVM golden exits are host-free.
-- **`ONO_TARGET_TRIPLE`** sets both IR `target triple` and clang `-target`
+- **`UNO_TARGET_TRIPLE`** sets both IR `target triple` and clang `-target`
   (`pipeline.clangLinkArgs`). Cross-target tests assert linked binary arch via
   `file(1)`.
 - **Closures**: ARC-managed closure objects use the generated env-first calling
   convention and retain their captured environment. Arity ≤ 3.
 - **`dict.from`** and dictionary literals are ordinary `Dict(entries)` records;
-  duplicate rejection and dictionary operations live in Ono.
+  duplicate rejection and dictionary operations live in Uno.
 - **Editor packaging** (`zed-extension/`) may still use Rust/WASM for the
-  Zed host glue only — not the Ono language compiler. Binary discovery prefers
-  `bin/ono` / `~/.local/bin/ono` (selfhost seed), not `target/{release,debug}/ono`.
-  LSP is the selfhost stdio server (`ono lsp`) and advertises diagnostics,
+  Zed host glue only — not the Uno language compiler. Binary discovery prefers
+  `bin/uno` / `~/.local/bin/uno` (selfhost seed), not `target/{release,debug}/uno`.
+  LSP is the selfhost stdio server (`uno lsp`) and advertises diagnostics,
   formatting, hover/definition/symbols, completion/signature help,
   references/rename, highlights, semantic tokens, and quick fixes.
 - **Runtime memory**: generated ARC owns native managed values. Allocations and
@@ -81,28 +81,28 @@ duplicating them (law 6).
   processes remain bounded with `timeout(1)` as independent non-progress
   protection.
 - **LSP wire boundary**: JSON-RPC is structurally parsed once by the ordinary
-  Ono JSON parser over bounded native text/decimal leaves. Document
+  Uno JSON parser over bounded native text/decimal leaves. Document
   text/version/analysis is one
   immutable snapshot; analysis is cached per version. The parity gate includes
   a 128 KiB open under a 512 MiB heap ceiling.
 - **Atomic promotion**: compiler/install copies use a same-directory temporary
-  followed by `rename(2)` semantics (`mv`). Never truncate `bin/ono` or an
-  installed Ono executable in place while an editor may have it mapped as an
+  followed by `rename(2)` semantics (`mv`). Never truncate `bin/uno` or an
+  installed Uno executable in place while an editor may have it mapped as an
   LSP; macOS can otherwise kill launches during Mach-O signature validation.
 
 ## POSIX target (R-POSIX-1 / R-POSIX-LLVM)
 
-- **`ono build --target posix`** (selfhost default) emits **LLVM IR** (`.ll`)
+- **`uno build --target posix`** (selfhost default) emits **LLVM IR** (`.ll`)
   containing the program and complete runtime, emits exact C adapters only for
   declared host APIs, and links those two generated files with **clang** plus
   named system libraries. No handwritten C runtime and no `rustc` exist on the
   compiler or user-program path.
-- Env: `ONO_CLANG_BIN` (default `clang`) and `ONO_TARGET_TRIPLE` (IR + clang
+- Env: `UNO_CLANG_BIN` (default `clang`) and `UNO_TARGET_TRIPLE` (IR + clang
   `-target`).
 - Dirty gate unchanged: no write on diagnostics.
-- **Import policy:** POSIX builds allow only `ono:`, `posix:`, and
+- **Import policy:** POSIX builds allow only `uno:`, `posix:`, and
   `file:`. `web:` is refused before emission. Scheme parsing accepts `posix:` for all commands
-  so `check`/`lsp` can resolve `lib/std/posix/*.ono`.
+  so `check`/`lsp` can resolve `lib/std/posix/*.uno`.
 - **`posix:` surface (minimal host API):**
   - `posix:io` — `print` / `eprint` / `write` / `ewrite` → `Printed` | `Written`
   - `posix:fs` — `readText` / `writeText` / `readBytes` / `writeBytes` / `exists`
@@ -110,11 +110,11 @@ duplicating them (law 6).
   - `posix:env` — `args(unused: Int)` / `get(name: String)`
   - `posix:process` — `exit(code: Int): Never`
   Nullary functions remain illegal; `args` takes a dummy `unused: Int` (same
-  pattern as `ono:date` clocks).
-- **Representation:** one tagged C `OnoVal`; ADTs/lists/records mirror the JS
-  host enough that pure `ono:` modules share semantics. Operators
+  pattern as `uno:date` clocks).
+- **Representation:** one tagged C `UnoVal`; ADTs/lists/records mirror the JS
+  host enough that pure `uno:` modules share semantics. Operators
   and common protocol methods call runtime shims even when the std package is
-  not on the module graph (so `Int` arithmetic works without `import "ono:int"`).
+  not on the module graph (so `Int` arithmetic works without `import "uno:int"`).
   `?` uses `with_prop` + a thread-local Err stash (no C longjmp).
 - **Async:** `async`/`await` erase to sync on POSIX (no event loop). Prefer
   sync `main` returning `T` | `Result<T, E>`.
@@ -175,12 +175,12 @@ duplicating them (law 6).
   record-classified and reports E0017 rather than E0027 — accepted: both
   diagnose the construct, and the classifier stays one shared predicate.
   Rationale for the Newline-skipping lookahead: in the spec's
-  own §17 program (ono-spec.md) `schema.shape({` is
+  own §17 program (uno-spec.md) `schema.shape({` is
   followed by a Newline token before `name:`; `name` is not a §2.4
   continuation token, so the Newline survives the suppression pass, and a
   literal reading of §2.5 ("the first token inside is `identifier:` or
   `...`") would classify the `{` as a block and break the committed
-  spec17.ono fixture in M2. The hole rule is written down because a hole
+  spec17.uno fixture in M2. The hole rule is written down because a hole
   is an arbitrary expression, so spec-legal code can emit Newlines before
   TemplateMiddle/TemplateTail that survive the suppression pass
   (TemplateTail is not a continuation token) — without the rule, M2 would
@@ -194,7 +194,7 @@ duplicating them (law 6).
   `UpperIdent = [A-Z][A-Za-z0-9]*`. `_` is **not** an identifier character
   anywhere: it exists only as the standalone `Underscore` token and between
   digits of numeric literals. Rationale: §2.2 makes casing **syntax**
-  (ono-spec.md:104-110), and a habitual `[a-z][A-Za-z0-9_]*` scanner would
+  (uno-spec.md:104-110), and a habitual `[a-z][A-Za-z0-9_]*` scanner would
   silently accept `snake_case`, quietly falsifying the law; non-ASCII
   letters (uncased scripts, `é`, `Δ`) have no casing to classify and hit
   E0001 outside strings/comments/templates. Tested negatively (`foo_bar`
@@ -209,7 +209,7 @@ duplicating them (law 6).
 - **Raw newlines inside template literal parts are legal and kept verbatim**
   (spec is silent; simplest conforming choice — matches JS), except that
   CRLF is normalized per the CRLF ruling below. Tested in M1.
-- **Escapes inside template parts:** §2.3 (ono-spec.md:121) defines the
+- **Escapes inside template parts:** §2.3 (uno-spec.md:121) defines the
   escape set for String literals only. Ruling: template parts recognize the
   String escape set (`\n \t \\ \" \u{…}`) plus `` \` `` for a literal
   backtick and `\$` for a literal `${`; an unknown escape in a template part
@@ -299,7 +299,7 @@ duplicating them (law 6).
   spec assigns them.
 - **There is no `;` token** (no spec grammar or example uses one; newlines
   terminate constructs, §2.4): `;` falls to E0001 with the pointed hint
-  "Ono has no semicolons". Likewise `&` alone (only `&&` exists, §4.3) and
+  "Uno has no semicolons". Likewise `&` alone (only `&&` exists, §4.3) and
   the stray block-comment opener `/*` (§2.1: no block comments) get pointed
   hints. Single quotes — the most common TypeScript string habit — get the
   same treatment with a recovery rule: on `'`, if a closing `'` appears later
@@ -315,7 +315,7 @@ duplicating them (law 6).
   the file and later errors still surface.
 - **Renderer:** diagnostics render as the §15 block (error[CODE], source
   line, caret underline, help line) plus one `--> file:line:col` location
-  line — §15 shows single-file examples; `ono check a.ono b.ono`
+  line — §15 shows single-file examples; `uno check a.uno b.uno`
   needs the file named. Caret columns count characters (never bytes); tab
   prefixes are echoed as tabs; multi-line spans clamp to their start line.
   The echoed line is clamped to a 60-character window each side of the span
@@ -329,7 +329,7 @@ duplicating them (law 6).
   correct; a raw ESC cannot inject terminal escapes through the echo —
   diagnostic *messages* likewise name control/invisible characters as
   `U+XXXX` instead of embedding them).
-- **`ono check` renders at most 20 diagnostics per file** (spec-silent CLI
+- **`uno check` renders at most 20 diagnostics per file** (spec-silent CLI
   decision), then one `... and K more errors` summary line; the true total
   always appears in the `{path}: N error(s)` line and drives the exit code.
   Rationale: a minified one-line file can carry tens of thousands of errors,
@@ -387,7 +387,7 @@ duplicating them (law 6).
 - **Let-LHS irrefutability is a class-plus-check split.** `LetLhs` restricts
   the top-level pattern CLASS structurally (name, record pattern,
   constructor pattern — §4.5 admits the latter two "because they are
-  irrefutable", ono-spec.md:593-595), but record/ctor patterns carry
+  irrefutable", uno-spec.md:593-595), but record/ctor patterns carry
   arbitrary subpatterns, so refutable forms like `let { x: 42 } = p` and
   `let User(name: None) = u` are representable. Recursive irrefutability of
   subpatterns is a CHECK, not a shape, owned by **M4** alongside the
@@ -408,30 +408,30 @@ duplicating them (law 6).
   delivered the negative parse tests (E0026, expression `.Upper`/`?.Upper`
   and type position alike) with the hint pointing at the
   `import { type T, Ctor } from "…"` form.
-- **Extern foreign names must be Ono-lexable camelCase identifiers**
+- **Extern foreign names must be Uno-lexable camelCase identifiers**
   (`ExternFn.foreign_name: LowerName`). The spec is silent on foreign-name
   casing, and real JS modules export PascalCase (`DateTime`) and snake_case
   (`parse_iso`) names. Ruling: oddly-named exports are bound through the
   same one-line JS re-export shim §12.2 itself prescribes for default
-  exports (ono-spec.md:1155-1159) — re-export the value under a camelCase
+  exports (uno-spec.md:1155-1159) — re-export the value under a camelCase
   name from the shim module the extern block names. The simplest
   interpretation consistent with the spec's stated mechanism; the schema is
   not widened.
 - **Target implementations extend `extern`; they do not create a parallel FFI.**
   `extern "./shim.mjs" for web implements { foreign as fallback }` selects a
-  foreign named export in place of an existing same-module Ono function only
+  foreign named export in place of an existing same-module Uno function only
   for web emission. The fallback owns the one signature and remains the native
   implementation. The AST has a web-specific declaration variant rather than
   a free-form target string; unsupported targets are therefore unrepresentable.
   Empty blocks, missing function fallbacks, and duplicate implementations are
   E0503. Selection is compile-time and missing shims fail the selected build.
 - **`test` is lexed as an unconditional keyword per §2.6**
-  (ono-spec.md:198-199), which makes a module bound as `test`
-  unaddressable: `import "std/test"` (ono-spec.md:1204, 1286) would bind
+  (uno-spec.md:198-199), which makes a module bound as `test`
+  unaddressable: `import "std/test"` (uno-spec.md:1204, 1286) would bind
   the module name `test`, and every qualified call `test.assertEq(...)`
   would begin with a keyword token. Dormant under the existing scope cut
   (std/test and the test runner are out of scope), but recorded so a later
-  milestone (M4 module binding, or a future `ono test`) does not
+  milestone (M4 module binding, or a future `uno test`) does not
   rediscover it the hard way. Resolution deferred to the spec.
 
 ## Parsing (M2)
@@ -555,7 +555,7 @@ where noted); R-M2-21…32 arose during detailed planning.
 - **R-M2-22 (no error AST node):** the frozen schema has no error node; a
   failed construct records its diagnostic and is DROPPED (module-level: the
   decl; block-level: the item). Safe because EVERY consumer of a Module
-  with nonempty parse diagnostics is barred: M3 `ono fmt` reports and exits
+  with nonempty parse diagnostics is barred: M3 `uno fmt` reports and exits
   1, NEVER rewrites (reprinting a Module from which failed declarations
   were dropped would silently delete user code — law 4); M4 check keeps the
   same gate.
@@ -635,7 +635,7 @@ where noted); R-M2-21…32 arose during detailed planning.
   milestone can lint or reject it without a parser change.
 - **R-M2-35 (E0631 deferred to M4):** `type UserId = UserId(Int)` — a
   single-constructor type whose only constructor has an unnamed payload
-  (ono-spec.md:309-317, E0631) — parses CLEAN in M2. Whether the payload
+  (uno-spec.md:309-317, E0631) — parses CLEAN in M2. Whether the payload
   is "unnamed" and the type single-constructor is declaration-shape
   semantics, not surface syntax; **M4 owns E0631 and owes its negative
   test**, matching the sibling deferrals (Let-LHS recursive
@@ -663,7 +663,7 @@ where noted); R-M2-21…32 arose during detailed planning.
   into the normative newline-contract statement above — a block's `{` is
   consumed in the ambient mode; a template hole's terminator is matched
   inside the hole's Skip scope. Pinned by ok fixtures
-  `parse_block_after_skipped_newline.ono` / `parse_template_multiline_hole.ono`.
+  `parse_block_after_skipped_newline.uno` / `parse_template_multiline_hole.uno`.
 - **R-M2-38 (paren-erased name spans):** the AST has no paren node
   (R-M2-8), so `(name)` yields `ExprKind::Var` whose NODE span includes the
   parentheses — the one exception to the bare-`String`-leaf convention
@@ -688,7 +688,7 @@ where noted); R-M2-21…32 arose during detailed planning.
 - **R-M2-41 (Skip-context `else` on its own line):** inside Skip contexts
   (e.g. match-arm bodies) `if (c) { … }` NEWLINE `else { … }` parses —
   the newline is skipped before `else` is seen — although the same text
-  inside a block is E0011 (`else_own_line.ono`). Acknowledged consequence
+  inside a block is E0011 (`else_own_line.uno`). Acknowledged consequence
   of the newline contract, same class as R-M2-32's E0017-vs-E0027 note.
 - **R-M2-42 (`..` constructor spread is parse-neutral):** `..expr` spread
   arguments parse for ANY callee (upper or lower) and ANY argument count;
@@ -701,7 +701,7 @@ where noted); R-M2-21…32 arose during detailed planning.
 - **R-M2-44 (headless rest list pattern):** `[...rest]` is accepted
   although §4.5's examples list only exact and head-rest forms — simplest
   conforming reading (`[h, ...t]` minus required heads). Pinned by ok
-  fixture `parse_list_rest_headless.ono`.
+  fixture `parse_list_rest_headless.uno`.
 - **R-M2-45 (`_` is not a definition-site binder):** `(_) => 1`,
   `function f(_: Int)`, and `extern` parameter `_` are E0011 ("expected a
   lowercase name …") — definition sites require real lowercase names.
@@ -722,10 +722,10 @@ where noted); R-M2-21…32 arose during detailed planning.
 
 ### Rulings R-M2-49 … R-M2-51 (code-review round 3)
 
-- **R-M2-49 (superseded by R-STD-ONO):** extern members **may** declare type
+- **R-M2-49 (superseded by R-STD-UNO):** extern members **may** declare type
   parameters (`function map<T, U>(…)`). Polymorphic host kernels are required
-  for portable `ono:*` packages implemented as `.ono` + thin shims. Runtime JS
-  erases parameters; the checker treats them like polymorphic Ono functions.
+  for portable `uno:*` packages implemented as `.uno` + thin shims. Runtime JS
+  erases parameters; the checker treats them like polymorphic Uno functions.
 - **R-M2-50 (empty record pattern accepted):** `{}` in pattern position
   parses as a record pattern with zero fields (match arms and let-LHS
   alike). Same nothing-to-forbid class as R-M2-34 (empty named-import
@@ -752,7 +752,7 @@ where noted); R-M2-21…32 arose during detailed planning.
 
 ### Corpus fixture convention (M2)
 
-Spec-derived snippet fixtures live in `tests/fixtures/*.ono` and each must
+Spec-derived snippet fixtures live in `tests/fixtures/*.uno` and each must
 lex AND parse with zero diagnostics (`tests/parser.rs::fixtures_parse_clean`).
 Extraction rule: copy the fence INTERIOR verbatim, never a ``` fence line,
 never prose, never across fences. Declaration-shaped snippets are
@@ -768,7 +768,7 @@ file per named negative, snapshots reviewed by hand before acceptance.
 
 ## Formatting
 
-- **R-M3-1 (resolved label-order sequencing):** `ono-spec.md` §6.4 remains
+- **R-M3-1 (resolved label-order sequencing):** `uno-spec.md` §6.4 remains
   normative: labeled arguments of declared calls ultimately print in
   declaration order. Parser output cannot determine declaration identity,
   imported signatures, or function-valued calls, and §4.2 forbids blind
@@ -806,7 +806,7 @@ file per named negative, snapshots reviewed by hand before acceptance.
   byte-identical; and `"let x = 1\n\n\n"` becomes `"let x = 1\n\n"`. The two
   declaration outputs reparse with one trailing blank at the same file-edge
   anchors, are byte-idempotent, and never gain another LF.
-- **R-M3-4 (multiply linked formatter inputs):** `ono fmt`, including
+- **R-M3-4 (multiply linked formatter inputs):** `uno fmt`, including
   `--check`, accepts a regular file only when its platform link count is exactly
   one. A count greater than one is an exit-2 refusal with the exact stderr
   record
@@ -834,7 +834,7 @@ file per named negative, snapshots reviewed by hand before acceptance.
   continuation makes it legal. In particular, argument and record-field
   colon-to-value conflicts have these exact canonical forms:
 
-  ```ono
+  ```uno
   let callEol = f(
     name: // keep
       1,
@@ -961,7 +961,7 @@ product-visible choices that production formatter code may depend on.
   `{escaped_path}:{line}:{column}: warning: exported module-level function \`{display_name}\` should have a return type annotation`
   `{escaped_path}:{line}:{column}: warning: postfix \`?\` should terminate its binding`
 
-- **R-M3-11 (CLI grammar and records):** `ono fmt [--check] <file.ono>...`;
+- **R-M3-11 (CLI grammar and records):** `uno fmt [--check] <file.uno>...`;
   `--check` is the only flag and must occur once, first. Missing files,
   duplicate/misplaced `--check`, and unknown flags are exit 2. Write mode
   replaces only differing clean files, then prints `{escaped_path}: formatted`;
@@ -1065,7 +1065,7 @@ product-visible choices that production formatter code may depend on.
   reverse non-inert arguments. Formatter CLI wiring of protocols may follow;
   the reorder API is public for `fmt` consumers.
 
-- **R-M4-4 (stdlib signature table):** `src/check/stdlib.rs` owns Ono-side
+- **R-M4-4 (stdlib signature table):** `src/check/stdlib.rs` owns Uno-side
   signatures for `std/{bool,int,float,string,list,dict,set,option,result,task,
   cell,decode,json,log}` plus a minimal `web/http` stub so the §17 fixture
   typechecks. Runtime JS (M6) must not disagree with these signatures.
@@ -1091,8 +1091,8 @@ product-visible choices that production formatter code may depend on.
 
 ### Schema/domain boundary
 
-`ono:schema` describes structural wire representation, not application-domain
-meaning. Its primitive leaves correspond to Ono/JSON scalar types; structural
+`uno:schema` describes structural wire representation, not application-domain
+meaning. Its primitive leaves correspond to Uno/JSON scalar types; structural
 combinators cover lists, explicit nulls, and named product types. Object-member
 presence is a separate `Field<T>` kind: `schema.required(values:)` and
 `schema.optional(values:)` are legal only inside `schema.shape`, while
@@ -1104,7 +1104,7 @@ encoding preserves Dict insertion order. Arbitrary `Dict<K, V>` is not a JSON
 primitive because JSON object keys are always strings. Canned validators such
 as `email`, `uuid`, or `minLength` do not belong in the schema core because
 returning `Schema<String>` would validate an invariant without making it part
-of the Ono type.
+of the Uno type.
 
 Domain modules instead own opaque nominal types and bridge them with
 `schema.transform(from:, decode:, encode:)`. The forward conversion is partial
@@ -1113,13 +1113,13 @@ The reverse conversion is total: a valid `Value` must always have a wire
 representation. This preserves the rule that invalid domain states are
 unrepresentable while keeping the schema runtime domain-agnostic.
 
-Schemas are data descriptions, not executable format operations. `ono:json`
+Schemas are data descriptions, not executable format operations. `uno:json`
 interprets a `Schema<T>` into a first-class `Codec<String, T>` with
-`json.codec(using:)`; `ono:codec` executes it with `codec.decode(input:,using:)`
+`json.codec(using:)`; `uno:codec` executes it with `codec.decode(input:,using:)`
 and `codec.encode(value:,using:)`. The generic `Codec<Wire, Value>` abstraction
 lets another format provide its own interpreter without changing schema or
 application code. Genuinely unknown JSON trees use the separate closed ADT in
-`ono:json_value`; typed JSON never passes through that dynamic tree.
+`uno:json_value`; typed JSON never passes through that dynamic tree.
 
 - **R-M5-2 (exhaustiveness scope):** unguarded arms only. Catch-alls are `_`
   and bare bindings (`p as name` peels to `p`). Bool requires both literals;
@@ -1197,24 +1197,24 @@ application code. Genuinely unknown JSON trees use the separate closed ADT in
 
 - **R-ADT-SYMBOL (constructor tags are unique Symbols, 2026-07-29):** Multi-ctor
   ADT values are frozen objects whose `tag` field is a **unique Symbol**, never
-  a string. Identity is `Symbol.for("ono.ctor." + name)` via
-  `lib/runtime/ono_runtime.mjs` (`ctorTag`, `nullaryCtor`, `payloadCtor`,
+  a string. Identity is `Symbol.for("uno.ctor." + name)` via
+  `lib/runtime/uno_runtime.mjs` (`ctorTag`, `nullaryCtor`, `payloadCtor`,
   `shapeCtor`, prelude `Some`/`None`/`Ok`/`Err`). Match codegen compares
-  `scrut.tag === __ono.ctorTag("Name")`. Shims **must** import constructors /
+  `scrut.tag === __uno.ctorTag("Name")`. Shims **must** import constructors /
   helpers from the shared runtime — no hand-rolled `{ tag: "None" }` objects.
   Single-ctor shapes remain tag-free records (unchanged). Wire edges that need
   JSON (e.g. `web:app` state) use `toWire` / `fromWire` to lower/revive Symbol
   tags as string names.
 
 - **R-M6-2 (runtime path):** Source lives at `lib/runtime/` (next to `lib/std/`).
-  `ono build` copies it to `<out>/runtime/`. Hand-written shims under `lib/std`
+  `uno build` copies it to `<out>/runtime/`. Hand-written shims under `lib/std`
   and `lib/nodejs` use ordinary relative imports
-  (`../runtime/ono_runtime.mjs`); the compiler does not rewrite them. Emitted
-  modules use relative paths into `<out>/runtime/`. Override with `ONO_RUNTIME`
-  (directory containing `ono_runtime.mjs`). Dev fallback:
+  (`../runtime/uno_runtime.mjs`); the compiler does not rewrite them. Emitted
+  modules use relative paths into `<out>/runtime/`. Override with `UNO_RUNTIME`
+  (directory containing `uno_runtime.mjs`). Dev fallback:
   `CARGO_MANIFEST_DIR/lib/runtime`.
 
-- **R-M6-3 (`ono build` CLI):** `ono build <file.ono>... [--out <dir>]` with
+- **R-M6-3 (`uno build` CLI):** `uno build <file.uno>... [--out <dir>]` with
   default `--out` = `dist`. Lex → parse → typecheck (module graph). On any
   diagnostic: render like `check`, exit 1, **write nothing**. On success:
   emit one `.mjs` per user module (basename under out), copy runtime, exit 0.
@@ -1225,45 +1225,45 @@ application code. Genuinely unknown JSON trees use the separate closed ADT in
   `Ok` with a deterministic body (active/inactive users) so §17 `main` runs
   under node without network. No real fetch.
 
-- **R-M6-5 (`?` emission):** `expr?` emits `__ono.prop(expr)`, which returns
-  the Ok payload or throws `{ __ono_prop: Err }`. Every emitted function body
-  wraps in `try/catch` that returns `__ono_prop` and rethrows other errors.
+- **R-M6-5 (`?` emission):** `expr?` emits `__uno.prop(expr)`, which returns
+  the Ok payload or throws `{ __uno_prop: Err }`. Every emitted function body
+  wraps in `try/catch` that returns `__uno_prop` and rethrows other errors.
   This preserves early-return semantics across nested expressions (IIFE-safe).
 
-- **Cuts reaffirmed:** no `.d.ts`, no source maps, no `ono test` runner
+- **Cuts reaffirmed:** no `.d.ts`, no source maps, no `uno test` runner
   (`test` decls typechecked, stripped from build output).
 
 ## Hardening (M7)
 
-- **R-M7-1 (`ono check` uses the module graph):** `ono check <file>` builds
-  the same import graph as `ono build` for each CLI entry (lex/parse → resolve
+- **R-M7-1 (`uno check` uses the module graph):** `uno check <file>` builds
+  the same import graph as `uno build` for each CLI entry (lex/parse → resolve
   relative imports from the filesystem → typecheck). Multi-file CLI batches
   still process entries independently (max-severity exit); each entry's
   dependencies are loaded for that entry only. Fixes the pre-M7 hole where
   `check` typechecked a single isolated module and reported E0502 for
   same-directory imports that `build` resolved cleanly
-  (`tests/build_programs/multi_main.ono`, `useAbs.ono`).
+  (`tests/build_programs/multi_main.uno`, `useAbs.uno`).
 
 - **R-M7-2 (fmt is syntax-only on type-dirty parse-clean):** reaffirm
-  R-M2-22: `ono fmt` refuses lex/parse-dirty inputs and never rewrites them.
-  Type-dirty but parse-clean inputs **may** format (syntax-directed). `ono
+  R-M2-22: `uno fmt` refuses lex/parse-dirty inputs and never rewrites them.
+  Type-dirty but parse-clean inputs **may** format (syntax-directed). `uno
   build` must not emit on any diagnostic (lex/parse/type). Proven by
   `tests/e2e_deliverable.rs` (`type_dirty_parse_clean_fmt_may_format_r_m7_2`).
 
-- **R-M7-3 (corpus/ok incomplete programs):** `tests/corpus/ok/*.ono` are
+- **R-M7-3 (corpus/ok incomplete programs):** `tests/corpus/ok/*.uno` are
   parse+fmt fixtures. Files that intentionally use unbound free vars or
-  missing import targets type-reject under `ono check`; they remain in the
+  missing import targets type-reject under `uno check`; they remain in the
   positive **parse / fmt --check** matrix, not the closed-program check/build
   matrix. Typeclean corpus/ok files are enumerated in
   `tests/e2e_deliverable.rs` (`corpus_ok_typeclean`). Incomplete
-  `tests/fixtures/spec_*.ono` snippets follow the same rule.
+  `tests/fixtures/spec_*.uno` snippets follow the same rule.
 
 ## Language cuts
 
 - **R-NO-DYNAMIC (no `Dynamic` type):** `Dynamic` is removed from the
   language and prelude. Opacity is expressed with **abstract types** (§3.4)
   and ADTs, not an untyped hole. Known wire shapes use `Schema<T>` and a
-  format `Codec<Wire, T>`; unknown JSON trees use `ono:json_value.Value`.
+  format `Codec<Wire, T>`; unknown JSON trees use `uno:json_value.Value`.
   Extern signatures declare concrete or abstract types
   only (hint updated). Host handles (`Timer`, `Response`, `nodejs/net`
   `Conn`/`Listener`) are abstract brands, not `Dynamic`. Rationale: one
@@ -1275,15 +1275,15 @@ application code. Genuinely unknown JSON trees use the separate closed ADT in
 **Superseded by R-TARGETS-2.** The packages and shims described in this
 historical section no longer exist and `nodejs:` is now E0502.
 
-- **R-NODEJS-1 (platform packages as Ono modules + Option B extern wrappers):**
-  Host-specific APIs (`nodejs/*`) are **real Ono modules** under `lib/`, not
+- **R-NODEJS-1 (platform packages as Uno modules + Option B extern wrappers):**
+  Host-specific APIs (`nodejs/*`) are **real Uno modules** under `lib/`, not
   entries in `src/check/stdlib.rs`. Portable `std/*` stays in the runtime
   signature table + `lib/runtime/std/` fallback; Node is a **host for the shim**, not the
   language. Each platform package uses **Option B**: an `extern "./…_shim.mjs"`
   block with `function foreign as rawX(…)` plus thin `export function x(…)`
   wrappers that call `rawX`. Apps import `"nodejs/net"`; they do not redeclare
-  Node's API. Resolution: `import "nodejs/…"` loads `<lib_root>/nodejs/….ono`
-  (`ONO_LIB` or workspace `lib/`). Emit nests lib modules under
+  Node's API. Resolution: `import "nodejs/…"` loads `<lib_root>/nodejs/….uno`
+  (`UNO_LIB` or workspace `lib/`). Emit nests lib modules under
   `out/<lib-relative>.mjs` and copies sibling `*.mjs` shims next to the emit
   product (never overwriting the emitted module). **Minimal TCP surface:**
   `listen`, `close`, `onData`, `read`, `write`, `end`, `destroy`, types
@@ -1295,32 +1295,32 @@ historical section no longer exist and `nodejs:` is now E0502.
   `void`. `read` is pull-based `AsyncResult<Option<String>, NetError>` (Promise of
   Result, R-M6-1); at most one outstanding read per Conn. Single-ctor
   `NetError` is tag-free `{ message }` in JS; `Result` / `Option` use Symbol
-  tags (R-ADT-SYMBOL); Ono `void` is JS `null` inside `Ok`. Scope limits:
+  tags (R-ADT-SYMBOL); Uno `void` is JS `null` inside `Ok`. Scope limits:
   write Ok = accepted by Node’s write API (sync); async
   EPIPE / backpressure not typed. Out of scope here: `nodejs/http`, `std/fs`
   migration, `--target` flags.
 
-- **R-HTTP11-1 (HTTP framing in Ono; net is TCP-only; pull-read buffer loop):**
-  All HTTP/1.1 protocol logic for `examples/http_server` lives in pure Ono
-  (`http.ono`): header-block end detection, Content-Length / Transfer-Encoding
+- **R-HTTP11-1 (HTTP framing in Uno; net is TCP-only; pull-read buffer loop):**
+  All HTTP/1.1 protocol logic for `examples/http_server` lives in pure Uno
+  (`http.uno`): header-block end detection, Content-Length / Transfer-Encoding
   body sizing, Host rules, keep-alive policy, routing, status generation,
   limits. `nodejs:net` is **TCP only** (`listen` / `close` / `onData` /
   `read` / `write` / `end` / `destroy`) and must not parse HTTP, hold a protocol
-  buffer, or expose a clock. Buffering is pure Ono: `main.ono` runs an async
+  buffer, or expose a clock. Buffering is pure Uno: `main.uno` runs an async
   `serveConn(conn, buf: String)` loop — `http.feed(buf)` → on `NeedMore` await
   `net.read`, append, recurse; on `Message`/`Reject` write and `dropPrefix`
   (string slice) for keep-alive; on `Kill` `net.destroy`. No app-local
-  `io.ono` / `io_shim.mjs`. Date header uses a fixed placeholder string in
+  `io.uno` / `io_shim.mjs`. Date header uses a fixed placeholder string in
   main (no wall clock in net). Rationale: platform trust surface stays
   reusable (echo still uses `onData` alone); every framing decision is
-  greppable Ono (`Feed` ADT); invalid buffer/step states are unrepresentable
+  greppable Uno (`Feed` ADT); invalid buffer/step states are unrepresentable
   because the buffer is just `String` parameters, not a mutable Cell.
 
 ## Dependencies
 
 - **Zero external crates** for the compiler core; hand-rolled CLI arg
   parsing. Any future crate must be justified here first.
-- **R-LSP-1 (`serde` + `serde_json` for `ono lsp` only):** the Language
+- **R-LSP-1 (`serde` + `serde_json` for `uno lsp` only):** the Language
   Server Protocol is JSON-RPC over stdio. Hand-rolling a correct JSON
   codec for nested LSP types is high-cost and error-prone; `serde` +
   `serde_json` are the only runtime dependencies and are confined to
@@ -1329,15 +1329,15 @@ historical section no longer exist and `nodejs:` is now E0502.
   synchronous stdio loop is simpler and sufficient. The lexer/parser/
   check/fmt/codegen pipeline remains zero-dep.
 - **Dev-dependencies are exempt from the zero-crate ruling** (they never
-  ship in the `ono` binary and don't affect the core's build): `insta`
+  ship in the `uno` binary and don't affect the core's build): `insta`
   (snapshot testing — the corpus harness under `tests/corpus/` snapshots
   rendered diagnostics; review with `cargo insta review`) and `proptest`
   (property tests in `tests/props.rs` pin the lexer's never-panic /
   span-boundary invariants and the renderer's O(window) + sanitization
   guarantees). Adopted ahead of M2 so parser/checker/codegen milestones
   add coverage by dropping files into the corpus rather than writing
-  bespoke assertions. Corpus convention: `tests/corpus/ok/*.ono` must
-  produce zero diagnostics; `tests/corpus/err/*.ono` must produce at
+  bespoke assertions. Corpus convention: `tests/corpus/ok/*.uno` must
+  produce zero diagnostics; `tests/corpus/err/*.uno` must produce at
   least one, with the rendered output snapshot-tested.
 
 ## R-ALIGN — Type system alignment with docs/type-system.md (2026-07-21)
@@ -1350,7 +1350,7 @@ See `.context/type-system-align/PLAN.md` for full plan.
 - **R-ALIGN-4:** Incomplete `if` (no final `else`) is **statement-only** when
   then always exits (`return` / `produce` / `panic`). See **R-IF-TOTAL-VALUE**
   and **R-FMT-EARLY-RETURN**.
-- **R-ALIGN-5:** Builtin adds `UInt`; `Bytes` is `ono:bytes`; fixed widths in
+- **R-ALIGN-5:** Builtin adds `UInt`; `Bytes` is `uno:bytes`; fixed widths in
   `std/u8`…`std/i32`.
 - **R-ALIGN-6:** Arithmetic closed per carrier; `String+String` for `+`; no cross-carrier ops.
 - **R-ALIGN-7:** Dict/Set keys: Int, UInt, String, Bool.
@@ -1360,7 +1360,7 @@ See `.context/type-system-align/PLAN.md` for full plan.
 
 ## R-NO-CELL — Cell removed (2026-07-21)
 
-`Cell<T>` and `std/cell` are deleted. There is no mutable Ono value type.
+`Cell<T>` and `std/cell` are deleted. There is no mutable Uno value type.
 Bindings and data are immutable. Mutable state exists only inside platform
 handles (`extern` / abstract types). HTTP demo buffering uses
 `nodejs/net.onDataUntil` (shim-side accumulation).
@@ -1371,20 +1371,20 @@ Bare import ids are only for standard/platform packages (`std/…`, `web/…`,
 `nodejs/…`). All other modules must be written as relative (`./…`, `../…`) or
 absolute (`/…`) filesystem paths. `import "http"` is E0502; use `import "./http"`.
 
-## R-IMPORT-SCHEME — Import schemes ono: / web: / nodejs: / file: (2026-07-21; web: 2026-07-27)
+## R-IMPORT-SCHEME — Import schemes uno: / web: / nodejs: / file: (2026-07-21; web: 2026-07-27)
 
 All imports use a URI-like scheme:
-- `ono:list` — portable language packages (disk: `lib/std/ono/list.ono`, key `std/ono/list`)
-- `web:crypto` — Web API packages (disk: `lib/std/web/crypto.ono`, key `std/web/crypto`)
-- `nodejs:net` — Node host packages (disk: `lib/std/nodejs/net.ono`, key `std/nodejs/net`)
-- `file:./http.ono` — user modules (`.ono` extension required)
+- `uno:list` — portable language packages (disk: `lib/std/uno/list.uno`, key `std/uno/list`)
+- `web:crypto` — Web API packages (disk: `lib/std/web/crypto.uno`, key `std/web/crypto`)
+- `nodejs:net` — Node host packages (disk: `lib/std/nodejs/net.uno`, key `std/nodejs/net`)
+- `file:./http.uno` — user modules (`.uno` extension required)
 
-**On-disk layout** (`ONO_LIB` / `lib/`):
+**On-disk layout** (`UNO_LIB` / `lib/`):
 
 ```
 lib/
   std/
-    ono/       # portable (import scheme ono:)
+    uno/       # portable (import scheme uno:)
     web/       # Web APIs (import scheme web:)
     nodejs/    # Node OS I/O (import scheme nodejs:)
   runtime/     # hand-written JS runtime + fallback std copies
@@ -1394,31 +1394,31 @@ lib/
 `fs`, `env`, `process`, `watch` only (true host/OS primitives).
 **App-specific** hosts (Tilda browser bridge, mid-tool SSE bind, local terminal
 PTY) live in the app tree via `file:…` + `extern`, not in the language stdlib.
-**`ono:*`:** portable data/decode/form/postgres wire, `date` (ECMAScript Date basics), etc.
+**`uno:*`:** portable data/decode/form/postgres wire, `date` (ECMAScript Date basics), etc.
 
-Bare `std/…`, `web/…`, `nodejs/…`, `./…`, or `http` are E0502. Nested `ono:web/…`
+Bare `std/…`, `web/…`, `nodejs/…`, `./…`, or `http` are E0502. Nested `uno:web/…`
 is invalid — use `web:crypto`.
 
-## R-NO-HOST-STD — No host I/O under `ono:` (2026-07-21)
+## R-NO-HOST-STD — No host I/O under `uno:` (2026-07-21)
 
 Removed from the language stdlib table and runtime:
 
-- `std/fs` / `ono:fs`
-- `std/timer` / `ono:timer`
-- nested `ono:web/…` (use scheme `web:` instead)
+- `std/fs` / `uno:fs`
+- `std/timer` / `uno:timer`
+- nested `uno:web/…` (use scheme `web:` instead)
 
-`ono:*` is **portable** only (data, schema, codecs, log, fixed-width, …).
+`uno:*` is **portable** only (data, schema, codecs, log, fixed-width, …).
 Web capabilities use **`web:*`** (e.g. `web:crypto`, `web:ui`).
 Node OS I/O uses **`nodejs:*`** (e.g. `nodejs:net`) or user **`extern`**.
-§17 showcase (`tests/fixtures/spec17.ono`) is pure portable std + schema/JSON codec.
+§17 showcase (`tests/fixtures/spec17.uno`) is pure portable std + schema/JSON codec.
 
 ## R-STD-DICT-SET — `Dict` / `Set` live in packages (2026-07-23)
 
 Authors import dictionaries and sets when they need them:
 
-```ono
-import "ono:dict"   // dict.from / dict.get / dict.insert
-import "ono:set"    // set.from / set.insert / set.find
+```uno
+import "uno:dict"   // dict.from / dict.get / dict.insert
+import "uno:set"    // set.from / set.insert / set.find
 ```
 
 They are ordinary std packages (not always-in-scope names like `List` or `Option`).
@@ -1435,10 +1435,10 @@ without imports; that re-export is the same type, not a second definition.
 
 | Always available | Import when needed |
 |------------------|--------------------|
-| `Bool`, `Int`, `Float`, `String`, `List`, `void` | `ono:dict`, `ono:set` |
-| `Option` / `Some` / `None` | `ono:bytes` (`Bytes`, …) |
-| `Result` / `Ok` / `Err` | `ono:schema`, `ono:codec` when validating boundaries |
-| `AsyncResult` (for `async` / `await`) | package helpers (`ono:list` functions, …) |
+| `Bool`, `Int`, `Float`, `String`, `List`, `void` | `uno:dict`, `uno:set` |
+| `Option` / `Some` / `None` | `uno:bytes` (`Bytes`, …) |
+| `Result` / `Ok` / `Err` | `uno:schema`, `uno:codec` when validating boundaries |
+| `AsyncResult` (for `async` / `await`) | package helpers (`uno:list` functions, …) |
 
 Syntax contracts (implementer wiring):
 
@@ -1447,9 +1447,9 @@ Syntax contracts (implementer wiring):
 | `?.` `??` `\|?>` | `std/option` |
 | `try` | `std/result` |
 | `async` / `await` | `std/asyncresult` |
-| `[…]` list patterns | `List` (ops in `ono:list`) |
+| `[…]` list patterns | `List` (ops in `uno:list`) |
 
-Module graph keys for `ono:` / `nodejs:` packages are package ids (`std/list`,
+Module graph keys for `uno:` / `nodejs:` packages are package ids (`std/list`,
 `nodejs/net`), not absolute filesystem paths.
 
 ## R-RETURN-REQUIRED — Function bodies must return (2026-07-21)
@@ -1458,14 +1458,14 @@ Module graph keys for `ono:` / `nodejs:` packages are package ids (`std/list`,
 path. The last expression of a block is not the function result. Lambdas still use
 body-as-value (no `return`). Self-tail form is `return self(...)`.
 
-## R-URL-1 — Pure Ono WHATWG URL subset (2026-07-21)
+## R-URL-1 — Pure Uno WHATWG URL subset (2026-07-21)
 
-`ono:url` (`lib/std/url.ono`) is a **pure Ono** implementation of a coherent subset of the WHATWG
+`uno:url` (`lib/std/url.uno`) is a **pure Uno** implementation of a coherent subset of the WHATWG
 URL Standard (basic URL parser, host parser/serializer, percent-encode sets,
 URL serializer). No JS / Node imports inside `lib/url/*`.
 
-- **Placement:** `lib/std/url.ono + lib/std/url/{percent,host}.ono`; apps import
-  `ono:url`.
+- **Placement:** `lib/std/url.uno + lib/std/url/{percent,host}.uno`; apps import
+  `uno:url`.
 - **No IDNA:** non-ASCII domains fail; domains are ASCII-lowercased only.
 - **ASCII-first percent coding:** encode sets use ASCII tables; `%HH` decode
   expands only ASCII bytes (no multi-byte UTF-8 reassembly).
@@ -1535,19 +1535,19 @@ the type system tracks width.
 
 **Literals** (when expected type is fixed-width):
 
-```ono
+```uno
 let other: U8 = 120   // ok — literal in range
 let some: U8 = 1024   // E0401 — outside 0…255
 ```
 
-**Non-literals:** `Int` and `U8` never unify. Use `ono:u8` ops:
+**Non-literals:** `Int` and `U8` never unify. Use `uno:u8` ops:
 
-```ono
+```uno
 let b = try u8.fromInt(of: n)   // Result<U8, OutOfRange>
 let i = u8.toInt(of: b)
 ```
 
-Packages `ono:u8`…`ono:i32` export **ops only** (no `export type U8 = …`).
+Packages `uno:u8`…`uno:i32` export **ops only** (no `export type U8 = …`).
 
 ### R-FIXED-WIDTH-ARITH — superseded by R-ARITH-RESULT (2026-07-24)
 
@@ -1627,7 +1627,7 @@ comparable composites (records/ADTs) when no home `eq` exists; incomparable
 types still E0810.
 
 **Std protocol implementations (2026-07-24):** language operators desugar to
-`ono:int` / `ono:string` / `ono:bool` / fixed-width packages **exports**, not
+`uno:int` / `uno:string` / `uno:bool` / fixed-width packages **exports**, not
 to ad-hoc runtime builtins at the call site. Checked arithmetic/compare/bool
 helpers live in `lib/std/*_shim.mjs` (and `lib/runtime/std/*.mjs` fallbacks);
 codegen imports those packages and calls `add` / `eq` / `toBool` / …. The
@@ -1672,7 +1672,7 @@ language-level for now.
 Empty **records** (value or type `{}`) are banned. The only legal empty map
 is empty **Dict**.
 
-```ono
+```uno
 let a = { "a": "123", "b": "123we" }   // Record
 let b = { 1: "x" }                     // Record; access via b[1] / record.get
 let d: Dict<String, String> = { "a": "1" }  // Dict — annotation required
@@ -1710,7 +1710,7 @@ Checker: `resolve_type` rejects `TypeExprKind::Record` with
 “anonymous records cannot be used as types”. Export seal still rejects
 exported bindings whose **inferred** type contains an anonymous record.
 
-```ono
+```uno
 // OK
 let digits = { "0": 0, "1": 1 }
 export function digitValue(ch: String): Option<Int> {
@@ -1727,7 +1727,7 @@ function bad(p: { x: Int }): Int { return p.x }
 export let leak = { x: 1 }
 ```
 
-Lookup tables in `lib/std/url/percent.ono` are private module record **values**.
+Lookup tables in `lib/std/url/percent.uno` are private module record **values**.
 
 Supersedes the weaker “private rest + export seal only” reading of R3: the
 primary law is **value vs type**, not flow vs rest.
@@ -1737,8 +1737,8 @@ primary law is **value vs type**, not flow vs rest.
 Records stay **immutable, compile-time shapes** with static access (`r.port`).
 Runtime keys already exist on the frozen object; the language now exposes them:
 
-```ono
-import "ono:record"
+```uno
+import "uno:record"
 
 let r = { a: 1, b: 2 }
 record.has(of: r, key: "a")     // Bool — own property
@@ -1760,14 +1760,14 @@ with key type `K`.
 **Not unified with Dict.** Records = fixed labels; Dict = open maps. Shape ADTs
 are not records for dynamic get (use fields / match).
 
-Package: `ono:record` (`lib/std/record.ono` + shim). Index sugar does not
+Package: `uno:record` (`lib/std/record.uno` + shim). Index sugar does not
 require an import (codegen pulls `std/record` / `std/dict` as needed).
 
 ## R-ARITH-RESULT — numeric arithmetic yields `Result` (2026-07-24)
 
 All numeric `+ - * / %` and non-literal unary `-` type as
 `Result<Ok, ArithError>` where `ArithError = | Overflow | DivisionByZero`
-(language ambient; also exported from `ono:core`).
+(language ambient; also exported from `uno:core`).
 
 **Ok type** is the least upper bound of the operand types:
 
@@ -1786,7 +1786,7 @@ All numeric `+ - * / %` and non-literal unary `-` type as
 No cross-lane mix (`UInt`/`Float` with fixed-width/`Int`) without an explicit
 conversion. String `+` remains concatenation → `String` (not `Result`).
 
-```ono
+```uno
 let a: U8 = 10
 let b: U8 = 255
 let c: Result<U8, ArithError> = a + b       // Ok stays U8; 10+255 → Err(Overflow)
@@ -1813,7 +1813,7 @@ divisors stay `Result` (no obligation to prove nonzero).
 Name a **non-empty subset** of an existing ADT's constructors as a new type.
 May be declared **outside** the parent's home module (only visibility-gated).
 
-```ono
+```uno
 type HttpMethod = Get | Head | Post | Delete | Connect | Patch
 
 // Anywhere `HttpMethod` and the listed ctors are visible:
@@ -1845,7 +1845,7 @@ After prior **unguarded** match arms fully cover some constructors of a finite
 ADT (or of a declared subset / residual ctor-set), later patterns bind against
 the **residual** constructor set:
 
-```ono
+```uno
 type HttpMethod = Get | Head | Post | Delete
 
 function f(m: HttpMethod): { Post, Delete } of HttpMethod {
@@ -1882,7 +1882,7 @@ arms when the scrutinee is a simple variable):
 | `Zero` / `NonZero` | `x == 0`, `x != 0` (and float `0.0`) | `/` `%` → E0413 if proven zero |
 | Payload `T` | bare `opt` (`Option` `toBool`), `opt != None` / `opt == None`, `!opt`, match arm `Some`/`Ok`/`Err`/user payload ctor | binding typed as `T`; codegen emits `.value` at uses |
 
-```ono
+```uno
 function f(o: Option<Int>, b: Int): Int {
   if (o) { return o }          // o : Int in then
   if (b != 0) { return try 1 / b }
@@ -1931,7 +1931,7 @@ Sources:
 | Path Int Zero/NonZero | after `if (b == 0)` then `if (b != 0)` |
 | Option truthiness | `let o = None` then `if (o)` |
 
-```ono
+```uno
 let a = 5
 // if (a == 5) { … }   // E0805 always true
 // if (a == 6) { … }   // E0805 always false
@@ -1958,7 +1958,7 @@ Facts and constants are keyed by **access paths**, not only bare names:
 | Field | `r.x`, `wrap.o` |
 | Index | `xs[0]`, `d["k"]` (const keys); `xs[i]` when `i` is a path (collapses to const key once `i` is known) |
 
-```ono
+```uno
 type Rec = Rec(x: Int)
 function f(r: Rec): Int {
   if (r.x == 5) {
@@ -2010,15 +2010,15 @@ Follow-ups after private fields / pure collections:
 | Item | Rule |
 |------|------|
 | `dict.Entry` | **Not exported** — package-private rep |
-| `ono:core` | Shared `OutOfRange`, `Ordering`, `Filter` (`Keep`/`Drop`), `DecodeError` |
+| `uno:core` | Shared `OutOfRange`, `Ordering`, `Filter` (`Keep`/`Drop`), `DecodeError` |
 | `list.filter` | `(T) => Filter` — keep/drop only, no map-as-filter |
 | `list.sort` / `string.compare` | `Ordering`, not sentinel `Int` (int ordering is `<` / `>` / `==`) |
 | `bytes.get` | `Option<U8>` |
 | `float.fromHost` | Takes `JsNumber` (host brand), not `Float` |
-| codec errors | Shared `DecodeError` / `EncodeError` from `ono:core` |
+| codec errors | Shared `DecodeError` / `EncodeError` from `uno:core` |
 | `schema.shape` | Compiler proves exact field names and result types against its named target |
 
-`Schema<T>` and `Field<T>` are ordinary Ono closure values. The existing
+`Schema<T>` and `Field<T>` are ordinary Uno closure values. The existing
 `schema.shape` checker lowering specializes heterogeneous named fields into
 typed closures; its reserved helpers remain private to source programs. JSON
 parsing/writing is a narrow target boundary over `json_value.Value`, and schema
@@ -2029,7 +2029,7 @@ encode.
 
 Shape constructors may mark fields `private`:
 
-```ono
+```uno
 export type Set<T> = Set(private items: List<T>)
 ```
 
@@ -2054,12 +2054,12 @@ Rules:
 POSIX authority uses module-private host brands inside these private fields
 (`FileDescriptor`, `StreamDescriptor`, and `ProcessIdentity`), never `Int`.
 The trusted runtime may erase a brand to a platform scalar at the ABI boundary;
-ordinary Ono code cannot manufacture that scalar into authority. Validated
+ordinary Uno code cannot manufacture that scalar into authority. Validated
 scalar values such as timeouts and copyable observations such as `ProcessId`
 remain private scalar wrappers because they do not grant access to a host
 resource.
 
-This is how `ono:set` / `ono:dict` hide representation while staying pure Ono.
+This is how `uno:set` / `uno:dict` hide representation while staying pure Uno.
 
 
 ## R-FLOAT-FINITE — `Float` is finite only (2026-07-24)
@@ -2075,7 +2075,7 @@ This is how `ono:set` / `ono:dict` hide representation while staying pure Ono.
 | Host/JSON numbers | `float.fromHost` / schema codec → `Result` / error if non-finite |
 
 Non-finite host values are `NonFinite` (`NaN` \| `PosInfinity` \| `NegInfinity`)
-via `ono:float`, not `Float`.
+via `uno:float`, not `Float`.
 
 
 ## R-NO-TYPE-EQ — No `type A = B` to another type (2026-07-22)
@@ -2091,7 +2091,7 @@ type** (`type UserId = Int`, `type Flag = Bool`, `type Conn = ConnBrand`).
 | Equation to another type | **E0633** — banned |
 
 Hold a value under a new name with an ADT field, not an abstract equation.
-Self-brands remain for host values with no Ono structure (sockets, `Bytes`).
+Self-brands remain for host values with no Uno structure (sockets, `Bytes`).
 
 ## R-NO-DONE — No ambient empty-success *token* for programs (2026-07-22; refined R-VOID)
 
@@ -2124,10 +2124,10 @@ Rules:
   invent `Ok(0)` / dummy `Int`.
 - When success **has** data, return `Result<T, E>` with real `T`.
 - Codegen emits JS `null` for the `void` value (inside `Ok` / as a standalone
-  literal); it is not an open-ended null hole for other Ono types.
+  literal); it is not an open-ended null hole for other Uno types.
 - Do not use `Option<void>` as a bool substitute.
 
-```ono
+```uno
 function rejectTe(headers: List<Header>): Result<void, ParseError> {
   return match getHeader(headers, name: "transfer-encoding")
     | Some(_) => Err(NotImplemented(message: "…\n"))
@@ -2149,10 +2149,10 @@ A `function` with **zero parameters** is illegal (**E0411**), except:
 - **`export function main`** (entry point; may be nullary)
 - **`extern` signatures** (host APIs may be nullary)
 
-Ono has no app-side mutable state; a nullary pure function is a constant.
+Uno has no app-side mutable state; a nullary pure function is a constant.
 Write a module-level `let` instead:
 
-```ono
+```uno
 // banned
 function routeOptions(): Response { return Response(…) }
 
@@ -2311,7 +2311,7 @@ statement-position early-exit `if` at that level). It must not appear in:
 - value-`if` / `else` arms (`let y = if …`, `return if …`, …).
 
 **Why:** value regions compile as nested JS scopes (often IIFEs); a nested
-`return` would not leave the Ono function. Forcing `produce` keeps type and
+`return` would not leave the Uno function. Forcing `produce` keeps type and
 runtime aligned.
 
 ```text
@@ -2445,7 +2445,7 @@ Rules:
 - Host tags are lowercase; components are PascalCase functions (camelCase after desugar).
 - Tree type is the declared ADT `VNode` (not an untagged ReactNode union).
 
-Companion package: `lib/std/ui.ono` (`el` / `text` / `frag` / `renderHtml` /
+Companion package: `lib/std/ui.uno` (`el` / `text` / `frag` / `renderHtml` /
 `startApp`).
 
 **Formatter:** print reverses the desugar for `ui.el` / `ui.frag` / `ui.text`
@@ -2470,8 +2470,8 @@ ordinary `Lt` tokens.
 
 ### Surface
 
-```ono
-<h1>Ono todos</h1>
+```uno
+<h1>Uno todos</h1>
 <p>Hello ${name}</p>
 <li>
   <span class="mark">${mark}</span>
@@ -2498,9 +2498,9 @@ args are not fragments (ident immediately before `<>`).
 ## R-JSX-EMBED — `<script>` / `<style>` raw free text + `${}` (2026-07-27)
 
 Host tags **`script`** and **`style`** use a **raw** body so inline JS/CSS can
-include Ono-illegal punctuation and nested-looking `<`.
+include Uno-illegal punctuation and nested-looking `<`.
 
-```ono
+```uno
 <script type="module">
 import { boot } from ${rawJsStringLiteral(of: entry)};
 if (a < b) boot(${rawJsStringLiteral(of: root)});
@@ -2510,7 +2510,7 @@ if (a < b) boot(${rawJsStringLiteral(of: root)});
 | Piece | Rule |
 |-------|------|
 | Body text | Free-form until matching `</script>` / `</style>` |
-| Injection | **`${onoExpr}` only** (bare `{` is host text in raw bodies) |
+| Injection | **`${unoExpr}` only** (bare `{` is host text in raw bodies) |
 | Escape | `\${` → literal `${` |
 | Strings/comments | String/comment-aware so `"</script>"` in quotes does not end the body |
 | Whitespace | **Kept** (unlike normal tags) |
@@ -2520,24 +2520,24 @@ if (a < b) boot(${rawJsStringLiteral(of: root)});
 
 `JsxEmbedComplete` / `Head` / `Middle` / `Tail` tokens; desugar to `ui.el` +
 `ui.text` / bare splices. Editor: inject `javascript` / `css` on script/style
-bodies; Ono on `${…}`.
+bodies; Uno on `${…}`.
 
-## R-PG-ONO — Postgres client in Ono (2026-07-27)
+## R-PG-UNO — Postgres client in Uno (2026-07-27)
 
 **Superseded by R-TARGETS-2.** This module depended on the removed Node TCP
 transport and has been removed. A future database package needs a target-native
 transport design before it can return.
 
-Database access follows the same boundary as HTTP: **protocol in Ono, transport
+Database access follows the same boundary as HTTP: **protocol in Uno, transport
 in a thin platform package**.
 
 | Layer | Location | Responsibility |
 |-------|----------|----------------|
 | TCP | `nodejs:net` (`connect`, `readBytes`, `writeBytes`) | Binary-safe socket only |
-| Wire + SCRAM | `ono:postgres` | Startup, SCRAM-SHA-256, simple Query, row parse |
+| Wire + SCRAM | `uno:postgres` | Startup, SCRAM-SHA-256, simple Query, row parse |
 | Crypto primitives | `web:crypto` | SHA-256 / HMAC / PBKDF2 / random (not a DB SDK) |
-| Bytes | `ono:bytes` | BE ints, buffers for framing |
-| ORM | app / `orm.ono` | SQL text + bind + domain mapping |
+| Bytes | `uno:bytes` | BE ints, buffers for framing |
+| ORM | app / `orm.uno` | SQL text + bind + domain mapping |
 
 **Not allowed:** wrapping `node-postgres` (or similar) as the driver and calling
 that “the Postgres client.” That would put business protocol in JS.
@@ -2546,19 +2546,19 @@ that “the Postgres client.” That would put business protocol in JS.
 helpers in JS, or any host module that speaks the Postgres wire protocol or
 owns query results. The only JS surface for DB connectivity is the existing
 network connection abstraction (`nodejs:net` binary TCP). Row decode, SQL
-binding, SCRAM, and framing live in Ono.
+binding, SCRAM, and framing live in Uno.
 
 **Philosophy (apply everywhere):** JS shims are for true host I/O only
 (sockets, filesystem, clock, OS crypto primitives, DOM, process env, file
 watch). Anything that is a *protocol* or *domain algorithm* (HTTP framing,
-Postgres wire, ORM, auth session logic, routing, HTML) is implemented in Ono.
+Postgres wire, ORM, auth session logic, routing, HTML) is implemented in Uno.
 
 `freeze` must not deep-freeze Node sockets or `Uint8Array` so `Client(conn, buf)`
 ADTs remain usable.
 
 ## R-HTTP-CONTENT-LENGTH — UTF-8 octets (2026-07-26)
 
-HTTP `Content-Length` is the body size in **bytes**. Ono `string.length` counts
+HTTP `Content-Length` is the body size in **bytes**. Uno `string.length` counts
 **Unicode code points**. Non-ASCII responses (e.g. mjs with `…` in comments, or
 HTML with em dash) were truncated when `Content-Length` used `string.length`.
 
@@ -2572,7 +2572,7 @@ Use `string.utf8ByteLength` when setting `contentLength` on responses
 ## R-APP-RESUME — Resumable fullstack TEA (`web:app`) (2026-07-26)
 
 Generic app framework inspired by [Qwik](https://qwik.dev/) **resumability**,
-shaped by Ono laws (§9.2 no mutable Ono values; explicit boundaries).
+shaped by Uno laws (§9.2 no mutable Uno values; explicit boundaries).
 
 ### What “resume” means here
 
@@ -2581,12 +2581,12 @@ shaped by Ono laws (§9.2 no mutable Ono values; explicit boundaries).
 | Pure TEA | `initial` / `update` / `view` / `decode` — no framework mutability |
 | Declarative events | `data-action` / `data-payload` (no handler closures to serialize) |
 | SSR mount | `app.ssrRoot` / `ssrState` / `ssrBoot` / `ssrMount` as **VNodes** — no document shell |
-| Client boot | `app.resume` → model from state blob (or `initial`); **skip first paint** when `data-ono-ssr="1"` and root has content |
+| Client boot | `app.resume` → model from state blob (or `initial`); **skip first paint** when `data-uno-ssr="1"` and root has content |
 | First interaction | `update` + paint; clear SSR marker |
 
 Unlike Qwik, we do **not** serialize fine-grained QRLs or lazy-load closures:
 listeners are pure data attributes; the only serialized app value is the **model**.
-That matches Ono’s “invalid states unrepresentable” + immutable model better than
+That matches Uno’s “invalid states unrepresentable” + immutable model better than
 rehydrating closures.
 
 **Document chrome is app-owned JSX.** Viewport, title, lang, styles, and layout
@@ -2599,12 +2599,12 @@ escape failures panic (never emit unescaped input). Resume **skip-first-paint**
 only when the state blob decodes successfully — corrupt/missing state logs and
 repaints from `initial` (no model/DOM desync).
 
-### API (`lib/std/app.ono`)
+### API (`lib/std/app.uno`)
 
-- `encodeState` / `decodeState` — JSON of Ono runtime shapes (trust surface)
+- `encodeState` / `decodeState` — JSON of Uno runtime shapes (trust surface)
 - `ssrRoot` / `ssrState` / `ssrBoot` / `ssrMount` — resume wire **VNodes**
 - `resume(root, stateElementId, initial, view, update, decode)` — client entry
-- `stateElementId` — default id for the state blob (`"ono-state"`)
+- `stateElementId` — default id for the state blob (`"uno-state"`)
 
 `ui.startApp` remains CSR (always paints). Shim `skipFirstPaint` supports the
 resume path.
@@ -2616,13 +2616,13 @@ resume path.
 
 ## R-UI-APP — Elm-style browser apps (2026-07-26)
 
-Interactive UI keeps Ono immutable (§9.2): **mutable model cell lives only in
-the DOM shim** (`ui_dom_shim.mjs`). TEA step logic is Ono (`ui.applyDomEvent`:
+Interactive UI keeps Uno immutable (§9.2): **mutable model cell lives only in
+the DOM shim** (`ui_dom_shim.mjs`). TEA step logic is Uno (`ui.applyDomEvent`:
 wire kind → `UiEvent` → `decode` → `update`). The shim is DOM I/O only
 (listeners, `innerHTML`, focus restore). App code supplies pure `view` /
 `update` plus `decode: (UiEvent) => Option<Msg>`.
 
-```ono
+```uno
 ui.startApp(
   root: "#app",
   initial: model,
@@ -2682,7 +2682,7 @@ subscriptions across value changes and reordering.
 
 The expanded form that dict literals desugar to prints back as sugar:
 
-```ono
+```uno
 dict.from(entries: [
   Entry(key: "Authorization", value: "Bearer " + token),
   Entry(key: "Accept", value: "application/json"),
@@ -2694,7 +2694,7 @@ dict.from(entries: [
 }
 ```
 
-```ono
+```uno
 dict.from(entries: [])
 // →
 {}
@@ -2702,7 +2702,7 @@ dict.from(entries: [])
 
 Rules:
 
-- Callee is `«var».from` (module alias for `ono:dict`, usually `dict`).
+- Callee is `«var».from` (module alias for `uno:dict`, usually `dict`).
 - Exactly one labeled arg `entries:` whose value is a **list literal**.
 - Every list element is `Entry(key: …, value: …)` (both labels required; order free).
 - Empty list → `{}` (surface AST is empty **Record**; typed as Dict only with
@@ -2720,7 +2720,7 @@ Prefer the sugar in typed positions (params, annotations, return checks).
 
 Nested single-argument labeled calls rewrite to left-associative pipelines:
 
-```ono
+```uno
 int.toString(of: string.length(of: html))
 // →
 html |> string.length |> int.toString
@@ -2752,7 +2752,7 @@ print as ternary when the flat form fits the line budget (100).
    - the arm body is an always-exit value-`if`/`else` that is **not** pure enough
      for ternary (e.g. then has `let` + `produce`):
 
-   ```ono
+   ```uno
    // pure over budget, or non-pure always-exit:
    pat => {
      if (cond) {
@@ -2772,7 +2772,7 @@ print as ternary when the flat form fits the line budget (100).
 Same pure shape on a **value** `if` (let RHS, `return`/`produce` operand, call
 arg, nested expression) also rewrites to ternary when it fits:
 
-```ono
+```uno
 let q = if (url.query) { produce url.query } else { produce "" }
 // →
 let q = url.query ? url.query : ""
@@ -2816,13 +2816,13 @@ produce if (c) { produce A } else { produce B }
 Expression-position `if` (e.g. `let y = if … else …`, or a bare match arm
 without braces) is **not** rewritten.
 
-## R-URLPATTERN-1 — Pure Ono URL Pattern Phase 1 (2026-07-22)
+## R-URLPATTERN-1 — Pure Uno URL Pattern Phase 1 (2026-07-22)
 
-Implement a pure Ono subset of the [URL Pattern Standard](https://urlpattern.spec.whatwg.org/)
-as `ono:urlpattern` (`lib/std/urlpattern.ono`). Spec snapshots live in `.context/urlpattern/`.
+Implement a pure Uno subset of the [URL Pattern Standard](https://urlpattern.spec.whatwg.org/)
+as `uno:urlpattern` (`lib/std/urlpattern.uno`). Spec snapshots live in `.context/urlpattern/`.
 
 **In scope:** tokenize, part-list parse/match, constructor-string create, component
-init, `exec` / `matchUrl` against `ono:url` parses. Matching uses an explicit part-list
+init, `exec` / `matchUrl` against `uno:url` parses. Matching uses an explicit part-list
 matcher (spec allows non-RegExp matching when there are no custom regexp groups).
 
 **Out of scope (Phase 1):** custom regexp groups (`PatternUnsupportedRegexp`), full ES
@@ -2836,7 +2836,7 @@ Public API: `pattern.create`, `pattern.createFromInit`, `pattern.exec`,
 At a **declared** call (function or shape constructor), a bare identifier is a
 **pun** for a labeled argument whose label equals the identifier (§5.1):
 
-```ono
+```uno
 // These are equivalent:
 Token(ty: ty, index: t.index, value: value)
 Token(ty, index: t.index, value)
@@ -2871,7 +2871,7 @@ real bugs (dropped errors, ignored match payloads, dead steps).
   E0414 — rename the API or use the value.
 - There is **no** `discard` keyword (removed 2026-07-26).
 
-```ono
+```uno
 match list.find(of: items, item) {
   Some(_) => items,
   None => list.prepend(item, onto: items),
@@ -2902,7 +2902,7 @@ function generate(parts: List<Part>): Result<String, ArithError> {
 A **named** value may be bound **at most once** in a given scope frame
 (function body, block, lambda, match arm). Same-scope rebind is **E0417**:
 
-```ono
+```uno
 let a = "first"
 let a = "second"   // E0417
 ```
@@ -2927,7 +2927,7 @@ scope.
 The language keyword **`assert` is removed**. Checks that used to write
 `assert cond` use an explicit control-flow form:
 
-```ono
+```uno
 if (!cond) {
   panic("assertion failed")
 }
@@ -2935,7 +2935,7 @@ if (!cond) {
 
 Rationale: `assert` was sugar with a non-obvious result type (Bool / pass-through
 on comparisons). Prefer explicit `if` + `panic` so failure paths and types are
-obvious. Tests and demos migrated accordingly. Runtime helper `__ono.assert`
+obvious. Tests and demos migrated accordingly. Runtime helper `__uno.assert`
 is also removed.
 
 ## R-RESULT-ERR — Result/AsyncResult error type is never a scalar (2026-07-24)
@@ -2957,7 +2957,7 @@ Diagnostic: **E0416** at the `Result`/`AsyncResult` type application site.
 
 When a statement is:
 
-```ono
+```uno
 return match <scrutinee> {
   Ok(x) => <body>,
   Err(e) => Err(e),
@@ -2967,7 +2967,7 @@ return match <scrutinee> {
 (or the bar form / reverse arm order), and the `Err` arm only rewraps the same
 binding, the formatter rewrites to:
 
-```ono
+```uno
 let x = try <scrutinee>
 // statements from <body>; final `produce Ok(…)` becomes `return Ok(…)`
 ```
@@ -2977,13 +2977,13 @@ that encodes propagation without a two-arm match.
 
 ## R-LINEAR — `=T` marks linear types; values used exactly once (2026-08-03)
 
-Ono gains **linear types**: values that must be consumed **exactly once** on
+Uno gains **linear types**: values that must be consumed **exactly once** on
 every control-flow path. Linearity is declared **once, on the type**, and the
 `=` sigil is **mandatory, checker-verified surface syntax** everywhere the type
 is written — it carries no semantics of its own and can never disagree with the
 declaration.
 
-```ono
+```uno
 type =File = File(fd: Int)
 
 function open(path: String): Result<=File, IoError>
@@ -3033,7 +3033,7 @@ try io.close(file: out)
   optional pipe join the executed and skipped paths; consuming only on the
   conditional path is therefore rejected.
 - A false match guard continues into later arms with the original scrutinee.
-  Until Ono has ownership refinements for guarded fallthrough, a guard may not
+  Until Uno has ownership refinements for guarded fallthrough, a guard may not
   consume a linear value (**E0421**).
 - **`try` is an early return:** at a `try`, every *other* live linear binding
   must already be consumed, else **E0419** (“`file` would leak on the `Err`
@@ -3085,7 +3085,7 @@ try io.close(file: out)
   disappear at the boundary (laws 4 and 5).
 - Local `extern` declarations are also inserted into the type environment.
   Their declared parameter and return protocols therefore enforce ownership
-  exactly like Ono-defined or imported functions; the host boundary never
+  exactly like Uno-defined or imported functions; the host boundary never
   degrades a linear result to an unknown type.
 - **Named type-import spelling:** a named type import of a linear type must be
   spelled `import { type =File }`. Bare `import { type File }` when `File` is
@@ -3138,7 +3138,7 @@ try io.close(file: out)
   dual codes for one mistake plus wrong guidance violate law 4. Free unused
   bindings still get E0414 exactly as before.
 - Purely static: no runtime representation; JS and LLVM backends unchanged.
-- Checking is type-directed and runs with/after inference in `check.ono`,
+- Checking is type-directed and runs with/after inference in `check.uno`,
   separate from the pre-type `checkRelevant` pass (which consults the linear
   name set only to suppress E0414).
 

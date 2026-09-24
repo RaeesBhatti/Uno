@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: module-level `let` binds a plain name; destructuring is block-level only
-  --> export_let_destructure.ono:1:12
+  --> export_let_destructure.uno:1:12
    export let { a, b } = p
               ^
    help: use `let name = …` at module level; pattern bindings belong inside blocks

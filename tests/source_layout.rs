@@ -2377,7 +2377,7 @@ fn line_limit_rejects_unix_domain_socket() {
     // Darwin SUN_PATH is short; keep the bind path under /tmp rather than the
     // long CARGO_TARGET_TMPDIR tree used by other controls.
     let root = PathBuf::from(format!(
-        "/tmp/ono-sl-sock-{}-{}",
+        "/tmp/uno-sl-sock-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -1,26 +1,26 @@
-id = "ono"
-name = "Ono"
+id = "uno"
+name = "Uno"
 version = "0.1.0"
 schema_version = 1
-authors = ["Ono contributors"]
-description = "Language support for Ono: syntax highlighting, outline, and LSP via `ono lsp`."
-repository = "file:///Users/raeesbhatti/Projects/Ono/tree-sitter-ono"
+authors = ["Uno contributors"]
+description = "Language support for Uno: syntax highlighting, outline, and LSP via `uno lsp`."
+repository = "file:///Users/raeesbhatti/Projects/Uno/tree-sitter-uno"
 
-languages = ["languages/ono"]
-icon_themes = ["icon_themes/ono.json"]
+languages = ["languages/uno"]
+icon_themes = ["icon_themes/uno.json"]
 
-[language_servers.ono]
-name = "Ono LSP"
-language = "Ono"
+[language_servers.uno]
+name = "Uno LSP"
+language = "Uno"
 
-# Checked-in development default. `tools/build-all.ono` replaces this with an
+# Checked-in development default. `tools/build-all.uno` replaces this with an
 # ignored snapshot repository containing the current generated grammar sources,
 # then pins its exact revision for Install Dev Extension.
-[grammars.ono]
-repository = "file:///Users/raeesbhatti/Projects/Ono/zed-extension/grammars/ono-src"
+[grammars.uno]
+repository = "file:///Users/raeesbhatti/Projects/Uno/zed-extension/grammars/uno-src"
 rev = "651223219f1b6dbb6dc741ba6f9ad8fcadfab03b"
 
-# Future publish (remote grammar once tree-sitter-ono is published):
-# [grammars.ono]
-# repository = "https://github.com/ono-lang/tree-sitter-ono"
+# Future publish (remote grammar once tree-sitter-uno is published):
+# [grammars.uno]
+# repository = "https://github.com/uno-lang/tree-sitter-uno"
 # rev = "<commit-sha>"

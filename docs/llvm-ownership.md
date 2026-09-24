@@ -1,7 +1,7 @@
 # LLVM ownership convention
 
 The zero-C native backend uses one explicit ownership convention for generated
-Ono values:
+Uno values:
 
 - An expression result is owned (`+1`). Scalars have no lifetime operation.
 - Function parameters are borrowed for the dynamic call. A returned value is
@@ -16,20 +16,20 @@ Ono values:
   returned child.
 - A closure retains every captured value in its environment. Its invocation
   borrows the closure, environment, and parameters and returns an owned value.
-- Ordinary Ono and runtime helper calls borrow arguments and return an owned
+- Ordinary Uno and runtime helper calls borrow arguments and return an owned
   value. Compiler-generated temporaries are released after their last use.
 - Direct host adapters borrow ordinary arguments for the synchronous call.
-  Linear values are consumed only when the Ono signature says so; `*` explicitly
-  borrows them. A host result becomes a fresh owned Ono value.
+  Linear values are consumed only when the Uno signature says so; `*` explicitly
+  borrows them. A host result becomes a fresh owned Uno value.
 
-Ono aggregate graphs cannot form cycles. Values and fields are immutable; local
+Uno aggregate graphs cannot form cycles. Values and fields are immutable; local
 `let` bindings are sequential rather than recursive; named-function recursion
 is a static code edge; and a lambda cannot capture the binding being initialized
-with that lambda. Direct externs cannot construct or mutate Ono aggregate
+with that lambda. Direct externs cannot construct or mutate Uno aggregate
 internals. Consequently reference counting is complete for language values and
 does not require a cycle collector.
 
-The compiler-emitted `ono_arc_*` kernel implements this contract. It uses
+The compiler-emitted `uno_arc_*` kernel implements this contract. It uses
 atomic strong counts, releases owned children before freeing
 their parent, and rejects overflow, underflow, and allocation failure loudly.
 Every compiler-owned language object begins with the same three-word header:
@@ -72,7 +72,7 @@ arguments for that call, and returns the code's owned result. The closure owns
 its environment until iterative destruction; named functions that need no
 environment can later use immortal globals of this same shape.
 Kind `6` is a persistent list node. Array nodes own a trailing item array;
-prepend and append nodes own one item and the complete base `OnoVal`, including
+prepend and append nodes own one item and the complete base `UnoVal`, including
 its logical offset. Suffix views encode that offset in the value tag and retain
 the same node, so dropping an array/append suffix is O(1), while dropping the
 head of a prepend returns its exact owned base and keeps recursive map-shaped
@@ -85,7 +85,7 @@ owners keep the address unavailable for reuse until their last reference is
 released.
 Kind `8` is the header layout for a linear managed-memory reservation, but the
 authority value is deliberately not an ARC object. It uses compiler-private
-OnoVal tag `15`; generic retain/release bypass that tag, and only the explicit
+UnoVal tag `15`; generic retain/release bypass that tag, and only the explicit
 reservation release and storage-adoption leaves recognize it. The header's
 atomic active word is consumed by a `1 -> 0` compare-and-swap. It carries the
 exact external byte charge and cannot be forged or copied by source code.
@@ -97,7 +97,7 @@ therefore no generic retain path, unaccounted builder lifetime, or double
 reservation at freeze time.
 ARC objects and compiler-owned external storage reserve their complete
 allocation (including headers, alignment padding, and ownership metadata) from
-one compiler-emitted managed-byte budget. The configured `ONO_MAX_HEAP_BYTES`
+one compiler-emitted managed-byte budget. The configured `UNO_MAX_HEAP_BYTES`
 limit is parsed strictly and cached once. A failed host allocation rolls its
 reservation back; the final release returns the exact stored charge.
 An externally backed kind-2 root stores the adopted malloc pointer separately

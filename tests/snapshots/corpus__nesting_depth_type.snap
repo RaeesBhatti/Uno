@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0024]: nesting too deep
-  --> nesting_depth_type.ono:1:2508
+  --> nesting_depth_type.uno:1:2508
    …List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List…
                                                                 ^^^^
    help: the parser limits nesting depth to 500

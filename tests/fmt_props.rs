@@ -1,10 +1,10 @@
 //! Property gates for the formatter (M3 T6): parse-clean programs cannot skip
 //! failures; assert reparse, span-erased tree, raw carriers, trivia, idempotence.
 
-use ono::diag::{FileId, SourceFile, SourceFileInput};
-use ono::fmt;
-use ono::lexer;
-use ono::parser;
+use uno::diag::{FileId, SourceFile, SourceFileInput};
+use uno::fmt;
+use uno::lexer;
+use uno::parser;
 use proptest::prelude::*;
 
 const BIG_STACK: usize = 64 * 1024 * 1024;
@@ -324,7 +324,7 @@ fn sample_programs() -> impl Strategy<Value = String> {
 fn format_clean(src: &str) -> Result<String, String> {
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
-        name: "prop.ono".into(),
+        name: "prop.uno".into(),
         text: src.into(),
     })
     .map_err(|e| e.to_string())?;
@@ -355,7 +355,7 @@ fn format_clean(src: &str) -> Result<String, String> {
     // Independent clean reparse of the product.
     let out_file = SourceFile::new(SourceFileInput {
         id: FileId(0),
-        name: "prop.ono".into(),
+        name: "prop.uno".into(),
         text: out.clone(),
     })
     .map_err(|e| e.to_string())?;
@@ -380,7 +380,7 @@ fn format_clean(src: &str) -> Result<String, String> {
     for t in parsed.trivia() {
         if matches!(
             t.kind,
-            ono::lexer::TriviaKind::Comment | ono::lexer::TriviaKind::DocComment
+            uno::lexer::TriviaKind::Comment | uno::lexer::TriviaKind::DocComment
         ) {
             let payload = src[t.span.start as usize..t.span.end as usize].to_string();
             *orig_counts.entry(payload).or_default() += 1;
@@ -430,7 +430,7 @@ proptest! {
             // failure of the strategy (M3-plan T6), never a reject/skip.
             let file = SourceFile::new(SourceFileInput {
                 id: FileId(0),
-                name: "prop.ono".into(),
+                name: "prop.uno".into(),
                 text: src.clone(),
             })
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -496,7 +496,7 @@ fn clean_strategy_never_emits_import_after_decl() {
     // Dirty ordering is parse-dirty (E0012); strategy must not emit it.
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
-        name: "t.ono".into(),
+        name: "t.uno".into(),
         text: illegal,
     })
     .unwrap();

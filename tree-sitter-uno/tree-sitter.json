@@ -1,0 +1,37 @@
+{
+  "grammars": [
+    {
+      "name": "uno",
+      "camelcase": "Uno",
+      "scope": "source.uno",
+      "path": ".",
+      "file-types": [
+        "uno"
+      ],
+      "highlights": "queries/highlights.scm",
+      "injection-regex": "^uno$"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Uno grammar for tree-sitter",
+    "authors": [
+      {
+        "name": "Uno contributors"
+      }
+    ],
+    "links": {
+      "repository": "https://github.com/uno-lang/uno"
+    }
+  },
+  "bindings": {
+    "c": true,
+    "go": false,
+    "node": true,
+    "python": false,
+    "rust": true,
+    "swift": false,
+    "zig": false
+  }
+}

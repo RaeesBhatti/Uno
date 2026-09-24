@@ -1,7 +1,0 @@
-import "ono:schema" as schema
-import { type Schema } from "ono:schema"
-
-export type Address =
-  | Address(city: String)
-
-export let address: Schema<Address> = schema.shape({ city: schema.required(values: schema.string) })

@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0021]: a parenthesized expression cannot be a template tag
-  --> template_tag_parenthesized.ono:1:14
+  --> template_tag_parenthesized.uno:1:14
    let q = (sql)`select ${a} from t`
                 ^^^^^^^^^^

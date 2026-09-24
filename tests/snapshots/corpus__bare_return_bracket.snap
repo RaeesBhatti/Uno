@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0025]: return requires an operand
-  --> bare_return_bracket.ono:1:10
+  --> bare_return_bracket.uno:1:10
    let v = [return]
             ^^^^^^
    help: `return` needs an operand expression

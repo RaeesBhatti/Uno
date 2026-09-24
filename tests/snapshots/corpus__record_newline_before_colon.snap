@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: expected an expression, found `:`
-  --> record_newline_before_colon.ono:3:3
+  --> record_newline_before_colon.uno:3:3
      : 1
      ^

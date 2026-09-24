@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0003]: unknown escape `\q`
-  --> bad_escape.ono:1:11
+  --> bad_escape.uno:1:11
    let s = "a\qb"
              ^^
    help: supported escapes: \n \t \\ \" \u{…}

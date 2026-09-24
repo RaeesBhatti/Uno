@@ -4,7 +4,7 @@ assertion_line: 121
 expression: rendered
 ---
 error[E0022]: `export` is not legal on extern blocks
-  --> export_extern.ono:1:1
+  --> export_extern.uno:1:1
    export extern "m" { function f(unused: Int): Int }
    ^^^^^^
    help: extern blocks are always module-private; remove `export`

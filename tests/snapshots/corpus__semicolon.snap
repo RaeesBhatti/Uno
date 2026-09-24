@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0001]: unknown character `;`
-  --> semicolon.ono:1:10
+  --> semicolon.uno:1:10
    let x = 1;
             ^
-   help: Ono has no semicolons; newlines terminate constructs (§2.4)
+   help: Uno has no semicolons; newlines terminate constructs (§2.4)

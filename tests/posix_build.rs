@@ -8,9 +8,9 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     let args: Vec<OsString> = args.iter().map(|s| OsString::from(*s)).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = ono::cli::run(ono::cli::CliInvocation {
+    let code = uno::cli::run(uno::cli::CliInvocation {
         args: &args,
-        io: ono::cli::CliIo {
+        io: uno::cli::CliIo {
             stdout: &mut out,
             stderr: &mut err,
         },
@@ -60,7 +60,7 @@ fn run_bin(bin: &Path, args: &[&str]) -> (i32, String, String) {
 #[test]
 fn hello_posix_prints() {
     let out = tmp_dir("hello");
-    let src = root().join("tests/posix_programs/hello.ono");
+    let src = root().join("tests/posix_programs/hello.uno");
     let (code, stdout, stderr) = build_posix(&src, &out);
     assert_eq!(code, 0, "build failed: {stderr}\n{stdout}");
     let bin = out.join("hello");
@@ -73,7 +73,7 @@ fn hello_posix_prints() {
 #[test]
 fn list_fold_posix() {
     let out = tmp_dir("list_fold");
-    let src = root().join("tests/posix_programs/list_fold.ono");
+    let src = root().join("tests/posix_programs/list_fold.uno");
     let (code, stdout, stderr) = build_posix(&src, &out);
     assert_eq!(code, 0, "build failed: {stderr}\n{stdout}");
     let (rc, so, se) = run_bin(&out.join("list_fold"), &[]);
@@ -84,7 +84,7 @@ fn list_fold_posix() {
 #[test]
 fn match_adt_posix() {
     let out = tmp_dir("match_adt");
-    let src = root().join("tests/posix_programs/match_adt.ono");
+    let src = root().join("tests/posix_programs/match_adt.uno");
     let (code, stdout, stderr) = build_posix(&src, &out);
     assert_eq!(code, 0, "build failed: {stderr}\n{stdout}");
     let (rc, so, se) = run_bin(&out.join("match_adt"), &[]);
@@ -95,7 +95,7 @@ fn match_adt_posix() {
 #[test]
 fn json_fs_posix() {
     let out = tmp_dir("json_fs");
-    let src = root().join("tests/posix_programs/json_fs.ono");
+    let src = root().join("tests/posix_programs/json_fs.uno");
     let (code, stdout, stderr) = build_posix(&src, &out);
     assert_eq!(code, 0, "build failed: {stderr}\n{stdout}");
     let (rc, so, se) = run_bin(&out.join("json_fs"), &[]);
@@ -106,7 +106,7 @@ fn json_fs_posix() {
 #[test]
 fn rejects_web_on_posix_target() {
     let out = tmp_dir("reject_web");
-    let src = root().join("tests/target_programs/rejects_web.ono");
+    let src = root().join("tests/target_programs/rejects_web.uno");
     let (code, stdout, stderr) = build_posix(&src, &out);
     assert_eq!(code, 1, "expected diagnostics, got {code}\n{stderr}\n{stdout}");
     assert!(
@@ -119,7 +119,7 @@ fn rejects_web_on_posix_target() {
 #[test]
 fn wordcount_example() {
     let out = tmp_dir("wordcount");
-    let src = root().join("examples/posix/wordcount/main.ono");
+    let src = root().join("examples/posix/wordcount/main.uno");
     let (code, stdout, stderr) = build_posix(&src, &out);
     assert_eq!(code, 0, "build failed: {stderr}\n{stdout}");
     let sample = out.join("sample.txt");
@@ -133,7 +133,7 @@ fn wordcount_example() {
 #[test]
 fn json_tool_example() {
     let out = tmp_dir("json_tool");
-    let src = root().join("examples/posix/json_tool/main.ono");
+    let src = root().join("examples/posix/json_tool/main.uno");
     let (code, stdout, stderr) = build_posix(&src, &out);
     assert_eq!(code, 0, "build failed: {stderr}\n{stdout}");
     let json_out = out.join("roundtrip.json");
@@ -147,7 +147,7 @@ fn json_tool_example() {
 #[test]
 fn posix_target_is_default() {
     let out = tmp_dir("posix_default");
-    let src = root().join("tests/posix_programs/hello.ono");
+    let src = root().join("tests/posix_programs/hello.uno");
     let (code, stdout, stderr) = run_cli(&[
         "build",
         src.to_str().unwrap(),

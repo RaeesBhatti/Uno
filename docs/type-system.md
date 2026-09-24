@@ -1,14 +1,14 @@
-# Ono type system — carriers, brands, and JSON
+# Uno type system — carriers, brands, and JSON
 
-*Normative companion to `ono-spec.md` (draft 0.11). This document defines the
-scalar / binary / JSON layering for Ono's JS-native, erasable representation
+*Normative companion to `uno-spec.md` (draft 0.11). This document defines the
+scalar / binary / JSON layering for Uno's JS-native, erasable representation
 with strict surface types. Where this document and the language reference
 overlap, they must agree; this file owns the carrier/brand rationale and the
 JSON layering.*
 
 **Shipping invariants (aligned with the compiler):**
 - **No `Nil` / unit type.** Empty payloads are not a builtin escape hatch.
-- **No `Cell`.** Ono data and bindings are immutable; platform handles hold OS state.
+- **No `Cell`.** Uno data and bindings are immutable; platform handles hold OS state.
 - **One type `Bool`.** Values `true` and `false` both have type `Bool`. There
   are **no** singleton types `True` / `False`, and **no** equation
   `Bool = True | False`.
@@ -25,8 +25,8 @@ JSON layering.*
 
 1. **Readable, fast JavaScript** — everyday values are `boolean`, `number`,
    `string`, and (for bulk binary) `Uint8Array`. (`undefined` appears only as
-   an FFI/JS detail, not as an Ono value type.)
-2. **Strict Ono types** — no silent int/float mixing; domain values are
+   an FFI/JS detail, not as a Uno value type.)
+2. **Strict Uno types** — no silent int/float mixing; domain values are
    unforgeable outside their home module; **no silent “void.”**
 3. **Fine-grained data when needed** — fixed-width integers and `Bytes` for
    packing, wire formats, and bit ops.
@@ -58,7 +58,7 @@ Carriers (language + std)
         ▼
 JavaScript
   boolean | number | string | Uint8Array
-  (+ undefined only at raw JS boundaries, never as Ono Nil)
+  (+ undefined only at raw JS boundaries, never as Uno Nil)
 ```
 
 Only a **small carrier set** is privileged. Meaning lives in **abstract types**
@@ -66,7 +66,7 @@ and **ADTs**.
 
 ## 3. Representation (normative)
 
-| Ono | JS |
+| Uno | JS |
 |-----|-----|
 | `Bool` | `boolean` |
 | `Int`, `UInt`, `Float`, fixed widths, numeric brands | `number` |
@@ -83,7 +83,7 @@ and **ADTs**.
 **Erasure guarantee:** an abstract type has zero runtime existence. `Port` *is*
 its underlying carrier in the output. Naming costs nothing.
 
-**Internal numeric carrier:** all numeric Ono types share one JS `number`
+**Internal numeric carrier:** all numeric Uno types share one JS `number`
 (IEEE-754 binary64). There is no separate heap int or float object.
 
 `Number` as a public everyday type is **not** part of the app surface. It may
@@ -142,7 +142,7 @@ JSON `null` is handled only in the JSON layer (§10).
 ### 4.3 No unit — intentional restriction
 
 A universal unit type lets APIs type-check without modeling outcomes
-(`() => Nil`, `Result<Nil, E>`, `List<Nil>`). Ono rejects that hatch.
+(`() => Nil`, `Result<Nil, E>`, `List<Nil>`). Uno rejects that hatch.
 
 | Need | Use |
 |------|-----|
@@ -159,13 +159,13 @@ R-NO-PROP / E0410. Domain ADTs, including two-nullary sums (`Close|KeepAlive`),
 are allowed as results. **Bool is for conditions**, not APIs.
 
 ```ts
-// deleted.ono
+// deleted.uno
 export type Deleted =
   | Deleted
 
 export function deleted(): Deleted { Deleted }
 
-// written.ono — std/fs uses the same shape
+// written.uno — std/fs uses the same shape
 export type Written =
   | Written
 
@@ -189,7 +189,7 @@ Why this shape:
 **Discouraged:** abstract `type X = Bool` for empty success; `Result<Bool, E>`
 for “done”. Prefer named domain constructors over raw `Bool` returns.
 
-**FFI:** A JS function that returns `undefined` is shimmed into Ono as a
+**FFI:** A JS function that returns `undefined` is shimmed into Uno as a
 **named token**, `Result`, or `Option` at the boundary—not imported as
 `Nil`. The trust surface stays the `extern` block and its shim.
 
@@ -218,7 +218,7 @@ Built-ins `Option` and `Result` are the same kind of type.
 ### 5.2 Forbidden — anonymous / structural unions
 
 ```ts
-// NOT Ono — rejected
+// NOT Uno — rejected
 type Something = Int | String
 type Flag = True | False          // True/False are not types
 type Node = A | B | C             // unless this is ADT constructor syntax
@@ -363,7 +363,7 @@ are no const-generic `InRange<1, 65535>` types in v1.
 ### 9.3 Examples
 
 ```ts
-// port.ono
+// port.uno
 export type Port = Int
 
 export function parse(of: Int): Result<Port, OutOfRange> {
@@ -380,7 +380,7 @@ export let schema: Schema<Port> = schema.transform(
 ```
 
 ```ts
-// percentage.ono
+// percentage.uno
 export type Percentage = Float
 
 export function parse(of: Float): Result<Percentage, _> { /* finite, 0…1 */ }
@@ -394,7 +394,7 @@ export let schema: Schema<Percentage> = schema.transform(
 ```
 
 ```ts
-// ids.ono
+// ids.uno
 export type UserId = UserId(val: Int)
 
 export function parse(of: Int): Result<UserId, _> { /* > 0 */ }
@@ -407,7 +407,7 @@ export let schema: Schema<UserId> = schema.transform(
 ```
 
 ```ts
-// deleted.ono — empty success proof
+// deleted.uno — empty success proof
 export type Deleted = Bool
 export function deleted(): Deleted { true }
 export function toBool(value: Deleted): Bool { value }
@@ -436,7 +436,7 @@ Built-ins used with carriers and brands:
 
 
 Records, **declared ADTs**, abstract-over-record/function handles, generics, and
-bidirectional checking follow the language core (`ono-spec.md`, adjusted for
+bidirectional checking follow the language core (`uno-spec.md`, adjusted for
 no `Nil`, one `Bool`, no anonymous unions).
 
 **Anonymity may flow, not rest:** anonymous records are for parameters,
@@ -465,7 +465,7 @@ nullary ADT token, or the affected value, e.g.:
 log.info(…)  →  type Logged = | Logged   (nullary ADT; R-NO-PROP)
 ```
 
-Mutable accumulation (buffers, sockets) lives in **platform shims**, not Ono
+Mutable accumulation (buffers, sockets) lives in **platform shims**, not Uno
 values. Exact std signatures favor named outcomes over void.
 
 ## 11. Schemas, codecs, and JSON
@@ -514,7 +514,7 @@ sharing the execution API.
 
 ### 11.3 Dynamic JSON is explicit
 
-Only code that genuinely does not know the shape imports `ono:json_value`:
+Only code that genuinely does not know the shape imports `uno:json_value`:
 
 ```ts
 type Value =
@@ -529,7 +529,7 @@ type Value =
 
 `json_value.parse(source:)` and `json_value.stringify(value:)` are fallible;
 callers inspect `Value` by exhaustive pattern matching. JSON numbers outside
-the safe Ono `Int` range use `JsonFloat`; `NaN` and infinities are rejected.
+the safe Uno `Int` range use `JsonFloat`; `NaN` and infinities are rejected.
 Duplicate object keys are rejected and object/Dict insertion order is
 preserved.
 
@@ -556,7 +556,7 @@ Domain brands convert **only** through their home module.
 
 ## 13. Codegen examples
 
-Ono:
+Uno:
 
 ```ts
 function scale(count: Int, factor: Float): Float {
@@ -572,7 +572,7 @@ function scale(count, factor) {
 }
 ```
 
-Ono:
+Uno:
 
 ```ts
 function packRgb(r: U8, g: U8, b: U8): U32 {
@@ -607,10 +607,10 @@ std/i32         I32
 std/bytes       Bytes
 std/string      string ops
 std/refine      range / non-empty helpers
-ono/schema      Schema, Field, structural composition
-ono/codec       Codec execution
-ono/json        Schema<T> → Codec<String, T>
-ono/json_value  dynamic JSON Value, parse, stringify
+uno/schema      Schema, Field, structural composition
+uno/codec       Codec execution
+uno/json        Schema<T> → Codec<String, T>
+uno/json_value  dynamic JSON Value, parse, stringify
 std/option      Option, None, Some, helpers
 std/result      Result, Ok, Err, helpers
 
@@ -627,7 +627,7 @@ Optional later std brands (same mechanism as userland): e.g. `Port`,
 - Anonymous / structural unions `A | B` (TypeScript-style)
 - CFA-style narrowing into callback parameters
 - Empty nullary ADTs as the preferred “done” pattern (use brands over `Bool`)
-- Replacing every expression rule in `ono-spec.md` in full
+- Replacing every expression rule in `uno-spec.md` in full
 - Bit-surface language (`List<Bool>` as numbers)
 - Implicit numeric conversions
 - `BigInt` / `U64` as default integers

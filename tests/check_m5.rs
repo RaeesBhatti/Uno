@@ -3,11 +3,11 @@
 
 use std::path::PathBuf;
 
-use ono::check;
-use ono::diag::Code;
+use uno::check;
+use uno::diag::Code;
 
 fn codes(src: &str) -> Vec<Code> {
-    let r = check::check_source("test.ono", src);
+    let r = check::check_source("test.uno", src);
     r.diagnostics().iter().map(|d| d.code).collect()
 }
 
@@ -16,7 +16,7 @@ fn has_code(src: &str, code: Code) -> bool {
 }
 
 fn check_ok(src: &str) {
-    let r = check::check_source("test.ono", src);
+    let r = check::check_source("test.uno", src);
     assert!(
         r.diagnostics().is_empty(),
         "expected clean typecheck, got: {:?}",
@@ -28,7 +28,7 @@ fn check_ok(src: &str) {
 }
 
 fn diag_text(src: &str) -> String {
-    let r = check::check_source("test.ono", src);
+    let r = check::check_source("test.uno", src);
     r.diagnostics()
         .iter()
         .map(|d| format!("{}: {}", d.code.as_str(), d.message))
@@ -595,12 +595,12 @@ function f(unused: Int): Choice {
     check_ok(src);
 }
 
-// ── Dict/Set keys (E0811) — types from ono:dict / ono:set ─────────────
+// ── Dict/Set keys (E0811) — types from uno:dict / uno:set ─────────────
 
 #[test]
 fn e0811_dict_float_key() {
     let src = r#"
-import { type Dict } from "ono:dict"
+import { type Dict } from "uno:dict"
 function f(d: Dict<Float, Int>): Int { return 0 }
 "#;
     assert!(has_code(src, Code::E0811), "codes: {:?}", codes(src));
@@ -609,7 +609,7 @@ function f(d: Dict<Float, Int>): Int { return 0 }
 #[test]
 fn e0811_set_float_element() {
     let src = r#"
-import { type Set } from "ono:set"
+import { type Set } from "uno:set"
 function f(s: Set<Float>): Int { return 0 }
 "#;
     assert!(has_code(src, Code::E0811), "codes: {:?}", codes(src));
@@ -619,7 +619,7 @@ function f(s: Set<Float>): Int { return 0 }
 fn dict_string_key_ok() {
     check_ok(
         r#"
-import { type Dict } from "ono:dict"
+import { type Dict } from "uno:dict"
 function f(d: Dict<String, Int>): Int {
   d
   return 0
@@ -631,7 +631,7 @@ function f(d: Dict<String, Int>): Int {
 #[test]
 fn e0633_dict_key_equation_rejected() {
     let src = r#"
-import { type Dict } from "ono:dict"
+import { type Dict } from "uno:dict"
 type UserId = Int
 
 function f(d: Dict<UserId, String>): Int { return 0 }
@@ -1004,12 +1004,12 @@ fn complete_fixtures_typecheck_clean() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // Only closed programs / self-contained modules (parse-only snippets excluded).
     let files = [
-        "tests/fixtures/spec17.ono",
-        "tests/fixtures/spec_12_2_extern.ono",
-        "tests/corpus/ok/literals.ono",
-        "tests/corpus/ok/parse_lambdas.ono",
-        "tests/corpus/ok/parse_extern_empty.ono",
-        "tests/corpus/ok/parse_extern.ono",
+        "tests/fixtures/spec17.uno",
+        "tests/fixtures/spec_12_2_extern.uno",
+        "tests/corpus/ok/literals.uno",
+        "tests/corpus/ok/parse_lambdas.uno",
+        "tests/corpus/ok/parse_extern_empty.uno",
+        "tests/corpus/ok/parse_extern.uno",
     ];
     for rel in files {
         let path = root.join(rel);

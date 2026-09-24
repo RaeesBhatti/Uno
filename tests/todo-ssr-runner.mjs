@@ -15,10 +15,10 @@ const initialDocument = todo.renderSsr(todo.initial);
 if (!initialDocument.startsWith("<!DOCTYPE html>\n<html lang=\"en\">")) {
   throw new Error("todo SSR did not produce a complete HTML document");
 }
-requireText(initialDocument, '<div id="app" data-ono-ssr="1">', "resume root");
+requireText(initialDocument, '<div id="app" data-uno-ssr="1">', "resume root");
 requireText(
   initialDocument,
-  '<script type="application/ono-state" id="ono-state">',
+  '<script type="application/uno-state" id="uno-state">',
   "serialized state",
 );
 requireText(initialDocument, 'data-id="1"', "first keyed row");

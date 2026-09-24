@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0017]: this brace opens a record literal, but a body must be a block
-  --> fn_body_record.ono:3:25
+  --> fn_body_record.uno:3:25
    function f(x: Int): Int {}
                            ^

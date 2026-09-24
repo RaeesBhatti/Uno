@@ -11,9 +11,9 @@
 //! - parse diagnostics always lie within the file;
 //! - deep nesting past the R-M2-18 limit yields E0024 without crashing.
 
-use ono::diag::{Code, Diagnostic, FileId, SourceFile, Span};
-use ono::lexer;
-use ono::parser;
+use uno::diag::{Code, Diagnostic, FileId, SourceFile, Span};
+use uno::lexer;
+use uno::parser;
 use proptest::prelude::*;
 
 /// Stack size for pipeline property cases. Parser frames at depth 500 exceed
@@ -37,9 +37,9 @@ where
 
 /// Phase gate R-M2-21: lex first; only lex-clean streams are parsed.
 fn pipeline(text: String) -> (SourceFile, Vec<Diagnostic>) {
-    let file = SourceFile::new(ono::diag::SourceFileInput {
+    let file = SourceFile::new(uno::diag::SourceFileInput {
         id: FileId(0),
-        name: "prop.ono".into(),
+        name: "prop.uno".into(),
         text: text,
     })
     .expect("generated source must fit");
@@ -56,12 +56,12 @@ proptest! {
 
     #[test]
     fn lexer_never_panics_and_spans_are_well_formed(src in any::<String>()) {
-        let file = SourceFile::new(ono::diag::SourceFileInput { id: FileId(0), name: "prop.ono".into(), text: src })
+        let file = SourceFile::new(uno::diag::SourceFileInput { id: FileId(0), name: "prop.uno".into(), text: src })
             .expect("generated source must fit");
         let out = lexer::lex(&file);
 
         let last = out.tokens().last().expect("token stream is never empty");
-        prop_assert!(matches!(last.kind, ono::token::TokenKind::Eof));
+        prop_assert!(matches!(last.kind, uno::token::TokenKind::Eof));
 
         let mut prev_start = 0u32;
         for t in out.tokens() {
@@ -82,7 +82,7 @@ proptest! {
 
     #[test]
     fn rendering_lexer_diagnostics_is_clean_and_bounded(src in any::<String>()) {
-        let file = SourceFile::new(ono::diag::SourceFileInput { id: FileId(0), name: "prop.ono".into(), text: src })
+        let file = SourceFile::new(uno::diag::SourceFileInput { id: FileId(0), name: "prop.uno".into(), text: src })
             .expect("generated source must fit");
         for d in lexer::lex(&file).diagnostics() {
             check_rendered(&file, d)?;
@@ -98,7 +98,7 @@ proptest! {
         // The renderer is documented as defensive against spans that are
         // NOT boundary-aligned (diag.rs module header) — feed it arbitrary
         // offsets, clamped only enough to satisfy start <= end.
-        let file = SourceFile::new(ono::diag::SourceFileInput { id: FileId(0), name: "prop.ono".into(), text: src })
+        let file = SourceFile::new(uno::diag::SourceFileInput { id: FileId(0), name: "prop.uno".into(), text: src })
             .expect("generated source must fit");
         let max = file.text().len() as u32;
         let (start, end) = (start.min(max), end.min(max));

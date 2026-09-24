@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0001]: expected expression after `?` in ternary
-  --> pipeline_question_mid.ono:2:15
+  --> pipeline_question_mid.uno:2:15
    let v = x |> f? |> g
                  ^
    help: `cond ? then : else`, or use `try expr` for Result propagation

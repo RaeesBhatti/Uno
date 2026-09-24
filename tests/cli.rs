@@ -9,9 +9,9 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     let args: Vec<OsString> = args.iter().map(|s| OsString::from(*s)).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = ono::cli::run(ono::cli::CliInvocation {
+    let code = uno::cli::run(uno::cli::CliInvocation {
         args: &args,
-        io: ono::cli::CliIo {
+        io: uno::cli::CliIo {
             stdout: &mut out,
             stderr: &mut err,
         },
@@ -34,7 +34,7 @@ fn tmp(name: &str, bytes: &[u8]) -> String {
 #[test]
 fn lexable_file_exits_zero() {
     // export so the binding is used (R-RELEVANT).
-    let f = tmp("ok.ono", b"export let x = 1\n");
+    let f = tmp("ok.uno", b"export let x = 1\n");
     let (code, out, err) = run_cli(&["check", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("ok"));
@@ -48,7 +48,7 @@ fn lexable_file_exits_zero() {
 #[test]
 fn parse_error_file_exits_one_with_rendered_diagnostic() {
     // Lexes clean, fails at parse (bare expression at module level → E0013).
-    let f = tmp("parse-bad.ono", b"1\n");
+    let f = tmp("parse-bad.uno", b"1\n");
     let (code, _, err) = run_cli(&["check", &f]);
     assert_eq!(code, 1, "stderr: {err}");
     assert!(err.contains("error[E0013]"), "{err}");
@@ -59,7 +59,7 @@ fn parse_error_file_exits_one_with_rendered_diagnostic() {
 fn multi_error_file_renders_every_error_and_the_count() {
     // Two independent parse errors in one file: both must render, and the
     // footer must report the true total (M2 multi-error recovery contract).
-    let f = tmp("multi-err.ono", b"let x = _\nlet y = _\n");
+    let f = tmp("multi-err.uno", b"let x = _\nlet y = _\n");
     let (code, _, err) = run_cli(&["check", &f]);
     assert_eq!(code, 1, "stderr: {err}");
     assert_eq!(err.matches("error[E").count(), 2, "{err}");
@@ -68,7 +68,7 @@ fn multi_error_file_renders_every_error_and_the_count() {
 
 #[test]
 fn unlexable_file_exits_one_with_rendered_diagnostic() {
-    let f = tmp("bad.ono", b"let x = 1;\n");
+    let f = tmp("bad.uno", b"let x = 1;\n");
     let (code, _, err) = run_cli(&["check", &f]);
     assert_eq!(code, 1);
     assert!(err.contains("error[E0001]"), "{err}");
@@ -79,7 +79,7 @@ fn unlexable_file_exits_one_with_rendered_diagnostic() {
 fn diagnostics_over_the_render_cap_get_a_summary_with_the_true_count() {
     // 25 `;` on one line: over the 20-per-file render cap. The summary line
     // appears and the TRUE total is still reported (and exits 1).
-    let f = tmp("many.ono", ";".repeat(25).as_bytes());
+    let f = tmp("many.uno", ";".repeat(25).as_bytes());
     let (code, _, err) = run_cli(&["check", &f]);
     assert_eq!(code, 1);
     assert_eq!(err.matches("error[E0001]").count(), 20, "{err}");
@@ -89,7 +89,7 @@ fn diagnostics_over_the_render_cap_get_a_summary_with_the_true_count() {
 
 #[test]
 fn nonexistent_file_is_clean_exit_two() {
-    let (code, _, err) = run_cli(&["check", "/no/such/file.ono"]);
+    let (code, _, err) = run_cli(&["check", "/no/such/file.uno"]);
     assert_eq!(code, 2);
     assert!(err.contains("cannot read"), "{err}");
 }
@@ -104,7 +104,7 @@ fn directory_is_clean_exit_two() {
 
 #[test]
 fn non_utf8_file_is_clean_exit_two() {
-    let f = tmp("bin.ono", &[0xFF, 0xFE, 0x00, 0x41]);
+    let f = tmp("bin.uno", &[0xFF, 0xFE, 0x00, 0x41]);
     let (code, _, err) = run_cli(&["check", &f]);
     assert_eq!(code, 2);
     assert!(err.contains("cannot read"), "{err}");
@@ -112,8 +112,8 @@ fn non_utf8_file_is_clean_exit_two() {
 
 #[test]
 fn mixed_failure_classes_report_all_and_exit_max_severity() {
-    let bad = tmp("mixed-bad.ono", b"@\n");
-    let (code, _, err) = run_cli(&["check", "/no/such/file.ono", &bad]);
+    let bad = tmp("mixed-bad.uno", b"@\n");
+    let (code, _, err) = run_cli(&["check", "/no/such/file.uno", &bad]);
     assert_eq!(code, 2, "usage/IO (2) beats diagnostics (1)");
     // BOTH files were processed and reported.
     assert!(err.contains("cannot read"), "{err}");
@@ -130,7 +130,7 @@ fn zero_file_check_is_usage_error() {
 #[test]
 fn fmt_formats_and_build_emits() {
     // export so build typechecks clean under R-RELEVANT.
-    let f = tmp("app.ono", b"export let x = 1\n");
+    let f = tmp("app.uno", b"export let x = 1\n");
     let (code, out, err) = run_cli(&["fmt", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     // already canonical — silent
@@ -144,7 +144,7 @@ fn fmt_formats_and_build_emits() {
 
 #[test]
 fn fmt_check_reports_needs_formatting() {
-    let f = tmp("needs.ono", b"let x=1\n");
+    let f = tmp("needs.uno", b"let x=1\n");
     let (code, out, err) = run_cli(&["fmt", "--check", &f]);
     assert_eq!(code, 1, "stderr: {err}\nstdout: {out}");
     assert!(out.contains("needs formatting"), "{out}");
@@ -154,7 +154,7 @@ fn fmt_check_reports_needs_formatting() {
 
 #[test]
 fn fmt_write_rewrites_and_is_idempotent() {
-    let f = tmp("rewrite.ono", b"let x=1\n");
+    let f = tmp("rewrite.uno", b"let x=1\n");
     let (code, out, err) = run_cli(&["fmt", &f]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("formatted"), "{out}");
@@ -167,7 +167,7 @@ fn fmt_write_rewrites_and_is_idempotent() {
 
 #[test]
 fn fmt_dirty_parse_exits_one_and_leaves_file() {
-    let f = tmp("dirty.ono", b"1\n");
+    let f = tmp("dirty.uno", b"1\n");
     let before = std::fs::read(&f).unwrap();
     let (code, _, err) = run_cli(&["fmt", &f]);
     assert_eq!(code, 1, "stderr: {err}");
@@ -183,29 +183,29 @@ fn no_args_and_unknown_subcommand_are_usage_errors() {
 
 #[test]
 fn lsp_rejects_extra_args() {
-    let (code, _, err) = run_cli(&["lsp", "extra.ono"]);
+    let (code, _, err) = run_cli(&["lsp", "extra.uno"]);
     assert_eq!(code, 2);
     assert!(err.contains("takes no arguments"), "{err}");
-    assert!(err.contains("ono lsp"), "{err}");
+    assert!(err.contains("uno lsp"), "{err}");
 }
 
 // ── the real binary ─────────────────────────────────────────────────────
 // The tests above call `cli::run` in-process; these spawn the compiled
-// `ono` binary to prove main.rs actually wires argv/stdout/stderr/exit
+// `uno` binary to prove main.rs actually wires argv/stdout/stderr/exit
 // code to it (law 10 — the deliverable is the binary, not the library).
 
 fn run_bin(args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_ono"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_uno"))
         .args(args)
         .output()
-        .expect("spawn the ono binary")
+        .expect("spawn the uno binary")
 }
 
 #[test]
 fn real_binary_honors_the_exit_code_contract() {
     // export so check/build typecheck clean under R-RELEVANT.
-    let ok = tmp("bin-ok.ono", b"export let x = 1\n");
-    let bad = tmp("bin-bad.ono", b"let x = 1;\n");
+    let ok = tmp("bin-ok.uno", b"export let x = 1\n");
+    let bad = tmp("bin-bad.uno", b"let x = 1;\n");
 
     let out = run_bin(&["check", &ok]);
     assert_eq!(out.status.code(), Some(0));
@@ -231,10 +231,10 @@ fn real_binary_honors_the_exit_code_contract() {
 
 #[test]
 fn spec_section_17_program_checks_clean_through_the_cli() {
-    // The M2 exit criterion: `ono check` on the spec's §17 complete program
+    // The M2 exit criterion: `uno check` on the spec's §17 complete program
     // lexes AND parses with zero errors — through the subcommand, not just
     // the library API (tests/spec17.rs covers that level).
-    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.ono");
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.uno");
     let out = run_bin(&["check", fixture]);
     assert_eq!(
         out.status.code(),
@@ -264,7 +264,7 @@ fn deep_nesting_via_real_binary_exits_one_with_e0024() {
     src.push('1');
     src.push_str(&")".repeat(10_000));
     src.push('\n');
-    let f = tmp("deep-nest.ono", src.as_bytes());
+    let f = tmp("deep-nest.uno", src.as_bytes());
 
     let out = run_bin(&["check", &f]);
     assert_eq!(
@@ -285,7 +285,7 @@ fn deep_nesting_via_real_binary_exits_one_with_e0024() {
 
 #[test]
 fn fmt_flag_grammar_refusals() {
-    let f = tmp("flag.ono", b"let x = 1\n");
+    let f = tmp("flag.uno", b"let x = 1\n");
     assert_eq!(run_cli(&["fmt"]).0, 2);
     assert_eq!(run_cli(&["fmt", "--check"]).0, 2); // needs a file
     assert_eq!(run_cli(&["fmt", &f, "--check"]).0, 2); // misplaced
@@ -296,7 +296,7 @@ fn fmt_flag_grammar_refusals() {
 #[test]
 fn check_and_fmt_escape_paths_with_spaces_and_quotes() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let spaced = dir.join("has space.ono");
+    let spaced = dir.join("has space.uno");
     // export so check typechecks clean under R-RELEVANT.
     std::fs::write(&spaced, b"export let x = 1\n").unwrap();
     let (code, out, err) = run_cli(&["check", spaced.to_str().unwrap()]);
@@ -308,7 +308,7 @@ fn check_and_fmt_escape_paths_with_spaces_and_quotes() {
         "expected escaped path: {out}"
     );
 
-    let quoted = dir.join("weird \"name\".ono");
+    let quoted = dir.join("weird \"name\".uno");
     std::fs::write(&quoted, b"let x=1\n").unwrap();
     let (code, out, err) = run_cli(&["fmt", "--check", quoted.to_str().unwrap()]);
     assert_eq!(code, 1, "stderr: {err}");
@@ -319,8 +319,8 @@ fn check_and_fmt_escape_paths_with_spaces_and_quotes() {
 #[test]
 fn fmt_rejects_hard_links() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let a = dir.join("hl_a.ono");
-    let b = dir.join("hl_b.ono");
+    let a = dir.join("hl_a.uno");
+    let b = dir.join("hl_b.uno");
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
     std::fs::write(&a, b"let x = 1\n").unwrap();
@@ -339,8 +339,8 @@ fn fmt_rejects_hard_links() {
 #[test]
 fn fmt_check_also_rejects_hard_links() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let a = dir.join("hl_check_a.ono");
-    let b = dir.join("hl_check_b.ono");
+    let a = dir.join("hl_check_a.uno");
+    let b = dir.join("hl_check_b.uno");
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
     std::fs::write(&a, b"let x=1\n").unwrap();
@@ -355,13 +355,13 @@ fn fmt_check_also_rejects_hard_links() {
 
 #[test]
 fn real_binary_fmt_refuses_writerless_fifo_promptly() {
-    // Metadata-before-open: a writerless FIFO must not block `ono fmt` or
-    // `ono fmt --check` (R-M3-11 / R-M3-12). Real-process + wall-clock bound.
+    // Metadata-before-open: a writerless FIFO must not block `uno fmt` or
+    // `uno fmt --check` (R-M3-11 / R-M3-12). Real-process + wall-clock bound.
     use std::os::unix::fs::FileTypeExt;
     use std::time::{Duration, Instant};
 
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let fifo = dir.join(format!("ono_fmt_fifo_{}", std::process::id()));
+    let fifo = dir.join(format!("uno_fmt_fifo_{}", std::process::id()));
     let _ = std::fs::remove_file(&fifo);
     let status = std::process::Command::new("mkfifo")
         .arg(&fifo)
@@ -372,14 +372,14 @@ fn real_binary_fmt_refuses_writerless_fifo_promptly() {
     assert!(meta.file_type().is_fifo(), "fixture must be a FIFO");
 
     for mode in ["write", "check"] {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ono"));
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_uno"));
         cmd.arg("fmt");
         if mode == "check" {
             cmd.arg("--check");
         }
         cmd.arg(&fifo);
         let start = Instant::now();
-        let out = cmd.output().expect("spawn ono");
+        let out = cmd.output().expect("spawn uno");
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_secs(2),
@@ -419,17 +419,17 @@ fn real_binary_invalid_utf8_path() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    // Filename bytes: bad\xFF.ono — some macOS volumes reject
+    // Filename bytes: bad\xFF.uno — some macOS volumes reject
     // non-UTF-8 path components (EILSEQ). Always prove the renderer; prove
     // end-to-end open when the filesystem accepts the inode.
     let mut name = b"bad".to_vec();
     name.push(0xFF);
-    name.extend_from_slice(b".ono");
+    name.extend_from_slice(b".uno");
     let path = dir.join(OsStr::from_bytes(&name));
     let _ = std::fs::remove_file(&path);
 
     // Renderer contract (R-M3-11): invalid UTF-8 becomes \xNN inside quotes.
-    let rendered = ono::diag::escape_os_str(OsStr::from_bytes(&name));
+    let rendered = uno::diag::escape_os_str(OsStr::from_bytes(&name));
     assert!(
         rendered.contains("\\xFF"),
         "renderer must emit \\xFF: {rendered}"
@@ -448,7 +448,7 @@ fn real_binary_invalid_utf8_path() {
         Ok(()) => {}
     }
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ono"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_uno"))
         .arg("check")
         .arg(&path)
         .output()
@@ -468,7 +468,7 @@ fn real_binary_invalid_utf8_path() {
 
     // Non-canonical so fmt --check should report needs formatting on this inode.
     std::fs::write(&path, b"let x=1\n").unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ono"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_uno"))
         .arg("fmt")
         .arg("--check")
         .arg(&path)
@@ -504,7 +504,7 @@ fn real_binary_invalid_utf8_path() {
 
 #[test]
 fn fmt_missing_file_is_exit_two() {
-    let (code, _, err) = run_cli(&["fmt", "/no/such/fmt-file.ono"]);
+    let (code, _, err) = run_cli(&["fmt", "/no/such/fmt-file.uno"]);
     assert_eq!(code, 2);
     assert!(
         err.contains("cannot format") || err.contains("cannot"),
@@ -517,17 +517,17 @@ fn production_binary_ignores_failure_inject_env_vars() {
     // Production runtime must not honor inject env vars (R-M3-13 / PLAN.md
     // no-config). Variables present or absent must not alter CLI behavior.
     let dir = std::env::temp_dir();
-    let path = dir.join(format!("ono_no_inject_{}.ono", std::process::id()));
+    let path = dir.join(format!("uno_no_inject_{}.uno", std::process::id()));
     std::fs::write(&path, "let x = 1\n").unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ono"))
-        .env("ONO_INJECT_SPAWN_FAILURE", "1")
-        .env("ONO_INJECT_PANIC", "should-not-fire")
-        .env("ONO_INJECT_FMT_PANIC", "should-not-fire")
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_uno"))
+        .env("UNO_INJECT_SPAWN_FAILURE", "1")
+        .env("UNO_INJECT_PANIC", "should-not-fire")
+        .env("UNO_INJECT_FMT_PANIC", "should-not-fire")
         .arg("fmt")
         .arg("--check")
         .arg(&path)
         .output()
-        .expect("spawn ono");
+        .expect("spawn uno");
     let _ = std::fs::remove_file(&path);
     assert_eq!(
         out.status.code(),
@@ -553,8 +553,8 @@ fn fmt_temp_substitution_does_not_delete_foreign_file() {
     // inodes unchanged; check mode never writes. The race-after-proof case
     // is covered by `cli::tests::cleanup_race_after_identity_proof_preserves_foreign_file`.
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let a = dir.join("sub_a.ono");
-    let b = dir.join("sub_b.ono");
+    let a = dir.join("sub_a.uno");
+    let b = dir.join("sub_b.uno");
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
     let original = b"let x=1\n";
@@ -576,12 +576,12 @@ fn fmt_temp_substitution_does_not_delete_foreign_file() {
 
 #[test]
 fn diagnostic_header_preserves_non_unicode_path_bytes() {
-    use ono::diag::{Code, Diagnostic, FileId, SourceFile, SourceFileInput, Span};
+    use uno::diag::{Code, Diagnostic, FileId, SourceFile, SourceFileInput, Span};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
     // Direct SourceFile render path: name is OsString with invalid UTF-8.
-    let name = OsStr::from_bytes(b"bad\xFF.ono");
+    let name = OsStr::from_bytes(b"bad\xFF.uno");
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
         name: name.to_os_string(),
@@ -600,13 +600,13 @@ fn diagnostic_header_preserves_non_unicode_path_bytes() {
     };
     let rendered = file.render(&d);
     assert!(
-        rendered.contains("bad\\xFF.ono") || rendered.contains("\\xFF"),
+        rendered.contains("bad\\xFF.uno") || rendered.contains("\\xFF"),
         "diagnostic header must escape non-Unicode name: {rendered}"
     );
 
     // End-to-end when the filesystem accepts the inode; soft if volume rejects.
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let path = dir.join(OsStr::from_bytes(b"bad\xFF.ono"));
+    let path = dir.join(OsStr::from_bytes(b"bad\xFF.uno"));
     let _ = std::fs::remove_file(&path);
     if std::fs::write(&path, b"let x = _\n").is_err() {
         return;
@@ -614,9 +614,9 @@ fn diagnostic_header_preserves_non_unicode_path_bytes() {
     let args: Vec<std::ffi::OsString> = vec!["check".into(), path.as_os_str().to_os_string()];
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = ono::cli::run(ono::cli::CliInvocation {
+    let code = uno::cli::run(uno::cli::CliInvocation {
         args: &args,
-        io: ono::cli::CliIo {
+        io: uno::cli::CliIo {
             stdout: &mut out,
             stderr: &mut err,
         },
@@ -624,7 +624,7 @@ fn diagnostic_header_preserves_non_unicode_path_bytes() {
     assert_eq!(code, 1, "stderr: {}", String::from_utf8_lossy(&err));
     let err_s = String::from_utf8_lossy(&err);
     assert!(
-        err_s.contains("bad\\xFF.ono") || err_s.contains("\\xFF"),
+        err_s.contains("bad\\xFF.uno") || err_s.contains("\\xFF"),
         "expected escaped path in diagnostic header: {err_s}"
     );
     let _ = std::fs::remove_file(&path);

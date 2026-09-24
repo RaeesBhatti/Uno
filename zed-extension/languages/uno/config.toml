@@ -1,0 +1,32 @@
+name = "Uno"
+grammar = "uno"
+path_suffixes = ["uno"]
+# Recognize extensionless executables using either `env uno`, `env -S uno`,
+# or a direct path ending in `/uno`.
+first_line_pattern = "^#![ \\t]*(?:(?:[^ \\t]*/)?env(?:[ \\t]+-S)?[ \\t]+|(?:[^ \\t]*/)?)uno(?:[ \\t]|$)"
+line_comments = ["// ", "/// "]
+tab_size = 2
+hard_tabs = false
+# Include `>` so typing after an open tag can autoclose braces/parens cleanly.
+autoclose_before = ";:.,=}])>`"
+
+# Wrap selection as a host tag: <…>…</…> (Zed structural wrap).
+wrap_characters = { start_prefix = "<", start_suffix = ">", end_prefix = "</", end_suffix = ">" }
+
+brackets = [
+  { start = "{", end = "}", close = true, newline = true },
+  { start = "[", end = "]", close = true, newline = true },
+  { start = "(", end = ")", close = true, newline = true },
+  { start = "\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+  { start = "`", end = "`", close = true, newline = false, not_in = ["string", "comment"] },
+  # Do not auto-close `<` → `>` (would fight comparisons like `n < 0`).
+  { start = "<", end = ">", close = false, newline = true, not_in = ["comment", "string"] },
+]
+
+# Hyphenated HTML attrs (data-id, aria-label) and path-ish strings.
+completion_query_characters = ["-"]
+
+# Inside strings, allow `-` / `/` for paths and CSS class lists.
+# Capture name must match overrides.scm (`@string`).
+[overrides.string]
+completion_query_characters = ["-", "/"]

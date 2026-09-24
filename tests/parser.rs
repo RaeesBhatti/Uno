@@ -1,15 +1,15 @@
 //! Integration AST asserts for the M2 parser (T7).
 //!
-//! Uses only the public `ono::` API: `SourceFile`, `lexer::lex`, `parser::parse`,
+//! Uses only the public `uno::` API: `SourceFile`, `lexer::lex`, `parser::parse`,
 //! `ast::*`. Fixtures under `tests/fixtures/` must lex and parse clean.
 
-use ono::ast::{Arg, CtorKind, Decl, Expr, ExprKind, ImportKind, PatternKind, PipeOp, RecordItem};
-use ono::diag::{FileId, SourceFile};
-use ono::lexer;
-use ono::parser;
+use uno::ast::{Arg, CtorKind, Decl, Expr, ExprKind, ImportKind, PatternKind, PipeOp, RecordItem};
+use uno::diag::{FileId, SourceFile};
+use uno::lexer;
+use uno::parser;
 
-fn parse_module(name: &str, text: &str) -> (SourceFile, ono::parser::ParseOutput) {
-    let file = SourceFile::new(ono::diag::SourceFileInput {
+fn parse_module(name: &str, text: &str) -> (SourceFile, uno::parser::ParseOutput) {
+    let file = SourceFile::new(uno::diag::SourceFileInput {
         id: FileId(0),
         name: name.into(),
         text: text.to_string(),
@@ -29,7 +29,7 @@ fn parse_module(name: &str, text: &str) -> (SourceFile, ono::parser::ParseOutput
     (file, parsed)
 }
 
-fn parse_clean(name: &str, text: &str) -> ono::ast::Module {
+fn parse_clean(name: &str, text: &str) -> uno::ast::Module {
     let (file, parsed) = parse_module(name, text);
     assert!(
         parsed.diagnostics().is_empty(),
@@ -51,12 +51,12 @@ fn fixtures_parse_clean() {
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("cannot read fixtures dir {}: {e}", dir.display()))
         .map(|e| e.expect("dir entry").path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "ono"))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "uno"))
         .collect();
     files.sort();
     assert!(
         !files.is_empty(),
-        "tests/fixtures/ has no .ono files — expected at least spec17.ono"
+        "tests/fixtures/ has no .uno files — expected at least spec17.uno"
     );
     for path in &files {
         let name = path
@@ -70,7 +70,7 @@ fn fixtures_parse_clean() {
 
 #[test]
 fn normally_constructed_newline_keeps_doc_attachment_coherent() {
-    let module = parse_clean("doc-newline.ono", "/// d\nlet x = 1\n");
+    let module = parse_clean("doc-newline.uno", "/// d\nlet x = 1\n");
     let Decl::Let(decl) = &module.decls[0] else {
         panic!("expected let declaration");
     };
@@ -82,11 +82,11 @@ fn normally_constructed_newline_keeps_doc_attachment_coherent() {
 
 #[test]
 fn spec17_ast_spot_asserts() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.ono");
-    let text = std::fs::read_to_string(path).expect("spec17.ono");
-    let module = parse_clean("spec17.ono", &text);
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spec17.uno");
+    let text = std::fs::read_to_string(path).expect("spec17.uno");
+    let module = parse_clean("spec17.uno", &text);
 
-    // 6 plain + 1 named (`Keep`/`Drop` from ono:core).
+    // 6 plain + 1 named (`Keep`/`Drop` from uno:core).
     assert_eq!(module.imports.len(), 7, "expected 7 imports");
     let named = module
         .imports
@@ -156,7 +156,7 @@ fn spec17_ast_spot_asserts() {
         .items
         .iter()
         .find_map(|item| match item {
-            ono::ast::BlockItem::Expr(e) => match &e.kind {
+            uno::ast::BlockItem::Expr(e) => match &e.kind {
                 ExprKind::Match { .. } => Some(e),
                 // R-MATCH-NO-RETURN: function result is `return match { … }`
                 ExprKind::Return(inner) => match &inner.kind {
@@ -236,14 +236,14 @@ fn expr_contains_record(e: &Expr) -> bool {
         ExprKind::Lambda { body, .. } => expr_contains_record(body),
         ExprKind::List(items) => items.iter().any(expr_contains_record),
         ExprKind::Block(b) => b.items.iter().any(|it| match it {
-            ono::ast::BlockItem::Expr(e) => expr_contains_record(e),
-            ono::ast::BlockItem::Let(l) => expr_contains_record(&l.value),
+            uno::ast::BlockItem::Expr(e) => expr_contains_record(e),
+            uno::ast::BlockItem::Let(l) => expr_contains_record(&l.value),
         }),
         ExprKind::If(i) => {
             expr_contains_record(&i.cond)
                 || i.then.items.iter().any(|it| match it {
-                    ono::ast::BlockItem::Expr(e) => expr_contains_record(e),
-                    ono::ast::BlockItem::Let(l) => expr_contains_record(&l.value),
+                    uno::ast::BlockItem::Expr(e) => expr_contains_record(e),
+                    uno::ast::BlockItem::Let(l) => expr_contains_record(&l.value),
                 })
         }
         ExprKind::Match {
@@ -283,14 +283,14 @@ fn expr_contains_template_with_hole(e: &Expr) -> bool {
         ExprKind::Lambda { body, .. } => expr_contains_template_with_hole(body),
         ExprKind::List(items) => items.iter().any(expr_contains_template_with_hole),
         ExprKind::Block(b) => b.items.iter().any(|it| match it {
-            ono::ast::BlockItem::Expr(e) => expr_contains_template_with_hole(e),
-            ono::ast::BlockItem::Let(l) => expr_contains_template_with_hole(&l.value),
+            uno::ast::BlockItem::Expr(e) => expr_contains_template_with_hole(e),
+            uno::ast::BlockItem::Let(l) => expr_contains_template_with_hole(&l.value),
         }),
         ExprKind::If(i) => {
             expr_contains_template_with_hole(&i.cond)
                 || i.then.items.iter().any(|it| match it {
-                    ono::ast::BlockItem::Expr(e) => expr_contains_template_with_hole(e),
-                    ono::ast::BlockItem::Let(l) => expr_contains_template_with_hole(&l.value),
+                    uno::ast::BlockItem::Expr(e) => expr_contains_template_with_hole(e),
+                    uno::ast::BlockItem::Let(l) => expr_contains_template_with_hole(&l.value),
                 })
         }
         ExprKind::Match {
@@ -309,7 +309,7 @@ fn expr_contains_template_with_hole(e: &Expr) -> bool {
 
 /// Value expression of the sole module-level `let`.
 fn let_value(src: &str) -> Expr {
-    let module = parse_clean("grouping.ono", src);
+    let module = parse_clean("grouping.uno", src);
     match module.decls.as_slice() {
         [Decl::Let(l)] => l.value.clone(),
         other => panic!("expected one Let decl, got {other:?}"),
@@ -474,7 +474,7 @@ function f(x: Int, y: Int): List<Int> {
   }
 }
 "#;
-    let module = parse_clean("trailing_commas.ono", src);
+    let module = parse_clean("trailing_commas.uno", src);
     assert_eq!(module.imports.len(), 1);
     match &module.imports[0].kind {
         ImportKind::Named(items) => assert_eq!(items.len(), 2),

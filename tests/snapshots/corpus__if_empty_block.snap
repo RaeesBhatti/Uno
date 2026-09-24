@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0017]: this brace opens a record or dict literal, but an `if`/`else` branch must be a block
-  --> if_empty_block.ono:1:16
+  --> if_empty_block.uno:1:16
    let v = if (c) {}
                   ^
    help: a branch needs a non-empty block with a value

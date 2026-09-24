@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0008]: block comments are not supported
-  --> block_comment.ono:1:1
-   /* Ono has no block comments */
+  --> block_comment.uno:1:1
+   /* Uno has no block comments */
    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   help: Ono has no block comments; use `//` line comments (§2.1)
+   help: Uno has no block comments; use `//` line comments (§2.1)

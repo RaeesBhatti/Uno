@@ -1,15 +1,15 @@
 //! Formatter goldens and invariants (M3).
 use std::path::PathBuf;
 
-use ono::diag::{FileId, SourceFile, SourceFileInput};
-use ono::fmt;
-use ono::lexer;
-use ono::parser;
+use uno::diag::{FileId, SourceFile, SourceFileInput};
+use uno::fmt;
+use uno::lexer;
+use uno::parser;
 
 fn format_src(src: &str) -> Result<(String, Vec<String>), String> {
     let file = SourceFile::new(SourceFileInput {
         id: FileId(0),
-        name: "t.ono".into(),
+        name: "t.uno".into(),
         text: src.into(),
     })
     .map_err(|e| e.to_string())?;
@@ -376,7 +376,7 @@ fn fmt_golden_suite() {
     for entry in std::fs::read_dir(&root).expect("tests/fmt") {
         let entry = entry.unwrap();
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("ono") {
+        if path.extension().and_then(|e| e.to_str()) != Some("uno") {
             continue;
         }
         saw += 1;
@@ -385,11 +385,11 @@ fn fmt_golden_suite() {
         let (twice, _) =
             format_src(&once).unwrap_or_else(|e| panic!("reformat {}: {e}", path.display()));
         assert_eq!(once, twice, "not idempotent: {}", path.display());
-        // Required golden: sibling `.ono.expected` pins exact output (R-M3 style).
-        let expected_path = path.with_extension("ono.expected");
+        // Required golden: sibling `.uno.expected` pins exact output (R-M3 style).
+        let expected_path = path.with_extension("uno.expected");
         assert!(
             expected_path.is_file(),
-            "missing golden {} — run `ono fmt` on a copy and commit the result",
+            "missing golden {} — run `uno fmt` on a copy and commit the result",
             expected_path.display()
         );
         let expected = std::fs::read_to_string(&expected_path).unwrap();
@@ -416,7 +416,7 @@ fn fmt_golden_suite() {
 }
 
 /// Spec fixtures and parse-clean corpus inputs are stored already-canonical so
-/// `ono fmt --check` is a no-op on real program text (not only on synthetic
+/// `uno fmt --check` is a no-op on real program text (not only on synthetic
 /// unit cases).
 #[test]
 fn fixtures_and_corpus_ok_are_already_canonical() {
@@ -428,7 +428,7 @@ fn fixtures_and_corpus_ok_are_already_canonical() {
     for dir in roots {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("ono") {
+            if path.extension().and_then(|e| e.to_str()) != Some("uno") {
                 continue;
             }
             saw += 1;
@@ -437,7 +437,7 @@ fn fixtures_and_corpus_ok_are_already_canonical() {
             assert_eq!(
                 src,
                 once,
-                "{} is not canonical under ono fmt — reformat and commit",
+                "{} is not canonical under uno fmt — reformat and commit",
                 path.display()
             );
         }
@@ -553,7 +553,7 @@ fn record_lambda_clarity_depth_alias_at_496() {
             );
             let file = SourceFile::new(SourceFileInput {
                 id: FileId(0),
-                name: "depth.ono".into(),
+                name: "depth.uno".into(),
                 text: src.clone(),
             })
             .unwrap();
@@ -567,7 +567,7 @@ fn record_lambda_clarity_depth_alias_at_496() {
             assert_eq!(out, twice);
             let file2 = SourceFile::new(SourceFileInput {
                 id: FileId(0),
-                name: "depth.ono".into(),
+                name: "depth.uno".into(),
                 text: out,
             })
             .unwrap();
@@ -642,7 +642,7 @@ fn format_all_required_clean_sources() {
         assert!(dir.exists(), "required directory missing: {root}");
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("ono") {
+            if path.extension().and_then(|e| e.to_str()) != Some("uno") {
                 continue;
             }
             saw += 1;
@@ -1114,7 +1114,7 @@ fn record_lambda_depth_alias_boundaries() {
             fn clean(src: &str) -> bool {
                 let file = SourceFile::new(SourceFileInput {
                     id: FileId(0),
-                    name: "d.ono".into(),
+                    name: "d.uno".into(),
                     text: src.into(),
                 })
                 .unwrap();

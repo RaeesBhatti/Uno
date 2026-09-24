@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0005]: Int literal `9007199254740993` is outside ±(2^53 − 1) (§3.1)
-  --> int_out_of_range.ono:1:9
+  --> int_out_of_range.uno:1:9
    let n = 9007199254740993
            ^^^^^^^^^^^^^^^^

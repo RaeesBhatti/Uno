@@ -4,6 +4,6 @@ assertion_line: 121
 expression: rendered
 ---
 error[E0011]: extern signatures must declare a return type (expected `:`, found `}`)
-  --> extern_no_return.ono:1:38
+  --> extern_no_return.uno:1:38
    extern "m" { function f(unused: Int) }
                                         ^

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://zed.dev/schema/icon_themes/v0.3.0.json",
+  "name": "Uno",
+  "author": "Uno contributors",
+  "themes": [
+    {
+      "name": "Uno",
+      "appearance": "dark",
+      "file_suffixes": {
+        "uno": "uno"
+      },
+      "file_icons": {
+        "uno": { "path": "./icons/uno.svg" }
+      }
+    },
+    {
+      "name": "Uno",
+      "appearance": "light",
+      "file_suffixes": {
+        "uno": "uno"
+      },
+      "file_icons": {
+        "uno": { "path": "./icons/uno.svg" }
+      }
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+# `uno:url` — pure Uno WHATWG URL subset
+
+Pure Uno implementation of a **coherent subset** of the [WHATWG URL Standard](https://url.spec.whatwg.org/), with no JavaScript and no Node imports inside these modules.
+
+## Layout
+
+| Module | Role |
+|--------|------|
+| `lib/std/uno/url.uno` | **Package entry** (`uno:url`) |
+| `lib/std/uno/url/percent.uno` | Percent-encode / decode helpers |
+| `lib/std/uno/url/host.uno` | `Host` ADT; host parse / serialize |
+
+```uno
+import "uno:url"
+import { type Url, IncludeFragment } from "uno:url"
+
+match url.parseAbsolute(input: "https://example.com/a") {
+  Ok(u) => /* … */,
+  Err(e) => /* … */,
+}
+```
+
+Entry imports helpers via `file:./url/percent.uno` and `file:./url/host.uno`.
+
+## Related
+
+- **`uno:urlpattern`** — `lib/std/uno/urlpattern.uno` + `lib/std/uno/urlpattern/*`
+- Design rules: DECISIONS **R-URL-1**, **R-URL-2**, **R-NO-PROP**

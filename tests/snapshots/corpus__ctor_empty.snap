@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0014]: constructor takes no empty parameter list
-  --> ctor_empty.ono:1:17
+  --> ctor_empty.uno:1:17
    type X = Circle()
                    ^
    help: write `Name` for a nullary constructor, not `Name()`

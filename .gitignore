@@ -1,8 +1,8 @@
 target/
 
 # Tree-sitter / Zed packaging
-tree-sitter-ono/node_modules/
-tree-sitter-ono/build/
+tree-sitter-uno/node_modules/
+tree-sitter-uno/build/
 zed-extension/target/
 zed-extension/extension.wasm
 zed-extension/grammars/

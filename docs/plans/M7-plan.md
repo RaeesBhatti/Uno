@@ -1,8 +1,8 @@
 # M7 plan — hardening (end-to-end deliverable)
 
-Status: **DONE**. Full scope delivered; see `.context/ono-m7/IMPLEMENTATION-REPORT.md`.
+Status: **DONE**. Full scope delivered; see `.context/uno-m7/IMPLEMENTATION-REPORT.md`.
 
-Authority: `ono-spec.md` → `PLAN.md` M7 → `DECISIONS.md` → `AGENTS.md` → live tree.
+Authority: `uno-spec.md` → `PLAN.md` M7 → `DECISIONS.md` → `AGENTS.md` → live tree.
 
 ## 0. Milestone definition (PLAN.md)
 
@@ -14,10 +14,10 @@ M7 is **hardening**, not a new language feature milestone:
 
 The whole-project deliverable (PLAN header) must hold after M7:
 
-- `ono check` rejects ill-typed programs with good errors
-- `ono fmt` is the one canonical style
-- `ono build` emits ESM that runs correctly under node
-- Real programs from `ono-spec.md` / fixtures work end-to-end
+- `uno check` rejects ill-typed programs with good errors
+- `uno fmt` is the one canonical style
+- `uno build` emits ESM that runs correctly under node
+- Real programs from `uno-spec.md` / fixtures work end-to-end
 
 ## 1. What “full scope” means for M7
 
@@ -34,9 +34,9 @@ For **every** positive program source below, automated tests must prove:
 
 **Positive sources (minimum — expand if gaps found):**
 
-1. All `tests/fixtures/*.ono` that are **closed programs** (already typecheck-clean per M4/M5). Incomplete snippet fixtures that intentionally fail typecheck stay in the **negative** or **parse-only** bucket — do not weaken them.
-2. All `tests/build_programs/*.ono`
-3. All `tests/corpus/ok/*.ono` — at least **parse + fmt --check**; those that typecheck clean must also **check**; those that form closed runnable units should **build** (or document why not with a recorded R-M7 ruling if truly not executable without a harness).
+1. All `tests/fixtures/*.uno` that are **closed programs** (already typecheck-clean per M4/M5). Incomplete snippet fixtures that intentionally fail typecheck stay in the **negative** or **parse-only** bucket — do not weaken them.
+2. All `tests/build_programs/*.uno`
+3. All `tests/corpus/ok/*.uno` — at least **parse + fmt --check**; those that typecheck clean must also **check**; those that form closed runnable units should **build** (or document why not with a recorded R-M7 ruling if truly not executable without a harness).
 4. **New** `tests/e2e/positive/` (or equivalent) programs derived from major spec sections if current fixtures leave gaps: at least one covering each of:
    - ADTs + match exhaustiveness (positive)
    - pipes + labels
@@ -47,7 +47,7 @@ For **every** positive program source below, automated tests must prove:
    - extern (typecheck + emit bind)
    - multi-file imports
    - self-tail recursion (already `tail_sum` — keep)
-   - §17 `spec17.ono` build + node under mock http
+   - §17 `spec17.uno` build + node under mock http
 
 ### 1.2 Negative space matrix (required — commandment 10)
 
@@ -57,11 +57,11 @@ Automated tests must prove the **reject** paths:
 |-------|---------|-------|----------|
 | Lex errors | corpus/err + new if needed | check, fmt, build | exit 1; diagnostics; **fmt never rewrites**; **build writes nothing** |
 | Parse errors | corpus/err + cli cases | check, fmt, build | same dirty gate |
-| Type errors | new `tests/e2e/negative/*.ono` (or structured cases) covering **each M4/M5 code family**: E0300, E0311, E0401, E0501/E0502, E0601, E0631, E0632, E0711–E0714, E0801, E0802, E0810, E0811, E0820, E0830, E0840, E0841 | check exit 1; build exit 1 no emit; fmt: if parse-clean, may format **or** project may refuse type-dirty — **record R-M7** (recommended: fmt is syntax-only per R-M2-22, type-dirty parse-clean **may** format; build must not emit) |
+| Type errors | new `tests/e2e/negative/*.uno` (or structured cases) covering **each M4/M5 code family**: E0300, E0311, E0401, E0501/E0502, E0601, E0631, E0632, E0711–E0714, E0801, E0802, E0810, E0811, E0820, E0830, E0840, E0841 | check exit 1; build exit 1 no emit; fmt: if parse-clean, may format **or** project may refuse type-dirty — **record R-M7** (recommended: fmt is syntax-only per R-M2-22, type-dirty parse-clean **may** format; build must not emit) |
 | CLI usage / IO | missing files, bad flags, non-utf8 | check/fmt/build | exit 2 |
 | Mixed severity | existing cli mixed tests | max severity exit |
 
-Negative fixtures must be **real `.ono` files** on disk (law 10: not only string literals buried in tests — strings OK *in addition*, not *instead*).
+Negative fixtures must be **real `.uno` files** on disk (law 10: not only string literals buried in tests — strings OK *in addition*, not *instead*).
 
 ### 1.3 Cross-tool invariants (required)
 
@@ -91,7 +91,7 @@ Plus update:
 - `PLAN.md` — M7 checkbox + DONE section
 - `DECISIONS.md` — R-M7-* rulings discovered during hardening
 - `README.md` — deliverable status / how to run the suite
-- `.context/ono-m7/IMPLEMENTATION-REPORT.md` — inventory of programs, bugs fixed
+- `.context/uno-m7/IMPLEMENTATION-REPORT.md` — inventory of programs, bugs fixed
 
 ### 1.6 Fix everything found (required)
 
@@ -105,7 +105,7 @@ Do **not** skip failing fixtures with `#[ignore]` without a DECISIONS ruling.
 
 ## 2. Out of scope (project cuts — do not expand)
 
-- `ono test` runner, LSP features, package manager, `.d.ts`, source maps
+- `uno test` runner, LSP features, package manager, `.d.ts`, source maps
 - Full browser `web/*` DOM
 - New language features beyond fixing compliance bugs
 - Infinite fuzz / property explosion (keep bounded corpus + e2e)
@@ -119,7 +119,7 @@ tests/e2e/
   README.md           # inventory table
 tests/e2e_deliverable.rs   # or m7_hardening.rs — the matrix driver
 docs/plans/M7-plan.md
-.context/ono-m7/
+.context/uno-m7/
 ```
 
 Reuse existing fixtures and `tests/build_programs/` — do not duplicate without reason.

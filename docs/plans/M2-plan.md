@@ -2,7 +2,7 @@
 
 Status: ready for implementation (iteration 5 — review round 3 must-fix
 findings resolved).
-Ground truth: `ono-spec.md` §2–§13.1 plus §17 surface syntax (draft 0.8 —
+Ground truth: `uno-spec.md` §2–§13.1 plus §17 surface syntax (draft 0.8 —
 T6 parses §13.1 test declarations; §17 is the committed fixture), `PLAN.md`
 "NEXT milestone: M2" (normative scope — its inline rulings R-M2-1 … R-M2-20
 are the COMPLETE enumeration of M2's pre-derived spec-silent rulings; do not
@@ -414,7 +414,7 @@ and T5's definition of done includes: zero `#[allow(dead_code)]` remain in
 
 Files: `src/diag.rs` (Code enum + `as_str` only), `src/parser.rs` (new),
 `src/lib.rs` (one line).
-Spec: §11.1 imports (ono-spec.md:1028-1050), §2.4/§2.6 (`from` contextual —
+Spec: §11.1 imports (uno-spec.md:1028-1050), §2.4/§2.6 (`from` contextual —
 DECISIONS.md), PLAN.md item 1 + 14.
 
 - Add Code variants E0011–E0027 per §1.6 with doc comments.
@@ -621,7 +621,7 @@ classification lookahead).
   while passing both simpler positives. While `in_guard`
   is true, `=>` always terminates the guard — the R-M2-8 `(`-scan lambda
   classification and the E0020 stray-`=>` check are both disabled — so
-  `Pro(seats) if seats > 10 => …` (ono-spec.md:561, verbatim),
+  `Pro(seats) if seats > 10 => …` (uno-spec.md:561, verbatim),
   `Pro(n) if (n > 10) => big()`, and the `&&` case above all parse as
   guarded arms. Nested parens deeper inside the guard behave normally
   (`in_guard` cleared; a lambda-valued guard is ill-typed anyway — guards
@@ -698,14 +698,14 @@ Spec: §5.1 (:615-670), §3.6 (:424-425), §8.1, §13.1 (:1271-1290), §17
   `a >= b` still a comparison; required-param-annotation negative:
   `function f(x) { x }` errors naming the annotation requirement
   (DECISIONS.md: declared-function params REQUIRE `: Type`); `export test`
-  → E0022 + the test decl still in the AST; `tests/fixtures/spec17.ono`
+  → E0022 + the test decl still in the AST; `tests/fixtures/spec17.uno`
   parses with zero diagnostics (integration test may live in T7's file —
   here at minimum an inline smoke test reading the fixture).
 
 ### T7 — CLI wiring, harness extension, integration AST asserts
 
 Files: `src/cli.rs`, `tests/corpus.rs` (pipeline fn only), `tests/cli.rs`,
-`tests/parser.rs` (new), `tests/fixtures/*.ono` (new snippet fixtures),
+`tests/parser.rs` (new), `tests/fixtures/*.uno` (new snippet fixtures),
 `tests/spec17.rs` (extend).
 Spec: fixture list below with line refs. Ruling R-M2-21 (phase gate).
 
@@ -718,7 +718,7 @@ Spec: fixture list below with line refs. Ruling R-M2-21 (phase gate).
 - `tests/cli.rs`: a parse-error file exits 1; clean file still 0; missing
   file still 2; AND the deep-nesting input (same shape as T8's
   `nesting_depth` fixture: `let x = ` + ~10k nested parens) fed to
-  `ono check` exits 1 with E0024 on stderr — the process-level half of
+  `uno check` exits 1 with E0024 on stderr — the process-level half of
   R-M2-18 that PLAN.md owes ("the diagnostic AND exit code 1"): only a
   spawned CLI proves no stack overflow, since test threads have different
   stack sizes than the real process and the corpus harness never spawns
@@ -757,17 +757,17 @@ Spec: fixture list below with line refs. Ruling R-M2-21 (phase gate).
 
 ### T8 — corpus population + property tests
 
-Files: `tests/corpus/ok/*.ono`, `tests/corpus/err/*.ono` (+ insta snapshots),
+Files: `tests/corpus/ok/*.uno`, `tests/corpus/err/*.uno` (+ insta snapshots),
 `tests/props.rs`.
 
-- ok/ additions (names indicative): `parse_type_decls.ono`,
-  `parse_extern.ono`, `parse_patterns.ono`, `parse_lambdas.ono`,
-  `parse_templates_tagged.ono`, `parse_trailing_commas.ono`,
-  `parse_newline_modes.ono` (multi-line record type + record pattern in a
+- ok/ additions (names indicative): `parse_type_decls.uno`,
+  `parse_extern.uno`, `parse_patterns.uno`, `parse_lambdas.uno`,
+  `parse_templates_tagged.uno`, `parse_trailing_commas.uno`,
+  `parse_newline_modes.uno` (multi-line record type + record pattern in a
   block `let`, plus a wrapped multi-line named import
   `import {` NEWLINE `type A,` NEWLINE `B,` NEWLINE `} from "x"` — the
-  import-brace Skip context, ruling R-M2-30 §4), `parse_ge_split.ono`,
-  `parse_continuation_lines.ono` (the §2.4 module-level continuation
+  import-brace Skip context, ruling R-M2-30 §4), `parse_ge_split.uno`,
+  `parse_continuation_lines.uno` (the §2.4 module-level continuation
   positives verbatim: the `let` pipeline example :165-167 and the
   leading-`|` `type` example :169-171 — also T7 fixtures; here they gate
   the corpus harness too).
@@ -863,7 +863,7 @@ Files: `DECISIONS.md`, `PLAN.md`.
   at the same level of detail, including what the parser learned that the
   formatter needs (trivia semantics after doc-move, span fidelity,
   trailing-comma canon, record-vs-block canon, template raw-vs-cooked note
-  if any) AND the R-M2-22 consumer gate M3 inherits: `ono fmt` on a file
+  if any) AND the R-M2-22 consumer gate M3 inherits: `uno fmt` on a file
   with parse diagnostics reports and exits 1, NEVER rewrites — the parser
   drops failed constructs from the Module, so formatting it would silently
   delete the user's declarations (law 4).
@@ -903,7 +903,7 @@ while planning, with proposed rulings:
   failed construct records its diagnostic and is dropped (module-level: the
   decl; block-level: the item). The partial `Module` is safe because EVERY
   consumer of a Module accompanied by nonempty parse diagnostics is barred,
-  named explicitly: M3 `ono fmt` reports the parse errors and exits 1,
+  named explicitly: M3 `uno fmt` reports the parse errors and exits 1,
   NEVER rewrites (reprinting a Module from which failed declarations were
   dropped would silently delete the user's code — law 4), and M4 check/
   typing keeps the same gate. Exit 1 is the mechanism; the bar on consumers
@@ -955,7 +955,7 @@ while planning, with proposed rulings:
   first-token-only disable misparses exactly this case. Otherwise a
   parenthesized guard (`Pro(n) if (n > 10) =>`) scans to `)`, sees the
   arm's `=>`, and misparses as a lambda; and the spec's own unparenthesized
-  guard (`Pro(seats) if seats > 10 =>`, ono-spec.md:561) would hit E0020 —
+  guard (`Pro(seats) if seats > 10 =>`, uno-spec.md:561) would hit E0020 —
   both legal (guards are ordinary expressions, §4.5). Nested parens deeper
   in the guard behave normally (`in_guard` cleared); a lambda-valued guard
   is semantically ill-typed anyway (guards are Bool — M4). Corollary:
@@ -980,7 +980,7 @@ while planning, with proposed rulings:
   left). This originated as unlabeled prose in PLAN.md item 7, outside the
   R-M2-1…20 enumeration; numbered here so T9's copy mechanism records it.
 - **R-M2-32 (DotDot in the record classifier):** `is_record_open`'s set is
-  deliberately WIDER than ono-spec.md §2.5's exact classifier set
+  deliberately WIDER than uno-spec.md §2.5's exact classifier set
   (`identifier:` | `...` | `}`): a first-token `..` (DotDot) also
   classifies as a record open, so `{ ..p, … }` takes the RECORD path and
   dies on E0027 with the "`...p`" hint instead of a hint-less E0011 at
@@ -1000,15 +1000,15 @@ and all semantic E-codes · let-LHS recursive irrefutability (M4) ·
 `?`/`return`-inside-lambda scoping checks (M4/M5) · formatter output (M3 —
 but spans and trivia stay faithful; M3 consumes them) · codegen · stdlib
 signatures · module graph / import resolution / cycle detection (M4) ·
-`ono fmt`/`ono build` behavior changes · any lexer or AST change (frozen) ·
-`ono test` runner, LSP, doc extraction (scope cuts, DECISIONS.md).
+`uno fmt`/`uno build` behavior changes · any lexer or AST change (frozen) ·
+`uno test` runner, LSP, doc extraction (scope cuts, DECISIONS.md).
 
 ## 6. Exit checklist (from PLAN.md, condensed)
 
 1. `cargo build` + `cargo test` green, `cargo fmt`-clean, zero warnings.
-2. spec17.ono + every snippet fixture parse clean; AST spot-asserts pass.
+2. spec17.uno + every snippet fixture parse clean; AST spot-asserts pass.
 3. Full §3 test inventory implemented and green; snapshots reviewed.
-4. `ono check` exits 0/1/2 on parseable/unparseable/missing input; caveat
+4. `uno check` exits 0/1/2 on parseable/unparseable/missing input; caveat
    shrunk.
 5. DECISIONS.md carries R-M2-1…32, the E-code table, the extended newline
    contract (R-M2-30: import braces + Keep base mode), the updated
@@ -1038,7 +1038,7 @@ gate time against the tree.
   the clause 'mechanically: no token in the token stream shares the trivia
   entry's line' (docs/plans/M2-plan.md:297-299 and R-M2-23 at :770-778)
   rejects every doc run, contradicting the plan's own T6 positive tests and
-  ono-spec.md doc semantics. Rewrite the mechanical clause in BOTH places
+  uno-spec.md doc semantics. Rewrite the mechanical clause in BOTH places
   (they must stay word-identical) to exempt structural tokens, e.g. 'no
   token other than Newline/Eof begins on the trivia entry's line' or
   equivalently 'no token starts on that line before the trivia entry'.
@@ -1117,7 +1117,7 @@ gate time against the tree.
   Acceptance: the fixture snapshot shows a single diagnostic and the trace
   never resyncs mid-template.
   *Resolved: delim_depth counts template tokens (§1.2);
-  tests/corpus/err/recovery_template_hole.ono pins one diagnostic.*
+  tests/corpus/err/recovery_template_hole.uno pins one diagnostic.*
 - **R-M2-18 depth limiting is never wired into type or pattern recursion by
   any task text, and no scheduled test nests in type/pattern position — a
   reachable stack overflow ships with all listed tests green.**
@@ -1139,7 +1139,7 @@ gate time against the tree.
   contains at least one type-position and one pattern-position
   deep-nesting case.
   *Resolved: T2/T3 wrap type_expr/pattern in with_depth;
-  nesting_depth_type.ono and nesting_depth_pattern.ono pin E0024.*
+  nesting_depth_type.uno and nesting_depth_pattern.uno pin E0024.*
 - **Two spec-silent, syntax-affecting choices carry no ruling number, so
   T9's copy mechanism never records them in DECISIONS.md: zero-arm match
   rejection and DotDot in the record classifier.**
@@ -1147,7 +1147,7 @@ gate time against the tree.
   unlabeled prose in PLAN.md item 7, outside the R-M2-1…20 enumeration
   PLAN.md declares complete, and the spec states only exhaustiveness while
   the frozen AST permits empty arms; the DotDot addition to is_record_open
-  (:189-194) deviates from ono-spec.md §2.5's exact classifier set
+  (:189-194) deviates from uno-spec.md §2.5's exact classifier set
   ('identifier:' or '...') to route `{ ..p }` at the E0027 hint —
   deliberate and defensible, but per the plan's own R-M2-30 standard both
   must carry ruling numbers, and T9 additionally needs to update
@@ -1169,12 +1169,12 @@ gate time against the tree.
   Verified: T4's grouping asserts (M2-plan.md:471-485) and T7's additions
   cover ??, +/*, prefix/postfix, pipes, and ?, but nothing spans
   comparisons vs ==/!= vs && vs ||; and grep confirms
-  tests/fixtures/spec17.ono contains zero occurrences of
+  tests/fixtures/spec17.uno contains zero occurrences of
   return/panic/inspect, with only their malformed forms in the err corpus
   (:685-687) — yet 'operator precedence' and these keyword forms are
   milestone deliverables. Fix T4's inline test list: add AST-shape asserts
   `a == b || c && d` ≡ Or(Eq(a,b), And(c,d)) and `a < b == c` ≡
-  Eq(Lt(a,b), c) (per ono-spec.md §4.3), plus positive asserts for
+  Eq(Lt(a,b), c) (per uno-spec.md §4.3), plus positive asserts for
   ExprKind::Return, Panic, and Inspect including operand shape (e.g.
   `return Err(e)`, `panic(msg)`, `inspect(user)` inside a template hole
   would also cover the §2.3 spelling). Acceptance: an implementation with
@@ -1246,14 +1246,14 @@ gate time against the tree.
   exactly the sanitization/truncation change.
   *Resolved: describe_kind sanitizes via the now-pub(crate)
   char_display/truncate_lexeme (src/parser/mod.rs sanitize_lexeme);
-  module_expr_control_string.ono pins it.*
+  module_expr_control_string.uno pins it.*
 - **Quadratic parse time on unclosed parens: the lambda-vs-group lookahead
   rescans to EOF for every `(` that never closes.**
   src/parser/expr.rs:722-776 `looks_like_lambda` does an unbounded raw
   forward scan for the matching `)`; when the `(` is unclosed it runs to
   end-of-stream, and module-level recovery makes the next `let a = (…`
   rescan nearly the whole suffix — measured Θ(n²): 7.6s at 20k lines of
-  `let a = (1`, 31.2s at 40k. A pasted malformed file hangs `ono check`,
+  `let a = (1`, 31.2s at 40k. A pasted malformed file hangs `uno check`,
   and M3 fmt will call the same parse. Fix (Grok task): make the
   classification O(1) amortized — the cleanest is a one-pass precomputed
   delimiter-match table built at Parser construction (stack-matching
@@ -1274,7 +1274,7 @@ gate time against the tree.
   DECISIONS.md.**
   src/parser/decl.rs:956-969 extern_fn_member expects LParen right after
   the foreign name/`as` rename, so a `<` gets generic E0011 'expected `(`
-  to open extern function parameters'. ono-spec.md §3.6 (~line 1121) says
+  to open extern function parameters'. uno-spec.md §3.6 (~line 1121) says
   type parameters are declared on `function` declarations and never
   excludes extern members (§12.2), while §12.2's examples are all
   monomorphic and Dynamic is its stated escape hatch — this is spec
@@ -1289,11 +1289,11 @@ gate time against the tree.
   (E0014 or E0011 with a help line like 'extern functions cannot declare
   type parameters; declare the foreign value at a concrete type or
   `Dynamic` (§12.2)') instead of the bare expected-`(` message; (c) add
-  tests/corpus/err/extern_generic.ono pinning it. Acceptance: ruling
+  tests/corpus/err/extern_generic.uno pinning it. Acceptance: ruling
   recorded; the fixture snapshot shows the pointed message; build+tests
   green.
   *Resolved: R-M2-49 recorded; pointed diagnostic implemented;
-  extern_generic.ono pins it.*
+  extern_generic.uno pins it.*
 - **Payload-form constructors reject the optional trailing comma that
   R-M2-14 grants every comma list.**
   src/parser/decl.rs:857-871 — the payload branch of ctor() treats ANY
@@ -1307,12 +1307,12 @@ gate time against the tree.
   RParen as the legal trailing comma (fall through to the expect RParen),
   keeping the E0014 two-forms diagnostic for a comma followed by anything
   else. Add an ok-corpus line (e.g. extend
-  tests/corpus/ok/parse_trailing_commas.ono with
+  tests/corpus/ok/parse_trailing_commas.uno with
   `type Maybe2 = Some(Int,) | None2`). Acceptance: that fixture parses with
   zero diagnostics; tests/corpus/err/ctor_mixed_params snapshot unchanged;
   build+tests green.
   *Resolved: payload branch accepts the trailing comma;
-  parse_trailing_commas.ono carries `type Maybe2 = Some2(Int,) | None2`.*
+  parse_trailing_commas.uno carries `type Maybe2 = Some2(Int,) | None2`.*
 - **The Nil / record / function-type RHS arm of type_decl bypasses
   R-M2-3's malformed-union E0014 and retains the bogus declaration.**
   src/parser/decl.rs:681-695 — the `LBrace | LParen | Nil` arm returns the
@@ -1331,7 +1331,7 @@ gate time against the tree.
   TypeAbstract decl retained (recovery consistent with the general
   branch), existing snapshots otherwise unchanged, build+tests green.
   *Resolved: the arm now emits the identical E0014 and drops the decl;
-  type_union_nil.ono and type_union_record.ono pin it.*
+  type_union_nil.uno and type_union_record.uno pin it.*
 - **False E0012 cascade: any stray non-declaration token at module level
   sets seen_decl, so a file's genuinely-first import is diagnosed 'import
   must appear before any declaration'.**
@@ -1347,7 +1347,7 @@ gate time against the tree.
   E0012 fixture/tests still pass; add an err-corpus fixture pinning the
   no-cascade behavior; build+tests green.
   *Resolved: the `_` arm no longer sets seen_decl;
-  module_garbage_then_import.ono pins the no-cascade behavior.*
+  module_garbage_then_import.uno pins the no-cascade behavior.*
 - **Two diagnostic-code divergences from recorded rulings: bare `return`
   before a guard `=>` gets E0011 instead of R-M2-7's E0025, and a
   type-marked lowercase import item gets generic E0011 instead of
@@ -1369,8 +1369,8 @@ gate time against the tree.
   ruled codes, each pinned by an err-corpus fixture or unit test; no other
   snapshot changes; build+tests green.
   *Resolved: FatArrow added to the follower set; the `type`-marked
-  lowercase item emits E0023; bare_return_guard.ono and
-  import_type_lowercase.ono pin both.*
+  lowercase item emits E0023; bare_return_guard.uno and
+  import_type_lowercase.uno pin both.*
 - **Milestone hygiene gaps: three recorded rulings have no pinning test,
   the missing-`from` E0023 branch is untested, and two spec-silent
   acceptances (empty record pattern `{}`, expression-position `Upper()`)
@@ -1392,9 +1392,9 @@ gate time against the tree.
   still parses); update PLAN.md corpus counts if it states them.
   Acceptance: each ruling has exactly one pinning test/fixture;
   DECISIONS.md rulings numbered and cross-referenced; build+tests green.
-  *Resolved: R-M2-50/51 recorded; parse_import_empty.ono,
-  parse_extern_empty.ono, parse_empty_record_pattern.ono,
-  lambda_underscore_param.ono, and import_missing_from.ono pin them.*
+  *Resolved: R-M2-50/51 recorded; parse_import_empty.uno,
+  parse_extern_empty.uno, parse_empty_record_pattern.uno,
+  lambda_underscore_param.uno, and import_missing_from.uno pin them.*
 - **Public parse() has an undocumented stack-size precondition: legal
   input within the depth-500 limit can overflow a default 8 MiB thread
   before E0024 fires.**

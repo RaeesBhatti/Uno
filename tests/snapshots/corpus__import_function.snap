@@ -4,7 +4,7 @@ assertion_line: 121
 expression: rendered
 ---
 error[E0023]: named import items must be types or constructors (uppercase names)
-  --> import_function.ono:1:10
-   import { parse } from "ono:json"
+  --> import_function.uno:1:10
+   import { parse } from "uno:json"
             ^^^^^
    help: functions are called qualified, e.g. `json.parse(...)`; they cannot be imported by name

@@ -7,10 +7,10 @@ target. It does not name the host language separately:
 - POSIX externs include C headers and use Clang's C ABI for the selected target
   triple.
 
-Target implementations replace a checked Ono fallback while retaining that
+Target implementations replace a checked Uno fallback while retaining that
 fallback as the single public contract:
 
-```ono
+```uno
 function hostValue(value: Int): Int {
   return value
 }
@@ -20,10 +20,10 @@ extern "./host.h" for posix implements {
 }
 ```
 
-Direct POSIX declarations expose the minimal raw facilities needed by an Ono
+Direct POSIX declarations expose the minimal raw facilities needed by a Uno
 wrapper:
 
-```ono
+```uno
 extern "./host.h" for posix {
   type "host_token" as Token
   type "host_handle" as =Handle
@@ -33,8 +33,8 @@ extern "./host.h" for posix {
 }
 ```
 
-Everything remains private unless an ordinary Ono wrapper is exported.
-Imported types are opaque: they have no Ono constructor or fields and cannot
+Everything remains private unless an ordinary Uno wrapper is exported.
+Imported types are opaque: they have no Uno constructor or fields and cannot
 be coerced to or from `Int`. `type ... as =Handle` additionally makes ownership
 linear, so the checker requires every returned handle to be consumed exactly
 once. A constant cannot have a linear type because reading it twice would
@@ -43,7 +43,7 @@ duplicate ownership.
 A raw type may be shared deliberately without exporting a constructor or a
 conversion:
 
-```ono
+```uno
 // posix:descriptor
 extern "<unistd.h>" for posix {
   export type "int" as =Descriptor
@@ -55,17 +55,17 @@ import { type =Descriptor } from "posix:descriptor"
 
 The import retains the defining module's nominal identity, linearity, and exact
 C spelling. It is usable only as an ABI type in direct POSIX extern declarations
-and as an opaque value in ordinary Ono ownership wrappers.
+and as an opaque value in ordinary Uno ownership wrappers.
 
 Clang compiles a focused generated translation unit containing only the named
 header and declarations. It verifies exact function prototypes and constant
 categories for the selected target. Opaque values preserve their host word bits
-inside the private ABI adapter; they are not represented as Ono ADTs.
+inside the private ABI adapter; they are not represented as Uno ADTs.
 
-Raw host APIs remain raw and can be wrapped in ordinary Ono without asking the
+Raw host APIs remain raw and can be wrapped in ordinary Uno without asking the
 compiler to invent a `Result`, an error policy, or an ownership policy:
 
-```ono
+```uno
 extern "./buffer_host.h" for posix {
   type "int" as =FileDescriptor
   type "size_t" as HostSize(value: Int)
@@ -87,7 +87,7 @@ extern "./buffer_host.h" for posix {
 }
 ```
 
-`malloc` still needs ordinary Ono policy around it: reserve the exact byte
+`malloc` still needs ordinary Uno policy around it: reserve the exact byte
 count before calling it, branch on `isNull(of: *storage)` while preserving the
 sole owner, and pair every success/error path with either consuming adoption or
 `free` plus reservation release. The extern declaration itself cannot invent
@@ -100,7 +100,7 @@ to write a struct, scalar, or array instead use an explicit `storage`
 declaration. Storage is always private and linear; its block names every
 permitted construction, access, and lifetime operation:
 
-```ono
+```uno
 extern "<time.h>" for posix {
   type "int" as CInt(value: Int)
   type "time_t" as Time(value: Int)
@@ -125,13 +125,13 @@ extern "<time.h>" for posix {
 
 `zeroed` explicitly allocates one compiler-accounted object and initializes
 every byte to zero. It does not invoke a C initializer. Allocation rejects a
-negative capacity, size multiplication overflow, and the configured Ono heap
-limit, and allocation failure is loud under the same rule as an Ono aggregate.
+negative capacity, size multiplication overflow, and the configured Uno heap
+limit, and allocation failure is loud under the same rule as a Uno aggregate.
 
-When Ono owns a private host struct rather than importing its definition from
+When Uno owns a private host struct rather than importing its definition from
 a header, the same storage declaration owns its complete typed layout:
 
-```ono
+```uno
 extern "<stdint.h>" for posix {}
 
 extern "<stddef.h>" for posix {
@@ -165,11 +165,11 @@ scalar object, and an integer selector is one fixed array slot. Clang validates
 the selected member or slot and its exact C type.
 
 `end` consumes the backing storage. It does not run a C resource destructor.
-When a C type has an initialization protocol, ordinary linear Ono types encode
+When a C type has an initialization protocol, ordinary linear Uno types encode
 the initialized state and explicitly call the C destroy operation before
 ending the storage:
 
-```ono
+```uno
 type =FileActions = FileActions(storage: =FileActionsStorage)
 
 function release(actions: =FileActions): Int {
@@ -182,7 +182,7 @@ function release(actions: =FileActions): Int {
 
 Fixed C arrays name their accessible slots literally:
 
-```ono
+```uno
 storage "int[2]" as =PipeSlots {
   zeroed as makePipeSlots(): =PipeSlots
   get 0 as readSlot(of: *PipeSlots): CInt
@@ -201,7 +201,7 @@ constructor receives the capacity explicitly. Indexed operations check the
 stored capacity before accessing the element and fail loudly when it is out of
 range; they do not construct a `Result` or choose an application error policy.
 
-```ono
+```uno
 extern "<stdlib.h>" for posix {
   type "char *" as =OwnedCString
 
@@ -225,7 +225,7 @@ The allocation is zero-filled, so a capacity of `arguments + 1` has an explicit
 null terminator until the last slot. A `set index` with a linear pointer consumes
 that owner into the array. `take index` is valid only for a linear pointer
 element: it returns the owner and clears the slot in one indivisible operation.
-The private Ono wrapper records its logical length, fills each empty slot once,
+The private Uno wrapper records its logical length, fills each empty slot once,
 takes every owned slot after the host call, and only then ends the array. The
 compiler does not marshal a `List<String>`, call `strdup`, retry, read `errno`,
 or free pointed-to elements implicitly.
@@ -233,7 +233,7 @@ or free pointed-to elements implicitly.
 An imported `char **environ` is not owned storage. It uses a separate
 non-owning view with indexed read as its only operation:
 
-```ono
+```uno
 extern "<unistd.h>" for posix {
   type "char *" as CStringPointer
 
@@ -259,20 +259,20 @@ only bound. A synchronous `*String` borrow is never stored in an owned array.
 observation of a one-word integral host scalar; they compile to identity
 transport and Clang rejects a non-integral C type. `=Storage` stays opaque and
 linear. `NULL` observations and `errno` reads are explicit host operations; a
-`variable` is read each time its Ono name is evaluated, whereas a `constant`
+`variable` is read each time its Uno name is evaluated, whereas a `constant`
 denotes the selected C constant expression.
 
 The `*` is valid only on a direct parameter in a POSIX extern and on the
 corresponding named-local call argument. It means “borrow this host value for
-this synchronous call without consuming its Ono ownership.” It does not
+this synchronous call without consuming its Uno ownership.” It does not
 dereference, allocate, convert, retry, inspect `errno`, or change the C ABI.
 `destination: *Storage` still has exact C type `void *`, not `void **`;
 `descriptor: *=FileDescriptor` still has exact C type `int`, not `int *`.
-The borrow cannot be stored in an Ono value or returned, and the checker rejects
+The borrow cannot be stored in a Uno value or returned, and the checker rejects
 omitted `*`, extra `*`, temporary expressions, and non-extern uses.
 
 `*String` contributes one synchronous `const char *` view of the string
-contents. It does not scan for embedded NUL bytes; Ono code must validate that
+contents. It does not scan for embedded NUL bytes; Uno code must validate that
 contract before calling a C API that treats NUL as a terminator.
 
 `*Bytes` is the corresponding immutable byte-content view. It contributes one
@@ -280,13 +280,13 @@ contract before calling a C API that treats NUL as a terminator.
 must declare and receive it as a separate explicit host scalar. Likewise, an
 imported `void *` storage value may be borrowed into a header parameter whose
 type is a more specific C object pointer. Clang validates the generated call;
-no cast, allocation, or copy is observable in Ono.
+no cast, allocation, or copy is observable in Uno.
 
 This makes scalar host authorities linear without pretending they are C
 pointers:
 
-```ono
-import { type =Storage } from "ono:managed_storage"
+```uno
+import { type =Storage } from "uno:managed_storage"
 import { type HostSignedSize, type HostSize } from "posix:host_memory"
 
 extern "<unistd.h>" for posix {
@@ -306,7 +306,7 @@ consumes it, so later use is a compile-time error. The two sigils stay visible:
 `=` identifies the owned type and `*` identifies this particular use as a
 borrow.
 
-Ownership is then visible ordinary Ono. A private linear `=Buffer` pairs the
+Ownership is then visible ordinary Uno. A private linear `=Buffer` pairs the
 non-null `=Storage` owner with its exact `=Reservation`; its consuming release
 function calls `free` and releases the reservation exactly once. The wrapper
 itself decides capacity bounds, when to snapshot `errno`, whether to retry
@@ -314,9 +314,9 @@ itself decides capacity bounds, when to snapshot `errno`, whether to retry
 enter the public domain ADT.
 
 Malloc-backed input buffers can transfer their allocation into immutable
-`Bytes` without copying. The state transition remains explicit in Ono:
+`Bytes` without copying. The state transition remains explicit in Uno:
 
-```ono
+```uno
 type =ReadBuffer = ReadBuffer(
   storage: =Storage,
   reservation: =Reservation,
@@ -352,7 +352,7 @@ function freezeReadBuffer(
 
 Allocation reserves `capacity + 1` bytes from the managed budget before calling
 `malloc`, because a valid `Bytes` value may later be validated and observed as
-an Ono `String`, whose native backing is NUL-terminated. The host read receives
+a Uno `String`, whose native backing is NUL-terminated. The host read receives
 only the logical `capacity`; freezing visibly writes the terminator, consumes
 both linear owners, and transfers the external charge into the immutable ARC
 `Bytes` backing. Error and EOF paths consume the same owners by calling `free`
@@ -377,9 +377,9 @@ while only the outer capability grants signaling and reaping authority. This
 avoids pretending that every host integer has resource ownership.
 
 Borrowed call-only views and errno failures are declared inside `extern`; the
-ordinary Ono signature stays free of host pointers and lengths:
+ordinary Uno signature stays free of host pointers and lengths:
 
-```ono
+```uno
 extern "<unistd.h>" for posix {
   type "int" as Descriptor
   function "write" as hostWrite(
@@ -396,16 +396,16 @@ extern "<unistd.h>" for posix {
 `borrowedBytes` projects one `Bytes` value to `const void *, size_t` for the
 duration of exactly one C call. `borrowedCString` projects `String` to
 `const char *` and rejects embedded NUL with `Err(EINVAL)` before calling C.
-Neither pointer can be returned, stored, or observed by Ono.
+Neither pointer can be returned, stored, or observed by Uno.
 
 The failure predicates are `negative(errno)`, `minusOne(errno)`,
 `nonzero(errno)`, and `null(errno)`. A generated adapter performs one foreign
 call, snapshots `errno` immediately, then constructs `Err(savedErrno)` or
 `Ok(value)`. It never retries or loops implicitly. Such declarations use the
-private boundary type `Result<T, Int>`; exported Ono wrappers should translate
+private boundary type `Result<T, Int>`; exported Uno wrappers should translate
 the integer into their domain error ADT. `return: "ssize_t"` supplies the exact
 C return spelling used in Clang's prototype assertion while `T` remains the
-public Ono success type.
+public Uno success type.
 
 `negative` and `minusOne` accept `Int` or an imported opaque success type,
 including a linear opaque type. For an opaque success, the generated C adapter
@@ -413,10 +413,10 @@ statically asserts that the header's return typedef is integral; pointer and
 floating-point typedefs are rejected at C compile time. `nonzero` remains
 `Int`-only, while `null` requires an opaque success type.
 
-One fixed-size, trailing C output pointer can be projected into a local Ono
+One fixed-size, trailing C output pointer can be projected into a local Uno
 product without exposing a pointer or C layout to ordinary source:
 
-```ono
+```uno
 type FileStatus = FileStatus(regular: Bool, size: Int)
 
 extern "<sys/stat.h>" for posix {
@@ -439,21 +439,21 @@ fields are only `Int` or `Bool`. Member and optional unary macro names are C
 identifiers, not expressions; a macro is valid only for a `Bool` field. The
 adapter allocates at most `maximumBytes` on its stack, calls the function once
 with exactly one trailing pointer, snapshots `errno` immediately, and only on
-success copies the selected scalars into an ordinary Ono record. Mapping order
-does not affect the Ono constructor's declaration order.
+success copies the selected scalars into an ordinary Uno record. Mapping order
+does not affect the Uno constructor's declaration order.
 
 Clang asserts the complete function prototype, output size bound, member
 existence/category/size, and macro invocation. The output pointer cannot be
-returned, retained, indexed, or named by Ono code.
+returned, retained, indexed, or named by Uno code.
 
 ## Deliberate initial boundary
 
 The direct C ABI currently accepts:
 
-- Ono `Int` ↔ exact C `int64_t`
-- Ono `Bool` ↔ exact C `bool`
-- Ono `Float` ↔ exact C `double`
-- Ono `void` ↔ C `void`
+- Uno `Int` ↔ exact C `int64_t`
+- Uno `Bool` ↔ exact C `bool`
+- Uno `Float` ↔ exact C `double`
+- Uno `void` ↔ C `void`
 - Imported opaque integer, enum, or pointer-sized typedefs
 - Transparent one-word integral host scalars with explicit `Int` construction
   and observation
@@ -467,7 +467,7 @@ The direct C ABI currently accepts:
   not perform lookup, null checking, error translation, or library lifetime
   management
 - Program-lifetime static callback addresses implemented by private,
-  non-generic, capture-free top-level Ono functions whose ABI contains only
+  non-generic, capture-free top-level Uno functions whose ABI contains only
   non-managed scalars or imported host observations
 - Call-scoped borrowed `String` and `Bytes` parameters
 - Scalar or opaque `Result<T, Int>` returns with an immediate errno snapshot
@@ -479,8 +479,8 @@ must precede function declarations in a direct POSIX block.
 The compiler still rejects unions, general pointer arithmetic or dereference,
 retained storage borrows, managed callback arguments/results, dynamic callback
 closures, and values wider than one host word. Static callbacks are supported
-only for synchronous calls on the invoking Ono thread. They are deliberately
+only for synchronous calls on the invoking Uno thread. They are deliberately
 not a foreign-thread entry contract: APIs such as pthread workers require a
-separate thread/effect design before Ono callback code can run there. A storage
-`address` is non-owning; ordinary Ono must keep the linear owner alive and must
+separate thread/effect design before Uno callback code can run there. A storage
+`address` is non-owning; ordinary Uno must keep the linear owner alive and must
 visibly unregister the address before `end`.

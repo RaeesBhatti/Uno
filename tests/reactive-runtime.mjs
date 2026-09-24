@@ -11,13 +11,13 @@ import {
   changeSince,
   from,
   insert,
-} from "../lib/runtime/std/ono/dict.web.mjs";
+} from "../lib/runtime/std/uno/dict.web.mjs";
 import {
   ctorArg,
   ctorTag,
   nullaryCtor,
   shapeCtor,
-} from "../lib/runtime/ono_runtime.mjs";
+} from "../lib/runtime/uno_runtime.mjs";
 
 function assert(condition, message) {
   if (!condition) throw new Error(`reactive runtime: ${message}`);
@@ -88,7 +88,7 @@ assert(selectedRuns === 2, "Dict changes do not invalidate an unrelated scalar s
 
 // Pattern matching enumerates ADT constructor fields through ctorArg. Tracked
 // projections must preserve those keys even though their Proxy target is an
-// empty, shape-compatible shell around the frozen Ono value.
+// empty, shape-compatible shell around the frozen Uno value.
 const Ready = nullaryCtor("ReactiveTestReady");
 const initialControl = shapeCtor("ReactiveTestPending", { request: Ready });
 const controlStore = createStore(Object.freeze({

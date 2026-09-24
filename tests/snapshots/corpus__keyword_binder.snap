@@ -3,6 +3,6 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: expected a lowercase name as a module-level let binding name, found `let`
-  --> keyword_binder.ono:1:5
+  --> keyword_binder.uno:1:5
    let let = 1
        ^^^

@@ -1,5 +1,5 @@
 // Test-only ECMAScript harness for browser-neutral web artifacts.
-// This is not an Ono runtime or supported build target.
+// This is not a Uno runtime or supported build target.
 
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
@@ -12,7 +12,7 @@ if (!target) {
 const entryUrl = pathToFileURL(resolve(target));
 const [mod, runtime] = await Promise.all([
   import(entryUrl.href),
-  import(new URL("./runtime/ono_runtime.mjs", entryUrl).href),
+  import(new URL("./runtime/uno_runtime.mjs", entryUrl).href),
 ]);
 if (typeof mod.main !== "function") {
   throw new Error("emitted web test module has no main export");

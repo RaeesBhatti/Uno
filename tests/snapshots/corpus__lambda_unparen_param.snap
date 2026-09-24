@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0020]: malformed lambda
-  --> lambda_unparen_param.ono:1:11
+  --> lambda_unparen_param.uno:1:11
    let f = x => x + 1
              ^^
    help: lambda parameters need parentheses: `(x) => ...`

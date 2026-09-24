@@ -1,20 +1,20 @@
-# M6 plan — codegen + runtime (`ono build`)
+# M6 plan — codegen + runtime (`uno build`)
 
 Status: **active deliverable**. Full scope; no reductions.
 
-Authority (in order): `ono-spec.md` (esp. §5.4, §8, §11–§14, §17) →
+Authority (in order): `uno-spec.md` (esp. §5.4, §8, §11–§14, §17) →
 `PLAN.md` M6 → `DECISIONS.md` → `AGENTS.md` → live source.
 
 ## 0. Milestone definition (PLAN.md)
 
 M6 ships:
 
-1. **ESM emission** per §14 representations (readable ES modules, one per Ono module)
+1. **ESM emission** per §14 representations (readable ES modules, one per Uno module)
 2. **Self-tail-call elimination** → `while` (§5.4) — lexically same function only
 3. **`?` → early return** of `Err` (§7.2 / §14)
 4. **Match compilation** → chained conditionals on `tag` / length / value (§14)
-5. **`runtime/std/*.mjs`** implementing the Ono-side signatures in `src/check/stdlib.rs`
-6. **`ono build`** + **node execution** of real programs (fixtures / §17-class)
+5. **`runtime/std/*.mjs`** implementing the Uno-side signatures in `src/check/stdlib.rs`
+6. **`uno build`** + **node execution** of real programs (fixtures / §17-class)
 
 Inherit **R-M2-22 dirty gate**: never emit from a module with any lex/parse/type
 diagnostics. Errors must be loud (AGENTS.md law 4).
@@ -25,8 +25,8 @@ From DECISIONS.md / PLAN scope boundary (conscious cuts, not silent):
 
 - **No** `.d.ts` emission (spec §14 mentions it; project cut)
 - **No** source maps (spec §14 mentions them; project cut)
-- **No** `ono test` runner (test blocks are typechecked; **stripped from build output**)
-- **No** package manager / `ono doc` / `--check-externs`
+- **No** `uno test` runner (test blocks are typechecked; **stripped from build output**)
+- **No** package manager / `uno doc` / `--check-externs`
 - **No** full `web/*` DOM surface — **do** ship `web/http` enough for §17 / fixtures
   (matches M4 stdlib stub)
 - Host remains **aarch64-apple-darwin only** for the compiler binary
@@ -35,7 +35,7 @@ Record any M6-specific silent-spec choices as **R-M6-*** in DECISIONS.md.
 
 ## 2. Representations (§14) — normative for emit + runtime
 
-| Ono | JS |
+| Uno | JS |
 |-----|-----|
 | `Bool` | `true` / `false` |
 | `Int` / `Float` | number (Int: safe-integer; overflow panics per §3.1) |
@@ -62,7 +62,7 @@ runtime helper used by emitted `==` (or inline for primitives).
 
 ### 3.1 Modules and imports
 
-- One `.ono` → one `.mjs` under the build output directory.
+- One `.uno` → one `.mjs` under the build output directory.
 - `import "std/list"` → `import * as list from "<runtime-root>/std/list.mjs"`
   (path resolution: relative from output file to installed/copied runtime, or
   absolute file URL — document R-M6; must work under node).
@@ -79,7 +79,7 @@ runtime helper used by emitted `==` (or inline for primitives).
 
 - `function` / `export function` → `function` / `export function` (or `export
   async function` when `async`).
-- `let` / `export let` → `const` bindings (Ono data is immutable except Cell).
+- `let` / `export let` → `const` bindings (Uno data is immutable except Cell).
 - ADT type decls → emit constructor functions + tags as needed (no types in JS).
 - Abstract types → no runtime type object; constructors/projections as identity
   or thin wrappers per underlying.
@@ -106,9 +106,9 @@ runtime helper used by emitted `==` (or inline for primitives).
 Exported `main` shapes already enforced by M5. Build/runtime:
 
 - After loading the entry module, if `main` is exported, node entry may call it.
-- `ono build` produces modules; document how to run entry (e.g. `node --eval
+- `uno build` produces modules; document how to run entry (e.g. `node --eval
   'import("./out/main.mjs").then(m => m.main())'` or a small runner). Prefer a
-  clear `ono build` contract that writes runnable ESM; optional thin
+  clear `uno build` contract that writes runnable ESM; optional thin
   `runtime/run_main.mjs` helper is fine.
 
 ## 4. Runtime surface (must match `src/check/stdlib.rs`)
@@ -143,7 +143,7 @@ Also ship thin Node bindings (PLAN in-scope):
 If checker signatures for `fs`/`timer` are missing, **add matching signatures
 to `stdlib.rs`** so types and runtime cannot disagree (PLAN: one table).
 
-Shared helpers: `runtime/ono_runtime.mjs` (or similar) for:
+Shared helpers: `runtime/uno_runtime.mjs` (or similar) for:
 
 - `panic(message)`, stack-ish message
 - `assert(cond)`, `inspect(value)`
@@ -154,22 +154,22 @@ Shared helpers: `runtime/ono_runtime.mjs` (or similar) for:
 **Stack-safe list/dict algorithms** where the spec requires (stdlib on large
 inputs — use iteration, not naïve recursion).
 
-## 5. CLI: `ono build`
+## 5. CLI: `uno build`
 
 ```
-ono build <file.ono>... [--out <dir>]
+uno build <file.uno>... [--out <dir>]
 ```
 
 Proposed contract (record R-M6 in DECISIONS):
 
-- Default `--out` = `./dist` (or `ono-out`) — pick one, document.
+- Default `--out` = `./dist` (or `uno-out`) — pick one, document.
 - For each entry file: lex → parse → typecheck (multi-file graph as checker).
 - On any diagnostic: render like `check`, exit 1, **write nothing** for dirty
   modules (or write nothing at all for the invocation — prefer fail closed:
   if any input dirty, emit nothing).
 - On success: emit `.mjs` for the entry and all user-module dependencies;
   ensure runtime files are available (copy `runtime/` into out or emit imports
-  pointing at a stable runtime path relative to the repo / `ONO_RUNTIME`).
+  pointing at a stable runtime path relative to the repo / `UNO_RUNTIME`).
 - Exit 0 on full success; 2 on usage/IO.
 - Remove the "not implemented until M6" stub.
 
@@ -214,8 +214,8 @@ Do **not** invent a second AST; consume `ast::Module` + `CallProtocols`.
 
 ### 7.2 Node execution (required)
 
-- After `ono build` on programs under `tests/fixtures/` that are executable
-  (or dedicated `tests/build_programs/*.ono`), run with `node` and assert
+- After `uno build` on programs under `tests/fixtures/` that are executable
+  (or dedicated `tests/build_programs/*.uno`), run with `node` and assert
   stdout / exit.
 - Minimum executable suite:
   - pure functions (list map/filter, match, tail-sum)
@@ -223,7 +223,7 @@ Do **not** invent a second AST; consume `ast::Module` + `CallProtocols`.
   - Cell read/write
   - json parse/print roundtrip if signatures allow
   - At least one multi-file user import if graph supports it
-- §17 `spec17.ono` must **typecheck + emit**; node run may mock `web/http` via
+- §17 `spec17.uno` must **typecheck + emit**; node run may mock `web/http` via
   the runtime stub (document). Prefer making `web/http` return a deterministic
   fixture payload so `main` can complete under node.
 
@@ -238,12 +238,12 @@ Do **not** invent a second AST; consume `ast::Module` + `CallProtocols`.
 - `PLAN.md`: tick M6; rewrite section as DONE with file list + DoD.
 - `DECISIONS.md`: R-M6-* (out dir, AsyncResult representation, runtime path, build
   CLI, cuts reaffirmed for maps/.d.ts).
-- `README.md`: `ono build` usage + how to run under node.
+- `README.md`: `uno build` usage + how to run under node.
 
 ## 9. Exit criteria (all required)
 
 - [ ] `cargo build` + `cargo test` green; no new warnings in compiler core
-- [ ] `ono build` implements full contract (no M6 stub)
+- [ ] `uno build` implements full contract (no M6 stub)
 - [ ] ESM matches §14 tags/freeze/erasure rules
 - [ ] Self-tail-call → while proven by a deep-recursion test that would stack
       overflow without elimination

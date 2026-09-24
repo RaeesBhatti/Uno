@@ -3,14 +3,14 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: expected an expression, found `let`
-  --> recovery_unmatched_open_decl.ono:2:1
+  --> recovery_unmatched_open_decl.uno:2:1
    let y = _
    ^^^
 error[E0011]: `_` is a pattern, not an expression
-  --> recovery_unmatched_open_decl.ono:2:9
+  --> recovery_unmatched_open_decl.uno:2:9
    let y = _
            ^
 error[E0011]: `_` is a pattern, not an expression
-  --> recovery_unmatched_open_decl.ono:3:9
+  --> recovery_unmatched_open_decl.uno:3:9
    let z = _
            ^

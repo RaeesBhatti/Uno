@@ -3,7 +3,7 @@ source: tests/corpus.rs
 expression: rendered
 ---
 error[E0011]: empty parentheses are not an expression
-  --> empty_parens.ono:1:9
+  --> empty_parens.uno:1:9
    let v = ()
            ^^
    help: write `() => …` for a zero-parameter lambda
