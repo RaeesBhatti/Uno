@@ -46,8 +46,35 @@ The extension resolves `uno` as:
 macOS GUI apps often miss shell `PATH`. Prefer launching Zed from a terminal
 (`zed .`), installing to `~/.local/bin`, or setting `UNO_LSP_PATH`.
 
-The extension sets `UNO_STACK_SIZE=67108864` on the language server process
+The extension sets `UNO_STACK_SIZE=268435456` on the language server process
 (unless already set) so larger buffers typecheck reliably.
+
+### Proof workspace configuration
+
+The extension forwards its worktree LSP initialization options to `uno lsp`.
+To enable proof diagnostics and goals, set all four roots explicitly in Zed
+settings (use absolute paths for a GUI-launched server):
+
+```json
+{
+  "lsp": {
+    "uno": {
+      "initialization_options": {
+        "unoProof": {
+          "entry": "/absolute/path/to/src/main.uno",
+          "target": "posix",
+          "laws": "/absolute/path/to/proofs/compiler.laws.uno",
+          "proofs": "/absolute/path/to/proofs/compiler.proofs.uno"
+        }
+      }
+    }
+  }
+}
+```
+
+Without `unoProof`, ordinary Uno LSP features remain available. A partial or
+invalid proof configuration is an LSP initialization error, not an implicit
+default. Restart the language server after changing these roots.
 
 ## Features
 
@@ -58,6 +85,8 @@ The extension sets `UNO_STACK_SIZE=67108864` on the language server process
   comment and preserved by format document
 - Multi-line continuations (pipes, ADT `|`, match arms) — corpus-tested in
   `tree-sitter-uno/`
+- `law` and `proof` declarations, proof matches/calculations, and qualified
+  proof targets in highlighting and outline
 
 ### LSP (`uno lsp`)
 
@@ -68,6 +97,8 @@ The extension sets `UNO_STACK_SIZE=67108864` on the language server process
 - Scope/type-aware completion, labeled signature help, symbols and highlights
 - Open-workspace references/rename, conservative quick fixes, AST-refined
   semantic tokens, and versioned cross-file diagnostics
+- With explicit `unoProof` configuration: proof failures in open buffers and
+  expected goals/hypotheses on hover, checked against unsaved buffer overlays
 
 See [uno-lsp.md](./uno-lsp.md) for the capability matrix.
 

@@ -357,6 +357,24 @@
 (extern_declaration path: (string) @string.special)
 (test_declaration name: (string) @string)
 
+; Proof syntax words stay contextual: only capture them in proof productions.
+(law_declaration
+  "law" @keyword.function
+  name: (identifier) @function)
+(proof_declaration
+  "proof" @keyword.function)
+(proof_target module: (identifier) @variable.special)
+(proof_target name: (identifier) @function)
+(proof_calc "calc" @keyword.control)
+(proof_by_definition
+  "by" @keyword.control
+  "definition" @keyword)
+(proof_by_congruence
+  "by" @keyword.control
+  "congruence" @function.builtin
+  "using" @property)
+(proof_by_use "by" @keyword.control)
+
 ; ── Bindings ────────────────────────────────────────────────────────────
 (let_declaration name: (identifier) @variable)
 (binding_pattern name: (identifier) @variable)

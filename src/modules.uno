@@ -6,6 +6,7 @@ import "posix:io"
 import { Present, Missing } from "posix:fs"
 import "posix:env"
 import "posix:path" as hostPath
+import { type SystemError } from "posix:system"
 import "file:./host_fs.uno" as hostFs
 import "file:./util.uno" as util
 import { type Pred, Yes, No } from "file:./util.uno"
@@ -50,6 +51,8 @@ import {
   DExternTarget,
   ExternDeclarations,
   DTest,
+  DLaw,
+  DProof,
 } from "file:./ast.uno"
 
 export type LoadedModule = LoadedModule(
@@ -63,6 +66,16 @@ export type LoadResult = LoadResult(
   modules: List<LoadedModule>,
   diagnostics: List<String>,
 )
+
+/// An editor-owned source snapshot that takes precedence over disk when the
+/// normalized module path is reached during graph loading.
+export type SourceOverlay = SourceOverlay(path: String, source: String)
+
+type OverlayPreparation =
+  | OverlaysPrepared(values: List<SourceOverlay>)
+  | OverlaysRejected(message: String)
+
+type OverlayGraphTarget = OverlaySourceGraph | OverlayPosixGraph
 
 /// A module check owns no mutable graph state. Every imported interface is
 /// resolved before execution, so the same job is valid on the caller or on a
@@ -104,6 +117,25 @@ export function libraryPath(relative: String): String {
   }
 }
 
+/// Make a CLI root an absolute, normalized lexical module identity before
+/// loading it. Imports then resolve relative to the same spelling in every
+/// graph participating in `uno prove`.
+export function canonicalRootPath(path: String): Result<String, SystemError> {
+  return match hostPath.fromString(value: path) {
+    Err(error) => Err(error),
+    Ok(_) => if (util.startsWith(s: path, prefix: "/") == Yes) {
+      produce Ok(normalizePath(path: path))
+    } else {
+      produce match hostPath.currentDirectory(unused: 0) {
+        Err(error) => Err(error),
+        Ok(directory) => Ok(normalizePath(
+          path: hostPath.display(path: directory) + "/" + path,
+        )),
+      }
+    },
+  }
+}
+
 /// File imports are resolved relative to their importing module. Preserve the
 /// caller-facing convenience of a relative UNO_LIB without letting that path
 /// be interpreted a second time relative to a standard-library source file.
@@ -119,16 +151,20 @@ function absoluteLibraryRoot(root: String): String {
 
 /// Load graph with structural check on every module (for `check` CLI).
 export function loadGraph(entryPath: String): LoadResult {
-  let loaded = loadGo(
-    path: entryPath,
-    visiting: [],
-    loaded: [],
-    diags: [],
+  return checkLoadedGraphIfClean(
+    entryPath: entryPath,
+    loaded: loadGo(
+      path: entryPath,
+      visiting: [],
+      loaded: [],
+      diags: [],
+      overlays: [],
+    ),
   )
-  let graphErrors = graphDiagnostics(
-    diagnostics: loaded.diagnostics,
-    acc: [],
-  )
+}
+
+function checkLoadedGraphIfClean(entryPath: String, loaded: LoadResult): LoadResult {
+  let graphErrors = graphDiagnostics(diagnostics: loaded.diagnostics, acc: [])
   return match graphErrors {
     [] => checkLoadedGraph(entryPath: entryPath, loaded: loaded),
     _ => LoadResult(modules: loaded.modules, diagnostics: graphErrors),
@@ -334,7 +370,128 @@ export function loadGraphForEmit(entryPath: String): LoadResult {
     visiting: [],
     loaded: [],
     diags: [],
+    overlays: [],
   )
+}
+
+/// Target graph loader used by source-law verification. Unlike the emit loader,
+/// it also performs the module checks over the exact loaded graph.
+export function loadGraphForEmitChecked(entryPath: String): LoadResult {
+  return checkLoadedGraphIfClean(
+    entryPath: entryPath,
+    loaded: loadGraphForEmit(entryPath: entryPath),
+  )
+}
+
+/// Load and check a web/source graph while resolving open editor buffers before
+/// consulting disk. Duplicate normalized overlay paths are rejected even when
+/// they are outside the selected graph.
+export function loadGraphForEmitCheckedWithOverlays(
+  entryPath: String,
+  overlays: List<SourceOverlay>,
+): LoadResult {
+  return loadCheckedGraphWithOverlays(
+    entryPath: entryPath,
+    overlays: overlays,
+    target: OverlaySourceGraph,
+  )
+}
+
+/// Load and check a POSIX target graph, including its implicit startup module,
+/// while resolving open editor buffers before consulting disk.
+export function loadGraphForPosixEmitCheckedWithOverlays(
+  entryPath: String,
+  overlays: List<SourceOverlay>,
+): LoadResult {
+  return loadCheckedGraphWithOverlays(
+    entryPath: entryPath,
+    overlays: overlays,
+    target: OverlayPosixGraph,
+  )
+}
+
+/// Load and check an ordinary file-import graph with open-buffer source
+/// overlays. This is the target-independent counterpart to the build loaders.
+export function loadGraphWithOverlays(
+  entryPath: String,
+  overlays: List<SourceOverlay>,
+): LoadResult {
+  return loadCheckedGraphWithOverlays(
+    entryPath: entryPath,
+    overlays: overlays,
+    target: OverlaySourceGraph,
+  )
+}
+
+function loadCheckedGraphWithOverlays(
+  entryPath: String,
+  overlays: List<SourceOverlay>,
+  target: OverlayGraphTarget,
+): LoadResult {
+  return match prepareOverlays(overlays: overlays, seen: [], acc: []) {
+    OverlaysRejected(message) => LoadResult(modules: [], diagnostics: [message]),
+    OverlaysPrepared(normalizedOverlays) => {
+        let program = loadGo(
+          path: entryPath,
+          visiting: [],
+          loaded: [],
+          diags: [],
+          overlays: normalizedOverlays,
+        )
+        let targetGraph = match target {
+          OverlaySourceGraph => program,
+          OverlayPosixGraph => loadGo(
+            path: libraryPath(relative: "std/posix/startup.uno"),
+            visiting: [],
+            loaded: program.modules,
+            diags: program.diagnostics,
+            overlays: normalizedOverlays,
+          ),
+        }
+        produce checkLoadedGraphIfClean(entryPath: entryPath, loaded: targetGraph)
+    },
+  }
+}
+
+function prepareOverlays(
+  overlays: List<SourceOverlay>,
+  seen: List<String>,
+  acc: List<SourceOverlay>,
+): OverlayPreparation {
+  return match overlays {
+    [] => OverlaysPrepared(values: acc),
+    [overlay, ...rest] => match canonicalRootPath(path: overlay.path) {
+      Err(error) => OverlaysRejected(
+        message: "error: cannot normalize source overlay `" + overlay.path + "`: " + error.message,
+      ),
+      Ok(path) => if (match list.find(in: seen, item: path) {
+        Some(_) => true,
+        None => false,
+      }) {
+        produce OverlaysRejected(message: "error: duplicate source overlay for normalized path `" + path + "`")
+      } else {
+        produce prepareOverlays(
+          overlays: rest,
+          seen: list.prepend(item: path, onto: seen),
+          acc: list.prepend(item: SourceOverlay(path: path, source: overlay.source), onto: acc),
+        )
+      },
+    },
+  }
+}
+
+function sourceOverlayNamed(
+  overlays: List<SourceOverlay>,
+  path: String,
+): Option<SourceOverlay> {
+  return match overlays {
+    [] => None,
+    [overlay, ...rest] => if (overlay.path == path) {
+      produce Some(overlay)
+    } else {
+      produce sourceOverlayNamed(overlays: rest, path: path)
+    },
+  }
 }
 
 /// Native executables have one compiler-owned startup root. It is loaded as a
@@ -347,6 +504,16 @@ export function loadGraphForPosixEmit(entryPath: String): LoadResult {
     visiting: [],
     loaded: program.modules,
     diags: program.diagnostics,
+    overlays: [],
+  )
+}
+
+/// POSIX target graph loader used by source-law verification. Includes the
+/// compiler-owned startup module and checks the resulting graph.
+export function loadGraphForPosixEmitChecked(entryPath: String): LoadResult {
+  return checkLoadedGraphIfClean(
+    entryPath: entryPath,
+    loaded: loadGraphForPosixEmit(entryPath: entryPath),
   )
 }
 
@@ -355,6 +522,45 @@ function loadGo(
   visiting: List<String>,
   loaded: List<LoadedModule>,
   diags: List<String>,
+  overlays: List<SourceOverlay>,
+): LoadResult {
+  return if (overlays == []) {
+    produce loadGoAtPath(
+      path: path,
+      overlayPath: path,
+      visiting: visiting,
+      loaded: loaded,
+      diags: diags,
+      overlays: overlays,
+    )
+  } else {
+    produce match canonicalRootPath(path: path) {
+      Err(error) => LoadResult(
+        modules: loaded,
+        diagnostics: list.append(
+          item: "error: cannot normalize module path `" + path + "`: " + error.message,
+          onto: diags,
+        ),
+      ),
+      Ok(normalizedPath) => loadGoAtPath(
+        path: path,
+        overlayPath: normalizedPath,
+        visiting: visiting,
+        loaded: loaded,
+        diags: diags,
+        overlays: overlays,
+      ),
+    }
+  }
+}
+
+function loadGoAtPath(
+  path: String,
+  overlayPath: String,
+  visiting: List<String>,
+  loaded: List<LoadedModule>,
+  diags: List<String>,
+  overlays: List<SourceOverlay>,
 ): LoadResult {
   if (alreadyLoaded(path: path, loaded: loaded) == Yes) {
     return LoadResult(modules: loaded, diagnostics: diags)
@@ -367,7 +573,13 @@ function loadGo(
       ),
     )
   } else {
-    let read = hostFs.readText(file: path, maximumBytes: 16777216)
+    // An exact normalized editor overlay owns this source boundary. Once
+    // selected, lexical/parser errors are returned below and never fall back
+    // to reading a stale disk version.
+    let read = match sourceOverlayNamed(overlays: overlays, path: overlayPath) {
+      None => hostFs.readText(file: path, maximumBytes: 16777216),
+      Some(overlay) => Ok(overlay.source),
+    }
     return match read {
       Err(e) => LoadResult(
         modules: loaded,
@@ -433,6 +645,7 @@ function loadGo(
               visiting: list.prepend(item: path, onto: visiting),
               loaded: loaded,
               diags: diags,
+              overlays: overlays,
             )
             let ownsSource = sourceOwnsTargetImplementation(path: path)
             let nDecls = match list.length(of: parsed.module.decls) {
@@ -452,6 +665,14 @@ function loadGo(
             } else {
               produce afterDeps.diagnostics
             }
+            let placement = check.proofFileDiagnostics(path: path, module: parsed.module)
+            let diags3 = match placement {
+              [] => diags2,
+              _ => list.append(
+                item: diag.renderAll(path: path, source: source, diags: placement),
+                onto: diags2,
+              ),
+            }
             let lm = LoadedModule(
               path: path,
               source: source,
@@ -460,7 +681,7 @@ function loadGo(
             )
             produce LoadResult(
               modules: list.append(item: lm, onto: afterDeps.modules),
-              diagnostics: diags2,
+              diagnostics: diags3,
             )
           }
         }
@@ -488,6 +709,7 @@ function loadDeps(
   visiting: List<String>,
   loaded: List<LoadedModule>,
   diags: List<String>,
+  overlays: List<SourceOverlay>,
 ): LoadResult {
   return match deps {
     [] => LoadResult(modules: loaded, diagnostics: diags),
@@ -497,12 +719,14 @@ function loadDeps(
         visiting: visiting,
         loaded: loaded,
         diags: diags,
+        overlays: overlays,
       )
       produce loadDeps(
         deps: rest,
         visiting: visiting,
         loaded: r.modules,
         diags: r.diagnostics,
+        overlays: overlays,
       )
     },
   }
@@ -1033,6 +1257,8 @@ function importedFunctionsFromDecls(
         DExtern(path: _, fns: _, span: _) => acc,
         DExternTarget(path: _, target: _, body: _, span: _) => acc,
         DTest(name: _, body: _, span: _) => acc,
+        DLaw(name: _, params: _, claim: _, exported: _, span: _) => acc,
+        DProof(target: _, params: _, body: _, span: _) => acc,
       }
       produce importedFunctionsFromDecls(
         decls: rest,
@@ -1296,10 +1522,43 @@ function standardSourcePath(importPath: String): Option<String> {
 /// remains loaded as metadata, while source-only and `*.web.mjs` override
 /// modules emit their portable POSIX implementation.
 function sourceOwnsTargetImplementation(path: String): Pred {
+  return match standardUnoSourceName(path: path) {
+    None => Yes,
+    Some(name) => {
+      let runtimePath = libraryPath(relative: "runtime/std/uno/" + name + ".mjs")
+      produce match hostFs.presence(file: runtimePath) {
+        Ok(Present) => No,
+        Ok(Missing) => Yes,
+        Err(error) => {
+          io.eprint(message: "error: cannot inspect " + runtimePath + ": " + error.message)
+          produce No
+        },
+      }
+    },
+  }
+}
+
+/// A `uno:` web import selects this complete JavaScript module in preference
+/// to its Uno fallback. The emitter and proof checker share this exact
+/// artifact query; an inspection failure must not count as proof eligibility.
+export function webRuntimeReplacesSource(path: String): Result<Pred, SystemError> {
+  return match standardUnoSourceName(path: path) {
+    None => Ok(No),
+    Some(name) => match hostFs.presence(
+      file: libraryPath(relative: "runtime/std/uno/" + name + ".web.mjs"),
+    ) {
+      Ok(Present) => Ok(Yes),
+      Ok(Missing) => Ok(No),
+      Err(error) => Err(error),
+    },
+  }
+}
+
+function standardUnoSourceName(path: String): Option<String> {
   let unoSourceRoot = libraryPath(relative: "std/uno/")
   if (util.startsWith(s: path, prefix: unoSourceRoot) == No
     || util.endsWith(s: path, suffix: ".uno") == No) {
-    return Yes
+    return None
   }
 
   let nameWithSuffix = string.slice(
@@ -1315,15 +1574,7 @@ function sourceOwnsTargetImplementation(path: String): Pred {
       Err(_) => string.length(of: nameWithSuffix),
     },
   )
-  let runtimePath = libraryPath(relative: "runtime/std/uno/" + name + ".mjs")
-  return match hostFs.presence(file: runtimePath) {
-    Ok(Present) => No,
-    Ok(Missing) => Yes,
-    Err(error) => {
-      io.eprint(message: "error: cannot inspect " + runtimePath + ": " + error.message)
-      produce No
-    },
-  }
+  return Some(name)
 }
 
 function importedSourcePath(importPath: String, fromPath: String): Option<String> {

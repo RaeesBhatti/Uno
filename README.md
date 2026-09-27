@@ -1,7 +1,8 @@
 # Uno
 
 Self-hosted typed language tooling: lexer, parser, formatter, type checker,
-browser ESM and **LLVM POSIX** codegen, stdlib, and a Language Server Protocol subset.
+source-law proof checker, browser ESM and **LLVM POSIX** codegen, stdlib, and
+a Language Server Protocol subset.
 
 The compiler, native runtime, and **all project tooling** are implemented in
 Uno (`src/`, `lib/std/`, `tools/`). POSIX builds emit the complete runtime as
@@ -24,6 +25,8 @@ export PATH="$PWD/bin:$PATH"   # so #!/usr/bin/env uno works
 
 ./bin/uno version
 ./bin/uno check path/to/file.uno
+./bin/uno prove --entry src/main.uno --target posix \
+  --laws proofs/compiler.laws.uno --proofs proofs/compiler.proofs.uno
 ./bin/uno build --target posix app.uno --out dist
 ./dist/app
 
@@ -72,6 +75,8 @@ are removed; failed stages are retained with their path printed for diagnosis.
 ```text
 uno check <file.uno>...
 uno fmt [--check] <file.uno>...
+uno prove --entry file.uno --target posix|web \
+  --laws project.laws.uno --proofs project.proofs.uno
 uno build <file.uno> [--out dir] [--target posix|web]
 uno run <file.uno> [args...]     # check → POSIX compile → exec
 uno <file.uno> [args...]         # same (shebang / direct)
@@ -113,6 +118,20 @@ Exit codes: **0** success · **1** diagnostics · **2** usage / IO · else progr
 Target boundaries are checked before emission: POSIX builds reject `web:` and
 web builds reject `posix:`. There is no Node.js target or `nodejs:` package.
 
+### Source-function proofs
+
+`law` declarations state universal claims; matching `proof` declarations
+provide erased, mechanically checked evidence. `uno prove` uses explicit
+entry/target/law/proof roots and rejects missing proofs, unsupported calls,
+unproved recursion, and open goals. The current fragment covers inspectable
+ADTs, eligible `Option`/`List` values, direct source calls, and stack-safe
+structural induction. A checked
+[reverse-twice proof](docs/collection-proof-walkthrough.md) shows the larger
+named-lemma style. A successful result is about **source-function behavior
+conditional on successful module initialization**, not a proof of startup,
+emitted code, or host APIs. See [the proof guide](docs/proofs.md) and
+[product requirements](docs/proof-first-prd.md).
+
 ## Tooling (`tools/*.uno` shebang scripts)
 
 ```sh
@@ -136,6 +155,7 @@ Libraries (`lib.uno`, `gates.uno`) are imported by the scripts — not run direc
 | `bin/uno` | Seed / day-to-day compiler |
 | `lib/runtime/` | JS runtime |
 | `lib/std/` | Standard library |
+| `proofs/` | Laws and checked proofs for compiler helpers and production List operations |
 | `zed-extension/` | Zed extension (Tree-sitter + `uno lsp` bridge) |
 | `tree-sitter-uno/` | Grammar + editor queries |
 | `docs/zed-support.md` | Editor install / capabilities |
@@ -157,6 +177,7 @@ Libraries (`lib.uno`, `gates.uno`) are imported by the scripts — not run direc
 
 - Selfhost LLVM fixed-point with a durable zero-C source/linkage gate
 - Checker acceptance parity over the extracted Rust corpus; formatter, POSIX/web codegen, runner, and LSP gates
+- Source-law proof gate for compiler helpers and `uno:list.reverseTwice`
 - Compiler-emitted managed heap accounting with allocation diagnostics on exhaustion
 - Tooling fully in Uno (no bash)
 - Capturing closures, POSIX dict/bytes/JSON, real cross-target

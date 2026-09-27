@@ -3272,6 +3272,94 @@ export function lspParityClient(uno: String): Int {
   }
 }
 
+/// Exercise configured proof mode through the framed production LSP, including
+/// an unsaved invalid proof, retention of an earlier valid goal, and clearing
+/// the diagnostic after the buffer is repaired.
+function lspProofSmoke(uno: String): Int {
+  let valid = hostFs.readText(file: "tests/proof/mvp.proofs.uno", maximumBytes: 65536)
+  let invalid = hostFs.readText(file: "tests/proof/mvp-invalid.proofs.uno", maximumBytes: 65536)
+  return match valid {
+    Err(error) => {
+      io.eprint(message: "FAIL LSP proof fixture read: " + error.message)
+      produce 2
+    },
+    Ok(goodSource) => match invalid {
+      Err(error) => {
+        io.eprint(message: "FAIL LSP invalid-proof fixture read: " + error.message)
+        produce 2
+      },
+      Ok(badSource) => {
+        let proofPath = absPath(p: "tests/proof/mvp.proofs.uno")
+        let proofUri = "file://" + proofPath
+        let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{},\"initializationOptions\":{\"unoProof\":{\"entry\":"
+          + jsonQuoted(s: absPath(p: "tests/proof/mvp-app.uno"))
+          + ",\"target\":\"posix\",\"laws\":"
+          + jsonQuoted(s: absPath(p: "tests/proof/mvp.laws.uno"))
+          + ",\"proofs\":" + jsonQuoted(s: proofPath) + "}}}}"
+        let opened = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":"
+          + jsonQuoted(s: proofUri) + ",\"version\":1,\"text\":"
+          + jsonQuoted(s: goodSource) + "}}}"
+        let hover2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":"
+          + jsonQuoted(s: proofUri)
+          + "},\"position\":{\"line\":6,\"character\":14}}}"
+        let changedBad = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":"
+          + jsonQuoted(s: proofUri) + ",\"version\":2},\"contentChanges\":[{\"text\":"
+          + jsonQuoted(s: badSource) + "}]}}"
+        let hover3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":"
+          + jsonQuoted(s: proofUri)
+          + "},\"position\":{\"line\":6,\"character\":14}}}"
+        let changedGood = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":"
+          + jsonQuoted(s: proofUri) + ",\"version\":3},\"contentChanges\":[{\"text\":"
+          + jsonQuoted(s: goodSource) + "}]}}"
+        let dir = lib.tmpDir(prefix: "uno-lsp-proof")
+        if (dir == "") {
+          io.eprint(message: "FAIL LSP proof frame temporary directory")
+          produce 2
+        } else {
+          let input = dir + "/proof.frame"
+          let written = hostFs.writeText(
+            file: input,
+            contents: lspFrame(body: init) + lspFrame(body: opened)
+              + lspFrame(body: hover2) + lspFrame(body: changedBad)
+              + lspFrame(body: hover3) + lspFrame(body: changedGood),
+          )
+          produce match written {
+            Err(error) => {
+              io.eprint(message: "FAIL LSP proof frame write: " + error.message)
+              produce 2
+            },
+            Ok(_) => {
+              let output = lspCommandOutput(
+                result: process.runLegacy(
+                  cmd: "sh",
+                  args: [
+                    "-c",
+                    "cat " + quote(s: input)
+                      + " | \"${UNO_TIMEOUT_BIN:-/opt/homebrew/bin/timeout}\" --kill-after=2s 60s "
+                      + quote(s: uno) + " lsp",
+                  ],
+                ),
+                operation: "gates.lsp.proof",
+              )
+              let good = lib.contains(s: output, needle: "\"id\":2,\"result\":{\"contents\"") == Yes
+                && lib.contains(s: output, needle: "\"id\":3,\"result\":{\"contents\"") == Yes
+                && lib.contains(s: output, needle: "E_PROOF") == Yes
+                && lib.contains(s: output, needle: "\"version\":3,\"diagnostics\":[]") == Yes
+              if (good) {
+                io.print(message: "PASS configured LSP proof diagnostics, retained goal, and repair")
+                produce 0
+              } else {
+                io.eprint(message: "FAIL LSP proof protocol output: " + output)
+                produce 1
+              }
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
 function jsonQuoted(s: String): String {
   return "\"" + jsonEscape(s: s, acc: "") + "\""
 }
@@ -3420,12 +3508,14 @@ export function validate(uno: String): Int {
     Gate(name: "zero_c_runtime", run: "zero_c_runtime"),
     Gate(name: "check_parity", run: "check_parity"),
     Gate(name: "formatter_golden", run: "formatter_golden"),
+    Gate(name: "compiler_proofs", run: "compiler_proofs"),
     Gate(name: "private_fields", run: "private_fields"),
     Gate(name: "closures", run: "closures"),
     Gate(name: "stdlib_posix", run: "stdlib_posix"),
     Gate(name: "posix_programs", run: "posix_programs"),
     Gate(name: "web_programs", run: "web_programs"),
     Gate(name: "lsp_smoke", run: "lsp_smoke"),
+    Gate(name: "lsp_proof_smoke", run: "lsp_proof_smoke"),
     Gate(name: "lsp_parity_pressure", run: "lsp_parity_pressure"),
     Gate(name: "recovery", run: "recovery"),
     Gate(name: "cross_target", run: "cross_target"),
@@ -3477,6 +3567,8 @@ function dispatchGate(name: String, uno: String): Int {
     return checkParity(uno: uno)
   } else if (name == "formatter_golden") {
     return formatterGolden(uno: uno)
+  } else if (name == "compiler_proofs") {
+    return compilerProofs(uno: uno)
   } else if (name == "private_fields") {
     return privateFields(uno: uno)
   } else if (name == "closures") {
@@ -3489,6 +3581,8 @@ function dispatchGate(name: String, uno: String): Int {
     return webPrograms(uno: uno)
   } else if (name == "lsp_smoke") {
     return lspSmoke(uno: uno)
+  } else if (name == "lsp_proof_smoke") {
+    return lspProofSmoke(uno: uno)
   } else if (name == "lsp_parity_pressure") {
     return lspParityClient(uno: uno)
   } else if (name == "recovery") {
@@ -3503,5 +3597,379 @@ function dispatchGate(name: String, uno: String): Int {
     return lexerPressure(uno: uno)
   } else {
     return 2
+  }
+}
+
+/// Exercise real `uno prove` through the production CLI. The first case is
+/// Uno's own helper laws; the remaining cases test proof acceptance and the
+/// negative space against actual source graphs.
+type ProofGateCase = ProofGateCase(
+  name: String,
+  entry: String,
+  laws: String,
+  proofs: String,
+  expectedExit: Int,
+  marker: String,
+)
+
+function compilerProofs(uno: String): Int {
+  let cases = compilerProofCases(uno: uno, target: "posix", cases: [
+    ProofGateCase(
+      name: "compiler helpers",
+      entry: "src/main.uno",
+      laws: "proofs/compiler.laws.uno",
+      proofs: "proofs/compiler.proofs.uno",
+      expectedExit: 0,
+      marker: "Uno source function laws proved: 4",
+    ),
+    ProofGateCase(
+      name: "production List wrappers",
+      entry: "src/main.uno",
+      laws: "proofs/list.laws.uno",
+      proofs: "proofs/list.proofs.uno",
+      expectedExit: 0,
+      marker: "Uno source function laws proved: 7",
+    ),
+    ProofGateCase(
+      name: "misnamed law declaration",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/misnamed-law-root.laws.uno",
+      proofs: "tests/proof/misnamed-law-root.proofs.uno",
+      expectedExit: 1,
+      marker: "law declarations require a *.laws.uno source file",
+    ),
+    ProofGateCase(
+      name: "misnamed proof declaration",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/mvp.laws.uno",
+      proofs: "tests/proof/misnamed-proof-root.proofs.uno",
+      expectedExit: 1,
+      marker: "proof declarations require a *.proofs.uno source file",
+    ),
+    ProofGateCase(
+      name: "MVP induction and congruence",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/mvp.laws.uno",
+      proofs: "tests/proof/mvp.proofs.uno",
+      expectedExit: 0,
+      marker: "Uno source function laws proved: 3",
+    ),
+    ProofGateCase(
+      name: "false law",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/false.laws.uno",
+      proofs: "tests/proof/false.proofs.uno",
+      expectedExit: 1,
+      marker: "definition reduction does not establish",
+    ),
+    ProofGateCase(
+      name: "missing proof",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/mvp.laws.uno",
+      proofs: "tests/proof/mvp-empty.proofs.uno",
+      expectedExit: 1,
+      marker: "missing proof for law",
+    ),
+    ProofGateCase(
+      name: "duplicate proof",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/mvp.laws.uno",
+      proofs: "tests/proof/mvp-duplicate.proofs.uno",
+      expectedExit: 1,
+      marker: "duplicate proof for",
+    ),
+    ProofGateCase(
+      name: "omitted law import",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/mvp.laws.uno",
+      proofs: "tests/proof/mvp-no-law-import.proofs.uno",
+      expectedExit: 1,
+      marker: "must directly import law root",
+    ),
+    ProofGateCase(
+      name: "empty law graph",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/mvp-empty.laws.uno",
+      proofs: "tests/proof/mvp-empty-law.proofs.uno",
+      expectedExit: 1,
+      marker: "law root import graph contains no laws",
+    ),
+    ProofGateCase(
+      name: "nondecreasing proof call",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/mvp.laws.uno",
+      proofs: "tests/proof/mvp-invalid.proofs.uno",
+      expectedExit: 1,
+      marker: "recursive proof call must pass a strict constructor subpart",
+    ),
+    ProofGateCase(
+      name: "bad calc step",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/mvp.laws.uno",
+      proofs: "tests/proof/mvp-bad-calc.proofs.uno",
+      expectedExit: 1,
+      marker: "calc definition step does not reduce",
+    ),
+    ProofGateCase(
+      name: "cyclic named lemmas",
+      entry: "tests/proof/mvp-app.uno",
+      laws: "tests/proof/cycle.laws.uno",
+      proofs: "tests/proof/cycle.proofs.uno",
+      expectedExit: 1,
+      marker: "cyclic named-lemma dependency",
+    ),
+    ProofGateCase(
+      name: "proof binder capture",
+      entry: "tests/proof/shadow-app.uno",
+      laws: "tests/proof/shadow.laws.uno",
+      proofs: "tests/proof/shadow.proofs.uno",
+      expectedExit: 1,
+      marker: "proof pattern binder shadows an existing value",
+    ),
+    ProofGateCase(
+      name: "nested recursive argument",
+      entry: "tests/proof/nested-entry.uno",
+      laws: "tests/proof/nested.laws.uno",
+      proofs: "tests/proof/nested.proofs.uno",
+      expectedExit: 1,
+      marker: "nested recursive call in argument",
+    ),
+    ProofGateCase(
+      name: "self-call hidden in List literal",
+      entry: "tests/proof/hidden-list-recursion-app.uno",
+      laws: "tests/proof/hidden-list-recursion.laws.uno",
+      proofs: "tests/proof/hidden-list-recursion.proofs.uno",
+      expectedExit: 1,
+      marker: "recursive call in `spin` is not a direct tail call",
+    ),
+    ProofGateCase(
+      name: "Float inside ADT equality",
+      entry: "tests/proof/float-app.uno",
+      laws: "tests/proof/float.laws.uno",
+      proofs: "tests/proof/float.proofs.uno",
+      expectedExit: 1,
+      marker: "field `value`: type `Float`",
+    ),
+    ProofGateCase(
+      name: "false head after List snoc",
+      entry: "src/main.uno",
+      laws: "tests/proof/false-snoc.laws.uno",
+      proofs: "tests/proof/false-snoc.proofs.uno",
+      expectedExit: 1,
+      marker: "definition reduction does not establish",
+    ),
+  ], fail: 0)
+  let naming = proofNamingChecks(uno: uno)
+  let erased = proofImportErasure(uno: uno)
+  let webOverride = proofWebOverrideRejects(uno: uno)
+  if (cases == 0 && naming == 0 && erased == 0 && webOverride == 0) {
+    return 0
+  } else {
+    return 1
+  }
+}
+
+function proofNamingChecks(uno: String): Int {
+  let lawCheck = proofNamingCheck(
+    uno: uno,
+    name: "imported misnamed law",
+    file: "tests/proof/misnamed-law-root.laws.uno",
+    marker: "law declarations require a *.laws.uno source file",
+  )
+  let proofCheck = proofNamingCheck(
+    uno: uno,
+    name: "imported misnamed proof",
+    file: "tests/proof/misnamed-proof-root.proofs.uno",
+    marker: "proof declarations require a *.proofs.uno source file",
+  )
+  if (lawCheck == 0 && proofCheck == 0) {
+    return 0
+  } else {
+    return 1
+  }
+}
+
+function proofNamingCheck(uno: String, name: String, file: String, marker: String): Int {
+  return match lib.runCaptureBounded(
+    cmd: uno,
+    args: ["check", file],
+    seconds: 90,
+  ) {
+    Err(error) => {
+      io.eprint(message: "FAIL proof naming gate " + name + " spawn: " + error.message)
+      produce 1
+    },
+    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+      process: child,
+      errors: errors,
+      operation: "gates.proofNamingCheck",
+    ),
+    Ok(RunResult(exitCode, stdout, stderr)) => {
+      let matches = exitCode == 1
+        && (lib.contains(s: stdout, needle: marker) == Yes
+          || lib.contains(s: stderr, needle: marker) == Yes)
+      if (matches) {
+        io.print(message: "PASS proof naming gate " + name)
+        produce 0
+      } else {
+        io.eprint(message: "FAIL proof naming gate " + name
+          + " exit=" + lib.intStr(n: exitCode)
+          + " stdout=" + stdout + " stderr=" + stderr)
+        produce 1
+      }
+    },
+  }
+}
+
+function proofWebOverrideRejects(uno: String): Int {
+  return compilerProofCases(uno: uno, target: "web", cases: [
+    ProofGateCase(
+      name: "web List source override",
+      entry: "tests/proof/list-web-entry.uno",
+      laws: "proofs/list.laws.uno",
+      proofs: "proofs/list.proofs.uno",
+      expectedExit: 1,
+      marker: "is replaced by a web target implementation",
+    ),
+    ProofGateCase(
+      name: "web whole-module option override",
+      entry: "tests/proof/web-module-override-app.uno",
+      laws: "tests/proof/web-module-override.laws.uno",
+      proofs: "tests/proof/web-module-override.proofs.uno",
+      expectedExit: 1,
+      marker: "option.uno#toBool` is replaced by a web runtime module",
+    ),
+  ], fail: 0)
+}
+
+function proofImportErasure(uno: String): Int {
+  let out = lib.tmpDir(prefix: "uno-proof-import-erasure")
+  if (string.length(of: out) == 0) {
+    io.eprint(message: "FAIL proof gate import erasure: cannot create output directory")
+    return 1
+  }
+  let built = lib.runExitBounded(
+    cmd: uno,
+    args: [
+      "build", "tests/proof/import-erasure/app.uno", "--target", "web",
+      "--out", out,
+    ],
+    seconds: 90,
+  )
+  if (built != 0) {
+    io.eprint(message: "FAIL proof gate import erasure: web build exit=" + lib.intStr(n: built))
+    return 1
+  }
+  return match hostFs.readText(file: out + "/app.mjs", maximumBytes: 1048576) {
+    Err(error) => {
+      io.eprint(message: "FAIL proof gate import erasure: " + error.message)
+      produce 1
+    },
+    Ok(source) => {
+      let correct = lib.contains(s: source, needle: "import { On } from \"./mvp-app.mjs\";") == Yes
+        && lib.contains(s: source, needle: "import * as runtimeApp from \"./mvp-app.mjs\";") == Yes
+        && lib.contains(s: source, needle: "import \"./mvp-app.mjs\";") == Yes
+        && lib.contains(s: source, needle: "import \"./app.laws.mjs\";") == Yes
+        && lib.contains(s: source, needle: "import \"./app.proofs.mjs\";") == Yes
+        && lib.contains(s: source, needle: "import \"./effect.mjs\";") == Yes
+        && lib.contains(s: source, needle: "proofOnly") == No
+        && lib.contains(s: source, needle: "import { Off") == No
+        && lib.contains(s: source, needle: "toggleTwice") == No
+      if (correct) {
+        produce proofImportErasureModules(out: out)
+      } else {
+        io.eprint(message: "FAIL proof gate web proof-only import bindings")
+        produce 1
+      }
+    },
+  }
+}
+
+function proofImportErasureModules(out: String): Int {
+  return match hostFs.readText(file: out + "/app.laws.mjs", maximumBytes: 1048576) {
+    Err(error) => {
+      io.eprint(message: "FAIL proof gate law module read: " + error.message)
+      produce 1
+    },
+    Ok(laws) => match hostFs.readText(file: out + "/app.proofs.mjs", maximumBytes: 1048576) {
+      Err(error) => {
+        io.eprint(message: "FAIL proof gate proof module read: " + error.message)
+        produce 1
+      },
+      Ok(proofs) => {
+        let correct = lib.contains(s: laws, needle: "import \"./mvp-app.mjs\";") == Yes
+          && lib.contains(s: laws, needle: "proofOnly") == No
+          && lib.contains(s: laws, needle: "toggleTwice") == No
+          && lib.contains(s: proofs, needle: "import \"./mvp-app.mjs\";") == Yes
+          && lib.contains(s: proofs, needle: "import \"./app.laws.mjs\";") == Yes
+          && lib.contains(s: proofs, needle: "toggleTwice") == No
+        if (correct) {
+          io.print(message: "PASS proof gate web import bindings erased; module edges retained")
+          produce 0
+        } else {
+          io.eprint(message: "FAIL proof gate web law/proof modules were not erased correctly")
+          produce 1
+        }
+      },
+    },
+  }
+}
+
+function compilerProofCases(
+  uno: String,
+  target: String,
+  cases: List<ProofGateCase>,
+  fail: Int,
+): Int {
+  return match cases {
+    [] => fail,
+    [case, ...rest] => match lib.runCaptureBounded(
+      cmd: uno,
+      args: [
+        "prove", "--entry", case.entry, "--target", target,
+        "--laws", case.laws, "--proofs", case.proofs,
+      ],
+      seconds: 90,
+    ) {
+      Err(error) => {
+        io.eprint(message: "FAIL proof gate " + case.name + " spawn: " + error.message)
+        produce compilerProofCases(uno: uno, target: target, cases: rest, fail: match fail + 1 {
+          Ok(next) => next,
+          Err(_) => fail,
+        })
+      },
+      Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
+        process: child,
+        errors: errors,
+        operation: "gates.compilerProofCases",
+      ),
+      Ok(RunResult(exitCode, stdout, stderr)) => {
+        let matches = exitCode == case.expectedExit
+          && (lib.contains(s: stdout, needle: case.marker) == Yes
+            || lib.contains(s: stderr, needle: case.marker) == Yes)
+          && (if (case.expectedExit == 0) {
+            produce lib.contains(s: stdout, needle: "trusted assumptions: 0") == Yes
+              && stderr == ""
+          } else {
+            produce true
+          })
+        if (matches) {
+          io.print(message: "PASS proof gate " + case.name)
+        } else {
+          io.eprint(message: "FAIL proof gate " + case.name
+            + " exit=" + lib.intStr(n: exitCode)
+            + " stdout=" + stdout + " stderr=" + stderr)
+        }
+        produce compilerProofCases(
+          uno: uno,
+          target: target,
+          cases: rest,
+          fail: if (matches) { produce fail } else { produce match fail + 1 {
+            Ok(next) => next,
+            Err(_) => fail,
+          } },
+        )
+      },
+    },
   }
 }

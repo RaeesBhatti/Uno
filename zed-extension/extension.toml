@@ -17,8 +17,8 @@ language = "Uno"
 # ignored snapshot repository containing the current generated grammar sources,
 # then pins its exact revision for Install Dev Extension.
 [grammars.uno]
-repository = "file:///Users/raeesbhatti/Projects/Uno/zed-extension/grammars/uno-src"
-rev = "651223219f1b6dbb6dc741ba6f9ad8fcadfab03b"
+repository = "file:///Users/raeesbhatti/conductor/workspaces/Uno/chiang-mai/zed-extension/grammars/uno-src"
+rev = "f0fac2473476d0ef92ea2985adff1b5e7a51c934"
 
 # Future publish (remote grammar once tree-sitter-uno is published):
 # [grammars.uno]

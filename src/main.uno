@@ -1,6 +1,6 @@
 // Self-hosted Uno compiler — CLI entry.
 //
-// Subcommands: check | fmt | build | run | lsp | help | version
+// Subcommands: check | fmt | build | prove | run | lsp | help | version
 //
 // Script mode (POSIX shebang):
 //   #!/usr/bin/env uno
@@ -22,7 +22,25 @@ import "file:./host_fs.uno" as hostFs
 import "file:./util.uno" as util
 import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./pipeline.uno" as pipeline
-import { type LspState, type BuildTarget, Posix, Web } from "file:./pipeline.uno"
+import { type LspSession, type BuildTarget, Posix, Web } from "file:./pipeline.uno"
+
+type ProveRequest = ProveRequest(
+  entryPath: String,
+  target: BuildTarget,
+  lawPath: String,
+  proofPath: String,
+)
+
+type ProveOptions = ProveOptions(
+  entryPath: Option<String>,
+  target: Option<BuildTarget>,
+  lawPath: Option<String>,
+  proofPath: Option<String>,
+)
+
+type ProveArgumentResult =
+  | ProveArgumentsParsed(request: ProveRequest)
+  | ProveArgumentsRejected(message: String)
 
 export function main(): Int {
   let argv = env.args(unused: 0)
@@ -48,10 +66,11 @@ function printUsage(seed: Int): Int {
   if (seed != 0) {
     io.eprint(message: "printUsage expects the explicit unit sentinel 0")
   }
-  io.eprint(message: "usage: uno <check|fmt|build|run|lsp|help|version> ...")
+  io.eprint(message: "usage: uno <check|fmt|build|prove|run|lsp|help|version> ...")
   io.eprint(message: "  check <file.uno>...              typecheck module graph")
   io.eprint(message: "  fmt [--check] <file.uno>...      format (or check formatting)")
   io.eprint(message: "  build <file.uno> [--out dir] [--target posix|web]")
+  io.eprint(message: "  prove --entry file.uno --target posix|web --laws file.laws.uno --proofs file.proofs.uno")
   io.eprint(message: "  run <file.uno> [args...]         check, compile POSIX, exec (shebang)")
   io.eprint(message: "  lsp                              Language Server (stdio)")
   io.eprint(message: "  help | version                   about this compiler")
@@ -69,6 +88,8 @@ function dispatch(cmd: String, args: List<String>): Int {
     return cmdFmt(args: args)
   } else if (cmd == "build") {
     return cmdBuild(args: args)
+  } else if (cmd == "prove") {
+    return cmdProve(args: args)
   } else if (cmd == "run") {
     return cmdRun(args: args)
   } else if (cmd == "lsp") {
@@ -388,6 +409,126 @@ function cmdBuild(args: List<String>): Int {
   }
 }
 
+function cmdProve(args: List<String>): Int {
+  return match parseProveArgs(args: args, options: ProveOptions(
+    entryPath: None,
+    target: None,
+    lawPath: None,
+    proofPath: None,
+  )) {
+    ProveArgumentsRejected(message) => {
+      io.eprint(message: "error: " + message)
+      io.eprint(message: "usage: uno prove --entry file.uno --target posix|web --laws file.laws.uno --proofs file.proofs.uno")
+      produce 2
+    },
+    ProveArgumentsParsed(request) => pipeline.provePath(
+      entryPath: request.entryPath,
+      target: request.target,
+      lawsPath: request.lawPath,
+      proofsPath: request.proofPath,
+    ),
+  }
+}
+
+function parseProveArgs(args: List<String>, options: ProveOptions): ProveArgumentResult {
+  return match args {
+    [] => finishProveArgs(options: options),
+    [flag] => ProveArgumentsRejected(message: "missing value for `" + flag + "`"),
+    [flag, value, ...rest] => if (value == "") {
+      produce ProveArgumentsRejected(message: "empty value for `" + flag + "` is not allowed")
+    } else if (flag == "--entry") {
+      produce match options.entryPath {
+        Some(_) => ProveArgumentsRejected(message: "duplicate `--entry`"),
+        None => parseProveArgs(
+          args: rest,
+          options: ProveOptions(
+            entryPath: Some(value),
+            target: options.target,
+            lawPath: options.lawPath,
+            proofPath: options.proofPath,
+          ),
+        ),
+      }
+    } else if (flag == "--target") {
+      produce match options.target {
+        Some(_) => ProveArgumentsRejected(message: "duplicate `--target`"),
+        None => if (value == "posix") {
+          produce parseProveArgs(
+            args: rest,
+            options: ProveOptions(
+              entryPath: options.entryPath,
+              target: Some(Posix),
+              lawPath: options.lawPath,
+              proofPath: options.proofPath,
+            ),
+          )
+        } else if (value == "web") {
+          produce parseProveArgs(
+            args: rest,
+            options: ProveOptions(
+              entryPath: options.entryPath,
+              target: Some(Web),
+              lawPath: options.lawPath,
+              proofPath: options.proofPath,
+            ),
+          )
+        } else {
+          produce ProveArgumentsRejected(message: "unknown prove target `" + value + "` (expected posix or web)")
+        },
+      }
+    } else if (flag == "--laws") {
+      produce match options.lawPath {
+        Some(_) => ProveArgumentsRejected(message: "duplicate `--laws`"),
+        None => parseProveArgs(
+          args: rest,
+          options: ProveOptions(
+            entryPath: options.entryPath,
+            target: options.target,
+            lawPath: Some(value),
+            proofPath: options.proofPath,
+          ),
+        ),
+      }
+    } else if (flag == "--proofs") {
+      produce match options.proofPath {
+        Some(_) => ProveArgumentsRejected(message: "duplicate `--proofs`"),
+        None => parseProveArgs(
+          args: rest,
+          options: ProveOptions(
+            entryPath: options.entryPath,
+            target: options.target,
+            lawPath: options.lawPath,
+            proofPath: Some(value),
+          ),
+        ),
+      }
+    } else {
+      produce ProveArgumentsRejected(message: "unknown prove option `" + flag + "`")
+    },
+  }
+}
+
+function finishProveArgs(options: ProveOptions): ProveArgumentResult {
+  return match options.entryPath {
+    None => ProveArgumentsRejected(message: "missing required `--entry`"),
+    Some(entryPath) => match options.target {
+      None => ProveArgumentsRejected(message: "missing required `--target`"),
+      Some(target) => match options.lawPath {
+        None => ProveArgumentsRejected(message: "missing required `--laws`"),
+        Some(lawPath) => match options.proofPath {
+          None => ProveArgumentsRejected(message: "missing required `--proofs`"),
+          Some(proofPath) => ProveArgumentsParsed(request: ProveRequest(
+            entryPath: entryPath,
+            target: target,
+            lawPath: lawPath,
+            proofPath: proofPath,
+          )),
+        },
+      },
+    },
+  }
+}
+
 function precheckBuildFiles(files: List<String>): Int {
   return match files {
     [] => 0,
@@ -429,21 +570,21 @@ function buildFiles(
 function cmdLsp(seed: Int): Int {
   // Long-running LSP: under `uno lsp`, the Uno POSIX input module returns one
   // bounded Content-Length frame per call. Loop until exit / EOF.
-  return lspLoop(seed: seed, state: pipeline.lspInitialState(seed: seed))
+  return lspLoop(seed: seed, session: pipeline.lspSessionInitialState(seed: seed))
 }
 
-function lspLoop(seed: Int, state: LspState): Int {
+function lspLoop(seed: Int, session: LspSession): Int {
   return match io.readLspMessage(unused: seed) {
     Err(_) => 0,
     Ok(body) => {
-      let step = pipeline.lspStateStep(body: body, seed: seed, state: state)
+      let step = pipeline.lspSessionStep(body: body, seed: seed, session: session)
       let writeCode = lspWriteReply(reply: step.reply)
       if (writeCode != 0) {
         produce writeCode
       } else if (step.done == Yes) {
         produce 0
       } else {
-        produce lspLoop(seed: seed, state: step.state)
+        produce lspLoop(seed: seed, session: step.session)
       }
     },
   }

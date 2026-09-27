@@ -13,6 +13,7 @@ import {
   JsonArray,
   JsonBool,
   JsonInt,
+  JsonNull,
   JsonObject,
   JsonString,
 } from "uno:json_value"
@@ -48,11 +49,30 @@ import "file:./lexer.uno" as lexer
 import "file:./parser.uno" as parser
 import "file:./check.uno" as check
 import { type ImportedFunction } from "file:./check.uno"
+import "file:./prove.uno" as prove
+import {
+  ProofPosix,
+  ProofWeb,
+  type ProofReport,
+  type ProofFeedback,
+  type ProofBindingFeedback,
+  type ProofDiagnostic,
+  type ProofEqualityFeedback,
+  ProofReport,
+  ProofGoal,
+  ProofFailure,
+  ProofDiagnostic,
+} from "file:./prove.uno"
 import "file:./fmt.uno" as fmt
 import "file:./emit_js.uno" as emitJs
 import "file:./emit_llvm.uno" as emitLlvm
 import "file:./modules.uno" as modules
-import { type LoadedModule, LoadedModule } from "file:./modules.uno"
+import {
+  type LoadedModule,
+  LoadedModule,
+  type SourceOverlay,
+  SourceOverlay,
+} from "file:./modules.uno"
 import "file:./ast.uno" as ast
 import {
   type Module,
@@ -78,6 +98,8 @@ import {
   ExternWeb,
   ExternPosix,
   DTest,
+  DLaw,
+  DProof,
   EInt,
   EFloat,
   EBool,
@@ -167,6 +189,15 @@ export function checkSource(path: String, source: String): CheckReport {
         diagnostics: parsed.diagnostics,
       )
     } else {
+      let placement = check.proofFileDiagnostics(path: path, module: parsed.module)
+      if (match placement { [] => false, _ => true }) {
+        return CheckReport(
+          report: diag.renderAll(path: path, source: source, diags: placement),
+          tokenCount: n,
+          module: Some(parsed.module),
+          diagnostics: placement,
+        )
+      }
       let checked = check.checkModule(module: parsed.module)
       if (match list.length(of: checked.diagnostics) {
         Ok(v) => v > 0,
@@ -219,6 +250,132 @@ export function checkPath(path: String): CheckReport {
       },
       diagnostics: [],
     )
+  }
+}
+
+/// Verify laws against the exact source graph selected by a build target.
+/// The law root remains authoritative even when the proof root omits imports.
+export function provePath(
+  entryPath: String,
+  target: BuildTarget,
+  lawsPath: String,
+  proofsPath: String,
+): Int {
+  let canonicalEntry = modules.canonicalRootPath(path: entryPath)
+  let canonicalLaws = modules.canonicalRootPath(path: lawsPath)
+  let canonicalProofs = modules.canonicalRootPath(path: proofsPath)
+  return match canonicalEntry {
+    Err(error) => {
+      io.eprint(message: "uno prove: cannot resolve entry root `" + entryPath + "`: " + error.message)
+      produce 2
+    },
+    Ok(entryRoot) => match canonicalLaws {
+      Err(error) => {
+        io.eprint(message: "uno prove: cannot resolve law root `" + lawsPath + "`: " + error.message)
+        produce 2
+      },
+      Ok(lawRoot) => match canonicalProofs {
+        Err(error) => {
+          io.eprint(message: "uno prove: cannot resolve proof root `" + proofsPath + "`: " + error.message)
+          produce 2
+        },
+        Ok(proofRoot) => proveCanonicalRoots(
+          entryRoot: entryRoot,
+          target: target,
+          lawRoot: lawRoot,
+          proofRoot: proofRoot,
+        ),
+      },
+    },
+  }
+}
+
+function proveCanonicalRoots(
+  entryRoot: String,
+  target: BuildTarget,
+  lawRoot: String,
+  proofRoot: String,
+): Int {
+  let entryGraph = match target {
+    Posix => modules.loadGraphForPosixEmitChecked(entryPath: entryRoot),
+    Web => modules.loadGraphForEmitChecked(entryPath: entryRoot),
+  }
+  let lawGraph = modules.loadGraph(entryPath: lawRoot)
+  let proofGraph = modules.loadGraph(entryPath: proofRoot)
+  let entryLoadCode = reportProveGraph(label: "entry", diagnostics: entryGraph.diagnostics)
+  let lawLoadCode = reportProveGraph(label: "law", diagnostics: lawGraph.diagnostics)
+  let proofLoadCode = reportProveGraph(label: "proof", diagnostics: proofGraph.diagnostics)
+  let loadCode = if (entryLoadCode == 2 || lawLoadCode == 2 || proofLoadCode == 2) {
+    produce 2
+  } else if (entryLoadCode == 1 || lawLoadCode == 1 || proofLoadCode == 1) {
+    produce 1
+  } else {
+    produce 0
+  }
+  if (loadCode != 0) {
+    return loadCode
+  } else if (targetGraphHasForbiddenImport(mods: entryGraph.modules, target: target) == Yes) {
+    return match target {
+      Posix => {
+        io.eprint(message: "error: posix target cannot import web: modules")
+        produce 1
+      },
+      Web => {
+        io.eprint(message: "error: web target cannot import posix: modules")
+        produce 1
+      },
+    }
+  } else {
+    let result = prove.prove(
+      backend: match target {
+        Posix => ProofPosix,
+        Web => ProofWeb,
+      },
+      entryRoot: entryRoot,
+      entryModules: entryGraph.modules,
+      lawModules: lawGraph.modules,
+      proofModules: proofGraph.modules,
+      lawRoot: lawRoot,
+      proofRoot: proofRoot,
+    )
+    return if (result.report != "") {
+      io.eprint(message: result.report)
+      produce 1
+    } else {
+      io.print(message: "Uno source function laws proved: "
+        + util.intToString(n: result.proved)
+        + " (conditional on successful module initialization; trusted assumptions: 0)")
+      produce 0
+    }
+  }
+}
+
+function reportProveGraph(label: String, diagnostics: List<String>): Int {
+  return match diagnostics {
+    [] => 0,
+    [_, ..._] => {
+      io.eprint(message: "uno prove: " + label + " graph could not be loaded/checked")
+      io.eprint(message: util.join(parts: diagnostics, sep: "\n"))
+      produce if (graphHasIoFailure(diagnostics: diagnostics) == Yes) {
+        produce 2
+      } else {
+        produce 1
+      }
+    },
+  }
+}
+
+function graphHasIoFailure(diagnostics: List<String>): Pred {
+  return match diagnostics {
+    [] => No,
+    [message, ...rest] => if (
+      util.contains(s: message, needle: "error[E0502]: module not found: `file:") == Yes
+      || util.contains(s: message, needle: "error: cannot inspect ") == Yes
+    ) {
+      produce Yes
+    } else {
+      produce graphHasIoFailure(diagnostics: rest)
+    },
   }
 }
 
@@ -367,10 +524,7 @@ function buildPathOpts(
         )
         return 2
       } else {
-        let forbidden = match target {
-          Posix => graphImportsScheme(mods: graph.modules, scheme: "web:"),
-          Web => graphImportsScheme(mods: graph.modules, scheme: "posix:"),
-        }
+        let forbidden = targetGraphHasForbiddenImport(mods: graph.modules, target: target)
         if (forbidden == Yes) {
           return match target {
             Posix => {
@@ -458,6 +612,13 @@ function graphImportsScheme(mods: List<LoadedModule>, scheme: String): Pred {
     } else {
       produce graphImportsScheme(mods: rest, scheme: scheme)
     },
+  }
+}
+
+function targetGraphHasForbiddenImport(mods: List<LoadedModule>, target: BuildTarget): Pred {
+  return match target {
+    Posix => graphImportsScheme(mods: mods, scheme: "web:"),
+    Web => graphImportsScheme(mods: mods, scheme: "posix:"),
   }
 }
 
@@ -1612,6 +1773,454 @@ export type LspState =
 
 export type LspStateStep = LspStateStep(reply: String, done: Pred, state: LspState)
 
+type LspProofConfig = LspProofConfig(
+  entryRoot: String,
+  target: BuildTarget,
+  lawRoot: String,
+  proofRoot: String,
+)
+
+type LspProofGraphDiagnostic = LspProofGraphDiagnostic(path: String, message: String)
+
+type LspProofAnalysis =
+  | ProofUnavailable(diagnostics: List<LspProofGraphDiagnostic>)
+  | ProofChecked(report: ProofReport)
+
+type LspProofSettings =
+  | LspProofSettingsAbsent
+  | LspProofSettingsInvalid(message: String)
+  | LspProofSettingsConfigured(config: LspProofConfig)
+
+/// One immutable LSP session owns the selected proof graph configuration,
+/// open-document snapshot, and analysis computed for that exact snapshot.
+export type LspSession =
+  | LspProofDisabled(state: LspState)
+  | LspProofConfigured(
+      config: LspProofConfig,
+      state: LspState,
+      analysis: LspProofAnalysis,
+    )
+
+export type LspSessionStep = LspSessionStep(
+  reply: String,
+  done: Pred,
+  session: LspSession,
+)
+
+export function lspSessionInitialState(seed: Int): LspSession {
+  return LspProofDisabled(state: lspInitialState(seed: seed))
+}
+
+export function lspSessionStep(body: String, seed: Int, session: LspSession): LspSessionStep {
+  let jsonText = if (util.startsWith(s: body, prefix: "Content-Length:") == Yes) {
+    produce afterHeaders(s: body)
+  } else {
+    produce body
+  }
+  return match jsonWire.parse(source: jsonText) {
+    Err(_) => lspSessionOrdinaryStep(body: body, seed: seed, session: session),
+    Ok(root) => lspSessionDispatch(
+      root: root,
+      jsonText: jsonText,
+      body: body,
+      seed: seed,
+      session: session,
+    ),
+  }
+}
+
+function lspSessionOrdinaryStep(body: String, seed: Int, session: LspSession): LspSessionStep {
+  return match session {
+    LspProofDisabled(state) => {
+      let step = lspStateStep(body: body, seed: seed, state: state)
+      produce LspSessionStep(
+        reply: step.reply,
+        done: step.done,
+        session: LspProofDisabled(state: step.state),
+      )
+    },
+    LspProofConfigured(config, state, analysis) => {
+      let step = lspStateStep(body: body, seed: seed, state: state)
+      produce LspSessionStep(
+        reply: step.reply,
+        done: step.done,
+        session: LspProofConfigured(
+          config: config,
+          state: step.state,
+          analysis: analysis,
+        ),
+      )
+    },
+  }
+}
+
+function lspSessionDispatch(
+  root: Value,
+  jsonText: String,
+  body: String,
+  seed: Int,
+  session: LspSession,
+): LspSessionStep {
+  let method = jsonStringAt(root: root, path: ["method"])
+  return if (method == "initialize") {
+    produce lspSessionInitialize(root: root, body: body, seed: seed, session: session)
+  } else {
+    produce match session {
+      LspProofDisabled(state) => {
+        let step = lspStateStep(body: body, seed: seed, state: state)
+        produce LspSessionStep(
+          reply: step.reply,
+          done: step.done,
+          session: LspProofDisabled(state: step.state),
+        )
+      },
+      LspProofConfigured(config, state, analysis) => if (method == "textDocument/didOpen"
+        || method == "textDocument/didChange"
+        || method == "textDocument/didClose") {
+        produce lspSessionDocumentMutation(
+          root: root,
+          method: method,
+          body: body,
+          seed: seed,
+          config: config,
+          state: state,
+        )
+      } else if (method == "textDocument/hover") {
+        let step = lspStateStep(body: body, seed: seed, state: state)
+        produce LspSessionStep(
+          reply: match lspProofGoalHover(
+            json: jsonText,
+            state: state,
+            analysis: analysis,
+          ) {
+            None => step.reply,
+            Some(reply) => reply,
+          },
+          done: step.done,
+          session: LspProofConfigured(
+            config: config,
+            state: step.state,
+            analysis: analysis,
+          ),
+        )
+      } else {
+        let step = lspStateStep(body: body, seed: seed, state: state)
+        produce LspSessionStep(
+          reply: step.reply,
+          done: step.done,
+          session: LspProofConfigured(
+            config: config,
+            state: step.state,
+            analysis: analysis,
+          ),
+        )
+      },
+    }
+  }
+}
+
+function lspSessionInitialize(
+  root: Value,
+  body: String,
+  seed: Int,
+  session: LspSession,
+): LspSessionStep {
+  return match lspProofSettings(root: root) {
+    LspProofSettingsAbsent => {
+      let step = lspStateStep(body: body, seed: seed, state: lspSessionDocuments(session: session))
+      produce LspSessionStep(
+        reply: step.reply,
+        done: step.done,
+        session: LspProofDisabled(state: step.state),
+      )
+    },
+    LspProofSettingsInvalid(message) => LspSessionStep(
+      reply: frame(body: lspInvalidParamsBody(id: jsonId(root: root), message: message)),
+      done: No,
+      session: LspProofDisabled(state: lspSessionDocuments(session: session)),
+    ),
+    LspProofSettingsConfigured(config) => {
+      let step = lspStateStep(
+        body: body,
+        seed: seed,
+        state: lspSessionDocuments(session: session),
+      )
+      let analysis = lspProofAnalysis(config: config, state: step.state)
+      produce LspSessionStep(
+        reply: step.reply,
+        done: step.done,
+        session: LspProofConfigured(
+          config: config,
+          state: step.state,
+          analysis: analysis,
+        ),
+      )
+    },
+  }
+}
+
+function lspSessionDocuments(session: LspSession): LspState {
+  return match session {
+    LspProofDisabled(state) => state,
+    LspProofConfigured(config: _, state: state, analysis: _) => state,
+  }
+}
+
+function lspInvalidParamsBody(id: String, message: String): String {
+  return "{\"jsonrpc\":\"2.0\",\"id\":" + id
+    + ",\"error\":{\"code\":-32602,\"message\":"
+    + jsonStringLiteral(s: message) + "}}"
+}
+
+function lspProofSettings(root: Value): LspProofSettings {
+  return match jsonAt(root: root, path: ["params", "initializationOptions"]) {
+    None => LspProofSettingsAbsent,
+    Some(JsonNull) => LspProofSettingsAbsent,
+    Some(JsonObject(options)) => match dict.get(dict: options, key: "unoProof") {
+      None => LspProofSettingsAbsent,
+      Some(JsonObject(_)) => match lspProofStringFields(root: root) {
+        None => LspProofSettingsInvalid(
+          message: "initializationOptions.unoProof requires non-empty string fields entry, target, laws, and proofs",
+        ),
+        Some(fields) => lspCanonicalProofConfig(
+          entryPath: fields.entry,
+          targetName: fields.target,
+          lawPath: fields.laws,
+          proofPath: fields.proofs,
+        ),
+      },
+      Some(_) => LspProofSettingsInvalid(
+        message: "initializationOptions.unoProof must be an object with entry, target, laws, and proofs",
+      ),
+    },
+    Some(_) => LspProofSettingsInvalid(
+      message: "initialize.params.initializationOptions must be an object",
+    ),
+  }
+}
+
+type LspProofStringFields = LspProofStringFields(
+  entry: String,
+  target: String,
+  laws: String,
+  proofs: String,
+)
+
+function lspProofStringFields(root: Value): Option<LspProofStringFields> {
+  return match jsonAt(root: root, path: ["params", "initializationOptions", "unoProof", "entry"]) {
+    Some(JsonString(entry)) => match jsonAt(root: root, path: ["params", "initializationOptions", "unoProof", "target"]) {
+      Some(JsonString(target)) => match jsonAt(root: root, path: ["params", "initializationOptions", "unoProof", "laws"]) {
+        Some(JsonString(laws)) => match jsonAt(root: root, path: ["params", "initializationOptions", "unoProof", "proofs"]) {
+          Some(JsonString(proofs)) => if (entry != "" && target != "" && laws != "" && proofs != "") {
+            produce Some(LspProofStringFields(entry: entry, target: target, laws: laws, proofs: proofs))
+          } else {
+            produce None
+          },
+          _ => None,
+        },
+        _ => None,
+      },
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
+function lspCanonicalProofConfig(
+  entryPath: String,
+  targetName: String,
+  lawPath: String,
+  proofPath: String,
+): LspProofSettings {
+  let target = match targetName {
+    "posix" => Some(Posix),
+    "web" => Some(Web),
+    _ => None,
+  }
+  return match target {
+    None => LspProofSettingsInvalid(message: "initializationOptions.unoProof.target must be `posix` or `web`"),
+    Some(selectedTarget) => match modules.canonicalRootPath(path: entryPath) {
+      Err(error) => LspProofSettingsInvalid(message: "invalid unoProof entry path: " + error.message),
+      Ok(entryRoot) => match modules.canonicalRootPath(path: lawPath) {
+        Err(error) => LspProofSettingsInvalid(message: "invalid unoProof law path: " + error.message),
+        Ok(lawRoot) => match modules.canonicalRootPath(path: proofPath) {
+          Err(error) => LspProofSettingsInvalid(message: "invalid unoProof proof path: " + error.message),
+          Ok(proofRoot) => LspProofSettingsConfigured(config: LspProofConfig(
+            entryRoot: entryRoot,
+            target: selectedTarget,
+            lawRoot: lawRoot,
+            proofRoot: proofRoot,
+          )),
+        },
+      },
+    },
+  }
+}
+
+function lspSessionDocumentMutation(
+  root: Value,
+  method: String,
+  body: String,
+  seed: Int,
+  config: LspProofConfig,
+  state: LspState,
+): LspSessionStep {
+  let step = lspStateStep(body: body, seed: seed, state: state)
+  let analysis = lspProofAnalysis(config: config, state: step.state)
+  let uri = jsonStringAt(root: root, path: ["params", "textDocument", "uri"])
+  let reply = if (method == "textDocument/didClose") {
+    produce frame(body: lspClearedDiagnostics(uri: uri))
+      + lspPublishWorkspaceWithProof(
+        state: step.state,
+        workspace: step.state,
+        skipUri: uri,
+        config: config,
+        analysis: analysis,
+        acc: "",
+      )
+  } else {
+    produce frame(body: lspPublishWithProof(
+      uri: uri,
+      state: step.state,
+      config: config,
+      analysis: analysis,
+    ))
+      + lspPublishWorkspaceWithProof(
+        state: step.state,
+        workspace: step.state,
+        skipUri: uri,
+        config: config,
+        analysis: analysis,
+        acc: "",
+      )
+  }
+  return LspSessionStep(
+    reply: reply,
+    done: step.done,
+    session: LspProofConfigured(config: config, state: step.state, analysis: analysis),
+  )
+}
+
+function lspProofAnalysis(config: LspProofConfig, state: LspState): LspProofAnalysis {
+  let overlays = lspSourceOverlays(state: state, acc: [])
+  let entryGraph = match config.target {
+    Posix => modules.loadGraphForPosixEmitCheckedWithOverlays(
+      entryPath: config.entryRoot,
+      overlays: overlays,
+    ),
+    Web => modules.loadGraphForEmitCheckedWithOverlays(
+      entryPath: config.entryRoot,
+      overlays: overlays,
+    ),
+  }
+  return match entryGraph.diagnostics {
+    [_, ..._] => ProofUnavailable(diagnostics: lspGraphFailure(
+      path: config.entryRoot,
+      label: "entry",
+      diagnostics: entryGraph.diagnostics,
+    )),
+    [] => if (targetGraphHasForbiddenImport(mods: entryGraph.modules, target: config.target) == Yes) {
+      produce ProofUnavailable(diagnostics: [LspProofGraphDiagnostic(
+        path: config.entryRoot,
+        message: match config.target {
+          Posix => "error: posix target cannot import web: modules",
+          Web => "error: web target cannot import posix: modules",
+        },
+      )])
+    } else {
+      produce lspProofLawGraph(
+        config: config,
+        overlays: overlays,
+        entryModules: entryGraph.modules,
+      )
+    },
+  }
+}
+
+function lspProofLawGraph(
+  config: LspProofConfig,
+  overlays: List<SourceOverlay>,
+  entryModules: List<LoadedModule>,
+): LspProofAnalysis {
+  let lawGraph = modules.loadGraphWithOverlays(
+    entryPath: config.lawRoot,
+    overlays: overlays,
+  )
+  return match lawGraph.diagnostics {
+    [_, ..._] => ProofUnavailable(diagnostics: lspGraphFailure(
+      path: config.lawRoot,
+      label: "law",
+      diagnostics: lawGraph.diagnostics,
+    )),
+    [] => produce lspProofProofGraph(
+      config: config,
+      overlays: overlays,
+      entryModules: entryModules,
+      lawModules: lawGraph.modules,
+    ),
+  }
+}
+
+function lspProofProofGraph(
+  config: LspProofConfig,
+  overlays: List<SourceOverlay>,
+  entryModules: List<LoadedModule>,
+  lawModules: List<LoadedModule>,
+): LspProofAnalysis {
+  let proofGraph = modules.loadGraphWithOverlays(
+    entryPath: config.proofRoot,
+    overlays: overlays,
+  )
+  return match proofGraph.diagnostics {
+    [_, ..._] => ProofUnavailable(diagnostics: lspGraphFailure(
+      path: config.proofRoot,
+      label: "proof",
+      diagnostics: proofGraph.diagnostics,
+    )),
+    [] => ProofChecked(report: prove.prove(
+      backend: match config.target {
+        Posix => ProofPosix,
+        Web => ProofWeb,
+      },
+      entryModules: entryModules,
+      lawModules: lawModules,
+      proofModules: proofGraph.modules,
+      lawRoot: config.lawRoot,
+      proofRoot: config.proofRoot,
+      entryRoot: config.entryRoot,
+    )),
+  }
+}
+
+function lspSourceOverlays(state: LspState, acc: List<SourceOverlay>): List<SourceOverlay> {
+  return match state {
+    LspEmpty => acc,
+    LspDocument(uri: uri, text: text, version: _, analysis: _, rest: rest) => {
+      let path = uriToPath(uri: uri)
+      produce lspSourceOverlays(
+        state: rest,
+        acc: if (path == "") {
+          produce acc
+        } else {
+          produce list.prepend(item: SourceOverlay(path: path, source: text), onto: acc)
+        },
+      )
+    },
+  }
+}
+
+function lspGraphFailure(
+  path: String,
+  label: String,
+  diagnostics: List<String>,
+): List<LspProofGraphDiagnostic> {
+  return [LspProofGraphDiagnostic(
+    path: path,
+    message: "uno prove: " + label + " graph could not be loaded/checked\n"
+      + util.join(parts: diagnostics, sep: "\n"),
+  )]
+}
+
 export function lspInitialState(seed: Int): LspState {
   if (seed < 0) { return LspEmpty } else { return LspEmpty }
 }
@@ -2112,6 +2721,17 @@ function lspDeclSymbols(decls: List<Decl>, source: String, acc: String): String 
           ),
         DTest(name: name, body: _, span: span) =>
           lspSymbolJson(name: "test \"" + name + "\"", kind: 6, span: span, source: source),
+        DLaw(name: name, params: _, claim: _, exported: _, span: span) =>
+          lspSymbolJson(name: "law " + name, kind: 12, span: span, source: source),
+        DProof(target: target, params: _, body: _, span: span) => lspSymbolJson(
+          name: "proof " + match target.module {
+            None => target.name,
+            Some(module) => module + "." + target.name,
+          },
+          kind: 12,
+          span: span,
+          source: source,
+        ),
         DExtern(path: _, fns: _, span: _) => "",
         DExternTarget(path: _, target: _, body: _, span: _) => "",
       }
@@ -2226,6 +2846,161 @@ function lspRangeJson(source: String, start: Int, end: Int): String {
 }
 
 type LspDecl = LspDecl(name: String, detail: String, span: Span)
+
+type LspProofGoalDisplay = LspProofGoalDisplay(
+  span: Span,
+  lawLabel: String,
+  hypotheses: List<ProofBindingFeedback>,
+  expected: ProofEqualityFeedback,
+)
+
+function lspProofGoalHover(
+  json: String,
+  state: LspState,
+  analysis: LspProofAnalysis,
+): Option<String> {
+  let uri = extractJsonString(json: json, key: "uri")
+  let source = lspSourceForJson(json: json, state: state)
+  let offset = lspSourceOffset(
+    source: source,
+    wantedLine: extractJsonInt(json: json, key: "line"),
+    wantedCharacter: extractJsonInt(json: json, key: "character"),
+  )
+  return match lspCanonicalDocumentPath(uri: uri) {
+    None => None,
+    Some(path) => match analysis {
+      ProofUnavailable(_) => None,
+      ProofChecked(report) => match lspFindProofFeedbackAt(
+        feedback: report.feedback,
+        path: path,
+        offset: offset,
+        best: None,
+      ) {
+        None => None,
+        Some(feedback) => match lspProofGoalDisplay(feedback: feedback) {
+          None => None,
+          Some(goal) => Some(frame(body: lspProofGoalHoverBody(
+            id: extractJsonId(json: json),
+            source: source,
+            goal: goal,
+          ))),
+        },
+      },
+    },
+  }
+}
+
+function lspFindProofFeedbackAt(
+  feedback: List<ProofFeedback>,
+  path: String,
+  offset: Int,
+  best: Option<ProofFeedback>,
+): Option<ProofFeedback> {
+  return match feedback {
+    [] => best,
+    [item, ...rest] => {
+      let nextBest = match lspProofGoalDisplay(feedback: item) {
+        None => best,
+        Some(goal) => if (goal.span.start <= offset && offset <= goal.span.end
+          && lspFeedbackPath(feedback: item) == path) {
+          produce match best {
+            None => Some(item),
+            Some(previous) => if (lspSpanSize(span: goal.span)
+              < lspSpanSize(span: lspFeedbackSpan(feedback: previous))) {
+              produce Some(item)
+            } else {
+              produce best
+            },
+          }
+        } else {
+          produce best
+        },
+      }
+      produce lspFindProofFeedbackAt(
+        feedback: rest,
+        path: path,
+        offset: offset,
+        best: nextBest,
+      )
+    },
+  }
+}
+
+function lspProofGoalDisplay(feedback: ProofFeedback): Option<LspProofGoalDisplay> {
+  return match feedback {
+    ProofGoal(
+      sourcePath: _,
+      span: span,
+      lawPath: lawPath,
+      lawName: lawName,
+      hypotheses: hypotheses,
+      expected: expected,
+    ) => Some(LspProofGoalDisplay(
+      span: span,
+      lawLabel: lawPath + "#" + lawName,
+      hypotheses: hypotheses,
+      expected: expected,
+    )),
+    ProofFailure(
+      sourcePath: _,
+      span: span,
+      lawPath: lawPath,
+      lawName: lawName,
+      hypotheses: hypotheses,
+      diagnostic: _,
+      expected: expected,
+      established: _,
+    ) => match expected {
+      None => None,
+      Some(equality) => Some(LspProofGoalDisplay(
+        span: span,
+        lawLabel: if (lawName == "") { produce lawPath } else { produce lawPath + "#" + lawName },
+        hypotheses: hypotheses,
+        expected: equality,
+      )),
+    },
+  }
+}
+
+function lspFeedbackPath(feedback: ProofFeedback): String {
+  return match feedback {
+    ProofGoal(sourcePath: path, span: _, lawPath: _, lawName: _, hypotheses: _, expected: _) => path,
+    ProofFailure(sourcePath: path, span: _, lawPath: _, lawName: _, hypotheses: _, diagnostic: _, expected: _, established: _) => path,
+  }
+}
+
+function lspFeedbackSpan(feedback: ProofFeedback): Span {
+  return match feedback {
+    ProofGoal(sourcePath: _, span: span, lawPath: _, lawName: _, hypotheses: _, expected: _) => span,
+    ProofFailure(sourcePath: _, span: span, lawPath: _, lawName: _, hypotheses: _, diagnostic: _, expected: _, established: _) => span,
+  }
+}
+
+function lspSpanSize(span: Span): Int {
+  return match span.end - span.start {
+    Ok(size) => size,
+    Err(_) => 2147483647,
+  }
+}
+
+function lspProofGoalHoverBody(id: String, source: String, goal: LspProofGoalDisplay): String {
+  let hypotheses = lspProofHypothesesText(hypotheses: goal.hypotheses, acc: "")
+  let hypothesesMarkdown = if (hypotheses == "") {
+    produce "**Hypotheses:** none"
+  } else {
+    produce "**Hypotheses:**\n\n" + hypotheses
+  }
+  return "{\"jsonrpc\":\"2.0\",\"id\":" + id
+    + ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":"
+    + jsonStringLiteral(s: "**Law:** `" + goal.lawLabel + "`\n\n"
+      + hypothesesMarkdown + "\n\n**Expected goal:**\n\n"
+      + goal.expected.left + " == " + goal.expected.right)
+    + "},\"range\":" + lspRangeJson(
+      source: source,
+      start: goal.span.start,
+      end: goal.span.end,
+    ) + "}}"
+}
 
 function lspHoverReply(json: String, state: LspState): String {
   let id = extractJsonId(json: json)
@@ -4669,6 +5444,9 @@ function lspCompletionDecls(decls: List<Decl>, acc: String): String {
         DExtern(path: _, fns: _, span: _) => "",
         DExternTarget(path: _, target: _, body: _, span: _) => "",
         DTest(name: _, body: _, span: _) => "",
+        // Laws are proof-only declarations, not callable runtime completions.
+        DLaw(name: _, params: _, claim: _, exported: _, span: _) => "",
+        DProof(target: _, params: _, body: _, span: _) => "",
       }
       let next = if (piece == "") {
         produce acc
@@ -5437,6 +6215,22 @@ function lspSemanticDeclKind(name: String, decls: List<Decl>): Option<Int> {
         DExtern(path: _, fns: _, span: _) => None,
         DExternTarget(path: _, target: _, body: _, span: _) => None,
         DTest(name: _, body: _, span: _) => None,
+        DLaw(name: lawName, params: params, claim: _, exported: _, span: _) => if (
+          lawName == name
+        ) {
+          produce Some(0)
+        } else if (lspParamNamed(name: name, params: params) == Yes) {
+          produce Some(4)
+        } else {
+          produce None
+        },
+        DProof(target: _, params: params, body: _, span: _) => if (
+          lspParamNamed(name: name, params: params) == Yes
+        ) {
+          produce Some(4)
+        } else {
+          produce None
+        },
       }
       produce match found {
         Some(kind) => Some(kind),
@@ -6127,6 +6921,19 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
         } else {
           produce None
         },
+        DLaw(name: declName, params: params, claim: _, exported: exported, span: span) =>
+          if (declName == name) {
+            produce Some(LspDecl(
+              name: declName,
+              detail: (if (exported) { produce "export " } else { produce "" })
+                + "law " + declName + "(" + lspParams(params: params, acc: "", first: Yes)
+                + "): Bool",
+              span: span,
+            ))
+          } else {
+            produce None
+          },
+        DProof(target: _, params: _, body: _, span: _) => None,
         DExtern(path: _, fns: fns, span: _) => lspFindExternFn(
           name: name,
           fns: fns,
@@ -6206,6 +7013,8 @@ function lspFindExportDecl(
         DExtern(path: _, fns: _, span: _) => true,
         DExternTarget(path: _, target: _, body: _, span: _) => false,
         DTest(name: _, body: _, span: _) => false,
+        DLaw(name: _, params: _, claim: _, exported: exported, span: _) => exported,
+        DProof(target: _, params: _, body: _, span: _) => false,
       }
       let found = if (exportedDecl) {
         produce match lspFindDecl(name: name, decls: [decl]) {
@@ -6505,6 +7314,280 @@ function lspPublish(uri: String, state: LspState): String {
   return "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
     + "\"params\":{\"uri\":" + jsonStringLiteral(s: useUri)
     + version + ",\"diagnostics\":" + diagsJson + "}}"
+}
+
+function lspPublishWithProof(
+  uri: String,
+  state: LspState,
+  config: LspProofConfig,
+  analysis: LspProofAnalysis,
+): String {
+  let text = match lspStateGet(state: state, uri: uri) { None => "", Some(s) => s }
+  let report = lspStateAnalysis(state: state, uri: uri)
+  let ordinaryDiagnostics = match report {
+    None => [],
+    Some(value) => value.diagnostics,
+  }
+  let path = lspCanonicalDocumentPath(uri: uri)
+  let diagnostics = appendProofDiagnostics(
+    feedback: analysis,
+    path: path,
+    config: config,
+    state: state,
+    onto: ordinaryDiagnostics,
+  )
+  let diagsJson = match diagnostics {
+    [_, ..._] => lspDiagnosticsJson(source: text, diags: diagnostics, acc: ""),
+    [] => match report {
+      None => "[]",
+      Some(value) => if (value.report == "") {
+        produce "[]"
+      } else {
+        produce "[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+          + "\"end\":{\"line\":0,\"character\":1}},"
+          + "\"severity\":1,\"source\":\"uno\","
+          + "\"message\":" + jsonStringLiteral(s: value.report) + "}]"
+      },
+    },
+  }
+  let useUri = if (uri == "") { produce "file://" } else { produce uri }
+  let version = match lspStateVersion(state: state, uri: uri) {
+    None => "",
+    Some(n) => ",\"version\":" + util.intToString(n: n),
+  }
+  return "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+    + "\"params\":{\"uri\":" + jsonStringLiteral(s: useUri)
+    + version + ",\"diagnostics\":" + diagsJson + "}}"
+}
+
+function appendProofDiagnostics(
+  feedback: LspProofAnalysis,
+  path: Option<String>,
+  config: LspProofConfig,
+  state: LspState,
+  onto: List<Diagnostic>,
+): List<Diagnostic> {
+  return match feedback {
+    ProofUnavailable(diagnostics) => match path {
+      None => onto,
+      Some(documentPath) => appendUnavailableProofDiagnostics(
+        diagnostics: diagnostics,
+        path: documentPath,
+        workspaceAnchor: lspProofUnavailableAnchor(config: config, state: state),
+        onto: onto,
+      ),
+    },
+    ProofChecked(report) => match path {
+      None => onto,
+      Some(documentPath) => appendCheckedProofDiagnostics(
+        feedback: report.feedback,
+        path: documentPath,
+        onto: onto,
+      ),
+    },
+  }
+}
+
+function lspProofUnavailableAnchor(config: LspProofConfig, state: LspState): Option<String> {
+  if (lspPathIsOpen(state: state, path: config.proofRoot) == Yes) {
+    return Some(config.proofRoot)
+  } else if (lspPathIsOpen(state: state, path: config.lawRoot) == Yes) {
+    return Some(config.lawRoot)
+  } else if (lspPathIsOpen(state: state, path: config.entryRoot) == Yes) {
+    return Some(config.entryRoot)
+  } else {
+    return lspFirstOpenDocumentPath(state: state)
+  }
+}
+
+function lspFirstOpenDocumentPath(state: LspState): Option<String> {
+  return match state {
+    LspEmpty => None,
+    LspDocument(uri: uri, text: _, version: _, analysis: _, rest: rest) =>
+      match lspCanonicalDocumentPath(uri: uri) {
+        Some(path) => Some(path),
+        None => lspFirstOpenDocumentPath(state: rest),
+      },
+  }
+}
+
+function lspPathIsOpen(state: LspState, path: String): Pred {
+  return match state {
+    LspEmpty => No,
+    LspDocument(uri: uri, text: _, version: _, analysis: _, rest: rest) => if (
+      lspCanonicalDocumentPath(uri: uri) == Some(path)
+    ) {
+      produce Yes
+    } else {
+      produce lspPathIsOpen(state: rest, path: path)
+    },
+  }
+}
+
+function appendUnavailableProofDiagnostics(
+  diagnostics: List<LspProofGraphDiagnostic>,
+  path: String,
+  workspaceAnchor: Option<String>,
+  onto: List<Diagnostic>,
+): List<Diagnostic> {
+  return match diagnostics {
+    [] => onto,
+    [item, ...rest] => appendUnavailableProofDiagnostics(
+      diagnostics: rest,
+      path: path,
+      workspaceAnchor: workspaceAnchor,
+      onto: if (item.path == path) {
+        produce list.prepend(
+          item: diag.error(code: "E_PROVE_GRAPH", span: diag.span(start: 0, end: 1), message: item.message),
+          onto: onto,
+        )
+      } else if (workspaceAnchor == Some(path)) {
+        produce list.prepend(
+          item: diag.error(
+            code: "E_PROVE_GRAPH",
+            span: diag.span(start: 0, end: 1),
+            message: "workspace proof graph unavailable (failure in `" + item.path + "`): "
+              + item.message,
+          ),
+          onto: onto,
+        )
+      } else {
+        produce onto
+      },
+    ),
+  }
+}
+
+function appendCheckedProofDiagnostics(
+  feedback: List<ProofFeedback>,
+  path: String,
+  onto: List<Diagnostic>,
+): List<Diagnostic> {
+  return match feedback {
+    [] => onto,
+    [item, ...rest] => appendCheckedProofDiagnostics(
+      feedback: rest,
+      path: path,
+      onto: match item {
+        ProofGoal(sourcePath: _, span: _, lawPath: _, lawName: _, hypotheses: _, expected: _) => onto,
+        ProofFailure(
+          sourcePath: sourcePath,
+          span: span,
+          lawPath: lawPath,
+          lawName: lawName,
+          hypotheses: hypotheses,
+          diagnostic: diagnostic,
+          expected: expected,
+          established: established,
+        ) => if (sourcePath == path) {
+          produce list.prepend(
+            item: diag.error(
+              code: diagnostic.code,
+              span: span,
+              message: lspProofFailureMessage(
+                lawPath: lawPath,
+                lawName: lawName,
+                hypotheses: hypotheses,
+                diagnostic: diagnostic,
+                expected: expected,
+                established: established,
+              ),
+            ),
+            onto: onto,
+          )
+        } else {
+          produce onto
+        },
+      },
+    ),
+  }
+}
+
+function lspProofFailureMessage(
+  lawPath: String,
+  lawName: String,
+  hypotheses: List<ProofBindingFeedback>,
+  diagnostic: ProofDiagnostic,
+  expected: Option<ProofEqualityFeedback>,
+  established: Option<ProofEqualityFeedback>,
+): String {
+  let lawLabel = if (lawName == "") { produce lawPath } else { produce lawPath + "#" + lawName }
+  let hypothesesText = lspProofHypothesesText(hypotheses: hypotheses, acc: "")
+  let expectedText = match expected {
+    None => "",
+    Some(equality) => "\nexpected: " + equality.left + " == " + equality.right,
+  }
+  let establishedText = match established {
+    None => "",
+    Some(equality) => "\nestablished: " + equality.left + " == " + equality.right,
+  }
+  return "proof of `" + lawLabel + "`: " + diagnostic.message
+    + (if (hypothesesText == "") { produce "" } else { produce "\nhypotheses: " + hypothesesText })
+    + expectedText + establishedText
+}
+
+function lspProofHypothesesText(
+  hypotheses: List<ProofBindingFeedback>,
+  acc: String,
+): String {
+  return match hypotheses {
+    [] => acc,
+    [hypothesis, ...rest] => lspProofHypothesesText(
+      hypotheses: rest,
+      acc: if (acc == "") {
+        produce hypothesis.name + ": " + hypothesis.typeText + " = " + hypothesis.termText
+      } else {
+        produce acc + ", " + hypothesis.name + ": " + hypothesis.typeText + " = " + hypothesis.termText
+      },
+    ),
+  }
+}
+
+function lspCanonicalDocumentPath(uri: String): Option<String> {
+  let path = uriToPath(uri: uri)
+  let sourcePath = if (path == "") {
+    produce "buffer.uno"
+  } else {
+    produce path
+  }
+  return match modules.canonicalRootPath(path: sourcePath) {
+    Ok(normalized) => Some(normalized),
+    Err(error) => {
+      io.eprint(message: "uno lsp: cannot normalize document path `" + sourcePath + "`: " + error.message)
+      produce None
+    },
+  }
+}
+
+function lspPublishWorkspaceWithProof(
+  state: LspState,
+  workspace: LspState,
+  skipUri: String,
+  config: LspProofConfig,
+  analysis: LspProofAnalysis,
+  acc: String,
+): String {
+  return match state {
+    LspEmpty => acc,
+    LspDocument(uri: uri, text: _, version: _, analysis: _, rest: rest) =>
+      lspPublishWorkspaceWithProof(
+        state: rest,
+        workspace: workspace,
+        skipUri: skipUri,
+        config: config,
+        analysis: analysis,
+        acc: if (uri == skipUri) {
+          produce acc
+        } else {
+          produce acc + frame(body: lspPublishWithProof(
+            uri: uri,
+            state: workspace,
+            config: config,
+            analysis: analysis,
+          ))
+        },
+      ),
+  }
 }
 
 function lspPublishWorkspace(state: LspState, skipUri: String, acc: String): String {

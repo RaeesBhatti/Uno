@@ -13,6 +13,11 @@
   (_)* @function.inside
   "}"))
 
+(law_declaration) @function.around
+(law_declaration claim: (_) @function.inside)
+(proof_declaration) @function.around
+(proof_declaration body: (proof_block (_) @function.inside))
+
 (lambda_expression) @function.around
 (lambda_expression body: (_) @function.inside)
 
@@ -23,6 +28,10 @@
 ; Match as navigable structure
 (match_expression) @class.around
 (match_arm) @entry.around
+(proof_match) @class.around
+(proof_match_arm) @entry.around
+(proof_calc) @class.around
+(proof_calc_step) @entry.around
 
 ; Parameters / labeled args
 (parameter) @parameter.inside

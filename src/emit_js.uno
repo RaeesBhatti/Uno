@@ -40,6 +40,8 @@ import {
   ExternPosix,
   ExternImplementations,
   DTest,
+  DLaw,
+  DProof,
   ImpPlain,
   ImpAlias,
   ImpNamed,
@@ -52,6 +54,7 @@ import {
   ECall,
   EBinary,
   EUnary,
+  EExternBorrowAtBytes,
   EIf,
   ETernary,
   EMatch,
@@ -136,6 +139,7 @@ export function emitModuleWithImports(
     + "const { Some, None, Ok, Err, Overflow, DivisionByZero } = __uno;\n"
   let imps = emitImports(
     imports: lowered.imports,
+    runtimeDecls: lowered.decls,
     sourcePath: sourcePath,
     runtimePrefix: runtimePrefix,
     stdPrefix: stdPrefix,
@@ -155,6 +159,7 @@ export function emitModuleWithImports(
 
 function emitImports(
   imports: List<Import>,
+  runtimeDecls: List<Decl>,
   sourcePath: String,
   runtimePrefix: String,
   stdPrefix: String,
@@ -171,18 +176,24 @@ function emitImports(
       let includeProtocolNamespace = if (string.length(of: protocolNamespace) == 0) {
         produce No
       } else {
-        produce match list.find(in: protocolNamespaces, item: protocolNamespace) {
-          Some(_) => No,
-          None => Yes,
+        produce if (check.runtimeUsesName(decls: runtimeDecls, name: protocolNamespace) == No) {
+          produce No
+        } else {
+          produce match list.find(in: protocolNamespaces, item: protocolNamespace) {
+            Some(_) => No,
+            None => Yes,
+          }
         }
       }
       produce emitImports(
         imports: rest,
+        runtimeDecls: runtimeDecls,
         sourcePath: sourcePath,
         runtimePrefix: runtimePrefix,
         stdPrefix: stdPrefix,
         acc: acc + emitImport(
         imp: imp,
+        runtimeDecls: runtimeDecls,
         sourcePath: sourcePath,
         runtimePrefix: runtimePrefix,
         stdPrefix: stdPrefix,
@@ -200,22 +211,43 @@ function emitImports(
 
 function emitImport(
   imp: Import,
+  runtimeDecls: List<Decl>,
   sourcePath: String,
   runtimePrefix: String,
   stdPrefix: String,
   includeProtocolNamespace: Pred,
 ): String {
   return match imp {
-    ImpPlain(path: path, span: _) => {
+    ImpPlain(path: path, span: _) => if (
+      check.runtimeUsesName(decls: runtimeDecls, name: pathToAlias(path: path)) == No
+    ) {
+      produce "import " + jsPath(
+        path: path,
+        sourcePath: sourcePath,
+        runtimePrefix: runtimePrefix,
+        stdPrefix: stdPrefix,
+      ) + ";"
+    } else {
       let alias = pathToAlias(path: path)
       produce "import * as " + jsIdent(name: alias) + " from "
         + jsPath(path: path, sourcePath: sourcePath, runtimePrefix: runtimePrefix, stdPrefix: stdPrefix) + ";"
     },
-    ImpAlias(path: path, name: name, span: _) =>
-      "import * as " + jsIdent(name: name) + " from "
-        + jsPath(path: path, sourcePath: sourcePath, runtimePrefix: runtimePrefix, stdPrefix: stdPrefix) + ";",
+    ImpAlias(path: path, name: name, span: _) => if (
+      check.runtimeUsesName(decls: runtimeDecls, name: name) == No
+    ) {
+      produce "import " + jsPath(
+        path: path,
+        sourcePath: sourcePath,
+        runtimePrefix: runtimePrefix,
+        stdPrefix: stdPrefix,
+      ) + ";"
+    } else {
+      produce "import * as " + jsIdent(name: name) + " from "
+        + jsPath(path: path, sourcePath: sourcePath, runtimePrefix: runtimePrefix, stdPrefix: stdPrefix) + ";"
+    },
     ImpNamed(path: path, items: items, span: _) => {
-      let runtimeItems = runtimeImportItems(items: items, acc: [])
+      let hadRuntimeItems = hasRuntimeImportItems(items: items)
+      let runtimeItems = runtimeImportItems(items: items, runtimeDecls: runtimeDecls, acc: [])
       let target = jsPath(
         path: path,
         sourcePath: sourcePath,
@@ -229,7 +261,15 @@ function emitImport(
         produce ""
       }
       produce match runtimeItems {
-        [] => protocolNamespace,
+        [] => if (hadRuntimeItems == Yes) {
+          produce if (string.length(of: protocolNamespace) > 0) {
+            produce protocolNamespace
+          } else {
+            produce "import " + target + ";"
+          }
+        } else {
+          produce protocolNamespace
+        },
         _ => protocolNamespace + if (string.length(of: protocolNamespace) > 0) {
           produce "\n"
         } else {
@@ -241,7 +281,11 @@ function emitImport(
   }
 }
 
-function runtimeImportItems(items: List<ImportItem>, acc: List<String>): List<String> {
+function runtimeImportItems(
+  items: List<ImportItem>,
+  runtimeDecls: List<Decl>,
+  acc: List<String>,
+): List<String> {
   return match items {
     [] => acc,
     [item, ...rest] => if (item.isType
@@ -251,10 +295,13 @@ function runtimeImportItems(items: List<ImportItem>, acc: List<String>): List<St
       // These constructors are supplied by the generated module prelude.
       // Importing an ambient constructor explicitly remains useful to the
       // checker/native resolver, but must not redeclare its JS binding.
-      produce runtimeImportItems(items: rest, acc: acc)
+      produce runtimeImportItems(items: rest, runtimeDecls: runtimeDecls, acc: acc)
+    } else if (check.runtimeUsesName(decls: runtimeDecls, name: item.name) == No) {
+      produce runtimeImportItems(items: rest, runtimeDecls: runtimeDecls, acc: acc)
     } else {
       produce runtimeImportItems(
         items: rest,
+        runtimeDecls: runtimeDecls,
         acc: list.append(
           item: if (jsIdent(name: item.name) == item.name) {
             produce item.name
@@ -264,6 +311,20 @@ function runtimeImportItems(items: List<ImportItem>, acc: List<String>): List<St
           onto: acc,
         ),
       )
+    },
+  }
+}
+
+function hasRuntimeImportItems(items: List<ImportItem>): Pred {
+  return match items {
+    [] => No,
+    [item, ...rest] => if (item.isType
+      || item.name == "Some" || item.name == "None"
+      || item.name == "Ok" || item.name == "Err"
+      || item.name == "Overflow" || item.name == "DivisionByZero") {
+      produce hasRuntimeImportItems(items: rest)
+    } else {
+      produce Yes
     },
   }
 }
@@ -311,10 +372,20 @@ function jsPath(
     let name = string.slice(of: path, from: 4, to: string.length(of: path))
     if (hasRuntimeStd(name: name) == Yes) {
       return "\"" + runtimePrefix + "/std/uno/" + name + ".mjs\""
-    } else if (hasWebRuntimeStd(name: name) == Yes) {
-      return "\"" + runtimePrefix + "/std/uno/" + name + ".web.mjs\""
     } else {
-      return "\"" + stdPrefix + "/uno/" + name + ".mjs\""
+      let sourcePath = modules.libraryPath(relative: "std/uno/" + name + ".uno")
+      let webRuntime = match modules.webRuntimeReplacesSource(path: sourcePath) {
+        Ok(found) => found,
+        Err(error) => {
+          io.eprint(message: "error: cannot inspect web runtime for " + sourcePath + ": " + error.message)
+          produce No
+        },
+      }
+      return if (webRuntime == Yes) {
+        produce "\"" + runtimePrefix + "/std/uno/" + name + ".web.mjs\""
+      } else {
+        produce "\"" + stdPrefix + "/uno/" + name + ".mjs\""
+      }
     }
   } else if (util.startsWith(s: path, prefix: "web:") == Yes) {
     return "\"" + stdPrefix + "/web/"
@@ -338,23 +409,6 @@ function jsPath(
 function hasRuntimeStd(name: String): Pred {
   let file = modules.libraryPath(
     relative: "runtime/std/uno/" + name + ".mjs",
-  )
-  return match hostFs.presence(file: file) {
-    Ok(Present) => Yes,
-    Ok(Missing) => No,
-    Err(error) => {
-      io.eprint(message: "error: cannot inspect " + file + ": " + error.message)
-      produce No
-    },
-  }
-}
-
-/// A web-qualified runtime coexists with a Uno source implementation. Web
-/// imports select the optimized host adapter; POSIX graph loading sees no
-/// unqualified runtime artifact and compiles the Uno implementation.
-function hasWebRuntimeStd(name: String): Pred {
-  let file = modules.libraryPath(
-    relative: "runtime/std/uno/" + name + ".web.mjs",
   )
   return match hostFs.presence(file: file) {
     Ok(Present) => Yes,
@@ -542,6 +596,8 @@ function emitDecl(d: Decl, overridden: List<String>): String {
     DTest(name: name, body: body, span: _) =>
       "export async function test_" + sanitize(name: name) + "() {\n"
         + emitBlock(items: body, indent: "  ") + "}\n\n",
+    DLaw(name: _, params: _, claim: _, exported: _, span: _) => "",
+    DProof(target: _, params: _, body: _, span: _) => "",
   }
 }
 

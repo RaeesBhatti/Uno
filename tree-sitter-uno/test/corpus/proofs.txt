@@ -1,0 +1,102 @@
+==================
+contextual calc use, calc RHS equality, and qualified proof targets
+==================
+
+proof calc(value: Int) {
+  calc(value: value)
+}
+
+proof equality(value: Bool) {
+  calc {
+    true == true == true by definition
+  }
+}
+
+proof laws.foo(value: Int) {
+  by laws.foo(value: value)
+}
+
+proof other.foo(value: Int) {
+  by other.foo(value: value)
+}
+
+---
+
+(source_file
+  (proof_declaration
+    (proof_target
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type_constructor
+          (type_identifier))))
+    (proof_block
+      (proof_step
+        (proof_use
+          (call_expression
+            (identifier)
+            (arguments
+              (labeled_argument
+                (identifier)
+                (identifier))))))))
+  (proof_declaration
+    (proof_target
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type_constructor
+          (type_identifier))))
+    (proof_block
+      (proof_step
+        (proof_calc
+          (proof_expression
+            (boolean))
+          (proof_calc_step
+            (binary_expression
+              (boolean)
+              (boolean))
+            (proof_by_definition))))))
+  (proof_declaration
+    (proof_target
+      (identifier)
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type_constructor
+          (type_identifier))))
+    (proof_block
+      (proof_step
+        (proof_by_use
+          (proof_use
+            (call_expression
+              (field_access
+                (identifier)
+                (identifier))
+              (arguments
+                (labeled_argument
+                  (identifier)
+                  (identifier)))))))))
+  (proof_declaration
+    (proof_target
+      (identifier)
+      (identifier))
+    (parameter_list
+      (parameter
+        (identifier)
+        (type_constructor
+          (type_identifier))))
+    (proof_block
+      (proof_step
+        (proof_by_use
+          (proof_use
+            (call_expression
+              (field_access
+                (identifier)
+                (identifier))
+              (arguments
+                (labeled_argument
+                  (identifier)
+                  (identifier))))))))))

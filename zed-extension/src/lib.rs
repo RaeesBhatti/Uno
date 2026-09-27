@@ -68,6 +68,18 @@ impl zed::Extension for UnoExtension {
             env,
         })
     }
+
+    fn language_server_initialization_options(
+        &mut self,
+        _language_server_id: &LanguageServerId,
+        worktree: &zed::Worktree,
+    ) -> Result<Option<zed::serde_json::Value>> {
+        // Proof roots are a project decision. Forward exactly the configured
+        // initialization options; the Uno LSP validates an all-or-none
+        // `unoProof` object and otherwise remains in ordinary language mode.
+        let settings = zed::settings::LspSettings::for_worktree("uno", worktree)?;
+        Ok(settings.initialization_options)
+    }
 }
 
 zed::register_extension!(UnoExtension);

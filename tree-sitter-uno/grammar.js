@@ -199,7 +199,9 @@ module.exports = grammar({
         $.type_declaration,
         $.let_declaration,
         $.extern_declaration,
-        $.test_declaration
+        $.test_declaration,
+        $.law_declaration,
+        $.proof_declaration
       ),
 
     function_declaration: ($) =>
@@ -569,6 +571,217 @@ module.exports = grammar({
         "test",
         field("name", $.string),
         field("body", $.block)
+      ),
+
+    // Proof-only declarations. These spellings stay contextual: the same
+    // lowercase words remain ordinary identifiers outside these productions.
+    law_declaration: ($) =>
+      seq(
+        optional("export"),
+        "law",
+        field("name", $.identifier),
+        field("parameters", $.parameter_list),
+        ":",
+        field("claim", $._expression)
+      ),
+
+    proof_declaration: ($) =>
+      seq(
+        "proof",
+        field("target", $.proof_target),
+        field("parameters", $.parameter_list),
+        field("body", $.proof_block)
+      ),
+
+    proof_target: ($) =>
+      choice(
+        prec(
+          1,
+          seq(
+            field("module", $.identifier),
+            ".",
+            field("name", $.identifier)
+          )
+        ),
+        field("name", $.identifier)
+      ),
+
+    proof_block: ($) => seq("{", field("step", $.proof_step), "}"),
+
+    proof_step: ($) =>
+      choice(
+        $.proof_match,
+        $.proof_use,
+        $.proof_calc,
+        $.proof_by_definition,
+        $.proof_by_congruence,
+        $.proof_by_use
+      ),
+
+    proof_match: ($) =>
+      seq(
+        "match",
+        field("value", $._expression),
+        "{",
+        commaSep1($.proof_match_arm),
+        "}"
+      ),
+
+    proof_match_arm: ($) =>
+      seq(
+        field("pattern", $._pattern),
+        "=>",
+        field("body", $.proof_step)
+      ),
+
+    proof_by_definition: ($) => seq("by", "definition"),
+
+    proof_by_congruence: ($) =>
+      seq(
+        "by",
+        "congruence",
+        "(",
+        "using",
+        ":",
+        field("law", $.call_expression),
+        ")"
+      ),
+
+    proof_by_use: ($) => seq("by", field("call", $.proof_use)),
+
+    proof_use: ($) =>
+      prec(
+        PREC.call + 1,
+        choice(
+          alias($._proof_calc_call, $.call_expression),
+          $.call_expression
+        )
+      ),
+
+    // In proof-step position `calc` is also the name of a law. The literal
+    // keyword token wins over the generic identifier there, so retain this
+    // explicit call-shaped alternative alongside the contextual calc block.
+    _proof_calc_call: ($) =>
+      seq(
+        field("function", alias("calc", $.identifier)),
+        field("arguments", $.arguments)
+      ),
+
+    // A calc equality is a separator at this level, not an expression
+    // equality. This expression ladder mirrors Uno's operators except for
+    // top-level `==`; parenthesized expressions still use the normal grammar.
+    proof_expression: ($) =>
+      choice($.proof_lambda_expression, $._proof_expression_pipe),
+
+    proof_lambda_expression: ($) =>
+      prec.right(
+        PREC.lambda,
+        seq(
+          $.lambda_parameters,
+          "=>",
+          field("body", $.proof_expression)
+        )
+      ),
+
+    _proof_expression_pipe: ($) =>
+      choice($.proof_pipe_expression, $._proof_expression_ternary),
+
+    proof_pipe_expression: ($) =>
+      prec.left(
+        PREC.pipe,
+        seq(
+          field("left", $._proof_expression_pipe),
+          field("operator", choice("|>", "|?>")),
+          field("right", $._proof_expression_ternary)
+        )
+      ),
+
+    _proof_expression_ternary: ($) =>
+      choice($.proof_ternary_expression, $._proof_expression_coalesce),
+
+    proof_ternary_expression: ($) =>
+      prec.right(
+        PREC.ternary,
+        seq(
+          field("condition", $._proof_expression_coalesce),
+          "?",
+          field("consequence", $.proof_expression),
+          ":",
+          field("alternative", $._proof_expression_ternary)
+        )
+      ),
+
+    _proof_expression_coalesce: ($) =>
+      choice($.proof_binary_expression, $._proof_expression_unary),
+
+    proof_binary_expression: ($) => {
+      /** @type {[string, number, "left"|"right"][]} */
+      const table = [
+        ["??", PREC.coalesce, "right"],
+        ["||", PREC.or, "left"],
+        ["&&", PREC.and, "left"],
+        ["!=", PREC.eq, "left"],
+        ["<", PREC.rel, "left"],
+        ["<=", PREC.rel, "left"],
+        [">", PREC.rel, "left"],
+        [">=", PREC.rel, "left"],
+        ["+", PREC.add, "left"],
+        ["-", PREC.add, "left"],
+        ["*", PREC.mul, "left"],
+        ["/", PREC.mul, "left"],
+        ["%", PREC.mul, "left"],
+      ];
+      return choice(
+        ...table.map(([op, precedence, assoc]) => {
+          const builder = assoc === "right" ? prec.right : prec.left;
+          return builder(
+            precedence,
+            seq(
+              field("left", $._proof_expression_coalesce),
+              field("operator", op),
+              field("right", $._proof_expression_coalesce)
+            )
+          );
+        })
+      );
+    },
+
+    _proof_expression_unary: ($) =>
+      choice($.proof_unary_expression, $._proof_expression_call),
+
+    proof_unary_expression: ($) =>
+      prec.right(
+        PREC.unary,
+        seq(
+          field("operator", choice("!", "-", "*", "await", "try")),
+          field("argument", $._proof_expression_unary)
+        )
+      ),
+
+    _proof_expression_call: ($) => $._expression_call,
+
+    proof_calc: ($) =>
+      seq(
+        "calc",
+        "{",
+        field("start", $.proof_expression),
+        repeat1($.proof_calc_step),
+        "}"
+      ),
+
+    proof_calc_step: ($) =>
+      seq(
+        "==",
+        field("value", $._expression),
+        field(
+          "reason",
+          choice(
+            $.proof_by_definition,
+            $.proof_by_congruence,
+            $.proof_by_use,
+            $.proof_use
+          )
+        )
       ),
 
     // ── Types ──────────────────────────────────────────────────────────

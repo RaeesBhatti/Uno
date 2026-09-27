@@ -8,7 +8,7 @@ older install) cannot intercept them. No `uno-tools` binary needs rebuilding.
 |------|------|
 | `lib.uno` | Shared helpers (library — not an entry) |
 | `gates.uno` | Gate implementations (library) |
-| `validate.uno` | All gating suites |
+| `validate.uno` | All gating suites, including compiler and List source-proof gates |
 | `bootstrap.uno` | Fixed-point seed rebuild + validate |
 | `build-all.uno` | Compiler bootstrap/install + Tree-sitter and Zed artifacts |
 | `install.uno` | Install `bin/uno` to a prefix |

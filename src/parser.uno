@@ -94,6 +94,10 @@ import {
   type Ctor,
   type CtorField,
   type Pattern,
+  type ProofTarget,
+  type ProofStep,
+  type ProofArm,
+  type ProofCalcStep,
   type ExternFn,
   type ExternImpl,
   type ExternType,
@@ -166,6 +170,16 @@ import {
   ExternCPodField,
   ExternCPodOutput,
   DTest,
+  DLaw,
+  DProof,
+  ProofTarget,
+  ProofDefinition,
+  ProofUse,
+  ProofCongruence,
+  ProofMatch,
+  ProofCalc,
+  ProofArm,
+  ProofCalcStep,
   ImpPlain,
   ImpAlias,
   ImpNamed,
@@ -457,6 +471,25 @@ function sameRest(a: Parser, b: Parser): Pred {
       } else {
         produce No
       },
+    },
+  }
+}
+
+/// New proof spans cover complete parsed calls/equalities. Existing Expr spans
+/// often point at an operator or opening parenthesis instead of the last token.
+function consumedEnd(before: Parser, after: Parser, last: Int): Int {
+  if (sameRest(a: before, b: after) == Yes) {
+    return last
+  }
+  return match before.rest {
+    [] => last,
+    [token, ..._] => {
+      let end = match token.kind {
+        TkNewline => last,
+        TkEof => last,
+        _ => token.span.end,
+      }
+      produce consumedEnd(before: bump(p: before), after: after, last: end)
     },
   }
 }
@@ -817,7 +850,13 @@ function parseDecl(p: Parser): DeclR {
     TkInt(_) => moduleLevelExprDecl(p: p0, span: t.span, found: "integer"),
     TkFloat(_) => moduleLevelExprDecl(p: p0, span: t.span, found: "float"),
     TkStr(_) => moduleLevelExprDecl(p: p0, span: t.span, found: "string"),
-    TkLower(name) => moduleLevelExprDecl(p: p0, span: t.span, found: "name `" + name + "`"),
+    TkLower(name) => if (name == "law") {
+      produce parseLaw(p: bump(p: p0), isExport: No, start: t.span)
+    } else if (name == "proof") {
+      produce parseProof(p: bump(p: p0), start: t.span)
+    } else {
+      produce moduleLevelExprDecl(p: p0, span: t.span, found: "name `" + name + "`")
+    },
     TkUpper(name) => moduleLevelExprDecl(p: p0, span: t.span, found: "name `" + name + "`"),
     TkLParen => moduleLevelExprDecl(p: p0, span: t.span, found: "`(`"),
     TkLBracket => moduleLevelExprDecl(p: p0, span: t.span, found: "`[`"),
@@ -869,6 +908,14 @@ function moduleLevelExprDecl(p: Parser, span: Span, found: String): DeclR {
 function parseDeclAfterExport(p: Parser, isExport: Pred, start: Span): DeclR {
   let t = peek(p: p)
   return match t.kind {
+    TkLower(name) => if (name == "law") {
+      produce parseLaw(p: bump(p: p), isExport: isExport, start: start)
+    } else {
+      produce DeclR(
+        p: report(p: p, code: "E0011", span: t.span, message: "expected declaration after `export`"),
+        decl: DLet(name: "err", linear: false, ty: None, value: EInt(value: 0, span: start), exported: false, span: start),
+      )
+    },
     TkKwFunction => parseFunction(p: bump(p: p), isExport: isExport, isAsync: No, start: start),
     TkKwLet => parseLetDecl(p: bump(p: p), isExport: isExport, start: start),
     TkKwType => parseTypeDecl(p: bump(p: p), isExport: isExport, start: start),
@@ -4339,6 +4386,545 @@ function parseTest(p: Parser, start: Span): DeclR {
     _ => DeclR(
       p: report(p: p0, code: "E0011", span: t.span, message: "expected test name string"),
       decl: DTest(name: "", body: [], span: start),
+    ),
+  }
+}
+
+// Proof syntax is contextual: ordinary Uno code may still use identifiers
+// named law, proof, calc, by, definition, and congruence.
+function parseLaw(p: Parser, isExport: Pred, start: Span): DeclR {
+  let p0 = skipNl(p: p)
+  let tName = peek(p: p0)
+  return match tName.kind {
+    TkLower(name) => {
+      let params = parseParamList(p: skipNl(p: bump(p: p0)))
+      let p1 = skipNl(p: params.p)
+      let colon = peek(p: p1)
+      let p2 = match colon.kind {
+        TkColon => bump(p: p1),
+        _ => report(p: p1, code: "E0011", span: colon.span, message: "expected `:` before law claim"),
+      }
+      let claimStart = skipNl(p: p2)
+      let claim = parseExpr(p: claimStart, minBp: 0)
+      produce DeclR(
+        p: claim.p,
+        decl: DLaw(
+          name: name,
+          params: params.params,
+          claim: claim.expr,
+          exported: match isExport { Yes => true, No => false },
+          span: diag.span(
+            start: start.start,
+            end: consumedEnd(before: claimStart, after: claim.p, last: colon.span.end),
+          ),
+        ),
+      )
+    },
+    _ => DeclR(
+      p: report(p: p0, code: "E0011", span: tName.span, message: "expected law name"),
+      decl: DLaw(
+        name: "_",
+        params: [],
+        claim: EBool(value: false, span: start),
+        exported: false,
+        span: start,
+      ),
+    ),
+  }
+}
+
+type ProofTargetR = ProofTargetR(p: Parser, target: ProofTarget)
+
+function parseProofTarget(p: Parser): ProofTargetR {
+  let p0 = skipNl(p: p)
+  let first = peek(p: p0)
+  return match first.kind {
+    TkLower(name) => {
+      let p1 = bump(p: p0)
+      let dot = peek(p: p1)
+      produce match dot.kind {
+        TkDot => {
+          let p2 = bump(p: p1)
+          let law = peek(p: p2)
+          produce match law.kind {
+            TkLower(lawName) => ProofTargetR(
+              p: bump(p: p2),
+              target: ProofTarget(
+                module: Some(name),
+                name: lawName,
+                span: diag.span(start: first.span.start, end: law.span.end),
+              ),
+            ),
+            _ => ProofTargetR(
+              p: report(p: p2, code: "E0011", span: law.span, message: "expected law name after `.`"),
+              target: ProofTarget(module: Some(name), name: "_", span: first.span),
+            ),
+          }
+        },
+        _ => ProofTargetR(
+          p: p1,
+          target: ProofTarget(module: None, name: name, span: first.span),
+        ),
+      }
+    },
+    _ => ProofTargetR(
+      p: report(p: p0, code: "E0011", span: first.span, message: "expected proof law name"),
+      target: ProofTarget(module: None, name: "_", span: first.span),
+    ),
+  }
+}
+
+function parseProof(p: Parser, start: Span): DeclR {
+  let target = parseProofTarget(p: p)
+  let params = parseParamList(p: skipNl(p: target.p))
+  let p0 = skipNl(p: params.p)
+  let open = peek(p: p0)
+  let p1 = match open.kind {
+    TkLBrace => bump(p: p0),
+    _ => report(p: p0, code: "E0011", span: open.span, message: "expected `{` for proof body"),
+  }
+  let body = parseProofStep(p: skipNl(p: p1))
+  let p2 = skipNl(p: body.p)
+  let close = peek(p: p2)
+  let p3 = match close.kind {
+    TkRBrace => bump(p: p2),
+    _ => report(p: p2, code: "E0011", span: close.span, message: "expected `}` after proof step"),
+  }
+  return DeclR(
+    p: p3,
+    decl: DProof(
+      target: target.target,
+      params: params.params,
+      body: body.step,
+      span: diag.span(start: start.start, end: close.span.end),
+    ),
+  )
+}
+
+type ProofR = ProofR(p: Parser, step: ProofStep)
+
+function parseProofStep(p: Parser): ProofR {
+  let p0 = skipNl(p: p)
+  let t = peek(p: p0)
+  return match t.kind {
+    TkKwMatch => parseProofMatch(p: bump(p: p0), start: t.span),
+    TkLower(name) => if (name == "calc") {
+      let afterCalc = skipNl(p: bump(p: p0))
+      produce if (match peek(p: afterCalc).kind { TkLBrace => true, _ => false }) {
+        produce parseProofCalc(p: bump(p: p0), start: t.span)
+      } else {
+        produce parseProofReason(p: p0)
+      }
+    } else {
+      produce parseProofReason(p: p0)
+    },
+    _ => parseProofReason(p: p0),
+  }
+}
+
+function parseProofReason(p: Parser): ProofR {
+  let p0 = skipNl(p: p)
+  let t = peek(p: p0)
+  return match t.kind {
+    TkLower(name) => if (name == "by") {
+      produce parseProofBy(p: bump(p: p0), start: t.span)
+    } else {
+      produce parseProofUse(p: p0)
+    },
+    _ => ProofR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "expected proof evidence"),
+      step: ProofDefinition(span: t.span),
+    ),
+  }
+}
+
+function parseProofBy(p: Parser, start: Span): ProofR {
+  let p0 = skipNl(p: p)
+  let t = peek(p: p0)
+  return match t.kind {
+    TkLower(name) => if (name == "definition") {
+      produce ProofR(
+        p: bump(p: p0),
+        step: ProofDefinition(span: diag.span(start: start.start, end: t.span.end)),
+      )
+    } else if (name == "congruence") {
+      let expression = parseExpr(p: p0, minBp: 10)
+      produce match expression.expr {
+        ECall(callee: EVar(name: "congruence", span: _), argLabels: ["using"], argVals: [using], span: _) =>
+          ProofR(
+            p: expression.p,
+            step: ProofCongruence(
+              using: using,
+              span: diag.span(
+                start: start.start,
+                end: consumedEnd(before: p0, after: expression.p, last: t.span.end),
+              ),
+            ),
+          ),
+        _ => ProofR(
+          p: report(
+            p: expression.p,
+            code: "E0011",
+            span: t.span,
+            message: "expected `congruence(using: lawCall(...))`",
+          ),
+          step: ProofDefinition(span: start),
+        ),
+      }
+    } else {
+      produce parseProofUse(p: p0)
+    },
+    _ => ProofR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "expected proof reason after `by`"),
+      step: ProofDefinition(span: start),
+    ),
+  }
+}
+
+function parseProofUse(p: Parser): ProofR {
+  let start = peek(p: p).span
+  let expression = parseExpr(p: p, minBp: 10)
+  return match expression.expr {
+    ECall(callee: _, argLabels: _, argVals: _, span: _) => ProofR(
+      p: expression.p,
+      step: ProofUse(
+        call: expression.expr,
+        span: diag.span(
+          start: start.start,
+          end: consumedEnd(before: p, after: expression.p, last: start.end),
+        ),
+      ),
+    ),
+    _ => ProofR(
+      p: report(
+        p: expression.p,
+        code: "E0011",
+        span: start,
+        message: "proof evidence must be a named law call",
+      ),
+      step: ProofDefinition(span: start),
+    ),
+  }
+}
+
+type ProofArmsR = ProofArmsR(p: Parser, arms: List<ProofArm>, end: Int)
+
+function proofStepEnd(step: ProofStep): Int {
+  return match step {
+    ProofDefinition(span: span) => span.end,
+    ProofUse(call: _, span: span) => span.end,
+    ProofCongruence(using: _, span: span) => span.end,
+    ProofMatch(scrut: _, arms: _, span: span) => span.end,
+    ProofCalc(start: _, steps: _, span: span) => span.end,
+  }
+}
+
+function parseProofMatch(p: Parser, start: Span): ProofR {
+  let scrut = parseExpr(p: skipNl(p: p), minBp: 0)
+  let p0 = skipNl(p: scrut.p)
+  let open = peek(p: p0)
+  let p1 = match open.kind {
+    TkLBrace => bump(p: p0),
+    _ => report(p: p0, code: "E0011", span: open.span, message: "expected `{` after proof match"),
+  }
+  let arms = parseProofArms(p: p1, arms: [])
+  let checked = match arms.arms {
+    [] => report(p: arms.p, code: "E0011", span: open.span, message: "proof match needs at least one arm"),
+    _ => arms.p,
+  }
+  return ProofR(
+    p: checked,
+    step: ProofMatch(
+      scrut: scrut.expr,
+      arms: arms.arms,
+      span: diag.span(start: start.start, end: arms.end),
+    ),
+  )
+}
+
+function parseProofArms(p: Parser, arms: List<ProofArm>): ProofArmsR {
+  let p0 = skipNl(p: p)
+  let t = peek(p: p0)
+  let count = match list.length(of: arms) { Ok(n) => n, Err(_) => 4096 }
+  if (recoveryLimitHit(n: count) == Yes) {
+    return ProofArmsR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "proof match recovery limit exceeded"),
+      arms: arms,
+      end: t.span.end,
+    )
+  }
+  return match t.kind {
+    TkRBrace => ProofArmsR(p: bump(p: p0), arms: arms, end: t.span.end),
+    TkEof => ProofArmsR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "unclosed proof match"),
+      arms: arms,
+      end: t.span.end,
+    ),
+    _ => {
+      let pattern = parsePattern(p: p0)
+      let p1 = skipNl(p: pattern.p)
+      let arrow = peek(p: p1)
+      let p2 = match arrow.kind {
+        TkFatArrow => bump(p: p1),
+        _ => report(p: p1, code: "E0011", span: arrow.span, message: "expected `=>` in proof arm"),
+      }
+      let body = parseProofStep(p: skipNl(p: p2))
+      let p3 = skipNl(p: body.p)
+      let separator = peek(p: p3)
+      let p4 = match separator.kind {
+        TkComma => bump(p: p3),
+        TkRBrace => p3,
+        _ => report(p: p3, code: "E0011", span: separator.span, message: "expected `,` or `}` after proof arm"),
+      }
+      let next = ensureProgress(before: p0, after: p4, why: "expected proof arm to consume tokens")
+      produce parseProofArms(
+        p: next,
+        arms: list.append(
+          item: ProofArm(
+            pattern: pattern.pat,
+            body: body.step,
+            span: diag.span(start: t.span.start, end: proofStepEnd(step: body.step)),
+          ),
+          onto: arms,
+        ),
+      )
+    },
+  }
+}
+
+type ProofCalcR = ProofCalcR(p: Parser, steps: List<ProofCalcStep>, end: Int)
+
+type ProofExprStop = ProofAtEquals | ProofAtReason
+
+type ProofTokenSplit = ProofTokenSplit(
+  tokens: List<Token>,
+  tail: List<Token>,
+  boundary: Span,
+)
+
+function isProofReasonBoundary(rest: List<Token>, previous: Option<TokenKind>): Pred {
+  let canEnd = match previous {
+    Some(kind) => match kind {
+      TkLower(_) => Yes,
+      TkUpper(_) => Yes,
+      TkInt(_) => Yes,
+      TkFloat(_) => Yes,
+      TkStr(_) => Yes,
+      TkTemplateTail(_) => Yes,
+      TkTemplateComplete(_) => Yes,
+      TkKwTrue => Yes,
+      TkKwFalse => Yes,
+      TkKwVoid => Yes,
+      TkRParen => Yes,
+      TkRBracket => Yes,
+      TkRBrace => Yes,
+      TkQuestion => Yes,
+      _ => No,
+    },
+    None => No,
+  }
+  return if (canEnd == No) {
+    produce No
+  } else {
+    produce match rest {
+      [head, ...tail] => match head.kind {
+        TkNewline => isProofReasonBoundary(rest: tail, previous: previous),
+        TkLower(name) => if (name == "definition") {
+          produce Yes
+        } else {
+          produce match tail {
+            [next, ...afterNext] => match next.kind {
+              TkLParen => Yes,
+              TkDot => match afterNext {
+                [lawName, ...afterLawName] => match lawName.kind {
+                  TkLower(_) => match afterLawName {
+                    [open, ..._] => match open.kind { TkLParen => Yes, _ => No },
+                    [] => No,
+                  },
+                  _ => No,
+                },
+                [] => No,
+              },
+              _ => No,
+            },
+            [] => No,
+          }
+        },
+        _ => No,
+      },
+      [] => No,
+    }
+  }
+}
+
+/// A calc expression uses the ordinary expression parser on a bounded token
+/// stream. Only top-level `==` and `by` are proof separators; nested Uno
+/// expressions retain their ordinary grammar and operator precedence.
+function splitProofExpr(
+  rest: List<Token>,
+  reversed: List<Token>,
+  depth: Int,
+  stop: ProofExprStop,
+  previous: Option<TokenKind>,
+): ProofTokenSplit {
+  return match rest {
+    [] => ProofTokenSplit(
+      tokens: list.reverse(of: reversed),
+      tail: [],
+      boundary: diag.span(start: 0, end: 0),
+    ),
+    [t, ...tail] => {
+      let isBoundary = if (depth == 0) {
+        produce match t.kind {
+          TkEof => Yes,
+          TkRBrace => Yes,
+          TkEqEq => match stop { ProofAtEquals => Yes, ProofAtReason => No },
+          TkLower(name) => if (name == "by") {
+            produce match stop {
+              ProofAtEquals => No,
+              ProofAtReason => isProofReasonBoundary(rest: tail, previous: previous),
+            }
+          } else {
+            produce No
+          },
+          _ => No,
+        }
+      } else {
+        produce No
+      }
+      if (isBoundary == Yes) {
+        produce ProofTokenSplit(
+          tokens: list.reverse(of: reversed),
+          tail: rest,
+          boundary: t.span,
+        )
+      } else {
+        let nextDepth = match t.kind {
+          TkLParen => match depth + 1 { Ok(n) => n, Err(_) => depth },
+          TkLBracket => match depth + 1 { Ok(n) => n, Err(_) => depth },
+          TkLBrace => match depth + 1 { Ok(n) => n, Err(_) => depth },
+          TkRParen => if (depth > 0) {
+            produce match depth - 1 { Ok(n) => n, Err(_) => 0 }
+          } else { produce 0 },
+          TkRBracket => if (depth > 0) {
+            produce match depth - 1 { Ok(n) => n, Err(_) => 0 }
+          } else { produce 0 },
+          TkRBrace => if (depth > 0) {
+            produce match depth - 1 { Ok(n) => n, Err(_) => 0 }
+          } else { produce 0 },
+          _ => depth,
+        }
+        produce splitProofExpr(
+          rest: tail,
+          reversed: list.prepend(item: t, onto: reversed),
+          depth: nextDepth,
+          stop: stop,
+          previous: match t.kind {
+            TkNewline => previous,
+            _ => Some(t.kind),
+          },
+        )
+      }
+    },
+  }
+}
+
+function parseProofExpr(p: Parser, stop: ProofExprStop): ExprR {
+  let split = splitProofExpr(
+    rest: p.rest,
+    reversed: [],
+    depth: 0,
+    stop: stop,
+    previous: None,
+  )
+  let bounded = Parser(
+    rest: list.append(item: Token(kind: TkEof, span: split.boundary), onto: split.tokens),
+    diags: p.diags,
+    depth: p.depth,
+    diagnoseBareLambda: p.diagnoseBareLambda,
+  )
+  let parsed = parseExpr(p: bounded, minBp: 0)
+  let tail = match peek(p: parsed.p).kind {
+    TkEof => parsed.p,
+    _ => report(
+      p: parsed.p,
+      code: "E0011",
+      span: peek(p: parsed.p).span,
+      message: "unexpected token in calc expression",
+    ),
+  }
+  return ExprR(
+    p: Parser(
+      rest: split.tail,
+      diags: tail.diags,
+      depth: p.depth,
+      diagnoseBareLambda: p.diagnoseBareLambda,
+    ),
+    expr: parsed.expr,
+  )
+}
+
+function parseProofCalc(p: Parser, start: Span): ProofR {
+  let p0 = skipNl(p: p)
+  let open = peek(p: p0)
+  let p1 = match open.kind {
+    TkLBrace => bump(p: p0),
+    _ => report(p: p0, code: "E0011", span: open.span, message: "expected `{` after `calc`"),
+  }
+  let first = parseProofExpr(p: skipNl(p: p1), stop: ProofAtEquals)
+  let steps = parseProofCalcSteps(p: first.p, steps: [])
+  let checked = match steps.steps {
+    [] => report(p: steps.p, code: "E0011", span: open.span, message: "calc needs at least one checked equality step"),
+    _ => steps.p,
+  }
+  return ProofR(
+    p: checked,
+    step: ProofCalc(
+      start: first.expr,
+      steps: steps.steps,
+      span: diag.span(start: start.start, end: steps.end),
+    ),
+  )
+}
+
+function parseProofCalcSteps(p: Parser, steps: List<ProofCalcStep>): ProofCalcR {
+  let p0 = skipNl(p: p)
+  let t = peek(p: p0)
+  let count = match list.length(of: steps) { Ok(n) => n, Err(_) => 4096 }
+  if (recoveryLimitHit(n: count) == Yes) {
+    return ProofCalcR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "calc recovery limit exceeded"),
+      steps: steps,
+      end: t.span.end,
+    )
+  }
+  return match t.kind {
+    TkRBrace => ProofCalcR(p: bump(p: p0), steps: steps, end: t.span.end),
+    TkEof => ProofCalcR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "unclosed calc"),
+      steps: steps,
+      end: t.span.end,
+    ),
+    TkEqEq => {
+      let value = parseProofExpr(p: skipNl(p: bump(p: p0)), stop: ProofAtReason)
+      let reason = parseProofReason(p: value.p)
+      let next = ensureProgress(before: p0, after: reason.p, why: "expected checked calc step")
+      produce parseProofCalcSteps(
+        p: next,
+        steps: list.append(
+          item: ProofCalcStep(
+            value: value.expr,
+            reason: reason.step,
+            span: diag.span(start: t.span.start, end: proofStepEnd(step: reason.step)),
+          ),
+          onto: steps,
+        ),
+      )
+    },
+    _ => ProofCalcR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "expected `==` or `}` in calc"),
+      steps: steps,
+      end: t.span.end,
     ),
   }
 }

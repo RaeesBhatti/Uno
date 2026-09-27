@@ -32,6 +32,14 @@
   "test" @context
   name: (string) @name) @item
 
+(law_declaration
+  "law" @context
+  name: (identifier) @name) @item
+
+(proof_declaration
+  "proof" @context
+  target: (proof_target) @name) @item
+
 (data_constructor
   name: (type_identifier) @name) @item
 

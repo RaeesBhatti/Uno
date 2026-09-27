@@ -2,6 +2,10 @@
 
 (source_file) @local.scope
 (function_declaration) @local.scope
+(law_declaration) @local.scope
+(proof_declaration) @local.scope
+(proof_block) @local.scope
+(proof_match_arm) @local.scope
 (block) @local.scope
 (lambda_expression) @local.scope
 (match_arm) @local.scope

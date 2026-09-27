@@ -52,6 +52,10 @@
   "variable"
   "storage"
   "view"
+  "callback"
+  "symbol"
+  "call"
+  "address"
   "zeroed"
   "get"
   "set"
@@ -274,10 +278,15 @@
 (extern_implementation name: (identifier) @function)
 (extern_posix_type foreign_name: [(identifier) (type_identifier)] @type)
 (extern_posix_type name: (type_identifier) @type)
+(extern_posix_function_type name: (type_identifier) @type)
 (extern_posix_storage name: (type_identifier) @type)
 (extern_posix_view name: (type_identifier) @type)
+(extern_posix_function_operation name: (identifier) @function)
 (extern_posix_storage_operation name: (identifier) @function)
 (extern_posix_view_operation name: (identifier) @function)
+(extern_posix_callback type: (type_identifier) @type)
+(extern_posix_callback name: (identifier) @constant)
+(extern_posix_callback implementation: (identifier) @function)
 (extern_posix_constant foreign_name: [(identifier) (type_identifier)] @constant)
 (extern_posix_constant name: (identifier) @constant)
 (call_expression function: (identifier) @function)
@@ -347,6 +356,24 @@
 (import alias: (identifier) @variable.special)
 (extern_declaration path: (string) @string.special)
 (test_declaration name: (string) @string)
+
+; Proof syntax words stay contextual: only capture them in proof productions.
+(law_declaration
+  "law" @keyword.function
+  name: (identifier) @function)
+(proof_declaration
+  "proof" @keyword.function)
+(proof_target module: (identifier) @variable.special)
+(proof_target name: (identifier) @function)
+(proof_calc "calc" @keyword.control)
+(proof_by_definition
+  "by" @keyword.control
+  "definition" @keyword)
+(proof_by_congruence
+  "by" @keyword.control
+  "congruence" @function.builtin
+  "using" @property)
+(proof_by_use "by" @keyword.control)
 
 ; ── Bindings ────────────────────────────────────────────────────────────
 (let_declaration name: (identifier) @variable)

@@ -246,6 +246,9 @@ async await extern test panic inspect discard true false
 ordinary identifier. `panic` and `inspect` are **keyword
 expression-forms** with call-like syntax (§7.4, §10.3), not stdlib functions —
 their operands are exempt from the labeling rule the way operator operands are.
+`law`, `proof`, `calc`, `by`, `definition`, and `congruence` are contextual
+proof words (§13.2); they remain usable as ordinary identifiers outside their
+proof-syntax positions.
 
 ---
 
@@ -1480,6 +1483,9 @@ Conventions (normative):
 
 ### 13.1 Testing
 
+`test` blocks are parsed and checked, but the self-hosted CLI does not ship an
+`uno test` runner. The proof-first path for universal claims is §13.2.
+
 ```ts
 test "sorting is stable" {
   let out = sample |> list.sortBy(key: byAge)
@@ -1492,8 +1498,60 @@ A `test` block is checked like `main`: any coherent success payload
 `?` and `return` target the block. A test **fails on panic or on an `Err`
 result/completion**, printed via `inspect`. Prefer explicit
 `if (!(x == y)) { panic("…") }` (or a `return` of a `Result`) over hidden
-checks. Test blocks live next to code, are stripped from non-test builds, and
-run under `uno test`.
+checks. The older `uno test` runner and non-test-build stripping described
+here remain design intent, not a current verification guarantee. A sample
+test does not establish a law for every typed input.
+
+### 13.2 Source-function laws and proofs
+
+`law` states one Boolean equality claim for every typed argument; `proof`
+names that law and supplies erased evidence without restating the claim.
+These are proof-only declarations, not ordinary functions returning `Bool`.
+An exported law can be proved in another file via a qualified imported name.
+Source files containing law declarations use the `*.laws.uno` suffix, and
+files containing proof declarations use `*.proofs.uno`.
+
+```uno
+// switch.laws.uno
+export law toggleTwice(value: Switch):
+  toggle(value: toggle(value: value)) == value
+```
+
+```uno
+// switch.proofs.uno
+import "file:./switch.laws.uno" as laws
+
+proof laws.toggleTwice(value: Switch) {
+  match value {
+    On => by definition,
+    Off => by definition,
+  }
+}
+```
+
+The first proof fragment checks `by definition`, exhaustive constructor
+`match`, structurally decreasing self-calls, named law use, and stepwise `calc`
+with `by congruence(using: lawCall(...))`. Every adjacent calculation step
+requires evidence. Pattern binders may not shadow in-scope proof values; two
+independent values must never share one symbolic identity. Open goals,
+unsupported constructs, and exhausted verification resources fail closed.
+
+The current fragment admits inspectable ADTs, `Option<T>` and `List<T>` over
+eligible concrete `T`, and direct pure source calls with stack-safe structural
+self-recursion. It admits the exact specified `rt:uno/list` prepend/append
+sequence primitives while rejecting other `extern` calls, effects, async,
+panic, module-level values, unsupported arithmetic/dictionaries, and
+unresolved or non-tail recursion. It rejects `Float` anywhere within a
+compared value. A target-specific `implements` or whole-module `.web.mjs`
+override cannot be proved from its Uno fallback source. Runtime `==` keeps
+its ordinary `Bool` meaning; the verifier checks that the equality holds
+universally only for
+eligible comparable types. See [the proof guide](docs/proofs.md) for the exact
+command and supported workflow.
+
+A proved law describes an eligible source-function call **conditional on
+successful module initialization**. It does not prove startup, target code
+generation, runtime shims, or external systems.
 
 ---
 
@@ -1528,10 +1586,11 @@ run under `uno test`.
 
 ## 15. Tooling
 
-One binary: compiler, formatter (one style; §6.4 law included; no options), LSP,
-`uno test`, `uno doc`, package manager (`uno add` — packages are npm packages
-under the `@uno/` convention with a `uno.json` manifest; extern bindings declare
-their npm deps there), `uno build`.
+The self-hosted binary provides `check`, `fmt`, `build`, `run`, `lsp`, and
+`prove`. The proof command requires `--entry`, `--target posix|web`, `--laws`,
+and `--proofs` with no implicit root or target. `uno test`, `uno doc`, and the
+package manager (`uno add` — packages under the `@uno/` convention with a
+`uno.json` manifest) remain future tooling, not current commands.
 
 Error-message budget (normative examples):
 

@@ -21,6 +21,9 @@ import {
   type Ctor,
   type CtorField,
   type Pattern,
+  type ProofStep,
+  type ProofArm,
+  type ProofCalcStep,
   type ExternFn,
   ExternFn,
   type ExternImpl,
@@ -92,6 +95,13 @@ import {
   ExternCPodField,
   ExternCPodOutput,
   DTest,
+  DLaw,
+  DProof,
+  ProofDefinition,
+  ProofUse,
+  ProofCongruence,
+  ProofMatch,
+  ProofCalc,
   ImpPlain,
   ImpAlias,
   ImpNamed,
@@ -163,6 +173,57 @@ import {
 } from "file:./ast.uno"
 
 export type CheckResult = CheckResult(diagnostics: List<Diagnostic>)
+
+/// Declaration placement is a source-boundary rule, shared by single-buffer
+/// checks and graph loading (including build/prove and unsaved LSP overlays).
+export function proofFileDiagnostics(path: String, module: Module): List<Diagnostic> {
+  return proofFileDeclDiagnostics(
+    decls: module.decls,
+    allowsLaws: util.endsWith(s: path, suffix: ".laws.uno"),
+    allowsProofs: util.endsWith(s: path, suffix: ".proofs.uno"),
+    acc: [],
+  )
+}
+
+function proofFileDeclDiagnostics(
+  decls: List<Decl>,
+  allowsLaws: Pred,
+  allowsProofs: Pred,
+  acc: List<Diagnostic>,
+): List<Diagnostic> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => {
+      let next = match decl {
+        DLaw(name: _, params: _, claim: _, exported: _, span: span) => if (allowsLaws == No) {
+          produce list.append(item: diag.error(
+            code: "E0952",
+            span: span,
+            message: "law declarations require a *.laws.uno source file",
+          ), onto: acc)
+        } else {
+          produce acc
+        },
+        DProof(target: _, params: _, body: _, span: span) => if (allowsProofs == No) {
+          produce list.append(item: diag.error(
+            code: "E0953",
+            span: span,
+            message: "proof declarations require a *.proofs.uno source file",
+          ), onto: acc)
+        } else {
+          produce acc
+        },
+        _ => acc,
+      }
+      produce proofFileDeclDiagnostics(
+        decls: rest,
+        allowsLaws: allowsLaws,
+        allowsProofs: allowsProofs,
+        acc: next,
+      )
+    },
+  }
+}
 
 /// Exported function protocol supplied by the module graph. The checker keeps
 /// its internal `Ty` private and converts the canonical AST type expressions at
@@ -610,6 +671,45 @@ export function lowerModuleForCodegenWithImports(
     imports: module.imports,
     decls: loweredDecls,
   )
+}
+
+/// Whether emitted declarations refer to an imported runtime binding. Laws
+/// and proofs are deliberately excluded because both backends erase them.
+/// The web emitter uses this to erase proof-only bindings without dropping
+/// the imported module's initialization edge.
+export function runtimeUsesName(decls: List<Decl>, name: String): Pred {
+  return runtimeDeclsCaptureName(decls: decls, name: name)
+}
+
+function runtimeDeclsCaptureName(decls: List<Decl>, name: String): Pred {
+  return match decls {
+    [] => No,
+    [decl, ...rest] => {
+      let used = match decl {
+        DFunction(
+          name: _, generics: _, params: params, ret: _, body: body,
+          exported: _, isAsync: _, span: _,
+        ) => blockCapturesName(
+          items: body,
+          name: name,
+          bound: captureBoundParams(params: params, bound: []),
+        ),
+        DLet(name: _, linear: _, ty: _, value: value, exported: _, span: _) =>
+          exprCapturesName(e: value, name: name, bound: []),
+        DTest(name: _, body: body, span: _) => blockCapturesName(
+          items: body,
+          name: name,
+          bound: [],
+        ),
+        _ => No,
+      }
+      if (used == Yes) {
+        produce Yes
+      } else {
+        produce runtimeDeclsCaptureName(decls: rest, name: name)
+      }
+    },
+  }
 }
 
 function codegenLowerJobs(
@@ -4884,6 +4984,8 @@ function bindDecls(decls: List<Decl>, env: Env): Env {
 
 function bindDecl(d: Decl, env: Env): Env {
   return match d {
+    DLaw(name: _, params: _, claim: _, exported: _, span: _) => env,
+    DProof(target: _, params: _, body: _, span: _) => env,
     DFunction(name: name, generics: _, params: _, ret: _, body: _, exported: _, isAsync: _, span: _) => bind(name: name, env: env),
     DLet(name: name, linear: _, ty: _, value: _, exported: _, span: _) => if (name == "_") {
       produce env
@@ -6128,6 +6230,28 @@ function checkDecl(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match d {
+    DLaw(name: _, params: params, claim: claim, exported: _, span: _) => {
+      let lawEnv = bindParams(params: params, env: env)
+      let lawTenv = bindParamTys(params: params, tenv: tenv)
+      let checkedParams = checkParamsTypes(params: params, env: lawEnv, diags: diags)
+      produce checkExpr(
+        e: claim,
+        env: lawEnv,
+        tenv: lawTenv,
+        expected: TBool,
+        diags: checkedParams,
+      )
+    },
+    DProof(target: _, params: params, body: body, span: _) => {
+      let proofEnv = bindParams(params: params, env: env)
+      let proofTenv = bindParamTys(params: params, tenv: tenv)
+      produce checkProofStep(
+        step: body,
+        env: proofEnv,
+        tenv: proofTenv,
+        diags: checkParamsTypes(params: params, env: proofEnv, diags: diags),
+      )
+    },
     DFunction(name: name, generics: generics, params: params, ret: ret, body: body, exported: exported, isAsync: isAsync, span: span) => {
       let env1 = bindParams(params: params, env: bindMany(names: generics, env: env))
       let declaredReturn = teToTy(te: ret)
@@ -6290,6 +6414,195 @@ function checkDecl(
       tenv: tenv,
       expected: THole,
       diags: diags,
+    ),
+  }
+}
+
+/// Proof syntax uses the ordinary expression checker for every term. The
+/// dedicated proof kernel later checks that these terms actually establish the
+/// law; type-checking alone never turns a step into evidence.
+function checkProofStep(
+  step: ProofStep,
+  env: Env,
+  tenv: TypeEnv,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match step {
+    ProofDefinition(span: _) => diags,
+    ProofUse(call: call, span: _) => checkProofLawCallArgs(
+      call: call,
+      env: env,
+      tenv: tenv,
+      diags: diags,
+    ),
+    ProofCongruence(using: using, span: _) => checkProofLawCallArgs(
+      call: using,
+      env: env,
+      tenv: tenv,
+      diags: diags,
+    ),
+    ProofMatch(scrut: scrut, arms: arms, span: span) => {
+      let checkedMatch = checkExpr(
+        e: EMatch(
+          scrut: scrut,
+          pats: proofPatterns(arms: arms),
+          guards: proofGuards(arms: arms),
+          bodies: proofBodies(arms: arms, span: span),
+          span: span,
+        ),
+        env: env,
+        tenv: tenv,
+        expected: TBool,
+        diags: diags,
+      )
+      produce checkProofArms(
+        arms: arms,
+        scrutTy: synthExpr(e: scrut, tenv: tenv),
+        env: env,
+        tenv: tenv,
+        diags: checkedMatch,
+      )
+    },
+    ProofCalc(start: start, steps: steps, span: _) => checkProofCalcSteps(
+      steps: steps,
+      env: env,
+      tenv: tenv,
+      diags: checkExpr(e: start, env: env, tenv: tenv, expected: THole, diags: diags),
+    ),
+  }
+}
+
+/// Law calls have a proof-only namespace. Ordinary Uno expressions cannot
+/// call an erased law. Here we type-check argument expressions; the verifier
+/// resolves the target law and checks its complete labeled signature.
+function checkProofLawCallArgs(
+  call: Expr,
+  env: Env,
+  tenv: TypeEnv,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match call {
+    ECall(callee: callee, argLabels: _, argVals: argVals, span: span) => match callee {
+      EVar(name: _, span: _) | EField(base: EVar(name: _, span: _), name: _, span: _) =>
+        checkProofArgumentExprs(values: argVals, env: env, tenv: tenv, diags: diags),
+      _ => list.append(
+        item: diag.error(
+          code: "E0951",
+          span: span,
+          message: "proof step must cite a named law",
+        ),
+        onto: diags,
+      ),
+    },
+    _ => list.append(
+      item: diag.error(
+        code: "E0951",
+        span: exprSpan(e: call),
+        message: "proof step must call a named law",
+      ),
+      onto: diags,
+    ),
+  }
+}
+
+function checkProofArgumentExprs(
+  values: List<Expr>,
+  env: Env,
+  tenv: TypeEnv,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match values {
+    [] => diags,
+    [value, ...rest] => checkProofArgumentExprs(
+      values: rest,
+      env: env,
+      tenv: tenv,
+      diags: checkExpr(
+        e: value,
+        env: env,
+        tenv: tenv,
+        expected: THole,
+        diags: diags,
+      ),
+    ),
+  }
+}
+
+function proofPatterns(arms: List<ProofArm>): List<Pattern> {
+  return match arms {
+    [] => [],
+    [arm, ...rest] => list.prepend(
+      item: arm.pattern,
+      onto: proofPatterns(arms: rest),
+    ),
+  }
+}
+
+function proofGuards(arms: List<ProofArm>): List<Option<Expr>> {
+  return match arms {
+    [] => [],
+    [_, ...rest] => list.prepend(item: None, onto: proofGuards(arms: rest)),
+  }
+}
+
+function proofBodies(arms: List<ProofArm>, span: Span): List<Expr> {
+  return match arms {
+    [] => [],
+    [_, ...rest] => list.prepend(
+      item: EBool(value: true, span: span),
+      onto: proofBodies(arms: rest, span: span),
+    ),
+  }
+}
+
+function checkProofArms(
+  arms: List<ProofArm>,
+  scrutTy: Ty,
+  env: Env,
+  tenv: TypeEnv,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match arms {
+    [] => diags,
+    [arm, ...rest] => checkProofArms(
+      arms: rest,
+      scrutTy: scrutTy,
+      env: env,
+      tenv: tenv,
+      diags: checkProofStep(
+        step: arm.body,
+        env: bindPattern(pat: arm.pattern, env: env),
+        tenv: bindPatternTy(pat: arm.pattern, ty: scrutTy, tenv: tenv),
+        diags: diags,
+      ),
+    ),
+  }
+}
+
+function checkProofCalcSteps(
+  steps: List<ProofCalcStep>,
+  env: Env,
+  tenv: TypeEnv,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match steps {
+    [] => diags,
+    [step, ...rest] => checkProofCalcSteps(
+      steps: rest,
+      env: env,
+      tenv: tenv,
+      diags: checkProofStep(
+        step: step.reason,
+        env: env,
+        tenv: tenv,
+        diags: checkExpr(
+          e: step.value,
+          env: env,
+          tenv: tenv,
+          expected: THole,
+          diags: diags,
+        ),
+      ),
     ),
   }
 }
@@ -15881,6 +16194,13 @@ function checkRelevantDecl(
   lin: LinearNames,
 ): RelR {
   return match d {
+    DLaw(name: _, params: params, claim: claim, exported: _, span: _) => {
+      let st1 = stackPush(st: st)
+      let st2 = bindRelevantParams(params: params, st: st1, lin: lin)
+      let r1 = checkRelevantBlock(items: [claim], st: st2, diags: diags, lin: lin)
+      produce stackPopFlush(st: r1.st, diags: r1.diags)
+    },
+    DProof(target: _, params: _, body: _, span: _) => RelR(st: st, diags: diags),
     DFunction(name: _, generics: _, params: params, ret: _, body: body, exported: _, isAsync: _, span: _) => {
       let st1 = stackPush(st: st)
       let st2 = bindRelevantParams(params: params, st: st1, lin: lin)
@@ -17022,6 +17342,8 @@ function checkLinearDecl(
       )
       produce drainLiveLinears(env: r.ctx.env, diags: r.diags, why: "end of test")
     },
+    DLaw(name: _, params: _, claim: _, exported: _, span: _) => diags,
+    DProof(target: _, params: _, body: _, span: _) => diags,
   }
 }
 

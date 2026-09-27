@@ -1,38 +1,10 @@
 // uno:list — list operations.
 
 import { type Filter, Keep, Drop, type Ordering, Less, Equal, Greater } from "uno:core"
-
-extern "rt:uno/list" {
-  function prepend as nativePrepend<T>(item: T, onto: List<T>): List<T>
-  function append as nativeAppend<T>(item: T, onto: List<T>): List<T>
-  function length as nativeLength<T>(of: List<T>): Int
-}
-
-function rawPrepend<T>(item: T, onto: List<T>): List<T> {
-  return nativePrepend(item: item, onto: onto)
-}
-
-function rawAppend<T>(item: T, onto: List<T>): List<T> {
-  return nativeAppend(item: item, onto: onto)
-}
-
-function rawReverse<T>(of: List<T>): List<T> {
-  return reverseGo(rest: of, acc: [])
-}
-
-function rawLength<T>(of: List<T>): Int {
-  return nativeLength(of: of)
-}
-
-extern "./list_shim.mjs" for web implements {
-  prepend as rawPrepend
-  append as rawAppend
-  reverse as rawReverse
-  length as rawLength
-}
+import "uno:list_impl" as impl
 
 export function prepend<T>(item: T, onto: List<T>): List<T> {
-  return rawPrepend(item, onto)
+  return impl.prepend(item: item, onto: onto)
 }
 
 /// Unary view — `of` reads as "head of list" / "length of list".
@@ -44,22 +16,15 @@ export function head<T>(of: List<T>): Option<T> {
 }
 
 export function length<T>(of: List<T>): Result<Int, ArithError> {
-  return Ok(rawLength(of: of))
+  return Ok(impl.length(of: of))
 }
 
 export function append<T>(item: T, onto: List<T>): List<T> {
-  return rawAppend(item: item, onto: onto)
+  return impl.append(item: item, onto: onto)
 }
 
 export function reverse<T>(of: List<T>): List<T> {
-  return rawReverse(of: of)
-}
-
-function reverseGo<T>(rest: List<T>, acc: List<T>): List<T> {
-  return match rest {
-    [] => acc,
-    [x, ...xs] => reverseGo(rest: xs, acc: prepend(item: x, onto: acc)),
-  }
+  return impl.reverse(of: of)
 }
 
 /// Traversal — `over` matches `fold(over: …)`.
@@ -174,9 +139,9 @@ function mergeGo<T>(
   acc: List<T>,
 ): List<T> {
   return match left {
-    [] => reverseGo(rest: right, acc: acc),
+    [] => impl.reverseGo(rest: right, acc: acc),
     [x, ...xs] => match right {
-      [] => reverseGo(rest: left, acc: acc),
+      [] => impl.reverseGo(rest: left, acc: acc),
       [y, ...ys] => match by(x, y) {
         Greater => mergeGo(
           left: left,

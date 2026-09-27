@@ -96,6 +96,8 @@ import {
   ExternCPodField,
   ExternCPodOutput,
   DTest,
+  DLaw,
+  DProof,
   ImpPlain,
   ImpAlias,
   ImpNamed,
@@ -9406,6 +9408,8 @@ function emitDecl(
       },
     },
     DTest(name: _, body: _, span: _) => st,
+    DLaw(name: _, params: _, claim: _, exported: _, span: _) => st,
+    DProof(target: _, params: _, body: _, span: _) => st,
   }
 }
 

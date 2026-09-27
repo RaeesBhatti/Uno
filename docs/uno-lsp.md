@@ -23,10 +23,10 @@ framed message at a time (`io.readLspMessage` → `uno_posix_read_lsp_message`).
 | Capability | Status |
 |------------|--------|
 | `textDocumentSync` (full) | yes — `didOpen` / `didChange` |
-| `publishDiagnostics` | yes — selfhost check report |
+| `publishDiagnostics` | yes — selfhost check report; configured proof graph/step diagnostics |
 | `textDocument/formatting` | yes — `formatSource` (full-document edit) |
-| Document symbols | yes — top-level functions, lets, types, and tests |
-| Hover | yes — declarations, constructors, parameters, locals, imports, keywords |
+| Document symbols | yes — top-level functions, lets, types, tests, laws, and proofs |
+| Hover | yes — declarations, constructors, parameters, locals, imports, keywords; configured proof goals/hypotheses |
 | Definition | yes — locals, constructors, open buffers, `file:` imports, source-backed stdlib |
 | Completion | yes — declarations, lexical locals, module exports, typed shape fields |
 | Signature help | yes — labels/types and nested-call active-parameter tracking |
@@ -39,6 +39,34 @@ snapshots until `didClose`. Analysis runs once per version and is reused by
 feature requests. Open `file:` imports are checked together; changing a
 dependency refreshes and republishes dependent diagnostics. Unopened documents
 fall back to the on-disk `file://` path.
+
+## Proof workspace mode
+
+The normal LSP works without proof settings. To enable proof feedback, pass
+all four roots at initialization:
+
+```json
+{
+  "initializationOptions": {
+    "unoProof": {
+      "entry": "/absolute/path/to/app.uno",
+      "target": "posix",
+      "laws": "/absolute/path/to/project.laws.uno",
+      "proofs": "/absolute/path/to/project.proofs.uno"
+    }
+  }
+}
+```
+
+The server rejects partial or invalid `unoProof` settings with JSON-RPC
+`InvalidParams` (`-32602`); absent or `null` initialization options keep
+ordinary mode. Changing roots requires a language-server restart. In proof
+mode, open buffers overlay disk files throughout the selected entry, law, and
+proof graphs. The same `uno prove` checker supplies step failures, goal and
+hypothesis hover, and source spans. Changing or closing a dependency replaces
+the prior proof result and republishes diagnostics for open documents. A graph
+that cannot be checked is reported as unavailable, not as a successful proof.
+The [proof guide](proofs.md) explains the source-level trust boundary.
 
 JSON-RPC messages are structurally decoded by the bounded C JSON runtime.
 String and numeric request IDs are preserved, malformed JSON returns

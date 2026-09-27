@@ -362,6 +362,20 @@ export type ExternTarget =
   | ExternWeb
   | ExternPosix
 
+/// A proof names one law; the claim itself lives only on DLaw.
+export type ProofTarget = ProofTarget(module: Option<String>, name: String, span: Span)
+
+export type ProofStep =
+  | ProofDefinition(span: Span)
+  | ProofUse(call: Expr, span: Span)
+  | ProofCongruence(using: Expr, span: Span)
+  | ProofMatch(scrut: Expr, arms: List<ProofArm>, span: Span)
+  | ProofCalc(start: Expr, steps: List<ProofCalcStep>, span: Span)
+
+export type ProofArm = ProofArm(pattern: Pattern, body: ProofStep, span: Span)
+
+export type ProofCalcStep = ProofCalcStep(value: Expr, reason: ProofStep, span: Span)
+
 export type Decl =
   | DFunction(
       name: String,
@@ -419,6 +433,8 @@ export type Decl =
       span: Span,
     )
   | DTest(name: String, body: List<Expr>, span: Span)
+  | DLaw(name: String, params: List<Param>, claim: Expr, exported: Bool, span: Span)
+  | DProof(target: ProofTarget, params: List<Param>, body: ProofStep, span: Span)
 
 export type Import =
   | ImpPlain(path: String, span: Span)
