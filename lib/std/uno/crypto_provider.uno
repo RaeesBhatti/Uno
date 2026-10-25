@@ -6,6 +6,7 @@
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:list" as list
+import "uno:log" as log
 import "uno:managed_storage" as managedStorage
 import {
   type =Reservation,
@@ -217,6 +218,24 @@ extern "<dlfcn.h>" for posix {
     end as endSha256Function(fn: =Sha256Function): void
   }
 
+  // OpenSSL 3 PKCS5_PBKDF2_HMAC(3): explicit byte lengths preserve NULs
+  // and avoid the password's special passlen=-1 strlen convention.
+  function type "int (*)(const char *, int, const unsigned char *, int, int, struct evp_md_st const *, int, unsigned char *)" as =Pbkdf2Function {
+    symbol as pbkdf2Function(of: DynamicSymbol): =Pbkdf2Function
+    call as callPbkdf2(
+      fn: *=Pbkdf2Function,
+      password: *Bytes,
+      passwordLength: CInt,
+      salt: *Bytes,
+      saltLength: CInt,
+      iterations: CInt,
+      digest: DigestPointer,
+      keyLength: CInt,
+      output: *Storage,
+    ): CInt
+    end as endPbkdf2Function(fn: =Pbkdf2Function): void
+  }
+
   function type "struct evp_cipher_ctx_st *(*)(void)" as =CipherContextNewFunction {
     symbol as cipherContextNewFunction(
       of: DynamicSymbol,
@@ -385,6 +404,14 @@ type =VerifyProvider = VerifyProvider(
   sha256: =Sha256Function,
 )
 
+type =Pbkdf2Provider = Pbkdf2Provider(
+  library: DynamicLibrary,
+  derive: =Pbkdf2Function,
+  sha256: =Sha256Function,
+)
+
+type Pbkdf2Symbols = Pbkdf2Symbols(derive: DynamicSymbol, sha256: DynamicSymbol)
+
 let cryptoCandidates: List<String> = [
   "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
   "/opt/homebrew/lib/libcrypto.3.dylib",
@@ -543,6 +570,45 @@ function clearDynamicLoaderError(): void {
   return void
 }
 
+function openPbkdf2Provider(): Result<=Pbkdf2Provider, ProviderError> {
+  let library = try openLibrary(candidates: cryptoCandidates)
+  let symbols = match symbol(library: library, name: "PKCS5_PBKDF2_HMAC") {
+    Err(error) => Err(ProviderError(message: "PKCS5_PBKDF2_HMAC: " + error.message)),
+    Ok(derive) => {
+      produce match symbol(library: library, name: "EVP_sha256") {
+        Err(error) => Err(ProviderError(message: "EVP_sha256: " + error.message)),
+        Ok(digest) => Ok(Pbkdf2Symbols(derive: derive, sha256: digest)),
+      }
+    },
+  }
+  return match symbols {
+    Err(error) => {
+      let status = closeDynamicLibrary(library: library)
+      if (status.value == 0) {
+        produce Err(error)
+      } else {
+        produce panic("dlclose failed for a live OpenSSL provider after PBKDF2 symbol loading failed")
+      }
+    },
+    Ok(symbols) => Ok(Pbkdf2Provider(
+      library: library,
+      derive: pbkdf2Function(of: symbols.derive),
+      sha256: sha256Function(of: symbols.sha256),
+    )),
+  }
+}
+
+function releasePbkdf2Provider(provider: =Pbkdf2Provider): void {
+  let Pbkdf2Provider(library, =derive, =sha256) = provider
+  endPbkdf2Function(fn: derive)
+  endSha256Function(fn: sha256)
+  let status = closeDynamicLibrary(library: library)
+  if (status.value != 0) {
+    return panic("dlclose failed for a live PBKDF2 OpenSSL provider")
+  }
+  return void
+}
+
 function releaseAesProvider(provider: =AesProvider): void {
   let AesProvider(
     library,
@@ -665,6 +731,82 @@ function providerFailure(
   detail: String,
 ): ProviderError {
   return ProviderError(message: "crypto." + operation + ": " + detail)
+}
+
+function pbkdf2Failure(detail: String): ProviderError {
+  let error = providerFailure(operation: "pbkdf2Sha256", detail: detail)
+  log.error(message: error.message)
+  return error
+}
+
+// The public crypto boundary validates these bounds too. Enforcing them at
+// the literal C ABI keeps every Int representable by OpenSSL's signed int.
+export function pbkdf2Sha256(
+  password: Bytes,
+  salt: Bytes,
+  iterations: Int,
+  keyLength: Int,
+): Result<Bytes, ProviderError> {
+  let passwordLength = bytes.length(of: password)
+  let saltLength = bytes.length(of: salt)
+  if (iterations < 1 || iterations > 1000000) {
+    return Err(pbkdf2Failure(detail: "iterations must be between 1 and 1000000"))
+  }
+  if (keyLength < 1 || keyLength > 1024) {
+    return Err(pbkdf2Failure(detail: "keyLength must be between 1 and 1024"))
+  }
+  if (passwordLength > 67108864 || saltLength > 67108864) {
+    return Err(pbkdf2Failure(detail: "password and salt must each fit within 64 MiB"))
+  }
+  return match openPbkdf2Provider() {
+    Err(error) => Err(pbkdf2Failure(detail: error.message)),
+    Ok(=provider) => match allocateBuffer(capacity: keyLength) {
+      Err(error) => {
+        releasePbkdf2Provider(provider: provider)
+        produce Err(pbkdf2Failure(detail: error.message))
+      },
+      Ok(=output) => {
+        let Pbkdf2Provider(library, =derive, =sha256) = provider
+        let digest = callSha256(fn: *sha256)
+        if (digest == nullDigest) {
+          releaseBuffer(buffer: output)
+          releasePbkdf2Provider(provider: Pbkdf2Provider(
+            library: library, derive: derive, sha256: sha256,
+          ))
+          produce Err(pbkdf2Failure(detail: "EVP_sha256 returned no SHA-256 digest"))
+        } else {
+          let OwnedBuffer(=storage, =reservation, allocated) = output
+          let status = callPbkdf2(
+            fn: *derive,
+            password: *password,
+            passwordLength: CInt(value: passwordLength),
+            salt: *salt,
+            saltLength: CInt(value: saltLength),
+            iterations: CInt(value: iterations),
+            digest: digest,
+            keyLength: CInt(value: keyLength),
+            output: *storage,
+          )
+          releasePbkdf2Provider(provider: Pbkdf2Provider(
+            library: library, derive: derive, sha256: sha256,
+          ))
+          if (status.value != 1) {
+            // Failed providers can have initialized a prefix. Erase it before
+            // releasing host storage and its managed allocation reservation.
+            fillBytes(destination: *storage, value: FillByte(value: 0), count: HostSize(value: allocated))
+            releaseBytes(storage: storage)
+            managedStorage.release(reservation: reservation)
+            produce Err(pbkdf2Failure(detail: "PKCS5_PBKDF2_HMAC failed; check the host OpenSSL provider configuration"))
+          } else {
+            produce Ok(freezeBuffer(
+              buffer: OwnedBuffer(storage: storage, reservation: reservation, allocated: allocated),
+              initialized: keyLength,
+            ))
+          }
+        }
+      },
+    },
+  }
 }
 
 function finishAesFailure(

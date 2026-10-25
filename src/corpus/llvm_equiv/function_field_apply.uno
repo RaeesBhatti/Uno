@@ -1,7 +1,7 @@
-type Box<T> = Box(complete: (T) => T)
+type Box<T> = Box(complete: (value: T) => T)
 
 function apply<T>(box: Box<T>, value: T): T {
-  return box.complete(value)
+  return box.complete(value: value)
 }
 
 export function main(): Int {

@@ -1,3 +1,4 @@
+import "posix:env" as fixtureEnv
 import "uno:crypto" as crypto
 import "posix:fs"
 import "posix:io"
@@ -14,7 +15,7 @@ export function main(): Int {
   return match crypto.randomHex(byteCount: 12) {
     Err(_) => 1,
     Ok(random) => probe(
-      root: requiredPath(value: "/private/tmp"),
+      root: requiredRoot(),
       child: requiredPath(value: "uno-fs-directory-" + random),
     ),
   }
@@ -68,6 +69,14 @@ function probe(root: Path, child: Path): Int {
 
 function requiredPath(value: String): Path {
   return match path.fromString(value: value) {
+    Err(error) => panic(inspect(error)),
+    Ok(found) => found,
+  }
+}
+
+function requiredRoot(): Path {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
+  return match path.canonicalize(path: requiredPath(value: tempRoot)) {
     Err(error) => panic(inspect(error)),
     Ok(found) => found,
   }

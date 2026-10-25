@@ -99,7 +99,6 @@ extern "<fcntl.h>" for posix {
   constant "F_GETFL" as getStatusFlags: HostInt
   constant "F_SETFL" as setStatusFlags: HostInt
   constant "O_NONBLOCK" as nonblockingFlag: HostInt
-  constant "F_SETNOSIGPIPE" as setNoSigpipe: HostInt
 
   variadic function "fcntl" as hostGetFlags(
     descriptor: RawDescriptor,
@@ -211,7 +210,6 @@ export function adoptReadDescriptor(
 ): Result<=ReadStream, SystemError> {
   return match configureDescriptor(
     descriptor: descriptor,
-    suppressSigpipe: false,
   ) {
     Ok(_) => Ok(fromReadDescriptor(descriptor: descriptor)),
     Err(HostErrno(code)) => {
@@ -234,13 +232,13 @@ export function adoptReadDescriptor(
   }
 }
 
-/// Adopt a fresh host descriptor and establish write/non-SIGPIPE invariants.
+/// Adopt a fresh host descriptor and establish nonblocking/close-on-exec flags.
+/// Native startup establishes the process-wide managed SIGPIPE policy.
 export function adoptWriteDescriptor(
   descriptor: RawDescriptor,
 ): Result<=WriteStream, SystemError> {
   return match configureDescriptor(
     descriptor: descriptor,
-    suppressSigpipe: true,
   ) {
     Ok(_) => Ok(fromWriteDescriptor(descriptor: descriptor)),
     Err(HostErrno(code)) => {
@@ -469,7 +467,6 @@ export function pipe(unused: Int): Result<=Pipe, SystemError> {
   releasePipeDescriptors(of: descriptors)
   return match configureDescriptor(
     descriptor: readDescriptor,
-    suppressSigpipe: false,
   ) {
     Err(HostErrno(code)) => closePipeAfterFailure(
       readDescriptor: readDescriptor,
@@ -478,7 +475,6 @@ export function pipe(unused: Int): Result<=Pipe, SystemError> {
     ),
     Ok(_) => match configureDescriptor(
       descriptor: writeDescriptor,
-      suppressSigpipe: true,
     ) {
       Err(HostErrno(code)) => closePipeAfterFailure(
         readDescriptor: readDescriptor,
@@ -504,7 +500,6 @@ export function childInputPipe(unused: Int): Result<=ChildInputPipe, SystemError
       let StreamReading(descriptor) = read
       produce match configureChildDescriptor(
         descriptor: descriptor,
-        restoreSigpipe: false,
       ) {
         Ok(_) => Ok(ChildInputPipe(
           parent: write,
@@ -527,7 +522,7 @@ export function childInputPipe(unused: Int): Result<=ChildInputPipe, SystemError
 }
 
 /// Create a pipe whose parent read endpoint is nonblocking and whose child
-/// write endpoint is blocking with ordinary SIGPIPE behavior.
+/// write endpoint is blocking. Spawn establishes ordinary child SIGPIPE behavior.
 export function childOutputPipe(unused: Int): Result<=ChildOutputPipe, SystemError> {
   return match pipe(unused: unused) {
     Err(error) => Err(error),
@@ -536,7 +531,6 @@ export function childOutputPipe(unused: Int): Result<=ChildOutputPipe, SystemErr
       let StreamWriting(descriptor) = write
       produce match configureChildDescriptor(
         descriptor: descriptor,
-        restoreSigpipe: true,
       ) {
         Ok(_) => Ok(ChildOutputPipe(
           parent: read,
@@ -568,7 +562,6 @@ export function childPipeline(unused: Int): Result<=ChildPipeline, SystemError> 
       let StreamWriting(writeDescriptor) = write
       produce match configureChildDescriptor(
         descriptor: readDescriptor,
-        restoreSigpipe: false,
       ) {
         Err(HostErrno(code)) => childPipelineConfigurationFailed(
           readDescriptor: readDescriptor,
@@ -577,7 +570,6 @@ export function childPipeline(unused: Int): Result<=ChildPipeline, SystemError> 
         ),
         Ok(_) => match configureChildDescriptor(
           descriptor: writeDescriptor,
-          restoreSigpipe: true,
         ) {
           Err(HostErrno(code)) => childPipelineConfigurationFailed(
             readDescriptor: readDescriptor,
@@ -628,7 +620,6 @@ function childPipelineConfigurationFailed(
 
 function configureDescriptor(
   descriptor: RawDescriptor,
-  suppressSigpipe: Bool,
 ): Result<Int, HostErrno> {
   let descriptorFlags = hostGetFlags(
     descriptor: descriptor,
@@ -670,20 +661,7 @@ function configureDescriptor(
   if (nonblockingStatus.value < 0) {
     return Err(HostErrno(code: nonblockingErrno))
   }
-  if (!suppressSigpipe) {
-    return Ok(0)
-  }
-  let sigpipeStatus = hostSetFlags(
-    descriptor: descriptor,
-    command: setNoSigpipe,
-    flags: HostInt(value: 1),
-  )
-  let sigpipeErrno = hostErrno.value
-  return if (sigpipeStatus.value < 0) {
-    produce Err(HostErrno(code: sigpipeErrno))
-  } else {
-    produce Ok(0)
-  }
+  return Ok(0)
 }
 
 /// Establish the flags required of a descriptor which will cross exec as
@@ -691,7 +669,6 @@ function configureDescriptor(
 /// owned inside this module; it is never applied to an arbitrary Stream.
 function configureChildDescriptor(
   descriptor: RawDescriptor,
-  restoreSigpipe: Bool,
 ): Result<Int, HostErrno> {
   let descriptorFlags = hostGetFlags(
     descriptor: descriptor,
@@ -733,20 +710,7 @@ function configureChildDescriptor(
   if (blockingStatus.value < 0) {
     return Err(HostErrno(code: blockingErrno))
   }
-  if (!restoreSigpipe) {
-    return Ok(0)
-  }
-  let sigpipeStatus = hostSetFlags(
-    descriptor: descriptor,
-    command: setNoSigpipe,
-    flags: HostInt(value: 0),
-  )
-  let sigpipeErrno = hostErrno.value
-  return if (sigpipeStatus.value < 0) {
-    produce Err(HostErrno(code: sigpipeErrno))
-  } else {
-    produce Ok(0)
-  }
+  return Ok(0)
 }
 
 function includePowerOfTwoFlag(flags: Int, flag: Int): Int {
@@ -851,7 +815,7 @@ export function duplicateRead(stream: =ReadStream): =DuplicateReadStep {
       error: hostError(operation: "stream.duplicateRead", code: duplicateErrno),
     )
   }
-  return match configureDescriptor(descriptor: duplicate, suppressSigpipe: false) {
+  return match configureDescriptor(descriptor: duplicate) {
     Ok(_) => DuplicatedRead(
       original: StreamReading(descriptor: descriptor),
       duplicate: StreamReading(descriptor: duplicate),
@@ -883,7 +847,7 @@ export function duplicateWrite(stream: =WriteStream): =DuplicateWriteStep {
       error: hostError(operation: "stream.duplicateWrite", code: duplicateErrno),
     )
   }
-  return match configureDescriptor(descriptor: duplicate, suppressSigpipe: true) {
+  return match configureDescriptor(descriptor: duplicate) {
     Ok(_) => DuplicatedWrite(
       original: StreamWriting(descriptor: descriptor),
       duplicate: StreamWriting(descriptor: duplicate),
@@ -923,7 +887,6 @@ export function duplicateChildWrite(
   }
   return match configureChildDescriptor(
     descriptor: duplicate,
-    restoreSigpipe: true,
   ) {
     Ok(_) => DuplicatedChildWrite(
       original: ChildStreamWriting(descriptor: descriptor),

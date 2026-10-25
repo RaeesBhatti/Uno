@@ -2,7 +2,7 @@
 
 export async function map<T, U, E>(
   of: AsyncResult<T, E>,
-  transform: (T) => U,
+  transform: (value: T) => U,
 ): AsyncResult<U, E> {
   let r = await of
   return match r {
@@ -13,7 +13,7 @@ export async function map<T, U, E>(
 
 export async function mapErr<T, E, F>(
   of: AsyncResult<T, E>,
-  to: (E) => F,
+  to: (error: E) => F,
 ): AsyncResult<T, F> {
   let r = await of
   return match r {

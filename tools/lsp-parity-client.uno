@@ -17,8 +17,8 @@ import "uno:list"
 import "uno:string"
 import "posix:env"
 import "posix:io"
-import "posix:process"
-import { RunResult, LegacyCleanupFailed } from "posix:process"
+import { Capture, InheritEnvironment, InheritWorkingDirectory, RunInput } from "posix:process"
+import "uno:bytes" as bytes
 import "file:./lib.uno" as lib
 import { type Pred, Yes, No } from "file:./lib.uno"
 
@@ -307,50 +307,41 @@ function runClient(binary: String): Int {
     didClose(uri: largeUri),
     "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
   ]
-  let timeoutBin = match env.get(name: "UNO_TIMEOUT_BIN") {
-    Some(path) => path,
-    None => if (lib.fileExists(path: "/opt/homebrew/bin/timeout") == Yes) {
-      produce "/opt/homebrew/bin/timeout"
-    } else {
-      produce "/usr/bin/timeout"
-    },
-  }
-  return match process.runWithInputLegacy(
-    cmd: timeoutBin,
-    args: [
-      "--signal=TERM", "--kill-after=3s", "45s", "/usr/bin/env",
-      "UNO_MAX_HEAP_BYTES=536870912", "UNO_STACK_SIZE=67108864", binary, "lsp",
-    ],
-    input: frameAll(requests: requests, acc: ""),
+  return match lib.runCaptureBounded(
+    cmd: "/usr/bin/env",
+    args: ["UNO_MAX_HEAP_BYTES=536870912", "UNO_STACK_SIZE=67108864", binary, "lsp"],
+    seconds: 45, environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory,
+    input: RunInput(bytes: bytes.fromUtf8(of: frameAll(requests: requests, acc: ""))),
+    stdoutBytes: 4194304, stderrBytes: 4194304,
   ) {
     Err(error) => {
       io.eprint(message: "error: cannot run bounded LSP server: " + error.message)
       produce 2
     },
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "lsp-parity-client.run",
-    ),
-    Ok(RunResult(exitCode, stdout, stderr)) => if (exitCode != 0) {
-      io.eprint(
-        message: "error: LSP exited " + int.toString(of: exitCode) + "\n" + stderr,
-      )
-      produce 1
-    } else {
-      produce match parseFrames(rest: stdout, acc: []) {
-        Err(error) => {
-          io.eprint(message: "error: invalid LSP output: " + error.message)
-          produce 1
-        },
-        Ok(messages) => validate(
-          messages: messages,
-          uri: uri,
-          workspaceUri: workspaceUri,
-          shapeUri: shapeUri,
-          namedDependencyUri: namedDependencyUri,
-          largeUri: largeUri,
-        ),
+    Ok(Capture(status, outputBytes, errorBytes)) => {
+      let exitCode = lib.exitCode(status: status)
+      let stdout = lib.outputText(contents: outputBytes, operation: "process stdout")
+      let stderr = lib.outputText(contents: errorBytes, operation: "process stderr")
+      produce if (exitCode != 0) {
+        io.eprint(
+          message: "error: LSP exited " + int.toString(of: exitCode) + "\n" + stderr,
+        )
+        produce 1
+      } else {
+        produce match parseFrames(rest: stdout, acc: []) {
+          Err(error) => {
+            io.eprint(message: "error: invalid LSP output: " + error.message)
+            produce 1
+          },
+          Ok(messages) => validate(
+            messages: messages,
+            uri: uri,
+            workspaceUri: workspaceUri,
+            shapeUri: shapeUri,
+            namedDependencyUri: namedDependencyUri,
+            largeUri: largeUri,
+          ),
+        }
       }
     },
   }

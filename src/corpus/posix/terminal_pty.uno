@@ -1,3 +1,4 @@
+import "posix:env" as fixtureEnv
 import "uno:bytes"
 import "uno:list" as list
 import "uno:string"
@@ -53,11 +54,12 @@ import {
 } from "posix:terminal"
 
 export function main(): Int {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
   let shell = match process.searchPath(name: "sh") {
     Err(error) => panic(error.message),
     Ok(found) => found,
   }
-  let root = requiredPath(value: "/tmp")
+  let root = requiredPath(value: tempRoot)
   let environment = match process.environmentVariable(
     name: "UNO_TERMINAL",
     value: "inherited-with-override",

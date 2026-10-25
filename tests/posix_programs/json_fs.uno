@@ -1,3 +1,4 @@
+import "posix:env" as fixtureEnv
 // Portable dynamic JSON over POSIX filesystem I/O.
 import "uno:json_value" as json
 import "posix:fs"
@@ -7,18 +8,19 @@ import { type Path } from "posix:path"
 import "uno:string"
 
 export function main(): Int {
-  return match path.fromString(value: "/tmp/uno_posix_json_fs_test.json") {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
+  return match path.fromString(value: tempRoot + "/uno_posix_json_fs_test.json") {
     Err(e) => {
       io.eprint(message: e.message)
       produce 1
     },
-    Ok(filePath) => run(path: filePath),
+    Ok(filePath) => run(file: filePath),
   }
 }
 
-function run(path: Path): Int {
+function run(file: Path): Int {
   let raw = "{\"ok\":true,\"n\":42}"
-  let writeCode = match fs.writeText(path: path, contents: raw) {
+  let writeCode = match fs.writeText(path: file, contents: raw) {
     Err(e) => {
       io.eprint(message: e.message)
       produce 1
@@ -27,7 +29,7 @@ function run(path: Path): Int {
   }
   if (!(writeCode == 0)) { return writeCode }
 
-  let text = match fs.readText(path: path, maximumBytes: 1048576) {
+  let text = match fs.readText(path: file, maximumBytes: 1048576) {
     Ok(found) => found,
     Err(e) => {
       io.eprint(message: e.message)

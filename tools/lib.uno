@@ -8,8 +8,15 @@ import { Present, Missing } from "posix:fs"
 import "posix:env"
 import "posix:process"
 import "file:../src/host_fs.uno" as hostFs
-import { type IoError } from "posix:io"
-import { type =RunResult, RunResult, LegacyCleanupFailed } from "posix:process"
+import {
+  type Capture, type ExitStatus, Capture, type Environment, type WorkingDirectory, type RunInput,
+  InheritEnvironment, InheritWorkingDirectory, RunClosedInput, RunRequest,
+  ChildProcess, Exited, Signaled, RunStatusFinished, RunStatusWaitFailed,
+  RunStatusFinishedWithCleanupErrors, RunStatusWaitFailedWithCleanupErrors,
+} from "posix:process"
+import { type SystemError } from "posix:system"
+import { type Bytes } from "uno:bytes"
+import "uno:bytes" as bytes
 
 export type Pred = | Yes | No
 
@@ -116,7 +123,7 @@ function trimLeftGo(s: String, i: Int, n: Int): String {
       Ok(v) => v,
       Err(_) => n,
     })
-    if (ch == " " || ch == "\n" || ch == "" || ch == "\t") {
+    if (ch == " " || ch == "\n" || ch == "\u{D}" || ch == "\t") {
       return trimLeftGo(
         s: s,
         i: match i + 1 {
@@ -145,7 +152,7 @@ function trimRightGo(s: String, n: Int): String {
       Err(_) => 0,
     }
     let ch = string.slice(of: s, from: i, to: n)
-    if (ch == " " || ch == "\n" || ch == "" || ch == "\t") {
+    if (ch == " " || ch == "\n" || ch == "\u{D}" || ch == "\t") {
       return trimRightGo(s: s, n: i)
     } else {
       return string.slice(of: s, from: 0, to: n)
@@ -153,68 +160,33 @@ function trimRightGo(s: String, n: Int): String {
   }
 }
 
-/// Split on newlines (drops empty trailing line).
+/// Split LF-delimited text, dropping the final empty segment and a CR before LF.
+/// Byte offsets keep each source scan linear and avoid per-character recursion.
 export function lines(s: String): List<String> {
-  return linesGo(s: s, i: 0, start: 0, acc: [])
+  return splitLines(contents: bytes.fromUtf8(of: s), start: 0, reversed: [])
 }
 
-function linesGo(s: String, i: Int, start: Int, acc: List<String>): List<String> {
-  let n = string.length(of: s)
-  if (i >= n) {
-    if (start < n) {
-      return list.append(item: string.slice(of: s, from: start, to: n), onto: acc)
+function splitLines(contents: Bytes, start: Int, reversed: List<String>): List<String> {
+  return match bytes.indexOf(in: contents, needle: bytes.u8(of: 10), from: start) {
+    None => if (start == bytes.length(of: contents)) {
+      produce list.reverse(of: reversed)
     } else {
-      return acc
-    }
-  } else {
-    let ch = string.slice(of: s, from: i, to: match i + 1 {
-      Ok(v) => v,
-      Err(_) => n,
-    })
-    if (ch == "\n") {
-      let line = string.slice(of: s, from: start, to: i)
-      let next = match i + 1 {
-        Ok(v) => v,
-        Err(_) => i,
-      }
-      // Drop a trailing carriage return.
-      let clean = if (string.length(of: line) > 0
-        && string.slice(
-          of: line,
-          from: match string.length(of: line) - 1 {
-            Ok(v) => v,
-            Err(_) => 0,
-          },
-          to: string.length(of: line),
-        ) == "") {
-        produce string.slice(
-          of: line,
-          from: 0,
-          to: match string.length(of: line) - 1 {
-            Ok(v) => v,
-            Err(_) => 0,
-          },
-        )
-      } else {
-        produce line
-      }
-      return linesGo(
-        s: s,
-        i: next,
-        start: next,
-        acc: list.append(item: clean, onto: acc),
-      )
-    } else {
-      return linesGo(
-        s: s,
-        i: match i + 1 {
-          Ok(v) => v,
-          Err(_) => i,
-        },
-        start: start,
-        acc: acc,
-      )
-    }
+      let finalLine = outputText(contents: bytes.slice(of: contents, from: start, to: bytes.length(of: contents)), operation: "tools.lines final segment")
+      produce list.reverse(of: list.prepend(item: finalLine, onto: reversed))
+    },
+    Some(end) => {
+      let cleanEnd = if (end > start) {
+        let previous = match end - 1 { Ok(value) => value, Err(_) => panic("newline offset underflow") }
+        produce match bytes.readU8(of: contents, at: previous) {
+          Ok(13) => previous,
+          Ok(_) => end,
+          Err(_) => panic("newline offset outside source bytes"),
+        }
+      } else { produce end }
+      let line = outputText(contents: bytes.slice(of: contents, from: start, to: cleanEnd), operation: "tools.lines segment")
+      let next = match end + 1 { Ok(value) => value, Err(_) => panic("newline offset overflow") }
+      produce splitLines(contents: contents, start: next, reversed: list.prepend(item: line, onto: reversed))
+    },
   }
 }
 
@@ -270,197 +242,114 @@ export function secondField(s: String): String {
   }
 }
 
-/// Run and return exit code (field access only within this match arm).
-export function runExit(cmd: String, args: List<String>): Int {
-  return match process.runLegacy(cmd: cmd, args: args) {
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "tools.runExit",
-    ),
-    Ok(RunResult(exitCode, _, _)) => exitCode,
-    Err(e) => {
-      io.eprint(message: "spawn failed: " + e.message)
-      produce 2
+/// Convert a child observation to the conventional CLI exit status.
+export function exitCode(status: ExitStatus): Int {
+  return match status {
+    Exited(code) => code,
+    Signaled(signal) => match 128 + signal {
+      Ok(code) => code,
+      Err(_) => panic("child signal cannot be represented as a CLI exit status: " + inspect(signal)),
     },
   }
 }
 
-/// Run a potentially untrusted compiler/program behind a hard wall-clock bound.
-/// Exit 124 is GNU timeout's stable timeout result; 137 means its kill grace
-/// elapsed. The timeout executable is explicit and overridable for non-Homebrew
-/// hosts instead of relying on shell PATH behavior.
-export function runExitBounded(
-  cmd: String,
-  args: List<String>,
-  seconds: Int,
-): Int {
-  let timeoutBin = match env.get(name: "UNO_TIMEOUT_BIN") {
-    Some(path) => path,
-    None => if (fileExists(path: "/opt/homebrew/bin/timeout") == Yes) {
-      produce "/opt/homebrew/bin/timeout"
-    } else {
-      produce "/usr/bin/timeout"
-    },
-  }
-  let withCmd = list.prepend(item: cmd, onto: args)
-  let withDuration = list.prepend(
-    item: intStr(n: seconds) + "s",
-    onto: withCmd,
-  )
-  let boundedArgs = list.prepend(item: "--kill-after=2s", onto: withDuration)
-  return match process.runLegacy(cmd: timeoutBin, args: boundedArgs) {
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "tools.runExitBounded",
-    ),
-    Ok(RunResult(exitCode, _, _)) => exitCode,
-    Err(e) => {
-      io.eprint(
-        message: "bounded spawn failed: " + e.message + " (timeout=" + timeoutBin + ")",
-      )
-      produce 2
-    },
+/// Decode only output that the caller explicitly requires as text.
+export function outputText(contents: Bytes, operation: String): String {
+  return match bytes.toUtf8(of: contents) {
+    Some(text) => text,
+    None => panic(operation + ": process output is not valid UTF-8; bytes=" + inspect(contents)),
   }
 }
 
-/// Run a bounded command while preserving its complete, explicit result.
-/// Diagnostic gates use this instead of treating an arbitrary nonzero exit as
-/// proof of the particular rejection they intended to test.
+/// Diagnostic capture requires every execution and resource choice.
 export function runCaptureBounded(
-  cmd: String,
-  args: List<String>,
-  seconds: Int,
-): Result<=RunResult, IoError> {
-  let timeoutBin = match env.get(name: "UNO_TIMEOUT_BIN") {
-    Some(path) => path,
-    None => if (fileExists(path: "/opt/homebrew/bin/timeout") == Yes) {
-      produce "/opt/homebrew/bin/timeout"
-    } else {
-      produce "/usr/bin/timeout"
-    },
-  }
-  let withCmd = list.prepend(item: cmd, onto: args)
-  let withDuration = list.prepend(
-    item: intStr(n: seconds) + "s",
-    onto: withCmd,
-  )
-  let boundedArgs = list.prepend(item: "--kill-after=2s", onto: withDuration)
-  return process.runLegacy(cmd: timeoutBin, args: boundedArgs)
-}
-
-/// Bounded command with inherited stdio for long-running build steps.
-export function runInheritBounded(
-  cmd: String,
-  args: List<String>,
-  seconds: Int,
-): Int {
-  let timeoutBin = match env.get(name: "UNO_TIMEOUT_BIN") {
-    Some(path) => path,
-    None => if (fileExists(path: "/opt/homebrew/bin/timeout") == Yes) {
-      produce "/opt/homebrew/bin/timeout"
-    } else {
-      produce "/usr/bin/timeout"
-    },
-  }
-  let withCmd = list.prepend(item: cmd, onto: args)
-  let withDuration = list.prepend(
-    item: intStr(n: seconds) + "s",
-    onto: withCmd,
-  )
-  let boundedArgs = list.prepend(item: "--kill-after=2s", onto: withDuration)
-  return match process.runInheritLegacy(cmd: timeoutBin, args: boundedArgs) {
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "tools.runInheritBounded",
-    ),
-    Ok(RunResult(exitCode, _, _)) => exitCode,
-    Err(e) => {
-      io.eprint(
-        message: "bounded spawn failed: " + e.message + " (timeout=" + timeoutBin + ")",
-      )
-      produce 2
+  cmd: String, args: List<String>, seconds: Int,
+  environment: Environment, workingDirectory: WorkingDirectory, input: RunInput,
+  stdoutBytes: Int, stderrBytes: Int,
+): Result<Capture, SystemError> {
+  return match process.command(program: cmd, arguments: args) {
+    Err(error) => Err(error),
+    Ok(command) => match seconds * 1000 {
+      Err(_) => panic("process duration overflow for " + cmd + ": " + inspect(seconds)),
+      Ok(milliseconds) => match process.runTimeout(milliseconds: milliseconds) {
+        Err(error) => Err(error),
+        Ok(timeout) => match process.outputLimit(bytes: stdoutBytes) {
+          Err(error) => Err(error),
+          Ok(stdoutLimit) => match process.outputLimit(bytes: stderrBytes) {
+            Err(error) => Err(error),
+            Ok(stderrLimit) => match process.run(request: RunRequest(
+                command: command, environment: environment, workingDirectory: workingDirectory,
+                input: input, timeout: timeout, stdoutLimit: stdoutLimit, stderrLimit: stderrLimit,
+            )) {
+              Err(error) => Err(error),
+              Ok(=outcome) => process.completedCapture(outcome: outcome, operation: "tools command " + cmd),
+            },
+          },
+        },
+      },
     },
   }
 }
 
-/// Bounded command whose trimmed stdout is required by the caller.
-/// Failures are logged and represented by an empty string.
-export function runStdoutBounded(
-  cmd: String,
-  args: List<String>,
-  seconds: Int,
-): String {
-  let timeoutBin = match env.get(name: "UNO_TIMEOUT_BIN") {
-    Some(path) => path,
-    None => if (fileExists(path: "/opt/homebrew/bin/timeout") == Yes) {
-      produce "/opt/homebrew/bin/timeout"
-    } else {
-      produce "/usr/bin/timeout"
-    },
-  }
-  let withCmd = list.prepend(item: cmd, onto: args)
-  let withDuration = list.prepend(
-    item: intStr(n: seconds) + "s",
-    onto: withCmd,
-  )
-  let boundedArgs = list.prepend(item: "--kill-after=2s", onto: withDuration)
-  return match process.runLegacy(cmd: timeoutBin, args: boundedArgs) {
-    Err(e) => {
-      io.eprint(message: "bounded spawn failed: " + e.message + " (command=" + cmd + ")")
-      produce ""
-    },
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "tools.runStdoutBounded",
-    ),
-    Ok(RunResult(exitCode, stdout, stderr)) => if (exitCode == 0) {
-      produce trim(s: stdout)
-    } else {
-      io.eprint(
-        message: "command failed: " + cmd + " exit=" + intStr(n: exitCode)
-          + " " + trim(s: stderr),
-      )
-      produce ""
+/// Tool commands have a deliberate five-minute, 4 MiB diagnostic policy.
+export function runExit(cmd: String, args: List<String>): Int {
+  return runExitBounded(cmd: cmd, args: args, seconds: 300)
+}
+
+export function runExitBounded(cmd: String, args: List<String>, seconds: Int): Int {
+  return match runCaptureBounded(
+    cmd: cmd, args: args, seconds: seconds,
+    environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+    stdoutBytes: 4194304, stderrBytes: 4194304,
+  ) {
+    Err(error) => panic("cannot execute " + cmd + ": " + error.message),
+    Ok(Capture(status, _, stderr)) => {
+      let code = exitCode(status: status)
+      if (code != 0) { io.eprint(message: cmd + " failed: " + inspect(status) + "; stderr=" + outputText(contents: stderr, operation: cmd + " stderr")) }
+      produce code
     },
   }
 }
 
-/// Run and return trimmed stdout when exit code is 0; else empty.
+/// Inherited streams require an external timer because runInherited is unbounded.
+/// The timeout command is an explicit PATH program; missing installation is an error.
+export function runInheritBounded(cmd: String, args: List<String>, seconds: Int): Int {
+  let duration = match seconds * 1000 {
+    Err(_) => panic("inherited process duration overflow: " + inspect(seconds)),
+    Ok(milliseconds) => match process.runTimeout(milliseconds: milliseconds) {
+      Err(error) => panic("invalid inherited process duration: " + error.message),
+      Ok(_) => intStr(n: seconds) + "s",
+    },
+  }
+  let command = match process.command(program: "timeout", arguments: list.prepend(
+      item: "--kill-after=2s", onto: list.prepend(item: duration, onto: list.prepend(item: cmd, onto: args)),
+  )) {
+    Err(error) => panic("invalid inherited command " + cmd + ": " + error.message),
+    Ok(value) => value,
+  }
+  return match process.runInherited(command: command, environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, family: ChildProcess) {
+    Err(error) => panic("cannot execute inherited command " + cmd + ": " + error.message),
+    Ok(RunStatusFinished(status)) => exitCode(status: status),
+    Ok(RunStatusFinishedWithCleanupErrors(status, errors)) => panic(cmd + " completed with cleanup errors: " + inspect(status) + "; " + inspect(errors)),
+    Ok(RunStatusWaitFailed(=child, error)) => process.abortAfterCleanupFailure(process: child, errors: [error], operation: "tools inherited " + cmd),
+    Ok(RunStatusWaitFailedWithCleanupErrors(=child, error, errors)) => process.abortAfterCleanupFailure(process: child, errors: list.prepend(item: error, onto: errors), operation: "tools inherited " + cmd),
+  }
+}
+
+export function runStdoutBounded(cmd: String, args: List<String>, seconds: Int): String {
+  return match runCaptureBounded(
+    cmd: cmd, args: args, seconds: seconds,
+    environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+    stdoutBytes: 4194304, stderrBytes: 4194304,
+  ) {
+    Err(error) => panic("cannot capture " + cmd + ": " + error.message),
+    Ok(Capture(Exited(0), stdout, _)) => trim(s: outputText(contents: stdout, operation: cmd)),
+    Ok(Capture(status, stdout, stderr)) => panic(cmd + " failed: " + inspect(status) + "; stdout=" + inspect(stdout) + "; stderr=" + outputText(contents: stderr, operation: cmd + " stderr")),
+  }
+}
+
 export function runStdout(cmd: String, args: List<String>): String {
-  return match process.runLegacy(cmd: cmd, args: args) {
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "tools.runStdout",
-    ),
-    Ok(RunResult(exitCode, stdout, _)) => if (exitCode == 0) {
-      produce trim(s: stdout)
-    } else {
-      produce ""
-    },
-    Err(_) => "",
-  }
-}
-
-/// Run; return exit code, and print stderr on failure. Prefer runExit/runStdout.
-export function runOk(cmd: String, args: List<String>): Pred {
-  return match process.runLegacy(cmd: cmd, args: args) {
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "tools.runOk",
-    ),
-    Ok(RunResult(exitCode, _, _)) => if (exitCode == 0) {
-      produce Yes
-    } else {
-      produce No
-    },
-    Err(_) => No,
-  }
+  return runStdoutBounded(cmd: cmd, args: args, seconds: 300)
 }
 
 export function mkdirp(path: String): Int {
@@ -508,28 +397,9 @@ export function chmodX(path: String): Int {
   return runExit(cmd: "chmod", args: ["+x", path])
 }
 
-/// Create a unique temp directory; returns path or empty on failure.
+/// Create a unique temp directory or fail with the command diagnostics.
 export function tmpDir(prefix: String): String {
-  // Inline process.runLegacy (avoid re-wrapping RunResult across helpers — field
-  // access on returned records has been flaky under selfhost emit).
-  let tmpl = "/tmp/" + prefix + ".XXXXXX"
-  return match process.runLegacy(cmd: "mktemp", args: ["-d", tmpl]) {
-    Err(e) => {
-      io.eprint(message: "mktemp spawn failed: " + e.message)
-      produce ""
-    },
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "tools.tmpDir",
-    ),
-    Ok(RunResult(exitCode, stdout, stderr)) => if (exitCode == 0) {
-      produce trim(s: stdout)
-    } else {
-      io.eprint(message: "mktemp exit=" + intStr(n: exitCode) + " " + stderr)
-      produce ""
-    },
-  }
+  return runStdoutBounded(cmd: "mktemp", args: ["-d", "-t", prefix + ".XXXXXX"], seconds: 10)
 }
 
 export function fileExists(path: String): Pred {

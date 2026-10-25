@@ -1,5 +1,7 @@
 import "uno:string" as string
 import "file:../../src/emit_llvm.uno" as llvm
+import { LoadedModule, SourceImplementation } from "file:../../src/modules.uno"
+import { LinuxX64 } from "file:../../src/target.uno"
 import {
   type Module,
   Module,
@@ -30,10 +32,16 @@ function fixtureModule(): Module {
 }
 
 export function main(): Int {
-  let output = llvm.emitModule(
-    module: fixtureModule(),
-    sourcePath: "fixture.uno",
+  let output = llvm.emitProgram(
+    mods: [LoadedModule(
+      path: "fixture.uno",
+      source: "",
+      module: fixtureModule(),
+      webImplementation: SourceImplementation,
+    )],
+    entryPath: "fixture.uno",
+    selectedTarget: LinuxX64,
   )
-  return string.contains(of: output, fragment: "ret %UnoVal { i64 1, i64 42 }")
-    && string.contains(of: output, fragment: "define i32 @main") ? 42 : 1
+  return string.contains(of: output, substring: "ret %UnoVal { i64 1, i64 42 }")
+    && string.contains(of: output, substring: "define i32 @main") ? 42 : 1
 }

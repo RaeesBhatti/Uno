@@ -4,12 +4,21 @@
 import "uno:list"
 import "uno:string"
 import "file:./util.uno" as util
+import "file:./operators.uno" as operators
+import "file:./token.uno" as token
 import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./ast.uno" as ast
 import {
   type Module,
   type Decl,
   type Expr,
+  type NamedValue,
+  type LabeledValue,
+  LabeledValue,
+  type MatchArm,
+  type DictionaryEntry,
+  type TemplateInterpolation,
+  PAlias,
   type TypeExpr,
   type Param,
   type Import,
@@ -136,6 +145,7 @@ import {
   PLitBool,
   PLitVoid,
   PCtor,
+  PResolvedCtor,
   PList,
   CtorNullary,
   CtorPayload,
@@ -284,7 +294,7 @@ function formatDecl(d: Decl): String {
       } else {
         produce ""
       }
-      produce head + sigil + name + ann + " = " + formatExpr(e: value) + "\n"
+      produce formatPrefixedExpr(e: value, prefix: head + sigil + name + ann + " = ", indent: "", proof: false) + "\n"
     },
     DTypeEquation(name: name, linear: lin, generics: generics, rhs: rhs, exported: exported, span: _) =>
       (if (exported) { produce "export " } else { produce "" })
@@ -349,14 +359,11 @@ function formatDecl(d: Decl): String {
         EBinary(op: OpEq, left: left, right: right, span: _) => if (
           string.length(of: "  " + flat) > 100
         ) {
-          produce formatProofExprPrec(e: left, indent: "  ", parent: binPrecedence(op: OpEq))
+          produce formatProofExprPrec(e: left, indent: "  ", parent: operators.leftOperandMin(op: OpEq))
             + "\n  == " + formatProofExprPrec(
               e: right,
               indent: "  ",
-              parent: match binPrecedence(op: OpEq) + 1 {
-                Ok(value) => value,
-                Err(_) => binPrecedence(op: OpEq),
-              },
+              parent: operators.binary(op: OpEq).rightBinding,
             )
         } else {
           produce flat
@@ -387,16 +394,15 @@ function formatProofExprAt(e: Expr, indent: String): String {
     EBool(_, _) => formatExprAt(e: e, indent: indent),
     EStr(_, _) => formatExprAt(e: e, indent: indent),
     EVar(_, _) => formatExprAt(e: e, indent: indent),
-    ETemplate(tag: tag, parts: parts, holes: holes, span: _) => match tag {
-      None => "`" + formatProofTemplate(parts: parts, holes: holes, indent: indent, acc: "") + "`",
-      Some(callee) => formatProofExprPrec(e: callee, indent: indent, parent: 11) + "`"
-        + formatProofTemplate(parts: parts, holes: holes, indent: indent, acc: "") + "`",
+    ETemplate(tag: tag, head: head, interpolations: interpolations, span: _) => match tag {
+      None => "`" + formatProofTemplate(interpolations: interpolations, indent: indent, acc: escapeTemplateText(rest: head, acc: "")) + "`",
+      Some(callee) => formatProofExprPrec(e: callee, indent: indent, parent: operators.postfixBinding) + "`"
+        + formatProofTemplate(interpolations: interpolations, indent: indent, acc: escapeTemplateText(rest: head, acc: "")) + "`",
     },
-    ECall(callee: callee, argLabels: labels, argVals: vals, span: _) => {
-      let head = formatProofExprPrec(e: callee, indent: indent, parent: 11)
+    ECall(callee: callee, args: args, span: _) => {
+      let head = formatProofExprPrec(e: callee, indent: indent, parent: operators.postfixBinding)
       let flat = formatProofExprArgs(
-        labels: labels,
-        vals: vals,
+        args: args,
         indent: indent,
         multiline: No,
         acc: "",
@@ -408,8 +414,7 @@ function formatProofExprAt(e: Expr, indent: String): String {
         produce candidate
       } else {
         produce head + "(\n" + formatProofExprArgs(
-          labels: labels,
-          vals: vals,
+          args: args,
           indent: indent,
           multiline: Yes,
           acc: "",
@@ -418,20 +423,20 @@ function formatProofExprAt(e: Expr, indent: String): String {
       }
     },
     EBinary(op: op, left: left, right: right, span: _) => {
-      let precedence = binPrecedence(op: op)
-      produce formatProofExprPrec(e: left, indent: indent, parent: precedence)
+      let syntax = operators.binary(op: op)
+      produce formatProofExprPrec(e: left, indent: indent, parent: operators.leftOperandMin(op: op))
         + " " + formatBinOp(op: op) + " "
         + formatProofExprPrec(
           e: right,
           indent: indent,
-          parent: match precedence + 1 { Ok(value) => value, Err(_) => precedence },
+          parent: syntax.rightBinding,
         )
     },
     EUnary(op: op, operand: operand, span: _) =>
-      formatUnaOp(op: op) + formatProofExprPrec(e: operand, indent: indent, parent: 10),
+      formatUnaOp(op: op) + formatProofExprPrec(e: operand, indent: indent, parent: operators.postfixBinding),
     EExternBorrowAtBytes(storage: storage, offset: offset, span: _) => "*"
-      + formatProofExprPrec(e: storage, indent: indent, parent: 10)
-      + " atBytes " + formatProofExprPrec(e: offset, indent: indent, parent: 10),
+      + formatProofExprPrec(e: storage, indent: indent, parent: operators.postfixBinding)
+      + " atBytes " + formatProofExprPrec(e: offset, indent: indent, parent: 0),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
       let core = "if (" + formatProofExprAt(e: cond, indent: indent) + ") "
         + formatProofBlockAt(items: thenItems, indent: indent)
@@ -446,15 +451,13 @@ function formatProofExprAt(e: Expr, indent: String): String {
       }
     },
     ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) =>
-      formatProofExprPrec(e: cond, indent: indent, parent: 2) + " ? "
-        + formatProofExprPrec(e: thenExpr, indent: indent, parent: 2) + " : "
-        + formatProofExprPrec(e: elseExpr, indent: indent, parent: 2),
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: _) =>
+      formatProofExprPrec(e: cond, indent: indent, parent: operators.tighterThan(binding: operators.ternaryBinding)) + " ? "
+        + formatProofExprPrec(e: thenExpr, indent: indent, parent: 0) + " : "
+        + formatProofExprPrec(e: elseExpr, indent: indent, parent: operators.ternaryBinding),
+    EMatch(scrut: scrut, arms: arms, span: _) =>
       "match " + formatProofExprAt(e: scrut, indent: indent) + " {\n"
         + formatProofExprArms(
-          pats: pats,
-          guards: guards,
-          bodies: bodies,
+          arms: arms,
           indent: indent + "  ",
           acc: "",
         ) + indent + "}",
@@ -462,86 +465,60 @@ function formatProofExprAt(e: Expr, indent: String): String {
     ELet(name: name, linear: linear, ty: ty, value: value, span: _) => {
       let annotation = match ty { None => "", Some(valueType) => ": " + formatType(ty: valueType) }
       let sigil = if (linear) { produce "=" } else { produce "" }
-      produce "let " + sigil + name + annotation + " = " + formatProofExprAt(e: value, indent: indent)
+      produce formatPrefixedExpr(e: value, prefix: "let " + sigil + name + annotation + " = ", indent: indent, proof: true)
     },
     ELetPattern(pat: pattern, value: value, span: _) =>
-      "let " + formatPat(pat: pattern) + " = " + formatProofExprAt(e: value, indent: indent),
-    ELambda(params: params, body: body, span: _) =>
-      "(" + formatLambdaParams(params: params, acc: "", first: Yes) + ") => "
-        + formatProofExprAt(e: body, indent: indent),
+      formatPrefixedExpr(e: value, prefix: "let " + formatPat(pat: pattern) + " = ", indent: indent, proof: true),
+    ELambda(params: params, body: body, span: _) => {
+      let text = formatProofExprAt(e: body, indent: indent)
+      produce "(" + formatLambdaParams(params: params, acc: "", first: Yes) + ") => "
+        + match body {
+          ERecord(fields: _, span: _) => "(" + text + ")",
+          _ => text,
+        }
+    },
     EList(items: items, span: _) => "[" + formatProofExprList(items: items, indent: indent) + "]",
-    ERecord(names: names, vals: vals, span: _) =>
-      "{ " + formatProofRecord(names: names, vals: vals, indent: indent, acc: "") + " }",
-    EDict(keys: keys, vals: vals, span: _) => if (match keys { [] => true, _ => false }) {
+    ERecord(fields: fields, span: _) =>
+      "{ " + formatProofRecord(fields: fields, indent: indent, acc: "") + " }",
+    EDict(entries: entries, span: _) => if (match entries { [] => true, _ => false }) {
       produce "{}"
     } else {
-      produce "{ " + formatProofDict(keys: keys, vals: vals, indent: indent, acc: "") + " }"
+      produce "{ " + formatProofDict(entries: entries, indent: indent, acc: "") + " }"
     },
     EField(base: base, name: name, span: _) =>
-      formatProofExprPrec(e: base, indent: indent, parent: 11) + "." + name,
+      formatProofExprPrec(e: base, indent: indent, parent: operators.postfixBinding) + "." + name,
     EOptionalField(base: base, name: name, span: _) =>
-      formatProofExprPrec(e: base, indent: indent, parent: 11) + "?." + name,
+      formatProofExprPrec(e: base, indent: indent, parent: operators.postfixBinding) + "?." + name,
     EIndex(base: base, index: index, span: _) =>
-      formatProofExprPrec(e: base, indent: indent, parent: 11) + "["
+      formatProofExprPrec(e: base, indent: indent, parent: operators.postfixBinding) + "["
         + formatProofExprAt(e: index, indent: indent) + "]",
-    EPipe(op: op, subject: subject, stage: stage, span: _) =>
-      formatProofExprPrec(e: subject, indent: indent, parent: 1) + match op {
-        PipeNormal => " |> ",
-        PipeOptional => " |?> ",
-      } + formatProofExprPrec(e: stage, indent: indent, parent: 2),
-    ETry(inner: inner, span: _) => "try " + formatProofExprPrec(e: inner, indent: indent, parent: 1),
-    EAwait(inner: inner, span: _) => "await " + formatProofExprPrec(e: inner, indent: indent, parent: 10),
-    EReturn(inner: inner, span: _) => "return " + formatProofExprAt(e: inner, indent: indent),
-    EProduce(inner: inner, span: _) => "produce " + formatProofExprAt(e: inner, indent: indent),
+    EPipe(op: _, subject: _, stage: _, span: _) => formatPipelineAt(e: e, indent: indent, proof: true, column: string.length(of: indent)),
+    ETry(inner: inner, span: _) => "try " + formatProofExprPrec(e: inner, indent: indent, parent: 0),
+    EAwait(inner: inner, span: _) => "await " + formatProofExprPrec(e: inner, indent: indent, parent: operators.postfixBinding),
+    EReturn(inner: inner, span: _) => formatPrefixedExpr(e: inner, prefix: "return ", indent: indent, proof: true),
+    EProduce(inner: inner, span: _) => formatPrefixedExpr(e: inner, prefix: "produce ", indent: indent, proof: true),
     EPanic(inner: inner, span: _) => "panic(" + formatProofExprAt(e: inner, indent: indent) + ")",
     EInspect(inner: inner, span: _) => "inspect(" + formatProofExprAt(e: inner, indent: indent) + ")",
   }
 }
 
-function proofExprPrecedence(e: Expr): Int {
-  return match e {
-    ECall(callee: _, argLabels: _, argVals: _, span: _) => 11,
-    _ => exprPrecedence(e: e),
-  }
-}
-
 function formatProofExprPrec(e: Expr, indent: String, parent: Int): String {
   let text = formatProofExprAt(e: e, indent: indent)
-  return if (proofExprPrecedence(e: e) < parent) {
+  return if (exprPrecedence(e: e) < parent) {
     produce "(" + text + ")"
   } else {
     produce text
   }
 }
 
-function formatProofExprArgs(
-  labels: List<String>,
-  vals: List<Expr>,
-  indent: String,
-  multiline: Pred,
-  acc: String,
-  first: Pred,
-): String {
-  return match labels {
+function formatProofExprArgs(args: List<LabeledValue<Expr>>, indent: String, multiline: Pred, acc: String, first: Pred): String {
+  return match args {
     [] => acc,
-    [label, ...labelRest] => match vals {
-      [] => acc,
-      [value, ...valueRest] => {
-        let valueText = formatProofExprAt(e: value, indent: indent + "  ")
-        let piece = if (label == "") { produce valueText } else { produce label + ": " + valueText }
-        let next = match multiline {
-          Yes => acc + indent + "  " + piece + ",\n",
-          No => match first { Yes => piece, No => acc + ", " + piece },
-        }
-        produce formatProofExprArgs(
-          labels: labelRest,
-          vals: valueRest,
-          indent: indent,
-          multiline: multiline,
-          acc: next,
-          first: No,
-        )
-      },
+    [argument, ...rest] => {
+      let valueText = formatProofExprAt(e: argument.value, indent: indent + "  ")
+      let piece = match argument.label { None => valueText, Some(label) => label + ": " + valueText }
+      let next = match multiline { Yes => acc + indent + "  " + piece + ",\n", No => match first { Yes => piece, No => acc + ", " + piece } }
+      produce formatProofExprArgs(args: rest, indent: indent, multiline: multiline, acc: next, first: No)
     },
   }
 }
@@ -557,58 +534,30 @@ function formatProofExprList(items: List<Expr>, indent: String): String {
   }
 }
 
-function formatProofRecord(names: List<String>, vals: List<Expr>, indent: String, acc: String): String {
-  return match names {
+function formatProofRecord(fields: List<NamedValue<Expr>>, indent: String, acc: String): String {
+  return match fields {
     [] => acc,
-    [name, ...nameRest] => match vals {
-      [] => acc,
-      [value, ...valueRest] => formatProofRecord(
-        names: nameRest,
-        vals: valueRest,
-        indent: indent,
-        acc: if (acc == "") {
-          produce name + ": " + formatProofExprAt(e: value, indent: indent)
-        } else {
-          produce acc + ", " + name + ": " + formatProofExprAt(e: value, indent: indent)
-        },
-      ),
+    [field, ...rest] => {
+      let piece = formatRecordFieldName(name: field.name) + ": " + formatProofExprAt(e: field.value, indent: indent)
+      produce formatProofRecord(fields: rest, indent: indent, acc: if (acc == "") { produce piece } else { produce acc + ", " + piece })
     },
   }
 }
 
-function formatProofDict(keys: List<Expr>, vals: List<Expr>, indent: String, acc: String): String {
-  return match keys {
+function formatProofDict(entries: List<DictionaryEntry>, indent: String, acc: String): String {
+  return match entries {
     [] => acc,
-    [key, ...keyRest] => match vals {
-      [] => acc,
-      [value, ...valueRest] => formatProofDict(
-        keys: keyRest,
-        vals: valueRest,
-        indent: indent,
-        acc: if (acc == "") {
-          produce formatProofExprAt(e: key, indent: indent) + ": "
-            + formatProofExprAt(e: value, indent: indent)
-        } else {
-          produce acc + ", " + formatProofExprAt(e: key, indent: indent) + ": "
-            + formatProofExprAt(e: value, indent: indent)
-        },
-      ),
+    [entry, ...rest] => {
+      let piece = formatProofExprAt(e: entry.key, indent: indent) + ": " + formatProofExprAt(e: entry.value, indent: indent)
+      produce formatProofDict(entries: rest, indent: indent, acc: if (acc == "") { produce piece } else { produce acc + ", " + piece })
     },
   }
 }
 
-function formatProofTemplate(parts: List<String>, holes: List<Expr>, indent: String, acc: String): String {
-  return match parts {
+function formatProofTemplate(interpolations: List<TemplateInterpolation>, indent: String, acc: String): String {
+  return match interpolations {
     [] => acc,
-    [part, ...partRest] => match holes {
-      [] => acc + part,
-      [hole, ...holeRest] => formatProofTemplate(
-        parts: partRest,
-        holes: holeRest,
-        indent: indent,
-        acc: acc + part + "${" + formatProofExprAt(e: hole, indent: indent) + "}",
-      ),
-    },
+    [item, ...rest] => formatProofTemplate(interpolations: rest, indent: indent, acc: acc + "${" + formatProofExprAt(e: item.value, indent: indent) + "}" + escapeTemplateText(rest: item.followingText, acc: "")),
   }
 }
 
@@ -627,31 +576,11 @@ function formatProofBlockItems(items: List<Expr>, indent: String, acc: String): 
   }
 }
 
-function formatProofExprArms(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
-  indent: String,
-  acc: String,
-): String {
-  return match pats {
+function formatProofExprArms(arms: List<MatchArm>, indent: String, acc: String): String {
+  return match arms {
     [] => acc,
-    [pat, ...patRest] => match guards {
-      [] => acc,
-      [guard, ...guardRest] => match bodies {
-        [] => acc,
-        [body, ...bodyRest] => formatProofExprArms(
-          pats: patRest,
-          guards: guardRest,
-          bodies: bodyRest,
-          indent: indent,
-          acc: acc + indent + formatPat(pat: pat) + match guard {
-            None => "",
-            Some(condition) => " if " + formatProofExprAt(e: condition, indent: indent),
-          } + " => " + formatProofExprAt(e: body, indent: indent) + ",\n",
-        ),
-      },
-    },
+    [arm, ...rest] => formatProofExprArms(arms: rest, indent: indent,
+      acc: acc + indent + formatPat(pat: arm.pattern) + match arm.guard { None => "", Some(condition) => " if " + formatProofExprAt(e: condition, indent: indent) } + " => " + formatProofExprAt(e: arm.body, indent: indent) + ",\n"),
   }
 }
 
@@ -659,11 +588,10 @@ function formatProofStepAt(step: ProofStep, indent: String): String {
   return match step {
     ProofDefinition(span: _) => "by definition",
     ProofUse(
-      call: ECall(callee: EVar(name: "by", span: _), argLabels: labels, argVals: vals, span: _),
+      call: ECall(callee: EVar(name: "by", span: _), args: args, span: _),
       span: _,
     ) => "by " + formatProofUseByCall(
-      labels: labels,
-      vals: vals,
+      args: args,
       indent: indent,
     ),
     ProofUse(call: call, span: _) => formatProofExprAt(e: call, indent: indent),
@@ -696,62 +624,62 @@ function formatProofCalcExpr(e: Expr, indent: String, isStart: Bool): String {
 /// The calc start is followed by a top-level `==` proof separator. Parenthesize
 /// only when the expression formatter would emit another top-level `==` first.
 function proofCalcHasTopLevelEq(e: Expr, parent: Int): Pred {
-    if (proofExprPrecedence(e: e) < parent) {
+    if (exprPrecedence(e: e) < parent) {
     return No
   }
   return match e {
     EBinary(op: OpEq, left: _, right: _, span: _) => Yes,
     EBinary(op: op, left: left, right: right, span: _) => {
-      let precedence = binPrecedence(op: op)
-      let leftHasEq = proofCalcHasTopLevelEq(e: left, parent: precedence)
+      let syntax = operators.binary(op: op)
+      let leftHasEq = proofCalcHasTopLevelEq(e: left, parent: operators.leftOperandMin(op: op))
       produce if (leftHasEq == Yes) {
         produce Yes
       } else {
         produce proofCalcHasTopLevelEq(
           e: right,
-          parent: match precedence + 1 { Ok(value) => value, Err(_) => precedence },
+          parent: syntax.rightBinding,
         )
       }
     },
     ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => {
-      let condHasEq = proofCalcHasTopLevelEq(e: cond, parent: 2)
+      let condHasEq = proofCalcHasTopLevelEq(e: cond, parent: operators.tighterThan(binding: operators.ternaryBinding))
       let thenHasEq = if (condHasEq == Yes) {
         produce Yes
       } else {
-        produce proofCalcHasTopLevelEq(e: thenExpr, parent: 2)
+        produce proofCalcHasTopLevelEq(e: thenExpr, parent: 0)
       }
       produce if (thenHasEq == Yes) {
         produce Yes
       } else {
-        produce proofCalcHasTopLevelEq(e: elseExpr, parent: 2)
+        produce proofCalcHasTopLevelEq(e: elseExpr, parent: operators.ternaryBinding)
       }
     },
     EPipe(op: _, subject: subject, stage: stage, span: _) => {
-      let subjectHasEq = proofCalcHasTopLevelEq(e: subject, parent: 1)
+      let subjectHasEq = proofCalcHasTopLevelEq(e: subject, parent: operators.pipeBinding)
       produce if (subjectHasEq == Yes) {
         produce Yes
       } else {
-        produce proofCalcHasTopLevelEq(e: stage, parent: 2)
+        produce proofCalcHasTopLevelEq(e: stage, parent: operators.tighterThan(binding: operators.pipeBinding))
       }
     },
-    EUnary(op: _, operand: operand, span: _) => proofCalcHasTopLevelEq(e: operand, parent: 10),
+    EUnary(op: _, operand: operand, span: _) => proofCalcHasTopLevelEq(e: operand, parent: operators.postfixBinding),
     EExternBorrowAtBytes(storage: storage, offset: offset, span: _) => {
-      let storageHasEq = proofCalcHasTopLevelEq(e: storage, parent: 10)
+      let storageHasEq = proofCalcHasTopLevelEq(e: storage, parent: operators.postfixBinding)
       produce if (storageHasEq == Yes) {
         produce Yes
       } else {
-        produce proofCalcHasTopLevelEq(e: offset, parent: 10)
+        produce proofCalcHasTopLevelEq(e: offset, parent: 0)
       }
     },
     EIf(cond: _, thenItems: _, elseItems: _, span: _) => No,
-    ECall(callee: callee, argLabels: _, argVals: _, span: _) =>
-      proofCalcHasTopLevelEq(e: callee, parent: 11),
-    EField(base: base, name: _, span: _) => proofCalcHasTopLevelEq(e: base, parent: 11),
+    ECall(callee: callee, args: _, span: _) =>
+      proofCalcHasTopLevelEq(e: callee, parent: operators.postfixBinding),
+    EField(base: base, name: _, span: _) => proofCalcHasTopLevelEq(e: base, parent: operators.postfixBinding),
     EOptionalField(base: base, name: _, span: _) =>
-      proofCalcHasTopLevelEq(e: base, parent: 11),
-    EIndex(base: base, index: _, span: _) => proofCalcHasTopLevelEq(e: base, parent: 11),
-    ETry(inner: inner, span: _) => proofCalcHasTopLevelEq(e: inner, parent: 1),
-    EAwait(inner: inner, span: _) => proofCalcHasTopLevelEq(e: inner, parent: 10),
+      proofCalcHasTopLevelEq(e: base, parent: operators.postfixBinding),
+    EIndex(base: base, index: _, span: _) => proofCalcHasTopLevelEq(e: base, parent: operators.postfixBinding),
+    ETry(inner: inner, span: _) => proofCalcHasTopLevelEq(e: inner, parent: 0),
+    EAwait(inner: inner, span: _) => proofCalcHasTopLevelEq(e: inner, parent: operators.postfixBinding),
     EReturn(inner: inner, span: _) => proofCalcHasTopLevelEq(e: inner, parent: 0),
     EProduce(inner: inner, span: _) => proofCalcHasTopLevelEq(e: inner, parent: 0),
     ELet(name: _, linear: _, ty: _, value: value, span: _) =>
@@ -759,7 +687,7 @@ function proofCalcHasTopLevelEq(e: Expr, parent: Int): Pred {
     ELetPattern(pat: _, value: value, span: _) =>
       proofCalcHasTopLevelEq(e: value, parent: 0),
     ELambda(params: _, body: body, span: _) => proofCalcHasTopLevelEq(e: body, parent: 0),
-    ETemplate(tag: _, parts: _, holes: holes, span: _) => match holes { [] => No, _ => Yes },
+    ETemplate(tag: _, head: _, interpolations: interpolations, span: _) => match interpolations { [] => No, _ => Yes },
     _ => No,
   }
 }
@@ -782,11 +710,10 @@ function formatProofCalcStepsAt(steps: List<ProofCalcStep>, indent: String, acc:
     [step, ...rest] => {
       let reason = match step.reason {
         ProofUse(
-          call: ECall(callee: EVar(name: "by", span: _), argLabels: labels, argVals: vals, span: _),
+          call: ECall(callee: EVar(name: "by", span: _), args: args, span: _),
           span: _,
         ) => "by " + formatProofUseByCall(
-          labels: labels,
-          vals: vals,
+          args: args,
           indent: indent + "  ",
         ),
         ProofUse(call: call, span: _) => "by " + formatProofExprAt(
@@ -809,10 +736,9 @@ function formatProofCalcStepsAt(steps: List<ProofCalcStep>, indent: String, acc:
   }
 }
 
-function formatProofUseByCall(labels: List<String>, vals: List<Expr>, indent: String): String {
+function formatProofUseByCall(args: List<LabeledValue<Expr>>, indent: String): String {
   let flat = formatProofUseArgs(
-    labels: labels,
-    vals: vals,
+    args: args,
     indent: indent,
     multiline: No,
     acc: "",
@@ -824,8 +750,7 @@ function formatProofUseByCall(labels: List<String>, vals: List<Expr>, indent: St
     produce candidate
   } else {
     produce "by(\n" + formatProofUseArgs(
-      labels: labels,
-      vals: vals,
+      args: args,
       indent: indent,
       multiline: Yes,
       acc: "",
@@ -834,37 +759,14 @@ function formatProofUseByCall(labels: List<String>, vals: List<Expr>, indent: St
   }
 }
 
-function formatProofUseArgs(
-  labels: List<String>,
-  vals: List<Expr>,
-  indent: String,
-  multiline: Pred,
-  acc: String,
-  first: Pred,
-): String {
-  return match labels {
+function formatProofUseArgs(args: List<LabeledValue<Expr>>, indent: String, multiline: Pred, acc: String, first: Pred): String {
+  return match args {
     [] => acc,
-    [label, ...labelRest] => match vals {
-      [] => acc,
-      [value, ...valueRest] => {
-        let piece = if (label == "") {
-          produce formatProofExprAt(e: value, indent: indent + "  ")
-        } else {
-          produce label + ": " + formatProofExprAt(e: value, indent: indent + "  ")
-        }
-        let next = match multiline {
-          Yes => acc + indent + "  " + piece + ",\n",
-          No => match first { Yes => piece, No => acc + ", " + piece },
-        }
-        produce formatProofUseArgs(
-          labels: labelRest,
-          vals: valueRest,
-          indent: indent,
-          multiline: multiline,
-          acc: next,
-          first: No,
-        )
-      },
+    [argument, ...rest] => {
+      let valueText = formatProofExprAt(e: argument.value, indent: indent + "  ")
+      let piece = match argument.label { None => valueText, Some(label) => label + ": " + valueText }
+      let next = match multiline { Yes => acc + indent + "  " + piece + ",\n", No => match first { Yes => piece, No => acc + ", " + piece } }
+      produce formatProofUseArgs(args: rest, indent: indent, multiline: multiline, acc: next, first: No)
     },
   }
 }
@@ -1310,7 +1212,8 @@ function formatParamsGo(params: List<Param>, acc: String, first: Pred): String {
   return match params {
     [] => acc,
     [p, ...rest] => {
-      let piece = p.name + ": " + formatType(ty: p.ty)
+      // An omitted annotation stays omitted; checking reports it (E0311).
+      let piece = match p.ty { TEHole => p.name, _ => p.name + ": " + formatType(ty: p.ty) }
       let next = match first {
         Yes => piece,
         No => acc + ", " + piece,
@@ -1340,38 +1243,36 @@ export function formatType(ty: TypeExpr): String {
         produce sigil + name + "<" + formatTypeList(args: args) + ">"
       }
     },
-    TERecord(names: names, fields: fields) =>
+    TERecord(fields: fields) =>
       "{ " + formatRecordTypeFields(
-        names: names,
         fields: fields,
         acc: "",
         first: Yes,
       ) + " }",
     TEFun(params: params, ret: ret) =>
-      "(" + formatTypeList(args: params) + ") => " + formatType(ty: ret),
+      "(" + formatFunctionTypeParams(params: params, acc: "", first: Yes) + ") => " + formatType(ty: ret),
   }
 }
 
-function formatRecordTypeFields(
-  names: List<String>,
-  fields: List<TypeExpr>,
-  acc: String,
-  first: Pred,
-): String {
-  return match names {
+function formatFunctionTypeParams(params: List<LabeledValue<TypeExpr>>, acc: String, first: Pred): String {
+  return match params {
     [] => acc,
-    [name, ...nameRest] => match fields {
-      [] => acc,
-      [field, ...fieldRest] => {
-        let piece = name + ": " + formatType(ty: field)
-        let next = match first { Yes => piece, No => acc + ", " + piece }
-        produce formatRecordTypeFields(
-          names: nameRest,
-          fields: fieldRest,
-          acc: next,
-          first: No,
-        )
-      },
+    [param, ...rest] => {
+      let piece = match param.label {
+        None => formatType(ty: param.value),
+        Some(label) => label + ": " + formatType(ty: param.value),
+      }
+      produce formatFunctionTypeParams(params: rest, acc: if (first == Yes) { produce piece } else { produce acc + ", " + piece }, first: No)
+    },
+  }
+}
+
+function formatRecordTypeFields(fields: List<NamedValue<TypeExpr>>, acc: String, first: Pred): String {
+  return match fields {
+    [] => acc,
+    [field, ...rest] => {
+      let piece = field.name + ": " + formatType(ty: field.value)
+      produce formatRecordTypeFields(fields: rest, acc: match first { Yes => piece, No => acc + ", " + piece }, first: No)
     },
   }
 }
@@ -1469,7 +1370,7 @@ function formatExternImplementations(
 }
 
 function formatExternForeignName(name: String): String {
-  return if (externBareName(name: name, at: 0) == Yes) {
+  return if (token.isKeyword(name: name) == None && externBareName(name: name, at: 0) == Yes) {
     produce name
   } else {
     produce "\"" + util.escapeLiteral(s: name) + "\""
@@ -1530,11 +1431,26 @@ function formatBlockItemsAt(
       } else {
         produce ""
       }
+      let text = match e {
+        EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+          if (fmtBlockAlwaysExits(items: thenItems) == Yes
+            && fmtBlockAlwaysExits(items: elseItems) == Yes) {
+            produce "if (" + formatExprAt(e: cond, indent: indent) + ") "
+              + formatBlockAt(items: thenItems, indent: indent) + "\n\n"
+              + fmtStripFinalNl(s: formatBlockItemsAt(
+                items: elseItems, indent: indent, acc: "",
+                statementsAbove: 0, blankAfterEarlyExit: No,
+              ))
+          } else {
+            produce formatExprAt(e: e, indent: indent)
+          },
+        _ => formatExprAt(e: e, indent: indent),
+      }
       let isEarly = fmtIsEarlyExitIf(e: e)
       produce formatBlockItemsAt(
         items: rest,
         indent: indent,
-        acc: acc + gap + indent + formatExprAt(e: e, indent: indent) + "\n",
+        acc: acc + gap + indent + text + "\n",
         statementsAbove: if (isEarly == Yes) {
           produce 0
         } else {
@@ -1562,14 +1478,10 @@ function fmtBlockAlwaysExits(items: List<Expr>): Pred {
   }
 }
 
-function fmtBodiesAlwaysExit(bodies: List<Expr>): Pred {
-  return match bodies {
+function fmtBodiesAlwaysExit(arms: List<MatchArm>): Pred {
+  return match arms {
     [] => No,
-    [body, ...rest] => if (fmtExprAlwaysExits(e: body) == No) {
-      produce No
-    } else {
-      produce match rest { [] => Yes, _ => fmtBodiesAlwaysExit(bodies: rest) }
-    },
+    [arm, ...rest] => if (fmtExprAlwaysExits(e: arm.body) == No) { produce No } else { produce match rest { [] => Yes, _ => fmtBodiesAlwaysExit(arms: rest) } },
   }
 }
 
@@ -1586,7 +1498,7 @@ function fmtExprAlwaysExits(e: Expr): Pred {
       } else {
         produce No
       },
-    EMatch(scrut: _, pats: _, guards: _, bodies: bodies, span: _) => fmtBodiesAlwaysExit(bodies: bodies),
+    EMatch(scrut: _, arms: arms, span: _) => fmtBodiesAlwaysExit(arms: arms),
     _ => No,
   }
 }
@@ -1661,102 +1573,72 @@ function formatExprAt(e: Expr, indent: String): String {
       produce "false"
     },
     EStr(value: v, span: _) => "\"" + util.escapeLiteral(s: v) + "\"",
-    ETemplate(tag: tag, parts: parts, holes: holes, span: _) =>
+    ETemplate(tag: tag, head: head, interpolations: interpolations, span: _) =>
       match tag {
-        None => "`" + formatTemplate(parts: parts, holes: holes, acc: "") + "`",
-        Some(callee) => formatExprAt(e: callee, indent: indent) + "`"
-          + formatTemplate(parts: parts, holes: holes, acc: "") + "`",
+        None => "`" + formatTemplate(interpolations: interpolations, acc: escapeTemplateText(rest: head, acc: "")) + "`",
+        Some(callee) => formatExprPrec(e: callee, indent: indent, parent: operators.postfixBinding) + "`"
+          + formatTemplate(interpolations: interpolations, acc: escapeTemplateText(rest: head, acc: "")) + "`",
       },
     EVar(name: name, span: _) => name,
-    ECall(callee: callee, argLabels: labels, argVals: vals, span: _) => {
-      let dictLiteral = formatDictFromCall(
-        callee: callee,
-        labels: labels,
-        vals: vals,
-        indent: indent,
-      )
-      produce match dictLiteral {
-        Some(text) => text,
-        None => match formatUnaryLabeledCall(e: e, indent: indent) {
-          Some(text) => text,
-          None => {
-            let head = formatExprPrec(e: callee, indent: indent, parent: 11)
-            let flat = formatArgsAt(labels: labels, vals: vals, indent: indent, multiline: No)
-            let candidate = head + "(" + flat + ")"
-            produce if (string.length(of: indent + candidate) <= 100
-              && util.contains(s: candidate, needle: "\n") == No) {
-              produce candidate
-            } else {
-              produce head + "(\n" + formatArgsAt(
-                labels: labels,
-                vals: vals,
-                indent: indent,
-                multiline: Yes,
-              ) + indent + ")"
-            }
-          },
-        },
+    ECall(callee: callee, args: args, span: _) => {
+      let head = formatExprPrec(e: callee, indent: indent, parent: operators.postfixBinding)
+      let flat = formatArgsAt(args: args, indent: indent, multiline: No)
+      let candidate = head + "(" + flat + ")"
+      produce if (string.length(of: indent + candidate) <= 100
+        && util.contains(s: candidate, needle: "\n") == No) {
+        produce candidate
+      } else {
+        produce head + "(\n" + formatArgsAt(
+          args: args,
+          indent: indent,
+          multiline: Yes,
+        ) + indent + ")"
       }
     },
     EBinary(op: op, left: left, right: right, span: _) => {
-      let precedence = binPrecedence(op: op)
-      produce formatExprPrec(e: left, indent: indent, parent: precedence)
+      let syntax = operators.binary(op: op)
+      produce formatExprPrec(e: left, indent: indent, parent: operators.leftOperandMin(op: op))
         + " " + formatBinOp(op: op) + " "
         + formatExprPrec(
           e: right,
           indent: indent,
-          parent: match precedence + 1 { Ok(v) => v, Err(_) => precedence },
+          parent: syntax.rightBinding,
         )
     },
     EUnary(op: op, operand: operand, span: _) =>
-      formatUnaOp(op: op) + formatExprPrec(e: operand, indent: indent, parent: 10),
+      formatUnaOp(op: op) + formatExprPrec(e: operand, indent: indent, parent: operators.postfixBinding),
     EExternBorrowAtBytes(storage: storage, offset: offset, span: _) => "*"
-      + formatExprPrec(e: storage, indent: indent, parent: 10)
-      + " atBytes " + formatExprPrec(e: offset, indent: indent, parent: 10),
+      + formatExprPrec(e: storage, indent: indent, parent: operators.postfixBinding)
+      + " atBytes " + formatExprPrec(e: offset, indent: indent, parent: 0),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
       produce match fmtPureConditional(thenItems: thenItems, elseItems: elseItems) {
-        Some(pure) => formatExprPrec(e: cond, indent: indent, parent: 2) + " ? "
-          + formatExprPrec(e: pure.thenExpr, indent: indent, parent: 2) + " : "
-          + formatExprPrec(e: pure.elseExpr, indent: indent, parent: 2),
+        Some(pure) => formatExprPrec(e: cond, indent: indent, parent: operators.tighterThan(binding: operators.ternaryBinding)) + " ? "
+          + formatExprPrec(e: pure.thenExpr, indent: indent, parent: 0) + " : "
+          + formatExprPrec(e: pure.elseExpr, indent: indent, parent: operators.ternaryBinding),
         None => {
           let core = "if (" + formatExprAt(e: cond, indent: indent) + ") "
             + formatBlockAt(items: thenItems, indent: indent)
-          produce if (match elseItems { [] => false, _ => true }
-            && fmtBlockAlwaysExits(items: thenItems) == Yes) {
-            // Once the then branch exits, the else wrapper carries no
-            // control-flow information. Print the fallthrough at the same
-            // block level with one separating blank line.
-            produce core + "\n\n" + fmtStripFinalNl(s: formatBlockItemsAt(
-              items: elseItems,
-              indent: indent,
-              acc: "",
-              statementsAbove: 0,
-              blankAfterEarlyExit: No,
-            ))
-          } else {
-            produce match elseItems {
-              [] => core,
-              [nested] => match nested {
-                EIf(cond: _, thenItems: _, elseItems: _, span: _) =>
-                  core + " else " + formatExprAt(e: nested, indent: indent),
-                _ => core + " else " + formatBlockAt(items: elseItems, indent: indent),
-              },
+          produce match elseItems {
+            [] => core,
+            [nested] => match nested {
+              EIf(cond: _, thenItems: _, elseItems: _, span: _) =>
+                core + " else " + formatExprAt(e: nested, indent: indent),
               _ => core + " else " + formatBlockAt(items: elseItems, indent: indent),
-            }
+            },
+            _ => core + " else " + formatBlockAt(items: elseItems, indent: indent),
           }
         },
       }
     },
     ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) =>
-      formatExprPrec(e: cond, indent: indent, parent: 2) + " ? "
-        + formatExprPrec(e: thenExpr, indent: indent, parent: 2) + " : "
-        + formatExprPrec(e: elseExpr, indent: indent, parent: 2),
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: _) => {
-      let head = "match " + formatExprAt(e: scrut, indent: indent)
+      formatExprPrec(e: cond, indent: indent, parent: operators.tighterThan(binding: operators.ternaryBinding)) + " ? "
+        + formatExprPrec(e: thenExpr, indent: indent, parent: 0) + " : "
+        + formatExprPrec(e: elseExpr, indent: indent, parent: operators.ternaryBinding),
+    EMatch(scrut: scrut, arms: arms, span: _) => {
+      // A compact nested match otherwise consumes this match's arm bars.
+      let head = "match " + formatExprPrec(e: scrut, indent: indent, parent: operators.pipeBinding)
       let bars = formatBarArms(
-        pats: pats,
-        guards: guards,
-        bodies: bodies,
+        arms: arms,
         indent: indent,
         acc: head,
         possible: Yes,
@@ -1766,9 +1648,7 @@ function formatExprAt(e: Expr, indent: String): String {
         produce bars.text
       } else {
         produce head + " {\n" + formatArmsAt(
-          pats: pats,
-          guards: guards,
-          bodies: bodies,
+          arms: arms,
           indent: indent + "  ",
           acc: "",
         ) + indent + "}"
@@ -1785,38 +1665,48 @@ function formatExprAt(e: Expr, indent: String): String {
       } else {
         produce ""
       }
-      produce "let " + sigil + name + ann + " = " + formatExprAt(e: value, indent: indent)
+      produce formatPrefixedExpr(e: value, prefix: "let " + sigil + name + ann + " = ", indent: indent, proof: false)
     },
     ELetPattern(pat: pat, value: value, span: _) =>
-      "let " + formatPat(pat: pat) + " = " + formatExprAt(e: value, indent: indent),
-    ELambda(params: params, body: body, span: _) =>
-      "(" + formatLambdaParams(params: params, acc: "", first: Yes) + ") => "
-        + formatExprAt(e: body, indent: indent),
-    EList(items: items, span: _) => "[" + formatExprListAt(items: items, indent: indent) + "]",
-    ERecord(names: names, vals: vals, span: _) =>
-      "{ " + formatRecordAt(names: names, vals: vals, indent: indent) + " }",
-    EDict(keys: keys, vals: vals, span: _) =>
-      if (match keys { [] => true, _ => false }) {
+      formatPrefixedExpr(e: value, prefix: "let " + formatPat(pat: pat) + " = ", indent: indent, proof: false),
+    ELambda(params: params, body: body, span: _) => {
+      let text = formatExprAt(e: body, indent: indent)
+      produce "(" + formatLambdaParams(params: params, acc: "", first: Yes) + ") => "
+        + match body {
+          ERecord(fields: _, span: _) => "(" + text + ")",
+          _ => text,
+        }
+    },
+    EList(items: items, span: _) => {
+      // A list that does not fit the line budget breaks one element per line
+      // with a trailing comma (R-M3-6, R-M3-9 list element terminators).
+      let flat = "[" + formatExprListAt(items: items, indent: indent) + "]"
+      produce if (string.length(of: indent + flat) <= 100 && util.contains(s: flat, needle: "\n") == No) {
+        produce flat
+      } else {
+        produce "[\n" + formatExprListBroken(items: items, indent: indent + "  ", acc: "") + indent + "]"
+      }
+    },
+    ERecord(fields: fields, span: _) =>
+      "{ " + formatRecordAt(fields: fields, indent: indent) + " }",
+    EDict(entries: entries, span: _) =>
+      if (match entries { [] => true, _ => false }) {
         produce "{}"
       } else {
-        produce "{ " + formatDictAt(keys: keys, vals: vals, indent: indent, acc: "") + " }"
+        produce "{ " + formatDictAt(entries: entries, indent: indent, acc: "") + " }"
       },
     EField(base: base, name: name, span: _) =>
-      formatExprPrec(e: base, indent: indent, parent: 11) + "." + name,
+      formatExprPrec(e: base, indent: indent, parent: operators.postfixBinding) + "." + name,
     EOptionalField(base: base, name: name, span: _) =>
-      formatExprPrec(e: base, indent: indent, parent: 11) + "?." + name,
+      formatExprPrec(e: base, indent: indent, parent: operators.postfixBinding) + "?." + name,
     EIndex(base: base, index: index, span: _) =>
-      formatExprPrec(e: base, indent: indent, parent: 11) + "["
+      formatExprPrec(e: base, indent: indent, parent: operators.postfixBinding) + "["
         + formatExprAt(e: index, indent: indent) + "]",
-    EPipe(op: op, subject: subject, stage: stage, span: _) =>
-      formatExprPrec(e: subject, indent: indent, parent: 1) + match op {
-        PipeNormal => " |> ",
-        PipeOptional => " |?> ",
-      } + formatExprPrec(e: stage, indent: indent, parent: 2),
-    ETry(inner: inner, span: _) => "try " + formatExprPrec(e: inner, indent: indent, parent: 1),
-    EAwait(inner: inner, span: _) => "await " + formatExprPrec(e: inner, indent: indent, parent: 10),
-    EReturn(inner: inner, span: _) => "return " + formatExprAt(e: inner, indent: indent),
-    EProduce(inner: inner, span: _) => "produce " + formatExprAt(e: inner, indent: indent),
+    EPipe(op: _, subject: _, stage: _, span: _) => formatPipelineAt(e: e, indent: indent, proof: false, column: string.length(of: indent)),
+    ETry(inner: inner, span: _) => "try " + formatExprPrec(e: inner, indent: indent, parent: 0),
+    EAwait(inner: inner, span: _) => "await " + formatExprPrec(e: inner, indent: indent, parent: operators.postfixBinding),
+    EReturn(inner: inner, span: _) => formatPrefixedExpr(e: inner, prefix: "return ", indent: indent, proof: false),
+    EProduce(inner: inner, span: _) => formatPrefixedExpr(e: inner, prefix: "produce ", indent: indent, proof: false),
     EPanic(inner: inner, span: _) => "panic(" + formatExprAt(e: inner, indent: indent) + ")",
     EInspect(inner: inner, span: _) => "inspect(" + formatExprAt(e: inner, indent: indent) + ")",
   }
@@ -1831,160 +1721,103 @@ function formatExprPrec(e: Expr, indent: String, parent: Int): String {
   }
 }
 
-/// Normal source formatting canonicalizes nested unary labeled calls as pipes.
-/// Proof expressions use `formatProofExprAt` so law-call ASTs remain calls.
-function formatUnaryLabeledCall(e: Expr, indent: String): Option<String> {
-  if (isNestedUnaryLabeledCall(e: e) == No) {
-    return None
+function formatPrefixedExpr(e: Expr, prefix: String, indent: String, proof: Bool): String {
+  let text = match e {
+    EPipe(op: _, subject: _, stage: _, span: _) => formatPipelineAt(
+      e: e, indent: indent, proof: proof, column: string.length(of: indent + prefix),
+    ),
+    _ => if (proof) {
+      produce formatProofExprAt(e: e, indent: indent)
+    } else {
+      produce formatExprAt(e: e, indent: indent)
+    },
+  }
+  return prefix + text
+}
+
+function formatPipelineAt(e: Expr, indent: String, proof: Bool, column: Int): String {
+  let flat = formatPipelineParts(e: e, indent: indent, proof: proof, broken: false)
+  let width = match column + string.length(of: flat) { Ok(value) => value, Err(_) => panic("formatter pipeline width overflow") }
+  return if (width <= 100) {
+    produce flat
   } else {
-    return Some(formatUnaryLabeledChain(e: e, indent: indent))
+    produce formatPipelineParts(e: e, indent: indent, proof: proof, broken: true)
   }
 }
 
-function isNestedUnaryLabeledCall(e: Expr): Pred {
+function formatPipelineParts(e: Expr, indent: String, proof: Bool, broken: Bool): String {
   return match e {
-    ECall(callee: _, argLabels: [outerLabel], argVals: [value], span: _) =>
-      if (outerLabel == "") {
-        produce No
+    EPipe(op: op, subject: subject, stage: stage, span: _) => {
+      let head = match subject {
+        EPipe(op: _, subject: _, stage: _, span: _) => formatPipelineParts(
+          e: subject, indent: indent, proof: proof, broken: broken,
+        ),
+        _ => if (proof) {
+          produce formatProofExprPrec(e: subject, indent: indent, parent: operators.pipeBinding)
+        } else {
+          produce formatExprPrec(e: subject, indent: indent, parent: operators.pipeBinding)
+        },
+      }
+      let stageIndent = if (broken) { produce indent + "  " } else { produce indent }
+      let tail = if (proof) {
+        produce formatProofExprPrec(e: stage, indent: stageIndent, parent: operators.tighterThan(binding: operators.pipeBinding))
       } else {
-        produce match value {
-          ECall(callee: _, argLabels: [innerLabel], argVals: [_], span: _) =>
-            if (innerLabel == "") { produce No } else { produce Yes },
-          _ => No,
-        }
-      },
-    _ => No,
-  }
-}
-
-function formatUnaryLabeledChain(e: Expr, indent: String): String {
-  return match e {
-    ECall(callee: callee, argLabels: [label], argVals: [value], span: _) =>
-      if (label == "") {
-        produce formatExprAt(e: e, indent: indent)
-      } else {
-        let subject = match value {
-          ECall(callee: _, argLabels: [innerLabel], argVals: [_], span: _) =>
-            if (innerLabel == "") {
-              produce formatExprPrec(e: value, indent: indent, parent: 1)
-            } else {
-              produce formatUnaryLabeledChain(e: value, indent: indent)
-            },
-          _ => formatExprPrec(e: value, indent: indent, parent: 1),
-        }
-        produce subject + " |> "
-          + formatExprPrec(e: callee, indent: indent, parent: 2)
-      },
-    _ => formatExprAt(e: e, indent: indent),
+        produce formatExprPrec(e: stage, indent: stageIndent, parent: operators.tighterThan(binding: operators.pipeBinding))
+      }
+      let separator = if (broken) { produce "\n" + stageIndent } else { produce " " }
+      produce head + separator + match op {
+        PipeNormal => "|> ",
+        PipeOptional => "|?> ",
+      } + tail
+    },
+    _ => panic("formatter pipeline owner must be a pipeline expression"),
   }
 }
 
 function exprPrecedence(e: Expr): Int {
   return match e {
-    EPipe(op: _, subject: _, stage: _, span: _) => 1,
-    ETernary(cond: _, thenExpr: _, elseExpr: _, span: _) => 2,
-    EBinary(op: op, left: _, right: _, span: _) => binPrecedence(op: op),
+    EPipe(op: _, subject: _, stage: _, span: _) => operators.pipeBinding,
+    ETernary(cond: _, thenExpr: _, elseExpr: _, span: _) => operators.ternaryBinding,
+    EBinary(op: op, left: _, right: _, span: _) => operators.binary(op: op).leftBinding,
     EIf(cond: _, thenItems: _, elseItems: _, span: _) => 0,
-    EMatch(scrut: _, pats: _, guards: _, bodies: _, span: _) => 0,
+    EMatch(scrut: _, arms: _, span: _) => 0,
     ELambda(params: _, body: _, span: _) => 0,
-    EUnary(op: _, operand: _, span: _) => 10,
-    EExternBorrowAtBytes(storage: _, offset: _, span: _) => 10,
-    ECall(callee: _, argLabels: _, argVals: _, span: _) =>
-      if (isNestedUnaryLabeledCall(e: e) == Yes) { produce 1 } else { produce 11 },
-    EField(base: _, name: _, span: _) => 11,
-    EOptionalField(base: _, name: _, span: _) => 11,
-    EIndex(base: _, index: _, span: _) => 11,
-    _ => 12,
+    ETry(inner: _, span: _) => 0,
+    EReturn(inner: _, span: _) => 0,
+    EProduce(inner: _, span: _) => 0,
+    EAwait(inner: _, span: _) => operators.prefixBinding,
+    EUnary(op: _, operand: _, span: _) => operators.prefixBinding,
+    EExternBorrowAtBytes(storage: _, offset: _, span: _) => 0,
+    ECall(callee: _, args: _, span: _) => operators.postfixBinding,
+    EField(base: _, name: _, span: _) => operators.postfixBinding,
+    EOptionalField(base: _, name: _, span: _) => operators.postfixBinding,
+    EIndex(base: _, index: _, span: _) => operators.postfixBinding,
+    _ => operators.tighterThan(binding: operators.postfixBinding),
   }
 }
 
-function binPrecedence(op: BinOp): Int {
-  return match op {
-    OpOr => 3,
-    OpAnd => 4,
-    OpCoalesce => 5,
-    OpEq => 6,
-    OpNe => 6,
-    OpLt => 7,
-    OpLe => 7,
-    OpGt => 7,
-    OpGe => 7,
-    OpAdd => 8,
-    OpSub => 8,
-    OpMul => 9,
-    OpDiv => 9,
-    OpRem => 9,
-  }
-}
 
 type BarFormat = BarFormat(text: String, possible: Pred)
 
-function formatBarArms(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
-  indent: String,
-  acc: String,
-  possible: Pred,
-): BarFormat {
-  return match pats {
+function formatBarArms(arms: List<MatchArm>, indent: String, acc: String, possible: Pred): BarFormat {
+  return match arms {
     [] => BarFormat(text: acc, possible: possible),
-    [pat, ...patRest] => match guards {
-      [] => BarFormat(text: acc, possible: No),
-      [guard, ...guardRest] => match bodies {
-        [] => BarFormat(text: acc, possible: No),
-        [body, ...bodyRest] => {
-          let rendered = formatExprAt(e: body, indent: indent)
-          let guardText = match guard {
-            None => "",
-            Some(condition) => " if " + formatGuardExpr(e: condition, indent: indent),
-          }
-          let okay = if (possible == Yes
-            && util.contains(s: rendered, needle: "\n") == No
-            && util.contains(s: guardText, needle: "\n") == No) {
-            produce Yes
-          } else {
-            produce No
-          }
-          produce formatBarArms(
-            pats: patRest,
-            guards: guardRest,
-            bodies: bodyRest,
-            indent: indent,
-            acc: acc + " | " + formatPat(pat: pat) + guardText + " => " + rendered,
-            possible: okay,
-          )
-        },
-      },
+    [arm, ...rest] => {
+      // The arm separator must belong to this match, including when its body
+      // is a match, lambda, try, return or produce that parses a full expression.
+      let rendered = formatExprPrec(e: arm.body, indent: indent, parent: operators.pipeBinding)
+      let guardText = match arm.guard { None => "", Some(condition) => " if " + formatGuardExpr(e: condition, indent: indent) }
+      let okay = if (possible == Yes && util.contains(s: rendered, needle: "\n") == No && util.contains(s: guardText, needle: "\n") == No) { produce Yes } else { produce No }
+      produce formatBarArms(arms: rest, indent: indent, acc: acc + " | " + formatPat(pat: arm.pattern) + guardText + " => " + rendered, possible: okay)
     },
   }
 }
 
-function formatArmsAt(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
-  indent: String,
-  acc: String,
-): String {
-  return match pats {
+function formatArmsAt(arms: List<MatchArm>, indent: String, acc: String): String {
+  return match arms {
     [] => acc,
-    [pat, ...patRest] => match guards {
-      [] => acc,
-      [guard, ...guardRest] => match bodies {
-        [] => acc,
-        [body, ...bodyRest] => formatArmsAt(
-          pats: patRest,
-          guards: guardRest,
-          bodies: bodyRest,
-          indent: indent,
-          acc: acc + indent + formatPat(pat: pat) + match guard {
-            None => "",
-            Some(condition) => " if " + formatGuardExpr(e: condition, indent: indent),
-          } + " => " + formatExprAt(e: body, indent: indent) + ",\n",
-        ),
-      },
-    },
+    [arm, ...rest] => formatArmsAt(arms: rest, indent: indent,
+      acc: acc + indent + formatPat(pat: arm.pattern) + match arm.guard { None => "", Some(condition) => " if " + formatGuardExpr(e: condition, indent: indent) } + " => " + formatExprAt(e: arm.body, indent: indent) + ",\n"),
   }
 }
 
@@ -2010,141 +1843,26 @@ function formatLambdaParams(params: List<Param>, acc: String, first: Pred): Stri
   }
 }
 
-function formatArgsAt(
-  labels: List<String>,
-  vals: List<Expr>,
-  indent: String,
-  multiline: Pred,
-): String {
-  return formatArgsAtGo(
-    labels: labels,
-    vals: vals,
-    indent: indent,
-    multiline: multiline,
-    acc: "",
-    first: Yes,
-  )
+function formatArgsAt(args: List<LabeledValue<Expr>>, indent: String, multiline: Pred): String {
+  return formatArgsAtGo(args: args, indent: indent, multiline: multiline, acc: "", first: Yes)
 }
 
-type DictFromFormat = DictFromFormat(text: String, possible: Pred)
-
-function formatDictFromCall(
-  callee: Expr,
-  labels: List<String>,
-  vals: List<Expr>,
-  indent: String,
-): Option<String> {
-  return match callee {
-    EField(base: EVar(name: "dict", span: _), name: "from", span: _) => match findFmtArg(
-      wanted: "entries",
-      labels: labels,
-      vals: vals,
-    ) {
-      Some(EList(items: entries, span: _)) => {
-        let rendered = formatDictFromEntries(entries: entries, indent: indent, acc: "")
-        produce if (rendered.possible == Yes) {
-          produce Some(if (rendered.text == "") {
-            produce "{}"
-          } else {
-            produce "{ " + rendered.text + " }"
-          })
-        } else {
-          produce None
-        }
-      },
-      _ => None,
-    },
-    _ => None,
-  }
-}
-
-function findFmtArg(
-  wanted: String,
-  labels: List<String>,
-  vals: List<Expr>,
-): Option<Expr> {
-  return match labels {
-    [] => None,
-    [label, ...labelRest] => match vals {
-      [] => None,
-      [value, ...valueRest] => if (label == wanted) {
-        produce Some(value)
-      } else {
-        produce findFmtArg(wanted: wanted, labels: labelRest, vals: valueRest)
-      },
-    },
-  }
-}
-
-function formatDictFromEntries(
-  entries: List<Expr>,
-  indent: String,
-  acc: String,
-): DictFromFormat {
-  return match entries {
-    [] => DictFromFormat(text: acc, possible: Yes),
-    [entry, ...rest] => match entry {
-      ECall(callee: EVar(name: "Entry", span: _), argLabels: labels, argVals: vals, span: _) =>
-        match findFmtArg(wanted: "key", labels: labels, vals: vals) {
-          None => DictFromFormat(text: acc, possible: No),
-          Some(key) => match findFmtArg(wanted: "value", labels: labels, vals: vals) {
-            None => DictFromFormat(text: acc, possible: No),
-            Some(value) => {
-              let piece = formatExprAt(e: key, indent: indent) + ": "
-                + formatExprAt(e: value, indent: indent)
-              produce formatDictFromEntries(
-                entries: rest,
-                indent: indent,
-                acc: if (acc == "") { produce piece } else { produce acc + ", " + piece },
-              )
-            },
-          },
-        },
-      _ => DictFromFormat(text: acc, possible: No),
-    },
-  }
-}
-
-function formatArgsAtGo(
-  labels: List<String>,
-  vals: List<Expr>,
-  indent: String,
-  multiline: Pred,
-  acc: String,
-  first: Pred,
-): String {
-  return match labels {
+function formatArgsAtGo(args: List<LabeledValue<Expr>>, indent: String, multiline: Pred, acc: String, first: Pred): String {
+  return match args {
     [] => acc,
-    [label, ...labelRest] => match vals {
-      [] => acc,
-      [value, ...valueRest] => {
-        let valueText = formatExprAt(e: value, indent: indent + "  ")
-        let piece = if (label == "") {
-          produce valueText
-        } else {
-          produce match value {
-            EVar(name: name, span: _) => if (name == label) {
-              produce name
-            } else {
-              produce label + ": " + valueText
-            },
-            _ => label + ": " + valueText,
-          }
-        }
-        let next = match multiline {
-          Yes => acc + indent + "  " + piece + ",\n",
-          No => match first { Yes => piece, No => acc + ", " + piece },
-        }
-        produce formatArgsAtGo(
-          labels: labelRest,
-          vals: valueRest,
-          indent: indent,
-          multiline: multiline,
-          acc: next,
-          first: No,
-        )
-      },
+    [argument, ...rest] => {
+      let valueText = formatExprAt(e: argument.value, indent: indent + "  ")
+      let piece = match argument.label { None => valueText, Some(label) => match argument.value { EVar(name: name, span: _) => if (name == label) { produce name } else { produce label + ": " + valueText }, _ => label + ": " + valueText } }
+      let next = match multiline { Yes => acc + indent + "  " + piece + ",\n", No => match first { Yes => piece, No => acc + ", " + piece } }
+      produce formatArgsAtGo(args: rest, indent: indent, multiline: multiline, acc: next, first: No)
     },
+  }
+}
+
+function formatExprListBroken(items: List<Expr>, indent: String, acc: String): String {
+  return match items {
+    [] => acc,
+    [item, ...rest] => formatExprListBroken(items: rest, indent: indent, acc: acc + indent + formatExprAt(e: item, indent: indent) + ",\n"),
   }
 }
 
@@ -2170,104 +1888,71 @@ function formatExprListAtRest(items: List<Expr>, indent: String, acc: String): S
   }
 }
 
-function formatRecordAt(
-  names: List<String>,
-  vals: List<Expr>,
-  indent: String,
-): String {
-  return match names {
-    [] => "",
-    [name, ...nameRest] => match vals {
-      [] => "",
-      [value, ...valueRest] => formatRecordAtRest(
-        names: nameRest,
-        vals: valueRest,
-        indent: indent,
-        acc: name + ": " + formatExprAt(e: value, indent: indent),
-      ),
+function formatRecordAt(fields: List<NamedValue<Expr>>, indent: String): String {
+  return formatRecordAtRest(fields: fields, indent: indent, acc: "")
+}
+
+function formatRecordAtRest(fields: List<NamedValue<Expr>>, indent: String, acc: String): String {
+  return match fields {
+    [] => acc,
+    [field, ...rest] => {
+      let piece = formatRecordFieldName(name: field.name) + ": " + formatExprAt(e: field.value, indent: indent)
+      produce formatRecordAtRest(fields: rest, indent: indent, acc: if (acc == "") { produce piece } else { produce acc + ", " + piece })
     },
   }
 }
 
-function formatRecordAtRest(
-  names: List<String>,
-  vals: List<Expr>,
-  indent: String,
-  acc: String,
-): String {
-  return match names {
+function formatRecordFieldName(name: String): String {
+  // Record fields use the same bare identifier grammar as foreign names,
+  // with the standalone wildcard token also accepted as a record field.
+  return if (name == "_") {
+    produce name
+  } else {
+    produce formatExternForeignName(name: name)
+  }
+}
+
+function formatDictAt(entries: List<DictionaryEntry>, indent: String, acc: String): String {
+  return match entries {
     [] => acc,
-    [name, ...nameRest] => match vals {
-      [] => acc,
-      [value, ...valueRest] => formatRecordAtRest(
-        names: nameRest,
-        vals: valueRest,
-        indent: indent,
-        acc: acc + ", " + name + ": " + formatExprAt(e: value, indent: indent),
-      ),
+    [entry, ...rest] => {
+      let piece = formatExprAt(e: entry.key, indent: indent) + ": " + formatExprAt(e: entry.value, indent: indent)
+      produce formatDictAt(entries: rest, indent: indent, acc: if (acc == "") { produce piece } else { produce acc + ", " + piece })
     },
   }
 }
 
-function formatDictAt(
-  keys: List<Expr>,
-  vals: List<Expr>,
-  indent: String,
-  acc: String,
-): String {
-  return match keys {
-    [] => acc,
-    [key, ...keyRest] => match vals {
-      [] => acc,
-      [value, ...valueRest] => {
-        let piece = formatExprAt(e: key, indent: indent) + ": "
-          + formatExprAt(e: value, indent: indent)
-        produce formatDictAt(
-          keys: keyRest,
-          vals: valueRest,
-          indent: indent,
-          acc: if (acc == "") { produce piece } else { produce acc + ", " + piece },
-        )
-      },
-    },
+function escapeTemplateText(rest: String, acc: String): String {
+  let n = string.length(of: rest)
+  return if (n == 0) {
+    produce acc
+  } else {
+    let ch = util.charAt(s: rest, i: 0)
+    let piece = if (ch == "\\") {
+      produce "\\\\"
+    } else if (ch == "`") {
+      produce "\\`"
+    } else if (ch == "$") {
+      produce "\\$"
+    } else {
+      produce ch
+    }
+    produce escapeTemplateText(
+      rest: string.slice(of: rest, from: 1, to: n),
+      acc: acc + piece,
+    )
   }
 }
 
-function formatTemplate(
-  parts: List<String>,
-  holes: List<Expr>,
-  acc: String,
-): String {
-  return match parts {
+function formatTemplate(interpolations: List<TemplateInterpolation>, acc: String): String {
+  return match interpolations {
     [] => acc,
-    [part, ...partRest] => match holes {
-      [] => acc + part,
-      [hole, ...holeRest] => formatTemplate(
-        parts: partRest,
-        holes: holeRest,
-        acc: acc + part + "${" + formatExpr(e: hole) + "}",
-      ),
-    },
+    [item, ...rest] => formatTemplate(interpolations: rest, acc: acc + "${" + formatExpr(e: item.value) + "}" + escapeTemplateText(rest: item.followingText, acc: "")),
   }
 }
 
 function formatBinOp(op: BinOp): String {
-  return match op {
-    OpAdd => "+",
-    OpSub => "-",
-    OpMul => "*",
-    OpDiv => "/",
-    OpRem => "%",
-    OpEq => "==",
-    OpNe => "!=",
-    OpLt => "<",
-    OpLe => "<=",
-    OpGt => ">",
-    OpGe => ">=",
-    OpAnd => "&&",
-    OpOr => "||",
-    OpCoalesce => "??",
-  }
+  return operators.binary(op: op).symbol
 }
 
 function formatUnaOp(op: UnaOp): String {
@@ -2275,44 +1960,6 @@ function formatUnaOp(op: UnaOp): String {
     UNeg => "-",
     UNot => "!",
     UBorrow => "*",
-  }
-}
-
-function formatArgs(labels: List<String>, vals: List<Expr>): String {
-  return formatArgsGo(labels: labels, vals: vals, acc: "", first: Yes)
-}
-
-function formatArgsGo(
-  labels: List<String>,
-  vals: List<Expr>,
-  acc: String,
-  first: Pred,
-): String {
-  return match labels {
-    [] => acc,
-    [lab, ...lrest] => match vals {
-      [] => acc,
-      [v, ...vrest] => {
-        let valueText = formatExpr(e: v)
-        let piece = if (lab == "") {
-          produce valueText
-        } else {
-          produce match v {
-            EVar(name: name, span: _) => if (name == lab) {
-              produce name
-            } else {
-              produce lab + ": " + valueText
-            },
-            _ => lab + ": " + valueText,
-          }
-        }
-        let next = match first {
-          Yes => piece,
-          No => acc + ", " + piece,
-        }
-        produce formatArgsGo(labels: lrest, vals: vrest, acc: next, first: No)
-      },
-    },
   }
 }
 
@@ -2334,45 +1981,6 @@ function formatExprListGo(items: List<Expr>, acc: String, first: Pred): String {
   }
 }
 
-function formatRecord(names: List<String>, vals: List<Expr>): String {
-  return formatRecordGo(names: names, vals: vals, acc: "", first: Yes)
-}
-
-function formatRecordGo(
-  names: List<String>,
-  vals: List<Expr>,
-  acc: String,
-  first: Pred,
-): String {
-  return match names {
-    [] => acc,
-    [n, ...nrest] => match vals {
-      [] => acc,
-      [v, ...vrest] => {
-        let piece = n + ": " + formatExpr(e: v)
-        let next = match first {
-          Yes => piece,
-          No => acc + ", " + piece,
-        }
-        produce formatRecordGo(names: nrest, vals: vrest, acc: next, first: No)
-      },
-    },
-  }
-}
-
-function formatArms(pats: List<Pattern>, bodies: List<Expr>, acc: String): String {
-  return match pats {
-    [] => acc,
-    [pat, ...prest] => match bodies {
-      [] => acc,
-      [body, ...brest] => formatArms(
-        pats: prest,
-        bodies: brest,
-        acc: acc + "  " + formatPat(pat: pat) + " => " + formatExpr(e: body) + ",\n",
-      ),
-    },
-  }
-}
 
 function formatPat(pat: Pattern): String {
   return match pat {
@@ -2390,13 +1998,15 @@ function formatPat(pat: Pattern): String {
       produce "false"
     },
     PLitVoid => "void",
+    PResolvedCtor(resolved: _) => panic("formatter requires a parsed source pattern, received a resolved constructor pattern"),
+    PAlias(pattern: pattern, name: name) => formatPat(pat: pattern) + " as " + name,
     PCtor(name: name, args: args) => if (match list.length(of: args) {
       Ok(n) => n == 0,
       Err(_) => true,
     }) {
       produce name
     } else {
-      produce name + "(" + formatPatList(pats: args) + ")"
+      produce name + "(" + formatCtorPatternArgs(args: args, acc: "", first: Yes) + ")"
     },
     PList(items: items, rest: rest) => {
       let core = formatPatList(pats: items)
@@ -2408,6 +2018,23 @@ function formatPat(pat: Pattern): String {
           produce "[" + core + ", ..." + name + "]"
         },
       }
+    },
+  }
+}
+
+function formatCtorPatternArgs(args: List<LabeledValue<Pattern>>, acc: String, first: Pred): String {
+  return match args {
+    [] => acc,
+    [argument, ...rest] => {
+      let piece = match argument.label {
+        None => formatPat(pat: argument.value),
+        Some(label) => label + ": " + formatPat(pat: argument.value),
+      }
+      produce formatCtorPatternArgs(
+        args: rest,
+        acc: match first { Yes => piece, No => acc + ", " + piece },
+        first: No,
+      )
     },
   }
 }

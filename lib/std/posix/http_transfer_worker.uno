@@ -524,7 +524,7 @@ extern "<curl/curl.h>" for posix {
   constant "CURLOPT_UPLOAD" as optionUpload: CInt
   constant "CURLOPT_INFILESIZE_LARGE" as optionInputSizeLarge: CInt
   constant "CURLINFO_RESPONSE_CODE" as responseCodeInfo: CInt
-  constant "CURLPROTO_HTTPS" as httpsProtocol: CInt
+  constant "(long)CURLPROTO_HTTPS" as httpsProtocol: CLong
 
   variable "errno" as hostErrno: CInt
 

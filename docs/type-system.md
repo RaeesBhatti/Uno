@@ -468,6 +468,18 @@ log.info(…)  →  type Logged = | Logged   (nullary ADT; R-NO-PROP)
 Mutable accumulation (buffers, sockets) lives in **platform shims**, not Uno
 values. Exact std signatures favor named outcomes over void.
 
+### 10.2 Function types carry call labels
+
+A function type names its parameters — `(item: T) => U`,
+`(accumulated: A, item: T) => A` — because every written call is labeled,
+including calls of lambdas, function-typed parameters, and function-typed
+fields (`uno-spec.md` §5.2, R-CALL-LABELS). The labels are the call protocol,
+not part of the type's identity: `(item: Int) => Int` and `(value: Int) => Int`
+are the same type, a lambda may name its parameters differently from the type
+it is checked against, and generated code passes arguments by position. A value
+whose type has no labels (`(Int) => Int`) cannot be called with arguments
+(E0711) until its type, or the `let` annotation that binds it, names them.
+
 ## 11. Schemas, codecs, and JSON
 
 External formats are **boundary grammars**, not the app’s type system.

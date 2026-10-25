@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Linux development execution: at most two concurrent builds and bounded dev
+services, all inside one finite kernel resource budget."""
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+
+def host_status():
+    memory = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        name, value = line.split(":", 1)
+        if name in {"MemAvailable", "SwapTotal", "SwapFree"}:
+            memory[name] = int(value.split()[0]) * 1024
+    pressure = {}
+    for kind in ("memory", "io"):
+        row = next(line for line in Path(f"/proc/pressure/{kind}").read_text().splitlines() if line.startswith("full "))
+        fields = dict(item.split("=", 1) for item in row.split()[1:])
+        pressure[kind] = float(fields["avg10"])
+    return {"available_bytes": memory["MemAvailable"],
+            "swap_used_bytes": memory["SwapTotal"] - memory["SwapFree"],
+            "memory_full_avg10": pressure["memory"], "io_full_avg10": pressure["io"]}
+
+
+def pressure_reason(status, *, required_bytes):
+    if status["available_bytes"] < required_bytes:
+        return f"available RAM below {required_bytes // (1024 ** 3)} GiB reserve"
+    if status["swap_used_bytes"] > 1024 ** 3:
+        return "host already uses more than 1 GiB of swap"
+    # Page-cache reclaim alone briefly reaches 2% "full" stall with ~20 GB
+    # available; the available-RAM reserve above is the primary memory guard.
+    # The 2026-10-02 freeze ran with ~1.2 GiB available, and systemd-oomd acts
+    # at 50% stall.
+    if status["memory_full_avg10"] >= 10:
+        return "memory stall pressure is at least 10%"
+    # The unrelated tilda-ci container keeps host-wide I/O "full" stall at
+    # 10-20% without stalling Uno work; the 2026-10-02 freeze ran at 70-90%.
+    if status["io_full_avg10"] >= 40:
+        return "I/O stall pressure is at least 40%"
+    return None
+
+
+def stop_unit(*, unit):
+    shown = subprocess.run(["systemctl", "--user", "show", unit, "-p", "LoadState"],
+                           check=True, capture_output=True, text=True)
+    if shown.stdout.strip() == "LoadState=not-found":
+        return
+    subprocess.run(["systemctl", "--user", "stop", unit], check=True)
+
+
+# Host RAM that must remain available outside Uno work, both to admit a
+# command (on top of its slice's MemoryMax) and while it runs.
+HOST_RESERVE_BYTES = 3 * 1024 ** 3
+
+# One closed description per mode; every limit is checked against the loaded
+# kernel cgroup before anything starts.
+MODES = {
+    "build": {"slice": "uno-build.slice", "unit_prefix": "uno-build", "max_lanes": 8,
+              "description": "Guarded Uno engineering command"},
+    "service": {"slice": "uno-dev.slice", "unit_prefix": "uno-dev", "max_lanes": 4,
+                "description": "Guarded Uno development service"},
+}
+PARENT_SLICE = "uno.slice"
+# Per-command temporary directories live on disk, not on the RAM-backed /tmp
+# tmpfs, whose pages would count against the slice's memory budget. A command
+# that succeeds has its directory removed; a failed command keeps it as
+# evidence until it is older than TMP_RETENTION_SECONDS.
+TMP_ROOT = Path.home() / ".cache" / "uno" / "t"
+TMP_RETENTION_SECONDS = 48 * 3600
+MAX_TASKS = 2048
+USAGE = ("usage: tools/safe-build [--wait-lock SECONDS] -- <command> [arguments...]\n"
+         "       tools/safe-build --service SECONDS -- <command> [arguments...]")
+
+
+def parse_arguments(argv):
+    """Returns (mode, lock wait seconds, runtime limit seconds, command)."""
+    def seconds(flag, value, maximum):
+        if value is None or not value.isdigit() or not 0 < int(value) <= maximum:
+            raise ValueError(f"{flag} requires whole seconds in 1..{maximum}\n{USAGE}")
+        return int(value)
+    if argv[:1] == ["--wait-lock"]:
+        mode, lock_wait, runtime, argv = "build", seconds("--wait-lock", argv[1] if len(argv) > 1 else None, 3600), 1800, argv[2:]
+    elif argv[:1] == ["--service"]:
+        mode, lock_wait, runtime, argv = "service", 0, seconds("--service", argv[1] if len(argv) > 1 else None, 14400), argv[2:]
+    else:
+        mode, lock_wait, runtime = "build", 0, 1800
+    if len(argv) < 2 or argv[0] != "--":
+        raise ValueError(USAGE)
+    return mode, lock_wait, runtime, argv[1:]
+
+
+# Guarded builds share one aggregate slice budget. Two may run at once; a
+# second is admitted only while the slice uses at most half its MemoryHigh, so
+# two concurrent commands cannot push the slice into reclaim throttling.
+BUILD_SLOTS = 2
+
+
+def acquire_build_slot(*, lock_dir, wait_seconds, slice_cgroup, memory_high):
+    """Returns (open lock file, slot index); the lock is held until the file closes."""
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        for slot in range(BUILD_SLOTS):
+            # Slot 0 keeps the historical lock name.
+            name = "uno-build.lock" if slot == 0 else f"uno-build.lock.{slot}"
+            descriptor = os.open(lock_dir / name, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+            lock = os.fdopen(descriptor, "a")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock.close()
+                continue
+            active = active_build_scopes()
+            if len(active) >= BUILD_SLOTS:
+                lock.close()
+                raise RuntimeError(f"guarded workload remains active ({', '.join(active)}) beyond the "
+                                   f"{BUILD_SLOTS} build slots; inspect it before starting another build")
+            used = int((slice_cgroup / "memory.current").read_text())
+            if not active or used <= memory_high // 2:
+                return lock, slot
+            lock.close()
+            break
+        if time.monotonic() >= deadline:
+            waited = f" after waiting {wait_seconds}s" if wait_seconds else ""
+            raise RuntimeError(f"all {BUILD_SLOTS} guarded build slots are busy or the build slice is above half "
+                               f"its MemoryHigh{waited}; do not start a parallel build")
+        time.sleep(1)
+
+
+def active_build_scopes():
+    active = subprocess.run(["systemctl", "--user", "list-units", "--type=scope",
+                             "--state=active,activating,deactivating", "--no-legend", "--plain",
+                             "uno-build-*.scope"], check=True, capture_output=True, text=True)
+    return [line.split()[0] for line in active.stdout.splitlines() if line.strip()]
+
+
+def loaded_limits(*, slice_name, max_lanes):
+    subprocess.run(["systemctl", "--user", "start", slice_name], check=True)
+    shown = subprocess.run(["systemctl", "--user", "show", slice_name,
+                            "-p", "ControlGroup", "-p", "MemoryHigh", "-p", "MemoryMax",
+                            "-p", "MemorySwapMax", "-p", "CPUQuotaPerSecUSec", "-p", "TasksMax"],
+                           check=True, capture_output=True, text=True)
+    limits = dict(line.split("=", 1) for line in shown.stdout.splitlines())
+    if not all(limits[name].isdigit() for name in ("MemoryHigh", "MemoryMax", "TasksMax")):
+        raise RuntimeError(f"{slice_name} must set finite MemoryHigh, MemoryMax and TasksMax")
+    maximum, high = int(limits["MemoryMax"]), int(limits["MemoryHigh"])
+    if not (0 < high < maximum and limits["MemorySwapMax"] == "0"
+            and limits["CPUQuotaPerSecUSec"] != "infinity" and 0 < int(limits["TasksMax"]) <= MAX_TASKS):
+        raise RuntimeError(f"{slice_name} does not have the required finite resource limits")
+    cgroup = Path("/sys/fs/cgroup") / limits["ControlGroup"].lstrip("/")
+    if int((cgroup / "memory.max").read_text()) != maximum or (cgroup / "memory.swap.max").read_text().strip() != "0":
+        raise RuntimeError(f"kernel cgroup limits for {slice_name} do not match the loaded policy")
+    quota, period = (cgroup / "cpu.max").read_text().split()
+    if quota == "max" or not (0 < int(quota) <= max_lanes * int(period)):
+        raise RuntimeError(f"kernel CPU budget for {slice_name} must be finite and at most {max_lanes} CPU equivalents")
+    return limits, cgroup, maximum, int(quota) // int(period)
+
+
+def prune_kept_tmp(*, now):
+    TMP_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for entry in TMP_ROOT.iterdir():
+        if now - entry.stat().st_mtime > TMP_RETENTION_SECONDS:
+            shutil.rmtree(entry)
+
+
+def run_guarded(*, mode, runtime_seconds, command_argv, state, admission_deadline):
+    spec = MODES[mode]
+    # Every Uno slice must sit under a finite aggregate ceiling.
+    _, parent_cgroup, _, _ = loaded_limits(slice_name=PARENT_SLICE, max_lanes=10)
+    limits, cgroup, maximum, lanes = loaded_limits(slice_name=spec["slice"], max_lanes=spec["max_lanes"])
+    if cgroup.parent != parent_cgroup:
+        raise RuntimeError(f"{spec['slice']} is not inside {PARENT_SLICE}")
+    # Affinity is inherited by all children and gives compiler capacity
+    # discovery the same finite concurrency budget as the kernel scheduler.
+    # Builds take the lowest CPUs and services the highest, so a running
+    # service never competes with a build for the same lanes.
+    allowed_cpus = sorted(os.sched_getaffinity(0))
+    lane_count = max(1, lanes)
+    cpus = allowed_cpus[:lane_count] if mode == "build" else allowed_cpus[-lane_count:]
+    if not cpus:
+        raise RuntimeError("guarded command has no available CPU affinity")
+    # Admission waits out host pressure until the caller's --wait-lock deadline;
+    # nothing starts on a pressured host, and stops during a run still fail.
+    while True:
+        before = host_status()
+        reason = pressure_reason(before, required_bytes=maximum + HOST_RESERVE_BYTES)
+        if not reason:
+            break
+        if time.monotonic() >= admission_deadline:
+            raise RuntimeError(f"refusing {mode}: {reason}; wait for the machine to recover")
+        time.sleep(5)
+    unit = f"{spec['unit_prefix']}-{uuid.uuid4().hex}.scope"
+    record = {"unit": unit, "mode": mode, "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "executable": Path(command_argv[0]).name, "limits": limits,
+              "cpus": cpus, "before": before}
+    log = state / "runs" / f"{unit}.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    command = ["systemd-run", "--user", "--scope", "--collect", "--expand-environment=no",
+               f"--unit={unit}", f"--slice={spec['slice']}", f"--description={spec['description']}",
+               "--property=OOMPolicy=kill", f"--property=RuntimeMaxSec={runtime_seconds}s",
+               "--property=TimeoutStopSec=5s", "--", *command_argv]
+    # A caller that sets TMPDIR itself owns that directory and its cleanup.
+    environment = dict(os.environ)
+    scope_tmp = None
+    if "TMPDIR" not in environment:
+        prune_kept_tmp(now=time.time())
+        scope_tmp = TMP_ROOT / unit.split("-")[-1].split(".")[0][:12]
+        scope_tmp.mkdir(mode=0o700)
+        environment["TMPDIR"] = str(scope_tmp)
+    record["tmpdir"] = environment["TMPDIR"]
+    stopped = False
+    process = None
+    def stop(signum=None, frame=None):
+        nonlocal stopped
+        stopped = True
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    telemetry = log.open("a", buffering=1)
+    telemetry.write(json.dumps({"kind": "start", **record}) + "\n")
+    started = time.monotonic()
+    try:
+        print(f"Guarded {mode}: {unit}; telemetry: {log}", file=sys.stderr)
+        os.sched_setaffinity(0, cpus)
+        process = subprocess.Popen(command, env=environment)
+        while process.poll() is None:
+            status = host_status()
+            sample = {"elapsed_seconds": round(time.monotonic() - started, 2), **status}
+            for name in ("memory.current", "memory.peak", "memory.events", "cpu.stat", "pids.current"):
+                sample[name] = (cgroup / name).read_text().strip()
+            telemetry.write(json.dumps({"kind": "sample", **sample}) + "\n")
+            reason = pressure_reason(status, required_bytes=HOST_RESERVE_BYTES)
+            if reason and not stopped:
+                record["stopped_for"] = reason
+                print(f"Stopping guarded {mode}: {reason}", file=sys.stderr)
+                stop()
+            if stopped:
+                stop_unit(unit=unit)
+            time.sleep(1)
+        result = process.returncode
+        return 2 if stopped else (result if result >= 0 else 128 - result)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        try:
+            if process is not None:
+                # A completed primary process must not leave orphaned workers.
+                stop_unit(unit=unit)
+                process.wait(timeout=10)
+        finally:
+            record["finished_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            record["returncode"] = None if process is None else process.returncode
+            if scope_tmp is not None:
+                if record["returncode"] == 0 and not stopped:
+                    shutil.rmtree(scope_tmp)
+                    record["tmpdir_removed"] = True
+                else:
+                    record["tmpdir_removed"] = False
+                    print(f"Kept TMPDIR of failed guarded {mode}: {scope_tmp}", file=sys.stderr)
+            telemetry.write(json.dumps({"kind": "finish", **record}) + "\n")
+            telemetry.close()
+
+
+def main():
+    mode, lock_wait_seconds, runtime_seconds, command_argv = parse_arguments(sys.argv[1:])
+    state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "uno"
+    state.mkdir(parents=True, exist_ok=True)
+    admission_deadline = time.monotonic() + lock_wait_seconds
+    if mode == "service":
+        # Services run alongside builds; the dev slice bounds them in aggregate.
+        return run_guarded(mode=mode, runtime_seconds=runtime_seconds, command_argv=command_argv, state=state,
+                           admission_deadline=admission_deadline)
+    # One user-manager namespace, independent of caller-controlled log paths.
+    lock_dir = Path("/run/user") / str(os.getuid())
+    limits, slice_cgroup, _, _ = loaded_limits(slice_name=MODES["build"]["slice"], max_lanes=MODES["build"]["max_lanes"])
+    lock, _ = acquire_build_slot(lock_dir=lock_dir, wait_seconds=lock_wait_seconds,
+                                 slice_cgroup=slice_cgroup, memory_high=int(limits["MemoryHigh"]))
+    with lock:
+        return run_guarded(mode=mode, runtime_seconds=runtime_seconds, command_argv=command_argv, state=state,
+                           admission_deadline=admission_deadline)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"safe-build: {error}", file=sys.stderr)
+        sys.exit(2)

@@ -1,0 +1,444 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "const": "./catalog.schema.json"
+    },
+    "formatVersion": {
+      "type": "number",
+      "const": 1
+    },
+    "currencyCode": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$",
+      "description": "ISO 4217 code shared by every price in the catalog."
+    },
+    "products": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^gid:\\/\\/acme\\/Product\\/[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "description": "Opaque global id: gid://acme/Product/<lowercase-hyphenated>."
+          },
+          "handle": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "description": "URL handle: lowercase ASCII words separated by single hyphens."
+          },
+          "title": {
+            "type": "string",
+            "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+            "description": "Non-empty single-line text without leading or trailing whitespace."
+          },
+          "description": {
+            "type": "string",
+            "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+            "description": "Plain-text description. Rendered HTML is <p> + HTML-escaped text + </p>."
+          },
+          "options": {
+            "minItems": 1,
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^gid:\\/\\/acme\\/ProductOption\\/[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "description": "Opaque global id: gid://acme/ProductOption/<lowercase-hyphenated>."
+                },
+                "name": {
+                  "type": "string",
+                  "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                  "description": "Non-empty single-line text without leading or trailing whitespace."
+                },
+                "values": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                    "description": "Non-empty single-line text without leading or trailing whitespace."
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "values"
+              ],
+              "additionalProperties": false,
+              "description": "Product option; `values` order is the display order."
+            }
+          },
+          "variants": {
+            "minItems": 1,
+            "maxItems": 250,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^gid:\\/\\/acme\\/ProductVariant\\/[a-z0-9]+(?:-[a-z0-9]+)*$",
+                  "description": "Opaque global id: gid://acme/ProductVariant/<lowercase-hyphenated>."
+                },
+                "optionValues": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                    "description": "Non-empty single-line text without leading or trailing whitespace."
+                  },
+                  "description": "One value per product option, in the product's option order. The variant title is these values joined by ' / '."
+                },
+                "priceCents": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100000000,
+                  "description": "Price in minor units of the catalog currency."
+                },
+                "availableForSale": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "optionValues",
+                "priceCents",
+                "availableForSale"
+              ],
+              "additionalProperties": false,
+              "description": "Purchasable combination of option values."
+            }
+          },
+          "images": {
+            "minItems": 1,
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "file": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*\\.png$",
+                  "description": "PNG file name inside the fixture's images/ directory. Served at /catalog/images/<file>."
+                },
+                "altText": {
+                  "type": "string",
+                  "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                  "description": "Non-empty single-line text without leading or trailing whitespace."
+                },
+                "width": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 8192,
+                  "description": "Pixel width; must equal the PNG header."
+                },
+                "height": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 8192,
+                  "description": "Pixel height; must equal the PNG header."
+                }
+              },
+              "required": [
+                "file",
+                "altText",
+                "width",
+                "height"
+              ],
+              "additionalProperties": false,
+              "description": "Product image."
+            },
+            "description": "Gallery images; the first one is the featured image."
+          },
+          "seo": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                "description": "Non-empty single-line text without leading or trailing whitespace."
+              },
+              "description": {
+                "type": "string",
+                "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                "description": "Non-empty single-line text without leading or trailing whitespace."
+              }
+            },
+            "required": [
+              "title",
+              "description"
+            ],
+            "additionalProperties": false,
+            "description": "Search engine title and description."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+              "description": "Non-empty single-line text without leading or trailing whitespace."
+            }
+          },
+          "bestSellingRank": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "1 = best seller. Unique across products. Drives sort=trending-desc."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:Z))$",
+            "description": "Drives sort=latest-desc."
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:Z))$",
+            "description": "UTC instant formatted as YYYY-MM-DDTHH:MM:SSZ."
+          },
+          "relatedProducts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+              "description": "URL handle: lowercase ASCII words separated by single hyphens."
+            },
+            "description": "Handles shown as 'Related Products', in order."
+          }
+        },
+        "required": [
+          "id",
+          "handle",
+          "title",
+          "description",
+          "options",
+          "variants",
+          "images",
+          "seo",
+          "tags",
+          "bestSellingRank",
+          "createdAt",
+          "updatedAt",
+          "relatedProducts"
+        ],
+        "additionalProperties": false,
+        "description": "Product. Array order in the catalog is the relevance order."
+      }
+    },
+    "collections": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "description": "URL handle: lowercase ASCII words separated by single hyphens."
+          },
+          "title": {
+            "type": "string",
+            "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+            "description": "Non-empty single-line text without leading or trailing whitespace."
+          },
+          "description": {
+            "type": "string",
+            "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+            "description": "Non-empty single-line text without leading or trailing whitespace."
+          },
+          "seo": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                "description": "Non-empty single-line text without leading or trailing whitespace."
+              },
+              "description": {
+                "type": "string",
+                "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                "description": "Non-empty single-line text without leading or trailing whitespace."
+              }
+            },
+            "required": [
+              "title",
+              "description"
+            ],
+            "additionalProperties": false,
+            "description": "Search engine title and description."
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:Z))$",
+            "description": "UTC instant formatted as YYYY-MM-DDTHH:MM:SSZ."
+          },
+          "products": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+              "description": "URL handle: lowercase ASCII words separated by single hyphens."
+            },
+            "description": "Product handles in the collection's manual order."
+          }
+        },
+        "required": [
+          "handle",
+          "title",
+          "description",
+          "seo",
+          "updatedAt",
+          "products"
+        ],
+        "additionalProperties": false,
+        "description": "Collection. Handles starting with 'hidden' are omitted from the collection list."
+      }
+    },
+    "menus": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "description": "URL handle: lowercase ASCII words separated by single hyphens."
+          },
+          "items": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                  "description": "Non-empty single-line text without leading or trailing whitespace."
+                },
+                "path": {
+                  "type": "string",
+                  "pattern": "^\\/(?:[a-z0-9-]+(?:\\/[a-z0-9-]+)?)?$",
+                  "description": "Storefront path: '/', '/search', '/search/<collection>', '/product/<product>' or '/<page>'."
+                }
+              },
+              "required": [
+                "title",
+                "path"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "handle",
+          "items"
+        ],
+        "additionalProperties": false,
+        "description": "Navigation menu."
+      }
+    },
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^gid:\\/\\/acme\\/Page\\/[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "description": "Opaque global id: gid://acme/Page/<lowercase-hyphenated>."
+          },
+          "handle": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "description": "URL handle: lowercase ASCII words separated by single hyphens."
+          },
+          "title": {
+            "type": "string",
+            "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+            "description": "Non-empty single-line text without leading or trailing whitespace."
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "description": "HTML body. Allowed tags: p, h2, h3, ul, ol, li, strong, em, br and a with only an href attribute."
+          },
+          "bodySummary": {
+            "type": "string",
+            "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+            "description": "Plain-text summary of the body."
+          },
+          "seo": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                "description": "Non-empty single-line text without leading or trailing whitespace."
+              },
+              "description": {
+                "type": "string",
+                "pattern": "^\\S(?:[^\\n\\r\\t]*\\S)?$",
+                "description": "Non-empty single-line text without leading or trailing whitespace."
+              }
+            },
+            "required": [
+              "title",
+              "description"
+            ],
+            "additionalProperties": false,
+            "description": "Search engine title and description."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:Z))$",
+            "description": "UTC instant formatted as YYYY-MM-DDTHH:MM:SSZ."
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:Z))$",
+            "description": "UTC instant formatted as YYYY-MM-DDTHH:MM:SSZ."
+          }
+        },
+        "required": [
+          "id",
+          "handle",
+          "title",
+          "body",
+          "bodySummary",
+          "seo",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false,
+        "description": "CMS page served at /<handle>."
+      }
+    }
+  },
+  "required": [
+    "$schema",
+    "formatVersion",
+    "currencyCode",
+    "products",
+    "collections",
+    "menus",
+    "pages"
+  ],
+  "additionalProperties": false,
+  "$id": "catalog.schema.json",
+  "title": "Acme local catalog fixture",
+  "description": "Structural schema for catalog.json. Generated from lib/shopify/local/schema.ts in the Next.js Commerce reference app; do not edit by hand. Cross-reference and uniqueness rules are listed in README.md."
+}

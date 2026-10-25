@@ -11,7 +11,7 @@ export function main(): Result<Int, ArithError> {
     |> list.fold(
       from: Ok(0),
       with: (
-        acc,
+        acc: Result<Int, ArithError>,
         n,
       ) => match acc {
         Err(e) => Err(e),

@@ -24,6 +24,10 @@ import {
 /// The representation is private so every Path crosses `fromString`.
 export type Path = Path(private value: String)
 
+extern "rt:posix/host" for posix {
+  function "uno_host_executable_path" as hostExecutablePath(): CStringStorage
+}
+
 extern "<unistd.h>" for posix {
   function "getcwd" as hostCurrentDirectory(
     buffer: CStringStorage,
@@ -155,6 +159,28 @@ export function currentDirectory(unused: Int): Result<Path, SystemError> {
     produce finishHostPath(
       owned: OwnedPathStorage(storage: storage),
       operation: "path.currentDirectory",
+      subject: None,
+    )
+  }
+}
+
+/// Absolute, symlink-free identity of this executable, observed through the
+/// host executable API. argv[0] and the caller's working directory are never
+/// used to choose its installation or resource directory.
+export function executablePath(): Result<Path, SystemError> {
+  let storage = hostExecutablePath()
+  let code = hostErrno
+  return if (storage == nullStorage) {
+    produce Err(system.fromHostErrno(
+      operation: "path.executablePath",
+      subject: None,
+      code: code,
+      message: "cannot resolve running executable with errno " + int.toString(of: code),
+    ))
+  } else {
+    produce finishHostPath(
+      owned: OwnedPathStorage(storage: storage),
+      operation: "path.executablePath",
       subject: None,
     )
   }

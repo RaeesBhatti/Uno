@@ -1,7 +1,7 @@
 // uno:option — Option helpers.
 
-export function map<T, U>(of: Option<T>, transform: (T) => U): Option<U> {
-  return match of | None => None | Some(v) => Some(transform(v))
+export function map<T, U>(of: Option<T>, transform: (value: T) => U): Option<U> {
+  return match of | None => None | Some(v) => Some(transform(value: v))
 }
 
 /// Presence as Bool — used by `if` / `!` / `&&` / `||` (R-TOBOOL).

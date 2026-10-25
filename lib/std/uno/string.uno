@@ -3,6 +3,11 @@
 import { type Ordering, Less, Equal, Greater } from "uno:core"
 import { type Bytes } from "uno:bytes"
 import "uno:bytes" as bytes
+import "uno:list" as list
+import "uno:managed_storage" as managedStorage
+import { type =Storage, type =Reservation, NullStorage, PresentStorage } from "uno:managed_storage"
+import "file:./case_tables.uno" as caseTables
+import { type PropertyMembership, PropertyPresent, PropertyAbsent } from "file:./case_tables.uno"
 
 /// Errors from UTF-8 framing helpers (`utf8Prefix`).
 export type Utf8Error = | ShortInput | InvalidLength
@@ -146,6 +151,13 @@ extern "./string_shim.mjs" for web implements {
   utf8Prefix as rawUtf8Prefix
   contains as has
   compare as rawCompare
+  toLowerCase as rawToLowerCase
+}
+
+/// Unicode 17.0 Default Case Conversion, including Final_Sigma and expansions.
+/// Locale-independent, with the semantics of ECMAScript String.toLowerCase.
+export function toLowerCase(of: String): String {
+  return rawToLowerCase(of: of)
 }
 
 export function length(of: String): Int {
@@ -429,4 +441,209 @@ function minus(left: Int, right: Int): Int {
     Ok(value) => value,
     Err(_) => panic("String integer subtraction overflow"),
   }
+}
+
+// Keep linear builder handoffs bounded, like the stdlib's base64 encoder.
+// Chunks retain the context of the original input, never the converted text.
+// This fixed-capacity writer uses the same managed storage transfer as bytes.
+// text_builder cannot be imported here: it itself depends on uno:string.
+type =LowercaseBuffer = LowercaseBuffer(
+  private storage: =Storage,
+  private reservation: =Reservation,
+  private at: Int,
+  private capacity: Int,
+)
+
+extern "<stdlib.h>" for posix {
+  type "size_t" as LowercaseSize(value: Int)
+  function "malloc" as lowercaseAllocate(capacity: LowercaseSize): =Storage
+  function "free" as lowercaseFree(storage: =Storage): void
+}
+
+extern "<string.h>" for posix {
+  type "int" as LowercaseByte(value: Int)
+  type "void *" as LowercaseWriteObservation
+  function "memset" as lowercaseFill(destination: *Storage, value: LowercaseByte, count: LowercaseSize): LowercaseWriteObservation
+}
+
+type LowercaseChunk = LowercaseChunk(encoded: Bytes, next: Int, precededByCased: Bool)
+
+function rawToLowerCase(of: String): String {
+  let length = rawUtf8ByteLength(of: of)
+  if (length == 0) { return of }
+  let encoded = bytes.fromUtf8(of: of)
+  // Code-point length is cached by the runtime. Equality with byte length
+  // identifies all-ASCII text without consulting any Unicode tables.
+  let ascii = rawLength(of: of) == length
+  let chunks = lowercaseChunks(
+    encoded: encoded, at: 0, length: length, ascii: ascii,
+    precededByCased: false, reversed: [],
+  )
+  return match bytes.toUtf8(of: bytes.concatAll(chunks: list.reverse(of: chunks))) {
+    Some(value) => value,
+    None => panic("Lowercase UTF-8 output invariant"),
+  }
+}
+
+function lowercaseChunks(
+  encoded: Bytes, at: Int, length: Int, ascii: Bool,
+  precededByCased: Bool, reversed: List<Bytes>,
+): List<Bytes> {
+  if (at >= length) { return reversed }
+  let end = if (minus(left: length, right: at) > 1024) {
+    produce plus(left: at, right: 1024)
+  } else { produce length }
+  // Each input scalar expands to at most three times its UTF-8 length.
+  // A final scalar can cross the nominal chunk boundary by three bytes.
+  let span = minus(left: end, right: at)
+  let capacity = if (ascii) {
+    produce plus(left: span, right: 1)
+  } else {
+    let expanded = match span * 3 { Ok(value) => value, Err(_) => panic("Lowercase chunk size overflow") }
+    produce plus(left: expanded, right: 10)
+  }
+  let =reservation = managedStorage.reserve(bytes: capacity)
+  let =allocation = lowercaseAllocate(capacity: LowercaseSize(value: capacity))
+  let =builder = match managedStorage.observe(storage: allocation) {
+    NullStorage(=missing) => {
+      lowercaseFree(storage: missing)
+      managedStorage.release(reservation: reservation)
+      produce panic("Lowercase chunk allocation failed")
+    },
+    PresentStorage(=storage) => LowercaseBuffer(
+      storage: storage, reservation: reservation, at: 0, capacity: capacity,
+    ),
+  }
+  let chunk = if (ascii) {
+    produce LowercaseChunk(
+      encoded: lowercaseAscii(encoded: encoded, at: at, end: end, builder: builder),
+      next: end, precededByCased: false,
+    )
+  } else {
+    produce lowercaseUnicode(
+      encoded: encoded, at: at, end: end, length: length,
+      precededByCased: precededByCased, builder: builder,
+    )
+  }
+  return lowercaseChunks(
+    encoded: encoded, at: chunk.next, length: length, ascii: ascii,
+    precededByCased: chunk.precededByCased,
+    reversed: list.prepend(item: chunk.encoded, onto: reversed),
+  )
+}
+
+function lowercaseAscii(encoded: Bytes, at: Int, end: Int, builder: =LowercaseBuffer): Bytes {
+  if (at >= end) { return lowercaseFinish(builder: builder) }
+  let value = byteAt(encoded: encoded, at: at)
+  let lowered = if (value >= 65 && value <= 90) {
+    produce plus(left: value, right: 32)
+  } else { produce value }
+  let =next = lowercaseAppendByte(builder: builder, byte: lowered)
+  return lowercaseAscii(encoded: encoded, at: plus(left: at, right: 1), end: end, builder: next)
+}
+
+function lowercaseUnicode(
+  encoded: Bytes, at: Int, end: Int, length: Int,
+  precededByCased: Bool, builder: =LowercaseBuffer,
+): LowercaseChunk {
+  if (at >= end) {
+    return LowercaseChunk(encoded: lowercaseFinish(builder: builder), next: at, precededByCased: precededByCased)
+  }
+  let scalar = lowercaseScalarAt(encoded: encoded, at: at)
+  let next = plus(left: at, right: utf8Width(lead: byteAt(encoded: encoded, at: at)))
+  let lowered = if (scalar == 931 && precededByCased && lowercaseFollowedByCased(encoded: encoded, at: next, length: length) == PropertyAbsent) {
+    produce 962
+  } else if (scalar < 128) {
+    produce if (scalar >= 65 && scalar <= 90) { produce plus(left: scalar, right: 32) } else { produce scalar }
+  } else { produce caseTables.lowercaseScalar(of: scalar) }
+  let =written = match caseTables.lowercaseExpansion(of: scalar) {
+    None => if (lowered < 128) {
+      produce lowercaseAppendByte(builder: builder, byte: lowered)
+    } else {
+      let width = if (lowered < 2048) { produce 2 } else if (lowered < 65536) { produce 3 } else { produce 4 }
+      let divisor = if (width == 2) { produce 64 } else if (width == 3) { produce 4096 } else { produce 262144 }
+      let prefix = if (width == 2) { produce 192 } else if (width == 3) { produce 224 } else { produce 240 }
+      let =first = lowercaseAppendByte(
+        builder: builder, byte: plus(left: prefix, right: quotient(of: lowered, by: divisor)),
+      )
+      produce lowercaseAppendContinuation(builder: first, scalar: lowered, divisor: quotient(of: divisor, by: 64))
+    },
+    Some(expansion) => lowercaseAppendExpansion(
+      builder: builder, encoded: bytes.fromUtf8(of: expansion), at: 0,
+      length: rawUtf8ByteLength(of: expansion),
+    ),
+  }
+  // Case_Ignorable wins when a scalar has both properties (e.g. U+0345).
+  let cased = if (caseTables.isCaseIgnorable(of: scalar) == PropertyPresent) {
+    produce precededByCased
+  } else { produce caseTables.isCased(of: scalar) == PropertyPresent }
+  return lowercaseUnicode(
+    encoded: encoded, at: next, end: end, length: length,
+    precededByCased: cased, builder: written,
+  )
+}
+
+function lowercaseFollowedByCased(encoded: Bytes, at: Int, length: Int): PropertyMembership {
+  if (at >= length) { return PropertyAbsent }
+  let scalar = lowercaseScalarAt(encoded: encoded, at: at)
+  if (caseTables.isCaseIgnorable(of: scalar) == PropertyPresent) {
+    return lowercaseFollowedByCased(
+      encoded: encoded,
+      at: plus(left: at, right: utf8Width(lead: byteAt(encoded: encoded, at: at))),
+      length: length,
+    )
+  }
+  return caseTables.isCased(of: scalar)
+}
+
+function lowercaseScalarAt(encoded: Bytes, at: Int): Int {
+  let lead = byteAt(encoded: encoded, at: at)
+  if (lead < 128) { return lead }
+  let width = utf8Width(lead: lead)
+  let prefix = if (width == 2) { produce 192 } else if (width == 3) { produce 224 } else { produce 240 }
+  return lowercaseDecode(
+    encoded: encoded, at: plus(left: at, right: 1),
+    remaining: minus(left: width, right: 1), value: minus(left: lead, right: prefix),
+  )
+}
+
+function lowercaseDecode(encoded: Bytes, at: Int, remaining: Int, value: Int): Int {
+  if (remaining == 0) { return value }
+  let shifted = match value * 64 { Ok(found) => found, Err(_) => panic("Lowercase UTF-8 scalar overflow") }
+  return lowercaseDecode(
+    encoded: encoded, at: plus(left: at, right: 1), remaining: minus(left: remaining, right: 1),
+    value: plus(left: shifted, right: minus(left: byteAt(encoded: encoded, at: at), right: 128)),
+  )
+}
+
+function lowercaseFinish(builder: =LowercaseBuffer): Bytes {
+  let LowercaseBuffer(=storage, =reservation, at, _) = builder
+  lowercaseFill(destination: *storage atBytes at, value: LowercaseByte(value: 0), count: LowercaseSize(value: 1))
+  return bytes.adoptStorage(storage: storage, initializedBytes: at, reservation: reservation)
+}
+
+function lowercaseAppendByte(builder: =LowercaseBuffer, byte: Int): =LowercaseBuffer {
+  let LowercaseBuffer(=storage, =reservation, at, capacity) = builder
+  if (byte < 0 || byte > 255 || at >= minus(left: capacity, right: 1)) {
+    lowercaseFree(storage: storage)
+    managedStorage.release(reservation: reservation)
+    return panic("Lowercase byte or chunk capacity invariant")
+  }
+  lowercaseFill(destination: *storage atBytes at, value: LowercaseByte(value: byte), count: LowercaseSize(value: 1))
+  return LowercaseBuffer(storage: storage, reservation: reservation, at: plus(left: at, right: 1), capacity: capacity)
+}
+
+function lowercaseAppendExpansion(builder: =LowercaseBuffer, encoded: Bytes, at: Int, length: Int): =LowercaseBuffer {
+  if (at >= length) { return builder }
+  let =next = lowercaseAppendByte(builder: builder, byte: byteAt(encoded: encoded, at: at))
+  return lowercaseAppendExpansion(builder: next, encoded: encoded, at: plus(left: at, right: 1), length: length)
+}
+
+function lowercaseAppendContinuation(builder: =LowercaseBuffer, scalar: Int, divisor: Int): =LowercaseBuffer {
+  let =next = lowercaseAppendByte(
+    builder: builder,
+    byte: plus(left: 128, right: remainder(of: quotient(of: scalar, by: divisor), by: 64)),
+  )
+  if (divisor == 1) { return next }
+  return lowercaseAppendContinuation(builder: next, scalar: scalar, divisor: quotient(of: divisor, by: 64))
 }

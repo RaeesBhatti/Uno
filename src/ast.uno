@@ -1,6 +1,7 @@
-// AST — fully recursive through List/Option of the same type only.
+// Syntax trees retain related values in one typed entry.
 
 import { type Span } from "file:./diag.uno"
+import "uno:list" as list
 
 export type BinOp =
   | OpAdd
@@ -36,9 +37,11 @@ export type TypeExpr =
   | TENamed(name: String, args: List<TypeExpr>, linear: Bool)
   /// Anonymous record syntax is retained through parsing so checking can
   /// reject it with E0632 at the semantic boundary without losing fields.
-  | TERecord(names: List<String>, fields: List<TypeExpr>)
+  | TERecord(fields: List<NamedValue<TypeExpr>>)
   | TEVoid
-  | TEFun(params: List<TypeExpr>, ret: TypeExpr)
+  /// Function type. Parameters carry their call labels (`(item: T) => U`);
+  /// a label is None only in the unlabeled spelling `(T) => U`.
+  | TEFun(params: List<LabeledValue<TypeExpr>>, ret: TypeExpr)
   | TEHole
 
 export type Param = Param(name: String, ty: TypeExpr, span: Span)
@@ -59,10 +62,115 @@ export type Pattern =
   | PLitStr(value: String)
   | PLitBool(value: Bool)
   | PLitVoid
-  | PCtor(name: String, args: List<Pattern>)
+  | PCtor(name: String, args: List<LabeledValue<Pattern>>)
+  /// Code generation consumes only layouts resolved from checked constructors.
+  | PResolvedCtor(resolved: ResolvedConstructorPattern)
   | PList(items: List<Pattern>, rest: Option<String>)
+  /// Bind the complete matched value while retaining its inner pattern.
+  | PAlias(pattern: Pattern, name: String)
 
-/// Expressions. Related lists use parallel lists (labels/pats alongside values).
+/// A field's name and value travel together through syntax and semantic trees.
+export type NamedValue<T> = NamedValue(name: String, value: T)
+
+/// None is an unlabeled expression or pun; Some carries its explicit label.
+export type LabeledValue<T> = LabeledValue(label: Option<String>, value: T)
+
+export type MatchArm = MatchArm(pattern: Pattern, guard: Option<Expr>, body: Expr)
+
+/// A template owns its initial text and one following segment per interpolation.
+export type TemplateInterpolation = TemplateInterpolation(value: Expr, followingText: String)
+
+export type DictionaryEntry = DictionaryEntry(key: Expr, value: Expr)
+
+export type ConstructorPatternField = ConstructorPatternField(index: Int, pattern: Pattern)
+
+/// The layout is derived from one canonical named constructor signature. Its
+/// length is the declared arity; fields retain sparse checked layout indices.
+/// Private fields prevent other modules from constructing an unchecked value.
+export type ResolvedConstructorPattern = ResolvedConstructorPattern(
+  private layout: NamedValue<List<Option<String>>>,
+  private fields: List<ConstructorPatternField>,
+)
+
+type ConstructorPatternError = ConstructorPatternError(message: String)
+type ConstructorFieldsVerified = | ConstructorFieldsVerified
+
+export function resolveConstructorPattern<T>(
+  constructor: NamedValue<List<LabeledValue<T>>>,
+  fields: List<ConstructorPatternField>,
+): Result<Pattern, ConstructorPatternError> {
+  return match list.length(of: constructor.value) {
+    Err(_) => Err(ConstructorPatternError(message: "constructor layout exceeds the supported field count")),
+    Ok(arity) => match validateConstructorFields(fields: fields, arity: arity, previous: None) {
+      Err(error) => Err(error),
+      Ok(_) => Ok(PResolvedCtor(resolved: ResolvedConstructorPattern(
+        layout: NamedValue(name: constructor.name, value: constructorLayoutLabels(parameters: constructor.value)),
+        fields: fields,
+      ))),
+    },
+  }
+}
+
+function constructorLayoutLabels<T>(parameters: List<LabeledValue<T>>): List<Option<String>> {
+  return match parameters {
+    [] => [],
+    [parameter, ...rest] => list.prepend(item: parameter.label, onto: constructorLayoutLabels(parameters: rest)),
+  }
+}
+
+function validateConstructorFields(
+  fields: List<ConstructorPatternField>,
+  arity: Int,
+  previous: Option<Int>,
+): Result<ConstructorFieldsVerified, ConstructorPatternError> {
+  return match fields {
+    [] => Ok(ConstructorFieldsVerified),
+    [field, ...rest] => if (field.index < 0 || field.index >= arity) {
+      produce Err(ConstructorPatternError(message: "constructor pattern field index is outside its declared layout"))
+    } else {
+      produce match previous {
+        Some(index) => if (field.index <= index) {
+          produce Err(ConstructorPatternError(message: "constructor pattern fields must have unique ascending layout indices"))
+        } else {
+          produce validateConstructorFields(fields: rest, arity: arity, previous: Some(field.index))
+        },
+        None => validateConstructorFields(fields: rest, arity: arity, previous: Some(field.index)),
+      }
+    },
+  }
+}
+
+export function resolvedConstructorLayout(
+  resolved: ResolvedConstructorPattern,
+): NamedValue<List<Option<String>>> {
+  return resolved.layout
+}
+
+export function resolvedConstructorFields(
+  resolved: ResolvedConstructorPattern,
+): List<ConstructorPatternField> {
+  return resolved.fields
+}
+
+/// Rewrite checked child patterns without changing their validated positions
+/// or the constructor signature that owns those positions.
+export function mapResolvedConstructorFields(
+  resolved: ResolvedConstructorPattern,
+  transform: (field: ConstructorPatternField) => Pattern,
+): Pattern {
+  return PResolvedCtor(resolved: ResolvedConstructorPattern(
+    layout: resolved.layout,
+    fields: list.map(
+      over: resolved.fields,
+      transform: (field: ConstructorPatternField) => ConstructorPatternField(
+        index: field.index,
+        pattern: transform(field: field),
+      ),
+    ),
+  ))
+}
+
+/// Expressions.
 export type Expr =
   | EInt(value: Int, span: Span)
   /// Float lexeme text (source digits). The LLVM backend emits its finite
@@ -70,14 +178,17 @@ export type Expr =
   | EFloat(value: String, span: Span)
   | EBool(value: Bool, span: Span)
   | EStr(value: String, span: Span)
-  /// Template text segments (holes + 1) and interpolated expressions.
   /// `tag` is None for an ordinary template and Some(expr) for an adjacent
   /// bare/qualified template tag. Keeping it on the node prevents parsing
   /// from silently erasing an executable tag.
-  | ETemplate(tag: Option<Expr>, parts: List<String>, holes: List<Expr>, span: Span)
+  | ETemplate(
+      tag: Option<Expr>,
+      head: String,
+      interpolations: List<TemplateInterpolation>,
+      span: Span,
+    )
   | EVar(name: String, span: Span)
-  /// argLabels: "" means bare/pun; otherwise label name.
-  | ECall(callee: Expr, argLabels: List<String>, argVals: List<Expr>, span: Span)
+  | ECall(callee: Expr, args: List<LabeledValue<Expr>>, span: Span)
   | EBinary(op: BinOp, left: Expr, right: Expr, span: Span)
   | EUnary(op: UnaOp, operand: Expr, span: Span)
   /// A synchronous byte-offset borrow written `*storage atBytes offset`.
@@ -87,24 +198,17 @@ export type Expr =
   | EExternBorrowAtBytes(storage: Expr, offset: Expr, span: Span)
   | EIf(cond: Expr, thenItems: List<Expr>, elseItems: List<Expr>, span: Span)
   | ETernary(cond: Expr, thenExpr: Expr, elseExpr: Expr, span: Span)
-  /// Match arm metadata is stored in parallel lists. `None` is an unguarded
-  /// arm; `Some(condition)` must pass after the pattern has bound its names.
-  | EMatch(
-      scrut: Expr,
-      pats: List<Pattern>,
-      guards: List<Option<Expr>>,
-      bodies: List<Expr>,
-      span: Span,
-    )
+  /// Each guard must pass after its pattern has bound the arm's names.
+  | EMatch(scrut: Expr, arms: List<MatchArm>, span: Span)
   | EBlock(items: List<Expr>, span: Span)
   /// `linear` is the binder sigil on `let =x = …` (required iff the value is linear).
   | ELet(name: String, linear: Bool, ty: Option<TypeExpr>, value: Expr, span: Span)
   | ELetPattern(pat: Pattern, value: Expr, span: Span)
   | ELambda(params: List<Param>, body: Expr, span: Span)
   | EList(items: List<Expr>, span: Span)
-  | ERecord(names: List<String>, vals: List<Expr>, span: Span)
+  | ERecord(fields: List<NamedValue<Expr>>, span: Span)
   /// Dictionary literal keys are expressions, unlike record field labels.
-  | EDict(keys: List<Expr>, vals: List<Expr>, span: Span)
+  | EDict(entries: List<DictionaryEntry>, span: Span)
   | EField(base: Expr, name: String, span: Span)
   | EOptionalField(base: Expr, name: String, span: Span)
   | EIndex(base: Expr, index: Expr, span: Span)
@@ -446,3 +550,11 @@ export type Import =
 export type ImportItem = ImportItem(name: String, isType: Bool, linear: Bool)
 
 export type Module = Module(imports: List<Import>, decls: List<Decl>)
+
+/// The parameter types of a function type, without their labels.
+export function functionTypeParameterTypes(params: List<LabeledValue<TypeExpr>>): List<TypeExpr> {
+  return match params {
+    [] => [],
+    [param, ...rest] => list.prepend(item: param.value, onto: functionTypeParameterTypes(params: rest)),
+  }
+}

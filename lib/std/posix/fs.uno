@@ -40,10 +40,25 @@ import {
 } from "posix:system"
 
 type FileKindMatch = MatchingFileKind | DifferentFileKind
-type FileStatus = FileStatus(regular: FileKindMatch, size: Int)
+type FileIdentity = FileIdentity(device: Int, inode: Int)
+type FileStatus = FileStatus(
+  regular: FileKindMatch,
+  size: Int,
+  links: Int,
+  identity: FileIdentity,
+  mode: Int,
+)
 type DirectoryStatus = DirectoryStatus(directory: FileKindMatch)
-type DestinationStatus = DestinationStatus(regular: FileKindMatch, mode: Int)
+type DestinationStatus = DestinationStatus(
+  regular: FileKindMatch,
+  mode: Int,
+  links: Int,
+  identity: FileIdentity,
+)
 type HostErrno = HostErrno(code: Int)
+
+/// Whether a replacement must still match a previously loaded file.
+type WriteContract = CreateOrReplace | ReplaceLoaded(loaded: ReplaceableFile)
 
 // Filesystem policy remains ordinary Uno. This direct boundary exposes only
 // raw POSIX calls, constants, and caller-owned status storage. Uno composes
@@ -91,6 +106,7 @@ extern "<fcntl.h>" for posix {
   constant "-1" as invalidDescriptor: RawDescriptor
   constant "O_RDONLY" as openReadOnly: HostInt
   constant "O_WRONLY" as openWriteOnly: HostInt
+  constant "O_RDWR" as openReadWrite: HostInt
   constant "O_CREAT" as openCreate: HostInt
   constant "O_TRUNC" as openTruncate: HostInt
   constant "O_APPEND" as openAppend: HostInt
@@ -98,9 +114,11 @@ extern "<fcntl.h>" for posix {
   constant "O_DIRECTORY" as openDirectoryOnly: HostInt
   constant "O_NOFOLLOW" as openNoFollow: HostInt
   constant "O_CLOEXEC" as openCloseOnExec: HostInt
+  constant "O_NONBLOCK" as openNonBlocking: HostInt
   constant "AT_SYMLINK_NOFOLLOW" as inspectNoFollow: HostInt
   constant "AT_REMOVEDIR" as removeDirectoryFlag: HostInt
   constant "0666" as defaultFileMode: HostInt
+  constant "0600" as privateFileMode: HostInt
 
   variadic function "open" as rawOpen(
     path: *String,
@@ -127,11 +145,17 @@ extern "<fcntl.h>" for posix {
 extern "<sys/stat.h>" for posix {
   type "mode_t" as HostMode(value: Int)
   type "off_t" as HostStatOffset(value: Int)
+  type "nlink_t" as HostLinkCount(value: Int)
+  type "dev_t" as HostDevice(value: Int)
+  type "ino_t" as HostInode(value: Int)
 
   storage "struct stat" as =FileStatusStorage {
     zeroed as makeFileStatus(): =FileStatusStorage
     get "st_mode" as fileStatusMode(of: *FileStatusStorage): HostMode
     get "st_size" as fileStatusSize(of: *FileStatusStorage): HostStatOffset
+    get "st_nlink" as fileStatusLinks(of: *FileStatusStorage): HostLinkCount
+    get "st_dev" as fileStatusDevice(of: *FileStatusStorage): HostDevice
+    get "st_ino" as fileStatusInode(of: *FileStatusStorage): HostInode
     end as releaseFileStatus(of: =FileStatusStorage): void
   }
 
@@ -212,6 +236,21 @@ function hostOpenRead(path: String): Result<RawDescriptor, HostErrno> {
   return descriptorResult(descriptor: descriptor, code: code)
 }
 
+/// Whole-file reads and presence probes inspect the opened descriptor before
+/// reading, so the open itself must never wait for a FIFO writer. Regular files
+/// ignore O_NONBLOCK; anything else is rejected by `fstat` after the open.
+function hostOpenReadNonBlocking(path: String): Result<RawDescriptor, HostErrno> {
+  let descriptor = rawOpen(
+    path: *path,
+    flags: HostInt(value: addOpenFlag(
+      flags: addOpenFlag(flags: openReadOnly.value, flag: openNonBlocking),
+      flag: openCloseOnExec,
+    )),
+  )
+  let code = hostErrno.value
+  return descriptorResult(descriptor: descriptor, code: code)
+}
+
 function hostCreateWrite(path: String): Result<RawDescriptor, HostErrno> {
   let descriptor = rawCreate(
     path: *path,
@@ -274,7 +313,10 @@ function hostOpenFileAt(
     directory: directory,
     name: *name,
     flags: HostInt(value: addOpenFlag(
-      flags: addOpenFlag(flags: openReadOnly.value, flag: openNoFollow),
+      flags: addOpenFlag(
+        flags: addOpenFlag(flags: openReadOnly.value, flag: openNoFollow),
+        flag: openNonBlocking,
+      ),
       flag: openCloseOnExec,
     )),
   )
@@ -285,6 +327,7 @@ function hostOpenFileAt(
 function hostCreateFileAt(
   directory: RawDescriptor,
   name: String,
+  mode: HostInt,
 ): Result<RawDescriptor, HostErrno> {
   let descriptor = rawCreateAt(
     directory: directory,
@@ -292,14 +335,14 @@ function hostCreateFileAt(
     flags: HostInt(value: addOpenFlag(
       flags: addOpenFlag(
         flags: addOpenFlag(
-          flags: addOpenFlag(flags: openWriteOnly.value, flag: openCreate),
+          flags: addOpenFlag(flags: openReadWrite.value, flag: openCreate),
           flag: openExclusive,
         ),
         flag: openNoFollow,
       ),
       flag: openCloseOnExec,
     )),
-    mode: defaultFileMode,
+    mode: mode,
   )
   let code = hostErrno.value
   return descriptorResult(descriptor: descriptor, code: code)
@@ -322,10 +365,17 @@ function hostInspectFileAt(
     return Err(HostErrno(code: code))
   }
   let mode = fileStatusMode(of: *status)
+  let links = fileStatusLinks(of: *status).value
+  let identity = FileIdentity(
+    device: fileStatusDevice(of: *status).value,
+    inode: fileStatusInode(of: *status).value,
+  )
   releaseFileStatus(of: status)
   return Ok(DestinationStatus(
     regular: modeHasType(mode: mode, kind: regularFileType.value),
     mode: maskedMode(mode: mode, mask: permissionMask.value),
+    links: links,
+    identity: identity,
   ))
 }
 
@@ -426,10 +476,18 @@ function inspectFile(descriptor: RawDescriptor): Result<FileStatus, HostErrno> {
   }
   let mode = fileStatusMode(of: *status)
   let size = fileStatusSize(of: *status).value
+  let links = fileStatusLinks(of: *status).value
+  let identity = FileIdentity(
+    device: fileStatusDevice(of: *status).value,
+    inode: fileStatusInode(of: *status).value,
+  )
   releaseFileStatus(of: status)
   return Ok(FileStatus(
     regular: modeHasType(mode: mode, kind: regularFileType.value),
     size: size,
+    links: links,
+    identity: identity,
+    mode: maskedMode(mode: mode, mask: permissionMask.value),
   ))
 }
 
@@ -506,11 +564,21 @@ type =ReadBufferAllocation =
   | BufferAllocationFailed(code: Int)
 
 type =ParentFile = ParentFile(directory: RawDescriptor, name: String)
-type =TemporaryFile = TemporaryFile(
+type =CreatedTemporaryFile = CreatedTemporaryFile(
   parent: RawDescriptor,
   descriptor: RawDescriptor,
   name: String,
 )
+type FileBinding = FileBinding(identity: FileIdentity, mode: Int, contents: Bytes)
+type BindingKind = SourceBinding | TemporaryBinding
+type DescriptorReadError = DescriptorReadFailed(error: SystemError) | DescriptorReadLimitExceeded
+type =BoundTemporaryFile = BoundTemporaryFile(
+  parent: RawDescriptor,
+  descriptor: RawDescriptor,
+  name: String,
+  binding: FileBinding,
+)
+type =SyncedTemporaryFile = SyncedTemporaryFile(temporary: =BoundTemporaryFile)
 
 /// An owned file descriptor. Its constructors and descriptor are private to
 /// this module; callers can only obtain one from an open operation.
@@ -599,7 +667,7 @@ function readWholeFile(
       message: "maximumBytes must be between 0 and 67108864",
     ))
   }
-  return match openRead(path: path) {
+  return match openReadNonBlocking(path: path) {
     Err(error) => Err(contextualError(
       error: error,
       operation: operation,
@@ -636,7 +704,7 @@ function inspectWholeFile(
       operation: operation,
       subject: subject,
     ),
-    Ok(FileStatus(regular, size)) => if (regular == DifferentFileKind) {
+    Ok(FileStatus(regular, size, _, _, _)) => if (regular == DifferentFileKind) {
       produce failAndClose(
         file: next,
         error: SystemError(
@@ -994,7 +1062,7 @@ export function writeBytes(path: Path, contents: Bytes): Result<Written, SystemE
 
 /// Probe a path without conflating absence with permission or I/O failures.
 export function presence(path: Path): Result<Presence, SystemError> {
-  return match openRead(path: path) {
+  return match openReadNonBlocking(path: path) {
     Err(error) => match error.kind {
       NotFound => Ok(Missing),
       _ => Err(error),
@@ -1014,6 +1082,18 @@ function pathSubject(path: Path): String {
 export function openRead(path: Path): Result<=ReadFile, SystemError> {
   let subject = pathSubject(path: path)
   return match hostOpenRead(path: subject) {
+    Ok(descriptor) => Ok(readingFile(descriptor: descriptor)),
+    Err(HostErrno(code)) => Err(openError(
+      operation: "fs.openRead",
+      subject: subject,
+      code: code,
+    )),
+  }
+}
+
+function openReadNonBlocking(path: Path): Result<=ReadFile, SystemError> {
+  let subject = pathSubject(path: path)
+  return match hostOpenReadNonBlocking(path: subject) {
     Ok(descriptor) => Ok(readingFile(descriptor: descriptor)),
     Err(HostErrno(code)) => Err(openError(
       operation: "fs.openRead",
@@ -1247,6 +1327,7 @@ export function readBytesBeneath(
     ),
   }
 }
+
 
 /// Read at most `maximumBytes` from `offset` in a regular workspace-relative
 /// file without following symlinks. Unlike a whole-file read, the file itself
@@ -1547,7 +1628,7 @@ function inspectRangeFile(
         message: "fstat failed with errno " + int.toString(of: code),
       ),
     ),
-    Ok(FileStatus(regular, _)) => if (regular == DifferentFileKind) {
+    Ok(FileStatus(regular, _, _, _, _)) => if (regular == DifferentFileKind) {
       produce closeRangeFailure(
         descriptor: descriptor,
         error: SystemError(
@@ -1722,21 +1803,59 @@ function closeRangeFailure(
 /// the destination directory, flushes it, and renames it into place, so a
 /// failed write cannot leave a partially updated destination. `relative` must
 /// be non-empty, relative, and contain no `.`/`..`; contents are limited to
-/// 64 MiB. Existing non-regular destinations are rejected.
+/// 64 MiB. Existing non-regular destinations and destinations with other hard
+/// links are rejected (a rename would silently detach them from their siblings).
+/// Replacement is atomic for readers and preserves the permission bits; it is
+/// not a compare-and-swap, so a concurrent writer that modifies the destination
+/// after it was inspected is overwritten, not detected. After temporary creation,
+/// a failure retains its sibling pathname and reports it: portable POSIX cannot
+/// unlink an entry atomically conditional on the created inode's identity.
 export function writeBytesBeneath(
   root: Path,
   relative: Path,
   contents: Bytes,
 ): Result<Written, SystemError> {
   let operation = "fs.writeBytesBeneath"
+  let segments = try relativeSegments(relative: relative, operation: operation)
+  return writeBeneath(
+    root: root,
+    segments: segments,
+    subject: pathSubject(path: relative),
+    contents: contents,
+    contract: CreateOrReplace,
+    operation: operation,
+  )
+}
+
+/// A regular, unshared file as it was read, bound to the exact directory
+/// object and file identity it was read from. It is the only way to obtain
+/// `replaceBeneath`, so a replacement always knows what it is replacing.
+export type ReplaceableFile = ReplaceableFile(
+  contents: Bytes,
+  private root: Path,
+  private segments: List<String>,
+  private subject: String,
+  private parent: FileIdentity,
+  private file: FileIdentity,
+  private mode: Int,
+)
+
+/// Read a regular file for later replacement. The file is opened beneath
+/// `root` without following symlinks or blocking on a FIFO, and must have
+/// exactly one hard link: an atomic replacement would otherwise detach it from
+/// its siblings. `maximumBytes` is 0 through 64 MiB.
+export function readReplaceableBeneath(
+  root: Path,
+  relative: Path,
+  maximumBytes: Int,
+): Result<ReplaceableFile, SystemError> {
+  let operation = "fs.readReplaceableBeneath"
   let subject = pathSubject(path: relative)
-  if (bytes.length(of: contents) > 67108864) {
-    return Err(SystemError(
-      kind: ResourceLimit,
+  if (maximumBytes < 0 || maximumBytes > 67108864) {
+    return Err(invalidRelative(
       operation: operation,
-      subject: Some(subject),
-      code: None,
-      message: "contents exceed the 67108864 byte limit",
+      subject: subject,
+      message: "maximumBytes must be between 0 and 67108864",
     ))
   }
   let segments = try relativeSegments(relative: relative, operation: operation)
@@ -1747,9 +1866,534 @@ export function writeBytesBeneath(
     subject: subject,
   ) {
     Err(error) => Err(error),
+    Ok(=parentFile) => {
+      let ParentFile(directory: directory, name: name) = parentFile
+      produce loadReplaceable(
+        directory: directory,
+        name: name,
+        root: root,
+        segments: segments,
+        maximumBytes: maximumBytes,
+        operation: operation,
+        subject: subject,
+      )
+    },
+  }
+}
+
+function loadReplaceable(
+  directory: RawDescriptor,
+  name: String,
+  root: Path,
+  segments: List<String>,
+  maximumBytes: Int,
+  operation: String,
+  subject: String,
+): Result<ReplaceableFile, SystemError> {
+  return match inspectFile(descriptor: directory) {
+    Err(HostErrno(code)) => closeLoadFailure(
+      descriptors: [directory],
+      error: system.fromHostErrno(
+        operation: operation,
+        subject: Some(subject),
+        code: code,
+        message: "fstat parent directory failed with errno " + int.toString(of: code),
+      ),
+    ),
+    Ok(parentStatus) => match hostOpenFileAt(directory: directory, name: name) {
+      Err(HostErrno(code)) => closeLoadFailure(
+        descriptors: [directory],
+        error: system.fromHostErrno(
+          operation: operation,
+          subject: Some(subject),
+          code: code,
+          message: "open file beneath root failed with errno " + int.toString(of: code),
+        ),
+      ),
+      Ok(descriptor) => match inspectFile(descriptor: descriptor) {
+        Err(HostErrno(code)) => closeLoadFailure(
+          descriptors: [descriptor, directory],
+          error: system.fromHostErrno(
+            operation: operation,
+            subject: Some(subject),
+            code: code,
+            message: "fstat failed with errno " + int.toString(of: code),
+          ),
+        ),
+        Ok(fileStatus) => if (fileStatus.regular == DifferentFileKind) {
+          produce closeLoadFailure(
+            descriptors: [descriptor, directory],
+            error: SystemError(
+              kind: Unsupported,
+              operation: operation,
+              subject: Some(subject),
+              code: None,
+              message: "replaceable files must be regular files",
+            ),
+          )
+        } else if (fileStatus.links != 1) {
+          produce closeLoadFailure(
+            descriptors: [descriptor, directory],
+            error: SystemError(
+              kind: Unsupported,
+              operation: operation,
+              subject: Some(subject),
+              code: None,
+              message: "file has " + int.toString(of: fileStatus.links) + " hard links; refusing to break shared file identity",
+            ),
+          )
+        } else {
+          produce match readDescriptorBytes(
+            descriptor: descriptor, maximumBytes: maximumBytes, offset: 0,
+            reversedChunks: [], operation: operation, subject: subject,
+          ) {
+            Err(DescriptorReadFailed(error)) => closeLoadFailure(descriptors: [descriptor, directory], error: error),
+            Err(DescriptorReadLimitExceeded) => closeLoadFailure(
+              descriptors: [descriptor, directory],
+              error: SystemError(
+                kind: ResourceLimit, operation: operation, subject: Some(subject), code: None,
+                message: "file exceeds maximumBytes while reading",
+              ),
+            ),
+            Ok(contents) => {
+              let checked = verifyBindingMetadata(
+                directory: directory, descriptor: descriptor, name: name,
+                binding: FileBinding(identity: fileStatus.identity, mode: fileStatus.mode, contents: contents),
+                kind: SourceBinding, operation: operation, subject: subject,
+              )
+              produce match checked {
+                Err(error) => closeLoadFailure(descriptors: [descriptor, directory], error: error),
+                Ok(_) => match hostClose(descriptor: descriptor) {
+                  Err(HostErrno(code)) => closeLoadFailure(
+                    descriptors: [directory],
+                    error: system.fromHostErrno(
+                      operation: operation, subject: Some(subject), code: code,
+                      message: "close loaded file failed with errno " + int.toString(of: code),
+                    ),
+                  ),
+                  Ok(_) => match hostClose(descriptor: directory) {
+                    Err(HostErrno(code)) => Err(system.fromHostErrno(
+                      operation: operation, subject: Some(subject), code: code,
+                      message: "close parent directory failed with errno " + int.toString(of: code),
+                    )),
+                    Ok(_) => Ok(ReplaceableFile(
+                      contents: contents, root: root, segments: segments, subject: subject,
+                      parent: parentStatus.identity, file: fileStatus.identity, mode: fileStatus.mode,
+                    )),
+                  },
+                },
+              }
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+function closeLoadFailure(
+  descriptors: List<RawDescriptor>,
+  error: SystemError,
+): Result<ReplaceableFile, SystemError> {
+  return match descriptors {
+    [] => Err(error),
+    [descriptor, ...rest] => match hostClose(descriptor: descriptor) {
+      Ok(_) => closeLoadFailure(descriptors: rest, error: error),
+      Err(HostErrno(code)) => closeLoadFailure(
+        descriptors: rest,
+        error: appendDirectoryCleanupFailure(
+          error: error,
+          action: "close descriptor",
+          code: code,
+        ),
+      ),
+    },
+  }
+}
+
+/// Atomically replace the file that `loaded` was read from, writing the new
+/// contents with the original permission bits. Just before the rename the
+/// parent directory object, the destination's identity, mode, link count and
+/// exact bytes are re-verified without following symlinks; any difference
+/// fails with "source changed" and leaves the destination untouched.
+/// Limitation: POSIX rename has no compare-and-swap, so a writer that modifies
+/// the file after the final verification and before the rename is overwritten.
+/// Detection is claimed only through each completed source/temporary verification.
+/// The temporary is initially owner-only and receives the captured permissions
+/// after all bytes are written. Failures retain its sibling pathname and report
+/// it rather than risk unlinking another actor's substituted directory entry.
+export function replaceBeneath(
+  loaded: ReplaceableFile,
+  contents: Bytes,
+): Result<Written, SystemError> {
+  return writeBeneath(
+    root: loaded.root,
+    segments: loaded.segments,
+    subject: loaded.subject,
+    contents: contents,
+    contract: ReplaceLoaded(loaded: loaded),
+    operation: "fs.replaceBeneath",
+  )
+}
+
+function verifyLoaded(
+  contract: WriteContract,
+  directory: RawDescriptor,
+  name: String,
+  operation: String,
+  subject: String,
+): Result<Int, SystemError> {
+  return match contract {
+    CreateOrReplace => Ok(0),
+    ReplaceLoaded(loaded) => match verifyParent(
+      loaded: loaded,
+      directory: directory,
+      operation: operation,
+      subject: subject,
+    ) {
+      Err(error) => Err(error),
+      Ok(_) => verifyDestination(
+        loaded: loaded,
+        directory: directory,
+        name: name,
+        operation: operation,
+        subject: subject,
+      ),
+    },
+  }
+}
+
+function sourceChanged(operation: String, subject: String, what: String): SystemError {
+  return SystemError(
+    kind: Other,
+    operation: operation,
+    subject: Some(subject),
+    code: None,
+    message: "source changed since it was read (" + what + "); refusing to overwrite",
+  )
+}
+
+/// The held directory descriptor and a fresh traversal from the root must both
+/// still be the directory object the file was read from.
+function verifyParent(
+  loaded: ReplaceableFile,
+  directory: RawDescriptor,
+  operation: String,
+  subject: String,
+): Result<Int, SystemError> {
+  return match inspectFile(descriptor: directory) {
+    Err(HostErrno(code)) => Err(system.fromHostErrno(
+      operation: operation,
+      subject: Some(subject),
+      code: code,
+      message: "fstat parent directory failed with errno " + int.toString(of: code),
+    )),
+    Ok(held) => if (held.identity != loaded.parent) {
+      produce Err(sourceChanged(operation: operation, subject: subject, what: "parent directory replaced"))
+    } else {
+      produce match openParentBeneath(
+        root: loaded.root,
+        segments: loaded.segments,
+        operation: operation,
+        subject: subject,
+      ) {
+        Err(error) => Err(error),
+        Ok(=fresh) => {
+          let ParentFile(directory: freshDirectory, name: _) = fresh
+          let freshStatus = inspectFile(descriptor: freshDirectory)
+          let closed = hostClose(descriptor: freshDirectory)
+          produce match freshStatus {
+            Err(HostErrno(code)) => Err(system.fromHostErrno(
+              operation: operation,
+              subject: Some(subject),
+              code: code,
+              message: "fstat parent directory failed with errno " + int.toString(of: code),
+            )),
+            Ok(current) => match closed {
+              Err(HostErrno(code)) => Err(system.fromHostErrno(
+                operation: operation,
+                subject: Some(subject),
+                code: code,
+                message: "close parent directory failed with errno " + int.toString(of: code),
+              )),
+              Ok(_) => if (current.identity != loaded.parent) {
+                produce Err(sourceChanged(operation: operation, subject: subject, what: "parent directory moved"))
+              } else {
+                produce Ok(0)
+              },
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+function verifyDestination(
+  loaded: ReplaceableFile,
+  directory: RawDescriptor,
+  name: String,
+  operation: String,
+  subject: String,
+): Result<Int, SystemError> {
+  return match inspectNamedBinding(
+    directory: directory, name: name, kind: SourceBinding, operation: operation, subject: subject,
+  ) {
+    Err(error) => Err(error),
+    Ok(DestinationStatus(regular, mode, links, identity)) => if (regular == DifferentFileKind) {
+      produce Err(sourceChanged(operation: operation, subject: subject, what: "no longer a regular file"))
+    } else if (identity != loaded.file) {
+      produce Err(sourceChanged(operation: operation, subject: subject, what: "file replaced"))
+    } else if (links != 1) {
+      produce Err(sourceChanged(operation: operation, subject: subject, what: "hard link added"))
+    } else if (mode != loaded.mode) {
+      produce Err(sourceChanged(operation: operation, subject: subject, what: "permissions changed"))
+    } else {
+      produce verifyBytes(
+        loaded: loaded,
+        directory: directory,
+        name: name,
+        operation: operation,
+        subject: subject,
+      )
+    },
+  }
+}
+
+function verifyBytes(
+  loaded: ReplaceableFile,
+  directory: RawDescriptor,
+  name: String,
+  operation: String,
+  subject: String,
+): Result<Int, SystemError> {
+  return match hostOpenFileAt(directory: directory, name: name) {
+    Err(HostErrno(code)) => Err(system.fromHostErrno(
+      operation: operation,
+      subject: Some(subject),
+      code: code,
+      message: "reopen destination failed with errno " + int.toString(of: code),
+    )),
+    Ok(descriptor) => {
+      let verified = verifyFileBinding(
+        directory: directory,
+        descriptor: descriptor,
+        name: name,
+        binding: FileBinding(identity: loaded.file, mode: loaded.mode, contents: loaded.contents),
+        kind: SourceBinding,
+        operation: operation,
+        subject: subject,
+      )
+      let closed = hostClose(descriptor: descriptor)
+      produce match verified {
+        Err(error) => match closed {
+          Ok(_) => Err(error),
+          Err(HostErrno(code)) => Err(appendDirectoryCleanupFailure(
+            error: error, action: "close verified source", code: code,
+          )),
+        },
+        Ok(_) => match closed {
+          Ok(_) => Ok(0),
+          Err(HostErrno(code)) => Err(system.fromHostErrno(
+            operation: operation, subject: Some(subject), code: code,
+            message: "close verified source failed with errno " + int.toString(of: code),
+          )),
+        },
+      }
+    },
+  }
+}
+
+function bindingChanged(kind: BindingKind, operation: String, subject: String, what: String): SystemError {
+  return match kind {
+    SourceBinding => sourceChanged(operation: operation, subject: subject, what: what),
+    TemporaryBinding => SystemError(
+      kind: Other, operation: operation, subject: Some(subject), code: None,
+      message: "temporary changed (" + what + "); refusing to overwrite",
+    ),
+  }
+}
+
+// Both the descriptor and the no-follow name must still identify the same proof.
+// This is a completed observation, not an atomic condition on a later rename.
+function verifyBindingMetadata(
+  directory: RawDescriptor,
+  descriptor: RawDescriptor,
+  name: String,
+  binding: FileBinding,
+  kind: BindingKind,
+  operation: String,
+  subject: String,
+): Result<Int, SystemError> {
+  let held = try inspectBoundDescriptor(descriptor: descriptor, operation: operation, subject: subject)
+  let named = try inspectNamedBinding(
+    directory: directory, name: name, kind: kind, operation: operation, subject: subject,
+  )
+  if (held.regular != MatchingFileKind || named.regular != MatchingFileKind) {
+    return Err(bindingChanged(kind: kind, operation: operation, subject: subject, what: "no longer a regular file"))
+  }
+  if (held.identity != binding.identity || named.identity != binding.identity) {
+    return Err(bindingChanged(kind: kind, operation: operation, subject: subject, what: "file replaced"))
+  }
+  if (held.links != 1 || named.links != 1) {
+    return Err(bindingChanged(kind: kind, operation: operation, subject: subject, what: "hard link added"))
+  }
+  if (held.mode != binding.mode || named.mode != binding.mode) {
+    return Err(bindingChanged(kind: kind, operation: operation, subject: subject, what: "permissions changed"))
+  }
+  return Ok(0)
+}
+
+function verifyFileBinding(
+  directory: RawDescriptor,
+  descriptor: RawDescriptor,
+  name: String,
+  binding: FileBinding,
+  kind: BindingKind,
+  operation: String,
+  subject: String,
+): Result<Int, SystemError> {
+  let _ = try verifyBindingMetadata(
+    directory: directory, descriptor: descriptor, name: name, binding: binding,
+    kind: kind, operation: operation, subject: subject,
+  )
+  return match readDescriptorBytes(
+    descriptor: descriptor, maximumBytes: bytes.length(of: binding.contents),
+    offset: 0, reversedChunks: [], operation: operation, subject: subject,
+  ) {
+    Err(DescriptorReadFailed(error)) => Err(error),
+    Err(DescriptorReadLimitExceeded) => Err(bindingChanged(kind: kind, operation: operation, subject: subject, what: "contents grew")),
+    Ok(current) => if (current != binding.contents) {
+      produce Err(bindingChanged(kind: kind, operation: operation, subject: subject, what: "contents changed"))
+    } else {
+      produce verifyBindingMetadata(
+        directory: directory, descriptor: descriptor, name: name, binding: binding,
+        kind: kind, operation: operation, subject: subject,
+      )
+    },
+  }
+}
+
+function inspectBoundDescriptor(descriptor: RawDescriptor, operation: String, subject: String): Result<FileStatus, SystemError> {
+  return match inspectFile(descriptor: descriptor) {
+    Ok(status) => Ok(status),
+    Err(HostErrno(code)) => Err(system.fromHostErrno(
+      operation: operation, subject: Some(subject), code: code,
+      message: "fstat bound file failed with errno " + int.toString(of: code),
+    )),
+  }
+}
+
+function inspectNamedBinding(directory: RawDescriptor, name: String, kind: BindingKind, operation: String, subject: String): Result<DestinationStatus, SystemError> {
+  return match hostInspectFileAt(directory: directory, name: name) {
+    Ok(status) => Ok(status),
+    Err(HostErrno(code)) => if (code == errnoNotFound.value) {
+      produce Err(bindingChanged(kind: kind, operation: operation, subject: subject, what: "file removed"))
+    } else {
+      produce Err(system.fromHostErrno(
+        operation: operation, subject: Some(subject), code: code,
+        message: "inspect bound path failed with errno " + int.toString(of: code),
+      ))
+    },
+  }
+}
+
+// Bounded pread retains descriptor ownership with the caller, so the bytes and
+// the before/after metadata observations concern the same open inode.
+function readDescriptorBytes(
+  descriptor: RawDescriptor,
+  maximumBytes: Int,
+  offset: Int,
+  reversedChunks: List<Bytes>,
+  operation: String,
+  subject: String,
+): Result<Bytes, DescriptorReadError> {
+  let remaining = exactSub(left: maximumBytes, right: offset)
+  let requested = if (remaining == 0) { produce 1 } else if (remaining > 1048576) {
+    produce 1048576
+  } else { produce remaining }
+  return match allocateReadBuffer(capacity: requested) {
+    BufferAllocationFailed(code) => Err(DescriptorReadFailed(error: system.fromHostErrno(
+      operation: operation, subject: Some(subject), code: code,
+      message: "out of memory reading bound file",
+    ))),
+    BufferAllocated(=buffer) => {
+      let ReadBuffer(=storage, =reservation, capacity) = buffer
+      let result = hostReadAt(
+        descriptor: descriptor, destination: *storage, capacity: HostSize(value: capacity),
+        offset: HostOffset(value: offset),
+      )
+      let code = hostErrno.value
+      let count = result.value
+      produce if (count <= 0 || count > capacity || remaining == 0) {
+        hostRelease(storage: storage)
+        managedStorage.release(reservation: reservation)
+        produce if (count < 0) {
+          produce if (code == errnoInterrupted.value) {
+            produce readDescriptorBytes(
+              descriptor: descriptor, maximumBytes: maximumBytes, offset: offset,
+              reversedChunks: reversedChunks, operation: operation, subject: subject,
+            )
+          } else {
+            produce Err(DescriptorReadFailed(error: system.fromHostErrno(
+              operation: operation, subject: Some(subject), code: code,
+              message: "pread bound file failed with errno " + int.toString(of: code),
+            )))
+          }
+        } else if (count == 0) {
+          produce Ok(bytes.concatAll(chunks: list.reverse(of: reversedChunks)))
+        } else if (remaining == 0 && count <= capacity) {
+          produce Err(DescriptorReadLimitExceeded)
+        } else {
+          produce Err(DescriptorReadFailed(error: SystemError(
+            kind: Other, operation: operation, subject: Some(subject), code: None,
+            message: "host pread returned an invalid byte count",
+          )))
+        }
+      } else {
+        let contents = freezeReadBuffer(
+          buffer: ReadBuffer(storage: storage, reservation: reservation, capacity: capacity),
+          initializedBytes: count,
+        )
+        produce readDescriptorBytes(
+          descriptor: descriptor, maximumBytes: maximumBytes,
+          offset: exactAdd(left: offset, right: count),
+          reversedChunks: list.prepend(item: contents, onto: reversedChunks),
+          operation: operation, subject: subject,
+        )
+      }
+    },
+  }
+}
+
+function writeBeneath(
+  root: Path,
+  segments: List<String>,
+  subject: String,
+  contents: Bytes,
+  contract: WriteContract,
+  operation: String,
+): Result<Written, SystemError> {
+  if (bytes.length(of: contents) > 67108864) {
+    return Err(SystemError(
+      kind: ResourceLimit,
+      operation: operation,
+      subject: Some(subject),
+      code: None,
+      message: "contents exceed the 67108864 byte limit",
+    ))
+  }
+  return match openParentBeneath(
+    root: root,
+    segments: segments,
+    operation: operation,
+    subject: subject,
+  ) {
+    Err(error) => Err(error),
     Ok(=parentFile) => inspectWriteDestination(
       parentFile: parentFile,
       contents: contents,
+      contract: contract,
       operation: operation,
       subject: subject,
     ),
@@ -1846,10 +2490,40 @@ function closeParentFileFailure(
 function inspectWriteDestination(
   parentFile: =ParentFile,
   contents: Bytes,
+  contract: WriteContract,
   operation: String,
   subject: String,
 ): Result<Written, SystemError> {
   let ParentFile(directory: directory, name: name) = parentFile
+  // A loaded file is verified before any temporary file is created and again
+  // immediately before the rename; plain creation has nothing to verify.
+  return match verifyLoaded(
+    contract: contract,
+    directory: directory,
+    name: name,
+    operation: operation,
+    subject: subject,
+  ) {
+    Err(error) => failParentWrite(directory: directory, error: error),
+    Ok(_) => inspectDestinationKind(
+      directory: directory,
+      name: name,
+      contents: contents,
+      contract: contract,
+      operation: operation,
+      subject: subject,
+    ),
+  }
+}
+
+function inspectDestinationKind(
+  directory: RawDescriptor,
+  name: String,
+  contents: Bytes,
+  contract: WriteContract,
+  operation: String,
+  subject: String,
+): Result<Written, SystemError> {
   return match hostInspectFileAt(directory: directory, name: name) {
     Err(HostErrno(code)) => if (code == errnoNotFound.value) {
       produce prepareTemporaryWrite(
@@ -1857,6 +2531,7 @@ function inspectWriteDestination(
         finalName: name,
         contents: contents,
         mode: None,
+        contract: contract,
         operation: operation,
         subject: subject,
       )
@@ -1871,7 +2546,7 @@ function inspectWriteDestination(
         ),
       )
     },
-    Ok(DestinationStatus(regular, mode)) => if (regular == DifferentFileKind) {
+    Ok(DestinationStatus(regular, mode, links, _)) => if (regular == DifferentFileKind) {
       produce failParentWrite(
         directory: directory,
         error: SystemError(
@@ -1882,12 +2557,24 @@ function inspectWriteDestination(
           message: "destination exists and is not a regular file",
         ),
       )
+    } else if (links != 1) {
+      produce failParentWrite(
+        directory: directory,
+        error: SystemError(
+          kind: Unsupported,
+          operation: operation,
+          subject: Some(subject),
+          code: None,
+          message: "destination has " + int.toString(of: links) + " hard links; refusing to break shared file identity",
+        ),
+      )
     } else {
       produce prepareTemporaryWrite(
         directory: directory,
         finalName: name,
         contents: contents,
         mode: Some(mode),
+        contract: contract,
         operation: operation,
         subject: subject,
       )
@@ -1900,24 +2587,25 @@ function prepareTemporaryWrite(
   finalName: String,
   contents: Bytes,
   mode: Option<Int>,
+  contract: WriteContract,
   operation: String,
   subject: String,
 ): Result<Written, SystemError> {
+  // The loaded-source contract requires owner-only access from creation.
+  // Ordinary creation keeps its 0666-and-umask contract; no process-global
+  // umask mutation is used to discover or reproduce the caller's mask.
+  let creationMode = match contract {
+    ReplaceLoaded(_) => privateFileMode,
+    CreateOrReplace => defaultFileMode,
+  }
   return match createTemporary(
-    directory: directory,
-    attempt: 0,
-    processId: hostProcessId().value,
-    operation: operation,
-    subject: subject,
+    directory: directory, attempt: 0, processId: hostProcessId().value,
+    mode: creationMode, operation: operation, subject: subject,
   ) {
     Err(error) => Err(error),
-    Ok(=temporary) => configureTemporary(
-      temporary: temporary,
-      finalName: finalName,
-      contents: contents,
-      mode: mode,
-      operation: operation,
-      subject: subject,
+    Ok(=created) => bindTemporary(
+      created: created, finalName: finalName, contents: contents, mode: mode,
+      contract: contract, operation: operation, subject: subject,
     ),
   }
 }
@@ -1926,44 +2614,32 @@ function createTemporary(
   directory: RawDescriptor,
   attempt: Int,
   processId: Int,
+  mode: HostInt,
   operation: String,
   subject: String,
-): Result<=TemporaryFile, SystemError> {
+): Result<=CreatedTemporaryFile, SystemError> {
   if (attempt >= 128) {
     return closeTemporaryCreationFailure(
       directory: directory,
       error: SystemError(
-        kind: ResourceLimit,
-        operation: operation,
-        subject: Some(subject),
-        code: None,
+        kind: ResourceLimit, operation: operation, subject: Some(subject), code: None,
         message: "could not allocate a unique temporary file",
       ),
     )
   }
-  let name = ".uno-write-" + int.toString(of: processId) + "-"
-    + int.toString(of: attempt)
-  return match hostCreateFileAt(directory: directory, name: name) {
-    Ok(descriptor) => Ok(TemporaryFile(
-      parent: directory,
-      descriptor: descriptor,
-      name: name,
-    )),
+  let name = ".uno-write-" + int.toString(of: processId) + "-" + int.toString(of: attempt)
+  return match hostCreateFileAt(directory: directory, name: name, mode: mode) {
+    Ok(descriptor) => Ok(CreatedTemporaryFile(parent: directory, descriptor: descriptor, name: name)),
     Err(HostErrno(code)) => if (code == errnoExists.value) {
       produce createTemporary(
-        directory: directory,
-        attempt: exactAdd(left: attempt, right: 1),
-        processId: processId,
-        operation: operation,
-        subject: subject,
+        directory: directory, attempt: exactAdd(left: attempt, right: 1),
+        processId: processId, mode: mode, operation: operation, subject: subject,
       )
     } else {
       produce closeTemporaryCreationFailure(
         directory: directory,
         error: system.fromHostErrno(
-          operation: operation,
-          subject: Some(subject),
-          code: code,
+          operation: operation, subject: Some(subject), code: code,
           message: "create temporary file failed with errno " + int.toString(of: code),
         ),
       )
@@ -1974,185 +2650,169 @@ function createTemporary(
 function closeTemporaryCreationFailure(
   directory: RawDescriptor,
   error: SystemError,
-): Result<=TemporaryFile, SystemError> {
+): Result<=CreatedTemporaryFile, SystemError> {
   return match hostClose(descriptor: directory) {
     Ok(_) => Err(error),
     Err(HostErrno(code)) => Err(appendDirectoryCleanupFailure(
-      error: error,
-      action: "close parent directory",
-      code: code,
+      error: error, action: "close parent directory", code: code,
     )),
   }
 }
 
-function configureTemporary(
-  temporary: =TemporaryFile,
+function bindTemporary(
+  created: =CreatedTemporaryFile,
   finalName: String,
   contents: Bytes,
   mode: Option<Int>,
+  contract: WriteContract,
   operation: String,
   subject: String,
 ): Result<Written, SystemError> {
-  let TemporaryFile(
-    parent: directory,
-    descriptor: descriptor,
-    name: temporaryName,
-  ) = temporary
-  return match mode {
-    None => writeTemporary(
-      directory: directory,
-      descriptor: descriptor,
-      temporaryName: temporaryName,
-      finalName: finalName,
-      contents: contents,
-      operation: operation,
-      subject: subject,
-    ),
-    Some(value) => match hostChangeMode(
-      descriptor: descriptor,
-      mode: HostMode(value: value),
-    ) {
-      Err(HostErrno(code)) => cleanupOpenTemporary(
-        directory: directory,
-        descriptor: descriptor,
-        temporaryName: temporaryName,
-        error: system.fromHostErrno(
-          operation: operation,
-          subject: Some(subject),
-          code: code,
-          message: "preserve destination mode failed with errno " + int.toString(of: code),
+  let CreatedTemporaryFile(parent: directory, descriptor, name) = created
+  return match inspectBoundDescriptor(descriptor: descriptor, operation: operation, subject: subject) {
+    Err(error) => cleanupOpenTemporary(directory: directory, descriptor: descriptor, temporaryName: name, error: error),
+    Ok(status) => {
+      let accessValid = match contract {
+        CreateOrReplace => true,
+        ReplaceLoaded(_) => maskedMode(mode: HostMode(value: status.mode), mask: privateFileMode.value) == status.mode,
+      }
+      let initial = FileBinding(identity: status.identity, mode: status.mode, contents: bytes.fromUtf8(of: ""))
+      let verified = if (!accessValid) {
+        produce Err(bindingChanged(kind: TemporaryBinding, operation: operation, subject: subject, what: "initial access is not owner-only"))
+      } else {
+        produce verifyFileBinding(
+          directory: directory, descriptor: descriptor, name: name, binding: initial,
+          kind: TemporaryBinding, operation: operation, subject: subject,
+        )
+      }
+      produce match verified {
+        Err(error) => cleanupOpenTemporary(directory: directory, descriptor: descriptor, temporaryName: name, error: error),
+        Ok(_) => writeTemporary(
+          temporary: BoundTemporaryFile(
+            parent: directory, descriptor: descriptor, name: name,
+            binding: FileBinding(
+              identity: status.identity,
+              mode: match contract {
+                ReplaceLoaded(loaded) => loaded.mode,
+                CreateOrReplace => match mode { Some(value) => value, None => status.mode },
+              },
+              contents: contents,
+            ),
+          ),
+          finalName: finalName, contract: contract, operation: operation, subject: subject,
         ),
-      ),
-      Ok(_) => writeTemporary(
-        directory: directory,
-        descriptor: descriptor,
-        temporaryName: temporaryName,
-        finalName: finalName,
-        contents: contents,
-        operation: operation,
-        subject: subject,
-      ),
+      }
     },
   }
 }
 
 function writeTemporary(
-  directory: RawDescriptor,
-  descriptor: RawDescriptor,
-  temporaryName: String,
+  temporary: =BoundTemporaryFile,
   finalName: String,
-  contents: Bytes,
+  contract: WriteContract,
   operation: String,
   subject: String,
 ): Result<Written, SystemError> {
-  return match write(file: Writing(descriptor: descriptor), contents: contents) {
+  let BoundTemporaryFile(parent: directory, descriptor, name, binding) = temporary
+  return match write(file: Writing(descriptor: descriptor), contents: binding.contents) {
     WriteFailed(=file, bytesWritten: _, error) => {
       let Writing(next) = file
       produce cleanupOpenTemporary(
-        directory: directory,
-        descriptor: next,
-        temporaryName: temporaryName,
-        error: contextualError(
-          error: error,
-          operation: operation,
-          subject: subject,
-          message: error.message,
-        ),
+        directory: directory, descriptor: next, temporaryName: name,
+        error: contextualError(error: error, operation: operation, subject: subject, message: error.message),
       )
     },
     WriteComplete(=file, bytesWritten: _) => {
       let Writing(next) = file
-      produce synchronizeTemporary(
-        directory: directory,
-        descriptor: next,
-        temporaryName: temporaryName,
-        finalName: finalName,
-        operation: operation,
-        subject: subject,
-      )
+      // POSIX writes are unbuffered. Install final permissions only after all
+      // bytes are written, then sync them and the content together.
+      produce match hostChangeMode(descriptor: next, mode: HostMode(value: binding.mode)) {
+        Err(HostErrno(code)) => cleanupOpenTemporary(
+          directory: directory, descriptor: next, temporaryName: name,
+          error: system.fromHostErrno(
+            operation: operation, subject: Some(subject), code: code,
+            message: "apply final temporary permissions failed with errno " + int.toString(of: code),
+          ),
+        ),
+        Ok(_) => synchronizeTemporary(
+          temporary: BoundTemporaryFile(parent: directory, descriptor: next, name: name, binding: binding),
+          finalName: finalName, contract: contract, operation: operation, subject: subject,
+        ),
+      }
     },
   }
 }
 
 function synchronizeTemporary(
-  directory: RawDescriptor,
-  descriptor: RawDescriptor,
-  temporaryName: String,
+  temporary: =BoundTemporaryFile,
   finalName: String,
+  contract: WriteContract,
   operation: String,
   subject: String,
 ): Result<Written, SystemError> {
+  let BoundTemporaryFile(parent: directory, descriptor, name, binding) = temporary
   return match hostSynchronize(descriptor: descriptor) {
     Err(HostErrno(code)) => cleanupOpenTemporary(
-      directory: directory,
-      descriptor: descriptor,
-      temporaryName: temporaryName,
+      directory: directory, descriptor: descriptor, temporaryName: name,
       error: system.fromHostErrno(
-        operation: operation,
-        subject: Some(subject),
-        code: code,
+        operation: operation, subject: Some(subject), code: code,
         message: "synchronize temporary file failed with errno " + int.toString(of: code),
       ),
     ),
-    Ok(_) => match hostClose(descriptor: descriptor) {
-      Err(HostErrno(code)) => cleanupClosedTemporary(
-        directory: directory,
-        temporaryName: temporaryName,
-        error: system.fromHostErrno(
-          operation: operation,
-          subject: Some(subject),
-          code: code,
-          message: "close temporary file failed with errno " + int.toString(of: code),
-        ),
-      ),
-      Ok(_) => renameTemporary(
-        directory: directory,
-        temporaryName: temporaryName,
-        finalName: finalName,
-        operation: operation,
-        subject: subject,
-      ),
-    },
+    Ok(_) => renameTemporary(
+      synced: SyncedTemporaryFile(temporary: BoundTemporaryFile(parent: directory, descriptor: descriptor, name: name, binding: binding)),
+      finalName: finalName, contract: contract, operation: operation, subject: subject,
+    ),
   }
 }
 
 function renameTemporary(
-  directory: RawDescriptor,
-  temporaryName: String,
+  synced: =SyncedTemporaryFile,
   finalName: String,
+  contract: WriteContract,
   operation: String,
   subject: String,
 ): Result<Written, SystemError> {
-  return match hostRenameWithin(
-    directory: directory,
-    from: temporaryName,
-    to: finalName,
-  ) {
-    Err(HostErrno(code)) => cleanupClosedTemporary(
-      directory: directory,
-      temporaryName: temporaryName,
-      error: system.fromHostErrno(
-        operation: operation,
-        subject: Some(subject),
-        code: code,
-        message: "rename temporary file failed with errno " + int.toString(of: code),
-      ),
+  let SyncedTemporaryFile(=temporary) = synced
+  let BoundTemporaryFile(parent: directory, descriptor, name, binding) = temporary
+  let verified = match verifyLoaded(contract: contract, directory: directory, name: finalName, operation: operation, subject: subject) {
+    Err(error) => Err(error),
+    Ok(_) => verifyFileBinding(
+      directory: directory, descriptor: descriptor, name: name, binding: binding,
+      kind: TemporaryBinding, operation: operation, subject: subject,
     ),
-    Ok(_) => match hostSynchronize(descriptor: directory) {
-      Err(HostErrno(code)) => failParentWrite(
-        directory: directory,
+  }
+  // Neither completed recheck is an atomic precondition on renameat. Changes
+  // after each final observation remain outside the detection guarantee.
+  return match verified {
+    Err(error) => cleanupOpenTemporary(directory: directory, descriptor: descriptor, temporaryName: name, error: error),
+    Ok(_) => match hostRenameWithin(directory: directory, from: name, to: finalName) {
+      Err(HostErrno(code)) => cleanupOpenTemporary(
+        directory: directory, descriptor: descriptor, temporaryName: name,
         error: system.fromHostErrno(
-          operation: operation,
-          subject: Some(subject),
-          code: code,
-          message: "synchronize parent directory failed with errno " + int.toString(of: code),
+          operation: operation, subject: Some(subject), code: code,
+          message: "rename temporary file failed with errno " + int.toString(of: code),
         ),
       ),
-      Ok(_) => closeDirectorySuccess(
-        descriptor: directory,
-        operation: operation,
-        subject: subject,
-      ),
+      Ok(_) => match hostClose(descriptor: descriptor) {
+        Err(HostErrno(code)) => failParentWrite(
+          directory: directory,
+          error: system.fromHostErrno(
+            operation: operation, subject: Some(subject), code: code,
+            message: "replacement completed but close temporary file failed with errno " + int.toString(of: code),
+          ),
+        ),
+        Ok(_) => match hostSynchronize(descriptor: directory) {
+          Err(HostErrno(code)) => failParentWrite(
+            directory: directory,
+            error: system.fromHostErrno(
+              operation: operation, subject: Some(subject), code: code,
+              message: "replacement completed but synchronize parent directory failed with errno " + int.toString(of: code),
+            ),
+          ),
+          Ok(_) => closeDirectorySuccess(descriptor: directory, operation: operation, subject: subject),
+        },
+      },
     },
   }
 }
@@ -2163,38 +2823,16 @@ function cleanupOpenTemporary(
   temporaryName: String,
   error: SystemError,
 ): Result<Written, SystemError> {
-  let afterClose = match hostClose(descriptor: descriptor) {
-    Ok(_) => error,
-    Err(HostErrno(code)) => appendDirectoryCleanupFailure(
-      error: error,
-      action: "close temporary file",
-      code: code,
-    ),
-  }
-  return cleanupClosedTemporary(
-    directory: directory,
-    temporaryName: temporaryName,
-    error: afterClose,
+  let retained = SystemError(
+    kind: error.kind, operation: error.operation, subject: error.subject, code: error.code,
+    message: error.message + "; retained sibling temporary " + temporaryName
+      + " because this host has no atomic identity-conditional unlink; inspect it relative to the destination directory",
   )
-}
-
-function cleanupClosedTemporary(
-  directory: RawDescriptor,
-  temporaryName: String,
-  error: SystemError,
-): Result<Written, SystemError> {
-  let afterRemove = match hostRemoveFileAt(
-    directory: directory,
-    name: temporaryName,
-  ) {
-    Ok(_) => error,
-    Err(HostErrno(code)) => appendDirectoryCleanupFailure(
-      error: error,
-      action: "remove temporary file",
-      code: code,
-    ),
+  let afterClose = match hostClose(descriptor: descriptor) {
+    Ok(_) => retained,
+    Err(HostErrno(code)) => appendDirectoryCleanupFailure(error: retained, action: "close temporary file", code: code),
   }
-  return failParentWrite(directory: directory, error: afterRemove)
+  return failParentWrite(directory: directory, error: afterClose)
 }
 
 function failParentWrite(

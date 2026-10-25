@@ -39,3 +39,36 @@ Code organization, API design, folder structure, validation, error handling, and
 - When isolating third-party integrations, mock transport/network, not the SDK.
 - Prefer real filesystem and database APIs over mocks.
 - **Test the negative space**: verify what the system must reject, not just what it accepts.
+
+## Build resource policy on this Linux workstation
+
+- Run compiler builds, bootstrap stages, native tests, benchmarks and test suites
+  through `tools/safe-build -- <command> [arguments...]`. This is optional host
+  development tooling, not part of Uno's language or application runtime.
+- At most two guarded heavy commands run at once across agents and worktrees,
+  inside the one aggregate build budget; the guard admits a second only while the
+  build slice uses at most half its memory high mark. Read-only source reviews
+  may proceed independently. Do not bypass the build slots; use
+  `tools/safe-build --wait-lock SECONDS -- <command>` to queue for one.
+- Long-running inspection servers and browsers that must run alongside builds
+  use `tools/safe-build --service SECONDS -- <command>` (no build lock, explicit
+  runtime limit). Do not run them unguarded inside the agent host's cgroup.
+- The installed user slices (versioned in `tools/*.slice`) apply finite shared budgets to all descendants, all
+  with zero swap: `uno-build.slice` 8 GiB memory high, 10 GiB maximum, eight CPU
+  equivalents, 1024 tasks; `uno-dev.slice` 3 GiB high, 4 GiB maximum, four CPU
+  equivalents; their parent `uno.slice` caps all Uno work at 12 GiB and ten CPU
+  equivalents. This leaves the desktop, agents and the `tilda-ci` container
+  (8 GiB, six CPUs) room on the 27.6 GiB / 16 CPU host. Do not raise these limits
+  without the user's approval, run uncapped compiler children, or create
+  separate per-agent budgets to circumvent the aggregate limit.
+- Each guarded command gets its own on-disk `TMPDIR` under `~/.cache/uno/t/`
+  (removed when the command succeeds, kept for 48 hours when it fails); do not
+  hard-code `/tmp`, whose tmpfs pages count against the memory budget.
+- The guard refuses work unless its slice maximum plus a 3 GiB host reserve is
+  available, or with existing swap/pressure (with `--wait-lock` it waits for
+  admission until that deadline instead of refusing at once); it stops its own
+  scope when the host becomes pressured, and retains telemetry in
+  `~/.local/state/uno/runs/`. Do not automatically retry pressure/OOM/timeout
+  failures. Inspect the telemetry and reduce or restructure the work first.
+- Keep incident evidence and validated bootstrap artifacts outside `/tmp` when
+  they must survive a reboot. Do not stop or reconfigure unrelated user workloads.

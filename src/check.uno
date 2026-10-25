@@ -8,7 +8,16 @@ import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./diag.uno" as diag
 import { type Span, type Diagnostic } from "file:./diag.uno"
 import "file:./ast.uno" as ast
+import "file:./names.uno" as nameRoles
+import "file:./lexer.uno" as lexer
+import { Token, TkLower, TkUpper, TkEof } from "file:./token.uno"
+import { CallCallee, CallSubject, CallArgument, SchemaInput, SchemaDepth, SchemaMembers, SchemaEntries, SchemaField } from "file:./names.uno"
 import {
+  type NamedValue, NamedValue,
+  type LabeledValue, LabeledValue,
+  type MatchArm, MatchArm,
+  type TemplateInterpolation, TemplateInterpolation,
+  type DictionaryEntry, DictionaryEntry,
   type Module,
   type Decl,
   type Expr,
@@ -21,6 +30,8 @@ import {
   type Ctor,
   type CtorField,
   type Pattern,
+  type ConstructorPatternField, ConstructorPatternField,
+  type ResolvedConstructorPattern, PResolvedCtor,
   type ProofStep,
   type ProofArm,
   type ProofCalcStep,
@@ -139,6 +150,7 @@ import {
   TEVoid,
   TEFun,
   TEHole,
+  PAlias,
   PWild,
   PBind,
   PLitInt,
@@ -230,12 +242,14 @@ function proofFileDeclDiagnostics(
 /// this boundary.
 export type ImportedFunction = ImportedFunction(
   moduleAlias: String,
+  /// Private protocol namespace derived once from the raw import specifier.
+  protocolModuleAlias: String,
   /// Canonical resolved module path. Unlike a source alias this is stable when
   /// one file is imported both qualified and through named imports.
   moduleIdentity: String,
   name: String,
   generics: List<String>,
-  params: List<Param>,
+  params: List<LabeledValue<TypeExpr>>,
   ret: TypeExpr,
   isConstructor: Bool,
   isValue: Bool,
@@ -245,6 +259,7 @@ export type ImportedFunction = ImportedFunction(
 /// Exported ADT subset metadata needed for cross-module coercion and linear
 /// constructor payload checking.
 export type ImportedSubset = ImportedSubset(
+  moduleIdentity: String,
   name: String,
   constructors: List<String>,
   parent: String,
@@ -291,8 +306,8 @@ type Ty =
   | TResult(ok: Ty, err: Ty)
   | TAsyncResult(ok: Ty, err: Ty)
   | TList(item: Ty)
-  | TRecord(names: List<String>, fields: List<Ty>)
-  | TFun(labels: List<String>, params: List<Ty>, ret: Ty)
+  | TRecord(fields: List<NamedValue<Ty>>)
+  | TFun(params: List<LabeledValue<Ty>>, ret: Ty)
 
 type Known =
   | KUnknown
@@ -302,13 +317,20 @@ type Known =
   | KNotInts(values: List<Int>)
   | KStr(value: String)
   | KTag(name: String)
-  | KRecord(names: List<String>, values: List<Known>)
+  | KRecord(fields: List<NamedValue<Known>>)
+
+/// A narrowed value keeps its original representation and the checked unary
+/// constructor projections. Its visible type is derived from that state.
+type BindingState =
+  | DirectBinding(ty: Ty)
+  | PayloadBinding(source: BindingState, constructor: NamedValue<LabeledValue<Ty>>)
 
 type TypeBind = TypeBind(
   name: String,
-  ty: Ty,
+  state: BindingState,
   known: Known,
   undeterminedParam: Bool,
+  identity: Int,
 )
 
 /// Type lookup dominates checker time in declaration-heavy modules. Keep each
@@ -329,6 +351,7 @@ type TypeEnv = TypeEnv(
   sToZBinds: List<TypeBind>,
   shadowsInt: Bool,
   hasOperators: Bool,
+  nextIdentity: Int,
 )
 
 /// One declaration-lowering job owns its declaration and borrows the immutable
@@ -340,7 +363,7 @@ extern "rt:compiler/module_check" {
   function availableProcessors as codegenAvailableProcessors(unused: Int): Result<Int, Int>
   function run as runCodegenLowerBatch(
     jobs: List<CodegenLowerJob>,
-    operation: (CodegenLowerJob) => Decl,
+    operation: (job: CodegenLowerJob) => Decl,
     lanes: Int,
   ): Result<List<Decl>, Int>
 }
@@ -349,12 +372,16 @@ extern "rt:compiler/module_check" {
 /// The native implementation borrows both arguments and returns a retained
 /// field value, matching an ordinary Uno projection without recursive ARC
 /// traffic for every skipped binding.
-extern "rt:compiler/type_env" {
-  function lookupTy as lookupTyBindNative(
+extern "rt:compiler/type_env_v2" {
+  function lookupState as lookupBindingStateNative(
     binds: List<TypeBind>,
     name: String,
-    fallback: Ty,
-  ): Ty
+    fallback: BindingState,
+  ): BindingState
+  function lookupIdentity as lookupBindingIdentityNative(
+    binds: List<TypeBind>,
+    name: String,
+  ): Option<Int>
   function lookupKnown as lookupKnownBindNative(
     binds: List<TypeBind>,
     name: String,
@@ -401,7 +428,8 @@ export function checkModuleWithImports(
   // E0502: import paths must use a supported scheme.
   let schemeDiags = checkImportSchemes(imports: checkedModule.imports, diags: [])
   // Host E0023 parity: named import items must be types/ctors (uppercase).
-  let impDiags = checkNamedImports(imports: checkedModule.imports, diags: schemeDiags)
+  let aliasDiags = checkImportNamespaceAliases(imports: checkedModule.imports, diags: schemeDiags)
+  let impDiags = checkNamedImports(imports: checkedModule.imports, diags: aliasDiags)
   let privateImportDiags = checkPrivateConstructorImports(
     imports: checkedModule.imports,
     functions: functions,
@@ -677,6 +705,170 @@ export function lowerModuleForCodegenWithImports(
 /// and proofs are deliberately excluded because both backends erase them.
 /// The web emitter uses this to erase proof-only bindings without dropping
 /// the imported module's initialization edge.
+type WebCodegenError = WebCodegenError(message: String)
+type WebReachPass = WebReachPass(pending: List<NamedValue<Decl>>, reached: List<NamedValue<Decl>>)
+
+/// Select web-owned declarations using the same lexical capture analysis as
+/// lowering and import emission. Only reached function bodies are lowered;
+/// the complete source module still supplies their checked type environment.
+///
+/// Exported functions seed the selection only when `exportsDemanded`: the
+/// entry module, or a module whose namespace reached code in an importer uses.
+/// A module reached only from bodies replaced by web `implements` blocks
+/// therefore keeps no POSIX-only declarations.
+export function lowerModuleForWebCodegenWithImports(
+  module: Module,
+  functions: List<ImportedFunction>,
+  exportsDemanded: Pred,
+): Result<Module, WebCodegenError> {
+  let tenv = moduleTypeEnv(module: module, functions: functions, subsets: [], externTypes: [])
+  let overrides = webCodegenOverrides(decls: module.decls, acc: [])
+  let catalog = webCodegenCatalog(decls: module.decls, at: 0)
+  let seeds = webCodegenSeeds(catalog: catalog, tenv: tenv, overrides: overrides, exportsDemanded: exportsDemanded)
+  let reached = webCodegenReach(pending: seeds.pending, reached: seeds.reached, tenv: tenv, overrides: overrides)
+  let decls = webCodegenSourceOrder(catalog: catalog, reached: reached)
+  try webCodegenRejectPosix(decls: module.decls, reached: decls)
+  return Ok(Module(imports: module.imports, decls: decls))
+}
+
+function webCodegenOverrides(decls: List<Decl>, acc: List<String>): List<String> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => webCodegenOverrides(decls: rest, acc: match decl {
+      DExternTarget(path: _, target: ExternWeb, body: ExternImplementations(implementations), span: _) =>
+        webCodegenImplementationNames(implementations: implementations, acc: acc),
+      _ => acc,
+    }),
+  }
+}
+
+function webCodegenImplementationNames(implementations: List<ExternImpl>, acc: List<String>): List<String> {
+  return match implementations {
+    [] => acc,
+    [implementation, ...rest] => webCodegenImplementationNames(implementations: rest,
+      acc: list.prepend(item: implementation.local, onto: acc)),
+  }
+}
+
+function webCodegenCatalog(decls: List<Decl>, at: Int): List<NamedValue<Decl>> {
+  return match decls {
+    [] => [],
+    [decl, ...rest] => list.prepend(item: NamedValue(name: util.intToString(n: at), value: decl),
+      onto: webCodegenCatalog(decls: rest, at: match at + 1 { Ok(value) => value, Err(_) => panic("web declaration identity overflow") })),
+  }
+}
+
+function webCodegenSeeds(catalog: List<NamedValue<Decl>>, tenv: TypeEnv, overrides: List<String>, exportsDemanded: Pred): WebReachPass {
+  return match catalog {
+    [] => WebReachPass(pending: [], reached: []),
+    [entry, ...rest] => {
+      let later = webCodegenSeeds(catalog: rest, tenv: tenv, overrides: overrides, exportsDemanded: exportsDemanded)
+      produce match entry.value {
+        DFunction(name: name, generics: _, params: _, ret: _, body: _, exported: exported, isAsync: _, span: _) =>
+          if ((exported && exportsDemanded == Yes) || util.startsWith(s: name, prefix: "compilerShape") == Yes) {
+            produce WebReachPass(pending: later.pending, reached: list.prepend(
+              item: NamedValue(name: entry.name, value: webCodegenLower(decl: entry.value, tenv: tenv, overrides: overrides)), onto: later.reached))
+          } else {
+            produce WebReachPass(pending: list.prepend(item: entry, onto: later.pending), reached: later.reached)
+          },
+        DTest(name: _, body: _, span: _) | DLaw(name: _, params: _, claim: _, exported: _, span: _) | DProof(target: _, params: _, body: _, span: _) => later,
+        DExternTarget(path: _, target: ExternPosix, body: _, span: _) => later,
+        _ => WebReachPass(pending: later.pending, reached: list.prepend(
+          item: NamedValue(name: entry.name, value: lowerCodegenDecl(decl: entry.value, tenv: tenv)), onto: later.reached)),
+      }
+    },
+  }
+}
+
+function webCodegenLower(decl: Decl, tenv: TypeEnv, overrides: List<String>): Decl {
+  return lowerCodegenDecl(decl: match decl {
+    DFunction(name: name, generics: generics, params: params, ret: ret, body: body, exported: exported, isAsync: isAsync, span: span) =>
+      DFunction(name: name, generics: generics, params: params, ret: ret,
+        body: if (nameInEnv(name: name, names: overrides) == Yes) { produce [] } else { produce body },
+        exported: exported, isAsync: isAsync, span: span),
+    _ => decl,
+  }, tenv: tenv)
+}
+
+function webCodegenReach(pending: List<NamedValue<Decl>>, reached: List<NamedValue<Decl>>, tenv: TypeEnv, overrides: List<String>): List<NamedValue<Decl>> {
+  let pass = webCodegenReachPass(pending: pending, reached: reached, tenv: tenv, overrides: overrides)
+  return if (pass.pending == pending) { produce pass.reached } else {
+    produce webCodegenReach(pending: pass.pending, reached: pass.reached, tenv: tenv, overrides: overrides)
+  }
+}
+
+function webCodegenReachPass(pending: List<NamedValue<Decl>>, reached: List<NamedValue<Decl>>, tenv: TypeEnv, overrides: List<String>): WebReachPass {
+  return match pending {
+    [] => WebReachPass(pending: [], reached: reached),
+    [entry, ...rest] => {
+      let target = match entry.value {
+        DFunction(name: name, generics: _, params: params, ret: _, body: _, exported: _, isAsync: _, span: _) =>
+          match operatorDeclTarget(name: name, params: params, tenv: tenv) { None => name, Some(target) => target },
+        _ => panic("web reachability pending declaration is not a function"),
+      }
+      let used = runtimeUsesName(decls: list.map(over: reached, transform: (entry: NamedValue<Decl>) => entry.value), name: target)
+      let later = webCodegenReachPass(pending: rest, reached: if (used == Yes) {
+        produce list.prepend(item: NamedValue(name: entry.name,
+          value: webCodegenLower(decl: entry.value, tenv: tenv, overrides: overrides)), onto: reached)
+      } else { produce reached }, tenv: tenv, overrides: overrides)
+      produce WebReachPass(pending: if (used == Yes) { produce later.pending } else {
+        produce list.prepend(item: entry, onto: later.pending)
+      }, reached: later.reached)
+    },
+  }
+}
+
+function webCodegenSourceOrder(catalog: List<NamedValue<Decl>>, reached: List<NamedValue<Decl>>): List<Decl> {
+  return match catalog {
+    [] => [],
+    [entry, ...rest] => {
+      let later = webCodegenSourceOrder(catalog: rest, reached: reached)
+      produce match findNamedDecl(entries: reached, name: entry.name) {
+        None => later,
+        Some(decl) => list.prepend(item: decl, onto: later),
+      }
+    },
+  }
+}
+
+function findNamedDecl(entries: List<NamedValue<Decl>>, name: String): Option<Decl> {
+  return match entries {
+    [] => None,
+    [entry, ...rest] => if (entry.name == name) { produce Some(entry.value) } else { produce findNamedDecl(entries: rest, name: name) },
+  }
+}
+
+function webCodegenRejectPosix(decls: List<Decl>, reached: List<Decl>): Result<void, WebCodegenError> {
+  return match decls {
+    [] => Ok(void),
+    [decl, ...rest] => {
+      match decl {
+        DExternTarget(path: path, target: ExternPosix,
+          body: ExternDeclarations(types: types, functionTypes: functionTypes, constants: constants, callbacks: callbacks, functions: functions), span: _) => {
+          let names = externCallbackLocalNames(callbacks: callbacks,
+            acc: appendExternConstantLocalNames(constants: constants,
+              acc: externFunctionOperationLocalNames(functionTypes: functionTypes,
+                acc: externFunctionTypeLocalNames(functionTypes: functionTypes,
+                  acc: externDirectLocalNames(functions: functions,
+                    acc: externStorageOperationLocalNames(types: types, acc: externTypeLocalNames(types: types, acc: [])))))))
+          try webCodegenRejectNames(names: names, reached: reached, path: path)
+        },
+        _ => void,
+      }
+      produce webCodegenRejectPosix(decls: rest, reached: reached)
+    },
+  }
+}
+
+function webCodegenRejectNames(names: List<String>, reached: List<Decl>, path: String): Result<void, WebCodegenError> {
+  return match names {
+    [] => Ok(void),
+    [name, ...rest] => if (runtimeUsesName(decls: reached, name: name) == Yes) {
+      produce Err(WebCodegenError(message: "reachable POSIX binding `" + name + "` from `" + path + "` has no web implementation"))
+    } else { produce webCodegenRejectNames(names: rest, reached: reached, path: path) },
+  }
+}
+
 export function runtimeUsesName(decls: List<Decl>, name: String): Pred {
   return runtimeDeclsCaptureName(decls: decls, name: name)
 }
@@ -822,6 +1014,7 @@ function moduleTypeEnv(
       subsets: subsets,
       tenv: bindImportedFunctions(
         functions: functions,
+        subsets: subsets,
         externTypes: externTypes,
         tenv: bindImportTypes(
         imports: module.imports,
@@ -833,6 +1026,7 @@ function moduleTypeEnv(
             sToZBinds: [],
             shadowsInt: false,
             hasOperators: false,
+            nextIdentity: 0,
           ),
         ),
       ),
@@ -841,30 +1035,20 @@ function moduleTypeEnv(
   )
 }
 
-function bindImportedSubsets(
-  subsets: List<ImportedSubset>,
-  tenv: TypeEnv,
-): TypeEnv {
+function bindImportedSubsets(subsets: List<ImportedSubset>, tenv: TypeEnv): TypeEnv {
   return match subsets {
     [] => tenv,
     [subset, ...rest] => {
-      let withMetadata = bindTy(
-        tenv: tenv,
-        name: typeSubsetName(typeName: subset.name),
-        ty: TRecord(
-          names: subset.constructors,
-          fields: repeatNamedType(names: subset.constructors, typeName: subset.parent),
-        ),
-      )
-      let withResidual = bindTy(
-        tenv: withMetadata,
-        name: residualSubsetKey(parent: subset.parent, constructors: subset.constructors),
-        ty: TNamed(subset.name),
-      )
-      produce bindImportedSubsets(subsets: rest, tenv: withResidual)
+      let parent = importedNominalName(moduleAlias: subset.moduleIdentity, name: subset.parent)
+      let metadata = TRecord(fields: repeatNamedFields(names: subset.constructors, typeName: parent))
+      let qualified = importedNominalName(moduleAlias: subset.moduleIdentity, name: subset.name)
+      let bound = bindTy(tenv: bindTy(tenv: tenv, name: typeSubsetName(typeName: qualified), ty: metadata), name: typeSubsetName(typeName: subset.name), ty: metadata)
+      let residual = bindTy(tenv: bindTy(tenv: bound, name: residualSubsetKey(parent: parent, constructors: subset.constructors), ty: TNamed(qualified)), name: residualSubsetKey(parent: subset.parent, constructors: subset.constructors), ty: TNamed(qualified))
+      produce bindImportedSubsets(subsets: rest, tenv: residual)
     },
   }
 }
+
 
 function inferredBindingTyInDecls(
   decls: List<Decl>,
@@ -1074,18 +1258,10 @@ function inferredBindingTypeInExprs(
             found: found,
           )
         },
-      EMatch(scrut: scrut, pats: pats, guards: _, bodies: bodies, span: _) => if (
-        exprsContainOffset(items: bodies, offset: offset) == Yes
+      EMatch(scrut: scrut, arms: pats, span: _) => if (
+        exprsContainOffset(items: armBodies(arms: pats), offset: offset) == Yes
       ) {
-        produce inferredBindingTypeInMatch(
-          pats: pats,
-          bodies: bodies,
-          bindingName: bindingName,
-          offset: offset,
-          scrutTy: synthExpr(e: scrut, tenv: tenv),
-          tenv: tenv,
-          found: found,
-        )
+        produce inferredBindingTypeInMatch(bindingName: bindingName, offset: offset, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, found: found, arms: pats)
       } else {
         produce inferredBindingTypeInExprs(
           items: rest,
@@ -1167,19 +1343,16 @@ function inferredBindingTypeInExprs(
 }
 
 function inferredBindingTypeInMatch(
-  pats: List<Pattern>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
   bindingName: String,
   offset: Int,
   scrutTy: Ty,
   tenv: TypeEnv,
   found: Option<Ty>,
 ): Option<Ty> {
-  return match pats {
+  return match arms {
     [] => found,
-    [pat, ...patRest] => match bodies {
-      [] => found,
-      [body, ...bodyRest] => {
+    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => {
         produce if (exprContainsOffset(e: body, offset: offset) == Yes) {
           let armTenv = bindPatternTy(pat: pat, ty: scrutTy, tenv: tenv)
           produce inferredBindingTypeInExprs(
@@ -1194,28 +1367,18 @@ function inferredBindingTypeInMatch(
             },
           )
         } else {
-          produce inferredBindingTypeInMatch(
-            pats: patRest,
-            bodies: bodyRest,
-            bindingName: bindingName,
-            offset: offset,
-            scrutTy: scrutTy,
-            tenv: tenv,
-            found: found,
-          )
+          produce inferredBindingTypeInMatch(bindingName: bindingName, offset: offset, scrutTy: scrutTy, tenv: tenv, found: found, arms: restArms)
         }
       },
-    },
   }
 }
 
 function patternBindsName(pat: Pattern, bindingName: String): Pred {
   return match pat {
+    PResolvedCtor(resolved) => patternBindsName(pat: resolvedPatternSource(resolved: resolved), bindingName: bindingName),
+    PAlias(pattern: pattern, name: name) => name == bindingName ? Yes : patternBindsName(pat: pattern, bindingName: bindingName),
     PBind(name: name, linear: _) => if (name == bindingName) { produce Yes } else { produce No },
-    PCtor(name: _, args: args) => patternsBindName(
-      pats: args,
-      bindingName: bindingName,
-    ),
+    PCtor(name: _, args: args) => patternsBindName(pats: patternArgumentValues(arguments: args), bindingName: bindingName),
     PList(items: items, rest: rest) => if (
       patternsBindName(pats: items, bindingName: bindingName) == Yes
     ) {
@@ -1258,12 +1421,12 @@ function exprContainsOffset(e: Expr, offset: Int): Pred {
     return Yes
   } else {
     return match e {
-      ECall(callee: callee, argLabels: _, argVals: args, span: _) => if (
+      ECall(callee: callee, args: args, span: _) => if (
         exprContainsOffset(e: callee, offset: offset) == Yes
       ) {
         produce Yes
       } else {
-        produce exprsContainOffset(items: args, offset: offset)
+        produce exprsContainOffset(items: argumentValues(args: args), offset: offset)
       },
       EBinary(op: _, left: left, right: right, span: _) => if (
         exprContainsOffset(e: left, offset: offset) == Yes
@@ -1299,13 +1462,13 @@ function exprContainsOffset(e: Expr, offset: Int): Pred {
       } else {
         produce exprContainsOffset(e: elseExpr, offset: offset)
       },
-      EMatch(scrut: scrut, pats: _, guards: guards, bodies: bodies, span: _) => if (
+      EMatch(scrut: scrut, arms: bodies, span: _) => if (
         exprContainsOffset(e: scrut, offset: offset) == Yes
-          || optionExprsContainOffset(items: guards, offset: offset) == Yes
+          || optionExprsContainOffset(items: armGuards(arms: bodies), offset: offset) == Yes
       ) {
         produce Yes
       } else {
-        produce exprsContainOffset(items: bodies, offset: offset)
+        produce exprsContainOffset(items: armBodies(arms: bodies), offset: offset)
       },
       EBlock(items: items, span: _) => exprsContainOffset(items: items, offset: offset),
       ELet(name: _, linear: _, ty: _, value: value, span: _) => exprContainsOffset(
@@ -1361,13 +1524,11 @@ function typeDisplay(t: Ty): String {
     TAsyncResult(ok: ok, err: err) => "AsyncResult<" + typeDisplay(t: ok)
       + ", " + typeDisplay(t: err) + ">",
     TList(item: item) => "List<" + typeDisplay(t: item) + ">",
-    TRecord(names: names, fields: fields) => "{ " + typeDisplayFields(
-      names: names,
+    TRecord(fields: fields) => "{ " + typeDisplayFields(
       fields: fields,
       acc: "",
     ) + " }",
-    TFun(labels: labels, params: params, ret: ret) => "(" + typeDisplayParams(
-      labels: labels,
+    TFun(params: params, ret: ret) => "(" + typeDisplayParams(
       params: params,
       acc: "",
     ) + ") => " + typeDisplay(t: ret),
@@ -1388,52 +1549,21 @@ function typeDisplayArgs(types: List<Ty>, acc: String): String {
   }
 }
 
-function typeDisplayFields(
-  names: List<String>,
-  fields: List<Ty>,
-  acc: String,
-): String {
-  return match names {
+function typeDisplayFields(fields: List<NamedValue<Ty>>, acc: String): String {
+  return match fields {
     [] => acc,
-    [name, ...nameRest] => match fields {
-      [] => acc,
-      [field, ...fieldRest] => typeDisplayFields(
-        names: nameRest,
-        fields: fieldRest,
-        acc: acc + if (acc == "") { produce "" } else { produce ", " }
-          + name + ": " + typeDisplay(t: field),
-      ),
-    },
+    [field, ...rest] => typeDisplayFields(fields: rest, acc: acc + (acc == "" ? "" : ", ") + field.name + ": " + typeDisplay(t: field.value)),
   }
 }
 
-function typeDisplayParams(
-  labels: List<String>,
-  params: List<Ty>,
-  acc: String,
-): String {
+
+function typeDisplayParams(params: List<LabeledValue<Ty>>, acc: String): String {
   return match params {
     [] => acc,
-    [param, ...paramRest] => match labels {
-      [] => typeDisplayParams(
-        labels: [],
-        params: paramRest,
-        acc: acc + if (acc == "") { produce "" } else { produce ", " }
-          + typeDisplay(t: param),
-      ),
-      [label, ...labelRest] => typeDisplayParams(
-        labels: labelRest,
-        params: paramRest,
-        acc: acc + if (acc == "") { produce "" } else { produce ", " }
-          + if (label == "") {
-            produce typeDisplay(t: param)
-          } else {
-            produce label + ": " + typeDisplay(t: param)
-          },
-      ),
-    },
+    [param, ...rest] => typeDisplayParams(params: rest, acc: acc + (acc == "" ? "" : ", ") + match param.label { None => typeDisplay(t: param.value), Some(label) => label + ": " + typeDisplay(t: param.value) }),
   }
 }
+
 
 function lowerCodegenDecls(decls: List<Decl>, tenv: TypeEnv): List<Decl> {
   return match decls {
@@ -1521,22 +1651,7 @@ function lowerCodegenExprs(items: List<Expr>, tenv: TypeEnv): List<Expr> {
   return match items {
     [] => [],
     [item, ...rest] => {
-      let next = match item {
-        ELet(name: name, linear: _, ty: ty, value: value, span: _) => match ty {
-          Some(annotation) => bindTy(
-            tenv: tenv,
-            name: name,
-            ty: teToTyInEnv(te: annotation, tenv: tenv),
-          ),
-          None => bindTy(tenv: tenv, name: name, ty: synthExpr(e: value, tenv: tenv)),
-        },
-        ELetPattern(pat: pat, value: value, span: _) => bindPatternTy(
-          pat: pat,
-          ty: synthExpr(e: value, tenv: tenv),
-          tenv: tenv,
-        ),
-        _ => tenv,
-      }
+      let next = blockBindingTypeEnv(e: item, tenv: tenv)
       produce list.prepend(
         item: lowerCodegenExpr(e: item, tenv: tenv),
         onto: lowerCodegenExprs(items: rest, tenv: next),
@@ -1547,30 +1662,15 @@ function lowerCodegenExprs(items: List<Expr>, tenv: TypeEnv): List<Expr> {
 
 function lowerCodegenExpr(e: Expr, tenv: TypeEnv): Expr {
   return match e {
-    ETemplate(tag: tag, parts: parts, holes: holes, span: span) => ETemplate(
-      tag: match tag {
-        None => None,
-        Some(value) => Some(lowerCodegenExpr(e: value, tenv: tenv)),
-      },
-      parts: parts,
-      holes: match tag {
-        None => lowerTemplateHoles(holes: holes, tenv: tenv),
-        Some(_) => lowerCodegenExprs(items: holes, tenv: tenv),
-      },
-      span: span,
-    ),
-    ECall(callee: callee, argLabels: labels, argVals: vals, span: span) => ECall(
-      callee: lowerCodegenCallCallee(
-        callee: callee,
-        labels: labels,
-        vals: vals,
-        span: span,
-        tenv: tenv,
-      ),
-      argLabels: labels,
-      argVals: lowerCodegenExprs(items: vals, tenv: tenv),
-      span: span,
-    ),
+    EVar(name: name, span: span) => lowerBindingView(state: lookupBindingState(tenv: tenv, name: name), source: e, span: span),
+    ETemplate(tag: tag, head: parts, interpolations: holes, span: span) => match tag {
+      None => ETemplate(tag: None, head: parts, interpolations: lowerTemplateHoles(holes: holes, tenv: tenv), span: span),
+      Some(callee) => lowerCodegenExpr(e: ECall(callee: callee, args: templateCallArguments(callee: callee, head: parts, interpolations: holes, span: span, tenv: tenv), span: span), tenv: tenv),
+    },
+    ECall(callee: callee, args: vals, span: span) => {
+      let parameters = match synthCallCallee(callee: callee, vals: vals, tenv: tenv) { TFun(params: params, ret: _) => params, _ => [] }
+      produce lowerCodegenCall(callee: lowerCodegenCallCallee(callee: callee, vals: vals, span: span, tenv: tenv), arguments: lowerCodegenCallArguments(values: vals, allValues: vals, params: parameters, index: 0, tenv: tenv), sourceArguments: vals, params: parameters, span: span, tenv: tenv)
+    },
     EBinary(op: op, left: left, right: right, span: span) => lowerCodegenBinary(
       op: op,
       left: left,
@@ -1589,38 +1689,19 @@ function lowerCodegenExpr(e: Expr, tenv: TypeEnv): Expr {
       ),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => EIf(
       cond: lowerTruthiness(e: cond, tenv: tenv),
-      thenItems: lowerCodegenExprs(items: thenItems, tenv: tenv),
-      elseItems: lowerCodegenExprs(items: elseItems, tenv: tenv),
+      thenItems: lowerCodegenExprs(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv)),
+      elseItems: lowerCodegenExprs(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv)),
       span: span,
     ),
     ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: span) => ETernary(
       cond: lowerTruthiness(e: cond, tenv: tenv),
-      thenExpr: lowerCodegenExpr(e: thenExpr, tenv: tenv),
-      elseExpr: lowerCodegenExpr(e: elseExpr, tenv: tenv),
+      thenExpr: lowerCodegenExpr(e: thenExpr, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv)),
+      elseExpr: lowerCodegenExpr(e: elseExpr, tenv: refineCondition(e: cond, truthy: No, tenv: tenv)),
       span: span,
     ),
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: span) => {
+    EMatch(scrut: scrut, arms: pats, span: span) => {
       let scrutTy = synthExpr(e: scrut, tenv: tenv)
-      produce EMatch(
-        scrut: lowerCodegenExpr(e: scrut, tenv: tenv),
-        pats: pats,
-        // A match arm's pattern bindings are in scope in both its guard and
-        // body. Lowering with the outer environment loses nominal operator
-        // information and would emit raw arithmetic for bound ADT payloads.
-        guards: lowerCodegenMatchGuards(
-          pats: pats,
-          guards: guards,
-          scrutTy: scrutTy,
-          tenv: tenv,
-        ),
-        bodies: lowerCodegenMatchBodies(
-          pats: pats,
-          bodies: bodies,
-          scrutTy: scrutTy,
-          tenv: tenv,
-        ),
-        span: span,
-      )
+      produce EMatch(scrut: lowerCodegenExpr(e: scrut, tenv: tenv), arms: lowerCodegenMatchArms(arms: pats, scrut: scrut, scrutTy: scrutTy, tenv: tenv), span: span)
     },
     EBlock(items: items, span: span) => EBlock(
       items: lowerCodegenExprs(items: items, tenv: tenv), span: span,
@@ -1640,7 +1721,7 @@ function lowerCodegenExpr(e: Expr, tenv: TypeEnv): Expr {
       span: span,
     ),
     ELetPattern(pat: pat, value: value, span: span) => ELetPattern(
-      pat: pat,
+      pat: lowerCodegenPattern(pat: pat, ty: synthExpr(e: value, tenv: tenv), tenv: tenv),
       value: lowerCodegenExpr(e: value, tenv: tenv),
       span: span,
     ),
@@ -1652,17 +1733,10 @@ function lowerCodegenExpr(e: Expr, tenv: TypeEnv): Expr {
     EList(items: items, span: span) => EList(
       items: lowerCodegenExprs(items: items, tenv: tenv), span: span,
     ),
-    ERecord(names: names, vals: vals, span: span) => ERecord(
-      names: names,
-      vals: lowerCodegenExprs(items: vals, tenv: tenv),
-      span: span,
-    ),
-    EDict(keys: keys, vals: vals, span: span) => EDict(
-      keys: lowerCodegenExprs(items: keys, tenv: tenv),
-      vals: lowerCodegenExprs(items: vals, tenv: tenv),
-      span: span,
-    ),
-    EField(base: base, name: name, span: span) => match synthExpr(e: base, tenv: tenv) {
+    ERecord(fields: vals, span: span) => ERecord(fields: list.map(over: vals, transform: (field: NamedValue<Expr>) => NamedValue(name: field.name, value: lowerCodegenExpr(e: field.value, tenv: tenv))), span: span),
+    EDict(entries: keys, span: span) => EDict(entries: list.map(over: keys, transform: (entry: DictionaryEntry) => DictionaryEntry(key: lowerCodegenExpr(e: entry.key, tenv: tenv), value: lowerCodegenExpr(e: entry.value, tenv: tenv))), span: span),
+    EField(base: base, name: name, span: span) => {
+      let raw = match synthExpr(e: base, tenv: tenv) {
       TNamed(typeName) => if (match lookupTy(
         tenv: tenv,
         name: externCarrierKey(typeName: typeName, field: name),
@@ -1676,6 +1750,11 @@ function lowerCodegenExpr(e: Expr, tenv: TypeEnv): Expr {
       _ => EField(
         base: lowerCodegenExpr(e: base, tenv: tenv), name: name, span: span,
       ),
+      }
+      produce match knownExpressionKey(e: e, tenv: tenv) {
+        None => raw,
+        Some(key) => lowerBindingView(state: lookupBindingState(tenv: tenv, name: key), source: raw, span: span),
+      }
     },
     EOptionalField(base: base, name: name, span: span) => EOptionalField(
       base: lowerCodegenExpr(e: base, tenv: tenv), name: name, span: span,
@@ -1685,12 +1764,7 @@ function lowerCodegenExpr(e: Expr, tenv: TypeEnv): Expr {
       index: lowerCodegenExpr(e: index, tenv: tenv),
       span: span,
     ),
-    EPipe(op: op, subject: subject, stage: stage, span: span) => EPipe(
-      op: op,
-      subject: lowerCodegenExpr(e: subject, tenv: tenv),
-      stage: lowerCodegenExpr(e: stage, tenv: tenv),
-      span: span,
-    ),
+    EPipe(op: op, subject: subject, stage: stage, span: span) => lowerCodegenPipe(op: op, subject: subject, stage: stage, span: span, tenv: tenv),
     ETry(inner: inner, span: span) => ETry(
       inner: lowerCodegenExpr(e: inner, tenv: tenv), span: span,
     ),
@@ -1713,497 +1787,273 @@ function lowerCodegenExpr(e: Expr, tenv: TypeEnv): Expr {
   }
 }
 
+/// Lower a checked projection through the canonical constructor-pattern
+/// layout. Both backends consume this ordinary match and own no flow rules.
+function lowerBindingView(state: BindingState, source: Expr, span: Span): Expr {
+  return match state {
+    DirectBinding(ty: _) => source,
+    PayloadBinding(source: previous, constructor: constructor) => {
+      let name = nameRoles.payloadName(at: span.start)
+      let pattern = match ast.resolveConstructorPattern(
+        constructor: NamedValue(name: constructor.name, value: [constructor.value]),
+        fields: [ConstructorPatternField(index: 0, pattern: PBind(name: name, linear: false))],
+      ) {
+        Ok(pattern) => pattern,
+        Err(error) => panic("checked payload projection layout: " + error.message),
+      }
+      produce EMatch(scrut: lowerBindingView(state: previous, source: source, span: span), arms: [MatchArm(
+        pattern: pattern,
+        guard: None,
+        body: EVar(name: name, span: span),
+      )], span: span)
+    },
+  }
+}
+
 /// After contextual checking succeeds, specialize the heterogeneous shape into
 /// typed decoder/encoder closures. This is the only compiler bridge required
 /// by schemas: all traversal and composition in those closures is ordinary Uno.
-function lowerSchemaShapeForType(
-  e: Expr,
-  annotation: TypeExpr,
-  tenv: TypeEnv,
-): Expr {
+type SchemaFieldBinding = SchemaFieldBinding(name: String, binding: NamedValue<Expr>)
+
+/// A callable's values are evaluated in written order, then passed in its
+/// checked declaration order. Existing blocks keep this contract common to
+/// native and web emitters without a second calling convention.
+function nullaryConstructorCall(callee: Expr, tenv: TypeEnv): Pred {
+  let marker = match callee {
+    EVar(name: name, span: _) => if (hasTyBinding(tenv: tenv, name: bareConstructorAccessKey(name: name)) == Yes) {
+      produce Some(bareConstructorAccessKey(name: name))
+    } else {
+      produce match knownExpr(e: callee, tenv: tenv) { KTag(name) => Some(bareConstructorAccessKey(name: name)), _ => None }
+    },
+    EField(base: base, name: member, span: _) => match synthExpr(e: base, tenv: tenv) {
+      TModule(path) => match moduleMemberOwner(path: path, member: member, tenv: tenv) { Some(owner) => Some(constructorAccessKey(moduleAlias: owner, name: member)), None => None },
+      _ => None,
+    },
+    _ => None,
+  }
+  return match marker {
+    None => No,
+    Some(key) => if (hasTyBinding(tenv: tenv, name: key) == No) { produce No } else {
+      produce match lookupTy(tenv: tenv, name: key) {
+        TFun(params: _, ret: _) => No,
+        constructor => match synthExpr(e: callee, tenv: tenv) {
+          TFun(params: _, ret: _) => No,
+          actual => tyEq(a: constructor, b: actual),
+        },
+      }
+    },
+  }
+}
+
+function lowerCodegenCall(callee: Expr, arguments: List<LabeledValue<Expr>>, sourceArguments: List<LabeledValue<Expr>>, params: List<LabeledValue<Ty>>, span: Span, tenv: TypeEnv): Expr {
+  if (arguments == [] && nullaryConstructorCall(callee: callee, tenv: tenv) == Yes) { return callee }
+  let directCallee = match callee {
+    EVar(name: _, span: _) => Yes,
+    EField(base: base, name: _, span: _) => match synthExpr(e: base, tenv: tenv) { TModule(path: _) => Yes, _ => No },
+    _ => No,
+  }
+  // POSIX borrowed arguments retain their call-scope owner and must remain
+  // direct arguments; the borrowed-call emitter owns their evaluation.
+  if (callArgumentsBorrow(values: arguments) == Yes || params == []) {
+    return ECall(callee: callee, args: arguments, span: span)
+  }
+  let reorder = callArgumentsReordered(params: params, values: sourceArguments, used: [], index: 0)
+  if (directCallee == Yes && reorder == No) {
+    return ECall(callee: callee, args: arguments, span: span)
+  }
+  let target = if (directCallee == Yes) { produce callee } else {
+    produce EVar(name: nameRoles.callName(role: CallCallee, at: span.start), span: span)
+  }
+  let invocation = ECall(callee: target, args: canonicalCallArguments(params: params, values: sourceArguments, used: [], span: span), span: span)
+  let body = callArgumentTemporaries(values: arguments, index: 0, span: span, onto: [invocation])
+  return EBlock(items: if (directCallee == Yes) { produce body } else {
+    produce list.prepend(item: ELet(name: nameRoles.callName(role: CallCallee, at: span.start), linear: false, ty: None, value: callee, span: span), onto: body)
+  }, span: span)
+}
+
+function callArgumentsBorrow(values: List<LabeledValue<Expr>>): Pred {
+  return match values {
+    [] => No,
+    [argument, ...rest] => match argument.value {
+      EUnary(op: UBorrow, operand: _, span: _) | EExternBorrowAtBytes(storage: _, offset: _, span: _) => Yes,
+      _ => callArgumentsBorrow(values: rest),
+    },
+  }
+}
+
+function callArgumentsReordered(params: List<LabeledValue<Ty>>, values: List<LabeledValue<Expr>>, used: List<Int>, index: Int): Pred {
+  return match params {
+    [] => No,
+    [parameter, ...rest] => match findCallArg(expected: parameter.label, vals: values, used: used, index: 0) {
+      None => panic("checked call parameter has no argument during lowering"),
+      Some(found) => found.index != index ? Yes : callArgumentsReordered(params: rest, values: values, used: list.prepend(item: found.index, onto: used), index: advanceCallIndex(index: index)),
+    },
+  }
+}
+
+function canonicalCallArguments(params: List<LabeledValue<Ty>>, values: List<LabeledValue<Expr>>, used: List<Int>, span: Span): List<LabeledValue<Expr>> {
+  return match params {
+    [] => [],
+    [parameter, ...rest] => match findCallArg(expected: parameter.label, vals: values, used: used, index: 0) {
+      None => panic("checked call parameter has no argument during lowering"),
+      Some(found) => list.prepend(item: LabeledValue(label: parameter.label, value: EVar(name: nameRoles.callName(role: CallArgument(index: found.index), at: span.start), span: span)), onto: canonicalCallArguments(params: rest, values: values, used: list.prepend(item: found.index, onto: used), span: span)),
+    },
+  }
+}
+
+function callArgumentTemporaries(values: List<LabeledValue<Expr>>, index: Int, span: Span, onto: List<Expr>): List<Expr> {
+  return match values {
+    [] => onto,
+    [argument, ...rest] => list.prepend(item: ELet(name: nameRoles.callName(role: CallArgument(index: index), at: span.start), linear: false, ty: None, value: argument.value, span: span), onto: callArgumentTemporaries(values: rest, index: advanceCallIndex(index: index), span: span, onto: onto)),
+  }
+}
+
+function lowerCodegenPipe(op: PipeOp, subject: Expr, stage: Expr, span: Span, tenv: TypeEnv): Expr {
+  let subjectType = synthExpr(e: subject, tenv: tenv)
+  let subjectName = nameRoles.callName(role: CallSubject, at: span.start)
+  let inputType = match op {
+    PipeNormal => subjectType,
+    PipeOptional => match subjectType { TOption(item) => item, _ => panic("checked optional pipe must have an Option subject") },
+  }
+  let environment = bindTy(tenv: tenv, name: subjectName, ty: inputType)
+  let callee = match stage { ECall(callee: value, args: _, span: _) => value, _ => stage }
+  let written = match stage { ECall(callee: _, args: values, span: _) => values, _ => [] }
+  let signature = synthPipeCallee(callee: callee, subjectTy: inputType, vals: written, tenv: tenv)
+  let label = match signature {
+    TFun(params: [first, ..._], ret: _) => first.label,
+    _ => panic("checked pipe stage must have a callable input protocol"),
+  }
+  let arguments = list.prepend(item: LabeledValue(label: label, value: EVar(name: subjectName, span: span)), onto: written)
+  let invocation = lowerCodegenExpr(e: ECall(callee: callee, args: arguments, span: span), tenv: environment)
+  return match op {
+    PipeNormal => EBlock(items: [ELet(name: subjectName, linear: false, ty: None, value: lowerCodegenExpr(e: subject, tenv: tenv), span: span), invocation], span: span),
+    PipeOptional => {
+      let result = match signature {
+        TFun(params: _, ret: TOption(_)) => invocation,
+        TFun(params: _, ret: THole) => panic("checked optional pipe must have a resolved return type"),
+        TFun(params: _, ret: _) => ECall(callee: EVar(name: "Some", span: span), args: [LabeledValue(label: None, value: invocation)], span: span),
+        _ => panic("checked optional pipe stage lost its callable protocol"),
+      }
+      let pattern = PCtor(name: "Some", args: [LabeledValue(label: None, value: PBind(name: subjectName, linear: false))])
+      produce EMatch(scrut: lowerCodegenExpr(e: subject, tenv: tenv), arms: [
+        MatchArm(pattern: lowerCodegenPattern(pat: PCtor(name: "None", args: []), ty: subjectType, tenv: tenv), guard: None, body: EVar(name: "None", span: span)),
+        MatchArm(pattern: lowerCodegenPattern(pat: pattern, ty: subjectType, tenv: tenv), guard: None, body: result),
+      ], span: span)
+    },
+  }
+}
+
+function lowerCodegenCallArguments(values: List<LabeledValue<Expr>>, allValues: List<LabeledValue<Expr>>, params: List<LabeledValue<Ty>>, index: Int, tenv: TypeEnv): List<LabeledValue<Expr>> {
+  return match values {
+    [] => [],
+    [argument, ...rest] => {
+      let value = match argument.value {
+        ELambda(params: lambdaParams, body: body, span: span) => ELambda(params: lambdaParams, body: lowerCodegenExpr(e: body, tenv: bindParamTysExpected(params: lambdaParams, expected: callArgumentType(params: params, values: allValues, used: [], index: index), tenv: tenv)), span: span),
+        value => lowerCodegenExpr(e: value, tenv: tenv),
+      }
+      produce list.prepend(item: LabeledValue(label: argument.label, value: value), onto: lowerCodegenCallArguments(values: rest, allValues: allValues, params: params, index: advanceCallIndex(index: index), tenv: tenv))
+    },
+  }
+}
+
+function lowerSchemaShapeForType(e: Expr, annotation: TypeExpr, tenv: TypeEnv): Expr {
   let target = schemaItemType(schema: teToTyInEnv(te: annotation, tenv: tenv))
   let shape = nominalShapeSchema(ty: target, tenv: tenv)
-  return match e {
-    ECall(
-      callee: EField(base: base, name: "shape", span: fieldSpan),
-      argLabels: _,
-      argVals: vals,
-      span: span,
-    ) => if (isModuleMember(
-      callee: EField(base: base, name: "shape", span: fieldSpan),
-      modulePath: "uno:schema",
-      member: "shape",
-      tenv: tenv,
-    ) == Yes) {
+  // `fields |> schema.shape` is the written call `schema.shape(fields)` (§5.1).
+  let written = match e {
+    EPipe(op: PipeNormal, subject: subject, stage: EField(base: base, name: "shape", span: fieldSpan), span: span) => ECall(callee: EField(base: base, name: "shape", span: fieldSpan), args: [LabeledValue(label: None, value: subject)], span: span),
+    _ => e,
+  }
+  return match written {
+    ECall(callee: EField(base: base, name: "shape", span: fieldSpan), args: arguments, span: span) => if (isModuleMember(callee: EField(base: base, name: "shape", span: fieldSpan), modulePath: "uno:schema", member: "shape", tenv: tenv) == Yes) {
       produce match shape {
-        TRecord(names: wantedNames, fields: _) => match firstValue(values: vals) {
-          Some(fieldsValue) => match fieldsValue {
-            ERecord(names: actualNames, vals: actualValues, span: _) => {
-              let orderedFields = lowerSchemaFieldsInOrder(
-                wantedNames: wantedNames,
-                actualNames: actualNames,
-                actualValues: actualValues,
-                tenv: tenv,
-              )
-              let fieldBindings = schemaCompilerNames(
-                names: wantedNames,
-                prefix: "unoSchemaField" + util.intToString(n: span.start) + "At",
-                index: 0,
-              )
-              produce EBlock(
-                items: schemaFieldLets(
-                  names: fieldBindings,
-                  values: orderedFields,
-                  span: span,
-                  onto: [ECall(
-                    callee: EField(base: base, name: "Schema", span: fieldSpan),
-                    argLabels: ["decoder", "encoder"],
-                    argVals: [
-                      schemaShapeDecoder(
-                        base: base,
-                        target: target,
-                        fieldNames: wantedNames,
-                        fieldBindings: fieldBindings,
-                        span: span,
-                      ),
-                      schemaShapeEncoder(
-                        base: base,
-                        targetType: schemaItemTypeExpr(schema: annotation),
-                        fieldNames: wantedNames,
-                        fieldBindings: fieldBindings,
-                        span: span,
-                      ),
-                    ],
-                    span: span,
-                  )],
-                ),
-                span: span,
-              )
-            },
-            _ => lowerCodegenExpr(e: e, tenv: tenv),
+        TRecord(fields: wanted) => match firstValue(values: arguments) {
+          Some(ERecord(fields: actual, span: _)) => {
+            let fields = lowerSchemaFieldsInOrder(wanted: wanted, actual: actual, tenv: tenv, span: span, index: 0)
+            produce EBlock(items: schemaFieldLets(fields: fields, span: span, onto: [schemaModuleCall(base: base, name: "compilerShapeSchema", values: [LabeledValue(label: Some("decoder"), value: schemaShapeDecoder(base: base, target: target, fields: fields, span: span)), LabeledValue(label: Some("encoder"), value: schemaShapeEncoder(base: base, targetType: schemaItemTypeExpr(schema: annotation), fields: fields, span: span))], span: fieldSpan)]), span: span)
           },
-          None => lowerCodegenExpr(e: e, tenv: tenv),
+          _ => lowerCodegenExpr(e: e, tenv: tenv),
         },
         _ => lowerCodegenExpr(e: e, tenv: tenv),
       }
-    } else {
-      produce lowerCodegenExpr(e: e, tenv: tenv)
-    },
+    } else { produce lowerCodegenExpr(e: e, tenv: tenv) },
     _ => lowerCodegenExpr(e: e, tenv: tenv),
   }
 }
-
 function schemaItemTypeExpr(schema: TypeExpr): TypeExpr {
-  return match schema {
-    TENamed(name: _, args: [item], linear: _) => item,
-    _ => TEHole,
-  }
+  return match schema { TENamed(name: _, args: [item], linear: _) => item, _ => TEHole }
 }
-
-function schemaCompilerNames(
-  names: List<String>,
-  prefix: String,
-  index: Int,
-): List<String> {
-  return match names {
+function lowerSchemaFieldsInOrder(wanted: List<NamedValue<Ty>>, actual: List<NamedValue<Expr>>, tenv: TypeEnv, span: Span, index: Int): List<SchemaFieldBinding> {
+  return match wanted {
     [] => [],
-    [_, ...rest] => list.prepend(
-      item: prefix + util.intToString(n: index),
-      onto: schemaCompilerNames(
-        names: rest,
-        prefix: prefix,
-        index: match index + 1 {
-          Ok(next) => next,
-          Err(_) => panic("schema lowering field index overflow"),
-        },
-      ),
-    ),
-  }
-}
-
-function schemaFieldLets(
-  names: List<String>,
-  values: List<Expr>,
-  span: Span,
-  onto: List<Expr>,
-): List<Expr> {
-  return match names {
-    [] => onto,
-    [name, ...nameRest] => match values {
-      [] => onto,
-      [value, ...valueRest] => list.prepend(
-        item: ELet(name: name, linear: false, ty: None, value: value, span: span),
-        onto: schemaFieldLets(
-          names: nameRest,
-          values: valueRest,
-          span: span,
-          onto: onto,
-        ),
-      ),
+    [field, ...rest] => {
+      let value = match findRecordValue(wanted: field.name, fields: actual) { Some(found) => found, None => panic("checked schema field is missing during lowering: " + field.name) }
+      let name = nameRoles.schemaName(role: SchemaField(index: index), at: span.start)
+      produce list.prepend(item: SchemaFieldBinding(name: field.name, binding: NamedValue(name: name, value: lowerCodegenExpr(e: value, tenv: tenv))), onto: lowerSchemaFieldsInOrder(wanted: rest, actual: actual, tenv: tenv, span: span, index: advanceCallIndex(index: index)))
     },
   }
 }
-
-function schemaModuleCall(
-  base: Expr,
-  name: String,
-  labels: List<String>,
-  values: List<Expr>,
-  span: Span,
-): Expr {
-  return ECall(
-    callee: EField(base: base, name: name, span: span),
-    argLabels: labels,
-    argVals: values,
-    span: span,
-  )
-}
-
-function schemaShapeDecoder(
-  base: Expr,
-  target: Ty,
-  fieldNames: List<String>,
-  fieldBindings: List<String>,
-  span: Span,
-): Expr {
-  let inputName = "unoSchemaInput" + util.intToString(n: span.start)
-  let depthName = "unoSchemaDepth" + util.intToString(n: span.start)
-  let membersName = "unoSchemaMembers" + util.intToString(n: span.start)
-  let decodedNames = schemaCompilerNames(
-    names: fieldNames,
-    prefix: "unoSchemaDecoded" + util.intToString(n: span.start) + "At",
-    index: 0,
-  )
-  let members = ELet(
-    name: membersName,
-    linear: false,
-    ty: None,
-    value: ETry(
-      inner: schemaModuleCall(
-        base: base,
-        name: "compilerShapeMembers",
-        labels: ["value", "allowed"],
-        values: [
-          EVar(name: inputName, span: span),
-          schemaStringList(values: fieldNames, span: span),
-        ],
-        span: span,
-      ),
-      span: span,
-    ),
-    span: span,
-  )
-  let finish = ECall(
-    callee: EVar(name: "Ok", span: span),
-    argLabels: [""],
-    argVals: [ECall(
-      callee: EVar(name: nominalTySourceName(ty: target), span: span),
-      argLabels: fieldNames,
-      argVals: schemaVars(names: decodedNames, span: span),
-      span: span,
-    )],
-    span: span,
-  )
-  return ELambda(
-    params: [
-      Param(name: inputName, ty: TEHole, span: span),
-      Param(name: depthName, ty: TENamed(name: "Int", args: [], linear: false), span: span),
-    ],
-    body: EBlock(
-      items: list.prepend(
-        item: members,
-        onto: schemaDecodeFieldLets(
-          base: base,
-          membersName: membersName,
-          fieldNames: fieldNames,
-          fieldBindings: fieldBindings,
-          decodedNames: decodedNames,
-          depthName: depthName,
-          span: span,
-          onto: [finish],
-        ),
-      ),
-      span: span,
-    ),
-    span: span,
-  )
-}
-
-function schemaDecodeFieldLets(
-  base: Expr,
-  membersName: String,
-  fieldNames: List<String>,
-  fieldBindings: List<String>,
-  decodedNames: List<String>,
-  depthName: String,
-  span: Span,
-  onto: List<Expr>,
-): List<Expr> {
-  return match fieldNames {
+function schemaFieldLets(fields: List<SchemaFieldBinding>, span: Span, onto: List<Expr>): List<Expr> {
+  return match fields {
     [] => onto,
-    [fieldName, ...fieldRest] => match fieldBindings {
-      [] => onto,
-      [fieldBinding, ...bindingRest] => match decodedNames {
-        [] => onto,
-        [decodedName, ...decodedRest] => list.prepend(
-          item: ELet(
-            name: decodedName,
-            linear: false,
-            ty: None,
-            value: ETry(
-              inner: schemaModuleCall(
-                base: base,
-                name: "compilerShapeDecodeField",
-                labels: ["members", "key", "using", "depth"],
-                values: [
-                  EVar(name: membersName, span: span),
-                  EStr(value: fieldName, span: span),
-                  EVar(name: fieldBinding, span: span),
-                  EVar(name: depthName, span: span),
-                ],
-                span: span,
-              ),
-              span: span,
-            ),
-            span: span,
-          ),
-          onto: schemaDecodeFieldLets(
-            base: base,
-            membersName: membersName,
-            fieldNames: fieldRest,
-            fieldBindings: bindingRest,
-            decodedNames: decodedRest,
-            depthName: depthName,
-            span: span,
-            onto: onto,
-          ),
-        ),
-      },
-    },
+    [field, ...rest] => list.prepend(item: ELet(name: field.binding.name, linear: false, ty: None, value: field.binding.value, span: span), onto: schemaFieldLets(fields: rest, span: span, onto: onto)),
   }
 }
-
-function schemaShapeEncoder(
-  base: Expr,
-  targetType: TypeExpr,
-  fieldNames: List<String>,
-  fieldBindings: List<String>,
-  span: Span,
-): Expr {
+function schemaModuleCall(base: Expr, name: String, values: List<LabeledValue<Expr>>, span: Span): Expr {
+  return ECall(callee: EField(base: base, name: name, span: span), args: values, span: span)
+}
+function schemaShapeDecoder(base: Expr, target: Ty, fields: List<SchemaFieldBinding>, span: Span): Expr {
+  let inputName = nameRoles.schemaName(role: SchemaInput, at: span.start)
+  let depthName = nameRoles.schemaName(role: SchemaDepth, at: span.start)
+  let membersName = nameRoles.schemaName(role: SchemaMembers, at: span.start)
+  let members = ELet(name: membersName, linear: false, ty: None, value: ETry(inner: schemaModuleCall(base: base, name: "compilerShapeMembers", values: [LabeledValue(label: Some("value"), value: EVar(name: inputName, span: span)), LabeledValue(label: Some("allowed"), value: EList(items: list.map(over: fields, transform: (field: SchemaFieldBinding) => EStr(value: field.name, span: span)), span: span))], span: span), span: span), span: span)
+  let finish = ECall(callee: EVar(name: "Ok", span: span), args: [LabeledValue(label: None, value: ECall(callee: EVar(name: nominalTySourceName(ty: target), span: span), args: list.map(over: fields, transform: (field: SchemaFieldBinding) => LabeledValue(label: Some(field.name), value: EVar(name: field.binding.name + "Decoded", span: span))), span: span))], span: span)
+  return ELambda(params: [Param(name: inputName, ty: TEHole, span: span), Param(name: depthName, ty: TENamed(name: "Int", args: [], linear: false), span: span)], body: EBlock(items: list.prepend(item: members, onto: schemaDecodeFieldLets(base: base, membersName: membersName, fields: fields, depthName: depthName, span: span, onto: [finish])), span: span), span: span)
+}
+function schemaDecodeFieldLets(base: Expr, membersName: String, fields: List<SchemaFieldBinding>, depthName: String, span: Span, onto: List<Expr>): List<Expr> {
+  return match fields {
+    [] => onto,
+    [field, ...rest] => list.prepend(item: ELet(name: field.binding.name + "Decoded", linear: false, ty: None, value: ETry(inner: schemaModuleCall(base: base, name: "compilerShapeDecodeField", values: [LabeledValue(label: Some("members"), value: EVar(name: membersName, span: span)), LabeledValue(label: Some("key"), value: EStr(value: field.name, span: span)), LabeledValue(label: Some("using"), value: EVar(name: field.binding.name, span: span)), LabeledValue(label: Some("depth"), value: EVar(name: depthName, span: span))], span: span), span: span), span: span), onto: schemaDecodeFieldLets(base: base, membersName: membersName, fields: rest, depthName: depthName, span: span, onto: onto)),
+  }
+}
+function schemaShapeEncoder(base: Expr, targetType: TypeExpr, fields: List<SchemaFieldBinding>, span: Span): Expr {
   let valueName = "unoSchemaValue" + util.intToString(n: span.start)
-  let depthName = "unoSchemaDepth" + util.intToString(n: span.start)
-  let entryNames = schemaCompilerNames(
-    names: list.prepend(item: "", onto: fieldNames),
-    prefix: "unoSchemaEntries" + util.intToString(n: span.start) + "At",
-    index: 0,
-  )
-  return ELambda(
-    params: [
-      Param(name: valueName, ty: targetType, span: span),
-      Param(name: depthName, ty: TENamed(name: "Int", args: [], linear: false), span: span),
-    ],
-    body: EBlock(
-      items: schemaEncoderItems(
-        base: base,
-        valueName: valueName,
-        fieldNames: fieldNames,
-        fieldBindings: fieldBindings,
-        entryNames: entryNames,
-        depthName: depthName,
-        span: span,
-      ),
-      span: span,
-    ),
-    span: span,
-  )
+  let depthName = nameRoles.schemaName(role: SchemaDepth, at: span.start)
+  let first = nameRoles.schemaName(role: SchemaEntries, at: span.start)
+  return ELambda(params: [Param(name: valueName, ty: targetType, span: span), Param(name: depthName, ty: TENamed(name: "Int", args: [], linear: false), span: span)], body: EBlock(items: list.prepend(item: ELet(name: first, linear: false, ty: None, value: EList(items: [], span: span), span: span), onto: schemaEncodeFieldLets(base: base, valueName: valueName, fields: fields, previousName: first, depthName: depthName, span: span)), span: span), span: span)
 }
-
-function schemaEncoderItems(
-  base: Expr,
-  valueName: String,
-  fieldNames: List<String>,
-  fieldBindings: List<String>,
-  entryNames: List<String>,
-  depthName: String,
-  span: Span,
-): List<Expr> {
-  return match entryNames {
-    [] => [],
-    [first, ...restEntries] => list.prepend(
-      item: ELet(
-        name: first,
-        linear: false,
-        ty: None,
-        value: EList(items: [], span: span),
-        span: span,
-      ),
-      onto: schemaEncodeFieldLets(
-        base: base,
-        valueName: valueName,
-        fieldNames: fieldNames,
-        fieldBindings: fieldBindings,
-        previousName: first,
-        remainingEntryNames: restEntries,
-        depthName: depthName,
-        span: span,
-      ),
-    ),
-  }
-}
-
-function schemaEncodeFieldLets(
-  base: Expr,
-  valueName: String,
-  fieldNames: List<String>,
-  fieldBindings: List<String>,
-  previousName: String,
-  remainingEntryNames: List<String>,
-  depthName: String,
-  span: Span,
-): List<Expr> {
-  return match fieldNames {
-    [] => [schemaModuleCall(
-      base: base,
-      name: "compilerShapeObject",
-      labels: ["reversedEntries"],
-      values: [EVar(name: previousName, span: span)],
-      span: span,
-    )],
-    [fieldName, ...fieldRest] => match fieldBindings {
-      [] => [],
-      [fieldBinding, ...bindingRest] => match remainingEntryNames {
-        [] => [],
-        [nextName, ...entryRest] => list.prepend(
-          item: ELet(
-            name: nextName,
-            linear: false,
-            ty: None,
-            value: ETry(
-              inner: schemaModuleCall(
-                base: base,
-                name: "compilerShapeEncodeField",
-                labels: ["entries", "key", "value", "using", "depth"],
-                values: [
-                  EVar(name: previousName, span: span),
-                  EStr(value: fieldName, span: span),
-                  EField(
-                    base: EVar(name: valueName, span: span),
-                    name: fieldName,
-                    span: span,
-                  ),
-                  EVar(name: fieldBinding, span: span),
-                  EVar(name: depthName, span: span),
-                ],
-                span: span,
-              ),
-              span: span,
-            ),
-            span: span,
-          ),
-          onto: schemaEncodeFieldLets(
-            base: base,
-            valueName: valueName,
-            fieldNames: fieldRest,
-            fieldBindings: bindingRest,
-            previousName: nextName,
-            remainingEntryNames: entryRest,
-            depthName: depthName,
-            span: span,
-          ),
-        ),
-      },
+function schemaEncodeFieldLets(base: Expr, valueName: String, fields: List<SchemaFieldBinding>, previousName: String, depthName: String, span: Span): List<Expr> {
+  return match fields {
+    [] => [schemaModuleCall(base: base, name: "compilerShapeObject", values: [LabeledValue(label: Some("reversedEntries"), value: EVar(name: previousName, span: span))], span: span)],
+    [field, ...rest] => {
+      let nextName = field.binding.name + "Encoded"
+      produce list.prepend(item: ELet(name: nextName, linear: false, ty: None, value: ETry(inner: schemaModuleCall(base: base, name: "compilerShapeEncodeField", values: [LabeledValue(label: Some("entries"), value: EVar(name: previousName, span: span)), LabeledValue(label: Some("key"), value: EStr(value: field.name, span: span)), LabeledValue(label: Some("value"), value: EField(base: EVar(name: valueName, span: span), name: field.name, span: span)), LabeledValue(label: Some("using"), value: EVar(name: field.binding.name, span: span)), LabeledValue(label: Some("depth"), value: EVar(name: depthName, span: span))], span: span), span: span), span: span), onto: schemaEncodeFieldLets(base: base, valueName: valueName, fields: rest, previousName: nextName, depthName: depthName, span: span))
     },
   }
 }
-
-function schemaStringList(values: List<String>, span: Span): Expr {
-  return EList(items: schemaStrings(values: values, span: span), span: span)
-}
-
-function schemaStrings(values: List<String>, span: Span): List<Expr> {
-  return match values {
-    [] => [],
-    [value, ...rest] => list.prepend(
-      item: EStr(value: value, span: span),
-      onto: schemaStrings(values: rest, span: span),
-    ),
-  }
-}
-
-function schemaVars(names: List<String>, span: Span): List<Expr> {
-  return match names {
-    [] => [],
-    [name, ...rest] => list.prepend(
-      item: EVar(name: name, span: span),
-      onto: schemaVars(names: rest, span: span),
-    ),
-  }
-}
-
 function nominalTySourceName(ty: Ty): String {
-  return match ty {
-    TNamed(name) => nominalSourceName(name: name),
-    TApplied(name: name, args: _) => nominalSourceName(name: name),
-    _ => "",
-  }
+  return match ty { TNamed(name) => nominalSourceName(name: name), TApplied(name: name, args: _) => nominalSourceName(name: name), _ => panic("checked schema target must be nominal") }
 }
 
-function lowerSchemaFieldsInOrder(
-  wantedNames: List<String>,
-  actualNames: List<String>,
-  actualValues: List<Expr>,
-  tenv: TypeEnv,
-): List<Expr> {
-  return match wantedNames {
-    [] => [],
-    [name, ...rest] => match findRecordValue(
-      wanted: name,
-      names: actualNames,
-      values: actualValues,
-    ) {
-      Some(value) => list.prepend(
-        item: lowerCodegenExpr(e: value, tenv: tenv),
-        onto: lowerSchemaFieldsInOrder(
-          wantedNames: rest,
-          actualNames: actualNames,
-          actualValues: actualValues,
-          tenv: tenv,
-        ),
-      ),
-      None => lowerSchemaFieldsInOrder(
-        wantedNames: rest,
-        actualNames: actualNames,
-        actualValues: actualValues,
-        tenv: tenv,
-      ),
-    },
-  }
-}
-
-function lowerTemplateHoles(holes: List<Expr>, tenv: TypeEnv): List<Expr> {
+function lowerTemplateHoles(holes: List<TemplateInterpolation>, tenv: TypeEnv): List<TemplateInterpolation> {
   return match holes {
     [] => [],
-    [hole, ...rest] => {
+    [TemplateInterpolation(hole, following), ...rest] => {
       let holeTy = synthExpr(e: hole, tenv: tenv)
       let lowered = lowerCodegenExpr(e: hole, tenv: tenv)
       let converted = match lookupTy(
         tenv: tenv,
         name: unaryProtocolKey(method: "toString", subject: holeTy),
       ) {
-        TFun(labels: _, params: _, ret: TStr) => ECall(
-          callee: protocolCallee(
+        TFun(params: _, ret: TStr) => ECall(callee: protocolCallee(
             name: unaryProtocolKey(method: "toString", subject: holeTy),
             span: exprSpan(e: hole),
             tenv: tenv,
-          ),
-          argLabels: ["of"],
-          argVals: [lowered],
-          span: exprSpan(e: hole),
-        ),
+          ), args: [LabeledValue(label: Some("of"), value: lowered)], span: exprSpan(e: hole)),
         _ => lowered,
       }
       produce list.prepend(
-        item: converted,
+        item: TemplateInterpolation(value: converted, followingText: following),
         onto: lowerTemplateHoles(holes: rest, tenv: tenv),
       )
     },
@@ -2214,19 +2064,8 @@ function lowerTemplateHoles(holes: List<Expr>, tenv: TypeEnv): List<Expr> {
 /// as operator/template/truthiness sugar. Protocol declarations are emitted
 /// under signature-stable private names, so leaving `add(...)` or
 /// `module.add(...)` untouched would call a surface name that does not exist.
-function lowerCodegenCallCallee(
-  callee: Expr,
-  labels: List<String>,
-  vals: List<Expr>,
-  span: Span,
-  tenv: TypeEnv,
-): Expr {
-  let selected = synthCallCallee(
-    callee: callee,
-    labels: labels,
-    vals: vals,
-    tenv: tenv,
-  )
+function lowerCodegenCallCallee(callee: Expr, vals: List<LabeledValue<Expr>>, span: Span, tenv: TypeEnv): Expr {
+  let selected = synthCallCallee(callee: callee, vals: vals, tenv: tenv)
   let sourceName = match callee {
     EVar(name: name, span: _) => name,
     EField(base: EVar(name: _, span: _), name: name, span: _) => name,
@@ -2244,13 +2083,13 @@ function directProtocolTarget(
   tenv: TypeEnv,
 ): Option<String> {
   return match selected {
-    TFun(labels: _, params: [subject], ret: _) => if (isUnaryProtocolName(name: name) == Yes
+    TFun(params: [LabeledValue(_, subject)], ret: _) => if (isUnaryProtocolName(name: name) == Yes
       && unaryProtocolSubject(name: name, subject: subject, tenv: tenv) == Yes) {
       produce Some(unaryProtocolKey(method: name, subject: subject))
     } else {
       produce None
     },
-    TFun(labels: _, params: [left, right], ret: _) => if (isOperatorMethodName(name: name) == Yes
+    TFun(params: [LabeledValue(_, left), LabeledValue(_, right)], ret: _) => if (isOperatorMethodName(name: name) == Yes
       && eitherNominalOperatorType(left: left, right: right, tenv: tenv) == Yes) {
       produce Some(operatorTypeKey(method: name, left: left, right: right))
     } else {
@@ -2281,16 +2120,11 @@ function lowerTruthiness(e: Expr, tenv: TypeEnv): Expr {
     tenv: tenv,
     name: unaryProtocolKey(method: "toBool", subject: found),
   ) {
-    TFun(labels: _, params: _, ret: TBool) => ECall(
-      callee: protocolCallee(
+    TFun(params: _, ret: TBool) => ECall(callee: protocolCallee(
         name: unaryProtocolKey(method: "toBool", subject: found),
         span: exprSpan(e: e),
         tenv: tenv,
-      ),
-      argLabels: ["of"],
-      argVals: [lowered],
-      span: exprSpan(e: e),
-    ),
+      ), args: [LabeledValue(label: Some("of"), value: lowered)], span: exprSpan(e: e)),
     _ => lowered,
   }
 }
@@ -2327,16 +2161,11 @@ function lowerCodegenUnary(op: UnaOp, operand: Expr, span: Span, tenv: TypeEnv):
       tenv: tenv,
       name: unaryProtocolKey(method: "neg", subject: found),
     ) {
-      TFun(labels: _, params: _, ret: _) => ECall(
-        callee: protocolCallee(
+      TFun(params: _, ret: _) => ECall(callee: protocolCallee(
           name: unaryProtocolKey(method: "neg", subject: found),
           span: span,
           tenv: tenv,
-        ),
-        argLabels: ["of"],
-        argVals: [lowerCodegenExpr(e: operand, tenv: tenv)],
-        span: span,
-      ),
+        ), args: [LabeledValue(label: Some("of"), value: lowerCodegenExpr(e: operand, tenv: tenv))], span: span),
       _ => EUnary(
         op: op,
         operand: lowerCodegenExpr(e: operand, tenv: tenv),
@@ -2353,32 +2182,28 @@ function lowerCodegenBinary(
   span: Span,
   tenv: TypeEnv,
 ): Expr {
+  let rightTenv = shortCircuitRightTypeEnv(op: op, left: left, tenv: tenv)
   let loweredLeft = if (op == OpAnd || op == OpOr) {
     produce lowerTruthiness(e: left, tenv: tenv)
   } else {
     produce lowerCodegenExpr(e: left, tenv: tenv)
   }
   let loweredRight = if (op == OpAnd || op == OpOr) {
-    produce lowerTruthiness(e: right, tenv: tenv)
+    produce lowerTruthiness(e: right, tenv: rightTenv)
   } else {
-    produce lowerCodegenExpr(e: right, tenv: tenv)
+    produce lowerCodegenExpr(e: right, tenv: rightTenv)
   }
   let leftTy = synthExpr(e: left, tenv: tenv)
-  let rightTy = synthExpr(e: right, tenv: tenv)
+  let rightTy = synthExpr(e: right, tenv: rightTenv)
   return match lookupOperatorType(op: op, left: leftTy, right: rightTy, tenv: tenv) {
-    TFun(labels: _, params: _, ret: _) => match binaryMethodName(op: op) {
+    TFun(params: _, ret: _) => match binaryMethodName(op: op) {
       None => EBinary(op: op, left: loweredLeft, right: loweredRight, span: span),
       Some(method) => {
-        let call = ECall(
-          callee: protocolCallee(
+        let call = ECall(callee: protocolCallee(
             name: operatorTypeKey(method: method, left: leftTy, right: rightTy),
             span: span,
             tenv: tenv,
-          ),
-          argLabels: ["left", "right"],
-          argVals: [loweredLeft, loweredRight],
-          span: span,
-        )
+          ), args: [LabeledValue(label: Some("left"), value: loweredLeft), LabeledValue(label: Some("right"), value: loweredRight)], span: span)
         produce if (op == OpNe) {
           produce EUnary(op: UNot, operand: call, span: span)
         } else {
@@ -2405,60 +2230,11 @@ function protocolCallee(name: String, span: Span, tenv: TypeEnv): Expr {
   }
 }
 
-function lowerCodegenMatchGuards(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  scrutTy: Ty,
-  tenv: TypeEnv,
-): List<Option<Expr>> {
-  return match pats {
-    [] => [],
-    [pat, ...patRest] => match guards {
-      [] => [],
-      [guard, ...guardRest] => {
-        let armTenv = bindPatternTy(pat: pat, ty: scrutTy, tenv: tenv)
-        produce list.prepend(
-          item: match guard {
-            None => None,
-            Some(condition) => Some(lowerTruthiness(e: condition, tenv: armTenv)),
-          },
-          onto: lowerCodegenMatchGuards(
-            pats: patRest,
-            guards: guardRest,
-            scrutTy: scrutTy,
-            tenv: tenv,
-          ),
-        )
-      },
-    },
-  }
-}
 
-function lowerCodegenMatchBodies(
-  pats: List<Pattern>,
-  bodies: List<Expr>,
-  scrutTy: Ty,
-  tenv: TypeEnv,
-): List<Expr> {
-  return match pats {
-    [] => [],
-    [pat, ...patRest] => match bodies {
-      [] => [],
-      [body, ...bodyRest] => list.prepend(
-        item: lowerCodegenExpr(
-          e: body,
-          tenv: bindPatternTy(pat: pat, ty: scrutTy, tenv: tenv),
-        ),
-        onto: lowerCodegenMatchBodies(
-          pats: patRest,
-          bodies: bodyRest,
-          scrutTy: scrutTy,
-          tenv: tenv,
-        ),
-      ),
-    },
-  }
-}
+
+
+
+
 
 function importedFunctionKey(moduleAlias: String, name: String): String {
   return "__uno_imported_function_" + moduleAlias + "_" + name
@@ -2503,6 +2279,25 @@ function importedModuleOwnsType(
   }
 }
 
+/// Map an imported lowered protocol target back to its declared export using
+/// the same signature keys as protocol binding. Runtime implementations expose
+/// that source export; source implementations expose the lowered target.
+export function importedProtocolSourceName(home: String, target: String, functions: List<ImportedFunction>): Option<String> {
+  return match functions {
+    [] => None,
+    [fn, ...rest] => {
+      let selected = if (fn.protocolModuleAlias == home) {
+        produce match list.map(over: fn.params, transform: (parameter: LabeledValue<TypeExpr>) => teToTyWithGenerics(te: parameter.value, generics: fn.generics)) {
+          [subject] => isUnaryProtocolName(name: fn.name) == Yes && unaryProtocolKey(method: fn.name, subject: subject) == target,
+          [left, right] => isOperatorMethodName(name: fn.name) == Yes && operatorTypeKey(method: fn.name, left: left, right: right) == target,
+          _ => false,
+        }
+      } else { produce false }
+      produce selected ? Some(fn.name) : importedProtocolSourceName(home: home, target: target, functions: rest)
+    },
+  }
+}
+
 function importedOwnedTypes(functions: List<ImportedFunction>): List<ImportedOwnedType> {
   return match functions {
     [] => [],
@@ -2542,17 +2337,17 @@ function importedExternOwnedTypes(
 
 function bindImportedFunctions(
   functions: List<ImportedFunction>,
+  subsets: List<ImportedSubset>,
   externTypes: List<ImportedExternType>,
   tenv: TypeEnv,
 ): TypeEnv {
-  return bindImportedFunctionsGo(
+  let ownedTypes = importedExternOwnedTypes(types: externTypes, acc: importedSubsetOwnedTypes(subsets: subsets, onto: importedOwnedTypes(functions: functions)))
+  let bound = bindImportedFunctionsGo(
     functions: functions,
-    ownedTypes: importedExternOwnedTypes(
-      types: externTypes,
-      acc: importedOwnedTypes(functions: functions),
-    ),
+    ownedTypes: ownedTypes,
     tenv: tenv,
   )
+  return bindImportedShapeSchemas(functions: functions, allFunctions: functions, tenv: bound)
 }
 
 function bindImportedFunctionsGo(
@@ -2563,22 +2358,13 @@ function bindImportedFunctionsGo(
   return match functions {
     [] => tenv,
     [fn, ...rest] => {
-      let fnTy = TFun(
-        labels: paramLabels(params: fn.params),
-        params: importedParamTypes(
-          params: fn.params,
-          generics: fn.generics,
-          ownedTypes: ownedTypes,
-          moduleIdentity: fn.moduleIdentity,
-        ),
-        ret: importedTypeExprToTy(
+      let fnTy = TFun(params: list.map(over: (fn.params), transform: (param: LabeledValue<TypeExpr>) => LabeledValue(label: param.label, value: importedTypeExprToTy(te: param.value, generics: (fn.generics), ownedTypes: (ownedTypes), moduleIdentity: (fn.moduleIdentity)))), ret: importedTypeExprToTy(
           te: fn.ret,
           generics: fn.generics,
           ownedTypes: ownedTypes,
           moduleIdentity: fn.moduleIdentity,
-        ),
-      )
-      let memberTy = if (fn.isValue) {
+        ))
+      let memberTy = if (fn.isValue || (fn.isConstructor && fn.params == [])) {
         produce importedTypeExprToTy(
           te: fn.ret,
           generics: fn.generics,
@@ -2589,7 +2375,7 @@ function bindImportedFunctionsGo(
         produce fnTy
       }
       let base = bindTy(
-        tenv: tenv,
+        tenv: bindTy(tenv: tenv, name: fn.protocolModuleAlias, ty: TModule(path: fn.moduleIdentity)),
         name: importedFunctionKey(moduleAlias: fn.moduleAlias, name: fn.name),
         ty: memberTy,
       )
@@ -2598,17 +2384,14 @@ function bindImportedFunctionsGo(
         let qualified = bindTyKnown(
           tenv: base,
           name: constructorAccessKey(moduleAlias: fn.moduleAlias, name: fn.name),
-          ty: TBool,
+          ty: memberTy,
           known: KBool(value: hidden),
         )
-        let namedImport = util.startsWith(
-          s: fn.moduleAlias,
-          prefix: "__uno_protocol_home_",
-        )
+        let namedImport = nameRoles.isProtocolModuleAlias(value: fn.moduleAlias)
         produce bindTyKnown(
           tenv: qualified,
           name: bareConstructorAccessKey(name: fn.name),
-          ty: TBool,
+          ty: memberTy,
           // A named import is rejected at the import boundary, so do not emit
           // the same E0634 again at every subsequent use. Plain-import pattern
           // uses have no import item to diagnose and remain restricted here.
@@ -2659,7 +2442,7 @@ function bindImportedFunctionsGo(
             tenv: visible,
             name: unaryProtocolKey(method: fn.name, subject: subject),
             ty: fnTy,
-            known: KStr(value: fn.moduleAlias),
+            known: KStr(value: fn.protocolModuleAlias),
           )
         } else {
           produce visible
@@ -2669,7 +2452,7 @@ function bindImportedFunctionsGo(
             tenv: visible,
             name: operatorTypeKey(method: fn.name, left: left, right: right),
             ty: fnTy,
-            known: KStr(value: fn.moduleAlias),
+            known: KStr(value: fn.protocolModuleAlias),
           ))
         } else {
           produce visible
@@ -2686,7 +2469,7 @@ function bindImportedFunctionsGo(
 }
 
 function importedParamTypes(
-  params: List<Param>,
+  params: List<LabeledValue<TypeExpr>>,
   generics: List<String>,
   ownedTypes: List<ImportedOwnedType>,
   moduleIdentity: String,
@@ -2695,7 +2478,7 @@ function importedParamTypes(
     [] => [],
     [param, ...rest] => list.prepend(
       item: importedTypeExprToTy(
-        te: param.ty,
+        te: param.value,
         generics: generics,
         ownedTypes: ownedTypes,
         moduleIdentity: moduleIdentity,
@@ -2841,14 +2624,53 @@ function bindDeclTypes(decls: List<Decl>, tenv: TypeEnv): TypeEnv {
   }
 }
 
+function completeTypeExpr(ty: TypeExpr): Pred {
+  return match ty {
+    TEHole => No,
+    TEVoid => Yes,
+    TENamed(name: _, args: args, linear: _) => completeTypeExprs(types: args),
+    TERecord(fields: fields) => completeTypeExprs(types: list.map(over: fields, transform: (field: NamedValue<TypeExpr>) => field.value)),
+    TEFun(params: params, ret: ret) => completeTypeExprs(types: ast.functionTypeParameterTypes(params: params)) == Yes && completeTypeExpr(ty: ret) == Yes ? Yes : No,
+  }
+}
+
+function completeTypeExprs(types: List<TypeExpr>): Pred {
+  return match types {
+    [] => Yes,
+    [ty, ...rest] => completeTypeExpr(ty: ty) == Yes ? completeTypeExprs(types: rest) : No,
+  }
+}
+
+/// Declared generic variables retain their existing semantics. This predicate
+/// closes THole erasure only; it does not establish call-generic provenance.
+function typeHasHole(ty: Ty): Pred {
+  return match ty {
+    THole => Yes,
+    _ => {
+      let parts = match ty {
+        TApplied(name: _, args: args) => args,
+        TOption(item: item) | TList(item: item) => [item],
+        TResult(ok: ok, err: err) | TAsyncResult(ok: ok, err: err) => [ok, err],
+        TRecord(fields: fields) => recordFieldTypes(fields: fields),
+        TFun(params: params, ret: ret) => list.prepend(item: ret, onto: parameterTypes(params: params)),
+        _ => [],
+      }
+      produce list.fold(over: parts, from: No, with: (found: Pred, part: Ty) => found == Yes ? Yes : typeHasHole(ty: part))
+    },
+  }
+}
+
+function functionReturnType(ret: TypeExpr, body: List<Expr>, params: List<Param>, generics: List<String>, tenv: TypeEnv): Ty {
+  return match ret {
+    TEHole => synthLast(items: body, tenv: bindParamTys(params: params, tenv: tenv)),
+    _ => teToTyWithGenerics(te: ret, generics: generics),
+  }
+}
+
 function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
   return match d {
-    DFunction(name: name, generics: generics, params: params, ret: ret, body: _, exported: _, isAsync: _, span: _) => {
-      let fnTy = TFun(
-        labels: paramLabels(params: params),
-        params: paramTypesWithGenerics(params: params, generics: generics),
-        ret: teToTyWithGenerics(te: ret, generics: generics),
-      )
+    DFunction(name: name, generics: generics, params: params, ret: ret, body: body, exported: _, isAsync: _, span: _) => {
+      let fnTy = TFun(params: list.map(over: (params), transform: (param: Param) => LabeledValue(label: Some(param.name), value: teToTyWithGenerics(te: param.ty, generics: (generics)))), ret: functionReturnType(ret: ret, body: body, params: params, generics: generics, tenv: tenv))
       let withName = bindTy(tenv: tenv, name: name, ty: fnTy)
       let withBinary = match paramTypesWithGenerics(params: params, generics: generics) {
         [left, right] => if (isOperatorMethodName(name: name) == Yes) {
@@ -2898,10 +2720,7 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
       let withMetadata = bindTy(
         tenv: tenv,
         name: typeSubsetName(typeName: name),
-        ty: TRecord(
-          names: constructors,
-          fields: repeatNamedType(names: constructors, typeName: parent),
-        ),
+        ty: TRecord(fields: repeatNamedFields(names: constructors, typeName: parent)),
       )
       produce bindTy(
         tenv: withMetadata,
@@ -2958,15 +2777,17 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
           sToZBinds: tenv.sToZBinds,
           shadowsInt: true,
           hasOperators: tenv.hasOperators,
+          nextIdentity: tenv.nextIdentity,
         )
       } else {
         produce tenv
       }
-      let schemaTy = ctorRecordTy(ctors: ctors)
+      let constructors = bindCtorTypes(ctors: ctors, typeName: typeName, generics: generics, tenv: nominalBase)
+      let schemaTy = match ctors { [CtorShape(name: constructorName, fields: _)] => lookupTy(tenv: constructors, name: constructorName), _ => THole }
       let withSchema = match schemaTy {
-        THole => nominalBase,
+        THole => constructors,
         _ => bindTy(
-          tenv: nominalBase,
+          tenv: constructors,
           name: typeSchemaName(typeName: typeName),
           ty: schemaTy,
         ),
@@ -2977,25 +2798,18 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
         // Reuse the internal record carrier for a private list of constructor
         // names.  The key is inaccessible to source programs and the field
         // types are deliberately holes: only residual-match checking reads it.
-        ty: TRecord(
-          names: ctorNames(ctors: ctors),
-          fields: ctorHoles(ctors: ctors),
-        ),
+        ty: TRecord(fields: list.map(over: (ctors), transform: (ctor: Ctor) => NamedValue(name: ctorName(c: ctor), value: THole))),
       )
-      let withPresence = match presencePayloadTy(ctors: ctors) {
+      let withPresence = match presenceConstructorName(ctors: ctors) {
         None => withCtors,
-        Some(payload) => bindTy(
+        Some(constructorName) => bindTyKnown(
           tenv: withCtors,
           name: presenceTypeName(typeName: typeName),
-          ty: payload,
+          ty: lookupTy(tenv: withCtors, name: constructorName),
+          known: KStr(value: constructorName),
         ),
       }
-      produce bindCtorTypes(
-        ctors: ctors,
-        typeName: typeName,
-        generics: generics,
-        tenv: withPresence,
-      )
+      produce withPresence
     },
     _ => tenv,
   }
@@ -3024,10 +2838,10 @@ function bindExternTypeMetadata(types: List<ExternType>, tenv: TypeEnv): TypeEnv
             tenv: bindTy(
               tenv: tenv,
               name: typeSchemaName(typeName: foreignType.local),
-              ty: TRecord(names: [field], fields: [TInt]),
+              ty: TRecord(fields: [NamedValue(name: field, value: TInt)]),
             ),
             name: foreignType.local,
-            ty: TFun(labels: [field], params: [TInt], ret: TNamed(foreignType.local)),
+            ty: TFun(params: [LabeledValue(label: Some(field), value: TInt)], ret: TNamed(foreignType.local)),
           ),
           name: externCarrierKey(typeName: foreignType.local, field: field),
           ty: TBool,
@@ -3234,11 +3048,7 @@ function bindExternFnTypes(fns: List<ExternFn>, tenv: TypeEnv): TypeEnv {
         Some(name) => name,
         None => f.foreign,
       }
-      let fnTy = TFun(
-        labels: paramLabels(params: f.params),
-        params: paramTypesInEnv(params: f.params, tenv: tenv),
-        ret: teToTy(te: f.ret),
-      )
+      let fnTy = TFun(params: list.map(over: (f.params), transform: (param: Param) => LabeledValue(label: Some(param.name), value: teToTyInEnv(te: param.ty, tenv: (tenv)))), ret: teToTy(te: f.ret))
       produce bindExternFnTypes(
         fns: rest,
         tenv: bindTy(tenv: tenv, name: localName, ty: fnTy),
@@ -3345,16 +3155,12 @@ function presenceTypeName(typeName: String): String {
 /// Two-constructor presence ADT: exactly one nullary absence variant and one
 /// single-payload presence variant. This is the same structural boundary used
 /// by custom `toBool` flow refinement.
-function presencePayloadTy(ctors: List<Ctor>): Option<Ty> {
+function presenceConstructorName(ctors: List<Ctor>): Option<String> {
   return match ctors {
-    [CtorNullary(name: _), CtorPayload(name: _, ty: payload)] =>
-      Some(teToTy(te: payload)),
-    [CtorPayload(name: _, ty: payload), CtorNullary(name: _)] =>
-      Some(teToTy(te: payload)),
-    [CtorNullary(name: _), CtorShape(name: _, fields: [field])] =>
-      Some(teToTy(te: field.ty)),
-    [CtorShape(name: _, fields: [field]), CtorNullary(name: _)] =>
-      Some(teToTy(te: field.ty)),
+    [CtorNullary(name: _), CtorPayload(name: name, ty: _)] => Some(name),
+    [CtorPayload(name: name, ty: _), CtorNullary(name: _)] => Some(name),
+    [CtorNullary(name: _), CtorShape(name: name, fields: [_])] => Some(name),
+    [CtorShape(name: name, fields: [_]), CtorNullary(name: _)] => Some(name),
     _ => None,
   }
 }
@@ -3378,45 +3184,14 @@ function constructorKey(constructors: List<String>, acc: String): String {
   }
 }
 
-function repeatNamedType(names: List<String>, typeName: String): List<Ty> {
-  return match names {
-    [] => [],
-    [_, ...rest] => list.prepend(
-      item: TNamed(typeName),
-      onto: repeatNamedType(names: rest, typeName: typeName),
-    ),
-  }
-}
 
-function ctorNames(ctors: List<Ctor>): List<String> {
-  return match ctors {
-    [] => [],
-    [ctor, ...rest] => list.prepend(
-      item: ctorName(c: ctor),
-      onto: ctorNames(ctors: rest),
-    ),
-  }
-}
 
-function ctorHoles(ctors: List<Ctor>): List<Ty> {
-  return match ctors {
-    [] => [],
-    [_, ...rest] => list.prepend(item: THole, onto: ctorHoles(ctors: rest)),
-  }
-}
 
-/// A single shape constructor is a nominal record whose field schema is safe
-/// for direct selection. Multi-constructor ADTs remain nominal because a field
-/// may not exist on every variant.
-function ctorRecordTy(ctors: List<Ctor>): Ty {
-  return match ctors {
-    [CtorShape(name: _, fields: fields)] => TRecord(
-      names: ctorFieldNames(fields: fields),
-      fields: ctorFieldTypes(fields: fields),
-    ),
-    _ => THole,
-  }
-}
+
+
+
+
+
 
 function bindCtorTypes(
   ctors: List<Ctor>,
@@ -3428,34 +3203,27 @@ function bindCtorTypes(
     [] => tenv,
     [ctor, ...rest] => {
       let withCtor = match ctor {
-        CtorNullary(name: name) => bindTy(
+        CtorNullary(name: name) => bindTyKnown(
           tenv: tenv,
           name: name,
           ty: nominalTy(name: typeName, generics: generics),
+          known: KTag(name: name),
         ),
         CtorPayload(name: name, ty: payload) => bindTy(
           tenv: tenv,
           name: name,
-          ty: TFun(
-            labels: [""],
-            params: [teToTyWithGenerics(te: payload, generics: generics)],
-            ret: nominalTy(name: typeName, generics: generics),
-          ),
+          ty: TFun(params: [LabeledValue(label: None, value: teToTyWithGenerics(te: payload, generics: generics))], ret: nominalTy(name: typeName, generics: generics)),
         ),
         CtorShape(name: name, fields: fields) => bindTy(
           tenv: tenv,
           name: name,
-          ty: TFun(
-            labels: ctorFieldNames(fields: fields),
-            params: ctorFieldTypesWithGenerics(fields: fields, generics: generics),
-            ret: nominalTy(name: typeName, generics: generics),
-          ),
+          ty: TFun(params: list.map(over: (fields), transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: teToTyWithGenerics(te: field.ty, generics: (generics)))), ret: nominalTy(name: typeName, generics: generics)),
         ),
       }
       let accessible = bindTyKnown(
         tenv: withCtor,
         name: bareConstructorAccessKey(name: ctorName(c: ctor)),
-        ty: TBool,
+        ty: lookupTy(tenv: withCtor, name: ctorName(c: ctor)),
         known: KBool(value: false),
       )
       let withFields = match ctor {
@@ -3496,38 +3264,14 @@ function bindLocalFieldAccess(
   }
 }
 
-function ctorFieldNames(fields: List<CtorField>): List<String> {
-  return match fields {
-    [] => [],
-    [field, ...rest] => list.prepend(
-      item: field.name,
-      onto: ctorFieldNames(fields: rest),
-    ),
-  }
-}
 
-function ctorFieldTypes(fields: List<CtorField>): List<Ty> {
-  return match fields {
-    [] => [],
-    [field, ...rest] => list.prepend(
-      item: teToTy(te: field.ty),
-      onto: ctorFieldTypes(fields: rest),
-    ),
-  }
-}
 
-function ctorFieldTypesWithGenerics(
-  fields: List<CtorField>,
-  generics: List<String>,
-): List<Ty> {
-  return match fields {
-    [] => [],
-    [field, ...rest] => list.prepend(
-      item: teToTyWithGenerics(te: field.ty, generics: generics),
-      onto: ctorFieldTypesWithGenerics(fields: rest, generics: generics),
-    ),
-  }
-}
+
+
+
+
+
+
 
 function nominalTy(name: String, generics: List<String>): Ty {
   return match generics {
@@ -3612,27 +3356,12 @@ function qualifyImportedTy(
       ownedTypes: ownedTypes,
       moduleIdentity: moduleIdentity,
     )),
-    TRecord(names: names, fields: fields) => TRecord(
-      names: names,
-      fields: qualifyImportedTys(
-        types: fields,
-        ownedTypes: ownedTypes,
-        moduleIdentity: moduleIdentity,
-      ),
-    ),
-    TFun(labels: labels, params: params, ret: ret) => TFun(
-      labels: labels,
-      params: qualifyImportedTys(
-        types: params,
-        ownedTypes: ownedTypes,
-        moduleIdentity: moduleIdentity,
-      ),
-      ret: qualifyImportedTy(
+    TRecord(fields: fields) => TRecord(fields: list.map(over: (fields), transform: (field: NamedValue<Ty>) => NamedValue(name: field.name, value: qualifyImportedTy(ty: field.value, ownedTypes: (ownedTypes), moduleIdentity: (moduleIdentity))))),
+    TFun(params: params, ret: ret) => TFun(params: list.map(over: (params), transform: (param: LabeledValue<Ty>) => LabeledValue(label: param.label, value: qualifyImportedTy(ty: param.value, ownedTypes: (ownedTypes), moduleIdentity: (moduleIdentity)))), ret: qualifyImportedTy(
         ty: ret,
         ownedTypes: ownedTypes,
         moduleIdentity: moduleIdentity,
-      ),
-    ),
+      )),
     _ => ty,
   }
 }
@@ -3663,15 +3392,8 @@ function teToTyWithGenerics(te: TypeExpr, generics: List<String>): Ty {
   return match te {
     TEHole => THole,
     TEVoid => TUnit,
-    TERecord(names: names, fields: fields) => TRecord(
-      names: names,
-      fields: typeExprsToTysWithGenerics(types: fields, generics: generics),
-    ),
-    TEFun(params: params, ret: ret) => TFun(
-      labels: blankLabels(types: params),
-      params: typeExprsToTysWithGenerics(types: params, generics: generics),
-      ret: teToTyWithGenerics(te: ret, generics: generics),
-    ),
+    TERecord(fields: fields) => TRecord(fields: list.map(over: (fields), transform: (field: NamedValue<TypeExpr>) => NamedValue(name: field.name, value: teToTyWithGenerics(te: field.value, generics: (generics))))),
+    TEFun(params: params, ret: ret) => TFun(params: list.map(over: (params), transform: (param: LabeledValue<TypeExpr>) => LabeledValue(label: param.label, value: teToTyWithGenerics(te: param.value, generics: (generics)))), ret: teToTyWithGenerics(te: ret, generics: generics)),
     TENamed(name: name, args: _, linear: _) => if (name == "Int") {
       produce TInt
     } else if (name == "Bool") {
@@ -3764,29 +3486,11 @@ function moduleMemberTy(path: String, name: String, first: Ty): Ty {
   if (path == "uno:list") {
     let item = match first { TList(item: t) => t, _ => THole }
     if (name == "map") {
-      return TFun(
-        labels: ["over", "transform"],
-        params: [TList(item: item), TFun(labels: [""], params: [item], ret: THole)],
-        ret: TList(item: THole),
-      )
+      return TFun(params: [LabeledValue(label: Some("over"), value: TList(item: item)), LabeledValue(label: Some("transform"), value: TFun(params: [LabeledValue(label: None, value: item)], ret: THole))], ret: TList(item: THole))
     } else if (name == "filter") {
-      return TFun(
-        labels: ["over", "where"],
-        params: [
-          TList(item: item),
-          TFun(labels: [""], params: [item], ret: TNamed("Filter")),
-        ],
-        ret: TList(item: item),
-      )
+      return TFun(params: [LabeledValue(label: Some("over"), value: TList(item: item)), LabeledValue(label: Some("where"), value: TFun(params: [LabeledValue(label: None, value: item)], ret: TNamed("Filter")))], ret: TList(item: item))
     } else if (name == "sort") {
-      return TFun(
-        labels: ["over", "by"],
-        params: [
-          TList(item: item),
-          TFun(labels: ["", ""], params: [item, item], ret: TNamed("Ordering")),
-        ],
-        ret: TList(item: item),
-      )
+      return TFun(params: [LabeledValue(label: Some("over"), value: TList(item: item)), LabeledValue(label: Some("by"), value: TFun(params: [LabeledValue(label: None, value: item), LabeledValue(label: None, value: item)], ret: TNamed("Ordering")))], ret: TList(item: item))
     } else {
       return THole
     }
@@ -3802,34 +3506,16 @@ function moduleMemberTy(path: String, name: String, first: Ty): Ty {
       _ => THole,
     }
     if (name == "map") {
-      return TFun(
-        labels: ["of", "transform"],
-        params: [
-          TResult(ok: ok, err: err),
-          TFun(labels: [""], params: [ok], ret: THole),
-        ],
-        ret: TResult(ok: THole, err: err),
-      )
+      return TFun(params: [LabeledValue(label: Some("of"), value: TResult(ok: ok, err: err)), LabeledValue(label: Some("transform"), value: TFun(params: [LabeledValue(label: None, value: ok)], ret: THole))], ret: TResult(ok: THole, err: err))
     } else if (name == "mapErr") {
-      return TFun(
-        labels: ["of", "to"],
-        params: [
-          TResult(ok: ok, err: err),
-          TFun(labels: [""], params: [err], ret: THole),
-        ],
-        ret: TResult(ok: ok, err: THole),
-      )
+      return TFun(params: [LabeledValue(label: Some("of"), value: TResult(ok: ok, err: err)), LabeledValue(label: Some("to"), value: TFun(params: [LabeledValue(label: None, value: err)], ret: THole))], ret: TResult(ok: ok, err: THole))
     } else {
       return THole
     }
   } else if (path == "uno:json") {
     if (name == "codec") {
       let item = schemaItemType(schema: first)
-      return TFun(
-        labels: ["using"],
-        params: [schemaTy(item: item)],
-        ret: codecTy(wire: TStr, item: item),
-      )
+      return TFun(params: [LabeledValue(label: Some("using"), value: schemaTy(item: item))], ret: codecTy(wire: TStr, item: item))
     } else {
       return THole
     }
@@ -3837,33 +3523,17 @@ function moduleMemberTy(path: String, name: String, first: Ty): Ty {
     let wire = codecWireType(codec: first)
     let item = codecItemType(codec: first)
     if (name == "decode") {
-      return TFun(
-        labels: ["input", "using"],
-        params: [wire, codecTy(wire: wire, item: item)],
-        ret: TResult(ok: item, err: TNamed("DecodeError")),
-      )
+      return TFun(params: [LabeledValue(label: Some("input"), value: wire), LabeledValue(label: Some("using"), value: codecTy(wire: wire, item: item))], ret: TResult(ok: item, err: TNamed("DecodeError")))
     } else if (name == "encode") {
-      return TFun(
-        labels: ["value", "using"],
-        params: [item, codecTy(wire: wire, item: item)],
-        ret: TResult(ok: wire, err: TNamed("EncodeError")),
-      )
+      return TFun(params: [LabeledValue(label: Some("value"), value: item), LabeledValue(label: Some("using"), value: codecTy(wire: wire, item: item))], ret: TResult(ok: wire, err: TNamed("EncodeError")))
     } else {
       return THole
     }
   } else if (path == "uno:json_value") {
     if (name == "parse") {
-      return TFun(
-        labels: ["source"],
-        params: [TStr],
-        ret: TResult(ok: TNamed("Value"), err: TNamed("DecodeError")),
-      )
+      return TFun(params: [LabeledValue(label: Some("source"), value: TStr)], ret: TResult(ok: TNamed("Value"), err: TNamed("DecodeError")))
     } else if (name == "stringify") {
-      return TFun(
-        labels: ["value"],
-        params: [TNamed("Value")],
-        ret: TResult(ok: TStr, err: TNamed("EncodeError")),
-      )
+      return TFun(params: [LabeledValue(label: Some("value"), value: TNamed("Value"))], ret: TResult(ok: TStr, err: TNamed("EncodeError")))
     } else {
       return THole
     }
@@ -3877,91 +3547,39 @@ function moduleMemberTy(path: String, name: String, first: Ty): Ty {
     } else if (name == "bool") {
       return schemaTy(item: TBool)
     } else if (name == "decodeError") {
-      return TFun(
-        labels: ["path", "message"],
-        params: [TStr, TStr],
-        ret: TNamed("DecodeError"),
-      )
+      return TFun(params: [LabeledValue(label: Some("path"), value: TStr), LabeledValue(label: Some("message"), value: TStr)], ret: TNamed("DecodeError"))
     } else if (name == "required") {
       let item = schemaItemType(schema: first)
-      return TFun(
-        labels: ["values"],
-        params: [schemaTy(item: item)],
-        ret: fieldTy(item: item),
-      )
+      return TFun(params: [LabeledValue(label: Some("values"), value: schemaTy(item: item))], ret: fieldTy(item: item))
     } else if (name == "optional") {
       let item = schemaItemType(schema: first)
-      return TFun(
-        labels: ["values"],
-        params: [schemaTy(item: item)],
-        ret: fieldTy(item: TOption(item: item)),
-      )
+      return TFun(params: [LabeledValue(label: Some("values"), value: schemaTy(item: item))], ret: fieldTy(item: TOption(item: item)))
     } else if (name == "nullable") {
       let item = schemaItemType(schema: first)
-      return TFun(
-        labels: ["values"],
-        params: [schemaTy(item: item)],
-        ret: schemaTy(item: TOption(item: item)),
-      )
+      return TFun(params: [LabeledValue(label: Some("values"), value: schemaTy(item: item))], ret: schemaTy(item: TOption(item: item)))
     } else if (name == "list") {
       let item = schemaItemType(schema: first)
-      return TFun(
-        labels: ["of"],
-        params: [schemaTy(item: item)],
-        ret: schemaTy(item: TList(item: item)),
-      )
+      return TFun(params: [LabeledValue(label: Some("of"), value: schemaTy(item: item))], ret: schemaTy(item: TList(item: item)))
     } else if (name == "transform") {
       let wire = transformDecodeWireType(decode: first)
       let value = transformDecodeValueType(decode: first)
-      return TFun(
-        labels: ["from", "decode", "encode"],
-        params: [
-          schemaTy(item: wire),
-          TFun(
-            labels: [""],
-            params: [wire],
-            ret: TResult(ok: value, err: TNamed("DecodeError")),
-          ),
-          TFun(labels: [""], params: [value], ret: wire),
-        ],
-        ret: schemaTy(item: value),
-      )
+      return TFun(params: [LabeledValue(label: Some("from"), value: schemaTy(item: wire)), LabeledValue(label: Some("decode"), value: TFun(params: [LabeledValue(label: Some("input"), value: wire)], ret: TResult(ok: value, err: TNamed("DecodeError")))), LabeledValue(label: Some("encode"), value: TFun(params: [LabeledValue(label: Some("value"), value: value)], ret: wire))], ret: schemaTy(item: value))
     } else if (name == "shape") {
-      return TFun(
-        labels: [""],
-        params: [THole],
-        ret: schemaTy(item: THole),
-      )
+      return TFun(params: [LabeledValue(label: None, value: THole)], ret: schemaTy(item: THole))
     } else {
       return THole
     }
   } else if (path == "uno:string") {
     if (name == "compare") {
-      return TFun(
-        labels: ["left", "right"],
-        params: [TStr, TStr],
-        ret: TNamed("Ordering"),
-      )
+      return TFun(params: [LabeledValue(label: Some("left"), value: TStr), LabeledValue(label: Some("right"), value: TStr)], ret: TNamed("Ordering"))
     } else if (name == "slice") {
-      return TFun(
-        labels: ["of", "from", "to"],
-        params: [TStr, TInt, TInt],
-        ret: TStr,
-      )
+      return TFun(params: [LabeledValue(label: Some("of"), value: TStr), LabeledValue(label: Some("from"), value: TInt), LabeledValue(label: Some("to"), value: TInt)], ret: TStr)
     } else if (name == "utf8Prefix") {
-      return TFun(
-        labels: ["of", "byteCount"],
-        params: [TStr, TInt],
-        ret: TResult(ok: TStr, err: TNamed("Utf8Error")),
-      )
+      return TFun(params: [LabeledValue(label: Some("of"), value: TStr), LabeledValue(label: Some("byteCount"), value: TInt)], ret: TResult(ok: TStr, err: TNamed("Utf8Error")))
     } else if (name == "length" || name == "utf8ByteLength" || name == "firstUtf8Byte") {
-      return TFun(labels: ["of"], params: [TStr], ret: TInt)
+      return TFun(params: [LabeledValue(label: Some("of"), value: TStr)], ret: TInt)
     } else if (name == "concat" || name == "add") {
-      return TFun(
-        labels: ["left", "right"],
-        params: [TStr, TStr],
-        ret: TStr,
-      )
+      return TFun(params: [LabeledValue(label: Some("left"), value: TStr), LabeledValue(label: Some("right"), value: TStr)], ret: TStr)
     } else {
       return THole
     }
@@ -4034,14 +3652,14 @@ function codecItemType(codec: Ty): Ty {
 
 function transformDecodeWireType(decode: Ty): Ty {
   return match decode {
-    TFun(labels: _, params: [wire], ret: _) => wire,
+    TFun(params: [LabeledValue(_, wire)], ret: _) => wire,
     _ => THole,
   }
 }
 
 function transformDecodeValueType(decode: Ty): Ty {
   return match decode {
-    TFun(labels: _, params: [_], ret: TResult(ok: value, err: _)) => value,
+    TFun(params: [LabeledValue(_, _)], ret: TResult(ok: value, err: _)) => value,
     _ => THole,
   }
 }
@@ -4068,59 +3686,19 @@ function fieldItemType(field: Ty): Ty {
   }
 }
 
-function callArgTypeForLabel(
-  wanted: String,
-  labels: List<String>,
-  vals: List<Expr>,
-  tenv: TypeEnv,
-): Ty {
-  return match labels {
+function callArgTypeForLabel(wanted: String, vals: List<LabeledValue<Expr>>, tenv: TypeEnv): Ty {
+  return match vals {
     [] => THole,
-    [label, ...labelRest] => match vals {
-      [] => THole,
-      [value, ...valueRest] => if (callLabelMatches(
-        expected: wanted,
-        actual: label,
-        value: value,
-      ) == Yes) {
-        produce synthExpr(e: value, tenv: tenv)
-      } else {
-        produce callArgTypeForLabel(
-          wanted: wanted,
-          labels: labelRest,
-          vals: valueRest,
-          tenv: tenv,
-        )
-      },
-    },
+    [argument, ...rest] => callLabelMatches(expected: Some(wanted), argument: argument) == Yes ? synthExpr(e: argument.value, tenv: tenv) : callArgTypeForLabel(wanted: wanted, vals: rest, tenv: tenv),
   }
 }
 
-function synthCallCallee(
-  callee: Expr,
-  labels: List<String>,
-  vals: List<Expr>,
-  tenv: TypeEnv,
-): Ty {
-  return instantiateFunctionForCall(
-    fnTy: synthRawCallCallee(
-      callee: callee,
-      labels: labels,
-      vals: vals,
-      tenv: tenv,
-    ),
-    labels: labels,
-    vals: vals,
-    tenv: tenv,
-  )
+
+function synthCallCallee(callee: Expr, vals: List<LabeledValue<Expr>>, tenv: TypeEnv): Ty {
+  return instantiateFunctionForCall(fnTy: synthRawCallCallee(callee: callee, vals: vals, tenv: tenv), vals: vals, tenv: tenv)
 }
 
-function synthRawCallCallee(
-  callee: Expr,
-  labels: List<String>,
-  vals: List<Expr>,
-  tenv: TypeEnv,
-): Ty {
+function synthRawCallCallee(callee: Expr, vals: List<LabeledValue<Expr>>, tenv: TypeEnv): Ty {
   return match callee {
     EField(base: EVar(name: moduleName, span: _), name: member, span: _) =>
       match lookupTy(tenv: tenv, name: moduleName) {
@@ -4133,29 +3711,12 @@ function synthRawCallCallee(
           produce moduleMemberTy(
             path: path,
             name: member,
-            first: callArgTypeForLabel(
-              wanted: moduleFirstLabel(path: path, name: member),
-              labels: labels,
-              vals: vals,
-              tenv: tenv,
-            ),
+            first: callArgTypeForLabel(wanted: moduleFirstLabel(path: path, name: member), vals: vals, tenv: tenv),
           )
         } else {
-          produce match lookupOldestFunctionTy(
-            name: importedFunctionKey(moduleAlias: moduleName, name: member),
-            tenv: tenv,
-          ) {
-            THole => moduleMemberTy(
-              path: path,
-              name: member,
-              first: callArgTypeForLabel(
-                wanted: moduleFirstLabel(path: path, name: member),
-                labels: labels,
-                vals: vals,
-                tenv: tenv,
-              ),
-            ),
-            imported => imported,
+          produce match moduleMemberType(path: path, member: member, tenv: tenv) {
+            Some(imported) => imported,
+            None => THole,
           }
         },
         _ => synthExpr(e: callee, tenv: tenv),
@@ -4192,8 +3753,8 @@ function lookupOldestFunctionTyBinds(
       binds: rest,
       name: name,
       found: if (binding.name == name) {
-        produce match binding.ty {
-          TFun(labels: _, params: _, ret: _) => binding.ty,
+        produce match bindingStateType(state: binding.state) {
+          TFun(params: params, ret: ret) => TFun(params: params, ret: ret),
           _ => found,
         }
       } else {
@@ -4217,12 +3778,8 @@ function positionalParamLabels(params: List<Param>): List<String> {
   }
 }
 
-function paramTypes(params: List<Param>): List<Ty> {
-  return match params {
-    [] => [],
-    [p, ...rest] => list.prepend(item: teToTy(te: p.ty), onto: paramTypes(params: rest)),
-  }
-}
+
+
 
 function blankLabels(types: List<TypeExpr>): List<String> {
   return match types {
@@ -4231,12 +3788,8 @@ function blankLabels(types: List<TypeExpr>): List<String> {
   }
 }
 
-function typeExprsToTys(types: List<TypeExpr>): List<Ty> {
-  return match types {
-    [] => [],
-    [t, ...rest] => list.prepend(item: teToTy(te: t), onto: typeExprsToTys(types: rest)),
-  }
-}
+
+
 
 function tyEq(a: Ty, b: Ty): Pred {
   if (isErasedGeneric(t: a) == Yes || isErasedGeneric(t: b) == Yes) {
@@ -4343,21 +3896,16 @@ function tyEqConcrete(a: Ty, b: Ty): Pred {
       THole => Yes,
       _ => No,
     },
-    TRecord(names: an, fields: af) => match b {
-      TRecord(names: bn, fields: bf) => recordTyEq(
-        aNames: an,
-        aFields: af,
-        bNames: bn,
-        bFields: bf,
-      ),
+    TRecord(fields: af) => match b {
+      TRecord(fields: bf) => recordTyEq(aFields: af, bFields: bf),
       THole => Yes,
       _ => No,
     },
-    TFun(labels: _, params: ap, ret: ar) => match b {
+    TFun(params: ap, ret: ar) => match b {
       // Call labels belong to the declaration protocol, not the first-class
       // function value type. `(T, T) => U` therefore accepts a named function
       // such as `string.compare(left:, right:)`.
-      TFun(labels: _, params: bp, ret: br) => if (tyListsEq(a: ap, b: bp) == Yes) {
+      TFun(params: bp, ret: br) => if (tyListsEq(a: parameterTypes(params: ap), b: parameterTypes(params: bp)) == Yes) {
         produce tyEq(a: ar, b: br)
       } else {
         produce No
@@ -4448,18 +3996,16 @@ function tyListsEq(a: List<Ty>, b: List<Ty>): Pred {
   }
 }
 
-function recordTyEq(
-  aNames: List<String>,
-  aFields: List<Ty>,
-  bNames: List<String>,
-  bFields: List<Ty>,
-): Pred {
-  if (stringListsEq(a: aNames, b: bNames) == Yes) {
-    return tyListsEq(a: aFields, b: bFields)
-  } else {
-    return No
+function recordTyEq(aFields: List<NamedValue<Ty>>, bFields: List<NamedValue<Ty>>): Pred {
+  return match aFields {
+    [] => match bFields { [] => Yes, _ => No },
+    [a, ...arest] => match bFields {
+      [b, ...brest] => if (a.name == b.name && tyEq(a: a.value, b: b.value) == Yes) { produce recordTyEq(aFields: arest, bFields: brest) } else { produce No },
+      _ => No,
+    },
   }
 }
+
 
 function tyName(t: Ty): String {
   return match t {
@@ -4477,8 +4023,8 @@ function tyName(t: Ty): String {
     TResult(ok: _, err: _) => "Result",
     TAsyncResult(ok: _, err: _) => "AsyncResult",
     TList(item: _) => "List",
-    TRecord(names: _, fields: _) => "Record",
-    TFun(labels: _, params: _, ret: _) => "function",
+    TRecord(fields: _) => "Record",
+    TFun(params: _, ret: _) => "function",
   }
 }
 
@@ -4487,7 +4033,7 @@ function lookupTy(tenv: TypeEnv, name: String): Ty {
 }
 
 function lookupTyBinds(binds: List<TypeBind>, name: String): Ty {
-  return lookupTyBindNative(binds: binds, name: name, fallback: THole)
+  return bindingStateType(state: lookupBindingStateNative(binds: binds, name: name, fallback: DirectBinding(ty: THole)))
 }
 
 function lookupKnown(tenv: TypeEnv, name: String): Known {
@@ -4562,6 +4108,7 @@ function markHasOperators(tenv: TypeEnv): TypeEnv {
     sToZBinds: tenv.sToZBinds,
     shadowsInt: tenv.shadowsInt,
     hasOperators: true,
+    nextIdentity: tenv.nextIdentity,
   )
 }
 
@@ -4582,13 +4129,39 @@ function bindTyState(
   known: Known,
   undeterminedParam: Bool,
 ): TypeEnv {
-  let binding = TypeBind(
+  return bindTypeBinding(tenv: tenv, binding: TypeBind(
     name: name,
-    ty: ty,
+    state: DirectBinding(ty: ty),
     known: known,
     undeterminedParam: undeterminedParam,
-  )
-  return match typeBindBucket(name: name) {
+    identity: tenv.nextIdentity,
+  ), nextIdentity: advanceCallIndex(index: tenv.nextIdentity))
+}
+
+function bindingStateType(state: BindingState): Ty {
+  return match state {
+    DirectBinding(ty) => ty,
+    PayloadBinding(source: _, constructor: constructor) => constructor.value.value,
+  }
+}
+
+function lookupBindingState(tenv: TypeEnv, name: String): BindingState {
+  return lookupBindingStateNative(binds: typeBindsForName(tenv: tenv, name: name), name: name, fallback: DirectBinding(ty: THole))
+}
+
+function bindKnownFact(tenv: TypeEnv, name: String, expression: Expr, known: Known): TypeEnv {
+  let identity = lookupBindingIdentityNative(binds: typeBindsForName(tenv: tenv, name: name), name: name)
+  return bindTypeBinding(tenv: tenv, binding: TypeBind(
+    name: name,
+    state: match identity { Some(_) => lookupBindingState(tenv: tenv, name: name), None => DirectBinding(ty: synthExpr(e: expression, tenv: tenv)) },
+    known: known,
+    undeterminedParam: isUndeterminedParam(tenv: tenv, name: name) == Yes,
+    identity: match identity { Some(found) => found, None => tenv.nextIdentity },
+  ), nextIdentity: match identity { Some(_) => tenv.nextIdentity, None => advanceCallIndex(index: tenv.nextIdentity) })
+}
+
+function bindTypeBinding(tenv: TypeEnv, binding: TypeBind, nextIdentity: Int): TypeEnv {
+  return match typeBindBucket(name: binding.name) {
     SymbolTypeBinds => TypeEnv(
       symbolBinds: list.prepend(item: binding, onto: tenv.symbolBinds),
       aToIBinds: tenv.aToIBinds,
@@ -4596,6 +4169,7 @@ function bindTyState(
       sToZBinds: tenv.sToZBinds,
       shadowsInt: tenv.shadowsInt,
       hasOperators: tenv.hasOperators,
+      nextIdentity: nextIdentity,
     ),
     AToITypeBinds => TypeEnv(
       symbolBinds: tenv.symbolBinds,
@@ -4604,6 +4178,7 @@ function bindTyState(
       sToZBinds: tenv.sToZBinds,
       shadowsInt: tenv.shadowsInt,
       hasOperators: tenv.hasOperators,
+      nextIdentity: nextIdentity,
     ),
     JToRTypeBinds => TypeEnv(
       symbolBinds: tenv.symbolBinds,
@@ -4612,6 +4187,7 @@ function bindTyState(
       sToZBinds: tenv.sToZBinds,
       shadowsInt: tenv.shadowsInt,
       hasOperators: tenv.hasOperators,
+      nextIdentity: nextIdentity,
     ),
     SToZTypeBinds => TypeEnv(
       symbolBinds: tenv.symbolBinds,
@@ -4620,6 +4196,7 @@ function bindTyState(
       sToZBinds: list.prepend(item: binding, onto: tenv.sToZBinds),
       shadowsInt: tenv.shadowsInt,
       hasOperators: tenv.hasOperators,
+      nextIdentity: nextIdentity,
     ),
   }
 }
@@ -4640,7 +4217,7 @@ function bindParamTysExpected(
   tenv: TypeEnv,
 ): TypeEnv {
   return match expected {
-    TFun(labels: _, params: expectedParams, ret: _) => bindParamTysAgainst(
+    TFun(params: expectedParams, ret: _) => bindParamTysAgainst(
       params: params,
       expectedParams: expectedParams,
       tenv: tenv,
@@ -4651,14 +4228,14 @@ function bindParamTysExpected(
 
 function bindParamTysAgainst(
   params: List<Param>,
-  expectedParams: List<Ty>,
+  expectedParams: List<LabeledValue<Ty>>,
   tenv: TypeEnv,
 ): TypeEnv {
   return match params {
     [] => tenv,
     [param, ...paramRest] => match expectedParams {
       [] => bindParamTys(params: params, tenv: tenv),
-      [expectedTy, ...expectedRest] => {
+      [LabeledValue(_, expectedTy), ...expectedRest] => {
         let contextualTy = match param.ty {
           TEHole => expectedTy,
           _ => teToTy(te: param.ty),
@@ -4741,7 +4318,7 @@ function checkPrivateConstructorImports(
         functions: functions,
         diags: checkPrivateConstructorImportItems(
           items: items,
-          moduleAlias: "__uno_protocol_home_" + moduleAliasFromPath(path: path),
+          moduleAlias: nameRoles.protocolModuleAlias(importPath: path),
           importPath: path,
           functions: functions,
           span: span,
@@ -4848,28 +4425,15 @@ function checkNamedItems(
 }
 
 function preludeEnv(env: Env): Env {
-  // Common constructors / builtins visible without import.
-  return bindMany(
-    names: [
-      "true", "false", "void", "None", "Some", "Ok", "Err",
-      "Less", "Equal", "Greater", "Equal", "Keep", "Drop",
-      "Never", "Printed", "Written", "Overflow", "DivisionByZero",
-    ],
-    env: env,
-  )
+  return bindMany(names: recordFieldNames(fields: builtinConstructorTypes), env: bindMany(names: ["true", "false", "void", "Never"], env: env))
 }
 
+
+
 function preludeTypeEnv(tenv: TypeEnv): TypeEnv {
-  return bindTy(
-    tenv: bindTy(
-      tenv: tenv,
-      name: "Overflow",
-      ty: TNamed("ArithError"),
-    ),
-    name: "DivisionByZero",
-    ty: TNamed("ArithError"),
-  )
+  return list.fold(over: builtinConstructorTypes, from: tenv, with: (environment: TypeEnv, constructor: NamedValue<Ty>) => bindTyKnown(tenv: bindTyKnown(tenv: environment, name: bareConstructorAccessKey(name: constructor.name), ty: constructor.value, known: KBool(value: false)), name: constructor.name, ty: constructor.value, known: match constructor.value { TFun(params: _, ret: _) => KUnknown, _ => KTag(name: constructor.name) }))
 }
+
 
 function bindMany(names: List<String>, env: Env): Env {
   return match names {
@@ -5574,14 +5138,14 @@ function threadHostExprSafe(
   return match expression {
     EInt(_, _) | EBool(_, _) => Yes,
     EVar(name, _) => threadHostValueNameSafe(name: name, decls: decls),
-    ECall(callee, _, arguments, _) => match callee {
+    ECall(callee, arguments, _) => match callee {
       EVar(name, _) => if (threadHostCallSafe(
         name: name,
         decls: decls,
         visiting: visiting,
       ) == Yes) {
         produce threadHostExprsSafe(
-          expressions: arguments,
+          expressions: argumentValues(args: arguments),
           decls: decls,
           visiting: visiting,
         )
@@ -5689,12 +5253,8 @@ function threadHostExprDependencies(
   acc: List<String>,
 ): List<String> {
   return match expression {
-    ECall(callee: EVar(name: name, span: _), argLabels: _, argVals: arguments, span: _) => {
-      let withArguments = threadHostExprsDependencies(
-        expressions: arguments,
-        decls: decls,
-        acc: acc,
-      )
+    ECall(callee: EVar(name: name, span: _), args: arguments, span: _) => {
+      let withArguments = threadHostExprsDependencies(expressions: argumentValues(args: arguments), decls: decls, acc: acc)
       produce if (threadExternCallSafe(name: name, decls: decls) == Yes
         || threadExternCarrierConstructor(name: name, decls: decls) == Yes) {
         produce withArguments
@@ -6252,74 +5812,86 @@ function checkDecl(
         diags: checkParamsTypes(params: params, env: proofEnv, diags: diags),
       )
     },
-    DFunction(name: name, generics: generics, params: params, ret: ret, body: body, exported: exported, isAsync: isAsync, span: span) => {
-      let env1 = bindParams(params: params, env: bindMany(names: generics, env: env))
-      let declaredReturn = teToTy(te: ret)
-      let tenv1 = bindTy(
-        tenv: bindParamTys(params: params, tenv: tenv),
-        name: "__uno_enclosing_return_type",
-        ty: declaredReturn,
-      )
-      let d0 = checkFunctionShape(
-        name: name,
-        params: params,
-        ret: ret,
-        body: body,
-        exported: exported,
-        span: span,
-        diags: diags,
-      )
-      let dAsync = checkAsyncReturn(
-        isAsync: isAsync,
-        declared: declaredReturn,
-        span: span,
-        diags: d0,
-      )
-      let dInferredProp = match ret {
-        TEHole => match synthLast(items: body, tenv: tenv1) {
-          TBool => if (name == "toBool" || name == "eq" || name == "lt"
-            || name == "le" || name == "gt" || name == "ge" || name == "has"
-            || name == "contains") {
-            produce dAsync
-          } else {
-            produce list.append(
-              item: diag.errorHint(
-                code: "E0410",
-                span: span,
-                message: "function must not return a pure proposition",
-                hint: "return domain data instead of Bool",
-              ),
-              onto: dAsync,
-            )
+    DFunction(name: name, generics: generics, params: params, ret: ret, body: body, exported: exported, isAsync: isAsync, span: span) => match lookupTy(tenv: tenv, name: name) {
+      TFun(params: _, ret: declaredReturn) => {
+        let env1 = bindParams(params: params, env: bindMany(names: generics, env: env))
+        let tenv1 = bindTy(
+          tenv: bindParamTys(params: params, tenv: tenv),
+          name: "__uno_enclosing_return_type",
+          ty: declaredReturn,
+        )
+        let d0 = checkFunctionShape(
+          name: name,
+          params: params,
+          ret: ret,
+          body: body,
+          exported: exported,
+          span: span,
+          diags: if (exported && match ret { TEHole => true, _ => false }) {
+            produce list.append(item: diag.errorHint(code: "E0311", span: span, message: "exported function `" + name + "` requires an explicit complete signature", hint: "declare the complete callable interface at the module boundary"), onto: diags)
+          } else if (match ret { TEHole => typeHasHole(ty: declaredReturn) == Yes, _ => false }) {
+            produce list.append(item: diag.errorHint(code: "E0311", span: span, message: "function `" + name + "` cannot infer a complete return type", hint: "declare the return type explicitly; the inferred interface contains an unresolved type"), onto: diags)
+          } else { produce diags },
+        )
+        let dAsync = checkAsyncReturn(
+          isAsync: isAsync,
+          declared: declaredReturn,
+          span: span,
+          diags: d0,
+        )
+        let dInferredProp = match ret {
+          TEHole => match synthLast(items: body, tenv: tenv1) {
+            TBool => if (name == "toBool" || name == "eq" || name == "lt"
+              || name == "le" || name == "gt" || name == "ge" || name == "has"
+              || name == "contains") {
+              produce dAsync
+            } else {
+              produce list.append(
+                item: diag.errorHint(
+                  code: "E0410",
+                  span: span,
+                  message: "function must not return a pure proposition",
+                  hint: "return domain data instead of Bool",
+                ),
+                onto: dAsync,
+              )
+            },
+            _ => dAsync,
           },
           _ => dAsync,
-        },
-        _ => dAsync,
-      }
-      let dParams = checkParamsTypes(params: params, env: env1, diags: dInferredProp)
-      let d1 = checkTypeExpr(ty: ret, span: span, env: env1, diags: dParams)
-      // Async functions expose AsyncResult<T,E>, but their body returns the
-      // immediate Result<T,E> that the scheduler will wrap.
-      let expected = if (isAsync) {
-        produce match declaredReturn {
-          TAsyncResult(ok: ok, err: err) => TResult(ok: ok, err: err),
-          _ => TResult(ok: declaredReturn, err: THole),
         }
-      } else {
-        produce declaredReturn
-      }
-      produce checkExprs(
-        items: body,
-        env: env1,
-        tenv: tenv1,
-        expected: expected,
-        diags: d1,
-      )
+        let dParams = checkParamsTypes(params: params, env: env1, diags: paramsShadowModule(params: params, tenv: tenv, diags: dInferredProp))
+        let d1 = match ret {
+          TEHole => dParams,
+          _ => checkTypeExpr(ty: ret, span: span, env: env1, diags: dParams),
+        }
+        // Async functions expose AsyncResult<T,E>, but their body returns the
+        // immediate Result<T,E> that the scheduler will wrap.
+        let expected = if (isAsync) {
+          produce match declaredReturn {
+            TAsyncResult(ok: ok, err: err) => TResult(ok: ok, err: err),
+            _ => TResult(ok: declaredReturn, err: THole),
+          }
+        } else {
+          produce declaredReturn
+        }
+        produce checkExprs(
+          items: body,
+          env: env1,
+          tenv: tenv1,
+          expected: expected,
+          diags: d1,
+        )
+      },
+      _ => list.append(item: diag.errorHint(code: "E0311", span: span, message: "function `" + name + "` has no callable declaration signature", hint: "remove conflicting declarations so the function has one complete interface"), onto: diags),
     },
-    DLet(name: _, linear: _, ty: ty, value: value, exported: exported, span: span) => {
+    DLet(name: name, linear: _, ty: ty, value: value, exported: exported, span: span) => {
+      let complete = if (exported && match ty { None => true, Some(_) => false }) {
+        produce list.append(item: diag.errorHint(code: "E0311", span: span, message: "exported value `" + name + "` requires an explicit complete type", hint: "declare the complete value interface at the module boundary"), onto: diags)
+      } else { produce diags }
       let d1 = match ty {
-        None => diags,
-        Some(t) => checkTypeExpr(ty: t, span: span, env: env, diags: diags),
+        None => complete,
+        Some(t) => checkTypeExpr(ty: t, span: span, env: env, diags: complete),
       }
       let expected = match ty {
         None => THole,
@@ -6443,13 +6015,7 @@ function checkProofStep(
     ),
     ProofMatch(scrut: scrut, arms: arms, span: span) => {
       let checkedMatch = checkExpr(
-        e: EMatch(
-          scrut: scrut,
-          pats: proofPatterns(arms: arms),
-          guards: proofGuards(arms: arms),
-          bodies: proofBodies(arms: arms, span: span),
-          span: span,
-        ),
+        e: EMatch(scrut: scrut, arms: list.map(over: arms, transform: (arm: ProofArm) => MatchArm(pattern: arm.pattern, guard: None, body: EBool(value: true, span: span))), span: span),
         env: env,
         tenv: tenv,
         expected: TBool,
@@ -6482,9 +6048,9 @@ function checkProofLawCallArgs(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match call {
-    ECall(callee: callee, argLabels: _, argVals: argVals, span: span) => match callee {
+    ECall(callee: callee, args: argVals, span: span) => match callee {
       EVar(name: _, span: _) | EField(base: EVar(name: _, span: _), name: _, span: _) =>
-        checkProofArgumentExprs(values: argVals, env: env, tenv: tenv, diags: diags),
+        checkProofArgumentExprs(values: argumentValues(args: argVals), env: env, tenv: tenv, diags: diags),
       _ => list.append(
         item: diag.error(
           code: "E0951",
@@ -6528,32 +6094,14 @@ function checkProofArgumentExprs(
   }
 }
 
-function proofPatterns(arms: List<ProofArm>): List<Pattern> {
-  return match arms {
-    [] => [],
-    [arm, ...rest] => list.prepend(
-      item: arm.pattern,
-      onto: proofPatterns(arms: rest),
-    ),
-  }
-}
 
-function proofGuards(arms: List<ProofArm>): List<Option<Expr>> {
-  return match arms {
-    [] => [],
-    [_, ...rest] => list.prepend(item: None, onto: proofGuards(arms: rest)),
-  }
-}
 
-function proofBodies(arms: List<ProofArm>, span: Span): List<Expr> {
-  return match arms {
-    [] => [],
-    [_, ...rest] => list.prepend(
-      item: EBool(value: true, span: span),
-      onto: proofBodies(arms: rest, span: span),
-    ),
-  }
-}
+
+
+
+
+
+
 
 function checkProofArms(
   arms: List<ProofArm>,
@@ -6644,11 +6192,11 @@ function checkTypeSubsetDecl(
     tenv: tenv,
     name: typeCtorSetName(typeName: parent),
   ) {
-    TRecord(names: parentConstructors, fields: _) => checkSubsetConstructors(
+    TRecord(fields: parentConstructors) => checkSubsetConstructors(
       subset: name,
       constructors: constructors,
       parent: parent,
-      parentConstructors: parentConstructors,
+      parentConstructors: recordFieldNames(fields: parentConstructors),
       span: span,
       diags: diags,
     ),
@@ -6856,7 +6404,7 @@ function exprAlwaysReturns(e: Expr): Pred {
     } else {
       produce No
     },
-    EMatch(scrut: _, pats: _, guards: _, bodies: bodies, span: _) => allExprsReturn(items: bodies),
+    EMatch(scrut: _, arms: bodies, span: _) => allExprsReturn(items: armBodies(arms: bodies)),
     EBlock(items: items, span: _) => blockAlwaysReturns(items: items),
     _ => No,
   }
@@ -9018,8 +8566,7 @@ function externCallbackImplementationType(signature: ExternFn): Ty {
   return match signature.params {
     [] => THole,
     [_, ...rest] => TFun(
-      labels: paramLabels(params: rest),
-      params: paramTypes(params: rest),
+      params: list.map(over: rest, transform: (param: Param) => LabeledValue(label: Some(param.name), value: teToTy(te: param.ty))),
       ret: teToTy(te: signature.ret),
     ),
   }
@@ -9452,15 +8999,8 @@ function checkExternPodOutput(
           )
           let shape = nominalShapeSchema(ty: resolved, tenv: tenv)
           produce match constructors {
-            TRecord(names: [_], fields: _) => match shape {
-              TRecord(names: wantedNames, fields: wantedTypes) => checkExternPodFields(
-                wantedNames: wantedNames,
-                wantedTypes: wantedTypes,
-                mappings: mappings,
-                seen: [],
-                span: outputSpan,
-                diags: nonEmpty,
-              ),
+            TRecord(fields: [_]) => match shape {
+              TRecord(fields: wantedTypes) => checkExternPodFields(wantedTypes: wantedTypes, mappings: mappings, seen: [], span: outputSpan, diags: nonEmpty),
               _ => externPodProductError(span: outputSpan, diags: nonEmpty),
             },
             _ => externPodProductError(span: outputSpan, diags: nonEmpty),
@@ -9484,33 +9024,19 @@ function externPodProductError(span: Span, diags: List<Diagnostic>): List<Diagno
   )
 }
 
-function checkExternPodFields(
-  wantedNames: List<String>,
-  wantedTypes: List<Ty>,
-  mappings: List<ExternCPodField>,
-  seen: List<String>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
+function checkExternPodFields(wantedTypes: List<NamedValue<Ty>>, mappings: List<ExternCPodField>, seen: List<String>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
   return match mappings {
     [] => checkExternPodMissingFields(
-      wantedNames: wantedNames,
+      wantedNames: recordFieldNames(fields: wantedTypes),
       mappings: [],
       allMappings: [],
       span: span,
       diags: diags,
     ),
     _ => {
-      let checked = checkExternPodMappings(
-        mappings: mappings,
-        wantedNames: wantedNames,
-        wantedTypes: wantedTypes,
-        seen: seen,
-        span: span,
-        diags: diags,
-      )
+      let checked = checkExternPodMappings(mappings: mappings, wantedTypes: wantedTypes, seen: seen, span: span, diags: diags)
       produce checkExternPodMissingFields(
-        wantedNames: wantedNames,
+        wantedNames: recordFieldNames(fields: wantedTypes),
         mappings: mappings,
         allMappings: mappings,
         span: span,
@@ -9520,19 +9046,12 @@ function checkExternPodFields(
   }
 }
 
-function checkExternPodMappings(
-  mappings: List<ExternCPodField>,
-  wantedNames: List<String>,
-  wantedTypes: List<Ty>,
-  seen: List<String>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
+function checkExternPodMappings(mappings: List<ExternCPodField>, wantedTypes: List<NamedValue<Ty>>, seen: List<String>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
   return match mappings {
     [] => diags,
     [mapping, ...rest] => {
       let ExternCPodField(local: local, foreign: foreign, macro: macro, span: fieldSpan) = mapping
-      let known = if (nameInEnv(name: local, names: wantedNames) == Yes) {
+      let known = if (nameInEnv(name: local, names: recordFieldNames(fields: wantedTypes)) == Yes) {
         produce diags
       } else {
         produce list.append(
@@ -9559,11 +9078,7 @@ function checkExternPodMappings(
           onto: unique,
         )
       }
-      let fieldType = podWantedType(
-        wanted: local,
-        names: wantedNames,
-        types: wantedTypes,
-      )
+      let fieldType = podWantedType(wanted: local, fields: wantedTypes)
       let scalar = match fieldType {
         TInt => match macro {
           None => identifiers,
@@ -9578,14 +9093,7 @@ function checkExternPodMappings(
           onto: identifiers,
         ),
       }
-      produce checkExternPodMappings(
-        mappings: rest,
-        wantedNames: wantedNames,
-        wantedTypes: wantedTypes,
-        seen: list.prepend(item: local, onto: seen),
-        span: span,
-        diags: scalar,
-      )
+      produce checkExternPodMappings(mappings: rest, wantedTypes: wantedTypes, seen: list.prepend(item: local, onto: seen), span: span, diags: scalar)
     },
   }
 }
@@ -9627,19 +9135,10 @@ function podMappingNamed(mappings: List<ExternCPodField>, name: String): Pred {
   }
 }
 
-function podWantedType(wanted: String, names: List<String>, types: List<Ty>): Ty {
-  return match names {
-    [] => THole,
-    [name, ...rest] => match types {
-      [] => THole,
-      [ty, ...typeRest] => if (name == wanted) {
-        produce ty
-      } else {
-        produce podWantedType(wanted: wanted, names: rest, types: typeRest)
-      },
-    },
-  }
+function podWantedType(wanted: String, fields: List<NamedValue<Ty>>): Ty {
+  return lookupRecordField(fields: fields, name: wanted)
 }
+
 
 function isCIdentifier(name: String): Pred {
   if (string.length(of: name) == 0 || util.isIdentStart(ch: util.charAt(s: name, i: 0)) == No) {
@@ -10050,10 +9549,10 @@ function checkTypeExpr(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match ty {
-    TEHole => diags,
+    TEHole => list.append(item: diag.errorHint(code: "E0311", span: span, message: "declaration requires an explicit complete type", hint: "annotate the declaration; unresolved types cannot replace its interface"), onto: diags),
     TEVoid => diags,
-    TERecord(names: _, fields: fields) => checkTypeArgs(
-      args: fields,
+    TERecord(fields: fields) => checkTypeArgs(
+      args: list.map(over: fields, transform: (field: NamedValue<TypeExpr>) => field.value),
       span: span,
       env: env,
       diags: list.append(
@@ -10067,11 +9566,14 @@ function checkTypeExpr(
       ),
     ),
     TENamed(name: name, args: args, linear: _) => {
+      let closed = if (completeTypeExprs(types: args) == Yes && typeHasHole(ty: teToTy(te: ty)) == Yes) {
+        produce list.append(item: diag.errorHint(code: "E0311", span: span, message: "type `" + name + "` requires complete type arguments", hint: "declare every aggregate type argument; the annotation must not produce an unresolved type"), onto: diags)
+      } else { produce diags }
       // Built-in type names always ok; user types should be bound.
       let d1 = if (isBuiltinType(name: name) == Yes) {
-        produce diags
+        produce closed
       } else if (isTypeBound(name: name, env: env) == Yes) {
-        produce diags
+        produce closed
       } else {
         produce list.append(
           item: diag.error(
@@ -10079,13 +9581,13 @@ function checkTypeExpr(
             span: span,
             message: "unbound type `" + name + "`",
           ),
-          onto: diags,
+          onto: closed,
         )
       }
       produce checkTypeArgs(args: args, span: span, env: env, diags: d1)
     },
     TEFun(params: params, ret: ret) => {
-      let d1 = checkTypeArgs(args: params, span: span, env: env, diags: diags)
+      let d1 = checkTypeArgs(args: ast.functionTypeParameterTypes(params: params), span: span, env: env, diags: diags)
       produce checkTypeExpr(ty: ret, span: span, env: env, diags: d1)
     },
   }
@@ -10122,7 +9624,7 @@ function recordRestError(span: Span, diags: List<Diagnostic>): List<Diagnostic> 
 
 function containsAnonymousRecord(t: Ty): Pred {
   return match t {
-    TRecord(names: _, fields: _) => Yes,
+    TRecord(fields: _) => Yes,
     TOption(item: item) => containsAnonymousRecord(t: item),
     TResult(ok: ok, err: err) => if (containsAnonymousRecord(t: ok) == Yes) {
       produce Yes
@@ -10135,8 +9637,8 @@ function containsAnonymousRecord(t: Ty): Pred {
       produce containsAnonymousRecord(t: err)
     },
     TList(item: item) => containsAnonymousRecord(t: item),
-    TFun(labels: _, params: params, ret: ret) => if (
-      typeListContainsAnonymousRecord(types: params) == Yes
+    TFun(params: params, ret: ret) => if (
+      typeListContainsAnonymousRecord(types: parameterTypes(params: params)) == Yes
     ) {
       produce Yes
     } else {
@@ -10187,35 +9689,11 @@ function isBuiltinType(name: String): Pred {
   }
 }
 
-/// Labels and values must be the same length; non-empty labels must be unique.
-function checkCallLabels(
-  labels: List<String>,
-  vals: List<Expr>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  let nl = match list.length(of: labels) {
-    Ok(v) => v,
-    Err(_) => 0,
-  }
-  let nv = match list.length(of: vals) {
-    Ok(v) => v,
-    Err(_) => 0,
-  }
-  let d1 = if (nl == nv) {
-    produce diags
-  } else {
-    produce list.append(
-      item: diag.error(
-        code: "E0710",
-        span: span,
-        message: "call argument labels/values length mismatch",
-      ),
-      onto: diags,
-    )
-  }
-  return checkDupLabels(labels: labels, seen: [], span: span, diags: d1)
+/// Argument labels are attached to their values; named labels must be unique.
+function checkCallLabels(vals: List<LabeledValue<Expr>>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return checkDupLabels(arguments: vals, seen: [], span: span, diags: diags)
 }
+
 
 /// Dict syntax admits only String and Int literal keys (enforced by the
 /// parser), so duplicate identity is decidable at check time. Rejecting here
@@ -10292,40 +9770,18 @@ function dictLiteralKeyDisplay(key: Expr): String {
   }
 }
 
-function checkDupLabels(
-  labels: List<String>,
-  seen: List<String>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match labels {
+function checkDupLabels(arguments: List<LabeledValue<Expr>>, seen: List<String>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match arguments {
     [] => diags,
-    [lab, ...rest] => if (lab == "") {
-      produce checkDupLabels(labels: rest, seen: seen, span: span, diags: diags)
-    } else if (nameInEnv(name: lab, names: seen) == Yes) {
-      produce checkDupLabels(
-        labels: rest,
-        seen: seen,
-        span: span,
-        diags: list.append(
-          item: diag.error(
-            code: "E0714",
-            span: span,
-            message: "duplicate argument label `" + lab + "`",
-          ),
-          onto: diags,
-        ),
-      )
-    } else {
-      produce checkDupLabels(
-        labels: rest,
-        seen: list.prepend(item: lab, onto: seen),
-        span: span,
-        diags: diags,
-      )
+    [argument, ...rest] => match argument.label {
+      None => checkDupLabels(arguments: rest, seen: seen, span: span, diags: diags),
+      Some(label) => if (nameInEnv(name: label, names: seen) == Yes) {
+        produce checkDupLabels(arguments: rest, seen: seen, span: span, diags: list.append(item: diag.error(code: "E0714", span: span, message: "duplicate argument label `" + label + "`"), onto: diags))
+      } else { produce checkDupLabels(arguments: rest, seen: list.prepend(item: label, onto: seen), span: span, diags: diags) },
     },
   }
 }
+
 
 function nameInEnv(name: String, names: List<String>): Pred {
   return match names {
@@ -10338,50 +9794,52 @@ function nameInEnv(name: String, names: List<String>): Pred {
   }
 }
 
-function checkCallType(
-  callee: Expr,
-  labels: List<String>,
-  vals: List<Expr>,
-  env: Env,
-  tenv: TypeEnv,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match synthCallCallee(callee: callee, labels: labels, vals: vals, tenv: tenv) {
-    TFun(labels: expectedLabels, params: expectedParams, ret: _) => {
-      let extraChecked = checkExtraCallLabels(
-        expectedLabels: expectedLabels,
-        labels: labels,
-        span: span,
-        diags: diags,
-      )
-      let missingChecked = checkMissingCallLabels(
-        expectedLabels: expectedLabels,
-        labels: labels,
-        vals: vals,
-        span: span,
-        diags: extraChecked,
-      )
-      produce checkCallArgsAgainst(
-        expectedLabels: expectedLabels,
-        expectedParams: expectedParams,
-        labels: labels,
-        vals: vals,
-        env: env,
-        tenv: tenv,
-        span: span,
-        diags: missingChecked,
-      )
+function checkCallType(callee: Expr, vals: List<LabeledValue<Expr>>, env: Env, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match synthCallCallee(callee: callee, vals: vals, tenv: tenv) {
+    TFun(params: expectedParams, ret: expectedRet) => {
+      // R-CALL-LABELS: every written call of a function value is labeled.
+      // A value whose function type declares no labels cannot be called
+      // until its type names them. Payload constructors and the
+      // `schema.shape` intrinsic (§17) stay positional.
+      let hasArguments = match vals { [] => false, _ => true }
+      let labeled = if (hasArguments && parameterHasPositional(params: expectedParams) == Yes && calleePositionalByDesign(callee: callee, tenv: tenv) == No) {
+        produce list.append(item: diag.errorHint(
+          code: "E0711",
+          span: exprSpan(e: callee),
+          message: "function value of type `" + typeDisplay(t: TFun(params: expectedParams, ret: expectedRet)) + "` has no parameter labels to call it with",
+          hint: "name the parameters in its type, for example `(item: T) => U`; every call of a function value is labeled",
+        ), onto: diags)
+      } else {
+        produce diags
+      }
+      let extraChecked = checkExtraCallLabels(expectedParams: expectedParams, vals: vals, span: span, diags: labeled)
+      let missingChecked = checkMissingCallLabels(expectedParams: expectedParams, vals: vals, span: span, diags: extraChecked)
+      produce checkCallArgsAgainst(expectedParams: expectedParams, vals: vals, env: env, tenv: tenv, span: span, diags: missingChecked)
     },
-    _ => checkExprs(
-      items: vals,
-      env: env,
-      tenv: tenv,
-      expected: THole,
-      diags: diags,
-    ),
+    calleeTy => checkExprs(items: argumentValues(args: vals), env: env, tenv: tenv, expected: THole, diags: if (valueTypeNotCallable(ty: calleeTy) == Yes) {
+      produce list.append(item: diag.errorHint(
+        code: "E0401",
+        span: exprSpan(e: callee),
+        message: "cannot call a value of type `" + tyName(t: calleeTy) + "`",
+        hint: "a local binding shadows any same-file function of the same name; rename the binding or the function",
+      ), onto: diags)
+    } else {
+      produce diags
+    }),
   }
 }
+
+/// Concrete scalar and aggregate values are never callable. Calling one used
+/// to type-check silently while the emitters called the value (for example a
+/// `Bool` parameter shadowing a same-file function).
+function valueTypeNotCallable(ty: Ty): Pred {
+  return match ty {
+    TInt | TBool | TStr | TFloat => Yes,
+    TList(item: _) | TOption(item: _) | TResult(ok: _, err: _) | TAsyncResult(ok: _, err: _) | TRecord(fields: _) => Yes,
+    _ => No,
+  }
+}
+
 
 function isSchemaCompilerHookCall(callee: Expr, tenv: TypeEnv): Pred {
   return match callee {
@@ -10405,7 +9863,7 @@ function isSchemaCompilerHookCall(callee: Expr, tenv: TypeEnv): Pred {
 /// source labels and the annotated `Schema<T>` are still available.
 function checkSchemaShapeCall(
   callee: Expr,
-  vals: List<Expr>,
+  vals: List<LabeledValue<Expr>>,
   expected: Ty,
   tenv: TypeEnv,
   span: Span,
@@ -10433,21 +9891,13 @@ function checkSchemaShapeCall(
     } else {
       let shape = nominalShapeSchema(ty: target, tenv: tenv)
       return match shape {
-        TRecord(names: wantedNames, fields: wantedFields) => match firstValue(values: vals) {
+        TRecord(fields: wantedFields) => match firstValue(values: vals) {
           Some(fieldsValue) => match fieldsValue {
-            ERecord(names: actualNames, vals: actualValues, span: _) => {
-              let checked = checkSchemaShapeFields(
-                wantedNames: wantedNames,
-                wantedFields: wantedFields,
-                actualNames: actualNames,
-                actualValues: actualValues,
-                tenv: tenv,
-                span: span,
-                diags: diags,
-              )
+            ERecord(fields: actualValues, span: _) => {
+              let checked = checkSchemaShapeFields(wantedFields: wantedFields, actualFields: actualValues, tenv: tenv, span: span, diags: diags)
               produce checkSchemaShapeUnknownFields(
-                actualNames: actualNames,
-                wantedNames: wantedNames,
+                actualFields: actualValues,
+                wantedFields: wantedFields,
                 span: span,
                 diags: checked,
               )
@@ -10497,250 +9947,182 @@ function isModuleMember(
 }
 
 function nominalShapeSchema(ty: Ty, tenv: TypeEnv): Ty {
-  return match ty {
-    TNamed(name) => lookupTy(tenv: tenv, name: typeSchemaName(typeName: name)),
-    TApplied(name: name, args: _) => lookupTy(
-      tenv: tenv,
-      name: typeSchemaName(typeName: name),
-    ),
+  let schema = match ty {
+    TNamed(name) | TApplied(name: name, args: _) => lookupTy(tenv: tenv, name: typeSchemaName(typeName: name)),
     _ => THole,
   }
+  return match schema {
+    TFun(params: parameters, ret: nominal) => TRecord(fields: list.map(over: specializeConstructorParameters(parameters: parameters, nominal: nominal, actual: ty), transform: (parameter: LabeledValue<Ty>) => NamedValue(name: match parameter.label { Some(name) => name, None => panic("nominal shape constructor field must have a name") }, value: parameter.value))),
+    _ => schema,
+  }
 }
 
-function checkSchemaShapeFields(
-  wantedNames: List<String>,
-  wantedFields: List<Ty>,
-  actualNames: List<String>,
-  actualValues: List<Expr>,
-  tenv: TypeEnv,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match wantedNames {
+function specializeConstructorParameters(parameters: List<LabeledValue<Ty>>, nominal: Ty, actual: Ty): List<LabeledValue<Ty>> {
+  let inferred = inferTypeVariables(pattern: nominal, actual: actual, inference: GenericInference(bindings: [], consistent: true))
+  return substituteParams(params: parameters, bindings: inferred.bindings)
+}
+
+function checkSchemaShapeFields(wantedFields: List<NamedValue<Ty>>, actualFields: List<NamedValue<Expr>>, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match wantedFields {
     [] => diags,
-    [wantedName, ...wantedNameRest] => match wantedFields {
-      [] => diags,
-      [wantedType, ...wantedTypeRest] => match findRecordValue(
-        wanted: wantedName,
-        names: actualNames,
-        values: actualValues,
-      ) {
-        None => checkSchemaShapeFields(
-          wantedNames: wantedNameRest,
-          wantedFields: wantedTypeRest,
-          actualNames: actualNames,
-          actualValues: actualValues,
-          tenv: tenv,
-          span: span,
-          diags: list.append(
-            item: diag.error(
-              code: "E0862",
-              span: span,
-              message: "schema.shape is missing field `" + wantedName + "`",
-            ),
-            onto: diags,
-          ),
-        ),
+    [field, ...rest] => {
+      let checked = match findRecordValue(wanted: field.name, fields: actualFields) {
+        None => list.append(item: diag.error(code: "E0862", span: span, message: "schema.shape is missing field `" + field.name + "`"), onto: diags),
         Some(value) => {
           let actualType = fieldItemType(field: synthExpr(e: value, tenv: tenv))
-          let checked = if (actualType == THole) {
-            produce list.append(
-              item: diag.error(
-                code: "E0863",
-                span: exprSpan(e: value),
-                message: "field `" + wantedName + "` does not have a known Field<T> type",
-              ),
-              onto: diags,
-            )
-          } else if (tyEq(a: wantedType, b: actualType) == Yes) {
-            produce diags
-          } else {
-            produce list.append(
-              item: diag.error(
-                code: "E0863",
-                span: exprSpan(e: value),
-                message: "descriptor for field `" + wantedName + "` produces `"
-                  + tyName(t: actualType) + "`, expected `" + tyName(t: wantedType) + "`",
-              ),
-              onto: diags,
-            )
+          produce if (actualType == THole) {
+            produce list.append(item: diag.error(code: "E0863", span: exprSpan(e: value), message: "field `" + field.name + "` does not have a known Field<T> type"), onto: diags)
+          } else if (tyEq(a: field.value, b: actualType) == Yes) { produce diags } else {
+            produce list.append(item: diag.error(code: "E0863", span: exprSpan(e: value), message: "descriptor for field `" + field.name + "` produces `" + tyName(t: actualType) + "`, expected `" + tyName(t: field.value) + "`"), onto: diags)
           }
-          produce checkSchemaShapeFields(
-            wantedNames: wantedNameRest,
-            wantedFields: wantedTypeRest,
-            actualNames: actualNames,
-            actualValues: actualValues,
-            tenv: tenv,
-            span: span,
-            diags: checked,
-          )
         },
-      },
+      }
+      produce checkSchemaShapeFields(wantedFields: rest, actualFields: actualFields, tenv: tenv, span: span, diags: checked)
     },
   }
 }
 
-function checkSchemaShapeUnknownFields(
-  actualNames: List<String>,
-  wantedNames: List<String>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match actualNames {
+
+function checkSchemaShapeUnknownFields(actualFields: List<NamedValue<Expr>>, wantedFields: List<NamedValue<Ty>>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match actualFields {
     [] => diags,
-    [name, ...rest] => checkSchemaShapeUnknownFields(
-      actualNames: rest,
-      wantedNames: wantedNames,
-      span: span,
-      diags: if (nameInList(names: wantedNames, name: name) == Yes) {
-        produce diags
-      } else {
-        produce list.append(
-          item: diag.error(
-            code: "E0864",
-            span: span,
-            message: "schema.shape has unknown field `" + name + "`",
-          ),
-          onto: diags,
-        )
-      },
-    ),
+    [field, ...rest] => checkSchemaShapeUnknownFields(actualFields: rest, wantedFields: wantedFields, span: span, diags: nameInList(names: recordFieldNames(fields: wantedFields), name: field.name) == Yes ? diags : list.append(item: diag.error(code: "E0864", span: span, message: "schema.shape has unknown field `" + field.name + "`"), onto: diags)),
   }
 }
 
-function findRecordValue(
-  wanted: String,
-  names: List<String>,
-  values: List<Expr>,
-): Option<Expr> {
-  return match names {
-    [] => None,
-    [name, ...nameRest] => match values {
+
+function findRecordValue(wanted: String, fields: List<NamedValue<Expr>>): Option<Expr> {
+  return match fields { [] => None, [field, ...rest] => field.name == wanted ? Some(field.value) : findRecordValue(wanted: wanted, fields: rest) }
+}
+
+
+function firstValue(values: List<LabeledValue<Expr>>): Option<Expr> {
+  return match values { [] => None, [argument, ..._] => Some(argument.value) }
+}
+
+
+function checkExtraCallLabels(expectedParams: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  let expectedCount = match list.length(of: expectedParams) { Ok(count) => count, Err(_) => panic("call protocol arity overflow") }
+  let actualCount = match list.length(of: vals) { Ok(count) => count, Err(_) => panic("call arguments count overflow") }
+  let arityChecked = actualCount > expectedCount ? list.append(item: diag.error(code: "E0713", span: span, message: "too many arguments in call"), onto: diags) : diags
+  return checkWrittenCallLabels(expectedParams: expectedParams, vals: vals, positional: parameterHasPositional(params: expectedParams), span: span, diags: arityChecked)
+}
+
+/// An unlabeled function annotation (`(Int) => Int`) takes its call labels
+/// from the lambda or declared function it binds; labeled annotations keep
+/// their own labels (a lambda may name its parameters differently).
+function functionLabelsFromValue(annotated: Ty, value: Ty): Ty {
+  return match annotated {
+    TFun(params: params, ret: ret) => if (parameterHasPositional(params: params) == No) { produce annotated } else {
+      produce match value {
+        TFun(params: valueParams, ret: _) => match zipValueLabels(annotated: params, value: valueParams, acc: []) {
+          Some(labeled) => TFun(params: labeled, ret: ret),
+          None => annotated,
+        },
+        _ => annotated,
+      }
+    },
+    _ => annotated,
+  }
+}
+
+function zipValueLabels(annotated: List<LabeledValue<Ty>>, value: List<LabeledValue<Ty>>, acc: List<LabeledValue<Ty>>): Option<List<LabeledValue<Ty>>> {
+  return match annotated {
+    [] => match value { [] => Some(list.reverse(of: acc)), _ => None },
+    [param, ...rest] => match value {
       [] => None,
-      [value, ...valueRest] => if (name == wanted) {
-        produce Some(value)
-      } else {
-        produce findRecordValue(wanted: wanted, names: nameRest, values: valueRest)
-      },
+      [source, ...sources] => zipValueLabels(annotated: rest, value: sources, acc: list.prepend(item: LabeledValue(label: match param.label {
+        Some(label) => Some(label),
+        None => source.label,
+      }, value: param.value), onto: acc)),
     },
   }
 }
 
-function firstValue(values: List<Expr>): Option<Expr> {
-  return match values {
-    [] => None,
-    [value, ..._] => Some(value),
-  }
-}
-
-function checkExtraCallLabels(
-  expectedLabels: List<String>,
-  labels: List<String>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match labels {
+/// Spec §4.1: no binder may bind a name currently bound to an imported
+/// module, so a dotted head is classifiable by scope alone (E0422).
+function namesShadowModule(names: List<String>, span: Span, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  return match names {
     [] => diags,
-    [label, ...rest] => {
-      let next = if (label == "" || nameInEnv(name: label, names: expectedLabels) == Yes) {
-        produce diags
-      } else {
-        produce list.append(
-          item: diag.error(
-            code: "E0713",
-            span: span,
-            message: "unknown label `" + label + "` in call to function",
-          ),
-          onto: diags,
-        )
-      }
-      produce checkExtraCallLabels(
-        expectedLabels: expectedLabels,
-        labels: rest,
+    [name, ...rest] => namesShadowModule(names: rest, span: span, tenv: tenv, diags: match lookupTy(tenv: tenv, name: name) {
+      TModule(path: path) => list.append(item: diag.errorHint(
+        code: "E0422",
         span: span,
-        diags: next,
-      )
-    },
+        message: "binding `" + name + "` shadows the imported module `" + path + "`",
+        hint: "rename the binding; a module alias keeps one meaning throughout its file (§4.1)",
+      ), onto: diags),
+      _ => diags,
+    }),
   }
 }
 
-function checkMissingCallLabels(
-  expectedLabels: List<String>,
-  labels: List<String>,
-  vals: List<Expr>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match expectedLabels {
+function paramsShadowModule(params: List<Param>, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  return match params {
     [] => diags,
-    [expected, ...rest] => {
-      let next = if (expected == ""
-        || callContainsLabel(expected: expected, labels: labels, vals: vals) == Yes) {
-        produce diags
-      } else {
-        produce list.append(
-          item: diag.error(
-            code: "E0712",
-            span: span,
-            message: "missing label `" + expected + "` in call",
-          ),
-          onto: diags,
-        )
-      }
-      produce checkMissingCallLabels(
-        expectedLabels: rest,
-        labels: labels,
-        vals: vals,
-        span: span,
-        diags: next,
-      )
-    },
+    [param, ...rest] => paramsShadowModule(params: rest, tenv: tenv, diags: namesShadowModule(names: [param.name], span: param.span, tenv: tenv, diags: diags)),
   }
 }
 
-function callContainsLabel(expected: String, labels: List<String>, vals: List<Expr>): Pred {
-  return match labels {
+function calleePositionalByDesign(callee: Expr, tenv: TypeEnv): Pred {
+  if (isModuleMember(callee: callee, modulePath: "uno:schema", member: "shape", tenv: tenv) == Yes) {
+    return Yes
+  }
+  return match callee {
+    EVar(name: name, span: _) => util.isUpperIdent(name: name),
+    EField(base: _, name: name, span: _) => util.isUpperIdent(name: name),
+    _ => No,
+  }
+}
+
+function parameterHasPositional(params: List<LabeledValue<Ty>>): Pred {
+  return match params {
     [] => No,
-    [label, ...labelRest] => match vals {
-      [] => No,
-      [value, ...valueRest] => if (callLabelMatches(
-        expected: expected,
-        actual: label,
-        value: value,
-      ) == Yes) {
-        produce Yes
-      } else {
-        produce callContainsLabel(
-          expected: expected,
-          labels: labelRest,
-          vals: valueRest,
-        )
-      },
+    [parameter, ...rest] => parameter.label == None ? Yes : parameterHasPositional(params: rest),
+  }
+}
+
+function checkWrittenCallLabels(expectedParams: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, positional: Pred, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match vals {
+    [] => diags,
+    [argument, ...rest] => {
+      let next = match argument.label {
+        Some(label) => parameterHasLabel(params: expectedParams, label: label) == Yes ? diags : list.append(item: diag.error(code: "E0713", span: span, message: "unknown label `" + label + "` in call to function"), onto: diags),
+        None => if (positional == Yes) { produce diags } else {
+          produce match argument.value {
+            EVar(name, _) => parameterHasLabel(params: expectedParams, label: name) == Yes ? diags : list.append(item: diag.error(code: "E0713", span: span, message: "unknown punned label `" + name + "` in call to function"), onto: diags),
+            _ => list.append(item: diag.error(code: "E0711", span: exprSpan(e: argument.value), message: "unlabeled argument in call to a named function protocol"), onto: diags),
+          }
+        },
+      }
+      produce checkWrittenCallLabels(expectedParams: expectedParams, vals: rest, positional: positional, span: span, diags: next)
     },
   }
 }
 
-function checkCallArgsAgainst(
-  expectedLabels: List<String>,
-  expectedParams: List<Ty>,
-  labels: List<String>,
-  vals: List<Expr>,
-  env: Env,
-  tenv: TypeEnv,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return checkCallArgsAgainstGo(
-    expectedLabels: expectedLabels,
-    expectedParams: expectedParams,
-    labels: labels,
-    vals: vals,
-    used: [],
-    env: env,
-    tenv: tenv,
-    span: span,
-    diags: diags,
-  )
+function checkMissingCallLabels(expectedParams: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return checkMissingCallArguments(params: expectedParams, values: vals, used: [], span: span, diags: diags)
+}
+
+function checkMissingCallArguments(params: List<LabeledValue<Ty>>, values: List<LabeledValue<Expr>>, used: List<Int>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match params {
+    [] => diags,
+    [parameter, ...rest] => match findCallArg(expected: parameter.label, vals: values, used: used, index: 0) {
+      None => checkMissingCallArguments(params: rest, values: values, used: used, span: span, diags: list.append(item: diag.error(code: "E0712", span: span, message: match parameter.label { Some(label) => "missing label `" + label + "` in call", None => "missing positional argument in call" }), onto: diags)),
+      Some(found) => checkMissingCallArguments(params: rest, values: values, used: list.prepend(item: found.index, onto: used), span: span, diags: diags),
+    },
+  }
+}
+
+function callContainsLabel(expected: Option<String>, vals: List<LabeledValue<Expr>>): Pred {
+  return match vals {
+    [] => No,
+    [argument, ...rest] => callLabelMatches(expected: expected, argument: argument) == Yes ? Yes : callContainsLabel(expected: expected, vals: rest),
+  }
+}
+
+
+function checkCallArgsAgainst(expectedParams: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, env: Env, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return checkCallArgsAgainstGo(expectedParams: expectedParams, vals: vals, used: [], env: env, tenv: tenv, span: span, diags: diags)
 }
 
 type FoundCallArg = FoundCallArg(value: Expr, index: Int)
@@ -10751,130 +10133,50 @@ type GenericInference = GenericInference(
   consistent: Bool,
 )
 
-function instantiateFunctionForCall(
-  fnTy: Ty,
-  labels: List<String>,
-  vals: List<Expr>,
-  tenv: TypeEnv,
-): Ty {
+function instantiateFunctionForCall(fnTy: Ty, vals: List<LabeledValue<Expr>>, tenv: TypeEnv): Ty {
   return match fnTy {
-    TFun(labels: expectedLabels, params: params, ret: ret) => {
-      let inferred = inferCallTypes(
-        expectedLabels: expectedLabels,
-        params: params,
-        labels: labels,
-        vals: vals,
-        used: [],
-        tenv: tenv,
-        inference: GenericInference(bindings: [], consistent: true),
-      )
-      produce TFun(
-        labels: expectedLabels,
-        params: substituteTypes(types: params, bindings: inferred.bindings),
-        ret: substituteType(ty: ret, bindings: inferred.bindings),
-      )
+    TFun(params: params, ret: ret) => {
+      let inferred = inferCallTypes(params: params, vals: vals, used: [], tenv: tenv, inference: GenericInference(bindings: [], consistent: true))
+      produce TFun(params: substituteParams(params: params, bindings: inferred.bindings), ret: substituteType(ty: ret, bindings: inferred.bindings))
     },
     _ => fnTy,
   }
 }
+
 
 /// Instantiate a pipeline stage with the implicit first argument before
 /// checking its written arguments. Source-backed standard-library metadata
 /// retains real generic variables, so the pipe subject must participate in
 /// the same inference as an explicitly written first argument.
-function instantiateFunctionForPipe(
-  fnTy: Ty,
-  subjectTy: Ty,
-  labels: List<String>,
-  vals: List<Expr>,
-  tenv: TypeEnv,
-): Ty {
+function instantiateFunctionForPipe(fnTy: Ty, subjectTy: Ty, vals: List<LabeledValue<Expr>>, tenv: TypeEnv): Ty {
   return match fnTy {
-    TFun(labels: expectedLabels, params: params, ret: ret) => match expectedLabels {
+    TFun(params: params, ret: ret) => match params {
       [] => fnTy,
-      [_, ...remainingLabels] => match params {
-        [] => fnTy,
-        [subjectPattern, ...remainingParams] => {
-          let seeded = inferTypeVariables(
-            pattern: subjectPattern,
-            actual: subjectTy,
-            inference: GenericInference(bindings: [], consistent: true),
-          )
-          let inferred = inferCallTypes(
-            expectedLabels: remainingLabels,
-            params: remainingParams,
-            labels: labels,
-            vals: vals,
-            used: [],
-            tenv: tenv,
-            inference: seeded,
-          )
-          produce TFun(
-            labels: expectedLabels,
-            params: substituteTypes(types: params, bindings: inferred.bindings),
-            ret: substituteType(ty: ret, bindings: inferred.bindings),
-          )
-        },
+      [subject, ...remaining] => {
+        let seeded = inferTypeVariables(pattern: subject.value, actual: subjectTy, inference: GenericInference(bindings: [], consistent: true))
+        let inferred = inferCallTypes(params: remaining, vals: vals, used: [], tenv: tenv, inference: seeded)
+        produce TFun(params: substituteParams(params: params, bindings: inferred.bindings), ret: substituteType(ty: ret, bindings: inferred.bindings))
       },
     },
     _ => fnTy,
   }
 }
 
-function inferCallTypes(
-  expectedLabels: List<String>,
-  params: List<Ty>,
-  labels: List<String>,
-  vals: List<Expr>,
-  used: List<Int>,
-  tenv: TypeEnv,
-  inference: GenericInference,
-): GenericInference {
-  return match expectedLabels {
+
+function inferCallTypes(params: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, used: List<Int>, tenv: TypeEnv, inference: GenericInference): GenericInference {
+  return match params {
     [] => inference,
-    [expectedLabel, ...labelRest] => match params {
-      [] => inference,
-      [param, ...paramRest] => match findCallArg(
-        expected: expectedLabel,
-        labels: labels,
-        vals: vals,
-        used: used,
-        index: 0,
-      ) {
-        None => inferCallTypes(
-          expectedLabels: labelRest,
-          params: paramRest,
-          labels: labels,
-          vals: vals,
-          used: used,
-          tenv: tenv,
-          inference: inference,
-        ),
-        Some(found) => {
-          let contextualParam = substituteType(ty: param, bindings: inference.bindings)
-          let actual = synthCallArgument(
-            value: found.value,
-            expected: contextualParam,
-            tenv: tenv,
-          )
-          produce inferCallTypes(
-            expectedLabels: labelRest,
-            params: paramRest,
-            labels: labels,
-            vals: vals,
-            used: list.prepend(item: found.index, onto: used),
-            tenv: tenv,
-            inference: inferTypeVariables(
-              pattern: param,
-              actual: actual,
-              inference: inference,
-            ),
-          )
-        },
+    [parameter, ...rest] => match findCallArg(expected: parameter.label, vals: vals, used: used, index: 0) {
+      None => inferCallTypes(params: rest, vals: vals, used: used, tenv: tenv, inference: inference),
+      Some(found) => {
+        let contextual = substituteType(ty: parameter.value, bindings: inference.bindings)
+        let actual = synthCallArgument(value: found.value, expected: contextual, tenv: tenv)
+        produce inferCallTypes(params: rest, vals: vals, used: list.prepend(item: found.index, onto: used), tenv: tenv, inference: inferTypeVariables(pattern: parameter.value, actual: actual, inference: inference))
       },
     },
   }
 }
+
 
 /// Synthesize a callback after earlier call arguments have instantiated its
 /// input type. This is the inference counterpart to `checkCallArgStruct`'s
@@ -10883,14 +10185,10 @@ function inferCallTypes(
 function synthCallArgument(value: Expr, expected: Ty, tenv: TypeEnv): Ty {
   return match value {
     ELambda(params: params, body: body, span: _) => match expected {
-      TFun(labels: labels, params: expectedParams, ret: _) => TFun(
-        labels: labels,
-        params: expectedParams,
-        ret: synthExpr(
+      TFun(params: expectedParams, ret: _) => TFun(params: expectedParams, ret: synthExpr(
           e: body,
           tenv: bindParamTysExpected(params: params, expected: expected, tenv: tenv),
-        ),
-      ),
+        )),
       _ => synthExpr(e: value, tenv: tenv),
     },
     _ => synthExpr(e: value, tenv: tenv),
@@ -10964,13 +10262,13 @@ function inferTypeVariables(
         ),
         _ => inference,
       },
-      TRecord(names: expectedNames, fields: expectedFields) => match actual {
-        TRecord(names: actualNames, fields: actualFields) => if (
-          stringListsEq(a: expectedNames, b: actualNames) == Yes
+      TRecord(fields: expectedFields) => match actual {
+        TRecord(fields: actualFields) => if (
+          stringListsEq(a: recordFieldNames(fields: expectedFields), b: recordFieldNames(fields: actualFields)) == Yes
         ) {
           produce inferTypeVariableLists(
-            patterns: expectedFields,
-            actuals: actualFields,
+            patterns: recordFieldTypes(fields: expectedFields),
+            actuals: recordFieldTypes(fields: actualFields),
             inference: inference,
           )
         } else {
@@ -10978,13 +10276,13 @@ function inferTypeVariables(
         },
         _ => inference,
       },
-      TFun(labels: _, params: expectedParams, ret: expectedRet) => match actual {
-        TFun(labels: _, params: actualParams, ret: actualRet) => inferTypeVariables(
+      TFun(params: expectedParams, ret: expectedRet) => match actual {
+        TFun(params: actualParams, ret: actualRet) => inferTypeVariables(
           pattern: expectedRet,
           actual: actualRet,
           inference: inferTypeVariableLists(
-            patterns: expectedParams,
-            actuals: actualParams,
+            patterns: parameterTypes(params: expectedParams),
+            actuals: parameterTypes(params: actualParams),
             inference: inference,
           ),
         ),
@@ -11071,15 +10369,8 @@ function substituteType(ty: Ty, bindings: List<GenericBinding>): Ty {
       err: substituteType(ty: err, bindings: bindings),
     ),
     TList(item: item) => TList(item: substituteType(ty: item, bindings: bindings)),
-    TRecord(names: names, fields: fields) => TRecord(
-      names: names,
-      fields: substituteTypes(types: fields, bindings: bindings),
-    ),
-    TFun(labels: labels, params: params, ret: ret) => TFun(
-      labels: labels,
-      params: substituteTypes(types: params, bindings: bindings),
-      ret: substituteType(ty: ret, bindings: bindings),
-    ),
+    TRecord(fields: fields) => TRecord(fields: list.map(over: (fields), transform: (field: NamedValue<Ty>) => NamedValue(name: field.name, value: substituteType(ty: field.value, bindings: (bindings))))),
+    TFun(params: params, ret: ret) => TFun(params: substituteParams(params: params, bindings: bindings), ret: substituteType(ty: ret, bindings: bindings)),
     _ => ty,
   }
 }
@@ -11105,112 +10396,43 @@ function callArgIndexUsed(used: List<Int>, index: Int): Pred {
   }
 }
 
-function findCallArg(
-  expected: String,
-  labels: List<String>,
-  vals: List<Expr>,
-  used: List<Int>,
-  index: Int,
-): Option<FoundCallArg> {
-  return match findExactCallArg(
-    expected: expected,
-    labels: labels,
-    vals: vals,
-    used: used,
-    index: index,
-  ) {
+function findCallArg(expected: Option<String>, vals: List<LabeledValue<Expr>>, used: List<Int>, index: Int): Option<FoundCallArg> {
+  return match findExactCallArg(expected: expected, vals: vals, used: used, index: index) {
     Some(found) => Some(found),
-    None => findPositionalCallArg(labels: labels, vals: vals, used: used, index: 0),
+    None => findPositionalCallArg(vals: vals, used: used, index: 0),
   }
 }
 
-function findExactCallArg(
-  expected: String,
-  labels: List<String>,
-  vals: List<Expr>,
-  used: List<Int>,
-  index: Int,
-): Option<FoundCallArg> {
-  return match labels {
+
+function findExactCallArg(expected: Option<String>, vals: List<LabeledValue<Expr>>, used: List<Int>, index: Int): Option<FoundCallArg> {
+  return match vals {
     [] => None,
-    [label, ...labelRest] => match vals {
-      [] => None,
-      [value, ...valueRest] => if (callArgIndexUsed(used: used, index: index) == No
-        && callLabelMatches(expected: expected, actual: label, value: value) == Yes) {
-        produce Some(FoundCallArg(value: value, index: index))
-      } else {
-        produce findExactCallArg(
-          expected: expected,
-          labels: labelRest,
-          vals: valueRest,
-          used: used,
-          index: match index + 1 { Ok(v) => v, Err(_) => index },
-        )
-      },
-    },
+    [argument, ...rest] => if (callArgIndexUsed(used: used, index: index) == No && callLabelMatches(expected: expected, argument: argument) == Yes) {
+      produce Some(FoundCallArg(value: argument.value, index: index))
+    } else { produce findExactCallArg(expected: expected, vals: rest, used: used, index: advanceCallIndex(index: index)) },
   }
 }
+
 
 /// After trying exact labels and puns, an unlabeled expression may fill the
 /// next protocol slot positionally.
-function findPositionalCallArg(
-  labels: List<String>,
-  vals: List<Expr>,
-  used: List<Int>,
-  index: Int,
-): Option<FoundCallArg> {
-  return match labels {
+function findPositionalCallArg(vals: List<LabeledValue<Expr>>, used: List<Int>, index: Int): Option<FoundCallArg> {
+  return match vals {
     [] => None,
-    [label, ...labelRest] => match vals {
-      [] => None,
-      [value, ...valueRest] => if (label == ""
-        && callArgIndexUsed(used: used, index: index) == No) {
-        produce Some(FoundCallArg(value: value, index: index))
-      } else {
-        produce findPositionalCallArg(
-          labels: labelRest,
-          vals: valueRest,
-          used: used,
-          index: match index + 1 { Ok(v) => v, Err(_) => index },
-        )
-      },
-    },
+    [argument, ...rest] => if (argument.label == None && callArgIndexUsed(used: used, index: index) == No) {
+      produce Some(FoundCallArg(value: argument.value, index: index))
+    } else { produce findPositionalCallArg(vals: rest, used: used, index: advanceCallIndex(index: index)) },
   }
 }
 
-function checkCallArgsAgainstGo(
-  expectedLabels: List<String>,
-  expectedParams: List<Ty>,
-  labels: List<String>,
-  vals: List<Expr>,
-  used: List<Int>,
-  env: Env,
-  tenv: TypeEnv,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match expectedLabels {
+
+function checkCallArgsAgainstGo(expectedParams: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, used: List<Int>, env: Env, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match expectedParams {
     [] => diags,
-    [expectedLabel, ...expectedLabelRest] => match expectedParams {
-      [] => diags,
-      [expectedTy, ...expectedTyRest] => match findCallArg(
-        expected: expectedLabel,
-        labels: labels,
-        vals: vals,
-        used: used,
-        index: 0,
-      ) {
-        None => checkCallArgsAgainstGo(
-          expectedLabels: expectedLabelRest,
-          expectedParams: expectedTyRest,
-          labels: labels,
-          vals: vals,
-          used: used,
-          env: env,
-          tenv: tenv,
-          span: span,
-          diags: diags,
-        ),
+    [parameter, ...rest] => {
+      let expectedTy = parameter.value
+      produce match findCallArg(expected: parameter.label, vals: vals, used: used, index: 0) {
+        None => checkCallArgsAgainstGo(expectedParams: rest, vals: vals, used: used, env: env, tenv: tenv, span: span, diags: diags),
         Some(found) => {
             let value = found.value
             let actualTy = synthExpr(e: value, tenv: tenv)
@@ -11242,26 +10464,15 @@ function checkCallArgsAgainstGo(
               expected: expectedTy,
               diags: d2,
             )
-            produce checkCallArgsAgainstGo(
-              expectedLabels: expectedLabelRest,
-              expectedParams: expectedTyRest,
-              labels: labels,
-              vals: vals,
-              used: list.prepend(item: found.index, onto: used),
-              env: env,
-              tenv: tenv,
-              span: span,
-              diags: d3,
-            )
+            produce checkCallArgsAgainstGo(expectedParams: rest, vals: vals, used: list.prepend(item: found.index, onto: used), env: env, tenv: tenv, span: span, diags: d3)
           },
-      },
+      }
     },
   }
 }
 
-/// Bidirectional lambda inference is a call-site behavior in Uno: a declared
-/// callback parameter supplies the missing lambda parameter types. Other
-/// contexts retain E0311 and require an explicit annotation.
+/// Call arguments retain their borrow handling and use the same expected-type
+/// lambda checker as annotated value bindings.
 function checkCallArgStruct(
   e: Expr,
   env: Env,
@@ -11293,26 +10504,7 @@ function checkCallArgStruct(
         diags: checkedOffset,
       )
     },
-    ELambda(params: params, body: body, span: _) => {
-      let env1 = bindParams(params: params, env: env)
-      let tenv1 = bindTy(
-        tenv: bindParamTysExpected(params: params, expected: expected, tenv: tenv),
-        name: "__uno_enclosing_return_type",
-        ty: THole,
-      )
-      let bodyExpected = match expected {
-        TFun(labels: _, params: _, ret: ret) => ret,
-        _ => THole,
-      }
-      let shaped = checkValueExprShape(e: body, tenv: tenv1, diags: diags)
-      produce checkExpr(
-        e: body,
-        env: env1,
-        tenv: tenv1,
-        expected: bodyExpected,
-        diags: shaped,
-      )
-    },
+    ELambda(params: params, body: body, span: _) => checkLambda(params: params, body: body, env: env, tenv: tenv, expected: expected, diags: diags),
     _ => checkExprStruct(
       e: e,
       env: env,
@@ -11323,50 +10515,69 @@ function checkCallArgStruct(
   }
 }
 
-function checkExternBorrowArguments(
-  callee: Expr,
-  labels: List<String>,
-  values: List<Expr>,
+/// Only existing expected-type inference can supply an omitted lambda input.
+/// The expected return may remain open while generic call inference checks the body.
+function checkLambda(
+  params: List<Param>,
+  body: Expr,
+  env: Env,
   tenv: TypeEnv,
-  span: Span,
+  expected: Ty,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
+  let diagsShadow = paramsShadowModule(params: params, tenv: tenv, diags: diags)
+  let env1 = bindParams(params: params, env: env)
+  let bodyExpected = match expected {
+    TFun(params: _, ret: ret) => ret,
+    _ => THole,
+  }
+  let parameterTenv = bindParamTysExpected(params: params, expected: expected, tenv: tenv)
+  let returnContext = match bodyExpected {
+    THole => {
+      let inferred = synthExpr(e: body, tenv: parameterTenv)
+      produce typeHasHole(ty: inferred) == No ? inferred : THole
+    },
+    _ => bodyExpected,
+  }
+  let tenv1 = bindTy(
+    tenv: parameterTenv,
+    name: "__uno_enclosing_return_type",
+    ty: returnContext,
+  )
+  let declared = list.fold(over: params, from: diagsShadow, with: (checked: List<Diagnostic>, parameter: Param) => {
+    let typed = match parameter.ty {
+      TEHole => checked,
+      _ => checkTypeExpr(ty: parameter.ty, span: parameter.span, env: env1, diags: checked),
+    }
+    produce if (match parameter.ty { TEHole => typeHasHole(ty: lookupTy(tenv: tenv1, name: parameter.name)) == Yes, _ => false }) {
+      produce list.append(item: diag.errorHint(code: "E0311", span: parameter.span, message: "lambda parameter `" + parameter.name + "` requires a complete type", hint: "annotate the parameter or supply a complete expected parameter type"), onto: typed)
+    } else { produce typed }
+  })
+  let shaped = checkValueExprShape(e: body, tenv: tenv1, diags: declared)
+  return checkExpr(e: body, env: env1, tenv: tenv1, expected: bodyExpected, diags: shaped)
+}
+
+function checkExternBorrowArguments(callee: Expr, values: List<LabeledValue<Expr>>, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
   return match callee {
-    EVar(name: functionName, span: _) => checkExternBorrowArgumentList(
-      functionName: functionName,
-      labels: labels,
-      values: values,
-      tenv: tenv,
-      span: span,
-      diags: diags,
-    ),
-    _ => rejectBorrowArguments(values: values, span: span, diags: diags),
+    EVar(name: functionName, span: _) => checkExternBorrowArgumentList(functionName: functionName, values: values, tenv: tenv, span: span, diags: diags),
+    _ => rejectBorrowArguments(values: argumentValues(args: values), span: span, diags: diags),
   }
 }
 
-function checkExternBorrowArgumentList(
-  functionName: String,
-  labels: List<String>,
-  values: List<Expr>,
-  tenv: TypeEnv,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match labels {
+function checkExternBorrowArgumentList(functionName: String, values: List<LabeledValue<Expr>>, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match values {
     [] => diags,
-    [label, ...labelRest] => match values {
-      [] => diags,
-      [value, ...valueRest] => {
-        let effective = if (label == "") {
-          produce match value {
-            EVar(name: name, span: _) => name,
-            EUnary(op: UBorrow, operand: EVar(name: name, span: _), span: _) => name,
-            EExternBorrowAtBytes(storage: EVar(name: name, span: _), offset: _, span: _) => name,
-            _ => "",
-          }
-        } else {
-          produce label
-        }
+    [argument, ...valueRest] => {
+      let value = argument.value
+      let effective = match argument.label {
+        Some(label) => label,
+        None => match value {
+          EVar(name: name, span: _) => name,
+          EUnary(op: UBorrow, operand: EVar(name: name, span: _), span: _) => name,
+          EExternBorrowAtBytes(storage: EVar(name: name, span: _), offset: _, span: _) => name,
+          _ => "",
+        },
+      }
         let expectedBorrow = match lookupTy(
           tenv: tenv,
           name: externBorrowKey(functionName: functionName, parameter: effective),
@@ -11440,15 +10651,7 @@ function checkExternBorrowArgumentList(
           ),
           _ => matched,
         }
-        produce checkExternBorrowArgumentList(
-          functionName: functionName,
-          labels: labelRest,
-          values: valueRest,
-          tenv: tenv,
-          span: span,
-          diags: simple,
-        )
-      },
+        produce checkExternBorrowArgumentList(functionName: functionName, values: valueRest, tenv: tenv, span: span, diags: simple)
     },
   }
 }
@@ -11486,18 +10689,17 @@ function rejectBorrowArguments(
   }
 }
 
-function callLabelMatches(expected: String, actual: String, value: Expr): Pred {
-  if (expected == actual) {
-    return Yes
-  } else if (actual == "") {
-    return match value {
-      EVar(name: name, span: _) => if (name == expected) { produce Yes } else { produce No },
-      _ => No,
-    }
-  } else {
-    return No
+function callLabelMatches(expected: Option<String>, argument: LabeledValue<Expr>): Pred {
+  if (expected == argument.label) { return Yes }
+  return match argument.label {
+    Some(_) => No,
+    None => match expected {
+      None => Yes,
+      Some(expectedName) => match argument.value { EVar(name: name, span: _) => name == expectedName ? Yes : No, _ => No },
+    },
   }
 }
+
 
 function privateConstructorDiagnostic(
   name: String,
@@ -11553,18 +10755,15 @@ function privatePatternDiagnostics(
   span: Span,
 ): List<Diagnostic> {
   return match pat {
+    PResolvedCtor(resolved) => privatePatternDiagnostics(pat: resolvedPatternSource(resolved: resolved), tenv: tenv, diags: diags, span: span),
+    PAlias(pattern: pattern, name: _) => privatePatternDiagnostics(pat: pattern, tenv: tenv, diags: diags, span: span),
     PCtor(name: name, args: args) => {
       let own = if (bareConstructorIsPrivate(name: name, tenv: tenv) == Yes) {
         produce privateConstructorDiagnostic(name: name, span: span, diags: diags)
       } else {
         produce diags
       }
-      produce privatePatternListDiagnostics(
-        pats: args,
-        tenv: tenv,
-        diags: own,
-        span: span,
-      )
+      produce privatePatternListDiagnostics(pats: patternArgumentValues(arguments: args), tenv: tenv, diags: own, span: span)
     },
     PList(items: items, rest: _) => privatePatternListDiagnostics(
       pats: items,
@@ -11609,7 +10808,7 @@ function checkPipeStage(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match stage {
-    ECall(callee: callee, argLabels: labels, argVals: vals, span: span) => {
+    ECall(callee: callee, args: vals, span: span) => {
       let d0 = checkExprStruct(
         e: callee,
         env: env,
@@ -11617,34 +10816,13 @@ function checkPipeStage(
         expected: THole,
         diags: diags,
       )
-      let d1 = checkCallLabels(labels: labels, vals: vals, span: span, diags: d0)
-      produce match synthPipeCallee(
-        callee: callee,
-        subjectTy: subjectTy,
-        labels: labels,
-        vals: vals,
-        tenv: tenv,
-      ) {
-        TFun(labels: expectedLabels, params: expectedParams, ret: _) =>
-          match expectedLabels {
-            [] => list.append(
-              item: diag.error(
-                code: "E0711",
-                span: span,
-                message: "pipe stage function has no parameters",
-              ),
-              onto: d1,
-            ),
-            [filledLabel, ...remainingLabels] => match expectedParams {
-              [] => list.append(
-                item: diag.error(
-                  code: "E0711",
-                  span: span,
-                  message: "pipe stage function has no parameters",
-                ),
-                onto: d1,
-              ),
-              [subjectExpected, ...remainingParams] => {
+      let d1 = checkCallLabels(vals: vals, span: span, diags: d0)
+      produce match synthPipeCallee(callee: callee, subjectTy: subjectTy, vals: vals, tenv: tenv) {
+        TFun(params: expectedParams, ret: _) =>
+          match expectedParams {
+            [] => list.append(item: diag.error(code: "E0711", span: span, message: "pipe stage function has no parameters"), onto: d1),
+            [subject, ...remainingParams] => {
+              let subjectExpected = subject.value
                 let d2 = if (tyEq(a: subjectExpected, b: subjectTy) == Yes) {
                   produce d1
                 } else {
@@ -11655,49 +10833,23 @@ function checkPipeStage(
                     diags: d1,
                   )
                 }
-                let d3 = if (callContainsLabel(
-                  expected: filledLabel,
-                  labels: labels,
-                  vals: vals,
-                ) == Yes) {
-                  produce list.append(
-                    item: diag.error(
-                      code: "E0713",
-                      span: span,
-                      message: "label `" + filledLabel + "` is filled by the pipe",
-                    ),
-                    onto: d2,
-                  )
-                } else {
-                  produce d2
+                let d3 = match subject.label {
+                  Some(label) => if (callContainsLabel(expected: Some(label), vals: vals) == Yes) {
+                    produce list.append(
+                      item: diag.error(code: "E0713", span: span, message: "label `" + label + "` is filled by the pipe"),
+                      onto: d2,
+                    )
+                  } else {
+                    produce d2
+                  },
+                  None => d2,
                 }
-                let d4 = checkMissingCallLabels(
-                  expectedLabels: remainingLabels,
-                  labels: labels,
-                  vals: vals,
-                  span: span,
-                  diags: d3,
-                )
-                produce checkCallArgsAgainst(
-                  expectedLabels: remainingLabels,
-                  expectedParams: remainingParams,
-                  labels: labels,
-                  vals: vals,
-                  env: env,
-                  tenv: tenv,
-                  span: span,
-                  diags: d4,
-                )
-              },
+                let writtenChecked = checkExtraCallLabels(expectedParams: remainingParams, vals: vals, span: span, diags: d3)
+                let d4 = checkMissingCallLabels(vals: vals, span: span, diags: writtenChecked, expectedParams: remainingParams)
+                produce checkCallArgsAgainst(expectedParams: remainingParams, vals: vals, env: env, tenv: tenv, span: span, diags: d4)
             },
           },
-        _ => checkExprs(
-          items: vals,
-          env: env,
-          tenv: tenv,
-          expected: THole,
-          diags: d1,
-        ),
+        _ => checkExprs(items: argumentValues(args: vals), env: env, tenv: tenv, expected: THole, diags: d1),
       }
     },
     _ => {
@@ -11708,14 +10860,8 @@ function checkPipeStage(
         expected: THole,
         diags: diags,
       )
-      produce match synthPipeCallee(
-        callee: stage,
-        subjectTy: subjectTy,
-        labels: [],
-        vals: [],
-        tenv: tenv,
-      ) {
-        TFun(labels: _, params: [], ret: _) => list.append(
+      produce match synthPipeCallee(callee: stage, subjectTy: subjectTy, vals: [], tenv: tenv) {
+        TFun(params: [], ret: _) => list.append(
           item: diag.error(
             code: "E0711",
             span: exprSpan(e: stage),
@@ -11723,9 +10869,12 @@ function checkPipeStage(
           ),
           onto: d1,
         ),
-        TFun(labels: _, params: [first, ..._], ret: _) =>
+        TFun(params: [LabeledValue(_, first), ...remaining], ret: _) =>
           if (tyEq(a: first, b: subjectTy) == Yes) {
-            produce d1
+            produce match remaining {
+              [] => d1,
+              _ => list.append(item: diag.error(code: "E0712", span: exprSpan(e: stage), message: "pipe stage requires its remaining arguments"), onto: d1),
+            }
           } else {
             produce cannotUnify(
               left: first,
@@ -11749,9 +10898,9 @@ function checkBinaryTypes(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   let leftTy = synthExpr(e: left, tenv: tenv)
-  let rightTy = synthExpr(e: right, tenv: tenv)
+  let rightTy = synthExpr(e: right, tenv: shortCircuitRightTypeEnv(op: op, left: left, tenv: tenv))
   let overload = lookupOperatorType(op: op, left: leftTy, right: rightTy, tenv: tenv)
-  if (match overload { TFun(labels: _, params: _, ret: _) => true, _ => false }) {
+  if (match overload { TFun(params: _, ret: _) => true, _ => false }) {
     return diags
   } else if (operatorNeedsOverload(op: op, left: leftTy, right: rightTy, tenv: tenv) == Yes) {
     let method = match binaryMethodName(op: op) { Some(name) => name, None => "operator" }
@@ -12055,12 +11204,12 @@ function isIntegerTy(t: Ty): Pred {
 
 function tyComparable(t: Ty): Pred {
   return match t {
-    TFun(labels: _, params: _, ret: _) => No,
+    TFun(params: _, ret: _) => No,
     TAsyncResult(ok: _, err: _) => No,
     TVar(_) => Yes,
     TApplied(name: _, args: args) => tysComparable(types: args),
     TList(item: item) => tyComparable(t: item),
-    TRecord(names: _, fields: fields) => tysComparable(types: fields),
+    TRecord(fields: fields) => tysComparable(types: recordFieldTypes(fields: fields)),
     _ => Yes,
   }
 }
@@ -12126,9 +11275,9 @@ function tyHasToBoolInEnv(t: Ty, tenv: TypeEnv): Pred {
       tenv: tenv,
       name: unaryProtocolKey(method: "toBool", subject: t),
     ) {
-      TFun(labels: _, params: _, ret: TBool) => Yes,
+      TFun(params: _, ret: TBool) => Yes,
       _ => match lookupTy(tenv: tenv, name: "toBool") {
-        TFun(labels: _, params: [subject, ..._], ret: TBool) => tyEq(a: subject, b: t),
+        TFun(params: [LabeledValue(_, subject), ..._], ret: TBool) => tyEq(a: subject, b: t),
         _ => No,
       },
     }
@@ -12168,17 +11317,14 @@ function checkToBoolExpr(
 /// Rebinding shadows the outer Option only in the proven-present branch.
 function refineCondition(e: Expr, truthy: Pred, tenv: TypeEnv): TypeEnv {
   return match e {
-    EVar(name: name, span: _) => if (truthy == Yes) {
-      produce refineOptionName(name: name, tenv: tenv)
+    EVar(name: _, span: _) => if (truthy == Yes) {
+      produce refinePresenceExpression(e: e, tenv: tenv)
     } else {
       produce tenv
     },
     EField(base: _, name: _, span: _) => if (truthy == Yes) {
-      produce match knownExpressionKey(e: e) {
-        Some(name) => match synthExpr(e: e, tenv: tenv) {
-          TOption(item: item) => bindTy(tenv: tenv, name: name, ty: item),
-          _ => tenv,
-        },
+      produce match knownExpressionKey(e: e, tenv: tenv) {
+        Some(_) => refinePresenceExpression(e: e, tenv: tenv),
         None => tenv,
       }
     } else {
@@ -12189,12 +11335,12 @@ function refineCondition(e: Expr, truthy: Pred, tenv: TypeEnv): TypeEnv {
       truthy: match truthy { Yes => No, No => Yes },
       tenv: tenv,
     ),
-    EBinary(op: OpEq, left: left, right: right, span: _) => match optionNoneName(
+    EBinary(op: OpEq, left: left, right: right, span: _) => match optionNoneExpression(
       left: left,
       right: right,
     ) {
-      Some(name) => if (truthy == No) {
-        produce refineOptionName(name: name, tenv: tenv)
+      Some(subject) => if (truthy == No) {
+        produce refinePresenceExpression(e: subject, tenv: tenv)
       } else {
         produce tenv
       },
@@ -12206,12 +11352,12 @@ function refineCondition(e: Expr, truthy: Pred, tenv: TypeEnv): TypeEnv {
         tenv: tenv,
       ),
     },
-    EBinary(op: OpNe, left: left, right: right, span: _) => match optionNoneName(
+    EBinary(op: OpNe, left: left, right: right, span: _) => match optionNoneExpression(
       left: left,
       right: right,
     ) {
-      Some(name) => if (truthy == Yes) {
-        produce refineOptionName(name: name, tenv: tenv)
+      Some(subject) => if (truthy == Yes) {
+        produce refinePresenceExpression(e: subject, tenv: tenv)
       } else {
         produce tenv
       },
@@ -12252,7 +11398,7 @@ function refineKnownComparison(
   truthy: Pred,
   tenv: TypeEnv,
 ): TypeEnv {
-  return match variableAndInt(left: left, right: right) {
+  return match variableAndInt(left: left, right: right, tenv: tenv) {
     None => tenv,
     Some(pair) => {
       let provesEqual = if (equalOperator == truthy) { produce Yes } else { produce No }
@@ -12267,27 +11413,22 @@ function refineKnownComparison(
           _ => KNotInts(values: [pair.value]),
         }
       }
-      produce bindTyKnown(
-        tenv: tenv,
-        name: pair.name,
-        ty: lookupTy(tenv: tenv, name: pair.name),
-        known: known,
-      )
+      produce bindKnownFact(tenv: tenv, name: pair.name, expression: pair.expression, known: known)
     },
   }
 }
 
-type NameInt = NameInt(name: String, value: Int)
+type NameInt = NameInt(name: String, expression: Expr, value: Int)
 
-function variableAndInt(left: Expr, right: Expr): Option<NameInt> {
-  return match knownExpressionKey(e: left) {
+function variableAndInt(left: Expr, right: Expr, tenv: TypeEnv): Option<NameInt> {
+  return match knownExpressionKey(e: left, tenv: tenv) {
     Some(name) => match integerLiteralValue(e: right) {
-      Some(value) => Some(NameInt(name: name, value: value)),
+      Some(value) => Some(NameInt(name: name, expression: left, value: value)),
       None => None,
     },
-    None => match knownExpressionKey(e: right) {
+    None => match knownExpressionKey(e: right, tenv: tenv) {
       Some(name) => match integerLiteralValue(e: left) {
-        Some(value) => Some(NameInt(name: name, value: value)),
+        Some(value) => Some(NameInt(name: name, expression: right, value: value)),
         None => None,
       },
       None => None,
@@ -12295,42 +11436,66 @@ function variableAndInt(left: Expr, right: Expr): Option<NameInt> {
   }
 }
 
-function knownExpressionKey(e: Expr): Option<String> {
+function knownExpressionKey(e: Expr, tenv: TypeEnv): Option<String> {
   return match e {
     EVar(name: name, span: _) => Some(name),
-    EField(base: base, name: field, span: _) => match knownExpressionKey(e: base) {
-      Some(prefix) => Some("__uno_known_field_" + prefix + "_" + field),
-      None => None,
+    EField(base: base, name: field, span: _) => match base {
+      EVar(name: root, span: _) => match lookupBindingIdentityNative(binds: typeBindsForName(tenv: tenv, name: root), name: root) {
+        None => None,
+        Some(identity) => Some("__uno_known_field_$" + util.intToString(n: identity) + "$" + root + "$" + field),
+      },
+      _ => match knownExpressionKey(e: base, tenv: tenv) {
+        Some(prefix) => Some(prefix + "$" + field),
+        None => None,
+      },
     },
     _ => None,
   }
 }
 
-function refineOptionName(name: String, tenv: TypeEnv): TypeEnv {
-  return match lookupTy(tenv: tenv, name: name) {
-    TOption(item: item) => bindTy(tenv: tenv, name: name, ty: item),
-    TNamed(typeName) => match lookupTy(
-      tenv: tenv,
-      name: presenceTypeName(typeName: typeName),
-    ) {
-      THole => tenv,
-      payload => bindTy(tenv: tenv, name: name, ty: payload),
+
+function refinePresenceExpression(e: Expr, tenv: TypeEnv): TypeEnv {
+  let subject = synthExpr(e: e, tenv: tenv)
+  let constructor = match subject {
+    TOption(item: _) => Some("Some"),
+    TNamed(typeName) => match lookupKnown(tenv: tenv, name: presenceTypeName(typeName: typeName)) {
+      KStr(name) => Some(name),
+      _ => None,
     },
-    _ => tenv,
+    _ => None,
+  }
+  return match constructor {
+    None => tenv,
+    Some(name) => refinePayloadExpression(e: e, constructorName: name, subject: subject, tenv: tenv),
   }
 }
 
-function optionNoneName(left: Expr, right: Expr): Option<String> {
+function refinePayloadExpression(e: Expr, constructorName: String, subject: Ty, tenv: TypeEnv): TypeEnv {
+  return match knownExpressionKey(e: e, tenv: tenv) {
+    None => tenv,
+    Some(key) => match constructorPatternSignature(name: constructorName, ty: subject, tenv: tenv) {
+      Ok(NamedValue(name, [parameter])) => {
+        let previous = if (hasTyBinding(tenv: tenv, name: key) == Yes) {
+          produce lookupBindingState(tenv: tenv, name: key)
+        } else { produce DirectBinding(ty: subject) }
+        let previousIdentity = lookupBindingIdentityNative(binds: typeBindsForName(tenv: tenv, name: key), name: key)
+        produce bindTypeBinding(tenv: tenv, binding: TypeBind(
+          name: key,
+          state: PayloadBinding(source: previous, constructor: NamedValue(name: name, value: parameter)),
+          known: KUnknown,
+          undeterminedParam: false,
+          identity: match previousIdentity { None => tenv.nextIdentity, Some(identity) => identity },
+        ), nextIdentity: match previousIdentity { None => advanceCallIndex(index: tenv.nextIdentity), Some(_) => tenv.nextIdentity })
+      },
+      _ => tenv,
+    },
+  }
+}
+
+function optionNoneExpression(left: Expr, right: Expr): Option<Expr> {
   return match left {
-    EVar(name: "None", span: _) => match right {
-      EVar(name: name, span: _) => Some(name),
-      _ => None,
-    },
-    EVar(name: name, span: _) => match right {
-      EVar(name: "None", span: _) => Some(name),
-      _ => None,
-    },
-    _ => None,
+    EVar(name: "None", span: _) => Some(right),
+    _ => match right { EVar(name: "None", span: _) => Some(left), _ => None },
   }
 }
 
@@ -12401,9 +11566,13 @@ function checkExprs(
         let dValue = checkValueExprShape(
           e: value,
           tenv: tenv,
-          diags: requireValueExpr(e: value, diags: d1),
+          diags: requireValueExpr(e: value, diags: namesShadowModule(names: [name], span: span, tenv: tenv, diags: d1)),
         )
-        let d2 = checkExpr(e: value, env: env, tenv: tenv, expected: want, diags: dValue)
+        let dTyped = checkExpr(e: value, env: env, tenv: tenv, expected: want, diags: dValue)
+        let d2 = match ty {
+          None => checkBranchAgreement(e: value, tenv: tenv, diags: dTyped),
+          Some(_) => dTyped,
+        }
         let got = synthExpr(e: value, tenv: tenv)
         let dStored = if (storageHoldsAnonymousRecord(t: got) == Yes
           && dictLiteralFitsExpected(e: value, expected: want) == No) {
@@ -12412,7 +11581,7 @@ function checkExprs(
           produce d2
         }
         let tyB = match ty {
-          Some(t) => teToTy(te: t),
+          Some(t) => functionLabelsFromValue(annotated: teToTy(te: t), value: got),
           None => got,
         }
         let envB = if (name == "_") {
@@ -12439,18 +11608,18 @@ function checkExprs(
         )
       },
       ELetPattern(pat: pat, value: value, span: span) => {
-        let checked = checkExpr(
+        let checked = checkBranchAgreement(e: value, tenv: tenv, diags: checkExpr(
           e: value,
           env: env,
           tenv: tenv,
           expected: THole,
-          diags: privatePatternDiagnostics(
+          diags: namesShadowModule(names: captureBoundPattern(pat: pat, bound: []), span: span, tenv: tenv, diags: privatePatternDiagnostics(
             pat: pat,
             tenv: tenv,
             diags: diags,
             span: span,
           ),
-        )
+        )))
         let valueTy = synthExpr(e: value, tenv: tenv)
         produce checkExprs(
           items: rest,
@@ -12471,20 +11640,7 @@ function checkExprs(
           _ => THole,
         }
         let d1 = checkExpr(e: e, env: env, tenv: tenv, expected: want, diags: diags)
-        let nextTenv = match e {
-          EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => if (
-            blockAlwaysReturns(items: thenItems) == Yes
-              && blockAlwaysReturns(items: elseItems) == No
-          ) {
-            produce refineCondition(e: cond, truthy: No, tenv: tenv)
-          } else if (blockAlwaysReturns(items: thenItems) == No
-            && blockAlwaysReturns(items: elseItems) == Yes) {
-            produce refineCondition(e: cond, truthy: Yes, tenv: tenv)
-          } else {
-            produce tenv
-          },
-          _ => tenv,
-        }
+        let nextTenv = fallthroughTypeEnv(e: e, tenv: tenv)
         produce checkExprs(
           items: rest,
           env: env,
@@ -12537,7 +11693,7 @@ function checkExpr(
         let mismatchCode = match e {
           EReturn(inner: inner, span: _) => match inner {
             EIf(cond: _, thenItems: _, elseItems: _, span: _) => "E0401",
-            EMatch(scrut: _, pats: _, guards: _, bodies: _, span: _) => "E0401",
+            EMatch(scrut: _, arms: _, span: _) => "E0401",
             EBlock(items: _, span: _) => "E0401",
             _ => "E0841",
           },
@@ -12577,6 +11733,124 @@ function checkExpr(
   }
 }
 
+/// A value-producing `match`, `if` or ternary bound by an unannotated `let`
+/// has no expected type, so its branches must agree with each other. Before
+/// this check, disagreeing branches synthesized an unknown type; a
+/// payload-narrowed binding (R-FLOW-REFINE) in one branch was then lowered to
+/// its payload while another branch produced the source `Option`, and the
+/// program failed later with a non-exhaustive match.
+function checkBranchAgreement(e: Expr, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  return match e {
+    EMatch(scrut: scrut, arms: arms, span: span) => checkArmAgreement(
+      scrut: scrut,
+      scrutTy: synthExpr(e: scrut, tenv: tenv),
+      arms: arms,
+      tenv: tenv,
+      found: None,
+      span: span,
+      diags: diags,
+    ),
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => match elseItems {
+      [] => diags,
+      [_, ..._] => {
+        let thenEnv = refineCondition(e: cond, truthy: Yes, tenv: tenv)
+        let elseEnv = refineCondition(e: cond, truthy: No, tenv: tenv)
+        let d1 = checkBlockBranch(items: thenItems, tenv: thenEnv, diags: diags)
+        let d2 = checkBlockBranch(items: elseItems, tenv: elseEnv, diags: d1)
+        produce checkBranchPair(
+          left: synthExpr(e: EBlock(items: thenItems, span: span), tenv: thenEnv),
+          right: synthExpr(e: EBlock(items: elseItems, span: span), tenv: elseEnv),
+          tenv: tenv,
+          span: span,
+          diags: d2,
+        )
+      },
+    },
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: span) => {
+      let thenEnv = refineCondition(e: cond, truthy: Yes, tenv: tenv)
+      let elseEnv = refineCondition(e: cond, truthy: No, tenv: tenv)
+      let d1 = checkBranchAgreement(e: thenExpr, tenv: thenEnv, diags: diags)
+      let d2 = checkBranchAgreement(e: elseExpr, tenv: elseEnv, diags: d1)
+      produce checkBranchPair(
+        left: synthExpr(e: thenExpr, tenv: thenEnv),
+        right: synthExpr(e: elseExpr, tenv: elseEnv),
+        tenv: tenv,
+        span: span,
+        diags: d2,
+      )
+    },
+    EProduce(inner: inner, span: _) => checkBranchAgreement(e: inner, tenv: tenv, diags: diags),
+    EBlock(items: items, span: _) => checkBlockBranch(items: items, tenv: tenv, diags: diags),
+    _ => diags,
+  }
+}
+
+function checkArmAgreement(
+  scrut: Expr,
+  scrutTy: Ty,
+  arms: List<MatchArm>,
+  tenv: TypeEnv,
+  found: Option<Ty>,
+  span: Span,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
+  return match arms {
+    [] => diags,
+    [arm, ...rest] => {
+      let armEnv = matchArmTypeEnv(scrut: scrut, pat: arm.pattern, scrutTy: scrutTy, tenv: tenv)
+      let bodyEnv = match arm.guard { None => armEnv, Some(condition) => refineCondition(e: condition, truthy: Yes, tenv: armEnv) }
+      let nested = checkBranchAgreement(e: arm.body, tenv: bodyEnv, diags: diags)
+      let bodyTy = synthExpr(e: arm.body, tenv: bodyEnv)
+      produce if (branchTypeUnknown(ty: bodyTy) == Yes) {
+        produce checkArmAgreement(scrut: scrut, scrutTy: scrutTy, arms: rest, tenv: tenv, found: found, span: span, diags: nested)
+      } else {
+        produce match found {
+          None => checkArmAgreement(scrut: scrut, scrutTy: scrutTy, arms: rest, tenv: tenv, found: Some(bodyTy), span: span, diags: nested),
+          Some(prior) => checkArmAgreement(
+            scrut: scrut, scrutTy: scrutTy, arms: rest, tenv: tenv, found: Some(prior), span: span,
+            diags: checkBranchPair(left: prior, right: bodyTy, tenv: tenv, span: exprSpan(e: arm.body), diags: nested),
+          ),
+        }
+      }
+    },
+  }
+}
+
+/// The produced value of a block branch, checked in the block's binding scope.
+function checkBlockBranch(items: List<Expr>, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  return match items {
+    [] => diags,
+    [last] => checkBranchAgreement(e: last, tenv: tenv, diags: diags),
+    [item, ...rest] => checkBlockBranch(items: rest, tenv: blockBindingTypeEnv(e: item, tenv: tenv), diags: diags),
+  }
+}
+
+function checkBranchPair(left: Ty, right: Ty, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  if (branchTypeUnknown(ty: left) == Yes || branchTypeUnknown(ty: right) == Yes) {
+    return diags
+  }
+  if (tyEq(a: left, b: right) == Yes
+    || parentAcceptsSubset(expected: left, got: right, tenv: tenv) == Yes
+    || parentAcceptsSubset(expected: right, got: left, tenv: tenv) == Yes
+    || (left == TInt && isIntegerTy(t: right) == Yes)
+    || (right == TInt && isIntegerTy(t: left) == Yes)) {
+    return diags
+  }
+  return list.append(
+    item: diag.errorHint(
+      code: "E0401",
+      span: span,
+      message: "branches of this value have different types: `" + tyName(t: left) + "` and `" + tyName(t: right) + "`",
+      hint: "make every branch produce the same type, or annotate the binding; a narrowed payload is not its source `Option`/`Result`",
+    ),
+    onto: diags,
+  )
+}
+
+function branchTypeUnknown(ty: Ty): Pred {
+  return if (ty == THole || tyIsNever(ty: ty) == Yes) { produce Yes } else { produce No }
+}
+
 function literalFitsExpected(e: Expr, expected: Ty): Pred {
   return match integerLiteralValue(e: e) {
     None => No,
@@ -12589,7 +11863,7 @@ function literalFitsExpected(e: Expr, expected: Ty): Pred {
 
 function dictLiteralFitsExpected(e: Expr, expected: Ty): Pred {
   return match expected {
-    TNamed("Dict") => match e { EDict(keys: _, vals: _, span: _) => Yes, _ => No },
+    TNamed("Dict") => match e { EDict(entries: _, span: _) => Yes, _ => No },
     _ => No,
   }
 }
@@ -12634,12 +11908,12 @@ function subsetAccepts(expected: Ty, got: Ty, e: Expr, tenv: TypeEnv): Pred {
       tenv: tenv,
       name: typeSubsetName(typeName: subsetName),
     ) {
-      TRecord(names: constructors, fields: parents) => match parents {
+      TRecord(fields: parents) => match parents {
         [] => No,
-        [parent, ..._] => if (tyEq(a: parent, b: got) == Yes) {
+        [NamedValue(_, parent), ..._] => if (tyEq(a: parent, b: got) == Yes) {
           produce match constructorNameOfExpr(e: e) {
             None => No,
-            Some(constructor) => nameInEnv(name: constructor, names: constructors),
+            Some(constructor) => nameInEnv(name: constructor, names: recordFieldNames(fields: parents)),
           }
         } else {
           produce No
@@ -12664,18 +11938,9 @@ function matchExpressionFitsExpected(e: Expr, expected: Ty, tenv: TypeEnv): Pred
       expected: expected,
       tenv: tenv,
     ),
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: _) => {
+    EMatch(scrut: scrut, arms: pats, span: _) => {
       let scrutTy = synthExpr(e: scrut, tenv: tenv)
-      produce matchArmsFitExpected(
-        scrut: scrut,
-        pats: pats,
-        guards: guards,
-        bodies: bodies,
-        remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv),
-        scrutTy: scrutTy,
-        expected: expected,
-        tenv: tenv,
-      )
+      produce matchArmsFitExpected(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), scrutTy: scrutTy, expected: expected, tenv: tenv, arms: pats)
     },
     _ => No,
   }
@@ -12683,21 +11948,15 @@ function matchExpressionFitsExpected(e: Expr, expected: Ty, tenv: TypeEnv): Pred
 
 function matchArmsFitExpected(
   scrut: Expr,
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
   remaining: Option<List<String>>,
   scrutTy: Ty,
   expected: Ty,
   tenv: TypeEnv,
 ): Pred {
-  return match pats {
+  return match arms {
     [] => Yes,
-    [pat, ...prest] => match guards {
-      [] => No,
-      [guard, ...grest] => match bodies {
-        [] => No,
-        [body, ...brest] => {
+    [MatchArm(pattern: pat, guard: guard, body: body), ...restArms] => {
           let armTy = residualArmType(
             pat: pat,
             remaining: remaining,
@@ -12717,26 +11976,15 @@ function matchArmsFitExpected(
             && matchExpressionFitsExpected(e: body, expected: expected, tenv: armTenv) == No) {
             produce No
           } else {
-            produce matchArmsFitExpected(
-              scrut: scrut,
-              pats: prest,
-              guards: grest,
-              bodies: brest,
-              remaining: match guard {
+            produce matchArmsFitExpected(scrut: scrut, remaining: match guard {
                 Some(_) => remaining,
                 None => match remaining {
                   None => None,
                   Some(names) => Some(removeCoveredCtor(names: names, pat: pat)),
                 },
-              },
-              scrutTy: scrutTy,
-              expected: expected,
-              tenv: tenv,
-            )
+              }, scrutTy: scrutTy, expected: expected, tenv: tenv, arms: restArms)
           }
         },
-      },
-    },
   }
 }
 
@@ -12746,7 +11994,7 @@ function parentAcceptsSubset(expected: Ty, got: Ty, tenv: TypeEnv): Pred {
       tenv: tenv,
       name: typeSubsetName(typeName: subsetName),
     ) {
-      TRecord(names: _, fields: [parent, ..._]) => tyEq(a: expected, b: parent),
+      TRecord(fields: [NamedValue(_, parent), ..._]) => tyEq(a: expected, b: parent),
       _ => No,
     },
     _ => No,
@@ -12760,7 +12008,7 @@ function constructorNameOfExpr(e: Expr): Option<String> {
     } else {
       produce None
     },
-    ECall(callee: EVar(name: name, span: _), argLabels: _, argVals: _, span: _) =>
+    ECall(callee: EVar(name: name, span: _), args: _, span: _) =>
       if (util.isUpperIdent(name: name) == Yes) { produce Some(name) } else { produce None },
     EReturn(inner: inner, span: _) => constructorNameOfExpr(e: inner),
     EProduce(inner: inner, span: _) => constructorNameOfExpr(e: inner),
@@ -12787,8 +12035,8 @@ function checkValueExprShape(
       tenv: tenv,
       diags: diags,
     ),
-    EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: span) => {
-      let d1 = checkValueBlock(items: thenItems, span: span, tenv: tenv, diags: diags)
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => {
+      let d1 = checkValueBlock(items: thenItems, span: span, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv), diags: diags)
       produce match elseItems {
         [] => list.append(
           item: diag.errorHint(
@@ -12799,11 +12047,11 @@ function checkValueExprShape(
           ),
           onto: d1,
         ),
-        _ => checkValueBlock(items: elseItems, span: span, tenv: tenv, diags: d1),
+        _ => checkValueBlock(items: elseItems, span: span, tenv: refineCondition(e: cond, truthy: No, tenv: tenv), diags: d1),
       }
     },
-    EMatch(scrut: _, pats: _, guards: _, bodies: bodies, span: _) =>
-      checkValueMatchBodies(bodies: bodies, tenv: tenv, diags: diags),
+    EMatch(scrut: scrut, arms: pats, span: _) =>
+      checkValueMatchBodies(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, diags: diags, arms: pats),
     EBlock(items: items, span: span) =>
       checkValueBlock(items: items, span: span, tenv: tenv, diags: diags),
     _ => diags,
@@ -12811,20 +12059,26 @@ function checkValueExprShape(
 }
 
 function checkValueMatchBodies(
-  bodies: List<Expr>,
+  scrut: Expr,
+  arms: List<MatchArm>,
+  scrutTy: Ty,
   tenv: TypeEnv,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
-  return match bodies {
+  return match arms {
     [] => diags,
-    [body, ...rest] => {
-      let next = match body {
-        EBlock(items: items, span: span) =>
-          checkValueBlock(items: items, span: span, tenv: tenv, diags: diags),
-        _ => diags,
-      }
-      produce checkValueMatchBodies(bodies: rest, tenv: tenv, diags: next)
-    },
+    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => {
+        let next = match body {
+          EBlock(items: items, span: span) => checkValueBlock(
+            items: items,
+            span: span,
+            tenv: matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
+            diags: diags,
+          ),
+          _ => diags,
+        }
+        produce checkValueMatchBodies(scrut: scrut, scrutTy: scrutTy, tenv: tenv, diags: next, arms: restArms)
+      },
   }
 }
 
@@ -12884,8 +12138,8 @@ function exprAlwaysProduces(e: Expr): Pred {
       } else {
         produce No
       },
-    EMatch(scrut: _, pats: _, guards: _, bodies: bodies, span: _) =>
-      allBodiesProduce(bodies: bodies),
+    EMatch(scrut: _, arms: bodies, span: _) =>
+      allBodiesProduce(bodies: armBodies(arms: bodies)),
     EBlock(items: items, span: _) => blockAlwaysProduces(items: items),
     _ => No,
   }
@@ -12911,12 +12165,69 @@ function bodyProduces(e: Expr): Pred {
   }
 }
 
+/// Block readers must introduce each binding before reading the remaining
+/// statements. Otherwise an outer declaration can supply the type of a local
+/// value during result synthesis, generic inference, or produce validation.
+function fallthroughTypeEnv(e: Expr, tenv: TypeEnv): TypeEnv {
+  return match e {
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => if (
+      blockAlwaysReturns(items: thenItems) == Yes && blockAlwaysReturns(items: elseItems) == No
+    ) {
+      produce refineCondition(e: cond, truthy: No, tenv: tenv)
+    } else if (blockAlwaysReturns(items: thenItems) == No && blockAlwaysReturns(items: elseItems) == Yes) {
+      produce refineCondition(e: cond, truthy: Yes, tenv: tenv)
+    } else { produce tenv },
+    _ => tenv,
+  }
+}
+
+function shortCircuitRightTypeEnv(op: BinOp, left: Expr, tenv: TypeEnv): TypeEnv {
+  return match op {
+    OpAnd => refineCondition(e: left, truthy: Yes, tenv: tenv),
+    OpOr => refineCondition(e: left, truthy: No, tenv: tenv),
+    _ => tenv,
+  }
+}
+
+function blockBindingTypeEnv(e: Expr, tenv: TypeEnv): TypeEnv {
+  return match e {
+    ELet(name: name, linear: _, ty: annotation, value: value, span: _) =>
+      if (name == "_") {
+        produce tenv
+      } else {
+        produce bindTyKnown(
+          tenv: tenv,
+          name: name,
+          ty: match annotation {
+            Some(ty) => teToTyInEnv(te: ty, tenv: tenv),
+            None => synthExpr(e: value, tenv: tenv),
+          },
+          known: knownExpr(e: value, tenv: tenv),
+        )
+      },
+    ELetPattern(pat: pat, value: value, span: _) => bindPatternTy(
+      pat: pat,
+      ty: synthExpr(e: value, tenv: tenv),
+      tenv: tenv,
+    ),
+    _ => fallthroughTypeEnv(e: e, tenv: tenv),
+  }
+}
+
+function matchArmTypeEnv(scrut: Expr, pat: Pattern, scrutTy: Ty, tenv: TypeEnv): TypeEnv {
+  return bindPatternTy(
+    pat: pat,
+    ty: scrutTy,
+    tenv: refineScrutineePattern(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
+  )
+}
+
 function firstProducedType(items: List<Expr>, tenv: TypeEnv): Option<Ty> {
   return match items {
     [] => None,
     [item, ...rest] => match firstProducedInExpr(e: item, tenv: tenv) {
       Some(t) => Some(t),
-      None => firstProducedType(items: rest, tenv: tenv),
+      None => firstProducedType(items: rest, tenv: blockBindingTypeEnv(e: item, tenv: tenv)),
     },
   }
 }
@@ -12924,25 +12235,33 @@ function firstProducedType(items: List<Expr>, tenv: TypeEnv): Option<Ty> {
 function firstProducedInExpr(e: Expr, tenv: TypeEnv): Option<Ty> {
   return match e {
     EProduce(inner: inner, span: _) => Some(synthExpr(e: inner, tenv: tenv)),
-    EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) =>
-      match firstProducedType(items: thenItems, tenv: tenv) {
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+      match firstProducedType(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv)) {
         Some(t) => Some(t),
-        None => firstProducedType(items: elseItems, tenv: tenv),
+        None => firstProducedType(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv)),
       },
-    EMatch(scrut: _, pats: _, guards: _, bodies: bodies, span: _) =>
-      firstProducedInBodies(bodies: bodies, tenv: tenv),
+    EMatch(scrut: scrut, arms: pats, span: _) =>
+      firstProducedInBodies(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, arms: pats),
     EBlock(items: items, span: _) => firstProducedType(items: items, tenv: tenv),
     _ => None,
   }
 }
 
-function firstProducedInBodies(bodies: List<Expr>, tenv: TypeEnv): Option<Ty> {
-  return match bodies {
+function firstProducedInBodies(
+  scrut: Expr,
+  arms: List<MatchArm>,
+  scrutTy: Ty,
+  tenv: TypeEnv,
+): Option<Ty> {
+  return match arms {
     [] => None,
-    [body, ...rest] => match firstProducedInExpr(e: body, tenv: tenv) {
-      Some(t) => Some(t),
-      None => firstProducedInBodies(bodies: rest, tenv: tenv),
-    },
+    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => match firstProducedInExpr(
+        e: body,
+        tenv: matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
+      ) {
+        Some(t) => Some(t),
+        None => firstProducedInBodies(scrut: scrut, scrutTy: scrutTy, tenv: tenv, arms: restArms),
+      },
   }
 }
 
@@ -12957,7 +12276,7 @@ function checkProducedTypes(
     [item, ...rest] => checkProducedTypes(
       items: rest,
       regionType: regionType,
-      tenv: tenv,
+      tenv: blockBindingTypeEnv(e: item, tenv: tenv),
       diags: checkProducedTypesExpr(
         e: item,
         regionType: regionType,
@@ -12991,27 +12310,22 @@ function checkProducedTypesExpr(
         )
       }
     },
-    EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) => {
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
       let d1 = checkProducedTypes(
         items: thenItems,
         regionType: regionType,
-        tenv: tenv,
+        tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv),
         diags: diags,
       )
       produce checkProducedTypes(
         items: elseItems,
         regionType: regionType,
-        tenv: tenv,
+        tenv: refineCondition(e: cond, truthy: No, tenv: tenv),
         diags: d1,
       )
     },
-    EMatch(scrut: _, pats: _, guards: _, bodies: bodies, span: _) =>
-      checkProducedTypesBodies(
-        bodies: bodies,
-        regionType: regionType,
-        tenv: tenv,
-        diags: diags,
-      ),
+    EMatch(scrut: scrut, arms: pats, span: _) =>
+      checkProducedTypesBodies(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), regionType: regionType, tenv: tenv, diags: diags, arms: pats),
     EBlock(items: items, span: _) => checkProducedTypes(
       items: items,
       regionType: regionType,
@@ -13023,24 +12337,21 @@ function checkProducedTypesExpr(
 }
 
 function checkProducedTypesBodies(
-  bodies: List<Expr>,
+  scrut: Expr,
+  arms: List<MatchArm>,
+  scrutTy: Ty,
   regionType: Ty,
   tenv: TypeEnv,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
-  return match bodies {
+  return match arms {
     [] => diags,
-    [body, ...rest] => checkProducedTypesBodies(
-      bodies: rest,
-      regionType: regionType,
-      tenv: tenv,
-      diags: checkProducedTypesExpr(
-        e: body,
-        regionType: regionType,
-        tenv: tenv,
-        diags: diags,
-      ),
-    ),
+    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => checkProducedTypesBodies(scrut: scrut, scrutTy: scrutTy, regionType: regionType, tenv: tenv, diags: checkProducedTypesExpr(
+          e: body,
+          regionType: regionType,
+          tenv: matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
+          diags: diags,
+        ), arms: restArms),
   }
 }
 
@@ -13072,8 +12383,8 @@ function checkReturnInValueExpr(e: Expr, diags: List<Diagnostic>): List<Diagnost
       let d1 = checkReturnsInValue(items: thenItems, diags: diags)
       produce checkReturnsInValue(items: elseItems, diags: d1)
     },
-    EMatch(scrut: _, pats: _, guards: _, bodies: bodies, span: _) =>
-      checkReturnsInBodies(bodies: bodies, diags: diags),
+    EMatch(scrut: _, arms: bodies, span: _) =>
+      checkReturnsInBodies(bodies: armBodies(arms: bodies), diags: diags),
     EBlock(items: items, span: _) => checkReturnsInValue(items: items, diags: diags),
     _ => diags,
   }
@@ -13098,22 +12409,22 @@ function exprSpan(e: Expr): Span {
     EFloat(value: _, span: s) => s,
     EBool(value: _, span: s) => s,
     EStr(value: _, span: s) => s,
-    ETemplate(tag: _, parts: _, holes: _, span: s) => s,
+    ETemplate(tag: _, head: _, interpolations: _, span: s) => s,
     EVar(name: _, span: s) => s,
-    ECall(callee: _, argLabels: _, argVals: _, span: s) => s,
+    ECall(callee: _, args: _, span: s) => s,
     EBinary(op: _, left: _, right: _, span: s) => s,
     EUnary(op: _, operand: _, span: s) => s,
     EExternBorrowAtBytes(storage: _, offset: _, span: s) => s,
     EIf(cond: _, thenItems: _, elseItems: _, span: s) => s,
     ETernary(cond: _, thenExpr: _, elseExpr: _, span: s) => s,
-    EMatch(scrut: _, pats: _, guards: _, bodies: _, span: s) => s,
+    EMatch(scrut: _, arms: _, span: s) => s,
     EBlock(items: _, span: s) => s,
     ELet(name: _, linear: _, ty: _, value: _, span: s) => s,
     ELetPattern(pat: _, value: _, span: s) => s,
     ELambda(params: _, body: _, span: s) => s,
     EList(items: _, span: s) => s,
-    ERecord(names: _, vals: _, span: s) => s,
-    EDict(keys: _, vals: _, span: s) => s,
+    ERecord(fields: _, span: s) => s,
+    EDict(entries: _, span: s) => s,
     EField(base: _, name: _, span: s) => s,
     EOptionalField(base: _, name: _, span: s) => s,
     EIndex(base: _, index: _, span: s) => s,
@@ -13133,10 +12444,10 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
     EFloat(value: _, span: _) => TFloat,
     EBool(value: _, span: _) => TBool,
     EStr(value: _, span: _) => TStr,
-    ETemplate(tag: tag, parts: _, holes: _, span: _) => match tag {
+    ETemplate(tag: tag, head: _, interpolations: _, span: _) => match tag {
       None => TStr,
       Some(callee) => match synthExpr(e: callee, tenv: tenv) {
-        TFun(labels: _, params: _, ret: ret) => ret,
+        TFun(params: _, ret: ret) => ret,
         _ => THole,
       },
     },
@@ -13147,16 +12458,18 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
     } else {
       produce lookupTy(tenv: tenv, name: name)
     },
-    ECall(callee: callee, argLabels: labels, argVals: vals, span: _) =>
-      match synthCallCallee(callee: callee, labels: labels, vals: vals, tenv: tenv) {
-        TFun(labels: _, params: _, ret: ret) => ret,
-        _ => match callee {
+    ECall(callee: callee, args: vals, span: _) =>
+      match synthCallCallee(callee: callee, vals: vals, tenv: tenv) {
+        TFun(params: _, ret: ret) => ret,
+        _ => if (vals == [] && nullaryConstructorCall(callee: callee, tenv: tenv) == Yes) {
+          produce synthExpr(e: callee, tenv: tenv)
+        } else { produce match callee {
           EVar(name: name, span: _) => if (name == "Some") {
-            produce TOption(item: firstExprType(items: vals, tenv: tenv))
+            produce TOption(item: firstExprType(items: argumentValues(args: vals), tenv: tenv))
           } else if (name == "Ok") {
-            produce TResult(ok: firstExprType(items: vals, tenv: tenv), err: THole)
+            produce TResult(ok: firstExprType(items: argumentValues(args: vals), tenv: tenv), err: THole)
           } else if (name == "Err") {
-            produce TResult(ok: THole, err: firstExprType(items: vals, tenv: tenv))
+            produce TResult(ok: THole, err: firstExprType(items: argumentValues(args: vals), tenv: tenv))
           } else {
             produce THole
           },
@@ -13172,7 +12485,7 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
               produce THole
             },
           _ => THole,
-        },
+        } },
       },
     EBinary(op: op, left: left, right: right, span: _) => match op {
       OpEq => TBool,
@@ -13195,48 +12508,36 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
       synthExpr(e: storage, tenv: tenv),
     EReturn(inner: inner, span: _) => synthExpr(e: inner, tenv: tenv),
     EProduce(inner: inner, span: _) => synthExpr(e: inner, tenv: tenv),
-    EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) => {
-      let t1 = synthLast(items: thenItems, tenv: tenv)
-      let t2 = synthLast(items: elseItems, tenv: tenv)
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
+      let t1 = synthLast(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv))
+      let t2 = synthLast(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv))
       produce if (tyEq(a: t1, b: t2) == Yes) {
         produce t1
       } else {
         produce THole
       }
     },
-    ETernary(cond: _, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => {
-      let t1 = synthExpr(e: thenExpr, tenv: tenv)
-      let t2 = synthExpr(e: elseExpr, tenv: tenv)
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => {
+      let t1 = synthExpr(e: thenExpr, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv))
+      let t2 = synthExpr(e: elseExpr, tenv: refineCondition(e: cond, truthy: No, tenv: tenv))
       produce if (tyEq(a: t1, b: t2) == Yes) { produce t1 } else { produce THole }
     },
-    EMatch(scrut: scrut, pats: pats, guards: _, bodies: bodies, span: _) =>
-      synthMatchBodiesWithPatterns(
-        scrut: scrut,
-        pats: pats,
-        bodies: bodies,
-        scrutTy: synthExpr(e: scrut, tenv: tenv),
-        tenv: tenv,
-      ),
+    EMatch(scrut: scrut, arms: pats, span: _) =>
+      synthMatchBodiesWithPatterns(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, arms: pats),
     EBlock(items: items, span: _) => match firstProducedType(items: items, tenv: tenv) {
       Some(t) => t,
       None => synthLast(items: items, tenv: tenv),
     },
-    ELambda(params: params, body: body, span: _) => TFun(
-      labels: positionalParamLabels(params: params),
-      params: paramTypes(params: params),
-      ret: synthExpr(e: body, tenv: bindParamTys(params: params, tenv: tenv)),
-    ),
+    ELambda(params: params, body: body, span: _) => TFun(params: list.map(over: (params), transform: (param: Param) => LabeledValue(label: Some(param.name), value: teToTyInEnv(te: param.ty, tenv: (tenv)))), ret: synthExpr(e: body, tenv: bindParamTys(params: params, tenv: tenv))),
     EList(items: items, span: _) => match items {
       [] => TList(item: THole),
       [first, ..._] => TList(item: synthExpr(e: first, tenv: tenv)),
     },
-    ERecord(names: names, vals: vals, span: _) => TRecord(
-      names: names,
-      fields: synthExprTypes(items: vals, tenv: tenv),
-    ),
-    EDict(keys: _, vals: _, span: _) => TNamed("Dict"),
+    ERecord(fields: vals, span: _) => TRecord(fields: list.map(over: vals, transform: (field: NamedValue<Expr>) => NamedValue(name: field.name, value: synthExpr(e: field.value, tenv: tenv)))),
+    EDict(entries: _, span: _) => TNamed("Dict"),
     EField(base: base, name: name, span: span) => match knownExpressionKey(
       e: EField(base: base, name: name, span: span),
+      tenv: tenv,
     ) {
       Some(key) => match lookupTy(tenv: tenv, name: key) {
         THole => synthUnrefinedField(base: base, name: name, tenv: tenv),
@@ -13252,7 +12553,7 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
       _ => THole,
     },
     EIndex(base: base, index: _, span: _) => match synthExpr(e: base, tenv: tenv) {
-      TRecord(names: _, fields: fields) => TOption(item: uniformFieldType(fields: fields)),
+      TRecord(fields: fields) => TOption(item: uniformFieldType(fields: fields)),
       TNamed("Dict") => TOption(item: THole),
       _ => THole,
     },
@@ -13284,85 +12585,28 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
 }
 
 function synthUnrefinedField(base: Expr, name: String, tenv: TypeEnv): Ty {
-  return match synthExpr(e: base, tenv: tenv) {
-      TModule(path: path) => match base {
-        EVar(name: moduleName, span: _) => match lookupTy(
-          tenv: tenv,
-          name: importedFunctionKey(moduleAlias: moduleName, name: name),
-        ) {
-          THole => moduleMemberTy(path: path, name: name, first: THole),
-          imported => imported,
-        },
-        _ => moduleMemberTy(path: path, name: name, first: THole),
-      },
-      TRecord(names: names, fields: fields) => lookupRecordField(
-        names: names,
-        fields: fields,
-        name: name,
-      ),
-      TNamed(typeName) => match lookupTy(
-        tenv: tenv,
-        name: typeSchemaName(typeName: typeName),
-      ) {
-        TRecord(names: names, fields: fields) => lookupRecordField(
-          names: names,
-          fields: fields,
-          name: name,
-        ),
-        _ => THole,
-      },
-      TApplied(name: typeName, args: _) => match lookupTy(
-        tenv: tenv,
-        name: typeSchemaName(typeName: typeName),
-      ) {
-        TRecord(names: names, fields: fields) => lookupRecordField(
-          names: names,
-          fields: fields,
-          name: name,
-        ),
-        _ => THole,
-      },
-      _ => THole,
+  let ty = synthExpr(e: base, tenv: tenv)
+  return match ty {
+    TModule(path: path) => match moduleMemberType(path: path, member: name, tenv: tenv) { Some(value) => value, None => THole },
+    _ => lookupFieldType(ty: ty, name: name, tenv: tenv),
   }
 }
 
 function lookupFieldType(ty: Ty, name: String, tenv: TypeEnv): Ty {
   return match ty {
-    TRecord(names: names, fields: fields) => lookupRecordField(
-      names: names,
-      fields: fields,
-      name: name,
-    ),
-    TNamed(typeName) => match lookupTy(
-      tenv: tenv,
-      name: typeSchemaName(typeName: typeName),
-    ) {
-      TRecord(names: names, fields: fields) => lookupRecordField(
-        names: names,
-        fields: fields,
-        name: name,
-      ),
-      _ => THole,
-    },
-    TApplied(name: typeName, args: _) => match lookupTy(
-      tenv: tenv,
-      name: typeSchemaName(typeName: typeName),
-    ) {
-      TRecord(names: names, fields: fields) => lookupRecordField(
-        names: names,
-        fields: fields,
-        name: name,
-      ),
+    TRecord(fields: fields) => lookupRecordField(fields: fields, name: name),
+    TNamed(_) | TApplied(name: _, args: _) => match nominalShapeSchema(ty: ty, tenv: tenv) {
+      TRecord(fields: fields) => lookupRecordField(fields: fields, name: name),
       _ => THole,
     },
     _ => THole,
   }
 }
 
-function uniformFieldType(fields: List<Ty>): Ty {
+function uniformFieldType(fields: List<NamedValue<Ty>>): Ty {
   return match fields {
     [] => THole,
-    [first, ...rest] => if (allTypesEqualTo(types: rest, expected: first) == Yes) {
+    [NamedValue(_, first), ...rest] => if (allTypesEqualTo(types: recordFieldTypes(fields: rest), expected: first) == Yes) {
       produce first
     } else {
       produce THole
@@ -13383,37 +12627,19 @@ function allTypesEqualTo(types: List<Ty>, expected: Ty): Pred {
 
 function synthPipeStage(subjectTy: Ty, stage: Expr, tenv: TypeEnv): Ty {
   return match stage {
-    ECall(callee: callee, argLabels: labels, argVals: vals, span: _) =>
-      match synthPipeCallee(
-        callee: callee,
-        subjectTy: subjectTy,
-        labels: labels,
-        vals: vals,
-        tenv: tenv,
-      ) {
-        TFun(labels: _, params: _, ret: ret) => ret,
+    ECall(callee: callee, args: vals, span: _) =>
+      match synthPipeCallee(callee: callee, subjectTy: subjectTy, vals: vals, tenv: tenv) {
+        TFun(params: _, ret: ret) => ret,
         _ => THole,
       },
-    _ => match synthPipeCallee(
-      callee: stage,
-      subjectTy: subjectTy,
-      labels: [],
-      vals: [],
-      tenv: tenv,
-    ) {
-      TFun(labels: _, params: _, ret: ret) => ret,
+    _ => match synthPipeCallee(callee: stage, subjectTy: subjectTy, vals: [], tenv: tenv) {
+      TFun(params: _, ret: ret) => ret,
       _ => THole,
     },
   }
 }
 
-function synthPipeCallee(
-  callee: Expr,
-  subjectTy: Ty,
-  labels: List<String>,
-  vals: List<Expr>,
-  tenv: TypeEnv,
-): Ty {
+function synthPipeCallee(callee: Expr, subjectTy: Ty, vals: List<LabeledValue<Expr>>, tenv: TypeEnv): Ty {
   let raw = match callee {
     EField(base: EVar(name: moduleName, span: _), name: member, span: _) =>
       match lookupTy(tenv: tenv, name: moduleName) {
@@ -13428,13 +12654,7 @@ function synthPipeCallee(
       },
     _ => synthExpr(e: callee, tenv: tenv),
   }
-  return instantiateFunctionForPipe(
-    fnTy: raw,
-    subjectTy: subjectTy,
-    labels: labels,
-    vals: vals,
-    tenv: tenv,
-  )
+  return instantiateFunctionForPipe(fnTy: raw, subjectTy: subjectTy, vals: vals, tenv: tenv)
 }
 
 function firstExprType(items: List<Expr>, tenv: TypeEnv): Ty {
@@ -13455,7 +12675,7 @@ function synthArithmeticType(op: BinOp, left: Expr, right: Expr, tenv: TypeEnv):
   let leftTy = synthExpr(e: left, tenv: tenv)
   let rightTy = synthExpr(e: right, tenv: tenv)
   return match lookupOperatorType(op: op, left: leftTy, right: rightTy, tenv: tenv) {
-    TFun(labels: _, params: _, ret: ret) => ret,
+    TFun(params: _, ret: ret) => ret,
     _ => if (op == OpAdd && (leftTy == TStr || rightTy == TStr)) {
       produce TStr
     } else {
@@ -13489,7 +12709,7 @@ function synthNegType(operand: Expr, tenv: TypeEnv): Ty {
         tenv: tenv,
         name: unaryProtocolKey(method: "neg", subject: subject),
       ) {
-        TFun(labels: _, params: _, ret: ret) => ret,
+        TFun(params: _, ret: ret) => ret,
         _ => TResult(
           ok: if (isNumericTy(t: subject) == Yes) { produce subject } else { produce TInt },
           err: TNamed("ArithError"),
@@ -13514,7 +12734,7 @@ function checkNegType(
         tenv: tenv,
         name: unaryProtocolKey(method: "neg", subject: subject),
       ) {
-        TFun(labels: _, params: _, ret: _) => diags,
+        TFun(params: _, ret: _) => diags,
         _ => if (isNumericTy(t: subject) == Yes || subject == THole) {
           produce diags
         } else {
@@ -13533,60 +12753,35 @@ function checkNegType(
   }
 }
 
-function synthExprTypes(items: List<Expr>, tenv: TypeEnv): List<Ty> {
-  return match items {
-    [] => [],
-    [e, ...rest] => list.prepend(
-      item: synthExpr(e: e, tenv: tenv),
-      onto: synthExprTypes(items: rest, tenv: tenv),
-    ),
+
+
+
+function lookupRecordField(fields: List<NamedValue<Ty>>, name: String): Ty {
+  return match fields {
+    [] => THole,
+    [field, ...rest] => field.name == name ? field.value : lookupRecordField(fields: rest, name: name),
   }
 }
 
-function lookupRecordField(names: List<String>, fields: List<Ty>, name: String): Ty {
-  return match names {
-    [] => THole,
-    [n, ...nrest] => match fields {
-      [] => THole,
-      [field, ...frest] => if (n == name) {
-        produce field
-      } else {
-        produce lookupRecordField(names: nrest, fields: frest, name: name)
-      },
-    },
-  }
-}
 
 function synthLast(items: List<Expr>, tenv: TypeEnv): Ty {
   return match items {
     [] => TUnit,
     [e] => synthExpr(e: e, tenv: tenv),
-    [_, ...rest] => synthLast(items: rest, tenv: tenv),
+    [item, ...rest] => synthLast(items: rest, tenv: blockBindingTypeEnv(e: item, tenv: tenv)),
   }
 }
 
-function synthMatchBodies(bodies: List<Expr>, tenv: TypeEnv): Ty {
-  return match bodies {
-    [] => THole,
-    [b, ..._] => synthExpr(e: b, tenv: tenv),
-  }
-}
+
+
 
 function synthMatchBodiesWithPatterns(
   scrut: Expr,
-  pats: List<Pattern>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
   scrutTy: Ty,
   tenv: TypeEnv,
 ): Ty {
-  return synthMatchBodiesWithPatternsGo(
-    scrut: scrut,
-    pats: pats,
-    bodies: bodies,
-    scrutTy: scrutTy,
-    tenv: tenv,
-    found: None,
-  )
+  return synthMatchBodiesWithPatternsGo(scrut: scrut, scrutTy: scrutTy, tenv: tenv, found: None, arms: arms)
 }
 
 /// Synthesize the common concrete type of every reachable match body. `panic`
@@ -13596,62 +12791,31 @@ function synthMatchBodiesWithPatterns(
 /// shape erase `value` to `_`, allowing nominally incompatible calls through.
 function synthMatchBodiesWithPatternsGo(
   scrut: Expr,
-  pats: List<Pattern>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
   scrutTy: Ty,
   tenv: TypeEnv,
   found: Option<Ty>,
 ): Ty {
-  return match pats {
+  return match arms {
     [] => match found | None => THole | Some(ty) => ty,
-    [pat, ...patRest] => match bodies {
-      [] => match found | None => THole | Some(ty) => ty,
-      [body, ...bodyRest] => {
-        let refined = refineScrutineePattern(
-          scrut: scrut,
-          pat: pat,
-          scrutTy: scrutTy,
-          tenv: tenv,
-        )
+    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => {
         let bodyTy = synthExpr(
           e: body,
-          tenv: bindPatternTy(pat: pat, ty: scrutTy, tenv: refined),
+          tenv: matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
         )
         produce if (bodyTy == THole) {
-          produce synthMatchBodiesWithPatternsGo(
-            scrut: scrut,
-            pats: patRest,
-            bodies: bodyRest,
-            scrutTy: scrutTy,
-            tenv: tenv,
-            found: found,
-          )
+          produce synthMatchBodiesWithPatternsGo(scrut: scrut, scrutTy: scrutTy, tenv: tenv, found: found, arms: restArms)
         } else {
           produce match found {
-            None => synthMatchBodiesWithPatternsGo(
-              scrut: scrut,
-              pats: patRest,
-              bodies: bodyRest,
-              scrutTy: scrutTy,
-              tenv: tenv,
-              found: Some(bodyTy),
-            ),
+            None => synthMatchBodiesWithPatternsGo(scrut: scrut, scrutTy: scrutTy, tenv: tenv, found: Some(bodyTy), arms: restArms),
             Some(prior) => if (tyEq(a: prior, b: bodyTy) == Yes) {
-              produce synthMatchBodiesWithPatternsGo(
-                scrut: scrut,
-                pats: patRest,
-                bodies: bodyRest,
-                scrutTy: scrutTy,
-                tenv: tenv,
-                found: Some(prior),
-              )
+              produce synthMatchBodiesWithPatternsGo(scrut: scrut, scrutTy: scrutTy, tenv: tenv, found: Some(prior), arms: restArms)
             } else {
               produce THole
             },
           }
         }
       },
-    },
   }
 }
 
@@ -13667,7 +12831,7 @@ function checkExprStruct(
     EFloat(value: _, span: _) => diags,
     EBool(value: _, span: _) => diags,
     EStr(value: _, span: _) => diags,
-    ETemplate(tag: tag, parts: parts, holes: holes, span: span) => match tag {
+    ETemplate(tag: tag, head: parts, interpolations: holes, span: span) => match tag {
       None => checkTemplateHoles(
         holes: holes,
         env: env,
@@ -13676,15 +12840,7 @@ function checkExprStruct(
         diags: diags,
       ),
       Some(callee) => checkExprStruct(
-        e: ECall(
-          callee: callee,
-          argLabels: templateCallLabels(callee: callee, tenv: tenv),
-          argVals: [
-            templatePartsExpr(parts: parts, span: span),
-            EList(items: holes, span: span),
-          ],
-          span: span,
-        ),
+        e: ECall(callee: callee, args: templateCallArguments(callee: callee, head: parts, interpolations: holes, span: span, tenv: tenv), span: span),
         env: env,
         tenv: tenv,
         expected: expected,
@@ -13707,7 +12863,7 @@ function checkExprStruct(
         onto: diags,
       )
     },
-    ECall(callee: callee, argLabels: labels, argVals: vals, span: span) => {
+    ECall(callee: callee, args: vals, span: span) => {
       let d1 = checkExprStruct(
         e: callee,
         env: env,
@@ -13715,41 +12871,14 @@ function checkExprStruct(
         expected: THole,
         diags: diags,
       )
-      let d2 = checkCallLabels(labels: labels, vals: vals, span: span, diags: d1)
-      let dBorrow = checkExternBorrowArguments(
-        callee: callee,
-        labels: labels,
-        values: vals,
-        tenv: tenv,
-        span: span,
-        diags: d2,
-      )
-      let d3 = checkCallType(
-        callee: callee,
-        labels: labels,
-        vals: vals,
-        env: env,
-        tenv: tenv,
-        span: span,
-        diags: dBorrow,
-      )
-      let d4 = checkSchemaShapeCall(
-        callee: callee,
-        vals: vals,
-        expected: expected,
-        tenv: tenv,
-        span: span,
-        diags: d3,
-      )
-      produce rejectPositionalUiChildren(
-        callee: callee,
-        values: vals,
-        tenv: tenv,
-        span: span,
-        diags: d4,
-      )
+      let d2 = checkCallLabels(vals: vals, span: span, diags: d1)
+      let dBorrow = checkExternBorrowArguments(callee: callee, values: vals, tenv: tenv, span: span, diags: d2)
+      let d3 = checkCallType(callee: callee, vals: vals, env: env, tenv: tenv, span: span, diags: dBorrow)
+      let d4 = checkSchemaShapeCall(callee: callee, vals: vals, expected: expected, tenv: tenv, span: span, diags: d3)
+      produce d4
     },
     EBinary(op: op, left: left, right: right, span: span) => {
+      let rightTenv = shortCircuitRightTypeEnv(op: op, left: left, tenv: tenv)
       let d1 = checkExprStruct(
         e: left,
         env: env,
@@ -13760,7 +12889,7 @@ function checkExprStruct(
       let d2 = checkExprStruct(
         e: right,
         env: env,
-        tenv: tenv,
+        tenv: rightTenv,
         expected: THole,
         diags: d1,
       )
@@ -13886,7 +13015,7 @@ function checkExprStruct(
         diags: d2,
       )
     },
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: span) => {
+    EMatch(scrut: scrut, arms: pats, span: span) => {
       let d1 = checkExprStruct(
         e: scrut,
         env: env,
@@ -13894,9 +13023,13 @@ function checkExprStruct(
         expected: THole,
         diags: diags,
       )
-      let dNoReturn = checkReturnsInBodies(bodies: bodies, diags: d1)
-      let dIdentity = if (anyMatchGuard(guards: guards) == No
-        && allMatchArmsRebuild(pats: pats, bodies: bodies) == Yes) {
+      let scrutTy = synthExpr(e: scrut, tenv: tenv)
+      produce match resolveMatchPatterns(arms: pats, ty: scrutTy, tenv: tenv) {
+        Err(error) => checkMatchArms(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: d1), arms: pats),
+        Ok(resolvedArms) => {
+      let dNoReturn = checkReturnsInBodies(bodies: armBodies(arms: resolvedArms), diags: d1)
+      let dIdentity = if (anyMatchGuard(guards: armGuards(arms: resolvedArms)) == No
+        && allMatchArmsRebuild(arms: resolvedArms) == Yes) {
         produce list.append(
           item: diag.errorHint(
             code: "E0803",
@@ -13911,14 +13044,13 @@ function checkExprStruct(
       }
       // Guarded arms can fail after their pattern matches, so they contribute
       // no coverage to exhaustiveness or residual-set narrowing.
-      let coveringPats = unguardedPatterns(pats: pats, guards: guards, acc: [])
+      let coveringPats = unguardedPatterns(acc: [], arms: resolvedArms)
       let d2 = checkMatchExhaust(
         pats: coveringPats,
         armCount: match list.length(of: pats) { Ok(value) => value, Err(_) => 0 },
         span: span,
         diags: dIdentity,
       )
-      let scrutTy = synthExpr(e: scrut, tenv: tenv)
       let dResidual = checkSingletonResidualCatchAll(
         pats: coveringPats,
         remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv),
@@ -13931,18 +13063,9 @@ function checkExprStruct(
         span: span,
         diags: dResidual,
       )
-      produce checkMatchArms(
-        scrut: scrut,
-        pats: pats,
-        guards: guards,
-        bodies: bodies,
-        remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv),
-        env: env,
-        tenv: tenv,
-        scrutTy: scrutTy,
-        expected: expected,
-        diags: d3,
-      )
+      produce checkMatchArms(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, diags: d3, arms: pats)
+            },
+      }
     },
     EBlock(items: items, span: _) => checkExprs(
       items: items,
@@ -13960,7 +13083,11 @@ function checkExprStruct(
         None => THole,
         Some(t) => teToTy(te: t),
       }
-      produce checkExpr(e: value, env: env, tenv: tenv, expected: want, diags: d1)
+      let dChecked = checkExpr(e: value, env: env, tenv: tenv, expected: want, diags: d1)
+      produce match ty {
+        None => checkBranchAgreement(e: value, tenv: tenv, diags: dChecked),
+        Some(_) => dChecked,
+      }
     },
     ELetPattern(pat: pat, value: value, span: span) => checkExpr(
       e: value,
@@ -13974,16 +13101,7 @@ function checkExprStruct(
         span: span,
       ),
     ),
-    ELambda(params: params, body: body, span: _) => {
-      let env1 = bindParams(params: params, env: env)
-      let tenv1 = bindTy(
-        tenv: bindParamTys(params: params, tenv: tenv),
-        name: "__uno_enclosing_return_type",
-        ty: THole,
-      )
-      let shaped = checkValueExprShape(e: body, tenv: tenv1, diags: diags)
-      produce checkExpr(e: body, env: env1, tenv: tenv1, expected: THole, diags: shaped)
-    },
+    ELambda(params: params, body: body, span: _) => checkLambda(params: params, body: body, env: env, tenv: tenv, expected: expected, diags: diags),
     EList(items: items, span: _) => checkExprs(
       items: items,
       env: env,
@@ -13991,24 +13109,12 @@ function checkExprStruct(
       expected: THole,
       diags: diags,
     ),
-    ERecord(names: _, vals: vals, span: _) => checkExprs(
-      items: vals,
-      env: env,
-      tenv: tenv,
-      expected: THole,
-      diags: diags,
-    ),
-    EDict(keys: keys, vals: vals, span: _) => {
-      let unique = checkDictLiteralKeys(keys: keys, seen: [], diags: diags)
-      let checkedKeys = checkExprs(
-        items: keys,
-        env: env,
-        tenv: tenv,
-        expected: THole,
-        diags: unique,
-      )
+    ERecord(fields: vals, span: _) => checkExprs(items: recordValues(fields: vals), env: env, tenv: tenv, expected: THole, diags: diags),
+    EDict(entries: keys, span: _) => {
+      let unique = checkDictLiteralKeys(keys: dictionaryKeys(entries: keys), seen: [], diags: diags)
+      let checkedKeys = checkExprs(items: dictionaryKeys(entries: keys), env: env, tenv: tenv, expected: THole, diags: unique)
       produce checkExprs(
-        items: vals,
+        items: dictionaryValues(entries: keys),
         env: env,
         tenv: tenv,
         expected: THole,
@@ -14049,8 +13155,11 @@ function checkExprStruct(
       } }
       let baseTy = synthExpr(e: base, tenv: tenv)
       produce match baseTy {
-        TModule(path: _) => d2,
-        TRecord(names: names, fields: _) => if (nameInEnv(name: name, names: names) == Yes) {
+        TModule(path: path) => match moduleMemberType(path: path, member: name, tenv: tenv) {
+          Some(_) => d2,
+          None => list.append(item: diag.error(code: "E0300", span: span, message: "module `" + path + "` has no exported member `" + name + "`"), onto: d2),
+        },
+        TRecord(fields: fields) => if (nameInEnv(name: name, names: recordFieldNames(fields: fields)) == Yes) {
           produce d2
         } else {
           produce list.append(
@@ -14125,7 +13234,7 @@ function checkExprStruct(
         } else {
           produce d2
         },
-        TFun(labels: _, params: _, ret: _) => d2,
+        TFun(params: _, ret: _) => d2,
         _ => list.append(
           item: diag.error(
             code: "E0311",
@@ -14233,9 +13342,9 @@ function checkExprStruct(
       }
       let baseTy = synthExpr(e: base, tenv: tenv)
       produce match baseTy {
-        TRecord(names: _, fields: fields) => match fields {
+        TRecord(fields: fields) => match fields {
           [] => d3,
-          [first, ...rest] => if (allTypesEqualTo(types: rest, expected: first) == Yes) {
+          [NamedValue(_, first), ...rest] => if (allTypesEqualTo(types: recordFieldTypes(fields: rest), expected: first) == Yes) {
             produce d3
           } else {
             produce list.append(
@@ -14272,13 +13381,14 @@ function checkExprStruct(
       )
       let subjectTy = synthExpr(e: subject, tenv: tenv)
       produce match op {
-        PipeNormal => checkPipeStage(
+        // `fields |> schema.shape` is checked exactly like `schema.shape(fields)`.
+        PipeNormal => checkSchemaShapeCall(callee: stage, vals: [LabeledValue(label: None, value: subject)], expected: expected, tenv: tenv, span: exprSpan(e: stage), diags: checkPipeStage(
           subjectTy: subjectTy,
           stage: stage,
           env: env,
           tenv: tenv,
           diags: d1,
-        ),
+        )),
         PipeOptional => match subjectTy {
           TOption(item: item) => checkPipeStage(
             subjectTy: item,
@@ -14360,37 +13470,6 @@ function checkExprStruct(
   }
 }
 
-/// JSX holes lower to `ui.node(of: value)`. A List has only positional
-/// identity, so allowing List<VNode> here would make insertion/removal silently
-/// invalidate following DOM rows. Repeated UI must flow through `ui.each` over
-/// an ordered Dict whose key is part of the collection value.
-function rejectPositionalUiChildren(
-  callee: Expr,
-  values: List<Expr>,
-  tenv: TypeEnv,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match callee {
-    EField(base: EVar(name: "ui", span: _), name: "node", span: _) => match values {
-      [value] => match synthExpr(e: value, tenv: tenv) {
-        TList(item: _) => list.append(
-          item: diag.errorHint(
-            code: "E0850",
-            span: span,
-            message: "List values cannot be used as dynamic UI children",
-            hint: "store repeated values in Dict<K, V> and render them with `ui.each`",
-          ),
-          onto: diags,
-        ),
-        _ => diags,
-      },
-      _ => diags,
-    },
-    _ => diags,
-  }
-}
-
 function isResultLike(t: Ty): Pred {
   return match t {
     TResult(ok: _, err: _) => Yes,
@@ -14400,7 +13479,7 @@ function isResultLike(t: Ty): Pred {
 }
 
 function checkTemplateHoles(
-  holes: List<Expr>,
+  holes: List<TemplateInterpolation>,
   env: Env,
   tenv: TypeEnv,
   span: Span,
@@ -14408,7 +13487,7 @@ function checkTemplateHoles(
 ): List<Diagnostic> {
   return match holes {
     [] => diags,
-    [hole, ...rest] => {
+    [TemplateInterpolation(hole, _), ...rest] => {
       let d1 = checkExprStruct(
         e: hole,
         env: env,
@@ -14442,29 +13521,19 @@ function checkTemplateHoles(
   }
 }
 
-function templateCallLabels(callee: Expr, tenv: TypeEnv): List<String> {
-  return match synthExpr(e: callee, tenv: tenv) {
-    TFun(labels: labels, params: _, ret: _) => match labels {
-      [] => ["", "holes"],
-      [first, ..._] => [first, "holes"],
-    },
-    _ => ["", "holes"],
-  }
+function templateCallArguments(callee: Expr, head: String, interpolations: List<TemplateInterpolation>, span: Span, tenv: TypeEnv): List<LabeledValue<Expr>> {
+  let firstLabel = match synthExpr(e: callee, tenv: tenv) { TFun(params: [first, ..._], ret: _) => first.label, _ => None }
+  return [LabeledValue(label: firstLabel, value: templatePartsExpr(head: head, interpolations: interpolations, span: span)), LabeledValue(label: Some("holes"), value: EList(items: templateValues(interpolations: interpolations), span: span))]
 }
 
-function templatePartsExpr(parts: List<String>, span: Span): Expr {
-  return EList(items: templatePartStrings(parts: parts, span: span), span: span)
+
+function templatePartsExpr(head: String, interpolations: List<TemplateInterpolation>, span: Span): Expr {
+  return EList(items: list.prepend(item: EStr(value: head, span: span), onto: list.map(over: interpolations, transform: (interpolation: TemplateInterpolation) => EStr(value: interpolation.followingText, span: span))), span: span)
 }
 
-function templatePartStrings(parts: List<String>, span: Span): List<Expr> {
-  return match parts {
-    [] => [],
-    [part, ...rest] => list.prepend(
-      item: EStr(value: part, span: span),
-      onto: templatePartStrings(parts: rest, span: span),
-    ),
-  }
-}
+
+
+
 
 function templateTypeAllowed(t: Ty): Pred {
   return match t {
@@ -14485,9 +13554,9 @@ function templateTypeAllowedInEnv(t: Ty, tenv: TypeEnv): Pred {
       tenv: tenv,
       name: unaryProtocolKey(method: "toString", subject: t),
     ) {
-      TFun(labels: _, params: _, ret: TStr) => Yes,
+      TFun(params: _, ret: TStr) => Yes,
       _ => match lookupTy(tenv: tenv, name: "toString") {
-        TFun(labels: _, params: [subject, ..._], ret: TStr) => tyEq(a: subject, b: t),
+        TFun(params: [LabeledValue(_, subject), ..._], ret: TStr) => tyEq(a: subject, b: t),
         _ => No,
       },
     }
@@ -14547,30 +13616,24 @@ function knownExpr(e: Expr, tenv: TypeEnv): Known {
     } else {
       produce lookupKnown(tenv: tenv, name: name)
     },
-    ERecord(names: names, vals: vals, span: _) => KRecord(
-      names: names,
-      values: knownExprList(items: vals, tenv: tenv),
-    ),
-    EDict(keys: _, vals: _, span: _) => KUnknown,
+    ERecord(fields: vals, span: _) => KRecord(fields: list.map(over: vals, transform: (field: NamedValue<Expr>) => NamedValue(name: field.name, value: knownExpr(e: field.value, tenv: tenv)))),
+    EDict(entries: _, span: _) => KUnknown,
     EField(base: base, name: field, span: _) => match knownExpressionKey(
       e: EField(base: base, name: field, span: exprSpan(e: base)),
+      tenv: tenv,
     ) {
       Some(key) => match lookupKnown(tenv: tenv, name: key) {
         KUnknown => match knownExpr(e: base, tenv: tenv) {
-          KRecord(names: names, values: values) => lookupKnownRecordField(
-            names: names,
-            values: values,
-            field: field,
-          ),
+          KRecord(fields: values) => lookupKnownRecordField(fields: values, field: field),
           _ => KUnknown,
         },
         known => known,
       },
       None => KUnknown,
     },
-    ECall(callee: EVar(name: name, span: _), argLabels: _, argVals: vals, span: _) =>
+    ECall(callee: EVar(name: name, span: _), args: vals, span: _) =>
       if (util.isUpperIdent(name: name) == Yes
-        && allExprsKnown(items: vals, tenv: tenv) == Yes) {
+        && allExprsKnown(items: argumentValues(args: vals), tenv: tenv) == Yes) {
         produce KTag(name: name)
       } else {
         produce KUnknown
@@ -14592,37 +13655,16 @@ function knownExpr(e: Expr, tenv: TypeEnv): Known {
   }
 }
 
-function knownExprList(items: List<Expr>, tenv: TypeEnv): List<Known> {
-  return match items {
-    [] => [],
-    [item, ...rest] => list.prepend(
-      item: knownExpr(e: item, tenv: tenv),
-      onto: knownExprList(items: rest, tenv: tenv),
-    ),
+
+
+
+function lookupKnownRecordField(fields: List<NamedValue<Known>>, field: String): Known {
+  return match fields {
+    [] => KUnknown,
+    [entry, ...rest] => entry.name == field ? entry.value : lookupKnownRecordField(fields: rest, field: field),
   }
 }
 
-function lookupKnownRecordField(
-  names: List<String>,
-  values: List<Known>,
-  field: String,
-): Known {
-  return match names {
-    [] => KUnknown,
-    [name, ...nameRest] => match values {
-      [] => KUnknown,
-      [value, ...valueRest] => if (name == field) {
-        produce value
-      } else {
-        produce lookupKnownRecordField(
-          names: nameRest,
-          values: valueRest,
-          field: field,
-        )
-      },
-    },
-  }
-}
 
 function allExprsKnown(items: List<Expr>, tenv: TypeEnv): Pred {
   return match items {
@@ -14727,7 +13769,7 @@ function knownEquality(left: Known, right: Known, negate: Pred): Known {
       KUnknown => None,
       _ => Some(No),
     },
-    KRecord(names: _, values: _) => None,
+    KRecord(fields: _) => None,
     KUnknown => None,
   }
   return match equal {
@@ -14793,7 +13835,7 @@ function patternMatchability(known: Known, pat: Pattern): Matchability {
   } else {
     return match known {
       KUnknown => MatchUnknown,
-      KBool(value: knownValue) => match pat {
+      KBool(value: knownValue) => match patternForMatching(pat: pat) {
         PLitBool(value: patternValue) => if (knownValue == patternValue) {
           produce MatchCan
         } else {
@@ -14801,7 +13843,7 @@ function patternMatchability(known: Known, pat: Pattern): Matchability {
         },
         _ => MatchUnknown,
       },
-      KInt(value: knownValue) => match pat {
+      KInt(value: knownValue) => match patternForMatching(pat: pat) {
         PLitInt(value: patternValue) => if (knownValue == patternValue) {
           produce MatchCan
         } else {
@@ -14810,7 +13852,7 @@ function patternMatchability(known: Known, pat: Pattern): Matchability {
         _ => MatchUnknown,
       },
       KFloatZero => MatchUnknown,
-      KNotInts(values: values) => match pat {
+      KNotInts(values: values) => match patternForMatching(pat: pat) {
         PLitInt(value: patternValue) => if (intInList(
           value: patternValue,
           values: values,
@@ -14821,7 +13863,7 @@ function patternMatchability(known: Known, pat: Pattern): Matchability {
         },
         _ => MatchUnknown,
       },
-      KStr(value: knownValue) => match pat {
+      KStr(value: knownValue) => match patternForMatching(pat: pat) {
         PLitStr(value: patternValue) => if (knownValue == patternValue) {
           produce MatchCan
         } else {
@@ -14829,7 +13871,7 @@ function patternMatchability(known: Known, pat: Pattern): Matchability {
         },
         _ => MatchUnknown,
       },
-      KTag(name: knownName) => match pat {
+      KTag(name: knownName) => match patternForMatching(pat: pat) {
         PCtor(name: patternName, args: _) => if (knownName == patternName) {
           produce MatchCan
         } else {
@@ -14837,27 +13879,18 @@ function patternMatchability(known: Known, pat: Pattern): Matchability {
         },
         _ => MatchUnknown,
       },
-      KRecord(names: _, values: _) => MatchUnknown,
+      KRecord(fields: _) => MatchUnknown,
     }
   }
 }
 
-function allMatchArmsRebuild(pats: List<Pattern>, bodies: List<Expr>): Pred {
-  return match pats {
+function allMatchArmsRebuild(arms: List<MatchArm>): Pred {
+  return match arms {
     [] => No,
-    [pat, ...patRest] => match bodies {
-      [] => No,
-      [body, ...bodyRest] => if (patternRebuiltBy(pat: pat, body: body) == No) {
-        produce No
-      } else {
-        produce match patRest {
-          [] => match bodyRest { [] => Yes, _ => No },
-          _ => allMatchArmsRebuild(pats: patRest, bodies: bodyRest),
-        }
-      },
-    },
+    [arm, ...rest] => if (patternRebuiltBy(pat: arm.pattern, body: arm.body) == No) { produce No } else { produce match rest { [] => Yes, _ => allMatchArmsRebuild(arms: rest) } },
   }
 }
+
 
 function anyMatchGuard(guards: List<Option<Expr>>): Pred {
   return match guards {
@@ -14871,6 +13904,8 @@ function anyMatchGuard(guards: List<Option<Expr>>): Pred {
 
 function patternRebuiltBy(pat: Pattern, body: Expr): Pred {
   return match pat {
+    PResolvedCtor(resolved) => resolvedConstructorRebuiltBy(resolved: resolved, body: body),
+    PAlias(pattern: pattern, name: name) => match body { EVar(name: used, span: _) => used == name ? Yes : patternRebuiltBy(pat: pattern, body: body), _ => patternRebuiltBy(pat: pattern, body: body) },
     PBind(name: name, linear: _) => match body {
       EVar(name: bodyName, span: _) => if (name == bodyName) { produce Yes } else { produce No },
       _ => No,
@@ -14880,9 +13915,9 @@ function patternRebuiltBy(pat: Pattern, body: Expr): Pred {
         [] => if (name == bodyName) { produce Yes } else { produce No },
         _ => No,
       },
-      ECall(callee: callee, argLabels: _, argVals: values, span: _) => match callee {
+      ECall(callee: callee, args: values, span: _) => match callee {
         EVar(name: bodyName, span: _) => if (name == bodyName) {
-          produce patternsRebuiltBy(pats: args, bodies: values)
+          produce sourceConstructorArgumentsRebuiltBy(patterns: args, arguments: values)
         } else {
           produce No
         },
@@ -14924,14 +13959,14 @@ function matchCtorNames(scrutTy: Ty, tenv: TypeEnv): Option<List<String>> {
       tenv: tenv,
       name: typeCtorSetName(typeName: typeName),
     ) {
-      TRecord(names: names, fields: _) => Some(names),
+      TRecord(fields: fields) => Some(recordFieldNames(fields: fields)),
       _ => None,
     },
     TApplied(name: typeName, args: _) => match lookupTy(
       tenv: tenv,
       name: typeCtorSetName(typeName: typeName),
     ) {
-      TRecord(names: names, fields: _) => Some(names),
+      TRecord(fields: fields) => Some(recordFieldNames(fields: fields)),
       _ => None,
     },
     _ => None,
@@ -14996,8 +14031,10 @@ function removeCoveredCtor(names: List<String>, pat: Pattern): List<String> {
 /// `Some(0)` must not eliminate the whole `Some` variant.
 function patternCoversCtor(pat: Pattern, ctor: String): Pred {
   return match pat {
+    PResolvedCtor(resolved) => patternCoversCtor(pat: resolvedPatternSource(resolved: resolved), ctor: ctor),
+    PAlias(pattern: pattern, name: _) => patternCoversCtor(pat: pattern, ctor: ctor),
     PCtor(name: name, args: args) => if (name == ctor) {
-      produce allPatternsCatchAll(pats: args)
+      produce allPatternsCatchAll(pats: patternArgumentValues(arguments: args))
     } else {
       produce No
     },
@@ -15090,7 +14127,7 @@ function checkMatchExhaust(
 function anyListPattern(pats: List<Pattern>): Pred {
   return match pats {
     [] => No,
-    [pat, ...rest] => match pat {
+    [pat, ...rest] => match patternForMatching(pat: pat) {
       PList(items: _, rest: _) => Yes,
       _ => anyListPattern(pats: rest),
     },
@@ -15102,7 +14139,7 @@ function anyListPattern(pats: List<Pattern>): Pred {
 function listPatternsExhaustive(pats: List<Pattern>): Pred {
   return match pats {
     [] => No,
-    [pat, ...rest] => match pat {
+    [pat, ...rest] => match patternForMatching(pat: pat) {
       // Element-domain exhaustiveness is type-directed (a constructor pattern
       // may cover the element's sole variant). Presence of a rest arm is the
       // sound syntactic boundary available here; fixed-length-only matches are
@@ -15120,12 +14157,12 @@ function shortestListRestPrefix(
   return match pats {
     [] => best,
     [pat, ...rest] => {
-      let next = match pat {
+      let next = match patternForMatching(pat: pat) {
         PList(items: items, rest: Some(_)) => if (allPatternsCatchAll(pats: items) == Yes) {
           let n = match list.length(of: items) { Ok(value) => value, Err(_) => 0 }
           produce match best {
             None => Some(n),
-            Some(old) => if (n < old) { produce Some(n) } else { produce best },
+            Some(old) => if (n < old) { produce Some(n) } else { produce Some(old) },
           }
         } else {
           produce best
@@ -15153,7 +14190,7 @@ function exactListLengthsCovered(pats: List<Pattern>, at: Int, limit: Int): Pred
 function hasExactCatchAllList(pats: List<Pattern>, length: Int): Pred {
   return match pats {
     [] => No,
-    [pat, ...rest] => match pat {
+    [pat, ...rest] => match patternForMatching(pat: pat) {
       PList(items: items, rest: None) => if (allPatternsCatchAll(pats: items) == Yes
         && match list.length(of: items) { Ok(value) => value == length, Err(_) => false }) {
         produce Yes
@@ -15225,7 +14262,21 @@ function anyPatternCovers(patterns: List<Pattern>, candidate: Pattern): Pred {
 /// Whether every value selected by `later` was already selected by `earlier`.
 /// Constructor identity alone is insufficient: Some(0) does not cover Some(n).
 function patternCovers(earlier: Pattern, later: Pattern): Pred {
+
   return match earlier {
+    PResolvedCtor(earlierResolved) => match later {
+      PResolvedCtor(laterResolved) => {
+        let earlierLayout = ast.resolvedConstructorLayout(resolved: earlierResolved)
+        let laterLayout = ast.resolvedConstructorLayout(resolved: laterResolved)
+        produce earlierLayout == laterLayout ? resolvedConstructorFieldsCover(earlier: ast.resolvedConstructorFields(resolved: earlierResolved), later: ast.resolvedConstructorFields(resolved: laterResolved)) : No
+      },
+      PAlias(pattern: pattern, name: _) => patternCovers(earlier: earlier, later: pattern),
+      _ => No,
+    },
+    PAlias(pattern: pattern, name: _) => patternCovers(earlier: pattern, later: later),
+    _ => match later {
+      PAlias(pattern: pattern, name: _) => patternCovers(earlier: earlier, later: pattern),
+      _ => match earlier {
     PWild => Yes,
     PBind(name: _, linear: _) => Yes,
     PLitInt(value: a) => match later {
@@ -15247,12 +14298,13 @@ function patternCovers(earlier: Pattern, later: Pattern): Pred {
     PLitVoid => match later { PLitVoid => Yes, _ => No },
     PCtor(name: a, args: aArgs) => match later {
       PCtor(name: b, args: bArgs) => if (a == b) {
-        produce patternListsCover(earlier: aArgs, later: bArgs)
+        produce sourceConstructorArgumentsCover(earlier: aArgs, later: bArgs)
       } else {
         produce No
       },
       _ => No,
     },
+    PResolvedCtor(_) => No,
     PList(items: aItems, rest: aRest) => match later {
       PList(items: bItems, rest: bRest) => {
         let prefix = patternListsPrefixCover(earlier: aItems, later: bItems)
@@ -15271,6 +14323,8 @@ function patternCovers(earlier: Pattern, later: Pattern): Pred {
         }
       },
       _ => No,
+    },
+  },
     },
   }
 }
@@ -15306,7 +14360,7 @@ function patternListsPrefixCover(earlier: List<Pattern>, later: List<Pattern>): 
 function anyScalarLiteral(pats: List<Pattern>): Pred {
   return match pats {
     [] => No,
-    [p, ...rest] => match p {
+    [p, ...rest] => match patternForMatching(pat: p) {
       PLitInt(value: _) => Yes,
       PLitStr(value: _) => Yes,
       _ => anyScalarLiteral(pats: rest),
@@ -15316,6 +14370,8 @@ function anyScalarLiteral(pats: List<Pattern>): Pred {
 
 function isCatchAll(pat: Pattern): Pred {
   return match pat {
+    PResolvedCtor(resolved) => isCatchAll(pat: resolvedPatternSource(resolved: resolved)),
+    PAlias(pattern: pattern, name: _) => isCatchAll(pat: pattern),
     PWild => Yes,
     PBind(name: _, linear: _) => Yes,
     _ => No,
@@ -15336,7 +14392,7 @@ function anyCatchAll(pats: List<Pattern>): Pred {
 function anyLitBool(pats: List<Pattern>, want: Bool): Pred {
   return match pats {
     [] => No,
-    [p, ...rest] => match p {
+    [p, ...rest] => match patternForMatching(pat: p) {
       PLitBool(value: v) => {
         // Avoid `v == want` (host rust seed lacks bool eq shim).
         let hit = if (want) {
@@ -15365,9 +14421,7 @@ function anyLitBool(pats: List<Pattern>, want: Bool): Pred {
 
 function checkMatchArms(
   scrut: Expr,
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
   remaining: Option<List<String>>,
   env: Env,
   tenv: TypeEnv,
@@ -15375,13 +14429,9 @@ function checkMatchArms(
   expected: Ty,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
-  return match pats {
+  return match arms {
     [] => diags,
-    [pat, ...prest] => match guards {
-      [] => diags,
-      [guard, ...grest] => match bodies {
-        [] => diags,
-        [body, ...brest] => {
+    [MatchArm(pattern: pat, guard: guard, body: body), ...restArms] => {
           let dPattern = checkPatternAgainstType(
             pat: pat,
             ty: scrutTy,
@@ -15389,12 +14439,12 @@ function checkMatchArms(
             span: exprSpan(e: body),
             diags: diags,
           )
-          let dPrivate = privatePatternDiagnostics(
+          let dPrivate = namesShadowModule(names: captureBoundPattern(pat: pat, bound: []), span: exprSpan(e: body), tenv: tenv, diags: privatePatternDiagnostics(
             pat: pat,
             tenv: tenv,
             diags: dPattern,
             span: exprSpan(e: body),
-          )
+          ))
           let env1 = bindPattern(pat: pat, env: env)
           let armTy = residualArmType(
             pat: pat,
@@ -15429,27 +14479,14 @@ function checkMatchArms(
             expected: expected,
             diags: dGuard,
           )
-          produce checkMatchArms(
-            scrut: scrut,
-            pats: prest,
-            guards: grest,
-            bodies: brest,
-            remaining: match guard {
+          produce checkMatchArms(scrut: scrut, remaining: match guard {
               Some(_) => remaining,
               None => match remaining {
                 None => None,
                 Some(names) => Some(removeCoveredCtor(names: names, pat: pat)),
               },
-            },
-            env: env,
-            tenv: tenv,
-            scrutTy: scrutTy,
-            expected: expected,
-            diags: d1,
-          )
+            }, env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, diags: d1, arms: restArms)
         },
-      },
-    },
   }
 }
 
@@ -15465,15 +14502,11 @@ function checkPatternAgainstType(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match pat {
+    PResolvedCtor(resolved) => checkPatternAgainstType(pat: resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv, span: span, diags: diags),
+    PAlias(pattern: pattern, name: _) => checkPatternAgainstType(pat: pattern, ty: ty, tenv: tenv, span: span, diags: diags),
     PCtor(name: name, args: args) => if (name == "Some" || name == "None") {
       produce match ty {
-        TOption(item: _) => checkPatternPayloads(
-          pats: args,
-          tys: constructorPayloadTypes(name: name, ty: ty, tenv: tenv),
-          tenv: tenv,
-          span: span,
-          diags: diags,
-        ),
+        TOption(item: _) => checkConstructorPatternArguments(name: name, arguments: args, ty: ty, tenv: tenv, span: span, diags: diags),
         THole | TVar(_) => diags,
         _ => incompatibleBuiltinPattern(
           name: name,
@@ -15485,13 +14518,7 @@ function checkPatternAgainstType(
       }
     } else if (name == "Ok" || name == "Err") {
       produce match ty {
-        TResult(ok: _, err: _) | TAsyncResult(ok: _, err: _) => checkPatternPayloads(
-          pats: args,
-          tys: constructorPayloadTypes(name: name, ty: ty, tenv: tenv),
-          tenv: tenv,
-          span: span,
-          diags: diags,
-        ),
+        TResult(ok: _, err: _) | TAsyncResult(ok: _, err: _) => checkConstructorPatternArguments(name: name, arguments: args, ty: ty, tenv: tenv, span: span, diags: diags),
         THole | TVar(_) => diags,
         _ => incompatibleBuiltinPattern(
           name: name,
@@ -15502,13 +14529,7 @@ function checkPatternAgainstType(
         ),
       }
     } else if (constructorMatchesType(name: name, ty: ty, tenv: tenv) == Yes) {
-      produce checkPatternPayloads(
-        pats: args,
-        tys: constructorPayloadTypes(name: name, ty: ty, tenv: tenv),
-        tenv: tenv,
-        span: span,
-        diags: diags,
-      )
+      produce checkConstructorPatternArguments(name: name, arguments: args, ty: ty, tenv: tenv, span: span, diags: diags)
     } else if (constructorTypeKnown(name: name, tenv: tenv) == Yes) {
       produce incompatibleNominalPattern(
         name: name,
@@ -15610,11 +14631,7 @@ function incompatibleNominalPattern(
 }
 
 function constructorMatchesType(name: String, ty: Ty, tenv: TypeEnv): Pred {
-  return match lookupConstructorForType(
-    name: name,
-    ty: ty,
-    binds: typeBindsForName(tenv: tenv, name: name),
-  ) {
+  return match match constructorFamilyType(name: name, ty: ty, tenv: tenv) { None => THole, Some(parent) => lookupConstructorForType(name: name, ty: parent, binds: typeBindsForName(tenv: tenv, name: name)) } {
     THole => No,
     _ => Yes,
   }
@@ -15628,8 +14645,8 @@ function lookupConstructorForType(
   return match binds {
     [] => THole,
     [binding, ...rest] => if (binding.name == name
-      && constructorTyMatches(actual: ty, constructorTy: binding.ty) == Yes) {
-      produce binding.ty
+      && constructorTyMatches(actual: ty, constructorTy: bindingStateType(state: binding.state)) == Yes) {
+      produce bindingStateType(state: binding.state)
     } else {
       produce lookupConstructorForType(name: name, ty: ty, binds: rest)
     },
@@ -15638,7 +14655,7 @@ function lookupConstructorForType(
 
 function constructorTyMatches(actual: Ty, constructorTy: Ty): Pred {
   return match constructorTy {
-    TFun(labels: _, params: _, ret: ret) => tyEq(a: ret, b: actual),
+    TFun(params: _, ret: ret) => tyEq(a: ret, b: actual),
     THole => No,
     result => tyEq(a: result, b: actual),
   }
@@ -15651,65 +14668,11 @@ function constructorTypeKnown(name: String, tenv: TypeEnv): Pred {
   }
 }
 
-function constructorPayloadTypes(name: String, ty: Ty, tenv: TypeEnv): List<Ty> {
-  if (name == "Some") {
-    return match ty | TOption(item: item) => [item] | _ => []
-  } else if (name == "Ok") {
-    return match ty {
-      TResult(ok: ok, err: _) | TAsyncResult(ok: ok, err: _) => [ok],
-      _ => [],
-    }
-  } else if (name == "Err") {
-    return match ty {
-      TResult(ok: _, err: err) | TAsyncResult(ok: _, err: err) => [err],
-      _ => [],
-    }
-  } else {
-    return match lookupConstructorForType(
-      name: name,
-      ty: ty,
-      binds: typeBindsForName(tenv: tenv, name: name),
-    ) {
-      TFun(labels: _, params: params, ret: ret) => {
-        let inferred = inferTypeVariables(
-          pattern: ret,
-          actual: ty,
-          inference: GenericInference(bindings: [], consistent: true),
-        )
-        produce substituteTypes(types: params, bindings: inferred.bindings)
-      },
-      _ => [],
-    }
-  }
-}
 
-function checkPatternPayloads(
-  pats: List<Pattern>,
-  tys: List<Ty>,
-  tenv: TypeEnv,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match pats {
-    [] => diags,
-    [pat, ...rest] => match tys {
-      [] => diags,
-      [ty, ...typeRest] => checkPatternPayloads(
-        pats: rest,
-        tys: typeRest,
-        tenv: tenv,
-        span: span,
-        diags: checkPatternAgainstType(
-          pat: pat,
-          ty: ty,
-          tenv: tenv,
-          span: span,
-          diags: diags,
-        ),
-      ),
-    },
-  }
-}
+
+
+
+
 
 function checkPatternItemsAgainstType(
   pats: List<Pattern>,
@@ -15758,10 +14721,12 @@ function patternLiteralType(
 
 function bindPatternKnown(pat: Pattern, known: Known, tenv: TypeEnv): TypeEnv {
   return match pat {
-    PBind(name: name, linear: _) => bindTyKnown(
+    PResolvedCtor(resolved) => bindPatternKnown(pat: resolvedPatternSource(resolved: resolved), known: known, tenv: tenv),
+    PAlias(pattern: pattern, name: name) => bindPatternKnown(pat: pattern, known: known, tenv: bindKnownFact(tenv: tenv, name: name, expression: EVar(name: name, span: diag.span(start: 0, end: 0)), known: known)),
+    PBind(name: name, linear: _) => bindKnownFact(
       tenv: tenv,
       name: name,
-      ty: lookupTy(tenv: tenv, name: name),
+      expression: EVar(name: name, span: diag.span(start: 0, end: 0)),
       known: known,
     ),
     _ => tenv,
@@ -15800,24 +14765,19 @@ function residualArmType(
   }
 }
 
-function refineScrutineePattern(
-  scrut: Expr,
-  pat: Pattern,
-  scrutTy: Ty,
-  tenv: TypeEnv,
-): TypeEnv {
+function refineScrutineePattern(scrut: Expr, pat: Pattern, scrutTy: Ty, tenv: TypeEnv): TypeEnv {
   return match scrut {
-    EVar(name: variable, span: _) => match pat {
+    EVar(name: _, span: _) => match patternForMatching(pat: pat) {
       PCtor(name: "Some", args: _) => match scrutTy {
-        TOption(item: item) => bindTy(tenv: tenv, name: variable, ty: item),
+        TOption(item: _) => refinePayloadExpression(e: scrut, constructorName: "Some", subject: scrutTy, tenv: tenv),
         _ => tenv,
       },
       PCtor(name: "Ok", args: _) => match scrutTy {
-        TResult(ok: ok, err: _) => bindTy(tenv: tenv, name: variable, ty: ok),
+        TResult(ok: _, err: _) => refinePayloadExpression(e: scrut, constructorName: "Ok", subject: scrutTy, tenv: tenv),
         _ => tenv,
       },
       PCtor(name: "Err", args: _) => match scrutTy {
-        TResult(ok: _, err: err) => bindTy(tenv: tenv, name: variable, ty: err),
+        TResult(ok: _, err: _) => refinePayloadExpression(e: scrut, constructorName: "Err", subject: scrutTy, tenv: tenv),
         _ => tenv,
       },
       _ => tenv,
@@ -15827,72 +14787,30 @@ function refineScrutineePattern(
 }
 
 function unguardedPatterns(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
+  arms: List<MatchArm>,
   acc: List<Pattern>,
 ): List<Pattern> {
-  return match pats {
+  return match arms {
     [] => acc,
-    [pat, ...prest] => match guards {
-      [] => acc,
-      [guard, ...grest] => unguardedPatterns(
-        pats: prest,
-        guards: grest,
-        acc: match guard {
+    [MatchArm(pattern: pat, guard: guard, body: _), ...restArms] => unguardedPatterns(acc: match guard {
           None => list.append(item: pat, onto: acc),
           Some(_) => acc,
-        },
-      ),
-    },
+        }, arms: restArms),
   }
 }
 
 function bindPatternTy(pat: Pattern, ty: Ty, tenv: TypeEnv): TypeEnv {
   return match pat {
+    PResolvedCtor(resolved) => bindPatternTy(pat: resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv),
+    PAlias(pattern: pattern, name: name) => bindPatternTy(pat: pattern, ty: ty, tenv: bindTy(tenv: tenv, name: name, ty: ty)),
     PBind(name: name, linear: _) => bindTy(tenv: tenv, name: name, ty: ty),
-    PCtor(name: name, args: args) => if (name == "Some") {
-      produce match ty {
-        TOption(item: itemTy) => bindPatternItems(
-          pats: args,
-          itemTy: itemTy,
-          tenv: tenv,
-        ),
-        _ => bindPatternArgsUnknown(pats: args, tenv: tenv),
-      }
-    } else if (name == "Ok") {
-      produce match ty {
-        TResult(ok: okTy, err: _) => bindPatternItems(
-          pats: args,
-          itemTy: okTy,
-          tenv: tenv,
-        ),
-        TAsyncResult(ok: okTy, err: _) => bindPatternItems(
-          pats: args,
-          itemTy: okTy,
-          tenv: tenv,
-        ),
-        _ => bindPatternArgsUnknown(pats: args, tenv: tenv),
-      }
-    } else if (name == "Err") {
-      produce match ty {
-        TResult(ok: _, err: errTy) => bindPatternItems(
-          pats: args,
-          itemTy: errTy,
-          tenv: tenv,
-        ),
-        TAsyncResult(ok: _, err: errTy) => bindPatternItems(
-          pats: args,
-          itemTy: errTy,
-          tenv: tenv,
-        ),
-        _ => bindPatternArgsUnknown(pats: args, tenv: tenv),
-      }
-    } else {
-      produce bindPatternTypes(
-        pats: args,
-        tys: constructorPayloadTypes(name: name, ty: ty, tenv: tenv),
-        tenv: tenv,
-      )
+    PCtor(name: name, args: args) => match constructorPatternSignature(name: name, ty: ty, tenv: tenv) {
+      Err(_) => bindPatternArgsUnknown(pats: patternArgumentValues(arguments: args), tenv: tenv),
+      Ok(constructor) => match resolveConstructorPatternArguments(constructor: constructor, arguments: args) {
+        Err(_) => bindPatternArgsUnknown(pats: patternArgumentValues(arguments: args), tenv: tenv),
+        Ok(PResolvedCtor(resolved)) => bindConstructorPatternFields(fields: ast.resolvedConstructorFields(resolved: resolved), parameters: constructor.value, tenv: tenv),
+        Ok(_) => panic("constructor-pattern resolver must return a resolved constructor pattern"),
+      },
     },
     PList(items: items, rest: rest) => match ty {
       TList(item: itemTy) => {
@@ -15922,23 +14840,8 @@ function bindPatternArgsUnknown(pats: List<Pattern>, tenv: TypeEnv): TypeEnv {
   }
 }
 
-function bindPatternTypes(
-  pats: List<Pattern>,
-  tys: List<Ty>,
-  tenv: TypeEnv,
-): TypeEnv {
-  return match pats {
-    [] => tenv,
-    [pat, ...patRest] => match tys {
-      [] => bindPatternArgsUnknown(pats: pats, tenv: tenv),
-      [ty, ...tyRest] => bindPatternTypes(
-        pats: patRest,
-        tys: tyRest,
-        tenv: bindPatternTy(pat: pat, ty: ty, tenv: tenv),
-      ),
-    },
-  }
-}
+
+
 
 function bindPatternItems(pats: List<Pattern>, itemTy: Ty, tenv: TypeEnv): TypeEnv {
   return match pats {
@@ -15953,13 +14856,15 @@ function bindPatternItems(pats: List<Pattern>, itemTy: Ty, tenv: TypeEnv): TypeE
 
 function bindPattern(pat: Pattern, env: Env): Env {
   return match pat {
+    PResolvedCtor(resolved) => bindPattern(pat: resolvedPatternSource(resolved: resolved), env: env),
+    PAlias(pattern: pattern, name: name) => bindPattern(pat: pattern, env: bind(name: name, env: env)),
     PWild => env,
     PBind(name: name, linear: _) => bind(name: name, env: env),
     PLitInt(value: _) => env,
     PLitStr(value: _) => env,
     PLitBool(value: _) => env,
     PLitVoid => env,
-    PCtor(name: _, args: args) => bindPatterns(pats: args, env: env),
+    PCtor(name: _, args: args) => bindPatterns(pats: patternArgumentValues(arguments: args), env: env),
     PList(items: items, rest: rest) => {
       let env1 = bindPatterns(pats: items, env: env)
       produce match rest {
@@ -16314,8 +15219,8 @@ function checkRelevantBlock(
 function useExpr(e: Expr, st: Stack): Stack {
   return match e {
     EVar(name: name, span: _) => stackMark(st: st, name: name),
-    ECall(callee: callee, argLabels: _, argVals: vals, span: _) =>
-      useExprs(items: vals, st: useExpr(e: callee, st: st)),
+    ECall(callee: callee, args: vals, span: _) =>
+      useExprs(items: argumentValues(args: vals), st: useExpr(e: callee, st: st)),
     EBinary(op: _, left: left, right: right, span: _) =>
       useExpr(e: right, st: useExpr(e: left, st: st)),
     EUnary(op: _, operand: operand, span: _) => useExpr(e: operand, st: st),
@@ -16331,11 +15236,8 @@ function useExpr(e: Expr, st: Stack): Stack {
       ),
     ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) =>
       useExpr(e: elseExpr, st: useExpr(e: thenExpr, st: useExpr(e: cond, st: st))),
-    EMatch(scrut: scrut, pats: _, guards: guards, bodies: bodies, span: _) =>
-      useExprs(
-        items: bodies,
-        st: useOptionalExprs(items: guards, st: useExpr(e: scrut, st: st)),
-      ),
+    EMatch(scrut: scrut, arms: bodies, span: _) =>
+      useExprs(items: armBodies(arms: bodies), st: useOptionalExprs(items: armGuards(arms: bodies), st: useExpr(e: scrut, st: st))),
     EBlock(items: items, span: _) => useBlockShallow(items: items, st: st),
     ELet(name: name, linear: _, ty: _, value: value, span: _) => if (name == "_") {
       produce st
@@ -16345,10 +15247,10 @@ function useExpr(e: Expr, st: Stack): Stack {
     ELetPattern(pat: _, value: value, span: _) => useExpr(e: value, st: st),
     ELambda(params: _, body: body, span: _) => useExpr(e: body, st: st),
     EList(items: items, span: _) => useExprs(items: items, st: st),
-    ERecord(names: _, vals: vals, span: _) => useExprs(items: vals, st: st),
-    EDict(keys: keys, vals: vals, span: _) => useExprs(
-      items: vals,
-      st: useExprs(items: keys, st: st),
+    ERecord(fields: vals, span: _) => useExprs(items: recordValues(fields: vals), st: st),
+    EDict(entries: keys, span: _) => useExprs(
+      items: dictionaryValues(entries: keys),
+      st: useExprs(items: dictionaryKeys(entries: keys), st: st),
     ),
     EField(base: base, name: _, span: _) => useExpr(e: base, st: st),
     EOptionalField(base: base, name: _, span: _) => useExpr(e: base, st: st),
@@ -16368,12 +15270,12 @@ function useExpr(e: Expr, st: Stack): Stack {
     EFloat(value: _, span: _) => st,
     EBool(value: _, span: _) => st,
     EStr(value: _, span: _) => st,
-    ETemplate(tag: tag, parts: _, holes: holes, span: _) => {
+    ETemplate(tag: tag, head: _, interpolations: holes, span: _) => {
       let withTag = match tag {
         None => st,
         Some(callee) => useExpr(e: callee, st: st),
       }
-      produce useExprs(items: holes, st: withTag)
+      produce useExprs(items: templateValues(interpolations: holes), st: withTag)
     },
   }
 }
@@ -16442,16 +15344,9 @@ function checkExprNested(
       }
       produce stackPopFlush(st: r1.st, diags: r1.diags)
     },
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: _) => {
+    EMatch(scrut: scrut, arms: pats, span: _) => {
       let r0 = checkExprNested(e: scrut, st: st, diags: diags, lin: lin)
-      produce checkRelevantMatchArms(
-        pats: pats,
-        guards: guards,
-        bodies: bodies,
-        st: r0.st,
-        diags: r0.diags,
-        lin: lin,
-      )
+      produce checkRelevantMatchArms(st: r0.st, diags: r0.diags, lin: lin, arms: pats)
     },
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
       let r0 = checkExprNested(e: cond, st: st, diags: diags, lin: lin)
@@ -16467,9 +15362,9 @@ function checkExprNested(
       let r1 = checkExprNested(e: thenExpr, st: r0.st, diags: r0.diags, lin: lin)
       produce checkExprNested(e: elseExpr, st: r1.st, diags: r1.diags, lin: lin)
     },
-    ECall(callee: callee, argLabels: _, argVals: vals, span: _) => {
+    ECall(callee: callee, args: vals, span: _) => {
       let r0 = checkExprNested(e: callee, st: st, diags: diags, lin: lin)
-      produce checkExprsNested(items: vals, st: r0.st, diags: r0.diags, lin: lin)
+      produce checkExprsNested(items: argumentValues(args: vals), st: r0.st, diags: r0.diags, lin: lin)
     },
     EBinary(op: _, left: left, right: right, span: _) => {
       let r0 = checkExprNested(e: left, st: st, diags: diags, lin: lin)
@@ -16488,18 +15383,18 @@ function checkExprNested(
     },
     EList(items: items, span: _) =>
       checkExprsNested(items: items, st: st, diags: diags, lin: lin),
-    ETemplate(tag: tag, parts: _, holes: holes, span: _) => {
+    ETemplate(tag: tag, head: _, interpolations: holes, span: _) => {
       let r0 = match tag {
         None => RelR(st: st, diags: diags),
         Some(callee) => checkExprNested(e: callee, st: st, diags: diags, lin: lin),
       }
-      produce checkExprsNested(items: holes, st: r0.st, diags: r0.diags, lin: lin)
+      produce checkExprsNested(items: templateValues(interpolations: holes), st: r0.st, diags: r0.diags, lin: lin)
     },
-    ERecord(names: _, vals: vals, span: _) =>
-      checkExprsNested(items: vals, st: st, diags: diags, lin: lin),
-    EDict(keys: keys, vals: vals, span: _) => {
-      let keyed = checkExprsNested(items: keys, st: st, diags: diags, lin: lin)
-      produce checkExprsNested(items: vals, st: keyed.st, diags: keyed.diags, lin: lin)
+    ERecord(fields: vals, span: _) =>
+      checkExprsNested(items: recordValues(fields: vals), st: st, diags: diags, lin: lin),
+    EDict(entries: keys, span: _) => {
+      let keyed = checkExprsNested(items: dictionaryKeys(entries: keys), st: st, diags: diags, lin: lin)
+      produce checkExprsNested(items: dictionaryValues(entries: keys), st: keyed.st, diags: keyed.diags, lin: lin)
     },
     EField(base: base, name: _, span: _) =>
       checkExprNested(e: base, st: st, diags: diags, lin: lin),
@@ -16553,20 +15448,14 @@ function checkExprsNested(
 }
 
 function checkRelevantMatchArms(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
   st: Stack,
   diags: List<Diagnostic>,
   lin: LinearNames,
 ): RelR {
-  return match pats {
+  return match arms {
     [] => RelR(st: st, diags: diags),
-    [pat, ...prest] => match guards {
-      [] => RelR(st: st, diags: diags),
-      [guard, ...grest] => match bodies {
-        [] => RelR(st: st, diags: diags),
-        [body, ...brest] => {
+    [MatchArm(pattern: pat, guard: guard, body: body), ...restArms] => {
           let st1 = stackPush(st: st)
           let st2 = bindRelevantPat(pat: pat, st: st1)
           let rg = match guard {
@@ -16589,22 +15478,15 @@ function checkRelevantMatchArms(
             },
           }
           let r2 = stackPopFlush(st: r1.st, diags: r1.diags)
-          produce checkRelevantMatchArms(
-            pats: prest,
-            guards: grest,
-            bodies: brest,
-            st: r2.st,
-            diags: r2.diags,
-            lin: lin,
-          )
+          produce checkRelevantMatchArms(st: r2.st, diags: r2.diags, lin: lin, arms: restArms)
         },
-      },
-    },
   }
 }
 
 function bindRelevantPat(pat: Pattern, st: Stack): Stack {
   return match pat {
+    PResolvedCtor(resolved) => bindRelevantPat(pat: resolvedPatternSource(resolved: resolved), st: st),
+    PAlias(pattern: pattern, name: name) => bindRelevantPat(pat: pattern, st: stackBind(st: st, name: name, span: diag.span(start: 0, end: 0), alreadyUsed: false, linear: false)),
     PWild => st,
     PBind(name: name, linear: binderLin) =>
       // Pattern binds lack a dedicated span; use empty span (host uses pat.span).
@@ -16620,7 +15502,7 @@ function bindRelevantPat(pat: Pattern, st: Stack): Stack {
     PLitStr(value: _) => st,
     PLitBool(value: _) => st,
     PLitVoid => st,
-    PCtor(name: _, args: args) => bindRelevantPats(pats: args, st: st),
+    PCtor(name: _, args: args) => bindRelevantPats(pats: patternArgumentValues(arguments: args), st: st),
     PList(items: items, rest: rest) => {
       let st1 = bindRelevantPats(pats: items, st: st)
       produce match rest {
@@ -16825,8 +15707,8 @@ function tyIsLinear(ty: Ty, names: LinearNames): Pred {
     },
     TOption(item: item) => tyIsLinear(ty: item, names: names),
     TList(item: item) => tyIsLinear(ty: item, names: names),
-    TRecord(names: _, fields: fields) => tysAnyLinear(tys: fields, names: names),
-    TFun(labels: _, params: _, ret: _) => No,
+    TRecord(fields: fields) => tysAnyLinear(tys: recordFieldTypes(fields: fields), names: names),
+    TFun(params: _, ret: _) => No,
     _ => No,
   }
 }
@@ -16863,7 +15745,7 @@ function teIsStructurallyLinear(ty: TypeExpr, names: LinearNames): Pred {
     } else {
       produce teArgsAnyLinear(args: args, names: names)
     },
-    TERecord(names: _, fields: fields) => teArgsAnyLinear(args: fields, names: names),
+    TERecord(fields: fields) => teArgsAnyLinear(args: list.map(over: fields, transform: (field: NamedValue<TypeExpr>) => field.value), names: names),
     // Function values are reusable even when their protocol consumes or
     // produces a linear value. This must agree with tyIsLinear(TFun) above.
     TEFun(params: _, ret: _) => No,
@@ -17154,8 +16036,8 @@ function harvestLinearFromImportedFns(
     [] => acc,
     [fn, ...rest] => harvestLinearFromImportedFns(
       functions: rest,
-      acc: harvestLinearFromParams(
-        params: fn.params,
+      acc: harvestLinearFromTypeArgs(
+        args: list.map(over: fn.params, transform: (parameter: LabeledValue<TypeExpr>) => parameter.value),
         acc: harvestLinearFromTypeExpr(ty: fn.ret, acc: acc),
       ),
     ),
@@ -17182,10 +16064,10 @@ function harvestLinearFromTypeExpr(ty: TypeExpr, acc: LinearNames): LinearNames 
       }
       produce harvestLinearFromTypeArgs(args: args, acc: acc1)
     },
-    TERecord(names: _, fields: fields) => harvestLinearFromTypeArgs(args: fields, acc: acc),
+    TERecord(fields: fields) => harvestLinearFromTypeArgs(args: list.map(over: fields, transform: (field: NamedValue<TypeExpr>) => field.value), acc: acc),
     TEFun(params: params, ret: ret) => harvestLinearFromTypeExpr(
       ty: ret,
-      acc: harvestLinearFromTypeArgs(args: params, acc: acc),
+      acc: harvestLinearFromTypeArgs(args: ast.functionTypeParameterTypes(params: params), acc: acc),
     ),
     TEVoid => acc,
     TEHole => acc,
@@ -17723,8 +16605,8 @@ function checkLinearTypeExpr(
   return match ty {
     TEHole => diags,
     TEVoid => diags,
-    TERecord(names: _, fields: fields) => checkLinearTypeArgs(
-      args: fields,
+    TERecord(fields: fields) => checkLinearTypeArgs(
+      args: list.map(over: fields, transform: (field: NamedValue<TypeExpr>) => field.value),
       span: span,
       lin: lin,
       inGenericHead: "",
@@ -17732,7 +16614,7 @@ function checkLinearTypeExpr(
     ),
     TEFun(params: params, ret: ret) => {
       let d1 = checkLinearTypeArgs(
-        args: params,
+        args: ast.functionTypeParameterTypes(params: params),
         span: span,
         lin: lin,
         inGenericHead: "",
@@ -17986,12 +16868,12 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
     EFloat(value: _, span: _) => LR(ctx: ctx, diags: diags),
     EBool(value: _, span: _) => LR(ctx: ctx, diags: diags),
     EStr(value: _, span: _) => LR(ctx: ctx, diags: diags),
-    ETemplate(tag: tag, parts: _, holes: holes, span: _) => {
+    ETemplate(tag: tag, head: _, interpolations: holes, span: _) => {
       let r0 = match tag {
         None => LR(ctx: ctx, diags: diags),
         Some(t) => checkLinearExpr(e: t, ctx: ctx, diags: diags),
       }
-      produce checkLinearExprList(items: holes, ctx: r0.ctx, diags: r0.diags)
+      produce checkLinearExprList(items: templateValues(interpolations: holes), ctx: r0.ctx, diags: r0.diags)
     },
     EVar(name: name, span: span) => consumeLinearVar(
       name: name,
@@ -17999,18 +16881,12 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       ctx: ctx,
       diags: diags,
     ),
-    ECall(callee: callee, argLabels: labels, argVals: vals, span: _) => {
+    ECall(callee: callee, args: vals, span: _) => {
       let r0 = checkLinearExpr(e: callee, ctx: ctx, diags: diags)
-      let calleeTy = synthExpr(e: callee, tenv: r0.ctx.tenv)
-      let r1 = checkLinearCallArgs(
-        labels: labels,
-        vals: vals,
-        calleeTy: calleeTy,
-        ctx: r0.ctx,
-        diags: r0.diags,
-      )
+      let calleeTy = synthCallCallee(callee: callee, vals: vals, tenv: r0.ctx.tenv)
+      let r1 = checkLinearCallArgs(vals: vals, calleeTy: calleeTy, ctx: r0.ctx, diags: r0.diags)
       produce match calleeTy {
-        TFun(labels: _, params: _, ret: TNamed("Never")) => LR(
+        TFun(params: _, ret: TNamed("Never")) => LR(
           ctx: LCtx(
             linearNames: r1.ctx.linearNames,
             tenv: r1.ctx.tenv,
@@ -18066,19 +16942,10 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
         diags: elseR.diags,
       )
     },
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: span) => {
+    EMatch(scrut: scrut, arms: pats, span: span) => {
       let r0 = checkLinearExpr(e: scrut, ctx: ctx, diags: diags)
       let scrutTy = synthExpr(e: scrut, tenv: r0.ctx.tenv)
-      produce checkLinearMatchArms(
-        pats: pats,
-        guards: guards,
-        bodies: bodies,
-        scrutTy: scrutTy,
-        span: span,
-        entry: r0.ctx,
-        diags: r0.diags,
-        armEnvs: [],
-      )
+      produce checkLinearMatchArms(scrutTy: scrutTy, span: span, entry: r0.ctx, diags: r0.diags, armEnvs: [], arms: pats)
     },
     EBlock(items: items, span: _) => checkLinearBlock(items: items, ctx: ctx, diags: diags),
     ELet(name: _, linear: _, ty: _, value: _, span: _) => {
@@ -18094,29 +16961,7 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       ctx: ctx,
       diags: diags,
     ),
-    ELambda(params: params, body: body, span: span) => {
-      let d1 = checkLinearLambdaParams(params: params, lin: ctx.linearNames, diags: diags)
-      let d2 = rejectLinearCapture(
-        env: ctx.env,
-        params: params,
-        body: body,
-        span: span,
-        diags: d1,
-      )
-      // Lambda body is checked in isolation (cannot capture linears).
-      let env0 = emptyLEnv(seed: 0)
-      let tenv1 = bindParamTys(params: params, tenv: ctx.tenv)
-      let r = checkLinearExpr(
-        e: body,
-        ctx: LCtx(linearNames: ctx.linearNames, tenv: tenv1, env: env0),
-        diags: d2,
-      )
-      // Outer linear env is unchanged by lambda definition.
-      produce LR(
-        ctx: LCtx(linearNames: ctx.linearNames, tenv: ctx.tenv, env: ctx.env),
-        diags: r.diags,
-      )
-    },
+    ELambda(params: params, body: body, span: span) => checkLinearLambda(params: params, body: body, span: span, expected: THole, ctx: ctx, diags: diags),
     EList(items: items, span: span) => {
       let d1 = if (exprsAnyLinear(items: items, ctx: ctx) == Yes) {
         produce list.append(
@@ -18132,11 +16977,11 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       }
       produce checkLinearExprList(items: items, ctx: ctx, diags: d1)
     },
-    ERecord(names: _, vals: vals, span: _) =>
-      checkLinearExprList(items: vals, ctx: ctx, diags: diags),
-    EDict(keys: keys, vals: vals, span: span) => {
-      let d1 = if (exprsAnyLinear(items: keys, ctx: ctx) == Yes
-        || exprsAnyLinear(items: vals, ctx: ctx) == Yes) {
+    ERecord(fields: vals, span: _) =>
+      checkLinearExprList(items: recordValues(fields: vals), ctx: ctx, diags: diags),
+    EDict(entries: keys, span: span) => {
+      let d1 = if (exprsAnyLinear(items: dictionaryKeys(entries: keys), ctx: ctx) == Yes
+        || exprsAnyLinear(items: dictionaryValues(entries: keys), ctx: ctx) == Yes) {
         produce list.append(
           item: diag.error(
             code: "E0421",
@@ -18148,8 +16993,8 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       } else {
         produce diags
       }
-      let r0 = checkLinearExprList(items: keys, ctx: ctx, diags: d1)
-      produce checkLinearExprList(items: vals, ctx: r0.ctx, diags: r0.diags)
+      let r0 = checkLinearExprList(items: dictionaryKeys(entries: keys), ctx: ctx, diags: d1)
+      produce checkLinearExprList(items: dictionaryValues(entries: keys), ctx: r0.ctx, diags: r0.diags)
     },
     EField(base: base, name: _, span: span) => {
       let baseTy = synthExpr(e: base, tenv: ctx.tenv)
@@ -18211,7 +17056,16 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
     },
     EPipe(op: op, subject: subject, stage: stage, span: span) => {
       let r0 = checkLinearExpr(e: subject, ctx: ctx, diags: diags)
-      let stageR = checkLinearExpr(e: stage, ctx: r0.ctx, diags: r0.diags)
+      let input = match op { PipeNormal => synthExpr(e: subject, tenv: ctx.tenv), PipeOptional => match synthExpr(e: subject, tenv: ctx.tenv) { TOption(item) => item, _ => THole } }
+      let stageR = match stage {
+        ECall(callee: callee, args: values, span: _) => {
+          let calleeResult = checkLinearExpr(e: callee, ctx: r0.ctx, diags: r0.diags)
+          let signature = synthPipeCallee(callee: callee, subjectTy: input, vals: values, tenv: calleeResult.ctx.tenv)
+          let remaining = match signature { TFun(params: [_, ...rest], ret: ret) => TFun(params: rest, ret: ret), _ => signature }
+          produce checkLinearCallArgs(vals: values, calleeTy: remaining, ctx: calleeResult.ctx, diags: calleeResult.diags)
+        },
+        _ => checkLinearExpr(e: stage, ctx: r0.ctx, diags: r0.diags),
+      }
       produce if (op == PipeOptional) {
         produce mergeLinearBranches(
           left: r0.ctx.env,
@@ -18399,9 +17253,35 @@ function rejectStillLiveGo(
   }
 }
 
+function checkLinearLambda(params: List<Param>, body: Expr, span: Span, expected: Ty, ctx: LCtx, diags: List<Diagnostic>): LR {
+  let tenv1 = bindParamTysExpected(params: params, expected: expected, tenv: ctx.tenv)
+  let d1 = checkLinearLambdaParams(params: params, lin: ctx.linearNames, tenv: tenv1, diags: diags)
+  let d2 = rejectLinearCapture(
+    env: ctx.env,
+    params: params,
+    body: body,
+    span: span,
+    diags: d1,
+  )
+  // Lambda body is checked in isolation (cannot capture linears).
+  let env0 = emptyLEnv(seed: 0)
+  let r = checkLinearExpr(
+    e: body,
+    ctx: LCtx(linearNames: ctx.linearNames, tenv: tenv1, env: env0),
+    diags: d2,
+  )
+  // Outer linear env is unchanged by lambda definition.
+  return LR(
+    ctx: LCtx(linearNames: ctx.linearNames, tenv: ctx.tenv, env: ctx.env),
+    diags: r.diags,
+  )
+}
+
+
 function checkLinearLambdaParams(
   params: List<Param>,
   lin: LinearNames,
+  tenv: TypeEnv,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match params {
@@ -18414,7 +17294,7 @@ function checkLinearLambdaParams(
         inGenericHead: "",
         diags: diags,
       )
-      let d1 = if (tyIsLinear(ty: teToTy(te: p.ty), names: lin) == Yes) {
+      let d1 = if (tyIsLinear(ty: lookupTy(tenv: tenv, name: p.name), names: lin) == Yes) {
         produce list.append(
           item: diag.error(
             code: "E0421",
@@ -18426,7 +17306,7 @@ function checkLinearLambdaParams(
       } else {
         produce d0
       }
-      produce checkLinearLambdaParams(params: rest, lin: lin, diags: d1)
+      produce checkLinearLambdaParams(params: rest, lin: lin, tenv: tenv, diags: d1)
     },
   }
 }
@@ -18443,8 +17323,10 @@ function captureBoundParams(params: List<Param>, bound: List<String>): List<Stri
 
 function captureBoundPattern(pat: Pattern, bound: List<String>): List<String> {
   return match pat {
+    PResolvedCtor(resolved) => captureBoundPattern(pat: resolvedPatternSource(resolved: resolved), bound: bound),
+    PAlias(pattern: pattern, name: name) => captureBoundPattern(pat: pattern, bound: list.append(item: name, onto: bound)),
     PBind(name: name, linear: _) => list.append(item: name, onto: bound),
-    PCtor(name: _, args: args) => captureBoundPatterns(pats: args, bound: bound),
+    PCtor(name: _, args: args) => captureBoundPatterns(pats: patternArgumentValues(arguments: args), bound: bound),
     PList(items: items, rest: rest) => {
       let withItems = captureBoundPatterns(pats: items, bound: bound)
       produce match rest {
@@ -18472,7 +17354,7 @@ function exprCapturesName(e: Expr, name: String, bound: List<String>): Pred {
     EFloat(value: _, span: _) => No,
     EBool(value: _, span: _) => No,
     EStr(value: _, span: _) => No,
-    ETemplate(tag: tag, parts: _, holes: holes, span: _) => {
+    ETemplate(tag: tag, head: _, interpolations: holes, span: _) => {
       let tagCaptures = match tag {
         None => No,
         Some(callee) => exprCapturesName(e: callee, name: name, bound: bound),
@@ -18480,16 +17362,16 @@ function exprCapturesName(e: Expr, name: String, bound: List<String>): Pred {
       if (tagCaptures == Yes) {
         produce Yes
       } else {
-        produce exprsCaptureName(items: holes, name: name, bound: bound)
+        produce exprsCaptureName(items: templateValues(interpolations: holes), name: name, bound: bound)
       }
     },
     EVar(name: used, span: _) => if (
       used == name && nameInList(names: bound, name: name) == No
     ) { produce Yes } else { produce No },
-    ECall(callee: callee, argLabels: _, argVals: vals, span: _) => if (
+    ECall(callee: callee, args: vals, span: _) => if (
       exprCapturesName(e: callee, name: name, bound: bound) == Yes
     ) { produce Yes } else {
-      produce exprsCaptureName(items: vals, name: name, bound: bound)
+      produce exprsCaptureName(items: argumentValues(args: vals), name: name, bound: bound)
     },
     EBinary(op: _, left: left, right: right, span: _) => if (
       exprCapturesName(e: left, name: name, bound: bound) == Yes
@@ -18522,16 +17404,10 @@ function exprCapturesName(e: Expr, name: String, bound: List<String>): Pred {
     ) { produce Yes } else {
       produce exprCapturesName(e: elseExpr, name: name, bound: bound)
     },
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: _) => if (
+    EMatch(scrut: scrut, arms: pats, span: _) => if (
       exprCapturesName(e: scrut, name: name, bound: bound) == Yes
     ) { produce Yes } else {
-      produce matchCapturesName(
-        pats: pats,
-        guards: guards,
-        bodies: bodies,
-        name: name,
-        bound: bound,
-      )
+      produce matchCapturesName(name: name, bound: bound, arms: pats)
     },
     EBlock(items: items, span: _) => blockCapturesName(
       items: items,
@@ -18558,15 +17434,11 @@ function exprCapturesName(e: Expr, name: String, bound: List<String>): Pred {
       name: name,
       bound: bound,
     ),
-    ERecord(names: _, vals: vals, span: _) => exprsCaptureName(
-      items: vals,
-      name: name,
-      bound: bound,
-    ),
-    EDict(keys: keys, vals: vals, span: _) => if (
-      exprsCaptureName(items: keys, name: name, bound: bound) == Yes
+    ERecord(fields: vals, span: _) => exprsCaptureName(items: recordValues(fields: vals), name: name, bound: bound),
+    EDict(entries: keys, span: _) => if (
+      exprsCaptureName(items: dictionaryKeys(entries: keys), name: name, bound: bound) == Yes
     ) { produce Yes } else {
-      produce exprsCaptureName(items: vals, name: name, bound: bound)
+      produce exprsCaptureName(items: dictionaryValues(entries: keys), name: name, bound: bound)
     },
     EField(base: base, name: _, span: _) => exprCapturesName(
       e: base,
@@ -18638,19 +17510,13 @@ function blockCapturesName(items: List<Expr>, name: String, bound: List<String>)
 }
 
 function matchCapturesName(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
   name: String,
   bound: List<String>,
 ): Pred {
-  return match pats {
+  return match arms {
     [] => No,
-    [pat, ...patRest] => match guards {
-      [] => No,
-      [guard, ...guardRest] => match bodies {
-        [] => No,
-        [body, ...bodyRest] => {
+    [MatchArm(pattern: pat, guard: guard, body: body), ...restArms] => {
           let armBound = captureBoundPattern(pat: pat, bound: bound)
           let guardCaptures = match guard {
             None => No,
@@ -18661,17 +17527,9 @@ function matchCapturesName(
           } else if (exprCapturesName(e: body, name: name, bound: armBound) == Yes) {
             produce Yes
           } else {
-            produce matchCapturesName(
-              pats: patRest,
-              guards: guardRest,
-              bodies: bodyRest,
-              name: name,
-              bound: bound,
-            )
+            produce matchCapturesName(name: name, bound: bound, arms: restArms)
           }
         },
-      },
-    },
   }
 }
 
@@ -18772,62 +17630,51 @@ function checkLinearExprList(items: List<Expr>, ctx: LCtx, diags: List<Diagnosti
   }
 }
 
-function checkLinearCallArgs(
-  labels: List<String>,
-  vals: List<Expr>,
-  calleeTy: Ty,
-  ctx: LCtx,
-  diags: List<Diagnostic>,
-): LR {
+function checkLinearCallArgs(vals: List<LabeledValue<Expr>>, calleeTy: Ty, ctx: LCtx, diags: List<Diagnostic>): LR {
   return match calleeTy {
-    TFun(labels: expectedLabels, params: params, ret: _) => {
-      let checked = checkLinearCallCompatibility(
-        expectedLabels: expectedLabels,
-        params: params,
-        labels: labels,
-        vals: vals,
-        used: [],
-        ctx: ctx,
-        diags: diags,
-      )
+    TFun(params: params, ret: _) => {
+      let checked = checkLinearCallCompatibility(params: params, vals: vals, used: [], ctx: ctx, diags: diags)
       // Runtime arguments are evaluated in source order before label-based
       // reordering. Track moves in that same order after compatibility uses the
       // ordinary checker's label mapping.
-      produce checkLinearExprList(items: vals, ctx: ctx, diags: checked)
+      produce checkLinearCallValues(values: vals, allValues: vals, params: params, index: 0, ctx: ctx, diags: checked)
     },
-    _ => checkLinearExprList(items: vals, ctx: ctx, diags: diags),
+    _ => checkLinearExprList(items: argumentValues(args: vals), ctx: ctx, diags: diags),
   }
 }
 
-function checkLinearCallCompatibility(
-  expectedLabels: List<String>,
-  params: List<Ty>,
-  labels: List<String>,
-  vals: List<Expr>,
-  used: List<Int>,
-  ctx: LCtx,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match expectedLabels {
+/// Resolve a source argument's contextual type with the same label matcher
+/// used by inference, structural checking, and codegen lowering.
+function callArgumentType(params: List<LabeledValue<Ty>>, values: List<LabeledValue<Expr>>, used: List<Int>, index: Int): Ty {
+  return match params {
+    [] => THole,
+    [parameter, ...rest] => match findCallArg(expected: parameter.label, vals: values, used: used, index: 0) {
+      None => callArgumentType(params: rest, values: values, used: used, index: index),
+      Some(found) => found.index == index ? parameter.value : callArgumentType(params: rest, values: values, used: list.prepend(item: found.index, onto: used), index: index),
+    },
+  }
+}
+
+function checkLinearCallValues(values: List<LabeledValue<Expr>>, allValues: List<LabeledValue<Expr>>, params: List<LabeledValue<Ty>>, index: Int, ctx: LCtx, diags: List<Diagnostic>): LR {
+  return match values {
+    [] => LR(ctx: ctx, diags: diags),
+    [argument, ...rest] => {
+      let checked = match argument.value {
+        ELambda(params: lambdaParams, body: body, span: span) => checkLinearLambda(params: lambdaParams, body: body, span: span, expected: callArgumentType(params: params, values: allValues, used: [], index: index), ctx: ctx, diags: diags),
+        value => checkLinearExpr(e: value, ctx: ctx, diags: diags),
+      }
+      produce checkLinearCallValues(values: rest, allValues: allValues, params: params, index: advanceCallIndex(index: index), ctx: checked.ctx, diags: checked.diags)
+    },
+  }
+}
+
+function checkLinearCallCompatibility(params: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, used: List<Int>, ctx: LCtx, diags: List<Diagnostic>): List<Diagnostic> {
+  return match params {
     [] => diags,
-    [expected, ...expectedRest] => match params {
-      [] => diags,
-      [pty, ...paramRest] => match findCallArg(
-        expected: expected,
-        labels: labels,
-        vals: vals,
-        used: used,
-        index: 0,
-      ) {
-        None => checkLinearCallCompatibility(
-          expectedLabels: expectedRest,
-          params: paramRest,
-          labels: labels,
-          vals: vals,
-          used: used,
-          ctx: ctx,
-          diags: diags,
-        ),
+    [parameter, ...paramRest] => {
+      let pty = parameter.value
+      produce match findCallArg(expected: parameter.label, vals: vals, used: used, index: 0) {
+        None => checkLinearCallCompatibility(params: paramRest, vals: vals, used: used, ctx: ctx, diags: diags),
         Some(found) => {
           let value = found.value
           let argLin = match value {
@@ -18856,17 +17703,9 @@ function checkLinearCallCompatibility(
           } else {
             produce diags
           }
-          produce checkLinearCallCompatibility(
-            expectedLabels: expectedRest,
-            params: paramRest,
-            labels: labels,
-            vals: vals,
-            used: list.append(item: found.index, onto: used),
-            ctx: ctx,
-            diags: nextDiags,
-          )
+          produce checkLinearCallCompatibility(params: paramRest, vals: vals, used: list.append(item: found.index, onto: used), ctx: ctx, diags: nextDiags)
         },
-      },
+      }
     },
   }
 }
@@ -18997,16 +17836,14 @@ function intersectLiveGo(binds: List<LBind>, right: LEnv, acc: List<LBind>): Lis
 }
 
 function checkLinearMatchArms(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
   scrutTy: Ty,
   span: Span,
   entry: LCtx,
   diags: List<Diagnostic>,
   armEnvs: List<LEnv>,
 ): LR {
-  return match pats {
+  return match arms {
     [] => match armEnvs {
       [] => LR(ctx: entry, diags: diags),
       [first, ...rest] => foldArmEnvs(
@@ -19017,11 +17854,7 @@ function checkLinearMatchArms(
         diags: diags,
       ),
     },
-    [pat, ...prest] => match bodies {
-      [] => LR(ctx: entry, diags: diags),
-      [body, ...brest] => match guards {
-        [] => LR(ctx: entry, diags: diags),
-        [guard, ...grest] => {
+    [MatchArm(pattern: pat, guard: guard, body: body), ...prest] => {
           let rPat = bindLinearPattern(
             pat: pat,
             ty: scrutTy,
@@ -19073,19 +17906,8 @@ function checkLinearMatchArms(
             exit: rBody.ctx.env,
             diags: rBody.diags,
           )
-          produce checkLinearMatchArms(
-            pats: prest,
-            guards: grest,
-            bodies: brest,
-            scrutTy: scrutTy,
-            span: span,
-            entry: entry,
-            diags: dArm,
-            armEnvs: list.append(item: rBody.ctx.env, onto: armEnvs),
-          )
+          produce checkLinearMatchArms(scrutTy: scrutTy, span: span, entry: entry, diags: dArm, armEnvs: list.append(item: rBody.ctx.env, onto: armEnvs), arms: prest)
         },
-      },
-    },
   }
 }
 
@@ -19129,6 +17951,13 @@ function bindLinearPattern(
   diags: List<Diagnostic>,
 ): LR {
   return match pat {
+    PResolvedCtor(resolved) => bindLinearPattern(pat: resolvedPatternSource(resolved: resolved), ty: ty, span: span, ctx: ctx, diags: diags),
+    PAlias(pattern: pattern, name: name) => if (tyIsLinear(ty: ty, names: ctx.linearNames) == Yes) {
+      produce LR(ctx: ctx, diags: list.append(item: diag.error(code: "E0418", span: span, message: "whole-value alias `" + name + "` of a linear value is unsupported; bind the owner once"), onto: diags))
+    } else {
+      let bound = bindLinearPattern(pat: PBind(name: name, linear: false), ty: ty, span: span, ctx: ctx, diags: diags)
+      produce bindLinearPattern(pat: pattern, ty: ty, span: span, ctx: bound.ctx, diags: bound.diags)
+    },
     PWild => if (tyIsLinear(ty: ty, names: ctx.linearNames) == Yes) {
       produce LR(
         ctx: ctx,
@@ -19253,89 +18082,27 @@ function bindLinearPatList(
   }
 }
 
-function bindLinearCtorArgs(
-  cname: String,
-  args: List<Pattern>,
-  ty: Ty,
-  span: Span,
-  ctx: LCtx,
-  diags: List<Diagnostic>,
-): LR {
-  // Result / Option payloads.
-  if (cname == "Ok" || cname == "Some") {
-    let payload = match ty {
-      TResult(ok: ok, err: _) => ok,
-      TAsyncResult(ok: ok, err: _) => ok,
-      TOption(item: item) => item,
-      _ => THole,
-    }
-    return match args {
-      [] => LR(ctx: ctx, diags: diags),
-      [p, ..._] => bindLinearPattern(pat: p, ty: payload, span: span, ctx: ctx, diags: diags),
-    }
-  } else if (cname == "Err" || cname == "None") {
-    let payload = match ty {
-      TResult(ok: _, err: err) => err,
-      TAsyncResult(ok: _, err: err) => err,
-      _ => THole,
-    }
-    return match args {
-      [] => LR(ctx: ctx, diags: diags),
-      [p, ..._] => bindLinearPattern(pat: p, ty: payload, span: span, ctx: ctx, diags: diags),
-    }
-  } else {
-    // Shape ctor: field types from constructor binding if available.
-    return bindLinearCtorShapeArgs(
-      args: args,
-      fieldTys: ctorFieldTysFromEnv(cname: cname, tenv: ctx.tenv),
-      span: span,
-      ctx: ctx,
-      diags: diags,
-    )
-  }
-}
-
-function ctorFieldTysFromEnv(cname: String, tenv: TypeEnv): List<Ty> {
-  // Compact checker stores ctor as TFun returning the ADT.
-  return match lookupTy(tenv: tenv, name: cname) {
-    TFun(labels: _, params: params, ret: _) => params,
-    _ => [],
-  }
-}
-
-function bindLinearCtorShapeArgs(
-  args: List<Pattern>,
-  fieldTys: List<Ty>,
-  span: Span,
-  ctx: LCtx,
-  diags: List<Diagnostic>,
-): LR {
-  return match args {
-    [] => LR(ctx: ctx, diags: diags),
-    [p, ...prest] => match fieldTys {
-      [] => {
-        let r0 = bindLinearPattern(pat: p, ty: THole, span: span, ctx: ctx, diags: diags)
-        produce bindLinearCtorShapeArgs(
-          args: prest,
-          fieldTys: [],
-          span: span,
-          ctx: r0.ctx,
-          diags: r0.diags,
-        )
+function bindLinearCtorArgs(cname: String, args: List<LabeledValue<Pattern>>, ty: Ty, span: Span, ctx: LCtx, diags: List<Diagnostic>): LR {
+  return match constructorPatternSignature(name: cname, ty: ty, tenv: ctx.tenv) {
+    Err(error) => LR(ctx: ctx, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: diags)),
+    Ok(constructor) => match resolveConstructorPatternArguments(constructor: constructor, arguments: args) {
+      Err(error) => LR(ctx: ctx, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: diags)),
+      Ok(PResolvedCtor(resolved)) => {
+        let fields = ast.resolvedConstructorFields(resolved: resolved)
+        let checked = checkOmittedLinearPatternFields(parameters: constructor.value, fields: fields, index: 0, span: span, ctx: ctx, diags: diags)
+        produce bindLinearConstructorPatternFields(fields: fields, parameters: constructor.value, span: span, ctx: ctx, diags: checked)
       },
-      [fty, ...frest] => {
-        let r0 = bindLinearPattern(pat: p, ty: fty, span: span, ctx: ctx, diags: diags)
-        produce bindLinearCtorShapeArgs(
-          args: prest,
-          fieldTys: frest,
-          span: span,
-          ctx: r0.ctx,
-          diags: r0.diags,
-        )
-      },
+      Ok(_) => panic("constructor-pattern resolver must return a resolved constructor pattern"),
     },
   }
 }
+
+
+
+
+
+
+
 
 /// Drain linear bindings introduced in an arm (present live at exit, not at entry).
 function drainNewLive(entry: LEnv, exit: LEnv, diags: List<Diagnostic>): List<Diagnostic> {
@@ -19371,6 +18138,488 @@ function drainNewLiveGo(
       }
     } else {
       produce drainNewLiveGo(binds: rest, entry: entry, diags: diags)
+    },
+  }
+}
+
+
+function recordFieldNames(fields: List<NamedValue<Ty>>): List<String> {
+  return list.map(over: fields, transform: (field: NamedValue<Ty>) => field.name)
+}
+function recordFieldTypes(fields: List<NamedValue<Ty>>): List<Ty> {
+  return list.map(over: fields, transform: (field: NamedValue<Ty>) => field.value)
+}
+function parameterTypes(params: List<LabeledValue<Ty>>): List<Ty> {
+  return list.map(over: params, transform: (param: LabeledValue<Ty>) => param.value)
+}
+function repeatNamedFields(names: List<String>, typeName: String): List<NamedValue<Ty>> {
+  return list.map(over: names, transform: (name: String) => NamedValue(name: name, value: TNamed(typeName)))
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function substituteParams(params: List<LabeledValue<Ty>>, bindings: List<GenericBinding>): List<LabeledValue<Ty>> {
+  return list.map(over: params, transform: (param: LabeledValue<Ty>) => LabeledValue(label: param.label, value: substituteType(ty: param.value, bindings: bindings)))
+}
+
+
+
+
+
+function argumentValues(args: List<LabeledValue<Expr>>): List<Expr> {
+  return list.map(over: args, transform: (argument: LabeledValue<Expr>) => argument.value)
+}
+function parameterHasLabel(params: List<LabeledValue<Ty>>, label: String): Pred {
+  return match params { [] => No, [parameter, ...rest] => parameter.label == Some(label) ? Yes : parameterHasLabel(params: rest, label: label) }
+}
+function advanceCallIndex(index: Int): Int {
+  return match index + 1 { Ok(next) => next, Err(_) => panic("call argument index overflow") }
+}
+
+function lowerCodegenMatchArms(arms: List<MatchArm>, scrut: Expr, scrutTy: Ty, tenv: TypeEnv): List<MatchArm> {
+  return match arms {
+    [] => [],
+    [arm, ...rest] => {
+      let armTenv = matchArmTypeEnv(scrut: scrut, pat: arm.pattern, scrutTy: scrutTy, tenv: tenv)
+      produce list.prepend(item: MatchArm(pattern: lowerCodegenPattern(pat: arm.pattern, ty: scrutTy, tenv: tenv), guard: match arm.guard { None => None, Some(value) => Some(lowerCodegenExpr(e: value, tenv: armTenv)) }, body: lowerCodegenExpr(e: arm.body, tenv: match arm.guard { None => armTenv, Some(condition) => refineCondition(e: condition, truthy: Yes, tenv: armTenv) })), onto: lowerCodegenMatchArms(arms: rest, scrut: scrut, scrutTy: scrutTy, tenv: tenv))
+    },
+  }
+}
+function armBodies(arms: List<MatchArm>): List<Expr> {
+  return list.map(over: arms, transform: (arm: MatchArm) => arm.body)
+}
+function armGuards(arms: List<MatchArm>): List<Option<Expr>> {
+  return list.map(over: arms, transform: (arm: MatchArm) => arm.guard)
+}
+function armPatterns(arms: List<MatchArm>): List<Pattern> {
+  return list.map(over: arms, transform: (arm: MatchArm) => arm.pattern)
+}
+
+function recordValues(fields: List<NamedValue<Expr>>): List<Expr> {
+  return list.map(over: fields, transform: (field: NamedValue<Expr>) => field.value)
+}
+function dictionaryKeys(entries: List<DictionaryEntry>): List<Expr> {
+  return list.map(over: entries, transform: (entry: DictionaryEntry) => entry.key)
+}
+function dictionaryValues(entries: List<DictionaryEntry>): List<Expr> {
+  return list.map(over: entries, transform: (entry: DictionaryEntry) => entry.value)
+}
+function templateValues(interpolations: List<TemplateInterpolation>): List<Expr> {
+  return list.map(over: interpolations, transform: (interpolation: TemplateInterpolation) => interpolation.value)
+}
+
+function patternArgumentValues(arguments: List<LabeledValue<Pattern>>): List<Pattern> {
+  return list.map(over: arguments, transform: (argument: LabeledValue<Pattern>) => argument.value)
+}
+
+type PatternArgumentsError = PatternArgumentsError(message: String)
+
+/// Resolve source labels through one canonical declaration signature. Pure
+/// omitted fields remain absent indexed entries; positional payloads are required.
+export function resolveConstructorPatternArguments<T>(constructor: NamedValue<List<LabeledValue<T>>>, arguments: List<LabeledValue<Pattern>>): Result<Pattern, PatternArgumentsError> {
+  let reserved = try reserveExplicitPatternFields(constructor: constructor, arguments: arguments, reserved: [])
+  let fields = try assignConstructorPatternFields(constructor: constructor, arguments: arguments, occupied: reserved, fields: [])
+  try requirePositionalPatternFields(parameters: constructor.value, fields: fields, index: 0, constructorName: constructor.name)
+  let ordered = list.sort(over: fields, by: (left: ConstructorPatternField, right: ConstructorPatternField) => left.index < right.index ? Less : (left.index == right.index ? Equal : Greater))
+  return match ast.resolveConstructorPattern(constructor: constructor, fields: ordered) {
+    Err(error) => Err(PatternArgumentsError(message: error.message)),
+    Ok(pattern) => Ok(pattern),
+  }
+}
+function declaredPatternLabel<T>(parameters: List<LabeledValue<T>>, label: String, index: Int): Option<Int> {
+  return match parameters {
+    [] => None,
+    [parameter, ...rest] => parameter.label == Some(label) ? Some(index) : declaredPatternLabel(parameters: rest, label: label, index: advanceCallIndex(index: index)),
+  }
+}
+function reserveExplicitPatternFields<T>(constructor: NamedValue<List<LabeledValue<T>>>, arguments: List<LabeledValue<Pattern>>, reserved: List<Int>): Result<List<Int>, PatternArgumentsError> {
+  return match arguments {
+    [] => Ok(reserved),
+    [argument, ...rest] => match argument.label {
+      None => reserveExplicitPatternFields(constructor: constructor, arguments: rest, reserved: reserved),
+      Some(label) => match declaredPatternLabel(parameters: constructor.value, label: label, index: 0) {
+        None => Err(PatternArgumentsError(message: "constructor `" + constructor.name + "` has no pattern field `" + label + "`")),
+        Some(index) => if (callArgIndexUsed(used: reserved, index: index) == Yes) {
+          produce Err(PatternArgumentsError(message: "duplicate constructor pattern field `" + label + "`"))
+        } else { produce reserveExplicitPatternFields(constructor: constructor, arguments: rest, reserved: list.prepend(item: index, onto: reserved)) },
+      },
+    },
+  }
+}
+function availablePatternField<T>(parameters: List<LabeledValue<T>>, occupied: List<Int>, index: Int): Option<Int> {
+  return match parameters {
+    [] => None,
+    [_, ...rest] => callArgIndexUsed(used: occupied, index: index) == No ? Some(index) : availablePatternField(parameters: rest, occupied: occupied, index: advanceCallIndex(index: index)),
+  }
+}
+function assignConstructorPatternFields<T>(constructor: NamedValue<List<LabeledValue<T>>>, arguments: List<LabeledValue<Pattern>>, occupied: List<Int>, fields: List<ConstructorPatternField>): Result<List<ConstructorPatternField>, PatternArgumentsError> {
+  return match arguments {
+    [] => Ok(fields),
+    [argument, ...rest] => {
+      let selected = match argument.label {
+        Some(label) => declaredPatternLabel(parameters: constructor.value, label: label, index: 0),
+        None => availablePatternField(parameters: constructor.value, occupied: occupied, index: 0),
+      }
+      produce match selected {
+        None => Err(PatternArgumentsError(message: "too many arguments in constructor pattern `" + constructor.name + "`")),
+        Some(index) => assignConstructorPatternFields(constructor: constructor, arguments: rest, occupied: list.prepend(item: index, onto: occupied), fields: list.prepend(item: ConstructorPatternField(index: index, pattern: argument.value), onto: fields)),
+      }
+    },
+  }
+}
+function patternFieldPresent(fields: List<ConstructorPatternField>, index: Int): Pred {
+  return match fields { [] => No, [field, ...rest] => field.index == index ? Yes : patternFieldPresent(fields: rest, index: index) }
+}
+function requirePositionalPatternFields<T>(parameters: List<LabeledValue<T>>, fields: List<ConstructorPatternField>, index: Int, constructorName: String): Result<void, PatternArgumentsError> {
+  return match parameters {
+    [] => Ok(void),
+    [parameter, ...rest] => if (parameter.label == None && patternFieldPresent(fields: fields, index: index) == No) {
+      produce Err(PatternArgumentsError(message: "constructor pattern `" + constructorName + "` is missing its positional payload"))
+    } else { produce requirePositionalPatternFields(parameters: rest, fields: fields, index: advanceCallIndex(index: index), constructorName: constructorName) },
+  }
+}
+function constructorPatternSignature(name: String, ty: Ty, tenv: TypeEnv): Result<NamedValue<List<LabeledValue<Ty>>>, PatternArgumentsError> {
+  let parameters = if (name == "Some") {
+    produce match ty { TOption(item: item) => Ok([LabeledValue(label: None, value: item)]), _ => Err(PatternArgumentsError(message: "Some requires an Option scrutinee")) }
+  } else if (name == "None") {
+    produce match ty { TOption(item: _) => Ok([]), _ => Err(PatternArgumentsError(message: "None requires an Option scrutinee")) }
+  } else if (name == "Ok") {
+    produce match ty { TResult(ok: ok, err: _) | TAsyncResult(ok: ok, err: _) => Ok([LabeledValue(label: None, value: ok)]), _ => Err(PatternArgumentsError(message: "Ok requires a Result scrutinee")) }
+  } else if (name == "Err") {
+    produce match ty { TResult(ok: _, err: err) | TAsyncResult(ok: _, err: err) => Ok([LabeledValue(label: None, value: err)]), _ => Err(PatternArgumentsError(message: "Err requires a Result scrutinee")) }
+  } else {
+    produce match match constructorFamilyType(name: name, ty: ty, tenv: tenv) { None => THole, Some(parent) => lookupConstructorForType(name: name, ty: parent, binds: typeBindsForName(tenv: tenv, name: name)) } {
+      TFun(params: params, ret: ret) => {
+        produce Ok(specializeConstructorParameters(parameters: params, nominal: ret, actual: ty))
+      },
+      THole => Err(PatternArgumentsError(message: "cannot resolve constructor pattern `" + name + "` for `" + typeDisplay(t: ty) + "`")),
+      _ => Ok([]),
+    }
+  }
+  return match parameters { Err(error) => Err(error), Ok(values) => Ok(NamedValue(name: name, value: values)) }
+}
+function constructorPatternParameter(parameters: List<LabeledValue<Ty>>, index: Int): Ty {
+  return match parameters {
+    [] => panic("validated constructor pattern index is absent from canonical declaration"),
+    [parameter, ...rest] => index == 0 ? parameter.value : constructorPatternParameter(parameters: rest, index: match index - 1 { Ok(next) => next, Err(_) => panic("constructor pattern index underflow") }),
+  }
+}
+function constructorPatternLabel(parameters: List<Option<String>>, index: Int): Option<String> {
+  return match parameters {
+    [] => panic("validated constructor pattern index is absent from stored layout"),
+    [label, ...rest] => index == 0 ? label : constructorPatternLabel(parameters: rest, index: match index - 1 { Ok(next) => next, Err(_) => panic("constructor pattern index underflow") }),
+  }
+}
+function resolvedPatternSource(resolved: ResolvedConstructorPattern): Pattern {
+  let layout = ast.resolvedConstructorLayout(resolved: resolved)
+  return PCtor(name: layout.name, args: list.map(over: ast.resolvedConstructorFields(resolved: resolved), transform: (field: ConstructorPatternField) => LabeledValue(label: constructorPatternLabel(parameters: layout.value, index: field.index), value: field.pattern)))
+}
+
+let builtinConstructorTypes: List<NamedValue<Ty>> = [
+  NamedValue(name: "None", value: TOption(item: THole)),
+  NamedValue(name: "Some", value: TFun(params: [LabeledValue(label: None, value: TVar("Value"))], ret: TOption(item: TVar("Value")))),
+  NamedValue(name: "Ok", value: TFun(params: [LabeledValue(label: None, value: TVar("Value"))], ret: TResult(ok: TVar("Value"), err: THole))),
+  NamedValue(name: "Err", value: TFun(params: [LabeledValue(label: None, value: TVar("Error"))], ret: TResult(ok: THole, err: TVar("Error")))),
+  NamedValue(name: "Less", value: TNamed("Ordering")), NamedValue(name: "Equal", value: TNamed("Ordering")), NamedValue(name: "Greater", value: TNamed("Ordering")),
+  NamedValue(name: "Keep", value: TNamed("Filter")), NamedValue(name: "Drop", value: TNamed("Filter")),
+  NamedValue(name: "Printed", value: TNamed("Printed")), NamedValue(name: "Written", value: TNamed("Written")),
+  NamedValue(name: "Overflow", value: TNamed("ArithError")), NamedValue(name: "DivisionByZero", value: TNamed("ArithError")),
+]
+
+function checkConstructorPatternArguments(name: String, arguments: List<LabeledValue<Pattern>>, ty: Ty, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match constructorPatternSignature(name: name, ty: ty, tenv: tenv) {
+    Err(error) => list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: diags),
+    Ok(constructor) => match resolveConstructorPatternArguments(constructor: constructor, arguments: arguments) {
+      Err(error) => list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: diags),
+      Ok(PResolvedCtor(resolved)) => checkConstructorPatternFields(fields: ast.resolvedConstructorFields(resolved: resolved), parameters: constructor.value, tenv: tenv, span: span, diags: diags),
+      Ok(_) => panic("constructor-pattern resolver must return a resolved constructor pattern"),
+    },
+  }
+}
+function checkConstructorPatternFields(fields: List<ConstructorPatternField>, parameters: List<LabeledValue<Ty>>, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match fields {
+    [] => diags,
+    [field, ...rest] => checkConstructorPatternFields(fields: rest, parameters: parameters, tenv: tenv, span: span, diags: checkPatternAgainstType(pat: field.pattern, ty: constructorPatternParameter(parameters: parameters, index: field.index), tenv: tenv, span: span, diags: diags)),
+  }
+}
+function bindConstructorPatternFields(fields: List<ConstructorPatternField>, parameters: List<LabeledValue<Ty>>, tenv: TypeEnv): TypeEnv {
+  return list.fold(over: fields, from: tenv, with: (environment: TypeEnv, field: ConstructorPatternField) => bindPatternTy(pat: field.pattern, ty: constructorPatternParameter(parameters: parameters, index: field.index), tenv: environment))
+}
+function checkOmittedLinearPatternFields(parameters: List<LabeledValue<Ty>>, fields: List<ConstructorPatternField>, index: Int, span: Span, ctx: LCtx, diags: List<Diagnostic>): List<Diagnostic> {
+  return match parameters {
+    [] => diags,
+    [parameter, ...rest] => {
+      let checked = if (tyIsLinear(ty: parameter.value, names: ctx.linearNames) == Yes && patternFieldPresent(fields: fields, index: index) == No) {
+        produce list.append(item: diag.error(code: "E0419", span: span, message: "linear constructor field at index " + util.intToString(n: index) + " cannot be omitted"), onto: diags)
+      } else { produce diags }
+      produce checkOmittedLinearPatternFields(parameters: rest, fields: fields, index: advanceCallIndex(index: index), span: span, ctx: ctx, diags: checked)
+    },
+  }
+}
+function bindLinearConstructorPatternFields(fields: List<ConstructorPatternField>, parameters: List<LabeledValue<Ty>>, span: Span, ctx: LCtx, diags: List<Diagnostic>): LR {
+  return match fields {
+    [] => LR(ctx: ctx, diags: diags),
+    [field, ...rest] => {
+      let bound = bindLinearPattern(pat: field.pattern, ty: constructorPatternParameter(parameters: parameters, index: field.index), span: span, ctx: ctx, diags: diags)
+      produce bindLinearConstructorPatternFields(fields: rest, parameters: parameters, span: span, ctx: bound.ctx, diags: bound.diags)
+    },
+  }
+}
+function lowerCodegenPattern(pat: Pattern, ty: Ty, tenv: TypeEnv): Pattern {
+  return match resolvePattern(pat: pat, ty: ty, tenv: tenv) { Err(error) => panic("checked pattern could not be lowered: " + error.message), Ok(pattern) => pattern }
+}
+
+
+function resolvePattern(pat: Pattern, ty: Ty, tenv: TypeEnv): Result<Pattern, PatternArgumentsError> {
+  return match pat {
+    PCtor(name: name, args: args) => {
+      let constructor = try constructorPatternSignature(name: name, ty: ty, tenv: tenv)
+      let resolved = try resolveConstructorPatternArguments(constructor: constructor, arguments: args)
+      produce match resolved {
+        PResolvedCtor(owner) => resolveConstructorPatternChildren(constructor: constructor, resolved: owner, tenv: tenv),
+        _ => panic("constructor-pattern resolver returned an unresolved pattern"),
+      }
+    },
+    PResolvedCtor(resolved) => {
+      let layout = ast.resolvedConstructorLayout(resolved: resolved)
+      let constructor = try constructorPatternSignature(name: layout.name, ty: ty, tenv: tenv)
+      let labels = list.map(over: constructor.value, transform: (parameter: LabeledValue<Ty>) => parameter.label)
+      if (labels != layout.value) { produce Err(PatternArgumentsError(message: "resolved constructor pattern layout differs from canonical declaration `" + layout.name + "`")) } else { produce resolveConstructorPatternChildren(constructor: constructor, resolved: resolved, tenv: tenv) }
+    },
+    PAlias(pattern: pattern, name: name) => match resolvePattern(pat: pattern, ty: ty, tenv: tenv) { Err(error) => Err(error), Ok(inner) => Ok(PAlias(pattern: inner, name: name)) },
+    PList(items: items, rest: rest) => {
+      let itemTy = match ty { TList(item: item) => item, _ => THole }
+      produce match resolvePatternItems(items: items, ty: itemTy, tenv: tenv) { Err(error) => Err(error), Ok(values) => Ok(PList(items: values, rest: rest)) }
+    },
+    _ => Ok(pat),
+  }
+}
+function resolveConstructorPatternChildren(constructor: NamedValue<List<LabeledValue<Ty>>>, resolved: ResolvedConstructorPattern, tenv: TypeEnv): Result<Pattern, PatternArgumentsError> {
+  let fields = try resolveConstructorPatternChildrenFields(fields: ast.resolvedConstructorFields(resolved: resolved), parameters: constructor.value, tenv: tenv)
+  return match ast.resolveConstructorPattern(constructor: constructor, fields: fields) { Err(error) => Err(PatternArgumentsError(message: error.message)), Ok(pattern) => Ok(pattern) }
+}
+function resolveConstructorPatternChildrenFields(fields: List<ConstructorPatternField>, parameters: List<LabeledValue<Ty>>, tenv: TypeEnv): Result<List<ConstructorPatternField>, PatternArgumentsError> {
+  return match fields {
+    [] => Ok([]),
+    [field, ...rest] => {
+      let pattern = try resolvePattern(pat: field.pattern, ty: constructorPatternParameter(parameters: parameters, index: field.index), tenv: tenv)
+      let remaining = try resolveConstructorPatternChildrenFields(fields: rest, parameters: parameters, tenv: tenv)
+      produce Ok(list.prepend(item: ConstructorPatternField(index: field.index, pattern: pattern), onto: remaining))
+    },
+  }
+}
+function resolvePatternItems(items: List<Pattern>, ty: Ty, tenv: TypeEnv): Result<List<Pattern>, PatternArgumentsError> {
+  return match items {
+    [] => Ok([]),
+    [item, ...rest] => {
+      let pattern = try resolvePattern(pat: item, ty: ty, tenv: tenv)
+      let remaining = try resolvePatternItems(items: rest, ty: ty, tenv: tenv)
+      produce Ok(list.prepend(item: pattern, onto: remaining))
+    },
+  }
+}
+function resolveMatchPatterns(arms: List<MatchArm>, ty: Ty, tenv: TypeEnv): Result<List<MatchArm>, PatternArgumentsError> {
+  return match arms {
+    [] => Ok([]),
+    [arm, ...rest] => {
+      let pattern = try resolvePattern(pat: arm.pattern, ty: ty, tenv: tenv)
+      let remaining = try resolveMatchPatterns(arms: rest, ty: ty, tenv: tenv)
+      produce Ok(list.prepend(item: MatchArm(pattern: pattern, guard: arm.guard, body: arm.body), onto: remaining))
+    },
+  }
+}
+function resolvedConstructorFieldsCover(earlier: List<ConstructorPatternField>, later: List<ConstructorPatternField>): Pred {
+  return match earlier {
+    [] => Yes,
+    [field, ...rest] => {
+      let covered = match findResolvedPatternField(fields: later, index: field.index) {
+        None => isCatchAll(pat: field.pattern),
+        Some(pattern) => patternCovers(earlier: field.pattern, later: pattern),
+      }
+      produce covered == Yes ? resolvedConstructorFieldsCover(earlier: rest, later: later) : No
+    },
+  }
+}
+function findResolvedPatternField(fields: List<ConstructorPatternField>, index: Int): Option<Pattern> {
+  return match fields { [] => None, [field, ...rest] => field.index == index ? Some(field.pattern) : findResolvedPatternField(fields: rest, index: index) }
+}
+function sourceConstructorArgumentsCover(earlier: List<LabeledValue<Pattern>>, later: List<LabeledValue<Pattern>>): Pred {
+  return match earlier {
+    [] => match later { [] => Yes, _ => No },
+    [a, ...arest] => match later {
+      [b, ...brest] => a.label == b.label && patternCovers(earlier: a.value, later: b.value) == Yes ? sourceConstructorArgumentsCover(earlier: arest, later: brest) : No,
+      _ => No,
+    },
+  }
+}
+function sourceConstructorArgumentsRebuiltBy(patterns: List<LabeledValue<Pattern>>, arguments: List<LabeledValue<Expr>>): Pred {
+  return match patterns {
+    [] => match arguments { [] => Yes, _ => No },
+    [pattern, ...rest] => match arguments {
+      [argument, ...remaining] => pattern.label == argument.label && patternRebuiltBy(pat: pattern.value, body: argument.value) == Yes ? sourceConstructorArgumentsRebuiltBy(patterns: rest, arguments: remaining) : No,
+      _ => No,
+    },
+  }
+}
+function resolvedConstructorRebuiltBy(resolved: ResolvedConstructorPattern, body: Expr): Pred {
+  let layout = ast.resolvedConstructorLayout(resolved: resolved)
+  let fields = ast.resolvedConstructorFields(resolved: resolved)
+  let arity = match list.length(of: layout.value) { Ok(value) => value, Err(_) => panic("constructor layout length overflow") }
+  let selected = match list.length(of: fields) { Ok(value) => value, Err(_) => panic("constructor pattern field count overflow") }
+  if (selected != arity) { return No }
+  return match body {
+    EVar(name: name, span: _) => arity == 0 && name == layout.name ? Yes : No,
+    ECall(callee: EVar(name: name, span: _), args: args, span: _) => if (name == layout.name) {
+      let count = match list.length(of: args) { Ok(value) => value, Err(_) => panic("constructor reconstruction argument count overflow") }
+      produce count == arity ? resolvedConstructorFieldsRebuiltBy(fields: fields, labels: layout.value, arguments: args, used: []) : No
+    } else { produce No },
+    _ => No,
+  }
+}
+function resolvedConstructorFieldsRebuiltBy(fields: List<ConstructorPatternField>, labels: List<Option<String>>, arguments: List<LabeledValue<Expr>>, used: List<Int>): Pred {
+  return match fields {
+    [] => Yes,
+    [field, ...rest] => match findCallArg(expected: constructorPatternLabel(parameters: labels, index: field.index), vals: arguments, used: used, index: 0) {
+      None => No,
+      Some(found) => patternRebuiltBy(pat: field.pattern, body: found.value) == Yes ? resolvedConstructorFieldsRebuiltBy(fields: rest, labels: labels, arguments: arguments, used: list.prepend(item: found.index, onto: used)) : No,
+    },
+  }
+}
+
+function patternForMatching(pat: Pattern): Pattern {
+  return match pat {
+    PAlias(pattern: pattern, name: _) => patternForMatching(pat: pattern),
+    PResolvedCtor(resolved) => resolvedPatternSource(resolved: resolved),
+    _ => pat,
+  }
+}
+
+function namespaceIdentifier(value: String): Pred {
+  let lexed = lexer.lex(source: value)
+  return match lexed.diagnostics {
+    [] => match lexed.tokens {
+      [Token(kind: TkLower(name), span: _), Token(kind: TkEof, span: _)]
+      | [Token(kind: TkUpper(name), span: _), Token(kind: TkEof, span: _)] => name == value && value != "_" ? Yes : No,
+      _ => No,
+    },
+    _ => No,
+  }
+}
+function checkImportNamespaceAliases(imports: List<Import>, diags: List<Diagnostic>): List<Diagnostic> {
+  return match imports {
+    [] => diags,
+    [item, ...rest] => {
+      let checked = match item {
+        ImpPlain(path: path, span: span) => {
+          let alias = moduleAliasFromPath(path: path)
+          produce namespaceIdentifier(value: alias) == Yes ? diags : list.append(item: diag.errorHint(code: "E0502", span: span, message: "implicit namespace `" + alias + "` is not a source identifier", hint: "give this import an explicit valid `as alias`"), onto: diags)
+        },
+        ImpAlias(path: _, name: name, span: span) => namespaceIdentifier(value: name) == Yes ? diags : list.append(item: diag.error(code: "E0502", span: span, message: "import alias `" + name + "` is not a source identifier"), onto: diags),
+        ImpNamed(path: _, items: _, span: _) => diags,
+      }
+      produce checkImportNamespaceAliases(imports: rest, diags: checked)
+    },
+  }
+}
+
+function importedSubsetOwnedTypes(subsets: List<ImportedSubset>, onto: List<ImportedOwnedType>): List<ImportedOwnedType> {
+  return match subsets { [] => onto, [subset, ...rest] => importedSubsetOwnedTypes(subsets: rest, onto: list.prepend(item: ImportedOwnedType(moduleIdentity: subset.moduleIdentity, name: subset.name), onto: onto)) }
+}
+function soleImportedConstructor(functions: List<ImportedFunction>, moduleIdentity: String, typeName: String, constructorName: String): Pred {
+  return match functions {
+    [] => Yes,
+    [imported, ...rest] => if (imported.isConstructor && imported.moduleIdentity == moduleIdentity && importedReturnTypeName(ret: imported.ret) == typeName && imported.name != constructorName) {
+      produce No
+    } else { produce soleImportedConstructor(functions: rest, moduleIdentity: moduleIdentity, typeName: typeName, constructorName: constructorName) },
+  }
+}
+function shapeParameters(parameters: List<LabeledValue<TypeExpr>>): Pred {
+  return match parameters { [] => Yes, [parameter, ...rest] => match parameter.label { None => No, Some(_) => shapeParameters(parameters: rest) } }
+}
+function bindImportedShapeSchemas(functions: List<ImportedFunction>, allFunctions: List<ImportedFunction>, tenv: TypeEnv): TypeEnv {
+  return match functions {
+    [] => tenv,
+    [imported, ...rest] => {
+      let typeName = importedReturnTypeName(ret: imported.ret)
+      let next = if (imported.isConstructor && typeName != "" && shapeParameters(parameters: imported.params) == Yes && soleImportedConstructor(functions: allFunctions, moduleIdentity: imported.moduleIdentity, typeName: typeName, constructorName: imported.name) == Yes) {
+        let schema = match lookupTy(tenv: tenv, name: importedFunctionKey(moduleAlias: imported.moduleAlias, name: imported.name)) {
+          TFun(params: parameters, ret: nominal) => TFun(params: parameters, ret: nominal),
+          _ => imported.params == [] ? TRecord(fields: []) : panic("imported shape constructor has no canonical callable schema"),
+        }
+        let qualified = importedNominalName(moduleAlias: imported.moduleIdentity, name: typeName)
+        produce bindTy(tenv: bindTy(tenv: tenv, name: typeSchemaName(typeName: qualified), ty: schema), name: typeSchemaName(typeName: typeName), ty: schema)
+      } else { produce tenv }
+      produce bindImportedShapeSchemas(functions: rest, allFunctions: allFunctions, tenv: next)
+    },
+  }
+}
+function constructorFamilyType(name: String, ty: Ty, tenv: TypeEnv): Option<Ty> {
+  return match ty {
+    TNamed(typeName) => match lookupTy(tenv: tenv, name: typeSubsetName(typeName: typeName)) {
+      TRecord(fields: fields) => subsetConstructorParent(name: name, fields: fields),
+      _ => Some(ty),
+    },
+    TApplied(name: typeName, args: arguments) => match lookupTy(tenv: tenv, name: typeSubsetName(typeName: typeName)) {
+      TRecord(fields: fields) => match subsetConstructorParent(name: name, fields: fields) { Some(TNamed(parent)) => Some(TApplied(name: parent, args: arguments)), Some(parent) => Some(parent), None => None },
+      _ => Some(ty),
+    },
+    _ => Some(ty),
+  }
+}
+function subsetConstructorParent(name: String, fields: List<NamedValue<Ty>>): Option<Ty> {
+  return match fields { [] => None, [field, ...rest] => field.name == name ? Some(field.value) : subsetConstructorParent(name: name, fields: rest) }
+}
+
+function moduleMemberType(path: String, member: String, tenv: TypeEnv): Option<Ty> {
+  return match moduleMemberOwner(path: path, member: member, tenv: tenv) {
+    None => None,
+    Some(owner) => {
+      let key = importedFunctionKey(moduleAlias: owner, name: member)
+      produce Some(match lookupTy(tenv: tenv, name: key) { TFun(params: _, ret: _) => lookupOldestFunctionTy(name: key, tenv: tenv), value => value })
+    },
+  }
+}
+
+function moduleMemberOwner(path: String, member: String, tenv: TypeEnv): Option<String> {
+  return match moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.symbolBinds, tenv: tenv) {
+    Some(value) => Some(value),
+    None => match moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.aToIBinds, tenv: tenv) {
+      Some(value) => Some(value),
+      None => match moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.jToRBinds, tenv: tenv) {
+        Some(value) => Some(value),
+        None => moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.sToZBinds, tenv: tenv),
+      },
+    },
+  }
+}
+function moduleMemberOwnerInBinds(path: String, member: String, binds: List<TypeBind>, tenv: TypeEnv): Option<String> {
+  return match binds {
+    [] => None,
+    [binding, ...rest] => match bindingStateType(state: binding.state) {
+      TModule(path: origin) => if (origin == path) {
+        let key = importedFunctionKey(moduleAlias: binding.name, name: member)
+        produce if (hasTyBinding(tenv: tenv, name: key) == Yes) {
+          produce Some(binding.name)
+        } else { produce moduleMemberOwnerInBinds(path: path, member: member, binds: rest, tenv: tenv) }
+      } else { produce moduleMemberOwnerInBinds(path: path, member: member, binds: rest, tenv: tenv) },
+      _ => moduleMemberOwnerInBinds(path: path, member: member, binds: rest, tenv: tenv),
     },
   }
 }

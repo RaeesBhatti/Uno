@@ -1,0 +1,10 @@
+{
+  "name": "@uno/dev",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./web.mjs",
+  "bin": { "uno-web-assets": "./cli.mjs" },
+  "scripts": { "test": "node --test ../../tests/web-assets.mjs" },
+  "dependencies": { "esbuild": "0.28.2" }
+}

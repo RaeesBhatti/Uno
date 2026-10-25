@@ -32,12 +32,12 @@ export function main(): Result<Int, ArithError> {
       io.eprint(message: "invalid path: " + e.message)
       produce Ok(1)
     },
-    Ok(validatedPath) => countFile(path: validatedPath),
+    Ok(validatedPath) => countFile(file: validatedPath),
   }
 }
 
-function countFile(path: Path): Result<Int, ArithError> {
-  let readRes = fs.readText(path: path, maximumBytes: 67108864)
+function countFile(file: Path): Result<Int, ArithError> {
+  let readRes = fs.readText(path: file, maximumBytes: 67108864)
   let text = match readRes {
     Ok(t) => t,
     Err(e) => {

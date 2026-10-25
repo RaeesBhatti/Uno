@@ -1,5 +1,0 @@
-# Repo-local cargo aliases (not a full package).
-# Prefer: ./scripts/build-all.sh
-#
-# cargo cannot shell out via [alias] to arbitrary scripts portably, so the
-# canonical command is the script below. Keep this file for future aliases.

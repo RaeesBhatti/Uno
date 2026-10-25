@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "imports": {
+    "#uno-runtime": "./lib/runtime/uno_runtime.mjs",
+    "#uno-runtime/core": "./lib/runtime/std/uno/core.web.mjs",
+    "#uno-runtime/dict": "./lib/runtime/std/uno/dict.web.mjs",
+    "#uno-runtime/identity": "./lib/runtime/std/uno/identity.web.mjs"
+  }
+}

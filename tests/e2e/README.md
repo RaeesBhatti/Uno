@@ -1,7 +1,18 @@
 # M7 end-to-end inventory
 
-Authority: `docs/plans/M7-plan.md`. The durable gate is
-`tests/e2e_deliverable.rs` (`cargo test --test e2e_deliverable`).
+The current executable gate is `tests/legacy-corpus.mjs`, with reviewed cases in
+`tests/fixtures/legacy-corpus.json`, registered by `tools/gates.uno`:
+
+```sh
+node tests/legacy-corpus.mjs /path/to/uno /path/to/matching/library
+```
+
+It checks exact diagnostic rejection and CLI statuses, preserves dirty files,
+rejects build artifacts for invalid inputs, checks formatting idempotence, and
+executes complete emitted programs. Root Rust harnesses are historical sources;
+there is no root Cargo package. The manifest records current diagnostic and
+syntax-versus-semantic classifications. The tables below preserve the original
+M7 inventory; filenames may contain earlier diagnostic codes.
 
 ## Positive (`tests/e2e/positive/`)
 

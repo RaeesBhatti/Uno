@@ -17,12 +17,27 @@ import "posix:io"
 import { Present, Missing } from "posix:fs"
 import "posix:env"
 import "posix:process"
-import { LegacyCleanupFailed, RunResult } from "posix:process"
+import { type SystemError } from "posix:system"
+import {
+  Capture, Exited, Signaled, ChildProcess, InheritEnvironment, InheritWorkingDirectory,
+  RunClosedInput, RunRequest, RunStatusFinished, RunStatusWaitFailed,
+  RunStatusFinishedWithCleanupErrors, RunStatusWaitFailedWithCleanupErrors,
+} from "posix:process"
+import "uno:bytes" as bytes
+import "file:./diag.uno" as diag
+import { type Span } from "file:./diag.uno"
 import "file:./host_fs.uno" as hostFs
 import "file:./util.uno" as util
 import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./pipeline.uno" as pipeline
-import { type LspSession, type BuildTarget, Posix, Web } from "file:./pipeline.uno"
+import "file:./modules.uno" as modules
+import "file:./version.uno" as version
+import {
+  type LspSession, type BuildTarget, Posix, Web,
+  type NativeProfile, NativeRelease, type BuildArtifact, WebArtifact, NativeArtifact, Formatted, type BuildFailure, BuildFailure,
+} from "file:./pipeline.uno"
+import "file:./native_cache.uno" as runCache
+import { type RunCache } from "file:./native_cache.uno"
 
 type ProveRequest = ProveRequest(
   entryPath: String,
@@ -42,16 +57,33 @@ type ProveArgumentResult =
   | ProveArgumentsParsed(request: ProveRequest)
   | ProveArgumentsRejected(message: String)
 
+type ArgumentError = ArgumentError(message: String)
+
+type SourceList = SourceList(first: String, rest: List<String>)
+
+type BuildRequest = BuildRequest(source: String, artifact: BuildArtifact, outDir: String)
+
+/// `uno run` always names its native profile and cache root explicitly in
+/// this record; omitted CLI options are resolved once in `parseRunArgs`.
+type RunInvocation = RunInvocation(
+  source: String,
+  programArguments: List<String>,
+  profile: NativeProfile,
+  cacheRoot: Option<String>,
+)
+
+type FmtRequest = FmtRequest(sources: SourceList, checkOnly: Pred)
+
 export function main(): Int {
   let argv = env.args(unused: 0)
   return match list.tail(of: argv) {
     None => {
-      printUsage(seed: 0)
+      printUsage()
       produce 2
     },
     Some(rest) => match list.head(of: rest) {
       None => {
-        printUsage(seed: 0)
+        printUsage()
         produce 2
       },
       Some(cmd) => match list.tail(of: rest) {
@@ -62,51 +94,57 @@ export function main(): Int {
   }
 }
 
-function printUsage(seed: Int): Int {
-  if (seed != 0) {
-    io.eprint(message: "printUsage expects the explicit unit sentinel 0")
-  }
+function printUsage(): void {
   io.eprint(message: "usage: uno <check|fmt|build|prove|run|lsp|help|version> ...")
-  io.eprint(message: "  check <file.uno>...              typecheck module graph")
-  io.eprint(message: "  fmt [--check] <file.uno>...      format (or check formatting)")
-  io.eprint(message: "  build <file.uno> [--out dir] [--target posix|web]")
+  io.eprint(message: "  check [--] <file.uno>...         typecheck module graph")
+  io.eprint(message: "  fmt [--check] [--] <file.uno>... format (or check formatting)")
+  io.eprint(message: "  build [--out dir] [--target posix|web] [--native-profile release|fast] [--] <file.uno>")
+  io.eprint(message: "                                   one entry, one output dir")
+  io.eprint(message: "                                   defaults: --out dist, --target posix, --native-profile release")
   io.eprint(message: "  prove --entry file.uno --target posix|web --laws file.laws.uno --proofs file.proofs.uno")
-  io.eprint(message: "  run <file.uno> [args...]         check, compile POSIX, exec (shebang)")
+  io.eprint(message: "  run [--native-profile release|fast] [--cache-dir DIR] [--] <file.uno> [args...]")
+  io.eprint(message: "                                   check, compile POSIX (cached link), exec (shebang)")
+  io.eprint(message: "                                   args after the source belong to the program")
   io.eprint(message: "  lsp                              Language Server (stdio)")
   io.eprint(message: "  help | version                   about this compiler")
   io.eprint(message: "")
   io.eprint(message: "POSIX shebang scripts:")
   io.eprint(message: "  #!/usr/bin/env uno")
   io.eprint(message: "  #!/usr/bin/env -S uno run")
-  return 0
+  return void
 }
 
 function dispatch(cmd: String, args: List<String>): Int {
-  if (cmd == "check") {
-    return cmdCheck(args: args)
-  } else if (cmd == "fmt") {
-    return cmdFmt(args: args)
-  } else if (cmd == "build") {
-    return cmdBuild(args: args)
-  } else if (cmd == "prove") {
-    return cmdProve(args: args)
-  } else if (cmd == "run") {
-    return cmdRun(args: args)
-  } else if (cmd == "lsp") {
-    return cmdLsp(seed: 0)
-  } else if (cmd == "help" || cmd == "-h" || cmd == "--help") {
-    printUsage(seed: 0)
+  if (cmd == "help" || cmd == "-h" || cmd == "--help") {
+    printUsage()
     return 0
-  } else if (cmd == "version" || cmd == "-V" || cmd == "--version") {
-    io.print(message: "uno 0.1.0 (selfhost llvm)")
+  }
+  if (cmd == "version" || cmd == "-V" || cmd == "--version") {
+    io.print(message: "uno " + version.release + " (selfhost llvm)")
     return 0
-  } else if (isScriptPath(path: cmd) == Yes) {
-    // Shebang / direct: `uno script.uno args...` → run
-    return cmdRun(args: list.prepend(item: cmd, onto: args))
-  } else {
-    io.eprint(message: "unknown subcommand `" + cmd + "`")
-    printUsage(seed: 0)
-    return 2
+  }
+  return match modules.libraryRoot() {
+    Err(error) => { io.eprint(message: "error: " + error.message) produce 2 },
+    Ok(_) => if (cmd == "check") {
+      produce cmdCheck(args: args)
+    } else if (cmd == "fmt") {
+      produce cmdFmt(args: args)
+    } else if (cmd == "build") {
+      produce cmdBuild(args: args)
+    } else if (cmd == "prove") {
+      produce cmdProve(args: args)
+    } else if (cmd == "run") {
+      produce cmdRun(args: args)
+    } else if (cmd == "lsp") {
+      produce cmdLsp(seed: 0)
+    } else if (isScriptPath(path: cmd) == Yes) {
+      // Shebang / direct: `uno script.uno args...` → run
+      produce cmdRun(args: list.prepend(item: cmd, onto: args))
+    } else {
+      io.eprint(message: "unknown subcommand `" + cmd + "`")
+      printUsage()
+      produce 2
+    },
   }
 }
 
@@ -133,161 +171,234 @@ function isScriptPath(path: String): Pred {
 /// Check → POSIX compile to a temp dir → exec with remaining argv.
 /// Exit code is the program's process exit code (or 1 on check fail, 2 on tool fail).
 function cmdRun(args: List<String>): Int {
-  return match list.head(of: args) {
-    None => {
-      io.eprint(message: "usage: uno run <file.uno> [args...]")
-      produce 2
+  return match parseRunArgs(args: args, profile: None, cacheRoot: None) {
+    Err(error) => rejectArguments(message: error.message, usage: runUsage),
+    Ok(invocation) => match runCacheRoot(configured: invocation.cacheRoot) {
+      Err(error) => { io.eprint(message: "error: " + error.message) produce 2 },
+      Ok(root) => match runCache.open(root: root) {
+        Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce 2 },
+        Ok(cache) => match runCache.createWorkDirectory(cache: cache) {
+          Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce 2 },
+          Ok(workDir) => {
+            // The work directory never outlives the build: it is removed on
+            // success and on every build failure before the program starts.
+            let built = buildRunBinary(cache: cache, invocation: invocation, workDir: workDir)
+            produce match runCache.removeWorkDirectory(cache: cache, directory: workDir) {
+              Err(error) => {
+                io.eprint(message: "error: run cache cleanup: " + error.message)
+                produce 2
+              },
+              Ok(_) => match built {
+                Err(failure) => failure.exitCode,
+                Ok(binary) => execProgram(bin: binary, args: invocation.programArguments),
+              },
+            }
+          },
+        },
+      },
     },
-    Some(path) => {
-      let progArgs = match list.tail(of: args) {
-        None => [],
-        Some(t) => t,
+  }
+}
+
+type CacheLocationError = CacheLocationError(message: String)
+
+let runUsage: String = "uno run [--native-profile release|fast] [--cache-dir DIR] [--] <file.uno> [args...]"
+
+/// Build into `workDir`, reusing the content-addressed cache for the link.
+function buildRunBinary(cache: RunCache, invocation: RunInvocation, workDir: String): Result<String, BuildFailure> {
+  let tools = try pipeline.nativeCacheTools(unused: 0)
+  let sourceKey = try match runCache.sourceKey(cache: cache, source: invocation.source, profile: invocation.profile, tools: tools) {
+    Err(error) => { io.eprint(message: "error: source cache: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(value) => Ok(value),
+  }
+  let hit: Option<String> = try match runCache.sourceLookup(cache: cache, key: sourceKey, directory: workDir, stem: modules.pathStem(path: invocation.source)) {
+    Err(error) => { io.eprint(message: "error: source cache: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(value) => Ok(value),
+  }
+  return match hit {
+    Some(binary) => Ok(binary),
+    None => {
+  let prepared = try pipeline.prepareNative(path: invocation.source, outDir: workDir)
+  let key = try match runCache.key(cache: cache, inputs: pipeline.nativeBuildInputs(prepared: prepared, profile: invocation.profile), profile: invocation.profile) {
+    Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(value) => Ok(value),
+  }
+  let binary: Option<String> = try match runCache.lookup(cache: cache, key: key) {
+    Err(error) => { io.eprint(message: "warning: run cache: " + error.message + "; rebuilding") produce Ok(None) },
+    Ok(value) => Ok(value),
+  }
+  let linkedBinary = try match binary {
+    Some(value) => {
+      // The graph cache and `build --out` retain all artifacts, even when
+      // this invocation reuses the existing link cache.
+      try match runCache.copyBinary(binary: value, destination: pipeline.nativeBinary(prepared: prepared)) {
+        Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+        Ok(_) => Ok(void),
       }
-      let result = pipeline.checkPath(path: path)
-      if (string.length(of: result.report) > 0) {
-        io.eprint(message: result.report)
-        produce 1
-      } else {
-        let outDir = mktempDir(prefix: "uno-run")
-        if (string.length(of: outDir) == 0) {
-          io.eprint(message: "error: could not create temp dir for uno run")
-          produce 2
-        } else {
-          let bc = pipeline.buildPathQuiet(
-            path: path,
-            outDir: outDir,
-            target: Posix,
-          )
-          if (bc != 0) {
-            produce bc
-          } else {
-            let stem = fileStem(path: path)
-            let bin = outDir + "/" + stem
-            produce execProgram(bin: bin, args: progArgs)
-          }
+      produce Ok(value)
+    },
+    None => {
+      let linked = pipeline.linkNative(prepared: prepared, profile: invocation.profile)
+      produce if (linked != 0) { produce Err(BuildFailure(exitCode: linked)) } else {
+        produce match runCache.store(cache: cache, key: key, binary: pipeline.nativeBinary(prepared: prepared)) {
+        Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+        Ok(value) => Ok(value),
         }
       }
     },
   }
+  try pipeline.writeNativeManifest(prepared: prepared, profile: invocation.profile)
+  // A cache publication failure does not invalidate a successful native
+  // compilation; it is reported and the next invocation rebuilds.
+  match runCache.sourceStore(cache: cache, key: sourceKey, prepared: prepared, profile: invocation.profile, directory: workDir, binary: linkedBinary) {
+    Err(error) => io.eprint(message: "warning: source cache: " + error.message + "; next invocation will rebuild"),
+    Ok(_) => void,
+  }
+  produce Ok(linkedBinary)
+    },
+  }
+}
+
+/// The cache root is explicit: `--cache-dir`, else the XDG cache directory,
+/// else `$HOME/.cache`. With none of these there is no location to use.
+function runCacheRoot(configured: Option<String>): Result<String, CacheLocationError> {
+  return match configured {
+    Some(root) => Ok(root),
+    None => match env.get(name: "XDG_CACHE_HOME") {
+      Some(base) => if (util.startsWith(s: base, prefix: "/") == Yes) {
+        produce Ok(base + "/uno/run-v1")
+      } else {
+        produce Err(CacheLocationError(message: "XDG_CACHE_HOME must be absolute for the uno run cache; pass --cache-dir DIR"))
+      },
+      None => match env.get(name: "HOME") {
+        Some(home) => if (util.startsWith(s: home, prefix: "/") == Yes) {
+          produce Ok(home + "/.cache/uno/run-v1")
+        } else {
+          produce Err(CacheLocationError(message: "HOME must be absolute for the uno run cache; pass --cache-dir DIR"))
+        },
+        None => Err(CacheLocationError(message: "no uno run cache location: set HOME or XDG_CACHE_HOME, or pass --cache-dir DIR")),
+      },
+    },
+  }
+}
+
+/// Everything after the source is the program's argv and is never interpreted.
+function parseRunArgs(args: List<String>, profile: Option<NativeProfile>, cacheRoot: Option<String>): Result<RunInvocation, ArgumentError> {
+  return match args {
+    [] => Err(ArgumentError(message: "missing source file")),
+    [flag, ...rest] => if (flag == "--") {
+      produce match rest {
+        [] => Err(ArgumentError(message: "missing source file after `--`")),
+        [source, ...programArguments] => runInvocation(source: source, programArguments: programArguments, profile: profile, cacheRoot: cacheRoot),
+      }
+    } else if (flag == "--native-profile") {
+      produce match profile {
+        Some(_) => Err(ArgumentError(message: "duplicate `--native-profile`")),
+        None => match rest {
+          [] => Err(ArgumentError(message: "missing value for `--native-profile`")),
+          [value, ...after] => match pipeline.parseNativeProfile(value: value) {
+            None => Err(ArgumentError(message: "unknown native profile `" + value + "` (expected release or fast)")),
+            Some(selected) => parseRunArgs(args: after, profile: Some(selected), cacheRoot: cacheRoot),
+          },
+        },
+      }
+    } else if (flag == "--cache-dir") {
+      produce match cacheRoot {
+        Some(_) => Err(ArgumentError(message: "duplicate `--cache-dir`")),
+        None => match rest {
+          [] => Err(ArgumentError(message: "missing value for `--cache-dir`")),
+          [value, ...after] => if (util.startsWith(s: value, prefix: "/") == No) {
+            produce Err(ArgumentError(message: "`--cache-dir` must be an absolute path, got `" + value + "`"))
+          } else {
+            produce parseRunArgs(args: after, profile: profile, cacheRoot: Some(value))
+          },
+        },
+      }
+    } else if (util.startsWith(s: flag, prefix: "-") == Yes) {
+      produce Err(ArgumentError(message: "unknown run option `" + flag + "` (use `--` before a source starting with `-`)"))
+    } else {
+      produce runInvocation(source: flag, programArguments: rest, profile: profile, cacheRoot: cacheRoot)
+    },
+  }
+}
+
+/// `release` is the documented default profile, resolved here once.
+function runInvocation(source: String, programArguments: List<String>, profile: Option<NativeProfile>, cacheRoot: Option<String>): Result<RunInvocation, ArgumentError> {
+  return if (source == "") {
+    produce Err(ArgumentError(message: "empty source path"))
+  } else {
+    produce Ok(RunInvocation(
+      source: source,
+      programArguments: programArguments,
+      profile: match profile { Some(value) => value, None => NativeRelease },
+      cacheRoot: cacheRoot,
+    ))
+  }
+}
+
+/// Argument errors exit 2 before any source or artifact is touched.
+function rejectArguments(message: String, usage: String): Int {
+  io.eprint(message: "error: " + message)
+  io.eprint(message: "usage: " + usage)
+  return 2
 }
 
 /// Run a POSIX binary with the caller's standard streams and return its exit
 /// code. Long-running scripts must not enter the bounded-capture polling path:
 /// it delays output and performs work for the entire child lifetime.
 function execProgram(bin: String, args: List<String>): Int {
-  return match process.runInheritLegacy(cmd: bin, args: args) {
-    Err(e) => {
-      io.eprint(message: "error: exec " + bin + ": " + e.message)
+  let command = match process.command(program: bin, arguments: args) {
+    Err(error) => panic("invalid executable " + bin + ": " + error.message),
+    Ok(value) => value,
+  }
+  return match process.runInherited(command: command, environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, family: ChildProcess) {
+    Err(error) => { io.eprint(message: "error: exec " + bin + ": " + error.message) produce 2 },
+    Ok(RunStatusFinished(Exited(code))) => code,
+    Ok(RunStatusFinished(Signaled(signal))) => match 128 + signal {
+      Ok(code) => code,
+      Err(_) => panic("signal cannot be represented as CLI exit status: " + inspect(signal)),
+    },
+    Ok(RunStatusFinishedWithCleanupErrors(status, errors)) => {
+      io.eprint(message: "error: exec " + bin + " cleanup: " + inspect(errors) + "; status=" + inspect(status))
       produce 2
     },
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "uno.execProgram",
-    ),
-    Ok(RunResult(exitCode, _, _)) => exitCode,
+    Ok(RunStatusWaitFailed(=child, error)) => process.abortAfterCleanupFailure(process: child, errors: [error], operation: "uno.execProgram " + bin),
+    Ok(RunStatusWaitFailedWithCleanupErrors(=child, error, errors)) => process.abortAfterCleanupFailure(process: child, errors: list.prepend(item: error, onto: errors), operation: "uno.execProgram " + bin),
   }
 }
 
-function mktempDir(prefix: String): String {
-  let tmpl = "/tmp/" + prefix + ".XXXXXX"
-  return match process.runLegacy(cmd: "mktemp", args: ["-d", tmpl]) {
-    Err(_) => "",
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "uno.mktempDir",
-    ),
-    Ok(RunResult(exitCode, stdout, _)) => if (exitCode == 0) {
-      produce trimNewline(s: stdout)
-    } else {
-      produce ""
-    },
-  }
-}
-
-function trimNewline(s: String): String {
-  let n = string.length(of: s)
-  if (n == 0) {
-    return s
-  } else {
-    let last = string.slice(of: s, from: match n - 1 {
-      Ok(v) => v,
-      Err(_) => 0,
-    }, to: n)
-    if (last == "\n" || last == "\u{D}") {
-      return string.slice(of: s, from: 0, to: match n - 1 {
-        Ok(v) => v,
-        Err(_) => 0,
-      })
-    } else {
-      return s
-    }
-  }
-}
 
 /// Basename without final extension (path/to/app.uno → app).
-function fileStem(path: String): String {
-  let base = pathBasename(path: path)
-  let n = string.length(of: base)
-  return stripDotExt(s: base, i: n)
-}
-
-function pathBasename(path: String): String {
-  return pathBasenameGo(path: path, i: 0, last: 0)
-}
-
-function pathBasenameGo(path: String, i: Int, last: Int): String {
-  let n = string.length(of: path)
-  if (i >= n) {
-    return string.slice(of: path, from: last, to: n)
-  } else {
-    let ch = string.slice(of: path, from: i, to: match i + 1 {
-      Ok(v) => v,
-      Err(_) => n,
-    })
-    let next = match i + 1 {
-      Ok(v) => v,
-      Err(_) => i,
-    }
-    if (ch == "/") {
-      return pathBasenameGo(path: path, i: next, last: next)
-    } else {
-      return pathBasenameGo(path: path, i: next, last: last)
-    }
-  }
-}
-
-function stripDotExt(s: String, i: Int): String {
-  if (i <= 0) {
-    return s
-  } else {
-    let j = match i - 1 {
-      Ok(v) => v,
-      Err(_) => 0,
-    }
-    let ch = string.slice(of: s, from: j, to: i)
-    if (ch == ".") {
-      return string.slice(of: s, from: 0, to: j)
-    } else if (j == 0) {
-      return s
-    } else {
-      return stripDotExt(s: s, i: j)
-    }
-  }
-}
-
 function cmdCheck(args: List<String>): Int {
-  return match args {
-    [] => {
-      io.eprint(message: "usage: uno check <file.uno>...")
-      produce 2
-    },
+  return match parseCheckArgs(args: args, sources: [], optionsEnded: No) {
+    Err(error) => rejectArguments(message: error.message, usage: "uno check [--] <file.uno>..."),
     // Keep the common single-root path in-process. Each additional root gets a
     // fresh bounded process so one slow or crashing graph cannot suppress
     // diagnostics for the remaining roots.
-    [path] => checkOne(path: path),
-    _ => checkManyBounded(files: args, code: 0),
+    Ok(SourceList(path, [])) => checkOne(path: path),
+    Ok(SourceList(first, rest)) => checkManyBounded(files: list.prepend(item: first, onto: rest), code: 0),
+  }
+}
+
+function parseCheckArgs(args: List<String>, sources: List<String>, optionsEnded: Pred): Result<SourceList, ArgumentError> {
+  return match args {
+    [] => finishSources(sources: sources),
+    [arg, ...rest] => if (optionsEnded == No && arg == "--") {
+      produce parseCheckArgs(args: rest, sources: sources, optionsEnded: Yes)
+    } else if (arg == "") {
+      produce Err(ArgumentError(message: "empty source path"))
+    } else if (optionsEnded == No && util.startsWith(s: arg, prefix: "-") == Yes) {
+      produce Err(ArgumentError(message: "unknown check option `" + arg + "` (use `--` before a source starting with `-`)"))
+    } else {
+      produce parseCheckArgs(args: rest, sources: list.append(item: arg, onto: sources), optionsEnded: optionsEnded)
+    },
+  }
+}
+
+function finishSources(sources: List<String>): Result<SourceList, ArgumentError> {
+  return match sources {
+    [] => Err(ArgumentError(message: "missing source file")),
+    [first, ...rest] => Ok(SourceList(first: first, rest: rest)),
   }
 }
 
@@ -306,25 +417,53 @@ function checkManyBounded(files: List<String>, code: Int): Int {
 
 function checkOne(path: String): Int {
   // Multi-module graph check (file: deps included).
-  let result = pipeline.checkPath(path: path)
-  if (string.length(of: result.report) > 0) {
-    io.eprint(message: result.report)
-    return 1
-  } else {
-    io.print(message: path + ": ok")
-    return 0
+  return match pipeline.checkPath(path: path) {
+    Err(error) => {
+      io.eprint(message: "error: cannot read " + path + ": " + error.message)
+      produce 2
+    },
+    Ok(result) => if (string.length(of: result.report) > 0) {
+      io.eprint(message: result.report)
+      produce 1
+    } else {
+      io.print(message: path + ": ok")
+      produce 0
+    },
   }
 }
 
 function cmdFmt(args: List<String>): Int {
-  let checkOnly = hasFlag(args: args, flag: "--check")
-  let files = dropFlags(args: args)
-  return match list.head(of: files) {
-    None => {
-      io.eprint(message: "usage: uno fmt [--check] <file.uno>...")
-      produce 2
+  return match parseFmtArgs(args: args, sources: [], checkOnly: No, optionsEnded: No) {
+    Err(error) => rejectArguments(message: error.message, usage: "uno fmt [--check] [--] <file.uno>..."),
+    Ok(request) => fmtMany(
+      files: list.prepend(item: request.sources.first, onto: request.sources.rest),
+      checkOnly: request.checkOnly,
+      code: 0,
+    ),
+  }
+}
+
+function parseFmtArgs(args: List<String>, sources: List<String>, checkOnly: Pred, optionsEnded: Pred): Result<FmtRequest, ArgumentError> {
+  return match args {
+    [] => match finishSources(sources: sources) {
+      Err(error) => Err(error),
+      Ok(sourceList) => Ok(FmtRequest(sources: sourceList, checkOnly: checkOnly)),
     },
-    Some(_) => fmtMany(files: files, checkOnly: checkOnly, code: 0),
+    [arg, ...rest] => if (optionsEnded == No && arg == "--") {
+      produce parseFmtArgs(args: rest, sources: sources, checkOnly: checkOnly, optionsEnded: Yes)
+    } else if (arg == "") {
+      produce Err(ArgumentError(message: "empty source path"))
+    } else if (optionsEnded == No && arg == "--check") {
+      produce if (checkOnly == Yes) {
+        produce Err(ArgumentError(message: "duplicate `--check`"))
+      } else {
+        produce parseFmtArgs(args: rest, sources: sources, checkOnly: Yes, optionsEnded: optionsEnded)
+      }
+    } else if (optionsEnded == No && util.startsWith(s: arg, prefix: "-") == Yes) {
+      produce Err(ArgumentError(message: "unknown fmt option `" + arg + "` (use `--` before a source starting with `-`)"))
+    } else {
+      produce parseFmtArgs(args: rest, sources: list.append(item: arg, onto: sources), checkOnly: checkOnly, optionsEnded: optionsEnded)
+    },
   }
 }
 
@@ -343,69 +482,182 @@ function fmtMany(files: List<String>, checkOnly: Pred, code: Int): Int {
 }
 
 function fmtOne(path: String, checkOnly: Pred): Int {
-  let read = hostFs.readText(file: path, maximumBytes: 16777216)
-  return match read {
-    Err(e) => {
-      io.eprint(message: "error: cannot read " + path + ": " + e.message)
+  return match hostFs.readReplaceableText(file: path, maximumBytes: 16777216) {
+    Err(error) => {
+      io.eprint(message: "error: cannot format " + path + ": " + error.message)
       produce 2
     },
-    Ok(source) => {
-      let formatted = pipeline.formatSource(source: source)
-      if (checkOnly == Yes) {
-        if (formatted == source) {
+    Ok(loaded) => match pipeline.formatSource(source: loaded.text) {
+      Err(error) => {
+        io.eprint(message: diag.renderAll(path: path, source: loaded.text, diags: error.diagnostics))
+        produce 1
+      },
+      Ok(Formatted(text: formatted, tryWarnings: tryWarnings)) => {
+        reportTryWarnings(path: path, source: loaded.text, spans: tryWarnings)
+        produce if (formatted == loaded.text) {
           produce 0
-        } else {
+        } else if (checkOnly == Yes) {
           io.eprint(message: path + ": needs formatting")
           produce 1
+        } else {
+          produce match hostFs.replaceText(loaded: loaded, contents: formatted) {
+            Err(error) => {
+              io.eprint(message: "error: cannot format " + path + ": " + error.message)
+              produce 2
+            },
+            Ok(_) => {
+              io.print(message: path + ": formatted")
+              produce 0
+            },
+          }
         }
-      } else {
-        let w = hostFs.writeText(file: path, contents: formatted)
-        match w {
-          Err(e) => {
-            io.eprint(message: "error: cannot write " + path + ": " + e.message)
-            produce 2
-          },
-          Ok(_) => {
-            io.print(message: path + ": formatted")
-            produce 0
-          },
-        }
-      }
+      },
+    },
+  }
+}
+
+/// Formatter idiom warnings go to stderr and never change the exit status.
+function reportTryWarnings(path: String, source: String, spans: List<Span>): void {
+  return match spans {
+    [] => void,
+    [span, ...rest] => {
+      let position = diag.lineCol(source: source, offset: span.start)
+      io.eprint(message: path + ":" + int.toString(of: position.line) + ":" + int.toString(of: position.col) + ": warning: `try` should terminate its binding")
+      produce reportTryWarnings(path: path, source: source, spans: rest)
     },
   }
 }
 
 function cmdBuild(args: List<String>): Int {
-  return match parseTarget(args: args) {
-    InvalidBuildTarget(value) => {
-      io.eprint(message: "error: unknown build target `" + value + "` (expected posix or web)")
-      produce 2
+  return match parseBuildArgs(args: args, target: None, profile: None, outDir: None, sources: [], optionsEnded: No) {
+    Err(error) => rejectArguments(
+      message: error.message,
+      usage: "uno build [--out dir] [--target posix|web] [--native-profile release|fast] [--] <file.uno>",
+    ),
+    Ok(request) => match request.artifact {
+      WebArtifact => pipeline.buildPath(path: request.source, outDir: request.outDir, artifact: WebArtifact),
+      NativeArtifact(profile) => cachedNativeBuild(request: request, profile: profile),
     },
-    ParsedBuildTarget(target) => {
-      let outDir = parseOut(args: args)
-      let files = dropFlags(args: args)
-      produce match list.head(of: files) {
-        None => {
-          io.eprint(message: "usage: uno build <file.uno> [--out dir] [--target posix|web]")
-          produce 2
+  }
+}
+
+/// Native builds share the exact same graph and link cache as `run`.
+function cachedNativeBuild(request: BuildRequest, profile: NativeProfile): Int {
+  return match runCacheRoot(configured: None) {
+    Err(error) => { io.eprint(message: "error: " + error.message) produce 2 },
+    Ok(root) => match runCache.open(root: root) {
+      Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce 2 },
+      Ok(cache) => match runCache.createWorkDirectory(cache: cache) {
+        Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce 2 },
+        Ok(work) => {
+          let built = buildRunBinary(cache: cache, invocation: RunInvocation(source: request.source, programArguments: [], profile: profile, cacheRoot: Some(root)), workDir: work)
+          let result = match built {
+            Err(failure) => failure.exitCode,
+            Ok(_) => match runCache.copyArtifacts(directory: work, outDir: request.outDir) {
+              Err(error) => { io.eprint(message: "error: copy native artifacts: " + error.message) produce 2 },
+              Ok(_) => {
+                io.print(message: request.outDir + "/" + modules.pathStem(path: request.source) + ": POSIX binary (" + pipeline.nativeProfileName(profile: profile) + ")")
+                io.print(message: "build: posix (llvm) → " + request.outDir)
+                produce 0
+              },
+            },
+          }
+          produce match runCache.removeWorkDirectory(cache: cache, directory: work) {
+            Err(error) => { io.eprint(message: "error: run cache cleanup: " + error.message) produce 2 },
+            Ok(_) => result,
+          }
         },
-        Some(_) => match files {
-          // A single build already validates its complete module graph before
-          // emission. Avoid retaining a second full check graph in the arena.
-          [path] => buildFiles(files: [path], outDir: outDir, target: target, code: 0),
-          _ => {
-            // For multiple entries, validate all of them before the first write so
-            // a later bad input cannot leave a partial build.
-            let clean = precheckBuildFiles(files: files)
-            produce if (clean != 0) {
-              produce clean
-            } else {
-              produce buildFiles(files: files, outDir: outDir, target: target, code: 0)
-            }
+      },
+    },
+  }
+}
+
+/// Omitted options take their documented defaults only here, once all
+/// arguments are known: `--target posix` (native) and `--out dist`.
+function parseBuildArgs(
+  args: List<String>,
+  target: Option<BuildTarget>,
+  profile: Option<NativeProfile>,
+  outDir: Option<String>,
+  sources: List<String>,
+  optionsEnded: Pred,
+): Result<BuildRequest, ArgumentError> {
+  return match args {
+    [] => match finishSources(sources: sources) {
+      Err(error) => Err(error),
+      Ok(SourceList(source, [])) => match buildArtifact(target: target, profile: profile) {
+        Err(error) => Err(error),
+        Ok(artifact) => Ok(BuildRequest(
+          source: source,
+          artifact: artifact,
+          outDir: match outDir {
+            Some(value) => value,
+            None => "dist",
+          },
+        )),
+      },
+      Ok(SourceList(first, rest)) => Err(ArgumentError(message: "build takes exactly one source, got " + inspect(list.prepend(item: first, onto: rest)) + "; run `uno build` once per entry with a separate `--out` directory")),
+    },
+    [arg, ...rest] => if (optionsEnded == No && arg == "--") {
+      produce parseBuildArgs(args: rest, target: target, profile: profile, outDir: outDir, sources: sources, optionsEnded: Yes)
+    } else if (arg == "") {
+      produce Err(ArgumentError(message: "empty source path"))
+    } else if (optionsEnded == No && arg == "--out") {
+      produce match outDir {
+        Some(_) => Err(ArgumentError(message: "duplicate `--out`")),
+        None => match rest {
+          [] => Err(ArgumentError(message: "missing value for `--out`")),
+          [value, ...after] => if (value == "") {
+            produce Err(ArgumentError(message: "empty value for `--out` is not allowed"))
+          } else if (util.startsWith(s: value, prefix: "-") == Yes) {
+            produce Err(ArgumentError(message: "missing value for `--out` (got option `" + value + "`; write `./" + value + "` for a directory starting with `-`)"))
+          } else {
+            produce parseBuildArgs(args: after, target: target, profile: profile, outDir: Some(value), sources: sources, optionsEnded: optionsEnded)
           },
         },
       }
+    } else if (optionsEnded == No && arg == "--target") {
+      produce match target {
+        Some(_) => Err(ArgumentError(message: "duplicate `--target`")),
+        None => match rest {
+          [] => Err(ArgumentError(message: "missing value for `--target`")),
+          [value, ...after] => if (value == "posix") {
+            produce parseBuildArgs(args: after, target: Some(Posix), profile: profile, outDir: outDir, sources: sources, optionsEnded: optionsEnded)
+          } else if (value == "web") {
+            produce parseBuildArgs(args: after, target: Some(Web), profile: profile, outDir: outDir, sources: sources, optionsEnded: optionsEnded)
+          } else {
+            produce Err(ArgumentError(message: "unknown build target `" + value + "` (expected posix or web)"))
+          },
+        },
+      }
+    } else if (optionsEnded == No && arg == "--native-profile") {
+      produce match profile {
+        Some(_) => Err(ArgumentError(message: "duplicate `--native-profile`")),
+        None => match rest {
+          [] => Err(ArgumentError(message: "missing value for `--native-profile`")),
+          [value, ...after] => match pipeline.parseNativeProfile(value: value) {
+            None => Err(ArgumentError(message: "unknown native profile `" + value + "` (expected release or fast)")),
+            Some(selected) => parseBuildArgs(args: after, target: target, profile: Some(selected), outDir: outDir, sources: sources, optionsEnded: optionsEnded),
+          },
+        },
+      }
+    } else if (optionsEnded == No && util.startsWith(s: arg, prefix: "-") == Yes) {
+      produce Err(ArgumentError(message: "unknown build option `" + arg + "` (use `--` before a source starting with `-`)"))
+    } else {
+      produce parseBuildArgs(args: rest, target: target, profile: profile, outDir: outDir, sources: list.append(item: arg, onto: sources), optionsEnded: optionsEnded)
     },
+  }
+}
+
+/// `--target posix` and the `release` profile are the documented defaults.
+/// A native profile names LLVM code generation and is rejected for web.
+function buildArtifact(target: Option<BuildTarget>, profile: Option<NativeProfile>): Result<BuildArtifact, ArgumentError> {
+  return match target {
+    Some(Web) => match profile {
+      None => Ok(WebArtifact),
+      Some(_) => Err(ArgumentError(message: "`--native-profile` applies only to `--target posix`")),
+    },
+    Some(Posix) | None => Ok(NativeArtifact(profile: match profile { Some(value) => value, None => NativeRelease })),
   }
 }
 
@@ -529,44 +781,6 @@ function finishProveArgs(options: ProveOptions): ProveArgumentResult {
   }
 }
 
-function precheckBuildFiles(files: List<String>): Int {
-  return match files {
-    [] => 0,
-    [path, ...rest] => {
-      let checked = pipeline.checkPathBounded(sourcePath: path)
-      if (checked != 0) {
-        produce checked
-      } else {
-        produce precheckBuildFiles(files: rest)
-      }
-    },
-  }
-}
-
-function buildFiles(
-  files: List<String>,
-  outDir: String,
-  target: BuildTarget,
-  code: Int,
-): Int {
-  return match files {
-    [] => code,
-    [path, ...rest] => {
-      let built = pipeline.buildPath(path: path, outDir: outDir, target: target)
-      produce if (built != 0) {
-        produce built
-      } else {
-        produce buildFiles(
-          files: rest,
-          outDir: outDir,
-          target: target,
-          code: code,
-        )
-      }
-    },
-  }
-}
-
 function cmdLsp(seed: Int): Int {
   // Long-running LSP: under `uno lsp`, the Uno POSIX input module returns one
   // bounded Content-Length frame per call. Loop until exit / EOF.
@@ -601,84 +815,5 @@ function lspWriteReply(reply: String): Int {
         produce 2
       },
     }
-  }
-}
-
-function hasFlag(args: List<String>, flag: String): Pred {
-  return match args {
-    [] => No,
-    [h, ...t] => if (h == flag) {
-      produce Yes
-    } else {
-      produce hasFlag(args: t, flag: flag)
-    },
-  }
-}
-
-function dropFlags(args: List<String>): List<String> {
-  return dropFlagsGo(args: args, acc: [])
-}
-
-function dropFlagsGo(args: List<String>, acc: List<String>): List<String> {
-  return match args {
-    [] => acc,
-    [h, ...t] => if (h == "--check" || h == "--target" || h == "--out") {
-      if (h == "--target" || h == "--out") {
-        produce match t {
-          [] => acc,
-          [_, ...t2] => dropFlagsGo(args: t2, acc: acc),
-        }
-      } else {
-        produce dropFlagsGo(args: t, acc: acc)
-      }
-    } else if (util.startsWith(s: h, prefix: "-") == Yes) {
-      produce dropFlagsGo(args: t, acc: acc)
-    } else {
-      produce dropFlagsGo(args: t, acc: list.append(item: h, onto: acc))
-    },
-  }
-}
-
-type BuildTargetArgument = ParsedBuildTarget(BuildTarget) | InvalidBuildTarget(String)
-
-function parseTarget(args: List<String>): BuildTargetArgument {
-  return parseTargetGo(args: args, cur: Posix)
-}
-
-function parseTargetGo(args: List<String>, cur: BuildTarget): BuildTargetArgument {
-  return match args {
-    [] => ParsedBuildTarget(cur),
-    [h, ...t] => if (h == "--target") {
-      produce match t {
-        [] => InvalidBuildTarget("<missing>"),
-        [v, ...t2] => if (v == "posix") {
-          produce parseTargetGo(args: t2, cur: Posix)
-        } else if (v == "web") {
-          produce parseTargetGo(args: t2, cur: Web)
-        } else {
-          produce InvalidBuildTarget(v)
-        },
-      }
-    } else {
-      produce parseTargetGo(args: t, cur: cur)
-    },
-  }
-}
-
-function parseOut(args: List<String>): String {
-  return parseOutGo(args: args, cur: "dist")
-}
-
-function parseOutGo(args: List<String>, cur: String): String {
-  return match args {
-    [] => cur,
-    [h, ...t] => if (h == "--out") {
-      produce match t {
-        [] => cur,
-        [v, ...t2] => parseOutGo(args: t2, cur: v),
-      }
-    } else {
-      produce parseOutGo(args: t, cur: cur)
-    },
   }
 }

@@ -1,190 +1,383 @@
 // uno:html — target-neutral typed HTML tree and JSX renderer.
 //
 // This module deliberately contains no DOM or host effects. Native servers
-// and web programs can build the same safe tree with Uno JSX; `web:ui` adds
+// and web programs can build the same safe tree with Uno JSX; the optional UI package adds
 // reactive browser bindings at the layer above it.
 
 import "uno:list"
 import "uno:string"
+import "uno:bytes" as bytes
+import { type Bytes } from "uno:bytes"
+import "uno:text_builder" as textBuilder
+import { type =Builder, Appended, LimitExceeded } from "uno:text_builder"
 
 export type Prop = Prop(name: String, value: String)
 
-export type VNode =
-  | El(name: String, props: List<Prop>, children: List<VNode>)
+export type Node =
+  | El(private name: String, props: List<Prop>, children: List<Node>)
   | Text(value: String)
-  | Frag(children: List<VNode>)
+  | Frag(children: List<Node>)
   /// Trusted, already-rendered markup. Keep private data out of this boundary.
   | Raw(private html: String)
 
-/// Lowercase JSX element constructor.
-export function el(tag: String, props: List<Prop>, children: List<VNode>): VNode {
+/// JSX element constructor. HTML grammar is ASCII case-insensitive; output
+/// preserves the supplied spelling. Invalid children fail at construction.
+export function el(tag: String, props: List<Prop>, children: List<Node>): Node {
   requireSafeName(value: tag, kind: "tag")
-  return El(name: tag, props: validateProps(props: props), children: children)
+  validateProps(props: props)
+  match classifyElement(name: tag) {
+    VoidElement => match children {
+      [] => void,
+      [_, ..._] => panic("uno:html void elements must not have children: " + tag),
+    },
+    RawTextElement => validateRawChildren(children: children),
+    NormalElement => void,
+  }
+  return El(name: tag, props: props, children: children)
 }
 
-export function text(of: String): VNode {
+/// Construct a validated attribute for portable or browser HTML adapters.
+export function prop(name: String, value: String): Prop {
+  requireSafeName(value: name, kind: "attribute")
+  return Prop(name: name, value: value)
+}
+
+export function text(of: String): Node {
   return Text(value: of)
 }
 
-/// JSX holes are VNode-only in the target-neutral renderer. Dynamic text must
+/// JSX holes are Node-only in the target-neutral renderer. Dynamic text must
 /// be explicit (`${ui.text(of: value)}`), making trusted Raw impossible to
 /// introduce accidentally through a String.
-export function node(of: VNode): VNode {
+export function node(of: Node): Node {
   return of
 }
 
-export function frag(children: List<VNode>): VNode {
+export function frag(children: List<Node>): Node {
   return Frag(children: children)
 }
 
-export function raw(trustedHtml: String): VNode {
+export function raw(trustedHtml: String): Node {
   return Raw(html: trustedHtml)
 }
 
-export function render(node: VNode): String {
-  return match node {
-    Text(value) => escape(value: value),
-    Frag(children) => renderChildren(children: children),
-    Raw(html) => html,
-    El(name, props, children) => renderElement(
-      name: name,
-      props: props,
-      children: children,
-    ),
-  }
+export function render(node: Node): String {
+  return renderTasks(tasks: [Visit(node: node)])
 }
 
 export function escape(value: String): String {
-  return escapeFrom(value: value, at: 0, output: "")
+  return renderTasks(tasks: [scan(value: value)])
 }
 
-function validateProps(props: List<Prop>): List<Prop> {
-  return match props {
-    [] => [],
-    [Prop(name, value), ...rest] => {
-      requireSafeName(value: name, kind: "attribute")
-      produce list.prepend(
-        item: Prop(name: name, value: value),
-        onto: validateProps(props: rest),
-      )
+type RawBoundary = AfterLessThan | NoLessThan
+
+// A pending list represents traversal continuations on the heap. Siblings,
+// properties and deep trees all advance through the same self-tail loop.
+type Task =
+  | Visit(node: Node)
+  | Children(nodes: List<Node>)
+  | RawChildren(nodes: List<Node>, boundary: RawBoundary)
+  | RawScan(source: String, input: Bytes, at: Int, end: Int, remaining: List<Node>, boundary: RawBoundary)
+  | Properties(props: List<Prop>)
+  | AfterOpening(name: String, children: List<Node>)
+  | Closing(name: String)
+  | Literal(value: String)
+  | Scan(source: String, input: Bytes, at: Int, end: Int, specials: Specials)
+
+// `Slice` copies a run of source bytes that needs no escaping; one output
+// step per run instead of one per byte (toolchain request R6).
+type Output =
+  | End
+  | Chunk(value: String, pending: List<Task>)
+  | Slice(source: String, from: Int, to: Int, pending: List<Task>)
+
+function scan(value: String): Task {
+  let input = bytes.fromUtf8(of: value)
+  let end = bytes.length(of: input)
+  return Scan(source: value, input: input, at: 0, end: end, specials: nextSpecials(
+    specials: Specials(amp: -1, lt: -1, gt: -1, quot: -1, apos: -1), input: input, at: 0, end: end,
+  ))
+}
+
+// Offsets of the next byte of each kind that text escaping rewrites (`end`
+// when none remains). Each is searched natively and only after it has been
+// passed, so scanning a value stays linear in its length.
+type Specials = Specials(amp: Int, lt: Int, gt: Int, quot: Int, apos: Int)
+
+let ampersand: Bytes = bytes.fromUtf8(of: "&")
+let lessThan: Bytes = bytes.fromUtf8(of: "<")
+let greaterThan: Bytes = bytes.fromUtf8(of: ">")
+let quotation: Bytes = bytes.fromUtf8(of: "\"")
+let apostrophe: Bytes = bytes.fromUtf8(of: "'")
+
+function nextSpecials(specials: Specials, input: Bytes, at: Int, end: Int): Specials {
+  return Specials(
+    amp: nextAt(previous: specials.amp, needle: ampersand, input: input, at: at, end: end),
+    lt: nextAt(previous: specials.lt, needle: lessThan, input: input, at: at, end: end),
+    gt: nextAt(previous: specials.gt, needle: greaterThan, input: input, at: at, end: end),
+    quot: nextAt(previous: specials.quot, needle: quotation, input: input, at: at, end: end),
+    apos: nextAt(previous: specials.apos, needle: apostrophe, input: input, at: at, end: end),
+  )
+}
+
+function nextAt(previous: Int, needle: Bytes, input: Bytes, at: Int, end: Int): Int {
+  return if (previous >= at) { produce previous } else {
+    produce match bytes.indexOf(in: input, needle: needle, from: at) {
+      Some(found) => found,
+      None => end,
+    }
+  }
+}
+
+function smallest(left: Int, right: Int): Int {
+  return if (left < right) { produce left } else { produce right }
+}
+
+/// Offset just after the first `<` at or after `at`, or `end`. A raw run
+/// stops there so the next step can inspect the byte that follows `<`.
+function rawRunEnd(input: Bytes, at: Int, end: Int): Int {
+  return match bytes.indexOf(in: input, needle: lessThan, from: at) {
+    Some(found) => exactAdd(left: found, right: 1),
+    None => end,
+  }
+}
+
+// The size pass and write pass consume this one serialization authority.
+// UTF-8 conversion happens once per source value per pass, never per byte.
+function nextOutput(tasks: List<Task>): Output {
+  return match tasks {
+    [] => End,
+    [Literal(value), ...rest] => Chunk(value: value, pending: rest),
+    [Visit(Text(value)), ...rest] => nextOutput(tasks: list.prepend(item: scan(value: value), onto: rest)),
+    [Visit(Raw(html)), ...rest] => Chunk(value: html, pending: rest),
+    [Visit(Frag(children)), ...rest] => nextOutput(tasks: list.prepend(item: Children(nodes: children), onto: rest)),
+    [Visit(El(name, props, children)), ...rest] => Chunk(value: "<", pending: list.prepend(
+      item: Literal(value: name), onto: list.prepend(
+        item: Properties(props: props), onto: list.prepend(
+          item: AfterOpening(name: name, children: children), onto: rest,
+        ),
+      ),
+    )),
+    [Children([]), ...rest] => nextOutput(tasks: rest),
+    [Children([first, ...remaining]), ...rest] => nextOutput(tasks: list.prepend(
+      item: Visit(node: first), onto: list.prepend(item: Children(nodes: remaining), onto: rest),
+    )),
+    [RawChildren([], _), ...rest] => nextOutput(tasks: rest),
+    [RawChildren([Text(value), ...remaining], boundary), ...rest] => {
+      let input = bytes.fromUtf8(of: value)
+      produce nextOutput(tasks: list.prepend(item: RawScan(
+        source: value, input: input, at: 0, end: bytes.length(of: input), remaining: remaining, boundary: boundary,
+      ), onto: rest))
+    },
+    [RawChildren([_, ..._], _), ..._] => panic("uno:html script/style children must be text nodes"),
+    // Raw children are one tokenizer stream. Carry the last input byte across
+    // empty and nonempty Text nodes; generated Closing tasks never enter it.
+    [RawScan(source, input, at, end, remaining, boundary), ...rest] => if (at == end) {
+      produce nextOutput(tasks: list.prepend(item: RawChildren(nodes: remaining, boundary: boundary), onto: rest))
+    } else if (boundary == AfterLessThan && byteAt(input: input, at: at) == 47) {
+      produce Chunk(value: "\\/", pending: list.prepend(item: RawScan(
+        source: source, input: input, at: exactAdd(left: at, right: 1), end: end, remaining: remaining, boundary: NoLessThan,
+      ), onto: rest))
+    } else {
+      let stop = rawRunEnd(input: input, at: at, end: end)
+      let last = byteAt(input: input, at: match stop - 1 { Ok(value) => value, Err(_) => panic("uno:html raw run underflow") })
+      produce Slice(source: source, from: at, to: stop, pending: list.prepend(item: RawScan(
+        source: source, input: input, at: stop, end: end, remaining: remaining,
+        boundary: if (last == 60) { produce AfterLessThan } else { produce NoLessThan },
+      ), onto: rest))
+    },
+    [Properties([]), ...rest] => nextOutput(tasks: rest),
+    [Properties([Prop(name, value), ...remaining]), ...rest] => Chunk(value: " ", pending: list.prepend(
+      item: Literal(value: name), onto: list.prepend(
+        item: Literal(value: "=\""), onto: list.prepend(
+          item: scan(value: value), onto: list.prepend(
+            item: Literal(value: "\""), onto: list.prepend(item: Properties(props: remaining), onto: rest),
+          ),
+        ),
+      ),
+    )),
+    [AfterOpening(name, children), ...rest] => match classifyElement(name: name) {
+      VoidElement => Chunk(value: " />", pending: rest),
+      RawTextElement => Chunk(value: ">", pending: list.prepend(
+        item: RawChildren(nodes: children, boundary: NoLessThan), onto: list.prepend(item: Closing(name: name), onto: rest),
+      )),
+      NormalElement => Chunk(value: ">", pending: list.prepend(
+        item: Children(nodes: children), onto: list.prepend(item: Closing(name: name), onto: rest),
+      )),
+    },
+    [Closing(name), ...rest] => Chunk(value: "</", pending: list.prepend(
+      item: Literal(value: name), onto: list.prepend(item: Literal(value: ">"), onto: rest),
+    )),
+    [Scan(source, input, at, end, specials), ...rest] => if (at == end) {
+      produce nextOutput(tasks: rest)
+    } else {
+      let current = nextSpecials(specials: specials, input: input, at: at, end: end)
+      let stop = smallest(left: smallest(left: smallest(left: current.amp, right: current.lt), right: smallest(left: current.gt, right: current.quot)), right: current.apos)
+      produce if (stop > at) {
+        produce Slice(source: source, from: at, to: stop, pending: list.prepend(item: Scan(source: source, input: input, at: stop, end: end, specials: current), onto: rest))
+      } else {
+        let pending = list.prepend(item: Scan(source: source, input: input, at: exactAdd(left: at, right: 1), end: end, specials: current), onto: rest)
+        produce match byteAt(input: input, at: at) {
+          38 => Chunk(value: "&amp;", pending: pending),
+          60 => Chunk(value: "&lt;", pending: pending),
+          62 => Chunk(value: "&gt;", pending: pending),
+          34 => Chunk(value: "&quot;", pending: pending),
+          _ => Chunk(value: "&#39;", pending: pending),
+        }
+      }
     },
   }
 }
 
-function renderElement(
-  name: String,
-  props: List<Prop>,
-  children: List<VNode>,
-): String {
-  let opening = "<" + name + renderProps(props: props)
-  return if (isVoid(name: name) == 1) {
-    produce opening + " />"
-  } else if (name == "script" || name == "style") {
-    produce opening + ">" + renderRawText(children: children) + "</" + name + ">"
-  } else {
-    produce opening + ">" + renderChildren(children: children) + "</" + name + ">"
+function renderTasks(tasks: List<Task>): String {
+  let size = outputSize(tasks: tasks, size: 0)
+  return writeOutput(tasks: tasks, builder: textBuilder.create(
+    maximumBytes: size,
+    firstAllocationBytes: exactAdd(left: size, right: 1),
+  ))
+}
+
+function outputSize(tasks: List<Task>, size: Int): Int {
+  return match nextOutput(tasks: tasks) {
+    End => size,
+    Chunk(value, pending) => outputSize(tasks: pending, size: exactAdd(left: size, right: string.utf8ByteLength(of: value))),
+    Slice(_, from, to, pending) => outputSize(tasks: pending, size: exactAdd(left: size, right: match to - from { Ok(value) => value, Err(_) => panic("uno:html slice underflow") })),
   }
 }
 
-function renderChildren(children: List<VNode>): String {
-  return match children {
-    [] => "",
-    [first, ...rest] => render(node: first) + renderChildren(children: rest),
+function writeOutput(tasks: List<Task>, builder: =Builder): String {
+  return match nextOutput(tasks: tasks) {
+    End => textBuilder.finish(builder: builder),
+    Chunk(value, pending) => match textBuilder.appendSlice(builder: builder, source: value, from: 0, to: string.utf8ByteLength(of: value)) {
+      Appended(=next) => writeOutput(tasks: pending, builder: next),
+      LimitExceeded(=owner) => {
+        textBuilder.discard(builder: owner)
+        produce panic("uno:html output exceeds its derived byte size")
+      },
+    },
+    Slice(source, from, to, pending) => match textBuilder.appendSlice(builder: builder, source: source, from: from, to: to) {
+      Appended(=next) => writeOutput(tasks: pending, builder: next),
+      LimitExceeded(=owner) => {
+        textBuilder.discard(builder: owner)
+        produce panic("uno:html output exceeds its derived byte size")
+      },
+    },
   }
 }
 
-function renderRawText(children: List<VNode>): String {
-  return match children {
-    [] => "",
-    [Text(value), ...rest] => escapeRawText(value: value) + renderRawText(children: rest),
-    [_, ..._] => panic("uno:html script/style children must be text nodes"),
+function byteAt(input: Bytes, at: Int): Int {
+  return match bytes.readU8(of: input, at: at) {
+    Ok(value) => value,
+    Err(_) => panic("uno:html byte offset invariant"),
   }
 }
 
-function renderProps(props: List<Prop>): String {
+function exactAdd(left: Int, right: Int): Int {
+  return match left + right {
+    Ok(value) => value,
+    Err(_) => panic("uno:html output byte size overflow"),
+  }
+}
+
+function validateProps(props: List<Prop>): void {
   return match props {
-    [] => "",
-    [Prop(name, value), ...rest] => " " + name + "=\"" + escape(value: value) + "\""
-      + renderProps(props: rest),
+    [] => void,
+    [Prop(name, _), ...rest] => {
+      requireSafeName(value: name, kind: "attribute")
+      produce validateProps(props: rest)
+    },
   }
-}
-
-function escapeFrom(value: String, at: Int, output: String): String {
-  if (at >= string.length(of: value)) {
-    return output
-  }
-  let next = match at + 1 | Ok(found) => found | Err(_) => string.length(of: value)
-  let character = string.slice(of: value, from: at, to: next)
-  let escaped = match character {
-    "&" => "&amp;",
-    "<" => "&lt;",
-    ">" => "&gt;",
-    "\"" => "&quot;",
-    "'" => "&#39;",
-    _ => character,
-  }
-  return escapeFrom(value: value, at: next, output: output + escaped)
-}
-
-function escapeRawText(value: String): String {
-  return escapeRawTextFrom(value: value, at: 0, output: "")
-}
-
-function escapeRawTextFrom(value: String, at: Int, output: String): String {
-  if (at >= string.length(of: value)) {
-    return output
-  }
-  let afterPair = match at + 2 | Ok(found) => found | Err(_) => string.length(of: value)
-  if (afterPair <= string.length(of: value)
-    && string.slice(of: value, from: at, to: afterPair) == "</") {
-    return escapeRawTextFrom(value: value, at: afterPair, output: output + "<\\/")
-  }
-  let next = match at + 1 | Ok(found) => found | Err(_) => string.length(of: value)
-  return escapeRawTextFrom(
-    value: value,
-    at: next,
-    output: output + string.slice(of: value, from: at, to: next),
-  )
 }
 
 function requireSafeName(value: String, kind: String): void {
-  if (value == "" || safeNameFrom(value: value, at: 0) == 0) {
+  let input = bytes.fromUtf8(of: value)
+  let end = bytes.length(of: input)
+  if (end == 0) {
+    panic("uno:html unsafe " + kind + " name: " + value)
+  }
+  let first = byteAt(input: input, at: 0)
+  let validStart = if (kind == "tag") {
+    produce safeNameLetter(character: first)
+  } else {
+    produce if (first == 95 || first == 58) {
+      produce 1
+    } else {
+      produce safeNameLetter(character: first)
+    }
+  }
+  if (validStart == 0 || safeNameFrom(input: input, at: 1, end: end) == 0) {
     panic("uno:html unsafe " + kind + " name: " + value)
   }
   return void
 }
 
-function safeNameFrom(value: String, at: Int): Int {
-  if (at >= string.length(of: value)) {
+function safeNameLetter(character: Int): Int {
+  return if ((character >= 65 && character <= 90) || (character >= 97 && character <= 122)) {
+    produce 1
+  } else { produce 0 }
+}
+
+function safeNameFrom(input: Bytes, at: Int, end: Int): Int {
+  if (at == end) {
     return 1
   }
-  let next = match at + 1 | Ok(found) => found | Err(_) => string.length(of: value)
-  let character = string.slice(of: value, from: at, to: next)
+  let next = exactAdd(left: at, right: 1)
+  let character = byteAt(input: input, at: at)
   return if (safeNameCharacter(character: character) == 1) {
-    produce safeNameFrom(value: value, at: next)
+    produce safeNameFrom(input: input, at: next, end: end)
   } else {
     produce 0
   }
 }
 
-function safeNameCharacter(character: String): Int {
-  return match character {
-    "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j"
-    | "k" | "l" | "m" | "n" | "o" | "p" | "q" | "r" | "s" | "t"
-    | "u" | "v" | "w" | "x" | "y" | "z"
-    | "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J"
-    | "K" | "L" | "M" | "N" | "O" | "P" | "Q" | "R" | "S" | "T"
-    | "U" | "V" | "W" | "X" | "Y" | "Z"
-    | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-    | "-" | "_" | ":" | "." => 1,
-    _ => 0,
+function safeNameCharacter(character: Int): Int {
+  return if (safeNameLetter(character: character) == 1 || (character >= 48 && character <= 57)) {
+    produce 1
+  } else {
+    produce match character {
+      45 | 95 | 58 | 46 => 1,
+      _ => 0,
+    }
   }
 }
 
-function isVoid(name: String): Int {
-  return match name {
+type ElementKind = NormalElement | VoidElement | RawTextElement
+
+// Both construction and serialization derive grammar from the sole stored
+// name. No independently stored category can disagree with caller spelling.
+function classifyElement(name: String): ElementKind {
+  let input = bytes.fromUtf8(of: name)
+  let end = bytes.length(of: input)
+  let folded = asciiFold(input: input, at: 0, end: end, builder: textBuilder.create(
+    maximumBytes: end, firstAllocationBytes: exactAdd(left: end, right: 1),
+  ))
+  return match folded {
     "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
-    | "link" | "meta" | "param" | "source" | "track" | "wbr" => 1,
-    _ => 0,
+    | "link" | "meta" | "param" | "source" | "track" | "wbr" => VoidElement,
+    "script" | "style" => RawTextElement,
+    _ => NormalElement,
+  }
+}
+
+function asciiFold(input: Bytes, at: Int, end: Int, builder: =Builder): String {
+  if (at == end) { return textBuilder.finish(builder: builder) }
+  let byte = byteAt(input: input, at: at)
+  let folded = if (byte >= 65 && byte <= 90) {
+    produce exactAdd(left: byte, right: 32)
+  } else { produce byte }
+  return match textBuilder.appendByte(builder: builder, byte: folded) {
+    Appended(=next) => asciiFold(input: input, at: exactAdd(left: at, right: 1), end: end, builder: next),
+    LimitExceeded(=owner) => {
+      textBuilder.discard(builder: owner)
+      produce panic("uno:html ASCII name exceeds its derived byte size")
+    },
+  }
+}
+
+function validateRawChildren(children: List<Node>): void {
+  return match children {
+    [] => void,
+    [Text(_), ...rest] => validateRawChildren(children: rest),
+    [_, ..._] => panic("uno:html script/style children must be text nodes"),
   }
 }

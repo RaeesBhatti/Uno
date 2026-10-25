@@ -1,3 +1,4 @@
+import "posix:env" as fixtureEnv
 // Fixed-signature open wrappers preserve POSIX read/create/append flags and
 // close-on-exec while Uno owns capability and error construction.
 import "uno:bytes" as bytes
@@ -7,7 +8,12 @@ import { type =WriteFile, WriteComplete, WriteFailed } from "posix:fs"
 import "posix:path" as path
 import { type Path } from "posix:path"
 import "posix:process" as process
-import { RunResult, LegacyCleanupFailed } from "posix:process"
+import {
+  Exited, Signaled, ChildProcess, InheritEnvironment, InheritWorkingDirectory,
+  RunStatusFinished, RunStatusWaitFailed, RunStatusFinishedWithCleanupErrors,
+  RunStatusWaitFailedWithCleanupErrors,
+} from "posix:process"
+import "uno:list"
 import { SystemError, NotFound } from "posix:system"
 
 function requiredPath(value: String): Path {
@@ -48,22 +54,18 @@ function closeOnExec(pathValue: Path): Int {
   return match fs.openRead(path: pathValue) {
     Err(_) => 6,
     Ok(=file) => {
-      let =child = process.runLegacy(
+      let child = runFixture(
         cmd: "/bin/sh",
         args: [
           "-c",
-          "for f in /dev/fd/*; do if test \"$(readlink $f 2>/dev/null)\" = /tmp/uno-fs-open-modes.bin; then exit 9; fi; done; exit 0",
+          "for f in /dev/fd/*; do if test \"$(readlink $f 2>/dev/null)\" = \"$1\"; then exit 9; fi; done; exit 0",
+          "uno-close-on-exec", path.display(path: pathValue),
         ],
       )
       let closed = fs.close(file: file)
       produce match child {
         Err(_) => 8,
-        Ok(LegacyCleanupFailed(=liveChild, errors)) => process.abortAfterCleanupFailure(
-          process: liveChild,
-          errors: errors,
-          operation: "fs_open_modes.closeOnExec",
-        ),
-        Ok(RunResult(exitCode, _, _)) => match closed {
+        Ok(exitCode) => match closed {
           Err(_) => 7,
           Ok(_) => if (exitCode == 0) {
             produce 0
@@ -77,9 +79,10 @@ function closeOnExec(pathValue: Path): Int {
 }
 
 export function main(): Int {
-  let filePath = requiredPath(value: "/tmp/uno-fs-open-modes.bin")
-  let missingPath = requiredPath(value: "/tmp/uno-fs-open-modes-missing.bin")
-  let directoryPath = requiredPath(value: "/tmp")
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
+  let filePath = requiredPath(value: tempRoot + "/uno-fs-open-modes.bin")
+  let missingPath = requiredPath(value: tempRoot + "/uno-fs-open-modes-missing.bin")
+  let directoryPath = requiredPath(value: tempRoot)
   let first = bytes.fromUtf8(of: "first")
   let second = bytes.fromUtf8(of: "-second")
 
@@ -124,7 +127,7 @@ export function main(): Int {
       Err(_) => 56,
     },
     Err(SystemError(_, operation, Some(subject), Some(_), _)) => if (
-      operation == "fs.createWrite" && subject == "/tmp"
+      operation == "fs.createWrite" && subject == tempRoot
     ) {
       produce 0
     } else {
@@ -136,4 +139,22 @@ export function main(): Int {
 
   let leakCode = closeOnExec(pathValue: filePath)
   return leakCode
+}
+
+type FixtureError = FixtureError(message: String)
+
+function runFixture(cmd: String, args: List<String>): Result<Int, FixtureError> {
+  return match process.command(program: cmd, arguments: args) {
+    Err(error) => Err(FixtureError(message: "invalid fixture command " + cmd + ": " + error.message)),
+    Ok(command) => match process.runInherited(
+      command: command, environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, family: ChildProcess,
+    ) {
+      Err(error) => Err(FixtureError(message: "fixture spawn " + cmd + ": " + error.message)),
+      Ok(RunStatusFinished(Exited(code))) => Ok(code),
+      Ok(RunStatusFinished(Signaled(signal))) => Err(FixtureError(message: "fixture signaled: " + inspect(signal))),
+      Ok(RunStatusFinishedWithCleanupErrors(status, errors)) => Err(FixtureError(message: "fixture cleanup failed: " + inspect(status) + "; " + inspect(errors))),
+      Ok(RunStatusWaitFailed(=child, error)) => process.abortAfterCleanupFailure(process: child, errors: [error], operation: "filesystem fixture " + cmd),
+      Ok(RunStatusWaitFailedWithCleanupErrors(=child, error, errors)) => process.abortAfterCleanupFailure(process: child, errors: list.prepend(item: error, onto: errors), operation: "filesystem fixture " + cmd),
+    },
+  }
 }

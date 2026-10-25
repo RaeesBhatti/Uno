@@ -1,19 +1,9 @@
-// web:http_client — outbound HTTP over host fetch (Web Fetch API).
-//
-// Shaped after the Fetch API (Request / Response / fetch):
-//   https://developer.mozilla.org/en-US/docs/Web/API/Request
-//   https://developer.mozilla.org/en-US/docs/Web/API/Response
-//   https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch
-//
-// `headers` is a Dict for lookup; `headersRaw` is the ordered multi-value list
-// on the wire. Constructors keep them in sync from a single input.
+// web:http_client — outbound HTTP over the optional host Fetch API.
+// Each message has one header list. Fetch Headers owns case folding and
+// duplicate joining; lookup uses the same host behavior as transmission.
 
 import "uno:string"
-import "uno:list"
-import "uno:dict"
-import { type Dict, type Entry, Entry } from "uno:dict"
-
-// ── Types ──────────────────────────────────────────────────────────────
+import "uno:log" as log
 
 export type Method =
   | Get
@@ -27,152 +17,121 @@ export type Method =
 
 export type Header = Header(name: String, value: String)
 
-/// Subset of the Fetch `RequestInit` dictionary (all fields required — no defaults).
-export type RequestInit = RequestInit(
-  method: Method,
-  headers: Dict<String, String>,
-  body: String,
-)
+/// Only validated names for methods that can carry a body enter this carrier.
+type BodyMethod = BodyMethod(private name: String)
 
-/// Outbound request. URL is absolute (scheme + host + path + query).
-export type Request = Request(
-  method: Method,
-  url: String,
-  headers: Dict<String, String>,
-  headersRaw: List<Header>,
-  body: String,
-)
+/// GET and HEAD have no body field; a bodied request requires a validated method.
+/// All constructors are private. Use `request` or the known-method helpers.
+export type Request =
+  | GetRequest(url: String, private headers: List<Header>)
+  | HeadRequest(url: String, private headers: List<Header>)
+  | BodiedRequest(private method: BodyMethod, url: String, private headers: List<Header>, body: String)
 
-/// Host response. Body is already read as UTF-8 text (no streaming yet).
+/// A response can only originate at the Fetch boundary. Body is UTF-8 text.
+/// Success is derived from its authoritative status with `toBool`.
 export type Response = Response(
-  ok: Bool,
-  status: Int,
+  private status: Int,
   statusText: String,
   url: String,
-  headers: Dict<String, String>,
-  headersRaw: List<Header>,
+  headers: List<Header>,
   body: String,
 )
 
 export type HttpClientError = HttpClientError(message: String)
 
-/// Wire payload from the host before Dict/`ok` derivation.
-type WireResponse = WireResponse(
-  status: Int,
-  statusText: String,
-  url: String,
-  headersRaw: List<Header>,
-  body: String,
-)
-
-// ── Host boundary ──────────────────────────────────────────────────────
-
 extern "./http_client_shim.mjs" {
   function fetch as rawFetch(
     method: String,
     url: String,
-    headersRaw: List<Header>,
-    body: String,
-  ): AsyncResult<WireResponse, HttpClientError>
+    headers: List<Header>,
+    body: Option<String>,
+  ): AsyncResult<Response, HttpClientError>
+  function requestMethod as rawRequestMethod(method: String, url: String): Result<String, HttpClientError>
+  function getHeader as rawGetHeader(
+    headers: List<Header>,
+    name: String,
+  ): Result<Option<String>, HttpClientError>
 }
 
-// ── fetch ──────────────────────────────────────────────────────────────
-
-/// Perform a request. GET/HEAD omit the body on the wire.
+/// Perform a validated request. No caller body is discarded by transmission.
 export async function fetch(input: Request): AsyncResult<Response, HttpClientError> {
-  if (string.length(of: input.url) == 0) {
-    return Err(HttpClientError(message: "url is empty"))
+  return match input {
+    GetRequest(url: url, headers: headers) => await send(method: "GET", url: url, headers: headers, body: None),
+    HeadRequest(url: url, headers: headers) => await send(method: "HEAD", url: url, headers: headers, body: None),
+    BodiedRequest(method: method, url: url, headers: headers, body: body) => await send(method: method.name, url: url, headers: headers, body: Some(body)),
   }
-  let wire = try await rawFetch(
-    method: methodName(method: input.method),
-    url: input.url,
-    headersRaw: input.headersRaw,
-    body: input.body,
-  )
-  return Ok(responseFromWire(wire: wire))
 }
 
-// ── Request construction (new Request(url, init)) ──────────────────────
-
-/// Like `new Request(url, init)`.
-export function request(url: String, init: RequestInit): Request {
-  return Request(
-    method: init.method,
-    url: url,
-    headers: init.headers,
-    headersRaw: rawFromDict(headers: init.headers),
-    body: init.body,
-  )
+async function send(method: String, url: String, headers: List<Header>, body: Option<String>): AsyncResult<Response, HttpClientError> {
+  if (string.length(of: url) == 0) {
+    log.error(message: "http_client.fetch: url is empty")
+    return Err(HttpClientError(message: "http_client.fetch: url is empty"))
+  }
+  return await rawFetch(method: method, url: url, headers: headers, body: body)
 }
 
-/// Build a headers dict from pairs (later entries win). Like `new Headers(init)`.
-export function headers(init: List<Header>): Dict<String, String> {
-  return dictFromRaw(raw: init)
+/// Fetch validates and normalizes the method once. An empty input body means
+/// absence for GET/HEAD; any nonempty body is an explicit construction error.
+export function request(method: Method, url: String, headers: List<Header>, body: String): Result<Request, HttpClientError> {
+  let normalized = try rawRequestMethod(method: methodName(method: method), url: url)
+  return match normalized {
+    "GET" => { try requireNoBody(method: normalized, body: body)
+      produce Ok(GetRequest(url: url, headers: headers))
+    },
+    "HEAD" => { try requireNoBody(method: normalized, body: body)
+      produce Ok(HeadRequest(url: url, headers: headers))
+    },
+    name => Ok(BodiedRequest(method: BodyMethod(name: name), url: url, headers: headers, body: body)),
+  }
 }
 
-/// Empty headers dict.
-export let emptyHeaders: Dict<String, String> = dict.from(entries: [])
-
-export function get(url: String, headers: Dict<String, String>): Request {
-  return request(url: url, init: RequestInit(method: Get, headers: headers, body: ""))
+function requireNoBody(method: String, body: String): Result<void, HttpClientError> {
+  if (string.length(of: body) != 0) {
+    let message = "http_client.request: " + method + " cannot have a body"
+    log.error(message: message)
+    return Err(HttpClientError(message: message))
+  }
+  return Ok(void)
 }
 
-export function head(url: String, headers: Dict<String, String>): Request {
-  return request(url: url, init: RequestInit(method: Head, headers: headers, body: ""))
+export function get(url: String, headers: List<Header>): Request {
+  return GetRequest(url: url, headers: headers)
 }
 
-export function post(url: String, headers: Dict<String, String>, body: String): Request {
-  return request(url: url, init: RequestInit(method: Post, headers: headers, body: body))
+export function head(url: String, headers: List<Header>): Request {
+  return HeadRequest(url: url, headers: headers)
 }
 
-export function put(url: String, headers: Dict<String, String>, body: String): Request {
-  return request(url: url, init: RequestInit(method: Put, headers: headers, body: body))
+export function post(url: String, headers: List<Header>, body: String): Request {
+  return BodiedRequest(method: BodyMethod(name: "POST"), url: url, headers: headers, body: body)
 }
 
-export function delete(url: String, headers: Dict<String, String>): Request {
-  return request(url: url, init: RequestInit(method: Delete, headers: headers, body: ""))
+export function put(url: String, headers: List<Header>, body: String): Request {
+  return BodiedRequest(method: BodyMethod(name: "PUT"), url: url, headers: headers, body: body)
 }
 
-// ── Response helpers ───────────────────────────────────────────────────
+export function delete(url: String, headers: List<Header>): Request {
+  return BodiedRequest(method: BodyMethod(name: "DELETE"), url: url, headers: headers, body: "")
+}
 
-/// Body as text. (Already materialized; mirrors `Response.text()`.)
+/// Case-insensitive Fetch lookup. Repeated values are joined by Fetch Headers.
+/// Missing names produce None; invalid names/values produce HttpClientError.
+export function getHeader(headers: List<Header>, name: String): Result<Option<String>, HttpClientError> {
+  return rawGetHeader(headers: headers, name: name)
+}
+
+export function status(response: Response): Int {
+  return response.status
+}
+
+/// Fetch success is exactly a status in the range 200..299.
+export function toBool(of: Response): Bool {
+  return of.status >= 200 && of.status < 300
+}
+
+/// Body as text, already materialized by Fetch.
 export function text(response: Response): String {
   return response.body
-}
-
-// ── Private ────────────────────────────────────────────────────────────
-
-function responseFromWire(wire: WireResponse): Response {
-  return Response(
-    ok: wire.status >= 200 && wire.status < 300,
-    status: wire.status,
-    statusText: wire.statusText,
-    url: wire.url,
-    headers: dictFromRaw(raw: wire.headersRaw),
-    headersRaw: wire.headersRaw,
-    body: wire.body,
-  )
-}
-
-function rawFromDict(headers: Dict<String, String>): List<Header> {
-  return list.map(
-    over: dict.toList(dict: headers),
-    transform: (e: Entry<String, String>) => Header(name: e.key, value: e.value),
-  )
-}
-
-function dictFromRaw(raw: List<Header>): Dict<String, String> {
-  return foldRaw(raw: raw, into: dict.from(entries: []))
-}
-
-function foldRaw(raw: List<Header>, into: Dict<String, String>): Dict<String, String> {
-  return match raw {
-    [] => into,
-    [h, ...rest] => foldRaw(
-      raw: rest,
-      into: dict.insert(dict: into, key: h.name, value: h.value),
-    ),
-  }
 }
 
 function methodName(method: Method): String {

@@ -3,6 +3,6 @@ export function main(): Int {
     Ok(v) => v,
     Err(_) => 0,
   }
-  let a = inc(40)
-  return inc(a)
+  let a = inc(n: 40)
+  return inc(n: a)
 }

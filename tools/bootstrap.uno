@@ -4,13 +4,14 @@
 //   ./tools/bootstrap.uno
 //   ./tools/bootstrap.uno ./bin/uno
 //
-// Builds two isolated temporary stages. If they differ, builds one more and
-// requires stage2≡stage3. Runs gates, atomically promotes bin/uno, and cleans
-// successful stages. Failed stages remain under /tmp for diagnosis.
+// Builds two isolated durable stages. If they differ, builds one more and
+// requires stage2≡stage3. Runs gates and atomically promotes bin/uno. Source,
+// library and stages remain under ignored dist/ for evidence and recovery.
 
 import "uno:list"
 import "uno:string"
 import "posix:io"
+import "posix:path" as hostPath
 import "file:./lib.uno" as lib
 import { type Pred, Yes, No } from "file:./lib.uno"
 import "file:./gates.uno" as gates
@@ -27,54 +28,81 @@ export function bootstrapFromSeed(seed: String): Int {
   if (lib.ensureUno(bin: seed) != 0) {
     return 2
   } else {
-    let root = lib.tmpDir(prefix: "uno-bootstrap")
-    if (string.length(of: root) == 0) {
-      io.eprint(message: "error: cannot create temporary bootstrap directory")
+    if (lib.mkdirp(path: "dist") != 0) {
+      io.eprint(message: "error: cannot create durable bootstrap parent dist")
       return 2
+    }
+    return match hostPath.currentDirectory(unused: 0) {
+      Err(error) => { io.eprint(message: "error: cannot locate bootstrap checkout: " + error.message) produce 2 },
+      Ok(value) => bootstrapInDirectory(seed: seed, directory: hostPath.display(path: value)),
+    }
+  }
+}
+
+function bootstrapInDirectory(seed: String, directory: String): Int {
+  let root = lib.runStdoutBounded(
+    cmd: "mktemp", args: ["-d", directory + "/dist/uno-bootstrap.XXXXXX"], seconds: 10,
+  )
+  if (string.length(of: root) == 0) {
+    io.eprint(message: "error: cannot create durable bootstrap directory")
+    return 2
+  } else {
+    // Every generation compiles the same source spelling and library tree.
+    // A stage executable at root/stageN/main resolves root/lib, and the
+    // sibling root/src/version.uno identifies this as a source distribution.
+    let snapshot = lib.runExitBounded(
+      cmd: "cp",
+      args: ["-R", "src", "lib", root],
+      seconds: 30,
+    )
+    if (snapshot != 0) {
+      return bootstrapFailed(root: root, message: "source/library snapshot failed", code: snapshot)
+    }
+    let entry = root + "/src/main.uno"
+    let stage1 = root + "/stage1"
+    let stage2 = root + "/stage2"
+    let stage3 = root + "/stage3"
+    let c1 = buildStage(compiler: seed, entry: entry, output: stage1, label: "seed → stage1")
+    if (c1 != 0) {
+      return bootstrapFailed(root: root, message: "stage1 build failed", code: c1)
     } else {
-      let stage1 = root + "/stage1"
-      let stage2 = root + "/stage2"
-      let stage3 = root + "/stage3"
-      let c1 = buildStage(compiler: seed, output: stage1, label: "seed → stage1")
-      if (c1 != 0) {
-        return bootstrapFailed(root: root, message: "stage1 build failed", code: c1)
+      let c2 = buildStage(
+        compiler: stage1 + "/main",
+        entry: entry,
+        output: stage2,
+        label: "stage1 → stage2",
+      )
+      if (c2 != 0) {
+        return bootstrapFailed(root: root, message: "stage2 build failed", code: c2)
+      } else if (stagesEqual(left: stage1, right: stage2) == Yes) {
+        io.print(message: "    fixed-point stage1≡stage2 (IR + binary)")
+        return finishBootstrap(root: root, compiler: stage2 + "/main")
       } else {
-        let c2 = buildStage(
-          compiler: stage1 + "/main",
-          output: stage2,
-          label: "stage1 → stage2",
+        io.print(message: "    stage1 differs from stage2; verifying one more generation")
+        let c3 = buildStage(
+          compiler: stage2 + "/main",
+          entry: entry,
+          output: stage3,
+          label: "stage2 → stage3",
         )
-        if (c2 != 0) {
-          return bootstrapFailed(root: root, message: "stage2 build failed", code: c2)
-        } else if (stagesEqual(left: stage1, right: stage2) == Yes) {
-          io.print(message: "    fixed-point stage1≡stage2 (IR + binary)")
-          return finishBootstrap(root: root, compiler: stage2 + "/main")
-        } else {
-          io.print(message: "    stage1 differs from stage2; verifying one more generation")
-          let c3 = buildStage(
-            compiler: stage2 + "/main",
-            output: stage3,
-            label: "stage2 → stage3",
+        if (c3 != 0) {
+          return bootstrapFailed(root: root, message: "stage3 build failed", code: c3)
+        } else if (stagesEqual(left: stage2, right: stage3) == No) {
+          return bootstrapFailed(
+            root: root,
+            message: "stage2 and stage3 differ; compiler did not reach a fixed point",
+            code: 1,
           )
-          if (c3 != 0) {
-            return bootstrapFailed(root: root, message: "stage3 build failed", code: c3)
-          } else if (stagesEqual(left: stage2, right: stage3) == No) {
-            return bootstrapFailed(
-              root: root,
-              message: "stage2 and stage3 differ; compiler did not reach a fixed point",
-              code: 1,
-            )
-          } else {
-            io.print(message: "    fixed-point stage2≡stage3 (IR + binary)")
-            return finishBootstrap(root: root, compiler: stage3 + "/main")
-          }
+        } else {
+          io.print(message: "    fixed-point stage2≡stage3 (IR + binary)")
+          return finishBootstrap(root: root, compiler: stage3 + "/main")
         }
       }
     }
   }
 }
 
-function buildStage(compiler: String, output: String, label: String): Int {
+function buildStage(compiler: String, entry: String, output: String, label: String): Int {
   io.print(message: "==> " + label)
   let made = lib.mkdirp(path: output)
   if (made != 0) {
@@ -85,11 +113,13 @@ function buildStage(compiler: String, output: String, label: String): Int {
     let code = lib.runExitBounded(
       cmd: "/usr/bin/env",
       args: [
+        "-u",
+        "UNO_LIB",
         "UNO_MAX_HEAP_BYTES=402653184",
         "UNO_STACK_SIZE=67108864",
         compiler,
         "build",
-        "src/main.uno",
+        entry,
         "--out",
         output,
         "--target",
@@ -144,16 +174,10 @@ function finishBootstrap(root: String, compiler: String): Int {
     if (ready != 0 || copied != 0 || executable != 0) {
       return bootstrapFailed(root: root, message: "promotion to bin/uno failed", code: 2)
     } else {
-      let cleaned = lib.rmrf(path: root)
-      if (cleaned != 0) {
-        io.eprint(message: "error: promoted bin/uno but failed to clean " + root)
-        return 2
-      } else {
-        io.print(message: "==> adaptive bootstrap ok")
-        io.print(message: "    compiler: bin/uno")
-        io.print(message: "    temporary stages cleaned")
-        return 0
-      }
+      io.print(message: "==> adaptive bootstrap ok")
+      io.print(message: "    compiler: bin/uno")
+      io.print(message: "    validated source, library and stages retained: " + root)
+      return 0
     }
   }
 }

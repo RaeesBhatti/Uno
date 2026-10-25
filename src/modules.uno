@@ -2,13 +2,17 @@
 
 import "uno:list"
 import "uno:string"
+import "uno:bytes" as bytes
+import { type Bytes } from "uno:bytes"
 import "posix:io"
 import { Present, Missing } from "posix:fs"
 import "posix:env"
 import "posix:path" as hostPath
-import { type SystemError } from "posix:system"
+import { type SystemError, SystemError, Other } from "posix:system"
 import "file:./host_fs.uno" as hostFs
 import "file:./util.uno" as util
+import "file:./version.uno" as version
+import "file:./names.uno" as nameRoles
 import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./diag.uno" as diag
 import { type Diagnostic, type Span } from "file:./diag.uno"
@@ -25,6 +29,7 @@ import {
 } from "file:./check.uno"
 import "file:./ast.uno" as ast
 import {
+  type LabeledValue, LabeledValue,
   type Module,
   type Import,
   type ImportItem,
@@ -35,7 +40,7 @@ import {
   type TypeExpr,
   type ExternType,
   Param,
-  TENamed,
+  TENamed, TEHole,
   CtorNullary,
   CtorPayload,
   CtorShape,
@@ -55,11 +60,16 @@ import {
   DProof,
 } from "file:./ast.uno"
 
+export type WebImplementation =
+  | SourceImplementation
+  | CanonicalRuntime(path: String)
+  | OptimizedWebRuntime(path: String)
+
 export type LoadedModule = LoadedModule(
   path: String,
   source: String,
   module: Module,
-  emitSource: Pred,
+  webImplementation: WebImplementation,
 )
 
 export type LoadResult = LoadResult(
@@ -88,6 +98,8 @@ type ModuleCheckJob = ModuleCheckJob(
   externTypes: List<ImportedExternType>,
 )
 
+type ModuleGraphError = ModuleGraphError(message: String)
+
 type ModuleCheckOutcome =
   | ModuleChecked
   | ModuleRejected(report: String)
@@ -99,21 +111,106 @@ extern "rt:compiler/module_check" {
   function availableProcessors(unused: Int): Result<Int, Int>
   function run(
     jobs: List<ModuleCheckJob>,
-    operation: (ModuleCheckJob) => ModuleCheckOutcome,
+    operation: (job: ModuleCheckJob) => ModuleCheckOutcome,
     lanes: Int,
   ): Result<List<ModuleCheckOutcome>, Int>
 }
 
-/// Root-relative standard-library path. External projects set UNO_LIB to the
-/// compiler distribution's `lib` directory; repository builds use `lib`.
+// The compiler owns one validated library identity for its whole invocation,
+// including LSP requests and worker threads. The private host adapter runs
+// this Uno initializer once and returns the same immutable success/error each
+// time. User configuration failures reach the CLI before graph workers start.
+extern "rt:compiler/library_root" {
+  function snapshot(initialize: () => Result<String, SystemError>): Result<String, SystemError>
+}
+
+export function libraryRoot(): Result<String, SystemError> {
+  return snapshot(initialize: resolveLibraryRoot)
+}
+
+/// Distribution-relative standard-library and runtime path.
 export function libraryPath(relative: String): String {
-  return match env.get(name: "UNO_LIB") {
-    Some(root) => if (string.length(of: root) > 0) {
-      produce absoluteLibraryRoot(root: root) + "/" + relative
-    } else {
-      produce "lib/" + relative
+  return match libraryRoot() {
+    Ok(root) => root + "/" + relative,
+    Err(error) => panic("compiler library access before successful invocation validation: " + error.message),
+  }
+}
+
+function libraryRootError(message: String): SystemError {
+  return SystemError(
+    kind: Other,
+    operation: "compiler.libraryRoot",
+    subject: None,
+    code: None,
+    message: message,
+  )
+}
+
+function resolveLibraryRoot(): Result<String, SystemError> {
+  let executable = try match hostPath.executablePath() {
+    Ok(path) => Ok(hostPath.display(path: path)),
+    Err(error) => Err(libraryRootError(message: "cannot locate Uno executable: " + error.message)),
+  }
+  let bundledRoot = dirOf(path: dirOf(path: executable)) + "/lib"
+  let selected = match env.get(name: "UNO_LIB") {
+    Some(root) => root,
+    None => bundledRoot,
+  }
+  let validated = try match hostPath.fromString(value: selected) {
+    Ok(path) => Ok(path),
+    Err(error) => Err(libraryRootError(message: "invalid Uno library root (UNO_LIB): " + error.message)),
+  }
+  let root = try match hostPath.canonicalize(path: validated) {
+    Ok(path) => Ok(hostPath.display(path: path)),
+    Err(error) => Err(libraryRootError(message: "cannot resolve Uno library root " + selected + ": " + error.message)),
+  }
+  try requireLibraryFiles(root: root, files: [
+    "std/uno/list.uno",
+    "std/posix/startup.uno",
+    "runtime/uno_runtime.mjs",
+  ])
+  let marker = root + "/.uno-distribution-version"
+  try match hostFs.presence(file: marker) {
+    Err(error) => Err(libraryRootError(message: "cannot inspect Uno distribution marker " + marker + ": " + error.message)),
+    Ok(Present) => match hostFs.readText(file: marker, maximumBytes: 256) {
+      Err(error) => Err(libraryRootError(message: "cannot read Uno distribution marker " + marker + ": " + error.message)),
+      Ok(release) => if (release == version.release + "\n") {
+        produce Ok(void)
+      } else {
+        produce Err(libraryRootError(message: "Uno library version mismatch at " + marker + "; compiler requires " + version.release))
+      },
     },
-    None => "lib/" + relative,
+    Ok(Missing) => {
+      // Only an executable in a source checkout may use its unstamped lib.
+      // An installed bundle without its marker is an invalid distribution.
+      let expected = try match hostPath.fromString(value: bundledRoot) {
+        Ok(path) => match hostPath.canonicalize(path: path) {
+          Ok(path) => Ok(hostPath.display(path: path)),
+          Err(error) => Err(libraryRootError(message: "missing Uno distribution marker " + marker + ": " + error.message)),
+        },
+        Err(error) => Err(libraryRootError(message: "invalid Uno bundle location: " + error.message)),
+      }
+      produce if (root != expected) {
+        produce Err(libraryRootError(message: "missing Uno distribution marker " + marker + "; UNO_LIB must name a matching distribution"))
+      } else {
+        produce match hostFs.presence(file: root + "/../src/version.uno") {
+          Ok(Present) => Ok(void),
+          Ok(Missing) => Err(libraryRootError(message: "missing Uno distribution marker " + marker + "; source checkout metadata is absent")),
+          Err(error) => Err(libraryRootError(message: "cannot inspect Uno source checkout metadata: " + error.message)),
+        }
+      }
+    },
+  }
+  return Ok(root)
+}
+
+function requireLibraryFiles(root: String, files: List<String>): Result<void, SystemError> {
+  return match files {
+    [] => Ok(void),
+    [file, ...rest] => match hostFs.readText(file: root + "/" + file, maximumBytes: 4194304) {
+      Err(error) => Err(libraryRootError(message: "invalid Uno library tree " + root + "; required " + file + ": " + error.message)),
+      Ok(_) => requireLibraryFiles(root: root, files: rest),
+    },
   }
 }
 
@@ -136,16 +233,143 @@ export function canonicalRootPath(path: String): Result<String, SystemError> {
   }
 }
 
-/// File imports are resolved relative to their importing module. Preserve the
-/// caller-facing convenience of a relative UNO_LIB without letting that path
-/// be interpreted a second time relative to a standard-library source file.
-function absoluteLibraryRoot(root: String): String {
-  if (util.startsWith(s: root, prefix: "/") == Yes) {
-    return root
+/// Snapshot one source root for the complete web graph. Standard-library
+/// artifacts retain their package URLs and do not widen the user's root.
+export function webSourceRoot(
+  entryPath: String,
+  loaded: List<LoadedModule>,
+): Result<String, SystemError> {
+  return match canonicalRootPath(path: entryPath) {
+    Err(error) => Err(error),
+    Ok(entry) => match canonicalRootPath(path: libraryPath(relative: "std")) {
+      Err(error) => Err(error),
+      Ok(standardRoot) => webSourceRootGo(
+        loaded: loaded,
+        root: dirOf(path: entry),
+        standardRoot: standardRoot,
+      ),
+    },
   }
-  return match hostPath.currentDirectory(unused: 0) {
-    Err(_) => root,
-    Ok(directory) => hostPath.display(path: directory) + "/" + root,
+}
+
+function webSourceRootGo(
+  loaded: List<LoadedModule>,
+  root: String,
+  standardRoot: String,
+): Result<String, SystemError> {
+  return match loaded {
+    [] => Ok(root),
+    [module, ...rest] => match canonicalRootPath(path: module.path) {
+      Err(error) => Err(error),
+      Ok(path) => webSourceRootGo(
+        loaded: rest,
+        root: if (util.startsWith(s: path, prefix: standardRoot + "/") == Yes) {
+          produce root
+        } else {
+          produce webCommonDirectory(root: root, path: path)
+        },
+        standardRoot: standardRoot,
+      ),
+    },
+  }
+}
+
+function webCommonDirectory(root: String, path: String): String {
+  if (root == "" || root == "/") {
+    return "/"
+  } else if (util.startsWith(s: path, prefix: root + "/") == Yes) {
+    return root
+  } else {
+    return webCommonDirectory(root: dirOf(path: root), path: path)
+  }
+}
+
+/// The only owner of generated web artifact names. Import URLs and output
+/// files both consume this mapping. Every user module owns a directory so
+/// equally named relative extern shims remain local to their source module.
+export function webModulePath(
+  path: String,
+  entryPath: String,
+  sourceRoot: String,
+): Result<String, SystemError> {
+  return match canonicalRootPath(path: path) {
+    Err(error) => Err(error),
+    Ok(canonicalPath) => match canonicalRootPath(path: entryPath) {
+      Err(error) => Err(error),
+      Ok(entry) => if (canonicalPath == entry) {
+        produce Ok(pathStem(path: entry) + ".mjs")
+      } else {
+        produce match canonicalRootPath(path: libraryPath(relative: "std")) {
+          Err(error) => Err(error),
+          Ok(standardRoot) => if (
+            util.startsWith(s: canonicalPath, prefix: standardRoot + "/") == Yes
+          ) {
+            let relative = string.slice(
+              of: canonicalPath,
+              from: match string.length(of: standardRoot) + 1 {
+                Ok(value) => value,
+                Err(_) => panic("web standard root length overflow"),
+              },
+              to: match string.length(of: canonicalPath) - 4 {
+                Ok(value) => value,
+                Err(_) => panic("web standard source suffix invariant"),
+              },
+            )
+            produce Ok("std/" + relative + ".mjs")
+          } else {
+            let prefix = if (sourceRoot == "/") { produce "/" } else { produce sourceRoot + "/" }
+            let relative = string.slice(
+              of: canonicalPath,
+              from: string.length(of: prefix),
+              to: string.length(of: canonicalPath),
+            )
+            produce Ok("modules/" + webPortablePath(
+              encoded: bytes.fromUtf8(of: relative),
+              at: 0,
+              component: "p-",
+              acc: "",
+            ) + "/module.mjs")
+          },
+        }
+      },
+    },
+  }
+}
+
+// Lowercase ASCII and byte escapes are injective on case-insensitive filesystems
+// and URL-safe without percent decoding. p- starts a source component; c-
+// continues it, bounding every emitted component even for long UTF-8 names.
+function webPortablePath(encoded: Bytes, at: Int, component: String, acc: String): String {
+  if (at == bytes.length(of: encoded)) {
+    return acc + component
+  }
+  let byte = match bytes.readU8(of: encoded, at: at) {
+    Ok(value) => value,
+    Err(_) => panic("web module UTF-8 index invariant"),
+  }
+  let next = match at + 1 {
+    Ok(value) => value,
+    Err(_) => panic("web module path length overflow"),
+  }
+  if (byte == 47) {
+    return webPortablePath(encoded: encoded, at: next, component: "p-", acc: acc + component + "/")
+  }
+  let piece = if ((byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
+    || byte == 45 || byte == 95) {
+    produce match bytes.toUtf8(of: bytes.slice(of: encoded, from: at, to: next)) {
+      Some(value) => value,
+      None => panic("web module ASCII encoding invariant"),
+    }
+  } else {
+    let high = match byte / 16 { Ok(value) => value, Err(_) => panic("web module hex division invariant") }
+    let low = match byte % 16 { Ok(value) => value, Err(_) => panic("web module hex remainder invariant") }
+    let digits = "0123456789abcdef"
+    produce "~" + util.charAt(s: digits, i: high) + util.charAt(s: digits, i: low)
+  }
+  return if (string.length(of: component) > 120) {
+    produce webPortablePath(encoded: encoded, at: next, component: "c-" + piece, acc: acc + component + "/")
+  } else {
+    produce webPortablePath(encoded: encoded, at: next, component: component + piece, acc: acc)
   }
 }
 
@@ -172,18 +396,15 @@ function checkLoadedGraphIfClean(entryPath: String, loaded: LoadResult): LoadRes
 }
 
 function checkLoadedGraph(entryPath: String, loaded: LoadResult): LoadResult {
-  let jobs = moduleCheckJobs(
-    entryPath: entryPath,
-    pending: loaded.modules,
-    allModules: loaded.modules,
-    acc: [],
-  )
+  return match moduleCheckJobs(entryPath: entryPath, pending: loaded.modules, allModules: loaded.modules, acc: []) {
+    Err(error) => LoadResult(modules: loaded.modules, diagnostics: list.append(item: "error[E0502]: " + error.message, onto: loaded.diagnostics)),
+    Ok(jobs) => {
   let count = match list.length(of: jobs) {
     Ok(value) => value,
     Err(_) => panic("module check job count overflow"),
   }
   if (count < 2) {
-    return LoadResult(
+    produce LoadResult(
       modules: loaded.modules,
       diagnostics: appendModuleCheckDiagnostics(
         outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
@@ -191,7 +412,7 @@ function checkLoadedGraph(entryPath: String, loaded: LoadResult): LoadResult {
       ),
     )
   }
-  return match availableProcessors(unused: 0) {
+  produce match availableProcessors(unused: 0) {
     // The native boundary has already logged the actionable POSIX failure.
     // Checking remains correct with one caller lane when optional capacity is
     // unavailable.
@@ -236,63 +457,30 @@ function checkLoadedGraph(entryPath: String, loaded: LoadResult): LoadResult {
       }
     },
   }
-}
-
-function moduleCheckJobs(
-  entryPath: String,
-  pending: List<LoadedModule>,
-  allModules: List<LoadedModule>,
-  acc: List<ModuleCheckJob>,
-): List<ModuleCheckJob> {
-  return match pending {
-    [] => acc,
-    [loaded, ...rest] => {
-      let shouldCheck = if (loaded.emitSource == Yes || loaded.path == entryPath) {
-        produce depsAllExist(deps: fileDeps(
-          imports: loaded.module.imports,
-          fromPath: loaded.path,
-        ))
-      } else {
-        produce No
-      }
-      let next = match shouldCheck {
-        No => acc,
-        Yes => list.append(
-          item: ModuleCheckJob(
-            loaded: loaded,
-            functions: importedFunctionsFor(
-              imports: loaded.module.imports,
-              fromPath: loaded.path,
-              loaded: allModules,
-            ),
-            linearTypeNames: importedLinearNamesFor(
-              imports: loaded.module.imports,
-              fromPath: loaded.path,
-              loaded: allModules,
-            ),
-            subsets: importedSubsetsFor(
-              imports: loaded.module.imports,
-              fromPath: loaded.path,
-              loaded: allModules,
-            ),
-            externTypes: importedExternTypesFor(
-              imports: loaded.module.imports,
-              fromPath: loaded.path,
-              loaded: allModules,
-            ),
-          ),
-          onto: acc,
-        ),
-      }
-      produce moduleCheckJobs(
-        entryPath: entryPath,
-        pending: rest,
-        allModules: allModules,
-        acc: next,
-      )
     },
   }
 }
+
+function moduleCheckJobs(entryPath: String, pending: List<LoadedModule>, allModules: List<LoadedModule>, acc: List<ModuleCheckJob>): Result<List<ModuleCheckJob>, ModuleGraphError> {
+  return match pending {
+    [] => Ok(acc),
+    [loaded, ...rest] => {
+      let shouldCheck = loaded.path == entryPath || match loaded.webImplementation { CanonicalRuntime(_) => false, SourceImplementation | OptimizedWebRuntime(_) => true }
+      let next = if (shouldCheck) {
+        try requireCapturedImports(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules)
+        produce list.append(item: ModuleCheckJob(
+          loaded: loaded,
+          functions: importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules),
+          linearTypeNames: importedLinearNamesFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules),
+          subsets: importedSubsetsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules),
+          externTypes: importedExternTypesFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules),
+        ), onto: acc)
+      } else { produce acc }
+      produce moduleCheckJobs(entryPath: entryPath, pending: rest, allModules: allModules, acc: next)
+    },
+  }
+}
+
 
 function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
   let checked = check.checkModuleWithImports(
@@ -421,6 +609,29 @@ export function loadGraphWithOverlays(
     overlays: overlays,
     target: OverlaySourceGraph,
   )
+}
+
+/// Parse, without checking, the import graph of `entryPath`, resolving open
+/// editor buffers before consulting disk. The language server checks only the
+/// edited document, against interfaces from exactly this graph.
+///
+/// `preloaded` modules (standard-library modules parsed earlier in the same
+/// editor step) are reused instead of being read and parsed again.
+export function loadImportGraphWithOverlays(
+  entryPath: String,
+  overlays: List<SourceOverlay>,
+  preloaded: List<LoadedModule>,
+): LoadResult {
+  return match prepareOverlays(overlays: overlays, seen: [], acc: []) {
+    OverlaysRejected(message) => LoadResult(modules: [], diagnostics: [message]),
+    OverlaysPrepared(normalizedOverlays) => loadGo(
+      path: entryPath,
+      visiting: [],
+      loaded: preloaded,
+      diags: [],
+      overlays: normalizedOverlays,
+    ),
+  }
 }
 
 function loadCheckedGraphWithOverlays(
@@ -647,7 +858,6 @@ function loadGoAtPath(
               diags: diags,
               overlays: overlays,
             )
-            let ownsSource = sourceOwnsTargetImplementation(path: path)
             let nDecls = match list.length(of: parsed.module.decls) {
               Ok(v) => v,
               Err(_) => 0,
@@ -673,16 +883,20 @@ function loadGoAtPath(
                 onto: diags2,
               ),
             }
+            produce match selectWebImplementation(path: path) {
+              Err(error) => LoadResult(modules: afterDeps.modules, diagnostics: list.append(item: "error: web implementation selection for `" + path + "`: " + error.message, onto: diags3)),
+              Ok(implementation) => {
             let lm = LoadedModule(
               path: path,
               source: source,
               module: parsed.module,
-              emitSource: ownsSource,
+              webImplementation: implementation,
             )
             produce LoadResult(
               modules: list.append(item: lm, onto: afterDeps.modules),
               diagnostics: diags3,
-            )
+            )              },
+            }
           }
         }
       },
@@ -690,19 +904,18 @@ function loadGoAtPath(
   }
 }
 
-function depsAllExist(deps: List<String>): Pred {
-  return match deps {
-    [] => Yes,
-    [path, ...rest] => match hostFs.presence(file: path) {
-      Ok(Present) => depsAllExist(deps: rest),
-      Ok(Missing) => No,
-      Err(error) => {
-        io.eprint(message: "error: cannot inspect " + path + ": " + error.message)
-        produce No
-      },
+function requireCapturedImports(imports: List<Import>, fromPath: String, loaded: List<LoadedModule>): Result<void, ModuleGraphError> {
+  return match imports {
+    [] => Ok(void),
+    [item, ...rest] => match importedSourcePath(importPath: importPath(imp: item), fromPath: fromPath) {
+      None => requireCapturedImports(imports: rest, fromPath: fromPath, loaded: loaded),
+      Some(dependency) => if (alreadyLoaded(path: dependency, loaded: loaded) == Yes) {
+        produce requireCapturedImports(imports: rest, fromPath: fromPath, loaded: loaded)
+      } else { produce Err(ModuleGraphError(message: "captured module graph is missing `" + dependency + "` imported by `" + fromPath + "`")) },
     },
   }
 }
+
 
 function loadDeps(
   deps: List<String>,
@@ -963,7 +1176,7 @@ function importedSubsetsFromPath(
   return match loaded {
     [] => acc,
     [module, ...rest] => if (module.path == path) {
-      produce importedSubsetsFromDecls(decls: module.module.decls, acc: acc)
+      produce importedSubsetsFromDecls(decls: module.module.decls, moduleIdentity: path, acc: acc)
     } else {
       produce importedSubsetsFromPath(path: path, loaded: rest, acc: acc)
     },
@@ -972,6 +1185,7 @@ function importedSubsetsFromPath(
 
 function importedSubsetsFromDecls(
   decls: List<Decl>,
+  moduleIdentity: String,
   acc: List<ImportedSubset>,
 ): List<ImportedSubset> {
   return match decls {
@@ -987,12 +1201,12 @@ function importedSubsetsFromDecls(
           exported: true,
           span: _,
         ) => list.append(
-          item: ImportedSubset(name: name, constructors: constructors, parent: parent),
+          item: ImportedSubset(moduleIdentity: moduleIdentity, name: name, constructors: constructors, parent: parent),
           onto: acc,
         ),
         _ => acc,
       }
-      produce importedSubsetsFromDecls(decls: rest, acc: next)
+      produce importedSubsetsFromDecls(decls: rest, moduleIdentity: moduleIdentity, acc: next)
     },
   }
 }
@@ -1116,6 +1330,31 @@ function exportedLinearExternNames(
   }
 }
 
+/// One import edge: the resolved module path and the names through which code
+/// in the importer reaches it (its namespace alias and its operator-protocol
+/// alias). Web declaration selection follows only edges that reached code uses.
+export type ImportEdge = ImportEdge(path: String, names: List<String>)
+
+export function importEdges(imports: List<Import>, fromPath: String): List<ImportEdge> {
+  return match imports {
+    [] => [],
+    [imp, ...rest] => {
+      let path = importPath(imp: imp)
+      let protocolAlias = nameRoles.protocolModuleAlias(importPath: path)
+      let aliases = match imp {
+        ImpPlain(path: _, span: _) => [moduleAliasFromImportPath(path: path), protocolAlias],
+        ImpAlias(path: _, name: name, span: _) => [name, protocolAlias],
+        ImpNamed(path: _, items: _, span: _) => [protocolAlias],
+      }
+      let later = importEdges(imports: rest, fromPath: fromPath)
+      produce match importedSourcePath(importPath: path, fromPath: fromPath) {
+        None => later,
+        Some(resolved) => list.prepend(item: ImportEdge(path: resolved, names: aliases), onto: later),
+      }
+    },
+  }
+}
+
 function importedFunctions(
   imports: List<Import>,
   fromPath: String,
@@ -1126,16 +1365,18 @@ function importedFunctions(
     [] => acc,
     [imp, ...rest] => {
       let path = importPath(imp: imp)
+      let protocolAlias = nameRoles.protocolModuleAlias(importPath: path)
       let alias = match imp {
         ImpPlain(path: _, span: _) => moduleAliasFromImportPath(path: path),
         ImpAlias(path: _, name: name, span: _) => name,
-        ImpNamed(path: _, items: _, span: _) => protocolModuleAlias(importPath: path),
+        ImpNamed(path: _, items: _, span: _) => protocolAlias,
       }
       let next = match importedSourcePath(importPath: path, fromPath: fromPath) {
         None => acc,
         Some(resolved) => importedFunctionsFromPath(
           path: resolved,
           moduleAlias: alias,
+          protocolModuleAlias: protocolAlias,
           loaded: loaded,
           acc: acc,
         ),
@@ -1153,6 +1394,7 @@ function importedFunctions(
 function importedFunctionsFromPath(
   path: String,
   moduleAlias: String,
+  protocolModuleAlias: String,
   loaded: List<LoadedModule>,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
@@ -1162,6 +1404,7 @@ function importedFunctionsFromPath(
       produce importedFunctionsFromDecls(
         decls: module.module.decls,
         moduleAlias: moduleAlias,
+        protocolModuleAlias: protocolModuleAlias,
         moduleIdentity: path,
         acc: acc,
       )
@@ -1169,6 +1412,7 @@ function importedFunctionsFromPath(
       produce importedFunctionsFromPath(
         path: path,
         moduleAlias: moduleAlias,
+        protocolModuleAlias: protocolModuleAlias,
         loaded: rest,
         acc: acc,
       )
@@ -1179,6 +1423,7 @@ function importedFunctionsFromPath(
 function importedFunctionsFromDecls(
   decls: List<Decl>,
   moduleAlias: String,
+  protocolModuleAlias: String,
   moduleIdentity: String,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
@@ -1199,10 +1444,11 @@ function importedFunctionsFromDecls(
           produce list.append(
             item: ImportedFunction(
               moduleAlias: moduleAlias,
+              protocolModuleAlias: protocolModuleAlias,
               moduleIdentity: moduleIdentity,
               name: name,
               generics: generics,
-              params: params,
+              params: list.map(over: params, transform: (parameter: Param) => LabeledValue(label: Some(parameter.name), value: parameter.ty)),
               ret: ret,
               isConstructor: false,
               isValue: false,
@@ -1218,6 +1464,7 @@ function importedFunctionsFromDecls(
             Some(valueType) => list.append(
               item: ImportedFunction(
                 moduleAlias: moduleAlias,
+                protocolModuleAlias: protocolModuleAlias,
                 moduleIdentity: moduleIdentity,
                 name: name,
                 generics: [],
@@ -1229,7 +1476,18 @@ function importedFunctionsFromDecls(
               ),
               onto: acc,
             ),
-            None => acc,
+            None => list.append(item: ImportedFunction(
+              moduleAlias: moduleAlias,
+              protocolModuleAlias: protocolModuleAlias,
+              moduleIdentity: moduleIdentity,
+              name: name,
+              generics: [],
+              params: [],
+              ret: TEHole,
+              isConstructor: false,
+              isValue: true,
+              privateFields: [],
+            ), onto: acc),
           }
         } else {
           produce acc
@@ -1249,6 +1507,7 @@ function importedFunctionsFromDecls(
           generics: generics,
           linear: linear,
           moduleAlias: moduleAlias,
+          protocolModuleAlias: protocolModuleAlias,
           moduleIdentity: moduleIdentity,
           span: span,
           acc: acc,
@@ -1263,6 +1522,7 @@ function importedFunctionsFromDecls(
       produce importedFunctionsFromDecls(
         decls: rest,
         moduleAlias: moduleAlias,
+        protocolModuleAlias: protocolModuleAlias,
         moduleIdentity: moduleIdentity,
         acc: next,
       )
@@ -1276,6 +1536,7 @@ function importedCtorFunctions(
   generics: List<String>,
   linear: Bool,
   moduleAlias: String,
+  protocolModuleAlias: String,
   moduleIdentity: String,
   span: Span,
   acc: List<ImportedFunction>,
@@ -1286,6 +1547,7 @@ function importedCtorFunctions(
       let imported = match ctor {
         CtorNullary(name: name) => ImportedFunction(
           moduleAlias: moduleAlias,
+          protocolModuleAlias: protocolModuleAlias,
           moduleIdentity: moduleIdentity,
           name: name,
           generics: generics,
@@ -1301,10 +1563,11 @@ function importedCtorFunctions(
         ),
         CtorPayload(name: name, ty: ty) => ImportedFunction(
           moduleAlias: moduleAlias,
+          protocolModuleAlias: protocolModuleAlias,
           moduleIdentity: moduleIdentity,
           name: name,
           generics: generics,
-          params: [Param(name: "", ty: ty, span: span)],
+          params: [LabeledValue(label: None, value: ty)],
           ret: TENamed(
             name: typeName,
             args: genericTypeArguments(names: generics),
@@ -1316,10 +1579,11 @@ function importedCtorFunctions(
         ),
         CtorShape(name: name, fields: fields) => ImportedFunction(
           moduleAlias: moduleAlias,
+          protocolModuleAlias: protocolModuleAlias,
           moduleIdentity: moduleIdentity,
           name: name,
           generics: generics,
-          params: ctorFieldsToParams(fields: fields, span: span),
+          params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: field.ty)),
           ret: TENamed(
             name: typeName,
             args: genericTypeArguments(names: generics),
@@ -1336,6 +1600,7 @@ function importedCtorFunctions(
         generics: generics,
         linear: linear,
         moduleAlias: moduleAlias,
+        protocolModuleAlias: protocolModuleAlias,
         moduleIdentity: moduleIdentity,
         span: span,
         acc: list.append(item: imported, onto: acc),
@@ -1354,15 +1619,8 @@ function genericTypeArguments(names: List<String>): List<TypeExpr> {
   }
 }
 
-function ctorFieldsToParams(fields: List<CtorField>, span: Span): List<Param> {
-  return match fields {
-    [] => [],
-    [CtorField(name: name, ty: ty, isPrivate: _), ...rest] => list.prepend(
-      item: Param(name: name, ty: ty, span: span),
-      onto: ctorFieldsToParams(fields: rest, span: span),
-    ),
-  }
-}
+
+
 
 function privateCtorFieldNames(fields: List<CtorField>): List<String> {
   return match fields {
@@ -1393,9 +1651,8 @@ function moduleAliasFromImportPath(path: String): String {
   }
 }
 
-export function protocolModuleAlias(importPath: String): String {
-  return "__uno_protocol_home_" + moduleAliasFromImportPath(path: importPath)
-}
+
+
 
 function moduleAliasLastSep(path: String, i: Int, last: Int): Int {
   let n = string.length(of: path)
@@ -1487,7 +1744,7 @@ function fileDepsGo(
 /// the selected target, code generation. Runtime-backed modules still enter
 /// the graph so their exported overloads and protocols remain the single
 /// source of truth for checking and lowering.
-function standardSourcePath(importPath: String): Option<String> {
+function standardModulePath(importPath: String): Option<String> {
   let package = if (util.startsWith(s: importPath, prefix: "uno:") == Yes) {
     produce "uno"
   } else if (util.startsWith(s: importPath, prefix: "web:") == Yes) {
@@ -1507,52 +1764,58 @@ function standardSourcePath(importPath: String): Option<String> {
       to: string.length(of: importPath),
     )
     let sourcePath = libraryPath(relative: "std/" + package + "/" + name + ".uno")
-    return match hostFs.presence(file: sourcePath) {
-      Ok(Present) => Some(sourcePath),
-      Ok(Missing) => None,
-      Err(error) => {
-        io.eprint(message: "error: cannot inspect " + sourcePath + ": " + error.message)
-        produce None
-      },
-    }
+    return Some(sourcePath)
   }
 }
 
-/// A canonical runtime artifact owns target code generation. Its Uno source
-/// remains loaded as metadata, while source-only and `*.web.mjs` override
-/// modules emit their portable POSIX implementation.
-function sourceOwnsTargetImplementation(path: String): Pred {
+function standardSourcePath(importPath: String): Option<String> {
+  return match standardModulePath(importPath: importPath) {
+    None => None,
+    Some(sourcePath) => match hostFs.presence(file: sourcePath) {
+      Ok(Present) => Some(sourcePath),
+      Ok(Missing) => None,
+      Err(error) => { io.eprint(message: "error: cannot inspect " + sourcePath + ": " + error.message) produce None },
+    },
+  }
+}
+
+
+/// Name the runtime artifact whose inspection failed, not only the module.
+function runtimeInspectionError(relative: String, error: SystemError): SystemError {
+  return SystemError(
+    kind: error.kind,
+    operation: error.operation,
+    subject: Some(libraryPath(relative: relative)),
+    code: error.code,
+    message: "cannot inspect web runtime `" + libraryPath(relative: relative) + "`: " + error.message,
+  )
+}
+
+/// Select the web implementation once while capturing this source module.
+/// Native source ownership and source checking remain explicit in the variants.
+function selectWebImplementation(path: String): Result<WebImplementation, SystemError> {
   return match standardUnoSourceName(path: path) {
-    None => Yes,
+    None => Ok(SourceImplementation),
     Some(name) => {
-      let runtimePath = libraryPath(relative: "runtime/std/uno/" + name + ".mjs")
-      produce match hostFs.presence(file: runtimePath) {
-        Ok(Present) => No,
-        Ok(Missing) => Yes,
-        Err(error) => {
-          io.eprint(message: "error: cannot inspect " + runtimePath + ": " + error.message)
-          produce No
+      let canonical = "std/uno/" + name + ".mjs"
+      produce match hostFs.presence(file: libraryPath(relative: "runtime/" + canonical)) {
+        Err(error) => Err(runtimeInspectionError(relative: "runtime/" + canonical, error: error)),
+        Ok(Present) => Ok(CanonicalRuntime(path: canonical)),
+        Ok(Missing) => {
+          let optimized = "std/uno/" + name + ".web.mjs"
+          produce match hostFs.presence(file: libraryPath(relative: "runtime/" + optimized)) {
+            Err(error) => Err(runtimeInspectionError(relative: "runtime/" + optimized, error: error)),
+            Ok(Present) => Ok(OptimizedWebRuntime(path: optimized)),
+            Ok(Missing) => Ok(SourceImplementation),
+          }
         },
       }
     },
   }
 }
 
-/// A `uno:` web import selects this complete JavaScript module in preference
-/// to its Uno fallback. The emitter and proof checker share this exact
-/// artifact query; an inspection failure must not count as proof eligibility.
-export function webRuntimeReplacesSource(path: String): Result<Pred, SystemError> {
-  return match standardUnoSourceName(path: path) {
-    None => Ok(No),
-    Some(name) => match hostFs.presence(
-      file: libraryPath(relative: "runtime/std/uno/" + name + ".web.mjs"),
-    ) {
-      Ok(Present) => Ok(Yes),
-      Ok(Missing) => Ok(No),
-      Err(error) => Err(error),
-    },
-  }
-}
+
+
 
 function standardUnoSourceName(path: String): Option<String> {
   let unoSourceRoot = libraryPath(relative: "std/uno/")
@@ -1585,7 +1848,7 @@ function importedSourcePath(importPath: String, fromPath: String): Option<String
       produce None
     }
   } else {
-    return standardSourcePath(importPath: importPath)
+    return standardModulePath(importPath: importPath)
   }
 }
 
@@ -1754,5 +2017,20 @@ function mangleGo(rest: String, acc: String): String {
       produce "_"
     }
     return mangleGo(rest: more, acc: acc + piece)
+  }
+}
+
+/// Emission reads the already selected implementation, never live filesystem state.
+export function webImplementationFor(path: String, loaded: List<LoadedModule>): Result<WebImplementation, SystemError> {
+  let canonical = try canonicalRootPath(path: path)
+  return webImplementationAtPath(path: canonical, loaded: loaded)
+}
+function webImplementationAtPath(path: String, loaded: List<LoadedModule>): Result<WebImplementation, SystemError> {
+  return match loaded {
+    [] => Err(SystemError(kind: Other, operation: "modules.webImplementationFor", subject: Some(path), code: None, message: "checked module graph has no implementation snapshot for `" + path + "`")),
+    [module, ...rest] => {
+      let identity = try canonicalRootPath(path: module.path)
+      produce identity == path ? Ok(module.webImplementation) : webImplementationAtPath(path: path, loaded: rest)
+    },
   }
 }

@@ -1,0 +1,11 @@
+{
+  "name": "@uno-examples/commerce-parity",
+  "private": true,
+  "type": "module",
+  "description": "Parity tooling: drives the Uno port and the Next.js reference with the system Chromium.",
+  "dependencies": {
+    "pixelmatch": "7.1.0",
+    "playwright-core": "1.64.1",
+    "pngjs": "7.0.0"
+  }
+}

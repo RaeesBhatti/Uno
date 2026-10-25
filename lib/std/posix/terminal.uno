@@ -52,7 +52,7 @@ extern "<sys/ioctl.h>" for posix {
     end as releaseWindowSize(of: =WindowSizeStorage): void
   }
 
-  constant "TIOCSWINSZ" as setWindowSizeRequest: HostIoctlRequest
+  constant "(unsigned long)TIOCSWINSZ" as setWindowSizeRequest: HostIoctlRequest
 
   variadic function "ioctl" as hostResize(
     descriptor: RawDescriptor,

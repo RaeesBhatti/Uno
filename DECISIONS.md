@@ -1195,16 +1195,21 @@ application code. Genuinely unknown JSON trees use the separate closed ADT in
   `await` is JS `await` and yields the Result (R-M4-2). Foreign rejected
   promises are outside this contract (extern trust surface).
 
-- **R-ADT-SYMBOL (constructor tags are unique Symbols, 2026-07-29):** Multi-ctor
-  ADT values are frozen objects whose `tag` field is a **unique Symbol**, never
-  a string. Identity is `Symbol.for("uno.ctor." + name)` via
-  `lib/runtime/uno_runtime.mjs` (`ctorTag`, `nullaryCtor`, `payloadCtor`,
-  `shapeCtor`, prelude `Some`/`None`/`Ok`/`Err`). Match codegen compares
-  `scrut.tag === __uno.ctorTag("Name")`. Shims **must** import constructors /
-  helpers from the shared runtime — no hand-rolled `{ tag: "None" }` objects.
-  Single-ctor shapes remain tag-free records (unchanged). Wire edges that need
-  JSON (e.g. `web:app` state) use `toWire` / `fromWire` to lower/revive Symbol
-  tags as string names.
+- **R-ADT-SYMBOL (constructor identity is a private symbol slot, revised 2026-10-02):**
+  Multi-ctor ADT values are frozen objects whose constructor identity lives in
+  one symbol-keyed slot (`CTOR_IDENTITY`, value `Symbol.for("uno.ctor." + name)`)
+  owned by `lib/runtime/uno_runtime.mjs`. Every string-keyed own property is a
+  payload field, so a user field named `tag` is ordinary data. Constructors are
+  created only by `nullaryCtor` / `payloadCtor` / `shapeCtor` / prelude
+  `Some`/`None`/`Ok`/`Err`; shims must use them (no hand-rolled literals).
+  Match codegen uses `__uno.isCtor(scrut, "Name") && __uno.ctorHasArity(...)`
+  and `__uno.ctorArg`; `ctorName(value)` names a constructor value. `eq`
+  compares identity and fields. Single-ctor shapes remain tag-free records.
+  `structuralKey(value)` is a key-only identity token for host bookkeeping
+  (`ui.each` rows): equal under `eq` ⇔ equal key, independent of property
+  order, constructor/record/List/Bytes distinguished, illegal values rejected.
+  It has no inverse. `toWire`/`fromWire` are retired — constructors are never
+  revived from JSON, and persisted state goes through explicit Codecs.
 
 - **R-M6-2 (runtime path):** Source lives at `lib/runtime/` (next to `lib/std/`).
   `uno build` copies it to `<out>/runtime/`. Hand-written shims under `lib/std`
@@ -1408,7 +1413,7 @@ Removed from the language stdlib table and runtime:
 - nested `uno:web/…` (use scheme `web:` instead)
 
 `uno:*` is **portable** only (data, schema, codecs, log, fixed-width, …).
-Web capabilities use **`web:*`** (e.g. `web:crypto`, `web:ui`).
+Web capabilities use **`web:*`** (e.g. `web:crypto`, `packages/web/browser/ui.uno`).
 Node OS I/O uses **`nodejs:*`** (e.g. `nodejs:net`) or user **`extern`**.
 §17 showcase (`tests/fixtures/spec17.uno`) is pure portable std + schema/JSON codec.
 
@@ -1518,7 +1523,9 @@ Presence without pure-Bool APIs:
 | `specialScheme` / `pathSepChar` → `Option` | not pure Bool helpers |
 | Domain ADTs for multi-action branches | preferred over bare Bool |
 
-Runtime: nullary ADTs emit `{ tag: "Name" }`.
+Web runtime: nullary ADTs use private constructor identity, like payload and
+record constructors. Ordinary record fields named `tag` or `constructor` are
+data and cannot act as ADT discriminators (R-WEB-RUNTIME).
 
 ## R-FIXED-WIDTH — Language carriers `U8`…`I32` (2026-07-22)
 
@@ -2206,7 +2213,7 @@ if (c) { return A } else { let x = …; return x }  →  if (c) { return A }  ; 
 produce if (c) { produce A } else { produce B }  →  if (c) { produce A }  ;  produce B
 ```
 
-**Always-exits analysis** (single implementation in `ast`):
+**Always-exits analysis** (formatter block-item traversal):
 
 | Form | Always exits? |
 |------|----------------|
@@ -2218,7 +2225,7 @@ produce if (c) { produce A } else { produce B }  →  if (c) { produce A }  ;  p
 
 **Companion:** R-ALIGN-4 — `if` without `else` typechecks only when then is `Never`.
 
-**Not applied** in expression position (e.g. `let y = if … else …` stays one `if`).
+**Not applied** in expression position (e.g. `let y = if … else …` stays one value expression). The syntax formatter applies else elision only to bare `if` nodes visited as block items, and requires both branches to exit. It never emits a sibling statement while printing an expression operand.
 
 ### Blank line after early-exit incomplete `if` (2026-07-22)
 
@@ -2421,21 +2428,26 @@ n => {
 **Not** a substitute for statement `if`/`else` with multi-step arms; those still
 use braces + `produce`/`return` (R-PRODUCE / R-RETURN-REQUIRED).
 
-## R-JSX — JSX desugar to `web:ui` (2026-07-26)
+## R-JSX — JSX desugar to `packages/web/browser/ui.uno` (2026-07-26)
 
 JSX is sugar for calls; **no new runtime AST kinds**.
 
 | Surface | Desugars to |
 |---------|-------------|
 | `<div a="b">hi</div>` | `ui.el(…, children: [ui.text(of: "hi")])` |
-| `<p>Hello ${name}</p>` | free text + bare splice (String→Text at check) |
+| `<p>Hello ${ui.text(of: name)}</p>` | free text + explicitly typed node splice |
 | `<TodoItem title={t} />` | `todoItem(title: t)` — PascalCase → camelCase callee |
 | `<>…</>` | `ui.frag(children: […])` |
-| `${list.map(…)}` as sole child | used as the whole `children` list |
+| `${node}` child | checked by the imported binder's ordinary `node(of:)` signature |
 
 Rules:
 
-- Requires `import "web:ui"` (binder `ui`) and `Prop` in scope (`import { Prop } from "web:ui"`).
+- Requires an imported rendering module bound as `ui` and its `Prop` constructor
+  in scope. The portable implementation is `uno:html`; the optional browser
+  implementation is `packages/web/browser/ui.uno`, imported with a `file:` path
+  relative to the caller's source file.
+  Typed holes use the selected module's ordinary function signature, so browser
+  strings require `ui.text` and repeated children require `ui.each`.
 - **Free text** on tags (see **R-JSX-TEXT** / **R-JSX-EMBED**). Child injection is
   **`${expr}` only** — bare `{expr}` is not a child hole (attrs still use `attr={expr}`).
 - Attribute names may be hyphenated (`data-id`).
@@ -2445,7 +2457,7 @@ Rules:
 - Host tags are lowercase; components are PascalCase functions (camelCase after desugar).
 - Tree type is the declared ADT `VNode` (not an untagged ReactNode union).
 
-Companion package: `lib/std/ui.uno` (`el` / `text` / `frag` / `renderHtml` /
+Companion package: `packages/web/browser/ui.uno` (`el` / `text` / `frag` / `renderHtml` /
 `startApp`).
 
 **Formatter:** print reverses the desugar for `ui.el` / `ui.frag` / `ui.text`
@@ -2458,9 +2470,11 @@ calls that match the desugar shape are also printed as JSX (one style).
 **Document shell:** `<!DOCTYPE html>` is not an element — prefix it as a string
 and render the rest with JSX (`<html>…</html>`).
 
-**Children / text (R-JSX lift):** free-text string chunks become `ui.text` at
-desugar. `${expr}` holes stay bare: `String` → `Text` at check/codegen; `VNode`
-/ `List<VNode>` pass through.
+**Children / text:** free-text string chunks become `ui.text` at desugar.
+`${expr}` holes become `ui.node(of: expr)` and follow that imported function's
+ordinary type contract. The browser package requires `VNode`: use `ui.text`
+for strings and `ui.each` for repeated children. The compiler does not recognize
+framework aliases or insert conversions based on the hole's type.
 
 ## R-JSX-TEXT — free text on host tags (2026-07-27)
 
@@ -2472,19 +2486,19 @@ ordinary `Lt` tokens.
 
 ```uno
 <h1>Uno todos</h1>
-<p>Hello ${name}</p>
+<p>Hello ${ui.text(of: name)}</p>
 <li>
-  <span class="mark">${mark}</span>
-  <span class="title">${todo.title}</span>
+  <span class="mark">${ui.text(of: mark)}</span>
+  <span class="title">${ui.text(of: todo.title)}</span>
 </li>
-<ul>${list.map(over: items, transform: row)}</ul>
+<ul>${ui.each(over: items, render: row)}</ul>
 ```
 
 | Piece | Rule |
 |-------|------|
 | Free text | Until `</`, nested `<tag`, or `${` (bare `{` is literal text) |
 | Nested tags | `<` + name starts a nested element |
-| `${expr}` | **Only** child-injection form (String→Text or VNode; `List` is E0850) |
+| `${expr}` | **Only** child-injection form; checked through the imported `ui.node(of:)` signature |
 | `{expr}` | **Not** a child hole — use `${expr}`; attrs still use `attr={expr}` |
 | Escape | `\${` → literal `${` |
 | Whitespace | Pure-whitespace text nodes between tags are **dropped** (format-stable) |
@@ -2514,7 +2528,7 @@ if (a < b) boot(${rawJsStringLiteral(of: root)});
 | Escape | `\${` → literal `${` |
 | Strings/comments | String/comment-aware so `"</script>"` in quotes does not end the body |
 | Whitespace | **Kept** (unlike normal tags) |
-| Splice type | `String` → `Text`; use JS-string helpers for safe literals |
+| Splice type | Explicit `ui.text(of: ...)`; use JS-string helpers for safe literals |
 
 ### Shared machinery
 
@@ -2569,7 +2583,7 @@ assumed ASCII so header code points == octets).
 Use `string.utf8ByteLength` when setting `contentLength` on responses
 (`http.ok`, error bodies, …).
 
-## R-APP-RESUME — Resumable fullstack TEA (`web:app`) (2026-07-26)
+## R-APP-RESUME — Resumable fullstack TEA (`packages/web/browser/app.uno`) (2026-07-26)
 
 Generic app framework inspired by [Qwik](https://qwik.dev/) **resumability**,
 shaped by Uno laws (§9.2 no mutable Uno values; explicit boundaries).
@@ -2580,8 +2594,8 @@ shaped by Uno laws (§9.2 no mutable Uno values; explicit boundaries).
 |-------|------|
 | Pure TEA | `initial` / `update` / `view` / `decode` — no framework mutability |
 | Declarative events | `data-action` / `data-payload` (no handler closures to serialize) |
-| SSR mount | `app.ssrRoot` / `ssrState` / `ssrBoot` / `ssrMount` as **VNodes** — no document shell |
-| Client boot | `app.resume` → model from state blob (or `initial`); **skip first paint** when `data-uno-ssr="1"` and root has content |
+| SSR mount | `ssrRoot` / `ssrBoot` return **VNodes**; `ssrState` / `ssrMount` return `Result<VNode, EncodeError>` — no document shell |
+| Client boot | Required `Codec<String, Model>` restores state; **skip first paint** when `data-uno-ssr="1"` and root has content |
 | First interaction | `update` + paint; clear SSR marker |
 
 Unlike Qwik, we do **not** serialize fine-grained QRLs or lazy-load closures:
@@ -2596,14 +2610,16 @@ calls `ui.renderHtml` (DOCTYPE is the only string prefix; it is not an element).
 `ui.renderHtml` treats `script` / `style` as raw-text elements (breakout-escape
 only) so state JSON and boot JS round-trip. Tag/attr **names** are validated;
 escape failures panic (never emit unescaped input). Resume **skip-first-paint**
-only when the state blob decodes successfully — corrupt/missing state logs and
-repaints from `initial` (no model/DOM desync).
+only when the state blob decodes successfully. Corrupt or missing state logs and
+returns an explicit `DecodeError` before creating stores, attaching listeners, or
+changing SSR DOM. There is no initial-state fallback.
 
-### API (`lib/std/app.uno`)
+### API (`packages/web/browser/app.uno`)
 
-- `encodeState` / `decodeState` — JSON of Uno runtime shapes (trust surface)
-- `ssrRoot` / `ssrState` / `ssrBoot` / `ssrMount` — resume wire **VNodes**
-- `resume(root, stateElementId, initial, view, update, decode)` — client entry
+- `uno:codec` owns serialization; `uno:json` interprets canonical `uno:schema` descriptions
+- `ssrRoot` / `ssrBoot` — resume wire **VNodes**
+- `ssrState` / `ssrMount` — required model codec, explicit encoding result
+- `resume` / `resumeFineGrained` / `resumeManagedFineGrained` — required model codec, `Result<void, DecodeError>`
 - `stateElementId` — default id for the state blob (`"uno-state"`)
 
 `ui.startApp` remains CSR (always paints). Shim `skipFirstPaint` supports the
@@ -2611,8 +2627,10 @@ resume path.
 
 ### Example
 
-`examples/todo` — `boot` → `app.resume`; `renderSsr` is JSX `<html>…` around
-`app.ssrMount`.
+`examples/todo` — `boot` → `app.resumeFineGrained`; the server and browser
+share one codec. JSON uses an ordered todo list, validates identity invariants,
+and reconstructs the private `Dict` through public operations. `renderSsr`
+returns `Result<String, EncodeError>` for its JSX document.
 
 ## R-UI-APP — Elm-style browser apps (2026-07-26)
 
@@ -2647,7 +2665,7 @@ Companion: `int.fromString` for decoding integer payloads.
 
 ## R-UI-FINE — transactional signals + ordered Dict repetition (2026-08-04)
 
-`web:reactive` and `ui.startFineGrained` supersede full-root painting for new
+`packages/web/browser/reactive.uno` and `ui.startFineGrained` supersede full-root painting for new
 interactive applications. The original `startApp` remains for compatibility.
 
 | Layer | Invariant |
@@ -2661,7 +2679,8 @@ interactive applications. The original `startApp` remains for compatibility.
 | Resume | SSR DOM is structurally validated, subscribed, and retained in place |
 | Failure | Invalid state/DOM logs and rebuilds; it never claims a false resume |
 
-Dynamic `List` values are not valid JSX children (**E0850**). Positional lists
+Dynamic `List` values are not valid browser JSX children: the ordinary
+`ui.node(of: VNode)` type contract rejects them. Positional lists
 cannot encode stable row identity; permitting them would make an insertion or
 removal silently invalidate following DOM. Static JSX children and fragments
 remain structural. `list.map` remains a normal data operation, while repeated
@@ -2678,66 +2697,27 @@ mount/resume. Keyed rows invoke their renderer once when a key first appears;
 retained keys keep their elements, focus, selection, host state, and binding
 subscriptions across value changes and reordering.
 
-## R-FMT-DICT-FROM — `dict.from(entries: [Entry…])` → `{ … }` (2026-07-27)
+## R-FMT-DICT-FROM / R-FMT-PIPE-CHAIN — Preserve parsed calls (2026-10-02)
 
-The expanded form that dict literals desugar to prints back as sugar:
+The syntax formatter preserves `dict.from(entries: [Entry(...)])` and nested
+unary labeled calls as calls. It does not know whether a variable named `dict`
+is the `uno:dict` namespace, whether an `Entry` name resolves to the dictionary
+constructor, or whether an argument label matches the parameter selected by a
+pipeline. Guessing those identities can turn accepted source into rejected
+source, or remove invalid labels and make rejected source appear valid.
 
-```uno
-dict.from(entries: [
-  Entry(key: "Authorization", value: "Bearer " + token),
-  Entry(key: "Accept", value: "application/json"),
-])
-// →
-{
-  "Authorization": "Bearer " + token,
-  "Accept": "application/json",
-}
-```
+Dictionary literals already represented as `EDict` retain their literal
+surface. Explicit `|>` and `|?>` nodes retain their pipeline surface. Any future
+call-to-sugar rewrite requires resolved identity and a demonstrated equivalent
+argument protocol; the syntax formatter supplies neither.
 
-```uno
-dict.from(entries: [])
-// →
-{}
-```
-
-Rules:
-
-- Callee is `«var».from` (module alias for `uno:dict`, usually `dict`).
-- Exactly one labeled arg `entries:` whose value is a **list literal**.
-- Every list element is `Entry(key: …, value: …)` (both labels required; order free).
-- Empty list → `{}` (surface AST is empty **Record**; typed as Dict only with
-  expected/`Dict` annotation — same as written `{}`, R-DICT-LITERAL).
-- Non-empty → expression-key **DictLit** (`{ "k": v, … }`).
-- Flat when it fits the line budget; otherwise multi-line with trailing commas.
-- Comments inside the call span inhibit the rewrite.
-- Span-erased gate: both trees elide via `elide_dict_from_to_lit_in_module`.
-
-Typing follows **R-DICT-LITERAL**: untyped `{ "a": 1 }` is a **Record**; Dict
-needs an expected type or annotation (`let d: Dict<String, Int> = { "a": 1 }`).
-Prefer the sugar in typed positions (params, annotations, return checks).
-
-## R-FMT-PIPE-CHAIN — Nested unary labeled calls → `|>` (2026-07-26)
-
-Nested single-argument labeled calls rewrite to left-associative pipelines:
-
-```uno
-int.toString(of: string.length(of: html))
-// →
-html |> string.length |> int.toString
-```
-
-Rules:
-
-- Each link is a `Call` with **exactly one** labeled argument (no bare/spread).
-- Callee is a pipe-stage shape: `Var`, field chain (`m.f`), or `CtorName`.
-- **Depth ≥ 2** (single-arg calls stay labeled: `int.toString(of: n)`).
-- Stages print bare (no empty `()`): `string.length`, not `string.length()`.
-- Under binary/`+` etc., the invented pipeline is parenthesized.
-- Comments inside the call span inhibit the rewrite.
-- Span-erased gate: both trees elide via `elide_unary_of_chain_to_pipe_in_module`.
-
-Multi-arg calls (`string.slice(of: s, from: a, to: b)`) are not auto-piped
-from nesting alone (first-param subject still needs an explicit `|>`).
+Binary spelling, precedence and associativity have one authority in
+`src/operators.uno`, consumed by the parser and both ordinary and proof
+expression printers. Equality and ordering share the parser's binding power;
+coalescing is right-associative. A ternary in condition position is grouped,
+while its then and else operands use the parser's respective binding powers.
+Cooked template text is encoded for the template delimiter, including literal
+backslashes, backticks and dollars, before interpolation syntax is emitted.
 
 ## R-FMT-COND-ARM — Pure dual-`produce` conditionals → ternary (2026-07-24; extended 2026-07-26)
 
@@ -3147,3 +3127,369 @@ specifiers) · **E0419** linear value not consumed (dropped, `_`, live at
 `try`, shadowed, or discarded temporary) · **E0420** linear value used more
 than once · **E0421** linear type in unsupported position (v1), including
 `inspect` on a linear operand.
+
+## R-PUBLIC-COMPLETE-INTERFACE — declared module boundaries (2026-10-05)
+
+Every exported function declares complete parameter and return types. Every
+exported module-level `let` declares a complete value type, whether its value is
+a scalar, an aggregate or a callable. Every constructor declares complete
+payload or named field types, including private types and private fields. Every bodyless
+external function declares complete parameter and return types, regardless of
+whether the foreign binding is exported. Missing annotations and nested type
+holes produce **E0311** at checking. Missing extern annotations remain syntax
+errors (**E0011**) under the existing extern grammar. The
+existing recursive `completeTypeExpr` checker owns all these boundary checks.
+
+Private module bindings and local values without annotations retain inference. For example,
+`let answer = 7` remains valid when used; an export is written
+`export let answer: Int = 7`. Anonymous records retain their separate **E0632**
+public API seal; a record export without an annotation can violate both rules.
+
+The module loader derives imported interfaces from declarations before module
+batches are checked. Previously an unannotated noncallable export published
+`TEHole`, so an importer could return an integer export from a `String` function
+without a mismatch. Complete declared interfaces close that hole without a
+second graph-wide inference authority. An
+annotated import retains its declared type and must reject incompatible use.
+
+The same parser-accepted hole was possible inside exported constructor fields
+and extern signatures: `export type Packet = Packet(items: List<Option<()>>)`
+or `extern "./host.mjs" { function answer(seed: Int): Option<()> }` retained
+unknown types through the otherwise permissive `checkTypeExpr` path. The original
+empty-type grammar boundary now rejects bare `()` with **E0011**, while
+`() => ReturnType` remains valid. Thus successful function returns and lambda
+parameters contain `TEHole` only for omitted annotations, without an AST
+presence-bit migration. `checkTypeExpr` refuses unresolved holes in all explicit
+annotations and all constructor fields; the existing
+`checkExternFns` enforces it for every bodyless foreign function and the target
+extern operations that already share this signature checker. No body is present
+from which an external interface could be inferred.
+
+Nullary constructors have no field types to complete. Explicit `void`, declared
+generic parameter types and zero-parameter externs with known returns are
+complete interfaces. Every declared function parameter requires a complete
+type. Private functions with bodies, including Uno functions referenced by
+target `implements` blocks, may omit their return annotations only when the
+existing binding-time body synthesis publishes a return type without `THole`. A private
+return inferred from an unresolved `None`, empty list, partial result carrier
+or panic-only body therefore requires an explicit annotation (**E0311**).
+
+Declaration checking reads the same bound `TFun` return that callers receive.
+Re-synthesizing against the later complete module environment previously made a
+forward call appear inferred during checking while callers retained its original
+`THole` signature. An unresolved forward or recursive return now requires an
+explicit annotation. Complete inference using prior declarations remains valid;
+there is no retry or fixed-point inference pass. A conflicting noncallable
+binding produces an explicit declaration diagnostic instead of inventing a
+return type or panicking.
+
+Public omission checks report absent annotations; existing parameter and type
+checks report precise incomplete annotations. Extern signatures use those same
+parameter/type checks. An aggregate whose written type arguments contain a hole
+leaves that omission to recursive checking rather than also reporting it at
+the enclosing aggregate. Explicit lambda annotations and omitted contextual
+inputs likewise have one error owner.
+
+The single recursive `typeHasHole` predicate checks inferred return types and
+lambda inputs. Both ordinary expression checking and call-argument checking
+use the same `checkLambda` helper and existing `bindParamTysExpected` owner.
+An omitted lambda input needs a closed expected parameter type or an explicit
+annotation; a later invocation cannot provide its declaration interface.
+The expected return may remain open during generic body inference. Explicit
+local and private module annotations are checked rather than replacing known
+initializer types with holes. Bare or wrong-arity builtin aggregate annotations
+such as `List` are rejected when the existing type conversion produces a hole.
+
+This is a bounded closure of demonstrated `THole` erasure, not a claim of full
+Hindley-Milner inference or complete no-implicit-any correctness. Existing
+declared `TVar` semantics remain unchanged. Unresolved call-generic provenance,
+single-letter erased-generic behavior and user nominal generic arity require
+separate audits. No parallel inference pass or additional signature authority
+was introduced.
+
+This deliberately tightens the public API contract: older programs relying on
+inferred scalar or aggregate exports must add annotations, including public
+codec values using the existing `Codec<Wire, Value>` type. There is no primitive
+inference exception. The historical Rust
+`tests/check_basic.rs::simple_module_let_int_ok` assertion that
+`export let x = 1` succeeds needs migration to the current compiler contract;
+its old assertion is preserved rather than silently rewritten. Current source
+regressions require missing scalar/aggregate annotations and nested holes to
+fail, correctly annotated imported type mismatches to fail, and local/private
+inference to pass. `imported_inferred_value_member.uno` is replaced by the
+honestly named `imported_annotated_value_member.uno` positive fixture.
+
+## R-NATIVE-PROFILE — explicit native code-generation profile (2026-10-22)
+
+`uno build` and `uno run` accept `--native-profile release|fast`. `release`
+is clang `-O2` (unchanged output) and is the documented default, resolved once
+at the CLI edge; `fast` is `-O0` for iteration and tooling. The profile is a
+closed type (`NativeProfile`); a web build has no profile
+(`BuildArtifact = WebArtifact | NativeArtifact(profile)`), so
+`--target web --native-profile …` and unknown spellings are argument errors
+(exit 2) before any work. Every native build writes `uno-native.json` beside
+the binary with `format`, `binary`, `profile`, `optimization`, `target` and
+`units`, so a fast binary cannot be mistaken for a release artifact. The
+compiler's fixed point, release artifacts, benchmarks and stack- or
+scaling-sensitive tests keep the release profile; only tooling (the gate
+harness, `tools/*.uno` scripts) opts into `fast` at the call site. Self-tail
+calls remain `musttail` at every level, but `-O0` frames are larger, which is
+why stack-bound tests stay on release.
+
+## R-RUN-CACHE — `uno run` build ownership and link cache (2026-10-22)
+
+`uno run` builds in a private `work/run.XXXXXX` directory under the run-cache
+root and removes it before the program starts, on success and on every build
+failure; a failed removal is reported and exits 2. The program therefore runs
+with no build directory alive, so its exit status or signal cannot leak one.
+A run interrupted during the build (for example by SIGINT) leaves its work
+directory; every later `uno run` removes work directories older than two
+hours. Nothing is written to `/tmp`.
+
+The root is explicit: `--cache-dir DIR` (absolute), else
+`$XDG_CACHE_HOME/uno/run-v1`, else `$HOME/.cache/uno/run-v1`; with none of
+these, or a relative variable, `uno run` reports the missing location.
+
+The front end, emission and LLVM verification run every time; only the clang
+compile/link is reused. The key is the SHA-256 of a material text naming the
+cache format, profile, target triple, partition count, the clang and opt paths,
+the exact clang arguments (work directory normalized), and the SHA-256 of the
+emitted IR, the adapter C, every header `clang -M` reports for that adapter
+(system and local), and the opt and clang executables. Changing any source,
+library module, header, flag or tool therefore misses. The system C runtime
+objects and shared libraries the linker resolves are identified only through
+the clang executable and its arguments; replacing them in place is outside the
+key. Hashing uses the host SHA-256 tool (`/usr/bin/sha256sum`, `/bin/sha256sum`
+or `/usr/bin/shasum -a 256`); without one, `uno run` fails rather than run
+uncached.
+
+Entries are `entries/<key>.bin` plus `entries/<key>.sha256`. A binary is
+staged under `entries/staging.*`, hashed, and published by `mv` (rename), so
+concurrent writers never expose partial files. Before every use the binary is
+hashed again and compared with its recorded digest; a mismatch is reported,
+the entry removed and the program rebuilt, so a corrupted entry is never
+executed. At most 32 entries are retained; publishing evicts the least
+recently used (hits refresh the binary's modification time).
+
+## R-BRANCH-AGREEMENT — value branches without an expected type agree (2026-10-22)
+
+A `match`, `if`/`else` or ternary bound by an unannotated `let` (or `let`
+pattern) has no expected type, so its branches must produce the same type
+(**E0401** `branches of this value have different types`). Previously a
+disagreement synthesized an unknown type silently. Under R-FLOW-REFINE a
+scrutinee narrowed in a `Some`/`Ok`/`Err` arm is its payload, so
+`Some(old) => … produce best` where `best` is the narrowed scrutinee produced
+the payload while sibling branches produced the `Option`; lowering then
+projected the payload and the program failed with a runtime non-exhaustive
+match. The check recurses into nested value branches and blocks' produced
+values. `Never`/unknown branches, subset/parent pairs and integer literals
+against named integer types are compatible. Write `Some(old)` (or annotate the
+binding) to keep the source type.
+
+## R-CALL-VALUE — calling a non-callable value is rejected (2026-10-22)
+
+A call whose callee is a concrete non-function value (`Int`, `Bool`,
+`String`, `Float`, `List`, `Option`, `Result`, `AsyncResult`, records) is
+**E0401** `cannot call a value of type …`. Lexical shadowing is unchanged
+(R-NO-REBIND): a parameter or local named like a same-file function shadows
+it, so `plus(…)` inside `function bump(plus: Bool)` calls the `Bool`. Such
+calls previously type-checked silently and the emitters called the value.
+
+## R-OR-PATTERN binding check placement (2026-10-22)
+
+The parser expands `p | q => body` into adjacent arms, so the R-OR-PATTERN
+same-names rule is enforced there, before expansion: an alternative that does
+not bind exactly the names of the first is **E0401** (`or-pattern binding
+`x` is not bound by every alternative`). `_` binds nothing.
+
+## R-PUBLIC-COMPLETE-INTERFACE: omitted parameter annotations (2026-10-22)
+
+A declared-function, law or proof parameter written without `: Type` parses
+with a type hole and is rejected at checking with **E0311**, like every other
+missing interface annotation. Extern parameters keep their grammar (E0011).
+The formatter prints such a parameter without an annotation.
+
+## R-WEB-DEMAND — web declaration selection across modules (2026-10-22)
+
+Web emission selects reached declarations per module (bodies replaced by a
+web `implements` block are not reached). Exported functions seed that
+selection only in the entry module and in modules whose namespace (or
+operator-protocol alias) is used by reached code of an importer; importers are
+visited before the modules they import. A module used only from replaced
+POSIX fallback bodies (for example `crypto_provider` from `uno:crypto`) is
+emitted without its POSIX-only declarations, instead of rejecting the build.
+Runtime-implemented modules conservatively demand everything they import.
+
+## R-LSP-GRAPH — language-server diagnostics use the real import graph (2026-10-22)
+
+The language server checks the edited document against its file and library
+import graph, with every open buffer overriding disk (the same overlay loader
+as `uno check`). Previously only open documents supplied imports, so every
+unopened `file:` import and every library import reported missing members.
+Library modules are parsed once per server session and reused for later
+edits (installed distributions are immutable; restart the server after
+editing a source checkout's `lib/`).
+
+## R-FMT-TRIVIA — comments, literal spellings and EOF in `uno fmt` (2026-10-22)
+
+The formatter lays out the syntax tree, then aligns the significant tokens of
+source and output (newlines, commas and parentheses are layout). When they
+align, each line comment returns to its anchor: an end-of-line comment after
+its token with exactly one space, an own-line comment (or doc comment) on the
+line before its token with that line's indentation, payload bytes unchanged.
+Integer, float and template tokens keep their source spelling (R-M3-9),
+including raw template carriers the tree prints as strings. If the token
+streams differ (a formatter rewrite) and the file has comments, or a comment's
+anchor is not at a line boundary in the new layout, the source text is kept.
+EOF follows R-M3-3 in every case. `uno fmt` also warns when `try` does not
+terminate its binding (spec §7.2); warnings never change the exit status.
+
+## R-CALL-LABELS — every written call is labeled, function values included (2026-10-22)
+
+User decision (Q1, 2026-10-22): "Labels, always. It doesn't matter for compiled
+code. But the written code should have labels." Spec §5.2 is rewritten from
+"labels live on declarations, not in types" to "labels are the call protocol of
+every function". A function type names its parameters (`(item: T) => U`) and
+every call of a function value — a lambda, a function-typed parameter or record
+field, a declared function or shape constructor used as a value — follows §5.1
+(labels or puns, any written order normalized to the type's declaration order,
+effects in written order). Sub-decisions:
+
+- **Labels are not type identity.** `(item: Int) => Int` and `(value: Int) => Int`
+  unify; codegen passes arguments by position, so no runtime changes.
+- **Static type decides the labels.** A call uses the labels of the callee's
+  static type. A lambda checked against an expected function type may name its
+  own parameters differently; no label compatibility is checked (the old §5.2
+  bullet survives in this form).
+- **Unlabeled function types remain types.** `(Int) => Int` still parses and
+  unifies, but calling a value of such a type with arguments is E0711 ("function
+  value of type `(Int) => Int` has no parameter labels to call it with").
+  A `let` with an unlabeled annotation takes the labels of the lambda or declared
+  function it binds; a labeled annotation keeps its own.
+- **Positional by construction.** Direct payload-constructor calls (`Some(x)`)
+  and the `schema.shape({ … })` intrinsic (§17) stay positional. A payload
+  constructor used as a value has an unlabeled type; wrap it or bind it under a
+  labeled annotation to call it.
+- Extern declarations' function-typed parameters are labeled like any other for
+  consistency, though only the runtime calls them.
+
+Regression fixtures: `src/corpus/check/fail/call_label_function_parameter.uno`,
+`call_label_function_parameter_wrong.uno`, `call_label_lambda_unlabeled.uno`,
+`src/corpus/check/pass/call_label_function_value.uno`, and
+`tests/binder-and-call-label-rules.mjs` (through the production `uno check`), and
+the labeled `src/corpus/closures` and `src/corpus/llvm_equiv` programs, which
+run natively.
+
+## R-BINDER-MODULE — no binder shadows an imported module alias (2026-10-22)
+
+Spec §4.1 already requires that "no binder may bind a name currently bound to an
+imported module", so a dotted head is classifiable by scope alone. The checker
+did not enforce it: a parameter named like a module alias made the checker
+resolve `alias.f(…)` as the module call while native code performed a field
+lookup and closure call on the value (queue R9, abort 134). Every binder kind —
+function and lambda parameters, `let`, `let` patterns, `match` pattern binders —
+is now E0422 "binding `x` shadows the imported module `path`". One fixture per
+binder kind: `src/corpus/check/fail/module_alias_shadow_{parameter,let,let_pattern,match_pattern,lambda}.uno`.
+`lib/` and `src/` were renamed to comply (for example `names` → `nameRoles` in
+the compiler).
+
+## R-URL-NETWORK-PATH — `url.parseRequestTarget` keeps rejecting `//` targets (2026-10-22)
+
+User decision (queue R8): origin-form request targets that begin with `//` (or
+`/\`) are network-path references that read as an authority, so
+`url.parseRequestTarget` rejects them as an open-redirect / authority-confusion
+guard and servers answer 400. No change; ports that previously normalized such
+paths document the 400 as a deliberate deviation.
+
+## R-SOURCE-CACHE — skip the native front end for unchanged source graphs (2026-10-22)
+
+`run` and native `build` share a source-graph manifest in front of R-RUN-CACHE.
+Web builds retain their existing path. The request identity includes the source
+spelling, working directory (relative imports and clang's `-I .`), native
+profile, resolved target triple, available processor count (backend partition
+capacity), compiler executable bytes, exact opt/clang
+paths and bytes, canonical library root, and a sorted inventory and SHA-256 of
+every file under that root. The latter identifies the library distribution,
+including additions/removals and runtime-presence choices; it deliberately
+invalidates more broadly than just imported library modules.
+
+A successful build records path/content hashes for every loaded source module,
+including implicit POSIX startup and library imports, plus every header/extern
+adapter dependency reported by clang `-M` (system headers included). Emitted IR,
+generated adapter C, executable, object artifacts and `uno-native.json` are
+retained and individually hashed. Native build hits restore those artifacts to
+`--out`; run hits execute the existing verified link-cache binary. LLVM opt,
+parsing, module loading, checking and emission are absent on hits. Clang is
+invoked only for dependency preprocessing on a hit, to detect new shadowing
+headers in include search paths, not for compilation or linking.
+
+Imports name explicit paths/schemes. Editing an entry or an already loaded
+import changes a recorded digest, so it forces resolution and checking again.
+An unrelated user source cannot change resolution while those import lines
+remain unchanged. Standard-module existence/runtime-selection probes are
+covered by the entire library inventory; C include resolution is checked again
+with the cached adapter. This also covers negative dependencies (adding a
+previously absent library runtime or a header earlier on an include path).
+Recorded source hashes come from the actual loaded source snapshots and are
+compared with disk before publication; an edit during compilation prevents
+source-manifest publication. Compiler/library identities are also rechecked.
+
+Manifest schema: checksum-sealed `uno-source-cache-v1` header, immutable
+artifact-generation path, link-binary path, SHA-256 input records, a required
+`--artifacts--` separator, and SHA-256 artifact records. The decoder checks the
+seal, record syntax, generation containment, artifact digests, source digests,
+header resolution and restored artifacts before returning a hit. An unreadable
+or corrupt manifest/artifact is reported on stderr and rebuilt; ordinary source
+content changes are normal misses. SHA-256 records reject path spellings with
+newlines, carriage returns or backslashes rather than guess escaped records.
+
+A generation is built in a private `work/run.*` directory and renamed under
+`entries/` only when complete. A separately staged manifest is renamed last;
+readers always see one complete generation. Concurrent writers may publish
+different complete generations for a request. Graph generations and linked
+binaries share the existing aggregate limit of 32 retained entries and LRU
+cleanup. Eviction removes a manifest only if it still names the generation
+being evicted. Interrupted staging uses the existing two-hour work cleanup.
+Cache failures are diagnosed; a successful compilation remains usable if
+publishing its optional source manifest fails.
+
+Environment audit (`rg 'env.get' src/`, including inherited clang inputs):
+
+- `UNO_LIB`: included with unset/set distinction, canonical root and complete
+  library inventory. `UNO_OPT_BIN`, `UNO_CLANG_BIN`: included with unset/set
+  distinction, resolved executable paths and executable hashes.
+- `UNO_TARGET_TRIPLE`: included with unset/set distinction and resolved triple;
+  unsupported values fail target validation before cache lookup.
+- `HOME`: included because compiler drivers may find user configuration there.
+  `XDG_CACHE_HOME`: excluded; it selects the explicit cache root, not compiler
+  configuration. `XDG_CONFIG_HOME`, `CLANG_CONFIG_FILE_USER_DIR`,
+  `CLANG_CONFIG_FILE_SYSTEM_DIR`, `CLANG_NO_DEFAULT_CONFIG`, `CCC_ADD_ARGS`:
+  included for driver configuration and inherited option selection.
+  `DEVELOPER_DIR`: included for Apple toolchain selection.
+  `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`: included for inherited tool loading.
+- `PATH`: included because host tools and clang subprocesses inherit it.
+- `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`: included
+  because clang's preprocessor inherits header search paths.
+- `LIBRARY_PATH`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`: included because compiler
+  drivers inherit library/subprogram search paths.
+- `SDKROOT`, `MACOSX_DEPLOYMENT_TARGET`, `IPHONEOS_DEPLOYMENT_TARGET`: included
+  for SDK/deployment selection on Apple targets.
+- `CCC_OVERRIDE_OPTIONS`: included because clang can alter driver arguments.
+- `SOURCE_DATE_EPOCH`, `ZERO_AR_DATE`: included for tool reproducibility inputs.
+- `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`: included
+  because they affect the loaded toolchain and its subprocesses.
+- `LANG`, `LC_ALL`, `LC_CTYPE`: included for inherited sorting, character and
+  tool locale behavior. `TMPDIR`: included for driver temporary-file behavior.
+- `UNO_MAX_HEAP_BYTES`, `UNO_STACK_SIZE`: excluded. The compiler emits runtime
+  getenv calls for these; their values govern each process's resource budget,
+  not the bytes emitted. No legacy `ONO_*` variables are read by the compiler.
+- Environment reads in `src/corpus/` belong to compiled test programs, not
+  compiler configuration. Program argv and environment remain live at execution
+  and are never replayed from the cache.
+
+Both source and link keys use the same compilation-environment material so a
+source miss cannot subsequently reuse a binary linked under different driver
+environment settings. As with R-RUN-CACHE, replacement of system linker startup
+objects/shared libraries in place is outside the identity contract; replacing
+an arbitrary tool wrapper's external script dependencies is likewise outside
+executable-content identity. Tool wrappers used by tests exec the real tools.

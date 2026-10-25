@@ -180,7 +180,6 @@ extern "<sys/socket.h>" for posix {
   constant "SO_ERROR" as socketErrorOption: HostInt
   constant "IPPROTO_IPV6" as ipv6Protocol: HostInt
   constant "IPV6_V6ONLY" as ipv6OnlyOption: HostInt
-  constant "MSG_NOSIGNAL" as noSignalFlag: HostInt
   constant "(socklen_t)sizeof(int)" as socketOptionBytes: HostSocketLength
   constant "(socklen_t)sizeof(struct sockaddr_in)" as ipv4AddressBytes: HostSocketLength
   constant "(socklen_t)sizeof(struct sockaddr_in6)" as ipv6AddressBytes: HostSocketLength
@@ -253,7 +252,6 @@ extern "<fcntl.h>" for posix {
   constant "F_GETFL" as getStatusFlags: HostInt
   constant "F_SETFL" as setStatusFlags: HostInt
   constant "O_NONBLOCK" as nonblockingFlag: HostInt
-  constant "F_SETNOSIGPIPE" as setNoSigpipe: HostInt
 
   variadic function "fcntl" as getFlags(
     descriptor: RawDescriptor,
@@ -904,7 +902,7 @@ export function accept(reactor: =Kernel, listener: KernelListener): =KernelAccep
       produce if (accepted == invalidDescriptor) {
         produce KernelAcceptFailed(reactor: next, code: code)
       } else {
-        let configured = configure(descriptor: accepted, suppressSigpipe: true)
+        let configured = configure(descriptor: accepted)
         produce if (match configured {
           HostConfigured => false,
           HostConfigurationFailed(_) => true,
@@ -1224,11 +1222,13 @@ function writeInterrupted(
   socket: Bool,
 ): Int {
   let result = if (socket) {
+    // Startup ignores SIGPIPE for all managed writers, including ordinary
+    // pipes and inherited stdio; socket sends need no separate signal flag.
     produce hostSend(
       descriptor: descriptor,
       contents: *contents,
       length: HostSize(value: length),
-      flags: noSignalFlag,
+      flags: HostInt(value: 0),
     ).value
   } else {
     produce hostWrite(
@@ -1438,7 +1438,7 @@ export function adoptRead(
       code: invalidArgument.value,
     )
   }
-  let configured = configure(descriptor: descriptor, suppressSigpipe: false)
+  let configured = configure(descriptor: descriptor)
   if (match configured { HostConfigured => false, HostConfigurationFailed(_) => true }) {
     let code = match configured {
       HostConfigured => invalidArgument.value,
@@ -1484,7 +1484,7 @@ export function adoptWrite(
       code: invalidArgument.value,
     )
   }
-  let configured = configure(descriptor: descriptor, suppressSigpipe: true)
+  let configured = configure(descriptor: descriptor)
   if (match configured { HostConfigured => false, HostConfigurationFailed(_) => true }) {
     let code = match configured {
       HostConfigured => invalidArgument.value,
@@ -1807,7 +1807,6 @@ function slotIndex(
 
 function configure(
   descriptor: RawDescriptor,
-  suppressSigpipe: Bool,
 ): HostConfiguration {
   let descriptorFlags = getFlags(descriptor: descriptor, command: getDescriptorFlags).value
   let descriptorFlagsCode = hostErrno.value
@@ -1843,20 +1842,7 @@ function configure(
   if (nonblockingStatus < 0) {
     return HostConfigurationFailed(code: nonblockingCode)
   }
-  if (!suppressSigpipe) {
-    return HostConfigured
-  }
-  let sigpipeStatus = setFlags(
-    descriptor: descriptor,
-    command: setNoSigpipe,
-    flags: HostInt(value: 1),
-  ).value
-  let sigpipeCode = hostErrno.value
-  return if (sigpipeStatus < 0) {
-    produce HostConfigurationFailed(code: sigpipeCode)
-  } else {
-    produce HostConfigured
-  }
+  return HostConfigured
 }
 
 function resolve(host: String, port: Int, passive: Bool): =ResolveStep {
@@ -2018,7 +2004,7 @@ function openConnectionCandidate(
       lastError: code,
     )
   }
-  let configured = configure(descriptor: descriptor, suppressSigpipe: true)
+  let configured = configure(descriptor: descriptor)
   if (match configured { HostConfigured => false, HostConfigurationFailed(_) => true }) {
     let code = match configured {
       HostConfigured => invalidArgument.value,
@@ -2081,7 +2067,7 @@ function configureListener(
   descriptor: RawDescriptor,
   family: Int,
 ): HostConfiguration {
-  return match configure(descriptor: descriptor, suppressSigpipe: true) {
+  return match configure(descriptor: descriptor) {
     HostConfigurationFailed(code) => HostConfigurationFailed(code: code),
     HostConfigured => match setIntegerSocketOption(
       descriptor: descriptor,

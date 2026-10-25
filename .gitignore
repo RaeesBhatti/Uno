@@ -1,5 +1,8 @@
 target/
 
+# Optional development tool dependencies
+packages/dev/node_modules/
+
 # Tree-sitter / Zed packaging
 tree-sitter-uno/node_modules/
 tree-sitter-uno/build/
@@ -8,11 +11,13 @@ zed-extension/extension.wasm
 zed-extension/grammars/
 
 # Local junk
+__pycache__/
 libtest_vis.rlib
 output.json
 
 # Local compiler/build output
 dist/
+.uno/html-efficiency/
 
 # Editor / OS
 .DS_Store
@@ -20,3 +25,6 @@ dist/
 *.swp
 .idea/
 .vscode/
+
+# Local reference checkouts and scratch artifacts
+.context/

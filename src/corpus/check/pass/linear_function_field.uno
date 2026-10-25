@@ -1,6 +1,6 @@
 // Function values are unrestricted even when their signature consumes a resource.
 type =File = File(fd: Int)
-type Consumer = Consumer(run: (=File) => Int)
+type Consumer = Consumer(run: (file: =File) => Int)
 
 function main(consumer: Consumer): Int {
   consumer

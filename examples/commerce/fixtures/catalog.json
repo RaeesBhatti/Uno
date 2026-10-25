@@ -1,0 +1,2042 @@
+{
+  "$schema": "./catalog.schema.json",
+  "formatVersion": 1,
+  "currencyCode": "USD",
+  "products": [
+    {
+      "id": "gid://acme/Product/acme-circles-t-shirt",
+      "handle": "acme-circles-t-shirt",
+      "title": "Acme Circles T-Shirt",
+      "description": "A soft, midweight cotton tee with a stacked circles print across the chest. Pre-shrunk, side-seamed and cut for an easy everyday fit.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-circles-t-shirt-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White",
+            "Blue"
+          ]
+        },
+        {
+          "id": "gid://acme/ProductOption/acme-circles-t-shirt-size",
+          "name": "Size",
+          "values": [
+            "XS",
+            "S",
+            "M",
+            "L",
+            "XL",
+            "XXL"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-black-xs",
+          "optionValues": [
+            "Black",
+            "XS"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-black-s",
+          "optionValues": [
+            "Black",
+            "S"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-black-m",
+          "optionValues": [
+            "Black",
+            "M"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-black-l",
+          "optionValues": [
+            "Black",
+            "L"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-black-xl",
+          "optionValues": [
+            "Black",
+            "XL"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-black-xxl",
+          "optionValues": [
+            "Black",
+            "XXL"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-white-xs",
+          "optionValues": [
+            "White",
+            "XS"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-white-s",
+          "optionValues": [
+            "White",
+            "S"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-white-m",
+          "optionValues": [
+            "White",
+            "M"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-white-l",
+          "optionValues": [
+            "White",
+            "L"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-white-xl",
+          "optionValues": [
+            "White",
+            "XL"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-white-xxl",
+          "optionValues": [
+            "White",
+            "XXL"
+          ],
+          "priceCents": 2000,
+          "availableForSale": false
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-blue-xs",
+          "optionValues": [
+            "Blue",
+            "XS"
+          ],
+          "priceCents": 2000,
+          "availableForSale": false
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-blue-s",
+          "optionValues": [
+            "Blue",
+            "S"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-blue-m",
+          "optionValues": [
+            "Blue",
+            "M"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-blue-l",
+          "optionValues": [
+            "Blue",
+            "L"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-blue-xl",
+          "optionValues": [
+            "Blue",
+            "XL"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-circles-t-shirt-blue-xxl",
+          "optionValues": [
+            "Blue",
+            "XXL"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-circles-t-shirt-black.png",
+          "altText": "Acme Circles T-Shirt in black, front view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-circles-t-shirt-white.png",
+          "altText": "Acme Circles T-Shirt in white, front view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-circles-t-shirt-blue.png",
+          "altText": "Acme Circles T-Shirt in blue, front view",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Circles T-Shirt",
+        "description": "A soft, midweight cotton tee with a stacked circles print across the chest. Pre-shrunk, side-seamed and cut for an easy everyday fit."
+      },
+      "tags": [
+        "apparel",
+        "shirts",
+        "t-shirts",
+        "cotton"
+      ],
+      "bestSellingRank": 1,
+      "createdAt": "2023-08-02T16:12:40Z",
+      "updatedAt": "2025-03-11T09:30:00Z",
+      "relatedProducts": [
+        "acme-prism-t-shirt",
+        "acme-hoodie",
+        "acme-drawstring-bag",
+        "acme-baby-cap",
+        "acme-cup",
+        "acme-sample-tee"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-drawstring-bag",
+      "handle": "acme-drawstring-bag",
+      "title": "Acme Drawstring Bag",
+      "description": "A lightweight drawstring bag in durable woven polyester with reinforced corners and braided cords. Big enough for a towel, a water bottle and a change of clothes.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-drawstring-bag-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-drawstring-bag-black",
+          "optionValues": [
+            "Black"
+          ],
+          "priceCents": 1200,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-drawstring-bag-white",
+          "optionValues": [
+            "White"
+          ],
+          "priceCents": 1200,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-drawstring-bag-black.png",
+          "altText": "Acme Drawstring Bag in black",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-drawstring-bag-white.png",
+          "altText": "Acme Drawstring Bag in white",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Drawstring Bag",
+        "description": "A lightweight drawstring bag in durable woven polyester with reinforced corners and braided cords. Big enough for a towel, a water bottle and a change of clothes."
+      },
+      "tags": [
+        "accessories",
+        "bags"
+      ],
+      "bestSellingRank": 4,
+      "createdAt": "2023-08-02T16:20:11Z",
+      "updatedAt": "2025-02-20T14:05:00Z",
+      "relatedProducts": [
+        "acme-geo-tote",
+        "acme-cup",
+        "acme-circles-t-shirt",
+        "acme-webcam-cover"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-cup",
+      "handle": "acme-cup",
+      "title": "Acme Cup",
+      "description": "A double-walled stainless steel cup with a press-fit lid. Keeps drinks cold for twelve hours and hot for six.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-cup-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-cup-black",
+          "optionValues": [
+            "Black"
+          ],
+          "priceCents": 1500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-cup-white",
+          "optionValues": [
+            "White"
+          ],
+          "priceCents": 1500,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-cup-black.png",
+          "altText": "Acme Cup in black with lid",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-cup-white.png",
+          "altText": "Acme Cup in white with lid",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Cup",
+        "description": "A double-walled stainless steel cup with a press-fit lid. Keeps drinks cold for twelve hours and hot for six."
+      },
+      "tags": [
+        "drinkware",
+        "kitchen"
+      ],
+      "bestSellingRank": 3,
+      "createdAt": "2023-08-03T10:01:55Z",
+      "updatedAt": "2025-01-15T08:45:00Z",
+      "relatedProducts": [
+        "acme-mug",
+        "acme-pet-bowl",
+        "acme-drawstring-bag",
+        "acme-keyboard"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-mug",
+      "handle": "acme-mug",
+      "title": "Acme Mug",
+      "description": "A 12 oz glazed ceramic mug with the Acme mark fired on. Dishwasher and microwave safe.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-mug-title",
+          "name": "Title",
+          "values": [
+            "Default Title"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-mug",
+          "optionValues": [
+            "Default Title"
+          ],
+          "priceCents": 1500,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-mug-front.png",
+          "altText": "Acme Mug, front view showing the logo",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-mug-side.png",
+          "altText": "Acme Mug, side view showing the handle",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Mug",
+        "description": "A 12 oz glazed ceramic mug with the Acme mark fired on. Dishwasher and microwave safe."
+      },
+      "tags": [
+        "drinkware",
+        "kitchen"
+      ],
+      "bestSellingRank": 6,
+      "createdAt": "2023-08-03T10:09:12Z",
+      "updatedAt": "2025-01-15T08:45:00Z",
+      "relatedProducts": [
+        "acme-cup",
+        "acme-sticker",
+        "acme-keyboard"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-hoodie",
+      "handle": "acme-hoodie",
+      "title": "Acme Hoodie",
+      "description": "A heavyweight fleece pullover with a lined hood, ribbed cuffs and a kangaroo pocket. Brushed inside for warmth without bulk.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-hoodie-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White"
+          ]
+        },
+        {
+          "id": "gid://acme/ProductOption/acme-hoodie-size",
+          "name": "Size",
+          "values": [
+            "S",
+            "M",
+            "L",
+            "XL",
+            "XXL"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-black-s",
+          "optionValues": [
+            "Black",
+            "S"
+          ],
+          "priceCents": 5000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-black-m",
+          "optionValues": [
+            "Black",
+            "M"
+          ],
+          "priceCents": 5000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-black-l",
+          "optionValues": [
+            "Black",
+            "L"
+          ],
+          "priceCents": 5000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-black-xl",
+          "optionValues": [
+            "Black",
+            "XL"
+          ],
+          "priceCents": 5000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-black-xxl",
+          "optionValues": [
+            "Black",
+            "XXL"
+          ],
+          "priceCents": 5500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-white-s",
+          "optionValues": [
+            "White",
+            "S"
+          ],
+          "priceCents": 5000,
+          "availableForSale": false
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-white-m",
+          "optionValues": [
+            "White",
+            "M"
+          ],
+          "priceCents": 5000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-white-l",
+          "optionValues": [
+            "White",
+            "L"
+          ],
+          "priceCents": 5000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-white-xl",
+          "optionValues": [
+            "White",
+            "XL"
+          ],
+          "priceCents": 5000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-hoodie-white-xxl",
+          "optionValues": [
+            "White",
+            "XXL"
+          ],
+          "priceCents": 5500,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-hoodie-black.png",
+          "altText": "Acme Hoodie in black, front view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-hoodie-white.png",
+          "altText": "Acme Hoodie in white, front view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-hoodie-black-back.png",
+          "altText": "Acme Hoodie in black, back view",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Hoodie",
+        "description": "A heavyweight fleece pullover with a lined hood, ribbed cuffs and a kangaroo pocket. Brushed inside for warmth without bulk."
+      },
+      "tags": [
+        "apparel",
+        "hoodies",
+        "sweatshirts"
+      ],
+      "bestSellingRank": 2,
+      "createdAt": "2023-09-14T12:30:00Z",
+      "updatedAt": "2025-04-02T11:00:00Z",
+      "relatedProducts": [
+        "acme-bomber-jacket",
+        "acme-circles-t-shirt",
+        "acme-prism-t-shirt",
+        "acme-baby-onesie"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-baby-onesie",
+      "handle": "acme-baby-onesie",
+      "title": "Acme Baby Onesie",
+      "description": "A snap-bottom baby bodysuit in breathable combed cotton with envelope shoulders for easy changes.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-baby-onesie-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White"
+          ]
+        },
+        {
+          "id": "gid://acme/ProductOption/acme-baby-onesie-size",
+          "name": "Size",
+          "values": [
+            "0-3M",
+            "3-6M",
+            "6-12M"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-baby-onesie-black-0-3m",
+          "optionValues": [
+            "Black",
+            "0-3M"
+          ],
+          "priceCents": 1000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-baby-onesie-black-3-6m",
+          "optionValues": [
+            "Black",
+            "3-6M"
+          ],
+          "priceCents": 1000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-baby-onesie-black-6-12m",
+          "optionValues": [
+            "Black",
+            "6-12M"
+          ],
+          "priceCents": 1000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-baby-onesie-white-0-3m",
+          "optionValues": [
+            "White",
+            "0-3M"
+          ],
+          "priceCents": 1000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-baby-onesie-white-3-6m",
+          "optionValues": [
+            "White",
+            "3-6M"
+          ],
+          "priceCents": 1000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-baby-onesie-white-6-12m",
+          "optionValues": [
+            "White",
+            "6-12M"
+          ],
+          "priceCents": 1000,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-baby-onesie-black.png",
+          "altText": "Acme Baby Onesie in black",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-baby-onesie-white.png",
+          "altText": "Acme Baby Onesie in white",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Baby Onesie",
+        "description": "A snap-bottom baby bodysuit in breathable combed cotton with envelope shoulders for easy changes."
+      },
+      "tags": [
+        "apparel",
+        "kids",
+        "baby"
+      ],
+      "bestSellingRank": 9,
+      "createdAt": "2023-10-05T09:15:00Z",
+      "updatedAt": "2024-11-28T16:20:00Z",
+      "relatedProducts": [
+        "acme-baby-cap",
+        "acme-dog-sweater",
+        "acme-hoodie"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-baby-cap",
+      "handle": "acme-baby-cap",
+      "title": "Acme Baby Cap",
+      "description": "A six-panel cap for little heads with a soft brim and an adjustable strap.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-baby-cap-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-baby-cap-black",
+          "optionValues": [
+            "Black"
+          ],
+          "priceCents": 1000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-baby-cap-white",
+          "optionValues": [
+            "White"
+          ],
+          "priceCents": 1000,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-baby-cap-black.png",
+          "altText": "Acme Baby Cap in black",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-baby-cap-white.png",
+          "altText": "Acme Baby Cap in white",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Baby Cap",
+        "description": "A six-panel cap for little heads with a soft brim and an adjustable strap."
+      },
+      "tags": [
+        "accessories",
+        "headwear",
+        "kids",
+        "baby"
+      ],
+      "bestSellingRank": 10,
+      "createdAt": "2023-10-05T09:20:00Z",
+      "updatedAt": "2024-11-28T16:20:00Z",
+      "relatedProducts": [
+        "acme-baby-onesie",
+        "acme-cowboy-hat",
+        "acme-circles-t-shirt"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-slip-on-shoes",
+      "handle": "acme-slip-on-shoes",
+      "title": "Acme Slip-On Shoes",
+      "description": "Canvas slip-ons with a padded collar, elastic side gores and a vulcanized rubber sole.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-slip-on-shoes-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White"
+          ]
+        },
+        {
+          "id": "gid://acme/ProductOption/acme-slip-on-shoes-size",
+          "name": "Size",
+          "values": [
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "12"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-black-7",
+          "optionValues": [
+            "Black",
+            "7"
+          ],
+          "priceCents": 4500,
+          "availableForSale": false
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-black-8",
+          "optionValues": [
+            "Black",
+            "8"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-black-9",
+          "optionValues": [
+            "Black",
+            "9"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-black-10",
+          "optionValues": [
+            "Black",
+            "10"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-black-11",
+          "optionValues": [
+            "Black",
+            "11"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-black-12",
+          "optionValues": [
+            "Black",
+            "12"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-white-7",
+          "optionValues": [
+            "White",
+            "7"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-white-8",
+          "optionValues": [
+            "White",
+            "8"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-white-9",
+          "optionValues": [
+            "White",
+            "9"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-white-10",
+          "optionValues": [
+            "White",
+            "10"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-white-11",
+          "optionValues": [
+            "White",
+            "11"
+          ],
+          "priceCents": 4500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-slip-on-shoes-white-12",
+          "optionValues": [
+            "White",
+            "12"
+          ],
+          "priceCents": 4500,
+          "availableForSale": false
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-slip-on-shoes-black.png",
+          "altText": "Acme Slip-On Shoes in black, side view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-slip-on-shoes-white.png",
+          "altText": "Acme Slip-On Shoes in white, side view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-slip-on-shoes-black-pair.png",
+          "altText": "A pair of black Acme Slip-On Shoes",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Slip-On Shoes",
+        "description": "Canvas slip-ons with a padded collar, elastic side gores and a vulcanized rubber sole."
+      },
+      "tags": [
+        "apparel",
+        "footwear",
+        "shoes"
+      ],
+      "bestSellingRank": 7,
+      "createdAt": "2024-02-12T13:00:00Z",
+      "updatedAt": "2025-03-30T10:10:00Z",
+      "relatedProducts": [
+        "acme-hoodie",
+        "acme-bomber-jacket",
+        "acme-cowboy-hat"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-keyboard",
+      "handle": "acme-keyboard",
+      "title": "Acme Keyboard",
+      "description": "A compact 75 percent mechanical keyboard with hot-swappable switches, a gasket-mounted plate and PBT keycaps.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-keyboard-title",
+          "name": "Title",
+          "values": [
+            "Default Title"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-keyboard",
+          "optionValues": [
+            "Default Title"
+          ],
+          "priceCents": 15000,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-keyboard-top.png",
+          "altText": "Acme Keyboard, top-down view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-keyboard-angle.png",
+          "altText": "Acme Keyboard, angled view",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Keyboard",
+        "description": "A compact 75 percent mechanical keyboard with hot-swappable switches, a gasket-mounted plate and PBT keycaps."
+      },
+      "tags": [
+        "electronics",
+        "computer accessories"
+      ],
+      "bestSellingRank": 5,
+      "createdAt": "2024-05-20T15:45:00Z",
+      "updatedAt": "2025-05-01T09:00:00Z",
+      "relatedProducts": [
+        "acme-webcam-cover",
+        "acme-wireless-earbuds",
+        "acme-mug",
+        "acme-sticker"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-prism-t-shirt",
+      "handle": "acme-prism-t-shirt",
+      "title": "Acme Prism T-Shirt",
+      "description": "A white cotton tee with a prism refraction print on the front and a small mark below the back collar.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-prism-t-shirt-size",
+          "name": "Size",
+          "values": [
+            "S",
+            "M",
+            "L",
+            "XL"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-prism-t-shirt-s",
+          "optionValues": [
+            "S"
+          ],
+          "priceCents": 2500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-prism-t-shirt-m",
+          "optionValues": [
+            "M"
+          ],
+          "priceCents": 2500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-prism-t-shirt-l",
+          "optionValues": [
+            "L"
+          ],
+          "priceCents": 2500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-prism-t-shirt-xl",
+          "optionValues": [
+            "XL"
+          ],
+          "priceCents": 2500,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-prism-t-shirt-front.png",
+          "altText": "Acme Prism T-Shirt, front view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-prism-t-shirt-back.png",
+          "altText": "Acme Prism T-Shirt, back view",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Prism T-Shirt",
+        "description": "A white cotton tee with a prism refraction print on the front and a small mark below the back collar."
+      },
+      "tags": [
+        "apparel",
+        "shirts",
+        "t-shirts",
+        "cotton"
+      ],
+      "bestSellingRank": 8,
+      "createdAt": "2024-06-03T08:00:00Z",
+      "updatedAt": "2025-02-14T12:00:00Z",
+      "relatedProducts": [
+        "acme-circles-t-shirt",
+        "acme-rainbow-sticker",
+        "acme-hoodie"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-sticker",
+      "handle": "acme-sticker",
+      "title": "Acme Sticker",
+      "description": "A die-cut vinyl sticker of the Acme mark. Weatherproof, scratch-resistant and three inches across.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-sticker-title",
+          "name": "Title",
+          "values": [
+            "Default Title"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-sticker",
+          "optionValues": [
+            "Default Title"
+          ],
+          "priceCents": 400,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-sticker.png",
+          "altText": "Acme Sticker, die-cut logo",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Sticker",
+        "description": "A die-cut vinyl sticker of the Acme mark. Weatherproof, scratch-resistant and three inches across."
+      },
+      "tags": [
+        "accessories",
+        "stickers"
+      ],
+      "bestSellingRank": 11,
+      "createdAt": "2023-08-04T11:00:00Z",
+      "updatedAt": "2024-09-09T09:09:00Z",
+      "relatedProducts": [
+        "acme-rainbow-sticker",
+        "acme-keyboard",
+        "acme-webcam-cover"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-rainbow-sticker",
+      "handle": "acme-rainbow-sticker",
+      "title": "Acme Rainbow Sticker",
+      "description": "The Acme mark in a full-spectrum gradient, printed on holographic-free matte vinyl.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-rainbow-sticker-title",
+          "name": "Title",
+          "values": [
+            "Default Title"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-rainbow-sticker",
+          "optionValues": [
+            "Default Title"
+          ],
+          "priceCents": 400,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-rainbow-sticker.png",
+          "altText": "Acme Rainbow Sticker, die-cut gradient logo",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Rainbow Sticker",
+        "description": "The Acme mark in a full-spectrum gradient, printed on holographic-free matte vinyl."
+      },
+      "tags": [
+        "accessories",
+        "stickers"
+      ],
+      "bestSellingRank": 12,
+      "createdAt": "2024-06-03T08:30:00Z",
+      "updatedAt": "2024-09-09T09:09:00Z",
+      "relatedProducts": [
+        "acme-sticker",
+        "acme-prism-t-shirt",
+        "acme-mug"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-webcam-cover",
+      "handle": "acme-webcam-cover",
+      "title": "Acme Webcam Cover",
+      "description": "An ultra-thin sliding cover that sticks to the bezel of a laptop or monitor. Sold in packs of three.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-webcam-cover-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-webcam-cover-black",
+          "optionValues": [
+            "Black"
+          ],
+          "priceCents": 900,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-webcam-cover-white",
+          "optionValues": [
+            "White"
+          ],
+          "priceCents": 900,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-webcam-cover-black.png",
+          "altText": "Acme Webcam Cover in black",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-webcam-cover-white.png",
+          "altText": "Acme Webcam Cover in white",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Webcam Cover",
+        "description": "An ultra-thin sliding cover that sticks to the bezel of a laptop or monitor. Sold in packs of three."
+      },
+      "tags": [
+        "accessories",
+        "electronics",
+        "computer accessories"
+      ],
+      "bestSellingRank": 13,
+      "createdAt": "2024-07-18T10:00:00Z",
+      "updatedAt": "2025-01-05T10:00:00Z",
+      "relatedProducts": [
+        "acme-keyboard",
+        "acme-wireless-earbuds",
+        "acme-sticker"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-cowboy-hat",
+      "handle": "acme-cowboy-hat",
+      "title": "Acme Cowboy Hat",
+      "description": "A wool felt cattleman hat with a pinched crown, a leather sweatband and a tonal grosgrain band.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-cowboy-hat-size",
+          "name": "Size",
+          "values": [
+            "S/M",
+            "L/XL"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-cowboy-hat-s-m",
+          "optionValues": [
+            "S/M"
+          ],
+          "priceCents": 6000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-cowboy-hat-l-xl",
+          "optionValues": [
+            "L/XL"
+          ],
+          "priceCents": 6000,
+          "availableForSale": false
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-cowboy-hat-front.png",
+          "altText": "Acme Cowboy Hat, front view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-cowboy-hat-side.png",
+          "altText": "Acme Cowboy Hat, side view",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Cowboy Hat",
+        "description": "A wool felt cattleman hat with a pinched crown, a leather sweatband and a tonal grosgrain band."
+      },
+      "tags": [
+        "accessories",
+        "headwear",
+        "hats"
+      ],
+      "bestSellingRank": 14,
+      "createdAt": "2024-09-01T17:00:00Z",
+      "updatedAt": "2025-04-20T17:00:00Z",
+      "relatedProducts": [
+        "acme-baby-cap",
+        "acme-bomber-jacket",
+        "acme-slip-on-shoes"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-dog-sweater",
+      "handle": "acme-dog-sweater",
+      "title": "Acme Dog Sweater",
+      "description": "A ribbed acrylic-knit sweater for dogs with a turtleneck collar and leg openings that stay put on walks.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-dog-sweater-size",
+          "name": "Size",
+          "values": [
+            "S",
+            "M",
+            "L"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-dog-sweater-s",
+          "optionValues": [
+            "S"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-dog-sweater-m",
+          "optionValues": [
+            "M"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-dog-sweater-l",
+          "optionValues": [
+            "L"
+          ],
+          "priceCents": 2000,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-dog-sweater-front.png",
+          "altText": "Acme Dog Sweater, front view",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-dog-sweater-flat.png",
+          "altText": "Acme Dog Sweater laid flat",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Dog Sweater",
+        "description": "A ribbed acrylic-knit sweater for dogs with a turtleneck collar and leg openings that stay put on walks."
+      },
+      "tags": [
+        "pets",
+        "apparel",
+        "dogs"
+      ],
+      "bestSellingRank": 15,
+      "createdAt": "2024-10-10T10:10:00Z",
+      "updatedAt": "2025-01-20T10:10:00Z",
+      "relatedProducts": [
+        "acme-pet-bowl",
+        "acme-baby-onesie",
+        "acme-hoodie"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-pet-bowl",
+      "handle": "acme-pet-bowl",
+      "title": "Acme Pet Bowl",
+      "description": "A brushed stainless steel bowl with a non-slip silicone base. Holds four cups of food or water.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-pet-bowl-title",
+          "name": "Title",
+          "values": [
+            "Default Title"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-pet-bowl",
+          "optionValues": [
+            "Default Title"
+          ],
+          "priceCents": 1800,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-pet-bowl.png",
+          "altText": "Acme Pet Bowl",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Pet Bowl",
+        "description": "A brushed stainless steel bowl with a non-slip silicone base. Holds four cups of food or water."
+      },
+      "tags": [
+        "pets",
+        "kitchen"
+      ],
+      "bestSellingRank": 16,
+      "createdAt": "2024-10-10T10:20:00Z",
+      "updatedAt": "2025-01-20T10:10:00Z",
+      "relatedProducts": [
+        "acme-dog-sweater",
+        "acme-cup",
+        "acme-mug"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-bomber-jacket",
+      "handle": "acme-bomber-jacket",
+      "title": "Acme Bomber Jacket",
+      "description": "A water-resistant nylon bomber with a quilted lining, ribbed collar and cuffs, and a two-way front zip.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-bomber-jacket-color",
+          "name": "Color",
+          "values": [
+            "Olive",
+            "Black"
+          ]
+        },
+        {
+          "id": "gid://acme/ProductOption/acme-bomber-jacket-size",
+          "name": "Size",
+          "values": [
+            "S",
+            "M",
+            "L",
+            "XL"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-bomber-jacket-olive-s",
+          "optionValues": [
+            "Olive",
+            "S"
+          ],
+          "priceCents": 9500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-bomber-jacket-olive-m",
+          "optionValues": [
+            "Olive",
+            "M"
+          ],
+          "priceCents": 9500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-bomber-jacket-olive-l",
+          "optionValues": [
+            "Olive",
+            "L"
+          ],
+          "priceCents": 9500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-bomber-jacket-olive-xl",
+          "optionValues": [
+            "Olive",
+            "XL"
+          ],
+          "priceCents": 9500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-bomber-jacket-black-s",
+          "optionValues": [
+            "Black",
+            "S"
+          ],
+          "priceCents": 9500,
+          "availableForSale": false
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-bomber-jacket-black-m",
+          "optionValues": [
+            "Black",
+            "M"
+          ],
+          "priceCents": 9500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-bomber-jacket-black-l",
+          "optionValues": [
+            "Black",
+            "L"
+          ],
+          "priceCents": 9500,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-bomber-jacket-black-xl",
+          "optionValues": [
+            "Black",
+            "XL"
+          ],
+          "priceCents": 9500,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-bomber-jacket-olive.png",
+          "altText": "Acme Bomber Jacket in olive",
+          "width": 1600,
+          "height": 2000
+        },
+        {
+          "file": "acme-bomber-jacket-black.png",
+          "altText": "Acme Bomber Jacket in black",
+          "width": 1600,
+          "height": 2000
+        }
+      ],
+      "seo": {
+        "title": "Acme Bomber Jacket",
+        "description": "A water-resistant nylon bomber with a quilted lining, ribbed collar and cuffs, and a two-way front zip."
+      },
+      "tags": [
+        "apparel",
+        "jackets",
+        "outerwear"
+      ],
+      "bestSellingRank": 17,
+      "createdAt": "2025-01-08T09:00:00Z",
+      "updatedAt": "2025-05-12T09:00:00Z",
+      "relatedProducts": [
+        "acme-hoodie",
+        "acme-cowboy-hat",
+        "acme-slip-on-shoes",
+        "acme-circles-t-shirt"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-geo-tote",
+      "handle": "acme-geo-tote",
+      "title": "Acme Geo Tote",
+      "description": "A heavyweight canvas tote with an all-over triangle print, an inside pocket and long shoulder straps.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-geo-tote-title",
+          "name": "Title",
+          "values": [
+            "Default Title"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-geo-tote",
+          "optionValues": [
+            "Default Title"
+          ],
+          "priceCents": 2500,
+          "availableForSale": false
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-geo-tote.png",
+          "altText": "Acme Geo Tote with triangle print",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Geo Tote",
+        "description": "A heavyweight canvas tote with an all-over triangle print, an inside pocket and long shoulder straps."
+      },
+      "tags": [
+        "accessories",
+        "bags"
+      ],
+      "bestSellingRank": 18,
+      "createdAt": "2025-02-01T12:00:00Z",
+      "updatedAt": "2025-05-15T12:00:00Z",
+      "relatedProducts": [
+        "acme-drawstring-bag",
+        "acme-cup",
+        "acme-sticker"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-wireless-earbuds",
+      "handle": "acme-wireless-earbuds",
+      "title": "Acme Wireless Earbuds",
+      "description": "True wireless earbuds with active noise cancellation, a transparency mode and a pocketable charging case good for 30 hours.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-wireless-earbuds-color",
+          "name": "Color",
+          "values": [
+            "Black",
+            "White"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-wireless-earbuds-black",
+          "optionValues": [
+            "Black"
+          ],
+          "priceCents": 7900,
+          "availableForSale": true
+        },
+        {
+          "id": "gid://acme/ProductVariant/acme-wireless-earbuds-white",
+          "optionValues": [
+            "White"
+          ],
+          "priceCents": 7900,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-wireless-earbuds-black.png",
+          "altText": "Acme Wireless Earbuds in black with charging case",
+          "width": 1600,
+          "height": 1600
+        },
+        {
+          "file": "acme-wireless-earbuds-white.png",
+          "altText": "Acme Wireless Earbuds in white with charging case",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Wireless Earbuds",
+        "description": "True wireless earbuds with active noise cancellation, a transparency mode and a pocketable charging case good for 30 hours."
+      },
+      "tags": [
+        "electronics",
+        "audio"
+      ],
+      "bestSellingRank": 19,
+      "createdAt": "2025-03-03T14:00:00Z",
+      "updatedAt": "2025-05-20T14:00:00Z",
+      "relatedProducts": [
+        "acme-keyboard",
+        "acme-webcam-cover",
+        "acme-hoodie"
+      ]
+    },
+    {
+      "id": "gid://acme/Product/acme-sample-tee",
+      "handle": "acme-sample-tee",
+      "title": "Acme Sample Tee",
+      "description": "An internal pre-production sample tee. It is reachable by direct link only and must not appear in listings, search, recommendations or the sitemap.",
+      "options": [
+        {
+          "id": "gid://acme/ProductOption/acme-sample-tee-size",
+          "name": "Size",
+          "values": [
+            "M"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "gid://acme/ProductVariant/acme-sample-tee-m",
+          "optionValues": [
+            "M"
+          ],
+          "priceCents": 1800,
+          "availableForSale": true
+        }
+      ],
+      "images": [
+        {
+          "file": "acme-sample-tee.png",
+          "altText": "Acme Sample Tee in heather grey",
+          "width": 1600,
+          "height": 1600
+        }
+      ],
+      "seo": {
+        "title": "Acme Sample Tee",
+        "description": "An internal pre-production sample tee. It is reachable by direct link only and must not appear in listings, search, recommendations or the sitemap."
+      },
+      "tags": [
+        "nextjs-frontend-hidden",
+        "apparel",
+        "shirts"
+      ],
+      "bestSellingRank": 20,
+      "createdAt": "2025-04-01T08:00:00Z",
+      "updatedAt": "2025-04-01T08:00:00Z",
+      "relatedProducts": [
+        "acme-circles-t-shirt",
+        "acme-prism-t-shirt"
+      ]
+    }
+  ],
+  "collections": [
+    {
+      "handle": "hidden-homepage-featured-items",
+      "title": "Featured Items",
+      "description": "Products featured in the homepage grid.",
+      "seo": {
+        "title": "Featured Items",
+        "description": "Products featured in the homepage grid."
+      },
+      "updatedAt": "2025-05-01T00:00:00Z",
+      "products": [
+        "acme-circles-t-shirt",
+        "acme-drawstring-bag",
+        "acme-cup"
+      ]
+    },
+    {
+      "handle": "hidden-homepage-carousel",
+      "title": "Homepage Carousel",
+      "description": "Products shown in the homepage carousel.",
+      "seo": {
+        "title": "Homepage Carousel",
+        "description": "Products shown in the homepage carousel."
+      },
+      "updatedAt": "2025-05-01T00:00:00Z",
+      "products": [
+        "acme-hoodie",
+        "acme-sample-tee",
+        "acme-baby-onesie",
+        "acme-baby-cap",
+        "acme-slip-on-shoes",
+        "acme-keyboard",
+        "acme-prism-t-shirt",
+        "acme-mug",
+        "acme-cowboy-hat",
+        "acme-dog-sweater",
+        "acme-bomber-jacket"
+      ]
+    },
+    {
+      "handle": "bags",
+      "title": "Bags",
+      "description": "Bags and totes for every day.",
+      "seo": {
+        "title": "Bags",
+        "description": "Bags and totes for every day."
+      },
+      "updatedAt": "2025-05-15T12:00:00Z",
+      "products": [
+        "acme-drawstring-bag",
+        "acme-geo-tote"
+      ]
+    },
+    {
+      "handle": "drinkware",
+      "title": "Drinkware",
+      "description": "Cups and mugs for hot and cold drinks.",
+      "seo": {
+        "title": "Drinkware",
+        "description": "Cups and mugs for hot and cold drinks."
+      },
+      "updatedAt": "2025-01-15T08:45:00Z",
+      "products": [
+        "acme-cup",
+        "acme-mug"
+      ]
+    },
+    {
+      "handle": "electronics",
+      "title": "Electronics",
+      "description": "Desk and audio gear.",
+      "seo": {
+        "title": "Electronics",
+        "description": "Desk and audio gear."
+      },
+      "updatedAt": "2025-05-20T14:00:00Z",
+      "products": [
+        "acme-keyboard",
+        "acme-wireless-earbuds",
+        "acme-webcam-cover"
+      ]
+    },
+    {
+      "handle": "footwear",
+      "title": "Footwear",
+      "description": "Shoes made for walking.",
+      "seo": {
+        "title": "Footwear",
+        "description": "Shoes made for walking."
+      },
+      "updatedAt": "2025-03-30T10:10:00Z",
+      "products": [
+        "acme-slip-on-shoes"
+      ]
+    },
+    {
+      "handle": "headwear",
+      "title": "Headwear",
+      "description": "Caps and hats.",
+      "seo": {
+        "title": "Headwear",
+        "description": "Caps and hats."
+      },
+      "updatedAt": "2025-04-20T17:00:00Z",
+      "products": [
+        "acme-cowboy-hat",
+        "acme-baby-cap"
+      ]
+    },
+    {
+      "handle": "hoodies",
+      "title": "Hoodies",
+      "description": "Warm fleece hoodies.",
+      "seo": {
+        "title": "Hoodies",
+        "description": "Warm fleece hoodies."
+      },
+      "updatedAt": "2025-04-02T11:00:00Z",
+      "products": [
+        "acme-hoodie"
+      ]
+    },
+    {
+      "handle": "jackets",
+      "title": "Jackets",
+      "description": "Outer layers for changing weather.",
+      "seo": {
+        "title": "Jackets",
+        "description": "Outer layers for changing weather."
+      },
+      "updatedAt": "2025-05-12T09:00:00Z",
+      "products": [
+        "acme-bomber-jacket"
+      ]
+    },
+    {
+      "handle": "kids",
+      "title": "Kids",
+      "description": "Apparel and accessories for the smallest customers.",
+      "seo": {
+        "title": "Kids",
+        "description": "Apparel and accessories for the smallest customers."
+      },
+      "updatedAt": "2024-11-28T16:20:00Z",
+      "products": [
+        "acme-baby-onesie",
+        "acme-baby-cap"
+      ]
+    },
+    {
+      "handle": "pets",
+      "title": "Pets",
+      "description": "Gear for four-legged friends.",
+      "seo": {
+        "title": "Pets",
+        "description": "Gear for four-legged friends."
+      },
+      "updatedAt": "2025-01-20T10:10:00Z",
+      "products": [
+        "acme-dog-sweater",
+        "acme-pet-bowl"
+      ]
+    },
+    {
+      "handle": "shirts",
+      "title": "Shirts",
+      "description": "T-shirts in soft cotton.",
+      "seo": {
+        "title": "Shirts",
+        "description": "T-shirts in soft cotton."
+      },
+      "updatedAt": "2025-03-11T09:30:00Z",
+      "products": [
+        "acme-circles-t-shirt",
+        "acme-prism-t-shirt",
+        "acme-sample-tee"
+      ]
+    },
+    {
+      "handle": "stickers",
+      "title": "Stickers",
+      "description": "Die-cut vinyl stickers.",
+      "seo": {
+        "title": "Stickers",
+        "description": "Die-cut vinyl stickers."
+      },
+      "updatedAt": "2024-09-09T09:09:00Z",
+      "products": [
+        "acme-sticker",
+        "acme-rainbow-sticker"
+      ]
+    }
+  ],
+  "menus": [
+    {
+      "handle": "next-js-frontend-header-menu",
+      "items": [
+        {
+          "title": "All",
+          "path": "/search"
+        },
+        {
+          "title": "Shirts",
+          "path": "/search/shirts"
+        },
+        {
+          "title": "Stickers",
+          "path": "/search/stickers"
+        }
+      ]
+    },
+    {
+      "handle": "next-js-frontend-footer-menu",
+      "items": [
+        {
+          "title": "Home",
+          "path": "/"
+        },
+        {
+          "title": "About",
+          "path": "/about"
+        },
+        {
+          "title": "Terms & Conditions",
+          "path": "/terms-conditions"
+        },
+        {
+          "title": "Shipping & Return Policy",
+          "path": "/shipping-return-policy"
+        },
+        {
+          "title": "Privacy Policy",
+          "path": "/privacy-policy"
+        },
+        {
+          "title": "FAQ",
+          "path": "/frequently-asked-questions"
+        }
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "id": "gid://acme/Page/about",
+      "handle": "about",
+      "title": "About",
+      "body": "<p>Acme is a small studio making everyday goods with a simple mark: two triangles, one idea. We design apparel, accessories and desk gear that we want to use ourselves, and we keep the line short so that every piece gets the attention it deserves.</p><h2>What we make</h2><p>Shirts and hoodies in heavyweight cotton, bags that carry more than they look like they should, drinkware that keeps temperatures where you left them, and a handful of things for the desk, the road and the dog.</p><h2>How we work</h2><ul><li>Small batches, restocked often.</li><li>Materials chosen to last, not to impress.</li><li>Honest prices with no surprise fees at checkout.</li></ul><p>Questions about an order? Read the <a href=\"/frequently-asked-questions\">FAQ</a> or our <a href=\"/shipping-return-policy\">shipping and return policy</a>.</p>",
+      "bodySummary": "Acme is a small studio making everyday apparel, accessories and desk gear in small batches.",
+      "seo": {
+        "title": "About",
+        "description": "Acme is a small studio making everyday apparel, accessories and desk gear in small batches."
+      },
+      "createdAt": "2023-08-01T12:00:00Z",
+      "updatedAt": "2025-02-01T12:00:00Z"
+    },
+    {
+      "id": "gid://acme/Page/terms-conditions",
+      "handle": "terms-conditions",
+      "title": "Terms & Conditions",
+      "body": "<p>These terms govern your use of the Acme Store demonstration storefront. By browsing the store you agree to them.</p><h2>Demonstration only</h2><p>This storefront runs on a local catalog for development and benchmarking. Products, prices and availability are fictional and no order can be placed.</p><h2>Content</h2><p>All product names, descriptions and images in this store are original demonstration material. You may not reuse them to represent real goods.</p><h2>Changes</h2><p>We may update these terms when the demonstration changes. The date at the bottom of this page shows the latest revision.</p>",
+      "bodySummary": "The terms that govern use of the Acme Store demonstration storefront.",
+      "seo": {
+        "title": "Terms & Conditions",
+        "description": "The terms that govern use of the Acme Store demonstration storefront."
+      },
+      "createdAt": "2023-08-01T12:00:00Z",
+      "updatedAt": "2024-12-01T12:00:00Z"
+    },
+    {
+      "id": "gid://acme/Page/shipping-return-policy",
+      "handle": "shipping-return-policy",
+      "title": "Shipping & Return Policy",
+      "body": "<p>Every Acme order ships from a single warehouse and is packed by hand.</p><h2>Shipping</h2><ul><li>Orders placed before 2 pm ship the same business day.</li><li>Standard delivery takes three to five business days.</li><li>Shipping costs are calculated at checkout.</li></ul><h2>Returns</h2><p>Unworn, unwashed items can be returned within <strong>30 days</strong> of delivery for a full refund. Stickers and opened drinkware are final sale.</p><h2>Exchanges</h2><p>Need a different size? Start a return and place a new order; we will refund the original as soon as it arrives.</p>",
+      "bodySummary": "How Acme orders ship and how returns and exchanges work.",
+      "seo": {
+        "title": "Shipping & Return Policy",
+        "description": "How Acme orders ship and how returns and exchanges work."
+      },
+      "createdAt": "2023-08-01T12:00:00Z",
+      "updatedAt": "2025-01-10T12:00:00Z"
+    },
+    {
+      "id": "gid://acme/Page/privacy-policy",
+      "handle": "privacy-policy",
+      "title": "Privacy Policy",
+      "body": "<p>This demonstration storefront stores as little as possible.</p><h2>Cookies</h2><ul><li><strong>cartId</strong> identifies your cart on this server. It holds no personal data.</li><li><strong>welcome-toast</strong> remembers that you dismissed the welcome message.</li></ul><h2>Data we keep</h2><p>Carts live in the memory of the running server and disappear when it restarts. Nothing is sent to third parties.</p><h2>Contact</h2><p>Questions about privacy can be sent to the store operator.</p>",
+      "bodySummary": "What this demonstration storefront stores about you: a cart cookie and a dismissed-message cookie.",
+      "seo": {
+        "title": "Privacy Policy",
+        "description": "What this demonstration storefront stores about you: a cart cookie and a dismissed-message cookie."
+      },
+      "createdAt": "2023-08-01T12:00:00Z",
+      "updatedAt": "2025-03-01T12:00:00Z"
+    },
+    {
+      "id": "gid://acme/Page/frequently-asked-questions",
+      "handle": "frequently-asked-questions",
+      "title": "Frequently Asked Questions",
+      "body": "<h2>Can I actually buy anything?</h2><p>No. This store runs on a local demonstration catalog and checkout is not connected to a payment provider.</p><h2>Why is a size crossed out?</h2><p>That combination is out of stock. Pick another size or color; available combinations stay selectable.</p><h2>Where did my cart go?</h2><p>Carts are kept in server memory. Restarting the server starts everyone with a fresh cart.</p><h2>How are search results ordered?</h2><ol><li>Relevance follows the catalog order.</li><li>Trending follows the best-selling rank.</li><li>Latest arrivals shows the newest products first.</li><li>Price sorts by the lowest variant price.</li></ol>",
+      "bodySummary": "Answers to common questions about this demonstration storefront.",
+      "seo": {
+        "title": "Frequently Asked Questions",
+        "description": "Answers to common questions about this demonstration storefront."
+      },
+      "createdAt": "2023-08-01T12:00:00Z",
+      "updatedAt": "2025-04-15T12:00:00Z"
+    },
+    {
+      "id": "gid://acme/Page/checkout",
+      "handle": "checkout",
+      "title": "Checkout",
+      "body": "<p>Thanks for shopping with Acme. This storefront runs on a local catalog, so checkout is not connected to a payment provider and no order has been placed.</p><p>Your cart has been kept exactly as you left it. You can keep browsing the <a href=\"/search\">catalog</a> or return to the <a href=\"/\">home page</a>.</p>",
+      "bodySummary": "Checkout is not connected to a payment provider in this local storefront; your cart is kept.",
+      "seo": {
+        "title": "Checkout",
+        "description": "Checkout is not connected to a payment provider in this local storefront; your cart is kept."
+      },
+      "createdAt": "2025-05-01T12:00:00Z",
+      "updatedAt": "2025-05-01T12:00:00Z"
+    }
+  ]
+}

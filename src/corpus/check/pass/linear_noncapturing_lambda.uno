@@ -13,7 +13,7 @@ function close(file: =File): Int {
 function main(): Int {
   let =file = open(seed: 1)
   let identity = (value: Int) => value
-  let answer = identity(42)
+  let answer = identity(value: 42)
   close(file: file)
   return answer
 }

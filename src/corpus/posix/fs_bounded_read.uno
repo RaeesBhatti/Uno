@@ -1,3 +1,4 @@
+import "posix:env" as fixtureEnv
 // Bounded whole-file reads preserve their size, file-kind, UTF-8, and error
 // context contracts while their orchestration lives in ordinary Uno.
 import "uno:bytes" as bytes
@@ -106,10 +107,11 @@ function directoryIsRejected(pathValue: Path, subject: String): Probe {
 }
 
 export function main(): Int {
-  let dataPath = requiredPath(value: "/tmp/uno-fs-bounded-read-data.bin")
-  let emptyPath = requiredPath(value: "/tmp/uno-fs-bounded-read-empty.bin")
-  let largePath = requiredPath(value: "/tmp/uno-fs-bounded-read-large.bin")
-  let directoryPath = requiredPath(value: "/tmp")
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
+  let dataPath = requiredPath(value: tempRoot + "/uno-fs-bounded-read-data.bin")
+  let emptyPath = requiredPath(value: tempRoot + "/uno-fs-bounded-read-empty.bin")
+  let largePath = requiredPath(value: tempRoot + "/uno-fs-bounded-read-large.bin")
+  let directoryPath = requiredPath(value: tempRoot)
   let data = bytes.fromIntList(of: [65, 0, 66, 255])
   let largeData = doubledBytes(of: bytes.fromIntList(of: [65]), remaining: 21)
   let dataSubject = path.display(path: dataPath)

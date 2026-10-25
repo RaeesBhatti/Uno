@@ -3,13 +3,13 @@
 import { type IoError, IoError } from "posix:io"
 import "posix:io" as io
 import { type Bytes } from "uno:bytes"
-import "uno:bytes" as bytes
+import "uno:bytes" as byteSequence
 import "uno:list"
 import "uno:int" as int
 import { type U32 } from "uno:u32"
 import "uno:u32" as u32
 import { type Path } from "posix:path"
-import "posix:path" as path
+import "posix:path" as hostPath
 import "uno:string"
 import "posix:clock" as clock
 import "posix:system" as system
@@ -395,14 +395,6 @@ export type =InteractiveSpawnStep =
   )
   | InteractiveSpawnRejected(error: SystemError)
 
-/// Outcome of a finished child process.
-export type =RunResult =
-  | RunResult(exitCode: Int, stdout: String, stderr: String)
-  | LegacyCleanupFailed(
-    process: =Process,
-    errors: List<SystemError>,
-  )
-
 /// Why a child stopped, without conflating signals with conventional codes.
 export type ExitStatus =
   | Exited(code: Int)
@@ -669,7 +661,7 @@ function kernelCommand(command: Command): Result<KernelCommandData, KernelError>
   let selected = match program {
     SearchPath(name) => spawnKernel.searchProgram(executable: name),
     Executable(executablePath) => spawnKernel.exactProgram(
-      executable: path.display(path: executablePath),
+      executable: hostPath.display(path: executablePath),
     ),
   }
   return match selected {
@@ -981,7 +973,7 @@ function configureTerminalDirectory(
     InheritWorkingDirectory => ActionsChanged(actions: actions),
     AtDirectory(directory) => spawnKernel.addWorkingDirectory(
       actions: actions,
-      path: path.display(path: directory),
+      path: hostPath.display(path: directory),
     ),
   }
   return match configured {
@@ -1149,7 +1141,7 @@ function configureSpawnDirectory(
     InheritWorkingDirectory => ActionsChanged(actions: actions),
     AtDirectory(directory) => spawnKernel.addWorkingDirectory(
       actions: actions,
-      path: path.display(path: directory),
+      path: hostPath.display(path: directory),
     ),
   }
   return match configured {
@@ -1371,10 +1363,10 @@ export function run(request: RunRequest): Result<=BoundedOutcome, SystemError> {
     stderrLimit: OutputLimit(bytes: stderrLimit),
   ) = request
   let input = match requestedInput {
-    RunClosedInput => bytes.empty,
+    RunClosedInput => byteSequence.empty,
     RunInput(contents) => contents,
   }
-  if (bytes.length(of: input) > 67108864) {
+  if (byteSequence.length(of: input) > 67108864) {
     return Err(SystemError(
       kind: ResourceLimit,
       operation: "process.run",
@@ -1589,11 +1581,11 @@ function advanceRunInput(
       progressed: false,
     ),
     Some(open) => {
-      let length = bytes.length(of: contents)
+      let length = byteSequence.length(of: contents)
       produce if (offset >= length) {
         produce closeRunInput(reactor: reactor, input: input, child: child)
       } else {
-        let remaining = bytes.slice(of: contents, from: offset, to: length)
+        let remaining = byteSequence.slice(of: contents, from: offset, to: length)
         produce match net.writeChannel(
           reactor: reactor,
           channel: open,
@@ -1686,9 +1678,9 @@ function advanceRunOutput(
         maximumBytes: maximum,
       ) {
         ChannelReadData(=next, chunk) => {
-          let chunkLength = bytes.length(of: chunk)
+          let chunkLength = byteSequence.length(of: chunk)
           produce if (chunkLength > remaining) {
-            let prefix = bytes.slice(of: chunk, from: 0, to: remaining)
+            let prefix = byteSequence.slice(of: chunk, from: 0, to: remaining)
             let retained = if (remaining == 0) {
               produce chunks
             } else {
@@ -2037,7 +2029,7 @@ function runOutputBytes(output: RunOutputCapture): Bytes {
     length: _,
     limit: _,
   ) = output
-  return bytes.concatAll(chunks: list.reverse(of: reversed))
+  return byteSequence.concatAll(chunks: list.reverse(of: reversed))
 }
 
 function runAdd(left: Int, right: Int): Int {
@@ -2569,7 +2561,7 @@ function cleanupProcess(
   return finishProcessCleanupWait(process: next, errors: nextErrors)
 }
 
-/// Terminal policy for compatibility callers whose ordinary return type
+/// Terminal policy for callers whose ordinary return type
 /// cannot propagate linear cleanup authority. Make one additional finite
 /// terminate and perform one bounded reap attempt, print the complete context,
 /// and terminate
@@ -2971,199 +2963,59 @@ export function abort(reason: String): Never {
   return hostAbort()
 }
 
-/// Spawn `cmd` with `args`, capture stdout/stderr, wait for exit.
-export function runLegacy(cmd: String, args: List<String>): Result<=RunResult, IoError> {
-  return legacyRun(cmd: cmd, args: args, input: bytes.empty)
-}
-
-/// Spawn `cmd` with `args`, provide all of `input` on stdin, capture both
-/// output streams, and wait for exit. Input/output storage is file-backed so
-/// a child cannot deadlock by filling a pipe while its parent is writing.
-export function runWithInputLegacy(
-  cmd: String,
-  args: List<String>,
-  input: String,
-): Result<=RunResult, IoError> {
-  return legacyRun(cmd: cmd, args: args, input: bytes.fromUtf8(of: input))
-}
-
-/// Spawn with inherited stdin/stdout/stderr (shebang / `uno run` child programs).
-export function runInheritLegacy(cmd: String, args: List<String>): Result<=RunResult, IoError> {
-  return match legacyCommand(program: cmd, arguments: args) {
-    Err(error) => Err(IoError(message: error.message)),
-    Ok(command) => match runInherited(
-      command: command,
-      environment: InheritEnvironment,
-      workingDirectory: InheritWorkingDirectory,
-      family: ChildProcess,
-    ) {
-      Err(error) => Err(IoError(message: error.message)),
-      Ok(=step) => legacyInheritedResult(step: step),
-    },
-  }
-}
-
-function legacyRun(
-  cmd: String,
-  args: List<String>,
-  input: Bytes,
-): Result<=RunResult, IoError> {
-  return match legacyCommand(program: cmd, arguments: args) {
-    Err(error) => Err(IoError(message: error.message)),
-    Ok(command) => match run(request: RunRequest(
-      command: command,
-      environment: InheritEnvironment,
-      workingDirectory: InheritWorkingDirectory,
-      input: RunInput(bytes: input),
-      timeout: RunTimeout(milliseconds: 86400000),
-      stdoutLimit: OutputLimit(bytes: 67108864),
-      stderrLimit: OutputLimit(bytes: 67108864),
-    )) {
-      Err(error) => Err(IoError(message: error.message)),
-      Ok(Completed(Capture(status, stdout, stderr))) => legacyCapturedResult(
-        status: status,
-        stdout: stdout,
-        stderr: stderr,
-      ),
-      Ok(CompletedWithCleanupErrors(Capture(status, stdout, stderr), errors)) => match legacyCapturedResult(
-        status: status,
-        stdout: stdout,
-        stderr: stderr,
-      ) {
-        Err(error) => Err(error),
-        Ok(RunResult(exitCode, output, errorOutput)) => Err(IoError(
-          message: "process completed but cleanup failed: " + inspect(errors)
-            + "; exit=" + int.toString(of: exitCode)
-            + "; stdout=" + output
-            + "; stderr=" + errorOutput,
-        )),
-        Ok(LegacyCleanupFailed(=process, errors)) => Ok(LegacyCleanupFailed(
-          process: process,
-          errors: errors,
-        )),
-      },
-      Ok(LimitExceeded(limit, _, _)) => Err(IoError(
-        message: "legacy process compatibility limit exceeded: " + match limit {
-          TimeLimitExceeded => "time",
-          StdoutLimitExceeded => "stdout",
-          StderrLimitExceeded => "stderr",
-        },
-      )),
-      Ok(LimitExceededWithCleanupErrors(limit, _, _, errors)) => Err(IoError(
-        message: "legacy process compatibility limit exceeded with cleanup errors: "
-          + match limit {
-            TimeLimitExceeded => "time",
-            StdoutLimitExceeded => "stdout",
-            StderrLimitExceeded => "stderr",
-          }
-          + "; cleanup: " + inspect(errors),
-      )),
-      Ok(BoundedCleanupFailed(=process, errors)) => Ok(LegacyCleanupFailed(
-        process: process,
-        errors: errors,
-      )),
-    },
-  }
-}
-
-function legacyCapturedResult(
-  status: ExitStatus,
-  stdout: Bytes,
-  stderr: Bytes,
-): Result<=RunResult, IoError> {
-  return match [bytes.toUtf8(of: stdout), bytes.toUtf8(of: stderr)] {
-    [Some(output), Some(errorOutput)] => Ok(RunResult(
-      exitCode: legacyExitCode(status: status),
-      stdout: output,
-      stderr: errorOutput,
-    )),
-    _ => Err(IoError(message: "captured process output is not valid UTF-8")),
-  }
-}
-
-function legacyInheritedResult(step: =RunStatusStep): Result<=RunResult, IoError> {
-  return match step {
-    RunStatusFinished(status) => Ok(RunResult(
-      exitCode: legacyExitCode(status: status),
-      stdout: "",
-      stderr: "",
-    )),
-    RunStatusWaitFailed(=process, error) => {
-      produce match cleanupProcess(process: process, errors: [error]) {
-        ProcessCleanupCompleted(errors) => Err(IoError(
-          message: "inherited process wait failed; cleanup: " + inspect(errors),
-        )),
-        ProcessCleanupFailed(=remaining, errors) => Ok(LegacyCleanupFailed(
-          process: remaining,
-          errors: errors,
-        )),
-      }
-    },
-    RunStatusFinishedWithCleanupErrors(status, errors) => Err(IoError(
-      message: "inherited process finished with cleanup errors: "
-        + inspect(errors) + "; status: " + inspect(status),
-    )),
-    RunStatusWaitFailedWithCleanupErrors(=process, error, cleanupErrors) => match cleanupProcess(
-      process: process,
-      errors: list.prepend(item: error, onto: cleanupErrors),
-    ) {
-      ProcessCleanupCompleted(errors) => Err(IoError(
-        message: "inherited process wait failed; cleanup: " + inspect(errors),
-      )),
-      ProcessCleanupFailed(=remaining, errors) => Ok(LegacyCleanupFailed(
-        process: remaining,
-        errors: errors,
-      )),
-    },
-  }
-}
-
-function legacyExitCode(status: ExitStatus): Int {
-  return match status {
-    Exited(code) => code,
-    Signaled(signal) => match 128 + signal {
-      Ok(code) => code,
-      Err(_) => 1,
-    },
-  }
-}
-
-function legacyCommand(
-  program: String,
-  arguments: List<String>,
-): Result<Command, SystemError> {
+/// Validate external command text before constructing a typed request.
+export function command(program: String, arguments: List<String>): Result<Command, SystemError> {
   let resolved = if (string.contains(of: program, substring: "/")) {
-    produce match path.fromString(value: program) {
+    produce match hostPath.fromString(value: program) {
       Err(error) => Err(error),
-      Ok(executablePath) => Ok(Executable(path: executablePath)),
+      Ok(executablePath) => Ok(executable(path: executablePath)),
     }
   } else {
     produce searchPath(name: program)
   }
   return match resolved {
     Err(error) => Err(error),
-    Ok(executableProgram) => match legacyArguments(rest: arguments, acc: []) {
+    Ok(executableProgram) => match commandArguments(rest: arguments, acc: []) {
       Err(error) => Err(error),
-      Ok(validated) => Ok(Command(
-        program: executableProgram,
-        arguments: list.reverse(of: validated),
-      )),
+      Ok(validated) => Ok(Command(program: executableProgram, arguments: list.reverse(of: validated))),
     },
   }
 }
 
-function legacyArguments(
-  rest: List<String>,
-  acc: List<Argument>,
-): Result<List<Argument>, SystemError> {
+function commandArguments(rest: List<String>, acc: List<Argument>): Result<List<Argument>, SystemError> {
   return match rest {
     [] => Ok(acc),
     [value, ...remaining] => match argument(value: value) {
       Err(error) => Err(error),
-      Ok(validated) => legacyArguments(
-        rest: remaining,
-        acc: list.prepend(item: validated, onto: acc),
-      ),
+      Ok(validated) => commandArguments(rest: remaining, acc: list.prepend(item: validated, onto: acc)),
     },
+  }
+}
+
+/// Require complete capture for callers which cannot recover from resource or
+/// cleanup failure. Binary output and precise child status remain intact.
+export function completedCapture(outcome: =BoundedOutcome, operation: String): Result<Capture, SystemError> {
+  return match outcome {
+    Completed(capture) => Ok(capture),
+    BoundedCleanupFailed(=child, errors) => abortAfterCleanupFailure(process: child, errors: errors, operation: operation),
+    CompletedWithCleanupErrors(capture, errors) => Err(SystemError(
+        kind: Other, operation: operation, subject: None, code: None,
+        message: "process completed with cleanup errors: " + inspect(errors) + "; capture=" + inspect(capture.status) + "; stdout=" + capturedDiagnostic(contents: capture.stdout) + "; stderr=" + capturedDiagnostic(contents: capture.stderr),
+    )),
+    LimitExceeded(limit, stdout, stderr) => Err(SystemError(
+        kind: ResourceLimit, operation: operation, subject: None, code: None,
+        message: "process exceeded " + inspect(limit) + "; stdout=" + capturedDiagnostic(contents: stdout) + "; stderr=" + capturedDiagnostic(contents: stderr),
+    )),
+    LimitExceededWithCleanupErrors(limit, stdout, stderr, errors) => Err(SystemError(
+        kind: ResourceLimit, operation: operation, subject: None, code: None,
+        message: "process exceeded " + inspect(limit) + "; cleanup=" + inspect(errors) + "; stdout=" + capturedDiagnostic(contents: stdout) + "; stderr=" + capturedDiagnostic(contents: stderr),
+    )),
+  }
+}
+
+function capturedDiagnostic(contents: Bytes): String {
+  return match byteSequence.toUtf8(of: contents) {
+    Some(text) => text,
+    None => inspect(byteSequence.toIntList(of: contents)),
   }
 }

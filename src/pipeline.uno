@@ -1,6 +1,7 @@
 // Pipeline: multi-module load → check → fmt / emit (self-hosted compiler).
 
 import "uno:list"
+import { Keep, Drop } from "uno:core"
 import "uno:string"
 import "uno:int"
 import "uno:bytes" as bytes
@@ -21,6 +22,7 @@ import "posix:io"
 import "posix:process"
 import {
   type Argument,
+  type ExitStatus, type Environment, type WorkingDirectory, type RunInput, type Capture,
   BoundedCleanupFailed,
   Capture,
   Command,
@@ -29,15 +31,14 @@ import {
   Exited,
   InheritEnvironment,
   InheritWorkingDirectory,
-  LegacyCleanupFailed,
   LimitExceeded,
   LimitExceededWithCleanupErrors,
   RunClosedInput,
   RunRequest,
-  RunResult,
   Signaled,
 } from "posix:process"
 import { Present, Missing } from "posix:fs"
+import { type SystemError } from "posix:system"
 import "posix:path" as posixPath
 import "posix:env"
 import "file:./host_fs.uno" as hostFs
@@ -64,20 +65,30 @@ import {
   ProofDiagnostic,
 } from "file:./prove.uno"
 import "file:./fmt.uno" as fmt
+import "file:./fmt_trivia.uno" as fmtTrivia
 import "file:./emit_js.uno" as emitJs
+import "file:./web_manifest.uno" as webManifest
+import { type Prepared, type ExternFile } from "file:./web_manifest.uno"
 import "file:./emit_llvm.uno" as emitLlvm
+import "file:./target.uno" as nativeTarget
+import { type Target } from "file:./target.uno"
 import "file:./modules.uno" as modules
 import {
   type LoadedModule,
   LoadedModule,
+  SourceImplementation,
+  CanonicalRuntime,
+  OptimizedWebRuntime,
   type SourceOverlay,
   SourceOverlay,
+  type ImportEdge,
 } from "file:./modules.uno"
 import "file:./ast.uno" as ast
 import {
   type Module,
   type Decl,
   type Expr,
+  type MatchArm,
   type TypeExpr,
   type Param,
   type Import,
@@ -114,11 +125,34 @@ import {
   CtorNullary,
   CtorPayload,
   CtorShape,
+  type TemplateInterpolation,
+  type NamedValue,
+  type DictionaryEntry,
+  type LabeledValue,
+  ETry,
+  ELetPattern,
+  EReturn,
+  EProduce,
+  ETernary,
+  ECall,
+  ETemplate,
+  EBinary,
+  EUnary,
+  EExternBorrowAtBytes,
+  ERecord,
+  EDict,
+  EField,
+  EOptionalField,
+  EIndex,
+  EPipe,
+  EAwait,
+  EPanic,
+  EInspect,
 } from "file:./ast.uno"
 
 type LlvmUnit = LlvmUnit(directory: String, index: Int)
 
-type LlvmCompileJob = LlvmCompileJob(clang: String, unit: LlvmUnit)
+type LlvmCompileJob = LlvmCompileJob(clang: String, unit: LlvmUnit, target: Target, profile: NativeProfile)
 
 type LlvmCompileOutcome =
   | LlvmCompiled
@@ -134,7 +168,7 @@ extern "rt:compiler/module_check" {
   function availableProcessors as compilerAvailableProcessors(unused: Int): Result<Int, Int>
   function run as runCompilerBatch(
     jobs: List<LlvmCompileJob>,
-    operation: (LlvmCompileJob) => LlvmCompileOutcome,
+    operation: (job: LlvmCompileJob) => LlvmCompileOutcome,
     lanes: Int,
   ): Result<List<LlvmCompileOutcome>, Int>
 }
@@ -152,10 +186,41 @@ export type CheckReport = CheckReport(
   tokenCount: Int,
   module: Option<Module>,
   diagnostics: List<Diagnostic>,
+  /// Standard-library modules this analysis parsed. The language server
+  /// reuses them for later edits in the session; CLI checks leave it empty.
+  library: List<LoadedModule>,
 )
 
 /// Closed build-target set. Target strings are decoded once at the CLI edge.
 export type BuildTarget = Posix | Web
+
+/// Native code-generation profile, chosen explicitly at the CLI. `release` is
+/// the optimized output used by fixed points, releases, benchmarks and
+/// stack-sensitive tests; `fast` skips LLVM optimization for iteration and
+/// tooling. Every native build records its profile in `uno-native.json`.
+export type NativeProfile = | NativeRelease | NativeFast
+
+/// What `uno build` produces. A web build has no native profile.
+export type BuildArtifact = | WebArtifact | NativeArtifact(profile: NativeProfile)
+
+export function nativeProfileName(profile: NativeProfile): String {
+  return match profile { NativeRelease => "release", NativeFast => "fast" }
+}
+
+/// Decode a CLI profile spelling. Unknown spellings are rejected, never defaulted.
+export function parseNativeProfile(value: String): Option<NativeProfile> {
+  return if (value == "release") {
+    produce Some(NativeRelease)
+  } else if (value == "fast") {
+    produce Some(NativeFast)
+  } else {
+    produce None
+  }
+}
+
+function nativeOptimizationFlag(profile: NativeProfile): String {
+  return match profile { NativeRelease => "-O2", NativeFast => "-O0" }
+}
 
 /// Full front-end for a single source buffer (no import graph).
 export function checkSource(path: String, source: String): CheckReport {
@@ -174,6 +239,7 @@ export function checkSource(path: String, source: String): CheckReport {
       tokenCount: n,
       module: None,
       diagnostics: lexed.diagnostics,
+      library: [],
     )
   } else {
     let parsed = parser.parse(tokens: lexed.tokens)
@@ -187,6 +253,7 @@ export function checkSource(path: String, source: String): CheckReport {
         tokenCount: n,
         module: Some(parsed.module),
         diagnostics: parsed.diagnostics,
+        library: [],
       )
     } else {
       let placement = check.proofFileDiagnostics(path: path, module: parsed.module)
@@ -196,6 +263,7 @@ export function checkSource(path: String, source: String): CheckReport {
           tokenCount: n,
           module: Some(parsed.module),
           diagnostics: placement,
+          library: [],
         )
       }
       let checked = check.checkModule(module: parsed.module)
@@ -213,6 +281,7 @@ export function checkSource(path: String, source: String): CheckReport {
           tokenCount: n,
           module: Some(parsed.module),
           diagnostics: checked.diagnostics,
+          library: [],
         )
       } else {
         return CheckReport(
@@ -220,6 +289,7 @@ export function checkSource(path: String, source: String): CheckReport {
           tokenCount: n,
           module: Some(parsed.module),
           diagnostics: [],
+          library: [],
         )
       }
     }
@@ -227,30 +297,20 @@ export function checkSource(path: String, source: String): CheckReport {
 }
 
 /// Check entry path and all `file:` dependencies.
-export function checkPath(path: String): CheckReport {
-  let graph = modules.loadGraph(entryPath: path)
-  if (match list.length(of: graph.diagnostics) {
-    Ok(v) => v > 0,
-    Err(_) => false,
-  }) {
-    return CheckReport(
-      report: util.join(parts: graph.diagnostics, sep: "\n"),
-      tokenCount: 0,
-      module: None,
-      diagnostics: [],
-    )
-  } else {
-    let entry = lastModule(mods: graph.modules)
-    return CheckReport(
-      report: "",
-      tokenCount: 0,
-      module: match entry {
-        None => None,
-        Some(m) => Some(m.module),
-      },
-      diagnostics: [],
-    )
+export function checkPath(path: String): Result<CheckReport, SystemError> {
+  let root = try loadedRoot(path: path)
+  let graph = modules.loadGraphWithOverlays(entryPath: root.path, overlays: [root])
+  return match graph.diagnostics {
+    [_, ..._] => Ok(CheckReport(report: util.join(parts: graph.diagnostics, sep: "\n"), tokenCount: 0, module: None, diagnostics: [], library: [])),
+    [] => Ok(CheckReport(report: "", tokenCount: 0, module: match lastModule(mods: graph.modules) { None => None, Some(entry) => Some(entry.module) }, diagnostics: [], library: [])),
   }
+}
+
+/// Root I/O is a typed error; its exact source snapshot owns the subsequent graph.
+function loadedRoot(path: String): Result<SourceOverlay, SystemError> {
+  let normalized = try modules.canonicalRootPath(path: path)
+  let source = try hostFs.readText(file: normalized, maximumBytes: 16777216)
+  return Ok(SourceOverlay(path: normalized, source: source))
 }
 
 /// Verify laws against the exact source graph selected by a build target.
@@ -383,11 +443,132 @@ function lastModule(mods: List<LoadedModule>): Option<LoadedModule> {
   return list.last(of: mods)
 }
 
-/// Format: preserve an optional script shebang, then parse + pretty-print.
-/// On parse failure, ensure a trailing newline without altering source text.
-export function formatSource(source: String): String {
-  let input = splitFormatShebang(source: source)
-  return input.shebang + formatSourceBody(source: input.body)
+export type FormatError = FormatError(diagnostics: List<Diagnostic>)
+
+/// Formatted text plus the idiom warnings found in the same syntax tree.
+export type Formatted = Formatted(text: String, tryWarnings: List<Span>)
+
+/// Formatting requires a complete syntax tree. Rejected source is never rewritten.
+export function formatSource(source: String): Result<Formatted, FormatError> {
+  let lexed = lexer.lex(source: source)
+  return match lexed.diagnostics {
+    [_, ..._] => Err(FormatError(diagnostics: lexed.diagnostics)),
+    [] => {
+      let parsed = parser.parse(tokens: lexed.tokens)
+      produce match parsed.diagnostics {
+        [_, ..._] => Err(FormatError(diagnostics: parsed.diagnostics)),
+        [] => {
+          let input = splitFormatShebang(source: source)
+          // Multi-line named imports and anonymous record types are not yet
+          // represented in the formatter AST: keep that source text. Otherwise
+          // the AST layout receives the source's comments and literal
+          // spellings; a comment that cannot keep its anchor keeps the source.
+          let body = if (util.contains(s: input.body, needle: "import {\n") == Yes
+            || util.contains(s: input.body, needle: " = {\n") == Yes) {
+            produce fmtTrivia.canonicalEnd(source: input.body, text: input.body)
+          } else {
+            produce match fmtTrivia.restore(source: input.body, formatted: fmt.formatModule(module: parsed.module)) {
+              Some(text) => text,
+              None => fmtTrivia.canonicalEnd(source: input.body, text: input.body),
+            }
+          }
+          produce Ok(Formatted(text: input.shebang + body, tryWarnings: tryBindingWarnings(decls: parsed.module.decls, acc: [])))
+        },
+      }
+    },
+  }
+}
+
+/// Spec §7.2: `try` terminates a binding. A `try` nested inside another
+/// expression (for example `Ok(try step())`) is a formatter warning; a `try`
+/// that is a `let` value, a block statement, or a `return`/`produce` operand
+/// is the idiom.
+function tryBindingWarnings(decls: List<Decl>, acc: List<Span>): List<Span> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => tryBindingWarnings(decls: rest, acc: match decl {
+      DFunction(name: _, generics: _, params: _, ret: _, body: body, exported: _, isAsync: _, span: _) => tryItemsWarnings(items: body, acc: acc),
+      DLet(name: _, linear: _, ty: _, value: value, exported: _, span: _) => tryExprWarnings(e: value, terminal: Yes, acc: acc),
+      DTest(name: _, body: body, span: _) => tryItemsWarnings(items: body, acc: acc),
+      _ => acc,
+    }),
+  }
+}
+
+function tryItemsWarnings(items: List<Expr>, acc: List<Span>): List<Span> {
+  return match items {
+    [] => acc,
+    [item, ...rest] => tryItemsWarnings(items: rest, acc: tryExprWarnings(e: item, terminal: Yes, acc: acc)),
+  }
+}
+
+function tryExprsWarnings(items: List<Expr>, acc: List<Span>): List<Span> {
+  return match items {
+    [] => acc,
+    [item, ...rest] => tryExprsWarnings(items: rest, acc: tryExprWarnings(e: item, terminal: No, acc: acc)),
+  }
+}
+
+function tryArmsWarnings(arms: List<MatchArm>, acc: List<Span>): List<Span> {
+  return match arms {
+    [] => acc,
+    [arm, ...rest] => tryArmsWarnings(arms: rest, acc: tryExprWarnings(
+      e: arm.body,
+      terminal: No,
+      acc: match arm.guard { None => acc, Some(guard) => tryExprWarnings(e: guard, terminal: No, acc: acc) },
+    )),
+  }
+}
+
+function tryExprWarnings(e: Expr, terminal: Pred, acc: List<Span>): List<Span> {
+  return match e {
+    ETry(inner: inner, span: span) => tryExprWarnings(e: inner, terminal: No, acc: if (terminal == Yes) {
+      produce acc
+    } else {
+      produce list.append(item: span, onto: acc)
+    }),
+    ELet(name: _, linear: _, ty: _, value: value, span: _) => tryExprWarnings(e: value, terminal: Yes, acc: acc),
+    ELetPattern(pat: _, value: value, span: _) => tryExprWarnings(e: value, terminal: Yes, acc: acc),
+    EReturn(inner: inner, span: _) => tryExprWarnings(e: inner, terminal: Yes, acc: acc),
+    EProduce(inner: inner, span: _) => tryExprWarnings(e: inner, terminal: Yes, acc: acc),
+    EBlock(items: items, span: _) => tryItemsWarnings(items: items, acc: acc),
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => tryItemsWarnings(
+      items: elseItems,
+      acc: tryItemsWarnings(items: thenItems, acc: tryExprWarnings(e: cond, terminal: No, acc: acc)),
+    ),
+    EMatch(scrut: scrut, arms: arms, span: _) => tryArmsWarnings(arms: arms, acc: tryExprWarnings(e: scrut, terminal: No, acc: acc)),
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => tryExprsWarnings(items: [cond, thenExpr, elseExpr], acc: acc),
+    ECall(callee: callee, args: args, span: _) => tryExprsWarnings(
+      items: list.map(over: args, transform: (argument: LabeledValue<Expr>) => argument.value),
+      acc: tryExprWarnings(e: callee, terminal: No, acc: acc),
+    ),
+    ETemplate(tag: tag, head: _, interpolations: interpolations, span: _) => tryExprsWarnings(
+      items: list.map(over: interpolations, transform: (interpolation: TemplateInterpolation) => interpolation.value),
+      acc: match tag { None => acc, Some(callee) => tryExprWarnings(e: callee, terminal: No, acc: acc) },
+    ),
+    EBinary(op: _, left: left, right: right, span: _) => tryExprsWarnings(items: [left, right], acc: acc),
+    EUnary(op: _, operand: operand, span: _) => tryExprWarnings(e: operand, terminal: No, acc: acc),
+    EExternBorrowAtBytes(storage: storage, offset: offset, span: _) => tryExprsWarnings(items: [storage, offset], acc: acc),
+    ELambda(params: _, body: body, span: _) => tryExprWarnings(e: body, terminal: No, acc: acc),
+    EList(items: items, span: _) => tryExprsWarnings(items: items, acc: acc),
+    ERecord(fields: fields, span: _) => tryExprsWarnings(items: list.map(over: fields, transform: (field: NamedValue<Expr>) => field.value), acc: acc),
+    EDict(entries: entries, span: _) => tryDictWarnings(entries: entries, acc: acc),
+    EField(base: base, name: _, span: _) => tryExprWarnings(e: base, terminal: No, acc: acc),
+    EOptionalField(base: base, name: _, span: _) => tryExprWarnings(e: base, terminal: No, acc: acc),
+    EIndex(base: base, index: index, span: _) => tryExprsWarnings(items: [base, index], acc: acc),
+    EPipe(op: _, subject: subject, stage: stage, span: _) => tryExprsWarnings(items: [subject, stage], acc: acc),
+    EAwait(inner: inner, span: _) => tryExprWarnings(e: inner, terminal: No, acc: acc),
+    EPanic(inner: inner, span: _) => tryExprWarnings(e: inner, terminal: No, acc: acc),
+    EInspect(inner: inner, span: _) => tryExprWarnings(e: inner, terminal: No, acc: acc),
+    _ => acc,
+  }
+}
+
+function tryDictWarnings(entries: List<DictionaryEntry>, acc: List<Span>): List<Span> {
+  return match entries {
+    [] => acc,
+    [entry, ...rest] => tryDictWarnings(entries: rest, acc: tryExprsWarnings(items: [entry.key, entry.value], acc: acc)),
+  }
 }
 
 type FormatInput = FormatInput(shebang: String, body: String)
@@ -423,38 +604,6 @@ function formatShebangLineEnd(source: String, i: Int): Int {
   }
 }
 
-function formatSourceBody(source: String): String {
-  if (string.length(of: source) == 0) {
-    return ""
-  }
-  // The compact AST does not yet carry trivia or anonymous record-type
-  // fields. Preserve those carriers byte-for-byte instead of silently
-  // deleting comments or schema fields; syntax-only formatting handles the
-  // fully represented surfaces below.
-  if (util.contains(s: source, needle: "//") == Yes
-    || util.contains(s: source, needle: "import {\n") == Yes
-    || util.contains(s: source, needle: " = {\n") == Yes) {
-    return ensureNl(source: source)
-  }
-  let lexed = lexer.lex(source: source)
-  if (match list.length(of: lexed.diagnostics) {
-    Ok(v) => v > 0,
-    Err(_) => false,
-  }) {
-    return ensureNl(source: source)
-  } else {
-    let parsed = parser.parse(tokens: lexed.tokens)
-    if (match list.length(of: parsed.diagnostics) {
-      Ok(v) => v > 0,
-      Err(_) => false,
-    }) {
-      return ensureNl(source: source)
-    } else {
-      return fmt.formatModule(module: parsed.module)
-    }
-  }
-}
-
 function ensureNl(source: String): String {
   let n = string.length(of: source)
   if (n == 0) {
@@ -472,135 +621,319 @@ function ensureNl(source: String): String {
   }
 }
 
+/// A build that stopped after reporting its diagnostics; `exitCode` is the
+/// CLI status (1 for rejected source, 2 for tool or I/O failures).
+export type BuildFailure = BuildFailure(exitCode: Int)
+
 /// Build entry + file: deps → web ESM or POSIX executable (LLVM IR + clang).
 /// Build is check-before-emit: invalid programs must never produce artifacts.
-export function buildPath(path: String, outDir: String, target: BuildTarget): Int {
-  return buildPathOpts(path: path, outDir: outDir, target: target, quiet: No)
+export function buildPath(path: String, outDir: String, artifact: BuildArtifact): Int {
+  return match artifact {
+    WebArtifact => match loadBuildGraph(path: path, target: Web) {
+      Err(failure) => failure.exitCode,
+      Ok(graph) => emitWebGraph(mods: graph.modules, outDir: outDir, entryPath: graph.entryPath),
+    },
+    NativeArtifact(profile) => match prepareNative(path: path, outDir: outDir) {
+      Err(failure) => failure.exitCode,
+      Ok(prepared) => {
+        let linked = linkNative(prepared: prepared, profile: profile)
+        produce if (linked != 0) { produce linked } else {
+          produce match hostFs.writeText(file: prepared.outDir + "/uno-native.json", contents: nativeManifest(prepared: prepared, profile: profile)) {
+            Err(error) => {
+              io.eprint(message: "error: write native build manifest: " + error.message)
+              produce 2
+            },
+            Ok(_) => {
+              io.print(message: prepared.binFile + ": POSIX binary (" + nativeProfileName(profile: profile) + ")")
+              io.print(message: "build: posix (llvm) → " + prepared.outDir)
+              produce 0
+            },
+          }
+        }
+      },
+    },
+  }
 }
 
-/// Like `buildPath` but suppress success chatter (for `uno run` / shebang scripts).
-export function buildPathQuiet(path: String, outDir: String, target: BuildTarget): Int {
-  return buildPathOpts(path: path, outDir: outDir, target: target, quiet: Yes)
+/// The manifest names the profile that produced the binary so a fast build
+/// can never be mistaken for a release artifact.
+function nativeManifest(prepared: PreparedNative, profile: NativeProfile): String {
+  return "{\"format\":\"uno-native-v1\",\"binary\":" + jsonStringLiteral(s: prepared.stem)
+    + ",\"profile\":\"" + nativeProfileName(profile: profile)
+    + "\",\"optimization\":\"" + nativeOptimizationFlag(profile: profile)
+    + "\",\"target\":" + jsonStringLiteral(s: nativeTarget.triple(of: prepared.target))
+    + ",\"units\":" + int.toString(of: prepared.unitCount) + "}\n"
 }
 
-function buildPathOpts(
-  path: String,
-  outDir: String,
-  target: BuildTarget,
-  quiet: Pred,
-): Int {
-  let checked = checkPathBounded(sourcePath: path)
-  if (checked != 0) {
-    return checked
+type BuildGraph = BuildGraph(entryPath: String, modules: List<LoadedModule>)
+
+function entryDeclaresMain(mods: List<LoadedModule>, entryPath: String): Pred {
+  return match mods {
+    [] => No,
+    [loaded, ...rest] => if (loaded.path == entryPath) {
+      produce declaresMain(decls: loaded.module.decls)
+    } else {
+      produce entryDeclaresMain(mods: rest, entryPath: entryPath)
+    },
+  }
+}
+
+function declaresMain(decls: List<Decl>): Pred {
+  return match decls {
+    [] => No,
+    [DFunction(name: "main", generics: _, params: _, ret: _, body: _, exported: _, isAsync: _, span: _), ..._] => Yes,
+    [_, ...rest] => declaresMain(decls: rest),
+  }
+}
+
+function loadBuildGraph(path: String, target: BuildTarget): Result<BuildGraph, BuildFailure> {
+  let root = try match loadedRoot(path: path) {
+    Err(error) => {
+      io.eprint(message: "uno build: cannot read source root `" + path + "`: " + error.message)
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    Ok(value) => Ok(value),
   }
   let graph = match target {
-    Posix => modules.loadGraphForPosixEmit(entryPath: path),
-    Web => modules.loadGraphForEmit(entryPath: path),
+    Posix => modules.loadGraphForPosixEmitCheckedWithOverlays(entryPath: root.path, overlays: [root]),
+    Web => modules.loadGraphForEmitCheckedWithOverlays(entryPath: root.path, overlays: [root]),
   }
-  if (match list.length(of: graph.diagnostics) {
-      Ok(v) => v > 0,
-      Err(_) => false,
-    }) {
-      io.eprint(message: util.join(parts: graph.diagnostics, sep: "\n"))
-      return 1
-    } else {
-      let nMods = match list.length(of: graph.modules) {
-        Ok(v) => v,
-        Err(_) => 0,
-      }
-      let lastOk = match list.last(of: graph.modules) {
-        None => No,
-        Some(_) => Yes,
-      }
-      if (nMods == 0) {
-        io.eprint(message: "error: loadGraph returned 0 modules for " + path)
-        return 2
-      } else if (lastOk == No) {
-        io.eprint(
-          message: "error: loadGraph modules length="
-            + util.intToString(n: nMods)
-            + " but list.last is None for "
-            + path,
-        )
-        return 2
-      } else {
-        let forbidden = targetGraphHasForbiddenImport(mods: graph.modules, target: target)
-        if (forbidden == Yes) {
-          return match target {
-            Posix => {
-              io.eprint(message: "error: posix target cannot import web: modules")
-              produce 1
-            },
-            Web => {
-              io.eprint(message: "error: web target cannot import posix: modules")
-              produce 1
-            },
-          }
-        } else {
-          let mk = ensureDir(dir: outDir)
-          if (mk != 0) {
-            return mk
-          } else {
-            return match target {
-              Web => emitWebGraph(mods: graph.modules, outDir: outDir, entryPath: path),
-              Posix => emitLlvmGraph(
-                mods: graph.modules,
-                outDir: outDir,
-                entryPath: path,
-                quiet: quiet,
-              ),
-            }
-          }
+  return match graph.diagnostics {
+    [_, ..._] => { io.eprint(message: util.join(parts: graph.diagnostics, sep: "\n"))
+      produce Err(BuildFailure(exitCode: 1))
+    },
+    [] => match graph.modules {
+      [] => { io.eprint(message: "error: checked graph contains no source modules for " + path)
+        produce Err(BuildFailure(exitCode: 2))
+      },
+      [_, ..._] => if (targetGraphHasForbiddenImport(mods: graph.modules, target: target) == Yes) {
+        produce match target {
+          Posix => { io.eprint(message: "error: posix target cannot import web: modules")
+            produce Err(BuildFailure(exitCode: 1))
+          },
+          Web => { io.eprint(message: "error: web target cannot import posix: modules")
+            produce Err(BuildFailure(exitCode: 1))
+          },
         }
-      }
+      } else {
+        produce Ok(BuildGraph(entryPath: root.path, modules: graph.modules))
+      },
+    },
   }
 }
 
-/// Check in a bounded child process. Runtime values currently have process
-/// lifetime, so this also gives check and emit separate arenas.
-export function checkPathBounded(sourcePath: String): Int {
-  let timeoutBin = match env.get(name: "UNO_TIMEOUT_BIN") {
-    Some(path) => path,
-    None => "/opt/homebrew/bin/timeout",
-  }
-  let self = match list.head(of: env.args(unused: 0)) {
-    Some(executablePath) => executablePath,
-    None => "",
-  }
-  if (string.length(of: self) == 0) {
-    io.eprint(message: "error: cannot resolve current uno executable for build precheck")
-    return 2
+/// A checked, emitted and verified native program whose IR and adapter C are
+/// on disk in `outDir`, ready for a profile-specific clang link.
+export type PreparedNative = PreparedNative(
+  private toolchain: LlvmToolchain,
+  private target: Target,
+  private stem: String,
+  private outDir: String,
+  private llFile: String,
+  private externCFile: String,
+  private binFile: String,
+  private unitCount: Int,
+  private sourceSnapshots: List<SourceOverlay>,
+)
+
+/// Everything other than file contents that determines a native link: the
+/// exact tools, target, partitioning, and clang arguments. `sources` are the
+/// emitted files whose bytes also determine the binary; `dependencyArguments`
+/// make clang list the headers the adapter C includes.
+export type NativeBuildInputs = NativeBuildInputs(
+  clang: String,
+  opt: String,
+  triple: String,
+  units: Int,
+  directory: String,
+  binary: String,
+  sources: List<String>,
+  linkArguments: List<String>,
+  dependencyArguments: List<String>,
+)
+
+export function nativeBuildInputs(prepared: PreparedNative, profile: NativeProfile): NativeBuildInputs {
+  let link = if (prepared.unitCount < 2) {
+    produce clangLinkArgs(llFile: prepared.llFile, externCFile: prepared.externCFile, binFile: prepared.binFile, selectedTarget: prepared.target, profile: profile)
   } else {
-    return match process.runLegacy(
-      cmd: timeoutBin,
-      args: ["--kill-after=2s", "120s", self, "check", sourcePath],
+    produce prependStrings(
+      values: clangCompileUnitArgs(unit: LlvmUnit(directory: prepared.binFile + ".objects", index: 0), selectedTarget: prepared.target, profile: profile),
+      onto: clangObjectLinkArgs(selectedTarget: prepared.target, units: llvmUnitIdentities(directory: prepared.binFile + ".objects", count: prepared.unitCount, index: 0, reversed: []), externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile),
+    )
+  }
+  return NativeBuildInputs(
+    clang: prepared.toolchain.clang,
+    opt: prepared.toolchain.opt,
+    triple: nativeTarget.triple(of: prepared.target),
+    units: prepared.unitCount,
+    directory: prepared.outDir,
+    binary: prepared.binFile,
+    sources: [prepared.llFile, prepared.externCFile],
+    linkArguments: link,
+    dependencyArguments: [
+      "-M", "-MT", "uno-native-dependencies",
+      "-DUNO_OFFSET_LIST_VIEWS=1",
+      "-target", nativeTarget.triple(of: prepared.target),
+      "-I", ".",
+      prepared.externCFile,
+    ],
+  )
+}
+
+/// Load, check, emit and verify a native program into `outDir`.
+export function prepareNative(path: String, outDir: String): Result<PreparedNative, BuildFailure> {
+  let graph = try loadBuildGraph(path: path, target: Posix)
+  // A posix build links an executable; without an entry `main` the emitter
+  // would reference an undefined symbol and only the IR verifier would object.
+  if (entryDeclaresMain(mods: graph.modules, entryPath: graph.entryPath) == No) {
+    io.eprint(message: "error: native entry `" + graph.entryPath + "` declares no `main` function; a posix build links an executable, and an executable module exports `main` (spec §8.5)")
+    return Err(BuildFailure(exitCode: 1))
+  }
+  let made = ensureDir(dir: outDir)
+  if (made != 0) {
+    return Err(BuildFailure(exitCode: made))
+  }
+  let selectedTarget = try match nativeTarget.resolve() {
+    Err(error) => {
+      io.eprint(message: "error: " + error.message)
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    Ok(value) => Ok(value),
+  }
+  let stem = modules.pathStem(path: graph.entryPath)
+  let llFile = outDir + "/" + stem + ".ll"
+  let externCFile = outDir + "/" + stem + ".extern.c"
+  let body = emitLlvm.emitProgram(mods: graph.modules, entryPath: graph.entryPath, selectedTarget: selectedTarget)
+  let externC = emitLlvm.emitPosixExternAdapters(mods: graph.modules, selectedTarget: selectedTarget)
+  if (util.startsWith(s: body, prefix: "; ERROR:") == Yes) {
+    io.eprint(message: body)
+    return Err(BuildFailure(exitCode: 2))
+  }
+  let toolchain = try match resolveLlvmToolchain() {
+    LlvmToolchainUnavailable(message) => {
+      io.eprint(message: "error: " + message)
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    LlvmToolchainResolved(toolchain) => Ok(toolchain),
+  }
+  try match hostFs.writeText(file: llFile, contents: body) {
+    Err(error) => {
+      io.eprint(message: "error: " + error.message)
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    Ok(_) => Ok(void),
+  }
+  let verified = verifyLlvmFile(llFile: llFile, opt: toolchain.opt)
+  if (verified != 0) {
+    return Err(BuildFailure(exitCode: verified))
+  }
+  try match hostFs.writeText(file: externCFile, contents: externC) {
+    Err(error) => {
+      io.eprint(message: "error: " + error.message)
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    Ok(_) => Ok(void),
+  }
+  let unitCount = try match llvmBackendUnitCount(body: body) {
+    Err(error) => {
+      io.eprint(message: "error: LLVM backend capacity failed with code " + int.toString(of: error.code))
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    Ok(value) => Ok(value),
+  }
+  return Ok(PreparedNative(
+    toolchain: toolchain,
+    target: selectedTarget,
+    stem: stem,
+    outDir: outDir,
+    llFile: llFile,
+    externCFile: externCFile,
+    binFile: outDir + "/" + stem,
+    unitCount: unitCount,
+    sourceSnapshots: list.map(over: graph.modules, transform: (loaded: LoadedModule) => SourceOverlay(path: loaded.path, source: loaded.source)),
+  ))
+}
+
+/// Link a prepared program with the selected profile into its output directory.
+export function linkNative(prepared: PreparedNative, profile: NativeProfile): Int {
+  return if (prepared.unitCount < 2) {
+    produce runClangLink(
+      clang: prepared.toolchain.clang,
+      args: clangLinkArgs(
+        selectedTarget: prepared.target, llFile: prepared.llFile,
+        externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile,
+      ),
+      operation: "pipeline.linkNative.clang",
+    )
+  } else {
+    produce compilePartitionedLlvm(
+      selectedTarget: prepared.target, clang: prepared.toolchain.clang,
+      llFile: prepared.llFile, externCFile: prepared.externCFile, binFile: prepared.binFile,
+      unitCount: prepared.unitCount, profile: profile,
+    )
+  }
+}
+
+/// Native cache inputs resolved before any source graph is loaded.
+export type NativeCacheTools = NativeCacheTools(opt: String, clang: String, triple: String, processors: Int)
+
+export function nativeCacheTools(unused: Int): Result<NativeCacheTools, BuildFailure> {
+  if (unused != 0) { return panic("nativeCacheTools unused must be 0") }
+  let selected = try match nativeTarget.resolve() {
+    Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(value) => Ok(value),
+  }
+  let processors = try match compilerAvailableProcessors(unused: 0) {
+    Err(code) => { io.eprint(message: "error: native cache processor capacity failed: " + int.toString(of: code)) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(value) => Ok(value),
+  }
+  return match resolveLlvmToolchain() {
+    LlvmToolchainUnavailable(message) => { io.eprint(message: "error: " + message) produce Err(BuildFailure(exitCode: 2)) },
+    LlvmToolchainResolved(tools) => Ok(NativeCacheTools(opt: tools.opt, clang: tools.clang, triple: nativeTarget.triple(of: selected), processors: processors)),
+  }
+}
+
+export function nativeSourceSnapshots(prepared: PreparedNative): List<SourceOverlay> {
+  return prepared.sourceSnapshots
+}
+
+export function writeNativeManifest(prepared: PreparedNative, profile: NativeProfile): Result<void, BuildFailure> {
+  return match hostFs.writeText(file: prepared.outDir + "/uno-native.json", contents: nativeManifest(prepared: prepared, profile: profile)) {
+    Err(error) => { io.eprint(message: "error: write native build manifest: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(_) => Ok(void),
+  }
+}
+
+/// Linked binary path of a prepared program.
+export function nativeBinary(prepared: PreparedNative): String {
+  return prepared.binFile
+}
+
+/// Check in a bounded child process for multi-root CLI checking. Preserve its
+/// exit classification, including source I/O failures.
+export function checkPathBounded(sourcePath: String): Int {
+  return match posixPath.executablePath() {
+    Err(error) => {
+      io.eprint(message: "error: cannot resolve current uno executable for bounded check: " + error.message)
+      produce 2
+    },
+    Ok(executable) => match runCompilerCommand(
+      cmd: posixPath.display(path: executable),
+      args: ["check", "--", sourcePath], timeoutMilliseconds: 120000, stdoutBytes: 4194304, stderrBytes: 4194304,
+      environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
     ) {
-      Err(e) => {
-        io.eprint(message: "error: failed to run bounded build precheck: " + e.message)
+      Err(error) => {
+        io.eprint(message: "error: failed to run bounded check: " + error.message)
         produce 2
       },
-      Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-        process: child,
-        errors: errors,
-        operation: "pipeline.checkPathBounded",
-      ),
-      Ok(RunResult(exitCode, stdout, stderr)) => {
-        if (string.length(of: stdout) > 0) {
-          io.print(message: stdout)
-        }
-        if (string.length(of: stderr) > 0) {
-          io.eprint(message: stderr)
-        }
-        if (exitCode == 0) {
-          produce 0
-        } else if (exitCode == 124 || exitCode == 137) {
-          io.eprint(message: "error: build precheck exceeded its 120s bound")
-          produce 2
-        } else {
-          produce 1
-        }
+      Ok(Capture(status, outputBytes, errorBytes)) => {
+        let stdout = compilerProcessOutputText(contents: outputBytes, operation: "bounded check stdout")
+        let stderr = compilerProcessOutputText(contents: errorBytes, operation: "bounded check stderr")
+        if (string.length(of: stdout) > 0) { io.print(message: stdout) }
+        if (string.length(of: stderr) > 0) { io.eprint(message: stderr) }
+        produce compilerProcessExitCode(status: status)
       },
-    }
+    },
   }
 }
 
@@ -640,86 +973,203 @@ function importsScheme(imports: List<Import>, scheme: String): Pred {
   }
 }
 
-export function buildSource(
-  path: String,
-  source: String,
-  outDir: String,
-  target: BuildTarget,
-): Int {
-  // Prefer graph load (reads disk) so file: deps resolve.
-  // `source` kept for API compatibility with single-buffer callers.
-  if (string.length(of: source) < 0) {
-    return 2
-  } else {
-    return buildPath(path: path, outDir: outDir, target: target)
-  }
-}
-
 function ensureDir(dir: String): Int {
-  let =run = process.runLegacy(cmd: "mkdir", args: ["-p", dir])
+  let run = runCompilerCommand(cmd: "mkdir", args: ["-p", dir], timeoutMilliseconds: 300000, stdoutBytes: 4194304, stderrBytes: 4194304,
+      environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+    )
   return match run {
     Err(e) => {
       io.eprint(message: "error: mkdir: " + e.message)
       produce 2
     },
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "pipeline.ensureDir",
-    ),
-    Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
+    Ok(Capture(status, _, errorBytes)) => {
+      let exitCode = compilerProcessExitCode(status: status)
+      let stderr = compilerProcessOutputText(contents: errorBytes, operation: "process stderr")
+      produce if (exitCode == 0) {
       produce 0
     } else {
       io.eprint(message: stderr)
+      produce 2
+    }
+    },
+  }
+}
+
+function emitWebGraph(mods: List<LoadedModule>, outDir: String, entryPath: String): Int {
+  return match prepareWebDeclarations(remaining: list.reverse(of: mods), allMods: mods, entryPath: entryPath, demanded: [], acc: []) {
+    Err(error) => { io.eprint(message: "error: web declaration preparation: " + error.message)
+      produce 2
+    },
+    Ok(prepared) => emitPreparedWebGraph(mods: prepared, allMods: mods, outDir: outDir, entryPath: entryPath),
+  }
+}
+
+type WebDeclarationError = WebDeclarationError(message: String)
+
+/// Modules arrive dependencies-first; walking them in reverse visits every
+/// importer before the modules it imports, so each module knows whether any
+/// reached importer code uses its namespace before its own exports are seeded.
+function prepareWebDeclarations(
+  remaining: List<LoadedModule>,
+  allMods: List<LoadedModule>,
+  entryPath: String,
+  demanded: List<String>,
+  acc: List<LoadedModule>,
+): Result<List<LoadedModule>, WebDeclarationError> {
+  return match remaining {
+    [] => Ok(acc),
+    [loaded, ...rest] => match loaded.webImplementation {
+      SourceImplementation => {
+        let exportsDemanded = if (loaded.path == entryPath || nameListed(names: demanded, name: loaded.path) == Yes) { produce Yes } else { produce No }
+        let module = try match check.lowerModuleForWebCodegenWithImports(
+          module: loaded.module,
+          functions: modules.importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allMods),
+          exportsDemanded: exportsDemanded,
+        ) {
+          Err(error) => Err(WebDeclarationError(message: loaded.path + ": " + error.message)),
+          Ok(module) => Ok(module),
+        }
+        produce prepareWebDeclarations(
+          remaining: rest,
+          allMods: allMods,
+          entryPath: entryPath,
+          demanded: demandedEdges(edges: modules.importEdges(imports: loaded.module.imports, fromPath: loaded.path), decls: module.decls, acc: demanded),
+          acc: list.prepend(item: LoadedModule(path: loaded.path, source: loaded.source, module: module, webImplementation: loaded.webImplementation), onto: acc),
+        )
+      },
+      // A runtime-implemented module conservatively demands everything it imports.
+      _ => prepareWebDeclarations(
+        remaining: rest,
+        allMods: allMods,
+        entryPath: entryPath,
+        demanded: allEdgePaths(edges: modules.importEdges(imports: loaded.module.imports, fromPath: loaded.path), acc: demanded),
+        acc: list.prepend(item: loaded, onto: acc),
+      ),
+    },
+  }
+}
+
+function demandedEdges(edges: List<ImportEdge>, decls: List<Decl>, acc: List<String>): List<String> {
+  return match edges {
+    [] => acc,
+    [edge, ...rest] => demandedEdges(edges: rest, decls: decls, acc: if (edgeUsed(names: edge.names, decls: decls) == Yes) {
+      produce list.prepend(item: edge.path, onto: acc)
+    } else {
+      produce acc
+    }),
+  }
+}
+
+function edgeUsed(names: List<String>, decls: List<Decl>): Pred {
+  return match names {
+    [] => No,
+    [name, ...rest] => if (check.runtimeUsesName(decls: decls, name: name) == Yes) { produce Yes } else { produce edgeUsed(names: rest, decls: decls) },
+  }
+}
+
+function allEdgePaths(edges: List<ImportEdge>, acc: List<String>): List<String> {
+  return match edges {
+    [] => acc,
+    [edge, ...rest] => allEdgePaths(edges: rest, acc: list.prepend(item: edge.path, onto: acc)),
+  }
+}
+
+function nameListed(names: List<String>, name: String): Pred {
+  return match list.find(in: names, item: name) { Some(_) => Yes, None => No }
+}
+
+function emitPreparedWebGraph(mods: List<LoadedModule>, allMods: List<LoadedModule>, outDir: String, entryPath: String): Int {
+  return match modules.webSourceRoot(entryPath: entryPath, loaded: mods) {
+    Err(error) => { io.eprint(message: "error: web module layout: " + error.message)
+      produce 2
+    },
+    Ok(sourceRoot) => match webManifest.prepare(entryPath: entryPath, sourceRoot: sourceRoot, loaded: mods) {
+      Err(error) => { io.eprint(message: "error: web artifact manifest: " + error.message)
+        produce 2
+      },
+      Ok(prepared) => match webManifest.encode(prepared: prepared) {
+        Err(error) => { io.eprint(message: "error: web artifact manifest: " + error.message)
+          produce 2
+        },
+        Ok(manifest) => {
+          // Preparation and serialization finish before any artifact directory.
+          let runtimeDir = outDir + "/runtime"
+          let made = ensureDir(dir: runtimeDir)
+          produce if (made != 0) { produce made } else {
+            let copied = copyWebRuntime(runtimeDir: runtimeDir)
+            produce if (copied != 0) { produce copied } else {
+              let externs = copyPreparedExterns(files: webManifest.externFiles(prepared: prepared), outDir: outDir)
+              produce if (externs != 0) { produce externs } else {
+                let emitted = emitWebGraphGo(sourceRoot: sourceRoot, mods: mods, allMods: allMods, outDir: outDir, entryPath: entryPath, code: 0, prepared: prepared)
+                produce if (emitted != 0) { produce emitted } else {
+                  produce match hostFs.writeText(file: outDir + "/uno-web.json", contents: manifest) {
+                    Err(error) => { io.eprint(message: "error: web artifact manifest write: " + error.message)
+                      produce 2
+                    },
+                    Ok(_) => 0,
+                  }
+                }
+              }
+            }
+          }
+        },
+      },
+    },
+  }
+}
+
+function copyPreparedExterns(files: List<ExternFile>, outDir: String): Int {
+  return match files {
+    [] => 0,
+    [file, ...rest] => {
+      let output = outDir + "/" + file.output
+      let made = ensureDir(dir: parentDir(path: output))
+      produce if (made != 0) { produce made } else {
+        produce match hostFs.writeBytes(file: output, contents: webManifest.externContents(file: file)) {
+          Err(error) => { io.eprint(message: "error: write prepared web extern `" + file.source + "` to `" + output + "`: " + error.message)
+            produce 2
+          },
+          Ok(_) => copyPreparedExterns(files: rest, outDir: outDir),
+        }
+      }
+    },
+  }
+}
+
+function makeUserWritable(directory: String): Int {
+  return match runCompilerCommand(
+    cmd: "chmod", args: ["-R", "u+w", "--", directory], timeoutMilliseconds: 60000, stdoutBytes: 65536, stderrBytes: 65536,
+    environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+  ) {
+    Err(e) => {
+      io.eprint(message: "error: make web runtime writable: " + e.message)
+      produce 2
+    },
+    Ok(Capture(status, _, errorBytes)) => if (compilerProcessExitCode(status: status) == 0) { produce 0 } else {
+      io.eprint(message: "error: make web runtime writable: " + compilerProcessOutputText(contents: errorBytes, operation: "process stderr"))
       produce 2
     },
   }
 }
 
-function emitWebGraph(
-  mods: List<LoadedModule>,
-  outDir: String,
-  entryPath: String,
-): Int {
-  let runtimeDir = outDir + "/runtime"
-  let made = ensureDir(dir: runtimeDir)
-  if (made != 0) {
-    return made
-  } else {
-    let copied = copyWebRuntime(runtimeDir: runtimeDir)
-    return if (copied == 0) {
-        produce emitWebGraphGo(
-          mods: mods,
-          allMods: mods,
-          outDir: outDir,
-          entryPath: entryPath,
-          code: 0,
-        )
-      } else {
-        produce copied
-    }
-  }
-}
-
 function copyWebRuntime(runtimeDir: String): Int {
-  let =shared = process.runLegacy(
+  let shared = runCompilerCommand(
     cmd: "cp",
     args: [
       modules.libraryPath(relative: "runtime/uno_runtime.mjs"),
       runtimeDir + "/uno_runtime.mjs",
-    ],
-  )
+    ], timeoutMilliseconds: 300000, stdoutBytes: 4194304, stderrBytes: 4194304,
+      environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+    )
   return match shared {
     Err(e) => {
       io.eprint(message: "error: copy web runtime: " + e.message)
       produce 2
     },
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: "pipeline.copyWebRuntime.shared",
-    ),
-    Ok(RunResult(exitCode, _, stderr)) => if (exitCode != 0) {
+    Ok(Capture(status, _, errorBytes)) => {
+      let exitCode = compilerProcessExitCode(status: status)
+      let stderr = compilerProcessOutputText(contents: errorBytes, operation: "process stderr")
+      produce if (exitCode != 0) {
       io.eprint(message: "error: copy web runtime: " + stderr)
       produce 2
     } else {
@@ -727,101 +1177,98 @@ function copyWebRuntime(runtimeDir: String): Int {
       if (made != 0) {
         produce made
       } else {
-        let =std = process.runLegacy(
+        let std = runCompilerCommand(
           cmd: "cp",
           args: [
             "-R",
             modules.libraryPath(relative: "runtime/std/."),
             runtimeDir + "/std",
-          ],
-        )
+          ], timeoutMilliseconds: 300000, stdoutBytes: 4194304, stderrBytes: 4194304,
+      environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+    )
         produce match std {
           Err(e) => {
             io.eprint(message: "error: copy portable web runtime: " + e.message)
             produce 2
           },
-          Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-            process: child,
-            errors: errors,
-            operation: "pipeline.copyWebRuntime.std",
-          ),
-          Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
-            produce 0
+          Ok(Capture(status, _, errorBytes)) => {
+      let exitCode = compilerProcessExitCode(status: status)
+      let stderr = compilerProcessOutputText(contents: errorBytes, operation: "process stderr")
+      produce if (exitCode == 0) {
+            // Emitted artifacts belong to the user even when the installed
+            // distribution is read-only; `cp -R` copies its permission bits.
+            produce makeUserWritable(directory: runtimeDir)
           } else {
             io.eprint(message: "error: copy portable web runtime: " + stderr)
             produce 2
-          },
+          }
+    },
         }
       }
+    }
     },
   }
 }
 
 function emitWebGraphGo(
+  sourceRoot: String,
   mods: List<LoadedModule>,
   allMods: List<LoadedModule>,
   outDir: String,
   entryPath: String,
   code: Int,
+  prepared: Prepared,
 ): Int {
   return match mods {
     [] => {
       io.print(message: "build: web → " + outDir)
       produce code
     },
-    [m, ...rest] => {
-      if (m.emitSource == No) {
-        produce emitWebGraphGo(
-          mods: rest,
-          allMods: allMods,
-          outDir: outDir,
-          entryPath: entryPath,
-          code: code,
-        )
-      } else {
-        let layout = jsLayout(path: m.path, outDir: outDir)
-        let made = ensureDir(dir: layout.dir)
-        if (made != 0) {
-          produce made
-        } else {
-          let copiedShims = copyExternShims(
-            decls: m.module.decls,
-            sourcePath: m.path,
-            outputDir: layout.dir,
-          )
-          if (copiedShims != 0) {
-            produce copiedShims
+    [m, ...rest] => if (match m.webImplementation { SourceImplementation => false, CanonicalRuntime(path: _) | OptimizedWebRuntime(path: _) => true }) {
+      produce emitWebGraphGo(
+        sourceRoot: sourceRoot, mods: rest, allMods: allMods,
+        outDir: outDir, entryPath: entryPath, code: code, prepared: prepared,
+      )
+    } else {
+      produce match jsLayout(path: m.path, outDir: outDir, entryPath: entryPath, sourceRoot: sourceRoot) {
+        Err(error) => {
+          io.eprint(message: "error: web output for " + m.path + ": " + error.message)
+          produce 2
+        },
+        Ok(layout) => {
+          let made = ensureDir(dir: layout.dir)
+          if (made != 0) {
+            produce made
           } else {
-            let body = emitJs.emitModuleWithImports(
-              module: m.module,
-              sourcePath: m.path,
-              runtimePrefix: layout.runtimePrefix,
-              stdPrefix: layout.stdPrefix,
-              functions: modules.importedFunctionsFor(
-                imports: m.module.imports,
-                fromPath: m.path,
-                loaded: allMods,
-              ),
-            )
-            let w = hostFs.writeText(file: layout.file, contents: body)
-            produce match w {
-              Err(e) => {
-                io.eprint(message: "error: " + e.message)
-                produce 2
-              },
-              Ok(_) => {
-                io.print(message: layout.file + ": emitted")
-                produce emitWebGraphGo(
-                  mods: rest,
-                  allMods: allMods,
-                  outDir: outDir,
-                  entryPath: entryPath,
-                  code: code,
-                )
-              },
-            }
+              produce match emitJs.emitModuleWithImports(
+                module: m.module, sourcePath: m.path,
+                loaded: allMods, externs: prepared,
+                entryPath: entryPath, sourceRoot: sourceRoot,
+                runtimePrefix: layout.runtimePrefix,
+                functions: modules.importedFunctionsFor(
+                  imports: m.module.imports, fromPath: m.path, loaded: allMods,
+                ),
+              ) {
+                Err(error) => {
+                  io.eprint(message: "error: web emission for " + m.path + ": " + error.message)
+                  produce 2
+                },
+                Ok(body) => match hostFs.writeText(file: layout.file, contents: body) {
+                  Err(error) => {
+                    io.eprint(message: "error: " + error.message)
+                    produce 2
+                  },
+                  Ok(_) => {
+                    io.print(message: layout.file + ": emitted")
+                    produce emitWebGraphGo(
+                      sourceRoot: sourceRoot, mods: rest, allMods: allMods,
+                      outDir: outDir, entryPath: entryPath, code: code, prepared: prepared,
+                    )
+                  },
+                },
+              }
           }
-        }
+        },
       }
     },
   }
@@ -831,138 +1278,34 @@ type JsLayout = JsLayout(
   file: String,
   dir: String,
   runtimePrefix: String,
-  stdPrefix: String,
 )
 
-function jsLayout(path: String, outDir: String): JsLayout {
-  let marker = "lib/std/"
-  let at = indexOfText(s: path, needle: marker, i: 0)
-  if (at < 0) {
-    return JsLayout(
-      file: outDir + "/" + modules.pathStem(path: path) + ".mjs",
-      dir: outDir,
-      runtimePrefix: "./runtime",
-      stdPrefix: "./std",
-    )
-  } else {
-    let from = match at + string.length(of: marker) { Ok(v) => v, Err(_) => at }
-    let suffix = string.slice(of: path, from: from, to: string.length(of: path))
-    let stem = stripUnoExtension(path: suffix)
-    let depth = slashCount(s: stem, i: 0, count: 0)
-    let relative = "std/" + stem + ".mjs"
-    let file = outDir + "/" + relative
-    return JsLayout(
-      file: file,
-      dir: parentDir(path: file),
-      runtimePrefix: runtimeUp(depth: depth, acc: "../") + "runtime",
-      stdPrefix: stdUp(depth: depth, acc: "."),
-    )
-  }
-}
-
-function copyExternShims(
-  decls: List<Decl>,
-  sourcePath: String,
-  outputDir: String,
-): Int {
-  return match decls {
-    [] => 0,
-    [decl, ...rest] => match decl {
-      DExtern(path: path, fns: _, span: _) => copyExternShim(
-        path: path,
-        rest: rest,
-        sourcePath: sourcePath,
-        outputDir: outputDir,
-      ),
-      DExternTarget(path: path, target: target, body: _, span: _) => match target {
-        ExternWeb => copyExternShim(
-          path: path,
-          rest: rest,
-          sourcePath: sourcePath,
-          outputDir: outputDir,
-        ),
-        ExternPosix => copyExternShims(
-          decls: rest,
-          sourcePath: sourcePath,
-          outputDir: outputDir,
-        ),
-      },
-      _ => copyExternShims(decls: rest, sourcePath: sourcePath, outputDir: outputDir),
-    },
-  }
-}
-
-function copyExternShim(
+function jsLayout(
   path: String,
-  rest: List<Decl>,
-  sourcePath: String,
-  outputDir: String,
-): Int {
-  if (util.startsWith(s: path, prefix: "./") == Yes
-    || util.startsWith(s: path, prefix: "rt:uno/") == Yes) {
-    let relative = if (util.startsWith(s: path, prefix: "rt:uno/") == Yes) {
-      let name = string.slice(of: path, from: 7, to: string.length(of: path))
-      produce name + "_shim.mjs"
-    } else {
-      produce string.slice(of: path, from: 2, to: string.length(of: path))
-    }
-    let source = modules.dirOf(path: sourcePath) + "/" + relative
-    let target = outputDir + "/" + relative
-    let made = ensureDir(dir: parentDir(path: target))
-    if (made != 0) {
-      return made
-    } else {
-      return match process.runLegacy(cmd: "cp", args: [source, target]) {
-        Err(e) => {
-          io.eprint(message: "error: copy extern shim " + source + ": " + e.message)
-          produce 2
-        },
-        Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-          process: child,
-          errors: errors,
-          operation: "pipeline.copyExternShim",
-        ),
-        Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
-          produce copyExternShims(
-            decls: rest,
-            sourcePath: sourcePath,
-            outputDir: outputDir,
-          )
-        } else {
-          io.eprint(message: "error: copy extern shim " + source + ": " + stderr)
-          produce 2
-        },
-      }
-    }
+  outDir: String,
+  entryPath: String,
+  sourceRoot: String,
+): Result<JsLayout, SystemError> {
+  let relative = try modules.webModulePath(
+    path: path,
+    entryPath: entryPath,
+    sourceRoot: sourceRoot,
+  )
+  let depth = slashCount(s: relative, i: 0, count: 0)
+  let rootPrefix = if (depth == 0) {
+    produce "./"
   } else {
-    return copyExternShims(decls: rest, sourcePath: sourcePath, outputDir: outputDir)
+    produce runtimeUp(depth: depth, acc: "")
   }
+  let file = outDir + "/" + relative
+  return Ok(JsLayout(
+    file: file,
+    dir: parentDir(path: file),
+    runtimePrefix: rootPrefix + "runtime",
+  ))
 }
 
-function indexOfText(s: String, needle: String, i: Int): Int {
-  let n = string.length(of: s)
-  let m = string.length(of: needle)
-  if (i > match n - m { Ok(v) => v, Err(_) => 0 }) {
-    return -1
-  } else if (string.slice(of: s, from: i, to: match i + m { Ok(v) => v, Err(_) => n }) == needle) {
-    return i
-  } else {
-    return indexOfText(
-      s: s,
-      needle: needle,
-      i: match i + 1 { Ok(v) => v, Err(_) => i },
-    )
-  }
-}
 
-function stripUnoExtension(path: String): String {
-  let n = string.length(of: path)
-  if (util.endsWith(s: path, suffix: ".uno") == Yes) {
-    return string.slice(of: path, from: 0, to: match n - 4 { Ok(v) => v, Err(_) => n })
-  } else {
-    return path
-  }
-}
 
 function slashCount(s: String, i: Int, count: Int): Int {
   if (i >= string.length(of: s)) {
@@ -989,17 +1332,6 @@ function runtimeUp(depth: Int, acc: String): String {
   }
 }
 
-function stdUp(depth: Int, acc: String): String {
-  if (depth <= 0) {
-    return acc
-  } else {
-    return stdUp(
-      depth: match depth - 1 { Ok(v) => v, Err(_) => 0 },
-      acc: "../" + acc,
-    )
-  }
-}
-
 function parentDir(path: String): String {
   return parentDirGo(path: path, i: string.length(of: path))
 }
@@ -1017,60 +1349,17 @@ function parentDirGo(path: String, i: Int): String {
   }
 }
 
-function emitLlvmGraph(
-  mods: List<LoadedModule>,
-  outDir: String,
-  entryPath: String,
-  quiet: Pred,
-): Int {
-  let stem = modules.pathStem(path: entryPath)
-  let llFile = outDir + "/" + stem + ".ll"
-  let externCFile = outDir + "/" + stem + ".extern.c"
-  let binFile = outDir + "/" + stem
-  let body = emitLlvm.emitProgram(mods: mods, entryPath: entryPath)
-  let externC = emitLlvm.emitPosixExternAdapters(mods: mods)
-  if (util.startsWith(s: body, prefix: "; ERROR:") == Yes) {
-    io.eprint(message: body)
-    return 2
-  } else {
-    return emitLlvmGraphWrite(
-      llFile: llFile,
-      externCFile: externCFile,
-      binFile: binFile,
-      body: body,
-      externC: externC,
-      outDir: outDir,
-      quiet: quiet,
-    )
-  }
-}
-
-function clangTargetTriple(unused: Int): String {
-  if (unused < 0) {
-    return "arm64-apple-macosx14.0.0"
-  }
-  return match env.get(name: "UNO_TARGET_TRIPLE") {
-    None => "arm64-apple-macosx14.0.0",
-    Some(t) => if (string.length(of: t) > 0) {
-      produce t
-    } else {
-      produce "arm64-apple-macosx14.0.0"
-    },
-  }
-}
-
-/// Clang argv including `-target` from `UNO_TARGET_TRIPLE` (default arm64 Darwin).
-/// Must match `emit_llvm.hostTargetTriple` so IR triple and object arch agree.
-function clangLinkArgs(llFile: String, externCFile: String, binFile: String): List<String> {
+// Every command consumes the same target snapshot as LLVM emission.
+function clangLinkArgs(llFile: String, externCFile: String, binFile: String, selectedTarget: Target, profile: NativeProfile): List<String> {
   return [
-    "-O2",
+    nativeOptimizationFlag(profile: profile),
     "-DUNO_OFFSET_LIST_VIEWS=1",
     "-ffunction-sections",
     "-fdata-sections",
     "-target",
-    clangTargetTriple(unused: 0),
+    nativeTarget.triple(of: selectedTarget),
     "-Wno-override-module",
-    "-Wl,-dead_strip",
+    nativeTarget.deadCodeLinkFlag(of: selectedTarget),
     "-o",
     binFile,
     llFile,
@@ -1078,17 +1367,18 @@ function clangLinkArgs(llFile: String, externCFile: String, binFile: String): Li
     "-I",
     ".",
     "-lpthread",
+    "-lutil",
     "-lm",
   ]
 }
 
-function clangCompileUnitArgs(unit: LlvmUnit): List<String> {
+function clangCompileUnitArgs(unit: LlvmUnit, selectedTarget: Target, profile: NativeProfile): List<String> {
   return [
-    "-O2",
+    nativeOptimizationFlag(profile: profile),
     "-ffunction-sections",
     "-fdata-sections",
     "-target",
-    clangTargetTriple(unused: 0),
+    nativeTarget.triple(of: selectedTarget),
     "-Wno-override-module",
     "-c",
     "-o",
@@ -1129,21 +1419,23 @@ function prependStrings(values: List<String>, onto: List<String>): List<String> 
 }
 
 function clangObjectLinkArgs(
+  selectedTarget: Target,
   units: List<LlvmUnit>,
   externCFile: String,
   binFile: String,
+  profile: NativeProfile,
 ): List<String> {
   return prependStrings(
     values: [
-      // This link step also compiles the generated POSIX adapter/runtime C.
-      // Keep it optimized just like the single-unit clang path.
-      "-O2",
+      // This link step also compiles the generated POSIX adapter/runtime C
+      // with the same profile as the single-unit clang path.
+      nativeOptimizationFlag(profile: profile),
       "-DUNO_OFFSET_LIST_VIEWS=1",
       "-ffunction-sections",
       "-fdata-sections",
       "-target",
-      clangTargetTriple(unused: 0),
-      "-Wl,-dead_strip",
+      nativeTarget.triple(of: selectedTarget),
+      nativeTarget.deadCodeLinkFlag(of: selectedTarget),
       "-o",
       binFile,
     ],
@@ -1152,6 +1444,7 @@ function clangObjectLinkArgs(
       "-I",
       ".",
       "-lpthread",
+      "-lutil",
       "-lm",
     ]),
   )
@@ -1166,10 +1459,7 @@ type LlvmOptResolution =
 /// the selected LLVM installation must be reproducible and visible in build
 /// diagnostics. Nonstandard toolchains select their verifier explicitly with
 /// `UNO_OPT_BIN`.
-function resolveLlvmOpt(unused: Int): LlvmOptResolution {
-  if (unused != 0) {
-    return LlvmOptUnavailable(message: "LLVM verifier resolution invariant")
-  }
+function resolveLlvmOpt(): LlvmOptResolution {
   return match env.get(name: "UNO_OPT_BIN") {
     Some(configured) => if (string.length(of: configured) == 0) {
       produce LlvmOptUnavailable(message: "UNO_OPT_BIN is set but empty")
@@ -1177,6 +1467,7 @@ function resolveLlvmOpt(unused: Int): LlvmOptResolution {
       produce requireConfiguredLlvmOpt(path: configured)
     },
     None => findDefaultLlvmOpt(candidates: [
+      "/home/linuxbrew/.linuxbrew/opt/llvm/bin/opt",
       "/opt/homebrew/opt/llvm/bin/opt",
       "/usr/local/opt/llvm/bin/opt",
       "/usr/bin/opt",
@@ -1206,6 +1497,31 @@ function findDefaultLlvmOpt(candidates: List<String>): LlvmOptResolution {
       ),
       Ok(Present) => LlvmOptResolved(path: candidate),
       Ok(Missing) => findDefaultLlvmOpt(candidates: rest),
+    },
+  }
+}
+
+type LlvmToolchain = LlvmToolchain(opt: String, clang: String)
+type LlvmToolchainResolution =
+  | LlvmToolchainResolved(toolchain: LlvmToolchain)
+  | LlvmToolchainUnavailable(message: String)
+
+function resolveLlvmToolchain(): LlvmToolchainResolution {
+  return match resolveLlvmOpt() {
+    LlvmOptUnavailable(message) => LlvmToolchainUnavailable(message: message),
+    LlvmOptResolved(opt) => {
+      let clang = match env.get(name: "UNO_CLANG_BIN") {
+        None => parentDir(path: opt) + "/clang",
+        Some(path) => path,
+      }
+      if (clang == "") {
+        produce LlvmToolchainUnavailable(message: "UNO_CLANG_BIN is set but empty")
+      } else {
+        produce match llvmCompileCommand(clang: clang, values: []) {
+          Err(LlvmCompileCommandError(message)) => LlvmToolchainUnavailable(message: message),
+          Ok(_) => LlvmToolchainResolved(toolchain: LlvmToolchain(opt: opt, clang: clang)),
+        }
+      }
     },
   }
 }
@@ -1242,13 +1558,8 @@ function verifierOutput(contents: Bytes): String {
 /// is returned directly to `emitLlvmGraphWrite`; the Clang branch is therefore
 /// unreachable for malformed IR, verifier crashes, missing tools, and resource
 /// limit failures alike.
-function verifyLlvmFile(llFile: String): Int {
-  return match resolveLlvmOpt(unused: 0) {
-    LlvmOptUnavailable(message) => {
-      io.eprint(message: "error: " + message)
-      produce 2
-    },
-    LlvmOptResolved(opt) => match posixPath.fromString(value: opt) {
+function verifyLlvmFile(llFile: String, opt: String): Int {
+  return match posixPath.fromString(value: opt) {
       Err(error) => {
         io.eprint(message: "error: invalid LLVM verifier path `" + opt + "`: " + error.message)
         produce 2
@@ -1341,7 +1652,6 @@ function verifyLlvmFile(llFile: String): Int {
           },
         },
       },
-    },
   }
 }
 
@@ -1365,16 +1675,20 @@ function llvmBackendUnitCount(body: String): Result<Int, LlvmBackendCapacityErro
 }
 
 function llvmCompileJobs(
+  selectedTarget: Target,
   units: List<LlvmUnit>,
   clang: String,
+  profile: NativeProfile,
   reversed: List<LlvmCompileJob>,
 ): List<LlvmCompileJob> {
   return match units {
     [] => list.reverse(of: reversed),
     [unit, ...rest] => llvmCompileJobs(
+      selectedTarget: selectedTarget,
       units: rest,
       clang: clang,
-      reversed: list.prepend(item: LlvmCompileJob(clang: clang, unit: unit), onto: reversed),
+      profile: profile,
+      reversed: list.prepend(item: LlvmCompileJob(clang: clang, unit: unit, target: selectedTarget, profile: profile), onto: reversed),
     ),
   }
 }
@@ -1406,7 +1720,7 @@ function compileLlvmUnit(job: LlvmCompileJob): LlvmCompileOutcome {
   let irFile = llvmUnitIrFile(unit: job.unit)
   return match llvmCompileCommand(
     clang: job.clang,
-    values: clangCompileUnitArgs(unit: job.unit),
+    values: clangCompileUnitArgs(unit: job.unit, selectedTarget: job.target, profile: job.profile),
   ) {
     Err(LlvmCompileCommandError(message)) => LlvmCompileRejected(
       unitFile: irFile,
@@ -1466,49 +1780,10 @@ function compileLlvmUnit(job: LlvmCompileJob): LlvmCompileOutcome {
   }
 }
 
-function llvmCompileCommand(
-  clang: String,
-  values: List<String>,
-): Result<Command, LlvmCompileCommandError> {
-  let program = if (string.contains(of: clang, substring: "/")) {
-    produce match posixPath.fromString(value: clang) {
-      Err(error) => Err(LlvmCompileCommandError(
-        message: "invalid clang path `" + clang + "`: " + error.message,
-      )),
-      Ok(path) => Ok(process.executable(path: path)),
-    }
-  } else {
-    produce match process.searchPath(name: clang) {
-      Err(error) => Err(LlvmCompileCommandError(
-        message: "invalid clang executable `" + clang + "`: " + error.message,
-      )),
-      Ok(found) => Ok(found),
-    }
-  }
-  return match program {
-    Err(error) => Err(error),
-    Ok(resolved) => match llvmCompileArguments(values: values, acc: []) {
-      Err(error) => Err(error),
-      Ok(arguments) => Ok(Command(program: resolved, arguments: arguments)),
-    },
-  }
-}
-
-function llvmCompileArguments(
-  values: List<String>,
-  acc: List<Argument>,
-): Result<List<Argument>, LlvmCompileCommandError> {
-  return match values {
-    [] => Ok(list.reverse(of: acc)),
-    [value, ...rest] => match process.argument(value: value) {
-      Err(error) => Err(LlvmCompileCommandError(
-        message: "invalid clang argument `" + value + "`: " + error.message,
-      )),
-      Ok(argument) => llvmCompileArguments(
-        values: rest,
-        acc: list.prepend(item: argument, onto: acc),
-      ),
-    },
+function llvmCompileCommand(clang: String, values: List<String>): Result<Command, LlvmCompileCommandError> {
+  return match process.command(program: clang, arguments: values) {
+    Err(error) => Err(LlvmCompileCommandError(message: "invalid clang command: " + error.message)),
+    Ok(command) => Ok(command),
   }
 }
 
@@ -1533,61 +1808,40 @@ function reportLlvmCompileOutcomes(
   }
 }
 
-function compileLlvmJobsSequential(
-  jobs: List<LlvmCompileJob>,
-  reversed: List<LlvmCompileOutcome>,
-): List<LlvmCompileOutcome> {
-  return match jobs {
-    [] => list.reverse(of: reversed),
-    [job, ...rest] => compileLlvmJobsSequential(
-      jobs: rest,
-      reversed: list.prepend(item: compileLlvmUnit(job: job), onto: reversed),
-    ),
-  }
-}
-
 function runClangLink(
   clang: String,
   args: List<String>,
-  binFile: String,
-  outDir: String,
-  quiet: Pred,
   operation: String,
 ): Int {
-  let =run = process.runLegacy(cmd: clang, args: args)
+  let run = runCompilerCommand(cmd: clang, args: args, timeoutMilliseconds: 300000, stdoutBytes: 4194304, stderrBytes: 4194304,
+      environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+    )
   return match run {
     Err(error) => {
-      io.eprint(message: "error: clang spawn: " + error.message)
+      io.eprint(message: "error: " + operation + " clang spawn: " + error.message)
       produce 2
     },
-    Ok(LegacyCleanupFailed(=child, errors)) => process.abortAfterCleanupFailure(
-      process: child,
-      errors: errors,
-      operation: operation,
-    ),
-    Ok(RunResult(exitCode, _, stderr)) => if (exitCode == 0) {
-      if (quiet == No) {
-        io.print(message: binFile + ": POSIX binary")
-        io.print(message: "build: posix (llvm) → " + outDir)
+    Ok(Capture(status, _, errorBytes)) => {
+      let exitCode = compilerProcessExitCode(status: status)
+      let stderr = compilerProcessOutputText(contents: errorBytes, operation: "process stderr")
+      produce if (exitCode == 0) {
         produce 0
       } else {
-        produce 0
+        io.eprint(message: stderr)
+        produce 2
       }
-    } else {
-      io.eprint(message: stderr)
-      produce 2
     },
   }
 }
 
 function compilePartitionedLlvm(
+  selectedTarget: Target,
   clang: String,
   llFile: String,
   externCFile: String,
   binFile: String,
-  outDir: String,
-  quiet: Pred,
   unitCount: Int,
+  profile: NativeProfile,
 ): Int {
   let objectDirectory = binFile + ".objects"
   let made = ensureDir(dir: objectDirectory)
@@ -1619,30 +1873,15 @@ function compilePartitionedLlvm(
         index: 0,
         reversed: [],
       )
-      let jobs = llvmCompileJobs(units: units, clang: clang, reversed: [])
+      let jobs = llvmCompileJobs(units: units, clang: clang, profile: profile, reversed: [], selectedTarget: selectedTarget)
       produce match runCompilerBatch(
         jobs: jobs,
         operation: compileLlvmUnit,
         lanes: unitCount,
       ) {
-        Err(_) => if (reportLlvmCompileOutcomes(
-          outcomes: compileLlvmJobsSequential(jobs: jobs, reversed: []),
-          failed: No,
-        ) == Yes) {
+        Err(code) => {
+          io.eprint(message: "error: LLVM compile batch failed with code " + int.toString(of: code))
           produce 2
-        } else {
-          produce runClangLink(
-            clang: clang,
-            args: clangObjectLinkArgs(
-              units: units,
-              externCFile: externCFile,
-              binFile: binFile,
-            ),
-            binFile: binFile,
-            outDir: outDir,
-            quiet: quiet,
-            operation: "pipeline.compilePartitionedLlvm.link",
-          )
         },
         Ok(outcomes) => if (reportLlvmCompileOutcomes(
           outcomes: outcomes,
@@ -1653,100 +1892,15 @@ function compilePartitionedLlvm(
           produce runClangLink(
             clang: clang,
             args: clangObjectLinkArgs(
+              selectedTarget: selectedTarget,
               units: units,
               externCFile: externCFile,
               binFile: binFile,
+              profile: profile,
             ),
-            binFile: binFile,
-            outDir: outDir,
-            quiet: quiet,
             operation: "pipeline.compilePartitionedLlvm.link",
           )
         },
-      }
-    },
-  }
-}
-
-function emitLlvmGraphWrite(
-  llFile: String,
-  externCFile: String,
-  binFile: String,
-  body: String,
-  externC: String,
-  outDir: String,
-  quiet: Pred,
-): Int {
-  let w = hostFs.writeText(file: llFile, contents: body)
-  return match w {
-    Err(e) => {
-      io.eprint(message: "error: " + e.message)
-      produce 2
-    },
-    Ok(_) => if (verifyLlvmFile(llFile: llFile) != 0) {
-      produce 2
-    } else {
-      produce match hostFs.writeText(file: externCFile, contents: externC) {
-      Err(e) => {
-        io.eprint(message: "error: " + e.message)
-        produce 2
-      },
-      Ok(_) => {
-      // The compiler emits the whole runtime in LLVM IR. Clang links only that
-      // IR, its generated exact POSIX adapters, and explicitly named system
-      // libraries; there is no handwritten runtime object.
-      // -O2: recursive frontend frames under -O0 smash stack locals (gen2 lex
-      // corrupts source). Optimize so selfhost can rebuild itself.
-      // Always pass -target matching IR triple (UNO_TARGET_TRIPLE) so a non-default
-      // triple produces a real cross binary, not host-arch Mach-O with a fake triple.
-      let clang = match env.get(name: "UNO_CLANG_BIN") {
-        Some(configured) => configured,
-        None => "clang",
-      }
-      if (string.length(of: clang) == 0) {
-        io.eprint(message: "error: UNO_CLANG_BIN is set but empty")
-        produce 2
-      } else {
-        produce match llvmBackendUnitCount(body: body) {
-          Err(LlvmBackendCapacityError(_)) => runClangLink(
-            clang: clang,
-            args: clangLinkArgs(
-              llFile: llFile,
-              externCFile: externCFile,
-              binFile: binFile,
-            ),
-            binFile: binFile,
-            outDir: outDir,
-            quiet: quiet,
-            operation: "pipeline.emitLlvmGraphWrite.clangSequentialFallback",
-          ),
-          Ok(unitCount) => if (unitCount < 2) {
-            produce runClangLink(
-              clang: clang,
-              args: clangLinkArgs(
-                llFile: llFile,
-                externCFile: externCFile,
-                binFile: binFile,
-              ),
-              binFile: binFile,
-              outDir: outDir,
-              quiet: quiet,
-              operation: "pipeline.emitLlvmGraphWrite.clang",
-            )
-          } else {
-            produce compilePartitionedLlvm(
-              clang: clang,
-              llFile: llFile,
-              externCFile: externCFile,
-              binFile: binFile,
-              outDir: outDir,
-              quiet: quiet,
-              unitCount: unitCount,
-            )
-          },
-        }
-      }
-      },
       }
     },
   }
@@ -2366,7 +2520,12 @@ function lspDispatchJson(
       state: state,
       uri: uri,
     )
-    let next = lspRefreshAnalyses(state: removed, workspace: removed)
+    let next = lspRefreshAnalyses(state: removed, workspace: removed, library: match removed {
+      LspEmpty => [],
+      LspDocument(uri: openUri, text: openText, version: _, analysis: _, rest: _) => lspLibraryModules(
+        path: uriToPath(uri: openUri), source: openText, workspace: removed,
+      ),
+    })
     return LspStateStep(
       reply: frame(body: lspClearedDiagnostics(uri: uri))
         + lspPublishWorkspace(state: next, skipUri: uri, acc: ""),
@@ -2446,10 +2605,16 @@ function lspStatePut(
 ): LspState {
   let path = uriToPath(uri: uri)
   let without = lspStateRemove(state: state, uri: uri)
+  let library = lspLibraryModules(
+    path: if (path == "") { produce "buffer.uno" } else { produce path },
+    source: text,
+    workspace: without,
+  )
   let analysis = lspAnalyzeSource(
     path: if (path == "") { produce "buffer.uno" } else { produce path },
     source: text,
     workspace: without,
+    library: library,
   )
   let inserted = LspDocument(
     uri: uri,
@@ -2468,12 +2633,12 @@ function lspStatePut(
       text: text,
       version: version,
       analysis: analysis,
-      rest: lspRefreshAnalyses(state: without, workspace: inserted),
+      rest: lspRefreshAnalyses(state: without, workspace: inserted, library: library),
     ),
   }
 }
 
-function lspRefreshAnalyses(state: LspState, workspace: LspState): LspState {
+function lspRefreshAnalyses(state: LspState, workspace: LspState, library: List<LoadedModule>): LspState {
   return match state {
     LspEmpty => LspEmpty,
     LspDocument(
@@ -2492,17 +2657,67 @@ function lspRefreshAnalyses(state: LspState, workspace: LspState): LspState {
           path: if (path == "") { produce "buffer.uno" } else { produce path },
           source: text,
           workspace: workspace,
+          library: library,
         ),
-        rest: lspRefreshAnalyses(state: rest, workspace: workspace),
+        rest: lspRefreshAnalyses(state: rest, workspace: workspace, library: library),
       )
     },
   }
+}
+
+/// Standard-library modules for one editor step: every library module an
+/// open document's analysis already parsed this session, plus any the edited
+/// document's graph adds. Library files are an installed distribution and are
+/// parsed once per language-server session.
+function lspLibraryModules(path: String, source: String, workspace: LspState): List<LoadedModule> {
+  return libraryOnly(loaded: modules.loadImportGraphWithOverlays(
+    entryPath: path,
+    overlays: list.prepend(item: SourceOverlay(path: path, source: source), onto: lspOverlays(state: workspace, skipPath: path, acc: [])),
+    preloaded: lspCachedLibrary(state: workspace, acc: []),
+  ).modules)
+}
+
+function lspCachedLibrary(state: LspState, acc: List<LoadedModule>): List<LoadedModule> {
+  return match state {
+    LspEmpty => acc,
+    LspDocument(uri: _, text: _, version: _, analysis: analysis, rest: rest) => lspCachedLibrary(
+      state: rest,
+      acc: mergeLibrary(items: analysis.library, acc: acc),
+    ),
+  }
+}
+
+function mergeLibrary(items: List<LoadedModule>, acc: List<LoadedModule>): List<LoadedModule> {
+  return match items {
+    [] => acc,
+    [module, ...rest] => mergeLibrary(items: rest, acc: if (libraryListed(items: acc, path: module.path) == Yes) {
+      produce acc
+    } else {
+      produce list.append(item: module, onto: acc)
+    }),
+  }
+}
+
+function libraryListed(items: List<LoadedModule>, path: String): Pred {
+  return match items {
+    [] => No,
+    [module, ...rest] => if (module.path == path) { produce Yes } else { produce libraryListed(items: rest, path: path) },
+  }
+}
+
+function libraryOnly(loaded: List<LoadedModule>): List<LoadedModule> {
+  let prefix = modules.libraryPath(relative: "std/")
+  return list.filter(
+    over: loaded,
+    where: (module: LoadedModule) => if (util.startsWith(s: module.path, prefix: prefix) == Yes) { produce Keep } else { produce Drop },
+  )
 }
 
 function lspAnalyzeSource(
   path: String,
   source: String,
   workspace: LspState,
+  library: List<LoadedModule>,
 ): CheckReport {
   let lexed = lexer.lex(source: source)
   let tokenCount = match list.length(of: lexed.tokens) { Ok(v) => v, Err(_) => 0 }
@@ -2512,6 +2727,7 @@ function lspAnalyzeSource(
       tokenCount: tokenCount,
       module: None,
       diagnostics: lexed.diagnostics,
+      library: [],
     ),
     [] => {
       let parsed = parser.parse(tokens: lexed.tokens)
@@ -2521,9 +2737,20 @@ function lspAnalyzeSource(
           tokenCount: tokenCount,
           module: Some(parsed.module),
           diagnostics: parsed.diagnostics,
+          library: [],
         ),
         [] => {
-          let lspLoaded = lspLoadedModules(state: workspace, skipPath: path, acc: [])
+          // Imported interfaces come from the document's real import graph,
+          // with every open buffer overriding disk, as `uno check` loads it.
+          // Unresolvable imports surface through the checker's import errors.
+          let lspLoaded = modules.loadImportGraphWithOverlays(
+            entryPath: path,
+            overlays: list.prepend(
+              item: SourceOverlay(path: path, source: source),
+              onto: lspOverlays(state: workspace, skipPath: path, acc: []),
+            ),
+            preloaded: library,
+          ).modules
           let checked = check.checkModuleWithImports(
             module: parsed.module,
             functions: modules.importedFunctionsFor(
@@ -2556,9 +2783,28 @@ function lspAnalyzeSource(
             tokenCount: tokenCount,
             module: Some(parsed.module),
             diagnostics: checked.diagnostics,
+            library: libraryOnly(loaded: lspLoaded),
           )
         },
       }
+    },
+  }
+}
+
+function lspOverlays(
+  state: LspState,
+  skipPath: String,
+  acc: List<SourceOverlay>,
+): List<SourceOverlay> {
+  return match state {
+    LspEmpty => acc,
+    LspDocument(uri: uri, text: source, version: _, analysis: _, rest: rest) => {
+      let path = uriToPath(uri: uri)
+      produce lspOverlays(
+        state: rest,
+        skipPath: skipPath,
+        acc: if (path == skipPath) { produce acc } else { produce list.append(item: SourceOverlay(path: path, source: source), onto: acc) },
+      )
     },
   }
 }
@@ -2584,7 +2830,7 @@ function lspLoadedModules(
         produce match analysis.module {
           None => acc,
           Some(module) => list.append(
-            item: LoadedModule(path: path, source: source, module: module, emitSource: Yes),
+            item: LoadedModule(path: path, source: source, module: module, webImplementation: SourceImplementation),
             onto: acc,
           ),
         }
@@ -2909,7 +3155,7 @@ function lspFindProofFeedbackAt(
               < lspSpanSize(span: lspFeedbackSpan(feedback: previous))) {
               produce Some(item)
             } else {
-              produce best
+              produce Some(previous)
             },
           }
         } else {
@@ -3925,11 +4171,11 @@ function lspFunctionScope(
       let nextBest = match candidate {
         None => best,
         Some(now) => match best {
-          None => candidate,
+          None => Some(now),
           Some(old) => if (now.start >= old.start && now.end <= old.end) {
-            produce candidate
+            produce Some(now)
           } else {
-            produce best
+            produce Some(old)
           },
         },
       }
@@ -4002,11 +4248,11 @@ function lspMatchScope(
         None => best,
         Some(now) => if (now.keyword.start <= offset && offset <= now.end) {
           produce match best {
-            None => candidate,
+            None => Some(now),
             Some(old) => if (now.keyword.start >= old.keyword.start && now.end <= old.end) {
-              produce candidate
+              produce Some(now)
             } else {
-              produce best
+              produce Some(old)
             },
           }
         } else {
@@ -4248,7 +4494,7 @@ function lspContainingIfChain(
             && chain.end <= old.end) {
             produce Some(chain)
           } else {
-            produce best
+            produce Some(old)
           },
         }
       } else {
@@ -6674,10 +6920,10 @@ function lspFindLocalExprs(
           } else {
             produce found
           },
-        EMatch(scrut: _, pats: _, guards: _, bodies: bodies, span: span) =>
+        EMatch(scrut: _, arms: arms, span: span) =>
           if (span.start <= offset && offset <= span.end) {
             produce lspFindLocalExprs(
-              items: bodies,
+              items: list.map(over: arms, transform: (arm: MatchArm) => arm.body),
               name: name,
               offset: offset,
               source: source,
@@ -7663,14 +7909,20 @@ function lspFormatReply(json: String, state: LspState): String {
   if (string.length(of: source) == 0) {
     return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":[]}"
   } else {
-    let formatted = formatSource(source: source)
-    if (formatted == source) {
-      return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":[]}"
-    } else {
-      return "{\"jsonrpc\":\"2.0\",\"id\":" + id
+    return match formatSource(source: source) {
+      Err(error) => {
+        let message = diag.renderAll(path: "<lsp-format>", source: source, diags: error.diagnostics)
+        io.eprint(message: message)
+        produce "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32602,\"message\":" + jsonStringLiteral(s: message) + "}}"
+      },
+      Ok(Formatted(text: formatted, tryWarnings: _)) => if (formatted == source) {
+        produce "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":[]}"
+      } else {
+        produce "{\"jsonrpc\":\"2.0\",\"id\":" + id
         + ",\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
         + "\"end\":{\"line\":999999,\"character\":0}},\"newText\":"
         + jsonStringLiteral(s: formatted) + "}]}"
+      },
     }
   }
 }
@@ -7879,4 +8131,46 @@ function containsGo(s: String, sub: String, i: Int): Pred {
 export function lspInitializeReply(seed: Int): String {
   let id = if (seed == 0) { produce "1" } else { produce util.intToString(n: seed) }
   return frame(body: lspInitializeBody(id: id))
+}
+
+function compilerProcessExitCode(status: ExitStatus): Int {
+  return match status {
+    Exited(code) => code,
+    Signaled(signal) => match 128 + signal {
+      Ok(code) => code,
+      Err(_) => panic("process signal cannot be represented as CLI status: " + inspect(signal)),
+    },
+  }
+}
+
+function compilerProcessOutputText(contents: Bytes, operation: String): String {
+  return match bytes.toUtf8(of: contents) {
+    Some(text) => text,
+    None => panic(operation + ": process output is not valid UTF-8; bytes=" + inspect(contents)),
+  }
+}
+
+function runCompilerCommand(
+  cmd: String, args: List<String>, timeoutMilliseconds: Int, stdoutBytes: Int, stderrBytes: Int,
+  environment: Environment, workingDirectory: WorkingDirectory, input: RunInput,
+): Result<Capture, SystemError> {
+  return match process.command(program: cmd, arguments: args) {
+    Err(error) => Err(error),
+    Ok(command) => match process.runTimeout(milliseconds: timeoutMilliseconds) {
+      Err(error) => Err(error),
+      Ok(timeout) => match process.outputLimit(bytes: stdoutBytes) {
+        Err(error) => Err(error),
+        Ok(stdoutLimit) => match process.outputLimit(bytes: stderrBytes) {
+          Err(error) => Err(error),
+          Ok(stderrLimit) => match process.run(request: RunRequest(
+            command: command, environment: environment, workingDirectory: workingDirectory,
+            input: input, timeout: timeout, stdoutLimit: stdoutLimit, stderrLimit: stderrLimit,
+          )) {
+            Err(error) => Err(error),
+            Ok(=outcome) => process.completedCapture(outcome: outcome, operation: "compiler command " + cmd),
+          },
+        },
+      },
+    },
+  }
 }

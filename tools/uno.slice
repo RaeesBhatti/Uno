@@ -1,0 +1,17 @@
+[Unit]
+Description=Aggregate budget for all Uno engineering work (builds and dev services)
+
+[Slice]
+# Builds (uno-build.slice) and long-running dev services (uno-dev.slice) share
+# this ceiling, so together they always leave the desktop, agents and the
+# tilda-ci container (8 GiB) room on this 27.6 GiB / 16 CPU host.
+CPUQuota=1000%
+CPUWeight=25
+MemoryAccounting=yes
+MemoryHigh=11G
+MemoryMax=12G
+MemorySwapMax=0
+TasksAccounting=yes
+TasksMax=2048
+IOAccounting=yes
+IOWeight=25

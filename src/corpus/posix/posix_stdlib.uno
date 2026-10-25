@@ -1,3 +1,4 @@
+import "posix:env" as fixtureEnv
 // End-to-end POSIX standard-library coverage.
 import "uno:bytes"
 import { type Bytes } from "uno:bytes"
@@ -73,8 +74,9 @@ function fileStreamProbe(filePath: Path): Int {
 }
 
 export function main(): Int {
+  let tempRoot = match fixtureEnv.get(name: "TMPDIR") { Some(value) => value, None => panic("fixture requires TMPDIR") }
   let fixture = bytes.fromIntList(of: [65, 0, 66, 255])
-  return match path.fromString(value: "/tmp/uno-posix-stdlib-fixture.bin") {
+  return match path.fromString(value: tempRoot + "/uno-posix-stdlib-fixture.bin") {
     Err(_) => 1,
     Ok(filePath) => {
       let wrote = writeFixture(pathValue: filePath, contents: fixture)

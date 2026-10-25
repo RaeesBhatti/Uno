@@ -1,0 +1,1357 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "file": "tests/corpus/err/adt_after_generic.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "An ADT constructor cannot follow a type equation; the current parser reports E0011."
+    },
+    {
+      "file": "tests/corpus/err/bad_escape.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0003"
+      ],
+      "authority": "tests/snapshots/corpus__bad_escape.snap"
+    },
+    {
+      "file": "tests/corpus/err/bare_return.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0025"
+      ],
+      "authority": "tests/snapshots/corpus__bare_return.snap"
+    },
+    {
+      "file": "tests/corpus/err/bare_return_bracket.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0025"
+      ],
+      "authority": "tests/snapshots/corpus__bare_return_bracket.snap"
+    },
+    {
+      "file": "tests/corpus/err/bare_return_guard.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0025"
+      ],
+      "authority": "tests/snapshots/corpus__bare_return_guard.snap"
+    },
+    {
+      "file": "tests/corpus/err/bare_return_template_hole.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0025"
+      ],
+      "authority": "tests/snapshots/corpus__bare_return_template_hole.snap"
+    },
+    {
+      "file": "tests/corpus/err/block_comment.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0008"
+      ],
+      "authority": "tests/snapshots/corpus__block_comment.snap"
+    },
+    {
+      "file": "tests/corpus/err/block_ends_let.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0018"
+      ],
+      "authority": "tests/snapshots/corpus__block_ends_let.snap"
+    },
+    {
+      "file": "tests/corpus/err/call_ellipsis_spread.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0027"
+      ],
+      "authority": "tests/snapshots/corpus__call_ellipsis_spread.snap"
+    },
+    {
+      "file": "tests/corpus/err/ctor_empty.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0014"
+      ],
+      "authority": "tests/snapshots/corpus__ctor_empty.snap"
+    },
+    {
+      "file": "tests/corpus/err/ctor_mixed_params.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0014"
+      ],
+      "authority": "tests/snapshots/corpus__ctor_mixed_params.snap"
+    },
+    {
+      "file": "tests/corpus/err/else_own_line.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__else_own_line.snap"
+    },
+    {
+      "file": "tests/corpus/err/else_value.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__else_value.snap"
+    },
+    {
+      "file": "tests/corpus/err/empty_parens.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__empty_parens.snap"
+    },
+    {
+      "file": "tests/corpus/err/export_extern.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0022"
+      ],
+      "authority": "tests/snapshots/corpus__export_extern.snap"
+    },
+    {
+      "file": "tests/corpus/err/export_let_destructure.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__export_let_destructure.snap"
+    },
+    {
+      "file": "tests/corpus/err/export_test.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0022"
+      ],
+      "authority": "tests/snapshots/corpus__export_test.snap"
+    },
+    {
+      "file": "tests/corpus/err/extern_no_return.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__extern_no_return.snap"
+    },
+    {
+      "file": "tests/corpus/err/extern_underscore_param.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__extern_underscore_param.snap; DECISIONS.md R-RELEVANT forbids underscore binders at function, lambda, extern and constructor definition sites."
+    },
+    {
+      "file": "tests/corpus/err/float_pattern.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0019"
+      ],
+      "authority": "tests/snapshots/corpus__float_pattern.snap"
+    },
+    {
+      "file": "tests/corpus/err/fn_body_record.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0017"
+      ],
+      "authority": "tests/snapshots/corpus__fn_body_record.snap"
+    },
+    {
+      "file": "tests/corpus/err/fn_param_no_annotation.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0311"
+      ],
+      "authority": "DECISIONS.md R-PUBLIC-COMPLETE-INTERFACE (2026-10-05): every declared function parameter requires a complete type; an omitted annotation is E0311 at checking (supersedes tests/snapshots/corpus__fn_param_no_annotation.snap E0011)."
+    },
+    {
+      "file": "tests/corpus/err/fn_underscore_param.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__fn_underscore_param.snap"
+    },
+    {
+      "file": "tests/corpus/err/generic_args_empty.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__generic_args_empty.snap"
+    },
+    {
+      "file": "tests/corpus/err/generic_params_empty.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__generic_params_empty.snap"
+    },
+    {
+      "file": "tests/corpus/err/if_empty_block.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0017"
+      ],
+      "authority": "tests/snapshots/corpus__if_empty_block.snap"
+    },
+    {
+      "file": "tests/corpus/err/if_empty_else.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0017"
+      ],
+      "authority": "tests/snapshots/corpus__if_empty_else.snap"
+    },
+    {
+      "file": "tests/corpus/err/if_record_else.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0017"
+      ],
+      "authority": "tests/snapshots/corpus__if_record_else.snap"
+    },
+    {
+      "file": "tests/corpus/err/if_record_then.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0017"
+      ],
+      "authority": "tests/snapshots/corpus__if_record_then.snap"
+    },
+    {
+      "file": "tests/corpus/err/if_unparen_cond.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__if_unparen_cond.snap"
+    },
+    {
+      "file": "tests/corpus/err/import_after_decl.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0012"
+      ],
+      "authority": "tests/snapshots/corpus__import_after_decl.snap"
+    },
+    {
+      "file": "tests/corpus/err/import_alias_from.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0023"
+      ],
+      "authority": "tests/snapshots/corpus__import_alias_from.snap"
+    },
+    {
+      "file": "tests/corpus/err/import_alias_upper.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0023"
+      ],
+      "authority": "tests/snapshots/corpus__import_alias_upper.snap"
+    },
+    {
+      "file": "tests/corpus/err/import_function.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0023"
+      ],
+      "authority": "Named value import prohibition belongs to src/check.uno:408 and 4686; named import grammar parses but checking rejects E0023."
+    },
+    {
+      "file": "tests/corpus/err/import_missing_from.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0023"
+      ],
+      "authority": "tests/snapshots/corpus__import_missing_from.snap"
+    },
+    {
+      "file": "tests/corpus/err/import_type_lowercase.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0023"
+      ],
+      "authority": "tests/snapshots/corpus__import_type_lowercase.snap"
+    },
+    {
+      "file": "tests/corpus/err/int_out_of_range.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0005"
+      ],
+      "authority": "tests/snapshots/corpus__int_out_of_range.snap"
+    },
+    {
+      "file": "tests/corpus/err/keyword_binder.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__keyword_binder.snap"
+    },
+    {
+      "file": "tests/corpus/err/lambda_underscore_param.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__lambda_underscore_param.snap"
+    },
+    {
+      "file": "tests/corpus/err/lambda_unparen_param.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0020"
+      ],
+      "authority": "tests/snapshots/corpus__lambda_unparen_param.snap"
+    },
+    {
+      "file": "tests/corpus/err/leading_pipe_expr.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__leading_pipe_expr.snap"
+    },
+    {
+      "file": "tests/corpus/err/list_spread.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0027"
+      ],
+      "authority": "tests/snapshots/corpus__list_spread.snap"
+    },
+    {
+      "file": "tests/corpus/err/match_zero_arms.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__match_zero_arms.snap"
+    },
+    {
+      "file": "tests/corpus/err/module_expr_control_string.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0013"
+      ],
+      "authority": "tests/snapshots/corpus__module_expr_control_string.snap"
+    },
+    {
+      "file": "tests/corpus/err/module_garbage_then_import.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0013"
+      ],
+      "authority": "tests/snapshots/corpus__module_garbage_then_import.snap"
+    },
+    {
+      "file": "tests/corpus/err/module_level_expr.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0013"
+      ],
+      "authority": "tests/snapshots/corpus__module_level_expr.snap"
+    },
+    {
+      "file": "tests/corpus/err/neg_int_pattern.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0019"
+      ],
+      "authority": "tests/snapshots/corpus__neg_int_pattern.snap"
+    },
+    {
+      "file": "tests/corpus/err/nesting_depth.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0024"
+      ],
+      "authority": "tests/snapshots/corpus__nesting_depth.snap"
+    },
+    {
+      "file": "tests/corpus/err/nesting_depth_pattern.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0024"
+      ],
+      "authority": "tests/snapshots/corpus__nesting_depth_pattern.snap"
+    },
+    {
+      "file": "tests/corpus/err/nesting_depth_type.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0024"
+      ],
+      "authority": "tests/snapshots/corpus__nesting_depth_type.snap"
+    },
+    {
+      "file": "tests/corpus/err/nullary_pattern_parens.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0019"
+      ],
+      "authority": "tests/snapshots/corpus__nullary_pattern_parens.snap"
+    },
+    {
+      "file": "tests/corpus/err/octal_literal.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0006"
+      ],
+      "authority": "tests/snapshots/corpus__octal_literal.snap"
+    },
+    {
+      "file": "tests/corpus/err/panic_two_args.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0025"
+      ],
+      "authority": "tests/snapshots/corpus__panic_two_args.snap"
+    },
+    {
+      "file": "tests/corpus/err/panic_unparen.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0025"
+      ],
+      "authority": "tests/snapshots/corpus__panic_unparen.snap"
+    },
+    {
+      "file": "tests/corpus/err/panic_zero_args.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0025"
+      ],
+      "authority": "tests/snapshots/corpus__panic_zero_args.snap"
+    },
+    {
+      "file": "tests/corpus/err/paren_type.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0014"
+      ],
+      "authority": "tests/snapshots/corpus__paren_type.snap"
+    },
+    {
+      "file": "tests/corpus/err/pipe_stage_literal.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0015"
+      ],
+      "authority": "tests/snapshots/corpus__pipe_stage_literal.snap"
+    },
+    {
+      "file": "tests/corpus/err/pipe_stage_parenthesized.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0015"
+      ],
+      "authority": "tests/snapshots/corpus__pipe_stage_parenthesized.snap"
+    },
+    {
+      "file": "tests/corpus/err/pipeline_question_mid.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0001"
+      ],
+      "authority": "tests/snapshots/corpus__pipeline_question_mid.snap"
+    },
+    {
+      "file": "tests/corpus/err/qualified_upper.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0026"
+      ],
+      "authority": "tests/snapshots/corpus__qualified_upper.snap"
+    },
+    {
+      "file": "tests/corpus/err/qualified_upper_type.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0026"
+      ],
+      "authority": "tests/snapshots/corpus__qualified_upper_type.snap"
+    },
+    {
+      "file": "tests/corpus/err/question_then_call.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__question_then_call.snap"
+    },
+    {
+      "file": "tests/corpus/err/question_then_fat_arrow.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0001"
+      ],
+      "authority": "tests/snapshots/corpus__question_then_fat_arrow.snap"
+    },
+    {
+      "file": "tests/corpus/err/question_then_plus.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0001"
+      ],
+      "authority": "tests/snapshots/corpus__question_then_plus.snap"
+    },
+    {
+      "file": "tests/corpus/err/record_dotdot_spread.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0027"
+      ],
+      "authority": "tests/snapshots/corpus__record_dotdot_spread.snap"
+    },
+    {
+      "file": "tests/corpus/err/record_newline_before_colon.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__record_newline_before_colon.snap"
+    },
+    {
+      "file": "tests/corpus/err/recovery_block_interior.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__recovery_block_interior.snap"
+    },
+    {
+      "file": "tests/corpus/err/recovery_multi_error_block.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0025"
+      ],
+      "authority": "tests/snapshots/corpus__recovery_multi_error_block.snap"
+    },
+    {
+      "file": "tests/corpus/err/recovery_stray_bracket_in_block.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__recovery_stray_bracket_in_block.snap"
+    },
+    {
+      "file": "tests/corpus/err/recovery_stray_paren_in_block.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__recovery_stray_paren_in_block.snap"
+    },
+    {
+      "file": "tests/corpus/err/recovery_template_hole.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__recovery_template_hole.snap"
+    },
+    {
+      "file": "tests/corpus/err/recovery_two_errors.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__recovery_two_errors.snap"
+    },
+    {
+      "file": "tests/corpus/err/recovery_unmatched_open_decl.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__recovery_unmatched_open_decl.snap"
+    },
+    {
+      "file": "tests/corpus/err/rest_not_last.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0019"
+      ],
+      "authority": "tests/snapshots/corpus__rest_not_last.snap"
+    },
+    {
+      "file": "tests/corpus/err/semicolon.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0001"
+      ],
+      "authority": "tests/snapshots/corpus__semicolon.snap"
+    },
+    {
+      "file": "tests/corpus/err/template_tag_depth.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0021"
+      ],
+      "authority": "tests/snapshots/corpus__template_tag_depth.snap"
+    },
+    {
+      "file": "tests/corpus/err/template_tag_parenthesized.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0021"
+      ],
+      "authority": "tests/snapshots/corpus__template_tag_parenthesized.snap"
+    },
+    {
+      "file": "tests/corpus/err/template_tag_space.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0021"
+      ],
+      "authority": "tests/snapshots/corpus__template_tag_space.snap"
+    },
+    {
+      "file": "tests/corpus/err/type_qualified_lower.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__type_qualified_lower.snap"
+    },
+    {
+      "file": "tests/corpus/err/type_union_nil.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/snapshots/corpus__type_union_nil.snap"
+    },
+    {
+      "file": "tests/corpus/err/type_union_record.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "An ADT constructor cannot follow a type equation; the current parser reports E0011."
+    },
+    {
+      "file": "tests/corpus/err/unterminated_string.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0002"
+      ],
+      "authority": "tests/snapshots/corpus__unterminated_string.snap"
+    },
+    {
+      "file": "tests/corpus/ok/literals.uno",
+      "kind": "check-accept",
+      "diagnostics": [],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/newline_continuation.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_block_after_skipped_newline.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_continuation_lines.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_empty_record_pattern.uno",
+      "kind": "check-accept",
+      "diagnostics": [],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_extern.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_extern_empty.uno",
+      "kind": "check-accept",
+      "diagnostics": [],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_extern_generic.uno",
+      "kind": "check-accept",
+      "diagnostics": [],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_ge_split.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_import_empty.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0502"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_lambdas.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0311"
+      ],
+      "authority": "Parses with zero syntax diagnostics (tests/corpus.rs); uno-spec.md §3.6 (2026-10-05): an uncontextual stored lambda cannot infer its parameters, E0311."
+    },
+    {
+      "file": "tests/corpus/ok/parse_list_rest_headless.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0311"
+      ],
+      "authority": "Parses with zero syntax diagnostics (tests/corpus.rs); uno-spec.md §3.6 (2026-10-05): an uncontextual stored lambda cannot infer its parameters, E0311."
+    },
+    {
+      "file": "tests/corpus/ok/parse_newline_modes.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0502"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_patterns.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_template_multiline_hole.uno",
+      "kind": "check-accept",
+      "diagnostics": [],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_templates_tagged.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_trailing_commas.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0502"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/parse_type_decls.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/corpus/ok/templates.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/corpus.rs: zero syntax diagnostics; unresolved snippet names and bare imports remain semantic errors."
+    },
+    {
+      "file": "tests/e2e/negative/e0004_unicode_escape.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0004"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0007_float_infinity.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0007"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0300_unbound.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0311_field_non_record.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0311"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0401_coalesce_non_option.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0401"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0401_incomplete_if_value.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0401"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0401_optional_field_non_option.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0401"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0401_optional_pipe_non_option.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0401"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0401_type_mismatch.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0401"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0402_cannot_unify.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0402"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0402_imported_argument.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0401"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0410_abstract_bool.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0410"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0410_bool_return.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0410"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0412_incomplete_if_produce.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0412"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0412_statement_if_produce_type.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0412"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0413_div_by_zero.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0413"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0414_unused_binding.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0414"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0415_discard_wildcard.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0414"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0416_scalar_result_error.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0416"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0417_duplicate_binding.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0417"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0502_bare_user_import.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0502"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0502_file_missing_ext.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0502"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0502_module_not_found.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0502"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0503_extern_at_bytes_escape.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0503"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0601_unknown_field.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0601"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0631_single_ctor_payload.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0631"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0632_exported_record.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0632"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0632_list_of_records.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0632"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0632_nested_record_type.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0632"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0632_record_rest.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0632"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0633_type_equation.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0633"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0634_private_field.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0634"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0711_wrong_label.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0711"
+      ],
+      "authority": "tests/e2e_deliverable.rs:324, DECISIONS.md M4 E0711 and uno-spec.md section 15: a declared function call must reject an unlabeled argument with E0711."
+    },
+    {
+      "file": "tests/e2e/negative/e0712_imported_label.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0712"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0712_missing_label.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0712"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0713_extra_label.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0713"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0714_duplicate_label.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0714"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0801_non_exhaustive.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0801"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0802_redundant_arm.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0802"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0803_identity_match.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0803"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0804_single_arm_match.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0804"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0805_dead_condition.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0805"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0806_impossible_match_arm.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0806"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0807_adt_residual.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0807"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0807_option_residual.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0807"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0810_incomparable.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0810"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0811_dict_key.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0811"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0820_template_hole.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0820"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0830_bad_main.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0830"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0840_question.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0840"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0841_incomplete_if_return.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0841"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0841_return.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0841"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/e0841_return_in_value_block.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0841"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/lex_dirty.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0001"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/parse_dirty.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0013"
+      ],
+      "authority": "Existing diagnostic fixture; imported argument mismatch is E0401, unused payload is E0414, and absent named argument is E0712."
+    },
+    {
+      "file": "tests/e2e/negative/cycle/a.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0501"
+      ],
+      "authority": "tests/e2e_deliverable.rs:404: cyclic module graph must be rejected."
+    },
+    {
+      "file": "tests/fixtures/spec17.uno",
+      "kind": "web-program-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/fixtures/spec_12_1_read_user.uno",
+      "kind": "web-module-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/fixtures/spec_12_2_extern.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/fixtures/spec_2_4_leading_pipe_type.uno",
+      "kind": "web-module-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/fixtures/spec_2_4_pipeline_continuation.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/fixtures/spec_4_4_pipelines.uno",
+      "kind": "web-module-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/fixtures/spec_7_2_load_config.uno",
+      "kind": "web-module-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/fixtures/spec_8_3_let_forms.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/fixtures/spec_8_4_bind_then_await.uno",
+      "kind": "check-reject",
+      "diagnostics": [
+        "E0300"
+      ],
+      "authority": "tests/e2e_deliverable.rs:57-83; extern DOM types and snippet bindings have no declarations in these files."
+    },
+    {
+      "file": "tests/e2e/positive/adt_match.uno",
+      "kind": "web-program-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:225: complete positive programs."
+    },
+    {
+      "file": "tests/e2e/positive/async_result.uno",
+      "kind": "web-program-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:225: complete positive programs."
+    },
+    {
+      "file": "tests/e2e/positive/async_task.uno",
+      "kind": "web-program-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:225: complete positive programs."
+    },
+    {
+      "file": "tests/e2e/positive/extern_bind.uno",
+      "kind": "web-program-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:225: complete positive programs."
+    },
+    {
+      "file": "tests/e2e/positive/pipes_labels.uno",
+      "kind": "web-program-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:225: complete positive programs."
+    },
+    {
+      "file": "tests/e2e/positive/relevant_discard.uno",
+      "kind": "web-module-accept",
+      "diagnostics": [],
+      "authority": "tests/e2e_deliverable.rs:225: complete positive programs."
+    },
+    {
+      "file": "tests/fixtures/legacy_fmt_property_regression.uno",
+      "kind": "syntax-reject",
+      "diagnostics": [
+        "E0011"
+      ],
+      "authority": "tests/fmt_props.proptest-regressions: db3d8ff7134b69b60b74dec36316c795ee5b242de2b04491757bed7cdd50bf11; a let declaration cannot occur as a parenthesized expression."
+    }
+  ]
+}

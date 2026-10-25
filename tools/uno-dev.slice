@@ -1,0 +1,16 @@
+[Unit]
+Description=Uno long-running development services (servers, browsers)
+
+[Slice]
+# tools/safe-build --service: inspection servers and browsers that must run
+# alongside guarded builds, kept out of the agent host's own service cgroup.
+CPUQuota=400%
+CPUWeight=25
+MemoryAccounting=yes
+MemoryHigh=3G
+MemoryMax=4G
+MemorySwapMax=0
+TasksAccounting=yes
+TasksMax=1024
+IOAccounting=yes
+IOWeight=25

@@ -16,7 +16,7 @@ export function main(): Result<Int, ArithError> {
     None => "/tmp/uno-json-tool-out.json",
     Some(rest) => match list.head(of: rest) {
       None => "/tmp/uno-json-tool-out.json",
-      Some(path) => path,
+      Some(given) => given,
     },
   }
   let document = JsonArray([1, 2, 3, 4, 5] |> list.map(transform: (n) => JsonInt(n)))
@@ -34,12 +34,12 @@ export function main(): Result<Int, ArithError> {
       io.eprint(message: "invalid output path: " + e.message)
       produce Ok(1)
     },
-    Ok(validatedPath) => run(path: validatedPath, text: text, displayPath: outPath),
+    Ok(validatedPath) => run(file: validatedPath, text: text, displayPath: outPath),
   }
 }
 
-function run(path: Path, text: String, displayPath: String): Result<Int, ArithError> {
-  let writeCode = match fs.writeText(path: path, contents: text) {
+function run(file: Path, text: String, displayPath: String): Result<Int, ArithError> {
+  let writeCode = match fs.writeText(path: file, contents: text) {
     Err(e) => {
       io.eprint(message: "write failed: " + e.message)
       produce 1
@@ -50,7 +50,7 @@ function run(path: Path, text: String, displayPath: String): Result<Int, ArithEr
     },
   }
   if (writeCode != 0) { return Ok(writeCode) }
-  let back = match fs.readText(path: path, maximumBytes: 1048576) {
+  let back = match fs.readText(path: file, maximumBytes: 1048576) {
     Ok(value) => value,
     Err(e) => {
       io.eprint(message: "read failed: " + e.message)

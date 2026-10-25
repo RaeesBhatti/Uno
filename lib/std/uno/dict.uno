@@ -87,19 +87,19 @@ function replaceKey<K, V>(entries: List<Entry<K, V>>, key: K, value: V): Replace
 /// Transform values while preserving every key and its position.
 export function map<K, V, U>(
   over: Dict<K, V>,
-  transform: (K, V) => U,
+  transform: (key: K, value: V) => U,
 ): Dict<K, U> {
   return Dict(entries: mapEntries(entries: over.entries, transform: transform))
 }
 
 function mapEntries<K, V, U>(
   entries: List<Entry<K, V>>,
-  transform: (K, V) => U,
+  transform: (key: K, value: V) => U,
 ): List<Entry<K, U>> {
   return match entries {
     [] => [],
     [e, ...rest] => list.prepend(
-      item: Entry(key: e.key, value: transform(e.key, e.value)),
+      item: Entry(key: e.key, value: transform(key: e.key, value: e.value)),
       onto: mapEntries(entries: rest, transform: transform),
     ),
   }
@@ -119,18 +119,18 @@ export function length<K, V>(of: Dict<K, V>): Result<Int, ArithError> {
 /// Keep entries selected by `where`, retaining their original keys and order.
 export function filter<K, V>(
   over: Dict<K, V>,
-  where: (V) => Filter,
+  where: (value: V) => Filter,
 ): Dict<K, V> {
   return Dict(entries: filterEntries(entries: over.entries, where: where))
 }
 
 function filterEntries<K, V>(
   entries: List<Entry<K, V>>,
-  where: (V) => Filter,
+  where: (value: V) => Filter,
 ): List<Entry<K, V>> {
   return match entries {
     [] => [],
-    [e, ...rest] => match where(e.value) {
+    [e, ...rest] => match where(value: e.value) {
       Keep => list.prepend(
         item: e,
         onto: filterEntries(entries: rest, where: where),

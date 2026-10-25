@@ -6,6 +6,7 @@
 //   UNO_BIN=./bin/uno ./tools/validate.uno
 
 import "file:./lib.uno" as lib
+import "posix:io"
 import "file:./gates.uno" as gates
 
 export function main(): Int {
@@ -14,6 +15,14 @@ export function main(): Int {
   if (lib.ensureUno(bin: uno) != 0) {
     return 2
   } else {
-    return gates.validate(uno: uno)
+    return match args {
+      [] => gates.validate(uno: uno),
+      [_] => gates.validate(uno: uno),
+      [_, name] => gates.dispatchGate(name: name, uno: uno),
+      _ => {
+        io.eprint(message: "usage: validate.uno [compiler [gate]]")
+        produce 2
+      },
+    }
   }
 }

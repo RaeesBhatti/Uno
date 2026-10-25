@@ -5,7 +5,7 @@ type WorkResult = WorkResult(index: Int, label: String)
 extern "rt:compiler/module_check" {
   function run(
     jobs: List<Int>,
-    operation: (Int) => WorkResult,
+    operation: (job: Int) => WorkResult,
     lanes: Int,
   ): Result<List<WorkResult>, Int>
 }

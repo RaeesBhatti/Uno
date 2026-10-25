@@ -1,0 +1,16 @@
+[Unit]
+Description=Shared Uno engineering build budget
+
+[Slice]
+# Guarded builds/tests/benchmarks (tools/safe-build). One aggregate budget for
+# every descendant. Eight clang -O2 units peak at ~0.5 GiB each.
+CPUQuota=800%
+CPUWeight=25
+MemoryAccounting=yes
+MemoryHigh=8G
+MemoryMax=10G
+MemorySwapMax=0
+TasksAccounting=yes
+TasksMax=1024
+IOAccounting=yes
+IOWeight=25

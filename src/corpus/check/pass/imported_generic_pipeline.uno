@@ -15,7 +15,7 @@ function describe(error: ArithError): PipelineError {
 }
 
 export function transform(values: List<Int>): Result<List<Int>, PipelineError> {
-  let doubled: List<Int> = values |> list.map(transform: (value) => match value * 2 | Ok(result) => result | Err(_) => 0)
+  let doubled: List<Int> = values |> list.map(transform: (value) => match value * 2 | Ok(product) => product | Err(_) => 0)
   let present: Option<String> = try source(unused: 0) |> result.mapErr(to: describe)
   if (present) {
     return Ok(doubled)

@@ -5,5 +5,5 @@ export function main(): Int {
     Ok(v) => v,
     Err(_) => 0,
   }
-  return addBase(2)
+  return addBase(n: 2)
 }

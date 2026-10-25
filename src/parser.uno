@@ -6,10 +6,11 @@ import "uno:list"
 import "uno:string"
 import "uno:int"
 import "file:./util.uno" as util
+import "file:./operators.uno" as operators
 import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./diag.uno" as diag
 import { type Span, type Diagnostic, Span } from "file:./diag.uno"
-import "file:./token.uno" as token
+import "file:./token.uno" as tokenKinds
 import {
   type Token,
   type TokenKind,
@@ -86,6 +87,18 @@ import {
   type Module,
   type Decl,
   type Expr,
+  type NamedValue,
+  type LabeledValue,
+  type MatchArm,
+  type TemplateInterpolation,
+  type DictionaryEntry,
+  NamedValue,
+  LabeledValue,
+  MatchArm,
+  TemplateInterpolation,
+  DictionaryEntry,
+  PAlias,
+  PResolvedCtor,
   type TypeExpr,
   type Param,
   type Import,
@@ -263,13 +276,7 @@ type Parser = Parser(
   diagnoseBareLambda: Pred,
 )
 
-/// Host R-M2-18: shared nesting limit for recursive parse frames.
-function maxNestingDepth(seed: Int): Int {
-  if (seed != 0) {
-    return 0
-  }
-  return 500
-}
+let maximumNestingDepth = 500
 
 export function parse(tokens: List<Token>): ParseResult {
   let p0 = Parser(rest: tokens, diags: [], depth: 0, diagnoseBareLambda: Yes)
@@ -283,16 +290,11 @@ export function parse(tokens: List<Token>): ParseResult {
 function withDepth(p: Parser, span: Span): DepthR {
   let d = match p.depth + 1 {
     Ok(v) => v,
-    Err(_) => 9999,
+    Err(_) => panic("parser nesting depth overflow"),
   }
-  if (d > maxNestingDepth(seed: 0)) {
+  if (d > maximumNestingDepth) {
     return DepthR(
-      p: report(
-        p: p,
-        code: "E0024",
-        span: span,
-        message: "nesting too deep",
-      ),
+      p: rejectNesting(p: p, span: span),
       ok: No,
     )
   } else {
@@ -308,21 +310,39 @@ function withDepth(p: Parser, span: Span): DepthR {
   }
 }
 
+function rejectNesting(p: Parser, span: Span): Parser {
+  let rejected = report(p: p, code: "E0024", span: span, message: "nesting too deep")
+  return Parser(
+    rest: terminalTokens(tokens: rejected.rest),
+    diags: rejected.diags,
+    depth: rejected.depth,
+    diagnoseBareLambda: rejected.diagnoseBareLambda,
+  )
+}
+
+/// Nesting exhaustion rejects the complete parse. Retain the lexer's real
+/// EOF rather than continuing to parse fragments beyond the resource limit.
+function terminalTokens(tokens: List<Token>): List<Token> {
+  return match tokens {
+    [] => [],
+    [token, ...rest] => match token.kind {
+      TkEof => [token],
+      _ => terminalTokens(tokens: rest),
+    },
+  }
+}
+
 type DepthR = DepthR(p: Parser, ok: Pred)
 
 function dropDepth(p: Parser): Parser {
-  let d = match p.depth - 1 {
-    Ok(v) => if (v < 0) {
-      produce 0
-    } else {
-      produce v
-    },
-    Err(_) => 0,
+  let depth = match p.depth - 1 {
+    Ok(value) => value,
+    Err(_) => panic("parser nesting depth underflow"),
   }
   return Parser(
     rest: p.rest,
     diags: p.diags,
-    depth: d,
+    depth: depth,
     diagnoseBareLambda: p.diagnoseBareLambda,
   )
 }
@@ -330,74 +350,62 @@ function dropDepth(p: Parser): Parser {
 type ModAcc = ModAcc(p: Parser, imports: List<Import>, decls: List<Decl>)
 
 function parseModule(p: Parser, imports: List<Import>, decls: List<Decl>): ModAcc {
-  // Module-level recovery budget: one skip per token max, hard stop if decls explode.
+  // Every iteration consumes at least one token (`ensureProgress`), so the
+  // loop is bounded by the token stream; a valid module may declare any
+  // number of items. A declaration-count cap rejected large valid sources.
   let declN = match list.length(of: decls) {
     Ok(v) => v,
     Err(_) => 0,
   }
-  if (declN >= 8192) {
-    let t = peek(p: p)
-    return ModAcc(
-      p: report(
-        p: p,
-        code: "E0011",
-        span: t.span,
-        message: "module recovery limit exceeded (parse aborted to prevent hang)",
-      ),
-      imports: imports,
-      decls: decls,
-    )
-  } else {
-    let p1 = skipNl(p: p)
-    return match p1.rest {
-      [] => ModAcc(p: p1, imports: imports, decls: decls),
-      [t, ..._] => match t.kind {
-        TkEof => ModAcc(p: p1, imports: imports, decls: decls),
-        TkKwImport => {
-          // Host E0012: imports must appear before any declaration.
-          if (declN > 0) {
-            let pBad = report(
-              p: p1,
-              code: "E0012",
-              span: t.span,
-              message: "import must appear before any declaration",
-            )
-            let ir = parseImport(p: pBad)
-            let pN = ensureProgress(
-              before: p1,
-              after: ir.p,
-              why: "expected import to consume tokens",
-            )
-            produce parseModule(p: pN, imports: imports, decls: decls)
-          } else {
-            let ir = parseImport(p: p1)
-            let pN = ensureProgress(
-              before: p1,
-              after: ir.p,
-              why: "expected import to consume tokens",
-            )
-            produce parseModule(
-              p: pN,
-              imports: list.append(item: ir.imp, onto: imports),
-              decls: decls,
-            )
-          }
-        },
-        _ => {
-          let dr = parseDecl(p: p1)
+  let p1 = skipNl(p: p)
+  return match p1.rest {
+    [] => ModAcc(p: p1, imports: imports, decls: decls),
+    [t, ..._] => match t.kind {
+      TkEof => ModAcc(p: p1, imports: imports, decls: decls),
+      TkKwImport => {
+        // Host E0012: imports must appear before any declaration.
+        if (declN > 0) {
+          let pBad = report(
+            p: p1,
+            code: "E0012",
+            span: t.span,
+            message: "import must appear before any declaration",
+          )
+          let ir = parseImport(p: pBad)
           let pN = ensureProgress(
             before: p1,
-            after: dr.p,
-            why: "expected declaration to consume tokens",
+            after: ir.p,
+            why: "expected import to consume tokens",
+          )
+          produce parseModule(p: pN, imports: imports, decls: decls)
+        } else {
+          let ir = parseImport(p: p1)
+          let pN = ensureProgress(
+            before: p1,
+            after: ir.p,
+            why: "expected import to consume tokens",
           )
           produce parseModule(
             p: pN,
-            imports: imports,
-            decls: list.append(item: dr.decl, onto: decls),
+            imports: list.append(item: ir.imp, onto: imports),
+            decls: decls,
           )
-        },
+        }
       },
-    }
+      _ => {
+        let dr = parseDecl(p: p1)
+        let pN = ensureProgress(
+          before: p1,
+          after: dr.p,
+          why: "expected declaration to consume tokens",
+        )
+        produce parseModule(
+          p: pN,
+          imports: imports,
+          decls: list.append(item: dr.decl, onto: decls),
+        )
+      },
+    },
   }
 }
 
@@ -1056,13 +1064,24 @@ function parseParams(p: Parser, params: List<Param>): ParamsR {
               _ => parseParams(p: p3, params: list.append(item: param, onto: params)),
             }
           },
-          // Host: declared-function / extern params require `name: Type`.
+          // An omitted declared-function parameter annotation is well-formed
+          // syntax with a type hole; checking rejects it with E0311
+          // (R-PUBLIC-COMPLETE-INTERFACE). Extern parameters keep their own
+          // grammar, where a missing annotation is E0011.
+          TkComma => parseParams(
+            p: bump(p: p2),
+            params: list.append(item: Param(name: name, ty: TEHole, span: t.span), onto: params),
+          ),
+          TkRParen => ParamsR(
+            p: bump(p: p2),
+            params: list.append(item: Param(name: name, ty: TEHole, span: t.span), onto: params),
+          ),
           _ => {
             let pBad = report(
               p: p2,
               code: "E0011",
               span: t2.span,
-              message: "declared-function parameters require a type annotation: `name: Type`",
+              message: "expected `:`, `,` or `)` after parameter `" + name + "`",
             )
             produce parseParams(p: pBad, params: params)
           },
@@ -4310,6 +4329,13 @@ function parseExternNamedParam(
   params: List<Param>,
   parameters: List<ExternCParameter>,
 ): ExtParamsR {
+  if (name == "_") {
+    return ExtParamsR(
+      p: report(p: p, code: "E0011", span: span, message: "extern parameters require a named binding; `_` is a use-site wildcard"),
+      params: params,
+      parameters: parameters,
+    )
+  }
   let p1 = skipNl(p: p)
   let colon = peek(p: p1)
   let p2 = match colon.kind {
@@ -4550,7 +4576,7 @@ function parseProofBy(p: Parser, start: Span): ProofR {
     } else if (name == "congruence") {
       let expression = parseExpr(p: p0, minBp: 10)
       produce match expression.expr {
-        ECall(callee: EVar(name: "congruence", span: _), argLabels: ["using"], argVals: [using], span: _) =>
+        ECall(callee: EVar(name: "congruence", span: _), args: [LabeledValue(label: Some("using"), value: using)], span: _) =>
           ProofR(
             p: expression.p,
             step: ProofCongruence(
@@ -4585,7 +4611,7 @@ function parseProofUse(p: Parser): ProofR {
   let start = peek(p: p).span
   let expression = parseExpr(p: p, minBp: 10)
   return match expression.expr {
-    ECall(callee: _, argLabels: _, argVals: _, span: _) => ProofR(
+    ECall(callee: _, args: _, span: _) => ProofR(
       p: expression.p,
       step: ProofUse(
         call: expression.expr,
@@ -4947,6 +4973,18 @@ function typeExprWithLinear(ty: TypeExpr, linear: Bool): TypeExpr {
 }
 
 function parseTypeExpr(p: Parser): TyR {
+  let token = peek(p: p)
+  let entered = withDepth(p: p, span: token.span)
+  return match entered.ok {
+    No => TyR(p: entered.p, ty: TEHole),
+    Yes => {
+      let parsed = parseTypeExprGo(p: entered.p)
+      produce TyR(p: dropDepth(p: parsed.p), ty: parsed.ty)
+    },
+  }
+}
+
+function parseTypeExprGo(p: Parser): TyR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   // R-LINEAR: `=Name` / `=Name<…>` in type position.
@@ -4993,7 +5031,7 @@ function parseTypeExprBare(p: Parser): TyR {
         // R-LINEAR / R-TERNARY-style split: `Result<=File, E>` is `<` then `=File`.
         TkLtEq => {
           let afterLe = bump(p: p2)
-          let firstBare = parseTypeExprBare(p: skipNl(p: afterLe))
+          let firstBare = parseTypeExpr(p: skipNl(p: afterLe))
           let first = typeExprWithLinear(ty: firstBare.ty, linear: true)
           let pAfter = skipNl(p: firstBare.p)
           let tAfter = peek(p: pAfter)
@@ -5058,7 +5096,7 @@ function parseTypeExprBare(p: Parser): TyR {
     // Retain anonymous record fields. E0632 is a checker rule, not a parser
     // recovery path; erasing this syntax made invalid states indistinguishable
     // from explicit type holes and prevented lossless formatting.
-    TkLBrace => parseRecordType(p: bump(p: p0), names: [], fields: []),
+    TkLBrace => parseRecordType(p: bump(p: p0), fields: []),
     _ => {
       let p1 = report(p: p0, code: "E0011", span: t.span, message: "expected type expression")
       produce TyR(
@@ -5071,13 +5109,12 @@ function parseTypeExprBare(p: Parser): TyR {
 
 function parseRecordType(
   p: Parser,
-  names: List<String>,
-  fields: List<TypeExpr>,
+  fields: List<NamedValue<TypeExpr>>,
 ): TyR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   return match t.kind {
-    TkRBrace => TyR(p: bump(p: p0), ty: TERecord(names: names, fields: fields)),
+    TkRBrace => TyR(p: bump(p: p0), ty: TERecord(fields: fields)),
     TkLower(name) => {
       let p1 = skipNl(p: bump(p: p0))
       let colon = peek(p: p1)
@@ -5093,17 +5130,15 @@ function parseRecordType(
       let field = parseTypeExpr(p: p2)
       let p3 = skipNl(p: field.p)
       let separator = peek(p: p3)
-      let nextNames = list.append(item: name, onto: names)
-      let nextFields = list.append(item: field.ty, onto: fields)
+      let nextFields = list.append(item: NamedValue(name: name, value: field.ty), onto: fields)
       produce match separator.kind {
         TkComma => parseRecordType(
           p: bump(p: p3),
-          names: nextNames,
           fields: nextFields,
         ),
         TkRBrace => TyR(
           p: bump(p: p3),
-          ty: TERecord(names: nextNames, fields: nextFields),
+          ty: TERecord(fields: nextFields),
         ),
         _ => TyR(
           p: report(
@@ -5112,7 +5147,7 @@ function parseRecordType(
             span: separator.span,
             message: "expected `,` or `}` after record-type field",
           ),
-          ty: TERecord(names: nextNames, fields: nextFields),
+          ty: TERecord(fields: nextFields),
         ),
       }
     },
@@ -5127,12 +5162,14 @@ function parseRecordType(
         ),
         why: "record type field",
       ),
-      ty: TERecord(names: names, fields: fields),
+      ty: TERecord(fields: fields),
     ),
   }
 }
 
-/// `(T, U) => R` function type, or parenthesized type `(T)`.
+/// `(label: T, …) => R` function type (labels are the call protocol of values
+/// of this type, R-CALL-LABELS), the unlabeled spelling `(T, U) => R`, or the
+/// rejected parenthesized type `(T)`.
 function parseParenType(p: Parser): TyR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
@@ -5147,88 +5184,74 @@ function parseParenType(p: Parser): TyR {
           let ret = parseTypeExpr(p: skipNl(p: bump(p: p2)))
           produce TyR(p: ret.p, ty: TEFun(params: [], ret: ret.ty))
         },
-        _ => TyR(p: p1, ty: TEHole),
+        _ => TyR(
+          p: report(p: p1, code: "E0011", span: t.span, message: "empty `()` is not a type; a zero-parameter function type requires `() => ReturnType`"),
+          ty: TEHole,
+        ),
       }
     },
     _ => {
-      let first = parseTypeExpr(p: p0)
-      let p1 = skipNl(p: first.p)
+      let entries = parseFunctionTypeParams(p: p0, params: [])
+      let p1 = skipNl(p: entries.p)
       let t1 = peek(p: p1)
-      produce match t1.kind {
-        TkComma => {
-          let ar = parseMoreTypeParams(
-            p: bump(p: p1),
-            args: [first.ty],
-          )
-          let p2 = skipNl(p: ar.p)
-          let t2 = peek(p: p2)
-          let p3 = match t2.kind {
-            TkRParen => bump(p: p2),
-            _ => report(p: p2, code: "E0011", span: t2.span, message: "expected `)` in type"),
-          }
-          let p4 = skipNl(p: p3)
-          let t3 = peek(p: p4)
-          produce match t3.kind {
-            TkFatArrow => {
-              let ret = parseTypeExpr(p: skipNl(p: bump(p: p4)))
-              produce TyR(p: ret.p, ty: TEFun(params: ar.args, ret: ret.ty))
-            },
-            _ => TyR(
-              p: report(p: p4, code: "E0011", span: t3.span, message: "expected `=>` in function type"),
-              ty: TEFun(params: ar.args, ret: TEHole),
-            ),
-          }
+      let p2 = match t1.kind {
+        TkRParen => bump(p: p1),
+        _ => report(p: p1, code: "E0011", span: t1.span, message: "expected `,` or `)` in type"),
+      }
+      let p3 = skipNl(p: p2)
+      let t2 = peek(p: p3)
+      produce match t2.kind {
+        TkFatArrow => {
+          let ret = parseTypeExpr(p: skipNl(p: bump(p: p3)))
+          produce TyR(p: ret.p, ty: TEFun(params: entries.params, ret: ret.ty))
         },
-        TkRParen => {
-          let p2 = bump(p: p1)
-          let p3 = skipNl(p: p2)
+        _ => match entries.params {
           // Host E0014: no bare parenthesized type `(T)` — only `(…) => R`.
-          let t2 = peek(p: p3)
-          produce match t2.kind {
-            TkFatArrow => {
-              let ret = parseTypeExpr(p: skipNl(p: bump(p: p3)))
-              produce TyR(
-                p: ret.p,
-                ty: TEFun(params: [first.ty], ret: ret.ty),
-              )
-            },
-            _ => TyR(
-              p: report(
-                p: p2,
-                code: "E0014",
-                span: t2.span,
-                message: "no parenthesized type form exists (found token after `)`; expected `=>`)",
-              ),
-              ty: first.ty,
+          [LabeledValue(label: None, value: only)] => TyR(
+            p: report(
+              p: p2,
+              code: "E0014",
+              span: t2.span,
+              message: "no parenthesized type form exists (found token after `)`; expected `=>`)",
             ),
-          }
+            ty: only,
+          ),
+          _ => TyR(
+            p: report(p: p3, code: "E0011", span: t2.span, message: "expected `=>` in function type"),
+            ty: TEFun(params: entries.params, ret: TEHole),
+          ),
         },
-        _ => TyR(
-          p: report(p: p1, code: "E0011", span: t1.span, message: "expected `,` or `)` in type"),
-          ty: first.ty,
-        ),
       }
     },
   }
 }
 
-function parseMoreTypeParams(p: Parser, args: List<TypeExpr>): TyArgsR {
+type FunctionTypeParamsR = FunctionTypeParamsR(p: Parser, params: List<LabeledValue<TypeExpr>>)
+
+/// `label: Type` or `Type`, comma separated, up to (not including) `)`.
+function parseFunctionTypeParams(p: Parser, params: List<LabeledValue<TypeExpr>>): FunctionTypeParamsR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
-  return match t.kind {
-    TkRParen => TyArgsR(p: p0, args: args),
-    _ => {
-      let tr = parseTypeExpr(p: p0)
-      let p1 = skipNl(p: tr.p)
-      let t1 = peek(p: p1)
-      produce match t1.kind {
-        TkComma => parseMoreTypeParams(
-          p: bump(p: p1),
-          args: list.append(item: tr.ty, onto: args),
-        ),
-        _ => TyArgsR(p: p1, args: list.append(item: tr.ty, onto: args)),
-      }
+  let label = match t.kind {
+    TkLower(name) => match peek(p: skipNl(p: bump(p: p0))).kind {
+      TkColon => Some(name),
+      _ => None,
     },
+    _ => None,
+  }
+  let typeStart = match label {
+    None => p0,
+    Some(_) => skipNl(p: bump(p: skipNl(p: bump(p: p0)))),
+  }
+  let tr = parseTypeExpr(p: typeStart)
+  let next = list.append(item: LabeledValue(label: label, value: tr.ty), onto: params)
+  let p1 = skipNl(p: tr.p)
+  return match peek(p: p1).kind {
+    TkComma => match peek(p: skipNl(p: bump(p: p1))).kind {
+      TkRParen => FunctionTypeParamsR(p: skipNl(p: bump(p: p1)), params: next),
+      _ => parseFunctionTypeParams(p: bump(p: p1), params: next),
+    },
+    _ => FunctionTypeParamsR(p: p1, params: next),
   }
 }
 
@@ -5609,6 +5632,18 @@ function parseBlockItemsInnerGo(p: Parser, items: List<Expr>): ItemsR {
 type ExprR = ExprR(p: Parser, expr: Expr)
 
 function parseExpr(p: Parser, minBp: Int): ExprR {
+  let token = peek(p: p)
+  let entered = withDepth(p: p, span: token.span)
+  return match entered.ok {
+    No => ExprR(p: entered.p, expr: EInt(value: 0, span: token.span)),
+    Yes => {
+      let parsed = parseExprGo(p: entered.p, minBp: minBp)
+      produce ExprR(p: dropDepth(p: parsed.p), expr: parsed.expr)
+    },
+  }
+}
+
+function parseExprGo(p: Parser, minBp: Int): ExprR {
   let p0 = skipNl(p: p)
   let pref = parsePrefix(p: p0)
   return parseInfix(p: pref.p, lhs: pref.expr, minBp: minBp)
@@ -5618,7 +5653,7 @@ function parsePrefix(p: Parser): ExprR {
   let t = peek(p: p)
   return match t.kind {
     TkStar => {
-      let er = parseExpr(p: skipNl(p: bump(p: p)), minBp: 21)
+      let er = parseExpr(p: skipNl(p: bump(p: p)), minBp: operators.postfixBinding)
       let afterOwner = skipNl(p: er.p)
       let marker = peek(p: afterOwner)
       produce match marker.kind {
@@ -5637,11 +5672,11 @@ function parsePrefix(p: Parser): ExprR {
       }
     },
     TkBang => {
-      let er = parseExpr(p: skipNl(p: bump(p: p)), minBp: 21)
+      let er = parseExpr(p: skipNl(p: bump(p: p)), minBp: operators.postfixBinding)
       produce ExprR(p: er.p, expr: EUnary(op: UNot, operand: er.expr, span: t.span))
     },
     TkMinus => {
-      let er = parseExpr(p: skipNl(p: bump(p: p)), minBp: 21)
+      let er = parseExpr(p: skipNl(p: bump(p: p)), minBp: operators.postfixBinding)
       produce ExprR(p: er.p, expr: EUnary(op: UNeg, operand: er.expr, span: t.span))
     },
     TkKwTry => {
@@ -5649,7 +5684,7 @@ function parsePrefix(p: Parser): ExprR {
       produce ExprR(p: er.p, expr: ETry(inner: er.expr, span: t.span))
     },
     TkKwAwait => {
-      let er = parseExpr(p: skipNl(p: bump(p: p)), minBp: 21)
+      let er = parseExpr(p: skipNl(p: bump(p: p)), minBp: operators.postfixBinding)
       produce ExprR(p: er.p, expr: EAwait(inner: er.expr, span: t.span))
     },
     _ => parsePrimary(p: p),
@@ -5662,21 +5697,22 @@ function exprEnd(e: Expr): Int {
     EFloat(value: _, span: s) => s.end,
     EBool(value: _, span: s) => s.end,
     EStr(value: _, span: s) => s.end,
-    ETemplate(tag: _, parts: _, holes: _, span: s) => s.end,
+    ETemplate(tag: _, head: _, interpolations: _, span: s) => s.end,
     EVar(name: _, span: s) => s.end,
-    ECall(callee: _, argLabels: _, argVals: _, span: s) => s.end,
+    ECall(callee: _, args: _, span: s) => s.end,
     EBinary(op: _, left: _, right: _, span: s) => s.end,
     EUnary(op: _, operand: _, span: s) => s.end,
+    EExternBorrowAtBytes(storage: _, offset: _, span: s) => s.end,
     EIf(cond: _, thenItems: _, elseItems: _, span: s) => s.end,
     ETernary(cond: _, thenExpr: _, elseExpr: _, span: s) => s.end,
-    EMatch(scrut: _, pats: _, guards: _, bodies: _, span: s) => s.end,
+    EMatch(scrut: _, arms: _, span: s) => s.end,
     EBlock(items: _, span: s) => s.end,
     ELet(name: _, linear: _, ty: _, value: _, span: s) => s.end,
     ELetPattern(pat: _, value: _, span: s) => s.end,
     ELambda(params: _, body: _, span: s) => s.end,
     EList(items: _, span: s) => s.end,
-    ERecord(names: _, vals: _, span: s) => s.end,
-    EDict(keys: _, vals: _, span: s) => s.end,
+    ERecord(fields: _, span: s) => s.end,
+    EDict(entries: _, span: s) => s.end,
     EField(base: _, name: _, span: s) => s.end,
     EOptionalField(base: _, name: _, span: s) => s.end,
     EIndex(base: _, index: _, span: s) => s.end,
@@ -5696,24 +5732,25 @@ function exprStart(e: Expr): Int {
     EFloat(value: _, span: s) => s.start,
     EBool(value: _, span: s) => s.start,
     EStr(value: _, span: s) => s.start,
-    ETemplate(tag: tag, parts: _, holes: _, span: s) => match tag {
+    ETemplate(tag: tag, head: _, interpolations: _, span: s) => match tag {
       Some(callee) => exprStart(e: callee),
       None => s.start,
     },
     EVar(name: _, span: s) => s.start,
-    ECall(callee: callee, argLabels: _, argVals: _, span: _) => exprStart(e: callee),
+    ECall(callee: callee, args: _, span: _) => exprStart(e: callee),
     EBinary(op: _, left: left, right: _, span: _) => exprStart(e: left),
     EUnary(op: _, operand: _, span: s) => s.start,
+    EExternBorrowAtBytes(storage: _, offset: _, span: s) => s.start,
     EIf(cond: _, thenItems: _, elseItems: _, span: s) => s.start,
     ETernary(cond: cond, thenExpr: _, elseExpr: _, span: _) => exprStart(e: cond),
-    EMatch(scrut: _, pats: _, guards: _, bodies: _, span: s) => s.start,
+    EMatch(scrut: _, arms: _, span: s) => s.start,
     EBlock(items: _, span: s) => s.start,
     ELet(name: _, linear: _, ty: _, value: _, span: s) => s.start,
     ELetPattern(pat: _, value: _, span: s) => s.start,
     ELambda(params: _, body: _, span: s) => s.start,
     EList(items: _, span: s) => s.start,
-    ERecord(names: _, vals: _, span: s) => s.start,
-    EDict(keys: _, vals: _, span: s) => s.start,
+    ERecord(fields: _, span: s) => s.start,
+    EDict(entries: _, span: s) => s.start,
     EField(base: base, name: _, span: _) => exprStart(e: base),
     EOptionalField(base: base, name: _, span: _) => exprStart(e: base),
     EIndex(base: base, index: _, span: _) => exprStart(e: base),
@@ -5727,7 +5764,144 @@ function exprStart(e: Expr): Int {
   }
 }
 
+/// Check the actual expression tree, including left-growing Pratt chains.
+/// Metadata entries, labels, and text are not expression nesting levels.
+/// The traversal stops at the bound; no derived height is stored in the AST.
+function expressionWithinNestingDepth(expression: Expr, remaining: Int): Pred {
+  if (remaining <= 0) {
+    return No
+  }
+  let childBudget = match remaining - 1 {
+    Ok(value) => value,
+    Err(_) => panic("parser expression depth underflow"),
+  }
+  return match expression {
+    EInt(value: _, span: _) | EFloat(value: _, span: _) | EBool(value: _, span: _)
+      | EStr(value: _, span: _) | EVar(name: _, span: _) => Yes,
+    ETemplate(tag: tag, head: _, interpolations: interpolations, span: _) => {
+      let tagDepth = match tag {
+        None => Yes,
+        Some(value) => expressionWithinNestingDepth(expression: value, remaining: childBudget),
+      }
+      produce if (tagDepth == No) {
+        produce No
+      } else {
+        produce entryExpressionsWithinNestingDepth(
+          entries: interpolations,
+          children: (entry: TemplateInterpolation) => [entry.value],
+          remaining: childBudget,
+        )
+      }
+    },
+    ECall(callee: callee, args: args, span: _) => if (
+      expressionWithinNestingDepth(expression: callee, remaining: childBudget) == No
+    ) {
+      produce No
+    } else {
+      produce entryExpressionsWithinNestingDepth(
+        entries: args,
+        children: (entry: LabeledValue<Expr>) => [entry.value],
+        remaining: childBudget,
+      )
+    },
+    EBinary(op: _, left: left, right: right, span: _)
+      | EExternBorrowAtBytes(storage: left, offset: right, span: _)
+      | EIndex(base: left, index: right, span: _)
+      | EPipe(op: _, subject: left, stage: right, span: _) =>
+      expressionsWithinNestingDepth(expressions: [left, right], remaining: childBudget),
+    EUnary(op: _, operand: value, span: _)
+      | EField(base: value, name: _, span: _)
+      | EOptionalField(base: value, name: _, span: _)
+      | ETry(inner: value, span: _)
+      | EAwait(inner: value, span: _)
+      | EReturn(inner: value, span: _)
+      | EProduce(inner: value, span: _)
+      | EPanic(inner: value, span: _)
+      | EInspect(inner: value, span: _)
+      | ELet(name: _, linear: _, ty: _, value: value, span: _)
+      | ELetPattern(pat: _, value: value, span: _)
+      | ELambda(params: _, body: value, span: _) =>
+      expressionWithinNestingDepth(expression: value, remaining: childBudget),
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => if (
+      expressionWithinNestingDepth(expression: cond, remaining: childBudget) == No
+      || expressionsWithinNestingDepth(expressions: thenItems, remaining: childBudget) == No
+    ) {
+      produce No
+    } else {
+      produce expressionsWithinNestingDepth(expressions: elseItems, remaining: childBudget)
+    },
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) =>
+      expressionsWithinNestingDepth(expressions: [cond, thenExpr, elseExpr], remaining: childBudget),
+    EMatch(scrut: scrut, arms: arms, span: _) => if (
+      expressionWithinNestingDepth(expression: scrut, remaining: childBudget) == No
+    ) {
+      produce No
+    } else {
+      produce entryExpressionsWithinNestingDepth(
+        entries: arms,
+        children: (arm: MatchArm) => match arm.guard {
+          None => [arm.body],
+          Some(condition) => [condition, arm.body],
+        },
+        remaining: childBudget,
+      )
+    },
+    EBlock(items: items, span: _) | EList(items: items, span: _) =>
+      expressionsWithinNestingDepth(expressions: items, remaining: childBudget),
+    ERecord(fields: fields, span: _) => entryExpressionsWithinNestingDepth(
+      entries: fields,
+      children: (field: NamedValue<Expr>) => [field.value],
+      remaining: childBudget,
+    ),
+    EDict(entries: entries, span: _) => entryExpressionsWithinNestingDepth(
+      entries: entries,
+      children: (entry: DictionaryEntry) => [entry.key, entry.value],
+      remaining: childBudget,
+    ),
+  }
+}
+
+function expressionsWithinNestingDepth(expressions: List<Expr>, remaining: Int): Pred {
+  return match expressions {
+    [] => Yes,
+    [expression, ...rest] => if (
+      expressionWithinNestingDepth(expression: expression, remaining: remaining) == No
+    ) {
+      produce No
+    } else {
+      produce expressionsWithinNestingDepth(expressions: rest, remaining: remaining)
+    },
+  }
+}
+
+function entryExpressionsWithinNestingDepth<T>(
+  entries: List<T>,
+  children: (item: T) => List<Expr>,
+  remaining: Int,
+): Pred {
+  return match entries {
+    [] => Yes,
+    [entry, ...rest] => if (
+      expressionsWithinNestingDepth(expressions: children(item: entry), remaining: remaining) == No
+    ) {
+      produce No
+    } else {
+      produce entryExpressionsWithinNestingDepth(entries: rest, children: children, remaining: remaining)
+    },
+  }
+}
+
 function parseInfix(p: Parser, lhs: Expr, minBp: Int): ExprR {
+  let available = match maximumNestingDepth - p.depth {
+    Ok(value) => match value + 1 {
+      Ok(budget) => budget,
+      Err(_) => panic("parser expression depth budget overflow"),
+    },
+    Err(_) => panic("parser expression depth budget overflow"),
+  }
+  if (expressionWithinNestingDepth(expression: lhs, remaining: available) == No) {
+    return ExprR(p: rejectNesting(p: p, span: peek(p: p).span), expr: lhs)
+  }
   // Adjacent template-tag fold (no skipNl): `sql`x``, `a.b`x``, `(sql)`x``.
   let tAdj = peek(p: p)
   return match tAdj.kind {
@@ -5800,8 +5974,9 @@ function applyTemplateTag(p: Parser, lhs: Expr, minBp: Int, tAdj: Token): ExprR 
       } else {
         let er = parsePrimary(p: p)
         let tagged = match er.expr {
-          ETemplate(tag: _, parts: parts, holes: holes, span: span) =>
-            ETemplate(tag: Some(lhs), parts: parts, holes: holes, span: span),
+          ETemplate(tag: _, head: head, interpolations: interpolations, span: span) =>
+            ETemplate(tag: Some(lhs), head: head, interpolations: interpolations, span: span),
+          EStr(value: text, span: span) => ETemplate(tag: Some(lhs), head: text, interpolations: [], span: span),
           _ => er.expr,
         }
         return parseInfix(p: er.p, lhs: tagged, minBp: minBp)
@@ -5816,16 +5991,16 @@ function parseInfixOps(p: Parser, lhs: Expr, minBp: Int): ExprR {
   // postfix call / field / index
   return match t.kind {
     TkLParen => {
-      if (minBp > 21) {
+      if (minBp > operators.postfixBinding) {
         produce ExprR(p: p0, expr: lhs)
       } else {
-        let ar = parseCallArgs(p: bump(p: p0), labels: [], vals: [])
-        let call = ECall(callee: lhs, argLabels: ar.labels, argVals: ar.vals, span: t.span)
+        let ar = parseCallArgs(p: bump(p: p0), args: [])
+        let call = ECall(callee: lhs, args: ar.args, span: t.span)
         produce parseInfix(p: ar.p, lhs: call, minBp: minBp)
       }
     },
     TkDot => {
-      if (minBp > 21) {
+      if (minBp > operators.postfixBinding) {
         produce ExprR(p: p0, expr: lhs)
       } else {
         let p1 = bump(p: p0)
@@ -5833,7 +6008,7 @@ function parseInfixOps(p: Parser, lhs: Expr, minBp: Int): ExprR {
         let t2 = peek(p: p2)
         produce match t2.kind {
           TkLower(name) => {
-            let field = EField(base: lhs, name: name, span: t.span)
+            let field = EField(base: lhs, name: name, span: diag.span(start: exprStart(e: lhs), end: t2.span.end))
             produce parseInfix(p: bump(p: p2), lhs: field, minBp: minBp)
           },
           // Host E0026: module-qualified constructors / types are banned.
@@ -5854,7 +6029,7 @@ function parseInfixOps(p: Parser, lhs: Expr, minBp: Int): ExprR {
       }
     },
     TkQuestionDot => {
-      if (minBp > 21) {
+      if (minBp > operators.postfixBinding) {
         produce ExprR(p: p0, expr: lhs)
       } else {
         let p1 = bump(p: p0)
@@ -5886,7 +6061,7 @@ function parseInfixOps(p: Parser, lhs: Expr, minBp: Int): ExprR {
       }
     },
     TkLBracket => {
-      if (minBp > 21) {
+      if (minBp > operators.postfixBinding) {
         produce ExprR(p: p0, expr: lhs)
       } else {
         let er = parseExpr(p: bump(p: p0), minBp: 0)
@@ -5910,7 +6085,7 @@ function parseInfixOps(p: Parser, lhs: Expr, minBp: Int): ExprR {
       // ternary: cond ? then : else. Host E0001 when then-arm is not an expr.
       // Ternary binds more weakly than `||` (3) but more strongly than a
       // pipeline (1): `a || b ? x : y` means `(a || b) ? x : y`.
-      let lbp = 2
+      let lbp = operators.ternaryBinding
       if (minBp > lbp) {
         produce ExprR(p: p0, expr: lhs)
       } else {
@@ -6023,15 +6198,16 @@ function parseInfixOps(p: Parser, lhs: Expr, minBp: Int): ExprR {
       let opR = binOpOf(kind: t.kind)
       produce match opR {
         None => ExprR(p: p0, expr: lhs),
-        Some(opInfo) => {
-          if (minBp > opInfo.lbp) {
+        Some(op) => {
+          let syntax = operators.binary(op: op)
+          if (minBp > syntax.leftBinding) {
             produce ExprR(p: p0, expr: lhs)
           } else {
             let rhs = parseExpr(
               p: skipNl(p: bump(p: p0)),
-              minBp: opInfo.rbp,
+              minBp: syntax.rightBinding,
             )
-            let bin = EBinary(op: opInfo.op, left: lhs, right: rhs.expr, span: t.span)
+            let bin = EBinary(op: op, left: lhs, right: rhs.expr, span: t.span)
             produce parseInfix(p: rhs.p, lhs: bin, minBp: minBp)
           }
         },
@@ -6045,8 +6221,8 @@ function parseInfixOps(p: Parser, lhs: Expr, minBp: Int): ExprR {
 /// call. Both share exactly the same stage grammar and precedence.
 function parsePipeInfix(p: Parser, lhs: Expr, minBp: Int, op: PipeOp): ExprR {
   // Host pipe is left-associative and weaker than the ordinary infixes.
-  let lbp = 1
-  let stageMinBp = 2
+  let lbp = operators.pipeBinding
+  let stageMinBp = operators.tighterThan(binding: operators.pipeBinding)
   if (minBp > lbp) {
     return ExprR(p: p, expr: lhs)
   }
@@ -6083,33 +6259,30 @@ function parsePipeInfix(p: Parser, lhs: Expr, minBp: Int, op: PipeOp): ExprR {
   }
 }
 
-type OpInfo = OpInfo(op: BinOp, lbp: Int, rbp: Int)
-
-function binOpOf(kind: TokenKind): Option<OpInfo> {
+function binOpOf(kind: TokenKind): Option<BinOp> {
   return match kind {
-    TkPipePipe => Some(OpInfo(op: OpOr, lbp: 3, rbp: 4)),
-    TkAmpAmp => Some(OpInfo(op: OpAnd, lbp: 5, rbp: 6)),
-    TkEqEq => Some(OpInfo(op: OpEq, lbp: 9, rbp: 10)),
-    TkBangEq => Some(OpInfo(op: OpNe, lbp: 9, rbp: 10)),
-    TkLt => Some(OpInfo(op: OpLt, lbp: 9, rbp: 10)),
-    TkLtEq => Some(OpInfo(op: OpLe, lbp: 9, rbp: 10)),
-    TkGt => Some(OpInfo(op: OpGt, lbp: 9, rbp: 10)),
-    TkGtEq => Some(OpInfo(op: OpGe, lbp: 9, rbp: 10)),
-    TkPlus => Some(OpInfo(op: OpAdd, lbp: 11, rbp: 12)),
-    TkMinus => Some(OpInfo(op: OpSub, lbp: 11, rbp: 12)),
-    TkStar => Some(OpInfo(op: OpMul, lbp: 13, rbp: 14)),
-    TkSlash => Some(OpInfo(op: OpDiv, lbp: 13, rbp: 14)),
-    TkPercent => Some(OpInfo(op: OpRem, lbp: 13, rbp: 14)),
-    // Right associative: `a ?? b ?? c` = `a ?? (b ?? c)`.
-    TkQuestionQuestion => Some(OpInfo(op: OpCoalesce, lbp: 7, rbp: 7)),
+    TkPipePipe => Some(OpOr),
+    TkAmpAmp => Some(OpAnd),
+    TkEqEq => Some(OpEq),
+    TkBangEq => Some(OpNe),
+    TkLt => Some(OpLt),
+    TkLtEq => Some(OpLe),
+    TkGt => Some(OpGt),
+    TkGtEq => Some(OpGe),
+    TkPlus => Some(OpAdd),
+    TkMinus => Some(OpSub),
+    TkStar => Some(OpMul),
+    TkSlash => Some(OpDiv),
+    TkPercent => Some(OpRem),
+    TkQuestionQuestion => Some(OpCoalesce),
     _ => None,
   }
 }
 
-type CallArgsR = CallArgsR(p: Parser, labels: List<String>, vals: List<Expr>)
+type CallArgsR = CallArgsR(p: Parser, args: List<LabeledValue<Expr>>)
 
-function parseCallArgs(p: Parser, labels: List<String>, vals: List<Expr>): CallArgsR {
-  let argN = match list.length(of: vals) {
+function parseCallArgs(p: Parser, args: List<LabeledValue<Expr>>): CallArgsR {
+  let argN = match list.length(of: args) {
     Ok(v) => v,
     Err(_) => 0,
   }
@@ -6122,19 +6295,22 @@ function parseCallArgs(p: Parser, labels: List<String>, vals: List<Expr>): CallA
         span: tStop.span,
         message: "call-arg recovery limit exceeded",
       ),
-      labels: labels,
-      vals: vals,
+      args: args,
     )
   } else {
-    return parseCallArgsGo(p: p, labels: labels, vals: vals)
+    return parseCallArgsGo(p: p, args: args)
   }
 }
 
-function parseCallArgsGo(p: Parser, labels: List<String>, vals: List<Expr>): CallArgsR {
+function parseCallArgsGo(p: Parser, args: List<LabeledValue<Expr>>): CallArgsR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   return match t.kind {
-    TkRParen => CallArgsR(p: bump(p: p0), labels: labels, vals: vals),
+    TkRParen => CallArgsR(p: bump(p: p0), args: args),
+    TkEof => CallArgsR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "expected `)` to close argument list"),
+      args: args,
+    ),
     _ => {
       // label: expr  or  expr  or  bare lower pun
       let p1 = p0
@@ -6154,11 +6330,10 @@ function parseCallArgsGo(p: Parser, labels: List<String>, vals: List<Expr>): Cal
           produce match t3.kind {
             TkComma => parseCallArgs(
               p: bump(p: p4),
-              labels: labels,
-              vals: vals,
+              args: args,
             ),
-            TkRParen => CallArgsR(p: bump(p: p4), labels: labels, vals: vals),
-            _ => parseCallArgs(p: p4, labels: labels, vals: vals),
+            TkRParen => CallArgsR(p: bump(p: p4), args: args),
+            _ => parseCallArgs(p: p4, args: args),
           }
         },
         TkLower(lab) => {
@@ -6173,13 +6348,11 @@ function parseCallArgsGo(p: Parser, labels: List<String>, vals: List<Expr>): Cal
               produce match t3.kind {
                 TkComma => parseCallArgs(
                   p: bump(p: p4),
-                  labels: list.append(item: lab, onto: labels),
-                  vals: list.append(item: er.expr, onto: vals),
+                  args: list.append(item: LabeledValue(label: Some(lab), value: er.expr), onto: args),
                 ),
                 TkRParen => CallArgsR(
                   p: bump(p: p4),
-                  labels: list.append(item: lab, onto: labels),
-                  vals: list.append(item: er.expr, onto: vals),
+                  args: list.append(item: LabeledValue(label: Some(lab), value: er.expr), onto: args),
                 ),
                 _ => {
                   let pN = ensureProgress(
@@ -6189,8 +6362,7 @@ function parseCallArgsGo(p: Parser, labels: List<String>, vals: List<Expr>): Cal
                   )
                   produce parseCallArgs(
                     p: pN,
-                    labels: list.append(item: lab, onto: labels),
-                    vals: list.append(item: er.expr, onto: vals),
+                    args: list.append(item: LabeledValue(label: Some(lab), value: er.expr), onto: args),
                   )
                 },
               }
@@ -6208,13 +6380,11 @@ function parseCallArgsGo(p: Parser, labels: List<String>, vals: List<Expr>): Cal
               produce match t3.kind {
                 TkComma => parseCallArgs(
                   p: bump(p: p4),
-                  labels: list.append(item: "", onto: labels),
-                  vals: list.append(item: er.expr, onto: vals),
+                  args: list.append(item: LabeledValue(label: None, value: er.expr), onto: args),
                 ),
                 TkRParen => CallArgsR(
                   p: bump(p: p4),
-                  labels: list.append(item: "", onto: labels),
-                  vals: list.append(item: er.expr, onto: vals),
+                  args: list.append(item: LabeledValue(label: None, value: er.expr), onto: args),
                 ),
                 _ => {
                   let pN = ensureProgress(
@@ -6224,8 +6394,7 @@ function parseCallArgsGo(p: Parser, labels: List<String>, vals: List<Expr>): Cal
                   )
                   produce parseCallArgs(
                     p: pN,
-                    labels: list.append(item: "", onto: labels),
-                    vals: list.append(item: er.expr, onto: vals),
+                    args: list.append(item: LabeledValue(label: None, value: er.expr), onto: args),
                   )
                 },
               }
@@ -6239,13 +6408,11 @@ function parseCallArgsGo(p: Parser, labels: List<String>, vals: List<Expr>): Cal
           produce match t3.kind {
             TkComma => parseCallArgs(
               p: bump(p: p4),
-              labels: list.append(item: "", onto: labels),
-              vals: list.append(item: er.expr, onto: vals),
+              args: list.append(item: LabeledValue(label: None, value: er.expr), onto: args),
             ),
             TkRParen => CallArgsR(
               p: bump(p: p4),
-              labels: list.append(item: "", onto: labels),
-              vals: list.append(item: er.expr, onto: vals),
+              args: list.append(item: LabeledValue(label: None, value: er.expr), onto: args),
             ),
             _ => {
               let pN = ensureProgress(
@@ -6255,8 +6422,7 @@ function parseCallArgsGo(p: Parser, labels: List<String>, vals: List<Expr>): Cal
               )
               produce parseCallArgs(
                 p: pN,
-                labels: list.append(item: "", onto: labels),
-                vals: list.append(item: er.expr, onto: vals),
+                args: list.append(item: LabeledValue(label: None, value: er.expr), onto: args),
               )
             },
           }
@@ -6394,8 +6560,8 @@ function parsePrimary(p: Parser): ExprR {
     TkTemplateHead(head) => parseTemplate(
       p: bump(p: p),
       start: t.span,
-      parts: [head],
-      holes: [],
+      head: head,
+      interpolations: [],
     ),
     TkKwTrue => ExprR(p: bump(p: p), expr: EBool(value: true, span: t.span)),
     TkKwFalse => ExprR(p: bump(p: p), expr: EBool(value: false, span: t.span)),
@@ -6474,7 +6640,7 @@ function parseBracePrimary(p: Parser, start: Span): ExprR {
       // In expression position `{}` is the empty dictionary/record value.
       // Function and control-flow blocks are parsed by parseBlockItems and do
       // not enter this primary-expression path.
-      produce ExprR(p: bump(p: p0), expr: EDict(keys: [], vals: [], span: start))
+      produce ExprR(p: bump(p: p0), expr: EDict(entries: [], span: start))
     },
     // Host E0027: record spread is `...p`, not `..p`.
     TkDotDot => ExprR(
@@ -6484,7 +6650,7 @@ function parseBracePrimary(p: Parser, start: Span): ExprR {
         span: t.span,
         message: "record spread is `...p`",
       ),
-      expr: ERecord(names: [], vals: [], span: start),
+      expr: ERecord(fields: [], span: start),
     ),
     TkLower(name) => {
       let p1 = bump(p: p0)
@@ -6498,8 +6664,7 @@ function parseBracePrimary(p: Parser, start: Span): ExprR {
           produce parseRecordFields(
             p: skipNl(p: er.p),
             start: start,
-            names: [name],
-            vals: [er.expr],
+            fields: [NamedValue(name: name, value: er.expr)],
           )
         },
         _ => {
@@ -6523,14 +6688,13 @@ function parseBracePrimary(p: Parser, start: Span): ExprR {
           produce parseDictFields(
             p: skipNl(p: er.p),
             start: start,
-            keys: [EStr(value: name, span: t.span)],
-            vals: [er.expr],
+            entries: [DictionaryEntry(key: EStr(value: name, span: t.span), value: er.expr)],
           )
         },
-        _ => ExprR(
-          p: report(p: p1, code: "E0011", span: t2.span, message: "expected `:` in record"),
-          expr: EDict(keys: [], vals: [], span: start),
-        ),
+        _ => {
+          let block = parseBlockItemsInner(p: p0, items: [])
+          produce ExprR(p: block.p, expr: EBlock(items: block.items, span: start))
+        },
       }
     },
     TkInt(key) => {
@@ -6542,14 +6706,13 @@ function parseBracePrimary(p: Parser, start: Span): ExprR {
           produce parseDictFields(
             p: skipNl(p: er.p),
             start: start,
-            keys: [EInt(value: key, span: t.span)],
-            vals: [er.expr],
+            entries: [DictionaryEntry(key: EInt(value: key, span: t.span), value: er.expr)],
           )
         },
-        _ => ExprR(
-          p: report(p: p1, code: "E0011", span: t1.span, message: "expected `:` in record"),
-          expr: EDict(keys: [], vals: [], span: start),
-        ),
+        _ => {
+          let block = parseBlockItemsInner(p: p0, items: [])
+          produce ExprR(p: block.p, expr: EBlock(items: block.items, span: start))
+        },
       }
     },
     _ => {
@@ -6562,15 +6725,14 @@ function parseBracePrimary(p: Parser, start: Span): ExprR {
 function parseDictFields(
   p: Parser,
   start: Span,
-  keys: List<Expr>,
-  vals: List<Expr>,
+  entries: List<DictionaryEntry>,
 ): ExprR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   return match t.kind {
     TkRBrace => ExprR(
       p: bump(p: p0),
-      expr: EDict(keys: keys, vals: vals, span: start),
+      expr: EDict(entries: entries, span: start),
     ),
     TkComma => {
       let p1 = skipNl(p: bump(p: p0))
@@ -6578,13 +6740,12 @@ function parseDictFields(
       produce match keyToken.kind {
         TkRBrace => ExprR(
           p: bump(p: p1),
-          expr: EDict(keys: keys, vals: vals, span: start),
+          expr: EDict(entries: entries, span: start),
         ),
         _ => parseDictEntry(
           p: p1,
           start: start,
-          keys: keys,
-          vals: vals,
+          entries: entries,
         ),
       }
     },
@@ -6595,7 +6756,7 @@ function parseDictFields(
         span: t.span,
         message: "expected `}` to close dictionary literal",
       ),
-      expr: EDict(keys: keys, vals: vals, span: start),
+      expr: EDict(entries: entries, span: start),
     ),
     _ => ExprR(
       p: report(
@@ -6604,7 +6765,7 @@ function parseDictFields(
         span: t.span,
         message: "expected `,` or `}` in dictionary literal",
       ),
-      expr: EDict(keys: keys, vals: vals, span: start),
+      expr: EDict(entries: entries, span: start),
     ),
   }
 }
@@ -6612,8 +6773,7 @@ function parseDictFields(
 function parseDictEntry(
   p: Parser,
   start: Span,
-  keys: List<Expr>,
-  vals: List<Expr>,
+  entries: List<DictionaryEntry>,
 ): ExprR {
   let keyToken = peek(p: p)
   let keyExpr = match keyToken.kind {
@@ -6629,7 +6789,7 @@ function parseDictEntry(
         span: keyToken.span,
         message: "dictionary keys must be literal expressions",
       ),
-      expr: EDict(keys: keys, vals: vals, span: start),
+      expr: EDict(entries: entries, span: start),
     ),
     Some(key) => {
       let p2 = bump(p: p)
@@ -6640,8 +6800,7 @@ function parseDictEntry(
           produce parseDictFields(
             p: value.p,
             start: start,
-            keys: list.append(item: key, onto: keys),
-            vals: list.append(item: value.expr, onto: vals),
+            entries: list.append(item: DictionaryEntry(key: key, value: value.expr), onto: entries),
           )
         },
         _ => ExprR(
@@ -6651,7 +6810,7 @@ function parseDictEntry(
             span: colon.span,
             message: "expected `:` after dictionary key",
           ),
-          expr: EDict(keys: keys, vals: vals, span: start),
+          expr: EDict(entries: entries, span: start),
         ),
       }
     },
@@ -6661,8 +6820,7 @@ function parseDictEntry(
 function parseRecordFields(
   p: Parser,
   start: Span,
-  names: List<String>,
-  vals: List<Expr>,
+  fields: List<NamedValue<Expr>>,
 ): ExprR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
@@ -6676,13 +6834,12 @@ function parseRecordFields(
           produce parseRecordFields(
             p: er.p,
             start: start,
-            names: list.append(item: name, onto: names),
-            vals: list.append(item: er.expr, onto: vals),
+            fields: list.append(item: NamedValue(name: name, value: er.expr), onto: fields),
           )
         },
         _ => ExprR(
           p: report(p: p1, code: "E0011", span: t1.span, message: "expected `:` in record"),
-          expr: ERecord(names: names, vals: vals, span: start),
+          expr: ERecord(fields: fields, span: start),
         ),
       }
     },
@@ -6695,13 +6852,12 @@ function parseRecordFields(
           produce parseRecordFields(
             p: er.p,
             start: start,
-            names: list.append(item: name, onto: names),
-            vals: list.append(item: er.expr, onto: vals),
+            fields: list.append(item: NamedValue(name: name, value: er.expr), onto: fields),
           )
         },
         _ => ExprR(
           p: report(p: p1, code: "E0011", span: t1.span, message: "expected `:` in record"),
-          expr: ERecord(names: names, vals: vals, span: start),
+          expr: ERecord(fields: fields, span: start),
         ),
       }
     },
@@ -6715,13 +6871,12 @@ function parseRecordFields(
           produce parseRecordFields(
             p: er.p,
             start: start,
-            names: list.append(item: name, onto: names),
-            vals: list.append(item: er.expr, onto: vals),
+            fields: list.append(item: NamedValue(name: name, value: er.expr), onto: fields),
           )
         },
         _ => ExprR(
           p: report(p: p1, code: "E0011", span: t1.span, message: "expected `:` in record"),
-          expr: ERecord(names: names, vals: vals, span: start),
+          expr: ERecord(fields: fields, span: start),
         ),
       }
     },
@@ -6738,13 +6893,12 @@ function parseRecordFields(
               produce parseRecordFields(
                 p: er.p,
                 start: start,
-                names: list.append(item: name, onto: names),
-                vals: list.append(item: er.expr, onto: vals),
+                fields: list.append(item: NamedValue(name: name, value: er.expr), onto: fields),
               )
             },
             _ => ExprR(
               p: report(p: p2, code: "E0011", span: t2.span, message: "expected `:` in record"),
-              expr: ERecord(names: names, vals: vals, span: start),
+              expr: ERecord(fields: fields, span: start),
             ),
           }
         },
@@ -6757,13 +6911,12 @@ function parseRecordFields(
               produce parseRecordFields(
                 p: er.p,
                 start: start,
-                names: list.append(item: name, onto: names),
-                vals: list.append(item: er.expr, onto: vals),
+                fields: list.append(item: NamedValue(name: name, value: er.expr), onto: fields),
               )
             },
             _ => ExprR(
               p: report(p: p2, code: "E0011", span: t2.span, message: "expected `:` in record"),
-              expr: ERecord(names: names, vals: vals, span: start),
+              expr: ERecord(fields: fields, span: start),
             ),
           }
         },
@@ -6777,33 +6930,32 @@ function parseRecordFields(
               produce parseRecordFields(
                 p: er.p,
                 start: start,
-                names: list.append(item: name, onto: names),
-                vals: list.append(item: er.expr, onto: vals),
+                fields: list.append(item: NamedValue(name: name, value: er.expr), onto: fields),
               )
             },
             _ => ExprR(
               p: report(p: p2, code: "E0011", span: t2.span, message: "expected `:` in record"),
-              expr: ERecord(names: names, vals: vals, span: start),
+              expr: ERecord(fields: fields, span: start),
             ),
           }
         },
         TkRBrace => ExprR(
           p: bump(p: p1),
-          expr: ERecord(names: names, vals: vals, span: start),
+          expr: ERecord(fields: fields, span: start),
         ),
         _ => ExprR(
           p: report(p: p1, code: "E0011", span: t1.span, message: "expected record field"),
-          expr: ERecord(names: names, vals: vals, span: start),
+          expr: ERecord(fields: fields, span: start),
         ),
       }
     },
     TkRBrace => ExprR(
       p: bump(p: p0),
-      expr: ERecord(names: names, vals: vals, span: start),
+      expr: ERecord(fields: fields, span: start),
     ),
     _ => ExprR(
       p: report(p: p0, code: "E0011", span: t.span, message: "expected `,` or `}` in record"),
-      expr: ERecord(names: names, vals: vals, span: start),
+      expr: ERecord(fields: fields, span: start),
     ),
   }
 }
@@ -6820,54 +6972,48 @@ function templateTagDepth(e: Expr): Int {
   }
 }
 
-/// Parse hole expressions after TkTemplateHead, then middles/tail.
-/// Desugars to string concat: head + expr + mid + expr + ... + tail.
+/// Commit an interpolation only after its real following text token exists.
+/// Rejected syntax retains the already committed prefix for parser recovery;
+/// its diagnostics prohibit checking, formatting, or emitting this module.
 function parseTemplate(
   p: Parser,
   start: Span,
-  parts: List<String>,
-  holes: List<Expr>,
+  head: String,
+  interpolations: List<TemplateInterpolation>,
 ): ExprR {
-  // Hole expr tokens were emitted between head and middle/tail by the lexer.
-  let er = parseExpr(p: skipNl(p: p), minBp: 0)
-  let nextHoles = list.append(item: er.expr, onto: holes)
-  let p1 = skipNl(p: er.p)
-  let t = peek(p: p1)
-  return match t.kind {
-    TkTemplateMiddle(mid) => {
-      produce parseTemplate(
-        p: bump(p: p1),
-        start: start,
-        parts: list.append(item: mid, onto: parts),
-        holes: nextHoles,
-      )
-    },
-    TkTemplateTail(tail) => ExprR(
-      p: bump(p: p1),
-      expr: ETemplate(
-        tag: None,
-        parts: list.append(item: tail, onto: parts),
-        holes: nextHoles,
-        span: start,
+  let value = parseExpr(p: skipNl(p: p), minBp: 0)
+  let after = skipNl(p: value.p)
+  let token = peek(p: after)
+  return match token.kind {
+    TkTemplateMiddle(text) => parseTemplate(
+      p: bump(p: after),
+      start: start,
+      head: head,
+      interpolations: list.append(
+        item: TemplateInterpolation(value: value.expr, followingText: text),
+        onto: interpolations,
       ),
     ),
-    TkTemplateComplete(tail) => ExprR(
-      p: bump(p: p1),
+    TkTemplateTail(text) => ExprR(
+      p: bump(p: after),
       expr: ETemplate(
         tag: None,
-        parts: list.append(item: tail, onto: parts),
-        holes: nextHoles,
-        span: start,
+        head: head,
+        interpolations: list.append(
+          item: TemplateInterpolation(value: value.expr, followingText: text),
+          onto: interpolations,
+        ),
+        span: diag.span(start: start.start, end: token.span.end),
       ),
     ),
     _ => ExprR(
       p: report(
-        p: p1,
+        p: after,
         code: "E0011",
-        span: t.span,
+        span: token.span,
         message: "expected template middle or tail after hole",
       ),
-      expr: ETemplate(tag: None, parts: parts, holes: nextHoles, span: start),
+      expr: ETemplate(tag: None, head: head, interpolations: interpolations, span: start),
     ),
   }
 }
@@ -7275,6 +7421,17 @@ function parseListLit(p: Parser, start: Span, items: List<Expr>): ExprR {
 }
 
 function parseIf(p: Parser, start: Span): ExprR {
+  let entered = withDepth(p: p, span: start)
+  return match entered.ok {
+    No => ExprR(p: entered.p, expr: EInt(value: 0, span: start)),
+    Yes => {
+      let parsed = parseIfGo(p: entered.p, start: start)
+      produce ExprR(p: dropDepth(p: parsed.p), expr: parsed.expr)
+    },
+  }
+}
+
+function parseIfGo(p: Parser, start: Span): ExprR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   // Host: if condition must be parenthesized.
@@ -7368,9 +7525,9 @@ function parseMatch(p: Parser, start: Span): ExprR {
   let t = peek(p: p0)
   return match t.kind {
     TkLBrace => {
-      let ar = parseMatchArms(p: bump(p: p0), pats: [], guards: [], bodies: [])
+      let ar = parseMatchArms(p: bump(p: p0), arms: [])
       // Host: match must have at least one arm (parser-level; check also E0804).
-      let armN = match list.length(of: ar.pats) {
+      let armN = match list.length(of: ar.arms) {
         Ok(v) => v,
         Err(_) => 0,
       }
@@ -7384,9 +7541,7 @@ function parseMatch(p: Parser, start: Span): ExprR {
           ),
           expr: EMatch(
             scrut: scrut.expr,
-            pats: ar.pats,
-            guards: ar.guards,
-            bodies: ar.bodies,
+            arms: ar.arms,
             span: start,
           ),
         )
@@ -7395,39 +7550,33 @@ function parseMatch(p: Parser, start: Span): ExprR {
           p: ar.p,
           expr: EMatch(
             scrut: scrut.expr,
-            pats: ar.pats,
-            guards: ar.guards,
-            bodies: ar.bodies,
+            arms: ar.arms,
             span: start,
           ),
         )
       }
     },
     TkPipe => {
-      let ar = parseBarMatchArms(p: p0, pats: [], guards: [], bodies: [])
+      let ar = parseBarMatchArms(p: p0, arms: [])
       produce ExprR(
         p: ar.p,
         expr: EMatch(
           scrut: scrut.expr,
-          pats: ar.pats,
-          guards: ar.guards,
-          bodies: ar.bodies,
+          arms: ar.arms,
           span: start,
         ),
       )
     },
     _ => ExprR(
       p: report(p: p0, code: "E0011", span: t.span, message: "expected `{` or `|` after match"),
-      expr: EMatch(scrut: scrut.expr, pats: [], guards: [], bodies: [], span: start),
+      expr: EMatch(scrut: scrut.expr, arms: [], span: start),
     ),
   }
 }
 
 type ArmsR = ArmsR(
   p: Parser,
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
 )
 
 type GuardR = GuardR(p: Parser, guard: Option<Expr>)
@@ -7463,17 +7612,16 @@ function parseOptionalMatchGuard(p: Parser): GuardR {
 /// step owns exactly one arm separator and cannot consume the next arm.
 function parseBarMatchArms(
   p: Parser,
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
 ): ArmsR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   return match t.kind {
     TkPipe => {
       let p1 = skipNl(p: bump(p: p0))
+      let armStart = peek(p: p1)
       let pr = parseArmPatterns(p: p1, pats: [])
-      let guardR = parseOptionalMatchGuard(p: pr.p)
+      let guardR = parseOptionalMatchGuard(p: checkOrPatternBindings(p: pr.p, pats: pr.pats, span: armStart.span))
       let p2 = skipNl(p: guardR.p)
       let t2 = peek(p: p2)
       let p3 = match t2.kind {
@@ -7485,41 +7633,31 @@ function parseBarMatchArms(
         alternatives: pr.pats,
         guard: guardR.guard,
         body: body.expr,
-        pats: pats,
-        guards: guards,
-        bodies: bodies,
+        arms: arms,
       )
-      let nextPats = expanded.pats
-      let nextGuards = expanded.guards
-      let nextBodies = expanded.bodies
+      let nextArms = expanded
       let p4 = skipNl(p: body.p)
       let t4 = peek(p: p4)
       produce match t4.kind {
         TkPipe => parseBarMatchArms(
           p: p4,
-          pats: nextPats,
-          guards: nextGuards,
-          bodies: nextBodies,
+          arms: nextArms,
         ),
-        _ => ArmsR(p: p4, pats: nextPats, guards: nextGuards, bodies: nextBodies),
+        _ => ArmsR(p: p4, arms: nextArms),
       }
     },
     _ => ArmsR(
       p: report(p: p0, code: "E0011", span: t.span, message: "match must have at least one arm"),
-      pats: pats,
-      guards: guards,
-      bodies: bodies,
+      arms: arms,
     ),
   }
 }
 
 function parseMatchArms(
   p: Parser,
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
+  arms: List<MatchArm>,
 ): ArmsR {
-  let armN = match list.length(of: pats) {
+  let armN = match list.length(of: arms) {
     Ok(v) => v,
     Err(_) => 0,
   }
@@ -7532,20 +7670,16 @@ function parseMatchArms(
         span: tStop.span,
         message: "match-arm recovery limit exceeded (parse aborted to prevent hang)",
       ),
-      pats: pats,
-      guards: guards,
-      bodies: bodies,
+      arms: arms,
     )
   } else {
     let p0 = skipNl(p: p)
     let t = peek(p: p0)
     return match t.kind {
-      TkRBrace => ArmsR(p: bump(p: p0), pats: pats, guards: guards, bodies: bodies),
+      TkRBrace => ArmsR(p: bump(p: p0), arms: arms),
       TkEof => ArmsR(
         p: report(p: p0, code: "E0011", span: t.span, message: "unclosed match"),
-        pats: pats,
-        guards: guards,
-        bodies: bodies,
+        arms: arms,
       ),
       _ => {
         // optional leading |
@@ -7553,8 +7687,9 @@ function parseMatchArms(
           TkPipe => skipNl(p: bump(p: p0)),
           _ => p0,
         }
+        let armStart = peek(p: p1)
         let pr = parseArmPatterns(p: p1, pats: [])
-        let guardR = parseOptionalMatchGuard(p: pr.p)
+        let guardR = parseOptionalMatchGuard(p: checkOrPatternBindings(p: pr.p, pats: pr.pats, span: armStart.span))
         let p2 = skipNl(p: guardR.p)
         let t2 = peek(p: p2)
         let p3 = match t2.kind {
@@ -7579,15 +7714,11 @@ function parseMatchArms(
           alternatives: pr.pats,
           guard: guardR.guard,
           body: body.expr,
-          pats: pats,
-          guards: guards,
-          bodies: bodies,
+          arms: arms,
         )
         produce parseMatchArms(
           p: pN,
-          pats: expanded.pats,
-          guards: expanded.guards,
-          bodies: expanded.bodies,
+          arms: expanded,
         )
       },
     }
@@ -7599,6 +7730,82 @@ function parseMatchArms(
 type PatR = PatR(p: Parser, pat: Pattern)
 
 type ArmPatsR = ArmPatsR(p: Parser, pats: List<Pattern>)
+
+/// R-OR-PATTERN: every alternative of an or-pattern binds the same names.
+/// Alternatives become separate arms below, so this is checked here, where
+/// the source arm still exists.
+function checkOrPatternBindings(p: Parser, pats: List<Pattern>, span: Span): Parser {
+  return match pats {
+    [] => p,
+    [_] => p,
+    [first, ...rest] => {
+      let expected = patternBinderNames(pat: first, acc: [])
+      produce match inconsistentOrBinding(expected: expected, alternatives: rest) {
+        None => p,
+        Some(name) => report(
+          p: p,
+          code: "E0401",
+          span: span,
+          message: "or-pattern binding `" + name + "` is not bound by every alternative; all alternatives must bind the same names",
+        ),
+      }
+    },
+  }
+}
+
+function inconsistentOrBinding(expected: List<String>, alternatives: List<Pattern>): Option<String> {
+  return match alternatives {
+    [] => None,
+    [alternative, ...rest] => {
+      let actual = patternBinderNames(pat: alternative, acc: [])
+      produce match firstNameMissing(names: expected, in: actual) {
+        Some(name) => Some(name),
+        None => match firstNameMissing(names: actual, in: expected) {
+          Some(name) => Some(name),
+          None => inconsistentOrBinding(expected: expected, alternatives: rest),
+        },
+      }
+    },
+  }
+}
+
+function firstNameMissing(names: List<String>, in: List<String>): Option<String> {
+  return match names {
+    [] => None,
+    [name, ...rest] => match list.find(in: in, item: name) {
+      None => Some(name),
+      Some(_) => firstNameMissing(names: rest, in: in),
+    },
+  }
+}
+
+function patternBinderNames(pat: Pattern, acc: List<String>): List<String> {
+  return match pat {
+    PWild | PLitInt(value: _) | PLitStr(value: _) | PLitBool(value: _) | PLitVoid => acc,
+    PResolvedCtor(resolved: _) => panic("parser cannot contain resolved code generation patterns"),
+    PBind(name: name, linear: _) => if (name == "_") { produce acc } else { produce list.prepend(item: name, onto: acc) },
+    PAlias(pattern: inner, name: name) => patternBinderNames(pat: inner, acc: if (name == "_") { produce acc } else { produce list.prepend(item: name, onto: acc) }),
+    PCtor(name: _, args: args) => patternArgumentBinderNames(args: args, acc: acc),
+    PList(items: items, rest: rest) => patternListBinderNames(items: items, acc: match rest {
+      None => acc,
+      Some(name) => if (name == "_") { produce acc } else { produce list.prepend(item: name, onto: acc) },
+    }),
+  }
+}
+
+function patternArgumentBinderNames(args: List<LabeledValue<Pattern>>, acc: List<String>): List<String> {
+  return match args {
+    [] => acc,
+    [argument, ...rest] => patternArgumentBinderNames(args: rest, acc: patternBinderNames(pat: argument.value, acc: acc)),
+  }
+}
+
+function patternListBinderNames(items: List<Pattern>, acc: List<String>): List<String> {
+  return match items {
+    [] => acc,
+    [item, ...rest] => patternListBinderNames(items: rest, acc: patternBinderNames(pat: item, acc: acc)),
+  }
+}
 
 /// An or-pattern is represented as adjacent arms with the same body. This
 /// keeps one canonical Pattern representation throughout checking and codegen.
@@ -7632,7 +7839,16 @@ function patternAlreadyIn(pat: Pattern, pats: List<Pattern>): Pred {
 
 function patternsSame(left: Pattern, right: Pattern): Pred {
   return match left {
+    PResolvedCtor(resolved: _) => panic("parser cannot contain resolved code generation patterns"),
     PWild => match right { PWild => Yes, _ => No },
+    PAlias(pattern: leftPattern, name: leftName) => match right {
+      PAlias(pattern: rightPattern, name: rightName) => if (leftName == rightName) {
+        produce patternsSame(left: leftPattern, right: rightPattern)
+      } else {
+        produce No
+      },
+      _ => No,
+    },
     PBind(name: a, linear: _) => match right {
       PBind(name: b, linear: _) => if (a == b) { produce Yes } else { produce No },
       _ => No,
@@ -7656,7 +7872,7 @@ function patternsSame(left: Pattern, right: Pattern): Pred {
     PLitVoid => match right { PLitVoid => Yes, _ => No },
     PCtor(name: a, args: aa) => match right {
       PCtor(name: b, args: ba) => if (a == b) {
-        produce patternListsSame(left: aa, right: ba)
+        produce patternArgumentsSame(left: aa, right: ba)
       } else {
         produce No
       },
@@ -7669,6 +7885,24 @@ function patternsSame(left: Pattern, right: Pattern): Pred {
         produce No
       },
       _ => No,
+    },
+  }
+}
+
+function patternArgumentsSame(
+  left: List<LabeledValue<Pattern>>,
+  right: List<LabeledValue<Pattern>>,
+): Pred {
+  return match left {
+    [] => match right { [] => Yes, _ => No },
+    [argument, ...rest] => match right {
+      [] => No,
+      [other, ...others] => if (optionNamesSame(left: argument.label, right: other.label) == Yes
+        && patternsSame(left: argument.value, right: other.value) == Yes) {
+        produce patternArgumentsSame(left: rest, right: others)
+      } else {
+        produce No
+      },
     },
   }
 }
@@ -7697,29 +7931,19 @@ function optionNamesSame(left: Option<String>, right: Option<String>): Pred {
   }
 }
 
-type ExpandedArms = ExpandedArms(
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
-)
-
 function expandArm(
   alternatives: List<Pattern>,
   guard: Option<Expr>,
   body: Expr,
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
-): ExpandedArms {
+  arms: List<MatchArm>,
+): List<MatchArm> {
   return match alternatives {
-    [] => ExpandedArms(pats: pats, guards: guards, bodies: bodies),
+    [] => arms,
     [alternative, ...rest] => expandArm(
       alternatives: rest,
       guard: guard,
       body: body,
-      pats: list.append(item: alternative, onto: pats),
-      guards: list.append(item: guard, onto: guards),
-      bodies: list.append(item: body, onto: bodies),
+      arms: list.append(item: MatchArm(pattern: alternative, guard: guard, body: body), onto: arms),
     ),
   }
 }
@@ -7766,6 +7990,40 @@ function parseBlockLetNamed(
 }
 
 function parsePattern(p: Parser): PatR {
+  let token = peek(p: p)
+  let entered = withDepth(p: p, span: token.span)
+  return match entered.ok {
+    No => PatR(p: entered.p, pat: PWild),
+    Yes => {
+      let parsed = parsePatternPrimary(p: entered.p)
+      let after = skipNl(p: parsed.p)
+      let result = match peek(p: after).kind {
+        TkKwAs => {
+          let binderParser = skipNl(p: bump(p: after))
+          let binder = peek(p: binderParser)
+          produce match binder.kind {
+            TkLower(name) => if (name == "_") {
+              produce PatR(
+                p: report(p: bump(p: binderParser), code: "E0019", span: binder.span, message: "pattern alias requires a named binding"),
+                pat: parsed.pat,
+              )
+            } else {
+              produce PatR(p: bump(p: binderParser), pat: PAlias(pattern: parsed.pat, name: name))
+            },
+            _ => PatR(
+              p: report(p: binderParser, code: "E0011", span: binder.span, message: "expected binding name after `as`"),
+              pat: parsed.pat,
+            ),
+          }
+        },
+        _ => PatR(p: after, pat: parsed.pat),
+      }
+      produce PatR(p: dropDepth(p: result.p), pat: result.pat)
+    },
+  }
+}
+
+function parsePatternPrimary(p: Parser): PatR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   return match t.kind {
@@ -7873,13 +8131,17 @@ function parsePattern(p: Parser): PatR {
   }
 }
 
-type PatArgsR = PatArgsR(p: Parser, args: List<Pattern>)
+type PatArgsR = PatArgsR(p: Parser, args: List<LabeledValue<Pattern>>)
 
-function parsePatArgs(p: Parser, args: List<Pattern>): PatArgsR {
+function parsePatArgs(p: Parser, args: List<LabeledValue<Pattern>>): PatArgsR {
   let p0 = skipNl(p: p)
   let t = peek(p: p0)
   return match t.kind {
     TkRParen => PatArgsR(p: bump(p: p0), args: args),
+    TkEof => PatArgsR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "expected `)` to close constructor pattern"),
+      args: args,
+    ),
     TkLower(lab) => {
       let p1 = bump(p: p0)
       let p2 = skipNl(p: p1)
@@ -7893,22 +8155,22 @@ function parsePatArgs(p: Parser, args: List<Pattern>): PatArgsR {
           produce match t3.kind {
             TkComma => parsePatArgs(
               p: bump(p: p3),
-              args: list.append(item: pr.pat, onto: args),
+              args: list.append(item: LabeledValue(label: Some(lab), value: pr.pat), onto: args),
             ),
             TkRParen => PatArgsR(
               p: bump(p: p3),
-              args: list.append(item: pr.pat, onto: args),
+              args: list.append(item: LabeledValue(label: Some(lab), value: pr.pat), onto: args),
             ),
-            _ => parsePatArgs(p: p3, args: list.append(item: pr.pat, onto: args)),
+            _ => parsePatArgs(p: p3, args: list.append(item: LabeledValue(label: Some(lab), value: pr.pat), onto: args)),
           }
         },
         TkComma => parsePatArgs(
           p: bump(p: p2),
-          args: list.append(item: PBind(name: lab, linear: false), onto: args),
+          args: list.append(item: LabeledValue(label: None, value: PBind(name: lab, linear: false)), onto: args),
         ),
         TkRParen => PatArgsR(
           p: bump(p: p2),
-          args: list.append(item: PBind(name: lab, linear: false), onto: args),
+          args: list.append(item: LabeledValue(label: None, value: PBind(name: lab, linear: false)), onto: args),
         ),
         _ => {
           let pr = parsePattern(p: p0)
@@ -7917,13 +8179,13 @@ function parsePatArgs(p: Parser, args: List<Pattern>): PatArgsR {
           produce match t3.kind {
             TkComma => parsePatArgs(
               p: bump(p: p3),
-              args: list.append(item: pr.pat, onto: args),
+              args: list.append(item: LabeledValue(label: None, value: pr.pat), onto: args),
             ),
             TkRParen => PatArgsR(
               p: bump(p: p3),
-              args: list.append(item: pr.pat, onto: args),
+              args: list.append(item: LabeledValue(label: None, value: pr.pat), onto: args),
             ),
-            _ => parsePatArgs(p: p3, args: list.append(item: pr.pat, onto: args)),
+            _ => parsePatArgs(p: p3, args: list.append(item: LabeledValue(label: None, value: pr.pat), onto: args)),
           }
         },
       }
@@ -7935,13 +8197,13 @@ function parsePatArgs(p: Parser, args: List<Pattern>): PatArgsR {
       produce match t3.kind {
         TkComma => parsePatArgs(
           p: bump(p: p3),
-          args: list.append(item: pr.pat, onto: args),
+          args: list.append(item: LabeledValue(label: None, value: pr.pat), onto: args),
         ),
         TkRParen => PatArgsR(
           p: bump(p: p3),
-          args: list.append(item: pr.pat, onto: args),
+          args: list.append(item: LabeledValue(label: None, value: pr.pat), onto: args),
         ),
-        _ => parsePatArgs(p: p3, args: list.append(item: pr.pat, onto: args)),
+        _ => parsePatArgs(p: p3, args: list.append(item: LabeledValue(label: None, value: pr.pat), onto: args)),
       }
     },
   }
@@ -7952,6 +8214,10 @@ function parseListPat(p: Parser, items: List<Pattern>, rest: Option<String>): Pa
   let t = peek(p: p0)
   return match t.kind {
     TkRBracket => PatR(p: bump(p: p0), pat: PList(items: items, rest: rest)),
+    TkEof => PatR(
+      p: report(p: p0, code: "E0011", span: t.span, message: "expected `]` to close list pattern"),
+      pat: PList(items: items, rest: rest),
+    ),
     TkEllipsis => {
       // Host E0019: a rest pattern must be last.
       let p1 = skipNl(p: bump(p: p0))
@@ -8031,7 +8297,7 @@ function isValidPipeStage(e: Expr): Pred {
   return match e {
     EVar(name: _, span: _) => Yes,
     EField(base: _, name: _, span: _) => Yes,
-    ECall(callee: _, argLabels: _, argVals: _, span: _) => Yes,
+    ECall(callee: _, args: _, span: _) => Yes,
     // Parenthesized stages are still just expressions; host rejects `(f)`.
     _ => No,
   }

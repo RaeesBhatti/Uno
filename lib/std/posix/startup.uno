@@ -7,6 +7,11 @@
 
 import "uno:int" as int
 import "posix:env" as env
+import "posix:signal_policy" as signalPolicy
+import {
+  ManagedIoEstablished,
+  ManagedIoFailed,
+} from "posix:signal_policy"
 
 extern "<stdint.h>" for posix {}
 extern "<stddef.h>" for posix {}
@@ -339,6 +344,15 @@ function fatalJoinWithLiveOwners(
 function run(unused: Int): Int {
   if (unused != 0) {
     return panic("startup.run unused must be 0")
+  }
+  // Install before validation/reporting and before any managed thread can
+  // write a pipe, socket, or inherited stdio descriptor.
+  match signalPolicy.establishManagedIo() {
+    ManagedIoEstablished => void,
+    ManagedIoFailed(code) => fatalStatus(
+      operation: "signal(SIGPIPE, SIG_IGN)",
+      code: CInt(value: code.value),
+    ),
   }
   let stackSize = configuredStackSize(unused: 0)
   let =storage = makeAttributesStorage()

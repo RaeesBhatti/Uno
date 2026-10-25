@@ -22,6 +22,10 @@ ABI path and foreign name, never by a coincidental local function name.
   and abort.
 - `posix:clock` provides wall/monotonic milliseconds and bounded sleep.
 - `posix:random` provides bounded operating-system CSPRNG output.
+- `posix:gzip` produces complete RFC 1952 gzip members using runtime-loaded
+  system zlib. `level(value:)` validates the abstract `GzipLevel` (1–9), and
+  `compress(bytes:, level:)` requires that explicit level. There is no default
+  compression level or decompressor.
 - `posix:http_client` and `posix:http_server` provide bounded asynchronous TLS
   requests and streaming server transfers over the shared reactor. Response
   validation/filtering and wire-head construction remain in Uno; the native
@@ -31,8 +35,18 @@ ABI path and foreign name, never by a coincidental local function name.
   validates and copies those borrowed values without a handwritten host header.
 
 `uno:bytes` preserves arbitrary bytes including NUL. Contiguous storage,
-slicing, indexed access, and UTF-8 validation are native leaves; balanced
+slicing, indexed access, substring search (`bytes.indexOf`, bounded
+`memchr`/`memcmp` scanning), and UTF-8 validation are native leaves; balanced
 joining and endian codecs are ordinary Uno.
+
+`uno:string.toLowerCase(of: String): String` performs locale-independent
+Unicode 17.0 Default Case Conversion, matching ECMAScript `toLowerCase`,
+including unconditional expansions (U+0130 → U+0069 U+0307) and contextual
+Final_Sigma. POSIX uses generated ranges and an ASCII fast path; web delegates
+to the JavaScript engine (which must support Unicode 17.0 for version parity).
+Regenerate the pinned tables with `node tools/unicode/generate-case-tables.mjs`.
+The native runtime gate runs `tests/string-lowercase.mjs` against Node Unicode
+17.0 for every scalar, property boundaries, sigma contexts, and long inputs.
 
 ## Files and ownership
 
@@ -183,11 +197,13 @@ the bounded partial captures.
 
 `runWithInput`, `runInherited`, and `spawnInteractive` are Uno conveniences.
 `runInherited` is implemented with `spawn` and `wait`; a wait failure returns
-the still-owned child. The old stringly operations are explicitly named
-`runLegacy`, `runWithInputLegacy`, and `runInheritLegacy` while compiler tooling
-migrates to validated `Command` values. These compatibility functions are Uno
-code over `run`, `spawn`, and `wait`; they do not widen the native ABI. The
-duplicate positional `runBounded` primitive has been removed.
+the still-owned child. `command` validates external command text: a string
+containing `/` selects an exact executable path; a bare name selects PATH
+lookup. It also validates each argv element without supplying execution policy.
+`completedCapture` accepts a bounded outcome and returns only a complete binary
+capture; resource and cleanup failures retain diagnostic context as explicit
+errors, and unreleased child authority follows the terminal cleanup policy.
+CLI callers map `Signaled(signal)` to `128 + signal` at the CLI boundary.
 
 The POSIX LLVM backend has a Uno-owned descriptor reactor with generation and
 reactor identities, bounded poll storage, nonblocking descriptor adoption, and
@@ -205,8 +221,40 @@ The POSIX runtime rejects rather than silently expanding these boundaries:
 - process timeout: 1 ms–24 hours;
 - finite process stdin: 0–64 MiB;
 - captured stdout/stderr: 0–64 MiB each;
-- random request: 0–64 MiB.
+- random request: 0–64 MiB;
+- gzip input: 0–64 MiB (including empty input).
 
 The compiler itself should still be invoked with an outer timeout and
 `UNO_MAX_HEAP_BYTES`; these host limits complement, rather than replace, the
 library's operation-specific bounds.
+
+## Gzip ownership and failures
+
+`posix:gzip` loads Linux `libz.so.1`/`libz.so` or macOS `libz.1.dylib` candidates
+with `dlopen`/`dlsym`, including system and Homebrew paths. It requires no zlib
+headers or link-time dependency. `deflateInit2_` receives the loaded zlib version
+and the actual size of the private stable `z_stream` layout. The settings are
+explicit: DEFLATED method, window bits 31 (15 + 16 for gzip), memory level 8,
+default strategy, and the validated caller's level. Zeroed allocator fields
+select zlib's documented malloc/free allocator; zlib's internal working memory
+is host memory. Input copying and output capacity are charged to
+`UNO_MAX_HEAP_BYTES` through `uno:managed_storage`.
+
+The input length is checked before library loading or buffer allocation. A
+private length validator permits testing the 64 MiB + 1 boundary without
+constructing that input. Because zlib retains buffer addresses in its stream,
+compression first copies the immutable input into owned storage. `deflateBound`
+sizes the output; both buffers include one extra byte. Every initialized or
+failed initialization path calls `deflateEnd`, and all buffer and library
+cleanup is attempted before returning. Successful output is NUL-terminated and
+adopted into immutable `Bytes` without a second output copy; its reservation
+moves into the ARC backing and is released with that backing.
+
+`GzipError(message:)` reports and logs invalid levels, oversized input, missing
+library/symbol (including the symbol name), allocation failure, invalid bounds,
+incomplete output, and library cleanup failure. Every zlib status has a distinct
+named diagnostic (`Z_ERRNO`, `Z_STREAM_ERROR`, `Z_DATA_ERROR`, `Z_MEM_ERROR`,
+`Z_BUF_ERROR`, `Z_VERSION_ERROR`, and unexpected success/dictionary statuses).
+Primary and cleanup failures retain both diagnostics. Managed heap admission
+failure remains the runtime's loud resource-limit failure, consistent with
+other POSIX storage consumers.

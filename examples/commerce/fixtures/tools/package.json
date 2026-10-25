@@ -1,0 +1,13 @@
+{
+  "name": "uno-commerce-fixture-images",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Generates the original product artwork used by the commerce catalog fixture.",
+  "type": "module",
+  "scripts": {
+    "generate": "node generate-images.mjs --out ../images"
+  },
+  "dependencies": {
+    "sharp": "0.34.5"
+  }
+}

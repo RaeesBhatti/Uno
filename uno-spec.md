@@ -188,8 +188,9 @@ against what the tag accepts:
   declares a parameter labeled `holes:` (`List<H>`). ``tag`a${h}b` `` desugars
   to the pipe `["a", "b"] |> tag(holes: [h])` — the piped value is the one
   sanctioned unlabeled flow (§5.1), so the sugar's semantics are exactly the
-  core's (§1). The tag's *type* is nameless as always (§5.2):
-  `(List<String>, List<H>) => R`, fixing the hole type `H` and the template's
+  core's (§1). As a function type (§5.2) the tag is
+  `(parts: List<String>, holes: List<H>) => R` (its first label is whatever the
+  tag declares), fixing the hole type `H` and the template's
   result `R`. (Heterogeneous holes are encoded by making `H` an ADT of the
   tag's module — and `H` can never be a record: `List<record>` is E0632, §3.2.)
 
@@ -314,8 +315,8 @@ Mechanics:
   spread update may neither add, remove, nor retype fields. **Records cannot be
   named as type aliases** (§16); a named shape is an ADT (§3.3).
 - Dot on a record is field access (§6). Field types may be functions;
-  `handlers.cancel(t)` is field access followed by an ordinary call of a function
-  *value* (positional, §5.2).
+  `handlers.cancel(task: t)` is field access followed by an ordinary labeled call
+  of a function *value* (§5.2).
 - Inference note: `(p) => p.x` alone has no principal type (records are closed,
   no row polymorphism). Annotate with a **named** type, or let a call site fix
   `p` from a record **value** context.
@@ -335,6 +336,10 @@ type User = User(name: String, active: Bool)      // single-constructor shape ty
 Declaring constructors is *choosing a public structure*: exporting the type exports
 its constructors, its matchability, and (for single-constructor types) its fields.
 To have a type without public structure, use an abstract type (§3.4).
+Every constructor's payload or named field types must be recursively complete,
+including private types and private fields; constructors have no inference body.
+A nullary constructor has no field types to declare. Bare `()` is invalid type
+syntax (**E0011**); a zero-parameter function type is `() => ReturnType`.
 
 Constructor forms:
 
@@ -365,8 +370,8 @@ Shape values update by **constructor spread** — the resting counterpart of
 record spread: `User(..u, active: false)` builds a new `User` from `u` with
 `active` replaced (same fields, same types; §4.5's patterns are the read side).
 
-Constructors are functions (`Circle(radius: 2.0)`; as *values* they are called
-positionally, labels living on declarations — §5.2). A user type's **home module**
+Constructors are functions (`Circle(radius: 2.0)`; as *values* they keep their
+field labels, `make(radius: 2.0)` — §5.2). A user type's **home module**
 is the module whose source text contains its `type` declaration; re-exporting never
 changes it.
 
@@ -385,7 +390,7 @@ resource capabilities require both properties.
 ```ts
 type UserId = Int
 type Token  = { hash: String, expires: Int }
-type Handler = (Request) => AsyncResult<Response, HttpError>
+type Handler = (request: Request) => AsyncResult<Response, HttpError>
 ```
 
 > `type Name = T`, where the right-hand side is an existing type (not a
@@ -482,19 +487,37 @@ user recursion can match. Reach for those, not hand-rolled accumulation.
 ### 3.6 Generics and inference
 
 ```ts
-export function map<T, U>(of: List<T>, transform: (T) => U): List<U> { ... }
+export function map<T, U>(of: List<T>, transform: (item: T) => U): List<U> { ... }
 ```
 
 - Type parameters are declared in `<...>` on `function` and `type` declarations
   (both forms — `type Tagged<T> = T` is a generic abstract type).
 - Checking is **bidirectional**: types flow both out of expressions and *into*
-  lambda parameters from expected types. Most code needs no annotations. The
-  documented exceptions, where an annotation (or a prior constraint) is required:
-  1. a lambda parameter used with `.` (field access) when no context pins its
-     type — §6.2;
-  2. an empty literal whose element type nothing determines (`let xs = []`).
-- Convention, enforced by the formatter as a warning: annotate exported
-  module-level functions.
+  lambda parameters from expected types. A lambda input requires an explicit
+  type or an expected parameter type without unresolved type holes. Annotated
+  bindings and callback arguments supply that context. An uncontextual stored
+  lambda cannot infer its parameters from future calls (**E0311**).
+- Every declared function parameter has an explicit complete type. A private
+  function may omit its return annotation only when its published declaration
+  signature infers a return type without unresolved holes; otherwise the
+  declaration is **E0311**. Checking uses that same bound signature. An omitted
+  return depending on a later declaration or unresolved recursion requires an
+  explicit annotation; a later checking environment does not re-infer it.
+  Empty or partial carriers such as `None`, `[]` and `Ok(value)` may require
+  an explicit return annotation to determine their missing type arguments.
+- Exported module-level functions require explicit complete parameter and return
+  types. Exported `let` values require an explicit complete type annotation,
+  including scalar, aggregate and callable values. Missing annotations are
+  **E0311** at the exporting declaration. Imported interfaces use
+  these declared types; private module bindings and locals retain inference.
+- All explicitly present annotations and all bodyless constructor/extern
+  signatures must be complete. Malformed or empty type syntax is **E0011**;
+  declarations or constructed type interfaces retaining unresolved holes are
+  **E0311**. Builtin aggregates such as `List`, `Option` and `Result` reject
+  missing or wrong-arity arguments when type conversion would retain holes.
+- These checks close unresolved type-hole erasure. Existing declared generic
+  semantics remain; unresolved call-generic provenance and nominal generic
+  arity remain separate compiler audits, not guarantees of this rule.
 - Values of a type-parameter type have no fields.
 
 ---
@@ -522,6 +545,10 @@ call; anything else → a value, and the dot reads a field (§6).
 Module-level `let` is allowed, evaluated top-to-bottom at module load; module-level
 bindings may be exported. Mutual recursion is legal between `function` declarations
 (they are hoisted within their module) but not between module-level `let` bindings.
+An exported binding declares its complete interface, for example
+`export let answer: Int = 7`; `export let answer = 7` is **E0311** even when the
+initializer has an obvious scalar type. This is a public API constraint, not a
+restriction on local or private value inference (§3.6).
 
 ### 4.2 Blocks and `if`
 
@@ -672,8 +699,8 @@ let double = (x: Int) => x * 2
 let bump   = (p: { x: Float }) => ({ ...p, x: p.x + 1.0 })
 ```
 
-Lambda parameters are positional — labels belong to declared functions (§5.2), and
-a lambda is a value, not a declaration. A lambda's value is **its body expression**
+Lambda parameter names are the lambda's call labels (§5.2):
+`double(x: 21)`. A lambda is a value, not a declaration. A lambda's value is **its body expression**
 (no `return` in lambdas — `return` inside a lambda is a compile error).
 
 **`function` and `test` bodies require `return` on every path.** The last expression
@@ -756,23 +783,45 @@ Rules and consequences:
   `(x) => f(of: x, scale: 2.0)`. Optionality is an `Option`-typed field,
   passed explicitly: `connect(to: host, retries: None)`.
 
-### 5.2 Labels live on declarations, not in types
+### 5.2 Labels are the call protocol of every function
 
-Function **types** are positional and nameless: `(String, Int, Int) => String`.
-The record view of a parameter list (§5.1) is the *call protocol* of
-declarations; as a **value**, a function's labels erase and its type is
-positional — which is what keeps one function-type form and lambdas positional.
-Labels exist only at call sites of **declared** functions (module functions and
-shape constructors). Consequences:
+Every written call carries labels — calls of declared functions, and calls of
+function **values** alike. A function type names its parameters:
+`(of: String, from: Int, to: Int) => String`. The labels are part of how a
+value is *called*, not of what it *is*: two function types that differ only in
+their labels are the same type, and compiled code passes arguments by position
+in declaration order on every target. Consequences:
 
-- A lambda or any function-typed *value* is called positionally: `f(1, 2)`.
-  This includes function-typed record fields (`handlers.cancel(t)`) and
-  constructors used as values. Passing a declared function as a value erases its
-  labels: `let g = (s, a, b) => string.slice(of: s, from: a, to: b)` if you need
-  them back.
-- No label compatibility exists or is checked between a lambda and the parameter
-  it's passed to — `list.map(of: xs, transform: (u) => u.name)` requires nothing
-  of the lambda's own parameter names.
+- A lambda, a function-typed parameter, a function-typed record field
+  (`handlers.cancel(task: t)`), and a declared function used as a value are all
+  called with labels, which follow §5.1 exactly: punning, any written order
+  (normalized to the type's declaration order), side effects in written order.
+
+  ```ts
+  function twice(step: (value: Int) => Int, start: Int): Int {
+    return step(value: step(value: start))
+  }
+  let add = (left: Int, right: Int) => left + right
+  add(right: 2, left: 40)                      // ✓ — labels are the protocol
+  add(40, 2)                                   // ✗ E0711: unlabeled argument
+  ```
+
+- The labels used at a call are those of the callee's **static type**. A lambda
+  passed where a function type is expected may name its own parameters
+  differently; no label compatibility is checked between them
+  (`list.map(over: xs, transform: (u) => u.name)` is called inside `list.map`
+  as `transform(item: x)`).
+- A declared function used as a value keeps its declared labels:
+  `let cut = string.slice` is called `cut(of: s, from: 2, to: 5)`.
+- An unlabeled function type such as `(Int) => Int` is still a type, but a value
+  of that type cannot be called with arguments (E0711) until its type names the
+  parameters. A `let` annotated with an unlabeled function type takes the
+  labels of the lambda or declared function it binds
+  (`let inc: (Int) => Int = (n: Int) => n + 1` is called `inc(n: 1)`).
+- Payload-form constructors declare no parameter names, so a direct
+  constructor call stays positional (`Some(x)`, §3.3). The same constructor as
+  a value has an unlabeled type; wrap it (`(value: T) => Some(value)`) or bind
+  it under a labeled annotation to call it.
 - **Behavior is addressed** (the mental-execution law): a function is called
   bare only when it is defined in the current file (`slice(of: s, from: 2, to: 5)`
   inside its own module); everything else is module-qualified. Unqualified
@@ -824,7 +873,7 @@ grammar and the receiver's structure, never by scope, imports, or any module.
 
 That is the complete list. `x.f(args)` is field access followed by an ordinary
 call of the field's *value* — legal exactly when the field is function-typed
-(`handlers.cancel(t)`), positional per §5.2, and unambiguous because the dot has
+(`handlers.cancel(task: t)`), labeled per §5.2, and unambiguous because the dot has
 no second meaning. A dotted path's head is classifiable by scope alone (§4.1):
 module name → qualified call (`list.map(…)`, `fs.read(…)`); anything else → a
 value, and every subsequent `.name` is a field.
@@ -1006,7 +1055,7 @@ its address, so there is no spelling that silently picks the other one.
 
 ### 8.4 Combinators and cancellation
 
-`task.all : (List<AsyncResult<T, E>>) => AsyncResult<List<T>, E>` — first `Err` wins;
+`task.all : (of: List<AsyncResult<T, E>>) => AsyncResult<List<T>, E>` — first `Err` wins;
 cancellation is **requested** for the rest, and each observes it at its next
 `await` point; a task with no remaining `await` points runs to completion and its
 result is discarded. `task.race`, `task.map`, `task.mapErr` likewise. Cancellation
@@ -1255,6 +1304,13 @@ verifying that is on you (and on the shim: JS `null` is *not* a Uno `None`).
 The `web/*` stdlib modules are such bindings: platform types, declared once,
 vetted once. Opaque host handles are **abstract types** in their home module
 (§3.4), not a language-level untyped value.
+
+Every bodyless `extern` function declares complete parameter and return types;
+missing annotations and empty type syntax are **E0011** in the extern grammar.
+Incomplete constructed interfaces are **E0311** at checking. Explicit
+`void`, declared generic types and an empty parameter list with a complete
+return type satisfy this rule. Target `implements` blocks reference ordinary
+Uno function bodies and retain those functions' inference rules.
 
 The target-qualified form does not declare another function or repeat a type.
 Each member names a foreign export and the existing, same-module Uno function

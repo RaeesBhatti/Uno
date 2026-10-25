@@ -14,14 +14,14 @@ import { type Value, JsonNull, JsonBool, JsonInt, JsonFloat, JsonString, JsonArr
 
 /// A bidirectional description of values of type `T`.
 export type Schema<T> = Schema(
-  private decoder: (Value, Int) => Result<T, DecodeError>,
-  private encoder: (T, Int) => Result<Value, EncodeError>,
+  private decoder: (value: Value, depth: Int) => Result<T, DecodeError>,
+  private encoder: (value: T, depth: Int) => Result<Value, EncodeError>,
 )
 
 /// Presence behavior for one named object field.
 export type Field<T> = Field(
-  private decoder: (Option<Value>, Int) => Result<T, DecodeError>,
-  private encoder: (T, Int) => Result<Option<Value>, EncodeError>,
+  private decoder: (value: Option<Value>, depth: Int) => Result<T, DecodeError>,
+  private encoder: (value: T, depth: Int) => Result<Option<Value>, EncodeError>,
 )
 
 function failDecode<T>(message: String): Result<T, DecodeError> {
@@ -334,8 +334,8 @@ export function dict<T>(values: Schema<T>): Schema<Dict<String, T>> {
 
 export function transform<Wire, Decoded>(
   from: Schema<Wire>,
-  decode: (Wire) => Result<Decoded, DecodeError>,
-  encode: (Decoded) => Wire,
+  decode: (input: Wire) => Result<Decoded, DecodeError>,
+  encode: (value: Decoded) => Wire,
 ): Schema<Decoded> {
   return Schema(
     decoder: (value: Value, depth: Int) => match decodeAt(
@@ -343,11 +343,11 @@ export function transform<Wire, Decoded>(
       using: from,
       depth: depth,
     ) {
-      Ok(wire) => decode(wire),
+      Ok(wire) => decode(input: wire),
       Err(error) => Err(error),
     },
     encoder: (value: Decoded, depth: Int) => encodeAt(
-      value: encode(value),
+      value: encode(value: value),
       using: from,
       depth: depth,
     ),
@@ -385,6 +385,16 @@ function validateShapeEntries(
   }
 }
 
+/// Compiler hook: assemble the decoder and encoder lowered from a checked
+/// `schema.shape`. Generated code calls this hook rather than the private
+/// `Schema` constructor, which the web module does not export.
+function compilerShapeSchema<T>(
+  decoder: (value: Value, depth: Int) => Result<T, DecodeError>,
+  encoder: (value: T, depth: Int) => Result<Value, EncodeError>,
+): Schema<T> {
+  return Schema(decoder: decoder, encoder: encoder)
+}
+
 /// Compiler hook: validate and expose the members of a checked shape.
 function compilerShapeMembers(
   value: Value,
@@ -407,7 +417,7 @@ function compilerShapeDecodeField<T>(
   using: Field<T>,
   depth: Int,
 ): Result<T, DecodeError> {
-  return match using.decoder(dictLib.get(dict: members, key: key), depth) {
+  return match using.decoder(value: dictLib.get(dict: members, key: key), depth: depth) {
     Ok(value) => Ok(value),
     Err(error) => Err(prependDecodePath(error: error, segment: key)),
   }
@@ -421,7 +431,7 @@ function compilerShapeEncodeField<T>(
   using: Field<T>,
   depth: Int,
 ): Result<List<Entry<String, Value>>, EncodeError> {
-  return match using.encoder(value, depth) {
+  return match using.encoder(value: value, depth: depth) {
     Err(error) => Err(prependEncodePath(error: error, segment: key)),
     Ok(None) => Ok(entries),
     Ok(Some(encoded)) => Ok(listLib.prepend(
@@ -460,7 +470,7 @@ function decodeAt<T>(
     Ok(value) => value,
     Err(_) => panic("schema decode depth overflow after bounded check"),
   }
-  return using.decoder(value, next)
+  return using.decoder(value: value, depth: next)
 }
 
 function encodeAt<T>(
@@ -475,5 +485,5 @@ function encodeAt<T>(
     Ok(value) => value,
     Err(_) => panic("schema encode depth overflow after bounded check"),
   }
-  return using.encoder(value, next)
+  return using.encoder(value: value, depth: next)
 }

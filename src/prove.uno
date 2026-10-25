@@ -3,8 +3,10 @@
 
 import "uno:list"
 import "uno:string"
-import "file:./modules.uno" as modules
-import { type LoadedModule } from "file:./modules.uno"
+import "file:./modules.uno" as moduleGraph
+import "file:./check.uno" as check
+import "file:./names.uno" as nameRoles
+import { type LoadedModule, SourceImplementation, CanonicalRuntime, OptimizedWebRuntime } from "file:./modules.uno"
 import { type Span, Span } from "file:./diag.uno"
 import {
   type ImportedFunction,
@@ -17,6 +19,13 @@ import {
   type Import,
   type Decl,
   type Expr,
+  type NamedValue,
+  NamedValue,
+  type LabeledValue,
+  LabeledValue,
+  type MatchArm,
+  type ConstructorPatternField,
+  PAlias,
   type Pattern,
   type TypeExpr,
   type Param,
@@ -87,6 +96,7 @@ import {
   PBind,
   PWild,
   PCtor,
+  PResolvedCtor,
   PList,
 } from "file:./ast.uno"
 
@@ -160,8 +170,7 @@ type TypeSubstitution = TypeSubstitution(name: String, ty: TypeExpr)
 type ListPrimitiveCall = ListPrimitiveCall(foreign: String, params: List<Param>)
 type Binding = Binding(name: String, term: Term, ty: TypeExpr, descendantOf: Option<String>)
 type ProofContext = ProofContext(bindings: List<Binding>)
-type ActualArgs = ActualArgs(values: List<Expr>, labels: List<String>)
-type Instantiation = Instantiation(values: List<Term>, expressions: List<Expr>)
+type InstantiatedArgument = InstantiatedArgument(expression: Expr, value: Term)
 type RecursiveChoice = RecursiveChoice(index: Int, name: String)
 
 /// Check every law in `lawModules` against the target-selected source graph.
@@ -497,13 +506,13 @@ function importSourcePath(imp: Import, fromPath: String): String {
 
 function importedSourcePath(path: String, fromPath: String): String {
   return if (util.startsWith(s: path, prefix: "file:") == Yes) {
-    produce modules.resolveFileImport(fromPath: fromPath, importPath: path)
+    produce moduleGraph.resolveFileImport(fromPath: fromPath, importPath: path)
   } else if (util.startsWith(s: path, prefix: "uno:") == Yes) {
-    produce modules.libraryPath(relative: "std/uno/" + importSuffix(path: path, prefixBytes: 4) + ".uno")
+    produce moduleGraph.libraryPath(relative: "std/uno/" + importSuffix(path: path, prefixBytes: 4) + ".uno")
   } else if (util.startsWith(s: path, prefix: "posix:") == Yes) {
-    produce modules.libraryPath(relative: "std/posix/" + importSuffix(path: path, prefixBytes: 6) + ".uno")
+    produce moduleGraph.libraryPath(relative: "std/posix/" + importSuffix(path: path, prefixBytes: 6) + ".uno")
   } else if (util.startsWith(s: path, prefix: "web:") == Yes) {
-    produce modules.libraryPath(relative: "std/web/" + importSuffix(path: path, prefixBytes: 4) + ".uno")
+    produce moduleGraph.libraryPath(relative: "std/web/" + importSuffix(path: path, prefixBytes: 4) + ".uno")
   } else {
     produce ""
   }
@@ -524,7 +533,7 @@ function importAliasPathGo(alias: String, fromPath: String, imports: List<Import
       let importedAlias = match imp {
         ImpAlias(path: _, name: name, span: _) => name,
         ImpPlain(path: path, span: _) => plainAlias(path: path),
-        ImpNamed(path: path, items: _, span: _) => "__uno_protocol_home_" + plainAlias(path: path),
+        ImpNamed(path: path, items: _, span: _) => nameRoles.protocolModuleAlias(importPath: path),
       }
       produce if (importedAlias == alias) {
         let canonical = importSourcePath(imp: imp, fromPath: fromPath)
@@ -1100,7 +1109,7 @@ function typeKey(ty: TypeExpr, path: String, entryModules: List<LoadedModule>): 
     },
     TENamed(name: "Float", args: _, linear: _) => Err(VerifyError(message: "Float equality is not proof-reflecting (IEEE NaN is not reflexive)")),
     TENamed(name: name, args: _, linear: _) => Err(VerifyError(message: "type `" + name + "` has arguments or a linear marker and is outside the proof fragment")),
-    TERecord(names: _, fields: _) => Err(VerifyError(message: "anonymous record equality is outside the proof fragment")),
+    TERecord(fields: _) => Err(VerifyError(message: "anonymous record equality is outside the proof fragment")),
     TEVoid => Err(VerifyError(message: "Void is outside the proof fragment")),
     TEFun(params: _, ret: _) => Err(VerifyError(message: "function types are outside the proof fragment")),
     TEHole => Err(VerifyError(message: "unresolved type hole in proof goal")),
@@ -1191,7 +1200,7 @@ function typeGraphError(
       },
     },
     TENamed(name: name, args: _, linear: _) => "type `" + name + "` has arguments or a linear marker and is outside the proof fragment",
-    TERecord(names: _, fields: _) => "anonymous record equality is outside the proof fragment",
+    TERecord(fields: _) => "anonymous record equality is outside the proof fragment",
     TEVoid => "Void is outside the proof fragment",
     TEFun(params: _, ret: _) => "function types are outside the proof fragment",
     TEHole => "unresolved type hole in proof goal",
@@ -1270,7 +1279,7 @@ function typeEligibility(
     TENamed(name: "List", args: [item], linear: false) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
     TENamed(name: "Float", args: _, linear: _) => "Float equality is not proof-reflecting (IEEE NaN is not reflexive)",
     TENamed(name: name, args: _, linear: _) => "type `" + name + "` has arguments or a linear marker and is outside the proof fragment",
-    TERecord(names: _, fields: _) => "anonymous record equality is outside the proof fragment",
+    TERecord(fields: _) => "anonymous record equality is outside the proof fragment",
     TEVoid => "Void is outside the proof fragment",
     TEFun(params: _, ret: _) => "function types are outside the proof fragment",
     TEHole => "unresolved type hole in proof goal",
@@ -1452,19 +1461,16 @@ function constructorRefs(path: String, typeName: String, ctors: List<Ctor>): Lis
   }
 }
 
-function constructorFields(ctor: Ctor): List<TypeExpr> {
+function constructorSignature(ctor: Ctor): NamedValue<List<LabeledValue<TypeExpr>>> {
   return match ctor {
-    CtorNullary(name: _) => [],
-    CtorPayload(name: _, ty: ty) => [ty],
-    CtorShape(name: _, fields: fields) => ctorFieldTypes(fields: fields),
+    CtorNullary(name: name) => NamedValue(name: name, value: []),
+    CtorPayload(name: name, ty: ty) => NamedValue(name: name, value: [LabeledValue(label: None, value: ty)]),
+    CtorShape(name: name, fields: fields) => NamedValue(name: name, value: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: field.ty))),
   }
 }
 
-function ctorFieldTypes(fields: List<CtorField>): List<TypeExpr> {
-  return match fields {
-    [] => [],
-    [field, ...rest] => list.prepend(item: field.ty, onto: ctorFieldTypes(fields: rest)),
-  }
+function constructorFields(ctor: Ctor): List<TypeExpr> {
+  return list.map(over: constructorSignature(ctor: ctor).value, transform: (field: LabeledValue<TypeExpr>) => field.value)
 }
 
 function resolveConstructor(name: String, loaded: LoadedModule, entryModules: List<LoadedModule>): Result<ConstructorRef, VerifyError> {
@@ -1649,9 +1655,9 @@ function feedbackTypeText(ty: TypeExpr): String {
       let arguments = feedbackTypeList(args: args, acc: "", first: Yes)
       produce sigil + name + if (arguments == "") { produce "" } else { produce "<" + arguments + ">" }
     },
-    TERecord(names: names, fields: fields) => "{ " + feedbackRecordTypes(names: names, fields: fields, acc: "") + " }",
+    TERecord(fields: fields) => "{ " + feedbackRecordTypes(fields: fields, acc: "") + " }",
     TEVoid => "Void",
-    TEFun(params: params, ret: ret) => "(" + feedbackTypeList(args: params, acc: "", first: Yes) + ") => " + feedbackTypeText(ty: ret),
+    TEFun(params: params, ret: ret) => "(" + feedbackTypeList(args: ast.functionTypeParameterTypes(params: params), acc: "", first: Yes) + ") => " + feedbackTypeText(ty: ret),
     TEHole => "?",
   }
 }
@@ -1671,20 +1677,12 @@ function feedbackTypeList(args: List<TypeExpr>, acc: String, first: Pred): Strin
   }
 }
 
-function feedbackRecordTypes(names: List<String>, fields: List<TypeExpr>, acc: String): String {
-  return match names {
+function feedbackRecordTypes(fields: List<NamedValue<TypeExpr>>, acc: String): String {
+  return match fields {
     [] => acc,
-    [name, ...nameRest] => match fields {
-      [] => acc,
-      [field, ...fieldRest] => feedbackRecordTypes(
-        names: nameRest,
-        fields: fieldRest,
-        acc: if (acc == "") {
-          produce name + ": " + feedbackTypeText(ty: field)
-        } else {
-          produce acc + ", " + name + ": " + feedbackTypeText(ty: field)
-        },
-      ),
+    [field, ...rest] => {
+      let piece = field.name + ": " + feedbackTypeText(ty: field.value)
+      produce feedbackRecordTypes(fields: rest, acc: if (acc == "") { produce piece } else { produce acc + ", " + piece })
     },
   }
 }
@@ -1869,7 +1867,7 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
         Ok(reference) => Ok(TENamed(name: reference.typeName, args: [], linear: false)),
       },
     },
-    ECall(callee: EVar(name: "Some", span: _), argLabels: _, argVals: [value], span: _) => match exprType(e: value, loaded: loaded, context: context, entryModules: entryModules) {
+    ECall(callee: EVar(name: "Some", span: _), args: [LabeledValue(label: _, value: value)], span: _) => match exprType(e: value, loaded: loaded, context: context, entryModules: entryModules) {
       Err(message) => Err(message),
       Ok(item) => Ok(TENamed(name: "Option", args: [item], linear: false)),
     },
@@ -1877,9 +1875,9 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
       Err(message) => Err(message),
       Ok(item) => Ok(TENamed(name: "List", args: [item], linear: false)),
     },
-    ECall(callee: callee, argLabels: labels, argVals: values, span: _) => match resolveFunction(callee: callee, loaded: loaded, entryModules: entryModules) {
+    ECall(callee: callee, args: args, span: _) => match resolveFunction(callee: callee, loaded: loaded, entryModules: entryModules) {
       Ok(reference) => match reference.decl {
-        DFunction(name: _, generics: generics, params: params, ret: ret, body: _, exported: _, isAsync: false, span: _) => match callArguments(params: params, labels: labels, values: values) {
+        DFunction(name: _, generics: generics, params: params, ret: ret, body: _, exported: _, isAsync: false, span: _) => match callArguments(params: params, args: args,) {
           Err(message) => Err(message),
           Ok(arguments) => match inferCallSubstitution(
             generics: generics,
@@ -2136,14 +2134,14 @@ function typeExprShapeEqual(left: TypeExpr, right: TypeExpr): Pred {
     },
     TEVoid => match right { TEVoid => Yes, _ => No },
     TEHole => match right { TEHole => Yes, _ => No },
-    TERecord(names: leftNames, fields: leftFields) => match right {
-      TERecord(names: rightNames, fields: rightFields) => if (leftNames == rightNames) { produce typeExprListShapeEqual(left: leftFields, right: rightFields) } else { produce No },
+    TERecord(fields: leftFields) => match right {
+      TERecord(fields: rightFields) => namedTypeExprListShapeEqual(left: leftFields, right: rightFields),
       _ => No,
     },
     TEFun(params: leftParams, ret: leftRet) => match right {
       TEFun(params: rightParams, ret: rightRet) => if (
         typeExprShapeEqual(left: leftRet, right: rightRet) == Yes
-      ) { produce typeExprListShapeEqual(left: leftParams, right: rightParams) } else { produce No },
+      ) { produce typeExprListShapeEqual(left: ast.functionTypeParameterTypes(params: leftParams), right: ast.functionTypeParameterTypes(params: rightParams)) } else { produce No },
       _ => No,
     },
   }
@@ -2170,12 +2168,9 @@ function substituteType(ty: TypeExpr, substitution: List<TypeSubstitution>): Typ
       args: substituteTypeList(types: args, substitution: substitution),
       linear: linear,
     ),
-    TERecord(names: names, fields: fields) => TERecord(
-      names: names,
-      fields: substituteTypeList(types: fields, substitution: substitution),
-    ),
+    TERecord(fields: fields) => TERecord(fields: list.map(over: fields, transform: (field: NamedValue<TypeExpr>) => NamedValue(name: field.name, value: substituteType(ty: field.value, substitution: substitution)))),
     TEFun(params: params, ret: ret) => TEFun(
-      params: substituteTypeList(types: params, substitution: substitution),
+      params: list.map(over: params, transform: (param: LabeledValue<TypeExpr>) => LabeledValue(label: param.label, value: substituteType(ty: param.value, substitution: substitution))),
       ret: substituteType(ty: ret, substitution: substitution),
     ),
     _ => ty,
@@ -2287,7 +2282,7 @@ function resolveFunction(callee: Expr, loaded: LoadedModule, entryModules: List<
     EVar(name: name, span: _) => match findLoaded(path: loaded.path, modules: entryModules) {
       None => Err(VerifyError(message: "local function `" + loaded.path + "#" + name
         + "` is outside the selected target graph")),
-      Some(target) => if (target.emitSource == No) {
+      Some(target) => if (match target.webImplementation { CanonicalRuntime(path: _) => true, SourceImplementation | OptimizedWebRuntime(path: _) => false }) {
         produce Err(VerifyError(message: "local function `" + loaded.path + "#" + name
           + "` has no source implementation in the selected target graph"))
       } else {
@@ -2298,7 +2293,7 @@ function resolveFunction(callee: Expr, loaded: LoadedModule, entryModules: List<
       },
     },
     EField(base: EVar(name: alias, span: _), name: member, span: _) => {
-      let imported = modules.importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: entryModules)
+      let imported = moduleGraph.importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: entryModules)
       produce resolveImportedFunction(alias: alias, name: member, functions: imported, entryModules: entryModules)
     },
     _ => Err(VerifyError(message: "function calls must use a direct declared function name")),
@@ -2423,7 +2418,7 @@ function resolveImportedFunction(
     ) {
       produce match findLoaded(path: imported.moduleIdentity, modules: entryModules) {
         None => Err(VerifyError(message: "function `" + imported.moduleIdentity + "#" + name + "` is outside the selected target graph")),
-        Some(target) => if (target.emitSource == No) {
+        Some(target) => if (match target.webImplementation { CanonicalRuntime(path: _) => true, SourceImplementation | OptimizedWebRuntime(path: _) => false }) {
           produce Err(VerifyError(message: "function `" + imported.moduleIdentity + "#" + name + "` uses a non-source target implementation"))
         } else {
           produce match localFunction(name: name, loaded: target) {
@@ -2482,7 +2477,7 @@ function eligibleExpr(
         Err(_) => Err(VerifyError(message: "unresolved value `" + name + "` in proof-eligible source")),
       }
     },
-    ECall(callee: callee, argLabels: _, argVals: args, span: _) => {
+    ECall(callee: callee, args: args, span: _) => {
       let target = match listPrimitiveForCall(callee: callee, loaded: loaded) {
         Some(_) => Ok(true),
         None => match resolveFunction(callee: callee, loaded: loaded, entryModules: entryModules) {
@@ -2501,7 +2496,7 @@ function eligibleExpr(
       }
       produce match target {
         Err(message) => Err(message),
-        Ok(_) => eligibleExprList(expressions: args, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
+        Ok(_) => eligibleExprList(expressions: argumentExpressions(args: args), loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
       }
     },
     EList(items: items, span: _) => eligibleExprList(
@@ -2514,14 +2509,13 @@ function eligibleExpr(
       backend: backend,
     ),
     EField(base: base, name: _, span: _) => eligibleExpr(e: base, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: _) => {
-      let guardError = if (allNoGuards(guards: guards) == Yes) { produce "" } else { produce "guarded matches are outside the proof fragment" }
-      produce if (guardError != "") {
-        produce Err(guardError)
+    EMatch(scrut: scrut, arms: arms, span: _) => {
+      produce if (allNoGuards(arms: arms) == No) {
+        produce Err(VerifyError(message: "guarded matches are outside the proof fragment"))
       } else {
         match eligibleExpr(e: scrut, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend) {
           Err(message) => Err(message),
-          Ok(_) => eligibleMatchBodies(pats: pats, bodies: bodies, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
+          Ok(_) => eligibleMatchBodies(arms: arms, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
         }
       }
     },
@@ -2549,52 +2543,42 @@ function eligibleExprList(
   }
 }
 
-function eligibleMatchBodies(
-  pats: List<Pattern>,
-  bodies: List<Expr>,
-  loaded: LoadedModule,
-  context: ProofContext,
-  entryModules: List<LoadedModule>,
-  current: Option<FunctionRef>,
-  active: List<String>,
-  backend: ProofBackend,
-): Result<Bool, VerifyError> {
-  return match pats {
-    [] => match bodies { [] => Ok(true), _ => Err(VerifyError(message: "match patterns and bodies have different lengths")) },
-    [pat, ...restPats] => match bodies {
-      [] => Err(VerifyError(message: "match patterns and bodies have different lengths")),
-      [body, ...restBodies] => {
-        let patternError = eligiblePattern(pat: pat, loaded: loaded, entryModules: entryModules)
-        if (patternError != "") {
-          produce Err(patternError)
-        } else {
-          let names = patternBinderNames(pat: pat)
-          let nextContext = addUnknownBindings(names: names, context: context)
-          produce match eligibleExpr(e: body, loaded: loaded, context: nextContext, entryModules: entryModules, current: current, active: active, backend: backend) {
-            Err(message) => Err(message),
-            Ok(_) => eligibleMatchBodies(pats: restPats, bodies: restBodies, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
-          }
+function eligibleMatchBodies(arms: List<MatchArm>, loaded: LoadedModule, context: ProofContext, entryModules: List<LoadedModule>, current: Option<FunctionRef>, active: List<String>, backend: ProofBackend): Result<Bool, VerifyError> {
+  return match arms {
+    [] => Ok(true),
+    [arm, ...rest] => match eligiblePattern(pat: arm.pattern, loaded: loaded, entryModules: entryModules) {
+      Some(error) => Err(error),
+      None => {
+        let nextContext = addUnknownBindings(names: patternBinderNames(pat: arm.pattern), context: context)
+        produce match eligibleExpr(e: arm.body, loaded: loaded, context: nextContext, entryModules: entryModules, current: current, active: active, backend: backend) {
+          Err(error) => Err(error),
+          Ok(_) => eligibleMatchBodies(arms: rest, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
         }
       },
     },
   }
 }
 
-function eligiblePattern(pat: Pattern, loaded: LoadedModule, entryModules: List<LoadedModule>): String {
+function eligiblePattern(pat: Pattern, loaded: LoadedModule, entryModules: List<LoadedModule>): Option<VerifyError> {
   return match pat {
-    PBind(name: _, linear: false) => "",
-    PWild => "",
+    PBind(name: _, linear: false) => None,
+    PAlias(pattern: _, name: _) => Some(VerifyError(message: "aliased patterns are outside the proof fragment")),
+    PResolvedCtor(resolved: _) => Some(VerifyError(message: "source proof verification cannot consume resolved codegen constructor patterns")),
+    PWild => None,
     PCtor(name: name, args: args) => match resolveConstructor(name: name, loaded: loaded, entryModules: entryModules) {
-      Err(message) => message.message,
-      Ok(reference) => match patternArityError(patterns: args, fields: constructorFields(ctor: reference.decl)) {
-        None => "",
-        Some(message) => message,
+      Err(error) => Some(error),
+      Ok(reference) => match proofPatternArguments(args: args, ctor: reference.decl) {
+        Err(error) => Some(error),
+        Ok(patterns) => match patternArityError(patterns: patterns, fields: constructorFields(ctor: reference.decl)) {
+          None => None,
+          Some(message) => Some(VerifyError(message: message)),
+        },
       },
     },
-    PList(items: [], rest: None) => "",
-    PList(items: [PBind(name: _, linear: false)], rest: Some(_)) => "",
-    PList(items: [PWild], rest: Some(_)) => "",
-    _ => "literal, list, and nested patterns are outside the proof fragment",
+    PList(items: [], rest: None) => None,
+    PList(items: [PBind(name: _, linear: false)], rest: Some(_)) => None,
+    PList(items: [PWild], rest: Some(_)) => None,
+    _ => Some(VerifyError(message: "literal, list, and nested patterns are outside the proof fragment")),
   }
 }
 
@@ -2612,17 +2596,15 @@ function patternArityError(patterns: List<Pattern>, fields: List<TypeExpr>): Opt
   }
 }
 
-function allNoGuards(guards: List<Option<Expr>>): Pred {
-  return match guards {
-    [] => Yes,
-    [guard, ...rest] => match guard { None => allNoGuards(guards: rest), Some(_) => No },
-  }
+function allNoGuards(arms: List<MatchArm>): Pred {
+  return match arms { [] => Yes, [arm, ...rest] => match arm.guard { None => allNoGuards(arms: rest), Some(_) => No } }
 }
 
 function patternBinderNames(pat: Pattern): List<String> {
   return match pat {
     PBind(name: name, linear: _) => [name],
-    PCtor(name: _, args: args) => patternBinderNamesList(patterns: args),
+    PAlias(pattern: pattern, name: name) => list.prepend(item: name, onto: patternBinderNames(pat: pattern)),
+    PCtor(name: _, args: args) => patternBinderNamesList(patterns: list.map(over: args, transform: (argument: LabeledValue<Pattern>) => argument.value)),
     PList(items: items, rest: rest) => appendStrings(
       left: patternBinderNamesList(patterns: items),
       right: match rest { None => [], Some(name) => [name] },
@@ -2705,12 +2687,10 @@ function eligibleFunction(
 
 function targetOverrideDiagnostic(reference: FunctionRef, backend: ProofBackend): String {
   return match backend {
-    ProofWeb => match modules.webRuntimeReplacesSource(path: reference.path) {
-      Err(error) => "cannot inspect web runtime for source function `"
-        + reference.path + "#" + reference.name + "`: " + error.message,
-      Ok(Yes) => "source function `" + reference.path + "#" + reference.name
+    ProofWeb => match reference.loaded.webImplementation {
+      CanonicalRuntime(path: _) | OptimizedWebRuntime(path: _) => "source function `" + reference.path + "#" + reference.name
         + "` is replaced by a web runtime module; that implementation is outside the source-law proof fragment",
-      Ok(No) => targetOverrideInDecls(
+      SourceImplementation => targetOverrideInDecls(
         functionName: reference.name,
         modulePath: reference.path,
         backend: backend,
@@ -2787,16 +2767,15 @@ function validateStructuralRecursion(reference: FunctionRef, entryModules: List<
         produce match functionBodyExpression(body: body) {
           None => Err(VerifyError(message: "recursive function `" + reference.path + "#" + name + "` must have one expression body")),
           Some(expression) => match unwrapTail(expression: expression) {
-            EMatch(scrut: EVar(name: scrutName, span: _), pats: pats, guards: guards, bodies: bodies, span: _) => {
+            EMatch(scrut: EVar(name: scrutName, span: _), arms: arms, span: _) => {
               let parameterIndex = paramIndex(name: scrutName, params: params, index: 0)
               produce if (parameterIndex < 0) {
                 produce Err(VerifyError(message: "recursive function `" + name + "` must match its fixed decreasing parameter directly"))
-              } else if (allNoGuards(guards: guards) == No) {
+              } else if (allNoGuards(arms: arms) == No) {
                 produce Err(VerifyError(message: "recursive function `" + name + "` uses guarded recursion cases"))
               } else {
                 produce validateRecursiveBranches(
-                  pats: pats,
-                  bodies: bodies,
+                  arms: arms,
                   loaded: reference.loaded,
                   name: name,
                   params: params,
@@ -2837,9 +2816,9 @@ function functionBodyHasSelfCall(body: List<Expr>, loaded: LoadedModule, name: S
 // hide a non-tail self-call and falsely classify a function as total.
 function exprHasSelfCall(e: Expr, loaded: LoadedModule, name: String, entryModules: List<LoadedModule>): Pred {
   return match e {
-    ECall(callee: EVar(name: called, span: _), argLabels: _, argVals: args, span: _) =>
-      if (called == name) { produce Yes } else { produce exprListHasSelfCall(args: args, loaded: loaded, name: name, entryModules: entryModules) },
-    ECall(callee: _, argLabels: _, argVals: args, span: _) => exprListHasSelfCall(args: args, loaded: loaded, name: name, entryModules: entryModules),
+    ECall(callee: EVar(name: called, span: _), args: args, span: _) =>
+      if (called == name) { produce Yes } else { produce exprListHasSelfCall(args: argumentExpressions(args: args), loaded: loaded, name: name, entryModules: entryModules) },
+    ECall(callee: _, args: args, span: _) => exprListHasSelfCall(args: argumentExpressions(args: args), loaded: loaded, name: name, entryModules: entryModules),
     EList(items: items, span: _) => exprListHasSelfCall(
       args: items,
       loaded: loaded,
@@ -2852,10 +2831,10 @@ function exprHasSelfCall(e: Expr, loaded: LoadedModule, name: String, entryModul
       name: name,
       entryModules: entryModules,
     ),
-    EMatch(scrut: scrut, pats: _, guards: _, bodies: bodies, span: _) => if (exprHasSelfCall(e: scrut, loaded: loaded, name: name, entryModules: entryModules) == Yes) {
+    EMatch(scrut: scrut, arms: arms, span: _) => if (exprHasSelfCall(e: scrut, loaded: loaded, name: name, entryModules: entryModules) == Yes) {
       produce Yes
     } else {
-      produce exprListHasSelfCall(args: bodies, loaded: loaded, name: name, entryModules: entryModules)
+      produce exprListHasSelfCall(args: list.map(over: arms, transform: (arm: MatchArm) => arm.body), loaded: loaded, name: name, entryModules: entryModules)
     },
     EReturn(inner: inner, span: _) => exprHasSelfCall(e: inner, loaded: loaded, name: name, entryModules: entryModules),
     EProduce(inner: inner, span: _) => exprHasSelfCall(e: inner, loaded: loaded, name: name, entryModules: entryModules),
@@ -2874,55 +2853,31 @@ function exprListHasSelfCall(args: List<Expr>, loaded: LoadedModule, name: Strin
   }
 }
 
-function validateRecursiveBranches(
-  pats: List<Pattern>,
-  bodies: List<Expr>,
-  loaded: LoadedModule,
-  name: String,
-  params: List<Param>,
-  decreasingIndex: Int,
-  entryModules: List<LoadedModule>,
-): Result<Bool, VerifyError> {
-  return match pats {
-    [] => match bodies { [] => Ok(true), _ => Err(VerifyError(message: "recursive match patterns and bodies differ")) },
-    [pat, ...restPats] => match bodies {
-      [] => Err(VerifyError(message: "recursive match patterns and bodies differ")),
-      [body, ...restBodies] => {
-        let unwrapped = unwrapTail(expression: body)
-        let callsSelf = exprHasSelfCall(e: unwrapped, loaded: loaded, name: name, entryModules: entryModules)
-        produce if (callsSelf == No) {
-          produce validateRecursiveBranches(pats: restPats, bodies: restBodies, loaded: loaded, name: name, params: params, decreasingIndex: decreasingIndex, entryModules: entryModules)
-        } else {
-          produce match unwrapped {
-            ECall(callee: EVar(name: called, span: _), argLabels: labels, argVals: values, span: _) => if (called != name) {
-              produce Err(VerifyError(message: "recursive call in `" + name + "` is not a direct tail call"))
-            } else if (exprListHasSelfCall(
-              args: values,
-              loaded: loaded,
-              name: name,
-              entryModules: entryModules,
-            ) == Yes) {
-              produce Err(VerifyError(message: "nested recursive call in argument of `" + name
-                + "` is not a direct tail call"))
-            } else {
-              produce match recursiveArgument(index: decreasingIndex, params: params, labels: labels, values: values) {
-                None => Err(VerifyError(message: "recursive call in `" + name + "` does not pass the fixed decreasing parameter")),
-                Some(argument) => match branchChild(
-                  pat: pat,
-                  argument: argument,
-                  parameterTy: paramTypeAt(index: decreasingIndex, params: params),
-                  loaded: loaded,
-                  entryModules: entryModules,
-                ) {
-                  Err(message) => Err(message),
-                  Ok(_) => validateRecursiveBranches(pats: restPats, bodies: restBodies, loaded: loaded, name: name, params: params, decreasingIndex: decreasingIndex, entryModules: entryModules),
-                },
-              }
-            },
-            _ => Err(VerifyError(message: "recursive call in `" + name + "` is not in tail position")),
-          }
+function validateRecursiveBranches(arms: List<MatchArm>, loaded: LoadedModule, name: String, params: List<Param>, decreasingIndex: Int, entryModules: List<LoadedModule>): Result<Bool, VerifyError> {
+  return match arms {
+    [] => Ok(true),
+    [arm, ...rest] => {
+      let unwrapped = unwrapTail(expression: arm.body)
+      produce if (exprHasSelfCall(e: unwrapped, loaded: loaded, name: name, entryModules: entryModules) == No) {
+        produce validateRecursiveBranches(arms: rest, loaded: loaded, name: name, params: params, decreasingIndex: decreasingIndex, entryModules: entryModules)
+      } else {
+        produce match unwrapped {
+          ECall(callee: EVar(name: called, span: _), args: args, span: _) => if (called != name) {
+            produce Err(VerifyError(message: "recursive call in `" + name + "` is not a direct tail call"))
+          } else if (exprListHasSelfCall(args: argumentExpressions(args: args), loaded: loaded, name: name, entryModules: entryModules) == Yes) {
+            produce Err(VerifyError(message: "nested recursive call in argument of `" + name + "` is not a direct tail call"))
+          } else {
+            produce match recursiveArgument(index: decreasingIndex, params: params, args: args) {
+              None => Err(VerifyError(message: "recursive call in `" + name + "` does not pass the fixed decreasing parameter")),
+              Some(argument) => match branchChild(pat: arm.pattern, argument: argument, parameterTy: paramTypeAt(index: decreasingIndex, params: params), loaded: loaded, entryModules: entryModules) {
+                Err(error) => Err(error),
+                Ok(_) => validateRecursiveBranches(arms: rest, loaded: loaded, name: name, params: params, decreasingIndex: decreasingIndex, entryModules: entryModules),
+              },
+            }
+          },
+          _ => Err(VerifyError(message: "recursive call in `" + name + "` is not in tail position")),
         }
-      },
+      }
     },
   }
 }
@@ -2941,103 +2896,53 @@ function paramTypeAt(index: Int, params: List<Param>): TypeExpr {
   }
 }
 
-function recursiveArgument(index: Int, params: List<Param>, labels: List<String>, values: List<Expr>): Option<Expr> {
-  let argument = callArguments(params: params, labels: labels, values: values)
-  return match argument {
-    Err(_) => None,
-    Ok(arguments) => exprAt(index: index, values: arguments),
-  }
+function recursiveArgument(index: Int, params: List<Param>, args: List<LabeledValue<Expr>>): Option<Expr> {
+  return match callArguments(params: params, args: args) { Err(_) => None, Ok(arguments) => exprAt(index: index, values: arguments) }
 }
 
-function callArguments(params: List<Param>, labels: List<String>, values: List<Expr>): Result<List<Expr>, VerifyError> {
+function callArguments(params: List<Param>, args: List<LabeledValue<Expr>>): Result<List<Expr>, VerifyError> {
   return match list.length(of: params) {
-    Ok(paramCount) => match list.length(of: values) {
-      Ok(valueCount) => if (paramCount != valueCount || valueCount != match list.length(of: labels) { Ok(v) => v, Err(_) => -1 }) {
-        produce Err(VerifyError(message: "call argument arity does not match the source declaration"))
-      } else {
-        produce callArgumentsGo(params: params, labels: labels, values: values, used: [], acc: [])
-      },
-      Err(_) => Err(VerifyError(message: "call argument count overflow")),
-    },
     Err(_) => Err(VerifyError(message: "function parameter count overflow")),
+    Ok(count) => match list.length(of: args) {
+      Err(_) => Err(VerifyError(message: "call argument count overflow")),
+      Ok(actual) => if (count != actual) { produce Err(VerifyError(message: "call argument arity does not match the source declaration")) } else { produce callArgumentsGo(params: params, args: args, used: [], acc: []) },
+    },
   }
 }
 
-function callArgumentsGo(
-  params: List<Param>,
-  labels: List<String>,
-  values: List<Expr>,
-  used: List<String>,
-  acc: List<Expr>,
-): Result<List<Expr>, VerifyError> {
+function callArgumentsGo(params: List<Param>, args: List<LabeledValue<Expr>>, used: List<String>, acc: List<Expr>): Result<List<Expr>, VerifyError> {
   return match params {
-    [] => if (values == []) { produce Ok(list.reverse(of: acc)) } else { produce Err(VerifyError(message: "call has extra arguments")) },
-    [param, ...restParams] => match findArgument(param: param.name, labels: labels, values: values) {
+    [] => match args { [] => Ok(list.reverse(of: acc)), _ => Err(VerifyError(message: "call has extra arguments")) },
+    [param, ...rest] => match findArgument(param: param.name, args: args) {
       None => Err(VerifyError(message: "call is missing argument `" + param.name + "`")),
-      Some(argument) => if (containsString(values: used, expected: param.name) == Yes) {
-        produce Err(VerifyError(message: "call supplies parameter `" + param.name + "` more than once"))
-      } else {
-        produce match removeArgument(param: param.name, labels: labels, values: values) {
+      Some(argument) => if (containsString(values: used, expected: param.name) == Yes) { produce Err(VerifyError(message: "call supplies parameter `" + param.name + "` more than once")) } else {
+        produce match removeArgument(param: param.name, args: args) {
           None => Err(VerifyError(message: "call argument mapping failed for `" + param.name + "`")),
-          Some(remaining) => callArgumentsGo(
-            params: restParams,
-            labels: remaining.labels,
-            values: remaining.values,
-            used: list.prepend(item: param.name, onto: used),
-            acc: list.prepend(item: argument, onto: acc),
-          ),
+          Some(remaining) => callArgumentsGo(params: rest, args: remaining, used: list.prepend(item: param.name, onto: used), acc: list.prepend(item: argument, onto: acc)),
         }
       },
     },
   }
 }
 
-function findArgument(param: String, labels: List<String>, values: List<Expr>): Option<Expr> {
-  return match labels {
+function findArgument(param: String, args: List<LabeledValue<Expr>>): Option<Expr> {
+  return match args {
     [] => None,
-    [label, ...restLabels] => match values {
-      [] => None,
-      [value, ...restValues] => if (label == param || (label == "" && match value { EVar(name: name, span: _) => name == param, _ => false })) {
-        produce Some(value)
-      } else {
-        produce findArgument(param: param, labels: restLabels, values: restValues)
-      },
+    [argument, ...rest] => if (argument.label == Some(param) || (argument.label == None && match argument.value { EVar(name: name, span: _) => name == param, _ => false })) { produce Some(argument.value) } else { produce findArgument(param: param, args: rest) },
+  }
+}
+
+function removeArgument(param: String, args: List<LabeledValue<Expr>>): Option<List<LabeledValue<Expr>>> {
+  return match args {
+    [] => None,
+    [argument, ...rest] => if (argument.label == Some(param) || (argument.label == None && match argument.value { EVar(name: name, span: _) => name == param, _ => false })) {
+      produce Some(rest)
+    } else {
+      produce match removeArgument(param: param, args: rest) { None => None, Some(remaining) => Some(list.prepend(item: argument, onto: remaining)) }
     },
   }
 }
 
-function removeArgument(param: String, labels: List<String>, values: List<Expr>): Option<ActualArgs> {
-  return removeArgumentGo(param: param, labels: labels, values: values, beforeLabels: [], beforeValues: [])
-}
-
-function removeArgumentGo(
-  param: String,
-  labels: List<String>,
-  values: List<Expr>,
-  beforeLabels: List<String>,
-  beforeValues: List<Expr>,
-): Option<ActualArgs> {
-  return match labels {
-    [] => None,
-    [label, ...restLabels] => match values {
-      [] => None,
-      [value, ...restValues] => if (label == param || (label == "" && match value { EVar(name: name, span: _) => name == param, _ => false })) {
-        produce Some(ActualArgs(
-          labels: appendStrings(left: list.reverse(of: beforeLabels), right: restLabels),
-          values: appendExprs(left: list.reverse(of: beforeValues), right: restValues),
-        ))
-      } else {
-        produce removeArgumentGo(
-          param: param,
-          labels: restLabels,
-          values: restValues,
-          beforeLabels: list.prepend(item: label, onto: beforeLabels),
-          beforeValues: list.prepend(item: value, onto: beforeValues),
-        )
-      },
-    },
-  }
-}
 
 function exprAt(index: Int, values: List<Expr>): Option<Expr> {
   return match values {
@@ -3057,11 +2962,14 @@ function branchChild(
     PCtor(name: ctorName, args: args) => match argument {
       EVar(name: argumentName, span: _) => match resolveConstructor(name: ctorName, loaded: loaded, entryModules: entryModules) {
         Err(message) => Err(message),
-        Ok(reference) => match childBinderTypes(patterns: args, types: constructorFields(ctor: reference.decl)) {
-          Err(message) => Err(message),
-          Ok(bindings) => match findChildType(name: argumentName, bindings: bindings, parameterTy: parameterTy, path: reference.path, entryModules: entryModules) {
-            Yes => Ok(true),
-            No => Err(VerifyError(message: "recursive argument `" + argumentName + "` is not a same-typed field of constructor `" + ctorName + "`")),
+        Ok(reference) => match proofPatternArguments(args: args, ctor: reference.decl) {
+          Err(error) => Err(error),
+          Ok(patterns) => match childBinderTypes(patterns: patterns, types: constructorFields(ctor: reference.decl)) {
+            Err(message) => Err(message),
+            Ok(bindings) => match findChildType(name: argumentName, bindings: bindings, parameterTy: parameterTy, path: reference.path, entryModules: entryModules) {
+              Yes => Ok(true),
+              No => Err(VerifyError(message: "recursive argument `" + argumentName + "` is not a same-typed field of constructor `" + ctorName + "`")),
+            },
           },
         },
       },
@@ -3197,8 +3105,8 @@ function evalExpr(
         },
       },
     },
-    ECall(callee: callee, argLabels: labels, argVals: values, span: _) => match listPrimitiveForCall(callee: callee, loaded: loaded) {
-      Some(primitive) => match callArguments(params: primitive.params, labels: labels, values: values) {
+    ECall(callee: callee, args: args, span: _) => match listPrimitiveForCall(callee: callee, loaded: loaded) {
+      Some(primitive) => match callArguments(params: primitive.params, args: args,) {
         Err(message) => Err(message),
         Ok(arguments) => match evalExprList(expressions: arguments, loaded: loaded, context: context, entryModules: entryModules, fuel: match fuel - 1 { Ok(v) => v, Err(_) => 0 }) {
           Err(message) => Err(message),
@@ -3211,7 +3119,7 @@ function evalExpr(
       },
       None => match resolveFunction(callee: callee, loaded: loaded, entryModules: entryModules) {
         Ok(reference) => match reference.decl {
-          DFunction(name: _, generics: generics, params: params, ret: _, body: _, exported: _, isAsync: _, span: _) => match callArguments(params: params, labels: labels, values: values) {
+          DFunction(name: _, generics: generics, params: params, ret: _, body: _, exported: _, isAsync: _, span: _) => match callArguments(params: params, args: args,) {
             Err(message) => Err(message),
             Ok(arguments) => match inferCallSubstitution(
               generics: generics,
@@ -3238,7 +3146,7 @@ function evalExpr(
         },
         Err(_) => match resolveConstructorCall(callee: callee, loaded: loaded, entryModules: entryModules) {
           Err(message) => Err(message),
-          Ok(reference) => match constructorCallArguments(ctor: reference.decl, labels: labels, values: values) {
+          Ok(reference) => match constructorCallArguments(ctor: reference.decl, args: args,) {
             Err(message) => Err(message),
             Ok(arguments) => match evalExprList(expressions: arguments, loaded: loaded, context: context, entryModules: entryModules, fuel: match fuel - 1 { Ok(v) => v, Err(_) => 0 }) {
               Err(message) => Err(message),
@@ -3379,7 +3287,7 @@ function evalFunctionBody(
   fuel: Int,
 ): Result<Term, VerifyError> {
   return match expression {
-    EMatch(scrut: scrut, pats: pats, guards: guards, bodies: bodies, span: _) => match evalExpr(
+    EMatch(scrut: scrut, arms: arms, span: _) => match evalExpr(
       e: scrut,
       loaded: reference.loaded,
       context: context,
@@ -3393,9 +3301,7 @@ function evalFunctionBody(
           Ok(scrutineeType) => evalMatchArms(
             term: scrutTerm,
             scrutineeType: scrutineeType,
-            pats: pats,
-            guards: guards,
-            bodies: bodies,
+            arms: arms,
             loaded: reference.loaded,
             context: context,
             entryModules: entryModules,
@@ -3433,31 +3339,15 @@ function listSnocPrefixKnown(base: Term): Pred {
   }
 }
 
-function evalMatchArms(
-  term: Term,
-  scrutineeType: TypeExpr,
-  pats: List<Pattern>,
-  guards: List<Option<Expr>>,
-  bodies: List<Expr>,
-  loaded: LoadedModule,
-  context: ProofContext,
-  entryModules: List<LoadedModule>,
-  fuel: Int,
-): Result<Term, VerifyError> {
-  return match pats {
+function evalMatchArms(term: Term, scrutineeType: TypeExpr, arms: List<MatchArm>, loaded: LoadedModule, context: ProofContext, entryModules: List<LoadedModule>, fuel: Int): Result<Term, VerifyError> {
+  return match arms {
     [] => Err(VerifyError(message: "exhaustive source match has no arm for the reduced constructor")),
-    [pat, ...restPats] => match guards {
-      [] => Err(VerifyError(message: "source match pattern/guard list length mismatch")),
-      [guard, ...restGuards] => match bodies {
-        [] => Err(VerifyError(message: "source match pattern/body list length mismatch")),
-        [body, ...restBodies] => match guard {
-          Some(_) => Err(VerifyError(message: "guarded source match is outside the proof evaluator")),
-        None => match matchTermPattern(pat: pat, term: term, scrutineeType: scrutineeType, loaded: loaded, entryModules: entryModules, context: context) {
-          Err(message) => Err(message),
-          Ok(None) => evalMatchArms(term: term, scrutineeType: scrutineeType, pats: restPats, guards: restGuards, bodies: restBodies, loaded: loaded, context: context, entryModules: entryModules, fuel: fuel),
-            Ok(Some(branchContext)) => evalExpr(e: unwrapTail(expression: body), loaded: loaded, context: branchContext, entryModules: entryModules, fuel: fuel),
-          },
-        },
+    [arm, ...rest] => match arm.guard {
+      Some(_) => Err(VerifyError(message: "guarded source match is outside the proof evaluator")),
+      None => match matchTermPattern(pat: arm.pattern, term: term, scrutineeType: scrutineeType, loaded: loaded, entryModules: entryModules, context: context) {
+        Err(error) => Err(error),
+        Ok(None) => evalMatchArms(term: term, scrutineeType: scrutineeType, arms: rest, loaded: loaded, context: context, entryModules: entryModules, fuel: fuel),
+        Ok(Some(branchContext)) => evalExpr(e: unwrapTail(expression: arm.body), loaded: loaded, context: branchContext, entryModules: entryModules, fuel: fuel),
       },
     },
   }
@@ -3474,21 +3364,22 @@ function matchTermPattern(
   return match pat {
     PWild => Ok(Some(context)),
     PBind(name: name, linear: false) => Ok(Some(bindValue(context: context, name: name, term: term, ty: TEHole, descendantOf: None))),
-    PCtor(name: ctorName, args: patterns) => match resolveConstructor(name: ctorName, loaded: loaded, entryModules: entryModules) {
-      Err(message) => Err(message),
-      Ok(reference) => match term {
-        TermConstructor(path: path, typeName: typeName, name: name, fields: fields) => if (
-          path == reference.path && typeName == reference.typeName && name == reference.name
-        ) {
-          produce match bindPatternFields(patterns: patterns, fields: fields, types: constructorFields(ctor: reference.decl), context: context) {
-            Err(message) => Err(message),
-            Ok(next) => Ok(Some(next)),
-          }
-        } else {
-          produce Ok(None)
-        },
-        _ => Ok(None),
-      },
+    PCtor(name: ctorName, args: args) => {
+      let reference = try resolveConstructor(name: ctorName, loaded: loaded, entryModules: entryModules)
+      let patterns = try proofPatternArguments(args: args, ctor: reference.decl)
+      produce match term {
+          TermConstructor(path: path, typeName: typeName, name: name, fields: fields) => if (
+            path == reference.path && typeName == reference.typeName && name == reference.name
+          ) {
+            produce match bindPatternFields(patterns: patterns, fields: fields, types: constructorFields(ctor: reference.decl), context: context) {
+              Err(message) => Err(message),
+              Ok(next) => Ok(Some(next)),
+            }
+          } else {
+            produce Ok(None)
+          },
+          _ => Ok(None),
+      }
     },
     PList(items: [], rest: None) => match term {
       TermListNil => Ok(Some(context)),
@@ -3619,7 +3510,7 @@ function resolveLawCall(
   proofModules: List<LoadedModule>,
 ): Result<Law, VerifyError> {
   return match call {
-    ECall(callee: callee, argLabels: _, argVals: _, span: _) => match callee {
+    ECall(callee: callee, args: _, span: _) => match callee {
       EVar(name: name, span: _) => match findLawById(id: loaded.path + "#" + name, laws: laws) {
         None => Err(VerifyError(message: "unknown law `" + name + "` in `" + loaded.path + "`")),
         Some(law) => Ok(law),
@@ -3649,12 +3540,11 @@ function lawCallArguments(
   entryModules: List<LoadedModule>,
   typeModules: List<LoadedModule>,
   backend: ProofBackend,
-): Result<Instantiation, VerifyError> {
+): Result<List<InstantiatedArgument>, VerifyError> {
   return match call {
-    ECall(callee: _, argLabels: labels, argVals: values, span: _) => match callArguments(
+    ECall(callee: _, args: args, span: _) => match callArguments(
       params: law.params,
-      labels: labels,
-      values: values,
+      args: args,
     ) {
       Err(message) => Err(message),
       Ok(arguments) => match checkLawActuals(
@@ -3668,16 +3558,13 @@ function lawCallArguments(
         backend: backend,
       ) {
         Err(message) => Err(message),
-        Ok(_) => match evalExprList(
+        Ok(_) => evalInstantiatedArguments(
           expressions: arguments,
           loaded: caller,
           context: context,
           entryModules: entryModules,
           fuel: 128,
-        ) {
-          Err(message) => Err(message),
-          Ok(terms) => Ok(Instantiation(values: terms, expressions: arguments)),
-        },
+        ),
       },
     },
     _ => Err(VerifyError(message: "law evidence is not a call")),
@@ -3739,7 +3626,7 @@ function exprTypeForExpected(
 }
 
 function recursiveCallChoice(
-  values: Instantiation,
+  values: List<InstantiatedArgument>,
   law: Law,
   context: ProofContext,
   proof: Proof,
@@ -3750,7 +3637,7 @@ function recursiveCallChoice(
     Some(choice) => if (descendantArgumentAt(
       index: choice.index,
       params: law.params,
-      expressions: values.expressions,
+      expressions: instantiationExpressions(value: values),
       context: context,
       expectedRoot: choice.name,
       entryModules: entryModules,
@@ -3763,7 +3650,7 @@ function recursiveCallChoice(
     None => match findDescendantArgument(
       index: 0,
       params: law.params,
-      expressions: values.expressions,
+      expressions: instantiationExpressions(value: values),
       context: context,
       entryModules: entryModules,
       path: proof.path,
@@ -3850,13 +3737,9 @@ function paramAt(index: Int, params: List<Param>): Option<Param> {
   }
 }
 
-function constructorCallArguments(ctor: Ctor, labels: List<String>, values: List<Expr>): Result<List<Expr>, VerifyError> {
-  let names = match ctor {
-    CtorNullary(name: _) => [],
-    CtorPayload(name: _, ty: _) => [""],
-    CtorShape(name: _, fields: fields) => ctorFieldNames(fields: fields),
-  }
-  return orderConstructorArguments(names: names, labels: labels, values: values)
+function constructorCallArguments(ctor: Ctor, args: List<LabeledValue<Expr>>): Result<List<Expr>, VerifyError> {
+  let names = match ctor { CtorNullary(name: _) => [], CtorPayload(name: _, ty: _) => [""], CtorShape(name: _, fields: fields) => ctorFieldNames(fields: fields) }
+  return orderConstructorArguments(names: names, args: args)
 }
 
 function ctorFieldNames(fields: List<CtorField>): List<String> {
@@ -3866,19 +3749,14 @@ function ctorFieldNames(fields: List<CtorField>): List<String> {
   }
 }
 
-function orderConstructorArguments(names: List<String>, labels: List<String>, values: List<Expr>): Result<List<Expr>, VerifyError> {
+function orderConstructorArguments(names: List<String>, args: List<LabeledValue<Expr>>): Result<List<Expr>, VerifyError> {
   return match names {
-    [] => if (values == [] && labels == []) { produce Ok([]) } else { produce Err(VerifyError(message: "constructor argument arity mismatch")) },
-    [name, ...rest] => match findArgument(param: name, labels: labels, values: values) {
-      None => if (name == "" && list.length(of: values) == Ok(1)) {
-        produce match values { [value] => Ok([value]), _ => Err(VerifyError(message: "invalid constructor arguments")) }
-      } else { produce Err(VerifyError(message: "constructor is missing field `" + name + "`")) },
-      Some(value) => match removeArgument(param: name, labels: labels, values: values) {
+    [] => match args { [] => Ok([]), _ => Err(VerifyError(message: "constructor argument arity mismatch")) },
+    [name, ...rest] => match findArgument(param: name, args: args) {
+      None => if (name == "") { produce match args { [argument] => Ok([argument.value]), _ => Err(VerifyError(message: "invalid constructor arguments")) } } else { produce Err(VerifyError(message: "constructor is missing field `" + name + "`")) },
+      Some(value) => match removeArgument(param: name, args: args) {
         None => Err(VerifyError(message: "constructor argument mapping failed")),
-        Some(remaining) => match orderConstructorArguments(names: rest, labels: remaining.labels, values: remaining.values) {
-          Err(message) => Err(message),
-          Ok(ordered) => Ok(list.prepend(item: value, onto: ordered)),
-        },
+        Some(remaining) => match orderConstructorArguments(names: rest, args: remaining) { Err(error) => Err(error), Ok(ordered) => Ok(list.prepend(item: value, onto: ordered)) },
       },
     },
   }
@@ -4155,7 +4033,7 @@ function checkProofStep(
 
 type DerivedEquality = DerivedEquality(left: Term, right: Term, choice: Option<RecursiveChoice>)
 type BuiltFields = BuiltFields(context: ProofContext, terms: List<Term>)
-type ProofArmCase = ProofArmCase(name: String, fields: List<Pattern>)
+type ProofArmCase = ProofArmCase(name: String, fields: List<LabeledValue<Pattern>>)
 
 function congruentEquality(left: Term, right: Term, evidenceLeft: Term, evidenceRight: Term): Pred {
   return match left {
@@ -4291,7 +4169,10 @@ function validateProofArmsGo(
         Ok(reference) => {
           let key = reference.path + "#" + reference.typeName + "#" + reference.name
           let member = constructorRefPresent(reference: reference, constructors: constructors)
-          let arity = patternArityError(patterns: armCase.fields, fields: constructorFields(ctor: reference.decl))
+          let arity = match proofPatternArguments(args: armCase.fields, ctor: reference.decl) {
+            Err(error) => Some(error.message),
+            Ok(patterns) => patternArityError(patterns: patterns, fields: constructorFields(ctor: reference.decl)),
+          }
           produce if (member == No) {
             produce Err(VerifyError(message: "proof arm constructor `" + armCase.name + "` does not belong to the scrutinee type"))
           } else if (containsString(values: seen, expected: key) == Yes) {
@@ -4320,7 +4201,7 @@ function proofArmCase(pattern: Pattern): Option<ProofArmCase> {
     PList(items: [], rest: None) => Some(ProofArmCase(name: "Nil", fields: [])),
     PList(items: [head], rest: Some(tailName)) => Some(ProofArmCase(
       name: "Cons",
-      fields: [head, if (tailName == "_") { produce PWild } else { produce PBind(name: tailName, linear: false) }],
+      fields: [LabeledValue(label: None, value: head), LabeledValue(label: None, value: if (tailName == "_") { produce PWild } else { produce PBind(name: tailName, linear: false) })],
     )),
     _ => None,
   }
@@ -4523,14 +4404,15 @@ function mergeFixed(current: Option<RecursiveChoice>, next: Option<RecursiveChoi
 function proofBranchContext(
   name: String,
   reference: ConstructorRef,
-  args: List<Pattern>,
+  args: List<LabeledValue<Pattern>>,
   context: ProofContext,
   entryModules: List<LoadedModule>,
 ): Result<ProofContext, VerifyError> {
+  let patterns = try proofPatternArguments(args: args, ctor: reference.decl)
   return match lookupBinding(name: name, context: context) {
     None => Err(VerifyError(message: "proof match scrutinee binding disappeared")),
     Some(binding) => match buildProofFields(
-      patterns: args,
+      patterns: patterns,
       types: constructorFields(ctor: reference.decl),
       context: context,
       parentType: binding.ty,
@@ -4691,7 +4573,7 @@ function deriveLawCall(
               Err(message) => Err(message),
               Ok(nextFixed) => match lawGoalWithValues(
                 law: targetLaw,
-                values: values.values,
+                values: list.map(over: values, transform: (argument: InstantiatedArgument) => argument.value),
                 entryModules: entryModules,
                 fuel: 4096,
               ) {
@@ -5022,22 +4904,22 @@ function expressionSpan(expression: Expr): Span {
     EFloat(value: _, span: span) => span,
     EBool(value: _, span: span) => span,
     EStr(value: _, span: span) => span,
-    ETemplate(tag: _, parts: _, holes: _, span: span) => span,
+    ETemplate(tag: _, head: _, interpolations: _, span: span) => span,
     EVar(name: _, span: span) => span,
-    ECall(callee: _, argLabels: _, argVals: _, span: span) => span,
+    ECall(callee: _, args: _, span: span) => span,
     EBinary(op: _, left: _, right: _, span: span) => span,
     EUnary(op: _, operand: _, span: span) => span,
     EExternBorrowAtBytes(storage: _, offset: _, span: span) => span,
     EIf(cond: _, thenItems: _, elseItems: _, span: span) => span,
     ETernary(cond: _, thenExpr: _, elseExpr: _, span: span) => span,
-    EMatch(scrut: _, pats: _, guards: _, bodies: _, span: span) => span,
+    EMatch(scrut: _, arms: _, span: span) => span,
     EBlock(items: _, span: span) => span,
     ELet(name: _, linear: _, ty: _, value: _, span: span) => span,
     ELetPattern(pat: _, value: _, span: span) => span,
     ELambda(params: _, body: _, span: span) => span,
     EList(items: _, span: span) => span,
-    ERecord(names: _, vals: _, span: span) => span,
-    EDict(keys: _, vals: _, span: span) => span,
+    ERecord(fields: _, span: span) => span,
+    EDict(entries: _, span: span) => span,
     EField(base: _, name: _, span: span) => span,
     EOptionalField(base: _, name: _, span: span) => span,
     EIndex(base: _, index: _, span: span) => span,
@@ -5054,4 +4936,60 @@ function expressionSpan(expression: Expr): Span {
 function stepError(proof: Proof, spanStart: Int, message: String): VerifyError {
   return VerifyError(message: "error: proof for `" + proofTargetId(proof: proof) + "` at offset "
     + util.intToString(n: spanStart) + ": " + message)
+}
+
+function namedTypeExprListShapeEqual(left: List<NamedValue<TypeExpr>>, right: List<NamedValue<TypeExpr>>): Pred {
+  return match left {
+    [] => match right { [] => Yes, _ => No },
+    [field, ...rest] => match right {
+      [other, ...tail] => if (field.name == other.name && typeExprShapeEqual(left: field.value, right: other.value) == Yes) { produce namedTypeExprListShapeEqual(left: rest, right: tail) } else { produce No },
+      _ => No,
+    },
+  }
+}
+
+
+function argumentExpressions(args: List<LabeledValue<Expr>>): List<Expr> {
+  return list.map(over: args, transform: (argument: LabeledValue<Expr>) => argument.value)
+}
+
+function evalInstantiatedArguments(expressions: List<Expr>, loaded: LoadedModule, context: ProofContext, entryModules: List<LoadedModule>, fuel: Int): Result<List<InstantiatedArgument>, VerifyError> {
+  return match expressions {
+    [] => Ok([]),
+    [expression, ...rest] => {
+      let value = try evalExpr(e: expression, loaded: loaded, context: context, entryModules: entryModules, fuel: fuel)
+      let tail = try evalInstantiatedArguments(expressions: rest, loaded: loaded, context: context, entryModules: entryModules, fuel: fuel)
+      produce Ok(list.prepend(item: InstantiatedArgument(expression: expression, value: value), onto: tail))
+    },
+  }
+}
+
+function instantiationExpressions(value: List<InstantiatedArgument>): List<Expr> {
+  return list.map(over: value, transform: (argument: InstantiatedArgument) => argument.expression)
+}
+
+/// Resolve source labels through the same declaration owner as checking and
+/// codegen. The conservative evaluator requires all fields; valid sparse
+/// source patterns are rejected explicitly rather than padded with wildcards.
+function proofPatternArguments(args: List<LabeledValue<Pattern>>, ctor: Ctor): Result<List<Pattern>, VerifyError> {
+  let pattern = try match check.resolveConstructorPatternArguments(constructor: constructorSignature(ctor: ctor), arguments: args) {
+    Err(error) => Err(VerifyError(message: error.message)),
+    Ok(value) => Ok(value),
+  }
+  return match pattern {
+    PResolvedCtor(resolved: resolved) => {
+      let layout = ast.resolvedConstructorLayout(resolved: resolved)
+      let fields = ast.resolvedConstructorFields(resolved: resolved)
+      let declaredCount = try match list.length(of: layout.value) { Ok(count) => Ok(count), Err(_) => Err(VerifyError(message: "constructor pattern layout count overflow")) }
+      let suppliedCount = try match list.length(of: fields) { Ok(count) => Ok(count), Err(_) => Err(VerifyError(message: "constructor pattern field count overflow")) }
+      produce if (declaredCount != suppliedCount) {
+        produce Err(VerifyError(message: "partial constructor patterns are outside the proof fragment"))
+      } else {
+        // The private AST factory guarantees unique, ascending, bounded slots.
+        // Complete coverage therefore has exactly the declaration's order.
+        produce Ok(list.map(over: fields, transform: (field: ConstructorPatternField) => field.pattern))
+      }
+    },
+    _ => Err(VerifyError(message: "constructor pattern resolver did not return a resolved constructor pattern")),
+  }
 }

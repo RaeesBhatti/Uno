@@ -13,8 +13,6 @@ import {
 /// Contiguous byte sequence (JS `Uint8Array` at the host).
 export type Bytes = Bytes
 
-type ByteMatch = BytesMatch | BytesDiffer
-
 type =WriteState = WriteState(
   private storage: =Storage,
   private reservation: =Reservation,
@@ -55,6 +53,7 @@ extern "rt:uno/bytes" {
   function get as rawGet(of: Bytes, at: Int): Option<U8>
   function fromUtf8 as rawFromUtf8(of: String): Bytes
   function toUtf8 as rawToUtf8(of: Bytes): Option<String>
+  function indexOf as rawIndexOf(in: Bytes, needle: Bytes, from: Int): Option<Int>
   function readU8 as rawReadU8(of: Bytes, at: Int): Result<Int, OutOfRange>
 }
 
@@ -85,26 +84,7 @@ export function slice(of: Bytes, from: Int, to: Int): Bytes {
 
 /// First byte offset at or after `from` where the complete `needle` occurs.
 export function indexOf(in: Bytes, needle: Bytes, from: Int): Option<Int> {
-  let start = if (from < 0) { produce 0 } else { produce from }
-  let inputLength = length(of: in)
-  let needleLength = length(of: needle)
-  if (start > inputLength) {
-    return None
-  }
-  if (needleLength == 0) {
-    return Some(start)
-  }
-  if (needleLength > inputLength) {
-    return None
-  }
-  let finalStart = exactSub(left: inputLength, right: needleLength)
-  return findAt(
-    input: in,
-    needle: needle,
-    at: start,
-    finalStart: finalStart,
-    needleLength: needleLength,
-  )
+  return rawIndexOf(in: in, needle: needle, from: from)
 }
 
 export function get(of: Bytes, at: Int): Option<U8> {
@@ -323,68 +303,6 @@ function mergePairs(chunks: List<Bytes>, reversed: List<Bytes>): List<Bytes> {
         onto: reversed,
       ),
     ),
-  }
-}
-
-function findAt(
-  input: Bytes,
-  needle: Bytes,
-  at: Int,
-  finalStart: Int,
-  needleLength: Int,
-): Option<Int> {
-  if (at > finalStart) {
-    return None
-  }
-  return match matchesAt(
-    input: input,
-    needle: needle,
-    inputAt: at,
-    needleAt: 0,
-    needleLength: needleLength,
-  ) {
-    BytesMatch => Some(at),
-    BytesDiffer => findAt(
-      input: input,
-      needle: needle,
-      at: exactAdd(left: at, right: 1),
-      finalStart: finalStart,
-      needleLength: needleLength,
-    ),
-  }
-}
-
-function matchesAt(
-  input: Bytes,
-  needle: Bytes,
-  inputAt: Int,
-  needleAt: Int,
-  needleLength: Int,
-): ByteMatch {
-  if (needleAt == needleLength) {
-    return BytesMatch
-  }
-  let inputByte = rawReadU8(
-    of: input,
-    at: exactAdd(left: inputAt, right: needleAt),
-  )
-  let needleByte = rawReadU8(of: needle, at: needleAt)
-  return match inputByte {
-    Err(_) => BytesDiffer,
-    Ok(left) => match needleByte {
-      Err(_) => BytesDiffer,
-      Ok(right) => if (left != right) {
-        produce BytesDiffer
-      } else {
-        produce matchesAt(
-          input: input,
-          needle: needle,
-          inputAt: inputAt,
-          needleAt: exactAdd(left: needleAt, right: 1),
-          needleLength: needleLength,
-        )
-      },
-    },
   }
 }
 

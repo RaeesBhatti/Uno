@@ -20,12 +20,12 @@ extern "./websocket_shim.mjs" {
   function open as rawOpen(
     url: String,
     protocols: List<String>,
-    receive: (Event) => void,
+    receive: (event: Event) => void,
   ): Result<Socket, WebSocketError>
   function openSameOrigin as rawOpenSameOrigin(
     path: String,
     protocols: List<String>,
-    receive: (Event) => void,
+    receive: (event: Event) => void,
   ): Result<Socket, WebSocketError>
   function sendText as rawSendText(socket: Socket, value: String): Result<void, WebSocketError>
   function sendBytes as rawSendBytes(socket: Socket, value: Bytes): Result<void, WebSocketError>
@@ -41,7 +41,7 @@ extern "./websocket_shim.mjs" {
 export function openSameOrigin(
   path: String,
   protocols: List<String>,
-  receive: (Event) => void,
+  receive: (event: Event) => void,
 ): Result<Socket, WebSocketError> {
   return rawOpenSameOrigin(path: path, protocols: protocols, receive: receive)
 }
@@ -52,7 +52,7 @@ export function openSameOrigin(
 export function open(
   url: String,
   protocols: List<String>,
-  receive: (Event) => void,
+  receive: (event: Event) => void,
 ): Result<Socket, WebSocketError> {
   return rawOpen(url: url, protocols: protocols, receive: receive)
 }

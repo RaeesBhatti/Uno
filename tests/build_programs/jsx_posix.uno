@@ -1,7 +1,7 @@
 import "uno:html" as ui
-import { type VNode, Prop } from "uno:html"
+import { type Node, Prop } from "uno:html"
 
-function greeting(name: String): VNode {
+function greeting(name: String): Node {
   return <p class="hello" data-name={name}>Hello ${ui.text(of: name)}</p>
 }
 

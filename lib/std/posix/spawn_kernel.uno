@@ -12,8 +12,8 @@ import {
 } from "posix:host_memory"
 import { type ProcessIdentity } from "posix:process_identity"
 import "uno:list" as list
-import "uno:result" as result
-import "uno:string" as string
+import "uno:result" as resultLib
+import "uno:string" as stringLib
 import { type U32 } from "uno:u32"
 import "uno:u32" as u32
 
@@ -33,6 +33,20 @@ extern "<signal.h>" for posix {
   constant "SIGINT" as interruptSignal: HostInt
   constant "SIGTERM" as terminateSignal: HostInt
   constant "SIGKILL" as forceTerminateSignal: HostInt
+  constant "SIGPIPE" as brokenPipeSignal: HostInt
+
+  storage "sigset_t" as =DefaultSignalsStorage {
+    zeroed as makeDefaultSignalsStorage(): =DefaultSignalsStorage
+    end as releaseDefaultSignalsStorage(of: =DefaultSignalsStorage): void
+  }
+
+  function "sigemptyset" as rawEmptyDefaultSignals(
+    signals: *DefaultSignalsStorage,
+  ): HostInt
+  function "sigaddset" as rawAddDefaultSignal(
+    signals: *DefaultSignalsStorage,
+    signal: HostInt,
+  ): HostInt
 
   function "kill" as rawSignalChild(
     identity: ProcessIdentity,
@@ -78,7 +92,7 @@ extern "<unistd.h>" for posix {
   ): HostLong
 }
 
-extern "<util.h>" for posix {
+extern "rt:posix/host" for posix {
   type "struct termios *" as NullTerminalSettings
   type "unsigned short" as HostUnsignedShort(value: Int)
   constant "NULL" as noTerminalSettings: NullTerminalSettings
@@ -176,9 +190,9 @@ extern "<string.h>" for posix {
   ): HostInt
 }
 
-// Darwin exposes the live environment through `_NSGetEnviron`. Both views
-// are borrowed host observations: they have indexed read only and no end.
-extern "<crt_externs.h>" for posix {
+// The generated exact host adapter observes the live environment through
+// the host's supported interface. The view is borrowed and read-only.
+extern "rt:posix/host" for posix {
   view "char **" as EnvironmentView {
     get index as environmentEntry(
       of: EnvironmentView,
@@ -186,17 +200,8 @@ extern "<crt_externs.h>" for posix {
     ): CStringStorage
   }
 
-  view "char ***" as EnvironmentPointerView {
-    get index as environmentPointerEntry(
-      of: EnvironmentPointerView,
-      index: Int,
-    ): EnvironmentView
-  }
-
   constant "NULL" as nullEnvironment: EnvironmentView
-  constant "NULL" as nullEnvironmentPointer: EnvironmentPointerView
-
-  function "_NSGetEnviron" as rawEnvironmentPointer(): EnvironmentPointerView
+  function "uno_host_environment" as rawEnvironment(): EnvironmentView
 }
 
 extern "<spawn.h>" for posix {
@@ -212,6 +217,12 @@ extern "<spawn.h>" for posix {
   storage "posix_spawnattr_t" as =AttributesStorage {
     zeroed as makeAttributesStorage(): =AttributesStorage
     end as releaseAttributesStorage(of: =AttributesStorage): void
+  }
+
+  storage "short" as =AttributeFlagsStorage {
+    zeroed as makeAttributeFlagsStorage(): =AttributeFlagsStorage
+    get value as attributeFlagsValue(of: *AttributeFlagsStorage): HostShort
+    end as releaseAttributeFlagsStorage(of: =AttributeFlagsStorage): void
   }
 
   storage "pid_t" as =ProcessIdentityStorage {
@@ -271,6 +282,14 @@ extern "<spawn.h>" for posix {
     attributes: *AttributesStorage,
     flags: HostShort,
   ): HostInt
+  function "posix_spawnattr_getflags" as rawGetAttributeFlags(
+    attributes: *AttributesStorage,
+    flags: *AttributeFlagsStorage,
+  ): HostInt
+  function "posix_spawnattr_setsigdefault" as rawSetDefaultSignals(
+    attributes: *AttributesStorage,
+    signals: *DefaultSignalsStorage,
+  ): HostInt
   function "posix_spawnattr_setpgroup" as rawSetProcessGroup(
     attributes: *AttributesStorage,
     group: ProcessIdentity,
@@ -309,10 +328,19 @@ extern "<spawn.h>" for posix {
     environment: *CStringArrayStorage,
   ): HostInt
 
-  constant "POSIX_SPAWN_CLOEXEC_DEFAULT" as closeOtherDescriptorsFlag: HostInt
+  constant "POSIX_SPAWN_SETSIGDEF" as setDefaultSignalsFlag: HostInt
   constant "POSIX_SPAWN_SETPGROUP" as setProcessGroupFlag: HostInt
   constant "POSIX_SPAWN_SETSID" as createSessionFlag: HostInt
   constant "0" as zeroProcessIdentity: ProcessIdentity
+}
+
+// The selected target supplies only its exact host closing primitive. Uno
+// appends it after every validated stdio/PTY action and owns all failures.
+extern "rt:posix/host" for posix {
+  function "uno_host_configure_spawn_closing" as rawConfigureSpawnClosing(
+    actions: *FileActionsStorage,
+    attributes: *AttributesStorage,
+  ): HostInt
 }
 
 extern "<sys/wait.h>" for posix {
@@ -563,7 +591,7 @@ export function searchProgram(executable: String): Result<SpawnProgram, KernelEr
   return if (
     executable == ""
     || hasNul(value: executable) == NulPresent
-    || string.contains(of: executable, substring: "/")
+    || stringLib.contains(of: executable, substring: "/")
   ) {
     produce Err(KernelError(code: invalidArgument.value))
   } else {
@@ -586,7 +614,7 @@ export function environmentEntryValue(
   return if (
     name == ""
     || hasNul(value: name) == NulPresent
-    || string.contains(of: name, substring: "=")
+    || stringLib.contains(of: name, substring: "=")
     || hasNul(value: value) == NulPresent
   ) {
     produce Err(KernelError(code: invalidArgument.value))
@@ -625,10 +653,79 @@ export function spawn(
   arguments: List<String>,
   environment: SpawnEnvironment,
 ): =KernelSpawnStep {
+  let SpawnFileActions(=actionStorage, =temporaryDescriptors) = actions
+  let SpawnAttributes(=attributeStorage) = attributes
+  let =defaultSignals = makeDefaultSignalsStorage()
+  let =attributeFlags = makeAttributeFlagsStorage()
+  // Managed Uno ignores SIGPIPE so writes report EPIPE. External children
+  // recover its default disposition; other dispositions and masks survive.
+  let emptyStatus = rawEmptyDefaultSignals(signals: *defaultSignals).value
+  let emptyCode = hostErrno.value
+  let policyStatus = if (emptyStatus != 0) {
+    produce emptyCode
+  } else {
+    let addStatus = rawAddDefaultSignal(
+      signals: *defaultSignals,
+      signal: brokenPipeSignal,
+    ).value
+    let addCode = hostErrno.value
+    produce if (addStatus != 0) {
+      produce addCode
+    } else {
+      let defaultStatus = rawSetDefaultSignals(
+        attributes: *attributeStorage,
+        signals: *defaultSignals,
+      ).value
+      produce if (defaultStatus != 0) {
+        produce defaultStatus
+      } else {
+        let flagsStatus = rawGetAttributeFlags(
+          attributes: *attributeStorage,
+          flags: *attributeFlags,
+        ).value
+        produce if (flagsStatus != 0) {
+          produce flagsStatus
+        } else {
+          let setStatus = rawSetAttributeFlags(
+            attributes: *attributeStorage,
+            flags: HostShort(value: addFlags(
+              left: attributeFlagsValue(of: *attributeFlags).value,
+              right: setDefaultSignalsFlag.value,
+            )),
+          ).value
+          produce if (setStatus != 0) {
+            produce setStatus
+          } else {
+            // Linux closes descriptors >=3 after the explicit mappings;
+            // macOS marks unmentioned descriptors close-on-exec instead.
+            produce rawConfigureSpawnClosing(
+              actions: *actionStorage,
+              attributes: *attributeStorage,
+            ).value
+          }
+        }
+      }
+    }
+  }
+  releaseAttributeFlagsStorage(of: attributeFlags)
+  releaseDefaultSignalsStorage(of: defaultSignals)
+  let =readyActions = SpawnFileActions(
+    storage: actionStorage,
+    temporaryDescriptors: temporaryDescriptors,
+  )
+  let =readyAttributes = SpawnAttributes(storage: attributeStorage)
+  if (policyStatus != 0) {
+    return finishSpawnFailure(
+      actions: readyActions,
+      attributes: readyAttributes,
+      code: policyStatus,
+      cleanupCodes: [],
+    )
+  }
   return match argumentByteLimit(unused: 0) {
     Err(error) => finishSpawnPreparationFailure(
-      actions: actions,
-      attributes: attributes,
+      actions: readyActions,
+      attributes: readyAttributes,
       error: error,
       cleanupCodes: [],
     ),
@@ -640,16 +737,16 @@ export function spawn(
         maximumBytes: maximumBytes,
       ) {
         Err(error) => finishSpawnPreparationFailure(
-          actions: actions,
-          attributes: attributes,
+          actions: readyActions,
+          attributes: readyAttributes,
           error: error,
           cleanupCodes: [],
         ),
         Ok(=preparedEnvironment) => match preparedEnvironment {
           PreparedInheritedEnvironment(view, environmentBytes) => match maximumBytes - environmentBytes {
             Err(_) => finishSpawnPreparationFailure(
-              actions: actions,
-              attributes: attributes,
+              actions: readyActions,
+              attributes: readyAttributes,
               error: SpawnArgumentLimitExceeded,
               cleanupCodes: [],
             ),
@@ -658,14 +755,14 @@ export function spawn(
               maximumBytes: remaining,
             ) {
               Err(error) => finishSpawnPreparationFailure(
-                actions: actions,
-                attributes: attributes,
+                actions: readyActions,
+                attributes: readyAttributes,
                 error: error,
                 cleanupCodes: [],
               ),
               Ok(=preparedArguments) => invokeSpawnInherited(
-                actions: actions,
-                attributes: attributes,
+                actions: readyActions,
+                attributes: readyAttributes,
                 program: program,
                 arguments: preparedArguments,
                 environment: view,
@@ -676,8 +773,8 @@ export function spawn(
             Err(_) => {
               releasePreparedCStringTable(prepared: environmentTable)
               produce finishSpawnPreparationFailure(
-                actions: actions,
-                attributes: attributes,
+                actions: readyActions,
+                attributes: readyAttributes,
                 error: SpawnArgumentLimitExceeded,
                 cleanupCodes: [],
               )
@@ -689,15 +786,15 @@ export function spawn(
               Err(error) => {
                 releasePreparedCStringTable(prepared: environmentTable)
                 produce finishSpawnPreparationFailure(
-                  actions: actions,
-                  attributes: attributes,
+                  actions: readyActions,
+                  attributes: readyAttributes,
                   error: error,
                   cleanupCodes: [],
                 )
               },
               Ok(=preparedArguments) => invokeSpawnOwned(
-                actions: actions,
-                attributes: attributes,
+                actions: readyActions,
+                attributes: readyAttributes,
                 program: program,
                 arguments: preparedArguments,
                 environment: environmentTable,
@@ -1196,7 +1293,9 @@ export function configureChild(
 ): =AttributesStep {
   return setAttributeFlags(
     attributes: attributes,
-    flags: closeOtherDescriptorsFlag.value,
+    // Ordinary child family is explicit. Mandatory signal and descriptor
+    // policy is finalized only after all caller file actions in `spawn`.
+    flags: 0,
   )
 }
 
@@ -1216,10 +1315,7 @@ export function configureGroup(
   }
   return setAttributeFlags(
     attributes: SpawnAttributes(storage: storage),
-    flags: addFlags(
-      left: closeOtherDescriptorsFlag.value,
-      right: setProcessGroupFlag.value,
-    ),
+    flags: setProcessGroupFlag.value,
   )
 }
 
@@ -1228,10 +1324,7 @@ export function configureSession(
 ): =AttributesStep {
   return setAttributeFlags(
     attributes: attributes,
-    flags: addFlags(
-      left: closeOtherDescriptorsFlag.value,
-      right: createSessionFlag.value,
-    ),
+    flags: createSessionFlag.value,
   )
 }
 
@@ -1621,8 +1714,8 @@ function prepareCStringTable(
     total: 0,
     maximum: maximumBytes,
   )
-  let count = try list.length(of: values) |> result.mapErr(to: toArgumentLimitError)
-  let capacity = try count + 1 |> result.mapErr(to: toArgumentLimitError)
+  let count = try list.length(of: values) |> resultLib.mapErr(to: toArgumentLimitError)
+  let capacity = try count + 1 |> resultLib.mapErr(to: toArgumentLimitError)
   let =storage = makeCStringArray(capacity: capacity)
   return fillCStringTable(
     values: values,
@@ -1688,7 +1781,7 @@ function prepareEnvironment(
       Err(error) => Err(error),
       Ok(HostEnvironmentScan(_, entries, selectedCount, selectedBytes)) => {
         let encoded = encodeEnvironmentEntries(entries: overrides, reversed: [])
-        let remaining = try maximumBytes - selectedBytes |> result.mapErr(
+        let remaining = try maximumBytes - selectedBytes |> resultLib.mapErr(
           to: toArgumentLimitError,
         )
         let encodedBytes = try cStringBytes(
@@ -1696,7 +1789,7 @@ function prepareEnvironment(
           total: 0,
           maximum: remaining,
         )
-        let totalBytes = try selectedBytes + encodedBytes |> result.mapErr(
+        let totalBytes = try selectedBytes + encodedBytes |> resultLib.mapErr(
           to: toArgumentLimitError,
         )
         produce match prepareMixedCStringTable(
@@ -1722,9 +1815,9 @@ function prepareMixedCStringTable(
   unoValues: List<String>,
   maximumBytes: Int,
 ): Result<=PreparedCStringTable, SpawnPreparationError> {
-  let unoCount = try list.length(of: unoValues) |> result.mapErr(to: toArgumentLimitError)
-  let valueCount = try hostCount + unoCount |> result.mapErr(to: toArgumentLimitError)
-  let capacity = try valueCount + 1 |> result.mapErr(to: toArgumentLimitError)
+  let unoCount = try list.length(of: unoValues) |> resultLib.mapErr(to: toArgumentLimitError)
+  let valueCount = try hostCount + unoCount |> resultLib.mapErr(to: toArgumentLimitError)
+  let capacity = try valueCount + 1 |> resultLib.mapErr(to: toArgumentLimitError)
   if (capacity < 1 || maximumBytes < 1) {
     return Err(SpawnArgumentLimitExceeded)
   }
@@ -1800,10 +1893,10 @@ function cStringBytes(
       if (hasNul(value: value) == NulPresent) {
         produce Err(SpawnInputInvalid)
       } else {
-        let withContents = try total + string.utf8ByteLength(of: value) |> result.mapErr(
+        let withContents = try total + stringLib.utf8ByteLength(of: value) |> resultLib.mapErr(
           to: toArgumentLimitError,
         )
-        let withTerminator = try withContents + 1 |> result.mapErr(to: toArgumentLimitError)
+        let withTerminator = try withContents + 1 |> resultLib.mapErr(to: toArgumentLimitError)
         produce if (withTerminator > maximum) {
           produce Err(SpawnArgumentLimitExceeded)
         } else {
@@ -1825,11 +1918,7 @@ function scanInheritedEnvironment(
   if (maximumBytes < 1) {
     return Err(SpawnArgumentLimitExceeded)
   }
-  let pointer = rawEnvironmentPointer()
-  if (pointer == nullEnvironmentPointer) {
-    return Err(SpawnInputInvalid)
-  }
-  let environment = environmentPointerEntry(of: pointer, index: 0)
+  let environment = rawEnvironment()
   if (environment == nullEnvironment) {
     return Err(SpawnInputInvalid)
   }
@@ -1869,7 +1958,7 @@ function scanEnvironmentEntries(
       selectedBytes: selectedBytes,
     ))
   }
-  let remaining = try maximumBytes - scannedBytes |> result.mapErr(to: toArgumentLimitError)
+  let remaining = try maximumBytes - scannedBytes |> resultLib.mapErr(to: toArgumentLimitError)
   if (remaining < 1) {
     return Err(SpawnArgumentLimitExceeded)
   }
@@ -1882,20 +1971,20 @@ function scanEnvironmentEntries(
   if (length < 0 || length >= remaining) {
     return Err(SpawnArgumentLimitExceeded)
   }
-  let occupied = try length + 1 |> result.mapErr(to: toArgumentLimitError)
-  let nextScanned = try scannedBytes + occupied |> result.mapErr(to: toArgumentLimitError)
+  let occupied = try length + 1 |> resultLib.mapErr(to: toArgumentLimitError)
+  let nextScanned = try scannedBytes + occupied |> resultLib.mapErr(to: toArgumentLimitError)
   let overridden = hostEntryOverridden(entry: entry, overrides: overrides)
   let nextSelectedBytes = if (overridden == HostEntryOverridden) {
     produce selectedBytes
   } else {
-    produce try selectedBytes + occupied |> result.mapErr(to: toArgumentLimitError)
+    produce try selectedBytes + occupied |> resultLib.mapErr(to: toArgumentLimitError)
   }
   let nextSelectedCount = if (overridden == HostEntryOverridden) {
     produce selectedCount
   } else {
-    produce try selectedCount + 1 |> result.mapErr(to: toArgumentLimitError)
+    produce try selectedCount + 1 |> resultLib.mapErr(to: toArgumentLimitError)
   }
-  let nextIndex = try index + 1 |> result.mapErr(to: toArgumentLimitError)
+  let nextIndex = try index + 1 |> resultLib.mapErr(to: toArgumentLimitError)
   return scanEnvironmentEntries(
     environment: environment,
     overrides: overrides,
@@ -1923,7 +2012,7 @@ function hostEntryOverridden(
       let matches = rawCStringPrefixEqual(
         left: entry,
         right: *prefix,
-        count: HostSize(value: string.utf8ByteLength(of: prefix)),
+        count: HostSize(value: stringLib.utf8ByteLength(of: prefix)),
       ).value == 0
       produce if (matches) {
         produce HostEntryOverridden
@@ -2093,9 +2182,9 @@ function releaseOwnedCStrings(strings: =OwnedCStrings): void {
 }
 
 function hasNul(value: String): NulStatus {
-  return if (string.contains(
+  return if (stringLib.contains(
     of: value,
-    substring: string.fromCodePoint(of: 0),
+    substring: stringLib.fromCodePoint(of: 0),
   )) {
     produce NulPresent
   } else {

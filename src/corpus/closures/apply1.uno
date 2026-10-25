@@ -3,5 +3,5 @@ export function main(): Int {
     Ok(v) => v,
     Err(_) => n,
   }
-  return addOne(41)
+  return addOne(n: 41)
 }

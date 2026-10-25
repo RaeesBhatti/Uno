@@ -4,19 +4,45 @@ Self-hosted typed language tooling: lexer, parser, formatter, type checker,
 source-law proof checker, browser ESM and **LLVM POSIX** codegen, stdlib, and
 a Language Server Protocol subset.
 
-The compiler, native runtime, and **all project tooling** are implemented in
-Uno (`src/`, `lib/std/`, `tools/`). POSIX builds emit the complete runtime as
+The compiler, native runtime, and bootstrap/install tooling are implemented in
+Uno (`src/`, `lib/std/`, `tools/`). Optional application and development packages
+live in `packages/`; browser UI, projected state, and resumable applications are
+optional `file:` packages. The web asset assembler uses Node and esbuild. POSIX builds emit the complete runtime as
 LLVM IR plus exact C adapters for explicitly imported host APIs, then link
 those generated files with clang. No handwritten C runtime, Rust/cargo, or
 bash scripts are required after a seed binary exists (`bin/uno`).
 
 ## Requirements
 
-- **clang** (links generated LLVM IR + generated exact POSIX adapters)
-- **macOS arm64** host (default); cross-triple via `UNO_TARGET_TRIPLE`
-- Seed compiler: **`bin/uno`**
-- **Node.js** for development gates and Tree-sitter tooling only; it is not an
+- **LLVM `opt` and clang** (verify generated IR, then compile/link exact POSIX adapters)
+- A seed compiler that matches the host architecture: **`bin/uno`**
+- **OpenSSL libcrypto 3** for native PBKDF2-HMAC-SHA-256, AES-256-GCM and
+  signature verification. Uno loads it at runtime; missing libraries or required
+  symbols return a `CryptoError`. Native PBKDF2 uses OpenSSL with explicit byte
+  lengths; the portable source algorithm remains a reference kernel, and web
+  PBKDF2 uses WebCrypto. No OpenSSL headers or link-time dependency are required.
+- Native target definitions cover Linux x86_64/aarch64 and macOS x86_64/arm64.
+  The compiler selects its host unless `UNO_TARGET_TRIPLE` is explicit;
+  cross-system linking also requires the target's headers and system libraries.
+- **Node.js** for optional web assembly, development gates and Tree-sitter tooling; it is not an
   Uno build target or runtime dependency of emitted web artifacts
+
+The checked-in seed is currently macOS arm64. Linux recovery and release
+validation are active; see [the current engineering record](docs/production-readiness.md).
+
+On this Linux workstation, run builds, bootstrap, benchmarks and test suites
+through `tools/safe-build -- <command> [arguments...]`. Its `uno-build.slice`
+limits all child processes together to 10 GiB RAM (8 GiB soft), no swap, eight
+CPU equivalents and 1024 tasks, under a `uno.slice` ceiling of 12 GiB for all Uno
+work. Compiler capacity follows the inherited CPU affinity. The guard runs at
+most two heavy commands at once within that budget, refuses an already
+pressured host and retains telemetry;
+resource failures require investigation before another attempt. Pass
+`--wait-lock SECONDS` (before `--`) to queue behind a running guarded build
+instead of failing immediately.
+Long-running servers and browsers that must run beside builds use
+`--service SECONDS`, which runs them in the 4 GiB `uno-dev.slice` without the
+build lock.
 
 ## Quick start
 
@@ -55,7 +81,7 @@ export UNO_MAX_HEAP_BYTES=402653184 # compiler-sized LLVM emission envelope
 ```
 
 `build-all.uno` bounds every compiler/build subprocess. Bootstrap owns and
-removes its successful temporary stages. The editor build snapshots the current grammar into a local ignored Git pin,
+retains its validated source, library and compiler stages. The editor build snapshots the current grammar into a local ignored Git pin,
 and updates the Zed extension to that exact revision. Use `--skip-grammar`,
 `--skip-extension`, `--skip-install`, or `--prefix PATH` for partial builds.
 
@@ -67,22 +93,31 @@ seed → stage1 → stage2
   otherwise: stage2 → stage3, require stage2 ≡ stage3, validate and promote stage3
 ```
 
-Stages live under a unique `/tmp/uno-bootstrap.*` directory. Successful stages
-are removed; failed stages are retained with their path printed for diagnosis.
+Stages live under a unique ignored `dist/uno-bootstrap.*` directory. Successful
+and failed snapshots are retained with their paths printed for diagnosis and
+recovery across reboots. Remove obsolete snapshots after recording release
+evidence and keeping a known validated Linux seed.
 
 ## CLI (`bin/uno`)
 
 ```text
-uno check <file.uno>...
-uno fmt [--check] <file.uno>...
+uno check [--] <file.uno>...
+uno fmt [--check] [--] <file.uno>...
 uno prove --entry file.uno --target posix|web \
   --laws project.laws.uno --proofs project.proofs.uno
-uno build <file.uno> [--out dir] [--target posix|web]
-uno run <file.uno> [args...]     # check → POSIX compile → exec
+uno build [--out dir] [--target posix|web] [--] <file.uno>
+uno run [--] <file.uno> [args...] # check → POSIX compile → exec
 uno <file.uno> [args...]         # same (shebang / direct)
 uno lsp
 uno help | version
 ```
+
+Builds default to the native target and `dist` output directory. Unknown,
+duplicate, empty or missing option values fail with exit 2 before writing files.
+Options can appear before `--`; arguments after `--` are source paths. `run`
+passes every argument after its source path to the application unchanged.
+Each build owns one entry's complete dependency graph and artifact manifest.
+Build separate applications with separate invocations and output directories.
 
 ### Shebang scripts
 
@@ -117,6 +152,18 @@ Exit codes: **0** success · **1** diagnostics · **2** usage / IO · else progr
 
 Target boundaries are checked before emission: POSIX builds reject `web:` and
 web builds reject `posix:`. There is no Node.js target or `nodejs:` package.
+
+Web compilation emits ESM, declared extern files, the runtime, and an explicit
+`uno-web.json` artifact graph. The optional [development package](packages/dev/README.md)
+assembles that graph and transitive JavaScript dependencies into deployable ESM;
+the compiler does not parse third-party JavaScript or require npm. The native
+[web serving package](packages/web/README.md) composes the existing HTTP and
+reactor APIs without adding an application framework to the language.
+
+The [Commerce](examples/commerce/README.md) and [dashboard](examples/dashboard/README.md)
+ports exercise native servers, shared schemas and compiled browser code. Their
+documentation states the upstream provenance, deployment modes and current
+verification limits.
 
 ### Source-function proofs
 
@@ -155,6 +202,7 @@ Libraries (`lib.uno`, `gates.uno`) are imported by the scripts — not run direc
 | `bin/uno` | Seed / day-to-day compiler |
 | `lib/runtime/` | JS runtime |
 | `lib/std/` | Standard library |
+| `packages/` | Optional web framework and development tooling |
 | `proofs/` | Laws and checked proofs for compiler helpers and production List operations |
 | `zed-extension/` | Zed extension (Tree-sitter + `uno lsp` bridge) |
 | `tree-sitter-uno/` | Grammar + editor queries |
@@ -167,9 +215,8 @@ Libraries (`lib.uno`, `gates.uno`) are imported by the scripts — not run direc
 |----------|---------|
 | `UNO_STACK_SIZE` | Stack bound for selfhost rebuilds (`67108864`) |
 | `UNO_MAX_HEAP_BYTES` | Managed-heap guard; default and compiler fixed-point ceiling: 384 MiB |
-| `UNO_TIMEOUT_BIN` | `timeout(1)` used to bound compiler/link subprocesses |
 | `UNO_OPT_BIN` | Exact LLVM `opt` path used for the mandatory pre-link IR verifier |
-| `UNO_CLANG_BIN` | Override the Clang executable used after successful IR verification |
+| `UNO_CLANG_BIN` | Explicit Clang override; otherwise use the verifier's LLVM directory |
 | `UNO_TARGET_TRIPLE` | IR + clang `-target` |
 | `UNO_BIN` | Override compiler path for tools |
 

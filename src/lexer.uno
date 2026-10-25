@@ -89,7 +89,8 @@ function lexExpanded(source: String): LexResult {
   // Shebang (#!...) on line 1 is ignored so scripts can use:
   //   #!/usr/bin/env uno
   // like node shebangs on .js files.
-  let start = skipShebang(source: source, pos: 0)
+  let contentStart = if (util.charAt(s: source, i: 0) == "\u{FEFF}") { produce 1 } else { produce 0 }
+  let start = skipShebang(source: source, pos: contentStart)
   // Tokens are prepended (O(1) stack) then reversed so append never deep-recurses.
   let raw = lexChunks(source: source, pos: start, tokens: [], diags: [])
   return LexResult(
@@ -128,10 +129,10 @@ function skipShebang(source: String, pos: Int): Int {
     let after = skipLine(source: source, pos: pos)
     // Consume the newline so it does not become a module-level token.
     if (after < n && util.charAt(s: source, i: after) == "\n") {
-      return match after + 1 {
-        Ok(v) => v,
-        Err(_) => after,
-      }
+      return inc(p: after)
+    } else if (after < n && util.charAt(s: source, i: after) == "\u{D}"
+      && util.charAt(s: source, i: inc(p: after)) == "\n") {
+      return inc(p: inc(p: after))
     } else {
       return after
     }
@@ -158,11 +159,12 @@ function lexChunk(
     let ch = util.charAt(s: source, i: pos)
     if (util.isWhitespace(ch) == Yes) {
       return continueLex(source: source, pos: inc(p: pos), tokens: tokens, diags: diags, fuel: fuel)
-    } else if (ch == "\n") {
-      let tok = Token(kind: TkNewline, span: diag.span(start: pos, end: inc(p: pos)))
+    } else if (ch == "\n" || (ch == "\u{D}" && util.charAt(s: source, i: inc(p: pos)) == "\n")) {
+      let end = if (ch == "\u{D}") { produce inc(p: inc(p: pos)) } else { produce inc(p: pos) }
+      let tok = Token(kind: TkNewline, span: diag.span(start: pos, end: end))
       return continueLex(
         source: source,
-        pos: inc(p: pos),
+        pos: end,
         tokens: list.prepend(item: tok, onto: tokens),
         diags: diags,
         fuel: fuel,
@@ -274,7 +276,9 @@ function skipLine(source: String, pos: Int): Int {
   let n = string.length(of: source)
   if (!(pos < n)) {
     return pos
-  } else if (util.charAt(s: source, i: pos) == "\n") {
+  } else if (util.charAt(s: source, i: pos) == "\n"
+    || (util.charAt(s: source, i: pos) == "\u{D}"
+      && util.charAt(s: source, i: inc(p: pos)) == "\n")) {
     return pos
   } else {
     return skipLine(source: source, pos: inc(p: pos))
@@ -1083,6 +1087,23 @@ function lexString(
         tokens: tokens,
         diagnostics: list.prepend(item: d, onto: diags),
       ))
+    } else if (ch == "\u{D}") {
+      let d = diag.errorHint(
+        code: "E0001",
+        span: diag.span(start: pos, end: inc(p: pos)),
+        message: "raw carriage return in string literal",
+        hint: "use `\\u{D}` to spell a literal carriage return",
+      )
+      return lexString(
+        source: source,
+        start: start,
+        pos: inc(p: pos),
+        segmentStart: segmentStart,
+        acc: acc,
+        tokens: tokens,
+        diags: list.prepend(item: d, onto: diags),
+        fuel: fuel,
+      )
     } else if (ch != "\\") {
       return lexString(
         source: source,
@@ -1342,32 +1363,59 @@ function lexTemplate(
       let holeOpen = inc(p: inc(p: pos))
       let part = Token(kind: kind, span: diag.span(start: start, end: holeOpen))
       let holeEnd = findHoleEnd(source: source, pos: holeOpen, depth: 1)
-      let holeSrc = string.slice(of: source, from: holeOpen, to: holeEnd)
-      let holeLex = lex(source: holeSrc)
+      if (!(holeEnd < n)) {
+        let d = diag.error(
+          code: "E0009", span: diag.span(start: start, end: n),
+          message: "unterminated template interpolation",
+        )
+        return LexDone(result: LexResult(
+          tokens: list.prepend(item: Token(kind: TkEof, span: diag.span(start: n, end: n)), onto: tokens),
+          diagnostics: list.prepend(item: d, onto: diags),
+        ))
+      }
+      // Keep the original prefix so every nested token and diagnostic retains
+      // its absolute source position. The bounded prefix stops the ordinary
+      // scanner at the hole's closing delimiter without translating spans.
+      let holeLex = lexChunks(
+        source: string.slice(of: source, from: 0, to: holeEnd),
+        pos: holeOpen,
+        tokens: [],
+        diags: [],
+      )
       // holeLex tokens end with Eof; drop Eof and prepend in reverse so order is preserved.
-      let holeToks = dropEof(tokens: holeLex.tokens)
+      let holeToks = dropEof(tokens: list.reverse(of: holeLex.tokens))
       let merged = prependRev(
         from: holeToks,
         onto: list.prepend(item: part, onto: tokens),
       )
-      let d2 = prependRevDiags(from: holeLex.diagnostics, onto: diags)
+      let d2 = prependRevDiags(from: list.reverse(of: holeLex.diagnostics), onto: diags)
       // Resume template after the closing `}` of the hole.
       return lexTemplate(
         source: source,
-        start: match holeEnd + 1 {
-          Ok(v) => v,
-          Err(_) => holeEnd,
-        },
-        pos: match holeEnd + 1 {
-          Ok(v) => v,
-          Err(_) => holeEnd,
-        },
+        start: inc(p: holeEnd),
+        pos: inc(p: holeEnd),
         acc: "",
         tokens: merged,
         diags: d2,
         isHead: No,
         fuel: fuel,
       )
+    } else if (ch == "\u{D}") {
+      if (util.charAt(s: source, i: inc(p: pos)) == "\n") {
+        return lexTemplate(
+          source: source, start: start, pos: inc(p: inc(p: pos)), acc: acc + "\n",
+          tokens: tokens, diags: diags, isHead: isHead, fuel: fuel,
+        )
+      } else {
+        let d = diag.error(
+          code: "E0001", span: diag.span(start: pos, end: inc(p: pos)),
+          message: "raw carriage return in template literal",
+        )
+        return lexTemplate(
+          source: source, start: start, pos: inc(p: pos), acc: acc,
+          tokens: tokens, diags: list.prepend(item: d, onto: diags), isHead: isHead, fuel: fuel,
+        )
+      }
     } else if (ch == "\\") {
       let esc = util.charAt(s: source, i: inc(p: pos))
       let piece = if (esc == "n") {
@@ -1434,17 +1482,19 @@ function findHoleEnd(source: String, pos: Int, depth: Int): Int {
       } else {
         return findHoleEnd(source: source, pos: inc(p: pos), depth: d2)
       }
+    } else if (ch == "/" && util.charAt(s: source, i: inc(p: pos)) == "/") {
+      return findHoleEnd(source: source, pos: skipLine(source: source, pos: pos), depth: depth)
     } else if (ch == "\"" ) {
       // skip string
       return findHoleEnd(
         source: source,
-        pos: skipStringLike(source: source, pos: inc(p: pos), quote: "\""),
+        pos: skipQuotedString(source: source, pos: inc(p: pos)),
         depth: depth,
       )
     } else if (ch == "`") {
       return findHoleEnd(
         source: source,
-        pos: skipStringLike(source: source, pos: inc(p: pos), quote: "`"),
+        pos: skipTemplateCarrier(source: source, pos: inc(p: pos)),
         depth: depth,
       )
     } else {
@@ -1453,18 +1503,48 @@ function findHoleEnd(source: String, pos: Int, depth: Int): Int {
   }
 }
 
-function skipStringLike(source: String, pos: Int, quote: String): Int {
+/// Nested template text is opaque to its enclosing hole. Interpolations inside
+/// that template own their own balanced braces and can contain more templates.
+function skipTemplateCarrier(source: String, pos: Int): Int {
+  let n = string.length(of: source)
+  return if (!(pos < n)) {
+    produce n
+  } else {
+    let ch = util.charAt(s: source, i: pos)
+    produce if (ch == "`") {
+      produce inc(p: pos)
+    } else if (ch == "\\") {
+      let afterSlash = inc(p: pos)
+      produce if (afterSlash < n) {
+        produce skipTemplateCarrier(source: source, pos: inc(p: afterSlash))
+      } else {
+        produce n
+      }
+    } else if (ch == "$" && util.charAt(s: source, i: inc(p: pos)) == "{") {
+      let end = findHoleEnd(source: source, pos: inc(p: inc(p: pos)), depth: 1)
+      produce if (end < n) {
+        produce skipTemplateCarrier(source: source, pos: inc(p: end))
+      } else {
+        produce n
+      }
+    } else {
+      produce skipTemplateCarrier(source: source, pos: inc(p: pos))
+    }
+  }
+}
+
+function skipQuotedString(source: String, pos: Int): Int {
   let n = string.length(of: source)
   if (!(pos < n)) {
     return pos
   } else {
     let ch = util.charAt(s: source, i: pos)
-    if (ch == quote) {
+    if (ch == "\"") {
       return inc(p: pos)
     } else if (ch == "\\") {
-      return skipStringLike(source: source, pos: inc(p: inc(p: pos)), quote: quote)
+      return skipQuotedString(source: source, pos: inc(p: inc(p: pos)))
     } else {
-      return skipStringLike(source: source, pos: inc(p: pos), quote: quote)
+      return skipQuotedString(source: source, pos: inc(p: pos))
     }
   }
 }

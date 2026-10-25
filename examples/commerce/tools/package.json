@@ -1,0 +1,9 @@
+{
+  "name": "@uno-examples/commerce-tools",
+  "private": true,
+  "type": "module",
+  "description": "Build-time asset preparation for the Uno commerce port (image variants with Next.js's encoder settings).",
+  "dependencies": {
+    "sharp": "0.34.5"
+  }
+}

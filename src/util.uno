@@ -209,6 +209,9 @@ function escapeGo(rest: String, acc: String): String {
       produce "\\\""
     } else if (ch == "\n") {
       produce "\\n"
+    } else if (ch == "\u{D}") {
+      // Uno rejects raw carriage returns and has no \r string escape.
+      produce "\\u{D}"
     } else if (ch == "\t") {
       produce "\\t"
     } else {
