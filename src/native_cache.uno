@@ -285,7 +285,50 @@ function firstLine(text: String): String {
 
 /// Split on a non-empty separator; empty segments are retained.
 function splitOn(text: String, separator: String): List<String> {
+  if (
+    string.utf8ByteLength(of: text) == string.length(of: text)
+    && string.utf8ByteLength(of: separator) == string.length(of: separator)
+  ) {
+    let textBytes = bytes.fromUtf8(of: text)
+    let sepBytes = bytes.fromUtf8(of: separator)
+    let sepLen = bytes.length(of: sepBytes)
+    if (sepLen == 0) {
+      panic("run cache text search needs a non-empty needle")
+    }
+    return splitAsciiFrom(
+      text: text,
+      textBytes: textBytes,
+      sepBytes: sepBytes,
+      sepLen: sepLen,
+      total: bytes.length(of: textBytes),
+      start: 0,
+      acc: [],
+    )
+  }
   return splitFrom(text: text, separator: separator, start: 0, acc: [])
+}
+
+function splitAsciiFrom(
+  text: String,
+  textBytes: Bytes,
+  sepBytes: Bytes,
+  sepLen: Int,
+  total: Int,
+  start: Int,
+  acc: List<String>,
+): List<String> {
+  return match bytes.indexOf(in: textBytes, needle: sepBytes, from: start) {
+    None => list.reverse(of: list.prepend(item: string.slice(of: text, from: start, to: total), onto: acc)),
+    Some(found) => splitAsciiFrom(
+      text: text,
+      textBytes: textBytes,
+      sepBytes: sepBytes,
+      sepLen: sepLen,
+      total: total,
+      start: advance(index: found, by: sepLen),
+      acc: list.prepend(item: string.slice(of: text, from: start, to: found), onto: acc),
+    ),
+  }
 }
 
 function splitFrom(text: String, separator: String, start: Int, acc: List<String>): List<String> {
@@ -501,12 +544,16 @@ export function sourceStore(cache: RunCache, key: SourceKey, prepared: PreparedN
     return Ok(void)
   }
   let snapshots = pipeline.nativeSourceSnapshots(prepared: prepared)
-  let sourceRecords = try snapshotDigests(cache: cache, snapshots: snapshots)
-  let diskRecords = try hashFiles(cache: cache, files: list.map(over: snapshots, transform: (snapshot: SourceOverlay) => snapshot.path))
-  if (sourceRecords != diskRecords) {
+  if (snapshotsMatchDisk(snapshots: snapshots) == No) {
     io.eprint(message: "warning: source cache: sources changed during compilation; result will not be cached")
     return Ok(void)
   }
+  let diskRecords = try hashFiles(cache: cache, files: list.map(over: snapshots, transform: (snapshot: SourceOverlay) => snapshot.path))
+  if (snapshotsMatchDisk(snapshots: snapshots) == No) {
+    io.eprint(message: "warning: source cache: sources changed during compilation; result will not be cached")
+    return Ok(void)
+  }
+  let sourceRecords = diskRecords
   let binaryRecords = try hashFiles(cache: cache, files: [binary])
   let nativeInputs = pipeline.nativeBuildInputs(prepared: prepared, profile: profile)
   let headers = try sourceHeaders(tools: key.tools, adapter: directory + "/" + modules.pathStem(path: nativeInputs.binary) + ".extern.c")
@@ -515,7 +562,7 @@ export function sourceStore(cache: RunCache, key: SourceKey, prepared: PreparedN
   // to the artifact section, whose directory survives this invocation.
   let staging = firstLine(text: try runTool(program: "mktemp", arguments: ["-d", cache.root + "/work/run.XXXXXX"], input: RunClosedInput, operation: "stage source cache artifacts"))
   let bundle = cache.root + "/entries/" + key.digest + ".graph." + string.slice(of: staging, from: match string.length(of: staging) - 6 { Ok(value) => value, Err(_) => panic("short staging name") }, to: string.length(of: staging))
-  try runTool(program: "cp", arguments: ["-R", "--", directory + "/.", staging], input: RunClosedInput, operation: "copy source cache artifacts")
+  try runTool(program: "cp", arguments: ["-Rl", "--", directory + "/.", staging], input: RunClosedInput, operation: "copy source cache artifacts")
   let artifactRecords = replaceAll(text: try hashFiles(cache: cache, files: try treeFiles(directory: staging)), find: staging + "/", with: bundle + "/")
   try runTool(program: "mv", arguments: ["--", staging, bundle], input: RunClosedInput, operation: "publish source cache artifacts")
   let body = bundle + "\n" + binary + "\n" + sourceRecords + binaryRecords + headerRecords + "--artifacts--\n" + artifactRecords
@@ -529,13 +576,16 @@ export function sourceStore(cache: RunCache, key: SourceKey, prepared: PreparedN
   return evict(cache: cache)
 }
 
-function snapshotDigests(cache: RunCache, snapshots: List<SourceOverlay>): Result<String, CacheError> {
+function snapshotsMatchDisk(snapshots: List<SourceOverlay>): Pred {
   return match snapshots {
-    [] => Ok(""),
-    [snapshot, ...rest] => {
-      try requireDigestPath(file: snapshot.path)
-      let digest = try hashText(cache: cache, contents: snapshot.source)
-      produce Ok(digest + " *" + snapshot.path + "\n" + (try snapshotDigests(cache: cache, snapshots: rest)))
+    [] => Yes,
+    [snapshot, ...rest] => match hostFs.readText(file: snapshot.path, maximumBytes: 67108864) {
+      Err(_) => No,
+      Ok(current) => if (current == snapshot.source) {
+        produce snapshotsMatchDisk(snapshots: rest)
+      } else {
+        produce No
+      },
     },
   }
 }
