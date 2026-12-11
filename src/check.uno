@@ -410,6 +410,7 @@ extern "rt:compiler/type_env_v2" {
 export function checkModule(module: Module): CheckResult {
   return checkModuleWithImports(
     module: module,
+    importDiags: [],
     functions: [],
     linearTypeNames: [],
     subsets: [],
@@ -443,6 +444,7 @@ export type DeclCheckResult = DeclCheckResult(
 
 export function prepareModuleCheckWithImports(
   module: Module,
+  importDiags: List<Diagnostic>,
   functions: List<ImportedFunction>,
   linearTypeNames: List<String>,
   subsets: List<ImportedSubset>,
@@ -456,27 +458,23 @@ export function prepareModuleCheckWithImports(
     ),
   )
   let env0 = preludeEnv(env: Env(names: [], typeArities: []))
-  let schemeDiags = checkImportSchemes(imports: checkedModule.imports, diags: [])
+  let schemeDiags = checkImportSchemes(imports: checkedModule.imports, diags: importDiags)
   let aliasDiags = checkImportNamespaceAliases(imports: checkedModule.imports, diags: schemeDiags)
-  let impDiags = checkNamedImports(imports: checkedModule.imports, decls: checkedModule.decls, diags: aliasDiags)
-  let privateImportDiags = checkPrivateConstructorImports(
-    imports: checkedModule.imports,
-    functions: functions,
-    diags: impDiags,
-  )
+  let impDiags = checkNamedImports(imports: checkedModule.imports, decls: checkedModule.decls, diags: checkDuplicateDeclarations(decls: module.decls, diags: aliasDiags))
   let env1 = bindImportedTypeArities(imports: checkedModule.imports, functions: functions, env: bindImports(imports: checkedModule.imports, env: env0))
   let env2 = bindDecls(decls: checkedModule.decls, env: env1)
-  let tenv1 = moduleTypeEnv(
+  let lin = moduleLinearNames(module: checkedModule, functions: functions, linearTypeNames: linearTypeNames)
+  let tenv1 = bindLinearSchemeContext(names: lin, tenv: moduleTypeEnv(
     module: checkedModule,
     functions: functions,
     subsets: subsets,
     externTypes: externTypes,
-  )
+  ))
   let externDiags = checkExternImplementations(
     decls: checkedModule.decls,
     allDecls: checkedModule.decls,
     seen: [],
-    diags: privateImportDiags,
+    diags: impDiags,
   )
   let callbackDiags = checkExternCallbackImplementations(
     decls: checkedModule.decls,
@@ -488,10 +486,6 @@ export function prepareModuleCheckWithImports(
     linearTypeNames: linearTypeNames,
     diags: [],
   )
-  let declared = collectLinearNames(decls: checkedModule.decls, acc: emptyLinearNames(seed: 0))
-  let lin0 = inheritLinearSubsetNames(decls: checkedModule.decls, names: declared)
-  let lin1 = addLinearNameList(names: linearTypeNames, acc: lin0)
-  let lin = harvestLinearFromImportedFns(functions: functions, acc: lin1)
   let linImpDiags = checkLinearImportSpelling(imports: checkedModule.imports, lin: lin, diags: [])
   return PreparedModuleCheck(
     decls: checkedModule.decls,
@@ -584,6 +578,7 @@ export function finishPreparedModuleCheck(
 
 export function checkModuleWithImports(
   module: Module,
+  importDiags: List<Diagnostic>,
   functions: List<ImportedFunction>,
   linearTypeNames: List<String>,
   subsets: List<ImportedSubset>,
@@ -598,28 +593,24 @@ export function checkModuleWithImports(
   )
   let env0 = preludeEnv(env: Env(names: [], typeArities: []))
   // E0502: import paths must use a supported scheme.
-  let schemeDiags = checkImportSchemes(imports: checkedModule.imports, diags: [])
+  let schemeDiags = checkImportSchemes(imports: checkedModule.imports, diags: importDiags)
   // Host E0023 parity: named import items must be types/ctors (uppercase).
   let aliasDiags = checkImportNamespaceAliases(imports: checkedModule.imports, diags: schemeDiags)
-  let impDiags = checkNamedImports(imports: checkedModule.imports, decls: checkedModule.decls, diags: aliasDiags)
-  let privateImportDiags = checkPrivateConstructorImports(
-    imports: checkedModule.imports,
-    functions: functions,
-    diags: impDiags,
-  )
+  let impDiags = checkNamedImports(imports: checkedModule.imports, decls: checkedModule.decls, diags: checkDuplicateDeclarations(decls: module.decls, diags: aliasDiags))
   let env1 = bindImportedTypeArities(imports: checkedModule.imports, functions: functions, env: bindImports(imports: checkedModule.imports, env: env0))
   let env2 = bindDecls(decls: checkedModule.decls, env: env1)
-  let tenv1 = moduleTypeEnv(
+  let lin = moduleLinearNames(module: checkedModule, functions: functions, linearTypeNames: linearTypeNames)
+  let tenv1 = bindLinearSchemeContext(names: lin, tenv: moduleTypeEnv(
     module: checkedModule,
     functions: functions,
     subsets: subsets,
     externTypes: externTypes,
-  )
+  ))
   let externDiags = checkExternImplementations(
     decls: checkedModule.decls,
     allDecls: checkedModule.decls,
     seen: [],
-    diags: privateImportDiags,
+    diags: impDiags,
   )
   let callbackDiags = checkExternCallbackImplementations(
     decls: checkedModule.decls,
@@ -642,8 +633,7 @@ export function checkModuleWithImports(
   // R-LINEAR (E0418–E0421): type-directed exactly-once checking.
   let diags = checkLinear(
     module: checkedModule,
-    functions: functions,
-    linearTypeNames: linearTypeNames,
+    lin: lin,
     tenv: tenv1,
     diags: diags1,
   )
@@ -2366,7 +2356,7 @@ function lowerCodegenCallArguments(values: List<LabeledValue<Expr>>, allValues: 
 
 function lowerSchemaShapeForType(e: Expr, annotation: TypeExpr, tenv: TypeEnv): Expr {
   let target = schemaItemType(schema: teToTyInEnv(te: annotation, tenv: tenv))
-  let shape = nominalShapeSchema(ty: target, tenv: tenv)
+  let constructor = schemaShapeConstructor(ty: target, tenv: tenv)
   // `fields |> schema.shape` is the written call `schema.shape(fields)` (§5.1).
   let written = match e {
     EPipe(op: PipeNormal, subject: subject, stage: EField(base: base, name: "shape", span: fieldSpan), span: span) => ECall(callee: EField(base: base, name: "shape", span: fieldSpan), args: [LabeledValue(label: None, value: subject)], span: span),
@@ -2374,11 +2364,12 @@ function lowerSchemaShapeForType(e: Expr, annotation: TypeExpr, tenv: TypeEnv): 
   }
   return match written {
     ECall(callee: EField(base: base, name: "shape", span: fieldSpan), args: arguments, span: span) => if (isModuleMember(callee: EField(base: base, name: "shape", span: fieldSpan), modulePath: "uno:schema", member: "shape", tenv: tenv) == Yes) {
-      produce match shape {
+      produce match match constructor { Some(_) => nominalShapeSchema(ty: target, tenv: tenv), None => THole } {
         TRecord(fields: wanted) => match firstValue(values: arguments) {
           Some(ERecord(fields: actual, span: _)) => {
             let fields = lowerSchemaFieldsInOrder(wanted: wanted, actual: actual, tenv: tenv, span: span, index: 0)
-            produce EBlock(items: schemaFieldLets(fields: fields, span: span, onto: [schemaModuleCall(base: base, name: "compilerShapeSchema", values: [LabeledValue(label: Some("decoder"), value: schemaShapeDecoder(base: base, target: target, fields: fields, span: span)), LabeledValue(label: Some("encoder"), value: schemaShapeEncoder(base: base, targetType: schemaItemTypeExpr(schema: annotation), fields: fields, span: span))], span: fieldSpan)]), span: span)
+            let constructorName = match constructor { Some(name) => name, None => panic("checked schema target has no local constructor") }
+            produce EBlock(items: schemaFieldLets(fields: fields, span: span, onto: [schemaModuleCall(base: base, name: "compilerShapeSchema", values: [LabeledValue(label: Some("decoder"), value: schemaShapeDecoder(base: base, constructorName: constructorName, fields: fields, span: span)), LabeledValue(label: Some("encoder"), value: schemaShapeEncoder(base: base, targetType: schemaItemTypeExpr(schema: annotation), fields: fields, span: span))], span: fieldSpan)]), span: span)
           },
           _ => lowerCodegenExpr(e: e, tenv: tenv),
         },
@@ -2410,12 +2401,12 @@ function schemaFieldLets(fields: List<SchemaFieldBinding>, span: Span, onto: Lis
 function schemaModuleCall(base: Expr, name: String, values: List<LabeledValue<Expr>>, span: Span): Expr {
   return ECall(callee: EField(base: base, name: name, span: span), args: values, span: span)
 }
-function schemaShapeDecoder(base: Expr, target: Ty, fields: List<SchemaFieldBinding>, span: Span): Expr {
+function schemaShapeDecoder(base: Expr, constructorName: String, fields: List<SchemaFieldBinding>, span: Span): Expr {
   let inputName = nameRoles.schemaName(role: SchemaInput, at: span.start)
   let depthName = nameRoles.schemaName(role: SchemaDepth, at: span.start)
   let membersName = nameRoles.schemaName(role: SchemaMembers, at: span.start)
   let members = ELet(name: membersName, linear: false, ty: None, value: ETry(inner: schemaModuleCall(base: base, name: "compilerShapeMembers", values: [LabeledValue(label: Some("value"), value: EVar(name: inputName, span: span)), LabeledValue(label: Some("allowed"), value: EList(items: list.map(over: fields, transform: (field: SchemaFieldBinding) => EStr(value: field.name, span: span)), span: span))], span: span), span: span), span: span)
-  let finish = ECall(callee: EVar(name: "Ok", span: span), args: [LabeledValue(label: None, value: ECall(callee: EVar(name: nominalTySourceName(ty: target), span: span), args: list.map(over: fields, transform: (field: SchemaFieldBinding) => LabeledValue(label: Some(field.name), value: EVar(name: field.binding.name + "Decoded", span: span))), span: span))], span: span)
+  let finish = ECall(callee: EVar(name: "Ok", span: span), args: [LabeledValue(label: None, value: ECall(callee: EVar(name: constructorName, span: span), args: list.map(over: fields, transform: (field: SchemaFieldBinding) => LabeledValue(label: Some(field.name), value: EVar(name: field.binding.name + "Decoded", span: span))), span: span))], span: span)
   return ELambda(params: [Param(name: inputName, ty: TEHole, span: span), Param(name: depthName, ty: TENamed(name: "Int", args: [], linear: false), span: span)], body: EBlock(items: list.prepend(item: members, onto: schemaDecodeFieldLets(base: base, membersName: membersName, fields: fields, depthName: depthName, span: span, onto: [finish])), span: span), span: span)
 }
 function schemaDecodeFieldLets(base: Expr, membersName: String, fields: List<SchemaFieldBinding>, depthName: String, span: Span, onto: List<Expr>): List<Expr> {
@@ -2439,10 +2430,6 @@ function schemaEncodeFieldLets(base: Expr, valueName: String, fields: List<Schem
     },
   }
 }
-function nominalTySourceName(ty: Ty): String {
-  return match ty { TNamed(name) => nominalSourceName(name: name), TApplied(name: name, args: _) => nominalSourceName(name: name), _ => panic("checked schema target must be nominal") }
-}
-
 function lowerTemplateHoles(holes: List<TemplateInterpolation>, tenv: TypeEnv): List<TemplateInterpolation> {
   return match holes {
     [] => [],
@@ -2657,6 +2644,19 @@ function bareConstructorAccessKey(name: String): String {
   return "__uno_bare_constructor_access_" + name
 }
 
+function privatePatternConstructorKey(typeName: String, name: String): String {
+  return "__uno_private_pattern_constructor_" + typeName + "#" + name
+}
+
+function namedConstructorImportKey(moduleAlias: String, name: String): String {
+  return "__uno_named_constructor_import_" + moduleAlias + "#" + name
+}
+
+/// Set when any named import explicitly lists constructor `name`.
+function explicitConstructorImportKey(name: String): String {
+  return "__uno_explicit_constructor_import_" + name
+}
+
 function privateFieldAccessKey(typeName: String, fieldName: String): String {
   return "__uno_private_field_" + typeName + "_" + fieldName
 }
@@ -2733,6 +2733,16 @@ function bindImportedFunctionsGo(
         name: importedFunctionKey(moduleAlias: fn.moduleAlias, name: fn.name),
         ty: memberTy,
       )
+      // A private constructor reached through another (plain/qualified) import
+      // must not displace an already-bound accessible bare constructor, so
+      // import line order cannot change which `Ctor(...)` the module means.
+      let shadowsAccessibleBareConstructor = fn.isConstructor && fn.privateFields != [] && hasTyBinding(tenv: tenv, name: bareConstructorAccessKey(name: fn.name)) == Yes && match lookupKnown(tenv: tenv, name: bareConstructorAccessKey(name: fn.name)) { KBool(value: false) => true, _ => false }
+      // An explicitly named constructor import owns the bare spelling; a
+      // same-named constructor reached only through a namespace import (or a
+      // named import that does not list it) stays qualified, in any order.
+      let explicitHere = fn.moduleAlias == fn.protocolModuleAlias && hasTyBinding(tenv: tenv, name: namedConstructorImportKey(moduleAlias: fn.protocolModuleAlias, name: fn.name)) == Yes
+      let yieldsToExplicitImport = fn.isConstructor && explicitHere == false && hasTyBinding(tenv: tenv, name: explicitConstructorImportKey(name: fn.name)) == Yes
+      let keepsBareConstructor = shadowsAccessibleBareConstructor || yieldsToExplicitImport
       let constructorAccess = if (fn.isConstructor) {
         let hidden = match fn.privateFields { [] => false, _ => true }
         let qualified = bindTyKnown(
@@ -2741,16 +2751,18 @@ function bindImportedFunctionsGo(
           ty: memberTy,
           known: KBool(value: hidden),
         )
-        let namedImport = nameRoles.isProtocolModuleAlias(value: fn.moduleAlias)
-        produce bindTyKnown(
-          tenv: qualified,
-          name: bareConstructorAccessKey(name: fn.name),
-          ty: memberTy,
-          // A named import is rejected at the import boundary, so do not emit
-          // the same E0634 again at every subsequent use. Plain-import pattern
-          // uses have no import item to diagnose and remain restricted here.
-          known: KBool(value: if (namedImport == Yes) { produce false } else { produce hidden }),
-        )
+        let bare = if (keepsBareConstructor) { produce qualified } else {
+          produce bindTyKnown(
+            tenv: qualified,
+            name: bareConstructorAccessKey(name: fn.name),
+            ty: memberTy,
+            known: KBool(value: hidden),
+          )
+        }
+        produce if (hidden) {
+          let owner = importedNominalName(moduleAlias: fn.moduleIdentity, name: importedReturnTypeName(ret: fn.ret))
+          produce bindTy(tenv: bare, name: privatePatternConstructorKey(typeName: owner, name: fn.name), ty: TBool)
+        } else { produce bare }
       } else {
         produce base
       }
@@ -2768,7 +2780,7 @@ function bindImportedFunctionsGo(
       // Constructors are unqualified in Uno patterns. Preserve their imported
       // payload schema so linear fields do not degrade to THole at a module
       // boundary.
-      let visible = if (util.isUpperIdent(name: fn.name) == Yes) {
+      let visible = if (util.isUpperIdent(name: fn.name) == Yes && keepsBareConstructor == false) {
         produce bindTy(
           tenv: withPrivateFields,
           name: fn.name,
@@ -2886,7 +2898,14 @@ function bindImportTypes(imports: List<Import>, tenv: TypeEnv): TypeEnv {
           name: name,
           ty: TModule(path: path),
         ),
-        ImpNamed(path: _, items: _, span: _) => tenv,
+        ImpNamed(path: path, items: items, span: _) => {
+          let alias = nameRoles.protocolModuleAlias(importPath: path)
+          produce list.fold(over: items, from: tenv, with: (environment: TypeEnv, item: ImportItem) => if (item.isType) {
+            produce environment
+          } else {
+            produce bindTy(tenv: bindTy(tenv: environment, name: namedConstructorImportKey(moduleAlias: alias, name: item.name), ty: TBool), name: explicitConstructorImportKey(name: item.name), ty: TBool)
+          })
+        },
       },
     ),
   }
@@ -3138,14 +3157,14 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
         produce tenv
       }
       let constructors = bindCtorTypes(ctors: ctors, typeName: typeName, generics: generics, tenv: nominalBase)
-      let schemaTy = match ctors { [CtorShape(name: constructorName, fields: _)] => lookupTy(tenv: constructors, name: constructorName), _ => THole }
-      let withSchema = match schemaTy {
-        THole => constructors,
-        _ => bindTy(
+      let withSchema = match ctors {
+        [CtorShape(name: constructorName, fields: _)] => bindTyKnown(
           tenv: constructors,
           name: typeSchemaName(typeName: typeName),
-          ty: schemaTy,
+          ty: lookupTy(tenv: constructors, name: constructorName),
+          known: KStr(value: constructorName),
         ),
+        _ => constructors,
       }
       let withCtors = bindTy(
         tenv: withSchema,
@@ -4866,108 +4885,79 @@ function paramTypesInEnv(params: List<Param>, tenv: TypeEnv): List<Ty> {
 
 /// Reject lowercase named-import items (functions must be called qualified).
 function checkNamedImports(imports: List<Import>, decls: List<Decl>, diags: List<Diagnostic>): List<Diagnostic> {
+  return checkImportedConstructorCollisions(imports: imports, decls: decls, diags: checkNamedImportsEach(imports: imports, decls: decls, diags: diags))
+}
+
+/// A named-imported constructor shares the value namespace with every local
+/// constructor and every other named-imported constructor. Sorting keeps this
+/// O(N log N); only pairs involving an import are reported here (local pairs
+/// are reported by `checkDuplicateDeclarations`).
+function checkImportedConstructorCollisions(imports: List<Import>, decls: List<Decl>, diags: List<Diagnostic>): List<Diagnostic> {
+  let imported = list.fold(over: imports, from: [], with: (acc: List<DeclarationName>, imp: Import) => match imp {
+    ImpNamed(path: path, items: items, span: span) => list.fold(over: items, from: acc, with: (found: List<DeclarationName>, item: ImportItem) =>
+      if (util.isUpperIdent(name: item.name) == No || ambientNamedImport(path: path, item: item) == Yes) {
+        produce found
+      } else if (item.isType) {
+        produce list.prepend(item: DeclarationName(key: "type " + item.name, name: item.name, kind: "imported type", overload: "", span: span), onto: found)
+      } else {
+        produce list.prepend(item: DeclarationName(key: "constructor " + item.name, name: item.name, kind: "imported constructor", overload: "", span: span), onto: found)
+      }),
+    _ => acc,
+  })
+  return match imported {
+    [] => diags,
+    _ => {
+      // Local type declarations colliding with a named type import are
+      // reported by `checkNamedItems`; only constructors join local names.
+      let all = list.fold(over: decls, from: imported, with: (acc: List<DeclarationName>, decl: Decl) => declaredConstructorNames(decl: decl, names: acc))
+      let sorted = list.sort(over: all, by: (left: DeclarationName, right: DeclarationName) => string.compare(left: left.key, right: right.key))
+      produce checkImportedAdjacent(names: sorted, diags: diags)
+    },
+  }
+}
+
+/// Prelude constructors and built-in types are ambient: naming them from more
+/// than one built-in module (`uno:result` and `uno:asyncresult` both list
+/// `Ok`) still denotes the single prelude owner.
+function ambientNamedImport(path: String, item: ImportItem): Pred {
+  if (util.startsWith(s: path, prefix: "uno:") == No && util.startsWith(s: path, prefix: "posix:") == No) {
+    return No
+  }
+  if (item.isType) {
+    let prelude = isReservedTypeName(name: item.name) == Yes || match list.find(in: preludeTypeNames(), item: item.name) { Some(_) => true, None => false }
+    return prelude ? Yes : No
+  }
+  return match list.find(in: recordFieldNames(fields: builtinConstructorTypes), item: item.name) { Some(_) => Yes, None => No }
+}
+
+function checkImportedAdjacent(names: List<DeclarationName>, diags: List<Diagnostic>): List<Diagnostic> {
+  return match names {
+    [first, second, ...rest] => {
+      let checked = if (first.key == second.key && (isImportedDeclarationName(name: first) == Yes || isImportedDeclarationName(name: second) == Yes)) {
+        let reported = if (isImportedDeclarationName(name: second) == Yes) { produce second } else { produce first }
+        let what = if (reported.kind == "imported type") { produce "type" } else { produce "constructor" }
+        produce list.append(item: diag.error(code: "E0301", span: reported.span, message: "duplicate " + what + " `" + reported.name + "`: it is also declared or imported elsewhere in this module"), onto: diags)
+      } else { produce diags }
+      produce checkImportedAdjacent(names: list.prepend(item: second, onto: rest), diags: checked)
+    },
+    _ => diags,
+  }
+}
+
+function isImportedDeclarationName(name: DeclarationName): Pred {
+  return name.kind == "imported constructor" || name.kind == "imported type" ? Yes : No
+}
+
+function checkNamedImportsEach(imports: List<Import>, decls: List<Decl>, diags: List<Diagnostic>): List<Diagnostic> {
   return match imports {
     [] => diags,
     [imp, ...rest] => match imp {
-      ImpNamed(path: _, items: items, span: span) => checkNamedImports(
+      ImpNamed(path: _, items: items, span: span) => checkNamedImportsEach(
         imports: rest,
         decls: decls,
         diags: checkNamedItems(items: items, decls: decls, span: span, diags: diags),
       ),
-      _ => checkNamedImports(imports: rest, decls: decls, diags: diags),
-    },
-  }
-}
-
-function checkPrivateConstructorImports(
-  imports: List<Import>,
-  functions: List<ImportedFunction>,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match imports {
-    [] => diags,
-    [imp, ...rest] => match imp {
-      ImpNamed(path: path, items: items, span: span) => checkPrivateConstructorImports(
-        imports: rest,
-        functions: functions,
-        diags: checkPrivateConstructorImportItems(
-          items: items,
-          moduleAlias: nameRoles.protocolModuleAlias(importPath: path),
-          importPath: path,
-          functions: functions,
-          span: span,
-          diags: diags,
-        ),
-      ),
-      _ => checkPrivateConstructorImports(
-        imports: rest,
-        functions: functions,
-        diags: diags,
-      ),
-    },
-  }
-}
-
-function checkPrivateConstructorImportItems(
-  items: List<ImportItem>,
-  moduleAlias: String,
-  importPath: String,
-  functions: List<ImportedFunction>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match items {
-    [] => diags,
-    [item, ...rest] => {
-      let hidden = if (item.isType) {
-        produce No
-      } else if ((importPath == "uno:set" && item.name == "Set")
-        || (importPath == "uno:dict" && item.name == "Dict")) {
-        produce Yes
-      } else {
-        produce importedConstructorIsPrivate(
-          functions: functions,
-          moduleAlias: moduleAlias,
-          name: item.name,
-        )
-      }
-      let next = if (hidden == Yes) {
-        produce privateConstructorDiagnostic(
-          name: item.name,
-          span: span,
-          diags: diags,
-        )
-      } else {
-        produce diags
-      }
-      produce checkPrivateConstructorImportItems(
-        items: rest,
-        moduleAlias: moduleAlias,
-        importPath: importPath,
-        functions: functions,
-        span: span,
-        diags: next,
-      )
-    },
-  }
-}
-
-function importedConstructorIsPrivate(
-  functions: List<ImportedFunction>,
-  moduleAlias: String,
-  name: String,
-): Pred {
-  return match functions {
-    [] => No,
-    [fn, ...rest] => if (fn.moduleAlias == moduleAlias && fn.name == name
-      && fn.isConstructor && match fn.privateFields { [] => false, _ => true }) {
-      produce Yes
-    } else {
-      produce importedConstructorIsPrivate(
-        functions: rest,
-        moduleAlias: moduleAlias,
-        name: name,
-      )
+      _ => checkNamedImportsEach(imports: rest, decls: decls, diags: diags),
     },
   }
 }
@@ -5013,6 +5003,118 @@ function declaresTypeNamed(decls: List<Decl>, name: String): Pred {
       | DTypeEquation(name: local, linear: _, generics: _, rhs: _, exported: _, span: _) => if (local == name) { produce Yes } else { produce declaresTypeNamed(decls: rest, name: name) },
       _ => declaresTypeNamed(decls: rest, name: name),
     },
+  }
+}
+
+type DeclarationName = DeclarationName(key: String, name: String, kind: String, overload: String, span: Span)
+
+function checkDuplicateDeclarations(decls: List<Decl>, diags: List<Diagnostic>): List<Diagnostic> {
+  let names = list.fold(over: decls, from: [], with: (names: List<DeclarationName>, decl: Decl) => match decl {
+    DType(name: name, linear: _, generics: _, ctors: _, exported: _, span: span)
+    | DTypeSubset(name: name, linear: _, generics: _, constructors: _, parent: _, exported: _, span: span)
+    | DTypeEquation(name: name, linear: _, generics: _, rhs: _, exported: _, span: span) =>
+      list.prepend(item: DeclarationName(key: "type " + name, name: name, kind: "type declaration", overload: "", span: span), onto: declaredConstructorNames(decl: decl, names: names)),
+    DExtern(path: _, fns: fns, span: _) =>
+      list.fold(over: fns, from: names, with: (acc: List<DeclarationName>, fn: ExternFn) => list.prepend(item: externFnDeclarationName(fn: fn, tag: "extern"), onto: acc)),
+    DExternTarget(path: _, target: target, body: ExternDeclarations(types: types, functionTypes: functionTypes, constants: constants, callbacks: callbacks, functions: functions), span: _) => {
+      let tag = match target { ExternWeb => "web", ExternPosix => "posix" }
+      let withForeignTypes = list.fold(over: types, from: names, with: (acc: List<DeclarationName>, ty: ExternType) => list.prepend(item: DeclarationName(key: "type " + ty.local, name: ty.local, kind: "type declaration", overload: tag, span: ty.span), onto: acc))
+      let withTypes = list.fold(over: functionTypes, from: withForeignTypes, with: (acc: List<DeclarationName>, ty: ExternFunctionType) => list.prepend(item: DeclarationName(key: "type " + ty.local, name: ty.local, kind: "type declaration", overload: tag, span: ty.span), onto: acc))
+      let withConstants = list.fold(over: constants, from: withTypes, with: (acc: List<DeclarationName>, constant: ExternConstant) => list.prepend(item: DeclarationName(key: constant.local, name: constant.local, kind: "value declaration", overload: tag, span: constant.span), onto: acc))
+      let withCallbacks = list.fold(over: callbacks, from: withConstants, with: (acc: List<DeclarationName>, callback: ExternCallback) => list.prepend(item: DeclarationName(key: callback.local, name: callback.local, kind: "value declaration", overload: tag, span: callback.span), onto: acc))
+      produce list.fold(over: functions, from: withCallbacks, with: (acc: List<DeclarationName>, foreignFunction: ExternCFunction) => list.prepend(item: externFnDeclarationName(fn: foreignFunction.signature, tag: tag), onto: acc))
+    },
+    DFunction(name: name, generics: generics, params: params, ret: _, body: _, exported: _, isAsync: _, span: span) =>
+      list.prepend(item: DeclarationName(key: name, name: name, kind: "function declaration", overload: declarationOverloadKey(name: name, params: params, generics: generics), span: span), onto: names),
+    DLet(name: name, linear: _, ty: _, value: _, exported: _, span: span) =>
+      list.prepend(item: DeclarationName(key: name, name: name, kind: "value declaration", overload: "", span: span), onto: names),
+    _ => names,
+  })
+  let top = checkDeclarationNames(names: list.reverse(of: names), diags: diags)
+  return list.fold(over: decls, from: top, with: (checked: List<Diagnostic>, decl: Decl) => match decl {
+    DFunction(name: _, generics: generics, params: params, ret: _, body: _, exported: _, isAsync: _, span: span) =>
+      checkParameterNames(params: params, diags: checkGenericNames(generics: generics, span: span, diags: checked)),
+    DLaw(name: _, params: params, claim: _, exported: _, span: _) => checkParameterNames(params: params, diags: checked),
+    DProof(target: _, params: params, body: _, span: _) => checkParameterNames(params: params, diags: checked),
+    DTypeEquation(name: _, linear: _, generics: generics, rhs: _, exported: _, span: span) =>
+      checkGenericNames(generics: generics, span: span, diags: checked),
+    DExtern(path: _, fns: fns, span: _) => list.fold(over: fns, from: checked, with: (acc: List<Diagnostic>, fn: ExternFn) => checkExternFnParameterNames(fn: fn, diags: acc)),
+    DExternTarget(path: _, target: _, body: ExternDeclarations(types: _, functionTypes: _, constants: _, callbacks: _, functions: functions), span: _) =>
+      list.fold(over: functions, from: checked, with: (acc: List<Diagnostic>, foreignFunction: ExternCFunction) => checkExternFnParameterNames(fn: foreignFunction.signature, diags: acc)),
+    DType(name: _, linear: _, generics: generics, ctors: ctors, exported: _, span: span) =>
+      list.fold(over: ctors, from: checkGenericNames(generics: generics, span: span, diags: checked), with: (fieldDiags: List<Diagnostic>, ctor: Ctor) => match ctor {
+        CtorShape(name: _, fields: fields) =>
+          checkDeclarationNames(names: list.map(over: fields, transform: (field: CtorField) => DeclarationName(key: field.name, name: field.name, kind: "constructor field", overload: "", span: span)), diags: fieldDiags),
+        _ => fieldDiags,
+      }),
+    DTypeSubset(name: _, linear: _, generics: generics, constructors: constructors, parent: _, exported: _, span: span) =>
+      checkDeclarationNames(names: list.map(over: constructors, transform: (name: String) => DeclarationName(key: name, name: name, kind: "subset constructor", overload: "", span: span)), diags: checkGenericNames(generics: generics, span: span, diags: checked)),
+    _ => checked,
+  })
+}
+
+function ctorDeclaredName(ctor: Ctor): String {
+  return match ctor {
+    CtorNullary(name: name) => name,
+    CtorPayload(name: name, ty: _) => name,
+    CtorShape(name: name, fields: _) => name,
+  }
+}
+
+function declaredConstructorNames(decl: Decl, names: List<DeclarationName>): List<DeclarationName> {
+  return match decl {
+    DType(name: _, linear: _, generics: _, ctors: ctors, exported: _, span: span) =>
+      list.fold(over: ctors, from: names, with: (acc: List<DeclarationName>, ctor: Ctor) => list.prepend(item: DeclarationName(key: "constructor " + ctorDeclaredName(ctor: ctor), name: ctorDeclaredName(ctor: ctor), kind: "constructor", overload: "", span: span), onto: acc)),
+    _ => names,
+  }
+}
+
+function externFnDeclarationName(fn: ExternFn, tag: String): DeclarationName {
+  let local = match fn.rename { Some(name) => name, None => fn.foreign }
+  return DeclarationName(key: local, name: local, kind: "function declaration", overload: tag, span: fn.span)
+}
+
+function checkParameterNames(params: List<Param>, diags: List<Diagnostic>): List<Diagnostic> {
+  return checkDeclarationNames(names: list.map(over: params, transform: (param: Param) => DeclarationName(key: param.name, name: param.name, kind: "parameter", overload: "", span: param.span)), diags: diags)
+}
+
+function checkExternFnParameterNames(fn: ExternFn, diags: List<Diagnostic>): List<Diagnostic> {
+  return checkParameterNames(params: fn.params, diags: checkGenericNames(generics: fn.generics, span: fn.span, diags: diags))
+}
+
+function checkGenericNames(generics: List<String>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return checkDeclarationNames(names: list.map(over: generics, transform: (name: String) => DeclarationName(key: name, name: name, kind: "generic parameter", overload: "", span: span)), diags: diags)
+}
+
+function declarationOverloadKey(name: String, params: List<Param>, generics: List<String>): String {
+  return match params {
+    [left, right] => if (isOperatorMethodName(name: name) == Yes) {
+      produce operatorTypeKey(method: name, left: teToTyWithGenerics(te: left.ty, generics: generics), right: teToTyWithGenerics(te: right.ty, generics: generics))
+    } else { produce "" },
+    [subject] => if (isUnaryProtocolName(name: name) == Yes) {
+      produce unaryProtocolKey(method: name, subject: teToTyWithGenerics(te: subject.ty, generics: generics))
+    } else { produce "" },
+    _ => "",
+  }
+}
+
+function checkDeclarationNames(names: List<DeclarationName>, diags: List<Diagnostic>): List<Diagnostic> {
+  let sorted = list.sort(over: names, by: (left: DeclarationName, right: DeclarationName) => match string.compare(left: left.key, right: right.key) {
+    Equal => string.compare(left: left.overload, right: right.overload),
+    order => order,
+  })
+  return checkAdjacentDeclarationNames(names: sorted, diags: diags)
+}
+
+function checkAdjacentDeclarationNames(names: List<DeclarationName>, diags: List<Diagnostic>): List<Diagnostic> {
+  return match names {
+    [first, second, ...rest] => {
+      let checked = if (first.key == second.key && (first.overload == "" || first.overload == second.overload)) {
+        produce list.append(item: diag.error(code: "E0301", span: second.span, message: "duplicate " + second.kind + " `" + second.name + "`"), onto: diags)
+      } else { produce diags }
+      produce checkAdjacentDeclarationNames(names: list.prepend(item: second, onto: rest), diags: checked)
+    },
+    _ => diags,
   }
 }
 
@@ -10577,7 +10679,10 @@ function checkSchemaShapeCall(
         onto: diags,
       )
     } else {
-      let shape = nominalShapeSchema(ty: target, tenv: tenv)
+      let shape = match schemaShapeConstructor(ty: target, tenv: tenv) {
+        Some(_) => nominalShapeSchema(ty: target, tenv: tenv),
+        None => THole,
+      }
       return match shape {
         TRecord(fields: wantedFields) => match firstValue(values: vals) {
           Some(fieldsValue) => match fieldsValue {
@@ -10605,8 +10710,8 @@ function checkSchemaShapeCall(
           item: diag.errorHint(
             code: "E0861",
             span: span,
-            message: "schema.shape target must be a local single-constructor shape type",
-            hint: "define and export the schema in the same module as its type",
+            message: "schema.shape target must be a single-constructor shape whose constructor is accessible",
+            hint: "import an all-public shape's constructor by name, or define and export the schema in the type's module",
           ),
           onto: diags,
         ),
@@ -10642,6 +10747,18 @@ function nominalShapeSchema(ty: Ty, tenv: TypeEnv): Ty {
   return match schema {
     TFun(params: parameters, ret: nominal) => TRecord(fields: list.map(over: specializeConstructorParameters(parameters: parameters, nominal: nominal, actual: ty), transform: (parameter: LabeledValue<Ty>) => NamedValue(name: match parameter.label { Some(name) => name, None => panic("nominal shape constructor field must have a name") }, value: parameter.value))),
     _ => schema,
+  }
+}
+
+/// Only local Uno shape declarations and explicitly named, all-public imported
+/// shapes install a callable constructor on this key.
+function schemaShapeConstructor(ty: Ty, tenv: TypeEnv): Option<String> {
+  return match ty {
+    TNamed(name) | TApplied(name: name, args: _) => match lookupKnown(tenv: tenv, name: typeSchemaName(typeName: name)) {
+      KStr(value: constructor) => Some(constructor),
+      _ => None,
+    },
+    _ => None,
   }
 }
 
@@ -11139,7 +11256,7 @@ function checkCallArgsAgainstGo(expectedParams: List<LabeledValue<Ty>>, vals: Li
               env: env,
               tenv: tenv,
               expected: expectedTy,
-              diags: d2,
+              diags: checkLinearSchemeCoercion(value: value, got: actualTy, expected: expectedTy, tenv: tenv, diags: d2),
             )
             produce checkCallArgsAgainstGo(expectedParams: rest, vals: vals, used: list.prepend(item: found.index, onto: used), env: env, tenv: tenv, span: span, diags: d3)
           },
@@ -11202,7 +11319,7 @@ function checkLambda(
   expected: Ty,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
-  let diagsShadow = paramsShadowModule(params: params, tenv: tenv, diags: diags)
+  let diagsShadow = paramsShadowModule(params: params, tenv: tenv, diags: checkParameterNames(params: params, diags: diags))
   let env1 = bindParams(params: params, env: env)
   let bodyExpected = match expected {
     TFun(params: _, ret: ret) => ret,
@@ -11383,14 +11500,15 @@ function privateConstructorDiagnostic(
   span: Span,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
-  return list.append(
-    item: diag.errorHint(
-      code: "E0634",
-      span: span,
-      message: "constructor `" + name + "` has private fields and is private to its defining module",
-      hint: "use the module's exported constructor or lifecycle function",
-    ),
-    onto: diags,
+  return list.append(item: privateConstructorError(name: name, span: span), onto: diags)
+}
+
+export function privateConstructorError(name: String, span: Span): Diagnostic {
+  return diag.errorHint(
+    code: "E0634",
+    span: span,
+    message: "constructor `" + name + "` has private fields and is private to its defining module",
+    hint: "use the module's exported constructor or lifecycle function",
   )
 }
 
@@ -11427,23 +11545,44 @@ function qualifiedConstructorIsPrivate(
 
 function privatePatternDiagnostics(
   pat: Pattern,
+  ty: Ty,
   tenv: TypeEnv,
   diags: List<Diagnostic>,
   span: Span,
 ): List<Diagnostic> {
   return match pat {
-    PResolvedCtor(resolved) => privatePatternDiagnostics(pat: resolvedPatternSource(resolved: resolved), tenv: tenv, diags: diags, span: span),
-    PAlias(pattern: pattern, name: _) => privatePatternDiagnostics(pat: pattern, tenv: tenv, diags: diags, span: span),
+    PResolvedCtor(resolved) => privatePatternDiagnostics(pat: resolvedPatternSource(resolved: resolved), ty: ty, tenv: tenv, diags: diags, span: span),
+    PAlias(pattern: pattern, name: _) => privatePatternDiagnostics(pat: pattern, ty: ty, tenv: tenv, diags: diags, span: span),
     PCtor(name: name, args: args) => {
-      let own = if (bareConstructorIsPrivate(name: name, tenv: tenv) == Yes) {
+      let hidden = match constructorFamilyType(name: name, ty: ty, tenv: tenv) {
+        Some(parent) => match parent {
+          TNamed(typeName) | TApplied(name: typeName, args: _) =>
+            hasTyBinding(tenv: tenv, name: privatePatternConstructorKey(typeName: typeName, name: name)),
+          THole | TVar(_) => bareConstructorIsPrivate(name: name, tenv: tenv),
+          _ => No,
+        },
+        None => No,
+      }
+      let own = if (hidden == Yes) {
         produce privateConstructorDiagnostic(name: name, span: span, diags: diags)
       } else {
         produce diags
       }
-      produce privatePatternListDiagnostics(pats: patternArgumentValues(arguments: args), tenv: tenv, diags: own, span: span)
+      produce match args {
+        [] => own,
+        _ => match constructorPatternSignature(name: name, ty: ty, tenv: tenv) {
+          Ok(constructor) => match resolveConstructorPatternArguments(constructor: constructor, arguments: args) {
+            Ok(PResolvedCtor(resolved)) => list.fold(over: ast.resolvedConstructorFields(resolved: resolved), from: own, with: (checked: List<Diagnostic>, field: ConstructorPatternField) =>
+              privatePatternDiagnostics(pat: field.pattern, ty: constructorPatternParameter(parameters: constructor.value, index: field.index), tenv: tenv, diags: checked, span: span)),
+            _ => privatePatternListDiagnostics(pats: patternArgumentValues(arguments: args), ty: THole, tenv: tenv, diags: own, span: span),
+          },
+          Err(_) => privatePatternListDiagnostics(pats: patternArgumentValues(arguments: args), ty: THole, tenv: tenv, diags: own, span: span),
+        },
+      }
     },
     PList(items: items, rest: _) => privatePatternListDiagnostics(
       pats: items,
+      ty: match ty { TList(item: item) => item, _ => THole },
       tenv: tenv,
       diags: diags,
       span: span,
@@ -11454,6 +11593,7 @@ function privatePatternDiagnostics(
 
 function privatePatternListDiagnostics(
   pats: List<Pattern>,
+  ty: Ty,
   tenv: TypeEnv,
   diags: List<Diagnostic>,
   span: Span,
@@ -11462,9 +11602,11 @@ function privatePatternListDiagnostics(
     [] => diags,
     [pat, ...rest] => privatePatternListDiagnostics(
       pats: rest,
+      ty: ty,
       tenv: tenv,
       diags: privatePatternDiagnostics(
         pat: pat,
+        ty: ty,
         tenv: tenv,
         diags: diags,
         span: span,
@@ -12282,6 +12424,7 @@ function checkExprs(
         )
       },
       ELetPattern(pat: pat, value: value, span: span) => {
+        let valueTy = synthExpr(e: value, tenv: tenv)
         let checked = checkBranchAgreement(e: value, tenv: tenv, diags: checkExpr(
           e: value,
           env: env,
@@ -12289,12 +12432,12 @@ function checkExprs(
           expected: THole,
           diags: namesShadowModule(names: captureBoundPattern(pat: pat, bound: []), span: span, tenv: tenv, diags: privatePatternDiagnostics(
             pat: pat,
+            ty: valueTy,
             tenv: tenv,
             diags: diags,
             span: span,
           ),
         )))
-        let valueTy = synthExpr(e: value, tenv: tenv)
         produce checkExprs(
           items: rest,
           env: bindPattern(pat: pat, env: env),
@@ -12342,8 +12485,8 @@ function checkExpr(
       diags: requireValueExpr(e: e, diags: diags),
     ),
   }
-  let d0 = checkExprStruct(e: e, env: env, tenv: tenv, expected: expected, diags: dValue)
   let got = synthExpr(e: e, tenv: tenv)
+  let d0 = checkExprStruct(e: e, env: env, tenv: tenv, expected: expected, diags: checkLinearSchemeCoercion(value: e, got: got, expected: expected, tenv: tenv, diags: dValue))
   return match expected {
     THole => d0,
     _ => match got {
@@ -13314,7 +13457,11 @@ function synthPipeStage(subjectTy: Ty, stage: Expr, tenv: TypeEnv): Ty {
 }
 
 function synthPipeCallee(callee: Expr, subjectTy: Ty, vals: List<LabeledValue<Expr>>, tenv: TypeEnv): Ty {
-  let raw = match callee {
+  return instantiateFunctionForPipe(fnTy: synthRawPipeCallee(callee: callee, subjectTy: subjectTy, tenv: tenv), subjectTy: subjectTy, vals: vals, span: exprSpan(e: callee), tenv: tenv)
+}
+
+function synthRawPipeCallee(callee: Expr, subjectTy: Ty, tenv: TypeEnv): Ty {
+  return match callee {
     EField(base: EVar(name: moduleName, span: _), name: member, span: _) =>
       match lookupTy(tenv: tenv, name: moduleName) {
         TModule(path: path) => match lookupTy(
@@ -13326,9 +13473,8 @@ function synthPipeCallee(callee: Expr, subjectTy: Ty, vals: List<LabeledValue<Ex
         },
         _ => synthExpr(e: callee, tenv: tenv),
       },
-    _ => synthExpr(e: callee, tenv: tenv),
+    _ => synthRawCallCallee(callee: callee, vals: [], tenv: tenv),
   }
-  return instantiateFunctionForPipe(fnTy: raw, subjectTy: subjectTy, vals: vals, span: exprSpan(e: callee), tenv: tenv)
 }
 
 function firstExprType(items: List<Expr>, tenv: TypeEnv): Ty {
@@ -13764,6 +13910,7 @@ function checkExprStruct(
       expected: THole,
       diags: privatePatternDiagnostics(
         pat: pat,
+        ty: synthExpr(e: value, tenv: tenv),
         tenv: tenv,
         diags: diags,
         span: span,
@@ -15106,6 +15253,7 @@ function checkMatchArms(
           )
           let dPrivate = namesShadowModule(names: captureBoundPattern(pat: pat, bound: []), span: exprSpan(e: body), tenv: tenv, diags: privatePatternDiagnostics(
             pat: pat,
+            ty: scrutTy,
             tenv: tenv,
             diags: dPattern,
             span: exprSpan(e: body),
@@ -16610,19 +16758,20 @@ function allNamesIn(needles: List<String>, haystack: List<String>): Pred {
   }
 }
 
-function checkLinear(
+function moduleLinearNames(
   module: Module,
   functions: List<ImportedFunction>,
   linearTypeNames: List<String>,
-  tenv: TypeEnv,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
+): LinearNames {
   // Local decls + exported linear types from imports + linear names appearing
   // in imported function protocols (so =File in a callee sig is recognized).
   let declared = collectLinearNames(decls: module.decls, acc: emptyLinearNames(seed: 0))
   let lin0 = inheritLinearSubsetNames(decls: module.decls, names: declared)
   let lin1 = addLinearNameList(names: linearTypeNames, acc: lin0)
-  let lin = harvestLinearFromImportedFns(functions: functions, acc: lin1)
+  return harvestLinearFromImportedFns(functions: functions, acc: lin1)
+}
+
+function checkLinear(module: Module, lin: LinearNames, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
   // Named type-import spelling: `type =File` iff the resolved type is linear.
   let d0 = checkLinearImportSpelling(imports: module.imports, lin: lin, diags: diags)
   let d1 = checkLinearDecls(
@@ -17564,8 +17713,10 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
     ),
     ECall(callee: callee, args: vals, span: _) => {
       let r0 = checkLinearExpr(e: callee, ctx: ctx, diags: diags)
-      let calleeTy = synthCallCallee(callee: callee, vals: vals, tenv: r0.ctx.tenv)
-      let r1 = checkLinearCallArgs(vals: vals, calleeTy: calleeTy, ctx: r0.ctx, diags: r0.diags)
+      let raw = synthRawCallCallee(callee: callee, vals: vals, tenv: r0.ctx.tenv)
+      let calleeTy = instantiateFunctionForCall(fnTy: raw, vals: vals, span: exprSpan(e: callee), tenv: r0.ctx.tenv)
+      let checked = checkLinearCallGenerics(callee: callee, raw: raw, vals: vals, ctx: r0.ctx, diags: r0.diags)
+      let r1 = checkLinearCallArgs(vals: vals, calleeTy: calleeTy, ctx: r0.ctx, diags: checked)
       produce match calleeTy {
         TFun(params: _, ret: TNever) => LR(
           ctx: LCtx(
@@ -17579,7 +17730,12 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       }
     },
     EBinary(op: op, left: left, right: right, span: span) => {
-      let r0 = checkLinearExpr(e: left, ctx: ctx, diags: diags)
+      let checked = match op {
+        OpEq | OpNe | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr =>
+          rejectLinearObservation(value: right, ctx: ctx, diags: rejectLinearObservation(value: left, ctx: ctx, diags: diags)),
+        _ => diags,
+      }
+      let r0 = checkLinearExpr(e: left, ctx: ctx, diags: checked)
       produce if (op == OpAnd || op == OpOr || op == OpCoalesce) {
         let rightR = checkLinearExpr(e: right, ctx: r0.ctx, diags: r0.diags)
         produce mergeLinearBranches(
@@ -17595,12 +17751,13 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
     },
     EUnary(op: op, operand: operand, span: _) => match op {
       UBorrow => LR(ctx: ctx, diags: diags),
+      UNot => checkLinearCondition(e: operand, ctx: ctx, diags: diags),
       _ => checkLinearExpr(e: operand, ctx: ctx, diags: diags),
     },
     EExternBorrowAtBytes(storage: _, offset: offset, span: _) =>
       checkLinearExpr(e: offset, ctx: ctx, diags: diags),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => {
-      let r0 = checkLinearExpr(e: cond, ctx: ctx, diags: diags)
+      let r0 = checkLinearCondition(e: cond, ctx: ctx, diags: diags)
       let thenR = checkLinearBlock(items: thenItems, ctx: r0.ctx, diags: r0.diags)
       let elseR = checkLinearBlock(items: elseItems, ctx: r0.ctx, diags: thenR.diags)
       produce mergeLinearBranches(
@@ -17612,7 +17769,7 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       )
     },
     ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: span) => {
-      let r0 = checkLinearExpr(e: cond, ctx: ctx, diags: diags)
+      let r0 = checkLinearCondition(e: cond, ctx: ctx, diags: diags)
       let thenR = checkLinearExpr(e: thenExpr, ctx: r0.ctx, diags: r0.diags)
       let elseR = checkLinearExpr(e: elseExpr, ctx: r0.ctx, diags: thenR.diags)
       produce mergeLinearBranches(
@@ -17739,13 +17896,8 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       let r0 = checkLinearExpr(e: subject, ctx: ctx, diags: diags)
       let input = match op { PipeNormal => synthExpr(e: subject, tenv: ctx.tenv), PipeOptional => match synthExpr(e: subject, tenv: ctx.tenv) { TOption(item) => item, _ => THole } }
       let stageR = match stage {
-        ECall(callee: callee, args: values, span: _) => {
-          let calleeResult = checkLinearExpr(e: callee, ctx: r0.ctx, diags: r0.diags)
-          let signature = synthPipeCallee(callee: callee, subjectTy: input, vals: values, tenv: calleeResult.ctx.tenv)
-          let remaining = match signature { TFun(params: [_, ...rest], ret: ret) => TFun(params: rest, ret: ret), _ => signature }
-          produce checkLinearCallArgs(vals: values, calleeTy: remaining, ctx: calleeResult.ctx, diags: calleeResult.diags)
-        },
-        _ => checkLinearExpr(e: stage, ctx: r0.ctx, diags: r0.diags),
+        ECall(callee: callee, args: values, span: _) => checkLinearPipeStage(callee: callee, values: values, input: input, subject: subject, subjectSpan: exprSpan(e: subject), ctx: r0.ctx, diags: r0.diags),
+        _ => checkLinearPipeStage(callee: stage, values: [], input: input, subject: subject, subjectSpan: exprSpan(e: subject), ctx: r0.ctx, diags: r0.diags),
       }
       produce if (op == PipeOptional) {
         produce mergeLinearBranches(
@@ -17843,6 +17995,38 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       }
     },
   }
+}
+
+function checkLinearCondition(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
+  return checkLinearExpr(e: e, ctx: ctx, diags: rejectLinearObservation(value: e, ctx: ctx, diags: diags))
+}
+
+function rejectLinearObservation(value: Expr, ctx: LCtx, diags: List<Diagnostic>): List<Diagnostic> {
+  return if (tyIsLinear(ty: synthExpr(e: value, tenv: ctx.tenv), names: ctx.linearNames) == Yes) {
+    produce list.append(item: diag.error(code: "E0421", span: exprSpan(e: value), message: "cannot compare or test the truthiness of a linear value; destructure it or pass it to a consuming function"), onto: diags)
+  } else { produce diags }
+}
+
+function checkLinearPipeStage(callee: Expr, values: List<LabeledValue<Expr>>, input: Ty, subject: Expr, subjectSpan: Span, ctx: LCtx, diags: List<Diagnostic>): LR {
+  let checked = checkLinearExpr(e: callee, ctx: ctx, diags: diags)
+  let raw = synthRawPipeCallee(callee: callee, subjectTy: input, tenv: checked.ctx.tenv)
+  let signature = instantiateFunctionForPipe(fnTy: raw, subjectTy: input, vals: values, span: exprSpan(e: callee), tenv: checked.ctx.tenv)
+  let remaining = match signature { TFun(params: [_, ...rest], ret: ret) => TFun(params: rest, ret: ret), _ => signature }
+  let genericDiags = match raw {
+    TFun(params: [first, ...rest], ret: _) => if (isLinearTransferConstructor(callee: callee, tenv: checked.ctx.tenv) == No) {
+      produce checkLinearGenericValues(params: rest, vals: values, used: [], ctx: checked.ctx, diags: checkLinearGenericParameter(formal: first.value, actual: input, span: subjectSpan, names: checked.ctx.linearNames, diags: checked.diags))
+    } else { produce checked.diags },
+    _ => checked.diags,
+  }
+  // `Ok |> f` is `f(Ok)`: the same linear-transfer constructor exemption as a
+  // direct call/coercion applies to the piped subject.
+  let contextual = match signature {
+    TFun(params: [LabeledValue(_, expected), ..._], ret: _) => if (isLinearTransferConstructor(callee: subject, tenv: ctx.tenv) == Yes) { produce genericDiags } else {
+      produce checkLinearSchemeSpecialization(formal: input, actual: expected, span: subjectSpan, names: ctx.linearNames, diags: genericDiags)
+    },
+    _ => genericDiags,
+  }
+  return checkLinearCallArgs(vals: values, calleeTy: remaining, ctx: checked.ctx, diags: contextual)
 }
 
 /// Best-effort name for E0421 inspect messages (`=File`, not `=TResult…`).
@@ -18325,6 +18509,157 @@ function checkLinearCallArgs(vals: List<LabeledValue<Expr>>, calleeTy: Ty, ctx: 
   }
 }
 
+function isLinearTransferConstructor(callee: Expr, tenv: TypeEnv): Pred {
+  return match valueExprOf(e: callee) {
+    EVar(name: name, span: _) => hasTyBinding(tenv: tenv, name: bareConstructorAccessKey(name: name)),
+    EField(base: EVar(name: alias, span: _), name: name, span: _) => match lookupTy(tenv: tenv, name: alias) {
+      TModule(path) => match moduleMemberOwner(path: path, member: name, tenv: tenv) {
+        Some(owner) => hasTyBinding(tenv: tenv, name: constructorAccessKey(moduleAlias: owner, name: name)),
+        None => No,
+      },
+      _ => No,
+    },
+    _ => No,
+  }
+}
+
+function checkLinearCallGenerics(callee: Expr, raw: Ty, vals: List<LabeledValue<Expr>>, ctx: LCtx, diags: List<Diagnostic>): List<Diagnostic> {
+  return match raw {
+    TFun(params: params, ret: _) => if (paramsHaveSchemeVar(params: params) == Yes && isLinearTransferConstructor(callee: callee, tenv: ctx.tenv) == No) {
+      produce checkLinearGenericValues(params: params, vals: vals, used: [], ctx: ctx, diags: diags)
+    } else { produce diags },
+    _ => diags,
+  }
+}
+
+function checkLinearGenericValues(params: List<LabeledValue<Ty>>, vals: List<LabeledValue<Expr>>, used: List<Int>, ctx: LCtx, diags: List<Diagnostic>): List<Diagnostic> {
+  return match params {
+    [] => diags,
+    [parameter, ...rest] => match findCallArg(expected: parameter.label, vals: vals, used: used, index: 0) {
+      None => checkLinearGenericValues(params: rest, vals: vals, used: used, ctx: ctx, diags: diags),
+      Some(found) => {
+        let checked = if (tyHasSchemeVar(ty: parameter.value) == Yes) {
+          produce checkLinearGenericParameter(formal: parameter.value, actual: synthExpr(e: found.value, tenv: ctx.tenv), span: exprSpan(e: found.value), names: ctx.linearNames, diags: diags)
+        } else { produce diags }
+        produce checkLinearGenericValues(params: rest, vals: vals, used: list.prepend(item: found.index, onto: used), ctx: ctx, diags: checked)
+      },
+    },
+  }
+}
+
+/// An owned outer nominal can still have unrestricted type arguments. Check
+/// what flowed into the quantified variable, not whether the whole parameter
+/// is generic or whether the argument expression itself is linear: a function
+/// or an `Option<(x) => =T>` argument is unrestricted yet still instantiates
+/// the variable to (or through) a linear type.
+function checkLinearGenericParameter(formal: Ty, actual: Ty, span: Span, names: LinearNames, diags: List<Diagnostic>): List<Diagnostic> {
+  return checkLinearSchemeSpecialization(formal: formal, actual: actual, span: span, names: names, diags: diags)
+}
+
+function checkLinearSchemeSpecialization(formal: Ty, actual: Ty, span: Span, names: LinearNames, diags: List<Diagnostic>): List<Diagnostic> {
+  if (tyHasSchemeVar(ty: formal) == No || actual == THole) {
+    return diags
+  }
+  let inferred = inferTypeVariables(pattern: formal, actual: actual, bindings: [], scope: "linear-argument:")
+  return if (list.fold(over: inferred, from: false, with: (linear: Bool, binding: GenericBinding) => linear || tyContainsLinear(ty: binding.ty, names: names) == Yes)) {
+    produce list.append(item: diag.error(code: "E0421", span: span, message: "linear value cannot instantiate an unrestricted generic parameter"), onto: diags)
+  } else { produce diags }
+}
+
+/// Like `tyIsLinear`, but also looks through function parameter and return
+/// types: `(seed: Int) => =Token` is an unrestricted value, yet binding a
+/// generic variable to `=Token` through it would drop or duplicate the token.
+function tyContainsLinear(ty: Ty, names: LinearNames): Pred {
+  return match ty {
+    TNamed(name) => linearNamesHas(names: names, name: name),
+    TApplied(name: name, args: args) => if (linearNamesHas(names: names, name: name) == Yes) { produce Yes } else { produce tysContainLinear(tys: args, names: names) },
+    TOption(item: item) | TList(item: item) => tyContainsLinear(ty: item, names: names),
+    TResult(ok: ok, err: err) | TAsyncResult(ok: ok, err: err) => tysContainLinear(tys: [ok, err], names: names),
+    TRecord(fields: fields) => tysContainLinear(tys: recordFieldTypes(fields: fields), names: names),
+    TFun(params: params, ret: ret) => tysContainLinear(tys: list.prepend(item: ret, onto: list.map(over: params, transform: (param: LabeledValue<Ty>) => param.value)), names: names),
+    _ => No,
+  }
+}
+
+function tysContainLinear(tys: List<Ty>, names: LinearNames): Pred {
+  return match tys {
+    [] => No,
+    [t, ...rest] => if (tyContainsLinear(ty: t, names: names) == Yes) { produce Yes } else { produce tysContainLinear(tys: rest, names: names) },
+  }
+}
+
+/// Does an unconstrained hole in `got` meet a linear type in `expected`?
+/// `transfer` is true outside function types: a hole in a plain result
+/// position (`Err(Failed)`, `fail(...)` as `Result<=T, E>`) is a phantom
+/// payload no value ever flows through. Inside a function type the hole is a
+/// real parameter or result that an eventual call would drop or duplicate.
+function holeMeetsLinear(got: Ty, expected: Ty, transfer: Bool, names: LinearNames): Pred {
+  return match got {
+    THole => if (transfer) { produce No } else { produce tyContainsLinear(ty: expected, names: names) },
+    TFun(params: gp, ret: gr) => match expected {
+      TFun(params: ep, ret: er) => if (holesMeetLinear(gots: list.prepend(item: gr, onto: list.map(over: gp, transform: (param: LabeledValue<Ty>) => param.value)), expecteds: list.prepend(item: er, onto: list.map(over: ep, transform: (param: LabeledValue<Ty>) => param.value)), transfer: false, names: names) == Yes) { produce Yes } else { produce No },
+      _ => No,
+    },
+    TOption(item: gi) => match expected { TOption(item: ei) => holeMeetsLinear(got: gi, expected: ei, transfer: transfer, names: names), _ => No },
+    TList(item: gi) => match expected { TList(item: ei) => holeMeetsLinear(got: gi, expected: ei, transfer: transfer, names: names), _ => No },
+    TResult(ok: gok, err: gerr) => match expected { TResult(ok: eok, err: eerr) => holesMeetLinear(gots: [gok, gerr], expecteds: [eok, eerr], transfer: transfer, names: names), _ => No },
+    TAsyncResult(ok: gok, err: gerr) => match expected { TAsyncResult(ok: eok, err: eerr) => holesMeetLinear(gots: [gok, gerr], expecteds: [eok, eerr], transfer: transfer, names: names), _ => No },
+    TApplied(name: gname, args: gargs) => match expected { TApplied(name: ename, args: eargs) => if (gname == ename) { produce holesMeetLinear(gots: gargs, expecteds: eargs, transfer: transfer, names: names) } else { produce No }, _ => No },
+    _ => No,
+  }
+}
+
+function holesMeetLinear(gots: List<Ty>, expecteds: List<Ty>, transfer: Bool, names: LinearNames): Pred {
+  return match gots {
+    [] => No,
+    [got, ...gotRest] => match expecteds {
+      [] => No,
+      [expected, ...expectedRest] => if (holeMeetsLinear(got: got, expected: expected, transfer: transfer, names: names) == Yes) { produce Yes } else { produce holesMeetLinear(gots: gotRest, expecteds: expectedRest, transfer: transfer, names: names) },
+    },
+  }
+}
+
+function bindLinearSchemeContext(names: LinearNames, tenv: TypeEnv): TypeEnv {
+  return match names.names {
+    [] => tenv,
+    _ => bindTy(tenv: tenv, name: "__uno_linear_scheme_context", ty: TRecord(fields: list.map(over: names.names, transform: (name: String) => NamedValue(name: name, value: THole)))),
+  }
+}
+
+/// A generic callable must not acquire a linear parameter via an annotation,
+/// return type, or callback parameter before its eventual call is checked.
+/// `return f()` / `produce f()` coerce the wrapped call's result.
+function valueExprOf(e: Expr): Expr {
+  return match e {
+    EReturn(inner: inner, span: _) | EProduce(inner: inner, span: _) => valueExprOf(e: inner),
+    _ => e,
+  }
+}
+
+function checkLinearSchemeCoercion(value: Expr, got: Ty, expected: Ty, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  if (expected == THole || isLinearTransferConstructor(callee: value, tenv: tenv) == Yes) {
+    return diags
+  }
+  return match lookupTy(tenv: tenv, name: "__uno_linear_scheme_context") {
+    TRecord(fields: fields) => {
+      let names = LinearNames(names: recordFieldNames(fields: fields))
+      produce if (tyHasSchemeVar(ty: got) == Yes) {
+        produce checkLinearSchemeSpecialization(formal: got, actual: expected, span: exprSpan(e: value), names: names, diags: diags)
+      } else {
+        // A generic call closes its unconstrained quantified variables to
+        // holes; such a hole must not be coerced into a linear type.
+        produce match valueExprOf(e: value) {
+          ECall(callee: _, args: _, span: _) => if (holeMeetsLinear(got: got, expected: expected, transfer: true, names: names) == Yes) {
+            produce list.append(item: diag.error(code: "E0421", span: exprSpan(e: value), message: "an unconstrained generic result cannot be specialized to a linear type"), onto: diags)
+          } else { produce diags },
+          _ => diags,
+        }
+      }
+    },
+    _ => diags,
+  }
+}
+
 /// Resolve a source argument's contextual type with the same label matcher
 /// used by inference, structural checking, and codegen lowering.
 function callArgumentType(params: List<LabeledValue<Ty>>, values: List<LabeledValue<Expr>>, used: List<Int>, index: Int): Ty {
@@ -18547,7 +18882,7 @@ function checkLinearMatchArms(
           let rGuard = match guard {
             None => rPat,
             Some(g) => {
-              let checked = checkLinearExpr(e: g, ctx: rPat.ctx, diags: rPat.diags)
+              let checked = checkLinearCondition(e: g, ctx: rPat.ctx, diags: rPat.diags)
               let sameLive = namesEqualSet(
                 a: lenvLiveNames(env: rPat.ctx.env),
                 b: lenvLiveNames(env: checked.ctx.env),
@@ -19310,7 +19645,18 @@ function bindImportedShapeSchemasGo(functions: List<ImportedFunction>, summaries
             _ => imported.params == [] ? TRecord(fields: []) : panic("imported shape constructor has no canonical callable schema"),
           }
           let qualified = importedNominalName(moduleAlias: imported.moduleIdentity, name: typeName)
-          produce bindTy(tenv: tenv, name: typeSchemaName(typeName: qualified), ty: schema)
+          // Field projection still needs the schema for any imported shape;
+          // construction is available only for an explicitly imported public
+          // constructor. Other aliases of the same module may repeat this
+          // metadata; use the import's identity, not the particular alias.
+          let accessible = imported.privateFields == [] && hasTyBinding(tenv: tenv, name: namedConstructorImportKey(moduleAlias: imported.protocolModuleAlias, name: imported.name)) == Yes
+          // Accessibility is a property of the canonical module + type, not of
+          // one import spelling: a later plain import (or another path spelling)
+          // of the same module must never revoke it.
+          let alreadyAccessible = match lookupKnown(tenv: tenv, name: typeSchemaName(typeName: qualified)) { KStr(value: _) => true, _ => false }
+          produce if (alreadyAccessible) { produce tenv } else {
+            produce bindTyKnown(tenv: tenv, name: typeSchemaName(typeName: qualified), ty: schema, known: accessible ? KStr(value: imported.name) : KUnknown)
+          }
         } else { produce tenv }
       } else { produce tenv }
       produce bindImportedShapeSchemasGo(functions: rest, summaries: summaries, tenv: next)

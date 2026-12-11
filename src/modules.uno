@@ -2,6 +2,7 @@
 
 import "uno:list"
 import "uno:string"
+import { Less, Equal, Greater } from "uno:core"
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "posix:io"
@@ -665,6 +666,7 @@ function moduleCheckJobsReversed(
 
 function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
   let loaded = job.loaded
+  let importDiags = namedImportDiagnostics(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
   let functions = importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
   let linearTypeNames = importedLinearNamesFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
   let subsets = importedSubsetsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
@@ -676,6 +678,7 @@ function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
   if (job.allowSplit == Yes && declCount >= 24) {
     let prepared = check.prepareModuleCheckWithImports(
       module: loaded.module,
+      importDiags: importDiags,
       functions: functions,
       linearTypeNames: linearTypeNames,
       subsets: subsets,
@@ -685,6 +688,7 @@ function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
   }
   let checked = check.checkModuleWithImports(
     module: loaded.module,
+    importDiags: importDiags,
     functions: functions,
     linearTypeNames: linearTypeNames,
     subsets: subsets,
@@ -708,6 +712,186 @@ function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
       },
     }
     produce ModuleChecked
+  }
+}
+
+/// Module-scoped resolution: an ambient name or a name exported by another
+/// import cannot satisfy this import. Sort once per edge and merge the names
+/// rather than scanning the full export list for every requested item.
+export function namedImportDiagnostics(imports: List<Import>, fromPath: String, loaded: List<LoadedModule>): List<Diagnostic> {
+  return list.reverse(of: list.fold(over: imports, from: [], with: (diags: List<Diagnostic>, imp: Import) => match imp {
+    ImpNamed(path: path, items: items, span: span) => {
+      // An unresolved or failed-to-load target is reported by its own
+      // import/load/parse diagnostic; per-item E0300 would only cascade.
+      let target = match importedSourcePath(importPath: path, fromPath: fromPath) {
+        Some(resolved) => findLoadedModule(path: resolved, loaded: loaded),
+        None => None,
+      }
+      let declared = match target {
+        Some(found) => namedImportExports(decls: found.module.decls),
+        None => [],
+      }
+      let exported = list.sort(over: declared, by: (left: NamedValue<Bool>, right: NamedValue<Bool>) => string.compare(left: left.name, right: right.name))
+      let requested = list.sort(over: items, by: (left: ImportItem, right: ImportItem) => string.compare(left: namedImportKey(name: left.name, isType: left.isType), right: namedImportKey(name: right.name, isType: right.isType)))
+      produce match target {
+        Some(_) => checkNamedImportExports(items: requested, exported: exported, path: path, span: span, diags: diags),
+        None => diags,
+      }
+    },
+    _ => diags,
+  }))
+}
+
+function namedImportKey(name: String, isType: Bool): String {
+  return isType ? "type " + name : name
+}
+
+function namedImportExports(decls: List<Decl>): List<NamedValue<Bool>> {
+  return list.fold(over: decls, from: [], with: (exports: List<NamedValue<Bool>>, decl: Decl) => match decl {
+    DType(name: name, linear: _, generics: _, ctors: ctors, exported: true, span: _) => list.fold(
+      over: ctors,
+      from: list.prepend(item: NamedValue(name: namedImportKey(name: name, isType: true), value: false), onto: exports),
+      with: (names: List<NamedValue<Bool>>, ctor: Ctor) => {
+        let entry = match ctor {
+          CtorNullary(name: name) | CtorPayload(name: name, ty: _) => NamedValue(name: name, value: false),
+          CtorShape(name: name, fields: fields) => NamedValue(name: name, value: list.fold(over: fields, from: false, with: (hidden: Bool, field: CtorField) => hidden || field.isPrivate)),
+        }
+        produce list.prepend(item: entry, onto: names)
+      },
+    ),
+    DTypeSubset(name: name, linear: _, generics: _, constructors: _, parent: _, exported: true, span: _)
+    | DTypeEquation(name: name, linear: _, generics: _, rhs: _, exported: true, span: _) =>
+      list.prepend(item: NamedValue(name: namedImportKey(name: name, isType: true), value: false), onto: exports),
+    DExternTarget(path: _, target: _, body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _), span: _) =>
+      list.fold(over: types, from: exports, with: (names: List<NamedValue<Bool>>, foreignType: ExternType) => if (foreignType.exported == false) { produce names } else {
+        let withType = list.prepend(item: NamedValue(name: namedImportKey(name: foreignType.local, isType: true), value: false), onto: names)
+        // A scalar carrier also exports its constructor (bindExternTypeMetadata).
+        produce match foreignType.carrier {
+          Some(_) => list.prepend(item: NamedValue(name: foreignType.local, value: false), onto: withType),
+          None => withType,
+        }
+      }),
+    _ => exports,
+  })
+}
+
+/// Graph load failures (`E0502: module not found`, a dependency that does not
+/// parse) as diagnostics of the importing document. Each is placed on the
+/// import whose resolved module it names, else on the first import, since some
+/// import of this document transitively reached the failing module.
+export function importLoadDiagnostics(imports: List<Import>, fromPath: String, messages: List<String>): List<Diagnostic> {
+  return list.map(over: messages, transform: (message: String) => {
+    let marker = textIndexOf(s: message, needle: "error[", from: 0)
+    let code = match marker {
+      Some(at) => {
+        let start = match at + 6 { Ok(v) => v, Err(_) => at }
+        produce match textIndexOf(s: message, needle: "]", from: start) {
+          Some(end) => string.slice(of: message, from: start, to: end),
+          None => "E0502",
+        }
+      },
+      None => "E0502",
+    }
+    let text = match marker {
+      Some(at) => match textIndexOf(s: message, needle: "]: ", from: at) {
+        Some(end) => string.slice(of: message, from: match end + 3 { Ok(v) => v, Err(_) => end }, to: string.length(of: message)),
+        None => message,
+      },
+      None => message,
+    }
+    produce diag.error(code: code, span: importLoadSpan(imports: imports, fromPath: fromPath, message: message, fallback: None), message: text)
+  })
+}
+
+/// First index of a (possibly multi-character) `needle` at or after `from`.
+function textIndexOf(s: String, needle: String, from: Int): Option<Int> {
+  let width = string.length(of: needle)
+  let end = match from + width { Ok(v) => v, Err(_) => string.length(of: s) }
+  if (string.length(of: s) < end) {
+    return None
+  }
+  if (string.slice(of: s, from: from, to: end) == needle) {
+    return Some(from)
+  }
+  return textIndexOf(s: s, needle: needle, from: match from + 1 { Ok(v) => v, Err(_) => string.length(of: s) })
+}
+
+function importLoadSpan(imports: List<Import>, fromPath: String, message: String, fallback: Option<Span>): Span {
+  return match imports {
+    [] => match fallback { Some(span) => span, None => diag.span(start: 0, end: 0) },
+    [imp, ...rest] => {
+      let span = match imp {
+        ImpPlain(path: _, span: span) | ImpAlias(path: _, name: _, span: span) | ImpNamed(path: _, items: _, span: span) => span,
+      }
+      let named = match importedSourcePath(importPath: importPath(imp: imp), fromPath: fromPath) {
+        Some(resolved) => util.contains(s: message, needle: "`file:" + resolved + "`") == Yes || util.contains(s: message, needle: resolved + ":") == Yes,
+        None => false,
+      }
+      produce if (named) { produce span } else {
+        produce importLoadSpan(imports: rest, fromPath: fromPath, message: message, fallback: match fallback { Some(first) => Some(first), None => Some(span) })
+      }
+    },
+  }
+}
+
+function builtinNamedImport(path: String, item: ImportItem): Pred {
+  let name = item.name
+  let belongs = if (item.isType) {
+    produce match path {
+      "uno:core" => name == "List" || name == "Void" || name == "Never",
+      "uno:list" => name == "List",
+      "uno:option" => name == "Option",
+      "uno:result" => name == "Result",
+      "uno:asyncresult" => name == "AsyncResult",
+      "uno:int" => name == "Int" || name == "I8" || name == "I16",
+      "uno:uint" => name == "UInt",
+      "uno:float" => name == "Float",
+      "uno:bool" => name == "Bool",
+      "uno:string" => name == "String",
+      "uno:i32" => name == "I32",
+      "uno:u8" => name == "U8",
+      "uno:u16" => name == "U16",
+      "uno:u32" => name == "U32",
+      _ => false,
+    }
+  } else {
+    produce (path == "uno:option" && (name == "None" || name == "Some"))
+      || ((path == "uno:result" || path == "uno:asyncresult") && (name == "Ok" || name == "Err"))
+  }
+  return belongs ? Yes : No
+}
+
+function checkNamedImportExports(items: List<ImportItem>, exported: List<NamedValue<Bool>>, path: String, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match items {
+    [] => diags,
+    [item, ...rest] => {
+      let key = namedImportKey(name: item.name, isType: item.isType)
+      let order = match exported {
+        [] => Less,
+        [head, ..._] => string.compare(left: key, right: head.name),
+      }
+      produce match order {
+        Greater => match exported {
+          [_, ...remaining] => checkNamedImportExports(items: items, exported: remaining, path: path, span: span, diags: diags),
+          [] => panic("empty named import export list compared greater"),
+        },
+        _ => {
+          let checked = if (util.isUpperIdent(name: item.name) == No) {
+            produce diags
+          } else if (order == Equal) {
+            produce match exported {
+              [head, ..._] => head.value ? list.prepend(item: check.privateConstructorError(name: item.name, span: span), onto: diags) : diags,
+              [] => panic("empty named import export list compared equal"),
+            }
+          } else if (builtinNamedImport(path: path, item: item) == Yes) {
+            produce diags
+          } else {
+            produce list.prepend(item: diag.error(code: "E0300", span: span, message: "`" + path + "` does not export " + (item.isType ? "type" : "constructor") + " `" + item.name + "`"), onto: diags)
+          }
+          produce checkNamedImportExports(items: rest, exported: exported, path: path, span: span, diags: checked)
+        },
+      }
+    },
   }
 }
 
@@ -2332,6 +2516,15 @@ function importedFunctionsFromDecls(
         ),
         DType(name: _, linear: _, generics: _, ctors: _, exported: false, span: _) => acc,
         DExtern(path: _, fns: _, span: _) => acc,
+        DExternTarget(path: _, target: _, body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _), span: _) =>
+          importedCarrierConstructors(
+            types: types,
+            moduleAlias: moduleAlias,
+            protocolModuleAlias: protocolModuleAlias,
+            moduleIdentity: moduleIdentity,
+            scope: scope,
+            acc: acc,
+          ),
         DExternTarget(path: _, target: _, body: _, span: _) => acc,
         DTest(name: _, body: _, span: _) => acc,
         DLaw(name: _, params: _, claim: _, exported: _, span: _) => acc,
@@ -2347,6 +2540,39 @@ function importedFunctionsFromDecls(
       )
     },
   }
+}
+
+function importedCarrierConstructors(
+  types: List<ExternType>,
+  moduleAlias: String,
+  protocolModuleAlias: String,
+  moduleIdentity: String,
+  scope: NominalScope,
+  acc: List<ImportedFunction>,
+): List<ImportedFunction> {
+  // An exported scalar carrier (`type "int" as Count(value: Int)`) also
+  // exports its constructor with the declared field label, matching the
+  // signature `bindExternTypeMetadata` gives it in the declaring module.
+  return list.fold(over: types, from: acc, with: (functions: List<ImportedFunction>, foreignType: ExternType) => match foreignType.carrier {
+    Some(field) => if (foreignType.exported) {
+      produce list.append(
+        item: ImportedFunction(
+          moduleAlias: moduleAlias,
+          protocolModuleAlias: protocolModuleAlias,
+          moduleIdentity: moduleIdentity,
+          name: foreignType.local,
+          generics: [],
+          params: [LabeledValue(label: Some(field), value: TENamed(name: "Int", args: [], linear: false))],
+          ret: canonicalTypeExpr(te: TENamed(name: foreignType.local, args: [], linear: foreignType.linear), generics: [], scope: scope),
+          isConstructor: true,
+          isValue: false,
+          privateFields: [],
+        ),
+        onto: functions,
+      )
+    } else { produce functions },
+    None => functions,
+  })
 }
 
 function importedCtorFunctions(

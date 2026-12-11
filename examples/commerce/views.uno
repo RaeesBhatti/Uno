@@ -126,7 +126,7 @@ export function preloadImage(file: String, sizes: String): Node {
 /// How a `style` attribute reads in the settled DOM: as React serialized it
 /// on the server (`color:transparent`) or as the browser's CSSOM wrote it
 /// when React set it on the client (`color: transparent;`).
-type StyleSource = | ServerRendered | ClientRendered
+export type StyleSource = | ServerRendered | ClientRendered
 
 // next/image for a fixed width: the smallest candidates covering 1x and 2x.
 function fixedImage(file: String, alt: String, size: Int, classes: String, source: StyleSource): Node {

@@ -3410,47 +3410,54 @@ function lspAnalyzeSource(
         [] => {
           // Imported interfaces come from the document's real import graph,
           // with every open buffer overriding disk, as `uno check` loads it.
-          // Unresolvable imports surface through the checker's import errors.
-          let lspLoaded = modules.loadImportGraphWithOverlays(
+          // Load failures (a missing module, a dependency that does not parse)
+          // are reported on the importing line and, as in `uno check`, stop
+          // checking so they do not cascade into unbound-name errors.
+          let graph = modules.loadImportGraphWithOverlays(
             entryPath: path,
             overlays: list.prepend(
               item: SourceOverlay(path: path, source: source),
               onto: lspOverlays(state: workspace, skipPath: path, acc: []),
             ),
             preloaded: library,
-          ).modules
-          let checked = check.checkModuleWithImports(
-            module: parsed.module,
-            functions: modules.importedFunctionsFor(
-              imports: parsed.module.imports,
-              fromPath: path,
-              loaded: lspLoaded,
-            ),
-            linearTypeNames: modules.importedLinearNamesFor(
-              imports: parsed.module.imports,
-              fromPath: path,
-              loaded: lspLoaded,
-            ),
-            subsets: modules.importedSubsetsFor(
-              imports: parsed.module.imports,
-              fromPath: path,
-              loaded: lspLoaded,
-            ),
-            externTypes: modules.importedExternTypesFor(
-              imports: parsed.module.imports,
-              fromPath: path,
-              loaded: lspLoaded,
-            ),
           )
-          let report = match checked.diagnostics {
+          let lspLoaded = graph.modules
+          let diagnostics = match graph.diagnostics {
+            [] => check.checkModuleWithImports(
+              module: parsed.module,
+              importDiags: modules.namedImportDiagnostics(imports: parsed.module.imports, fromPath: path, loaded: lspLoaded),
+              functions: modules.importedFunctionsFor(
+                imports: parsed.module.imports,
+                fromPath: path,
+                loaded: lspLoaded,
+              ),
+              linearTypeNames: modules.importedLinearNamesFor(
+                imports: parsed.module.imports,
+                fromPath: path,
+                loaded: lspLoaded,
+              ),
+              subsets: modules.importedSubsetsFor(
+                imports: parsed.module.imports,
+                fromPath: path,
+                loaded: lspLoaded,
+              ),
+              externTypes: modules.importedExternTypesFor(
+                imports: parsed.module.imports,
+                fromPath: path,
+                loaded: lspLoaded,
+              ),
+            ).diagnostics,
+            loadErrors => modules.importLoadDiagnostics(imports: parsed.module.imports, fromPath: path, messages: loadErrors),
+          }
+          let report = match diagnostics {
             [] => "",
-            _ => diag.renderAll(path: path, source: source, diags: checked.diagnostics),
+            _ => diag.renderAll(path: path, source: source, diags: diagnostics),
           }
           produce CheckReport(
             report: report,
             tokenCount: tokenCount,
             module: Some(parsed.module),
-            diagnostics: checked.diagnostics,
+            diagnostics: diagnostics,
             library: libraryOnly(loaded: lspLoaded),
           )
         },
