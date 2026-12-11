@@ -676,7 +676,8 @@ function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
     Err(_) => 0,
   }
   if (job.allowSplit == Yes && declCount >= 24) {
-    let prepared = check.prepareModuleCheckWithImports(
+    let prepared = check.prepareModuleCheckIn(
+      moduleIdentity: nominalOwner(path: loaded.path),
       module: loaded.module,
       importDiags: importDiags,
       functions: functions,
@@ -686,7 +687,8 @@ function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
     )
     return ModulePrepared(loaded: loaded, prepared: prepared)
   }
-  let checked = check.checkModuleWithImports(
+  let checked = check.checkModuleIn(
+    moduleIdentity: nominalOwner(path: loaded.path),
     module: loaded.module,
     importDiags: importDiags,
     functions: functions,
@@ -2518,6 +2520,17 @@ function collectProjections(decls: List<Decl>, all: List<Decl>, scope: NominalSc
       let next = match decl {
         DType(name: name, linear: linear, generics: generics, ctors: [CtorShape(name: _, fields: fields)], exported: _, span: _) =>
           list.prepend(item: shapeProjection(name: name, linear: linear, generics: generics, fields: fields, scope: scope), onto: acc),
+        // Other ADTs project only their constructor payload types, as
+        // metadata-only entries (no constructor, member, or field access), so
+        // importers can decide recursive comparability (§10.1).
+        DType(name: name, linear: linear, generics: generics, ctors: ctors, exported: _, span: _) =>
+          list.fold(over: ctors, from: acc, with: (entries: List<ImportedFunction>, ctor: Ctor) => match ctor {
+            CtorNullary(name: _) => entries,
+            CtorPayload(name: constructor, ty: payload) => list.prepend(item: variantProjection(typeName: name, linear: linear, generics: generics, constructor: constructor,
+              params: [LabeledValue(label: None, value: canonicalTypeExpr(te: payload, generics: generics, scope: scope))], scope: scope), onto: entries),
+            CtorShape(name: constructor, fields: fields) => list.prepend(item: variantProjection(typeName: name, linear: linear, generics: generics, constructor: constructor,
+              params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))), scope: scope), onto: entries),
+          }),
         // A single-constructor subset projects that constructor's fields,
         // exactly as a direct import of the parent type would.
         DTypeSubset(name: name, linear: linear, generics: generics, constructors: [constructor], parent: parent, exported: _, span: _) =>
@@ -2548,6 +2561,15 @@ function shapeProjection(name: String, linear: Bool, generics: List<String>, fie
     params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))),
     ret: TENamed(name: scope.owner + "::" + name, args: genericTypeArguments(names: generics), linear: linear),
     isConstructor: false, isShape: true, isValue: false, privateFields: privateCtorFieldNames(fields: fields),
+  )
+}
+
+function variantProjection(typeName: String, linear: Bool, generics: List<String>, constructor: String, params: List<LabeledValue<TypeExpr>>, scope: NominalScope): ImportedFunction {
+  return ImportedFunction(
+    moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: constructor, generics: generics,
+    params: params,
+    ret: TENamed(name: scope.owner + "::" + typeName, args: genericTypeArguments(names: generics), linear: linear),
+    isConstructor: false, isShape: false, isValue: false, privateFields: [],
   )
 }
 

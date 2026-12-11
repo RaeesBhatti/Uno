@@ -272,6 +272,11 @@ export function resumeManagedFineGrained<Model, EventError>(
   return void
 }
 
+/// The already-completed task for wire events that map to no UI event.
+async function noEvent<EventError>(): AsyncResult<void, EventError> {
+  return Ok(void)
+}
+
 function startManagedFineGrainedMode<Model, EventError>(
   root: String,
   state: Store<Model>,
@@ -299,7 +304,7 @@ function startManagedFineGrainedMode<Model, EventError>(
     shift: shift,
     meta: meta,
   ) {
-    None => Ok(void),
+    None => noEvent(),
     Some(event) => handle(event: event),
   }
   rawStartManagedFineGrained(

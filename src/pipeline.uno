@@ -3424,7 +3424,8 @@ function lspAnalyzeSource(
           )
           let lspLoaded = graph.modules
           let diagnostics = match graph.diagnostics {
-            [] => check.checkModuleWithImports(
+            [] => check.checkModuleIn(
+              moduleIdentity: modules.nominalOwner(path: path),
               module: parsed.module,
               importDiags: modules.namedImportDiagnostics(imports: parsed.module.imports, fromPath: path, loaded: lspLoaded),
               functions: modules.importedFunctionsFor(

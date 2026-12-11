@@ -214,7 +214,10 @@ function decodeListItems<T>(
       Ok(decoded) => match decodeListItems(
         rest: tail,
         using: using,
-        index: try index + 1,
+        index: try match index + 1 {
+          Ok(next) => Ok(next),
+          Err(_) => Err(DecodeError(path: "", message: "list index overflow")),
+        },
         depth: depth,
       ) {
         Err(error) => Err(error),
@@ -240,7 +243,10 @@ function encodeListItems<T>(
       Ok(encoded) => match encodeListItems(
         rest: tail,
         using: using,
-        index: try index + 1,
+        index: try match index + 1 {
+          Ok(next) => Ok(next),
+          Err(_) => Err(EncodeError(path: "", message: "list index overflow")),
+        },
         depth: depth,
       ) {
         Err(error) => Err(error),

@@ -282,10 +282,10 @@ export async function connect(
 
 /// Establish one PostgreSQL session on an application-owned reactor during
 /// startup, then return it as detached protocol state.
-function connectShared(
+async function connectShared(
   reactor: =Reactor,
   configuration: Config,
-): Result<=Client, PostgresError> {
+): AsyncResult<=Client, PostgresError> {
   let Config(
     host: host,
     port: port,
@@ -339,13 +339,13 @@ function detachShared(client: =Client): =SharedPoolOpenStep {
 /// growth is a Uno-level policy and can be layered without another runtime
 /// primitive; the initial implementation intentionally starts with one
 /// serialized PostgreSQL protocol stream.
-export function openSharedPool(
+export async function openSharedPool(
   reactor: =Reactor,
   configuration: Config,
-): =SharedPoolOpenStep {
-  return match connectShared(reactor: reactor, configuration: configuration) {
-    Err(error) => SharedPoolOpenFailed(error: error),
-    Ok(=client) => detachShared(client: client),
+): AsyncResult<=SharedPoolOpenStep, PostgresError> {
+  return match await connectShared(reactor: reactor, configuration: configuration) {
+    Err(error) => Ok(SharedPoolOpenFailed(error: error)),
+    Ok(=client) => Ok(detachShared(client: client)),
   }
 }
 

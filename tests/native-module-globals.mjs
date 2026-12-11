@@ -76,15 +76,11 @@ try {
   assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
   assert.match(rejected.stderr, /E0421.*module-level let.*linear type/);
   console.log("PASS linear module value rejected before native storage creation");
-  const unreadyOutput = join(scratch, "unready");
-  const builtUnready = spawnSync(compiler, ["build", "tests/build_programs/module_globals/unready.uno", "--target", "posix", "--out", unreadyOutput], { cwd: repository, env: environment, encoding: "utf8", timeout: 180_000 });
-  assert.ifError(builtUnready.error);
-  assert.equal(builtUnready.status, 0, builtUnready.stderr);
-  const unready = spawnSync(join(unreadyOutput, "unready"), [], { env: environment, encoding: "utf8", timeout: 20_000 });
+  const unready = spawnSync(compiler, ["check", "tests/build_programs/module_globals/unready.uno"], { cwd: repository, env: environment, encoding: "utf8", timeout: 20_000 });
   assert.ifError(unready.error);
-  assert.equal(unready.signal, "SIGABRT", unready.stderr);
-  assert.match(unready.stderr, /module value read before initialization: .*unready\.uno::later/);
-  console.log("PASS native uninitialized module value reports defining module and binding");
+  assert.equal(unready.status, 1, unready.stdout + unready.stderr);
+  assert.match(unready.stderr, /E0300.*module value `first` calls `observeLater`, which reads module value `later` before it is initialized/);
+  console.log("PASS module value read before initialization rejected at compile time");
   assert.deepEqual(failures, [], failures.join("\n"));
 } finally {
   await rm(scratch, { recursive: true, force: true });
