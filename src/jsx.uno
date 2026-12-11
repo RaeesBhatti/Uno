@@ -2,6 +2,8 @@
 // the ordinary Uno lexer sees characters such as `$` or Unicode prose.
 
 import "uno:string"
+import "uno:bytes" as bytes
+import { type Bytes } from "uno:bytes"
 import "file:./util.uno" as util
 import { type Pred, Yes, No } from "file:./util.uno"
 
@@ -25,7 +27,50 @@ type ExpandStep =
   | ExpandDone(result: ExpandResult)
   | ExpandContinue(pos: Int, segmentStart: Int, acc: String)
 
+function isAsciiAlphaByte(b: Int): Pred {
+  return if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { produce Yes } else { produce No }
+}
+
+function isAsciiAlnumByte(b: Int): Pred {
+  return if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { produce Yes } else { produce No }
+}
+
+function hasJsxCandidate(sourceBytes: Bytes, ltBytes: Bytes, from: Int): Pred {
+  return match bytes.indexOf(in: sourceBytes, needle: ltBytes, from: from) {
+    None => No,
+    Some(at) => {
+      let after = match bytes.readU8(of: sourceBytes, at: next(i: at)) {
+        Ok(b) => b,
+        Err(_) => -1,
+      }
+      let nextOk = if (after == 62 || isAsciiAlphaByte(b: after) == Yes) { produce Yes } else { produce No }
+      let prevOk = if (at == 0) {
+        produce Yes
+      } else {
+        let before = match bytes.readU8(of: sourceBytes, at: prev(i: at)) {
+          Ok(b) => b,
+          Err(_) => -1,
+        }
+        produce if (isAsciiAlnumByte(b: before) == Yes) { produce No } else { produce Yes }
+      }
+      produce if (nextOk == Yes && prevOk == Yes) {
+        produce Yes
+      } else {
+        produce hasJsxCandidate(sourceBytes: sourceBytes, ltBytes: ltBytes, from: next(i: at))
+      }
+    },
+  }
+}
+
 export function expand(source: String): ExpandResult {
+  if (!string.contains(of: source, substring: "<")) {
+    return Expanded(source: source)
+  }
+  let sourceBytes = bytes.fromUtf8(of: source)
+  let ltBytes = bytes.fromUtf8(of: "<")
+  if (hasJsxCandidate(sourceBytes: sourceBytes, ltBytes: ltBytes, from: 0) == No) {
+    return Expanded(source: source)
+  }
   return expandChunks(source: source, pos: 0, segmentStart: 0, acc: "")
 }
 

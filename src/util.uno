@@ -4,7 +4,6 @@ import "uno:string"
 import "uno:int"
 import { type ParseError } from "uno:int"
 import "uno:list"
-import { type Ordering, Less, Equal, Greater } from "uno:core"
 
 /// Domain yes/no (R-NO-PROP: functions must not return pure Bool).
 export type Pred =
@@ -31,74 +30,54 @@ export function charAt(s: String, i: Int): String {
 }
 
 export function isDigit(ch: String): Pred {
-  if (ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4"
-    || ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9") {
-    return Yes
-  } else {
-    return No
-  }
+  let b = string.firstUtf8Byte(of: ch)
+  return if (b >= 48 && b <= 57) { produce Yes } else { produce No }
 }
 
 export function isHex(ch: String): Pred {
-  if (isDigit(ch) == Yes) {
-    return Yes
-  } else if (ch == "a" || ch == "b" || ch == "c" || ch == "d" || ch == "e" || ch == "f"
-    || ch == "A" || ch == "B" || ch == "C" || ch == "D" || ch == "E" || ch == "F") {
-    return Yes
+  let b = string.firstUtf8Byte(of: ch)
+  return if ((b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)) {
+    produce Yes
   } else {
-    return No
-  }
-}
-
-function inRange(ch: String, lo: String, hi: String): Pred {
-  if (string.compare(left: ch, right: lo) != Less
-    && string.compare(left: ch, right: hi) != Greater) {
-    return Yes
-  } else {
-    return No
+    produce No
   }
 }
 
 export function isAlpha(ch: String): Pred {
-  if (inRange(ch: ch, lo: "a", hi: "z") == Yes) {
-    return Yes
-  } else if (inRange(ch: ch, lo: "A", hi: "Z") == Yes) {
-    return Yes
+  let b = string.firstUtf8Byte(of: ch)
+  return if ((b >= 97 && b <= 122) || (b >= 65 && b <= 90)) {
+    produce Yes
   } else {
-    return No
+    produce No
   }
 }
 
 export function isIdentStart(ch: String): Pred {
-  if (isAlpha(ch) == Yes) {
-    return Yes
-  } else if (ch == "_") {
-    return Yes
+  let b = string.firstUtf8Byte(of: ch)
+  return if ((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95) {
+    produce Yes
   } else {
-    return No
+    produce No
   }
 }
 
 export function isIdentContinue(ch: String): Pred {
-  if (isIdentStart(ch) == Yes) {
-    return Yes
-  } else if (isDigit(ch) == Yes) {
-    return Yes
+  let b = string.firstUtf8Byte(of: ch)
+  return if ((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95) {
+    produce Yes
   } else {
-    return No
+    produce No
   }
 }
 
 export function isWhitespace(ch: String): Pred {
-  if (ch == " " || ch == "\t") {
-    return Yes
-  } else {
-    return No
-  }
+  let b = string.firstUtf8Byte(of: ch)
+  return if (b == 32 || b == 9) { produce Yes } else { produce No }
 }
 
 export function isUpperIdent(name: String): Pred {
-  return inRange(ch: charAt(s: name, i: 0), lo: "A", hi: "Z")
+  let b = string.firstUtf8Byte(of: name)
+  return if (b >= 65 && b <= 90) { produce Yes } else { produce No }
 }
 
 export function startsWith(s: String, prefix: String): Pred {
@@ -114,35 +93,7 @@ export function startsWith(s: String, prefix: String): Pred {
 }
 
 export function contains(s: String, needle: String): Pred {
-  let n = string.length(of: s)
-  let m = string.length(of: needle)
-  if (m == 0) {
-    return Yes
-  } else if (m > n) {
-    return No
-  } else {
-    return containsAt(s: s, needle: needle, i: 0, limit: match n - m {
-      Ok(v) => v,
-      Err(_) => 0,
-    })
-  }
-}
-
-function containsAt(s: String, needle: String, i: Int, limit: Int): Pred {
-  let m = string.length(of: needle)
-  let end = match i + m { Ok(v) => v, Err(_) => i }
-  if (string.slice(of: s, from: i, to: end) == needle) {
-    return Yes
-  } else if (!(i < limit)) {
-    return No
-  } else {
-    return containsAt(
-      s: s,
-      needle: needle,
-      i: match i + 1 { Ok(v) => v, Err(_) => limit },
-      limit: limit,
-    )
-  }
+  return if (string.contains(of: s, substring: needle)) { produce Yes } else { produce No }
 }
 
 export function endsWith(s: String, suffix: String): Pred {

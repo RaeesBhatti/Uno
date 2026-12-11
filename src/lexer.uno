@@ -273,15 +273,18 @@ function inc(p: Int): Int {
 }
 
 function skipLine(source: String, pos: Int): Int {
-  let n = string.length(of: source)
+  return skipLineGo(source: source, pos: pos, n: string.length(of: source))
+}
+
+function skipLineGo(source: String, pos: Int, n: Int): Int {
   if (!(pos < n)) {
     return pos
-  } else if (util.charAt(s: source, i: pos) == "\n"
-    || (util.charAt(s: source, i: pos) == "\u{D}"
-      && util.charAt(s: source, i: inc(p: pos)) == "\n")) {
+  }
+  let ch = util.charAt(s: source, i: pos)
+  if (ch == "\n" || (ch == "\u{D}" && util.charAt(s: source, i: inc(p: pos)) == "\n")) {
     return pos
   } else {
-    return skipLine(source: source, pos: inc(p: pos))
+    return skipLineGo(source: source, pos: inc(p: pos), n: n)
   }
 }
 
@@ -375,6 +378,18 @@ function consumeIdentRun(source: String, pos: Int): Int {
   }
 }
 
+function scanIdentAlnum(source: String, pos: Int, n: Int): Int {
+  if (!(pos < n)) {
+    return pos
+  }
+  let b = string.firstUtf8Byte(of: util.charAt(s: source, i: pos))
+  if ((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)) {
+    return scanIdentAlnum(source: source, pos: inc(p: pos), n: n)
+  } else {
+    return pos
+  }
+}
+
 function lexIdent(
   source: String,
   start: Int,
@@ -384,28 +399,10 @@ function lexIdent(
   fuel: Int,
 ): LexStep {
   let n = string.length(of: source)
-  let ch = util.charAt(s: source, i: pos)
-  if ((pos < n) && util.isAlpha(ch) == Yes) {
-    return lexIdent(
-      source: source,
-      start: start,
-      pos: inc(p: pos),
-      tokens: tokens,
-      diags: diags,
-      fuel: fuel,
-    )
-  } else if ((pos < n) && util.isDigit(ch) == Yes) {
-    return lexIdent(
-      source: source,
-      start: start,
-      pos: inc(p: pos),
-      tokens: tokens,
-      diags: diags,
-      fuel: fuel,
-    )
-  } else if ((pos < n) && ch == "_") {
+  let endPos = scanIdentAlnum(source: source, pos: pos, n: n)
+  if (endPos < n && util.charAt(s: source, i: endPos) == "_") {
     // snake_case & friends: `_` is not an identifier character (host E0010).
-    let end = consumeIdentRun(source: source, pos: pos)
+    let end = consumeIdentRun(source: source, pos: endPos)
     let text = string.slice(of: source, from: start, to: end)
     let d = diag.errorHint(
       code: "E0010",
@@ -425,7 +422,7 @@ function lexIdent(
     // the boundary even though the branches above should make it unreachable:
     // a corrupted bootstrap compiler once mis-associated `pos < n && pred`,
     // emitted empty identifiers, and recursively re-entered at the same byte.
-    if (pos <= start) {
+    if (endPos <= start) {
       let d = diag.error(
         code: "E0001",
         span: diag.span(start: start, end: start),
@@ -436,7 +433,7 @@ function lexIdent(
         diagnostics: list.prepend(item: d, onto: diags),
       ))
     } else {
-      let name = string.slice(of: source, from: start, to: pos)
+      let name = string.slice(of: source, from: start, to: endPos)
       let kind = match token.isKeyword(name: name) {
         Some(k) => k,
         None => if (util.isUpperIdent(name: name) == Yes) {
@@ -445,10 +442,10 @@ function lexIdent(
           produce TkLower(name)
         },
       }
-      let tok = Token(kind: kind, span: diag.span(start: start, end: pos))
+      let tok = Token(kind: kind, span: diag.span(start: start, end: endPos))
       return continueLex(
         source: source,
-        pos: pos,
+        pos: endPos,
         tokens: list.prepend(item: tok, onto: tokens),
         diags: diags,
         fuel: fuel,
