@@ -5,6 +5,7 @@ import "uno:string"
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "posix:io"
+import "posix:clock" as hostClock
 import { Present, Missing } from "posix:fs"
 import "posix:env"
 import "posix:path" as hostPath
@@ -23,6 +24,9 @@ import {
   type ImportedFunction,
   type ImportedSubset,
   type ImportedExternType,
+  type PreparedModuleCheck,
+  type DeclCheckJob,
+  type DeclCheckResult,
   ImportedFunction,
   ImportedSubset,
   ImportedExternType,
@@ -92,10 +96,14 @@ type OverlayGraphTarget = OverlaySourceGraph | OverlayPosixGraph
 /// worker pthread without consulting a concurrently changing environment.
 type ModuleCheckJob = ModuleCheckJob(
   loaded: LoadedModule,
-  functions: List<ImportedFunction>,
-  linearTypeNames: List<String>,
-  subsets: List<ImportedSubset>,
-  externTypes: List<ImportedExternType>,
+  allModules: List<LoadedModule>,
+  allowSplit: Pred,
+  cacheFile: Option<String>,
+)
+
+export type ModuleMerkleKey = ModuleMerkleKey(
+  path: String,
+  key: String,
 )
 
 type ModuleGraphError = ModuleGraphError(message: String)
@@ -103,6 +111,20 @@ type ModuleGraphError = ModuleGraphError(message: String)
 type ModuleCheckOutcome =
   | ModuleChecked
   | ModuleRejected(report: String)
+  | ModulePrepared(loaded: LoadedModule, prepared: PreparedModuleCheck)
+
+type ParseModuleJob = ParseModuleJob(path: String, overlays: List<SourceOverlay>)
+
+type ParsedModuleEntry = ParsedModuleEntry(
+  path: String,
+  source: String,
+  module: Module,
+  deps: List<String>,
+)
+
+type ParseModuleOutcome =
+  | ParseModuleReady(entry: ParsedModuleEntry)
+  | ParseModuleFallback
 
 /// Compiler-private finite batch. `run` is synchronous: jobs and operation
 /// remain borrowed until every pthread has joined, and the returned list has
@@ -114,6 +136,20 @@ extern "rt:compiler/module_check" {
     operation: (job: ModuleCheckJob) => ModuleCheckOutcome,
     lanes: Int,
   ): Result<List<ModuleCheckOutcome>, Int>
+  function run as runDeclCheckBatch(
+    jobs: List<DeclCheckJob>,
+    operation: (job: DeclCheckJob) => DeclCheckResult,
+    lanes: Int,
+  ): Result<List<DeclCheckResult>, Int>
+  function run as runParseBatch(
+    jobs: List<ParseModuleJob>,
+    operation: (job: ParseModuleJob) => ParseModuleOutcome,
+    lanes: Int,
+  ): Result<List<ParseModuleOutcome>, Int>
+  function fastHash as compilerFastHash(text: String): String
+  function fileStamp as compilerFileStamp(path: String): String
+  function ensureDir as compilerEnsureDir(path: String): Int
+  function writeFileAtomic as compilerWriteFileAtomic(path: String, contents: String): Int
 }
 
 // The compiler owns one validated library identity for its whole invocation,
@@ -375,16 +411,24 @@ function webPortablePath(encoded: Bytes, at: Int, component: String, acc: String
 
 /// Load graph with structural check on every module (for `check` CLI).
 export function loadGraph(entryPath: String): LoadResult {
-  return checkLoadedGraphIfClean(
-    entryPath: entryPath,
-    loaded: loadGo(
-      path: entryPath,
-      visiting: [],
-      loaded: [],
-      diags: [],
-      overlays: [],
-    ),
+  let tLoad = timingNowMs()
+  let preloaded = preloadModulesParallel(roots: [entryPath], overlays: [])
+  let loaded = loadGoCached(
+    path: entryPath,
+    visiting: [],
+    loaded: [],
+    diags: [],
+    overlays: [],
+    preloaded: preloaded,
   )
+  timingReport(label: "load_lex_parse", startedMs: tLoad)
+  let tCheck = timingNowMs()
+  let checked = checkLoadedGraphIfClean(
+    entryPath: entryPath,
+    loaded: loaded,
+  )
+  timingReport(label: "check_modules", startedMs: tCheck)
+  return checked
 }
 
 function checkLoadedGraphIfClean(entryPath: String, loaded: LoadResult): LoadResult {
@@ -395,111 +439,272 @@ function checkLoadedGraphIfClean(entryPath: String, loaded: LoadResult): LoadRes
   }
 }
 
-function checkLoadedGraph(entryPath: String, loaded: LoadResult): LoadResult {
-  return match moduleCheckJobs(entryPath: entryPath, pending: loaded.modules, allModules: loaded.modules, acc: []) {
-    Err(error) => LoadResult(modules: loaded.modules, diagnostics: list.append(item: "error[E0502]: " + error.message, onto: loaded.diagnostics)),
-    Ok(jobs) => {
-  let count = match list.length(of: jobs) {
-    Ok(value) => value,
-    Err(_) => panic("module check job count overflow"),
+function webImplementationKeyTag(impl: WebImplementation): String {
+  return match impl {
+    SourceImplementation => "src",
+    CanonicalRuntime(path: p) => "canon:" + p,
+    OptimizedWebRuntime(path: p) => "opt:" + p,
   }
-  if (count < 2) {
-    produce LoadResult(
-      modules: loaded.modules,
-      diagnostics: appendModuleCheckDiagnostics(
-        outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
-        diagnostics: loaded.diagnostics,
-      ),
-    )
-  }
-  produce match availableProcessors(unused: 0) {
-    // The native boundary has already logged the actionable POSIX failure.
-    // Checking remains correct with one caller lane when optional capacity is
-    // unavailable.
-    Err(_) => LoadResult(
-      modules: loaded.modules,
-      diagnostics: appendModuleCheckDiagnostics(
-        outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
-        diagnostics: loaded.diagnostics,
-      ),
-    ),
-    Ok(processors) => {
-      let moduleLanes = if (processors < count) { produce processors } else { produce count }
-      if (moduleLanes < 2) {
-        produce LoadResult(
-          modules: loaded.modules,
-          diagnostics: appendModuleCheckDiagnostics(
-            outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
-            diagnostics: loaded.diagnostics,
-          ),
-        )
-      } else {
-        produce match run(
-          jobs: jobs,
-          operation: checkModuleJob,
-          lanes: moduleLanes,
-        ) {
-          Err(_) => LoadResult(
-            modules: loaded.modules,
-            diagnostics: appendModuleCheckDiagnostics(
-              outcomes: checkModuleJobsSequential(jobs: jobs, acc: []),
-              diagnostics: loaded.diagnostics,
-            ),
-          ),
-          Ok(outcomes) => LoadResult(
-            modules: loaded.modules,
-            diagnostics: appendModuleCheckDiagnostics(
-              outcomes: outcomes,
-              diagnostics: loaded.diagnostics,
-            ),
-          ),
-        }
-      }
-    },
-  }
+}
+
+export function lookupMerkleKey(keys: List<ModuleMerkleKey>, path: String): String {
+  return match keys {
+    [] => "",
+    [entry, ...rest] => if (entry.path == path) {
+      produce entry.key
+    } else {
+      produce lookupMerkleKey(keys: rest, path: path)
     },
   }
 }
 
-function moduleCheckJobs(entryPath: String, pending: List<LoadedModule>, allModules: List<LoadedModule>, acc: List<ModuleCheckJob>): Result<List<ModuleCheckJob>, ModuleGraphError> {
+function importMerkleLines(
+  imports: List<Import>,
+  fromPath: String,
+  keys: List<ModuleMerkleKey>,
+  acc: String,
+): String {
+  return match imports {
+    [] => acc,
+    [imp, ...rest] => {
+      let rawPath = importPath(imp: imp)
+      let line = match importedSourcePath(importPath: rawPath, fromPath: fromPath) {
+        None => rawPath + "=builtin\n",
+        Some(resolved) => resolved + "=" + lookupMerkleKey(keys: keys, path: resolved) + "\n",
+      }
+      produce importMerkleLines(imports: rest, fromPath: fromPath, keys: keys, acc: acc + line)
+    },
+  }
+}
+
+export function computeModuleMerkleKeys(
+  mods: List<LoadedModule>,
+  salt: String,
+): List<ModuleMerkleKey> {
+  return computeModuleMerkleKeysGo(mods: mods, salt: salt, acc: [])
+}
+
+function computeModuleMerkleKeysGo(
+  mods: List<LoadedModule>,
+  salt: String,
+  acc: List<ModuleMerkleKey>,
+): List<ModuleMerkleKey> {
+  return match mods {
+    [] => acc,
+    [m, ...rest] => {
+      let deps = importMerkleLines(imports: m.module.imports, fromPath: m.path, keys: acc, acc: "")
+      let material = "uno-merkle-v1\n" + salt + "\n" + m.path + "\n"
+        + webImplementationKeyTag(impl: m.webImplementation) + "\n"
+        + deps + "---\n" + m.source
+      let key = compilerFastHash(text: material)
+      produce computeModuleMerkleKeysGo(
+        mods: rest,
+        salt: salt,
+        acc: list.prepend(item: ModuleMerkleKey(path: m.path, key: key), onto: acc),
+      )
+    },
+  }
+}
+
+export function compilerBinaryStamp(): String {
+  return match hostPath.executablePath() {
+    Err(_) => "",
+    Ok(exe) => compilerFileStamp(path: hostPath.display(path: exe)),
+  }
+}
+
+export function compilerCacheBaseDir(): Option<String> {
+  return match env.get(name: "XDG_CACHE_HOME") {
+    Some(base) => if (util.startsWith(s: base, prefix: "/") == Yes) {
+      produce Some(base + "/uno")
+    } else {
+      produce None
+    },
+    None => match env.get(name: "HOME") {
+      Some(home) => if (util.startsWith(s: home, prefix: "/") == Yes) {
+        produce Some(home + "/.cache/uno")
+      } else {
+        produce None
+      },
+      None => None,
+    },
+  }
+}
+
+function resolveCheckCacheDir(stamp: String): Option<String> {
+  if (stamp == "") {
+    return None
+  }
+  return match env.get(name: "UNO_NO_CHECK_CACHE") {
+    Some("1") => None,
+    _ => match compilerCacheBaseDir() {
+      None => None,
+      Some(base) => {
+        let dir = base + "/check-v1"
+        produce if (compilerEnsureDir(path: dir) == 0) {
+          produce Some(dir)
+        } else {
+          produce None
+        }
+      },
+    },
+  }
+}
+
+function checkLoadedGraph(entryPath: String, loaded: LoadResult): LoadResult {
+  let processors = match availableProcessors(unused: 0) {
+    // The native boundary has already logged the actionable POSIX failure.
+    // Checking remains correct with one caller lane when optional capacity is
+    // unavailable.
+    Err(_) => 1,
+    Ok(p) => p,
+  }
+  let stamp = compilerBinaryStamp()
+  let cacheDir = resolveCheckCacheDir(stamp: stamp)
+  let merkleKeys = match cacheDir {
+    None => [],
+    Some(_) => computeModuleMerkleKeys(mods: loaded.modules, salt: stamp),
+  }
+  return match moduleCheckJobsReversed(
+    entryPath: entryPath,
+    pending: loaded.modules,
+    allModules: loaded.modules,
+    allowSplit: No,
+    cacheDir: cacheDir,
+    merkleKeys: merkleKeys,
+    acc: [],
+  ) {
+    Err(error) => LoadResult(modules: loaded.modules, diagnostics: list.append(item: "error[E0502]: " + error.message, onto: loaded.diagnostics)),
+    Ok(jobsReversed) => {
+      let count = match list.length(of: jobsReversed) {
+        Ok(value) => value,
+        Err(_) => panic("module check job count overflow"),
+      }
+      if (count == 0) {
+        produce loaded
+      }
+      let moduleLanes = if (processors < count) { produce processors } else { produce count }
+      let phase1OutcomesReversed = if (moduleLanes < 2) {
+        produce checkModuleJobsSequential(jobs: jobsReversed, acc: [])
+      } else {
+        produce match run(
+          jobs: jobsReversed,
+          operation: checkModuleJob,
+          lanes: moduleLanes,
+        ) {
+          Err(_) => checkModuleJobsSequential(jobs: jobsReversed, acc: []),
+          Ok(outcomes) => outcomes,
+        }
+      }
+      let finalOutcomes = list.reverse(of: phase1OutcomesReversed)
+      produce LoadResult(
+        modules: loaded.modules,
+        diagnostics: appendModuleCheckDiagnostics(
+          outcomes: finalOutcomes,
+          diagnostics: loaded.diagnostics,
+        ),
+      )
+    },
+  }
+}
+
+function moduleCheckJobsReversed(
+  entryPath: String,
+  pending: List<LoadedModule>,
+  allModules: List<LoadedModule>,
+  allowSplit: Pred,
+  cacheDir: Option<String>,
+  merkleKeys: List<ModuleMerkleKey>,
+  acc: List<ModuleCheckJob>,
+): Result<List<ModuleCheckJob>, ModuleGraphError> {
   return match pending {
     [] => Ok(acc),
     [loaded, ...rest] => {
       let shouldCheck = loaded.path == entryPath || match loaded.webImplementation { CanonicalRuntime(_) => false, SourceImplementation | OptimizedWebRuntime(_) => true }
       let next = if (shouldCheck) {
         try requireCapturedImports(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules)
-        produce list.append(item: ModuleCheckJob(
-          loaded: loaded,
-          functions: importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules),
-          linearTypeNames: importedLinearNamesFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules),
-          subsets: importedSubsetsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules),
-          externTypes: importedExternTypesFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allModules),
-        ), onto: acc)
+        let cachePath = match cacheDir {
+          None => None,
+          Some(dir) => {
+            let key = lookupMerkleKey(keys: merkleKeys, path: loaded.path)
+            produce if (key == "") { produce None } else { produce Some(dir + "/" + key + ".ok") }
+          },
+        }
+        let hit = match cachePath {
+          None => No,
+          Some(file) => match hostFs.presence(file: file) {
+            Ok(Present) => Yes,
+            Ok(Missing) | Err(_) => No,
+          },
+        }
+        produce if (hit == Yes) {
+          produce acc
+        } else {
+          produce list.prepend(item: ModuleCheckJob(
+            loaded: loaded,
+            allModules: allModules,
+            allowSplit: allowSplit,
+            cacheFile: cachePath,
+          ), onto: acc)
+        }
       } else { produce acc }
-      produce moduleCheckJobs(entryPath: entryPath, pending: rest, allModules: allModules, acc: next)
+      produce moduleCheckJobsReversed(
+        entryPath: entryPath,
+        pending: rest,
+        allModules: allModules,
+        allowSplit: allowSplit,
+        cacheDir: cacheDir,
+        merkleKeys: merkleKeys,
+        acc: next,
+      )
     },
   }
 }
 
-
 function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
+  let loaded = job.loaded
+  let functions = importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
+  let linearTypeNames = importedLinearNamesFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
+  let subsets = importedSubsetsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
+  let externTypes = importedExternTypesFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
+  let declCount = match list.length(of: loaded.module.decls) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  if (job.allowSplit == Yes && declCount >= 24) {
+    let prepared = check.prepareModuleCheckWithImports(
+      module: loaded.module,
+      functions: functions,
+      linearTypeNames: linearTypeNames,
+      subsets: subsets,
+      externTypes: externTypes,
+    )
+    return ModulePrepared(loaded: loaded, prepared: prepared)
+  }
   let checked = check.checkModuleWithImports(
-    module: job.loaded.module,
-    functions: job.functions,
-    linearTypeNames: job.linearTypeNames,
-    subsets: job.subsets,
-    externTypes: job.externTypes,
+    module: loaded.module,
+    functions: functions,
+    linearTypeNames: linearTypeNames,
+    subsets: subsets,
+    externTypes: externTypes,
   )
   return if (match list.length(of: checked.diagnostics) {
     Ok(value) => value > 0,
     Err(_) => panic("module check diagnostic count overflow"),
   }) {
     produce ModuleRejected(report: diag.renderAll(
-      path: job.loaded.path,
-      source: job.loaded.source,
+      path: loaded.path,
+      source: loaded.source,
       diags: checked.diagnostics,
     ))
   } else {
+    match job.cacheFile {
+      None => void,
+      Some(file) => match compilerWriteFileAtomic(path: file, contents: "ok\n") {
+        0 => void,
+        _ => void,
+      },
+    }
     produce ModuleChecked
   }
 }
@@ -509,11 +714,102 @@ function checkModuleJobsSequential(
   acc: List<ModuleCheckOutcome>,
 ): List<ModuleCheckOutcome> {
   return match jobs {
-    [] => acc,
+    [] => list.reverse(of: acc),
     [job, ...rest] => checkModuleJobsSequential(
       jobs: rest,
-      acc: list.append(item: checkModuleJob(job: job), onto: acc),
+      acc: list.prepend(item: checkModuleJob(job: job), onto: acc),
     ),
+  }
+}
+
+function collectPreparedDeclJobsReversed(
+  outcomes: List<ModuleCheckOutcome>,
+  acc: List<DeclCheckJob>,
+): List<DeclCheckJob> {
+  return match outcomes {
+    [] => acc,
+    [outcome, ...rest] => collectPreparedDeclJobsReversed(
+      outcomes: rest,
+      acc: match outcome {
+        ModulePrepared(loaded: _, prepared: prepared) => check.appendPreparedDeclJobs(prepared: prepared, acc: acc),
+        ModuleChecked | ModuleRejected(report: _) => acc,
+      },
+    ),
+  }
+}
+
+function runDeclCheckJobsSequential(
+  jobs: List<DeclCheckJob>,
+  acc: List<DeclCheckResult>,
+): List<DeclCheckResult> {
+  return match jobs {
+    [] => list.reverse(of: acc),
+    [job, ...rest] => runDeclCheckJobsSequential(
+      jobs: rest,
+      acc: list.prepend(item: check.runDeclCheckJob(job: job), onto: acc),
+    ),
+  }
+}
+
+type SplitDeclResults = SplitDeclResults(
+  taken: List<DeclCheckResult>,
+  remaining: List<DeclCheckResult>,
+)
+
+function takeDeclResults(
+  xs: List<DeclCheckResult>,
+  n: Int,
+  acc: List<DeclCheckResult>,
+): SplitDeclResults {
+  if (n <= 0) {
+    return SplitDeclResults(taken: list.reverse(of: acc), remaining: xs)
+  }
+  return match xs {
+    [] => SplitDeclResults(taken: list.reverse(of: acc), remaining: []),
+    [x, ...rest] => takeDeclResults(
+      xs: rest,
+      n: match n - 1 { Ok(v) => v, Err(_) => 0 },
+      acc: list.prepend(item: x, onto: acc),
+    ),
+  }
+}
+
+function finishPreparedOutcomes(
+  outcomes: List<ModuleCheckOutcome>,
+  declResults: List<DeclCheckResult>,
+  acc: List<ModuleCheckOutcome>,
+): List<ModuleCheckOutcome> {
+  return match outcomes {
+    [] => list.reverse(of: acc),
+    [outcome, ...rest] => match outcome {
+      ModulePrepared(loaded: loaded, prepared: prepared) => {
+        let count = check.preparedModuleDeclCount(prepared: prepared)
+        let SplitDeclResults(mine, remaining) = takeDeclResults(xs: declResults, n: count, acc: [])
+        let checked = check.finishPreparedModuleCheck(prepared: prepared, results: mine)
+        let finished = if (match list.length(of: checked.diagnostics) {
+          Ok(value) => value > 0,
+          Err(_) => panic("module check diagnostic count overflow"),
+        }) {
+          produce ModuleRejected(report: diag.renderAll(
+            path: loaded.path,
+            source: loaded.source,
+            diags: checked.diagnostics,
+          ))
+        } else {
+          produce ModuleChecked
+        }
+        produce finishPreparedOutcomes(
+          outcomes: rest,
+          declResults: remaining,
+          acc: list.prepend(item: finished, onto: acc),
+        )
+      },
+      _ => finishPreparedOutcomes(
+        outcomes: rest,
+        declResults: declResults,
+        acc: list.prepend(item: outcome, onto: acc),
+      ),
+    },
   }
 }
 
@@ -528,6 +824,7 @@ function appendModuleCheckDiagnostics(
       diagnostics: match outcome {
         ModuleChecked => diagnostics,
         ModuleRejected(report) => list.append(item: report, onto: diagnostics),
+        ModulePrepared(loaded: _, prepared: _) => panic("unresolved prepared module outcome"),
       },
     ),
   }
@@ -634,6 +931,31 @@ export function loadImportGraphWithOverlays(
   }
 }
 
+function timingNowMs(): Int {
+  return match env.get(name: "UNO_TIMING") {
+    Some("1") => match hostClock.monotonicMilliseconds(unused: 0) {
+      Ok(ms) => ms,
+      Err(_) => 0,
+    },
+    _ => 0,
+  }
+}
+
+function timingReport(label: String, startedMs: Int): void {
+  return match env.get(name: "UNO_TIMING") {
+    Some("1") => {
+      let ended = match hostClock.monotonicMilliseconds(unused: 0) {
+        Ok(ms) => ms,
+        Err(_) => startedMs,
+      }
+      let elapsed = match ended - startedMs { Ok(v) => v, Err(_) => 0 }
+      io.eprint(message: "[uno:timing] " + label + "=" + util.intToString(n: elapsed) + "ms")
+      produce void
+    },
+    _ => void,
+  }
+}
+
 function loadCheckedGraphWithOverlays(
   entryPath: String,
   overlays: List<SourceOverlay>,
@@ -642,24 +964,36 @@ function loadCheckedGraphWithOverlays(
   return match prepareOverlays(overlays: overlays, seen: [], acc: []) {
     OverlaysRejected(message) => LoadResult(modules: [], diagnostics: [message]),
     OverlaysPrepared(normalizedOverlays) => {
-        let program = loadGo(
+        let tLoad = timingNowMs()
+        let preloadRoots = match target {
+          OverlaySourceGraph => [entryPath],
+          OverlayPosixGraph => [entryPath, libraryPath(relative: "std/posix/startup.uno")],
+        }
+        let preloaded = preloadModulesParallel(roots: preloadRoots, overlays: normalizedOverlays)
+        let program = loadGoCached(
           path: entryPath,
           visiting: [],
           loaded: [],
           diags: [],
           overlays: normalizedOverlays,
+          preloaded: preloaded,
         )
         let targetGraph = match target {
           OverlaySourceGraph => program,
-          OverlayPosixGraph => loadGo(
+          OverlayPosixGraph => loadGoCached(
             path: libraryPath(relative: "std/posix/startup.uno"),
             visiting: [],
             loaded: program.modules,
             diags: program.diagnostics,
             overlays: normalizedOverlays,
+            preloaded: preloaded,
           ),
         }
-        produce checkLoadedGraphIfClean(entryPath: entryPath, loaded: targetGraph)
+        timingReport(label: "load_lex_parse", startedMs: tLoad)
+        let tCheck = timingNowMs()
+        let checked = checkLoadedGraphIfClean(entryPath: entryPath, loaded: targetGraph)
+        timingReport(label: "check_modules", startedMs: tCheck)
+        produce checked
     },
   }
 }
@@ -728,12 +1062,174 @@ export function loadGraphForPosixEmitChecked(entryPath: String): LoadResult {
   )
 }
 
+function parseModuleJob(job: ParseModuleJob): ParseModuleOutcome {
+  let overlayPath = if (job.overlays == []) {
+    produce job.path
+  } else {
+    produce match canonicalRootPath(path: job.path) {
+      Ok(normalized) => normalized,
+      Err(_) => job.path,
+    }
+  }
+  let read = match sourceOverlayNamed(overlays: job.overlays, path: overlayPath) {
+    None => hostFs.readText(file: job.path, maximumBytes: 16777216),
+    Some(overlay) => Ok(overlay.source),
+  }
+  return match read {
+    Err(_) => ParseModuleFallback,
+    Ok(source) => {
+      let lexed = lexer.lex(source: source)
+      produce match lexed.diagnostics {
+        [_, ..._] => ParseModuleFallback,
+        [] => {
+          let parsed = parser.parse(tokens: lexed.tokens)
+          produce match parsed.diagnostics {
+            [_, ..._] => ParseModuleFallback,
+            [] => ParseModuleReady(entry: ParsedModuleEntry(
+              path: job.path,
+              source: source,
+              module: parsed.module,
+              deps: fileDeps(imports: parsed.module.imports, fromPath: job.path),
+            )),
+          }
+        },
+      }
+    },
+  }
+}
+
+function stringInSeen(path: String, seen: List<String>): Pred {
+  return match seen {
+    [] => No,
+    [item, ...rest] => if (item == path) { produce Yes } else { produce stringInSeen(path: path, seen: rest) },
+  }
+}
+
+type WaveNext = WaveNext(frontier: List<String>, seen: List<String>)
+
+function collectUnseenPaths(paths: List<String>, seen: List<String>, frontier: List<String>): WaveNext {
+  return match paths {
+    [] => WaveNext(frontier: frontier, seen: seen),
+    [path, ...rest] => if (stringInSeen(path: path, seen: seen) == Yes) {
+      produce collectUnseenPaths(paths: rest, seen: seen, frontier: frontier)
+    } else {
+      produce collectUnseenPaths(
+        paths: rest,
+        seen: list.prepend(item: path, onto: seen),
+        frontier: list.prepend(item: path, onto: frontier),
+      )
+    },
+  }
+}
+
+type WaveFold = WaveFold(cache: List<ParsedModuleEntry>, frontier: List<String>, seen: List<String>)
+
+function collectWaveOutcomes(
+  outcomes: List<ParseModuleOutcome>,
+  cache: List<ParsedModuleEntry>,
+  frontier: List<String>,
+  seen: List<String>,
+): WaveFold {
+  return match outcomes {
+    [] => WaveFold(cache: cache, frontier: frontier, seen: seen),
+    [outcome, ...rest] => match outcome {
+      ParseModuleFallback => collectWaveOutcomes(outcomes: rest, cache: cache, frontier: frontier, seen: seen),
+      ParseModuleReady(entry) => {
+        let added = collectUnseenPaths(paths: entry.deps, seen: seen, frontier: frontier)
+        produce collectWaveOutcomes(
+          outcomes: rest,
+          cache: list.prepend(item: entry, onto: cache),
+          frontier: added.frontier,
+          seen: added.seen,
+        )
+      },
+    },
+  }
+}
+
+function parseModuleJobsSequential(jobs: List<ParseModuleJob>, acc: List<ParseModuleOutcome>): List<ParseModuleOutcome> {
+  return match jobs {
+    [] => acc,
+    [job, ...rest] => parseModuleJobsSequential(
+      jobs: rest,
+      acc: list.prepend(item: parseModuleJob(job: job), onto: acc),
+    ),
+  }
+}
+
+function preloadWaves(
+  frontier: List<String>,
+  seen: List<String>,
+  cache: List<ParsedModuleEntry>,
+  overlays: List<SourceOverlay>,
+  processors: Int,
+): List<ParsedModuleEntry> {
+  return match frontier {
+    [] => cache,
+    _ => {
+      let jobs = list.map(over: frontier, transform: (p: String) => ParseModuleJob(path: p, overlays: overlays))
+      let count = match list.length(of: jobs) { Ok(v) => v, Err(_) => 0 }
+      let lanes = if (processors < count) { produce processors } else { produce count }
+      let outcomes = if (lanes < 2) {
+        produce parseModuleJobsSequential(jobs: jobs, acc: [])
+      } else {
+        produce match runParseBatch(jobs: jobs, operation: parseModuleJob, lanes: lanes) {
+          Ok(values) => values,
+          Err(_) => parseModuleJobsSequential(jobs: jobs, acc: []),
+        }
+      }
+      let next = collectWaveOutcomes(outcomes: outcomes, cache: cache, frontier: [], seen: seen)
+      produce preloadWaves(
+        frontier: next.frontier,
+        seen: next.seen,
+        cache: next.cache,
+        overlays: overlays,
+        processors: processors,
+      )
+    },
+  }
+}
+
+function preloadModulesParallel(roots: List<String>, overlays: List<SourceOverlay>): List<ParsedModuleEntry> {
+  let processors = match availableProcessors(unused: 0) {
+    Ok(n) => n,
+    Err(_) => 1,
+  }
+  if (processors < 2) {
+    return []
+  }
+  let initial = collectUnseenPaths(paths: roots, seen: [], frontier: [])
+  return preloadWaves(frontier: initial.frontier, seen: initial.seen, cache: [], overlays: overlays, processors: processors)
+}
+
+function lookupPreloadedModule(preloaded: List<ParsedModuleEntry>, path: String): Option<ParsedModuleEntry> {
+  return match preloaded {
+    [] => None,
+    [entry, ...rest] => if (entry.path == path) {
+      produce Some(entry)
+    } else {
+      produce lookupPreloadedModule(preloaded: rest, path: path)
+    },
+  }
+}
+
 function loadGo(
   path: String,
   visiting: List<String>,
   loaded: List<LoadedModule>,
   diags: List<String>,
   overlays: List<SourceOverlay>,
+): LoadResult {
+  return loadGoCached(path: path, visiting: visiting, loaded: loaded, diags: diags, overlays: overlays, preloaded: [])
+}
+
+function loadGoCached(
+  path: String,
+  visiting: List<String>,
+  loaded: List<LoadedModule>,
+  diags: List<String>,
+  overlays: List<SourceOverlay>,
+  preloaded: List<ParsedModuleEntry>,
 ): LoadResult {
   return if (overlays == []) {
     produce loadGoAtPath(
@@ -743,6 +1239,7 @@ function loadGo(
       loaded: loaded,
       diags: diags,
       overlays: overlays,
+      preloaded: preloaded,
     )
   } else {
     produce match canonicalRootPath(path: path) {
@@ -760,8 +1257,70 @@ function loadGo(
         loaded: loaded,
         diags: diags,
         overlays: overlays,
+        preloaded: preloaded,
       ),
     }
+  }
+}
+
+function finishLoadedModule(
+  path: String,
+  source: String,
+  module: Module,
+  deps: List<String>,
+  visiting: List<String>,
+  loaded: List<LoadedModule>,
+  diags: List<String>,
+  overlays: List<SourceOverlay>,
+  preloaded: List<ParsedModuleEntry>,
+): LoadResult {
+  let afterDeps = loadDeps(
+    deps: deps,
+    visiting: list.prepend(item: path, onto: visiting),
+    loaded: loaded,
+    diags: diags,
+    overlays: overlays,
+    preloaded: preloaded,
+  )
+  let nDecls = match list.length(of: module.decls) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+  let nSrc = string.length(of: source)
+  // Non-empty source with zero decls: usually a frontend/runtime bug
+  // (e.g. gen2 lex corrupting the source buffer). Still load the module
+  // so emit diagnostics can report path, but attach a loud error.
+  let diags2 = if (nSrc > 20 && nDecls == 0) {
+    produce list.append(
+      item: path + ": error: parse produced 0 decls for non-empty source (len="
+        + util.intToString(n: nSrc) + ")",
+      onto: afterDeps.diagnostics,
+    )
+  } else {
+    produce afterDeps.diagnostics
+  }
+  let placement = check.proofFileDiagnostics(path: path, module: module)
+  let diags3 = match placement {
+    [] => diags2,
+    _ => list.append(
+      item: diag.renderAll(path: path, source: source, diags: placement),
+      onto: diags2,
+    ),
+  }
+  return match selectWebImplementation(path: path) {
+    Err(error) => LoadResult(modules: afterDeps.modules, diagnostics: list.append(item: "error: web implementation selection for `" + path + "`: " + error.message, onto: diags3)),
+    Ok(implementation) => LoadResult(
+      modules: list.append(
+        item: LoadedModule(
+          path: path,
+          source: source,
+          module: module,
+          webImplementation: implementation,
+        ),
+        onto: afterDeps.modules,
+      ),
+      diagnostics: diags3,
+    ),
   }
 }
 
@@ -772,6 +1331,7 @@ function loadGoAtPath(
   loaded: List<LoadedModule>,
   diags: List<String>,
   overlays: List<SourceOverlay>,
+  preloaded: List<ParsedModuleEntry>,
 ): LoadResult {
   if (alreadyLoaded(path: path, loaded: loaded) == Yes) {
     return LoadResult(modules: loaded, diagnostics: diags)
@@ -784,6 +1344,19 @@ function loadGoAtPath(
       ),
     )
   } else {
+    return match lookupPreloadedModule(preloaded: preloaded, path: path) {
+      Some(entry) => finishLoadedModule(
+        path: path,
+        source: entry.source,
+        module: entry.module,
+        deps: entry.deps,
+        visiting: visiting,
+        loaded: loaded,
+        diags: diags,
+        overlays: overlays,
+        preloaded: preloaded,
+      ),
+      None => {
     // An exact normalized editor overlay owns this source boundary. Once
     // selected, lexical/parser errors are returned below and never fall back
     // to reading a stale disk version.
@@ -791,7 +1364,7 @@ function loadGoAtPath(
       None => hostFs.readText(file: path, maximumBytes: 16777216),
       Some(overlay) => Ok(overlay.source),
     }
-    return match read {
+    produce match read {
       Err(e) => LoadResult(
         modules: loaded,
         diagnostics: list.append(
@@ -844,61 +1417,25 @@ function loadGoAtPath(
               diagnostics: list.append(item: report, onto: diags),
             )
           } else {
-            // Resolve dependencies before publishing the importer so the
-            // finished graph remains deterministic post-order input to checks.
             let deps = fileDeps(
               imports: parsed.module.imports,
               fromPath: path,
             )
-            // Load file: deps first (post-order).
-            let afterDeps = loadDeps(
-              deps: deps,
-              visiting: list.prepend(item: path, onto: visiting),
-              loaded: loaded,
-              diags: diags,
-              overlays: overlays,
-            )
-            let nDecls = match list.length(of: parsed.module.decls) {
-              Ok(v) => v,
-              Err(_) => 0,
-            }
-            let nSrc = string.length(of: source)
-            // Non-empty source with zero decls: usually a frontend/runtime bug
-            // (e.g. gen2 lex corrupting the source buffer). Still load the module
-            // so emit diagnostics can report path, but attach a loud error.
-            let diags2 = if (nSrc > 20 && nDecls == 0) {
-              produce list.append(
-                item: path + ": error: parse produced 0 decls for non-empty source (len="
-                  + util.intToString(n: nSrc) + ")",
-                onto: afterDeps.diagnostics,
-              )
-            } else {
-              produce afterDeps.diagnostics
-            }
-            let placement = check.proofFileDiagnostics(path: path, module: parsed.module)
-            let diags3 = match placement {
-              [] => diags2,
-              _ => list.append(
-                item: diag.renderAll(path: path, source: source, diags: placement),
-                onto: diags2,
-              ),
-            }
-            produce match selectWebImplementation(path: path) {
-              Err(error) => LoadResult(modules: afterDeps.modules, diagnostics: list.append(item: "error: web implementation selection for `" + path + "`: " + error.message, onto: diags3)),
-              Ok(implementation) => {
-            let lm = LoadedModule(
+            produce finishLoadedModule(
               path: path,
               source: source,
               module: parsed.module,
-              webImplementation: implementation,
+              deps: deps,
+              visiting: visiting,
+              loaded: loaded,
+              diags: diags,
+              overlays: overlays,
+              preloaded: preloaded,
             )
-            produce LoadResult(
-              modules: list.append(item: lm, onto: afterDeps.modules),
-              diagnostics: diags3,
-            )              },
-            }
           }
         }
+      },
+    }
       },
     }
   }
@@ -923,16 +1460,18 @@ function loadDeps(
   loaded: List<LoadedModule>,
   diags: List<String>,
   overlays: List<SourceOverlay>,
+  preloaded: List<ParsedModuleEntry>,
 ): LoadResult {
   return match deps {
     [] => LoadResult(modules: loaded, diagnostics: diags),
     [d, ...rest] => {
-      let r = loadGo(
+      let r = loadGoCached(
         path: d,
         visiting: visiting,
         loaded: loaded,
         diags: diags,
         overlays: overlays,
+        preloaded: preloaded,
       )
       produce loadDeps(
         deps: rest,
@@ -940,6 +1479,7 @@ function loadDeps(
         loaded: r.modules,
         diags: r.diagnostics,
         overlays: overlays,
+        preloaded: preloaded,
       )
     },
   }

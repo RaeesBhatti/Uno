@@ -19,6 +19,7 @@ import {
   JsonString,
 } from "uno:json_value"
 import "posix:io"
+import "posix:clock" as hostClock
 import "posix:process"
 import {
   type Argument,
@@ -70,11 +71,18 @@ import "file:./emit_js.uno" as emitJs
 import "file:./web_manifest.uno" as webManifest
 import { type Prepared, type ExternFile } from "file:./web_manifest.uno"
 import "file:./emit_llvm.uno" as emitLlvm
+import {
+  type ModularUnitBuild,
+  type ModularBuildPlan,
+  type SigTable,
+  ModularBuildPlan,
+} from "file:./emit_llvm.uno"
 import "file:./target.uno" as nativeTarget
 import { type Target } from "file:./target.uno"
 import "file:./modules.uno" as modules
 import {
   type LoadedModule,
+  type ModuleMerkleKey,
   LoadedModule,
   SourceImplementation,
   CanonicalRuntime,
@@ -164,6 +172,29 @@ type LlvmCompileCommandError = LlvmCompileCommandError(message: String)
 
 /// Compiler-private finite batch. This is the same bounded synchronous runtime
 /// used by module checking; only the job and outcome types differ.
+type ModularCompileJob = ModularCompileJob(
+  clang: String,
+  target: Target,
+  unit: ModularUnitBuild,
+  preamble: String,
+  otherDeclares: String,
+  globalSigs: SigTable,
+  entryPath: String,
+  workDir: String,
+  index: Int,
+  objPath: String,
+  metaPath: String,
+  useParallelDecls: Pred,
+)
+
+type RawIrCompileJob = RawIrCompileJob(
+  clang: String,
+  target: Target,
+  irFile: String,
+  objFile: String,
+  finalObjFile: Option<String>,
+)
+
 extern "rt:compiler/module_check" {
   function availableProcessors as compilerAvailableProcessors(unused: Int): Result<Int, Int>
   function run as runCompilerBatch(
@@ -171,6 +202,22 @@ extern "rt:compiler/module_check" {
     operation: (job: LlvmCompileJob) => LlvmCompileOutcome,
     lanes: Int,
   ): Result<List<LlvmCompileOutcome>, Int>
+  function run as runModularCompileBatch(
+    jobs: List<ModularCompileJob>,
+    operation: (job: ModularCompileJob) => LlvmCompileOutcome,
+    lanes: Int,
+  ): Result<List<LlvmCompileOutcome>, Int>
+  function run as runRawIrCompileBatch(
+    jobs: List<RawIrCompileJob>,
+    operation: (job: RawIrCompileJob) => LlvmCompileOutcome,
+    lanes: Int,
+  ): Result<List<LlvmCompileOutcome>, Int>
+  function fastHash as pipelineFastHash(text: String): String
+  function fileStamp as pipelineFileStamp(path: String): String
+  function ensureDir as pipelineEnsureDir(path: String): Int
+  function writeFileAtomic as pipelineWriteFileAtomic(path: String, contents: String): Int
+  function copyFileFast as pipelineCopyFileFast(src: String, dst: String): Int
+  function removePath as pipelineRemovePath(path: String): Int
 }
 
 extern "rt:compiler/llvm_units" {
@@ -633,7 +680,7 @@ export function buildPath(path: String, outDir: String, artifact: BuildArtifact)
       Err(failure) => failure.exitCode,
       Ok(graph) => emitWebGraph(mods: graph.modules, outDir: outDir, entryPath: graph.entryPath),
     },
-    NativeArtifact(profile) => match prepareNative(path: path, outDir: outDir) {
+    NativeArtifact(profile) => match prepareNativeForProfile(path: path, outDir: outDir, profile: profile) {
       Err(failure) => failure.exitCode,
       Ok(prepared) => {
         let linked = linkNative(prepared: prepared, profile: profile)
@@ -734,6 +781,8 @@ export type PreparedNative = PreparedNative(
   private binFile: String,
   private unitCount: Int,
   private sourceSnapshots: List<SourceOverlay>,
+  private modularObjects: List<String>,
+  private modularTempFiles: List<String>,
 )
 
 /// Everything other than file contents that determines a native link: the
@@ -781,7 +830,490 @@ export function nativeBuildInputs(prepared: PreparedNative, profile: NativeProfi
 }
 
 /// Load, check, emit and verify a native program into `outDir`.
+function timingNowMs(): Int {
+  return match env.get(name: "UNO_TIMING") {
+    Some("1") => match hostClock.monotonicMilliseconds(unused: 0) {
+      Ok(ms) => ms,
+      Err(_) => 0,
+    },
+    _ => 0,
+  }
+}
+
+function timingReport(label: String, startedMs: Int): void {
+  return match env.get(name: "UNO_TIMING") {
+    Some("1") => {
+      let ended = match hostClock.monotonicMilliseconds(unused: 0) {
+        Ok(ms) => ms,
+        Err(_) => startedMs,
+      }
+      let elapsed = match ended - startedMs { Ok(v) => v, Err(_) => 0 }
+      io.eprint(message: "[uno:timing] " + label + "=" + util.intToString(n: elapsed) + "ms")
+      produce void
+    },
+    _ => void,
+  }
+}
+
+function shouldVerifyNativeIr(profile: NativeProfile): Pred {
+  return match env.get(name: "UNO_VERIFY_IR") {
+    Some("1") => Yes,
+    _ => match profile {
+      NativeRelease => Yes,
+      NativeFast => No,
+    },
+  }
+}
+
 export function prepareNative(path: String, outDir: String): Result<PreparedNative, BuildFailure> {
+  return prepareNativeWithProfile(path: path, outDir: outDir, verifyIr: Yes, profile: NativeRelease)
+}
+
+export function prepareNativeForProfile(path: String, outDir: String, profile: NativeProfile): Result<PreparedNative, BuildFailure> {
+  return prepareNativeWithProfile(path: path, outDir: outDir, verifyIr: shouldVerifyNativeIr(profile: profile), profile: profile)
+}
+
+function shouldUseFastModularBuild(profile: NativeProfile, verifyIr: Pred): Pred {
+  return match profile {
+    NativeRelease => No,
+    NativeFast => match verifyIr {
+      Yes => No,
+      No => match env.get(name: "UNO_NO_MOD_CACHE") {
+        Some("1") => No,
+        _ => Yes,
+      },
+    },
+  }
+}
+
+type ModDeclEntry = ModDeclEntry(path: String, declares: String)
+
+type ModCacheScan = ModCacheScan(
+  objPaths: List<String>,
+  cachedSigs: List<String>,
+  cachedDecls: List<ModDeclEntry>,
+  missedMods: List<LoadedModule>,
+  manifestLines: String,
+)
+
+function scanModuleObjectCache(
+  mods: List<LoadedModule>,
+  merkleKeys: List<ModuleMerkleKey>,
+  objDir: String,
+  objPaths: List<String>,
+  cachedSigs: List<String>,
+  cachedDecls: List<ModDeclEntry>,
+  missedMods: List<LoadedModule>,
+  manifestLines: String,
+): ModCacheScan {
+  return match mods {
+    [] => ModCacheScan(
+      objPaths: list.reverse(of: objPaths),
+      cachedSigs: list.reverse(of: cachedSigs),
+      cachedDecls: list.reverse(of: cachedDecls),
+      missedMods: list.reverse(of: missedMods),
+      manifestLines: manifestLines,
+    ),
+    [m, ...rest] => if (emitLlvm.nativeOwnsModule(module: m) == No) {
+      produce scanModuleObjectCache(
+        mods: rest, merkleKeys: merkleKeys, objDir: objDir,
+        objPaths: objPaths, cachedSigs: cachedSigs, cachedDecls: cachedDecls,
+        missedMods: missedMods, manifestLines: manifestLines,
+      )
+    } else {
+      let mKey = modules.lookupMerkleKey(keys: merkleKeys, path: m.path)
+      let objPath = objDir + "/m-" + mKey + ".o"
+      let metaPath = objDir + "/m-" + mKey + ".meta"
+      let nextManifest = manifestLines + "; mod " + mKey + " " + m.path + "\n"
+      let hasObj = match hostFs.presence(file: objPath) { Ok(Present) => Yes, Ok(Missing) | Err(_) => No }
+      let loadedMeta = if (hasObj == Yes) {
+        produce match hostFs.readText(file: metaPath, maximumBytes: 16777216) {
+          Ok(txt) => Some(txt),
+          Err(_) => None,
+        }
+      } else { produce None }
+      produce match loadedMeta {
+        Some(metaText) => scanModuleObjectCache(
+          mods: rest, merkleKeys: merkleKeys, objDir: objDir,
+          objPaths: list.prepend(item: objPath, onto: objPaths),
+          cachedSigs: list.prepend(item: emitLlvm.extractSigsFromMeta(meta: metaText), onto: cachedSigs),
+          cachedDecls: list.prepend(
+            item: ModDeclEntry(path: m.path, declares: emitLlvm.extractDeclaresFromMeta(meta: metaText)),
+            onto: cachedDecls,
+          ),
+          missedMods: missedMods,
+          manifestLines: nextManifest,
+        ),
+        None => scanModuleObjectCache(
+          mods: rest, merkleKeys: merkleKeys, objDir: objDir,
+          objPaths: list.prepend(item: objPath, onto: objPaths),
+          cachedSigs: cachedSigs,
+          cachedDecls: cachedDecls,
+          missedMods: list.prepend(item: m, onto: missedMods),
+          manifestLines: nextManifest,
+        ),
+      }
+    },
+  }
+}
+
+function appendMissedDecls(units: List<ModularUnitBuild>, acc: List<ModDeclEntry>): List<ModDeclEntry> {
+  return match units {
+    [] => acc,
+    [u, ...rest] => appendMissedDecls(
+      units: rest,
+      acc: list.prepend(
+        item: ModDeclEntry(path: emitLlvm.modularUnitPath(unit: u), declares: emitLlvm.modularUnitDeclares(unit: u)),
+        onto: acc,
+      ),
+    ),
+  }
+}
+
+function joinOtherModuleDeclares(allDecls: List<ModDeclEntry>, skipPath: String, acc: String): String {
+  return match allDecls {
+    [] => acc,
+    [entry, ...rest] => joinOtherModuleDeclares(
+      allDecls: rest,
+      skipPath: skipPath,
+      acc: if (entry.path == skipPath || entry.declares == "") {
+        produce acc
+      } else {
+        produce acc + entry.declares
+      },
+    ),
+  }
+}
+
+function compileIrToObjectDirect(clang: String, target: Target, irFile: String, objFile: String): LlvmCompileOutcome {
+  let args = [
+    "-O0",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-target",
+    nativeTarget.triple(of: target),
+    "-Wno-override-module",
+    "-c",
+    "-o",
+    objFile,
+    irFile,
+  ]
+  return match runCompilerCommand(
+    cmd: clang,
+    args: args,
+    timeoutMilliseconds: 300000,
+    stdoutBytes: 4194304,
+    stderrBytes: 4194304,
+    environment: InheritEnvironment,
+    workingDirectory: InheritWorkingDirectory,
+    input: RunClosedInput,
+  ) {
+    Err(error) => LlvmCompileRejected(unitFile: irFile, report: "clang spawn failed: " + error.message),
+    Ok(Capture(status, stdout, stderr)) => {
+      let exitCode = compilerProcessExitCode(status: status)
+      produce if (exitCode == 0) {
+        produce LlvmCompiled
+      } else {
+        produce LlvmCompileRejected(
+          unitFile: irFile,
+          report: "clang exit " + int.toString(of: exitCode) + llvmCompileOutput(stdout: stdout, stderr: stderr),
+        )
+      }
+    },
+  }
+}
+
+function runRawIrCompileJob(job: RawIrCompileJob): LlvmCompileOutcome {
+  return match compileIrToObjectDirect(clang: job.clang, target: job.target, irFile: job.irFile, objFile: job.objFile) {
+    LlvmCompileRejected(unitFile: u, report: r) => LlvmCompileRejected(unitFile: u, report: r),
+    LlvmCompiled => match job.finalObjFile {
+      None => LlvmCompiled,
+      Some(dst) => {
+        let copied = pipelineCopyFileFast(src: job.objFile, dst: dst)
+        match pipelineRemovePath(path: job.objFile) { 0 => void, _ => void }
+        produce if (copied == 0) {
+          produce LlvmCompiled
+        } else {
+          produce LlvmCompileRejected(unitFile: job.irFile, report: "cache publish failed with code " + int.toString(of: copied))
+        }
+      },
+    },
+  }
+}
+
+function runModularCompileJob(job: ModularCompileJob): LlvmCompileOutcome {
+  let ir = emitLlvm.emitPreparedModularUnitIr(
+    unit: job.unit,
+    preamble: job.preamble,
+    otherDeclares: job.otherDeclares,
+    globalSigs: job.globalSigs,
+    entryPath: job.entryPath,
+    useParallelDecls: job.useParallelDecls,
+  )
+  let irFile = job.workDir + "/mod-" + int.toString(of: job.index) + ".ll"
+  let tmpObj = job.workDir + "/mod-" + int.toString(of: job.index) + ".o"
+  let wrote = pipelineWriteFileAtomic(path: irFile, contents: ir)
+  if (wrote != 0) {
+    return LlvmCompileRejected(unitFile: irFile, report: "write IR failed with code " + int.toString(of: wrote))
+  }
+  let compiled = compileIrToObjectDirect(clang: job.clang, target: job.target, irFile: irFile, objFile: tmpObj)
+  match pipelineRemovePath(path: irFile) { 0 => void, _ => void }
+  return match compiled {
+    LlvmCompileRejected(unitFile: u, report: r) => {
+      match pipelineRemovePath(path: tmpObj) { 0 => void, _ => void }
+      produce LlvmCompileRejected(unitFile: u, report: r)
+    },
+    LlvmCompiled => {
+      let pubObj = pipelineCopyFileFast(src: tmpObj, dst: job.objPath)
+      match pipelineRemovePath(path: tmpObj) { 0 => void, _ => void }
+      if (pubObj != 0) {
+        produce LlvmCompileRejected(unitFile: irFile, report: "publish object failed with code " + int.toString(of: pubObj))
+      } else {
+        let pubMeta = pipelineWriteFileAtomic(path: job.metaPath, contents: emitLlvm.modularUnitMeta(unit: job.unit))
+        produce if (pubMeta == 0) {
+          produce LlvmCompiled
+        } else {
+          produce LlvmCompileRejected(unitFile: irFile, report: "publish meta failed with code " + int.toString(of: pubMeta))
+        }
+      }
+    },
+  }
+}
+
+function buildModularCompileJobsReversed(
+  units: List<ModularUnitBuild>,
+  allDecls: List<ModDeclEntry>,
+  merkleKeys: List<ModuleMerkleKey>,
+  objDir: String,
+  workDir: String,
+  clang: String,
+  target: Target,
+  preamble: String,
+  globalSigs: SigTable,
+  entryPath: String,
+  useParallelDecls: Pred,
+  index: Int,
+  acc: List<ModularCompileJob>,
+): List<ModularCompileJob> {
+  return match units {
+    [] => acc,
+    [u, ...rest] => {
+      let path = emitLlvm.modularUnitPath(unit: u)
+      let mKey = modules.lookupMerkleKey(keys: merkleKeys, path: path)
+      let other = joinOtherModuleDeclares(allDecls: allDecls, skipPath: path, acc: "")
+      let job = ModularCompileJob(
+        clang: clang,
+        target: target,
+        unit: u,
+        preamble: preamble,
+        otherDeclares: other,
+        globalSigs: globalSigs,
+        entryPath: entryPath,
+        workDir: workDir,
+        index: index,
+        objPath: objDir + "/m-" + mKey + ".o",
+        metaPath: objDir + "/m-" + mKey + ".meta",
+        useParallelDecls: useParallelDecls,
+      )
+      produce buildModularCompileJobsReversed(
+        units: rest,
+        allDecls: allDecls,
+        merkleKeys: merkleKeys,
+        objDir: objDir,
+        workDir: workDir,
+        clang: clang,
+        target: target,
+        preamble: preamble,
+        globalSigs: globalSigs,
+        entryPath: entryPath,
+        useParallelDecls: useParallelDecls,
+        index: match index + 1 { Ok(v) => v, Err(_) => index },
+        acc: list.prepend(item: job, onto: acc),
+      )
+    },
+  }
+}
+
+function runModularCompileJobsSequential(jobs: List<ModularCompileJob>, acc: List<LlvmCompileOutcome>): List<LlvmCompileOutcome> {
+  return match jobs {
+    [] => list.reverse(of: acc),
+    [j, ...rest] => runModularCompileJobsSequential(
+      jobs: rest,
+      acc: list.prepend(item: runModularCompileJob(job: j), onto: acc),
+    ),
+  }
+}
+
+function runRawIrJobsSequential(jobs: List<RawIrCompileJob>, acc: List<LlvmCompileOutcome>): List<LlvmCompileOutcome> {
+  return match jobs {
+    [] => list.reverse(of: acc),
+    [j, ...rest] => runRawIrJobsSequential(
+      jobs: rest,
+      acc: list.prepend(item: runRawIrCompileJob(job: j), onto: acc),
+    ),
+  }
+}
+
+function removePathsList(paths: List<String>): void {
+  return match paths {
+    [] => void,
+    [p, ...rest] => {
+      match pipelineRemovePath(path: p) { 0 => void, _ => void }
+      produce removePathsList(paths: rest)
+    },
+  }
+}
+
+function prepareNativeModularFast(
+  graph: BuildGraph,
+  outDir: String,
+  selectedTarget: Target,
+  toolchain: LlvmToolchain,
+  objDir: String,
+  compilerStamp: String,
+): Result<PreparedNative, BuildFailure> {
+  let stem = modules.pathStem(path: graph.entryPath)
+  let llFile = outDir + "/" + stem + ".ll"
+  let externCFile = outDir + "/" + stem + ".extern.c"
+  let triple = nativeTarget.triple(of: selectedTarget)
+  let clangStamp = pipelineFileStamp(path: toolchain.clang)
+  let salt = compilerStamp + "\n" + clangStamp + "\n" + triple
+  let tEmit = timingNowMs()
+  let merkleKeys = modules.computeModuleMerkleKeys(mods: graph.modules, salt: salt)
+  let rtKey = pipelineFastHash(text: "uno-rt-v1\n" + salt)
+  let rtObjPath = objDir + "/rt-" + rtKey + ".o"
+  let needRt = match hostFs.presence(file: rtObjPath) { Ok(Present) => No, Ok(Missing) | Err(_) => Yes }
+  let scan = scanModuleObjectCache(
+    mods: graph.modules,
+    merkleKeys: merkleKeys,
+    objDir: objDir,
+    objPaths: [],
+    cachedSigs: [],
+    cachedDecls: [],
+    missedMods: [],
+    manifestLines: "; uno-fast-modular-v1\n; rt " + rtKey + "\n",
+  )
+  let missCount = match list.length(of: scan.missedMods) { Ok(v) => v, Err(_) => 0 }
+  let modWorkDir = outDir + "/." + stem + ".modwork"
+  match pipelineEnsureDir(path: modWorkDir) { 0 => void, _ => void }
+  let bootLlFile = modWorkDir + "/boot.ll"
+  let bootObjFile = outDir + "/." + stem + ".boot.o"
+  let bootIr = emitLlvm.emitBootUnitIr(mods: graph.modules, entryPath: graph.entryPath, selectedTarget: selectedTarget)
+  if (pipelineWriteFileAtomic(path: bootLlFile, contents: bootIr) != 0) {
+    io.eprint(message: "error: failed to write modular boot IR")
+    return Err(BuildFailure(exitCode: 2))
+  }
+  let tOpt = timingNowMs()
+  let bootVerified = verifyLlvmFile(llFile: bootLlFile, opt: toolchain.opt)
+  timingReport(label: "opt_verify", startedMs: tOpt)
+  if (bootVerified != 0) {
+    return Err(BuildFailure(exitCode: bootVerified))
+  }
+  let rawJobs0 = [RawIrCompileJob(clang: toolchain.clang, target: selectedTarget, irFile: bootLlFile, objFile: bootObjFile, finalObjFile: None)]
+  let rawJobs = if (needRt == Yes) {
+    let rtLlFile = modWorkDir + "/rt.ll"
+    let rtTmpObj = modWorkDir + "/rt.o"
+    let rtIr = emitLlvm.emitRuntimeUnitIr(selectedTarget: selectedTarget)
+    match pipelineWriteFileAtomic(path: rtLlFile, contents: rtIr) { 0 => void, _ => void }
+    produce list.prepend(
+      item: RawIrCompileJob(clang: toolchain.clang, target: selectedTarget, irFile: rtLlFile, objFile: rtTmpObj, finalObjFile: Some(rtObjPath)),
+      onto: rawJobs0,
+    )
+  } else { produce rawJobs0 }
+  let processors = match compilerAvailableProcessors(unused: 0) { Err(_) => 1, Ok(p) => p }
+  let rawCount = match list.length(of: rawJobs) { Ok(v) => v, Err(_) => 1 }
+  let rawLanes = if (processors < rawCount) { produce processors } else { produce rawCount }
+  let rawOutcomes = if (rawLanes < 2) {
+    produce runRawIrJobsSequential(jobs: rawJobs, acc: [])
+  } else {
+    produce match runRawIrCompileBatch(jobs: rawJobs, operation: runRawIrCompileJob, lanes: rawLanes) {
+      Ok(xs) => xs,
+      Err(_) => runRawIrJobsSequential(jobs: rawJobs, acc: []),
+    }
+  }
+  if (reportLlvmCompileOutcomes(outcomes: rawOutcomes, failed: No) == Yes) {
+    return Err(BuildFailure(exitCode: 2))
+  }
+  if (missCount > 0) {
+    let ModularBuildPlan(units, globalSigs) = emitLlvm.prepareModularMissedModules(
+      missedMods: scan.missedMods,
+      allMods: graph.modules,
+      cachedSigsTexts: scan.cachedSigs,
+    )
+    let allDecls = appendMissedDecls(units: units, acc: scan.cachedDecls)
+    let preamble = emitLlvm.emitModuleRuntimePreamble(selectedTarget: selectedTarget)
+    let singleMod = if (missCount == 1) { produce Yes } else { produce No }
+    let modJobsReversed = buildModularCompileJobsReversed(
+      units: units,
+      allDecls: allDecls,
+      merkleKeys: merkleKeys,
+      objDir: objDir,
+      workDir: modWorkDir,
+      clang: toolchain.clang,
+      target: selectedTarget,
+      preamble: preamble,
+      globalSigs: globalSigs,
+      entryPath: graph.entryPath,
+      useParallelDecls: singleMod,
+      index: 0,
+      acc: [],
+    )
+    let modLanes = if (processors < missCount) { produce processors } else { produce missCount }
+    let modOutcomes = if (modLanes < 2) {
+      produce runModularCompileJobsSequential(jobs: modJobsReversed, acc: [])
+    } else {
+      produce match runModularCompileBatch(jobs: modJobsReversed, operation: runModularCompileJob, lanes: modLanes) {
+        Ok(xs) => xs,
+        Err(_) => runModularCompileJobsSequential(jobs: modJobsReversed, acc: []),
+      }
+    }
+    if (reportLlvmCompileOutcomes(outcomes: modOutcomes, failed: No) == Yes) {
+      return Err(BuildFailure(exitCode: 2))
+    }
+  }
+  match runCompilerCommand(
+    cmd: "rm",
+    args: ["-rf", "--", modWorkDir],
+    timeoutMilliseconds: 300000,
+    stdoutBytes: 65536,
+    stderrBytes: 65536,
+    environment: InheritEnvironment,
+    workingDirectory: InheritWorkingDirectory,
+    input: RunClosedInput,
+  ) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+  timingReport(label: "emit_and_compile_modules", startedMs: tEmit)
+  let tExt = timingNowMs()
+  let externC = emitLlvm.emitPosixExternAdapters(mods: graph.modules, selectedTarget: selectedTarget)
+  timingReport(label: "emit_extern_c", startedMs: tExt)
+  try match hostFs.writeText(file: llFile, contents: scan.manifestLines) {
+    Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(_) => Ok(void),
+  }
+  try match hostFs.writeText(file: externCFile, contents: externC) {
+    Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(_) => Ok(void),
+  }
+  let allObjects = list.prepend(item: rtObjPath, onto: list.prepend(item: bootObjFile, onto: scan.objPaths))
+  let objCount = match list.length(of: allObjects) { Ok(v) => v, Err(_) => 1 }
+  return Ok(PreparedNative(
+    toolchain: toolchain,
+    target: selectedTarget,
+    stem: stem,
+    outDir: outDir,
+    llFile: llFile,
+    externCFile: externCFile,
+    binFile: outDir + "/" + stem,
+    unitCount: objCount,
+    sourceSnapshots: list.map(over: graph.modules, transform: (loaded: LoadedModule) => SourceOverlay(path: loaded.path, source: loaded.source)),
+    modularObjects: allObjects,
+    modularTempFiles: [bootObjFile],
+  ))
+}
+
+function prepareNativeWithProfile(path: String, outDir: String, verifyIr: Pred, profile: NativeProfile): Result<PreparedNative, BuildFailure> {
   let graph = try loadBuildGraph(path: path, target: Posix)
   // A posix build links an executable; without an entry `main` the emitter
   // would reference an undefined symbol and only the IR verifier would object.
@@ -800,21 +1332,64 @@ export function prepareNative(path: String, outDir: String): Result<PreparedNati
     },
     Ok(value) => Ok(value),
   }
-  let stem = modules.pathStem(path: graph.entryPath)
-  let llFile = outDir + "/" + stem + ".ll"
-  let externCFile = outDir + "/" + stem + ".extern.c"
-  let body = emitLlvm.emitProgram(mods: graph.modules, entryPath: graph.entryPath, selectedTarget: selectedTarget)
-  let externC = emitLlvm.emitPosixExternAdapters(mods: graph.modules, selectedTarget: selectedTarget)
-  if (util.startsWith(s: body, prefix: "; ERROR:") == Yes) {
-    io.eprint(message: body)
-    return Err(BuildFailure(exitCode: 2))
-  }
   let toolchain = try match resolveLlvmToolchain() {
     LlvmToolchainUnavailable(message) => {
       io.eprint(message: "error: " + message)
       produce Err(BuildFailure(exitCode: 2))
     },
     LlvmToolchainResolved(toolchain) => Ok(toolchain),
+  }
+  if (shouldUseFastModularBuild(profile: profile, verifyIr: verifyIr) == Yes) {
+    let stamp = modules.compilerBinaryStamp()
+    if (stamp != "") {
+      return match modules.compilerCacheBaseDir() {
+        Some(base) => {
+          let objDir = base + "/obj-v1"
+          produce if (pipelineEnsureDir(path: objDir) == 0) {
+            produce prepareNativeModularFast(
+              graph: graph,
+              outDir: outDir,
+              selectedTarget: selectedTarget,
+              toolchain: toolchain,
+              objDir: objDir,
+              compilerStamp: stamp,
+            )
+          } else {
+            produce prepareNativeMonolithic(
+              graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain, verifyIr: verifyIr,
+            )
+          }
+        },
+        None => prepareNativeMonolithic(
+          graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain, verifyIr: verifyIr,
+        ),
+      }
+    }
+  }
+  return prepareNativeMonolithic(
+    graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain, verifyIr: verifyIr,
+  )
+}
+
+function prepareNativeMonolithic(
+  graph: BuildGraph,
+  outDir: String,
+  selectedTarget: Target,
+  toolchain: LlvmToolchain,
+  verifyIr: Pred,
+): Result<PreparedNative, BuildFailure> {
+  let stem = modules.pathStem(path: graph.entryPath)
+  let llFile = outDir + "/" + stem + ".ll"
+  let externCFile = outDir + "/" + stem + ".extern.c"
+  let tEmit = timingNowMs()
+  let body = emitLlvm.emitProgram(mods: graph.modules, entryPath: graph.entryPath, selectedTarget: selectedTarget)
+  timingReport(label: "emit_llvm", startedMs: tEmit)
+  let tExt = timingNowMs()
+  let externC = emitLlvm.emitPosixExternAdapters(mods: graph.modules, selectedTarget: selectedTarget)
+  timingReport(label: "emit_extern_c", startedMs: tExt)
+  if (util.startsWith(s: body, prefix: "; ERROR:") == Yes) {
+    io.eprint(message: body)
+    return Err(BuildFailure(exitCode: 2))
   }
   try match hostFs.writeText(file: llFile, contents: body) {
     Err(error) => {
@@ -823,7 +1398,12 @@ export function prepareNative(path: String, outDir: String): Result<PreparedNati
     },
     Ok(_) => Ok(void),
   }
-  let verified = verifyLlvmFile(llFile: llFile, opt: toolchain.opt)
+  let tOpt = timingNowMs()
+  let verified = match verifyIr {
+    Yes => verifyLlvmFile(llFile: llFile, opt: toolchain.opt),
+    No => 0,
+  }
+  timingReport(label: "opt_verify", startedMs: tOpt)
   if (verified != 0) {
     return Err(BuildFailure(exitCode: verified))
   }
@@ -851,27 +1431,82 @@ export function prepareNative(path: String, outDir: String): Result<PreparedNati
     binFile: outDir + "/" + stem,
     unitCount: unitCount,
     sourceSnapshots: list.map(over: graph.modules, transform: (loaded: LoadedModule) => SourceOverlay(path: loaded.path, source: loaded.source)),
+    modularObjects: [],
+    modularTempFiles: [],
   ))
+}
+
+function clangModularObjectLinkArgs(
+  selectedTarget: Target,
+  objectFiles: List<String>,
+  externCFile: String,
+  binFile: String,
+  profile: NativeProfile,
+): List<String> {
+  return prependStrings(
+    values: prependStrings(
+      values: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+      onto: [
+        nativeOptimizationFlag(profile: profile),
+        "-DUNO_OFFSET_LIST_VIEWS=1",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-target",
+        nativeTarget.triple(of: selectedTarget),
+        nativeTarget.deadCodeLinkFlag(of: selectedTarget),
+        "-o",
+        binFile,
+      ],
+    ),
+    onto: prependStrings(values: objectFiles, onto: [
+      externCFile,
+      "-I",
+      ".",
+      "-lpthread",
+      "-lutil",
+      "-lm",
+    ]),
+  )
 }
 
 /// Link a prepared program with the selected profile into its output directory.
 export function linkNative(prepared: PreparedNative, profile: NativeProfile): Int {
-  return if (prepared.unitCount < 2) {
-    produce runClangLink(
-      clang: prepared.toolchain.clang,
-      args: clangLinkArgs(
-        selectedTarget: prepared.target, llFile: prepared.llFile,
-        externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile,
-      ),
-      operation: "pipeline.linkNative.clang",
-    )
-  } else {
-    produce compilePartitionedLlvm(
-      selectedTarget: prepared.target, clang: prepared.toolchain.clang,
-      llFile: prepared.llFile, externCFile: prepared.externCFile, binFile: prepared.binFile,
-      unitCount: prepared.unitCount, profile: profile,
-    )
+  let tLink = timingNowMs()
+  let code = match prepared.modularObjects {
+    [] => if (prepared.unitCount < 2) {
+      produce runClangLink(
+        clang: prepared.toolchain.clang,
+        args: clangLinkArgs(
+          selectedTarget: prepared.target, llFile: prepared.llFile,
+          externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile,
+        ),
+        operation: "pipeline.linkNative.clang",
+      )
+    } else {
+      produce compilePartitionedLlvm(
+        selectedTarget: prepared.target, clang: prepared.toolchain.clang,
+        llFile: prepared.llFile, externCFile: prepared.externCFile, binFile: prepared.binFile,
+        unitCount: prepared.unitCount, profile: profile,
+      )
+    },
+    objects => {
+      let linked = runClangLink(
+        clang: prepared.toolchain.clang,
+        args: clangModularObjectLinkArgs(
+          selectedTarget: prepared.target,
+          objectFiles: objects,
+          externCFile: prepared.externCFile,
+          binFile: prepared.binFile,
+          profile: profile,
+        ),
+        operation: "pipeline.linkNative.modular",
+      )
+      removePathsList(paths: prepared.modularTempFiles)
+      produce linked
+    },
   }
+  timingReport(label: "clang_compile_and_link", startedMs: tLink)
+  return code
 }
 
 /// Native cache inputs resolved before any source graph is loaded.
@@ -1350,26 +1985,40 @@ function parentDirGo(path: String, i: Int): String {
 }
 
 // Every command consumes the same target snapshot as LLVM emission.
+function linuxFastLinkerArgs(selectedTarget: Target): List<String> {
+  return if (util.contains(s: nativeTarget.triple(of: selectedTarget), needle: "linux") == Yes) {
+    produce match hostFs.presence(file: "/usr/bin/ld.lld") {
+      Ok(Present) => ["-fuse-ld=lld"],
+      _ => [],
+    }
+  } else {
+    produce []
+  }
+}
+
 function clangLinkArgs(llFile: String, externCFile: String, binFile: String, selectedTarget: Target, profile: NativeProfile): List<String> {
-  return [
-    nativeOptimizationFlag(profile: profile),
-    "-DUNO_OFFSET_LIST_VIEWS=1",
-    "-ffunction-sections",
-    "-fdata-sections",
-    "-target",
-    nativeTarget.triple(of: selectedTarget),
-    "-Wno-override-module",
-    nativeTarget.deadCodeLinkFlag(of: selectedTarget),
-    "-o",
-    binFile,
-    llFile,
-    externCFile,
-    "-I",
-    ".",
-    "-lpthread",
-    "-lutil",
-    "-lm",
-  ]
+  return prependStrings(
+    values: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+    onto: [
+      nativeOptimizationFlag(profile: profile),
+      "-DUNO_OFFSET_LIST_VIEWS=1",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-target",
+      nativeTarget.triple(of: selectedTarget),
+      "-Wno-override-module",
+      nativeTarget.deadCodeLinkFlag(of: selectedTarget),
+      "-o",
+      binFile,
+      llFile,
+      externCFile,
+      "-I",
+      ".",
+      "-lpthread",
+      "-lutil",
+      "-lm",
+    ],
+  )
 }
 
 function clangCompileUnitArgs(unit: LlvmUnit, selectedTarget: Target, profile: NativeProfile): List<String> {
@@ -1426,19 +2075,22 @@ function clangObjectLinkArgs(
   profile: NativeProfile,
 ): List<String> {
   return prependStrings(
-    values: [
-      // This link step also compiles the generated POSIX adapter/runtime C
-      // with the same profile as the single-unit clang path.
-      nativeOptimizationFlag(profile: profile),
-      "-DUNO_OFFSET_LIST_VIEWS=1",
-      "-ffunction-sections",
-      "-fdata-sections",
-      "-target",
-      nativeTarget.triple(of: selectedTarget),
-      nativeTarget.deadCodeLinkFlag(of: selectedTarget),
-      "-o",
-      binFile,
-    ],
+    values: prependStrings(
+      values: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+      onto: [
+        // This link step also compiles the generated POSIX adapter/runtime C
+        // with the same profile as the single-unit clang path.
+        nativeOptimizationFlag(profile: profile),
+        "-DUNO_OFFSET_LIST_VIEWS=1",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-target",
+        nativeTarget.triple(of: selectedTarget),
+        nativeTarget.deadCodeLinkFlag(of: selectedTarget),
+        "-o",
+        binFile,
+      ],
+    ),
     onto: prependObjectFiles(units: units, onto: [
       externCFile,
       "-I",
@@ -1889,7 +2541,7 @@ function compilePartitionedLlvm(
         ) == Yes) {
           produce 2
         } else {
-          produce runClangLink(
+          let linked = runClangLink(
             clang: clang,
             args: clangObjectLinkArgs(
               selectedTarget: selectedTarget,
@@ -1900,6 +2552,22 @@ function compilePartitionedLlvm(
             ),
             operation: "pipeline.compilePartitionedLlvm.link",
           )
+          // Remove temporary per-unit IR and object files once linked so
+          // cache publication and artifact copy do not duplicate them.
+          match runCompilerCommand(
+            cmd: "rm",
+            args: ["-rf", "--", objectDirectory],
+            timeoutMilliseconds: 300000,
+            stdoutBytes: 65536,
+            stderrBytes: 65536,
+            environment: InheritEnvironment,
+            workingDirectory: InheritWorkingDirectory,
+            input: RunClosedInput,
+          ) {
+            Ok(_) => void,
+            Err(_) => void,
+          }
+          produce linked
         },
       }
     },

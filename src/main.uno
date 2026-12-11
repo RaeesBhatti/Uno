@@ -218,7 +218,7 @@ function buildRunBinary(cache: RunCache, invocation: RunInvocation, workDir: Str
   return match hit {
     Some(binary) => Ok(binary),
     None => {
-  let prepared = try pipeline.prepareNative(path: invocation.source, outDir: workDir)
+  let prepared = try pipeline.prepareNativeForProfile(path: invocation.source, outDir: workDir, profile: invocation.profile)
   let key = try match runCache.key(cache: cache, inputs: pipeline.nativeBuildInputs(prepared: prepared, profile: invocation.profile), profile: invocation.profile) {
     Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
     Ok(value) => Ok(value),
