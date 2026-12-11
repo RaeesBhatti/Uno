@@ -338,17 +338,19 @@ type TypeBind = TypeBind(
 /// declaration in the module. Bucketing, insertion, and lookup are private and
 /// share `typeBindBucket`, so a binding cannot be inserted into one partition
 /// and queried from another.
-type TypeBindBucket =
-  | SymbolTypeBinds
-  | AToITypeBinds
-  | JToRTypeBinds
-  | SToZTypeBinds
+type TypeBindQuad = TypeBindQuad(
+  b0: List<TypeBind>,
+  b1: List<TypeBind>,
+  b2: List<TypeBind>,
+  b3: List<TypeBind>,
+)
 
 type TypeEnv = TypeEnv(
-  symbolBinds: List<TypeBind>,
-  aToIBinds: List<TypeBind>,
-  jToRBinds: List<TypeBind>,
-  sToZBinds: List<TypeBind>,
+  q0: TypeBindQuad,
+  q1: TypeBindQuad,
+  q2: TypeBindQuad,
+  q3: TypeBindQuad,
+  moduleBinds: List<TypeBind>,
   shadowsInt: Bool,
   hasOperators: Bool,
   nextIdentity: Int,
@@ -410,6 +412,169 @@ export function checkModule(module: Module): CheckResult {
 
 /// `linearTypeNames` are exported linear type names resolved from the module
 /// graph (R-LINEAR cross-module). Empty for single-file check.
+export type PreparedModuleCheck = PreparedModuleCheck(
+  private decls: List<Decl>,
+  private env: Env,
+  private tenv: TypeEnv,
+  private lin: LinearNames,
+  private headerDiags: List<Diagnostic>,
+  private relevantDiags: List<Diagnostic>,
+  private linearImportDiags: List<Diagnostic>,
+)
+
+export type DeclCheckJob = DeclCheckJob(
+  private decl: Decl,
+  private env: Env,
+  private tenv: TypeEnv,
+  private lin: LinearNames,
+)
+
+export type DeclCheckResult = DeclCheckResult(
+  private typeDiags: List<Diagnostic>,
+  private linearDiags: List<Diagnostic>,
+)
+
+export function prepareModuleCheckWithImports(
+  module: Module,
+  functions: List<ImportedFunction>,
+  linearTypeNames: List<String>,
+  subsets: List<ImportedSubset>,
+  externTypes: List<ImportedExternType>,
+): PreparedModuleCheck {
+  let checkedModule = moduleWithImportedExternTypes(
+    module: module,
+    types: prependImportedExternTypes(
+      values: moduleExternTypes(decls: module.decls, acc: []),
+      onto: externTypes,
+    ),
+  )
+  let env0 = preludeEnv(env: Env(names: [], typeNames: []))
+  let schemeDiags = checkImportSchemes(imports: checkedModule.imports, diags: [])
+  let aliasDiags = checkImportNamespaceAliases(imports: checkedModule.imports, diags: schemeDiags)
+  let impDiags = checkNamedImports(imports: checkedModule.imports, diags: aliasDiags)
+  let privateImportDiags = checkPrivateConstructorImports(
+    imports: checkedModule.imports,
+    functions: functions,
+    diags: impDiags,
+  )
+  let env1 = bindImports(imports: checkedModule.imports, env: env0)
+  let env2 = bindDecls(decls: checkedModule.decls, env: env1)
+  let tenv1 = moduleTypeEnv(
+    module: checkedModule,
+    functions: functions,
+    subsets: subsets,
+    externTypes: externTypes,
+  )
+  let externDiags = checkExternImplementations(
+    decls: checkedModule.decls,
+    allDecls: checkedModule.decls,
+    seen: [],
+    diags: privateImportDiags,
+  )
+  let callbackDiags = checkExternCallbackImplementations(
+    decls: checkedModule.decls,
+    allDecls: checkedModule.decls,
+    diags: externDiags,
+  )
+  let relDiags = checkRelevant(
+    module: checkedModule,
+    linearTypeNames: linearTypeNames,
+    diags: [],
+  )
+  let declared = collectLinearNames(decls: checkedModule.decls, acc: emptyLinearNames(seed: 0))
+  let lin0 = inheritLinearSubsetNames(decls: checkedModule.decls, names: declared)
+  let lin1 = addLinearNameList(names: linearTypeNames, acc: lin0)
+  let lin = harvestLinearFromImportedFns(functions: functions, acc: lin1)
+  let linImpDiags = checkLinearImportSpelling(imports: checkedModule.imports, lin: lin, diags: [])
+  return PreparedModuleCheck(
+    decls: checkedModule.decls,
+    env: env2,
+    tenv: tenv1,
+    lin: lin,
+    headerDiags: callbackDiags,
+    relevantDiags: relDiags,
+    linearImportDiags: linImpDiags,
+  )
+}
+
+export function preparedModuleDeclCount(prepared: PreparedModuleCheck): Int {
+  return match list.length(of: prepared.decls) {
+    Ok(v) => v,
+    Err(_) => panic("prepared module declaration count overflow"),
+  }
+}
+
+export function appendPreparedDeclJobs(
+  prepared: PreparedModuleCheck,
+  acc: List<DeclCheckJob>,
+): List<DeclCheckJob> {
+  return appendDeclCheckJobsGo(
+    decls: prepared.decls,
+    env: prepared.env,
+    tenv: prepared.tenv,
+    lin: prepared.lin,
+    acc: acc,
+  )
+}
+
+function appendDeclCheckJobsGo(
+  decls: List<Decl>,
+  env: Env,
+  tenv: TypeEnv,
+  lin: LinearNames,
+  acc: List<DeclCheckJob>,
+): List<DeclCheckJob> {
+  return match decls {
+    [] => acc,
+    [d, ...rest] => appendDeclCheckJobsGo(
+      decls: rest,
+      env: env,
+      tenv: tenv,
+      lin: lin,
+      acc: list.prepend(item: DeclCheckJob(decl: d, env: env, tenv: tenv, lin: lin), onto: acc),
+    ),
+  }
+}
+
+export function runDeclCheckJob(job: DeclCheckJob): DeclCheckResult {
+  return DeclCheckResult(
+    typeDiags: checkDecl(d: job.decl, env: job.env, tenv: job.tenv, diags: []),
+    linearDiags: checkLinearDecl(d: job.decl, lin: job.lin, tenv: job.tenv, diags: []),
+  )
+}
+
+function appendDiagList(xs: List<Diagnostic>, onto: List<Diagnostic>): List<Diagnostic> {
+  return match xs {
+    [] => onto,
+    [d, ...rest] => appendDiagList(xs: rest, onto: list.append(item: d, onto: onto)),
+  }
+}
+
+function collectTypeDiags(results: List<DeclCheckResult>, acc: List<Diagnostic>): List<Diagnostic> {
+  return match results {
+    [] => acc,
+    [r, ...rest] => collectTypeDiags(results: rest, acc: appendDiagList(xs: r.typeDiags, onto: acc)),
+  }
+}
+
+function collectLinearDiags(results: List<DeclCheckResult>, acc: List<Diagnostic>): List<Diagnostic> {
+  return match results {
+    [] => acc,
+    [r, ...rest] => collectLinearDiags(results: rest, acc: appendDiagList(xs: r.linearDiags, onto: acc)),
+  }
+}
+
+export function finishPreparedModuleCheck(
+  prepared: PreparedModuleCheck,
+  results: List<DeclCheckResult>,
+): CheckResult {
+  let d0 = collectTypeDiags(results: results, acc: prepared.headerDiags)
+  let d1 = appendDiagList(xs: prepared.relevantDiags, onto: d0)
+  let d2 = appendDiagList(xs: prepared.linearImportDiags, onto: d1)
+  let d3 = collectLinearDiags(results: results, acc: d2)
+  return CheckResult(diagnostics: d3)
+}
+
 export function checkModuleWithImports(
   module: Module,
   functions: List<ImportedFunction>,
@@ -657,6 +822,32 @@ function externTypeListHasName(types: List<ExternType>, name: String): Pred {
 /// source of truth.
 export function lowerModuleForCodegen(module: Module): Module {
   return lowerModuleForCodegenWithImports(module: module, functions: [])
+}
+
+export type CodegenLowerEnv = CodegenLowerEnv(private tenv: TypeEnv)
+
+export function buildCodegenEnv(
+  module: Module,
+  functions: List<ImportedFunction>,
+): CodegenLowerEnv {
+  return CodegenLowerEnv(
+    tenv: moduleTypeEnv(module: module, functions: functions, subsets: [], externTypes: []),
+  )
+}
+
+export function lowerCodegenDeclWithEnv(decl: Decl, env: CodegenLowerEnv): Decl {
+  return lowerCodegenDecl(decl: decl, tenv: env.tenv)
+}
+
+export function lowerModuleForCodegenSequential(
+  module: Module,
+  functions: List<ImportedFunction>,
+): Module {
+  let tenv = moduleTypeEnv(module: module, functions: functions, subsets: [], externTypes: [])
+  return Module(
+    imports: module.imports,
+    decls: lowerCodegenDecls(decls: module.decls, tenv: tenv),
+  )
 }
 
 export function lowerModuleForCodegenWithImports(
@@ -1020,10 +1211,11 @@ function moduleTypeEnv(
         imports: module.imports,
         tenv: preludeTypeEnv(
           tenv: TypeEnv(
-            symbolBinds: [],
-            aToIBinds: [],
-            jToRBinds: [],
-            sToZBinds: [],
+            q0: TypeBindQuad(b0: [], b1: [], b2: [], b3: []),
+            q1: TypeBindQuad(b0: [], b1: [], b2: [], b3: []),
+            q2: TypeBindQuad(b0: [], b1: [], b2: [], b3: []),
+            q3: TypeBindQuad(b0: [], b1: [], b2: [], b3: []),
+            moduleBinds: [],
             shadowsInt: false,
             hasOperators: false,
             nextIdentity: 0,
@@ -2304,7 +2496,11 @@ function importedOwnedTypes(functions: List<ImportedFunction>): List<ImportedOwn
     [fn, ...rest] => {
       let remaining = importedOwnedTypes(functions: rest)
       let name = importedReturnTypeName(ret: fn.ret)
-      produce if (fn.isConstructor && name != "") {
+      produce if (
+        fn.isConstructor
+        && name != ""
+        && importedModuleOwnsType(ownedTypes: remaining, moduleIdentity: fn.moduleIdentity, name: name) == No
+      ) {
         produce list.prepend(
           item: ImportedOwnedType(moduleIdentity: fn.moduleIdentity, name: name),
           onto: remaining,
@@ -2374,8 +2570,15 @@ function bindImportedFunctionsGo(
       } else {
         produce fnTy
       }
+      let withProtocolModule = if (
+        moduleBindsHas(binds: tenv.moduleBinds, name: fn.protocolModuleAlias, path: fn.moduleIdentity) == Yes
+      ) {
+        produce tenv
+      } else {
+        produce bindTy(tenv: tenv, name: fn.protocolModuleAlias, ty: TModule(path: fn.moduleIdentity))
+      }
       let base = bindTy(
-        tenv: bindTy(tenv: tenv, name: fn.protocolModuleAlias, ty: TModule(path: fn.moduleIdentity)),
+        tenv: withProtocolModule,
         name: importedFunctionKey(moduleAlias: fn.moduleAlias, name: fn.name),
         ty: memberTy,
       )
@@ -2771,10 +2974,11 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
     DType(name: typeName, linear: _, generics: generics, ctors: ctors, exported: _, span: _) => {
       let nominalBase = if (typeName == "Int") {
         produce TypeEnv(
-          symbolBinds: tenv.symbolBinds,
-          aToIBinds: tenv.aToIBinds,
-          jToRBinds: tenv.jToRBinds,
-          sToZBinds: tenv.sToZBinds,
+          q0: tenv.q0,
+          q1: tenv.q1,
+          q2: tenv.q2,
+          q3: tenv.q3,
+          moduleBinds: tenv.moduleBinds,
           shadowsInt: true,
           hasOperators: tenv.hasOperators,
           nextIdentity: tenv.nextIdentity,
@@ -4059,28 +4263,54 @@ function isUndeterminedParam(tenv: TypeEnv, name: String): Pred {
   )
 }
 
-function typeBindBucket(name: String): TypeBindBucket {
-  // These boundaries are one-byte ASCII letters, so lexicographic partitioning
-  // is determined entirely by the first UTF-8 byte. Reading it directly avoids
-  // running the portable collection-based string comparator on every lookup.
+function typeBindHash16(name: String): Int {
+  let len = string.utf8ByteLength(of: name)
   let first = string.firstUtf8Byte(of: name)
-  if (first < 97) {
-    return SymbolTypeBinds
-  } else if (first < 106) {
-    return AToITypeBinds
-  } else if (first < 115) {
-    return JToRTypeBinds
+  let s1 = match first * 31 { Ok(v) => v, Err(_) => first }
+  let s2 = match len * 17 { Ok(v) => v, Err(_) => len }
+  let raw = match s1 + s2 { Ok(v) => v, Err(_) => len }
+  return match raw % 16 {
+    Ok(r) => if (r < 0) { produce 0 } else { produce r },
+    Err(_) => 0,
+  }
+}
+
+function quadGet(q: TypeBindQuad, slot: Int): List<TypeBind> {
+  if (slot == 0) {
+    return q.b0
+  } else if (slot == 1) {
+    return q.b1
+  } else if (slot == 2) {
+    return q.b2
   } else {
-    return SToZTypeBinds
+    return q.b3
+  }
+}
+
+function quadPrepend(q: TypeBindQuad, slot: Int, binding: TypeBind): TypeBindQuad {
+  if (slot == 0) {
+    return TypeBindQuad(b0: list.prepend(item: binding, onto: q.b0), b1: q.b1, b2: q.b2, b3: q.b3)
+  } else if (slot == 1) {
+    return TypeBindQuad(b0: q.b0, b1: list.prepend(item: binding, onto: q.b1), b2: q.b2, b3: q.b3)
+  } else if (slot == 2) {
+    return TypeBindQuad(b0: q.b0, b1: q.b1, b2: list.prepend(item: binding, onto: q.b2), b3: q.b3)
+  } else {
+    return TypeBindQuad(b0: q.b0, b1: q.b1, b2: q.b2, b3: list.prepend(item: binding, onto: q.b3))
   }
 }
 
 function typeBindsForName(tenv: TypeEnv, name: String): List<TypeBind> {
-  return match typeBindBucket(name: name) {
-    SymbolTypeBinds => tenv.symbolBinds,
-    AToITypeBinds => tenv.aToIBinds,
-    JToRTypeBinds => tenv.jToRBinds,
-    SToZTypeBinds => tenv.sToZBinds,
+  let h = typeBindHash16(name: name)
+  let hi = match h / 4 { Ok(v) => v, Err(_) => 0 }
+  let lo = match h % 4 { Ok(v) => v, Err(_) => 0 }
+  if (hi == 0) {
+    return quadGet(q: tenv.q0, slot: lo)
+  } else if (hi == 1) {
+    return quadGet(q: tenv.q1, slot: lo)
+  } else if (hi == 2) {
+    return quadGet(q: tenv.q2, slot: lo)
+  } else {
+    return quadGet(q: tenv.q3, slot: lo)
   }
 }
 
@@ -4102,10 +4332,11 @@ function bindTy(tenv: TypeEnv, name: String, ty: Ty): TypeEnv {
 
 function markHasOperators(tenv: TypeEnv): TypeEnv {
   return TypeEnv(
-    symbolBinds: tenv.symbolBinds,
-    aToIBinds: tenv.aToIBinds,
-    jToRBinds: tenv.jToRBinds,
-    sToZBinds: tenv.sToZBinds,
+    q0: tenv.q0,
+    q1: tenv.q1,
+    q2: tenv.q2,
+    q3: tenv.q3,
+    moduleBinds: tenv.moduleBinds,
     shadowsInt: tenv.shadowsInt,
     hasOperators: true,
     nextIdentity: tenv.nextIdentity,
@@ -4160,44 +4391,82 @@ function bindKnownFact(tenv: TypeEnv, name: String, expression: Expr, known: Kno
   ), nextIdentity: match identity { Some(_) => tenv.nextIdentity, None => advanceCallIndex(index: tenv.nextIdentity) })
 }
 
+function moduleBindsHas(binds: List<TypeBind>, name: String, path: String): Pred {
+  return match binds {
+    [] => No,
+    [binding, ...rest] => if (binding.name == name) {
+      produce match bindingStateType(state: binding.state) {
+        TModule(path: origin) => if (origin == path) {
+          produce Yes
+        } else {
+          produce moduleBindsHas(binds: rest, name: name, path: path)
+        },
+        _ => moduleBindsHas(binds: rest, name: name, path: path),
+      }
+    } else {
+      produce moduleBindsHas(binds: rest, name: name, path: path)
+    },
+  }
+}
+
 function bindTypeBinding(tenv: TypeEnv, binding: TypeBind, nextIdentity: Int): TypeEnv {
-  return match typeBindBucket(name: binding.name) {
-    SymbolTypeBinds => TypeEnv(
-      symbolBinds: list.prepend(item: binding, onto: tenv.symbolBinds),
-      aToIBinds: tenv.aToIBinds,
-      jToRBinds: tenv.jToRBinds,
-      sToZBinds: tenv.sToZBinds,
+  let h = typeBindHash16(name: binding.name)
+  let hi = match h / 4 { Ok(v) => v, Err(_) => 0 }
+  let lo = match h % 4 { Ok(v) => v, Err(_) => 0 }
+  let nextModules = match bindingStateType(state: binding.state) {
+    TModule(path: origin) => if (
+      moduleBindsHas(binds: tenv.moduleBinds, name: binding.name, path: origin) == Yes
+    ) {
+      produce tenv.moduleBinds
+    } else {
+      produce list.prepend(item: binding, onto: tenv.moduleBinds)
+    },
+    _ => tenv.moduleBinds,
+  }
+  if (hi == 0) {
+    return TypeEnv(
+      q0: quadPrepend(q: tenv.q0, slot: lo, binding: binding),
+      q1: tenv.q1,
+      q2: tenv.q2,
+      q3: tenv.q3,
+      moduleBinds: nextModules,
       shadowsInt: tenv.shadowsInt,
       hasOperators: tenv.hasOperators,
       nextIdentity: nextIdentity,
-    ),
-    AToITypeBinds => TypeEnv(
-      symbolBinds: tenv.symbolBinds,
-      aToIBinds: list.prepend(item: binding, onto: tenv.aToIBinds),
-      jToRBinds: tenv.jToRBinds,
-      sToZBinds: tenv.sToZBinds,
+    )
+  } else if (hi == 1) {
+    return TypeEnv(
+      q0: tenv.q0,
+      q1: quadPrepend(q: tenv.q1, slot: lo, binding: binding),
+      q2: tenv.q2,
+      q3: tenv.q3,
+      moduleBinds: nextModules,
       shadowsInt: tenv.shadowsInt,
       hasOperators: tenv.hasOperators,
       nextIdentity: nextIdentity,
-    ),
-    JToRTypeBinds => TypeEnv(
-      symbolBinds: tenv.symbolBinds,
-      aToIBinds: tenv.aToIBinds,
-      jToRBinds: list.prepend(item: binding, onto: tenv.jToRBinds),
-      sToZBinds: tenv.sToZBinds,
+    )
+  } else if (hi == 2) {
+    return TypeEnv(
+      q0: tenv.q0,
+      q1: tenv.q1,
+      q2: quadPrepend(q: tenv.q2, slot: lo, binding: binding),
+      q3: tenv.q3,
+      moduleBinds: nextModules,
       shadowsInt: tenv.shadowsInt,
       hasOperators: tenv.hasOperators,
       nextIdentity: nextIdentity,
-    ),
-    SToZTypeBinds => TypeEnv(
-      symbolBinds: tenv.symbolBinds,
-      aToIBinds: tenv.aToIBinds,
-      jToRBinds: tenv.jToRBinds,
-      sToZBinds: list.prepend(item: binding, onto: tenv.sToZBinds),
+    )
+  } else {
+    return TypeEnv(
+      q0: tenv.q0,
+      q1: tenv.q1,
+      q2: tenv.q2,
+      q3: quadPrepend(q: tenv.q3, slot: lo, binding: binding),
+      moduleBinds: nextModules,
       shadowsInt: tenv.shadowsInt,
       hasOperators: tenv.hasOperators,
       nextIdentity: nextIdentity,
-    ),
+    )
   }
 }
 
@@ -14959,12 +15228,18 @@ function stackMark(st: Stack, name: String): Stack {
   }
 }
 
+type MarkBindResult =
+  | MarkNotFound
+  | MarkAlreadyUsed
+  | MarkUpdated(binds: List<Bind>)
+
 function markInFrames(frames: List<Frame>, name: String): List<Frame> {
   return match frames {
     [] => [],
     [fr, ...rest] => match markInBinds(binds: fr.binds, name: name) {
-      Some(binds2) => list.prepend(item: Frame(binds: binds2), onto: rest),
-      None => list.prepend(
+      MarkAlreadyUsed => frames,
+      MarkUpdated(binds2) => list.prepend(item: Frame(binds: binds2), onto: rest),
+      MarkNotFound => list.prepend(
         item: fr,
         onto: markInFrames(frames: rest, name: name),
       ),
@@ -14972,20 +15247,25 @@ function markInFrames(frames: List<Frame>, name: String): List<Frame> {
   }
 }
 
-function markInBinds(binds: List<Bind>, name: String): Option<List<Bind>> {
+function markInBinds(binds: List<Bind>, name: String): MarkBindResult {
   return match binds {
-    [] => None,
+    [] => MarkNotFound,
     [b, ...rest] => if (b.name == name) {
-      produce Some(
-        list.prepend(
-          item: Bind(name: b.name, span: b.span, used: true, linear: b.linear),
-          onto: rest,
-        ),
-      )
+      produce if (b.used) {
+        produce MarkAlreadyUsed
+      } else {
+        produce MarkUpdated(
+          binds: list.prepend(
+            item: Bind(name: b.name, span: b.span, used: true, linear: b.linear),
+            onto: rest,
+          ),
+        )
+      }
     } else {
       produce match markInBinds(binds: rest, name: name) {
-        None => None,
-        Some(rest2) => Some(list.prepend(item: b, onto: rest2)),
+        MarkNotFound => MarkNotFound,
+        MarkAlreadyUsed => MarkAlreadyUsed,
+        MarkUpdated(rest2) => MarkUpdated(binds: list.prepend(item: b, onto: rest2)),
       }
     },
   }
@@ -15049,28 +15329,30 @@ function bindModuleTops(decls: List<Decl>, st: Stack, lin: LinearNames): Stack {
   return match decls {
     [] => st,
     [d, ...rest] => match d {
-      DFunction(name: name, generics: _, params: _, ret: _, body: _, exported: _, isAsync: _, span: span) =>
-        bindModuleTops(
-          decls: rest,
-          st: stackBind(st: st, name: name, span: span, alreadyUsed: true, linear: false),
-          lin: lin,
-        ),
       DLet(name: name, linear: binderLin, ty: ty, value: _, exported: exported, span: span) => {
-        let tyLin = match ty {
-          None => No,
-          Some(t) => teIsStructurallyLinear(ty: t, names: lin),
+        if (exported || binderLin) {
+          produce bindModuleTops(decls: rest, st: st, lin: lin)
+        } else {
+          let tyLin = match ty {
+            None => No,
+            Some(t) => teIsStructurallyLinear(ty: t, names: lin),
+          }
+          produce if (tyLin == Yes) {
+            produce bindModuleTops(decls: rest, st: st, lin: lin)
+          } else {
+            produce bindModuleTops(
+              decls: rest,
+              st: stackBind(
+                st: st,
+                name: name,
+                span: span,
+                alreadyUsed: false,
+                linear: false,
+              ),
+              lin: lin,
+            )
+          }
         }
-        produce bindModuleTops(
-          decls: rest,
-          st: stackBind(
-            st: st,
-            name: name,
-            span: span,
-            alreadyUsed: exported,
-            linear: binderLin || tyLin == Yes,
-          ),
-          lin: lin,
-        )
       },
       _ => bindModuleTops(decls: rest, st: st, lin: lin),
     },
@@ -18542,31 +18824,99 @@ function checkImportNamespaceAliases(imports: List<Import>, diags: List<Diagnost
 function importedSubsetOwnedTypes(subsets: List<ImportedSubset>, onto: List<ImportedOwnedType>): List<ImportedOwnedType> {
   return match subsets { [] => onto, [subset, ...rest] => importedSubsetOwnedTypes(subsets: rest, onto: list.prepend(item: ImportedOwnedType(moduleIdentity: subset.moduleIdentity, name: subset.name), onto: onto)) }
 }
-function soleImportedConstructor(functions: List<ImportedFunction>, moduleIdentity: String, typeName: String, constructorName: String): Pred {
+type ImportedCtorSummary = ImportedCtorSummary(
+  moduleIdentity: String,
+  typeName: String,
+  constructorName: String,
+)
+
+function collectImportedCtorSummaries(
+  functions: List<ImportedFunction>,
+  acc: List<ImportedCtorSummary>,
+): List<ImportedCtorSummary> {
   return match functions {
-    [] => Yes,
-    [imported, ...rest] => if (imported.isConstructor && imported.moduleIdentity == moduleIdentity && importedReturnTypeName(ret: imported.ret) == typeName && imported.name != constructorName) {
-      produce No
-    } else { produce soleImportedConstructor(functions: rest, moduleIdentity: moduleIdentity, typeName: typeName, constructorName: constructorName) },
+    [] => acc,
+    [imported, ...rest] => {
+      let next = if (imported.isConstructor) {
+        let typeName = importedReturnTypeName(ret: imported.ret)
+        produce if (typeName != "") {
+          produce list.prepend(
+            item: ImportedCtorSummary(
+              moduleIdentity: imported.moduleIdentity,
+              typeName: typeName,
+              constructorName: imported.name,
+            ),
+            onto: acc,
+          )
+        } else {
+          produce acc
+        }
+      } else {
+        produce acc
+      }
+      produce collectImportedCtorSummaries(functions: rest, acc: next)
+    },
   }
 }
+
+function soleImportedConstructorInSummaries(
+  summaries: List<ImportedCtorSummary>,
+  moduleIdentity: String,
+  typeName: String,
+  constructorName: String,
+): Pred {
+  return match summaries {
+    [] => Yes,
+    [summary, ...rest] => if (
+      summary.typeName == typeName
+      && summary.constructorName != constructorName
+      && summary.moduleIdentity == moduleIdentity
+    ) {
+      produce No
+    } else {
+      produce soleImportedConstructorInSummaries(
+        summaries: rest,
+        moduleIdentity: moduleIdentity,
+        typeName: typeName,
+        constructorName: constructorName,
+      )
+    },
+  }
+}
+
 function shapeParameters(parameters: List<LabeledValue<TypeExpr>>): Pred {
   return match parameters { [] => Yes, [parameter, ...rest] => match parameter.label { None => No, Some(_) => shapeParameters(parameters: rest) } }
 }
+
 function bindImportedShapeSchemas(functions: List<ImportedFunction>, allFunctions: List<ImportedFunction>, tenv: TypeEnv): TypeEnv {
+  let summaries = collectImportedCtorSummaries(functions: allFunctions, acc: [])
+  return bindImportedShapeSchemasGo(functions: functions, summaries: summaries, tenv: tenv)
+}
+
+function bindImportedShapeSchemasGo(functions: List<ImportedFunction>, summaries: List<ImportedCtorSummary>, tenv: TypeEnv): TypeEnv {
   return match functions {
     [] => tenv,
     [imported, ...rest] => {
-      let typeName = importedReturnTypeName(ret: imported.ret)
-      let next = if (imported.isConstructor && typeName != "" && shapeParameters(parameters: imported.params) == Yes && soleImportedConstructor(functions: allFunctions, moduleIdentity: imported.moduleIdentity, typeName: typeName, constructorName: imported.name) == Yes) {
-        let schema = match lookupTy(tenv: tenv, name: importedFunctionKey(moduleAlias: imported.moduleAlias, name: imported.name)) {
-          TFun(params: parameters, ret: nominal) => TFun(params: parameters, ret: nominal),
-          _ => imported.params == [] ? TRecord(fields: []) : panic("imported shape constructor has no canonical callable schema"),
-        }
-        let qualified = importedNominalName(moduleAlias: imported.moduleIdentity, name: typeName)
-        produce bindTy(tenv: bindTy(tenv: tenv, name: typeSchemaName(typeName: qualified), ty: schema), name: typeSchemaName(typeName: typeName), ty: schema)
+      let next = if (imported.isConstructor && shapeParameters(parameters: imported.params) == Yes) {
+        let typeName = importedReturnTypeName(ret: imported.ret)
+        produce if (
+          typeName != ""
+          && soleImportedConstructorInSummaries(
+            summaries: summaries,
+            moduleIdentity: imported.moduleIdentity,
+            typeName: typeName,
+            constructorName: imported.name,
+          ) == Yes
+        ) {
+          let schema = match lookupTy(tenv: tenv, name: importedFunctionKey(moduleAlias: imported.moduleAlias, name: imported.name)) {
+            TFun(params: parameters, ret: nominal) => TFun(params: parameters, ret: nominal),
+            _ => imported.params == [] ? TRecord(fields: []) : panic("imported shape constructor has no canonical callable schema"),
+          }
+          let qualified = importedNominalName(moduleAlias: imported.moduleIdentity, name: typeName)
+          produce bindTy(tenv: bindTy(tenv: tenv, name: typeSchemaName(typeName: qualified), ty: schema), name: typeSchemaName(typeName: typeName), ty: schema)
+        } else { produce tenv }
       } else { produce tenv }
-      produce bindImportedShapeSchemas(functions: rest, allFunctions: allFunctions, tenv: next)
+      produce bindImportedShapeSchemasGo(functions: rest, summaries: summaries, tenv: next)
     },
   }
 }
@@ -18588,26 +18938,48 @@ function subsetConstructorParent(name: String, fields: List<NamedValue<Ty>>): Op
 }
 
 function moduleMemberType(path: String, member: String, tenv: TypeEnv): Option<Ty> {
-  return match moduleMemberOwner(path: path, member: member, tenv: tenv) {
-    None => None,
-    Some(owner) => {
-      let key = importedFunctionKey(moduleAlias: owner, name: member)
-      produce Some(match lookupTy(tenv: tenv, name: key) { TFun(params: _, ret: _) => lookupOldestFunctionTy(name: key, tenv: tenv), value => value })
+  return moduleMemberTypeInBinds(path: path, member: member, binds: tenv.moduleBinds, tenv: tenv)
+}
+
+function moduleMemberTypeInBinds(path: String, member: String, binds: List<TypeBind>, tenv: TypeEnv): Option<Ty> {
+  return match binds {
+    [] => None,
+    [binding, ...rest] => match bindingStateType(state: binding.state) {
+      TModule(path: origin) => if (origin == path) {
+        let key = importedFunctionKey(moduleAlias: binding.name, name: member)
+        let bucket = typeBindsForName(tenv: tenv, name: key)
+        produce match findMemberTyInBucket(binds: bucket, name: key) {
+          None => moduleMemberTypeInBinds(path: path, member: member, binds: rest, tenv: tenv),
+          Some(found) => Some(found),
+        }
+      } else {
+        produce moduleMemberTypeInBinds(path: path, member: member, binds: rest, tenv: tenv)
+      },
+      _ => moduleMemberTypeInBinds(path: path, member: member, binds: rest, tenv: tenv),
+    },
+  }
+}
+
+function findMemberTyInBucket(binds: List<TypeBind>, name: String): Option<Ty> {
+  return match binds {
+    [] => None,
+    [binding, ...rest] => if (binding.name == name) {
+      produce match bindingStateType(state: binding.state) {
+        TFun(params: params, ret: ret) => Some(lookupOldestFunctionTyBinds(
+          binds: rest,
+          name: name,
+          found: TFun(params: params, ret: ret),
+        )),
+        value => Some(value),
+      }
+    } else {
+      produce findMemberTyInBucket(binds: rest, name: name)
     },
   }
 }
 
 function moduleMemberOwner(path: String, member: String, tenv: TypeEnv): Option<String> {
-  return match moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.symbolBinds, tenv: tenv) {
-    Some(value) => Some(value),
-    None => match moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.aToIBinds, tenv: tenv) {
-      Some(value) => Some(value),
-      None => match moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.jToRBinds, tenv: tenv) {
-        Some(value) => Some(value),
-        None => moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.sToZBinds, tenv: tenv),
-      },
-    },
-  }
+  return moduleMemberOwnerInBinds(path: path, member: member, binds: tenv.moduleBinds, tenv: tenv)
 }
 function moduleMemberOwnerInBinds(path: String, member: String, binds: List<TypeBind>, tenv: TypeEnv): Option<String> {
   return match binds {
