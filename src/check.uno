@@ -6,7 +6,7 @@ import { Less, Equal, Greater } from "uno:core"
 import "file:./util.uno" as util
 import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./diag.uno" as diag
-import { type Span, type Diagnostic } from "file:./diag.uno"
+import { type Span, type Diagnostic, Diagnostic } from "file:./diag.uno"
 import "file:./ast.uno" as ast
 import "file:./names.uno" as nameRoles
 import "file:./lexer.uno" as lexer
@@ -252,6 +252,7 @@ export type ImportedFunction = ImportedFunction(
   params: List<LabeledValue<TypeExpr>>,
   ret: TypeExpr,
   isConstructor: Bool,
+  isShape: Bool,
   isValue: Bool,
   privateFields: List<String>,
 )
@@ -1212,10 +1213,36 @@ function moduleTypeEnv(
   // types for C ABI validation. A named import supplies their actual owner.
   let foreign = bindForeignTypeNames(decls: module.decls, tenv: imported)
   let named = bindNamedTypeImports(imports: module.imports, functions: functions, subsets: subsets, externTypes: externTypes, tenv: foreign)
-  return bindDeclTypes(
+  let declared = bindDeclTypes(
     decls: module.decls,
     tenv: bindLocalTypeNames(decls: module.decls, tenv: named),
   )
+  // Bindings created after this point (parameters, lets, pattern binders)
+  // are local and shadow every module-level overload of the same name.
+  return bindTyKnown(tenv: declared, name: localScopeIdentityKey(), ty: TInt, known: KInt(value: declared.nextIdentity))
+}
+
+function localScopeIdentityKey(): String {
+  return "__uno_local_scope_identity"
+}
+
+/// The newest binding of `name` is a local (parameter, `let`, pattern
+/// binder) rather than a module-level function or import.
+function isLocalBinding(name: String, tenv: TypeEnv): Pred {
+  return match lookupKnown(tenv: tenv, name: localScopeIdentityKey()) {
+    KInt(value: start) => match newestBindingIdentity(binds: typeBindsForName(tenv: tenv, name: name), name: name) {
+      Some(identity) => identity >= start ? Yes : No,
+      None => No,
+    },
+    _ => No,
+  }
+}
+
+function newestBindingIdentity(binds: List<TypeBind>, name: String): Option<Int> {
+  return match binds {
+    [] => None,
+    [binding, ...rest] => binding.name == name ? Some(binding.identity) : newestBindingIdentity(binds: rest, name: name),
+  }
 }
 
 /// Local nominal declarations own their unqualified names in the module's type
@@ -2218,7 +2245,11 @@ type SchemaFieldBinding = SchemaFieldBinding(name: String, binding: NamedValue<E
 /// native and web emitters without a second calling convention.
 function nullaryConstructorCall(callee: Expr, tenv: TypeEnv): Pred {
   let marker = match callee {
-    EVar(name: name, span: _) => if (hasTyBinding(tenv: tenv, name: bareConstructorAccessKey(name: name)) == Yes) {
+    // Only a constructor spelling (`None()`, `Empty()`) is a nullary
+    // constructor call; a lowercase local bound to `None` is not callable.
+    EVar(name: name, span: _) => if (util.isUpperIdent(name: name) == No) {
+      produce None
+    } else if (hasTyBinding(tenv: tenv, name: bareConstructorAccessKey(name: name)) == Yes) {
       produce Some(bareConstructorAccessKey(name: name))
     } else {
       produce match knownExpr(e: callee, tenv: tenv) { KTag(name) => Some(bareConstructorAccessKey(name: name)), _ => None }
@@ -2677,7 +2708,7 @@ export function importedProtocolSourceName(home: String, target: String, functio
   return match functions {
     [] => None,
     [fn, ...rest] => {
-      let selected = if (fn.protocolModuleAlias == home) {
+      let selected = if (fn.moduleAlias != "" && fn.protocolModuleAlias == home) {
         produce match importedParamTypes(params: fn.params, generics: fn.generics) {
           [subject] => isUnaryProtocolName(name: fn.name) == Yes && unaryProtocolSymbol(method: fn.name, subject: subject) == target,
           [left, right] => isOperatorMethodName(name: fn.name) == Yes && operatorSymbol(method: fn.name, left: left, right: right) == target,
@@ -2695,11 +2726,10 @@ function bindImportedFunctions(
   functions: List<ImportedFunction>,
   tenv: TypeEnv,
 ): TypeEnv {
-  let bound = bindImportedFunctionsGo(
+  return bindImportedFunctionsGo(
     functions: functions,
     tenv: tenv,
   )
-  return bindImportedShapeSchemas(functions: functions, allFunctions: functions, tenv: bound)
 }
 
 function bindImportedFunctionsGo(
@@ -2713,6 +2743,22 @@ function bindImportedFunctionsGo(
           te: fn.ret,
           generics: fn.generics,
         ))
+      let shapeEnv = if (fn.isShape) {
+        let typeName = importedNominalName(moduleAlias: fn.moduleIdentity, name: importedReturnTypeName(ret: fn.ret))
+        let key = typeSchemaName(typeName: typeName)
+        let accessible = fn.moduleAlias != "" && fn.privateFields == [] && hasTyBinding(tenv: tenv, name: namedConstructorImportKey(moduleAlias: fn.protocolModuleAlias, name: fn.name)) == Yes
+        produce match lookupKnown(tenv: tenv, name: key) {
+          KStr(value: _) => tenv,
+          _ => bindTyKnown(tenv: tenv, name: key, ty: fnTy, known: accessible ? KStr(value: fn.name) : KUnknown),
+        }
+      } else { produce tenv }
+      // A projection-only entry is not a visible constructor or member.
+      produce if (fn.moduleAlias == "") {
+        produce bindImportedFunctionsGo(
+          functions: rest,
+          tenv: bindImportedPrivateFields(names: fn.privateFields, typeName: importedReturnTypeName(ret: fn.ret), tenv: shapeEnv),
+        )
+      } else {
       let memberTy = if (fn.isValue || (fn.isConstructor && fn.params == [])) {
         produce importedTypeExprToTy(
           te: fn.ret,
@@ -2722,11 +2768,11 @@ function bindImportedFunctionsGo(
         produce fnTy
       }
       let withProtocolModule = if (
-        moduleBindsHas(binds: tenv.moduleBinds, name: fn.protocolModuleAlias, path: fn.moduleIdentity) == Yes
+        moduleBindsHas(binds: shapeEnv.moduleBinds, name: fn.protocolModuleAlias, path: fn.moduleIdentity) == Yes
       ) {
-        produce tenv
+        produce shapeEnv
       } else {
-        produce bindTy(tenv: tenv, name: fn.protocolModuleAlias, ty: TModule(path: fn.moduleIdentity))
+        produce bindTy(tenv: shapeEnv, name: fn.protocolModuleAlias, ty: TModule(path: fn.moduleIdentity))
       }
       let base = bindTy(
         tenv: withProtocolModule,
@@ -2825,6 +2871,7 @@ function bindImportedFunctionsGo(
         functions: rest,
         tenv: protocol,
       )
+      }
     },
   }
 }
@@ -3024,7 +3071,7 @@ function typeHasHole(ty: Ty): Pred {
 
 function functionReturnType(ret: TypeExpr, body: List<Expr>, params: List<Param>, generics: List<String>, tenv: TypeEnv): Ty {
   return match ret {
-    TEHole => synthLast(items: body, tenv: bindParamTys(params: params, tenv: bindGenericParams(generics: generics, tenv: tenv))),
+    TEHole => synthReturnLast(items: body, tenv: bindParamTys(params: params, tenv: bindGenericParams(generics: generics, tenv: tenv))),
     _ => teToTyInEnvWithGenerics(te: ret, generics: generics, tenv: tenv),
   }
 }
@@ -4113,9 +4160,14 @@ function synthRawCallCallee(callee: Expr, vals: List<LabeledValue<Expr>>, tenv: 
     // Rust's ordinary call surface uses the first declaration in an overload
     // set; type-directed selection is reserved for operator protocols. Keep
     // that source behavior even though bindings are stored newest-first.
-    EVar(name: name, span: _) => if (isOperatorMethodName(name: name) == Yes
-      || isUnaryProtocolName(name: name) == Yes) {
-      produce lookupOldestFunctionTy(name: name, tenv: tenv)
+    // A local callable (`let add = …`, parameter `neg`) shadows the whole
+    // module-level overload set.
+    EVar(name: name, span: _) => if ((isOperatorMethodName(name: name) == Yes
+      || isUnaryProtocolName(name: name) == Yes) && isLocalBinding(name: name, tenv: tenv) == No) {
+      produce match lookupTy(tenv: tenv, name: name) {
+        TFun(params: _, ret: _) => lookupOldestFunctionTy(name: name, tenv: tenv),
+        local => local,
+      }
     } else {
       produce lookupTy(tenv: tenv, name: name)
     },
@@ -4205,6 +4257,208 @@ function tyIsNever(ty: Ty): Pred {
   return match ty {
     TNever => Yes,
     _ => No,
+  }
+}
+
+/// Combine partial information from alternative values. Unlike equality this
+/// returns the merged type, and distinguishes an incompatibility from a hole.
+function joinTy(a: Ty, b: Ty, tenv: TypeEnv): Option<Ty> {
+  return joinValueTypes(a: a, b: b, tenv: tenv, widen: true)
+}
+
+function joinValueTypes(a: Ty, b: Ty, tenv: TypeEnv, widen: Bool): Option<Ty> {
+  return match a {
+    THole => Some(b),
+    TNever => if (widen || b == THole || b == TNever) { produce Some(b) } else { produce None },
+    _ => match b {
+      THole => Some(a),
+      TNever => if (widen) { produce Some(a) } else { produce None },
+      _ => match a {
+        TOption(item: ai) => match b {
+          TOption(item: bi) => match joinValueTypes(a: ai, b: bi, tenv: tenv, widen: widen) { Some(item) => Some(TOption(item: item)), None => None },
+          _ => joinAtomicTy(a: a, b: b, tenv: tenv, widen: widen),
+        },
+        TList(item: ai) => match b {
+          TList(item: bi) => match joinValueTypes(a: ai, b: bi, tenv: tenv, widen: widen) { Some(item) => Some(TList(item: item)), None => None },
+          _ => joinAtomicTy(a: a, b: b, tenv: tenv, widen: widen),
+        },
+        TResult(ok: ao, err: ae) | TAsyncResult(ok: ao, err: ae) => match b {
+          TResult(ok: bo, err: be) | TAsyncResult(ok: bo, err: be) =>
+            match joinValueTypes(a: ao, b: bo, tenv: tenv, widen: widen) {
+              None => None,
+              Some(ok) => match joinValueTypes(a: ae, b: be, tenv: tenv, widen: widen) {
+                None => None,
+                Some(err) => match a {
+                  TAsyncResult(ok: _, err: _) => Some(TAsyncResult(ok: ok, err: err)),
+                  _ => match b {
+                    TAsyncResult(ok: _, err: _) => Some(TAsyncResult(ok: ok, err: err)),
+                    _ => Some(TResult(ok: ok, err: err)),
+                  },
+                },
+              },
+            },
+          _ => joinAtomicTy(a: a, b: b, tenv: tenv, widen: widen),
+        },
+        // User type arguments are invariant: a parameter may be used
+        // contravariantly (`Sink<T> = Sink(run: (item: T) => Int)`).
+        TApplied(name: an, args: aa) => match b {
+          TApplied(name: bn, args: ba) => if (an == bn) {
+            produce match joinTypeLists(a: aa, b: ba, tenv: tenv, widen: false) {
+              Some(args) => Some(TApplied(name: an, args: args)),
+              None => None,
+            }
+          } else { produce None },
+          _ => joinAtomicTy(a: a, b: b, tenv: tenv, widen: widen),
+        },
+        TRecord(fields: af) => match b {
+          TRecord(fields: bf) => match joinRecordFields(a: af, b: bf, tenv: tenv, widen: widen) {
+            Some(fields) => Some(TRecord(fields: fields)),
+            None => None,
+          },
+          _ => joinAtomicTy(a: a, b: b, tenv: tenv, widen: widen),
+        },
+        TFun(params: _, ret: _) => match b {
+          TFun(params: _, ret: _) => joinFunctionTypes(a: a, b: b, tenv: tenv, widen: widen),
+          _ => joinAtomicTy(a: a, b: b, tenv: tenv, widen: widen),
+        },
+        _ => joinAtomicTy(a: a, b: b, tenv: tenv, widen: widen),
+      },
+    },
+  }
+}
+
+function joinAtomicTy(a: Ty, b: Ty, tenv: TypeEnv, widen: Bool): Option<Ty> {
+  if (a == b) {
+    return Some(a)
+  }
+  return match a {
+    TVar(name) => if (isSchemeVar(name: name) == Yes) { produce Some(b) } else {
+      produce match b {
+        TVar(other) => isSchemeVar(name: other) == Yes ? Some(a) : None,
+        _ => None,
+      }
+    },
+    TNamed(_) => match b {
+      TNamed(_) => if (widen) {
+        let parentA = subsetParentOrSelf(ty: a, tenv: tenv)
+        let parentB = subsetParentOrSelf(ty: b, tenv: tenv)
+        produce parentA == parentB ? Some(parentA) : None
+      } else { produce None },
+      TVar(name) => isSchemeVar(name: name) == Yes ? Some(a) : None,
+      _ => None,
+    },
+    _ => match b {
+      TVar(name) => isSchemeVar(name: name) == Yes ? Some(a) : None,
+      _ => None,
+    },
+  }
+}
+
+function subsetParentOrSelf(ty: Ty, tenv: TypeEnv): Ty {
+  return match ty {
+    TNamed(name) => match lookupTy(tenv: tenv, name: typeSubsetName(typeName: name)) {
+      TRecord(fields: [NamedValue(_, parent), ..._]) => parent,
+      _ => ty,
+    },
+    _ => ty,
+  }
+}
+
+function joinTypeLists(a: List<Ty>, b: List<Ty>, tenv: TypeEnv, widen: Bool): Option<List<Ty>> {
+  return match a {
+    [] => match b { [] => Some([]), _ => None },
+    [ah, ...at] => match b {
+      [bh, ...bt] => match joinValueTypes(a: ah, b: bh, tenv: tenv, widen: widen) {
+        None => None,
+        Some(head) => match joinTypeLists(a: at, b: bt, tenv: tenv, widen: widen) {
+          None => None,
+          Some(tail) => Some(list.prepend(item: head, onto: tail)),
+        },
+      },
+      _ => None,
+    },
+  }
+}
+
+/// Records are structural: fields join by name, independent of source order.
+function joinRecordFields(a: List<NamedValue<Ty>>, b: List<NamedValue<Ty>>, tenv: TypeEnv, widen: Bool): Option<List<NamedValue<Ty>>> {
+  return if (sameFieldCount(a: a, b: b) == Yes) {
+    produce joinRecordFieldsByName(a: a, b: b, tenv: tenv, widen: widen)
+  } else { produce None }
+}
+
+function sameFieldCount(a: List<NamedValue<Ty>>, b: List<NamedValue<Ty>>): Pred {
+  return match a {
+    [] => match b { [] => Yes, _ => No },
+    [_, ...at] => match b {
+      [] => No,
+      [_, ...bt] => sameFieldCount(a: at, b: bt),
+    },
+  }
+}
+
+function joinRecordFieldsByName(a: List<NamedValue<Ty>>, b: List<NamedValue<Ty>>, tenv: TypeEnv, widen: Bool): Option<List<NamedValue<Ty>>> {
+  return match a {
+    [] => Some([]),
+    [ah, ...at] => match findFieldType(fields: b, name: ah.name) {
+      None => None,
+      Some(other) => match joinValueTypes(a: ah.value, b: other, tenv: tenv, widen: widen) {
+        None => None,
+        Some(head) => match joinRecordFieldsByName(a: at, b: b, tenv: tenv, widen: widen) {
+          None => None,
+          Some(tail) => Some(list.prepend(item: NamedValue(name: ah.name, value: head), onto: tail)),
+        },
+      },
+    },
+  }
+}
+
+function joinFunctionTypes(a: Ty, b: Ty, tenv: TypeEnv, widen: Bool): Option<Ty> {
+  if (a == b) {
+    return Some(a)
+  }
+  if (tyHasSchemeVar(ty: a) == Yes || tyHasSchemeVar(ty: b) == Yes) {
+    // Unlike call scopes, these variables are still quantified in the
+    // joined function and must be freshenable at each later call site.
+    let left = freshenTy(ty: a, scope: "join-left/", holes: false, path: "")
+    let right = freshenTy(ty: b, scope: "join-right/", holes: false, path: "")
+    let unified = unifyTy(a: left, b: right, state: UnifyState(bindings: [], ok: true))
+    return if (unified.ok) {
+      produce mergeFunctionTypes(a: substituteType(ty: left, bindings: unified.bindings), b: substituteType(ty: right, bindings: unified.bindings), tenv: tenv, widen: widen)
+    } else { produce None }
+  }
+  return mergeFunctionTypes(a: a, b: b, tenv: tenv, widen: widen)
+}
+
+function mergeFunctionTypes(a: Ty, b: Ty, tenv: TypeEnv, widen: Bool): Option<Ty> {
+  return match a {
+    TFun(params: ap, ret: ar) => match b {
+      TFun(params: bp, ret: br) => match joinFunctionParams(a: ap, b: bp, tenv: tenv) {
+        None => None,
+        Some(params) => match joinValueTypes(a: ar, b: br, tenv: tenv, widen: widen) {
+          None => None,
+          Some(ret) => Some(TFun(params: params, ret: ret)),
+        },
+      },
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
+function joinFunctionParams(a: List<LabeledValue<Ty>>, b: List<LabeledValue<Ty>>, tenv: TypeEnv): Option<List<LabeledValue<Ty>>> {
+  return match a {
+    [] => match b { [] => Some([]), _ => None },
+    [ah, ...at] => match b {
+      [bh, ...bt] => match joinValueTypes(a: ah.value, b: bh.value, tenv: tenv, widen: false) {
+        None => None,
+        Some(head) => match joinFunctionParams(a: at, b: bt, tenv: tenv) {
+          None => None,
+          Some(tail) => Some(list.prepend(item: LabeledValue(label: ah.label == bh.label ? ah.label : None, value: head), onto: tail)),
+        },
+      },
+      _ => None,
+    },
   }
 }
 
@@ -5125,7 +5379,7 @@ function preludeEnv(env: Env): Env {
 
 
 function preludeTypeEnv(tenv: TypeEnv): TypeEnv {
-  let named = list.fold(over: preludeTypeNames(), from: tenv, with: (environment: TypeEnv, name: String) => bindTy(tenv: environment, name: typeNameKey(name: name), ty: TNamed(preludeNominalName(name: name))))
+  let named = list.fold(over: preludeTypeNames(), from: bindTy(tenv: tenv, name: "void", ty: TUnit), with: (environment: TypeEnv, name: String) => bindTy(tenv: environment, name: typeNameKey(name: name), ty: TNamed(preludeNominalName(name: name))))
   return list.fold(over: builtinConstructorTypes, from: named, with: (environment: TypeEnv, constructor: NamedValue<Ty>) => bindTyKnown(tenv: bindTyKnown(tenv: environment, name: bareConstructorAccessKey(name: constructor.name), ty: constructor.value, known: KBool(value: false)), name: constructor.name, ty: constructor.value, known: match constructor.value { TFun(params: _, ret: _) => KUnknown, _ => KTag(name: constructor.name) }))
 }
 
@@ -6556,7 +6810,7 @@ function checkDecl(
           diags: d0,
         )
         let dInferredProp = match ret {
-          TEHole => match synthLast(items: body, tenv: tenv1) {
+          TEHole => match synthReturnLast(items: body, tenv: tenv1) {
             TBool => if (name == "toBool" || name == "eq" || name == "lt"
               || name == "le" || name == "gt" || name == "ge" || name == "has"
               || name == "contains") {
@@ -6613,18 +6867,7 @@ function checkDecl(
         None => THole,
         Some(t) => teToTyInEnv(te: t, tenv: tenv),
       }
-      let d2 = checkValueExprShape(
-        e: value,
-        tenv: tenv,
-        diags: requireValueExpr(e: value, diags: d1),
-      )
-      let d3 = checkExpr(
-        e: value,
-        env: env,
-        tenv: tenv,
-        expected: expected,
-        diags: d2,
-      )
+      let d3 = checkExpr(e: value, env: env, tenv: tenv, expected: expected, diags: d1)
       let inferred = synthExpr(e: value, tenv: tenv)
       produce if (exported && containsAnonymousRecord(t: inferred) == Yes) {
         produce recordRestError(span: span, diags: d3)
@@ -7054,6 +7297,7 @@ function checkStatementProduces(
             items: elseItems,
             diags: checkStatementProduces(items: thenItems, diags: diags),
           ),
+        EBlock(items: nested, span: _) => checkStatementProduces(items: nested, diags: diags),
         _ => diags,
       }
       produce checkStatementProduces(items: rest, diags: next)
@@ -7159,21 +7403,6 @@ function checkTypeDeclShape(
       CtorNullary(name: _) => diags,
       _ => diags,
     },
-    _ => diags,
-  }
-}
-
-function requireValueExpr(e: Expr, diags: List<Diagnostic>): List<Diagnostic> {
-  return match e {
-    EIf(cond: _, thenItems: _, elseItems: [], span: span) => list.append(
-      item: diag.errorHint(
-        code: "E0401",
-        span: span,
-        message: "`if` used as a value must have an `else` branch",
-        hint: "add an else branch with the same type",
-      ),
-      onto: diags,
-    ),
     _ => diags,
   }
 }
@@ -10442,6 +10671,14 @@ function typeListContainsAnonymousRecord(types: List<Ty>): Pred {
   }
 }
 
+/// R2: `List`/`Dict` storage never holds anonymous records, whether the
+/// literal is bound, passed or returned.
+function literalStorageRecords(types: List<Ty>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return if (typeListContainsAnonymousRecord(types: types) == Yes) {
+    produce recordRestError(span: span, diags: diags)
+  } else { produce diags }
+}
+
 function storageHoldsAnonymousRecord(t: Ty): Pred {
   return match t {
     TList(item: item) => containsAnonymousRecord(t: item),
@@ -10604,29 +10841,24 @@ function checkCallType(callee: Expr, vals: List<LabeledValue<Expr>>, env: Env, t
       let missingChecked = checkMissingCallLabels(expectedParams: expectedParams, vals: vals, span: span, diags: extraChecked)
       produce checkCallArgsAgainst(expectedParams: expectedParams, vals: vals, env: env, tenv: tenv, span: span, diags: missingChecked)
     },
-    calleeTy => checkExprs(items: argumentValues(args: vals), env: env, tenv: tenv, expected: THole, diags: if (valueTypeNotCallable(ty: calleeTy) == Yes) {
-      produce list.append(item: diag.errorHint(
-        code: "E0401",
-        span: exprSpan(e: callee),
-        message: "cannot call a value of type `" + tyName(t: calleeTy) + "`",
-        hint: "a local binding shadows any same-file function of the same name; rename the binding or the function",
-      ), onto: diags)
-    } else {
+    calleeTy => if (vals == [] && nullaryConstructorCall(callee: callee, tenv: tenv) == Yes) {
       produce diags
-    }),
+    } else {
+      produce checkCollectionValues(items: argumentValues(args: vals), env: env, tenv: tenv, expected: THole, diags: notCallable(callee: callee, ty: calleeTy, diags: diags))
+    },
   }
 }
 
-/// Concrete scalar and aggregate values are never callable. Calling one used
-/// to type-check silently while the emitters called the value (for example a
-/// `Bool` parameter shadowing a same-file function).
-function valueTypeNotCallable(ty: Ty): Pred {
+function notCallable(callee: Expr, ty: Ty, diags: List<Diagnostic>): List<Diagnostic> {
   return match ty {
-    TInt | TBool | TStr | TFloat => Yes,
-    TList(item: _) | TOption(item: _) | TResult(ok: _, err: _) | TAsyncResult(ok: _, err: _) | TRecord(fields: _) => Yes,
-    // A generic parameter is an abstract type with no operations.
-    TVar(_) => Yes,
-    _ => No,
+    // A missing binding or bad receiver has already been diagnosed.
+    THole | TNever => diags,
+    _ => list.append(item: diag.errorHint(
+      code: "E0401",
+      span: exprSpan(e: callee),
+      message: "cannot call a value of type `" + tyName(t: ty) + "`",
+      hint: "a local binding shadows any same-file function of the same name; rename the binding or the function",
+    ), onto: diags),
   }
 }
 
@@ -11229,10 +11461,10 @@ function checkCallArgsAgainstGo(expectedParams: List<LabeledValue<Ty>>, vals: Li
         Some(found) => {
             let value = found.value
             let actualTy = synthExpr(e: value, tenv: tenv)
-            let d2 = if (tyEq(a: expectedTy, b: actualTy) == Yes
+            let d2 = if (checksContextualType(e: value, expected: expectedTy) == Yes
+              || tyEq(a: expectedTy, b: actualTy) == Yes
               || tyIsNever(ty: actualTy) == Yes
               || literalFitsExpected(e: value, expected: expectedTy) == Yes
-              || dictLiteralFitsExpected(e: value, expected: expectedTy) == Yes
               || subsetAccepts(
                 expected: expectedTy,
                 got: actualTy,
@@ -11251,13 +11483,27 @@ function checkCallArgsAgainstGo(expectedParams: List<LabeledValue<Ty>>, vals: Li
                 onto: diags,
               )
             }
-            let d3 = checkCallArgStruct(
-              e: value,
-              env: env,
-              tenv: tenv,
-              expected: expectedTy,
-              diags: checkLinearSchemeCoercion(value: value, got: actualTy, expected: expectedTy, tenv: tenv, diags: d2),
-            )
+            let dScheme = checkLinearSchemeCoercion(value: value, got: actualTy, expected: expectedTy, tenv: tenv, diags: d2)
+            let listContext = match value {
+              EList(items: _, span: _) => match expectedTy {
+                TList(item: _) => tyEq(a: expectedTy, b: actualTy) == No,
+                _ => false,
+              },
+              _ => false,
+            }
+            let d3 = if (listContext) {
+              // Keep the precise element error and include the argument's
+              // type context only if contextual checking reports one.
+              let checked = checkCallArgStruct(e: value, env: env, tenv: tenv, expected: expectedTy, diags: [])
+              produce list.fold(over: checked, from: dScheme, with: (acc: List<Diagnostic>, issue: Diagnostic) =>
+                list.append(item: if (issue.code == "E0401") {
+                  produce Diagnostic(code: issue.code, span: issue.span, hint: issue.hint,
+                    message: issue.message + " (while checking argument: expected `" + typeDisplay(t: expectedTy)
+                      + "`, inferred `" + typeDisplay(t: actualTy) + "`)")
+                } else { produce issue }, onto: acc))
+            } else {
+              produce checkCallArgStruct(e: value, env: env, tenv: tenv, expected: expectedTy, diags: dScheme)
+            }
             produce checkCallArgsAgainstGo(expectedParams: rest, vals: vals, used: list.prepend(item: found.index, onto: used), env: env, tenv: tenv, span: span, diags: d3)
           },
       }
@@ -11347,8 +11593,7 @@ function checkLambda(
       produce list.append(item: diag.errorHint(code: "E0311", span: parameter.span, message: "lambda parameter `" + parameter.name + "` requires a complete type", hint: "annotate the parameter or supply a complete expected parameter type"), onto: typed)
     } else { produce typed }
   })
-  let shaped = checkValueExprShape(e: body, tenv: tenv1, diags: declared)
-  return checkExpr(e: body, env: env1, tenv: tenv1, expected: bodyExpected, diags: shaped)
+  return checkExpr(e: body, env: env1, tenv: tenv1, expected: bodyExpected, diags: declared)
 }
 
 function checkExternBorrowArguments(callee: Expr, values: List<LabeledValue<Expr>>, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
@@ -11668,7 +11913,7 @@ function checkPipeStage(
                 produce checkCallArgsAgainst(expectedParams: remainingParams, vals: vals, env: env, tenv: tenv, span: span, diags: d4)
             },
           },
-        _ => checkExprs(items: argumentValues(args: vals), env: env, tenv: tenv, expected: THole, diags: d1),
+        other => checkCollectionValues(items: argumentValues(args: vals), env: env, tenv: tenv, expected: THole, diags: notCallable(callee: callee, ty: other, diags: d1)),
       }
     },
     _ => {
@@ -11702,7 +11947,7 @@ function checkPipeStage(
               diags: d1,
             )
           },
-        _ => d1,
+        other => notCallable(callee: stage, ty: other, diags: d1),
       }
     },
   }
@@ -12367,6 +12612,20 @@ function checkExprs(
   expected: Ty,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
+  return checkExprsInRegion(items: items, env: env, tenv: tenv, expected: expected, produced: THole, valueTail: false, diags: diags)
+}
+
+/// `valueTail` marks a block whose final item supplies the value of the
+/// enclosing value region (directly or through tail statement-`if` braces).
+function checkExprsInRegion(
+  items: List<Expr>,
+  env: Env,
+  tenv: TypeEnv,
+  expected: Ty,
+  produced: Ty,
+  valueTail: Bool,
+  diags: List<Diagnostic>,
+): List<Diagnostic> {
   return match items {
     [] => diags,
     [e, ...rest] => match e {
@@ -12379,22 +12638,17 @@ function checkExprs(
           None => THole,
           Some(t) => teToTyInEnv(te: t, tenv: tenv),
         }
-        let dValue = checkValueExprShape(
-          e: value,
-          tenv: tenv,
-          diags: requireValueExpr(e: value, diags: namesShadowModule(names: [name], span: span, tenv: tenv, diags: d1)),
-        )
+        let dValue = namesShadowModule(names: [name], span: span, tenv: tenv, diags: d1)
         let dTyped = checkExpr(e: value, env: env, tenv: tenv, expected: want, diags: dValue)
-        let d2 = match ty {
-          None => checkBranchAgreement(e: value, tenv: tenv, diags: dTyped),
-          Some(_) => dTyped,
-        }
         let got = synthExpr(e: value, tenv: tenv)
-        let dStored = if (storageHoldsAnonymousRecord(t: got) == Yes
-          && dictLiteralFitsExpected(e: value, expected: want) == No) {
-          produce recordRestError(span: span, diags: d2)
+        let dStored = if (storageHoldsAnonymousRecord(t: got) == Yes && match value {
+          // A literal reports its own record elements.
+          EList(items: _, span: _) | EDict(entries: _, span: _) => false,
+          _ => true,
+        }) {
+          produce recordRestError(span: span, diags: dTyped)
         } else {
-          produce d2
+          produce dTyped
         }
         let tyB = match ty {
           Some(t) => functionLabelsFromValue(annotated: teToTyInEnv(te: t, tenv: tenv), value: got),
@@ -12415,17 +12669,19 @@ function checkExprs(
             known: knownExpr(e: value, tenv: tenv),
           )
         }
-        produce checkExprs(
+        produce checkExprsInRegion(
           items: rest,
           env: envB,
           tenv: tenvB,
           expected: expected,
+          produced: produced,
+          valueTail: valueTail,
           diags: dStored,
         )
       },
       ELetPattern(pat: pat, value: value, span: span) => {
         let valueTy = synthExpr(e: value, tenv: tenv)
-        let checked = checkBranchAgreement(e: value, tenv: tenv, diags: checkExpr(
+        let checked = checkExpr(
           e: value,
           env: env,
           tenv: tenv,
@@ -12437,12 +12693,14 @@ function checkExprs(
             diags: diags,
             span: span,
           ),
-        )))
-        produce checkExprs(
+        ))
+        produce checkExprsInRegion(
           items: rest,
           env: bindPattern(pat: pat, env: env),
           tenv: bindPatternTy(pat: pat, ty: valueTy, tenv: tenv),
           expected: expected,
+          produced: produced,
+          valueTail: valueTail,
           diags: checked,
         )
       },
@@ -12454,16 +12712,50 @@ function checkExprs(
             THole => lookupTy(tenv: tenv, name: "__uno_enclosing_return_type"),
             _ => expected,
           },
+          EProduce(inner: _, span: _) => produced,
+          EMatch(scrut: _, arms: _, span: _) => valueTail && rest == [] ? produced : THole,
           _ => THole,
         }
-        let d1 = checkExpr(e: e, env: env, tenv: tenv, expected: want, diags: diags)
+        let tail = valueTail && rest == []
+        let d1 = match e {
+          // A statement can produce for its surrounding region without
+          // producing a value on every path itself.
+          EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+            checkIfBranches(cond: cond, thenItems: thenItems, elseItems: elseItems, env: env, tenv: tenv, produced: produced, valueTail: tail, diags: diags),
+          EBlock(items: items, span: _) =>
+            checkExprsInRegion(items: items, env: env, tenv: tenv, expected: expected, produced: produced, valueTail: tail, diags: diags),
+          // The final `match` of a value region is that region's value, so
+          // its arms are value positions even without an expected type.
+          EMatch(scrut: scrut, arms: arms, span: span) => if (want == THole) {
+            produce checkMatchExpr(scrut: scrut, pats: arms, span: span, env: env, tenv: tenv, expected: THole, valueUsed: tail, diags: diags)
+          } else {
+            produce checkExpr(e: e, env: env, tenv: tenv, expected: want, diags: diags)
+          },
+          _ => checkExpr(e: e, env: env, tenv: tenv, expected: want, diags: diags),
+        }
+        // `produce` leaves its value region; B1 makes nested statement-`if`
+        // braces transparent, so only a bare `produce` is unconditional here.
+        let dReachable = match e {
+          EProduce(inner: _, span: _) => match rest {
+            [] => d1,
+            [next, ..._] => list.append(item: diag.errorHint(
+              code: "E0412",
+              span: exprSpan(e: next),
+              message: "unreachable code after `produce`",
+              hint: "`produce` leaves the value region; remove the following statements or move them before it",
+            ), onto: d1),
+          },
+          _ => d1,
+        }
         let nextTenv = fallthroughTypeEnv(e: e, tenv: tenv)
-        produce checkExprs(
+        produce checkExprsInRegion(
           items: rest,
           env: env,
           tenv: nextTenv,
           expected: expected,
-          diags: d1,
+          produced: produced,
+          valueTail: valueTail,
+          diags: dReachable,
         )
       },
     },
@@ -12477,34 +12769,24 @@ function checkExpr(
   expected: Ty,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
-  let dValue = match expected {
-    THole => diags,
-    _ => checkValueExprShape(
-      e: e,
-      tenv: tenv,
-      diags: requireValueExpr(e: e, diags: diags),
-    ),
+  if (expected == THole) {
+    return checkExprStruct(e: e, env: env, tenv: tenv, expected: expected, diags: diags)
   }
   let got = synthExpr(e: e, tenv: tenv)
-  let d0 = checkExprStruct(e: e, env: env, tenv: tenv, expected: expected, diags: checkLinearSchemeCoercion(value: e, got: got, expected: expected, tenv: tenv, diags: dValue))
+  let d0 = checkExprStruct(e: e, env: env, tenv: tenv, expected: expected, diags: checkLinearSchemeCoercion(value: e, got: got, expected: expected, tenv: tenv, diags: diags))
   return match expected {
     THole => d0,
-    _ => match got {
+    _ => if (checksContextualType(e: e, expected: expected) == Yes) {
+      produce d0
+    } else { produce match got {
       THole => d0,
       _ => if (tyEq(a: expected, b: got) == Yes
         || tyIsNever(ty: got) == Yes
         || literalFitsExpected(e: e, expected: expected) == Yes
-        || dictLiteralFitsExpected(e: e, expected: expected) == Yes
-        || subsetAccepts(expected: expected, got: got, e: e, tenv: tenv) == Yes
-        || matchExpressionFitsExpected(
-          e: e,
-          expected: expected,
-          tenv: tenv,
-        ) == Yes
-        || match expected {
-          TBool => tyHasToBoolInEnv(t: got, tenv: tenv) == Yes,
-          _ => false,
-        }) {
+        // `toBool` truthiness belongs only to condition positions
+        // (`checkToBoolExpr`, `!`, `&&`, `||`); a stored or passed `Bool`
+        // value is never converted implicitly.
+        || subsetAccepts(expected: expected, got: got, e: e, tenv: tenv) == Yes) {
         produce d0
       } else {
         let mismatchCode = match e {
@@ -12546,126 +12828,25 @@ function checkExpr(
           onto: d0,
         )
       },
+    } },
+  }
+}
+
+/// These expressions check the expected type at the inner values, where
+/// literal conversions and subset constructor checks have their evidence.
+function checksContextualType(e: Expr, expected: Ty): Pred {
+  return match valueExprOf(e: e) {
+    EIf(cond: _, thenItems: _, elseItems: _, span: _)
+    | ETernary(cond: _, thenExpr: _, elseExpr: _, span: _)
+    | EMatch(scrut: _, arms: _, span: _)
+    | EBlock(items: _, span: _) => Yes,
+    EList(items: _, span: _) => match expected { TList(item: _) => Yes, _ => No },
+    EDict(entries: _, span: _) => match expected {
+      TApplied(name: "uno:dict::Dict", args: [_, _]) => Yes,
+      _ => No,
     },
+    _ => No,
   }
-}
-
-/// A value-producing `match`, `if` or ternary bound by an unannotated `let`
-/// has no expected type, so its branches must agree with each other. Before
-/// this check, disagreeing branches synthesized an unknown type; a
-/// payload-narrowed binding (R-FLOW-REFINE) in one branch was then lowered to
-/// its payload while another branch produced the source `Option`, and the
-/// program failed later with a non-exhaustive match.
-function checkBranchAgreement(e: Expr, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
-  return match e {
-    EMatch(scrut: scrut, arms: arms, span: span) => checkArmAgreement(
-      scrut: scrut,
-      scrutTy: synthExpr(e: scrut, tenv: tenv),
-      arms: arms,
-      tenv: tenv,
-      found: None,
-      span: span,
-      diags: diags,
-    ),
-    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => match elseItems {
-      [] => diags,
-      [_, ..._] => {
-        let thenEnv = refineCondition(e: cond, truthy: Yes, tenv: tenv)
-        let elseEnv = refineCondition(e: cond, truthy: No, tenv: tenv)
-        let d1 = checkBlockBranch(items: thenItems, tenv: thenEnv, diags: diags)
-        let d2 = checkBlockBranch(items: elseItems, tenv: elseEnv, diags: d1)
-        produce checkBranchPair(
-          left: synthExpr(e: EBlock(items: thenItems, span: span), tenv: thenEnv),
-          right: synthExpr(e: EBlock(items: elseItems, span: span), tenv: elseEnv),
-          tenv: tenv,
-          span: span,
-          diags: d2,
-        )
-      },
-    },
-    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: span) => {
-      let thenEnv = refineCondition(e: cond, truthy: Yes, tenv: tenv)
-      let elseEnv = refineCondition(e: cond, truthy: No, tenv: tenv)
-      let d1 = checkBranchAgreement(e: thenExpr, tenv: thenEnv, diags: diags)
-      let d2 = checkBranchAgreement(e: elseExpr, tenv: elseEnv, diags: d1)
-      produce checkBranchPair(
-        left: synthExpr(e: thenExpr, tenv: thenEnv),
-        right: synthExpr(e: elseExpr, tenv: elseEnv),
-        tenv: tenv,
-        span: span,
-        diags: d2,
-      )
-    },
-    EProduce(inner: inner, span: _) => checkBranchAgreement(e: inner, tenv: tenv, diags: diags),
-    EBlock(items: items, span: _) => checkBlockBranch(items: items, tenv: tenv, diags: diags),
-    _ => diags,
-  }
-}
-
-function checkArmAgreement(
-  scrut: Expr,
-  scrutTy: Ty,
-  arms: List<MatchArm>,
-  tenv: TypeEnv,
-  found: Option<Ty>,
-  span: Span,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match arms {
-    [] => diags,
-    [arm, ...rest] => {
-      let armEnv = matchArmTypeEnv(scrut: scrut, pat: arm.pattern, scrutTy: scrutTy, tenv: tenv)
-      let bodyEnv = match arm.guard { None => armEnv, Some(condition) => refineCondition(e: condition, truthy: Yes, tenv: armEnv) }
-      let nested = checkBranchAgreement(e: arm.body, tenv: bodyEnv, diags: diags)
-      let bodyTy = synthExpr(e: arm.body, tenv: bodyEnv)
-      produce if (branchTypeUnknown(ty: bodyTy) == Yes) {
-        produce checkArmAgreement(scrut: scrut, scrutTy: scrutTy, arms: rest, tenv: tenv, found: found, span: span, diags: nested)
-      } else {
-        produce match found {
-          None => checkArmAgreement(scrut: scrut, scrutTy: scrutTy, arms: rest, tenv: tenv, found: Some(bodyTy), span: span, diags: nested),
-          Some(prior) => checkArmAgreement(
-            scrut: scrut, scrutTy: scrutTy, arms: rest, tenv: tenv, found: Some(prior), span: span,
-            diags: checkBranchPair(left: prior, right: bodyTy, tenv: tenv, span: exprSpan(e: arm.body), diags: nested),
-          ),
-        }
-      }
-    },
-  }
-}
-
-/// The produced value of a block branch, checked in the block's binding scope.
-function checkBlockBranch(items: List<Expr>, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
-  return match items {
-    [] => diags,
-    [last] => checkBranchAgreement(e: last, tenv: tenv, diags: diags),
-    [item, ...rest] => checkBlockBranch(items: rest, tenv: blockBindingTypeEnv(e: item, tenv: tenv), diags: diags),
-  }
-}
-
-function checkBranchPair(left: Ty, right: Ty, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
-  if (branchTypeUnknown(ty: left) == Yes || branchTypeUnknown(ty: right) == Yes) {
-    return diags
-  }
-  if (tyEq(a: left, b: right) == Yes
-    || parentAcceptsSubset(expected: left, got: right, tenv: tenv) == Yes
-    || parentAcceptsSubset(expected: right, got: left, tenv: tenv) == Yes
-    || (left == TInt && isIntegerTy(t: right) == Yes)
-    || (right == TInt && isIntegerTy(t: left) == Yes)) {
-    return diags
-  }
-  return list.append(
-    item: diag.errorHint(
-      code: "E0401",
-      span: span,
-      message: "branches of this value have different types: `" + tyName(t: left) + "` and `" + tyName(t: right) + "`",
-      hint: "make every branch produce the same type, or annotate the binding; a narrowed payload is not its source `Option`/`Result`",
-    ),
-    onto: diags,
-  )
-}
-
-function branchTypeUnknown(ty: Ty): Pred {
-  return if (ty == THole || tyIsNever(ty: ty) == Yes) { produce Yes } else { produce No }
 }
 
 function literalFitsExpected(e: Expr, expected: Ty): Pred {
@@ -12678,15 +12859,8 @@ function literalFitsExpected(e: Expr, expected: Ty): Pred {
   }
 }
 
-function dictLiteralFitsExpected(e: Expr, expected: Ty): Pred {
-  return match expected {
-    TApplied(name: "uno:dict::Dict", args: _) => match e { EDict(entries: _, span: _) => Yes, _ => No },
-    _ => No,
-  }
-}
-
 function integerLiteralValue(e: Expr): Option<Int> {
-  return match e {
+  return match valueExprOf(e: e) {
     EInt(value: value, span: _) => Some(value),
     EUnary(op: UNeg, operand: EInt(value: value, span: _), span: _) => match 0 - value {
       Ok(negative) => Some(negative),
@@ -12743,68 +12917,6 @@ function subsetAccepts(expected: Ty, got: Ty, e: Expr, tenv: TypeEnv): Pred {
   }
 }
 
-function matchExpressionFitsExpected(e: Expr, expected: Ty, tenv: TypeEnv): Pred {
-  return match e {
-    EReturn(inner: inner, span: _) => matchExpressionFitsExpected(
-      e: inner,
-      expected: expected,
-      tenv: tenv,
-    ),
-    EProduce(inner: inner, span: _) => matchExpressionFitsExpected(
-      e: inner,
-      expected: expected,
-      tenv: tenv,
-    ),
-    EMatch(scrut: scrut, arms: pats, span: _) => {
-      let scrutTy = synthExpr(e: scrut, tenv: tenv)
-      produce matchArmsFitExpected(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), scrutTy: scrutTy, expected: expected, tenv: tenv, arms: pats)
-    },
-    _ => No,
-  }
-}
-
-function matchArmsFitExpected(
-  scrut: Expr,
-  arms: List<MatchArm>,
-  remaining: Option<List<String>>,
-  scrutTy: Ty,
-  expected: Ty,
-  tenv: TypeEnv,
-): Pred {
-  return match arms {
-    [] => Yes,
-    [MatchArm(pattern: pat, guard: guard, body: body), ...restArms] => {
-          let armTy = residualArmType(
-            pat: pat,
-            remaining: remaining,
-            scrutTy: scrutTy,
-            tenv: tenv,
-          )
-          let refined = refineScrutineePattern(
-            scrut: scrut,
-            pat: pat,
-            scrutTy: armTy,
-            tenv: tenv,
-          )
-          let armTenv = bindPatternTy(pat: pat, ty: armTy, tenv: refined)
-          let got = synthExpr(e: body, tenv: armTenv)
-          if (tyEq(a: expected, b: got) == No
-            && subsetAccepts(expected: expected, got: got, e: body, tenv: armTenv) == No
-            && matchExpressionFitsExpected(e: body, expected: expected, tenv: armTenv) == No) {
-            produce No
-          } else {
-            produce matchArmsFitExpected(scrut: scrut, remaining: match guard {
-                Some(_) => remaining,
-                None => match remaining {
-                  None => None,
-                  Some(names) => Some(removeCoveredCtor(names: names, pat: pat)),
-                },
-              }, scrutTy: scrutTy, expected: expected, tenv: tenv, arms: restArms)
-          }
-        },
-  }
-}
-
 function parentAcceptsSubset(expected: Ty, got: Ty, tenv: TypeEnv): Pred {
   return match got {
     TNamed(subsetName) => match lookupTy(
@@ -12833,69 +12945,18 @@ function constructorNameOfExpr(e: Expr): Option<String> {
   }
 }
 
-/// Enforce the explicit `produce` protocol only for expression blocks that
-/// are actually used as values. Statement blocks and function bodies use
-/// their own `return` coverage rule.
-function checkValueExprShape(
-  e: Expr,
-  tenv: TypeEnv,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match e {
-    EReturn(inner: inner, span: _) => checkValueExprShape(
-      e: inner,
-      tenv: tenv,
-      diags: diags,
-    ),
-    EProduce(inner: inner, span: _) => checkValueExprShape(
-      e: inner,
-      tenv: tenv,
-      diags: diags,
-    ),
-    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => {
-      let d1 = checkValueBlock(items: thenItems, span: span, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv), diags: diags)
-      produce match elseItems {
-        [] => list.append(
-          item: diag.errorHint(
-            code: "E0412",
-            span: span,
-            message: "value-producing `if` requires an `else` branch",
-            hint: "add `else { produce <expr> }` so every value path produces",
-          ),
-          onto: d1,
-        ),
-        _ => checkValueBlock(items: elseItems, span: span, tenv: refineCondition(e: cond, truthy: No, tenv: tenv), diags: d1),
-      }
-    },
-    EMatch(scrut: scrut, arms: pats, span: _) =>
-      checkValueMatchBodies(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, diags: diags, arms: pats),
-    EBlock(items: items, span: span) =>
-      checkValueBlock(items: items, span: span, tenv: tenv, diags: diags),
-    _ => diags,
-  }
-}
-
-function checkValueMatchBodies(
-  scrut: Expr,
-  arms: List<MatchArm>,
-  scrutTy: Ty,
-  tenv: TypeEnv,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match arms {
-    [] => diags,
-    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => {
-        let next = match body {
-          EBlock(items: items, span: span) => checkValueBlock(
-            items: items,
-            span: span,
-            tenv: matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
-            diags: diags,
-          ),
-          _ => diags,
-        }
-        produce checkValueMatchBodies(scrut: scrut, scrutTy: scrutTy, tenv: tenv, diags: next, arms: restArms)
-      },
+/// Every used expression region has a value on each non-diverging path.
+function checkIfValueCoverage(cond: Expr, thenItems: List<Expr>, elseItems: List<Expr>, span: Span, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  let checked = checkValueBlock(items: thenItems, span: span, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv), diags: diags)
+  return match elseItems {
+    // R-IF-TOTAL-VALUE: an incomplete `if` has no value on its false path.
+    [] => list.append(item: diag.errorHint(
+      code: "E0401",
+      span: span,
+      message: "value-producing `if` requires an `else` branch",
+      hint: "add `else { produce <expr> }` so every value path produces",
+    ), onto: checked),
+    _ => checkValueBlock(items: elseItems, span: span, tenv: refineCondition(e: cond, truthy: No, tenv: tenv), diags: checked),
   }
 }
 
@@ -12906,79 +12967,91 @@ function checkValueBlock(
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   let dReturns = checkReturnsInValue(items: items, diags: diags)
-  let dTypes = match firstProducedType(items: items, tenv: tenv) {
-    None => dReturns,
-    Some(regionType) => checkProducedTypes(
-      items: items,
-      regionType: regionType,
-      tenv: tenv,
-      diags: dReturns,
+  if (blockAlwaysProduces(items: items, tenv: tenv) == Yes) {
+    return dReturns
+  }
+  return list.append(
+    item: diag.errorHint(
+      code: "E0412",
+      span: span,
+      message: "expression block `{ … }` must `produce` on every path",
+      hint: "write `produce <expr>` on every value path",
     ),
-  }
-  if (blockAlwaysProduces(items: items) == Yes) {
-    return dTypes
-  } else {
-    return list.append(
-      item: diag.errorHint(
-        code: "E0412",
-        span: span,
-        message: "expression block `{ … }` must `produce` on every path",
-        hint: "write `produce <expr>` on every value path",
-      ),
-      onto: dTypes,
-    )
-  }
+    onto: dReturns,
+  )
 }
 
-function blockAlwaysProduces(items: List<Expr>): Pred {
+function blockAlwaysProduces(items: List<Expr>, tenv: TypeEnv): Pred {
+  return blockProduces(items: items, tenv: tenv, tail: true)
+}
+
+/// Every path of a value region produces, diverges, or (for `tail`) ends in
+/// the region's final value expression. Earlier statements only exit the
+/// region through a bare or transparent statement-`if` `produce`.
+function blockProduces(items: List<Expr>, tenv: TypeEnv, tail: Bool): Pred {
   return match items {
     [] => No,
-    [item, ...rest] => if (exprAlwaysProduces(e: item) == Yes) {
+    [last] => itemProduces(e: last, tenv: tenv, tail: tail),
+    [item, ...rest] => if (itemProduces(e: item, tenv: tenv, tail: false) == Yes) {
       produce Yes
     } else {
-      produce blockAlwaysProduces(items: rest)
+      produce blockProduces(items: rest, tenv: blockBindingTypeEnv(e: item, tenv: tenv), tail: tail)
     },
   }
 }
 
-function exprAlwaysProduces(e: Expr): Pred {
+function itemProduces(e: Expr, tenv: TypeEnv, tail: Bool): Pred {
   return match e {
-    EProduce(inner: _, span: _) => Yes,
-    // It terminates the path for coverage even though value-region validation
-    // separately rejects it with E0841.
-    EReturn(inner: _, span: _) => Yes,
-    EPanic(inner: _, span: _) => Yes,
-    EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) =>
-      if (blockAlwaysProduces(items: thenItems) == Yes
-        && blockAlwaysProduces(items: elseItems) == Yes) {
+    EProduce(inner: _, span: _) | EReturn(inner: _, span: _) | EPanic(inner: _, span: _) => Yes,
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+      if (blockProduces(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv), tail: tail) == Yes
+        && blockProduces(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv), tail: tail) == Yes) {
         produce Yes
       } else {
         produce No
       },
-    EMatch(scrut: _, arms: bodies, span: _) =>
-      allBodiesProduce(bodies: armBodies(arms: bodies)),
-    EBlock(items: items, span: _) => blockAlwaysProduces(items: items),
-    _ => No,
-  }
-}
-
-function allBodiesProduce(bodies: List<Expr>): Pred {
-  return match bodies {
-    [] => No,
-    [body, ...rest] => if (bodyProduces(e: body) == No) {
-      produce No
+    // A final `match` is the region's value when every arm has one. Match
+    // arms are their own value regions, so an earlier `match` statement
+    // leaves the enclosing region only when every arm diverges.
+    EMatch(scrut: _, arms: _, span: _) => if (tail) {
+      produce valueExprCovers(e: e, tenv: tenv)
     } else {
-      produce match rest { [] => Yes, _ => allBodiesProduce(bodies: rest) }
+      produce tyIsNever(ty: synthExpr(e: e, tenv: tenv))
     },
+    EBlock(items: items, span: _) => blockProduces(items: items, tenv: tenv, tail: tail),
+    ECall(callee: _, args: _, span: _) => tyIsNever(ty: synthExpr(e: e, tenv: tenv)),
+    _ => No,
   }
 }
 
-function bodyProduces(e: Expr): Pred {
+/// A value expression has a value on every non-diverging path: a value `if`
+/// needs both branches to produce and every `match` arm must have a value.
+function valueExprCovers(e: Expr, tenv: TypeEnv): Pred {
   return match e {
-    EBlock(items: items, span: _) => blockAlwaysProduces(items: items),
-    EProduce(inner: _, span: _) => Yes,
-    EPanic(inner: _, span: _) => Yes,
-    _ => No,
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+      if (blockAlwaysProduces(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv)) == Yes
+        && blockAlwaysProduces(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv)) == Yes) {
+        produce Yes
+      } else {
+        produce No
+      },
+    EMatch(scrut: scrut, arms: arms, span: _) => match arms {
+      [] => No,
+      _ => allArmValuesCover(scrut: scrut, arms: arms, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv),
+    },
+    EBlock(items: items, span: _) => blockAlwaysProduces(items: items, tenv: tenv),
+    _ => Yes,
+  }
+}
+
+function allArmValuesCover(scrut: Expr, arms: List<MatchArm>, scrutTy: Ty, tenv: TypeEnv): Pred {
+  return match arms {
+    [] => Yes,
+    [MatchArm(pattern: pat, guard: guard, body: body), ...rest] => if (
+      valueExprCovers(e: body, tenv: guardedMatchArmEnv(scrut: scrut, pat: pat, guard: guard, scrutTy: scrutTy, tenv: tenv)) == Yes
+    ) {
+      produce allArmValuesCover(scrut: scrut, arms: rest, scrutTy: scrutTy, tenv: tenv)
+    } else { produce No },
   }
 }
 
@@ -13039,136 +13112,53 @@ function matchArmTypeEnv(scrut: Expr, pat: Pattern, scrutTy: Ty, tenv: TypeEnv):
   )
 }
 
-function firstProducedType(items: List<Expr>, tenv: TypeEnv): Option<Ty> {
+/// Collect the explicit outputs that reach this value region, in source order
+/// (`acc` is reversed). Statement fallthrough, return and panic supply no type.
+/// A final `match` (directly or through tail statement-`if` braces) is the
+/// region's value; an earlier `match` statement's arms are arm-local regions.
+function producedTypes(items: List<Expr>, tenv: TypeEnv, tail: Bool, acc: List<Ty>): List<Ty> {
   return match items {
-    [] => None,
-    [item, ...rest] => match firstProducedInExpr(e: item, tenv: tenv) {
-      Some(t) => Some(t),
-      None => firstProducedType(items: rest, tenv: blockBindingTypeEnv(e: item, tenv: tenv)),
-    },
-  }
-}
-
-function firstProducedInExpr(e: Expr, tenv: TypeEnv): Option<Ty> {
-  return match e {
-    EProduce(inner: inner, span: _) => Some(synthExpr(e: inner, tenv: tenv)),
-    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
-      match firstProducedType(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv)) {
-        Some(t) => Some(t),
-        None => firstProducedType(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv)),
-      },
-    EMatch(scrut: scrut, arms: pats, span: _) =>
-      firstProducedInBodies(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, arms: pats),
-    EBlock(items: items, span: _) => firstProducedType(items: items, tenv: tenv),
-    _ => None,
-  }
-}
-
-function firstProducedInBodies(
-  scrut: Expr,
-  arms: List<MatchArm>,
-  scrutTy: Ty,
-  tenv: TypeEnv,
-): Option<Ty> {
-  return match arms {
-    [] => None,
-    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => match firstProducedInExpr(
-        e: body,
-        tenv: matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
-      ) {
-        Some(t) => Some(t),
-        None => firstProducedInBodies(scrut: scrut, scrutTy: scrutTy, tenv: tenv, arms: restArms),
-      },
-  }
-}
-
-function checkProducedTypes(
-  items: List<Expr>,
-  regionType: Ty,
-  tenv: TypeEnv,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match items {
-    [] => diags,
-    [item, ...rest] => checkProducedTypes(
+    [] => acc,
+    [item] => producedExprTypes(e: item, tenv: tenv, tail: tail, acc: acc),
+    [item, ...rest] => producedTypes(
       items: rest,
-      regionType: regionType,
       tenv: blockBindingTypeEnv(e: item, tenv: tenv),
-      diags: checkProducedTypesExpr(
-        e: item,
-        regionType: regionType,
-        tenv: tenv,
-        diags: diags,
-      ),
+      tail: tail,
+      acc: producedExprTypes(e: item, tenv: tenv, tail: false, acc: acc),
     ),
   }
 }
 
-function checkProducedTypesExpr(
-  e: Expr,
-  regionType: Ty,
-  tenv: TypeEnv,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
+function producedExprTypes(e: Expr, tenv: TypeEnv, tail: Bool, acc: List<Ty>): List<Ty> {
   return match e {
-    EProduce(inner: inner, span: span) => {
-      let actual = synthExpr(e: inner, tenv: tenv)
-      produce if (tyEq(a: regionType, b: actual) == Yes) {
-        produce diags
-      } else {
-        produce list.append(
-          item: diag.error(
-            code: "E0412",
-            span: span,
-            message: "produce type mismatch: expected `" + tyName(t: regionType)
-              + "`, found `" + tyName(t: actual) + "`",
-          ),
-          onto: diags,
-        )
-      }
-    },
-    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
-      let d1 = checkProducedTypes(
-        items: thenItems,
-        regionType: regionType,
-        tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv),
-        diags: diags,
-      )
-      produce checkProducedTypes(
-        items: elseItems,
-        regionType: regionType,
-        tenv: refineCondition(e: cond, truthy: No, tenv: tenv),
-        diags: d1,
-      )
-    },
-    EMatch(scrut: scrut, arms: pats, span: _) =>
-      checkProducedTypesBodies(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), regionType: regionType, tenv: tenv, diags: diags, arms: pats),
-    EBlock(items: items, span: _) => checkProducedTypes(
-      items: items,
-      regionType: regionType,
-      tenv: tenv,
-      diags: diags,
+    EProduce(inner: inner, span: _) => list.prepend(item: synthExpr(e: inner, tenv: tenv), onto: acc),
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => producedTypes(
+      items: elseItems,
+      tenv: refineCondition(e: cond, truthy: No, tenv: tenv),
+      tail: tail,
+      acc: producedTypes(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv), tail: tail, acc: acc),
     ),
-    _ => diags,
+    EMatch(scrut: scrut, arms: arms, span: _) => if (tail) {
+      produce matchBodyTypes(scrut: scrut, arms: arms, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, acc: acc)
+    } else { produce acc },
+    EBlock(items: items, span: _) => producedTypes(items: items, tenv: tenv, tail: tail, acc: acc),
+    _ => acc,
   }
 }
 
-function checkProducedTypesBodies(
-  scrut: Expr,
-  arms: List<MatchArm>,
-  scrutTy: Ty,
-  regionType: Ty,
-  tenv: TypeEnv,
-  diags: List<Diagnostic>,
-): List<Diagnostic> {
-  return match arms {
-    [] => diags,
-    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => checkProducedTypesBodies(scrut: scrut, scrutTy: scrutTy, regionType: regionType, tenv: tenv, diags: checkProducedTypesExpr(
-          e: body,
-          regionType: regionType,
-          tenv: matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
-          diags: diags,
-        ), arms: restArms),
+function joinProducedTypes(items: List<Expr>, tenv: TypeEnv, found: Ty): Option<Ty> {
+  return joinTypeValues(types: list.reverse(of: producedTypes(items: items, tenv: tenv, tail: true, acc: [])), tenv: tenv, found: found)
+}
+
+function joinProducedExpr(e: Expr, tenv: TypeEnv, found: Ty): Option<Ty> {
+  return joinTypeValues(types: list.reverse(of: producedExprTypes(e: e, tenv: tenv, tail: true, acc: [])), tenv: tenv, found: found)
+}
+
+function guardedMatchArmEnv(scrut: Expr, pat: Pattern, guard: Option<Expr>, scrutTy: Ty, tenv: TypeEnv): TypeEnv {
+  let armEnv = matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv)
+  return match guard {
+    Some(condition) => refineCondition(e: condition, truthy: Yes, tenv: armEnv),
+    None => armEnv,
   }
 }
 
@@ -13325,33 +13315,25 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
       synthExpr(e: storage, tenv: tenv),
     EReturn(inner: inner, span: _) => synthExpr(e: inner, tenv: tenv),
     EProduce(inner: inner, span: _) => synthExpr(e: inner, tenv: tenv),
-    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
-      let t1 = synthLast(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv))
-      let t2 = synthLast(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv))
-      produce if (tyEq(a: t1, b: t2) == Yes) {
-        produce t1
-      } else {
-        produce THole
-      }
+    EIf(cond: _, thenItems: _, elseItems: _, span: _) => match joinProducedExpr(e: e, tenv: tenv, found: TNever) {
+      // No produced rvalue is not by itself evidence that execution stops.
+      Some(TNever) => itemProduces(e: e, tenv: tenv, tail: false) == Yes ? TNever : TUnit,
+      joined => joinedTypeOrHole(joined: joined),
     },
-    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => {
-      let t1 = synthExpr(e: thenExpr, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv))
-      let t2 = synthExpr(e: elseExpr, tenv: refineCondition(e: cond, truthy: No, tenv: tenv))
-      produce if (tyEq(a: t1, b: t2) == Yes) { produce t1 } else { produce THole }
-    },
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => joinedTypeOrHole(joined: joinTernaryTypes(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, tenv: tenv)),
     EMatch(scrut: scrut, arms: pats, span: _) =>
-      synthMatchBodiesWithPatterns(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, arms: pats),
-    EBlock(items: items, span: _) => match firstProducedType(items: items, tenv: tenv) {
-      Some(t) => t,
-      None => synthLast(items: items, tenv: tenv),
+      joinedTypeOrHole(joined: joinMatchBodies(scrut: scrut, scrutTy: synthExpr(e: scrut, tenv: tenv), tenv: tenv, arms: pats, found: TNever)),
+    EBlock(items: items, span: _) => match joinProducedTypes(items: items, tenv: tenv, found: TNever) {
+      Some(TNever) => synthLast(items: items, tenv: tenv),
+      joined => joinedTypeOrHole(joined: joined),
     },
     ELambda(params: params, body: body, span: _) => TFun(params: list.map(over: (params), transform: (param: Param) => LabeledValue(label: Some(param.name), value: teToTyInEnv(te: param.ty, tenv: (tenv)))), ret: synthExpr(e: body, tenv: bindParamTys(params: params, tenv: tenv))),
-    EList(items: items, span: _) => match items {
-      [] => TList(item: THole),
-      [first, ..._] => TList(item: synthExpr(e: first, tenv: tenv)),
-    },
+    EList(items: items, span: _) => TList(item: joinedTypeOrHole(joined: joinExprTypes(items: items, tenv: tenv, found: THole))),
     ERecord(fields: vals, span: _) => TRecord(fields: list.map(over: vals, transform: (field: NamedValue<Expr>) => NamedValue(name: field.name, value: synthExpr(e: field.value, tenv: tenv)))),
-    EDict(entries: _, span: _) => TApplied(name: "uno:dict::Dict", args: [THole, THole]),
+    EDict(entries: entries, span: _) => TApplied(name: "uno:dict::Dict", args: [
+      joinedTypeOrHole(joined: joinExprTypes(items: dictionaryKeys(entries: entries), tenv: tenv, found: THole)),
+      joinedTypeOrHole(joined: joinExprTypes(items: dictionaryValues(entries: entries), tenv: tenv, found: THole)),
+    ]),
     EField(base: base, name: name, span: span) => match knownExpressionKey(
       e: EField(base: base, name: name, span: span),
       tenv: tenv,
@@ -13370,8 +13352,8 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
       _ => THole,
     },
     EIndex(base: base, index: _, span: _) => match synthExpr(e: base, tenv: tenv) {
-      TRecord(fields: fields) => TOption(item: uniformFieldType(fields: fields)),
-      TApplied(name: "uno:dict::Dict", args: _) => TOption(item: THole),
+      TRecord(fields: fields) => TOption(item: joinedTypeOrHole(joined: joinTypeValues(types: recordFieldTypes(fields: fields), tenv: tenv, found: THole))),
+      TApplied(name: "uno:dict::Dict", args: [_, value]) => TOption(item: value),
       _ => THole,
     },
     EPipe(op: op, subject: subject, stage: stage, span: _) => match op {
@@ -13394,7 +13376,7 @@ function synthExpr(e: Expr, tenv: TypeEnv): Ty {
       _ => THole,
     },
     EAwait(inner: inner, span: _) => synthExpr(e: inner, tenv: tenv),
-    EPanic(inner: _, span: _) => THole,
+    EPanic(inner: _, span: _) => TNever,
     EInspect(inner: _, span: _) => TStr,
     ELet(name: _, linear: _, ty: _, value: value, span: _) => synthExpr(e: value, tenv: tenv),
     ELetPattern(pat: _, value: value, span: _) => synthExpr(e: value, tenv: tenv),
@@ -13410,35 +13392,129 @@ function synthUnrefinedField(base: Expr, name: String, tenv: TypeEnv): Ty {
 }
 
 function lookupFieldType(ty: Ty, name: String, tenv: TypeEnv): Ty {
+  return joinedTypeOrHole(joined: valueFieldType(ty: ty, name: name, tenv: tenv))
+}
+
+function checkValueField(ty: Ty, name: String, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  if (fieldReceiverHasNoFields(ty: ty) == Yes) {
+    return list.append(item: diag.error(
+      code: "E0311",
+      span: span,
+      message: "field access requires a record value, found `" + tyName(t: ty) + "`",
+    ), onto: diags)
+  }
   return match ty {
-    TRecord(fields: fields) => lookupRecordField(fields: fields, name: name),
-    TNamed(_) | TApplied(name: _, args: _) => match nominalShapeSchema(ty: ty, tenv: tenv) {
-      TRecord(fields: fields) => lookupRecordField(fields: fields, name: name),
-      _ => THole,
+    THole | TNever => diags,
+    _ => {
+      // An imported subset carries its own privacy keys (the importer binds
+      // them under the subset's name), so check the receiver and its parent.
+      let selfName = nominalTyName(ty: ty)
+      let ownerName = match ty {
+        TApplied(name: _, args: _) => match singleSubsetConstructor(ty: ty, tenv: tenv) {
+          Some(NamedValue(_, parent)) => nominalTyName(ty: parent),
+          None => selfName,
+        },
+        _ => nominalTyName(ty: subsetParentOrSelf(ty: ty, tenv: tenv)),
+      }
+      let privateField = privateFieldBlocked(typeName: selfName, fieldName: name, tenv: tenv) == Yes
+        || (ownerName != selfName && privateFieldBlocked(typeName: ownerName, fieldName: name, tenv: tenv) == Yes)
+      produce if (privateField) {
+        produce list.append(item: diag.errorHint(
+          code: "E0634",
+          span: span,
+          message: "field `" + name + "` of `" + tyName(t: ty) + "` is private to its defining module",
+          hint: "use the package API; private fields are not part of the public surface",
+        ), onto: diags)
+      } else {
+        produce match valueFieldType(ty: ty, name: name, tenv: tenv) {
+          Some(_) => diags,
+          None => list.append(item: diag.error(
+            code: "E0601",
+            span: span,
+            message: "`" + tyName(t: ty) + "` has no field `" + name + "`",
+          ), onto: diags),
+        }
+      }
     },
-    _ => THole,
   }
 }
 
-function uniformFieldType(fields: List<NamedValue<Ty>>): Ty {
+function nominalTyName(ty: Ty): String {
+  return match ty { TNamed(found) | TApplied(name: found, args: _) => found, _ => "" }
+}
+
+function privateFieldBlocked(typeName: String, fieldName: String, tenv: TypeEnv): Pred {
+  return if (typeName == "") {
+    produce No
+  } else {
+    produce match lookupKnown(tenv: tenv, name: privateFieldAccessKey(typeName: typeName, fieldName: fieldName)) {
+      KBool(value: true) => hasTyBinding(tenv: tenv, name: typeCtorSetName(typeName: typeName)) == Yes ? No : Yes,
+      _ => No,
+    }
+  }
+}
+
+/// Builtin scalars, functions, collections and generic parameters have no
+/// fields at all (E0311); a record or nominal shape merely lacks this one
+/// (E0601).
+function fieldReceiverHasNoFields(ty: Ty): Pred {
+  return match ty {
+    THole | TNever | TModule(path: _) | TRecord(fields: _) | TApplied(name: _, args: _) => No,
+    TNamed(_) => isIntegerTy(t: ty),
+    _ => Yes,
+  }
+}
+
+function valueFieldType(ty: Ty, name: String, tenv: TypeEnv): Option<Ty> {
+  return match ty {
+    TRecord(fields: fields) => findFieldType(fields: fields, name: name),
+    TNamed(typeName) | TApplied(name: typeName, args: _) => match lookupTy(tenv: tenv, name: typeSchemaName(typeName: typeName)) {
+      TRecord(fields: fields) => findFieldType(fields: fields, name: name),
+      TFun(params: params, ret: nominal) => match ty {
+        TApplied(name: _, args: _) => findParameterField(params: specializeConstructorParameters(parameters: params, nominal: nominal, actual: ty), name: name),
+        _ => findParameterField(params: params, name: name),
+      },
+      // A local single-constructor subset projects its constructor's fields;
+      // a generic one applies its arguments to the parent (`NonEmpty<Int>`
+      // reads `Data`'s fields of `Packet<Int>`), as an importer sees it.
+      _ => match singleSubsetConstructor(ty: ty, tenv: tenv) {
+        Some(NamedValue(ctor, parent)) => match lookupConstructorForType(name: ctor, ty: parent, binds: typeBindsForName(tenv: tenv, name: ctor)) {
+          TFun(params: parameters, ret: nominal) => findParameterField(params: specializeConstructorParameters(parameters: parameters, nominal: nominal, actual: parent), name: name),
+          _ => None,
+        },
+        None => None,
+      },
+    },
+    _ => None,
+  }
+}
+
+function singleSubsetConstructor(ty: Ty, tenv: TypeEnv): Option<NamedValue<Ty>> {
+  return match ty {
+    TNamed(subset) => match lookupTy(tenv: tenv, name: typeSubsetName(typeName: subset)) {
+      TRecord(fields: [NamedValue(ctor, parent)]) => Some(NamedValue(name: ctor, value: parent)),
+      _ => None,
+    },
+    TApplied(name: subset, args: arguments) => match lookupTy(tenv: tenv, name: typeSubsetName(typeName: subset)) {
+      TRecord(fields: [NamedValue(ctor, TNamed(parent))]) => Some(NamedValue(name: ctor, value: TApplied(name: parent, args: arguments))),
+      TRecord(fields: [NamedValue(ctor, parent)]) => Some(NamedValue(name: ctor, value: parent)),
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
+function findParameterField(params: List<LabeledValue<Ty>>, name: String): Option<Ty> {
+  return match params {
+    [] => None,
+    [param, ...rest] => param.label == Some(name) ? Some(param.value) : findParameterField(params: rest, name: name),
+  }
+}
+
+function findFieldType(fields: List<NamedValue<Ty>>, name: String): Option<Ty> {
   return match fields {
-    [] => THole,
-    [NamedValue(_, first), ...rest] => if (allTypesEqualTo(types: recordFieldTypes(fields: rest), expected: first) == Yes) {
-      produce first
-    } else {
-      produce THole
-    },
-  }
-}
-
-function allTypesEqualTo(types: List<Ty>, expected: Ty): Pred {
-  return match types {
-    [] => Yes,
-    [item, ...rest] => if (tyEq(a: item, b: expected) == Yes) {
-      produce allTypesEqualTo(types: rest, expected: expected)
-    } else {
-      produce No
-    },
+    [] => None,
+    [field, ...rest] => field.name == name ? Some(field.value) : findFieldType(fields: rest, name: name),
   }
 }
 
@@ -13586,51 +13662,248 @@ function synthLast(items: List<Expr>, tenv: TypeEnv): Ty {
   }
 }
 
-
-
-
-function synthMatchBodiesWithPatterns(
-  scrut: Expr,
-  arms: List<MatchArm>,
-  scrutTy: Ty,
-  tenv: TypeEnv,
-): Ty {
-  return synthMatchBodiesWithPatternsGo(scrut: scrut, scrutTy: scrutTy, tenv: tenv, found: None, arms: arms)
+/// Omitted-return inference: the final statement's `return` values, joined
+/// across `if`/`else` branches and nested blocks.
+function synthReturnLast(items: List<Expr>, tenv: TypeEnv): Ty {
+  return match items {
+    [] => TUnit,
+    [e] => match e {
+      EReturn(inner: inner, span: _) => synthExpr(e: inner, tenv: tenv),
+      EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => joinedTypeOrHole(joined: joinTy(
+        a: synthReturnLast(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv)),
+        b: synthReturnLast(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv)),
+        tenv: tenv,
+      )),
+      EBlock(items: nested, span: _) => synthReturnLast(items: nested, tenv: tenv),
+      _ => synthExpr(e: e, tenv: tenv),
+    },
+    // A diverging tail (`panic`) contributes nothing; the function's result
+    // is then the join of the explicit `return`s in earlier statements.
+    [item, ...rest] => match synthReturnLast(items: rest, tenv: blockBindingTypeEnv(e: item, tenv: tenv)) {
+      TNever => match statementReturnType(e: item, tenv: tenv) { Some(ty) => ty, None => TNever },
+      tail => tail,
+    },
+  }
 }
 
-/// Synthesize the common concrete type of every reachable match body. `panic`
-/// and other bottom/unknown bodies synthesize as `THole`; they cannot force a
-/// useful later arm to lose its type. The previous first-arm-only rule made
-/// the ubiquitous `Err(error) => panic(error.message), Ok(value) => value`
-/// shape erase `value` to `_`, allowing nominally incompatible calls through.
-function synthMatchBodiesWithPatternsGo(
+/// The join of explicit `return` types in a statement's branches; `None` when
+/// it contains no `return`, and `THole` when the returns disagree.
+function statementReturnType(e: Expr, tenv: TypeEnv): Option<Ty> {
+  return match e {
+    EReturn(inner: inner, span: _) => Some(synthExpr(e: inner, tenv: tenv)),
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => joinReturnTypes(
+      a: statementsReturnType(items: thenItems, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv)),
+      b: statementsReturnType(items: elseItems, tenv: refineCondition(e: cond, truthy: No, tenv: tenv)),
+      tenv: tenv,
+    ),
+    EBlock(items: nested, span: _) => statementsReturnType(items: nested, tenv: tenv),
+    _ => None,
+  }
+}
+
+function statementsReturnType(items: List<Expr>, tenv: TypeEnv): Option<Ty> {
+  return match items {
+    [] => None,
+    [item, ...rest] => joinReturnTypes(
+      a: statementReturnType(e: item, tenv: tenv),
+      b: statementsReturnType(items: rest, tenv: blockBindingTypeEnv(e: item, tenv: tenv)),
+      tenv: tenv,
+    ),
+  }
+}
+
+function joinReturnTypes(a: Option<Ty>, b: Option<Ty>, tenv: TypeEnv): Option<Ty> {
+  return match a {
+    None => b,
+    Some(left) => match b {
+      None => Some(left),
+      Some(right) => Some(joinedTypeOrHole(joined: joinTy(a: left, b: right, tenv: tenv))),
+    },
+  }
+}
+
+
+
+
+function joinedTypeOrHole(joined: Option<Ty>): Ty {
+  return match joined { None => THole, Some(ty) => ty }
+}
+
+/// A partially-known context (`Option<_>` from an uninstantiated generic
+/// parameter) checks the known outer parts contextually, but alternatives
+/// must still agree on the unknown parts.
+function tyContainsHole(ty: Ty): Pred {
+  return match ty {
+    THole => Yes,
+    TList(item: item) => tyContainsHole(ty: item),
+    TOption(item: item) => tyContainsHole(ty: item),
+    TResult(ok: ok, err: err) => tysContainHole(types: [ok, err]),
+    TAsyncResult(ok: ok, err: err) => tysContainHole(types: [ok, err]),
+    TApplied(name: _, args: args) => tysContainHole(types: args),
+    TRecord(fields: fields) => tysContainHole(types: list.map(over: fields, transform: (field: NamedValue<Ty>) => field.value)),
+    TFun(params: params, ret: ret) => tysContainHole(
+      types: list.prepend(item: ret, onto: list.map(over: params, transform: (param: LabeledValue<Ty>) => param.value)),
+    ),
+    _ => No,
+  }
+}
+
+function tysContainHole(types: List<Ty>): Pred {
+  return match types {
+    [] => No,
+    [ty, ...rest] => if (tyContainsHole(ty: ty) == Yes) { produce Yes } else { produce tysContainHole(types: rest) },
+  }
+}
+
+/// Every alternative value must join; the diagnostic names the first two
+/// disagreeing types (the accumulated join and the next alternative).
+function checkTypesJoin(types: List<Ty>, found: Ty, tenv: TypeEnv, code: String, message: String, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return match types {
+    [] => diags,
+    [ty, ...rest] => match joinTy(a: found, b: ty, tenv: tenv) {
+      Some(next) => checkTypesJoin(types: rest, found: next, tenv: tenv, code: code, message: message, span: span, diags: diags),
+      None => list.append(item: diag.error(
+        code: code,
+        span: span,
+        message: if (code == "E0412") {
+          produce message + ": expected `" + typeDisplay(t: found) + "`, found `" + typeDisplay(t: ty) + "`"
+        } else {
+          produce message + ": `" + typeDisplay(t: found) + "` and `" + typeDisplay(t: ty) + "`"
+        },
+      ), onto: diags),
+    },
+  }
+}
+
+function checkCollectionItems(items: List<Expr>, env: Env, tenv: TypeEnv, expected: Ty, message: String, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  let checked = checkCollectionValues(items: items, env: env, tenv: tenv, expected: expected, diags: diags)
+  return if (tyContainsHole(ty: expected) == Yes) {
+    produce checkTypesJoin(types: exprTypes(items: items, tenv: tenv), found: THole, tenv: tenv, code: "E0401", message: message, span: span, diags: checked)
+  } else { produce checked }
+}
+
+function exprTypes(items: List<Expr>, tenv: TypeEnv): List<Ty> {
+  return list.map(over: items, transform: (item: Expr) => synthExpr(e: item, tenv: tenv))
+}
+
+function checkCollectionValues(items: List<Expr>, env: Env, tenv: TypeEnv, expected: Ty, diags: List<Diagnostic>): List<Diagnostic> {
+  return match items {
+    [] => diags,
+    [item, ...rest] => checkCollectionValues(items: rest, env: env, tenv: tenv, expected: expected, diags: checkExpr(e: item, env: env, tenv: tenv, expected: expected, diags: diags)),
+  }
+}
+
+function joinTypeValues(types: List<Ty>, tenv: TypeEnv, found: Ty): Option<Ty> {
+  return match types {
+    [] => Some(found),
+    [ty, ...rest] => match joinTy(a: found, b: ty, tenv: tenv) {
+      None => None,
+      Some(next) => joinTypeValues(types: rest, tenv: tenv, found: next),
+    },
+  }
+}
+
+function joinExprTypes(items: List<Expr>, tenv: TypeEnv, found: Ty): Option<Ty> {
+  return joinTypeValues(types: exprTypes(items: items, tenv: tenv), tenv: tenv, found: found)
+}
+
+function ternaryTypes(cond: Expr, thenExpr: Expr, elseExpr: Expr, tenv: TypeEnv): List<Ty> {
+  return [
+    synthExpr(e: thenExpr, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv)),
+    synthExpr(e: elseExpr, tenv: refineCondition(e: cond, truthy: No, tenv: tenv)),
+  ]
+}
+
+function joinTernaryTypes(cond: Expr, thenExpr: Expr, elseExpr: Expr, tenv: TypeEnv): Option<Ty> {
+  return joinTypeValues(types: ternaryTypes(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, tenv: tenv), tenv: tenv, found: THole)
+}
+
+function matchBodyTypes(scrut: Expr, arms: List<MatchArm>, scrutTy: Ty, tenv: TypeEnv, acc: List<Ty>): List<Ty> {
+  return match arms {
+    [] => acc,
+    [MatchArm(pattern: pat, guard: guard, body: body), ...restArms] => matchBodyTypes(
+      scrut: scrut,
+      arms: restArms,
+      scrutTy: scrutTy,
+      tenv: tenv,
+      acc: list.prepend(
+        item: synthExpr(e: body, tenv: guardedMatchArmEnv(scrut: scrut, pat: pat, guard: guard, scrutTy: scrutTy, tenv: tenv)),
+        onto: acc,
+      ),
+    ),
+  }
+}
+
+function joinMatchBodies(
   scrut: Expr,
   arms: List<MatchArm>,
   scrutTy: Ty,
   tenv: TypeEnv,
-  found: Option<Ty>,
-): Ty {
-  return match arms {
-    [] => match found | None => THole | Some(ty) => ty,
-    [MatchArm(pattern: pat, guard: _, body: body), ...restArms] => {
-        let bodyTy = synthExpr(
-          e: body,
-          tenv: matchArmTypeEnv(scrut: scrut, pat: pat, scrutTy: scrutTy, tenv: tenv),
+  found: Ty,
+): Option<Ty> {
+  return joinTypeValues(types: list.reverse(of: matchBodyTypes(scrut: scrut, arms: arms, scrutTy: scrutTy, tenv: tenv, acc: [])), tenv: tenv, found: found)
+}
+
+function checkIfBranches(cond: Expr, thenItems: List<Expr>, elseItems: List<Expr>, env: Env, tenv: TypeEnv, produced: Ty, valueTail: Bool, diags: List<Diagnostic>): List<Diagnostic> {
+  let d1 = checkToBoolExpr(e: cond, env: env, tenv: tenv, diags: checkConstIf(cond: cond, tenv: tenv, diags: diags))
+  let d2 = checkExprsInRegion(items: thenItems, env: env, tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv), expected: THole, produced: produced, valueTail: valueTail, diags: d1)
+  return checkExprsInRegion(items: elseItems, env: env, tenv: refineCondition(e: cond, truthy: No, tenv: tenv), expected: THole, produced: produced, valueTail: valueTail, diags: d2)
+}
+
+function checkMatchExpr(scrut: Expr, pats: List<MatchArm>, span: Span, env: Env, tenv: TypeEnv, expected: Ty, valueUsed: Bool, diags: List<Diagnostic>): List<Diagnostic> {
+  let d1 = checkExprStruct(
+        e: scrut,
+        env: env,
+        tenv: tenv,
+        expected: THole,
+        diags: diags,
+      )
+  let scrutTy = synthExpr(e: scrut, tenv: tenv)
+  return match resolveMatchPatterns(arms: pats, ty: scrutTy, tenv: tenv) {
+        Err(error) => checkMatchArms(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, valueUsed: valueUsed, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: d1), arms: pats),
+        Ok(resolvedArms) => {
+      let dNoReturn = checkReturnsInBodies(bodies: armBodies(arms: resolvedArms), diags: d1)
+      let dIdentity = if (anyMatchGuard(guards: armGuards(arms: resolvedArms)) == No
+        && allMatchArmsRebuild(arms: resolvedArms) == Yes) {
+        produce list.append(
+          item: diag.errorHint(
+            code: "E0803",
+            span: span,
+            message: "identity match — every arm rebuilds the scrutinee unchanged",
+            hint: "use the scrutinee expression directly",
+          ),
+          onto: dNoReturn,
         )
-        produce if (bodyTy == THole) {
-          produce synthMatchBodiesWithPatternsGo(scrut: scrut, scrutTy: scrutTy, tenv: tenv, found: found, arms: restArms)
-        } else {
-          produce match found {
-            None => synthMatchBodiesWithPatternsGo(scrut: scrut, scrutTy: scrutTy, tenv: tenv, found: Some(bodyTy), arms: restArms),
-            Some(prior) => if (tyEq(a: prior, b: bodyTy) == Yes) {
-              produce synthMatchBodiesWithPatternsGo(scrut: scrut, scrutTy: scrutTy, tenv: tenv, found: Some(prior), arms: restArms)
-            } else {
-              produce THole
+      } else {
+        produce dNoReturn
+      }
+      // Guarded arms can fail after their pattern matches, so they contribute
+      // no coverage to exhaustiveness or residual-set narrowing.
+      let coveringPats = unguardedPatterns(acc: [], arms: resolvedArms)
+      let d2 = checkMatchExhaust(
+        pats: coveringPats,
+        armCount: match list.length(of: pats) { Ok(value) => value, Err(_) => 0 },
+        span: span,
+        diags: dIdentity,
+      )
+      let dResidual = checkSingletonResidualCatchAll(
+        pats: coveringPats,
+        remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv),
+        span: span,
+        diags: d2,
+      )
+      let d3 = checkImpossiblePatterns(
+        known: knownExpr(e: scrut, tenv: tenv),
+        pats: coveringPats,
+        span: span,
+        diags: dResidual,
+      )
+      let checked = checkMatchArms(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, valueUsed: valueUsed, diags: d3, arms: pats)
+      produce if (valueUsed && tyContainsHole(ty: expected) == Yes) {
+        produce checkTypesJoin(types: list.reverse(of: matchBodyTypes(scrut: scrut, arms: pats, scrutTy: scrutTy, tenv: tenv, acc: [])), found: TNever, tenv: tenv, code: "E0401", message: "match arms have different types", span: span, diags: checked)
+      } else { produce checked }
             },
-          }
-        }
-      },
-  }
+      }
 }
 
 function checkExprStruct(
@@ -13784,30 +14057,14 @@ function checkExprStruct(
         onto: checkedOffset,
       )
     },
-    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => {
-      let d1 = checkConstIf(cond: cond, tenv: tenv, diags: diags)
-      let d2 = checkToBoolExpr(
-        e: cond,
-        env: env,
-        tenv: tenv,
-        diags: d1,
-      )
-      let d3 = checkExprs(
-        items: thenItems,
-        env: env,
-        tenv: refineCondition(e: cond, truthy: Yes, tenv: tenv),
-        expected: expected,
-        diags: d2,
-      )
-      produce checkExprs(
-        items: elseItems,
-        env: env,
-        tenv: refineCondition(e: cond, truthy: No, tenv: tenv),
-        expected: expected,
-        diags: d3,
-      )
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => {
+      let covered = checkIfValueCoverage(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span, tenv: tenv, diags: diags)
+      let checked = checkIfBranches(cond: cond, thenItems: thenItems, elseItems: elseItems, env: env, tenv: tenv, produced: expected, valueTail: true, diags: covered)
+      produce if (tyContainsHole(ty: expected) == Yes) {
+        produce checkTypesJoin(types: list.reverse(of: producedExprTypes(e: e, tenv: tenv, tail: true, acc: [])), found: TNever, tenv: tenv, code: "E0401", message: "branches of this value have different types", span: span, diags: checked)
+      } else { produce checked }
     },
-    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => {
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: span) => {
       let d1 = checkToBoolExpr(
         e: cond,
         env: env,
@@ -13821,73 +14078,26 @@ function checkExprStruct(
         expected: expected,
         diags: d1,
       )
-      produce checkExpr(
+      let d3 = checkExpr(
         e: elseExpr,
         env: env,
         tenv: refineCondition(e: cond, truthy: No, tenv: tenv),
         expected: expected,
         diags: d2,
       )
+      produce if (tyContainsHole(ty: expected) == Yes) {
+        produce checkTypesJoin(types: ternaryTypes(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, tenv: tenv), found: THole, tenv: tenv, code: "E0401", message: "branches of this value have different types", span: span, diags: d3)
+      } else { produce d3 }
     },
-    EMatch(scrut: scrut, arms: pats, span: span) => {
-      let d1 = checkExprStruct(
-        e: scrut,
-        env: env,
-        tenv: tenv,
-        expected: THole,
-        diags: diags,
-      )
-      let scrutTy = synthExpr(e: scrut, tenv: tenv)
-      produce match resolveMatchPatterns(arms: pats, ty: scrutTy, tenv: tenv) {
-        Err(error) => checkMatchArms(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: d1), arms: pats),
-        Ok(resolvedArms) => {
-      let dNoReturn = checkReturnsInBodies(bodies: armBodies(arms: resolvedArms), diags: d1)
-      let dIdentity = if (anyMatchGuard(guards: armGuards(arms: resolvedArms)) == No
-        && allMatchArmsRebuild(arms: resolvedArms) == Yes) {
-        produce list.append(
-          item: diag.errorHint(
-            code: "E0803",
-            span: span,
-            message: "identity match — every arm rebuilds the scrutinee unchanged",
-            hint: "use the scrutinee expression directly",
-          ),
-          onto: dNoReturn,
-        )
-      } else {
-        produce dNoReturn
-      }
-      // Guarded arms can fail after their pattern matches, so they contribute
-      // no coverage to exhaustiveness or residual-set narrowing.
-      let coveringPats = unguardedPatterns(acc: [], arms: resolvedArms)
-      let d2 = checkMatchExhaust(
-        pats: coveringPats,
-        armCount: match list.length(of: pats) { Ok(value) => value, Err(_) => 0 },
-        span: span,
-        diags: dIdentity,
-      )
-      let dResidual = checkSingletonResidualCatchAll(
-        pats: coveringPats,
-        remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv),
-        span: span,
-        diags: d2,
-      )
-      let d3 = checkImpossiblePatterns(
-        known: knownExpr(e: scrut, tenv: tenv),
-        pats: coveringPats,
-        span: span,
-        diags: dResidual,
-      )
-      produce checkMatchArms(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, diags: d3, arms: pats)
-            },
-      }
+    EMatch(scrut: scrut, arms: arms, span: span) =>
+      checkMatchExpr(scrut: scrut, pats: arms, span: span, env: env, tenv: tenv, expected: expected, valueUsed: true, diags: diags),
+    EBlock(items: items, span: span) => {
+      let covered = checkValueBlock(items: items, span: span, tenv: tenv, diags: diags)
+      let checked = checkExprsInRegion(items: items, env: env, tenv: tenv, expected: THole, produced: expected, valueTail: true, diags: covered)
+      produce if (tyContainsHole(ty: expected) == Yes) {
+        produce checkTypesJoin(types: list.reverse(of: producedTypes(items: items, tenv: tenv, tail: true, acc: [])), found: TNever, tenv: tenv, code: "E0412", message: "produced values have different types", span: span, diags: checked)
+      } else { produce checked }
     },
-    EBlock(items: items, span: _) => checkExprs(
-      items: items,
-      env: env,
-      tenv: tenv,
-      expected: expected,
-      diags: diags,
-    ),
     ELet(name: _, linear: _, ty: ty, value: value, span: span) => {
       let d1 = match ty {
         None => diags,
@@ -13897,11 +14107,7 @@ function checkExprStruct(
         None => THole,
         Some(t) => teToTyInEnv(te: t, tenv: tenv),
       }
-      let dChecked = checkExpr(e: value, env: env, tenv: tenv, expected: want, diags: d1)
-      produce match ty {
-        None => checkBranchAgreement(e: value, tenv: tenv, diags: dChecked),
-        Some(_) => dChecked,
-      }
+      produce checkExpr(e: value, env: env, tenv: tenv, expected: want, diags: d1)
     },
     ELetPattern(pat: pat, value: value, span: span) => checkExpr(
       e: value,
@@ -13917,23 +14123,33 @@ function checkExprStruct(
       ),
     ),
     ELambda(params: params, body: body, span: _) => checkLambda(params: params, body: body, env: env, tenv: tenv, expected: expected, diags: diags),
-    EList(items: items, span: _) => checkExprs(
-      items: items,
-      env: env,
-      tenv: tenv,
-      expected: THole,
-      diags: diags,
-    ),
-    ERecord(fields: vals, span: _) => checkExprs(items: recordValues(fields: vals), env: env, tenv: tenv, expected: THole, diags: diags),
-    EDict(entries: keys, span: _) => {
-      let unique = checkDictLiteralKeys(keys: dictionaryKeys(entries: keys), seen: [], diags: diags)
-      let checkedKeys = checkExprs(items: dictionaryKeys(entries: keys), env: env, tenv: tenv, expected: THole, diags: unique)
-      produce checkExprs(
-        items: dictionaryValues(entries: keys),
+    EList(items: items, span: span) => literalStorageRecords(
+      types: exprTypes(items: items, tenv: tenv),
+      span: span,
+      diags: checkCollectionItems(
+        items: items,
         env: env,
         tenv: tenv,
-        expected: THole,
-        diags: checkedKeys,
+        expected: match expected { TList(item: item) => item, _ => THole },
+        message: "list elements have different types",
+        span: span,
+        diags: diags,
+      ),
+    ),
+    // Field values are value positions, like list elements and dict entries.
+    ERecord(fields: vals, span: _) => checkCollectionValues(items: recordValues(fields: vals), env: env, tenv: tenv, expected: THole, diags: diags),
+    EDict(entries: entries, span: span) => {
+      let keys = dictionaryKeys(entries: entries)
+      let values = dictionaryValues(entries: entries)
+      let unique = checkDictLiteralKeys(keys: keys, seen: [], diags: diags)
+      let keyTy = match expected { TApplied(name: "uno:dict::Dict", args: [key, _]) => key, _ => THole }
+      let valueTy = match expected { TApplied(name: "uno:dict::Dict", args: [_, value]) => value, _ => THole }
+      let checkedKeys = checkCollectionItems(items: keys, env: env, tenv: tenv, expected: keyTy, message: "dictionary keys have different types", span: span, diags: unique)
+      let checkedValues = checkCollectionItems(items: values, env: env, tenv: tenv, expected: valueTy, message: "dictionary values have different types", span: span, diags: checkedKeys)
+      produce literalStorageRecords(
+        types: [TList(item: joinedTypeOrHole(joined: joinExprTypes(items: keys, tenv: tenv, found: THole))), TList(item: joinedTypeOrHole(joined: joinExprTypes(items: values, tenv: tenv, found: THole)))],
+        span: span,
+        diags: checkedValues,
       )
     },
     EField(base: base, name: name, span: span) => {
@@ -13974,18 +14190,6 @@ function checkExprStruct(
           Some(_) => d2,
           None => list.append(item: diag.error(code: "E0300", span: span, message: "module `" + path + "` has no exported member `" + name + "`"), onto: d2),
         },
-        TRecord(fields: fields) => if (nameInEnv(name: name, names: recordFieldNames(fields: fields)) == Yes) {
-          produce d2
-        } else {
-          produce list.append(
-            item: diag.error(
-              code: "E0601",
-              span: span,
-              message: "record has no field `" + name + "`",
-            ),
-            onto: d2,
-          )
-        },
         THole => match base {
           EVar(name: baseName, span: _) => if (isUndeterminedParam(tenv: tenv, name: baseName) == Yes) {
             produce list.append(
@@ -14002,62 +14206,7 @@ function checkExprStruct(
           },
           _ => d2,
         },
-        TNamed(typeName) => if ((match lookupKnown(
-            tenv: tenv,
-            name: privateFieldAccessKey(typeName: typeName, fieldName: name),
-          ) {
-            KBool(value: true) => true,
-            _ => false,
-          }) || ((typeName == "Set" || typeName == "Dict") && name == "items")
-          // Private fields are available inside the home module. A local ADT
-          // constructor-set binding is the compact checker's home witness.
-          && hasTyBinding(
-            tenv: tenv,
-            name: typeCtorSetName(typeName: typeName),
-          ) == No) {
-          produce list.append(
-            item: diag.errorHint(
-              code: "E0634",
-              span: span,
-              message: "field `" + name + "` of `" + typeName + "` is private to its defining module",
-              hint: "use the package API; private fields are not part of the public surface",
-            ),
-            onto: d2,
-          )
-        } else {
-          produce d2
-        },
-        TApplied(name: typeName, args: _) => if ((match lookupKnown(
-            tenv: tenv,
-            name: privateFieldAccessKey(typeName: typeName, fieldName: name),
-          ) {
-            KBool(value: true) => true,
-            _ => false,
-          }) && hasTyBinding(
-            tenv: tenv,
-            name: typeCtorSetName(typeName: typeName),
-          ) == No) {
-          produce list.append(
-            item: diag.errorHint(
-              code: "E0634",
-              span: span,
-              message: "field `" + name + "` of `" + typeName + "` is private to its defining module",
-              hint: "use the package API; private fields are not part of the public surface",
-            ),
-            onto: d2,
-          )
-        } else {
-          produce d2
-        },
-        TFun(params: _, ret: _) => d2,
-        _ => list.append(
-          item: diag.error(
-            code: "E0311",
-            span: span,
-            message: "field access requires a record value",
-          ),
-          onto: d2,
-        ),
+        _ => checkValueField(ty: baseTy, name: name, tenv: tenv, span: span, diags: d2),
       }
     },
     EOptionalField(base: base, name: name, span: span) => {
@@ -14068,52 +14217,9 @@ function checkExprStruct(
         expected: THole,
         diags: diags,
       )
-      let d2 = match synthExpr(e: base, tenv: tenv) {
-        TOption(item: TNamed(typeName)) => match lookupKnown(
-          tenv: tenv,
-          name: privateFieldAccessKey(typeName: typeName, fieldName: name),
-        ) {
-          KBool(value: true) => list.append(
-            item: diag.errorHint(
-              code: "E0634",
-              span: span,
-              message: "field `" + name + "` of `" + typeName + "` is private to its defining module",
-              hint: "use the package API; private fields are not part of the public surface",
-            ),
-            onto: d1,
-          ),
-          _ => d1,
-        },
-        TOption(item: TApplied(name: typeName, args: _)) => match lookupKnown(
-          tenv: tenv,
-          name: privateFieldAccessKey(typeName: typeName, fieldName: name),
-        ) {
-          KBool(value: true) => list.append(
-            item: diag.errorHint(
-              code: "E0634",
-              span: span,
-              message: "field `" + name + "` of `" + typeName + "` is private to its defining module",
-              hint: "use the package API; private fields are not part of the public surface",
-            ),
-            onto: d1,
-          ),
-          _ => d1,
-        },
-        _ => d1,
-      }
       produce match synthExpr(e: base, tenv: tenv) {
-        TOption(item: item) => match lookupFieldType(ty: item, name: name, tenv: tenv) {
-          THole => list.append(
-            item: diag.error(
-              code: "E0601",
-              span: span,
-              message: "record has no field `" + name + "`",
-            ),
-            onto: d2,
-          ),
-          _ => d2,
-        },
-        THole => d2,
+        TOption(item: item) => checkValueField(ty: item, name: name, tenv: tenv, span: span, diags: d1),
+        THole | TNever => d1,
         other => list.append(
           item: diag.error(
             code: "E0401",
@@ -14121,69 +14227,38 @@ function checkExprStruct(
             message: "`?.` requires `Option<_>`, found `" + tyName(t: other)
               + "` — did you mean `.`?",
           ),
-          onto: d2,
+          onto: d1,
         ),
       }
     },
     EIndex(base: base, index: index, span: span) => {
-      let d1 = checkExprStruct(
-        e: base,
-        env: env,
-        tenv: tenv,
-        expected: THole,
-        diags: diags,
-      )
-      let d2 = checkExprStruct(
-        e: index,
-        env: env,
-        tenv: tenv,
-        expected: THole,
-        diags: d1,
-      )
-      let keyTy = synthExpr(e: index, tenv: tenv)
-      let d3 = if (tyEq(a: keyTy, b: TStr) == Yes || tyEq(a: keyTy, b: TInt) == Yes) {
-        produce d2
-      } else {
-        produce list.append(
-          item: diag.errorHint(
-            code: "E0401",
-            span: exprSpan(e: index),
-            message: "record index key must be String or an integer type, found `"
-              + tyName(t: keyTy) + "`",
-            hint: "field names are strings at runtime; integer keys are stringified for lookup",
-          ),
-          onto: d2,
-        )
-      }
+      let d1 = checkExprStruct(e: base, env: env, tenv: tenv, expected: THole, diags: diags)
       let baseTy = synthExpr(e: base, tenv: tenv)
       produce match baseTy {
-        TRecord(fields: fields) => match fields {
-          [] => d3,
-          [NamedValue(_, first), ...rest] => if (allTypesEqualTo(types: recordFieldTypes(fields: rest), expected: first) == Yes) {
-            produce d3
+        TApplied(name: "uno:dict::Dict", args: [key, _]) =>
+          checkExpr(e: index, env: env, tenv: tenv, expected: key, diags: d1),
+        TRecord(fields: fields) => {
+          let d2 = checkExprStruct(e: index, env: env, tenv: tenv, expected: THole, diags: d1)
+          let keyTy = synthExpr(e: index, tenv: tenv)
+          let d3 = if (tyEq(a: keyTy, b: TStr) == Yes || tyIsNever(ty: keyTy) == Yes) {
+            produce d2
           } else {
-            produce list.append(
-              item: diag.errorHint(
-                code: "E0401",
-                span: span,
-                message: "dynamic record get requires uniform field types",
-                hint: "use static field access (`.name`), or store the data in `Dict<K, V>`",
-              ),
-              onto: d3,
-            )
-          },
+            produce list.append(item: diag.errorHint(
+              code: "E0401",
+              span: exprSpan(e: index),
+              message: "record index key must be String, found `" + tyName(t: keyTy) + "`",
+              hint: "record field names are strings",
+            ), onto: d2)
+          }
+          produce checkTypesJoin(types: recordFieldTypes(fields: fields), found: THole, tenv: tenv, code: "E0401", message: "dynamic record get requires uniform field types", span: span, diags: d3)
         },
-        TApplied(name: "uno:dict::Dict", args: _) => d3,
-        THole => d3,
-        _ => list.append(
-          item: diag.errorHint(
-            code: "E0401",
-            span: span,
-            message: "index `[]` requires a record or `Dict`, found `" + tyName(t: baseTy) + "`",
-            hint: "use `r.field` for static fields, `dict.get` / `record.get`, or a Dict literal",
-          ),
-          onto: d3,
-        ),
+        THole | TNever => checkExprStruct(e: index, env: env, tenv: tenv, expected: THole, diags: d1),
+        _ => list.append(item: diag.errorHint(
+          code: "E0401",
+          span: span,
+          message: "index `[]` requires a record or `Dict`, found `" + tyName(t: baseTy) + "`",
+          hint: "use `r.field` for static fields, `dict.get` / `record.get`, or a Dict literal",
+        ), onto: checkExprStruct(e: index, env: env, tenv: tenv, expected: THole, diags: d1)),
       }
     },
     EPipe(op: op, subject: subject, stage: stage, span: _) => {
@@ -14265,7 +14340,7 @@ function checkExprStruct(
       e: inner,
       env: env,
       tenv: tenv,
-      expected: THole,
+      expected: expected,
       diags: diags,
     ),
     EPanic(inner: inner, span: _) => checkExprStruct(
@@ -15239,6 +15314,7 @@ function checkMatchArms(
   tenv: TypeEnv,
   scrutTy: Ty,
   expected: Ty,
+  valueUsed: Bool,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match arms {
@@ -15285,20 +15361,30 @@ function checkMatchArms(
               diags: checkConstIf(cond: condition, tenv: tenv1, diags: dPrivate),
             ),
           }
-          let d1 = checkExpr(
-            e: body,
-            env: env1,
-            tenv: tenv1,
-            expected: expected,
-            diags: dGuard,
-          )
+          let bodyEnv = match guard { None => tenv1, Some(condition) => refineCondition(e: condition, truthy: Yes, tenv: tenv1) }
+          let d1 = if (valueUsed) {
+            produce checkExpr(e: body, env: env1, tenv: bodyEnv, expected: expected, diags: dGuard)
+          } else {
+            // A braced arm owns its own value region even when discarded;
+            // a bare `produce` is not a function statement.
+            produce match body {
+              EProduce(inner: _, span: _) => checkStatementProduces(items: [body], diags: dGuard),
+              EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+                checkIfBranches(cond: cond, thenItems: thenItems, elseItems: elseItems, env: env1, tenv: bodyEnv, produced: THole, valueTail: false, diags: dGuard),
+              EBlock(items: items, span: _) =>
+                checkExprs(items: items, env: env1, tenv: bodyEnv, expected: THole, diags: dGuard),
+              EMatch(scrut: inner, arms: innerArms, span: innerSpan) =>
+                checkMatchExpr(scrut: inner, pats: innerArms, span: innerSpan, env: env1, tenv: bodyEnv, expected: THole, valueUsed: false, diags: dGuard),
+              _ => checkExpr(e: body, env: env1, tenv: bodyEnv, expected: THole, diags: dGuard),
+            }
+          }
           produce checkMatchArms(scrut: scrut, remaining: match guard {
               Some(_) => remaining,
               None => match remaining {
                 None => None,
                 Some(names) => Some(removeCoveredCtor(names: names, pat: pat)),
               },
-            }, env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, diags: d1, arms: restArms)
+            }, env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, valueUsed: valueUsed, diags: d1, arms: restArms)
         },
   }
 }
@@ -16362,9 +16448,11 @@ type LinearNames = LinearNames(names: List<String>)
 type LBind = LBind(name: String, span: Span, live: Bool)
 
 /// Ownership state for the current continuation. `reachable: false` means the
-/// path ended in return/panic/Never; its live set must not participate in a
-/// subsequent branch join.
-type LEnv = LEnv(binds: List<LBind>, reachable: Bool)
+/// path ended in return/panic/Never/`produce`; its live set must not
+/// participate in a subsequent branch join. `exits` holds the ownership state
+/// at each early `produce` of the innermost open value region (newest first);
+/// `closeLinearRegion` joins them with the region's fallthrough end.
+type LEnv = LEnv(binds: List<LBind>, reachable: Bool, exits: List<List<LBind>>)
 
 type LCtx = LCtx(
   linearNames: LinearNames,
@@ -16592,9 +16680,9 @@ function teArgsAnyLinear(args: List<TypeExpr>, names: LinearNames): Pred {
 
 function emptyLEnv(seed: Int): LEnv {
   if (seed != 0) {
-    return LEnv(binds: [], reachable: true)
+    return LEnv(binds: [], reachable: true, exits: [])
   }
-  return LEnv(binds: [], reachable: true)
+  return LEnv(binds: [], reachable: true, exits: [])
 }
 
 function lenvLookup(env: LEnv, name: String): Option<LBind> {
@@ -16603,7 +16691,7 @@ function lenvLookup(env: LEnv, name: String): Option<LBind> {
     [b, ...rest] => if (b.name == name) {
       produce Some(b)
     } else {
-      produce lenvLookup(env: LEnv(binds: rest, reachable: env.reachable), name: name)
+      produce lenvLookup(env: LEnv(binds: rest, reachable: env.reachable, exits: env.exits), name: name)
     },
   }
 }
@@ -16615,6 +16703,7 @@ function lenvBind(env: LEnv, name: String, span: Span): LEnv {
       onto: dropLEnvName(binds: env.binds, name: name, acc: []),
     ),
     reachable: env.reachable,
+    exits: env.exits,
   )
 }
 
@@ -16640,36 +16729,27 @@ function rejectShadowLiveLinear(
   }
 }
 
-/// Intermediate block statements discard their value. A linear result in that
-/// position is never bound and never tracked in LEnv — reject it (E0419).
-/// The last statement's value flows to the parent (let/return/call), so it is
-/// exempt here; parents enforce binder/`=` rules.
+/// Discarding a linear rvalue bypasses LEnv. Transparent statements pass
+/// this check to their items; `produce` transfers ownership to its region.
 function rejectDiscardedLinearResult(
   e: Expr,
-  rest: List<Expr>,
   ctx: LCtx,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
-  return match rest {
-    [] => diags,
-    _ => match e {
-      EReturn(inner: _, span: _) => diags,
-      EPanic(inner: _, span: _) => diags,
-      _ => {
-        let ty = synthExpr(e: e, tenv: ctx.tenv)
-        produce if (tyIsLinear(ty: ty, names: ctx.linearNames) == Yes) {
-          produce list.append(
-            item: diag.error(
-              code: "E0419",
-              span: exprSpan(e: e),
-              message: "linear value is discarded without being consumed",
-            ),
-            onto: diags,
-          )
-        } else {
-          produce diags
-        }
-      },
+  return match e {
+    EReturn(inner: _, span: _) | EProduce(inner: _, span: _) | EPanic(inner: _, span: _)
+    | EIf(cond: _, thenItems: _, elseItems: _, span: _) | EBlock(items: _, span: _) => diags,
+    _ => if (tyIsLinear(ty: synthExpr(e: e, tenv: ctx.tenv), names: ctx.linearNames) == Yes) {
+      produce list.append(
+        item: diag.error(
+          code: "E0419",
+          span: exprSpan(e: e),
+          message: "linear value is discarded without being consumed",
+        ),
+        onto: diags,
+      )
+    } else {
+      produce diags
     },
   }
 }
@@ -16693,6 +16773,7 @@ function lenvConsume(env: LEnv, name: String): LEnv {
   return LEnv(
     binds: lenvConsumeGo(binds: env.binds, name: name, acc: []),
     reachable: env.reachable,
+    exits: env.exits,
   )
 }
 
@@ -16863,10 +16944,12 @@ function harvestLinearFromImportedFns(
     [] => acc,
     [fn, ...rest] => harvestLinearFromImportedFns(
       functions: rest,
-      acc: harvestLinearFromTypeArgs(
+      acc: if (fn.moduleAlias == "") {
+        produce acc
+      } else { produce harvestLinearFromTypeArgs(
         args: list.map(over: fn.params, transform: (parameter: LabeledValue<TypeExpr>) => parameter.value),
         acc: harvestLinearFromTypeExpr(ty: fn.ret, acc: acc),
-      ),
+      ) },
     ),
   }
 }
@@ -17017,6 +17100,7 @@ function checkLinearDecl(
       let r = checkLinearBlock(
         items: body,
         ctx: LCtx(linearNames: lin, tenv: tenv1, env: env1),
+        discardTail: true,
         diags: d2,
       )
       produce drainLiveLinears(
@@ -17050,6 +17134,7 @@ function checkLinearDecl(
       let r = checkLinearBlock(
         items: body,
         ctx: LCtx(linearNames: lin, tenv: tenv, env: emptyLEnv(seed: 0)),
+        discardTail: true,
         diags: diags,
       )
       produce drainLiveLinears(env: r.ctx.env, diags: r.diags, why: "end of test")
@@ -17568,7 +17653,7 @@ function drainLiveGo(
   }
 }
 
-function checkLinearBlock(items: List<Expr>, ctx: LCtx, diags: List<Diagnostic>): LR {
+function checkLinearBlock(items: List<Expr>, ctx: LCtx, discardTail: Bool, diags: List<Diagnostic>): LR {
   return match items {
     [] => LR(ctx: ctx, diags: diags),
     [e, ...rest] => if (!(ctx.env.reachable)) {
@@ -17656,6 +17741,7 @@ function checkLinearBlock(items: List<Expr>, ctx: LCtx, diags: List<Diagnostic>)
         }
         produce checkLinearBlock(
           items: rest,
+          discardTail: discardTail,
           ctx: LCtx(
             linearNames: r0.ctx.linearNames,
             tenv: tenvB,
@@ -17675,24 +17761,32 @@ function checkLinearBlock(items: List<Expr>, ctx: LCtx, diags: List<Diagnostic>)
           ctx: r0.ctx,
           diags: r0.diags,
         )
-        produce checkLinearBlock(items: rest, ctx: r1.ctx, diags: r1.diags)
+        produce checkLinearBlock(items: rest, ctx: r1.ctx, discardTail: discardTail, diags: r1.diags)
       },
       _ => {
-        let r0 = checkLinearExpr(e: e, ctx: ctx, diags: diags)
-        let d1 = rejectDiscardedLinearResult(
-          e: e,
-          rest: rest,
-          ctx: r0.ctx,
-          diags: r0.diags,
-        )
-        produce checkLinearBlock(items: rest, ctx: r0.ctx, diags: d1)
+        let discard = discardTail || rest != []
+        let r0 = checkLinearExprOpen(e: e, ctx: ctx, discardTail: discard, diags: diags)
+        let d1 = discard ? rejectDiscardedLinearResult(e: e, ctx: r0.ctx, diags: r0.diags) : r0.diags
+        produce checkLinearBlock(items: rest, ctx: r0.ctx, discardTail: discardTail, diags: d1)
       },
       }
     },
   }
 }
 
+/// A value-position `if` or block is a value region: an early `produce`
+/// leaves it, so its continuation joins every exit. Statement-position `if`
+/// and nested blocks are transparent (`checkLinearBlock` uses
+/// `checkLinearExprOpen`), so their exits belong to the enclosing region.
 function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
+  return match e {
+    EIf(cond: _, thenItems: _, elseItems: _, span: span) | EBlock(items: _, span: span) =>
+      closeLinearRegion(entry: ctx.env, result: checkLinearExprOpen(e: e, ctx: ctx, discardTail: false, diags: diags), span: span),
+    _ => checkLinearExprOpen(e: e, ctx: ctx, discardTail: false, diags: diags),
+  }
+}
+
+function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<Diagnostic>): LR {
   return match e {
     EInt(value: _, span: _) => LR(ctx: ctx, diags: diags),
     EFloat(value: _, span: _) => LR(ctx: ctx, diags: diags),
@@ -17758,8 +17852,8 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       checkLinearExpr(e: offset, ctx: ctx, diags: diags),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => {
       let r0 = checkLinearCondition(e: cond, ctx: ctx, diags: diags)
-      let thenR = checkLinearBlock(items: thenItems, ctx: r0.ctx, diags: r0.diags)
-      let elseR = checkLinearBlock(items: elseItems, ctx: r0.ctx, diags: thenR.diags)
+      let thenR = checkLinearBlock(items: thenItems, ctx: r0.ctx, discardTail: discardTail, diags: r0.diags)
+      let elseR = checkLinearBlock(items: elseItems, ctx: r0.ctx, discardTail: discardTail, diags: thenR.diags)
       produce mergeLinearBranches(
         left: thenR.ctx.env,
         right: elseR.ctx.env,
@@ -17785,18 +17879,20 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
       let scrutTy = synthExpr(e: scrut, tenv: r0.ctx.tenv)
       produce checkLinearMatchArms(scrutTy: scrutTy, span: span, entry: r0.ctx, diags: r0.diags, armEnvs: [], arms: pats)
     },
-    EBlock(items: items, span: _) => checkLinearBlock(items: items, ctx: ctx, diags: diags),
+    EBlock(items: items, span: _) => checkLinearBlock(items: items, ctx: ctx, discardTail: discardTail, diags: diags),
     ELet(name: _, linear: _, ty: _, value: _, span: _) => {
       // Standalone let expression (rare); treat like block of one.
       produce checkLinearBlock(
         items: [e],
         ctx: ctx,
+        discardTail: discardTail,
         diags: diags,
       )
     },
     ELetPattern(pat: _, value: _, span: _) => checkLinearBlock(
       items: [e],
       ctx: ctx,
+      discardTail: discardTail,
       diags: diags,
     ),
     ELambda(params: params, body: body, span: span) => checkLinearLambda(params: params, body: body, span: span, expected: THole, ctx: ctx, diags: diags),
@@ -17957,7 +18053,17 @@ function checkLinearExpr(e: Expr, ctx: LCtx, diags: List<Diagnostic>): LR {
         diags: d1,
       )
     },
-    EProduce(inner: inner, span: _) => checkLinearExpr(e: inner, ctx: ctx, diags: diags),
+    // `produce` exits the enclosing value region: record the ownership state
+    // there for `closeLinearRegion`; following statements are unreachable.
+    EProduce(inner: inner, span: _) => {
+      let r0 = checkLinearExpr(e: inner, ctx: ctx, diags: diags)
+      let env = r0.ctx.env
+      let exits = if (env.reachable) { produce list.prepend(item: env.binds, onto: env.exits) } else { produce env.exits }
+      produce LR(
+        ctx: LCtx(linearNames: r0.ctx.linearNames, tenv: r0.ctx.tenv, env: withExits(env: killAllLive(env: env), exits: exits)),
+        diags: r0.diags,
+      )
+    },
     EPanic(inner: inner, span: _) => {
       // panic diverges (§7.4): the operand is evaluated (so a linear operand
       // is consumed), then the process aborts — no path continues with a
@@ -18051,6 +18157,7 @@ function killAllLive(env: LEnv): LEnv {
   return LEnv(
     binds: killAllLiveGo(binds: env.binds, acc: []),
     reachable: false,
+    exits: env.exits,
   )
 }
 
@@ -18727,7 +18834,78 @@ function checkLinearCallCompatibility(params: List<LabeledValue<Ty>>, vals: List
   }
 }
 
+/// Both branches start from `base`, so each one's own early `produce` exits
+/// are the prefix of its `exits` beyond the base's.
 function mergeLinearBranches(
+  left: LEnv,
+  right: LEnv,
+  span: Span,
+  base: LCtx,
+  diags: List<Diagnostic>,
+): LR {
+  let exits = listConcatExits(
+    left: newRegionExits(exits: right.exits, keep: exitCount(env: base.env)),
+    right: left.exits,
+  )
+  let merged = mergeLinearBranchStates(left: left, right: right, span: span, base: base, diags: diags)
+  return LR(ctx: LCtx(linearNames: merged.ctx.linearNames, tenv: merged.ctx.tenv, env: withExits(env: merged.ctx.env, exits: exits)), diags: merged.diags)
+}
+
+function exitCount(env: LEnv): Int {
+  return match list.length(of: env.exits) { Ok(value) => value, Err(_) => 0 }
+}
+
+function withExits(env: LEnv, exits: List<List<LBind>>): LEnv {
+  return LEnv(binds: env.binds, reachable: env.reachable, exits: exits)
+}
+
+/// The exits recorded after a region or branch began (`keep` is the count
+/// already present then; newer exits are prepended).
+function newRegionExits(exits: List<List<LBind>>, keep: Int): List<List<LBind>> {
+  let total = match list.length(of: exits) { Ok(value) => value, Err(_) => 0 }
+  return if (total <= keep) {
+    produce []
+  } else {
+    produce match exits {
+      [] => [],
+      [first, ...rest] => list.prepend(item: first, onto: newRegionExits(exits: rest, keep: keep)),
+    }
+  }
+}
+
+function listConcatExits(left: List<List<LBind>>, right: List<List<LBind>>): List<List<LBind>> {
+  return match left {
+    [] => right,
+    [x, ...xs] => list.prepend(item: x, onto: listConcatExits(left: xs, right: right)),
+  }
+}
+
+/// A value region ends: its continuation joins every early `produce` exit
+/// with the fallthrough end (when reachable), and the enclosing region's
+/// exits are restored.
+function closeLinearRegion(entry: LEnv, result: LR, span: Span): LR {
+  let env = result.ctx.env
+  let regionExits = newRegionExits(exits: env.exits, keep: exitCount(env: entry))
+  return match regionExits {
+    [] => LR(ctx: LCtx(linearNames: result.ctx.linearNames, tenv: result.ctx.tenv, env: withExits(env: env, exits: entry.exits)), diags: result.diags),
+    _ => {
+      let outcomes = list.map(over: regionExits, transform: (binds: List<LBind>) => LEnv(binds: binds, reachable: true, exits: []))
+      let all = if (env.reachable) {
+        produce list.prepend(item: withExits(env: env, exits: []), onto: outcomes)
+      } else {
+        produce outcomes
+      }
+      let base = LCtx(linearNames: result.ctx.linearNames, tenv: result.ctx.tenv, env: withExits(env: env, exits: []))
+      let joined = match all {
+        [] => LR(ctx: base, diags: result.diags),
+        [first, ...rest] => foldArmEnvs(envs: rest, acc: first, span: span, base: base, diags: result.diags),
+      }
+      produce LR(ctx: LCtx(linearNames: joined.ctx.linearNames, tenv: joined.ctx.tenv, env: withExits(env: joined.ctx.env, exits: entry.exits)), diags: joined.diags)
+    },
+  }
+}
+
+function mergeLinearBranchStates(
   left: LEnv,
   right: LEnv,
   span: Span,
@@ -18831,6 +19009,7 @@ function intersectLive(left: LEnv, right: LEnv): LEnv {
   return LEnv(
     binds: intersectLiveGo(binds: left.binds, right: right, acc: []),
     reachable: true,
+    exits: left.exits,
   )
 }
 
@@ -18909,11 +19088,17 @@ function checkLinearMatchArms(
               }
             },
           }
+          // An arm body is a value region (`produce` leaves the arm).
           let rBody = match body {
-            EBlock(items: items, span: _) => checkLinearBlock(
-              items: items,
-              ctx: rGuard.ctx,
-              diags: rGuard.diags,
+            EBlock(items: items, span: armSpan) => closeLinearRegion(
+              entry: rGuard.ctx.env,
+              result: checkLinearBlock(
+                items: items,
+                ctx: rGuard.ctx,
+                discardTail: false,
+                diags: rGuard.diags,
+              ),
+              span: armSpan,
             ),
             _ => checkLinearExpr(e: body, ctx: rGuard.ctx, diags: rGuard.diags),
           }
@@ -19556,113 +19741,6 @@ function checkImportNamespaceAliases(imports: List<Import>, diags: List<Diagnost
   }
 }
 
-type ImportedCtorSummary = ImportedCtorSummary(
-  moduleIdentity: String,
-  typeName: String,
-  constructorName: String,
-)
-
-function collectImportedCtorSummaries(
-  functions: List<ImportedFunction>,
-  acc: List<ImportedCtorSummary>,
-): List<ImportedCtorSummary> {
-  return match functions {
-    [] => acc,
-    [imported, ...rest] => {
-      let next = if (imported.isConstructor) {
-        let typeName = importedReturnTypeName(ret: imported.ret)
-        produce if (typeName != "") {
-          produce list.prepend(
-            item: ImportedCtorSummary(
-              moduleIdentity: imported.moduleIdentity,
-              typeName: typeName,
-              constructorName: imported.name,
-            ),
-            onto: acc,
-          )
-        } else {
-          produce acc
-        }
-      } else {
-        produce acc
-      }
-      produce collectImportedCtorSummaries(functions: rest, acc: next)
-    },
-  }
-}
-
-function soleImportedConstructorInSummaries(
-  summaries: List<ImportedCtorSummary>,
-  moduleIdentity: String,
-  typeName: String,
-  constructorName: String,
-): Pred {
-  return match summaries {
-    [] => Yes,
-    [summary, ...rest] => if (
-      summary.typeName == typeName
-      && summary.constructorName != constructorName
-      && summary.moduleIdentity == moduleIdentity
-    ) {
-      produce No
-    } else {
-      produce soleImportedConstructorInSummaries(
-        summaries: rest,
-        moduleIdentity: moduleIdentity,
-        typeName: typeName,
-        constructorName: constructorName,
-      )
-    },
-  }
-}
-
-function shapeParameters(parameters: List<LabeledValue<TypeExpr>>): Pred {
-  return match parameters { [] => Yes, [parameter, ...rest] => match parameter.label { None => No, Some(_) => shapeParameters(parameters: rest) } }
-}
-
-function bindImportedShapeSchemas(functions: List<ImportedFunction>, allFunctions: List<ImportedFunction>, tenv: TypeEnv): TypeEnv {
-  let summaries = collectImportedCtorSummaries(functions: allFunctions, acc: [])
-  return bindImportedShapeSchemasGo(functions: functions, summaries: summaries, tenv: tenv)
-}
-
-function bindImportedShapeSchemasGo(functions: List<ImportedFunction>, summaries: List<ImportedCtorSummary>, tenv: TypeEnv): TypeEnv {
-  return match functions {
-    [] => tenv,
-    [imported, ...rest] => {
-      let next = if (imported.isConstructor && shapeParameters(parameters: imported.params) == Yes) {
-        let typeName = importedReturnTypeName(ret: imported.ret)
-        produce if (
-          typeName != ""
-          && soleImportedConstructorInSummaries(
-            summaries: summaries,
-            moduleIdentity: imported.moduleIdentity,
-            typeName: typeName,
-            constructorName: imported.name,
-          ) == Yes
-        ) {
-          let schema = match lookupTy(tenv: tenv, name: importedFunctionKey(moduleAlias: imported.moduleAlias, name: imported.name)) {
-            TFun(params: parameters, ret: nominal) => TFun(params: parameters, ret: nominal),
-            _ => imported.params == [] ? TRecord(fields: []) : panic("imported shape constructor has no canonical callable schema"),
-          }
-          let qualified = importedNominalName(moduleAlias: imported.moduleIdentity, name: typeName)
-          // Field projection still needs the schema for any imported shape;
-          // construction is available only for an explicitly imported public
-          // constructor. Other aliases of the same module may repeat this
-          // metadata; use the import's identity, not the particular alias.
-          let accessible = imported.privateFields == [] && hasTyBinding(tenv: tenv, name: namedConstructorImportKey(moduleAlias: imported.protocolModuleAlias, name: imported.name)) == Yes
-          // Accessibility is a property of the canonical module + type, not of
-          // one import spelling: a later plain import (or another path spelling)
-          // of the same module must never revoke it.
-          let alreadyAccessible = match lookupKnown(tenv: tenv, name: typeSchemaName(typeName: qualified)) { KStr(value: _) => true, _ => false }
-          produce if (alreadyAccessible) { produce tenv } else {
-            produce bindTyKnown(tenv: tenv, name: typeSchemaName(typeName: qualified), ty: schema, known: accessible ? KStr(value: imported.name) : KUnknown)
-          }
-        } else { produce tenv }
-      } else { produce tenv }
-      produce bindImportedShapeSchemasGo(functions: rest, summaries: summaries, tenv: next)
-    },
-  }
-}
 function constructorFamilyType(name: String, ty: Ty, tenv: TypeEnv): Option<Ty> {
   return match ty {
     TNamed(typeName) => match lookupTy(tenv: tenv, name: typeSubsetName(typeName: typeName)) {

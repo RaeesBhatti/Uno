@@ -1676,12 +1676,62 @@ export function importedFunctionsFor(
   fromPath: String,
   loaded: List<LoadedModule>,
 ): List<ImportedFunction> {
-  return importedFunctions(
-    imports: imports,
-    fromPath: fromPath,
-    loaded: loaded,
-    acc: [],
-  )
+  let functions = importedFunctions(imports: imports, fromPath: fromPath, loaded: loaded, acc: [])
+  // A directly named type (`import { type Sub }`) projects its fields even
+  // when no imported function signature mentions it. Its projections carry
+  // the import's protocol alias so the named type resolves to the declaring
+  // module's identity; `moduleAlias: ""` keeps them projection-only.
+  let direct = namedTypeImportProjections(imports: imports, fromPath: fromPath, loaded: loaded, seen: [fromPath], acc: functions)
+  let owners = projectionOwners(functions: direct.functions, acc: [])
+  return attachProjectionMetadata(pending: owners, seen: direct.seen, loaded: loaded, acc: direct.functions)
+}
+
+type DirectProjections = DirectProjections(functions: List<ImportedFunction>, seen: List<String>)
+
+function namedTypeImportProjections(imports: List<Import>, fromPath: String, loaded: List<LoadedModule>, seen: List<String>, acc: List<ImportedFunction>): DirectProjections {
+  return match imports {
+    [] => DirectProjections(functions: acc, seen: seen),
+    [imp, ...rest] => match imp {
+      ImpNamed(path: path, items: items, span: _) => if (importsNamedType(items: items) == Yes) {
+        produce match importedSourcePath(importPath: path, fromPath: fromPath) {
+          Some(resolved) => if (stringListed(items: seen, item: resolved) == Yes) {
+            produce namedTypeImportProjections(imports: rest, fromPath: fromPath, loaded: loaded, seen: seen, acc: acc)
+          } else {
+            produce match findLoadedModule(path: resolved, loaded: loaded) {
+              Some(module) => {
+                let alias = nameRoles.protocolModuleAlias(importPath: path)
+                let projections = collectProjections(decls: module.module.decls, all: module.module.decls, scope: nominalScopeFor(module: module, loaded: loaded), acc: [])
+                produce namedTypeImportProjections(
+                  imports: rest,
+                  fromPath: fromPath,
+                  loaded: loaded,
+                  seen: list.prepend(item: resolved, onto: seen),
+                  acc: list.fold(over: projections, from: acc, with: (entries: List<ImportedFunction>, projection: ImportedFunction) => list.prepend(item: ImportedFunction(
+                    moduleAlias: projection.moduleAlias, protocolModuleAlias: alias, moduleIdentity: projection.moduleIdentity,
+                    name: projection.name, generics: projection.generics, params: projection.params, ret: projection.ret,
+                    isConstructor: projection.isConstructor, isShape: projection.isShape, isValue: projection.isValue,
+                    privateFields: projection.privateFields,
+                  ), onto: entries)),
+                )
+              },
+              None => namedTypeImportProjections(imports: rest, fromPath: fromPath, loaded: loaded, seen: seen, acc: acc),
+            }
+          },
+          None => namedTypeImportProjections(imports: rest, fromPath: fromPath, loaded: loaded, seen: seen, acc: acc),
+        }
+      } else {
+        produce namedTypeImportProjections(imports: rest, fromPath: fromPath, loaded: loaded, seen: seen, acc: acc)
+      },
+      _ => namedTypeImportProjections(imports: rest, fromPath: fromPath, loaded: loaded, seen: seen, acc: acc),
+    },
+  }
+}
+
+function importsNamedType(items: List<ImportItem>): Pred {
+  return match items {
+    [] => No,
+    [item, ...rest] => item.isType ? Yes : importsNamedType(items: rest),
+  }
 }
 
 /// Exported linear type names (`type =File`) from `file:` dependencies, for
@@ -2141,7 +2191,7 @@ function namedTypeImportSource(imports: List<Import>, fromPath: String, name: St
         _ => None,
       }
       produce match origin {
-        Some(_) => origin,
+        Some(canonical) => Some(canonical),
         None => namedTypeImportSource(imports: rest, fromPath: fromPath, name: name, loaded: loaded, depth: depth),
       }
     },
@@ -2388,6 +2438,145 @@ function importedFunctions(
   }
 }
 
+/// Field projection follows the canonical types reachable from imported
+/// signatures, even when their constructor or type name is not exported.
+function projectionOwners(functions: List<ImportedFunction>, acc: List<String>): List<String> {
+  return list.fold(over: functions, from: acc, with: (owners: List<String>, signature: ImportedFunction) =>
+    list.fold(over: signature.params, from: projectionTypeOwners(ty: signature.ret, acc: owners), with: (paths: List<String>, param: LabeledValue<TypeExpr>) =>
+      projectionTypeOwners(ty: param.value, acc: paths)))
+}
+
+function projectionTypeOwners(ty: TypeExpr, acc: List<String>): List<String> {
+  return match ty {
+    TENamed(name: name, args: args, linear: _) => {
+      let next = if (util.contains(s: name, needle: "::") == Yes) {
+        produce match projectionOwnerEnd(name: name, at: string.length(of: name)) {
+          Some(at) => {
+            let owner = string.slice(of: name, from: 0, to: at)
+            produce stringListed(items: acc, item: owner) == Yes ? acc : list.prepend(item: owner, onto: acc)
+          },
+          None => acc,
+        }
+      } else { produce acc }
+      produce list.fold(over: args, from: next, with: (owners: List<String>, arg: TypeExpr) => projectionTypeOwners(ty: arg, acc: owners))
+    },
+    TERecord(fields: fields) => list.fold(over: fields, from: acc, with: (owners: List<String>, field: NamedValue<TypeExpr>) => projectionTypeOwners(ty: field.value, acc: owners)),
+    TEFun(params: params, ret: ret) => list.fold(over: params, from: projectionTypeOwners(ty: ret, acc: acc), with: (owners: List<String>, param: LabeledValue<TypeExpr>) => projectionTypeOwners(ty: param.value, acc: owners)),
+    _ => acc,
+  }
+}
+
+function projectionOwnerEnd(name: String, at: Int): Option<Int> {
+  return match at - 2 {
+    Ok(start) => if (start >= 0) {
+      produce if (string.slice(of: name, from: start, to: at) == "::") {
+        produce Some(start)
+      } else {
+        produce projectionOwnerEnd(name: name, at: match at - 1 { Ok(previous) => previous, Err(_) => 0 })
+      }
+    } else { produce None },
+    Err(_) => None,
+  }
+}
+
+function attachProjectionMetadata(pending: List<String>, seen: List<String>, loaded: List<LoadedModule>, acc: List<ImportedFunction>): List<ImportedFunction> {
+  return match pending {
+    [] => acc,
+    [owner, ...rest] => {
+      let path = if (util.startsWith(s: owner, prefix: "/") == Yes) {
+        produce Some(owner)
+      } else { produce importedSourcePath(importPath: owner, fromPath: "") }
+      produce match path {
+        Some(source) => if (stringListed(items: seen, item: source) == Yes) {
+          produce attachProjectionMetadata(pending: rest, seen: seen, loaded: loaded, acc: acc)
+        } else {
+          let nextSeen = list.prepend(item: source, onto: seen)
+          produce match findLoadedModule(path: source, loaded: loaded) {
+            None => attachProjectionMetadata(pending: rest, seen: nextSeen, loaded: loaded, acc: acc),
+            Some(module) => {
+              let scope = nominalScopeFor(module: module, loaded: loaded)
+              let projections = collectProjections(decls: module.module.decls, all: module.module.decls, scope: scope, acc: [])
+              produce attachProjectionMetadata(
+                pending: projectionOwners(functions: projections, acc: rest),
+                seen: nextSeen,
+                loaded: loaded,
+                acc: list.fold(over: projections, from: acc, with: (entries: List<ImportedFunction>, projection: ImportedFunction) => list.prepend(item: projection, onto: entries)),
+              )
+            },
+          }
+        },
+        None => attachProjectionMetadata(pending: rest, seen: seen, loaded: loaded, acc: acc),
+      }
+    },
+  }
+}
+
+function collectProjections(decls: List<Decl>, all: List<Decl>, scope: NominalScope, acc: List<ImportedFunction>): List<ImportedFunction> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => {
+      let next = match decl {
+        DType(name: name, linear: linear, generics: generics, ctors: [CtorShape(name: _, fields: fields)], exported: _, span: _) =>
+          list.prepend(item: shapeProjection(name: name, linear: linear, generics: generics, fields: fields, scope: scope), onto: acc),
+        // A single-constructor subset projects that constructor's fields,
+        // exactly as a direct import of the parent type would.
+        DTypeSubset(name: name, linear: linear, generics: generics, constructors: [constructor], parent: parent, exported: _, span: _) =>
+          match localConstructorFields(decls: all, typeName: parent, constructor: constructor) {
+            Some(fields) => list.prepend(item: shapeProjection(name: name, linear: linear, generics: generics, fields: fields, scope: scope), onto: acc),
+            None => acc,
+          },
+        DExternTarget(path: _, target: _, body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _), span: _) =>
+          list.fold(over: types, from: acc, with: (entries: List<ImportedFunction>, carrier: ExternType) => match carrier.carrier {
+            None => entries,
+            Some(field) => list.prepend(item: ImportedFunction(
+              moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: carrier.local, generics: [],
+              params: [LabeledValue(label: Some(field), value: TENamed(name: "Int", args: [], linear: false))],
+              ret: TENamed(name: scope.path + "::" + carrier.local, args: [], linear: carrier.linear),
+              isConstructor: false, isShape: true, isValue: false, privateFields: [],
+            ), onto: entries),
+          }),
+        _ => acc,
+      }
+      produce collectProjections(decls: rest, all: all, scope: scope, acc: next)
+    },
+  }
+}
+
+function shapeProjection(name: String, linear: Bool, generics: List<String>, fields: List<CtorField>, scope: NominalScope): ImportedFunction {
+  return ImportedFunction(
+    moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: name, generics: generics,
+    params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))),
+    ret: TENamed(name: scope.owner + "::" + name, args: genericTypeArguments(names: generics), linear: linear),
+    isConstructor: false, isShape: true, isValue: false, privateFields: privateCtorFieldNames(fields: fields),
+  )
+}
+
+function localConstructorFields(decls: List<Decl>, typeName: String, constructor: String): Option<List<CtorField>> {
+  return match decls {
+    [] => None,
+    [decl, ...rest] => match decl {
+      DType(name: name, linear: _, generics: _, ctors: ctors, exported: _, span: _) => if (name == typeName) {
+        produce constructorShapeFields(ctors: ctors, constructor: constructor)
+      } else {
+        produce localConstructorFields(decls: rest, typeName: typeName, constructor: constructor)
+      },
+      _ => localConstructorFields(decls: rest, typeName: typeName, constructor: constructor),
+    },
+  }
+}
+
+function constructorShapeFields(ctors: List<Ctor>, constructor: String): Option<List<CtorField>> {
+  return match ctors {
+    [] => None,
+    [CtorShape(name: name, fields: fields), ...rest] => if (name == constructor) {
+      produce Some(fields)
+    } else {
+      produce constructorShapeFields(ctors: rest, constructor: constructor)
+    },
+    [_, ...rest] => constructorShapeFields(ctors: rest, constructor: constructor),
+  }
+}
+
 function importedFunctionsFromPath(
   path: String,
   moduleAlias: String,
@@ -2452,6 +2641,7 @@ function importedFunctionsFromDecls(
               params: list.map(over: params, transform: (parameter: Param) => LabeledValue(label: Some(parameter.name), value: canonicalTypeExpr(te: parameter.ty, generics: generics, scope: scope))),
               ret: canonicalTypeExpr(te: ret, generics: generics, scope: scope),
               isConstructor: false,
+              isShape: false,
               isValue: false,
               privateFields: [],
             ),
@@ -2472,6 +2662,7 @@ function importedFunctionsFromDecls(
                 params: [],
                 ret: canonicalTypeExpr(te: valueType, generics: [], scope: scope),
                 isConstructor: false,
+                isShape: false,
                 isValue: true,
                 privateFields: [],
               ),
@@ -2486,6 +2677,7 @@ function importedFunctionsFromDecls(
               params: [],
               ret: TEHole,
               isConstructor: false,
+              isShape: false,
               isValue: true,
               privateFields: [],
             ), onto: acc),
@@ -2504,6 +2696,7 @@ function importedFunctionsFromDecls(
           span: span,
         ) => importedCtorFunctions(
           ctors: ctors,
+          shape: match ctors { [CtorShape(name: _, fields: _)] => true, _ => false },
           typeName: typeName,
           generics: generics,
           linear: linear,
@@ -2565,6 +2758,7 @@ function importedCarrierConstructors(
           params: [LabeledValue(label: Some(field), value: TENamed(name: "Int", args: [], linear: false))],
           ret: canonicalTypeExpr(te: TENamed(name: foreignType.local, args: [], linear: foreignType.linear), generics: [], scope: scope),
           isConstructor: true,
+          isShape: true,
           isValue: false,
           privateFields: [],
         ),
@@ -2577,6 +2771,7 @@ function importedCarrierConstructors(
 
 function importedCtorFunctions(
   ctors: List<Ctor>,
+  shape: Bool,
   typeName: String,
   generics: List<String>,
   linear: Bool,
@@ -2609,6 +2804,7 @@ function importedCtorFunctions(
           params: [],
           ret: owned,
           isConstructor: true,
+          isShape: false,
           isValue: false,
           privateFields: [],
         ),
@@ -2621,6 +2817,7 @@ function importedCtorFunctions(
           params: [LabeledValue(label: None, value: canonicalTypeExpr(te: ty, generics: generics, scope: scope))],
           ret: owned,
           isConstructor: true,
+          isShape: false,
           isValue: false,
           privateFields: [],
         ),
@@ -2633,12 +2830,14 @@ function importedCtorFunctions(
           params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))),
           ret: owned,
           isConstructor: true,
+          isShape: shape,
           isValue: false,
           privateFields: privateCtorFieldNames(fields: fields),
         ),
       }
       produce importedCtorFunctions(
         ctors: rest,
+        shape: shape,
         typeName: typeName,
         generics: generics,
         linear: linear,

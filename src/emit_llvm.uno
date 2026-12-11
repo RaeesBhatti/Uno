@@ -199,6 +199,13 @@ type NativeCallAbi = BorrowedCall | OwningSourceCall
 type FnSig =
   | FnSig(mangled: String, params: List<String>, abi: NativeCallAbi)
   | ModuleValue(mangled: String)
+
+function fnSigMangled(signature: FnSig): String {
+  return match signature {
+    FnSig(mangled, _, _) | ModuleValue(mangled) => mangled,
+  }
+}
+
 type ExprPosition = ValuePosition | ReturnPosition
 type NativeCallTransfer = BorrowedInvocation | OwnedTailInvocation
 // Temporary owners participate in exit cleanup but cannot be named or captured.
@@ -280,7 +287,7 @@ function sigTableBucket(sigs: SigTable, mangled: String): List<FnSig> {
 }
 
 function sigTableInsertIfAbsent(sigs: SigTable, binding: FnSig): SigTable {
-  let mangled = binding.mangled
+  let mangled = fnSigMangled(signature: binding)
   let bucket = sigTableBucket(sigs: sigs, mangled: mangled)
   return match lookupSignatureInBucket(sigs: bucket, mangled: mangled) {
     Some(_) => sigs,
@@ -3771,10 +3778,9 @@ function emitPosixExternFunction(
       mappings: parameterMappings,
       types: types,
     ) == Yes) {
-      // C deliberately permits `void *` to convert to any object pointer. The
-      // generated call remains Clang-checked; only the whole-function exact-type
-      // assertion is inapplicable because its pointer parameter is intentionally
-      // more specific in the selected header.
+      // C permits `void *` conversions and added pointer qualifiers. The
+      // generated call remains Clang-checked; exact prototype identity is
+      // inapplicable when its borrow carrier differs from the header type.
       produce ""
     } else {
       produce "_Static_assert(__builtin_types_compatible_p(__typeof__(&"
@@ -4027,13 +4033,13 @@ function externHasVoidPointerBorrow(
     ) {
       ExternCBorrowedOpaque => match param.ty {
         TENamed(name: "Bytes", args: [], linear: _) => true,
+        // Borrowed text is passed as its byte payload, so `const void *`
+        // APIs such as write(2) accept it exactly as they accept `*Bytes`.
+        TENamed(name: "String", args: [], linear: _) => true,
         TENamed(name: name, args: [], linear: _) => {
           let cType = externTypeForLocal(types: types, local: name)
-          produce if (externStorageArrayTypeNamed(types: types, local: name) == Yes) {
-            produce Yes
-          } else {
-            produce externCObjectPointerType(cType: cType)
-          }
+          produce externStorageTypeNamed(types: types, local: name) == Yes
+            || externCObjectPointerType(cType: cType) == Yes
         },
         _ => false,
       },
@@ -10506,7 +10512,7 @@ function collectDictEntryNames(entries: List<DictionaryEntry>, known: NameSet, s
 function collectTemplateNames(items: List<TemplateInterpolation>, known: NameSet, set: NameSet): NameSet {
   return match items {
     [] => set,
-    [item, ...rest] => collectTemplateNames(items: rest, known: known, set: collectExprNames(e: item.expr, known: known, set: set)),
+    [item, ...rest] => collectTemplateNames(items: rest, known: known, set: collectExprNames(e: item.value, known: known, set: set)),
   }
 }
 
@@ -12956,7 +12962,7 @@ function lookupSignature(sigs: SigTable, mangled: String): Option<FnSig> {
 function lookupSignatureInBucket(sigs: List<FnSig>, mangled: String): Option<FnSig> {
   return match sigs {
     [] => None,
-    [signature, ...rest] => if (signature.mangled == mangled) {
+    [signature, ...rest] => if (fnSigMangled(signature: signature) == mangled) {
       produce Some(signature)
     } else {
       produce lookupSignatureInBucket(sigs: rest, mangled: mangled)
@@ -13251,6 +13257,105 @@ function emitBlock(
   return emitBlockGo(items: items, prefix: prefix, aliases: aliases, st: st, last: "%zero_val", position: position)
 }
 
+/// A value-`if` branch or standalone value block. B1 makes statement-`if`
+/// braces transparent, so a `produce` inside an earlier statement exits this
+/// whole region; such regions use the match-arm slot and end-label lowering.
+function emitValueRegion(
+  items: List<Expr>,
+  prefix: String,
+  aliases: List<Alias>,
+  st: =EmitSt, position: ExprPosition): =LlvmER {
+  if (regionHasEarlyProduce(items: items) == No) {
+    return emitBlock(items: items, prefix: prefix, aliases: aliases, st: st, position: position)
+  }
+  let EmitSt(=startCode, startMeta) = st
+  let regionLocals = startMeta.locals
+  let slot = reservedTemp(meta: startMeta, offset: 0)
+  let endL = "region.end." + util.intToString(n: startMeta.tmp)
+  let =reserved = reserveTemps(code: startCode, meta: startMeta, count: 1)
+  return match position {
+    // `produce` lowers to the function return itself in return position.
+    ReturnPosition => emitArmBlock(
+      items: items,
+      cleanupLocals: regionLocals,
+      slot: slot,
+      endL: endL,
+      prefix: prefix,
+      aliases: aliases,
+      st: reserved,
+      last: "%zero_val", position: ReturnPosition, exitPosition: ReturnPosition),
+    ValuePosition => {
+      let =allocated = appendCode(st: reserved, line: "  " + slot + " = alloca %UnoVal\n")
+      let LlvmER(=bodySt, bodyVal) = emitArmBlock(
+        items: items,
+        cleanupLocals: regionLocals,
+        slot: slot,
+        endL: endL,
+        prefix: prefix,
+        aliases: aliases,
+        st: allocated,
+        last: "%zero_val", position: ValuePosition, exitPosition: ValuePosition)
+      let EmitSt(=bodyCode, bodyMeta) = bodySt
+      let =body = EmitSt(code: bodyCode, meta: bodyMeta)
+      let =exited = if (bodyMeta.fnDone == Yes) {
+        produce clearFnDone(st: setLocalsWithoutRelease(st: body, locals: regionLocals))
+      } else {
+        let =cleaned = restoreLocals(st: body, locals: regionLocals)
+        produce appendCode(
+          st: cleaned,
+          line: "  store %UnoVal " + bodyVal + ", ptr " + slot + "\n  br label %" + endL + "\n",
+        )
+      }
+      let EmitSt(=joinedCode, joinedMeta) = appendCode(st: exited, line: endL + ":\n")
+      let out = reservedTemp(meta: joinedMeta, offset: 0)
+      let =joined = reserveTemps(code: joinedCode, meta: joinedMeta, count: 1)
+      produce LlvmER(
+        st: appendCode(st: joined, line: "  " + out + " = load %UnoVal, ptr " + slot + "\n"),
+        val: out,
+      )
+    },
+  }
+}
+
+/// Whether a statement before the region's final item can `produce` for it.
+/// The final item is itself lowered as a value-`if` or value block.
+function regionHasEarlyProduce(items: List<Expr>): Pred {
+  return match items {
+    [] => No,
+    [_] => No,
+    [item, ...rest] => if (statementProducesForRegion(e: item) == Yes) {
+      produce Yes
+    } else {
+      produce regionHasEarlyProduce(items: rest)
+    },
+  }
+}
+
+function statementProducesForRegion(e: Expr): Pred {
+  return match e {
+    EProduce(inner: _, span: _) => Yes,
+    EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) =>
+      if (itemsProduceForRegion(items: thenItems) == Yes) {
+        produce Yes
+      } else {
+        produce itemsProduceForRegion(items: elseItems)
+      },
+    EBlock(items: items, span: _) => itemsProduceForRegion(items: items),
+    _ => No,
+  }
+}
+
+function itemsProduceForRegion(items: List<Expr>): Pred {
+  return match items {
+    [] => No,
+    [item, ...rest] => if (statementProducesForRegion(e: item) == Yes) {
+      produce Yes
+    } else {
+      produce itemsProduceForRegion(items: rest)
+    },
+  }
+}
+
 function emitBlockGo(
   items: List<Expr>,
   prefix: String,
@@ -13365,37 +13470,49 @@ function emitArmBlock(
       [e, ...rest] => match e {
         ELet(name: name, linear: _, ty: _, value: value, span: _) => {
           let LlvmER(=erSt, erVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: viewed, position: ValuePosition)
-          let =st1 = bindLocal(st: erSt, name: name, val: erVal)
-          produce match rest {
-            [] => emitVar(name: name, prefix: prefix, aliases: aliases, st: st1),
-            _ => emitArmBlock(
+          let EmitSt(=erCode, erMeta) = erSt
+          let =afterValue = EmitSt(code: erCode, meta: erMeta)
+          produce if (erMeta.fnDone == Yes) {
+            produce LlvmER(st: afterValue, val: erVal)
+          } else {
+            let =st1 = bindLocal(st: afterValue, name: name, val: erVal)
+            produce match rest {
+              [] => emitVar(name: name, prefix: prefix, aliases: aliases, st: st1),
+              _ => emitArmBlock(
+                items: rest,
+                cleanupLocals: cleanupLocals,
+                slot: slot,
+                endL: endL,
+                prefix: prefix,
+                aliases: aliases,
+                st: st1,
+                last: erVal, position: position, exitPosition: exitPosition),
+            }
+          }
+        },
+        ELetPattern(pat: pat, value: value, span: _) => {
+          let LlvmER(=erSt, erVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: viewed, position: ValuePosition)
+          let EmitSt(=erCode, erMeta) = erSt
+          let =afterValue = EmitSt(code: erCode, meta: erMeta)
+          produce if (erMeta.fnDone == Yes) {
+            produce LlvmER(st: afterValue, val: erVal)
+          } else {
+            let =projected = emitPatBinds(pat: pat, scr: erVal, st: afterValue)
+            let =bound = if (patternTransfersScr(pat: pat) == Yes) {
+              produce projected
+            } else {
+              produce releaseValues(values: [erVal], st: projected)
+            }
+            produce emitArmBlock(
               items: rest,
               cleanupLocals: cleanupLocals,
               slot: slot,
               endL: endL,
               prefix: prefix,
               aliases: aliases,
-              st: st1,
-              last: erVal, position: position, exitPosition: exitPosition),
+              st: bound,
+              last: llvmUnitValue(seed: 0), position: position, exitPosition: exitPosition)
           }
-        },
-        ELetPattern(pat: pat, value: value, span: _) => {
-          let LlvmER(=erSt, erVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: viewed, position: ValuePosition)
-          let =projected = emitPatBinds(pat: pat, scr: erVal, st: erSt)
-          let =bound = if (patternTransfersScr(pat: pat) == Yes) {
-            produce projected
-          } else {
-            produce releaseValues(values: [erVal], st: projected)
-          }
-          produce emitArmBlock(
-            items: rest,
-            cleanupLocals: cleanupLocals,
-            slot: slot,
-            endL: endL,
-            prefix: prefix,
-            aliases: aliases,
-            st: bound,
-            last: llvmUnitValue(seed: 0), position: position, exitPosition: exitPosition)
         },
         EReturn(inner: inner, span: _) => emitExpr(e: inner, prefix: prefix, aliases: aliases, st: viewed, position: ReturnPosition),
         EProduce(inner: inner, span: _) => {
@@ -13427,18 +13544,26 @@ function emitArmBlock(
           produce if (irDone == Yes) {
             produce LlvmER(st: irSt1, val: irVal)
           } else {
-            produce emitArmBlock(
-              items: rest,
-              cleanupLocals: cleanupLocals,
-              slot: slot,
-              endL: endL,
-              prefix: prefix,
-              aliases: aliases,
-              st: irSt1,
-              last: irVal, position: position, exitPosition: exitPosition)
+            produce match rest {
+              [] => LlvmER(st: irSt1, val: irVal),
+              // A statement `if` that falls through discards its value.
+              _ => emitArmBlock(
+                items: rest,
+                cleanupLocals: cleanupLocals,
+                slot: slot,
+                endL: endL,
+                prefix: prefix,
+                aliases: aliases,
+                st: releaseValues(values: [irVal], st: irSt1),
+                last: irVal, position: position, exitPosition: exitPosition),
+            }
           }
         },
         EBlock(items: nested, span: _) => {
+          // Like `emitExprNode(EBlock)`, the nested block scopes its lets:
+          // fallthrough releases them and restores the outer bindings, so
+          // an inner `let s` cannot shadow an outer `s` after the block.
+          let blockLocals = viewedMeta.locals
           let =ir = emitArmBlock(
             items: nested,
             cleanupLocals: cleanupLocals,
@@ -13447,23 +13572,28 @@ function emitArmBlock(
             prefix: prefix,
             aliases: aliases,
             st: viewed,
-            last: last, position: match rest { [] => position, _ => ValuePosition }, exitPosition: exitPosition)
+            last: "%zero_val", position: match rest { [] => position, _ => ValuePosition }, exitPosition: exitPosition)
           let LlvmER(=irSt, irVal) = ir
-          let EmitSt(=irSt1Code, irSt1Meta) = irSt
+          let =scoped = restoreLocals(st: irSt, locals: blockLocals)
+          let EmitSt(=irSt1Code, irSt1Meta) = scoped
           let =irSt1 = EmitSt(code: irSt1Code, meta: irSt1Meta)
           let irDone = irSt1Meta.fnDone
           produce if (irDone == Yes) {
             produce LlvmER(st: irSt1, val: irVal)
           } else {
-            produce emitArmBlock(
-              items: rest,
-              cleanupLocals: cleanupLocals,
-              slot: slot,
-              endL: endL,
-              prefix: prefix,
-              aliases: aliases,
-              st: irSt1,
-              last: irVal, position: position, exitPosition: exitPosition)
+            produce match rest {
+              [] => LlvmER(st: irSt1, val: irVal),
+              // A statement block that falls through discards its value.
+              _ => emitArmBlock(
+                items: rest,
+                cleanupLocals: cleanupLocals,
+                slot: slot,
+                endL: endL,
+                prefix: prefix,
+                aliases: aliases,
+                st: releaseValues(values: [irVal], st: irSt1),
+                last: irVal, position: position, exitPosition: exitPosition),
+            }
           }
         },
         _ => {
@@ -13859,7 +13989,7 @@ function emitExprNode(
       let EmitSt(=blockStCode, blockStMeta) = st
       let =blockSt = EmitSt(code: blockStCode, meta: blockStMeta)
       let localsBefore = blockStMeta.locals
-      let LlvmER(=resultSt, resultVal) = emitBlock(items: items, prefix: prefix, aliases: aliases, st: blockSt, position: position)
+      let LlvmER(=resultSt, resultVal) = emitValueRegion(items: items, prefix: prefix, aliases: aliases, st: blockSt, position: position)
       produce LlvmER(
         st: restoreLocals(st: resultSt, locals: localsBefore),
         val: resultVal,
@@ -14259,7 +14389,7 @@ function emitLambda(
     let =stB = emitParamBindsSt(params: params, i: 0, st: stCap)
     let LlvmER(=bodySt, bodyVal) = match body {
       EBlock(items: items, span: _) =>
-        emitBlock(items: items, prefix: prefix, aliases: aliases, st: stB, position: ReturnPosition),
+        emitValueRegion(items: items, prefix: prefix, aliases: aliases, st: stB, position: ReturnPosition),
       _ => emitExpr(e: body, prefix: prefix, aliases: aliases, st: stB, position: ReturnPosition),
     }
     let EmitSt(=bodySt1Code, bodySt1Meta) = bodySt
@@ -15282,7 +15412,7 @@ function emitIf(
       + "  br i1 " + cb + ", label %" + thenL + ", label %" + elseL + "\n"
       + thenL + ":\n",
   )
-  let LlvmER(=thenSt, thenVal) = emitBlock(items: thenItems, prefix: prefix, aliases: aliases, st: st3, position: position)
+  let LlvmER(=thenSt, thenVal) = emitValueRegion(items: thenItems, prefix: prefix, aliases: aliases, st: st3, position: position)
   let EmitSt(=thenSt1Code, thenSt1Meta) = thenSt
   let =thenSt1 = EmitSt(code: thenSt1Code, meta: thenSt1Meta)
   let thenDone = thenSt1Meta.fnDone
@@ -15302,7 +15432,7 @@ function emitIf(
         + elseL + ":\n",
     )
   }
-  let LlvmER(=elseSt, elseVal) = emitBlock(items: elseItems, prefix: prefix, aliases: aliases, st: st4, position: position)
+  let LlvmER(=elseSt, elseVal) = emitValueRegion(items: elseItems, prefix: prefix, aliases: aliases, st: st4, position: position)
   let EmitSt(=elseSt1Code, elseSt1Meta) = elseSt
   let =elseSt1 = EmitSt(code: elseSt1Code, meta: elseSt1Meta)
   let elseDone = elseSt1Meta.fnDone

@@ -1035,7 +1035,7 @@ function emitDecl(d: Decl, overridden: List<String>): String {
           + "  for (;;) {\n"
           + "    try {\n"
           + bodyStart
-          + emitFunctionBlock(items: body, indent: "        ", self: name)
+          + emitFunctionStatementBlock(items: body, indent: "        ", self: name, valueRegion: false)
           + "      })();\n"
           + "      if (" + webResult + " && " + webResult + "[\"" + webTailMarker + "\"] === true) {\n"
           + "        ([" + paramText + "] = " + webResult + "[\"" + webTailArguments + "\"]);\n"
@@ -1317,14 +1317,8 @@ function emitBlock(items: List<Expr>, indent: String): String {
   return emitBlockGo(items: items, indent: indent, acc: "")
 }
 
-/// Function bodies lower syntactic self-tail calls to a private marker. The
-/// enclosing loop rebinds parameters and continues, so recursion depth is
-/// constant without changing ordinary (non-tail) recursive calls.
-function emitFunctionBlock(items: List<Expr>, indent: String, self: String): String {
-  return emitFunctionBlockGo(items: items, indent: indent, self: self, acc: "")
-}
-
-function emitFunctionBlockGo(
+/// A value-region IIFE retains the enclosing function's self-tail marker.
+function emitTailRegionBlock(
   items: List<Expr>,
   indent: String,
   self: String,
@@ -1353,10 +1347,13 @@ function emitFunctionBlockGo(
               elseItems: elseItems,
               indent: indent,
               self: self,
+              valueRegion: true,
             ),
+          EBlock(items: nested, span: _) =>
+            emitNestedStatementBlock(items: nested, indent: indent, self: self, valueRegion: true),
           _ => indent + emitExpr(e: e) + ";\n",
         }
-        produce emitFunctionBlockGo(
+        produce emitTailRegionBlock(
           items: rest,
           indent: indent,
           self: self,
@@ -1373,26 +1370,26 @@ function emitFunctionIfStatement(
   elseItems: List<Expr>,
   indent: String,
   self: String,
+  valueRegion: Bool,
 ): String {
   let thenText = indent + ("if (" + webRuntime + ".toBool(") + emitExpr(e: cond) + ")) {\n"
-    + emitFunctionStatementBlock(items: thenItems, indent: indent + "  ", self: self)
+    + emitFunctionStatementBlock(items: thenItems, indent: indent + "  ", self: self, valueRegion: valueRegion)
     + indent + "}"
   return match elseItems {
     [] => thenText + "\n",
     _ => thenText + " else {\n"
-      + emitFunctionStatementBlock(items: elseItems, indent: indent + "  ", self: self)
+      + emitFunctionStatementBlock(items: elseItems, indent: indent + "  ", self: self, valueRegion: valueRegion)
       + indent + "}\n",
   }
 }
 
-/// Branches of a non-tail `if` are statement contexts. Their implicit final
-/// value and `produce` value are discarded; only an explicit `return` exits
-/// the containing function. Using `emitFunctionBlock` here made the last call
-/// in each branch return from the function and skipped every following item.
+/// In a statement context a bare final expression is discarded. Only
+/// `return` exits a function body; `produce` exits only a value-region IIFE.
 function emitFunctionStatementBlock(
   items: List<Expr>,
   indent: String,
   self: String,
+  valueRegion: Bool,
 ): String {
   return match items {
     [] => "",
@@ -1404,11 +1401,12 @@ function emitFunctionStatementBlock(
           emitLetPattern(pat: pat, value: value, indent: indent),
         EReturn(inner: inner, span: _) =>
           indent + "return " + emitTailExpr(e: inner, self: self) + ";\n",
-        // `produce` explicitly yields the enclosing value region (match arm
-        // or block IIFE), even when the surrounding `if` itself is non-tail.
-        // Only an implicit final branch expression is discarded here.
-        EProduce(inner: inner, span: _) =>
-          indent + "return " + emitTailExpr(e: inner, self: self) + ";\n",
+        EProduce(inner: inner, span: _) => if (valueRegion) {
+          produce indent + "return " + emitTailExpr(e: inner, self: self) + ";\n"
+        } else {
+          // The checker rejects this form; never lower it as a function exit.
+          produce indent + emitExpr(e: inner) + ";\n"
+        },
         EPanic(inner: inner, span: _) =>
           indent + ("return " + webRuntime + ".panic(") + emitExpr(e: inner) + ");\n",
         EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
@@ -1418,16 +1416,26 @@ function emitFunctionStatementBlock(
             elseItems: elseItems,
             indent: indent,
             self: self,
+            valueRegion: valueRegion,
           ),
+        EBlock(items: nested, span: _) =>
+          emitNestedStatementBlock(items: nested, indent: indent, self: self, valueRegion: valueRegion),
         _ => indent + emitExpr(e: e) + ";\n",
       }
       produce line + emitFunctionStatementBlock(
         items: rest,
         indent: indent,
         self: self,
+        valueRegion: valueRegion,
       )
     },
   }
+}
+
+/// A statement-position nested block is a plain JS block, never an IIFE: an
+/// IIFE would trap an early `produce` meant for the enclosing value region.
+function emitNestedStatementBlock(items: List<Expr>, indent: String, self: String, valueRegion: Bool): String {
+  return indent + "{\n" + emitFunctionStatementBlock(items: items, indent: indent + "  ", self: self, valueRegion: valueRegion) + indent + "}\n"
 }
 
 function emitTailExpr(e: Expr, self: String): String {
@@ -1462,9 +1470,9 @@ function emitTailExpr(e: Expr, self: String): String {
 function emitTailBlock(items: List<Expr>, self: String): String {
   if (exprsAwait(items: items) == Yes) {
     return "(await (async () => {\n"
-      + emitFunctionBlock(items: items, indent: "  ", self: self) + "})())"
+      + emitTailRegionBlock(items: items, indent: "  ", self: self, acc: "") + "})())"
   } else {
-    return "(() => {\n" + emitFunctionBlock(items: items, indent: "  ", self: self) + "})()"
+    return "(() => {\n" + emitTailRegionBlock(items: items, indent: "  ", self: self, acc: "") + "})()"
   }
 }
 
@@ -1528,35 +1536,25 @@ function emitBlockGo(items: List<Expr>, indent: String, acc: String): String {
             indent + "return " + emitExpr(e: inner) + ";\n",
           EPanic(inner: inner, span: _) =>
             indent + ("return " + webRuntime + ".panic(") + emitExpr(e: inner) + ");\n",
+          // Statement branches discard their final value; only an explicit
+          // `produce` leaves the value region. The IIFE body has no self-tail
+          // marker, so no callee name matches `self`.
           EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
-            emitIfStatement(
+            emitFunctionIfStatement(
               cond: cond,
               thenItems: thenItems,
               elseItems: elseItems,
               indent: indent,
+              self: "",
+              valueRegion: true,
             ),
+          EBlock(items: nested, span: _) =>
+            emitNestedStatementBlock(items: nested, indent: indent, self: "", valueRegion: true),
           _ => indent + emitExpr(e: e) + ";\n",
         }
         produce emitBlockGo(items: rest, indent: indent, acc: acc + line)
       },
     },
-  }
-}
-
-function emitIfStatement(
-  cond: Expr,
-  thenItems: List<Expr>,
-  elseItems: List<Expr>,
-  indent: String,
-): String {
-  let thenText = indent + ("if (" + webRuntime + ".toBool(") + emitExpr(e: cond) + ")) {\n"
-    + emitBlock(items: thenItems, indent: indent + "  ")
-    + indent + "}"
-  return match elseItems {
-    [] => thenText + "\n",
-    _ => thenText + " else {\n"
-      + emitBlock(items: elseItems, indent: indent + "  ")
-      + indent + "}\n",
   }
 }
 

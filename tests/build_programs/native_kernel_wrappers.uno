@@ -39,7 +39,7 @@ function streamProbe(unused: Int): Int {
                     produce match step {
                       StreamData(=finalRead, contents) => {
                         let _ = stream.close(stream: finalRead)
-                        count == 1 && bytes.toIntList(of: contents) == [120] ? 0 : 5
+                        produce count == 1 && bytes.toIntList(of: contents) == [120] ? 0 : 5
                       },
                       StreamEnd(=finalRead) => {
                         let _ = stream.close(stream: finalRead)
