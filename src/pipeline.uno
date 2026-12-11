@@ -1659,6 +1659,7 @@ function prepareWebDeclarations(
         let module = try match check.lowerModuleForWebCodegenWithImports(
           module: loaded.module,
           functions: modules.importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allMods),
+          subsets: modules.importedSubsetsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: allMods),
           exportsDemanded: exportsDemanded,
         ) {
           Err(error) => Err(WebDeclarationError(message: loaded.path + ": " + error.message)),
@@ -3609,7 +3610,7 @@ function lspDeclSymbols(decls: List<Decl>, source: String, acc: String): String 
           lspSymbolJson(name: name, kind: 23, span: span, source: source),
         DTypeSubset(
           name: name,
-      linear: false,
+      linear: _,
           generics: _,
           constructors: constructors,
           parent: _,
@@ -7802,7 +7803,7 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
           },
         DTypeSubset(
           name: declName,
-      linear: false,
+          linear: linear,
           generics: _,
           constructors: constructors,
           parent: parent,
@@ -7811,7 +7812,7 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
         ) => if (declName == name) {
           produce Some(LspDecl(
             name: declName,
-            detail: "type " + declName + " = { "
+            detail: (linear ? "type =" : "type ") + declName + " = { "
               + util.join(parts: constructors, sep: ", ") + " } of " + parent,
             span: span,
           ))
@@ -7820,7 +7821,7 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
         },
         DType(
           name: declName,
-      linear: false,
+          linear: linear,
           generics: generics,
           ctors: ctors,
           exported: exported,
@@ -7830,7 +7831,7 @@ function lspFindDecl(name: String, decls: List<Decl>): Option<LspDecl> {
             produce Some(LspDecl(
               name: declName,
               detail: (if (exported) { produce "export " } else { produce "" })
-                + "type " + declName + lspGenerics(generics: generics)
+                + (linear ? "type =" : "type ") + declName + lspGenerics(generics: generics)
                 + " = " + lspCtorOverview(ctors: ctors, acc: "", first: Yes),
               span: span,
             ))

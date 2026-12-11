@@ -4,7 +4,7 @@
 //   cd examples/todo && python3 -m http.server 8766
 
 import "file:../../packages/web/browser/ui.uno"
-import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit } from "file:../../packages/web/browser/ui.uno"
+import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit, KeyDown } from "file:../../packages/web/browser/ui.uno"
 import "file:../../packages/web/browser/app.uno"
 import "file:../../packages/web/browser/reactive.uno" as reactive
 import { type Store, type Signal } from "file:../../packages/web/browser/reactive.uno"
@@ -174,6 +174,7 @@ export function decodeEvent(event: UiEvent): Option<Msg> {
       "add" => Some(AddFrom(value)),
       _ => None,
     },
+    KeyDown(_, _, _, _, _, _, _) => None,
   }
 }
 

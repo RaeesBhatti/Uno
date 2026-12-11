@@ -827,9 +827,10 @@ export type CodegenLowerEnv = CodegenLowerEnv(private tenv: TypeEnv)
 export function buildCodegenEnv(
   module: Module,
   functions: List<ImportedFunction>,
+  subsets: List<ImportedSubset>,
 ): CodegenLowerEnv {
   return CodegenLowerEnv(
-    tenv: moduleTypeEnv(module: module, functions: functions, subsets: [], externTypes: []),
+    tenv: moduleTypeEnv(module: module, functions: functions, subsets: subsets, externTypes: []),
   )
 }
 
@@ -840,8 +841,9 @@ export function lowerCodegenDeclWithEnv(decl: Decl, env: CodegenLowerEnv): Decl 
 export function lowerModuleForCodegenSequential(
   module: Module,
   functions: List<ImportedFunction>,
+  subsets: List<ImportedSubset>,
 ): Module {
-  let tenv = moduleTypeEnv(module: module, functions: functions, subsets: [], externTypes: [])
+  let tenv = moduleTypeEnv(module: module, functions: functions, subsets: subsets, externTypes: [])
   return Module(
     imports: module.imports,
     decls: lowerCodegenDecls(decls: module.decls, tenv: tenv),
@@ -908,9 +910,10 @@ type WebReachPass = WebReachPass(pending: List<NamedValue<Decl>>, reached: List<
 export function lowerModuleForWebCodegenWithImports(
   module: Module,
   functions: List<ImportedFunction>,
+  subsets: List<ImportedSubset>,
   exportsDemanded: Pred,
 ): Result<Module, WebCodegenError> {
-  let tenv = moduleTypeEnv(module: module, functions: functions, subsets: [], externTypes: [])
+  let tenv = moduleTypeEnv(module: module, functions: functions, subsets: subsets, externTypes: [])
   let overrides = webCodegenOverrides(decls: module.decls, acc: [])
   let catalog = webCodegenCatalog(decls: module.decls, at: 0)
   let seeds = webCodegenSeeds(catalog: catalog, tenv: tenv, overrides: overrides, exportsDemanded: exportsDemanded)
@@ -2869,10 +2872,28 @@ function bindImportedFunctionsGo(
       }
       produce bindImportedFunctionsGo(
         functions: rest,
-        tenv: protocol,
+        tenv: bindImportedCtorSet(fn: fn, tenv: protocol),
       )
       }
     },
+  }
+}
+
+/// Record each exported constructor under its ADT so match exhaustiveness knows
+/// the complete constructor set of an imported type.
+function bindImportedCtorSet(fn: ImportedFunction, tenv: TypeEnv): TypeEnv {
+  if (fn.isConstructor == false) {
+    return tenv
+  }
+  return bindExhaustNamedConstructor(name: fn.name, typeName: importedNominalName(moduleAlias: fn.moduleIdentity, name: importedReturnTypeName(ret: fn.ret)), tenv: tenv)
+}
+
+function bindExhaustNamedConstructor(name: String, typeName: String, tenv: TypeEnv): TypeEnv {
+  let key = importedCtorSetName(typeName: typeName)
+  let known = match lookupTy(tenv: tenv, name: key) { TRecord(fields: fields) => fields, _ => [] }
+  return match list.find(in: recordFieldNames(fields: known), item: name) {
+    Some(_) => tenv,
+    None => bindTy(tenv: tenv, name: key, ty: TRecord(fields: list.append(item: NamedValue(name: name, value: THole), onto: known))),
   }
 }
 
@@ -3272,7 +3293,7 @@ function bindExternTypeMetadata(types: List<ExternType>, tenv: TypeEnv): TypeEnv
             tenv: bindTy(
               tenv: bindTy(
                 tenv: bindTy(
-                  tenv: tenv,
+                  tenv: bindExhaustNamedConstructor(name: foreignType.local, typeName: nominal, tenv: tenv),
                   name: typeSchemaName(typeName: foreignType.local),
                   ty: TRecord(fields: [NamedValue(name: field, value: TInt)]),
                 ),
@@ -3641,13 +3662,21 @@ function presenceConstructorName(ctors: List<Ctor>): Option<String> {
   }
 }
 
+/// Constructor names of an imported ADT or extern scalar carrier, keyed by
+/// canonical identity and kept separate from local ADT declaration metadata.
+/// Metadata only: it is never a value, constructor, or member binding.
+function importedCtorSetName(typeName: String): String {
+  return "__uno_imported_type_ctors_" + typeName
+}
+
 function typeSubsetName(typeName: String): String {
   return "__uno_type_subset_" + typeName
 }
 
 function residualSubsetKey(parent: String, constructors: List<String>): String {
+  let sorted = list.sort(over: constructors, by: (left: String, right: String) => string.compare(left: left, right: right))
   return "__uno_residual_subset_" + parent + "_"
-    + constructorKey(constructors: constructors, acc: "")
+    + constructorKey(constructors: sorted, acc: "")
 }
 
 function constructorKey(constructors: List<String>, acc: String): String {
@@ -12686,8 +12715,9 @@ function checkExprsInRegion(
           env: env,
           tenv: tenv,
           expected: THole,
-          diags: namesShadowModule(names: captureBoundPattern(pat: pat, bound: []), span: span, tenv: tenv, diags: privatePatternDiagnostics(
+          diags: namesShadowModule(names: captureBoundPattern(pat: pat, bound: []), span: span, tenv: tenv, diags: checkLetPattern(
             pat: pat,
+            value: value,
             ty: valueTy,
             tenv: tenv,
             diags: diags,
@@ -13561,9 +13591,13 @@ function firstExprType(items: List<Expr>, tenv: TypeEnv): Ty {
 }
 
 function synthCoalesceType(left: Expr, right: Expr, tenv: TypeEnv): Ty {
+  let fallback = synthExpr(e: right, tenv: tenv)
   return match synthExpr(e: left, tenv: tenv) {
-    TOption(item: item) => item,
-    _ => synthExpr(e: right, tenv: tenv),
+    TOption(item: item) => match joinTy(a: item, b: fallback, tenv: tenv) {
+      Some(joined) => joined,
+      None => THole,
+    },
+    _ => fallback,
   }
 }
 
@@ -13859,8 +13893,13 @@ function checkMatchExpr(scrut: Expr, pats: List<MatchArm>, span: Span, env: Env,
         diags: diags,
       )
   let scrutTy = synthExpr(e: scrut, tenv: tenv)
+  let remaining = matchScrutineeCtorNames(scrut: scrut, scrutTy: scrutTy, tenv: tenv)
+  let armRemaining = match remaining {
+    Some(names) => matchHasCatchAll(arms: pats) == Yes ? Some(names) : None,
+    None => None,
+  }
   return match resolveMatchPatterns(arms: pats, ty: scrutTy, tenv: tenv) {
-        Err(error) => checkMatchArms(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, valueUsed: valueUsed, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: d1), arms: pats),
+        Err(error) => checkMatchArms(scrut: scrut, remaining: armRemaining, env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, valueUsed: valueUsed, diags: list.append(item: diag.error(code: "E0401", span: span, message: error.message), onto: d1), arms: pats),
         Ok(resolvedArms) => {
       let dNoReturn = checkReturnsInBodies(bodies: armBodies(arms: resolvedArms), diags: d1)
       let dIdentity = if (anyMatchGuard(guards: armGuards(arms: resolvedArms)) == No
@@ -13883,12 +13922,17 @@ function checkMatchExpr(scrut: Expr, pats: List<MatchArm>, span: Span, env: Env,
       let d2 = checkMatchExhaust(
         pats: coveringPats,
         armCount: match list.length(of: pats) { Ok(value) => value, Err(_) => 0 },
+        scrutTy: scrutTy,
+        remaining: remaining,
+        tenv: tenv,
         span: span,
         diags: dIdentity,
       )
       let dResidual = checkSingletonResidualCatchAll(
         pats: coveringPats,
-        remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv),
+        remaining: armRemaining,
+        scrutTy: scrutTy,
+        tenv: tenv,
         span: span,
         diags: d2,
       )
@@ -13898,7 +13942,7 @@ function checkMatchExpr(scrut: Expr, pats: List<MatchArm>, span: Span, env: Env,
         span: span,
         diags: dResidual,
       )
-      let checked = checkMatchArms(scrut: scrut, remaining: matchCtorNames(scrutTy: scrutTy, tenv: tenv), env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, valueUsed: valueUsed, diags: d3, arms: pats)
+      let checked = checkMatchArms(scrut: scrut, remaining: armRemaining, env: env, tenv: tenv, scrutTy: scrutTy, expected: expected, valueUsed: valueUsed, diags: d3, arms: pats)
       produce if (valueUsed && tyContainsHole(ty: expected) == Yes) {
         produce checkTypesJoin(types: list.reverse(of: matchBodyTypes(scrut: scrut, arms: pats, scrutTy: scrutTy, tenv: tenv, acc: [])), found: TNever, tenv: tenv, code: "E0401", message: "match arms have different types", span: span, diags: checked)
       } else { produce checked }
@@ -14114,8 +14158,9 @@ function checkExprStruct(
       env: env,
       tenv: tenv,
       expected: THole,
-      diags: privatePatternDiagnostics(
+      diags: checkLetPattern(
         pat: pat,
+        value: value,
         ty: synthExpr(e: value, tenv: tenv),
         tenv: tenv,
         diags: diags,
@@ -14842,21 +14887,74 @@ function matchCtorNames(scrutTy: Ty, tenv: TypeEnv): Option<List<String>> {
     TOption(item: _) => Some(["None", "Some"]),
     TResult(ok: _, err: _) => Some(["Ok", "Err"]),
     TAsyncResult(ok: _, err: _) => Some(["Ok", "Err"]),
-    TNamed(typeName) => match lookupTy(
-      tenv: tenv,
-      name: typeCtorSetName(typeName: typeName),
-    ) {
-      TRecord(fields: fields) => Some(recordFieldNames(fields: fields)),
-      _ => None,
-    },
-    TApplied(name: typeName, args: _) => match lookupTy(
-      tenv: tenv,
-      name: typeCtorSetName(typeName: typeName),
-    ) {
-      TRecord(fields: fields) => Some(recordFieldNames(fields: fields)),
-      _ => None,
-    },
+    TNamed(typeName) | TApplied(name: typeName, args: _) => nominalMatchCtorNames(name: typeName, tenv: tenv),
     _ => None,
+  }
+}
+
+function nominalMatchCtorNames(name: String, tenv: TypeEnv): Option<List<String>> {
+  return match lookupTy(tenv: tenv, name: typeSubsetName(typeName: name)) {
+    TRecord(fields: fields) => Some(recordFieldNames(fields: fields)),
+    _ => match lookupTy(tenv: tenv, name: typeCtorSetName(typeName: name)) {
+      TRecord(fields: fields) => Some(recordFieldNames(fields: fields)),
+      _ => match lookupTy(tenv: tenv, name: importedCtorSetName(typeName: name)) {
+        TRecord(fields: fields) => Some(recordFieldNames(fields: fields)),
+        _ => None,
+      },
+    },
+  }
+}
+
+/// The binding identity keeps a shadowing local from inheriting an arm's facts.
+function residualBindingKey(name: String, tenv: TypeEnv): Option<String> {
+  return match lookupBindingIdentityNative(binds: typeBindsForName(tenv: tenv, name: name), name: name) {
+    None => None,
+    Some(identity) => Some("__uno_residual_binding_$" + util.intToString(n: identity) + "$" + name),
+  }
+}
+
+function matchScrutineeCtorNames(scrut: Expr, scrutTy: Ty, tenv: TypeEnv): Option<List<String>> {
+  let domain = matchCtorNames(scrutTy: scrutTy, tenv: tenv)
+  return match scrut {
+    EVar(name: name, span: _) => match domain {
+      None => None,
+      Some(names) => match residualBindingKey(name: name, tenv: tenv) {
+        None => Some(names),
+        Some(key) => match lookupTy(tenv: tenv, name: key) {
+          TRecord(fields: fields) => Some(recordFieldNames(fields: fields)),
+          _ => Some(names),
+        },
+      },
+    },
+    _ => domain,
+  }
+}
+
+function bindResidualPattern(pat: Pattern, constructors: List<NamedValue<Ty>>, tenv: TypeEnv): TypeEnv {
+  return match pat {
+    PBind(name: name, linear: _) => bindResidualName(name: name, constructors: constructors, tenv: tenv),
+    PAlias(pattern: inner, name: name) => bindResidualPattern(pat: inner, constructors: constructors, tenv: bindResidualName(name: name, constructors: constructors, tenv: tenv)),
+    _ => tenv,
+  }
+}
+
+function bindResidualName(name: String, constructors: List<NamedValue<Ty>>, tenv: TypeEnv): TypeEnv {
+  return match residualBindingKey(name: name, tenv: tenv) {
+    None => tenv,
+    Some(key) => bindTy(tenv: tenv, name: key, ty: TRecord(fields: constructors)),
+  }
+}
+
+/// E0807 is a source-style rule for local ADTs and prelude sum types. Having
+/// enough metadata to prove an imported match total does not change that rule.
+function singletonResidualNeedsConstructor(names: List<String>, scrutTy: Ty, tenv: TypeEnv): Pred {
+  return match names {
+    [_] => match scrutTy {
+      TOption(item: _) | TResult(ok: _, err: _) | TAsyncResult(ok: _, err: _) => Yes,
+      TNamed(name) | TApplied(name: name, args: _) => hasTyBinding(tenv: tenv, name: typeCtorSetName(typeName: name)),
+      _ => No,
+    },
+    _ => No,
   }
 }
 
@@ -14866,6 +14964,8 @@ function matchCtorNames(scrutTy: Ty, tenv: TypeEnv): Option<List<String>> {
 function checkSingletonResidualCatchAll(
   pats: List<Pattern>,
   remaining: Option<List<String>>,
+  scrutTy: Ty,
+  tenv: TypeEnv,
   span: Span,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
@@ -14875,7 +14975,7 @@ function checkSingletonResidualCatchAll(
       [] => diags,
       [pat, ...rest] => if (isCatchAll(pat: pat) == Yes) {
         produce match names {
-          [only] => list.append(
+          [only] => singletonResidualNeedsConstructor(names: names, scrutTy: scrutTy, tenv: tenv) == Yes ? list.append(
             item: diag.errorHint(
               code: "E0807",
               span: span,
@@ -14885,13 +14985,15 @@ function checkSingletonResidualCatchAll(
                 + "(…)` arm instead of `_` or a bare binding",
             ),
             onto: diags,
-          ),
+          ) : diags,
           _ => diags,
         }
       } else {
         produce checkSingletonResidualCatchAll(
           pats: rest,
           remaining: Some(removeCoveredCtor(names: names, pat: pat)),
+          scrutTy: scrutTy,
+          tenv: tenv,
           span: span,
           diags: diags,
         )
@@ -14900,32 +15002,24 @@ function checkSingletonResidualCatchAll(
   }
 }
 
+/// A constructor only leaves the residual when its payload is fully covered;
+/// `Some(0)` must not eliminate the whole `Some` variant.
 function removeCoveredCtor(names: List<String>, pat: Pattern): List<String> {
   return match names {
     [] => [],
-    [name, ...rest] => if (patternCoversCtor(pat: pat, ctor: name) == Yes) {
-      produce rest
-    } else {
-      produce list.prepend(
-        item: name,
-        onto: removeCoveredCtor(names: rest, pat: pat),
-      )
+    _ => match patternForMatching(pat: pat) {
+      PCtor(name: name, args: args) => allPatternsCatchAll(pats: patternArgumentValues(arguments: args)) == Yes
+        ? removeCtorName(names: names, ctor: name)
+        : names,
+      _ => names,
     },
   }
 }
 
-/// A constructor only leaves the residual when its payload is fully covered;
-/// `Some(0)` must not eliminate the whole `Some` variant.
-function patternCoversCtor(pat: Pattern, ctor: String): Pred {
-  return match pat {
-    PResolvedCtor(resolved) => patternCoversCtor(pat: resolvedPatternSource(resolved: resolved), ctor: ctor),
-    PAlias(pattern: pattern, name: _) => patternCoversCtor(pat: pattern, ctor: ctor),
-    PCtor(name: name, args: args) => if (name == ctor) {
-      produce allPatternsCatchAll(pats: patternArgumentValues(arguments: args))
-    } else {
-      produce No
-    },
-    _ => No,
+function removeCtorName(names: List<String>, ctor: String): List<String> {
+  return match names {
+    [] => [],
+    [name, ...rest] => name == ctor ? rest : list.prepend(item: name, onto: removeCtorName(names: rest, ctor: ctor)),
   }
 }
 
@@ -14940,10 +15034,52 @@ function allPatternsCatchAll(pats: List<Pattern>): Pred {
   }
 }
 
-/// Bool match must cover true+false or use a wild/bind catch-all.
+function checkLetPattern(pat: Pattern, value: Expr, ty: Ty, tenv: TypeEnv, diags: List<Diagnostic>, span: Span): List<Diagnostic> {
+  let checked = privatePatternDiagnostics(pat: pat, ty: ty, tenv: tenv, diags: diags, span: span)
+  if (ty == THole || ty == TNever || exhaustHead(pat: pat, ty: ty) == ExHeadWild) {
+    return checked
+  }
+  return match resolvePattern(pat: pat, ty: ty, tenv: tenv) {
+    // privatePatternDiagnostics/pattern checking reports the E0401 itself.
+    Err(_) => checked,
+    Ok(pattern) => {
+      let domain = exhaustSignature(ty: ty, tenv: tenv)
+      // A direct constructor expression fixes the outer tag, not its payload.
+      // `let Some(x) = Some(y)` is total even if nothing is known about `y`.
+      let ctors = match domain {
+        None => None,
+        Some(names) => match constructorNameOfExpr(e: value) {
+          Some(name) => nameInEnv(name: name, names: names) == Yes ? Some([name]) : Some(names),
+          None => Some(names),
+        },
+      }
+      produce match exhaustMissingFirst(rows: [[pattern]], ty: ty, restTys: [], ctors: ctors, tenv: tenv) {
+        None => checked,
+        Some(witnesses) => list.append(
+          item: diag.errorHint(
+            code: "E0801",
+            span: span,
+            message: "refutable `let` pattern: missing pattern(s) " + exhaustRenderWitnesses(witnesses: witnesses),
+            hint: "use `match` to handle the other cases",
+          ),
+          onto: checked,
+        ),
+      }
+    },
+  }
+}
+
+/// R-MATCH-EXHAUSTIVE / E0801: a match is total only when its unguarded arms
+/// cover every value of the scrutinee type. `pats` are the resolved patterns of
+/// the unguarded arms; a guarded arm can fail after its pattern matches, so the
+/// caller never passes one. Coverage is Maranget's usefulness check over the
+/// pattern matrix (see `exhaustMissing`).
 function checkMatchExhaust(
   pats: List<Pattern>,
   armCount: Int,
+  scrutTy: Ty,
+  remaining: Option<List<String>>,
+  tenv: TypeEnv,
   span: Span,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
@@ -14954,8 +15090,8 @@ function checkMatchExhaust(
     span: span,
     diags: diags,
   )
-  if (armCount < 2) {
-    return list.append(
+  let checked = if (armCount < 2) {
+    produce list.append(
       item: diag.error(
         code: "E0804",
         span: span,
@@ -14963,129 +15099,501 @@ function checkMatchExhaust(
       ),
       onto: d0,
     )
-  } else {
-    let hasWild = anyCatchAll(pats: pats)
-    let hasT = anyLitBool(pats: pats, want: true)
-    let hasF = anyLitBool(pats: pats, want: false)
-    if (hasWild == Yes) {
-      return d0
-    } else if (hasT == Yes && hasF == Yes) {
-      return d0
-    } else if (hasT == Yes || hasF == Yes) {
-      // Looks like a bool match missing a case.
-      return list.append(
-        item: diag.error(
-          code: "E0801",
-          span: span,
-          message: "non-exhaustive match: missing pattern(s) "
-            + if (hasT == Yes) {
-              produce "false"
-            } else {
-              produce "true"
-            },
-        ),
-          onto: d0,
-        )
-    } else if (anyListPattern(pats: pats) == Yes
-      && listPatternsExhaustive(pats: pats) == No) {
-      return list.append(
-        item: diag.error(
-          code: "E0801",
-          span: span,
-          message: "non-exhaustive match: missing pattern(s) [...rest]",
-        ),
-        onto: d0,
-      )
-    } else if (anyScalarLiteral(pats: pats) == Yes) {
-      return list.append(
-        item: diag.error(
-          code: "E0801",
-          span: span,
-          message: "non-exhaustive match: missing pattern(s) _",
-        ),
-        onto: d0,
-      )
-    } else {
-      return d0
-    }
+  } else { produce d0 }
+  if (exhaustAnyIrrefutable(pats: pats, ty: scrutTy) == Yes) {
+    return checked
   }
-}
-
-function anyListPattern(pats: List<Pattern>): Pred {
-  return match pats {
-    [] => No,
-    [pat, ...rest] => match patternForMatching(pat: pat) {
-      PList(items: _, rest: _) => Yes,
-      _ => anyListPattern(pats: rest),
-    },
+  // An unguarded constructor arm with irrefutable fields covers the entire
+  // variant. No matrix branches are needed for those tags.
+  let uncovered = match remaining {
+    None => None,
+    Some(names) => Some(list.fold(over: pats, from: names, with: (left: List<String>, pat: Pattern) => removeCoveredCtor(names: left, pat: pat))),
   }
-}
-
-/// A list match is exhaustive when a catch-all prefix/rest arm covers every
-/// length from some N onward and exact catch-all arms cover 0..N-1.
-function listPatternsExhaustive(pats: List<Pattern>): Pred {
-  return match pats {
-    [] => No,
-    [pat, ...rest] => match patternForMatching(pat: pat) {
-      // Element-domain exhaustiveness is type-directed (a constructor pattern
-      // may cover the element's sole variant). Presence of a rest arm is the
-      // sound syntactic boundary available here; fixed-length-only matches are
-      // always non-exhaustive because list length is unbounded.
-      PList(items: _, rest: Some(_)) => Yes,
-      _ => listPatternsExhaustive(pats: rest),
-    },
-  }
-}
-
-function shortestListRestPrefix(
-  pats: List<Pattern>,
-  best: Option<Int>,
-): Option<Int> {
-  return match pats {
-    [] => best,
-    [pat, ...rest] => {
-      let next = match patternForMatching(pat: pat) {
-        PList(items: items, rest: Some(_)) => if (allPatternsCatchAll(pats: items) == Yes) {
-          let n = match list.length(of: items) { Ok(value) => value, Err(_) => 0 }
-          produce match best {
-            None => Some(n),
-            Some(old) => if (n < old) { produce Some(n) } else { produce Some(old) },
+  return match uncovered {
+    Some([]) => checked,
+    _ => {
+      let ctors = match uncovered { Some(names) => Some(names), None => exhaustSignature(ty: scrutTy, tenv: tenv) }
+      produce match exhaustMissingFirst(rows: list.map(over: pats, transform: (pat: Pattern) => [pat]), ty: scrutTy, restTys: [], ctors: ctors, tenv: tenv) {
+        None => checked,
+        Some(witnesses) => {
+          let singleton = match uncovered {
+            None => No,
+            Some(names) => singletonResidualNeedsConstructor(names: names, scrutTy: scrutTy, tenv: tenv),
           }
-        } else {
-          produce best
+          produce list.append(
+            item: diag.errorHint(
+              code: "E0801",
+              span: span,
+              message: "non-exhaustive match: missing pattern(s) " + exhaustRenderWitnesses(witnesses: witnesses),
+              hint: singleton == Yes ? "add an arm for the missing case" : "add an arm for the missing case, or a final `_` arm",
+            ),
+            onto: checked,
+          )
         },
-        _ => best,
       }
-      produce shortestListRestPrefix(pats: rest, best: next)
     },
   }
 }
 
-function exactListLengthsCovered(pats: List<Pattern>, at: Int, limit: Int): Pred {
-  if (at >= limit) {
-    return Yes
-  } else if (hasExactCatchAllList(pats: pats, length: at) == No) {
-    return No
+function exhaustAnyIrrefutable(pats: List<Pattern>, ty: Ty): Pred {
+  return match pats {
+    [] => No,
+    [pat, ...rest] => exhaustHead(pat: pat, ty: ty) == ExHeadWild ? Yes : exhaustAnyIrrefutable(pats: rest, ty: ty),
+  }
+}
+
+/// A missing value, shown to the user. Lists use the internal constructors
+/// `[]` and `[..]` (head, tail) and render as list syntax.
+type ExhaustWitness =
+  | ExWild
+  | ExCtor(name: String, args: List<ExhaustWitness>)
+
+/// The outermost constructor a pattern tests. Literals of infinite domains
+/// (`Int`, `String`) never complete a signature, so they need no identity.
+type ExhaustHead =
+  | ExHeadWild
+  | ExHeadCtor(name: String)
+  | ExHeadLiteral
+
+function exhaustHead(pat: Pattern, ty: Ty): ExhaustHead {
+  return match pat {
+    PWild => ExHeadWild,
+    PBind(name: _, linear: _) => ExHeadWild,
+    PLitVoid => ty == TUnit ? ExHeadWild : ExHeadLiteral,
+    PLitInt(value: _) => ExHeadLiteral,
+    PLitStr(value: _) => ExHeadLiteral,
+    PLitBool(value: value) => ExHeadCtor(name: value ? "true" : "false"),
+    PAlias(pattern: inner, name: _) => exhaustHead(pat: inner, ty: ty),
+    PResolvedCtor(resolved) => ExHeadCtor(name: ast.resolvedConstructorLayout(resolved: resolved).name),
+    PCtor(name: name, args: _) => ExHeadCtor(name: name),
+    PList(items: [], rest: Some(_)) => match ty { TList(item: _) => ExHeadWild, _ => ExHeadLiteral },
+    PList(items: [], rest: None) => ExHeadCtor(name: "[]"),
+    PList(items: _, rest: _) => ExHeadCtor(name: "[..]"),
+  }
+}
+
+function exhaustWilds(count: Int): List<Pattern> {
+  return count <= 0 ? [] : list.prepend(item: PWild, onto: exhaustWilds(count: match count - 1 { Ok(next) => next, Err(_) => 0 }))
+}
+
+function exhaustWitnessWilds(tys: List<Ty>): List<ExhaustWitness> {
+  return match tys {
+    [] => [],
+    [_, ...rest] => list.prepend(item: ExWild, onto: exhaustWitnessWilds(tys: rest)),
+  }
+}
+
+function exhaustHoles(count: Int): List<Ty> {
+  return count <= 0 ? [] : list.prepend(item: THole, onto: exhaustHoles(count: match count - 1 { Ok(next) => next, Err(_) => 0 }))
+}
+
+function exhaustConcat<T>(left: List<T>, right: List<T>): List<T> {
+  return match left {
+    [] => right,
+    [item, ...rest] => list.prepend(item: item, onto: exhaustConcat(left: rest, right: right)),
+  }
+}
+
+function exhaustColumnHasTest(rows: List<List<Pattern>>, ty: Ty): Pred {
+  return match rows {
+    [] => No,
+    [[pat, ..._], ...rest] => exhaustHead(pat: pat, ty: ty) != ExHeadWild ? Yes : exhaustColumnHasTest(rows: rest, ty: ty),
+    [[], ...rest] => exhaustColumnHasTest(rows: rest, ty: ty),
+  }
+}
+
+/// Rows whose first pattern is irrefutable, with that column removed.
+function exhaustDefaultRows(rows: List<List<Pattern>>, ty: Ty): List<List<Pattern>> {
+  return match rows {
+    [] => [],
+    [row, ...rest] => match row {
+      [pat, ...tail] => match exhaustHead(pat: pat, ty: ty) {
+        ExHeadWild => list.prepend(item: tail, onto: exhaustDefaultRows(rows: rest, ty: ty)),
+        _ => exhaustDefaultRows(rows: rest, ty: ty),
+      },
+      [] => exhaustDefaultRows(rows: rest, ty: ty),
+    },
+  }
+}
+
+/// The sub-patterns of constructor `ctor` in declaration order. Omitted fields
+/// of a resolved constructor pattern are irrefutable.
+function exhaustArgs(pat: Pattern, arity: Int): List<Pattern> {
+  return match pat {
+    PAlias(pattern: inner, name: _) => exhaustArgs(pat: inner, arity: arity),
+    PResolvedCtor(resolved) => exhaustResolvedArgs(fields: ast.resolvedConstructorFields(resolved: resolved), index: 0, arity: arity),
+    PCtor(name: _, args: args) => exhaustPadArgs(items: patternArgumentValues(arguments: args), arity: arity),
+    PList(items: [first, ...more], rest: rest) => [first, PList(items: more, rest: rest)],
+    _ => exhaustWilds(count: arity),
+  }
+}
+
+function exhaustResolvedArgs(fields: List<ConstructorPatternField>, index: Int, arity: Int): List<Pattern> {
+  return match fields {
+    [] => exhaustWilds(count: match arity - index { Ok(left) => left, Err(_) => 0 }),
+    _ => if (index >= arity) {
+      produce []
+    } else {
+      produce list.prepend(
+        item: match findResolvedPatternField(fields: fields, index: index) { Some(pattern) => pattern, None => PWild },
+        onto: exhaustResolvedArgs(fields: fields, index: match index + 1 { Ok(next) => next, Err(_) => arity }, arity: arity),
+      )
+    },
+  }
+}
+
+function exhaustPadArgs(items: List<Pattern>, arity: Int): List<Pattern> {
+  return match items {
+    [] => exhaustWilds(count: arity),
+    [item, ...rest] => arity <= 0 ? [] : list.prepend(item: item, onto: exhaustPadArgs(items: rest, arity: match arity - 1 { Ok(next) => next, Err(_) => 0 })),
+  }
+}
+
+/// Rows that can match a value built by `ctor`, with the constructor's fields
+/// spliced in as new leading columns.
+function exhaustSpecialize(rows: List<List<Pattern>>, ctor: String, arity: Int, ty: Ty): List<List<Pattern>> {
+  return match rows {
+    [] => [],
+    [row, ...rest] => match row {
+      [pat, ...tail] => match exhaustHead(pat: pat, ty: ty) {
+        ExHeadWild => list.prepend(item: exhaustConcat(left: exhaustWilds(count: arity), right: tail), onto: exhaustSpecialize(rows: rest, ctor: ctor, arity: arity, ty: ty)),
+        ExHeadCtor(name: name) => if (name == ctor) {
+          produce list.prepend(item: exhaustConcat(left: exhaustArgs(pat: pat, arity: arity), right: tail), onto: exhaustSpecialize(rows: rest, ctor: ctor, arity: arity, ty: ty))
+        } else {
+          produce exhaustSpecialize(rows: rest, ctor: ctor, arity: arity, ty: ty)
+        },
+        ExHeadLiteral => exhaustSpecialize(rows: rest, ctor: ctor, arity: arity, ty: ty),
+      },
+      [] => exhaustSpecialize(rows: rest, ctor: ctor, arity: arity, ty: ty),
+    },
+  }
+}
+
+function exhaustPatternArity(pat: Pattern): Option<Int> {
+  return match pat {
+    PAlias(pattern: inner, name: _) => exhaustPatternArity(pat: inner),
+    PResolvedCtor(resolved) => match list.length(of: ast.resolvedConstructorLayout(resolved: resolved).value) { Ok(count) => Some(count), Err(_) => None },
+    PCtor(name: _, args: args) => match list.length(of: args) { Ok(count) => Some(count), Err(_) => None },
+    _ => None,
+  }
+}
+
+/// A constructor's arity from a row that mentions it, else from its signature.
+function exhaustArity(ctor: String, rows: List<List<Pattern>>, ty: Ty, tenv: TypeEnv): Int {
+  if (ctor == "[]" || ctor == "true" || ctor == "false") {
+    return 0
+  } else if (ctor == "[..]") {
+    return 2
   } else {
-    return match at + 1 {
-      Ok(next) => exactListLengthsCovered(pats: pats, at: next, limit: limit),
-      Err(_) => No,
+    return match exhaustRowArity(ctor: ctor, rows: rows) {
+      Some(count) => count,
+      None => match constructorPatternSignature(name: ctor, ty: ty, tenv: tenv) {
+        Ok(signature) => match list.length(of: signature.value) { Ok(count) => count, Err(_) => 0 },
+        Err(_) => 0,
+      },
     }
   }
 }
 
-function hasExactCatchAllList(pats: List<Pattern>, length: Int): Pred {
-  return match pats {
-    [] => No,
-    [pat, ...rest] => match patternForMatching(pat: pat) {
-      PList(items: items, rest: None) => if (allPatternsCatchAll(pats: items) == Yes
-        && match list.length(of: items) { Ok(value) => value == length, Err(_) => false }) {
-        produce Yes
-      } else {
-        produce hasExactCatchAllList(pats: rest, length: length)
+function exhaustRowArity(ctor: String, rows: List<List<Pattern>>): Option<Int> {
+  return match rows {
+    [] => None,
+    [row, ...rest] => match row {
+      [pat, ..._] => match exhaustHead(pat: pat, ty: THole) {
+        ExHeadCtor(name: name) => name == ctor ? exhaustPatternArity(pat: pat) : exhaustRowArity(ctor: ctor, rows: rest),
+        _ => exhaustRowArity(ctor: ctor, rows: rest),
       },
-      _ => hasExactCatchAllList(pats: rest, length: length),
+      [] => exhaustRowArity(ctor: ctor, rows: rest),
     },
+  }
+}
+
+function exhaustHasCtor(rows: List<List<Pattern>>, ctor: String): Pred {
+  return match rows {
+    [] => No,
+    [row, ...rest] => match row {
+      [pat, ..._] => match exhaustHead(pat: pat, ty: THole) {
+        ExHeadCtor(name: name) => name == ctor ? Yes : exhaustHasCtor(rows: rest, ctor: ctor),
+        _ => exhaustHasCtor(rows: rest, ctor: ctor),
+      },
+      [] => exhaustHasCtor(rows: rest, ctor: ctor),
+    },
+  }
+}
+
+function exhaustFirstUnused(names: List<String>, rows: List<List<Pattern>>): Option<String> {
+  return match names {
+    [] => None,
+    [name, ...rest] => exhaustHasCtor(rows: rows, ctor: name) == Yes ? exhaustFirstUnused(names: rest, rows: rows) : Some(name),
+  }
+}
+
+/// The constructors of a finite type, or None for types with infinitely many
+/// (or unknown) values. Patterns cannot supply a missing type signature.
+function exhaustSignature(ty: Ty, tenv: TypeEnv): Option<List<String>> {
+  return match ty {
+    TBool => Some(["true", "false"]),
+    TOption(item: _) => Some(["None", "Some"]),
+    TResult(ok: _, err: _) => Some(["Ok", "Err"]),
+    TAsyncResult(ok: _, err: _) => Some(["Ok", "Err"]),
+    TList(item: _) => Some(["[]", "[..]"]),
+    TNamed(name) => exhaustNamedSignature(name: name, tenv: tenv),
+    TApplied(name: name, args: _) => exhaustNamedSignature(name: name, tenv: tenv),
+    _ => None,
+  }
+}
+
+function exhaustNamedSignature(name: String, tenv: TypeEnv): Option<List<String>> {
+  return match nominalMatchCtorNames(name: name, tenv: tenv) {
+    Some(names) => Some(names),
+    None => match builtinNominalConstructors(name: name, constructors: builtinConstructorTypes, acc: []) {
+      [] => None,
+      names => Some(names),
+    },
+  }
+}
+
+function builtinNominalConstructors(name: String, constructors: List<NamedValue<Ty>>, acc: List<String>): List<String> {
+  return match constructors {
+    [] => list.reverse(of: acc),
+    [constructor, ...rest] => builtinNominalConstructors(
+      name: name,
+      constructors: rest,
+      acc: match constructor.value { TNamed(owner) => owner == name ? list.prepend(item: constructor.name, onto: acc) : acc, _ => acc },
+    ),
+  }
+}
+
+function exhaustPrefixHasPattern(row: List<Pattern>, count: Int): Pred {
+  return count <= 0 ? No : match row {
+    [] => No,
+    [pat, ...rest] => match exhaustHead(pat: pat, ty: THole) {
+      ExHeadWild => exhaustPrefixHasPattern(row: rest, count: match count - 1 { Ok(next) => next, Err(_) => 0 }),
+      _ => Yes,
+    },
+  }
+}
+
+function exhaustAnyPrefixPattern(rows: List<List<Pattern>>, count: Int): Pred {
+  return match rows {
+    [] => No,
+    [row, ...rest] => exhaustPrefixHasPattern(row: row, count: count) == Yes ? Yes : exhaustAnyPrefixPattern(rows: rest, count: count),
+  }
+}
+
+/// Field types of `ctor` at `ty`. Fields that no row inspects are never typed,
+/// so wide enums do not pay for a signature lookup per constructor.
+function exhaustFieldTypes(ty: Ty, ctor: String, arity: Int, rows: List<List<Pattern>>, tenv: TypeEnv): List<Ty> {
+  if (arity == 0 || exhaustAnyPrefixPattern(rows: rows, count: arity) == No) {
+    return exhaustHoles(count: arity)
+  } else if (ctor == "[..]") {
+    return match ty { TList(item: item) => [item, ty], _ => [THole, ty] }
+  } else {
+    return match constructorPatternSignature(name: ctor, ty: ty, tenv: tenv) {
+      Ok(signature) => list.map(over: signature.value, transform: (parameter: LabeledValue<Ty>) => parameter.value),
+      Err(_) => exhaustHoles(count: arity),
+    }
+  }
+}
+
+function exhaustPrepend(witness: ExhaustWitness, rest: Option<List<ExhaustWitness>>): Option<List<ExhaustWitness>> {
+  return match rest {
+    None => None,
+    Some(witnesses) => Some(list.prepend(item: witness, onto: witnesses)),
+  }
+}
+
+/// Rebuild `ctor(args...)` from the first `arity` witnesses of a specialized
+/// problem, leaving the witnesses of the remaining columns.
+function exhaustRebuild(ctor: String, arity: Int, witnesses: List<ExhaustWitness>): List<ExhaustWitness> {
+  let split = exhaustSplit(count: arity, items: witnesses, taken: [])
+  return list.prepend(item: ExCtor(name: ctor, args: split.first), onto: split.second)
+}
+
+type ExhaustSplit = ExhaustSplit(first: List<ExhaustWitness>, second: List<ExhaustWitness>)
+
+function exhaustSplit(count: Int, items: List<ExhaustWitness>, taken: List<ExhaustWitness>): ExhaustSplit {
+  return if (count <= 0) {
+    produce ExhaustSplit(first: list.reverse(of: taken), second: items)
+  } else {
+    produce match items {
+      [] => ExhaustSplit(first: list.reverse(of: taken), second: []),
+      [item, ...rest] => exhaustSplit(count: match count - 1 { Ok(next) => next, Err(_) => 0 }, items: rest, taken: list.prepend(item: item, onto: taken)),
+    }
+  }
+}
+
+function exhaustRowAllWild(row: List<Pattern>, tys: List<Ty>): Pred {
+  return match row {
+    [] => Yes,
+    [pat, ...rest] => match tys {
+      [] => No,
+      [ty, ...tail] => exhaustHead(pat: pat, ty: ty) == ExHeadWild ? exhaustRowAllWild(row: rest, tys: tail) : No,
+    },
+  }
+}
+
+function exhaustHasWildcardRow(rows: List<List<Pattern>>, tys: List<Ty>): Pred {
+  return match rows {
+    [] => No,
+    [row, ...rest] => exhaustRowAllWild(row: row, tys: tys) == Yes ? Yes : exhaustHasWildcardRow(rows: rest, tys: tys),
+  }
+}
+
+function exhaustZeroCounts(tys: List<Ty>): List<Int> {
+  return match tys {
+    [] => [],
+    [_, ...rest] => list.prepend(item: 0, onto: exhaustZeroCounts(tys: rest)),
+  }
+}
+
+function exhaustCountTests(row: List<Pattern>, tys: List<Ty>, counts: List<Int>): List<Int> {
+  return match counts {
+    [] => [],
+    [count, ...more] => match row {
+      [] => counts,
+      [pat, ...rest] => match tys {
+        [] => counts,
+        [ty, ...tail] => list.prepend(
+          item: exhaustHead(pat: pat, ty: ty) == ExHeadWild ? count : advanceCallIndex(index: count),
+          onto: exhaustCountTests(row: rest, tys: tail, counts: more),
+        ),
+      },
+    },
+  }
+}
+
+/// Break ties by retaining the existing column order.
+function exhaustBestColumn(counts: List<Int>, index: Int, best: Int, bestCount: Int): Int {
+  return match counts {
+    [] => best,
+    [count, ...rest] => count > bestCount
+      ? exhaustBestColumn(counts: rest, index: advanceCallIndex(index: index), best: index, bestCount: count)
+      : exhaustBestColumn(counts: rest, index: advanceCallIndex(index: index), best: best, bestCount: bestCount),
+  }
+}
+
+type ExhaustSwap<T> = ExhaustSwap(selected: T, tail: List<T>)
+
+function exhaustSwapColumn<T>(items: List<T>, index: Int): List<T> {
+  if (index == 0) { return items }
+  return match items {
+    [] => panic("cannot swap a column in an empty row"),
+    [first, ...tail] => {
+      let swapped = exhaustSwapTail(items: tail, index: index, first: first)
+      produce list.prepend(item: swapped.selected, onto: swapped.tail)
+    },
+  }
+}
+
+function exhaustSwapTail<T>(items: List<T>, index: Int, first: T): ExhaustSwap<T> {
+  return match items {
+    [] => panic("column index outside pattern matrix"),
+    [item, ...rest] => if (index == 1) {
+      produce ExhaustSwap(selected: item, tail: list.prepend(item: first, onto: rest))
+    } else {
+      let swapped = exhaustSwapTail(items: rest, index: match index - 1 { Ok(next) => next, Err(_) => panic("column index underflow") }, first: first)
+      produce ExhaustSwap(selected: swapped.selected, tail: list.prepend(item: item, onto: swapped.tail))
+    },
+  }
+}
+
+/// Maranget's usefulness check: a witness is a value no row matches; None
+/// means the rows are exhaustive. Choose the column tested by the most rows,
+/// then undo the swap on the result. A step either specializes away an
+/// explicit constructor or drops a column, so recursive types never drive
+/// recursion on their own.
+function exhaustMissing(rows: List<List<Pattern>>, tys: List<Ty>, tenv: TypeEnv): Option<List<ExhaustWitness>> {
+  return match tys {
+    [] => match rows { [] => Some([]), _ => None },
+    [_, ..._] => match rows {
+      [] => Some(exhaustWitnessWilds(tys: tys)),
+      _ => if (exhaustHasWildcardRow(rows: rows, tys: tys) == Yes) {
+        produce None
+      } else {
+        let index = match tys {
+          [_] => 0,
+          _ => exhaustBestColumn(counts: list.fold(over: rows, from: exhaustZeroCounts(tys: tys), with: (counts: List<Int>, row: List<Pattern>) => exhaustCountTests(row: row, tys: tys, counts: counts)), index: 0, best: 0, bestCount: 0),
+        }
+        let selectedRows = index == 0 ? rows : list.map(over: rows, transform: (row: List<Pattern>) => exhaustSwapColumn(items: row, index: index))
+        produce match exhaustSwapColumn(items: tys, index: index) {
+          [] => panic("cannot split an empty pattern matrix"),
+          [ty, ...restTys] => match exhaustMissingFirst(rows: selectedRows, ty: ty, restTys: restTys, ctors: exhaustSignature(ty: ty, tenv: tenv), tenv: tenv) {
+            None => None,
+            Some(witnesses) => Some(exhaustSwapColumn(items: witnesses, index: index)),
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Specialize the first column against its type's signature (or a narrower
+/// residual signature at the root). The matrix owns all remaining columns.
+function exhaustMissingFirst(rows: List<List<Pattern>>, ty: Ty, restTys: List<Ty>, ctors: Option<List<String>>, tenv: TypeEnv): Option<List<ExhaustWitness>> {
+  if (exhaustColumnHasTest(rows: rows, ty: ty) == No) {
+    return exhaustPrepend(witness: ExWild, rest: exhaustMissing(rows: exhaustDefaultRows(rows: rows, ty: ty), tys: restTys, tenv: tenv))
+  }
+  return match ctors {
+    None => exhaustPrepend(witness: ExWild, rest: exhaustMissing(rows: exhaustDefaultRows(rows: rows, ty: ty), tys: restTys, tenv: tenv)),
+    Some(names) => match exhaustFirstUnused(names: names, rows: rows) {
+      None => exhaustMissingCtor(names: names, rows: rows, ty: ty, restTys: restTys, tenv: tenv),
+      Some(unused) => exhaustPrepend(
+        witness: ExCtor(name: unused, args: exhaustWitnessWilds(tys: exhaustHoles(count: exhaustArity(ctor: unused, rows: rows, ty: ty, tenv: tenv)))),
+        rest: exhaustMissing(rows: exhaustDefaultRows(rows: rows, ty: ty), tys: restTys, tenv: tenv),
+      ),
+    },
+  }
+}
+
+/// Every constructor of the type appears in the column: the rows are exhaustive
+/// only if each constructor's specialization is.
+function exhaustMissingCtor(names: List<String>, rows: List<List<Pattern>>, ty: Ty, restTys: List<Ty>, tenv: TypeEnv): Option<List<ExhaustWitness>> {
+  return match names {
+    [] => None,
+    [ctor, ...more] => {
+      let arity = exhaustArity(ctor: ctor, rows: rows, ty: ty, tenv: tenv)
+      let specialized = exhaustSpecialize(rows: rows, ctor: ctor, arity: arity, ty: ty)
+      let fieldTys = exhaustFieldTypes(ty: ty, ctor: ctor, arity: arity, rows: specialized, tenv: tenv)
+      produce match exhaustMissing(rows: specialized, tys: exhaustConcat(left: fieldTys, right: restTys), tenv: tenv) {
+        Some(witnesses) => Some(exhaustRebuild(ctor: ctor, arity: arity, witnesses: witnesses)),
+        None => exhaustMissingCtor(names: more, rows: rows, ty: ty, restTys: restTys, tenv: tenv),
+      }
+    },
+  }
+}
+
+function exhaustRenderWitnesses(witnesses: List<ExhaustWitness>): String {
+  return match witnesses {
+    [] => "_",
+    [first, ..._] => exhaustRenderWitness(witness: first),
+  }
+}
+
+function exhaustRenderWitness(witness: ExhaustWitness): String {
+  return match witness {
+    ExWild => "_",
+    ExCtor(name: "[]", args: _) => "[]",
+    ExCtor(name: "[..]", args: [head, tail]) => "[" + exhaustRenderItems(head: head, tail: tail) + "]",
+    ExCtor(name: name, args: []) => name,
+    ExCtor(name: name, args: args) => name + "(" + exhaustRenderArgs(args: args) + ")",
+  }
+}
+
+function exhaustRenderItems(head: ExhaustWitness, tail: ExhaustWitness): String {
+  let first = exhaustRenderWitness(witness: head)
+  return match tail {
+    ExCtor(name: "[]", args: _) => first,
+    ExCtor(name: "[..]", args: [nextHead, nextTail]) => first + ", " + exhaustRenderItems(head: nextHead, tail: nextTail),
+    _ => first + ", ..._",
+  }
+}
+
+function exhaustRenderArgs(args: List<ExhaustWitness>): String {
+  return match args {
+    [] => "",
+    [only] => exhaustRenderWitness(witness: only),
+    [first, ...rest] => exhaustRenderWitness(witness: first) + ", " + exhaustRenderArgs(args: rest),
   }
 }
 
@@ -15192,6 +15700,7 @@ function patternCovers(earlier: Pattern, later: Pattern): Pred {
       _ => No,
     },
     PResolvedCtor(_) => No,
+    PAlias(pattern: pattern, name: _) => patternCovers(earlier: pattern, later: later),
     PList(items: aItems, rest: aRest) => match later {
       PList(items: bItems, rest: bRest) => {
         let prefix = patternListsPrefixCover(earlier: aItems, later: bItems)
@@ -15244,17 +15753,6 @@ function patternListsPrefixCover(earlier: List<Pattern>, later: List<Pattern>): 
   }
 }
 
-function anyScalarLiteral(pats: List<Pattern>): Pred {
-  return match pats {
-    [] => No,
-    [p, ...rest] => match patternForMatching(pat: p) {
-      PLitInt(value: _) => Yes,
-      PLitStr(value: _) => Yes,
-      _ => anyScalarLiteral(pats: rest),
-    },
-  }
-}
-
 function isCatchAll(pat: Pattern): Pred {
   return match pat {
     PResolvedCtor(resolved) => isCatchAll(pat: resolvedPatternSource(resolved: resolved)),
@@ -15265,44 +15763,10 @@ function isCatchAll(pat: Pattern): Pred {
   }
 }
 
-function anyCatchAll(pats: List<Pattern>): Pred {
-  return match pats {
+function matchHasCatchAll(arms: List<MatchArm>): Pred {
+  return match arms {
     [] => No,
-    [p, ...rest] => if (isCatchAll(pat: p) == Yes) {
-      produce Yes
-    } else {
-      produce anyCatchAll(pats: rest)
-    },
-  }
-}
-
-function anyLitBool(pats: List<Pattern>, want: Bool): Pred {
-  return match pats {
-    [] => No,
-    [p, ...rest] => match patternForMatching(pat: p) {
-      PLitBool(value: v) => {
-        // Avoid `v == want` (host rust seed lacks bool eq shim).
-        let hit = if (want) {
-          produce if (v) {
-            produce Yes
-          } else {
-            produce No
-          }
-        } else {
-          produce if (v) {
-            produce No
-          } else {
-            produce Yes
-          }
-        }
-        produce if (hit == Yes) {
-          produce Yes
-        } else {
-          produce anyLitBool(pats: rest, want: want)
-        }
-      },
-      _ => anyLitBool(pats: rest, want: want),
-    },
+    [arm, ...rest] => isCatchAll(pat: arm.pattern) == Yes ? Yes : matchHasCatchAll(arms: rest),
   }
 }
 
@@ -15347,11 +15811,21 @@ function checkMatchArms(
             scrutTy: armTy,
             tenv: tenv,
           )
-          let tenv1 = bindPatternKnown(
+          let bound = bindPatternKnown(
             pat: pat,
             known: knownExpr(e: scrut, tenv: tenv),
             tenv: bindPatternTy(pat: pat, ty: armTy, tenv: tenvRefined),
           )
+          let tenv1 = if (isCatchAll(pat: pat) == Yes) {
+            produce match remaining {
+              Some(constructors) => if (Some(constructors) == matchCtorNames(scrutTy: armTy, tenv: tenv)) {
+                produce bound
+              } else {
+                produce bindResidualPattern(pat: pat, constructors: list.map(over: constructors, transform: (name: String) => NamedValue(name: name, value: THole)), tenv: bound)
+              },
+              None => bound,
+            }
+          } else { produce bound }
           let dGuard = match guard {
             None => dPrivate,
             Some(condition) => checkToBoolExpr(
@@ -15643,7 +16117,9 @@ function residualArmType(
   } else {
     return match remaining {
       None => scrutTy,
-      Some(constructors) => match scrutTy {
+      Some(constructors) => if (Some(constructors) == matchCtorNames(scrutTy: scrutTy, tenv: tenv)) {
+        produce scrutTy
+      } else { produce match scrutTy {
         TNamed(parent) => match lookupTy(
           tenv: tenv,
           name: residualSubsetKey(parent: parent, constructors: constructors),
@@ -15651,15 +16127,15 @@ function residualArmType(
           THole => scrutTy,
           subset => subset,
         },
-        TApplied(name: parent, args: _) => match lookupTy(
+        TApplied(name: parent, args: args) => match lookupTy(
           tenv: tenv,
           name: residualSubsetKey(parent: parent, constructors: constructors),
         ) {
-          THole => scrutTy,
-          subset => subset,
+          TNamed(subset) => TApplied(name: subset, args: args),
+          _ => scrutTy,
         },
         _ => scrutTy,
-      },
+      } },
     }
   }
 }
@@ -19507,12 +19983,13 @@ function constructorPatternSignature(name: String, ty: Ty, tenv: TypeEnv): Resul
   } else if (name == "Err") {
     produce match ty { TResult(ok: _, err: err) | TAsyncResult(ok: _, err: err) => Ok([LabeledValue(label: None, value: err)]), _ => Err(PatternArgumentsError(message: "Err requires a Result scrutinee")) }
   } else {
-    produce match match constructorFamilyType(name: name, ty: ty, tenv: tenv) { None => THole, Some(parent) => lookupConstructorForType(name: name, ty: parent, binds: typeBindsForName(tenv: tenv, name: name)) } {
-      TFun(params: params, ret: ret) => {
-        produce Ok(specializeConstructorParameters(parameters: params, nominal: ret, actual: ty))
+    produce match constructorFamilyType(name: name, ty: ty, tenv: tenv) {
+      None => Err(PatternArgumentsError(message: "cannot resolve constructor pattern `" + name + "` for `" + typeDisplay(t: ty) + "`")),
+      Some(parent) => match lookupConstructorForType(name: name, ty: parent, binds: typeBindsForName(tenv: tenv, name: name)) {
+        TFun(params: params, ret: ret) => Ok(specializeConstructorParameters(parameters: params, nominal: ret, actual: parent)),
+        THole => Err(PatternArgumentsError(message: "cannot resolve constructor pattern `" + name + "` for `" + typeDisplay(t: ty) + "`")),
+        _ => Ok([]),
       },
-      THole => Err(PatternArgumentsError(message: "cannot resolve constructor pattern `" + name + "` for `" + typeDisplay(t: ty) + "`")),
-      _ => Ok([]),
     }
   }
   return match parameters { Err(error) => Err(error), Ok(values) => Ok(NamedValue(name: name, value: values)) }

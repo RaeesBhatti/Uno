@@ -10708,6 +10708,11 @@ function lowerModuleJob(job: ModuleLowerJob): ModuleLowerOutcome {
     fromPath: loaded.path,
     loaded: allMods,
   )
+  let subsets = modules.importedSubsetsFor(
+    imports: loaded.module.imports,
+    fromPath: loaded.path,
+    loaded: allMods,
+  )
   let externTypes = modules.importedExternTypesFor(
     imports: loaded.module.imports,
     fromPath: loaded.path,
@@ -10718,7 +10723,7 @@ function lowerModuleJob(job: ModuleLowerJob): ModuleLowerOutcome {
     Err(_) => 0,
   }
   if (allowSplit == Yes && declCount >= 24) {
-    let lowerEnv = check.buildCodegenEnv(module: filtered, functions: functions)
+    let lowerEnv = check.buildCodegenEnv(module: filtered, functions: functions, subsets: subsets)
     return LoweredDeferred(
       path: loaded.path,
       imports: filtered.imports,
@@ -10731,6 +10736,7 @@ function lowerModuleJob(job: ModuleLowerJob): ModuleLowerOutcome {
   let lowered = check.lowerModuleForCodegenSequential(
     module: filtered,
     functions: functions,
+    subsets: subsets,
   )
   return LoweredReady(item: LoweredModuleItem(
     path: loaded.path,
