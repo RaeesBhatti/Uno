@@ -43,8 +43,10 @@ import {
   type Param,
   type TypeExpr,
   type ExternType,
+  type ExternFunctionType,
+  type NamedValue, NamedValue,
   Param,
-  TENamed, TEHole,
+  TENamed, TEHole, TERecord, TEFun, TEVoid,
   CtorNullary,
   CtorPayload,
   CtorShape,
@@ -1650,6 +1652,7 @@ function importedExternTypesFromTypes(
       acc: if (foreignType.exported && importedTypeItemNamed(
         items: items,
         name: foreignType.local,
+        allowConstructor: false,
       ) == Yes) {
         produce list.prepend(
           item: ImportedExternType(
@@ -1669,13 +1672,13 @@ function importedExternTypesFromTypes(
   }
 }
 
-function importedTypeItemNamed(items: List<ImportItem>, name: String): Pred {
+function importedTypeItemNamed(items: List<ImportItem>, name: String, allowConstructor: Bool): Pred {
   return match items {
     [] => No,
-    [item, ...rest] => if (item.isType && item.name == name) {
+    [item, ...rest] => if (item.name == name && (item.isType || allowConstructor)) {
       produce Yes
     } else {
-      produce importedTypeItemNamed(items: rest, name: name)
+      produce importedTypeItemNamed(items: rest, name: name, allowConstructor: allowConstructor)
     },
   }
 }
@@ -1695,6 +1698,7 @@ function importedSubsets(
         Some(resolved) => importedSubsetsFromPath(
           path: resolved,
           loaded: loaded,
+          graph: loaded,
           acc: acc,
         ),
       }
@@ -1711,14 +1715,15 @@ function importedSubsets(
 function importedSubsetsFromPath(
   path: String,
   loaded: List<LoadedModule>,
+  graph: List<LoadedModule>,
   acc: List<ImportedSubset>,
 ): List<ImportedSubset> {
   return match loaded {
     [] => acc,
     [module, ...rest] => if (module.path == path) {
-      produce importedSubsetsFromDecls(decls: module.module.decls, moduleIdentity: path, acc: acc)
+      produce importedSubsetsFromDecls(decls: module.module.decls, moduleIdentity: path, scope: nominalScopeFor(module: module, loaded: graph), acc: acc)
     } else {
-      produce importedSubsetsFromPath(path: path, loaded: rest, acc: acc)
+      produce importedSubsetsFromPath(path: path, loaded: rest, graph: graph, acc: acc)
     },
   }
 }
@@ -1726,6 +1731,7 @@ function importedSubsetsFromPath(
 function importedSubsetsFromDecls(
   decls: List<Decl>,
   moduleIdentity: String,
+  scope: NominalScope,
   acc: List<ImportedSubset>,
 ): List<ImportedSubset> {
   return match decls {
@@ -1741,13 +1747,276 @@ function importedSubsetsFromDecls(
           exported: true,
           span: _,
         ) => list.append(
-          item: ImportedSubset(moduleIdentity: moduleIdentity, name: name, constructors: constructors, parent: parent),
+          item: ImportedSubset(
+            moduleIdentity: moduleIdentity,
+            name: canonicalTypeName(name: name, scope: scope),
+            constructors: constructors,
+            parent: canonicalTypeName(name: parent, scope: scope),
+          ),
           onto: acc,
         ),
         _ => acc,
       }
-      produce importedSubsetsFromDecls(decls: rest, moduleIdentity: moduleIdentity, acc: next)
+      produce importedSubsetsFromDecls(decls: rest, moduleIdentity: moduleIdentity, scope: scope, acc: next)
     },
+  }
+}
+
+/// Canonical nominal identity of the types visible in one module's exported
+/// signatures. Every user-declared nominal type is identified by its defining
+/// module and source name (`owner::Name`), so a same-named type declared by an
+/// importer or by another module can never satisfy an imported signature.
+/// Named type imports are resolved to the defining module, which keeps a type
+/// re-exported through a signature (`beta.double(token: Token)` with `Token`
+/// imported from `alpha`) bound to `alpha::Token`.
+type NominalScope = NominalScope(
+  owner: String,
+  path: String,
+  declared: List<String>,
+  foreign: List<String>,
+  imported: List<NamedValue<String>>,
+)
+
+/// Standard-library modules are owned by their stable import specifier
+/// (`uno:core`, `posix:fs`) rather than an installation path, so the checker's
+/// built-in protocol types (`uno:core::Ordering`) name the same identity as
+/// the source declarations. Other modules are owned by their resolved path.
+export function nominalOwner(path: String): String {
+  let root = libraryPath(relative: "std/")
+  if (util.startsWith(s: path, prefix: root) == No
+    || util.endsWith(s: path, suffix: ".uno") == No) {
+    return path
+  }
+  let relative = string.slice(
+    of: path,
+    from: string.length(of: root),
+    to: match string.length(of: path) - 4 { Ok(end) => end, Err(_) => string.length(of: path) },
+  )
+  let slash = stringIndexOf(s: relative, needle: "/", from: 0)
+  return match slash {
+    None => path,
+    Some(at) => string.slice(of: relative, from: 0, to: at) + ":" + string.slice(
+      of: relative,
+      from: match at + 1 { Ok(next) => next, Err(_) => at },
+      to: string.length(of: relative),
+    ),
+  }
+}
+
+function stringIndexOf(s: String, needle: String, from: Int): Option<Int> {
+  let n = string.length(of: s)
+  if (!(from < n)) {
+    return None
+  } else if (string.slice(of: s, from: from, to: match from + 1 { Ok(v) => v, Err(_) => n }) == needle) {
+    return Some(from)
+  } else {
+    return stringIndexOf(s: s, needle: needle, from: match from + 1 { Ok(v) => v, Err(_) => n })
+  }
+}
+
+function findLoadedModule(path: String, loaded: List<LoadedModule>): Option<LoadedModule> {
+  return match loaded {
+    [] => None,
+    [module, ...rest] => if (module.path == path) {
+      produce Some(module)
+    } else {
+      produce findLoadedModule(path: path, loaded: rest)
+    },
+  }
+}
+
+function nominalScopeFor(module: LoadedModule, loaded: List<LoadedModule>): NominalScope {
+  return NominalScope(
+    owner: nominalOwner(path: module.path),
+    path: module.path,
+    declared: declaredNominalNames(decls: module.module.decls, acc: []),
+    foreign: foreignNominalNames(decls: module.module.decls, acc: []),
+    imported: namedTypeImportOrigins(
+      imports: module.module.imports,
+      fromPath: module.path,
+      loaded: loaded,
+      acc: [],
+    ),
+  )
+}
+
+function declaredNominalNames(decls: List<Decl>, acc: List<String>): List<String> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => declaredNominalNames(decls: rest, acc: match decl {
+      DType(name: name, linear: _, generics: _, ctors: _, exported: _, span: _) => list.prepend(item: name, onto: acc),
+      DTypeSubset(name: name, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) => list.prepend(item: name, onto: acc),
+      DTypeEquation(name: name, linear: _, generics: _, rhs: _, exported: _, span: _) => list.prepend(item: name, onto: acc),
+      _ => acc,
+    }),
+  }
+}
+
+function foreignNominalNames(decls: List<Decl>, acc: List<String>): List<String> {
+  return match decls {
+    [] => acc,
+    [decl, ...rest] => foreignNominalNames(decls: rest, acc: match decl {
+      DExternTarget(
+        path: _,
+        target: _,
+        body: ExternDeclarations(types: types, functionTypes: functionTypes, constants: _, callbacks: _, functions: _),
+        span: _,
+      ) => list.fold(
+        over: functionTypes,
+        from: list.fold(over: types, from: acc, with: (names: List<String>, foreignType: ExternType) => list.prepend(item: foreignType.local, onto: names)),
+        with: (names: List<String>, functionType: ExternFunctionType) => list.prepend(item: functionType.local, onto: names),
+      ),
+      _ => acc,
+    }),
+  }
+}
+
+function namedTypeImportOrigins(
+  imports: List<Import>,
+  fromPath: String,
+  loaded: List<LoadedModule>,
+  acc: List<NamedValue<String>>,
+): List<NamedValue<String>> {
+  return match imports {
+    [] => acc,
+    [imp, ...rest] => namedTypeImportOrigins(
+      imports: rest,
+      fromPath: fromPath,
+      loaded: loaded,
+      acc: match imp {
+        ImpNamed(path: importPath, items: items, span: _) => match importedSourcePath(importPath: importPath, fromPath: fromPath) {
+          None => acc,
+          Some(resolved) => list.fold(over: items, from: acc, with: (origins: List<NamedValue<String>>, item: ImportItem) => match canonicalImportedType(path: resolved, name: item.name, explicit: item.isType, loaded: loaded, depth: 8) {
+            Some(origin) => list.prepend(item: NamedValue(name: item.name, value: origin), onto: origins),
+            None => origins,
+          }),
+        },
+        _ => acc,
+      },
+    ),
+  }
+}
+
+/// Follow a named type import to the module that declares the type. A module
+/// may expose a type it imported in its own signatures, so the identity is the
+/// declaring module's rather than the module named in the import.
+function canonicalImportedType(path: String, name: String, explicit: Bool, loaded: List<LoadedModule>, depth: Int): Option<String> {
+  return match findLoadedModule(path: path, loaded: loaded) {
+    None => None,
+    Some(module) => if (!explicit) {
+      // Only a constructor import that also names its declaring type is an
+      // annotation binding. An unrelated value must not invent a nominal.
+      produce if (exportsConstructedType(decls: module.module.decls, name: name) == Yes) {
+        produce Some(nominalOwner(path: path) + "::" + name)
+      } else {
+        produce None
+      }
+    } else if (stringListed(items: declaredNominalNames(decls: module.module.decls, acc: []), item: name) == Yes) {
+      produce Some(nominalOwner(path: path) + "::" + name)
+    } else if (stringListed(items: foreignNominalNames(decls: module.module.decls, acc: []), item: name) == Yes) {
+      produce Some(path + "::" + name)
+    } else if (depth > 0) {
+      produce namedTypeImportSource(
+        imports: module.module.imports,
+        fromPath: path,
+        name: name,
+        loaded: loaded,
+        depth: match depth - 1 { Ok(next) => next, Err(_) => 0 },
+      )
+    } else {
+      produce None
+    },
+  }
+}
+
+function exportsConstructedType(decls: List<Decl>, name: String): Pred {
+  return match decls {
+    [] => No,
+    [decl, ...rest] => match decl {
+      DType(name: typeName, linear: _, generics: _, ctors: [_, ..._], exported: true, span: _) => if (typeName == name) {
+        produce Yes
+      } else {
+        produce exportsConstructedType(decls: rest, name: name)
+      },
+      _ => exportsConstructedType(decls: rest, name: name),
+    },
+  }
+}
+
+function namedTypeImportSource(imports: List<Import>, fromPath: String, name: String, loaded: List<LoadedModule>, depth: Int): Option<String> {
+  return match imports {
+    [] => None,
+    [imp, ...rest] => {
+      let origin = match imp {
+        ImpNamed(path: importPath, items: items, span: _) => if (importedTypeItemNamed(items: items, name: name, allowConstructor: true) == Yes) {
+          produce match importedSourcePath(importPath: importPath, fromPath: fromPath) {
+            Some(source) => canonicalImportedType(path: source, name: name, explicit: importedTypeItemNamed(items: items, name: name, allowConstructor: false) == Yes, loaded: loaded, depth: depth),
+            None => None,
+          }
+        } else { produce None },
+        _ => None,
+      }
+      produce match origin {
+        Some(_) => origin,
+        None => namedTypeImportSource(imports: rest, fromPath: fromPath, name: name, loaded: loaded, depth: depth),
+      }
+    },
+  }
+}
+
+function stringListed(items: List<String>, item: String): Pred {
+  return match items {
+    [] => No,
+    [head, ...rest] => if (head == item) { produce Yes } else { produce stringListed(items: rest, item: item) },
+  }
+}
+
+function namedOrigin(origins: List<NamedValue<String>>, name: String): Option<String> {
+  return match origins {
+    [] => None,
+    [origin, ...rest] => if (origin.name == name) { produce Some(origin.value) } else { produce namedOrigin(origins: rest, name: name) },
+  }
+}
+
+/// The canonical identity of a type name written in the scoped module.
+/// Built-in and prelude names stay unqualified; the checker owns them.
+function canonicalTypeName(name: String, scope: NominalScope): String {
+  if (isBuiltinTypeName(name: name) == Yes) {
+    return name
+  } else if (stringListed(items: scope.declared, item: name) == Yes) {
+    return scope.owner + "::" + name
+  } else if (stringListed(items: scope.foreign, item: name) == Yes) {
+    return scope.path + "::" + name
+  } else {
+    return match namedOrigin(origins: scope.imported, name: name) {
+      Some(canonical) => canonical,
+      None => name,
+    }
+  }
+}
+
+/// Language types own no module identity, and they dominate signatures.
+function isBuiltinTypeName(name: String): Pred {
+  return check.isBuiltinTypeName(name: name)
+}
+
+function canonicalTypeExpr(te: TypeExpr, generics: List<String>, scope: NominalScope): TypeExpr {
+  return match te {
+    TENamed(name: name, args: args, linear: linear) => TENamed(
+      name: if (stringListed(items: generics, item: name) == Yes) {
+        produce name
+      } else {
+        produce canonicalTypeName(name: name, scope: scope)
+      },
+      args: list.map(over: args, transform: (arg: TypeExpr) => canonicalTypeExpr(te: arg, generics: generics, scope: scope)),
+      linear: linear,
+    ),
+    TERecord(fields: fields) => TERecord(fields: list.map(over: fields, transform: (field: NamedValue<TypeExpr>) => NamedValue(name: field.name, value: canonicalTypeExpr(te: field.value, generics: generics, scope: scope)))),
+    TEFun(params: params, ret: ret) => TEFun(
+      params: list.map(over: params, transform: (param: LabeledValue<TypeExpr>) => LabeledValue(label: param.label, value: canonicalTypeExpr(te: param.value, generics: generics, scope: scope))),
+      ret: canonicalTypeExpr(te: ret, generics: generics, scope: scope),
+    ),
+    _ => te,
   }
 }
 
@@ -1765,7 +2034,7 @@ function importedLinearNames(
         None => acc,
         Some(resolved) => importedLinearNamesFromPath(
           path: resolved,
-          moduleAlias: resolved,
+          moduleAlias: nominalOwner(path: resolved),
           loaded: loaded,
           acc: acc,
         ),
@@ -1792,6 +2061,7 @@ function importedLinearNamesFromPath(
       produce exportedLinearNamesFromDecls(
         decls: module.module.decls,
         moduleAlias: moduleAlias,
+        externAlias: path,
         acc: acc,
       )
     } else {
@@ -1808,6 +2078,7 @@ function importedLinearNamesFromPath(
 function exportedLinearNamesFromDecls(
   decls: List<Decl>,
   moduleAlias: String,
+  externAlias: String,
   acc: List<String>,
 ): List<String> {
   return match decls {
@@ -1834,7 +2105,7 @@ function exportedLinearNamesFromDecls(
           span: _,
         ) => exportedLinearExternNames(
           types: types,
-          moduleAlias: moduleAlias,
+          moduleAlias: externAlias,
           acc: acc,
         ),
         _ => acc,
@@ -1842,6 +2113,7 @@ function exportedLinearNamesFromDecls(
       produce exportedLinearNamesFromDecls(
         decls: rest,
         moduleAlias: moduleAlias,
+        externAlias: externAlias,
         acc: next,
       )
     },
@@ -1918,6 +2190,7 @@ function importedFunctions(
           moduleAlias: alias,
           protocolModuleAlias: protocolAlias,
           loaded: loaded,
+          graph: loaded,
           acc: acc,
         ),
       }
@@ -1936,6 +2209,7 @@ function importedFunctionsFromPath(
   moduleAlias: String,
   protocolModuleAlias: String,
   loaded: List<LoadedModule>,
+  graph: List<LoadedModule>,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
   return match loaded {
@@ -1946,6 +2220,7 @@ function importedFunctionsFromPath(
         moduleAlias: moduleAlias,
         protocolModuleAlias: protocolModuleAlias,
         moduleIdentity: path,
+        scope: nominalScopeFor(module: module, loaded: graph),
         acc: acc,
       )
     } else {
@@ -1954,6 +2229,7 @@ function importedFunctionsFromPath(
         moduleAlias: moduleAlias,
         protocolModuleAlias: protocolModuleAlias,
         loaded: rest,
+        graph: graph,
         acc: acc,
       )
     },
@@ -1965,6 +2241,7 @@ function importedFunctionsFromDecls(
   moduleAlias: String,
   protocolModuleAlias: String,
   moduleIdentity: String,
+  scope: NominalScope,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
   return match decls {
@@ -1988,8 +2265,8 @@ function importedFunctionsFromDecls(
               moduleIdentity: moduleIdentity,
               name: name,
               generics: generics,
-              params: list.map(over: params, transform: (parameter: Param) => LabeledValue(label: Some(parameter.name), value: parameter.ty)),
-              ret: ret,
+              params: list.map(over: params, transform: (parameter: Param) => LabeledValue(label: Some(parameter.name), value: canonicalTypeExpr(te: parameter.ty, generics: generics, scope: scope))),
+              ret: canonicalTypeExpr(te: ret, generics: generics, scope: scope),
               isConstructor: false,
               isValue: false,
               privateFields: [],
@@ -2009,7 +2286,7 @@ function importedFunctionsFromDecls(
                 name: name,
                 generics: [],
                 params: [],
-                ret: valueType,
+                ret: canonicalTypeExpr(te: valueType, generics: [], scope: scope),
                 isConstructor: false,
                 isValue: true,
                 privateFields: [],
@@ -2049,6 +2326,7 @@ function importedFunctionsFromDecls(
           moduleAlias: moduleAlias,
           protocolModuleAlias: protocolModuleAlias,
           moduleIdentity: moduleIdentity,
+          scope: scope,
           span: span,
           acc: acc,
         ),
@@ -2064,6 +2342,7 @@ function importedFunctionsFromDecls(
         moduleAlias: moduleAlias,
         protocolModuleAlias: protocolModuleAlias,
         moduleIdentity: moduleIdentity,
+        scope: scope,
         acc: next,
       )
     },
@@ -2078,12 +2357,22 @@ function importedCtorFunctions(
   moduleAlias: String,
   protocolModuleAlias: String,
   moduleIdentity: String,
+  scope: NominalScope,
   span: Span,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
   return match ctors {
     [] => acc,
     [ctor, ...rest] => {
+      let owned = canonicalTypeExpr(
+        te: TENamed(
+          name: typeName,
+          args: genericTypeArguments(names: generics),
+          linear: linear,
+        ),
+        generics: generics,
+        scope: scope,
+      )
       let imported = match ctor {
         CtorNullary(name: name) => ImportedFunction(
           moduleAlias: moduleAlias,
@@ -2092,11 +2381,7 @@ function importedCtorFunctions(
           name: name,
           generics: generics,
           params: [],
-          ret: TENamed(
-            name: typeName,
-            args: genericTypeArguments(names: generics),
-            linear: linear,
-          ),
+          ret: owned,
           isConstructor: true,
           isValue: false,
           privateFields: [],
@@ -2107,12 +2392,8 @@ function importedCtorFunctions(
           moduleIdentity: moduleIdentity,
           name: name,
           generics: generics,
-          params: [LabeledValue(label: None, value: ty)],
-          ret: TENamed(
-            name: typeName,
-            args: genericTypeArguments(names: generics),
-            linear: linear,
-          ),
+          params: [LabeledValue(label: None, value: canonicalTypeExpr(te: ty, generics: generics, scope: scope))],
+          ret: owned,
           isConstructor: true,
           isValue: false,
           privateFields: [],
@@ -2123,12 +2404,8 @@ function importedCtorFunctions(
           moduleIdentity: moduleIdentity,
           name: name,
           generics: generics,
-          params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: field.ty)),
-          ret: TENamed(
-            name: typeName,
-            args: genericTypeArguments(names: generics),
-            linear: linear,
-          ),
+          params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))),
+          ret: owned,
           isConstructor: true,
           isValue: false,
           privateFields: privateCtorFieldNames(fields: fields),
@@ -2142,6 +2419,7 @@ function importedCtorFunctions(
         moduleAlias: moduleAlias,
         protocolModuleAlias: protocolModuleAlias,
         moduleIdentity: moduleIdentity,
+        scope: scope,
         span: span,
         acc: list.append(item: imported, onto: acc),
       )
