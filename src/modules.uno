@@ -1678,7 +1678,8 @@ export function importedFunctionsFor(
   fromPath: String,
   loaded: List<LoadedModule>,
 ): List<ImportedFunction> {
-  let functions = importedFunctions(imports: imports, fromPath: fromPath, loaded: loaded, acc: [])
+  let importer = importerLets(loaded: findLoadedModule(path: fromPath, loaded: loaded))
+  let functions = importedFunctions(imports: imports, fromPath: fromPath, loaded: loaded, importer: importer, localCalls: match importer { Some(module) => check.moduleLetsCallLocalFunction(module: module), None => No }, acc: [])
   // A directly named type (`import { type Sub }`) projects its fields even
   // when no imported function signature mentions it. Its projections carry
   // the import's protocol alias so the named type resolves to the declaring
@@ -1712,7 +1713,7 @@ function namedTypeImportProjections(imports: List<Import>, fromPath: String, loa
                     moduleAlias: projection.moduleAlias, protocolModuleAlias: alias, moduleIdentity: projection.moduleIdentity,
                     name: projection.name, generics: projection.generics, params: projection.params, ret: projection.ret,
                     isConstructor: projection.isConstructor, isShape: projection.isShape, isValue: projection.isValue,
-                    privateFields: projection.privateFields,
+                    privateFields: projection.privateFields, invokedParams: None,
                   ), onto: entries)),
                 )
               },
@@ -2403,10 +2404,56 @@ export function importEdges(imports: List<Import>, fromPath: String): List<Impor
   }
 }
 
+/// Which imported parameters a function calls matters only to module `let`
+/// initialization order, so analyze an import only when some `let` initializer
+/// can reach it: it names the import, or can call a local function (including
+/// protocol dispatch).
+function importerLets(loaded: Option<LoadedModule>): Option<Module> {
+  return match loaded {
+    None => None,
+    Some(module) => list.fold(over: module.module.decls, from: false, with: (found: Bool, decl: Decl) => found || match decl { DLet(name: _, linear: _, ty: _, value: _, exported: _, span: _) => true, _ => false }) ? Some(module.module) : None,
+  }
+}
+
+function importNeedsAnalysis(imp: Import, alias: String, importer: Option<Module>, localCalls: Pred): Pred {
+  return match importer {
+    None => No,
+    Some(module) => if (importIsTypeOnly(imp: imp) == Yes) {
+      produce No
+    } else if (localCalls == Yes) {
+      produce Yes
+    } else {
+      produce match imp {
+        ImpNamed(path: _, items: _, span: _) => Yes,
+        _ => check.moduleLetsMention(module: module, name: alias),
+      }
+    },
+  }
+}
+
+/// A type-only import brings no function an initializer could call through.
+function importIsTypeOnly(imp: Import): Pred {
+  return match imp {
+    ImpNamed(path: _, items: items, span: _) => items != [] && list.fold(over: items, from: true, with: (only: Bool, item: ImportItem) => only && item.isType) ? Yes : No,
+    _ => No,
+  }
+}
+
+/// The checker models these standard-library modules by name (eager
+/// combinators, deferred schema builders) and never reads recorded parameters.
+function isModeledStdModule(path: String): Pred {
+  return (util.endsWith(s: path, suffix: "/std/uno/list.uno") == Yes || util.endsWith(s: path, suffix: "/std/uno/option.uno") == Yes
+    || util.endsWith(s: path, suffix: "/std/uno/result.uno") == Yes || util.endsWith(s: path, suffix: "/std/uno/dict.uno") == Yes
+    || util.endsWith(s: path, suffix: "/std/uno/set.uno") == Yes || util.endsWith(s: path, suffix: "/std/uno/string.uno") == Yes
+    || util.endsWith(s: path, suffix: "/std/uno/schema.uno") == Yes) ? Yes : No
+}
+
 function importedFunctions(
   imports: List<Import>,
   fromPath: String,
   loaded: List<LoadedModule>,
+  importer: Option<Module>,
+  localCalls: Pred,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
   return match imports {
@@ -2427,6 +2474,7 @@ function importedFunctions(
           protocolModuleAlias: protocolAlias,
           loaded: loaded,
           graph: loaded,
+          analyze: importNeedsAnalysis(imp: imp, alias: alias, importer: importer, localCalls: localCalls) == Yes && isModeledStdModule(path: resolved) == No ? Yes : No,
           acc: acc,
         ),
       }
@@ -2434,6 +2482,8 @@ function importedFunctions(
         imports: rest,
         fromPath: fromPath,
         loaded: loaded,
+        importer: importer,
+        localCalls: localCalls,
         acc: next,
       )
     },
@@ -2545,7 +2595,7 @@ function collectProjections(decls: List<Decl>, all: List<Decl>, scope: NominalSc
               moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: carrier.local, generics: [],
               params: [LabeledValue(label: Some(field), value: TENamed(name: "Int", args: [], linear: false))],
               ret: TENamed(name: scope.path + "::" + carrier.local, args: [], linear: carrier.linear),
-              isConstructor: false, isShape: true, isValue: false, privateFields: [],
+              isConstructor: false, isShape: true, isValue: false, privateFields: [], invokedParams: None,
             ), onto: entries),
           }),
         _ => acc,
@@ -2560,7 +2610,7 @@ function shapeProjection(name: String, linear: Bool, generics: List<String>, fie
     moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: name, generics: generics,
     params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))),
     ret: TENamed(name: scope.owner + "::" + name, args: genericTypeArguments(names: generics), linear: linear),
-    isConstructor: false, isShape: true, isValue: false, privateFields: privateCtorFieldNames(fields: fields),
+    isConstructor: false, isShape: true, isValue: false, privateFields: privateCtorFieldNames(fields: fields), invokedParams: None,
   )
 }
 
@@ -2569,7 +2619,7 @@ function variantProjection(typeName: String, linear: Bool, generics: List<String
     moduleAlias: "", protocolModuleAlias: "", moduleIdentity: scope.path, name: constructor, generics: generics,
     params: params,
     ret: TENamed(name: scope.owner + "::" + typeName, args: genericTypeArguments(names: generics), linear: linear),
-    isConstructor: false, isShape: false, isValue: false, privateFields: [],
+    isConstructor: false, isShape: false, isValue: false, privateFields: [], invokedParams: None,
   )
 }
 
@@ -2605,6 +2655,7 @@ function importedFunctionsFromPath(
   protocolModuleAlias: String,
   loaded: List<LoadedModule>,
   graph: List<LoadedModule>,
+  analyze: Pred,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
   return match loaded {
@@ -2612,6 +2663,7 @@ function importedFunctionsFromPath(
     [module, ...rest] => if (module.path == path) {
       produce importedFunctionsFromDecls(
         decls: module.module.decls,
+        invoked: analyze == Yes ? check.moduleInvokedParameters(module: module.module) : [],
         moduleAlias: moduleAlias,
         protocolModuleAlias: protocolModuleAlias,
         moduleIdentity: path,
@@ -2625,14 +2677,24 @@ function importedFunctionsFromPath(
         protocolModuleAlias: protocolModuleAlias,
         loaded: rest,
         graph: graph,
+        analyze: analyze,
         acc: acc,
       )
     },
   }
 }
 
+/// The parameters an exported function calls, when the module analysis recorded it.
+function initInvokedParams(invoked: List<NamedValue<List<String>>>, name: String): Option<List<String>> {
+  return match invoked {
+    [] => None,
+    [entry, ...rest] => entry.name == name ? Some(entry.value) : initInvokedParams(invoked: rest, name: name),
+  }
+}
+
 function importedFunctionsFromDecls(
   decls: List<Decl>,
+  invoked: List<NamedValue<List<String>>>,
   moduleAlias: String,
   protocolModuleAlias: String,
   moduleIdentity: String,
@@ -2666,6 +2728,7 @@ function importedFunctionsFromDecls(
               isShape: false,
               isValue: false,
               privateFields: [],
+              invokedParams: initInvokedParams(invoked: invoked, name: name),
             ),
             onto: acc,
           )
@@ -2687,6 +2750,7 @@ function importedFunctionsFromDecls(
                 isShape: false,
                 isValue: true,
                 privateFields: [],
+                invokedParams: None,
               ),
               onto: acc,
             ),
@@ -2702,6 +2766,7 @@ function importedFunctionsFromDecls(
               isShape: false,
               isValue: true,
               privateFields: [],
+              invokedParams: None,
             ), onto: acc),
           }
         } else {
@@ -2747,6 +2812,7 @@ function importedFunctionsFromDecls(
       }
       produce importedFunctionsFromDecls(
         decls: rest,
+        invoked: invoked,
         moduleAlias: moduleAlias,
         protocolModuleAlias: protocolModuleAlias,
         moduleIdentity: moduleIdentity,
@@ -2783,6 +2849,7 @@ function importedCarrierConstructors(
           isShape: true,
           isValue: false,
           privateFields: [],
+          invokedParams: None,
         ),
         onto: functions,
       )
@@ -2829,6 +2896,7 @@ function importedCtorFunctions(
           isShape: false,
           isValue: false,
           privateFields: [],
+          invokedParams: None,
         ),
         CtorPayload(name: name, ty: ty) => ImportedFunction(
           moduleAlias: moduleAlias,
@@ -2842,6 +2910,7 @@ function importedCtorFunctions(
           isShape: false,
           isValue: false,
           privateFields: [],
+          invokedParams: None,
         ),
         CtorShape(name: name, fields: fields) => ImportedFunction(
           moduleAlias: moduleAlias,
@@ -2854,7 +2923,7 @@ function importedCtorFunctions(
           isConstructor: true,
           isShape: shape,
           isValue: false,
-          privateFields: privateCtorFieldNames(fields: fields),
+          privateFields: privateCtorFieldNames(fields: fields), invokedParams: None,
         ),
       }
       produce importedCtorFunctions(

@@ -273,7 +273,7 @@ function resolveJsModule(module: Module, runtimeFunctions: List<ImportedFunction
   let imported = jsImportBindings(imports: module.imports, bindings: prelude)
   let declared = jsDeclaredBindings(decls: module.decls, bindings: imported)
   let globals = jsModuleValues(decls: module.decls, bindings: declared, at: 0)
-  let result = jsResolveDeclarations(decls: module.decls, globals: globals, prior: declared, at: 0,
+  let result = jsResolveDeclarations(decls: module.decls, globals: globals, at: 0,
     overridden: webImplementationNames(decls: module.decls, acc: []))
   return JsResolvedModule(
     module: Module(imports: module.imports, decls: result.decls),
@@ -360,7 +360,10 @@ function jsModuleValues(decls: List<Decl>, bindings: JsScope, at: Int): JsScope 
   }
 }
 
-function jsResolveDeclarations(decls: List<Decl>, globals: JsScope, prior: JsScope, at: Int, overridden: List<String>): JsDeclarations {
+/// A module `let` initializer resolves against every module value: a lambda in
+/// it may read a later one when called (the checker rejects any read that runs
+/// during initialization), matching the native lowering.
+function jsResolveDeclarations(decls: List<Decl>, globals: JsScope, at: Int, overridden: List<String>): JsDeclarations {
   return match decls {
     [] => JsDeclarations(decls: [], publicBindings: []),
     [decl, ...rest] => {
@@ -368,17 +371,16 @@ function jsResolveDeclarations(decls: List<Decl>, globals: JsScope, prior: JsSco
       produce match decl {
         DLet(name: name, linear: linear, ty: ty, value: value, exported: exported, span: span) => {
           let target = jsTarget(path: path)
-          let later = jsResolveDeclarations(decls: rest, globals: globals,
-            prior: jsBind(binding: JsBinding(source: name, target: target), bindings: prior), at: jsNext(index: at), overridden: overridden)
+          let later = jsResolveDeclarations(decls: rest, globals: globals, at: jsNext(index: at), overridden: overridden)
           let publicBindings = if (exported) {
             produce list.prepend(item: JsBinding(source: name, target: target), onto: later.publicBindings)
           } else { produce later.publicBindings }
           produce JsDeclarations(decls: list.prepend(item: DLet(name: target, linear: linear, ty: ty,
-            value: jsResolveExpr(e: value, bindings: prior, path: path + "_value"), exported: false, span: span), onto: later.decls),
+            value: jsResolveExpr(e: value, bindings: globals, path: path + "_value"), exported: false, span: span), onto: later.decls),
             publicBindings: publicBindings)
         },
         _ => {
-          let later = jsResolveDeclarations(decls: rest, globals: globals, prior: prior, at: jsNext(index: at), overridden: overridden)
+          let later = jsResolveDeclarations(decls: rest, globals: globals, at: jsNext(index: at), overridden: overridden)
           produce JsDeclarations(decls: list.prepend(item: jsResolveDeclaration(decl: decl, globals: globals, path: path, overridden: overridden), onto: later.decls),
             publicBindings: later.publicBindings)
         },
