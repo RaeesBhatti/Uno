@@ -2,6 +2,8 @@
 
 import "uno:list"
 import "uno:string"
+import "uno:bytes"
+import { type Bytes } from "uno:bytes"
 import { Less, Equal, Greater } from "uno:core"
 import "file:./util.uno" as util
 import { type Pred, Yes, No } from "file:./util.uno"
@@ -1479,7 +1481,7 @@ function bindImportedSubsets(subsets: List<ImportedSubset>, tenv: TypeEnv): Type
       let metadata = TRecord(fields: repeatNamedFields(names: subset.constructors, typeName: parent))
       let qualified = importedNominalName(moduleAlias: subset.moduleIdentity, name: subset.name)
       let bound = bindTy(tenv: tenv, name: typeSubsetName(typeName: qualified), ty: metadata)
-      let residual = bindTy(tenv: bound, name: residualSubsetKey(parent: parent, constructors: subset.constructors), ty: TNamed(qualified))
+      let residual = bindResidualSubset(tenv: bound, parent: parent, constructors: subset.constructors, subset: qualified)
       produce bindImportedSubsets(subsets: rest, tenv: residual)
     },
   }
@@ -3417,10 +3419,11 @@ function bindDeclType(d: Decl, tenv: TypeEnv): TypeEnv {
         name: typeSubsetName(typeName: name),
         ty: TRecord(fields: repeatNamedFields(names: constructors, typeName: parent)),
       )
-      produce bindTy(
+      produce bindResidualSubset(
         tenv: withMetadata,
-        name: residualSubsetKey(parent: parent, constructors: constructors),
-        ty: TNamed(name),
+        parent: parent,
+        constructors: constructors,
+        subset: name,
       )
     },
     DExtern(path: _, fns: fns, span: _) => bindExternFnTypes(fns: fns, tenv: tenv),
@@ -3962,6 +3965,19 @@ function importedCtorSetName(typeName: String): String {
 
 function typeSubsetName(typeName: String): String {
   return "__uno_type_subset_" + typeName
+}
+
+function residualSubsetsKey(): String {
+  return "#residual_subsets"
+}
+
+function bindResidualSubset(tenv: TypeEnv, parent: String, constructors: List<String>, subset: String): TypeEnv {
+  let tracked = if (hasTyBinding(tenv: tenv, name: residualSubsetsKey()) == Yes) {
+    produce tenv
+  } else {
+    produce bindTy(tenv: tenv, name: residualSubsetsKey(), ty: TBool)
+  }
+  return bindTy(tenv: tracked, name: residualSubsetKey(parent: parent, constructors: constructors), ty: TNamed(subset))
 }
 
 function residualSubsetKey(parent: String, constructors: List<String>): String {
@@ -5180,23 +5196,29 @@ function nominalIsQualified(name: String): Pred {
   return util.contains(s: name, needle: "::")
 }
 
+let nominalSeparator: Bytes = bytes.fromUtf8(of: "::")
+
 function nominalSourceName(name: String): String {
-  return nominalSourceNameGo(name: name, i: 0, start: 0)
+  let encoded = bytes.fromUtf8(of: name)
+  return match bytes.indexOf(in: encoded, needle: nominalSeparator, from: 0) {
+    None => name,
+    Some(at) => nominalSuffix(encoded: encoded, at: at),
+  }
 }
 
-function nominalSourceNameGo(name: String, i: Int, start: Int): String {
-  let n = string.length(of: name)
-  if (!(i < n)) {
-    return string.slice(of: name, from: start, to: n)
-  } else {
-    let next = match i + 1 { Ok(value) => value, Err(_) => n }
-    if (next < n && util.charAt(s: name, i: i) == ":"
-      && util.charAt(s: name, i: next) == ":") {
-      let after = match next + 1 { Ok(value) => value, Err(_) => n }
-      return nominalSourceNameGo(name: name, i: after, start: after)
-    } else {
-      return nominalSourceNameGo(name: name, i: next, start: start)
-    }
+function nominalSuffix(encoded: Bytes, at: Int): String {
+  let after = match at + 2 {
+    Ok(offset) => offset,
+    Err(_) => panic("nominal separator offset overflow"),
+  }
+  // Both ASCII colons end on a UTF-8 boundary. Resume after the whole
+  // separator, preserving non-overlapping matches in module paths.
+  return match bytes.indexOf(in: encoded, needle: nominalSeparator, from: after) {
+    Some(next) => nominalSuffix(encoded: encoded, at: next),
+    None => match bytes.toUtf8(of: bytes.slice(of: encoded, from: after, to: bytes.length(of: encoded))) {
+      Some(suffix) => suffix,
+      None => panic("nominal suffix is not valid UTF-8"),
+    },
   }
 }
 
@@ -13570,13 +13592,6 @@ function checkExternBorrowArgumentList(functionName: String, values: List<Labele
           tenv: tenv,
           name: externBorrowKey(functionName: functionName, parameter: effective),
         ) { TBool => Yes, _ => No }
-        let expectedOffsetBorrow = match lookupTy(
-          tenv: tenv,
-          name: externBorrowOffsetKey(
-            functionName: functionName,
-            parameter: effective,
-          ),
-        ) { TBool => Yes, _ => No }
         let actualBorrow = match value {
           EUnary(op: UBorrow, operand: _, span: _) => Yes,
           EExternBorrowAtBytes(storage: _, offset: _, span: _) => Yes,
@@ -13609,7 +13624,10 @@ function checkExternBorrowArgumentList(functionName: String, values: List<Labele
             storage: EVar(name: _, span: _),
             offset: _,
             span: _,
-          ) => if (expectedOffsetBorrow == Yes) {
+          ) => if (match lookupTy(tenv: tenv, name: externBorrowOffsetKey(functionName: functionName, parameter: effective)) {
+            TBool => true,
+            _ => false,
+          }) {
             produce matched
           } else {
             produce list.append(
@@ -18534,7 +18552,7 @@ function residualArmType(
   } else {
     return match remaining {
       None => scrutTy,
-      Some(constructors) => if (Some(constructors) == matchCtorNames(scrutTy: scrutTy, tenv: tenv)) {
+      Some(constructors) => if (hasTyBinding(tenv: tenv, name: residualSubsetsKey()) == No || Some(constructors) == matchCtorNames(scrutTy: scrutTy, tenv: tenv)) {
         produce scrutTy
       } else { produce match scrutTy {
         TNamed(parent) => match lookupTy(
@@ -21556,23 +21574,24 @@ function valueExprOf(e: Expr): Expr {
 }
 
 function checkLinearSchemeCoercion(value: Expr, got: Ty, expected: Ty, tenv: TypeEnv, diags: List<Diagnostic>): List<Diagnostic> {
-  if (expected == THole || isLinearTransferConstructor(callee: value, tenv: tenv) == Yes) {
+  if (expected == THole) {
     return diags
   }
   return match lookupTy(tenv: tenv, name: "__uno_linear_scheme_context") {
-    TRecord(fields: fields) => {
-      let names = LinearNames(names: recordFieldNames(fields: fields))
-      produce if (tyHasSchemeVar(ty: got) == Yes) {
-        produce checkLinearSchemeSpecialization(formal: got, actual: expected, span: exprSpan(e: value), names: names, diags: diags)
+    TRecord(fields: fields) => if (tyHasSchemeVar(ty: got) == Yes) {
+      produce if (isLinearTransferConstructor(callee: value, tenv: tenv) == Yes) {
+        produce diags
       } else {
-        // A generic call closes its unconstrained quantified variables to
-        // holes; such a hole must not be coerced into a linear type.
-        produce match valueExprOf(e: value) {
-          ECall(callee: _, args: _, span: _) => if (holeMeetsLinear(got: got, expected: expected, transfer: true, names: names) == Yes) {
-            produce list.append(item: diag.error(code: "E0421", span: exprSpan(e: value), message: "an unconstrained generic result cannot be specialized to a linear type"), onto: diags)
-          } else { produce diags },
-          _ => diags,
-        }
+        produce checkLinearSchemeSpecialization(formal: got, actual: expected, span: exprSpan(e: value), names: LinearNames(names: recordFieldNames(fields: fields)), diags: diags)
+      }
+    } else {
+      // A generic call closes its unconstrained quantified variables to
+      // holes; such a hole must not be coerced into a linear type.
+      produce match valueExprOf(e: value) {
+        ECall(callee: _, args: _, span: _) => if (holeMeetsLinear(got: got, expected: expected, transfer: true, names: LinearNames(names: recordFieldNames(fields: fields))) == Yes) {
+          produce list.append(item: diag.error(code: "E0421", span: exprSpan(e: value), message: "an unconstrained generic result cannot be specialized to a linear type"), onto: diags)
+        } else { produce diags },
+        _ => diags,
       }
     },
     _ => diags,
