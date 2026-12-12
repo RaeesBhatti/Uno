@@ -3778,9 +3778,10 @@ function emitPosixExternFunction(
       mappings: parameterMappings,
       types: types,
     ) == Yes) {
-      // C permits `void *` conversions and added pointer qualifiers. The
-      // generated call remains Clang-checked; exact prototype identity is
-      // inapplicable when its borrow carrier differs from the header type.
+      // C deliberately permits `void *` to convert to any object pointer. The
+      // generated call remains Clang-checked; only the whole-function exact-type
+      // assertion is inapplicable because its pointer parameter is intentionally
+      // more specific in the selected header.
       produce ""
     } else {
       produce "_Static_assert(__builtin_types_compatible_p(__typeof__(&"
@@ -13263,9 +13264,8 @@ function emitBlock(
   return emitBlockGo(items: items, prefix: prefix, aliases: aliases, st: st, last: "%zero_val", position: position)
 }
 
-/// A value-`if` branch or standalone value block. B1 makes statement-`if`
-/// braces transparent, so a `produce` inside an earlier statement exits this
-/// whole region; such regions use the match-arm slot and end-label lowering.
+/// A `produce` inside an earlier statement exits this whole region
+/// (statement-`if` braces are transparent).
 function emitValueRegion(
   items: List<Expr>,
   prefix: String,
@@ -13280,7 +13280,6 @@ function emitValueRegion(
   let endL = "region.end." + util.intToString(n: startMeta.tmp)
   let =reserved = reserveTemps(code: startCode, meta: startMeta, count: 1)
   return match position {
-    // `produce` lowers to the function return itself in return position.
     ReturnPosition => emitArmBlock(
       items: items,
       cleanupLocals: regionLocals,
@@ -13323,8 +13322,6 @@ function emitValueRegion(
   }
 }
 
-/// Whether a statement before the region's final item can `produce` for it.
-/// The final item is itself lowered as a value-`if` or value block.
 function regionHasEarlyProduce(items: List<Expr>): Pred {
   return match items {
     [] => No,
@@ -13552,7 +13549,6 @@ function emitArmBlock(
           } else {
             produce match rest {
               [] => LlvmER(st: irSt1, val: irVal),
-              // A statement `if` that falls through discards its value.
               _ => emitArmBlock(
                 items: rest,
                 cleanupLocals: cleanupLocals,
@@ -13566,9 +13562,7 @@ function emitArmBlock(
           }
         },
         EBlock(items: nested, span: _) => {
-          // Like `emitExprNode(EBlock)`, the nested block scopes its lets:
-          // fallthrough releases them and restores the outer bindings, so
-          // an inner `let s` cannot shadow an outer `s` after the block.
+          // An inner `let s` must not shadow an outer `s` after the block.
           let blockLocals = viewedMeta.locals
           let =ir = emitArmBlock(
             items: nested,
@@ -13589,7 +13583,6 @@ function emitArmBlock(
           } else {
             produce match rest {
               [] => LlvmER(st: irSt1, val: irVal),
-              // A statement block that falls through discards its value.
               _ => emitArmBlock(
                 items: rest,
                 cleanupLocals: cleanupLocals,

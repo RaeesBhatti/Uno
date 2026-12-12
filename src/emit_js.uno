@@ -360,9 +360,8 @@ function jsModuleValues(decls: List<Decl>, bindings: JsScope, at: Int): JsScope 
   }
 }
 
-/// A module `let` initializer resolves against every module value: a lambda in
-/// it may read a later one when called (the checker rejects any read that runs
-/// during initialization), matching the native lowering.
+/// A lambda may read a later module value when called; the checker rejects
+/// any read that runs during initialization.
 function jsResolveDeclarations(decls: List<Decl>, globals: JsScope, at: Int, overridden: List<String>): JsDeclarations {
   return match decls {
     [] => JsDeclarations(decls: [], publicBindings: []),
@@ -1538,9 +1537,7 @@ function emitBlockGo(items: List<Expr>, indent: String, acc: String): String {
             indent + "return " + emitExpr(e: inner) + ";\n",
           EPanic(inner: inner, span: _) =>
             indent + ("return " + webRuntime + ".panic(") + emitExpr(e: inner) + ");\n",
-          // Statement branches discard their final value; only an explicit
-          // `produce` leaves the value region. The IIFE body has no self-tail
-          // marker, so no callee name matches `self`.
+          // The IIFE body has no self-tail marker, so no callee name matches `self`.
           EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
             emitFunctionIfStatement(
               cond: cond,

@@ -255,7 +255,6 @@ fail/call_label_function_parameter.uno fail
 fail/call_label_function_parameter_wrong.uno fail
 fail/call_label_lambda_unlabeled.uno fail
 pass/call_label_function_value.uno pass
-# Soundness S1 nominal identity, rigid generics, arity, Never/prelude
 fail/nominal_identity_cross_module.uno fail
 fail/nominal_identity_local_forge.uno fail
 fail/generic_rigid_mismatch.uno fail
@@ -271,7 +270,6 @@ fail/prelude_reserved_never.uno fail
 fail/prelude_reserved_ok.uno fail
 fail/generic_hole_refinement.uno fail
 pass/generic_hole_refinement.uno pass
-# Soundness S2 import exports, constructor privacy, linear generics, schema.shape access, duplicates
 fail/import_unexported_type.uno fail
 fail/import_unexported_constructor.uno fail
 fail/private_constructor_type_import_pattern.uno fail
@@ -287,7 +285,6 @@ fail/duplicate_constructor_across_types.uno fail
 fail/duplicate_generic_parameter.uno fail
 fail/duplicate_constructor_field.uno fail
 fail/duplicate_named_import.uno fail
-# Soundness S3 value-if, joins, list/dict literals, fields, calls
 fail/value_if_branch_mismatch.uno fail
 fail/value_if_private_field.uno fail
 fail/join_option_partial.uno fail
@@ -304,7 +301,6 @@ fail/call_nominal_value.uno fail
 fail/call_nullary_constructor.uno fail
 fail/generic_nested_hole_call.uno fail
 fail/call_local_shadow.uno fail
-# Soundness S4 exhaustiveness, refutable let, residual narrowing
 fail/match_nonexhaustive_local_adt.uno fail
 fail/match_nonexhaustive_imported_adt.uno fail
 fail/match_nonexhaustive_subset.uno fail
@@ -319,7 +315,6 @@ pass/match_exhaustive_nested.uno pass
 pass/match_residual_narrowing.uno pass
 pass/match_residual_narrowing_imported.uno pass
 pass/coalesce_none_int.uno pass
-# Soundness S5 try/await/AsyncResult, module let order, E0810, E0811
 fail/try_non_result.uno fail
 fail/try_error_type_mismatch.uno fail
 fail/try_inside_lambda.uno fail
@@ -346,7 +341,6 @@ pass/try_await_async.uno pass
 pass/compare_subset_and_phantom.uno pass
 pass/dict_key_fixed_width.uno pass
 pass/module_let_stored_forward_lambda.uno pass
-# Soundness S6 lets, protocols, record intrinsics, function holes, templates, control flow
 fail/module_let_unannotated_forward.uno fail
 fail/protocol_eq_non_bool.uno fail
 fail/protocol_add_body_return.uno fail

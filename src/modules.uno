@@ -717,14 +717,12 @@ function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
   }
 }
 
-/// Module-scoped resolution: an ambient name or a name exported by another
-/// import cannot satisfy this import. Sort once per edge and merge the names
-/// rather than scanning the full export list for every requested item.
+/// Sort once per edge and merge, rather than scanning all exports per requested item.
 export function namedImportDiagnostics(imports: List<Import>, fromPath: String, loaded: List<LoadedModule>): List<Diagnostic> {
   return list.reverse(of: list.fold(over: imports, from: [], with: (diags: List<Diagnostic>, imp: Import) => match imp {
     ImpNamed(path: path, items: items, span: span) => {
-      // An unresolved or failed-to-load target is reported by its own
-      // import/load/parse diagnostic; per-item E0300 would only cascade.
+      // An unresolved or failed-to-load target is reported by its own diagnostic;
+      // per-item E0300 would only cascade.
       let target = match importedSourcePath(importPath: path, fromPath: fromPath) {
         Some(resolved) => findLoadedModule(path: resolved, loaded: loaded),
         None => None,
@@ -767,7 +765,6 @@ function namedImportExports(decls: List<Decl>): List<NamedValue<Bool>> {
     DExternTarget(path: _, target: _, body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _), span: _) =>
       list.fold(over: types, from: exports, with: (names: List<NamedValue<Bool>>, foreignType: ExternType) => if (foreignType.exported == false) { produce names } else {
         let withType = list.prepend(item: NamedValue(name: namedImportKey(name: foreignType.local, isType: true), value: false), onto: names)
-        // A scalar carrier also exports its constructor (bindExternTypeMetadata).
         produce match foreignType.carrier {
           Some(_) => list.prepend(item: NamedValue(name: foreignType.local, value: false), onto: withType),
           None => withType,
@@ -777,10 +774,6 @@ function namedImportExports(decls: List<Decl>): List<NamedValue<Bool>> {
   })
 }
 
-/// Graph load failures (`E0502: module not found`, a dependency that does not
-/// parse) as diagnostics of the importing document. Each is placed on the
-/// import whose resolved module it names, else on the first import, since some
-/// import of this document transitively reached the failing module.
 export function importLoadDiagnostics(imports: List<Import>, fromPath: String, messages: List<String>): List<Diagnostic> {
   return list.map(over: messages, transform: (message: String) => {
     let marker = textIndexOf(s: message, needle: "error[", from: 0)
@@ -805,7 +798,6 @@ export function importLoadDiagnostics(imports: List<Import>, fromPath: String, m
   })
 }
 
-/// First index of a (possibly multi-character) `needle` at or after `from`.
 function textIndexOf(s: String, needle: String, from: Int): Option<Int> {
   let width = string.length(of: needle)
   let end = match from + width { Ok(v) => v, Err(_) => string.length(of: s) }
@@ -1680,10 +1672,8 @@ export function importedFunctionsFor(
 ): List<ImportedFunction> {
   let importer = importerLets(loaded: findLoadedModule(path: fromPath, loaded: loaded))
   let functions = importedFunctions(imports: imports, fromPath: fromPath, loaded: loaded, importer: importer, localCalls: match importer { Some(module) => check.moduleLetsCallLocalFunction(module: module), None => No }, acc: [])
-  // A directly named type (`import { type Sub }`) projects its fields even
-  // when no imported function signature mentions it. Its projections carry
-  // the import's protocol alias so the named type resolves to the declaring
-  // module's identity; `moduleAlias: ""` keeps them projection-only.
+  // A named type import projects its fields even when no imported signature
+  // mentions it; `moduleAlias: ""` keeps them projection-only.
   let direct = namedTypeImportProjections(imports: imports, fromPath: fromPath, loaded: loaded, seen: [fromPath], acc: functions)
   let owners = projectionOwners(functions: direct.functions, acc: [])
   return attachProjectionMetadata(pending: owners, seen: direct.seen, loaded: loaded, acc: direct.functions)
@@ -1999,13 +1989,8 @@ function importedSubsetsFromDecls(
   }
 }
 
-/// Canonical nominal identity of the types visible in one module's exported
-/// signatures. Every user-declared nominal type is identified by its defining
-/// module and source name (`owner::Name`), so a same-named type declared by an
-/// importer or by another module can never satisfy an imported signature.
-/// Named type imports are resolved to the defining module, which keeps a type
-/// re-exported through a signature (`beta.double(token: Token)` with `Token`
-/// imported from `alpha`) bound to `alpha::Token`.
+/// Every user-declared nominal is identified by `owner::Name`, so a same-named
+/// type from an importer or another module cannot satisfy an imported signature.
 type NominalScope = NominalScope(
   owner: String,
   path: String,
@@ -2014,10 +1999,7 @@ type NominalScope = NominalScope(
   imported: List<NamedValue<String>>,
 )
 
-/// Standard-library modules are owned by their stable import specifier
-/// (`uno:core`, `posix:fs`) rather than an installation path, so the checker's
-/// built-in protocol types (`uno:core::Ordering`) name the same identity as
-/// the source declarations. Other modules are owned by their resolved path.
+/// Standard-library modules are owned by their import specifier, not an installation path.
 export function nominalOwner(path: String): String {
   let root = libraryPath(relative: "std/")
   if (util.startsWith(s: path, prefix: root) == No
@@ -2134,15 +2116,11 @@ function namedTypeImportOrigins(
   }
 }
 
-/// Follow a named type import to the module that declares the type. A module
-/// may expose a type it imported in its own signatures, so the identity is the
-/// declaring module's rather than the module named in the import.
 function canonicalImportedType(path: String, name: String, explicit: Bool, loaded: List<LoadedModule>, depth: Int): Option<String> {
   return match findLoadedModule(path: path, loaded: loaded) {
     None => None,
     Some(module) => if (!explicit) {
-      // Only a constructor import that also names its declaring type is an
-      // annotation binding. An unrelated value must not invent a nominal.
+      // Only a constructor import that also names its declaring type is an annotation binding.
       produce if (exportsConstructedType(decls: module.module.decls, name: name) == Yes) {
         produce Some(nominalOwner(path: path) + "::" + name)
       } else {
@@ -2215,7 +2193,6 @@ function namedOrigin(origins: List<NamedValue<String>>, name: String): Option<St
   }
 }
 
-/// The canonical identity of a type name written in the scoped module.
 /// Built-in and prelude names stay unqualified; the checker owns them.
 function canonicalTypeName(name: String, scope: NominalScope): String {
   if (isBuiltinTypeName(name: name) == Yes) {
@@ -2232,7 +2209,6 @@ function canonicalTypeName(name: String, scope: NominalScope): String {
   }
 }
 
-/// Language types own no module identity, and they dominate signatures.
 function isBuiltinTypeName(name: String): Pred {
   return check.isBuiltinTypeName(name: name)
 }
@@ -2404,10 +2380,7 @@ export function importEdges(imports: List<Import>, fromPath: String): List<Impor
   }
 }
 
-/// Which imported parameters a function calls matters only to module `let`
-/// initialization order, so analyze an import only when some `let` initializer
-/// can reach it: it names the import, or can call a local function (including
-/// protocol dispatch).
+/// Analyze an import only when some `let` initializer can reach it.
 function importerLets(loaded: Option<LoadedModule>): Option<Module> {
   return match loaded {
     None => None,
@@ -2431,7 +2404,6 @@ function importNeedsAnalysis(imp: Import, alias: String, importer: Option<Module
   }
 }
 
-/// A type-only import brings no function an initializer could call through.
 function importIsTypeOnly(imp: Import): Pred {
   return match imp {
     ImpNamed(path: _, items: items, span: _) => items != [] && list.fold(over: items, from: true, with: (only: Bool, item: ImportItem) => only && item.isType) ? Yes : No,
@@ -2439,8 +2411,7 @@ function importIsTypeOnly(imp: Import): Pred {
   }
 }
 
-/// The checker models these standard-library modules by name (eager
-/// combinators, deferred schema builders) and never reads recorded parameters.
+/// The checker models these by name and never reads recorded parameters.
 function isModeledStdModule(path: String): Pred {
   return (util.endsWith(s: path, suffix: "/std/uno/list.uno") == Yes || util.endsWith(s: path, suffix: "/std/uno/option.uno") == Yes
     || util.endsWith(s: path, suffix: "/std/uno/result.uno") == Yes || util.endsWith(s: path, suffix: "/std/uno/dict.uno") == Yes
@@ -2490,8 +2461,6 @@ function importedFunctions(
   }
 }
 
-/// Field projection follows the canonical types reachable from imported
-/// signatures, even when their constructor or type name is not exported.
 function projectionOwners(functions: List<ImportedFunction>, acc: List<String>): List<String> {
   return list.fold(over: functions, from: acc, with: (owners: List<String>, signature: ImportedFunction) =>
     list.fold(over: signature.params, from: projectionTypeOwners(ty: signature.ret, acc: owners), with: (paths: List<String>, param: LabeledValue<TypeExpr>) =>
@@ -2570,9 +2539,8 @@ function collectProjections(decls: List<Decl>, all: List<Decl>, scope: NominalSc
       let next = match decl {
         DType(name: name, linear: linear, generics: generics, ctors: [CtorShape(name: _, fields: fields)], exported: _, span: _) =>
           list.prepend(item: shapeProjection(name: name, linear: linear, generics: generics, fields: fields, scope: scope), onto: acc),
-        // Other ADTs project only their constructor payload types, as
-        // metadata-only entries (no constructor, member, or field access), so
-        // importers can decide recursive comparability (§10.1).
+        // Other ADTs project only constructor payload types, as metadata-only entries,
+        // so importers can decide recursive comparability (§10.1).
         DType(name: name, linear: linear, generics: generics, ctors: ctors, exported: _, span: _) =>
           list.fold(over: ctors, from: acc, with: (entries: List<ImportedFunction>, ctor: Ctor) => match ctor {
             CtorNullary(name: _) => entries,
@@ -2581,8 +2549,6 @@ function collectProjections(decls: List<Decl>, all: List<Decl>, scope: NominalSc
             CtorShape(name: constructor, fields: fields) => list.prepend(item: variantProjection(typeName: name, linear: linear, generics: generics, constructor: constructor,
               params: list.map(over: fields, transform: (field: CtorField) => LabeledValue(label: Some(field.name), value: canonicalTypeExpr(te: field.ty, generics: generics, scope: scope))), scope: scope), onto: entries),
           }),
-        // A single-constructor subset projects that constructor's fields,
-        // exactly as a direct import of the parent type would.
         DTypeSubset(name: name, linear: linear, generics: generics, constructors: [constructor], parent: parent, exported: _, span: _) =>
           match localConstructorFields(decls: all, typeName: parent, constructor: constructor) {
             Some(fields) => list.prepend(item: shapeProjection(name: name, linear: linear, generics: generics, fields: fields, scope: scope), onto: acc),
@@ -2684,7 +2650,6 @@ function importedFunctionsFromPath(
   }
 }
 
-/// The parameters an exported function calls, when the module analysis recorded it.
 function initInvokedParams(invoked: List<NamedValue<List<String>>>, name: String): Option<List<String>> {
   return match invoked {
     [] => None,
@@ -2831,9 +2796,6 @@ function importedCarrierConstructors(
   scope: NominalScope,
   acc: List<ImportedFunction>,
 ): List<ImportedFunction> {
-  // An exported scalar carrier (`type "int" as Count(value: Int)`) also
-  // exports its constructor with the declared field label, matching the
-  // signature `bindExternTypeMetadata` gives it in the declaring module.
   return list.fold(over: types, from: acc, with: (functions: List<ImportedFunction>, foreignType: ExternType) => match foreignType.carrier {
     Some(field) => if (foreignType.exported) {
       produce list.append(

@@ -272,7 +272,6 @@ export function resumeManagedFineGrained<Model, EventError>(
   return void
 }
 
-/// The already-completed task for wire events that map to no UI event.
 async function noEvent<EventError>(): AsyncResult<void, EventError> {
   return Ok(void)
 }
