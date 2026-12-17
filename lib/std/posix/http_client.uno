@@ -1,5 +1,5 @@
 // posix:http_client — bounded asynchronous HTTPS over the shared reactor.
-// libcurl owns DNS, TLS verification, and HTTP framing on a native worker;
+// A native worker owns DNS, OpenSSL 3 TLS verification, and HTTP/1.1 framing;
 // completion is delivered through a generation-checked reactor registration.
 // Certificate and hostname verification are mandatory. Deployments using a
 // private PKI may explicitly set UNO_TLS_CA_BUNDLE to a PEM trust bundle;
@@ -659,12 +659,24 @@ function writeRequestBody(
       requestBodyBytes: requestBodyBytes,
       maximumResponseBytes: maximumResponseBytes,
     ),
-    ChannelWriteFailed(=next, error) => abortRequest(
-      reactor: next, kernel: kernel,
-      body: RequestBodyWriting(channel: channel, contents: contents, offset: offset),
-      events: events,
-      message: "cannot write HTTPS request body: " + inspect(error),
-    ),
+    // The worker stops reading the body when the origin answers early (for
+    // example 413 before consuming the upload) and then closes the pipe. Its
+    // terminal event, not this write error, decides the outcome: a worker
+    // that still needed the body reports the short upload itself.
+    ChannelWriteFailed(=next, _) => match net.closeWriteChannel(reactor: next, channel: channel) {
+      RegistrationClosed(=afterClose) => pending(
+        reactor: afterClose, kernel: kernel, body: RequestBodyClosed,
+        events: events, eventBuffer: eventBuffer, response: response,
+        requestBodyBytes: requestBodyBytes,
+        maximumResponseBytes: maximumResponseBytes,
+      ),
+      RegistrationCloseFailed(=afterClose, error) => abortRequest(
+        reactor: afterClose, kernel: kernel, body: RequestBodyClosed,
+        events: events,
+        message: "cannot close HTTPS request body after the transfer stopped reading it: "
+          + inspect(error),
+      ),
+    },
     ChannelWriteProgress(=next, count) => match offset + count {
       Err(_) => abortRequest(
         reactor: next, kernel: kernel,
@@ -973,8 +985,11 @@ function consumeResponseDone(
       reactor: reactor, kernel: kernel, body: body, events: events,
       message: "native HTTPS transfer completed without a response head",
     ),
+    // `uploaded` is below the request size only when the origin sent its
+    // final response before consuming the whole body.
     ReceivingResponse(headStatus, headerBlock, reversedBody, bodyBytes) => if (
-      status != headStatus || uploaded != requestBodyBytes || downloaded != bodyBytes
+      status != headStatus || uploaded < 0 || uploaded > requestBodyBytes
+        || downloaded != bodyBytes
         || bodyBytes > maximumResponseBytes
     ) {
       produce abortRequest(

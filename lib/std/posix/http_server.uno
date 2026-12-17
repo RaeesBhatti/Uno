@@ -441,7 +441,7 @@ export function transferRequest(
   ))
 }
 
-/// Connect a paused HTTP request to the generic bounded curl kernel. The
+/// Connect a paused HTTP request to the generic bounded HTTPS transfer kernel. The
 /// socket remains owned by this Uno state machine: Uno decodes request framing,
 /// pumps both directions, and decides what is sent to the client.
 export function transferHttps(
@@ -1852,10 +1852,13 @@ function writePreparedTransferInput(
       reactor: next, listener: listener, clients: clients,
       connection: connection, transfer: transfer, timeout: timeout,
     ),
-    ChannelWriteFailed(=next, error) => failTransfer(
+    // The worker stops reading the body when the origin answers early and
+    // then closes the pipe; its terminal event decides the outcome, so stop
+    // feeding the body instead of failing the relay here.
+    ChannelWriteFailed(=next, _) => closeTransferInput(
       reactor: next, listener: listener, clients: clients,
-      connection: connection, transfer: transfer,
-      error: TransferError(message: "cannot feed native transfer body: " + inspect(error)),
+      connection: connection, transfer: transfer, channel: channel,
+      timeout: timeout,
     ),
     ChannelWriteProgress(=next, count) => match offset + count {
       Err(_) => failTransfer(

@@ -29,7 +29,9 @@ ABI path and foreign name, never by a coincidental local function name.
 - `posix:http_client` and `posix:http_server` provide bounded asynchronous TLS
   requests and streaming server transfers over the shared reactor. Response
   validation/filtering and wire-head construction remain in Uno; the native
-  worker owns only libcurl/TLS and bounded descriptor transfer.
+  worker speaks HTTP/1.1 itself over runtime-loaded OpenSSL 3 `libssl`
+  (plus system zlib for requested response decoding) and owns only TLS,
+  framing and bounded descriptor transfer.
 - `posix:env` and `posix:io` provide argv/environment and terminal/LSP I/O.
   The generated entry module captures `argc`/`argv` directly; `posix:env`
   validates and copies those borrowed values without a handwritten host header.
