@@ -2152,7 +2152,6 @@ function limitsAndErrors(root: String): Outcome {
   return all(outcomes: [collectLimits, copyLimit, sinkLimit, invalidSink, invalidRead, timedOut, wrongSink])
 }
 
-// Review regressions: zeroed buffers, sticky limits, lossless copies
 
 function zeroed(length: Int): Bytes {
   return bytes.slice(of: grow(value: bytes.fromIntList(of: [0]), length: length), from: 0, to: length)

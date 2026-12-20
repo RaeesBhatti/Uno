@@ -89,10 +89,6 @@ function exactRem(a: Int, b: Int): Int {
   }
 }
 
-// ============================================================================
-// 1. Vector<T> verification (0..4100 elements, immutability, structural sharing)
-// ============================================================================
-
 function pushRange(vec: Vector<Int>, current: Int, end: Int): Vector<Int> {
   if (current >= end) {
     return vec
@@ -241,10 +237,6 @@ function verifyVectorSuite(): void {
   log.info(message: `vector: ok len=${vector.length(of: v4100)} sum=${sum4100}`)
   return void
 }
-
-// ============================================================================
-// 2. ByteBuilder verification (linear ownership, endianness, bounds, roundtrip)
-// ============================================================================
 
 function unwrapStep(step: =ByteBuilderStep, label: String): =ByteBuilder {
   return match step {
@@ -400,10 +392,6 @@ function verifyByteBuilderSuite(): void {
   log.info(message: `byte_builder: ok out=${bytes.length(of: out)} big=${bytes.length(of: bigOut)}`)
   return void
 }
-
-// ============================================================================
-// 3. U64 & I64 verification (boundary values, overflow traps, bitwise, oracle)
-// ============================================================================
 
 function mustU64(text: String): U64 {
   return match u64.fromString(of: text) {
@@ -627,10 +615,6 @@ function verifyU64I64Suite(): void {
   log.info(message: `u64_i64: ok`)
   return void
 }
-
-// ============================================================================
-// 4. BigInt verification (256-bit, 1024-bit, 1M-bit TCO, bounded pow)
-// ============================================================================
 
 function mustBig(text: String): BigInt {
   return match bigint.fromString(of: text) {
@@ -916,10 +900,6 @@ function verifyBigIntSuite(): void {
   log.info(message: `bigint: ok`)
   return void
 }
-
-// ============================================================================
-// 5. Decimal verification (0.1+0.2, finance, 6 rounding modes, extreme scales)
-// ============================================================================
 
 function mustDec(text: String): Decimal {
   return match decimal.fromString(of: text) {
