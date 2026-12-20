@@ -370,19 +370,27 @@ function collectInventory(
 }
 
 function collectLaws(modules: List<LoadedModule>, acc: List<Law>): List<Law> {
-  return match modules {
+  return collectLawsGo(pending: modules, all: modules, acc: acc)
+}
+
+function collectLawsGo(pending: List<LoadedModule>, all: List<LoadedModule>, acc: List<Law>): List<Law> {
+  return match pending {
     [] => acc,
-    [loaded, ...rest] => collectLaws(
-      modules: rest,
-      acc: collectLawDecls(path: loaded.path, loaded: loaded, decls: loaded.module.decls, acc: acc),
+    [loaded, ...rest] => collectLawsGo(
+      pending: rest,
+      all: all,
+      acc: collectLawDecls(path: loaded.path, loaded: loaded, decls: loaded.module.decls, all: all, acc: acc),
     ),
   }
 }
 
+/// Parameter types are qualified in the declaring module's scope here, once,
+/// so every later use of a law or proof signature keeps its provenance.
 function collectLawDecls(
   path: String,
   loaded: LoadedModule,
   decls: List<Decl>,
+  all: List<LoadedModule>,
   acc: List<Law>,
 ): List<Law> {
   return match decls {
@@ -390,21 +398,33 @@ function collectLawDecls(
     [decl, ...rest] => {
       let next = match decl {
         DLaw(name: name, params: params, claim: claim, exported: _, span: span) =>
-          list.append(item: Law(path: path, loaded: loaded, name: name, params: params, claim: claim, span: span), onto: acc),
+          list.append(item: Law(
+            path: path,
+            loaded: loaded,
+            name: name,
+            params: qualifyParams(params: params, path: path, modules: all, generics: []),
+            claim: claim,
+            span: span,
+          ), onto: acc),
         _ => acc,
       }
-      produce collectLawDecls(path: path, loaded: loaded, decls: rest, acc: next)
+      produce collectLawDecls(path: path, loaded: loaded, decls: rest, all: all, acc: next)
     },
   }
 }
 
 function collectProofs(modules: List<LoadedModule>, backend: ProofBackend, acc: List<Proof>): List<Proof> {
-  return match modules {
+  return collectProofsGo(pending: modules, all: modules, backend: backend, acc: acc)
+}
+
+function collectProofsGo(pending: List<LoadedModule>, all: List<LoadedModule>, backend: ProofBackend, acc: List<Proof>): List<Proof> {
+  return match pending {
     [] => acc,
-    [loaded, ...rest] => collectProofs(
-      modules: rest,
+    [loaded, ...rest] => collectProofsGo(
+      pending: rest,
+      all: all,
       backend: backend,
-      acc: collectProofDecls(path: loaded.path, loaded: loaded, decls: loaded.module.decls, backend: backend, acc: acc),
+      acc: collectProofDecls(path: loaded.path, loaded: loaded, decls: loaded.module.decls, all: all, backend: backend, acc: acc),
     ),
   }
 }
@@ -413,6 +433,7 @@ function collectProofDecls(
   path: String,
   loaded: LoadedModule,
   decls: List<Decl>,
+  all: List<LoadedModule>,
   backend: ProofBackend,
   acc: List<Proof>,
 ): List<Proof> {
@@ -421,10 +442,18 @@ function collectProofDecls(
     [decl, ...rest] => {
       let next = match decl {
         DProof(target: target, params: params, body: body, span: span) =>
-          list.append(item: Proof(path: path, loaded: loaded, target: target, params: params, body: body, span: span, backend: backend), onto: acc),
+          list.append(item: Proof(
+            path: path,
+            loaded: loaded,
+            target: target,
+            params: qualifyParams(params: params, path: path, modules: all, generics: []),
+            body: body,
+            span: span,
+            backend: backend,
+          ), onto: acc),
         _ => acc,
       }
-      produce collectProofDecls(path: path, loaded: loaded, decls: rest, backend: backend, acc: next)
+      produce collectProofDecls(path: path, loaded: loaded, decls: rest, all: all, backend: backend, acc: next)
     },
   }
 }
@@ -1077,6 +1106,7 @@ function compareParams(
 
 function typeKey(ty: TypeExpr, path: String, entryModules: List<LoadedModule>): Result<String, VerifyError> {
   return match ty {
+    TENamed(name: "Float", args: _, linear: _) => Err(VerifyError(message: floatEqualityMessage())),
     TENamed(name: name, args: [], linear: false) => if (
       name == "Int" || name == "Bool" || name == "String"
     ) {
@@ -1107,7 +1137,6 @@ function typeKey(ty: TypeExpr, path: String, entryModules: List<LoadedModule>): 
       Err(message) => Err(message),
       Ok(inner) => Ok("builtin:List<" + inner + ">"),
     },
-    TENamed(name: "Float", args: _, linear: _) => Err(VerifyError(message: "Float equality is not proof-reflecting (IEEE NaN is not reflexive)")),
     TENamed(name: name, args: _, linear: _) => Err(VerifyError(message: "type `" + name + "` has arguments or a linear marker and is outside the proof fragment")),
     TERecord(fields: _) => Err(VerifyError(message: "anonymous record equality is outside the proof fragment")),
     TEVoid => Err(VerifyError(message: "Void is outside the proof fragment")),
@@ -1250,6 +1279,7 @@ function typeEligibility(
   seen: List<String>,
 ): String {
   return match ty {
+    TENamed(name: "Float", args: _, linear: _) => floatEqualityMessage(),
     TENamed(name: name, args: [], linear: false) => if (
       name == "Int" || name == "Bool" || name == "String"
     ) {
@@ -1263,8 +1293,10 @@ function typeEligibility(
             produce ""
           } else {
             produce match reference.decl {
-              DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) =>
-                typeCtorsEligibility(ctors: ctors, path: reference.path, entryModules: entryModules, seen: list.prepend(item: key, onto: seen)),
+              DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) => match ambientConstructorIn(ctors: ctors) {
+                Some(ambient) => ambientConstructorMessage(name: ambient, typeName: reference.name),
+                None => typeCtorsEligibility(ctors: ctors, path: reference.path, entryModules: entryModules, seen: list.prepend(item: key, onto: seen)),
+              },
               DType(name: _, linear: true, generics: _, ctors: _, exported: _, span: _) => "linear ADT `" + name + "` is outside the proof fragment",
               DType(name: _, linear: _, generics: _, ctors: _, exported: _, span: _) => "generic ADT `" + name + "` is outside the proof fragment",
               DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => "abstract representation of `" + name + "` is not inspectable",
@@ -1277,13 +1309,27 @@ function typeEligibility(
     },
     TENamed(name: "Option", args: [item], linear: false) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
     TENamed(name: "List", args: [item], linear: false) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
-    TENamed(name: "Float", args: _, linear: _) => "Float equality is not proof-reflecting (IEEE NaN is not reflexive)",
     TENamed(name: name, args: _, linear: _) => "type `" + name + "` has arguments or a linear marker and is outside the proof fragment",
     TERecord(fields: _) => "anonymous record equality is outside the proof fragment",
     TEVoid => "Void is outside the proof fragment",
     TEFun(params: _, ret: _) => "function types are outside the proof fragment",
     TEHole => "unresolved type hole in proof goal",
   }
+}
+
+function ambientConstructorIn(ctors: List<Ctor>): Option<String> {
+  return match ctors {
+    [] => None,
+    [ctor, ...rest] => if (isAmbientConstructorName(name: ctorName(ctor: ctor)) == Yes) {
+      produce Some(ctorName(ctor: ctor))
+    } else {
+      produce ambientConstructorIn(ctors: rest)
+    },
+  }
+}
+
+function floatEqualityMessage(): String {
+  return "type `Float` is not proof-reflecting: IEEE NaN equality is not reflexive"
 }
 
 function typeCtorsEligibility(
@@ -1336,13 +1382,200 @@ function ctorName(ctor: Ctor): String {
   }
 }
 
+/// A module-qualified name resolves only in its declaring module; `path` is
+/// consulted solely for bare names written in that module's own scope.
 function resolveTypeRef(name: String, path: String, entryModules: List<LoadedModule>): Result<TypeRef, VerifyError> {
-  return match findLoaded(path: path, modules: entryModules) {
-    None => Err(VerifyError(message: "source module `" + path + "` is outside the selected target graph")),
-    Some(loaded) => match localTypeDecl(name: name, loaded: loaded) {
-      Some(decl) => Ok(TypeRef(path: path, loaded: loaded, name: name, decl: decl)),
-      None => resolveImportedTypeRef(name: name, loaded: loaded, entryModules: entryModules),
+  return match qualifiedTypeParts(name: name) {
+    Some(qualified) => match findLoaded(path: qualified.path, modules: entryModules) {
+      None => Err(VerifyError(message: "type `" + name + "` is declared outside the selected graph")),
+      Some(loaded) => match localTypeDecl(name: qualified.name, loaded: loaded) {
+        Some(decl) => Ok(TypeRef(path: qualified.path, loaded: loaded, name: qualified.name, decl: decl)),
+        None => Err(VerifyError(message: "type `" + qualified.name + "` is not an inspectable source ADT in `" + qualified.path + "`")),
+      },
     },
+    None => match findLoaded(path: path, modules: entryModules) {
+      None => Err(VerifyError(message: "source module `" + path + "` is outside the selected target graph")),
+      Some(loaded) => match localTypeDecl(name: name, loaded: loaded) {
+        Some(decl) => Ok(TypeRef(path: path, loaded: loaded, name: name, decl: decl)),
+        None => resolveImportedTypeRef(name: name, loaded: loaded, entryModules: entryModules),
+      },
+    },
+  }
+}
+
+/// Named types carry their declaring module: as soon as a type is read from
+/// a declaration it is rewritten to `<canonical module path>#<Name>`, so no
+/// later comparison or lookup can reinterpret a bare name in another module's
+/// scope. Reserved prelude types and the declaration's generics stay bare.
+type QualifiedTypeName = QualifiedTypeName(path: String, name: String)
+
+function qualifiedTypeName(path: String, name: String): String {
+  return path + "#" + name
+}
+
+function qualifiedTypeParts(name: String): Option<QualifiedTypeName> {
+  return if (util.contains(s: name, needle: "#") == No) {
+    produce None
+  } else {
+    let hash = lastHashIndex(text: name, i: 0, found: -1)
+    produce if (hash < 0) {
+      produce None
+    } else {
+      produce Some(QualifiedTypeName(
+        path: string.slice(of: name, from: 0, to: hash),
+        name: string.slice(of: name, from: match hash + 1 { Ok(v) => v, Err(_) => hash }, to: string.length(of: name)),
+      ))
+    }
+  }
+}
+
+function lastHashIndex(text: String, i: Int, found: Int): Int {
+  return if (i >= string.length(of: text)) {
+    produce found
+  } else {
+    produce lastHashIndex(
+      text: text,
+      i: match i + 1 { Ok(v) => v, Err(_) => i },
+      found: if (util.charAt(s: text, i: i) == "#") { produce i } else { produce found },
+    )
+  }
+}
+
+function displayTypeName(name: String): String {
+  return match qualifiedTypeParts(name: name) {
+    Some(qualified) => qualified.name,
+    None => name,
+  }
+}
+
+/// Mirrors the checker's reserved prelude names: no source declaration can
+/// introduce them, so they are global and never need module provenance.
+function isReservedProofTypeName(name: String): Pred {
+  return if (name == "Int" || name == "UInt" || name == "Float" || name == "Bool"
+    || name == "String" || name == "List" || name == "Option" || name == "Result"
+    || name == "AsyncResult" || name == "Never" || name == "Void" || name == "Unit"
+    || name == "U8" || name == "U16" || name == "U32" || name == "I8"
+    || name == "I16" || name == "I32") {
+    produce Yes
+  } else {
+    produce No
+  }
+}
+
+function qualifyType(ty: TypeExpr, path: String, modules: List<LoadedModule>, generics: List<String>): TypeExpr {
+  return match ty {
+    TENamed(name: name, args: args, linear: linear) => {
+      let isGeneric = match args {
+        [] => containsString(values: generics, expected: name) == Yes,
+        _ => false,
+      }
+      produce if (isGeneric) {
+        produce ty
+      } else {
+        let qualifiedArgs = qualifyTypes(types: args, path: path, modules: modules, generics: generics)
+        produce if (qualifiedTypeParts(name: name) != None || isReservedProofTypeName(name: name) == Yes) {
+          produce TENamed(name: name, args: qualifiedArgs, linear: linear)
+        } else {
+          produce match resolveTypeRef(name: name, path: path, entryModules: modules) {
+            Ok(reference) => TENamed(name: qualifiedTypeName(path: reference.path, name: reference.name), args: qualifiedArgs, linear: linear),
+            // Unresolvable in its own scope: pin it there so no other module's
+            // same-named declaration can ever satisfy it.
+            Err(_) => TENamed(name: qualifiedTypeName(path: path, name: name), args: qualifiedArgs, linear: linear),
+          }
+        }
+      }
+    },
+    TERecord(fields: fields) => TERecord(fields: list.map(over: fields, transform: (field: NamedValue<TypeExpr>) => NamedValue(
+      name: field.name,
+      value: qualifyType(ty: field.value, path: path, modules: modules, generics: generics),
+    ))),
+    TEFun(params: params, ret: ret) => TEFun(
+      params: list.map(over: params, transform: (param: LabeledValue<TypeExpr>) => LabeledValue(
+        label: param.label,
+        value: qualifyType(ty: param.value, path: path, modules: modules, generics: generics),
+      )),
+      ret: qualifyType(ty: ret, path: path, modules: modules, generics: generics),
+    ),
+    _ => ty,
+  }
+}
+
+function qualifyTypes(types: List<TypeExpr>, path: String, modules: List<LoadedModule>, generics: List<String>): List<TypeExpr> {
+  return match types {
+    [] => [],
+    [ty, ...rest] => list.prepend(
+      item: qualifyType(ty: ty, path: path, modules: modules, generics: generics),
+      onto: qualifyTypes(types: rest, path: path, modules: modules, generics: generics),
+    ),
+  }
+}
+
+function qualifyParams(params: List<Param>, path: String, modules: List<LoadedModule>, generics: List<String>): List<Param> {
+  return match params {
+    [] => [],
+    [param, ...rest] => list.prepend(
+      item: Param(name: param.name, ty: qualifyType(ty: param.ty, path: path, modules: modules, generics: generics), span: param.span),
+      onto: qualifyParams(params: rest, path: path, modules: modules, generics: generics),
+    ),
+  }
+}
+
+function qualifyCtor(ctor: Ctor, path: String, modules: List<LoadedModule>): Ctor {
+  return match ctor {
+    CtorNullary(name: _) => ctor,
+    CtorPayload(name: name, ty: ty) => CtorPayload(name: name, ty: qualifyType(ty: ty, path: path, modules: modules, generics: [])),
+    CtorShape(name: name, fields: fields) => CtorShape(name: name, fields: list.map(over: fields, transform: (field: CtorField) => CtorField(
+      name: field.name,
+      ty: qualifyType(ty: field.ty, path: path, modules: modules, generics: []),
+      isPrivate: field.isPrivate,
+    ))),
+  }
+}
+
+function qualifyConstructorRef(reference: ConstructorRef, modules: List<LoadedModule>): ConstructorRef {
+  return if (reference.path == builtinPath()) {
+    produce reference
+  } else {
+    produce ConstructorRef(
+      path: reference.path,
+      typeName: reference.typeName,
+      name: reference.name,
+      decl: qualifyCtor(ctor: reference.decl, path: reference.path, modules: modules),
+    )
+  }
+}
+
+function qualifyFunctionRef(reference: FunctionRef, modules: List<LoadedModule>): FunctionRef {
+  return match reference.decl {
+    DFunction(name: name, generics: generics, params: params, ret: ret, body: body, exported: exported, isAsync: isAsync, span: span) => FunctionRef(
+      path: reference.path,
+      loaded: reference.loaded,
+      name: reference.name,
+      decl: DFunction(
+        name: name,
+        generics: generics,
+        params: qualifyParams(params: params, path: reference.path, modules: modules, generics: generics),
+        ret: qualifyType(ty: ret, path: reference.path, modules: modules, generics: generics),
+        body: body,
+        exported: exported,
+        isAsync: isAsync,
+        span: span,
+      ),
+    ),
+    _ => reference,
+  }
+}
+
+function builtinPath(): String {
+  return "__uno_builtin"
+}
+
+/// The proof type of a value built by `reference`'s constructor.
+function constructedType(reference: ConstructorRef): TypeExpr {
+  return if (reference.path == builtinPath()) {
+    produce TENamed(name: reference.typeName, args: [TEHole], linear: false)
+  } else {
+    produce TENamed(name: qualifiedTypeName(path: reference.path, name: reference.typeName), args: [], linear: false)
   }
 }
 
@@ -1424,8 +1657,8 @@ function constructorsOfType(
 ): Result<List<ConstructorRef>, VerifyError> {
   return match ty {
     TENamed(name: "Option", args: [item], linear: false) => Ok([
-      ConstructorRef(path: "__uno_builtin", typeName: "Option", name: "None", decl: CtorNullary(name: "None")),
-      ConstructorRef(path: "__uno_builtin", typeName: "Option", name: "Some", decl: CtorPayload(name: "Some", ty: item)),
+      builtinOptionConstructor(name: "None", item: item),
+      builtinOptionConstructor(name: "Some", item: item),
     ]),
     TENamed(name: "List", args: [item], linear: false) => Ok([
       ConstructorRef(path: "__uno_builtin", typeName: "List", name: "Nil", decl: CtorNullary(name: "Nil")),
@@ -1442,8 +1675,13 @@ function constructorsOfType(
     TENamed(name: name, args: [], linear: false) => match resolveTypeRef(name: name, path: path, entryModules: entryModules) {
       Err(message) => Err(message),
       Ok(reference) => match reference.decl {
-        DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) =>
-          Ok(constructorRefs(path: reference.path, typeName: reference.name, ctors: ctors)),
+        DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) => match ambientConstructorIn(ctors: ctors) {
+          Some(ambient) => Err(VerifyError(message: ambientConstructorMessage(name: ambient, typeName: reference.name))),
+          None => Ok(list.map(
+            over: constructorRefs(path: reference.path, typeName: reference.name, ctors: ctors),
+            transform: (ctor: ConstructorRef) => qualifyConstructorRef(reference: ctor, modules: entryModules),
+          )),
+        },
         _ => Err(VerifyError(message: "type `" + name + "` is not a closed non-generic ADT")),
       },
     },
@@ -1473,16 +1711,96 @@ function constructorFields(ctor: Ctor): List<TypeExpr> {
   return list.map(over: constructorSignature(ctor: ctor).value, transform: (field: LabeledValue<TypeExpr>) => field.value)
 }
 
+/// Mirrors `src/check.uno`: a bare `None` is always the prelude `Option`
+/// constructor, while a `Some(...)` call is a local or named-imported user
+/// constructor when one is in scope and the prelude `Option.Some` otherwise.
+/// Patterns use `resolvePatternConstructor`. Local constructors count only
+/// when their module belongs to the graph being resolved against.
 function resolveConstructor(name: String, loaded: LoadedModule, entryModules: List<LoadedModule>): Result<ConstructorRef, VerifyError> {
-  if (name == "None") {
-    return Ok(ConstructorRef(path: "__uno_builtin", typeName: "Option", name: "None", decl: CtorNullary(name: "None")))
-  } else if (name == "Some") {
-    return Ok(ConstructorRef(path: "__uno_builtin", typeName: "Option", name: "Some", decl: CtorPayload(name: "Some", ty: TEHole)))
+  return if (name == "None") {
+    produce Ok(builtinOptionConstructor(name: "None", item: TEHole))
+  } else {
+    produce match localConstructor(name: name, loaded: loaded) {
+      Some(reference) => if (findLoaded(path: loaded.path, modules: entryModules) == None) {
+        produce Err(VerifyError(message: "constructor `" + name + "` is declared in `" + loaded.path + "`, outside the selected target graph"))
+      } else {
+        produce sourceConstructor(reference: reference, modules: entryModules)
+      },
+      None => if (name == "Some" && constructorNamedInImports(name: name, imports: loaded.module.imports) == No) {
+        produce Ok(builtinOptionConstructor(name: "Some", item: TEHole))
+      } else {
+        produce match resolveImportedConstructor(name: name, loaded: loaded, entryModules: entryModules) {
+          Err(message) => Err(message),
+          Ok(reference) => sourceConstructor(reference: reference, modules: entryModules),
+        }
+      },
+    }
   }
-  let local = localConstructor(name: name, loaded: loaded)
-  return match local {
-    Some(reference) => Ok(reference),
-    None => resolveImportedConstructor(name: name, loaded: loaded, entryModules: entryModules),
+}
+
+/// Both backends lower these names to the prelude `Option`/`Result`/
+/// `ArithError` constructors whatever the source declares, so a user ADT
+/// constructor with one of them has no faithful runtime meaning.
+function isAmbientConstructorName(name: String): Pred {
+  return if (name == "Some" || name == "None" || name == "Ok" || name == "Err"
+    || name == "Overflow" || name == "DivisionByZero") {
+    produce Yes
+  } else {
+    produce No
+  }
+}
+
+function ambientConstructorMessage(name: String, typeName: String): String {
+  return "constructor `" + name + "` of `" + displayTypeName(name: typeName)
+    + "` shadows a prelude constructor; both backends compile it as the prelude `" + name
+    + "`, so user constructors named Some, None, Ok, Err, Overflow, or DivisionByZero are outside the proof fragment"
+}
+
+function sourceConstructor(reference: ConstructorRef, modules: List<LoadedModule>): Result<ConstructorRef, VerifyError> {
+  return if (isAmbientConstructorName(name: reference.name) == Yes) {
+    produce Err(VerifyError(message: ambientConstructorMessage(name: reference.name, typeName: reference.typeName)))
+  } else {
+    produce Ok(qualifyConstructorRef(reference: reference, modules: modules))
+  }
+}
+
+/// `src/check.uno` checks `None`/`Some` patterns only against `Option`
+/// scrutinees, so in a pattern they always name the prelude constructors.
+function resolvePatternConstructor(name: String, loaded: LoadedModule, entryModules: List<LoadedModule>): Result<ConstructorRef, VerifyError> {
+  return if (name == "None" || name == "Some") {
+    produce Ok(builtinOptionConstructor(name: name, item: TEHole))
+  } else {
+    produce resolveConstructor(name: name, loaded: loaded, entryModules: entryModules)
+  }
+}
+
+function builtinOptionConstructor(name: String, item: TypeExpr): ConstructorRef {
+  return if (name == "None") {
+    produce ConstructorRef(path: builtinPath(), typeName: "Option", name: "None", decl: CtorNullary(name: "None"))
+  } else {
+    produce ConstructorRef(path: builtinPath(), typeName: "Option", name: "Some", decl: CtorPayload(name: "Some", ty: item))
+  }
+}
+
+function constructorNamedInImports(name: String, imports: List<Import>): Pred {
+  return match imports {
+    [] => No,
+    [imp, ...rest] => match imp {
+      ImpNamed(path: _, items: items, span: _) => if (namedConstructorImported(name: name, items: items) == Yes) {
+        produce Yes
+      } else {
+        produce constructorNamedInImports(name: name, imports: rest)
+      },
+      _ => constructorNamedInImports(name: name, imports: rest),
+    },
+  }
+}
+
+function isBuiltinOptionConstructor(reference: ConstructorRef, name: String): Pred {
+  return if (reference.path == builtinPath() && reference.typeName == "Option" && reference.name == name) {
+    produce Yes
+  } else {
+    produce No
   }
 }
 
@@ -1653,7 +1971,7 @@ function feedbackTypeText(ty: TypeExpr): String {
     TENamed(name: name, args: args, linear: linear) => {
       let sigil = if (linear) { produce "=" } else { produce "" }
       let arguments = feedbackTypeList(args: args, acc: "", first: Yes)
-      produce sigil + name + if (arguments == "") { produce "" } else { produce "<" + arguments + ">" }
+      produce sigil + displayTypeName(name: name) + if (arguments == "") { produce "" } else { produce "<" + arguments + ">" }
     },
     TERecord(fields: fields) => "{ " + feedbackRecordTypes(fields: fields, acc: "") + " }",
     TEVoid => "Void",
@@ -1859,17 +2177,12 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
     EBool(value: _, span: _) => Ok(TENamed(name: "Bool", args: [], linear: false)),
     EStr(value: _, span: _) => Ok(TENamed(name: "String", args: [], linear: false)),
     EFloat(value: _, span: _) => Err(VerifyError(message: "Float operands are outside the proof fragment")),
-    EVar(name: "None", span: _) => Ok(TENamed(name: "Option", args: [TEHole], linear: false)),
     EVar(name: name, span: _) => match lookupBinding(name: name, context: context) {
       Some(binding) => Ok(binding.ty),
       None => match resolveConstructor(name: name, loaded: loaded, entryModules: entryModules) {
         Err(message) => Err(message),
-        Ok(reference) => Ok(TENamed(name: reference.typeName, args: [], linear: false)),
+        Ok(reference) => Ok(constructedType(reference: reference)),
       },
-    },
-    ECall(callee: EVar(name: "Some", span: _), args: [LabeledValue(label: _, value: value)], span: _) => match exprType(e: value, loaded: loaded, context: context, entryModules: entryModules) {
-      Err(message) => Err(message),
-      Ok(item) => Ok(TENamed(name: "Option", args: [item], linear: false)),
     },
     EList(items: items, span: _) => match exprTypeList(items: items, loaded: loaded, context: context, entryModules: entryModules) {
       Err(message) => Err(message),
@@ -1879,6 +2192,8 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
       Ok(reference) => match reference.decl {
         DFunction(name: _, generics: generics, params: params, ret: ret, body: _, exported: _, isAsync: false, span: _) => match callArguments(params: params, args: args,) {
           Err(message) => Err(message),
+          // Every argument is checked against its (module-qualified) source
+          // parameter type, generic or not.
           Ok(arguments) => match inferCallSubstitution(
             generics: generics,
             params: params,
@@ -1895,8 +2210,30 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
         _ => Err(VerifyError(message: "resolved call is not an ordinary source function")),
       },
       Err(_) => match resolveConstructorCall(callee: callee, loaded: loaded, entryModules: entryModules) {
-        Ok(reference) => Ok(TENamed(name: reference.typeName, args: [], linear: false)),
         Err(message) => Err(message),
+        Ok(reference) => match constructorCallArguments(ctor: reference.decl, args: args,) {
+          Err(message) => Err(message),
+          Ok(arguments) => if (isBuiltinOptionConstructor(reference: reference, name: "Some") == Yes) {
+            produce match arguments {
+              [value] => match exprType(e: value, loaded: loaded, context: context, entryModules: entryModules) {
+                Err(message) => Err(message),
+                Ok(item) => Ok(TENamed(name: "Option", args: [item], linear: false)),
+              },
+              _ => Err(VerifyError(message: "Some takes exactly one payload")),
+            }
+          } else {
+            produce match checkArgumentTypes(
+              expected: constructorFields(ctor: reference.decl),
+              arguments: arguments,
+              loaded: loaded,
+              context: context,
+              entryModules: entryModules,
+            ) {
+              Err(message) => Err(VerifyError(message: "constructor `" + reference.name + "`: " + message.message)),
+              Ok(_) => Ok(constructedType(reference: reference)),
+            }
+          },
+        },
       },
     },
     EReturn(inner: inner, span: _) => exprType(e: inner, loaded: loaded, context: context, entryModules: entryModules),
@@ -1906,6 +2243,27 @@ function exprType(e: Expr, loaded: LoadedModule, context: ProofContext, entryMod
       Ok(baseType) => fieldType(baseType: baseType, field: field, path: loaded.path, typeModules: entryModules),
     },
     _ => Err(VerifyError(message: "unsupported expression in law operand")),
+  }
+}
+
+function checkArgumentTypes(
+  expected: List<TypeExpr>,
+  arguments: List<Expr>,
+  loaded: LoadedModule,
+  context: ProofContext,
+  entryModules: List<LoadedModule>,
+): Result<Bool, VerifyError> {
+  return match inferCallSubstitutionGo(
+    generics: [],
+    params: list.map(over: expected, transform: (ty: TypeExpr) => Param(name: "", ty: ty, span: Span(start: 0, end: 0))),
+    arguments: arguments,
+    loaded: loaded,
+    context: context,
+    entryModules: entryModules,
+    substitution: [],
+  ) {
+    Err(message) => Err(message),
+    Ok(_) => Ok(true),
   }
 }
 
@@ -1932,7 +2290,9 @@ function exprTypeList(
   }
 }
 
-function inferCallSubstitution(
+/// Evaluation of checked source bodies only needs generic instantiation;
+/// argument typing for proof-authored expressions happens in `exprType`.
+function inferGenericSubstitution(
   generics: List<String>,
   params: List<Param>,
   arguments: List<Expr>,
@@ -1942,6 +2302,31 @@ function inferCallSubstitution(
 ): Result<List<TypeSubstitution>, VerifyError> {
   return match generics {
     [] => Ok([]),
+    _ => inferCallSubstitution(generics: generics, params: params, arguments: arguments, loaded: loaded, context: context, entryModules: entryModules),
+  }
+}
+
+function inferCallSubstitution(
+  generics: List<String>,
+  params: List<Param>,
+  arguments: List<Expr>,
+  loaded: LoadedModule,
+  context: ProofContext,
+  entryModules: List<LoadedModule>,
+): Result<List<TypeSubstitution>, VerifyError> {
+  return match generics {
+    [] => match inferCallSubstitutionGo(
+      generics: generics,
+      params: params,
+      arguments: arguments,
+      loaded: loaded,
+      context: context,
+      entryModules: entryModules,
+      substitution: [],
+    ) {
+      Err(message) => Err(message),
+      Ok(_) => Ok([]),
+    },
     _ => match inferCallSubstitutionGo(
       generics: generics,
       params: params,
@@ -2201,7 +2586,7 @@ function fieldType(baseType: TypeExpr, field: String, path: String, typeModules:
       Ok(reference) => match reference.decl {
         DType(name: _, linear: false, generics: [], ctors: [CtorShape(name: _, fields: fields)], exported: _, span: _) => match fieldTypeInFields(name: field, fields: fields) {
           None => Err(VerifyError(message: "field `" + field + "` is not in the single-constructor type `" + name + "`")),
-          Some(ty) => Ok(ty),
+          Some(ty) => Ok(qualifyType(ty: ty, path: reference.path, modules: typeModules, generics: [])),
         },
         _ => Err(VerifyError(message: "field projection requires a closed single-constructor named record ADT")),
       },
@@ -2267,8 +2652,8 @@ function resolveConstructorCall(callee: Expr, loaded: LoadedModule, entryModules
       None => Err(VerifyError(message: "unknown constructor module alias `" + alias + "`")),
       Some(path) => match findLoaded(path: path, modules: entryModules) {
         None => Err(VerifyError(message: "constructor module `" + path + "` is outside the target graph")),
-        Some(target) => match localConstructor(name: member, loaded: target) {
-          Some(reference) => Ok(reference),
+        Some(target) => match exportedConstructor(name: member, loaded: target) {
+          Some(reference) => sourceConstructor(reference: reference, modules: entryModules),
           None => Err(VerifyError(message: "constructor `" + alias + "." + member + "` has no source definition")),
         },
       },
@@ -2287,7 +2672,7 @@ function resolveFunction(callee: Expr, loaded: LoadedModule, entryModules: List<
           + "` has no source implementation in the selected target graph"))
       } else {
         produce match localFunction(name: name, loaded: target) {
-          Some(reference) => Ok(reference),
+          Some(reference) => Ok(qualifyFunctionRef(reference: reference, modules: entryModules)),
           None => Err(VerifyError(message: "unknown local source function `" + name + "`")),
         }
       },
@@ -2304,10 +2689,36 @@ function resolveFunction(callee: Expr, loaded: LoadedModule, entryModules: List<
 /// source List primitives. The verifier uses their sequence contracts; it
 /// does not prove POSIX runtime or web-override correspondence to those
 /// contracts, which remains a compiler/runtime assurance obligation.
+///
+/// Only the standard library's own declaration is trusted: any other module
+/// can bind `rt:uno/list` to a look-alike (on web, a sibling
+/// `list_shim.mjs`), so the declaring module must be the canonical
+/// `uno:list_impl` path under the compiler's library root.
 function listPrimitiveForCall(callee: Expr, loaded: LoadedModule): Option<ListPrimitiveCall> {
+  return if (isStdlibListModule(path: loaded.path) == No) {
+    produce None
+  } else {
+    produce rawListPrimitiveForCall(callee: callee, loaded: loaded)
+  }
+}
+
+function rawListPrimitiveForCall(callee: Expr, loaded: LoadedModule): Option<ListPrimitiveCall> {
   return match callee {
     EVar(name: name, span: _) => listPrimitiveInDecls(name: name, decls: loaded.module.decls),
     _ => None,
+  }
+}
+
+function isStdlibListModule(path: String): Pred {
+  return if (path == moduleGraph.libraryPath(relative: "std/uno/list_impl.uno")) { produce Yes } else { produce No }
+}
+
+/// A call that would be a List primitive if its declaring module were trusted.
+function untrustedListPrimitiveCall(callee: Expr, loaded: LoadedModule): Pred {
+  return if (isStdlibListModule(path: loaded.path) == No && rawListPrimitiveForCall(callee: callee, loaded: loaded) != None) {
+    produce Yes
+  } else {
+    produce No
   }
 }
 
@@ -2423,7 +2834,7 @@ function resolveImportedFunction(
         } else {
           produce match localFunction(name: name, loaded: target) {
             None => Err(VerifyError(message: "imported function signature has no canonical source definition: `" + imported.moduleIdentity + "#" + name + "`")),
-            Some(reference) => Ok(reference),
+            Some(reference) => Ok(qualifyFunctionRef(reference: reference, modules: entryModules)),
           }
         },
       }
@@ -2474,24 +2885,35 @@ function eligibleExpr(
     } else {
       produce match resolveConstructor(name: name, loaded: loaded, entryModules: entryModules) {
         Ok(_) => Ok(true),
-        Err(_) => Err(VerifyError(message: "unresolved value `" + name + "` in proof-eligible source")),
+        Err(message) => Err(VerifyError(message: "unresolved value `" + name + "` in proof-eligible source: " + message.message)),
       }
     },
     ECall(callee: callee, args: args, span: _) => {
       let target = match listPrimitiveForCall(callee: callee, loaded: loaded) {
-        Some(_) => Ok(true),
-        None => match resolveFunction(callee: callee, loaded: loaded, entryModules: entryModules) {
-          Ok(reference) => eligibleFunction(
-            reference: reference,
-          entryModules: entryModules,
-          active: active,
-          caller: current,
-          backend: backend,
-          ),
-          Err(_) => match resolveConstructorCall(callee: callee, loaded: loaded, entryModules: entryModules) {
-            Ok(_) => Ok(true),
-            Err(message) => Err(VerifyError(message: "unsupported or unknown call: " + message.message)),
-          },
+        // docs/proofs.md: the JavaScript list shim is not proved equivalent
+        // to the cons/snoc/length rules, so web proofs never admit them.
+        Some(primitive) => match backend {
+          ProofPosix => Ok(true),
+          ProofWeb => Err(VerifyError(message: "`rt:uno/list` primitive `" + primitive.foreign
+            + "` is outside the web proof fragment; its JavaScript shim is not proved equivalent to the specified List rules")),
+        },
+        None => if (untrustedListPrimitiveCall(callee: callee, loaded: loaded) == Yes) {
+          produce Err(VerifyError(message: "`extern \"rt:uno/list\"` in `" + loaded.path
+            + "` is not the standard library List primitive; only `uno:list_impl` declarations are specified proof primitives"))
+        } else {
+          produce match resolveFunction(callee: callee, loaded: loaded, entryModules: entryModules) {
+            Ok(reference) => eligibleFunction(
+              reference: reference,
+              entryModules: entryModules,
+              active: active,
+              caller: current,
+              backend: backend,
+            ),
+            Err(_) => match resolveConstructorCall(callee: callee, loaded: loaded, entryModules: entryModules) {
+              Ok(_) => Ok(true),
+              Err(message) => Err(VerifyError(message: "unsupported or unknown call: " + message.message)),
+            },
+          }
         },
       }
       produce match target {
@@ -2565,7 +2987,7 @@ function eligiblePattern(pat: Pattern, loaded: LoadedModule, entryModules: List<
     PAlias(pattern: _, name: _) => Some(VerifyError(message: "aliased patterns are outside the proof fragment")),
     PResolvedCtor(resolved: _) => Some(VerifyError(message: "source proof verification cannot consume resolved codegen constructor patterns")),
     PWild => None,
-    PCtor(name: name, args: args) => match resolveConstructor(name: name, loaded: loaded, entryModules: entryModules) {
+    PCtor(name: name, args: args) => match resolvePatternConstructor(name: name, loaded: loaded, entryModules: entryModules) {
       Err(error) => Some(error),
       Ok(reference) => match proofPatternArguments(args: args, ctor: reference.decl) {
         Err(error) => Some(error),
@@ -2960,7 +3382,7 @@ function branchChild(
 ): Result<Bool, VerifyError> {
   return match pat {
     PCtor(name: ctorName, args: args) => match argument {
-      EVar(name: argumentName, span: _) => match resolveConstructor(name: ctorName, loaded: loaded, entryModules: entryModules) {
+      EVar(name: argumentName, span: _) => match resolvePatternConstructor(name: ctorName, loaded: loaded, entryModules: entryModules) {
         Err(message) => Err(message),
         Ok(reference) => match proofPatternArguments(args: args, ctor: reference.decl) {
           Err(error) => Err(error),
@@ -3121,7 +3543,7 @@ function evalExpr(
         Ok(reference) => match reference.decl {
           DFunction(name: _, generics: generics, params: params, ret: _, body: _, exported: _, isAsync: _, span: _) => match callArguments(params: params, args: args,) {
             Err(message) => Err(message),
-            Ok(arguments) => match inferCallSubstitution(
+            Ok(arguments) => match inferGenericSubstitution(
               generics: generics,
               params: params,
               arguments: arguments,
@@ -3365,13 +3787,22 @@ function matchTermPattern(
     PWild => Ok(Some(context)),
     PBind(name: name, linear: false) => Ok(Some(bindValue(context: context, name: name, term: term, ty: TEHole, descendantOf: None))),
     PCtor(name: ctorName, args: args) => {
-      let reference = try resolveConstructor(name: ctorName, loaded: loaded, entryModules: entryModules)
+      let reference = try resolvePatternConstructor(name: ctorName, loaded: loaded, entryModules: entryModules)
       let patterns = try proofPatternArguments(args: args, ctor: reference.decl)
+      // A prelude `Some` payload has the scrutinee's instantiated item type.
+      let fieldTypes = match scrutineeType {
+        TENamed(name: "Option", args: [item], linear: false) => if (isBuiltinOptionConstructor(reference: reference, name: "Some") == Yes) {
+          produce [item]
+        } else {
+          produce constructorFields(ctor: reference.decl)
+        },
+        _ => constructorFields(ctor: reference.decl),
+      }
       produce match term {
           TermConstructor(path: path, typeName: typeName, name: name, fields: fields) => if (
             path == reference.path && typeName == reference.typeName && name == reference.name
           ) {
-            produce match bindPatternFields(patterns: patterns, fields: fields, types: constructorFields(ctor: reference.decl), context: context) {
+            produce match bindPatternFields(patterns: patterns, fields: fields, types: fieldTypes, context: context) {
               Err(message) => Err(message),
               Ok(next) => Ok(Some(next)),
             }
@@ -3923,22 +4354,20 @@ function checkProofStep(
             expected: Some(feedbackEquality(left: goalLeft, right: goalRight)),
             established: None,
           )),
-          Some(binding) => match constructorsOfType(ty: binding.ty, path: proof.path, entryModules: proofModules) {
-            Err(message) => Err(proofStepFailure(
+          Some(binding) => if (isSymbolicVariable(term: binding.term) == No) {
+            // Re-splitting a refined value would rebind it and reuse the
+            // first split's field symbols for unrelated constructor fields.
+            produce Err(proofStepFailure(
               law: law,
               proof: proof,
               span: span,
               context: context,
-              message: message.message,
+              message: "proof match value `" + name + "` was already split by an enclosing proof match; match each value at most once",
               expected: Some(feedbackEquality(left: goalLeft, right: goalRight)),
               established: None,
-            )),
-            Ok(constructors) => match validateProofArms(
-              arms: arms,
-              constructors: constructors,
-              loaded: proof.loaded,
-              entryModules: entryModules,
-            ) {
+            ))
+          } else {
+            produce match constructorsOfType(ty: binding.ty, path: proof.path, entryModules: proofModules) {
               Err(message) => Err(proofStepFailure(
                 law: law,
                 proof: proof,
@@ -3948,38 +4377,54 @@ function checkProofStep(
                 expected: Some(feedbackEquality(left: goalLeft, right: goalRight)),
                 established: None,
               )),
-              Ok(_) => match checkProofArms(
+              Ok(constructors) => match validateProofArms(
                 arms: arms,
                 constructors: constructors,
-                law: law,
-                proof: proof,
-                context: context,
-                laws: laws,
-                proofs: proofs,
+                loaded: proof.loaded,
                 entryModules: entryModules,
-                lawModules: lawModules,
-                proofModules: proofModules,
-                active: active,
-                fixed: fixed,
-                scrutineeName: name,
               ) {
-                Err(message) => Err(message),
-                Ok(checkedArms) => Ok(ProofStepChecked(
-                  fixed: checkedArms.fixed,
-                  feedback: appendProofFeedback(
-                    left: [proofGoalFeedback(
-                      law: law,
-                      proof: proof,
-                      span: span,
-                      context: context,
-                      expectedLeft: goalLeft,
-                      expectedRight: goalRight,
-                    )],
-                    right: checkedArms.feedback,
-                  ),
+                Err(message) => Err(proofStepFailure(
+                  law: law,
+                  proof: proof,
+                  span: span,
+                  context: context,
+                  message: message.message,
+                  expected: Some(feedbackEquality(left: goalLeft, right: goalRight)),
+                  established: None,
                 )),
+                Ok(_) => match checkProofArms(
+                  arms: arms,
+                  constructors: constructors,
+                  law: law,
+                  proof: proof,
+                  context: context,
+                  laws: laws,
+                  proofs: proofs,
+                  entryModules: entryModules,
+                  lawModules: lawModules,
+                  proofModules: proofModules,
+                  active: active,
+                  fixed: fixed,
+                  scrutineeName: name,
+                ) {
+                  Err(message) => Err(message),
+                  Ok(checkedArms) => Ok(ProofStepChecked(
+                    fixed: checkedArms.fixed,
+                    feedback: appendProofFeedback(
+                      left: [proofGoalFeedback(
+                        law: law,
+                        proof: proof,
+                        span: span,
+                        context: context,
+                        expectedLeft: goalLeft,
+                        expectedRight: goalRight,
+                      )],
+                      right: checkedArms.feedback,
+                    ),
+                  )),
+                },
               },
-            },
+            }
           },
         },
       }
@@ -4028,6 +4473,13 @@ function checkProofStep(
         )),
       },
     },
+  }
+}
+
+function isSymbolicVariable(term: Term): Pred {
+  return match term {
+    TermVar(name: _) => Yes,
+    _ => No,
   }
 }
 
@@ -4215,12 +4667,30 @@ function resolveProofArmConstructor(
   entryModules: List<LoadedModule>,
 ): Result<ConstructorRef, VerifyError> {
   return match pattern {
-    PCtor(name: name, args: _) => resolveConstructor(name: name, loaded: loaded, entryModules: entryModules),
+    // Prelude `None`/`Some` arms take the scrutinee's instantiated
+    // constructors, so `Some(v)` binds `v` at the real payload type.
+    PCtor(name: name, args: _) => if (name == "None" || name == "Some") {
+      produce match builtinConstructorRef(typeName: "Option", name: name, constructors: constructors) {
+        None => Err(VerifyError(message: "`" + name + "` proof arm requires an Option scrutinee")),
+        Some(reference) => Ok(reference),
+      }
+    } else {
+      produce resolveConstructor(name: name, loaded: loaded, entryModules: entryModules)
+    },
     PList(items: _, rest: _) => match listConstructorRef(name: armCase.name, constructors: constructors) {
       None => Err(VerifyError(message: "List proof arm does not match a List scrutinee")),
       Some(reference) => Ok(reference),
     },
     _ => Err(VerifyError(message: "proof arm is not a constructor or supported List case")),
+  }
+}
+
+function builtinConstructorRef(typeName: String, name: String, constructors: List<ConstructorRef>): Option<ConstructorRef> {
+  return match constructors {
+    [] => None,
+    [reference, ...rest] => if (
+      reference.path == builtinPath() && reference.typeName == typeName && reference.name == name
+    ) { produce Some(reference) } else { produce builtinConstructorRef(typeName: typeName, name: name, constructors: rest) },
   }
 }
 
@@ -4411,29 +4881,76 @@ function proofBranchContext(
   let patterns = try proofPatternArguments(args: args, ctor: reference.decl)
   return match lookupBinding(name: name, context: context) {
     None => Err(VerifyError(message: "proof match scrutinee binding disappeared")),
-    Some(binding) => match buildProofFields(
-      patterns: patterns,
-      types: constructorFields(ctor: reference.decl),
-      context: context,
-      parentType: binding.ty,
-      parentName: name,
-      parentRoot: match binding.descendantOf { Some(root) => root, None => name },
-      constructorPath: reference.path,
-      entryModules: entryModules,
-      index: 0,
-    ) {
-      Err(message) => Err(message),
-      Ok(fields) => match proofBranchTerm(reference: reference, fields: fields.terms) {
+    Some(binding) => if (isSymbolicVariable(term: binding.term) == No) {
+      produce Err(VerifyError(message: "proof match value `" + name + "` was already split by an enclosing proof match"))
+    } else {
+      produce match buildProofFields(
+        patterns: patterns,
+        types: constructorFields(ctor: reference.decl),
+        context: context,
+        parentType: binding.ty,
+        // The parent's own symbol plus the constructor make every field
+        // symbol a unique path from a law parameter, independent of binder
+        // spelling.
+        parentName: match binding.term {
+          TermVar(name: symbol) => symbol + "/" + reference.typeName + "." + reference.name,
+          _ => name,
+        },
+        parentRoot: match binding.descendantOf { Some(root) => root, None => name },
+        constructorPath: reference.path,
+        entryModules: entryModules,
+        index: 0,
+      ) {
         Err(message) => Err(message),
-        Ok(term) => Ok(bindValue(
-          context: fields.context,
-          name: name,
-          term: term,
-          ty: binding.ty,
-          descendantOf: binding.descendantOf,
-        )),
-      },
+        Ok(fields) => match proofBranchTerm(reference: reference, fields: fields.terms) {
+          Err(message) => Err(message),
+          // The split refines the symbol everywhere it occurs, including the
+          // scrutinee's own binding, so a nested split of a constructor field
+          // also refines its enclosing values.
+          Ok(term) => Ok(refineContext(
+            context: fields.context,
+            symbol: match binding.term { TermVar(name: symbol) => symbol, _ => "" },
+            value: term,
+          )),
+        },
+      }
     },
+  }
+}
+
+function refineContext(context: ProofContext, symbol: String, value: Term): ProofContext {
+  return ProofContext(bindings: list.map(over: context.bindings, transform: (binding: Binding) => Binding(
+    name: binding.name,
+    term: refineTerm(term: binding.term, symbol: symbol, value: value),
+    ty: binding.ty,
+    descendantOf: binding.descendantOf,
+  )))
+}
+
+function refineTerm(term: Term, symbol: String, value: Term): Term {
+  return match term {
+    TermVar(name: name) => if (name == symbol) { produce value } else { produce term },
+    TermListCons(head: head, tail: tail) => TermListCons(
+      head: refineTerm(term: head, symbol: symbol, value: value),
+      tail: refineTerm(term: tail, symbol: symbol, value: value),
+    ),
+    TermListSnoc(item: item, base: base) => TermListSnoc(
+      item: refineTerm(term: item, symbol: symbol, value: value),
+      base: refineTerm(term: base, symbol: symbol, value: value),
+    ),
+    TermConstructor(path: path, typeName: typeName, name: name, fields: fields) => TermConstructor(
+      path: path,
+      typeName: typeName,
+      name: name,
+      fields: list.map(over: fields, transform: (field: Term) => refineTerm(term: field, symbol: symbol, value: value)),
+    ),
+    TermField(base: base, name: name) => TermField(base: refineTerm(term: base, symbol: symbol, value: value), name: name),
+    TermCall(path: path, name: name, args: args) => TermCall(
+      path: path,
+      name: name,
+      args: list.map(over: args, transform: (arg: Term) => refineTerm(term: arg, symbol: symbol, value: value)),
+    ),
+    _ => term,
   }
 }
 
@@ -4476,8 +4993,8 @@ function buildProofFields(
           produce Err(VerifyError(message: "proof pattern binder shadows an existing value; use a distinct name"))
         } else {
           // Source binder names are presentation, not symbolic identities.
-          // Include the unique parent binding and field slot so two distinct
-          // matched values cannot collapse to one theorem variable.
+          // `parentName` is the parent's symbol and constructor, so two
+          // distinct matched values cannot collapse to one theorem variable.
           let term = TermVar(name: "#field:" + parentName + ":" + util.intToString(n: index))
           let strict = match sameType(left: ty, leftPath: constructorPath, right: parentType, rightPath: constructorPath, entryModules: entryModules) {
             Ok(Yes) => Yes,
@@ -4605,6 +5122,73 @@ function checkCalc(
   active: List<String>,
   fixed: Option<RecursiveChoice>,
 ): Result<ProofStepChecked, ProofStepFailure> {
+  return match lawEqualityType(law: law, lawModules: lawModules) {
+    Err(message) => Err(proofStepFailure(
+      law: law,
+      proof: proof,
+      span: span,
+      context: context,
+      message: message.message,
+      expected: Some(feedbackEquality(left: expectedLeft, right: expectedRight)),
+      established: None,
+    )),
+    Ok(claimType) => match calcExpressionCheck(
+      e: start,
+      claimType: claimType,
+      proof: proof,
+      context: context,
+      entryModules: entryModules,
+      proofModules: proofModules,
+    ) {
+      Err(message) => Err(proofStepFailure(
+        law: law,
+        proof: proof,
+        span: expressionSpan(expression: start),
+        context: context,
+        message: message.message,
+        expected: Some(feedbackEquality(left: expectedLeft, right: expectedRight)),
+        established: None,
+      )),
+      Ok(_) => checkCalcFromStart(
+        start: start,
+        steps: steps,
+        span: span,
+        expectedLeft: expectedLeft,
+        expectedRight: expectedRight,
+        claimType: claimType,
+        law: law,
+        proof: proof,
+        context: context,
+        laws: laws,
+        proofs: proofs,
+        entryModules: entryModules,
+        lawModules: lawModules,
+        proofModules: proofModules,
+        active: active,
+        fixed: fixed,
+      ),
+    },
+  }
+}
+
+function checkCalcFromStart(
+  start: Expr,
+  steps: List<ProofCalcStep>,
+  span: Span,
+  expectedLeft: Term,
+  expectedRight: Term,
+  claimType: TypeExpr,
+  law: Law,
+  proof: Proof,
+  context: ProofContext,
+  laws: List<Law>,
+  proofs: List<Proof>,
+  entryModules: List<LoadedModule>,
+  lawModules: List<LoadedModule>,
+  proofModules: List<LoadedModule>,
+  active: List<String>,
+  fixed: Option<RecursiveChoice>,
+): Result<ProofStepChecked, ProofStepFailure> {
   return match evalExpr(e: start, loaded: proof.loaded, context: context, entryModules: entryModules, fuel: 4096) {
     Err(message) => Err(proofStepFailure(
       law: law,
@@ -4633,6 +5217,7 @@ function checkCalc(
         span: span,
         expectedLeft: expectedLeft,
         expectedRight: expectedRight,
+        claimType: claimType,
         law: law,
         proof: proof,
         context: context,
@@ -4654,6 +5239,7 @@ function checkCalcSteps(
   span: Span,
   expectedLeft: Term,
   expectedRight: Term,
+  claimType: TypeExpr,
   law: Law,
   proof: Proof,
   context: ProofContext,
@@ -4680,7 +5266,14 @@ function checkCalcSteps(
         established: Some(feedbackEquality(left: expectedLeft, right: previous)),
       ))
     },
-    [step, ...rest] => match evalExpr(e: step.value, loaded: proof.loaded, context: context, entryModules: entryModules, fuel: 4096) {
+    [step, ...rest] => match calcStepValue(
+      e: step.value,
+      claimType: claimType,
+      proof: proof,
+      context: context,
+      entryModules: entryModules,
+      proofModules: proofModules,
+    ) {
       Err(message) => Err(proofStepFailure(
         law: law,
         proof: proof,
@@ -4712,6 +5305,7 @@ function checkCalcSteps(
           span: span,
           expectedLeft: expectedLeft,
           expectedRight: expectedRight,
+          claimType: claimType,
           law: law,
           proof: proof,
           context: context,
@@ -4736,6 +5330,91 @@ function checkCalcSteps(
           )),
         },
       },
+    },
+  }
+}
+
+/// Every displayed calc expression is proof-eligible source and has the law
+/// equality's module-qualified type, so adjacent steps share one type.
+function calcExpressionCheck(
+  e: Expr,
+  claimType: TypeExpr,
+  proof: Proof,
+  context: ProofContext,
+  entryModules: List<LoadedModule>,
+  proofModules: List<LoadedModule>,
+): Result<Bool, VerifyError> {
+  let eligible = eligibleExpr(e: e, loaded: proof.loaded, context: context, entryModules: entryModules, current: None, active: [], backend: proof.backend)
+  return match eligible {
+    Err(message) => Err(VerifyError(message: "calc expression: " + message.message)),
+    Ok(_) => match exprTypeForExpected(e: e, expected: claimType, loaded: proof.loaded, context: context, entryModules: proofModules) {
+      Err(message) => Err(VerifyError(message: "calc expression: " + message.message)),
+      Ok(actual) => if (typesAgree(actual: actual, expected: claimType) == Yes) {
+        produce Ok(true)
+      } else {
+        produce Err(VerifyError(message: "calc expression has type `" + feedbackTypeText(ty: actual)
+          + "`, but the law equality is over `" + feedbackTypeText(ty: claimType) + "`"))
+      },
+    },
+  }
+}
+
+function calcStepValue(
+  e: Expr,
+  claimType: TypeExpr,
+  proof: Proof,
+  context: ProofContext,
+  entryModules: List<LoadedModule>,
+  proofModules: List<LoadedModule>,
+): Result<Term, VerifyError> {
+  return match calcExpressionCheck(e: e, claimType: claimType, proof: proof, context: context, entryModules: entryModules, proofModules: proofModules) {
+    Err(message) => Err(message),
+    Ok(_) => evalExpr(e: e, loaded: proof.loaded, context: context, entryModules: entryModules, fuel: 4096),
+  }
+}
+
+function lawEqualityType(law: Law, lawModules: List<LoadedModule>): Result<TypeExpr, VerifyError> {
+  return match law.claim {
+    EBinary(op: OpEq, left: left, right: right, span: _) => match inferEqualityOperandTypes(
+      left: left,
+      right: right,
+      loaded: law.loaded,
+      context: contextForParams(params: law.params, descendantOf: None),
+      typeModules: lawModules,
+    ) {
+      Err(message) => Err(message),
+      Ok(types) => Ok(types.left),
+    },
+    _ => Err(VerifyError(message: "law is not a supported `==` expression")),
+  }
+}
+
+/// Types here are module-qualified, so name equality is nominal identity; a
+/// hole (`[]`, `None`) agrees with any instantiation.
+function typesAgree(actual: TypeExpr, expected: TypeExpr): Pred {
+  return match actual {
+    TEHole => Yes,
+    TENamed(name: actualName, args: actualArgs, linear: actualLinear) => match expected {
+      TEHole => Yes,
+      TENamed(name: expectedName, args: expectedArgs, linear: expectedLinear) => if (
+        actualName == expectedName && actualLinear == expectedLinear
+      ) {
+        produce typeListsAgree(actual: actualArgs, expected: expectedArgs)
+      } else {
+        produce No
+      },
+      _ => No,
+    },
+    _ => typeExprShapeEqual(left: actual, right: expected),
+  }
+}
+
+function typeListsAgree(actual: List<TypeExpr>, expected: List<TypeExpr>): Pred {
+  return match actual {
+    [] => match expected { [] => Yes, _ => No },
+    [first, ...rest] => match expected {
+      [other, ...tail] => if (typesAgree(actual: first, expected: other) == Yes) { produce typeListsAgree(actual: rest, expected: tail) } else { produce No },
+      [] => No,
     },
   }
 }
