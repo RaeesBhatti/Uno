@@ -3488,13 +3488,32 @@ function bindExternTypeMetadata(types: List<ExternType>, tenv: TypeEnv): TypeEnv
       // is the declaring module's.
       let nominal = resolvedTypeName(name: foreignType.local, tenv: tenv)
       // Whether a value of this host type can hold an object address (and so
-      // carry a scoped borrow out of the call that produced it).
-      let addressTy = if (foreignType.view || string.contains(of: foreignType.foreign, substring: "*") || string.contains(of: foreignType.foreign, substring: "[")) { produce TBool } else { produce TUnit }
-      let withAddress = bindTy(
+      // carry a scoped borrow out of the call that produced it): TInt for an
+      // Int carrier, TUnit for a known C arithmetic spelling, TBool for an
+      // explicit pointer/array/view, and TStr for any other (unknown) typedef.
+      let addressTy = match foreignType.carrier {
+        Some(_) => TInt,
+        None => if (foreignType.view || string.contains(of: foreignType.foreign, substring: "*") || string.contains(of: foreignType.foreign, substring: "[")) {
+          produce TBool
+        } else if (cArithmeticSpelling(spelling: foreignType.foreign) == Yes) {
+          produce TUnit
+        } else {
+          produce TStr
+        },
+      }
+      let addressed = bindTy(
         tenv: bindTy(tenv: tenv, name: externAddressKey(typeName: foreignType.local), ty: addressTy),
         name: externAddressKey(typeName: nominal),
         ty: addressTy,
       )
+      // Sibling extern blocks see a raw copy of this type; only the declaring
+      // block records storage/view identity, so those keys are never unset.
+      let withStorage = if (foreignType.storage) {
+        produce bindTy(tenv: bindTy(tenv: addressed, name: externStorageKey(typeName: foreignType.local), ty: TBool), name: externStorageKey(typeName: nominal), ty: TBool)
+      } else { produce addressed }
+      let withAddress = if (foreignType.view) {
+        produce bindTy(tenv: bindTy(tenv: withStorage, name: externViewKey(typeName: foreignType.local), ty: TBool), name: externViewKey(typeName: nominal), ty: TBool)
+      } else { produce withStorage }
       let withCarrier = match foreignType.carrier {
         None => withAddress,
         Some(field) => bindTy(
@@ -3530,19 +3549,20 @@ function bindExternFunctionTypeMetadata(
 ): TypeEnv {
   return match functionTypes {
     [] => tenv,
-    [functionType, ...rest] => bindExternFunctionTypeMetadata(
-      functionTypes: rest,
-      tenv: bindTy(
+    [functionType, ...rest] => {
+      // Marks a typed code-address capability for scoped-borrow provenance,
+      // under both its source name and its nominal identity.
+      let capability = TFun(params: [], ret: TUnit)
+      let bound = bindTy(tenv: tenv, name: functionType.local, ty: TNamed(functionType.local))
+      produce bindExternFunctionTypeMetadata(
+        functionTypes: rest,
         tenv: bindTy(
-          tenv: tenv,
-          name: functionType.local,
-          ty: TNamed(functionType.local),
+          tenv: bindTy(tenv: bound, name: externAddressKey(typeName: functionType.local), ty: capability),
+          name: externAddressKey(typeName: resolvedTypeName(name: functionType.local, tenv: tenv)),
+          ty: capability,
         ),
-        // Marks a typed code-address capability for scoped-borrow provenance.
-        name: externAddressKey(typeName: functionType.local),
-        ty: TFun(params: [], ret: TUnit),
-      ),
-    ),
+      )
+    },
   }
 }
 
@@ -3670,6 +3690,12 @@ function bindExternStorageOperationBorrowMetadata(
       let signature = externStorageOperationSignature(operation: operation)
       let parameters = externStorageOperationParameters(operation: operation)
       let local = match signature.rename { Some(name) => name, None => signature.foreign }
+      let reads = match operation {
+        ExternStorageNull(signature: _, parameters: _) | ExternStorageGet(selector: _, signature: _, parameters: _)
+        | ExternStorageSet(selector: _, signature: _, parameters: _) | ExternStorageTake(selector: _, signature: _, parameters: _) =>
+          bindTy(tenv: tenv, name: externStorageReadKey(name: local), ty: TBool),
+        _ => tenv,
+      }
       produce bindExternStorageOperationBorrowMetadata(
         operations: rest,
         tenv: bindExternBorrowMappings(
@@ -3679,7 +3705,7 @@ function bindExternStorageOperationBorrowMetadata(
           types: [],
           functionTypes: [],
           offsets: false,
-          tenv: tenv,
+          tenv: reads,
         ),
       )
     },
@@ -3716,6 +3742,9 @@ function bindExternBorrowMappings(
             ty: TBool,
           )
           produce match externParamType(params: params, name: mapping.name) {
+            // String/Bytes always admit a byte offset; any other raw type is
+            // recorded by name and admitted at the call only when the module
+            // declares it with an explicit C object-pointer spelling.
             Some(TENamed(name: name, args: [], linear: _)) => if (offsets
               && externFunctionTypeIsNamed(functionTypes: functionTypes, name: name) == No
               && externStorageTypeNamed(types: types, name: name) == No
@@ -3726,7 +3755,7 @@ function bindExternBorrowMappings(
                 functionName: functionName,
                 parameter: mapping.name,
               ),
-              ty: TBool,
+              ty: if (name == "String" || name == "Bytes") { produce TBool } else { produce TNamed(name) },
               )
             } else {
               produce borrowed
@@ -3780,6 +3809,31 @@ function bindExternConstantsTypes(
 
 function externAddressKey(typeName: String): String {
   return "__uno_extern_address_" + typeName
+}
+
+function externStorageKey(typeName: String): String {
+  return "__uno_extern_storage_" + typeName
+}
+
+function externViewKey(typeName: String): String {
+  return "__uno_extern_view_" + typeName
+}
+
+/// Storage/view `get`, `set`, `take`, and `null` operations copy a stored
+/// value; only `address`, `offset`, and `interpret` derive addresses.
+function externStorageReadKey(name: String): String {
+  return "__uno_extern_read_" + name
+}
+
+/// C arithmetic spellings that can never hold an object address.
+function cArithmeticSpelling(spelling: String): Pred {
+  return nameInList(names: [
+    "char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned", "unsigned int",
+    "long", "unsigned long", "long long", "unsigned long long", "float", "double", "long double", "_Bool", "bool",
+    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    "size_t", "ssize_t", "off_t", "time_t", "clockid_t", "pid_t", "uid_t", "gid_t", "mode_t", "dev_t", "ino_t",
+    "nlink_t", "nfds_t", "socklen_t", "sa_family_t", "in_port_t", "in_addr_t",
+  ], name: spelling)
 }
 
 function typeSchemaName(typeName: String): String {
@@ -7556,60 +7610,51 @@ function threadHostOptionalLocalTypeSafe(
   }
 }
 
-/// A module function used as a value is an ordinary Uno closure, and a
-/// non-thread `callback` address enters an implementation that was never
-/// proved host-only; neither may flow through a `thread callback` graph.
+/// Values a `thread callback` graph may name (besides its own locals) form an
+/// allowlist: `void`, `thread callback` addresses, whose implementations are proved
+/// separately, and POSIX extern constants/variables of host-safe type. Module
+/// functions used as values are Uno closures, non-thread callbacks enter
+/// unproved implementations, and constructors or module lets are managed.
 function threadHostValueNameSafe(name: String, decls: List<Decl>): Pred {
+  // `void` is the unit value, an immediate with no representation.
+  if (name == "void") {
+    return Yes
+  }
   return match decls {
-    [] => Yes,
+    [] => No,
     [decl, ...rest] => match decl {
-      DLet(name: found, linear: _, ty: _, value: _, exported: _, span: _) => if (
-        found == name
-      ) { produce No } else { produce threadHostValueNameSafe(name: name, decls: rest) },
-      DFunction(name: found, generics: _, params: _, ret: _, body: _, exported: _, isAsync: _, span: _) => if (
-        found == name
-      ) { produce No } else { produce threadHostValueNameSafe(name: name, decls: rest) },
       DExternTarget(
         path: _,
         target: ExternPosix,
-        body: ExternDeclarations(types: _, functionTypes: _, constants: _, callbacks: callbacks, functions: _),
+        body: ExternDeclarations(types: _, functionTypes: _, constants: constants, callbacks: callbacks, functions: _),
         span: _,
-      ) => if (externUnthreadedCallbackNamed(callbacks: callbacks, name: name) == Yes) {
-        produce No
+      ) => if (externThreadedCallbackNamed(callbacks: callbacks, name: name) == Yes
+        || threadHostConstantNamed(constants: constants, name: name, decls: decls) == Yes) {
+        produce Yes
       } else { produce threadHostValueNameSafe(name: name, decls: rest) },
-      DType(name: _, linear: _, generics: _, ctors: ctors, exported: _, span: _) => if (
-        ctorListHasName(name: name, ctors: ctors) == Yes
-      ) { produce No } else { produce threadHostValueNameSafe(name: name, decls: rest) },
       _ => threadHostValueNameSafe(name: name, decls: rest),
     },
   }
 }
 
-function externUnthreadedCallbackNamed(callbacks: List<ExternCallback>, name: String): Pred {
+function externThreadedCallbackNamed(callbacks: List<ExternCallback>, name: String): Pred {
   return match callbacks {
     [] => No,
-    [callback, ...rest] => if (callback.local == name && !callback.threaded) {
+    [callback, ...rest] => if (callback.local == name && callback.threaded) {
       produce Yes
     } else {
-      produce externUnthreadedCallbackNamed(callbacks: rest, name: name)
+      produce externThreadedCallbackNamed(callbacks: rest, name: name)
     },
   }
 }
 
-function ctorListHasName(name: String, ctors: List<Ctor>): Pred {
-  return match ctors {
+function threadHostConstantNamed(constants: List<ExternConstant>, name: String, decls: List<Decl>): Pred {
+  return match constants {
     [] => No,
-    [ctor, ...rest] => {
-      let found = match ctor {
-        CtorNullary(value) => value,
-        CtorPayload(value, _) => value,
-        CtorShape(value, _) => value,
-      }
-      produce if (found == name) {
-        produce Yes
-      } else {
-        produce ctorListHasName(name: name, ctors: rest)
-      }
+    [constant, ...rest] => if (constant.local == name) {
+      produce threadHostTypeSafe(ty: constant.ty, decls: decls)
+    } else {
+      produce threadHostConstantNamed(constants: rest, name: name, decls: decls)
     },
   }
 }
@@ -8908,6 +8953,7 @@ function checkExternDeclarations(
       acc: externTypeLocalNames(types: types, acc: []),
     ),
     env: env,
+    tenv: tenv,
     diags: typeChecked,
   )
   let constantChecked = checkExternConstantDeclarations(
@@ -8979,6 +9025,7 @@ function checkExternFunctionTypeDeclarations(
   types: List<ExternType>,
   seen: List<String>,
   env: Env,
+  tenv: TypeEnv,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match functionTypes {
@@ -9006,6 +9053,7 @@ function checkExternFunctionTypeDeclarations(
         callCount: 0,
         endCount: 0,
         env: env,
+        tenv: tenv,
         diags: duplicateType,
       )
       produce checkExternFunctionTypeDeclarations(
@@ -9017,6 +9065,7 @@ function checkExternFunctionTypeDeclarations(
           acc: list.prepend(item: functionType.local, onto: seen),
         ),
         env: env,
+        tenv: tenv,
         diags: checked,
       )
     },
@@ -9033,6 +9082,7 @@ function checkExternFunctionOperations(
   callCount: Int,
   endCount: Int,
   env: Env,
+  tenv: TypeEnv,
   diags: List<Diagnostic>,
 ): List<Diagnostic> {
   return match operations {
@@ -9171,7 +9221,11 @@ function checkExternFunctionOperations(
         callCount: nextCall,
         endCount: nextEnd,
         env: env,
-        diags: shape,
+        tenv: tenv,
+        diags: match operation {
+          ExternFunctionCall(signature: _, parameters: _) => rejectBorrowedTextView(params: signature.params, mappings: parameters, ret: signature.ret, types: types, tenv: tenv, span: signature.span, diags: shape),
+          _ => shape,
+        },
       )
     },
   }
@@ -11077,25 +11131,7 @@ function checkExternFunctionDeclarations(
           )
         },
       }
-      // A view into borrowed String/Bytes memory would outlive the call's
-      // borrow and could write through an immutable managed value. A view
-      // result is accepted only when it is attributable to a by-value view
-      // parameter of the same type (`memcpy` returning its destination).
-      let viewChecked = if (externCBorrowsManagedText(params: fn.params, mappings: parameterMappings) == Yes
-        && externViewTypeExpr(ty: successType, types: types) == Yes
-        && externScalarParamOfType(params: fn.params, mappings: parameterMappings, ty: successType) == No) {
-        produce list.append(
-          item: diag.errorHint(
-            code: "E0503",
-            span: fn.span,
-            message: "POSIX extern function that borrows String or Bytes cannot return a view",
-            hint: "return an offset or length as Int and read the borrowed value through a scoped call instead",
-          ),
-          onto: abiChecked,
-        )
-      } else {
-        produce abiChecked
-      }
+      let viewChecked = rejectBorrowedTextView(params: fn.params, mappings: parameterMappings, ret: successType, types: types, tenv: tenv, span: fn.span, diags: abiChecked)
       let returnChecked = match returnType {
         None => viewChecked,
         Some(cType) => if (string.length(of: cType) == 0) {
@@ -11678,9 +11714,37 @@ function externScalarParamOfType(params: List<Param>, mappings: List<ExternCPara
   }
 }
 
-function externViewTypeExpr(ty: TypeExpr, types: List<ExternType>): Pred {
+/// A view into borrowed String/Bytes memory would outlive the call's borrow
+/// and could write through an immutable managed value. A view result is
+/// accepted only when it is attributable to a by-value view parameter of the
+/// same type (`memcpy` returning its destination).
+function rejectBorrowedTextView(params: List<Param>, mappings: List<ExternCParameter>, ret: TypeExpr, types: List<ExternType>, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return if (externCBorrowsManagedText(params: params, mappings: mappings) == Yes
+    && externViewTypeExpr(ty: ret, types: types, tenv: tenv) == Yes
+    && externScalarParamOfType(params: params, mappings: mappings, ty: ret) == No) {
+    produce list.append(
+      item: diag.errorHint(
+        code: "E0503",
+        span: span,
+        message: "POSIX extern function that borrows String or Bytes cannot return a view",
+        hint: "return an offset or length as Int and read the borrowed value through a scoped call instead",
+      ),
+      onto: diags,
+    )
+  } else {
+    produce diags
+  }
+}
+
+/// Views declared in a sibling extern block of this module are visible only
+/// through the module type environment.
+function externViewTypeExpr(ty: TypeExpr, types: List<ExternType>, tenv: TypeEnv): Pred {
   return match ty {
-    TENamed(name: name, args: [], linear: _) => externViewTypeNamed(types: types, name: name),
+    TENamed(name: name, args: [], linear: _) => if (externViewTypeNamed(types: types, name: name) == Yes) {
+      produce Yes
+    } else {
+      produce match lookupTy(tenv: tenv, name: externViewKey(typeName: name)) { TBool => Yes, _ => No }
+    },
     _ => No,
   }
 }
@@ -13478,6 +13542,18 @@ function checkExternBorrowArguments(callee: Expr, values: List<LabeledValue<Expr
   }
 }
 
+/// A raw type admits `atBytes` only when spelled as a C object pointer and not
+/// compiler-owned storage (whose generated accessors assume the payload base).
+function externObjectPointerType(name: String, tenv: TypeEnv): Pred {
+  return match lookupTy(tenv: tenv, name: externStorageKey(typeName: name)) {
+    TBool => No,
+    _ => match lookupTy(tenv: tenv, name: externAddressKey(typeName: name)) {
+      TBool => Yes,
+      _ => No,
+    },
+  }
+}
+
 function checkExternBorrowArgumentList(functionName: String, values: List<LabeledValue<Expr>>, tenv: TypeEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
   return match values {
     [] => diags,
@@ -13530,6 +13606,7 @@ function checkExternBorrowArgumentList(functionName: String, values: List<Labele
             span: _,
           ) => if (match lookupTy(tenv: tenv, name: externBorrowOffsetKey(functionName: functionName, parameter: effective)) {
             TBool => true,
+            TNamed(rawType) => externObjectPointerType(name: rawType, tenv: tenv) == Yes,
             _ => false,
           }) {
             produce matched
@@ -19151,7 +19228,11 @@ type LEnv = LEnv(binds: List<LBind>, reachable: Bool, exits: List<List<LBind>>)
 /// A non-owning value (view, raw pointer, or a closure capturing one) whose
 /// provenance includes a scoped `*owner` borrow. It is usable only while every
 /// owner is live and never escapes through `return`.
-type LBorrow = LBorrow(name: String, owners: List<String>)
+type LBorrow = LBorrow(name: String, owners: List<LOwner>)
+
+/// One linear owner binding. The binding span distinguishes a consumed owner
+/// from a later binding that reuses its name.
+type LOwner = LOwner(name: String, span: Span)
 
 type LCtx = LCtx(
   linearNames: LinearNames,
@@ -20452,8 +20533,13 @@ function checkLinearBlock(items: List<Expr>, ctx: LCtx, discardTail: Bool, diags
                 borrows: r0.ctx.borrows,
                 names: [name],
                 owners: owners,
-                moved: valLin ? movedLinearNames(names: packagedLinearNames(e: value, tenv: ctx.tenv), before: ctx.env, after: r0.ctx.env) : [],
-                targets: [name],
+                // Rebinding (`let =b = a`) or packaging moves an owner without
+                // ending it; its borrows follow the new binding.
+                moved: valLin ? consumedOwners(owners: liveOwners(names: match value {
+                  EVar(name: source, span: _) => [source],
+                  _ => packagedLinearNames(e: value, tenv: ctx.tenv),
+                }, env: ctx.env), before: ctx.env, after: r0.ctx.env) : [],
+                targets: [LOwner(name: name, span: span)],
               )
             },
           ),
@@ -20505,7 +20591,8 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<
         None => LR(ctx: ctx, diags: diags),
         Some(t) => checkLinearExpr(e: t, ctx: ctx, diags: diags),
       }
-      produce checkLinearExprList(items: templateValues(interpolations: holes), ctx: r0.ctx, diags: r0.diags)
+      let pinned = match tag { None => [], Some(t) => borrowOwnersOf(e: t, ctx: ctx) }
+      produce checkLinearPinnedExprs(items: templateValues(interpolations: holes), pinned: pinned, moved: [], ctx: r0.ctx, diags: r0.diags)
     },
     EVar(name: name, span: span) => consumeLinearVar(
       name: name,
@@ -20521,7 +20608,8 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<
       // A linear constructor moves its owner arguments into the new value
       // rather than releasing them, so views of those owners stay valid while
       // the constructor's own arguments are evaluated.
-      let moved = packagedLinearNames(e: e, tenv: ctx.tenv)
+      let moved = liveOwners(names: packagedLinearNames(e: e, tenv: ctx.tenv), env: r0.ctx.env)
+      let selfChecked = rejectSelfBorrowingValue(items: argumentValues(args: vals), moved: moved, ctx: r0.ctx, diags: checked)
       let argCtx = match moved {
         [] => r0.ctx,
         _ => LCtx(linearNames: r0.ctx.linearNames, tenv: r0.ctx.tenv, env: r0.ctx.env, borrows: borrowsWithoutOwners(borrows: r0.ctx.borrows, owners: moved)),
@@ -20533,7 +20621,7 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<
         _ => movesLast(vals: vals),
       }
       let r1 = withLinearBorrows(
-        result: checkLinearCallArgs(vals: ordered, calleeTy: calleeTy, pinned: namesWithout(names: borrowOwnersOf(e: callee, ctx: ctx), excluded: moved), moved: moved, ctx: argCtx, diags: checked),
+        result: checkLinearCallArgs(vals: ordered, calleeTy: calleeTy, pinned: ownersWithout(owners: borrowOwnersOf(e: callee, ctx: ctx), excluded: moved), moved: moved, ctx: argCtx, diags: selfChecked),
         borrows: r0.ctx.borrows,
       )
       produce match calleeTy {
@@ -20644,10 +20732,27 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<
       } else {
         produce diags
       }
-      produce checkLinearExprList(items: items, ctx: ctx, diags: d1)
+      produce checkLinearPinnedExprs(items: items, pinned: [], moved: [], ctx: ctx, diags: d1)
     },
-    ERecord(fields: vals, span: _) =>
-      checkLinearExprList(items: recordValues(fields: vals), ctx: ctx, diags: diags),
+    // A record literal packages owners exactly like a linear constructor.
+    ERecord(fields: vals, span: _) => {
+      let values = recordValues(fields: vals)
+      let moved = liveOwners(names: packagedLinearNames(e: e, tenv: ctx.tenv), env: ctx.env)
+      let ordered = match moved {
+        [] => values,
+        _ => list.map(over: movesLast(vals: list.map(over: values, transform: (value: Expr) => LabeledValue(label: None, value: value))), transform: (value: LabeledValue<Expr>) => value.value),
+      }
+      produce withLinearBorrows(
+        result: checkLinearPinnedExprs(
+          items: ordered,
+          pinned: [],
+          moved: moved,
+          ctx: LCtx(linearNames: ctx.linearNames, tenv: ctx.tenv, env: ctx.env, borrows: borrowsWithoutOwners(borrows: ctx.borrows, owners: moved)),
+          diags: rejectSelfBorrowingValue(items: values, moved: moved, ctx: ctx, diags: diags),
+        ),
+        borrows: ctx.borrows,
+      )
+    },
     EDict(entries: keys, span: span) => {
       let d1 = if (exprsAnyLinear(items: dictionaryKeys(entries: keys), ctx: ctx) == Yes
         || exprsAnyLinear(items: dictionaryValues(entries: keys), ctx: ctx) == Yes) {
@@ -20662,8 +20767,7 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<
       } else {
         produce diags
       }
-      let r0 = checkLinearExprList(items: dictionaryKeys(entries: keys), ctx: ctx, diags: d1)
-      produce checkLinearExprList(items: dictionaryValues(entries: keys), ctx: r0.ctx, diags: r0.diags)
+      produce checkLinearPinnedExprs(items: listConcatExprs(left: dictionaryKeys(entries: keys), right: dictionaryValues(entries: keys)), pinned: [], moved: [], ctx: ctx, diags: d1)
     },
     EField(base: base, name: _, span: span) => {
       let baseTy = synthExpr(e: base, tenv: ctx.tenv)
@@ -20706,7 +20810,8 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<
     EIndex(base: base, index: index, span: span) => {
       let baseTy = synthExpr(e: base, tenv: ctx.tenv)
       let r0 = checkLinearExpr(e: base, ctx: ctx, diags: diags)
-      let r1 = checkLinearExpr(e: index, ctx: r0.ctx, diags: r0.diags)
+      let r1i = checkLinearExpr(e: index, ctx: r0.ctx, diags: r0.diags)
+      let r1 = LR(ctx: r1i.ctx, diags: rejectPinnedConsumed(pinned: borrowOwnersOf(e: base, ctx: ctx), before: r0.ctx.env, after: r1i.ctx.env, span: exprSpan(e: index), diags: r1i.diags))
       produce if (tyIsLinear(ty: baseTy, names: ctx.linearNames) == Yes) {
         produce LR(
           ctx: r1.ctx,
@@ -20864,7 +20969,9 @@ function rejectLinearObservation(value: Expr, ctx: LCtx, diags: List<Diagnostic>
 }
 
 function checkLinearPipeStage(callee: Expr, values: List<LabeledValue<Expr>>, input: Ty, subject: Expr, subjectSpan: Span, ctx: LCtx, diags: List<Diagnostic>): LR {
-  let checked = checkLinearExpr(e: callee, ctx: ctx, diags: diags)
+  let subjectPins = borrowOwnersOf(e: subject, ctx: ctx)
+  let calleeChecked = checkLinearExpr(e: callee, ctx: ctx, diags: diags)
+  let checked = LR(ctx: calleeChecked.ctx, diags: rejectPinnedConsumed(pinned: subjectPins, before: ctx.env, after: calleeChecked.ctx.env, span: exprSpan(e: callee), diags: calleeChecked.diags))
   let raw = synthRawPipeCallee(callee: callee, subjectTy: input, vals: values, tenv: checked.ctx.tenv)
   let signature = instantiateFunctionForPipe(fnTy: raw, subjectTy: input, vals: values, span: exprSpan(e: callee), tenv: checked.ctx.tenv)
   let remaining = match signature { TFun(params: [_, ...rest], ret: ret) => TFun(params: rest, ret: ret), _ => signature }
@@ -20882,7 +20989,7 @@ function checkLinearPipeStage(callee: Expr, values: List<LabeledValue<Expr>>, in
     },
     _ => genericDiags,
   }
-  let pinned = appendOwnerNames(acc: borrowOwnersOf(e: subject, ctx: ctx), names: borrowOwnersOf(e: callee, ctx: ctx))
+  let pinned = appendOwners(acc: subjectPins, owners: borrowOwnersOf(e: callee, ctx: ctx))
   return checkLinearCallArgs(vals: values, calleeTy: remaining, pinned: pinned, moved: [], ctx: checked.ctx, diags: contextual)
 }
 
@@ -20980,13 +21087,13 @@ function rejectStillLiveGo(
 function checkLinearLambda(params: List<Param>, body: Expr, span: Span, expected: Ty, ctx: LCtx, diags: List<Diagnostic>): LR {
   let tenv1 = bindParamTysExpected(params: params, expected: expected, tenv: ctx.tenv)
   let d1 = checkLinearLambdaParams(params: params, lin: ctx.linearNames, tenv: tenv1, diags: diags)
-  let d2 = rejectLinearCapture(
+  let d2 = rejectDanglingCaptures(borrows: ctx.borrows, params: params, body: body, span: span, env: ctx.env, diags: rejectLinearCapture(
     env: ctx.env,
     params: params,
     body: body,
     span: span,
     diags: d1,
-  )
+  ))
   // Lambda body is checked in isolation (cannot capture linears).
   let env0 = emptyLEnv(seed: 0)
   let r = checkLinearExpr(
@@ -21188,8 +21295,9 @@ function rejectLinearCaptureGo(
 ): List<Diagnostic> {
   return match binds {
     [] => diags,
+    // A consumed binding is captured as a use after move.
     [b, ...rest] => if (
-      b.live && exprCapturesName(e: body, name: b.name, bound: bound) == Yes
+      exprCapturesName(e: body, name: b.name, bound: bound) == Yes
     ) {
       produce rejectLinearCaptureGo(
         binds: rest,
@@ -21220,11 +21328,12 @@ function rejectLinearCaptureGo(
 // ─── Scoped-borrow provenance ──────────────────────────────────────────
 // A `*owner` argument lends a linear owner's address to one synchronous host
 // call. When that call (or anything computed from its result) yields a value
-// that can still hold the address, the value records the owner. Such a value
-// is usable only while every owner is live, and it never leaves the function.
+// that can still hold the address, the value records the owner binding. Such
+// a value is usable only while every owner binding is live, and it never
+// leaves the function.
 
 /// Which pattern binders receive a match scrutinee's provenance.
-type MatchBorrowSource = MatchBorrowSource(value: Expr, owners: List<String>, before: LEnv)
+type MatchBorrowSource = MatchBorrowSource(value: Expr, owners: List<LOwner>, before: LEnv)
 
 function withLinearBorrows(result: LR, borrows: List<LBorrow>): LR {
   return LR(
@@ -21233,20 +21342,80 @@ function withLinearBorrows(result: LR, borrows: List<LBorrow>): LR {
   )
 }
 
-function borrowOwnersNamed(borrows: List<LBorrow>, name: String): List<String> {
-  return match borrows {
-    [] => [],
-    [b, ...rest] => b.name == name ? b.owners : borrowOwnersNamed(borrows: rest, name: name),
+function ownerSame(left: LOwner, right: LOwner): Pred {
+  return left.name == right.name && left.span.start == right.span.start && left.span.end == right.span.end ? Yes : No
+}
+
+function ownerIn(owners: List<LOwner>, owner: LOwner): Pred {
+  return match owners {
+    [] => No,
+    [first, ...rest] => ownerSame(left: first, right: owner) == Yes ? Yes : ownerIn(owners: rest, owner: owner),
   }
 }
 
-function appendOwnerNames(acc: List<String>, names: List<String>): List<String> {
-  return match names {
+function appendOwners(acc: List<LOwner>, owners: List<LOwner>): List<LOwner> {
+  return match owners {
     [] => acc,
-    [name, ...rest] => appendOwnerNames(
-      acc: nameInList(names: acc, name: name) == Yes ? acc : list.append(item: name, onto: acc),
-      names: rest,
+    [owner, ...rest] => appendOwners(
+      acc: ownerIn(owners: acc, owner: owner) == Yes ? acc : list.append(item: owner, onto: acc),
+      owners: rest,
     ),
+  }
+}
+
+function ownersWithout(owners: List<LOwner>, excluded: List<LOwner>): List<LOwner> {
+  return match owners {
+    [] => [],
+    [owner, ...rest] => ownerIn(owners: excluded, owner: owner) == Yes
+      ? ownersWithout(owners: rest, excluded: excluded)
+      : list.prepend(item: owner, onto: ownersWithout(owners: rest, excluded: excluded)),
+  }
+}
+
+function ownersShared(owners: List<LOwner>, with: List<LOwner>): List<LOwner> {
+  return match owners {
+    [] => [],
+    [owner, ...rest] => ownerIn(owners: with, owner: owner) == Yes
+      ? list.prepend(item: owner, onto: ownersShared(owners: rest, with: with))
+      : ownersShared(owners: rest, with: with),
+  }
+}
+
+/// The owner binding is live only while the same binding (not a later one
+/// reusing its name) is still unconsumed.
+function ownerLive(env: LEnv, owner: LOwner): Pred {
+  return match lenvLookup(env: env, name: owner.name) {
+    Some(LBind(name: _, span: span, live: true)) =>
+      span.start == owner.span.start && span.end == owner.span.end ? Yes : No,
+    _ => No,
+  }
+}
+
+/// Current live linear bindings among `names`, as owner identities.
+function liveOwners(names: List<String>, env: LEnv): List<LOwner> {
+  return match names {
+    [] => [],
+    [name, ...rest] => match lenvLookup(env: env, name: name) {
+      Some(LBind(name: _, span: span, live: true)) => list.prepend(item: LOwner(name: name, span: span), onto: liveOwners(names: rest, env: env)),
+      _ => liveOwners(names: rest, env: env),
+    },
+  }
+}
+
+/// Owners live in `before` whose bindings `after` has consumed.
+function consumedOwners(owners: List<LOwner>, before: LEnv, after: LEnv): List<LOwner> {
+  return match owners {
+    [] => [],
+    [owner, ...rest] => ownerLive(env: before, owner: owner) == Yes && ownerLive(env: after, owner: owner) == No
+      ? list.prepend(item: owner, onto: consumedOwners(owners: rest, before: before, after: after))
+      : consumedOwners(owners: rest, before: before, after: after),
+  }
+}
+
+function borrowOwnersNamed(borrows: List<LBorrow>, name: String): List<LOwner> {
+  return match borrows {
+    [] => [],
+    [b, ...rest] => b.name == name ? b.owners : borrowOwnersNamed(borrows: rest, name: name),
   }
 }
 
@@ -21257,15 +21426,8 @@ function lenvConsumed(env: LEnv, name: String): Pred {
   }
 }
 
-function lenvLive(env: LEnv, name: String): Pred {
-  return match lenvLookup(env: env, name: name) {
-    Some(LBind(name: _, span: _, live: true)) => Yes,
-    _ => No,
-  }
-}
-
 /// Owners of the value `e` evaluates to, computed before `e` runs.
-function borrowOwnersOf(e: Expr, ctx: LCtx): List<String> {
+function borrowOwnersOf(e: Expr, ctx: LCtx): List<LOwner> {
   return match ctx.borrows {
     [] => match ctx.env.binds {
       [] => [],
@@ -21275,23 +21437,27 @@ function borrowOwnersOf(e: Expr, ctx: LCtx): List<String> {
   }
 }
 
-function borrowOwnersGo(e: Expr, ctx: LCtx): List<String> {
+function borrowOwnersGo(e: Expr, ctx: LCtx): List<LOwner> {
   return match e {
     EVar(name: name, span: _) => borrowOwnersNamed(borrows: ctx.borrows, name: name),
     EUnary(op: UBorrow, operand: EVar(name: name, span: _), span: _)
     | EExternBorrowAtBytes(storage: EVar(name: name, span: _), offset: _, span: _) => {
       // Calling through a borrowed function capability lends a code address,
       // never storage that a result could point into.
-      let direct = match lenvLookup(env: ctx.env, name: name) {
-        Some(_) => externFunctionCapabilityTy(ty: lookupTy(tenv: ctx.tenv, name: name), tenv: ctx.tenv) == Yes ? [] : [name],
-        None => [],
+      let direct = if (externFunctionCapabilityTy(ty: lookupTy(tenv: ctx.tenv, name: name), tenv: ctx.tenv) == Yes) {
+        produce []
+      } else {
+        produce liveOwners(names: [name], env: ctx.env)
       }
-      produce appendOwnerNames(acc: direct, names: borrowOwnersNamed(borrows: ctx.borrows, name: name))
+      produce appendOwners(acc: direct, owners: borrowOwnersNamed(borrows: ctx.borrows, name: name))
     },
-    // A constructor that also takes ownership of a borrowed owner carries the
-    // owner along with the borrow, so that owner is not an outside dependency.
-    ECall(callee: callee, args: vals, span: _) =>
-      carriedBorrowOwners(e: e, owners: namesWithout(names: borrowOwnersAll(items: list.prepend(item: callee, onto: argumentValues(args: vals)), ctx: ctx, acc: []), excluded: packagedLinearNames(e: e, tenv: ctx.tenv)), ctx: ctx),
+    // A storage or view read copies a stored value out; it never yields an
+    // address into the borrowed object.
+    ECall(callee: callee, args: vals, span: _) => if (externStorageReadCall(callee: callee, tenv: ctx.tenv) == Yes) {
+      produce []
+    } else {
+      produce carriedBorrowOwners(e: e, owners: borrowOwnersAll(items: list.prepend(item: callee, onto: argumentValues(args: vals)), ctx: ctx, acc: []), ctx: ctx)
+    },
     EPipe(op: _, subject: subject, stage: stage, span: _) => {
       let parts = match stage {
         ECall(callee: callee, args: vals, span: _) => list.prepend(item: subject, onto: list.prepend(item: callee, onto: argumentValues(args: vals))),
@@ -21299,15 +21465,19 @@ function borrowOwnersGo(e: Expr, ctx: LCtx): List<String> {
       }
       produce carriedBorrowOwners(e: e, owners: borrowOwnersAll(items: parts, ctx: ctx, acc: []), ctx: ctx)
     },
+    ETemplate(tag: tag, head: _, interpolations: holes, span: _) => {
+      let parts = match tag { None => templateValues(interpolations: holes), Some(t) => list.prepend(item: t, onto: templateValues(interpolations: holes)) }
+      produce carriedBorrowOwners(e: e, owners: borrowOwnersAll(items: parts, ctx: ctx, acc: []), ctx: ctx)
+    },
     EBinary(op: _, left: left, right: right, span: _) =>
       carriedBorrowOwners(e: e, owners: borrowOwnersAll(items: [left, right], ctx: ctx, acc: []), ctx: ctx),
     EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) =>
-      carriedBorrowOwners(e: e, owners: appendOwnerNames(acc: blockBorrowOwners(items: thenItems, ctx: ctx, acc: []), names: blockBorrowOwners(items: elseItems, ctx: ctx, acc: [])), ctx: ctx),
+      carriedBorrowOwners(e: e, owners: appendOwners(acc: blockBorrowOwners(items: thenItems, ctx: ctx, tail: true, acc: []), owners: blockBorrowOwners(items: elseItems, ctx: ctx, tail: true, acc: [])), ctx: ctx),
     ETernary(cond: _, thenExpr: thenExpr, elseExpr: elseExpr, span: _) =>
       carriedBorrowOwners(e: e, owners: borrowOwnersAll(items: [thenExpr, elseExpr], ctx: ctx, acc: []), ctx: ctx),
     EMatch(scrut: scrut, arms: arms, span: _) =>
-      carriedBorrowOwners(e: e, owners: matchBorrowOwners(arms: arms, owners: borrowOwnersGo(e: scrut, ctx: ctx), ctx: ctx, acc: []), ctx: ctx),
-    EBlock(items: items, span: _) => blockBorrowOwners(items: items, ctx: ctx, acc: []),
+      carriedBorrowOwners(e: e, owners: matchBorrowOwners(arms: arms, owners: borrowOwnersGo(e: scrut, ctx: ctx), ctx: ctx, tail: true, acc: []), ctx: ctx),
+    EBlock(items: items, span: _) => blockBorrowOwners(items: items, ctx: ctx, tail: true, acc: []),
     ELambda(params: params, body: body, span: _) =>
       capturedBorrowOwners(borrows: ctx.borrows, body: body, bound: captureBoundParams(params: params, bound: []), acc: []),
     EList(items: items, span: _) => carriedBorrowOwners(e: e, owners: borrowOwnersAll(items: items, ctx: ctx, acc: []), ctx: ctx),
@@ -21321,16 +21491,28 @@ function borrowOwnersGo(e: Expr, ctx: LCtx): List<String> {
   }
 }
 
-function borrowOwnersAll(items: List<Expr>, ctx: LCtx, acc: List<String>): List<String> {
-  return match items {
-    [] => acc,
-    [item, ...rest] => borrowOwnersAll(items: rest, ctx: ctx, acc: appendOwnerNames(acc: acc, names: borrowOwnersGo(e: item, ctx: ctx))),
+/// A storage or view read copies a stored value out; it never yields an
+/// address into the borrowed object.
+function externStorageReadCall(callee: Expr, tenv: TypeEnv): Pred {
+  return match callee {
+    EVar(name: name, span: _) => match lookupTy(tenv: tenv, name: externStorageReadKey(name: name)) {
+      TBool => Yes,
+      _ => No,
+    },
+    _ => No,
   }
 }
 
-/// A block's value may come from its tail or any `produce`; block-local
-/// bindings carry the provenance of their initializers.
-function blockBorrowOwners(items: List<Expr>, ctx: LCtx, acc: List<String>): List<String> {
+function borrowOwnersAll(items: List<Expr>, ctx: LCtx, acc: List<LOwner>): List<LOwner> {
+  return match items {
+    [] => acc,
+    [item, ...rest] => borrowOwnersAll(items: rest, ctx: ctx, acc: appendOwners(acc: acc, owners: borrowOwnersGo(e: item, ctx: ctx))),
+  }
+}
+
+/// A block's value comes from its tail (when `tail`) or any `produce`;
+/// block-local bindings carry the provenance of their initializers.
+function blockBorrowOwners(items: List<Expr>, ctx: LCtx, tail: Bool, acc: List<LOwner>): List<LOwner> {
   return match items {
     [] => acc,
     [item, ...rest] => match item {
@@ -21342,6 +21524,7 @@ function blockBorrowOwners(items: List<Expr>, ctx: LCtx, acc: List<String>): Lis
           env: ctx.env,
           borrows: rebindBorrows(borrows: ctx.borrows, names: [name], owners: borrowOwnersGo(e: value, ctx: ctx), moved: [], targets: []),
         ),
+        tail: tail,
         acc: acc,
       ),
       ELetPattern(pat: pat, value: value, span: _) => blockBorrowOwners(
@@ -21352,10 +21535,11 @@ function blockBorrowOwners(items: List<Expr>, ctx: LCtx, acc: List<String>): Lis
           env: ctx.env,
           borrows: rebindBorrows(borrows: ctx.borrows, names: captureBoundPattern(pat: pat, bound: []), owners: borrowOwnersGo(e: value, ctx: ctx), moved: [], targets: []),
         ),
+        tail: tail,
         acc: acc,
       ),
-      _ => blockBorrowOwners(items: rest, ctx: ctx, acc: appendOwnerNames(acc: acc, names: match rest {
-        [] => borrowOwnersGo(e: item, ctx: ctx),
+      _ => blockBorrowOwners(items: rest, ctx: ctx, tail: tail, acc: appendOwners(acc: acc, owners: match rest {
+        [] => tail ? borrowOwnersGo(e: item, ctx: ctx) : producedBorrowOwners(e: item, ctx: ctx),
         _ => producedBorrowOwners(e: item, ctx: ctx),
       })),
     },
@@ -21363,25 +21547,18 @@ function blockBorrowOwners(items: List<Expr>, ctx: LCtx, acc: List<String>): Lis
 }
 
 /// A statement contributes to its block's value only through `produce`.
-function producedBorrowOwners(e: Expr, ctx: LCtx): List<String> {
+function producedBorrowOwners(e: Expr, ctx: LCtx): List<LOwner> {
   return match e {
     EProduce(inner: inner, span: _) => borrowOwnersGo(e: inner, ctx: ctx),
     EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) =>
-      appendOwnerNames(acc: producedBorrowOwnersAll(items: thenItems, ctx: ctx, acc: []), names: producedBorrowOwnersAll(items: elseItems, ctx: ctx, acc: [])),
-    EBlock(items: items, span: _) => producedBorrowOwnersAll(items: items, ctx: ctx, acc: []),
-    EMatch(scrut: _, arms: arms, span: _) => list.fold(over: arms, from: [], with: (acc: List<String>, arm: MatchArm) => appendOwnerNames(acc: acc, names: producedBorrowOwners(e: arm.body, ctx: ctx))),
+      appendOwners(acc: blockBorrowOwners(items: thenItems, ctx: ctx, tail: false, acc: []), owners: blockBorrowOwners(items: elseItems, ctx: ctx, tail: false, acc: [])),
+    EBlock(items: items, span: _) => blockBorrowOwners(items: items, ctx: ctx, tail: false, acc: []),
+    EMatch(scrut: scrut, arms: arms, span: _) => matchBorrowOwners(arms: arms, owners: borrowOwnersGo(e: scrut, ctx: ctx), ctx: ctx, tail: false, acc: []),
     _ => [],
   }
 }
 
-function producedBorrowOwnersAll(items: List<Expr>, ctx: LCtx, acc: List<String>): List<String> {
-  return match items {
-    [] => acc,
-    [item, ...rest] => producedBorrowOwnersAll(items: rest, ctx: ctx, acc: appendOwnerNames(acc: acc, names: producedBorrowOwners(e: item, ctx: ctx))),
-  }
-}
-
-function matchBorrowOwners(arms: List<MatchArm>, owners: List<String>, ctx: LCtx, acc: List<String>): List<String> {
+function matchBorrowOwners(arms: List<MatchArm>, owners: List<LOwner>, ctx: LCtx, tail: Bool, acc: List<LOwner>): List<LOwner> {
   return match arms {
     [] => acc,
     [MatchArm(pattern: pat, guard: _, body: body), ...rest] => {
@@ -21391,47 +21568,95 @@ function matchBorrowOwners(arms: List<MatchArm>, owners: List<String>, ctx: LCtx
         env: ctx.env,
         borrows: rebindBorrows(borrows: ctx.borrows, names: captureBoundPattern(pat: pat, bound: []), owners: owners, moved: [], targets: []),
       )
-      produce matchBorrowOwners(arms: rest, owners: owners, ctx: ctx, acc: appendOwnerNames(acc: acc, names: borrowOwnersGo(e: body, ctx: armCtx)))
+      let armOwners = tail ? borrowOwnersGo(e: body, ctx: armCtx) : producedBorrowOwners(e: body, ctx: armCtx)
+      produce matchBorrowOwners(arms: rest, owners: owners, ctx: ctx, tail: tail, acc: appendOwners(acc: acc, owners: armOwners))
     },
   }
 }
 
-function capturedBorrowOwners(borrows: List<LBorrow>, body: Expr, bound: List<String>, acc: List<String>): List<String> {
+function capturedBorrowOwners(borrows: List<LBorrow>, body: Expr, bound: List<String>, acc: List<LOwner>): List<LOwner> {
   return match borrows {
     [] => acc,
     [b, ...rest] => capturedBorrowOwners(
       borrows: rest,
       body: body,
       bound: bound,
-      acc: exprCapturesName(e: body, name: b.name, bound: bound) == Yes ? appendOwnerNames(acc: acc, names: b.owners) : acc,
+      acc: exprCapturesName(e: body, name: b.name, bound: bound) == Yes ? appendOwners(acc: acc, owners: b.owners) : acc,
     ),
   }
 }
 
+/// A lambda may capture a borrowed value only while every owner is live; the
+/// closure itself then carries those owners.
+function rejectDanglingCaptures(borrows: List<LBorrow>, params: List<Param>, body: Expr, span: Span, env: LEnv, diags: List<Diagnostic>): List<Diagnostic> {
+  let bound = captureBoundParams(params: params, bound: [])
+  return list.fold(over: borrows, from: diags, with: (acc: List<Diagnostic>, b: LBorrow) =>
+    if (exprCapturesName(e: body, name: b.name, bound: bound) == Yes) {
+      produce list.fold(over: b.owners, from: acc, with: (inner: List<Diagnostic>, owner: LOwner) =>
+        if (ownerLive(env: env, owner: owner) == No) {
+          produce list.append(
+            item: diag.error(
+              code: "E0420",
+              span: span,
+              message: "lambda captures `" + b.name + "`, which borrows linear value `" + owner.name + "` that was already consumed",
+            ),
+            onto: inner,
+          )
+        } else { produce inner })
+    } else { produce acc })
+}
+
 /// Only a value whose type can hold a host address keeps provenance; reading
 /// a scalar through a view ends the borrow.
-function carriedBorrowOwners(e: Expr, owners: List<String>, ctx: LCtx): List<String> {
+function carriedBorrowOwners(e: Expr, owners: List<LOwner>, ctx: LCtx): List<LOwner> {
   return match owners {
     [] => [],
-    _ => borrowFreeTy(ty: synthExpr(e: e, tenv: ctx.tenv), tenv: ctx.tenv, depth: 0) == Yes ? [] : owners,
+    _ => borrowFreeTy(ty: synthExpr(e: e, tenv: ctx.tenv), tenv: ctx.tenv, depth: 0, varsFree: false) == Yes ? [] : owners,
   }
 }
 
-function borrowFreeTy(ty: Ty, tenv: TypeEnv, depth: Int): Pred {
+/// `varsFree` holds inside a generic nominal whose arguments were already
+/// proved borrow-free, so its type parameters cannot hold an address.
+function borrowFreeTy(ty: Ty, tenv: TypeEnv, depth: Int, varsFree: Bool): Pred {
   return match ty {
     TInt | TBool | TStr | TFloat | TUnit | TNever => Yes,
-    TOption(item: item) | TList(item: item) => borrowFreeTy(ty: item, tenv: tenv, depth: depth),
-    TResult(ok: ok, err: err) | TAsyncResult(ok: ok, err: err) =>
-      borrowFreeTy(ty: ok, tenv: tenv, depth: depth) == Yes ? borrowFreeTy(ty: err, tenv: tenv, depth: depth) : No,
-    TRecord(fields: fields) => borrowFreeTys(tys: recordFieldTypes(fields: fields), tenv: tenv, depth: depth),
-    TNamed(name) => if (depth > 3) { produce No } else {
-      produce match lookupTy(tenv: tenv, name: externAddressKey(typeName: name)) {
-        TBool => No,
-        TUnit | TFun(params: _, ret: _) => Yes,
-        _ => borrowFreeNominal(name: name, tenv: tenv, depth: depth),
-      }
-    },
+    TVar(_) => varsFree ? Yes : No,
+    TOption(item: item) | TList(item: item) => borrowFreeTy(ty: item, tenv: tenv, depth: depth, varsFree: varsFree),
+    TResult(ok: ok, err: err) | TAsyncResult(ok: ok, err: err) => borrowFreeTys(tys: [ok, err], tenv: tenv, depth: depth, varsFree: varsFree),
+    TRecord(fields: fields) => borrowFreeTys(tys: recordFieldTypes(fields: fields), tenv: tenv, depth: depth, varsFree: varsFree),
+    TNamed(name) => borrowFreeNamed(name: name, tenv: tenv, depth: depth, varsFree: false),
+    TApplied(name: name, args: args) => if (borrowFreeTys(tys: args, tenv: tenv, depth: depth, varsFree: varsFree) == Yes) {
+      produce borrowFreeNamed(name: name, tenv: tenv, depth: depth, varsFree: true)
+    } else { produce No },
     _ => No,
+  }
+}
+
+function borrowFreeNamed(name: String, tenv: TypeEnv, depth: Int, varsFree: Bool): Pred {
+  if (depth > 3) {
+    return No
+  }
+  return match lookupTy(tenv: tenv, name: externStorageKey(typeName: name)) {
+    // Compiler-owned storage is itself an owner, never a derived address.
+    TBool => Yes,
+    _ => match lookupTy(tenv: tenv, name: externAddressKey(typeName: name)) {
+      // Scalar carrier, known C arithmetic type, or function capability.
+      TInt | TUnit | TFun(params: _, ret: _) => Yes,
+      // Explicit pointer/array/view spelling, or an unknown typedef.
+      TBool | TStr => No,
+      _ => match lookupTy(tenv: tenv, name: typeSchemaName(typeName: name)) {
+        // A single-constructor Uno nominal holds exactly its fields.
+        TFun(params: params, ret: _) => borrowFreeTys(tys: list.map(over: params, transform: (param: LabeledValue<Ty>) => param.value), tenv: tenv, depth: match depth + 1 { Ok(next) => next, Err(_) => depth }, varsFree: varsFree),
+        _ => No,
+      },
+    },
+  }
+}
+
+function borrowFreeTys(tys: List<Ty>, tenv: TypeEnv, depth: Int, varsFree: Bool): Pred {
+  return match tys {
+    [] => Yes,
+    [ty, ...rest] => borrowFreeTy(ty: ty, tenv: tenv, depth: depth, varsFree: varsFree) == Yes ? borrowFreeTys(tys: rest, tenv: tenv, depth: depth, varsFree: varsFree) : No,
   }
 }
 
@@ -21445,25 +21670,8 @@ function externFunctionCapabilityTy(ty: Ty, tenv: TypeEnv): Pred {
   }
 }
 
-function borrowFreeNominal(name: String, tenv: TypeEnv, depth: Int): Pred {
-  return match lookupTy(tenv: tenv, name: typeSchemaName(typeName: name)) {
-    // A transparent extern scalar carrier (`type int as CInt(value: Int)`).
-    TRecord(fields: [NamedValue(name: _, value: TInt)]) => Yes,
-    // A single-constructor Uno nominal holds exactly its fields.
-    TFun(params: params, ret: _) => borrowFreeTys(tys: list.map(over: params, transform: (param: LabeledValue<Ty>) => param.value), tenv: tenv, depth: match depth + 1 { Ok(next) => next, Err(_) => depth }),
-    _ => No,
-  }
-}
-
-function borrowFreeTys(tys: List<Ty>, tenv: TypeEnv, depth: Int): Pred {
-  return match tys {
-    [] => Yes,
-    [ty, ...rest] => borrowFreeTy(ty: ty, tenv: tenv, depth: depth) == Yes ? borrowFreeTys(tys: rest, tenv: tenv, depth: depth) : No,
-  }
-}
-
-/// Owners moved into a linear constructor stay alive inside the new value, so
-/// borrows of them now depend on the binding that receives it.
+/// Owners moved by a linear constructor or record literal stay alive inside
+/// the new value, so borrows of them now depend on the binding that receives it.
 function packagedLinearNames(e: Expr, tenv: TypeEnv): List<String> {
   return match e {
     ECall(callee: callee, args: vals, span: _) => if (isLinearTransferConstructor(callee: callee, tenv: tenv) == Yes) {
@@ -21474,6 +21682,30 @@ function packagedLinearNames(e: Expr, tenv: TypeEnv): List<String> {
   }
 }
 
+function packagedLinearNamesAll(items: List<Expr>, tenv: TypeEnv, acc: List<String>): List<String> {
+  return match items {
+    [] => acc,
+    [item, ...rest] => packagedLinearNamesAll(
+      items: rest,
+      tenv: tenv,
+      acc: match item {
+        EVar(name: name, span: _) => list.append(item: name, onto: acc),
+        _ => listConcatNames(left: acc, right: packagedLinearNames(e: item, tenv: tenv)),
+      },
+    ),
+  }
+}
+
+function listConcatExprs(left: List<Expr>, right: List<Expr>): List<Expr> {
+  return list.fold(over: right, from: left, with: (acc: List<Expr>, item: Expr) => list.append(item: item, onto: acc))
+}
+
+function listConcatNames(left: List<String>, right: List<String>): List<String> {
+  return list.fold(over: right, from: left, with: (acc: List<String>, name: String) => list.append(item: name, onto: acc))
+}
+
+/// A direct owner move into a constructor is ordered after the other
+/// arguments: moving does not end borrows that a sibling argument takes.
 function movesLast(vals: List<LabeledValue<Expr>>): List<LabeledValue<Expr>> {
   let moves = list.fold(over: vals, from: [], with: (acc: List<LabeledValue<Expr>>, value: LabeledValue<Expr>) => match value.value {
     EVar(name: _, span: _) => list.append(item: value, onto: acc),
@@ -21486,51 +21718,10 @@ function movesLast(vals: List<LabeledValue<Expr>>): List<LabeledValue<Expr>> {
   return list.fold(over: moves, from: others, with: (acc: List<LabeledValue<Expr>>, value: LabeledValue<Expr>) => list.append(item: value, onto: acc))
 }
 
-function packagedLinearNamesAll(items: List<Expr>, tenv: TypeEnv, acc: List<String>): List<String> {
-  return match items {
-    [] => acc,
-    [item, ...rest] => packagedLinearNamesAll(
-      items: rest,
-      tenv: tenv,
-      acc: match item {
-        EVar(name: name, span: _) => appendOwnerNames(acc: acc, names: [name]),
-        _ => appendOwnerNames(acc: acc, names: packagedLinearNames(e: item, tenv: tenv)),
-      },
-    ),
-  }
-}
-
-function movedLinearNames(names: List<String>, before: LEnv, after: LEnv): List<String> {
-  return match names {
-    [] => [],
-    [name, ...rest] => if (lenvLive(env: before, name: name) == Yes && lenvConsumed(env: after, name: name) == Yes) {
-      produce list.prepend(item: name, onto: movedLinearNames(names: rest, before: before, after: after))
-    } else { produce movedLinearNames(names: rest, before: before, after: after) },
-  }
-}
-
-function liveLinearNames(names: List<String>, env: LEnv): List<String> {
-  return match names {
-    [] => [],
-    [name, ...rest] => lenvLive(env: env, name: name) == Yes
-      ? list.prepend(item: name, onto: liveLinearNames(names: rest, env: env))
-      : liveLinearNames(names: rest, env: env),
-  }
-}
-
-function namesWithout(names: List<String>, excluded: List<String>): List<String> {
-  return match names {
-    [] => [],
-    [name, ...rest] => nameInList(names: excluded, name: name) == Yes
-      ? namesWithout(names: rest, excluded: excluded)
-      : list.prepend(item: name, onto: namesWithout(names: rest, excluded: excluded)),
-  }
-}
-
-function borrowsWithoutOwners(borrows: List<LBorrow>, owners: List<String>): List<LBorrow> {
+function borrowsWithoutOwners(borrows: List<LBorrow>, owners: List<LOwner>): List<LBorrow> {
   return match borrows {
     [] => [],
-    [b, ...rest] => match namesWithout(names: b.owners, excluded: owners) {
+    [b, ...rest] => match ownersWithout(owners: b.owners, excluded: owners) {
       [] => borrowsWithoutOwners(borrows: rest, owners: owners),
       remaining => list.prepend(item: LBorrow(name: b.name, owners: remaining), onto: borrowsWithoutOwners(borrows: rest, owners: owners)),
     },
@@ -21551,15 +21742,15 @@ function borrowsWithout(borrows: List<LBorrow>, excluded: List<String>): List<LB
 function rebindBorrows(
   borrows: List<LBorrow>,
   names: List<String>,
-  owners: List<String>,
-  moved: List<String>,
-  targets: List<String>,
+  owners: List<LOwner>,
+  moved: List<LOwner>,
+  targets: List<LOwner>,
 ): List<LBorrow> {
   let repointed = match moved {
     [] => borrows,
     _ => list.map(over: borrows, transform: (b: LBorrow) => LBorrow(name: b.name, owners: repointOwners(owners: b.owners, moved: moved, targets: targets))),
   }
-  let own = namesWithout(names: repointOwners(owners: owners, moved: moved, targets: targets), excluded: names)
+  let own = ownersWithout(owners: repointOwners(owners: owners, moved: moved, targets: targets), excluded: targets)
   let kept = borrowsWithout(borrows: repointed, excluded: names)
   return match own {
     [] => kept,
@@ -21567,28 +21758,28 @@ function rebindBorrows(
   }
 }
 
-function repointOwners(owners: List<String>, moved: List<String>, targets: List<String>): List<String> {
+function repointOwners(owners: List<LOwner>, moved: List<LOwner>, targets: List<LOwner>): List<LOwner> {
   return match moved {
     [] => owners,
-    _ => list.fold(over: owners, from: [], with: (acc: List<String>, owner: String) =>
-      nameInList(names: moved, name: owner) == Yes ? appendOwnerNames(acc: acc, names: targets) : appendOwnerNames(acc: acc, names: [owner])),
+    _ => list.fold(over: owners, from: [], with: (acc: List<LOwner>, owner: LOwner) =>
+      ownerIn(owners: moved, owner: owner) == Yes ? appendOwners(acc: acc, owners: targets) : appendOwners(acc: acc, owners: [owner])),
   }
 }
 
 /// Pattern binders inherit the scrutinee's provenance. Destructuring a linear
 /// owner moves it into the new linear binders, which then own its borrows.
-function bindPatternBorrows(pat: Pattern, owners: List<String>, source: Expr, before: LEnv, scrutinee: LEnv, result: LR): LR {
+function bindPatternBorrows(pat: Pattern, owners: List<LOwner>, source: Expr, before: LEnv, scrutinee: LEnv, result: LR): LR {
   let binders = captureBoundPattern(pat: pat, bound: [])
   let moved = match source {
-    EVar(name: name, span: _) => movedLinearNames(names: [name], before: before, after: scrutinee),
+    EVar(name: name, span: _) => consumedOwners(owners: liveOwners(names: [name], env: before), before: before, after: scrutinee),
     _ => [],
   }
   return match owners {
     [] => match moved {
       [] => result,
-      _ => withLinearBorrows(result: result, borrows: rebindBorrows(borrows: result.ctx.borrows, names: binders, owners: [], moved: moved, targets: liveLinearNames(names: binders, env: result.ctx.env))),
+      _ => withLinearBorrows(result: result, borrows: rebindBorrows(borrows: result.ctx.borrows, names: binders, owners: [], moved: moved, targets: liveOwners(names: binders, env: result.ctx.env))),
     },
-    _ => withLinearBorrows(result: result, borrows: rebindBorrows(borrows: result.ctx.borrows, names: binders, owners: owners, moved: moved, targets: liveLinearNames(names: binders, env: result.ctx.env))),
+    _ => withLinearBorrows(result: result, borrows: rebindBorrows(borrows: result.ctx.borrows, names: binders, owners: owners, moved: moved, targets: liveOwners(names: binders, env: result.ctx.env))),
   }
 }
 
@@ -21598,12 +21789,12 @@ function rejectBorrowOwnersConsumed(name: String, span: Span, ctx: LCtx, diags: 
     _ => list.fold(
       over: borrowOwnersNamed(borrows: ctx.borrows, name: name),
       from: diags,
-      with: (acc: List<Diagnostic>, owner: String) => if (lenvConsumed(env: ctx.env, name: owner) == Yes) {
+      with: (acc: List<Diagnostic>, owner: LOwner) => if (ownerLive(env: ctx.env, owner: owner) == No) {
         produce list.append(
           item: diag.error(
             code: "E0420",
             span: span,
-            message: "`" + name + "` borrows linear value `" + owner + "`, which was already consumed",
+            message: "`" + name + "` borrows linear value `" + owner.name + "`, which was already consumed",
           ),
           onto: acc,
         )
@@ -21631,26 +21822,60 @@ function rejectBorrowOfConsumed(operand: Expr, ctx: LCtx, diags: List<Diagnostic
   }
 }
 
-function rejectPinnedConsumed(pinned: List<String>, before: LEnv, after: LEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
-  return list.fold(over: pinned, from: diags, with: (acc: List<Diagnostic>, name: String) =>
-    if (lenvLive(env: before, name: name) == Yes && lenvConsumed(env: after, name: name) == Yes) {
-      produce list.append(
-        item: diag.error(
-          code: "E0420",
-          span: span,
-          message: "linear value `" + name + "` is consumed while another argument of this call still borrows it",
-        ),
-        onto: acc,
-      )
-    } else { produce acc })
+function rejectPinnedConsumed(pinned: List<LOwner>, before: LEnv, after: LEnv, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return list.fold(over: consumedOwners(owners: pinned, before: before, after: after), from: diags, with: (acc: List<Diagnostic>, owner: LOwner) =>
+    list.append(
+      item: diag.error(
+        code: "E0420",
+        span: span,
+        message: "linear value `" + owner.name + "` is consumed while an earlier operand of this expression still borrows it",
+      ),
+      onto: acc,
+    ))
 }
 
-function rejectBorrowEscape(owners: List<String>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
-  return list.fold(over: owners, from: diags, with: (acc: List<Diagnostic>, owner: String) => list.append(
+/// A constructor that takes ownership of `x` cannot also hold a borrow of
+/// `x`: the value would own and borrow the same binding at once.
+function rejectSelfBorrowingValue(items: List<Expr>, moved: List<LOwner>, ctx: LCtx, diags: List<Diagnostic>): List<Diagnostic> {
+  return match moved {
+    [] => diags,
+    _ => list.fold(over: items, from: diags, with: (acc: List<Diagnostic>, item: Expr) =>
+      list.fold(over: ownersShared(owners: borrowOwnersOf(e: item, ctx: ctx), with: moved), from: acc, with: (inner: List<Diagnostic>, owner: LOwner) =>
+        list.append(
+          item: diag.error(
+            code: "E0421",
+            span: exprSpan(e: item),
+            message: "a value cannot both own linear value `" + owner.name + "` and hold a borrow of it",
+          ),
+          onto: inner,
+        ))),
+  }
+}
+
+/// Operands evaluated left to right: an owner borrowed by an earlier operand
+/// stays pinned until the whole expression has been evaluated.
+function checkLinearPinnedExprs(items: List<Expr>, pinned: List<LOwner>, moved: List<LOwner>, ctx: LCtx, diags: List<Diagnostic>): LR {
+  return match items {
+    [] => LR(ctx: ctx, diags: diags),
+    [item, ...rest] => {
+      let checked = checkLinearExpr(e: item, ctx: ctx, diags: diags)
+      produce checkLinearPinnedExprs(
+        items: rest,
+        pinned: appendOwners(acc: pinned, owners: ownersWithout(owners: borrowOwnersOf(e: item, ctx: ctx), excluded: moved)),
+        moved: moved,
+        ctx: checked.ctx,
+        diags: rejectPinnedConsumed(pinned: pinned, before: ctx.env, after: checked.ctx.env, span: exprSpan(e: item), diags: checked.diags),
+      )
+    },
+  }
+}
+
+function rejectBorrowEscape(owners: List<LOwner>, span: Span, diags: List<Diagnostic>): List<Diagnostic> {
+  return list.fold(over: owners, from: diags, with: (acc: List<Diagnostic>, owner: LOwner) => list.append(
     item: diag.error(
       code: "E0421",
       span: span,
-      message: "cannot return a value that borrows linear value `" + owner + "`; it is valid only while `" + owner + "` is live in this function",
+      message: "cannot return a value that borrows linear value `" + owner.name + "`; it is valid only while `" + owner.name + "` is live in this function",
     ),
     onto: acc,
   ))
@@ -21690,20 +21915,7 @@ function consumeLinearVar(
   }
 }
 
-function checkLinearExprList(items: List<Expr>, ctx: LCtx, diags: List<Diagnostic>): LR {
-  return match items {
-    [] => LR(ctx: ctx, diags: diags),
-    [e, ...rest] => {
-      let r0 = checkLinearExpr(e: e, ctx: ctx, diags: diags)
-      produce checkLinearExprList(items: rest, ctx: r0.ctx, diags: r0.diags)
-    },
-  }
-}
-
-/// `pinned` names linear owners already borrowed by the callee or an earlier
-/// argument; the callee receives those borrows only after every argument has
-/// been evaluated, so no later argument may consume them.
-function checkLinearCallArgs(vals: List<LabeledValue<Expr>>, calleeTy: Ty, pinned: List<String>, moved: List<String>, ctx: LCtx, diags: List<Diagnostic>): LR {
+function checkLinearCallArgs(vals: List<LabeledValue<Expr>>, calleeTy: Ty, pinned: List<LOwner>, moved: List<LOwner>, ctx: LCtx, diags: List<Diagnostic>): LR {
   return match calleeTy {
     TFun(params: params, ret: _) => {
       let checked = checkLinearCallCompatibility(params: params, vals: vals, used: [], ctx: ctx, diags: diags)
@@ -21883,7 +22095,7 @@ function callArgumentType(params: List<LabeledValue<Ty>>, values: List<LabeledVa
   }
 }
 
-function checkLinearCallValues(values: List<LabeledValue<Expr>>, allValues: List<LabeledValue<Expr>>, params: List<LabeledValue<Ty>>, index: Int, pinned: List<String>, moved: List<String>, ctx: LCtx, diags: List<Diagnostic>): LR {
+function checkLinearCallValues(values: List<LabeledValue<Expr>>, allValues: List<LabeledValue<Expr>>, params: List<LabeledValue<Ty>>, index: Int, pinned: List<LOwner>, moved: List<LOwner>, ctx: LCtx, diags: List<Diagnostic>): LR {
   return match values {
     [] => LR(ctx: ctx, diags: diags),
     [argument, ...rest] => {
@@ -21897,7 +22109,7 @@ function checkLinearCallValues(values: List<LabeledValue<Expr>>, allValues: List
         allValues: allValues,
         params: params,
         index: advanceCallIndex(index: index),
-        pinned: appendOwnerNames(acc: pinned, names: namesWithout(names: borrowOwnersOf(e: argument.value, ctx: ctx), excluded: moved)),
+        pinned: appendOwners(acc: pinned, owners: ownersWithout(owners: borrowOwnersOf(e: argument.value, ctx: ctx), excluded: moved)),
         moved: moved,
         ctx: checked.ctx,
         diags: released,
