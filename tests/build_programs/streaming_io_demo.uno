@@ -34,6 +34,7 @@ import {
   type StreamIoError,
   type IoClosed,
   type =FoldStep,
+  type =ReleasedSource,
   IoLimitExceeded,
   IoStepFailed,
   IoTimedOut,
@@ -1660,7 +1661,11 @@ function sendFileBounds(root: String): Outcome {
 
 /// Strip a `take` wrapper and rewrap the transport it covered.
 function untake(source: =ByteSource, milliseconds: Int): =ByteSource {
-  return match ioStream.releaseSource(source: source) {
+  return rewrap(released: ioStream.releaseSource(source: source), milliseconds: milliseconds)
+}
+
+function rewrap(released: =ReleasedSource, milliseconds: Int): =ByteSource {
+  return match released {
     ReleasedFile(=file) => ioStream.sourceFromFile(file: file),
     ReleasedStream(=stream) => streamSource(stream: stream, milliseconds: milliseconds),
     ReleasedTls(=session) => ioStream.sourceFromTls(session: session, timeoutMilliseconds: 1000),
@@ -1669,6 +1674,10 @@ function untake(source: =ByteSource, milliseconds: Int): =ByteSource {
       produce ioStream.sourceFromBytes(contents: bytes.empty)
     },
     ReleasedBytes(rest) => ioStream.sourceFromBytes(contents: rest),
+    ReleasedPrefixed(pending, =inner) => ioStream.unread(
+      source: rewrap(released: inner, milliseconds: milliseconds),
+      contents: pending,
+    ),
   }
 }
 
@@ -2041,11 +2050,12 @@ function limitsAndErrors(root: String): Outcome {
       maximumBytes: 500,
     ) {
       CopyFailed(=from, =to, copied, IoLimitExceeded(500)) => {
-        let _ = ioStream.closeSource(source: from)
+        let rest = ioStream.collect(from: from, chunkSize: 64, maximumBytes: 5000)
         produce match ioStream.finishBytesSink(sink: to) {
           Ok(collected) => all(outcomes: [
             expect(holds: copied == 500, label: "copy stopped at " + inspect(copied)),
             sameBytes(label: "copy limit keeps the bounded prefix", actual: collected, expected: bytes.slice(of: data, from: 0, to: 500)),
+            expectCollected(result: rest, expected: bytes.slice(of: data, from: 500, to: 1000), label: "copy limit leaves the rest unread"),
           ]),
           Err(error) => Fail(message: describe(error: error)),
         }
@@ -2142,6 +2152,176 @@ function limitsAndErrors(root: String): Outcome {
   return all(outcomes: [collectLimits, copyLimit, sinkLimit, invalidSink, invalidRead, timedOut, wrongSink])
 }
 
+// Review regressions: zeroed buffers, sticky limits, lossless copies
+
+function zeroed(length: Int): Bytes {
+  return bytes.slice(of: grow(value: bytes.fromIntList(of: [0]), length: length), from: 0, to: length)
+}
+
+function freshBufferIsZeroed(): Outcome {
+  // Dirty the heap first so a non-zeroing allocator would likely reuse it.
+  let _ = patterned(length: 65536)
+  return match ioBuffer.create(capacity: 4096) {
+    Err(error) => Fail(message: "create: " + error.message),
+    Ok(=buffer) => match ioBuffer.copyOut(buffer: buffer, length: 4096) {
+      CopiedOut(=after, contents) => {
+        ioBuffer.release(buffer: after)
+        produce sameBytes(label: "a fresh IoBuffer reads back as zeros", actual: contents, expected: zeroed(length: 4096))
+      },
+      CopyOutFailed(=after, error) => {
+        ioBuffer.release(buffer: after)
+        produce Fail(message: "copyOut: " + error.message)
+      },
+    },
+  }
+}
+
+type =LimitProbe = LimitProbe(source: =ByteSource, failures: List<String>, delivered: Int)
+
+function probeLimit(probe: =LimitProbe, expectExceeded: Bool): =LimitProbe {
+  let LimitProbe(=source, failures, delivered) = probe
+  return match ioStream.readChunk(source: source, maximumBytes: 64) {
+    SourceChunk(=next, contents) => LimitProbe(
+      source: next,
+      failures: if (expectExceeded) {
+        produce list.prepend(item: "exceeded limitSource yielded " + inspect(bytes.length(of: contents)) + " more bytes", onto: failures)
+      } else {
+        produce failures
+      },
+      delivered: plus(left: delivered, right: bytes.length(of: contents)),
+    ),
+    SourceEnd(=next) => LimitProbe(
+      source: next,
+      failures: list.prepend(item: "limitSource reported a false end", onto: failures),
+      delivered: delivered,
+    ),
+    SourceFailed(=next, IoLimitExceeded(100)) => LimitProbe(
+      source: next,
+      failures: if (expectExceeded) {
+        produce failures
+      } else {
+        produce list.prepend(item: "limitSource failed early", onto: failures)
+      },
+      delivered: delivered,
+    ),
+    SourceFailed(=next, error) => LimitProbe(
+      source: next,
+      failures: list.prepend(item: "limitSource: " + describe(error: error), onto: failures),
+      delivered: delivered,
+    ),
+  }
+}
+
+function stickyLimit(): Outcome {
+  let =start = LimitProbe(
+    source: ioStream.limitSource(source: ioStream.sourceFromBytes(contents: patterned(length: 1000)), maximumBytes: 100),
+    failures: [],
+    delivered: 0,
+  )
+  let =first = probeLimit(probe: start, expectExceeded: false)
+  let =overflow = probeLimit(probe: first, expectExceeded: true)
+  let =again = probeLimit(probe: overflow, expectExceeded: true)
+  let LimitProbe(=source, failures, delivered) = probeLimit(probe: again, expectExceeded: true)
+  let closed = closeOutcome(result: ioStream.closeSource(source: source), label: "close exceeded source")
+  return match verdict(failures: failures, summary: "") {
+    Fail(message) => Fail(message: message),
+    Pass(_) => all(outcomes: [
+      closed,
+      expect(holds: delivered == 64, label: "limitSource stays failed after IoLimitExceeded (delivered " + inspect(delivered) + ")"),
+    ]),
+  }
+}
+
+/// Copy `input` into a bounded in-memory sink and check what each side holds.
+function losslessCopy(
+  input: String,
+  sinkBytes: Int,
+  chunkSize: Int,
+  maximumBytes: Int,
+  expectedCopied: Int,
+  expectedLimit: Int,
+  label: String,
+): Outcome {
+  let contents = bytes.fromUtf8(of: input)
+  return match ioStream.sinkToBytes(maximumBytes: sinkBytes) {
+    Err(error) => Fail(message: describe(error: error)),
+    Ok(=sink) => match ioStream.copy(
+      from: ioStream.sourceFromBytes(contents: contents),
+      to: sink,
+      chunkSize: chunkSize,
+      maximumBytes: maximumBytes,
+    ) {
+      CopyFailed(=from, =to, copied, IoLimitExceeded(limit)) => {
+        let unread = ioStream.collect(from: from, chunkSize: 64, maximumBytes: 64)
+        produce match ioStream.finishBytesSink(sink: to) {
+          Err(error) => Fail(message: describe(error: error)),
+          Ok(written) => all(outcomes: [
+            expect(holds: copied == expectedCopied && limit == expectedLimit, label: label + ": copied " + inspect(copied) + ", limit " + inspect(limit)),
+            sameBytes(label: label + " sink", actual: written, expected: bytes.slice(of: contents, from: 0, to: copied)),
+            expectCollected(
+              result: unread,
+              expected: bytes.slice(of: contents, from: copied, to: bytes.length(of: contents)),
+              label: label + " unwritten bytes stay readable",
+            ),
+          ]),
+        }
+      },
+      CopyFailed(=from, =to, _, error) => {
+        let _ = ioStream.closeSource(source: from)
+        let _ = ioStream.closeSink(sink: to)
+        produce Fail(message: label + ": " + describe(error: error))
+      },
+      Copied(=from, =to, _) => {
+        let _ = ioStream.closeSource(source: from)
+        let _ = ioStream.closeSink(sink: to)
+        produce Fail(message: label + ": copy unexpectedly succeeded")
+      },
+    },
+  }
+}
+
+function unreadAndRelease(): Outcome {
+  let =prefixed = ioStream.unread(
+    source: ioStream.unread(source: ioStream.sourceFromBytes(contents: bytes.fromUtf8(of: "EF")), contents: bytes.fromUtf8(of: "CD")),
+    contents: bytes.fromUtf8(of: "AB"),
+  )
+  return match ioStream.readChunk(source: prefixed, maximumBytes: 3) {
+    SourceChunk(=next, first) => match ioStream.releaseSource(source: next) {
+      ReleasedBytes(rest) => all(outcomes: [
+        sameBytes(label: "unread bytes are read first", actual: first, expected: bytes.fromUtf8(of: "ABC")),
+        sameBytes(label: "releaseSource keeps unread bytes", actual: rest, expected: bytes.fromUtf8(of: "DEF")),
+      ]),
+      =other => all(outcomes: [rewrapClose(released: other), Fail(message: "unexpected released shape")]),
+    },
+    SourceEnd(=next) => {
+      let _ = ioStream.closeSource(source: next)
+      produce Fail(message: "unread source ended")
+    },
+    SourceFailed(=next, error) => {
+      let _ = ioStream.closeSource(source: next)
+      produce Fail(message: describe(error: error))
+    },
+  }
+}
+
+function rewrapClose(released: =ReleasedSource): Outcome {
+  return closeOutcome(
+    result: ioStream.closeSource(source: rewrap(released: released, milliseconds: 1000)),
+    label: "close",
+  )
+}
+
+function reviewRegressions(): Outcome {
+  return all(outcomes: [
+    freshBufferIsZeroed(),
+    stickyLimit(),
+    losslessCopy(input: "ABCDE", sinkBytes: 2, chunkSize: 64, maximumBytes: 100, expectedCopied: 0, expectedLimit: 2, label: "copy ABCDE into a 2-byte sink"),
+    losslessCopy(input: "ABCDEFGH", sinkBytes: 5, chunkSize: 3, maximumBytes: 100, expectedCopied: 3, expectedLimit: 5, label: "copy ABCDEFGH in 3-byte chunks into a 5-byte sink"),
+    losslessCopy(input: "ABCDE", sinkBytes: 10, chunkSize: 64, maximumBytes: 0, expectedCopied: 0, expectedLimit: 0, label: "copy with maximumBytes 0"),
+    unreadAndRelease(),
+  ])
+}
+
 // TLS sessions compose through the same API (type-checked; no live peer).
 
 /// Stream a response body to a TLS peer in bounded chunks, then close it.
@@ -2206,6 +2386,7 @@ function scenario(name: String): Outcome {
     "copy-bytes-file" => withScratch(label: name, scenario: copyBytesToFile),
     "fold-sources" => withScratch(label: name, scenario: foldSources),
     "limits-and-errors" => withScratch(label: name, scenario: limitsAndErrors),
+    "review-regressions" => reviewRegressions(),
     _ => Fail(message: "unknown scenario " + name),
   }
 }
@@ -2223,6 +2404,7 @@ let scenarios: List<String> = [
   "copy-bytes-file",
   "fold-sources",
   "limits-and-errors",
+  "review-regressions",
 ]
 
 
@@ -2303,6 +2485,13 @@ test "io_stream.foldChunks over File, Bytes and Pipe" {
   }
 }
 
+test "review regressions: zeroed buffer, sticky limit, lossless copy" {
+  return match scenario(name: "review-regressions") {
+    Pass(_) => true,
+    Fail(message) => panic(message),
+  }
+}
+
 test "io_stream limits and error paths" {
   return match scenario(name: "limits-and-errors") {
     Pass(_) => true,
@@ -2328,6 +2517,6 @@ function runAll(names: List<String>, failed: Int): Int {
 
 export function main(): Int {
   let failed = runAll(names: scenarios, failed: 0)
-  io.print(message: inspect(minus(left: 12, right: failed)) + "/12 streaming I/O scenarios passed")
+  io.print(message: inspect(minus(left: 13, right: failed)) + "/13 streaming I/O scenarios passed")
   return failed
 }

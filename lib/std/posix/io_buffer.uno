@@ -116,7 +116,7 @@ let maximumVectorEntries: Int = 64
 let maximumVectorBytes: Int = 1073741824
 
 /// Reusable scratch storage of a fixed capacity (1 byte through 64 MiB).
-/// Contents are only defined for the prefix produced by the latest read.
+/// It starts zero-filled; afterwards each read overwrites only its prefix.
 export type =IoBuffer = IoBuffer(
   private storage: =Storage,
   private reservation: =Reservation,
@@ -172,11 +172,20 @@ export function create(capacity: Int): Result<=IoBuffer, SystemError> {
         message: "out of memory allocating reusable I/O buffer",
       ))
     },
-    PresentStorage(=present) => Ok(IoBuffer(
-      storage: present,
-      reservation: reservation,
-      capacity: capacity,
-    )),
+    PresentStorage(=present) => {
+      // Zero once so copyOut or writeBuffer before any read can never expose
+      // stale heap contents; reuse across reads keeps this a one-time cost.
+      hostFill(
+        destination: *present,
+        value: FillByte(value: 0),
+        length: HostSize(value: capacity),
+      )
+      produce Ok(IoBuffer(
+        storage: present,
+        reservation: reservation,
+        capacity: capacity,
+      ))
+    },
   }
 }
 

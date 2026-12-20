@@ -51,11 +51,15 @@ import {
   TlsWritten,
   TlsWriteFailed,
 } from "posix:tls"
+import "posix:clock" as clock
 import "posix:net" as net
 import { type =Reactor } from "posix:net"
 import { type SystemError } from "posix:system"
 
 let maximumChunkBytes: Int = 67108864
+
+/// `posix:tls.read` rejects larger requests by abandoning the session.
+let maximumTlsReadBytes: Int = 16777216
 
 export type StreamIoError =
   | IoSystemFailure(error: SystemError)
@@ -84,6 +88,10 @@ export type =ByteSource =
       private remaining: Int,
       private maximumBytes: Int,
     )
+  /// A `limitSource` that already overflowed; every later read fails again.
+  | ExceededSource(private inner: =ByteSource, private maximumBytes: Int)
+  /// Bytes returned to the front of a source (by `unread` or a failed copy).
+  | PrefixedSource(private prefix: Bytes, private inner: =ByteSource)
 
 export type =ByteSink =
   | FileSink(private file: =WriteFile)
@@ -102,7 +110,9 @@ export type =SourceReadStep =
   | SourceFailed(source: =ByteSource, error: StreamIoError)
 
 /// `writeChunk` writes the whole chunk or fails; `bytesWritten` is the
-/// prefix of the failed chunk that did reach the transport.
+/// prefix of the failed chunk that did reach the transport. A TLS sink always
+/// reports 0 on failure because `posix:tls.write` does not report partial
+/// progress across its internal records.
 export type =SinkWriteStep =
   | SinkWritten(sink: =ByteSink)
   | SinkFailed(sink: =ByteSink, bytesWritten: Int, error: StreamIoError)
@@ -127,6 +137,8 @@ export type =ReleasedSource =
   | ReleasedTls(session: =TlsStream)
   | ReleasedTlsReactor(reactor: =Reactor)
   | ReleasedBytes(remaining: Bytes)
+  /// Unread bytes that precede everything still in `source`.
+  | ReleasedPrefixed(pending: Bytes, source: =ReleasedSource)
 
 /// The transport inside a sink, handed back without closing it.
 export type =ReleasedSink =
@@ -214,10 +226,15 @@ export function readChunk(source: =ByteSource, maximumBytes: Int): =SourceReadSt
       stream: owned,
       timeout: timeout,
       maximumBytes: maximumBytes,
+      deadline: None,
     ),
     TlsSource(=session, milliseconds) => match tls.read(
       stream: session,
-      maximumBytes: maximumBytes,
+      maximumBytes: if (maximumBytes > maximumTlsReadBytes) {
+        produce maximumTlsReadBytes
+      } else {
+        produce maximumBytes
+      },
       timeoutMilliseconds: milliseconds,
     ) {
       TlsData(=next, contents) => SourceChunk(
@@ -263,6 +280,68 @@ export function readChunk(source: =ByteSource, maximumBytes: Int): =SourceReadSt
       limit: limit,
       maximumBytes: maximumBytes,
     ),
+    ExceededSource(=inner, limit) => SourceFailed(
+      source: ExceededSource(inner: inner, maximumBytes: limit),
+      error: IoLimitExceeded(maximumBytes: limit),
+    ),
+    PrefixedSource(prefix, =inner) => {
+      let length = bytes.length(of: prefix)
+      produce if (length == 0) {
+        produce readChunk(source: inner, maximumBytes: maximumBytes)
+      } else if (maximumBytes >= length) {
+        produce SourceChunk(source: inner, bytes: prefix)
+      } else {
+        produce SourceChunk(
+          source: PrefixedSource(
+            prefix: bytes.slice(of: prefix, from: maximumBytes, to: length),
+            inner: inner,
+          ),
+          bytes: bytes.slice(of: prefix, from: 0, to: maximumBytes),
+        )
+      }
+    },
+  }
+}
+
+/// Return `contents` to the front of `source`: the next reads yield them
+/// before anything else. Useful for parsers that read past a boundary.
+export function unread(source: =ByteSource, contents: Bytes): =ByteSource {
+  if (bytes.length(of: contents) == 0) {
+    return source
+  }
+  return match source {
+    PrefixedSource(prefix, =inner) => PrefixedSource(
+      prefix: bytes.concat(left: contents, right: prefix),
+      inner: inner,
+    ),
+    =other => PrefixedSource(prefix: contents, inner: other),
+  }
+}
+
+type Wait =
+  | WaitFor(timeout: WaitTimeout, deadline: Int)
+  | WaitExpired
+  | WaitClockFailed(error: SystemError)
+
+/// One monotonic deadline per chunk: the first wait gets the full timeout and
+/// later wakeups only what is left, so spurious readiness cannot extend it.
+function nextWait(timeout: WaitTimeout, deadline: Option<Int>): Wait {
+  return match clock.monotonicMilliseconds(unused: 0) {
+    Err(error) => WaitClockFailed(error: error),
+    Ok(now) => match deadline {
+      None => WaitFor(
+        timeout: timeout,
+        deadline: exactSum(left: now, right: streams.timeoutMilliseconds(timeout: timeout)),
+      ),
+      Some(end) => if (now >= end) {
+        produce WaitExpired
+      } else {
+        produce match streams.waitTimeout(milliseconds: exactDifference(left: end, right: now)) {
+          Ok(left) => WaitFor(timeout: left, deadline: end),
+          Err(error) => WaitClockFailed(error: error),
+        }
+      },
+    },
   }
 }
 
@@ -270,6 +349,7 @@ function readStream(
   stream: =ReadStream,
   timeout: WaitTimeout,
   maximumBytes: Int,
+  deadline: Option<Int>,
 ): =SourceReadStep {
   return match streams.read(stream: stream, maximumBytes: maximumBytes) {
     StreamData(=next, contents) => SourceChunk(
@@ -281,20 +361,31 @@ function readStream(
       source: StreamSource(stream: next, timeout: timeout),
       error: IoSystemFailure(error: error),
     ),
-    StreamReadWouldBlock(=next) => match streams.waitReadable(stream: next, timeout: timeout) {
-      ReadStreamReady(=ready) => readStream(
-        stream: ready,
-        timeout: timeout,
-        maximumBytes: maximumBytes,
-      ),
-      ReadStreamWaitTimedOut(=waited) => SourceFailed(
-        source: StreamSource(stream: waited, timeout: timeout),
+    StreamReadWouldBlock(=next) => match nextWait(timeout: timeout, deadline: deadline) {
+      WaitExpired => SourceFailed(
+        source: StreamSource(stream: next, timeout: timeout),
         error: IoTimedOut(operation: "io_stream.readChunk"),
       ),
-      ReadStreamWaitFailed(=waited, error) => SourceFailed(
-        source: StreamSource(stream: waited, timeout: timeout),
+      WaitClockFailed(error) => SourceFailed(
+        source: StreamSource(stream: next, timeout: timeout),
         error: IoSystemFailure(error: error),
       ),
+      WaitFor(left, end) => match streams.waitReadable(stream: next, timeout: left) {
+        ReadStreamReady(=ready) => readStream(
+          stream: ready,
+          timeout: timeout,
+          maximumBytes: maximumBytes,
+          deadline: Some(end),
+        ),
+        ReadStreamWaitTimedOut(=waited) => SourceFailed(
+          source: StreamSource(stream: waited, timeout: timeout),
+          error: IoTimedOut(operation: "io_stream.readChunk"),
+        ),
+        ReadStreamWaitFailed(=waited, error) => SourceFailed(
+          source: StreamSource(stream: waited, timeout: timeout),
+          error: IoSystemFailure(error: error),
+        ),
+      },
     },
   }
 }
@@ -346,7 +437,7 @@ function readLimited(
       let length = bytes.length(of: contents)
       produce if (length > remaining) {
         produce SourceFailed(
-          source: LimitSource(inner: next, remaining: remaining, maximumBytes: limit),
+          source: ExceededSource(inner: next, maximumBytes: limit),
           error: IoLimitExceeded(maximumBytes: limit),
         )
       } else {
@@ -387,6 +478,7 @@ export function writeChunk(sink: =ByteSink, chunk: Bytes): =SinkWriteStep {
       timeout: timeout,
       chunk: chunk,
       offset: 0,
+      deadline: None,
     ),
     TlsSink(=session, milliseconds) => if (bytes.length(of: chunk) == 0) {
       produce SinkWritten(sink: TlsSink(session: session, timeoutMilliseconds: milliseconds))
@@ -439,6 +531,7 @@ function writeStream(
   timeout: WaitTimeout,
   chunk: Bytes,
   offset: Int,
+  deadline: Option<Int>,
 ): =SinkWriteStep {
   let length = bytes.length(of: chunk)
   if (offset >= length) {
@@ -450,34 +543,56 @@ function writeStream(
     produce bytes.slice(of: chunk, from: offset, to: length)
   }
   return match streams.write(stream: stream, contents: pending) {
-    StreamWriteProgress(=next, count) => writeStream(
-      stream: next,
-      timeout: timeout,
-      chunk: chunk,
-      offset: exactSum(left: offset, right: count),
-    ),
+    StreamWriteProgress(=next, count) => if (count <= 0) {
+      produce SinkFailed(
+        sink: StreamSink(stream: next, timeout: timeout),
+        bytesWritten: offset,
+        error: IoTransportFailed(message: "stream write made no progress"),
+      )
+    } else {
+      produce writeStream(
+        stream: next,
+        timeout: timeout,
+        chunk: chunk,
+        offset: exactSum(left: offset, right: count),
+        deadline: deadline,
+      )
+    },
     StreamWriteFailed(=next, error) => SinkFailed(
       sink: StreamSink(stream: next, timeout: timeout),
       bytesWritten: offset,
       error: IoSystemFailure(error: error),
     ),
-    StreamWriteWouldBlock(=next) => match streams.waitWritable(stream: next, timeout: timeout) {
-      WriteStreamReady(=ready) => writeStream(
-        stream: ready,
-        timeout: timeout,
-        chunk: chunk,
-        offset: offset,
-      ),
-      WriteStreamWaitTimedOut(=waited) => SinkFailed(
-        sink: StreamSink(stream: waited, timeout: timeout),
+    StreamWriteWouldBlock(=next) => match nextWait(timeout: timeout, deadline: deadline) {
+      WaitExpired => SinkFailed(
+        sink: StreamSink(stream: next, timeout: timeout),
         bytesWritten: offset,
         error: IoTimedOut(operation: "io_stream.writeChunk"),
       ),
-      WriteStreamWaitFailed(=waited, error) => SinkFailed(
-        sink: StreamSink(stream: waited, timeout: timeout),
+      WaitClockFailed(error) => SinkFailed(
+        sink: StreamSink(stream: next, timeout: timeout),
         bytesWritten: offset,
         error: IoSystemFailure(error: error),
       ),
+      WaitFor(left, end) => match streams.waitWritable(stream: next, timeout: left) {
+        WriteStreamReady(=ready) => writeStream(
+          stream: ready,
+          timeout: timeout,
+          chunk: chunk,
+          offset: offset,
+          deadline: Some(end),
+        ),
+        WriteStreamWaitTimedOut(=waited) => SinkFailed(
+          sink: StreamSink(stream: waited, timeout: timeout),
+          bytesWritten: offset,
+          error: IoTimedOut(operation: "io_stream.writeChunk"),
+        ),
+        WriteStreamWaitFailed(=waited, error) => SinkFailed(
+          sink: StreamSink(stream: waited, timeout: timeout),
+          bytesWritten: offset,
+          error: IoSystemFailure(error: error),
+        ),
+      },
     },
   }
 }
@@ -485,7 +600,8 @@ function writeStream(
 /// Stream bounded chunks from any source to any sink, holding one chunk at a
 /// time. If the source holds more than `maximumBytes`, exactly the first
 /// `maximumBytes` are written and the copy fails with `IoLimitExceeded`.
-/// `chunkSize` is 1 through 64 MiB.
+/// No byte is lost on failure: whatever was read but not written is returned
+/// to the front of `from`. `chunkSize` is 1 through 64 MiB.
 export function copy(
   from: =ByteSource,
   to: =ByteSink,
@@ -530,44 +646,64 @@ function copyFrom(
       bytesCopied: copied,
       error: error,
     ),
-    SourceChunk(=source, contents) => if (bytes.length(of: contents) > remaining) {
-      produce match writeChunk(sink: to, chunk: bytes.slice(of: contents, from: 0, to: remaining)) {
-        SinkWritten(=sink) => CopyFailed(
-          from: source,
-          to: sink,
-          bytesCopied: maximumBytes,
+    SourceChunk(=source, contents) => {
+      let length = bytes.length(of: contents)
+      let allowed = if (length > remaining) { produce remaining } else { produce length }
+      // Every byte that does not reach the sink goes back onto the source.
+      produce if (allowed == 0) {
+        produce CopyFailed(
+          from: unread(source: source, contents: contents),
+          to: to,
+          bytesCopied: copied,
           error: IoLimitExceeded(maximumBytes: maximumBytes),
-        ),
-        SinkFailed(=sink, written, error) => CopyFailed(
-          from: source,
-          to: sink,
-          bytesCopied: exactSum(left: copied, right: written),
-          error: error,
-        ),
-      }
-    } else {
-      produce match writeChunk(sink: to, chunk: contents) {
-        SinkWritten(=sink) => copyFrom(
-          from: source,
-          to: sink,
-          chunkSize: chunkSize,
-          maximumBytes: maximumBytes,
-          copied: exactSum(left: copied, right: bytes.length(of: contents)),
-        ),
-        SinkFailed(=sink, written, error) => CopyFailed(
-          from: source,
-          to: sink,
-          bytesCopied: exactSum(left: copied, right: written),
-          error: error,
-        ),
+        )
+      } else {
+        produce match writeChunk(
+          sink: to,
+          chunk: if (allowed == length) {
+            produce contents
+          } else {
+            produce bytes.slice(of: contents, from: 0, to: allowed)
+          },
+        ) {
+          SinkWritten(=sink) => if (allowed < length) {
+            produce CopyFailed(
+              from: unread(
+                source: source,
+                contents: bytes.slice(of: contents, from: allowed, to: length),
+              ),
+              to: sink,
+              bytesCopied: exactSum(left: copied, right: allowed),
+              error: IoLimitExceeded(maximumBytes: maximumBytes),
+            )
+          } else {
+            produce copyFrom(
+              from: source,
+              to: sink,
+              chunkSize: chunkSize,
+              maximumBytes: maximumBytes,
+              copied: exactSum(left: copied, right: length),
+            )
+          },
+          SinkFailed(=sink, written, error) => CopyFailed(
+            from: unread(
+              source: source,
+              contents: bytes.slice(of: contents, from: written, to: length),
+            ),
+            to: sink,
+            bytesCopied: exactSum(left: copied, right: written),
+            error: error,
+          ),
+        }
       }
     },
   }
 }
 
 /// Feed every chunk of `from` to `step` in order, holding one chunk at a
-/// time. A step error stops the fold with `IoStepFailed`; more than
-/// `maximumBytes` in total stops it with `IoLimitExceeded`.
+/// time. A step error stops the fold with `IoStepFailed` (that chunk is
+/// consumed); more than `maximumBytes` in total stops it with
+/// `IoLimitExceeded`, leaving the rejected chunk unread on the source.
 export function foldChunks<S>(
   from: =ByteSource,
   initial: S,
@@ -611,7 +747,7 @@ function foldFrom<S>(
     SourceFailed(=source, error) => FoldFailed(from: source, bytesRead: consumed, error: error),
     SourceChunk(=source, contents) => if (bytes.length(of: contents) > remaining) {
       produce FoldFailed(
-        from: source,
+        from: unread(source: source, contents: contents),
         bytesRead: consumed,
         error: IoLimitExceeded(maximumBytes: maximumBytes),
       )
@@ -664,7 +800,11 @@ export function collect(
 /// Close the wrapped transport. A TLS source sends close_notify and closes
 /// its reactor; use `releaseSource` to keep a shared reactor instead.
 export function closeSource(source: =ByteSource): Result<IoClosed, StreamIoError> {
-  return match releaseSource(source: source) {
+  return closeReleased(released: releaseSource(source: source))
+}
+
+function closeReleased(released: =ReleasedSource): Result<IoClosed, StreamIoError> {
+  return match released {
     ReleasedFile(=file) => match fs.close(file: file) {
       Ok(_) => Ok(IoClosed),
       Err(error) => Err(IoSystemFailure(error: error)),
@@ -676,6 +816,7 @@ export function closeSource(source: =ByteSource): Result<IoClosed, StreamIoError
     },
     ReleasedTlsReactor(=reactor) => closeReactor(reactor: reactor),
     ReleasedBytes(_) => Ok(IoClosed),
+    ReleasedPrefixed(_, =inner) => closeReleased(released: inner),
   }
 }
 
@@ -710,7 +851,9 @@ export function finishBytesSink(sink: =ByteSink): Result<Bytes, StreamIoError> {
 }
 
 /// Hand back the innermost transport without closing it. `take` and
-/// `limitSource` wrappers are removed; a bytes source returns its unread rest.
+/// `limitSource` wrappers are removed; a bytes source returns its unread rest,
+/// and bytes returned by `unread` or a failed copy come back as
+/// `ReleasedPrefixed` so none are lost.
 export function releaseSource(source: =ByteSource): =ReleasedSource {
   return match source {
     FileSource(=file) => ReleasedFile(file: file),
@@ -722,6 +865,15 @@ export function releaseSource(source: =ByteSource): =ReleasedSource {
     ),
     TakeSource(=inner, _) => releaseSource(source: inner),
     LimitSource(=inner, _, _) => releaseSource(source: inner),
+    ExceededSource(=inner, _) => releaseSource(source: inner),
+    PrefixedSource(prefix, =inner) => match releaseSource(source: inner) {
+      ReleasedBytes(rest) => ReleasedBytes(remaining: bytes.concat(left: prefix, right: rest)),
+      ReleasedPrefixed(pending, =deeper) => ReleasedPrefixed(
+        pending: bytes.concat(left: prefix, right: pending),
+        source: deeper,
+      ),
+      =other => ReleasedPrefixed(pending: prefix, source: other),
+    },
   }
 }
 

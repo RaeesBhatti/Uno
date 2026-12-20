@@ -878,6 +878,13 @@ function closePipeAfterFailure(
   })
 }
 
+/// The milliseconds a validated timeout waits, so callers can spread one
+/// budget across several waits.
+export function timeoutMilliseconds(timeout: WaitTimeout): Int {
+  let WaitTimeout(milliseconds) = timeout
+  return milliseconds
+}
+
 /// A timeout from immediate polling through 24 hours.
 export function waitTimeout(milliseconds: Int): Result<WaitTimeout, SystemError> {
   return if (milliseconds < 0 || milliseconds > 86400000) {
