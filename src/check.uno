@@ -2474,14 +2474,18 @@ function lowerTemplateHoles(holes: List<TemplateInterpolation>, tenv: TypeEnv): 
     [TemplateInterpolation(hole, following), ...rest] => {
       let holeTy = synthExpr(e: hole, tenv: tenv)
       let lowered = lowerCodegenExpr(e: hole, tenv: tenv)
-      let converted = match lookupUnaryProtocol(method: "toString", subject: holeTy, tenv: tenv) {
-        TFun(params: _, ret: TStr) => ECall(callee: unaryProtocolCallee(
-            method: "toString",
-            subject: holeTy,
-            span: exprSpan(e: hole),
-            tenv: tenv,
-          ), args: [LabeledValue(label: Some("of"), value: lowered)], span: exprSpan(e: hole)),
-        _ => lowered,
+      let converted = if (unaryProtocolSubject(name: "toString", subject: holeTy, tenv: tenv) == Yes) {
+        produce match lookupUnaryProtocol(method: "toString", subject: holeTy, tenv: tenv) {
+          TFun(params: _, ret: TStr) => ECall(callee: unaryProtocolCallee(
+              method: "toString",
+              subject: holeTy,
+              span: exprSpan(e: hole),
+              tenv: tenv,
+            ), args: [LabeledValue(label: Some("of"), value: lowered)], span: exprSpan(e: hole)),
+          _ => lowered,
+        }
+      } else {
+        produce lowered
       }
       produce list.prepend(
         item: TemplateInterpolation(value: converted, followingText: following),
@@ -2549,14 +2553,18 @@ function unaryProtocolSubject(name: String, subject: Ty, tenv: TypeEnv): Pred {
 function lowerTruthiness(e: Expr, tenv: TypeEnv): Expr {
   let found = synthExpr(e: e, tenv: tenv)
   let lowered = lowerCodegenExpr(e: e, tenv: tenv)
-  return match lookupUnaryProtocol(method: "toBool", subject: found, tenv: tenv) {
-    TFun(params: _, ret: TBool) => ECall(callee: unaryProtocolCallee(
-        method: "toBool",
-        subject: found,
-        span: exprSpan(e: e),
-        tenv: tenv,
-      ), args: [LabeledValue(label: Some("of"), value: lowered)], span: exprSpan(e: e)),
-    _ => lowered,
+  return if (unaryProtocolSubject(name: "toBool", subject: found, tenv: tenv) == Yes) {
+    produce match lookupUnaryProtocol(method: "toBool", subject: found, tenv: tenv) {
+      TFun(params: _, ret: TBool) => ECall(callee: unaryProtocolCallee(
+          method: "toBool",
+          subject: found,
+          span: exprSpan(e: e),
+          tenv: tenv,
+        ), args: [LabeledValue(label: Some("of"), value: lowered)], span: exprSpan(e: e)),
+      _ => lowered,
+    }
+  } else {
+    produce lowered
   }
 }
 
