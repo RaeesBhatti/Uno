@@ -1,4 +1,4 @@
-// posix:postgres — linear PostgreSQL v3 client over posix:socket.
+// posix:postgres — linear PostgreSQL v3 client over posix:socket or posix:tls.
 // Framing and authentication are Uno code. The native boundary remains TCP,
 // bounded waiting, bytes, and portable cryptographic kernels.
 
@@ -54,6 +54,18 @@ import {
   SocketConnectFailed,
   SocketDetached,
 } from "posix:socket"
+import "posix:tls" as tls
+import {
+  type =TlsStream,
+  type TlsError,
+  ClientConnected,
+  ClientConnectFailed,
+  TlsData,
+  TlsEnd,
+  TlsReadFailed,
+  TlsWritten,
+  TlsWriteFailed,
+} from "posix:tls"
 import "posix:net" as net
 import {
   type =Reactor,
@@ -72,6 +84,11 @@ export type PostgresError =
   | Server(fields: List<ErrorField>)
   | Cryptography(message: String)
   | ConnectionClosed
+  /// TLS setup, verification, or record-layer failure (`connectTls` only).
+  | Tls(error: TlsError)
+  /// The server answered SSLRequest with 'N'. `connectTls` never falls back
+  /// to plaintext.
+  | TlsRefused
 
 /// Validated connection settings. Password and timeout are mandatory; there
 /// are no environment-derived or silent defaults.
@@ -86,6 +103,11 @@ export type Config = Config(
 
 export type ConfigError = ConfigError(message: String)
 
+/// TLS policy for `connectTls`: the server certificate must chain to
+/// `caBundlePath` (a PEM bundle) or, when absent, the system roots, and must
+/// name the configured host.
+export type TlsConfig = TlsConfig(private caBundlePath: Option<String>)
+
 export type Row = Row(cells: List<Option<Bytes>>)
 
 export type QueryResult = QueryResult(
@@ -96,7 +118,7 @@ export type QueryResult = QueryResult(
 )
 
 export type =Client = Client(
-  private socket: =Socket,
+  private link: =Link,
   private buffer: Bytes,
   private transactionStatus: TransactionStatus,
 )
@@ -181,11 +203,22 @@ export type =SharedPoolCloseStep =
   | SharedPoolCloseFailed(reactor: =Reactor, error: PostgresError)
 
 type =MessageStep =
-  | MessageReceived(socket: =Socket, message: BackendMessage, rest: Bytes)
+  | MessageReceived(link: =Link, message: BackendMessage, rest: Bytes)
   | MessageFailed(error: PostgresError)
 
+/// The byte stream under one PostgreSQL session. Protocol code is written
+/// once against this transport.
+type =Link =
+  | Plain(socket: =Socket)
+  | Encrypted(stream: =TlsStream, timeoutMilliseconds: Int)
+
+type =ChunkStep =
+  | Chunk(link: =Link, bytes: Bytes)
+  | ChunkEnd(link: =Link)
+  | ChunkFailed(error: PostgresError)
+
 type =SendStep =
-  | Sent(socket: =Socket)
+  | Sent(link: =Link)
   | SendFailed(error: PostgresError)
 
 type ScramState = ScramState(
@@ -242,9 +275,20 @@ export function config(
   ))
 }
 
-/// TCP connect, startup, SCRAM/cleartext authentication, and startup drain.
-/// TLS policy will be layered through posix:tls; plaintext is explicit here
-/// rather than silently pretending the connection is encrypted.
+export function tlsConfig(caBundlePath: Option<String>): Result<TlsConfig, ConfigError> {
+  return match caBundlePath {
+    None => Ok(TlsConfig(caBundlePath: None)),
+    Some(path) => if (string.length(of: path) == 0
+      || string.contains(of: path, substring: string.fromCodePoint(of: 0))) {
+      produce Err(ConfigError(message: "PostgreSQL TLS CA bundle path must be non-empty and NUL-free"))
+    } else {
+      produce Ok(TlsConfig(caBundlePath: Some(path)))
+    },
+  }
+}
+
+/// TCP connect, startup, SCRAM/cleartext authentication, and startup drain
+/// over plaintext. Use `connectTls` for an encrypted, verified session.
 export async function connect(
   configuration: Config,
 ): AsyncResult<=Client, PostgresError> {
@@ -262,20 +306,98 @@ export async function connect(
     timeoutMilliseconds: timeoutMilliseconds,
   ) {
     Err(error) => Err(Transport(error: error)),
-    Ok(=connected) => match wire.startup(user: user, database: database) {
-      Err(error) => {
-        let _ = tcp.close(socket: connected)
-        produce Err(Protocol(message: error.message))
+    Ok(=connected) => await startSession(
+      link: Plain(socket: connected),
+      user: user,
+      password: password,
+      database: database,
+    ),
+  }
+}
+
+/// TCP connect, PostgreSQL SSLRequest, then a TLS 1.2+ session verified
+/// against the configured host (DNS name or IP literal) before startup and
+/// authentication. A server that declines TLS is an error (`TlsRefused`);
+/// there is never a plaintext fallback.
+export async function connectTls(
+  configuration: Config,
+  tlsConfiguration: TlsConfig,
+): AsyncResult<=Client, PostgresError> {
+  let Config(
+    host: host,
+    port: port,
+    user: user,
+    password: password,
+    database: database,
+    timeoutMilliseconds: timeoutMilliseconds,
+  ) = configuration
+  let TlsConfig(caBundlePath: caBundlePath) = tlsConfiguration
+  return match tls.clientConfig(serverName: host, caBundlePath: caBundlePath) {
+    Err(error) => Err(Tls(error: error)),
+    Ok(clientConfig) => match tcp.connect(
+      host: host,
+      port: port,
+      timeoutMilliseconds: timeoutMilliseconds,
+    ) {
+      Err(error) => Err(Transport(error: error)),
+      Ok(=connected) => match tcp.write(socket: connected, contents: wire.sslRequest()) {
+        SocketWriteFailed(error) => Err(Transport(error: error)),
+        // Read exactly one byte: anything the server sends after 'S' must
+        // arrive inside TLS, never as injected plaintext.
+        SocketWritten(=requested) => match tcp.read(socket: requested, maximumBytes: 1) {
+          SocketReadFailed(error) => Err(Transport(error: error)),
+          SocketEnd(=ended) => {
+            let _ = tcp.close(socket: ended)
+            produce Err(ConnectionClosed)
+          },
+          SocketData(=answered, reply) => match bytes.toIntList(of: reply) {
+            [83] => match tls.connectClient(
+              socket: answered,
+              config: clientConfig,
+              timeoutMilliseconds: timeoutMilliseconds,
+            ) {
+              ClientConnectFailed(error) => Err(Tls(error: error)),
+              ClientConnected(=stream) => await startSession(
+                link: Encrypted(stream: stream, timeoutMilliseconds: timeoutMilliseconds),
+                user: user,
+                password: password,
+                database: database,
+              ),
+            },
+            [78] => {
+              let _ = tcp.close(socket: answered)
+              produce Err(TlsRefused)
+            },
+            _ => {
+              let _ = tcp.close(socket: answered)
+              produce Err(Protocol(message: "unexpected PostgreSQL SSLRequest response"))
+            },
+          },
+        },
       },
-      Ok(startup) => match send(socket: connected, contents: startup) {
-        SendFailed(error) => Err(error),
-        Sent(=afterStartup) => await authenticate(
-          socket: afterStartup,
-          buffer: bytes.empty,
-          user: user,
-          password: password,
-        ),
-      },
+    },
+  }
+}
+
+async function startSession(
+  link: =Link,
+  user: String,
+  password: String,
+  database: String,
+): AsyncResult<=Client, PostgresError> {
+  return match wire.startup(user: user, database: database) {
+    Err(error) => {
+      let _ = closeLink(link: link)
+      produce Err(Protocol(message: error.message))
+    },
+    Ok(startup) => match send(link: link, contents: startup) {
+      SendFailed(error) => Err(error),
+      Sent(=afterStartup) => await authenticate(
+        link: afterStartup,
+        buffer: bytes.empty,
+        user: user,
+        password: password,
+      ),
     },
   }
 }
@@ -304,35 +426,37 @@ async function connectShared(
       let _ = net.close(reactor: remaining)
       produce Err(Transport(error: error))
     },
-    SocketConnected(=connected) => match wire.startup(user: user, database: database) {
-      Err(error) => {
-        let _ = tcp.close(socket: connected)
-        produce Err(Protocol(message: error.message))
-      },
-      Ok(startup) => match send(socket: connected, contents: startup) {
-        SendFailed(error) => Err(error),
-        Sent(=afterStartup) => await authenticate(
-          socket: afterStartup,
-          buffer: bytes.empty,
-          user: user,
-          password: password,
-        ),
-      },
-    },
+    SocketConnected(=connected) => await startSession(
+      link: Plain(socket: connected),
+      user: user,
+      password: password,
+      database: database,
+    ),
   }
 }
 
 function detachShared(client: =Client): =SharedPoolOpenStep {
-  let Client(socket: =connected, buffer: buffer, transactionStatus: status) = client
-  let =detached = tcp.detach(socket: connected)
-  let SocketDetached(reactor: =reactor, handle: handle) = detached
-  return SharedPoolOpened(
-    reactor: reactor,
-    pool: SharedPool(
-      idle: [SharedSession(socket: handle, buffer: buffer, transactionStatus: status)],
-      active: None,
-    ),
-  )
+  let Client(link: =connected, buffer: buffer, transactionStatus: status) = client
+  return match connected {
+    Plain(=socket) => {
+      let SocketDetached(reactor: =reactor, handle: handle) = tcp.detach(socket: socket)
+      produce SharedPoolOpened(
+        reactor: reactor,
+        pool: SharedPool(
+          idle: [SharedSession(socket: handle, buffer: buffer, transactionStatus: status)],
+          active: None,
+        ),
+      )
+    },
+    // connectShared only establishes plaintext sessions; a TLS session owns
+    // its engine and cannot be detached onto a shared reactor.
+    Encrypted(=stream, _) => {
+      let _ = tls.close(stream: stream)
+      produce SharedPoolOpenFailed(error: Protocol(
+        message: "TLS sessions cannot join a shared PostgreSQL pool",
+      ))
+    },
+  }
 }
 
 /// Create the first nonblocking pool session on an existing reactor. Pool
@@ -355,23 +479,23 @@ export function query(
   parameters: List<Parameter>,
 ): =QueryStep {
   let Client(
-    socket: =connected,
+    link: =connected,
     buffer: buffer,
     transactionStatus: status,
   ) = client
   return match wire.query(sql: sql, parameters: parameters) {
     Err(error) => QueryInvalid(
       client: Client(
-        socket: connected,
+        link: connected,
         buffer: buffer,
         transactionStatus: status,
       ),
       error: Protocol(message: error.message),
     ),
-    Ok(request) => match send(socket: connected, contents: request) {
+    Ok(request) => match send(link: connected, contents: request) {
       SendFailed(error) => QueryConnectionLost(error: error),
       Sent(=afterWrite) => collectQuery(
-        socket: afterWrite,
+        link: afterWrite,
         buffer: buffer,
         fields: [],
         rows: [],
@@ -990,46 +1114,43 @@ function closeSharedSessions(
 }
 
 export function close(client: =Client): Result<ClientClosed, PostgresError> {
-  let Client(socket: =connected, buffer: _, transactionStatus: _) = client
+  let Client(link: =connected, buffer: _, transactionStatus: _) = client
   return match wire.terminate(unused: 0) {
     Err(error) => {
-      let _ = tcp.close(socket: connected)
+      let _ = closeLink(link: connected)
       produce Err(Protocol(message: error.message))
     },
-    Ok(message) => match send(socket: connected, contents: message) {
+    Ok(message) => match send(link: connected, contents: message) {
       SendFailed(error) => Err(error),
-      Sent(=afterWrite) => match tcp.close(socket: afterWrite) {
-        Ok(_) => Ok(ClientClosed),
-        Err(error) => Err(Transport(error: error)),
-      },
+      Sent(=afterWrite) => closeLink(link: afterWrite),
     },
   }
 }
 
 async function authenticate(
-  socket: =Socket,
+  link: =Link,
   buffer: Bytes,
   user: String,
   password: String,
 ): AsyncResult<=Client, PostgresError> {
-  return match receive(socket: socket, buffer: buffer) {
+  return match receive(link: link, buffer: buffer) {
     MessageFailed(error) => Err(error),
     MessageReceived(=next, message, rest) => match message {
       AuthenticationRequest(authentication: AuthenticationOk) => await drainStartup(
-        socket: next,
+        link: next,
         buffer: rest,
       ),
       AuthenticationRequest(authentication: CleartextPassword) => match wire.cleartextPassword(
         password: password,
       ) {
         Err(error) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
           produce Err(Protocol(message: error.message))
         },
-        Ok(response) => match send(socket: next, contents: response) {
+        Ok(response) => match send(link: next, contents: response) {
           SendFailed(error) => Err(error),
           Sent(=afterPassword) => await authenticate(
-            socket: afterPassword,
+            link: afterPassword,
             buffer: rest,
             user: user,
             password: password,
@@ -1041,21 +1162,21 @@ async function authenticate(
         expected: "SCRAM-SHA-256",
       ) == 1) {
         produce await beginScram(
-          socket: next,
+          link: next,
           buffer: rest,
           user: user,
           password: password,
         )
       } else {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Authentication(message: "server does not offer SCRAM-SHA-256"))
       },
       ErrorResponse(fields) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Server(fields: fields))
       },
       _ => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Protocol(message: "unexpected PostgreSQL startup message"))
       },
     },
@@ -1063,14 +1184,14 @@ async function authenticate(
 }
 
 async function beginScram(
-  socket: =Socket,
+  link: =Link,
   buffer: Bytes,
   user: String,
   password: String,
 ): AsyncResult<=Client, PostgresError> {
   return match crypto.randomBytes(count: 18) {
     Err(CryptoError(message)) => {
-      let _ = tcp.close(socket: socket)
+      let _ = closeLink(link: link)
       produce Err(Cryptography(message: message))
     },
     Ok(random) => {
@@ -1082,13 +1203,13 @@ async function beginScram(
         clientFirst: first,
       ) {
         Err(error) => {
-      let _ = tcp.close(socket: socket)
+      let _ = closeLink(link: link)
           produce Err(Protocol(message: error.message))
         },
-        Ok(response) => match send(socket: socket, contents: response) {
+        Ok(response) => match send(link: link, contents: response) {
           SendFailed(error) => Err(error),
           Sent(=afterFirst) => await continueScram(
-            socket: afterFirst,
+            link: afterFirst,
             buffer: buffer,
             password: password,
             clientNonce: nonce,
@@ -1101,24 +1222,24 @@ async function beginScram(
 }
 
 async function continueScram(
-  socket: =Socket,
+  link: =Link,
   buffer: Bytes,
   password: String,
   clientNonce: String,
   clientFirstBare: String,
 ): AsyncResult<=Client, PostgresError> {
-  return match receive(socket: socket, buffer: buffer) {
+  return match receive(link: link, buffer: buffer) {
     MessageFailed(error) => Err(error),
     MessageReceived(=next, message, rest) => match message {
       ErrorResponse(fields) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Server(fields: fields))
       },
       AuthenticationRequest(authentication: SaslContinue(serverFirst)) => match parseScram(
         value: serverFirst,
       ) {
         Err(ScramError(message)) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
           produce Err(Authentication(message: message))
         },
         Ok(attributes) => match scramChallenge(
@@ -1126,7 +1247,7 @@ async function continueScram(
           clientNonce: clientNonce,
         ) {
           Err(ScramError(message)) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
             produce Err(Authentication(message: message))
           },
           Ok(challenge) => {
@@ -1140,20 +1261,20 @@ async function continueScram(
             )
             produce match proofResult {
               Err(error) => {
-                let _ = tcp.close(socket: next)
+                let _ = closeLink(link: next)
                 produce Err(error)
               },
               Ok(proof) => match wire.saslResponse(
                 clientFinal: proof.clientFinal,
               ) {
                 Err(error) => {
-                  let _ = tcp.close(socket: next)
+                  let _ = closeLink(link: next)
                   produce Err(Protocol(message: error.message))
                 },
-                Ok(response) => match send(socket: next, contents: response) {
+                Ok(response) => match send(link: next, contents: response) {
                   SendFailed(error) => Err(error),
                   Sent(=afterProof) => await finishScram(
-                    socket: afterProof,
+                    link: afterProof,
                     buffer: rest,
                     expectedServerSignature: proof.expectedServerSignature,
                   ),
@@ -1164,7 +1285,7 @@ async function continueScram(
         },
       },
       _ => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Authentication(message: "expected PostgreSQL SASLContinue"))
       },
     },
@@ -1277,45 +1398,45 @@ function mapCrypto(result: Result<Bytes, CryptoError>): Result<Bytes, PostgresEr
 }
 
 async function finishScram(
-  socket: =Socket,
+  link: =Link,
   buffer: Bytes,
   expectedServerSignature: String,
 ): AsyncResult<=Client, PostgresError> {
-  return match receive(socket: socket, buffer: buffer) {
+  return match receive(link: link, buffer: buffer) {
     MessageFailed(error) => Err(error),
     MessageReceived(=next, message, rest) => match message {
       AuthenticationRequest(authentication: SaslFinal(serverFinal)) => match parseScram(
         value: serverFinal,
       ) {
         Err(ScramError(message)) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
           produce Err(Authentication(message: message))
         },
         Ok(attributes) => match attributes.error {
           Some(message) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
             produce Err(Authentication(message: "SCRAM server error: " + message))
           },
           None => match attributes.verifier {
             Some(verifier) => if (verifier == expectedServerSignature) {
-              produce await authenticateAfterScram(socket: next, buffer: rest)
+              produce await authenticateAfterScram(link: next, buffer: rest)
             } else {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
               produce Err(Authentication(message: "SCRAM server signature mismatch"))
             },
             None => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
               produce Err(Authentication(message: "SCRAM final message lacks verifier"))
             },
           },
         },
       },
       ErrorResponse(fields) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Server(fields: fields))
       },
       _ => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Authentication(message: "expected PostgreSQL SASLFinal"))
       },
     },
@@ -1323,22 +1444,22 @@ async function finishScram(
 }
 
 async function authenticateAfterScram(
-  socket: =Socket,
+  link: =Link,
   buffer: Bytes,
 ): AsyncResult<=Client, PostgresError> {
-  return match receive(socket: socket, buffer: buffer) {
+  return match receive(link: link, buffer: buffer) {
     MessageFailed(error) => Err(error),
     MessageReceived(=next, message, rest) => match message {
       AuthenticationRequest(authentication: AuthenticationOk) => await drainStartup(
-        socket: next,
+        link: next,
         buffer: rest,
       ),
       ErrorResponse(fields) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Server(fields: fields))
       },
       _ => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Authentication(message: "expected AuthenticationOk after SCRAM"))
       },
     },
@@ -1346,26 +1467,26 @@ async function authenticateAfterScram(
 }
 
 async function drainStartup(
-  socket: =Socket,
+  link: =Link,
   buffer: Bytes,
 ): AsyncResult<=Client, PostgresError> {
-  return match receive(socket: socket, buffer: buffer) {
+  return match receive(link: link, buffer: buffer) {
     MessageFailed(error) => Err(error),
     MessageReceived(=next, message, rest) => match message {
       ReadyForQuery(status) => Ok(Client(
-        socket: next,
+        link: next,
         buffer: rest,
         transactionStatus: status,
       )),
-      ParameterStatus(_, _) => await drainStartup(socket: next, buffer: rest),
-      BackendKeyData(_, _) => await drainStartup(socket: next, buffer: rest),
-      NoticeResponse(_) => await drainStartup(socket: next, buffer: rest),
+      ParameterStatus(_, _) => await drainStartup(link: next, buffer: rest),
+      BackendKeyData(_, _) => await drainStartup(link: next, buffer: rest),
+      NoticeResponse(_) => await drainStartup(link: next, buffer: rest),
       ErrorResponse(fields) => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Server(fields: fields))
       },
       _ => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce Err(Protocol(message: "unexpected PostgreSQL startup drain message"))
       },
     },
@@ -1373,18 +1494,18 @@ async function drainStartup(
 }
 
 function collectQuery(
-  socket: =Socket,
+  link: =Link,
   buffer: Bytes,
   fields: List<Field>,
   rows: List<Row>,
   commandTag: String,
   rejected: Option<List<ErrorField>>,
 ): =QueryStep {
-  return match receive(socket: socket, buffer: buffer) {
+  return match receive(link: link, buffer: buffer) {
     MessageFailed(error) => QueryConnectionLost(error: error),
     MessageReceived(=next, message, rest) => match message {
       RowDescription(nextFields) => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: nextFields,
         rows: rows,
@@ -1392,7 +1513,7 @@ function collectQuery(
         rejected: rejected,
       ),
       DataRow(cells) => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: fields,
         rows: list.prepend(item: Row(cells: cells), onto: rows),
@@ -1400,7 +1521,7 @@ function collectQuery(
         rejected: rejected,
       ),
       CommandComplete(tag) => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: fields,
         rows: rows,
@@ -1408,7 +1529,7 @@ function collectQuery(
         rejected: rejected,
       ),
       ErrorResponse(errorFields) => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: fields,
         rows: rows,
@@ -1416,7 +1537,7 @@ function collectQuery(
         rejected: Some(errorFields),
       ),
       ReadyForQuery(status) => {
-        let =client = Client(socket: next, buffer: rest, transactionStatus: status)
+        let =client = Client(link: next, buffer: rest, transactionStatus: status)
         produce match rejected {
           Some(errorFields) => QueryRejected(client: client, fields: errorFields),
           None => QuerySucceeded(
@@ -1431,7 +1552,7 @@ function collectQuery(
         }
       },
       ParseComplete => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: fields,
         rows: rows,
@@ -1439,7 +1560,7 @@ function collectQuery(
         rejected: rejected,
       ),
       BindComplete => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: fields,
         rows: rows,
@@ -1447,7 +1568,7 @@ function collectQuery(
         rejected: rejected,
       ),
       NoData => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: fields,
         rows: rows,
@@ -1455,7 +1576,7 @@ function collectQuery(
         rejected: rejected,
       ),
       EmptyQueryResponse => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: fields,
         rows: rows,
@@ -1463,13 +1584,13 @@ function collectQuery(
         rejected: rejected,
       ),
       PortalSuspended => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce QueryConnectionLost(error: Protocol(
           message: "unexpected PortalSuspended for unbounded execute",
         ))
       },
       NoticeResponse(_) => collectQuery(
-        socket: next,
+        link: next,
         buffer: rest,
         fields: fields,
         rows: rows,
@@ -1477,7 +1598,7 @@ function collectQuery(
         rejected: rejected,
       ),
       _ => {
-      let _ = tcp.close(socket: next)
+      let _ = closeLink(link: next)
         produce QueryConnectionLost(error: Protocol(
           message: "unexpected PostgreSQL query response",
         ))
@@ -1486,43 +1607,100 @@ function collectQuery(
   }
 }
 
-function send(socket: =Socket, contents: Bytes): =SendStep {
-  return match tcp.write(socket: socket, contents: contents) {
-    SocketWritten(=next) => Sent(socket: next),
-    SocketWriteFailed(error) => SendFailed(error: Transport(error: error)),
+function send(link: =Link, contents: Bytes): =SendStep {
+  return match link {
+    Plain(=socket) => match tcp.write(socket: socket, contents: contents) {
+      SocketWritten(=next) => Sent(link: Plain(socket: next)),
+      SocketWriteFailed(error) => SendFailed(error: Transport(error: error)),
+    },
+    Encrypted(=stream, timeoutMilliseconds) => match tls.write(
+      stream: stream,
+      contents: contents,
+      timeoutMilliseconds: timeoutMilliseconds,
+    ) {
+      TlsWritten(=next) => Sent(link: Encrypted(
+        stream: next,
+        timeoutMilliseconds: timeoutMilliseconds,
+      )),
+      TlsWriteFailed(=reactor, error) => {
+        let _ = net.close(reactor: reactor)
+        produce SendFailed(error: Tls(error: error))
+      },
+    },
   }
 }
 
-function receive(socket: =Socket, buffer: Bytes): =MessageStep {
+function readChunk(link: =Link): =ChunkStep {
+  return match link {
+    Plain(=socket) => match tcp.read(socket: socket, maximumBytes: 65536) {
+      SocketData(=next, chunk) => Chunk(link: Plain(socket: next), bytes: chunk),
+      SocketEnd(=ended) => ChunkEnd(link: Plain(socket: ended)),
+      SocketReadFailed(error) => ChunkFailed(error: Transport(error: error)),
+    },
+    Encrypted(=stream, timeoutMilliseconds) => match tls.read(
+      stream: stream,
+      maximumBytes: 65536,
+      timeoutMilliseconds: timeoutMilliseconds,
+    ) {
+      TlsData(=next, chunk) => Chunk(
+        link: Encrypted(stream: next, timeoutMilliseconds: timeoutMilliseconds),
+        bytes: chunk,
+      ),
+      TlsEnd(=ended) => ChunkEnd(link: Encrypted(
+        stream: ended,
+        timeoutMilliseconds: timeoutMilliseconds,
+      )),
+      TlsReadFailed(=reactor, error) => {
+        let _ = net.close(reactor: reactor)
+        produce ChunkFailed(error: Tls(error: error))
+      },
+    },
+  }
+}
+
+function closeLink(link: =Link): Result<ClientClosed, PostgresError> {
+  return match link {
+    Plain(=socket) => match tcp.close(socket: socket) {
+      Ok(_) => Ok(ClientClosed),
+      Err(error) => Err(Transport(error: error)),
+    },
+    Encrypted(=stream, _) => match tls.close(stream: stream) {
+      Ok(_) => Ok(ClientClosed),
+      Err(error) => Err(Tls(error: error)),
+    },
+  }
+}
+
+function receive(link: =Link, buffer: Bytes): =MessageStep {
   return match wire.decode(buffer: buffer) {
     Decoded(message, rest) => MessageReceived(
-      socket: socket,
+      link: link,
       message: message,
       rest: rest,
     ),
     DecodeFailed(error) => {
-      let _ = tcp.close(socket: socket)
+      let _ = closeLink(link: link)
       produce MessageFailed(error: Protocol(message: error.message))
     },
-    NeedMore => match tcp.read(socket: socket, maximumBytes: 65536) {
-      SocketReadFailed(error) => MessageFailed(error: Transport(error: error)),
-      SocketEnd(=ended) => {
-      let _ = tcp.close(socket: ended)
+    NeedMore => match readChunk(link: link) {
+      ChunkFailed(error) => MessageFailed(error: error),
+      ChunkEnd(=ended) => {
+        let _ = closeLink(link: ended)
         produce MessageFailed(error: ConnectionClosed)
       },
-      SocketData(=next, chunk) => match bytes.length(of: buffer) + bytes.length(of: chunk) {
+      Chunk(=next, chunk) => match bytes.length(of: buffer) + bytes.length(of: chunk) {
         Err(_) => {
-      let _ = tcp.close(socket: next)
+          let _ = closeLink(link: next)
           produce MessageFailed(error: Protocol(message: "PostgreSQL receive buffer overflow"))
         },
         Ok(length) => if (length > maximumBufferedBytes) {
-      let _ = tcp.close(socket: next)
+          let _ = closeLink(link: next)
           produce MessageFailed(error: Protocol(
             message: "PostgreSQL receive buffer exceeds 64 MiB",
           ))
         } else {
           produce receive(
-            socket: next,
+            link: next,
             buffer: bytes.concat(left: buffer, right: chunk),
           )
         },

@@ -139,6 +139,12 @@ export function simpleQuery(sql: String): Result<Bytes, WireError> {
   return tagged(tag: 81, body: cstring(value: sql))
 }
 
+/// SSLRequest: length 8 and request code 80877103 (0x04d2162f). The server
+/// answers with one unframed byte, 'S' to begin TLS or 'N' to decline.
+export function sslRequest(): Bytes {
+  return append(left: bytes.i32Be(of: 8), right: bytes.i32Be(of: 80877103))
+}
+
 export function terminate(unused: Int): Result<Bytes, WireError> {
   if (unused != 0) {
     return Err(WireError(message: "postgres_wire.terminate expects sentinel 0"))
