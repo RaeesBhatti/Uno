@@ -7,10 +7,10 @@ extern "./host.h" for posix {
 
 function main(): Int {
   let =descriptor = open()
-  let observed = observe(descriptor: *descriptor)
   let closed = close(descriptor)
+  let observed = observe(descriptor: *descriptor)
   if (observed == closed) {
-    return close(descriptor)
+    return 1
   }
 
   return 0
