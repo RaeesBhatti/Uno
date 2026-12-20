@@ -556,7 +556,7 @@ function roundNonZeroDown(
 ): Result<Decimal, DecimalError> {
   let drop = try checkedScaleSub(left: of.decimalScale, right: scale)
   let digits = decimalDigitCount(value: bigint.abs(of: of.unscaled))
-  if (drop > exactAdd(left: digits, right: 1)) {
+  if (drop > digits) {
     let isNeg = bigint.lt(left: of.unscaled, right: bigint.zero)
     return Ok(Decimal(
       unscaled: roundTinyNonZero(isNeg: isNeg, mode: mode),

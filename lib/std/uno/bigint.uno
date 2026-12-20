@@ -288,6 +288,9 @@ export function pow(base: BigInt, exponent: Int): Result<BigInt, OutOfRange> {
     return Ok(one)
   }
   if (exponent == 1) {
+    if (bitLengthMag(limbs: base.limbs) > maxShiftBits) {
+      return Err(OutOfRange)
+    }
     return Ok(base)
   }
   return match base.limbs {
@@ -306,7 +309,7 @@ export function pow(base: BigInt, exponent: Int): Result<BigInt, OutOfRange> {
       if (exponent > maxAllowedExp) {
         produce Err(OutOfRange)
       } else {
-        produce Ok(powLoop(base: base, exp: exponent, acc: one))
+        produce powLoop(base: base, exp: exponent, acc: one)
       }
     },
   }
@@ -720,7 +723,27 @@ function mulSmallGo(
 }
 
 function mulMag(left: List<Int>, right: List<Int>): List<Int> {
-  return mulMagLoop(left: left, rightMsb: list.reverse(of: right), acc: [])
+  return match right {
+    [] => [],
+    [single] => mulSmallMag(limbs: left, factor: single),
+    _ => match left {
+      [] => [],
+      [single] => mulSmallMag(limbs: right, factor: single),
+      _ => if (listLen(items: left) < listLen(items: right)) {
+        produce mulMagLoop(
+          left: right,
+          rightMsb: list.reverse(of: left),
+          acc: [],
+        )
+      } else {
+        produce mulMagLoop(
+          left: left,
+          rightMsb: list.reverse(of: right),
+          acc: [],
+        )
+      },
+    },
+  }
 }
 
 function mulMagLoop(
@@ -907,22 +930,48 @@ function countNormShift(value: Int, shift: Int): Int {
   )
 }
 
-function powLoop(base: BigInt, exp: Int, acc: BigInt): BigInt {
+function powLoop(
+  base: BigInt,
+  exp: Int,
+  acc: BigInt,
+): Result<BigInt, OutOfRange> {
   if (exp == 0) {
-    return acc
+    return Ok(acc)
   }
-  let nextAcc = exactRem(left: exp, right: 2) == 1
-    ? mul(left: acc, right: base)
-    : acc
+  let nextAcc = if (exactRem(left: exp, right: 2) == 1) {
+    produce try mulBounded(left: acc, right: base)
+  } else {
+    produce acc
+  }
   let halfExp = exactDiv(left: exp, right: 2)
   if (halfExp == 0) {
-    return nextAcc
+    return Ok(nextAcc)
   }
+  let nextBase = try mulBounded(left: base, right: base)
   return powLoop(
-    base: mul(left: base, right: base),
+    base: nextBase,
     exp: halfExp,
     acc: nextAcc,
   )
+}
+
+function mulBounded(left: BigInt, right: BigInt): Result<BigInt, OutOfRange> {
+  let lBits = bitLengthMag(limbs: left.limbs)
+  let rBits = bitLengthMag(limbs: right.limbs)
+  if (lBits > 0 && rBits > 0) {
+    let minResultBits = exactSub(
+      left: exactAdd(left: lBits, right: rBits),
+      right: 1,
+    )
+    if (minResultBits > maxShiftBits) {
+      return Err(OutOfRange)
+    }
+  }
+  let product = mul(left: left, right: right)
+  if (bitLengthMag(limbs: product.limbs) > maxShiftBits) {
+    return Err(OutOfRange)
+  }
+  return Ok(product)
 }
 
 function gcdLoop(a: BigInt, b: BigInt): BigInt {

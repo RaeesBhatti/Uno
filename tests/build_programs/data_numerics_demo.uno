@@ -840,13 +840,60 @@ function verifyBigIntSuite(): void {
   }
   expect(condition: bigint.eq(left: big1MShr, right: bigint.one), label: "big 1M-bit shiftRight")
 
-  // Regression: pow output-size bound & O(1) trivial bases.
+  // Deep million-bit mask = (1 << 1048576) - 1: shifts, signed bitAnd, small-factor mul in both orders.
+  let mask1M = bigint.sub(left: big1M, right: bigint.one)
+  let maskShr1 = match bigint.shiftRight(of: mask1M, by: 1) {
+    Ok(v) => v,
+    Err(_) => panic("mask1M shr 1"),
+  }
+  let halfMask = bigint.sub(
+    left: match bigint.shiftLeft(of: bigint.one, by: 1048575) {
+      Ok(v) => v,
+      Err(_) => panic("1 << 1048575"),
+    },
+    right: bigint.one,
+  )
+  expect(condition: bigint.eq(left: maskShr1, right: halfMask), label: "big mask1M >> 1")
+  let topBit1M = match bigint.shiftLeft(of: bigint.one, by: 1048575) {
+    Ok(v) => v,
+    Err(_) => panic("topBit 1 << 1048575"),
+  }
+  let maskedTop = bigint.bitAnd(left: mask1M, right: bigint.neg(of: topBit1M))
+  expect(condition: bigint.eq(left: maskedTop, right: topBit1M), label: "big mask1M & -(1 << 1048575)")
+  let threeBig = bigint.fromInt(of: 3)
+  let mulMaskRight = bigint.mul(left: mask1M, right: threeBig)
+  let mulMaskLeft = bigint.mul(left: threeBig, right: mask1M)
+  expect(condition: bigint.eq(left: mulMaskRight, right: mulMaskLeft), label: "big mask1M * 3 == 3 * mask1M")
+
+  // Regression: pow exact bit-length bound & O(1) trivial bases.
   expect(
     condition: match bigint.pow(base: bigint.fromInt(of: 2), exponent: 999999999) {
       Err(_) => true,
       Ok(_) => false,
     },
     label: "big pow(2, 999999999) bounded OutOfRange",
+  )
+  let halfBase3 = match bigint.shiftLeft(of: threeBig, by: 524287) {
+    Ok(v) => v,
+    Err(_) => panic("3 << 524287"),
+  }
+  expect(
+    condition: match bigint.pow(base: halfBase3, exponent: 2) {
+      Err(_) => true,
+      Ok(_) => false,
+    },
+    label: "big pow(3 << 524287, 2) exact bitLength OutOfRange",
+  )
+  let overBase3 = match bigint.shiftLeft(of: threeBig, by: 1048576) {
+    Ok(v) => v,
+    Err(_) => panic("3 << 1048576"),
+  }
+  expect(
+    condition: match bigint.pow(base: overBase3, exponent: 1) {
+      Err(_) => true,
+      Ok(_) => false,
+    },
+    label: "big pow(3 << 1048576, 1) exact bitLength OutOfRange",
   )
   expect(
     condition: bigint.pow(base: bigint.zero, exponent: 999999999) == Ok(bigint.zero),
@@ -1102,6 +1149,48 @@ function verifyDecimalSuite(): void {
   expect(condition: decimal.toString(of: tinyDivCeil) == "1", label: "dec 1e-100000 / 10 Ceiling == 1")
   expect(condition: decimal.toString(of: negTinyDivFloor) == "-1", label: "dec -1e-100000 / 10 Floor == -1")
   expect(condition: decimal.toString(of: tinyRoundCeil) == "1", label: "dec round 1e-100000 Ceiling == 1")
+
+  // Boundary regression: round(rescale(0.01, 4002), 0, mode) matches divRounded!
+  let rescaled4002 = mustDecOk(
+    res: decimal.rescale(of: mustDec(text: "0.01"), scale: 4002, mode: HalfEven),
+    label: "dec rescale 0.01 -> 4002",
+  )
+  let round4002Even = mustDecOk(
+    res: decimal.round(of: rescaled4002, scale: 0, mode: HalfEven),
+    label: "dec round 4002 HalfEven",
+  )
+  let div4002Even = mustDecOk(
+    res: decimal.divRounded(
+      left: rescaled4002,
+      right: decimal.one,
+      scale: 0,
+      mode: HalfEven,
+    ),
+    label: "dec divRounded 4002 HalfEven",
+  )
+  let round4002Ceil = mustDecOk(
+    res: decimal.round(of: rescaled4002, scale: 0, mode: Ceiling),
+    label: "dec round 4002 Ceiling",
+  )
+  let div4002Ceil = mustDecOk(
+    res: decimal.divRounded(
+      left: rescaled4002,
+      right: decimal.one,
+      scale: 0,
+      mode: Ceiling,
+    ),
+    label: "dec divRounded 4002 Ceiling",
+  )
+  expect(
+    condition: decimal.toString(of: round4002Even) == "0"
+      && decimal.eq(left: round4002Even, right: div4002Even),
+    label: "dec round 4002 HalfEven matches divRounded",
+  )
+  expect(
+    condition: decimal.toString(of: round4002Ceil) == "1"
+      && decimal.eq(left: round4002Ceil, right: div4002Ceil),
+    label: "dec round 4002 Ceiling matches divRounded",
+  )
 
   log.info(message: `decimal: ok fin=${decimal.toString(of: finSum)} tax=${decimal.toString(of: prodRounded)}`)
   return void
