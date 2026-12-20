@@ -13,6 +13,13 @@ import {
 } from "uno:managed_storage"
 import { type RawDescriptor } from "posix:descriptor"
 import {
+  type =IoBuffer,
+  BufferCapacity,
+  BufferTransfer,
+  VectorWrite,
+} from "posix:io_buffer"
+import "posix:io_buffer" as ioBuffer
+import {
   type HostInt,
   type HostSignedSize,
   type HostSize,
@@ -41,9 +48,56 @@ import {
   InvalidInput,
   ResourceLimit,
   Other,
+  Unsupported,
 } from "posix:system"
 
 type HostErrno = HostErrno(code: Int)
+
+extern "<stdint.h>" for posix {}
+
+// Linux sendfile(2) is resolved at run time as the glibc-only `sendfile64`
+// symbol: macOS exports an incompatible `sendfile`, and <sys/sendfile.h> does
+// not exist there, so neither a header nor a link-time reference is used.
+extern "<dlfcn.h>" for posix {
+  type "void *" as DynamicLibrary
+  type "void *" as DynamicSymbol
+  type "const char *" as LibraryPath
+  type "int64_t *" as OffsetPointer
+  type "int64_t" as HostOffset(value: Int)
+
+  constant "NULL" as noLibrary: DynamicLibrary
+  constant "NULL" as noSymbol: DynamicSymbol
+  constant "NULL" as programImage: LibraryPath
+  constant "NULL" as noOffset: OffsetPointer
+  constant "RTLD_NOW" as loadNow: HostInt
+
+  storage "int64_t" as =OffsetCell {
+    zeroed as makeOffsetCell(): =OffsetCell
+    get value as offsetValue(of: *OffsetCell): HostOffset
+    set value as setOffsetValue(of: *OffsetCell, to: HostOffset): void
+    address as offsetAddress(of: *OffsetCell): OffsetPointer
+    end as releaseOffsetCell(of: =OffsetCell): void
+  }
+
+  function type "ssize_t (*)(int, int, int64_t *, size_t)" as =SendFileFunction {
+    symbol as sendFileFunction(of: DynamicSymbol): =SendFileFunction
+    call as callSendFile(
+      fn: *=SendFileFunction,
+      output: RawDescriptor,
+      input: RawDescriptor,
+      offset: OffsetPointer,
+      count: HostSize,
+    ): HostSignedSize
+    end as endSendFile(fn: =SendFileFunction): void
+  }
+
+  function "dlopen" as openLibrary(path: LibraryPath, mode: HostInt): DynamicLibrary
+  function "dlsym" as findSymbol(library: DynamicLibrary, name: *String): DynamicSymbol
+  function "dlclose" as closeLibrary(library: DynamicLibrary): HostInt
+}
+
+/// Largest count Linux transfers in one sendfile(2) call.
+let maximumSendBytes: Int = 2147479552
 
 extern "<stdlib.h>" for posix {
   function "malloc" as hostAllocate(
@@ -148,6 +202,7 @@ extern "<errno.h>" for posix {
   variable "errno" as hostErrno: HostInt
   constant "EAGAIN" as errnoAgain: HostInt
   constant "EWOULDBLOCK" as errnoWouldBlock: HostInt
+  constant "EINTR" as errnoInterrupted: HostInt
 }
 
 type =ReadBuffer = ReadBuffer(
@@ -373,6 +428,40 @@ export type =WriteStep =
   | StreamWriteProgress(stream: =WriteStream, bytesWritten: Int)
   | StreamWriteWouldBlock(stream: =WriteStream)
   | StreamWriteFailed(stream: =WriteStream, error: SystemError)
+
+/// `readInto` returns both the stream and the caller's reusable buffer on
+/// every path. `bytesRead` bytes at the start of the buffer are valid.
+export type =ReadIntoStep =
+  | StreamBufferData(stream: =ReadStream, buffer: =IoBuffer, bytesRead: Int)
+  | StreamBufferEnd(stream: =ReadStream, buffer: =IoBuffer)
+  | StreamBufferWouldBlock(stream: =ReadStream, buffer: =IoBuffer)
+  | StreamBufferFailed(
+      stream: =ReadStream,
+      buffer: =IoBuffer,
+      error: SystemError,
+    )
+
+export type =WriteBufferStep =
+  | StreamBufferWritten(
+      stream: =WriteStream,
+      buffer: =IoBuffer,
+      bytesWritten: Int,
+    )
+  | StreamBufferWriteWouldBlock(stream: =WriteStream, buffer: =IoBuffer)
+  | StreamBufferWriteFailed(
+      stream: =WriteStream,
+      buffer: =IoBuffer,
+      error: SystemError,
+    )
+
+/// Outcome of a kernel-side transfer into this stream. Progress is reported
+/// whenever any byte moved; a later call surfaces EOF, backpressure, or an
+/// error that stopped the transfer early.
+export type =SendFromStep =
+  | StreamSendProgress(stream: =WriteStream, bytesSent: Int)
+  | StreamSendEnd(stream: =WriteStream)
+  | StreamSendWouldBlock(stream: =WriteStream)
+  | StreamSendFailed(stream: =WriteStream, error: SystemError)
 
 /// Closing consumes the capability even when the host close operation fails:
 /// after an interrupted POSIX close, retrying the descriptor is unsafe because
@@ -1037,6 +1126,318 @@ function readIntoBuffer(
 export function write(stream: =WriteStream, contents: Bytes): =WriteStep {
   let StreamWriting(descriptor) = stream
   return writeHost(descriptor: descriptor, contents: contents)
+}
+
+/// Read at most `maximumBytes` (1 through the buffer capacity) into the
+/// caller's reusable buffer. No allocation happens on any path.
+export function readInto(
+  stream: =ReadStream,
+  buffer: =IoBuffer,
+  maximumBytes: Int,
+): =ReadIntoStep {
+  let BufferCapacity(=sized, capacity) = ioBuffer.capacity(buffer: buffer)
+  if (maximumBytes < 1 || maximumBytes > capacity) {
+    return StreamBufferFailed(
+      stream: stream,
+      buffer: sized,
+      error: invalidInput(
+        operation: "stream.readInto",
+        message: "maximumBytes must be between 1 and the buffer capacity",
+      ),
+    )
+  }
+  let StreamReading(descriptor) = stream
+  let BufferTransfer(=next, count, code) = ioBuffer.readFromDescriptor(
+    buffer: sized,
+    descriptor: descriptor,
+    maximumBytes: maximumBytes,
+  )
+  let =owned = fromReadDescriptor(descriptor: descriptor)
+  return if (count > 0) {
+    produce StreamBufferData(stream: owned, buffer: next, bytesRead: count)
+  } else if (count == 0) {
+    produce StreamBufferEnd(stream: owned, buffer: next)
+  } else if (code == errnoAgain.value || code == errnoWouldBlock.value) {
+    produce StreamBufferWouldBlock(stream: owned, buffer: next)
+  } else {
+    produce StreamBufferFailed(
+      stream: owned,
+      buffer: next,
+      error: hostError(operation: "stream.readInto", code: code),
+    )
+  }
+}
+
+/// Attempt one write of the buffer range `[from, to)` without copying it.
+/// Partial progress and backpressure are explicit, as with `write`.
+export function writeBuffer(
+  stream: =WriteStream,
+  buffer: =IoBuffer,
+  from: Int,
+  to: Int,
+): =WriteBufferStep {
+  let BufferCapacity(=sized, capacity) = ioBuffer.capacity(buffer: buffer)
+  if (from < 0 || to <= from || to > capacity) {
+    return StreamBufferWriteFailed(
+      stream: stream,
+      buffer: sized,
+      error: invalidInput(
+        operation: "stream.writeBuffer",
+        message: "range must satisfy 0 <= from < to <= buffer capacity",
+      ),
+    )
+  }
+  let StreamWriting(descriptor) = stream
+  let BufferTransfer(=next, count, code) = ioBuffer.writeToDescriptor(
+    buffer: sized,
+    descriptor: descriptor,
+    from: from,
+    to: to,
+  )
+  let =owned = fromWriteDescriptor(descriptor: descriptor)
+  return if (count >= 0) {
+    produce StreamBufferWritten(stream: owned, buffer: next, bytesWritten: count)
+  } else if (code == errnoAgain.value || code == errnoWouldBlock.value) {
+    produce StreamBufferWriteWouldBlock(stream: owned, buffer: next)
+  } else {
+    produce StreamBufferWriteFailed(
+      stream: owned,
+      buffer: next,
+      error: hostError(operation: "stream.writeBuffer", code: code),
+    )
+  }
+}
+
+/// Gather `chunks` with writev(2) (at most 64 chunks per host call) without
+/// concatenating them. Batches continue while each is written completely;
+/// `StreamWriteProgress` reports the total, which may be short of the input
+/// under backpressure. Resume with `io_buffer.advanceChunks`.
+export function writeChunks(stream: =WriteStream, chunks: List<Bytes>): =WriteStep {
+  let StreamWriting(descriptor) = stream
+  return writeChunksFrom(descriptor: descriptor, chunks: chunks, written: 0)
+}
+
+function writeChunksFrom(
+  descriptor: RawDescriptor,
+  chunks: List<Bytes>,
+  written: Int,
+): =WriteStep {
+  let VectorWrite(count, code, requested) = ioBuffer.writeVector(
+    descriptor: descriptor,
+    chunks: chunks,
+  )
+  if (requested == 0) {
+    return StreamWriteProgress(
+      stream: fromWriteDescriptor(descriptor: descriptor),
+      bytesWritten: written,
+    )
+  }
+  if (count < 0) {
+    let =owned = fromWriteDescriptor(descriptor: descriptor)
+    return if (written > 0) {
+      produce StreamWriteProgress(stream: owned, bytesWritten: written)
+    } else if (code == errnoAgain.value || code == errnoWouldBlock.value) {
+      produce StreamWriteWouldBlock(stream: owned)
+    } else {
+      produce StreamWriteFailed(
+        stream: owned,
+        error: hostError(operation: "stream.writeChunks", code: code),
+      )
+    }
+  }
+  let total = exactSum(left: written, right: count)
+  return if (count == requested) {
+    produce writeChunksFrom(
+      descriptor: descriptor,
+      chunks: ioBuffer.advanceChunks(chunks: chunks, count: count),
+      written: total,
+    )
+  } else {
+    produce StreamWriteProgress(
+      stream: fromWriteDescriptor(descriptor: descriptor),
+      bytesWritten: total,
+    )
+  }
+}
+
+/// Linux sendfile(2): move up to `count` bytes (1 through 2147479552) from a
+/// descriptor owned by another POSIX capability module into this stream
+/// inside the kernel. With `Some(offset)` the source position is untouched
+/// and the transfer starts there; with `None` it starts at, and advances, the
+/// source's file position. EINTR is retried. Other hosts report Unsupported.
+export function sendFromDescriptor(
+  stream: =WriteStream,
+  source: RawDescriptor,
+  offset: Option<Int>,
+  count: Int,
+): =SendFromStep {
+  if (count < 1 || count > maximumSendBytes) {
+    return StreamSendFailed(
+      stream: stream,
+      error: invalidInput(
+        operation: "stream.sendFromDescriptor",
+        message: "count must be between 1 and 2147479552",
+      ),
+    )
+  }
+  let start = match offset {
+    None => 0,
+    Some(value) => value,
+  }
+  if (start < 0) {
+    return StreamSendFailed(
+      stream: stream,
+      error: invalidInput(
+        operation: "stream.sendFromDescriptor",
+        message: "offset must not be negative",
+      ),
+    )
+  }
+  let library = openLibrary(path: programImage, mode: loadNow)
+  if (library == noLibrary) {
+    return StreamSendFailed(stream: stream, error: sendUnsupported())
+  }
+  let symbolName = "sendfile64"
+  let symbol = findSymbol(library: library, name: *symbolName)
+  if (symbol == noSymbol) {
+    let _ = closeLibrary(library: library)
+    return StreamSendFailed(stream: stream, error: sendUnsupported())
+  }
+  let StreamWriting(descriptor) = stream
+  let =sender = sendFileFunction(of: symbol)
+  let =cell = makeOffsetCell()
+  setOffsetValue(of: *cell, to: HostOffset(value: start))
+  let SendProgress(=usedFunction, =usedCell, sent, code, ended) = sendRepeatedly(
+    progress: SendProgress(
+      sender: sender,
+      cell: cell,
+      sent: 0,
+      code: 0,
+      ended: false,
+    ),
+    output: descriptor,
+    input: source,
+    positioned: match offset {
+      None => false,
+      Some(_) => true,
+    },
+    remaining: count,
+  )
+  endSendFile(fn: usedFunction)
+  releaseOffsetCell(of: usedCell)
+  let _ = closeLibrary(library: library)
+  let =owned = fromWriteDescriptor(descriptor: descriptor)
+  return if (sent > 0) {
+    produce StreamSendProgress(stream: owned, bytesSent: sent)
+  } else if (ended) {
+    produce StreamSendEnd(stream: owned)
+  } else if (code == errnoAgain.value || code == errnoWouldBlock.value) {
+    produce StreamSendWouldBlock(stream: owned)
+  } else {
+    produce StreamSendFailed(
+      stream: owned,
+      error: hostError(operation: "stream.sendFromDescriptor", code: code),
+    )
+  }
+}
+
+type =SendProgress = SendProgress(
+  sender: =SendFileFunction,
+  cell: =OffsetCell,
+  sent: Int,
+  code: Int,
+  ended: Bool,
+)
+
+function sendRepeatedly(
+  progress: =SendProgress,
+  output: RawDescriptor,
+  input: RawDescriptor,
+  positioned: Bool,
+  remaining: Int,
+): =SendProgress {
+  let SendProgress(=sender, =cell, sent, _, _) = progress
+  let position = if (positioned) {
+    produce offsetAddress(of: *cell)
+  } else {
+    produce noOffset
+  }
+  let result = callSendFile(
+    fn: *sender,
+    output: output,
+    input: input,
+    offset: position,
+    count: HostSize(value: remaining),
+  ).value
+  let code = hostErrno.value
+  if (result < 0) {
+    return if (code == errnoInterrupted.value) {
+      produce sendRepeatedly(
+        progress: SendProgress(sender: sender, cell: cell, sent: sent, code: 0, ended: false),
+        output: output,
+        input: input,
+        positioned: positioned,
+        remaining: remaining,
+      )
+    } else {
+      produce SendProgress(sender: sender, cell: cell, sent: sent, code: code, ended: false)
+    }
+  }
+  if (result == 0) {
+    return SendProgress(sender: sender, cell: cell, sent: sent, code: 0, ended: true)
+  }
+  if (result > remaining) {
+    endSendFile(fn: sender)
+    releaseOffsetCell(of: cell)
+    return panic("sendfile reported more bytes than requested")
+  }
+  let total = exactSum(left: sent, right: result)
+  let left = exactDifference(left: remaining, right: result)
+  return if (left == 0) {
+    produce SendProgress(sender: sender, cell: cell, sent: total, code: 0, ended: false)
+  } else {
+    produce sendRepeatedly(
+      progress: SendProgress(sender: sender, cell: cell, sent: total, code: 0, ended: false),
+      output: output,
+      input: input,
+      positioned: positioned,
+      remaining: left,
+    )
+  }
+}
+
+function sendUnsupported(): SystemError {
+  return SystemError(
+    kind: Unsupported,
+    operation: "stream.sendFromDescriptor",
+    subject: None,
+    code: None,
+    message: "sendfile(2) is only available on Linux hosts",
+  )
+}
+
+function invalidInput(operation: String, message: String): SystemError {
+  return SystemError(
+    kind: InvalidInput,
+    operation: operation,
+    subject: None,
+    code: None,
+    message: message,
+  )
+}
+
+function exactSum(left: Int, right: Int): Int {
+  return match left + right {
+    Ok(value) => value,
+    Err(_) => panic("stream byte count overflow"),
+  }
+}
+
+function exactDifference(left: Int, right: Int): Int {
+  return match left - right {
+    Ok(value) => value,
+    Err(_) => panic("stream byte count overflow"),
+  }
 }
 
 /// Consume either stream direction exactly once.
