@@ -85,6 +85,8 @@ extern "<dlfcn.h>" for posix {
   type "struct evp_cipher_ctx_st *" as CipherContextPointer
   type "struct evp_cipher_st const *" as CipherPointer
   type "struct engine_st *" as EnginePointer
+  type "unsigned char *" as MacOutputPointer
+  type "unsigned int" as DigestLength(value: Int)
 
   constant "NULL" as nullPublicKeyOutput: PublicKeyOutputPointer
   constant "NULL" as nullBio: BioPointer
@@ -95,11 +97,18 @@ extern "<dlfcn.h>" for posix {
   constant "NULL" as nullDigest: DigestPointer
   constant "NULL" as nullCipher: CipherPointer
   constant "NULL" as nullEngine: EnginePointer
+  constant "NULL" as nullMacOutput: MacOutputPointer
 
   storage "int" as =WrittenStorage {
     zeroed as makeWritten(): =WrittenStorage
     get value as writtenValue(of: *WrittenStorage): CInt
     end as endWritten(of: =WrittenStorage): void
+  }
+
+  storage "unsigned int" as =DigestLengthStorage {
+    zeroed as makeDigestLength(): =DigestLengthStorage
+    get value as digestLengthValue(of: *DigestLengthStorage): DigestLength
+    end as endDigestLength(of: =DigestLengthStorage): void
   }
 
   function type "struct bio_st *(*)(const void *, int)" as =BioNewFunction {
@@ -212,10 +221,45 @@ extern "<dlfcn.h>" for posix {
     end as endDigestVerifyFunction(fn: =DigestVerifyFunction): void
   }
 
-  function type "struct evp_md_st const *(*)(void)" as =Sha256Function {
-    symbol as sha256Function(of: DynamicSymbol): =Sha256Function
-    call as callSha256(fn: *=Sha256Function): DigestPointer
-    end as endSha256Function(fn: =Sha256Function): void
+  function type "struct evp_md_st const *(*)(void)" as =DigestAlgorithmFunction {
+    symbol as digestAlgorithmFunction(
+      of: DynamicSymbol,
+    ): =DigestAlgorithmFunction
+    call as callDigestAlgorithm(fn: *=DigestAlgorithmFunction): DigestPointer
+    end as endDigestAlgorithmFunction(fn: =DigestAlgorithmFunction): void
+  }
+
+  // OpenSSL 3 EVP_Digest(3): one-shot digest with the default provider.
+  function type "int (*)(const void *, size_t, unsigned char *, unsigned int *, struct evp_md_st const *, struct engine_st *)" as =OneShotDigestFunction {
+    symbol as oneShotDigestFunction(
+      of: DynamicSymbol,
+    ): =OneShotDigestFunction
+    call as callOneShotDigest(
+      fn: *=OneShotDigestFunction,
+      input: *Bytes,
+      inputLength: HostSize,
+      output: *Storage,
+      written: *DigestLengthStorage,
+      digest: DigestPointer,
+      engine: EnginePointer,
+    ): CInt
+    end as endOneShotDigestFunction(fn: =OneShotDigestFunction): void
+  }
+
+  // OpenSSL 3 HMAC(3): the one-shot form returns `md` or NULL on failure.
+  function type "unsigned char *(*)(struct evp_md_st const *, const void *, int, const unsigned char *, size_t, unsigned char *, unsigned int *)" as =OneShotHmacFunction {
+    symbol as oneShotHmacFunction(of: DynamicSymbol): =OneShotHmacFunction
+    call as callOneShotHmac(
+      fn: *=OneShotHmacFunction,
+      digest: DigestPointer,
+      key: *Bytes,
+      keyLength: CInt,
+      input: *Bytes,
+      inputLength: HostSize,
+      output: *Storage,
+      written: *DigestLengthStorage,
+    ): MacOutputPointer
+    end as endOneShotHmacFunction(fn: =OneShotHmacFunction): void
   }
 
   // OpenSSL 3 PKCS5_PBKDF2_HMAC(3): explicit byte lengths preserve NULs
@@ -401,25 +445,45 @@ type =VerifyProvider = VerifyProvider(
   contextFree: =DigestContextFreeFunction,
   verifyInit: =DigestVerifyInitFunction,
   verify: =DigestVerifyFunction,
-  sha256: =Sha256Function,
+  sha256: =DigestAlgorithmFunction,
 )
 
 type =Pbkdf2Provider = Pbkdf2Provider(
   library: DynamicLibrary,
   derive: =Pbkdf2Function,
-  sha256: =Sha256Function,
+  sha256: =DigestAlgorithmFunction,
 )
 
 type Pbkdf2Symbols = Pbkdf2Symbols(derive: DynamicSymbol, sha256: DynamicSymbol)
 
+type DigestSymbols = DigestSymbols(
+  digest: DynamicSymbol,
+  hmac: DynamicSymbol,
+  algorithm: DynamicSymbol,
+)
+
+type =DigestProvider = DigestProvider(
+  library: DynamicLibrary,
+  digest: =OneShotDigestFunction,
+  hmac: =OneShotHmacFunction,
+  algorithm: =DigestAlgorithmFunction,
+)
+
+type DigestInput =
+  | Unkeyed(data: Bytes)
+  | Keyed(key: Bytes, data: Bytes)
+
+// The Linux soname comes first: once libcrypto is resident, glibc resolves it
+// without a filesystem search, so each per-call open stays near 1 us. Absent
+// names fail without side effects on either platform.
 let cryptoCandidates: List<String> = [
+  "libcrypto.so.3",
   "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
   "/opt/homebrew/lib/libcrypto.3.dylib",
   "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
   "/usr/local/lib/libcrypto.3.dylib",
   "libcrypto.3.dylib",
   "libcrypto.dylib",
-  "libcrypto.so.3",
   "libcrypto.so",
 ]
 
@@ -557,7 +621,7 @@ function openVerifyProvider(): Result<=VerifyProvider, ProviderError> {
       contextFree: digestContextFreeFunction(of: symbols.contextFree),
       verifyInit: digestVerifyInitFunction(of: symbols.verifyInit),
       verify: digestVerifyFunction(of: symbols.verify),
-      sha256: sha256Function(of: symbols.sha256),
+      sha256: digestAlgorithmFunction(of: symbols.sha256),
     )),
   }
 }
@@ -593,7 +657,7 @@ function openPbkdf2Provider(): Result<=Pbkdf2Provider, ProviderError> {
     Ok(symbols) => Ok(Pbkdf2Provider(
       library: library,
       derive: pbkdf2Function(of: symbols.derive),
-      sha256: sha256Function(of: symbols.sha256),
+      sha256: digestAlgorithmFunction(of: symbols.sha256),
     )),
   }
 }
@@ -601,7 +665,7 @@ function openPbkdf2Provider(): Result<=Pbkdf2Provider, ProviderError> {
 function releasePbkdf2Provider(provider: =Pbkdf2Provider): void {
   let Pbkdf2Provider(library, =derive, =sha256) = provider
   endPbkdf2Function(fn: derive)
-  endSha256Function(fn: sha256)
+  endDigestAlgorithmFunction(fn: sha256)
   let status = closeDynamicLibrary(library: library)
   if (status.value != 0) {
     return panic("dlclose failed for a live PBKDF2 OpenSSL provider")
@@ -666,7 +730,7 @@ function releaseVerifyProvider(provider: =VerifyProvider): void {
   endDigestContextFreeFunction(fn: contextFree)
   endDigestVerifyInitFunction(fn: verifyInit)
   endDigestVerifyFunction(fn: verify)
-  endSha256Function(fn: sha256)
+  endDigestAlgorithmFunction(fn: sha256)
   let status = closeDynamicLibrary(library: library)
   if (status.value != 0) {
     // As above, continuing would silently abandon a still-live library.
@@ -767,7 +831,7 @@ export function pbkdf2Sha256(
       },
       Ok(=output) => {
         let Pbkdf2Provider(library, =derive, =sha256) = provider
-        let digest = callSha256(fn: *sha256)
+        let digest = callDigestAlgorithm(fn: *sha256)
         if (digest == nullDigest) {
           releaseBuffer(buffer: output)
           releasePbkdf2Provider(provider: Pbkdf2Provider(
@@ -816,6 +880,166 @@ function finishAesFailure(
 ): Result<Bytes, ProviderError> {
   releaseAesProvider(provider: provider)
   return Err(providerFailure(operation: operation, detail: detail))
+}
+
+function loadDigestSymbols(
+  library: DynamicLibrary,
+  algorithm: String,
+): Result<DigestSymbols, ProviderError> {
+  let digest = try symbol(library: library, name: "EVP_Digest")
+  let hmac = try symbol(library: library, name: "HMAC")
+  let selected = try symbol(library: library, name: algorithm)
+  return Ok(DigestSymbols(digest: digest, hmac: hmac, algorithm: selected))
+}
+
+function openDigestProvider(
+  algorithm: String,
+): Result<=DigestProvider, ProviderError> {
+  let library = try openLibrary(candidates: cryptoCandidates)
+  return match loadDigestSymbols(library: library, algorithm: algorithm) {
+    Err(error) => {
+      let status = closeDynamicLibrary(library: library)
+      if (status.value == 0) {
+        produce Err(error)
+      } else {
+        produce panic(
+          "dlclose failed for a live OpenSSL provider after digest symbol loading failed"
+        )
+      }
+    },
+    Ok(symbols) => Ok(DigestProvider(
+      library: library,
+      digest: oneShotDigestFunction(of: symbols.digest),
+      hmac: oneShotHmacFunction(of: symbols.hmac),
+      algorithm: digestAlgorithmFunction(of: symbols.algorithm),
+    )),
+  }
+}
+
+function releaseDigestProvider(provider: =DigestProvider): void {
+  let DigestProvider(library, =digest, =hmac, =algorithm) = provider
+  endOneShotDigestFunction(fn: digest)
+  endOneShotHmacFunction(fn: hmac)
+  endDigestAlgorithmFunction(fn: algorithm)
+  let status = closeDynamicLibrary(library: library)
+  if (status.value != 0) {
+    return panic("dlclose failed for a live digest OpenSSL provider")
+  }
+  return void
+}
+
+/// SHA-1 through OpenSSL's EVP_Digest. Callers own any portable fallback.
+export function sha1(of: Bytes): Result<Bytes, ProviderError> {
+  return digest(
+    operation: "sha1",
+    algorithm: "EVP_sha1",
+    input: Unkeyed(data: of),
+    outputLength: 20,
+  )
+}
+
+/// SHA-256 through OpenSSL's EVP_Digest. Callers own any portable fallback.
+export function sha256(of: Bytes): Result<Bytes, ProviderError> {
+  return digest(
+    operation: "sha256",
+    algorithm: "EVP_sha256",
+    input: Unkeyed(data: of),
+    outputLength: 32,
+  )
+}
+
+/// HMAC-SHA-256 through OpenSSL's one-shot HMAC. Callers own any portable
+/// fallback.
+export function hmacSha256(key: Bytes, data: Bytes): Result<Bytes, ProviderError> {
+  return digest(
+    operation: "hmacSha256",
+    algorithm: "EVP_sha256",
+    input: Keyed(key: key, data: data),
+    outputLength: 32,
+  )
+}
+
+// HMAC takes the key length as a C int. The public crypto boundary already
+// limits keys and data to 64 MiB; repeating it here keeps the ABI exact.
+function digest(
+  operation: String,
+  algorithm: String,
+  input: DigestInput,
+  outputLength: Int,
+): Result<Bytes, ProviderError> {
+  let oversized = match input {
+    Unkeyed(data) => bytes.length(of: data) > 67108864,
+    Keyed(key, data) => bytes.length(of: key) > 67108864 || bytes.length(of: data) > 67108864,
+  }
+  if (oversized) {
+    return Err(providerFailure(
+      operation: operation,
+      detail: "key and data must each fit within 64 MiB",
+    ))
+  }
+  return match openDigestProvider(algorithm: algorithm) {
+    Err(error) => Err(providerFailure(operation: operation, detail: error.message)),
+    Ok(=provider) => match allocateBuffer(capacity: outputLength) {
+      Err(error) => {
+        releaseDigestProvider(provider: provider)
+        produce Err(providerFailure(operation: operation, detail: error.message))
+      },
+      Ok(=output) => {
+        let DigestProvider(library, =oneShot, =hmac, =selectAlgorithm) = provider
+        let OwnedBuffer(=storage, =reservation, allocated) = output
+        let =written = makeDigestLength()
+        let algorithmPointer = callDigestAlgorithm(fn: *selectAlgorithm)
+        let succeeded = if (algorithmPointer == nullDigest) {
+          produce false
+        } else {
+          produce match input {
+            Unkeyed(data) => callOneShotDigest(
+              fn: *oneShot,
+              input: *data,
+              inputLength: HostSize(value: bytes.length(of: data)),
+              output: *storage,
+              written: *written,
+              digest: algorithmPointer,
+              engine: nullEngine,
+            ).value == 1,
+            Keyed(key, data) => callOneShotHmac(
+              fn: *hmac,
+              digest: algorithmPointer,
+              key: *key,
+              keyLength: CInt(value: bytes.length(of: key)),
+              input: *data,
+              inputLength: HostSize(value: bytes.length(of: data)),
+              output: *storage,
+              written: *written,
+            ) != nullMacOutput,
+          }
+        }
+        let length = digestLengthValue(of: *written).value
+        endDigestLength(of: written)
+        releaseDigestProvider(provider: DigestProvider(
+          library: library,
+          digest: oneShot,
+          hmac: hmac,
+          algorithm: selectAlgorithm,
+        ))
+        if (succeeded && length == outputLength) {
+          produce Ok(freezeBuffer(
+            buffer: OwnedBuffer(storage: storage, reservation: reservation, allocated: allocated),
+            initialized: outputLength,
+          ))
+        } else {
+          // A failed MAC can leave a keyed prefix; erase before release.
+          fillBytes(destination: *storage, value: FillByte(value: 0), count: HostSize(value: allocated))
+          releaseBytes(storage: storage)
+          managedStorage.release(reservation: reservation)
+          produce Err(providerFailure(
+            operation: operation,
+            detail: "OpenSSL digest failed; check the host OpenSSL provider configuration",
+          ))
+        }
+      },
+    },
+  }
 }
 
 function finishVerifyFailure(
@@ -1608,7 +1832,7 @@ function verifyWithProvider(
   let DigestContext(rawContext) = context
   let PublicKey(rawKey) = publicKey
   let digest = if (algorithm == "ecdsa-p256-sha256") {
-    produce callSha256(fn: *sha256)
+    produce callDigestAlgorithm(fn: *sha256)
   } else {
     produce nullDigest
   }

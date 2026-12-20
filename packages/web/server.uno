@@ -1,8 +1,7 @@
 // Optional native application serving. Transport, parsing and response framing
 // remain owned by posix:http_server, posix:net and uno:http.
-import "uno:bytes"
 import "uno:http" as http
-import { type Request, type Response, Head, KeepAlive } from "uno:http"
+import { type Request, type Response, Head } from "uno:http"
 import "posix:http_server" as native
 import {
   type =Server,
@@ -18,6 +17,8 @@ import {
   HttpRequest,
   HttpRejected,
   HttpStreamingRequest,
+  ProtocolError,
+  ResponseTooLarge,
 } from "posix:http_server"
 import { type BindAddress, type Capacity, type Backlog, type WaitTimeout, type Connection } from "posix:net"
 import "posix:io"
@@ -197,35 +198,41 @@ async function send<State>(
       operation: "web.date", context: context, message: inspect(cause),
     )),
     Ok(timestamp) => {
-      // Canonical formatting validates the response and measures the bounded
-      // wire representation. KeepAlive is the longest connection header.
-      produce match http.formatResponse(response: response, connection: KeepAlive, date: timestamp) {
-        Err(cause) => fail(server: server, error: Error(
+      // posix:http_server formats once, validating the response and measuring
+      // the bounded wire representation (the complete GET representation for
+      // HEAD) before anything is queued.
+      let limit = config.maximumResponseBytes
+      let =action = match request {
+        Some(value) => match value.method {
+          Head => native.respondHeadWithin(
+            server: server, connection: connection, response: response,
+            date: timestamp, maximumBytes: limit,
+          ),
+          _ => native.respondWithin(
+            server: server, connection: connection, response: response,
+            date: timestamp, maximumBytes: limit,
+          ),
+        },
+        None => native.respondWithin(
+          server: server, connection: connection, response: response,
+          date: timestamp, maximumBytes: limit,
+        ),
+      }
+      produce match action {
+        ActionRejected(=next, ResponseTooLarge(_, _)) => fail(server: next, error: Error(
+          operation: "web.response", context: context,
+          message: "serialized response exceeds maximumResponseBytes",
+        )),
+        ActionRejected(=next, ProtocolError(cause)) => fail(server: next, error: Error(
           operation: "web.response", context: context, message: inspect(cause),
         )),
-        Ok(wire) => if (bytes.length(of: wire) > config.maximumResponseBytes) {
-          produce fail(server: server, error: Error(
-            operation: "web.response", context: context,
-            message: "serialized response exceeds maximumResponseBytes",
-          ))
-        } else {
-          let =action = match request {
-            Some(value) => match value.method {
-              Head => native.respondHead(server: server, connection: connection, response: response, date: timestamp),
-              _ => native.respond(server: server, connection: connection, response: response, date: timestamp),
-            },
-            None => native.respond(server: server, connection: connection, response: response, date: timestamp),
-          }
-          produce match action {
-            ActionRejected(=next, cause) => fail(server: next, error: Error(
-              operation: "web.respond", context: context, message: inspect(cause),
-            )),
-            ActionAccepted(=next) => await serve(
-              running: Running(server: next, config: config),
-              state: state, handle: handle, date: date,
-            ),
-          }
-        },
+        ActionRejected(=next, cause) => fail(server: next, error: Error(
+          operation: "web.respond", context: context, message: inspect(cause),
+        )),
+        ActionAccepted(=next) => await serve(
+          running: Running(server: next, config: config),
+          state: state, handle: handle, date: date,
+        ),
       }
     },
   }

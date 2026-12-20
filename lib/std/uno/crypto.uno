@@ -214,34 +214,46 @@ function providerBoolResult(
   }
 }
 
+// OpenSSL computes the same digest as the portable kernels; the portable
+// kernels remain the result on hosts without a usable libcrypto 3, so hashing
+// never becomes unavailable (unlike PBKDF2, which has no bounded portable cost).
 async function rawSha1(of: Bytes): AsyncResult<Bytes, CryptoError> {
-  return Ok(portableSha1(of: of))
+  return rawSha1Sync(of)
 }
 
 function rawSha1Sync(of: Bytes): Result<Bytes, CryptoError> {
-  return Ok(portableSha1(of: of))
+  return match provider.sha1(of: of) {
+    Ok(digest) => Ok(digest),
+    Err(_) => Ok(portableSha1(of: of)),
+  }
 }
 
 async function rawSha256(of: Bytes): AsyncResult<Bytes, CryptoError> {
-  return Ok(portableSha256(of: of))
+  return rawSha256Sync(of)
 }
 
 function rawSha256Sync(of: Bytes): Result<Bytes, CryptoError> {
-  return Ok(portableSha256(of: of))
+  return match provider.sha256(of: of) {
+    Ok(digest) => Ok(digest),
+    Err(_) => Ok(portableSha256(of: of)),
+  }
 }
 
 async function rawHmacSha256(
   key: Bytes,
   data: Bytes,
 ): AsyncResult<Bytes, CryptoError> {
-  return Ok(portableHmacSha256(key: key, data: data))
+  return rawHmacSha256Sync(key, data)
 }
 
 function rawHmacSha256Sync(
   key: Bytes,
   data: Bytes,
 ): Result<Bytes, CryptoError> {
-  return Ok(portableHmacSha256(key: key, data: data))
+  return match provider.hmacSha256(key: key, data: data) {
+    Ok(digest) => Ok(digest),
+    Err(_) => Ok(portableHmacSha256(key: key, data: data)),
+  }
 }
 
 async function rawPbkdf2Sha256(
@@ -2073,8 +2085,4 @@ function reverseBytes(of: List<Bytes>, acc: List<Bytes>): List<Bytes> {
     [head, ...tail] => reverseBytes(of: tail, acc: list.prepend(item: head, onto: acc)),
   }
 }
-
-
-
-
 
