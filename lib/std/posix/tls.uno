@@ -481,10 +481,6 @@ let maximumReadBytes: Int = 16777216
 let closeNotifyWriteMilliseconds: Int = 1000
 let closeNotifyWaitMilliseconds: Int = 250
 
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
 function hasNul(value: String): Int {
   return if (string.contains(of: value, substring: string.fromCodePoint(of: 0))) {
     produce 1
@@ -567,10 +563,6 @@ export function serverConfig(
     privateKeyPath: privateKeyPath,
   ))
 }
-
-// ---------------------------------------------------------------------------
-// Library loading
-// ---------------------------------------------------------------------------
 
 function loaderMode(): CInt {
   return match loadNow.value + loadLocal.value {
@@ -724,10 +716,6 @@ function initialize(library: DynamicLibrary): Result<Symbols, TlsError> {
   }
   return Ok(symbols)
 }
-
-// ---------------------------------------------------------------------------
-// Literal OpenSSL calls
-// ---------------------------------------------------------------------------
 
 function clearErrors(symbols: Symbols): void {
   let =fn = clearErrorsFunction(of: symbols.errorClear)
@@ -884,10 +872,6 @@ function pendingOutput(engine: Engine): Int {
   endBioPending(fn: fn)
   return pending.value
 }
-
-// ---------------------------------------------------------------------------
-// Engine construction and release
-// ---------------------------------------------------------------------------
 
 function openEngine(role: Role): Result<Engine, TlsError> {
   let library = try openFirstLibrary(candidates: sslCandidates)
@@ -1197,10 +1181,6 @@ function abandon(stream: =TlsStream): =Reactor {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Buffers and deadlines
-// ---------------------------------------------------------------------------
-
 function allocate(capacity: Int): =BufferStep {
   let allocated = match capacity + 1 {
     Ok(value) => value,
@@ -1311,10 +1291,6 @@ function remaining(budget: Budget): Result<WaitTimeout, SystemError> {
     produce left
   })
 }
-
-// ---------------------------------------------------------------------------
-// Ciphertext transport over the connection registration
-// ---------------------------------------------------------------------------
 
 function wireRead(
   reactor: =Reactor,
@@ -1442,10 +1418,6 @@ function restoreReadable(
     Watching(=next) => WireWriteFailed(reactor: next, error: error),
   }
 }
-
-// ---------------------------------------------------------------------------
-// The TLS driver
-// ---------------------------------------------------------------------------
 
 /// Move every pending ciphertext byte from the output BIO to the connection.
 function flush(stream: =TlsStream, budget: Budget): =DriveStep {
@@ -1759,10 +1731,6 @@ function verifiedClient(stream: =TlsStream): =DriveStep {
   }
   return Driven(stream: resumed, outcome: Completed)
 }
-
-// ---------------------------------------------------------------------------
-// Public operations
-// ---------------------------------------------------------------------------
 
 /// Upgrade an already-connected socket (for example after a STARTTLS-style
 /// negotiation such as PostgreSQL's SSLRequest) to a verified TLS client

@@ -20749,7 +20749,6 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<
       let scrutTy = synthExpr(e: scrut, tenv: r0.ctx.tenv)
       produce checkLinearMatchArms(scrutTy: scrutTy, span: span, entry: r0.ctx, scrutinee: MatchBorrowSource(value: scrut, owners: owners, before: ctx.env), diags: r0.diags, armEnvs: [], arms: pats)
     },
-    // Block-local bindings go out of scope with the block.
     EBlock(items: items, span: _) => {
       let inner = checkLinearBlock(items: items, ctx: ctx, discardTail: discardTail, diags: diags)
       produce LR(
@@ -20788,7 +20787,6 @@ function checkLinearExprOpen(e: Expr, ctx: LCtx, discardTail: Bool, diags: List<
       }
       produce checkLinearPinnedExprs(items: items, pinned: [], moved: [], ctx: ctx, diags: d1)
     },
-    // A record literal packages owners exactly like a linear constructor.
     ERecord(fields: vals, span: _) => {
       let values = recordValues(fields: vals)
       let moved = liveOwners(names: packagedLinearNames(e: e, tenv: ctx.tenv), env: ctx.env)
@@ -21775,12 +21773,9 @@ function borrowFreeNamed(name: String, tenv: TypeEnv, depth: Int, varsFree: Bool
     // Compiler-owned storage is itself an owner, never a derived address.
     TBool => Yes,
     _ => match lookupTy(tenv: tenv, name: externAddressKey(typeName: name)) {
-      // Scalar carrier, known C arithmetic type, or function capability.
       TInt | TUnit | TFun(params: _, ret: _) => Yes,
-      // Explicit pointer/array/view spelling, or an unknown typedef.
       TBool | TStr => No,
       _ => match lookupTy(tenv: tenv, name: typeSchemaName(typeName: name)) {
-        // A single-constructor Uno nominal holds exactly its fields.
         TFun(params: params, ret: _) => borrowFreeTys(tys: list.map(over: params, transform: (param: LabeledValue<Ty>) => param.value), tenv: tenv, depth: match depth + 1 { Ok(next) => next, Err(_) => depth }, varsFree: varsFree),
         _ => No,
       },
@@ -21813,7 +21808,6 @@ function packagedLinearNames(e: Expr, tenv: TypeEnv): List<String> {
       produce packagedLinearNamesAll(items: argumentValues(args: vals), tenv: tenv, acc: [])
     } else { produce [] },
     ERecord(fields: fields, span: _) => packagedLinearNamesAll(items: recordValues(fields: fields), tenv: tenv, acc: []),
-    // `owner |> Ctor(...)` is `Ctor(owner, ...)`.
     EPipe(op: PipeNormal, subject: subject, stage: stage, span: _) => match stage {
       ECall(callee: callee, args: vals, span: _) => if (isLinearTransferConstructor(callee: callee, tenv: tenv) == Yes) {
         produce packagedLinearNamesAll(items: list.prepend(item: subject, onto: argumentValues(args: vals)), tenv: tenv, acc: [])

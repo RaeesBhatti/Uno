@@ -812,7 +812,6 @@ extern "<netdb.h>" for posix {
   function "dlerror" as loaderError(): DynamicError
   function "dlclose" as closeLibrary(library: DynamicLibrary): CInt
 
-  // ---- OpenSSL 3 (libssl and its libcrypto dependency) ----
   function type "unsigned long (*)(void)" as =UnsignedLongFunction {
     symbol as unsignedLongFunction(of: DynamicSymbol): =UnsignedLongFunction
     call as callUnsignedLong(fn: *=UnsignedLongFunction): HostULong
@@ -961,7 +960,6 @@ extern "<netdb.h>" for posix {
     end as endSetBio(fn: =SetBioFunction): void
   }
 
-  // ---- zlib ----
   function type "char const *(*)(void)" as =ZlibVersionFunction {
     symbol as zlibVersionFunction(of: DynamicSymbol): =ZlibVersionFunction
     call as callZlibVersion(fn: *=ZlibVersionFunction): ConstText
@@ -1120,10 +1118,8 @@ extern "<netdb.h>" for posix {
   thread callback WorkerCallback as transferWorkerCallback implements transferWorker
 }
 
-// ---------------------------------------------------------------------------
 // Worker protocol constants. These numbers are transmitted in the fixed error
 // event and decoded by `failureMessage`; C defines no policy.
-// ---------------------------------------------------------------------------
 
 function cancelledError(): CInt { return CInt(value: 1) }
 function timeoutError(): CInt { return CInt(value: 2) }
@@ -1173,10 +1169,6 @@ function unexpectedEofError(): Int { return 167772454 }
 // zlib-side detail codes that are not zlib return values.
 function truncatedCompressionDetail(): Int { return 1000 }
 function trailingCompressionDetail(): Int { return 1001 }
-
-// ---------------------------------------------------------------------------
-// Host arithmetic and error recording
-// ---------------------------------------------------------------------------
 
 function fail(task: TaskView, code: CInt, detail: Int): CInt {
   if (errorCode(of: task).value == 0) {
@@ -1368,10 +1360,6 @@ function stopRequested(task: TaskView): Int {
     || transferExpired(task: task).value != 0)
 }
 
-// ---------------------------------------------------------------------------
-// Event pipe
-// ---------------------------------------------------------------------------
-
 function writeBytes(task: TaskView, source: ByteView, length: Int): CInt {
   if (length == 0) {
     return CInt(value: 1)
@@ -1557,10 +1545,6 @@ function readRequestBody(task: TaskView, destination: CharView, capacity: Int): 
   record(task: task, code: pipeError(), detail: code)
   return -1
 }
-
-// ---------------------------------------------------------------------------
-// Byte/text helpers over linear host storage
-// ---------------------------------------------------------------------------
 
 function at(view: CharView, index: Int): CharView {
   return charOffset(of: view, by: HostSize(value: index))
@@ -1842,10 +1826,6 @@ function appendAuthority(
   return appendNumber(task: task, scratchBuffer: scratchBuffer, value: port)
 }
 
-// ---------------------------------------------------------------------------
-// URL parsing: https://host[:port][/path][?query][#fragment]
-// ---------------------------------------------------------------------------
-
 function authorityEnd(task: TaskView, source: CharView, index: Int, length: Int): Int {
   if (index >= length || failed(task: task) == 1) {
     return length
@@ -1892,7 +1872,6 @@ function portNumber(task: TaskView, source: CharView, portStart: Int, end: Int, 
   if (portStart >= end) {
     return defaultPort
   }
-  // portStart is the ':' separator.
   let digits = plus(task: task, left: portStart, right: 1)
   if (digits >= end) {
     return defaultPort
@@ -2157,10 +2136,6 @@ function parseInitialTargets(task: TaskView): CInt {
   return CInt(value: 1)
 }
 
-// ---------------------------------------------------------------------------
-// TCP
-// ---------------------------------------------------------------------------
-
 function socketError(task: TaskView, descriptor: CInt): Int {
   writeInt(of: optionValue(of: task), to: CInt(value: 0))
   writeSocketLength(of: optionLength(of: task), to: HostSocketLength(value: 4))
@@ -2297,10 +2272,6 @@ function connectTcp(task: TaskView, host: CharView, port: Int): CInt {
   hostFreeAddresses(list: list)
   return connected
 }
-
-// ---------------------------------------------------------------------------
-// TLS (OpenSSL 3 through dlsym'd symbols)
-// ---------------------------------------------------------------------------
 
 function clearTlsErrors(task: TaskView): void {
   let =fn = clearErrorsFunction(of: symErrClear(of: task))
@@ -2632,10 +2603,6 @@ function closeConnection(task: TaskView): void {
   setIoEnd(of: task, to: HostSize(value: 0))
   return void
 }
-
-// ---------------------------------------------------------------------------
-// Transport: raw socket while talking to a plain proxy, otherwise TLS.
-// ---------------------------------------------------------------------------
 
 function waitSocket(task: TaskView, readable: Bool): CInt {
   let events = if (readable) { produce pollReadable.value } else { produce pollWritable.value }
@@ -2976,10 +2943,6 @@ function nextLine(task: TaskView, scanned: Int, tooLong: CInt): CInt {
   return nextLine(task: task, scanned: pending, tooLong: tooLong)
 }
 
-// ---------------------------------------------------------------------------
-// Response heads
-// ---------------------------------------------------------------------------
-
 function accountHead(task: TaskView, length: Int): CInt {
   let next = plus(task: task, left: headBytes(of: task).value, right: length)
   if (failed(task: task) == 1) {
@@ -3222,10 +3185,6 @@ function readFinalHead(task: TaskView): CInt {
   }
   return CInt(value: 1)
 }
-
-// ---------------------------------------------------------------------------
-// Requests
-// ---------------------------------------------------------------------------
 
 function lineEndIndex(task: TaskView, block: CharView, index: Int): Int {
   let code = charAt(view: block, index: index)
@@ -3552,10 +3511,6 @@ function finishHandshake(task: TaskView): CInt {
   return CInt(value: 1)
 }
 
-// ---------------------------------------------------------------------------
-// Redirects (HTTPS-only; credentials never cross origins)
-// ---------------------------------------------------------------------------
-
 function redirectStatus(status: Int): Int {
   return asInt(value: status == 300 || status == 301 || status == 302 || status == 303
     || status == 307 || status == 308)
@@ -3701,10 +3656,6 @@ function prepareRedirect(task: TaskView): CInt {
   setRedirectsFollowed(of: task, to: CInt(value: plus(task: task, left: followed, right: 1)))
   return CInt(value: 1)
 }
-
-// ---------------------------------------------------------------------------
-// Response bodies
-// ---------------------------------------------------------------------------
 
 function emitBody(task: TaskView, source: CharView, length: Int): CInt {
   if (length == 0) {
@@ -3980,10 +3931,6 @@ function readBody(task: TaskView): CInt {
   return readUntilClose(task: task)
 }
 
-// ---------------------------------------------------------------------------
-// Transfer driver
-// ---------------------------------------------------------------------------
-
 function attempt(task: TaskView): CInt {
   if (openConnection(task: task).value == 0
     || composeRequest(task: task).value == 0
@@ -4085,10 +4032,6 @@ function reportFailure(task: TaskView): void {
 function transferWorker(context: VoidPointer): VoidPointer {
   return transferWorkerTask(task: taskView(of: context))
 }
-
-// ===========================================================================
-// Managed owner: configuration, provider loading, resources, start/join.
-// ===========================================================================
 
 export type Config = Config(
   method: String,
