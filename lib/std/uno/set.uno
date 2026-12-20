@@ -25,9 +25,9 @@ export function find<T>(set: Set<T>, item: T): Option<T> {
   return list.find(in: set.items, item)
 }
 
-/// Project to a list (loses set identity). Prefer staying in `Set` when possible.
+/// Project to a list in first-seen insertion order.
 export function toList<T>(set: Set<T>): List<T> {
-  return set.items
+  return list.reverse(of: set.items)
 }
 
 function foldInsert<T>(items: List<T>, into: Set<T>): Set<T> {

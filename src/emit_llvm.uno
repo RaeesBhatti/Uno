@@ -542,6 +542,7 @@ function llvmCoreTypeDefs(): String {
     + "%UnoArcStringCache = type { i64, i64, i64 }\n"
     + "%UnoArcReservation = type { %UnoObjectHeader, i64 }\n"
     + "%UnoArcWrapper = type { %UnoObjectHeader, i64, %UnoVal }\n"
+    + "%UnoArcField = type { ptr, i64 }\n"
     + "%UnoArcSchema = type { ptr, i64, i64, ptr }\n"
     + "%UnoArcNamed = type { %UnoObjectHeader, ptr, i64 }\n"
     + "%UnoArcClosure = type { %UnoObjectHeader, ptr, i64, %UnoVal, ptr }\n%UnoClosureEntry = type { ptr, ptr, %UnoVal }\n"
@@ -584,11 +585,11 @@ function llvmRuntimeGlobals(): String {
     + "@.str.inspect.float_format = private unnamed_addr constant [6 x i8] c\"%.17g\\00\"\n"
     + "@.str.panic.prefix = private unnamed_addr constant [12 x i8] c\"uno panic: \\00\"\n"
     + "@.str.panic.match = private unnamed_addr constant [23 x i8] c\"non-exhaustive match: \\00\"\n"
-    + "@.uno.arc.probe.fields = private constant [1 x ptr] [ptr @.str.arc.value]\n"
+    + "@.uno.arc.probe.fields = private constant [1 x %UnoArcField] [%UnoArcField { ptr @.str.arc.value, i64 5 }]\n"
     + "@.uno.arc.probe.schema = private constant %UnoArcSchema { ptr @.str.arc.named, i64 9, i64 1, ptr @.uno.arc.probe.fields }\n"
     + "@.uno.arc.probe.other.schema = private constant %UnoArcSchema { ptr @.str.arc.other, i64 9, i64 1, ptr @.uno.arc.probe.fields }\n"
     + "@.uno.arc.probe.record.schema = private constant %UnoArcSchema { ptr @.str.arc.named, i64 10, i64 1, ptr @.uno.arc.probe.fields }\n"
-    + "@.uno.arc.null.fields = private constant [0 x ptr] zeroinitializer\n"
+    + "@.uno.arc.null.fields = private constant [0 x %UnoArcField] zeroinitializer\n"
     + "@.uno.arc.null.schema = private constant %UnoArcSchema { ptr @.str.arc.null, i64 9, i64 0, ptr @.uno.arc.null.fields }\n"
     + "@.uno.arc.probe.nullary = private constant %UnoArcNamed { %UnoObjectHeader { i64 -1, i64 4, i64 0 }, ptr @.uno.arc.null.schema, i64 0 }\n\n"
     + "@.uno.arc.empty.list = private constant %UnoArcList { %UnoObjectHeader { i64 -1, i64 6, i64 0 }, i64 0, i64 0, %UnoVal zeroinitializer, %UnoVal zeroinitializer, ptr null }\n\n"
@@ -732,6 +733,7 @@ function coreCtorAliasDeclares(): String {
     + "declare %UnoVal @Overflow()\ndeclare %UnoVal @Overflow_get()\n"
     + "declare %UnoVal @DivisionByZero()\ndeclare %UnoVal @DivisionByZero_get()\n"
     + "declare %UnoVal @OutOfRange()\ndeclare %UnoVal @OutOfRange_get()\n"
+    + "declare %UnoVal @uno_core_arithmetic_err(%UnoVal)\n"
 }
 
 export function emitModuleRuntimePreamble(selectedTarget: Target): String {
@@ -1349,6 +1351,7 @@ let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, _, deferredFunc
     + "%UnoArcStringCache = type { i64, i64, i64 }\n"
     + "%UnoArcReservation = type { %UnoObjectHeader, i64 }\n"
     + "%UnoArcWrapper = type { %UnoObjectHeader, i64, %UnoVal }\n"
+    + "%UnoArcField = type { ptr, i64 }\n"
     + "%UnoArcSchema = type { ptr, i64, i64, ptr }\n"
     + "%UnoArcNamed = type { %UnoObjectHeader, ptr, i64 }\n"
     + "%UnoArcClosure = type { %UnoObjectHeader, ptr, i64, %UnoVal, ptr }\n%UnoClosureEntry = type { ptr, ptr, %UnoVal }\n"
@@ -1388,11 +1391,11 @@ let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, _, deferredFunc
     + "@.str.inspect.float_format = private unnamed_addr constant [6 x i8] c\"%.17g\\00\"\n"
     + "@.str.panic.prefix = private unnamed_addr constant [12 x i8] c\"uno panic: \\00\"\n"
     + "@.str.panic.match = private unnamed_addr constant [23 x i8] c\"non-exhaustive match: \\00\"\n"
-    + "@.uno.arc.probe.fields = private constant [1 x ptr] [ptr @.str.arc.value]\n"
+    + "@.uno.arc.probe.fields = private constant [1 x %UnoArcField] [%UnoArcField { ptr @.str.arc.value, i64 5 }]\n"
     + "@.uno.arc.probe.schema = private constant %UnoArcSchema { ptr @.str.arc.named, i64 9, i64 1, ptr @.uno.arc.probe.fields }\n"
     + "@.uno.arc.probe.other.schema = private constant %UnoArcSchema { ptr @.str.arc.other, i64 9, i64 1, ptr @.uno.arc.probe.fields }\n"
     + "@.uno.arc.probe.record.schema = private constant %UnoArcSchema { ptr @.str.arc.named, i64 10, i64 1, ptr @.uno.arc.probe.fields }\n"
-    + "@.uno.arc.null.fields = private constant [0 x ptr] zeroinitializer\n"
+    + "@.uno.arc.null.fields = private constant [0 x %UnoArcField] zeroinitializer\n"
     + "@.uno.arc.null.schema = private constant %UnoArcSchema { ptr @.str.arc.null, i64 9, i64 0, ptr @.uno.arc.null.fields }\n"
     + "@.uno.arc.probe.nullary = private constant %UnoArcNamed { %UnoObjectHeader { i64 -1, i64 4, i64 0 }, ptr @.uno.arc.null.schema, i64 0 }\n\n"
     + "@.uno.arc.empty.list = private constant %UnoArcList { %UnoObjectHeader { i64 -1, i64 6, i64 0 }, i64 0, i64 0, %UnoVal zeroinitializer, %UnoVal zeroinitializer, ptr null }\n\n"
@@ -1821,6 +1824,7 @@ function emitLlvmUnitRuntime(seed: Int): String {
 function nativeOwnsSource(module: LoadedModule): Pred {
   return match module.webImplementation {
     SourceImplementation => Yes,
+    CanonicalRuntime(path: "std/uno/set.mjs") | CanonicalRuntime(path: "std/uno/record.mjs") => Yes,
     CanonicalRuntime(path: _) => No,
     OptimizedWebRuntime(path: _) => Yes,
   }
@@ -4682,6 +4686,27 @@ function emitCoreCtorAliases(strs: StrTable): String {
     + coreGet(strs: strs, name: "Overflow", fallback: 5)
     + coreGet(strs: strs, name: "DivisionByZero", fallback: 6)
     + coreGet(strs: strs, name: "OutOfRange", fallback: 7)
+    + "@.uno.core.err.Overflow = private constant %UnoArcWrapper { %UnoObjectHeader { i64 -1, i64 3, i64 0 }, i64 7, "
+    + "%UnoVal { i64 13, i64 ptrtoint (ptr @.uno.core.adt.Overflow to i64) } }\n"
+    + "@.uno.core.err.DivisionByZero = private constant %UnoArcWrapper { %UnoObjectHeader { i64 -1, i64 3, i64 0 }, i64 7, "
+    + "%UnoVal { i64 13, i64 ptrtoint (ptr @.uno.core.adt.DivisionByZero to i64) } }\n"
+    + "define %UnoVal @uno_core_arithmetic_err(%UnoVal %child) {\nentry:\n"
+    + "  %tag = extractvalue %UnoVal %child, 0\n"
+    + "  %managed = icmp eq i64 %tag, 13\n"
+    + "  %payload = extractvalue %UnoVal %child, 1\n"
+    + "  %division = icmp eq i64 %payload, ptrtoint (ptr @.uno.core.adt.DivisionByZero to i64)\n"
+    + "  %overflow = icmp eq i64 %payload, ptrtoint (ptr @.uno.core.adt.Overflow to i64)\n"
+    + "  %canonical = or i1 %division, %overflow\n"
+    + "  %static = and i1 %managed, %canonical\n"
+    + "  br i1 %static, label %immortal, label %boxed\n"
+    + "immortal:\n"
+    + "  %wrapper = select i1 %division, ptr @.uno.core.err.DivisionByZero, ptr @.uno.core.err.Overflow\n"
+    + "  %address = ptrtoint ptr %wrapper to i64\n"
+    + "  %result = insertvalue %UnoVal { i64 13, i64 0 }, i64 %address, 1\n"
+    + "  ret %UnoVal %result\n"
+    + "boxed:\n"
+    + "  %original = call %UnoVal @uno_v_err(%UnoVal %child)\n"
+    + "  ret %UnoVal %original\n}\n\n"
 }
 
 function coreGet(strs: StrTable, name: String, fallback: Int): String {
@@ -4695,9 +4720,12 @@ function coreGet(strs: StrTable, name: String, fallback: Int): String {
 }
 
 function coreGetFixed(name: String, id: Int): String {
-  return "define %UnoVal @" + name + "_get() {\nentry:\n"
-    + "  %r = call %UnoVal @uno_v_adt0(ptr @.str." + util.intToString(n: id) + ")\n"
-    + "  ret %UnoVal %r\n}\n\n"
+  let schema = "@.uno.core.schema." + name
+  let immortal = "@.uno.core.adt." + name
+  return schema + " = private constant %UnoArcSchema { ptr @.str." + util.intToString(n: id) + ", i64 9, i64 0, ptr null }\n"
+    + immortal + " = private constant %UnoArcNamed { %UnoObjectHeader { i64 -1, i64 4, i64 0 }, ptr " + schema + ", i64 0 }\n"
+    + "define %UnoVal @" + name + "_get() {\nentry:\n"
+    + "  ret %UnoVal { i64 13, i64 ptrtoint (ptr " + immortal + " to i64) }\n}\n\n"
     + "define %UnoVal @" + name + "() {\nentry:\n"
     + "  %r = call %UnoVal @" + name + "_get()\n"
     + "  ret %UnoVal %r\n}\n\n"
@@ -5662,7 +5690,7 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  %value = call %UnoVal @uno_arc_string_publish_root(ptr %header)\n"
       + "  ret %UnoVal %value\n"
       + "failed:\n  call void @uno_panic(ptr @.str.arc.alloc)\n  unreachable\n}\n\n"
-      + "define %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 %semantic_tag, ptr %fields, ptr %children, i64 %count) {\nentry:\n"
+      + "define %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 %semantic_tag, ptr %fields, ptr %children, i64 %count, i1 %sized) {\nentry:\n"
       + "  %name_missing = icmp eq ptr %name, null\n"
       + "  %negative = icmp slt i64 %count, 0\n"
       + "  %has_items = icmp sgt i64 %count, 0\n"
@@ -5685,7 +5713,8 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  %child_size = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %count, i64 16)\n"
       + "  %child_bytes = extractvalue { i64, i1 } %child_size, 0\n"
       + "  %child_overflow = extractvalue { i64, i1 } %child_size, 1\n"
-      + "  %field_size = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %count, i64 8)\n"
+      + "  %field_width = ptrtoint ptr getelementptr (%UnoArcField, ptr null, i64 1) to i64\n"
+      + "  %field_size = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %count, i64 %field_width)\n"
       + "  %field_bytes = extractvalue { i64, i1 } %field_size, 0\n"
       + "  %field_overflow = extractvalue { i64, i1 } %field_size, 1\n"
       + "  %base0 = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %metadata, i64 %child_bytes)\n"
@@ -5742,13 +5771,27 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_retain(%UnoVal %child)\n"
       + "  %target_child_slot = getelementptr %UnoVal, ptr %stored_children, i64 %index\n"
       + "  store %UnoVal %child, ptr %target_child_slot, align 8\n"
-      + "  %source_field_slot = getelementptr ptr, ptr %fields, i64 %index\n"
+      + "  %c_field_slot = getelementptr ptr, ptr %fields, i64 %index\n"
+      + "  %sized_field_slot = getelementptr %UnoArcField, ptr %fields, i64 %index\n"
+      + "  %source_field_slot = select i1 %sized, ptr %sized_field_slot, ptr %c_field_slot\n"
       + "  %field = load ptr, ptr %source_field_slot, align 8\n"
       + "  %field_missing = icmp eq ptr %field, null\n"
-      + "  br i1 %field_missing, label %failed_after_allocate, label %store_field\n"
+      + "  br i1 %field_missing, label %failed_after_allocate, label %field_length\n"
+      + "field_length:\n"
+      + "  br i1 %sized, label %load_length, label %c_length\n"
+      + "load_length:\n"
+      + "  %length_slot = getelementptr %UnoArcField, ptr %sized_field_slot, i64 0, i32 1\n"
+      + "  %sized_length = load i64, ptr %length_slot, align 8\n"
+      + "  br label %store_field\n"
+      + "c_length:\n"
+      + "  %c_length_value = call i64 @strlen(ptr %field)\n"
+      + "  br label %store_field\n"
       + "store_field:\n"
-      + "  %target_field_slot = getelementptr ptr, ptr %stored_fields, i64 %index\n"
-      + "  store ptr %field, ptr %target_field_slot, align 8\n"
+      + "  %length = phi i64 [ %sized_length, %load_length ], [ %c_length_value, %c_length ]\n"
+      + "  %target_field_slot = getelementptr %UnoArcField, ptr %stored_fields, i64 %index\n"
+      + "  %field_data = insertvalue %UnoArcField poison, ptr %field, 0\n"
+      + "  %field_label = insertvalue %UnoArcField %field_data, i64 %length, 1\n"
+      + "  store %UnoArcField %field_label, ptr %target_field_slot, align 8\n"
       + "  %next = add nuw i64 %index, 1\n"
       + "  br label %copy_loop\n"
       + "publish:\n"
@@ -5767,17 +5810,20 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
       + "define %UnoVal @uno_v_adt0(ptr %name) {\nentry:\n"
-      + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 9, ptr null, ptr null, i64 0)\n"
+      + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 9, ptr null, ptr null, i64 0, i1 false)\n"
       + "  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_adt1(ptr %name, %UnoVal %child) {\nentry:\n"
       + "  %fields = alloca [1 x ptr], align 8\n"
       + "  %children = alloca [1 x %UnoVal], align 8\n"
       + "  store ptr @.str.arc.value, ptr %fields, align 8\n"
       + "  store %UnoVal %child, ptr %children, align 8\n"
-      + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 9, ptr %fields, ptr %children, i64 1)\n"
+      + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 9, ptr %fields, ptr %children, i64 1, i1 false)\n"
       + "  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_rec(ptr %name, ptr %fields, ptr %children, i64 %count) {\nentry:\n"
-      + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 10, ptr %fields, ptr %children, i64 %count)\n"
+      + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 10, ptr %fields, ptr %children, i64 %count, i1 false)\n"
+      + "  ret %UnoVal %r\n}\n\n"
+      + "define %UnoVal @uno_v_rec_sized(ptr %name, ptr %fields, ptr %children, i64 %count) {\nentry:\n"
+      + "  %r = call %UnoVal @uno_arc_named_allocate_dynamic(ptr %name, i64 10, ptr %fields, ptr %children, i64 %count, i1 true)\n"
       + "  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_some(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_v_some(%UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_ok(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_v_ok(%UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
@@ -6000,6 +6046,42 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "bad_entry:\n"
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
+      + "define internal i64 @uno_record_key_index(%UnoVal %base, %UnoVal %key) {\nentry:\n"
+      + "  %tag = extractvalue %UnoVal %key, 0\n"
+      + "  switch i64 %tag, label %absent [ i64 1, label %integer i64 13, label %string ]\n"
+      + "integer:\n"
+      + "  %buffer = alloca [21 x i8], align 1\n"
+      + "  %number = extractvalue %UnoVal %key, 1\n"
+      + "  %printed = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buffer, i64 21, ptr @.str.inspect.int_format, i64 %number)\n"
+      + "  %integer_length = sext i32 %printed to i64\n"
+      + "  br label %lookup\n"
+      + "string:\n"
+      + "  %text = call ptr @uno_as_bytes(%UnoVal %key)\n"
+      + "  %length = call i64 @uno_string_len(%UnoVal %key)\n"
+      + "  br label %lookup\n"
+      + "lookup:\n"
+      + "  %wanted = phi ptr [ %buffer, %integer ], [ %text, %string ]\n"
+      + "  %wanted_length = phi i64 [ %integer_length, %integer ], [ %length, %string ]\n"
+      + "  %index = call i64 @uno_arc_named_field_index_sized(%UnoVal %base, ptr %wanted, i64 %wanted_length)\n"
+      + "  ret i64 %index\n"
+      + "absent:\n"
+      + "  ret i64 -1\n}\n\n"
+      + "define %UnoVal @uno_record_has(%UnoVal %base, %UnoVal %key) {\nentry:\n"
+      + "  %index = call i64 @uno_record_key_index(%UnoVal %base, %UnoVal %key)\n"
+      + "  %found = icmp sge i64 %index, 0\n"
+      + "  %result = call %UnoVal @uno_v_bool(i1 %found)\n"
+      + "  ret %UnoVal %result\n}\n\n"
+      + "define %UnoVal @uno_record_get(%UnoVal %base, %UnoVal %key) {\nentry:\n"
+      + "  %index = call i64 @uno_record_key_index(%UnoVal %base, %UnoVal %key)\n"
+      + "  %found = icmp sge i64 %index, 0\n"
+      + "  br i1 %found, label %present, label %absent\n"
+      + "present:\n"
+      + "  %child = call %UnoVal @uno_arc_named_project(%UnoVal %base, i64 %index)\n"
+      + "  %result = call %UnoVal @uno_arc_v_some(%UnoVal %child)\n"
+      + "  call void @uno_arc_release(%UnoVal %child)\n"
+      + "  ret %UnoVal %result\n"
+      + "absent:\n"
+      + "  ret %UnoVal { i64 4, i64 0 }\n}\n\n"
       + "define %UnoVal @uno_index_get(%UnoVal %base, %UnoVal %key) {\nentry:\n"
       + "  %base_tag = extractvalue %UnoVal %base, 0\n"
       + "  %low_tag = and i64 %base_tag, 255\n"
@@ -6066,18 +6148,7 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  %dict_result = call %UnoVal @uno_dict_get(%UnoVal %base, %UnoVal %key)\n"
       + "  ret %UnoVal %dict_result\n"
       + "ordinary_record:\n"
-      + "  %key_tag = extractvalue %UnoVal %key, 0\n"
-      + "  %key_managed = icmp eq i64 %key_tag, 13\n"
-      + "  br i1 %key_managed, label %record_find, label %failed\n"
-      + "record_find:\n"
-      + "  %wanted = call ptr @uno_as_cstr(%UnoVal %key)\n"
-      + "  %record_index = call i64 @uno_arc_named_field_index(%UnoVal %base, ptr %wanted)\n"
-      + "  %record_found = icmp sge i64 %record_index, 0\n"
-      + "  br i1 %record_found, label %record_value, label %absent\n"
-      + "record_value:\n"
-      + "  %record_child = call %UnoVal @uno_arc_named_project(%UnoVal %base, i64 %record_index)\n"
-      + "  %record_result = call %UnoVal @uno_arc_v_some(%UnoVal %record_child)\n"
-      + "  call void @uno_arc_release(%UnoVal %record_child)\n"
+      + "  %record_result = call %UnoVal @uno_record_get(%UnoVal %base, %UnoVal %key)\n"
       + "  ret %UnoVal %record_result\n"
       + "absent:\n"
       + "  ret %UnoVal { i64 4, i64 0 }\n"
@@ -6466,9 +6537,10 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  %named_prefix0 = phi %UnoVal [ %named_acc, %named_item ], [ %named_separated, %named_separator ]\n"
       + "  %fields_ptr = getelementptr %UnoArcSchema, ptr %schema, i64 0, i32 3\n"
       + "  %fields = load ptr, ptr %fields_ptr, align 8\n"
-      + "  %field_slot = getelementptr ptr, ptr %fields, i64 %named_index\n"
-      + "  %field = load ptr, ptr %field_slot, align 8\n"
-      + "  %field_length = call i64 @strlen(ptr %field)\n"
+      + "  %field_slot = getelementptr %UnoArcField, ptr %fields, i64 %named_index\n"
+      + "  %field_label_pair = load %UnoArcField, ptr %field_slot, align 8\n"
+      + "  %field = extractvalue %UnoArcField %field_label_pair, 0\n"
+      + "  %field_length = extractvalue %UnoArcField %field_label_pair, 1\n"
       + "  %field_text = call %UnoVal @uno_v_str(ptr %field, i64 %field_length)\n"
       + "  %colon_text = call %UnoVal @uno_v_str(ptr @.str.inspect.colon, i64 2)\n"
       + "  %field_label = call %UnoVal @uno_inspect_concat_owned(%UnoVal %field_text, %UnoVal %colon_text)\n"
@@ -6648,7 +6720,23 @@ function runtimeArcDefinitions(seed: Int): String {
       + "count:\n"
       + "  %count_result = call %UnoVal @uno_arc_named_allocate(ptr @.uno.arc.probe.schema, ptr null, i64 0)\n"
       + "  ret %UnoVal %count_result\n}\n\n"
+      + "define i1 @uno_arc_field_equal(ptr %left, i64 %left_length, ptr %right, i64 %right_length) {\nentry:\n"
+      + "  %same_length = icmp eq i64 %left_length, %right_length\n"
+      + "  br i1 %same_length, label %compare, label %different\n"
+      + "compare:\n"
+      + "  %order = call i32 @memcmp(ptr %left, ptr %right, i64 %left_length)\n"
+      + "  %equal = icmp eq i32 %order, 0\n"
+      + "  ret i1 %equal\n"
+      + "different:\n  ret i1 false\n}\n\n"
       + "define i64 @uno_arc_named_field_index(%UnoVal %value, ptr %wanted) {\nentry:\n"
+      + "  %missing = icmp eq ptr %wanted, null\n"
+      + "  br i1 %missing, label %failed, label %lookup\n"
+      + "lookup:\n"
+      + "  %length = call i64 @strlen(ptr %wanted)\n"
+      + "  %index = call i64 @uno_arc_named_field_index_sized(%UnoVal %value, ptr %wanted, i64 %length)\n"
+      + "  ret i64 %index\n"
+      + "failed:\n  call void @uno_panic(ptr @.str.arc.alloc)\n  unreachable\n}\n\n"
+      + "define i64 @uno_arc_named_field_index_sized(%UnoVal %value, ptr %wanted, i64 %wanted_length) {\nentry:\n"
       + "  %tag = extractvalue %UnoVal %value, 0\n"
       + "  %managed = icmp eq i64 %tag, 13\n"
       + "  %wanted_missing = icmp eq ptr %wanted, null\n"
@@ -6677,10 +6765,11 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %done = icmp eq i64 %index, %count\n"
       + "  br i1 %done, label %absent, label %body\n"
       + "body:\n"
-      + "  %field_slot = getelementptr ptr, ptr %fields, i64 %index\n"
-      + "  %field = load ptr, ptr %field_slot, align 8\n"
-      + "  %order = call i32 @strcmp(ptr %field, ptr %wanted)\n"
-      + "  %found = icmp eq i32 %order, 0\n"
+      + "  %field_slot = getelementptr %UnoArcField, ptr %fields, i64 %index\n"
+      + "  %label = load %UnoArcField, ptr %field_slot, align 8\n"
+      + "  %field = extractvalue %UnoArcField %label, 0\n"
+      + "  %field_length = extractvalue %UnoArcField %label, 1\n"
+      + "  %found = call i1 @uno_arc_field_equal(ptr %field, i64 %field_length, ptr %wanted, i64 %wanted_length)\n"
       + "  br i1 %found, label %present, label %miss\n"
       + "miss:\n"
       + "  %next = add nuw i64 %index, 1\n"
@@ -7967,14 +8056,17 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %done = icmp eq i64 %index, %left_count\n"
       + "  br i1 %done, label %equal, label %body\n"
       + "body:\n"
-      + "  %left_slot = getelementptr ptr, ptr %left_fields, i64 %index\n"
-      + "  %right_slot = getelementptr ptr, ptr %right_fields, i64 %index\n"
-      + "  %left_field = load ptr, ptr %left_slot, align 8\n"
+      + "  %left_slot = getelementptr %UnoArcField, ptr %left_fields, i64 %index\n"
+      + "  %right_slot = getelementptr %UnoArcField, ptr %right_fields, i64 %index\n"
+      + "  %left_label = load %UnoArcField, ptr %left_slot, align 8\n"
     )
     let =builder12 = appendBuilder(builder: builder11, text: ""
-      + "  %right_field = load ptr, ptr %right_slot, align 8\n"
-      + "  %order = call i32 @strcmp(ptr %left_field, ptr %right_field)\n"
-      + "  %field_equal = icmp eq i32 %order, 0\n"
+      + "  %right_label = load %UnoArcField, ptr %right_slot, align 8\n"
+      + "  %left_field = extractvalue %UnoArcField %left_label, 0\n"
+      + "  %right_field = extractvalue %UnoArcField %right_label, 0\n"
+      + "  %left_length = extractvalue %UnoArcField %left_label, 1\n"
+      + "  %right_length = extractvalue %UnoArcField %right_label, 1\n"
+      + "  %field_equal = call i1 @uno_arc_field_equal(ptr %left_field, i64 %left_length, ptr %right_field, i64 %right_length)\n"
       + "  br i1 %field_equal, label %matched, label %not_equal\n"
       + "matched:\n"
       + "  %next = add nuw i64 %index, 1\n"
@@ -11200,7 +11292,10 @@ function buildAliasesGo(
         let runtimeFile = modules.libraryPath(
           relative: "runtime/std/uno/" + name + ".mjs",
         )
-        let pref = match hostFs.presence(file: runtimeFile) {
+        let pref = if (name == "set" || name == "record") {
+          produce manglePath(path: modules.libraryPath(relative: "std/uno/" + name + ".uno"))
+        } else {
+          produce match hostFs.presence(file: runtimeFile) {
           Ok(Present) => "uno_" + name,
           Ok(Missing) => manglePath(path: modules.libraryPath(
             relative: "std/uno/" + name + ".uno",
@@ -11211,6 +11306,7 @@ function buildAliasesGo(
               relative: "std/uno/" + name + ".uno",
             ))
           },
+          }
         }
         let withModule = moduleNamespaces(imp: imp, sourceAlias: alias, prefix: pref, acc: acc)
         let withNamed = match imp {
@@ -11453,7 +11549,7 @@ function emitArcSchemaGlobal(
   let nameId = strId(strs: strs, s: name)
   let fieldValues = emitArcSchemaFieldValues(fields: fields, strs: strs, acc: "")
   let fieldArray = fieldSymbol + " = private constant [" + util.intToString(n: count)
-    + " x ptr] " + if (count == 0) {
+    + " x %UnoArcField] " + if (count == 0) {
       produce "zeroinitializer\n"
     } else {
       produce "[" + fieldValues + "]\n"
@@ -11472,7 +11568,7 @@ function emitArcSchemaFieldValues(
   return match fields {
     [] => acc,
     [field, ...rest] => {
-      let piece = "ptr @.str." + util.intToString(n: strId(strs: strs, s: field))
+      let piece = llvmArcField(id: strId(strs: strs, s: field), name: field)
       produce emitArcSchemaFieldValues(
         fields: rest,
         strs: strs,
@@ -11480,6 +11576,11 @@ function emitArcSchemaFieldValues(
       )
     },
   }
+}
+
+function llvmArcField(id: Int, name: String): String {
+  return "%UnoArcField { ptr @.str." + util.intToString(n: id)
+    + ", i64 " + util.intToString(n: string.utf8ByteLength(of: name)) + " }"
 }
 
 function fieldNames(fields: List<CtorField>, acc: List<String>): List<String> {
@@ -12667,6 +12768,12 @@ function posixExternSymbol(path: String, foreign: String): String {
       "indexOf" => "uno_bytes_index_of",
       _ => "",
     }
+  } else if (path == "rt:uno/record") {
+    return match foreign {
+      "get" => "uno_record_get",
+      "has" => "uno_record_has",
+      _ => "",
+    }
   } else {
     return ""
   }
@@ -13635,6 +13742,9 @@ function emitArmIf(
   let LlvmER(=condSt, condVal) = emitExpr(e: cond, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
   let EmitSt(=condSt1Code, condSt1Meta) = condSt
   let =condSt1 = EmitSt(code: condSt1Code, meta: condSt1Meta)
+  if (condSt1Meta.fnDone == Yes) {
+    return LlvmER(st: condSt1, val: condVal)
+  }
   let condTmp = condSt1Meta.tmp
   let branchLocals = condSt1Meta.locals
   let =st1 = fresh(st: condSt1)
@@ -14083,44 +14193,10 @@ function emitExprNode(
         st: st,
       ),
     },
-    ETry(inner: inner, span: _) => {
-      // `e?` — unwrap Ok; on Err (or non-Ok) early-return the whole value
-      // (true Result propagation, matching the old Rust backend's `prop`).
-      let LlvmER(=innerSt, innerVal) = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
-      let EmitSt(=innerSt1Code, innerSt1Meta) = innerSt
-      let =innerSt1 = EmitSt(code: innerSt1Code, meta: innerSt1Meta)
-      let innerTmp = innerSt1Meta.tmp
-      let innerLocals = innerSt1Meta.locals
-      let =tagged = internStr(st: innerSt1, s: "Ok")
-      let EmitSt(=tagged1Code, tagged1Meta) = tagged
-      let =tagged1 = EmitSt(code: tagged1Code, meta: tagged1Meta)
-      let taggedStrs = tagged1Meta.strs
-      let EmitSt(=st1Code, st1Meta) = tagged1
-      let isOk = reservedTemp(meta: st1Meta, offset: 0)
-      let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
-      let id = util.intToString(n: innerTmp)
-      let okL = "try.ok." + id
-      let errL = "try.err." + id
-      let =st4 = appendCode(
-        st: st1,
-        line: "  " + isOk + " = call i1 @uno_is_tag(%UnoVal " + innerVal
-          + ", ptr @.str." + util.intToString(n: strId(strs: taggedStrs, s: "Ok")) + ")\n"
-          + "  br i1 " + isOk + ", label %" + okL + ", label %" + errL + "\n"
-          + errL + ":\n"
-          + releaseLocalValuesIr(locals: innerLocals)
-          + "  ret %UnoVal " + innerVal + "\n"
-          + okL + ":\n",
-      )
-      let EmitSt(=st5Code, st5Meta) = st4
-      let out = reservedTemp(meta: st5Meta, offset: 0)
-      let =st5 = reserveTemps(code: st5Code, meta: st5Meta, count: 1)
-      let =st6 = appendCode(
-        st: st5,
-        line: "  " + out + " = call %UnoVal @uno_tag_arg(%UnoVal " + innerVal + ", i64 0)\n"
-          + "  call void @uno_arc_release_fast(%UnoVal " + innerVal + ")\n",
-      )
-      // err path returned; ok path continues (fnDone stays No).
-      produce LlvmER(st: st6, val: out)
+    ETry(inner: inner, span: _) => match inner {
+      EBinary(op: op, left: left, right: right, span: _) if emitsCheckedArithmetic(op: op) == Yes =>
+        emitScalarTry(outcome: emitCheckedArithmetic(op: op, left: left, right: right, needError: true, prefix: prefix, aliases: aliases, st: st)),
+      _ => emitWrappedTry(inner: inner, prefix: prefix, aliases: aliases, st: st),
     },
     // POSIX Uno tasks are direct values (the old Rust backend also
     // lowered await as identity); preserving the node still matters to JS,
@@ -14171,6 +14247,31 @@ function emitExprNode(
       st: st,
     ),
   }
+}
+
+function emitWrappedTry(inner: Expr, prefix: String, aliases: List<Alias>, st: =EmitSt): =LlvmER {
+  let LlvmER(=innerSt, innerVal) = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
+  let EmitSt(=code, meta) = innerSt
+  if (meta.fnDone == Yes) {
+    return LlvmER(st: EmitSt(code: code, meta: meta), val: innerVal)
+  }
+  let isOk = reservedTemp(meta: meta, offset: 0)
+  let tag = reservedTemp(meta: meta, offset: 1)
+  let payload = reservedTemp(meta: meta, offset: 2)
+  let id = util.intToString(n: meta.tmp)
+  let okL = "try.ok." + id
+  let errL = "try.err." + id
+  let =reserved = reserveTemps(code: code, meta: meta, count: 3)
+  return LlvmER(
+    st: appendCode(st: reserved, line: "  " + tag + " = call i64 @uno_arc_wrapper_semantic_tag(%UnoVal " + innerVal + ")\n"
+      + "  " + isOk + " = icmp eq i64 " + tag + ", 6\n"
+      + "  br i1 " + isOk + ", label %" + okL + ", label %" + errL + "\n"
+      + errL + ":\n" + releaseLocalValuesIr(locals: meta.locals) + "  ret %UnoVal " + innerVal + "\n"
+      + okL + ":\n"
+      + "  " + payload + " = call %UnoVal @uno_arc_wrapper_project(%UnoVal " + innerVal + ")\n"
+      + "  call void @uno_arc_release_fast(%UnoVal " + innerVal + ")\n"),
+    val: payload,
+  )
 }
 
 function emitUnaryRuntime(
@@ -15183,7 +15284,7 @@ function emitNamedRecord(
   let nn = util.intToString(n: n)
   let =st5 = appendCode(
     st: st4,
-    line: "  " + keys + " = alloca [" + nn + " x ptr]\n"
+    line: "  " + keys + " = alloca [" + nn + " x %UnoArcField]\n"
       + "  " + valsA + " = alloca [" + nn + " x %UnoVal]\n",
   )
   let =st6 = emitRecStores(
@@ -15205,7 +15306,7 @@ function emitNamedRecord(
   let constructorId = strId(strs: strs, s: constructor)
   let =st8 = appendCode(
     st: st7a,
-    line: "  " + t + " = call %UnoVal @uno_v_rec(ptr @.str." + util.intToString(n: constructorId)
+    line: "  " + t + " = call %UnoVal @uno_v_rec_sized(ptr @.str." + util.intToString(n: constructorId)
       + ", ptr " + keys + ", ptr " + valsA + ", i64 " + nn + ")\n"
       + "  call void @uno_arc_release_array(ptr " + valsA + ", i64 " + nn + ")\n",
   )
@@ -15313,9 +15414,9 @@ function emitDictWrapper(entries: String, st: =EmitSt): =LlvmER {
   let =st3 = reserveTemps(code: st3Code, meta: st3Meta, count: 2)
   let =st4 = appendCode(
     st: st3,
-    line: "  " + keys + " = alloca [1 x ptr]\n"
+    line: "  " + keys + " = alloca [1 x %UnoArcField]\n"
       + "  " + values + " = alloca [1 x %UnoVal]\n"
-      + "  store ptr @.str." + util.intToString(n: fieldId) + ", ptr " + keys + "\n"
+      + "  store " + llvmArcField(id: fieldId, name: "entries") + ", ptr " + keys + "\n"
       + "  store %UnoVal " + entries + ", ptr " + values + "\n",
   )
   let EmitSt(=st5Code, st5Meta) = st4
@@ -15323,7 +15424,7 @@ function emitDictWrapper(entries: String, st: =EmitSt): =LlvmER {
   let =st5 = reserveTemps(code: st5Code, meta: st5Meta, count: 1)
   let =st6 = appendCode(
     st: st5,
-    line: "  " + result + " = call %UnoVal @uno_v_rec(ptr @.str."
+    line: "  " + result + " = call %UnoVal @uno_v_rec_sized(ptr @.str."
       + util.intToString(n: constructorId) + ", ptr " + keys + ", ptr " + values
       + ", i64 1)\n"
       + "  call void @uno_arc_release_array(ptr " + values + ", i64 1)\n",
@@ -15357,9 +15458,9 @@ function emitRecStores(
         let ii = util.intToString(n: i)
         let =st3 = appendCode(
           st: st2,
-          line: "  " + kp + " = getelementptr [" + nn + " x ptr], ptr " + keys
+          line: "  " + kp + " = getelementptr [" + nn + " x %UnoArcField], ptr " + keys
             + ", i64 0, i64 " + ii + "\n"
-            + "  store ptr @.str." + util.intToString(n: id) + ", ptr " + kp + "\n"
+            + "  store " + llvmArcField(id: id, name: field.name) + ", ptr " + kp + "\n"
             + "  " + vp + " = getelementptr [" + nn + " x %UnoVal], ptr " + valsA
             + ", i64 0, i64 " + ii + "\n"
             + "  store %UnoVal " + valueVal + ", ptr " + vp + "\n",
@@ -15391,6 +15492,9 @@ function emitIf(
   let LlvmER(=condSt, condVal) = emitExpr(e: cond, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
   let EmitSt(=condSt1Code, condSt1Meta) = condSt
   let =condSt1 = EmitSt(code: condSt1Code, meta: condSt1Meta)
+  if (condSt1Meta.fnDone == Yes) {
+    return LlvmER(st: condSt1, val: condVal)
+  }
   let condTmp = condSt1Meta.tmp
   let branchLocals = condSt1Meta.locals
   let EmitSt(=st1Code, st1Meta) = condSt1
@@ -15819,6 +15923,7 @@ function emitFieldCall(
   return match base {
       EVar(name: modName, span: _) => if (
         isLocalBound(locals: locals, name: rsIdent(name: modName)) == Yes
+          || isModuleValue(sigs: sigs, mangled: prefix + "_" + rsIdent(name: modName)) == Yes
       ) {
         let =field = emitRecordField(
           base: base,
@@ -15898,6 +16003,14 @@ function resolveCallArgs(
   name: String,
   sigs: SigTable,
 ): Option<List<String>> {
+  // The checked AST synthesizes a unary operand labeled `of`; protocol
+  // implementations can name that parameter anything (for example `value`).
+  if (util.startsWith(s: name, prefix: "__uno_protocol_") == Yes && match args {
+    [EmittedCallArgument(argument: LabeledValue(label: Some("of"), value: _), register: _)] => true,
+    _ => false,
+  }) {
+    return Some(callRegisters(args: args))
+  }
   // Reorder when proto is known. Soft-fail (source order) only when the callee
   // is unknown. If a proto is known but labels cannot be ordered → None → emitBad.
   // Prefer: mangled sig → bare name (shape ctors) → stdlib/POSIX protocol.
@@ -16226,7 +16339,7 @@ function emitCtorCall(
   }
 }
 
-type CheckedArithArms = CheckedArithArms(
+type ScalarMatchArms = ScalarMatchArms(
   okBind: Option<String>,
   okBody: Expr,
   errBind: Option<String>,
@@ -16242,12 +16355,12 @@ function checkedArithIntrinsic(op: BinOp): Option<String> {
   }
 }
 
-function matchOkSimpleBinding(pat: Pattern): Option<Option<String>> {
+function matchPayloadBinding(pat: Pattern, name: String): Option<Option<String>> {
   return match pat {
     PResolvedCtor(resolved: resolved) => {
       let layout = ast.resolvedConstructorLayout(resolved: resolved)
       let fields = ast.resolvedConstructorFields(resolved: resolved)
-      produce if (layout.name == "Ok") {
+      produce if (layout.name == name) {
         produce match fields {
           [ConstructorPatternField(index: 0, pattern: PBind(name: name, linear: _))] => Some(Some(name)),
           [ConstructorPatternField(index: 0, pattern: PWild)] => Some(None),
@@ -16261,37 +16374,32 @@ function matchOkSimpleBinding(pat: Pattern): Option<Option<String>> {
   }
 }
 
-function matchErrSimpleBinding(pat: Pattern): Option<Option<String>> {
+function matchFailureBinding(pat: Pattern, result: Bool): Option<Option<String>> {
+  if (result) {
+    return matchPayloadBinding(pat: pat, name: "Err")
+  }
   return match pat {
-    PWild => Some(None),
-    PResolvedCtor(resolved: resolved) => {
-      let layout = ast.resolvedConstructorLayout(resolved: resolved)
-      let fields = ast.resolvedConstructorFields(resolved: resolved)
-      produce if (layout.name == "Err") {
-        produce match fields {
-          [ConstructorPatternField(index: 0, pattern: PBind(name: name, linear: _))] => Some(Some(name)),
-          [ConstructorPatternField(index: 0, pattern: PWild)] => Some(None),
-          _ => None,
-        }
-      } else {
-        produce None
-      }
-    },
+    PResolvedCtor(resolved: resolved) =>
+      ast.resolvedConstructorLayout(resolved: resolved).name == "None" ? Some(None) : None,
     _ => None,
   }
 }
 
-function matchCheckedArithArms(arms: List<MatchArm>): Option<CheckedArithArms> {
+function matchScalarArms(arms: List<MatchArm>, result: Bool): Option<ScalarMatchArms> {
+  let success = result ? "Ok" : "Some"
   return match arms {
     [MatchArm(pattern: p0, guard: None, body: b0), MatchArm(pattern: p1, guard: None, body: b1)] =>
-      match matchOkSimpleBinding(pat: p0) {
-        Some(okBind) => match matchErrSimpleBinding(pat: p1) {
-          Some(errBind) => Some(CheckedArithArms(okBind: okBind, okBody: b0, errBind: errBind, errBody: b1)),
-          None => None,
+      match matchPayloadBinding(pat: p0, name: success) {
+        Some(okBind) => match p1 {
+          PWild => Some(ScalarMatchArms(okBind: okBind, okBody: b0, errBind: None, errBody: b1)),
+          _ => match matchFailureBinding(pat: p1, result: result) {
+            Some(errBind) => Some(ScalarMatchArms(okBind: okBind, okBody: b0, errBind: errBind, errBody: b1)),
+            None => None,
+          },
         },
-        None => match matchErrSimpleBinding(pat: p0) {
-          Some(errBind) => match matchOkSimpleBinding(pat: p1) {
-            Some(okBind) => Some(CheckedArithArms(okBind: okBind, okBody: b1, errBind: errBind, errBody: b0)),
+        None => match matchFailureBinding(pat: p0, result: result) {
+          Some(errBind) => match matchPayloadBinding(pat: p1, name: success) {
+            Some(okBind) => Some(ScalarMatchArms(okBind: okBind, okBody: b1, errBind: errBind, errBody: b0)),
             None => None,
           },
           None => None,
@@ -16301,69 +16409,98 @@ function matchCheckedArithArms(arms: List<MatchArm>): Option<CheckedArithArms> {
   }
 }
 
-function emitCheckedArithMatch(
+type =ScalarOutcome = ScalarOutcome(st: =EmitSt, succeeded: String, payload: String)
+
+function emitsCheckedArithmetic(op: BinOp): Pred {
+  return match op {
+    OpAdd | OpSub | OpMul | OpDiv | OpRem => Yes,
+    _ => No,
+  }
+}
+
+function emitCheckedArithmetic(
   op: BinOp,
-  intrinsic: String,
   left: Expr,
   right: Expr,
-  matched: CheckedArithArms,
+  needError: Bool,
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt,
-  position: ExprPosition,
-): =LlvmER {
+): =ScalarOutcome {
   let rt = match binRt(op: op) {
     Some(name) => name,
     None => panic("checked arith missing runtime fallback"),
   }
-  let LlvmER(=leftSt, leftVal) = emitExpr(e: left, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
-  let LlvmER(=rightSt, rightVal) = emitExpr(e: right, prefix: prefix, aliases: aliases, st: leftSt, position: ValuePosition)
-  let EmitSt(=st0Code, st0Meta) = rightSt
+  let EmitSt(=code, meta) = st
+  let outerLocals = meta.locals
+  let input = [LabeledValue(label: None, value: left), LabeledValue(label: None, value: right)]
+  let EmittedCallArguments(=argSt, args) = emitCallArguments(
+    args: input, prefix: prefix, aliases: aliases, st: EmitSt(code: code, meta: meta), acc: [],
+  )
+  let EmitSt(=st0Code, st0Meta) = argSt
+  if (st0Meta.fnDone == Yes) {
+    return ScalarOutcome(st: setLocalsWithoutRelease(st: EmitSt(code: st0Code, meta: st0Meta), locals: outerLocals), succeeded: "false", payload: "%zero_val")
+  }
+  let inputRegisters = callRegisters(args: args)
+  let leftVal = match inputRegisters { [value, _] => value, _ => panic("native checked arithmetic arity") }
+  let rightVal = match inputRegisters { [_, value] => value, _ => panic("native checked arithmetic arity") }
   let id = util.intToString(n: st0Meta.tmp)
-  let outerLocals = st0Meta.locals
-  let slot = reservedTemp(meta: st0Meta, offset: 0)
-  let ltag = reservedTemp(meta: st0Meta, offset: 1)
-  let rtag = reservedTemp(meta: st0Meta, offset: 2)
-  let lInt = reservedTemp(meta: st0Meta, offset: 3)
-  let rInt = reservedTemp(meta: st0Meta, offset: 4)
-  let bothInt = reservedTemp(meta: st0Meta, offset: 5)
-  let lNum = reservedTemp(meta: st0Meta, offset: 6)
-  let rNum = reservedTemp(meta: st0Meta, offset: 7)
-  let pair = reservedTemp(meta: st0Meta, offset: 8)
-  let resNum = reservedTemp(meta: st0Meta, offset: 9)
-  let ovf = reservedTemp(meta: st0Meta, offset: 10)
-  let boxed = reservedTemp(meta: st0Meta, offset: 11)
-  let slowScr = reservedTemp(meta: st0Meta, offset: 12)
-  let slowTag = reservedTemp(meta: st0Meta, offset: 13)
-  let slowIsOk = reservedTemp(meta: st0Meta, offset: 14)
-  let slowOkV = reservedTemp(meta: st0Meta, offset: 15)
-  let slowErrV = reservedTemp(meta: st0Meta, offset: 16)
-  let ovfV = reservedTemp(meta: st0Meta, offset: 17)
-  let okVal = reservedTemp(meta: st0Meta, offset: 18)
-  let errVal = reservedTemp(meta: st0Meta, offset: 19)
-  let =st1 = reserveTemps(code: st0Code, meta: st0Meta, count: 20)
+  let ltag = reservedTemp(meta: st0Meta, offset: 0)
+  let rtag = reservedTemp(meta: st0Meta, offset: 1)
+  let lInt = reservedTemp(meta: st0Meta, offset: 2)
+  let rInt = reservedTemp(meta: st0Meta, offset: 3)
+  let bothInt = reservedTemp(meta: st0Meta, offset: 4)
+  let lNum = reservedTemp(meta: st0Meta, offset: 5)
+  let rNum = reservedTemp(meta: st0Meta, offset: 6)
+  let pair = reservedTemp(meta: st0Meta, offset: 7)
+  let resNum = reservedTemp(meta: st0Meta, offset: 8)
+  let ovf = reservedTemp(meta: st0Meta, offset: 9)
+  let boxed = reservedTemp(meta: st0Meta, offset: 10)
+  let slowScr = reservedTemp(meta: st0Meta, offset: 11)
+  let slowTag = reservedTemp(meta: st0Meta, offset: 12)
+  let slowIsOk = reservedTemp(meta: st0Meta, offset: 13)
+  let slowVal = reservedTemp(meta: st0Meta, offset: 14)
+  let ovfVal = reservedTemp(meta: st0Meta, offset: 15)
+  let zero = reservedTemp(meta: st0Meta, offset: 16)
+  let min = reservedTemp(meta: st0Meta, offset: 17)
+  let negOne = reservedTemp(meta: st0Meta, offset: 18)
+  let invalid = reservedTemp(meta: st0Meta, offset: 19)
+  let divZeroVal = reservedTemp(meta: st0Meta, offset: 20)
+  let success = reservedTemp(meta: st0Meta, offset: 21)
+  let payload = reservedTemp(meta: st0Meta, offset: 22)
+  let =st1 = reserveTemps(code: st0Code, meta: st0Meta, count: 23)
   let intL = "arith.int." + id
   let slowL = "arith.slow." + id
-  let slowOkL = "arith.slow.ok." + id
-  let slowErrL = "arith.slow.err." + id
   let ovfL = "arith.ovf." + id
-  let okL = "arith.ok." + id
-  let errL = "arith.err." + id
+  let divZeroL = "arith.zero." + id
+  let intOkL = "arith.int.ok." + id
   let endL = "arith.end." + id
-  let relLeft = if (util.startsWith(s: leftVal, prefix: "{") == Yes || leftVal == "zeroinitializer") {
-    produce ""
-  } else {
-    produce "  call void @uno_arc_release_fast(%UnoVal " + leftVal + ")\n"
-  }
-  let relRight = if (util.startsWith(s: rightVal, prefix: "{") == Yes || rightVal == "zeroinitializer") {
-    produce ""
-  } else {
-    produce "  call void @uno_arc_release_fast(%UnoVal " + rightVal + ")\n"
+  let divLike = op == OpDiv || op == OpRem
+  let intOp = match checkedArithIntrinsic(op: op) {
+    Some(intrinsic) => "  " + pair + " = call { i64, i1 } @" + intrinsic + "(i64 " + lNum + ", i64 " + rNum + ")\n"
+      + "  " + resNum + " = extractvalue { i64, i1 } " + pair + ", 0\n"
+      + "  " + ovf + " = extractvalue { i64, i1 } " + pair + ", 1\n"
+      + "  br i1 " + ovf + ", label %" + ovfL + ", label %" + intOkL + "\n"
+      + intOkL + ":\n",
+    None => {
+      let operation = op == OpDiv ? "sdiv" : "srem"
+      produce "  " + zero + " = icmp eq i64 " + rNum + ", 0\n"
+        + "  " + min + " = icmp eq i64 " + lNum + ", -9223372036854775808\n"
+        + "  " + negOne + " = icmp eq i64 " + rNum + ", -1\n"
+        + "  " + ovf + " = and i1 " + min + ", " + negOne + "\n"
+        + "  " + invalid + " = or i1 " + zero + ", " + ovf + "\n"
+        + "  br i1 " + invalid + ", label %arith.div.failed." + id + ", label %" + intOkL + "\n"
+        + "arith.div.failed." + id + ":\n"
+        + "  br i1 " + zero + ", label %" + divZeroL + ", label %" + ovfL + "\n"
+        + divZeroL + ":\n"
+        + (needError ? "  " + divZeroVal + " = call %UnoVal @DivisionByZero_get()\n" : "")
+        + "  br label %" + endL + "\n" + intOkL + ":\n"
+        + "  " + resNum + " = " + operation + " i64 " + lNum + ", " + rNum + "\n"
+    },
   }
   let =st2 = appendCode(
     st: st1,
-    line: "  " + slot + " = alloca %UnoVal\n"
-      + "  " + ltag + " = extractvalue %UnoVal " + leftVal + ", 0\n"
+    line: "  " + ltag + " = extractvalue %UnoVal " + leftVal + ", 0\n"
       + "  " + rtag + " = extractvalue %UnoVal " + rightVal + ", 0\n"
       + "  " + lInt + " = icmp eq i64 " + ltag + ", 1\n"
       + "  " + rInt + " = icmp eq i64 " + rtag + ", 1\n"
@@ -16372,42 +16509,62 @@ function emitCheckedArithMatch(
       + intL + ":\n"
       + "  " + lNum + " = extractvalue %UnoVal " + leftVal + ", 1\n"
       + "  " + rNum + " = extractvalue %UnoVal " + rightVal + ", 1\n"
-      + "  " + pair + " = call { i64, i1 } @" + intrinsic + "(i64 " + lNum + ", i64 " + rNum + ")\n"
-      + "  " + resNum + " = extractvalue { i64, i1 } " + pair + ", 0\n"
-      + "  " + ovf + " = extractvalue { i64, i1 } " + pair + ", 1\n"
+      + intOp
       + "  " + boxed + " = insertvalue %UnoVal { i64 1, i64 0 }, i64 " + resNum + ", 1\n"
-      + "  br i1 " + ovf + ", label %" + ovfL + ", label %" + okL + "\n"
+      + "  br label %" + endL + "\n"
       + slowL + ":\n"
       + "  " + slowScr + " = call %UnoVal @" + rt + "(%UnoVal " + leftVal + ", %UnoVal " + rightVal + ")\n"
-      + relLeft + relRight
       + "  " + slowTag + " = call i64 @uno_arc_wrapper_semantic_tag(%UnoVal " + slowScr + ")\n"
       + "  " + slowIsOk + " = icmp eq i64 " + slowTag + ", 6\n"
-      + "  br i1 " + slowIsOk + ", label %" + slowOkL + ", label %" + slowErrL + "\n"
-      + slowOkL + ":\n"
-      + "  " + slowOkV + " = call %UnoVal @uno_arc_wrapper_project(%UnoVal " + slowScr + ")\n"
+      + "  " + slowVal + " = call %UnoVal @uno_arc_wrapper_project(%UnoVal " + slowScr + ")\n"
       + "  call void @uno_arc_release_fast(%UnoVal " + slowScr + ")\n"
-      + "  br label %" + okL + "\n"
-      + slowErrL + ":\n"
-      + "  " + slowErrV + " = call %UnoVal @uno_arc_wrapper_project(%UnoVal " + slowScr + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + slowScr + ")\n"
-      + "  br label %" + errL + "\n"
+      + "  br label %" + endL + "\n"
       + ovfL + ":\n"
-      + "  " + ovfV + " = call %UnoVal @Overflow_get()\n"
-      + "  br label %" + errL + "\n"
-      + okL + ":\n"
-      + "  " + okVal + " = phi %UnoVal [ " + boxed + ", %" + intL + " ], [ " + slowOkV + ", %" + slowOkL + " ]\n",
+      + (needError ? "  " + ovfVal + " = call %UnoVal @Overflow_get()\n" : "")
+      + "  br label %" + endL + "\n"
+      + endL + ":\n"
+      + "  " + success + " = phi i1 [ true, %" + intOkL + " ], [ " + slowIsOk + ", %" + slowL + " ], [ false, %" + ovfL + " ]"
+      + (divLike ? ", [ false, %" + divZeroL + " ]" : "") + "\n"
+      + "  " + payload + " = phi %UnoVal [ " + boxed + ", %" + intOkL + " ], [ " + slowVal + ", %" + slowL + " ], [ "
+      + (needError ? ovfVal : "zeroinitializer") + ", %" + ovfL + " ]"
+      + (divLike ? ", [ " + (needError ? divZeroVal : "zeroinitializer") + ", %" + divZeroL + " ]" : "") + "\n",
   )
-  let =okBound = match matched.okBind {
-    Some(name) => bindOwnedLocal(st: clearFnDone(st: st2), name: Some(rsIdent(name: name)), val: okVal),
-    None => appendCode(st: clearFnDone(st: st2), line: "  call void @uno_arc_release_fast(%UnoVal " + okVal + ")\n"),
+  return ScalarOutcome(st: restoreLocals(st: st2, locals: outerLocals), succeeded: success, payload: payload)
+}
+
+function emitScalarMatch(outcome: =ScalarOutcome, matched: ScalarMatchArms, prefix: String, aliases: List<Alias>, position: ExprPosition): =LlvmER {
+  let ScalarOutcome(=st, success, payload) = outcome
+  let EmitSt(=code, meta) = st
+  if (meta.fnDone == Yes) {
+    return LlvmER(st: EmitSt(code: code, meta: meta), val: "%zero_val")
   }
-  let LlvmER(=okBodySt, okBodyVal) = match matched.okBody {
+  let outerLocals = meta.locals
+  let id = util.intToString(n: meta.tmp)
+  let slot = reservedTemp(meta: meta, offset: 0)
+  let okL = "scalar.ok." + id
+  let errL = "scalar.err." + id
+  let endL = "scalar.end." + id
+  let =reserved = reserveTemps(code: code, meta: meta, count: 1)
+  let =allocated = match position {
+    ValuePosition => appendCode(st: reserved, line: "  " + slot + " = alloca %UnoVal\n"),
+    ReturnPosition => reserved,
+  }
+  let =st2 = appendCode(st: allocated, line: "  br i1 " + success + ", label %" + okL + ", label %" + errL + "\n" + okL + ":\n")
+  let =okBound = match matched.okBind {
+    Some(name) => bindOwnedLocal(st: st2, name: Some(rsIdent(name: name)), val: payload),
+    None => releaseValues(values: [payload], st: st2),
+  }
+  let =okBody = match matched.okBody {
     EBlock(items: items, span: _) => emitArmBlock(
       items: items, cleanupLocals: outerLocals, slot: slot, endL: endL,
       prefix: prefix, aliases: aliases, st: okBound, last: "%zero_val", position: position, exitPosition: position,
     ),
     EReturn(inner: inner, span: _) => emitExpr(e: inner, prefix: prefix, aliases: aliases, st: okBound, position: ReturnPosition),
     _ => emitExpr(e: matched.okBody, prefix: prefix, aliases: aliases, st: okBound, position: position),
+  }
+  let LlvmER(=okBodySt, okBodyVal) = match position {
+    ReturnPosition => finishFunctionReturn(result: okBody),
+    ValuePosition => okBody,
   }
   let EmitSt(=okB1Code, okB1Meta) = okBodySt
   let =okB1 = EmitSt(code: okB1Code, meta: okB1Meta)
@@ -16421,22 +16578,22 @@ function emitCheckedArithMatch(
       line: "  store %UnoVal " + okBodyVal + ", ptr " + slot + "\n  br label %" + endL + "\n",
     )
   }
-  let =errStart = appendCode(
-    st: afterOk,
-    line: errL + ":\n"
-      + "  " + errVal + " = phi %UnoVal [ " + ovfV + ", %" + ovfL + " ], [ " + slowErrV + ", %" + slowErrL + " ]\n",
-  )
+  let =errStart = appendCode(st: afterOk, line: errL + ":\n")
   let =errBound = match matched.errBind {
-    Some(name) => bindOwnedLocal(st: clearFnDone(st: errStart), name: Some(rsIdent(name: name)), val: errVal),
-    None => appendCode(st: clearFnDone(st: errStart), line: "  call void @uno_arc_release_fast(%UnoVal " + errVal + ")\n"),
+    Some(name) => bindOwnedLocal(st: errStart, name: Some(rsIdent(name: name)), val: payload),
+    None => releaseValues(values: [payload], st: errStart),
   }
-  let LlvmER(=errBodySt, errBodyVal) = match matched.errBody {
+  let =errBody = match matched.errBody {
     EBlock(items: items, span: _) => emitArmBlock(
       items: items, cleanupLocals: outerLocals, slot: slot, endL: endL,
       prefix: prefix, aliases: aliases, st: errBound, last: "%zero_val", position: position, exitPosition: position,
     ),
     EReturn(inner: inner, span: _) => emitExpr(e: inner, prefix: prefix, aliases: aliases, st: errBound, position: ReturnPosition),
     _ => emitExpr(e: matched.errBody, prefix: prefix, aliases: aliases, st: errBound, position: position),
+  }
+  let LlvmER(=errBodySt, errBodyVal) = match position {
+    ReturnPosition => finishFunctionReturn(result: errBody),
+    ValuePosition => errBody,
   }
   let EmitSt(=errB1Code, errB1Meta) = errBodySt
   let =errB1 = EmitSt(code: errB1Code, meta: errB1Meta)
@@ -16463,6 +16620,125 @@ function emitCheckedArithMatch(
   }
 }
 
+function emitScalarTry(outcome: =ScalarOutcome): =LlvmER {
+  let ScalarOutcome(=st, success, payload) = outcome
+  let EmitSt(=code, meta) = st
+  if (meta.fnDone == Yes) {
+    return LlvmER(st: EmitSt(code: code, meta: meta), val: "%zero_val")
+  }
+  let id = util.intToString(n: meta.tmp)
+  let boxed = reservedTemp(meta: meta, offset: 0)
+  let okL = "try.ok." + id
+  let errL = "try.err." + id
+  let =reserved = reserveTemps(code: code, meta: meta, count: 1)
+  // The failure escapes through the Result ABI. Both checked arithmetic
+  // errors have immutable static wrappers in that ABI.
+  return LlvmER(st: appendCode(st: reserved, line: "  br i1 " + success + ", label %" + okL + ", label %" + errL + "\n"
+    + errL + ":\n"
+    + "  " + boxed + " = call %UnoVal @uno_core_arithmetic_err(%UnoVal " + payload + ")\n"
+    + releaseValuesIr(values: [payload])
+    + releaseLocalValuesIr(locals: meta.locals)
+    + "  ret %UnoVal " + boxed + "\n" + okL + ":\n"), val: payload)
+}
+
+type ByteMatch = ByteResult | ByteOption
+
+function byteMatchKind(callee: Expr, prefix: String, aliases: List<Alias>, meta: EmitMeta): Option<ByteMatch> {
+  let member = match callee {
+    EField(base: EVar(name: _, span: _), name: name, span: _) | EVar(name: name, span: _) => name,
+    _ => "",
+  }
+  if (member != "readU8" && member != "get") {
+    return None
+  }
+  let bytesPrefix = manglePath(path: modules.libraryPath(relative: "std/uno/bytes.uno"))
+  let fromBytes = match callee {
+    EField(base: EVar(name: moduleName, span: _), name: _, span: _) =>
+      isLocalBound(locals: meta.locals, name: rsIdent(name: moduleName)) == No
+        && isModuleValue(sigs: meta.sigs, mangled: prefix + "_" + rsIdent(name: moduleName)) == No
+        && lookupAlias(aliases: aliases, name: moduleName) == Some(bytesPrefix),
+    EVar(name: name, span: _) =>
+      prefix == bytesPrefix && isLocalBound(locals: meta.locals, name: rsIdent(name: name)) == No,
+    _ => false,
+  }
+  return if (fromBytes) {
+    produce Some(member == "readU8" ? ByteResult : ByteOption)
+  } else {
+    produce None
+  }
+}
+
+function emitByteRead(args: List<LabeledValue<Expr>>, needError: Bool, prefix: String, aliases: List<Alias>, st: =EmitSt): =ScalarOutcome {
+  let EmitSt(=code, meta) = st
+  let outerLocals = meta.locals
+  let borrowedSlot = match args {
+    [LabeledValue(label: Some("of"), value: EVar(name: name, span: _)), LabeledValue(label: Some("at"), value: _)] =>
+      lookupLocalSlot(locals: outerLocals, name: rsIdent(name: name)),
+    _ => None,
+  }
+  let =arguments = match borrowedSlot {
+    Some(slot) => match args {
+      [dataArg, atArg] => {
+        // A shared local stays alive while evaluating the index and loading
+        // the byte. This path needs neither a new retain nor a temporary owner.
+        let data = reservedTemp(meta: meta, offset: 0)
+        let =reserved = reserveTemps(code: code, meta: meta, count: 1)
+        let =loaded = appendCode(st: reserved, line: "  " + data + " = load %UnoVal, ptr " + slot + "\n")
+        produce emitCallArguments(args: [atArg], prefix: prefix, aliases: aliases, st: loaded,
+          acc: [EmittedCallArgument(argument: dataArg, register: data)])
+      },
+      _ => panic("native byte read arity"),
+    },
+    None => emitCallArguments(args: args, prefix: prefix, aliases: aliases, st: EmitSt(code: code, meta: meta), acc: []),
+  }
+  let EmittedCallArguments(=argSt, evaluated) = arguments
+  let EmitSt(=argCode, argMeta) = argSt
+  if (argMeta.fnDone == Yes) {
+    return ScalarOutcome(st: setLocalsWithoutRelease(st: EmitSt(code: argCode, meta: argMeta), locals: outerLocals), succeeded: "false", payload: "%zero_val")
+  }
+  let labels = ["of", "at"]
+  let ordered = orderLabeledGo(args: effectiveCallArguments(args: evaluated, proto: labels), proto: labels, acc: [], used: [])
+  let data = match ordered { Some([value, _]) => value, _ => panic("native byte read missing input") }
+  let index = match ordered { Some([_, value]) => value, _ => panic("native byte read missing index") }
+  let id = util.intToString(n: argMeta.tmp)
+  let readL = "byte.read." + id
+  let failL = "byte.fail." + id
+  let endL = "byte.end." + id
+  let at = reservedTemp(meta: argMeta, offset: 0)
+  let length = reservedTemp(meta: argMeta, offset: 1)
+  let valid = reservedTemp(meta: argMeta, offset: 2)
+  let bytesPtr = reservedTemp(meta: argMeta, offset: 3)
+  let address = reservedTemp(meta: argMeta, offset: 4)
+  let byte = reservedTemp(meta: argMeta, offset: 5)
+  let number = reservedTemp(meta: argMeta, offset: 6)
+  let scalar = reservedTemp(meta: argMeta, offset: 7)
+  let error = reservedTemp(meta: argMeta, offset: 8)
+  let payload = reservedTemp(meta: argMeta, offset: 9)
+  let header = reservedTemp(meta: argMeta, offset: 10)
+  let lengthPtr = reservedTemp(meta: argMeta, offset: 11)
+  let storagePtr = reservedTemp(meta: argMeta, offset: 12)
+  let =reserved = reserveTemps(code: argCode, meta: argMeta, count: 13)
+  let =emitted = appendCode(st: reserved, line: "  " + at + " = call i64 @uno_as_int(%UnoVal " + index + ")\n"
+    + "  " + header + " = call ptr @uno_arc_string_header(%UnoVal " + data + ")\n"
+    + "  " + lengthPtr + " = getelementptr %UnoArcString, ptr " + header + ", i64 0, i32 1\n"
+    + "  " + length + " = load i64, ptr " + lengthPtr + ", align 8\n"
+    + "  " + valid + " = icmp ult i64 " + at + ", " + length + "\n"
+    + "  br i1 " + valid + ", label %" + readL + ", label %" + failL + "\n"
+    + readL + ":\n"
+    + "  " + storagePtr + " = getelementptr %UnoArcString, ptr " + header + ", i64 0, i32 6\n"
+    + "  " + bytesPtr + " = load ptr, ptr " + storagePtr + ", align 8\n"
+    + "  " + address + " = getelementptr i8, ptr " + bytesPtr + ", i64 " + at + "\n"
+    + "  " + byte + " = load i8, ptr " + address + ", align 1\n"
+    + "  " + number + " = zext i8 " + byte + " to i64\n"
+    + "  " + scalar + " = insertvalue %UnoVal { i64 1, i64 0 }, i64 " + number + ", 1\n"
+    + "  br label %" + endL + "\n" + failL + ":\n"
+    + (needError ? "  " + error + " = call %UnoVal @OutOfRange_get()\n" : "")
+    + "  br label %" + endL + "\n" + endL + ":\n"
+    + "  " + payload + " = phi %UnoVal [ " + scalar + ", %" + readL + " ], [ "
+    + (needError ? error : "zeroinitializer") + ", %" + failL + " ]\n")
+  return ScalarOutcome(st: restoreLocals(st: emitted, locals: outerLocals), succeeded: valid, payload: payload)
+}
+
 function emitMatch(
   scrut: Expr,
   arms: List<MatchArm>,
@@ -16470,22 +16746,26 @@ function emitMatch(
   aliases: List<Alias>,
   st: =EmitSt, position: ExprPosition): =LlvmER {
   return match scrut {
-    EBinary(op: op, left: left, right: right, span: _) => match checkedArithIntrinsic(op: op) {
-      Some(intrinsic) => match matchCheckedArithArms(arms: arms) {
-        Some(matched) => emitCheckedArithMatch(
-          op: op,
-          intrinsic: intrinsic,
-          left: left,
-          right: right,
-          matched: matched,
-          prefix: prefix,
-          aliases: aliases,
-          st: st,
-          position: position,
-        ),
-        None => emitMatchGeneral(scrut: scrut, arms: arms, prefix: prefix, aliases: aliases, st: st, position: position),
-      },
+    EBinary(op: op, left: left, right: right, span: _) if emitsCheckedArithmetic(op: op) == Yes => match matchScalarArms(arms: arms, result: true) {
+      Some(matched) => emitScalarMatch(
+        outcome: emitCheckedArithmetic(op: op, left: left, right: right, needError: match matched.errBind { Some(_) => true, None => false }, prefix: prefix, aliases: aliases, st: st),
+        matched: matched, prefix: prefix, aliases: aliases, position: position,
+      ),
       None => emitMatchGeneral(scrut: scrut, arms: arms, prefix: prefix, aliases: aliases, st: st, position: position),
+    },
+    ECall(callee: callee, args: args, span: _) => {
+      let EmitSt(=code, meta) = st
+      let =viewed = EmitSt(code: code, meta: meta)
+      produce match byteMatchKind(callee: callee, prefix: prefix, aliases: aliases, meta: meta) {
+        Some(kind) => match matchScalarArms(arms: arms, result: kind == ByteResult) {
+          Some(matched) => emitScalarMatch(
+            outcome: emitByteRead(args: args, needError: match matched.errBind { Some(_) => true, None => false }, prefix: prefix, aliases: aliases, st: viewed),
+            matched: matched, prefix: prefix, aliases: aliases, position: position,
+          ),
+          None => emitMatchGeneral(scrut: scrut, arms: arms, prefix: prefix, aliases: aliases, st: viewed, position: position),
+        },
+        None => emitMatchGeneral(scrut: scrut, arms: arms, prefix: prefix, aliases: aliases, st: viewed, position: position),
+      }
     },
     _ => emitMatchGeneral(scrut: scrut, arms: arms, prefix: prefix, aliases: aliases, st: st, position: position),
   }
