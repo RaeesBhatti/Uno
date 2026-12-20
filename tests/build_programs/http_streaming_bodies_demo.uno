@@ -33,6 +33,7 @@ import {
   ActionAccepted,
   ActionRejected,
   ProtocolError,
+  ResponseTooLarge,
   InvalidServerState,
   HttpRequest,
   HttpStreamingRequest,
@@ -118,10 +119,25 @@ type Scenario =
   | ContentLengthUpload
   | ChunkedUpload
   | ChunkedUploadLimits
+  /// Chunked framing received with the head that `beginStreamingBody` must
+  /// reject before delivering anything.
+  | MalformedChunkedBody(framing: String)
+  | PipelinedAfterChunkedBody
+  | ChunkQueueLimit
+
+let nul: String = string.fromCodePoint(of: 0)
 
 let allScenarios: List<Scenario> = [
   ChunkedKeepAlive, ServerSentEvents, ChunkedRejections,
   ContentLengthUpload, ChunkedUpload, ChunkedUploadLimits,
+  MalformedChunkedBody(framing: "5;ext=a\n" + nul + "\u{D}bad\u{D}\nhello\u{D}\n0\u{D}\n\u{D}\n"),
+  MalformedChunkedBody(framing: "5;ext=a\nb\u{D}\nhello\u{D}\n0\u{D}\n\u{D}\n"),
+  MalformedChunkedBody(framing: "5;ext=" + string.fromCodePoint(of: 233) + "\u{D}\nhello\u{D}\n0\u{D}\n\u{D}\n"),
+  MalformedChunkedBody(framing: "5\u{D}\nhello\u{D}\n0\u{D}\n:empty-name\u{D}\n\u{D}\n"),
+  MalformedChunkedBody(framing: "5\u{D}\nhello\u{D}\n0\u{D}\n obs-folded: yes\u{D}\n\u{D}\n"),
+  MalformedChunkedBody(framing: "5\u{D}\nhello\u{D}\n0\u{D}\nbad header name: val\u{D}\n\u{D}\n"),
+  PipelinedAfterChunkedBody,
+  ChunkQueueLimit,
 ]
 
 function runScenarios(
@@ -156,6 +172,7 @@ let date: String = "Thu, 01 Jan 1970 00:00:00 GMT"
 type Step =
   | BeginChunked
   | SendChunk(text: String)
+  | SendBytes(size: Int)
   | Finish
   | BeginSse(headers: List<Header>)
   | SendSse(event: SseEvent)
@@ -164,6 +181,7 @@ type Step =
   | CloseClient
   | Pump
   | Rejects(step: Step)
+  | RejectsAsTooLarge(step: Step)
 
 type =Performed = Performed(
   server: =Server,
@@ -216,6 +234,19 @@ function perform(
         failure: Some(inspect(step) + " before any request"),
       ),
       Some(found) => match step {
+        RejectsAsTooLarge(inner) => match apply(server: server, connection: found, step: inner) {
+          ActionRejected(=next, ResponseTooLarge(_, _)) => perform(
+            server: next, connection: Some(found), steps: rest, timeout: timeout, reversed: reversed,
+          ),
+          ActionRejected(=next, error) => Performed(
+            server: next, connection: Some(found), events: list.reverse(of: reversed),
+            failure: Some(inspect(inner) + " rejected without ResponseTooLarge: " + inspect(error)),
+          ),
+          ActionAccepted(=next) => Performed(
+            server: next, connection: Some(found), events: list.reverse(of: reversed),
+            failure: Some("expected ResponseTooLarge for " + inspect(inner)),
+          ),
+        },
         Rejects(inner) => match apply(server: server, connection: found, step: inner) {
           ActionRejected(=next, _) => perform(
             server: next, connection: Some(found), steps: rest, timeout: timeout, reversed: reversed,
@@ -251,6 +282,9 @@ function apply(server: =Server, connection: Connection, step: Step): =ActionStep
     SendChunk(text) => httpServer.sendChunk(
       server: server, connection: connection, chunk: bytes.fromUtf8(of: text),
     ),
+    SendBytes(size) => httpServer.sendChunk(
+      server: server, connection: connection, chunk: uploadBody(size: size),
+    ),
     Finish => httpServer.finishChunkedResponse(server: server, connection: connection),
     BeginSse(headers) => httpServer.beginSseResponse(
       server: server, connection: connection, headers: headers, date: date,
@@ -268,7 +302,7 @@ function apply(server: =Server, connection: Connection, step: Step): =ActionStep
       server: server, connection: connection, maximumBodyBytes: maximumBytes,
     ),
     CloseClient => httpServer.closeClient(server: server, connection: connection),
-    Pump | Rejects(_) => ActionRejected(
+    Pump | Rejects(_) | RejectsAsTooLarge(_) => ActionRejected(
       server: server, error: InvalidServerState(message: "not an action"),
     ),
   }
@@ -446,6 +480,63 @@ function runScenario(server: =Server, client: =Socket, timeout: WaitTimeout, sce
         ),
       ],
       code: 250,
+    ),
+    MalformedChunkedBody(framing) => exchange(
+      server: server, client: client, timeout: timeout, connection: None,
+      exchanges: [
+        Exchange(
+          send: "POST /bad HTTP/1.1\u{D}\nHost: x\u{D}\nTransfer-Encoding: chunked\u{D}\n\u{D}\n" + framing,
+          steps: [Pump, Rejects(step: BeginBody(maximumBytes: 100)), CloseClient, Pump],
+          events: "stream /bad;",
+          receive: ReadToEnd(text: ""),
+        ),
+      ],
+      code: 270,
+    ),
+    // The pipelined request is far larger than the first body's framing
+    // budget; only bytes of the chunked body itself count against it.
+    PipelinedAfterChunkedBody => exchange(
+      server: server, client: client, timeout: timeout, connection: None,
+      exchanges: [
+        Exchange(
+          send: "POST /first HTTP/1.1\u{D}\nHost: x\u{D}\nTransfer-Encoding: chunked\u{D}\n\u{D}\n5\u{D}\nhello\u{D}\n0\u{D}\n\u{D}\n"
+            + "POST /second HTTP/1.1\u{D}\nHost: x\u{D}\nConnection: close\u{D}\nContent-Length: 9000\u{D}\n\u{D}\n"
+            + repeat(text: "y", count: 9000, acc: ""),
+          steps: [Pump, BeginBody(maximumBytes: 5), Pump],
+          events: "stream /first;chunk(hello);end;",
+          receive: Nothing,
+        ),
+        Exchange(
+          send: "",
+          steps: [Respond(status: 200, reason: "OK", body: "first"), Pump],
+          events: "req /second;",
+          receive: ReadAtLeast(text: plainResponse(connection: "keep-alive", body: "first")),
+        ),
+        Exchange(
+          send: "",
+          steps: [Respond(status: 200, reason: "OK", body: "second"), Pump],
+          events: "closed;",
+          receive: ReadToEnd(text: plainResponse(connection: "close", body: "second")),
+        ),
+      ],
+      code: 280,
+    ),
+    // Nothing is drained between the sends, so the second chunk would grow
+    // the queue past 4 MiB; the response stays open for smaller chunks.
+    ChunkQueueLimit => exchange(
+      server: server, client: client, timeout: timeout, connection: None,
+      exchanges: [
+        Exchange(
+          send: "GET /flood HTTP/1.1\u{D}\nHost: x\u{D}\n\u{D}\n",
+          steps: [
+            Pump, BeginChunked, SendBytes(size: 3145728),
+            RejectsAsTooLarge(step: SendBytes(size: 2097152)), SendChunk(text: "tail"), CloseClient, Pump,
+          ],
+          events: "req /flood;",
+          receive: Nothing,
+        ),
+      ],
+      code: 290,
     ),
     ChunkedUploadLimits => exchange(
       server: server, client: client, timeout: timeout, connection: None,
@@ -952,6 +1043,9 @@ function boundaryCode(): Int {
     "multipart/form-data; boundary=\"abc",
     "multipart/form-data; boundary=a{b",
     "multipart/form-data; boundary",
+    "multipart/form-data; boundary =AaB03x",
+    "multipart/form-data; boundary= AaB03x",
+    "multipart/form-data; boundary=\"a" + string.fromCodePoint(of: 10) + "b\"",
   ]
   if (None == errorOf(result: http.extractMultipartBoundary(
     contentType: "multipart/form-data; boundary=" + repeat(text: "a", count: 70, acc: ""),
@@ -1014,11 +1108,64 @@ function multipartCode(): Int {
     "--AaB03x\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
     "--AaB03x\u{D}\nContent-Disposition: attachment; name=\"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
     "--AaB03x\u{D}\nContent-Disposition: form-data; filename=\"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
-    "--AaB03xZ\u{D}\nContent-Disposition: form-data; name=\"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
     "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x-\u{D}\n",
     "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\"\u{D}\nContent-Disposition: form-data; name=\"b\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
   ]
-  return allMultipartRejected(values: malformed, code: 136)
+  let malformedCode = allMultipartRejected(values: malformed, code: 136)
+  if (malformedCode != 0) { return malformedCode }
+  return delimiterLineCode()
+}
+
+let partHead: String = "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"f\"\u{D}\n\u{D}\n"
+
+/// Only a whole delimiter line ends a part: look-alikes stay part data, a
+/// close delimiter may end the input without CRLF, and transport padding is
+/// bounded even when its line arrives complete.
+function delimiterLineCode(): Int {
+  let lookAlike = partHead + "hello\u{D}\n--AaB03xXYZ\u{D}\nworld\u{D}\n--AaB03x--\u{D}\n"
+  let lookAlikeSummary = "[f|-|-]hello\u{D}\n--AaB03xXYZ\u{D}\nworld<end><done>"
+  if (allSteps(text: lookAlike, expected: lookAlikeSummary, steps: [1, 3, 64, 65536]) != 0) { return 150 }
+  let injected = partHead + "hello\u{D}\n--AaB03x--INJECTED\u{D}\n--AaB03x--"
+  let injectedSummary = "[f|-|-]hello\u{D}\n--AaB03x--INJECTED<end><done>"
+  if (allSteps(text: injected, expected: injectedSummary, steps: [1, 5, 64, 65536]) != 0) { return 151 }
+  // A boundary look-alike opening the body is preamble text.
+  let preambleOnly = "--AaB03xZ\u{D}\nContent-Disposition: form-data; name=\"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--"
+  if (allSteps(text: preambleOnly, expected: "<done>", steps: [1, 65536]) != 0) { return 155 }
+  let closedAtEnd = partHead + "x\u{D}\n--AaB03x-- \u{9}"
+  if (allSteps(text: closedAtEnd, expected: "[f|-|-]x<end><done>", steps: [1, 64]) != 0) { return 152 }
+  let padded = "--AaB03x" + repeat(text: " ", count: 500, acc: "") + "\u{D}\nContent-Disposition: form-data; name=\"f\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--"
+  let paddedInput = bytes.fromUtf8(of: padded)
+  if (None == errorOf(result: parseMultipart(input: paddedInput, step: 65536, maximumHeaderBytes: 64, maximumParts: 3))
+    || None == errorOf(result: parseMultipart(input: paddedInput, step: 1, maximumHeaderBytes: 64, maximumParts: 3))) {
+    return 153
+  }
+  let strict = [
+    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a" + string.fromCodePoint(of: 1) + "\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
+    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\"\u{D}\nX-A: b" + string.fromCodePoint(of: 127) + "\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
+    "--AaB03x\u{D}\nContent-Disposition: form-data; name =\"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
+    "--AaB03x\u{D}\nContent-Disposition: form-data; name= \"a\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
+    "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\u{9}" + string.fromCodePoint(of: 27) + "b\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--",
+  ]
+  let strictCode = allMultipartRejected(values: strict, code: 160)
+  if (strictCode != 0) { return strictCode }
+  // HTAB is legal inside a quoted parameter.
+  let tabbed = "--AaB03x\u{D}\nContent-Disposition: form-data; name=\"a\u{9}b\"\u{D}\n\u{D}\nx\u{D}\n--AaB03x--"
+  return allSteps(text: tabbed, expected: "[a\u{9}b|-|-]x<end><done>", steps: [1, 65536])
+}
+
+function allSteps(text: String, expected: String, steps: List<Int>): Int {
+  return match steps {
+    [] => 0,
+    [step, ...rest] => {
+      let parsed = parseMultipart(input: bytes.fromUtf8(of: text), step: step, maximumHeaderBytes: 1024, maximumParts: 4)
+      if (parsed != Ok(expected)) {
+        io.eprint(message: "multipart step " + int.toString(of: step) + ": " + inspect(parsed))
+        produce 1
+      } else {
+        produce allSteps(text: text, expected: expected, steps: rest)
+      }
+    },
+  }
 }
 
 function allMultipartRejected(values: List<String>, code: Int): Int {
@@ -1058,8 +1205,8 @@ function feedMultipart(
 ): Result<String, HttpError> {
   let length = bytes.length(of: input)
   if (at >= length) {
-    try http.multipartFinish(parser: parser)
-    return Ok(summary)
+    let tail = try http.multipartFinish(parser: parser)
+    return Ok(summarize(events: tail, acc: summary))
   }
   let end = match at + step | Ok(value) => if (value > length) { produce length } else { produce value } | Err(_) => length
   let fed = try http.multipartFeed(parser: parser, chunk: bytes.slice(of: input, from: at, to: end))

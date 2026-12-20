@@ -1125,8 +1125,14 @@ export function beginChunkedResponse(
   }
 }
 
+/// Unsent bytes a chunked response may queue on one connection. A client that
+/// reads slowly makes further chunks fail with `ResponseTooLarge` (the
+/// response stays open) until `HttpResponseDrained`.
+let maximumQueuedResponseBytes: Int = 4194304
+
 /// Queue one chunk of an open chunked response. An empty chunk is accepted
-/// and sends nothing, so it can never terminate the body early.
+/// and sends nothing, so it can never terminate the body early. The unsent
+/// queue is bounded by 4 MiB per connection.
 export function sendChunk(
   server: =Server,
   connection: Connection,
@@ -1139,26 +1145,43 @@ export function sendChunk(
       error: InvalidServerState(message: "connection is not streaming a chunked response"),
     ),
     ClientTaken(=state, =rest) => match state {
-      StreamingResponse(pending, offset, buffer, policy) => if (bytes.length(of: chunk) == 0) {
-        produce ActionAccepted(server: Server(
-          reactor: reactor,
-          listener: listener,
-          clients: putClient(
-            clients: rest, connection: connection,
-            state: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
-          ),
-        ))
-      } else {
-        produce queueStreamingResponse(
-          reactor: reactor, listener: listener, clients: rest, connection: connection,
-          pending: bytes.concat(
-            left: bytes.slice(of: pending, from: offset, to: bytes.length(of: pending)),
-            right: http.encodeChunk(data: chunk),
-          ),
-          buffer: buffer,
-          policy: policy,
-          restore: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
-        )
+      StreamingResponse(pending, offset, buffer, policy) => {
+        let unsent = bytes.slice(of: pending, from: offset, to: bytes.length(of: pending))
+        let encoded = http.encodeChunk(data: chunk)
+        let queued = match bytes.length(of: unsent) + bytes.length(of: encoded) {
+          Ok(total) => total,
+          Err(_) => -1,
+        }
+        if (bytes.length(of: chunk) == 0) {
+          produce ActionAccepted(server: Server(
+            reactor: reactor,
+            listener: listener,
+            clients: putClient(
+              clients: rest, connection: connection,
+              state: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+            ),
+          ))
+        } else if (queued < 0 || queued > maximumQueuedResponseBytes) {
+          produce ActionRejected(
+            server: Server(
+              reactor: reactor,
+              listener: listener,
+              clients: putClient(
+                clients: rest, connection: connection,
+                state: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+              ),
+            ),
+            error: ResponseTooLarge(serializedBytes: queued, maximumBytes: maximumQueuedResponseBytes),
+          )
+        } else {
+          produce queueStreamingResponse(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            pending: bytes.concat(left: unsent, right: encoded),
+            buffer: buffer,
+            policy: policy,
+            restore: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+          )
+        }
       },
       =other => ActionRejected(
         server: Server(
@@ -1240,9 +1263,11 @@ export function sendSseEvent(
 /// The decoded body (its `request.body` prefix included) arrives as
 /// `HttpBodyChunk` events and then `HttpBodyEnd`, after which the connection
 /// awaits a response and keeps the request's own connection policy. A
-/// Content-Length body larger than `maximumBodyBytes` is rejected here; a
-/// chunked body that grows past it, or has invalid framing, produces
-/// `HttpRejected` and the connection then awaits a response before closing.
+/// Content-Length body larger than `maximumBodyBytes`, or chunked framing
+/// already received with the head that is invalid or exceeds it, is rejected
+/// here and the connection keeps awaiting a response. Chunked framing read
+/// later that is invalid or grows past the bound produces `HttpRejected`, and
+/// the connection then awaits a response before closing.
 /// `Expect: 100-continue` is not answered; such clients send the body after
 /// their own timeout.
 export function beginStreamingBody(
@@ -1397,10 +1422,10 @@ function decodeBody(reader: BodyReader, input: Bytes): BodyProgress {
         }
       }
     },
-    ChunkedBodyReader(decoder) => match appendChunkInput(decoder: decoder, chunk: input) {
-      Err(error) => BodyInvalid(error: HttpError(message: error.message)),
-      Ok(appended) => decodeChunks(decoder: appended, reversed: []),
-    },
+    ChunkedBodyReader(decoder) => decodeChunks(
+      decoder: appendChunkInput(decoder: decoder, chunk: input),
+      reversed: [],
+    ),
   }
 }
 
@@ -2717,30 +2742,21 @@ function acceptTransferInputChunk(
         )
       }
     },
-    ChunkedTransferWaiting(channel, decoder) => match appendChunkInput(
-      decoder: decoder,
-      chunk: chunk,
-    ) {
-      Err(error) => failTransfer(
+    ChunkedTransferWaiting(channel, decoder) => {
+      let =nextTransfer = withTransferInput(
+        transfer: rebuilt,
+        input: ChunkedTransferInput(
+          channel: channel,
+          decoder: appendChunkInput(decoder: decoder, chunk: chunk),
+          pending: bytes.empty,
+          offset: 0,
+        ),
+      )
+      produce resumeTransferBodyPipe(
         reactor: reactor, listener: listener, clients: clients,
-        connection: connection, transfer: rebuilt, error: error,
-      ),
-      Ok(appended) => {
-        let =nextTransfer = withTransferInput(
-          transfer: rebuilt,
-          input: ChunkedTransferInput(
-            channel: channel,
-            decoder: appended,
-            pending: bytes.empty,
-            offset: 0,
-          ),
-        )
-        produce resumeTransferBodyPipe(
-          reactor: reactor, listener: listener, clients: clients,
-          connection: connection, transfer: nextTransfer,
-          channel: channel, timeout: timeout,
-        )
-      },
+        connection: connection, transfer: nextTransfer,
+        channel: channel, timeout: timeout,
+      )
     },
     _ => failTransfer(
       reactor: reactor, listener: listener, clients: clients,
@@ -2806,40 +2822,33 @@ function startChunkDecoder(initial: Bytes, maximumPayloadBytes: Int): ChunkDecod
     buffer: initial,
     phase: ChunkSize,
     uploadedBytes: 0,
-    wireBytes: bytes.length(of: initial),
+    wireBytes: 0,
     trailerBytes: 0,
     maximumRequestBytes: maximumPayloadBytes,
     maximumWireBytes: maximumWireBytes,
   )
 }
 
-function appendChunkInput(decoder: ChunkDecoder, chunk: Bytes): Result<ChunkDecoder, TransferError> {
+function appendChunkInput(decoder: ChunkDecoder, chunk: Bytes): ChunkDecoder {
   let ChunkDecoder(
     buffer, phase, uploaded, wire, trailers, maximumRequest, maximumWire,
   ) = decoder
-  let nextWire = match wire + bytes.length(of: chunk) {
-    Err(_) => -1,
-    Ok(value) => value,
-  }
-  if (nextWire < 0 || nextWire > maximumWire) {
-    return Err(TransferError(message: "chunked transfer framing exceeded its configured wire bound"))
-  }
-  return Ok(ChunkDecoder(
+  return ChunkDecoder(
     buffer: bytes.concat(left: buffer, right: chunk),
     phase: phase,
     uploadedBytes: uploaded,
-    wireBytes: nextWire,
+    wireBytes: wire,
     trailerBytes: trailers,
     maximumRequestBytes: maximumRequest,
     maximumWireBytes: maximumWire,
-  ))
+  )
 }
 
 function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
   let ChunkDecoder(
     buffer, phase, uploaded, wire, trailers, maximumRequest, maximumWire,
   ) = decoder
-  if (wire > maximumWire) {
+  if (wire < 0 || wire > maximumWire) {
     return ChunkInvalid(error: TransferError(
       message: "chunked transfer framing exceeded its configured wire bound",
     ))
@@ -2851,7 +2860,7 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
           message: "chunked transfer line exceeds 8192 bytes",
         ))
       } else {
-        produce ChunkNeedsInput(decoder: decoder)
+        produce chunkNeedsInput(decoder: decoder)
       },
       ChunkLineInvalid(message) => ChunkInvalid(error: TransferError(message: message)),
       ChunkLineReady(line, rest) => match parseChunkSize(
@@ -2867,7 +2876,7 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
             buffer: rest,
             phase: if (size == 0) { produce ChunkTrailers } else { produce ChunkData(remaining: size) },
             uploadedBytes: uploaded,
-            wireBytes: wire,
+            wireBytes: consumedWire(wire: wire, line: line),
             trailerBytes: trailers,
             maximumRequestBytes: maximumRequest,
             maximumWireBytes: maximumWire,
@@ -2897,7 +2906,7 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
               produce ChunkData(remaining: nextRemaining)
             },
             uploadedBytes: nextUploaded,
-            wireBytes: wire,
+            wireBytes: match wire + take | Err(_) => -1 | Ok(value) => value,
             trailerBytes: trailers,
             maximumRequestBytes: maximumRequest,
             maximumWireBytes: maximumWire,
@@ -2907,7 +2916,7 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
       }
     },
     ChunkDataCrlf => if (bytes.length(of: buffer) < 2) {
-      produce ChunkNeedsInput(decoder: decoder)
+      produce chunkNeedsInput(decoder: decoder)
     } else if (byteAt(contents: buffer, at: 0) != 13 || byteAt(contents: buffer, at: 1) != 10) {
       produce ChunkInvalid(error: TransferError(message: "chunk data is not followed by CRLF"))
     } else {
@@ -2915,7 +2924,7 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
         buffer: bytes.slice(of: buffer, from: 2, to: bytes.length(of: buffer)),
         phase: ChunkSize,
         uploadedBytes: uploaded,
-        wireBytes: wire,
+        wireBytes: match wire + 2 | Err(_) => -1 | Ok(value) => value,
         trailerBytes: trailers,
         maximumRequestBytes: maximumRequest,
         maximumWireBytes: maximumWire,
@@ -2927,7 +2936,7 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
           message: "chunked transfer trailer line exceeds 8192 bytes",
         ))
       } else {
-        produce ChunkNeedsInput(decoder: decoder)
+        produce chunkNeedsInput(decoder: decoder)
       },
       ChunkLineInvalid(message) => ChunkInvalid(error: TransferError(message: message)),
       ChunkLineReady(line, rest) => if (bytes.length(of: line) == 0) {
@@ -2937,14 +2946,14 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
           Err(_) => 8193,
           Ok(value) => value,
         }
-        if (nextTrailers > 8192 || validTrailerLine(line: line, at: 0, colon: false) == 0) {
+        if (nextTrailers > 8192 || validTrailerLine(line: line) == 0) {
           produce ChunkInvalid(error: TransferError(message: "invalid or oversized chunk trailer"))
         } else {
           produce advanceChunk(decoder: ChunkDecoder(
             buffer: rest,
             phase: ChunkTrailers,
             uploadedBytes: uploaded,
-            wireBytes: wire,
+            wireBytes: consumedWire(wire: wire, line: line),
             trailerBytes: nextTrailers,
             maximumRequestBytes: maximumRequest,
             maximumWireBytes: maximumWire,
@@ -2952,6 +2961,32 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
         }
       },
     },
+  }
+}
+
+/// `wireBytes` counts only bytes this body has consumed, so pipelined bytes of
+/// a following request never count against it; bytes still buffered for an
+/// incomplete body do.
+function chunkNeedsInput(decoder: ChunkDecoder): ChunkAdvance {
+  return match decoder.wireBytes + bytes.length(of: decoder.buffer) {
+    Ok(pending) => if (pending > decoder.maximumWireBytes) {
+      produce ChunkInvalid(error: TransferError(
+        message: "chunked transfer framing exceeded its configured wire bound",
+      ))
+    } else {
+      produce ChunkNeedsInput(decoder: decoder)
+    },
+    Err(_) => ChunkInvalid(error: TransferError(
+      message: "chunked transfer framing exceeded its configured wire bound",
+    )),
+  }
+}
+
+/// A consumed line plus its CRLF; -1 (rejected) on overflow.
+function consumedWire(wire: Int, line: Bytes): Int {
+  return match wire + bytes.length(of: line) {
+    Err(_) => -1,
+    Ok(partial) => match partial + 2 | Err(_) => -1 | Ok(value) => value,
   }
 }
 
@@ -2984,11 +3019,13 @@ function parseChunkSize(
   digits: Int,
 ): Result<Int, TransferError> {
   if (at == bytes.length(of: line) || byteAt(contents: line, at: at) == 59) {
-    return if (digits == 0) {
-      produce Err(TransferError(message: "missing chunk size"))
-    } else {
-      produce Ok(value)
+    if (digits == 0) {
+      return Err(TransferError(message: "missing chunk size"))
     }
+    if (fieldBytes(line: line, at: at, end: bytes.length(of: line), obsText: false) == 0) {
+      return Err(TransferError(message: "chunk extension contains a control or non-ASCII byte"))
+    }
+    return Ok(value)
   }
   let byte = byteAt(contents: line, at: at)
   let digit = match byte {
@@ -3019,16 +3056,43 @@ function parseChunkSize(
   }
 }
 
-function validTrailerLine(line: Bytes, at: Int, colon: Bool): Int {
-  if (at == bytes.length(of: line)) { return if (colon) { produce 1 } else { produce 0 } }
-  let byte = byteAt(contents: line, at: at)
-  if ((byte < 32 && byte != 9) || byte == 127) { return 0 }
-  return match at + 1 {
-    Err(_) => 0,
-    Ok(next) => validTrailerLine(
-      line: line, at: next, colon: colon || byte == 58,
-    ),
+/// A trailer field line: a non-empty RFC 9110 token name, ':', and a value of
+/// HTAB, visible ASCII, SP or obs-text. 1 when valid, otherwise 0.
+function validTrailerLine(line: Bytes): Int {
+  return match bytes.indexOf(in: line, needle: bytes.fromIntList(of: [58]), from: 0) {
+    None | Some(0) => 0,
+    Some(colon) => if (tokenBytes(line: line, at: 0, end: colon) == 1) {
+      produce match colon + 1 {
+        Ok(valueAt) => fieldBytes(line: line, at: valueAt, end: bytes.length(of: line), obsText: true),
+        Err(_) => 0,
+      }
+    } else {
+      produce 0
+    },
   }
+}
+
+/// 1 when every byte in [at, end) is an RFC 9110 tchar, otherwise 0.
+function tokenBytes(line: Bytes, at: Int, end: Int): Int {
+  if (at >= end) { return 1 }
+  let byte = byteAt(contents: line, at: at)
+  let token = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+    || (byte >= 48 && byte <= 57)
+    || byte == 33 || byte == 35 || byte == 36 || byte == 37 || byte == 38
+    || byte == 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46
+    || byte == 94 || byte == 95 || byte == 96 || byte == 124 || byte == 126
+  if (!token) { return 0 }
+  return match at + 1 | Ok(next) => tokenBytes(line: line, at: next, end: end) | Err(_) => 0
+}
+
+/// 1 when every byte in [at, end) is HTAB, SP or visible ASCII (and, with
+/// `obsText`, a byte of 0x80 or above), otherwise 0.
+function fieldBytes(line: Bytes, at: Int, end: Int, obsText: Bool): Int {
+  if (at >= end) { return 1 }
+  let byte = byteAt(contents: line, at: at)
+  let allowed = byte == 9 || (byte >= 32 && byte <= 126) || (obsText && byte >= 128)
+  if (!allowed) { return 0 }
+  return match at + 1 | Ok(next) => fieldBytes(line: line, at: next, end: end, obsText: obsText) | Err(_) => 0
 }
 
 function byteAt(contents: Bytes, at: Int): Int {
@@ -3283,6 +3347,7 @@ function serviceConnection(
             reactor: reactor, listener: listener, clients: rest, connection: connection,
             chunk: ready,
             state: ReadingBody(reader: reader, ready: bytes.empty, line: line, policy: policy),
+            undelivered: ReadingBody(reader: reader, ready: ready, line: line, policy: policy),
             interest: Readable,
           )
         } else if (readable) {
@@ -3307,6 +3372,7 @@ function serviceConnection(
             reactor: reactor, listener: listener, clients: rest, connection: connection,
             chunk: ready,
             state: BodyFinished(ready: bytes.empty, rest: remaining, line: line, policy: policy),
+            undelivered: BodyFinished(ready: ready, rest: remaining, line: line, policy: policy),
             interest: Writable,
           )
         } else {
@@ -3864,6 +3930,7 @@ function readBody(
           reactor: afterRead, listener: listener, clients: clients, connection: connection,
           chunk: decoded,
           state: BodyFinished(ready: bytes.empty, rest: rest, line: line, policy: policy),
+          undelivered: BodyFinished(ready: decoded, rest: rest, line: line, policy: policy),
           interest: Writable,
         )
       },
@@ -3878,7 +3945,9 @@ function readBody(
 
 /// Deliver decoded body bytes and move to `state` under `interest`. A
 /// writable interest makes the next wait return at once, so a pending
-/// `HttpBodyEnd` is delivered without further input from the client.
+/// `HttpBodyEnd` is delivered without further input from the client. If the
+/// interest cannot be changed, the connection keeps `undelivered`, which
+/// still holds the chunk.
 function deliverBodyChunk(
   reactor: =Reactor,
   listener: Listener,
@@ -3886,24 +3955,32 @@ function deliverBodyChunk(
   connection: Connection,
   chunk: Bytes,
   state: =ClientState,
+  undelivered: =ClientState,
   interest: Watch,
 ): =NextStep {
   return match net.watch(reactor: reactor, connection: connection, interest: interest) {
     WatchFailed(=next, error) => {
       let _ = dropClientState(state: state)
       produce ServerFailed(
-        server: Server(reactor: next, listener: listener, clients: clients),
+        server: Server(
+          reactor: next,
+          listener: listener,
+          clients: putClient(clients: clients, connection: connection, state: undelivered),
+        ),
         error: NetworkError(error: error),
       )
     },
-    Watching(=next) => EventReady(
-      server: Server(
-        reactor: next,
-        listener: listener,
-        clients: putClient(clients: clients, connection: connection, state: state),
-      ),
-      event: HttpBodyChunk(connection: connection, chunk: chunk),
-    ),
+    Watching(=next) => {
+      let _ = dropClientState(state: undelivered)
+      produce EventReady(
+        server: Server(
+          reactor: next,
+          listener: listener,
+          clients: putClient(clients: clients, connection: connection, state: state),
+        ),
+        event: HttpBodyChunk(connection: connection, chunk: chunk),
+      )
+    },
   }
 }
 
@@ -3969,16 +4046,17 @@ function flushStreamingResponse(
         )
       } else {
         produce match net.watch(reactor: afterWrite, connection: connection, interest: Paused) {
-          WatchFailed(=afterWatch, error) => ServerFailed(
-            server: Server(
-              reactor: afterWatch, listener: listener,
-              clients: putClient(
-                clients: clients, connection: connection,
-                state: StreamingResponse(pending: bytes.empty, offset: 0, buffer: buffer, policy: policy),
-              ),
-            ),
-            error: NetworkError(error: error),
-          ),
+          // A drained stream left watching for writability would spin, so a
+          // connection whose interest cannot be paused is closed.
+          WatchFailed(=afterWatch, error) => {
+            let ClosedTracking(=afterClose, =remaining) = closeTracking(
+              reactor: afterWatch, clients: clients, connection: connection,
+            )
+            produce ServerFailed(
+              server: Server(reactor: afterClose, listener: listener, clients: remaining),
+              error: NetworkError(error: error),
+            )
+          },
           Watching(=afterWatch) => EventReady(
             server: Server(
               reactor: afterWatch, listener: listener,
