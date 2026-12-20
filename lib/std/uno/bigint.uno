@@ -1,5 +1,6 @@
 // uno:bigint — arbitrary-precision signed integers in canonical base 2^24.
-// Every intermediate Int fits strictly inside 2^48 < 2^53 for exact POSIX/Web parity.
+// Limb multiply-accumulate products stay <= 2^48 (and limbsToSafeInt reaches
+// 2^53 - 1), keeping all Int arithmetic exact across POSIX and Web.
 
 import { OutOfRange, type Ordering, Less, Equal, Greater } from "uno:core"
 import "uno:list" as list
@@ -57,11 +58,6 @@ type DivRemSmallResult = DivRemSmallResult(
 type DivRemMagResult = DivRemMagResult(
   quotient: List<Int>,
   remainder: List<Int>,
-)
-
-type ShiftSplit = ShiftSplit(
-  limbs: List<Int>,
-  carry: Int,
 )
 
 export let zero: BigInt = BigInt(negative: false, limbs: [])
@@ -288,7 +284,32 @@ export function pow(base: BigInt, exponent: Int): Result<BigInt, OutOfRange> {
   if (exponent < 0) {
     return Err(OutOfRange)
   }
-  return Ok(powLoop(base: base, exp: exponent, acc: one))
+  if (exponent == 0) {
+    return Ok(one)
+  }
+  if (exponent == 1) {
+    return Ok(base)
+  }
+  return match base.limbs {
+    [] => Ok(zero),
+    [1] => if (!base.negative) {
+      produce Ok(one)
+    } else {
+      produce Ok(exactRem(left: exponent, right: 2) == 0 ? one : base)
+    },
+    _ => {
+      let minBitsPerStep = exactSub(
+        left: bitLengthMag(limbs: base.limbs),
+        right: 1,
+      )
+      let maxAllowedExp = exactDiv(left: maxShiftBits, right: minBitsPerStep)
+      if (exponent > maxAllowedExp) {
+        produce Err(OutOfRange)
+      } else {
+        produce Ok(powLoop(base: base, exp: exponent, acc: one))
+      }
+    },
+  }
 }
 
 export function gcd(left: BigInt, right: BigInt): BigInt {
@@ -545,27 +566,48 @@ function compareMsb(left: List<Int>, right: List<Int>): Ordering {
 }
 
 function addMag(left: List<Int>, right: List<Int>, carry: Int): List<Int> {
+  return list.reverse(
+    of: addMagGo(left: left, right: right, carry: carry, acc: []),
+  )
+}
+
+function addMagGo(
+  left: List<Int>,
+  right: List<Int>,
+  carry: Int,
+  acc: List<Int>,
+): List<Int> {
   return match left {
     [] => match right {
-      [] => carry == 0 ? [] : [carry],
+      [] => carry == 0 ? acc : list.prepend(item: carry, onto: acc),
       [rHead, ...rTail] => {
+        if (carry == 0) {
+          produce reverseAppend(from: right, onto: acc)
+        }
         let sum = exactAdd(left: rHead, right: carry)
         let nextCarry = sum >= limbBase ? 1 : 0
         let digit = sum >= limbBase ? exactSub(left: sum, right: limbBase) : sum
-        produce list.prepend(
-          item: digit,
-          onto: addMag(left: [], right: rTail, carry: nextCarry),
+        produce addMagGo(
+          left: [],
+          right: rTail,
+          carry: nextCarry,
+          acc: list.prepend(item: digit, onto: acc),
         )
       },
     },
     [lHead, ...lTail] => match right {
       [] => {
+        if (carry == 0) {
+          produce reverseAppend(from: left, onto: acc)
+        }
         let sum = exactAdd(left: lHead, right: carry)
         let nextCarry = sum >= limbBase ? 1 : 0
         let digit = sum >= limbBase ? exactSub(left: sum, right: limbBase) : sum
-        produce list.prepend(
-          item: digit,
-          onto: addMag(left: lTail, right: [], carry: nextCarry),
+        produce addMagGo(
+          left: lTail,
+          right: [],
+          carry: nextCarry,
+          acc: list.prepend(item: digit, onto: acc),
         )
       },
       [rHead, ...rTail] => {
@@ -575,9 +617,11 @@ function addMag(left: List<Int>, right: List<Int>, carry: Int): List<Int> {
         )
         let nextCarry = sum >= limbBase ? 1 : 0
         let digit = sum >= limbBase ? exactSub(left: sum, right: limbBase) : sum
-        produce list.prepend(
-          item: digit,
-          onto: addMag(left: lTail, right: rTail, carry: nextCarry),
+        produce addMagGo(
+          left: lTail,
+          right: rTail,
+          carry: nextCarry,
+          acc: list.prepend(item: digit, onto: acc),
         )
       },
     },
@@ -593,16 +637,32 @@ function subOneMag(limbs: List<Int>): List<Int> {
 }
 
 function subMag(left: List<Int>, right: List<Int>, borrow: Int): List<Int> {
+  return list.reverse(
+    of: subMagGo(left: left, right: right, borrow: borrow, acc: []),
+  )
+}
+
+function subMagGo(
+  left: List<Int>,
+  right: List<Int>,
+  borrow: Int,
+  acc: List<Int>,
+): List<Int> {
   return match left {
-    [] => [],
+    [] => acc,
     [lHead, ...lTail] => match right {
       [] => {
+        if (borrow == 0) {
+          produce reverseAppend(from: left, onto: acc)
+        }
         let diff = exactSub(left: lHead, right: borrow)
         let nextBorrow = diff < 0 ? 1 : 0
         let digit = diff < 0 ? exactAdd(left: diff, right: limbBase) : diff
-        produce list.prepend(
-          item: digit,
-          onto: subMag(left: lTail, right: [], borrow: nextBorrow),
+        produce subMagGo(
+          left: lTail,
+          right: [],
+          borrow: nextBorrow,
+          acc: list.prepend(item: digit, onto: acc),
         )
       },
       [rHead, ...rTail] => {
@@ -612,9 +672,11 @@ function subMag(left: List<Int>, right: List<Int>, borrow: Int): List<Int> {
         )
         let nextBorrow = diff < 0 ? 1 : 0
         let digit = diff < 0 ? exactAdd(left: diff, right: limbBase) : diff
-        produce list.prepend(
-          item: digit,
-          onto: subMag(left: lTail, right: rTail, borrow: nextBorrow),
+        produce subMagGo(
+          left: lTail,
+          right: rTail,
+          borrow: nextBorrow,
+          acc: list.prepend(item: digit, onto: acc),
         )
       },
     },
@@ -629,36 +691,56 @@ function mulSmallMag(limbs: List<Int>, factor: Int): List<Int> {
     return limbs
   }
   return trimTrailingZeros(
-    limbs: mulSmallGo(limbs: limbs, factor: factor, carry: 0),
+    limbs: list.reverse(
+      of: mulSmallGo(limbs: limbs, factor: factor, carry: 0, acc: []),
+    ),
   )
 }
 
-function mulSmallGo(limbs: List<Int>, factor: Int, carry: Int): List<Int> {
+function mulSmallGo(
+  limbs: List<Int>,
+  factor: Int,
+  carry: Int,
+  acc: List<Int>,
+): List<Int> {
   return match limbs {
-    [] => carry == 0 ? [] : [carry],
+    [] => carry == 0 ? acc : list.prepend(item: carry, onto: acc),
     [head, ...tail] => {
       let prod = exactAdd(left: exactMul(left: head, right: factor), right: carry)
       let digit = exactRem(left: prod, right: limbBase)
       let nextCarry = exactDiv(left: prod, right: limbBase)
-      produce list.prepend(
-        item: digit,
-        onto: mulSmallGo(limbs: tail, factor: factor, carry: nextCarry),
+      produce mulSmallGo(
+        limbs: tail,
+        factor: factor,
+        carry: nextCarry,
+        acc: list.prepend(item: digit, onto: acc),
       )
     },
   }
 }
 
 function mulMag(left: List<Int>, right: List<Int>): List<Int> {
-  return match right {
-    [] => [],
+  return mulMagLoop(left: left, rightMsb: list.reverse(of: right), acc: [])
+}
+
+function mulMagLoop(
+  left: List<Int>,
+  rightMsb: List<Int>,
+  acc: List<Int>,
+): List<Int> {
+  return match rightMsb {
+    [] => acc,
     [rHead, ...rTail] => {
-      let partial = mulSmallMag(limbs: left, factor: rHead)
-      let restProd = mulMag(left: left, right: rTail)
-      let shifted = match restProd {
+      let shifted = match acc {
         [] => [],
-        _ => list.prepend(item: 0, onto: restProd),
+        _ => list.prepend(item: 0, onto: acc),
       }
-      produce addMag(left: partial, right: shifted, carry: 0)
+      let partial = mulSmallMag(limbs: left, factor: rHead)
+      let nextAcc = match partial {
+        [] => shifted,
+        _ => addMag(left: shifted, right: partial, carry: 0),
+      }
+      produce mulMagLoop(left: left, rightMsb: rTail, acc: nextAcc)
     },
   }
 }
@@ -859,54 +941,103 @@ function gcdLoop(a: BigInt, b: BigInt): BigInt {
 // --- Bitwise magnitude operations ---
 
 function andMag(left: List<Int>, right: List<Int>): List<Int> {
+  return list.reverse(of: andMagGo(left: left, right: right, acc: []))
+}
+
+function andMagGo(
+  left: List<Int>,
+  right: List<Int>,
+  acc: List<Int>,
+): List<Int> {
   return match left {
-    [] => [],
+    [] => acc,
     [lHead, ...lTail] => match right {
-      [] => [],
-      [rHead, ...rTail] => list.prepend(
-        item: limbAnd(left: lHead, right: rHead),
-        onto: andMag(left: lTail, right: rTail),
+      [] => acc,
+      [rHead, ...rTail] => andMagGo(
+        left: lTail,
+        right: rTail,
+        acc: list.prepend(item: limbAnd(left: lHead, right: rHead), onto: acc),
       ),
     },
   }
 }
 
 function orMag(left: List<Int>, right: List<Int>): List<Int> {
+  return list.reverse(of: orMagGo(left: left, right: right, acc: []))
+}
+
+function orMagGo(
+  left: List<Int>,
+  right: List<Int>,
+  acc: List<Int>,
+): List<Int> {
   return match left {
-    [] => right,
+    [] => reverseAppend(from: right, onto: acc),
     [lHead, ...lTail] => match right {
-      [] => left,
-      [rHead, ...rTail] => list.prepend(
-        item: limbOr(left: lHead, right: rHead),
-        onto: orMag(left: lTail, right: rTail),
+      [] => reverseAppend(from: left, onto: acc),
+      [rHead, ...rTail] => orMagGo(
+        left: lTail,
+        right: rTail,
+        acc: list.prepend(item: limbOr(left: lHead, right: rHead), onto: acc),
       ),
     },
   }
 }
 
 function xorMag(left: List<Int>, right: List<Int>): List<Int> {
+  return list.reverse(of: xorMagGo(left: left, right: right, acc: []))
+}
+
+function xorMagGo(
+  left: List<Int>,
+  right: List<Int>,
+  acc: List<Int>,
+): List<Int> {
   return match left {
-    [] => right,
+    [] => reverseAppend(from: right, onto: acc),
     [lHead, ...lTail] => match right {
-      [] => left,
-      [rHead, ...rTail] => list.prepend(
-        item: limbXor(left: lHead, right: rHead),
-        onto: xorMag(left: lTail, right: rTail),
+      [] => reverseAppend(from: left, onto: acc),
+      [rHead, ...rTail] => xorMagGo(
+        left: lTail,
+        right: rTail,
+        acc: list.prepend(item: limbXor(left: lHead, right: rHead), onto: acc),
       ),
     },
   }
 }
 
 function andNotMag(left: List<Int>, right: List<Int>): List<Int> {
+  return list.reverse(of: andNotMagGo(left: left, right: right, acc: []))
+}
+
+function andNotMagGo(
+  left: List<Int>,
+  right: List<Int>,
+  acc: List<Int>,
+): List<Int> {
   return match left {
-    [] => [],
+    [] => acc,
     [lHead, ...lTail] => match right {
-      [] => left,
-      [rHead, ...rTail] => list.prepend(
-        item: limbAndNot(left: lHead, right: rHead),
-        onto: andNotMag(left: lTail, right: rTail),
+      [] => reverseAppend(from: left, onto: acc),
+      [rHead, ...rTail] => andNotMagGo(
+        left: lTail,
+        right: rTail,
+        acc: list.prepend(
+          item: limbAndNot(left: lHead, right: rHead),
+          onto: acc,
+        ),
       ),
     },
+  }
+}
+
+function reverseAppend(from: List<Int>, onto: List<Int>): List<Int> {
+  return match from {
+    [] => onto,
+    [head, ...tail] => reverseAppend(
+      from: tail,
+      onto: list.prepend(item: head, onto: onto),
+    ),
   }
 }
 
@@ -936,44 +1067,71 @@ function shiftRightMag(limbs: List<Int>, bits: Int): List<Int> {
 
 function shiftLeftSmallBits(limbs: List<Int>, bits: Int): List<Int> {
   let mult = pow2(n: bits)
-  return mulSmallGo(limbs: limbs, factor: mult, carry: 0)
+  return list.reverse(
+    of: mulSmallGo(limbs: limbs, factor: mult, carry: 0, acc: []),
+  )
 }
 
 function shiftRightSmallBits(limbs: List<Int>, bits: Int): List<Int> {
   let divFactor = pow2(n: bits)
   let mulCarry = pow2(n: exactSub(left: 24, right: bits))
-  let split = shiftRightGo(
-    limbs: limbs,
+  let shiftedLsb = shiftRightMsbGo(
+    msbLimbs: list.reverse(of: limbs),
     divFactor: divFactor,
     mulCarry: mulCarry,
+    carry: 0,
+    acc: [],
   )
-  return trimTrailingZeros(limbs: split.limbs)
+  return trimTrailingZeros(limbs: shiftedLsb)
 }
 
-function shiftRightGo(
-  limbs: List<Int>,
+function shiftRightMsbGo(
+  msbLimbs: List<Int>,
   divFactor: Int,
   mulCarry: Int,
-): ShiftSplit {
-  return match limbs {
-    [] => ShiftSplit(limbs: [], carry: 0),
+  carry: Int,
+  acc: List<Int>,
+): List<Int> {
+  return match msbLimbs {
+    [] => acc,
     [head, ...tail] => {
-      let rest = shiftRightGo(
-        limbs: tail,
-        divFactor: divFactor,
-        mulCarry: mulCarry,
-      )
       let shifted = exactAdd(
         left: exactDiv(left: head, right: divFactor),
-        right: exactMul(left: rest.carry, right: mulCarry),
+        right: exactMul(left: carry, right: mulCarry),
       )
       let lowBits = exactRem(left: head, right: divFactor)
-      produce ShiftSplit(
-        limbs: list.prepend(item: shifted, onto: rest.limbs),
+      produce shiftRightMsbGo(
+        msbLimbs: tail,
+        divFactor: divFactor,
+        mulCarry: mulCarry,
         carry: lowBits,
+        acc: list.prepend(item: shifted, onto: acc),
       )
     },
   }
+}
+
+function bitLengthMag(limbs: List<Int>): Int {
+  let count = listLen(items: limbs)
+  if (count == 0) {
+    return 0
+  }
+  let top = lastLimb(limbs: limbs)
+  let topBits = bitLengthSmall(value: top, acc: 0)
+  return exactAdd(
+    left: exactMul(left: exactSub(left: count, right: 1), right: 24),
+    right: topBits,
+  )
+}
+
+function bitLengthSmall(value: Int, acc: Int): Int {
+  if (value <= 0) {
+    return acc
+  }
+  return bitLengthSmall(
+    value: exactDiv(left: value, right: 2),
+    acc: exactAdd(left: acc, right: 1),
+  )
 }
 
 function prependZeroLimbs(count: Int, onto: List<Int>): List<Int> {

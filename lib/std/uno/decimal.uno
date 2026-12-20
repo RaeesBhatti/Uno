@@ -7,6 +7,9 @@ import {
   type Magnitude,
   type Polarity,
   type Sign,
+  Negative,
+  Zero,
+  Positive,
   ZeroValue,
   NonZeroValue,
 } from "uno:bigint"
@@ -18,6 +21,8 @@ import "uno:string" as string
 
 let maxAllowedScale: Int = 100000
 let minAllowedScale: Int = -100000
+let maxPow10Shift: Int = 4000
+let maxPlainZeros: Int = 64
 
 let bigTwo: BigInt = bigint.fromInt(of: 2)
 let bigTen: BigInt = bigint.fromInt(of: 10)
@@ -32,7 +37,7 @@ export type RoundingMode =
   | Ceiling
   | Truncate
 
-/// Failure from decimal parsing, division, or scale bounds checks.
+/// Failure from decimal parsing, arithmetic scale bounds, or division by zero.
 export type DecimalError =
   | DivideByZero
   | InvalidDecimal
@@ -112,13 +117,18 @@ export function fromString(of: String): Result<Decimal, DecimalError> {
   let digitBytes = list.reverse(of: mantissa.digitsReversed)
   let digitText = asciiBytesToString(codes: digitBytes)
   let mag = try parseBigIntDigits(text: digitText)
-  let signedCoeff = negative ? bigint.neg(of: mag) : mag
-  if (rawScale < 0) {
-    let shift = exactSub(left: 0, right: rawScale)
-    let scaled = bigint.mul(left: signedCoeff, right: pow10(n: shift))
-    return Ok(Decimal(unscaled: scaled, decimalScale: 0))
+  return match bigint.isZero(of: mag) {
+    ZeroValue => {
+      let zeroScale = (rawScale >= 0 && rawScale <= maxPlainZeros)
+        ? rawScale
+        : 0
+      produce Ok(Decimal(unscaled: bigint.zero, decimalScale: zeroScale))
+    },
+    NonZeroValue => {
+      let signedCoeff = negative ? bigint.neg(of: mag) : mag
+      produce Ok(Decimal(unscaled: signedCoeff, decimalScale: rawScale))
+    },
   }
-  return Ok(Decimal(unscaled: signedCoeff, decimalScale: rawScale))
 }
 
 export function toString(of: Decimal): String {
@@ -129,19 +139,39 @@ export function toString(of: Decimal): String {
   } else if (of.decimalScale < 0) {
     produce match bigint.isZero(of: of.unscaled) {
       ZeroValue => "0",
-      NonZeroValue => string.concat(
-        left: digits,
-        right: repeatZero(count: exactSub(left: 0, right: of.decimalScale)),
-      ),
+      NonZeroValue => {
+        let zeros = exactSub(left: 0, right: of.decimalScale)
+        produce if (zeros <= maxPlainZeros) {
+          produce string.concat(left: digits, right: repeatZero(count: zeros))
+        } else {
+          produce string.concat(
+            left: digits,
+            right: string.concat(left: "e+", right: intToDecimalText(value: zeros)),
+          )
+        }
+      },
     }
   } else {
     let len = string.length(of: digits)
     produce if (len <= of.decimalScale) {
-      let padZeros = repeatZero(count: exactSub(left: of.decimalScale, right: len))
-      produce string.concat(
-        left: "0.",
-        right: string.concat(left: padZeros, right: digits),
-      )
+      let pad = exactSub(left: of.decimalScale, right: len)
+      produce if (pad <= maxPlainZeros) {
+        produce string.concat(
+          left: "0.",
+          right: string.concat(left: repeatZero(count: pad), right: digits),
+        )
+      } else {
+        produce match bigint.isZero(of: of.unscaled) {
+          ZeroValue => "0",
+          NonZeroValue => string.concat(
+            left: digits,
+            right: string.concat(
+              left: "e-",
+              right: intToDecimalText(value: of.decimalScale),
+            ),
+          ),
+        }
+      }
     } else {
       let splitAt = exactSub(left: len, right: of.decimalScale)
       let intPart = string.slice(of: digits, from: 0, to: splitAt)
@@ -189,38 +219,71 @@ export function abs(of: Decimal): Decimal {
   )
 }
 
-export function add(left: Decimal, right: Decimal): Decimal {
+export function add(left: Decimal, right: Decimal): Result<Decimal, DecimalError> {
   if (left.decimalScale == right.decimalScale) {
-    return Decimal(
+    return Ok(Decimal(
       unscaled: bigint.add(left: left.unscaled, right: right.unscaled),
       decimalScale: left.decimalScale,
-    )
+    ))
+  }
+  let leftZero = match bigint.isZero(of: left.unscaled) {
+    ZeroValue => true,
+    NonZeroValue => false,
+  }
+  let rightZero = match bigint.isZero(of: right.unscaled) {
+    ZeroValue => true,
+    NonZeroValue => false,
+  }
+  if (leftZero && left.decimalScale <= right.decimalScale) {
+    return Ok(right)
+  }
+  if (rightZero && right.decimalScale <= left.decimalScale) {
+    return Ok(left)
   }
   if (left.decimalScale > right.decimalScale) {
-    let diff = exactSub(left: left.decimalScale, right: right.decimalScale)
+    let diff = try checkedScaleSub(
+      left: left.decimalScale,
+      right: right.decimalScale,
+    )
+    if (diff > maxPow10Shift) {
+      return Err(ScaleOutOfRange)
+    }
     let scaledRight = bigint.mul(left: right.unscaled, right: pow10(n: diff))
-    return Decimal(
+    return Ok(Decimal(
       unscaled: bigint.add(left: left.unscaled, right: scaledRight),
       decimalScale: left.decimalScale,
-    )
+    ))
   }
-  let diff = exactSub(left: right.decimalScale, right: left.decimalScale)
+  let diff = try checkedScaleSub(
+    left: right.decimalScale,
+    right: left.decimalScale,
+  )
+  if (diff > maxPow10Shift) {
+    return Err(ScaleOutOfRange)
+  }
   let scaledLeft = bigint.mul(left: left.unscaled, right: pow10(n: diff))
-  return Decimal(
+  return Ok(Decimal(
     unscaled: bigint.add(left: scaledLeft, right: right.unscaled),
     decimalScale: right.decimalScale,
-  )
+  ))
 }
 
-export function sub(left: Decimal, right: Decimal): Decimal {
+export function sub(left: Decimal, right: Decimal): Result<Decimal, DecimalError> {
   return add(left: left, right: neg(of: right))
 }
 
-export function mul(left: Decimal, right: Decimal): Decimal {
-  return Decimal(
-    unscaled: bigint.mul(left: left.unscaled, right: right.unscaled),
-    decimalScale: exactAdd(left: left.decimalScale, right: right.decimalScale),
+export function mul(left: Decimal, right: Decimal): Result<Decimal, DecimalError> {
+  let nextScale = try checkedScaleAdd(
+    left: left.decimalScale,
+    right: right.decimalScale,
   )
+  if (nextScale < minAllowedScale || nextScale > maxAllowedScale) {
+    return Err(ScaleOutOfRange)
+  }
+  return Ok(Decimal(
+    unscaled: bigint.mul(left: left.unscaled, right: right.unscaled),
+    decimalScale: nextScale,
+  ))
 }
 
 export function divRounded(
@@ -234,33 +297,14 @@ export function divRounded(
   }
   return match bigint.isZero(of: right.unscaled) {
     ZeroValue => Err(DivideByZero),
-    NonZeroValue => {
-      let shift = exactAdd(
-        left: scale,
-        right: exactSub(left: right.decimalScale, right: left.decimalScale),
-      )
-      if (shift < minAllowedScale || shift > maxAllowedScale) {
-        produce Err(ScaleOutOfRange)
-      } else {
-        let rawNum = shift >= 0
-          ? bigint.mul(left: left.unscaled, right: pow10(n: shift))
-          : left.unscaled
-        let rawDen = shift >= 0
-          ? right.unscaled
-          : bigint.mul(
-            left: right.unscaled,
-            right: pow10(n: exactSub(left: 0, right: shift)),
-          )
-        let denNeg = bigint.lt(left: rawDen, right: bigint.zero)
-        let num = denNeg ? bigint.neg(of: rawNum) : rawNum
-        let den = denNeg ? bigint.neg(of: rawDen) : rawDen
-        let rounded = divWithRounding(
-          numerator: num,
-          denominator: den,
-          mode: mode,
-        )
-        produce Ok(Decimal(unscaled: rounded, decimalScale: scale))
-      }
+    NonZeroValue => match bigint.isZero(of: left.unscaled) {
+      ZeroValue => Ok(Decimal(unscaled: bigint.zero, decimalScale: scale)),
+      NonZeroValue => divRoundedNonZero(
+        left: left,
+        right: right,
+        scale: scale,
+        mode: mode,
+      ),
     },
   }
 }
@@ -276,13 +320,10 @@ export function round(
   if (of.decimalScale <= scale) {
     return Ok(of)
   }
-  let drop = exactSub(left: of.decimalScale, right: scale)
-  let rounded = divWithRounding(
-    numerator: of.unscaled,
-    denominator: pow10(n: drop),
-    mode: mode,
-  )
-  return Ok(Decimal(unscaled: rounded, decimalScale: scale))
+  return match bigint.isZero(of: of.unscaled) {
+    ZeroValue => Ok(Decimal(unscaled: bigint.zero, decimalScale: scale)),
+    NonZeroValue => roundNonZeroDown(of: of, scale: scale, mode: mode),
+  }
 }
 
 export function rescale(
@@ -296,31 +337,29 @@ export function rescale(
   if (scale == of.decimalScale) {
     return Ok(of)
   }
-  if (scale > of.decimalScale) {
-    let grow = exactSub(left: scale, right: of.decimalScale)
-    return Ok(Decimal(
-      unscaled: bigint.mul(left: of.unscaled, right: pow10(n: grow)),
-      decimalScale: scale,
-    ))
+  return match bigint.isZero(of: of.unscaled) {
+    ZeroValue => Ok(Decimal(unscaled: bigint.zero, decimalScale: scale)),
+    NonZeroValue => if (scale > of.decimalScale) {
+      let grow = exactSub(left: scale, right: of.decimalScale)
+      produce if (grow > maxPow10Shift) {
+        produce Err(ScaleOutOfRange)
+      } else {
+        produce Ok(Decimal(
+          unscaled: bigint.mul(left: of.unscaled, right: pow10(n: grow)),
+          decimalScale: scale,
+        ))
+      }
+    } else {
+      produce roundNonZeroDown(of: of, scale: scale, mode: mode)
+    },
   }
-  let drop = exactSub(left: of.decimalScale, right: scale)
-  let rounded = divWithRounding(
-    numerator: of.unscaled,
-    denominator: pow10(n: drop),
-    mode: mode,
-  )
-  return Ok(Decimal(unscaled: rounded, decimalScale: scale))
 }
 
 export function normalize(of: Decimal): Decimal {
   return match bigint.isZero(of: of.unscaled) {
     ZeroValue => zero,
-    NonZeroValue => if (of.decimalScale < 0) {
-      let expanded = bigint.mul(
-        left: of.unscaled,
-        right: pow10(n: exactSub(left: 0, right: of.decimalScale)),
-      )
-      produce Decimal(unscaled: expanded, decimalScale: 0)
+    NonZeroValue => if (of.decimalScale <= 0) {
+      produce of
     } else {
       produce stripTrailingZeros(
         unscaled: of.unscaled,
@@ -331,17 +370,23 @@ export function normalize(of: Decimal): Decimal {
 }
 
 export function compare(left: Decimal, right: Decimal): Ordering {
-  if (left.decimalScale == right.decimalScale) {
-    return bigint.compare(left: left.unscaled, right: right.unscaled)
+  let lSign = bigint.sign(of: left.unscaled)
+  let rSign = bigint.sign(of: right.unscaled)
+  return match lSign {
+    Negative => match rSign {
+      Negative => flipOrdering(ord: comparePosMag(left: left, right: right)),
+      _ => Less,
+    },
+    Zero => match rSign {
+      Negative => Greater,
+      Zero => Equal,
+      Positive => Less,
+    },
+    Positive => match rSign {
+      Positive => comparePosMag(left: left, right: right),
+      _ => Greater,
+    },
   }
-  if (left.decimalScale > right.decimalScale) {
-    let diff = exactSub(left: left.decimalScale, right: right.decimalScale)
-    let scaledRight = bigint.mul(left: right.unscaled, right: pow10(n: diff))
-    return bigint.compare(left: left.unscaled, right: scaledRight)
-  }
-  let diff = exactSub(left: right.decimalScale, right: left.decimalScale)
-  let scaledLeft = bigint.mul(left: left.unscaled, right: pow10(n: diff))
-  return bigint.compare(left: scaledLeft, right: right.unscaled)
 }
 
 export function eq(left: Decimal, right: Decimal): Bool {
@@ -379,7 +424,163 @@ export function ge(left: Decimal, right: Decimal): Bool {
   }
 }
 
+// --- Comparison helpers (pow10-free) ---
+
+function comparePosMag(left: Decimal, right: Decimal): Ordering {
+  if (left.decimalScale == right.decimalScale) {
+    return bigint.compare(
+      left: bigint.abs(of: left.unscaled),
+      right: bigint.abs(of: right.unscaled),
+    )
+  }
+  let lBytes = bytes.fromUtf8(of: bigint.toString(of: bigint.abs(of: left.unscaled)))
+  let rBytes = bytes.fromUtf8(of: bigint.toString(of: bigint.abs(of: right.unscaled)))
+  let lLen = bytes.length(of: lBytes)
+  let rLen = bytes.length(of: rBytes)
+  let lOrder = exactSub(left: lLen, right: left.decimalScale)
+  let rOrder = exactSub(left: rLen, right: right.decimalScale)
+  if (lOrder < rOrder) {
+    return Less
+  }
+  if (lOrder > rOrder) {
+    return Greater
+  }
+  let maxLen = lLen >= rLen ? lLen : rLen
+  return comparePaddedDigits(
+    left: lBytes,
+    leftLen: lLen,
+    right: rBytes,
+    rightLen: rLen,
+    at: 0,
+    end: maxLen,
+  )
+}
+
+function comparePaddedDigits(
+  left: Bytes,
+  leftLen: Int,
+  right: Bytes,
+  rightLen: Int,
+  at: Int,
+  end: Int,
+): Ordering {
+  if (at >= end) {
+    return Equal
+  }
+  let lByte = at < leftLen ? readByteUnchecked(encoded: left, at: at) : 48
+  let rByte = at < rightLen ? readByteUnchecked(encoded: right, at: at) : 48
+  if (lByte < rByte) {
+    return Less
+  }
+  if (lByte > rByte) {
+    return Greater
+  }
+  return comparePaddedDigits(
+    left: left,
+    leftLen: leftLen,
+    right: right,
+    rightLen: rightLen,
+    at: exactAdd(left: at, right: 1),
+    end: end,
+  )
+}
+
+function flipOrdering(ord: Ordering): Ordering {
+  return match ord {
+    Less => Greater,
+    Equal => Equal,
+    Greater => Less,
+  }
+}
+
 // --- Rounding & scaling helpers ---
+
+function divRoundedNonZero(
+  left: Decimal,
+  right: Decimal,
+  scale: Int,
+  mode: RoundingMode,
+): Result<Decimal, DecimalError> {
+  let scaleDelta = try checkedScaleSub(
+    left: right.decimalScale,
+    right: left.decimalScale,
+  )
+  let shift = try checkedScaleAdd(left: scale, right: scaleDelta)
+  let leftDigits = decimalDigitCount(value: bigint.abs(of: left.unscaled))
+  let rightDigits = decimalDigitCount(value: bigint.abs(of: right.unscaled))
+  // |left/right| * 10^shift < 10^(leftDigits - rightDigits + 1 + shift).
+  // When that upper exponent is < 0, the scaled quotient is strictly in (0, 0.1) < 0.5,
+  // so exact rounding is O(1) without constructing a huge pow10 denominator.
+  let upperOrder = exactAdd(
+    left: exactAdd(
+      left: exactSub(left: leftDigits, right: rightDigits),
+      right: 1,
+    ),
+    right: shift,
+  )
+  if (upperOrder < 0) {
+    let resultNeg = bigint.lt(left: left.unscaled, right: bigint.zero)
+      != bigint.lt(left: right.unscaled, right: bigint.zero)
+    return Ok(Decimal(
+      unscaled: roundTinyNonZero(isNeg: resultNeg, mode: mode),
+      decimalScale: scale,
+    ))
+  }
+  if (shift < exactSub(left: 0, right: maxPow10Shift) || shift > maxPow10Shift) {
+    return Err(ScaleOutOfRange)
+  }
+  let rawNum = shift >= 0
+    ? bigint.mul(left: left.unscaled, right: pow10(n: shift))
+    : left.unscaled
+  let rawDen = shift >= 0
+    ? right.unscaled
+    : bigint.mul(
+      left: right.unscaled,
+      right: pow10(n: exactSub(left: 0, right: shift)),
+    )
+  let denNeg = bigint.lt(left: rawDen, right: bigint.zero)
+  let num = denNeg ? bigint.neg(of: rawNum) : rawNum
+  let den = denNeg ? bigint.neg(of: rawDen) : rawDen
+  let rounded = divWithRounding(
+    numerator: num,
+    denominator: den,
+    mode: mode,
+  )
+  return Ok(Decimal(unscaled: rounded, decimalScale: scale))
+}
+
+function roundNonZeroDown(
+  of: Decimal,
+  scale: Int,
+  mode: RoundingMode,
+): Result<Decimal, DecimalError> {
+  let drop = try checkedScaleSub(left: of.decimalScale, right: scale)
+  let digits = decimalDigitCount(value: bigint.abs(of: of.unscaled))
+  if (drop > exactAdd(left: digits, right: 1)) {
+    let isNeg = bigint.lt(left: of.unscaled, right: bigint.zero)
+    return Ok(Decimal(
+      unscaled: roundTinyNonZero(isNeg: isNeg, mode: mode),
+      decimalScale: scale,
+    ))
+  }
+  if (drop > maxPow10Shift) {
+    return Err(ScaleOutOfRange)
+  }
+  let rounded = divWithRounding(
+    numerator: of.unscaled,
+    denominator: pow10(n: drop),
+    mode: mode,
+  )
+  return Ok(Decimal(unscaled: rounded, decimalScale: scale))
+}
+
+function roundTinyNonZero(isNeg: Bool, mode: RoundingMode): BigInt {
+  return match mode {
+    Floor => isNeg ? bigMinusOne : bigint.zero,
+    Ceiling => isNeg ? bigint.zero : bigint.one,
+    _ => bigint.zero,
+  }
+}
 
 function divWithRounding(
   numerator: BigInt,
@@ -446,6 +647,10 @@ function stripTrailingZeros(unscaled: BigInt, currentScale: Int): Decimal {
     ),
     NonZeroValue => Decimal(unscaled: unscaled, decimalScale: currentScale),
   }
+}
+
+function decimalDigitCount(value: BigInt): Int {
+  return string.length(of: bigint.toString(of: value))
 }
 
 function pow10(n: Int): BigInt {
@@ -568,6 +773,13 @@ function parseExponentDigits(
   )
 }
 
+function checkedScaleAdd(left: Int, right: Int): Result<Int, DecimalError> {
+  return match left + right {
+    Ok(value) => Ok(value),
+    Err(_) => Err(ScaleOutOfRange),
+  }
+}
+
 function checkedScaleSub(left: Int, right: Int): Result<Int, DecimalError> {
   return match left - right {
     Ok(value) => Ok(value),
@@ -580,6 +792,10 @@ function parseBigIntDigits(text: String): Result<BigInt, DecimalError> {
     Ok(value) => Ok(value),
     Err(_) => Err(InvalidDecimal),
   }
+}
+
+function intToDecimalText(value: Int): String {
+  return bigint.toString(of: bigint.fromInt(of: value))
 }
 
 function repeatZero(count: Int): String {

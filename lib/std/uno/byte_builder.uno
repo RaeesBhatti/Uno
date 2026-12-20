@@ -4,6 +4,7 @@
 import { type Bytes } from "uno:bytes"
 import "uno:bytes" as bytes
 import "uno:list" as list
+import "uno:string" as string
 import { type U64 } from "uno:u64"
 import "uno:u64" as u64
 import { type I64 } from "uno:i64"
@@ -270,7 +271,36 @@ export function appendUtf8(
   builder: =ByteBuilder,
   text: String,
 ): =ByteBuilderStep {
-  return appendBytes(builder: builder, data: bytes.fromUtf8(of: text))
+  let ByteBuilder(
+    pending,
+    pendingLength,
+    chunks,
+    chunkCount,
+    blocks,
+    blockCount,
+    superBlocks,
+    totalLength,
+    maximumBytes,
+  ) = builder
+  let remaining = exactSub(left: maximumBytes, right: totalLength)
+  let =rebuilt = ByteBuilder(
+    pending: pending,
+    pendingLength: pendingLength,
+    chunks: chunks,
+    chunkCount: chunkCount,
+    blocks: blocks,
+    blockCount: blockCount,
+    superBlocks: superBlocks,
+    totalLength: totalLength,
+    maximumBytes: maximumBytes,
+  )
+  // Every Unicode scalar value encodes to at least 1 UTF-8 byte, so rejecting
+  // when code-point count already exceeds `remaining` avoids allocating UTF-8
+  // bytes for oversized inputs.
+  if (string.length(of: text) > remaining) {
+    return BuilderFailed(builder: rebuilt, error: LimitExceeded)
+  }
+  return appendBytes(builder: rebuilt, data: bytes.fromUtf8(of: text))
 }
 
 export function measure(builder: =ByteBuilder): =MeasuredByteBuilder {

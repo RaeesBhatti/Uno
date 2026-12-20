@@ -1,7 +1,7 @@
 // Comprehensive verification suite for Track P5 core data structures & numerics:
 // uno:vector, uno:byte_builder, uno:u64, uno:i64, uno:bigint, uno:decimal.
 
-import { Keep, Drop } from "uno:core"
+import { Keep, Drop, Greater } from "uno:core"
 import "uno:log" as log
 import "uno:bytes" as bytes
 import "uno:vector" as vector
@@ -35,6 +35,7 @@ import {
 import "uno:decimal" as decimal
 import {
   type Decimal,
+  type DecimalError,
   type RoundingMode,
   HalfEven,
   HalfUp,
@@ -43,6 +44,7 @@ import {
   Ceiling,
   Truncate,
   DivideByZero,
+  ScaleOutOfRange,
 } from "uno:decimal"
 
 function expect(condition: Bool, label: String): void {
@@ -88,7 +90,7 @@ function exactRem(a: Int, b: Int): Int {
 }
 
 // ============================================================================
-// 1. Vector<T> verification (0..2000 elements, immutability, structural sharing)
+// 1. Vector<T> verification (0..4100 elements, immutability, structural sharing)
 // ============================================================================
 
 function pushRange(vec: Vector<Int>, current: Int, end: Int): Vector<Int> {
@@ -133,53 +135,55 @@ function verifyVectorSuite(): void {
     label: "vec empty set err",
   )
 
-  // Build 2000 elements crossing 16, 256, 4096 trie levels.
-  let v2000 = pushRange(vec: emptyVec, current: 0, end: 2000)
-  expect(condition: vector.length(of: v2000) == 2000, label: "vec 2000 len")
+  // Build 4100 elements crossing 16, 256, and 4096 radix-16 trie levels.
+  let v4100 = pushRange(vec: emptyVec, current: 0, end: 4100)
+  expect(condition: vector.length(of: v4100) == 4100, label: "vec 4100 len")
   expect(
-    condition: match vector.isEmpty(of: v2000) { NonEmpty => true, Empty => false },
-    label: "vec 2000 nonEmpty",
+    condition: match vector.isEmpty(of: v4100) { NonEmpty => true, Empty => false },
+    label: "vec 4100 nonEmpty",
   )
-  expect(condition: vector.toBool(of: v2000), label: "vec 2000 toBool")
+  expect(condition: vector.toBool(of: v4100), label: "vec 4100 toBool")
 
-  // Spot check boundaries and out-of-bounds indices.
-  expect(condition: vector.get(of: v2000, at: 0) == Some(0), label: "vec get 0")
-  expect(condition: vector.get(of: v2000, at: 15) == Some(15), label: "vec get 15")
-  expect(condition: vector.get(of: v2000, at: 16) == Some(16), label: "vec get 16")
-  expect(condition: vector.get(of: v2000, at: 255) == Some(255), label: "vec get 255")
-  expect(condition: vector.get(of: v2000, at: 256) == Some(256), label: "vec get 256")
-  expect(condition: vector.get(of: v2000, at: 1024) == Some(1024), label: "vec get 1024")
-  expect(condition: vector.get(of: v2000, at: 1999) == Some(1999), label: "vec get 1999")
-  expect(condition: vector.get(of: v2000, at: -1) == None, label: "vec get -1")
-  expect(condition: vector.get(of: v2000, at: 2000) == None, label: "vec get 2000")
+  // Spot check all radix boundaries and out-of-bounds indices.
+  expect(condition: vector.get(of: v4100, at: 0) == Some(0), label: "vec get 0")
+  expect(condition: vector.get(of: v4100, at: 15) == Some(15), label: "vec get 15")
+  expect(condition: vector.get(of: v4100, at: 16) == Some(16), label: "vec get 16")
+  expect(condition: vector.get(of: v4100, at: 255) == Some(255), label: "vec get 255")
+  expect(condition: vector.get(of: v4100, at: 256) == Some(256), label: "vec get 256")
+  expect(condition: vector.get(of: v4100, at: 1024) == Some(1024), label: "vec get 1024")
+  expect(condition: vector.get(of: v4100, at: 4095) == Some(4095), label: "vec get 4095")
+  expect(condition: vector.get(of: v4100, at: 4096) == Some(4096), label: "vec get 4096")
+  expect(condition: vector.get(of: v4100, at: 4099) == Some(4099), label: "vec get 4099")
+  expect(condition: vector.get(of: v4100, at: -1) == None, label: "vec get -1")
+  expect(condition: vector.get(of: v4100, at: 4100) == None, label: "vec get 4100")
 
-  // Verify sum via fold: 0 + 1 + ... + 1999 = 1999000.
-  let sum2000 = vector.fold(
-    over: v2000,
+  // Verify sum via fold: 0 + 1 + ... + 4099 = 4099 * 4100 / 2 = 8402950.
+  let sum4100 = vector.fold(
+    over: v4100,
     from: 0,
     with: (acc, item) => exactAdd(a: acc, b: item),
   )
-  expect(condition: sum2000 == 1999000, label: "vec fold sum 2000")
+  expect(condition: sum4100 == 8402950, label: "vec fold sum 4100")
 
   // Structural sharing & immutability on set.
-  let vUpdated = match vector.set(in: v2000, at: 777, value: 99999) {
+  let vUpdated = match vector.set(in: v4100, at: 4097, value: 99999) {
     Ok(updated) => updated,
-    Err(_) => panic("vec set 777 failed"),
+    Err(_) => panic("vec set 4097 failed"),
   }
-  expect(condition: vector.get(of: v2000, at: 777) == Some(777), label: "vec original unchanged")
-  expect(condition: vector.get(of: vUpdated, at: 777) == Some(99999), label: "vec updated changed")
-  expect(condition: vector.get(of: vUpdated, at: 776) == Some(776), label: "vec neighbor intact")
+  expect(condition: vector.get(of: v4100, at: 4097) == Some(4097), label: "vec original unchanged")
+  expect(condition: vector.get(of: vUpdated, at: 4097) == Some(99999), label: "vec updated changed")
+  expect(condition: vector.get(of: vUpdated, at: 4096) == Some(4096), label: "vec neighbor intact")
   expect(
-    condition: match vector.set(in: v2000, at: -5, value: 1) { Err(_) => true, Ok(_) => false },
+    condition: match vector.set(in: v4100, at: -5, value: 1) { Err(_) => true, Ok(_) => false },
     label: "vec set negative err",
   )
   expect(
-    condition: match vector.set(in: v2000, at: 2000, value: 1) { Err(_) => true, Ok(_) => false },
+    condition: match vector.set(in: v4100, at: 4100, value: 1) { Err(_) => true, Ok(_) => false },
     label: "vec set oob err",
   )
 
-  // Pop across radix boundaries (2000 -> 256 -> 16 -> 15 -> 0) and canonical equality.
-  let poppedTo20 = popN(vec: v2000, remaining: 1980)
+  // Pop across radix boundaries (4100 -> 4096 -> 256 -> 16 -> 15 -> 0) and canonical equality.
+  let poppedTo20 = popN(vec: v4100, remaining: 4080)
   let fresh20 = vector.fromList(items: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
   expect(condition: vector.length(of: poppedTo20) == 20, label: "vec pop len 20")
   expect(condition: poppedTo20 == fresh20, label: "vec canonical shape after pop 20")
@@ -190,14 +194,14 @@ function verifyVectorSuite(): void {
   expect(condition: poppedTo0 == emptyVec, label: "vec pop all to empty")
 
   // Slice crossing multiple subtrees, concat, toList/fromList roundtrip.
-  let sliced = vector.slice(of: v2000, from: 250, to: 270)
-  expect(condition: vector.length(of: sliced) == 20, label: "vec slice len")
+  let sliced = vector.slice(of: v4100, from: 4088, to: 4100)
+  expect(condition: vector.length(of: sliced) == 12, label: "vec slice len")
   expect(
-    condition: vector.toList(of: sliced) == [250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269],
-    label: "vec slice exact order",
+    condition: vector.toList(of: sliced) == [4088, 4089, 4090, 4091, 4092, 4093, 4094, 4095, 4096, 4097, 4098, 4099],
+    label: "vec slice exact order across 4096 boundary",
   )
   expect(
-    condition: vector.length(of: vector.slice(of: v2000, from: 500, to: 400)) == 0,
+    condition: vector.length(of: vector.slice(of: v4100, from: 500, to: 400)) == 0,
     label: "vec empty inverted slice",
   )
   let clamped = vector.slice(of: fresh15, from: -10, to: 100)
@@ -224,17 +228,17 @@ function verifyVectorSuite(): void {
   )
   expect(condition: vector.toList(of: evens) == [2, 4, 6], label: "vec filter")
   let foundIdx = vector.findIndex(
-    in: v2000,
-    where: (x) => x == 1337 ? Keep : Drop,
+    in: v4100,
+    where: (x) => x == 4097 ? Keep : Drop,
   )
-  expect(condition: foundIdx == Some(1337), label: "vec findIndex found")
+  expect(condition: foundIdx == Some(4097), label: "vec findIndex found")
   let missingIdx = vector.findIndex(
-    in: v2000,
+    in: v4100,
     where: (x) => x == 9999 ? Keep : Drop,
   )
   expect(condition: missingIdx == None, label: "vec findIndex missing")
 
-  log.info(message: `vector: ok len=${vector.length(of: v2000)} sum=${sum2000}`)
+  log.info(message: `vector: ok len=${vector.length(of: v4100)} sum=${sum4100}`)
   return void
 }
 
@@ -353,7 +357,7 @@ function verifyByteBuilderSuite(): void {
     label: "bb roundtrip utf8",
   )
 
-  // LimitExceeded check + discard check.
+  // LimitExceeded check (including appendUtf8 pre-allocation check) + discard check.
   let =lim0 = match byteBuilder.create(maximumBytes: 4) {
     Ok(=b) => b,
     Err(_) => panic("bb create 4"),
@@ -484,6 +488,18 @@ function verifyU64I64Suite(): void {
   let uDiv = match u64.div(left: uA, right: uB) { Ok(v) => v, Err(_) => panic("u64 div") }
   let uRem = match u64.rem(left: uA, right: uB) { Ok(v) => v, Err(_) => panic("u64 rem") }
   expect(
+    condition: u64.toString(of: uMulWrap) == "3629244635401947334",
+    label: "u64 wrap mul exact oracle",
+  )
+  expect(
+    condition: u64.toString(of: uDiv) == "1249999",
+    label: "u64 div exact oracle",
+  )
+  expect(
+    condition: u64.toString(of: uRem) == "9764044028877",
+    label: "u64 rem exact oracle",
+  )
+  expect(
     condition: u64.add(
       left: match u64.mul(left: uDiv, right: uB) { Ok(v) => v, Err(_) => panic("u64 mul check") },
       right: uRem,
@@ -596,7 +612,7 @@ function verifyU64I64Suite(): void {
     label: "i64 belowSafe toInt err",
   )
 
-  // Signed div/rem with negative operands.
+  // Signed div/rem with negative operands (oracle assertions).
   let iDiv = match i64.div(left: mustI64(text: "-1000000000000000007"), right: mustI64(text: "1234567")) {
     Ok(v) => v,
     Err(_) => panic("i64 div"),
@@ -605,19 +621,15 @@ function verifyU64I64Suite(): void {
     Ok(v) => v,
     Err(_) => panic("i64 rem"),
   }
+  expect(condition: i64.toString(of: iDiv) == "-810000591300", label: "i64 div exact oracle")
+  expect(condition: i64.toString(of: iRem) == "-532907", label: "i64 rem exact oracle")
 
-  // Emit oracle check lines for Node.js BigInt cross-verification!
-  log.info(message: `ORACLE_U64_WRAP_MUL=${u64.toString(of: uMulWrap)}`)
-  log.info(message: `ORACLE_U64_DIV=${u64.toString(of: uDiv)}`)
-  log.info(message: `ORACLE_U64_REM=${u64.toString(of: uRem)}`)
-  log.info(message: `ORACLE_I64_DIV=${i64.toString(of: iDiv)}`)
-  log.info(message: `ORACLE_I64_REM=${i64.toString(of: iRem)}`)
   log.info(message: `u64_i64: ok`)
   return void
 }
 
 // ============================================================================
-// 4. BigInt verification (256-bit & 1024-bit arithmetic, bitwise, Knuth div)
+// 4. BigInt verification (256-bit, 1024-bit, 1M-bit TCO, bounded pow)
 // ============================================================================
 
 function mustBig(text: String): BigInt {
@@ -673,7 +685,7 @@ function verifyBigIntSuite(): void {
     label: "big toInt overflow",
   )
 
-  // 256-bit operands.
+  // 256-bit operands & oracle assertions.
   let a256 = mustBigHex(text: "0xdeadbeefcafebabe0123456789abcdef112233445566778899aabbccddeeff01")
   let b256 = mustBigHex(text: "-0x7fedcba987654321fedcba987654321000112233445566778899aabbccddeeff")
   expect(
@@ -695,6 +707,43 @@ function verifyBigIntSuite(): void {
   let negShr = match bigint.shiftRight(of: b256, by: 37) { Ok(v) => v, Err(_) => panic("big shr") }
   let shl73 = match bigint.shiftLeft(of: a256, by: 73) { Ok(v) => v, Err(_) => panic("big shl") }
 
+  expect(
+    condition: bigint.toString(of: sum256) == "42856554574877305017609814792793105916511472027288143457940490092831143170050",
+    label: "big sum256 exact",
+  )
+  expect(
+    condition: bigint.toString(of: diff256) == "158584314873728324789610797169471770904249792521023607964234720981735330082304",
+    label: "big diff256 exact",
+  )
+  expect(
+    condition: bigint.toString(of: prod256) == "-5828075163485093479863295737595648670910476279718234233196716390784891872089371868233261038799364928280324752999039348219570818218221332578017111049236479",
+    label: "big prod256 exact",
+  )
+  expect(
+    condition: bigint.toString(of: and256) == "57896405404310531115650324688454225051329346089191416748527689326364037615873",
+    label: "big and256 exact",
+  )
+  expect(
+    condition: bigint.toString(of: or256) == "-15039850829433226098040509895661119134817874061903273290587199233532894445823",
+    label: "big or256 exact",
+  )
+  expect(
+    condition: bigint.toString(of: xor256) == "-72936256233743757213690834584115344186147220151094690039114888559896932061696",
+    label: "big xor256 exact",
+  )
+  expect(
+    condition: bigint.toString(of: negAnd) == "-115760285553736041001650815876793557545198506336059149001674804770816131071999",
+    label: "big negAnd exact",
+  )
+  expect(
+    condition: bigint.toString(of: negShr) == "-421015139359409730866904219061975400064469142284853531259775012182",
+    label: "big negShr exact",
+  )
+  expect(
+    condition: bigint.toHex(of: shl73) == "1bd5b7ddf95fd757c02468acf13579bde22446688aaccef1133557799bbddfe02000000000000000000",
+    label: "big shl73 exact",
+  )
+
   // 1024-bit power, division, and GCD!
   let p1024 = match bigint.pow(base: bigint.fromInt(of: 2), exponent: 1024) {
     Ok(v) => v,
@@ -710,18 +759,22 @@ function verifyBigIntSuite(): void {
     Err(_) => panic("big 1024 divRem"),
   }
   expect(
+    condition: bigint.toString(of: bigQ) == "1313225006571021636246153133450560191807579022061106288543732430362115751163011863695712464223706073128392052918362634371329316220661149925611248535769315495683459390",
+    label: "big 1024 q exact",
+  )
+  expect(
+    condition: bigint.toString(of: bigR) == "28464218331561900326368069904109976510086957167889686354332670350829143734059367145659759447776699943636542038865795144211080681693526617979451",
+    label: "big 1024 r exact",
+  )
+  expect(
     condition: bigint.eq(
       left: bigint.add(left: bigint.mul(left: bigQ, right: bigDivisor), right: bigR),
       right: bigDividend,
     ),
     label: "big 1024 divRem identity",
   )
-  expect(
-    condition: bigint.ge(left: bigR, right: bigint.zero) && bigint.lt(left: bigR, right: bigDivisor),
-    label: "big 1024 rem bounds",
-  )
 
-  // Negative dividend & Knuth qHat edge cases.
+  // Negative dividend & Knuth qHat correction stress test.
   let negDiv = match bigint.divRem(left: bigint.neg(of: bigDividend), right: bigDivisor) {
     Ok(pair) => pair,
     Err(_) => panic("big neg divRem"),
@@ -736,20 +789,14 @@ function verifyBigIntSuite(): void {
     label: "big div by zero",
   )
 
-  // Knuth qHat correction stress test: divisor with top limb 2^23 and bottom limb 2^24-1.
   let knuthA = mustBigHex(text: "0x7fffffffffff000000000000")
   let knuthB = mustBigHex(text: "0x800000ffffff")
   let DivRem(knuthQ, knuthR) = match bigint.divRem(left: knuthA, right: knuthB) {
     Ok(pair) => pair,
     Err(_) => panic("knuth stress"),
   }
-  expect(
-    condition: bigint.eq(
-      left: bigint.add(left: bigint.mul(left: knuthQ, right: knuthB), right: knuthR),
-      right: knuthA,
-    ) && bigint.lt(left: knuthR, right: knuthB),
-    label: "big knuth qHat correction",
-  )
+  expect(condition: bigint.toHex(of: knuthQ) == "fffffe000003", label: "big knuth q exact")
+  expect(condition: bigint.toHex(of: knuthR) == "7ffffb000003", label: "big knuth r exact")
 
   // GCD test with known factor.
   let factor = mustBig(text: "98765432109876543210987654321")
@@ -758,26 +805,73 @@ function verifyBigIntSuite(): void {
   let gRes = bigint.gcd(left: g1, right: g2)
   expect(condition: bigint.eq(left: gRes, right: factor), label: "big gcd")
 
-  // Emit oracle lines for Node.js native BigInt verification!
-  log.info(message: `ORACLE_BIG_SUM256=${bigint.toString(of: sum256)}`)
-  log.info(message: `ORACLE_BIG_DIFF256=${bigint.toString(of: diff256)}`)
-  log.info(message: `ORACLE_BIG_PROD256=${bigint.toString(of: prod256)}`)
-  log.info(message: `ORACLE_BIG_AND256=${bigint.toString(of: and256)}`)
-  log.info(message: `ORACLE_BIG_OR256=${bigint.toString(of: or256)}`)
-  log.info(message: `ORACLE_BIG_XOR256=${bigint.toString(of: xor256)}`)
-  log.info(message: `ORACLE_BIG_NEGAND=${bigint.toString(of: negAnd)}`)
-  log.info(message: `ORACLE_BIG_NEGSHR=${bigint.toString(of: negShr)}`)
-  log.info(message: `ORACLE_BIG_SHL73=${bigint.toHex(of: shl73)}`)
-  log.info(message: `ORACLE_BIG_1024_Q=${bigint.toString(of: bigQ)}`)
-  log.info(message: `ORACLE_BIG_1024_R=${bigint.toString(of: bigR)}`)
-  log.info(message: `ORACLE_BIG_KNUTH_Q=${bigint.toHex(of: knuthQ)}`)
-  log.info(message: `ORACLE_BIG_KNUTH_R=${bigint.toHex(of: knuthR)}`)
+  // Regression: strictly tail-recursive limb ops at 96,000 bits & full 1,048,576 bits!
+  let big96k = match bigint.shiftLeft(of: bigint.one, by: 96000) {
+    Ok(v) => v,
+    Err(_) => panic("shl 96000"),
+  }
+  let big96kPlus1 = bigint.add(left: big96k, right: bigint.one)
+  expect(
+    condition: bigint.eq(left: bigint.sub(left: big96kPlus1, right: big96k), right: bigint.one),
+    label: "big 96k-bit add/sub",
+  )
+  expect(
+    condition: bigint.eq(left: bigint.bitAnd(left: big96kPlus1, right: bigint.one), right: bigint.one),
+    label: "big 96k-bit bitAnd",
+  )
+  let big96kShr = match bigint.shiftRight(of: big96kPlus1, by: 96000) {
+    Ok(v) => v,
+    Err(_) => panic("shr 96000"),
+  }
+  expect(condition: bigint.eq(left: big96kShr, right: bigint.one), label: "big 96k-bit shiftRight")
+
+  let big1M = match bigint.shiftLeft(of: bigint.one, by: 1048576) {
+    Ok(v) => v,
+    Err(_) => panic("shl 1048576"),
+  }
+  let big1MPlus1 = bigint.add(left: big1M, right: bigint.one)
+  expect(
+    condition: bigint.eq(left: bigint.sub(left: big1MPlus1, right: big1M), right: bigint.one),
+    label: "big 1M-bit add/sub",
+  )
+  let big1MShr = match bigint.shiftRight(of: big1MPlus1, by: 1048576) {
+    Ok(v) => v,
+    Err(_) => panic("shr 1048576"),
+  }
+  expect(condition: bigint.eq(left: big1MShr, right: bigint.one), label: "big 1M-bit shiftRight")
+
+  // Regression: pow output-size bound & O(1) trivial bases.
+  expect(
+    condition: match bigint.pow(base: bigint.fromInt(of: 2), exponent: 999999999) {
+      Err(_) => true,
+      Ok(_) => false,
+    },
+    label: "big pow(2, 999999999) bounded OutOfRange",
+  )
+  expect(
+    condition: bigint.pow(base: bigint.zero, exponent: 999999999) == Ok(bigint.zero),
+    label: "big pow(0, 999999999) O(1)",
+  )
+  expect(
+    condition: bigint.pow(base: bigint.one, exponent: 999999999) == Ok(bigint.one),
+    label: "big pow(1, 999999999) O(1)",
+  )
+  let negOneBig = bigint.fromInt(of: -1)
+  expect(
+    condition: bigint.pow(base: negOneBig, exponent: 999999999) == Ok(negOneBig),
+    label: "big pow(-1, odd) O(1)",
+  )
+  expect(
+    condition: bigint.pow(base: negOneBig, exponent: 999999998) == Ok(bigint.one),
+    label: "big pow(-1, even) O(1)",
+  )
+
   log.info(message: `bigint: ok`)
   return void
 }
 
 // ============================================================================
-// 5. Decimal verification (0.1+0.2, high-precision finance, all 6 rounding modes)
+// 5. Decimal verification (0.1+0.2, finance, 6 rounding modes, extreme scales)
 // ============================================================================
 
 function mustDec(text: String): Decimal {
@@ -787,12 +881,19 @@ function mustDec(text: String): Decimal {
   }
 }
 
+function mustDecOk(res: Result<Decimal, DecimalError>, label: String): Decimal {
+  return match res {
+    Ok(v) => v,
+    Err(_) => panic(`decimal op failed: ${label}`),
+  }
+}
+
 function roundStr(value: String, scale: Int, mode: RoundingMode): String {
   let d = mustDec(text: value)
-  return match decimal.round(of: d, scale: scale, mode: mode) {
-    Ok(rounded) => decimal.toString(of: rounded),
-    Err(_) => panic(`round failed for ${value}`),
-  }
+  return decimal.toString(of: mustDecOk(
+    res: decimal.round(of: d, scale: scale, mode: mode),
+    label: `round ${value}`,
+  ))
 }
 
 function verifyDecimalSuite(): void {
@@ -800,14 +901,14 @@ function verifyDecimalSuite(): void {
   let d01 = mustDec(text: "0.1")
   let d02 = mustDec(text: "0.2")
   let d03 = mustDec(text: "0.3")
-  let sum03 = decimal.add(left: d01, right: d02)
+  let sum03 = mustDecOk(res: decimal.add(left: d01, right: d02), label: "0.1+0.2")
   expect(condition: decimal.eq(left: sum03, right: d03), label: "dec 0.1 + 0.2 == 0.3")
   expect(condition: decimal.toString(of: sum03) == "0.3", label: "dec 0.1+0.2 str")
 
   // High-precision financial calculation exceeding IEEE-754 double precision!
   let finA = mustDec(text: "10000000000000000.01")
   let finB = mustDec(text: "0.02")
-  let finSum = decimal.add(left: finA, right: finB)
+  let finSum = mustDecOk(res: decimal.add(left: finA, right: finB), label: "fin add")
   expect(
     condition: decimal.toString(of: finSum) == "10000000000000000.03",
     label: "dec high precision finance add",
@@ -842,64 +943,58 @@ function verifyDecimalSuite(): void {
   expect(condition: match decimal.fromString(of: "1e") { Err(_) => true, Ok(_) => false }, label: "dec 1e")
 
   // All 6 rounding modes on positive & negative half-ties: 2.5, 3.5, -2.5, -3.5!
-  // HalfEven: 2, 4, -2, -4
   expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfEven) == "2", label: "HalfEven 2.5")
   expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfEven) == "4", label: "HalfEven 3.5")
   expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfEven) == "-2", label: "HalfEven -2.5")
   expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfEven) == "-4", label: "HalfEven -3.5")
 
-  // HalfUp: 3, 4, -3, -4
   expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfUp) == "3", label: "HalfUp 2.5")
   expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfUp) == "4", label: "HalfUp 3.5")
   expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfUp) == "-3", label: "HalfUp -2.5")
   expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfUp) == "-4", label: "HalfUp -3.5")
 
-  // HalfDown: 2, 3, -2, -3
   expect(condition: roundStr(value: "2.5", scale: 0, mode: HalfDown) == "2", label: "HalfDown 2.5")
   expect(condition: roundStr(value: "3.5", scale: 0, mode: HalfDown) == "3", label: "HalfDown 3.5")
   expect(condition: roundStr(value: "-2.5", scale: 0, mode: HalfDown) == "-2", label: "HalfDown -2.5")
   expect(condition: roundStr(value: "-3.5", scale: 0, mode: HalfDown) == "-3", label: "HalfDown -3.5")
 
-  // Floor: 2, 3, -3, -4 (and -0.1 -> -1)
   expect(condition: roundStr(value: "2.5", scale: 0, mode: Floor) == "2", label: "Floor 2.5")
   expect(condition: roundStr(value: "3.5", scale: 0, mode: Floor) == "3", label: "Floor 3.5")
   expect(condition: roundStr(value: "-2.5", scale: 0, mode: Floor) == "-3", label: "Floor -2.5")
   expect(condition: roundStr(value: "-3.5", scale: 0, mode: Floor) == "-4", label: "Floor -3.5")
   expect(condition: roundStr(value: "-0.1", scale: 0, mode: Floor) == "-1", label: "Floor -0.1")
 
-  // Ceiling: 3, 4, -2, -3 (and 0.1 -> 1)
   expect(condition: roundStr(value: "2.5", scale: 0, mode: Ceiling) == "3", label: "Ceiling 2.5")
   expect(condition: roundStr(value: "3.5", scale: 0, mode: Ceiling) == "4", label: "Ceiling 3.5")
   expect(condition: roundStr(value: "-2.5", scale: 0, mode: Ceiling) == "-2", label: "Ceiling -2.5")
   expect(condition: roundStr(value: "-3.5", scale: 0, mode: Ceiling) == "-3", label: "Ceiling -3.5")
   expect(condition: roundStr(value: "0.1", scale: 0, mode: Ceiling) == "1", label: "Ceiling 0.1")
 
-  // Truncate: 2, 3, -2, -3
   expect(condition: roundStr(value: "2.5", scale: 0, mode: Truncate) == "2", label: "Truncate 2.5")
   expect(condition: roundStr(value: "3.5", scale: 0, mode: Truncate) == "3", label: "Truncate 3.5")
   expect(condition: roundStr(value: "-2.5", scale: 0, mode: Truncate) == "-2", label: "Truncate -2.5")
   expect(condition: roundStr(value: "-3.5", scale: 0, mode: Truncate) == "-3", label: "Truncate -3.5")
 
   // divRounded & division by zero rejection & rescale.
-  let oneThird = match decimal.divRounded(
-    left: decimal.one,
-    right: decimal.fromInt(of: 3),
-    scale: 6,
-    mode: HalfEven,
-  ) {
-    Ok(v) => v,
-    Err(_) => panic("dec 1/3"),
-  }
+  let oneThird = mustDecOk(
+    res: decimal.divRounded(
+      left: decimal.one,
+      right: decimal.fromInt(of: 3),
+      scale: 6,
+      mode: HalfEven,
+    ),
+    label: "dec 1/3",
+  )
   expect(condition: decimal.toString(of: oneThird) == "0.333333", label: "dec 1/3 scale 6")
-  let twoThirds = match decimal.divRounded(
-    left: decimal.fromInt(of: 2),
-    right: decimal.fromInt(of: 3),
-    scale: 6,
-    mode: HalfUp,
-  ) {
-    Ok(v) => v,
-    Err(_) => panic("dec 2/3"),
-  }
+  let twoThirds = mustDecOk(
+    res: decimal.divRounded(
+      left: decimal.fromInt(of: 2),
+      right: decimal.fromInt(of: 3),
+      scale: 6,
+      mode: HalfUp,
+    ),
+    label: "dec 2/3",
+  )
   expect(condition: decimal.toString(of: twoThirds) == "0.666667", label: "dec 2/3 scale 6")
   expect(
     condition: match decimal.divRounded(
@@ -913,21 +1008,100 @@ function verifyDecimalSuite(): void {
     },
     label: "dec div by zero",
   )
-  let rescaledUp = match decimal.rescale(
-    of: mustDec(text: "42.5"),
-    scale: 4,
-    mode: HalfEven,
-  ) {
-    Ok(v) => v,
-    Err(_) => panic("dec rescale up"),
-  }
+  let rescaledUp = mustDecOk(
+    res: decimal.rescale(of: mustDec(text: "42.5"), scale: 4, mode: HalfEven),
+    label: "dec rescale up",
+  )
   expect(condition: decimal.toString(of: rescaledUp) == "42.5000", label: "dec rescale up")
-  let prodDec = decimal.mul(left: mustDec(text: "19.99"), right: mustDec(text: "1.0825"))
-  let prodRounded = match decimal.round(of: prodDec, scale: 2, mode: HalfEven) {
-    Ok(v) => v,
-    Err(_) => panic("dec tax round"),
-  }
+  let prodDec = mustDecOk(
+    res: decimal.mul(left: mustDec(text: "19.99"), right: mustDec(text: "1.0825")),
+    label: "dec tax mul",
+  )
+  let prodRounded = mustDecOk(
+    res: decimal.round(of: prodDec, scale: 2, mode: HalfEven),
+    label: "dec tax round",
+  )
   expect(condition: decimal.toString(of: prodRounded) == "21.64", label: "dec tax mul+round")
+
+  // Regression: extreme scientific exponents, O(1) zero/underflow paths, bounded mul/add!
+  let zeroBigExp = mustDec(text: "0e100000")
+  expect(condition: decimal.eq(left: zeroBigExp, right: decimal.zero), label: "dec 0e100000 == 0")
+  expect(condition: decimal.toString(of: zeroBigExp) == "0", label: "dec 0e100000 str")
+
+  let hugePos = mustDec(text: "1e100000")
+  let hugePosAlt = mustDec(text: "10e99999")
+  let tinyPos = mustDec(text: "1e-100000")
+  expect(condition: decimal.toString(of: hugePos) == "1e+100000", label: "dec 1e100000 str")
+  expect(condition: decimal.toString(of: tinyPos) == "1e-100000", label: "dec 1e-100000 str")
+  expect(condition: decimal.eq(left: hugePos, right: hugePosAlt), label: "dec 1e100000 == 10e99999")
+  expect(
+    condition: match decimal.compare(left: hugePos, right: tinyPos) { Greater => true, _ => false },
+    label: "dec 1e100000 > 1e-100000 O(1)",
+  )
+  expect(
+    condition: decimal.toString(of: decimal.normalize(of: hugePos)) == "1e+100000",
+    label: "dec normalize 1e100000 O(1)",
+  )
+  expect(
+    condition: match decimal.mul(left: tinyPos, right: tinyPos) {
+      Err(ScaleOutOfRange) => true,
+      _ => false,
+    },
+    label: "dec mul scale overflow Err(ScaleOutOfRange)",
+  )
+  expect(
+    condition: match decimal.add(left: hugePos, right: decimal.one) {
+      Err(ScaleOutOfRange) => true,
+      _ => false,
+    },
+    label: "dec add extreme scale gap Err(ScaleOutOfRange)",
+  )
+  let zeroDivTiny = mustDecOk(
+    res: decimal.divRounded(
+      left: mustDec(text: "0e-100000"),
+      right: decimal.fromInt(of: 10),
+      scale: 2,
+      mode: HalfEven,
+    ),
+    label: "dec 0e-100000 / 10",
+  )
+  expect(condition: decimal.toString(of: zeroDivTiny) == "0.00", label: "dec 0e-100000 / 10 == 0.00")
+
+  let tinyDivEven = mustDecOk(
+    res: decimal.divRounded(
+      left: tinyPos,
+      right: decimal.fromInt(of: 10),
+      scale: 0,
+      mode: HalfEven,
+    ),
+    label: "dec tiny / 10 HalfEven",
+  )
+  let tinyDivCeil = mustDecOk(
+    res: decimal.divRounded(
+      left: tinyPos,
+      right: decimal.fromInt(of: 10),
+      scale: 0,
+      mode: Ceiling,
+    ),
+    label: "dec tiny / 10 Ceiling",
+  )
+  let negTinyDivFloor = mustDecOk(
+    res: decimal.divRounded(
+      left: decimal.neg(of: tinyPos),
+      right: decimal.fromInt(of: 10),
+      scale: 0,
+      mode: Floor,
+    ),
+    label: "dec -tiny / 10 Floor",
+  )
+  let tinyRoundCeil = mustDecOk(
+    res: decimal.round(of: tinyPos, scale: 0, mode: Ceiling),
+    label: "dec round tiny Ceiling",
+  )
+  expect(condition: decimal.toString(of: tinyDivEven) == "0", label: "dec 1e-100000 / 10 HalfEven == 0")
+  expect(condition: decimal.toString(of: tinyDivCeil) == "1", label: "dec 1e-100000 / 10 Ceiling == 1")
+  expect(condition: decimal.toString(of: negTinyDivFloor) == "-1", label: "dec -1e-100000 / 10 Floor == -1")
+  expect(condition: decimal.toString(of: tinyRoundCeil) == "1", label: "dec round 1e-100000 Ceiling == 1")
 
   log.info(message: `decimal: ok fin=${decimal.toString(of: finSum)} tax=${decimal.toString(of: prodRounded)}`)
   return void
