@@ -1,6 +1,7 @@
 // Brotli (RFC 7932) one-shot and linear streaming compression/decompression
 // over the runtime-loaded system libbrotlienc/libbrotlidec ABI. No brotli
-// headers or link-time dependency. All buffer owners outlive destroy calls.
+// headers or link-time dependency. The reusable scratch buffer outlives destroy
+// calls; per-push input slices are cleared (availIn = 0, nextIn = NULL) before release.
 import "uno:bytes" as byteModule
 import { type Bytes } from "uno:bytes"
 import "uno:int" as int
@@ -727,6 +728,37 @@ function drainCompressPush(
   }
 }
 
+function clearCompressorInput(compressor: =BrotliCompressor): =BrotliCompressor {
+  let BrotliCompressor(
+    library,
+    state,
+    =compressFn,
+    =destroyFn,
+    =hasMoreFn,
+    =isFinishedFn,
+    =availIn,
+    =nextIn,
+    =availOut,
+    =nextOut,
+    =scratch,
+  ) = compressor
+  setSizeSlot(of: *availIn, to: HostSize(value: 0))
+  setConstBytePtr(of: *nextIn, to: noConstByteView)
+  return BrotliCompressor(
+    library: library,
+    state: state,
+    compressFn: compressFn,
+    destroyFn: destroyFn,
+    hasMoreFn: hasMoreFn,
+    isFinishedFn: isFinishedFn,
+    availIn: availIn,
+    nextIn: nextIn,
+    availOut: availOut,
+    nextOut: nextOut,
+    scratch: scratch,
+  )
+}
+
 function pushCompressSlices(
   compressor: =BrotliCompressor,
   chunk: Bytes,
@@ -787,9 +819,10 @@ function pushCompressSlices(
           produce BrotliCompressFailed(error: error)
         },
         DrainCompressOk(=nextCompressor, nextChunks) => {
+          let =cleared = clearCompressorInput(compressor: nextCompressor)
           releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
           produce pushCompressSlices(
-            compressor: nextCompressor,
+            compressor: cleared,
             chunk: chunk,
             offset: nextOffset,
             totalLength: totalLength,
@@ -1297,6 +1330,47 @@ function drainDecompressPush(
   }
 }
 
+function clearDecompressorInput(decompressor: =BrotliDecompressor): =BrotliDecompressor {
+  let BrotliDecompressor(
+    library,
+    state,
+    =decompressFn,
+    =destroyFn,
+    =isFinishedFn,
+    =getErrorCodeFn,
+    =errorStringFn,
+    =availIn,
+    =nextIn,
+    =availOut,
+    =nextOut,
+    =scratch,
+    maximumOutputBytes,
+    totalOutputBytes,
+    finished,
+    sawInput,
+  ) = decompressor
+  setSizeSlot(of: *availIn, to: HostSize(value: 0))
+  setConstBytePtr(of: *nextIn, to: noConstByteView)
+  return BrotliDecompressor(
+    library: library,
+    state: state,
+    decompressFn: decompressFn,
+    destroyFn: destroyFn,
+    isFinishedFn: isFinishedFn,
+    getErrorCodeFn: getErrorCodeFn,
+    errorStringFn: errorStringFn,
+    availIn: availIn,
+    nextIn: nextIn,
+    availOut: availOut,
+    nextOut: nextOut,
+    scratch: scratch,
+    maximumOutputBytes: maximumOutputBytes,
+    totalOutputBytes: totalOutputBytes,
+    finished: finished,
+    sawInput: sawInput,
+  )
+}
+
 function pushDecompressSlices(
   decompressor: =BrotliDecompressor,
   chunk: Bytes,
@@ -1416,9 +1490,10 @@ function pushDecompressSlices(
           produce BrotliDecompressFailed(error: error)
         },
         DrainDecompressOk(=nextDecompressor, nextChunks) => {
+          let =cleared = clearDecompressorInput(decompressor: nextDecompressor)
           releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
           produce pushDecompressSlices(
-            decompressor: nextDecompressor,
+            decompressor: cleared,
             chunk: chunk,
             offset: nextOffset,
             totalLength: totalLength,

@@ -1,6 +1,7 @@
 // RFC 1952 gzip and RFC 1950/1951 zlib/deflate over the runtime-loaded system
-// zlib ABI. No zlib headers or link-time dependency. All buffer owners outlive
-// deflateEnd/inflateEnd.
+// zlib ABI. No zlib headers or link-time dependency. The reusable scratch
+// buffer outlives deflateEnd/inflateEnd; per-push input slices are cleared
+// (next_in = NULL, avail_in = 0) before release.
 import "uno:bytes" as byteModule
 import { type Bytes } from "uno:bytes"
 import "uno:int" as int
@@ -687,6 +688,19 @@ function drainDeflatePush(
   }
 }
 
+function clearCompressorInput(compressor: =Compressor): =Compressor {
+  let Compressor(library, =stream, =deflateFn, =endFn, =scratch) = compressor
+  setInput(of: *stream, to: noPointer)
+  setInputLength(of: *stream, to: CUInt(value: 0))
+  return Compressor(
+    library: library,
+    stream: stream,
+    deflateFn: deflateFn,
+    endFn: endFn,
+    scratch: scratch,
+  )
+}
+
 function pushCompressSlices(
   compressor: =Compressor,
   chunk: Bytes,
@@ -732,9 +746,10 @@ function pushCompressSlices(
           produce KernelCompressFailed(error: error)
         },
         DrainCompressOk(=nextCompressor, nextChunks) => {
+          let =cleared = clearCompressorInput(compressor: nextCompressor)
           releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
           produce pushCompressSlices(
-            compressor: nextCompressor,
+            compressor: cleared,
             chunk: chunk,
             offset: exactAdd(left: offset, right: pieceLength, message: "gzip compress offset overflow"),
             totalLength: totalLength,
@@ -1136,6 +1151,33 @@ function drainInflatePush(
   }
 }
 
+function clearDecompressorInput(decompressor: =Decompressor): =Decompressor {
+  let Decompressor(
+    library,
+    =stream,
+    =inflateFn,
+    =endFn,
+    =scratch,
+    maximumOutputBytes,
+    totalOutputBytes,
+    finished,
+    sawInput,
+  ) = decompressor
+  setInput(of: *stream, to: noPointer)
+  setInputLength(of: *stream, to: CUInt(value: 0))
+  return Decompressor(
+    library: library,
+    stream: stream,
+    inflateFn: inflateFn,
+    endFn: endFn,
+    scratch: scratch,
+    maximumOutputBytes: maximumOutputBytes,
+    totalOutputBytes: totalOutputBytes,
+    finished: finished,
+    sawInput: sawInput,
+  )
+}
+
 function pushDecompressSlices(
   decompressor: =Decompressor,
   chunk: Bytes,
@@ -1223,9 +1265,10 @@ function pushDecompressSlices(
           produce KernelDecompressFailed(error: error)
         },
         DrainInflateOk(=nextDecompressor, nextChunks) => {
+          let =cleared = clearDecompressorInput(decompressor: nextDecompressor)
           releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
           produce pushDecompressSlices(
-            decompressor: nextDecompressor,
+            decompressor: cleared,
             chunk: chunk,
             offset: nextOffset,
             totalLength: totalLength,

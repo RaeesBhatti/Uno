@@ -771,6 +771,37 @@ function testZstdSuite(
   let corruptedRejected = match zstd.decompress(bytes: corrupted, maximumOutputBytes: 1024) { Ok(_) => false, Err(_) => true }
   assertTrue(condition: corruptedRejected, label: "zstd corrupted rejected")
 
+  // Skippable frames (RFC 8878 §3.1.2: 0x184D2A50..0x184D2A5F) must be rejected
+  // cleanly whether standalone or prepended before a real zstd frame, one-shot or streaming.
+  let skippableStandalone = bytes.fromIntList(of: [80, 42, 77, 24, 4, 0, 0, 0, 1, 2, 3, 4])
+  let skippableHighMagic = bytes.fromIntList(of: [95, 42, 77, 24, 0, 0, 0, 0])
+  let skippableWithReal = bytes.concat(left: skippableStandalone, right: cSmall)
+  let skippableOneShot = match zstd.decompress(bytes: skippableStandalone, maximumOutputBytes: 1024) {
+    Ok(_) => false,
+    Err(e) => string.contains(of: e.message, substring: "skippable"),
+  }
+  assertTrue(condition: skippableOneShot, label: "zstd standalone skippable frame rejected (one-shot)")
+  let skippableStream = match streamZstdDecompress(data: skippableStandalone, maxBytes: 1024, pattern: [1]) {
+    Ok(_) => false,
+    Err(e) => string.contains(of: e.message, substring: "skippable"),
+  }
+  assertTrue(condition: skippableStream, label: "zstd standalone skippable frame rejected (1-byte stream)")
+  let skippableHighRejected = match zstd.decompress(bytes: skippableHighMagic, maximumOutputBytes: 1024) {
+    Ok(_) => false,
+    Err(e) => string.contains(of: e.message, substring: "skippable"),
+  }
+  assertTrue(condition: skippableHighRejected, label: "zstd 0x184D2A5F skippable frame rejected")
+  let skippablePlusRealOneShot = match zstd.decompress(bytes: skippableWithReal, maximumOutputBytes: 1024) {
+    Ok(_) => false,
+    Err(e) => string.contains(of: e.message, substring: "skippable"),
+  }
+  assertTrue(condition: skippablePlusRealOneShot, label: "zstd skippable + real frame rejected (one-shot)")
+  let skippablePlusRealStream = match streamZstdDecompress(data: skippableWithReal, maxBytes: 1024, pattern: [1, 3]) {
+    Ok(_) => false,
+    Err(e) => string.contains(of: e.message, substring: "skippable"),
+  }
+  assertTrue(condition: skippablePlusRealStream, label: "zstd skippable + real frame rejected (streaming)")
+
   let trailing = bytes.concat(left: cSmall, right: bytes.fromUtf8(of: "JUNK"))
   let trailingRejected = match zstd.decompress(bytes: trailing, maximumOutputBytes: 1024) {
     Ok(_) => false,

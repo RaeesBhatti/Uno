@@ -1,6 +1,7 @@
 // Zstandard (RFC 8878) one-shot and linear streaming compression/decompression
 // over the runtime-loaded system libzstd ABI. No zstd headers or link-time
-// dependency. All buffer owners outlive ZSTD_freeCCtx/ZSTD_freeDCtx.
+// dependency. The reusable scratch buffer outlives ZSTD_freeCCtx/ZSTD_freeDCtx;
+// per-push input slices are cleared (src = NULL, size = 0, pos = 0) before release.
 import "uno:bytes" as byteModule
 import { type Bytes } from "uno:bytes"
 import "uno:int" as int
@@ -187,6 +188,7 @@ export type =ZstdDecompressor = ZstdDecompressor(
   private totalOutputBytes: Int,
   private frameComplete: Bool,
   private sawInput: Bool,
+  private magicMatched: Int,
 )
 
 export type =ZstdDecompressStep =
@@ -397,6 +399,7 @@ function destroyDecompressor(decompressor: =ZstdDecompressor): Result<Int, ZstdE
     =inBuf,
     =outBuf,
     =scratch,
+    _,
     _,
     _,
     _,
@@ -665,6 +668,34 @@ function drainCompressPush(
   }
 }
 
+function clearCompressorInput(compressor: =ZstdCompressor): =ZstdCompressor {
+  let ZstdCompressor(
+    library,
+    cctx,
+    =compressFn,
+    =freeFn,
+    =isErrorFn,
+    =getErrorNameFn,
+    =inBuf,
+    =outBuf,
+    =scratch,
+  ) = compressor
+  setInSrc(of: *inBuf, to: noConstPointer)
+  setInSize(of: *inBuf, to: HostSize(value: 0))
+  setInPos(of: *inBuf, to: HostSize(value: 0))
+  return ZstdCompressor(
+    library: library,
+    cctx: cctx,
+    compressFn: compressFn,
+    freeFn: freeFn,
+    isErrorFn: isErrorFn,
+    getErrorNameFn: getErrorNameFn,
+    inBuf: inBuf,
+    outBuf: outBuf,
+    scratch: scratch,
+  )
+}
+
 function pushCompressSlices(
   compressor: =ZstdCompressor,
   chunk: Bytes,
@@ -722,9 +753,10 @@ function pushCompressSlices(
           produce ZstdCompressFailed(error: error)
         },
         DrainCompressOk(=nextCompressor, nextChunks) => {
+          let =cleared = clearCompressorInput(compressor: nextCompressor)
           releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
           produce pushCompressSlices(
-            compressor: nextCompressor,
+            compressor: cleared,
             chunk: chunk,
             offset: nextOffset,
             totalLength: totalLength,
@@ -969,6 +1001,7 @@ export function startDecompress(maximumOutputBytes: Int): Result<=ZstdDecompress
                 totalOutputBytes: 0,
                 frameComplete: false,
                 sawInput: false,
+                magicMatched: 0,
               ))
             },
           }
@@ -976,6 +1009,80 @@ export function startDecompress(maximumOutputBytes: Int): Result<=ZstdDecompress
       },
     },
   }
+}
+
+function validateFrameMagic(
+  chunk: Bytes,
+  offset: Int,
+  totalLength: Int,
+  matched: Int,
+): Result<Int, ZstdError> {
+  if (matched >= 4 || offset >= totalLength) {
+    return Ok(matched)
+  }
+  let byte = match byteModule.readU8(of: chunk, at: offset) {
+    Ok(v) => v,
+    Err(_) => panic("zstd magic byte index out of range"),
+  }
+  let expected = if (matched == 0) {
+    produce 40
+  } else if (matched == 1) {
+    produce 181
+  } else if (matched == 2) {
+    produce 47
+  } else {
+    produce 253
+  }
+  if (byte != expected) {
+    if (matched == 0 && byte >= 80 && byte <= 95) {
+      return Err(ZstdError(message: "zstd.decompress: skippable zstd frames are not supported"))
+    }
+    return Err(ZstdError(message: "zstd.decompress: invalid zstd frame magic"))
+  }
+  return validateFrameMagic(
+    chunk: chunk,
+    offset: exactAdd(left: offset, right: 1, message: "zstd magic offset overflow"),
+    totalLength: totalLength,
+    matched: exactAdd(left: matched, right: 1, message: "zstd magic count overflow"),
+  )
+}
+
+function clearDecompressorInput(decompressor: =ZstdDecompressor): =ZstdDecompressor {
+  let ZstdDecompressor(
+    library,
+    dctx,
+    =decompressFn,
+    =freeFn,
+    =isErrorFn,
+    =getErrorNameFn,
+    =inBuf,
+    =outBuf,
+    =scratch,
+    maximumOutputBytes,
+    totalOutputBytes,
+    frameComplete,
+    sawInput,
+    magicMatched,
+  ) = decompressor
+  setInSrc(of: *inBuf, to: noConstPointer)
+  setInSize(of: *inBuf, to: HostSize(value: 0))
+  setInPos(of: *inBuf, to: HostSize(value: 0))
+  return ZstdDecompressor(
+    library: library,
+    dctx: dctx,
+    decompressFn: decompressFn,
+    freeFn: freeFn,
+    isErrorFn: isErrorFn,
+    getErrorNameFn: getErrorNameFn,
+    inBuf: inBuf,
+    outBuf: outBuf,
+    scratch: scratch,
+    maximumOutputBytes: maximumOutputBytes,
+    totalOutputBytes: totalOutputBytes,
+    frameComplete: frameComplete,
+    sawInput: sawInput,
+    magicMatched: magicMatched,
+  )
 }
 
 function drainDecompressPush(
@@ -998,6 +1105,7 @@ function drainDecompressPush(
     totalOutputBytes,
     frameComplete,
     sawInput,
+    magicMatched,
   ) = decompressor
   let Buffer(=scratchStorage, =scratchReservation, scratchCapacity) = scratch
   let posBefore = getInPos(of: *inBuf).value
@@ -1037,6 +1145,7 @@ function drainDecompressPush(
       totalOutputBytes: totalOutputBytes,
       frameComplete: frameComplete,
       sawInput: sawInput,
+      magicMatched: magicMatched,
     )
     return DrainDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1060,6 +1169,7 @@ function drainDecompressPush(
       totalOutputBytes: totalOutputBytes,
       frameComplete: frameComplete,
       sawInput: sawInput,
+      magicMatched: magicMatched,
     )
     return DrainDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1082,6 +1192,7 @@ function drainDecompressPush(
       totalOutputBytes: totalOutputBytes,
       frameComplete: true,
       sawInput: sawInput,
+      magicMatched: magicMatched,
     )
     return DrainDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1118,6 +1229,7 @@ function drainDecompressPush(
         totalOutputBytes: nextTotal,
         frameComplete: isComplete,
         sawInput: sawInput,
+        magicMatched: magicMatched,
       )
       produce DrainDecompressFailed(error: failDecompressor(decompressor: failed, primary: error))
     },
@@ -1141,6 +1253,7 @@ function drainDecompressPush(
         totalOutputBytes: nextTotal,
         frameComplete: isComplete,
         sawInput: sawInput,
+        magicMatched: magicMatched,
       )
       if (isComplete) {
         produce DrainDecompressOk(decompressor: nextDecompressor, chunks: nextChunks)
@@ -1200,6 +1313,7 @@ function pushDecompressSlices(
     totalOutputBytes,
     frameComplete,
     _,
+    magicMatched,
   ) = decompressor
   if (frameComplete) {
     let =failed = ZstdDecompressor(
@@ -1216,6 +1330,7 @@ function pushDecompressSlices(
       totalOutputBytes: totalOutputBytes,
       frameComplete: true,
       sawInput: true,
+      magicMatched: magicMatched,
     )
     return ZstdDecompressFailed(error: failDecompressor(
       decompressor: failed,
@@ -1231,7 +1346,7 @@ function pushDecompressSlices(
   } else {
     produce byteModule.slice(of: chunk, from: offset, to: nextOffset)
   }
-  return match allocateBuffer(capacity: pieceLength, prefix: "zstd.decompress") {
+  return match validateFrameMagic(chunk: piece, offset: 0, totalLength: pieceLength, matched: magicMatched) {
     Err(error) => {
       let =failed = ZstdDecompressor(
         library: library,
@@ -1247,51 +1362,75 @@ function pushDecompressSlices(
         totalOutputBytes: totalOutputBytes,
         frameComplete: false,
         sawInput: true,
+        magicMatched: magicMatched,
       )
       produce ZstdDecompressFailed(error: failDecompressor(decompressor: failed, primary: error))
     },
-    Ok(=input) => {
-      let Buffer(=inputStorage, =inputReservation, inputCapacity) = input
-      let inputPointer = copyBytes(destination: *inputStorage, source: *piece, count: HostSize(value: pieceLength))
-      setInSrc(of: *inBuf, to: constPointer(of: inputPointer))
-      setInSize(of: *inBuf, to: HostSize(value: pieceLength))
-      setInPos(of: *inBuf, to: HostSize(value: 0))
-      let =armed = ZstdDecompressor(
-        library: library,
-        dctx: dctx,
-        decompressFn: decompressFn,
-        freeFn: freeFn,
-        isErrorFn: isErrorFn,
-        getErrorNameFn: getErrorNameFn,
-        inBuf: inBuf,
-        outBuf: outBuf,
-        scratch: scratch,
-        maximumOutputBytes: maximumOutputBytes,
-        totalOutputBytes: totalOutputBytes,
-        frameComplete: false,
-        sawInput: true,
-      )
-      produce match drainDecompressPush(
-        decompressor: armed,
-        inputLength: pieceLength,
-        hasMoreSlices: hasMoreSlices,
-        chunks: chunks,
-      ) {
-        DrainDecompressFailed(error) => {
-          releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
-          produce ZstdDecompressFailed(error: error)
-        },
-        DrainDecompressOk(=nextDecompressor, nextChunks) => {
-          releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
-          produce pushDecompressSlices(
-            decompressor: nextDecompressor,
-            chunk: chunk,
-            offset: nextOffset,
-            totalLength: totalLength,
-            chunks: nextChunks,
-          )
-        },
-      }
+    Ok(nextMagicMatched) => match allocateBuffer(capacity: pieceLength, prefix: "zstd.decompress") {
+      Err(error) => {
+        let =failed = ZstdDecompressor(
+          library: library,
+          dctx: dctx,
+          decompressFn: decompressFn,
+          freeFn: freeFn,
+          isErrorFn: isErrorFn,
+          getErrorNameFn: getErrorNameFn,
+          inBuf: inBuf,
+          outBuf: outBuf,
+          scratch: scratch,
+          maximumOutputBytes: maximumOutputBytes,
+          totalOutputBytes: totalOutputBytes,
+          frameComplete: false,
+          sawInput: true,
+          magicMatched: nextMagicMatched,
+        )
+        produce ZstdDecompressFailed(error: failDecompressor(decompressor: failed, primary: error))
+      },
+      Ok(=input) => {
+        let Buffer(=inputStorage, =inputReservation, inputCapacity) = input
+        let inputPointer = copyBytes(destination: *inputStorage, source: *piece, count: HostSize(value: pieceLength))
+        setInSrc(of: *inBuf, to: constPointer(of: inputPointer))
+        setInSize(of: *inBuf, to: HostSize(value: pieceLength))
+        setInPos(of: *inBuf, to: HostSize(value: 0))
+        let =armed = ZstdDecompressor(
+          library: library,
+          dctx: dctx,
+          decompressFn: decompressFn,
+          freeFn: freeFn,
+          isErrorFn: isErrorFn,
+          getErrorNameFn: getErrorNameFn,
+          inBuf: inBuf,
+          outBuf: outBuf,
+          scratch: scratch,
+          maximumOutputBytes: maximumOutputBytes,
+          totalOutputBytes: totalOutputBytes,
+          frameComplete: false,
+          sawInput: true,
+          magicMatched: nextMagicMatched,
+        )
+        produce match drainDecompressPush(
+          decompressor: armed,
+          inputLength: pieceLength,
+          hasMoreSlices: hasMoreSlices,
+          chunks: chunks,
+        ) {
+          DrainDecompressFailed(error) => {
+            releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
+            produce ZstdDecompressFailed(error: error)
+          },
+          DrainDecompressOk(=nextDecompressor, nextChunks) => {
+            let =cleared = clearDecompressorInput(decompressor: nextDecompressor)
+            releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
+            produce pushDecompressSlices(
+              decompressor: cleared,
+              chunk: chunk,
+              offset: nextOffset,
+              totalLength: totalLength,
+              chunks: nextChunks,
+            )
+          },
+        }
+      },
     },
   }
 }
@@ -1328,6 +1467,7 @@ export function finishDecompress(decompressor: =ZstdDecompressor): Result<Bytes,
     totalOutputBytes,
     frameComplete,
     sawInput,
+    magicMatched,
   ) = decompressor
   let =rebuilt = ZstdDecompressor(
     library: library,
@@ -1343,6 +1483,7 @@ export function finishDecompress(decompressor: =ZstdDecompressor): Result<Bytes,
     totalOutputBytes: totalOutputBytes,
     frameComplete: frameComplete,
     sawInput: sawInput,
+    magicMatched: magicMatched,
   )
   if (!sawInput) {
     return Err(failDecompressor(
