@@ -6,6 +6,7 @@
 
 import "uno:bytes"
 import { type Bytes } from "uno:bytes"
+import "uno:int"
 import "uno:list"
 import "uno:string"
 import "uno:http" as http
@@ -15,8 +16,14 @@ import {
   type Header,
   type HttpError,
   type ConnectionPolicy,
+  HttpError,
   type StreamingBody,
+  type Method,
+  type Version,
+  type SseEvent,
   Close,
+  Head,
+  Http11,
   ContentLengthBody,
   ChunkedBody,
   NeedMore,
@@ -104,6 +111,18 @@ export type ClientEvent =
     downloadedBytes: Int,
   )
   | HttpTransferFailed(connection: Connection, error: TransferError)
+  /// Decoded request body bytes after `beginStreamingBody`, in order. The
+  /// chunks together are the complete body, including any prefix that
+  /// `HttpStreamingRequest` carried in `request.body`.
+  | HttpBodyChunk(connection: Connection, chunk: Bytes)
+  /// The streamed request body is complete and its framing consumed. The
+  /// connection awaits an ordinary or chunked response and then follows the
+  /// request's own keep-alive policy.
+  | HttpBodyEnd(connection: Connection)
+  /// Every byte queued by `beginChunkedResponse`, `sendChunk` or
+  /// `sendSseEvent` has been written to the socket; producers that stream
+  /// large bodies send their next chunk after this event.
+  | HttpResponseDrained(connection: Connection)
   | RawData(connection: Connection, bytes: Bytes)
   | RawWriteCompleted(connection: Connection)
   | ClientClosed(connection: Connection)
@@ -131,11 +150,61 @@ export type =DetachStep = ServerDetached(
 
 type =ClientState =
   | ReadingHttp(buffer: Bytes)
-  | AwaitingHttpResponse(buffer: Bytes, policy: ConnectionPolicy)
+  | AwaitingHttpResponse(buffer: Bytes, policy: ConnectionPolicy, request: AwaitedRequest)
   | Writing(bytes: Bytes, offset: Int, resume: ResumeAfterWrite)
   | ReadingRaw
   | Closing
   | Transferring(transfer: =TransferState)
+  /// Reading a request body after `beginStreamingBody`. Non-empty `ready`
+  /// bytes are decoded but not yet delivered; the socket is then watched for
+  /// writability only, so the next wait delivers them before reading more.
+  | ReadingBody(
+    reader: BodyReader,
+    ready: Bytes,
+    line: RequestLine,
+    policy: ConnectionPolicy,
+  )
+  /// The body framing is consumed; `ready` (if any) and then `HttpBodyEnd`
+  /// are still to be delivered. `rest` holds pipelined bytes.
+  | BodyFinished(
+    ready: Bytes,
+    rest: Bytes,
+    line: RequestLine,
+    policy: ConnectionPolicy,
+  )
+  /// A chunked response is open. `pending` from `offset` is queued for the
+  /// socket; `buffer` holds pipelined request bytes for after the response.
+  | StreamingResponse(
+    pending: Bytes,
+    offset: Int,
+    buffer: Bytes,
+    policy: ConnectionPolicy,
+  )
+
+type RequestLine = RequestLine(method: Method, version: Version)
+
+/// What the request a connection is paused on permits beyond one complete
+/// response.
+type AwaitedRequest =
+  | RejectedRequest
+  | CompleteRequest(line: RequestLine)
+  /// `prefix` is `request.body` from `HttpStreamingRequest`: decoded body
+  /// bytes for Content-Length framing, raw chunked framing otherwise.
+  | UnreadBodyRequest(
+    line: RequestLine,
+    prefix: Bytes,
+    framing: StreamingBody,
+    policyAfterBody: ConnectionPolicy,
+  )
+
+type BodyReader =
+  | FixedBodyReader(remainingBytes: Int)
+  | ChunkedBodyReader(decoder: ChunkDecoder)
+
+type BodyProgress =
+  | BodyContinues(reader: BodyReader, decoded: Bytes)
+  | BodyComplete(decoded: Bytes, rest: Bytes)
+  | BodyInvalid(error: HttpError)
 
 export type TransferMethod =
   | TransferGet
@@ -259,7 +328,7 @@ type ChunkPhase =
 type ChunkAdvance =
   | ChunkPrepared(decoder: ChunkDecoder, bytes: Bytes)
   | ChunkNeedsInput(decoder: ChunkDecoder)
-  | ChunkFinished(uploadedBytes: Int)
+  | ChunkFinished(uploadedBytes: Int, rest: Bytes)
   | ChunkInvalid(error: TransferError)
 
 export type =TransferStep =
@@ -499,7 +568,7 @@ export function transferHttps(
       error: InvalidServerState(message: "connection is not awaiting an HTTP transfer"),
     ),
     ClientTaken(=state, =rest) => match state {
-      AwaitingHttpResponse(buffer, policy) => startTransfer(
+      AwaitingHttpResponse(buffer, policy, request: awaited) => startTransfer(
         reactor: reactor,
         listener: listener,
         clients: rest,
@@ -507,6 +576,7 @@ export function transferHttps(
         request: request,
         resumeBuffer: buffer,
         resumePolicy: policy,
+        resumeRequest: awaited,
       ),
       =other => TransferStartRejected(
         server: Server(
@@ -528,6 +598,7 @@ function startTransfer(
   request: TransferRequest,
   resumeBuffer: Bytes,
   resumePolicy: ConnectionPolicy,
+  resumeRequest: AwaitedRequest,
 ): =TransferStep {
   let TransferRequest(
     method, url, headerBlock, initialBody, remainingBodyBytes, chunkedBody,
@@ -571,6 +642,7 @@ function startTransfer(
           state: AwaitingHttpResponse(
             buffer: resumeBuffer,
             policy: resumePolicy,
+            request: resumeRequest,
           ),
         ),
       ),
@@ -594,6 +666,7 @@ function startTransfer(
               state: AwaitingHttpResponse(
                 buffer: resumeBuffer,
                 policy: resumePolicy,
+                request: resumeRequest,
               ),
             ),
           ),
@@ -622,6 +695,7 @@ function startTransfer(
                     state: AwaitingHttpResponse(
                       buffer: resumeBuffer,
                       policy: resumePolicy,
+                      request: resumeRequest,
                     ),
                   ),
                 ),
@@ -630,26 +704,10 @@ function startTransfer(
           }
         },
         ReadChannelAdopted(=afterEvents, eventChannel) => {
-          let halfMaximum = match maximumRequestBytes / 2 {
-            Err(_) => 0,
-            Ok(value) => value,
-          }
-          let maximumWireBytes = match maximumRequestBytes + halfMaximum {
-            Err(_) => maximumRequestBytes,
-            Ok(partial) => match partial + 8192 | Err(_) => partial | Ok(value) => value,
-          }
           let input = if (chunkedBody) {
             produce ChunkedTransferInput(
               channel: bodyChannel,
-              decoder: ChunkDecoder(
-                buffer: initialBody,
-                phase: ChunkSize,
-                uploadedBytes: 0,
-                wireBytes: bytes.length(of: initialBody),
-                trailerBytes: 0,
-                maximumRequestBytes: maximumRequestBytes,
-                maximumWireBytes: maximumWireBytes,
-              ),
+              decoder: startChunkDecoder(initial: initialBody, maximumPayloadBytes: maximumRequestBytes),
               pending: bytes.empty,
               offset: 0,
             )
@@ -881,7 +939,7 @@ function respondFramed(
       error: InvalidServerState(message: "connection is not awaiting an HTTP response"),
     ),
     ClientTaken(=state, =rest) => match state {
-      AwaitingHttpResponse(buffer, policy) => match frameResponse(
+      AwaitingHttpResponse(buffer, policy, request) => match frameResponse(
         response: response, policy: policy, date: date, shape: shape, bound: bound,
       ) {
         Err(error) => ActionRejected(
@@ -890,7 +948,7 @@ function respondFramed(
             listener: listener,
             clients: putClient(
               clients: rest, connection: connection,
-              state: AwaitingHttpResponse(buffer: buffer, policy: policy),
+              state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
             ),
           ),
           error: error,
@@ -902,6 +960,7 @@ function respondFramed(
           connection: connection,
           wire: wire,
           resume: ResumeHttp(buffer: buffer, policy: policy),
+          restore: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
         ),
       },
       =other => ActionRejected(
@@ -967,7 +1026,7 @@ export function switchProtocol(
       error: InvalidServerState(message: "connection is not awaiting an HTTP upgrade response"),
     ),
     ClientTaken(=state, =rest) => match state {
-      AwaitingHttpResponse(buffer, policy) => match http.formatSwitchingProtocols(
+      AwaitingHttpResponse(buffer, policy, request) => match http.formatSwitchingProtocols(
       headers: headers,
       date: date,
     ) {
@@ -977,7 +1036,7 @@ export function switchProtocol(
           listener: listener,
           clients: putClient(
             clients: rest, connection: connection,
-            state: AwaitingHttpResponse(buffer: buffer, policy: policy),
+            state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
           ),
         ),
         error: ProtocolError(error: error),
@@ -989,6 +1048,7 @@ export function switchProtocol(
         connection: connection,
         wire: wire,
         resume: ResumeRaw(buffer: buffer),
+        restore: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
       ),
       },
       =other => ActionRejected(
@@ -1001,6 +1061,417 @@ export function switchProtocol(
       ),
     },
   }
+}
+
+/// Open a chunked (RFC 9112 §7.1) response for the request this connection
+/// is paused on, which must be HTTP/1.1 and not HEAD. Send the body with
+/// `sendChunk` or `sendSseEvent` and end it with `finishChunkedResponse`;
+/// `HttpResponseDrained` reports when everything queued has been written.
+export function beginChunkedResponse(
+  server: =Server,
+  connection: Connection,
+  status: Int,
+  reason: String,
+  headers: List<Header>,
+  date: String,
+): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: =clients) = server
+  return match takeClient(clients: clients, connection: connection) {
+    ClientMissing(=rest) => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: rest),
+      error: InvalidServerState(message: "connection is not awaiting an HTTP response"),
+    ),
+    ClientTaken(=state, =rest) => match state {
+      AwaitingHttpResponse(buffer, policy, request) => {
+        let head = match chunkedRequestLine(request: request) {
+          None => Err(InvalidServerState(
+            message: "chunked responses require an HTTP/1.1 request other than HEAD",
+          )),
+          Some(_) => match http.formatChunkedResponseHead(
+            status: status, reason: reason, headers: headers, connection: policy, date: date,
+          ) {
+            Err(error) => Err(ProtocolError(error: error)),
+            Ok(wire) => Ok(wire),
+          },
+        }
+        produce match head {
+          Err(error) => ActionRejected(
+            server: Server(
+              reactor: reactor,
+              listener: listener,
+              clients: putClient(
+                clients: rest, connection: connection,
+                state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
+              ),
+            ),
+            error: error,
+          ),
+          Ok(wire) => queueStreamingResponse(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            pending: wire, buffer: buffer, policy: policy,
+            restore: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
+          ),
+        }
+      },
+      =other => ActionRejected(
+        server: Server(
+          reactor: reactor,
+          listener: listener,
+          clients: putClient(clients: rest, connection: connection, state: other),
+        ),
+        error: InvalidServerState(message: "connection is not awaiting an HTTP response"),
+      ),
+    },
+  }
+}
+
+/// Queue one chunk of an open chunked response. An empty chunk is accepted
+/// and sends nothing, so it can never terminate the body early.
+export function sendChunk(
+  server: =Server,
+  connection: Connection,
+  chunk: Bytes,
+): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: =clients) = server
+  return match takeClient(clients: clients, connection: connection) {
+    ClientMissing(=rest) => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: rest),
+      error: InvalidServerState(message: "connection is not streaming a chunked response"),
+    ),
+    ClientTaken(=state, =rest) => match state {
+      StreamingResponse(pending, offset, buffer, policy) => if (bytes.length(of: chunk) == 0) {
+        produce ActionAccepted(server: Server(
+          reactor: reactor,
+          listener: listener,
+          clients: putClient(
+            clients: rest, connection: connection,
+            state: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+          ),
+        ))
+      } else {
+        produce queueStreamingResponse(
+          reactor: reactor, listener: listener, clients: rest, connection: connection,
+          pending: bytes.concat(
+            left: bytes.slice(of: pending, from: offset, to: bytes.length(of: pending)),
+            right: http.encodeChunk(data: chunk),
+          ),
+          buffer: buffer,
+          policy: policy,
+          restore: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+        )
+      },
+      =other => ActionRejected(
+        server: Server(
+          reactor: reactor,
+          listener: listener,
+          clients: putClient(clients: rest, connection: connection, state: other),
+        ),
+        error: InvalidServerState(message: "connection is not streaming a chunked response"),
+      ),
+    },
+  }
+}
+
+/// Queue the terminating chunk. Once it is written the connection reads its
+/// next request or closes, as the request's connection policy requires.
+export function finishChunkedResponse(server: =Server, connection: Connection): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: =clients) = server
+  return match takeClient(clients: clients, connection: connection) {
+    ClientMissing(=rest) => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: rest),
+      error: InvalidServerState(message: "connection is not streaming a chunked response"),
+    ),
+    ClientTaken(=state, =rest) => match state {
+      StreamingResponse(pending, offset, buffer, policy) => queueWrite(
+        reactor: reactor,
+        listener: listener,
+        clients: rest,
+        connection: connection,
+        wire: bytes.concat(
+          left: bytes.slice(of: pending, from: offset, to: bytes.length(of: pending)),
+          right: http.finalChunk(),
+        ),
+        resume: ResumeHttp(buffer: buffer, policy: policy),
+        restore: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+      ),
+      =other => ActionRejected(
+        server: Server(
+          reactor: reactor,
+          listener: listener,
+          clients: putClient(clients: rest, connection: connection, state: other),
+        ),
+        error: InvalidServerState(message: "connection is not streaming a chunked response"),
+      ),
+    },
+  }
+}
+
+/// Open a `200 OK` server-sent event stream: `beginChunkedResponse` with
+/// `Content-Type: text/event-stream` and `Cache-Control: no-cache`, which
+/// `headers` must therefore not contain.
+export function beginSseResponse(
+  server: =Server,
+  connection: Connection,
+  headers: List<Header>,
+  date: String,
+): =ActionStep {
+  return match sseHeaders(headers: headers) {
+    Err(error) => ActionRejected(server: server, error: ProtocolError(error: error)),
+    Ok(all) => beginChunkedResponse(
+      server: server, connection: connection, status: 200, reason: "OK",
+      headers: all, date: date,
+    ),
+  }
+}
+
+/// Queue one event on a response opened by `beginSseResponse`.
+export function sendSseEvent(
+  server: =Server,
+  connection: Connection,
+  event: SseEvent,
+): =ActionStep {
+  return match http.formatSseEvent(event: event) {
+    Err(error) => ActionRejected(server: server, error: ProtocolError(error: error)),
+    Ok(wire) => sendChunk(server: server, connection: connection, chunk: wire),
+  }
+}
+
+/// Read the body of the `HttpStreamingRequest` this connection is paused on.
+/// The decoded body (its `request.body` prefix included) arrives as
+/// `HttpBodyChunk` events and then `HttpBodyEnd`, after which the connection
+/// awaits a response and keeps the request's own connection policy. A
+/// Content-Length body larger than `maximumBodyBytes` is rejected here; a
+/// chunked body that grows past it, or has invalid framing, produces
+/// `HttpRejected` and the connection then awaits a response before closing.
+/// `Expect: 100-continue` is not answered; such clients send the body after
+/// their own timeout.
+export function beginStreamingBody(
+  server: =Server,
+  connection: Connection,
+  maximumBodyBytes: Int,
+): =ActionStep {
+  let Server(reactor: =reactor, listener: listener, clients: =clients) = server
+  return match takeClient(clients: clients, connection: connection) {
+    ClientMissing(=rest) => ActionRejected(
+      server: Server(reactor: reactor, listener: listener, clients: rest),
+      error: InvalidServerState(message: "connection has no unread streaming request body"),
+    ),
+    ClientTaken(=state, =rest) => match state {
+      AwaitingHttpResponse(buffer, policy, request) => match request {
+        UnreadBodyRequest(line, prefix, framing, policyAfterBody) => match startBody(
+          prefix: prefix, framing: framing, buffer: buffer, maximumBodyBytes: maximumBodyBytes,
+        ) {
+          Err(error) => ActionRejected(
+            server: Server(
+              reactor: reactor,
+              listener: listener,
+              clients: putClient(
+                clients: rest, connection: connection,
+                state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
+              ),
+            ),
+            error: error,
+          ),
+          Ok(BodyContinues(reader, decoded)) => watchClient(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            interest: if (bytes.length(of: decoded) == 0) { produce Readable } else { produce Writable },
+            state: ReadingBody(reader: reader, ready: decoded, line: line, policy: policyAfterBody),
+            restore: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
+          ),
+          Ok(BodyComplete(decoded, remaining)) => watchClient(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            interest: Writable,
+            state: BodyFinished(ready: decoded, rest: remaining, line: line, policy: policyAfterBody),
+            restore: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
+          ),
+          Ok(BodyInvalid(error)) => ActionRejected(
+            server: Server(
+              reactor: reactor,
+              listener: listener,
+              clients: putClient(
+                clients: rest, connection: connection,
+                state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
+              ),
+            ),
+            error: ProtocolError(error: error),
+          ),
+        },
+        _ => ActionRejected(
+          server: Server(
+            reactor: reactor,
+            listener: listener,
+            clients: putClient(
+              clients: rest, connection: connection,
+              state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
+            ),
+          ),
+          error: InvalidServerState(message: "connection has no unread streaming request body"),
+        ),
+      },
+      =other => ActionRejected(
+        server: Server(
+          reactor: reactor,
+          listener: listener,
+          clients: putClient(clients: rest, connection: connection, state: other),
+        ),
+        error: InvalidServerState(message: "connection has no unread streaming request body"),
+      ),
+    },
+  }
+}
+
+function chunkedRequestLine(request: AwaitedRequest): Option<RequestLine> {
+  let answered = match request {
+    RejectedRequest => None,
+    CompleteRequest(line) => Some(line),
+    UnreadBodyRequest(line, _, _, _) => Some(line),
+  }
+  return match answered {
+    Some(RequestLine(method: Head, version: _)) => None,
+    Some(RequestLine(method: method, version: Http11)) => Some(RequestLine(method: method, version: Http11)),
+    _ => None,
+  }
+}
+
+function sseHeaders(headers: List<Header>): Result<List<Header>, HttpError> {
+  let owned = match http.getHeader(headers: headers, name: "content-type") {
+    Some(_) => true,
+    None => match http.getHeader(headers: headers, name: "cache-control") | Some(_) => true | None => false,
+  }
+  if (owned) {
+    return Err(HttpError(message: "server-sent event responses own Content-Type and Cache-Control"))
+  }
+  let contentType = try http.header(name: "content-type", value: "text/event-stream")
+  let cacheControl = try http.header(name: "cache-control", value: "no-cache")
+  return Ok(list.prepend(item: contentType, onto: list.prepend(item: cacheControl, onto: headers)))
+}
+
+/// Begin decoding an unread body. Chunked framing keeps everything after
+/// the request head in `prefix`, so it is decoded here before any read.
+function startBody(
+  prefix: Bytes,
+  framing: StreamingBody,
+  buffer: Bytes,
+  maximumBodyBytes: Int,
+): Result<BodyProgress, ServerError> {
+  if (maximumBodyBytes < 0) {
+    return Err(InvalidServerState(message: "maximumBodyBytes must not be negative"))
+  }
+  return match framing {
+    ChunkedBody => Ok(decodeChunks(
+      decoder: startChunkDecoder(
+        initial: bytes.concat(left: prefix, right: buffer),
+        maximumPayloadBytes: maximumBodyBytes,
+      ),
+      reversed: [],
+    )),
+    ContentLengthBody(remaining) => match bytes.length(of: prefix) + remaining {
+      Err(_) => Err(InvalidServerState(message: "declared request body length overflows Int")),
+      Ok(declared) => if (declared > maximumBodyBytes) {
+        produce Err(ProtocolError(error: HttpError(
+          message: "request body of " + int.toString(of: declared)
+            + " bytes exceeds maximumBodyBytes " + int.toString(of: maximumBodyBytes),
+        )))
+      } else if (remaining == 0) {
+        produce Ok(BodyComplete(decoded: prefix, rest: buffer))
+      } else {
+        produce Ok(BodyContinues(reader: FixedBodyReader(remainingBytes: remaining), decoded: prefix))
+      },
+    },
+  }
+}
+
+function decodeBody(reader: BodyReader, input: Bytes): BodyProgress {
+  return match reader {
+    FixedBodyReader(remaining) => {
+      let length = bytes.length(of: input)
+      if (length >= remaining) {
+        produce BodyComplete(
+          decoded: bytes.slice(of: input, from: 0, to: remaining),
+          rest: bytes.slice(of: input, from: remaining, to: length),
+        )
+      } else {
+        produce match remaining - length {
+          Err(_) => BodyInvalid(error: HttpError(message: "request body length underflow")),
+          Ok(left) => BodyContinues(reader: FixedBodyReader(remainingBytes: left), decoded: input),
+        }
+      }
+    },
+    ChunkedBodyReader(decoder) => match appendChunkInput(decoder: decoder, chunk: input) {
+      Err(error) => BodyInvalid(error: HttpError(message: error.message)),
+      Ok(appended) => decodeChunks(decoder: appended, reversed: []),
+    },
+  }
+}
+
+function decodeChunks(decoder: ChunkDecoder, reversed: List<Bytes>): BodyProgress {
+  return match advanceChunk(decoder: decoder) {
+    ChunkPrepared(nextDecoder, data) => decodeChunks(
+      decoder: nextDecoder,
+      reversed: list.prepend(item: data, onto: reversed),
+    ),
+    ChunkNeedsInput(nextDecoder) => BodyContinues(
+      reader: ChunkedBodyReader(decoder: nextDecoder),
+      decoded: bytes.concatAll(chunks: list.reverse(of: reversed)),
+    ),
+    ChunkFinished(_, rest) => BodyComplete(
+      decoded: bytes.concatAll(chunks: list.reverse(of: reversed)),
+      rest: rest,
+    ),
+    ChunkInvalid(error) => BodyInvalid(error: HttpError(message: error.message)),
+  }
+}
+
+/// Install `state` under `interest`, or keep `restore` when the reactor
+/// refuses the new interest.
+function watchClient(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: =Clients,
+  connection: Connection,
+  interest: Watch,
+  state: =ClientState,
+  restore: =ClientState,
+): =ActionStep {
+  return match net.watch(reactor: reactor, connection: connection, interest: interest) {
+    WatchFailed(=next, error) => {
+      let _ = dropClientState(state: state)
+      produce ActionRejected(
+        server: Server(
+          reactor: next,
+          listener: listener,
+          clients: putClient(clients: clients, connection: connection, state: restore),
+        ),
+        error: NetworkError(error: error),
+      )
+    },
+    Watching(=next) => {
+      let _ = dropClientState(state: restore)
+      produce ActionAccepted(server: Server(
+        reactor: next,
+        listener: listener,
+        clients: putClient(clients: clients, connection: connection, state: state),
+      ))
+    },
+  }
+}
+
+function queueStreamingResponse(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: =Clients,
+  connection: Connection,
+  pending: Bytes,
+  buffer: Bytes,
+  policy: ConnectionPolicy,
+  restore: =ClientState,
+): =ActionStep {
+  return watchClient(
+    reactor: reactor, listener: listener, clients: clients, connection: connection,
+    interest: Writable,
+    state: StreamingResponse(pending: pending, offset: 0, buffer: buffer, policy: policy),
+    restore: restore,
+  )
 }
 
 export function writeRaw(
@@ -1022,6 +1493,7 @@ export function writeRaw(
         connection: connection,
         wire: contents,
         resume: ResumeRaw(buffer: bytes.empty),
+        restore: ReadingRaw,
       ),
       =other => ActionRejected(
         server: Server(
@@ -1113,7 +1585,8 @@ function discardTransfers(
 
 function dropClientState(state: =ClientState): Int {
   return match state {
-    ReadingHttp(_) | AwaitingHttpResponse(_, _) | Writing(_, _, _) | ReadingRaw | Closing => 0,
+    ReadingHttp(_) | AwaitingHttpResponse(_, _, _) | Writing(_, _, _) | ReadingRaw | Closing
+      | ReadingBody(_, _, _, _) | BodyFinished(_, _, _, _) | StreamingResponse(_, _, _, _) => 0,
     Transferring(=transfer) => {
       let TransferState(=task, _, _, _, _, _) = transfer
       let _ = transferKernel.cancel(task: task)
@@ -2015,7 +2488,7 @@ function prepareNextTransferInput(
         reactor: reactor, listener: listener, clients: clients,
         connection: connection, transfer: transfer, error: error,
       ),
-      ChunkFinished(_) => closeTransferInput(
+      ChunkFinished(_, _) => closeTransferInput(
         reactor: reactor, listener: listener, clients: clients,
         connection: connection, transfer: transfer, channel: channel,
         timeout: timeout,
@@ -2244,34 +2717,20 @@ function acceptTransferInputChunk(
         )
       }
     },
-    ChunkedTransferWaiting(channel, decoder) => {
-      let ChunkDecoder(
-        buffer, phase, uploaded, wire, trailers, maximumRequest, maximumWire,
-      ) = decoder
-      let nextWire = match wire + bytes.length(of: chunk) {
-        Err(_) => -1,
-        Ok(value) => value,
-      }
-      if (nextWire < 0 || nextWire > maximumWire) {
-        produce failTransfer(
-          reactor: reactor, listener: listener, clients: clients,
-          connection: connection, transfer: rebuilt,
-          error: TransferError(message: "chunked transfer framing exceeded its configured wire bound"),
-        )
-      } else {
+    ChunkedTransferWaiting(channel, decoder) => match appendChunkInput(
+      decoder: decoder,
+      chunk: chunk,
+    ) {
+      Err(error) => failTransfer(
+        reactor: reactor, listener: listener, clients: clients,
+        connection: connection, transfer: rebuilt, error: error,
+      ),
+      Ok(appended) => {
         let =nextTransfer = withTransferInput(
           transfer: rebuilt,
           input: ChunkedTransferInput(
             channel: channel,
-            decoder: ChunkDecoder(
-              buffer: bytes.concat(left: buffer, right: chunk),
-              phase: phase,
-              uploadedBytes: uploaded,
-              wireBytes: nextWire,
-              trailerBytes: trailers,
-              maximumRequestBytes: maximumRequest,
-              maximumWireBytes: maximumWire,
-            ),
+            decoder: appended,
             pending: bytes.empty,
             offset: 0,
           ),
@@ -2281,7 +2740,7 @@ function acceptTransferInputChunk(
           connection: connection, transfer: nextTransfer,
           channel: channel, timeout: timeout,
         )
-      }
+      },
     },
     _ => failTransfer(
       reactor: reactor, listener: listener, clients: clients,
@@ -2330,6 +2789,50 @@ function resumeTransferBodyPipe(
       ),
     },
   }
+}
+
+/// Chunk framing may add at most half the payload bound plus 8 KiB of size
+/// lines, extensions and trailers before the decoder rejects the body.
+function startChunkDecoder(initial: Bytes, maximumPayloadBytes: Int): ChunkDecoder {
+  let halfMaximum = match maximumPayloadBytes / 2 {
+    Err(_) => 0,
+    Ok(value) => value,
+  }
+  let maximumWireBytes = match maximumPayloadBytes + halfMaximum {
+    Err(_) => maximumPayloadBytes,
+    Ok(partial) => match partial + 8192 | Err(_) => partial | Ok(value) => value,
+  }
+  return ChunkDecoder(
+    buffer: initial,
+    phase: ChunkSize,
+    uploadedBytes: 0,
+    wireBytes: bytes.length(of: initial),
+    trailerBytes: 0,
+    maximumRequestBytes: maximumPayloadBytes,
+    maximumWireBytes: maximumWireBytes,
+  )
+}
+
+function appendChunkInput(decoder: ChunkDecoder, chunk: Bytes): Result<ChunkDecoder, TransferError> {
+  let ChunkDecoder(
+    buffer, phase, uploaded, wire, trailers, maximumRequest, maximumWire,
+  ) = decoder
+  let nextWire = match wire + bytes.length(of: chunk) {
+    Err(_) => -1,
+    Ok(value) => value,
+  }
+  if (nextWire < 0 || nextWire > maximumWire) {
+    return Err(TransferError(message: "chunked transfer framing exceeded its configured wire bound"))
+  }
+  return Ok(ChunkDecoder(
+    buffer: bytes.concat(left: buffer, right: chunk),
+    phase: phase,
+    uploadedBytes: uploaded,
+    wireBytes: nextWire,
+    trailerBytes: trailers,
+    maximumRequestBytes: maximumRequest,
+    maximumWireBytes: maximumWire,
+  ))
 }
 
 function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
@@ -2428,7 +2931,7 @@ function advanceChunk(decoder: ChunkDecoder): ChunkAdvance {
       },
       ChunkLineInvalid(message) => ChunkInvalid(error: TransferError(message: message)),
       ChunkLineReady(line, rest) => if (bytes.length(of: line) == 0) {
-        produce ChunkFinished(uploadedBytes: uploaded)
+        produce ChunkFinished(uploadedBytes: uploaded, rest: rest)
       } else {
         let nextTrailers = match trailers + bytes.length(of: line) {
           Err(_) => 8193,
@@ -2765,16 +3268,76 @@ function serviceConnection(
             timeout: timeout,
           )
         },
-        AwaitingHttpResponse(buffer, policy) => ServerFailed(
+        AwaitingHttpResponse(buffer, policy, request) => ServerFailed(
           server: Server(
             reactor: reactor, listener: listener,
             clients: putClient(
               clients: rest, connection: connection,
-              state: AwaitingHttpResponse(buffer: buffer, policy: policy),
+              state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
             ),
           ),
           error: InvalidServerState(message: "paused HTTP connection produced readiness"),
         ),
+        ReadingBody(reader, ready, line, policy) => if (bytes.length(of: ready) > 0) {
+          produce deliverBodyChunk(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            chunk: ready,
+            state: ReadingBody(reader: reader, ready: bytes.empty, line: line, policy: policy),
+            interest: Readable,
+          )
+        } else if (readable) {
+          produce readBody(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            reader: reader, line: line, policy: policy, timeout: timeout,
+          )
+        } else {
+          produce next(
+            server: Server(
+              reactor: reactor, listener: listener,
+              clients: putClient(
+                clients: rest, connection: connection,
+                state: ReadingBody(reader: reader, ready: ready, line: line, policy: policy),
+              ),
+            ),
+            timeout: timeout,
+          )
+        },
+        BodyFinished(ready, remaining, line, policy) => if (bytes.length(of: ready) > 0) {
+          produce deliverBodyChunk(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            chunk: ready,
+            state: BodyFinished(ready: bytes.empty, rest: remaining, line: line, policy: policy),
+            interest: Writable,
+          )
+        } else {
+          produce pauseForHttpEvent(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            buffer: remaining, policy: policy, request: CompleteRequest(line: line),
+            event: HttpBodyEnd(connection: connection),
+          )
+        },
+        StreamingResponse(pending, offset, buffer, policy) => if (
+          writable && offset < bytes.length(of: pending)
+        ) {
+          produce flushStreamingResponse(
+            reactor: reactor, listener: listener, clients: rest, connection: connection,
+            pending: pending, offset: offset, buffer: buffer, policy: policy,
+            timeout: timeout,
+          )
+        } else {
+          produce next(
+            server: Server(
+              reactor: reactor, listener: listener,
+              clients: putClient(
+                clients: rest, connection: connection,
+                state: StreamingResponse(
+                  pending: pending, offset: offset, buffer: buffer, policy: policy,
+                ),
+              ),
+            ),
+            timeout: timeout,
+          )
+        },
         Closing => closeForEvent(
           reactor: reactor,
           listener: listener,
@@ -2876,6 +3439,7 @@ function consumeHttp(
       connection: connection,
       buffer: bytes.empty,
       policy: Close,
+      request: RejectedRequest,
       event: HttpRejected(connection: connection, error: error),
     ),
     RequestReady(request, rest) => match http.connectionPolicy(request: request) {
@@ -2886,6 +3450,7 @@ function consumeHttp(
         connection: connection,
         buffer: bytes.empty,
         policy: Close,
+        request: RejectedRequest,
         event: HttpRejected(connection: connection, error: error),
       ),
       Ok(policy) => pauseForHttpEvent(
@@ -2895,25 +3460,43 @@ function consumeHttp(
         connection: connection,
         buffer: rest,
         policy: policy,
+        request: CompleteRequest(line: RequestLine(method: request.method, version: request.version)),
         event: HttpRequest(connection: connection, request: request),
       ),
     },
-    StreamingRequestReady(request, framing, rest) =>
-      pauseForHttpEvent(
+    StreamingRequestReady(request, framing, rest) => match http.connectionPolicy(request: request) {
+      Err(error) => pauseForHttpEvent(
+        reactor: reactor,
+        listener: listener,
+        clients: clients,
+        connection: connection,
+        buffer: bytes.empty,
+        policy: Close,
+        request: RejectedRequest,
+        event: HttpRejected(connection: connection, error: error),
+      ),
+      Ok(policyAfterBody) => pauseForHttpEvent(
         reactor: reactor,
         listener: listener,
         clients: clients,
         connection: connection,
         buffer: rest,
-        // A streaming consumer owns the rest of this message. If the
-        // application rejects it, closing is the only framing-safe response.
+        // Until `beginStreamingBody` consumes the rest of this message,
+        // closing is the only framing-safe way to answer it.
         policy: Close,
+        request: UnreadBodyRequest(
+          line: RequestLine(method: request.method, version: request.version),
+          prefix: request.body,
+          framing: framing,
+          policyAfterBody: policyAfterBody,
+        ),
         event: HttpStreamingRequest(
           connection: connection,
           request: request,
           framing: framing,
         ),
       ),
+    },
   }
 }
 
@@ -2924,6 +3507,7 @@ function pauseForHttpEvent(
   connection: Connection,
   buffer: Bytes,
   policy: ConnectionPolicy,
+  request: AwaitedRequest,
   event: ClientEvent,
 ): =NextStep {
   return match net.watch(reactor: reactor, connection: connection, interest: Paused) {
@@ -2933,7 +3517,7 @@ function pauseForHttpEvent(
         listener: listener,
         clients: putClient(
           clients: clients, connection: connection,
-          state: AwaitingHttpResponse(buffer: buffer, policy: policy),
+          state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
         ),
       ),
       error: NetworkError(error: error),
@@ -2944,7 +3528,7 @@ function pauseForHttpEvent(
         listener: listener,
         clients: putClient(
           clients: clients, connection: connection,
-          state: AwaitingHttpResponse(buffer: buffer, policy: policy),
+          state: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
         ),
       ),
       event: event,
@@ -2992,27 +3576,28 @@ function queueWrite(
   connection: Connection,
   wire: Bytes,
   resume: ResumeAfterWrite,
+  restore: =ClientState,
 ): =ActionStep {
   return match net.watch(reactor: reactor, connection: connection, interest: Writable) {
     WatchFailed(=next, error) => ActionRejected(
       server: Server(
         reactor: next,
         listener: listener,
-        clients: putClient(
-          clients: clients, connection: connection,
-          state: resumeClientState(resume: resume),
-        ),
+        clients: putClient(clients: clients, connection: connection, state: restore),
       ),
       error: NetworkError(error: error),
     ),
-    Watching(=next) => ActionAccepted(server: Server(
-      reactor: next,
-      listener: listener,
-      clients: putClient(
-        clients: clients, connection: connection,
-        state: Writing(bytes: wire, offset: 0, resume: resume),
-      ),
-    )),
+    Watching(=next) => {
+      let _ = dropClientState(state: restore)
+      produce ActionAccepted(server: Server(
+        reactor: next,
+        listener: listener,
+        clients: putClient(
+          clients: clients, connection: connection,
+          state: Writing(bytes: wire, offset: 0, resume: resume),
+        ),
+      ))
+    },
   }
 }
 
@@ -3163,16 +3748,6 @@ function resumeAfterWrite(
   }
 }
 
-function resumeClientState(resume: ResumeAfterWrite): =ClientState {
-  return match resume {
-    ResumeRaw(_) => ReadingRaw,
-    ResumeHttp(buffer, policy) => AwaitingHttpResponse(
-      buffer: buffer,
-      policy: policy,
-    ),
-  }
-}
-
 type =ClosedTracking = ClosedTracking(
   reactor: =Reactor,
   clients: =Clients,
@@ -3222,5 +3797,200 @@ function closeForEvent(
       ),
       error: NetworkError(error: error),
     ),
+  }
+}
+
+function readBody(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: =Clients,
+  connection: Connection,
+  reader: BodyReader,
+  line: RequestLine,
+  policy: ConnectionPolicy,
+  timeout: WaitTimeout,
+): =NextStep {
+  let maximum = match reader {
+    FixedBodyReader(remaining) => if (remaining < 65536) { produce remaining } else { produce 65536 },
+    ChunkedBodyReader(_) => 65536,
+  }
+  return match net.read(reactor: reactor, connection: connection, maximumBytes: maximum) {
+    ReadEnd(=afterRead) => closeForEvent(
+      reactor: afterRead, listener: listener, clients: clients, connection: connection,
+    ),
+    ReadFailed(=afterRead, error) => ServerFailed(
+      server: Server(
+        reactor: afterRead, listener: listener,
+        clients: putClient(
+          clients: clients, connection: connection,
+          state: ReadingBody(reader: reader, ready: bytes.empty, line: line, policy: policy),
+        ),
+      ),
+      error: NetworkError(error: error),
+    ),
+    ReadWouldBlock(=afterRead) => next(
+      server: Server(
+        reactor: afterRead, listener: listener,
+        clients: putClient(
+          clients: clients, connection: connection,
+          state: ReadingBody(reader: reader, ready: bytes.empty, line: line, policy: policy),
+        ),
+      ),
+      timeout: timeout,
+    ),
+    ReadData(=afterRead, data) => match decodeBody(reader: reader, input: data) {
+      BodyContinues(nextReader, decoded) => {
+        let =server = Server(
+          reactor: afterRead, listener: listener,
+          clients: putClient(
+            clients: clients, connection: connection,
+            state: ReadingBody(reader: nextReader, ready: bytes.empty, line: line, policy: policy),
+          ),
+        )
+        produce if (bytes.length(of: decoded) == 0) {
+          produce next(server: server, timeout: timeout)
+        } else {
+          produce EventReady(server: server, event: HttpBodyChunk(connection: connection, chunk: decoded))
+        }
+      },
+      BodyComplete(decoded, rest) => if (bytes.length(of: decoded) == 0) {
+        produce pauseForHttpEvent(
+          reactor: afterRead, listener: listener, clients: clients, connection: connection,
+          buffer: rest, policy: policy, request: CompleteRequest(line: line),
+          event: HttpBodyEnd(connection: connection),
+        )
+      } else {
+        produce deliverBodyChunk(
+          reactor: afterRead, listener: listener, clients: clients, connection: connection,
+          chunk: decoded,
+          state: BodyFinished(ready: bytes.empty, rest: rest, line: line, policy: policy),
+          interest: Writable,
+        )
+      },
+      BodyInvalid(error) => pauseForHttpEvent(
+        reactor: afterRead, listener: listener, clients: clients, connection: connection,
+        buffer: bytes.empty, policy: Close, request: RejectedRequest,
+        event: HttpRejected(connection: connection, error: error),
+      ),
+    },
+  }
+}
+
+/// Deliver decoded body bytes and move to `state` under `interest`. A
+/// writable interest makes the next wait return at once, so a pending
+/// `HttpBodyEnd` is delivered without further input from the client.
+function deliverBodyChunk(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: =Clients,
+  connection: Connection,
+  chunk: Bytes,
+  state: =ClientState,
+  interest: Watch,
+): =NextStep {
+  return match net.watch(reactor: reactor, connection: connection, interest: interest) {
+    WatchFailed(=next, error) => {
+      let _ = dropClientState(state: state)
+      produce ServerFailed(
+        server: Server(reactor: next, listener: listener, clients: clients),
+        error: NetworkError(error: error),
+      )
+    },
+    Watching(=next) => EventReady(
+      server: Server(
+        reactor: next,
+        listener: listener,
+        clients: putClient(clients: clients, connection: connection, state: state),
+      ),
+      event: HttpBodyChunk(connection: connection, chunk: chunk),
+    ),
+  }
+}
+
+function flushStreamingResponse(
+  reactor: =Reactor,
+  listener: Listener,
+  clients: =Clients,
+  connection: Connection,
+  pending: Bytes,
+  offset: Int,
+  buffer: Bytes,
+  policy: ConnectionPolicy,
+  timeout: WaitTimeout,
+): =NextStep {
+  return match net.write(
+    reactor: reactor,
+    connection: connection,
+    contents: bytes.slice(of: pending, from: offset, to: bytes.length(of: pending)),
+  ) {
+    WriteFailed(=afterWrite, error) => ServerFailed(
+      server: Server(
+        reactor: afterWrite, listener: listener,
+        clients: putClient(
+          clients: clients, connection: connection,
+          state: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+        ),
+      ),
+      error: NetworkError(error: error),
+    ),
+    WriteWouldBlock(=afterWrite) => next(
+      server: Server(
+        reactor: afterWrite, listener: listener,
+        clients: putClient(
+          clients: clients, connection: connection,
+          state: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+        ),
+      ),
+      timeout: timeout,
+    ),
+    WriteProgress(=afterWrite, count) => match offset + count {
+      Err(_) => ServerFailed(
+        server: Server(
+          reactor: afterWrite, listener: listener,
+          clients: putClient(
+            clients: clients, connection: connection,
+            state: StreamingResponse(pending: pending, offset: offset, buffer: buffer, policy: policy),
+          ),
+        ),
+        error: InvalidServerState(message: "HTTP write offset overflow"),
+      ),
+      Ok(nextOffset) => if (nextOffset < bytes.length(of: pending)) {
+        produce next(
+          server: Server(
+            reactor: afterWrite, listener: listener,
+            clients: putClient(
+              clients: clients, connection: connection,
+              state: StreamingResponse(
+                pending: pending, offset: nextOffset, buffer: buffer, policy: policy,
+              ),
+            ),
+          ),
+          timeout: timeout,
+        )
+      } else {
+        produce match net.watch(reactor: afterWrite, connection: connection, interest: Paused) {
+          WatchFailed(=afterWatch, error) => ServerFailed(
+            server: Server(
+              reactor: afterWatch, listener: listener,
+              clients: putClient(
+                clients: clients, connection: connection,
+                state: StreamingResponse(pending: bytes.empty, offset: 0, buffer: buffer, policy: policy),
+              ),
+            ),
+            error: NetworkError(error: error),
+          ),
+          Watching(=afterWatch) => EventReady(
+            server: Server(
+              reactor: afterWatch, listener: listener,
+              clients: putClient(
+                clients: clients, connection: connection,
+                state: StreamingResponse(pending: bytes.empty, offset: 0, buffer: buffer, policy: policy),
+              ),
+            ),
+            event: HttpResponseDrained(connection: connection),
+          ),
+        }
+      },
+    },
   }
 }

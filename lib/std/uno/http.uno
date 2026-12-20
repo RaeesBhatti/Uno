@@ -581,6 +581,663 @@ export function formatSwitchingProtocols(
   }
 }
 
+/// Format the head of a response whose body follows as RFC 9112 chunks. The
+/// codec owns Transfer-Encoding and Connection, so callers cannot add a
+/// second framing source. Statuses that forbid a body are rejected.
+export function formatChunkedResponseHead(
+  status: Int,
+  reason: String,
+  headers: List<Header>,
+  connection: ConnectionPolicy,
+  date: String,
+): Result<Bytes, HttpError> {
+  if (status < 200 || status > 999 || status == 204 || status == 304) {
+    return Err(HttpError(message: "chunked HTTP responses require a status between 200 and 999 other than 204 and 304"))
+  }
+  try validateReason(reason: reason)
+  try validateHeaderValue(value: date)
+  let connectionValue = match connection | Close => "close" | KeepAlive => "keep-alive"
+  let start = "HTTP/1.1 " + int.toString(of: status) + " " + reason + crlf +
+    "Date: " + date + crlf +
+    "Connection: " + connectionValue + crlf +
+    "Transfer-Encoding: chunked" + crlf
+  let head = try formatHeaders(headers: headers, acc: start)
+  return Ok(bytes.fromUtf8(of: head + crlf))
+}
+
+/// One chunk of a chunked body. Empty data produces no bytes, because a
+/// zero-size chunk is the terminator that only `finalChunk` may send.
+export function encodeChunk(data: Bytes): Bytes {
+  let length = bytes.length(of: data)
+  if (length == 0) {
+    return bytes.empty
+  }
+  return bytes.concatAll(chunks: [
+    bytes.fromUtf8(of: hexDigits(value: length, acc: "") + crlf),
+    data,
+    crlfBytes,
+  ])
+}
+
+/// The last chunk of a chunked body, without trailers.
+export function finalChunk(): Bytes {
+  return bytes.fromUtf8(of: "0" + crlf + crlf)
+}
+
+function hexDigits(value: Int, acc: String): String {
+  let low = match value % 16 | Ok(digit) => digit | Err(_) => 0
+  let high = match value / 16 | Ok(rest) => rest | Err(_) => 0
+  let digit = match low {
+    0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+    8 => "8", 9 => "9", 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
+  }
+  if (high == 0) {
+    return digit + acc
+  }
+  return hexDigits(value: high, acc: digit + acc)
+}
+
+/// One WHATWG server-sent event. `data` may span lines; each line is sent as
+/// its own `data:` field and the client rejoins them with LF.
+export type SseEvent = SseEvent(
+  id: Option<String>,
+  event: Option<String>,
+  data: String,
+  retryMilliseconds: Option<Int>,
+)
+
+let lfBytes: Bytes = bytes.fromUtf8(of: "\n")
+let crBytes: Bytes = bytes.fromIntList(of: [13])
+
+export function formatSseEvent(event: SseEvent): Result<Bytes, HttpError> {
+  let SseEvent(id: id, event: name, data: data, retryMilliseconds: retry) = event
+  let idField = match id {
+    None => "",
+    Some(value) => {
+      try validateSseField(field: "id", value: value)
+      produce "id: " + value + "\n"
+    },
+  }
+  let eventField = match name {
+    None => "",
+    Some(value) => {
+      try validateSseField(field: "event", value: value)
+      produce "event: " + value + "\n"
+    },
+  }
+  let retryField = match retry {
+    None => "",
+    Some(milliseconds) => if (milliseconds < 0) {
+      produce try Err(HttpError(message: "SSE retry must not be negative"))
+    } else {
+      produce "retry: " + int.toString(of: milliseconds) + "\n"
+    },
+  }
+  let lines = sseDataLines(data: bytes.fromUtf8(of: data), from: 0, acc: [])
+  return Ok(bytes.concatAll(chunks: list.prepend(
+    item: bytes.fromUtf8(of: idField + eventField + retryField),
+    onto: list.reverse(of: list.prepend(item: lfBytes, onto: lines)),
+  )))
+}
+
+function validateSseField(field: String, value: String): Result<void, HttpError> {
+  return match firstLineBreak(value: bytes.fromUtf8(of: value), at: 0, rejectNul: true) {
+    Some(_) => Err(HttpError(message: "SSE " + field + " contains CR, LF, or NUL")),
+    None => Ok(void),
+  }
+}
+
+// CR LF, LF and CR all end a line (WHATWG event-stream). Slices split at ASCII
+// line breaks stay valid UTF-8. `acc` holds the formatted lines in reverse.
+function sseDataLines(data: Bytes, from: Int, acc: List<Bytes>): List<Bytes> {
+  let length = bytes.length(of: data)
+  let lineFeed = bytes.indexOf(in: data, needle: lfBytes, from: from)
+  let carriageReturn = bytes.indexOf(in: data, needle: crBytes, from: from)
+  let end = match lineFeed {
+    None => carriageReturn,
+    Some(lf) => match carriageReturn {
+      None => Some(lf),
+      Some(cr) => if (cr < lf) { produce Some(cr) } else { produce Some(lf) },
+    },
+  }
+  return match end {
+    None => list.prepend(
+      item: bytes.concatAll(chunks: [
+        bytes.fromUtf8(of: "data: "), bytes.slice(of: data, from: from, to: length), lfBytes,
+      ]),
+      onto: acc,
+    ),
+    Some(at) => {
+      let pairedLineFeed = match bytes.readU8(of: data, at: at) {
+        Ok(13) => match at + 1 {
+          Ok(after) => match bytes.readU8(of: data, at: after) | Ok(10) => true | _ => false,
+          Err(_) => false,
+        },
+        _ => false,
+      }
+      let next = match at + if (pairedLineFeed) { produce 2 } else { produce 1 } {
+        Ok(value) => value,
+        Err(_) => length,
+      }
+      produce sseDataLines(
+        data: data,
+        from: next,
+        acc: list.prepend(
+          item: bytes.concatAll(chunks: [
+            bytes.fromUtf8(of: "data: "), bytes.slice(of: data, from: from, to: at), lfBytes,
+          ]),
+          onto: acc,
+        ),
+      )
+    },
+  }
+}
+
+/// The boundary of a `multipart/form-data` media type (RFC 7578, RFC 2046
+/// §5.1.1): 1..70 boundary characters, quoted or as a token.
+export function extractMultipartBoundary(contentType: String): Result<String, HttpError> {
+  let parsed = try parseParameterized(text: contentType)
+  if (parsed.value != "multipart/form-data") {
+    return Err(HttpError(message: "Content-Type is not multipart/form-data"))
+  }
+  return match findParameter(parameters: parsed.parameters, name: "boundary") {
+    None => Err(HttpError(message: "multipart/form-data Content-Type has no boundary")),
+    Some(boundary) => {
+      try validateBoundary(boundary: boundary)
+      produce Ok(boundary)
+    },
+  }
+}
+
+export type MultipartEvent =
+  /// A part's headers. `name` and `filename` come from its required
+  /// `Content-Disposition: form-data` header.
+  | PartStart(
+    name: String,
+    filename: Option<String>,
+    contentType: Option<String>,
+    headers: List<Header>,
+  )
+  /// The next bytes of the current part's payload.
+  | PartData(bytes: Bytes)
+  | PartEnd
+  /// The close delimiter was seen; later bytes are the ignored epilogue.
+  | MultipartDone
+
+type MultipartPhase =
+  | MultipartPreamble
+  | MultipartDelimiterLine
+  | MultipartHeaders
+  | MultipartBody
+  | MultipartEpilogue
+
+/// Incremental `multipart/form-data` parser. `buffer` holds only bytes that
+/// may still begin a delimiter or belong to an incomplete header block, so
+/// part payloads are never accumulated.
+export type MultipartParser = MultipartParser(
+  private delimiter: Bytes,
+  private phase: MultipartPhase,
+  private buffer: Bytes,
+  private maximumHeaderBytes: Int,
+  private maximumParts: Int,
+  private parts: Int,
+)
+
+export type MultipartFeedResult = MultipartFeedResult(
+  parser: MultipartParser,
+  events: List<MultipartEvent>,
+)
+
+type MultipartStep =
+  | MultipartProgress(parser: MultipartParser, emitted: List<MultipartEvent>)
+  | MultipartStalled(parser: MultipartParser, emitted: List<MultipartEvent>)
+
+export function multipartStart(
+  boundary: String,
+  maximumHeaderBytes: Int,
+  maximumParts: Int,
+): Result<MultipartParser, HttpError> {
+  try validateBoundary(boundary: boundary)
+  if (maximumHeaderBytes < 1 || maximumParts < 1) {
+    return Err(HttpError(message: "multipart maximumHeaderBytes and maximumParts must be positive"))
+  }
+  // The first delimiter may open the body without a preceding CRLF; a
+  // virtual CRLF lets every delimiter be found the same way.
+  return Ok(MultipartParser(
+    delimiter: bytes.fromUtf8(of: crlf + "--" + boundary),
+    phase: MultipartPreamble,
+    buffer: crlfBytes,
+    maximumHeaderBytes: maximumHeaderBytes,
+    maximumParts: maximumParts,
+    parts: 0,
+  ))
+}
+
+export function multipartFeed(
+  parser: MultipartParser,
+  chunk: Bytes,
+): Result<MultipartFeedResult, HttpError> {
+  return advanceMultipart(
+    parser: parserAt(parser: parser, phase: parser.phase, buffer: bytes.concat(left: parser.buffer, right: chunk)),
+    reversed: [],
+  )
+}
+
+/// End of input. A stream that never reached its close delimiter is
+/// truncated and rejected.
+export function multipartFinish(parser: MultipartParser): Result<void, HttpError> {
+  return match parser.phase {
+    MultipartEpilogue => Ok(void),
+    _ => Err(HttpError(message: "multipart body ended before its close delimiter")),
+  }
+}
+
+function advanceMultipart(
+  parser: MultipartParser,
+  reversed: List<MultipartEvent>,
+): Result<MultipartFeedResult, HttpError> {
+  let step = try stepMultipart(parser: parser)
+  return match step {
+    MultipartProgress(next, emitted) => advanceMultipart(
+      parser: next,
+      reversed: prependEvents(events: emitted, onto: reversed),
+    ),
+    MultipartStalled(next, emitted) => Ok(MultipartFeedResult(
+      parser: next,
+      events: list.reverse(of: prependEvents(events: emitted, onto: reversed)),
+    )),
+  }
+}
+
+function parserAt(
+  parser: MultipartParser,
+  phase: MultipartPhase,
+  buffer: Bytes,
+): MultipartParser {
+  return MultipartParser(
+    delimiter: parser.delimiter,
+    phase: phase,
+    buffer: buffer,
+    maximumHeaderBytes: parser.maximumHeaderBytes,
+    maximumParts: parser.maximumParts,
+    parts: parser.parts,
+  )
+}
+
+function prependEvents(
+  events: List<MultipartEvent>,
+  onto: List<MultipartEvent>,
+): List<MultipartEvent> {
+  return match events {
+    [] => onto,
+    [event, ...rest] => prependEvents(events: rest, onto: list.prepend(item: event, onto: onto)),
+  }
+}
+
+function stepMultipart(parser: MultipartParser): Result<MultipartStep, HttpError> {
+  let buffer = parser.buffer
+  let length = bytes.length(of: buffer)
+  return match parser.phase {
+    MultipartEpilogue => Ok(MultipartStalled(
+      parser: parserAt(parser: parser, phase: parser.phase, buffer: bytes.empty),
+      emitted: [],
+    )),
+    MultipartPreamble => match bytes.indexOf(in: buffer, needle: parser.delimiter, from: 0) {
+      None => {
+        let keep = delimiterHoldBack(buffer: buffer, delimiter: parser.delimiter)
+        produce Ok(MultipartStalled(
+          parser: parserAt(parser: parser, phase: parser.phase, buffer: bytes.slice(of: buffer, from: keep, to: length)),
+          emitted: [],
+        ))
+      },
+      Some(at) => {
+        let after = try checkedAdd(left: at, right: bytes.length(of: parser.delimiter))
+        produce Ok(MultipartProgress(
+          parser: parserAt(
+            parser: parser,
+            phase: MultipartDelimiterLine,
+            buffer: bytes.slice(of: buffer, from: after, to: length),
+          ),
+          emitted: [],
+        ))
+      },
+    },
+    MultipartDelimiterLine => stepDelimiterLine(parser: parser),
+    MultipartHeaders => stepPartHeaders(parser: parser),
+    MultipartBody => match bytes.indexOf(in: buffer, needle: parser.delimiter, from: 0) {
+      None => {
+        let keep = delimiterHoldBack(buffer: buffer, delimiter: parser.delimiter)
+        produce Ok(MultipartStalled(
+          parser: parserAt(parser: parser, phase: parser.phase, buffer: bytes.slice(of: buffer, from: keep, to: length)),
+          emitted: if (keep == 0) {
+            produce []
+          } else {
+            produce [PartData(bytes: bytes.slice(of: buffer, from: 0, to: keep))]
+          },
+        ))
+      },
+      Some(at) => {
+        let after = try checkedAdd(left: at, right: bytes.length(of: parser.delimiter))
+        produce Ok(MultipartProgress(
+          parser: parserAt(
+            parser: parser,
+            phase: MultipartDelimiterLine,
+            buffer: bytes.slice(of: buffer, from: after, to: length),
+          ),
+          emitted: if (at == 0) {
+            produce [PartEnd]
+          } else {
+            produce [PartData(bytes: bytes.slice(of: buffer, from: 0, to: at)), PartEnd]
+          },
+        ))
+      },
+    },
+  }
+}
+
+// After `--boundary`: either `--` (close delimiter) or optional transport
+// padding (SP / HTAB) and CRLF before the next part's headers.
+function stepDelimiterLine(parser: MultipartParser): Result<MultipartStep, HttpError> {
+  let buffer = parser.buffer
+  let length = bytes.length(of: buffer)
+  if (length < 2) {
+    return Ok(MultipartStalled(parser: parser, emitted: []))
+  }
+  if (byteOrZero(of: buffer, at: 0) == 45 && byteOrZero(of: buffer, at: 1) == 45) {
+    return Ok(MultipartProgress(
+      parser: parserAt(parser: parser, phase: MultipartEpilogue, buffer: bytes.empty),
+      emitted: [MultipartDone],
+    ))
+  }
+  return match bytes.indexOf(in: buffer, needle: crlfBytes, from: 0) {
+    None => {
+      let last = try checkedSubtract(left: length, right: 1)
+      let paddingEnd = if (byteOrZero(of: buffer, at: last) == 13) { produce last } else { produce length }
+      try requireTransportPadding(buffer: buffer, at: 0, end: paddingEnd)
+      if (length > parser.maximumHeaderBytes) {
+        produce Err(HttpError(message: "multipart delimiter padding exceeds the header limit"))
+      } else {
+        produce Ok(MultipartStalled(parser: parser, emitted: []))
+      }
+    },
+    Some(at) => {
+      try requireTransportPadding(buffer: buffer, at: 0, end: at)
+      let parts = try checkedAdd(left: parser.parts, right: 1)
+      let headersAt = try checkedAdd(left: at, right: 2)
+      if (parts > parser.maximumParts) {
+        produce Err(HttpError(message: "multipart body exceeds " + int.toString(of: parser.maximumParts) + " parts"))
+      } else {
+        produce Ok(MultipartProgress(
+          parser: MultipartParser(
+            delimiter: parser.delimiter,
+            phase: MultipartHeaders,
+            buffer: bytes.slice(of: buffer, from: headersAt, to: length),
+            maximumHeaderBytes: parser.maximumHeaderBytes,
+            maximumParts: parser.maximumParts,
+            parts: parts,
+          ),
+          emitted: [],
+        ))
+      }
+    },
+  }
+}
+
+function stepPartHeaders(parser: MultipartParser): Result<MultipartStep, HttpError> {
+  let buffer = parser.buffer
+  let length = bytes.length(of: buffer)
+  if (length >= 2 && byteOrZero(of: buffer, at: 0) == 13 && byteOrZero(of: buffer, at: 1) == 10) {
+    return Err(HttpError(message: "multipart part has no Content-Disposition header"))
+  }
+  return match bytes.indexOf(in: buffer, needle: headerTerminator, from: 0) {
+    None => if (length > parser.maximumHeaderBytes) {
+      produce Err(HttpError(message: "multipart part headers exceed " + int.toString(of: parser.maximumHeaderBytes) + " bytes"))
+    } else {
+      produce Ok(MultipartStalled(parser: parser, emitted: []))
+    },
+    Some(at) => {
+      let bodyAt = try checkedAdd(left: at, right: 4)
+      if (bodyAt > parser.maximumHeaderBytes) {
+        produce Err(HttpError(message: "multipart part headers exceed " + int.toString(of: parser.maximumHeaderBytes) + " bytes"))
+      } else {
+        let headers = try parseHeaderBlock(
+          encoded: bytes.slice(of: buffer, from: 0, to: at),
+          from: 0,
+          acc: [],
+        )
+        let start = try partStart(headers: headers)
+        produce Ok(MultipartProgress(
+          parser: parserAt(
+            parser: parser,
+            phase: MultipartBody,
+            buffer: bytes.slice(of: buffer, from: bodyAt, to: length),
+          ),
+          emitted: [start],
+        ))
+      }
+    },
+  }
+}
+
+function partStart(headers: List<Header>): Result<MultipartEvent, HttpError> {
+  let dispositionHeader = try singleHeader(headers: headers, name: "content-disposition")
+  let dispositionValue = match dispositionHeader {
+    None => Err(HttpError(message: "multipart part has no Content-Disposition header")),
+    Some(value) => Ok(value),
+  }
+  let dispositionText = try dispositionValue
+  let disposition = try parseParameterized(text: dispositionText)
+  if (disposition.value != "form-data") {
+    return Err(HttpError(message: "multipart part disposition is not form-data"))
+  }
+  let contentType = try singleHeader(headers: headers, name: "content-type")
+  return match findParameter(parameters: disposition.parameters, name: "name") {
+    None => Err(HttpError(message: "multipart form-data part has no name")),
+    Some(name) => Ok(PartStart(
+      name: name,
+      filename: findParameter(parameters: disposition.parameters, name: "filename"),
+      contentType: contentType,
+      headers: headers,
+    )),
+  }
+}
+
+function requireTransportPadding(buffer: Bytes, at: Int, end: Int): Result<void, HttpError> {
+  if (at >= end) {
+    return Ok(void)
+  }
+  let byte = byteOrZero(of: buffer, at: at)
+  if (byte != 32 && byte != 9) {
+    return Err(HttpError(message: "multipart delimiter is followed by unexpected bytes"))
+  }
+  let next = try checkedAdd(left: at, right: 1)
+  return requireTransportPadding(buffer: buffer, at: next, end: end)
+}
+
+/// Offset of the earliest suffix of `buffer` that is a proper prefix of
+/// `delimiter`; bytes before it can never start a delimiter. Every delimiter
+/// begins with CR, so only CR offsets in the last `delimiter - 1` bytes are
+/// candidates.
+function delimiterHoldBack(buffer: Bytes, delimiter: Bytes): Int {
+  let length = bytes.length(of: buffer)
+  let window = match bytes.length(of: delimiter) - 1 | Ok(value) => value | Err(_) => 0
+  let start = match length - window | Ok(value) => if (value < 0) { produce 0 } else { produce value } | Err(_) => 0
+  return holdBackFrom(buffer: buffer, delimiter: delimiter, from: start)
+}
+
+function holdBackFrom(buffer: Bytes, delimiter: Bytes, from: Int): Int {
+  let length = bytes.length(of: buffer)
+  return match bytes.indexOf(in: buffer, needle: crBytes, from: from) {
+    None => length,
+    Some(at) => {
+      let suffix = match length - at | Ok(value) => value | Err(_) => 0
+      if (bytes.slice(of: buffer, from: at, to: length) == bytes.slice(of: delimiter, from: 0, to: suffix)) {
+        produce at
+      } else {
+        produce match at + 1 {
+          Ok(next) => holdBackFrom(buffer: buffer, delimiter: delimiter, from: next),
+          Err(_) => length,
+        }
+      }
+    },
+  }
+}
+
+function byteOrZero(of: Bytes, at: Int): Int {
+  return match bytes.readU8(of: of, at: at) | Ok(value) => value | Err(_) => 0
+}
+
+/// RFC 2046 bchars: DIGIT ALPHA ' ( ) + _ , - . / : = ? and SP, never last.
+function validateBoundary(boundary: String): Result<void, HttpError> {
+  let encoded = bytes.fromUtf8(of: boundary)
+  let length = bytes.length(of: encoded)
+  if (length < 1 || length > 70) {
+    return Err(HttpError(message: "multipart boundary must contain 1..70 characters"))
+  }
+  let last = try checkedSubtract(left: length, right: 1)
+  if (byteOrZero(of: encoded, at: last) == 32) {
+    return Err(HttpError(message: "multipart boundary must not end with a space"))
+  }
+  return validateBoundaryBytes(encoded: encoded, at: 0)
+}
+
+function validateBoundaryBytes(encoded: Bytes, at: Int): Result<void, HttpError> {
+  if (at == bytes.length(of: encoded)) {
+    return Ok(void)
+  }
+  let byte = byteOrZero(of: encoded, at: at)
+  let allowed = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+    || (byte >= 39 && byte <= 41) || (byte >= 43 && byte <= 58)
+    || byte == 61 || byte == 63 || byte == 95 || byte == 32
+  if (!allowed) {
+    return Err(HttpError(message: "multipart boundary contains a character outside RFC 2046 bchars"))
+  }
+  let next = try checkedAdd(left: at, right: 1)
+  return validateBoundaryBytes(encoded: encoded, at: next)
+}
+
+type Parameter = Parameter(name: String, value: String)
+
+/// A header value of the form `value *( ";" name "=" ( token / quoted-string ) )`
+/// as used by Content-Type and Content-Disposition. The value and parameter
+/// names are lowercased; duplicate parameter names are rejected.
+type Parameterized = Parameterized(value: String, parameters: List<Parameter>)
+
+type QuotedString = QuotedString(value: String, next: Int)
+
+function parseParameterized(text: String): Result<Parameterized, HttpError> {
+  let semicolon = try indexOf(text: text, needle: ";", from: 0)
+  let end = match semicolon | None => string.length(of: text) | Some(at) => at
+  let trimmed = try trimOws(text: string.slice(of: text, from: 0, to: end))
+  let value = try asciiLower(text: trimmed)
+  if (value == "") {
+    return Err(HttpError(message: "parameterized header value is empty"))
+  }
+  return match semicolon {
+    None => Ok(Parameterized(value: value, parameters: [])),
+    Some(at) => {
+      let parametersAt = try checkedAdd(left: at, right: 1)
+      let parameters = try parseParameters(text: text, at: parametersAt, acc: [])
+      produce Ok(Parameterized(value: value, parameters: parameters))
+    },
+  }
+}
+
+function parseParameters(
+  text: String,
+  at: Int,
+  acc: List<Parameter>,
+): Result<List<Parameter>, HttpError> {
+  let length = string.length(of: text)
+  let start = try trimStart(text: text, at: at)
+  if (start == length) {
+    return Ok(acc)
+  }
+  let equalsAt = try indexOf(text: text, needle: "=", from: start)
+  let equals = match equalsAt {
+    None => Err(HttpError(message: "header parameter is missing '='")),
+    Some(found) => Ok(found),
+  }
+  let nameEnd = try equals
+  let name = try trimOws(text: string.slice(of: text, from: start, to: nameEnd))
+  if (name == "") {
+    return Err(HttpError(message: "header parameter name is empty"))
+  }
+  try validateName(text: name)
+  let normalized = try asciiLower(text: name)
+  if (match findParameter(parameters: acc, name: normalized) | Some(_) => true | None => false) {
+    return Err(HttpError(message: "duplicate header parameter: " + normalized))
+  }
+  let afterEquals = try checkedAdd(left: nameEnd, right: 1)
+  let valueAt = try trimStart(text: text, at: afterEquals)
+  let opening = if (valueAt < length) {
+    produce try character(text: text, at: valueAt)
+  } else {
+    produce ""
+  }
+  let parsed = if (opening == "\"") {
+    let quotedAt = try checkedAdd(left: valueAt, right: 1)
+    produce try parseQuoted(text: text, at: quotedAt, acc: "")
+  } else {
+    let semicolon = try indexOf(text: text, needle: ";", from: valueAt)
+    let end = match semicolon | None => length | Some(found) => found
+    let token = try trimOws(text: string.slice(of: text, from: valueAt, to: end))
+    if (token == "") {
+      produce try Err(HttpError(message: "header parameter value is empty"))
+    } else {
+      try validateName(text: token)
+      produce QuotedString(value: token, next: end)
+    }
+  }
+  let after = try trimStart(text: text, at: parsed.next)
+  let collected = list.append(item: Parameter(name: normalized, value: parsed.value), onto: acc)
+  if (after == length) {
+    return Ok(collected)
+  }
+  let separator = try character(text: text, at: after)
+  if (separator != ";") {
+    return Err(HttpError(message: "header parameters must be separated by ';'"))
+  }
+  let nextAt = try checkedAdd(left: after, right: 1)
+  return parseParameters(text: text, at: nextAt, acc: collected)
+}
+
+// RFC 9110 quoted-string: `\` escapes the next character.
+function parseQuoted(text: String, at: Int, acc: String): Result<QuotedString, HttpError> {
+  let quote = try indexOf(text: text, needle: "\"", from: at)
+  let escape = try indexOf(text: text, needle: "\\", from: at)
+  return match quote {
+    None => Err(HttpError(message: "header parameter has an unterminated quoted string")),
+    Some(closing) => match escape {
+      Some(slash) if slash < closing => {
+        let escaped = try checkedAdd(left: slash, right: 1)
+        let character = try character(text: text, at: escaped)
+        let next = try checkedAdd(left: escaped, right: 1)
+        produce parseQuoted(
+          text: text,
+          at: next,
+          acc: acc + string.slice(of: text, from: at, to: slash) + character,
+        )
+      },
+      _ => {
+        let next = try checkedAdd(left: closing, right: 1)
+        produce Ok(QuotedString(value: acc + string.slice(of: text, from: at, to: closing), next: next))
+      },
+    },
+  }
+}
+
+function findParameter(parameters: List<Parameter>, name: String): Option<String> {
+  return match parameters {
+    [] => None,
+    [Parameter(name: current, value: value), ...rest] => if (current == name) {
+      produce Some(value)
+    } else {
+      produce findParameter(parameters: rest, name: name)
+    },
+  }
+}
+
 // `head` is validated ASCII, so its byte offsets in `encoded` are also its
 // character offsets.
 function parseHead(head: String, encoded: Bytes): Result<ParsedHead, HttpError> {
