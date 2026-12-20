@@ -28,7 +28,7 @@ framed message at a time (`io.readLspMessage` → `uno_posix_read_lsp_message`).
 | Document symbols | yes — top-level functions, lets, types, tests, laws, and proofs |
 | Hover | yes — declarations, constructors, parameters, locals, imports, keywords; configured proof goals/hypotheses |
 | Definition | yes — locals, constructors, open buffers, `file:` imports, source-backed stdlib |
-| Completion | yes — declarations, lexical locals, module exports, typed shape fields |
+| Completion | yes — declarations, lexical locals, module exports, and the fields `uno check` allows: single-constructor shapes, one-constructor subsets and extern carriers (never multi-constructor ADTs); another module's private fields are omitted; an `Option` offers fields only after `?.`; works on an unfinished `x.` and with syntax errors elsewhere in the buffer |
 | Signature help | yes — labels/types and nested-call active-parameter tracking |
 | References / rename | yes — lexical local scope and open workspace buffers |
 | Code actions | yes — conservative diagnostic-token quick fixes |

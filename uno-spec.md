@@ -2,6 +2,12 @@
 
 *Draft 0.15 — 2026-07-22. Supersedes draft 0.14. "Uno" remains a working title.*
 
+*Reconciled with the self-hosted compiler (2026-12): as of `d13fc3e`,
+propagation is prefix `try` (§7.2), not postfix `?`; `type A = B` equations
+are rejected (E0633, §3.4); Dict/Set keys follow §10.2. The later `uno test`
+command runs `test` blocks (§13.1). Where an older passage still differs from a section marked
+"Implementation status", the status text describes the compiler.*
+
 *Current target model: Uno has exactly two build targets, `posix` and `web`.
 The corresponding host packages are `posix:*` and `web:*`; portable packages
 remain under `uno:*`. The former Node.js target and `nodejs:*` packages have
@@ -112,7 +118,7 @@ declarations are **trusted assertions by their author** (§12.2): the entire
 
 Two design laws govern every feature:
 
-- **One meaning, many familiar spellings** — every sugar (`?.`, `??`, `?`,
+- **One meaning, many familiar spellings** — every sugar (`?.`, `??`, `try`,
   `return`, `await`, `|>`, `|?>`, templates) desugars to the single
   expression/ADT core, and sugar is admitted only when its semantics are exactly
   the core's.
@@ -265,7 +271,7 @@ proof-syntax positions.
 | `Float` | `std/float` | IEEE-754 double. `0.0 / 0.0` is `NaN`; `1.0 / 0.0` is `Infinity`. `float.nan`, `float.infinity` are provided; there are no NaN/Infinity literals. |
 | `String` | `std/string` | The JS string type. `string.length` and all `std/string` functions count **Unicode code points** unless a function's doc says otherwise; `string.utf16Length` exposes the raw JS length for FFI work. Strings are immutable. |
 | `Bytes` | `std/bytes` | Contiguous bytes → JS `Uint8Array`. Construct via `std/bytes` (no dedicated literal in v1). Not a Dict/Set key. |
-| `Never` | — | The type of expressions that do not produce a value: `panic(…)`, `return e`, and the propagation arm of `?`. `Never` unifies with every type — this is what makes `let x = if (c) { return Err(e) } else { 42 }` well-typed (`x : Int`). `Never` cannot be named in annotations. There is **no** `Nil` / unit type. |
+| `Never` | — | The type of expressions that do not produce a value: `panic(…)`, `return e`, and the propagating arm of `try`. `Never` unifies with every type — this is what makes `let checked = n > 0 ? n : panic("expected a positive number")` well-typed (`checked : Int`). `Never` may be named only as the return annotation of a diverging `function` or extern function (`function fail(message: String): Never`); anywhere else (parameters, `let` annotations, type arguments) it is **E0311**. There is **no** `Nil` / unit type. |
 
 A **companion module** names where the stdlib's functions *for* a language
 scalar live (`int.toString`, `string.compare`). That association is **semantic
@@ -387,6 +393,31 @@ resource capabilities require both properties.
 
 ### 3.4 Abstract types — a name is a wall
 
+> **Implementation status.** The equation form `type Name = T` described below
+> is deferred: the compiler rejects every equation to another type with
+> **E0633** (`type UserId = Int` included). The shipping nominal wall is a
+> single-constructor shape with private fields:
+>
+> ```uno
+> // ids.uno
+> export type UserId = UserId(private value: Int)
+>
+> export function parse(n: Int): Option<UserId> {
+>   return n > 0 ? Some(UserId(value: n)) : None
+> }
+>
+> export function toInt(id: UserId): Int {
+>   return id.value
+> }
+> ```
+>
+> Inside the defining module the constructor and every field are ordinary.
+> Another module may name the type and call the exported API, but constructing
+> `UserId(value: …)` or reading `id.value` there is **E0634**; possession is
+> still proof. Self-brands for host values (`type Conn = Conn`) remain legal.
+> A single constructor with an unnamed payload (`type UserId = UserId(Int)`) is
+> **E0631**. The rest of this section records the design intent for equations.
+
 ```ts
 type UserId = Int
 type Token  = { hash: String, expires: Int }
@@ -417,7 +448,7 @@ export let schema: Schema<UserId> = schema.transform(
 ```ts
 // elsewhere
 import "ids"
-let id = ids.parse(n: 7)?     // the only door in
+let id = try ids.parse(n: 7)  // the only door in
 banUser(id: id)               // ✓
 banUser(id: 7)                // ✗ expected UserId, got Int
 let m = id + 1                // ✗ UserId is not Int out here
@@ -545,10 +576,14 @@ call; anything else → a value, and the dot reads a field (§6).
 Module-level `let` is allowed, evaluated top-to-bottom at module load; module-level
 bindings may be exported. Mutual recursion is legal between `function` declarations
 (they are hoisted within their module) but not between module-level `let` bindings.
+Reading a module `let` in an initializer above its declaration is **E0300**
+("read before it is initialized").
 An exported binding declares its complete interface, for example
 `export let answer: Int = 7`; `export let answer = 7` is **E0311** even when the
 initializer has an obvious scalar type. This is a public API constraint, not a
-restriction on local or private value inference (§3.6).
+restriction on local or private value inference (§3.6). A private unannotated
+module `let` is inferred from its initializer and must infer completely:
+`let limit = 3` is fine, `let items = []` is **E0311**.
 
 ### 4.2 Blocks and `if`
 
@@ -580,20 +615,22 @@ From tightest to loosest ( * = right-associative):
 8.  ||
 9.  ??                     *
 10. |>   |?>               (left-associative, mixable)
-11. postfix propagation:   x?
+11. prefix propagation:    try e   (operand extends to the end of the expression)
 12. =>  (lambda body)      *
 ```
 
-Postfix `?` sits at the **loosest postfix level — looser than pipes**,
-deliberately. Consequences, straight from the table with no exceptions:
+Prefix `try` takes **everything to its right**, deliberately — it is looser than
+pipes. Consequences, straight from the table with no exceptions:
 
-- `await http.get(url: u)?` ≡ `(await http.get(url: u))?` — the §8.3 ruling is a
-  corollary.
-- **`?` scopes over an entire pipeline**: `path |> fs.read |> result.mapErr(to: IoError)?`
-  propagates the whole pipeline's Result. The old rebind-to-propagate idiom is
-  retired; a trailing `?` on the last line of a wrapped pipeline is the form.
-- Mid-expression propagation needs parens (`(e?) + 1`) — rare by design; the
-  idiom is **`?` terminates a binding** (§7.2).
+- `try await http.get(url: u)` ≡ `try (await http.get(url: u))` — the §8.3
+  ruling is a corollary.
+- **`try` scopes over an entire pipeline**:
+  `try codec.decode(input: source, using: configJson) |> result.mapErr(to: (e) => BadConfig(message: e.message))`
+  propagates the whole pipeline's Result.
+- The idiom is **`try` starts a binding** (§7.2); `uno fmt` warns when `try` is
+  nested inside another expression rather than being a `let` value, a
+  statement, or a `return`/`produce` operand. There is no postfix `?`
+  propagation; `x ? a : b` is the conditional expression.
 
 Other rules:
 
@@ -608,7 +645,7 @@ Other rules:
   `Bytes` modules, not bare `Int`/`UInt`/`Float`.
 - `== !=`: structural equality, §10.
 - `&& || !`: `Bool` only, short-circuit.
-- `?.` and `?` are single tokens. `x?.f` never lexes as `x ? .f`.
+- `?.` and `??` are single tokens. `x?.f` never lexes as `x ? .f`.
 
 ### 4.4 Pipes — the flow of behavior
 
@@ -620,12 +657,13 @@ Other rules:
 
 The right side must be a call or a (possibly module-qualified) function name:
 `x |> normalize` calls `normalize` with `x` as its first parameter;
-`xs |> result.all` likewise.
+`xs |> list.reverse` likewise.
 
 ```ts
 users |> list.filter(where: isActive) |> list.map(transform: displayName) |> list.sort(by: byName)
 
-let raw = path |> fs.read |> result.mapErr(to: IoError)?    // trailing ? takes the pipeline
+let loaded = try codec.decode(input: source, using: configJson)  // try takes the pipeline
+  |> result.mapErr(to: (e) => BadConfig(message: e.message))
 ```
 
 **The Option-pipe `|?>`** runs its stage only under `Some`, with the flattening
@@ -672,9 +710,15 @@ p | q | r               or-pattern — arm matches if any alternative matches
 
 Rules:
 
-- **Exhaustiveness is required.** Guarded arms (`if …`) never count toward it.
-  Or-patterns cover the union of their alternatives (`"a" | "b"` covers both;
-  `Get | Head` covers both constructors).
+- **Exhaustiveness is required** (**E0801**, listing the missing patterns), and
+  an arm that earlier unguarded arms already cover is **E0802**. The checker
+  uses Maranget-style usefulness over the full pattern matrix; each
+  or-pattern alternative is checked on its own, so an alternative already
+  covered makes its arm redundant. Guarded arms (`if …`) never count toward
+  exhaustiveness. Or-patterns cover the union of their alternatives
+  (`"a" | "b"` covers both; `Get | Head` covers both constructors). A
+  catch-all binder is typed as the **remaining** constructors, so a nested
+  `match` on it need only cover those.
 - **Or-patterns** (`p | q`) are outermost among pattern forms: `as` binds
   tighter, so `"a" | "b" as x` means `"a" | ("b" as x)`. All alternatives of an
   or-pattern must bind the **same set of names** with unifiable types
@@ -688,9 +732,12 @@ Rules:
 - Abstract types (§3.4) have no patterns outside their home module (there is
   nothing to match); inside, the equation is in scope and the underlying type's
   patterns apply.
-- In `let`, two pattern classes are legal because they are irrefutable: record
-  patterns (§3.2) and single-constructor shape patterns
-  (`let User(name) = u`). Everything else must `match`.
+- A `let` pattern must be irrefutable for its value's type: record patterns
+  (§3.2) and single-constructor shape patterns (`let User(name) = u`). A
+  refutable `let` is **E0801** (`let Some(x) = o` with `o : Option<Int>`
+  names the missing `None`). A pattern is also accepted when the value is
+  statically known to match (`let Some(x) = Some(y)`). Everything else must
+  `match`.
 
 ### 4.6 Lambdas and `return`
 
@@ -703,10 +750,15 @@ Lambda parameter names are the lambda's call labels (§5.2):
 `double(x: 21)`. A lambda is a value, not a declaration. A lambda's value is **its body expression**
 (no `return` in lambdas — `return` inside a lambda is a compile error).
 
-**`function` and `test` bodies require `return` on every path.** The last expression
-of a block is **not** automatically the function result. Write `return e`. `return e`
-has type `Never`, which is how it embeds in `if`/`match` arms. The same scoping law
-governs `?` (§7.2): both are legal exactly in a `function`/`test` body (not lambdas).
+**`function` bodies require `return` on every path.** The last expression
+of a block is **not** automatically the function result. (A `test` body may
+also complete without `return`; see §13.1.) Write `return e`. `return`
+is a **statement**: it may stand as a block item, including inside the
+branches of a statement-position `if`. A `match` arm is a value region, so
+`return` there is **E0841**, as it is in any value subexpression
+(`n + (return 1)`, a `produce` block); write `return match … { … }` instead. `try` (§7.2) is legal only in a
+`function` body that returns `Result` (or, after `await`, an `async` one);
+in a lambda or a `test` block it is **E0840**.
 
 ```ts
 export function abs(of: Int): Int {
@@ -875,7 +927,7 @@ That is the complete list. `x.f(args)` is field access followed by an ordinary
 call of the field's *value* — legal exactly when the field is function-typed
 (`handlers.cancel(task: t)`), labeled per §5.2, and unambiguous because the dot has
 no second meaning. A dotted path's head is classifiable by scope alone (§4.1):
-module name → qualified call (`list.map(…)`, `fs.read(…)`); anything else → a
+module name → qualified call (`list.map(…)`, `json.codec(…)`); anything else → a
 value, and every subsequent `.name` is a field.
 
 Multi-constructor ADTs, abstract types (outside), primitives, built-in generics,
@@ -924,12 +976,12 @@ For *behavior* on an Option, use the Option-pipe: `opt |?> timer.cancel` (§4.4)
 
 ### 6.4 The formatter law (mechanical)
 
-> Pipelines wrap with leading `|>` / `|?>`, one stage per line; a trailing `?`
-> stays on the final stage's line. Field paths never wrap (they are short by
+> Pipelines wrap with leading `|>` / `|?>`, one stage per line; a leading `try`
+> stays on the binding's first line. Field paths never wrap (they are short by
 > construction). Labeled arguments are normalized to declaration order (§5.1).
 
 ```ts
-let raw = path |> fs.read |> result.mapErr(to: IoError)?      // fits: one line
+let port = try loadConfig(source: source) |> result.map(transform: (c) => c.port)   // fits: one line
 
 let names = users                                             // wrapped pipeline
   |> list.filter(where: isActive)
@@ -943,7 +995,7 @@ let port = config.port                                        // fields, then be
 
 Reading rhythm: fields at the margins read data; pipelines are the visible spine
 of behavior, every verb carrying its address, every written argument carrying its
-name; `?` marks, at the end of a binding, exactly where failure exits.
+name; `try` marks, at the start of a binding, exactly where failure exits.
 
 ---
 
@@ -967,43 +1019,60 @@ let el = document.query(selector: "#app") |> option.expect(because: "index.html 
 // panics with the message if None — for impossibilities, not for expected absence
 ```
 
-### 7.2 Result and `?`
+### 7.2 Result and `try`
 
-```ts
-function loadConfig(path: String): Result<Config, ConfigError> {
-  let raw    = path |> fs.read |> result.mapErr(to: IoError)?
-  let config = codec.decode(input: raw, using: configJson)
-    |> result.mapErr(to: BadConfig)?
-  Ok(config)
+```uno
+type Config = Config(port: Int)
+
+type ConfigError = | BadConfig(message: String)
+
+let config: Schema<Config> = schema.shape({
+  port: schema.required(values: schema.int),
+})
+let configJson = json.codec(using: config)
+
+function loadConfig(source: String): Result<Config, ConfigError> {
+  let loaded = try codec.decode(input: source, using: configJson)
+    |> result.mapErr(to: (e) => BadConfig(message: e.message))
+  return Ok(loaded)
 }
 ```
 
-`expr?` requires `expr : Result<T, E>`; it evaluates to `T` on `Ok` and otherwise
-early-exits with `Err(e)` — from the nearest enclosing `function` (whose declared/
-inferred error type must unify with `E`; convert with `result.mapErr` first). In
-`async` functions the exit early-completes the `AsyncResult` with `Err(e)` (§8.1).
-Because `?` is looser than pipes (§4.3), it takes the whole pipeline on its left.
+`try expr` requires `expr : Result<T, E>` (**E0840** otherwise — an `Option` or
+an unawaited `AsyncResult` is not accepted); it evaluates to `T` on `Ok` and
+otherwise returns `Err(e)` from the enclosing `function`, whose error type must
+unify with `E` (convert with `result.mapErr` first). In `async` functions the
+exit early-completes the `AsyncResult` with `Err(e)` (§8.1). Because `try` is
+looser than pipes (§4.3), it takes the whole pipeline on its right.
 
-**`?` is legal exactly where `return` is** (§4.6): directly in a `function` body,
-never inside a lambda. Inside lambdas, keep the `Result` and combine afterwards —
-the combinators name the failure semantics you actually mean:
+**`try` is legal only directly in a `function` body** — never inside a lambda
+and never in a `test` block (**E0840**). Inside lambdas, keep the `Result` and
+decide afterwards, where a `match` names the failure semantics you actually
+mean:
 
-```ts
-let configs = paths |> list.map(transform: loadConfig) |> result.all?   // all-or-first-error
+```uno
+export function loadAll(sources: List<String>): List<Result<Config, ConfigError>> {
+  return sources |> list.map(transform: (source: String) => loadConfig(source: source))
+}
 ```
 
-**The idiom (formatter-warned): `?` terminates a binding.** One fallible step per
-line, `?` at the end, next step starts with a name:
+**The idiom (formatter-warned): `try` starts a binding.** One fallible step per
+line, `try` first, next step starts with a name:
 
-```ts
-let raw     = path |> fs.read |> result.mapErr(to: IoError)?
-let trimmed = raw |> string.trim
+```uno
+export function port(source: String): Result<Int, ConfigError> {
+  let loaded = try loadConfig(source: source)
+  return Ok(loaded.port)
+}
 ```
 
-`?` never converts error types implicitly; the visible `result.mapErr(to: …)`
+(The examples in this section check together with `uno:codec`, `uno:json`,
+`uno:list`, `uno:result`, `uno:schema` and `type Schema` imported.)
+
+`try` never converts error types implicitly; the visible `result.mapErr(to: …)`
 stages are a deliberate, documented cost (no type classes ⇒ no `From`).
 
-### 7.3 There is no `try`, `catch`, or `throw`.
+### 7.3 There is no `catch` or `throw`.
 
 ### 7.4 Panics
 
@@ -1025,27 +1094,29 @@ with a stack trace. There is no `assert` keyword — write an explicit
 `AsyncResult<T, E>` is a typed future that completes `Ok(T)` or `Err(E)` — never an
 untyped rejection. `async function f(...): AsyncResult<T, E>` bodies produce
 `Result<T, E>` values (`Ok(...)`/`Err(...)`), and calling `f` starts the task.
-Inside an `async` function, `?` early-completes the task with `Err(e)`.
+Inside an `async` function, `try` (after `await`) early-completes the task with `Err(e)`.
+`Result` and `AsyncResult` never convert implicitly: returning an `AsyncResult` from a
+`Result` function is a type error, and `try` on an unawaited task is **E0840**.
 
 ### 8.2 `await`
 
-> `await t` requires `t : AsyncResult<T, E>` and evaluates to **`Result<T, E>`**.
-> Legal only inside `async` functions.
+> `await t` requires `t : AsyncResult<T, E>` (**E0401** for a plain `Result`) and
+> evaluates to **`Result<T, E>`**. Legal only inside `async` functions (**E0840**).
 
 Making `await` yield the `Result` (rather than magically unwrapping) is what makes
 the next section a table consequence.
 
-### 8.3 `await`, pipes, and `?` — corollaries, not rules
+### 8.3 `await`, pipes, and `try` — corollaries, not rules
 
 Prefix `await` binds its postfix operand (level 2); pipes chain looser (level
-10); `?` takes everything (level 11). So:
+10); `try` takes everything (level 11). So:
 
 ```ts
-let resp = await http.get(url: "/api/users")?
-//         ≡ (await http.get(url: "/api/users"))? — Result in, payload out
+let resp = try await http.get(url: "/api/users")
+//         ≡ try (await http.get(url: "/api/users")) — Result in, payload out
 
-let resp = await http.get(url: "/api/users") |> result.mapErr(to: tag)?
-//         await first, then the Result flows through the pipeline, then ? exits
+let resp = try await http.get(url: "/api/users") |> result.mapErr(to: tag)
+//         await first, then the Result flows through the pipeline, then try exits
 
 let t2   = http.get(url: "/api/users") |> task.mapErr(to: tag)   // transform the PENDING task
 ```
@@ -1070,8 +1141,8 @@ bind, then await:
 ```ts
 let userT  = fetchUser(id)          // starts now
 let quotaT = fetchQuota(plan)       // starts now — both in flight
-let user   = await userT?
-let quota  = await quotaT?          // wall time: the max, not the sum
+let user   = try await userT
+let quota  = try await quotaT      // wall time: the max, not the sum
 createReport(user, quota, format: Pdf)
 ```
 
@@ -1137,10 +1208,12 @@ comparison function parameter, or use structural `list.find(of: xs, item: x)`.
 
 ### 10.2 Dict and Set keys
 
-`Dict<K, V>` and `Set<T>` require the key/element type ∈ {`Int`, `UInt`, `String`, `Bool`}
-or an abstract type over one (built-in constraint; abstract types erase, so this
-costs nothing — §14). `Float` and `Bytes` keys are rejected (`Float` for NaN;
-`Bytes` not a Dict key in v1).
+`Dict<K, V>` and `Set<T>` require the key/element type ∈ {`Int`, `UInt`, `String`,
+`Bool`, `U8`, `U16`, `U32`, `I8`, `I16`, `I32`} (built-in constraint). Every other
+key type is **E0811** wherever the type is written or instantiated: `Float`
+(NaN would poison lookup), `Bytes`, ADTs and shapes, records, and function
+types. Key by a scalar identity instead. A generic key parameter must already
+be a Dict/Set key in the enclosing function's signature.
 
 ### 10.3 Debug representation
 
@@ -1535,12 +1608,14 @@ Conventions (normative):
   allocated merely as an intermediate representation.
 - **Platform packages** (`posix:*` and `web:*`) are **not** listed here as
   language stdlib. They are Uno modules with `extern` (Option B wrappers) under
-  `lib/`, resolved by scheme. See §12.2 for the extern trust model.
+  `lib/`, resolved by scheme. See §12.2 for the extern trust model. The native
+  HTTPS client (`posix:http_client`) speaks HTTP/1.1 in Uno over OpenSSL 3
+  `libssl` loaded at run time with `dlopen`; it does not use `libcurl`.
 
 ### 13.1 Testing
 
-`test` blocks are parsed and checked, but the self-hosted CLI does not ship an
-`uno test` runner. The proof-first path for universal claims is §13.2.
+`test` blocks are checked with their module and run by `uno test`. The
+proof-first path for universal claims is §13.2.
 
 ```ts
 test "sorting is stable" {
@@ -1549,14 +1624,29 @@ test "sorting is stable" {
 }
 ```
 
-A `test` block is checked like `main`: any coherent success payload
-`() => T` / `Result<T, E>` / `AsyncResult<T, E>` (async); every path must `return`.
-`?` and `return` target the block. A test **fails on panic or on an `Err`
-result/completion**, printed via `inspect`. Prefer explicit
-`if (!(x == y)) { panic("…") }` (or a `return` of a `Result`) over hidden
-checks. The older `uno test` runner and non-test-build stripping described
-here remain design intent, not a current verification guarantee. A sample
-test does not establish a law for every typed input.
+A `test` block is checked like a function body returning any coherent success
+payload `T` or `Result<T, E>`; `return` targets the block, and a body may
+also complete without `return` (it then passes unless it panicked). `try` is
+not available in a test (**E0840**); match on the `Result` or `return` it. There are no `async` test blocks. A test **fails on panic or on
+an `Err` result**, printed via `inspect`; any other returned value (including
+`false`) passes. Prefer explicit `if (!(x == y)) { panic("…") }` (or a
+`return` of a `Result`) over hidden checks. Test blocks never reach build
+output. A sample test does not establish a law for every typed input.
+
+`uno test [--filter TEXT] [--native-profile release|fast] [--] <file.uno|dir>...`
+checks each source's POSIX module graph as `uno check` does (so a source that
+imports `web:*` is rejected; tests run only on the `posix` target), compiles one
+harness per source, and runs each selected test in its own process, so a panic
+fails only that test. A directory stands for the `*.uno` files below it that
+declare a `test` block or do not parse (hidden entries and `node_modules` are
+skipped). A test whose body completes without `return` passes; a test that
+returns a linear value cannot be rendered and its source is rejected.
+`--filter` keeps tests whose name contains the text; the default profile is
+`release`. Each test prints `PASS <file>: <name>` or `FAIL <file>: <name>`
+followed by the returned `Err`, or the panic, and the test's own output; the
+run ends with `N passed, M failed`. The exit status is 0 only when every
+selected test passed, 1 when a test failed, a source was rejected by the
+checker, or no test ran, and 2 for argument errors or tool and I/O failures.
 
 ### 13.2 Source-function laws and proofs
 
@@ -1633,7 +1723,7 @@ generation, runtime shims, or external systems.
     `Bytes` → `Uint8Array`; nullary ADT tokens (e.g. `Logged`, `Written`) → `{ tag }`;
     There is **no** Uno `Nil` → `undefined` mapping;
     JS `undefined` appears only at raw FFI boundaries.
-- **Self-tail calls** → `while` loops (§5.4). **`?`** → early return. **`match`** →
+- **Self-tail calls** → `while` loops (§5.4). **`try`** → early return. **`match`** →
   chained conditionals on `tag` (multi-constructor ADTs) or on length/value (list
   and literal patterns), with destructuring.
 - Source maps always; panics carry Uno stack traces.
@@ -1642,9 +1732,9 @@ generation, runtime shims, or external systems.
 
 ## 15. Tooling
 
-The self-hosted binary provides `check`, `fmt`, `build`, `run`, `lsp`, and
-`prove`. The proof command requires `--entry`, `--target posix|web`, `--laws`,
-and `--proofs` with no implicit root or target. `uno test`, `uno doc`, and the
+The self-hosted binary provides `check`, `fmt`, `build`, `run`, `test` (§13.1),
+`lsp`, and `prove`. The proof command requires `--entry`, `--target posix|web`,
+`--laws`, and `--proofs` with no implicit root or target. `uno doc` and the
 package manager (`uno add` — packages under the `@uno/` convention with a
 `uno.json` manifest) remain future tooling, not current commands.
 
@@ -1661,10 +1751,10 @@ error[E0311]: cannot type `.name` — the type of `u` is not known here
                         ^^ annotate the parameter: (u: { name: String, … }) => …
                            or let a call site determine it before this line
 
-error[E0631]: single-constructor type with an unnamed payload
+error[E0631]: a single-constructor type with an unnamed payload needs a field name
    type UserId = UserId(Int)
-                 ^^^^^^^^^^^ a wrapper where the language has a wall
-   help: type UserId = Int   — abstract outside this module, no runtime cost (§3.4)
+                 ^^^^^^^^^^^
+   help: name the constructor payload field, e.g. type UserId = UserId(private value: Int) (§3.4)
 
 error[E0632]: anonymous records cannot be used as types
    function f(p: { x: Int }): Int { return p.x }
@@ -1711,7 +1801,7 @@ answer would be a callable abstraction, not aliases).
 From the ML/Rust tradition: type classes (pass functions; built-in closed-set
 constraints for operators, `==`, Dict/Set keys, the default template tag) ·
 currying · custom operators · effect tracking · tuples (→ records) · implicit
-`?`-conversion (`From`) — visible `result.mapErr(to: …)` stages are the price ·
+error conversion in `try` (`From`) — visible `result.mapErr(to: …)` stages are the price ·
 label-carrying function types (Swift tried; labels live on declarations only,
 §5.2) · **transparent newtypes and `Deref`-style method inheritance** (→ §3.4:
 abstraction is the only nominal-over-existing mechanism, and the wall has no
@@ -1720,9 +1810,9 @@ holes). (Or-patterns returned in a later draft — see §4.5 / R-OR-PATTERN.)
 From earlier drafts of this language: "fields shadow methods" (0.3) and the
 definition-site collision ban E0621 (0.3–0.5) · `?.`-as-map (→ §6.3 flattening) ·
 `#(…)` tuples · "full HM with principal types everywhere" (→ §6.2's honest
-story) · tight postfix `?` (0.2) and pipe-tight `?` (0.3–0.5) — `?` now takes
-the whole pipeline, and the `{ … }?` group and rebind-to-propagate idiom retire
-with it · record-wrapped constructor payloads (→ §3.3 shape-form constructors) ·
+story) · postfix `?` in every form (tight 0.2, pipe-tight 0.3–0.5, pipeline-wide
+later) — prefix `try` now takes the whole pipeline, and the `{ … }?` group and
+rebind-to-propagate idiom retire with it · record-wrapped constructor payloads (→ §3.3 shape-form constructors) ·
 config-record parameter advice (→ labels) · wrapper-form constructors
 (`type X = X(Int)`, → §3.4 abstract types, E0631) · the `opaque` keyword (→
 opacity is what `type` means) · the `alias` keyword (→ deleted with aliases) ·
@@ -1746,17 +1836,24 @@ API and storage require named types (E0632).
 
 ## 17. A complete program
 
-```ts
+This is `tests/fixtures/spec17.uno`, which `uno check` accepts.
+
+```uno
 import "uno:list"
+import { Keep, Drop } from "uno:core"
 import "uno:log"
-import "uno:result"
 import "uno:string"
-import "uno:codec"
 import "uno:json"
+import "uno:codec"
 import "uno:schema"
 import { type Schema } from "uno:schema"
+import "uno:result"
 
 type Row = Row(name: String, active: Bool)
+
+type DemoError =
+  | JsonFailed(message: String)
+  | DecodeFailed(message: String)
 
 let row: Schema<Row> = schema.shape({
   name: schema.required(values: schema.string),
@@ -1766,46 +1863,66 @@ let usersJson = json.codec(using: schema.list(of: row))
 
 function activeNames(of: List<Row>): List<String> {
   return of
-    |> list.filter(where: (u) => if (u.active) { Some(u) } else { None })
+    |> list.filter(where: (u) => u.active ? Keep : Drop)
     |> list.map(transform: (u) => u.name)
     |> list.sort(by: string.compare)
 }
 
-export function main(): Result<Int, String> {
-  let users = codec.decode(
-    input: "[{\"name\":\"ana\",\"active\":true}]",
+export function main(): Result<Int, DemoError> {
+  let users = try codec.decode(
+    input: "[{\"name\":\"ana\",\"active\":true},{\"name\":\"bo\",\"active\":false}]",
     using: usersJson,
   )
-    |> result.mapErr(to: (e) => "decode at " + e.path)?
+    |> result.mapErr(to: (e) => JsonFailed(message: "json: " + e.message))
   let names = activeNames(of: users)
-  match names {
-    []       => { log.info(message: "nobody's here"); return Ok(0) },
-    [only]   => { log.info(message: `just ${only}`); return Ok(0) },
-    many     => {
-      log.info(message: `${list.length(of: many)} users online`)
-      return Ok(0)
+
+  return match names {
+    [] => {
+      log.info(message: "nobody's here")
+      produce Ok(0)
+    },
+    [only] => {
+      log.info(message: `just ${only}`)
+      produce Ok(0)
+    },
+    many => {
+      let n = match list.length(of: many) {
+        Ok(v) => v,
+        Err(err) => {
+          err
+          produce 0
+        },
+      }
+      log.info(message: `${n} users online`)
+
+      produce Ok(0)
     },
   }
 }
 
 test "inactive users are excluded" {
   let out = [Row(name: "ana", active: true), Row(name: "bo", active: false)]
-    |> list.filter(where: (u) => if (u.active) { Some(u) } else { None })
+    |> list.filter(where: (u) => u.active ? Keep : Drop)
     |> list.map(transform: (u) => u.name)
-  // check: out == ["ana"]
+  return if (!(out == ["ana"])) {
+    produce panic("assertion failed")
+  } else {
+    produce true
+  }
 }
 ```
 
 Line-by-line legality: every qualified call's module is imported, and nothing
-else can be called (§11.1); `Ok` is prelude, and `Ok(names)`/`Some(el)` are
-payload-form constructors — bare by construction, since their declarations name
-no parameter (§3.3); **every written argument is labeled** (§5.1 — `url:`,
-`to:`, `using:`, `where:`, `transform:`, `by:`, `message:`, `of:`), and piped
-subjects are unwritten; each `?` takes the whole pipeline on its left and
-terminates its binding (§4.3, §7.2); every dot in the program reads a field —
-`u.active` and `u.name` on the shape type `Row`, `e.message` and `e.path` on
+else can be called (§11.1); `Ok` is prelude, and `Ok(0)` is a payload-form
+constructor — bare by construction, since its declaration names no parameter
+(§3.3); **every written argument is labeled** (§5.1 — `input:`, `using:`,
+`to:`, `message:`, `values:`, `where:`, `transform:`, `by:`, `of:`), and piped
+subjects are unwritten; `try` takes the whole pipeline on its right and
+starts its binding (§4.3, §7.2); the error type is the domain ADT `DemoError`,
+never a scalar; every dot in the program reads a field —
+`u.active` and `u.name` on the shape type `Row`, `e.message` on
 `DecodeError` (§6.1, §13, §12.1); the template holes `only`
-(String) and an `Int` length are accepted by the default tag via home
+(String) and `n` (Int) are accepted by the default tag via home
 `toString` (R-TEMPLATE-TOSTRING / §2.3); **the wire rows rest in a `List`, so the flow/rest
 rule forces their name** — `Row` — and `schema.shape` targets it (§3.2 R2,
 §12.1); the test fixture is a `List<Row>` for the same reason; lambdas are
