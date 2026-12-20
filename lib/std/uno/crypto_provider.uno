@@ -8,6 +8,7 @@ import { type Bytes } from "uno:bytes"
 import "uno:list" as list
 import "uno:log" as log
 import "uno:managed_storage" as managedStorage
+import "uno:u32" as u32
 import {
   type =Reservation,
   type =Storage,
@@ -382,6 +383,81 @@ extern "<dlfcn.h>" for posix {
     ): CInt
     end as endCipherControlFunction(fn: =CipherControlFunction): void
   }
+}
+
+// Incremental EVP_MD_CTX digests (OpenSSL 3 EVP_DigestInit_ex(3)). HMAC pads
+// live only in this zeroed host block and are erased before release.
+extern "<dlfcn.h>" for posix {
+  type "unsigned char" as KeyOctet(value: Int)
+
+  storage "unsigned char" array as =KeyBlock {
+    zeroed as allocateKeyBlock(capacity: Int): =KeyBlock
+    get index as keyBlockByte(of: *KeyBlock, index: Int): KeyOctet
+    set index as setKeyBlockByte(
+      of: *KeyBlock,
+      index: Int,
+      value: KeyOctet,
+    ): void
+    end as releaseKeyBlock(of: =KeyBlock): void
+  }
+
+  function type "int (*)(struct evp_md_ctx_st *, struct evp_md_st const *, struct engine_st *)" as =DigestInitFunction {
+    symbol as digestInitFunction(of: DynamicSymbol): =DigestInitFunction
+    call as callDigestInit(
+      fn: *=DigestInitFunction,
+      context: DigestContextPointer,
+      digest: DigestPointer,
+      engine: EnginePointer,
+    ): CInt
+    end as endDigestInitFunction(fn: =DigestInitFunction): void
+  }
+
+  function type "int (*)(struct evp_md_ctx_st *, const void *, size_t)" as =DigestUpdateFunction {
+    symbol as digestUpdateFunction(of: DynamicSymbol): =DigestUpdateFunction
+    call as callDigestUpdate(
+      fn: *=DigestUpdateFunction,
+      context: DigestContextPointer,
+      input: *Bytes,
+      inputLength: HostSize,
+    ): CInt
+    call as callDigestUpdateBlock(
+      fn: *=DigestUpdateFunction,
+      context: DigestContextPointer,
+      input: *KeyBlock,
+      inputLength: HostSize,
+    ): CInt
+    end as endDigestUpdateFunction(fn: =DigestUpdateFunction): void
+  }
+
+  function type "int (*)(struct evp_md_ctx_st *, unsigned char *, unsigned int *)" as =DigestFinalFunction {
+    symbol as digestFinalFunction(of: DynamicSymbol): =DigestFinalFunction
+    call as callDigestFinal(
+      fn: *=DigestFinalFunction,
+      context: DigestContextPointer,
+      output: *Storage,
+      written: *DigestLengthStorage,
+    ): CInt
+    call as callDigestFinalBlock(
+      fn: *=DigestFinalFunction,
+      context: DigestContextPointer,
+      output: *KeyBlock,
+      written: *DigestLengthStorage,
+    ): CInt
+    end as endDigestFinalFunction(fn: =DigestFinalFunction): void
+  }
+}
+
+extern "<string.h>" for posix {
+  function "memcpy" as copyKeyBytes(
+    destination: *KeyBlock,
+    source: *Bytes,
+    count: HostSize,
+  ): StorageObservation
+  function "memset" as fillKeyBlock(
+    destination: *KeyBlock,
+    value: FillByte,
+    count: HostSize,
+  ): StorageObservation
 }
 
 type =OwnedBuffer = OwnedBuffer(
@@ -1967,4 +2043,932 @@ function exactAdd(left: Int, right: Int, message: String): Int {
     Ok(value) => value,
     Err(_) => panic(message),
   }
+}
+
+// Streaming providers. Each stream owns one dlopen handle and its live
+// EVP contexts until exactly one terminal call (finish, abort, or a failed
+// step) frees every context and closes the handle.
+
+export type DigestStreamKind =
+  | StreamSha1
+  | StreamSha256
+  | StreamHmacSha256(key: Bytes)
+
+type DigestStreamSymbols = DigestStreamSymbols(
+  contextNew: DynamicSymbol,
+  contextFree: DynamicSymbol,
+  init: DynamicSymbol,
+  update: DynamicSymbol,
+  final: DynamicSymbol,
+  algorithm: DynamicSymbol,
+)
+
+type =DigestFunctions = DigestFunctions(
+  contextFree: =DigestContextFreeFunction,
+  update: =DigestUpdateFunction,
+  final: =DigestFinalFunction,
+)
+
+/// A live incremental SHA-1/SHA-256 digest or HMAC-SHA-256. HMAC keeps a
+/// second context already primed with the outer pad, so no key material is
+/// retained outside OpenSSL after `startDigestStream` returns.
+export type =DigestStream = DigestStream(
+  private library: DynamicLibrary,
+  private functions: =DigestFunctions,
+  private inner: DigestContextPointer,
+  private outer: DigestContextPointer,
+  private outputLength: Int,
+)
+
+function closeProviderLibrary(library: DynamicLibrary, message: String): void {
+  let status = closeDynamicLibrary(library: library)
+  if (status.value != 0) {
+    // dlclose failure leaves `library` live; returning would abandon the
+    // only authority capable of retrying its cleanup.
+    return panic(message)
+  }
+  return void
+}
+
+function loadDigestStreamSymbols(
+  library: DynamicLibrary,
+  algorithm: String,
+): Result<DigestStreamSymbols, ProviderError> {
+  let contextNew = try symbol(library: library, name: "EVP_MD_CTX_new")
+  let contextFree = try symbol(library: library, name: "EVP_MD_CTX_free")
+  let init = try symbol(library: library, name: "EVP_DigestInit_ex")
+  let update = try symbol(library: library, name: "EVP_DigestUpdate")
+  let final = try symbol(library: library, name: "EVP_DigestFinal_ex")
+  let selected = try symbol(library: library, name: algorithm)
+  return Ok(DigestStreamSymbols(
+    contextNew: contextNew,
+    contextFree: contextFree,
+    init: init,
+    update: update,
+    final: final,
+    algorithm: selected,
+  ))
+}
+
+function digestStreamOperation(kind: DigestStreamKind): String {
+  return match kind {
+    StreamSha1 => "sha1Start",
+    StreamSha256 => "sha256Start",
+    StreamHmacSha256(_) => "hmacSha256Start",
+  }
+}
+
+export function startDigestStream(
+  kind: DigestStreamKind,
+): Result<=DigestStream, ProviderError> {
+  let operation = digestStreamOperation(kind: kind)
+  let algorithm = match kind {
+    StreamSha1 => "EVP_sha1",
+    _ => "EVP_sha256",
+  }
+  return match openLibrary(candidates: cryptoCandidates) {
+    Err(error) => Err(providerFailure(operation: operation, detail: error.message)),
+    Ok(library) => match loadDigestStreamSymbols(library: library, algorithm: algorithm) {
+      Err(error) => {
+        closeProviderLibrary(
+          library: library,
+          message: "dlclose failed for a live OpenSSL provider after digest stream symbol loading failed",
+        )
+        produce Err(providerFailure(operation: operation, detail: error.message))
+      },
+      Ok(symbols) => primeDigestStream(
+        library: library,
+        symbols: symbols,
+        kind: kind,
+        operation: operation,
+      ),
+    },
+  }
+}
+
+function primeDigestStream(
+  library: DynamicLibrary,
+  symbols: DigestStreamSymbols,
+  kind: DigestStreamKind,
+  operation: String,
+): Result<=DigestStream, ProviderError> {
+  let =contextNew = digestContextNewFunction(of: symbols.contextNew)
+  let =init = digestInitFunction(of: symbols.init)
+  let =selectAlgorithm = digestAlgorithmFunction(of: symbols.algorithm)
+  let algorithm = callDigestAlgorithm(fn: *selectAlgorithm)
+  endDigestAlgorithmFunction(fn: selectAlgorithm)
+  let =contextFree = digestContextFreeFunction(of: symbols.contextFree)
+  let keyed = match kind {
+    StreamHmacSha256(_) => true,
+    _ => false,
+  }
+  let inner = if (algorithm == nullDigest) {
+    produce nullDigestContext
+  } else {
+    produce callDigestContextNew(fn: *contextNew)
+  }
+  let outer = if (keyed && inner != nullDigestContext) {
+    produce callDigestContextNew(fn: *contextNew)
+  } else {
+    produce nullDigestContext
+  }
+  endDigestContextNewFunction(fn: contextNew)
+  let innerReady = if (inner != nullDigestContext) {
+    produce callDigestInit(
+      fn: *init,
+      context: inner,
+      digest: algorithm,
+      engine: nullEngine,
+    ).value == 1
+  } else {
+    produce false
+  }
+  let outerReady = if (!keyed) {
+    produce innerReady
+  } else if (innerReady && outer != nullDigestContext) {
+    produce callDigestInit(
+      fn: *init,
+      context: outer,
+      digest: algorithm,
+      engine: nullEngine,
+    ).value == 1
+  } else {
+    produce false
+  }
+  let =stream = DigestStream(
+    library: library,
+    functions: DigestFunctions(
+      contextFree: contextFree,
+      update: digestUpdateFunction(of: symbols.update),
+      final: digestFinalFunction(of: symbols.final),
+    ),
+    inner: inner,
+    outer: outer,
+    outputLength: match kind {
+      StreamSha1 => 20,
+      _ => 32,
+    },
+  )
+  if (!outerReady) {
+    endDigestInitFunction(fn: init)
+    releaseDigestStream(stream: stream)
+    return Err(providerFailure(
+      operation: operation,
+      detail: "cannot initialize OpenSSL digest context",
+    ))
+  }
+  return match kind {
+    StreamHmacSha256(key) => keyHmacStream(
+      stream: stream,
+      init: init,
+      algorithm: algorithm,
+      key: key,
+    ),
+    _ => {
+      endDigestInitFunction(fn: init)
+      produce Ok(stream)
+    },
+  }
+}
+
+// RFC 2104: K' = K (zero-padded) or SHA-256(K) when longer than one block;
+// inner = SHA-256((K' ^ ipad) || message), outer = SHA-256((K' ^ opad) || inner).
+function keyHmacStream(
+  stream: =DigestStream,
+  init: =DigestInitFunction,
+  algorithm: DigestPointer,
+  key: Bytes,
+): Result<=DigestStream, ProviderError> {
+  let DigestStream(library, =functions, inner, outer, outputLength) = stream
+  let DigestFunctions(=contextFree, =update, =final) = functions
+  let keyLength = bytes.length(of: key)
+  let =block = allocateKeyBlock(capacity: 64)
+  let keyed = if (keyLength > 64) {
+    let hashed = callDigestUpdate(
+      fn: *update,
+      context: inner,
+      input: *key,
+      inputLength: HostSize(value: keyLength),
+    ).value == 1
+    let =written = makeDigestLength()
+    let finished = if (hashed) {
+      produce callDigestFinalBlock(
+        fn: *final,
+        context: inner,
+        output: *block,
+        written: *written,
+      ).value == 1
+    } else {
+      produce false
+    }
+    let length = digestLengthValue(of: *written).value
+    endDigestLength(of: written)
+    produce if (finished && length == 32) {
+      produce callDigestInit(
+        fn: *init,
+        context: inner,
+        digest: algorithm,
+        engine: nullEngine,
+      ).value == 1
+    } else {
+      produce false
+    }
+  } else {
+    if (keyLength > 0) {
+      copyKeyBytes(
+        destination: *block,
+        source: *key,
+        count: HostSize(value: keyLength),
+      )
+    }
+    produce true
+  }
+  endDigestInitFunction(fn: init)
+  let =innerPad = xorKeyBlock(block: block, pad: 0x36, at: 0)
+  let innerPrimed = if (keyed) {
+    produce callDigestUpdateBlock(
+      fn: *update,
+      context: inner,
+      input: *innerPad,
+      inputLength: HostSize(value: 64),
+    ).value == 1
+  } else {
+    produce false
+  }
+  // 0x36 ^ 0x6a == 0x5c turns the inner pad into the outer pad in place.
+  let =outerPad = xorKeyBlock(block: innerPad, pad: 0x6a, at: 0)
+  let outerPrimed = if (innerPrimed) {
+    produce callDigestUpdateBlock(
+      fn: *update,
+      context: outer,
+      input: *outerPad,
+      inputLength: HostSize(value: 64),
+    ).value == 1
+  } else {
+    produce false
+  }
+  fillKeyBlock(
+    destination: *outerPad,
+    value: FillByte(value: 0),
+    count: HostSize(value: 64),
+  )
+  releaseKeyBlock(of: outerPad)
+  let =primed = DigestStream(
+    library: library,
+    functions: DigestFunctions(contextFree: contextFree, update: update, final: final),
+    inner: inner,
+    outer: outer,
+    outputLength: outputLength,
+  )
+  if (!outerPrimed) {
+    releaseDigestStream(stream: primed)
+    return Err(providerFailure(
+      operation: "hmacSha256Start",
+      detail: "cannot key OpenSSL HMAC-SHA-256 contexts",
+    ))
+  }
+  return Ok(primed)
+}
+
+function xorKeyBlock(block: =KeyBlock, pad: Int, at: Int): =KeyBlock {
+  if (at == 64) {
+    return block
+  }
+  let current = keyBlockByte(of: *block, index: at).value
+  setKeyBlockByte(
+    of: *block,
+    index: at,
+    value: KeyOctet(value: xorOctet(left: current, right: pad)),
+  )
+  return xorKeyBlock(
+    block: block,
+    pad: pad,
+    at: exactAdd(left: at, right: 1, message: "HMAC pad index overflow"),
+  )
+}
+
+function xorOctet(left: Int, right: Int): Int {
+  return match u32.fromInt(of: left) {
+    Err(_) => panic("HMAC pad byte outside U32 range"),
+    Ok(leftWord) => match u32.fromInt(of: right) {
+      Err(_) => panic("HMAC pad constant outside U32 range"),
+      Ok(rightWord) => u32.toInt(of: u32.bitXor(left: leftWord, right: rightWord)),
+    },
+  }
+}
+
+function releaseDigestStream(stream: =DigestStream): void {
+  let DigestStream(library, =functions, inner, outer, _) = stream
+  let DigestFunctions(=contextFree, =update, =final) = functions
+  if (inner != nullDigestContext) {
+    callDigestContextFree(fn: *contextFree, context: inner)
+  }
+  if (outer != nullDigestContext) {
+    callDigestContextFree(fn: *contextFree, context: outer)
+  }
+  endDigestContextFreeFunction(fn: contextFree)
+  endDigestUpdateFunction(fn: update)
+  endDigestFinalFunction(fn: final)
+  closeProviderLibrary(
+    library: library,
+    message: "dlclose failed for a live digest stream OpenSSL provider",
+  )
+  return void
+}
+
+/// EVP_DigestUpdate takes a size_t length, so chunks need no 64 MiB bound.
+/// A failed update frees the stream and returns the error.
+export function updateDigestStream(
+  stream: =DigestStream,
+  chunk: Bytes,
+): Result<=DigestStream, ProviderError> {
+  let length = bytes.length(of: chunk)
+  if (length == 0) {
+    return Ok(stream)
+  }
+  let DigestStream(library, =functions, inner, outer, outputLength) = stream
+  let DigestFunctions(=contextFree, =update, =final) = functions
+  let status = callDigestUpdate(
+    fn: *update,
+    context: inner,
+    input: *chunk,
+    inputLength: HostSize(value: length),
+  )
+  let =updated = DigestStream(
+    library: library,
+    functions: DigestFunctions(contextFree: contextFree, update: update, final: final),
+    inner: inner,
+    outer: outer,
+    outputLength: outputLength,
+  )
+  if (status.value != 1) {
+    releaseDigestStream(stream: updated)
+    return Err(providerFailure(
+      operation: "digestUpdate",
+      detail: "OpenSSL EVP_DigestUpdate failed",
+    ))
+  }
+  return Ok(updated)
+}
+
+export function finishDigestStream(
+  stream: =DigestStream,
+): Result<Bytes, ProviderError> {
+  let DigestStream(library, =functions, inner, outer, outputLength) = stream
+  return match allocateBuffer(capacity: outputLength) {
+    Err(error) => {
+      releaseDigestStream(stream: DigestStream(
+        library: library,
+        functions: functions,
+        inner: inner,
+        outer: outer,
+        outputLength: outputLength,
+      ))
+      produce Err(providerFailure(operation: "digestFinish", detail: error.message))
+    },
+    Ok(=output) => {
+      let OwnedBuffer(=storage, =reservation, allocated) = output
+      let DigestFunctions(=contextFree, =update, =final) = functions
+      let =written = makeDigestLength()
+      let finished = if (outer == nullDigestContext) {
+        produce callDigestFinal(
+          fn: *final,
+          context: inner,
+          output: *storage,
+          written: *written,
+        ).value == 1
+      } else {
+        let =innerDigest = allocateKeyBlock(capacity: 32)
+        let =innerWritten = makeDigestLength()
+        let innerFinished = callDigestFinalBlock(
+          fn: *final,
+          context: inner,
+          output: *innerDigest,
+          written: *innerWritten,
+        ).value == 1
+        let innerLength = digestLengthValue(of: *innerWritten).value
+        endDigestLength(of: innerWritten)
+        let outerUpdated = if (innerFinished && innerLength == 32) {
+          produce callDigestUpdateBlock(
+            fn: *update,
+            context: outer,
+            input: *innerDigest,
+            inputLength: HostSize(value: 32),
+          ).value == 1
+        } else {
+          produce false
+        }
+        fillKeyBlock(
+          destination: *innerDigest,
+          value: FillByte(value: 0),
+          count: HostSize(value: 32),
+        )
+        releaseKeyBlock(of: innerDigest)
+        produce if (outerUpdated) {
+          produce callDigestFinal(
+            fn: *final,
+            context: outer,
+            output: *storage,
+            written: *written,
+          ).value == 1
+        } else {
+          produce false
+        }
+      }
+      let length = digestLengthValue(of: *written).value
+      endDigestLength(of: written)
+      releaseDigestStream(stream: DigestStream(
+        library: library,
+        functions: DigestFunctions(contextFree: contextFree, update: update, final: final),
+        inner: inner,
+        outer: outer,
+        outputLength: outputLength,
+      ))
+      if (finished && length == outputLength) {
+        produce Ok(freezeBuffer(
+          buffer: OwnedBuffer(storage: storage, reservation: reservation, allocated: allocated),
+          initialized: outputLength,
+        ))
+      } else {
+        fillBytes(destination: *storage, value: FillByte(value: 0), count: HostSize(value: allocated))
+        releaseBytes(storage: storage)
+        managedStorage.release(reservation: reservation)
+        produce Err(providerFailure(
+          operation: "digestFinish",
+          detail: "OpenSSL EVP_DigestFinal_ex failed",
+        ))
+      }
+    },
+  }
+}
+
+export function abortDigestStream(stream: =DigestStream): void {
+  releaseDigestStream(stream: stream)
+  return void
+}
+
+// AES-256-GCM streams (OpenSSL 3 EVP_EncryptInit_ex(3), GCM mode section).
+// One EVP_CIPHER_CTX per stream; EVP_CIPHER_CTX_free cleanses the key
+// schedule. Each update is one C-int-bounded call; the running total is
+// held to the NIST SP 800-38D per-invocation plaintext limit.
+
+type GcmSymbols = GcmSymbols(
+  contextNew: DynamicSymbol,
+  contextFree: DynamicSymbol,
+  cipher: DynamicSymbol,
+  init: DynamicSymbol,
+  update: DynamicSymbol,
+  final: DynamicSymbol,
+  control: DynamicSymbol,
+)
+
+type =GcmFunctions = GcmFunctions(
+  contextFree: =CipherContextFreeFunction,
+  update: =CipherUpdateFunction,
+  final: =CipherFinalFunction,
+  control: =CipherControlFunction,
+)
+
+/// A live AES-256-GCM encryption (`decrypting == false`) or decryption.
+export type =GcmStream = GcmStream(
+  private library: DynamicLibrary,
+  private functions: =GcmFunctions,
+  private context: CipherContextPointer,
+  private decrypting: Bool,
+  private processed: Int,
+)
+
+export type =GcmStreamStep =
+  | GcmStreamChunk(stream: =GcmStream, output: Bytes)
+  | GcmStreamFailed(error: ProviderError)
+
+// 2^36 - 32 bytes: (2^39 - 256) bits, NIST SP 800-38D section 5.2.1.1.
+let gcmMaximumStreamBytes: Int = 68719476704
+let gcmMaximumChunkBytes: Int = 67108864
+
+function gcmOperation(decrypting: Bool, step: String): String {
+  return if (decrypting) {
+    produce "aes256GcmOpen" + step
+  } else {
+    produce "aes256GcmSeal" + step
+  }
+}
+
+function loadGcmSymbols(
+  library: DynamicLibrary,
+  decrypting: Bool,
+): Result<GcmSymbols, ProviderError> {
+  let direction = if (decrypting) { produce "Decrypt" } else { produce "Encrypt" }
+  let contextNew = try symbol(library: library, name: "EVP_CIPHER_CTX_new")
+  let contextFree = try symbol(library: library, name: "EVP_CIPHER_CTX_free")
+  let cipher = try symbol(library: library, name: "EVP_aes_256_gcm")
+  let init = try symbol(library: library, name: "EVP_" + direction + "Init_ex")
+  let update = try symbol(library: library, name: "EVP_" + direction + "Update")
+  let final = try symbol(library: library, name: "EVP_" + direction + "Final_ex")
+  let control = try symbol(library: library, name: "EVP_CIPHER_CTX_ctrl")
+  return Ok(GcmSymbols(
+    contextNew: contextNew,
+    contextFree: contextFree,
+    cipher: cipher,
+    init: init,
+    update: update,
+    final: final,
+    control: control,
+  ))
+}
+
+/// Start an AES-256-GCM stream with a 32-byte key, a 12-byte nonce, and all
+/// associated data (at most 64 MiB) supplied up front.
+export function startGcmStream(
+  decrypting: Bool,
+  key: Bytes,
+  nonce: Bytes,
+  associatedData: Bytes,
+): Result<=GcmStream, ProviderError> {
+  let operation = gcmOperation(decrypting: decrypting, step: "Start")
+  if (bytes.length(of: key) != 32 || bytes.length(of: nonce) != 12) {
+    return Err(providerFailure(
+      operation: operation,
+      detail: "invalid AES-256-GCM key or nonce length",
+    ))
+  }
+  if (bytes.length(of: associatedData) > gcmMaximumChunkBytes) {
+    return Err(providerFailure(
+      operation: operation,
+      detail: "associatedData must fit within 64 MiB",
+    ))
+  }
+  return match openLibrary(candidates: cryptoCandidates) {
+    Err(error) => Err(providerFailure(operation: operation, detail: error.message)),
+    Ok(library) => match loadGcmSymbols(library: library, decrypting: decrypting) {
+      Err(error) => {
+        closeProviderLibrary(
+          library: library,
+          message: "dlclose failed for a live OpenSSL provider after GCM stream symbol loading failed",
+        )
+        produce Err(providerFailure(operation: operation, detail: error.message))
+      },
+      Ok(symbols) => primeGcmStream(
+        library: library,
+        symbols: symbols,
+        decrypting: decrypting,
+        key: key,
+        nonce: nonce,
+        associatedData: associatedData,
+        operation: operation,
+      ),
+    },
+  }
+}
+
+function primeGcmStream(
+  library: DynamicLibrary,
+  symbols: GcmSymbols,
+  decrypting: Bool,
+  key: Bytes,
+  nonce: Bytes,
+  associatedData: Bytes,
+  operation: String,
+): Result<=GcmStream, ProviderError> {
+  let =contextNew = cipherContextNewFunction(of: symbols.contextNew)
+  let =cipher = aes256GcmFunction(of: symbols.cipher)
+  let =init = cipherInitFunction(of: symbols.init)
+  let =update = cipherUpdateFunction(of: symbols.update)
+  let =control = cipherControlFunction(of: symbols.control)
+  let context = callCipherContextNew(fn: *contextNew)
+  endCipherContextNewFunction(fn: contextNew)
+  let cipherPointer = callAes256Gcm(fn: *cipher)
+  endAes256GcmFunction(fn: cipher)
+  let algorithmStatus = if (context == nullCipherContext || cipherPointer == nullCipher) {
+    produce CInt(value: 0)
+  } else {
+    produce callCipherAlgorithmInit(
+      fn: *init,
+      context: context,
+      cipher: cipherPointer,
+      engine: nullEngine,
+      key: nullPointer,
+      nonce: nullPointer,
+    )
+  }
+  let ivStatus = if (algorithmStatus.value == 1) {
+    produce callCipherControlNull(
+      fn: *control,
+      context: context,
+      command: CInt(value: 9),
+      argument: CInt(value: 12),
+      pointer: nullPointer,
+    )
+  } else {
+    produce CInt(value: 0)
+  }
+  let keyStatus = if (ivStatus.value == 1) {
+    produce callCipherKeyInit(
+      fn: *init,
+      context: context,
+      cipher: nullCipher,
+      engine: nullEngine,
+      key: *key,
+      nonce: *nonce,
+    )
+  } else {
+    produce CInt(value: 0)
+  }
+  endCipherInitFunction(fn: init)
+  let associatedDataLength = bytes.length(of: associatedData)
+  let =aadWritten = makeWritten()
+  let aadStatus = if (keyStatus.value != 1) {
+    produce CInt(value: 0)
+  } else if (associatedDataLength == 0) {
+    produce CInt(value: 1)
+  } else {
+    produce callCipherAadUpdate(
+      fn: *update,
+      context: context,
+      output: nullPointer,
+      written: *aadWritten,
+      input: *associatedData,
+      inputLength: CInt(value: associatedDataLength),
+    )
+  }
+  let aadAccepted = writtenValue(of: *aadWritten).value
+  endWritten(of: aadWritten)
+  let =stream = GcmStream(
+    library: library,
+    functions: GcmFunctions(
+      contextFree: cipherContextFreeFunction(of: symbols.contextFree),
+      update: update,
+      final: cipherFinalFunction(of: symbols.final),
+      control: control,
+    ),
+    context: context,
+    decrypting: decrypting,
+    processed: 0,
+  )
+  if (aadStatus.value != 1 || (associatedDataLength != 0 && aadAccepted != associatedDataLength)) {
+    releaseGcmStream(stream: stream)
+    return Err(providerFailure(
+      operation: operation,
+      detail: "cannot initialize the OpenSSL AES-256-GCM context",
+    ))
+  }
+  return Ok(stream)
+}
+
+function releaseGcmStream(stream: =GcmStream): void {
+  let GcmStream(library, =functions, context, _, _) = stream
+  let GcmFunctions(=contextFree, =update, =final, =control) = functions
+  if (context != nullCipherContext) {
+    callCipherContextFree(fn: *contextFree, context: context)
+  }
+  endCipherContextFreeFunction(fn: contextFree)
+  endCipherUpdateFunction(fn: update)
+  endCipherFinalFunction(fn: final)
+  endCipherControlFunction(fn: control)
+  closeProviderLibrary(
+    library: library,
+    message: "dlclose failed for a live AES-GCM stream OpenSSL provider",
+  )
+  return void
+}
+
+function failGcmStream(stream: =GcmStream, operation: String, detail: String): =GcmStreamStep {
+  releaseGcmStream(stream: stream)
+  return GcmStreamFailed(error: providerFailure(operation: operation, detail: detail))
+}
+
+/// Encrypt or decrypt one chunk of at most 64 MiB. GCM is a stream mode, so
+/// the output has exactly the chunk's length. Failure frees the stream.
+export function updateGcmStream(stream: =GcmStream, chunk: Bytes): =GcmStreamStep {
+  let GcmStream(library, =functions, context, decrypting, processed) = stream
+  let operation = gcmOperation(decrypting: decrypting, step: "Update")
+  let length = bytes.length(of: chunk)
+  let total = exactAdd(left: processed, right: length, message: "AES-GCM stream length overflow")
+  let =current = GcmStream(
+    library: library,
+    functions: functions,
+    context: context,
+    decrypting: decrypting,
+    processed: total,
+  )
+  if (length > gcmMaximumChunkBytes) {
+    return failGcmStream(
+      stream: current,
+      operation: operation,
+      detail: "chunk must fit within 64 MiB",
+    )
+  }
+  if (total > gcmMaximumStreamBytes) {
+    return failGcmStream(
+      stream: current,
+      operation: operation,
+      detail: "stream exceeds the NIST SP 800-38D limit of 2^36 - 32 bytes per nonce",
+    )
+  }
+  if (length == 0) {
+    return GcmStreamChunk(stream: current, output: bytes.empty)
+  }
+  return match allocateBuffer(capacity: length) {
+    Err(error) => failGcmStream(stream: current, operation: operation, detail: error.message),
+    Ok(=output) => {
+      let OwnedBuffer(=storage, =reservation, allocated) = output
+      let GcmStream(sameLibrary, =sameFunctions, sameContext, _, _) = current
+      let GcmFunctions(=contextFree, =update, =final, =control) = sameFunctions
+      let =written = makeWritten()
+      let status = callCipherDataUpdate(
+        fn: *update,
+        context: sameContext,
+        output: *storage,
+        written: *written,
+        input: *chunk,
+        inputLength: CInt(value: length),
+      )
+      let produced = writtenValue(of: *written).value
+      endWritten(of: written)
+      let =next = GcmStream(
+        library: sameLibrary,
+        functions: GcmFunctions(
+          contextFree: contextFree,
+          update: update,
+          final: final,
+          control: control,
+        ),
+        context: sameContext,
+        decrypting: decrypting,
+        processed: total,
+      )
+      if (status.value == 1 && produced == length) {
+        produce GcmStreamChunk(
+          stream: next,
+          output: freezeBuffer(
+            buffer: OwnedBuffer(storage: storage, reservation: reservation, allocated: allocated),
+            initialized: length,
+          ),
+        )
+      } else {
+        fillBytes(destination: *storage, value: FillByte(value: 0), count: HostSize(value: allocated))
+        releaseBytes(storage: storage)
+        managedStorage.release(reservation: reservation)
+        produce failGcmStream(
+          stream: next,
+          operation: operation,
+          detail: if (decrypting) { produce "decryption failed" } else { produce "encryption failed" },
+        )
+      }
+    },
+  }
+}
+
+/// Complete an encryption stream and return its 16-byte authentication tag.
+export function sealFinishGcmStream(stream: =GcmStream): Result<Bytes, ProviderError> {
+  let operation = "aes256GcmSealFinish"
+  let GcmStream(library, =functions, context, decrypting, processed) = stream
+  let =current = GcmStream(
+    library: library,
+    functions: functions,
+    context: context,
+    decrypting: decrypting,
+    processed: processed,
+  )
+  if (decrypting) {
+    releaseGcmStream(stream: current)
+    return Err(providerFailure(operation: operation, detail: "stream is decrypting"))
+  }
+  return match allocateBuffer(capacity: 16) {
+    Err(error) => {
+      releaseGcmStream(stream: current)
+      produce Err(providerFailure(operation: operation, detail: error.message))
+    },
+    Ok(=tag) => {
+      let OwnedBuffer(=storage, =reservation, allocated) = tag
+      let GcmStream(sameLibrary, =sameFunctions, sameContext, _, _) = current
+      let GcmFunctions(=contextFree, =update, =final, =control) = sameFunctions
+      let =written = makeWritten()
+      let finalStatus = callCipherFinal(
+        fn: *final,
+        context: sameContext,
+        output: *storage,
+        written: *written,
+      )
+      let finalLength = writtenValue(of: *written).value
+      endWritten(of: written)
+      let tagStatus = if (finalStatus.value == 1 && finalLength == 0) {
+        produce callCipherControlStorage(
+          fn: *control,
+          context: sameContext,
+          command: CInt(value: 16),
+          argument: CInt(value: 16),
+          pointer: *storage,
+        )
+      } else {
+        produce CInt(value: 0)
+      }
+      releaseGcmStream(stream: GcmStream(
+        library: sameLibrary,
+        functions: GcmFunctions(
+          contextFree: contextFree,
+          update: update,
+          final: final,
+          control: control,
+        ),
+        context: sameContext,
+        decrypting: decrypting,
+        processed: processed,
+      ))
+      if (tagStatus.value == 1) {
+        produce Ok(freezeBuffer(
+          buffer: OwnedBuffer(storage: storage, reservation: reservation, allocated: allocated),
+          initialized: 16,
+        ))
+      } else {
+        fillBytes(destination: *storage, value: FillByte(value: 0), count: HostSize(value: allocated))
+        releaseBytes(storage: storage)
+        managedStorage.release(reservation: reservation)
+        produce Err(providerFailure(operation: operation, detail: "encryption failed"))
+      }
+    },
+  }
+}
+
+/// Verify the exact 16-byte tag and complete a decryption stream. Returns the
+/// final plaintext, which is always empty for GCM.
+export function openFinishGcmStream(
+  stream: =GcmStream,
+  tag: Bytes,
+): Result<Bytes, ProviderError> {
+  let operation = "aes256GcmOpenFinish"
+  let GcmStream(library, =functions, context, decrypting, processed) = stream
+  let =current = GcmStream(
+    library: library,
+    functions: functions,
+    context: context,
+    decrypting: decrypting,
+    processed: processed,
+  )
+  if (!decrypting) {
+    releaseGcmStream(stream: current)
+    return Err(providerFailure(operation: operation, detail: "stream is encrypting"))
+  }
+  if (bytes.length(of: tag) != 16) {
+    releaseGcmStream(stream: current)
+    return Err(providerFailure(
+      operation: operation,
+      detail: "authentication tag must be exactly 16 bytes",
+    ))
+  }
+  return match allocateBuffer(capacity: 16) {
+    Err(error) => {
+      releaseGcmStream(stream: current)
+      produce Err(providerFailure(operation: operation, detail: error.message))
+    },
+    Ok(=expected) => {
+      let OwnedBuffer(=storage, =reservation, allocated) = expected
+      let GcmStream(sameLibrary, =sameFunctions, sameContext, _, _) = current
+      let GcmFunctions(=contextFree, =update, =final, =control) = sameFunctions
+      copyBytes(destination: *storage, source: *tag, count: HostSize(value: 16))
+      let tagStatus = callCipherControlStorage(
+        fn: *control,
+        context: sameContext,
+        command: CInt(value: 17),
+        argument: CInt(value: 16),
+        pointer: *storage,
+      )
+      let =written = makeWritten()
+      let finalStatus = if (tagStatus.value == 1) {
+        produce callCipherFinal(
+          fn: *final,
+          context: sameContext,
+          output: *storage,
+          written: *written,
+        )
+      } else {
+        produce CInt(value: 0)
+      }
+      let finalLength = writtenValue(of: *written).value
+      endWritten(of: written)
+      releaseGcmStream(stream: GcmStream(
+        library: sameLibrary,
+        functions: GcmFunctions(
+          contextFree: contextFree,
+          update: update,
+          final: final,
+          control: control,
+        ),
+        context: sameContext,
+        decrypting: decrypting,
+        processed: processed,
+      ))
+      releaseBuffer(buffer: OwnedBuffer(storage: storage, reservation: reservation, allocated: allocated))
+      if (finalStatus.value == 1 && finalLength == 0) {
+        produce Ok(bytes.empty)
+      } else {
+        produce Err(providerFailure(operation: operation, detail: "authentication failed"))
+      }
+    },
+  }
+}
+
+export function abortGcmStream(stream: =GcmStream): void {
+  releaseGcmStream(stream: stream)
+  return void
 }
