@@ -21,7 +21,16 @@ import {
 import "uno:string"
 import "uno:u32" as u32
 import "file:./crypto_provider.uno" as provider
-import { type ProviderError } from "file:./crypto_provider.uno"
+import {
+  type =DigestStream,
+  type =GcmStream,
+  type ProviderError,
+  GcmStreamChunk,
+  GcmStreamFailed,
+  StreamHmacSha256,
+  StreamSha1,
+  StreamSha256,
+} from "file:./crypto_provider.uno"
 
 export type CryptoError = CryptoError(message: String)
 
@@ -110,6 +119,15 @@ extern "./crypto_shim.mjs" for web implements {
   aes256GcmSealSync as rawAes256GcmSealSync
   aes256GcmOpen as rawAes256GcmOpen
   aes256GcmOpenSync as rawAes256GcmOpenSync
+  startDigestStream as rawDigestStart
+  updateDigestStream as rawDigestUpdate
+  finishDigestStream as rawDigestFinish
+  abortDigestStream as rawDigestAbort
+  startGcmStream as rawGcmStart
+  updateGcmStream as rawGcmUpdate
+  sealFinishGcmStream as rawGcmSealFinish
+  openFinishGcmStream as rawGcmOpenFinish
+  abortGcmStream as rawGcmAbort
 }
 
 async function rawVerifySignature(
@@ -194,6 +212,79 @@ function rawAes256GcmOpenSync(
     sealed: sealed,
     associatedData: associatedData,
   ) |> providerBytesResult
+}
+
+// Native OpenSSL streams. Every use of the provider namespace stays inside
+// these replaced bodies, so web builds never reach the POSIX provider.
+type DigestAlgorithm =
+  | Sha1Algorithm
+  | Sha256Algorithm
+  | HmacSha256Algorithm(key: Bytes)
+
+type =NativeGcmStep =
+  | NativeGcmChunk(stream: =GcmStream, output: Bytes)
+  | NativeGcmFailed(error: CryptoError)
+
+function rawDigestStart(algorithm: DigestAlgorithm): Result<=DigestStream, CryptoError> {
+  return match provider.startDigestStream(kind: match algorithm {
+    Sha1Algorithm => StreamSha1,
+    Sha256Algorithm => StreamSha256,
+    HmacSha256Algorithm(key) => StreamHmacSha256(key: key),
+  }) {
+    Ok(=stream) => Ok(stream),
+    Err(error) => Err(CryptoError(message: error.message)),
+  }
+}
+
+function rawDigestUpdate(stream: =DigestStream, chunk: Bytes): Result<=DigestStream, CryptoError> {
+  return match provider.updateDigestStream(stream: stream, chunk: chunk) {
+    Ok(=next) => Ok(next),
+    Err(error) => Err(CryptoError(message: error.message)),
+  }
+}
+
+function rawDigestFinish(stream: =DigestStream): Result<Bytes, CryptoError> {
+  return provider.finishDigestStream(stream: stream) |> providerBytesResult
+}
+
+function rawDigestAbort(stream: =DigestStream): void {
+  return provider.abortDigestStream(stream: stream)
+}
+
+function rawGcmStart(
+  decrypting: Bool,
+  key: Bytes,
+  nonce: Bytes,
+  associatedData: Bytes,
+): Result<=GcmStream, CryptoError> {
+  return match provider.startGcmStream(
+    decrypting: decrypting,
+    key: key,
+    nonce: nonce,
+    associatedData: associatedData,
+  ) {
+    Ok(=stream) => Ok(stream),
+    Err(error) => Err(CryptoError(message: error.message)),
+  }
+}
+
+function rawGcmUpdate(stream: =GcmStream, chunk: Bytes): =NativeGcmStep {
+  return match provider.updateGcmStream(stream: stream, chunk: chunk) {
+    GcmStreamChunk(=next, output) => NativeGcmChunk(stream: next, output: output),
+    GcmStreamFailed(error) => NativeGcmFailed(error: CryptoError(message: error.message)),
+  }
+}
+
+function rawGcmSealFinish(stream: =GcmStream): Result<Bytes, CryptoError> {
+  return provider.sealFinishGcmStream(stream: stream) |> providerBytesResult
+}
+
+function rawGcmOpenFinish(stream: =GcmStream, tag: Bytes): Result<Bytes, CryptoError> {
+  return provider.openFinishGcmStream(stream: stream, tag: tag) |> providerBytesResult
+}
+
+function rawGcmAbort(stream: =GcmStream): void {
+  return provider.abortGcmStream(stream: stream)
 }
 
 function providerBytesResult(
@@ -865,6 +956,266 @@ export function hmacSha256Sync(
     return Err(CryptoError(message: "crypto.hmacSha256Sync: key and data must each fit within 64 MiB"))
   }
   return rawHmacSha256Sync(key, data)
+}
+
+/// Incremental SHA-256. Uses an OpenSSL libcrypto 3 context when the host
+/// provides one and the portable Uno kernel otherwise (including the web
+/// target), so starting a hasher cannot fail. Unlike `sha256Sync`, neither a
+/// chunk nor the whole stream is limited to 64 MiB.
+///
+/// A linear hasher must end in exactly one `sha256Finish` or `sha256Abort`,
+/// which releases any native context.
+export type =Sha256Hasher = Sha256Hasher(private state: =DigestState)
+
+/// Incremental SHA-1 for protocols that mandate it; see `sha1`.
+export type =Sha1Hasher = Sha1Hasher(private state: =DigestState)
+
+/// Incremental HMAC-SHA-256 (RFC 2104) over a key of any length.
+export type =HmacSha256 = HmacSha256(private state: =DigestState)
+
+export function sha256Start(): =Sha256Hasher {
+  return Sha256Hasher(state: startDigestState(algorithm: Sha256Algorithm))
+}
+
+export function sha256Update(hasher: =Sha256Hasher, chunk: Bytes): =Sha256Hasher {
+  let Sha256Hasher(=state) = hasher
+  return Sha256Hasher(state: updateDigestState(state: state, chunk: chunk))
+}
+
+/// The 32-byte digest. An earlier provider failure is reported here.
+export function sha256Finish(hasher: =Sha256Hasher): Result<Bytes, CryptoError> {
+  let Sha256Hasher(=state) = hasher
+  return finishDigestState(state: state)
+}
+
+export function sha256Abort(hasher: =Sha256Hasher): void {
+  let Sha256Hasher(=state) = hasher
+  return abortDigestState(state: state)
+}
+
+export function sha1Start(): =Sha1Hasher {
+  return Sha1Hasher(state: startDigestState(algorithm: Sha1Algorithm))
+}
+
+export function sha1Update(hasher: =Sha1Hasher, chunk: Bytes): =Sha1Hasher {
+  let Sha1Hasher(=state) = hasher
+  return Sha1Hasher(state: updateDigestState(state: state, chunk: chunk))
+}
+
+/// The 20-byte digest. An earlier provider failure is reported here.
+export function sha1Finish(hasher: =Sha1Hasher): Result<Bytes, CryptoError> {
+  let Sha1Hasher(=state) = hasher
+  return finishDigestState(state: state)
+}
+
+export function sha1Abort(hasher: =Sha1Hasher): void {
+  let Sha1Hasher(=state) = hasher
+  return abortDigestState(state: state)
+}
+
+export function hmacSha256Start(key: Bytes): =HmacSha256 {
+  return HmacSha256(state: startDigestState(algorithm: HmacSha256Algorithm(key: key)))
+}
+
+export function hmacSha256Update(mac: =HmacSha256, chunk: Bytes): =HmacSha256 {
+  let HmacSha256(=state) = mac
+  return HmacSha256(state: updateDigestState(state: state, chunk: chunk))
+}
+
+/// The 32-byte MAC. Compare it to an expected MAC with `secureCompare`.
+export function hmacSha256Finish(mac: =HmacSha256): Result<Bytes, CryptoError> {
+  let HmacSha256(=state) = mac
+  return finishDigestState(state: state)
+}
+
+export function hmacSha256Abort(mac: =HmacSha256): void {
+  let HmacSha256(=state) = mac
+  return abortDigestState(state: state)
+}
+
+// A native update that fails has already released its context; the error is
+// kept and returned by finish so updates stay infallible for callers.
+type =DigestState =
+  | NativeDigest(stream: =DigestStream)
+  | PortableDigestState(digest: PortableDigest)
+  | PortableHmacState(inner: PortableDigest, outer: Sha256State)
+  | FailedDigest(error: CryptoError)
+
+function startDigestState(algorithm: DigestAlgorithm): =DigestState {
+  return match rawDigestStart(algorithm: algorithm) {
+    Ok(=stream) => NativeDigest(stream: stream),
+    Err(_) => match algorithm {
+      Sha1Algorithm => PortableDigestState(digest: PortableDigest(
+        words: Sha1Words(state: sha1InitialState),
+        pending: bytes.empty,
+        processed: 0,
+      )),
+      Sha256Algorithm => PortableDigestState(digest: PortableDigest(
+        words: Sha256Words(state: sha256InitialState),
+        pending: bytes.empty,
+        processed: 0,
+      )),
+      HmacSha256Algorithm(key) => portableHmacStart(key: key),
+    },
+  }
+}
+
+function updateDigestState(state: =DigestState, chunk: Bytes): =DigestState {
+  return match state {
+    NativeDigest(=stream) => match rawDigestUpdate(stream: stream, chunk: chunk) {
+      Ok(=next) => NativeDigest(stream: next),
+      Err(error) => FailedDigest(error: error),
+    },
+    PortableDigestState(digest) => PortableDigestState(
+      digest: absorbPortable(digest: digest, chunk: chunk),
+    ),
+    PortableHmacState(inner, outer) => PortableHmacState(
+      inner: absorbPortable(digest: inner, chunk: chunk),
+      outer: outer,
+    ),
+    FailedDigest(error) => FailedDigest(error: error),
+  }
+}
+
+function finishDigestState(state: =DigestState): Result<Bytes, CryptoError> {
+  return match state {
+    NativeDigest(=stream) => rawDigestFinish(stream: stream),
+    PortableDigestState(digest) => Ok(portableWordsBytes(words: finishPortable(digest: digest))),
+    PortableHmacState(inner, outer) => Ok(portableHmacBytes(inner: inner, outer: outer)),
+    FailedDigest(error) => Err(error),
+  }
+}
+
+function abortDigestState(state: =DigestState): void {
+  return match state {
+    NativeDigest(=stream) => rawDigestAbort(stream: stream),
+    PortableDigestState(_) => void,
+    PortableHmacState(_, _) => void,
+    FailedDigest(_) => void,
+  }
+}
+
+/// Incremental AES-256-GCM encryption through OpenSSL libcrypto 3. The
+/// running plaintext total is limited to 2^36 - 32 bytes per nonce (NIST SP
+/// 800-38D) and each chunk to 64 MiB. Native hosts only: on the web target
+/// and without libcrypto, `aes256GcmSealStart` returns a CryptoError.
+///
+/// A linear sealer ends in exactly one `aes256GcmSealFinish`,
+/// `aes256GcmSealAbort`, or failed update.
+export type =Aes256GcmSealer = Aes256GcmSealer(private stream: =GcmStream)
+
+/// A failed step has already released the sealer.
+export type =Aes256GcmSealStep =
+  | Aes256GcmSealedChunk(sealer: =Aes256GcmSealer, ciphertext: Bytes)
+  | Aes256GcmSealFailed(error: CryptoError)
+
+/// Incremental AES-256-GCM decryption; see `Aes256GcmSealer` for bounds.
+///
+/// Plaintext chunks are released before the tag has been checked. Callers
+/// must not act on, store, or forward any chunk as authentic until
+/// `aes256GcmOpenFinish` returns `Ok`; on `Err`, discard every chunk.
+export type =Aes256GcmOpener = Aes256GcmOpener(private stream: =GcmStream)
+
+/// A failed step has already released the opener.
+export type =Aes256GcmOpenStep =
+  | Aes256GcmOpenedChunk(opener: =Aes256GcmOpener, plaintext: Bytes)
+  | Aes256GcmOpenFailed(error: CryptoError)
+
+/// Begin sealing. All associated data (at most 64 MiB) is authenticated here.
+export function aes256GcmSealStart(
+  key: Aes256GcmKey,
+  nonce: GcmNonce,
+  associatedData: Bytes,
+): Result<=Aes256GcmSealer, CryptoError> {
+  let Aes256GcmKey(keyBytes) = key
+  let GcmNonce(nonceBytes) = nonce
+  return match rawGcmStart(
+    decrypting: false,
+    key: keyBytes,
+    nonce: nonceBytes,
+    associatedData: associatedData,
+  ) {
+    Ok(=stream) => Ok(Aes256GcmSealer(stream: stream)),
+    Err(error) => Err(error),
+  }
+}
+
+/// Encrypt one chunk of at most 64 MiB; the ciphertext has the same length.
+export function aes256GcmSealUpdate(
+  sealer: =Aes256GcmSealer,
+  chunk: Bytes,
+): =Aes256GcmSealStep {
+  let Aes256GcmSealer(=stream) = sealer
+  return match rawGcmUpdate(stream: stream, chunk: chunk) {
+    NativeGcmChunk(=next, output) => Aes256GcmSealedChunk(
+      sealer: Aes256GcmSealer(stream: next),
+      ciphertext: output,
+    ),
+    NativeGcmFailed(error) => Aes256GcmSealFailed(error: error),
+  }
+}
+
+/// Complete sealing and return the 16-byte authentication tag. The sealed
+/// form `ciphertext chunks || tag` is what `aes256GcmOpenSync` accepts.
+export function aes256GcmSealFinish(sealer: =Aes256GcmSealer): Result<Bytes, CryptoError> {
+  let Aes256GcmSealer(=stream) = sealer
+  return rawGcmSealFinish(stream: stream)
+}
+
+export function aes256GcmSealAbort(sealer: =Aes256GcmSealer): void {
+  let Aes256GcmSealer(=stream) = sealer
+  return rawGcmAbort(stream: stream)
+}
+
+/// Begin opening. All associated data (at most 64 MiB) is authenticated here.
+export function aes256GcmOpenStart(
+  key: Aes256GcmKey,
+  nonce: GcmNonce,
+  associatedData: Bytes,
+): Result<=Aes256GcmOpener, CryptoError> {
+  let Aes256GcmKey(keyBytes) = key
+  let GcmNonce(nonceBytes) = nonce
+  return match rawGcmStart(
+    decrypting: true,
+    key: keyBytes,
+    nonce: nonceBytes,
+    associatedData: associatedData,
+  ) {
+    Ok(=stream) => Ok(Aes256GcmOpener(stream: stream)),
+    Err(error) => Err(error),
+  }
+}
+
+/// Decrypt one ciphertext chunk of at most 64 MiB. The returned plaintext is
+/// UNAUTHENTICATED until `aes256GcmOpenFinish` succeeds.
+export function aes256GcmOpenUpdate(
+  opener: =Aes256GcmOpener,
+  chunk: Bytes,
+): =Aes256GcmOpenStep {
+  let Aes256GcmOpener(=stream) = opener
+  return match rawGcmUpdate(stream: stream, chunk: chunk) {
+    NativeGcmChunk(=next, output) => Aes256GcmOpenedChunk(
+      opener: Aes256GcmOpener(stream: next),
+      plaintext: output,
+    ),
+    NativeGcmFailed(error) => Aes256GcmOpenFailed(error: error),
+  }
+}
+
+/// Verify the exact 16-byte tag and release the opener. `Ok` carries any
+/// final plaintext (always empty for GCM) and authenticates every chunk;
+/// `Err` means the ciphertext, associated data, nonce, key, or tag was wrong.
+export function aes256GcmOpenFinish(
+  opener: =Aes256GcmOpener,
+  tag: Bytes,
+): Result<Bytes, CryptoError> {
+  let Aes256GcmOpener(=stream) = opener
+  return rawGcmOpenFinish(stream: stream, tag: tag)
+}
+
+export function aes256GcmOpenAbort(opener: =Aes256GcmOpener): void {
+  let Aes256GcmOpener(=stream) = opener
+  return rawGcmAbort(stream: stream)
 }
 
 /// PBKDF2-HMAC-SHA-256. The host boundary enforces 1…1,000,000 iterations and
@@ -2086,3 +2437,406 @@ function reverseBytes(of: List<Bytes>, acc: List<Bytes>): List<Bytes> {
   }
 }
 
+// Portable streaming kernels. Unlike the one-shot kernels above, these use
+// only Uno values (a 16-word message window instead of host word storage), so
+// they serve both the web target and POSIX hosts without libcrypto.
+
+type PortableWords =
+  | Sha1Words(state: Sha1State)
+  | Sha256Words(state: Sha256State)
+
+// `pending` holds fewer than 64 bytes; `processed` counts compressed bytes.
+type PortableDigest = PortableDigest(
+  words: PortableWords,
+  pending: Bytes,
+  processed: Int,
+)
+
+type MessageWindow = MessageWindow(
+  w0: U32, w1: U32, w2: U32, w3: U32, w4: U32, w5: U32, w6: U32, w7: U32,
+  w8: U32, w9: U32, w10: U32, w11: U32, w12: U32, w13: U32, w14: U32, w15: U32,
+)
+
+let digestPadding: Bytes = bytes.fromIntList(of: [
+  128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+])
+
+function portableHmacStart(key: Bytes): =DigestState {
+  let blockKey = if (bytes.length(of: key) > 64) {
+    produce portableWordsBytes(words: finishPortable(digest: absorbPortable(
+      digest: PortableDigest(
+        words: Sha256Words(state: sha256InitialState),
+        pending: bytes.empty,
+        processed: 0,
+      ),
+      chunk: key,
+    )))
+  } else {
+    produce key
+  }
+  return PortableHmacState(
+    inner: PortableDigest(
+      words: Sha256Words(state: sha256Compress(
+        state: sha256InitialState,
+        input: hmacPadBlock(key: blockKey, pad: 0x36, at: 63, acc: []),
+        at: 0,
+      )),
+      pending: bytes.empty,
+      processed: 64,
+    ),
+    outer: sha256Compress(
+      state: sha256InitialState,
+      input: hmacPadBlock(key: blockKey, pad: 0x5c, at: 63, acc: []),
+      at: 0,
+    ),
+  )
+}
+
+function hmacPadBlock(key: Bytes, pad: Int, at: Int, acc: List<Int>): Bytes {
+  if (at < 0) {
+    return bytes.fromIntList(of: acc)
+  }
+  let keyByte = if (at < bytes.length(of: key)) {
+    produce byteAt(input: key, at: at)
+  } else {
+    produce 0
+  }
+  return hmacPadBlock(
+    key: key,
+    pad: pad,
+    at: exactSub(left: at, right: 1),
+    acc: list.prepend(item: xorWordByte(left: keyByte, right: pad), onto: acc),
+  )
+}
+
+function portableHmacBytes(inner: PortableDigest, outer: Sha256State): Bytes {
+  let innerDigest = portableWordsBytes(words: finishPortable(digest: inner))
+  return portableWordsBytes(words: finishPortable(digest: absorbPortable(
+    digest: PortableDigest(
+      words: Sha256Words(state: outer),
+      pending: bytes.empty,
+      processed: 64,
+    ),
+    chunk: innerDigest,
+  )))
+}
+
+function absorbPortable(digest: PortableDigest, chunk: Bytes): PortableDigest {
+  let PortableDigest(words, pending, processed) = digest
+  let pendingLength = bytes.length(of: pending)
+  let chunkLength = bytes.length(of: chunk)
+  let needed = exactSub(left: 64, right: pendingLength)
+  if (chunkLength < needed) {
+    return PortableDigest(
+      words: words,
+      pending: bytes.concat(left: pending, right: chunk),
+      processed: processed,
+    )
+  }
+  let start = if (pendingLength == 0) {
+    produce 0
+  } else {
+    produce needed
+  }
+  let afterPending = if (pendingLength == 0) {
+    produce words
+  } else {
+    produce compressPortableBlock(
+      words: words,
+      input: bytes.concat(left: pending, right: bytes.slice(of: chunk, from: 0, to: needed)),
+      at: 0,
+    )
+  }
+  let fullEnd = exactAdd(
+    left: start,
+    right: exactMul(
+      left: quotient(value: exactSub(left: chunkLength, right: start), divisor: 64),
+      right: 64,
+    ),
+  )
+  return PortableDigest(
+    words: compressPortableBlocks(words: afterPending, input: chunk, at: start, end: fullEnd),
+    pending: bytes.slice(of: chunk, from: fullEnd, to: chunkLength),
+    processed: exactAdd(left: exactAdd(left: processed, right: pendingLength), right: fullEnd),
+  )
+}
+
+// FIPS 180-4 section 5.1.1: 0x80, zeros to 56 mod 64, then the 64-bit
+// big-endian message bit length.
+function finishPortable(digest: PortableDigest): PortableWords {
+  let PortableDigest(words, pending, processed) = digest
+  let pendingLength = bytes.length(of: pending)
+  let paddingLength = if (pendingLength < 56) {
+    produce exactSub(left: 56, right: pendingLength)
+  } else {
+    produce exactSub(left: 120, right: pendingLength)
+  }
+  let bitLength = exactMul(left: exactAdd(left: processed, right: pendingLength), right: 8)
+  let tail = bytes.concat(
+    left: bytes.concat(
+      left: pending,
+      right: bytes.slice(of: digestPadding, from: 0, to: paddingLength),
+    ),
+    right: bytes.fromIntList(of: [
+      integerByte(value: bitLength, fromRight: 7), integerByte(value: bitLength, fromRight: 6),
+      integerByte(value: bitLength, fromRight: 5), integerByte(value: bitLength, fromRight: 4),
+      integerByte(value: bitLength, fromRight: 3), integerByte(value: bitLength, fromRight: 2),
+      integerByte(value: bitLength, fromRight: 1), integerByte(value: bitLength, fromRight: 0),
+    ]),
+  )
+  return compressPortableBlocks(
+    words: words,
+    input: tail,
+    at: 0,
+    end: bytes.length(of: tail),
+  )
+}
+
+function portableWordsBytes(words: PortableWords): Bytes {
+  return match words {
+    Sha1Words(state) => sha1Bytes(state: state),
+    Sha256Words(state) => sha256Bytes(state: state),
+  }
+}
+
+function compressPortableBlocks(
+  words: PortableWords,
+  input: Bytes,
+  at: Int,
+  end: Int,
+): PortableWords {
+  if (at >= end) {
+    return words
+  }
+  return compressPortableBlocks(
+    words: compressPortableBlock(words: words, input: input, at: at),
+    input: input,
+    at: exactAdd(left: at, right: 64),
+    end: end,
+  )
+}
+
+function compressPortableBlock(words: PortableWords, input: Bytes, at: Int): PortableWords {
+  return match words {
+    Sha1Words(state) => Sha1Words(state: sha1Compress(state: state, input: input, at: at)),
+    Sha256Words(state) => Sha256Words(state: sha256Compress(state: state, input: input, at: at)),
+  }
+}
+
+function loadMessageWindow(input: Bytes, at: Int): MessageWindow {
+  return MessageWindow(
+    w0: blockWord(input: input, at: at, word: 0),
+    w1: blockWord(input: input, at: at, word: 1),
+    w2: blockWord(input: input, at: at, word: 2),
+    w3: blockWord(input: input, at: at, word: 3),
+    w4: blockWord(input: input, at: at, word: 4),
+    w5: blockWord(input: input, at: at, word: 5),
+    w6: blockWord(input: input, at: at, word: 6),
+    w7: blockWord(input: input, at: at, word: 7),
+    w8: blockWord(input: input, at: at, word: 8),
+    w9: blockWord(input: input, at: at, word: 9),
+    w10: blockWord(input: input, at: at, word: 10),
+    w11: blockWord(input: input, at: at, word: 11),
+    w12: blockWord(input: input, at: at, word: 12),
+    w13: blockWord(input: input, at: at, word: 13),
+    w14: blockWord(input: input, at: at, word: 14),
+    w15: blockWord(input: input, at: at, word: 15),
+  )
+}
+
+function blockWord(input: Bytes, at: Int, word: Int): U32 {
+  let first = exactAdd(left: at, right: exactMul(left: word, right: 4))
+  return wordFromBytes(
+    first: byteAt(input: input, at: first),
+    second: byteAt(input: input, at: exactAdd(left: first, right: 1)),
+    third: byteAt(input: input, at: exactAdd(left: first, right: 2)),
+    fourth: byteAt(input: input, at: exactAdd(left: first, right: 3)),
+  )
+}
+
+// Slide the 16-word schedule window by one, appending the next word.
+function shiftWindow(window: MessageWindow, incoming: U32): MessageWindow {
+  return MessageWindow(
+    w0: window.w1, w1: window.w2, w2: window.w3, w3: window.w4,
+    w4: window.w5, w5: window.w6, w6: window.w7, w7: window.w8,
+    w8: window.w9, w9: window.w10, w10: window.w11, w11: window.w12,
+    w12: window.w13, w13: window.w14, w14: window.w15, w15: incoming,
+  )
+}
+
+function sha256Compress(state: Sha256State, input: Bytes, at: Int): Sha256State {
+  let worked = sha256WindowRounds(
+    working: state,
+    window: loadMessageWindow(input: input, at: at),
+    round: 0,
+  )
+  return Sha256State(
+    a: addWrap(left: state.a, right: worked.a),
+    b: addWrap(left: state.b, right: worked.b),
+    c: addWrap(left: state.c, right: worked.c),
+    d: addWrap(left: state.d, right: worked.d),
+    e: addWrap(left: state.e, right: worked.e),
+    f: addWrap(left: state.f, right: worked.f),
+    g: addWrap(left: state.g, right: worked.g),
+    h: addWrap(left: state.h, right: worked.h),
+  )
+}
+
+function sha256WindowRounds(
+  working: Sha256State,
+  window: MessageWindow,
+  round: Int,
+): Sha256State {
+  if (round == 64) {
+    return working
+  }
+  let a = working.a
+  let e = working.e
+  let sum1 = xorWord(
+    left: xorWord(
+      left: u32.rotateRight(of: e, by: 6),
+      right: u32.rotateRight(of: e, by: 11),
+    ),
+    right: u32.rotateRight(of: e, by: 25),
+  )
+  let choice = xorWord(
+    left: and(left: e, right: working.f),
+    right: and(left: not(of: e), right: working.g),
+  )
+  let temp1 = addWrap(
+    left: addWrap(
+      left: addWrap(
+        left: addWrap(left: working.h, right: sum1),
+        right: choice,
+      ),
+      right: wordFromInt(value: sha256Constant(round: round)),
+    ),
+    right: window.w0,
+  )
+  let sum0 = xorWord(
+    left: xorWord(
+      left: u32.rotateRight(of: a, by: 2),
+      right: u32.rotateRight(of: a, by: 13),
+    ),
+    right: u32.rotateRight(of: a, by: 22),
+  )
+  let majority = xorWord(
+    left: xorWord(
+      left: and(left: a, right: working.b),
+      right: and(left: a, right: working.c),
+    ),
+    right: and(left: working.b, right: working.c),
+  )
+  let sigma0 = xorWord(
+    left: xorWord(
+      left: u32.rotateRight(of: window.w1, by: 7),
+      right: u32.rotateRight(of: window.w1, by: 18),
+    ),
+    right: u32.logicalShiftRight(of: window.w1, by: 3),
+  )
+  let sigma1 = xorWord(
+    left: xorWord(
+      left: u32.rotateRight(of: window.w14, by: 17),
+      right: u32.rotateRight(of: window.w14, by: 19),
+    ),
+    right: u32.logicalShiftRight(of: window.w14, by: 10),
+  )
+  let incoming = addWrap(
+    left: addWrap(left: addWrap(left: window.w0, right: sigma0), right: window.w9),
+    right: sigma1,
+  )
+  return sha256WindowRounds(
+    working: Sha256State(
+      a: addWrap(left: temp1, right: addWrap(left: sum0, right: majority)),
+      b: a,
+      c: working.b,
+      d: working.c,
+      e: addWrap(left: working.d, right: temp1),
+      f: e,
+      g: working.f,
+      h: working.g,
+    ),
+    window: shiftWindow(window: window, incoming: incoming),
+    round: exactAdd(left: round, right: 1),
+  )
+}
+
+function sha1Compress(state: Sha1State, input: Bytes, at: Int): Sha1State {
+  let worked = sha1WindowRounds(
+    working: state,
+    window: loadMessageWindow(input: input, at: at),
+    round: 0,
+  )
+  return Sha1State(
+    a: addWrap(left: state.a, right: worked.a),
+    b: addWrap(left: state.b, right: worked.b),
+    c: addWrap(left: state.c, right: worked.c),
+    d: addWrap(left: state.d, right: worked.d),
+    e: addWrap(left: state.e, right: worked.e),
+  )
+}
+
+function sha1WindowRounds(
+  working: Sha1State,
+  window: MessageWindow,
+  round: Int,
+): Sha1State {
+  if (round == 80) {
+    return working
+  }
+  let b = working.b
+  let c = working.c
+  let d = working.d
+  let mixed = if (round < 20) {
+    produce xorWord(left: and(left: b, right: c), right: and(left: not(of: b), right: d))
+  } else if (round < 40) {
+    produce xorWord(left: xorWord(left: b, right: c), right: d)
+  } else if (round < 60) {
+    produce xorWord(
+      left: xorWord(left: and(left: b, right: c), right: and(left: b, right: d)),
+      right: and(left: c, right: d),
+    )
+  } else {
+    produce xorWord(left: xorWord(left: b, right: c), right: d)
+  }
+  let constant = if (round < 20) {
+    produce 0x5a827999
+  } else if (round < 40) {
+    produce 0x6ed9eba1
+  } else if (round < 60) {
+    produce 0x8f1bbcdc
+  } else {
+    produce 0xca62c1d6
+  }
+  let temp = addWrap(
+    left: addWrap(
+      left: addWrap(
+        left: addWrap(left: u32.rotateLeft(of: working.a, by: 5), right: mixed),
+        right: working.e,
+      ),
+      right: wordFromInt(value: constant),
+    ),
+    right: window.w0,
+  )
+  let incoming = u32.rotateLeft(
+    of: xorWord(
+      left: xorWord(left: window.w13, right: window.w8),
+      right: xorWord(left: window.w2, right: window.w0),
+    ),
+    by: 1,
+  )
+  return sha1WindowRounds(
+    working: Sha1State(
+      a: temp,
+      b: working.a,
+      c: u32.rotateLeft(of: b, by: 30),
+      d: c,
+      e: d,
+    ),
+    window: shiftWindow(window: window, incoming: incoming),
+    round: exactAdd(left: round, right: 1),
+  )
+}
