@@ -302,8 +302,8 @@ export function listen(
 
 /// `listen` with SO_REUSEPORT set before bind, so several processes (one per
 /// core) can each listen on the same address. Linux balances new connections
-/// across them; every cooperating listener must opt in. Hosts without
-/// SO_REUSEPORT return ListenFailed.
+/// across them; every cooperating listener must opt in. Kernels rejecting
+/// `SO_REUSEPORT` at runtime return `ListenFailed`.
 export function listenSharedPort(
   reactor: =Reactor,
   address: BindAddress,

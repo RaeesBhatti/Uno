@@ -925,8 +925,10 @@ function validateAndNormalizeName(name: String): Result<String, HttpError> {
   }
 }
 
-// The validators scan UTF-8 bytes: every forbidden character is ASCII, and
-// ASCII bytes never occur inside a multi-byte UTF-8 sequence.
+// The validators scan UTF-8 bytes. A field name is an RFC 9110 token, so
+// every byte must be a tchar; CTLs, separators and non-ASCII are rejected.
+// The value checks look only for ASCII bytes, which never occur inside a
+// multi-byte UTF-8 sequence.
 function validateName(text: String): Result<void, HttpError> {
   return validateNameBytes(value: bytes.fromUtf8(of: text), at: 0)
 }
@@ -936,14 +938,19 @@ function validateNameBytes(value: Bytes, at: Int): Result<void, HttpError> {
     return Ok(void)
   }
   let byte = try readByte(buffer: value, at: at)
-  // ( ) < > @ , ; : \ " / [ ] ? = { } SP HTAB
-  if (byte == 40 || byte == 41 || byte == 60 || byte == 62 || byte == 64
-    || byte == 44 || byte == 59 || byte == 58 || byte == 92 || byte == 34
-    || byte == 47 || byte == 91 || byte == 93 || byte == 63 || byte == 61
-    || byte == 123 || byte == 125 || byte == 32 || byte == 9) {
-    return Err(HttpError(message: "HTTP header name contains a separator"))
+  return match tokenByte(byte: byte) {
+    None => Err(HttpError(message: "HTTP header name contains a non-token character")),
+    Some(_) => validateNameBytes(value: value, at: try checkedAdd(left: at, right: 1)),
   }
-  return validateNameBytes(value: value, at: try checkedAdd(left: at, right: 1))
+}
+
+/// Some(byte) for RFC 9110 tchar: ! # $ % & ' * + - . ^ _ ` | ~ DIGIT ALPHA
+function tokenByte(byte: Int): Option<Int> {
+  return (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+    || (byte >= 48 && byte <= 57)
+    || byte == 33 || byte == 35 || byte == 36 || byte == 37 || byte == 38
+    || byte == 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46
+    || byte == 94 || byte == 95 || byte == 96 || byte == 124 || byte == 126 ? Some(byte) : None
 }
 
 function validateHeaderValue(value: String): Result<void, HttpError> {

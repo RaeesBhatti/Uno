@@ -313,7 +313,7 @@ export function open(
 }
 
 /// `open` over `net.listenSharedPort`: each worker process opens its own
-/// Server on the same address and the host spreads connections across them.
+/// Server on the same address, and Linux spreads connections across them.
 export function openSharedPort(
   reactor: =Reactor,
   address: BindAddress,
@@ -345,7 +345,8 @@ export function create(
   return created(capacity: capacity, address: address, backlog: backlog, sharing: Exclusive)
 }
 
-/// `create` over `openSharedPort`.
+/// `create` over `openSharedPort`; Linux spreads connections across the
+/// cooperating Servers.
 export function createSharedPort(
   capacity: Capacity,
   address: BindAddress,
