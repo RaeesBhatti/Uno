@@ -10,8 +10,7 @@
 // stringified for property lookup (JS object keys are strings).
 // Heterogeneous field *values*: `has` ok; `get` / index require one value type
 // (otherwise use `uno:dict`).
-
-extern "./record_shim.mjs" {
+extern "rt:uno/record" {
   function has as rawHas<R, K>(record: R, key: K): Bool
   function get as rawGet<R, V, K>(record: R, key: K): Option<V>
 }
