@@ -3862,17 +3862,19 @@ function emitPosixExternFunction(
       allDecls: allDecls,
       preflight: preflight,
       returnType: returnType,
+      callKind: callKind,
       call: call,
       failure: failure,
     ),
     None => if (returnType == "void") {
+    let callStmt = emitExternStrictCall(callKind: callKind, statement: "  " + call + ";\n")
     produce if (match successType {
       TENamed(name: "Never", args: [], linear: _) => true,
       _ => false,
     }) {
-      produce "  " + call + ";\n  __builtin_unreachable();\n"
+      produce callStmt + "  __builtin_unreachable();\n"
     } else {
-      produce "  " + call + ";\n  return uno_v_unit();\n"
+      produce callStmt + "  return uno_v_unit();\n"
     }
   } else if (usesResult == Yes) {
     let snapshot = if (externCFailureIsPresent(failure: failure) == Yes) {
@@ -3886,15 +3888,32 @@ function emitPosixExternFunction(
     } else {
       produce ""
     }
-    produce preflight + "  " + returnType + " uno_result = " + call + ";\n"
+    produce preflight + emitExternStrictCall(
+        callKind: callKind,
+        statement: "  " + returnType + " uno_result = " + call + ";\n",
+      )
       + snapshot + failed + "  return uno_v_ok(" + converted + ");\n"
   } else {
-    produce preflight + "  " + returnType + " uno_result = " + call + ";\n"
+    produce preflight + emitExternStrictCall(
+        callKind: callKind,
+        statement: "  " + returnType + " uno_result = " + call + ";\n",
+      )
       + "  return " + converted + ";\n"
     },
   }
   return assertion + returnAssertion + failureAssertion + "UnoVal " + host + "(" + wrapperParams
     + ") {\n" + macroLocals + body + "}\n"
+}
+
+function emitExternStrictCall(callKind: ExternCCallKind, statement: String): String {
+  return match callKind {
+    ExternCMacroFunction => statement,
+    ExternCFixedFunction | ExternCVariadicFunction =>
+      "#pragma clang diagnostic push\n"
+      + "#pragma clang diagnostic error \"-Wconversion\"\n"
+      + statement
+      + "#pragma clang diagnostic pop\n",
+  }
 }
 
 function externMacroExpressionAssertion(
@@ -4205,6 +4224,7 @@ function emitExternPodBody(
   allDecls: List<Decl>,
   preflight: String,
   returnType: String,
+  callKind: ExternCCallKind,
   call: String,
   failure: ExternCFailure,
 ): String {
@@ -4218,7 +4238,10 @@ function emitExternPodBody(
       produce preflight
         + "  " + pod.cType + " uno_output;\n"
         + "  memset(&uno_output, 0, sizeof(uno_output));\n"
-        + "  " + returnType + " uno_result = " + call + ";\n"
+        + emitExternStrictCall(
+          callKind: callKind,
+          statement: "  " + returnType + " uno_result = " + call + ";\n",
+        )
         // errno belongs to the host call. It must be captured before even a
         // successful output member is inspected or converted.
         + "  int uno_saved_errno = errno;\n"
@@ -4770,6 +4793,7 @@ function runtimeCoreDefinitions(seed: Int): String {
       + "@.str.main.err = private unnamed_addr constant [24 x i8] c\"uno main returned Err: \\00\"\n"
       + "@.str.main.newline = private unnamed_addr constant [1 x i8] c\"\\0A\"\n"
       + "@.str.u32.shift = private unnamed_addr constant [28 x i8] c\"U32 shift must be in 0...31\\00\"\n"
+      + "@.str.extern.atbytes = private unnamed_addr constant [42 x i8] c\"POSIX extern atBytes offset out of bounds\\00\"\n"
       + "declare i64 @write(i32, ptr, i64)\n"
       + "declare i32 @llvm.fshl.i32(i32, i32, i32)\n"
       + "declare i32 @llvm.fshr.i32(i32, i32, i32)\n\n"
@@ -4784,6 +4808,7 @@ function runtimeCoreDefinitions(seed: Int): String {
       + "define %UnoVal @uno_v_float_bits(i64 %payload) {\nentry:\n  %tagged = insertvalue %UnoVal zeroinitializer, i64 12, 0\n  %result = insertvalue %UnoVal %tagged, i64 %payload, 1\n  ret %UnoVal %result\n}\n\n"
       + "define i64 @uno_as_int(%UnoVal %value) {\nentry:\n  %tag = extractvalue %UnoVal %value, 0\n  %payload = extractvalue %UnoVal %value, 1\n  %integer = icmp eq i64 %tag, 1\n  %boolean = icmp eq i64 %tag, 2\n  %scalar = or i1 %integer, %boolean\n  %result = select i1 %scalar, i64 %payload, i64 0\n  ret i64 %result\n}\n\n"
       + "define i64 @uno_extern_borrow_address(%UnoVal %owner) {\nentry:\n  %tag = extractvalue %UnoVal %owner, 0\n  %raw = icmp eq i64 %tag, 1\n  br i1 %raw, label %opaque, label %bytes\nopaque:\n  %opaque_address = extractvalue %UnoVal %owner, 1\n  br label %done\nbytes:\n  %byte_pointer = call ptr @uno_as_bytes(%UnoVal %owner)\n  %byte_address = ptrtoint ptr %byte_pointer to i64\n  br label %done\ndone:\n  %address = phi i64 [ %opaque_address, %opaque ], [ %byte_address, %bytes ]\n  ret i64 %address\n}\n\n"
+      + "define i64 @uno_extern_borrow_address_at(%UnoVal %owner, i64 %offset) {\nentry:\n  %negative = icmp slt i64 %offset, 0\n  br i1 %negative, label %failed, label %check_kind\ncheck_kind:\n  %tag = extractvalue %UnoVal %owner, 0\n  %raw = icmp eq i64 %tag, 1\n  br i1 %raw, label %opaque, label %bytes\nopaque:\n  %opaque_address = extractvalue %UnoVal %owner, 1\n  %opaque_advanced = add i64 %opaque_address, %offset\n  ret i64 %opaque_advanced\nbytes:\n  %length = call i64 @uno_string_len(%UnoVal %owner)\n  %beyond = icmp ugt i64 %offset, %length\n  br i1 %beyond, label %failed, label %bytes_ok\nbytes_ok:\n  %byte_pointer = call ptr @uno_as_bytes(%UnoVal %owner)\n  %byte_address = ptrtoint ptr %byte_pointer to i64\n  %byte_advanced = add i64 %byte_address, %offset\n  ret i64 %byte_advanced\nfailed:\n  call void @uno_panic(ptr @.str.extern.atbytes)\n  unreachable\n}\n\n"
       + "define i1 @uno_as_bool(%UnoVal %value) {\nentry:\n  %tag = extractvalue %UnoVal %value, 0\n  %payload = extractvalue %UnoVal %value, 1\n  %integer = icmp eq i64 %tag, 1\n  %boolean = icmp eq i64 %tag, 2\n  %scalar = or i1 %integer, %boolean\n  %nonzero = icmp ne i64 %payload, 0\n  %unit = icmp eq i64 %tag, 0\n  %none = icmp eq i64 %tag, 4\n  %falseish = or i1 %unit, %none\n  %object = xor i1 %falseish, true\n  %result = select i1 %scalar, i1 %nonzero, i1 %object\n  ret i1 %result\n}\n\n"
       + "define double @uno_as_float(%UnoVal %value) {\nentry:\n  %tag = extractvalue %UnoVal %value, 0\n  %payload = extractvalue %UnoVal %value, 1\n  switch i64 %tag, label %zero [\n    i64 12, label %floating\n    i64 1, label %integer\n  ]\nfloating:\n  %float_value = bitcast i64 %payload to double\n  br label %done\ninteger:\n  %int_value = sitofp i64 %payload to double\n  br label %done\nzero:\n  br label %done\ndone:\n  %result = phi double [ %float_value, %floating ], [ %int_value, %integer ], [ 0.000000e+00, %zero ]\n  ret double %result\n}\n\n"
       + "define i1 @uno_main_write_all(ptr %bytes, i64 %length) {\nentry:\n  br label %loop\nloop:\n  %offset = phi i64 [ 0, %entry ], [ %next, %written ]\n  %done = icmp eq i64 %offset, %length\n  br i1 %done, label %complete, label %write\nwrite:\n  %address = getelementptr i8, ptr %bytes, i64 %offset\n  %remaining = sub nuw i64 %length, %offset\n  %count = call i64 @write(i32 2, ptr %address, i64 %remaining)\n  %positive = icmp sgt i64 %count, 0\n  br i1 %positive, label %written, label %failed\nwritten:\n  %next = add nuw i64 %offset, %count\n  br label %loop\ncomplete:\n  ret i1 true\nfailed:\n  ret i1 false\n}\n\n"
@@ -14054,16 +14079,15 @@ function emitExprNode(
       let LlvmER(=ownerSt, ownerVal) = emitExpr(e: storage, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
       let LlvmER(=distanceSt, distanceVal) = emitExpr(e: offset, prefix: prefix, aliases: aliases, st: ownerSt, position: ValuePosition)
       let EmitSt(=st4Code, st4Meta) = distanceSt
-      let address = reservedTemp(meta: st4Meta, offset: 0)
-      let byteOffset = reservedTemp(meta: st4Meta, offset: 1)
-      let advanced = reservedTemp(meta: st4Meta, offset: 2)
-      let value = reservedTemp(meta: st4Meta, offset: 3)
-      let =st4 = reserveTemps(code: st4Code, meta: st4Meta, count: 4)
+      let byteOffset = reservedTemp(meta: st4Meta, offset: 0)
+      let advanced = reservedTemp(meta: st4Meta, offset: 1)
+      let value = reservedTemp(meta: st4Meta, offset: 2)
+      let =st4 = reserveTemps(code: st4Code, meta: st4Meta, count: 3)
       let =emitted = appendCode(
         st: st4,
-        line: "  " + address + " = call i64 @uno_extern_borrow_address(%UnoVal " + ownerVal + ")\n"
-          + "  " + byteOffset + " = call i64 @uno_as_int(%UnoVal " + distanceVal + ")\n"
-          + "  " + advanced + " = add i64 " + address + ", " + byteOffset + "\n"
+        line: "  " + byteOffset + " = call i64 @uno_as_int(%UnoVal " + distanceVal + ")\n"
+          + "  " + advanced + " = call i64 @uno_extern_borrow_address_at(%UnoVal "
+          + ownerVal + ", i64 " + byteOffset + ")\n"
           + "  " + value + " = call %UnoVal @uno_v_int(i64 " + advanced + ")\n",
       )
       produce LlvmER(
