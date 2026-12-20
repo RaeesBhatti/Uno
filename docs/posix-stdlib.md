@@ -13,28 +13,38 @@ ABI path and foreign name, never by a coincidental local function name.
 - `posix:path` provides validated opaque `Path` values, joining, display, and
   the current working directory.
 - `posix:fs` provides linear read/write capabilities, bounded streaming and
-  whole-file reads, strict UTF-8 text decoding, and explicit path presence.
+  whole-file reads, reusable-buffer `readInto`/`writeBuffer`, vectored `writev`
+  (`writeChunks`), zero-copy `sendFile` (Linux `sendfile64`), strict UTF-8 text
+  decoding, and explicit path presence.
 - `posix:stream` provides generic linear byte streams, pipes, explicit
-  duplication, incremental nonblocking I/O, close, and bounded readiness waits.
+  duplication, incremental nonblocking I/O, reusable-buffer `readInto`,
+  vectored `writeChunks`, close, and bounded readiness waits.
+- `posix:io_buffer` and `posix:io_stream` provide zero-initialized reusable
+  linear scratch buffers (`=IoBuffer`) and composable `=ByteSource`/`=ByteSink`
+  streaming pipelines (`copy`, `foldChunks`, `collect`, `take`, `limitSource`,
+  `unread`) across files, streams, TLS sessions, and in-memory bytes.
 - `posix:process` provides validated commands and environments, shell-free
   spawning, managed child ownership, interactive pipes, exact cwd/environment,
   deadlock-free bounded execution, process-group signaling, wait/reap, exit,
   and abort.
 - `posix:clock` provides wall/monotonic milliseconds and bounded sleep.
 - `posix:random` provides bounded operating-system CSPRNG output.
-- `posix:gzip` produces complete RFC 1952 gzip members using runtime-loaded
-  system zlib. `level(value:)` validates the abstract `GzipLevel` (1–9), and
-  `compress(bytes:, level:)` requires that explicit level. There is no default
-  compression level or decompressor.
+- `posix:gzip`, `posix:zstd`, and `posix:brotli` provide one-shot and linear
+  streaming compression and bounded decompression (`maximumOutputBytes`
+  zip-bomb protection) over runtime-loaded system `libz`, `libzstd`, and
+  `libbrotlienc`/`libbrotlidec` with zero link-time dependencies (`posix:gzip`
+  supports RFC 1952 gzip, zlib, and raw deflate formats).
 - `posix:http_client` and `posix:http_server` provide bounded asynchronous TLS
-  requests and streaming server transfers over the shared reactor. Response
-  validation/filtering and wire-head construction remain in Uno; the native
-  worker speaks HTTP/1.1 itself over runtime-loaded OpenSSL 3 `libssl`
-  (plus system zlib for requested response decoding) and owns only TLS,
-  framing and bounded descriptor transfer. `posix:net.listenSharedPort` and
-  `posix:http_server.openSharedPort`/`createSharedPort` opt into `SO_REUSEPORT`
-  so multiple worker processes can bind the same port (Linux spreads incoming
-  connections across them).
+  requests (including pull-based `startStream`/`pollStream`), chunked/SSE
+  streaming server responses, inbound streaming request bodies, RFC 7578
+  streaming `multipart/form-data` parsing (`uno:http`), and streaming relay
+  transfers over the shared reactor. Response validation/filtering and
+  wire-head construction remain in Uno; the native worker speaks HTTP/1.1
+  itself over runtime-loaded OpenSSL 3 `libssl` (plus system zlib for
+  requested response decoding) and owns only TLS, framing and bounded
+  descriptor transfer. `posix:net.listenSharedPort` / `writePair` and
+  `posix:http_server.openSharedPort`/`createSharedPort` add `writev` and
+  `SO_REUSEPORT` multi-worker support (Linux spreads incoming connections).
 - `posix:tls` provides reusable TLS 1.2+/1.3 client and server streams over
   runtime-loaded OpenSSL 3 `libssl` memory BIOs with SAN-only DNS/IP
   verification, `SSL_OP_NO_RENEGOTIATION`, absolute per-operation deadlines,
@@ -50,16 +60,29 @@ ABI path and foreign name, never by a coincidental local function name.
 `uno:bytes` preserves arbitrary bytes including NUL. Contiguous storage,
 slicing, indexed access, substring search (`bytes.indexOf`, bounded
 `memchr`/`memcmp` scanning), and UTF-8 validation are native leaves; balanced
-joining and endian codecs are ordinary Uno.
+joining and endian codecs are ordinary Uno. Additional core pure-Uno modules
+with POSIX + Web parity include `uno:vector` (persistent 16-way indexed
+`Vector<T>`), `uno:byte_builder` (linear bounded `=ByteBuilder`), `uno:u64` /
+`uno:i64` (exact 64-bit bitwise and checked/wrapping arithmetic), `uno:bigint`
+(tail-recursive arbitrary-precision integers), `uno:decimal` (exact base-10
+financial arithmetic with 6 rounding modes), `uno:glob` (linear-time glob
+matching), `uno:regex` (Thompson NFA / PikeVM regex engine), and
+`uno:unicode_norm` (Unicode 17.0 NFC/NFD normalization). `uno:crypto` also
+provides linear streaming SHA-256, SHA-1, HMAC-SHA256 (POSIX OpenSSL 3 +
+portable/Web fallback), and AES-256-GCM (POSIX OpenSSL 3).
 
-`uno:string.toLowerCase(of: String): String` performs locale-independent
-Unicode 17.0 Default Case Conversion, matching ECMAScript `toLowerCase`,
-including unconditional expansions (U+0130 → U+0069 U+0307) and contextual
-Final_Sigma. POSIX uses generated ranges and an ASCII fast path; web delegates
-to the JavaScript engine (which must support Unicode 17.0 for version parity).
-Regenerate the pinned tables with `node tools/unicode/generate-case-tables.mjs`.
-The native runtime gate runs `tests/string-lowercase.mjs` against Node Unicode
-17.0 for every scalar, property boundaries, sigma contexts, and long inputs.
+`uno:string.toLowerCase(of: String): String` and `uno:string.toUpperCase(of: String): String`
+perform locale-independent Unicode 17.0 Default Case Conversion matching
+ECMAScript (with `uno:string` also providing Unicode-aware `trim`, `split`,
+`lines`, `join`, `replace`/`replaceAll`, `indexOf`/`lastIndexOf`,
+`startsWith`/`endsWith`, `padStart`/`padEnd`, `repeat`, `chars`, `codePoints`,
+and `fromCodePoints`). POSIX uses generated ranges/packed tables and an ASCII
+fast path; web delegates to the JavaScript engine (which must support Unicode
+17.0 for version parity). Regenerate the pinned tables with
+`node tools/unicode/generate-case-tables.mjs` and
+`node tools/unicode/generate-norm-tables.mjs`. The native runtime gate runs
+`tests/string-lowercase.mjs` against Node Unicode 17.0 for every scalar,
+property boundaries, sigma contexts, and long inputs.
 
 ## Files and ownership
 
