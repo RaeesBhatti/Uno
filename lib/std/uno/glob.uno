@@ -66,7 +66,13 @@ export function matches(pattern: Glob, text: String): GlobMatch {
 }
 
 /// POSIX path match: `/`-separated segments with `**` globstar segments.
+/// "" matches only patterns without a `/`.
 export function matchesPath(pattern: Glob, path: String): GlobMatch {
+  // The empty path has no `/`, so no pattern with a separator (`/**`,
+  // `**/`, `/`) can match it even though its segments could all be empty.
+  if (path == "" && list.length(of: pattern.segments) != Ok(1)) {
+    return NotMatched
+  }
   return simulate(
     segments: pattern.segments,
     inputs: string.split(of: path, separator: "/"),

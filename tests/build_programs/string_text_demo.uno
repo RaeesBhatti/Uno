@@ -178,6 +178,12 @@ function globChecks(unused: Int): List<Check> {
     Check(name: "path class not slash", actual: globPath(pattern: "a[!x]b", path: "a/b"), expected: "NotMatched"),
     Check(name: "path star empty segment", actual: globPath(pattern: "a/*/c", path: "a//c"), expected: "Matched"),
     Check(name: "path absolute", actual: globPath(pattern: "/etc/*.conf", path: "/etc/app.conf"), expected: "Matched"),
+    Check(name: "path empty vs /**", actual: globPath(pattern: "/**", path: ""), expected: "NotMatched"),
+    Check(name: "path empty vs **/", actual: globPath(pattern: "**/", path: ""), expected: "NotMatched"),
+    Check(name: "path empty vs /", actual: globPath(pattern: "/", path: ""), expected: "NotMatched"),
+    Check(name: "path empty vs **", actual: globPath(pattern: "**", path: ""), expected: "Matched"),
+    Check(name: "path empty vs *", actual: globPath(pattern: "*", path: ""), expected: "Matched"),
+    Check(name: "path slash vs /**", actual: globPath(pattern: "/**", path: "/"), expected: "Matched"),
   ]
   let started = date.nowMs(unused: unused)
   let redos = globMatch(pattern: "a*a*a*a*a*a*a*a*b", text: repeatText(of: "a", count: 100))
@@ -188,7 +194,7 @@ function globChecks(unused: Int): List<Check> {
   let longElapsed = elapsedSince(started: longStarted)
   return list.fold(over: [
     Check(name: "glob ReDoS a*a*...b x100", actual: redos, expected: "NotMatched"),
-    Check(name: "glob ReDoS under 50ms", actual: underFifty(elapsed: elapsed), expected: "yes"),
+    Check(name: "glob ReDoS under 500ms", actual: withinBudget(elapsed: elapsed), expected: "yes"),
     Check(name: "glob ReDoS *a*...*c x2000", actual: longRedos, expected: "NotMatched"),
     Check(name: "glob path ReDoS globstars x100", actual: pathRedos, expected: "NotMatched"),
     Check(name: "glob long ReDoS under 1s", actual: if (longElapsed < 1000) { produce "yes" } else { produce "no" }, expected: "yes"),
@@ -235,6 +241,11 @@ function regexChecks(unused: Int): List<Check> {
     Check(name: "regex split empty matches", actual: split(pattern: "x*", text: "axbc"), expected: "[\"a\", \"b\", \"c\"]"),
     Check(name: "regex split empty text matching", actual: split(pattern: "x*", text: ""), expected: "[]"),
     Check(name: "regex split empty text", actual: split(pattern: "x", text: ""), expected: "[\"\"]"),
+    Check(name: "regex BOM match", actual: findAll(pattern: "(.)", text: "a\u{feff}b"), expected: "[0..1 \"a\" [Some(\"a\")], 1..2 \"\u{feff}\" [Some(\"\u{feff}\")], 2..3 \"b\" [Some(\"b\")]]"),
+    Check(name: "regex BOM run", actual: find(pattern: "\u{feff}+", text: "a\u{feff}\u{feff}b"), expected: "1..3 \"\u{feff}\u{feff}\" []"),
+    Check(name: "regex BOM split", actual: split(pattern: "x", text: "x\u{feff}abc"), expected: "[\"\", \"\u{feff}abc\"]"),
+    Check(name: "regex BOM replace", actual: replace(pattern: "b", text: "\u{feff}ab", with: "-"), expected: "\u{feff}a-"),
+    Check(name: "regex BOM replaceAll", actual: replaceAll(pattern: "x", text: "\u{feff}x\u{feff}", with: "y"), expected: "\u{feff}y\u{feff}"),
     Check(name: "regex big count compiles", actual: regexError(pattern: "\\w{1000}"), expected: "compiled"),
     Check(name: "regex count cap", actual: regexError(pattern: "a{999999999}"), expected: "repetition count above 1000 at index 1"),
     Check(name: "regex count 1001", actual: regexError(pattern: "a{1,1001}"), expected: "repetition count above 1000 at index 1"),
@@ -249,6 +260,14 @@ function regexChecks(unused: Int): List<Check> {
     Check(name: "regex invalid escape", actual: regexError(pattern: "\\q"), expected: "invalid escape \\q at index 0"),
     Check(name: "regex trailing backslash", actual: regexError(pattern: "a\\"), expected: "trailing backslash at index 1"),
     Check(name: "regex named group unsupported", actual: regexError(pattern: "(?<n>a)"), expected: "unsupported group syntax (? at index 0"),
+    Check(name: "regex leading count", actual: regexError(pattern: "{2}"), expected: "repetition operator without operand at index 0"),
+    Check(name: "regex leading inverted count", actual: regexError(pattern: "{2,1}"), expected: "repetition operator without operand at index 0"),
+    Check(name: "regex leading huge count", actual: regexError(pattern: "a|{1001}"), expected: "repetition operator without operand at index 2"),
+    Check(name: "regex leading literal brace", actual: find(pattern: "{,2}", text: "x{,2}"), expected: "1..5 \"{,2}\" []"),
+    Check(name: "regex nested zero-size repeat", actual: regexError(pattern: "(?:(?:(?:a{0}){1000}){1000}){1000}"), expected: "compiled"),
+    Check(name: "regex nested zero-size repeat matches empty", actual: find(pattern: "x(?:(?:(?:a{0}){1000}){1000}){1000}y", text: "xy"), expected: "0..2 \"xy\" []"),
+    Check(name: "regex class ranges within budget", actual: regexError(pattern: separatedClass(count: 128) + "{128}"), expected: "compiled"),
+    Check(name: "regex class ranges count toward budget", actual: regexError(pattern: separatedClass(count: 128) + "{160}"), expected: "pattern compiles to more than 20000 instructions"),
     Check(name: "regex nesting cap", actual: regexError(pattern: repeatText(of: "(", count: 201) + "a" + repeatText(of: ")", count: 201)), expected: "groups nested deeper than 200 at index 200"),
   ]
   let started = date.nowMs(unused: unused)
@@ -257,9 +276,14 @@ function regexChecks(unused: Int): List<Check> {
   let longStarted = date.nowMs(unused: unused)
   let alternation = find(pattern: "(a|a)*(a*)*b", text: repeatText(of: "a", count: 1000))
   let longElapsed = elapsedSince(started: longStarted)
+  let splitStarted = date.nowMs(unused: unused)
+  let pieces = regex.split(regex: compiled(pattern: ","), text: repeatText(of: ",", count: 4000))
+  let splitElapsed = elapsedSince(started: splitStarted)
   return list.fold(over: [
+    Check(name: "regex split 4000 separators", actual: int.toString(of: match list.length(of: pieces) { Ok(value) => value, Err(_) => -1 }), expected: "4001"),
+    Check(name: "regex split 4000 separators under 2s", actual: if (splitElapsed < 2000) { produce "yes" } else { produce "no" }, expected: "yes"),
     Check(name: "regex ReDoS (a+)+b x100", actual: nested, expected: "None"),
-    Check(name: "regex ReDoS under 50ms", actual: underFifty(elapsed: elapsed), expected: "yes"),
+    Check(name: "regex ReDoS under 500ms", actual: withinBudget(elapsed: elapsed), expected: "yes"),
     Check(name: "regex ReDoS (a|a)*(a*)*b x1000", actual: alternation, expected: "None"),
     Check(name: "regex ReDoS x1000 under 1s", actual: if (longElapsed < 1000) { produce "yes" } else { produce "no" }, expected: "yes"),
   ], from: list.reverse(of: functional), with: (reversed: List<Check>, check: Check) => list.prepend(item: check, onto: reversed))
@@ -486,8 +510,26 @@ function elapsedSince(started: Int): Int {
   }
 }
 
-function underFifty(elapsed: Int): String {
-  return if (elapsed < 50) { produce "yes" } else { produce "no (" + int.toString(of: elapsed) + " ms)" }
+// Generous enough to absorb JIT warm-up on the web target; exponential
+// backtracking on these inputs would take far longer.
+function withinBudget(elapsed: Int): String {
+  return if (elapsed < 500) { produce "yes" } else { produce "no (" + int.toString(of: elapsed) + " ms)" }
+}
+
+// "[" + `count` single-code-point ranges with gaps between them + "]".
+function separatedClass(count: Int): String {
+  return "[" + string.fromCodePoints(of: evenCodes(remaining: count, code: 256, reversed: [])) + "]"
+}
+
+function evenCodes(remaining: Int, code: Int, reversed: List<Int>): List<Int> {
+  if (remaining == 0) {
+    return list.reverse(of: reversed)
+  }
+  return evenCodes(
+    remaining: match remaining - 1 { Ok(value) => value, Err(_) => panic("demo count invariant") },
+    code: match code + 2 { Ok(value) => value, Err(_) => panic("demo code invariant") },
+    reversed: list.prepend(item: code, onto: reversed),
+  )
 }
 
 function increment(of: Int): Int {

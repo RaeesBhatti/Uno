@@ -1,6 +1,8 @@
 // uno:regex — RE2-style regular expressions run on a Pike VM (Thompson NFA
-// simulation with submatch tracking). Matching takes O(text × program) time
-// and never backtracks, so no pattern can cause catastrophic run time.
+// simulation with submatch tracking). It never backtracks: one `find`,
+// `isMatch` or `replace` takes O(text × program) time. `findAll`,
+// `replaceAll` and `split` restart the search after each match, so like Go's
+// regexp their worst case is O(matches × text × program).
 //
 // Syntax (positions and lengths count code points):
 // - literals; `.` (any code point except "\n"); `^` / `$` (start / end of text)
@@ -8,14 +10,16 @@
 //   `\s \S` ([\t\n\f\r ]), and `\` before any ASCII punctuation
 // - classes: `[abc]`, `[a-z]`, `[^a-z]`, escapes inside (a leading `]` is literal)
 // - `*`, `+`, `?`, lazy `*?`, `+?`, `??`, `{m}`, `{m,}`, `{m,n}` (+ lazy `?`);
-//   counts are at most 1000 and a `{` not forming a repetition is literal
+//   counts are at most 1000; a `{` not forming a repetition is literal, and
+//   a repetition with nothing to repeat (`*a`, `{2}`) is an error
 // - alternation `|`, capturing groups `(...)` numbered 1..N, `(?:...)`
 // Matches are leftmost-first: the overall match and captures a backtracking
 // engine would pick, except (as in RE2) for quantified sub-expressions that
 // can match the empty string, and for groups inside a quantifier, which keep
 // their last participating capture instead of ECMAScript's per-iteration
-// reset. Compiled programs are capped at 20000 instructions and groups may
-// nest 200 deep; larger patterns are RegexErrors.
+// reset. Compiled programs are capped at 20000 units (one per instruction
+// plus one per character-class range) and groups may nest 200 deep; larger
+// patterns are RegexErrors.
 
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
@@ -45,7 +49,7 @@ type Node =
   | Empty
   | Char(Int)
   | AnyButNewline
-  | Set(List<CodeRange>)
+  | Set(ranges: Ranges, count: Int)
   | TextStart
   | TextEnd
   | Concat(List<Node>)
@@ -123,6 +127,7 @@ type Code = Code(insts: List<Inst>, pc: Int)
 type Built = Built(program: Program, rest: List<Inst>)
 
 let maxRepeat = 1000
+let byteOrderMark = bytes.fromUtf8(of: "\u{feff}")
 let maxProgram = 20000
 let maxDepth = 200
 
@@ -147,13 +152,13 @@ export function compile(pattern: String): Result<Regex, RegexError> {
     return Err(RegexError(message: "unmatched ) at index " + int.toString(of: parsed.source.at)))
   }
   // Save 0, body, Save 1, Accept.
-  let length = plus(left: nodeSize(node: parsed.node), right: 3)
-  if (length > maxProgram) {
+  let budget = plus(left: nodeSize(node: parsed.node, measure: Budget), right: 3)
+  if (budget > maxProgram) {
     return Err(RegexError(message: "pattern compiles to more than 20000 instructions"))
   }
   let code = emit(node: Group(index: 0, node: parsed.node), code: Code(insts: [], pc: 0))
   let accept = Inst(op: opAccept, a: 0, b: 0, ranges: NoRanges)
-  let built = buildProgram(rest: list.reverse(of: list.prepend(item: accept, onto: code.insts)), low: 0, count: length)
+  let built = buildProgram(rest: list.reverse(of: list.prepend(item: accept, onto: code.insts)), low: 0, count: plus(left: code.pc, right: 1))
   return Ok(Regex(program: built.program, groups: parsed.source.groups))
 }
 
@@ -249,20 +254,16 @@ function splitPieces(
   pieceByte: Int,
   reversed: List<String>,
 ): List<String> {
-  let last = list.reverse(of: list.prepend(
-    item: textOf(encoded: bytes.slice(of: encoded, from: pieceByte, to: bytes.length(of: encoded))),
-    onto: reversed,
-  ))
   return match cursor.rest {
-    [] => last,
+    [] => finishPieces(encoded: encoded, pieceByte: pieceByte, reversed: reversed),
     [_, ..._] => match search(regex: regex, cursor: cursor) {
-      None => last,
+      None => finishPieces(encoded: encoded, pieceByte: pieceByte, reversed: reversed),
       Some(caps) => {
         let start = position(caps: caps, slot: 0)
         let end = position(caps: caps, slot: 1)
         let atStart = advanceTo(cursor: cursor, cp: start.cp)
         produce match atStart.rest {
-          [] => last,
+          [] => finishPieces(encoded: encoded, pieceByte: pieceByte, reversed: reversed),
           [_, ..._] => if (end.cp == pieceStart) {
             produce splitPieces(
               regex: regex,
@@ -289,6 +290,13 @@ function splitPieces(
       },
     },
   }
+}
+
+function finishPieces(encoded: Bytes, pieceByte: Int, reversed: List<String>): List<String> {
+  return list.reverse(of: list.prepend(
+    item: textOf(encoded: bytes.slice(of: encoded, from: pieceByte, to: bytes.length(of: encoded))),
+    onto: reversed,
+  ))
 }
 
 function allCaps(regex: Regex, cursor: Cursor, reversed: List<Captures>): List<Captures> {
@@ -369,7 +377,13 @@ function newest(caps: Captures, slot: Int): Captures {
   }
 }
 
+// Web's UTF-8 decoder drops one leading byte order mark, so leading U+FEFF
+// scalars are restored explicitly; matched text must round-trip exactly.
 function textOf(encoded: Bytes): String {
+  let length = bytes.length(of: encoded)
+  if (length >= 3 && bytes.slice(of: encoded, from: 0, to: 3) == byteOrderMark) {
+    return "\u{feff}" + textOf(encoded: bytes.slice(of: encoded, from: 3, to: length))
+  }
   return match bytes.toUtf8(of: encoded) {
     Some(value) => value,
     None => panic("regex UTF-8 boundary invariant"),
@@ -615,20 +629,29 @@ function reverseReady(ready: Ready, reversed: Ready): Ready {
 }
 
 
-// Instruction count of `node`, saturating just above the program cap.
-function nodeSize(node: Node): Int {
+// What `nodeSize` measures: emitted instructions (for jump targets), or the
+// compile budget, which also charges each character-class range.
+type Measure = | Instructions | Budget
+
+// Size of `node` under `measure`, saturating just above the program cap.
+function nodeSize(node: Node, measure: Measure): Int {
   return match node {
     Empty => 0,
-    Char(_) | AnyButNewline | Set(_) | TextStart | TextEnd => 1,
-    Concat(items) => list.fold(over: items, from: 0, with: (total: Int, item: Node) => saturate(of: plus(left: total, right: nodeSize(node: item)))),
+    Char(_) | AnyButNewline | TextStart | TextEnd => 1,
+    // A class also pays for its ranges, which every copy shares.
+    Set(ranges: _, count) => match measure {
+      Instructions => 1,
+      Budget => saturate(of: plus(left: count, right: 1)),
+    },
+    Concat(items) => list.fold(over: items, from: 0, with: (total: Int, item: Node) => saturate(of: plus(left: total, right: nodeSize(node: item, measure: measure)))),
     Alternate(items) => list.fold(
       over: items,
       from: -2,
-      with: (total: Int, item: Node) => saturate(of: plus(left: total, right: plus(left: nodeSize(node: item), right: 2))),
+      with: (total: Int, item: Node) => saturate(of: plus(left: total, right: plus(left: nodeSize(node: item, measure: measure), right: 2))),
     ),
-    Group(index: _, node: inner) => saturate(of: plus(left: nodeSize(node: inner), right: 2)),
+    Group(index: _, node: inner) => saturate(of: plus(left: nodeSize(node: inner, measure: measure), right: 2)),
     Repeat(node: inner, min, max, greed: _) => {
-      let single = nodeSize(node: inner)
+      let single = nodeSize(node: inner, measure: measure)
       produce match max {
         None => if (min == 0) {
           produce saturate(of: plus(left: single, right: 2))
@@ -658,23 +681,11 @@ function emit(node: Node, code: Code): Code {
     Empty => code,
     Char(value) => instruction(code: code, inst: Inst(op: opChar, a: value, b: next, ranges: NoRanges)),
     AnyButNewline => instruction(code: code, inst: Inst(op: opAny, a: 0, b: next, ranges: NoRanges)),
-    Set(ranges) => instruction(
-      code: code,
-      inst: Inst(
-        op: opSet,
-        a: 0,
-        b: next,
-        ranges: list.fold(
-          over: list.reverse(of: ranges),
-          from: NoRanges,
-          with: (built: Ranges, range: CodeRange) => RangeCons(low: range.low, high: range.high, rest: built),
-        ),
-      ),
-    ),
+    Set(ranges, count: _) => instruction(code: code, inst: Inst(op: opSet, a: 0, b: next, ranges: ranges)),
     TextStart => instruction(code: code, inst: Inst(op: opStart, a: 0, b: next, ranges: NoRanges)),
     TextEnd => instruction(code: code, inst: Inst(op: opEnd, a: 0, b: next, ranges: NoRanges)),
     Concat(items) => list.fold(over: items, from: code, with: (built: Code, item: Node) => emit(node: item, code: built)),
-    Alternate(items) => emitAlternatives(items: items, end: plus(left: code.pc, right: nodeSize(node: node)), code: code),
+    Alternate(items) => emitAlternatives(items: items, end: plus(left: code.pc, right: nodeSize(node: node, measure: Instructions)), code: code),
     Group(index, node: inner) => {
       let body = emit(node: inner, code: instruction(code: code, inst: Inst(op: opSave, a: times(left: index, right: 2), b: next, ranges: NoRanges)))
       produce instruction(
@@ -683,7 +694,7 @@ function emit(node: Node, code: Code): Code {
       )
     },
     Repeat(node: inner, min, max, greed) => {
-      let single = nodeSize(node: inner)
+      let single = nodeSize(node: inner, measure: Instructions)
       produce match max {
         None => if (min == 0) {
           // L: Split(L+1, exit); inner; Jump L
@@ -717,7 +728,9 @@ function splitInstruction(code: Code, prefer: Int, other: Int, greed: Greed): Co
 }
 
 function emitCopies(node: Node, count: Int, code: Code): Code {
-  if (count <= 0) {
+  // Copies of a body that emits nothing (e.g. `(?:a{0}){1000}`) are skipped
+  // outright, so nested counted repeats cannot cost min^depth steps.
+  if (count <= 0 || nodeSize(node: node, measure: Instructions) == 0) {
     return code
   }
   return emitCopies(node: node, count: minus(left: count, right: 1), code: emit(node: node, code: code))
@@ -738,7 +751,7 @@ function emitAlternatives(items: List<Node>, end: Int, code: Code): Code {
     [] => code,
     [last] => emit(node: last, code: code),
     [item, ...rest] => {
-      let next = plus(left: code.pc, right: plus(left: nodeSize(node: item), right: 2))
+      let next = plus(left: code.pc, right: plus(left: nodeSize(node: item, measure: Instructions), right: 2))
       let body = emit(node: item, code: splitInstruction(code: code, prefer: plus(left: code.pc, right: 1), other: next, greed: Greedy))
       produce emitAlternatives(items: rest, end: end, code: instruction(code: body, inst: Inst(op: opJump, a: end, b: 0, ranges: NoRanges)))
     },
@@ -938,12 +951,16 @@ function parseAtom(source: Source): Result<Parsed, RegexError> {
       produce Ok(Parsed(
         node: match escaped.single {
           Some(value) => Char(value),
-          None => Set(escaped.ranges),
+          None => setOf(ranges: escaped.ranges),
         },
         source: escaped.source,
       ))
     },
     [42, ..._] | [43, ..._] | [63, ..._] => Err(RegexError(message: "repetition operator without operand at index " + int.toString(of: at))),
+    [123, ...tail] => match parseBraces(source: source, rest: tail) {
+      Ok(None) => Ok(Parsed(node: Char(123), source: advance(source: source, rest: tail))),
+      Ok(Some(_)) | Err(_) => Err(RegexError(message: "repetition operator without operand at index " + int.toString(of: at))),
+    },
     [value, ...tail] => Ok(Parsed(node: Char(value), source: advance(source: source, rest: tail))),
   }
 }
@@ -1027,7 +1044,7 @@ function parseClass(source: Source, start: Int): Result<Parsed, RegexError> {
   let parsed = try classItems(source: body, start: start, first: true, reversed: [])
   let merged = mergeRanges(sorted: list.sort(over: parsed.ranges, by: compareRanges), reversed: [])
   return Ok(Parsed(
-    node: Set(if (negated) { produce complement(ranges: merged, from: 0, reversed: []) } else { produce merged }),
+    node: setOf(ranges: if (negated) { produce complement(ranges: merged, from: 0, reversed: []) } else { produce merged }),
     source: parsed.source,
   ))
 }
@@ -1066,6 +1083,21 @@ function classAtom(source: Source, start: Int): Result<ClassPart, RegexError> {
     [92, ...tail] => parseEscape(source: advance(source: source, rest: tail), start: source.at),
     [value, ...tail] => Ok(ClassPart(ranges: [], single: Some(value), source: advance(source: source, rest: tail))),
   }
+}
+
+// Builds the VM's range chain once per class; repeated copies share it.
+function setOf(ranges: List<CodeRange>): Node {
+  return Set(
+    ranges: list.fold(
+      over: list.reverse(of: ranges),
+      from: NoRanges,
+      with: (built: Ranges, range: CodeRange) => RangeCons(low: range.low, high: range.high, rest: built),
+    ),
+    count: match list.length(of: ranges) {
+      Ok(value) => value,
+      Err(_) => panic("regex class size invariant"),
+    },
+  )
 }
 
 function prependRanges(ranges: List<CodeRange>, onto: List<CodeRange>): List<CodeRange> {
