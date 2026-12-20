@@ -20,10 +20,15 @@ const cases = [
   { name: "same-named clean ADT hides Float ADT", dir: "provenance", entry: "float-app.uno", laws: "float-bypass", targets: both, exit: 1, marker: "field `f`: type `Float`" },
   // Finding 2: a user `extern "rt:uno/list"` (with a bogus web list_shim.mjs).
   { name: "user rt:uno/list extern", dir: "list-spoof", entry: "app.uno", laws: "spoof", targets: both, exit: 1, marker: "is not the standard library List primitive" },
-  // Finding 3: user ADTs with `Some`/`None` constructors are nominal source ADTs.
-  { name: "user Some with Float outside entry graph", dir: "option-shadow", entry: "valid-app.uno", laws: "shadow", targets: both, exit: 1, marker: "field `f`: type `Float`" },
-  { name: "clean user Some outside entry graph", dir: "option-shadow", entry: "valid-app.uno", laws: "outside", targets: both, exit: 1, marker: "is not in the selected target graph" },
-  { name: "clean user Some in entry graph", dir: "option-shadow", entry: "valid-app.uno", laws: "valid", targets: both, exit: 0, marker: "Uno source function laws proved: 1" },
+  // Finding 3 and review follow-up: both backends lower user constructors named
+  // Some/None/Ok/Err/Overflow/DivisionByZero to the prelude ones, so the proof
+  // fragment rejects them (local or named-imported) instead of reducing them.
+  { name: "user Some with Float outside entry graph", dir: "option-shadow", entry: "valid-app.uno", laws: "shadow", targets: both, exit: 1, marker: "constructor `Some` of `Box` shadows a prelude constructor" },
+  { name: "clean user Some outside entry graph", dir: "option-shadow", entry: "valid-app.uno", laws: "outside", targets: both, exit: 1, marker: "constructor `Some` of `Crate` shadows a prelude constructor" },
+  { name: "local user Some(a, b) record", dir: "option-shadow", entry: "valid-app.uno", laws: "ambient-local-some", targets: both, exit: 1, marker: "constructor `Some` of `Pair` shadows a prelude constructor" },
+  { name: "local user Ok(a, b) record", dir: "option-shadow", entry: "valid-app.uno", laws: "ambient-local-ok", targets: both, exit: 1, marker: "constructor `Ok` of `Twin` shadows a prelude constructor" },
+  { name: "named-imported user Some(a, b)", dir: "option-shadow", entry: "valid-app.uno", laws: "ambient-imported-some", targets: both, exit: 1, marker: "constructor `Some` of `Pair` shadows a prelude constructor" },
+  { name: "named-imported user Ok(a, b)", dir: "option-shadow", entry: "valid-app.uno", laws: "ambient-imported-ok", targets: both, exit: 1, marker: "constructor `Ok` of `Twin` shadows a prelude constructor" },
   { name: "builtin Option still proves", dir: "option-shadow", entry: "valid-app.uno", laws: "builtin", targets: both, exit: 0, marker: "Uno source function laws proved: 1" },
   // Finding 4: calc steps are typed and eligible; a split value is split once.
   { name: "calc step of another type", dir: "calc-rematch", entry: "app.uno", laws: "calc", proofs: "calc-type", targets: ["posix"], exit: 1, marker: "calc expression has type `List<String>`, but the law equality is over `List<Int>`" },

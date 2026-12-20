@@ -1293,8 +1293,10 @@ function typeEligibility(
             produce ""
           } else {
             produce match reference.decl {
-              DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) =>
-                typeCtorsEligibility(ctors: ctors, path: reference.path, entryModules: entryModules, seen: list.prepend(item: key, onto: seen)),
+              DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) => match ambientConstructorIn(ctors: ctors) {
+                Some(ambient) => ambientConstructorMessage(name: ambient, typeName: reference.name),
+                None => typeCtorsEligibility(ctors: ctors, path: reference.path, entryModules: entryModules, seen: list.prepend(item: key, onto: seen)),
+              },
               DType(name: _, linear: true, generics: _, ctors: _, exported: _, span: _) => "linear ADT `" + name + "` is outside the proof fragment",
               DType(name: _, linear: _, generics: _, ctors: _, exported: _, span: _) => "generic ADT `" + name + "` is outside the proof fragment",
               DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => "abstract representation of `" + name + "` is not inspectable",
@@ -1312,6 +1314,17 @@ function typeEligibility(
     TEVoid => "Void is outside the proof fragment",
     TEFun(params: _, ret: _) => "function types are outside the proof fragment",
     TEHole => "unresolved type hole in proof goal",
+  }
+}
+
+function ambientConstructorIn(ctors: List<Ctor>): Option<String> {
+  return match ctors {
+    [] => None,
+    [ctor, ...rest] => if (isAmbientConstructorName(name: ctorName(ctor: ctor)) == Yes) {
+      produce Some(ctorName(ctor: ctor))
+    } else {
+      produce ambientConstructorIn(ctors: rest)
+    },
   }
 }
 
@@ -1662,11 +1675,13 @@ function constructorsOfType(
     TENamed(name: name, args: [], linear: false) => match resolveTypeRef(name: name, path: path, entryModules: entryModules) {
       Err(message) => Err(message),
       Ok(reference) => match reference.decl {
-        DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) =>
-          Ok(list.map(
+        DType(name: _, linear: false, generics: [], ctors: ctors, exported: _, span: _) => match ambientConstructorIn(ctors: ctors) {
+          Some(ambient) => Err(VerifyError(message: ambientConstructorMessage(name: ambient, typeName: reference.name))),
+          None => Ok(list.map(
             over: constructorRefs(path: reference.path, typeName: reference.name, ctors: ctors),
             transform: (ctor: ConstructorRef) => qualifyConstructorRef(reference: ctor, modules: entryModules),
           )),
+        },
         _ => Err(VerifyError(message: "type `" + name + "` is not a closed non-generic ADT")),
       },
     },
@@ -1709,17 +1724,43 @@ function resolveConstructor(name: String, loaded: LoadedModule, entryModules: Li
       Some(reference) => if (findLoaded(path: loaded.path, modules: entryModules) == None) {
         produce Err(VerifyError(message: "constructor `" + name + "` is declared in `" + loaded.path + "`, outside the selected target graph"))
       } else {
-        produce Ok(qualifyConstructorRef(reference: reference, modules: entryModules))
+        produce sourceConstructor(reference: reference, modules: entryModules)
       },
       None => if (name == "Some" && constructorNamedInImports(name: name, imports: loaded.module.imports) == No) {
         produce Ok(builtinOptionConstructor(name: "Some", item: TEHole))
       } else {
         produce match resolveImportedConstructor(name: name, loaded: loaded, entryModules: entryModules) {
           Err(message) => Err(message),
-          Ok(reference) => Ok(qualifyConstructorRef(reference: reference, modules: entryModules)),
+          Ok(reference) => sourceConstructor(reference: reference, modules: entryModules),
         }
       },
     }
+  }
+}
+
+/// Both backends lower these names to the prelude `Option`/`Result`/
+/// `ArithError` constructors whatever the source declares, so a user ADT
+/// constructor with one of them has no faithful runtime meaning.
+function isAmbientConstructorName(name: String): Pred {
+  return if (name == "Some" || name == "None" || name == "Ok" || name == "Err"
+    || name == "Overflow" || name == "DivisionByZero") {
+    produce Yes
+  } else {
+    produce No
+  }
+}
+
+function ambientConstructorMessage(name: String, typeName: String): String {
+  return "constructor `" + name + "` of `" + displayTypeName(name: typeName)
+    + "` shadows a prelude constructor; both backends compile it as the prelude `" + name
+    + "`, so user constructors named Some, None, Ok, Err, Overflow, or DivisionByZero are outside the proof fragment"
+}
+
+function sourceConstructor(reference: ConstructorRef, modules: List<LoadedModule>): Result<ConstructorRef, VerifyError> {
+  return if (isAmbientConstructorName(name: reference.name) == Yes) {
+    produce Err(VerifyError(message: ambientConstructorMessage(name: reference.name, typeName: reference.typeName)))
+  } else {
+    produce Ok(qualifyConstructorRef(reference: reference, modules: modules))
   }
 }
 
@@ -2612,7 +2653,7 @@ function resolveConstructorCall(callee: Expr, loaded: LoadedModule, entryModules
       Some(path) => match findLoaded(path: path, modules: entryModules) {
         None => Err(VerifyError(message: "constructor module `" + path + "` is outside the target graph")),
         Some(target) => match exportedConstructor(name: member, loaded: target) {
-          Some(reference) => Ok(qualifyConstructorRef(reference: reference, modules: entryModules)),
+          Some(reference) => sourceConstructor(reference: reference, modules: entryModules),
           None => Err(VerifyError(message: "constructor `" + alias + "." + member + "` has no source definition")),
         },
       },
@@ -4863,14 +4904,13 @@ function proofBranchContext(
         Err(message) => Err(message),
         Ok(fields) => match proofBranchTerm(reference: reference, fields: fields.terms) {
           Err(message) => Err(message),
-          // The split refines the symbol everywhere it occurs, so a nested
-          // split of a constructor field also refines its enclosing values.
-          Ok(term) => Ok(bindValue(
-            context: refineContext(context: fields.context, symbol: match binding.term { TermVar(name: symbol) => symbol, _ => "" }, value: term),
-            name: name,
-            term: term,
-            ty: binding.ty,
-            descendantOf: binding.descendantOf,
+          // The split refines the symbol everywhere it occurs, including the
+          // scrutinee's own binding, so a nested split of a constructor field
+          // also refines its enclosing values.
+          Ok(term) => Ok(refineContext(
+            context: fields.context,
+            symbol: match binding.term { TermVar(name: symbol) => symbol, _ => "" },
+            value: term,
           )),
         },
       }

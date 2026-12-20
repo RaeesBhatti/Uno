@@ -1,7 +1,10 @@
-import { Holder, Empty } from "file:./clean.uno"
+import "file:./ambient.uno" as ambient
 import "file:./opt.uno" as opt
 
 export function main(): Int {
-  let holder = Holder(box: Empty, count: 0)
-  return match opt.wrap(n: holder.count) | Some(n) => n | None => 1
+  let total = ambient.pairB(x: ambient.makePair())
+  return match opt.wrap(n: ambient.twinB(x: ambient.makeTwin())) {
+    Some(n) => match n == total | true => 0 | false => 1,
+    None => 2,
+  }
 }
