@@ -370,7 +370,7 @@ function cmdTest(args: List<String>): Int {
               Ok(TestFile(path)) => testSource(cache: cache, request: request, path: path, explicit: Yes, totals: acc),
               Ok(TestDirectory(path, files)) => match files {
                 [] => {
-                  io.print(message: "note: " + path + ": no `.uno` file declares a `test` block")
+                  io.print(message: "note: " + pipeline.testDisplay(text: path) + ": no `.uno` file declares a `test` block or fails to parse")
                   produce acc
                 },
                 _ => list.fold(over: files, from: acc, with: (inner: TestTotals, file: String) => testSource(cache: cache, request: request, path: file, explicit: No, totals: inner)),
@@ -416,7 +416,7 @@ function testSource(cache: RunCache, request: TestRequest, path: String, explici
         TestFileWithoutTests => {
           // Directory discovery yields only sources with tests or parse errors.
           if (explicit == Yes) {
-            io.print(message: "note: " + path + ": declares no `test` blocks")
+            io.print(message: "note: " + pipeline.testDisplay(text: path) + ": declares no `test` blocks")
           }
           produce totals
         },

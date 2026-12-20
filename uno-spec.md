@@ -2,10 +2,10 @@
 
 *Draft 0.15 — 2026-07-22. Supersedes draft 0.14. "Uno" remains a working title.*
 
-*Reconciled with the self-hosted compiler at `d13fc3e` (2026-12): propagation
-is prefix `try` (§7.2), not postfix `?`; `type A = B` equations are rejected
-(E0633, §3.4); Dict/Set keys follow §10.2; `uno test` runs `test` blocks
-(§13.1). Where an older passage still differs from a section marked
+*Reconciled with the self-hosted compiler (2026-12): as of `d13fc3e`,
+propagation is prefix `try` (§7.2), not postfix `?`; `type A = B` equations
+are rejected (E0633, §3.4); Dict/Set keys follow §10.2. The later `uno test`
+command runs `test` blocks (§13.1). Where an older passage still differs from a section marked
 "Implementation status", the status text describes the compiler.*
 
 *Current target model: Uno has exactly two build targets, `posix` and `web`.
@@ -750,8 +750,9 @@ Lambda parameter names are the lambda's call labels (§5.2):
 `double(x: 21)`. A lambda is a value, not a declaration. A lambda's value is **its body expression**
 (no `return` in lambdas — `return` inside a lambda is a compile error).
 
-**`function` and `test` bodies require `return` on every path.** The last expression
-of a block is **not** automatically the function result. Write `return e`. `return`
+**`function` bodies require `return` on every path.** The last expression
+of a block is **not** automatically the function result. (A `test` body may
+also complete without `return`; see §13.1.) Write `return e`. `return`
 is a **statement**: it may stand as a block item, including inside the
 branches of a statement-position `if`. A `match` arm is a value region, so
 `return` there is **E0841**, as it is in any value subexpression
@@ -1624,9 +1625,9 @@ test "sorting is stable" {
 ```
 
 A `test` block is checked like a function body returning any coherent success
-payload `T` or `Result<T, E>`; every path must `return`, and `return` targets
-the block. `try` is not available in a test (**E0840**); match on the `Result`
-or `return` it. There are no `async` test blocks. A test **fails on panic or on
+payload `T` or `Result<T, E>`; `return` targets the block, and a body may
+also complete without `return` (it then passes unless it panicked). `try` is
+not available in a test (**E0840**); match on the `Result` or `return` it. There are no `async` test blocks. A test **fails on panic or on
 an `Err` result**, printed via `inspect`; any other returned value (including
 `false`) passes. Prefer explicit `if (!(x == y)) { panic("…") }` (or a
 `return` of a `Result`) over hidden checks. Test blocks never reach build
@@ -1753,7 +1754,7 @@ error[E0311]: cannot type `.name` — the type of `u` is not known here
 error[E0631]: a single-constructor type with an unnamed payload needs a field name
    type UserId = UserId(Int)
                  ^^^^^^^^^^^
-   help: type UserId = UserId(private value: Int)   — a nominal wall (§3.4)
+   help: name the constructor payload field, e.g. type UserId = UserId(private value: Int) (§3.4)
 
 error[E0632]: anonymous records cannot be used as types
    function f(p: { x: Int }): Int { return p.x }
