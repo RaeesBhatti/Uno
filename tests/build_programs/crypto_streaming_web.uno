@@ -6,13 +6,14 @@ import {
   type =Sha1Hasher,
   type =Sha256Hasher,
   type CryptoError,
+  CryptoError,
 } from "uno:crypto"
 import "uno:string"
 
 // Target-neutral streaming digests: the web target (and POSIX without
 // libcrypto) uses the portable Uno kernels, native POSIX uses OpenSSL; both
 // must match these Node node:crypto vectors. AES-GCM streaming has no Web
-// Crypto equivalent, so its start must be an explicit error on the web.
+// Crypto equivalent, so its start must be an explicit CryptoError on the web.
 // Exit status is the number of failed checks.
 
 function add(left: Int, right: Int): Int {
@@ -130,7 +131,8 @@ export function main(): Int {
       crypto.aes256GcmSealAbort(sealer: sealer)
       produce 0
     },
-    Err(error) => if (string.contains(of: error.message, substring: "crypto.aes256GcmSealStart")) {
+    // Destructuring the constructor checks the web error's ADT identity.
+    Err(CryptoError(message)) => if (string.contains(of: message, substring: "crypto.aes256GcmSealStart")) {
       produce 0
     } else {
       produce 1

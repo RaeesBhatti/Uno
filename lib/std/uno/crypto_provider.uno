@@ -2691,6 +2691,7 @@ function primeGcmStream(
       inputLength: CInt(value: associatedDataLength),
     )
   }
+  let aadAccepted = writtenValue(of: *aadWritten).value
   endWritten(of: aadWritten)
   let =stream = GcmStream(
     library: library,
@@ -2704,7 +2705,7 @@ function primeGcmStream(
     decrypting: decrypting,
     processed: 0,
   )
-  if (aadStatus.value != 1) {
+  if (aadStatus.value != 1 || (associatedDataLength != 0 && aadAccepted != associatedDataLength)) {
     releaseGcmStream(stream: stream)
     return Err(providerFailure(
       operation: operation,

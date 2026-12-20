@@ -1066,13 +1066,16 @@ function updateDigestState(state: =DigestState, chunk: Bytes): =DigestState {
       Ok(=next) => NativeDigest(stream: next),
       Err(error) => FailedDigest(error: error),
     },
-    PortableDigestState(digest) => PortableDigestState(
-      digest: absorbPortable(digest: digest, chunk: chunk),
-    ),
-    PortableHmacState(inner, outer) => PortableHmacState(
-      inner: absorbPortable(digest: inner, chunk: chunk),
-      outer: outer,
-    ),
+    PortableDigestState(digest) => if (bytes.length(of: chunk) <= portableRemaining(digest: digest)) {
+      produce PortableDigestState(digest: absorbPortable(digest: digest, chunk: chunk))
+    } else {
+      produce FailedDigest(error: portableLengthError)
+    },
+    PortableHmacState(inner, outer) => if (bytes.length(of: chunk) <= portableRemaining(digest: inner)) {
+      produce PortableHmacState(inner: absorbPortable(digest: inner, chunk: chunk), outer: outer)
+    } else {
+      produce FailedDigest(error: portableLengthError)
+    },
     FailedDigest(error) => FailedDigest(error: error),
   }
 }
@@ -2564,8 +2567,26 @@ function absorbPortable(digest: PortableDigest, chunk: Bytes): PortableDigest {
   )
 }
 
+// The portable kernels count message bytes in Int, whose largest value is
+// 2^53 - 1 on every target; 8 times that is still below FIPS 180-4's 2^64-bit
+// message limit. A stream that would pass the Int bound fails explicitly.
+let portableMaximumBytes: Int = 9007199254740991
+
+let portableLengthError: CryptoError = CryptoError(
+  message: "crypto.digestUpdate: portable stream exceeds 2^53 - 1 bytes",
+)
+
+function portableRemaining(digest: PortableDigest): Int {
+  let PortableDigest(_, pending, processed) = digest
+  return exactSub(
+    left: exactSub(left: portableMaximumBytes, right: processed),
+    right: bytes.length(of: pending),
+  )
+}
+
 // FIPS 180-4 section 5.1.1: 0x80, zeros to 56 mod 64, then the 64-bit
-// big-endian message bit length.
+// big-endian message bit length. The bit length is split into 32-bit words
+// from the byte count (2^29 bytes = 2^32 bits) so it is never multiplied out.
 function finishPortable(digest: PortableDigest): PortableWords {
   let PortableDigest(words, pending, processed) = digest
   let pendingLength = bytes.length(of: pending)
@@ -2574,17 +2595,19 @@ function finishPortable(digest: PortableDigest): PortableWords {
   } else {
     produce exactSub(left: 120, right: pendingLength)
   }
-  let bitLength = exactMul(left: exactAdd(left: processed, right: pendingLength), right: 8)
+  let totalBytes = exactAdd(left: processed, right: pendingLength)
+  let highBits = quotient(value: totalBytes, divisor: 536870912)
+  let lowBits = exactMul(left: modulo(value: totalBytes, divisor: 536870912), right: 8)
   let tail = bytes.concat(
     left: bytes.concat(
       left: pending,
       right: bytes.slice(of: digestPadding, from: 0, to: paddingLength),
     ),
     right: bytes.fromIntList(of: [
-      integerByte(value: bitLength, fromRight: 7), integerByte(value: bitLength, fromRight: 6),
-      integerByte(value: bitLength, fromRight: 5), integerByte(value: bitLength, fromRight: 4),
-      integerByte(value: bitLength, fromRight: 3), integerByte(value: bitLength, fromRight: 2),
-      integerByte(value: bitLength, fromRight: 1), integerByte(value: bitLength, fromRight: 0),
+      integerByte(value: highBits, fromRight: 3), integerByte(value: highBits, fromRight: 2),
+      integerByte(value: highBits, fromRight: 1), integerByte(value: highBits, fromRight: 0),
+      integerByte(value: lowBits, fromRight: 3), integerByte(value: lowBits, fromRight: 2),
+      integerByte(value: lowBits, fromRight: 1), integerByte(value: lowBits, fromRight: 0),
     ]),
   )
   return compressPortableBlocks(
