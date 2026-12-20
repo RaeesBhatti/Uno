@@ -380,6 +380,239 @@ export function cancel(reactor: =Reactor, task: =Task): =CancelStep {
   }
 }
 
+/// A request whose response is delivered incrementally by `pollStream`
+/// instead of being collected into one `ClientResponse`.
+export type =StreamTask = StreamTask(private task: =Task)
+
+export type =StreamStartStep =
+  | StreamStarted(reactor: =Reactor, task: =StreamTask)
+  | StreamStartFailed(reactor: =Reactor, error: HttpClientError)
+
+/// Every step other than `StreamPending` may leave further decoded frames
+/// buffered in the task: call `pollStream` again (with the same event) until
+/// it returns `StreamPending` before waiting on the reactor.
+export type =StreamPollStep =
+  | StreamPending(reactor: =Reactor, task: =StreamTask)
+  | StreamHead(reactor: =Reactor, task: =StreamTask, status: Int, headerBlock: String)
+  | StreamBodyChunk(reactor: =Reactor, task: =StreamTask, chunk: Bytes)
+  | StreamCompleted(reactor: =Reactor)
+  | StreamFailed(reactor: =Reactor, error: HttpClientError)
+
+/// `start` for a streamed response. `maximumResponseBytes` still bounds the
+/// total body, which is never held in memory by the stream.
+export function startStream(reactor: =Reactor, request: ClientRequest): =StreamStartStep {
+  return match start(reactor: reactor, request: request) {
+    RequestStarted(=next, =task) => StreamStarted(reactor: next, task: StreamTask(task: task)),
+    RequestStartFailed(=next, error) => StreamStartFailed(reactor: next, error: error),
+  }
+}
+
+/// Advance a streamed request by at most one response frame: the head, one
+/// body chunk as the worker delivered it, or the terminal outcome.
+export function pollStream(reactor: =Reactor, task: =StreamTask, event: Event): =StreamPollStep {
+  let StreamTask(=inner) = task
+  let Task(
+    =kernel, body, events, eventBuffer, response,
+    requestBodyBytes, maximumResponseBytes,
+  ) = inner
+  let readable = match event {
+    ReadChannelReady(ready, _) => ready == events,
+    _ => false,
+  }
+  return match takeResponseFrame(buffer: eventBuffer, maximumResponseBytes: maximumResponseBytes) {
+    FrameReady(kind, payload, rest) => streamFrame(
+      reactor: reactor, kernel: kernel, body: body, events: events,
+      kind: kind, payload: payload, rest: rest, response: response,
+      requestBodyBytes: requestBodyBytes,
+      maximumResponseBytes: maximumResponseBytes,
+    ),
+    FrameInvalid(message) => streamOutcome(step: abortRequest(
+      reactor: reactor, kernel: kernel, body: body, events: events,
+      message: message,
+    )),
+    FrameIncomplete => if (readable) {
+      produce readStreamEvents(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        eventBuffer: eventBuffer, response: response,
+        requestBodyBytes: requestBodyBytes,
+        maximumResponseBytes: maximumResponseBytes,
+      )
+    } else {
+      produce streamOutcome(step: poll(
+        reactor: reactor,
+        task: Task(
+          kernel: kernel, body: body, events: events,
+          eventBuffer: eventBuffer, response: response,
+          requestBodyBytes: requestBodyBytes,
+          maximumResponseBytes: maximumResponseBytes,
+        ),
+        event: event,
+      ))
+    },
+  }
+}
+
+/// Cancel a streamed request at any point, including mid-body.
+export function cancelStream(reactor: =Reactor, task: =StreamTask): =CancelStep {
+  let StreamTask(=inner) = task
+  return cancel(reactor: reactor, task: inner)
+}
+
+function streamOutcome(step: =PollStep): =StreamPollStep {
+  return match step {
+    RequestPending(=next, =task) => StreamPending(reactor: next, task: StreamTask(task: task)),
+    // The response body was delivered by StreamBodyChunk steps; the
+    // completed response carries only the validated head and counters.
+    RequestCompleted(=next, _) => StreamCompleted(reactor: next),
+    RequestFailed(=next, error) => StreamFailed(reactor: next, error: error),
+  }
+}
+
+function readStreamEvents(
+  reactor: =Reactor,
+  kernel: =TransferTask,
+  body: RequestBody,
+  events: ReadChannel,
+  eventBuffer: Bytes,
+  response: ResponseState,
+  requestBodyBytes: Int,
+  maximumResponseBytes: Int,
+): =StreamPollStep {
+  return match net.readChannel(reactor: reactor, channel: events, maximumBytes: 65536) {
+    ChannelReadWouldBlock(=next) => streamOutcome(step: pending(
+      reactor: next, kernel: kernel, body: body, events: events,
+      eventBuffer: eventBuffer, response: response,
+      requestBodyBytes: requestBodyBytes,
+      maximumResponseBytes: maximumResponseBytes,
+    )),
+    ChannelReadEnd(=next) => streamOutcome(step: abortRequest(
+      reactor: next, kernel: kernel, body: body, events: events,
+      message: "native HTTPS response event stream ended without completion",
+    )),
+    ChannelReadFailed(=next, error) => streamOutcome(step: abortRequest(
+      reactor: next, kernel: kernel, body: body, events: events,
+      message: "cannot read native HTTPS response events: " + inspect(error),
+    )),
+    ChannelReadData(=next, chunk) => {
+      let buffer = bytes.concat(left: eventBuffer, right: chunk)
+      produce match takeResponseFrame(buffer: buffer, maximumResponseBytes: maximumResponseBytes) {
+        FrameReady(kind, payload, rest) => streamFrame(
+          reactor: next, kernel: kernel, body: body, events: events,
+          kind: kind, payload: payload, rest: rest, response: response,
+          requestBodyBytes: requestBodyBytes,
+          maximumResponseBytes: maximumResponseBytes,
+        ),
+        FrameInvalid(message) => streamOutcome(step: abortRequest(
+          reactor: next, kernel: kernel, body: body, events: events,
+          message: message,
+        )),
+        FrameIncomplete => streamOutcome(step: pending(
+          reactor: next, kernel: kernel, body: body, events: events,
+          eventBuffer: buffer, response: response,
+          requestBodyBytes: requestBodyBytes,
+          maximumResponseBytes: maximumResponseBytes,
+        )),
+      }
+    },
+  }
+}
+
+// Body frames only advance `bodyBytes`; `reversedBody` stays empty, so the
+// completion check of `consumeResponseDone` validates the streamed total.
+function streamFrame(
+  reactor: =Reactor,
+  kernel: =TransferTask,
+  body: RequestBody,
+  events: ReadChannel,
+  kind: Int,
+  payload: Bytes,
+  rest: Bytes,
+  response: ResponseState,
+  requestBodyBytes: Int,
+  maximumResponseBytes: Int,
+): =StreamPollStep {
+  if (kind == 1) {
+    return match response {
+      ReceivingResponse(_, _, _, _) => streamOutcome(step: abortRequest(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        message: "native HTTPS transfer emitted a duplicate response head",
+      )),
+      AwaitingResponseHead => match parseResponseHead(payload: payload) {
+        Err(error) => streamOutcome(step: abortRequest(
+          reactor: reactor, kernel: kernel, body: body, events: events,
+          message: error.message,
+        )),
+        Ok(ResponseHead(status, headerBlock)) => StreamHead(
+          reactor: reactor,
+          task: StreamTask(task: Task(
+            kernel: kernel, body: body, events: events, eventBuffer: rest,
+            response: ReceivingResponse(
+              status: status, headerBlock: headerBlock, reversedBody: [], bodyBytes: 0,
+            ),
+            requestBodyBytes: requestBodyBytes,
+            maximumResponseBytes: maximumResponseBytes,
+          )),
+          status: status,
+          headerBlock: headerBlock,
+        ),
+      },
+    }
+  }
+  if (kind == 2) {
+    return match response {
+      AwaitingResponseHead => streamOutcome(step: abortRequest(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        message: "native HTTPS response body preceded its response head",
+      )),
+      ReceivingResponse(status, headerBlock, reversedBody, bodyBytes) => match
+        bodyBytes + bytes.length(of: payload) {
+        Err(_) => streamOutcome(step: abortRequest(
+          reactor: reactor, kernel: kernel, body: body, events: events,
+          message: "HTTPS response body size overflow",
+        )),
+        Ok(nextBytes) => if (nextBytes > maximumResponseBytes) {
+          produce streamOutcome(step: abortRequest(
+            reactor: reactor, kernel: kernel, body: body, events: events,
+            message: "HTTPS response body exceeded configured bound",
+          ))
+        } else {
+          produce StreamBodyChunk(
+            reactor: reactor,
+            task: StreamTask(task: Task(
+              kernel: kernel, body: body, events: events, eventBuffer: rest,
+              response: ReceivingResponse(
+                status: status, headerBlock: headerBlock,
+                reversedBody: reversedBody, bodyBytes: nextBytes,
+              ),
+              requestBodyBytes: requestBodyBytes,
+              maximumResponseBytes: maximumResponseBytes,
+            )),
+            chunk: payload,
+          )
+        },
+      },
+    }
+  }
+  if (kind == 3) {
+    return streamOutcome(step: consumeResponseDone(
+      reactor: reactor, kernel: kernel, body: body, events: events,
+      payload: payload, response: response,
+      requestBodyBytes: requestBodyBytes,
+      maximumResponseBytes: maximumResponseBytes,
+    ))
+  }
+  if (kind == 4) {
+    return streamOutcome(step: finishRequestFailure(
+      reactor: reactor, kernel: kernel, body: body, events: events,
+      message: transferKernel.failureMessage(payload: payload),
+    ))
+  }
+  return streamOutcome(step: abortRequest(
+    reactor: reactor, kernel: kernel, body: body, events: events,
+    message: "unknown native HTTPS response event kind",
+  ))
+}
+
 type =PreparedBody =
   | PreparedBodyClosed
   | PreparedBodyPending(stream: =WriteStream, offset: Int)
@@ -768,13 +1001,62 @@ function consumeResponseFrames(
   requestBodyBytes: Int,
   maximumResponseBytes: Int,
 ): =PollStep {
-  if (bytes.length(of: buffer) < 5) {
-    return pending(
+  return match takeResponseFrame(buffer: buffer, maximumResponseBytes: maximumResponseBytes) {
+    FrameIncomplete => pending(
       reactor: reactor, kernel: kernel, body: body, events: events,
       eventBuffer: buffer, response: response,
       requestBodyBytes: requestBodyBytes,
       maximumResponseBytes: maximumResponseBytes,
-    )
+    ),
+    FrameInvalid(message) => abortRequest(
+      reactor: reactor, kernel: kernel, body: body, events: events,
+      message: message,
+    ),
+    FrameReady(kind, payload, rest) => if (kind == 1) {
+      produce consumeResponseHead(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        payload: payload, rest: rest, response: response,
+        requestBodyBytes: requestBodyBytes,
+        maximumResponseBytes: maximumResponseBytes,
+      )
+    } else if (kind == 2) {
+      produce consumeResponseBody(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        payload: payload, rest: rest, response: response,
+        requestBodyBytes: requestBodyBytes,
+        maximumResponseBytes: maximumResponseBytes,
+      )
+    } else if (kind == 3) {
+      produce consumeResponseDone(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        payload: payload, response: response,
+        requestBodyBytes: requestBodyBytes,
+        maximumResponseBytes: maximumResponseBytes,
+      )
+    } else if (kind == 4) {
+      produce finishRequestFailure(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        message: transferKernel.failureMessage(payload: payload),
+      )
+    } else {
+      produce abortRequest(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        message: "unknown native HTTPS response event kind",
+      )
+    },
+  }
+}
+
+/// One worker event frame: a kind byte, a big-endian payload length, then
+/// the payload (1 head, 2 body bytes, 3 completion, 4 failure).
+type ResponseFrame =
+  | FrameIncomplete
+  | FrameInvalid(message: String)
+  | FrameReady(kind: Int, payload: Bytes, rest: Bytes)
+
+function takeResponseFrame(buffer: Bytes, maximumResponseBytes: Int): ResponseFrame {
+  if (bytes.length(of: buffer) < 5) {
+    return FrameIncomplete
   }
   let kind = match bytes.readU8(of: buffer, at: 0) {
     Err(_) => -1,
@@ -790,63 +1072,23 @@ function consumeResponseFrames(
     produce 262148
   }
   if (payloadLength < 0 || payloadLength > maximumFrameBytes) {
-    return abortRequest(
-      reactor: reactor, kernel: kernel, body: body, events: events,
-      message: "invalid native HTTPS response event length",
-    )
+    return FrameInvalid(message: "invalid native HTTPS response event length")
   }
   let frameEnd = match payloadLength + 5 {
     Err(_) => -1,
     Ok(value) => value,
   }
   if (frameEnd < 5) {
-    return abortRequest(
-      reactor: reactor, kernel: kernel, body: body, events: events,
-      message: "native HTTPS response frame length overflow",
-    )
+    return FrameInvalid(message: "native HTTPS response frame length overflow")
   }
   if (bytes.length(of: buffer) < frameEnd) {
-    return pending(
-      reactor: reactor, kernel: kernel, body: body, events: events,
-      eventBuffer: buffer, response: response,
-      requestBodyBytes: requestBodyBytes,
-      maximumResponseBytes: maximumResponseBytes,
-    )
+    return FrameIncomplete
   }
-  let payload = bytes.slice(of: buffer, from: 5, to: frameEnd)
-  let rest = bytes.slice(of: buffer, from: frameEnd, to: bytes.length(of: buffer))
-  return if (kind == 1) {
-    produce consumeResponseHead(
-      reactor: reactor, kernel: kernel, body: body, events: events,
-      payload: payload, rest: rest, response: response,
-      requestBodyBytes: requestBodyBytes,
-      maximumResponseBytes: maximumResponseBytes,
-    )
-  } else if (kind == 2) {
-    produce consumeResponseBody(
-      reactor: reactor, kernel: kernel, body: body, events: events,
-      payload: payload, rest: rest, response: response,
-      requestBodyBytes: requestBodyBytes,
-      maximumResponseBytes: maximumResponseBytes,
-    )
-  } else if (kind == 3) {
-    produce consumeResponseDone(
-      reactor: reactor, kernel: kernel, body: body, events: events,
-      payload: payload, response: response,
-      requestBodyBytes: requestBodyBytes,
-      maximumResponseBytes: maximumResponseBytes,
-    )
-  } else if (kind == 4) {
-    produce finishRequestFailure(
-      reactor: reactor, kernel: kernel, body: body, events: events,
-      message: transferKernel.failureMessage(payload: payload),
-    )
-  } else {
-    produce abortRequest(
-      reactor: reactor, kernel: kernel, body: body, events: events,
-      message: "unknown native HTTPS response event kind",
-    )
-  }
+  return FrameReady(
+    kind: kind,
+    payload: bytes.slice(of: buffer, from: 5, to: frameEnd),
+    rest: bytes.slice(of: buffer, from: frameEnd, to: bytes.length(of: buffer)),
+  )
 }
 
 function consumeResponseHead(
@@ -865,45 +1107,41 @@ function consumeResponseHead(
       reactor: reactor, kernel: kernel, body: body, events: events,
       message: "native HTTPS transfer emitted a duplicate response head",
     ),
-    AwaitingResponseHead => if (
-      bytes.length(of: payload) < 4 || bytes.length(of: payload) > 262148
-    ) {
-      produce abortRequest(
+    AwaitingResponseHead => match parseResponseHead(payload: payload) {
+      Err(error) => abortRequest(
         reactor: reactor, kernel: kernel, body: body, events: events,
-        message: "invalid native HTTPS response head",
-      )
-    } else {
-      let status = match bytes.readI32Be(of: payload, at: 0) {
-        Err(_) => 0,
-        Ok(value) => value,
-      }
-      let headerBytes = bytes.slice(
-        of: payload, from: 4, to: bytes.length(of: payload),
-      )
-      produce if (status < 100 || status > 999) {
-        produce abortRequest(
-          reactor: reactor, kernel: kernel, body: body, events: events,
-          message: "native HTTPS transfer emitted an invalid response status",
-        )
-      } else {
-        produce match bytes.toUtf8(of: headerBytes) {
-          None => abortRequest(
-            reactor: reactor, kernel: kernel, body: body, events: events,
-            message: "HTTPS response headers are not valid UTF-8",
-          ),
-          Some(headerBlock) => consumeResponseFrames(
-            reactor: reactor, kernel: kernel, body: body, events: events,
-            buffer: rest,
-            response: ReceivingResponse(
-              status: status, headerBlock: headerBlock,
-              reversedBody: [], bodyBytes: 0,
-            ),
-            requestBodyBytes: requestBodyBytes,
-            maximumResponseBytes: maximumResponseBytes,
-          ),
-        }
-      }
+        message: error.message,
+      ),
+      Ok(ResponseHead(status, headerBlock)) => consumeResponseFrames(
+        reactor: reactor, kernel: kernel, body: body, events: events,
+        buffer: rest,
+        response: ReceivingResponse(
+          status: status, headerBlock: headerBlock,
+          reversedBody: [], bodyBytes: 0,
+        ),
+        requestBodyBytes: requestBodyBytes,
+        maximumResponseBytes: maximumResponseBytes,
+      ),
     },
+  }
+}
+
+type ResponseHead = ResponseHead(status: Int, headerBlock: String)
+
+function parseResponseHead(payload: Bytes): Result<ResponseHead, HttpClientError> {
+  if (bytes.length(of: payload) < 4 || bytes.length(of: payload) > 262148) {
+    return invalid(message: "invalid native HTTPS response head")
+  }
+  let status = match bytes.readI32Be(of: payload, at: 0) {
+    Err(_) => 0,
+    Ok(value) => value,
+  }
+  if (status < 100 || status > 999) {
+    return invalid(message: "native HTTPS transfer emitted an invalid response status")
+  }
+  return match bytes.toUtf8(of: bytes.slice(of: payload, from: 4, to: bytes.length(of: payload))) {
+    None => invalid(message: "HTTPS response headers are not valid UTF-8"),
+    Some(headerBlock) => Ok(ResponseHead(status: status, headerBlock: headerBlock)),
   }
 }
 
