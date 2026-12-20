@@ -16,6 +16,8 @@ import {
 import "uno:identity" as identities
 import { type =Storage } from "uno:managed_storage"
 import { type RawDescriptor } from "posix:descriptor"
+import { VectorWrite } from "posix:io_buffer"
+import "posix:io_buffer" as ioBuffer
 import {
   type HostInt,
   type HostSignedSize,
@@ -1271,6 +1273,33 @@ function writeInterrupted(
     )
   } else {
     produce result
+  }
+}
+
+/// Gather `head` then `body` into one writev(2) on a connection without
+/// concatenating them. EINTR is retried; the count may be partial.
+export function writeConnectionPair(
+  reactor: =Kernel,
+  connection: KernelConnection,
+  head: Bytes,
+  body: Bytes,
+): =KernelWriteStep {
+  let ConnectionRegistration(tokenIdentity, slot, generation) = connection
+  return match descriptorFor(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: connectionKind,
+  ) {
+    DescriptorRejected(=next, code) => KernelWrite(reactor: next, count: -1, code: code),
+    DescriptorFound(=next, descriptor) => {
+      let VectorWrite(count, code, _) = ioBuffer.writeVector(
+        descriptor: descriptor,
+        chunks: [head, body],
+      )
+      produce KernelWrite(reactor: next, count: count, code: code)
+    },
   }
 }
 

@@ -25,7 +25,21 @@ import { type Written, Written } from "posix:io"
 import { type Path } from "posix:path"
 import "posix:path" as hostPath
 import { type RawDescriptor } from "posix:descriptor"
-import { type =ReadStream, type =WriteStream } from "posix:stream"
+import {
+  type =IoBuffer,
+  BufferCapacity,
+  BufferTransfer,
+  VectorWrite,
+} from "posix:io_buffer"
+import "posix:io_buffer" as ioBuffer
+import {
+  type =ReadStream,
+  type =WriteStream,
+  StreamSendProgress,
+  StreamSendEnd,
+  StreamSendWouldBlock,
+  StreamSendFailed,
+} from "posix:stream"
 import "posix:stream" as stream
 import "posix:system" as system
 import {
@@ -601,6 +615,31 @@ export type =ReadStep =
 export type =WriteStep =
   | WriteComplete(file: =WriteFile, bytesWritten: Int)
   | WriteFailed(file: =WriteFile, bytesWritten: Int, error: SystemError)
+
+/// `readInto` returns the file and the caller's reusable buffer on every
+/// path. `bytesRead` bytes at the start of the buffer are valid.
+export type =ReadIntoStep =
+  | FileBufferData(file: =ReadFile, buffer: =IoBuffer, bytesRead: Int)
+  | FileBufferEnd(file: =ReadFile, buffer: =IoBuffer)
+  | FileBufferFailed(file: =ReadFile, buffer: =IoBuffer, error: SystemError)
+
+/// `writeBuffer` writes the whole range unless the host reports an error.
+export type =WriteBufferStep =
+  | FileBufferWritten(file: =WriteFile, buffer: =IoBuffer, bytesWritten: Int)
+  | FileBufferWriteFailed(
+      file: =WriteFile,
+      buffer: =IoBuffer,
+      bytesWritten: Int,
+      error: SystemError,
+    )
+
+/// Outcome of one `sendFile`. Progress is reported whenever any byte moved;
+/// a following call surfaces EOF, backpressure, or the error that stopped it.
+export type =SendFileStep =
+  | SendFileProgress(from: =ReadFile, to: =WriteStream, bytesSent: Int)
+  | SendFileEnd(from: =ReadFile, to: =WriteStream)
+  | SendFileWouldBlock(from: =ReadFile, to: =WriteStream)
+  | SendFileFailed(from: =ReadFile, to: =WriteStream, error: SystemError)
 
 /// Proof that ownership was consumed by `close`.
 export type Closed = | Closed
@@ -1283,6 +1322,226 @@ function readIntoBuffer(
 /// is explicit and the write capability is returned in either case.
 export function write(file: =WriteFile, contents: Bytes): =WriteStep {
   return writeRemaining(file: file, contents: contents, bytesWritten: 0)
+}
+
+/// Read at most `maximumBytes` (1 through the buffer capacity) into the
+/// caller's reusable buffer. No allocation happens on any path.
+export function readInto(
+  file: =ReadFile,
+  buffer: =IoBuffer,
+  maximumBytes: Int,
+): =ReadIntoStep {
+  let BufferCapacity(=sized, capacity) = ioBuffer.capacity(buffer: buffer)
+  if (maximumBytes < 1 || maximumBytes > capacity) {
+    return FileBufferFailed(
+      file: file,
+      buffer: sized,
+      error: SystemError(
+        kind: InvalidInput,
+        operation: "fs.readInto",
+        subject: None,
+        code: None,
+        message: "maximumBytes must be between 1 and the buffer capacity",
+      ),
+    )
+  }
+  let Reading(descriptor) = file
+  let BufferTransfer(=next, count, code) = ioBuffer.readFromDescriptor(
+    buffer: sized,
+    descriptor: descriptor,
+    maximumBytes: maximumBytes,
+  )
+  let =owned = readingFile(descriptor: descriptor)
+  return if (count > 0) {
+    produce FileBufferData(file: owned, buffer: next, bytesRead: count)
+  } else if (count == 0) {
+    produce FileBufferEnd(file: owned, buffer: next)
+  } else {
+    produce FileBufferFailed(
+      file: owned,
+      buffer: next,
+      error: system.fromHostErrno(
+        operation: "fs.readInto",
+        subject: None,
+        code: code,
+        message: "read failed with errno " + int.toString(of: code),
+      ),
+    )
+  }
+}
+
+/// Write the buffer range `[from, to)` completely unless the host reports an
+/// error. Partial progress is explicit and both owners are always returned.
+export function writeBuffer(
+  file: =WriteFile,
+  buffer: =IoBuffer,
+  from: Int,
+  to: Int,
+): =WriteBufferStep {
+  let BufferCapacity(=sized, capacity) = ioBuffer.capacity(buffer: buffer)
+  if (from < 0 || to <= from || to > capacity) {
+    return FileBufferWriteFailed(
+      file: file,
+      buffer: sized,
+      bytesWritten: 0,
+      error: SystemError(
+        kind: InvalidInput,
+        operation: "fs.writeBuffer",
+        subject: None,
+        code: None,
+        message: "range must satisfy 0 <= from < to <= buffer capacity",
+      ),
+    )
+  }
+  return writeBufferFrom(file: file, buffer: sized, from: from, to: to, written: 0)
+}
+
+function writeBufferFrom(
+  file: =WriteFile,
+  buffer: =IoBuffer,
+  from: Int,
+  to: Int,
+  written: Int,
+): =WriteBufferStep {
+  if (from == to) {
+    return FileBufferWritten(file: file, buffer: buffer, bytesWritten: written)
+  }
+  let Writing(descriptor) = file
+  let BufferTransfer(=next, count, code) = ioBuffer.writeToDescriptor(
+    buffer: buffer,
+    descriptor: descriptor,
+    from: from,
+    to: to,
+  )
+  let =owned = writingFile(descriptor: descriptor)
+  if (count < 0) {
+    return FileBufferWriteFailed(
+      file: owned,
+      buffer: next,
+      bytesWritten: written,
+      error: system.fromHostErrno(
+        operation: "fs.writeBuffer",
+        subject: None,
+        code: code,
+        message: "write failed with errno " + int.toString(of: code),
+      ),
+    )
+  }
+  if (count == 0) {
+    return FileBufferWriteFailed(
+      file: owned,
+      buffer: next,
+      bytesWritten: written,
+      error: invalidWriteCount(operation: "fs.writeBuffer"),
+    )
+  }
+  return writeBufferFrom(
+    file: owned,
+    buffer: next,
+    from: exactAdd(left: from, right: count),
+    to: to,
+    written: exactAdd(left: written, right: count),
+  )
+}
+
+/// Write every chunk with writev(2) (at most 64 chunks per host call),
+/// without concatenating them. Partial host writes are resumed until all
+/// bytes are written or the host reports an error.
+export function writeChunks(file: =WriteFile, chunks: List<Bytes>): =WriteStep {
+  return writeChunksFrom(file: file, chunks: chunks, bytesWritten: 0)
+}
+
+function writeChunksFrom(
+  file: =WriteFile,
+  chunks: List<Bytes>,
+  bytesWritten: Int,
+): =WriteStep {
+  let Writing(descriptor) = file
+  let VectorWrite(count, code, requested) = ioBuffer.writeVector(
+    descriptor: descriptor,
+    chunks: chunks,
+  )
+  let =next = writingFile(descriptor: descriptor)
+  if (requested == 0) {
+    return WriteComplete(file: next, bytesWritten: bytesWritten)
+  }
+  if (count < 0) {
+    return WriteFailed(
+      file: next,
+      bytesWritten: bytesWritten,
+      error: system.fromHostErrno(
+        operation: "fs.writeChunks",
+        subject: None,
+        code: code,
+        message: "writev failed with errno " + int.toString(of: code),
+      ),
+    )
+  }
+  if (count == 0 || count > requested) {
+    return WriteFailed(
+      file: next,
+      bytesWritten: bytesWritten,
+      error: invalidWriteCount(operation: "fs.writeChunks"),
+    )
+  }
+  return writeChunksFrom(
+    file: next,
+    chunks: ioBuffer.advanceChunks(chunks: chunks, count: count),
+    bytesWritten: exactAdd(left: bytesWritten, right: count),
+  )
+}
+
+/// Zero-copy transfer with Linux sendfile(2): move up to `count` bytes
+/// (1 through 2147479552) from `from` into `to` inside the kernel. With
+/// `Some(offset)` reading starts there and the file position is unchanged;
+/// with `None` it starts at, and advances, the file position. Nonblocking
+/// destinations report backpressure as `SendFileWouldBlock`. Hosts without
+/// sendfile(2) report an Unsupported error.
+export function sendFile(
+  from: =ReadFile,
+  to: =WriteStream,
+  offset: Option<Int>,
+  count: Int,
+): =SendFileStep {
+  let Reading(descriptor) = from
+  return match stream.sendFromDescriptor(
+    stream: to,
+    source: descriptor,
+    offset: offset,
+    count: count,
+  ) {
+    StreamSendProgress(=next, sent) => SendFileProgress(
+      from: readingFile(descriptor: descriptor),
+      to: next,
+      bytesSent: sent,
+    ),
+    StreamSendEnd(=next) => SendFileEnd(from: readingFile(descriptor: descriptor), to: next),
+    StreamSendWouldBlock(=next) => SendFileWouldBlock(
+      from: readingFile(descriptor: descriptor),
+      to: next,
+    ),
+    StreamSendFailed(=next, error) => SendFileFailed(
+      from: readingFile(descriptor: descriptor),
+      to: next,
+      error: SystemError(
+        kind: error.kind,
+        operation: "fs.sendFile",
+        subject: error.subject,
+        code: error.code,
+        message: error.message,
+      ),
+    ),
+  }
+}
+
+function invalidWriteCount(operation: String): SystemError {
+  return SystemError(
+    kind: Other,
+    operation: operation,
+    subject: None,
+    code: None,
+    message: "host write returned an invalid byte count",
+  )
 }
 
 /// Close either a read or write capability, consuming it exactly once.

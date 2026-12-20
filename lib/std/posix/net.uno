@@ -634,6 +634,35 @@ export function write(
   }
 }
 
+/// Send `head` followed by `body` in one writev(2) without concatenating or
+/// copying either. `bytesWritten` counts across both; on partial progress the
+/// caller resumes with the unwritten suffix (for example via `write`).
+export function writePair(
+  reactor: =Reactor,
+  connection: Connection,
+  head: Bytes,
+  body: Bytes,
+): =WriteStep {
+  let Reactor(=owned) = reactor
+  let Connection(found) = connection
+  let KernelWrite(=next, count, code) = kernel.writeConnectionPair(
+    reactor: owned,
+    connection: found,
+    head: head,
+    body: body,
+  )
+  return if (count >= 0) {
+    produce WriteProgress(reactor: Reactor(kernel: next), bytesWritten: count)
+  } else if (code == errnoAgain || code == errnoWouldBlock) {
+    produce WriteWouldBlock(reactor: Reactor(kernel: next))
+  } else {
+    produce WriteFailed(
+      reactor: Reactor(kernel: next),
+      error: hostFailure(operation: "net.writePair", code: code),
+    )
+  }
+}
+
 export function writeChannel(
   reactor: =Reactor,
   channel: WriteChannel,
