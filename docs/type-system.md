@@ -20,6 +20,11 @@ JSON layering.*
   a named proof is needed — **no** ambient `Done`/`std/done` (R-NO-DONE).
   `main` returns any `T` | `Result<T, E>` | `AsyncResult<T, E>`.
 - **`if` requires `else`.** There is no unit-typed one-armed `if`.
+- **Nominal walls are private-field shapes today.** `type Name = Carrier`
+  equations are rejected with **E0633** (§9); write
+  `type Port = Port(private value: Int)` instead.
+- **Dict/Set keys** are `Int`, `UInt`, `String`, `Bool`, or `U8`…`I32`; any
+  other key type is **E0811** (§10).
 
 ## 1. Goals
 
@@ -132,7 +137,7 @@ return `Bool` (R-NO-PROP / E0410); use conditions at the call site.
 | Type | Role |
 |------|------|
 | `String` | Text. Default length/ops count Unicode **code points**; expose UTF-16 length for FFI when required. |
-| `Never` | No value (panic, `return`, `?` fail arm). Not a runtime scalar. **Uninhabited**, not unit. |
+| `Never` | No value (panic, `return`, the propagating arm of `try`). Not a runtime scalar. **Uninhabited**, not unit. Nameable only as the return annotation of a diverging function or extern function (E0311 elsewhere). |
 
 **There is no `Nil`, `Unit`, `()`, or void type.**
 
@@ -330,7 +335,14 @@ string.fromUtf8 : Bytes → Result<String, _>
 
 ## 9. Abstract types (userland brands)
 
-Mechanism: **`type Name = Carrier`** is abstract (home-module wall).
+> **Implementation status.** The compiler rejects `type Name = Carrier` with
+> **E0633**; the equation-based mechanism and examples below are design intent.
+> The shipping brand is a single-constructor shape whose fields are private:
+> `export type Port = Port(private value: Int)`. The defining module constructs
+> and reads it freely; other modules use only its exported API, and
+> constructing it or reading `value` there is **E0634**.
+
+Mechanism (design intent): **`type Name = Carrier`** is abstract (home-module wall).
 
 - **Inside the home module:** `Name` and `Carrier` are the same type.
 - **Outside:** opaque — no construction, conversion, field access, or
@@ -430,7 +442,7 @@ Built-ins used with carriers and brands:
 | `Option<T>` | `None` \| `Some(T)` — optional **payload of type T** (ADT) |
 | `Result<T, E>` | `Ok(T)` \| `Err(E)` — success **payload T** or error **E** (ADT) |
 | `List<T>` | Immutable, array-backed; `T` must be a real type (no unit filler) |
-| `Dict<K, V>` | `K` restricted (comparable); prefer not to use raw `Float` keys |
+| `Dict<K, V>` | `K` ∈ `Int`, `UInt`, `String`, `Bool`, `U8`, `U16`, `U32`, `I8`, `I16`, `I32`; `Float`, `Bytes`, ADTs, records and functions are **E0811** |
 | `Set<T>` | Same key restrictions as `Dict` |
 | `AsyncResult<T, E>` | Typed future; completes `Ok(T)` or `Err(E)` — same no-unit rule as `Result` |
 

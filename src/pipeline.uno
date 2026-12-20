@@ -97,12 +97,14 @@ import {
   type Decl,
   type Expr,
   type MatchArm,
+  MatchArm,
   type TypeExpr,
   type Param,
   type Import,
   type ImportItem,
   type Ctor,
   type CtorField,
+  type ExternType,
   type ExternFn,
   ImpPlain,
   ImpAlias,
@@ -114,6 +116,7 @@ import {
   DType,
   DExtern,
   DExternTarget,
+  ExternDeclarations,
   ExternWeb,
   ExternPosix,
   DTest,
@@ -137,12 +140,14 @@ import {
   type NamedValue,
   type DictionaryEntry,
   type LabeledValue,
+  LabeledValue,
   ETry,
   ELetPattern,
   EReturn,
   EProduce,
   ETernary,
   ECall,
+  EVar,
   ETemplate,
   EBinary,
   EUnary,
@@ -741,16 +746,21 @@ function loadBuildGraph(path: String, target: BuildTarget): Result<BuildGraph, B
     },
     Ok(value) => Ok(value),
   }
+  return loadOverlayBuildGraph(entryPath: root.path, overlays: [root], target: target)
+}
+
+/// Every module named by `overlays` is read from its overlay, never from disk.
+function loadOverlayBuildGraph(entryPath: String, overlays: List<SourceOverlay>, target: BuildTarget): Result<BuildGraph, BuildFailure> {
   let graph = match target {
-    Posix => modules.loadGraphForPosixEmitCheckedWithOverlays(entryPath: root.path, overlays: [root]),
-    Web => modules.loadGraphForEmitCheckedWithOverlays(entryPath: root.path, overlays: [root]),
+    Posix => modules.loadGraphForPosixEmitCheckedWithOverlays(entryPath: entryPath, overlays: overlays),
+    Web => modules.loadGraphForEmitCheckedWithOverlays(entryPath: entryPath, overlays: overlays),
   }
   return match graph.diagnostics {
     [_, ..._] => { io.eprint(message: util.join(parts: graph.diagnostics, sep: "\n"))
       produce Err(BuildFailure(exitCode: 1))
     },
     [] => match graph.modules {
-      [] => { io.eprint(message: "error: checked graph contains no source modules for " + path)
+      [] => { io.eprint(message: "error: checked graph contains no source modules for " + entryPath)
         produce Err(BuildFailure(exitCode: 2))
       },
       [_, ..._] => if (targetGraphHasForbiddenImport(mods: graph.modules, target: target) == Yes) {
@@ -763,7 +773,7 @@ function loadBuildGraph(path: String, target: BuildTarget): Result<BuildGraph, B
           },
         }
       } else {
-        produce Ok(BuildGraph(entryPath: root.path, modules: graph.modules))
+        produce Ok(BuildGraph(entryPath: entryPath, modules: graph.modules))
       },
     },
   }
@@ -1315,6 +1325,10 @@ function prepareNativeModularFast(
 
 function prepareNativeWithProfile(path: String, outDir: String, verifyIr: Pred, profile: NativeProfile): Result<PreparedNative, BuildFailure> {
   let graph = try loadBuildGraph(path: path, target: Posix)
+  return prepareNativeGraph(graph: graph, outDir: outDir, verifyIr: verifyIr, profile: profile)
+}
+
+function prepareNativeGraph(graph: BuildGraph, outDir: String, verifyIr: Pred, profile: NativeProfile): Result<PreparedNative, BuildFailure> {
   // A posix build links an executable; without an entry `main` the emitter
   // would reference an undefined symbol and only the IR verifier would object.
   if (entryDeclaresMain(mods: graph.modules, entryPath: graph.entryPath) == No) {
@@ -1570,6 +1584,325 @@ export function checkPathBounded(sourcePath: String): Int {
       },
     },
   }
+}
+
+/// One `uno test` command-line input. A directory stands for the `*.uno`
+/// files below it that declare at least one `test` block, in path order.
+export type TestInput =
+  | TestFile(path: String)
+  | TestDirectory(path: String, files: List<String>)
+
+/// What one test source produced. A rejected source was already reported on
+/// stderr; `exitCode` is 1 when the checker rejects it and 2 for tool or I/O
+/// failures, as for `uno build`.
+export type TestFileResult =
+  | TestFileRan(passed: Int, failed: Int)
+  | TestFileWithoutTests
+  | TestFileRejected(exitCode: Int)
+
+/// A `test` block selected to run; `index` is its harness argument.
+type TestCase = TestCase(index: Int, name: String, body: List<Expr>)
+
+type TestCaseOutcome = TestCasePassed | TestCaseFailed(reason: String)
+
+type ParsedTestSource = ParsedTestSource(cases: List<TestCase>, rejected: Pred)
+
+let testHarnessCasePrefix: String = "unoTestHarnessCase"
+let testOutcomeMarker: String = "@@uno-test-outcome@@"
+let testHarnessOutcomeName: String = "unoTestHarnessOutcome"
+let testCaseTimeoutMilliseconds: Int = 300000
+
+/// Hidden entries and `node_modules` are never searched for tests.
+export function testInput(path: String): Result<TestInput, BuildFailure> {
+  let probe = try match runCompilerCommand(
+    cmd: "find", args: [path, "-maxdepth", "0", "-type", "d"], timeoutMilliseconds: 120000, stdoutBytes: 4194304, stderrBytes: 4194304,
+    environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+  ) {
+    Err(error) => {
+      io.eprint(message: "error: cannot inspect test input `" + path + "`: " + error.message)
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    Ok(capture) => Ok(capture),
+  }
+  // A missing or unreadable path is a file input; reading it reports the error.
+  if (compilerProcessExitCode(status: probe.status) != 0 || bytes.length(of: probe.stdout) == 0) {
+    return Ok(TestFile(path: path))
+  }
+  let listing = try match runCompilerCommand(
+    cmd: "find",
+    args: [path, "-mindepth", "1", "(", "-name", ".*", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-name", "*.uno", "-print"],
+    timeoutMilliseconds: 120000, stdoutBytes: 16777216, stderrBytes: 4194304,
+    environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+  ) {
+    Err(error) => {
+      io.eprint(message: "error: cannot list test directory `" + path + "`: " + error.message)
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    Ok(capture) => Ok(capture),
+  }
+  if (compilerProcessExitCode(status: listing.status) != 0) {
+    io.eprint(message: "error: cannot list test directory `" + path + "`: " + compilerProcessOutputText(contents: listing.stderr, operation: "find stderr"))
+    return Err(BuildFailure(exitCode: 2))
+  }
+  let files = list.sort(
+    over: testLines(contents: listing.stdout, at: 0, acc: []),
+    by: (left: String, right: String) => string.compare(left: left, right: right),
+  )
+  return Ok(TestDirectory(path: path, files: list.filter(over: files, where: (file: String) => match hostFs.readText(file: file, maximumBytes: 16777216) {
+    // Kept so that running it reports the read failure instead of hiding the file.
+    Err(_) => Keep,
+    Ok(source) => match parsedTestSource(source: source).cases {
+      [] => Drop,
+      _ => Keep,
+    },
+  })))
+}
+
+/// Non-empty newline-terminated lines; an unterminated tail is kept.
+function testLines(contents: Bytes, at: Int, acc: List<String>): List<String> {
+  let total = bytes.length(of: contents)
+  let end = match bytes.indexOf(in: contents, needle: bytes.fromUtf8(of: "\n"), from: at) {
+    Some(found) => found,
+    None => total,
+  }
+  let next = if (end == at) { produce acc } else { produce list.prepend(item: testOutputText(contents: bytes.slice(of: contents, from: at, to: end)), onto: acc) }
+  return if (end < total) {
+    produce testLines(contents: contents, at: match end + 1 { Ok(after) => after, Err(_) => panic("test output offset overflow") }, acc: next)
+  } else {
+    produce list.reverse(of: next)
+  }
+}
+
+function parsedTestSource(source: String): ParsedTestSource {
+  let lexed = lexer.lex(source: source)
+  let parsed = parser.parse(tokens: lexed.tokens)
+  return ParsedTestSource(
+    cases: testCases(decls: parsed.module.decls, index: 0, acc: []),
+    rejected: match lexed.diagnostics {
+      [_, ..._] => Yes,
+      [] => match parsed.diagnostics { [_, ..._] => Yes, [] => No },
+    },
+  )
+}
+
+function testCases(decls: List<Decl>, index: Int, acc: List<TestCase>): List<TestCase> {
+  return match decls {
+    [] => list.reverse(of: acc),
+    [DTest(name: name, body: body, span: _), ...rest] => testCases(
+      decls: rest,
+      index: match index + 1 { Ok(next) => next, Err(_) => panic("test index overflow") },
+      acc: list.prepend(item: TestCase(index: index, name: name, body: body), onto: acc),
+    ),
+    [_, ...rest] => testCases(decls: rest, index: index, acc: acc),
+  }
+}
+
+/// Check the source as `uno check` does, then compile one POSIX harness that
+/// runs a single selected test per process, so a panic fails only its test.
+export function runTestFile(path: String, filter: Option<String>, profile: NativeProfile, workDir: String): TestFileResult {
+  return match loadedRoot(path: path) {
+    Err(error) => {
+      io.eprint(message: "error: cannot read test source `" + path + "`: " + error.message)
+      produce TestFileRejected(exitCode: 2)
+    },
+    Ok(root) => {
+      let parsed = parsedTestSource(source: root.source)
+      let selected = match filter {
+        None => parsed.cases,
+        Some(text) => list.filter(over: parsed.cases, where: (selectedCase: TestCase) => if (util.contains(s: selectedCase.name, needle: text) == Yes) { produce Keep } else { produce Drop }),
+      }
+      // Source that does not parse is always checked, so its errors are reported.
+      produce match parsed.rejected {
+        Yes => runTestCases(path: path, root: root, selected: selected, profile: profile, workDir: workDir),
+        No => match parsed.cases {
+          [] => TestFileWithoutTests,
+          _ => match selected {
+            [] => TestFileRan(passed: 0, failed: 0),
+            _ => runTestCases(path: path, root: root, selected: selected, profile: profile, workDir: workDir),
+          },
+        },
+      }
+    },
+  }
+}
+
+function runTestCases(path: String, root: SourceOverlay, selected: List<TestCase>, profile: NativeProfile, workDir: String): TestFileResult {
+  return match loadOverlayBuildGraph(entryPath: root.path, overlays: [root], target: Posix) {
+    Err(failure) => TestFileRejected(exitCode: failure.exitCode),
+    Ok(_) => {
+      let directory = modules.dirOf(path: root.path)
+      let fileName = string.slice(
+        of: root.path,
+        from: match string.length(of: directory) + 1 { Ok(start) => start, Err(_) => panic("test path offset overflow") },
+        to: string.length(of: root.path),
+      )
+      let harness = SourceOverlay(
+        path: directory + "/__uno_test_harness__.uno",
+        source: testHarnessSource(fileName: fileName, selected: selected),
+      )
+      let cases = SourceOverlay(
+        path: root.path,
+        source: root.source + "\nfunction " + testHarnessOutcomeName + "<T>(value: T): String {\n  return inspect(value)\n}\n" + list.fold(over: selected, from: "", with: (acc: String, selectedCase: TestCase) => acc + testCaseFunction(selectedCase: selectedCase)),
+      )
+      produce match loadOverlayBuildGraph(entryPath: harness.path, overlays: [harness, cases], target: Posix) {
+        Err(_) => {
+          io.eprint(message: "error: internal: the generated test harness for `" + path + "` was rejected")
+          produce TestFileRejected(exitCode: 2)
+        },
+        Ok(graph) => match prepareNativeGraph(graph: graph, outDir: workDir, verifyIr: shouldVerifyNativeIr(profile: profile), profile: profile) {
+          Err(failure) => TestFileRejected(exitCode: failure.exitCode),
+          Ok(prepared) => {
+            let linked = linkNative(prepared: prepared, profile: profile)
+            produce if (linked != 0) {
+              produce TestFileRejected(exitCode: linked)
+            } else {
+              produce runTestCasesIn(binary: prepared.binFile, path: path, cases: selected, passed: 0, failed: 0)
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+function runTestCasesIn(binary: String, path: String, cases: List<TestCase>, passed: Int, failed: Int): TestFileResult {
+  return match cases {
+    [] => TestFileRan(passed: passed, failed: failed),
+    [selectedCase, ...rest] => match runTestCase(binary: binary, selectedCase: selectedCase) {
+      TestCasePassed => {
+        io.print(message: "PASS " + path + ": " + selectedCase.name)
+        produce runTestCasesIn(binary: binary, path: path, cases: rest, passed: match passed + 1 { Ok(next) => next, Err(_) => panic("test count overflow") }, failed: failed)
+      },
+      TestCaseFailed(reason) => {
+        io.print(message: "FAIL " + path + ": " + selectedCase.name + "\n" + util.join(parts: list.map(over: testLines(contents: bytes.fromUtf8(of: reason), at: 0, acc: []), transform: (line: String) => "    " + line), sep: "\n"))
+        produce runTestCasesIn(binary: binary, path: path, cases: rest, passed: passed, failed: match failed + 1 { Ok(next) => next, Err(_) => panic("test count overflow") })
+      },
+    },
+  }
+}
+
+/// `return` is statement-only (E0841), so only statement positions can hold
+/// one. Each operand becomes its `inspect` rendering through one generic
+/// helper: every case then has the harness signature `() => String`, whatever
+/// its success payload.
+function testCaseFunction(selectedCase: TestCase): String {
+  return "\nexport function " + testHarnessCasePrefix + util.intToString(n: selectedCase.index) + "(): String "
+    + fmt.formatExpr(e: EBlock(items: testReturnsInspected(items: selectedCase.body), span: diag.span(start: 0, end: 0))) + "\n"
+}
+
+function testReturnsInspected(items: List<Expr>): List<Expr> {
+  return list.map(over: items, transform: (item: Expr) => testReturnInspected(e: item))
+}
+
+function testReturnInspected(e: Expr): Expr {
+  return match e {
+    EReturn(inner: inner, span: span) => EReturn(
+      inner: ECall(callee: EVar(name: testHarnessOutcomeName, span: span), args: [LabeledValue(label: Some("value"), value: inner)], span: span),
+      span: span,
+    ),
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => EIf(
+      cond: cond,
+      thenItems: testReturnsInspected(items: thenItems),
+      elseItems: testReturnsInspected(items: elseItems),
+      span: span,
+    ),
+    EMatch(scrut: scrut, arms: arms, span: span) => EMatch(
+      scrut: scrut,
+      arms: list.map(over: arms, transform: (arm: MatchArm) => MatchArm(pattern: arm.pattern, guard: arm.guard, body: testReturnInspected(e: arm.body))),
+      span: span,
+    ),
+    EBlock(items: items, span: span) => EBlock(items: testReturnsInspected(items: items), span: span),
+    _ => e,
+  }
+}
+
+function testHarnessSource(fileName: String, selected: List<TestCase>): String {
+  let arms = list.fold(over: selected, from: "", with: (acc: String, selectedCase: TestCase) => acc
+    + "    [_, \"" + util.intToString(n: selectedCase.index) + "\"] => Some(subject." + testHarnessCasePrefix + util.intToString(n: selectedCase.index) + "()),\n")
+  return "import \"posix:env\"\n"
+    + "import \"posix:io\"\n"
+    + "import \"file:./" + util.escapeLiteral(s: fileName) + "\" as subject\n"
+    + "\n"
+    + "function selectedOutcome(arguments: List<String>): Option<String> {\n"
+    + "  return match arguments {\n"
+    + arms
+    + "    _ => None,\n"
+    + "  }\n"
+    + "}\n"
+    + "\n"
+    + "export function main(): Int {\n"
+    + "  return match selectedOutcome(arguments: env.args(unused: 0)) {\n"
+    + "    None => {\n"
+    + "      io.eprint(message: \"uno test harness: expected one selected test index\")\n"
+    + "      produce 2\n"
+    + "    },\n"
+    + "    Some(outcome) => {\n"
+    + "      io.print(message: \"\\n" + testOutcomeMarker + "\" + outcome)\n"
+    + "      produce 0\n"
+    + "    },\n"
+    + "  }\n"
+    + "}\n"
+}
+
+/// A test fails when it panics, exits abnormally, or returns an `Err`
+/// (spec §13.1); its own output is shown only when it fails.
+function runTestCase(binary: String, selectedCase: TestCase): TestCaseOutcome {
+  return match runCompilerCommand(
+    cmd: binary, args: [util.intToString(n: selectedCase.index)], timeoutMilliseconds: testCaseTimeoutMilliseconds,
+    stdoutBytes: 16777216, stderrBytes: 16777216,
+    environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
+  ) {
+    Err(error) => TestCaseFailed(reason: "did not complete: " + error.message),
+    Ok(Capture(status, outputBytes, errorBytes)) => {
+      let code = compilerProcessExitCode(status: status)
+      let stderr = testOutputText(contents: errorBytes)
+      let total = bytes.length(of: outputBytes)
+      produce match testOutcomeAt(contents: outputBytes, needle: bytes.fromUtf8(of: "\n" + testOutcomeMarker), at: 0, found: None) {
+        None => TestCaseFailed(reason: match util.startsWith(s: stderr, prefix: "uno panic: ") {
+          Yes => "panicked",
+          No => "exited with status " + util.intToString(n: code) + " before returning",
+        } + testCapturedOutput(stdout: testOutputText(contents: outputBytes), stderr: stderr)),
+        Some(marker) => {
+          let own = testOutputText(contents: bytes.slice(of: outputBytes, from: 0, to: marker))
+          let start = match marker + bytes.length(of: bytes.fromUtf8(of: "\n" + testOutcomeMarker)) { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
+          let returned = testOutputText(contents: bytes.slice(of: outputBytes, from: start, to: total))
+          // The harness ends its outcome line with one newline.
+          let outcome = if (util.endsWith(s: returned, suffix: "\n") == Yes) {
+            produce string.slice(of: returned, from: 0, to: match string.length(of: returned) - 1 { Ok(end) => end, Err(_) => panic("test outcome length overflow") })
+          } else {
+            produce returned
+          }
+          produce if (code != 0) {
+            produce TestCaseFailed(reason: "exited with status " + util.intToString(n: code) + " after returning " + outcome + testCapturedOutput(stdout: own, stderr: stderr))
+          } else if (util.startsWith(s: outcome, prefix: "Err(") == Yes) {
+            produce TestCaseFailed(reason: "returned " + outcome + testCapturedOutput(stdout: own, stderr: stderr))
+          } else {
+            produce TestCasePassed
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Byte offset of the newline that starts the harness's final outcome line.
+function testOutcomeAt(contents: Bytes, needle: Bytes, at: Int, found: Option<Int>): Option<Int> {
+  return match bytes.indexOf(in: contents, needle: needle, from: at) {
+    None => found,
+    Some(next) => testOutcomeAt(contents: contents, needle: needle, at: match next + 1 { Ok(after) => after, Err(_) => panic("test outcome offset overflow") }, found: Some(next)),
+  }
+}
+
+function testOutputText(contents: Bytes): String {
+  return match bytes.toUtf8(of: contents) {
+    Some(text) => text,
+    None => "<" + util.intToString(n: bytes.length(of: contents)) + " bytes of non-UTF-8 output>",
+  }
+}
+
+function testCapturedOutput(stdout: String, stderr: String): String {
+  let out = if (string.length(of: stdout) == 0) { produce "" } else { produce "\nstdout:\n" + stdout }
+  return if (string.length(of: stderr) == 0) { produce out } else { produce out + "\nstderr:\n" + stderr }
 }
 
 function graphImportsScheme(mods: List<LoadedModule>, scheme: String): Pred {
@@ -5803,47 +6136,200 @@ function lspMemberCompletions(
   source: String,
   offset: Int,
 ): String {
+  let path = uriToPath(uri: uri)
   return match lspImportedModulePath(base: base, imports: module.imports) {
-    Some(path) => lspModuleExportCompletions(
+    Some(importPath) => lspModuleExportCompletions(
       state: state,
-      fromPath: uriToPath(uri: uri),
-      path: path,
+      fromPath: path,
+      path: importPath,
     ),
-    None => match check.inferredBindingNominalTypeAt(
-      module: module,
-      functions: modules.importedFunctionsFor(
-        imports: module.imports,
-        fromPath: uriToPath(uri: uri),
-        loaded: lspLoadedModules(
-          state: state,
-          skipPath: uriToPath(uri: uri),
-          acc: [],
-        ),
-      ),
-      functionName: lspFunctionNameAt(source: source, offset: offset),
-      bindingName: base,
-      offset: offset,
-    ) {
-      Some(typeName) => lspShapeCompletionsForType(
-        decls: module.decls,
-        typeName: typeName,
-        acc: "",
-      ),
-      None => match lspBindingTypeName(
-        name: base,
-        decls: module.decls,
-        source: source,
+    None => {
+      // Imported interfaces come from the document's real import graph, as in
+      // `lspAnalyzeSource`, so a dependency need not be open in the editor.
+      let loaded = if (path == "") {
+        produce []
+      } else {
+        produce modules.loadImportGraphWithOverlays(
+          entryPath: path,
+          overlays: list.prepend(item: SourceOverlay(path: path, source: source), onto: lspOverlays(state: state, skipPath: path, acc: [])),
+          preloaded: lspCachedLibrary(state: state, acc: []),
+        ).modules
+      }
+      let typeName = match check.inferredBindingNominalTypeAt(
+        module: module,
+        functions: modules.importedFunctionsFor(imports: module.imports, fromPath: path, loaded: loaded),
+        functionName: lspFunctionNameAt(source: source, offset: offset),
+        bindingName: base,
         offset: offset,
       ) {
-        Some(typeName) => lspShapeCompletionsForType(
-          decls: module.decls,
-          typeName: typeName,
-          acc: "",
-        ),
+        Some(inferred) => Some(inferred),
+        None => lspBindingTypeName(name: base, decls: module.decls, source: source, offset: offset),
+      }
+      produce match typeName {
         None => "",
+        Some(name) => lspFieldCompletions(module: module, fromPath: path, loaded: loaded, typeName: name),
+      }
+    },
+  }
+}
+
+/// Offer exactly the fields `uno check` lets this module read (E0601, E0634).
+/// A checker nominal `owner::Name` names its defining module; a written
+/// annotation names a local type, a named type import, or `alias.Name`.
+function lspFieldCompletions(module: Module, fromPath: String, loaded: List<LoadedModule>, typeName: String): String {
+  return match lspNominalSeparator(name: typeName, at: 0, found: None) {
+    Some(at) => lspImportedTypeFields(
+      owner: Some(string.slice(of: typeName, from: 0, to: at)),
+      path: "",
+      loaded: loaded,
+      typeName: string.slice(of: typeName, from: match at + 2 { Ok(start) => start, Err(_) => panic("nominal offset overflow") }, to: string.length(of: typeName)),
+    ),
+    None => match lspTypeFields(decls: module.decls, allDecls: module.decls, typeName: typeName, sameModule: Yes) {
+      Some(items) => items,
+      None => match lspQualifiedTypeName(name: typeName, at: 0) {
+        Some(dot) => match lspImportedModulePath(base: string.slice(of: typeName, from: 0, to: dot), imports: module.imports) {
+          None => "",
+          Some(importPath) => lspImportedTypeFields(
+            owner: None,
+            path: lspImportSourcePath(fromPath: fromPath, importPath: importPath),
+            loaded: loaded,
+            typeName: string.slice(of: typeName, from: match dot + 1 { Ok(start) => start, Err(_) => panic("type name offset overflow") }, to: string.length(of: typeName)),
+          ),
+        },
+        None => match lspNamedTypeImportPath(imports: module.imports, typeName: typeName) {
+          None => "",
+          Some(importPath) => lspImportedTypeFields(
+            owner: None,
+            path: lspImportSourcePath(fromPath: fromPath, importPath: importPath),
+            loaded: loaded,
+            typeName: typeName,
+          ),
+        },
       },
     },
   }
+}
+
+/// Another module's type: its private fields are never offered.
+function lspImportedTypeFields(owner: Option<String>, path: String, loaded: List<LoadedModule>, typeName: String): String {
+  return match list.fold(over: loaded, from: None, with: (found: Option<LoadedModule>, candidate: LoadedModule) => match found {
+    Some(value) => Some(value),
+    None => if (match owner { Some(identity) => modules.nominalOwner(path: candidate.path) == identity, None => candidate.path == path }) {
+      produce Some(candidate)
+    } else {
+      produce None
+    },
+  }) {
+    None => "",
+    Some(defining) => match lspTypeFields(decls: defining.module.decls, allDecls: defining.module.decls, typeName: typeName, sameModule: No) {
+      Some(items) => items,
+      None => "",
+    },
+  }
+}
+
+/// `None` when `decls` does not declare `typeName`. Only a single-constructor
+/// shape, a subset of exactly one shape constructor, or an extern carrier has
+/// fields; a multi-constructor ADT has none.
+function lspTypeFields(decls: List<Decl>, allDecls: List<Decl>, typeName: String, sameModule: Pred): Option<String> {
+  return match decls {
+    [] => None,
+    [decl, ...rest] => match decl {
+      DType(name: name, linear: _, generics: _, ctors: ctors, exported: _, span: _) => if (name == typeName) {
+        produce Some(match ctors {
+          [CtorShape(name: _, fields: fields)] => lspFieldItems(fields: fields, sameModule: sameModule, acc: ""),
+          _ => "",
+        })
+      } else {
+        produce lspTypeFields(decls: rest, allDecls: allDecls, typeName: typeName, sameModule: sameModule)
+      },
+      DTypeSubset(name: name, linear: _, generics: _, constructors: constructors, parent: parent, exported: _, span: _) => if (name == typeName) {
+        produce Some(match constructors {
+          [constructor] => lspSubsetShapeFields(decls: allDecls, parent: parent, constructor: constructor, sameModule: sameModule),
+          _ => "",
+        })
+      } else {
+        produce lspTypeFields(decls: rest, allDecls: allDecls, typeName: typeName, sameModule: sameModule)
+      },
+      DExternTarget(path: _, target: _, body: ExternDeclarations(types: types, functionTypes: _, constants: _, callbacks: _, functions: _), span: _) => match list.fold(over: types, from: None, with: (found: Option<String>, foreignType: ExternType) => match found {
+        Some(value) => Some(value),
+        None => if (foreignType.local == typeName) {
+          produce Some(match foreignType.carrier {
+            Some(field) => lspAppendCompletion(acc: "", name: field, kind: 5, detail: "Int"),
+            None => "",
+          })
+        } else {
+          produce None
+        },
+      }) {
+        Some(items) => Some(items),
+        None => lspTypeFields(decls: rest, allDecls: allDecls, typeName: typeName, sameModule: sameModule),
+      },
+      _ => lspTypeFields(decls: rest, allDecls: allDecls, typeName: typeName, sameModule: sameModule),
+    },
+  }
+}
+
+function lspSubsetShapeFields(decls: List<Decl>, parent: String, constructor: String, sameModule: Pred): String {
+  return list.fold(over: decls, from: "", with: (acc: String, decl: Decl) => match decl {
+    DType(name: name, linear: _, generics: _, ctors: ctors, exported: _, span: _) => if (name == parent) {
+      produce list.fold(over: ctors, from: acc, with: (items: String, ctor: Ctor) => match ctor {
+        CtorShape(name: ctorName, fields: fields) => if (ctorName == constructor) {
+          produce lspFieldItems(fields: fields, sameModule: sameModule, acc: items)
+        } else {
+          produce items
+        },
+        _ => items,
+      })
+    } else {
+      produce acc
+    },
+    _ => acc,
+  })
+}
+
+function lspFieldItems(fields: List<CtorField>, sameModule: Pred, acc: String): String {
+  return list.fold(over: fields, from: acc, with: (items: String, field: CtorField) => if (field.isPrivate && sameModule == No) {
+    produce items
+  } else {
+    produce lspAppendCompletion(acc: items, name: field.name, kind: 5, detail: fmt.formatType(ty: field.ty))
+  })
+}
+
+/// Offset of the last `::` in a checker nominal type name.
+function lspNominalSeparator(name: String, at: Int, found: Option<Int>): Option<Int> {
+  let next = match at + 1 { Ok(value) => value, Err(_) => panic("nominal offset overflow") }
+  return if (!(next < string.length(of: name))) {
+    produce found
+  } else if (util.charAt(s: name, i: at) == ":" && util.charAt(s: name, i: next) == ":") {
+    produce lspNominalSeparator(name: name, at: next, found: Some(at))
+  } else {
+    produce lspNominalSeparator(name: name, at: next, found: found)
+  }
+}
+
+function lspQualifiedTypeName(name: String, at: Int): Option<Int> {
+  return if (!(at < string.length(of: name))) {
+    produce None
+  } else if (util.charAt(s: name, i: at) == ".") {
+    produce Some(at)
+  } else {
+    produce lspQualifiedTypeName(name: name, at: match at + 1 { Ok(value) => value, Err(_) => panic("type name offset overflow") })
+  }
+}
+
+function lspNamedTypeImportPath(imports: List<Import>, typeName: String): Option<String> {
+  return list.fold(over: imports, from: None, with: (found: Option<String>, imp: Import) => match found {
+    Some(value) => Some(value),
+    None => match imp {
+      ImpNamed(path: path, items: items, span: _) => if (list.fold(over: items, from: false, with: (named: Bool, item: ImportItem) => named || (item.isType && item.name == typeName))) {
+        produce Some(path)
+      } else {
+        produce None
+      },
+      _ => None,
+    },
+  })
 }
 
 function lspCompletionImports(imports: List<Import>, acc: String): String {
@@ -6108,59 +6594,6 @@ function lspCompletionExportDecls(decls: List<Decl>, acc: String): String {
   }
 }
 
-function lspCompletionNames(names: List<String>, acc: String): String {
-  return match names {
-    [] => acc,
-    [name, ...rest] => {
-      let piece = "{\"label\":" + jsonStringLiteral(s: name) + ",\"kind\":3}"
-      produce lspCompletionNames(
-        names: rest,
-        acc: if (acc == "") { produce piece } else { produce acc + "," + piece },
-      )
-    },
-  }
-}
-
-/// When an incomplete field expression prevents precise checking, constructor
-/// shape fields are still safe completion candidates. Crucially, this returns
-/// only fields (never the unrelated keyword fallback).
-function lspShapeCompletions(decls: List<Decl>, acc: String): String {
-  return match decls {
-    [] => acc,
-    [decl, ...rest] => lspShapeCompletions(
-      decls: rest,
-      acc: match decl {
-        DType(name: _, linear: _, generics: _, ctors: ctors, exported: _, span: _) =>
-          lspCtorShapeCompletions(ctors: ctors, acc: acc),
-        _ => acc,
-      },
-    ),
-  }
-}
-
-function lspShapeCompletionsForType(
-  decls: List<Decl>,
-  typeName: String,
-  acc: String,
-): String {
-  return match decls {
-    [] => acc,
-    [decl, ...rest] => match decl {
-      DType(name: name, linear: _, generics: _, ctors: ctors, exported: _, span: _) =>
-        if (name == typeName) {
-          produce lspCtorShapeCompletions(ctors: ctors, acc: acc)
-        } else {
-          produce lspShapeCompletionsForType(
-            decls: rest,
-            typeName: typeName,
-            acc: acc,
-          )
-        },
-      _ => lspShapeCompletionsForType(decls: rest, typeName: typeName, acc: acc),
-    },
-  }
-}
-
 function lspLocalCompletions(
   module: Module,
   functions: List<ImportedFunction>,
@@ -6292,32 +6725,6 @@ function lspAppendCompletion(
     + ",\"kind\":" + util.intToString(n: kind)
     + ",\"detail\":" + jsonStringLiteral(s: detail) + "}"
   return if (acc == "") { produce piece } else { produce acc + "," + piece }
-}
-
-function lspCtorShapeCompletions(ctors: List<Ctor>, acc: String): String {
-  return match ctors {
-    [] => acc,
-    [ctor, ...rest] => lspCtorShapeCompletions(
-      ctors: rest,
-      acc: match ctor {
-        CtorShape(name: _, fields: fields) => lspCompletionNames(
-          names: lspCtorFieldNames(fields: fields, acc: []),
-          acc: acc,
-        ),
-        _ => acc,
-      },
-    ),
-  }
-}
-
-function lspCtorFieldNames(fields: List<CtorField>, acc: List<String>): List<String> {
-  return match fields {
-    [] => acc,
-    [field, ...rest] => lspCtorFieldNames(
-      fields: rest,
-      acc: list.append(item: field.name, onto: acc),
-    ),
-  }
 }
 
 function lspCompletionKeywords(names: List<String>, acc: String): String {

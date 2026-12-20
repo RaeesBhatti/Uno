@@ -8,19 +8,24 @@ duplicating them (law 6).
 
 ## Scope cuts (iteration budget)
 
-- **No `uno test` runner, `uno doc`, package manager, source maps,
-  `.d.ts` emission, `--check-externs`.** Spec §12.5/§14/§15 mention them; the
-  deliverable definition is `check`/`fmt`/`build` plus a thin `uno lsp`
+- **No `uno doc`, package manager, source maps, `.d.ts` emission,
+  `--check-externs`.** Spec §12.5/§14/§15 mention them; the deliverable
+  definition is `check`/`fmt`/`build`/`run`/`test` plus a thin `uno lsp`
   language-server subset for editor support — remaining items cut consciously,
-  not silently.
+  not silently. (`uno test` was cut here until R-UNO-TEST.)
 - **`uno lsp` is delivered** (stdio Language Server Protocol 3.17 subset):
   initialize/shutdown, textDocument sync (full), publishDiagnostics from
   `check`, formatting via `fmt`, compiler-backed hover/definition, document
   symbols, scoped/type-aware completion, labeled signature help,
   references/rename, quick fixes, and semantic tokens. Open `file:` modules
   form a versioned workspace and dependent diagnostics are republished.
-- **`test` blocks are parsed and type-checked (M5) but never run** (no test
-  runner); stripped from builds per §13.1.
+  Member completion offers exactly the fields `uno check` admits: a
+  single-constructor shape, a one-constructor subset or an extern carrier
+  (never a multi-constructor ADT, E0601), with another module's private fields
+  omitted (E0634). Imported types are resolved through the document's import
+  graph, so the defining module need not be open.
+- **`test` blocks are parsed and type-checked (M5)**, stripped from builds
+  per §13.1, and run only by `uno test` (R-UNO-TEST).
 - **`web:*` is the browser host surface**, not a compatibility layer for a
   server-side JavaScript target.
 
@@ -1079,7 +1084,8 @@ product-visible choices that production formatter code may depend on.
   - `E0811` illegal Dict/Set key type (§10.2)
   - `E0820` template hole missing `toString(of: T): String` in T's home (R-TEMPLATE-TOSTRING / §2.3)
   - `E0830` exported `main` wrong shape (§8.5)
-  - `E0840` `?` outside Result/AsyncResult-propagating context or wrong Err type
+  - `E0840` `try` outside a Result-returning function body (including lambdas and
+    `test` blocks), `try` on a non-`Result`, or `await` outside `async`
   - `E0841` `return` type mismatch or `return` outside a function
   - `E0860` `schema.shape` without an explicit `Schema<T>` annotation
   - `E0861` `schema.shape` with a non-literal field record or non-shape target
@@ -1236,7 +1242,8 @@ application code. Genuinely unknown JSON trees use the separate closed ADT in
   This preserves early-return semantics across nested expressions (IIFE-safe).
 
 - **Cuts reaffirmed:** no `.d.ts`, no source maps, no `uno test` runner
-  (`test` decls typechecked, stripped from build output).
+  (`test` decls typechecked, stripped from build output). The runner was
+  later added by R-UNO-TEST; test blocks remain stripped from builds.
 
 ## Hardening (M7)
 
@@ -3493,3 +3500,53 @@ environment settings. As with R-RUN-CACHE, replacement of system linker startup
 objects/shared libraries in place is outside the identity contract; replacing
 an arbitrary tool wrapper's external script dependencies is likewise outside
 executable-content identity. Tool wrappers used by tests exec the real tools.
+
+## R-TRY — Prefix `try` replaces postfix `?` propagation (recorded 2026-12)
+
+`try e` is the only propagation form; the postfix `?` operator no longer
+exists (`?` survives only in `?.`, `??` and the R-TERNARY conditional).
+
+- `try` is a prefix operator whose operand extends to the end of the
+  expression (parsed at minimum binding power), so it takes a whole pipeline:
+  `let raw = try path |> fs.read |> result.mapErr(to: IoError)`.
+- The operand must be `Result<T, E>`; `try` yields `T` or returns `Err(e)`
+  from the enclosing function, whose error type must unify with `E`.
+  `Option` and unawaited `AsyncResult` operands are **E0840**; in an `async`
+  function, write `try await task`.
+- Placement: directly in a `function` body. Inside a lambda or a `test`
+  block it is **E0840**. `uno fmt` warns when `try` is not a `let` value,
+  a statement, or a `return`/`produce` operand.
+- Linear values: at a `try`, every other live linear binding must already be
+  consumed (R-LINEAR).
+
+## R-UNO-TEST — `uno test` runs test blocks (recorded 2026-12)
+
+`uno test [--filter TEXT] [--native-profile release|fast] [--] <file.uno|dir>...`
+
+- **Inputs.** A file is one source. A directory stands for the `*.uno` files
+  below it, in path order, that declare at least one `test` block; hidden
+  entries and `node_modules` are skipped. An explicit file without tests is
+  reported with a note.
+- **Selection.** `--filter` keeps tests whose name contains the text
+  (substring, case-sensitive). The profile defaults to `release`, as for
+  `build` and `run`.
+- **Checking.** Each source's POSIX module graph is checked exactly as
+  `uno check` does; a rejected source prints its diagnostics, runs no tests and
+  makes the command exit 1.
+- **Harness.** The compiler copies each selected test body into an exported
+  function of the source module (test blocks themselves stay stripped) and
+  generates an entry module whose `main` runs the one test named by its
+  argument. Every `return` operand is rendered with `inspect` through a
+  generic helper, so one harness signature serves every success payload. The
+  harness is compiled once per source into a run-cache work directory that is
+  removed afterwards; source files are never written.
+- **Outcome.** Each test runs in its own process (300 s limit), so a panic
+  fails only that test. A test fails when it panics or exits abnormally, or
+  when its returned value renders as `Err(…)` (spec §13.1); any other value
+  passes, including `false`. A module that declares its own `Err` constructor
+  shadows the prelude one, and its values are reported the same way.
+- **Report and exit.** `PASS <file>: <name>` / `FAIL <file>: <name>` lines,
+  failure detail and the test's captured output indented below, then
+  `N passed, M failed`. Exit 0 only when every selected test passed; 1 for a
+  failed test, a checker-rejected source, or a run in which no test ran;
+  2 for argument errors (before any work) and tool or I/O failures.

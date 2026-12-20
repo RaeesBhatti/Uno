@@ -1,6 +1,6 @@
 // Self-hosted Uno compiler — CLI entry.
 //
-// Subcommands: check | fmt | build | prove | run | lsp | help | version
+// Subcommands: check | fmt | build | prove | run | test | lsp | help | version
 //
 // Script mode (POSIX shebang):
 //   #!/usr/bin/env uno
@@ -35,6 +35,7 @@ import "file:./version.uno" as version
 import {
   type LspSession, type BuildTarget, Posix, Web,
   type NativeProfile, NativeRelease, type BuildArtifact, WebArtifact, NativeArtifact, Formatted, type BuildFailure, BuildFailure,
+  TestFile, TestDirectory, TestFileRan, TestFileWithoutTests, TestFileRejected,
 } from "file:./pipeline.uno"
 import "file:./native_cache.uno" as runCache
 import { type RunCache } from "file:./native_cache.uno"
@@ -74,6 +75,13 @@ type RunInvocation = RunInvocation(
 
 type FmtRequest = FmtRequest(sources: SourceList, checkOnly: Pred)
 
+/// `uno test` resolves its native profile once in `parseTestArgs`.
+type TestRequest = TestRequest(inputs: SourceList, filter: Option<String>, profile: NativeProfile)
+
+/// Running totals across every test source; `exitCode` is the worst source
+/// rejection so far (1 checker, 2 tool or I/O), 0 when none was rejected.
+type TestTotals = TestTotals(passed: Int, failed: Int, rejected: Int, exitCode: Int)
+
 export function main(): Int {
   let argv = env.args(unused: 0)
   return match list.tail(of: argv) {
@@ -95,7 +103,7 @@ export function main(): Int {
 }
 
 function printUsage(): void {
-  io.eprint(message: "usage: uno <check|fmt|build|prove|run|lsp|help|version> ...")
+  io.eprint(message: "usage: uno <check|fmt|build|prove|run|test|lsp|help|version> ...")
   io.eprint(message: "  check [--] <file.uno>...         typecheck module graph")
   io.eprint(message: "  fmt [--check] [--] <file.uno>... format (or check formatting)")
   io.eprint(message: "  build [--out dir] [--target posix|web] [--native-profile release|fast] [--] <file.uno>")
@@ -105,6 +113,9 @@ function printUsage(): void {
   io.eprint(message: "  run [--native-profile release|fast] [--cache-dir DIR] [--] <file.uno> [args...]")
   io.eprint(message: "                                   check, compile POSIX (cached link), exec (shebang)")
   io.eprint(message: "                                   args after the source belong to the program")
+  io.eprint(message: "  test [--filter TEXT] [--native-profile release|fast] [--] <file.uno|dir>...")
+  io.eprint(message: "                                   run `test` blocks (a dir means its *.uno files with tests)")
+  io.eprint(message: "                                   one process per test; exit 0 iff every selected test passes")
   io.eprint(message: "  lsp                              Language Server (stdio)")
   io.eprint(message: "  help | version                   about this compiler")
   io.eprint(message: "")
@@ -135,6 +146,8 @@ function dispatch(cmd: String, args: List<String>): Int {
       produce cmdProve(args: args)
     } else if (cmd == "run") {
       produce cmdRun(args: args)
+    } else if (cmd == "test") {
+      produce cmdTest(args: args)
     } else if (cmd == "lsp") {
       produce cmdLsp(seed: 0)
     } else if (isScriptPath(path: cmd) == Yes) {
@@ -333,6 +346,146 @@ function runInvocation(source: String, programArguments: List<String>, profile: 
       profile: match profile { Some(value) => value, None => NativeRelease },
       cacheRoot: cacheRoot,
     ))
+  }
+}
+
+let testUsage: String = "uno test [--filter TEXT] [--native-profile release|fast] [--] <file.uno|dir>..."
+
+/// Each test source is compiled into its own run-cache work directory, which
+/// is removed before the next source starts.
+function cmdTest(args: List<String>): Int {
+  return match parseTestArgs(args: args, filter: None, profile: None, sources: [], optionsEnded: No) {
+    Err(error) => rejectArguments(message: error.message, usage: testUsage),
+    Ok(request) => match runCacheRoot(configured: None) {
+      Err(error) => { io.eprint(message: "error: " + error.message) produce 2 },
+      Ok(root) => match runCache.open(root: root) {
+        Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce 2 },
+        Ok(cache) => {
+          let totals = list.fold(
+            over: list.prepend(item: request.inputs.first, onto: request.inputs.rest),
+            from: TestTotals(passed: 0, failed: 0, rejected: 0, exitCode: 0),
+            with: (acc: TestTotals, input: String) => match pipeline.testInput(path: input) {
+              Err(failure) => testRejected(totals: acc, exitCode: failure.exitCode),
+              Ok(TestFile(path)) => testSource(cache: cache, request: request, path: path, explicit: Yes, totals: acc),
+              Ok(TestDirectory(path, files)) => match files {
+                [] => {
+                  io.print(message: "note: " + path + ": no `.uno` file declares a `test` block")
+                  produce acc
+                },
+                _ => list.fold(over: files, from: acc, with: (inner: TestTotals, file: String) => testSource(cache: cache, request: request, path: file, explicit: No, totals: inner)),
+              },
+            },
+          )
+          io.print(message: util.intToString(n: totals.passed) + " passed, " + util.intToString(n: totals.failed) + " failed"
+            + if (totals.rejected == 0) { produce "" } else { produce "; " + util.intToString(n: totals.rejected) + " source(s) could not be tested" })
+          produce if (totals.exitCode != 0) {
+            produce totals.exitCode
+          } else if (totals.failed > 0) {
+            produce 1
+          } else if (totals.passed == 0) {
+            io.eprint(message: match request.filter {
+              None => "error: no tests ran",
+              Some(text) => "error: no test name contains `" + text + "`",
+            })
+            produce 1
+          } else {
+            produce 0
+          }
+        },
+      },
+    },
+  }
+}
+
+function testSource(cache: RunCache, request: TestRequest, path: String, explicit: Pred, totals: TestTotals): TestTotals {
+  return match runCache.createWorkDirectory(cache: cache) {
+    Err(error) => {
+      io.eprint(message: "error: run cache: " + error.message)
+      produce testRejected(totals: totals, exitCode: 2)
+    },
+    Ok(workDir) => {
+      let result = pipeline.runTestFile(path: path, filter: request.filter, profile: request.profile, workDir: workDir)
+      let cleaned = match runCache.removeWorkDirectory(cache: cache, directory: workDir) {
+        Err(error) => {
+          io.eprint(message: "error: run cache cleanup: " + error.message)
+          produce testRejected(totals: totals, exitCode: 2)
+        },
+        Ok(_) => totals,
+      }
+      produce match result {
+        TestFileRan(passed, failed) => TestTotals(
+          passed: match cleaned.passed + passed { Ok(value) => value, Err(_) => panic("test count overflow") },
+          failed: match cleaned.failed + failed { Ok(value) => value, Err(_) => panic("test count overflow") },
+          rejected: cleaned.rejected,
+          exitCode: cleaned.exitCode,
+        ),
+        TestFileWithoutTests => {
+          // Directory discovery only yields sources that declare tests.
+          if (explicit == Yes) {
+            io.print(message: "note: " + path + ": declares no `test` blocks")
+          }
+          produce cleaned
+        },
+        TestFileRejected(exitCode) => testRejected(totals: cleaned, exitCode: exitCode),
+      }
+    },
+  }
+}
+
+function testRejected(totals: TestTotals, exitCode: Int): TestTotals {
+  return TestTotals(
+    passed: totals.passed,
+    failed: totals.failed,
+    rejected: match totals.rejected + 1 { Ok(value) => value, Err(_) => panic("test count overflow") },
+    exitCode: if (exitCode > totals.exitCode) { produce exitCode } else { produce totals.exitCode },
+  )
+}
+
+/// `release` is the default native profile, as for `uno build` and `uno run`.
+function parseTestArgs(
+  args: List<String>,
+  filter: Option<String>,
+  profile: Option<NativeProfile>,
+  sources: List<String>,
+  optionsEnded: Pred,
+): Result<TestRequest, ArgumentError> {
+  return match args {
+    [] => match finishSources(sources: sources) {
+      Err(error) => Err(error),
+      Ok(inputs) => Ok(TestRequest(inputs: inputs, filter: filter, profile: match profile { Some(value) => value, None => NativeRelease })),
+    },
+    [arg, ...rest] => if (optionsEnded == No && arg == "--") {
+      produce parseTestArgs(args: rest, filter: filter, profile: profile, sources: sources, optionsEnded: Yes)
+    } else if (arg == "") {
+      produce Err(ArgumentError(message: "empty source path"))
+    } else if (optionsEnded == No && arg == "--filter") {
+      produce match filter {
+        Some(_) => Err(ArgumentError(message: "duplicate `--filter`")),
+        None => match rest {
+          [] => Err(ArgumentError(message: "missing value for `--filter`")),
+          [value, ...after] => if (value == "") {
+            produce Err(ArgumentError(message: "empty value for `--filter` is not allowed"))
+          } else {
+            produce parseTestArgs(args: after, filter: Some(value), profile: profile, sources: sources, optionsEnded: optionsEnded)
+          },
+        },
+      }
+    } else if (optionsEnded == No && arg == "--native-profile") {
+      produce match profile {
+        Some(_) => Err(ArgumentError(message: "duplicate `--native-profile`")),
+        None => match rest {
+          [] => Err(ArgumentError(message: "missing value for `--native-profile`")),
+          [value, ...after] => match pipeline.parseNativeProfile(value: value) {
+            None => Err(ArgumentError(message: "unknown native profile `" + value + "` (expected release or fast)")),
+            Some(selected) => parseTestArgs(args: after, filter: filter, profile: Some(selected), sources: sources, optionsEnded: optionsEnded),
+          },
+        },
+      }
+    } else if (optionsEnded == No && util.startsWith(s: arg, prefix: "-") == Yes) {
+      produce Err(ArgumentError(message: "unknown test option `" + arg + "` (use `--` before a source starting with `-`)"))
+    } else {
+      produce parseTestArgs(args: rest, filter: filter, profile: profile, sources: list.append(item: arg, onto: sources), optionsEnded: optionsEnded)
+    },
   }
 }
 
