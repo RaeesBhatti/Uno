@@ -669,6 +669,9 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "net_loopback", source: "src/corpus/posix/net_loopback.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "http_server_loopback", source: "src/corpus/posix/http_server_loopback.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "http_server_streaming_body", source: "src/corpus/posix/http_server_streaming_body.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "http_server_shared_port", source: "tests/build_programs/http_server_shared_port.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "http_request_target_canonical", source: "tests/build_programs/http_request_target_canonical.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "http_header_name_tokens", source: "tests/build_programs/http_header_name_tokens.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "net_stream_channel", source: "src/corpus/posix/net_stream_channel.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "reactive_process", source: "src/corpus/posix/reactive_process.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "terminal_pty", source: "src/corpus/posix/terminal_pty.uno", check: NativeZero(profile: FastNative)),
@@ -3481,7 +3484,12 @@ function compilerProofs(uno: String): Int {
   let naming = proofNamingChecks(uno: uno)
   let erased = proofImportErasure(uno: uno)
   let webOverride = proofWebOverrideRejects(uno: uno)
-  if (cases == 0 && naming == 0 && erased == 0 && webOverride == 0) {
+  let soundness = releaseRunners(runners: [
+    ReleaseRunner(name: "proof soundness regressions", args: [
+      "tests/proof/soundness-regressions.mjs", uno,
+    ], seconds: 90),
+  ], fail: 0)
+  if (cases == 0 && naming == 0 && erased == 0 && webOverride == 0 && soundness == 0) {
     return 0
   } else {
     return 1
