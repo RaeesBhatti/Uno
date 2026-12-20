@@ -31,6 +31,17 @@ const cases = [
   { name: "calc positive control", dir: "calc-rematch", entry: "app.uno", laws: "calc", proofs: "calc-ok", targets: both, exit: 0, marker: "Uno source function laws proved: 1" },
   { name: "re-split of a refined value", dir: "calc-rematch", entry: "app.uno", laws: "rematch", targets: ["posix"], exit: 1, marker: "was already split by an enclosing proof match" },
   { name: "nested splits of distinct values", dir: "calc-rematch", entry: "app.uno", laws: "nested", targets: both, exit: 0, marker: "Uno source function laws proved: 1" },
+  // Review follow-up: a prelude `Some(v)` arm binds `v` at the payload type.
+  { name: "calc step typed through Option payload", dir: "option-payload", entry: "app.uno", laws: "box", proofs: "box-wrong-type", targets: ["posix"], exit: 1, marker: "calc expression has type `List<List<List<Int>>>`, but the law equality is over `List<List<Int>>`" },
+  { name: "calc inside Option payload arm", dir: "option-payload", entry: "app.uno", laws: "box", proofs: "box-ok", targets: both, exit: 0, marker: "Uno source function laws proved: 1" },
+  { name: "nested split and generic call on Option payload", dir: "option-payload", entry: "app.uno", laws: "nested", targets: both, exit: 0, marker: "Uno source function laws proved: 2" },
+  // Review follow-up: bare `None` and `None`/`Some` patterns are always the
+  // prelude Option constructors, exactly as in src/check.uno.
+  { name: "imported user None/Some do not capture Option", dir: "option-scope", entry: "app.uno", laws: "scope", targets: both, exit: 0, marker: "Uno source function laws proved: 3" },
+  { name: "false Option claim beside user None/Some", dir: "option-scope", entry: "app.uno", laws: "false", targets: both, exit: 1, marker: "definition reduction does not establish" },
+  // Review follow-up: a constructor declared in a law module is outside the graph.
+  { name: "law-module constructor outside entry graph", dir: "local-ctor", entry: "app.uno", laws: "local", targets: both, exit: 1, marker: "outside the selected target graph" },
+  { name: "entry-graph constructor positive control", dir: "local-ctor", entry: "app.uno", laws: "clean", targets: both, exit: 0, marker: "Uno source function laws proved: 1" },
 ];
 
 let failures = 0;

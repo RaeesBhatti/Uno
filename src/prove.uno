@@ -1010,12 +1010,12 @@ function inferEqualityOperandTypes(
     Err(message) => Err(message),
     Ok(leftTy) => match rightType {
       Err(message) => Err(message),
-      Ok(rightTy) => if (isBuiltinNone(e: left, loaded: loaded, context: context, entryModules: typeModules) == Yes) {
+      Ok(rightTy) => if (isBuiltinNone(e: left) == Yes) {
         produce match rightTy {
           TENamed(name: "Option", args: [inner], linear: false) => Ok(OperandTypes(left: TENamed(name: "Option", args: [inner], linear: false), right: rightTy)),
           _ => Err(VerifyError(message: "None requires an Option equality peer with a resolved payload type")),
         }
-      } else if (isBuiltinNone(e: right, loaded: loaded, context: context, entryModules: typeModules) == Yes) {
+      } else if (isBuiltinNone(e: right) == Yes) {
         produce match leftTy {
           TENamed(name: "Option", args: [inner], linear: false) => Ok(OperandTypes(left: leftTy, right: TENamed(name: "Option", args: [inner], linear: false))),
           _ => Err(VerifyError(message: "None requires an Option equality peer with a resolved payload type")),
@@ -1027,16 +1027,9 @@ function inferEqualityOperandTypes(
   }
 }
 
-function isBuiltinNone(e: Expr, loaded: LoadedModule, context: ProofContext, entryModules: List<LoadedModule>): Pred {
+function isBuiltinNone(e: Expr): Pred {
   return match e {
-    EVar(name: "None", span: _) => if (lookupBinding(name: "None", context: context) != None) {
-      produce No
-    } else {
-      produce match resolveConstructor(name: "None", loaded: loaded, entryModules: entryModules) {
-        Ok(reference) => isBuiltinOptionConstructor(reference: reference, name: "None"),
-        Err(_) => No,
-      }
-    },
+    EVar(name: "None", span: _) => Yes,
     _ => No,
   }
 }
@@ -1113,6 +1106,7 @@ function compareParams(
 
 function typeKey(ty: TypeExpr, path: String, entryModules: List<LoadedModule>): Result<String, VerifyError> {
   return match ty {
+    TENamed(name: "Float", args: _, linear: _) => Err(VerifyError(message: floatEqualityMessage())),
     TENamed(name: name, args: [], linear: false) => if (
       name == "Int" || name == "Bool" || name == "String"
     ) {
@@ -1143,7 +1137,6 @@ function typeKey(ty: TypeExpr, path: String, entryModules: List<LoadedModule>): 
       Err(message) => Err(message),
       Ok(inner) => Ok("builtin:List<" + inner + ">"),
     },
-    TENamed(name: "Float", args: _, linear: _) => Err(VerifyError(message: "Float equality is not proof-reflecting (IEEE NaN is not reflexive)")),
     TENamed(name: name, args: _, linear: _) => Err(VerifyError(message: "type `" + name + "` has arguments or a linear marker and is outside the proof fragment")),
     TERecord(fields: _) => Err(VerifyError(message: "anonymous record equality is outside the proof fragment")),
     TEVoid => Err(VerifyError(message: "Void is outside the proof fragment")),
@@ -1286,6 +1279,7 @@ function typeEligibility(
   seen: List<String>,
 ): String {
   return match ty {
+    TENamed(name: "Float", args: _, linear: _) => floatEqualityMessage(),
     TENamed(name: name, args: [], linear: false) => if (
       name == "Int" || name == "Bool" || name == "String"
     ) {
@@ -1313,13 +1307,16 @@ function typeEligibility(
     },
     TENamed(name: "Option", args: [item], linear: false) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
     TENamed(name: "List", args: [item], linear: false) => typeEligibility(ty: item, path: path, entryModules: entryModules, seen: seen),
-    TENamed(name: "Float", args: _, linear: _) => "Float equality is not proof-reflecting (IEEE NaN is not reflexive)",
     TENamed(name: name, args: _, linear: _) => "type `" + name + "` has arguments or a linear marker and is outside the proof fragment",
     TERecord(fields: _) => "anonymous record equality is outside the proof fragment",
     TEVoid => "Void is outside the proof fragment",
     TEFun(params: _, ret: _) => "function types are outside the proof fragment",
     TEHole => "unresolved type hole in proof goal",
   }
+}
+
+function floatEqualityMessage(): String {
+  return "type `Float` is not proof-reflecting: IEEE NaN equality is not reflexive"
 }
 
 function typeCtorsEligibility(
@@ -1647,8 +1644,8 @@ function constructorsOfType(
 ): Result<List<ConstructorRef>, VerifyError> {
   return match ty {
     TENamed(name: "Option", args: [item], linear: false) => Ok([
-      ConstructorRef(path: "__uno_builtin", typeName: "Option", name: "None", decl: CtorNullary(name: "None")),
-      ConstructorRef(path: "__uno_builtin", typeName: "Option", name: "Some", decl: CtorPayload(name: "Some", ty: item)),
+      builtinOptionConstructor(name: "None", item: item),
+      builtinOptionConstructor(name: "Some", item: item),
     ]),
     TENamed(name: "List", args: [item], linear: false) => Ok([
       ConstructorRef(path: "__uno_builtin", typeName: "List", name: "Nil", decl: CtorNullary(name: "Nil")),
@@ -1699,24 +1696,48 @@ function constructorFields(ctor: Ctor): List<TypeExpr> {
   return list.map(over: constructorSignature(ctor: ctor).value, transform: (field: LabeledValue<TypeExpr>) => field.value)
 }
 
-/// Source scope wins: a local or named-imported constructor called `None` or
-/// `Some` is that user ADT's constructor. Only otherwise do these names mean
-/// the prelude `Option` constructors.
+/// Mirrors `src/check.uno`: a bare `None` is always the prelude `Option`
+/// constructor, while a `Some(...)` call is a local or named-imported user
+/// constructor when one is in scope and the prelude `Option.Some` otherwise.
+/// Patterns use `resolvePatternConstructor`. Local constructors count only
+/// when their module belongs to the graph being resolved against.
 function resolveConstructor(name: String, loaded: LoadedModule, entryModules: List<LoadedModule>): Result<ConstructorRef, VerifyError> {
-  return match localConstructor(name: name, loaded: loaded) {
-    Some(reference) => Ok(qualifyConstructorRef(reference: reference, modules: entryModules)),
-    None => if ((name == "None" || name == "Some") && constructorNamedInImports(name: name, imports: loaded.module.imports) == No) {
-      produce Ok(if (name == "None") {
-        produce ConstructorRef(path: builtinPath(), typeName: "Option", name: "None", decl: CtorNullary(name: "None"))
+  return if (name == "None") {
+    produce Ok(builtinOptionConstructor(name: "None", item: TEHole))
+  } else {
+    produce match localConstructor(name: name, loaded: loaded) {
+      Some(reference) => if (findLoaded(path: loaded.path, modules: entryModules) == None) {
+        produce Err(VerifyError(message: "constructor `" + name + "` is declared in `" + loaded.path + "`, outside the selected target graph"))
       } else {
-        produce ConstructorRef(path: builtinPath(), typeName: "Option", name: "Some", decl: CtorPayload(name: "Some", ty: TEHole))
-      })
-    } else {
-      produce match resolveImportedConstructor(name: name, loaded: loaded, entryModules: entryModules) {
-        Err(message) => Err(message),
-        Ok(reference) => Ok(qualifyConstructorRef(reference: reference, modules: entryModules)),
-      }
-    },
+        produce Ok(qualifyConstructorRef(reference: reference, modules: entryModules))
+      },
+      None => if (name == "Some" && constructorNamedInImports(name: name, imports: loaded.module.imports) == No) {
+        produce Ok(builtinOptionConstructor(name: "Some", item: TEHole))
+      } else {
+        produce match resolveImportedConstructor(name: name, loaded: loaded, entryModules: entryModules) {
+          Err(message) => Err(message),
+          Ok(reference) => Ok(qualifyConstructorRef(reference: reference, modules: entryModules)),
+        }
+      },
+    }
+  }
+}
+
+/// `src/check.uno` checks `None`/`Some` patterns only against `Option`
+/// scrutinees, so in a pattern they always name the prelude constructors.
+function resolvePatternConstructor(name: String, loaded: LoadedModule, entryModules: List<LoadedModule>): Result<ConstructorRef, VerifyError> {
+  return if (name == "None" || name == "Some") {
+    produce Ok(builtinOptionConstructor(name: name, item: TEHole))
+  } else {
+    produce resolveConstructor(name: name, loaded: loaded, entryModules: entryModules)
+  }
+}
+
+function builtinOptionConstructor(name: String, item: TypeExpr): ConstructorRef {
+  return if (name == "None") {
+    produce ConstructorRef(path: builtinPath(), typeName: "Option", name: "None", decl: CtorNullary(name: "None"))
+  } else {
+    produce ConstructorRef(path: builtinPath(), typeName: "Option", name: "Some", decl: CtorPayload(name: "Some", ty: item))
   }
 }
 
@@ -2590,7 +2611,7 @@ function resolveConstructorCall(callee: Expr, loaded: LoadedModule, entryModules
       None => Err(VerifyError(message: "unknown constructor module alias `" + alias + "`")),
       Some(path) => match findLoaded(path: path, modules: entryModules) {
         None => Err(VerifyError(message: "constructor module `" + path + "` is outside the target graph")),
-        Some(target) => match localConstructor(name: member, loaded: target) {
+        Some(target) => match exportedConstructor(name: member, loaded: target) {
           Some(reference) => Ok(qualifyConstructorRef(reference: reference, modules: entryModules)),
           None => Err(VerifyError(message: "constructor `" + alias + "." + member + "` has no source definition")),
         },
@@ -2823,7 +2844,7 @@ function eligibleExpr(
     } else {
       produce match resolveConstructor(name: name, loaded: loaded, entryModules: entryModules) {
         Ok(_) => Ok(true),
-        Err(_) => Err(VerifyError(message: "unresolved value `" + name + "` in proof-eligible source")),
+        Err(message) => Err(VerifyError(message: "unresolved value `" + name + "` in proof-eligible source: " + message.message)),
       }
     },
     ECall(callee: callee, args: args, span: _) => {
@@ -2925,7 +2946,7 @@ function eligiblePattern(pat: Pattern, loaded: LoadedModule, entryModules: List<
     PAlias(pattern: _, name: _) => Some(VerifyError(message: "aliased patterns are outside the proof fragment")),
     PResolvedCtor(resolved: _) => Some(VerifyError(message: "source proof verification cannot consume resolved codegen constructor patterns")),
     PWild => None,
-    PCtor(name: name, args: args) => match resolveConstructor(name: name, loaded: loaded, entryModules: entryModules) {
+    PCtor(name: name, args: args) => match resolvePatternConstructor(name: name, loaded: loaded, entryModules: entryModules) {
       Err(error) => Some(error),
       Ok(reference) => match proofPatternArguments(args: args, ctor: reference.decl) {
         Err(error) => Some(error),
@@ -3320,7 +3341,7 @@ function branchChild(
 ): Result<Bool, VerifyError> {
   return match pat {
     PCtor(name: ctorName, args: args) => match argument {
-      EVar(name: argumentName, span: _) => match resolveConstructor(name: ctorName, loaded: loaded, entryModules: entryModules) {
+      EVar(name: argumentName, span: _) => match resolvePatternConstructor(name: ctorName, loaded: loaded, entryModules: entryModules) {
         Err(message) => Err(message),
         Ok(reference) => match proofPatternArguments(args: args, ctor: reference.decl) {
           Err(error) => Err(error),
@@ -3725,13 +3746,22 @@ function matchTermPattern(
     PWild => Ok(Some(context)),
     PBind(name: name, linear: false) => Ok(Some(bindValue(context: context, name: name, term: term, ty: TEHole, descendantOf: None))),
     PCtor(name: ctorName, args: args) => {
-      let reference = try resolveConstructor(name: ctorName, loaded: loaded, entryModules: entryModules)
+      let reference = try resolvePatternConstructor(name: ctorName, loaded: loaded, entryModules: entryModules)
       let patterns = try proofPatternArguments(args: args, ctor: reference.decl)
+      // A prelude `Some` payload has the scrutinee's instantiated item type.
+      let fieldTypes = match scrutineeType {
+        TENamed(name: "Option", args: [item], linear: false) => if (isBuiltinOptionConstructor(reference: reference, name: "Some") == Yes) {
+          produce [item]
+        } else {
+          produce constructorFields(ctor: reference.decl)
+        },
+        _ => constructorFields(ctor: reference.decl),
+      }
       produce match term {
           TermConstructor(path: path, typeName: typeName, name: name, fields: fields) => if (
             path == reference.path && typeName == reference.typeName && name == reference.name
           ) {
-            produce match bindPatternFields(patterns: patterns, fields: fields, types: constructorFields(ctor: reference.decl), context: context) {
+            produce match bindPatternFields(patterns: patterns, fields: fields, types: fieldTypes, context: context) {
               Err(message) => Err(message),
               Ok(next) => Ok(Some(next)),
             }
@@ -4596,12 +4626,30 @@ function resolveProofArmConstructor(
   entryModules: List<LoadedModule>,
 ): Result<ConstructorRef, VerifyError> {
   return match pattern {
-    PCtor(name: name, args: _) => resolveConstructor(name: name, loaded: loaded, entryModules: entryModules),
+    // Prelude `None`/`Some` arms take the scrutinee's instantiated
+    // constructors, so `Some(v)` binds `v` at the real payload type.
+    PCtor(name: name, args: _) => if (name == "None" || name == "Some") {
+      produce match builtinConstructorRef(typeName: "Option", name: name, constructors: constructors) {
+        None => Err(VerifyError(message: "`" + name + "` proof arm requires an Option scrutinee")),
+        Some(reference) => Ok(reference),
+      }
+    } else {
+      produce resolveConstructor(name: name, loaded: loaded, entryModules: entryModules)
+    },
     PList(items: _, rest: _) => match listConstructorRef(name: armCase.name, constructors: constructors) {
       None => Err(VerifyError(message: "List proof arm does not match a List scrutinee")),
       Some(reference) => Ok(reference),
     },
     _ => Err(VerifyError(message: "proof arm is not a constructor or supported List case")),
+  }
+}
+
+function builtinConstructorRef(typeName: String, name: String, constructors: List<ConstructorRef>): Option<ConstructorRef> {
+  return match constructors {
+    [] => None,
+    [reference, ...rest] => if (
+      reference.path == builtinPath() && reference.typeName == typeName && reference.name == name
+    ) { produce Some(reference) } else { produce builtinConstructorRef(typeName: typeName, name: name, constructors: rest) },
   }
 }
 
@@ -4815,8 +4863,10 @@ function proofBranchContext(
         Err(message) => Err(message),
         Ok(fields) => match proofBranchTerm(reference: reference, fields: fields.terms) {
           Err(message) => Err(message),
+          // The split refines the symbol everywhere it occurs, so a nested
+          // split of a constructor field also refines its enclosing values.
           Ok(term) => Ok(bindValue(
-            context: fields.context,
+            context: refineContext(context: fields.context, symbol: match binding.term { TermVar(name: symbol) => symbol, _ => "" }, value: term),
             name: name,
             term: term,
             ty: binding.ty,
@@ -4825,6 +4875,42 @@ function proofBranchContext(
         },
       }
     },
+  }
+}
+
+function refineContext(context: ProofContext, symbol: String, value: Term): ProofContext {
+  return ProofContext(bindings: list.map(over: context.bindings, transform: (binding: Binding) => Binding(
+    name: binding.name,
+    term: refineTerm(term: binding.term, symbol: symbol, value: value),
+    ty: binding.ty,
+    descendantOf: binding.descendantOf,
+  )))
+}
+
+function refineTerm(term: Term, symbol: String, value: Term): Term {
+  return match term {
+    TermVar(name: name) => if (name == symbol) { produce value } else { produce term },
+    TermListCons(head: head, tail: tail) => TermListCons(
+      head: refineTerm(term: head, symbol: symbol, value: value),
+      tail: refineTerm(term: tail, symbol: symbol, value: value),
+    ),
+    TermListSnoc(item: item, base: base) => TermListSnoc(
+      item: refineTerm(term: item, symbol: symbol, value: value),
+      base: refineTerm(term: base, symbol: symbol, value: value),
+    ),
+    TermConstructor(path: path, typeName: typeName, name: name, fields: fields) => TermConstructor(
+      path: path,
+      typeName: typeName,
+      name: name,
+      fields: list.map(over: fields, transform: (field: Term) => refineTerm(term: field, symbol: symbol, value: value)),
+    ),
+    TermField(base: base, name: name) => TermField(base: refineTerm(term: base, symbol: symbol, value: value), name: name),
+    TermCall(path: path, name: name, args: args) => TermCall(
+      path: path,
+      name: name,
+      args: list.map(over: args, transform: (arg: Term) => refineTerm(term: arg, symbol: symbol, value: value)),
+    ),
+    _ => term,
   }
 }
 
