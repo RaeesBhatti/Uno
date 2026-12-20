@@ -466,21 +466,27 @@ The direct C ABI currently accepts:
   operations; `symbol` interprets one already-checked `dlsym` address and does
   not perform lookup, null checking, error translation, or library lifetime
   management
-- Program-lifetime static callback addresses implemented by private,
-  non-generic, capture-free top-level Uno functions whose ABI contains only
-  non-managed scalars or imported host observations
-- Call-scoped borrowed `String` and `Bytes` parameters
+- Program-lifetime static callback addresses (`callback`) implemented by
+  private, non-generic, capture-free top-level Uno functions whose ABI contains
+  only non-managed scalars or imported host observations, plus compiler-verified
+  foreign-thread callbacks (`thread callback`) whose transitive call graph is
+  restricted to host-only operations with no managed allocation or panics
+- Typed `view` / `mutable view` pointers with declared `get`/`set`/`offset`/`interpret`
+  operations and non-owning storage `address` views
+- Fixed-signature and `variadic` C functions, with Clang prototype assertions
+  and `-Werror=conversion` scalar-conversion checking on direct calls
+- Call-scoped borrowed `String` and `Bytes` parameters, including runtime
+  bounds-checked byte offsets (`*value atBytes offset`)
 - Scalar or opaque `Result<T, Int>` returns with an immediate errno snapshot
 - One bounded trailing POD output projected to a local `Int`/`Bool` product
 
 Functions must be synchronous and non-generic. Type and constant declarations
 must precede function declarations in a direct POSIX block.
 
-The compiler still rejects unions, general pointer arithmetic or dereference,
-retained storage borrows, managed callback arguments/results, dynamic callback
-closures, and values wider than one host word. Static callbacks are supported
-only for synchronous calls on the invoking Uno thread. They are deliberately
-not a foreign-thread entry contract: APIs such as pthread workers require a
-separate thread/effect design before Uno callback code can run there. A storage
-`address` is non-owning; ordinary Uno must keep the linear owner alive and must
-visibly unregister the address before `end`.
+The compiler still rejects unions, arbitrary pointer casts or unchecked
+dereference, retained storage borrows, managed callback arguments/results,
+dynamic callback closures, and values wider than one host word. Ordinary
+`callback` declarations remain synchronous on the invoking Uno thread; only
+`thread callback` declarations may be entered from a foreign thread. A storage
+`address` is non-owning; ordinary Uno must keep the linear owner alive while
+the view is in use and visibly unregister any host reference before `end`.

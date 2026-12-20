@@ -31,7 +31,18 @@ ABI path and foreign name, never by a coincidental local function name.
   validation/filtering and wire-head construction remain in Uno; the native
   worker speaks HTTP/1.1 itself over runtime-loaded OpenSSL 3 `libssl`
   (plus system zlib for requested response decoding) and owns only TLS,
-  framing and bounded descriptor transfer.
+  framing and bounded descriptor transfer. `posix:net.listenSharedPort` and
+  `posix:http_server.openSharedPort`/`createSharedPort` opt into `SO_REUSEPORT`
+  so multiple worker processes can bind the same port (Linux spreads incoming
+  connections across them).
+- `posix:tls` provides reusable TLS 1.2+/1.3 client and server streams over
+  runtime-loaded OpenSSL 3 `libssl` memory BIOs with SAN-only DNS/IP
+  verification, `SSL_OP_NO_RENEGOTIATION`, absolute per-operation deadlines,
+  and truncation-safe `close_notify` teardown.
+- `posix:postgres` provides plaintext `connect` and fail-closed TLS
+  `connectTls` (`SSLRequest` -> `'S'` upgrade over `posix:tls`; server `'N'`
+  returns `PostgresError.TlsRefused` with zero plaintext fallback), SCRAM-SHA-256
+  authentication, and extended queries.
 - `posix:env` and `posix:io` provide argv/environment and terminal/LSP I/O.
   The generated entry module captures `argc`/`argv` directly; `posix:env`
   validates and copies those borrowed values without a handwritten host header.
