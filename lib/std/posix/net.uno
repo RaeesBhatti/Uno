@@ -42,6 +42,7 @@ import {
   type KernelWriteChannel,
   type KernelEvent,
   type =KernelReadStep,
+  type =KernelListenStep,
   type =KernelWatchStep,
   type =KernelCloseStep,
   KernelFailure,
@@ -293,19 +294,39 @@ export function listen(
   let Reactor(=owned) = reactor
   let BindAddress(host, port) = address
   let Backlog(backlogValue) = backlog
-  return match kernel.listen(
-    reactor: owned,
-    host: host,
-    port: port,
-    backlog: backlogValue,
-  ) {
+  return listened(
+    step: kernel.listen(reactor: owned, host: host, port: port, backlog: backlogValue),
+    operation: "net.listen",
+  )
+}
+
+/// `listen` with SO_REUSEPORT set before bind, so several processes (one per
+/// core) can each listen on the same address. Linux balances new connections
+/// across them; every cooperating listener must opt in. Hosts without
+/// SO_REUSEPORT return ListenFailed.
+export function listenSharedPort(
+  reactor: =Reactor,
+  address: BindAddress,
+  backlog: Backlog,
+): =ListenStep {
+  let Reactor(=owned) = reactor
+  let BindAddress(host, port) = address
+  let Backlog(backlogValue) = backlog
+  return listened(
+    step: kernel.listenSharedPort(reactor: owned, host: host, port: port, backlog: backlogValue),
+    operation: "net.listenSharedPort",
+  )
+}
+
+function listened(step: =KernelListenStep, operation: String): =ListenStep {
+  return match step {
     KernelListening(=next, listener) => Listening(
       reactor: Reactor(kernel: next),
       listener: Listener(kernel: listener),
     ),
     KernelListenFailed(=next, code) => ListenFailed(
       reactor: Reactor(kernel: next),
-      error: hostFailure(operation: "net.listen", code: code),
+      error: hostFailure(operation: operation, code: code),
     ),
   }
 }

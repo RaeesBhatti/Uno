@@ -82,6 +82,21 @@ export let maximumHeaderBytes: Int = 8192
 export let maximumBodyBytes: Int = 1048576
 
 let crlf: String = "\u{D}\n"
+let headerTerminator: Bytes = bytes.fromUtf8(of: "\u{D}\n\u{D}\n")
+let crlfBytes: Bytes = bytes.fromUtf8(of: crlf)
+let colonBytes: Bytes = bytes.fromUtf8(of: ":")
+let forbiddenHeaderOctets: List<Bytes> = [
+  bytes.fromIntList(of: [0]), bytes.fromIntList(of: [1]), bytes.fromIntList(of: [2]),
+  bytes.fromIntList(of: [3]), bytes.fromIntList(of: [4]), bytes.fromIntList(of: [5]),
+  bytes.fromIntList(of: [6]), bytes.fromIntList(of: [7]), bytes.fromIntList(of: [8]),
+  bytes.fromIntList(of: [11]), bytes.fromIntList(of: [12]), bytes.fromIntList(of: [14]),
+  bytes.fromIntList(of: [15]), bytes.fromIntList(of: [16]), bytes.fromIntList(of: [17]),
+  bytes.fromIntList(of: [18]), bytes.fromIntList(of: [19]), bytes.fromIntList(of: [20]),
+  bytes.fromIntList(of: [21]), bytes.fromIntList(of: [22]), bytes.fromIntList(of: [23]),
+  bytes.fromIntList(of: [24]), bytes.fromIntList(of: [25]), bytes.fromIntList(of: [26]),
+  bytes.fromIntList(of: [27]), bytes.fromIntList(of: [28]), bytes.fromIntList(of: [29]),
+  bytes.fromIntList(of: [30]), bytes.fromIntList(of: [31]), bytes.fromIntList(of: [127]),
+]
 
 type ParsedHead = ParsedHead(
   method: Method,
@@ -97,14 +112,13 @@ type Token = Token(value: String, next: Int)
 /// Incrementally parses at most one request. The unconsumed tail is returned
 /// explicitly, allowing pipelining without hidden connection buffers.
 export function feed(buffer: Bytes): Feed {
-  return match findHeaderEnd(buffer: buffer, at: 0) {
-    Err(error) => Rejected(error: error),
-    Ok(None) => if (bytes.length(of: buffer) > maximumHeaderBytes) {
+  return match findHeaderEnd(buffer: buffer) {
+    None => if (bytes.length(of: buffer) > maximumHeaderBytes) {
       produce Rejected(error: HttpError(message: "HTTP header block exceeds 8192 bytes"))
     } else {
       produce NeedMore
     },
-    Ok(Some(headerAt)) => match checkedAdd(left: headerAt, right: 4) {
+    Some(headerAt) => match checkedAdd(left: headerAt, right: 4) {
       Err(error) => Rejected(error: error),
       Ok(bodyAt) => if (bodyAt > maximumHeaderBytes) {
         produce Rejected(error: HttpError(message: "HTTP header block exceeds 8192 bytes"))
@@ -117,35 +131,32 @@ export function feed(buffer: Bytes): Feed {
 
 function feedHead(buffer: Bytes, headerAt: Int, bodyAt: Int): Feed {
   let headerBytes = bytes.slice(of: buffer, from: 0, to: headerAt)
-  return match validateHeaderOctets(value: headerBytes, at: 0) {
+  return match validateHeaderOctets(value: headerBytes) {
     Err(error) => Rejected(error: error),
-    Ok(_) => match bytes.toUtf8(of: headerBytes) {
-      None => Rejected(error: HttpError(message: "HTTP headers are not valid ASCII")),
-      Some(head) => match parseHead(head: head) {
-        Err(error) => Rejected(error: error),
-        Ok(parsed) => match parsed.framing {
-          ChunkedBody => finishChunkedStreamingRequest(
+    Ok(head) => match parseHead(head: head, encoded: headerBytes) {
+      Err(error) => Rejected(error: error),
+      Ok(parsed) => match parsed.framing {
+        ChunkedBody => finishChunkedStreamingRequest(
+          buffer: buffer,
+          parsed: parsed,
+          bodyAt: bodyAt,
+        ),
+        ContentLengthBody(contentLength) => if (contentLength > maximumBodyBytes) {
+          produce finishStreamingRequest(
             buffer: buffer,
             parsed: parsed,
             bodyAt: bodyAt,
-          ),
-          ContentLengthBody(contentLength) => if (contentLength > maximumBodyBytes) {
-            produce finishStreamingRequest(
-              buffer: buffer,
-              parsed: parsed,
-              bodyAt: bodyAt,
-              contentLength: contentLength,
-            )
-          } else {
-            produce match checkedAdd(left: bodyAt, right: contentLength) {
-              Err(error) => Rejected(error: error),
-              Ok(messageEnd) => if (bytes.length(of: buffer) < messageEnd) {
-                produce NeedMore
-              } else {
-                produce finishRequest(buffer: buffer, parsed: parsed, bodyAt: bodyAt, messageEnd: messageEnd)
-              },
-            }
-          },
+            contentLength: contentLength,
+          )
+        } else {
+          produce match checkedAdd(left: bodyAt, right: contentLength) {
+            Err(error) => Rejected(error: error),
+            Ok(messageEnd) => if (bytes.length(of: buffer) < messageEnd) {
+              produce NeedMore
+            } else {
+              produce finishRequest(buffer: buffer, parsed: parsed, bodyAt: bodyAt, messageEnd: messageEnd)
+            },
+          }
         },
       },
     },
@@ -228,8 +239,15 @@ function requestFromParsed(
   parsed: ParsedHead,
   body: Bytes,
 ): Result<Request, HttpError> {
-  return match url.parseRequestTarget(target: parsed.target) {
-    Err(error) => Err(HttpError(message: "invalid HTTP request-target: " + inspect(error))),
+  let target = match canonicalOriginForm(target: parsed.target) {
+    Some(simple) => Ok(simple),
+    None => match url.parseRequestTarget(target: parsed.target) {
+      Err(error) => Err(HttpError(message: "invalid HTTP request-target: " + inspect(error))),
+      Ok(parsedTarget) => Ok(parsedTarget),
+    },
+  }
+  return match target {
+    Err(error) => Err(error),
     Ok(RequestTarget(path: path, query: query)) => Ok(Request(
       method: parsed.method,
       version: parsed.version,
@@ -242,10 +260,113 @@ function requestFromParsed(
   }
 }
 
+type TargetScan =
+  | ScanPath(segmentLength: Int, segmentDots: Int)
+  | ScanQuery(queryAt: Int)
+
+/// Origin-form targets that WHATWG URL parsing returns unchanged: `/` then
+/// unreserved or sub-delimiter path bytes with no dot segments, and an
+/// optional query of the same bytes. Anything else (percent-encoding, `//`,
+/// `\`, dot segments, non-ASCII, `?` or `'` in the query) takes the full
+/// URL parser.
+function canonicalOriginForm(target: String): Option<RequestTarget> {
+  let encoded = bytes.fromUtf8(of: target)
+  let length = bytes.length(of: encoded)
+  let first = match bytes.readU8(of: encoded, at: 0) | Ok(byte) => byte | Err(_) => 0
+  let second = match bytes.readU8(of: encoded, at: 1) | Ok(byte) => byte | Err(_) => 0
+  if (first != 47 || second == 47) {
+    return None
+  }
+  return match scanOriginForm(
+    encoded: encoded,
+    at: 1,
+    length: length,
+    scan: ScanPath(segmentLength: 0, segmentDots: 0),
+  ) {
+    None => None,
+    Some(ScanPath(_, _)) => Some(RequestTarget(path: target, query: "")),
+    Some(ScanQuery(queryAt)) => match queryAt + 1 {
+      Err(_) => None,
+      Ok(queryStart) => Some(RequestTarget(
+        path: string.slice(of: target, from: 0, to: queryAt),
+        query: string.slice(of: target, from: queryStart, to: length),
+      )),
+    },
+  }
+}
+
+function scanOriginForm(
+  encoded: Bytes,
+  at: Int,
+  length: Int,
+  scan: TargetScan,
+): Option<TargetScan> {
+  if (at == length) {
+    return match scan {
+      ScanPath(segmentLength, segmentDots) => if (dotSegment(length: segmentLength, dots: segmentDots)) {
+        produce None
+      } else {
+        produce Some(scan)
+      },
+      ScanQuery(_) => Some(scan),
+    }
+  }
+  let byte = match bytes.readU8(of: encoded, at: at) | Ok(value) => value | Err(_) => 0
+  let next = match at + 1 | Ok(value) => value | Err(_) => length
+  return match scan {
+    ScanQuery(_) => if (canonicalTargetByte(byte: byte)) {
+      produce scanOriginForm(encoded: encoded, at: next, length: length, scan: scan)
+    } else {
+      produce None
+    },
+    ScanPath(segmentLength, segmentDots) => if (byte == 47 || byte == 63) {
+      produce if (dotSegment(length: segmentLength, dots: segmentDots)) {
+        produce None
+      } else if (byte == 63) {
+        produce scanOriginForm(encoded: encoded, at: next, length: length, scan: ScanQuery(queryAt: at))
+      } else {
+        produce scanOriginForm(
+          encoded: encoded, at: next, length: length,
+          scan: ScanPath(segmentLength: 0, segmentDots: 0),
+        )
+      }
+    } else if (canonicalTargetByte(byte: byte)) {
+      produce scanOriginForm(
+        encoded: encoded, at: next, length: length,
+        scan: ScanPath(
+          segmentLength: match segmentLength + 1 | Ok(value) => value | Err(_) => segmentLength,
+          segmentDots: if (byte == 46) {
+            produce match segmentDots + 1 | Ok(value) => value | Err(_) => segmentDots
+          } else {
+            produce segmentDots
+          },
+        ),
+      )
+    } else {
+      produce None
+    },
+  }
+}
+
+/// Some(length) when a path segment is `.` or `..`.
+function dotSegment(length: Int, dots: Int): Option<Int> {
+  return length == dots && (length == 1 || length == 2) ? Some(length) : None
+}
+
+/// Some(byte) for ALPHA DIGIT - . _ ~ ! $ & ( ) * + , ; = : @ /
+function canonicalTargetByte(byte: Int): Option<Int> {
+  return (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+    || (byte >= 48 && byte <= 57)
+    || byte == 45 || byte == 46 || byte == 95 || byte == 126 || byte == 33
+    || byte == 36 || byte == 38 || byte == 40 || byte == 41 || byte == 42
+    || byte == 43 || byte == 44 || byte == 59 || byte == 61 || byte == 58
+    || byte == 64 || byte == 47 ? Some(byte) : None
+}
+
 /// Looks up a normalized header name. Duplicate security-sensitive headers
 /// are rejected during parsing, so the first value is authoritative.
 export function getHeader(headers: List<Header>, name: String): Option<String> {
-  let normalized = match asciiLower(text: name, at: 0, acc: "") {
+  let normalized = match asciiLower(text: name) {
     Ok(value) => value,
     Err(_) => name,
   }
@@ -260,7 +381,7 @@ export function getSingleHeader(
   headers: List<Header>,
   name: String,
 ): Result<Option<String>, HttpError> {
-  let normalized = try asciiLower(text: name, at: 0, acc: "")
+  let normalized = try asciiLower(text: name)
   return singleHeader(headers: headers, name: normalized)
 }
 
@@ -281,7 +402,7 @@ export function connectionPolicy(request: Request): Result<ConnectionPolicy, Htt
 
 export function header(name: String, value: String): Result<Header, HttpError> {
   let normalized = try validateAndNormalizeName(name: name)
-  try validateHeaderValue(value: value, at: 0)
+  try validateHeaderValue(value: value)
   if (normalized == "content-length" || normalized == "transfer-encoding" || normalized == "connection") {
     return Err(HttpError(message: "HTTP framing header is managed by the codec: " + normalized))
   }
@@ -335,7 +456,7 @@ export function response(
   if (status < 100 || status > 999) {
     return Err(HttpError(message: "HTTP status must be between 100 and 999"))
   }
-  try validateReason(reason: reason, at: 0)
+  try validateReason(reason: reason)
   return Ok(Response(status: status, reason: reason, headers: headers, body: body))
 }
 
@@ -359,15 +480,8 @@ export function formatResponse(
   connection: ConnectionPolicy,
   date: String,
 ): Result<Bytes, HttpError> {
-  let Response(status: status, reason: reason, headers: headers, body: body) = response
-  try validateHeaderValue(value: date, at: 0)
-  let connectionValue = match connection | Close => "close" | KeepAlive => "keep-alive"
-  let start = "HTTP/1.1 " + int.toString(of: status) + " " + reason + crlf +
-    "Date: " + date + crlf +
-    "Connection: " + connectionValue + crlf +
-    "Content-Length: " + int.toString(of: bytes.length(of: body)) + crlf
-  let head = try formatHeaders(headers: headers, acc: start)
-  return Ok(bytes.concat(left: bytes.fromUtf8(of: head + crlf), right: body))
+  let head = try formatResponseHead(response: response, connection: connection, date: date)
+  return Ok(bytes.concat(left: head, right: response.body))
 }
 
 /// HEAD uses the GET representation's Content-Length while omitting its body.
@@ -378,8 +492,22 @@ export function formatHeadResponse(
   connection: ConnectionPolicy,
   date: String,
 ): Result<Bytes, HttpError> {
+  return formatResponseHead(response: response, connection: connection, date: date)
+}
+
+/// Body length of the GET representation, which a HEAD response announces
+/// without sending.
+export function bodyLength(of: Response): Int {
+  return bytes.length(of: of.body)
+}
+
+function formatResponseHead(
+  response: Response,
+  connection: ConnectionPolicy,
+  date: String,
+): Result<Bytes, HttpError> {
   let Response(status: status, reason: reason, headers: headers, body: body) = response
-  try validateHeaderValue(value: date, at: 0)
+  try validateHeaderValue(value: date)
   let connectionValue = match connection | Close => "close" | KeepAlive => "keep-alive"
   let start = "HTTP/1.1 " + int.toString(of: status) + " " + reason + crlf +
     "Date: " + date + crlf +
@@ -400,9 +528,9 @@ export function formatCloseDelimitedResponseHead(
   if (status < 100 || status > 999) {
     return Err(HttpError(message: "HTTP status must be between 100 and 999"))
   }
-  try validateReason(reason: reason, at: 0)
+  try validateReason(reason: reason)
   let parsed = try parseHeaderBlock(
-    block: upstreamHeaderBlock,
+    encoded: bytes.fromUtf8(of: upstreamHeaderBlock),
     from: 0,
     acc: [],
   )
@@ -440,7 +568,7 @@ export function formatSwitchingProtocols(
   headers: List<Header>,
   date: String,
 ): Result<Bytes, HttpError> {
-  try validateHeaderValue(value: date, at: 0)
+  try validateHeaderValue(value: date)
   return match getHeader(headers: headers, name: "upgrade") {
     None => Err(HttpError(message: "101 response requires an Upgrade header")),
     Some("") => Err(HttpError(message: "101 Upgrade header must not be empty")),
@@ -453,22 +581,23 @@ export function formatSwitchingProtocols(
   }
 }
 
-function parseHead(head: String): Result<ParsedHead, HttpError> {
-  let lineAt = try indexOf(text: head, needle: crlf, from: 0)
+// `head` is validated ASCII, so its byte offsets in `encoded` are also its
+// character offsets.
+function parseHead(head: String, encoded: Bytes): Result<ParsedHead, HttpError> {
+  let lineAt = bytes.indexOf(in: encoded, needle: crlfBytes, from: 0)
   let line = match lineAt {
     None => head,
     Some(at) => string.slice(of: head, from: 0, to: at),
   }
-  let headerBlock = match lineAt {
-    None => "",
-    Some(at) => string.slice(
-      of: head,
+  let lineParts = try parseRequestLine(line: line)
+  let headers = match lineAt {
+    None => [],
+    Some(at) => try parseHeaderBlock(
+      encoded: encoded,
       from: try checkedAdd(left: at, right: 2),
-      to: string.length(of: head),
+      acc: [],
     ),
   }
-  let lineParts = try parseRequestLine(line: line)
-  let headers = try parseHeaderBlock(block: headerBlock, from: 0, acc: [])
   let framing = try requestFraming(headers: headers, version: lineParts.version)
   let host = try singleHeader(headers: headers, name: "host")
   try requireHost(version: lineParts.version, host: host)
@@ -510,46 +639,62 @@ function parseRequestLine(line: String): Result<LineParts, HttpError> {
   return Ok(LineParts(method: method, target: second.value, version: version))
 }
 
+// Lines and fields are split at ASCII CR LF and ':', which are always UTF-8
+// sequence boundaries, so every slice decodes even for non-ASCII values.
 function parseHeaderBlock(
-  block: String,
+  encoded: Bytes,
   from: Int,
   acc: List<Header>,
 ): Result<List<Header>, HttpError> {
-  if (from == string.length(of: block)) {
+  let length = bytes.length(of: encoded)
+  if (from == length) {
     return Ok(acc)
   }
-  let lineAt = try indexOf(text: block, needle: crlf, from: from)
-  let end = match lineAt | None => string.length(of: block) | Some(at) => at
-  let line = string.slice(of: block, from: from, to: end)
-  if (line == "") {
+  let lineAt = bytes.indexOf(in: encoded, needle: crlfBytes, from: from)
+  let end = match lineAt | None => length | Some(at) => at
+  if (end == from) {
     return Err(HttpError(message: "malformed or obsolete-folded HTTP header"))
   }
-  let first = try character(text: line, at: 0)
-  if (first == " " || first == "\u{9}") {
+  let first = try readByte(buffer: encoded, at: from)
+  if (first == 32 || first == 9) {
     return Err(HttpError(message: "malformed or obsolete-folded HTTP header"))
   }
-  let parsed = try parseHeaderLine(line: line)
+  let parsed = try parseHeaderLine(encoded: encoded, from: from, end: end)
   let next = match lineAt {
-    None => string.length(of: block),
+    None => length,
     Some(at) => try checkedAdd(left: at, right: 2),
   }
   return parseHeaderBlock(
-    block: block,
+    encoded: encoded,
     from: next,
     acc: list.append(item: parsed, onto: acc),
   )
 }
 
-function parseHeaderLine(line: String): Result<Header, HttpError> {
-  let colon = try indexOf(text: line, needle: ":", from: 0)
+function utf8Slice(of: Bytes, from: Int, to: Int): Result<String, HttpError> {
+  return match bytes.toUtf8(of: bytes.slice(of: of, from: from, to: to)) {
+    Some(text) => Ok(text),
+    None => Err(HttpError(message: "HTTP header is not valid UTF-8")),
+  }
+}
+
+function parseHeaderLine(
+  encoded: Bytes,
+  from: Int,
+  end: Int,
+): Result<Header, HttpError> {
+  let colon = match bytes.indexOf(in: encoded, needle: colonBytes, from: from) {
+    Some(at) => if (at < end) { produce Some(at) } else { produce None },
+    None => None,
+  }
   return match colon {
     None => Err(HttpError(message: "HTTP header is missing ':'")),
     Some(at) => {
-      let name = string.slice(of: line, from: 0, to: at)
+      let name = try utf8Slice(of: encoded, from: from, to: at)
       let normalized = try validateAndNormalizeName(name: name)
       let valueAt = try checkedAdd(left: at, right: 1)
-      let value = try trimOws(text: string.slice(of: line, from: valueAt, to: string.length(of: line)))
-      try validateHeaderValue(value: value, at: 0)
+      let value = try trimOws(text: try utf8Slice(of: encoded, from: valueAt, to: end))
+      try validateHeaderValue(value: value)
       produce Ok(Header(name: normalized, value: value))
     },
   }
@@ -570,7 +715,7 @@ function requestFraming(
       if (match contentLength | Some(_) => true | None => false) {
         produce Err(HttpError(message: "HTTP request cannot combine Content-Length and Transfer-Encoding"))
       } else {
-        let normalized = try asciiLower(text: value, at: 0, acc: "")
+        let normalized = try asciiLower(text: value)
         produce if (normalized != "chunked") {
           produce Err(HttpError(message: "only Transfer-Encoding: chunked is supported"))
         } else {
@@ -650,7 +795,7 @@ function headerHasTokenFrom(text: String, token: String, from: Int): Result<Bool
   let comma = try indexOf(text: text, needle: ",", from: from)
   let end = match comma | None => string.length(of: text) | Some(at) => at
   let piece = try trimOws(text: string.slice(of: text, from: from, to: end))
-  let normalized = try asciiLower(text: piece, at: 0, acc: "")
+  let normalized = try asciiLower(text: piece)
   if (normalized == token) {
     return Ok(true)
   }
@@ -664,49 +809,62 @@ function headerHasTokenFrom(text: String, token: String, from: Int): Result<Bool
   }
 }
 
+// Header values are validated and names normalized by their only
+// constructors (`header` and the request parser), so formatting re-checks only
+// the codec-owned framing names a parsed request header could still carry.
 function formatHeaders(headers: List<Header>, acc: String): Result<String, HttpError> {
   return match headers {
     [] => Ok(acc),
-    [Header(name: name, value: value), ...rest] => {
-      let normalized = try validateAndNormalizeName(name: name)
-      try validateHeaderValue(value: value, at: 0)
-      if (
-        normalized == "content-length" ||
-        normalized == "transfer-encoding" ||
-        normalized == "connection"
-      ) {
-        produce Err(HttpError(message: "HTTP framing header is managed by the codec: " + normalized))
-      } else {
-        produce formatHeaders(headers: rest, acc: acc + normalized + ": " + value + crlf)
+    [Header(name: name, value: value), ...rest] => if (
+      name == "content-length" ||
+      name == "transfer-encoding" ||
+      name == "connection"
+    ) {
+      produce Err(HttpError(message: "HTTP framing header is managed by the codec: " + name))
+    } else {
+      produce formatHeaders(headers: rest, acc: acc + name + ": " + value + crlf)
+    },
+  }
+}
+
+// A terminator starting beyond the header limit is rejected either way, so
+// the search never scans an in-memory body.
+function findHeaderEnd(buffer: Bytes): Option<Int> {
+  let length = bytes.length(of: buffer)
+  let searched = if (length > maximumHeaderBytes) {
+    produce bytes.slice(of: buffer, from: 0, to: maximumHeaderBytes)
+  } else {
+    produce buffer
+  }
+  return bytes.indexOf(in: searched, needle: headerTerminator, from: 0)
+}
+
+// Header octets must be HTAB, LF, CR, or visible ASCII and SP. Valid UTF-8
+// whose code-point count equals its byte count is ASCII; the remaining
+// forbidden octets are the other C0 controls and DEL, found natively.
+function validateHeaderOctets(value: Bytes): Result<String, HttpError> {
+  let forbidden = HttpError(message: "HTTP header contains a forbidden octet")
+  return match bytes.toUtf8(of: value) {
+    None => Err(forbidden),
+    Some(text) => if (string.length(of: text) != bytes.length(of: value)) {
+      produce Err(forbidden)
+    } else {
+      produce match firstOctet(value: value, needles: forbiddenHeaderOctets) {
+        Some(_) => Err(forbidden),
+        None => Ok(text),
       }
     },
   }
 }
 
-function findHeaderEnd(buffer: Bytes, at: Int): Result<Option<Int>, HttpError> {
-  let end = try checkedAdd(left: at, right: 4)
-  if (end > bytes.length(of: buffer)) {
-    return Ok(None)
+function firstOctet(value: Bytes, needles: List<Bytes>): Option<Int> {
+  return match needles {
+    [] => None,
+    [needle, ...rest] => match bytes.indexOf(in: value, needle: needle, from: 0) {
+      Some(at) => Some(at),
+      None => firstOctet(value: value, needles: rest),
+    },
   }
-  let a = try readByte(buffer: buffer, at: at)
-  let b = try readByte(buffer: buffer, at: try checkedAdd(left: at, right: 1))
-  let c = try readByte(buffer: buffer, at: try checkedAdd(left: at, right: 2))
-  let d = try readByte(buffer: buffer, at: try checkedAdd(left: at, right: 3))
-  if (a == 13 && b == 10 && c == 13 && d == 10) {
-    return Ok(Some(at))
-  }
-  return findHeaderEnd(buffer: buffer, at: try checkedAdd(left: at, right: 1))
-}
-
-function validateHeaderOctets(value: Bytes, at: Int): Result<void, HttpError> {
-  if (at == bytes.length(of: value)) {
-    return Ok(void)
-  }
-  let byte = try readByte(buffer: value, at: at)
-  if (!(byte == 9 || byte == 10 || byte == 13 || (byte >= 32 && byte <= 126))) {
-    return Err(HttpError(message: "HTTP header contains a forbidden octet"))
-  }
-  return validateHeaderOctets(value: value, at: try checkedAdd(left: at, right: 1))
 }
 
 function readByte(buffer: Bytes, at: Int): Result<Int, HttpError> {
@@ -716,47 +874,104 @@ function readByte(buffer: Bytes, at: Int): Result<Int, HttpError> {
   }
 }
 
+/// Lowercase forms of frequent field names, matched in their canonical and
+/// lowercase spellings. These are known tokens, so they need no validation.
+function knownFieldName(name: String): Option<String> {
+  return match name {
+    "Host" | "host" => Some("host"),
+    "User-Agent" | "user-agent" => Some("user-agent"),
+    "Accept" | "accept" => Some("accept"),
+    "Accept-Encoding" | "accept-encoding" => Some("accept-encoding"),
+    "Accept-Language" | "accept-language" => Some("accept-language"),
+    "Connection" | "connection" => Some("connection"),
+    "Content-Length" | "content-length" => Some("content-length"),
+    "Content-Type" | "content-type" => Some("content-type"),
+    "Cookie" | "cookie" => Some("cookie"),
+    "Authorization" | "authorization" => Some("authorization"),
+    "Referer" | "referer" => Some("referer"),
+    "Origin" | "origin" => Some("origin"),
+    "Cache-Control" | "cache-control" => Some("cache-control"),
+    "Pragma" | "pragma" => Some("pragma"),
+    "Upgrade" | "upgrade" => Some("upgrade"),
+    "Upgrade-Insecure-Requests" | "upgrade-insecure-requests" => Some("upgrade-insecure-requests"),
+    "If-None-Match" | "if-none-match" => Some("if-none-match"),
+    "If-Modified-Since" | "if-modified-since" => Some("if-modified-since"),
+    "Transfer-Encoding" | "transfer-encoding" => Some("transfer-encoding"),
+    "Keep-Alive" | "keep-alive" => Some("keep-alive"),
+    "Range" | "range" => Some("range"),
+    "Expect" | "expect" => Some("expect"),
+    "TE" | "te" => Some("te"),
+    "DNT" | "dnt" => Some("dnt"),
+    "Sec-WebSocket-Key" | "sec-websocket-key" => Some("sec-websocket-key"),
+    "Sec-WebSocket-Version" | "sec-websocket-version" => Some("sec-websocket-version"),
+    "Sec-WebSocket-Protocol" | "sec-websocket-protocol" => Some("sec-websocket-protocol"),
+    "Sec-WebSocket-Extensions" | "sec-websocket-extensions" => Some("sec-websocket-extensions"),
+    "X-Forwarded-For" | "x-forwarded-for" => Some("x-forwarded-for"),
+    "X-Forwarded-Proto" | "x-forwarded-proto" => Some("x-forwarded-proto"),
+    "X-Request-ID" | "x-request-id" => Some("x-request-id"),
+    _ => None,
+  }
+}
+
 function validateAndNormalizeName(name: String): Result<String, HttpError> {
-  if (name == "") {
-    return Err(HttpError(message: "HTTP header name must not be empty"))
-  }
-  try validateName(text: name, at: 0)
-  return asciiLower(text: name, at: 0, acc: "")
-}
-
-function validateName(text: String, at: Int): Result<void, HttpError> {
-  if (at == string.length(of: text)) {
-    return Ok(void)
-  }
-  let ch = try character(text: text, at: at)
-  return match ch {
-    "(" | ")" | "<" | ">" | "@" | "," | ";" | ":" | "\\" | "\"" |
-    "/" | "[" | "]" | "?" | "=" | "{" | "}" | " " | "\u{9}" =>
-      Err(HttpError(message: "HTTP header name contains a separator")),
-    _ => validateName(text: text, at: try checkedAdd(left: at, right: 1)),
+  return match knownFieldName(name: name) {
+    Some(lower) => Ok(lower),
+    None => if (name == "") {
+      produce Err(HttpError(message: "HTTP header name must not be empty"))
+    } else {
+      try validateName(text: name)
+      produce asciiLower(text: name)
+    },
   }
 }
 
-function validateHeaderValue(value: String, at: Int): Result<void, HttpError> {
-  if (at == string.length(of: value)) {
-    return Ok(void)
-  }
-  let ch = try character(text: value, at: at)
-  if (ch == "\u{D}" || ch == "\n" || ch == "\u{0}") {
-    return Err(HttpError(message: "HTTP header value contains CR, LF, or NUL"))
-  }
-  return validateHeaderValue(value: value, at: try checkedAdd(left: at, right: 1))
+// The validators scan UTF-8 bytes: every forbidden character is ASCII, and
+// ASCII bytes never occur inside a multi-byte UTF-8 sequence.
+function validateName(text: String): Result<void, HttpError> {
+  return validateNameBytes(value: bytes.fromUtf8(of: text), at: 0)
 }
 
-function validateReason(reason: String, at: Int): Result<void, HttpError> {
-  if (at == string.length(of: reason)) {
+function validateNameBytes(value: Bytes, at: Int): Result<void, HttpError> {
+  if (at == bytes.length(of: value)) {
     return Ok(void)
   }
-  let ch = try character(text: reason, at: at)
-  if (ch == "\u{D}" || ch == "\n") {
-    return Err(HttpError(message: "HTTP reason phrase contains CR or LF"))
+  let byte = try readByte(buffer: value, at: at)
+  // ( ) < > @ , ; : \ " / [ ] ? = { } SP HTAB
+  if (byte == 40 || byte == 41 || byte == 60 || byte == 62 || byte == 64
+    || byte == 44 || byte == 59 || byte == 58 || byte == 92 || byte == 34
+    || byte == 47 || byte == 91 || byte == 93 || byte == 63 || byte == 61
+    || byte == 123 || byte == 125 || byte == 32 || byte == 9) {
+    return Err(HttpError(message: "HTTP header name contains a separator"))
   }
-  return validateReason(reason: reason, at: try checkedAdd(left: at, right: 1))
+  return validateNameBytes(value: value, at: try checkedAdd(left: at, right: 1))
+}
+
+function validateHeaderValue(value: String): Result<void, HttpError> {
+  return match firstLineBreak(value: bytes.fromUtf8(of: value), at: 0, rejectNul: true) {
+    Some(_) => Err(HttpError(message: "HTTP header value contains CR, LF, or NUL")),
+    None => Ok(void),
+  }
+}
+
+function validateReason(reason: String): Result<void, HttpError> {
+  return match firstLineBreak(value: bytes.fromUtf8(of: reason), at: 0, rejectNul: false) {
+    Some(_) => Err(HttpError(message: "HTTP reason phrase contains CR or LF")),
+    None => Ok(void),
+  }
+}
+
+function firstLineBreak(value: Bytes, at: Int, rejectNul: Bool): Option<Int> {
+  return match bytes.readU8(of: value, at: at) {
+    Err(_) => None,
+    Ok(byte) => if (byte == 13 || byte == 10 || (rejectNul && byte == 0)) {
+      produce Some(at)
+    } else {
+      produce match at + 1 {
+        Ok(next) => firstLineBreak(value: value, at: next, rejectNul: rejectNul),
+        Err(_) => None,
+      }
+    },
+  }
 }
 
 function parseLength(text: String, at: Int, acc: Int): Result<Int, HttpError> {
@@ -826,14 +1041,28 @@ function trimEnd(text: String, at: Int): Result<Int, HttpError> {
 }
 
 function indexOf(text: String, needle: String, from: Int): Result<Option<Int>, HttpError> {
+  let first = try character(text: needle, at: 0)
+  return indexOfFrom(text: text, needle: needle, first: first, from: from)
+}
+
+// Single-character slices are interned by the runtime, so rejecting a
+// position on its first character allocates nothing.
+function indexOfFrom(
+  text: String,
+  needle: String,
+  first: String,
+  from: Int,
+): Result<Option<Int>, HttpError> {
   let end = try checkedAdd(left: from, right: string.length(of: needle))
   if (end > string.length(of: text)) {
     return Ok(None)
   }
-  if (string.slice(of: text, from: from, to: end) == needle) {
+  let next = try checkedAdd(left: from, right: 1)
+  if (string.slice(of: text, from: from, to: next) == first
+    && string.slice(of: text, from: from, to: end) == needle) {
     return Ok(Some(from))
   }
-  return indexOf(text: text, needle: needle, from: try checkedAdd(left: from, right: 1))
+  return indexOfFrom(text: text, needle: needle, first: first, from: next)
 }
 
 function character(text: String, at: Int): Result<String, HttpError> {
@@ -844,7 +1073,20 @@ function character(text: String, at: Int): Result<String, HttpError> {
   return Ok(string.slice(of: text, from: at, to: end))
 }
 
-function asciiLower(text: String, at: Int, acc: String): Result<String, HttpError> {
+// For ASCII text the Unicode default lowercase mapping is exactly the ASCII
+// mapping; other text keeps its non-ASCII characters unchanged.
+function asciiLower(text: String): Result<String, HttpError> {
+  return match knownFieldName(name: text) {
+    Some(lower) => Ok(lower),
+    None => if (string.length(of: text) == string.utf8ByteLength(of: text)) {
+      produce Ok(string.toLowerCase(of: text))
+    } else {
+      produce asciiLowerFrom(text: text, at: 0, acc: "")
+    },
+  }
+}
+
+function asciiLowerFrom(text: String, at: Int, acc: String): Result<String, HttpError> {
   if (at == string.length(of: text)) {
     return Ok(acc)
   }
@@ -856,7 +1098,7 @@ function asciiLower(text: String, at: Int, acc: String): Result<String, HttpErro
     "S" => "s", "T" => "t", "U" => "u", "V" => "v", "W" => "w", "X" => "x",
     "Y" => "y", "Z" => "z", other => other,
   }
-  return asciiLower(text: text, at: try checkedAdd(left: at, right: 1), acc: acc + lower)
+  return asciiLowerFrom(text: text, at: try checkedAdd(left: at, right: 1), acc: acc + lower)
 }
 
 function checkedAdd(left: Int, right: Int): Result<Int, HttpError> {

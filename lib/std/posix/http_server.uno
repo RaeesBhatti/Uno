@@ -28,6 +28,7 @@ import "posix:net" as net
 import "posix:env" as env
 import {
   type =Reactor,
+  type =ListenStep,
   type Listener,
   type Connection,
   type BindAddress,
@@ -81,6 +82,7 @@ export type ServerError =
   | ProtocolError(error: HttpError)
   | TransferFailure(error: TransferError)
   | InvalidServerState(message: String)
+  | ResponseTooLarge(serializedBytes: Int, maximumBytes: Int)
 
 export type ClientEvent =
   | ClientConnected(connection: Connection)
@@ -307,7 +309,21 @@ export function open(
   address: BindAddress,
   backlog: Backlog,
 ): =OpenStep {
-  return match net.listen(reactor: reactor, address: address, backlog: backlog) {
+  return opened(step: net.listen(reactor: reactor, address: address, backlog: backlog))
+}
+
+/// `open` over `net.listenSharedPort`: each worker process opens its own
+/// Server on the same address and the host spreads connections across them.
+export function openSharedPort(
+  reactor: =Reactor,
+  address: BindAddress,
+  backlog: Backlog,
+): =OpenStep {
+  return opened(step: net.listenSharedPort(reactor: reactor, address: address, backlog: backlog))
+}
+
+function opened(step: =ListenStep): =OpenStep {
+  return match step {
     Listening(=next, listener) => ServerOpened(server: Server(
       reactor: next,
       listener: listener,
@@ -326,14 +342,40 @@ export function create(
   address: BindAddress,
   backlog: Backlog,
 ): Result<=Server, ServerError> {
+  return created(capacity: capacity, address: address, backlog: backlog, sharing: Exclusive)
+}
+
+/// `create` over `openSharedPort`.
+export function createSharedPort(
+  capacity: Capacity,
+  address: BindAddress,
+  backlog: Backlog,
+): Result<=Server, ServerError> {
+  return created(capacity: capacity, address: address, backlog: backlog, sharing: SharedPort)
+}
+
+type PortSharing = | Exclusive | SharedPort
+
+function created(
+  capacity: Capacity,
+  address: BindAddress,
+  backlog: Backlog,
+  sharing: PortSharing,
+): Result<=Server, ServerError> {
   return match net.create(capacity: capacity) {
     Err(error) => Err(NetworkError(error: error)),
-    Ok(=reactor) => match open(reactor: reactor, address: address, backlog: backlog) {
-      ServerOpened(=server) => Ok(server),
-      ServerOpenFailed(=afterOpen, error) => {
-        let _ = net.close(reactor: afterOpen)
-        produce Err(error)
-      },
+    Ok(=reactor) => {
+      let =step = match sharing {
+        Exclusive => open(reactor: reactor, address: address, backlog: backlog),
+        SharedPort => openSharedPort(reactor: reactor, address: address, backlog: backlog),
+      }
+      produce match step {
+        ServerOpened(=server) => Ok(server),
+        ServerOpenFailed(=afterOpen, error) => {
+          let _ = net.close(reactor: afterOpen)
+          produce Err(error)
+        },
+      }
     },
   }
 }
@@ -769,6 +811,68 @@ export function respond(
   response: Response,
   date: String,
 ): =ActionStep {
+  return respondFramed(
+    server: server, connection: connection, response: response, date: date,
+    shape: FullResponse, bound: Unbounded,
+  )
+}
+
+/// Queue the headers for a HEAD response. `response` still describes the GET
+/// representation, so Content-Length remains truthful while no body is sent.
+export function respondHead(
+  server: =Server,
+  connection: Connection,
+  response: Response,
+  date: String,
+): =ActionStep {
+  return respondFramed(
+    server: server, connection: connection, response: response, date: date,
+    shape: HeadersOnly, bound: Unbounded,
+  )
+}
+
+/// `respond`, formatting once and rejecting with ResponseTooLarge (the
+/// connection keeps awaiting its response) when the serialized response for
+/// this connection exceeds `maximumBytes`.
+export function respondWithin(
+  server: =Server,
+  connection: Connection,
+  response: Response,
+  date: String,
+  maximumBytes: Int,
+): =ActionStep {
+  return respondFramed(
+    server: server, connection: connection, response: response, date: date,
+    shape: FullResponse, bound: AtMost(bytes: maximumBytes),
+  )
+}
+
+/// `respondHead` with the same bound as `respondWithin`: the bound covers the
+/// complete GET representation, so HEAD cannot reveal what GET would refuse.
+export function respondHeadWithin(
+  server: =Server,
+  connection: Connection,
+  response: Response,
+  date: String,
+  maximumBytes: Int,
+): =ActionStep {
+  return respondFramed(
+    server: server, connection: connection, response: response, date: date,
+    shape: HeadersOnly, bound: AtMost(bytes: maximumBytes),
+  )
+}
+
+type ResponseShape = | FullResponse | HeadersOnly
+type ResponseBound = | Unbounded | AtMost(bytes: Int)
+
+function respondFramed(
+  server: =Server,
+  connection: Connection,
+  response: Response,
+  date: String,
+  shape: ResponseShape,
+  bound: ResponseBound,
+): =ActionStep {
   let Server(reactor: =reactor, listener: listener, clients: =clients) = server
   return match takeClient(clients: clients, connection: connection) {
     ClientMissing(=rest) => ActionRejected(
@@ -776,30 +880,28 @@ export function respond(
       error: InvalidServerState(message: "connection is not awaiting an HTTP response"),
     ),
     ClientTaken(=state, =rest) => match state {
-      AwaitingHttpResponse(buffer, policy) => match http.formatResponse(
-      response: response,
-      connection: policy,
-      date: date,
-    ) {
-      Err(error) => ActionRejected(
-        server: Server(
+      AwaitingHttpResponse(buffer, policy) => match frameResponse(
+        response: response, policy: policy, date: date, shape: shape, bound: bound,
+      ) {
+        Err(error) => ActionRejected(
+          server: Server(
+            reactor: reactor,
+            listener: listener,
+            clients: putClient(
+              clients: rest, connection: connection,
+              state: AwaitingHttpResponse(buffer: buffer, policy: policy),
+            ),
+          ),
+          error: error,
+        ),
+        Ok(wire) => queueWrite(
           reactor: reactor,
           listener: listener,
-          clients: putClient(
-            clients: rest, connection: connection,
-            state: AwaitingHttpResponse(buffer: buffer, policy: policy),
-          ),
+          clients: rest,
+          connection: connection,
+          wire: wire,
+          resume: ResumeHttp(buffer: buffer, policy: policy),
         ),
-        error: ProtocolError(error: error),
-      ),
-      Ok(wire) => queueWrite(
-        reactor: reactor,
-        listener: listener,
-        clients: rest,
-        connection: connection,
-        wire: wire,
-        resume: ResumeHttp(buffer: buffer, policy: policy),
-      ),
       },
       =other => ActionRejected(
         server: Server(
@@ -813,54 +915,38 @@ export function respond(
   }
 }
 
-/// Queue the headers for a HEAD response. `response` still describes the GET
-/// representation, so Content-Length remains truthful while no body is sent.
-export function respondHead(
-  server: =Server,
-  connection: Connection,
+function frameResponse(
   response: Response,
+  policy: ConnectionPolicy,
   date: String,
-): =ActionStep {
-  let Server(reactor: =reactor, listener: listener, clients: =clients) = server
-  return match takeClient(clients: clients, connection: connection) {
-    ClientMissing(=rest) => ActionRejected(
-      server: Server(reactor: reactor, listener: listener, clients: rest),
-      error: InvalidServerState(message: "connection is not awaiting an HTTP response"),
-    ),
-    ClientTaken(=state, =rest) => match state {
-      AwaitingHttpResponse(buffer, policy) => match http.formatHeadResponse(
-      response: response,
-      connection: policy,
-      date: date,
-    ) {
-      Err(error) => ActionRejected(
-        server: Server(
-          reactor: reactor,
-          listener: listener,
-          clients: putClient(
-            clients: rest, connection: connection,
-            state: AwaitingHttpResponse(buffer: buffer, policy: policy),
-          ),
-        ),
-        error: ProtocolError(error: error),
-      ),
-      Ok(wire) => queueWrite(
-        reactor: reactor,
-        listener: listener,
-        clients: rest,
-        connection: connection,
-        wire: wire,
-        resume: ResumeHttp(buffer: buffer, policy: policy),
-      ),
+  shape: ResponseShape,
+  bound: ResponseBound,
+): Result<Bytes, ServerError> {
+  let formatted = match shape {
+    FullResponse => http.formatResponse(response: response, connection: policy, date: date),
+    HeadersOnly => http.formatHeadResponse(response: response, connection: policy, date: date),
+  }
+  return match formatted {
+    Err(error) => Err(ProtocolError(error: error)),
+    Ok(wire) => match bound {
+      Unbounded => Ok(wire),
+      AtMost(maximumBytes) => {
+        let representation = match shape {
+          FullResponse => Ok(bytes.length(of: wire)),
+          HeadersOnly => bytes.length(of: wire) + http.bodyLength(of: response),
+        }
+        produce match representation {
+          Err(_) => Err(InvalidServerState(message: "serialized response size overflows Int")),
+          Ok(serialized) => if (serialized > maximumBytes) {
+            produce Err(ResponseTooLarge(
+              serializedBytes: serialized,
+              maximumBytes: maximumBytes,
+            ))
+          } else {
+            produce Ok(wire)
+          },
+        }
       },
-      =other => ActionRejected(
-        server: Server(
-          reactor: reactor,
-          listener: listener,
-          clients: putClient(clients: rest, connection: connection, state: other),
-        ),
-        error: InvalidServerState(message: "connection is not awaiting an HTTP response"),
-      ),
     },
   }
 }

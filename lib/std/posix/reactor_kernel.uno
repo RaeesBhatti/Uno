@@ -177,6 +177,7 @@ extern "<sys/socket.h>" for posix {
   constant "AF_INET6" as ipv6Family: HostInt
   constant "SOL_SOCKET" as socketLevel: HostInt
   constant "SO_REUSEADDR" as reuseAddressOption: HostInt
+  constant "SO_REUSEPORT" as reusePortOption: HostInt
   constant "SO_ERROR" as socketErrorOption: HostInt
   constant "IPPROTO_IPV6" as ipv6Protocol: HostInt
   constant "IPV6_V6ONLY" as ipv6OnlyOption: HostInt
@@ -401,6 +402,10 @@ type =ResolveStep =
   | AddressesResolved(addresses: =ResolvedAddresses)
   | AddressResolutionFailed(code: Int)
 
+/// SharedPort sets SO_REUSEPORT before bind, so cooperating processes can
+/// each own a listener on the same address and the host spreads connections.
+type ListenerSharing = | Exclusive | SharedPort
+
 type =ListenerOpenStep =
   | ListenerOpened(descriptor: RawDescriptor, family: Int)
   | ListenerOpenFailed(code: Int)
@@ -493,6 +498,25 @@ export function listen(
   port: Int,
   backlog: Int,
 ): =KernelListenStep {
+  return listenWith(reactor: reactor, host: host, port: port, backlog: backlog, sharing: Exclusive)
+}
+
+export function listenSharedPort(
+  reactor: =Kernel,
+  host: String,
+  port: Int,
+  backlog: Int,
+): =KernelListenStep {
+  return listenWith(reactor: reactor, host: host, port: port, backlog: backlog, sharing: SharedPort)
+}
+
+function listenWith(
+  reactor: =Kernel,
+  host: String,
+  port: Int,
+  backlog: Int,
+  sharing: ListenerSharing,
+): =KernelListenStep {
   let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
   let identityValue = identity
   let =state = KernelReactor(
@@ -507,7 +531,7 @@ export function listen(
     || port < 0 || port > 65535 || backlog < 1 || backlog > 4096) {
     return KernelListenFailed(reactor: state, code: invalidArgument.value)
   }
-  return match openListener(host: host, port: port, backlog: backlog) {
+  return match openListener(host: host, port: port, backlog: backlog, sharing: sharing) {
     ListenerOpenFailed(code) => KernelListenFailed(reactor: state, code: code),
     ListenerOpened(descriptor, family) => match register(
       reactor: state,
@@ -1888,7 +1912,12 @@ function releaseResolved(addresses: =ResolvedAddresses): void {
   return void
 }
 
-function openListener(host: String, port: Int, backlog: Int): =ListenerOpenStep {
+function openListener(
+  host: String,
+  port: Int,
+  backlog: Int,
+  sharing: ListenerSharing,
+): =ListenerOpenStep {
   return match resolve(host: host, port: port, passive: true) {
     AddressResolutionFailed(code) => ListenerOpenFailed(code: code),
     AddressesResolved(=addresses) => {
@@ -1897,6 +1926,7 @@ function openListener(host: String, port: Int, backlog: Int): =ListenerOpenStep 
         addresses: ResolvedAddresses(output: output, addresses: view),
         candidate: view,
         backlog: backlog,
+        sharing: sharing,
         lastError: addressUnavailable.value,
       )
     },
@@ -1907,6 +1937,7 @@ function openListenerCandidate(
   addresses: =ResolvedAddresses,
   candidate: AddressInfoView,
   backlog: Int,
+  sharing: ListenerSharing,
   lastError: Int,
 ): =ListenerOpenStep {
   if (candidate == noAddress) {
@@ -1925,10 +1956,11 @@ function openListenerCandidate(
       addresses: addresses,
       candidate: nextAddress(of: candidate),
       backlog: backlog,
+      sharing: sharing,
       lastError: code,
     )
   }
-  let configured = configureListener(descriptor: descriptor, family: family)
+  let configured = configureListener(descriptor: descriptor, family: family, sharing: sharing)
   if (match configured { HostConfigured => false, HostConfigurationFailed(_) => true }) {
     let code = match configured {
       HostConfigured => invalidArgument.value,
@@ -1939,6 +1971,7 @@ function openListenerCandidate(
       addresses: addresses,
       candidate: nextAddress(of: candidate),
       backlog: backlog,
+      sharing: sharing,
       lastError: code,
     )
   }
@@ -1963,6 +1996,7 @@ function openListenerCandidate(
     addresses: addresses,
     candidate: nextAddress(of: candidate),
     backlog: backlog,
+    sharing: sharing,
     lastError: if (bound != 0) { produce bindCode } else { produce listenCode },
   )
 }
@@ -2066,6 +2100,7 @@ function setIntegerSocketOption(
 function configureListener(
   descriptor: RawDescriptor,
   family: Int,
+  sharing: ListenerSharing,
 ): HostConfiguration {
   return match configure(descriptor: descriptor) {
     HostConfigurationFailed(code) => HostConfigurationFailed(code: code),
@@ -2076,17 +2111,32 @@ function configureListener(
       value: 1,
     ) {
       HostConfigurationFailed(code) => HostConfigurationFailed(code: code),
-      HostConfigured => if (family == ipv6Family.value) {
-        produce setIntegerSocketOption(
+      HostConfigured => match sharing {
+        Exclusive => configureListenerFamily(descriptor: descriptor, family: family),
+        SharedPort => match setIntegerSocketOption(
           descriptor: descriptor,
-          level: ipv6Protocol,
-          option: ipv6OnlyOption,
-          value: 0,
-        )
-      } else {
-        produce HostConfigured
+          level: socketLevel,
+          option: reusePortOption,
+          value: 1,
+        ) {
+          HostConfigurationFailed(code) => HostConfigurationFailed(code: code),
+          HostConfigured => configureListenerFamily(descriptor: descriptor, family: family),
+        },
       },
     },
+  }
+}
+
+function configureListenerFamily(descriptor: RawDescriptor, family: Int): HostConfiguration {
+  return if (family == ipv6Family.value) {
+    produce setIntegerSocketOption(
+      descriptor: descriptor,
+      level: ipv6Protocol,
+      option: ipv6OnlyOption,
+      value: 0,
+    )
+  } else {
+    produce HostConfigured
   }
 }
 

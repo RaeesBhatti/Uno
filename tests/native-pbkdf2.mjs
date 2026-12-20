@@ -3,7 +3,7 @@
 // Usage: node tests/native-pbkdf2.mjs <uno> <llvm-bin-directory> <compiler-library>
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { pbkdf2Sync } from "node:crypto";
+import { createHash, createHmac, pbkdf2Sync } from "node:crypto";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -122,6 +122,43 @@ try {
       assert.equal(lines.length, 1025);
       assert.equal(lines.at(-1), `host-resources opened=1024 closed=1024 allocated=${allocations} freed=${allocations} erased=${erased} allocation_failures=${allocationFailures}`);
       console.log(`native PBKDF2: ${mode}, 1024 explicit errors with all libraries/output storage released`);
+    }
+  }
+
+  // SHA-1, SHA-256 and HMAC-SHA-256 use libcrypto when it is usable and the
+  // portable kernels otherwise; both must match Node's OpenSSL exactly.
+  const digests = build({ name: "crypto_digest_native" });
+  const large = Buffer.from("0123456789abcdef".repeat(65536));
+  const digestVectors = [
+    { name: "empty", key: Buffer.alloc(0), data: Buffer.alloc(0) },
+    { name: "abc", key: Buffer.from("key"), data: Buffer.from("abc") },
+    { name: "nul", key: Buffer.from([0, 1, 0]), data: Buffer.from([0, 0, 255, 0]) },
+    { name: "block-key", key: Buffer.from("k".repeat(64)), data: Buffer.from("message") },
+    { name: "long-key", key: Buffer.from("k".repeat(65)), data: Buffer.from("message") },
+    { name: "unicode", key: Buffer.from("clé"), data: Buffer.from("déjà vu 🔑") },
+    { name: "large", key: Buffer.from("secret"), data: large },
+  ];
+  const expectedDigests = digestVectors.flatMap(({ name, key, data }) => [
+    `${name}.sha1=${createHash("sha1").update(data).digest("base64")}`,
+    `${name}.sha256=${createHash("sha256").update(data).digest("base64")}`,
+    `${name}.hmac=${createHmac("sha256", key).update(data).digest("base64")}`,
+  ]).join("\n") + "\n";
+  const native = run({ program: digests, arguments: [], env: environment, timeout: 30_000 });
+  assert.equal(native.stderr, "");
+  assert.equal(native.stdout, expectedDigests);
+  const portable = run({ program: digests, arguments: [], env: { ...environment, [preload]: loaderInjection }, timeout: 120_000 });
+  assert.equal(portable.stderr, "");
+  assert.equal(portable.stdout, expectedDigests);
+  console.log(`native digests: ${digestVectors.length * 3} Node/OpenSSL vectors match with libcrypto and with the portable fallback`);
+  if (process.platform === "linux") {
+    const hostInjection = join(scratch, "host-failures.so");
+    for (const mode of ["missing-sha256", "null-digest"]) {
+      const degraded = run({ program: digests, arguments: [], env: { ...environment, UNO_PBKDF2_HOST_FAILURE: mode, LD_PRELOAD: hostInjection }, timeout: 120_000 });
+      assert.equal(degraded.stdout, expectedDigests);
+      const [opened, closed] = degraded.stderr.match(/host-resources opened=(\d+) closed=(\d+) /).slice(1);
+      assert.ok(Number(opened) > 0);
+      assert.equal(opened, closed);
+      console.log(`native digests: ${mode} falls back to the portable kernels with every library released`);
     }
   }
 } finally {
