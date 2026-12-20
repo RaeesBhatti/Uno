@@ -357,7 +357,8 @@ function cmdTest(args: List<String>): Int {
   return match parseTestArgs(args: args, filter: None, profile: None, sources: [], optionsEnded: No) {
     Err(error) => rejectArguments(message: error.message, usage: testUsage),
     Ok(request) => match runCacheRoot(configured: None) {
-      Err(error) => { io.eprint(message: "error: " + error.message) produce 2 },
+      // `uno test` has no `--cache-dir`; only the environment selects its cache.
+      Err(_) => { io.eprint(message: "error: uno test needs a build cache: set an absolute XDG_CACHE_HOME or HOME") produce 2 },
       Ok(root) => match runCache.open(root: root) {
         Err(error) => { io.eprint(message: "error: run cache: " + error.message) produce 2 },
         Ok(cache) => {
@@ -405,28 +406,29 @@ function testSource(cache: RunCache, request: TestRequest, path: String, explici
     },
     Ok(workDir) => {
       let result = pipeline.runTestFile(path: path, filter: request.filter, profile: request.profile, workDir: workDir)
-      let cleaned = match runCache.removeWorkDirectory(cache: cache, directory: workDir) {
-        Err(error) => {
-          io.eprint(message: "error: run cache cleanup: " + error.message)
-          produce testRejected(totals: totals, exitCode: 2)
-        },
-        Ok(_) => totals,
-      }
-      produce match result {
+      let counted = match result {
         TestFileRan(passed, failed) => TestTotals(
-          passed: match cleaned.passed + passed { Ok(value) => value, Err(_) => panic("test count overflow") },
-          failed: match cleaned.failed + failed { Ok(value) => value, Err(_) => panic("test count overflow") },
-          rejected: cleaned.rejected,
-          exitCode: cleaned.exitCode,
+          passed: match totals.passed + passed { Ok(value) => value, Err(_) => panic("test count overflow") },
+          failed: match totals.failed + failed { Ok(value) => value, Err(_) => panic("test count overflow") },
+          rejected: totals.rejected,
+          exitCode: totals.exitCode,
         ),
         TestFileWithoutTests => {
-          // Directory discovery only yields sources that declare tests.
+          // Directory discovery yields only sources with tests or parse errors.
           if (explicit == Yes) {
             io.print(message: "note: " + path + ": declares no `test` blocks")
           }
-          produce cleaned
+          produce totals
         },
-        TestFileRejected(exitCode) => testRejected(totals: cleaned, exitCode: exitCode),
+        TestFileRejected(exitCode) => testRejected(totals: totals, exitCode: exitCode),
+      }
+      // A cleanup failure is a tool error; the source's own result is already counted.
+      produce match runCache.removeWorkDirectory(cache: cache, directory: workDir) {
+        Err(error) => {
+          io.eprint(message: "error: run cache cleanup: " + error.message)
+          produce TestTotals(passed: counted.passed, failed: counted.failed, rejected: counted.rejected, exitCode: 2)
+        },
+        Ok(_) => counted,
       }
     },
   }

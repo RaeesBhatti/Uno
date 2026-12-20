@@ -3504,7 +3504,8 @@ executable-content identity. Tool wrappers used by tests exec the real tools.
 ## R-TRY — Prefix `try` replaces postfix `?` propagation (recorded 2026-12)
 
 `try e` is the only propagation form; the postfix `?` operator no longer
-exists (`?` survives only in `?.`, `??` and the R-TERNARY conditional).
+exists (`?` survives only in `?.`, `??`, the Option-pipe `|?>` and the
+R-TERNARY conditional).
 
 - `try` is a prefix operator whose operand extends to the end of the
   expression (parsed at minimum binding power), so it takes a whole pipeline:
@@ -3524,28 +3525,40 @@ exists (`?` survives only in `?.`, `??` and the R-TERNARY conditional).
 `uno test [--filter TEXT] [--native-profile release|fast] [--] <file.uno|dir>...`
 
 - **Inputs.** A file is one source. A directory stands for the `*.uno` files
-  below it, in path order, that declare at least one `test` block; hidden
-  entries and `node_modules` are skipped. An explicit file without tests is
-  reported with a note.
+  below it, in path order, that declare at least one `test` block or do not
+  parse (a syntax error must not hide the tests it swallowed); hidden entries
+  and `node_modules` are skipped. Directory roots are passed to `find` as
+  `./…` or absolute paths and listed NUL-separated. An explicit file without
+  tests is reported with a note.
 - **Selection.** `--filter` keeps tests whose name contains the text
   (substring, case-sensitive). The profile defaults to `release`, as for
   `build` and `run`.
 - **Checking.** Each source's POSIX module graph is checked exactly as
-  `uno check` does; a rejected source prints its diagnostics, runs no tests and
-  makes the command exit 1.
+  `uno check` does, whatever `--filter` selects; a rejected source prints its
+  diagnostics, runs no tests and makes the command exit 1. Tests run only on
+  the `posix` target, so a source importing `web:*` is rejected.
 - **Harness.** The compiler copies each selected test body into an exported
   function of the source module (test blocks themselves stay stripped) and
   generates an entry module whose `main` runs the one test named by its
   argument. Every `return` operand is rendered with `inspect` through a
-  generic helper, so one harness signature serves every success payload. The
-  harness is compiled once per source into a run-cache work directory that is
-  removed afterwards; source files are never written.
+  generic helper, so one harness signature serves every success payload; a
+  body that completes without `return` passes. Generated identifiers use a
+  prefix that occurs nowhere in the source, and the entry module's path is one
+  that does not exist on disk. A test that returns a linear value cannot be
+  rendered; its source is rejected (exit 1) with that explanation. The harness
+  is compiled once per source into a run-cache work directory that is removed
+  afterwards; source files are never written.
 - **Outcome.** Each test runs in its own process (300 s limit), so a panic
   fails only that test. A test fails when it panics or exits abnormally, or
   when its returned value renders as `Err(…)` (spec §13.1); any other value
-  passes, including `false`. A module that declares its own `Err` constructor
-  shadows the prelude one, and its values are reported the same way.
-- **Report and exit.** `PASS <file>: <name>` / `FAIL <file>: <name>` lines,
+  passes, including `false`. The harness classifies the rendering itself and
+  reports `Err` through exit status 86; it then prints
+  `<marker><byte length>:<rendering>` so the parent can show exactly that
+  rendering. Printed text never decides a pass. A module that declares its own
+  `Err` constructor shadows the prelude one, and its values are reported the
+  same way.
+- **Report and exit.** `PASS <file>: <name>` / `FAIL <file>: <name>` lines
+  (line breaks in names and paths are printed as `\n` / `\r`),
   failure detail and the test's captured output indented below, then
   `N passed, M failed`. Exit 0 only when every selected test passed; 1 for a
   failed test, a checker-rejected source, or a run in which no test ran;

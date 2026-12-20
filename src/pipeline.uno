@@ -1587,7 +1587,7 @@ export function checkPathBounded(sourcePath: String): Int {
 }
 
 /// One `uno test` command-line input. A directory stands for the `*.uno`
-/// files below it that declare at least one `test` block, in path order.
+/// files below it that declare a `test` block or do not parse, in path order.
 export type TestInput =
   | TestFile(path: String)
   | TestDirectory(path: String, files: List<String>)
@@ -1607,19 +1607,25 @@ type TestCaseOutcome = TestCasePassed | TestCaseFailed(reason: String)
 
 type ParsedTestSource = ParsedTestSource(cases: List<TestCase>, rejected: Pred)
 
-let testHarnessCasePrefix: String = "unoTestHarnessCase"
+/// Generated names that occur nowhere in the tested source.
+type TestHarnessNames = TestHarnessNames(path: String, prefix: String)
+
 let testOutcomeMarker: String = "@@uno-test-outcome@@"
-let testHarnessOutcomeName: String = "unoTestHarnessOutcome"
+/// The harness exits with this status after printing an `Err` outcome, so
+/// the payload's text can never turn a failure into a pass.
+let testErrExitCode: Int = 86
 let testCaseTimeoutMilliseconds: Int = 300000
 
 /// Hidden entries and `node_modules` are never searched for tests.
 export function testInput(path: String): Result<TestInput, BuildFailure> {
+  // A relative root is spelled `./…` so `find` never reads it as an option.
+  let root = if (util.startsWith(s: path, prefix: "/") == Yes) { produce path } else { produce "./" + path }
   let probe = try match runCompilerCommand(
-    cmd: "find", args: [path, "-maxdepth", "0", "-type", "d"], timeoutMilliseconds: 120000, stdoutBytes: 4194304, stderrBytes: 4194304,
+    cmd: "find", args: [root, "-maxdepth", "0", "-type", "d"], timeoutMilliseconds: 120000, stdoutBytes: 4194304, stderrBytes: 4194304,
     environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
   ) {
     Err(error) => {
-      io.eprint(message: "error: cannot inspect test input `" + path + "`: " + error.message)
+      io.eprint(message: "error: cannot inspect test input `" + testDisplay(text: path) + "`: " + error.message)
       produce Err(BuildFailure(exitCode: 2))
     },
     Ok(capture) => Ok(capture),
@@ -1630,46 +1636,75 @@ export function testInput(path: String): Result<TestInput, BuildFailure> {
   }
   let listing = try match runCompilerCommand(
     cmd: "find",
-    args: [path, "-mindepth", "1", "(", "-name", ".*", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-name", "*.uno", "-print"],
+    args: [root, "-mindepth", "1", "(", "-name", ".*", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-name", "*.uno", "-print0"],
     timeoutMilliseconds: 120000, stdoutBytes: 16777216, stderrBytes: 4194304,
     environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory, input: RunClosedInput,
   ) {
     Err(error) => {
-      io.eprint(message: "error: cannot list test directory `" + path + "`: " + error.message)
+      io.eprint(message: "error: cannot list test directory `" + testDisplay(text: path) + "`: " + error.message)
       produce Err(BuildFailure(exitCode: 2))
     },
     Ok(capture) => Ok(capture),
   }
   if (compilerProcessExitCode(status: listing.status) != 0) {
-    io.eprint(message: "error: cannot list test directory `" + path + "`: " + compilerProcessOutputText(contents: listing.stderr, operation: "find stderr"))
+    io.eprint(message: "error: cannot list test directory `" + testDisplay(text: path) + "`: " + testOutputText(contents: listing.stderr))
     return Err(BuildFailure(exitCode: 2))
   }
   let files = list.sort(
-    over: testLines(contents: listing.stdout, at: 0, acc: []),
+    over: list.map(
+      over: testSplit(contents: listing.stdout, separator: bytes.fromIntList(of: [0]), at: 0, acc: []),
+      transform: (found: String) => if (root == path) { produce found } else { produce string.slice(of: found, from: 2, to: string.length(of: found)) },
+    ),
     by: (left: String, right: String) => string.compare(left: left, right: right),
   )
   return Ok(TestDirectory(path: path, files: list.filter(over: files, where: (file: String) => match hostFs.readText(file: file, maximumBytes: 16777216) {
-    // Kept so that running it reports the read failure instead of hiding the file.
+    // Unreadable or unparsable sources are kept so running them reports why;
+    // a syntax error must not hide the tests it swallowed.
     Err(_) => Keep,
-    Ok(source) => match parsedTestSource(source: source).cases {
-      [] => Drop,
-      _ => Keep,
+    Ok(source) => {
+      let parsed = parsedTestSource(source: source)
+      produce match parsed.rejected {
+        Yes => Keep,
+        No => match parsed.cases { [] => Drop, _ => Keep },
+      }
     },
   })))
 }
 
-/// Non-empty newline-terminated lines; an unterminated tail is kept.
-function testLines(contents: Bytes, at: Int, acc: List<String>): List<String> {
+/// Non-empty pieces of `contents` between separators, decoded as text.
+function testSplit(contents: Bytes, separator: Bytes, at: Int, acc: List<String>): List<String> {
   let total = bytes.length(of: contents)
-  let end = match bytes.indexOf(in: contents, needle: bytes.fromUtf8(of: "\n"), from: at) {
+  let end = match bytes.indexOf(in: contents, needle: separator, from: at) {
     Some(found) => found,
     None => total,
   }
   let next = if (end == at) { produce acc } else { produce list.prepend(item: testOutputText(contents: bytes.slice(of: contents, from: at, to: end)), onto: acc) }
   return if (end < total) {
-    produce testLines(contents: contents, at: match end + 1 { Ok(after) => after, Err(_) => panic("test output offset overflow") }, acc: next)
+    produce testSplit(contents: contents, separator: separator, at: match end + bytes.length(of: separator) { Ok(after) => after, Err(_) => panic("test output offset overflow") }, acc: next)
   } else {
     produce list.reverse(of: next)
+  }
+}
+
+/// Test names and paths are printed on one line each, so a line break inside
+/// one cannot forge another report line.
+function testDisplay(text: String): String {
+  let encoded = bytes.fromUtf8(of: text)
+  let lines = util.join(parts: testPieces(contents: encoded, separator: bytes.fromUtf8(of: "\n"), at: 0, acc: []), sep: "\\n")
+  return util.join(parts: testPieces(contents: bytes.fromUtf8(of: lines), separator: bytes.fromUtf8(of: "\u{D}"), at: 0, acc: []), sep: "\\r")
+}
+
+/// Every piece between separators, including empty ones.
+function testPieces(contents: Bytes, separator: Bytes, at: Int, acc: List<String>): List<String> {
+  let total = bytes.length(of: contents)
+  return match bytes.indexOf(in: contents, needle: separator, from: at) {
+    None => list.reverse(of: list.prepend(item: testOutputText(contents: bytes.slice(of: contents, from: at, to: total)), onto: acc)),
+    Some(found) => testPieces(
+      contents: contents,
+      separator: separator,
+      at: match found + bytes.length(of: separator) { Ok(after) => after, Err(_) => panic("test output offset overflow") },
+      acc: list.prepend(item: testOutputText(contents: bytes.slice(of: contents, from: at, to: found)), onto: acc),
+    ),
   }
 }
 
@@ -1697,57 +1732,57 @@ function testCases(decls: List<Decl>, index: Int, acc: List<TestCase>): List<Tes
   }
 }
 
-/// Check the source as `uno check` does, then compile one POSIX harness that
-/// runs a single selected test per process, so a panic fails only its test.
+/// Every source is checked as `uno check` does, whatever `--filter` selects;
+/// then one POSIX harness runs a single selected test per process, so a panic
+/// fails only its test.
 export function runTestFile(path: String, filter: Option<String>, profile: NativeProfile, workDir: String): TestFileResult {
   return match loadedRoot(path: path) {
     Err(error) => {
-      io.eprint(message: "error: cannot read test source `" + path + "`: " + error.message)
+      io.eprint(message: "error: cannot read test source `" + testDisplay(text: path) + "`: " + error.message)
       produce TestFileRejected(exitCode: 2)
     },
-    Ok(root) => {
-      let parsed = parsedTestSource(source: root.source)
-      let selected = match filter {
-        None => parsed.cases,
-        Some(text) => list.filter(over: parsed.cases, where: (selectedCase: TestCase) => if (util.contains(s: selectedCase.name, needle: text) == Yes) { produce Keep } else { produce Drop }),
-      }
-      // Source that does not parse is always checked, so its errors are reported.
-      produce match parsed.rejected {
-        Yes => runTestCases(path: path, root: root, selected: selected, profile: profile, workDir: workDir),
-        No => match parsed.cases {
+    Ok(root) => match loadOverlayBuildGraph(entryPath: root.path, overlays: [root], target: Posix) {
+      Err(failure) => TestFileRejected(exitCode: failure.exitCode),
+      Ok(_) => {
+        let cases = parsedTestSource(source: root.source).cases
+        let selected = match filter {
+          None => cases,
+          Some(text) => list.filter(over: cases, where: (selectedCase: TestCase) => if (util.contains(s: selectedCase.name, needle: text) == Yes) { produce Keep } else { produce Drop }),
+        }
+        produce match cases {
           [] => TestFileWithoutTests,
           _ => match selected {
             [] => TestFileRan(passed: 0, failed: 0),
             _ => runTestCases(path: path, root: root, selected: selected, profile: profile, workDir: workDir),
           },
-        },
-      }
+        }
+      },
     },
   }
 }
 
 function runTestCases(path: String, root: SourceOverlay, selected: List<TestCase>, profile: NativeProfile, workDir: String): TestFileResult {
-  return match loadOverlayBuildGraph(entryPath: root.path, overlays: [root], target: Posix) {
+  let directory = modules.dirOf(path: root.path)
+  let fileName = string.slice(
+    of: root.path,
+    from: match string.length(of: directory) + 1 { Ok(start) => start, Err(_) => panic("test path offset overflow") },
+    to: string.length(of: root.path),
+  )
+  return match testHarnessNames(directory: directory, source: root.source, prefix: "unoTestHarness", attempt: 0) {
     Err(failure) => TestFileRejected(exitCode: failure.exitCode),
-    Ok(_) => {
-      let directory = modules.dirOf(path: root.path)
-      let fileName = string.slice(
-        of: root.path,
-        from: match string.length(of: directory) + 1 { Ok(start) => start, Err(_) => panic("test path offset overflow") },
-        to: string.length(of: root.path),
-      )
-      let harness = SourceOverlay(
-        path: directory + "/__uno_test_harness__.uno",
-        source: testHarnessSource(fileName: fileName, selected: selected),
-      )
+    Ok(names) => {
+      let harness = SourceOverlay(path: names.path, source: testHarnessSource(fileName: fileName, prefix: names.prefix, selected: selected))
       let cases = SourceOverlay(
         path: root.path,
-        source: root.source + "\nfunction " + testHarnessOutcomeName + "<T>(value: T): String {\n  return inspect(value)\n}\n" + list.fold(over: selected, from: "", with: (acc: String, selectedCase: TestCase) => acc + testCaseFunction(selectedCase: selectedCase)),
+        source: root.source + "\nfunction " + names.prefix + "Outcome<T>(value: T): String {\n  return inspect(value)\n}\n"
+          + list.fold(over: selected, from: "", with: (acc: String, selectedCase: TestCase) => acc + testCaseFunction(prefix: names.prefix, selectedCase: selectedCase)),
       )
       produce match loadOverlayBuildGraph(entryPath: harness.path, overlays: [harness, cases], target: Posix) {
+        // The source itself checked, so the cause is a test shape the harness
+        // cannot run; the diagnostics above point into the generated code.
         Err(_) => {
-          io.eprint(message: "error: internal: the generated test harness for `" + path + "` was rejected")
-          produce TestFileRejected(exitCode: 2)
+          io.eprint(message: "error: " + testDisplay(text: path) + ": the tests check, but cannot be compiled into a test harness (the diagnostics above refer to generated code); a test that returns a linear value is not supported, so return a non-linear result instead")
+          produce TestFileRejected(exitCode: 1)
         },
         Ok(graph) => match prepareNativeGraph(graph: graph, outDir: workDir, verifyIr: shouldVerifyNativeIr(profile: profile), profile: profile) {
           Err(failure) => TestFileRejected(exitCode: failure.exitCode),
@@ -1765,16 +1800,34 @@ function runTestCases(path: String, root: SourceOverlay, selected: List<TestCase
   }
 }
 
+/// The harness module path must not exist (an overlay would shadow it) and
+/// the generated identifiers must not occur in the tested source.
+function testHarnessNames(directory: String, source: String, prefix: String, attempt: Int): Result<TestHarnessNames, BuildFailure> {
+  let next = match attempt + 1 { Ok(value) => value, Err(_) => panic("test harness name attempts overflow") }
+  if (util.contains(s: source, needle: prefix) == Yes) {
+    return testHarnessNames(directory: directory, source: source, prefix: prefix + "X", attempt: next)
+  }
+  let path = directory + "/uno-test-harness-" + util.intToString(n: attempt) + ".uno"
+  return match hostFs.presence(file: path) {
+    Err(error) => {
+      io.eprint(message: "error: cannot inspect `" + testDisplay(text: path) + "`: " + error.message)
+      produce Err(BuildFailure(exitCode: 2))
+    },
+    Ok(Present) => testHarnessNames(directory: directory, source: source, prefix: prefix, attempt: next),
+    Ok(Missing) => Ok(TestHarnessNames(path: path, prefix: prefix)),
+  }
+}
+
 function runTestCasesIn(binary: String, path: String, cases: List<TestCase>, passed: Int, failed: Int): TestFileResult {
   return match cases {
     [] => TestFileRan(passed: passed, failed: failed),
     [selectedCase, ...rest] => match runTestCase(binary: binary, selectedCase: selectedCase) {
       TestCasePassed => {
-        io.print(message: "PASS " + path + ": " + selectedCase.name)
+        io.print(message: "PASS " + testDisplay(text: path) + ": " + testDisplay(text: selectedCase.name))
         produce runTestCasesIn(binary: binary, path: path, cases: rest, passed: match passed + 1 { Ok(next) => next, Err(_) => panic("test count overflow") }, failed: failed)
       },
       TestCaseFailed(reason) => {
-        io.print(message: "FAIL " + path + ": " + selectedCase.name + "\n" + util.join(parts: list.map(over: testLines(contents: bytes.fromUtf8(of: reason), at: 0, acc: []), transform: (line: String) => "    " + line), sep: "\n"))
+        io.print(message: "FAIL " + testDisplay(text: path) + ": " + testDisplay(text: selectedCase.name) + "\n" + util.join(parts: list.map(over: testSplit(contents: bytes.fromUtf8(of: reason), separator: bytes.fromUtf8(of: "\n"), at: 0, acc: []), transform: (line: String) => "    " + line), sep: "\n"))
         produce runTestCasesIn(binary: binary, path: path, cases: rest, passed: passed, failed: match failed + 1 { Ok(next) => next, Err(_) => panic("test count overflow") })
       },
     },
@@ -1784,43 +1837,76 @@ function runTestCasesIn(binary: String, path: String, cases: List<TestCase>, pas
 /// `return` is statement-only (E0841), so only statement positions can hold
 /// one. Each operand becomes its `inspect` rendering through one generic
 /// helper: every case then has the harness signature `() => String`, whatever
-/// its success payload.
-function testCaseFunction(selectedCase: TestCase): String {
-  return "\nexport function " + testHarnessCasePrefix + util.intToString(n: selectedCase.index) + "(): String "
-    + fmt.formatExpr(e: EBlock(items: testReturnsInspected(items: selectedCase.body), span: diag.span(start: 0, end: 0))) + "\n"
+/// its success payload. A body that completes without `return` passes.
+function testCaseFunction(prefix: String, selectedCase: TestCase): String {
+  let outcome = prefix + "Outcome"
+  let body = testReturnsInspected(outcome: outcome, items: selectedCase.body)
+  let completed = if (testItemsExit(items: body) == Yes) {
+    produce body
+  } else {
+    produce list.append(item: EReturn(
+      inner: ECall(callee: EVar(name: outcome, span: diag.span(start: 0, end: 0)), args: [LabeledValue(label: Some("value"), value: EStr(value: "completed", span: diag.span(start: 0, end: 0)))], span: diag.span(start: 0, end: 0)),
+      span: diag.span(start: 0, end: 0),
+    ), onto: body)
+  }
+  return "\nexport function " + prefix + "Case" + util.intToString(n: selectedCase.index) + "(): String "
+    + fmt.formatExpr(e: EBlock(items: completed, span: diag.span(start: 0, end: 0))) + "\n"
 }
 
-function testReturnsInspected(items: List<Expr>): List<Expr> {
-  return list.map(over: items, transform: (item: Expr) => testReturnInspected(e: item))
+function testReturnsInspected(outcome: String, items: List<Expr>): List<Expr> {
+  return list.map(over: items, transform: (item: Expr) => testReturnInspected(outcome: outcome, e: item))
 }
 
-function testReturnInspected(e: Expr): Expr {
+function testReturnInspected(outcome: String, e: Expr): Expr {
   return match e {
     EReturn(inner: inner, span: span) => EReturn(
-      inner: ECall(callee: EVar(name: testHarnessOutcomeName, span: span), args: [LabeledValue(label: Some("value"), value: inner)], span: span),
+      inner: ECall(callee: EVar(name: outcome, span: span), args: [LabeledValue(label: Some("value"), value: inner)], span: span),
       span: span,
     ),
     EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) => EIf(
       cond: cond,
-      thenItems: testReturnsInspected(items: thenItems),
-      elseItems: testReturnsInspected(items: elseItems),
+      thenItems: testReturnsInspected(outcome: outcome, items: thenItems),
+      elseItems: testReturnsInspected(outcome: outcome, items: elseItems),
       span: span,
     ),
     EMatch(scrut: scrut, arms: arms, span: span) => EMatch(
       scrut: scrut,
-      arms: list.map(over: arms, transform: (arm: MatchArm) => MatchArm(pattern: arm.pattern, guard: arm.guard, body: testReturnInspected(e: arm.body))),
+      arms: list.map(over: arms, transform: (arm: MatchArm) => MatchArm(pattern: arm.pattern, guard: arm.guard, body: testReturnInspected(outcome: outcome, e: arm.body))),
       span: span,
     ),
-    EBlock(items: items, span: span) => EBlock(items: testReturnsInspected(items: items), span: span),
+    EBlock(items: items, span: span) => EBlock(items: testReturnsInspected(outcome: outcome, items: items), span: span),
     _ => e,
   }
 }
 
-function testHarnessSource(fileName: String, selected: List<TestCase>): String {
+/// Whether the last statement of `items` leaves the body on every path.
+function testItemsExit(items: List<Expr>): Pred {
+  return match list.last(of: items) {
+    None => No,
+    Some(last) => testExprExits(e: last),
+  }
+}
+
+function testExprExits(e: Expr): Pred {
+  return match e {
+    EReturn(inner: _, span: _) | EPanic(inner: _, span: _) => Yes,
+    EIf(cond: _, thenItems: thenItems, elseItems: elseItems, span: _) => if (testItemsExit(items: thenItems) == Yes && testItemsExit(items: elseItems) == Yes) { produce Yes } else { produce No },
+    EMatch(scrut: _, arms: arms, span: _) => match arms {
+      [] => No,
+      _ => list.fold(over: arms, from: Yes, with: (all: Pred, arm: MatchArm) => if (all == Yes) { produce testExprExits(e: arm.body) } else { produce No }),
+    },
+    EBlock(items: items, span: _) => testItemsExit(items: items),
+    _ => No,
+  }
+}
+
+function testHarnessSource(fileName: String, prefix: String, selected: List<TestCase>): String {
   let arms = list.fold(over: selected, from: "", with: (acc: String, selectedCase: TestCase) => acc
-    + "    [_, \"" + util.intToString(n: selectedCase.index) + "\"] => Some(subject." + testHarnessCasePrefix + util.intToString(n: selectedCase.index) + "()),\n")
+    + "    [_, \"" + util.intToString(n: selectedCase.index) + "\"] => Some(subject." + prefix + "Case" + util.intToString(n: selectedCase.index) + "()),\n")
   return "import \"posix:env\"\n"
     + "import \"posix:io\"\n"
+    + "import \"uno:int\"\n"
+    + "import \"uno:string\"\n"
     + "import \"file:./" + util.escapeLiteral(s: fileName) + "\" as subject\n"
     + "\n"
     + "function selectedOutcome(arguments: List<String>): Option<String> {\n"
@@ -1837,15 +1923,20 @@ function testHarnessSource(fileName: String, selected: List<TestCase>): String {
     + "      produce 2\n"
     + "    },\n"
     + "    Some(outcome) => {\n"
-    + "      io.print(message: \"\\n" + testOutcomeMarker + "\" + outcome)\n"
-    + "      produce 0\n"
+    + "      io.print(message: \"\\n" + testOutcomeMarker + "\" + int.toString(of: string.utf8ByteLength(of: outcome)) + \":\" + outcome)\n"
+    + "      produce if (string.length(of: outcome) >= 4 && string.slice(of: outcome, from: 0, to: 4) == \"Err(\") {\n"
+    + "        produce " + util.intToString(n: testErrExitCode) + "\n"
+    + "      } else {\n"
+    + "        produce 0\n"
+    + "      }\n"
     + "    },\n"
     + "  }\n"
     + "}\n"
 }
 
 /// A test fails when it panics, exits abnormally, or returns an `Err`
-/// (spec §13.1); its own output is shown only when it fails.
+/// (spec §13.1). The harness classifies the outcome and reports it through
+/// its exit status; printed text is only shown, never trusted.
 function runTestCase(binary: String, selectedCase: TestCase): TestCaseOutcome {
   return match runCompilerCommand(
     cmd: binary, args: [util.intToString(n: selectedCase.index)], timeoutMilliseconds: testCaseTimeoutMilliseconds,
@@ -1856,40 +1947,53 @@ function runTestCase(binary: String, selectedCase: TestCase): TestCaseOutcome {
     Ok(Capture(status, outputBytes, errorBytes)) => {
       let code = compilerProcessExitCode(status: status)
       let stderr = testOutputText(contents: errorBytes)
-      let total = bytes.length(of: outputBytes)
-      produce match testOutcomeAt(contents: outputBytes, needle: bytes.fromUtf8(of: "\n" + testOutcomeMarker), at: 0, found: None) {
+      let marker = bytes.fromUtf8(of: "\n" + testOutcomeMarker)
+      produce match testReportedOutcome(contents: outputBytes, marker: marker, at: 0) {
+        Some(report) => if (code == 0) {
+          produce TestCasePassed
+        } else if (code == testErrExitCode) {
+          let returned = testOutputText(contents: bytes.slice(of: outputBytes, from: report.start, to: report.end))
+          produce TestCaseFailed(reason: "returned " + returned + testCapturedOutput(stdout: testOutputText(contents: bytes.slice(of: outputBytes, from: 0, to: report.marker)), stderr: stderr))
+        } else {
+          produce TestCaseFailed(reason: "exited with status " + util.intToString(n: code) + testCapturedOutput(stdout: testOutputText(contents: outputBytes), stderr: stderr))
+        },
         None => TestCaseFailed(reason: match util.startsWith(s: stderr, prefix: "uno panic: ") {
           Yes => "panicked",
           No => "exited with status " + util.intToString(n: code) + " before returning",
         } + testCapturedOutput(stdout: testOutputText(contents: outputBytes), stderr: stderr)),
-        Some(marker) => {
-          let own = testOutputText(contents: bytes.slice(of: outputBytes, from: 0, to: marker))
-          let start = match marker + bytes.length(of: bytes.fromUtf8(of: "\n" + testOutcomeMarker)) { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
-          let returned = testOutputText(contents: bytes.slice(of: outputBytes, from: start, to: total))
-          // The harness ends its outcome line with one newline.
-          let outcome = if (util.endsWith(s: returned, suffix: "\n") == Yes) {
-            produce string.slice(of: returned, from: 0, to: match string.length(of: returned) - 1 { Ok(end) => end, Err(_) => panic("test outcome length overflow") })
-          } else {
-            produce returned
-          }
-          produce if (code != 0) {
-            produce TestCaseFailed(reason: "exited with status " + util.intToString(n: code) + " after returning " + outcome + testCapturedOutput(stdout: own, stderr: stderr))
-          } else if (util.startsWith(s: outcome, prefix: "Err(") == Yes) {
-            produce TestCaseFailed(reason: "returned " + outcome + testCapturedOutput(stdout: own, stderr: stderr))
-          } else {
-            produce TestCasePassed
-          }
-        },
       }
     },
   }
 }
 
-/// Byte offset of the newline that starts the harness's final outcome line.
-function testOutcomeAt(contents: Bytes, needle: Bytes, at: Int, found: Option<Int>): Option<Int> {
-  return match bytes.indexOf(in: contents, needle: needle, from: at) {
-    None => found,
-    Some(next) => testOutcomeAt(contents: contents, needle: needle, at: match next + 1 { Ok(after) => after, Err(_) => panic("test outcome offset overflow") }, found: Some(next)),
+/// Where the harness's final `<marker><byte length>:<outcome>\n` begins and
+/// where its outcome lies. Only the occurrence whose length accounts for the
+/// rest of stdout exactly is the harness's own report.
+type TestReport = TestReport(marker: Int, start: Int, end: Int)
+
+function testReportedOutcome(contents: Bytes, marker: Bytes, at: Int): Option<TestReport> {
+  let total = bytes.length(of: contents)
+  return match bytes.indexOf(in: contents, needle: marker, from: at) {
+    None => None,
+    Some(found) => {
+      let digits = match found + bytes.length(of: marker) { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
+      let next = match found + 1 { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
+      produce match bytes.indexOf(in: contents, needle: bytes.fromUtf8(of: ":"), from: digits) {
+        None => None,
+        Some(colon) => match util.parseIntDecimal(s: testOutputText(contents: bytes.slice(of: contents, from: digits, to: colon))) {
+          Err(_) => testReportedOutcome(contents: contents, marker: marker, at: next),
+          Ok(length) => {
+            let start = match colon + 1 { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
+            let end = match start + length { Ok(value) => value, Err(_) => panic("test outcome offset overflow") }
+            produce if (length >= 0 && match end + 1 { Ok(value) => value == total, Err(_) => false }) {
+              produce Some(TestReport(marker: found, start: start, end: end))
+            } else {
+              produce testReportedOutcome(contents: contents, marker: marker, at: next)
+            }
+          },
+        },
+      }
+    },
   }
 }
 
@@ -6019,28 +6123,13 @@ function lspCompletionReply(json: String, state: LspState): String {
     acc: "",
   )
   let member = lspMemberContext(source: source, offset: offset)
-  let items = match lspAnalysisFor(state: state, uri: uri, source: source) {
-    None => if (match member { Some(_) => true, None => false }) {
-      produce ""
-    } else {
-      produce keywords
-    },
+  let items = match member {
+    Some(context) => lspMemberCompletions(state: state, uri: uri, context: context, source: source, offset: offset),
+    None => match lspAnalysisFor(state: state, uri: uri, source: source) {
+    None => keywords,
     Some(checked) => match checked.module {
-      None => if (match member { Some(_) => true, None => false }) {
-        produce ""
-      } else {
-        produce keywords
-      },
-      Some(module) => match member {
-        Some(context) => lspMemberCompletions(
-          state: state,
-          uri: uri,
-          base: context.base,
-          module: module,
-          source: source,
-          offset: offset,
-        ),
-        None => {
+      None => keywords,
+      Some(module) => {
           let imported = lspCompletionImports(imports: module.imports, acc: keywords)
           let top = lspCompletionDecls(decls: module.decls, acc: imported)
           produce lspLocalCompletions(
@@ -6066,7 +6155,8 @@ function lspCompletionReply(json: String, state: LspState): String {
   return "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":[" + items + "]}"
 }
 
-type LspMemberContext = LspMemberContext(base: String, partial: String)
+/// `optional` is set for `?.`, which reads through an `Option`.
+type LspMemberContext = LspMemberContext(base: String, partial: String, optional: Pred)
 
 function lspMemberContext(source: String, offset: Int): Option<LspMemberContext> {
   let partialStart = lspWordStart(source: source, i: offset)
@@ -6079,10 +6169,11 @@ function lspMemberContext(source: String, offset: Int): Option<LspMemberContext>
       return None
     } else {
       let beforeOptional = lspSkipSpaceBack(source: source, i: dot)
-      let baseEnd = if (beforeOptional > 0 && util.charAt(
+      let optional = beforeOptional > 0 && util.charAt(
         s: source,
         i: match beforeOptional - 1 { Ok(v) => v, Err(_) => 0 },
-      ) == "?") {
+      ) == "?"
+      let baseEnd = if (optional) {
         produce lspSkipSpaceBack(
           source: source,
           i: match beforeOptional - 1 { Ok(v) => v, Err(_) => 0 },
@@ -6099,6 +6190,7 @@ function lspMemberContext(source: String, offset: Int): Option<LspMemberContext>
           Some(word) => Some(LspMemberContext(
             base: word.text,
             partial: string.slice(of: source, from: partialStart, to: offset),
+            optional: if (optional) { produce Yes } else { produce No },
           )),
         }
       }
@@ -6128,54 +6220,70 @@ function lspDotBase(source: String, offset: Int): String {
   }
 }
 
+/// Completion runs on an unfinished edit: a bare `r.` gets a placeholder
+/// member so the buffer still parses, and imported interfaces load from each
+/// import's own graph, so a syntax error elsewhere in this buffer cannot hide
+/// them.
 function lspMemberCompletions(
   state: LspState,
   uri: String,
-  base: String,
-  module: Module,
+  context: LspMemberContext,
   source: String,
   offset: Int,
 ): String {
   let path = uriToPath(uri: uri)
-  return match lspImportedModulePath(base: base, imports: module.imports) {
+  let repaired = if (context.partial == "") {
+    produce string.slice(of: source, from: 0, to: offset) + "unoCompletionMember" + string.slice(of: source, from: offset, to: string.length(of: source))
+  } else {
+    produce source
+  }
+  let module = parser.parse(tokens: lexer.lex(source: repaired).tokens).module
+  return match lspImportedModulePath(base: context.base, imports: module.imports) {
     Some(importPath) => lspModuleExportCompletions(
       state: state,
       fromPath: path,
       path: importPath,
     ),
     None => {
-      // Imported interfaces come from the document's real import graph, as in
-      // `lspAnalyzeSource`, so a dependency need not be open in the editor.
-      let loaded = if (path == "") {
-        produce []
+      let loaded = list.fold(over: module.imports, from: [], with: (acc: List<LoadedModule>, imp: Import) => {
+        let sourcePath = lspImportSourcePath(fromPath: path, importPath: match imp {
+          ImpPlain(path: importPath, span: _) | ImpAlias(path: importPath, name: _, span: _) | ImpNamed(path: importPath, items: _, span: _) => importPath,
+        })
+        produce if (sourcePath == "" || libraryListed(items: acc, path: sourcePath) == Yes) {
+          produce acc
+        } else {
+          produce mergeLibrary(items: modules.loadImportGraphWithOverlays(
+            entryPath: sourcePath,
+            overlays: lspOverlays(state: state, skipPath: path, acc: []),
+            preloaded: mergeLibrary(items: lspCachedLibrary(state: state, acc: []), acc: acc),
+          ).modules, acc: acc)
+        }
+      })
+      let functions = modules.importedFunctionsFor(imports: module.imports, fromPath: path, loaded: loaded)
+      let functionName = lspFunctionNameAt(source: repaired, offset: offset)
+      // Plain `.` on an `Option` is a checker error (E0311); only `?.` reads through it.
+      let throughOption = match check.inferredBindingTypeAt(module: module, functions: functions, functionName: functionName, bindingName: context.base, offset: offset) {
+        Some(shown) => util.startsWith(s: shown, prefix: "Option<") == Yes,
+        None => false,
+      }
+      produce if (throughOption && context.optional == No) {
+        produce ""
       } else {
-        produce modules.loadImportGraphWithOverlays(
-          entryPath: path,
-          overlays: list.prepend(item: SourceOverlay(path: path, source: source), onto: lspOverlays(state: state, skipPath: path, acc: [])),
-          preloaded: lspCachedLibrary(state: state, acc: []),
-        ).modules
-      }
-      let typeName = match check.inferredBindingNominalTypeAt(
-        module: module,
-        functions: modules.importedFunctionsFor(imports: module.imports, fromPath: path, loaded: loaded),
-        functionName: lspFunctionNameAt(source: source, offset: offset),
-        bindingName: base,
-        offset: offset,
-      ) {
-        Some(inferred) => Some(inferred),
-        None => lspBindingTypeName(name: base, decls: module.decls, source: source, offset: offset),
-      }
-      produce match typeName {
-        None => "",
-        Some(name) => lspFieldCompletions(module: module, fromPath: path, loaded: loaded, typeName: name),
+        produce match check.inferredBindingNominalTypeAt(module: module, functions: functions, functionName: functionName, bindingName: context.base, offset: offset) {
+          Some(typeName) => lspFieldCompletions(module: module, fromPath: path, loaded: loaded, typeName: typeName),
+          None => match lspBindingTypeName(name: context.base, decls: module.decls, source: repaired, offset: offset) {
+            Some(typeName) => lspFieldCompletions(module: module, fromPath: path, loaded: loaded, typeName: typeName),
+            None => "",
+          },
+        }
       }
     },
   }
 }
 
 /// Offer exactly the fields `uno check` lets this module read (E0601, E0634).
-/// A checker nominal `owner::Name` names its defining module; a written
-/// annotation names a local type, a named type import, or `alias.Name`.
+/// A checker nominal `owner::Name` names its defining module; an unqualified
+/// name is a local type or a named type import.
 function lspFieldCompletions(module: Module, fromPath: String, loaded: List<LoadedModule>, typeName: String): String {
   return match lspNominalSeparator(name: typeName, at: 0, found: None) {
     Some(at) => lspImportedTypeFields(
@@ -6186,25 +6294,14 @@ function lspFieldCompletions(module: Module, fromPath: String, loaded: List<Load
     ),
     None => match lspTypeFields(decls: module.decls, allDecls: module.decls, typeName: typeName, sameModule: Yes) {
       Some(items) => items,
-      None => match lspQualifiedTypeName(name: typeName, at: 0) {
-        Some(dot) => match lspImportedModulePath(base: string.slice(of: typeName, from: 0, to: dot), imports: module.imports) {
-          None => "",
-          Some(importPath) => lspImportedTypeFields(
-            owner: None,
-            path: lspImportSourcePath(fromPath: fromPath, importPath: importPath),
-            loaded: loaded,
-            typeName: string.slice(of: typeName, from: match dot + 1 { Ok(start) => start, Err(_) => panic("type name offset overflow") }, to: string.length(of: typeName)),
-          ),
-        },
-        None => match lspNamedTypeImportPath(imports: module.imports, typeName: typeName) {
-          None => "",
-          Some(importPath) => lspImportedTypeFields(
-            owner: None,
-            path: lspImportSourcePath(fromPath: fromPath, importPath: importPath),
-            loaded: loaded,
-            typeName: typeName,
-          ),
-        },
+      None => match lspNamedTypeImportPath(imports: module.imports, typeName: typeName) {
+        None => "",
+        Some(importPath) => lspImportedTypeFields(
+          owner: None,
+          path: lspImportSourcePath(fromPath: fromPath, importPath: importPath),
+          loaded: loaded,
+          typeName: typeName,
+        ),
       },
     },
   }
@@ -6214,7 +6311,11 @@ function lspFieldCompletions(module: Module, fromPath: String, loaded: List<Load
 function lspImportedTypeFields(owner: Option<String>, path: String, loaded: List<LoadedModule>, typeName: String): String {
   return match list.fold(over: loaded, from: None, with: (found: Option<LoadedModule>, candidate: LoadedModule) => match found {
     Some(value) => Some(value),
-    None => if (match owner { Some(identity) => modules.nominalOwner(path: candidate.path) == identity, None => candidate.path == path }) {
+    // A checker identity is a library specifier or a source path.
+    None => if (match owner {
+      Some(identity) => modules.nominalOwner(path: candidate.path) == identity || candidate.path == identity,
+      None => candidate.path == path,
+    }) {
       produce Some(candidate)
     } else {
       produce None
@@ -6305,16 +6406,6 @@ function lspNominalSeparator(name: String, at: Int, found: Option<Int>): Option<
     produce lspNominalSeparator(name: name, at: next, found: Some(at))
   } else {
     produce lspNominalSeparator(name: name, at: next, found: found)
-  }
-}
-
-function lspQualifiedTypeName(name: String, at: Int): Option<Int> {
-  return if (!(at < string.length(of: name))) {
-    produce None
-  } else if (util.charAt(s: name, i: at) == ".") {
-    produce Some(at)
-  } else {
-    produce lspQualifiedTypeName(name: name, at: match at + 1 { Ok(value) => value, Err(_) => panic("type name offset overflow") })
   }
 }
 
