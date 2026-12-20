@@ -118,6 +118,11 @@ extern "<dlfcn.h>" for posix {
     call as callContextControl(fn: *=ContextControlFunction, context: SslContextPointer, command: CInt, argument: CLong, pointer: VoidPointer): CLong
     end as endContextControl(fn: =ContextControlFunction): void
   }
+  function type "uint64_t (*)(struct ssl_ctx_st *, uint64_t)" as =ContextOptionsFunction {
+    symbol as contextOptionsFunction(of: DynamicSymbol): =ContextOptionsFunction
+    call as callContextOptions(fn: *=ContextOptionsFunction, context: SslContextPointer, options: HostU64): HostU64
+    end as endContextOptions(fn: =ContextOptionsFunction): void
+  }
   // SSL_verify_cb. Only ever NULL (OpenSSL's default chain verification),
   // obtained from the NULL symbol so the exact pointer type is preserved.
   function type "int (*)(int, struct x509_store_ctx_st *)" as =VerifyCallback {
@@ -366,6 +371,7 @@ type Symbols = Symbols(
   contextNew: DynamicSymbol,
   contextFree: DynamicSymbol,
   contextControl: DynamicSymbol,
+  contextOptions: DynamicSymbol,
   contextSetVerify: DynamicSymbol,
   contextLoadLocations: DynamicSymbol,
   contextDefaultPaths: DynamicSymbol,
@@ -456,6 +462,9 @@ let tls12Version: Int = 771
 // may present the same bytes from a different address.
 let controlMode: Int = 33
 let modeAcceptMovingWriteBuffer: Int = 2
+// SSL_OP_NO_RENEGOTIATION, SSL_OP_BIT(30) in OpenSSL 3 <openssl/ssl.h>:
+// refuse TLS 1.2 renegotiation in both directions.
+let optionNoRenegotiation: Int = 1073741824
 // SSL_CTRL_SET_TLSEXT_HOSTNAME with TLSEXT_NAMETYPE_host_name.
 let controlServerName: Int = 55
 // X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS.
@@ -509,6 +518,19 @@ export function clientConfig(
     || string.contains(of: serverName, substring: " ")) {
     return Err(TlsConfigurationFailed(
       message: "TLS server name must be a host name or an unbracketed IP literal",
+    ))
+  }
+  // RFC 6066 section 3: SNI carries no trailing dot, and an empty label can
+  // never match a certificate name.
+  let last = match length - 1 {
+    Ok(index) => index,
+    Err(_) => 0,
+  }
+  if (string.slice(of: serverName, from: last, to: length) == "."
+    || string.slice(of: serverName, from: 0, to: 1) == "."
+    || string.contains(of: serverName, substring: "..")) {
+    return Err(TlsConfigurationFailed(
+      message: "TLS server name must not have a trailing dot or an empty label",
     ))
   }
   return match caBundlePath {
@@ -605,6 +627,7 @@ function loadSymbols(library: DynamicLibrary): Result<Symbols, TlsError> {
   let contextNew = try symbol(library: library, name: "SSL_CTX_new")
   let contextFree = try symbol(library: library, name: "SSL_CTX_free")
   let contextControl = try symbol(library: library, name: "SSL_CTX_ctrl")
+  let contextOptions = try symbol(library: library, name: "SSL_CTX_set_options")
   let contextSetVerify = try symbol(library: library, name: "SSL_CTX_set_verify")
   let contextLoadLocations = try symbol(library: library, name: "SSL_CTX_load_verify_locations")
   let contextDefaultPaths = try symbol(library: library, name: "SSL_CTX_set_default_verify_paths")
@@ -643,6 +666,7 @@ function loadSymbols(library: DynamicLibrary): Result<Symbols, TlsError> {
     contextNew: contextNew,
     contextFree: contextFree,
     contextControl: contextControl,
+    contextOptions: contextOptions,
     contextSetVerify: contextSetVerify,
     contextLoadLocations: contextLoadLocations,
     contextDefaultPaths: contextDefaultPaths,
@@ -943,6 +967,25 @@ function configureContext(
   ) < modeAcceptMovingWriteBuffer) {
     return Err(TlsConfigurationFailed(message: "cannot set the TLS write-buffer mode"))
   }
+  // SSL_CTX_set_options (a function since OpenSSL 3.0) returns the updated
+  // option mask; confirm bit 30 is set.
+  let =optionsFn = contextOptionsFunction(of: symbols.contextOptions)
+  let options = callContextOptions(
+    fn: *optionsFn,
+    context: context,
+    options: HostU64(value: optionNoRenegotiation),
+  )
+  endContextOptions(fn: optionsFn)
+  let renegotiationBit = match options.value / optionNoRenegotiation {
+    Ok(quotient) => match quotient % 2 {
+      Ok(bit) => bit,
+      Err(_) => 0,
+    },
+    Err(_) => 0,
+  }
+  if (renegotiationBit != 1) {
+    return Err(TlsConfigurationFailed(message: "cannot disable TLS renegotiation"))
+  }
   return match role {
     ClientRole(_, caBundlePath) => configureClientContext(
       symbols: symbols,
@@ -1235,29 +1278,32 @@ function outOfMemory(operation: String): TlsError {
   ))
 }
 
-/// Absolute monotonic deadline for one public operation, so a peer trickling
-/// bytes cannot extend it.
-function deadlineAfter(milliseconds: Int, operation: String): Result<Int, TlsError> {
+/// One public operation's absolute monotonic deadline and name. Every I/O
+/// iteration checks it, so neither a trickling nor a continuously sending or
+/// receiving peer can extend the operation.
+type Budget = Budget(deadline: Int, operation: String)
+
+function budgetFor(milliseconds: Int, operation: String): Result<Budget, TlsError> {
   if (milliseconds < 1 || milliseconds > 86400000) {
     return Err(invalidTimeout(operation: operation))
   }
   return match clock.monotonicMilliseconds(unused: 0) {
     Err(error) => Err(TlsTransportFailed(error: error)),
     Ok(now) => match now + milliseconds {
-      Ok(deadline) => Ok(deadline),
+      Ok(deadline) => Ok(Budget(deadline: deadline, operation: operation)),
       Err(_) => Err(invalidTimeout(operation: operation)),
     },
   }
 }
 
-function remaining(deadline: Int, operation: String): Result<WaitTimeout, SystemError> {
+function remaining(budget: Budget): Result<WaitTimeout, SystemError> {
   let now = try clock.monotonicMilliseconds(unused: 0)
-  let left = match deadline - now {
+  let left = match budget.deadline - now {
     Ok(value) => value,
     Err(_) => 0,
   }
   if (left <= 0) {
-    return Err(timeoutError(operation: operation))
+    return Err(timeoutError(operation: budget.operation))
   }
   return net.waitTimeout(milliseconds: if (left > 86400000) {
     produce 86400000
@@ -1273,27 +1319,27 @@ function remaining(deadline: Int, operation: String): Result<WaitTimeout, System
 function wireRead(
   reactor: =Reactor,
   connection: Connection,
-  deadline: Int,
+  budget: Budget,
 ): =WireReadStep {
-  return match net.read(
-    reactor: reactor,
-    connection: connection,
-    maximumBytes: wireReadBytes,
-  ) {
-    ReadData(=next, value) => WireData(reactor: next, bytes: value),
-    ReadEnd(=next) => WireEnd(reactor: next),
-    ReadFailed(=next, error) => WireReadFailed(reactor: next, error: error),
-    ReadWouldBlock(=next) => match remaining(deadline: deadline, operation: "tls.read") {
-      Err(error) => WireReadFailed(reactor: next, error: error),
-      Ok(timeout) => match net.wait(reactor: next, timeout: timeout) {
+  return match remaining(budget: budget) {
+    Err(error) => WireReadFailed(reactor: reactor, error: error),
+    Ok(timeout) => match net.read(
+      reactor: reactor,
+      connection: connection,
+      maximumBytes: wireReadBytes,
+    ) {
+      ReadData(=next, value) => WireData(reactor: next, bytes: value),
+      ReadEnd(=next) => WireEnd(reactor: next),
+      ReadFailed(=next, error) => WireReadFailed(reactor: next, error: error),
+      ReadWouldBlock(=next) => match net.wait(reactor: next, timeout: timeout) {
         Ready(=afterWait, _) => wireRead(
           reactor: afterWait,
           connection: connection,
-          deadline: deadline,
+          budget: budget,
         ),
         WaitTimedOut(=afterWait) => WireReadFailed(
           reactor: afterWait,
-          error: timeoutError(operation: "tls.read"),
+          error: timeoutError(operation: budget.operation),
         ),
         ReactorWaitFailed(=afterWait, error) => WireReadFailed(
           reactor: afterWait,
@@ -1309,7 +1355,7 @@ function wireWrite(
   connection: Connection,
   contents: Bytes,
   offset: Int,
-  deadline: Int,
+  budget: Budget,
 ): =WireWriteStep {
   let length = bytes.length(of: contents)
   if (offset == length) {
@@ -1320,25 +1366,28 @@ function wireWrite(
   } else {
     produce bytes.slice(of: contents, from: offset, to: length)
   }
-  return match net.write(reactor: reactor, connection: connection, contents: pending) {
-    WriteProgress(=next, count) => match offset + count {
-      Ok(nextOffset) => wireWrite(
+  return match remaining(budget: budget) {
+    Err(error) => WireWriteFailed(reactor: reactor, error: error),
+    Ok(_) => match net.write(reactor: reactor, connection: connection, contents: pending) {
+      WriteProgress(=next, count) => match offset + count {
+        Ok(nextOffset) => wireWrite(
+          reactor: next,
+          connection: connection,
+          contents: contents,
+          offset: nextOffset,
+          budget: budget,
+        ),
+        Err(_) => panic("TLS write offset overflow"),
+      },
+      WriteFailed(=next, error) => WireWriteFailed(reactor: next, error: error),
+      WriteWouldBlock(=next) => awaitWritable(
         reactor: next,
         connection: connection,
         contents: contents,
-        offset: nextOffset,
-        deadline: deadline,
+        offset: offset,
+        budget: budget,
       ),
-      Err(_) => WireWriteFailed(reactor: next, error: timeoutError(operation: "tls.write")),
     },
-    WriteFailed(=next, error) => WireWriteFailed(reactor: next, error: error),
-    WriteWouldBlock(=next) => awaitWritable(
-      reactor: next,
-      connection: connection,
-      contents: contents,
-      offset: offset,
-      deadline: deadline,
-    ),
   }
 }
 
@@ -1347,9 +1396,9 @@ function awaitWritable(
   connection: Connection,
   contents: Bytes,
   offset: Int,
-  deadline: Int,
+  budget: Budget,
 ): =WireWriteStep {
-  return match remaining(deadline: deadline, operation: "tls.write") {
+  return match remaining(budget: budget) {
     Err(error) => WireWriteFailed(reactor: reactor, error: error),
     Ok(timeout) => match net.watch(reactor: reactor, connection: connection, interest: Writable) {
       WatchFailed(=next, error) => WireWriteFailed(reactor: next, error: error),
@@ -1365,13 +1414,13 @@ function awaitWritable(
             connection: connection,
             contents: contents,
             offset: offset,
-            deadline: deadline,
+            budget: budget,
           ),
         },
         WaitTimedOut(=afterWait) => restoreReadable(
           reactor: afterWait,
           connection: connection,
-          error: timeoutError(operation: "tls.write"),
+          error: timeoutError(operation: budget.operation),
         ),
         ReactorWaitFailed(=afterWait, error) => restoreReadable(
           reactor: afterWait,
@@ -1399,7 +1448,7 @@ function restoreReadable(
 // ---------------------------------------------------------------------------
 
 /// Move every pending ciphertext byte from the output BIO to the connection.
-function flush(stream: =TlsStream, deadline: Int): =DriveStep {
+function flush(stream: =TlsStream, budget: Budget): =DriveStep {
   let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
   let pending = pendingOutput(engine: engine)
   if (pending <= 0) {
@@ -1442,7 +1491,7 @@ function flush(stream: =TlsStream, deadline: Int): =DriveStep {
           connection: connection,
           contents: ciphertext,
           offset: 0,
-          deadline: deadline,
+          budget: budget,
         ) {
           WireWriteFailed(=next, error) => DriveFailed(
             stream: TlsStream(engine: engine, reactor: next, connection: connection),
@@ -1450,7 +1499,7 @@ function flush(stream: =TlsStream, deadline: Int): =DriveStep {
           ),
           WireWritten(=next) => flush(
             stream: TlsStream(engine: engine, reactor: next, connection: connection),
-            deadline: deadline,
+            budget: budget,
           ),
         }
       }
@@ -1459,9 +1508,9 @@ function flush(stream: =TlsStream, deadline: Int): =DriveStep {
 }
 
 /// Feed one ciphertext read into the input BIO.
-function feed(stream: =TlsStream, action: Action, deadline: Int): =DriveStep {
+function feed(stream: =TlsStream, action: Action, budget: Budget): =DriveStep {
   let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
-  return match wireRead(reactor: reactor, connection: connection, deadline: deadline) {
+  return match wireRead(reactor: reactor, connection: connection, budget: budget) {
     WireReadFailed(=next, error) => DriveFailed(
       stream: TlsStream(engine: engine, reactor: next, connection: connection),
       error: TlsTransportFailed(error: error),
@@ -1494,7 +1543,7 @@ function feed(stream: =TlsStream, action: Action, deadline: Int): =DriveStep {
           error: TlsProtocolFailed(message: "cannot buffer TLS input"),
         )
       } else {
-        produce drive(stream: resumed, action: action, deadline: deadline)
+        produce drive(stream: resumed, action: action, budget: budget)
       }
     },
   }
@@ -1586,8 +1635,16 @@ function succeeded(action: Action, attempt: Attempt): Option<Outcome> {
 }
 
 /// Run one SSL_* operation to completion: flush its output, and whenever it
-/// wants input, wait (within the deadline) for ciphertext and retry.
-function drive(stream: =TlsStream, action: Action, deadline: Int): =DriveStep {
+/// wants input, wait (within the budget) for ciphertext and retry. The
+/// deadline is checked on every iteration, not only when the peer stalls.
+function drive(stream: =TlsStream, action: Action, budget: Budget): =DriveStep {
+  return match remaining(budget: budget) {
+    Err(error) => DriveFailed(stream: stream, error: TlsTransportFailed(error: error)),
+    Ok(_) => driveOnce(stream: stream, action: action, budget: budget),
+  }
+}
+
+function driveOnce(stream: =TlsStream, action: Action, budget: Budget): =DriveStep {
   let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
   clearErrors(symbols: engine.symbols)
   return match perform(engine: engine, action: action) {
@@ -1613,16 +1670,22 @@ function drive(stream: =TlsStream, action: Action, deadline: Int): =DriveStep {
       }
       produce match flush(
         stream: TlsStream(engine: engine, reactor: reactor, connection: connection),
-        deadline: deadline,
+        budget: budget,
       ) {
         DriveFailed(=flushed, error) => DriveFailed(stream: flushed, error: error),
         Driven(=flushed, _) => match outcome {
           Some(done) => Driven(stream: flushed, outcome: done),
           None => if (code == errorWantRead) {
-            produce feed(stream: flushed, action: action, deadline: deadline)
+            produce feed(stream: flushed, action: action, budget: budget)
           } else if (code == errorZeroReturn) {
             produce match action {
               ReceivePlain(_) => Driven(stream: flushed, outcome: PeerClosed),
+              Handshake(_) => DriveFailed(
+                stream: flushed,
+                error: TlsHandshakeFailed(
+                  message: "peer sent TLS close_notify during the handshake",
+                ),
+              ),
               _ => DriveFailed(
                 stream: flushed,
                 error: TlsProtocolFailed(message: "peer sent TLS close_notify"),
@@ -1712,9 +1775,9 @@ export function connectClient(
   let SocketDetached(reactor: =reactor, handle: handle) = tcp.detach(socket: socket)
   let connection = tcp.connection(handle: handle)
   let ClientConfig(serverName: serverName, caBundlePath: caBundlePath) = config
-  return match deadlineAfter(milliseconds: timeoutMilliseconds, operation: "tls.connectClient") {
+  return match budgetFor(milliseconds: timeoutMilliseconds, operation: "tls.connectClient") {
     Err(error) => closeReactorWith(reactor: reactor, error: error),
-    Ok(deadline) => match openEngine(role: ClientRole(
+    Ok(budget) => match openEngine(role: ClientRole(
       serverName: serverName,
       caBundlePath: caBundlePath,
     )) {
@@ -1722,7 +1785,7 @@ export function connectClient(
       Ok(engine) => match drive(
         stream: TlsStream(engine: engine, reactor: reactor, connection: connection),
         action: Handshake(server: false),
-        deadline: deadline,
+        budget: budget,
       ) {
         DriveFailed(=failed, error) => closeReactorWith(
           reactor: abandon(stream: failed),
@@ -1767,8 +1830,16 @@ export function connect(
 
 /// Run the server handshake on an accepted connection. The stream borrows
 /// the reactor until it is closed with `closeConnection` (which returns the
-/// reactor) or `close` (which closes it). While a stream operation waits,
-/// readiness for other registrations on the same reactor only wakes it.
+/// reactor) or `close` (which closes it).
+///
+/// Stream operations block on this reactor, and posix:net readiness is
+/// level-triggered poll(). If another registration on the same reactor stays
+/// ready (for example a listener with pending connections), a blocked
+/// `acceptServer`, `read`, or `write` wakes immediately on every wait and
+/// busy-spins until its own connection progresses or its deadline expires.
+/// A dedicated reactor, or a single-connection server that is not listening
+/// meanwhile, does not spin. Concurrent multi-client servers need a
+/// non-blocking TLS step engine rather than these blocking streams.
 export function acceptServer(
   reactor: =Reactor,
   connection: Connection,
@@ -1779,9 +1850,9 @@ export function acceptServer(
     certificateChainPath: certificateChainPath,
     privateKeyPath: privateKeyPath,
   ) = config
-  return match deadlineAfter(milliseconds: timeoutMilliseconds, operation: "tls.acceptServer") {
+  return match budgetFor(milliseconds: timeoutMilliseconds, operation: "tls.acceptServer") {
     Err(error) => rejectConnection(reactor: reactor, connection: connection, error: error),
-    Ok(deadline) => match openEngine(role: ServerRole(
+    Ok(budget) => match openEngine(role: ServerRole(
       certificateChainPath: certificateChainPath,
       privateKeyPath: privateKeyPath,
     )) {
@@ -1789,7 +1860,7 @@ export function acceptServer(
       Ok(engine) => match drive(
         stream: TlsStream(engine: engine, reactor: reactor, connection: connection),
         action: Handshake(server: true),
-        deadline: deadline,
+        budget: budget,
       ) {
         DriveFailed(=failed, error) => ServerAcceptFailed(
           reactor: abandon(stream: failed),
@@ -1831,12 +1902,12 @@ export function read(
       )),
     )
   }
-  return match deadlineAfter(milliseconds: timeoutMilliseconds, operation: "tls.read") {
+  return match budgetFor(milliseconds: timeoutMilliseconds, operation: "tls.read") {
     Err(error) => TlsReadFailed(reactor: abandon(stream: stream), error: error),
-    Ok(deadline) => match drive(
+    Ok(budget) => match drive(
       stream: stream,
       action: ReceivePlain(maximumBytes: maximumBytes),
-      deadline: deadline,
+      budget: budget,
     ) {
       DriveFailed(=failed, error) => TlsReadFailed(reactor: abandon(stream: failed), error: error),
       Driven(=next, outcome) => match outcome {
@@ -1854,9 +1925,9 @@ export function write(
   contents: Bytes,
   timeoutMilliseconds: Int,
 ): =WriteStep {
-  return match deadlineAfter(milliseconds: timeoutMilliseconds, operation: "tls.write") {
+  return match budgetFor(milliseconds: timeoutMilliseconds, operation: "tls.write") {
     Err(error) => TlsWriteFailed(reactor: abandon(stream: stream), error: error),
-    Ok(deadline) => writeFrom(stream: stream, contents: contents, offset: 0, deadline: deadline),
+    Ok(budget) => writeFrom(stream: stream, contents: contents, offset: 0, budget: budget),
   }
 }
 
@@ -1864,7 +1935,7 @@ function writeFrom(
   stream: =TlsStream,
   contents: Bytes,
   offset: Int,
-  deadline: Int,
+  budget: Budget,
 ): =WriteStep {
   let length = bytes.length(of: contents)
   if (offset >= length) {
@@ -1883,21 +1954,25 @@ function writeFrom(
   } else {
     produce bytes.slice(of: contents, from: offset, to: end)
   }
-  return match drive(stream: stream, action: SendPlain(contents: chunk), deadline: deadline) {
+  return match drive(stream: stream, action: SendPlain(contents: chunk), budget: budget) {
     DriveFailed(=failed, error) => TlsWriteFailed(reactor: abandon(stream: failed), error: error),
-    Driven(=next, _) => writeFrom(stream: next, contents: contents, offset: end, deadline: deadline),
+    Driven(=next, _) => writeFrom(stream: next, contents: contents, offset: end, budget: budget),
   }
 }
 
-/// Send close_notify, briefly wait for the peer's, then release every TLS
-/// resource and close the connection registration, returning the reactor.
+/// Send close_notify and wait up to 250 ms for the peer's, then release every
+/// TLS resource and close the connection registration, returning the reactor.
+/// The peer's close_notify, or no answer within 250 ms, is a clean close. A
+/// peer that ends TCP without close_notify (possible truncation) or any other
+/// TLS or transport failure is `TlsConnectionCloseFailed`; resources are
+/// released either way.
 export function closeConnection(stream: =TlsStream): =ConnectionCloseStep {
-  return match deadlineAfter(
+  return match budgetFor(
     milliseconds: closeNotifyWriteMilliseconds,
     operation: "tls.close",
   ) {
     Err(error) => TlsConnectionCloseFailed(reactor: abandon(stream: stream), error: error),
-    Ok(deadline) => match drive(stream: stream, action: SendCloseNotify, deadline: deadline) {
+    Ok(budget) => match drive(stream: stream, action: SendCloseNotify, budget: budget) {
       DriveFailed(=failed, error) => TlsConnectionCloseFailed(
         reactor: abandon(stream: failed),
         error: error,
@@ -1914,24 +1989,33 @@ export function closeConnection(stream: =TlsStream): =ConnectionCloseStep {
   }
 }
 
-/// Read and discard until the peer's close_notify, EOF, any failure, or the
-/// short deadline. Closing right after our alert would make the peer's reply
-/// hit a closed socket and reset the connection.
+/// Read and discard until the peer's close_notify, a failure, or the short
+/// deadline. Closing right after our alert would make the peer's reply hit a
+/// closed socket and reset the connection.
 function awaitPeerClose(stream: =TlsStream): =ConnectionCloseStep {
-  return match deadlineAfter(
+  return match budgetFor(
     milliseconds: closeNotifyWaitMilliseconds,
     operation: "tls.close",
   ) {
     Err(_) => finishClose(stream: stream),
-    Ok(deadline) => drainUntilClosed(stream: stream, deadline: deadline),
+    Ok(budget) => drainUntilClosed(stream: stream, budget: budget),
   }
 }
 
-function drainUntilClosed(stream: =TlsStream, deadline: Int): =ConnectionCloseStep {
-  return match drive(stream: stream, action: ReceivePlain(maximumBytes: 16384), deadline: deadline) {
-    DriveFailed(=failed, _) => TlsConnectionClosed(reactor: abandon(stream: failed)),
+function drainUntilClosed(stream: =TlsStream, budget: Budget): =ConnectionCloseStep {
+  return match drive(stream: stream, action: ReceivePlain(maximumBytes: 16384), budget: budget) {
+    DriveFailed(=failed, error) => match error {
+      TlsTransportFailed(SystemError(
+        kind: TimedOut,
+        operation: _,
+        subject: _,
+        code: _,
+        message: _,
+      )) => finishClose(stream: failed),
+      _ => TlsConnectionCloseFailed(reactor: abandon(stream: failed), error: error),
+    },
     Driven(=next, outcome) => match outcome {
-      Received(_) => drainUntilClosed(stream: next, deadline: deadline),
+      Received(_) => drainUntilClosed(stream: next, budget: budget),
       _ => finishClose(stream: next),
     },
   }
@@ -1950,7 +2034,8 @@ function finishClose(stream: =TlsStream): =ConnectionCloseStep {
 }
 
 /// `closeConnection`, then close the reactor itself. Use this for client
-/// streams, whose reactor came from the upgraded socket.
+/// streams, whose reactor came from the upgraded socket. `Err` reports an
+/// unclean close (including peer truncation); everything is still released.
 export function close(stream: =TlsStream): Result<TlsClosed, TlsError> {
   return match closeConnection(stream: stream) {
     TlsConnectionClosed(=reactor) => match net.close(reactor: reactor) {
