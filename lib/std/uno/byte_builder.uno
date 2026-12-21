@@ -359,7 +359,9 @@ export function discard(builder: =ByteBuilder): void {
 
 function allocateBuilder(maximumBytes: Int): =ByteBuilder {
   let maximumCapacity = exactAdd(left: maximumBytes, right: 1)
-  let capacity = if (maximumCapacity < firstAllocationBytes) {
+  // A maximum within the first allocation gets its terminator byte up front
+  // rather than a one-byte reallocation when the builder fills.
+  let capacity = if (maximumBytes <= firstAllocationBytes) {
     produce maximumCapacity
   } else {
     produce firstAllocationBytes
@@ -637,8 +639,11 @@ function grow(
   }
 }
 
+/// Double toward `maximum` (= maximumBytes + 1). Once doubling would reach
+/// `maximum - 1` or beyond, jump straight to `maximum` so a power-of-two
+/// fill never needs a final one-byte reallocation for the terminator.
 function growCapacity(capacity: Int, required: Int, maximum: Int): Int {
-  let candidate = if (capacity > exactDiv(left: maximum, right: 2)) {
+  let candidate = if (capacity >= exactDiv(left: maximum, right: 2)) {
     produce maximum
   } else {
     produce exactAdd(left: capacity, right: capacity)
