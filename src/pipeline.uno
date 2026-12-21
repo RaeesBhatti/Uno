@@ -2439,9 +2439,40 @@ function linuxFastLinkerArgs(selectedTarget: Target): List<String> {
   }
 }
 
+/// Release links use ThinLTO so the linker can inline small runtime and
+/// standard-library helpers across LLVM units and the adapter C. It needs lld,
+/// so a host without `/usr/bin/ld.lld` keeps ordinary per-unit objects; `fast`
+/// never uses it. Unit objects are only ever consumed by the link of the same
+/// invocation, and the flag is part of every recorded link argument list.
+function releaseLtoArgs(selectedTarget: Target, profile: NativeProfile): List<String> {
+  return match profile {
+    NativeFast => [],
+    NativeRelease => match linuxFastLinkerArgs(selectedTarget: selectedTarget) {
+      [] => [],
+      _ => ["-flto=thin"],
+    },
+  }
+}
+
+/// Link-side ThinLTO arguments. Uno lowers guaranteed tail calls to
+/// `musttail`; once LTO internalizes a callee, interprocedural signature
+/// rewriting can give it a return type that no longer matches its musttail
+/// caller (LLVM 19: "cannot guarantee tail call due to mismatched return
+/// types"). Symbols therefore stay external, which keeps cross-unit importing
+/// and inlining but leaves every tail-call signature intact.
+function releaseLtoLinkArgs(selectedTarget: Target, profile: NativeProfile): List<String> {
+  return match releaseLtoArgs(selectedTarget: selectedTarget, profile: profile) {
+    [] => [],
+    compileArgs => prependStrings(values: compileArgs, onto: ["-Wl,-mllvm,-enable-lto-internalization=false"]),
+  }
+}
+
 function clangLinkArgs(llFile: String, externCFile: String, binFile: String, selectedTarget: Target, profile: NativeProfile): List<String> {
   return prependStrings(
-    values: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+    values: prependStrings(
+      values: releaseLtoLinkArgs(selectedTarget: selectedTarget, profile: profile),
+      onto: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+    ),
     onto: [
       nativeOptimizationFlag(profile: profile),
       "-DUNO_OFFSET_LIST_VIEWS=1",
@@ -2465,7 +2496,7 @@ function clangLinkArgs(llFile: String, externCFile: String, binFile: String, sel
 }
 
 function clangCompileUnitArgs(unit: LlvmUnit, selectedTarget: Target, profile: NativeProfile): List<String> {
-  return [
+  return prependStrings(values: releaseLtoArgs(selectedTarget: selectedTarget, profile: profile), onto: [
     nativeOptimizationFlag(profile: profile),
     "-ffunction-sections",
     "-fdata-sections",
@@ -2476,7 +2507,7 @@ function clangCompileUnitArgs(unit: LlvmUnit, selectedTarget: Target, profile: N
     "-o",
     llvmUnitObjectFile(unit: unit),
     llvmUnitIrFile(unit: unit),
-  ]
+  ])
 }
 
 function llvmUnitIrFile(unit: LlvmUnit): String {
@@ -2519,7 +2550,10 @@ function clangObjectLinkArgs(
 ): List<String> {
   return prependStrings(
     values: prependStrings(
-      values: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+      values: prependStrings(
+        values: releaseLtoLinkArgs(selectedTarget: selectedTarget, profile: profile),
+        onto: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+      ),
       onto: [
         // This link step also compiles the generated POSIX adapter/runtime C
         // with the same profile as the single-unit clang path.

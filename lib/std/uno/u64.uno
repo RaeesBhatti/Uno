@@ -106,6 +106,10 @@ export function toHex(of: U64): String {
 }
 
 export function toBytesBe(of: U64): Bytes {
+  return wordToBytesBe(of: of)
+}
+
+function wordToBytesBe(of: U64): Bytes {
   let hi = u32.toInt(of: of.hi)
   let lo = u32.toInt(of: of.lo)
   return bytes.fromIntList(of: [
@@ -121,6 +125,10 @@ export function toBytesBe(of: U64): Bytes {
 }
 
 export function toBytesLe(of: U64): Bytes {
+  return wordToBytesLe(of: of)
+}
+
+function wordToBytesLe(of: U64): Bytes {
   let hi = u32.toInt(of: of.hi)
   let lo = u32.toInt(of: of.lo)
   return bytes.fromIntList(of: [
@@ -178,6 +186,10 @@ export function readBytesLe(of: Bytes, at: Int): Result<U64, OutOfRange> {
 }
 
 export function wrappingAdd(left: U64, right: U64): U64 {
+  return rawWrappingAdd(left: left, right: right)
+}
+
+function rawWrappingAdd(left: U64, right: U64): U64 {
   let loSum = exactAdd(
     left: u32.toInt(of: left.lo),
     right: u32.toInt(of: right.lo),
@@ -196,6 +208,10 @@ export function wrappingAdd(left: U64, right: U64): U64 {
 }
 
 export function wrappingSub(left: U64, right: U64): U64 {
+  return rawWrappingSub(left: left, right: right)
+}
+
+function rawWrappingSub(left: U64, right: U64): U64 {
   let loDiff = exactSub(
     left: u32.toInt(of: left.lo),
     right: u32.toInt(of: right.lo),
@@ -214,6 +230,10 @@ export function wrappingSub(left: U64, right: U64): U64 {
 }
 
 export function wrappingMul(left: U64, right: U64): U64 {
+  return rawWrappingMul(left: left, right: right)
+}
+
+function rawWrappingMul(left: U64, right: U64): U64 {
   let lLo = u32.toInt(of: left.lo)
   let lHi = u32.toInt(of: left.hi)
   let rLo = u32.toInt(of: right.lo)
@@ -268,6 +288,14 @@ export function wrappingMul(left: U64, right: U64): U64 {
 }
 
 export function add(left: U64, right: U64): Result<U64, ArithError> {
+  return match checkedAdd(left: left, right: right) {
+    Some(value) => Ok(value),
+    None => Err(Overflow),
+  }
+}
+
+/// `None` exactly when the mathematical result exceeds 64 bits.
+function checkedAdd(left: U64, right: U64): Option<U64> {
   let loSum = exactAdd(
     left: u32.toInt(of: left.lo),
     right: u32.toInt(of: right.lo),
@@ -282,12 +310,20 @@ export function add(left: U64, right: U64): Result<U64, ArithError> {
     right: carry,
   )
   if (hiSum >= two32) {
-    return Err(Overflow)
+    return None
   }
-  return Ok(U64(hi: u32Of(value: hiSum), lo: u32Of(value: loOut)))
+  return Some(U64(hi: u32Of(value: hiSum), lo: u32Of(value: loOut)))
 }
 
 export function sub(left: U64, right: U64): Result<U64, ArithError> {
+  return match checkedSub(left: left, right: right) {
+    Some(value) => Ok(value),
+    None => Err(Overflow),
+  }
+}
+
+/// `None` exactly when the mathematical result exceeds 64 bits.
+function checkedSub(left: U64, right: U64): Option<U64> {
   let loDiff = exactSub(
     left: u32.toInt(of: left.lo),
     right: u32.toInt(of: right.lo),
@@ -302,12 +338,20 @@ export function sub(left: U64, right: U64): Result<U64, ArithError> {
     right: borrow,
   )
   if (hiDiff < 0) {
-    return Err(Overflow)
+    return None
   }
-  return Ok(U64(hi: u32Of(value: hiDiff), lo: u32Of(value: loOut)))
+  return Some(U64(hi: u32Of(value: hiDiff), lo: u32Of(value: loOut)))
 }
 
 export function mul(left: U64, right: U64): Result<U64, ArithError> {
+  return match checkedMul(left: left, right: right) {
+    Some(value) => Ok(value),
+    None => Err(Overflow),
+  }
+}
+
+/// `None` exactly when the mathematical result exceeds 64 bits.
+function checkedMul(left: U64, right: U64): Option<U64> {
   let lLo = u32.toInt(of: left.lo)
   let lHi = u32.toInt(of: left.hi)
   let rLo = u32.toInt(of: right.lo)
@@ -326,7 +370,7 @@ export function mul(left: U64, right: U64): Result<U64, ArithError> {
   if ((a1 > 0 && b3 > 0)
     || (a2 > 0 && (b2 > 0 || b3 > 0))
     || (a3 > 0 && (b1 > 0 || b2 > 0 || b3 > 0))) {
-    return Err(Overflow)
+    return None
   }
 
   let p0 = exactMul(left: a0, right: b0)
@@ -364,22 +408,58 @@ export function mul(left: U64, right: U64): Result<U64, ArithError> {
   let k3 = exactDiv(left: p3, right: 65536)
 
   if (k3 > 0) {
-    return Err(Overflow)
+    return None
   }
 
   let outLo = exactAdd(left: exactMul(left: c1, right: 65536), right: c0)
   let outHi = exactAdd(left: exactMul(left: c3, right: 65536), right: c2)
-  return Ok(U64(hi: u32Of(value: outHi), lo: u32Of(value: outLo)))
+  return Some(U64(hi: u32Of(value: outHi), lo: u32Of(value: outLo)))
 }
 
 export function div(left: U64, right: U64): Result<U64, ArithError> {
-  let pair = try divRemInternal(left: left, right: right)
-  return Ok(pair.quotient)
+  return match checkedDiv(left: left, right: right) {
+    Some(value) => Ok(value),
+    None => Err(DivisionByZero),
+  }
 }
 
 export function rem(left: U64, right: U64): Result<U64, ArithError> {
-  let pair = try divRemInternal(left: left, right: right)
-  return Ok(pair.remainder)
+  return match checkedRem(left: left, right: right) {
+    Some(value) => Ok(value),
+    None => Err(DivisionByZero),
+  }
+}
+
+/// `None` exactly when `right` is zero.
+function checkedDiv(left: U64, right: U64): Option<U64> {
+  return match divRemInternal(left: left, right: right) {
+    Ok(pair) => Some(pair.quotient),
+    Err(_) => None,
+  }
+}
+
+/// `None` exactly when `right` is zero.
+function checkedRem(left: U64, right: U64): Option<U64> {
+  return match divRemInternal(left: left, right: right) {
+    Ok(pair) => Some(pair.remainder),
+    Err(_) => None,
+  }
+}
+
+// POSIX computes these on one native 64-bit word; results are rebuilt with
+// the `U64` constructor's own schema, so they are indistinguishable from the
+// Uno fallbacks above, which remain the contract and the Web implementation.
+extern "rt:uno/u64" for posix implements {
+  wrappingAdd as rawWrappingAdd
+  wrappingSub as rawWrappingSub
+  wrappingMul as rawWrappingMul
+  checkedAdd as checkedAdd
+  checkedSub as checkedSub
+  checkedMul as checkedMul
+  checkedDiv as checkedDiv
+  checkedRem as checkedRem
+  toBytesBe as wordToBytesBe
+  toBytesLe as wordToBytesLe
 }
 
 export function bitAnd(left: U64, right: U64): U64 {

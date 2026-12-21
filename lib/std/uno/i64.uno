@@ -112,11 +112,25 @@ export function toString(of: I64): String {
 }
 
 export function toBytesBe(of: I64): Bytes {
-  return u64.toBytesBe(of: toU64Bits(of: of))
+  return wordToBytesBe(of: of)
 }
 
 export function toBytesLe(of: I64): Bytes {
+  return wordToBytesLe(of: of)
+}
+
+function wordToBytesBe(of: I64): Bytes {
+  return u64.toBytesBe(of: toU64Bits(of: of))
+}
+
+function wordToBytesLe(of: I64): Bytes {
   return u64.toBytesLe(of: toU64Bits(of: of))
+}
+
+// POSIX encodes the (hi, lo) word directly without an intermediate U64.
+extern "rt:uno/i64" for posix implements {
+  toBytesBe as wordToBytesBe
+  toBytesLe as wordToBytesLe
 }
 
 export function fromBytesBe(of: Bytes): Result<I64, OutOfRange> {

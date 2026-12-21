@@ -739,6 +739,13 @@ function slotsSet<A>(slots: Slots<A>, at: Int, value: Option<A>): Slots<A> {
   }
 }
 
+// POSIX reads and copies the 16 slots directly (no per-field label lookup);
+// the copy reuses the `Slots` constructor schema, so values are identical.
+extern "rt:uno/vector" for posix implements {
+  slotsGet as slotsGet
+  slotsSet as slotsSet
+}
+
 function mapOpt<A, B>(item: Option<A>, transform: (item: A) => B): Option<B> {
   return match item {
     None => None,
