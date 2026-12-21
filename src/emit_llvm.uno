@@ -813,6 +813,7 @@ export function emitBootUnitIr(mods: List<LoadedModule>, entryPath: String, sele
     + "declare %UnoVal @uno_v_int(i64)\n"
     + "declare i64 @uno_as_int(%UnoVal)\n"
     + "declare i32 @uno_main_exit_code(%UnoVal)\n"
+    + "declare void @uno_arc_confine_thread()\n"
     + "declare %UnoVal @" + startupPrefix + "_managedProgramThread(%UnoVal)\n"
     + "declare %UnoVal @" + startupPrefix + "_run(%UnoVal)\n"
     + "declare %UnoVal @" + mainFn + "()\n"
@@ -1450,6 +1451,7 @@ export function emitPosixExternAdapters(mods: List<LoadedModule>, selectedTarget
     + "#include <stdio.h>\n"
     + "UnoVal uno_apply0(UnoVal);\n"
     + "void uno_arc_retain(UnoVal);\n"
+    + "void uno_arc_mark_mt(UnoVal);\n"
     + "static pthread_mutex_t uno_library_root_lock = PTHREAD_MUTEX_INITIALIZER;\n"
     + "static bool uno_library_root_ready = false;\n"
     + "static UnoVal uno_library_root;\n"
@@ -1458,6 +1460,7 @@ export function emitPosixExternAdapters(mods: List<LoadedModule>, selectedTarget
     + "  if (code != 0) { fprintf(stderr, \"Uno library root: pthread_mutex_lock failed with code %d\\n\", code); abort(); }\n"
     + "  if (!uno_library_root_ready) {\n"
     + "    uno_library_root = uno_apply0(initialize);\n"
+    + "    uno_arc_mark_mt(uno_library_root);\n"
     + "    uno_library_root_ready = true;\n"
     + "  }\n"
     + "  UnoVal result = uno_library_root;\n"
@@ -1469,7 +1472,436 @@ export function emitPosixExternAdapters(mods: List<LoadedModule>, selectedTarget
     + "\n"
     + emitModuleCheckRuntime(seed: 0)
     + emitLlvmUnitRuntime(seed: 0)
+    + emitNativeKernelRuntime(seed: 0)
     + emitPosixExternModules(mods: mods, allMods: mods, acc: "")
+}
+
+/// Native POSIX kernels behind `extern "rt:uno/bigint|u64|i64|vector" for posix
+/// implements` (see posixExternSymbol). Compiled once per link with the adapter C.
+function emitNativeKernelRuntime(seed: Int): String {
+  if (seed < 0) {
+    return ""
+  }
+  return ""
+    + "/* Native POSIX kernels selected by `extern \"rt:uno/...\" for posix implements`.\n"
+    + " * Every kernel has a pure-Uno fallback with the same contract in the owning\n"
+    + " * stdlib module; Web always runs that fallback. Arguments are borrowed and\n"
+    + " * results are returned owned, like every POSIX implementation adapter. */\n"
+    + "UnoVal uno_arc_list_array(const UnoVal *, int64_t);\n"
+    + "const UnoVal *uno_arc_list_materialize(UnoVal);\n"
+    + "int64_t uno_arc_list_length(UnoVal);\n"
+    + "UnoVal uno_arc_named_allocate(const void *, const UnoVal *, int64_t);\n"
+    + "UnoVal uno_v_some(UnoVal);\n"
+    + "UnoVal uno_v_str(const char *, int64_t);\n"
+    + "void uno_arc_retain(UnoVal);\n"
+    + "\n"
+    + "typedef struct UnoNamedLayout {\n"
+    + "  int64_t refcount;\n"
+    + "  int64_t kind;\n"
+    + "  int64_t charge;\n"
+    + "  const void *schema;\n"
+    + "  int64_t count;\n"
+    + "  UnoVal children[];\n"
+    + "} UnoNamedLayout;\n"
+    + "_Static_assert(sizeof(UnoNamedLayout) == 40, \"UnoArcNamed layout drift\");\n"
+    + "\n"
+    + "static void *uno_kernel_alloc(size_t bytes) {\n"
+    + "  void *memory = malloc(bytes == 0 ? 1 : bytes);\n"
+    + "  if (memory == NULL) uno_panic(\"native kernel scratch allocation failed\");\n"
+    + "  return memory;\n"
+    + "}\n"
+    + "\n"
+    + "#define UNO_LIMB_BASE ((int64_t)16777216)\n"
+    + "#define UNO_LIMB_MASK ((int64_t)16777215)\n"
+    + "#define UNO_LIMB_STACK 96\n"
+    + "\n"
+    + "typedef struct UnoLimbs {\n"
+    + "  int64_t count;\n"
+    + "  int64_t *limb;\n"
+    + "  int64_t local[UNO_LIMB_STACK];\n"
+    + "} UnoLimbs;\n"
+    + "\n"
+    + "static void uno_limbs_reserve(UnoLimbs *limbs, int64_t count) {\n"
+    + "  if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(int64_t) - 1) uno_panic(\"bigint limb count overflow\");\n"
+    + "  limbs->count = count;\n"
+    + "  limbs->limb = count <= UNO_LIMB_STACK ? limbs->local : (int64_t *)uno_kernel_alloc((size_t)count * sizeof(int64_t));\n"
+    + "}\n"
+    + "\n"
+    + "static void uno_limbs_release(UnoLimbs *limbs) {\n"
+    + "  if (limbs->limb != limbs->local) free(limbs->limb);\n"
+    + "}\n"
+    + "\n"
+    + "static void uno_limbs_read(UnoVal list, UnoLimbs *limbs) {\n"
+    + "  int64_t count = uno_arc_list_length(list);\n"
+    + "  uno_limbs_reserve(limbs, count);\n"
+    + "  if (count == 0) return;\n"
+    + "  const UnoVal *items = uno_arc_list_materialize(list);\n"
+    + "  for (int64_t index = 0; index < count; index += 1) {\n"
+    + "    if (items[index].tag != 1 || items[index].payload < 0 || items[index].payload > UNO_LIMB_MASK) {\n"
+    + "      uno_panic(\"bigint limb invariant violated\");\n"
+    + "    }\n"
+    + "    limbs->limb[index] = items[index].payload;\n"
+    + "  }\n"
+    + "}\n"
+    + "\n"
+    + "static UnoVal uno_limbs_list(const int64_t *limb, int64_t count) {\n"
+    + "  if (count == 0) return uno_arc_list_array(NULL, 0);\n"
+    + "  if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(UnoVal)) uno_panic(\"bigint limb count overflow\");\n"
+    + "  UnoVal local[UNO_LIMB_STACK];\n"
+    + "  UnoVal *items = count <= UNO_LIMB_STACK ? local : (UnoVal *)uno_kernel_alloc((size_t)count * sizeof(UnoVal));\n"
+    + "  for (int64_t index = 0; index < count; index += 1) {\n"
+    + "    items[index].tag = 1;\n"
+    + "    items[index].payload = limb[index];\n"
+    + "  }\n"
+    + "  UnoVal result = uno_arc_list_array(items, count);\n"
+    + "  if (items != local) free(items);\n"
+    + "  return result;\n"
+    + "}\n"
+    + "\n"
+    + "static int64_t uno_limbs_trimmed(const int64_t *limb, int64_t count) {\n"
+    + "  while (count > 0 && limb[count - 1] == 0) count -= 1;\n"
+    + "  return count;\n"
+    + "}\n"
+    + "\n"
+    + "/* bigint.addMagnitudes: exactly `addMag(left, right, carry: 0)`. */\n"
+    + "UnoVal uno_bigint_add_magnitudes(UnoVal left_value, UnoVal right_value) {\n"
+    + "  UnoLimbs left, right, out;\n"
+    + "  uno_limbs_read(left_value, &left);\n"
+    + "  uno_limbs_read(right_value, &right);\n"
+    + "  int64_t longest = left.count > right.count ? left.count : right.count;\n"
+    + "  uno_limbs_reserve(&out, longest + 1);\n"
+    + "  int64_t carry = 0, index = 0, written = 0;\n"
+    + "  for (; index < left.count && index < right.count; index += 1) {\n"
+    + "    int64_t sum = left.limb[index] + right.limb[index] + carry;\n"
+    + "    carry = sum >= UNO_LIMB_BASE ? 1 : 0;\n"
+    + "    out.limb[written++] = carry ? sum - UNO_LIMB_BASE : sum;\n"
+    + "  }\n"
+    + "  const UnoLimbs *rest = index < left.count ? &left : &right;\n"
+    + "  for (; index < rest->count; index += 1) {\n"
+    + "    if (carry == 0) {\n"
+    + "      for (; index < rest->count; index += 1) out.limb[written++] = rest->limb[index];\n"
+    + "      break;\n"
+    + "    }\n"
+    + "    int64_t sum = rest->limb[index] + carry;\n"
+    + "    carry = sum >= UNO_LIMB_BASE ? 1 : 0;\n"
+    + "    out.limb[written++] = carry ? sum - UNO_LIMB_BASE : sum;\n"
+    + "  }\n"
+    + "  if (carry != 0) out.limb[written++] = carry;\n"
+    + "  UnoVal result = uno_limbs_list(out.limb, written);\n"
+    + "  uno_limbs_release(&out);\n"
+    + "  uno_limbs_release(&right);\n"
+    + "  uno_limbs_release(&left);\n"
+    + "  return result;\n"
+    + "}\n"
+    + "\n"
+    + "/* bigint.subMagnitudes: exactly `subMag(left, right, borrow: 0)`. */\n"
+    + "UnoVal uno_bigint_sub_magnitudes(UnoVal left_value, UnoVal right_value) {\n"
+    + "  UnoLimbs left, right, out;\n"
+    + "  uno_limbs_read(left_value, &left);\n"
+    + "  uno_limbs_read(right_value, &right);\n"
+    + "  uno_limbs_reserve(&out, left.count);\n"
+    + "  int64_t borrow = 0;\n"
+    + "  for (int64_t index = 0; index < left.count; index += 1) {\n"
+    + "    if (index >= right.count && borrow == 0) {\n"
+    + "      for (; index < left.count; index += 1) out.limb[index] = left.limb[index];\n"
+    + "      break;\n"
+    + "    }\n"
+    + "    int64_t diff = left.limb[index] - (index < right.count ? right.limb[index] : 0) - borrow;\n"
+    + "    borrow = diff < 0 ? 1 : 0;\n"
+    + "    out.limb[index] = borrow ? diff + UNO_LIMB_BASE : diff;\n"
+    + "  }\n"
+    + "  UnoVal result = uno_limbs_list(out.limb, left.count);\n"
+    + "  uno_limbs_release(&out);\n"
+    + "  uno_limbs_release(&right);\n"
+    + "  uno_limbs_release(&left);\n"
+    + "  return result;\n"
+    + "}\n"
+    + "\n"
+    + "static int uno_limbs_compare(const int64_t *left, int64_t left_count, const int64_t *right, int64_t right_count) {\n"
+    + "  if (left_count != right_count) return left_count < right_count ? -1 : 1;\n"
+    + "  for (int64_t index = left_count; index > 0; index -= 1) {\n"
+    + "    if (left[index - 1] != right[index - 1]) return left[index - 1] < right[index - 1] ? -1 : 1;\n"
+    + "  }\n"
+    + "  return 0;\n"
+    + "}\n"
+    + "\n"
+    + "/* bigint.compareMagnitudes: `compareMag` as -1 / 0 / 1. */\n"
+    + "UnoVal uno_bigint_compare_magnitudes(UnoVal left_value, UnoVal right_value) {\n"
+    + "  UnoLimbs left, right;\n"
+    + "  uno_limbs_read(left_value, &left);\n"
+    + "  uno_limbs_read(right_value, &right);\n"
+    + "  int order = uno_limbs_compare(left.limb, left.count, right.limb, right.count);\n"
+    + "  uno_limbs_release(&right);\n"
+    + "  uno_limbs_release(&left);\n"
+    + "  return uno_v_int(order);\n"
+    + "}\n"
+    + "\n"
+    + "/* bigint.trimMagnitude: drop most-significant zero limbs; an already trimmed\n"
+    + " * list is returned as the same value. */\n"
+    + "UnoVal uno_bigint_trim_magnitude(UnoVal limbs_value) {\n"
+    + "  int64_t count = uno_arc_list_length(limbs_value);\n"
+    + "  if (count == 0) {\n"
+    + "    uno_arc_retain(limbs_value);\n"
+    + "    return limbs_value;\n"
+    + "  }\n"
+    + "  const UnoVal *items = uno_arc_list_materialize(limbs_value);\n"
+    + "  int64_t kept = count;\n"
+    + "  while (kept > 0 && items[kept - 1].tag == 1 && items[kept - 1].payload == 0) kept -= 1;\n"
+    + "  if (kept == count) {\n"
+    + "    uno_arc_retain(limbs_value);\n"
+    + "    return limbs_value;\n"
+    + "  }\n"
+    + "  return uno_arc_list_array(items, kept);\n"
+    + "}\n"
+    + "\n"
+    + "/* bigint.mulMagnitudes: product of two canonical magnitudes, canonical. */\n"
+    + "UnoVal uno_bigint_mul_magnitudes(UnoVal left_value, UnoVal right_value) {\n"
+    + "  UnoLimbs left, right, out;\n"
+    + "  uno_limbs_read(left_value, &left);\n"
+    + "  uno_limbs_read(right_value, &right);\n"
+    + "  int64_t left_count = uno_limbs_trimmed(left.limb, left.count);\n"
+    + "  int64_t right_count = uno_limbs_trimmed(right.limb, right.count);\n"
+    + "  if (left_count == 0 || right_count == 0) {\n"
+    + "    uno_limbs_release(&right);\n"
+    + "    uno_limbs_release(&left);\n"
+    + "    return uno_arc_list_array(NULL, 0);\n"
+    + "  }\n"
+    + "  uno_limbs_reserve(&out, left_count + right_count);\n"
+    + "  for (int64_t index = 0; index < out.count; index += 1) out.limb[index] = 0;\n"
+    + "  for (int64_t i = 0; i < left_count; i += 1) {\n"
+    + "    uint64_t carry = 0;\n"
+    + "    uint64_t factor = (uint64_t)left.limb[i];\n"
+    + "    for (int64_t j = 0; j < right_count; j += 1) {\n"
+    + "      uint64_t t = (uint64_t)out.limb[i + j] + factor * (uint64_t)right.limb[j] + carry;\n"
+    + "      out.limb[i + j] = (int64_t)(t & (uint64_t)UNO_LIMB_MASK);\n"
+    + "      carry = t >> 24;\n"
+    + "    }\n"
+    + "    int64_t at = i + right_count;\n"
+    + "    while (carry != 0) {\n"
+    + "      uint64_t t = (uint64_t)out.limb[at] + carry;\n"
+    + "      out.limb[at] = (int64_t)(t & (uint64_t)UNO_LIMB_MASK);\n"
+    + "      carry = t >> 24;\n"
+    + "      at += 1;\n"
+    + "    }\n"
+    + "  }\n"
+    + "  UnoVal result = uno_limbs_list(out.limb, uno_limbs_trimmed(out.limb, out.count));\n"
+    + "  uno_limbs_release(&out);\n"
+    + "  uno_limbs_release(&right);\n"
+    + "  uno_limbs_release(&left);\n"
+    + "  return result;\n"
+    + "}\n"
+    + "\n"
+    + "/* bigint.divRemMagnitudes: [quotient, remainder] of canonical magnitudes\n"
+    + " * (divisor non-zero), both canonical. Knuth algorithm D in base 2^24. */\n"
+    + "UnoVal uno_bigint_div_rem_magnitudes(UnoVal dividend_value, UnoVal divisor_value) {\n"
+    + "  UnoLimbs u, v, q, r;\n"
+    + "  uno_limbs_read(dividend_value, &u);\n"
+    + "  uno_limbs_read(divisor_value, &v);\n"
+    + "  int64_t m = uno_limbs_trimmed(u.limb, u.count);\n"
+    + "  int64_t n = uno_limbs_trimmed(v.limb, v.count);\n"
+    + "  if (n == 0) uno_panic(\"bigint division by zero magnitude\");\n"
+    + "  int64_t q_count = 0, r_count = 0;\n"
+    + "  if (uno_limbs_compare(u.limb, m, v.limb, n) < 0) {\n"
+    + "    uno_limbs_reserve(&q, 0);\n"
+    + "    uno_limbs_reserve(&r, m);\n"
+    + "    for (int64_t index = 0; index < m; index += 1) r.limb[index] = u.limb[index];\n"
+    + "    r_count = m;\n"
+    + "  } else if (n == 1) {\n"
+    + "    uno_limbs_reserve(&q, m);\n"
+    + "    uno_limbs_reserve(&r, 1);\n"
+    + "    uint64_t divisor = (uint64_t)v.limb[0];\n"
+    + "    uint64_t rem = 0;\n"
+    + "    for (int64_t index = m; index > 0; index -= 1) {\n"
+    + "      uint64_t cur = (rem << 24) | (uint64_t)u.limb[index - 1];\n"
+    + "      q.limb[index - 1] = (int64_t)(cur / divisor);\n"
+    + "      rem = cur % divisor;\n"
+    + "    }\n"
+    + "    q_count = uno_limbs_trimmed(q.limb, m);\n"
+    + "    r.limb[0] = (int64_t)rem;\n"
+    + "    r_count = rem == 0 ? 0 : 1;\n"
+    + "  } else {\n"
+    + "    int shift = 0;\n"
+    + "    while (((v.limb[n - 1] << shift) & (int64_t)8388608) == 0) shift += 1;\n"
+    + "    UnoLimbs vn, un;\n"
+    + "    uno_limbs_reserve(&vn, n);\n"
+    + "    uno_limbs_reserve(&un, m + 1);\n"
+    + "    for (int64_t index = n - 1; index > 0; index -= 1) {\n"
+    + "      vn.limb[index] = ((v.limb[index] << shift) | (v.limb[index - 1] >> (24 - shift))) & UNO_LIMB_MASK;\n"
+    + "    }\n"
+    + "    vn.limb[0] = (v.limb[0] << shift) & UNO_LIMB_MASK;\n"
+    + "    un.limb[m] = shift == 0 ? 0 : (u.limb[m - 1] >> (24 - shift));\n"
+    + "    for (int64_t index = m - 1; index > 0; index -= 1) {\n"
+    + "      un.limb[index] = ((u.limb[index] << shift) | (u.limb[index - 1] >> (24 - shift))) & UNO_LIMB_MASK;\n"
+    + "    }\n"
+    + "    un.limb[0] = (u.limb[0] << shift) & UNO_LIMB_MASK;\n"
+    + "    uno_limbs_reserve(&q, m - n + 1);\n"
+    + "    int64_t top = vn.limb[n - 1];\n"
+    + "    int64_t next = vn.limb[n - 2];\n"
+    + "    for (int64_t j = m - n; j >= 0; j -= 1) {\n"
+    + "      int64_t numerator = un.limb[j + n] * UNO_LIMB_BASE + un.limb[j + n - 1];\n"
+    + "      int64_t qhat = numerator / top;\n"
+    + "      int64_t rhat = numerator % top;\n"
+    + "      while (qhat >= UNO_LIMB_BASE || qhat * next > rhat * UNO_LIMB_BASE + un.limb[j + n - 2]) {\n"
+    + "        qhat -= 1;\n"
+    + "        rhat += top;\n"
+    + "        if (rhat >= UNO_LIMB_BASE) break;\n"
+    + "      }\n"
+    + "      int64_t borrow = 0;\n"
+    + "      int64_t carry = 0;\n"
+    + "      for (int64_t i = 0; i < n; i += 1) {\n"
+    + "        int64_t product = qhat * vn.limb[i] + carry;\n"
+    + "        carry = product >> 24;\n"
+    + "        int64_t t = un.limb[i + j] - (product & UNO_LIMB_MASK) - borrow;\n"
+    + "        borrow = t < 0 ? 1 : 0;\n"
+    + "        un.limb[i + j] = t & UNO_LIMB_MASK;\n"
+    + "      }\n"
+    + "      int64_t t = un.limb[j + n] - carry - borrow;\n"
+    + "      un.limb[j + n] = t & UNO_LIMB_MASK;\n"
+    + "      if (t < 0) {\n"
+    + "        qhat -= 1;\n"
+    + "        int64_t add_carry = 0;\n"
+    + "        for (int64_t i = 0; i < n; i += 1) {\n"
+    + "          int64_t sum = un.limb[i + j] + vn.limb[i] + add_carry;\n"
+    + "          add_carry = sum >> 24;\n"
+    + "          un.limb[i + j] = sum & UNO_LIMB_MASK;\n"
+    + "        }\n"
+    + "        un.limb[j + n] = (un.limb[j + n] + add_carry) & UNO_LIMB_MASK;\n"
+    + "      }\n"
+    + "      q.limb[j] = qhat;\n"
+    + "    }\n"
+    + "    q_count = uno_limbs_trimmed(q.limb, m - n + 1);\n"
+    + "    uno_limbs_reserve(&r, n);\n"
+    + "    for (int64_t index = 0; index < n - 1; index += 1) {\n"
+    + "      r.limb[index] = ((un.limb[index] >> shift) | (un.limb[index + 1] << (24 - shift))) & UNO_LIMB_MASK;\n"
+    + "    }\n"
+    + "    r.limb[n - 1] = un.limb[n - 1] >> shift;\n"
+    + "    r_count = uno_limbs_trimmed(r.limb, n);\n"
+    + "    uno_limbs_release(&un);\n"
+    + "    uno_limbs_release(&vn);\n"
+    + "  }\n"
+    + "  UnoVal pair[2];\n"
+    + "  pair[0] = uno_limbs_list(q.limb, q_count);\n"
+    + "  pair[1] = uno_limbs_list(r.limb, r_count);\n"
+    + "  UnoVal result = uno_arc_list_array(pair, 2);\n"
+    + "  uno_arc_release(pair[0]);\n"
+    + "  uno_arc_release(pair[1]);\n"
+    + "  uno_limbs_release(&r);\n"
+    + "  uno_limbs_release(&q);\n"
+    + "  uno_limbs_release(&v);\n"
+    + "  uno_limbs_release(&u);\n"
+    + "  return result;\n"
+    + "}\n"
+    + "\n"
+    + "/* uno:u64 / uno:i64 values are `(hi: U32, lo: U32)` records. A result reuses\n"
+    + " * the constructor schema of an argument of the same type, so it is identical\n"
+    + " * to a value built by the Uno constructor. */\n"
+    + "static const UnoNamedLayout *uno_word_layout(UnoVal value) {\n"
+    + "  if (value.tag != 13) uno_panic(\"64-bit word layout invariant violated\");\n"
+    + "  const UnoNamedLayout *layout = (const UnoNamedLayout *)(uintptr_t)value.payload;\n"
+    + "  if (layout->kind != 4 || layout->count != 2\n"
+    + "      || layout->children[0].tag != 1 || layout->children[1].tag != 1\n"
+    + "      || (uint64_t)layout->children[0].payload > 4294967295u\n"
+    + "      || (uint64_t)layout->children[1].payload > 4294967295u) {\n"
+    + "    uno_panic(\"64-bit word layout invariant violated\");\n"
+    + "  }\n"
+    + "  return layout;\n"
+    + "}\n"
+    + "\n"
+    + "static uint64_t uno_word_bits(UnoVal value) {\n"
+    + "  const UnoNamedLayout *layout = uno_word_layout(value);\n"
+    + "  return ((uint64_t)layout->children[0].payload << 32) | (uint64_t)layout->children[1].payload;\n"
+    + "}\n"
+    + "\n"
+    + "static UnoVal uno_word_make(UnoVal like, uint64_t bits) {\n"
+    + "  UnoVal children[2] = { { 1, (int64_t)(bits >> 32) }, { 1, (int64_t)(bits & 4294967295u) } };\n"
+    + "  return uno_arc_named_allocate(uno_word_layout(like)->schema, children, 2);\n"
+    + "}\n"
+    + "\n"
+    + "static UnoVal uno_word_some(UnoVal like, uint64_t bits) {\n"
+    + "  UnoVal made = uno_word_make(like, bits);\n"
+    + "  UnoVal some = uno_v_some(made);\n"
+    + "  uno_arc_release(made);\n"
+    + "  return some;\n"
+    + "}\n"
+    + "\n"
+    + "static const UnoVal uno_word_none = { 4, 0 };\n"
+    + "\n"
+    + "UnoVal uno_u64_wrapping_add(UnoVal left, UnoVal right) { return uno_word_make(left, uno_word_bits(left) + uno_word_bits(right)); }\n"
+    + "UnoVal uno_u64_wrapping_sub(UnoVal left, UnoVal right) { return uno_word_make(left, uno_word_bits(left) - uno_word_bits(right)); }\n"
+    + "UnoVal uno_u64_wrapping_mul(UnoVal left, UnoVal right) { return uno_word_make(left, uno_word_bits(left) * uno_word_bits(right)); }\n"
+    + "\n"
+    + "UnoVal uno_u64_checked_add(UnoVal left, UnoVal right) {\n"
+    + "  uint64_t out;\n"
+    + "  return __builtin_add_overflow(uno_word_bits(left), uno_word_bits(right), &out) ? uno_word_none : uno_word_some(left, out);\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_u64_checked_sub(UnoVal left, UnoVal right) {\n"
+    + "  uint64_t out;\n"
+    + "  return __builtin_sub_overflow(uno_word_bits(left), uno_word_bits(right), &out) ? uno_word_none : uno_word_some(left, out);\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_u64_checked_mul(UnoVal left, UnoVal right) {\n"
+    + "  uint64_t out;\n"
+    + "  return __builtin_mul_overflow(uno_word_bits(left), uno_word_bits(right), &out) ? uno_word_none : uno_word_some(left, out);\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_u64_checked_div(UnoVal left, UnoVal right) {\n"
+    + "  uint64_t divisor = uno_word_bits(right);\n"
+    + "  return divisor == 0 ? uno_word_none : uno_word_some(left, uno_word_bits(left) / divisor);\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_u64_checked_rem(UnoVal left, UnoVal right) {\n"
+    + "  uint64_t divisor = uno_word_bits(right);\n"
+    + "  return divisor == 0 ? uno_word_none : uno_word_some(left, uno_word_bits(left) % divisor);\n"
+    + "}\n"
+    + "\n"
+    + "static UnoVal uno_word_to_bytes_be(UnoVal value) {\n"
+    + "  uint64_t bits = uno_word_bits(value);\n"
+    + "  char out[8];\n"
+    + "  for (int index = 0; index < 8; index += 1) out[index] = (char)(unsigned char)(bits >> (56 - 8 * index));\n"
+    + "  return uno_v_str(out, 8);\n"
+    + "}\n"
+    + "\n"
+    + "static UnoVal uno_word_to_bytes_le(UnoVal value) {\n"
+    + "  uint64_t bits = uno_word_bits(value);\n"
+    + "  char out[8];\n"
+    + "  for (int index = 0; index < 8; index += 1) out[index] = (char)(unsigned char)(bits >> (8 * index));\n"
+    + "  return uno_v_str(out, 8);\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_u64_to_bytes_be(UnoVal value) { return uno_word_to_bytes_be(value); }\n"
+    + "UnoVal uno_u64_to_bytes_le(UnoVal value) { return uno_word_to_bytes_le(value); }\n"
+    + "UnoVal uno_i64_to_bytes_be(UnoVal value) { return uno_word_to_bytes_be(value); }\n"
+    + "UnoVal uno_i64_to_bytes_le(UnoVal value) { return uno_word_to_bytes_le(value); }\n"
+    + "\n"
+    + "/* uno:vector `Slots<A>` is a 16-field record of `Option<A>` slots. Updates\n"
+    + " * copy the record with its own constructor schema, so the result is identical\n"
+    + " * to the Uno constructor call in the fallback. */\n"
+    + "static const UnoNamedLayout *uno_slots_layout(UnoVal slots) {\n"
+    + "  if (slots.tag != 13) uno_panic(\"vector slots layout invariant violated\");\n"
+    + "  const UnoNamedLayout *layout = (const UnoNamedLayout *)(uintptr_t)slots.payload;\n"
+    + "  if (layout->kind != 4 || layout->count != 16) uno_panic(\"vector slots layout invariant violated\");\n"
+    + "  return layout;\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_vector_slots_get(UnoVal slots, UnoVal at) {\n"
+    + "  const UnoNamedLayout *layout = uno_slots_layout(slots);\n"
+    + "  if (at.tag != 1) uno_panic(\"vector slot index is not an Int\");\n"
+    + "  if (at.payload < 0 || at.payload >= 16) return uno_word_none;\n"
+    + "  UnoVal child = layout->children[at.payload];\n"
+    + "  uno_arc_retain(child);\n"
+    + "  return child;\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_vector_slots_set(UnoVal slots, UnoVal at, UnoVal value) {\n"
+    + "  const UnoNamedLayout *layout = uno_slots_layout(slots);\n"
+    + "  if (at.tag != 1) uno_panic(\"vector slot index is not an Int\");\n"
+    + "  if (at.payload < 0 || at.payload >= 16) uno_panic(\"vector slot index out of range\");\n"
+    + "  UnoVal children[16];\n"
+    + "  for (int index = 0; index < 16; index += 1) children[index] = layout->children[index];\n"
+    + "  children[at.payload] = value;\n"
+    + "  return uno_arc_named_allocate(layout->schema, children, 16);\n"
+    + "}\n"
 }
 
 /// Private native executor used only by the self-hosted compiler's finite
@@ -1572,6 +2004,8 @@ function emitModuleCheckRuntime(seed: Int): String {
     + "    threads = (pthread_t *)calloc((size_t)worker_count, sizeof(pthread_t));\n"
     + "    if (threads == NULL) { free(outcomes); return uno_module_check_error(\"thread allocation\", ENOMEM); }\n"
     + "  }\n"
+    + "  uno_arc_mark_mt(jobs);\n"
+    + "  uno_arc_mark_mt(operation);\n"
     + "  UnoModuleCheckBatch batch = { .jobs = jobs, .operation = operation, .count = count, .next = 0, .outcomes = outcomes };\n"
     + "  pthread_attr_t attributes;\n"
     + "  int status = pthread_attr_init(&attributes);\n"
@@ -1940,7 +2374,8 @@ function emitPosixExternHeaders(
     [] => acc,
     [decl, ...rest] => {
       let path = match decl {
-        DExternTarget(path: path, target: ExternPosix, body: _, span: _) => Some(path),
+        DExternTarget(path: path, target: ExternPosix, body: _, span: _) =>
+          if (isRuntimeImplementationPath(path: path) == Yes) { produce None } else { produce Some(path) },
         _ => None,
       }
       let addition = match path {
@@ -2063,18 +2498,22 @@ function emitPosixExternDecls(
       }
       let addition = match decl {
         DExternTarget(
-          path: _,
+          path: path,
           target: target,
           body: body,
           span: _,
         ) => match target {
           ExternWeb => "",
           ExternPosix => match body {
-            ExternImplementations(implementations) => emitPosixExternBlock(
-              implementations: implementations,
-              allDecls: allDecls,
-              prefix: prefix,
-            ),
+            ExternImplementations(implementations) => if (isRuntimeImplementationPath(path: path) == Yes) {
+              produce ""
+            } else {
+              produce emitPosixExternBlock(
+                implementations: implementations,
+                allDecls: allDecls,
+                prefix: prefix,
+              )
+            },
             ExternDeclarations(
               types: localTypes,
               functionTypes: localFunctionTypes,
@@ -5146,6 +5585,7 @@ function runtimeOwnedStorageDefinitions(seed: Int): String {
     return "@uno_managed_bytes = private global i64 0, align 64\n"
       + "@uno_managed_heap_limit_value = private global i64 0, align 64\n"
       + "@uno_tls_worker_depth = private thread_local global i64 0, align 8\n"
+      + "@uno_tls_arc_confined = private thread_local global i64 0, align 8\n"
       + "@uno_tls_managed_credit = private thread_local global i64 0, align 8\n"
       + "@uno_tls_live_delta = private thread_local global i64 0, align 8\n"
       + "@.str.storage.failure = private unnamed_addr constant [34 x i8] c\"owned storage invariant violation\\00\"\n"
@@ -5238,8 +5678,16 @@ function runtimeOwnedStorageDefinitions(seed: Int): String {
       + "  br label %ret_early\n"
       + "ret_early:\n"
       + "  ret void\n}\n\n"
+      + "; Objects allocated by a batch worker or by the confined managed program\n"
+      + "; thread start thread-confined (rc >= 1 << 62). Every runtime path that hands\n"
+      + "; a managed value to another thread first converts it with uno_arc_mark_mt.\n"
+      + "define void @uno_arc_confine_thread() {\nentry:\n"
+      + "  store i64 1, ptr @uno_tls_arc_confined, align 8\n"
+      + "  ret void\n}\n\n"
       + "define i64 @uno_arc_initial_refcount() {\nentry:\n"
-      + "  %d = load i64, ptr @uno_tls_worker_depth, align 8\n"
+      + "  %worker = load i64, ptr @uno_tls_worker_depth, align 8\n"
+      + "  %confined = load i64, ptr @uno_tls_arc_confined, align 8\n"
+      + "  %d = or i64 %worker, %confined\n"
       + "  %batched = icmp ne i64 %d, 0\n"
       + "  %rc = select i1 %batched, i64 4611686018427387905, i64 1\n"
       + "  ret i64 %rc\n}\n\n"
@@ -5468,7 +5916,11 @@ function runtimeInternalFastWrappers(seed: Int): String {
   if (seed < 0) {
     return ""
   }
-  return "define internal void @uno_arc_retain_fast(%UnoVal %value) inlinehint {\nentry:\n"
+  // Thread-confined objects carry counts at or above 1 << 62 and are owned by
+  // the current thread, so their non-final transitions are a plain load and
+  // store, exactly as in `uno_arc_retain_header`/`uno_arc_release_header`.
+  // Immortal (-1), shared (0 < rc < 1 << 62) and final releases stay out of line.
+  return "define internal void @uno_arc_retain_fast(%UnoVal %value) alwaysinline {\nentry:\n"
     + "  %tag = extractvalue %UnoVal %value, 0\n"
     + "  %private_managed = icmp eq i64 %tag, 13\n"
     + "  %low_tag = and i64 %tag, 255\n"
@@ -5478,11 +5930,19 @@ function runtimeInternalFastWrappers(seed: Int): String {
     + "object:\n"
     + "  %payload = extractvalue %UnoVal %value, 1\n"
     + "  %header = inttoptr i64 %payload to ptr\n"
-    + "  call void @uno_arc_retain_header(ptr %header)\n"
+    + "  %old = load atomic i64, ptr %header monotonic, align 8\n"
+    + "  %is_st = icmp sge i64 %old, 4611686018427387904\n"
+    + "  br i1 %is_st, label %st_inc, label %slow\n"
+    + "st_inc:\n"
+    + "  %st_next = add i64 %old, 1\n"
+    + "  store i64 %st_next, ptr %header, align 8\n"
+    + "  ret void\n"
+    + "slow:\n"
+    + "  tail call void @uno_arc_retain_header(ptr %header)\n"
     + "  ret void\n"
     + "done:\n"
     + "  ret void\n}\n\n"
-    + "define internal void @uno_arc_release_fast(%UnoVal %value) inlinehint {\nentry:\n"
+    + "define internal void @uno_arc_release_fast(%UnoVal %value) alwaysinline {\nentry:\n"
     + "  %tag = extractvalue %UnoVal %value, 0\n"
     + "  %private_managed = icmp eq i64 %tag, 13\n"
     + "  %low_tag = and i64 %tag, 255\n"
@@ -5492,7 +5952,15 @@ function runtimeInternalFastWrappers(seed: Int): String {
     + "object:\n"
     + "  %payload = extractvalue %UnoVal %value, 1\n"
     + "  %header = inttoptr i64 %payload to ptr\n"
-    + "  call void @uno_arc_release_header(ptr %header)\n"
+    + "  %old = load atomic i64, ptr %header acquire, align 8\n"
+    + "  %st_shared = icmp sgt i64 %old, 4611686018427387905\n"
+    + "  br i1 %st_shared, label %st_dec, label %slow\n"
+    + "st_dec:\n"
+    + "  %st_next = sub i64 %old, 1\n"
+    + "  store i64 %st_next, ptr %header, align 8\n"
+    + "  ret void\n"
+    + "slow:\n"
+    + "  tail call void @uno_arc_release_header(ptr %header)\n"
     + "  ret void\n"
     + "done:\n"
     + "  ret void\n}\n\n"
@@ -5889,6 +6357,66 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  ret %UnoVal %named_result\n"
       + "absent:\n"
       + "  ret %UnoVal { i64 4, i64 0 }\n}\n\n"
+      + "; Field projection with a per-unit, per-label slot hint. The hint is only a\n"
+      + "; guess: it is used after the schema label at that slot is proven equal to\n"
+      + "; the wanted label, so a stale, racing or foreign-type hint falls back to the\n"
+      + "; full label scan and can never select a different field.\n"
+      + "define %UnoVal @uno_field_cached(%UnoVal %base, ptr %name, i64 %name_length, ptr %cache) {\nentry:\n"
+      + "  %tag = extractvalue %UnoVal %base, 0\n"
+      + "  %managed = icmp eq i64 %tag, 13\n"
+      + "  br i1 %managed, label %classify, label %generic\n"
+      + "classify:\n"
+      + "  %payload = extractvalue %UnoVal %base, 1\n"
+      + "  %header = inttoptr i64 %payload to ptr\n"
+      + "  %kind_ptr = getelementptr %UnoObjectHeader, ptr %header, i64 0, i32 1\n"
+      + "  %kind = load i64, ptr %kind_ptr, align 8\n"
+      + "  %named = icmp eq i64 %kind, 4\n"
+      + "  br i1 %named, label %hinted, label %generic\n"
+      + "hinted:\n"
+      + "  %schema_ptr = getelementptr %UnoArcNamed, ptr %header, i64 0, i32 1\n"
+      + "  %schema = load ptr, ptr %schema_ptr, align 8\n"
+      + "  %schema_count_ptr = getelementptr %UnoArcSchema, ptr %schema, i64 0, i32 2\n"
+      + "  %schema_count = load i64, ptr %schema_count_ptr, align 8\n"
+      + "  %child_count_ptr = getelementptr %UnoArcNamed, ptr %header, i64 0, i32 2\n"
+      + "  %child_count = load i64, ptr %child_count_ptr, align 8\n"
+      + "  %hint = load atomic i64, ptr %cache monotonic, align 8\n"
+      + "  %hint_in_schema = icmp ult i64 %hint, %schema_count\n"
+      + "  %hint_in_children = icmp ult i64 %hint, %child_count\n"
+      + "  %hint_valid = and i1 %hint_in_schema, %hint_in_children\n"
+      + "  br i1 %hint_valid, label %check_hint, label %scan\n"
+      + "check_hint:\n"
+      + "  %fields_ptr = getelementptr %UnoArcSchema, ptr %schema, i64 0, i32 3\n"
+      + "  %fields = load ptr, ptr %fields_ptr, align 8\n"
+      + "  %field_slot = getelementptr %UnoArcField, ptr %fields, i64 %hint\n"
+      + "  %label = load %UnoArcField, ptr %field_slot, align 8\n"
+      + "  %label_ptr = extractvalue %UnoArcField %label, 0\n"
+      + "  %label_length = extractvalue %UnoArcField %label, 1\n"
+      + "  %same_ptr = icmp eq ptr %label_ptr, %name\n"
+      + "  %same_length = icmp eq i64 %label_length, %name_length\n"
+      + "  %fast_hit = and i1 %same_ptr, %same_length\n"
+      + "  br i1 %fast_hit, label %hit, label %compare_hint\n"
+      + "compare_hint:\n"
+      + "  %equal = call i1 @uno_arc_field_equal(ptr %label_ptr, i64 %label_length, ptr %name, i64 %name_length)\n"
+      + "  br i1 %equal, label %hit, label %scan\n"
+      + "hit:\n"
+      + "  %children = getelementptr %UnoArcNamed, ptr %header, i64 1\n"
+      + "  %slot = getelementptr %UnoVal, ptr %children, i64 %hint\n"
+      + "  %child = load %UnoVal, ptr %slot, align 8\n"
+      + "  call void @uno_arc_retain_fast(%UnoVal %child)\n"
+      + "  ret %UnoVal %child\n"
+      + "scan:\n"
+      + "  %index = call i64 @uno_arc_named_field_index_sized(%UnoVal %base, ptr %name, i64 %name_length)\n"
+      + "  %found = icmp sge i64 %index, 0\n"
+      + "  br i1 %found, label %remember, label %absent\n"
+      + "remember:\n"
+      + "  store atomic i64 %index, ptr %cache monotonic, align 8\n"
+      + "  %projected = call %UnoVal @uno_arc_named_project(%UnoVal %base, i64 %index)\n"
+      + "  ret %UnoVal %projected\n"
+      + "generic:\n"
+      + "  %general = call %UnoVal @uno_field(%UnoVal %base, ptr %name)\n"
+      + "  ret %UnoVal %general\n"
+      + "absent:\n"
+      + "  ret %UnoVal { i64 4, i64 0 }\n}\n\n"
       + "define %UnoVal @uno_optional_field(%UnoVal %option, ptr %name) {\nentry:\n"
       + "  %tag = extractvalue %UnoVal %option, 0\n"
       + "  %none = icmp eq i64 %tag, 4\n"
@@ -5906,14 +6434,15 @@ function runtimePublicArcDefinitions(seed: Int): String {
     let =builder3 = appendBuilder(builder: builder2, text: ""
       + "define i1 @uno_is_tag(%UnoVal %value, ptr %name) {\nentry:\n"
       + "  %missing = icmp eq ptr %name, null\n"
-      + "  br i1 %missing, label %no, label %none_name\n"
+      + "  br i1 %missing, label %no, label %classify_tag\n"
+      + "classify_tag:\n"
+      + "  %tag = extractvalue %UnoVal %value, 0\n"
+      + "  %is_none = icmp eq i64 %tag, 4\n"
+      + "  br i1 %is_none, label %none_name, label %managed_check\n"
       + "none_name:\n"
       + "  %none_order = call i32 @strcmp(ptr %name, ptr @.str.arc.none)\n"
       + "  %asks_none = icmp eq i32 %none_order, 0\n"
-      + "  %tag = extractvalue %UnoVal %value, 0\n"
-      + "  %is_none = icmp eq i64 %tag, 4\n"
-      + "  %none_match = and i1 %asks_none, %is_none\n"
-      + "  br i1 %none_match, label %yes, label %managed_check\n"
+      + "  ret i1 %asks_none\n"
       + "managed_check:\n"
       + "  %managed = icmp eq i64 %tag, 13\n"
       + "  br i1 %managed, label %classify, label %no\n"
@@ -5942,6 +6471,9 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  %schema = load ptr, ptr %schema_ptr, align 8\n"
       + "  %constructor_ptr = getelementptr %UnoArcSchema, ptr %schema, i64 0, i32 0\n"
       + "  %constructor = load ptr, ptr %constructor_ptr, align 8\n"
+      + "  %same_constructor = icmp eq ptr %name, %constructor\n"
+      + "  br i1 %same_constructor, label %yes, label %named_compare\n"
+      + "named_compare:\n"
       + "  %named_order = call i32 @strcmp(ptr %name, ptr %constructor)\n"
       + "  %named_match = icmp eq i32 %named_order, 0\n"
       + "  ret i1 %named_match\n"
@@ -6747,7 +7279,11 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  ret %UnoVal %count_result\n}\n\n"
       + "define i1 @uno_arc_field_equal(ptr %left, i64 %left_length, ptr %right, i64 %right_length) {\nentry:\n"
       + "  %same_length = icmp eq i64 %left_length, %right_length\n"
-      + "  br i1 %same_length, label %compare, label %different\n"
+      + "  br i1 %same_length, label %same_label, label %different\n"
+      + "same_label:\n"
+      + "  %same_ptr = icmp eq ptr %left, %right\n"
+      + "  br i1 %same_ptr, label %identical, label %compare\n"
+      + "identical:\n  ret i1 true\n"
       + "compare:\n"
       + "  %order = call i32 @memcmp(ptr %left, ptr %right, i64 %left_length)\n"
       + "  %equal = icmp eq i32 %order, 0\n"
@@ -8888,7 +9424,7 @@ function runtimeArcDefinitions(seed: Int): String {
       + "check_root:\n"
       + "  %rpay = extractvalue %UnoVal %root, 1\n"
       + "  %rhdr = inttoptr i64 %rpay to ptr\n"
-      + "  %rrc = load i64, ptr %rhdr, align 8\n"
+      + "  %rrc = load atomic i64, ptr %rhdr monotonic, align 8\n"
       + "  %rst = icmp sge i64 %rrc, 4611686018427387904\n"
       + "  br i1 %rst, label %start_walk, label %done\n"
       + "start_walk:\n"
@@ -8971,7 +9507,7 @@ function runtimeArcDefinitions(seed: Int): String {
       + "child_check:\n"
       + "  %cpay = extractvalue %UnoVal %cval, 1\n"
       + "  %chdr = inttoptr i64 %cpay to ptr\n"
-      + "  %crc = load i64, ptr %chdr, align 8\n"
+      + "  %crc = load atomic i64, ptr %chdr monotonic, align 8\n"
       + "  %cst = icmp sge i64 %crc, 4611686018427387904\n"
       + "  br i1 %cst, label %child_mark, label %child_next\n"
       + "child_mark:\n"
@@ -9390,7 +9926,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %child_header = inttoptr i64 %child_payload to ptr\n"
       + "  %child_count_ptr = getelementptr %UnoArcChildren, ptr %child_header, i64 0, i32 0, i32 0\n"
       + "  %child_count = load atomic i64, ptr %child_count_ptr monotonic, align 8\n"
-      + "  %child_live = icmp eq i64 %child_count, 1\n"
+      + "  %expected_count = call i64 @uno_arc_initial_refcount()\n"
+      + "  %child_live = icmp eq i64 %child_count, %expected_count\n"
       + "  call void @uno_arc_release(%UnoVal %parent)\n"
       + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
       + "  %all_freed = icmp eq i64 %live, %baseline_live\n"
@@ -9707,6 +10244,7 @@ function emitMainBoot(entryMangled: String, startupPrefix: String, initializers:
     + "}\n\n"
     + "define %UnoVal @uno_startup_program_exit_code(%UnoVal %unused) {\nentry:\n"
     + initializers
+    + "  call void @uno_arc_confine_thread()\n"
     + "  %main_value = call %UnoVal @" + entryMangled + "()\n"
     + "  %code = call i32 @uno_main_exit_code(%UnoVal %main_value)\n"
     + "  %wide = sext i32 %code to i64\n"
@@ -9812,7 +10350,12 @@ function emitStrConstsGo(strs: List<InternedStr>, builder: =Builder): =Builder {
           Ok(shifted) => match shifted + 1 { Ok(v) => v, Err(_) => 5 },
           Err(_) => 5,
         }
-        produce rawLine + "@.str.obj." + idText
+        let fieldCache = if (fieldCacheEligible(name: s) == Yes) {
+          produce "@.fic." + idText + " = private global i64 -1, align 8\n"
+        } else {
+          produce ""
+        }
+        produce rawLine + fieldCache + "@.str.obj." + idText
           + " = private global %UnoArcString { %UnoObjectHeader { i64 -1, i64 2, i64 0 }, i64 "
           + util.intToString(n: blen) + ", i64 " + util.intToString(n: geom)
           + ", i64 3, i64 0, %UnoVal zeroinitializer, ptr @.str." + idText
@@ -12176,10 +12719,11 @@ function emitDecl(
       prefix: prefix,
       st: st,
     ),
-    DExternTarget(path: _, target: target, body: body, span: _) => match target {
+    DExternTarget(path: path, target: target, body: body, span: _) => match target {
       ExternWeb => st,
       ExternPosix => match body {
         ExternImplementations(implementations) => emitPosixImplementationAdapters(
+          path: path,
           implementations: implementations,
           prefix: prefix,
           st: st,
@@ -12301,6 +12845,12 @@ function appendImplementationNames(
       acc: list.append(item: implementation.local, onto: acc),
     ),
   }
+}
+
+/// `extern "rt:..." for posix implements` selects compiler runtime kernels
+/// instead of a C header; see posixExternSymbol.
+function isRuntimeImplementationPath(path: String): Pred {
+  return util.startsWith(s: path, prefix: "rt:")
 }
 
 function posixHostAdapterSymbol(prefix: String, local: String): String {
@@ -12540,6 +13090,7 @@ function emitPosixDirectFunctionAdapters(
 }
 
 function emitPosixImplementationAdapters(
+  path: String,
   implementations: List<ExternImpl>,
   prefix: String,
   st: =EmitSt,
@@ -12548,7 +13099,19 @@ function emitPosixImplementationAdapters(
     [] => st,
     [implementation, ...rest] => {
       let mangled = prefix + "_" + rsIdent(name: implementation.local)
-      let host = posixHostAdapterSymbol(prefix: prefix, local: implementation.local)
+      // `rt:` implementations are compiler runtime symbols registered in
+      // posixExternSymbol; an unregistered name references an undefined
+      // `@uno_unregistered_runtime_*` symbol so the build fails loudly.
+      let host = if (isRuntimeImplementationPath(path: path) == Yes) {
+        let symbol = posixExternSymbol(path: path, foreign: implementation.foreign)
+        produce if (symbol == "") {
+          produce "uno_unregistered_runtime_" + rsIdent(name: implementation.foreign)
+        } else {
+          produce symbol
+        }
+      } else {
+        produce posixHostAdapterSymbol(prefix: prefix, local: implementation.local)
+      }
       let EmitSt(=viewedCode, viewedMeta) = st
       let =viewed = EmitSt(code: viewedCode, meta: viewedMeta)
       let sigs = viewedMeta.sigs
@@ -12570,6 +13133,7 @@ function emitPosixImplementationAdapters(
         },
       }
       produce emitPosixImplementationAdapters(
+        path: path,
         implementations: rest,
         prefix: prefix,
         st: next,
@@ -12791,6 +13355,42 @@ function posixExternSymbol(path: String, foreign: String): String {
       "toUtf8" => "uno_bytes_to_utf8",
       "readU8" => "uno_bytes_read_u8",
       "indexOf" => "uno_bytes_index_of",
+      _ => "",
+    }
+  } else if (path == "rt:uno/bigint") {
+    return match foreign {
+      "addMagnitudes" => "uno_bigint_add_magnitudes",
+      "subMagnitudes" => "uno_bigint_sub_magnitudes",
+      "compareMagnitudes" => "uno_bigint_compare_magnitudes",
+      "trimMagnitude" => "uno_bigint_trim_magnitude",
+      "mulMagnitudes" => "uno_bigint_mul_magnitudes",
+      "divRemMagnitudes" => "uno_bigint_div_rem_magnitudes",
+      _ => "",
+    }
+  } else if (path == "rt:uno/u64") {
+    return match foreign {
+      "wrappingAdd" => "uno_u64_wrapping_add",
+      "wrappingSub" => "uno_u64_wrapping_sub",
+      "wrappingMul" => "uno_u64_wrapping_mul",
+      "checkedAdd" => "uno_u64_checked_add",
+      "checkedSub" => "uno_u64_checked_sub",
+      "checkedMul" => "uno_u64_checked_mul",
+      "checkedDiv" => "uno_u64_checked_div",
+      "checkedRem" => "uno_u64_checked_rem",
+      "toBytesBe" => "uno_u64_to_bytes_be",
+      "toBytesLe" => "uno_u64_to_bytes_le",
+      _ => "",
+    }
+  } else if (path == "rt:uno/vector") {
+    return match foreign {
+      "slotsGet" => "uno_vector_slots_get",
+      "slotsSet" => "uno_vector_slots_set",
+      _ => "",
+    }
+  } else if (path == "rt:uno/i64") {
+    return match foreign {
+      "toBytesBe" => "uno_i64_to_bytes_be",
+      "toBytesLe" => "uno_i64_to_bytes_le",
       _ => "",
     }
   } else if (path == "rt:uno/record") {
@@ -14336,14 +14936,24 @@ function emitRecordField(
   let =st3 = appendCode(
     st: st2,
     line: "  " + t + " = call %UnoVal @" + if (name == "value") {
-      produce "uno_project_transparent_value"
+      produce "uno_project_transparent_value(%UnoVal " + baseVal + ", ptr @.str." + util.intToString(n: id) + ")\n"
+    } else if (fieldCacheEligible(name: name) == Yes) {
+      produce "uno_field_cached(%UnoVal " + baseVal + ", ptr @.str." + util.intToString(n: id)
+        + ", i64 " + util.intToString(n: string.utf8ByteLength(of: name))
+        + ", ptr @.fic." + util.intToString(n: id) + ")\n"
     } else {
-      produce "uno_field"
-    } + "(%UnoVal " + baseVal + ", ptr @.str."
-      + util.intToString(n: id) + ")\n"
+      produce "uno_field(%UnoVal " + baseVal + ", ptr @.str." + util.intToString(n: id) + ")\n"
+    }
       + "  call void @uno_arc_release_fast(%UnoVal " + baseVal + ")\n",
   )
   return LlvmER(st: st3, val: t)
+}
+
+/// Labels that get a companion `@.fic.N` slot-hint global next to their
+/// `@.str.N` constant. Emission of the global and its use share this predicate.
+function fieldCacheEligible(name: String): Pred {
+  let blen = string.utf8ByteLength(of: name)
+  return if (blen > 0 && blen <= 64 && blen == string.length(of: name)) { produce Yes } else { produce No }
 }
 
 function emitStringLiteral(value: String, st: =EmitSt): =LlvmER {

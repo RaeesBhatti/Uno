@@ -813,11 +813,11 @@ export type NativeBuildInputs = NativeBuildInputs(
 
 export function nativeBuildInputs(prepared: PreparedNative, profile: NativeProfile): NativeBuildInputs {
   let link = if (prepared.unitCount < 2) {
-    produce clangLinkArgs(llFile: prepared.llFile, externCFile: prepared.externCFile, binFile: prepared.binFile, selectedTarget: prepared.target, profile: profile)
+    produce clangLinkArgs(clang: prepared.toolchain.clang, llFile: prepared.llFile, externCFile: prepared.externCFile, binFile: prepared.binFile, selectedTarget: prepared.target, profile: profile)
   } else {
     produce prependStrings(
-      values: clangCompileUnitArgs(unit: LlvmUnit(directory: prepared.binFile + ".objects", index: 0), selectedTarget: prepared.target, profile: profile),
-      onto: clangObjectLinkArgs(selectedTarget: prepared.target, units: llvmUnitIdentities(directory: prepared.binFile + ".objects", count: prepared.unitCount, index: 0, reversed: []), externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile),
+      values: clangCompileUnitArgs(clang: prepared.toolchain.clang, unit: LlvmUnit(directory: prepared.binFile + ".objects", index: 0), selectedTarget: prepared.target, profile: profile),
+      onto: clangObjectLinkArgs(clang: prepared.toolchain.clang, selectedTarget: prepared.target, units: llvmUnitIdentities(directory: prepared.binFile + ".objects", count: prepared.unitCount, index: 0, reversed: []), externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile),
     )
   }
   return NativeBuildInputs(
@@ -1491,6 +1491,7 @@ export function linkNative(prepared: PreparedNative, profile: NativeProfile): In
       produce runClangLink(
         clang: prepared.toolchain.clang,
         args: clangLinkArgs(
+          clang: prepared.toolchain.clang,
           selectedTarget: prepared.target, llFile: prepared.llFile,
           externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile,
         ),
@@ -2439,9 +2440,46 @@ function linuxFastLinkerArgs(selectedTarget: Target): List<String> {
   }
 }
 
-function clangLinkArgs(llFile: String, externCFile: String, binFile: String, selectedTarget: Target, profile: NativeProfile): List<String> {
+/// Release links use ThinLTO so the linker can inline small runtime and
+/// standard-library helpers across LLVM units and the adapter C. Bitcode must
+/// be read by the lld of the same LLVM installation, so ThinLTO is enabled only
+/// on Linux when the selected clang has a sibling `ld.lld` (which `-fuse-ld=lld`
+/// resolves before PATH); otherwise units stay
+/// ordinary objects. `fast` never uses it. Unit objects are only ever consumed
+/// by the link of the same invocation, and the flag is part of every recorded
+/// link argument list.
+function releaseLtoArgs(clang: String, selectedTarget: Target, profile: NativeProfile): List<String> {
+  return match profile {
+    NativeFast => [],
+    NativeRelease => match linuxFastLinkerArgs(selectedTarget: selectedTarget) {
+      [] => [],
+      _ => match hostFs.presence(file: parentDir(path: clang) + "/ld.lld") {
+        Ok(Present) => ["-flto=thin"],
+        _ => [],
+      },
+    },
+  }
+}
+
+/// Link-side ThinLTO arguments. Uno lowers guaranteed tail calls to
+/// `musttail`; once LTO internalizes a callee, interprocedural signature
+/// rewriting can give it a return type that no longer matches its musttail
+/// caller (LLVM 19: "cannot guarantee tail call due to mismatched return
+/// types"). Symbols therefore stay external, which keeps cross-unit importing
+/// and inlining but leaves every tail-call signature intact.
+function releaseLtoLinkArgs(clang: String, selectedTarget: Target, profile: NativeProfile): List<String> {
+  return match releaseLtoArgs(clang: clang, selectedTarget: selectedTarget, profile: profile) {
+    [] => [],
+    compileArgs => prependStrings(values: compileArgs, onto: ["-Wl,-mllvm,-enable-lto-internalization=false"]),
+  }
+}
+
+function clangLinkArgs(clang: String, llFile: String, externCFile: String, binFile: String, selectedTarget: Target, profile: NativeProfile): List<String> {
   return prependStrings(
-    values: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+    values: prependStrings(
+      values: releaseLtoLinkArgs(clang: clang, selectedTarget: selectedTarget, profile: profile),
+      onto: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+    ),
     onto: [
       nativeOptimizationFlag(profile: profile),
       "-DUNO_OFFSET_LIST_VIEWS=1",
@@ -2464,8 +2502,8 @@ function clangLinkArgs(llFile: String, externCFile: String, binFile: String, sel
   )
 }
 
-function clangCompileUnitArgs(unit: LlvmUnit, selectedTarget: Target, profile: NativeProfile): List<String> {
-  return [
+function clangCompileUnitArgs(clang: String, unit: LlvmUnit, selectedTarget: Target, profile: NativeProfile): List<String> {
+  return prependStrings(values: releaseLtoArgs(clang: clang, selectedTarget: selectedTarget, profile: profile), onto: [
     nativeOptimizationFlag(profile: profile),
     "-ffunction-sections",
     "-fdata-sections",
@@ -2476,7 +2514,7 @@ function clangCompileUnitArgs(unit: LlvmUnit, selectedTarget: Target, profile: N
     "-o",
     llvmUnitObjectFile(unit: unit),
     llvmUnitIrFile(unit: unit),
-  ]
+  ])
 }
 
 function llvmUnitIrFile(unit: LlvmUnit): String {
@@ -2511,6 +2549,7 @@ function prependStrings(values: List<String>, onto: List<String>): List<String> 
 }
 
 function clangObjectLinkArgs(
+  clang: String,
   selectedTarget: Target,
   units: List<LlvmUnit>,
   externCFile: String,
@@ -2519,7 +2558,10 @@ function clangObjectLinkArgs(
 ): List<String> {
   return prependStrings(
     values: prependStrings(
-      values: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+      values: prependStrings(
+        values: releaseLtoLinkArgs(clang: clang, selectedTarget: selectedTarget, profile: profile),
+        onto: linuxFastLinkerArgs(selectedTarget: selectedTarget),
+      ),
       onto: [
         // This link step also compiles the generated POSIX adapter/runtime C
         // with the same profile as the single-unit clang path.
@@ -2815,7 +2857,7 @@ function compileLlvmUnit(job: LlvmCompileJob): LlvmCompileOutcome {
   let irFile = llvmUnitIrFile(unit: job.unit)
   return match llvmCompileCommand(
     clang: job.clang,
-    values: clangCompileUnitArgs(unit: job.unit, selectedTarget: job.target, profile: job.profile),
+    values: clangCompileUnitArgs(clang: job.clang, unit: job.unit, selectedTarget: job.target, profile: job.profile),
   ) {
     Err(LlvmCompileCommandError(message)) => LlvmCompileRejected(
       unitFile: irFile,
@@ -2987,6 +3029,7 @@ function compilePartitionedLlvm(
           let linked = runClangLink(
             clang: clang,
             args: clangObjectLinkArgs(
+              clang: clang,
               selectedTarget: selectedTarget,
               units: units,
               externCFile: externCFile,

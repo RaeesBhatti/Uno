@@ -219,18 +219,18 @@ export function add(left: BigInt, right: BigInt): BigInt {
   if (left.negative == right.negative) {
     return makeCanonical(
       negative: left.negative,
-      limbs: addMag(left: left.limbs, right: right.limbs, carry: 0),
+      limbs: addMagnitudes(left: left.limbs, right: right.limbs),
     )
   }
-  return match compareMag(left: left.limbs, right: right.limbs) {
-    Equal => zero,
-    Greater => makeCanonical(
+  return match compareMagnitudes(left: left.limbs, right: right.limbs) {
+    0 => zero,
+    1 => makeCanonical(
       negative: left.negative,
-      limbs: subMag(left: left.limbs, right: right.limbs, borrow: 0),
+      limbs: subMagnitudes(left: left.limbs, right: right.limbs),
     ),
-    Less => makeCanonical(
+    _ => makeCanonical(
       negative: right.negative,
-      limbs: subMag(left: right.limbs, right: left.limbs, borrow: 0),
+      limbs: subMagnitudes(left: right.limbs, right: left.limbs),
     ),
   }
 }
@@ -246,7 +246,7 @@ export function mul(left: BigInt, right: BigInt): BigInt {
       [] => zero,
       _ => makeCanonical(
         negative: left.negative != right.negative,
-        limbs: mulMag(left: left.limbs, right: right.limbs),
+        limbs: mulMagnitudes(left: left.limbs, right: right.limbs),
       ),
     },
   }
@@ -256,16 +256,19 @@ export function divRem(left: BigInt, right: BigInt): Result<DivRem, ArithError> 
   return match right.limbs {
     [] => Err(DivisionByZero),
     _ => {
-      let res = divRemMag(dividend: left.limbs, divisor: right.limbs)
-      let quotient = makeCanonical(
-        negative: left.negative != right.negative,
-        limbs: res.quotient,
-      )
-      let remainder = makeCanonical(
-        negative: left.negative,
-        limbs: res.remainder,
-      )
-      produce Ok(DivRem(quotient: quotient, remainder: remainder))
+      produce match divRemMagnitudes(dividend: left.limbs, divisor: right.limbs) {
+        [quotientLimbs, remainderLimbs] => Ok(DivRem(
+          quotient: makeCanonical(
+            negative: left.negative != right.negative,
+            limbs: quotientLimbs,
+          ),
+          remainder: makeCanonical(
+            negative: left.negative,
+            limbs: remainderLimbs,
+          ),
+        )),
+        _ => panic("bigint divRemMagnitudes must return [quotient, remainder]"),
+      }
     },
   }
 }
@@ -439,7 +442,11 @@ export function compare(left: BigInt, right: BigInt): Ordering {
   if (!left.negative && right.negative) {
     return Greater
   }
-  let magOrd = compareMag(left: left.limbs, right: right.limbs)
+  let magOrd = match compareMagnitudes(left: left.limbs, right: right.limbs) {
+    0 => Equal,
+    1 => Greater,
+    _ => Less,
+  }
   if (!left.negative) {
     return magOrd
   }
@@ -485,10 +492,56 @@ export function ge(left: BigInt, right: BigInt): Bool {
   }
 }
 
+// --- Magnitude kernels (POSIX: contiguous native implementations) ---
+//
+// Each function below is the complete contract of its POSIX implementation:
+// arguments are magnitudes as stored in a canonical BigInt, results are
+// structurally equal on every target once passed through `makeCanonical`.
+
+function addMagnitudes(left: List<Int>, right: List<Int>): List<Int> {
+  return addMag(left: left, right: right, carry: 0)
+}
+
+function subMagnitudes(left: List<Int>, right: List<Int>): List<Int> {
+  return subMag(left: left, right: right, borrow: 0)
+}
+
+/// -1, 0 or 1 as `left` is below, equal to or above `right`.
+function compareMagnitudes(left: List<Int>, right: List<Int>): Int {
+  return match compareMag(left: left, right: right) {
+    Less => -1,
+    Equal => 0,
+    Greater => 1,
+  }
+}
+
+function trimMagnitude(limbs: List<Int>): List<Int> {
+  return trimTrailingZeros(limbs: limbs)
+}
+
+function mulMagnitudes(left: List<Int>, right: List<Int>): List<Int> {
+  return trimTrailingZeros(limbs: mulMag(left: left, right: right))
+}
+
+/// `[quotient, remainder]`; `divisor` is non-zero.
+function divRemMagnitudes(dividend: List<Int>, divisor: List<Int>): List<List<Int>> {
+  let res = divRemMag(dividend: dividend, divisor: divisor)
+  return [trimTrailingZeros(limbs: res.quotient), trimTrailingZeros(limbs: res.remainder)]
+}
+
+extern "rt:uno/bigint" for posix implements {
+  addMagnitudes as addMagnitudes
+  subMagnitudes as subMagnitudes
+  compareMagnitudes as compareMagnitudes
+  trimMagnitude as trimMagnitude
+  mulMagnitudes as mulMagnitudes
+  divRemMagnitudes as divRemMagnitudes
+}
+
 // --- Core magnitude helpers (base 2^24, LSB-first) ---
 
 function makeCanonical(negative: Bool, limbs: List<Int>): BigInt {
-  let trimmed = trimTrailingZeros(limbs: limbs)
+  let trimmed = trimMagnitude(limbs: limbs)
   return match trimmed {
     [] => zero,
     _ => BigInt(negative: negative, limbs: trimmed),
