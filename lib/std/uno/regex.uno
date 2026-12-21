@@ -5,12 +5,13 @@
 // regexp their worst case is O(matches × text × program).
 //
 // The VM runs over the UTF-8 bytes with an ASCII fast path. Before running
-// it, a search checks that every literal the pattern requires occurs in the
-// rest of the text, and while no thread is alive it skips to the next byte
-// where a match can start (literal prefix via `bytes.indexOf`, otherwise
-// per-position byte tables for the pattern's leading classes). A lone thread
-// in a chain of consuming instructions steps without the epsilon closure,
-// and a trailing greedy single-class loop (`[^\n]+`) is skipped in one scan.
+// it, a search checks that the longest literals the pattern requires (up to
+// `maxRequired` of them) occur in the rest of the text, and while no thread
+// is alive it skips to the next byte where a match can start (literal prefix
+// via `bytes.indexOf`, otherwise per-position byte tables for the pattern's
+// leading classes). A lone thread in a chain of consuming instructions steps
+// without the epsilon closure, and a trailing greedy single-class loop
+// (`[^\n]+`) is skipped in one scan.
 //
 // Syntax (positions and lengths count code points):
 // - literals; `.` (any code point except "\n"); `^` / `$` (start / end of text)
@@ -117,7 +118,6 @@ type Processed = Processed(seen: Seen, ready: Ready, matched: Option<Captures>)
 type Code = Code(insts: List<Inst>, pc: Int)
 
 let maxRepeat = 1000
-let byteOrderMark = bytes.fromUtf8(of: "\u{feff}")
 let maxProgram = 20000
 let maxDepth = 200
 // Visited sets of programs up to this size are `SeenBits` masks, which stay
@@ -369,13 +369,27 @@ function newest(caps: Captures, slot: Int): Captures {
 // scalars are restored explicitly; matched text must round-trip exactly.
 function textOf(encoded: Bytes): String {
   let length = bytes.length(of: encoded)
-  if (length >= 3 && bytes.slice(of: encoded, from: 0, to: 3) == byteOrderMark) {
-    return "\u{feff}" + textOf(encoded: bytes.slice(of: encoded, from: 3, to: length))
-  }
-  return match bytes.toUtf8(of: encoded) {
+  let marks = leadingMarks(encoded: encoded, at: 0, length: length)
+  let rest = if (marks == 0) { produce encoded } else { produce bytes.slice(of: encoded, from: times(left: marks, right: 3), to: length) }
+  let text = match bytes.toUtf8(of: rest) {
     Some(value) => value,
     None => panic("regex UTF-8 boundary invariant"),
   }
+  if (marks == 0) {
+    return text
+  }
+  return match string.repeat(of: "\u{feff}", count: marks) {
+    Ok(prefix) => prefix + text,
+    Err(_) => panic("regex UTF-8 boundary invariant"),
+  }
+}
+
+// Number of consecutive UTF-8 byte order marks (EF BB BF) from byte `at`.
+function leadingMarks(encoded: Bytes, at: Int, length: Int): Int {
+  if (plus(left: at, right: 3) > length || byteAt(encoded: encoded, at: at) != 239 || byteAt(encoded: encoded, at: plus(left: at, right: 1)) != 187 || byteAt(encoded: encoded, at: plus(left: at, right: 2)) != 191) {
+    return quotient(of: at, by: 3)
+  }
+  return leadingMarks(encoded: encoded, at: plus(left: at, right: 3), length: length)
 }
 
 // Whether a search records captures (`find` and friends) or only needs to
@@ -402,6 +416,7 @@ function search(regex: Regex, encoded: Bytes, from: Int, tracking: Tracking): Op
     seen: Unseen,
     matched: None,
     tracking: tracking,
+    phase: Dispatching,
   )
 }
 
@@ -417,7 +432,10 @@ function anyMissing(literals: List<Bytes>, encoded: Bytes, from: Int): Acceptanc
 }
 
 // `carried` holds the threads for byte `at` in reverse priority order, with
-// `seen` their visited set.
+// `seen` their visited set. `Dispatching` picks the next move (a fast path,
+// a skip to the next possible start, or a VM step); `Stepping` runs one VM
+// step at `at`. The function only calls itself in tail position, so the web
+// backend turns the whole search into one loop.
 function run(
   code: Bytes,
   divisor: Int,
@@ -429,67 +447,133 @@ function run(
   seen: Seen,
   matched: Option<Captures>,
   tracking: Tracking,
+  phase: Phase,
 ): Option<Captures> {
-  return match carried {
-    // The highest-priority thread loops greedily on one class and every
-    // other path is already accepting, as in a trailing `[^\n]+`: skip the
-    // whole run of class members at once.
-    ReadyAt(pc: accept, caps: _, rest: ReadyAt(pc: loop, caps: loopCaps, rest: NoReady)) if tailLoop(code: code, accept: accept, loop: loop) >= 0 => {
-      let end = skipLoop(code: code, at: times(left: loop, right: 7), encoded: encoded, length: length, position: at)
-      produce if (end == at) {
-        produce runAt(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: at, carried: carried, seen: seen, matched: matched, tracking: tracking)
+  return match phase {
+    Stepping => {
+      let atEnd = at >= length
+      let lead = if (atEnd) {
+        produce -1
       } else {
-        let added = addThreads(
-          code: code,
-          divisor: divisor,
-          work: WorkAt(pc: tailLoop(code: code, accept: accept, loop: loop), caps: loopCaps, rest: NoWork),
-          byte: end,
-          atEnd: end >= length,
-          seen: Unseen,
-          ready: NoReady,
-          tracking: tracking,
-        )
-        produce runAt(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: end, carried: added.ready, seen: added.seen, matched: matched, tracking: tracking)
-      }
-    },
-    // A lone thread inside a chain of consuming instructions (such as a
-    // literal or `[0-9]{4}`) with no new thread due here steps directly.
-    ReadyAt(pc, caps, rest: NoReady) if loneChain(code: code, pc: pc, accelerator: accelerator, encoded: encoded, length: length, at: at, matched: matched) == Consumes => {
-      let lead = match bytes.readU8(of: encoded, at: at) {
-        Ok(value) => value,
-        Err(_) => panic("regex UTF-8 boundary invariant"),
-      }
-      let width = leadWidth(lead: lead)
-      let input = if (lead < 128) { produce lead } else { produce scalarAt(encoded: encoded, at: at, lead: lead, width: width) }
-      let instAt = times(left: pc, right: 7)
-      let op = match bytes.readU8(of: code, at: instAt) {
-        Ok(value) => value,
-        Err(_) => panic("regex program counter invariant"),
-      }
-      let next = plus(left: at, right: width)
-      produce match consumes(code: code, at: instAt, op: op, input: input) {
-        Consumes => {
-          let following = chainNext(code: code, pc: pc)
-          produce run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: next, carried: ReadyAt(pc: following, caps: caps, rest: NoReady), seen: markSeen(seen: Unseen, pc: following, divisor: divisor), matched: matched, tracking: tracking)
-        },
-        Refuses => run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: next, carried: NoReady, seen: Unseen, matched: matched, tracking: tracking),
-      }
-    },
-    ReadyAt(pc: _, caps: _, rest: _) => runAt(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: at, carried: carried, seen: seen, matched: matched, tracking: tracking),
-    NoReady => match matched {
-      Some(caps) => Some(caps),
-      // No thread is alive: jump to the next byte where a match can start.
-      None => {
-        let start = nextStart(accelerator: accelerator, encoded: encoded, length: length, at: at)
-        produce if (start < 0) {
-          produce None
-        } else {
-          produce runAt(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: start, carried: NoReady, seen: Unseen, matched: None, tracking: tracking)
+        produce match bytes.readU8(of: encoded, at: at) {
+          Ok(value) => value,
+          Err(_) => panic("regex UTF-8 boundary invariant"),
         }
+      }
+      // Until a match is found, a new lowest-priority thread starts here
+      // when a match can start with this byte.
+      let current = reverseReady(ready: match matched {
+        None => match startsHere(starts: accelerator.starts, encoded: encoded, length: length, at: at) {
+          Consumes => addThreads(
+            code: code,
+            divisor: divisor,
+            work: WorkAt(pc: 0, caps: Unsaved, rest: NoWork),
+            byte: at,
+            atEnd: atEnd,
+            seen: seen,
+            ready: carried,
+            tracking: tracking,
+          ).ready,
+          Refuses => carried,
+        },
+        Some(_) => carried,
+      }, reversed: NoReady)
+      produce if (atEnd) {
+        produce match step(code: code, divisor: divisor, ready: current, input: -1, byte: at, atEnd: true, seen: Unseen, added: NoReady, tracking: tracking).matched {
+          Some(caps) => Some(caps),
+          None => matched,
+        }
+      } else {
+        produce match current {
+          ReadyAt(pc: _, caps: _, rest: _) => {
+            let width = leadWidth(lead: lead)
+            let input = if (lead < 128) { produce lead } else { produce scalarAt(encoded: encoded, at: at, lead: lead, width: width) }
+            let next = plus(left: at, right: width)
+            let processed = step(code: code, divisor: divisor, ready: current, input: input, byte: next, atEnd: next >= length, seen: Unseen, added: NoReady, tracking: tracking)
+            let found = match processed.matched {
+              Some(caps) => Some(caps),
+              None => matched,
+            }
+            produce match tracking {
+              // Any accepting thread answers `isMatch`.
+              Untracked if option.toBool(of: found) => found,
+              _ => run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: next, carried: processed.ready, seen: processed.seen, matched: found, tracking: tracking, phase: Dispatching),
+            }
+          },
+          // No thread survives here (e.g. a failed `$`); try the next position.
+          NoReady => match matched {
+            Some(caps) => Some(caps),
+            None => run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: plus(left: at, right: leadWidth(lead: lead)), carried: NoReady, seen: Unseen, matched: None, tracking: tracking, phase: Dispatching),
+          },
+        }
+      }
+    },
+    Dispatching => match carried {
+      // The highest-priority thread loops greedily on one class and every
+      // other path is already accepting, as in a trailing `[^\n]+`: skip the
+      // whole run of class members at once.
+      ReadyAt(pc: accept, caps: _, rest: ReadyAt(pc: loop, caps: loopCaps, rest: NoReady)) if tailLoop(code: code, accept: accept, loop: loop) >= 0 => {
+        let end = skipLoop(code: code, at: times(left: loop, right: 7), encoded: encoded, length: length, position: at)
+        produce if (end == at) {
+          produce run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: at, carried: carried, seen: seen, matched: matched, tracking: tracking, phase: Stepping)
+        } else {
+          let added = addThreads(
+            code: code,
+            divisor: divisor,
+            work: WorkAt(pc: tailLoop(code: code, accept: accept, loop: loop), caps: loopCaps, rest: NoWork),
+            byte: end,
+            atEnd: end >= length,
+            seen: Unseen,
+            ready: NoReady,
+            tracking: tracking,
+          )
+          produce run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: end, carried: added.ready, seen: added.seen, matched: matched, tracking: tracking, phase: Stepping)
+        }
+      },
+      // A lone thread inside a chain of consuming instructions (such as a
+      // literal or `[0-9]{4}`) with no new thread due here steps directly.
+      ReadyAt(pc, caps, rest: NoReady) if loneChain(code: code, pc: pc, accelerator: accelerator, encoded: encoded, length: length, at: at, matched: matched) == Consumes => {
+        let lead = match bytes.readU8(of: encoded, at: at) {
+          Ok(value) => value,
+          Err(_) => panic("regex UTF-8 boundary invariant"),
+        }
+        let width = leadWidth(lead: lead)
+        let input = if (lead < 128) { produce lead } else { produce scalarAt(encoded: encoded, at: at, lead: lead, width: width) }
+        let instAt = times(left: pc, right: 7)
+        let op = match bytes.readU8(of: code, at: instAt) {
+          Ok(value) => value,
+          Err(_) => panic("regex program counter invariant"),
+        }
+        let next = plus(left: at, right: width)
+        let following = match consumes(code: code, at: instAt, op: op, input: input) {
+          Consumes => chainNext(code: code, pc: pc),
+          Refuses => -1,
+        }
+        produce if (following >= 0) {
+          produce run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: next, carried: ReadyAt(pc: following, caps: caps, rest: NoReady), seen: markSeen(seen: Unseen, pc: following, divisor: divisor), matched: matched, tracking: tracking, phase: Dispatching)
+        } else {
+          produce run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: next, carried: NoReady, seen: Unseen, matched: matched, tracking: tracking, phase: Dispatching)
+        }
+      },
+      ReadyAt(pc: _, caps: _, rest: _) => run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: at, carried: carried, seen: seen, matched: matched, tracking: tracking, phase: Stepping),
+      NoReady => match matched {
+        Some(caps) => Some(caps),
+        // No thread is alive: jump to the next byte where a match can start.
+        None => {
+          let start = nextStart(accelerator: accelerator, encoded: encoded, length: length, at: at)
+          produce if (start < 0) {
+            produce None
+          } else {
+            produce run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: start, carried: NoReady, seen: Unseen, matched: None, tracking: tracking, phase: Stepping)
+          }
+        },
       },
     },
   }
 }
+
+// What `run` does next at its position.
+type Phase = | Dispatching | Stepping
 
 // `Consumes` when the lone thread at `pc` can step along a consuming chain
 // at byte `at`: no new thread starts there and the text continues.
@@ -594,74 +678,6 @@ function opAt(code: Bytes, pc: Int): Int {
   }
 }
 
-function runAt(
-  code: Bytes,
-  divisor: Int,
-  accelerator: Accelerator,
-  encoded: Bytes,
-  length: Int,
-  at: Int,
-  carried: Ready,
-  seen: Seen,
-  matched: Option<Captures>,
-  tracking: Tracking,
-): Option<Captures> {
-  let atEnd = at >= length
-  let lead = if (atEnd) {
-    produce -1
-  } else {
-    produce match bytes.readU8(of: encoded, at: at) {
-      Ok(value) => value,
-      Err(_) => panic("regex UTF-8 boundary invariant"),
-    }
-  }
-  // Until a match is found, a new lowest-priority thread starts here when
-  // a match can start with this byte.
-  let current = reverseReady(ready: match matched {
-    None => match startsHere(starts: accelerator.starts, encoded: encoded, length: length, at: at) {
-      Consumes => addThreads(
-        code: code,
-        divisor: divisor,
-        work: WorkAt(pc: 0, caps: Unsaved, rest: NoWork),
-        byte: at,
-        atEnd: atEnd,
-        seen: seen,
-        ready: carried,
-        tracking: tracking,
-      ).ready,
-      Refuses => carried,
-    },
-    Some(_) => carried,
-  }, reversed: NoReady)
-  if (atEnd) {
-    return match step(code: code, divisor: divisor, ready: current, input: -1, byte: at, atEnd: true, seen: Unseen, added: NoReady, tracking: tracking).matched {
-      Some(caps) => Some(caps),
-      None => matched,
-    }
-  }
-  return match current {
-    ReadyAt(pc: _, caps: _, rest: _) => {
-      let width = leadWidth(lead: lead)
-      let input = if (lead < 128) { produce lead } else { produce scalarAt(encoded: encoded, at: at, lead: lead, width: width) }
-      let next = plus(left: at, right: width)
-      let processed = step(code: code, divisor: divisor, ready: current, input: input, byte: next, atEnd: next >= length, seen: Unseen, added: NoReady, tracking: tracking)
-      let found = match processed.matched {
-        Some(caps) => Some(caps),
-        None => matched,
-      }
-      produce match tracking {
-        // Any accepting thread answers `isMatch`.
-        Untracked if option.toBool(of: found) => found,
-        _ => run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: next, carried: processed.ready, seen: processed.seen, matched: found, tracking: tracking),
-      }
-    },
-    // No thread survives here (e.g. a failed `$`); try the next position.
-    NoReady => match matched {
-      Some(caps) => Some(caps),
-      None => run(code: code, divisor: divisor, accelerator: accelerator, encoded: encoded, length: length, at: plus(left: at, right: leadWidth(lead: lead)), carried: NoReady, seen: Unseen, matched: None, tracking: tracking),
-    },
-  }
-}
 
 // The first byte offset at or after `at` where a match can start, or -1.
 function nextStart(accelerator: Accelerator, encoded: Bytes, length: Int, at: Int): Int {
@@ -1036,40 +1052,42 @@ function seenDivisor(count: Int, divisor: Int): Int {
 function flatten(insts: List<Inst>, count: Int): Bytes {
   let built = list.fold(
     over: insts,
-    from: Flat(code: [], classes: [], classAt: times(left: count, right: 7), last: NoRanges, lastAt: 0),
-    with: (flat: Flat, inst: Inst) => match inst.ranges {
-      NoRanges => Flat(
+    from: Flat(code: [], classes: [], classAt: times(left: count, right: 7), last: None, lastAt: 0),
+    with: (flat: Flat, inst: Inst) => if (inst.op != opSet) {
+      produce Flat(
         code: prependOperand(value: inst.b, onto: prependOperand(value: inst.a, onto: list.prepend(item: inst.op, onto: flat.code))),
         classes: flat.classes,
         classAt: flat.classAt,
         last: flat.last,
         lastAt: flat.lastAt,
-      ),
-      RangeCons(low: _, high: _, rest: _) if inst.ranges == flat.last => Flat(
+      )
+    } else if (sameClass(last: flat.last, ranges: inst.ranges) == Consumes) {
+      produce Flat(
         code: prependOperand(value: inst.b, onto: prependOperand(value: flat.lastAt, onto: list.prepend(item: inst.op, onto: flat.code))),
         classes: flat.classes,
         classAt: flat.classAt,
         last: flat.last,
         lastAt: flat.lastAt,
-      ),
-      RangeCons(low: _, high: _, rest: _) => {
-        let ranges = list.reverse(of: rangeList(ranges: inst.ranges, reversed: []))
-        let rangeCount = match list.length(of: ranges) {
-          Ok(value) => value,
-          Err(_) => panic("regex class size invariant"),
-        }
-        produce Flat(
-          code: prependOperand(value: inst.b, onto: prependOperand(value: flat.classAt, onto: list.prepend(item: inst.op, onto: flat.code))),
-          classes: list.fold(
-            over: ranges,
-            from: asciiMap(ranges: ranges, value: 0, reversed: prependOperand(value: rangeCount, onto: flat.classes)),
-            with: (classes: List<Int>, range: CodeRange) => prependOperand(value: range.high, onto: prependOperand(value: range.low, onto: classes)),
-          ),
-          classAt: plus(left: flat.classAt, right: plus(left: 131, right: times(left: rangeCount, right: 6))),
-          last: inst.ranges,
-          lastAt: flat.classAt,
-        )
-      },
+      )
+    } else {
+      // An empty class (e.g. `[^\d\D]`) still gets a record: count 0 and an
+      // all-zero ASCII map.
+      let ranges = list.reverse(of: rangeList(ranges: inst.ranges, reversed: []))
+      let rangeCount = match list.length(of: ranges) {
+        Ok(value) => value,
+        Err(_) => panic("regex class size invariant"),
+      }
+      produce Flat(
+        code: prependOperand(value: inst.b, onto: prependOperand(value: flat.classAt, onto: list.prepend(item: inst.op, onto: flat.code))),
+        classes: list.fold(
+          over: ranges,
+          from: asciiMap(ranges: ranges, value: 0, reversed: prependOperand(value: rangeCount, onto: flat.classes)),
+          with: (classes: List<Int>, range: CodeRange) => prependOperand(value: range.high, onto: prependOperand(value: range.low, onto: classes)),
+        ),
+        classAt: plus(left: flat.classAt, right: plus(left: 131, right: times(left: rangeCount, right: 6))),
+        last: Some(inst.ranges),
+        lastAt: flat.classAt,
+      )
     },
   )
   return bytes.fromIntList(of: list.reverse(of: list.fold(
@@ -1081,7 +1099,33 @@ function flatten(insts: List<Inst>, count: Int): Bytes {
 
 // Reversed code and class bytes while flattening, with the most recent class
 // and its offset.
-type Flat = Flat(code: List<Int>, classes: List<Int>, classAt: Int, last: Ranges, lastAt: Int)
+type Flat = Flat(code: List<Int>, classes: List<Int>, classAt: Int, last: Option<Ranges>, lastAt: Int)
+
+// `Consumes` when `ranges` equals the most recent class `last`.
+function sameClass(last: Option<Ranges>, ranges: Ranges): Acceptance {
+  return match last {
+    Some(previous) => rangesEqual(left: previous, right: ranges),
+    None => Refuses,
+  }
+}
+
+// Structural equality of two range chains, compared iteratively.
+function rangesEqual(left: Ranges, right: Ranges): Acceptance {
+  return match left {
+    NoRanges => match right {
+      NoRanges => Consumes,
+      RangeCons(low: _, high: _, rest: _) => Refuses,
+    },
+    RangeCons(low, high, rest) => match right {
+      RangeCons(low: otherLow, high: otherHigh, rest: otherRest) => if (low == otherLow && high == otherHigh) {
+        produce rangesEqual(left: rest, right: otherRest)
+      } else {
+        produce Refuses
+      },
+      NoRanges => Refuses,
+    },
+  }
+}
 
 // Membership of the code points `value`..127 in the sorted, disjoint
 // `ranges`, prepended in order.
@@ -1131,9 +1175,10 @@ type Prefix = Prefix(reversed: List<Int>, completion: Completion)
 let maxRequired = 3
 let maxStartChecks = 16
 
-// Code-point classes (reversed) that the first code points of every match
-// of a node belong to, and whether they cover the node's entire match.
-type Lead = Lead(reversed: List<List<CodeRange>>, completion: Completion)
+// Code-point classes that the first code points of every match of a node
+// belong to (at most `maxStartChecks` of them, `count` in all), and whether
+// they cover the node's entire match.
+type Lead = Lead(classes: List<List<CodeRange>>, count: Int, completion: Completion)
 
 function analyze(node: Node): Accelerator {
   let first = firstOf(node: node)
@@ -1142,7 +1187,7 @@ function analyze(node: Node): Accelerator {
     NotNullable => Accelerator(
       required: list.map(over: longestRuns(runs: requiredRuns(node: node)), transform: (run) => utf8Of(scalars: run)),
       prefix: utf8Of(scalars: list.reverse(of: prefixOf(node: node).reversed)),
-      starts: startChecks(classes: match takeClasses(classes: list.reverse(of: leadOf(node: node).reversed), count: maxStartChecks, reversed: []) {
+      starts: startChecks(classes: match leadOf(node: node).classes {
         [] => [first.ranges],
         classes => classes,
       }),
@@ -1210,45 +1255,60 @@ function takeClasses(classes: List<List<CodeRange>>, count: Int, reversed: List<
 
 function leadOf(node: Node): Lead {
   return match node {
-    Empty | TextStart => Lead(reversed: [], completion: Whole),
-    Char(value) => Lead(reversed: [[CodeRange(low: value, high: value)]], completion: Whole),
-    AnyButNewline => Lead(reversed: [[CodeRange(low: 0, high: 9), CodeRange(low: 11, high: 1114111)]], completion: Whole),
-    Set(ranges, count: _) => Lead(reversed: [rangeList(ranges: ranges, reversed: [])], completion: Whole),
-    Concat(items) => leadOfSequence(items: items, reversed: []),
+    Empty | TextStart => Lead(classes: [], count: 0, completion: Whole),
+    Char(value) => Lead(classes: [[CodeRange(low: value, high: value)]], count: 1, completion: Whole),
+    AnyButNewline => Lead(classes: [[CodeRange(low: 0, high: 9), CodeRange(low: 11, high: 1114111)]], count: 1, completion: Whole),
+    Set(ranges, count: _) => Lead(classes: [rangeList(ranges: ranges, reversed: [])], count: 1, completion: Whole),
+    Concat(items) => leadOfSequence(items: items, lead: Lead(classes: [], count: 0, completion: Whole)),
     Group(index: _, node: inner) => leadOf(node: inner),
-    Repeat(node: inner, min, max, greed: _) => {
+    // `x{0}` matches only "" and its body is never looked at.
+    Repeat(node: _, min: _, max: Some(0), greed: _) => Lead(classes: [], count: 0, completion: Whole),
+    Repeat(node: inner, min, max, greed: _) => if (min == 0) {
+      produce Lead(classes: [], count: 0, completion: Partial)
+    } else {
       let single = leadOf(node: inner)
       produce match single.completion {
-        Partial => if (min > 0) { produce single } else { produce Lead(reversed: [], completion: Partial) },
-        Whole => leadCopies(single: single.reversed, count: if (min > maxStartChecks) { produce maxStartChecks } else { produce min }, reversed: [], completion: if (max == Some(min) && min <= maxStartChecks) { produce Whole } else { produce Partial }),
+        Partial => single,
+        Whole => {
+          let copies = leadCopies(single: single, remaining: min, lead: Lead(classes: [], count: 0, completion: Whole))
+          produce if (max == Some(min)) { produce copies } else { produce Lead(classes: copies.classes, count: copies.count, completion: Partial) }
+        },
       }
     },
-    _ => Lead(reversed: [], completion: Partial),
+    _ => Lead(classes: [], count: 0, completion: Partial),
   }
 }
 
-function leadCopies(single: List<List<CodeRange>>, count: Int, reversed: List<List<CodeRange>>, completion: Completion): Lead {
-  if (count <= 0) {
-    return Lead(reversed: reversed, completion: completion)
+// `lead` followed by `remaining` copies of the whole-match lead `single`,
+// stopping once the class cap cuts it short.
+function leadCopies(single: Lead, remaining: Int, lead: Lead): Lead {
+  return match lead.completion {
+    Whole if remaining > 0 => leadCopies(single: single, remaining: minus(left: remaining, right: 1), lead: joinLead(front: lead, back: single)),
+    _ => lead,
   }
-  return leadCopies(single: single, count: minus(left: count, right: 1), reversed: prependClasses(reversed: single, onto: reversed), completion: completion)
 }
 
-// Appends the classes of reversed list `reversed` after those of `onto`
-// (both reversed).
-function prependClasses(reversed: List<List<CodeRange>>, onto: List<List<CodeRange>>): List<List<CodeRange>> {
-  return list.fold(over: list.reverse(of: reversed), from: onto, with: (all: List<List<CodeRange>>, ranges: List<CodeRange>) => list.prepend(item: ranges, onto: all))
+// Whole-match lead `front` followed by `back`, keeping at most
+// `maxStartChecks` classes; dropping any of `back`'s makes it Partial.
+function joinLead(front: Lead, back: Lead): Lead {
+  let room = minus(left: maxStartChecks, right: front.count)
+  let taken = takeClasses(classes: back.classes, count: room, reversed: [])
+  let takenCount = if (back.count > room) { produce room } else { produce back.count }
+  return Lead(
+    classes: list.fold(over: list.reverse(of: front.classes), from: taken, with: (all: List<List<CodeRange>>, ranges: List<CodeRange>) => list.prepend(item: ranges, onto: all)),
+    count: plus(left: front.count, right: takenCount),
+    completion: if (back.count > room) { produce Partial } else { produce back.completion },
+  )
 }
 
-function leadOfSequence(items: List<Node>, reversed: List<List<CodeRange>>): Lead {
+function leadOfSequence(items: List<Node>, lead: Lead): Lead {
   return match items {
-    [] => Lead(reversed: reversed, completion: Whole),
+    [] => lead,
     [item, ...rest] => {
-      let next = leadOf(node: item)
-      let joined = prependClasses(reversed: next.reversed, onto: reversed)
-      produce match next.completion {
-        Whole => leadOfSequence(items: rest, reversed: joined),
-        Partial => Lead(reversed: joined, completion: Partial),
+      let joined = joinLead(front: lead, back: leadOf(node: item))
+      produce match joined.completion {
+        Whole => leadOfSequence(items: rest, lead: joined),
+        Partial => joined,
       }
     },
   }

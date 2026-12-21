@@ -8,9 +8,13 @@
 // mappings come from this Node's Unicode 17.0 String.prototype.normalize and
 // toUpperCase. Every table is cross-checked against Node over all scalars.
 //
-// Tables are packed into ASCII string literals (4 base64 digits = 24 bits per
-// field, fixed-width records sorted for binary search) so `uno check` parses
-// one literal per table instead of thousands of branches.
+// Tables are fixed-width base-93 digit strings (printable ASCII except '"'
+// and '\\'), one string literal per table, so `uno check` parses a handful
+// of literals instead of thousands of branches and lookups read digits at
+// fixed offsets. Per-scalar data uses two-stage tables (block numbers, then
+// distinct blocks): normalization properties (combining-class ranks 1..55
+// for non-starters, starter codes 0 and 89..92), detail-record indexes for
+// decompositions and composition groups, and uppercase delta classes.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
@@ -134,8 +138,8 @@ console.log(`Reference NFD/NFC agree with Node for ${checked} scalars and ${comp
 
 const decompositions = [...decomposition].sort((a, b) => a[0] - b[0]).map(([cp, [first, second = 0]]) => [cp, first, second]);
 
-// Normalization property byte per scalar. A non-starter stores its
-// Canonical_Combining_Class (1..240); a starter stores one of four codes.
+// Normalization property per scalar. A non-starter stores the rank of its
+// Canonical_Combining_Class (1..55); a starter stores one of five codes.
 // "Boundary" means the scalar's full decomposition starts with a starter that
 // is never the second scalar of a composition, so nothing before it can
 // combine with it or reorder across it.

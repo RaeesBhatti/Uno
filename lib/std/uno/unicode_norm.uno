@@ -270,16 +270,28 @@ function encodeScalar(scalar: Int, onto: List<Int>): List<Int> {
 // scalars are restored explicitly.
 function textOf(encoded: Bytes): String {
   let length = bytes.length(of: encoded)
-  if (length >= 3 && bytes.slice(of: encoded, from: 0, to: 3) == byteOrderMark) {
-    return "\u{feff}" + textOf(encoded: bytes.slice(of: encoded, from: 3, to: length))
-  }
-  return match bytes.toUtf8(of: encoded) {
+  let marks = leadingMarks(encoded: encoded, at: 0, length: length)
+  let rest = if (marks == 0) { produce encoded } else { produce bytes.slice(of: encoded, from: times(left: marks, right: 3), to: length) }
+  let text = match bytes.toUtf8(of: rest) {
     Some(value) => value,
     None => panic("normalization UTF-8 output invariant"),
   }
+  if (marks == 0) {
+    return text
+  }
+  return match string.repeat(of: "\u{feff}", count: marks) {
+    Ok(prefix) => prefix + text,
+    Err(_) => panic("normalization UTF-8 output invariant"),
+  }
 }
 
-let byteOrderMark = bytes.fromUtf8(of: "\u{feff}")
+// Number of consecutive UTF-8 byte order marks (EF BB BF) from byte `at`.
+function leadingMarks(encoded: Bytes, at: Int, length: Int): Int {
+  if (plus(left: at, right: 3) > length || byteAt(encoded: encoded, at: at) != 239 || byteAt(encoded: encoded, at: plus(left: at, right: 1)) != 187 || byteAt(encoded: encoded, at: plus(left: at, right: 2)) != 191) {
+    return quotient(of: at, by: 3)
+  }
+  return leadingMarks(encoded: encoded, at: plus(left: at, right: 3), length: length)
+}
 
 function decompose(scalar: Int, onto: List<Int>): List<Int> {
   if (scalar < 192) {
