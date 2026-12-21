@@ -288,12 +288,10 @@ function allCaps(regex: Regex, encoded: Bytes, length: Int, from: Int, reversed:
   }
 }
 
-// Byte offset of the code point after the one starting at byte `at`.
 function nextBoundary(encoded: Bytes, at: Int): Int {
   return plus(left: at, right: leadWidth(lead: byteAt(encoded: encoded, at: at)))
 }
 
-// Converts byte offsets, visited in increasing order, to code-point offsets.
 type Locator = Locator(byte: Int, cp: Int, text: TextKind)
 
 type TextKind = | AsciiText | Utf8Text
@@ -306,8 +304,6 @@ function textKind(of: String): TextKind {
   return if (string.length(of: of) == string.utf8ByteLength(of: of)) { produce AsciiText } else { produce Utf8Text }
 }
 
-// Code-point offset of byte offset `byte` (a boundary at or after the
-// locator's), counted natively over the bytes in between.
 function locate(locator: Locator, encoded: Bytes, byte: Int): Locator {
   return match locator.text {
     AsciiText => Locator(byte: byte, cp: byte, text: AsciiText),
@@ -350,7 +346,6 @@ function groupTexts(caps: Captures, encoded: Bytes, group: Int, texts: List<Opti
   return groupTexts(caps: caps, encoded: encoded, group: minus(left: group, right: 1), texts: list.prepend(item: text, onto: texts))
 }
 
-// Byte offset recorded for `slot`.
 function position(caps: Captures, slot: Int): Int {
   return match newest(caps: caps, slot: slot) {
     Saved(slot: _, byte, earlier: _) => byte,
@@ -384,7 +379,6 @@ function textOf(encoded: Bytes): String {
   }
 }
 
-// Number of consecutive UTF-8 byte order marks (EF BB BF) from byte `at`.
 function leadingMarks(encoded: Bytes, at: Int, length: Int): Int {
   if (plus(left: at, right: 3) > length || byteAt(encoded: encoded, at: at) != 239 || byteAt(encoded: encoded, at: plus(left: at, right: 1)) != 187 || byteAt(encoded: encoded, at: plus(left: at, right: 2)) != 191) {
     return quotient(of: at, by: 3)
@@ -392,16 +386,12 @@ function leadingMarks(encoded: Bytes, at: Int, length: Int): Int {
   return leadingMarks(encoded: encoded, at: plus(left: at, right: 3), length: length)
 }
 
-// Whether a search records captures (`find` and friends) or only needs to
-// know that some match exists (`isMatch`).
 type Tracking = | Tracked | Untracked
 
-// Leftmost-first search for a match starting at or after byte `from`.
+// Leftmost-first search starting at byte `from`.
 function search(regex: Regex, encoded: Bytes, from: Int, tracking: Tracking): Option<Captures> {
   let length = bytes.length(of: encoded)
   let accelerator = regex.accelerator
-  // A match contains every required literal, so a missing one rules out
-  // every match from here on.
   if (anyMissing(literals: accelerator.required, encoded: encoded, from: from) == Consumes) {
     return None
   }
@@ -572,11 +562,8 @@ function run(
   }
 }
 
-// What `run` does next at its position.
 type Phase = | Dispatching | Stepping
 
-// `Consumes` when the lone thread at `pc` can step along a consuming chain
-// at byte `at`: no new thread starts there and the text continues.
 function loneChain(code: Bytes, pc: Int, accelerator: Accelerator, encoded: Bytes, length: Int, at: Int, matched: Option<Captures>): Acceptance {
   if (at >= length || chainNext(code: code, pc: pc) < 0) {
     return Refuses
@@ -882,7 +869,6 @@ function inRanges(code: Bytes, at: Int, end: Int, value: Int): Acceptance {
   }
 }
 
-// Three-byte big-endian operand at byte `at` of `code`.
 function operand(code: Bytes, at: Int): Int {
   let high = match bytes.readU8(of: code, at: at) {
     Ok(value) => value,
@@ -1004,7 +990,6 @@ function markSeen(seen: Seen, pc: Int, divisor: Int): Seen {
   }
 }
 
-// 2^pc for pc below `maxBitsProgram`.
 function bitOf(pc: Int): Int {
   let low = match remainder(of: pc, by: 8) {
     0 => 1,
@@ -1097,11 +1082,8 @@ function flatten(insts: List<Inst>, count: Int): Bytes {
   )))
 }
 
-// Reversed code and class bytes while flattening, with the most recent class
-// and its offset.
 type Flat = Flat(code: List<Int>, classes: List<Int>, classAt: Int, last: Option<Ranges>, lastAt: Int)
 
-// `Consumes` when `ranges` equals the most recent class `last`.
 function sameClass(last: Option<Ranges>, ranges: Ranges): Acceptance {
   return match last {
     Some(previous) => rangesEqual(left: previous, right: ranges),
@@ -1109,7 +1091,6 @@ function sameClass(last: Option<Ranges>, ranges: Ranges): Acceptance {
   }
 }
 
-// Structural equality of two range chains, compared iteratively.
 function rangesEqual(left: Ranges, right: Ranges): Acceptance {
   return match left {
     NoRanges => match right {
@@ -1127,8 +1108,6 @@ function rangesEqual(left: Ranges, right: Ranges): Acceptance {
   }
 }
 
-// Membership of the code points `value`..127 in the sorted, disjoint
-// `ranges`, prepended in order.
 function asciiMap(ranges: List<CodeRange>, value: Int, reversed: List<Int>): List<Int> {
   if (value > 127) {
     return reversed
@@ -1140,7 +1119,6 @@ function asciiMap(ranges: List<CodeRange>, value: Int, reversed: List<Int>): Lis
   }
 }
 
-// The three big-endian bytes of `value`, prepended in reverse order.
 function prependOperand(value: Int, onto: List<Int>): List<Int> {
   let high = list.prepend(item: quotient(of: value, by: 65536), onto: onto)
   let middle = list.prepend(item: remainder(of: quotient(of: value, by: 256), by: 256), onto: high)
@@ -1437,7 +1415,6 @@ function flushRequired(run: List<Int>, found: List<List<Int>>): List<List<Int>> 
   }
 }
 
-// The `maxRequired` longest runs.
 function longestRuns(runs: List<List<Int>>): List<List<Int>> {
   return takeRuns(runs: list.sort(over: runs, by: longerFirst), count: maxRequired, reversed: [])
 }
@@ -1497,7 +1474,6 @@ function prefixOfSequence(items: List<Node>, reversed: List<Int>): Prefix {
   }
 }
 
-// UTF-8 encoding of `scalars`.
 function utf8Of(scalars: List<Int>): Bytes {
   return match scalars {
     [] => bytes.empty,
@@ -1509,7 +1485,6 @@ function utf8Of(scalars: List<Int>): Bytes {
   }
 }
 
-// UTF-8 bytes of `scalar`, in order, in front of `onto`.
 function prependUtf8(scalar: Int, onto: List<Int>): List<Int> {
   if (scalar < 128) {
     return list.prepend(item: scalar, onto: onto)

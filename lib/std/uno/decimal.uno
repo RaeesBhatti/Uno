@@ -695,8 +695,6 @@ export function ge(left: Decimal, right: Decimal): Bool {
   }
 }
 
-// --- SmallDecimal fast-path arithmetic & comparison helpers ---
-
 function fromBigParts(coeff: BigInt, decScale: Int): Decimal {
   return match bigint.toInt(of: coeff) {
     Ok(v) => (v >= minSmallCoeff && v <= maxSmallCoeff)
@@ -1317,8 +1315,6 @@ function pow10Int(n: Int): Int {
     _ => panic("decimal pow10Int range invariant"),
   }
 }
-
-// --- BigDecimal comparison & rounding helpers ---
 
 function compareMixedOrBig(
   leftSign: Sign,

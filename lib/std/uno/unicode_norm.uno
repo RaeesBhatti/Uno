@@ -29,8 +29,6 @@ type Mark = Mark(scalar: Int, combiningClass: Int)
 
 type Form = | Decomposed | Composed
 
-// Where `dirtySpan` stopped: a span [start, end) to normalize, or the end of
-// the text.
 type Scan =
   | DirtySpan(start: Int, end: Int)
   | Clean
@@ -249,7 +247,6 @@ function utf8Width(lead: Int): Int {
   }
 }
 
-// UTF-8 bytes of `scalar`, in order, in front of `onto`.
 function encodeScalar(scalar: Int, onto: List<Int>): List<Int> {
   if (scalar < 128) {
     return list.prepend(item: scalar, onto: onto)
@@ -285,7 +282,6 @@ function textOf(encoded: Bytes): String {
   }
 }
 
-// Number of consecutive UTF-8 byte order marks (EF BB BF) from byte `at`.
 function leadingMarks(encoded: Bytes, at: Int, length: Int): Int {
   if (plus(left: at, right: 3) > length || byteAt(encoded: encoded, at: at) != 239 || byteAt(encoded: encoded, at: plus(left: at, right: 1)) != 187 || byteAt(encoded: encoded, at: plus(left: at, right: 2)) != 191) {
     return quotient(of: at, by: 3)

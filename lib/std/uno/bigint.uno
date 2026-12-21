@@ -492,11 +492,8 @@ export function ge(left: BigInt, right: BigInt): Bool {
   }
 }
 
-// --- Magnitude kernels (POSIX: contiguous native implementations) ---
-//
-// Each function below is the complete contract of its POSIX implementation:
-// arguments are magnitudes as stored in a canonical BigInt, results are
-// structurally equal on every target once passed through `makeCanonical`.
+// POSIX implements these over contiguous limb storage; each body below is
+// the Web implementation and the canonical result contract.
 
 function addMagnitudes(left: List<Int>, right: List<Int>): List<Int> {
   return addMag(left: left, right: right, carry: 0)
