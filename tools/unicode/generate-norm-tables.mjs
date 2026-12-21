@@ -8,9 +8,13 @@
 // mappings come from this Node's Unicode 17.0 String.prototype.normalize and
 // toUpperCase. Every table is cross-checked against Node over all scalars.
 //
-// Tables are packed into ASCII string literals (4 base64 digits = 24 bits per
-// field, fixed-width records sorted for binary search) so `uno check` parses
-// one literal per table instead of thousands of branches.
+// Tables are fixed-width base-93 digit strings (printable ASCII except '"'
+// and '\\'), one string literal per table, so `uno check` parses a handful
+// of literals instead of thousands of branches and lookups read digits at
+// fixed offsets. Per-scalar data uses two-stage tables (block numbers, then
+// distinct blocks): normalization properties (combining-class ranks 1..55
+// for non-starters, starter codes 0 and 89..92), detail-record indexes for
+// decompositions and composition groups, and uppercase delta classes.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
@@ -132,60 +136,231 @@ for (const [first, second] of compositions) {
 }
 console.log(`Reference NFD/NFC agree with Node for ${checked} scalars and ${compositions.length} composition pairs`);
 
-const cccRanges = [];
-for (const [cp, cls] of [...ccc].sort((a, b) => a[0] - b[0])) {
-  const previous = cccRanges.at(-1);
-  if (previous && previous[1] + 1 === cp && previous[2] === cls) previous[1] = cp;
-  else cccRanges.push([cp, cp, cls]);
-}
 const decompositions = [...decomposition].sort((a, b) => a[0] - b[0]).map(([cp, [first, second = 0]]) => [cp, first, second]);
 
-const upperSimple = [];
+// Normalization property per scalar. A non-starter stores the rank of its
+// Canonical_Combining_Class (1..55); a starter stores one of five codes.
+// "Boundary" means the scalar's full decomposition starts with a starter that
+// is never the second scalar of a composition, so nothing before it can
+// combine with it or reorder across it.
+const propertyInert = 0; // no decomposition, boundary: unchanged by NFD and NFC
+const propertyBoundaryChanged = 89; // boundary, but NFC changes the scalar
+const propertyCombinesBack = 90; // no decomposition, may compose with what precedes
+const propertyStableComposite = 91; // decomposes, boundary, NFC keeps it
+const propertyOther = 92;
+// Normalization only compares combining classes with each other and with 0,
+// so the tables store each class's rank among the classes in use.
+const classRank = new Map([...new Set(ccc.values())].sort((a, b) => a - b).map((cls, at) => [cls, at + 1]));
+const seconds = new Set(compositions.map(([, second]) => second));
+for (let cp = 0x1161; cp <= 0x1175; cp++) seconds.add(cp);
+for (let cp = 0x11a8; cp <= 0x11c2; cp++) seconds.add(cp);
+function property(cp) {
+  const cls = ccc.get(cp) ?? 0;
+  if (cls) {
+    assert.ok(classRank.get(cls) < propertyBoundaryChanged, 'combining class rank collides with a starter code');
+    return classRank.get(cls);
+  }
+  const full = [];
+  decompose(cp, full);
+  const boundary = (ccc.get(full[0]) ?? 0) === 0 && !seconds.has(full[0]);
+  if (!decomposition.has(cp) && !isHangulSyllable(cp)) return boundary ? propertyInert : propertyCombinesBack;
+  const value = String.fromCodePoint(cp);
+  if (boundary) return value.normalize('NFC') === value ? propertyStableComposite : propertyBoundaryChanged;
+  return propertyOther;
+}
+// unicode_norm.uno copies NFD-inert scalars without looking up decompositions.
+for (const cp of decomposition.keys()) {
+  assert.ok(property(cp) !== propertyInert && property(cp) !== propertyCombinesBack, `U+${cp.toString(16)} decomposition property`);
+}
+
+// Tables are strings of base-93 digits: the printable ASCII characters except
+// '"' and '\\', so the literals need no escapes and every lookup reads fixed
+// offsets straight from the UTF-8 bytes without any decoding pass.
+const alphabet = [...Array(95).keys()].map((at) => String.fromCharCode(32 + at)).filter((ch) => ch !== '"' && ch !== '\\').join('');
+assert.equal(alphabet.length, 93);
+function digits(value, width) {
+  assert.ok(Number.isInteger(value) && value >= 0 && value < 93 ** width, `value ${value} exceeds ${width} base-93 digits`);
+  let out = '';
+  for (let place = width - 1; place >= 0; place--) out += alphabet[Math.floor(value / 93 ** place) % 93];
+  return out;
+}
+const readDigits = (table, at, width) => {
+  let value = 0;
+  for (let k = 0; k < width; k++) value = value * 93 + alphabet.indexOf(table[at + k]);
+  return value;
+};
+
+// Two-stage table: stage 1 holds one block number (\`indexWidth\` digits) per
+// \`blockSize\` scalars below \`limit\`; stage 2 holds the distinct blocks of
+// \`valueWidth\`-digit values. Scalars at or above \`limit\` have value 0.
+const blockSize = 64;
+function twoStage(valueOf, name, indexWidth, valueWidth) {
+  let last = 0;
+  for (const cp of scalars()) if (valueOf(cp) !== 0) last = cp;
+  const limit = (Math.floor(last / blockSize) + 1) * blockSize;
+  const blockCount = limit / blockSize;
+  const stage1 = [];
+  const blocks = new Map();
+  const stage2 = [];
+  for (let block = 0; block < blockCount; block++) {
+    const values = [];
+    for (let cp = block * blockSize; cp < (block + 1) * blockSize; cp++) values.push(cp >= 0xd800 && cp <= 0xdfff ? 0 : valueOf(cp));
+    const key = values.join(',');
+    if (!blocks.has(key)) {
+      blocks.set(key, blocks.size);
+      stage2.push(...values);
+    }
+    stage1.push(blocks.get(key));
+  }
+  const text = stage1.map((block) => digits(block, indexWidth)).join('') + stage2.map((value) => digits(value, valueWidth)).join('');
+  return { limit, blockCount, text, distinct: blocks.size, indexWidth, valueWidth, stage2Offset: blockCount * indexWidth };
+}
+function twoStageRead(table, cp) {
+  if (cp >= table.limit) return 0;
+  const block = readDigits(table.text, Math.floor(cp / blockSize) * table.indexWidth, table.indexWidth);
+  return readDigits(table.text, table.stage2Offset + (block * blockSize + (cp % blockSize)) * table.valueWidth, table.valueWidth);
+}
+const read3 = (table, at) => readDigits(table, at, 3);
+
+const properties = twoStage(property, 'properties', 2, 1);
+// Per-scalar record of everything else NFD/NFC needs: [decomposition first,
+// decomposition second or 0, offset of the scalar's first entry in
+// \`compositionDigits\`, number of entries] for every scalar that decomposes or
+// starts a primary composite. Entries are [second, composite], sorted by
+// first then second.
+const compositionStart = new Map();
+const compositionCount = new Map();
+compositions.forEach(([first], at) => {
+  if (!compositionStart.has(first)) compositionStart.set(first, at);
+  compositionCount.set(first, (compositionCount.get(first) ?? 0) + 1);
+});
+const detailScalars = [...new Set([...decomposition.keys(), ...compositionStart.keys()])].sort((a, b) => a - b);
+const detailIndex = new Map(detailScalars.map((cp, at) => [cp, at + 1]));
+const detailDigits = detailScalars.map((cp) => {
+  const [first = 0, second = 0] = decomposition.get(cp) ?? [];
+  return digits(first, 3) + digits(second, 3) + digits(compositionStart.get(cp) ?? 0, 2) + digits(compositionCount.get(cp) ?? 0, 1);
+}).join('');
+const details = twoStage((cp) => detailIndex.get(cp) ?? 0, 'details', 1, 2);
+const compositionDigits = compositions.map(([, second, cp]) => digits(second, 3) + digits(cp, 3)).join('');
+
+// Mirror of the emitted lookups, checked over every scalar.
+function detailOf(cp) {
+  const index = twoStageRead(details, cp);
+  return index === 0 ? undefined : (index - 1) * 9;
+}
+function lookupDecomposition(cp) {
+  const at = detailOf(cp);
+  if (at === undefined) return [];
+  const first = read3(detailDigits, at);
+  const second = read3(detailDigits, at + 3);
+  return first === 0 ? [] : second === 0 ? [first] : [first, second];
+}
+function lookupComposition(first, second) {
+  const at = detailOf(first);
+  if (at === undefined) return undefined;
+  const start = readDigits(detailDigits, at + 6, 2);
+  const count = readDigits(detailDigits, at + 8, 1);
+  for (let entry = start; entry < start + count; entry++) {
+    if (read3(compositionDigits, entry * 6) === second) return read3(compositionDigits, entry * 6 + 3);
+  }
+  return undefined;
+}
+for (const cp of scalars()) {
+  const value = twoStageRead(properties, cp);
+  assert.equal(value, property(cp), `property U+${cp.toString(16)}`);
+  assert.equal(value < propertyBoundaryChanged ? value : 0, classRank.get(ccc.get(cp)) ?? 0, `combining class rank U+${cp.toString(16)}`);
+  assert.deepEqual(lookupDecomposition(cp), isHangulSyllable(cp) ? [] : decomposition.get(cp) ?? [], `decomposition U+${cp.toString(16)}`);
+}
+for (const [first, second, cp] of compositions) assert.equal(lookupComposition(first, second), cp, 'composition lookup');
+for (const [first, second] of compositions) assert.equal(lookupComposition(second, first), compositionMap.get(second * 0x200000 + first), 'composition miss');
+
+// Mirror of unicode_norm.uno's span splitting: text is cut before every
+// boundary scalar (NFC), or around every NFD-inert scalar and before the
+// first changed scalar after one (NFD); spans that contain only unchanged
+// scalars are copied, and the rest are normalized independently. Checked
+// against Node over random strings of tricky scalars.
+function spans(cps, decomposed) {
+  const out = [];
+  let spanStart = 0;
+  let dirty = false;
+  const flush = (end) => {
+    const span = cps.slice(spanStart, end);
+    out.push(...(dirty ? (decomposed ? nfd(text(span)) : nfc(text(span))) : span));
+  };
+  cps.forEach((cp, at) => {
+    const value = twoStageRead(properties, cp);
+    const inert = decomposed ? value === propertyInert || value === propertyCombinesBack : value === propertyInert || value === propertyStableComposite;
+    const boundary = decomposed ? inert || !dirty : inert || value === propertyBoundaryChanged;
+    if (boundary) {
+      flush(at);
+      spanStart = at;
+      dirty = !inert;
+    } else {
+      dirty = true;
+    }
+  });
+  flush(cps.length);
+  return out;
+}
+const pool = [0x41, 0x61, 0x65, 0x20, 0xfeff, 0xe9, 0x1e0b, 0x212b, 0x344, 0x340, 0xf73, 0xf900, 0x2f800, 0x958, 0xb47, 0xb3e, 0xcd5,
+  0x1100, 0x1161, 0x11a8, 0xac00, 0xac01, 0x3b1, 0x1f04, 0x1d15e, 0x1d165, 0x1d16e];
+for (const cp of scalars()) {
+  const value = property(cp);
+  if (value !== propertyInert && (value >= propertyBoundaryChanged || cp % 7 === 0)) pool.push(cp);
+}
+for (const [first, second] of compositions) pool.push(first, second);
+let seed = 0x2545f491;
+const random = (bound) => {
+  seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0;
+  return seed % bound;
+};
+const spanChecks = 200000;
+for (let round = 0; round < spanChecks; round++) {
+  const cps = Array.from({ length: 1 + random(8) }, () => pool[random(pool.length)]);
+  const value = text(cps);
+  assert.equal(text(spans(cps, true)), value.normalize('NFD'), `NFD spans ${cps.map((cp) => cp.toString(16))}`);
+  assert.equal(text(spans(cps, false)), value.normalize('NFC'), `NFC spans ${cps.map((cp) => cp.toString(16))}`);
+}
+console.log(`Packed lookups agree for every scalar; span splitting agrees with Node on ${spanChecks} random strings`);
+
+// Uppercase class per scalar: 0 unmapped, 255 multi-scalar expansion, else
+// an index into the delta table.
 const upperExpansions = [];
+const upperDeltas = [];
+const upperDeltaIndex = new Map();
+const upperClass = new Map();
+const upperExpansionClass = 255;
 for (const cp of scalars()) {
   const mapped = [...String.fromCodePoint(cp).toUpperCase()].map((value) => value.codePointAt(0));
   // The POSIX chunk builder reserves three output bytes per input byte.
   assert.ok(Buffer.byteLength(text(mapped)) <= 3 * Buffer.byteLength(String.fromCodePoint(cp)),
     `U+${cp.toString(16)} exceeds the uppercase expansion bound`);
-  if (mapped.length > 1) upperExpansions.push([cp, mapped]);
-  else if (mapped[0] !== cp) upperSimple.push([cp, mapped[0] - cp]);
-}
-// Coalesce equal deltas with stride 1 or 2; gaps inside a stride-2 range are
-// identity mappings, never another mapped scalar.
-const upperRanges = [];
-for (let at = 0; at < upperSimple.length;) {
-  const [start, delta] = upperSimple[at];
-  let last = at;
-  const step = upperSimple[at + 1]?.[0] - start;
-  if (step === 1 || step === 2) {
-    while (upperSimple[last + 1]?.[1] === delta && upperSimple[last + 1][0] - upperSimple[last][0] === step) last++;
+  if (mapped.length > 1) {
+    upperExpansions.push([cp, mapped]);
+    upperClass.set(cp, upperExpansionClass);
+  } else if (mapped[0] !== cp) {
+    const delta = mapped[0] - cp;
+    if (!upperDeltaIndex.has(delta)) {
+      upperDeltas.push(delta);
+      upperDeltaIndex.set(delta, upperDeltas.length);
+    }
+    upperClass.set(cp, upperDeltaIndex.get(delta));
   }
-  upperRanges.push([start, upperSimple[last][0], delta, last === at ? 1 : step]);
-  at = last + 1;
 }
-const expansionCodes = new Set(upperExpansions.map(([cp]) => cp));
-for (const [start, end, delta, step] of upperRanges) {
-  for (let cp = start; cp <= end; cp++) {
-    const mapped = String.fromCodePoint(cp).toUpperCase();
-    const expected = (cp - start) % step === 0 ? String.fromCodePoint(cp + delta) : String.fromCodePoint(cp);
-    if (!expansionCodes.has(cp)) assert.equal(mapped, expected, `uppercase range U+${cp.toString(16)}`);
-  }
+assert.ok(upperDeltas.length < upperExpansionClass, 'too many distinct uppercase deltas');
+const deltaBias = 400000;
+const uppercase = twoStage((cp) => upperClass.get(cp) ?? 0, 'uppercase classes', 1, 2);
+const upperDeltaDigits = upperDeltas.map((delta) => digits(delta + deltaBias, 3)).join('');
+for (const cp of scalars()) {
+  const cls = twoStageRead(uppercase, cp);
+  const mapped = String.fromCodePoint(cp).toUpperCase();
+  if (cls === upperExpansionClass) assert.ok([...mapped].length > 1, `uppercase expansion U+${cp.toString(16)}`);
+  else assert.equal(String.fromCodePoint(cls === 0 ? cp : cp + read3(upperDeltaDigits, (cls - 1) * 3) - deltaBias), mapped, `uppercase U+${cp.toString(16)}`);
 }
 
-const digits = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-function pack(value, width) {
-  assert.ok(Number.isInteger(value) && value >= 0 && value < 64 ** width, `packed field ${value} exceeds ${width} digits`);
-  let out = '';
-  for (let place = width - 1; place >= 0; place--) out += digits[Math.floor(value / 64 ** place) % 64];
-  return out;
-}
-const deltaBias = 0x800000;
-function literal(records) {
-  const joined = records.join('');
-  const lines = [];
-  for (let at = 0; at < joined.length; at += 96) lines.push(joined.slice(at, at + 96));
-  return lines.map((line) => `  "${line}",`).join('\n');
-}
+// One literal per table: \`bytes.fromUtf8\` of a literal shares its immortal
+// static storage, so lookups never touch a reference count.
+const literal = (table) => `bytes.fromUtf8(of: "${table}")`;
 const license = `UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE
@@ -229,64 +404,75 @@ function header(summary) {
   return '// Generated by tools/unicode/generate-norm-tables.mjs. DO NOT EDIT.\n'
     + `// ${summary}\n`
     + `// UnicodeData.txt SHA-256 ${unicodeDataHash}; Node ${process.version} (Unicode ${process.versions.unicode}).\n`
-    + '// Records are fixed-width runs of 4-digit base64 fields (A-Z a-z 0-9 + /).\n'
+    + '// Tables are fixed-width base-93 digit strings (printable ASCII except \'"\' and\n'
+    + '// \'\\\\\'); lookups read digits straight from their UTF-8 bytes.\n'
     + '//\n' + license.split('\n').map((line) => `//${line ? ' ' + line : ''}`).join('\n') + '\n\n'
-    + 'import "uno:bytes" as bytes\nimport { type Bytes } from "uno:bytes"\nimport "uno:list" as list\n\n';
+    + 'import "uno:bytes" as bytes\nimport { type Bytes } from "uno:bytes"\n\n';
 }
-// Shared packed-record reader, emitted into each table module so neither
-// depends on the other (uno:string imports only the uppercase table).
-const reader = `function packed(lines: List<String>): Bytes {
-  return bytes.concatAll(chunks: list.map(over: lines, transform: (line) => bytes.fromUtf8(of: line)))
+function twoStageReader(name, table, tableName) {
+  const index = table.indexWidth === 1
+    ? `digit(of: readByte(table: ${tableName}, at: quotient(of: of, by: ${blockSize})))`
+    : `plus(left: times(left: digit(of: readByte(table: ${tableName}, at: times(left: quotient(of: of, by: ${blockSize}), right: 2))), right: 93), right: digit(of: readByte(table: ${tableName}, at: plus(left: times(left: quotient(of: of, by: ${blockSize}), right: 2), right: 1))))`;
+  const entry = `plus(left: times(left: block, right: ${blockSize}), right: remainder(of: of, by: ${blockSize}))`;
+  const valueAt = `plus(left: ${table.stage2Offset}, right: ${table.valueWidth === 1 ? entry : `times(left: ${entry}, right: ${table.valueWidth})`})`;
+  const value = table.valueWidth === 1
+    ? `digit(of: readByte(table: ${tableName}, at: ${valueAt}))`
+    : `plus(left: times(left: digit(of: readByte(table: ${tableName}, at: at)), right: 93), right: digit(of: readByte(table: ${tableName}, at: plus(left: at, right: 1))))`;
+  return `function ${name}(of: Int): Int {
+  if (of < 0 || of >= ${table.limit}) {
+    return 0
+  }
+  let block = ${index}
+${table.valueWidth === 1 ? '' : `  let at = ${valueAt}\n`}  return ${value}
 }
-
-function field(table: Bytes, record: Int, size: Int, index: Int): Int {
-  let at = plus(left: times(left: record, right: size), right: times(left: index, right: 4))
-  return plus(
-    left: times(left: plus(left: times(left: plus(left: times(left: digit(table: table, at: at), right: 64), right: digit(table: table, at: plus(left: at, right: 1))), right: 64), right: digit(table: table, at: plus(left: at, right: 2))), right: 64),
-    right: digit(table: table, at: plus(left: at, right: 3)),
-  )
+`;
 }
-
-function digit(table: Bytes, at: Int): Int {
-  let value = match bytes.readU8(of: table, at: at) {
-    Ok(found) => found,
+// Shared reader, emitted into each table module so neither depends on the
+// other (uno:string imports only the uppercase table).
+const reader = `function readByte(table: Bytes, at: Int): Int {
+  return match bytes.readU8(of: table, at: at) {
+    Ok(value) => value,
     Err(_) => panic("Unicode table index invariant"),
   }
-  return if (value >= 97) {
-    produce minus(left: value, right: 71)
-  } else if (value >= 65) {
-    produce minus(left: value, right: 65)
-  } else if (value >= 48) {
-    produce plus(left: value, right: 4)
-  } else if (value == 43) {
-    produce 62
+}
+
+// Value of a base-93 digit character.
+function digit(of: Int): Int {
+  return if (of > 92) {
+    produce minus(left: of, right: 34)
+  } else if (of > 34) {
+    produce minus(left: of, right: 33)
   } else {
-    produce 63
+    produce minus(left: of, right: 32)
   }
 }
 
-/// Index of the last record whose first field is <= \`key\`, or -1.
-function floorRecord(table: Bytes, size: Int, key: Int, low: Int, high: Int): Int {
-  if (low > high) {
-    return high
+// Three-digit field at character \`at\`.
+function field(table: Bytes, at: Int): Int {
+  let high = match bytes.readU8(of: table, at: at) {
+    Ok(value) => digit(of: value),
+    Err(_) => panic("Unicode table index invariant"),
   }
-  let middle = half(of: plus(left: low, right: high))
-  return if (field(table: table, record: middle, size: size, index: 0) <= key) {
-    produce floorRecord(table: table, size: size, key: key, low: plus(left: middle, right: 1), high: high)
-  } else {
-    produce floorRecord(table: table, size: size, key: key, low: low, high: minus(left: middle, right: 1))
+  let middle = match bytes.readU8(of: table, at: plus(left: at, right: 1)) {
+    Ok(value) => digit(of: value),
+    Err(_) => panic("Unicode table index invariant"),
   }
+  let low = match bytes.readU8(of: table, at: plus(left: at, right: 2)) {
+    Ok(value) => digit(of: value),
+    Err(_) => panic("Unicode table index invariant"),
+  }
+  return plus(left: times(left: plus(left: times(left: high, right: 93), right: middle), right: 93), right: low)
 }
 
-function records(table: Bytes, size: Int): Int {
-  return match bytes.length(of: table) / size {
+function quotient(of: Int, by: Int): Int {
+  return match of / by {
     Ok(value) => value,
-    Err(_) => panic("Unicode table size invariant"),
+    Err(_) => panic("Unicode table arithmetic invariant"),
   }
 }
 
-function half(of: Int): Int {
-  return match of / 2 {
+function remainder(of: Int, by: Int): Int {
+  return match of % by {
     Ok(value) => value,
     Err(_) => panic("Unicode table arithmetic invariant"),
   }
@@ -315,101 +501,121 @@ function times(left: Int, right: Int): Int {
 `;
 
 let norm = header('Unicode 17.0.0 canonical normalization data (UAX #15); Hangul syllables are algorithmic.');
-norm += `// [start, end, combining class] for every non-zero Canonical_Combining_Class run.
-let combiningClasses: Bytes = packed(lines: [
-${literal(cccRanges.map(([start, end, cls]) => pack(start, 4) + pack(end, 4) + pack(cls, 4)))}
-])
+norm += `// Normalization property of every scalar: ${properties.blockCount} two-digit block numbers (one
+// per ${blockSize} scalars below ${properties.limit}; larger scalars have property 0), then
+// ${properties.distinct} distinct blocks of ${blockSize} one-digit properties. A non-starter stores the
+// rank of its Canonical_Combining_Class among the classes in use
+// (1..${classRank.size}), which orders marks exactly as the classes do. A starter is
+// "boundary" when its full decomposition begins with a starter that is never
+// the second scalar of a composition, so nothing before it can compose with
+// it or reorder across it. Starters store
+//   ${propertyInert}: boundary, no decomposition
+//   ${propertyBoundaryChanged}: boundary, NFC changes it
+//   ${propertyCombinesBack}: no decomposition, not boundary
+//   ${propertyStableComposite}: boundary, decomposes, NFC keeps it
+//   ${propertyOther}: any other starter
+let properties: Bytes = ${literal(properties.text)}
 
-// [scalar, first, second or 0]: single-level canonical decomposition mappings.
-let decompositions: Bytes = packed(lines: [
-${literal(decompositions.map(([cp, first, second]) => pack(cp, 4) + pack(first, 4) + pack(second, 4)))}
-])
+// Detail record index + 1 (0 when there is none) of every scalar that
+// decomposes or starts a primary composite: ${details.blockCount} one-digit block numbers (one
+// per ${blockSize} scalars below ${details.limit}), then ${details.distinct} distinct blocks of ${blockSize} two-digit
+// indexes.
+let detailIndexes: Bytes = ${literal(details.text)}
 
-// [first, second, composite] for primary composites, sorted by first then second.
-let compositions: Bytes = packed(lines: [
-${literal(compositions.map(([first, second, cp]) => pack(first, 4) + pack(second, 4) + pack(cp, 4)))}
-])
+// Detail records: [decomposition first (3 digits), decomposition second or 0
+// (3), index of the first \`compositions\` entry (2), entry count (1)]. A first
+// of 0 means the scalar does not decompose.
+let detailRecords: Bytes = ${literal(detailDigits)}
 
-/// Canonical_Combining_Class of a scalar (0 for starters).
-export function combiningClass(of: Int): Int {
-  let found = floorRecord(table: combiningClasses, size: 12, key: of, low: 0, high: minus(left: records(table: combiningClasses, size: 12), right: 1))
-  return if (found >= 0 && of <= field(table: combiningClasses, record: found, size: 12, index: 1)) {
-    produce field(table: combiningClasses, record: found, size: 12, index: 2)
-  } else {
-    produce 0
-  }
+// [second, composite] primary composite entries (3 digits each), grouped by
+// first scalar and sorted by second within a group.
+let compositions: Bytes = ${literal(compositionDigits)}
+
+/// Packed normalization property of a scalar, as described at \`properties\`.
+export ${twoStageReader('property', properties, 'properties')}
+/// Rank of a scalar's Canonical_Combining_Class among the classes in use (0
+/// for starters): ranks compare exactly as the classes do.
+export function combiningRank(of: Int): Int {
+  let value = property(of: of)
+  return if (value < ${propertyBoundaryChanged}) { produce value } else { produce 0 }
 }
 
 /// Single-level canonical decomposition as [first] or [first, second].
 /// Hangul syllables are not listed; callers decompose them algorithmically.
 export function decomposition(of: Int): List<Int> {
-  let found = floorRecord(table: decompositions, size: 12, key: of, low: 0, high: minus(left: records(table: decompositions, size: 12), right: 1))
-  if (found < 0 || field(table: decompositions, record: found, size: 12, index: 0) != of) {
+  let index = detailIndex(of: of)
+  if (index == 0) {
     return []
   }
-  let second = field(table: decompositions, record: found, size: 12, index: 2)
-  let first = field(table: decompositions, record: found, size: 12, index: 1)
+  let at = times(left: minus(left: index, right: 1), right: 9)
+  let first = field(table: detailRecords, at: at)
+  if (first == 0) {
+    return []
+  }
+  let second = field(table: detailRecords, at: plus(left: at, right: 3))
   return if (second == 0) { produce [first] } else { produce [first, second] }
 }
 
 /// Primary composite of a starter and a following scalar (Hangul excluded).
 export function composition(first: Int, second: Int): Option<Int> {
-  return compositionSearch(first: first, second: second, low: 0, high: minus(left: records(table: compositions, size: 12), right: 1))
-}
-
-function compositionSearch(first: Int, second: Int, low: Int, high: Int): Option<Int> {
-  if (low > high) {
+  let index = detailIndex(of: first)
+  if (index == 0) {
     return None
   }
-  let middle = half(of: plus(left: low, right: high))
-  let left = field(table: compositions, record: middle, size: 12, index: 0)
-  let right = field(table: compositions, record: middle, size: 12, index: 1)
-  return if (left == first && right == second) {
-    produce Some(field(table: compositions, record: middle, size: 12, index: 2))
-  } else if (left < first || (left == first && right < second)) {
-    produce compositionSearch(first: first, second: second, low: plus(left: middle, right: 1), high: high)
+  let at = times(left: minus(left: index, right: 1), right: 9)
+  let start = plus(left: times(left: digit(of: readByte(table: detailRecords, at: plus(left: at, right: 6))), right: 93), right: digit(of: readByte(table: detailRecords, at: plus(left: at, right: 7))))
+  let count = digit(of: readByte(table: detailRecords, at: plus(left: at, right: 8)))
+  return compositionScan(second: second, entry: start, end: plus(left: start, right: count))
+}
+
+function compositionScan(second: Int, entry: Int, end: Int): Option<Int> {
+  if (entry >= end) {
+    return None
+  }
+  let at = times(left: entry, right: 6)
+  return if (field(table: compositions, at: at) == second) {
+    produce Some(field(table: compositions, at: plus(left: at, right: 3)))
   } else {
-    produce compositionSearch(first: first, second: second, low: low, high: minus(left: middle, right: 1))
+    produce compositionScan(second: second, entry: plus(left: entry, right: 1), end: end)
   }
 }
 
+${twoStageReader('detailIndex', details, 'detailIndexes')}
 ` + reader;
 
 let upper = header('Unicode 17.0.0 full uppercase mapping (ECMAScript String.prototype.toUpperCase, no locale).');
-upper += `// [start, end, delta + ${deltaBias}, stride]: equal-delta runs of single-scalar mappings.
-// Inside a stride-2 run the odd offsets map to themselves.
-let uppercaseRanges: Bytes = packed(lines: [
-${literal(upperRanges.map(([start, end, delta, step]) => pack(start, 4) + pack(end, 4) + pack(delta + deltaBias, 4) + pack(step, 4)))}
-])
+upper += `// Uppercase class of every scalar: ${uppercase.blockCount} one-digit block numbers (one per
+// ${blockSize} scalars below ${uppercase.limit}; larger scalars have class 0), then
+// ${uppercase.distinct} distinct blocks of ${blockSize} two-digit classes. Class 0 is unmapped, ${upperExpansionClass} marks a
+// multi-scalar \`uppercaseExpansion\`, and k maps to the scalar plus delta k.
+let uppercaseClasses: Bytes = ${literal(uppercase.text)}
+
+// Delta k + ${deltaBias} as a three-digit field at character 3 * (k - 1).
+let uppercaseDeltas: Bytes = ${literal(upperDeltaDigits)}
 
 /// Single-scalar uppercase mapping (identity when unmapped). Scalars with a
 /// multi-scalar \`uppercaseExpansion\` must use that expansion instead.
 export function uppercaseScalar(of: Int): Int {
-  let found = floorRecord(table: uppercaseRanges, size: 16, key: of, low: 0, high: minus(left: records(table: uppercaseRanges, size: 16), right: 1))
-  if (found < 0 || of > field(table: uppercaseRanges, record: found, size: 16, index: 1)) {
+  let value = uppercaseClass(of: of)
+  if (value == 0 || value == ${upperExpansionClass}) {
     return of
   }
-  let offset = minus(left: of, right: field(table: uppercaseRanges, record: found, size: 16, index: 0))
-  let stride = field(table: uppercaseRanges, record: found, size: 16, index: 3)
-  let parity = match offset % stride {
-    Ok(value) => value,
-    Err(_) => panic("Unicode table stride invariant"),
-  }
-  if (parity != 0) {
-    return of
-  }
-  return minus(left: plus(left: of, right: field(table: uppercaseRanges, record: found, size: 16, index: 2)), right: ${deltaBias})
+  return minus(left: plus(left: of, right: field(table: uppercaseDeltas, at: times(left: minus(left: value, right: 1), right: 3))), right: ${deltaBias})
 }
 
 export function uppercaseExpansion(of: Int): Option<String> {
+  if (uppercaseClass(of: of) != ${upperExpansionClass}) {
+    return None
+  }
   return match of {
 ${upperExpansions.map(([cp, mapped]) => `    ${cp} => Some("${mapped.map((value) => `\\u{${value.toString(16)}}`).join('')}"),\n`).join('')}    _ => None,
   }
 }
 
+${twoStageReader('uppercaseClass', uppercase, 'uppercaseClasses')}
 ` + reader;
 
 await writeFile(join(outputDir, 'unicode_norm_tables.uno'), norm);
 await writeFile(join(outputDir, 'unicode_upper_tables.uno'), upper);
-console.log(`Generated ${cccRanges.length} combining-class runs, ${decompositions.length} decompositions, ${compositions.length} compositions: ${join(outputDir, 'unicode_norm_tables.uno')}`);
-console.log(`Generated ${upperRanges.length} uppercase runs and ${upperExpansions.length} expansions: ${join(outputDir, 'unicode_upper_tables.uno')}`);
+console.log(`Generated ${properties.distinct} property blocks, ${decompositions.length} decompositions, ${compositions.length} compositions: ${join(outputDir, 'unicode_norm_tables.uno')}`);
+console.log(`Generated ${uppercase.distinct} uppercase blocks, ${upperDeltas.length} deltas and ${upperExpansions.length} expansions: ${join(outputDir, 'unicode_upper_tables.uno')}`);
