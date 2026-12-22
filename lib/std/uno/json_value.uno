@@ -826,6 +826,13 @@ extern "./json_value_shim.mjs" for web implements {
   quoted as quoted
 }
 
+// POSIX reads and writes the text in one pass, with the contracts above.
+extern "rt:uno/json_value" for posix implements {
+  parse as rawParse
+  stringify as rawStringify
+  quoted as quoted
+}
+
 export function parse(source: String): Result<Value, DecodeError> {
   return rawParse(source: source)
 }

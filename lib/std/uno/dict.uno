@@ -35,9 +35,8 @@ function getIn<K, V>(entries: List<Entry<K, V>>, key: K): Option<V> {
 
 /// Insert or replace `key`.
 export function insert<K, V>(dict: Dict<K, V>, key: K, value: V): Dict<K, V> {
-  let replaced = replaceKey(entries: dict.entries, key: key, value: value)
-  return if (replaced.found) {
-    produce Dict(entries: replaced.entries)
+  return if (has(dict, key)) {
+    produce Dict(entries: replaceKey(entries: dict.entries, key, value))
   } else {
     produce Dict(entries: list.append(item: Entry(key, value), onto: dict.entries))
   }
@@ -45,7 +44,7 @@ export function insert<K, V>(dict: Dict<K, V>, key: K, value: V): Dict<K, V> {
 
 /// Remove `key` while preserving the order of every remaining entry.
 export function remove<K, V>(dict: Dict<K, V>, key: K): Dict<K, V> {
-  return Dict(entries: removeKey(entries: dict.entries, key: key))
+  return Dict(entries: has(dict, key) ? removeKey(entries: dict.entries, key) : dict.entries)
 }
 
 function removeKey<K, V>(entries: List<Entry<K, V>>, key: K): List<Entry<K, V>> {
@@ -62,25 +61,13 @@ function removeKey<K, V>(entries: List<Entry<K, V>>, key: K): List<Entry<K, V>> 
   }
 }
 
-type Replace<K, V> = Replace(found: Bool, entries: List<Entry<K, V>>)
-
-function replaceKey<K, V>(entries: List<Entry<K, V>>, key: K, value: V): Replace<K, V> {
+/// `key` occurs in `entries`.
+function replaceKey<K, V>(entries: List<Entry<K, V>>, key: K, value: V): List<Entry<K, V>> {
   return match entries {
-    [] => Replace(found: false, entries: []),
-    [e, ...rest] => {
-      if (e.key == key) {
-        produce Replace(
-          found: true,
-          entries: list.prepend(item: Entry(key, value), onto: rest),
-        )
-      }
-
-      let replaced = replaceKey(entries: rest, key: key, value: value)
-      produce Replace(
-        found: replaced.found,
-        entries: list.prepend(item: e, onto: replaced.entries),
-      )
-    },
+    [] => [],
+    [e, ...rest] => e.key == key
+      ? list.prepend(item: Entry(key, value), onto: rest)
+      : list.prepend(item: e, onto: replaceKey(entries: rest, key, value)),
   }
 }
 
@@ -159,4 +146,14 @@ function foldUnique<K, V>(entries: List<Entry<K, V>>, into: Dict<K, V>): Dict<K,
       )
     },
   }
+}
+
+// POSIX walks the same entry list directly. `from` checks its keys through a
+// hash table, and an update copies the list at most once.
+extern "rt:uno/dict" for posix implements {
+  from as from
+  get as get
+  has as has
+  insert as insert
+  remove as remove
 }
