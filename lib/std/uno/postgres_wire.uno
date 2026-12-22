@@ -2,6 +2,17 @@
 // Transport, scheduling, TLS, and pooling deliberately live above/beside this
 // module; no PostgreSQL protocol behavior is implemented in the native runtime.
 
+import "uno:byte_builder" as bb
+import {
+  type =ByteBuilder,
+  type =ByteBuilderStep,
+  type ByteBuilderError,
+  Appended,
+  BuilderFailed,
+  InvalidCapacity,
+  LimitExceeded,
+  ValueOutOfRange,
+} from "uno:byte_builder"
 import "uno:bytes"
 import { type Bytes } from "uno:bytes"
 import "uno:list"
@@ -12,6 +23,11 @@ export type WireError = WireError(message: String)
 export type Parameter =
   | TextParameter(value: String)
   | NullParameter
+
+export type BatchStatement = BatchStatement(
+  sql: String,
+  parameters: List<Parameter>,
+)
 
 export type Field = Field(name: String, typeOid: Int, textFormat: Bool)
 
@@ -67,7 +83,27 @@ export type DecodeStep =
   | Decoded(message: BackendMessage, rest: Bytes)
   | DecodeFailed(error: WireError)
 
+export type DecodeAtStep =
+  | NeedMoreAt
+  | DecodedAt(message: BackendMessage, nextOffset: Int)
+  | DecodeFailedAt(error: WireError)
+
+type =WireBuildStep =
+  | WireBuilt(builder: =ByteBuilder)
+  | WireBuildFailed(builder: =ByteBuilder, error: WireError)
+
+type ParameterSummary = ParameterSummary(count: Int, byteLength: Int)
+
 let maximumMessageBytes: Int = 67108864
+let nulByte: Bytes = bytes.u8(of: 0)
+let nulString: String = string.fromCodePoint(of: 0)
+/// Describe(portal "") + Execute(portal "", max_rows 0).
+let describeExecuteUnnamed: Bytes = bytes.fromIntList(of: [
+  68, 0, 0, 0, 6, 80, 0,
+  69, 0, 0, 0, 9, 0, 0, 0, 0, 0,
+])
+/// Sync message: tag 'S' (83), length 4.
+let syncFrame: Bytes = bytes.fromIntList(of: [83, 0, 0, 0, 4])
 
 function append(left: Bytes, right: Bytes): Bytes {
   return bytes.concat(left: left, right: right)
@@ -177,18 +213,71 @@ export function query(
   sql: String,
   parameters: List<Parameter>,
 ): Result<Bytes, WireError> {
-  let parse = try parseMessage(name: "", sql: sql)
-  let execution = try executionCycle(name: "", parameters: parameters)
-  return Ok(append(left: parse, right: execution))
+  return match createBuilder() {
+    Err(error) => Err(error),
+    Ok(=builder) => finishBuild(step: match appendParse(
+      builder: builder,
+      name: "",
+      sql: sql,
+    ) {
+      WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+      WireBuilt(=afterParse) => match appendExecutionUnnamed(
+        builder: afterParse,
+        name: "",
+        parameters: parameters,
+      ) {
+        WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+        WireBuilt(=afterExec) => liftStep(step: bb.appendBytes(
+          builder: afterExec,
+          data: syncFrame,
+        )),
+      },
+    }),
+  }
+}
+
+/// Pipelined extended-query batch: Parse("") + Bind("", "") + Describe('P', "")
+/// + Execute("", 0) for each statement, followed by a single Sync.
+/// Returns `Ok(bytes.empty)` for an empty list.
+export function queryBatch(
+  statements: List<BatchStatement>,
+): Result<Bytes, WireError> {
+  return match statements {
+    [] => Ok(bytes.empty),
+    _ => match createBuilder() {
+      Err(error) => Err(error),
+      Ok(=builder) => finishBuild(step: match appendBatchStatements(
+        builder: builder,
+        statements: statements,
+      ) {
+        WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+        WireBuilt(=afterBatch) => liftStep(step: bb.appendBytes(
+          builder: afterBatch,
+          data: syncFrame,
+        )),
+      }),
+    },
+  }
 }
 
 /// Create the named server-side statement `name`: Parse + Sync. The server
 /// keeps it until `closeStatement` or the end of the session.
 export function parseStatement(name: String, sql: String): Result<Bytes, WireError> {
   let statement = try statementName(name: name)
-  let parse = try parseMessage(name: statement, sql: sql)
-  let sync = try syncMessage()
-  return Ok(append(left: parse, right: sync))
+  return match createBuilder() {
+    Err(error) => Err(error),
+    Ok(=builder) => finishBuild(step: match appendParse(
+      builder: builder,
+      name: statement,
+      sql: sql,
+    ) {
+      WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+      WireBuilt(=afterParse) => liftStep(step: bb.appendBytes(
+        builder: afterParse,
+        data: syncFrame,
+      )),
+    }),
+  }
 }
 
 /// Run a statement created by `parseStatement` without parsing it again:
@@ -199,7 +288,20 @@ export function executePrepared(
   parameters: List<Parameter>,
 ): Result<Bytes, WireError> {
   let statement = try statementName(name: name)
-  return executionCycle(name: statement, parameters: parameters)
+  return match createBuilder() {
+    Err(error) => Err(error),
+    Ok(=builder) => finishBuild(step: match appendExecutionUnnamed(
+      builder: builder,
+      name: statement,
+      parameters: parameters,
+    ) {
+      WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+      WireBuilt(=afterExec) => liftStep(step: bb.appendBytes(
+        builder: afterExec,
+        data: syncFrame,
+      )),
+    }),
+  }
 }
 
 /// Drop a named statement: Close('S') + Sync. The server also answers
@@ -210,8 +312,7 @@ export function closeStatement(name: String): Result<Bytes, WireError> {
     tag: 67,
     body: append(left: bytes.u8(of: 83), right: cstring(value: statement)),
   )
-  let sync = try syncMessage()
-  return Ok(append(left: closing, right: sync))
+  return Ok(append(left: closing, right: syncFrame))
 }
 
 /// Statement names travel as C strings, and PostgreSQL silently truncates
@@ -226,136 +327,158 @@ function statementName(name: String): Result<String, WireError> {
 
 /// A NUL would end the C string early and let the rest be read as protocol.
 function withoutNul(value: String): Result<String, WireError> {
-  return if (string.contains(of: value, substring: string.fromCodePoint(of: 0))) {
+  return if (string.contains(of: value, substring: nulString)) {
     produce Err(WireError(message: "PostgreSQL strings must not contain NUL"))
   } else {
     produce Ok(value)
   }
 }
 
-function syncMessage(): Result<Bytes, WireError> {
-  return tagged(tag: 83, body: bytes.empty)
-}
-
-/// Parse with no parameter type hints; the server infers them.
-function parseMessage(name: String, sql: String): Result<Bytes, WireError> {
-  let text = try withoutNul(value: sql)
-  return tagged(
-    tag: 80,
-    body: append(
-      left: cstring(value: name),
-      right: append(left: cstring(value: text), right: bytes.i16Be(of: 0)),
-    ),
-  )
-}
-
-/// Bind the statement `name` to the unnamed portal with text parameters and
-/// results, then Describe(portal) + Execute + Sync.
-function executionCycle(
-  name: String,
-  parameters: List<Parameter>,
-): Result<Bytes, WireError> {
-  let count = try list.length(of: parameters) |> mapLength
-  if (count > 32767) {
-    return Err(WireError(message: "PostgreSQL query has more than 32767 parameters"))
-  }
-  let encoded = try encodeParameters(parameters: parameters, acc: bytes.empty)
-  let bind = try tagged(
-    tag: 66,
-    body: append(
-      left: cstring(value: ""),
-      right: append(
-        left: cstring(value: name),
-        right: append(
-          left: bytes.i16Be(of: 0),
-          right: append(
-            left: bytes.i16Be(of: count),
-            right: append(left: encoded, right: bytes.i16Be(of: 0)),
-          ),
-        ),
-      ),
-    ),
-  )
-  let describe = try tagged(
-    tag: 68,
-    body: append(left: bytes.u8(of: 80), right: bytes.u8(of: 0)),
-  )
-  let execute = try tagged(
-    tag: 69,
-    body: append(left: bytes.u8(of: 0), right: bytes.i32Be(of: 0)),
-  )
-  let sync = try syncMessage()
-  return Ok(append(
-    left: bind,
-    right: append(
-      left: describe,
-      right: append(left: execute, right: sync),
-    ),
-  ))
-}
-
-function mapLength(value: Result<Int, ArithError>): Result<Int, WireError> {
-  return match value {
-    Ok(length) => Ok(length),
-    Err(_) => Err(WireError(message: "PostgreSQL parameter count overflow")),
+function createBuilder(): Result<=ByteBuilder, WireError> {
+  return match bb.create(maximumBytes: maximumMessageBytes) {
+    Ok(=builder) => Ok(builder),
+    Err(error) => Err(mapBuilderError(error: error)),
   }
 }
 
-function encodeParameters(
-  parameters: List<Parameter>,
-  acc: Bytes,
-): Result<Bytes, WireError> {
-  return match parameters {
-    [] => Ok(acc),
-    [parameter, ...rest] => match parameter {
-      NullParameter => encodeParameters(
-        parameters: rest,
-        acc: append(left: acc, right: bytes.i32Be(of: -1)),
-      ),
-      TextParameter(value) => {
-        let data = bytes.fromUtf8(of: value)
-        let next = append(
-          left: acc,
-          right: append(
-            left: bytes.i32Be(of: bytes.length(of: data)),
-            right: data,
-          ),
-        )
-        produce encodeParameters(parameters: rest, acc: next)
-      },
+function mapBuilderError(error: ByteBuilderError): WireError {
+  return match error {
+    InvalidCapacity => WireError(message: "invalid PostgreSQL wire buffer capacity"),
+    LimitExceeded => WireError(message: "PostgreSQL wire message exceeds 64 MiB"),
+    ValueOutOfRange => WireError(message: "PostgreSQL wire integer out of range"),
+  }
+}
+
+function liftStep(step: =ByteBuilderStep): =WireBuildStep {
+  return match step {
+    Appended(=builder) => WireBuilt(builder: builder),
+    BuilderFailed(=builder, error) => WireBuildFailed(
+      builder: builder,
+      error: mapBuilderError(error: error),
+    ),
+  }
+}
+
+function finishBuild(step: =WireBuildStep): Result<Bytes, WireError> {
+  return match step {
+    WireBuilt(=builder) => Ok(bb.finish(builder: builder)),
+    WireBuildFailed(=builder, error) => {
+      bb.discard(builder: builder)
+      produce Err(error)
     },
   }
 }
 
-export function decode(buffer: Bytes): DecodeStep {
-  if (bytes.length(of: buffer) < 5) {
-    return NeedMore
+function pushCString(builder: =ByteBuilder, text: String): =WireBuildStep {
+  return match bb.appendUtf8(builder: builder, text: text) {
+    BuilderFailed(=failed, error) => WireBuildFailed(
+      builder: failed,
+      error: mapBuilderError(error: error),
+    ),
+    Appended(=afterText) => liftStep(step: bb.appendU8(builder: afterText, value: 0)),
   }
-  return match readU8(body: buffer, at: 0) {
-    Err(error) => DecodeFailed(error: error),
-    Ok(tag) => match readI32(body: buffer, at: 1) {
-      Err(error) => DecodeFailed(error: error),
-      Ok(length) => {
-        if (length < 4 || length > maximumMessageBytes) {
-          produce DecodeFailed(error: WireError(
-            message: "invalid PostgreSQL backend message length",
-          ))
-        }
-        produce match add(left: length, right: 1) {
-          Err(error) => DecodeFailed(error: error),
-          Ok(total) => if (bytes.length(of: buffer) < total) {
-            produce NeedMore
+}
+
+/// Parse with no parameter type hints; the server infers them.
+function appendParse(
+  builder: =ByteBuilder,
+  name: String,
+  sql: String,
+): =WireBuildStep {
+  return match withoutNul(value: sql) {
+    Err(error) => WireBuildFailed(builder: builder, error: error),
+    Ok(checkedSql) => {
+      let nameBytes = string.utf8ByteLength(of: name)
+      let sqlBytes = string.utf8ByteLength(of: checkedSql)
+      produce match add(left: 8, right: nameBytes) {
+        Err(error) => WireBuildFailed(builder: builder, error: error),
+        Ok(partial) => match add(left: partial, right: sqlBytes) {
+          Err(error) => WireBuildFailed(builder: builder, error: error),
+          Ok(length) => match bb.appendU8(builder: builder, value: 80) {
+            BuilderFailed(=failed, error) => WireBuildFailed(
+              builder: failed,
+              error: mapBuilderError(error: error),
+            ),
+            Appended(=afterTag) => match bb.appendI32Be(builder: afterTag, value: length) {
+              BuilderFailed(=failed, error) => WireBuildFailed(
+                builder: failed,
+                error: mapBuilderError(error: error),
+              ),
+              Appended(=afterLen) => match pushCString(builder: afterLen, text: name) {
+                WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+                WireBuilt(=afterName) => match pushCString(builder: afterName, text: checkedSql) {
+                  WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+                  WireBuilt(=afterSql) => liftStep(step: bb.appendU16Be(builder: afterSql, value: 0)),
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+function measureParameters(
+  parameters: List<Parameter>,
+  count: Int,
+  byteLength: Int,
+): Result<ParameterSummary, WireError> {
+  return match parameters {
+    [] => Ok(ParameterSummary(count: count, byteLength: byteLength)),
+    [parameter, ...rest] => {
+      let nextCount = try add(left: count, right: 1)
+      if (nextCount > 32767) {
+        produce Err(WireError(message: "PostgreSQL query has more than 32767 parameters"))
+      }
+      let extra = try match parameter {
+        NullParameter => Ok(4),
+        TextParameter(value) => {
+          let size = string.utf8ByteLength(of: value)
+          produce if (size > 2147483647) {
+            produce Err(WireError(message: "PostgreSQL wire length overflow"))
           } else {
-            let body = bytes.slice(of: buffer, from: 5, to: total)
-            let rest = bytes.slice(
-              of: buffer,
-              from: total,
-              to: bytes.length(of: buffer),
-            )
-            produce match decodeBody(tag: tag, body: body) {
-              Err(error) => DecodeFailed(error: error),
-              Ok(message) => Decoded(message: message, rest: rest),
-            }
+            produce add(left: 4, right: size)
+          }
+        },
+      }
+      let nextBytes = try add(left: byteLength, right: extra)
+      produce measureParameters(
+        parameters: rest,
+        count: nextCount,
+        byteLength: nextBytes,
+      )
+    },
+  }
+}
+
+function appendParameters(
+  builder: =ByteBuilder,
+  parameters: List<Parameter>,
+): =WireBuildStep {
+  return match parameters {
+    [] => WireBuilt(builder: builder),
+    [parameter, ...rest] => match parameter {
+      NullParameter => match bb.appendI32Be(builder: builder, value: -1) {
+        BuilderFailed(=failed, error) => WireBuildFailed(
+          builder: failed,
+          error: mapBuilderError(error: error),
+        ),
+        Appended(=next) => appendParameters(builder: next, parameters: rest),
+      },
+      TextParameter(value) => {
+        let size = string.utf8ByteLength(of: value)
+        produce match bb.appendI32Be(builder: builder, value: size) {
+          BuilderFailed(=failed, error) => WireBuildFailed(
+            builder: failed,
+            error: mapBuilderError(error: error),
+          ),
+          Appended(=afterLen) => match bb.appendUtf8(builder: afterLen, text: value) {
+            BuilderFailed(=failed, error) => WireBuildFailed(
+              builder: failed,
+              error: mapBuilderError(error: error),
+            ),
+            Appended(=afterData) => appendParameters(builder: afterData, parameters: rest),
           },
         }
       },
@@ -363,33 +486,214 @@ export function decode(buffer: Bytes): DecodeStep {
   }
 }
 
-function decodeBody(tag: Int, body: Bytes): Result<BackendMessage, WireError> {
+/// Bind the statement `name` to the unnamed portal with text parameters and
+/// results, then Describe(portal) + Execute(portal, 0).
+function appendExecutionUnnamed(
+  builder: =ByteBuilder,
+  name: String,
+  parameters: List<Parameter>,
+): =WireBuildStep {
+  return match measureParameters(parameters: parameters, count: 0, byteLength: 0) {
+    Err(error) => WireBuildFailed(builder: builder, error: error),
+    Ok(summary) => {
+      let nameBytes = string.utf8ByteLength(of: name)
+      produce match add(left: 12, right: nameBytes) {
+        Err(error) => WireBuildFailed(builder: builder, error: error),
+        Ok(partial) => match add(left: partial, right: summary.byteLength) {
+          Err(error) => WireBuildFailed(builder: builder, error: error),
+          Ok(bindLength) => match bb.appendU8(builder: builder, value: 66) {
+            BuilderFailed(=failed, error) => WireBuildFailed(
+              builder: failed,
+              error: mapBuilderError(error: error),
+            ),
+            Appended(=b1) => match bb.appendI32Be(builder: b1, value: bindLength) {
+              BuilderFailed(=failed, error) => WireBuildFailed(
+                builder: failed,
+                error: mapBuilderError(error: error),
+              ),
+              Appended(=b2) => match bb.appendU8(builder: b2, value: 0) {
+                BuilderFailed(=failed, error) => WireBuildFailed(
+                  builder: failed,
+                  error: mapBuilderError(error: error),
+                ),
+                Appended(=b3) => match pushCString(builder: b3, text: name) {
+                  WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+                  WireBuilt(=b4) => match bb.appendU16Be(builder: b4, value: 0) {
+                    BuilderFailed(=failed, error) => WireBuildFailed(
+                      builder: failed,
+                      error: mapBuilderError(error: error),
+                    ),
+                    Appended(=b5) => match bb.appendU16Be(builder: b5, value: summary.count) {
+                      BuilderFailed(=failed, error) => WireBuildFailed(
+                        builder: failed,
+                        error: mapBuilderError(error: error),
+                      ),
+                      Appended(=b6) => match appendParameters(builder: b6, parameters: parameters) {
+                        WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+                        WireBuilt(=b7) => match bb.appendU16Be(builder: b7, value: 0) {
+                          BuilderFailed(=failed, error) => WireBuildFailed(
+                            builder: failed,
+                            error: mapBuilderError(error: error),
+                          ),
+                          Appended(=b8) => liftStep(step: bb.appendBytes(
+                            builder: b8,
+                            data: describeExecuteUnnamed,
+                          )),
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+function appendBatchStatements(
+  builder: =ByteBuilder,
+  statements: List<BatchStatement>,
+): =WireBuildStep {
+  return match statements {
+    [] => WireBuilt(builder: builder),
+    [BatchStatement(sql, parameters), ...rest] => match appendParse(
+      builder: builder,
+      name: "",
+      sql: sql,
+    ) {
+      WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+      WireBuilt(=afterParse) => match appendExecutionUnnamed(
+        builder: afterParse,
+        name: "",
+        parameters: parameters,
+      ) {
+        WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+        WireBuilt(=afterExec) => appendBatchStatements(
+          builder: afterExec,
+          statements: rest,
+        ),
+      },
+    },
+  }
+}
+
+export function decode(buffer: Bytes): DecodeStep {
+  return match decodeAt(buffer: buffer, offset: 0) {
+    NeedMoreAt => NeedMore,
+    DecodeFailedAt(error) => DecodeFailed(error: error),
+    DecodedAt(message, nextOffset) => Decoded(
+      message: message,
+      rest: if (nextOffset == bytes.length(of: buffer)) {
+        produce bytes.empty
+      } else {
+        produce bytes.slice(
+          of: buffer,
+          from: nextOffset,
+          to: bytes.length(of: buffer),
+        )
+      },
+    ),
+  }
+}
+
+/// Cursor-based backend message decoder. Reads directly from `buffer` starting
+/// at `offset` without copying the remaining tail of `buffer`.
+export function decodeAt(buffer: Bytes, offset: Int): DecodeAtStep {
+  let bufferLength = bytes.length(of: buffer)
+  if (offset < 0 || offset > bufferLength) {
+    return DecodeFailedAt(error: WireError(message: "invalid PostgreSQL decode offset"))
+  }
+  return match subtract(left: bufferLength, right: offset) {
+    Err(error) => DecodeFailedAt(error: error),
+    Ok(available) => if (available < 5) {
+      produce NeedMoreAt
+    } else {
+      produce match readU8(body: buffer, at: offset) {
+        Err(error) => DecodeFailedAt(error: error),
+        Ok(tag) => match add(left: offset, right: 1) {
+          Err(error) => DecodeFailedAt(error: error),
+          Ok(lengthAt) => match readI32(body: buffer, at: lengthAt) {
+            Err(error) => DecodeFailedAt(error: error),
+            Ok(length) => {
+              if (length < 4 || length > maximumMessageBytes) {
+                produce DecodeFailedAt(error: WireError(
+                  message: "invalid PostgreSQL backend message length",
+                ))
+              }
+              produce match add(left: length, right: 1) {
+                Err(error) => DecodeFailedAt(error: error),
+                Ok(total) => if (available < total) {
+                  produce NeedMoreAt
+                } else {
+                  produce match add(left: offset, right: 5) {
+                    Err(error) => DecodeFailedAt(error: error),
+                    Ok(bodyStart) => match add(left: offset, right: total) {
+                      Err(error) => DecodeFailedAt(error: error),
+                      Ok(nextOffset) => match decodeBodyRange(
+                        tag: tag,
+                        buffer: buffer,
+                        start: bodyStart,
+                        end: nextOffset,
+                      ) {
+                        Err(error) => DecodeFailedAt(error: error),
+                        Ok(message) => DecodedAt(message: message, nextOffset: nextOffset),
+                      },
+                    },
+                  }
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+function decodeBodyRange(
+  tag: Int,
+  buffer: Bytes,
+  start: Int,
+  end: Int,
+): Result<BackendMessage, WireError> {
   return match tag {
-    82 => decodeAuthentication(body: body),
-    69 => match decodeErrorFields(body: body, at: 0, acc: []) {
+    82 => decodeAuthentication(
+      body: if (start == end) {
+        produce bytes.empty
+      } else {
+        produce bytes.slice(of: buffer, from: start, to: end)
+      },
+    ),
+    69 => match decodeErrorFieldsRange(buffer: buffer, at: start, end: end, acc: []) {
       Ok(fields) => Ok(ErrorResponse(fields: fields)),
       Err(error) => Err(error),
     },
-    78 => match decodeErrorFields(body: body, at: 0, acc: []) {
+    78 => match decodeErrorFieldsRange(buffer: buffer, at: start, end: end, acc: []) {
       Ok(fields) => Ok(NoticeResponse(fields: fields)),
       Err(error) => Err(error),
     },
     83 => {
-      let name = try readCString(body: body, at: 0)
-      let value = try readCString(body: body, at: name.next)
-      let _ = try requireLength(body: body, expected: value.next)
+      let name = try readCStringRange(buffer: buffer, at: start, end: end)
+      let value = try readCStringRange(buffer: buffer, at: name.next, end: end)
+      let _ = try requireExact(actual: value.next, expected: end)
       produce Ok(ParameterStatus(name: name.value, value: value.value))
     },
     75 => {
-      let _ = try requireLength(body: body, expected: 8)
+      let _ = try requireRangeLength(start: start, end: end, expected: 8)
+      let secretAt = try add(left: start, right: 4)
+      let processId = try readI32(body: buffer, at: start)
+      let secretKey = try readI32(body: buffer, at: secretAt)
       produce Ok(BackendKeyData(
-        processId: try readI32(body: body, at: 0),
-        secretKey: try readI32(body: body, at: 4),
+        processId: processId,
+        secretKey: secretKey,
       ))
     },
     90 => {
-      let _ = try requireLength(body: body, expected: 1)
-      produce match readU8(body: body, at: 0) {
+      let _ = try requireRangeLength(start: start, end: end, expected: 1)
+      produce match readU8(body: buffer, at: start) {
         Ok(73) => Ok(ReadyForQuery(status: Idle)),
         Ok(84) => Ok(ReadyForQuery(status: InTransaction)),
         Ok(69) => Ok(ReadyForQuery(status: FailedTransaction)),
@@ -397,36 +701,60 @@ function decodeBody(tag: Int, body: Bytes): Result<BackendMessage, WireError> {
         Err(error) => Err(error),
       }
     },
-    84 => match decodeFields(body: body) {
+    84 => match decodeFieldsRange(buffer: buffer, start: start, end: end) {
       Ok(fields) => Ok(RowDescription(fields: fields)),
       Err(error) => Err(error),
     },
-    68 => match decodeRow(body: body) {
+    68 => match decodeRowRange(buffer: buffer, start: start, end: end) {
       Ok(cells) => Ok(DataRow(cells: cells)),
       Err(error) => Err(error),
     },
-    67 => match readCString(body: body, at: 0) {
-      Ok(value) => if (value.next == bytes.length(of: body)) {
+    67 => match readCStringRange(buffer: buffer, at: start, end: end) {
+      Ok(value) => if (value.next == end) {
         produce Ok(CommandComplete(tag: value.value))
       } else {
         produce Err(WireError(message: "CommandComplete has trailing data"))
       },
       Err(error) => Err(error),
     },
-    73 => emptyMessage(body: body, message: EmptyQueryResponse),
-    49 => emptyMessage(body: body, message: ParseComplete),
-    50 => emptyMessage(body: body, message: BindComplete),
-    110 => emptyMessage(body: body, message: NoData),
-    115 => emptyMessage(body: body, message: PortalSuspended),
-    other => Ok(UnknownMessage(tag: other, body: body)),
+    73 => emptyMessageRange(start: start, end: end, message: EmptyQueryResponse),
+    49 => emptyMessageRange(start: start, end: end, message: ParseComplete),
+    50 => emptyMessageRange(start: start, end: end, message: BindComplete),
+    110 => emptyMessageRange(start: start, end: end, message: NoData),
+    115 => emptyMessageRange(start: start, end: end, message: PortalSuspended),
+    other => Ok(UnknownMessage(
+      tag: other,
+      body: if (start == end) {
+        produce bytes.empty
+      } else {
+        produce bytes.slice(of: buffer, from: start, to: end)
+      },
+    )),
   }
 }
 
-function emptyMessage(
-  body: Bytes,
+function requireExact(actual: Int, expected: Int): Result<Int, WireError> {
+  if (actual == expected) {
+    return Ok(expected)
+  }
+  return Err(WireError(message: "PostgreSQL message has an invalid body length"))
+}
+
+function requireRangeLength(
+  start: Int,
+  end: Int,
+  expected: Int,
+): Result<Int, WireError> {
+  let actual = try subtract(left: end, right: start)
+  return requireExact(actual: actual, expected: expected)
+}
+
+function emptyMessageRange(
+  start: Int,
+  end: Int,
   message: BackendMessage,
 ): Result<BackendMessage, WireError> {
-  return match requireLength(body: body, expected: 0) {
+  return match requireRangeLength(start: start, end: end, expected: 0) {
     Ok(_) => Ok(message),
     Err(error) => Err(error),
   }
@@ -472,29 +800,31 @@ function decodeAuthentication(body: Bytes): Result<BackendMessage, WireError> {
 type CString = CString(value: String, next: Int)
 
 function readCString(body: Bytes, at: Int): Result<CString, WireError> {
-  return findCStringEnd(body: body, start: at, cursor: at)
+  return readCStringRange(buffer: body, at: at, end: bytes.length(of: body))
 }
 
-function findCStringEnd(
-  body: Bytes,
-  start: Int,
-  cursor: Int,
+function readCStringRange(
+  buffer: Bytes,
+  at: Int,
+  end: Int,
 ): Result<CString, WireError> {
-  if (cursor >= bytes.length(of: body)) {
+  if (at >= end) {
     return Err(WireError(message: "unterminated PostgreSQL C string"))
   }
-  return match readU8(body, at: cursor) {
-    Err(error) => Err(error),
-    Ok(0) => match bytes.toUtf8(of: bytes.slice(of: body, from: start, to: cursor)) {
-      None => Err(WireError(message: "PostgreSQL string is not UTF-8")),
-      Some(value) => match add(left: cursor, right: 1) {
-        Ok(next) => Ok(CString(value: value, next: next)),
-        Err(error) => Err(error),
-      },
-    },
-    Ok(_) => match add(left: cursor, right: 1) {
-      Ok(next) => findCStringEnd(body: body, start: start, cursor: next),
-      Err(error) => Err(error),
+  return match bytes.indexOf(in: buffer, needle: nulByte, from: at) {
+    None => Err(WireError(message: "unterminated PostgreSQL C string")),
+    Some(cursor) => if (cursor >= end) {
+      produce Err(WireError(message: "unterminated PostgreSQL C string"))
+    } else {
+      let next = try add(left: cursor, right: 1)
+      produce if (cursor == at) {
+        produce Ok(CString(value: "", next: next))
+      } else {
+        produce match bytes.toUtf8(of: bytes.slice(of: buffer, from: at, to: cursor)) {
+          None => Err(WireError(message: "PostgreSQL string is not UTF-8")),
+          Some(value) => Ok(CString(value: value, next: next)),
+        }
+      }
     },
   }
 }
@@ -522,60 +852,75 @@ function decodeStrings(
   )
 }
 
-function decodeErrorFields(
-  body: Bytes,
+function decodeErrorFieldsRange(
+  buffer: Bytes,
   at: Int,
+  end: Int,
   acc: List<ErrorField>,
 ): Result<List<ErrorField>, WireError> {
-  let code = try readU8(body, at: at)
+  let code = try readU8InRange(buffer: buffer, at: at, end: end)
   if (code == 0) {
-    let end = try add(left: at, right: 1)
-    return if (end == bytes.length(of: body)) {
+    let finished = try add(left: at, right: 1)
+    return if (finished == end) {
       produce Ok(list.reverse(of: acc))
     } else {
       produce Err(WireError(message: "ErrorResponse has trailing data"))
     }
   }
   let start = try add(left: at, right: 1)
-  let value = try readCString(body: body, at: start)
-  return decodeErrorFields(
-    body: body,
+  let value = try readCStringRange(buffer: buffer, at: start, end: end)
+  return decodeErrorFieldsRange(
+    buffer: buffer,
     at: value.next,
+    end: end,
     acc: list.prepend(item: ErrorField(code: code, value: value.value), onto: acc),
   )
 }
 
-function decodeFields(body: Bytes): Result<List<Field>, WireError> {
-  let count = try readI16(body, at: 0)
+function decodeFieldsRange(
+  buffer: Bytes,
+  start: Int,
+  end: Int,
+): Result<List<Field>, WireError> {
+  let count = try readI16InRange(buffer: buffer, at: start, end: end)
   if (count < 0) {
     return Err(WireError(message: "negative RowDescription field count"))
   }
-  return decodeFieldItems(body: body, at: 2, remaining: count, acc: [])
+  let first = try add(left: start, right: 2)
+  return decodeFieldItemsRange(
+    buffer: buffer,
+    at: first,
+    end: end,
+    remaining: count,
+    acc: [],
+  )
 }
 
-function decodeFieldItems(
-  body: Bytes,
+function decodeFieldItemsRange(
+  buffer: Bytes,
   at: Int,
+  end: Int,
   remaining: Int,
   acc: List<Field>,
 ): Result<List<Field>, WireError> {
   if (remaining == 0) {
-    return if (at == bytes.length(of: body)) {
+    return if (at == end) {
       produce Ok(list.reverse(of: acc))
     } else {
       produce Err(WireError(message: "RowDescription has trailing data"))
     }
   }
-  let name = try readCString(body: body, at: at)
+  let name = try readCStringRange(buffer: buffer, at: at, end: end)
   let typeAt = try add(left: name.next, right: 6)
-  let typeOid = try readI32(body, at: typeAt)
+  let typeOid = try readI32InRange(buffer: buffer, at: typeAt, end: end)
   let formatAt = try add(left: name.next, right: 16)
-  let format = try readI16(body, at: formatAt)
+  let format = try readI16InRange(buffer: buffer, at: formatAt, end: end)
   let next = try add(left: name.next, right: 18)
   let left = try subtract(left: remaining, right: 1)
-  return decodeFieldItems(
-    body: body,
+  return decodeFieldItemsRange(
+    buffer: buffer,
     at: next,
+    end: end,
     remaining: left,
     acc: list.prepend(
       item: Field(name: name.value, typeOid: typeOid, textFormat: format == 0),
@@ -584,34 +929,47 @@ function decodeFieldItems(
   )
 }
 
-function decodeRow(body: Bytes): Result<List<Option<Bytes>>, WireError> {
-  let count = try readI16(body, at: 0)
+function decodeRowRange(
+  buffer: Bytes,
+  start: Int,
+  end: Int,
+): Result<List<Option<Bytes>>, WireError> {
+  let count = try readI16InRange(buffer: buffer, at: start, end: end)
   if (count < 0) {
     return Err(WireError(message: "negative DataRow column count"))
   }
-  return decodeCells(body: body, at: 2, remaining: count, acc: [])
+  let first = try add(left: start, right: 2)
+  return decodeCellsRange(
+    buffer: buffer,
+    at: first,
+    end: end,
+    remaining: count,
+    acc: [],
+  )
 }
 
-function decodeCells(
-  body: Bytes,
+function decodeCellsRange(
+  buffer: Bytes,
   at: Int,
+  end: Int,
   remaining: Int,
   acc: List<Option<Bytes>>,
 ): Result<List<Option<Bytes>>, WireError> {
   if (remaining == 0) {
-    return if (at == bytes.length(of: body)) {
+    return if (at == end) {
       produce Ok(list.reverse(of: acc))
     } else {
       produce Err(WireError(message: "DataRow has trailing data"))
     }
   }
-  let length = try readI32(body, at: at)
+  let length = try readI32InRange(buffer: buffer, at: at, end: end)
   let dataAt = try add(left: at, right: 4)
   let left = try subtract(left: remaining, right: 1)
   if (length == -1) {
-    return decodeCells(
-      body: body,
+    return decodeCellsRange(
+      buffer: buffer,
       at: dataAt,
+      end: end,
       remaining: left,
       acc: list.prepend(item: None, onto: acc),
     )
@@ -619,19 +977,45 @@ function decodeCells(
   if (length < 0) {
     return Err(WireError(message: "invalid negative DataRow cell length"))
   }
-  let end = try add(left: dataAt, right: length)
-  if (end > bytes.length(of: body)) {
+  let cellEnd = try add(left: dataAt, right: length)
+  if (cellEnd > end) {
     return Err(WireError(message: "DataRow cell exceeds message body"))
   }
-  return decodeCells(
-    body: body,
-    at: end,
+  let cell = if (length == 0) {
+    produce bytes.empty
+  } else {
+    produce bytes.slice(of: buffer, from: dataAt, to: cellEnd)
+  }
+  return decodeCellsRange(
+    buffer: buffer,
+    at: cellEnd,
+    end: end,
     remaining: left,
-    acc: list.prepend(
-      item: Some(bytes.slice(of: body, from: dataAt, to: end)),
-      onto: acc,
-    ),
+    acc: list.prepend(item: Some(cell), onto: acc),
   )
+}
+
+function readI32InRange(buffer: Bytes, at: Int, end: Int): Result<Int, WireError> {
+  let needed = try add(left: at, right: 4)
+  if (needed > end) {
+    return Err(WireError(message: "PostgreSQL i32 is out of bounds"))
+  }
+  return readI32(body: buffer, at: at)
+}
+
+function readI16InRange(buffer: Bytes, at: Int, end: Int): Result<Int, WireError> {
+  let needed = try add(left: at, right: 2)
+  if (needed > end) {
+    return Err(WireError(message: "PostgreSQL i16 is out of bounds"))
+  }
+  return readI16(body: buffer, at: at)
+}
+
+function readU8InRange(buffer: Bytes, at: Int, end: Int): Result<Int, WireError> {
+  if (at >= end) {
+    return Err(WireError(message: "PostgreSQL byte is out of bounds"))
+  }
+  return readU8(body: buffer, at: at)
 }
 
 function readI32(body: Bytes, at: Int): Result<Int, WireError> {

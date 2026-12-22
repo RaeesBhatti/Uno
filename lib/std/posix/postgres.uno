@@ -13,6 +13,8 @@ import "uno:list"
 import "uno:postgres_wire" as wire
 import {
   type Parameter,
+  type BatchStatement,
+  BatchStatement,
   type Notification,
   type Field,
   type ErrorField,
@@ -46,6 +48,9 @@ import {
   NeedMore,
   Decoded,
   DecodeFailed,
+  NeedMoreAt,
+  DecodedAt,
+  DecodeFailedAt,
 } from "uno:postgres_wire"
 import "uno:string"
 import "posix:clock" as clock
@@ -199,6 +204,19 @@ export type =QueryStep =
   | QueryRejected(client: =Client, fields: List<ErrorField>)
   | QueryInvalid(client: =Client, error: PostgresError)
   | QueryConnectionLost(error: PostgresError)
+
+export type BatchQuery = BatchQuery(
+  sql: String,
+  parameters: List<Parameter>,
+)
+
+/// Outcome of a pipelined extended-query batch. On `BatchRejected`, the client
+/// has already drained through `ReadyForQuery` and is ready for the next query.
+export type =BatchQueryStep =
+  | BatchSucceeded(client: =Client, results: List<QueryResult>)
+  | BatchRejected(client: =Client, index: Int, fields: List<ErrorField>)
+  | BatchInvalid(client: =Client, error: PostgresError)
+  | BatchConnectionLost(error: PostgresError)
 
 /// `PrepareRejected` leaves the statement undefined and the client usable.
 export type =PrepareStep =
@@ -1484,6 +1502,31 @@ type =MessageStep =
   | MessageReceived(link: =Link, message: BackendMessage, rest: Bytes)
   | MessageFailed(error: PostgresError)
 
+type =MessageAtStep =
+  | MessageAtReceived(
+    link: =Link,
+    message: BackendMessage,
+    buffer: Bytes,
+    nextOffset: Int,
+  )
+  | MessageAtFailed(error: PostgresError)
+
+type BatchConversion = BatchConversion(
+  statements: List<BatchStatement>,
+  count: Int,
+)
+
+type BatchEntry = BatchEntry(
+  fields: List<Field>,
+  rows: List<Row>,
+  commandTag: String,
+)
+
+type BatchRejection = BatchRejection(
+  index: Int,
+  fields: List<ErrorField>,
+)
+
 /// The byte stream under one PostgreSQL session. Protocol code is written
 /// once against this transport.
 type =Link =
@@ -1779,6 +1822,72 @@ export function query(
   return runQuery(client: client, request: wire.query(sql: sql, parameters: parameters))
 }
 
+/// Execute multiple independent parameterized queries in a single pipelined
+/// round-trip (Parse + Bind + Describe + Execute per statement, one trailing
+/// Sync, flushed in one send). An empty list succeeds immediately without I/O.
+export function queryBatch(
+  client: =Client,
+  queries: List<BatchQuery>,
+): =BatchQueryStep {
+  return match queries {
+    [] => BatchSucceeded(client: client, results: []),
+    _ => match convertBatchQueries(queries: queries, reversed: [], count: 0) {
+      Err(error) => BatchInvalid(client: client, error: error),
+      Ok(BatchConversion(statements, expectedCount)) => match wire.queryBatch(
+        statements: statements,
+      ) {
+        Err(error) => BatchInvalid(client: client, error: Protocol(message: error.message)),
+        Ok(contents) => {
+          let Client(
+            link: =connected, buffer: buffer, transactionStatus: _,
+            pendingNotifications: pending, pool: pool,
+          ) = client
+          produce match send(link: connected, contents: contents) {
+            SendFailed(error) => BatchConnectionLost(error: error),
+            Sent(=afterWrite) => collectBatch(
+              link: afterWrite,
+              buffer: buffer,
+              offset: 0,
+              pending: pending,
+              pool: pool,
+              expectedCount: expectedCount,
+              completedCount: 0,
+              completed: [],
+              fields: [],
+              rows: [],
+              rejected: None,
+            ),
+          }
+        },
+      },
+    },
+  }
+}
+
+function convertBatchQueries(
+  queries: List<BatchQuery>,
+  reversed: List<BatchStatement>,
+  count: Int,
+): Result<BatchConversion, PostgresError> {
+  return match queries {
+    [] => Ok(BatchConversion(
+      statements: list.reverse(of: reversed),
+      count: count,
+    )),
+    [BatchQuery(sql, parameters), ...rest] => match count + 1 {
+      Err(_) => Err(Protocol(message: "PostgreSQL batch statement count overflow")),
+      Ok(nextCount) => convertBatchQueries(
+        queries: rest,
+        reversed: list.prepend(
+          item: BatchStatement(sql: sql, parameters: parameters),
+          onto: reversed,
+        ),
+        count: nextCount,
+      ),
+    },
+  }
+}
+
 /// Parse `sql` once on the server as the statement `name` (1..63 UTF-8 bytes),
 /// for repeated `executePrepared` calls on this client. The statement lasts
 /// until `deallocate` or the end of the session; the server rejects a name
@@ -1837,6 +1946,7 @@ function runQuery(client: =Client, request: Result<Bytes, WireError>): =QuerySte
         Sent(=afterWrite) => collectQuery(
           link: afterWrite,
           buffer: buffer,
+          offset: 0,
           pending: pending,
           pool: pool,
           fields: [],
@@ -1866,6 +1976,7 @@ function runCommand(
         Sent(=afterWrite) => collectCommand(
           link: afterWrite,
           buffer: buffer,
+          offset: 0,
           pending: pending,
           pool: pool,
           command: command,
@@ -1882,18 +1993,20 @@ function runCommand(
 function collectCommand(
   link: =Link,
   buffer: Bytes,
+  offset: Int,
   pending: NotificationQueue,
   pool: Option<Identity>,
   command: StatementCommand,
   acknowledged: Bool,
   rejected: Option<List<ErrorField>>,
 ): =CommandStep {
-  return match receive(link: link, buffer: buffer) {
-    MessageFailed(error) => CommandConnectionLost(error: error),
-    MessageReceived(=next, message, rest) => match message {
+  return match receiveAt(link: link, buffer: buffer, offset: offset) {
+    MessageAtFailed(error) => CommandConnectionLost(error: error),
+    MessageAtReceived(=next, message, nextBuffer, nextOffset) => match message {
       NoticeResponse(_) | ParameterStatus(_, _) => collectCommand(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         command: command,
@@ -1902,39 +2015,44 @@ function collectCommand(
       ),
       ErrorResponse(fields) => collectCommand(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         command: command,
         acknowledged: acknowledged,
         rejected: Some(fields),
       ),
-      ReadyForQuery(status) => match rejected {
-        Some(fields) => CommandRejected(
-          client: Client(
-            link: next, buffer: rest, transactionStatus: status,
-            pendingNotifications: pending, pool: pool,
-          ),
-          fields: fields,
-        ),
-        None => if (acknowledged) {
-          produce CommandSucceeded(
+      ReadyForQuery(status) => {
+        let rest = compactBuffer(buffer: nextBuffer, offset: nextOffset)
+        produce match rejected {
+          Some(fields) => CommandRejected(
             client: Client(
               link: next, buffer: rest, transactionStatus: status,
               pendingNotifications: pending, pool: pool,
             ),
-          )
-        } else {
-          let _ = closeLink(link: next)
-          produce CommandConnectionLost(error: Protocol(
-            message: "PostgreSQL did not acknowledge a prepared-statement command",
-          ))
-        },
+            fields: fields,
+          ),
+          None => if (acknowledged) {
+            produce CommandSucceeded(
+              client: Client(
+                link: next, buffer: rest, transactionStatus: status,
+                pendingNotifications: pending, pool: pool,
+              ),
+            )
+          } else {
+            let _ = closeLink(link: next)
+            produce CommandConnectionLost(error: Protocol(
+              message: "PostgreSQL did not acknowledge a prepared-statement command",
+            ))
+          },
+        }
       },
       _ => if (acknowledgedCommand(message: message) == Some(command)) {
         produce collectCommand(
           link: next,
-          buffer: rest,
+          buffer: nextBuffer,
+          offset: nextOffset,
           pending: pending,
           pool: pool,
           command: command,
@@ -1949,7 +2067,8 @@ function collectCommand(
         ) {
           Ok(queued) => collectCommand(
             link: next,
-            buffer: rest,
+            buffer: nextBuffer,
+            offset: nextOffset,
             pending: queued,
             pool: pool,
             command: command,
@@ -2358,6 +2477,20 @@ function decodeSharedAvailable(
   idle: List<SharedSession>,
   operation: QueryOperation,
 ): =SharedQueryPollStep {
+  return decodeSharedAvailableAt(
+    reactor: reactor,
+    idle: idle,
+    operation: operation,
+    offset: 0,
+  )
+}
+
+function decodeSharedAvailableAt(
+  reactor: =Reactor,
+  idle: List<SharedSession>,
+  operation: QueryOperation,
+  offset: Int,
+): =SharedQueryPollStep {
   let QueryOperation(
     session: session,
     phase: _,
@@ -2366,24 +2499,33 @@ function decodeSharedAvailable(
     commandTag: commandTag,
     rejected: rejected,
   ) = operation
-  return match wire.decode(buffer: session.buffer) {
-    NeedMore => watchSharedRead(
+  return match wire.decodeAt(buffer: session.buffer, offset: offset) {
+    NeedMoreAt => watchSharedRead(
       reactor: reactor,
       idle: idle,
-      operation: operation,
+      operation: receivingOperation(
+        session: receivedInto(
+          session: session,
+          buffer: compactBuffer(buffer: session.buffer, offset: offset),
+          pending: session.pendingNotifications,
+        ),
+        fields: fields,
+        rows: rows,
+        commandTag: commandTag,
+        rejected: rejected,
+      ),
     ),
-    DecodeFailed(error) => closeSharedPoll(
+    DecodeFailedAt(error) => closeSharedPoll(
       reactor: reactor,
       idle: idle,
       session: session,
       error: Protocol(message: error.message),
     ),
-    Decoded(message, rest) => consumeSharedMessage(
+    DecodedAt(message, nextOffset) => consumeSharedMessage(
       reactor: reactor,
       idle: idle,
-      session: receivedInto(
-        session: session, buffer: rest, pending: session.pendingNotifications,
-      ),
+      session: session,
+      offset: nextOffset,
       fields: fields,
       rows: rows,
       commandTag: commandTag,
@@ -2397,6 +2539,7 @@ function consumeSharedMessage(
   reactor: =Reactor,
   idle: List<SharedSession>,
   session: SharedSession,
+  offset: Int,
   fields: List<Field>,
   rows: List<Row>,
   commandTag: String,
@@ -2404,15 +2547,16 @@ function consumeSharedMessage(
   message: BackendMessage,
 ): =SharedQueryPollStep {
   return match message {
-    RowDescription(nextFields) => decodeSharedAvailable(
+    RowDescription(nextFields) => decodeSharedAvailableAt(
       reactor: reactor,
       idle: idle,
       operation: receivingOperation(
         session: session, fields: nextFields, rows: rows,
         commandTag: commandTag, rejected: rejected,
       ),
+      offset: offset,
     ),
-    DataRow(cells) => decodeSharedAvailable(
+    DataRow(cells) => decodeSharedAvailableAt(
       reactor: reactor,
       idle: idle,
       operation: receivingOperation(
@@ -2422,27 +2566,30 @@ function consumeSharedMessage(
         commandTag: commandTag,
         rejected: rejected,
       ),
+      offset: offset,
     ),
-    CommandComplete(tag) => decodeSharedAvailable(
+    CommandComplete(tag) => decodeSharedAvailableAt(
       reactor: reactor,
       idle: idle,
       operation: receivingOperation(
         session: session, fields: fields, rows: rows,
         commandTag: tag, rejected: rejected,
       ),
+      offset: offset,
     ),
-    ErrorResponse(errorFields) => decodeSharedAvailable(
+    ErrorResponse(errorFields) => decodeSharedAvailableAt(
       reactor: reactor,
       idle: idle,
       operation: receivingOperation(
         session: session, fields: fields, rows: rows,
         commandTag: commandTag, rejected: Some(errorFields),
       ),
+      offset: offset,
     ),
     ReadyForQuery(status) => {
       let ready = SharedSession(
         socket: session.socket,
-        buffer: session.buffer,
+        buffer: compactBuffer(buffer: session.buffer, offset: offset),
         transactionStatus: status,
         pendingNotifications: session.pendingNotifications,
       )
@@ -2472,13 +2619,14 @@ function consumeSharedMessage(
     // after SET or a configuration reload.
     ParseComplete | BindComplete | NoData | EmptyQueryResponse | NoticeResponse(_)
       | ParameterStatus(_, _) =>
-      decodeSharedAvailable(
+      decodeSharedAvailableAt(
         reactor: reactor,
         idle: idle,
         operation: receivingOperation(
           session: session, fields: fields, rows: rows,
           commandTag: commandTag, rejected: rejected,
         ),
+        offset: offset,
       ),
     PortalSuspended => closeSharedPoll(
       reactor: reactor,
@@ -2491,7 +2639,7 @@ function consumeSharedMessage(
       pending: session.pendingNotifications,
       unexpected: "unexpected PostgreSQL query response",
     ) {
-      Ok(queued) => decodeSharedAvailable(
+      Ok(queued) => decodeSharedAvailableAt(
         reactor: reactor,
         idle: idle,
         operation: receivingOperation(
@@ -2499,6 +2647,7 @@ function consumeSharedMessage(
           fields: fields, rows: rows,
           commandTag: commandTag, rejected: rejected,
         ),
+        offset: offset,
       ),
       Err(error) => closeSharedPoll(
         reactor: reactor,
@@ -3014,6 +3163,7 @@ async function drainStartup(
 function collectQuery(
   link: =Link,
   buffer: Bytes,
+  offset: Int,
   pending: NotificationQueue,
   pool: Option<Identity>,
   fields: List<Field>,
@@ -3021,12 +3171,13 @@ function collectQuery(
   commandTag: String,
   rejected: Option<List<ErrorField>>,
 ): =QueryStep {
-  return match receive(link: link, buffer: buffer) {
-    MessageFailed(error) => QueryConnectionLost(error: error),
-    MessageReceived(=next, message, rest) => match message {
+  return match receiveAt(link: link, buffer: buffer, offset: offset) {
+    MessageAtFailed(error) => QueryConnectionLost(error: error),
+    MessageAtReceived(=next, message, nextBuffer, nextOffset) => match message {
       RowDescription(nextFields) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: nextFields,
@@ -3036,7 +3187,8 @@ function collectQuery(
       ),
       DataRow(cells) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: fields,
@@ -3046,7 +3198,8 @@ function collectQuery(
       ),
       CommandComplete(tag) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: fields,
@@ -3056,7 +3209,8 @@ function collectQuery(
       ),
       ErrorResponse(errorFields) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: fields,
@@ -3066,8 +3220,11 @@ function collectQuery(
       ),
       ReadyForQuery(status) => {
         let =client = Client(
-          link: next, buffer: rest, transactionStatus: status,
-          pendingNotifications: pending, pool: pool,
+          link: next,
+          buffer: compactBuffer(buffer: nextBuffer, offset: nextOffset),
+          transactionStatus: status,
+          pendingNotifications: pending,
+          pool: pool,
         )
         produce match rejected {
           Some(errorFields) => QueryRejected(client: client, fields: errorFields),
@@ -3087,7 +3244,8 @@ function collectQuery(
       ParseComplete | BindComplete | NoData | EmptyQueryResponse | NoticeResponse(_)
         | ParameterStatus(_, _) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: fields,
@@ -3108,7 +3266,8 @@ function collectQuery(
       ) {
         Ok(queued) => collectQuery(
           link: next,
-          buffer: rest,
+          buffer: nextBuffer,
+          offset: nextOffset,
           pending: queued,
           pool: pool,
           fields: fields,
@@ -3122,6 +3281,274 @@ function collectQuery(
         },
       },
     },
+  }
+}
+
+function collectBatch(
+  link: =Link,
+  buffer: Bytes,
+  offset: Int,
+  pending: NotificationQueue,
+  pool: Option<Identity>,
+  expectedCount: Int,
+  completedCount: Int,
+  completed: List<BatchEntry>,
+  fields: List<Field>,
+  rows: List<Row>,
+  rejected: Option<BatchRejection>,
+): =BatchQueryStep {
+  return match receiveAt(link: link, buffer: buffer, offset: offset) {
+    MessageAtFailed(error) => BatchConnectionLost(error: error),
+    MessageAtReceived(=next, message, nextBuffer, nextOffset) => match message {
+      RowDescription(nextFields) => collectBatch(
+        link: next,
+        buffer: nextBuffer,
+        offset: nextOffset,
+        pending: pending,
+        pool: pool,
+        expectedCount: expectedCount,
+        completedCount: completedCount,
+        completed: completed,
+        fields: match rejected {
+          Some(_) => fields,
+          None => nextFields,
+        },
+        rows: rows,
+        rejected: rejected,
+      ),
+      DataRow(cells) => collectBatch(
+        link: next,
+        buffer: nextBuffer,
+        offset: nextOffset,
+        pending: pending,
+        pool: pool,
+        expectedCount: expectedCount,
+        completedCount: completedCount,
+        completed: completed,
+        fields: fields,
+        rows: match rejected {
+          Some(_) => rows,
+          None => list.prepend(item: Row(cells: cells), onto: rows),
+        },
+        rejected: rejected,
+      ),
+      CommandComplete(tag) => match rejected {
+        Some(existing) => collectBatch(
+          link: next,
+          buffer: nextBuffer,
+          offset: nextOffset,
+          pending: pending,
+          pool: pool,
+          expectedCount: expectedCount,
+          completedCount: completedCount,
+          completed: completed,
+          fields: [],
+          rows: [],
+          rejected: Some(existing),
+        ),
+        None => match completedCount + 1 {
+          Err(_) => {
+            let _ = closeLink(link: next)
+            produce BatchConnectionLost(error: Protocol(
+              message: "PostgreSQL batch response count overflow",
+            ))
+          },
+          Ok(nextCompletedCount) => if (nextCompletedCount > expectedCount) {
+            let _ = closeLink(link: next)
+            produce BatchConnectionLost(error: Protocol(
+              message: "PostgreSQL batch returned more results than statements",
+            ))
+          } else {
+            produce collectBatch(
+              link: next,
+              buffer: nextBuffer,
+              offset: nextOffset,
+              pending: pending,
+              pool: pool,
+              expectedCount: expectedCount,
+              completedCount: nextCompletedCount,
+              completed: list.prepend(
+                item: BatchEntry(
+                  fields: fields,
+                  rows: list.reverse(of: rows),
+                  commandTag: tag,
+                ),
+                onto: completed,
+              ),
+              fields: [],
+              rows: [],
+              rejected: None,
+            )
+          },
+        },
+      },
+      EmptyQueryResponse => match rejected {
+        Some(existing) => collectBatch(
+          link: next,
+          buffer: nextBuffer,
+          offset: nextOffset,
+          pending: pending,
+          pool: pool,
+          expectedCount: expectedCount,
+          completedCount: completedCount,
+          completed: completed,
+          fields: [],
+          rows: [],
+          rejected: Some(existing),
+        ),
+        None => match completedCount + 1 {
+          Err(_) => {
+            let _ = closeLink(link: next)
+            produce BatchConnectionLost(error: Protocol(
+              message: "PostgreSQL batch response count overflow",
+            ))
+          },
+          Ok(nextCompletedCount) => if (nextCompletedCount > expectedCount) {
+            let _ = closeLink(link: next)
+            produce BatchConnectionLost(error: Protocol(
+              message: "PostgreSQL batch returned more results than statements",
+            ))
+          } else {
+            produce collectBatch(
+              link: next,
+              buffer: nextBuffer,
+              offset: nextOffset,
+              pending: pending,
+              pool: pool,
+              expectedCount: expectedCount,
+              completedCount: nextCompletedCount,
+              completed: list.prepend(
+                item: BatchEntry(
+                  fields: [],
+                  rows: [],
+                  commandTag: "",
+                ),
+                onto: completed,
+              ),
+              fields: [],
+              rows: [],
+              rejected: None,
+            )
+          },
+        },
+      },
+      ErrorResponse(errorFields) => collectBatch(
+        link: next,
+        buffer: nextBuffer,
+        offset: nextOffset,
+        pending: pending,
+        pool: pool,
+        expectedCount: expectedCount,
+        completedCount: completedCount,
+        completed: completed,
+        fields: [],
+        rows: [],
+        rejected: match rejected {
+          Some(existing) => Some(existing),
+          None => Some(BatchRejection(index: completedCount, fields: errorFields)),
+        },
+      ),
+      ReadyForQuery(status) => match rejected {
+        Some(BatchRejection(index, errorFields)) => BatchRejected(
+          client: Client(
+            link: next,
+            buffer: compactBuffer(buffer: nextBuffer, offset: nextOffset),
+            transactionStatus: status,
+            pendingNotifications: pending,
+            pool: pool,
+          ),
+          index: index,
+          fields: errorFields,
+        ),
+        None => if (completedCount != expectedCount) {
+          let _ = closeLink(link: next)
+          produce BatchConnectionLost(error: Protocol(
+            message: "PostgreSQL batch response count mismatch",
+          ))
+        } else {
+          produce BatchSucceeded(
+            client: Client(
+              link: next,
+              buffer: compactBuffer(buffer: nextBuffer, offset: nextOffset),
+              transactionStatus: status,
+              pendingNotifications: pending,
+              pool: pool,
+            ),
+            results: finalizeBatchResults(
+              entries: completed,
+              status: status,
+              acc: [],
+            ),
+          )
+        },
+      },
+      ParseComplete | BindComplete | NoData | NoticeResponse(_)
+        | ParameterStatus(_, _) => collectBatch(
+        link: next,
+        buffer: nextBuffer,
+        offset: nextOffset,
+        pending: pending,
+        pool: pool,
+        expectedCount: expectedCount,
+        completedCount: completedCount,
+        completed: completed,
+        fields: fields,
+        rows: rows,
+        rejected: rejected,
+      ),
+      PortalSuspended => {
+        let _ = closeLink(link: next)
+        produce BatchConnectionLost(error: Protocol(
+          message: "unexpected PortalSuspended for unbounded execute",
+        ))
+      },
+      _ => match queueNotification(
+        message: message,
+        pending: pending,
+        unexpected: "unexpected PostgreSQL batch query response",
+      ) {
+        Ok(queued) => collectBatch(
+          link: next,
+          buffer: nextBuffer,
+          offset: nextOffset,
+          pending: queued,
+          pool: pool,
+          expectedCount: expectedCount,
+          completedCount: completedCount,
+          completed: completed,
+          fields: fields,
+          rows: rows,
+          rejected: rejected,
+        ),
+        Err(error) => {
+          let _ = closeLink(link: next)
+          produce BatchConnectionLost(error: error)
+        },
+      },
+    },
+  }
+}
+
+function finalizeBatchResults(
+  entries: List<BatchEntry>,
+  status: TransactionStatus,
+  acc: List<QueryResult>,
+): List<QueryResult> {
+  return match entries {
+    [] => acc,
+    [BatchEntry(fields, rows, commandTag), ...rest] => finalizeBatchResults(
+      entries: rest,
+      status: status,
+      acc: list.prepend(
+        item: QueryResult(
+          fields: fields,
+          rows: rows,
+          commandTag: commandTag,
+          transactionStatus: status,
+        ),
+        onto: acc,
+      ),
+    ),
   }
 }
 
@@ -3189,41 +3616,73 @@ function closeLink(link: =Link): Result<ClientClosed, PostgresError> {
   }
 }
 
-function receive(link: =Link, buffer: Bytes): =MessageStep {
-  return match wire.decode(buffer: buffer) {
-    Decoded(message, rest) => MessageReceived(
+function compactBuffer(buffer: Bytes, offset: Int): Bytes {
+  let length = bytes.length(of: buffer)
+  if (offset <= 0) {
+    return buffer
+  }
+  if (offset >= length) {
+    return bytes.empty
+  }
+  return bytes.slice(of: buffer, from: offset, to: length)
+}
+
+function receiveAt(link: =Link, buffer: Bytes, offset: Int): =MessageAtStep {
+  return match wire.decodeAt(buffer: buffer, offset: offset) {
+    DecodedAt(message, nextOffset) => MessageAtReceived(
       link: link,
       message: message,
-      rest: rest,
+      buffer: buffer,
+      nextOffset: nextOffset,
     ),
-    DecodeFailed(error) => {
+    DecodeFailedAt(error) => {
       let _ = closeLink(link: link)
-      produce MessageFailed(error: Protocol(message: error.message))
+      produce MessageAtFailed(error: Protocol(message: error.message))
     },
-    NeedMore => match readChunk(link: link) {
-      ChunkFailed(error) => MessageFailed(error: error),
-      ChunkEnd(=ended) => {
-        let _ = closeLink(link: ended)
-        produce MessageFailed(error: ConnectionClosed)
-      },
-      Chunk(=next, chunk) => match bytes.length(of: buffer) + bytes.length(of: chunk) {
-        Err(_) => {
-          let _ = closeLink(link: next)
-          produce MessageFailed(error: Protocol(message: "PostgreSQL receive buffer overflow"))
+    NeedMoreAt => {
+      let remaining = compactBuffer(buffer: buffer, offset: offset)
+      produce match readChunk(link: link) {
+        ChunkFailed(error) => MessageAtFailed(error: error),
+        ChunkEnd(=ended) => {
+          let _ = closeLink(link: ended)
+          produce MessageAtFailed(error: ConnectionClosed)
         },
-        Ok(length) => if (length > maximumBufferedBytes) {
-          let _ = closeLink(link: next)
-          produce MessageFailed(error: Protocol(
-            message: "PostgreSQL receive buffer exceeds 64 MiB",
-          ))
-        } else {
-          produce receive(
-            link: next,
-            buffer: bytes.concat(left: buffer, right: chunk),
-          )
+        Chunk(=next, chunk) => match bytes.length(of: remaining) + bytes.length(of: chunk) {
+          Err(_) => {
+            let _ = closeLink(link: next)
+            produce MessageAtFailed(error: Protocol(message: "PostgreSQL receive buffer overflow"))
+          },
+          Ok(length) => if (length > maximumBufferedBytes) {
+            let _ = closeLink(link: next)
+            produce MessageAtFailed(error: Protocol(
+              message: "PostgreSQL receive buffer exceeds 64 MiB",
+            ))
+          } else {
+            let nextBuffer = if (bytes.length(of: remaining) == 0) {
+              produce chunk
+            } else {
+              produce bytes.concat(left: remaining, right: chunk)
+            }
+            produce receiveAt(
+              link: next,
+              buffer: nextBuffer,
+              offset: 0,
+            )
+          },
         },
-      },
+      }
     },
+  }
+}
+
+function receive(link: =Link, buffer: Bytes): =MessageStep {
+  return match receiveAt(link: link, buffer: buffer, offset: 0) {
+    MessageAtFailed(error) => MessageFailed(error: error),
+    MessageAtReceived(=next, message, nextBuffer, nextOffset) => MessageReceived(
+      link: next,
+      message: message,
+      rest: compactBuffer(buffer: nextBuffer, offset: nextOffset),
+    ),
   }
 }
 
