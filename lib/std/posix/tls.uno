@@ -37,6 +37,7 @@ import {
   type WaitTimeout,
   Readable,
   Writable,
+  ReadableAndWritable,
 } from "posix:net"
 import "posix:socket" as tcp
 import { type =Socket, SocketDetached } from "posix:socket"
@@ -464,6 +465,35 @@ export type =ReadTimeoutStep =
 export type =WriteStep =
   | TlsWritten(stream: =TlsStream)
   | TlsWriteFailed(reactor: =Reactor, error: TlsError)
+
+/// Linear full-duplex TLS write-while-reading state. Encrypts and flushes
+/// `contents` while simultaneously draining and decrypting incoming records
+/// whenever TCP write backpressure occurs, preventing deadlocks on large
+/// pipelined exchanges.
+export type =TlsExchange = TlsExchange(
+  private stream: =TlsStream,
+  private contents: Bytes,
+  private writeOffset: Int,
+  private pendingCiphertext: Bytes,
+  private pendingOffset: Int,
+  private watchingWrite: Bool,
+  private timeout: WaitTimeout,
+)
+
+export type =ExchangeStartStep =
+  | TlsExchangeStarted(exchange: =TlsExchange)
+  | TlsExchangeStartFailed(reactor: =Reactor, error: TlsError)
+
+export type =ExchangeStep =
+  | TlsExchangeData(exchange: =TlsExchange, bytes: Bytes)
+  | TlsExchangeWritten(stream: =TlsStream)
+  | TlsExchangeEof(stream: =TlsStream)
+  | TlsExchangeFailed(reactor: =Reactor, error: TlsError)
+
+type PendingCiphertext = PendingCiphertext(
+  bytes: Bytes,
+  offset: Int,
+)
 
 export type =ConnectionCloseStep =
   | TlsConnectionClosed(reactor: =Reactor)
@@ -2561,6 +2591,702 @@ function writeFrom(
   return match drive(stream: stream, action: SendPlain(contents: chunk), budget: budget) {
     DriveFailed(=failed, error) => TlsWriteFailed(reactor: abandon(stream: failed), error: error),
     Driven(=next, _) => writeFrom(stream: next, contents: contents, offset: end, budget: budget),
+  }
+}
+
+/// Begin a full-duplex TLS exchange that writes `contents` while yielding any
+/// incoming decrypted plaintext via `stepExchange`. `timeoutMilliseconds` bounds
+/// each idle reactor wait.
+export function startExchange(
+  stream: =TlsStream,
+  contents: Bytes,
+  timeoutMilliseconds: Int,
+): =ExchangeStartStep {
+  if (timeoutMilliseconds < 1 || timeoutMilliseconds > 86400000) {
+    return TlsExchangeStartFailed(
+      reactor: abandon(stream: stream),
+      error: invalidTimeout(operation: "tls.startExchange"),
+    )
+  }
+  return match net.waitTimeout(milliseconds: timeoutMilliseconds) {
+    Err(error) => TlsExchangeStartFailed(
+      reactor: abandon(stream: stream),
+      error: TlsTransportFailed(error: error),
+    ),
+    Ok(timeout) => TlsExchangeStarted(exchange: TlsExchange(
+      stream: stream,
+      contents: contents,
+      writeOffset: 0,
+      pendingCiphertext: bytes.empty,
+      pendingOffset: 0,
+      watchingWrite: false,
+      timeout: timeout,
+    )),
+  }
+}
+
+/// Advance a full-duplex TLS exchange until either decrypted peer plaintext is
+/// ready (`TlsExchangeData`), all of `contents` has been encrypted and flushed
+/// to the socket (`TlsExchangeWritten`), the peer sent TLS `close_notify`
+/// (`TlsExchangeEof`), or a transport/TLS error occurs (`TlsExchangeFailed`).
+export function stepExchange(exchange: =TlsExchange): =ExchangeStep {
+  let TlsExchange(
+    stream: =stream,
+    contents: contents,
+    writeOffset: writeOffset,
+    pendingCiphertext: pendingCiphertext,
+    pendingOffset: pendingOffset,
+    watchingWrite: watchingWrite,
+    timeout: timeout,
+  ) = exchange
+  let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
+  return driveExchange(
+    engine: engine,
+    reactor: reactor,
+    connection: connection,
+    contents: contents,
+    writeOffset: writeOffset,
+    pendingCiphertext: pendingCiphertext,
+    pendingOffset: pendingOffset,
+    watchingWrite: watchingWrite,
+    timeout: timeout,
+    checkRead: true,
+  )
+}
+
+/// Immediately tear down an in-progress exchange (for example after an
+/// application protocol error), releasing the SSL object, socket registration,
+/// and owned reactor without blocking for peer `close_notify`.
+export function abortExchange(exchange: =TlsExchange): Result<TlsClosed, TlsError> {
+  let TlsExchange(
+    stream: =stream,
+    contents: _,
+    writeOffset: _,
+    pendingCiphertext: _,
+    pendingOffset: _,
+    watchingWrite: _,
+    timeout: _,
+  ) = exchange
+  let =reactor = abandon(stream: stream)
+  return match net.close(reactor: reactor) {
+    Ok(_) => Ok(TlsClosed),
+    Err(error) => Err(TlsTransportFailed(error: error)),
+  }
+}
+
+function drainOutputInto(
+  engine: Engine,
+  existing: Bytes,
+  existingOffset: Int,
+): Result<PendingCiphertext, TlsError> {
+  let pending = pendingOutput(engine: engine)
+  if (pending <= 0) {
+    return Ok(PendingCiphertext(bytes: existing, offset: existingOffset))
+  }
+  let existingLength = bytes.length(of: existing)
+  let tail = if (existingOffset >= existingLength) {
+    produce bytes.empty
+  } else if (existingOffset == 0) {
+    produce existing
+  } else {
+    produce bytes.slice(of: existing, from: existingOffset, to: existingLength)
+  }
+  let drained = try drainOutputLoop(engine: engine, acc: tail)
+  return Ok(PendingCiphertext(bytes: drained, offset: 0))
+}
+
+function drainOutputLoop(engine: Engine, acc: Bytes): Result<Bytes, TlsError> {
+  let pending = pendingOutput(engine: engine)
+  if (pending <= 0) {
+    return Ok(acc)
+  }
+  let chunk = if (pending > flushChunk) {
+    produce flushChunk
+  } else {
+    produce pending
+  }
+  return match allocate(capacity: chunk) {
+    BufferUnavailable => Err(outOfMemory(operation: "tls.exchange")),
+    BufferReady(=buffer) => {
+      let Buffer(=storage, =reservation, capacity) = buffer
+      let =readFn = bioReadFunction(of: engine.symbols.bioRead)
+      let drained = callBioRead(
+        fn: *readFn,
+        bio: engine.output,
+        destination: *storage,
+        capacity: CInt(value: chunk),
+      )
+      endBioRead(fn: readFn)
+      let =owned = Buffer(storage: storage, reservation: reservation, capacity: capacity)
+      produce if (drained.value <= 0 || drained.value > chunk) {
+        discardBuffer(buffer: owned)
+        produce Err(TlsProtocolFailed(message: "cannot drain TLS output"))
+      } else {
+        let ciphertext = freeze(buffer: owned, initialized: drained.value)
+        let nextAcc = if (bytes.length(of: acc) == 0) {
+          produce ciphertext
+        } else {
+          produce bytes.concat(left: acc, right: ciphertext)
+        }
+        produce drainOutputLoop(engine: engine, acc: nextAcc)
+      }
+    },
+  }
+}
+
+function failExchange(
+  engine: Engine,
+  reactor: =Reactor,
+  connection: Connection,
+  error: TlsError,
+): =ExchangeStep {
+  return TlsExchangeFailed(
+    reactor: abandon(stream: TlsStream(
+      engine: engine,
+      reactor: reactor,
+      connection: connection,
+    )),
+    error: error,
+  )
+}
+
+function finishExchangeStream(
+  engine: Engine,
+  reactor: =Reactor,
+  connection: Connection,
+  watchingWrite: Bool,
+  eof: Bool,
+): =ExchangeStep {
+  if (!watchingWrite) {
+    let =stream = TlsStream(engine: engine, reactor: reactor, connection: connection)
+    return if (eof) {
+      produce TlsExchangeEof(stream: stream)
+    } else {
+      produce TlsExchangeWritten(stream: stream)
+    }
+  }
+  return match net.watch(reactor: reactor, connection: connection, interest: Readable) {
+    WatchFailed(=next, error) => failExchange(
+      engine: engine,
+      reactor: next,
+      connection: connection,
+      error: TlsTransportFailed(error: error),
+    ),
+    Watching(=next) => {
+      let =stream = TlsStream(engine: engine, reactor: next, connection: connection)
+      produce if (eof) {
+        produce TlsExchangeEof(stream: stream)
+      } else {
+        produce TlsExchangeWritten(stream: stream)
+      }
+    },
+  }
+}
+
+function driveExchange(
+  engine: Engine,
+  reactor: =Reactor,
+  connection: Connection,
+  contents: Bytes,
+  writeOffset: Int,
+  pendingCiphertext: Bytes,
+  pendingOffset: Int,
+  watchingWrite: Bool,
+  timeout: WaitTimeout,
+  checkRead: Bool,
+): =ExchangeStep {
+  if (checkRead) {
+    clearErrors(symbols: engine.symbols)
+    let readAction = ReceivePlain(maximumBytes: wireReadBytes)
+    return match perform(engine: engine, action: readAction) {
+      Err(error) => failExchange(
+        engine: engine,
+        reactor: reactor,
+        connection: connection,
+        error: error,
+      ),
+      Ok(attempt) => {
+        let code = match attempt.received {
+          Some(_) => 0,
+          None => sslErrorCode(
+            symbols: engine.symbols,
+            ssl: engine.ssl,
+            result: attempt.result,
+          ),
+        }
+        let failure = match attempt.received {
+          Some(_) => "",
+          None => if (code == errorWantRead || code == errorZeroReturn) {
+            produce ""
+          } else {
+            produce failureText(engine: engine, action: readAction)
+          },
+        }
+        produce match drainOutputInto(
+          engine: engine,
+          existing: pendingCiphertext,
+          existingOffset: pendingOffset,
+        ) {
+          Err(error) => failExchange(
+            engine: engine,
+            reactor: reactor,
+            connection: connection,
+            error: error,
+          ),
+          Ok(PendingCiphertext(nextCipher, nextOff)) => match attempt.received {
+            Some(plaintext) => TlsExchangeData(
+              exchange: TlsExchange(
+                stream: TlsStream(
+                  engine: engine,
+                  reactor: reactor,
+                  connection: connection,
+                ),
+                contents: contents,
+                writeOffset: writeOffset,
+                pendingCiphertext: nextCipher,
+                pendingOffset: nextOff,
+                watchingWrite: watchingWrite,
+                timeout: timeout,
+              ),
+              bytes: plaintext,
+            ),
+            None => if (code == errorZeroReturn) {
+              produce finishExchangeStream(
+                engine: engine,
+                reactor: reactor,
+                connection: connection,
+                watchingWrite: watchingWrite,
+                eof: true,
+              )
+            } else if (code == errorWantRead) {
+              produce driveExchangeWrite(
+                engine: engine,
+                reactor: reactor,
+                connection: connection,
+                contents: contents,
+                writeOffset: writeOffset,
+                pendingCiphertext: nextCipher,
+                pendingOffset: nextOff,
+                watchingWrite: watchingWrite,
+                timeout: timeout,
+              )
+            } else {
+              produce failExchange(
+                engine: engine,
+                reactor: reactor,
+                connection: connection,
+                error: classifyFailure(
+                  engine: engine,
+                  action: readAction,
+                  message: failure,
+                ),
+              )
+            },
+          },
+        }
+      },
+    }
+  }
+  return driveExchangeWrite(
+    engine: engine,
+    reactor: reactor,
+    connection: connection,
+    contents: contents,
+    writeOffset: writeOffset,
+    pendingCiphertext: pendingCiphertext,
+    pendingOffset: pendingOffset,
+    watchingWrite: watchingWrite,
+    timeout: timeout,
+  )
+}
+
+function driveExchangeWrite(
+  engine: Engine,
+  reactor: =Reactor,
+  connection: Connection,
+  contents: Bytes,
+  writeOffset: Int,
+  pendingCiphertext: Bytes,
+  pendingOffset: Int,
+  watchingWrite: Bool,
+  timeout: WaitTimeout,
+): =ExchangeStep {
+  if (pendingOffset < bytes.length(of: pendingCiphertext)) {
+    return flushExchangeCiphertext(
+      engine: engine,
+      reactor: reactor,
+      connection: connection,
+      contents: contents,
+      writeOffset: writeOffset,
+      pendingCiphertext: pendingCiphertext,
+      pendingOffset: pendingOffset,
+      watchingWrite: watchingWrite,
+      timeout: timeout,
+    )
+  }
+  if (pendingOutput(engine: engine) > 0) {
+    return match drainOutputInto(
+      engine: engine,
+      existing: bytes.empty,
+      existingOffset: 0,
+    ) {
+      Err(error) => failExchange(
+        engine: engine,
+        reactor: reactor,
+        connection: connection,
+        error: error,
+      ),
+      Ok(PendingCiphertext(nextCipher, nextOff)) => flushExchangeCiphertext(
+        engine: engine,
+        reactor: reactor,
+        connection: connection,
+        contents: contents,
+        writeOffset: writeOffset,
+        pendingCiphertext: nextCipher,
+        pendingOffset: nextOff,
+        watchingWrite: watchingWrite,
+        timeout: timeout,
+      ),
+    }
+  }
+  let totalWrite = bytes.length(of: contents)
+  if (writeOffset >= totalWrite) {
+    return finishExchangeStream(
+      engine: engine,
+      reactor: reactor,
+      connection: connection,
+      watchingWrite: watchingWrite,
+      eof: false,
+    )
+  }
+  let endOffset = match writeOffset + plainWriteChunk {
+    Ok(value) => if (value > totalWrite) {
+      produce totalWrite
+    } else {
+      produce value
+    },
+    Err(_) => totalWrite,
+  }
+  let chunk = if (writeOffset == 0 && endOffset == totalWrite) {
+    produce contents
+  } else {
+    produce bytes.slice(of: contents, from: writeOffset, to: endOffset)
+  }
+  let writeAction = SendPlain(contents: chunk)
+  clearErrors(symbols: engine.symbols)
+  return match perform(engine: engine, action: writeAction) {
+    Err(error) => failExchange(
+      engine: engine,
+      reactor: reactor,
+      connection: connection,
+      error: error,
+    ),
+    Ok(attempt) => {
+      let wrote = attempt.result > 0
+      let code = if (wrote) {
+        produce 0
+      } else {
+        produce sslErrorCode(
+          symbols: engine.symbols,
+          ssl: engine.ssl,
+          result: attempt.result,
+        )
+      }
+      let failure = if (wrote || code == errorWantRead || code == errorZeroReturn) {
+        produce ""
+      } else {
+        produce failureText(engine: engine, action: writeAction)
+      }
+      produce match drainOutputInto(
+        engine: engine,
+        existing: bytes.empty,
+        existingOffset: 0,
+      ) {
+        Err(error) => failExchange(
+          engine: engine,
+          reactor: reactor,
+          connection: connection,
+          error: error,
+        ),
+        Ok(PendingCiphertext(nextCipher, nextOff)) => if (wrote) {
+          produce match writeOffset + attempt.result {
+            Err(_) => failExchange(
+              engine: engine,
+              reactor: reactor,
+              connection: connection,
+              error: TlsProtocolFailed(message: "TLS write offset overflow"),
+            ),
+            Ok(nextWriteOffset) => flushExchangeCiphertext(
+              engine: engine,
+              reactor: reactor,
+              connection: connection,
+              contents: contents,
+              writeOffset: nextWriteOffset,
+              pendingCiphertext: nextCipher,
+              pendingOffset: nextOff,
+              watchingWrite: watchingWrite,
+              timeout: timeout,
+            ),
+          }
+        } else if (code == errorWantRead) {
+          produce flushExchangeCiphertext(
+            engine: engine,
+            reactor: reactor,
+            connection: connection,
+            contents: contents,
+            writeOffset: writeOffset,
+            pendingCiphertext: nextCipher,
+            pendingOffset: nextOff,
+            watchingWrite: watchingWrite,
+            timeout: timeout,
+          )
+        } else if (code == errorZeroReturn) {
+          produce failExchange(
+            engine: engine,
+            reactor: reactor,
+            connection: connection,
+            error: TlsProtocolFailed(message: "peer sent TLS close_notify"),
+          )
+        } else {
+          produce failExchange(
+            engine: engine,
+            reactor: reactor,
+            connection: connection,
+            error: classifyFailure(
+              engine: engine,
+              action: writeAction,
+              message: failure,
+            ),
+          )
+        },
+      }
+    },
+  }
+}
+
+function flushExchangeCiphertext(
+  engine: Engine,
+  reactor: =Reactor,
+  connection: Connection,
+  contents: Bytes,
+  writeOffset: Int,
+  pendingCiphertext: Bytes,
+  pendingOffset: Int,
+  watchingWrite: Bool,
+  timeout: WaitTimeout,
+): =ExchangeStep {
+  let cipherLength = bytes.length(of: pendingCiphertext)
+  if (pendingOffset >= cipherLength) {
+    return readExchangeCiphertext(
+      engine: engine,
+      reactor: reactor,
+      connection: connection,
+      contents: contents,
+      writeOffset: writeOffset,
+      pendingCiphertext: bytes.empty,
+      pendingOffset: 0,
+      watchingWrite: watchingWrite,
+      timeout: timeout,
+    )
+  }
+  return match net.writeFrom(
+    reactor: reactor,
+    connection: connection,
+    contents: pendingCiphertext,
+    from: pendingOffset,
+  ) {
+    WriteProgress(=nextReactor, count) => match pendingOffset + count {
+      Err(_) => failExchange(
+        engine: engine,
+        reactor: nextReactor,
+        connection: connection,
+        error: TlsProtocolFailed(message: "TLS ciphertext write offset overflow"),
+      ),
+      Ok(nextOff) => if (nextOff >= cipherLength) {
+        produce driveExchange(
+          engine: engine,
+          reactor: nextReactor,
+          connection: connection,
+          contents: contents,
+          writeOffset: writeOffset,
+          pendingCiphertext: bytes.empty,
+          pendingOffset: 0,
+          watchingWrite: watchingWrite,
+          timeout: timeout,
+          checkRead: false,
+        )
+      } else {
+        produce driveExchange(
+          engine: engine,
+          reactor: nextReactor,
+          connection: connection,
+          contents: contents,
+          writeOffset: writeOffset,
+          pendingCiphertext: pendingCiphertext,
+          pendingOffset: nextOff,
+          watchingWrite: watchingWrite,
+          timeout: timeout,
+          checkRead: false,
+        )
+      },
+    },
+    WriteFailed(=nextReactor, error) => failExchange(
+      engine: engine,
+      reactor: nextReactor,
+      connection: connection,
+      error: TlsTransportFailed(error: error),
+    ),
+    WriteWouldBlock(=nextReactor) => readExchangeCiphertext(
+      engine: engine,
+      reactor: nextReactor,
+      connection: connection,
+      contents: contents,
+      writeOffset: writeOffset,
+      pendingCiphertext: pendingCiphertext,
+      pendingOffset: pendingOffset,
+      watchingWrite: watchingWrite,
+      timeout: timeout,
+    ),
+  }
+}
+
+function readExchangeCiphertext(
+  engine: Engine,
+  reactor: =Reactor,
+  connection: Connection,
+  contents: Bytes,
+  writeOffset: Int,
+  pendingCiphertext: Bytes,
+  pendingOffset: Int,
+  watchingWrite: Bool,
+  timeout: WaitTimeout,
+): =ExchangeStep {
+  return match net.read(
+    reactor: reactor,
+    connection: connection,
+    maximumBytes: wireReadBytes,
+  ) {
+    ReadData(=nextReactor, ciphertext) => match bufferInput(
+      engine: engine,
+      ciphertext: ciphertext,
+    ) {
+      Err(error) => failExchange(
+        engine: engine,
+        reactor: nextReactor,
+        connection: connection,
+        error: error,
+      ),
+      Ok(_) => driveExchange(
+        engine: engine,
+        reactor: nextReactor,
+        connection: connection,
+        contents: contents,
+        writeOffset: writeOffset,
+        pendingCiphertext: pendingCiphertext,
+        pendingOffset: pendingOffset,
+        watchingWrite: watchingWrite,
+        timeout: timeout,
+        checkRead: true,
+      ),
+    },
+    ReadEnd(=nextReactor) => failExchange(
+      engine: engine,
+      reactor: nextReactor,
+      connection: connection,
+      error: TlsProtocolFailed(
+        message: "peer closed the connection without TLS close_notify",
+      ),
+    ),
+    ReadFailed(=nextReactor, error) => failExchange(
+      engine: engine,
+      reactor: nextReactor,
+      connection: connection,
+      error: TlsTransportFailed(error: error),
+    ),
+    ReadWouldBlock(=nextReactor) => {
+      let wantWrite = pendingOffset < bytes.length(of: pendingCiphertext)
+      produce if (wantWrite == watchingWrite) {
+        produce waitExchange(
+          engine: engine,
+          reactor: nextReactor,
+          connection: connection,
+          contents: contents,
+          writeOffset: writeOffset,
+          pendingCiphertext: pendingCiphertext,
+          pendingOffset: pendingOffset,
+          watchingWrite: watchingWrite,
+          timeout: timeout,
+        )
+      } else {
+        let nextInterest = if (wantWrite) {
+          produce ReadableAndWritable
+        } else {
+          produce Readable
+        }
+        produce match net.watch(
+          reactor: nextReactor,
+          connection: connection,
+          interest: nextInterest,
+        ) {
+          WatchFailed(=failed, error) => failExchange(
+            engine: engine,
+            reactor: failed,
+            connection: connection,
+            error: TlsTransportFailed(error: error),
+          ),
+          Watching(=watched) => waitExchange(
+            engine: engine,
+            reactor: watched,
+            connection: connection,
+            contents: contents,
+            writeOffset: writeOffset,
+            pendingCiphertext: pendingCiphertext,
+            pendingOffset: pendingOffset,
+            watchingWrite: wantWrite,
+            timeout: timeout,
+          ),
+        }
+      }
+    },
+  }
+}
+
+function waitExchange(
+  engine: Engine,
+  reactor: =Reactor,
+  connection: Connection,
+  contents: Bytes,
+  writeOffset: Int,
+  pendingCiphertext: Bytes,
+  pendingOffset: Int,
+  watchingWrite: Bool,
+  timeout: WaitTimeout,
+): =ExchangeStep {
+  return match net.wait(reactor: reactor, timeout: timeout) {
+    Ready(=afterWait, _) => driveExchange(
+      engine: engine,
+      reactor: afterWait,
+      connection: connection,
+      contents: contents,
+      writeOffset: writeOffset,
+      pendingCiphertext: pendingCiphertext,
+      pendingOffset: pendingOffset,
+      watchingWrite: watchingWrite,
+      timeout: timeout,
+      checkRead: true,
+    ),
+    WaitTimedOut(=afterWait) => failExchange(
+      engine: engine,
+      reactor: afterWait,
+      connection: connection,
+      error: TlsTransportFailed(error: timeoutError(operation: "tls.exchange")),
+    ),
+    ReactorWaitFailed(=afterWait, error) => failExchange(
+      engine: engine,
+      reactor: afterWait,
+      connection: connection,
+      error: TlsTransportFailed(error: error),
+    ),
   }
 }
 

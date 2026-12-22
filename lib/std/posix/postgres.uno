@@ -70,6 +70,7 @@ import {
 import "posix:tls" as tls
 import {
   type =TlsStream,
+  type =TlsExchange,
   type =ClientContext,
   type TlsError,
   ClientConnected,
@@ -83,6 +84,12 @@ import {
   TlsReadTimedOut,
   TlsReadEof,
   TlsReadTimeoutFailed,
+  TlsExchangeStarted,
+  TlsExchangeStartFailed,
+  TlsExchangeData,
+  TlsExchangeWritten,
+  TlsExchangeEof,
+  TlsExchangeFailed,
   ClientContextConnectFailed,
   ClientContextConnected,
 } from "posix:tls"
@@ -1617,7 +1624,6 @@ type ScramAttributes = ScramAttributes(
 type ScramError = ScramError(message: String)
 
 let maximumBufferedBytes: Int = 67108864
-let tlsBatchWriteChunkBytes: Int = 131072
 // CloseComplete ('3'), which uno:postgres_wire decodes as UnknownMessage.
 let closeCompleteTag: Int = 51
 let notificationTag: Int = 65
@@ -1937,16 +1943,24 @@ export function queryBatch(
               readOffset: 0,
               state: initialState,
             ),
-            Encrypted(=stream, timeoutMilliseconds) => driveTlsBatch(
+            Encrypted(=stream, timeoutMilliseconds) => match tls.startExchange(
               stream: stream,
-              timeoutMilliseconds: timeoutMilliseconds,
-              pool: pool,
               contents: contents,
-              writeOffset: 0,
-              buffer: buffer,
-              readOffset: 0,
-              state: initialState,
-            ),
+              timeoutMilliseconds: timeoutMilliseconds,
+            ) {
+              TlsExchangeStartFailed(=reactor, error) => {
+                let _ = net.close(reactor: reactor)
+                produce BatchConnectionLost(error: Tls(error: error))
+              },
+              TlsExchangeStarted(=exchange) => driveTlsBatchExchange(
+                exchange: exchange,
+                timeoutMilliseconds: timeoutMilliseconds,
+                pool: pool,
+                buffer: buffer,
+                readOffset: 0,
+                state: initialState,
+              ),
+            },
           }
         },
       },
@@ -3925,18 +3939,92 @@ function waitPlainBatch(
   }
 }
 
-function driveTlsBatch(
-  stream: =TlsStream,
+function driveTlsBatchExchange(
+  exchange: =TlsExchange,
   timeoutMilliseconds: Int,
   pool: Option<Identity>,
-  contents: Bytes,
-  writeOffset: Int,
   buffer: Bytes,
   readOffset: Int,
   state: BatchState,
 ): =BatchQueryStep {
-  let totalWrite = bytes.length(of: contents)
-  let writeComplete = writeOffset >= totalWrite
+  return match wire.decodeAt(buffer: buffer, offset: readOffset) {
+    DecodeFailedAt(error) => {
+      let _ = tls.abortExchange(exchange: exchange)
+      produce BatchConnectionLost(error: Protocol(message: error.message))
+    },
+    DecodedAt(message, nextReadOffset) => match stepBatchMessage(
+      state: state,
+      message: message,
+      writeComplete: false,
+    ) {
+      BatchContinue(nextState) => driveTlsBatchExchange(
+        exchange: exchange,
+        timeoutMilliseconds: timeoutMilliseconds,
+        pool: pool,
+        buffer: buffer,
+        readOffset: nextReadOffset,
+        state: nextState,
+      ),
+      BatchProtocolError(error) => {
+        let _ = tls.abortExchange(exchange: exchange)
+        produce BatchConnectionLost(error: error)
+      },
+      BatchFinishedSucceeded(_, _, _) | BatchFinishedRejected(_, _, _, _) => {
+        let _ = tls.abortExchange(exchange: exchange)
+        produce BatchConnectionLost(error: Protocol(
+          message: "unexpected PostgreSQL ReadyForQuery before batch write completed",
+        ))
+      },
+    },
+    NeedMoreAt => {
+      let remaining = compactBuffer(buffer: buffer, offset: readOffset)
+      produce match tls.stepExchange(exchange: exchange) {
+        TlsExchangeData(=nextExchange, chunk) => match appendReceivedChunk(
+          remaining: remaining,
+          chunk: chunk,
+        ) {
+          Err(error) => {
+            let _ = tls.abortExchange(exchange: nextExchange)
+            produce BatchConnectionLost(error: error)
+          },
+          Ok(nextBuffer) => driveTlsBatchExchange(
+            exchange: nextExchange,
+            timeoutMilliseconds: timeoutMilliseconds,
+            pool: pool,
+            buffer: nextBuffer,
+            readOffset: 0,
+            state: state,
+          ),
+        },
+        TlsExchangeWritten(=stream) => collectTlsBatchAfterWrite(
+          stream: stream,
+          timeoutMilliseconds: timeoutMilliseconds,
+          pool: pool,
+          buffer: remaining,
+          readOffset: 0,
+          state: state,
+        ),
+        TlsExchangeEof(=stream) => {
+          let _ = tls.close(stream: stream)
+          produce BatchConnectionLost(error: ConnectionClosed)
+        },
+        TlsExchangeFailed(=reactor, error) => {
+          let _ = net.close(reactor: reactor)
+          produce BatchConnectionLost(error: Tls(error: error))
+        },
+      }
+    },
+  }
+}
+
+function collectTlsBatchAfterWrite(
+  stream: =TlsStream,
+  timeoutMilliseconds: Int,
+  pool: Option<Identity>,
+  buffer: Bytes,
+  readOffset: Int,
+  state: BatchState,
+): =BatchQueryStep {
   return match wire.decodeAt(buffer: buffer, offset: readOffset) {
     DecodeFailedAt(error) => {
       let _ = tls.close(stream: stream)
@@ -3945,14 +4033,12 @@ function driveTlsBatch(
     DecodedAt(message, nextReadOffset) => match stepBatchMessage(
       state: state,
       message: message,
-      writeComplete: writeComplete,
+      writeComplete: true,
     ) {
-      BatchContinue(nextState) => driveTlsBatch(
+      BatchContinue(nextState) => collectTlsBatchAfterWrite(
         stream: stream,
         timeoutMilliseconds: timeoutMilliseconds,
         pool: pool,
-        contents: contents,
-        writeOffset: writeOffset,
         buffer: buffer,
         readOffset: nextReadOffset,
         state: nextState,
@@ -3985,140 +4071,20 @@ function driveTlsBatch(
     },
     NeedMoreAt => {
       let remaining = compactBuffer(buffer: buffer, offset: readOffset)
-      produce if (!writeComplete) {
-        let endOffset = match writeOffset + tlsBatchWriteChunkBytes {
-          Ok(nextEnd) => if (nextEnd > totalWrite) {
-            produce totalWrite
-          } else {
-            produce nextEnd
-          },
-          Err(_) => totalWrite,
-        }
-        let chunk = if (writeOffset == 0 && endOffset == totalWrite) {
-          produce contents
-        } else {
-          produce bytes.slice(of: contents, from: writeOffset, to: endOffset)
-        }
-        produce match tls.write(
-          stream: stream,
-          contents: chunk,
-          timeoutMilliseconds: timeoutMilliseconds,
-        ) {
-          TlsWriteFailed(=reactor, error) => {
-            let _ = net.close(reactor: reactor)
-            produce BatchConnectionLost(error: Tls(error: error))
-          },
-          TlsWritten(=afterWrite) => if (endOffset >= totalWrite) {
-            produce driveTlsBatch(
-              stream: afterWrite,
-              timeoutMilliseconds: timeoutMilliseconds,
-              pool: pool,
-              contents: contents,
-              writeOffset: endOffset,
-              buffer: remaining,
-              readOffset: 0,
-              state: state,
-            )
-          } else {
-            produce drainTlsBatch(
-              stream: afterWrite,
-              timeoutMilliseconds: timeoutMilliseconds,
-              pool: pool,
-              contents: contents,
-              writeOffset: endOffset,
-              buffer: remaining,
-              readOffset: 0,
-              state: state,
-            )
-          },
-        }
-      } else {
-        produce match tls.read(
-          stream: stream,
-          maximumBytes: 65536,
-          timeoutMilliseconds: timeoutMilliseconds,
-        ) {
-          TlsReadFailed(=reactor, error) => {
-            let _ = net.close(reactor: reactor)
-            produce BatchConnectionLost(error: Tls(error: error))
-          },
-          TlsEnd(=ended) => {
-            let _ = tls.close(stream: ended)
-            produce BatchConnectionLost(error: ConnectionClosed)
-          },
-          TlsData(=nextStream, chunk) => match appendReceivedChunk(
-            remaining: remaining,
-            chunk: chunk,
-          ) {
-            Err(error) => {
-              let _ = tls.close(stream: nextStream)
-              produce BatchConnectionLost(error: error)
-            },
-            Ok(nextBuffer) => driveTlsBatch(
-              stream: nextStream,
-              timeoutMilliseconds: timeoutMilliseconds,
-              pool: pool,
-              contents: contents,
-              writeOffset: writeOffset,
-              buffer: nextBuffer,
-              readOffset: 0,
-              state: state,
-            ),
-          },
-        }
-      }
-    },
-  }
-}
-
-function drainTlsBatch(
-  stream: =TlsStream,
-  timeoutMilliseconds: Int,
-  pool: Option<Identity>,
-  contents: Bytes,
-  writeOffset: Int,
-  buffer: Bytes,
-  readOffset: Int,
-  state: BatchState,
-): =BatchQueryStep {
-  return match wire.decodeAt(buffer: buffer, offset: readOffset) {
-    DecodeFailedAt(error) => {
-      let _ = tls.close(stream: stream)
-      produce BatchConnectionLost(error: Protocol(message: error.message))
-    },
-    DecodedAt(message, nextReadOffset) => match stepBatchMessage(
-      state: state,
-      message: message,
-      writeComplete: false,
-    ) {
-      BatchContinue(nextState) => drainTlsBatch(
+      produce match tls.read(
         stream: stream,
+        maximumBytes: 65536,
         timeoutMilliseconds: timeoutMilliseconds,
-        pool: pool,
-        contents: contents,
-        writeOffset: writeOffset,
-        buffer: buffer,
-        readOffset: nextReadOffset,
-        state: nextState,
-      ),
-      BatchProtocolError(error) => {
-        let _ = tls.close(stream: stream)
-        produce BatchConnectionLost(error: error)
-      },
-      BatchFinishedSucceeded(_, _, _) | BatchFinishedRejected(_, _, _, _) => {
-        let _ = tls.close(stream: stream)
-        produce BatchConnectionLost(error: Protocol(
-          message: "unexpected PostgreSQL ReadyForQuery before batch write completed",
-        ))
-      },
-    },
-    NeedMoreAt => {
-      let remaining = compactBuffer(buffer: buffer, offset: readOffset)
-      produce match tls.readOrTimeout(
-        stream: stream,
-        timeoutMilliseconds: 1,
       ) {
-        TlsReadData(=nextStream, chunk) => match appendReceivedChunk(
+        TlsReadFailed(=reactor, error) => {
+          let _ = net.close(reactor: reactor)
+          produce BatchConnectionLost(error: Tls(error: error))
+        },
+        TlsEnd(=ended) => {
+          let _ = tls.close(stream: ended)
+          produce BatchConnectionLost(error: ConnectionClosed)
+        },
+        TlsData(=nextStream, chunk) => match appendReceivedChunk(
           remaining: remaining,
           chunk: chunk,
         ) {
@@ -4126,34 +4092,14 @@ function drainTlsBatch(
             let _ = tls.close(stream: nextStream)
             produce BatchConnectionLost(error: error)
           },
-          Ok(nextBuffer) => drainTlsBatch(
+          Ok(nextBuffer) => collectTlsBatchAfterWrite(
             stream: nextStream,
             timeoutMilliseconds: timeoutMilliseconds,
             pool: pool,
-            contents: contents,
-            writeOffset: writeOffset,
             buffer: nextBuffer,
             readOffset: 0,
             state: state,
           ),
-        },
-        TlsReadTimedOut(=nextStream) => driveTlsBatch(
-          stream: nextStream,
-          timeoutMilliseconds: timeoutMilliseconds,
-          pool: pool,
-          contents: contents,
-          writeOffset: writeOffset,
-          buffer: remaining,
-          readOffset: 0,
-          state: state,
-        ),
-        TlsReadEof(=ended) => {
-          let _ = tls.close(stream: ended)
-          produce BatchConnectionLost(error: ConnectionClosed)
-        },
-        TlsReadTimeoutFailed(=reactor, error) => {
-          let _ = net.close(reactor: reactor)
-          produce BatchConnectionLost(error: Tls(error: error))
         },
       }
     },
