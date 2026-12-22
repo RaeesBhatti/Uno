@@ -5,10 +5,15 @@ import {
   NeedMore,
   Decoded,
   DecodeFailed,
+  NeedMoreAt,
+  DecodedAt,
+  DecodeFailedAt,
   DataRow,
   ReadyForQuery,
   Idle,
   TextParameter,
+  NullParameter,
+  BatchStatement,
 } from "uno:postgres_wire"
 
 function append(left: Bytes, right: Bytes): Bytes {
@@ -97,7 +102,7 @@ export function main(): Int {
     return 8
   }
 
-  return match wire.query(
+  let queryCode = match wire.query(
     sql: "SELECT $1",
     parameters: [TextParameter(value: "injected")],
   ) {
@@ -108,6 +113,67 @@ export function main(): Int {
       let parameter = bytes.slice(of: encoded, from: 33, to: 41)
       produce if (bytes.toUtf8(of: parameter) != Some("injected")) {
         produce 11
+      } else {
+        produce 0
+      }
+    },
+  }
+  if (queryCode != 0) {
+    return queryCode
+  }
+
+  // Cursor-based decodeAt without slicing remaining tail
+  if (wire.decodeAt(buffer: bytes.slice(of: row, from: 0, to: 4), offset: 0) != NeedMoreAt) {
+    return 19
+  }
+  let badOffsetRejected = match wire.decodeAt(buffer: joined, offset: -1) {
+    DecodeFailedAt(_) => true,
+    _ => false,
+  }
+  if (!badOffsetRejected) {
+    return 20
+  }
+  let cursorCode = match wire.decodeAt(buffer: joined, offset: 0) {
+    DecodedAt(message: DataRow(cells: [Some(first), None]), nextOffset) => {
+      if (bytes.toUtf8(of: first) != Some("abc") || nextOffset != 18) {
+        produce 21
+      } else {
+        produce match wire.decodeAt(buffer: joined, offset: nextOffset) {
+          DecodedAt(message: ReadyForQuery(status: Idle), nextOffset: endOffset) =>
+            if (endOffset != 24 || wire.decodeAt(buffer: joined, offset: endOffset) != NeedMoreAt) {
+              produce 22
+            } else {
+              produce 0
+            },
+          _ => 23,
+        }
+      }
+    },
+    _ => 24,
+  }
+  if (cursorCode != 0) {
+    return cursorCode
+  }
+
+  // Pipelined queryBatch encoding
+  if (wire.queryBatch(statements: []) != Ok(bytes.empty)) {
+    return 25
+  }
+  return match wire.queryBatch(statements: [
+    BatchStatement(sql: "SELECT $1", parameters: [TextParameter(value: "a")]),
+    BatchStatement(sql: "SELECT $1", parameters: [NullParameter]),
+  ]) {
+    Err(_) => 26,
+    Ok(batchBytes) => {
+      let len = bytes.length(of: batchBytes)
+      // Must start with Parse ('P' = 80) and end with single Sync ([83, 0, 0, 0, 4]).
+      let tailOk = match len - 5 {
+        Err(_) => false,
+        Ok(syncAt) => bytes.slice(of: batchBytes, from: syncAt, to: len)
+          == bytes.fromIntList(of: [83, 0, 0, 0, 4]),
+      }
+      produce if (bytes.readU8(of: batchBytes, at: 0) != Ok(80) || !tailOk) {
+        produce 27
       } else {
         produce 0
       }

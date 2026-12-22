@@ -13,6 +13,8 @@ import "uno:list"
 import "uno:postgres_wire" as wire
 import {
   type Parameter,
+  type BatchStatement,
+  BatchStatement,
   type Notification,
   type Field,
   type ErrorField,
@@ -46,6 +48,9 @@ import {
   NeedMore,
   Decoded,
   DecodeFailed,
+  NeedMoreAt,
+  DecodedAt,
+  DecodeFailedAt,
 } from "uno:postgres_wire"
 import "uno:string"
 import "posix:clock" as clock
@@ -65,6 +70,7 @@ import {
 import "posix:tls" as tls
 import {
   type =TlsStream,
+  type =TlsExchange,
   type =ClientContext,
   type TlsError,
   ClientConnected,
@@ -78,6 +84,12 @@ import {
   TlsReadTimedOut,
   TlsReadEof,
   TlsReadTimeoutFailed,
+  TlsExchangeStarted,
+  TlsExchangeStartFailed,
+  TlsExchangeData,
+  TlsExchangeWritten,
+  TlsExchangeEof,
+  TlsExchangeFailed,
   ClientContextConnectFailed,
   ClientContextConnected,
 } from "posix:tls"
@@ -86,6 +98,7 @@ import {
   type =Reactor,
   type Event,
   type Connection,
+  type WaitTimeout,
   ConnectionReady,
   Ready,
   WaitTimedOut,
@@ -96,10 +109,16 @@ import {
   ReadEnd,
   ReadWouldBlock,
   ReadFailed,
+  WriteProgress,
+  WriteWouldBlock,
+  WriteFailed,
+  Watching,
+  WatchFailed,
   Readable,
   Writable,
+  ReadableAndWritable,
 } from "posix:net"
-import { type SystemError } from "posix:system"
+import { type SystemError, SystemError, TimedOut } from "posix:system"
 
 export type PostgresError =
   | Transport(error: SystemError)
@@ -199,6 +218,24 @@ export type =QueryStep =
   | QueryRejected(client: =Client, fields: List<ErrorField>)
   | QueryInvalid(client: =Client, error: PostgresError)
   | QueryConnectionLost(error: PostgresError)
+
+export type BatchQuery = BatchQuery(
+  sql: String,
+  parameters: List<Parameter>,
+)
+
+/// Outcome of a pipelined extended-query batch.
+///
+/// On `BatchRejected`, the client has already drained through `ReadyForQuery`
+/// and is immediately usable for the next command. `index` is `Some(i)` when
+/// statement `i` (0-based) failed before completing, or `None` when a
+/// `Sync`/commit-level failure (such as a `DEFERRABLE INITIALLY DEFERRED`
+/// constraint violation) occurred after all statements completed.
+export type =BatchQueryStep =
+  | BatchSucceeded(client: =Client, results: List<QueryResult>)
+  | BatchRejected(client: =Client, index: Option<Int>, fields: List<ErrorField>)
+  | BatchInvalid(client: =Client, error: PostgresError)
+  | BatchConnectionLost(error: PostgresError)
 
 /// `PrepareRejected` leaves the statement undefined and the client usable.
 export type =PrepareStep =
@@ -1361,8 +1398,8 @@ function waitNotificationUntil(listener: =TlsListener, deadline: Int): =TlsNotif
       produce TlsListenerFailed(error: error)
     },
     ReceivedNothing(rest) => match link {
-      Plain(=socket) => {
-        let _ = tcp.close(socket: socket)
+      Plain(=reactor, _, _) => {
+        let _ = net.close(reactor: reactor)
         produce TlsListenerFailed(error: Protocol(message: "TLS listener was not encrypted"))
       },
       Encrypted(=stream, commandTimeout) => match millisecondsUntil(deadline: deadline) {
@@ -1484,10 +1521,69 @@ type =MessageStep =
   | MessageReceived(link: =Link, message: BackendMessage, rest: Bytes)
   | MessageFailed(error: PostgresError)
 
+type =MessageAtStep =
+  | MessageAtReceived(
+    link: =Link,
+    message: BackendMessage,
+    buffer: Bytes,
+    nextOffset: Int,
+  )
+  | MessageAtFailed(error: PostgresError)
+
+type BatchConversion = BatchConversion(
+  statements: List<BatchStatement>,
+  count: Int,
+)
+
+type BatchEntry = BatchEntry(
+  fields: List<Field>,
+  rows: List<Row>,
+  commandTag: String,
+)
+
+type BatchRejection = BatchRejection(
+  index: Option<Int>,
+  fields: List<ErrorField>,
+)
+
+type BatchPhase =
+  | AwaitingParseComplete
+  | AwaitingBindComplete
+  | AwaitingDescribe
+  | AwaitingRowsOrComplete
+  | AwaitingNoDataComplete
+  | AwaitingReadyForQuery
+
+type BatchState = BatchState(
+  expectedCount: Int,
+  completedCount: Int,
+  completed: List<BatchEntry>,
+  phase: BatchPhase,
+  fields: List<Field>,
+  rows: List<Row>,
+  rejected: Option<BatchRejection>,
+  pending: NotificationQueue,
+)
+
+type BatchStepOutcome =
+  | BatchContinue(state: BatchState)
+  | BatchFinishedSucceeded(
+    results: List<QueryResult>,
+    status: TransactionStatus,
+    pending: NotificationQueue,
+  )
+  | BatchFinishedRejected(
+    index: Option<Int>,
+    fields: List<ErrorField>,
+    status: TransactionStatus,
+    pending: NotificationQueue,
+  )
+  | BatchProtocolError(error: PostgresError)
+
 /// The byte stream under one PostgreSQL session. Protocol code is written
 /// once against this transport.
 type =Link =
-  | Plain(socket: =Socket)
+  | Plain(reactor: =Reactor, handle: SocketHandle, timeout: WaitTimeout)
   | Encrypted(stream: =TlsStream, timeoutMilliseconds: Int)
 
 type =ChunkStep =
@@ -1592,18 +1688,24 @@ export async function connect(
     database: database,
     timeoutMilliseconds: timeoutMilliseconds,
   ) = configuration
-  return match tcp.connect(
-    host: host,
-    port: port,
-    timeoutMilliseconds: timeoutMilliseconds,
-  ) {
+  return match net.waitTimeout(milliseconds: timeoutMilliseconds) {
     Err(error) => Err(Transport(error: error)),
-    Ok(=connected) => await startSession(
-      link: Plain(socket: connected),
-      user: user,
-      password: password,
-      database: database,
-    ),
+    Ok(timeout) => match tcp.connect(
+      host: host,
+      port: port,
+      timeoutMilliseconds: timeoutMilliseconds,
+    ) {
+      Err(error) => Err(Transport(error: error)),
+      Ok(=connected) => {
+        let SocketDetached(reactor: =reactor, handle: handle) = tcp.detach(socket: connected)
+        produce await startSession(
+          link: Plain(reactor: reactor, handle: handle, timeout: timeout),
+          user: user,
+          password: password,
+          database: database,
+        )
+      },
+    },
   }
 }
 
@@ -1708,22 +1810,33 @@ async function connectShared(
     database: database,
     timeoutMilliseconds: timeoutMilliseconds,
   ) = configuration
-  return match tcp.connectOn(
-    reactor: reactor,
-    host: host,
-    port: port,
-    timeoutMilliseconds: timeoutMilliseconds,
-  ) {
-    SocketConnectFailed(=remaining, error) => {
-      let _ = net.close(reactor: remaining)
+  return match net.waitTimeout(milliseconds: timeoutMilliseconds) {
+    Err(error) => {
+      let _ = net.close(reactor: reactor)
       produce Err(Transport(error: error))
     },
-    SocketConnected(=connected) => await startSession(
-      link: Plain(socket: connected),
-      user: user,
-      password: password,
-      database: database,
-    ),
+    Ok(timeout) => match tcp.connectOn(
+      reactor: reactor,
+      host: host,
+      port: port,
+      timeoutMilliseconds: timeoutMilliseconds,
+    ) {
+      SocketConnectFailed(=remaining, error) => {
+        let _ = net.close(reactor: remaining)
+        produce Err(Transport(error: error))
+      },
+      SocketConnected(=connected) => {
+        let SocketDetached(reactor: =nextReactor, handle: handle) = tcp.detach(
+          socket: connected,
+        )
+        produce await startSession(
+          link: Plain(reactor: nextReactor, handle: handle, timeout: timeout),
+          user: user,
+          password: password,
+          database: database,
+        )
+      },
+    },
   }
 }
 
@@ -1733,19 +1846,16 @@ function detachShared(client: =Client): =SharedPoolOpenStep {
     pendingNotifications: pending, pool: _,
   ) = client
   return match connected {
-    Plain(=socket) => {
-      let SocketDetached(reactor: =reactor, handle: handle) = tcp.detach(socket: socket)
-      produce SharedPoolOpened(
-        reactor: reactor,
-        pool: SharedPool(
-          idle: [SharedSession(
-            socket: handle, buffer: buffer, transactionStatus: status,
-            pendingNotifications: pending,
-          )],
-          active: None,
-        ),
-      )
-    },
+    Plain(=reactor, handle, _) => SharedPoolOpened(
+      reactor: reactor,
+      pool: SharedPool(
+        idle: [SharedSession(
+          socket: handle, buffer: buffer, transactionStatus: status,
+          pendingNotifications: pending,
+        )],
+        active: None,
+      ),
+    ),
     // connectShared only establishes plaintext sessions; a TLS session owns
     // its engine and cannot be detached onto a shared reactor.
     Encrypted(=stream, _) => {
@@ -1777,6 +1887,109 @@ export function query(
   parameters: List<Parameter>,
 ): =QueryStep {
   return runQuery(client: client, request: wire.query(sql: sql, parameters: parameters))
+}
+
+/// Pipeline multiple parameterized statements over one extended-query cycle
+/// (`Parse` + `Bind` + `Describe` + `Execute` per statement, followed by a
+/// single trailing `Sync`), draining incoming responses while sending so large
+/// pipelined requests and result sets cannot deadlock on TCP buffers.
+///
+/// Because PostgreSQL shares one `Sync` across the batch, when the connection
+/// is not already in an explicit transaction the server executes the batch in
+/// an implicit transaction block: a mid-batch failure rolls back earlier
+/// statements in the batch and skips remaining statements until `Sync`, while
+/// a deferred constraint violation fails at `Sync` after all statements finish
+/// (`BatchRejected` with `index: None`). Explicit `BEGIN`/`COMMIT` statements
+/// override implicit transaction boundaries. Every `QueryResult.transactionStatus`
+/// in `BatchSucceeded.results` reflects the batch's final `ReadyForQuery`
+/// status. An empty list succeeds immediately without network I/O.
+export function queryBatch(
+  client: =Client,
+  queries: List<BatchQuery>,
+): =BatchQueryStep {
+  return match queries {
+    [] => BatchSucceeded(client: client, results: []),
+    _ => match convertBatchQueries(queries: queries, reversed: [], count: 0) {
+      Err(error) => BatchInvalid(client: client, error: error),
+      Ok(BatchConversion(statements, expectedCount)) => match wire.queryBatch(
+        statements: statements,
+      ) {
+        Err(error) => BatchInvalid(client: client, error: Protocol(message: error.message)),
+        Ok(contents) => {
+          let Client(
+            link: =connected, buffer: buffer, transactionStatus: _,
+            pendingNotifications: pending, pool: pool,
+          ) = client
+          let initialState = BatchState(
+            expectedCount: expectedCount,
+            completedCount: 0,
+            completed: [],
+            phase: AwaitingParseComplete,
+            fields: [],
+            rows: [],
+            rejected: None,
+            pending: pending,
+          )
+          produce match connected {
+            Plain(=reactor, handle, timeout) => drivePlainBatch(
+              reactor: reactor,
+              handle: handle,
+              timeout: timeout,
+              pool: pool,
+              contents: contents,
+              writeOffset: 0,
+              watchingWrite: false,
+              buffer: buffer,
+              readOffset: 0,
+              state: initialState,
+            ),
+            Encrypted(=stream, timeoutMilliseconds) => match tls.startExchange(
+              stream: stream,
+              contents: contents,
+              timeoutMilliseconds: timeoutMilliseconds,
+            ) {
+              TlsExchangeStartFailed(=reactor, error) => {
+                let _ = net.close(reactor: reactor)
+                produce BatchConnectionLost(error: Tls(error: error))
+              },
+              TlsExchangeStarted(=exchange) => driveTlsBatchExchange(
+                exchange: exchange,
+                timeoutMilliseconds: timeoutMilliseconds,
+                pool: pool,
+                buffer: buffer,
+                readOffset: 0,
+                state: initialState,
+              ),
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+function convertBatchQueries(
+  queries: List<BatchQuery>,
+  reversed: List<BatchStatement>,
+  count: Int,
+): Result<BatchConversion, PostgresError> {
+  return match queries {
+    [] => Ok(BatchConversion(
+      statements: list.reverse(of: reversed),
+      count: count,
+    )),
+    [BatchQuery(sql, parameters), ...rest] => match count + 1 {
+      Err(_) => Err(Protocol(message: "PostgreSQL batch statement count overflow")),
+      Ok(nextCount) => convertBatchQueries(
+        queries: rest,
+        reversed: list.prepend(
+          item: BatchStatement(sql: sql, parameters: parameters),
+          onto: reversed,
+        ),
+        count: nextCount,
+      ),
+    },
+  }
 }
 
 /// Parse `sql` once on the server as the statement `name` (1..63 UTF-8 bytes),
@@ -1837,6 +2050,7 @@ function runQuery(client: =Client, request: Result<Bytes, WireError>): =QuerySte
         Sent(=afterWrite) => collectQuery(
           link: afterWrite,
           buffer: buffer,
+          offset: 0,
           pending: pending,
           pool: pool,
           fields: [],
@@ -1866,6 +2080,7 @@ function runCommand(
         Sent(=afterWrite) => collectCommand(
           link: afterWrite,
           buffer: buffer,
+          offset: 0,
           pending: pending,
           pool: pool,
           command: command,
@@ -1882,18 +2097,20 @@ function runCommand(
 function collectCommand(
   link: =Link,
   buffer: Bytes,
+  offset: Int,
   pending: NotificationQueue,
   pool: Option<Identity>,
   command: StatementCommand,
   acknowledged: Bool,
   rejected: Option<List<ErrorField>>,
 ): =CommandStep {
-  return match receive(link: link, buffer: buffer) {
-    MessageFailed(error) => CommandConnectionLost(error: error),
-    MessageReceived(=next, message, rest) => match message {
+  return match receiveAt(link: link, buffer: buffer, offset: offset) {
+    MessageAtFailed(error) => CommandConnectionLost(error: error),
+    MessageAtReceived(=next, message, nextBuffer, nextOffset) => match message {
       NoticeResponse(_) | ParameterStatus(_, _) => collectCommand(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         command: command,
@@ -1902,39 +2119,44 @@ function collectCommand(
       ),
       ErrorResponse(fields) => collectCommand(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         command: command,
         acknowledged: acknowledged,
         rejected: Some(fields),
       ),
-      ReadyForQuery(status) => match rejected {
-        Some(fields) => CommandRejected(
-          client: Client(
-            link: next, buffer: rest, transactionStatus: status,
-            pendingNotifications: pending, pool: pool,
-          ),
-          fields: fields,
-        ),
-        None => if (acknowledged) {
-          produce CommandSucceeded(
+      ReadyForQuery(status) => {
+        let rest = compactBuffer(buffer: nextBuffer, offset: nextOffset)
+        produce match rejected {
+          Some(fields) => CommandRejected(
             client: Client(
               link: next, buffer: rest, transactionStatus: status,
               pendingNotifications: pending, pool: pool,
             ),
-          )
-        } else {
-          let _ = closeLink(link: next)
-          produce CommandConnectionLost(error: Protocol(
-            message: "PostgreSQL did not acknowledge a prepared-statement command",
-          ))
-        },
+            fields: fields,
+          ),
+          None => if (acknowledged) {
+            produce CommandSucceeded(
+              client: Client(
+                link: next, buffer: rest, transactionStatus: status,
+                pendingNotifications: pending, pool: pool,
+              ),
+            )
+          } else {
+            let _ = closeLink(link: next)
+            produce CommandConnectionLost(error: Protocol(
+              message: "PostgreSQL did not acknowledge a prepared-statement command",
+            ))
+          },
+        }
       },
       _ => if (acknowledgedCommand(message: message) == Some(command)) {
         produce collectCommand(
           link: next,
-          buffer: rest,
+          buffer: nextBuffer,
+          offset: nextOffset,
           pending: pending,
           pool: pool,
           command: command,
@@ -1949,7 +2171,8 @@ function collectCommand(
         ) {
           Ok(queued) => collectCommand(
             link: next,
-            buffer: rest,
+            buffer: nextBuffer,
+            offset: nextOffset,
             pending: queued,
             pool: pool,
             command: command,
@@ -2358,6 +2581,20 @@ function decodeSharedAvailable(
   idle: List<SharedSession>,
   operation: QueryOperation,
 ): =SharedQueryPollStep {
+  return decodeSharedAvailableAt(
+    reactor: reactor,
+    idle: idle,
+    operation: operation,
+    offset: 0,
+  )
+}
+
+function decodeSharedAvailableAt(
+  reactor: =Reactor,
+  idle: List<SharedSession>,
+  operation: QueryOperation,
+  offset: Int,
+): =SharedQueryPollStep {
   let QueryOperation(
     session: session,
     phase: _,
@@ -2366,24 +2603,33 @@ function decodeSharedAvailable(
     commandTag: commandTag,
     rejected: rejected,
   ) = operation
-  return match wire.decode(buffer: session.buffer) {
-    NeedMore => watchSharedRead(
+  return match wire.decodeAt(buffer: session.buffer, offset: offset) {
+    NeedMoreAt => watchSharedRead(
       reactor: reactor,
       idle: idle,
-      operation: operation,
+      operation: receivingOperation(
+        session: receivedInto(
+          session: session,
+          buffer: compactBuffer(buffer: session.buffer, offset: offset),
+          pending: session.pendingNotifications,
+        ),
+        fields: fields,
+        rows: rows,
+        commandTag: commandTag,
+        rejected: rejected,
+      ),
     ),
-    DecodeFailed(error) => closeSharedPoll(
+    DecodeFailedAt(error) => closeSharedPoll(
       reactor: reactor,
       idle: idle,
       session: session,
       error: Protocol(message: error.message),
     ),
-    Decoded(message, rest) => consumeSharedMessage(
+    DecodedAt(message, nextOffset) => consumeSharedMessage(
       reactor: reactor,
       idle: idle,
-      session: receivedInto(
-        session: session, buffer: rest, pending: session.pendingNotifications,
-      ),
+      session: session,
+      offset: nextOffset,
       fields: fields,
       rows: rows,
       commandTag: commandTag,
@@ -2397,6 +2643,7 @@ function consumeSharedMessage(
   reactor: =Reactor,
   idle: List<SharedSession>,
   session: SharedSession,
+  offset: Int,
   fields: List<Field>,
   rows: List<Row>,
   commandTag: String,
@@ -2404,15 +2651,16 @@ function consumeSharedMessage(
   message: BackendMessage,
 ): =SharedQueryPollStep {
   return match message {
-    RowDescription(nextFields) => decodeSharedAvailable(
+    RowDescription(nextFields) => decodeSharedAvailableAt(
       reactor: reactor,
       idle: idle,
       operation: receivingOperation(
         session: session, fields: nextFields, rows: rows,
         commandTag: commandTag, rejected: rejected,
       ),
+      offset: offset,
     ),
-    DataRow(cells) => decodeSharedAvailable(
+    DataRow(cells) => decodeSharedAvailableAt(
       reactor: reactor,
       idle: idle,
       operation: receivingOperation(
@@ -2422,27 +2670,30 @@ function consumeSharedMessage(
         commandTag: commandTag,
         rejected: rejected,
       ),
+      offset: offset,
     ),
-    CommandComplete(tag) => decodeSharedAvailable(
+    CommandComplete(tag) => decodeSharedAvailableAt(
       reactor: reactor,
       idle: idle,
       operation: receivingOperation(
         session: session, fields: fields, rows: rows,
         commandTag: tag, rejected: rejected,
       ),
+      offset: offset,
     ),
-    ErrorResponse(errorFields) => decodeSharedAvailable(
+    ErrorResponse(errorFields) => decodeSharedAvailableAt(
       reactor: reactor,
       idle: idle,
       operation: receivingOperation(
         session: session, fields: fields, rows: rows,
         commandTag: commandTag, rejected: Some(errorFields),
       ),
+      offset: offset,
     ),
     ReadyForQuery(status) => {
       let ready = SharedSession(
         socket: session.socket,
-        buffer: session.buffer,
+        buffer: compactBuffer(buffer: session.buffer, offset: offset),
         transactionStatus: status,
         pendingNotifications: session.pendingNotifications,
       )
@@ -2472,13 +2723,14 @@ function consumeSharedMessage(
     // after SET or a configuration reload.
     ParseComplete | BindComplete | NoData | EmptyQueryResponse | NoticeResponse(_)
       | ParameterStatus(_, _) =>
-      decodeSharedAvailable(
+      decodeSharedAvailableAt(
         reactor: reactor,
         idle: idle,
         operation: receivingOperation(
           session: session, fields: fields, rows: rows,
           commandTag: commandTag, rejected: rejected,
         ),
+        offset: offset,
       ),
     PortalSuspended => closeSharedPoll(
       reactor: reactor,
@@ -2491,7 +2743,7 @@ function consumeSharedMessage(
       pending: session.pendingNotifications,
       unexpected: "unexpected PostgreSQL query response",
     ) {
-      Ok(queued) => decodeSharedAvailable(
+      Ok(queued) => decodeSharedAvailableAt(
         reactor: reactor,
         idle: idle,
         operation: receivingOperation(
@@ -2499,6 +2751,7 @@ function consumeSharedMessage(
           fields: fields, rows: rows,
           commandTag: commandTag, rejected: rejected,
         ),
+        offset: offset,
       ),
       Err(error) => closeSharedPoll(
         reactor: reactor,
@@ -3014,6 +3267,7 @@ async function drainStartup(
 function collectQuery(
   link: =Link,
   buffer: Bytes,
+  offset: Int,
   pending: NotificationQueue,
   pool: Option<Identity>,
   fields: List<Field>,
@@ -3021,12 +3275,13 @@ function collectQuery(
   commandTag: String,
   rejected: Option<List<ErrorField>>,
 ): =QueryStep {
-  return match receive(link: link, buffer: buffer) {
-    MessageFailed(error) => QueryConnectionLost(error: error),
-    MessageReceived(=next, message, rest) => match message {
+  return match receiveAt(link: link, buffer: buffer, offset: offset) {
+    MessageAtFailed(error) => QueryConnectionLost(error: error),
+    MessageAtReceived(=next, message, nextBuffer, nextOffset) => match message {
       RowDescription(nextFields) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: nextFields,
@@ -3036,7 +3291,8 @@ function collectQuery(
       ),
       DataRow(cells) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: fields,
@@ -3046,7 +3302,8 @@ function collectQuery(
       ),
       CommandComplete(tag) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: fields,
@@ -3056,7 +3313,8 @@ function collectQuery(
       ),
       ErrorResponse(errorFields) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: fields,
@@ -3066,8 +3324,11 @@ function collectQuery(
       ),
       ReadyForQuery(status) => {
         let =client = Client(
-          link: next, buffer: rest, transactionStatus: status,
-          pendingNotifications: pending, pool: pool,
+          link: next,
+          buffer: compactBuffer(buffer: nextBuffer, offset: nextOffset),
+          transactionStatus: status,
+          pendingNotifications: pending,
+          pool: pool,
         )
         produce match rejected {
           Some(errorFields) => QueryRejected(client: client, fields: errorFields),
@@ -3087,7 +3348,8 @@ function collectQuery(
       ParseComplete | BindComplete | NoData | EmptyQueryResponse | NoticeResponse(_)
         | ParameterStatus(_, _) => collectQuery(
         link: next,
-        buffer: rest,
+        buffer: nextBuffer,
+        offset: nextOffset,
         pending: pending,
         pool: pool,
         fields: fields,
@@ -3108,7 +3370,8 @@ function collectQuery(
       ) {
         Ok(queued) => collectQuery(
           link: next,
-          buffer: rest,
+          buffer: nextBuffer,
+          offset: nextOffset,
           pending: queued,
           pool: pool,
           fields: fields,
@@ -3125,12 +3388,878 @@ function collectQuery(
   }
 }
 
+function timeoutError(operation: String): SystemError {
+  return SystemError(
+    kind: TimedOut,
+    operation: operation,
+    subject: None,
+    code: None,
+    message: "operation timed out",
+  )
+}
+
+function appendReceivedChunk(
+  remaining: Bytes,
+  chunk: Bytes,
+): Result<Bytes, PostgresError> {
+  return match bytes.length(of: remaining) + bytes.length(of: chunk) {
+    Err(_) => Err(Protocol(message: "PostgreSQL receive buffer overflow")),
+    Ok(length) => if (length > maximumBufferedBytes) {
+      produce Err(Protocol(message: "PostgreSQL receive buffer exceeds 64 MiB"))
+    } else if (bytes.length(of: remaining) == 0) {
+      produce Ok(chunk)
+    } else {
+      produce Ok(bytes.concat(left: remaining, right: chunk))
+    },
+  }
+}
+
+function completeBatchStatement(
+  state: BatchState,
+  entry: BatchEntry,
+): BatchStepOutcome {
+  return match state.completedCount + 1 {
+    Err(_) => BatchProtocolError(error: Protocol(
+      message: "PostgreSQL batch response count overflow",
+    )),
+    Ok(nextCompletedCount) => if (nextCompletedCount > state.expectedCount) {
+      produce BatchProtocolError(error: Protocol(
+        message: "PostgreSQL batch returned more results than statements",
+      ))
+    } else {
+      let nextPhase = if (nextCompletedCount == state.expectedCount) {
+        produce AwaitingReadyForQuery
+      } else {
+        produce AwaitingParseComplete
+      }
+      produce BatchContinue(state: BatchState(
+        expectedCount: state.expectedCount,
+        completedCount: nextCompletedCount,
+        completed: list.prepend(item: entry, onto: state.completed),
+        phase: nextPhase,
+        fields: [],
+        rows: [],
+        rejected: None,
+        pending: state.pending,
+      ))
+    },
+  }
+}
+
+function stepBatchMessage(
+  state: BatchState,
+  message: BackendMessage,
+  writeComplete: Bool,
+): BatchStepOutcome {
+  return match message {
+    NoticeResponse(_) | ParameterStatus(_, _) => BatchContinue(state: state),
+    PortalSuspended => BatchProtocolError(error: Protocol(
+      message: "unexpected PortalSuspended for unbounded execute",
+    )),
+    ReadyForQuery(status) => if (!writeComplete) {
+      produce BatchProtocolError(error: Protocol(
+        message: "unexpected PostgreSQL ReadyForQuery before batch write completed",
+      ))
+    } else {
+      produce match state.rejected {
+        Some(BatchRejection(index, errorFields)) => BatchFinishedRejected(
+          index: index,
+          fields: errorFields,
+          status: status,
+          pending: state.pending,
+        ),
+        None => if (state.phase == AwaitingReadyForQuery
+          && state.completedCount == state.expectedCount) {
+          produce BatchFinishedSucceeded(
+            results: finalizeBatchResults(
+              entries: state.completed,
+              status: status,
+              acc: [],
+            ),
+            status: status,
+            pending: state.pending,
+          )
+        } else {
+          produce BatchProtocolError(error: Protocol(
+            message: "PostgreSQL batch ended before all statements completed",
+          ))
+        },
+      }
+    },
+    ErrorResponse(errorFields) => match state.rejected {
+      Some(existing) => BatchContinue(state: BatchState(
+        expectedCount: state.expectedCount,
+        completedCount: state.completedCount,
+        completed: state.completed,
+        phase: AwaitingReadyForQuery,
+        fields: [],
+        rows: [],
+        rejected: Some(existing),
+        pending: state.pending,
+      )),
+      None => {
+        let errorIndex = if (state.phase == AwaitingReadyForQuery) {
+          produce None
+        } else {
+          produce Some(state.completedCount)
+        }
+        produce BatchContinue(state: BatchState(
+          expectedCount: state.expectedCount,
+          completedCount: state.completedCount,
+          completed: state.completed,
+          phase: AwaitingReadyForQuery,
+          fields: [],
+          rows: [],
+          rejected: Some(BatchRejection(index: errorIndex, fields: errorFields)),
+          pending: state.pending,
+        ))
+      },
+    },
+    ParseComplete => match state.rejected {
+      Some(_) => BatchProtocolError(error: Protocol(
+        message: "unexpected PostgreSQL ParseComplete after ErrorResponse",
+      )),
+      None => match state.phase {
+        AwaitingParseComplete => BatchContinue(state: BatchState(
+          expectedCount: state.expectedCount,
+          completedCount: state.completedCount,
+          completed: state.completed,
+          phase: AwaitingBindComplete,
+          fields: [],
+          rows: [],
+          rejected: None,
+          pending: state.pending,
+        )),
+        _ => BatchProtocolError(error: Protocol(
+          message: "unexpected PostgreSQL ParseComplete",
+        )),
+      },
+    },
+    BindComplete => match state.rejected {
+      Some(_) => BatchProtocolError(error: Protocol(
+        message: "unexpected PostgreSQL BindComplete after ErrorResponse",
+      )),
+      None => match state.phase {
+        AwaitingBindComplete => BatchContinue(state: BatchState(
+          expectedCount: state.expectedCount,
+          completedCount: state.completedCount,
+          completed: state.completed,
+          phase: AwaitingDescribe,
+          fields: [],
+          rows: [],
+          rejected: None,
+          pending: state.pending,
+        )),
+        _ => BatchProtocolError(error: Protocol(
+          message: "unexpected PostgreSQL BindComplete",
+        )),
+      },
+    },
+    RowDescription(nextFields) => match state.rejected {
+      Some(_) => BatchProtocolError(error: Protocol(
+        message: "unexpected PostgreSQL RowDescription after ErrorResponse",
+      )),
+      None => match state.phase {
+        AwaitingDescribe => BatchContinue(state: BatchState(
+          expectedCount: state.expectedCount,
+          completedCount: state.completedCount,
+          completed: state.completed,
+          phase: AwaitingRowsOrComplete,
+          fields: nextFields,
+          rows: [],
+          rejected: None,
+          pending: state.pending,
+        )),
+        _ => BatchProtocolError(error: Protocol(
+          message: "unexpected PostgreSQL RowDescription",
+        )),
+      },
+    },
+    NoData => match state.rejected {
+      Some(_) => BatchProtocolError(error: Protocol(
+        message: "unexpected PostgreSQL NoData after ErrorResponse",
+      )),
+      None => match state.phase {
+        AwaitingDescribe => BatchContinue(state: BatchState(
+          expectedCount: state.expectedCount,
+          completedCount: state.completedCount,
+          completed: state.completed,
+          phase: AwaitingNoDataComplete,
+          fields: [],
+          rows: [],
+          rejected: None,
+          pending: state.pending,
+        )),
+        _ => BatchProtocolError(error: Protocol(
+          message: "unexpected PostgreSQL NoData",
+        )),
+      },
+    },
+    DataRow(cells) => match state.rejected {
+      Some(_) => BatchProtocolError(error: Protocol(
+        message: "unexpected PostgreSQL DataRow after ErrorResponse",
+      )),
+      None => match state.phase {
+        AwaitingRowsOrComplete => BatchContinue(state: BatchState(
+          expectedCount: state.expectedCount,
+          completedCount: state.completedCount,
+          completed: state.completed,
+          phase: AwaitingRowsOrComplete,
+          fields: state.fields,
+          rows: list.prepend(item: Row(cells: cells), onto: state.rows),
+          rejected: None,
+          pending: state.pending,
+        )),
+        _ => BatchProtocolError(error: Protocol(
+          message: "unexpected PostgreSQL DataRow",
+        )),
+      },
+    },
+    CommandComplete(tag) => match state.rejected {
+      Some(_) => BatchProtocolError(error: Protocol(
+        message: "unexpected PostgreSQL CommandComplete after ErrorResponse",
+      )),
+      None => match state.phase {
+        AwaitingRowsOrComplete | AwaitingNoDataComplete => completeBatchStatement(
+          state: state,
+          entry: BatchEntry(
+            fields: state.fields,
+            rows: list.reverse(of: state.rows),
+            commandTag: tag,
+          ),
+        ),
+        _ => BatchProtocolError(error: Protocol(
+          message: "unexpected PostgreSQL CommandComplete",
+        )),
+      },
+    },
+    EmptyQueryResponse => match state.rejected {
+      Some(_) => BatchProtocolError(error: Protocol(
+        message: "unexpected PostgreSQL EmptyQueryResponse after ErrorResponse",
+      )),
+      None => match state.phase {
+        AwaitingNoDataComplete => completeBatchStatement(
+          state: state,
+          entry: BatchEntry(fields: [], rows: [], commandTag: ""),
+        ),
+        _ => BatchProtocolError(error: Protocol(
+          message: "unexpected PostgreSQL EmptyQueryResponse",
+        )),
+      },
+    },
+    _ => match queueNotification(
+      message: message,
+      pending: state.pending,
+      unexpected: "unexpected PostgreSQL batch query response",
+    ) {
+      Ok(queued) => BatchContinue(state: BatchState(
+        expectedCount: state.expectedCount,
+        completedCount: state.completedCount,
+        completed: state.completed,
+        phase: state.phase,
+        fields: state.fields,
+        rows: state.rows,
+        rejected: state.rejected,
+        pending: queued,
+      )),
+      Err(error) => BatchProtocolError(error: error),
+    },
+  }
+}
+
+function drivePlainBatch(
+  reactor: =Reactor,
+  handle: SocketHandle,
+  timeout: WaitTimeout,
+  pool: Option<Identity>,
+  contents: Bytes,
+  writeOffset: Int,
+  watchingWrite: Bool,
+  buffer: Bytes,
+  readOffset: Int,
+  state: BatchState,
+): =BatchQueryStep {
+  let totalWrite = bytes.length(of: contents)
+  let writeComplete = writeOffset >= totalWrite
+  return match wire.decodeAt(buffer: buffer, offset: readOffset) {
+    DecodeFailedAt(error) => {
+      let _ = net.close(reactor: reactor)
+      produce BatchConnectionLost(error: Protocol(message: error.message))
+    },
+    DecodedAt(message, nextReadOffset) => match stepBatchMessage(
+      state: state,
+      message: message,
+      writeComplete: writeComplete,
+    ) {
+      BatchContinue(nextState) => drivePlainBatch(
+        reactor: reactor,
+        handle: handle,
+        timeout: timeout,
+        pool: pool,
+        contents: contents,
+        writeOffset: writeOffset,
+        watchingWrite: watchingWrite,
+        buffer: buffer,
+        readOffset: nextReadOffset,
+        state: nextState,
+      ),
+      BatchProtocolError(error) => {
+        let _ = net.close(reactor: reactor)
+        produce BatchConnectionLost(error: error)
+      },
+      BatchFinishedSucceeded(results, status, pending) => BatchSucceeded(
+        client: Client(
+          link: Plain(reactor: reactor, handle: handle, timeout: timeout),
+          buffer: compactBuffer(buffer: buffer, offset: nextReadOffset),
+          transactionStatus: status,
+          pendingNotifications: pending,
+          pool: pool,
+        ),
+        results: results,
+      ),
+      BatchFinishedRejected(index, fields, status, pending) => BatchRejected(
+        client: Client(
+          link: Plain(reactor: reactor, handle: handle, timeout: timeout),
+          buffer: compactBuffer(buffer: buffer, offset: nextReadOffset),
+          transactionStatus: status,
+          pendingNotifications: pending,
+          pool: pool,
+        ),
+        index: index,
+        fields: fields,
+      ),
+    },
+    NeedMoreAt => {
+      let remaining = compactBuffer(buffer: buffer, offset: readOffset)
+      let connection = tcp.connection(handle: handle)
+      produce if (!writeComplete) {
+        produce match net.writeFrom(
+          reactor: reactor,
+          connection: connection,
+          contents: contents,
+          from: writeOffset,
+        ) {
+          WriteProgress(=afterWrite, count) => match writeOffset + count {
+            Err(_) => {
+              let _ = net.close(reactor: afterWrite)
+              produce BatchConnectionLost(error: Protocol(
+                message: "PostgreSQL batch write offset overflow",
+              ))
+            },
+            Ok(nextWriteOffset) => if (nextWriteOffset >= totalWrite && watchingWrite) {
+              produce match net.watch(
+                reactor: afterWrite,
+                connection: connection,
+                interest: Readable,
+              ) {
+                WatchFailed(=failed, error) => {
+                  let _ = net.close(reactor: failed)
+                  produce BatchConnectionLost(error: Transport(error: error))
+                },
+                Watching(=afterReset) => drivePlainBatch(
+                  reactor: afterReset,
+                  handle: handle,
+                  timeout: timeout,
+                  pool: pool,
+                  contents: contents,
+                  writeOffset: nextWriteOffset,
+                  watchingWrite: false,
+                  buffer: remaining,
+                  readOffset: 0,
+                  state: state,
+                ),
+              }
+            } else {
+              produce drivePlainBatch(
+                reactor: afterWrite,
+                handle: handle,
+                timeout: timeout,
+                pool: pool,
+                contents: contents,
+                writeOffset: nextWriteOffset,
+                watchingWrite: watchingWrite,
+                buffer: remaining,
+                readOffset: 0,
+                state: state,
+              )
+            },
+          },
+          WriteFailed(=afterWrite, error) => {
+            let _ = net.close(reactor: afterWrite)
+            produce BatchConnectionLost(error: Transport(error: error))
+          },
+          WriteWouldBlock(=afterWrite) => match net.read(
+            reactor: afterWrite,
+            connection: connection,
+            maximumBytes: 65536,
+          ) {
+            ReadData(=afterRead, chunk) => match appendReceivedChunk(
+              remaining: remaining,
+              chunk: chunk,
+            ) {
+              Err(error) => {
+                let _ = net.close(reactor: afterRead)
+                produce BatchConnectionLost(error: error)
+              },
+              Ok(nextBuffer) => drivePlainBatch(
+                reactor: afterRead,
+                handle: handle,
+                timeout: timeout,
+                pool: pool,
+                contents: contents,
+                writeOffset: writeOffset,
+                watchingWrite: watchingWrite,
+                buffer: nextBuffer,
+                readOffset: 0,
+                state: state,
+              ),
+            },
+            ReadEnd(=afterRead) => {
+              let _ = net.close(reactor: afterRead)
+              produce BatchConnectionLost(error: ConnectionClosed)
+            },
+            ReadFailed(=afterRead, error) => {
+              let _ = net.close(reactor: afterRead)
+              produce BatchConnectionLost(error: Transport(error: error))
+            },
+            ReadWouldBlock(=afterRead) => if (watchingWrite) {
+              produce waitPlainBatch(
+                reactor: afterRead,
+                handle: handle,
+                timeout: timeout,
+                pool: pool,
+                contents: contents,
+                writeOffset: writeOffset,
+                buffer: remaining,
+                state: state,
+              )
+            } else {
+              produce match net.watch(
+                reactor: afterRead,
+                connection: connection,
+                interest: ReadableAndWritable,
+              ) {
+                WatchFailed(=failed, error) => {
+                  let _ = net.close(reactor: failed)
+                  produce BatchConnectionLost(error: Transport(error: error))
+                },
+                Watching(=afterWatch) => waitPlainBatch(
+                  reactor: afterWatch,
+                  handle: handle,
+                  timeout: timeout,
+                  pool: pool,
+                  contents: contents,
+                  writeOffset: writeOffset,
+                  buffer: remaining,
+                  state: state,
+                ),
+              }
+            },
+          },
+        }
+      } else {
+        produce match plainReadChunk(
+          reactor: reactor,
+          handle: handle,
+          timeout: timeout,
+        ) {
+          ChunkFailed(error) => BatchConnectionLost(error: error),
+          ChunkEnd(=ended) => {
+            let _ = closeLink(link: ended)
+            produce BatchConnectionLost(error: ConnectionClosed)
+          },
+          Chunk(=nextLink, chunk) => match nextLink {
+            Plain(=nextReactor, nextHandle, nextTimeout) => match appendReceivedChunk(
+              remaining: remaining,
+              chunk: chunk,
+            ) {
+              Err(error) => {
+                let _ = net.close(reactor: nextReactor)
+                produce BatchConnectionLost(error: error)
+              },
+              Ok(nextBuffer) => drivePlainBatch(
+                reactor: nextReactor,
+                handle: nextHandle,
+                timeout: nextTimeout,
+                pool: pool,
+                contents: contents,
+                writeOffset: writeOffset,
+                watchingWrite: false,
+                buffer: nextBuffer,
+                readOffset: 0,
+                state: state,
+              ),
+            },
+            Encrypted(=stream, _) => {
+              let _ = tls.close(stream: stream)
+              produce BatchConnectionLost(error: Protocol(
+                message: "unexpected encrypted link in plaintext batch",
+              ))
+            },
+          },
+        }
+      }
+    },
+  }
+}
+
+function waitPlainBatch(
+  reactor: =Reactor,
+  handle: SocketHandle,
+  timeout: WaitTimeout,
+  pool: Option<Identity>,
+  contents: Bytes,
+  writeOffset: Int,
+  buffer: Bytes,
+  state: BatchState,
+): =BatchQueryStep {
+  return match net.wait(reactor: reactor, timeout: timeout) {
+    Ready(=afterWait, _) => drivePlainBatch(
+      reactor: afterWait,
+      handle: handle,
+      timeout: timeout,
+      pool: pool,
+      contents: contents,
+      writeOffset: writeOffset,
+      watchingWrite: true,
+      buffer: buffer,
+      readOffset: 0,
+      state: state,
+    ),
+    WaitTimedOut(=afterWait) => {
+      let _ = net.close(reactor: afterWait)
+      produce BatchConnectionLost(error: Transport(
+        error: timeoutError(operation: "postgres.queryBatch"),
+      ))
+    },
+    ReactorWaitFailed(=afterWait, error) => {
+      let _ = net.close(reactor: afterWait)
+      produce BatchConnectionLost(error: Transport(error: error))
+    },
+  }
+}
+
+function driveTlsBatchExchange(
+  exchange: =TlsExchange,
+  timeoutMilliseconds: Int,
+  pool: Option<Identity>,
+  buffer: Bytes,
+  readOffset: Int,
+  state: BatchState,
+): =BatchQueryStep {
+  return match wire.decodeAt(buffer: buffer, offset: readOffset) {
+    DecodeFailedAt(error) => {
+      let _ = tls.abortExchange(exchange: exchange)
+      produce BatchConnectionLost(error: Protocol(message: error.message))
+    },
+    DecodedAt(message, nextReadOffset) => match stepBatchMessage(
+      state: state,
+      message: message,
+      writeComplete: false,
+    ) {
+      BatchContinue(nextState) => driveTlsBatchExchange(
+        exchange: exchange,
+        timeoutMilliseconds: timeoutMilliseconds,
+        pool: pool,
+        buffer: buffer,
+        readOffset: nextReadOffset,
+        state: nextState,
+      ),
+      BatchProtocolError(error) => {
+        let _ = tls.abortExchange(exchange: exchange)
+        produce BatchConnectionLost(error: error)
+      },
+      BatchFinishedSucceeded(_, _, _) | BatchFinishedRejected(_, _, _, _) => {
+        let _ = tls.abortExchange(exchange: exchange)
+        produce BatchConnectionLost(error: Protocol(
+          message: "unexpected PostgreSQL ReadyForQuery before batch write completed",
+        ))
+      },
+    },
+    NeedMoreAt => {
+      let remaining = compactBuffer(buffer: buffer, offset: readOffset)
+      produce match tls.stepExchange(exchange: exchange) {
+        TlsExchangeData(=nextExchange, chunk) => match appendReceivedChunk(
+          remaining: remaining,
+          chunk: chunk,
+        ) {
+          Err(error) => {
+            let _ = tls.abortExchange(exchange: nextExchange)
+            produce BatchConnectionLost(error: error)
+          },
+          Ok(nextBuffer) => driveTlsBatchExchange(
+            exchange: nextExchange,
+            timeoutMilliseconds: timeoutMilliseconds,
+            pool: pool,
+            buffer: nextBuffer,
+            readOffset: 0,
+            state: state,
+          ),
+        },
+        TlsExchangeWritten(=stream) => collectTlsBatchAfterWrite(
+          stream: stream,
+          timeoutMilliseconds: timeoutMilliseconds,
+          pool: pool,
+          buffer: remaining,
+          readOffset: 0,
+          state: state,
+        ),
+        TlsExchangeEof(=reactor) => {
+          let _ = net.close(reactor: reactor)
+          produce BatchConnectionLost(error: ConnectionClosed)
+        },
+        TlsExchangeFailed(=reactor, error) => {
+          let _ = net.close(reactor: reactor)
+          produce BatchConnectionLost(error: Tls(error: error))
+        },
+      }
+    },
+  }
+}
+
+function collectTlsBatchAfterWrite(
+  stream: =TlsStream,
+  timeoutMilliseconds: Int,
+  pool: Option<Identity>,
+  buffer: Bytes,
+  readOffset: Int,
+  state: BatchState,
+): =BatchQueryStep {
+  return match wire.decodeAt(buffer: buffer, offset: readOffset) {
+    DecodeFailedAt(error) => {
+      let _ = tls.close(stream: stream)
+      produce BatchConnectionLost(error: Protocol(message: error.message))
+    },
+    DecodedAt(message, nextReadOffset) => match stepBatchMessage(
+      state: state,
+      message: message,
+      writeComplete: true,
+    ) {
+      BatchContinue(nextState) => collectTlsBatchAfterWrite(
+        stream: stream,
+        timeoutMilliseconds: timeoutMilliseconds,
+        pool: pool,
+        buffer: buffer,
+        readOffset: nextReadOffset,
+        state: nextState,
+      ),
+      BatchProtocolError(error) => {
+        let _ = tls.close(stream: stream)
+        produce BatchConnectionLost(error: error)
+      },
+      BatchFinishedSucceeded(results, status, pending) => BatchSucceeded(
+        client: Client(
+          link: Encrypted(stream: stream, timeoutMilliseconds: timeoutMilliseconds),
+          buffer: compactBuffer(buffer: buffer, offset: nextReadOffset),
+          transactionStatus: status,
+          pendingNotifications: pending,
+          pool: pool,
+        ),
+        results: results,
+      ),
+      BatchFinishedRejected(index, fields, status, pending) => BatchRejected(
+        client: Client(
+          link: Encrypted(stream: stream, timeoutMilliseconds: timeoutMilliseconds),
+          buffer: compactBuffer(buffer: buffer, offset: nextReadOffset),
+          transactionStatus: status,
+          pendingNotifications: pending,
+          pool: pool,
+        ),
+        index: index,
+        fields: fields,
+      ),
+    },
+    NeedMoreAt => {
+      let remaining = compactBuffer(buffer: buffer, offset: readOffset)
+      produce match tls.read(
+        stream: stream,
+        maximumBytes: 65536,
+        timeoutMilliseconds: timeoutMilliseconds,
+      ) {
+        TlsReadFailed(=reactor, error) => {
+          let _ = net.close(reactor: reactor)
+          produce BatchConnectionLost(error: Tls(error: error))
+        },
+        TlsEnd(=ended) => {
+          let _ = tls.close(stream: ended)
+          produce BatchConnectionLost(error: ConnectionClosed)
+        },
+        TlsData(=nextStream, chunk) => match appendReceivedChunk(
+          remaining: remaining,
+          chunk: chunk,
+        ) {
+          Err(error) => {
+            let _ = tls.close(stream: nextStream)
+            produce BatchConnectionLost(error: error)
+          },
+          Ok(nextBuffer) => collectTlsBatchAfterWrite(
+            stream: nextStream,
+            timeoutMilliseconds: timeoutMilliseconds,
+            pool: pool,
+            buffer: nextBuffer,
+            readOffset: 0,
+            state: state,
+          ),
+        },
+      }
+    },
+  }
+}
+
+function finalizeBatchResults(
+  entries: List<BatchEntry>,
+  status: TransactionStatus,
+  acc: List<QueryResult>,
+): List<QueryResult> {
+  return match entries {
+    [] => acc,
+    [BatchEntry(fields, rows, commandTag), ...rest] => finalizeBatchResults(
+      entries: rest,
+      status: status,
+      acc: list.prepend(
+        item: QueryResult(
+          fields: fields,
+          rows: rows,
+          commandTag: commandTag,
+          transactionStatus: status,
+        ),
+        onto: acc,
+      ),
+    ),
+  }
+}
+
+function plainSendFrom(
+  reactor: =Reactor,
+  handle: SocketHandle,
+  timeout: WaitTimeout,
+  contents: Bytes,
+  offset: Int,
+): =SendStep {
+  if (offset >= bytes.length(of: contents)) {
+    return Sent(link: Plain(reactor: reactor, handle: handle, timeout: timeout))
+  }
+  let connection = tcp.connection(handle: handle)
+  return match net.writeFrom(
+    reactor: reactor,
+    connection: connection,
+    contents: contents,
+    from: offset,
+  ) {
+    WriteProgress(=next, count) => match offset + count {
+      Ok(nextOffset) => plainSendFrom(
+        reactor: next,
+        handle: handle,
+        timeout: timeout,
+        contents: contents,
+        offset: nextOffset,
+      ),
+      Err(_) => {
+        let _ = net.close(reactor: next)
+        produce SendFailed(error: Transport(
+          error: timeoutError(operation: "socket.write"),
+        ))
+      },
+    },
+    WriteFailed(=next, error) => {
+      let _ = net.close(reactor: next)
+      produce SendFailed(error: Transport(error: error))
+    },
+    WriteWouldBlock(=next) => match net.watch(
+      reactor: next,
+      connection: connection,
+      interest: Writable,
+    ) {
+      WatchFailed(=afterWatch, error) => {
+        let _ = net.close(reactor: afterWatch)
+        produce SendFailed(error: Transport(error: error))
+      },
+      Watching(=afterWatch) => match net.wait(
+        reactor: afterWatch,
+        timeout: timeout,
+      ) {
+        Ready(=afterWait, _) => match net.watch(
+          reactor: afterWait,
+          connection: connection,
+          interest: Readable,
+        ) {
+          WatchFailed(=afterReset, error) => {
+            let _ = net.close(reactor: afterReset)
+            produce SendFailed(error: Transport(error: error))
+          },
+          Watching(=afterReset) => plainSendFrom(
+            reactor: afterReset,
+            handle: handle,
+            timeout: timeout,
+            contents: contents,
+            offset: offset,
+          ),
+        },
+        WaitTimedOut(=afterWait) => {
+          let _ = net.close(reactor: afterWait)
+          produce SendFailed(error: Transport(
+            error: timeoutError(operation: "socket.write"),
+          ))
+        },
+        ReactorWaitFailed(=afterWait, error) => {
+          let _ = net.close(reactor: afterWait)
+          produce SendFailed(error: Transport(error: error))
+        },
+      },
+    },
+  }
+}
+
+function plainReadChunk(
+  reactor: =Reactor,
+  handle: SocketHandle,
+  timeout: WaitTimeout,
+): =ChunkStep {
+  return match net.read(
+    reactor: reactor,
+    connection: tcp.connection(handle: handle),
+    maximumBytes: 65536,
+  ) {
+    ReadData(=next, chunk) => Chunk(
+      link: Plain(reactor: next, handle: handle, timeout: timeout),
+      bytes: chunk,
+    ),
+    ReadEnd(=next) => ChunkEnd(
+      link: Plain(reactor: next, handle: handle, timeout: timeout),
+    ),
+    ReadFailed(=next, error) => {
+      let _ = net.close(reactor: next)
+      produce ChunkFailed(error: Transport(error: error))
+    },
+    ReadWouldBlock(=next) => match net.wait(reactor: next, timeout: timeout) {
+      Ready(=afterWait, _) => plainReadChunk(
+        reactor: afterWait,
+        handle: handle,
+        timeout: timeout,
+      ),
+      WaitTimedOut(=afterWait) => {
+        let _ = net.close(reactor: afterWait)
+        produce ChunkFailed(error: Transport(
+          error: timeoutError(operation: "socket.read"),
+        ))
+      },
+      ReactorWaitFailed(=afterWait, error) => {
+        let _ = net.close(reactor: afterWait)
+        produce ChunkFailed(error: Transport(error: error))
+      },
+    },
+  }
+}
+
 function send(link: =Link, contents: Bytes): =SendStep {
   return match link {
-    Plain(=socket) => match tcp.write(socket: socket, contents: contents) {
-      SocketWritten(=next) => Sent(link: Plain(socket: next)),
-      SocketWriteFailed(error) => SendFailed(error: Transport(error: error)),
-    },
+    Plain(=reactor, handle, timeout) => plainSendFrom(
+      reactor: reactor,
+      handle: handle,
+      timeout: timeout,
+      contents: contents,
+      offset: 0,
+    ),
     Encrypted(=stream, timeoutMilliseconds) => match tls.write(
       stream: stream,
       contents: contents,
@@ -3150,11 +4279,11 @@ function send(link: =Link, contents: Bytes): =SendStep {
 
 function readChunk(link: =Link): =ChunkStep {
   return match link {
-    Plain(=socket) => match tcp.read(socket: socket, maximumBytes: 65536) {
-      SocketData(=next, chunk) => Chunk(link: Plain(socket: next), bytes: chunk),
-      SocketEnd(=ended) => ChunkEnd(link: Plain(socket: ended)),
-      SocketReadFailed(error) => ChunkFailed(error: Transport(error: error)),
-    },
+    Plain(=reactor, handle, timeout) => plainReadChunk(
+      reactor: reactor,
+      handle: handle,
+      timeout: timeout,
+    ),
     Encrypted(=stream, timeoutMilliseconds) => match tls.read(
       stream: stream,
       maximumBytes: 65536,
@@ -3178,7 +4307,7 @@ function readChunk(link: =Link): =ChunkStep {
 
 function closeLink(link: =Link): Result<ClientClosed, PostgresError> {
   return match link {
-    Plain(=socket) => match tcp.close(socket: socket) {
+    Plain(=reactor, _, _) => match net.close(reactor: reactor) {
       Ok(_) => Ok(ClientClosed),
       Err(error) => Err(Transport(error: error)),
     },
@@ -3189,41 +4318,73 @@ function closeLink(link: =Link): Result<ClientClosed, PostgresError> {
   }
 }
 
-function receive(link: =Link, buffer: Bytes): =MessageStep {
-  return match wire.decode(buffer: buffer) {
-    Decoded(message, rest) => MessageReceived(
+function compactBuffer(buffer: Bytes, offset: Int): Bytes {
+  let length = bytes.length(of: buffer)
+  if (offset <= 0) {
+    return buffer
+  }
+  if (offset >= length) {
+    return bytes.empty
+  }
+  return bytes.slice(of: buffer, from: offset, to: length)
+}
+
+function receiveAt(link: =Link, buffer: Bytes, offset: Int): =MessageAtStep {
+  return match wire.decodeAt(buffer: buffer, offset: offset) {
+    DecodedAt(message, nextOffset) => MessageAtReceived(
       link: link,
       message: message,
-      rest: rest,
+      buffer: buffer,
+      nextOffset: nextOffset,
     ),
-    DecodeFailed(error) => {
+    DecodeFailedAt(error) => {
       let _ = closeLink(link: link)
-      produce MessageFailed(error: Protocol(message: error.message))
+      produce MessageAtFailed(error: Protocol(message: error.message))
     },
-    NeedMore => match readChunk(link: link) {
-      ChunkFailed(error) => MessageFailed(error: error),
-      ChunkEnd(=ended) => {
-        let _ = closeLink(link: ended)
-        produce MessageFailed(error: ConnectionClosed)
-      },
-      Chunk(=next, chunk) => match bytes.length(of: buffer) + bytes.length(of: chunk) {
-        Err(_) => {
-          let _ = closeLink(link: next)
-          produce MessageFailed(error: Protocol(message: "PostgreSQL receive buffer overflow"))
+    NeedMoreAt => {
+      let remaining = compactBuffer(buffer: buffer, offset: offset)
+      produce match readChunk(link: link) {
+        ChunkFailed(error) => MessageAtFailed(error: error),
+        ChunkEnd(=ended) => {
+          let _ = closeLink(link: ended)
+          produce MessageAtFailed(error: ConnectionClosed)
         },
-        Ok(length) => if (length > maximumBufferedBytes) {
-          let _ = closeLink(link: next)
-          produce MessageFailed(error: Protocol(
-            message: "PostgreSQL receive buffer exceeds 64 MiB",
-          ))
-        } else {
-          produce receive(
-            link: next,
-            buffer: bytes.concat(left: buffer, right: chunk),
-          )
+        Chunk(=next, chunk) => match bytes.length(of: remaining) + bytes.length(of: chunk) {
+          Err(_) => {
+            let _ = closeLink(link: next)
+            produce MessageAtFailed(error: Protocol(message: "PostgreSQL receive buffer overflow"))
+          },
+          Ok(length) => if (length > maximumBufferedBytes) {
+            let _ = closeLink(link: next)
+            produce MessageAtFailed(error: Protocol(
+              message: "PostgreSQL receive buffer exceeds 64 MiB",
+            ))
+          } else {
+            let nextBuffer = if (bytes.length(of: remaining) == 0) {
+              produce chunk
+            } else {
+              produce bytes.concat(left: remaining, right: chunk)
+            }
+            produce receiveAt(
+              link: next,
+              buffer: nextBuffer,
+              offset: 0,
+            )
+          },
         },
-      },
+      }
     },
+  }
+}
+
+function receive(link: =Link, buffer: Bytes): =MessageStep {
+  return match receiveAt(link: link, buffer: buffer, offset: 0) {
+    MessageAtFailed(error) => MessageFailed(error: error),
+    MessageAtReceived(=next, message, nextBuffer, nextOffset) => MessageReceived(
+      link: next,
+      message: message,
+      rest: compactBuffer(buffer: nextBuffer, offset: nextOffset),
+    ),
   }
 }
 
