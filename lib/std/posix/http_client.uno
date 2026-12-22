@@ -1691,7 +1691,8 @@ export function pooledRequest(
     Err(HttpError(message)) => invalid(message: message),
   }
   let headerLines = try block
-  let head = methodText(method: method) + " " + path + urlSyntax.search(url: target) + " HTTP/1.1\u{D}\n"
+  let requestTarget = encodeTarget(text: path + urlSyntax.search(url: target))
+  let head = methodText(method: method) + " " + requestTarget + " HTTP/1.1\u{D}\n"
     + "Host: " + authority + match target.port {
       None => "",
       Some(port) => ":" + int.toString(of: port),
@@ -1710,6 +1711,73 @@ export function pooledRequest(
     timeoutMilliseconds: timeoutMilliseconds,
     maximumResponseBytes: maximumResponseBytes,
   ))
+}
+
+/// Percent-encode every byte that is not visible ASCII (RFC 9112 section 3.2);
+/// uno:url leaves non-ASCII characters as they are.
+function encodeTarget(text: String): String {
+  let encoded = bytes.fromUtf8(of: text)
+  return string.join(
+    items: list.reverse(of: encodeTargetFrom(encoded: encoded, start: 0, at: 0, reversed: [])),
+    separator: "",
+  )
+}
+
+function encodeTargetFrom(
+  encoded: Bytes,
+  start: Int,
+  at: Int,
+  reversed: List<String>,
+): List<String> {
+  return match bytes.readU8(of: encoded, at: at) {
+    Err(_) => list.prepend(
+      item: visibleText(encoded: encoded, from: start, to: at),
+      onto: reversed,
+    ),
+    Ok(byte) => if (byte > 32 && byte < 127) {
+      produce encodeTargetFrom(
+        encoded: encoded,
+        start: start,
+        at: plus(left: at, right: 1),
+        reversed: reversed,
+      )
+    } else {
+      let next = plus(left: at, right: 1)
+      let visible = list.prepend(
+        item: visibleText(encoded: encoded, from: start, to: at),
+        onto: reversed,
+      )
+      produce encodeTargetFrom(
+        encoded: encoded,
+        start: next,
+        at: next,
+        reversed: list.prepend(item: percentByte(byte: byte), onto: visible),
+      )
+    },
+  }
+}
+
+function visibleText(encoded: Bytes, from: Int, to: Int): String {
+  return match bytes.toUtf8(of: bytes.slice(of: encoded, from: from, to: to)) {
+    Some(text) => text,
+    None => panic("visible ASCII is not UTF-8"),
+  }
+}
+
+function percentByte(byte: Int): String {
+  let low = match byte % 16 {
+    Ok(value) => value,
+    Err(_) => panic("HTTP pool arithmetic overflow"),
+  }
+  let high = match minus(left: byte, right: low) / 16 {
+    Ok(value) => value,
+    Err(_) => panic("HTTP pool arithmetic overflow"),
+  }
+  return "%" + hexDigit(value: high) + hexDigit(value: low)
+}
+
+function hexDigit(value: Int): String {
+  return string.slice(of: "0123456789ABCDEF", from: value, to: plus(left: value, right: 1))
 }
 
 function requestOrigin(target: Url): Result<Origin, HttpClientError> {
@@ -2755,8 +2823,8 @@ function skipTrailers(
   }
 }
 
-/// One CRLF-terminated line without its terminator. A bare CR or LF is an
-/// error: implementations disagree on whether it ends the line, which is how
+/// One CRLF-terminated line without its terminator. A bare CR or LF, or a
+/// NUL, is an error: implementations disagree on whether it ends the line, which is how
 /// chunked messages are smuggled.
 function readLine(
   transport: =Transport,
@@ -2767,7 +2835,7 @@ function readLine(
   return match bytes.indexOf(in: buffer, needle: crlf, from: at) {
     Some(end) => {
       let line = bytes.slice(of: buffer, from: at, to: end)
-      produce if (bytes.length(of: line) > maximumChunkLineBytes || lineBreaks(in: line) > 0) {
+      produce if (bytes.length(of: line) > maximumChunkLineBytes || forbiddenOctets(in: line) > 0) {
         discardTransport(transport: transport)
         produce LineFailed(message: "invalid HTTP chunk line")
       } else {
@@ -2805,10 +2873,16 @@ function readLine(
   }
 }
 
-function lineBreaks(in: Bytes): Int {
+/// Whether a line that was split on CRLF still contains CR, LF or NUL.
+function forbiddenOctets(in: Bytes): Int {
   let carriageReturn = bytes.indexOf(in: in, needle: bytes.u8(of: 13), from: 0)
   let lineFeed = bytes.indexOf(in: in, needle: bytes.u8(of: 10), from: 0)
-  return if (carriageReturn == None && lineFeed == None) { produce 0 } else { produce 1 }
+  let nul = bytes.indexOf(in: in, needle: bytes.u8(of: 0), from: 0)
+  return if (carriageReturn == None && lineFeed == None && nul == None) {
+    produce 0
+  } else {
+    produce 1
+  }
 }
 
 /// chunk-size [ BWS ";" chunk-ext ]
@@ -2904,7 +2978,7 @@ function parsePooledHead(head: Bytes, method: PooledMethod): Result<ResponseHead
         None => 0,
       }
       produce if ((version != "HTTP/1.1 " && version != "HTTP/1.0 ") || !validEnd
-        || status < 100 || lineBreaks(in: encoded) > 0) {
+        || status < 100 || forbiddenOctets(in: encoded) > 0) {
         produce invalid(message: "invalid HTTP response status line")
       } else {
         let oldVersion = version == "HTTP/1.0 "
@@ -2984,11 +3058,15 @@ function readFields(
 /// A line without a valid field name directly before its colon is rejected,
 /// which covers obsolete line folding and whitespace before the colon.
 function readField(line: String, fields: HeadFields): Result<HeadFields, HttpClientError> {
+  // `http.header` checks this too, but refuses the framing fields below.
+  if (forbiddenOctets(in: bytes.fromUtf8(of: line)) > 0) {
+    return invalid(message: "HTTP response header contains CR, LF, or NUL")
+  }
   let colon = match string.indexOf(of: line, needle: ":", from: 0) {
     None => 0,
     Some(at) => at,
   }
-  let name = string.toLowerCase(of: string.slice(of: line, from: 0, to: colon))
+  let name = asciiLowerCase(text: string.slice(of: line, from: 0, to: colon))
   let value = trimBlanks(text: string.slice(
     of: line,
     from: plus(left: colon, right: 1),
@@ -3009,7 +3087,7 @@ function readField(line: String, fields: HeadFields): Result<HeadFields, HttpCli
         ))
       }
     },
-    "transfer-encoding" => if (fields.chunked || string.toLowerCase(of: value) != "chunked") {
+    "transfer-encoding" => if (fields.chunked || asciiLowerCase(text: value) != "chunked") {
       produce invalid(message: "unsupported HTTP Transfer-Encoding")
     } else {
       produce Ok(HeadFields(
@@ -3023,7 +3101,7 @@ function readField(line: String, fields: HeadFields): Result<HeadFields, HttpCli
     "connection" => Ok(HeadFields(
       contentLength: fields.contentLength,
       chunked: fields.chunked,
-      reuse: if (string.toLowerCase(of: value) == "keep-alive") {
+      reuse: if (asciiLowerCase(text: value) == "keep-alive") {
         produce fields.reuse
       } else {
         produce MustClose
@@ -3033,6 +3111,16 @@ function readField(line: String, fields: HeadFields): Result<HeadFields, HttpCli
       Ok(_) => Ok(fields),
       Err(HttpError(message)) => invalid(message: "invalid HTTP response header: " + message),
     },
+  }
+}
+
+/// Text that is not ASCII is returned unchanged, so it can never equal an ASCII
+/// token: Unicode lowercasing would turn U+212A (Kelvin sign) into "k".
+function asciiLowerCase(text: String): String {
+  return if (string.length(of: text) == string.utf8ByteLength(of: text)) {
+    produce string.toLowerCase(of: text)
+  } else {
+    produce text
   }
 }
 

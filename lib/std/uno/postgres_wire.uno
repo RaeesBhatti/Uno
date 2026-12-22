@@ -93,15 +93,17 @@ function tagged(tag: Int, body: Bytes): Result<Bytes, WireError> {
 
 /// StartupMessage with protocol 3.0 and an explicit user/database.
 export function startup(user: String, database: String): Result<Bytes, WireError> {
+  let userName = try withoutNul(value: user)
+  let databaseName = try withoutNul(value: database)
   let body = append(
     left: bytes.i32Be(of: 196608),
     right: append(
       left: cstring(value: "user"),
       right: append(
-        left: cstring(value: user),
+        left: cstring(value: userName),
         right: append(
           left: cstring(value: "database"),
-          right: append(left: cstring(value: database), right: bytes.u8(of: 0)),
+          right: append(left: cstring(value: databaseName), right: bytes.u8(of: 0)),
         ),
       ),
     ),
@@ -111,7 +113,8 @@ export function startup(user: String, database: String): Result<Bytes, WireError
 }
 
 export function cleartextPassword(password: String): Result<Bytes, WireError> {
-  return tagged(tag: 112, body: cstring(value: password))
+  let text = try withoutNul(value: password)
+  return tagged(tag: 112, body: cstring(value: text))
 }
 
 export function saslInitial(
@@ -136,7 +139,8 @@ export function saslResponse(clientFinal: String): Result<Bytes, WireError> {
 }
 
 export function simpleQuery(sql: String): Result<Bytes, WireError> {
-  return tagged(tag: 81, body: cstring(value: sql))
+  let text = try withoutNul(value: sql)
+  return tagged(tag: 81, body: cstring(value: text))
 }
 
 /// SSLRequest: length 8 and request code 80877103 (0x04d2162f). The server
@@ -167,8 +171,7 @@ export function query(
 /// keeps it until `closeStatement` or the end of the session.
 export function parseStatement(name: String, sql: String): Result<Bytes, WireError> {
   let statement = try statementName(name: name)
-  let text = try withoutNul(value: sql)
-  let parse = try parseMessage(name: statement, sql: text)
+  let parse = try parseMessage(name: statement, sql: sql)
   let sync = try syncMessage()
   return Ok(append(left: parse, right: sync))
 }
@@ -209,7 +212,7 @@ function statementName(name: String): Result<String, WireError> {
 /// A NUL would end the C string early and let the rest be read as protocol.
 function withoutNul(value: String): Result<String, WireError> {
   return if (string.contains(of: value, substring: string.fromCodePoint(of: 0))) {
-    produce Err(WireError(message: "PostgreSQL statement name and SQL must not contain NUL"))
+    produce Err(WireError(message: "PostgreSQL strings must not contain NUL"))
   } else {
     produce Ok(value)
   }
@@ -221,11 +224,12 @@ function syncMessage(): Result<Bytes, WireError> {
 
 /// Parse with no parameter type hints; the server infers them.
 function parseMessage(name: String, sql: String): Result<Bytes, WireError> {
+  let text = try withoutNul(value: sql)
   return tagged(
     tag: 80,
     body: append(
       left: cstring(value: name),
-      right: append(left: cstring(value: sql), right: bytes.i16Be(of: 0)),
+      right: append(left: cstring(value: text), right: bytes.i16Be(of: 0)),
     ),
   )
 }
