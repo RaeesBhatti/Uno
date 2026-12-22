@@ -111,7 +111,30 @@ export function toEpochMillis(dt: DateTime): Result<Int, DateTimeError> {
   return Ok(add(a: mul(a: seconds, b: 1000), b: dt.millis))
 }
 
+// Reuse literals for the full clock range instead of allocating the digits
+// and their padding separately. Wider year and millisecond pairs need no pad.
+function twoDigits(value: Int): String {
+  return match value {
+    0 => "00", 1 => "01", 2 => "02", 3 => "03", 4 => "04", 5 => "05", 6 => "06", 7 => "07", 8 => "08", 9 => "09",
+    10 => "10", 11 => "11", 12 => "12", 13 => "13", 14 => "14", 15 => "15", 16 => "16", 17 => "17", 18 => "18", 19 => "19",
+    20 => "20", 21 => "21", 22 => "22", 23 => "23", 24 => "24", 25 => "25", 26 => "26", 27 => "27", 28 => "28", 29 => "29",
+    30 => "30", 31 => "31", 32 => "32", 33 => "33", 34 => "34", 35 => "35", 36 => "36", 37 => "37", 38 => "38", 39 => "39",
+    40 => "40", 41 => "41", 42 => "42", 43 => "43", 44 => "44", 45 => "45", 46 => "46", 47 => "47", 48 => "48", 49 => "49",
+    50 => "50", 51 => "51", 52 => "52", 53 => "53", 54 => "54", 55 => "55", 56 => "56", 57 => "57", 58 => "58", 59 => "59",
+    _ => int.toString(of: value),
+  }
+}
+
 function pad(value: Int, width: Int): String {
+  if (value >= 0) {
+    if (width == 2 && value < 100) { return twoDigits(value) }
+    if (width == 4 && value < 10000) {
+      return twoDigits(value: div(a: value, b: 100)) + twoDigits(value: rem(a: value, b: 100))
+    }
+    if (width == 3 && value < 1000) {
+      return int.toString(of: div(a: value, b: 100)) + twoDigits(value: rem(a: value, b: 100))
+    }
+  }
   let text = int.toString(of: value)
   if (value < 0) {
     return "-" + padText(text: string.slice(of: text, from: 1, to: string.length(of: text)), width)

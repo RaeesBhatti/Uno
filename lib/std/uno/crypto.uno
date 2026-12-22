@@ -3,12 +3,9 @@
 // the constant-time/native byte kernels.
 
 import "uno:bytes"
-import "uno:bounded_text" as boundedText
+import "uno:byte_builder" as buffer
 import { type Bytes } from "uno:bytes"
-import {
-  type =BoundedBuilder,
-  type BoundedTextError,
-} from "uno:bounded_text"
+import { type =ByteBuilder, type =ByteBuilderStep, Appended, BuilderFailed } from "uno:byte_builder"
 import "uno:list" as list
 import "uno:log" as log
 import "uno:managed_storage" as managedStorage
@@ -76,28 +73,6 @@ extern "<string.h>" for posix {
 
 extern "rt:compiler/bytes" {
   function constantTimeEqual as rawConstantTimeEqual(left: Bytes, right: Bytes): Bool
-}
-
-type =EncodeBuilder = EncodeBuilder(private inner: =BoundedBuilder)
-
-function builderCreate(maxBytes: Int): =EncodeBuilder {
-  return EncodeBuilder(inner: boundedText.create(maxBytes: maxBytes))
-}
-
-function builderAppendByte(
-  builder: =EncodeBuilder,
-  byte: Int,
-): Result<=EncodeBuilder, BoundedTextError> {
-  let EncodeBuilder(=inner) = builder
-  return match boundedText.appendByte(builder: inner, byte: byte) {
-    Ok(=next) => Ok(EncodeBuilder(inner: next)),
-    Err(error) => Err(error),
-  }
-}
-
-function builderFinish(builder: =EncodeBuilder): String {
-  let EncodeBuilder(=inner) = builder
-  return boundedText.finish(builder: inner)
 }
 
 extern "./crypto_shim.mjs" for web implements {
@@ -387,13 +362,13 @@ function rawRandomBytes(count: Int): Result<Bytes, CryptoError> {
       produce Err(CryptoError(message: "crypto.randomBytes: out of memory"))
     },
     PresentStorage(=storage) => {
-      let =buffer = RandomBuffer(
+      let =randomBuffer = RandomBuffer(
         storage: storage,
         reservation: reservation,
         count: count,
         allocated: allocated,
       )
-      let RandomBuffer(=ownedStorage, =ownedReservation, initialized, capacity) = buffer
+      let RandomBuffer(=ownedStorage, =ownedReservation, initialized, capacity) = randomBuffer
       if (initialized < 0 || initialized >= capacity) {
         hostRelease(storage: ownedStorage)
         managedStorage.release(reservation: ownedReservation)
@@ -418,23 +393,60 @@ function rawRandomBytes(count: Int): Result<Bytes, CryptoError> {
   }
 }
 
+type Base64Variant = Standard | UrlUnpadded
+
+function codecBuffer(size: Int): =ByteBuilder {
+  return match buffer.create(maximumBytes: size) {
+    Ok(=output) => output,
+    Err(_) => panic("crypto codec buffer size invariant"),
+  }
+}
+
+function written(step: =ByteBuilderStep): =ByteBuilder {
+  return match step {
+    Appended(=output) => output,
+    BuilderFailed(=output, _) => {
+      buffer.discard(builder: output)
+      produce panic("crypto codec buffer write invariant")
+    },
+  }
+}
+
+function finishText(output: =ByteBuilder): String {
+  return match bytes.toUtf8(of: buffer.finish(builder: output)) {
+    Some(text) => text,
+    None => panic("crypto codec ASCII invariant"),
+  }
+}
+
+function pair(high: Int, low: Int): Int {
+  return exactAdd(left: exactMul(left: high, right: 256), right: low)
+}
+
+function writePairs(output: =ByteBuilder, first: Int, second: Int): =ByteBuilder {
+  let word = exactAdd(left: exactMul(left: first, right: 65536), right: second)
+  return written(step: buffer.appendU32Be(builder: output, value: word))
+}
+
 function rawEncodeBase64(of: Bytes): String {
-  return concatEncodedChunks(chunks: list.reverse(of: encodeBase64Chunks(
+  return encodeBase64Chunks(
     input: of,
     at: 0,
     length: bytes.length(of: of),
+    variant: Standard,
     reversed: [],
-  )))
+  )
 }
 
 function encodeBase64Chunks(
   input: Bytes,
   at: Int,
   length: Int,
+  variant: Base64Variant,
   reversed: List<String>,
-): List<String> {
+): String {
   if (at == length) {
-    return reversed
+    return concatEncodedChunks(chunks: list.reverse(of: reversed))
   }
   // 3,072 input bytes encode to exactly 4,096 output bytes. Besides keeping
   // the builder small, this bounds the recursive linear-builder handoff to
@@ -449,17 +461,19 @@ function encodeBase64Chunks(
     left: quotient(value: exactAdd(left: exactSub(left: end, right: at), right: 2), divisor: 3),
     right: 4,
   )
-  let =builder = builderCreate(maxBytes: outputBytes)
   let encoded = encodeBase64Chunk(
     input: input,
     at: at,
     end: end,
-    builder: builder,
+    variant,
+    builder: codecBuffer(size: outputBytes),
   )
+  if (at == 0 && end == length) { return encoded }
   return encodeBase64Chunks(
     input: input,
     at: end,
     length: length,
+    variant,
     reversed: list.prepend(item: encoded, onto: reversed),
   )
 }
@@ -468,10 +482,11 @@ function encodeBase64Chunk(
   input: Bytes,
   at: Int,
   end: Int,
-  builder: =EncodeBuilder,
+  variant: Base64Variant,
+  builder: =ByteBuilder,
 ): String {
   if (at == end) {
-    return builderFinish(builder: builder)
+    return finishText(output: builder)
   }
   let remaining = exactSub(left: end, right: at)
   let first = byteAt(input: input, at: at)
@@ -495,29 +510,21 @@ function encodeBase64Chunk(
     right: quotient(value: third, divisor: 64),
   )
   let fourthIndex = modulo(value: third, divisor: 64)
-  let =afterFirst = appendEncodedByte(builder: builder, byte: base64Byte(index: firstIndex))
-  let =afterSecond = appendEncodedByte(builder: afterFirst, byte: base64Byte(index: secondIndex))
-  let =afterThird = appendEncodedByte(
-    builder: afterSecond,
-    byte: if (remaining > 1) { produce base64Byte(index: thirdIndex) } else { produce 61 },
-  )
-  let =afterFourth = appendEncodedByte(
-    builder: afterThird,
-    byte: if (remaining > 2) { produce base64Byte(index: fourthIndex) } else { produce 61 },
-  )
+  let ab = pair(high: base64Byte(index: firstIndex, variant), low: base64Byte(index: secondIndex, variant))
+  let c = remaining > 1 ? base64Byte(index: thirdIndex, variant) : 61
+  if (remaining < 3 && variant == UrlUnpadded) {
+    let =two = written(step: buffer.appendU16Be(builder, value: ab))
+    if (remaining == 1) { return finishText(output: two) }
+    return finishText(output: written(step: buffer.appendU8(builder: two, value: c)))
+  }
+  let d = remaining > 2 ? base64Byte(index: fourthIndex, variant) : 61
   return encodeBase64Chunk(
     input: input,
     at: exactAdd(left: at, right: if (remaining > 2) { produce 3 } else { produce remaining }),
     end: end,
-    builder: afterFourth,
+    variant,
+    builder: writePairs(output: builder, first: ab, second: pair(high: c, low: d)),
   )
-}
-
-function appendEncodedByte(builder: =EncodeBuilder, byte: Int): =EncodeBuilder {
-  return match builderAppendByte(builder: builder, byte: byte) {
-    Ok(=next) => next,
-    Err(_) => panic("crypto Base64 output length invariant"),
-  }
 }
 
 function concatEncodedChunks(chunks: List<String>): String {
@@ -550,18 +557,24 @@ function rawDecodeBase64(of: String): Result<Bytes, CryptoError> {
   if (modulo(value: length, divisor: 4) != 0) {
     return Err(CryptoError(message: "crypto.decodeBase64: invalid length"))
   }
+  let input = bytes.fromUtf8(of)
+  if (bytes.length(of: input) != length) {
+    return Err(CryptoError(message: "crypto.decodeBase64: invalid character or padding"))
+  }
   return decodeBase64Chunks(
-    input: of,
+    input,
     at: 0,
     length: length,
+    variant: Standard,
     reversedChunks: [],
   )
 }
 
 function decodeBase64Chunks(
-  input: String,
+  input: Bytes,
   at: Int,
   length: Int,
+  variant: Base64Variant,
   reversedChunks: List<Bytes>,
 ): Result<Bytes, CryptoError> {
   if (at == length) {
@@ -579,76 +592,74 @@ function decodeBase64Chunks(
     at: at,
     end: end,
     length: length,
-    reversed: [],
+    variant,
+    output: codecBuffer(size: exactSub(left: end, right: at)),
   )
+  if (at == 0 && end == length) { return Ok(chunk) }
   return decodeBase64Chunks(
     input: input,
     at: end,
     length: length,
+    variant,
     reversedChunks: list.prepend(item: chunk, onto: reversedChunks),
   )
 }
 
 function decodeBase64Chunk(
-  input: String,
+  input: Bytes,
   at: Int,
   end: Int,
   length: Int,
-  reversed: List<Int>,
+  variant: Base64Variant,
+  output: =ByteBuilder,
 ): Result<Bytes, CryptoError> {
   if (at == end) {
-    return Ok(bytes.fromIntList(of: list.reverse(of: reversed)))
+    return Ok(buffer.finish(builder: output))
   }
-  let final = exactAdd(left: at, right: 4) == length
-  let a = base64Value(input: input, at: at)
-  let b = base64Value(input: input, at: exactAdd(left: at, right: 1))
-  let cCharacter = string.slice(
-    of: input,
-    from: exactAdd(left: at, right: 2),
-    to: exactAdd(left: at, right: 3),
-  )
-  let dCharacter = string.slice(
-    of: input,
-    from: exactAdd(left: at, right: 3),
-    to: exactAdd(left: at, right: 4),
-  )
-  let c = if (cCharacter == "=") { produce 0 } else {
-    produce base64Value(input: input, at: exactAdd(left: at, right: 2))
+  let remaining = exactSub(left: length, right: at)
+  let a = base64Value(byte: byteAt(input, at), variant)
+  // Only unpadded input can have a single trailing character. The alphabet
+  // error takes precedence over the length error, including for this tail.
+  if (remaining == 1) {
+    buffer.discard(builder: output)
+    if (a < 0) {
+      return Err(CryptoError(message: "crypto.decodeBase64UrlUnpadded found an invalid character"))
+    }
+    return Err(CryptoError(message: "crypto.decodeBase64UrlUnpadded has an invalid length"))
   }
-  let d = if (dCharacter == "=") { produce 0 } else {
-    produce base64Value(input: input, at: exactAdd(left: at, right: 3))
-  }
-  let paddingValid = if (!final) {
-    produce cCharacter != "=" && dCharacter != "="
-  } else {
-    produce !(cCharacter == "=" && dCharacter != "=")
-  }
-  if (a < 0 || b < 0 || c < 0 || d < 0 || !paddingValid) {
+  let b = base64Value(byte: byteAt(input, at: exactAdd(left: at, right: 1)), variant)
+  let thirdByte = remaining >= 3 ? byteAt(input, at: exactAdd(left: at, right: 2)) : 0
+  let fourthByte = remaining >= 4 ? byteAt(input, at: exactAdd(left: at, right: 3)) : 0
+  let padC = remaining < 3 || (variant == Standard && remaining == 4 && thirdByte == 61)
+  let padD = remaining < 4 || (variant == Standard && remaining == 4 && fourthByte == 61)
+  let c = padC ? 0 : base64Value(byte: thirdByte, variant)
+  let d = padD ? 0 : base64Value(byte: fourthByte, variant)
+  if (a < 0 || b < 0 || c < 0 || d < 0 || (padC && !padD)) {
+    buffer.discard(builder: output)
+    if (variant == UrlUnpadded) {
+      return Err(CryptoError(message: "crypto.decodeBase64UrlUnpadded found an invalid character"))
+    }
     return Err(CryptoError(message: "crypto.decodeBase64: invalid character or padding"))
   }
   let first = exactAdd(left: exactMul(left: a, right: 4), right: quotient(value: b, divisor: 16))
+  if (padC) {
+    let =one = written(step: buffer.appendU8(builder: output, value: first))
+    return Ok(buffer.finish(builder: one))
+  }
   let second = exactAdd(
     left: exactMul(left: modulo(value: b, divisor: 16), right: 16),
     right: quotient(value: c, divisor: 4),
   )
+  let =two = written(step: buffer.appendU16Be(builder: output, value: pair(high: first, low: second)))
+  if (padD) { return Ok(buffer.finish(builder: two)) }
   let third = exactAdd(left: exactMul(left: modulo(value: c, divisor: 4), right: 64), right: d)
-  let withFirst = list.prepend(item: first, onto: reversed)
-  let withSecond = if (cCharacter == "=") {
-    produce withFirst
-  } else {
-    produce list.prepend(item: second, onto: withFirst)
-  }
-  let withThird = if (dCharacter == "=") {
-    produce withSecond
-  } else {
-    produce list.prepend(item: third, onto: withSecond)
-  }
   return decodeBase64Chunk(
     input: input,
     at: exactAdd(left: at, right: 4),
     end: end,
     length: length,
-    reversed: withThird,
+    variant,
+    output: written(step: buffer.appendU8(builder: two, value: third)),
   )
 }
 
@@ -693,7 +704,7 @@ function xorFrom(
   )
 }
 
-function base64Byte(index: Int): Int {
+function base64Byte(index: Int, variant: Base64Variant): Int {
   return if (index < 26) {
     produce exactAdd(left: 65, right: index)
   } else if (index < 52) {
@@ -701,27 +712,22 @@ function base64Byte(index: Int): Int {
   } else if (index < 62) {
     produce exactAdd(left: 48, right: exactSub(left: index, right: 52))
   } else if (index == 62) {
-    produce 43
+    produce variant == Standard ? 43 : 45
   } else {
-    produce 47
+    produce variant == Standard ? 47 : 95
   }
 }
 
-function base64Value(input: String, at: Int): Int {
-  let byte = string.firstUtf8Byte(of: string.slice(
-    of: input,
-    from: at,
-    to: exactAdd(left: at, right: 1),
-  ))
+function base64Value(byte: Int, variant: Base64Variant): Int {
   return if (byte >= 65 && byte <= 90) {
     produce exactSub(left: byte, right: 65)
   } else if (byte >= 97 && byte <= 122) {
     produce exactAdd(left: exactSub(left: byte, right: 97), right: 26)
   } else if (byte >= 48 && byte <= 57) {
     produce exactAdd(left: exactSub(left: byte, right: 48), right: 52)
-  } else if (byte == 43) {
+  } else if (byte == (variant == Standard ? 43 : 45)) {
     produce 62
-  } else if (byte == 47) {
+  } else if (byte == (variant == Standard ? 47 : 95)) {
     produce 63
   } else {
     produce -1
@@ -1268,105 +1274,17 @@ export function decodeBase64(of: String): Result<Bytes, CryptoError> {
 }
 
 /// RFC 4648 base64url without padding, the canonical form for compact
-/// authenticated tokens. This is pure Uno over the shared base64 kernel so
-/// POSIX and web targets cannot drift in their wire encoding.
+/// authenticated tokens.
 export function encodeBase64UrlUnpadded(of: Bytes): String {
-  return base64ToUrl(
-    value: stripBase64Padding(value: encodeBase64(of: of)),
-    at: 0,
-    acc: "",
-  )
+  return encodeBase64Chunks(input: of, at: 0, length: bytes.length(of), variant: UrlUnpadded, reversed: [])
 }
 
 /// Decode canonical unpadded RFC 4648 base64url. Padding and standard-base64
 /// alphabet characters are rejected instead of accepting multiple textual
 /// representations of the same authenticated bytes.
 export function decodeBase64UrlUnpadded(of: String): Result<Bytes, CryptoError> {
-  let length = string.length(of: of)
-  if (base64UrlCharactersValid(value: of, at: 0) == 0) {
-    return Err(CryptoError(message: "crypto.decodeBase64UrlUnpadded found an invalid character"))
-  }
-  let padding = try base64UrlPadding(length: length)
-  return rawDecodeBase64(of: base64UrlToStandard(value: of, at: 0, acc: "") + padding)
-}
-
-function base64UrlPadding(length: Int): Result<String, CryptoError> {
-  return match length % 4 {
-    Err(_) => Err(CryptoError(message: "crypto.decodeBase64UrlUnpadded length overflow")),
-    Ok(1) => Err(CryptoError(message: "crypto.decodeBase64UrlUnpadded has an invalid length")),
-    Ok(2) => Ok("=="),
-    Ok(3) => Ok("="),
-    Ok(_) => Ok(""),
-  }
-}
-
-function stripBase64Padding(value: String): String {
-  let length = string.length(of: value)
-  if (length == 0) {
-    return value
-  }
-  let before = match length - 1 | Err(_) => 0 | Ok(found) => found
-  return if (string.slice(of: value, from: before, to: length) == "=") {
-    produce stripBase64Padding(value: string.slice(of: value, from: 0, to: before))
-  } else {
-    produce value
-  }
-}
-
-function base64ToUrl(value: String, at: Int, acc: String): String {
-  let length = string.length(of: value)
-  if (at == length) {
-    return acc
-  }
-  let next = match at + 1 | Err(_) => length | Ok(found) => found
-  let character = string.slice(of: value, from: at, to: next)
-  let encoded = if (character == "+") {
-    produce "-"
-  } else if (character == "/") {
-    produce "_"
-  } else {
-    produce character
-  }
-  return base64ToUrl(value: value, at: next, acc: acc + encoded)
-}
-
-function base64UrlToStandard(value: String, at: Int, acc: String): String {
-  let length = string.length(of: value)
-  if (at == length) {
-    return acc
-  }
-  let next = match at + 1 | Err(_) => length | Ok(found) => found
-  let character = string.slice(of: value, from: at, to: next)
-  let encoded = if (character == "-") {
-    produce "+"
-  } else if (character == "_") {
-    produce "/"
-  } else {
-    produce character
-  }
-  return base64UrlToStandard(value: value, at: next, acc: acc + encoded)
-}
-
-function base64UrlCharactersValid(value: String, at: Int): Int {
-  let length = string.length(of: value)
-  if (at == length) {
-    return 1
-  }
-  return match at + 1 {
-    Err(_) => 0,
-    Ok(next) => {
-      let character = string.slice(of: value, from: at, to: next)
-      let byte = string.firstUtf8Byte(of: character)
-      if ((byte >= 65 && byte <= 90)
-        || (byte >= 97 && byte <= 122)
-        || (byte >= 48 && byte <= 57)
-        || byte == 45 || byte == 95) {
-        produce base64UrlCharactersValid(value: value, at: next)
-      } else {
-        produce 0
-      }
-    },
-  }
+  let input = bytes.fromUtf8(of)
+  return decodeBase64Chunks(input, at: 0, length: bytes.length(of: input), variant: UrlUnpadded, reversedChunks: [])
 }
 
 export function xor(left: Bytes, right: Bytes): Result<Bytes, CryptoError> {
@@ -1466,7 +1384,7 @@ export function secureCompare(left: Bytes, right: Bytes): SecureComparison {
 /// Lowercase hexadecimal is a portable textual encoding, implemented above
 /// the byte primitives rather than duplicated in target runtimes.
 export function encodeHex(of: Bytes): String {
-  return encodeHexFrom(value: of, at: 0, acc: "")
+  return encodeHexChunks(input: of, at: 0, length: bytes.length(of), reversed: [])
 }
 
 export function randomHex(byteCount: Int): Result<String, CryptoError> {
@@ -1479,31 +1397,33 @@ export async function sha256Hex(of: String): AsyncResult<String, CryptoError> {
   return Ok(encodeHex(of: digest))
 }
 
-function encodeHexFrom(value: Bytes, at: Int, acc: String): String {
-  if (at == bytes.length(of: value)) {
-    return acc
-  }
-  let byte = match bytes.readU8(of: value, at: at) {
-    Ok(found) => found,
-    Err(_) => panic("crypto.encodeHex byte index invariant"),
-  }
-  let high = match byte / 16 | Ok(found) => found | Err(_) => panic("crypto.encodeHex division invariant")
-  let low = match byte % 16 | Ok(found) => found | Err(_) => panic("crypto.encodeHex modulo invariant")
-  let next = match at + 1 | Ok(found) => found | Err(_) => panic("crypto.encodeHex index overflow")
-  return encodeHexFrom(
-    value: value,
-    at: next,
-    acc: acc + hexDigit(value: high) + hexDigit(value: low),
-  )
+function encodeHexChunks(input: Bytes, at: Int, length: Int, reversed: List<String>): String {
+  if (at == length) { return concatEncodedChunks(chunks: list.reverse(of: reversed)) }
+  let remaining = exactSub(left: length, right: at)
+  let size = remaining > 2048 ? 2048 : remaining
+  let end = exactAdd(left: at, right: size)
+  let encoded = encodeHexChunk(input, at, end, output: codecBuffer(size: exactMul(left: size, right: 2)))
+  if (at == 0 && end == length) { return encoded }
+  return encodeHexChunks(input, at: end, length, reversed: list.prepend(item: encoded, onto: reversed))
 }
 
-function hexDigit(value: Int): String {
-  return match value {
-    0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5",
-    6 => "6", 7 => "7", 8 => "8", 9 => "9", 10 => "a", 11 => "b",
-    12 => "c", 13 => "d", 14 => "e", 15 => "f",
-    _ => panic("crypto.encodeHex nibble invariant"),
+function encodeHexChunk(input: Bytes, at: Int, end: Int, output: =ByteBuilder): String {
+  if (at == end) { return finishText(output) }
+  let first = hexPair(byte: byteAt(input, at))
+  let next = exactAdd(left: at, right: 1)
+  if (next == end) {
+    return finishText(output: written(step: buffer.appendU16Be(builder: output, value: first)))
   }
+  let second = hexPair(byte: byteAt(input, at: next))
+  return encodeHexChunk(input, at: exactAdd(left: next, right: 1), end,
+    output: writePairs(output, first, second))
+}
+
+function hexPair(byte: Int): Int {
+  let high = quotient(value: byte, divisor: 16)
+  let low = modulo(value: byte, divisor: 16)
+  return pair(high: exactAdd(left: high, right: high < 10 ? 48 : 87),
+    low: exactAdd(left: low, right: low < 10 ? 48 : 87))
 }
 
 // ─── Portable hash kernels (POSIX fallback bodies) ────────────────────────
