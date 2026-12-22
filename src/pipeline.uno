@@ -175,29 +175,33 @@ type LlvmBackendCapacityError = LlvmBackendCapacityError(code: Int)
 
 type LlvmCompileCommandError = LlvmCompileCommandError(message: String)
 
+/// One clang run that turns `input` into the object file `object`, which may
+/// already exist and be in use by another build.
+type ObjectCompileJob = ObjectCompileJob(
+  clang: String,
+  flags: List<String>,
+  input: String,
+  object: String,
+  /// The LLVM verifier to run on IR input first. An object is only published
+  /// after its IR passed.
+  verifier: Option<String>,
+  /// A module object's metadata. It is published after the object, and an
+  /// object without it is a miss.
+  metadata: Option<ObjectMetadata>,
+)
+
+type ObjectMetadata = ObjectMetadata(path: String, text: String)
+
 /// Compiler-private finite batch. This is the same bounded synchronous runtime
 /// used by module checking; only the job and outcome types differ.
-type ModularCompileJob = ModularCompileJob(
-  clang: String,
-  target: Target,
+type ModuleEmitJob = ModuleEmitJob(
+  irFile: String,
   unit: ModularUnitBuild,
   preamble: String,
   otherDeclares: String,
   globalSigs: SigTable,
   entryPath: String,
-  workDir: String,
-  index: Int,
-  objPath: String,
-  metaPath: String,
   useParallelDecls: Pred,
-)
-
-type RawIrCompileJob = RawIrCompileJob(
-  clang: String,
-  target: Target,
-  irFile: String,
-  objFile: String,
-  finalObjFile: Option<String>,
 )
 
 extern "rt:compiler/module_check" {
@@ -207,22 +211,35 @@ extern "rt:compiler/module_check" {
     operation: (job: LlvmCompileJob) => LlvmCompileOutcome,
     lanes: Int,
   ): Result<List<LlvmCompileOutcome>, Int>
-  function run as runModularCompileBatch(
-    jobs: List<ModularCompileJob>,
-    operation: (job: ModularCompileJob) => LlvmCompileOutcome,
+  function run as runModuleEmitBatch(
+    jobs: List<ModuleEmitJob>,
+    operation: (job: ModuleEmitJob) => LlvmCompileOutcome,
     lanes: Int,
   ): Result<List<LlvmCompileOutcome>, Int>
-  function run as runRawIrCompileBatch(
-    jobs: List<RawIrCompileJob>,
-    operation: (job: RawIrCompileJob) => LlvmCompileOutcome,
+  function run as runObjectCompileBatch(
+    jobs: List<ObjectCompileJob>,
+    operation: (job: ObjectCompileJob) => LlvmCompileOutcome,
     lanes: Int,
   ): Result<List<LlvmCompileOutcome>, Int>
   function fastHash as pipelineFastHash(text: String): String
   function fileStamp as pipelineFileStamp(path: String): String
   function ensureDir as pipelineEnsureDir(path: String): Int
   function writeFileAtomic as pipelineWriteFileAtomic(path: String, contents: String): Int
-  function copyFileFast as pipelineCopyFileFast(src: String, dst: String): Int
   function removePath as pipelineRemovePath(path: String): Int
+}
+
+extern "<stdio.h>" for posix {
+  type "int" as HostStatus(value: Int)
+  function "rename" as hostRename(from: *String, to: *String): HostStatus
+}
+
+extern "<unistd.h>" for posix {
+  type "pid_t" as HostProcessId(value: Int)
+  function "getpid" as hostProcessId(): HostProcessId
+}
+
+extern "<errno.h>" for posix {
+  variable "errno" as hostErrno: HostStatus
 }
 
 extern "rt:compiler/llvm_units" {
@@ -791,9 +808,14 @@ export type PreparedNative = PreparedNative(
   private binFile: String,
   private unitCount: Int,
   private sourceSnapshots: List<SourceOverlay>,
-  private modularObjects: List<String>,
-  private modularTempFiles: List<String>,
+  /// Present when every module is already compiled to its own object.
+  private modular: Option<ModularObjects>,
 )
+
+/// `temporary` objects belong to this build alone and are removed once linked.
+/// `linkCacheDir` holds ThinLTO's optimized native code across links, when this
+/// user can write there.
+type ModularObjects = ModularObjects(files: List<String>, temporary: List<String>, linkCacheDir: Option<String>)
 
 /// Everything other than file contents that determines a native link: the
 /// exact tools, target, partitioning, and clang arguments. `sources` are the
@@ -812,13 +834,17 @@ export type NativeBuildInputs = NativeBuildInputs(
 )
 
 export function nativeBuildInputs(prepared: PreparedNative, profile: NativeProfile): NativeBuildInputs {
-  let link = if (prepared.unitCount < 2) {
-    produce clangLinkArgs(clang: prepared.toolchain.clang, llFile: prepared.llFile, externCFile: prepared.externCFile, binFile: prepared.binFile, selectedTarget: prepared.target, profile: profile)
-  } else {
-    produce prependStrings(
-      values: clangCompileUnitArgs(clang: prepared.toolchain.clang, unit: LlvmUnit(directory: prepared.binFile + ".objects", index: 0), selectedTarget: prepared.target, profile: profile),
-      onto: clangObjectLinkArgs(clang: prepared.toolchain.clang, selectedTarget: prepared.target, units: llvmUnitIdentities(directory: prepared.binFile + ".objects", count: prepared.unitCount, index: 0, reversed: []), externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile),
-    )
+  let link = match prepared.modular {
+    // Object paths carry their cache keys, so they identify every module.
+    Some(objects) => clangModularLinkArgs(clang: prepared.toolchain.clang, selectedTarget: prepared.target, objects: objects, binFile: prepared.binFile, profile: profile),
+    None => if (prepared.unitCount < 2) {
+      produce clangLinkArgs(clang: prepared.toolchain.clang, llFile: prepared.llFile, externCFile: prepared.externCFile, binFile: prepared.binFile, selectedTarget: prepared.target, profile: profile)
+    } else {
+      produce prependStrings(
+        values: clangCompileUnitArgs(clang: prepared.toolchain.clang, unit: LlvmUnit(directory: prepared.binFile + ".objects", index: 0), selectedTarget: prepared.target, profile: profile),
+        onto: clangObjectLinkArgs(clang: prepared.toolchain.clang, selectedTarget: prepared.target, units: llvmUnitIdentities(directory: prepared.binFile + ".objects", count: prepared.unitCount, index: 0, reversed: []), externCFile: prepared.externCFile, binFile: prepared.binFile, profile: profile),
+      )
+    },
   }
   return NativeBuildInputs(
     clang: prepared.toolchain.clang,
@@ -883,17 +909,69 @@ export function prepareNativeForProfile(path: String, outDir: String, profile: N
   return prepareNativeWithProfile(path: path, outDir: outDir, verifyIr: shouldVerifyNativeIr(profile: profile), profile: profile)
 }
 
-function shouldUseFastModularBuild(profile: NativeProfile, verifyIr: Pred): Pred {
-  return match profile {
-    NativeRelease => No,
-    NativeFast => match verifyIr {
-      Yes => No,
-      No => match env.get(name: "UNO_NO_MOD_CACHE") {
-        Some("1") => No,
-        _ => Yes,
-      },
+/// Whether this build compiles one cached object per module. A release build
+/// needs ThinLTO for that: without it the linker cannot inline across modules,
+/// and the program would run slower than one compiled whole.
+function shouldUseModularBuild(clang: String, selectedTarget: Target, profile: NativeProfile, verifyIr: Pred): Pred {
+  let supported = match profile {
+    NativeRelease => match releaseLtoArgs(clang: clang, selectedTarget: selectedTarget, profile: profile) {
+      [] => No,
+      _ => Yes,
     },
+    // Cached fast objects were compiled from IR that nothing verified.
+    NativeFast => if (verifyIr == Yes) { produce No } else { produce Yes },
   }
+  return if (supported == No) { produce No } else {
+    produce match env.get(name: "UNO_NO_MOD_CACHE") {
+      Some("1") => No,
+      _ => Yes,
+    }
+  }
+}
+
+/// Inherited variables that can change which clang runs, or what it generates
+/// from unchanged input. Include paths are absent: they only select headers,
+/// whose text is part of the adapter object's key.
+export let codegenVariables: List<String> = [
+  "HOME", "XDG_CONFIG_HOME", "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR",
+  "CLANG_NO_DEFAULT_CONFIG", "CCC_ADD_ARGS", "CCC_OVERRIDE_OPTIONS",
+  "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+  "DEVELOPER_DIR", "COMPILER_PATH", "GCC_EXEC_PREFIX", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+]
+
+export function compilationEnvironment(names: List<String>): String {
+  return match names {
+    [] => "",
+    [name, ...rest] => name + "=" + inspect(env.get(name: name)) + "\n" + compilationEnvironment(names: rest),
+  }
+}
+
+/// Whether a cached object exists and has content. A crash can leave a renamed
+/// but never written file behind.
+function cachedObjectUsable(path: String): Pred {
+  // A stamp is device:inode:size:seconds:nanoseconds, or empty without a file.
+  return match string.split(of: pipelineFileStamp(path: path), separator: ":") {
+    [_, _, size, ..._] => if (size == "0") { produce No } else { produce Yes },
+    _ => No,
+  }
+}
+
+/// Metadata as stored: the text followed by its hash, so that truncated or
+/// altered metadata is a miss.
+function sealedMetadata(text: String): String {
+  return text + "; " + pipelineFastHash(text: text) + "\n"
+}
+
+function openMetadata(contents: String): Option<String> {
+  // "; ", 32 hash characters and a newline.
+  let sealBytes = 35
+  let end = match string.length(of: contents) - sealBytes { Ok(v) => v, Err(_) => -1 }
+  if (end < 0) {
+    return None
+  }
+  let text = string.slice(of: contents, from: 0, to: end)
+  return if (sealedMetadata(text: text) == contents) { produce Some(text) } else { produce None }
 }
 
 type ModDeclEntry = ModDeclEntry(path: String, declares: String)
@@ -932,13 +1010,13 @@ function scanModuleObjectCache(
       )
     } else {
       let mKey = modules.lookupMerkleKey(keys: merkleKeys, path: m.path)
-      let objPath = objDir + "/m-" + mKey + ".o"
-      let metaPath = objDir + "/m-" + mKey + ".meta"
+      let stem = moduleObjectStem(directory: objDir, merkleKeys: merkleKeys, path: m.path)
+      let objPath = stem + ".o"
+      let metaPath = stem + ".meta"
       let nextManifest = manifestLines + "; mod " + mKey + " " + m.path + "\n"
-      let hasObj = match hostFs.presence(file: objPath) { Ok(Present) => Yes, Ok(Missing) | Err(_) => No }
-      let loadedMeta = if (hasObj == Yes) {
+      let loadedMeta = if (cachedObjectUsable(path: objPath) == Yes) {
         produce match hostFs.readText(file: metaPath, maximumBytes: 16777216) {
-          Ok(txt) => Some(txt),
+          Ok(txt) => openMetadata(contents: txt),
           Err(_) => None,
         }
       } else { produce None }
@@ -995,22 +1073,29 @@ function joinOtherModuleDeclares(allDecls: List<ModDeclEntry>, skipPath: String,
   }
 }
 
-function compileIrToObjectDirect(clang: String, target: Target, irFile: String, objFile: String): LlvmCompileOutcome {
-  let args = [
-    "-O0",
-    "-ffunction-sections",
-    "-fdata-sections",
-    "-target",
-    nativeTarget.triple(of: target),
-    "-Wno-override-module",
-    "-c",
-    "-o",
-    objFile,
-    irFile,
-  ]
+function runObjectCompileJob(job: ObjectCompileJob): LlvmCompileOutcome {
+  let verified = match job.verifier {
+    None => 0,
+    Some(opt) => verifyLlvmFile(llFile: job.input, opt: opt),
+  }
+  if (verified != 0) {
+    return LlvmCompileRejected(unitFile: job.input, report: "LLVM verification failed with code " + int.toString(of: verified))
+  }
+  // clang removes its output when it fails, so it never writes to the shared
+  // name: another build may be linking a valid object there.
+  let staged = job.object + ".tmp." + int.toString(of: hostProcessId().value) + "." + pipelineFastHash(text: job.input) + ".o"
+  let compiled = compileStagedObject(job: job, staged: staged)
+  match compiled {
+    LlvmCompiled => void,
+    LlvmCompileRejected(unitFile: _, report: _) => match pipelineRemovePath(path: staged) { 0 => void, _ => void },
+  }
+  return compiled
+}
+
+function compileStagedObject(job: ObjectCompileJob, staged: String): LlvmCompileOutcome {
   return match runCompilerCommand(
-    cmd: clang,
-    args: args,
+    cmd: job.clang,
+    args: prependStrings(values: job.flags, onto: ["-c", "-o", staged, job.input]),
     timeoutMilliseconds: 300000,
     stdoutBytes: 4194304,
     stderrBytes: 4194304,
@@ -1018,14 +1103,21 @@ function compileIrToObjectDirect(clang: String, target: Target, irFile: String, 
     workingDirectory: InheritWorkingDirectory,
     input: RunClosedInput,
   ) {
-    Err(error) => LlvmCompileRejected(unitFile: irFile, report: "clang spawn failed: " + error.message),
+    Err(error) => LlvmCompileRejected(unitFile: job.input, report: "clang spawn failed: " + error.message),
     Ok(Capture(status, stdout, stderr)) => {
       let exitCode = compilerProcessExitCode(status: status)
       produce if (exitCode == 0) {
-        produce LlvmCompiled
+        let object = job.object
+        let renamed = hostRename(from: *staged, to: *object).value
+        let code = hostErrno.value
+        produce if (renamed == 0) {
+          produce publishObjectMetadata(job: job)
+        } else {
+          produce LlvmCompileRejected(unitFile: job.input, report: "publish object failed with code " + int.toString(of: code))
+        }
       } else {
         produce LlvmCompileRejected(
-          unitFile: irFile,
+          unitFile: job.input,
           report: "clang exit " + int.toString(of: exitCode) + llvmCompileOutput(stdout: stdout, stderr: stderr),
         )
       }
@@ -1033,133 +1125,220 @@ function compileIrToObjectDirect(clang: String, target: Target, irFile: String, 
   }
 }
 
-function runRawIrCompileJob(job: RawIrCompileJob): LlvmCompileOutcome {
-  return match compileIrToObjectDirect(clang: job.clang, target: job.target, irFile: job.irFile, objFile: job.objFile) {
-    LlvmCompileRejected(unitFile: u, report: r) => LlvmCompileRejected(unitFile: u, report: r),
-    LlvmCompiled => match job.finalObjFile {
-      None => LlvmCompiled,
-      Some(dst) => {
-        let copied = pipelineCopyFileFast(src: job.objFile, dst: dst)
-        match pipelineRemovePath(path: job.objFile) { 0 => void, _ => void }
-        produce if (copied == 0) {
-          produce LlvmCompiled
-        } else {
-          produce LlvmCompileRejected(unitFile: job.irFile, report: "cache publish failed with code " + int.toString(of: copied))
-        }
-      },
-    },
-  }
-}
-
-function runModularCompileJob(job: ModularCompileJob): LlvmCompileOutcome {
-  let ir = emitLlvm.emitPreparedModularUnitIr(
-    unit: job.unit,
-    preamble: job.preamble,
-    otherDeclares: job.otherDeclares,
-    globalSigs: job.globalSigs,
-    entryPath: job.entryPath,
-    useParallelDecls: job.useParallelDecls,
-  )
-  let irFile = job.workDir + "/mod-" + int.toString(of: job.index) + ".ll"
-  let tmpObj = job.workDir + "/mod-" + int.toString(of: job.index) + ".o"
-  let wrote = pipelineWriteFileAtomic(path: irFile, contents: ir)
-  if (wrote != 0) {
-    return LlvmCompileRejected(unitFile: irFile, report: "write IR failed with code " + int.toString(of: wrote))
-  }
-  let compiled = compileIrToObjectDirect(clang: job.clang, target: job.target, irFile: irFile, objFile: tmpObj)
-  match pipelineRemovePath(path: irFile) { 0 => void, _ => void }
-  return match compiled {
-    LlvmCompileRejected(unitFile: u, report: r) => {
-      match pipelineRemovePath(path: tmpObj) { 0 => void, _ => void }
-      produce LlvmCompileRejected(unitFile: u, report: r)
-    },
-    LlvmCompiled => {
-      let pubObj = pipelineCopyFileFast(src: tmpObj, dst: job.objPath)
-      match pipelineRemovePath(path: tmpObj) { 0 => void, _ => void }
-      if (pubObj != 0) {
-        produce LlvmCompileRejected(unitFile: irFile, report: "publish object failed with code " + int.toString(of: pubObj))
+function publishObjectMetadata(job: ObjectCompileJob): LlvmCompileOutcome {
+  return match job.metadata {
+    None => LlvmCompiled,
+    Some(metadata) => {
+      let published = pipelineWriteFileAtomic(path: metadata.path, contents: sealedMetadata(text: metadata.text))
+      produce if (published == 0) {
+        produce LlvmCompiled
       } else {
-        let pubMeta = pipelineWriteFileAtomic(path: job.metaPath, contents: emitLlvm.modularUnitMeta(unit: job.unit))
-        produce if (pubMeta == 0) {
-          produce LlvmCompiled
-        } else {
-          produce LlvmCompileRejected(unitFile: irFile, report: "publish meta failed with code " + int.toString(of: pubMeta))
-        }
+        produce LlvmCompileRejected(unitFile: job.input, report: "publish meta failed with code " + int.toString(of: published))
       }
     },
   }
 }
 
-function buildModularCompileJobsReversed(
-  units: List<ModularUnitBuild>,
-  allDecls: List<ModDeclEntry>,
+/// Add the module-level facts that the emitter leaves out because one
+/// whole-program file does not need them. `text` is a unit's IR or just its
+/// preamble: large modules are not copied again.
+///
+/// ThinLTO identifies a private symbol by its name and its module's source
+/// name, which defaults to the IR file path. That path is different in every
+/// build and can repeat for different modules, so name the module instead.
+/// `PIE Level` says the code ends up in an executable. Without it LLVM
+/// assumes a shared library and computes the address of every thread-local.
+function separateUnitText(text: String, name: String): String {
+  return "source_filename = \"uno-" + pipelineFastHash(text: name) + "\"\n" + text
+    + "\n!llvm.module.flags = !{!0}\n!0 = !{i32 7, !\"PIE Level\", i32 2}\n"
+}
+
+function runModuleEmitJob(job: ModuleEmitJob): LlvmCompileOutcome {
+  let ir = emitLlvm.emitPreparedModularUnitIr(
+    unit: job.unit,
+    preamble: separateUnitText(text: job.preamble, name: emitLlvm.modularUnitPath(unit: job.unit)),
+    otherDeclares: job.otherDeclares,
+    globalSigs: job.globalSigs,
+    entryPath: job.entryPath,
+    useParallelDecls: job.useParallelDecls,
+  )
+  let wrote = pipelineWriteFileAtomic(path: job.irFile, contents: ir)
+  return if (wrote == 0) {
+    produce LlvmCompiled
+  } else {
+    produce LlvmCompileRejected(unitFile: job.irFile, report: "write IR failed with code " + int.toString(of: wrote))
+  }
+}
+
+function runModuleEmitJobsSequential(jobs: List<ModuleEmitJob>, acc: List<LlvmCompileOutcome>): List<LlvmCompileOutcome> {
+  return match jobs {
+    [] => list.reverse(of: acc),
+    [j, ...rest] => runModuleEmitJobsSequential(
+      jobs: rest,
+      acc: list.prepend(item: runModuleEmitJob(job: j), onto: acc),
+    ),
+  }
+}
+
+/// What every missed module of one build shares.
+type ModuleEmitContext = ModuleEmitContext(
+  graph: BuildGraph,
   merkleKeys: List<ModuleMerkleKey>,
   objDir: String,
   workDir: String,
   clang: String,
   target: Target,
+  profile: NativeProfile,
+  verifier: Option<String>,
   preamble: String,
+  processors: Int,
+)
+
+/// Signatures and declarations of every module known so far, and the pending
+/// compile of each emitted one, later modules first.
+type EmittedModules = EmittedModules(
+  sigs: List<String>,
+  decls: List<ModDeclEntry>,
+  compiles: List<ObjectCompileJob>,
+  failed: Pred,
+)
+
+/// Source bytes lowered and emitted at once. Lowered modules and their IR are
+/// many times larger than the source, and a graph the size of this compiler
+/// would exceed the default heap limit in one group. Most programs fit in one.
+let moduleGroupBytes: Int = 1048576
+
+type ModuleGroup = ModuleGroup(members: List<LoadedModule>, rest: List<LoadedModule>)
+
+function takeModuleGroup(pending: List<LoadedModule>, size: Int, taken: List<LoadedModule>): ModuleGroup {
+  return match pending {
+    [] => ModuleGroup(members: list.reverse(of: taken), rest: []),
+    [next, ...rest] => {
+      let total = match size + string.utf8ByteLength(of: next.source) { Ok(v) => v, Err(_) => moduleGroupBytes }
+      let full = match taken { [] => No, _ => if (total > moduleGroupBytes) { produce Yes } else { produce No } }
+      produce if (full == Yes) {
+        produce ModuleGroup(members: list.reverse(of: taken), rest: pending)
+      } else {
+        produce takeModuleGroup(pending: rest, size: total, taken: list.prepend(item: next, onto: taken))
+      }
+    },
+  }
+}
+
+/// Emit missed modules group by group. The graph lists dependencies first, so
+/// a group only needs the signatures of cached modules and earlier groups.
+function emitMissedModules(pending: List<LoadedModule>, context: ModuleEmitContext, done: EmittedModules): EmittedModules {
+  let finished = match pending { [] => Yes, _ => done.failed }
+  if (finished == Yes) {
+    return done
+  }
+  let ModuleGroup(members, rest) = takeModuleGroup(pending: pending, size: 0, taken: [])
+  return emitMissedModules(pending: rest, context: context, done: emitModuleGroup(members: members, context: context, done: done))
+}
+
+function emitModuleGroup(members: List<LoadedModule>, context: ModuleEmitContext, done: EmittedModules): EmittedModules {
+  let count = match list.length(of: members) { Ok(v) => v, Err(_) => 0 }
+  let ModularBuildPlan(units, globalSigs) = emitLlvm.prepareModularMissedModules(
+    missedMods: members,
+    allMods: context.graph.modules,
+    cachedSigsTexts: done.sigs,
+  )
+  let decls = appendMissedDecls(units: units, acc: done.decls)
+  let jobs = moduleEmitJobsReversed(
+    units: units, decls: decls, globalSigs: globalSigs, context: context,
+    // A lone module may use every lane for its own declarations.
+    useParallelDecls: if (count == 1) { produce Yes } else { produce No },
+    acc: [],
+  )
+  let lanes = if (context.processors < count) { produce context.processors } else { produce count }
+  let outcomes = if (lanes < 2) {
+    produce runModuleEmitJobsSequential(jobs: jobs, acc: [])
+  } else {
+    produce match runModuleEmitBatch(jobs: jobs, operation: runModuleEmitJob, lanes: lanes) {
+      Ok(xs) => xs,
+      Err(_) => runModuleEmitJobsSequential(jobs: jobs, acc: []),
+    }
+  }
+  return EmittedModules(
+    sigs: prependUnitSigs(units: units, onto: done.sigs),
+    decls: decls,
+    compiles: prependModuleCompiles(units: units, context: context, onto: done.compiles),
+    failed: reportLlvmCompileOutcomes(outcomes: outcomes, failed: No),
+  )
+}
+
+function prependUnitSigs(units: List<ModularUnitBuild>, onto: List<String>): List<String> {
+  return match units {
+    [] => onto,
+    [u, ...rest] => prependUnitSigs(
+      units: rest,
+      onto: list.prepend(item: emitLlvm.extractSigsFromMeta(meta: emitLlvm.modularUnitMeta(unit: u)), onto: onto),
+    ),
+  }
+}
+
+/// A cached module file without its extension.
+function moduleObjectStem(directory: String, merkleKeys: List<ModuleMerkleKey>, path: String): String {
+  return directory + "/m-" + modules.lookupMerkleKey(keys: merkleKeys, path: path)
+}
+
+function prependModuleCompiles(units: List<ModularUnitBuild>, context: ModuleEmitContext, onto: List<ObjectCompileJob>): List<ObjectCompileJob> {
+  return match units {
+    [] => onto,
+    [u, ...rest] => {
+      let path = emitLlvm.modularUnitPath(unit: u)
+      let cached = moduleObjectStem(directory: context.objDir, merkleKeys: context.merkleKeys, path: path)
+      let irFile = moduleObjectStem(directory: context.workDir, merkleKeys: context.merkleKeys, path: path) + ".ll"
+      produce prependModuleCompiles(units: rest, context: context, onto: list.prepend(
+        item: ObjectCompileJob(
+          clang: context.clang,
+          flags: clangIrFlags(clang: context.clang, selectedTarget: context.target, profile: context.profile),
+          input: irFile,
+          object: cached + ".o",
+          verifier: context.verifier,
+          metadata: Some(ObjectMetadata(path: cached + ".meta", text: emitLlvm.modularUnitMeta(unit: u))),
+        ),
+        onto: onto,
+      ))
+    },
+  }
+}
+
+function moduleEmitJobsReversed(
+  units: List<ModularUnitBuild>,
+  decls: List<ModDeclEntry>,
   globalSigs: SigTable,
-  entryPath: String,
+  context: ModuleEmitContext,
   useParallelDecls: Pred,
-  index: Int,
-  acc: List<ModularCompileJob>,
-): List<ModularCompileJob> {
+  acc: List<ModuleEmitJob>,
+): List<ModuleEmitJob> {
   return match units {
     [] => acc,
     [u, ...rest] => {
       let path = emitLlvm.modularUnitPath(unit: u)
-      let mKey = modules.lookupMerkleKey(keys: merkleKeys, path: path)
-      let other = joinOtherModuleDeclares(allDecls: allDecls, skipPath: path, acc: "")
-      let job = ModularCompileJob(
-        clang: clang,
-        target: target,
+      let job = ModuleEmitJob(
+        irFile: moduleObjectStem(directory: context.workDir, merkleKeys: context.merkleKeys, path: path) + ".ll",
         unit: u,
-        preamble: preamble,
-        otherDeclares: other,
+        preamble: context.preamble,
+        otherDeclares: joinOtherModuleDeclares(allDecls: decls, skipPath: path, acc: ""),
         globalSigs: globalSigs,
-        entryPath: entryPath,
-        workDir: workDir,
-        index: index,
-        objPath: objDir + "/m-" + mKey + ".o",
-        metaPath: objDir + "/m-" + mKey + ".meta",
+        entryPath: context.graph.entryPath,
         useParallelDecls: useParallelDecls,
       )
-      produce buildModularCompileJobsReversed(
-        units: rest,
-        allDecls: allDecls,
-        merkleKeys: merkleKeys,
-        objDir: objDir,
-        workDir: workDir,
-        clang: clang,
-        target: target,
-        preamble: preamble,
-        globalSigs: globalSigs,
-        entryPath: entryPath,
-        useParallelDecls: useParallelDecls,
-        index: match index + 1 { Ok(v) => v, Err(_) => index },
-        acc: list.prepend(item: job, onto: acc),
+      produce moduleEmitJobsReversed(
+        units: rest, decls: decls, globalSigs: globalSigs, context: context,
+        useParallelDecls: useParallelDecls, acc: list.prepend(item: job, onto: acc),
       )
     },
   }
 }
 
-function runModularCompileJobsSequential(jobs: List<ModularCompileJob>, acc: List<LlvmCompileOutcome>): List<LlvmCompileOutcome> {
+function runObjectCompileJobsSequential(jobs: List<ObjectCompileJob>, acc: List<LlvmCompileOutcome>): List<LlvmCompileOutcome> {
   return match jobs {
     [] => list.reverse(of: acc),
-    [j, ...rest] => runModularCompileJobsSequential(
+    [j, ...rest] => runObjectCompileJobsSequential(
       jobs: rest,
-      acc: list.prepend(item: runModularCompileJob(job: j), onto: acc),
-    ),
-  }
-}
-
-function runRawIrJobsSequential(jobs: List<RawIrCompileJob>, acc: List<LlvmCompileOutcome>): List<LlvmCompileOutcome> {
-  return match jobs {
-    [] => list.reverse(of: acc),
-    [j, ...rest] => runRawIrJobsSequential(
-      jobs: rest,
-      acc: list.prepend(item: runRawIrCompileJob(job: j), onto: acc),
+      acc: list.prepend(item: runObjectCompileJob(job: j), onto: acc),
     ),
   }
 }
@@ -1174,25 +1353,120 @@ function removePathsList(paths: List<String>): void {
   }
 }
 
-function prepareNativeModularFast(
+type AdapterObject = AdapterObject(file: String, jobs: List<ObjectCompileJob>, temporary: List<String>)
+
+/// Locate or schedule the object of the generated adapter C. Its key is the
+/// preprocessed text, so an edit that leaves the adapters alone reuses the
+/// object, while a changed or newly shadowing header does not. The text keeps
+/// its line markers, because `__builtin_LINE` and `__FILE__` depend on them.
+function adapterObject(
+  clang: String,
+  target: Target,
+  profile: NativeProfile,
+  toolIdentity: String,
+  externCFile: String,
+  outDir: String,
+  objDir: String,
+  uncachedFile: String,
+): AdapterObject {
+  let flags = clangAdapterFlags(clang: clang, selectedTarget: target, profile: profile)
+  // The build directory has a different name every time. Keep it out of the
+  // object here, and out of the key below.
+  let compileFlags = list.prepend(item: "-ffile-prefix-map=" + outDir + "=.", onto: flags)
+  let expanded = match runCompilerCommand(
+    cmd: clang,
+    args: prependStrings(values: compileFlags, onto: ["-E", externCFile]),
+    timeoutMilliseconds: 300000,
+    stdoutBytes: 16777216,
+    stderrBytes: 4194304,
+    environment: InheritEnvironment,
+    workingDirectory: InheritWorkingDirectory,
+    input: RunClosedInput,
+  ) {
+    Ok(Capture(Exited(0), stdout, _)) => match bytes.toUtf8(of: stdout) {
+      Some(text) => Some(text),
+      None => {
+        io.eprint(message: "warning: adapter object will not be cached: its preprocessed text is not UTF-8")
+        produce None
+      },
+    },
+    // Compiling the same input below reports what is wrong with it.
+    Ok(_) => None,
+    Err(error) => {
+      io.eprint(message: "warning: adapter object will not be cached: " + error.message)
+      produce None
+    },
+  }
+  let compileTo = (file: String) => ObjectCompileJob(
+    clang: clang,
+    flags: compileFlags,
+    input: externCFile,
+    object: file,
+    verifier: None,
+    metadata: None,
+  )
+  return match expanded {
+    // Without a key the object cannot be shared.
+    None => AdapterObject(file: uncachedFile, jobs: [compileTo(file: uncachedFile)], temporary: [uncachedFile]),
+    Some(text) => {
+      let key = pipelineFastHash(text: "uno-extern-v1\n" + toolIdentity + "\n" + util.join(parts: flags, sep: "\u{1F}") + "\n"
+        + string.replaceAll(of: text, target: outDir + "/", with: "./"))
+      let file = objDir + "/extern-" + key + ".o"
+      produce AdapterObject(
+        file: file,
+        jobs: if (cachedObjectUsable(path: file) == Yes) { produce [] } else { produce [compileTo(file: file)] },
+        temporary: [],
+      )
+    },
+  }
+}
+
+/// Write the `.ll` artifact beside the binary. A release build documents the
+/// whole program; a fast build only names the module objects it linked.
+function writeModularProgram(graph: BuildGraph, selectedTarget: Target, profile: NativeProfile, manifestLines: String, llFile: String): Result<void, BuildFailure> {
+  let started = timingNowMs()
+  let text = match profile {
+    NativeFast => manifestLines,
+    NativeRelease => emitLlvm.emitProgram(mods: graph.modules, entryPath: graph.entryPath, selectedTarget: selectedTarget),
+  }
+  timingReport(label: "emit_llvm", startedMs: started)
+  if (util.startsWith(s: text, prefix: "; ERROR:") == Yes) {
+    io.eprint(message: text)
+    return Err(BuildFailure(exitCode: 2))
+  }
+  return match hostFs.writeText(file: llFile, contents: text) {
+    Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(_) => Ok(void),
+  }
+}
+
+/// Compile only the modules whose sources, dependencies or toolchain changed.
+function prepareNativeModular(
   graph: BuildGraph,
   outDir: String,
   selectedTarget: Target,
   toolchain: LlvmToolchain,
   objDir: String,
   compilerStamp: String,
+  clangStamp: String,
+  profile: NativeProfile,
 ): Result<PreparedNative, BuildFailure> {
   let stem = modules.pathStem(path: graph.entryPath)
   let llFile = outDir + "/" + stem + ".ll"
   let externCFile = outDir + "/" + stem + ".extern.c"
-  let triple = nativeTarget.triple(of: selectedTarget)
-  let clangStamp = pipelineFileStamp(path: toolchain.clang)
-  let salt = compilerStamp + "\n" + clangStamp + "\n" + triple
+  let clang = toolchain.clang
+  let toolIdentity = clang + "\n" + clangStamp + "\n" + nativeTarget.triple(of: selectedTarget) + "\n"
+    + compilationEnvironment(names: codegenVariables)
+  // The clang flags separate the profiles, and ThinLTO bitcode from ordinary
+  // objects.
+  let irFlags = clangIrFlags(clang: clang, selectedTarget: selectedTarget, profile: profile)
+  let salt = compilerStamp + "\n" + toolIdentity
+    + util.join(parts: irFlags, sep: "\u{1F}")
   let tEmit = timingNowMs()
   let merkleKeys = modules.computeModuleMerkleKeys(mods: graph.modules, salt: salt)
-  let rtKey = pipelineFastHash(text: "uno-rt-v1\n" + salt)
+  let rtKey = pipelineFastHash(text: "uno-rt-v2\n" + salt)
   let rtObjPath = objDir + "/rt-" + rtKey + ".o"
-  let needRt = match hostFs.presence(file: rtObjPath) { Ok(Present) => No, Ok(Missing) | Err(_) => Yes }
+  let needRt = if (cachedObjectUsable(path: rtObjPath) == Yes) { produce No } else { produce Yes }
   let scan = scanModuleObjectCache(
     mods: graph.modules,
     merkleKeys: merkleKeys,
@@ -1201,85 +1475,90 @@ function prepareNativeModularFast(
     cachedSigs: [],
     cachedDecls: [],
     missedMods: [],
-    manifestLines: "; uno-fast-modular-v1\n; rt " + rtKey + "\n",
+    manifestLines: "; uno-" + nativeProfileName(profile: profile) + "-modular-v1\n; rt " + rtKey + "\n",
   )
-  let missCount = match list.length(of: scan.missedMods) { Ok(v) => v, Err(_) => 0 }
+  // The release profile verifies every unit it compiles, like the whole-program
+  // path; both profiles verify the boot unit.
+  let verifier = match profile { NativeRelease => Some(toolchain.opt), NativeFast => None }
+  try writeModularProgram(graph: graph, selectedTarget: selectedTarget, profile: profile, manifestLines: scan.manifestLines, llFile: llFile)
+  let tExt = timingNowMs()
+  let externC = emitLlvm.emitPosixExternAdapters(mods: graph.modules, selectedTarget: selectedTarget)
+  timingReport(label: "emit_extern_c", startedMs: tExt)
+  try match hostFs.writeText(file: externCFile, contents: externC) {
+    Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
+    Ok(_) => Ok(void),
+  }
   let modWorkDir = outDir + "/." + stem + ".modwork"
   match pipelineEnsureDir(path: modWorkDir) { 0 => void, _ => void }
   let bootLlFile = modWorkDir + "/boot.ll"
   let bootObjFile = outDir + "/." + stem + ".boot.o"
   let bootIr = emitLlvm.emitBootUnitIr(mods: graph.modules, entryPath: graph.entryPath, selectedTarget: selectedTarget)
-  if (pipelineWriteFileAtomic(path: bootLlFile, contents: bootIr) != 0) {
+  if (pipelineWriteFileAtomic(path: bootLlFile, contents: separateUnitText(text: bootIr, name: "boot\n" + graph.entryPath)) != 0) {
     io.eprint(message: "error: failed to write modular boot IR")
     return Err(BuildFailure(exitCode: 2))
   }
-  let tOpt = timingNowMs()
-  let bootVerified = verifyLlvmFile(llFile: bootLlFile, opt: toolchain.opt)
-  timingReport(label: "opt_verify", startedMs: tOpt)
-  if (bootVerified != 0) {
-    return Err(BuildFailure(exitCode: bootVerified))
-  }
-  let rawJobs0 = [RawIrCompileJob(clang: toolchain.clang, target: selectedTarget, irFile: bootLlFile, objFile: bootObjFile, finalObjFile: None)]
-  let rawJobs = if (needRt == Yes) {
-    let rtLlFile = modWorkDir + "/rt.ll"
-    let rtTmpObj = modWorkDir + "/rt.o"
-    let rtIr = emitLlvm.emitRuntimeUnitIr(selectedTarget: selectedTarget)
-    match pipelineWriteFileAtomic(path: rtLlFile, contents: rtIr) { 0 => void, _ => void }
-    produce list.prepend(
-      item: RawIrCompileJob(clang: toolchain.clang, target: selectedTarget, irFile: rtLlFile, objFile: rtTmpObj, finalObjFile: Some(rtObjPath)),
-      onto: rawJobs0,
-    )
-  } else { produce rawJobs0 }
+  let adapter = adapterObject(
+    clang: clang, target: selectedTarget, profile: profile, toolIdentity: toolIdentity, externCFile: externCFile,
+    outDir: outDir, objDir: objDir, uncachedFile: outDir + "/." + stem + ".extern.o",
+  )
+  let bootJob = ObjectCompileJob(
+    clang: clang,
+    flags: irFlags,
+    input: bootLlFile,
+    object: bootObjFile,
+    verifier: Some(toolchain.opt),
+    metadata: None,
+  )
   let processors = match compilerAvailableProcessors(unused: 0) { Err(_) => 1, Ok(p) => p }
-  let rawCount = match list.length(of: rawJobs) { Ok(v) => v, Err(_) => 1 }
-  let rawLanes = if (processors < rawCount) { produce processors } else { produce rawCount }
-  let rawOutcomes = if (rawLanes < 2) {
-    produce runRawIrJobsSequential(jobs: rawJobs, acc: [])
-  } else {
-    produce match runRawIrCompileBatch(jobs: rawJobs, operation: runRawIrCompileJob, lanes: rawLanes) {
-      Ok(xs) => xs,
-      Err(_) => runRawIrJobsSequential(jobs: rawJobs, acc: []),
-    }
+  let known = EmittedModules(sigs: scan.cachedSigs, decls: scan.cachedDecls, compiles: list.prepend(item: bootJob, onto: adapter.jobs), failed: No)
+  let emitted = match scan.missedMods {
+    [] => known,
+    missed => emitMissedModules(
+      pending: missed,
+      context: ModuleEmitContext(
+        graph: graph, merkleKeys: merkleKeys, objDir: objDir, workDir: modWorkDir, clang: clang,
+        target: selectedTarget, profile: profile, verifier: verifier,
+        preamble: emitLlvm.emitModuleRuntimePreamble(selectedTarget: selectedTarget), processors: processors,
+      ),
+      done: known,
+    ),
   }
-  if (reportLlvmCompileOutcomes(outcomes: rawOutcomes, failed: No) == Yes) {
+  if (emitted.failed == Yes) {
     return Err(BuildFailure(exitCode: 2))
   }
-  if (missCount > 0) {
-    let ModularBuildPlan(units, globalSigs) = emitLlvm.prepareModularMissedModules(
-      missedMods: scan.missedMods,
-      allMods: graph.modules,
-      cachedSigsTexts: scan.cachedSigs,
+  let rtLlFile = modWorkDir + "/rt.ll"
+  let rtWritten = if (needRt == Yes) {
+    produce pipelineWriteFileAtomic(path: rtLlFile, contents: separateUnitText(text: emitLlvm.emitRuntimeUnitIr(selectedTarget: selectedTarget), name: "rt"))
+  } else { produce 0 }
+  if (rtWritten != 0) {
+    io.eprint(message: "error: failed to write modular runtime IR")
+    return Err(BuildFailure(exitCode: 2))
+  }
+  let jobs = if (needRt == Yes) {
+    produce list.prepend(
+      item: ObjectCompileJob(
+        clang: clang,
+        flags: irFlags,
+        input: rtLlFile,
+        object: rtObjPath,
+        verifier: verifier,
+        metadata: None,
+      ),
+      onto: emitted.compiles,
     )
-    let allDecls = appendMissedDecls(units: units, acc: scan.cachedDecls)
-    let preamble = emitLlvm.emitModuleRuntimePreamble(selectedTarget: selectedTarget)
-    let singleMod = if (missCount == 1) { produce Yes } else { produce No }
-    let modJobsReversed = buildModularCompileJobsReversed(
-      units: units,
-      allDecls: allDecls,
-      merkleKeys: merkleKeys,
-      objDir: objDir,
-      workDir: modWorkDir,
-      clang: toolchain.clang,
-      target: selectedTarget,
-      preamble: preamble,
-      globalSigs: globalSigs,
-      entryPath: graph.entryPath,
-      useParallelDecls: singleMod,
-      index: 0,
-      acc: [],
-    )
-    let modLanes = if (processors < missCount) { produce processors } else { produce missCount }
-    let modOutcomes = if (modLanes < 2) {
-      produce runModularCompileJobsSequential(jobs: modJobsReversed, acc: [])
-    } else {
-      produce match runModularCompileBatch(jobs: modJobsReversed, operation: runModularCompileJob, lanes: modLanes) {
-        Ok(xs) => xs,
-        Err(_) => runModularCompileJobsSequential(jobs: modJobsReversed, acc: []),
-      }
+  } else { produce emitted.compiles }
+  let jobCount = match list.length(of: jobs) { Ok(v) => v, Err(_) => 1 }
+  let jobLanes = if (processors < jobCount) { produce processors } else { produce jobCount }
+  let outcomes = if (jobLanes < 2) {
+    produce runObjectCompileJobsSequential(jobs: jobs, acc: [])
+  } else {
+    produce match runObjectCompileBatch(jobs: jobs, operation: runObjectCompileJob, lanes: jobLanes) {
+      Ok(xs) => xs,
+      Err(_) => runObjectCompileJobsSequential(jobs: jobs, acc: []),
     }
-    if (reportLlvmCompileOutcomes(outcomes: modOutcomes, failed: No) == Yes) {
-      return Err(BuildFailure(exitCode: 2))
-    }
+  }
+  if (reportLlvmCompileOutcomes(outcomes: outcomes, failed: No) == Yes) {
+    return Err(BuildFailure(exitCode: 2))
   }
   match runCompilerCommand(
     cmd: "rm",
@@ -1295,18 +1574,7 @@ function prepareNativeModularFast(
     Err(_) => void,
   }
   timingReport(label: "emit_and_compile_modules", startedMs: tEmit)
-  let tExt = timingNowMs()
-  let externC = emitLlvm.emitPosixExternAdapters(mods: graph.modules, selectedTarget: selectedTarget)
-  timingReport(label: "emit_extern_c", startedMs: tExt)
-  try match hostFs.writeText(file: llFile, contents: scan.manifestLines) {
-    Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
-    Ok(_) => Ok(void),
-  }
-  try match hostFs.writeText(file: externCFile, contents: externC) {
-    Err(error) => { io.eprint(message: "error: " + error.message) produce Err(BuildFailure(exitCode: 2)) },
-    Ok(_) => Ok(void),
-  }
-  let allObjects = list.prepend(item: rtObjPath, onto: list.prepend(item: bootObjFile, onto: scan.objPaths))
+  let allObjects = list.prepend(item: rtObjPath, onto: list.prepend(item: bootObjFile, onto: list.append(item: adapter.file, onto: scan.objPaths)))
   let objCount = match list.length(of: allObjects) { Ok(v) => v, Err(_) => 1 }
   return Ok(PreparedNative(
     toolchain: toolchain,
@@ -1318,8 +1586,11 @@ function prepareNativeModularFast(
     binFile: outDir + "/" + stem,
     unitCount: objCount,
     sourceSnapshots: list.map(over: graph.modules, transform: (loaded: LoadedModule) => SourceOverlay(path: loaded.path, source: loaded.source)),
-    modularObjects: allObjects,
-    modularTempFiles: [bootObjFile],
+    modular: Some(ModularObjects(
+      files: allObjects,
+      temporary: list.prepend(item: bootObjFile, onto: adapter.temporary),
+      linkCacheDir: writableDirectory(directory: objDir + "/thinlto"),
+    )),
   ))
 }
 
@@ -1353,36 +1624,49 @@ function prepareNativeGraph(graph: BuildGraph, outDir: String, verifyIr: Pred, p
     },
     LlvmToolchainResolved(toolchain) => Ok(toolchain),
   }
-  if (shouldUseFastModularBuild(profile: profile, verifyIr: verifyIr) == Yes) {
+  if (shouldUseModularBuild(clang: toolchain.clang, selectedTarget: selectedTarget, profile: profile, verifyIr: verifyIr) == Yes) {
     let stamp = modules.compilerBinaryStamp()
-    if (stamp != "") {
-      return match modules.compilerCacheBaseDir() {
-        Some(base) => {
-          let objDir = base + "/obj-v1"
-          produce if (pipelineEnsureDir(path: objDir) == 0) {
-            produce prepareNativeModularFast(
-              graph: graph,
-              outDir: outDir,
-              selectedTarget: selectedTarget,
-              toolchain: toolchain,
-              objDir: objDir,
-              compilerStamp: stamp,
-            )
-          } else {
-            produce prepareNativeMonolithic(
-              graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain, verifyIr: verifyIr,
-            )
-          }
-        },
-        None => prepareNativeMonolithic(
-          graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain, verifyIr: verifyIr,
-        ),
-      }
+    let clangStamp = clangIdentity(clang: toolchain.clang)
+    // Objects cannot be keyed by a tool that cannot be identified.
+    let objDir = if (stamp == "" || clangStamp == "") { produce None } else { produce writableObjectCache() }
+    return match objDir {
+      Some(directory) => prepareNativeModular(
+        graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain,
+        objDir: directory, compilerStamp: stamp, clangStamp: clangStamp, profile: profile,
+      ),
+      None => prepareNativeMonolithic(
+        graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain, verifyIr: verifyIr,
+      ),
     }
   }
   return prepareNativeMonolithic(
     graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain, verifyIr: verifyIr,
   )
+}
+
+/// The object cache directory, or None when this user cannot write there and
+/// the build must compile the program whole.
+function writableObjectCache(): Option<String> {
+  return match modules.compilerCacheBaseDir() {
+    None => None,
+    Some(base) => writableDirectory(directory: base + "/obj-v1"),
+  }
+}
+
+/// Create `directory` if needed, and return it only if files can be created in it.
+function writableDirectory(directory: String): Option<String> {
+  return if (pipelineEnsureDir(path: directory) == 0 && pipelineWriteFileAtomic(path: directory + "/writable", contents: "") == 0) {
+    produce Some(directory)
+  } else {
+    produce None
+  }
+}
+
+/// Identify the clang executable, or return "" when it cannot be identified. A
+/// name without a slash is looked up in PATH when it runs, so a file of that
+/// name in the working directory says nothing about it.
+function clangIdentity(clang: String): String {
+  return if (util.contains(s: clang, needle: "/") == Yes) { produce pipelineFileStamp(path: clang) } else { produce "" }
 }
 
 function prepareNativeMonolithic(
@@ -1445,24 +1729,34 @@ function prepareNativeMonolithic(
     binFile: outDir + "/" + stem,
     unitCount: unitCount,
     sourceSnapshots: list.map(over: graph.modules, transform: (loaded: LoadedModule) => SourceOverlay(path: loaded.path, source: loaded.source)),
-    modularObjects: [],
-    modularTempFiles: [],
+    modular: None,
   ))
 }
 
-function clangModularObjectLinkArgs(
+function clangModularLinkArgs(
+  clang: String,
   selectedTarget: Target,
-  objectFiles: List<String>,
-  externCFile: String,
+  objects: ModularObjects,
   binFile: String,
   profile: NativeProfile,
 ): List<String> {
+  let ltoArgs = match releaseLtoLinkArgs(clang: clang, selectedTarget: selectedTarget, profile: profile) {
+    [] => [],
+    args => match objects.linkCacheDir {
+      // The linker fails when it cannot write its cache, so link without one.
+      None => args,
+      // `-Xlinker` keeps a comma in the path from splitting the argument.
+      Some(directory) => prependStrings(values: args, onto: [
+        "-Xlinker", "--thinlto-cache-dir=" + directory,
+        "-Xlinker", "--thinlto-cache-policy=prune_after=336h:cache_size_bytes=512m",
+      ]),
+    },
+  }
   return prependStrings(
-    values: prependStrings(
-      values: linuxFastLinkerArgs(selectedTarget: selectedTarget),
-      onto: [
+    values: prependStrings(values: ltoArgs, onto: linuxFastLinkerArgs(selectedTarget: selectedTarget)),
+    onto: prependStrings(
+      values: [
         nativeOptimizationFlag(profile: profile),
-        "-DUNO_OFFSET_LIST_VIEWS=1",
         "-ffunction-sections",
         "-fdata-sections",
         "-target",
@@ -1471,23 +1765,16 @@ function clangModularObjectLinkArgs(
         "-o",
         binFile,
       ],
+      onto: prependStrings(values: objects.files, onto: ["-lpthread", "-lutil", "-lm"]),
     ),
-    onto: prependStrings(values: objectFiles, onto: [
-      externCFile,
-      "-I",
-      ".",
-      "-lpthread",
-      "-lutil",
-      "-lm",
-    ]),
   )
 }
 
 /// Link a prepared program with the selected profile into its output directory.
 export function linkNative(prepared: PreparedNative, profile: NativeProfile): Int {
   let tLink = timingNowMs()
-  let code = match prepared.modularObjects {
-    [] => if (prepared.unitCount < 2) {
+  let code = match prepared.modular {
+    None => if (prepared.unitCount < 2) {
       produce runClangLink(
         clang: prepared.toolchain.clang,
         args: clangLinkArgs(
@@ -1504,19 +1791,19 @@ export function linkNative(prepared: PreparedNative, profile: NativeProfile): In
         unitCount: prepared.unitCount, profile: profile,
       )
     },
-    objects => {
+    Some(objects) => {
       let linked = runClangLink(
         clang: prepared.toolchain.clang,
-        args: clangModularObjectLinkArgs(
+        args: clangModularLinkArgs(
+          clang: prepared.toolchain.clang,
           selectedTarget: prepared.target,
-          objectFiles: objects,
-          externCFile: prepared.externCFile,
+          objects: objects,
           binFile: prepared.binFile,
           profile: profile,
         ),
         operation: "pipeline.linkNative.modular",
       )
-      removePathsList(paths: prepared.modularTempFiles)
+      removePathsList(paths: objects.temporary)
       produce linked
     },
   }
@@ -2445,9 +2732,8 @@ function linuxFastLinkerArgs(selectedTarget: Target): List<String> {
 /// be read by the lld of the same LLVM installation, so ThinLTO is enabled only
 /// on Linux when the selected clang has a sibling `ld.lld` (which `-fuse-ld=lld`
 /// resolves before PATH); otherwise units stay
-/// ordinary objects. `fast` never uses it. Unit objects are only ever consumed
-/// by the link of the same invocation, and the flag is part of every recorded
-/// link argument list.
+/// ordinary objects. `fast` never uses it. The flag is part of every cached
+/// object's key and of every recorded link argument list.
 function releaseLtoArgs(clang: String, selectedTarget: Target, profile: NativeProfile): List<String> {
   return match profile {
     NativeFast => [],
@@ -2503,6 +2789,14 @@ function clangLinkArgs(clang: String, llFile: String, externCFile: String, binFi
 }
 
 function clangCompileUnitArgs(clang: String, unit: LlvmUnit, selectedTarget: Target, profile: NativeProfile): List<String> {
+  return prependStrings(
+    values: clangIrFlags(clang: clang, selectedTarget: selectedTarget, profile: profile),
+    onto: ["-c", "-o", llvmUnitObjectFile(unit: unit), llvmUnitIrFile(unit: unit)],
+  )
+}
+
+/// Flags that compile one unit of IR, whichever file it is in.
+function clangIrFlags(clang: String, selectedTarget: Target, profile: NativeProfile): List<String> {
   return prependStrings(values: releaseLtoArgs(clang: clang, selectedTarget: selectedTarget, profile: profile), onto: [
     nativeOptimizationFlag(profile: profile),
     "-ffunction-sections",
@@ -2510,10 +2804,21 @@ function clangCompileUnitArgs(clang: String, unit: LlvmUnit, selectedTarget: Tar
     "-target",
     nativeTarget.triple(of: selectedTarget),
     "-Wno-override-module",
-    "-c",
-    "-o",
-    llvmUnitObjectFile(unit: unit),
-    llvmUnitIrFile(unit: unit),
+  ])
+}
+
+/// Arguments that preprocess or compile the generated adapter C exactly as the
+/// whole-program link does.
+function clangAdapterFlags(clang: String, selectedTarget: Target, profile: NativeProfile): List<String> {
+  return prependStrings(values: releaseLtoArgs(clang: clang, selectedTarget: selectedTarget, profile: profile), onto: [
+    nativeOptimizationFlag(profile: profile),
+    "-DUNO_OFFSET_LIST_VIEWS=1",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-target",
+    nativeTarget.triple(of: selectedTarget),
+    "-I",
+    ".",
   ])
 }
 
