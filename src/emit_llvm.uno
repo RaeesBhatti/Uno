@@ -64,6 +64,7 @@ import {
   type TemplateInterpolation,
   type DictionaryEntry,
   type ConstructorPatternField,
+  type ResolvedConstructorPattern,
   Module,
   DFunction,
   DLet,
@@ -197,19 +198,29 @@ type NativeCallAbi = BorrowedCall | OwningSourceCall
 // Only source functions have an owning tail entry. Foreign and constructor
 // signatures retain their existing borrowed C ABI.
 type FnSig =
-  | FnSig(mangled: String, params: List<String>, abi: NativeCallAbi)
-  | ModuleValue(mangled: String)
+  | FnSig(mangled: String, params: List<String>, abi: NativeCallAbi, result: StaticScalar)
+  | ModuleValue(mangled: String, scalar: StaticScalar)
 
 function fnSigMangled(signature: FnSig): String {
   return match signature {
-    FnSig(mangled, _, _) | ModuleValue(mangled) => mangled,
+    FnSig(mangled, _, _, _) | ModuleValue(mangled, _) => mangled,
   }
 }
 
 type ExprPosition = ValuePosition | ReturnPosition
-type NativeCallTransfer = BorrowedInvocation | OwnedTailInvocation
-// Temporary owners participate in exit cleanup but cannot be named or captured.
-type Local = Local(name: Option<String>, slot: String)
+type NativeCallTransfer = BorrowedInvocation | OwnedInvocation
+/// What the types written in the program prove about a value's representation.
+/// `UnknownValue` covers every heap value and everything unproven, including
+/// parameters whose type is a type variable. The kind of an emitted value is
+/// part of its spelling (see `valueScalar`), so the two cannot disagree.
+type StaticScalar = StaticInt | StaticBool | StaticFloat | StaticUnit | UnknownValue
+type LocalSlot = LocalSlot(slot: String, scalar: StaticScalar)
+type Local =
+  | NamedLocal(name: String, binding: LocalSlot)
+  /// Keeps one evaluated register alive until its consumer takes it. It
+  /// participates in exit cleanup but cannot be named or captured.
+  | TemporaryOwner(register: String, slot: String)
+type SlotScalar = SlotScalar(slot: String, scalar: StaticScalar)
 type InternedStr =
   | InternedString(text: String, id: Int, limit: Int)
   /// Marks the first ID owned by one isolated emission job. New entries are
@@ -452,6 +463,9 @@ type EmitMeta = EmitMeta(
   sigs: SigTable,
   /// Deferred lambda defines (appended at module end).
   pendingFns: String,
+  /// Join of the static scalar knowledge of every value stored so far into
+  /// each open result slot, newest slot first.
+  slotScalars: List<SlotScalar>,
 )
 
 type =EmitSt = EmitSt(code: =Builder, meta: EmitMeta)
@@ -469,6 +483,7 @@ function packState(
   fnDone: Pred,
   sigs: SigTable,
   pendingFns: String,
+  slotScalars: List<SlotScalar>,
 ): =EmitSt {
   return EmitSt(
     code: code,
@@ -484,13 +499,14 @@ function packState(
       fnDone: fnDone,
       sigs: sigs,
       pendingFns: pendingFns,
+      slotScalars: slotScalars,
     ),
   )
 }
 
 function markFnDone(st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, _, sigs, pendingFns) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, _, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
@@ -504,12 +520,13 @@ let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas
     fnDone: Yes,
     sigs: sigs,
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   )
 }
 
 function clearFnDone(st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, _, sigs, pendingFns) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, _, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
@@ -523,6 +540,7 @@ let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas
     fnDone: No,
     sigs: sigs,
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   )
 }
 
@@ -611,6 +629,7 @@ export function emitRuntimeUnitIr(selectedTarget: Target): String {
     fnDone: No,
     sigs: emptySigTable(),
     pendingFns: "",
+    slotScalars: [],
   )
   let =st1 = internCoreTags(st: st0)
   let EmitSt(=b, meta) = st1
@@ -814,6 +833,7 @@ export function emitBootUnitIr(mods: List<LoadedModule>, entryPath: String, sele
     + "declare i64 @uno_as_int(%UnoVal)\n"
     + "declare i32 @uno_main_exit_code(%UnoVal)\n"
     + "declare void @uno_arc_confine_thread()\n"
+    + "declare void @uno_arc_unconfine_thread()\n"
     + "declare %UnoVal @" + startupPrefix + "_managedProgramThread(%UnoVal)\n"
     + "declare %UnoVal @" + startupPrefix + "_run(%UnoVal)\n"
     + "declare %UnoVal @" + mainFn + "()\n"
@@ -858,12 +878,12 @@ function serializeSigList(xs: List<FnSig>, builder: =Builder): =Builder {
     [] => builder,
     [sig, ...rest] => {
       let line = match sig {
-        FnSig(mangled: mangled, params: params, abi: OwningSourceCall) =>
-          "O\t" + mangled + "\t" + util.join(parts: params, sep: ",") + "\n",
-        FnSig(mangled: mangled, params: params, abi: BorrowedCall) =>
-          "B\t" + mangled + "\t" + util.join(parts: params, sep: ",") + "\n",
-        ModuleValue(mangled: mangled) =>
-          "V\t" + mangled + "\t\n",
+        FnSig(mangled: mangled, params: params, abi: OwningSourceCall, result: result) =>
+          "O\t" + mangled + "\t" + util.join(parts: params, sep: ",") + "\t" + scalarCode(scalar: result) + "\n",
+        FnSig(mangled: mangled, params: params, abi: BorrowedCall, result: result) =>
+          "B\t" + mangled + "\t" + util.join(parts: params, sep: ",") + "\t" + scalarCode(scalar: result) + "\n",
+        ModuleValue(mangled: mangled, scalar: scalar) =>
+          "V\t" + mangled + "\t\t" + scalarCode(scalar: scalar) + "\n",
       }
       produce serializeSigList(xs: rest, builder: appendBuilder(builder: builder, text: line))
     },
@@ -899,20 +919,20 @@ function declaresFromSigList(xs: List<FnSig>, prefixWithUnderscore: String, buil
     [] => builder,
     [sig, ...rest] => {
       let piece = match sig {
-        FnSig(mangled: mangled, params: params, abi: OwningSourceCall) =>
+        FnSig(mangled: mangled, params: params, abi: OwningSourceCall, result: _) =>
           if (util.startsWith(s: mangled, prefix: prefixWithUnderscore) == Yes) {
             let n = match list.length(of: params) { Ok(v) => v, Err(_) => 0 }
             let pts = unoValParamTypes(n: n, acc: "")
             produce "declare %UnoVal @" + mangled + "(" + pts + ")\n"
               + "declare hidden tailcc %UnoVal @" + owningFunctionName(mangled: mangled) + "(" + pts + ")\n"
           } else { produce "" },
-        FnSig(mangled: mangled, params: params, abi: BorrowedCall) =>
+        FnSig(mangled: mangled, params: params, abi: BorrowedCall, result: _) =>
           if (util.startsWith(s: mangled, prefix: prefixWithUnderscore) == Yes) {
             let n = match list.length(of: params) { Ok(v) => v, Err(_) => 0 }
             let pts = unoValParamTypes(n: n, acc: "")
             produce "declare %UnoVal @" + mangled + "(" + pts + ")\n"
           } else { produce "" },
-        ModuleValue(mangled: mangled) =>
+        ModuleValue(mangled: mangled, scalar: _) =>
           if (util.startsWith(s: mangled, prefix: prefixWithUnderscore) == Yes) {
             let pLen = string.length(of: prefixWithUnderscore)
             let localName = string.slice(of: mangled, from: pLen, to: string.length(of: mangled))
@@ -1049,10 +1069,10 @@ function parseSigsLines(lines: List<String>, sigs: SigTable): SigTable {
       let lb = bytes.fromUtf8(of: line)
       let parts = splitAsciiBytes(buf: lb, sepByte: bytes.fromUtf8(of: "\t"), from: 0, total: bytes.length(of: lb), acc: [])
       let next = match parts {
-        ["O", mangled, pCsv] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(mangled: mangled, params: parseParamsCsv(csv: pCsv), abi: OwningSourceCall)),
-        ["B", mangled, pCsv] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(mangled: mangled, params: parseParamsCsv(csv: pCsv), abi: BorrowedCall)),
-        ["V", mangled, _] => sigTableInsertIfAbsent(sigs: sigs, binding: ModuleValue(mangled: mangled)),
-        _ => sigs,
+        ["O", mangled, pCsv, result] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(mangled: mangled, params: parseParamsCsv(csv: pCsv), abi: OwningSourceCall, result: scalarFromCode(code: result))),
+        ["B", mangled, pCsv, result] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(mangled: mangled, params: parseParamsCsv(csv: pCsv), abi: BorrowedCall, result: scalarFromCode(code: result))),
+        ["V", mangled, _, scalar] => sigTableInsertIfAbsent(sigs: sigs, binding: ModuleValue(mangled: mangled, scalar: scalarFromCode(code: scalar))),
+        _ => panic("invalid cached native signature: " + line),
       }
       produce parseSigsLines(lines: rest, sigs: next)
     },
@@ -1139,6 +1159,7 @@ function prepareModularUnitsGo(
         fnDone: No,
         sigs: emptySigTable(),
         pendingFns: "",
+        slotScalars: [],
       )
       let =st1 = emitImportedExternCarrierAdapters(types: externTypes, prefix: prefix, st: st0)
       let =st2 = emitTypeHelpers(decls: lowered.decls, prefix: prefix, st: st1)
@@ -1224,6 +1245,7 @@ export function emitPreparedModularUnitIr(
     fnDone: No,
     sigs: globalSigs,
     pendingFns: "",
+    slotScalars: [],
   )
   let =st1 = emitImportedExternCarrierAdapters(
     types: unit.externTypes,
@@ -1308,6 +1330,7 @@ export function emitProgram(mods: List<LoadedModule>, entryPath: String, selecte
     fnDone: No,
     sigs: emptySigTable(),
     pendingFns: "",
+    slotScalars: [],
   )
   let liveFns = computeLiveFunctionNames(mods: mods)
   let =stMods = emitAllMods(mods: mods, allMods: mods, entryPath: entryPath, liveFns: liveFns, st: st0)
@@ -1315,7 +1338,7 @@ export function emitProgram(mods: List<LoadedModule>, entryPath: String, selecte
   // insertion order cannot change references in the emitted program.
   let =st1 = internCoreTags(st: stMods)
   let EmitSt(=codeBuilder, finalMeta) = st1
-let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, _, deferredFunctions) = finalMeta
+let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, _, deferredFunctions, _) = finalMeta
   let coreAliases = emitCoreCtorAliases(strs: internedStrings)
   let decls = runtimeDecls(seed: 0)
   let strs = emitStrConsts(strs: internedStrings)
@@ -1452,6 +1475,15 @@ export function emitPosixExternAdapters(mods: List<LoadedModule>, selectedTarget
     + "UnoVal uno_apply0(UnoVal);\n"
     + "void uno_arc_retain(UnoVal);\n"
     + "void uno_arc_mark_mt(UnoVal);\n"
+    + "#if defined(__has_feature)\n"
+    + "#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(hwaddress_sanitizer)\n"
+    + "#define UNO_SANITIZED_HEAP 1\n"
+    + "#endif\n#endif\n"
+    + "#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(UNO_SANITIZED_HEAP)\n"
+    + "/* A sanitizer must see every free, so ARC blocks are never retained. */\n"
+    + "void uno_arc_disable_block_reuse(void);\n"
+    + "__attribute__((constructor)) static void uno_sanitized_heap_startup(void) { uno_arc_disable_block_reuse(); }\n"
+    + "#endif\n"
     + "static pthread_mutex_t uno_library_root_lock = PTHREAD_MUTEX_INITIALIZER;\n"
     + "static bool uno_library_root_ready = false;\n"
     + "static UnoVal uno_library_root;\n"
@@ -1874,6 +1906,15 @@ function emitNativeKernelRuntime(seed: Int): String {
     + "UnoVal uno_i64_to_bytes_be(UnoVal value) { return uno_word_to_bytes_be(value); }\n"
     + "UnoVal uno_i64_to_bytes_le(UnoVal value) { return uno_word_to_bytes_le(value); }\n"
     + "\n"
+    + emitVectorKernelRuntime(seed: 0)
+}
+
+/// Kernels for the private 16-way trie of `uno:vector`.
+function emitVectorKernelRuntime(seed: Int): String {
+  if (seed < 0) {
+    return ""
+  }
+  return ""
     + "/* uno:vector `Slots<A>` is a 16-field record of `Option<A>` slots. Updates\n"
     + " * copy the record with its own constructor schema, so the result is identical\n"
     + " * to the Uno constructor call in the fallback. */\n"
@@ -1901,6 +1942,162 @@ function emitNativeKernelRuntime(seed: Int): String {
     + "  for (int index = 0; index < 16; index += 1) children[index] = layout->children[index];\n"
     + "  children[at.payload] = value;\n"
     + "  return uno_arc_named_allocate(layout->schema, children, 16);\n"
+    + "}\n"
+    + "/* Whole-vector kernels walk the same trie the Uno fallback walks: a node is\n"
+    + " * Leaf(slots) or Branch(slots), `stride` is the element count below one root\n"
+    + " * slot (a power of 16), and each path copy reuses the schemas it read. */\n"
+    + "UnoVal uno_v_ok(UnoVal);\n"
+    + "UnoVal uno_v_err(UnoVal);\n"
+    + "UnoVal uno_apply2(UnoVal, UnoVal, UnoVal);\n"
+    + "UnoVal OutOfRange_get(void);\n"
+    + "\n"
+    + "typedef struct UnoWrapperLayout {\n"
+    + "  int64_t refcount;\n"
+    + "  int64_t kind;\n"
+    + "  int64_t charge;\n"
+    + "  int64_t semantic_tag;\n"
+    + "  UnoVal child;\n"
+    + "} UnoWrapperLayout;\n"
+    + "_Static_assert(sizeof(UnoWrapperLayout) == 48, \"UnoArcWrapper layout drift\");\n"
+    + "\n"
+    + "/* 16 levels of 4 index bits cover every non-negative Int. */\n"
+    + "#define UNO_VECTOR_LEVELS 16\n"
+    + "\n"
+    + "typedef struct UnoVectorView {\n"
+    + "  const UnoNamedLayout *layout;\n"
+    + "  int64_t length;\n"
+    + "  int shift;\n"
+    + "  UnoVal root;\n"
+    + "} UnoVectorView;\n"
+    + "\n"
+    + "static const UnoNamedLayout *uno_vector_layout(UnoVal value, int64_t count) {\n"
+    + "  if (value.tag != 13) uno_panic(\"vector node layout invariant violated\");\n"
+    + "  const UnoNamedLayout *layout = (const UnoNamedLayout *)(uintptr_t)value.payload;\n"
+    + "  if (layout->kind != 4 || layout->count != count) uno_panic(\"vector node layout invariant violated\");\n"
+    + "  return layout;\n"
+    + "}\n"
+    + "\n"
+    + "static UnoVal uno_vector_present(UnoVal option) {\n"
+    + "  if (option.tag != 13) uno_panic(\"vector child invariant violated\");\n"
+    + "  const UnoWrapperLayout *wrapper = (const UnoWrapperLayout *)(uintptr_t)option.payload;\n"
+    + "  if (wrapper->kind != 3 || wrapper->semantic_tag != 5) uno_panic(\"vector child invariant violated\");\n"
+    + "  return wrapper->child;\n"
+    + "}\n"
+    + "\n"
+    + "static UnoVectorView uno_vector_view(UnoVal vector) {\n"
+    + "  const UnoNamedLayout *layout = uno_vector_layout(vector, 3);\n"
+    + "  UnoVal length = layout->children[0];\n"
+    + "  UnoVal stride = layout->children[1];\n"
+    + "  if (length.tag != 1 || length.payload < 0 || stride.tag != 1 || stride.payload < 1) uno_panic(\"vector header invariant violated\");\n"
+    + "  int shift = __builtin_ctzll((unsigned long long)stride.payload);\n"
+    + "  if ((stride.payload & (stride.payload - 1)) != 0 || shift % 4 != 0) uno_panic(\"vector stride is not a power of 16\");\n"
+    + "  UnoVectorView view = { .layout = layout, .length = length.payload, .shift = shift, .root = layout->children[2] };\n"
+    + "  if ((view.root.tag == 4) != (view.length == 0)) uno_panic(\"vector root invariant violated\");\n"
+    + "  if (view.length > 0 && shift + 4 < 63 && ((view.length - 1) >> (shift + 4)) != 0) uno_panic(\"vector length exceeds its stride\");\n"
+    + "  return view;\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_vector_get(UnoVal vector, UnoVal at) {\n"
+    + "  UnoVectorView view = uno_vector_view(vector);\n"
+    + "  if (at.tag != 1) uno_panic(\"vector index is not an Int\");\n"
+    + "  if (at.payload < 0 || at.payload >= view.length) return uno_word_none;\n"
+    + "  UnoVal slot = view.root;\n"
+    + "  for (int shift = view.shift; shift >= 0; shift -= 4) {\n"
+    + "    const UnoNamedLayout *slots = uno_slots_layout(uno_vector_layout(uno_vector_present(slot), 1)->children[0]);\n"
+    + "    slot = slots->children[(at.payload >> shift) & 15];\n"
+    + "  }\n"
+    + "  (void)uno_vector_present(slot);\n"
+    + "  uno_arc_retain(slot);\n"
+    + "  return slot;\n"
+    + "}\n"
+    + "\n"
+    + "typedef struct UnoVectorStep {\n"
+    + "  const void *node_schema;\n"
+    + "  const void *slots_schema;\n"
+    + "  const UnoVal *source;\n"
+    + "  int index;\n"
+    + "} UnoVectorStep;\n"
+    + "\n"
+    + "/* Copy the path to `at` with `value` in its leaf slot. `at == length` appends,\n"
+    + " * which may open a new path below the last occupied slot; the full sibling to\n"
+    + " * its left has the same depth and supplies the schema of every new node. */\n"
+    + "static UnoVal uno_vector_store(UnoVectorView view, int64_t at, UnoVal value, int64_t length) {\n"
+    + "  UnoVectorStep steps[UNO_VECTOR_LEVELS];\n"
+    + "  int depth = 0;\n"
+    + "  bool opened = false;\n"
+    + "  UnoVal slot = view.root;\n"
+    + "  for (int shift = view.shift; shift >= 0; shift -= 4) {\n"
+    + "    const UnoNamedLayout *node = uno_vector_layout(uno_vector_present(slot), 1);\n"
+    + "    const UnoNamedLayout *slots = uno_slots_layout(node->children[0]);\n"
+    + "    int index = opened ? 0 : (int)((at >> shift) & 15);\n"
+    + "    steps[depth] = (UnoVectorStep){ .node_schema = node->schema, .slots_schema = slots->schema, .source = opened ? NULL : slots->children, .index = index };\n"
+    + "    depth += 1;\n"
+    + "    if (shift == 0) break;\n"
+    + "    slot = slots->children[index];\n"
+    + "    if (slot.tag == 4) {\n"
+    + "      if (at != view.length || index == 0) uno_panic(\"vector child invariant violated\");\n"
+    + "      opened = true;\n"
+    + "      slot = slots->children[index - 1];\n"
+    + "    }\n"
+    + "  }\n"
+    + "  UnoVal updated = uno_v_some(value);\n"
+    + "  while (depth > 0) {\n"
+    + "    depth -= 1;\n"
+    + "    const UnoVectorStep *step = &steps[depth];\n"
+    + "    UnoVal children[16];\n"
+    + "    for (int index = 0; index < 16; index += 1) children[index] = step->source == NULL ? uno_word_none : step->source[index];\n"
+    + "    children[step->index] = updated;\n"
+    + "    UnoVal slots = uno_arc_named_allocate(step->slots_schema, children, 16);\n"
+    + "    uno_arc_release(updated);\n"
+    + "    UnoVal node = uno_arc_named_allocate(step->node_schema, &slots, 1);\n"
+    + "    uno_arc_release(slots);\n"
+    + "    updated = uno_v_some(node);\n"
+    + "    uno_arc_release(node);\n"
+    + "  }\n"
+    + "  UnoVal fields[3] = { uno_v_int(length), view.layout->children[1], updated };\n"
+    + "  UnoVal result = uno_arc_named_allocate(view.layout->schema, fields, 3);\n"
+    + "  uno_arc_release(updated);\n"
+    + "  return result;\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_vector_set(UnoVal vector, UnoVal at, UnoVal value) {\n"
+    + "  UnoVectorView view = uno_vector_view(vector);\n"
+    + "  if (at.tag != 1) uno_panic(\"vector index is not an Int\");\n"
+    + "  if (at.payload < 0 || at.payload >= view.length) return uno_v_err(OutOfRange_get());\n"
+    + "  UnoVal updated = uno_vector_store(view, at.payload, value, view.length);\n"
+    + "  UnoVal result = uno_v_ok(updated);\n"
+    + "  uno_arc_release(updated);\n"
+    + "  return result;\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_vector_push_within(UnoVal vector, UnoVal item) {\n"
+    + "  UnoVectorView view = uno_vector_view(vector);\n"
+    + "  if (view.length == 0 || (view.length >> view.shift) >= 16) uno_panic(\"vector push needs a root with a free slot\");\n"
+    + "  return uno_vector_store(view, view.length, item, view.length + 1);\n"
+    + "}\n"
+    + "\n"
+    + "/* `accumulated` is owned on entry and on return; the closure borrows both of\n"
+    + " * its arguments and returns an owned result. */\n"
+    + "static UnoVal uno_vector_fold_slot(UnoVal slot, int shift, UnoVal accumulated, UnoVal step) {\n"
+    + "  const UnoNamedLayout *slots = uno_slots_layout(uno_vector_layout(uno_vector_present(slot), 1)->children[0]);\n"
+    + "  for (int index = 0; index < 16; index += 1) {\n"
+    + "    UnoVal child = slots->children[index];\n"
+    + "    if (child.tag == 4) continue;\n"
+    + "    if (shift > 0) {\n"
+    + "      accumulated = uno_vector_fold_slot(child, shift - 4, accumulated, step);\n"
+    + "    } else {\n"
+    + "      UnoVal next = uno_apply2(step, accumulated, uno_vector_present(child));\n"
+    + "      uno_arc_release(accumulated);\n"
+    + "      accumulated = next;\n"
+    + "    }\n"
+    + "  }\n"
+    + "  return accumulated;\n"
+    + "}\n"
+    + "\n"
+    + "UnoVal uno_vector_fold(UnoVal vector, UnoVal from, UnoVal step) {\n"
+    + "  UnoVectorView view = uno_vector_view(vector);\n"
+    + "  uno_arc_retain(from);\n"
+    + "  return view.length == 0 ? from : uno_vector_fold_slot(view.root, view.shift, from, step);\n"
     + "}\n"
 }
 
@@ -1937,6 +2134,7 @@ function emitModuleCheckRuntime(seed: Int): String {
     + "  _Exit(70);\n}\n\n"
     + "extern void uno_tls_batch_begin(void);\n"
     + "extern void uno_tls_batch_end(void);\n"
+    + "extern void uno_tls_flush(void);\n"
     + "extern void uno_arc_mark_mt(UnoVal);\n\n"
     + "static void *uno_module_check_worker(void *opaque) {\n"
     + "  UnoModuleCheckBatch *batch = (UnoModuleCheckBatch *)opaque;\n"
@@ -2017,6 +2215,8 @@ function emitModuleCheckRuntime(seed: Int): String {
     + "    int destroyed = pthread_attr_destroy(&attributes);\n"
     + "    if (destroyed != 0) uno_module_check_report(\"pthread_attr_destroy\", destroyed);\n"
     + "    free(threads); free(outcomes); return uno_module_check_error(\"worker stack configuration\", status);\n  }\n"
+    + "  /* Workers can only reclaim their own cached budget, so publish the caller's. */\n"
+    + "  uno_tls_flush();\n"
     + "  int64_t created = 0;\n"
     + "  for (; created < worker_count; created += 1) {\n"
     + "    status = pthread_create(&threads[created], &attributes, uno_module_check_worker, &batch);\n"
@@ -5384,8 +5584,7 @@ function runtimeCoreDefinitions(seed: Int): String {
       + "different:\n"
       + "  %unequal = call %UnoVal @uno_v_bool(i1 false)\n"
       + "  ret %UnoVal %unequal\n"
-      + "}\n"
-      + "\n"
+      + "}\n\n"
       + "define %UnoVal @uno_bytes_concat(%UnoVal %left, %UnoVal %right) {\nentry:\n  %result = call %UnoVal @uno_string_concat(%UnoVal %left, %UnoVal %right)\n  ret %UnoVal %result\n}\n\n"
       + "define %UnoVal @uno_bytes_slice(%UnoVal %value, %UnoVal %from_value, %UnoVal %to_value) {\nentry:\n"
       + "  %header = call ptr @uno_arc_string_header(%UnoVal %value)\n"
@@ -5585,9 +5784,14 @@ function runtimeOwnedStorageDefinitions(seed: Int): String {
     return "@uno_managed_bytes = private global i64 0, align 64\n"
       + "@uno_managed_heap_limit_value = private global i64 0, align 64\n"
       + "@uno_tls_worker_depth = private thread_local global i64 0, align 8\n"
-      + "@uno_tls_arc_confined = private thread_local global i64 0, align 8\n"
       + "@uno_tls_managed_credit = private thread_local global i64 0, align 8\n"
       + "@uno_tls_live_delta = private thread_local global i64 0, align 8\n"
+      + "; Freed ARC blocks of exactly 8 * index bytes, linked through their second word.\n"
+      + "; They keep their managed charge, so reuse needs no accounting.\n"
+      + "@uno_tls_arc_blocks = private thread_local global [41 x ptr] zeroinitializer, align 8\n"
+      + "@uno_tls_arc_block_counts = private thread_local global [41 x i64] zeroinitializer, align 8\n"
+      + "; Blocks retained per size and thread.\n"
+      + "@uno_arc_block_limit = private global i64 256, align 8\n"
       + "@.str.storage.failure = private unnamed_addr constant [34 x i8] c\"owned storage invariant violation\\00\"\n"
       + "@.str.storage.limit_env = private unnamed_addr constant [19 x i8] c\"UNO_MAX_HEAP_BYTES\\00\"\n"
       + "declare ptr @getenv(ptr)\n"
@@ -5653,44 +5857,171 @@ function runtimeOwnedStorageDefinitions(seed: Int): String {
       + "  %n = add i64 %d, 1\n"
       + "  store i64 %n, ptr @uno_tls_worker_depth, align 8\n"
       + "  ret void\n}\n\n"
-      + "define void @uno_tls_batch_end() {\nentry:\n"
+      + "; Flush even when an outer batch continues: the program thread runs one lane\n"
+      + "; and then waits for the others, which must not be denied its unused budget.\n"
+      + "define void @uno_tls_batch_end() {\n"
+      + "entry:\n"
       + "  %d = load i64, ptr @uno_tls_worker_depth, align 8\n"
       + "  %n = sub i64 %d, 1\n"
-      + "  store i64 %n, ptr @uno_tls_worker_depth, align 8\n"
-      + "  %done = icmp sle i64 %n, 0\n"
-      + "  br i1 %done, label %flush, label %ret_early\n"
-      + "flush:\n"
-      + "  store i64 0, ptr @uno_tls_worker_depth, align 8\n"
+      + "  %unbalanced = icmp slt i64 %n, 0\n"
+      + "  %depth = select i1 %unbalanced, i64 0, i64 %n\n"
+      + "  store i64 %depth, ptr @uno_tls_worker_depth, align 8\n"
+      + "  call void @uno_tls_flush()\n"
+      + "  ret void\n"
+      + "}\n\n"
+      + "; Return everything this thread caches: free retained blocks, then publish its\n"
+      + "; unused byte credit and live-object delta to the process totals.\n"
+      + "define void @uno_tls_flush() noinline {\n"
+      + "entry:\n"
+      + "  br label %class_loop\n"
+      + "class_loop:\n"
+      + "  %class = phi i64 [ 0, %entry ], [ %next_class, %class_done ]\n"
+      + "  %freed = phi i64 [ 0, %entry ], [ %class_freed, %class_done ]\n"
+      + "  %finished = icmp eq i64 %class, 41\n"
+      + "  br i1 %finished, label %publish, label %class_begin\n"
+      + "class_begin:\n"
+      + "  %head_ptr = getelementptr [41 x ptr], ptr @uno_tls_arc_blocks, i64 0, i64 %class\n"
+      + "  %count_ptr = getelementptr [41 x i64], ptr @uno_tls_arc_block_counts, i64 0, i64 %class\n"
+      + "  %head = load ptr, ptr %head_ptr, align 8\n"
+      + "  store ptr null, ptr %head_ptr, align 8\n"
+      + "  store i64 0, ptr %count_ptr, align 8\n"
+      + "  %block_bytes = shl i64 %class, 3\n"
+      + "  br label %block_loop\n"
+      + "block_loop:\n"
+      + "  %block = phi ptr [ %head, %class_begin ], [ %next_block, %block_free ]\n"
+      + "  %class_freed = phi i64 [ %freed, %class_begin ], [ %block_freed, %block_free ]\n"
+      + "  %last = icmp eq ptr %block, null\n"
+      + "  br i1 %last, label %class_done, label %block_free\n"
+      + "block_free:\n"
+      + "  %link_ptr = getelementptr i64, ptr %block, i64 1\n"
+      + "  %next_block = load ptr, ptr %link_ptr, align 8\n"
+      + "  call void @free(ptr %block)\n"
+      + "  %block_freed = add i64 %class_freed, %block_bytes\n"
+      + "  br label %block_loop\n"
+      + "class_done:\n"
+      + "  %next_class = add nuw i64 %class, 1\n"
+      + "  br label %class_loop\n"
+      + "publish:\n"
       + "  %credit = load i64, ptr @uno_tls_managed_credit, align 8\n"
-      + "  %has_credit = icmp ne i64 %credit, 0\n"
-      + "  br i1 %has_credit, label %flush_bytes, label %check_live\n"
-      + "flush_bytes:\n"
       + "  store i64 0, ptr @uno_tls_managed_credit, align 8\n"
-      + "  %ignored_b = atomicrmw sub ptr @uno_managed_bytes, i64 %credit monotonic\n"
-      + "  br label %check_live\n"
-      + "check_live:\n"
+      + "  %returned = add i64 %credit, %freed\n"
+      + "  %prior = atomicrmw sub ptr @uno_managed_bytes, i64 %returned monotonic\n"
+      + "  %underflow = icmp ult i64 %prior, %returned\n"
+      + "  br i1 %underflow, label %failed, label %publish_live\n"
+      + "publish_live:\n"
       + "  %delta = load i64, ptr @uno_tls_live_delta, align 8\n"
-      + "  %has_delta = icmp ne i64 %delta, 0\n"
-      + "  br i1 %has_delta, label %flush_live, label %ret_early\n"
-      + "flush_live:\n"
       + "  store i64 0, ptr @uno_tls_live_delta, align 8\n"
-      + "  %ignored_l = atomicrmw add ptr @uno_arc_live_objects, i64 %delta monotonic\n"
-      + "  br label %ret_early\n"
-      + "ret_early:\n"
-      + "  ret void\n}\n\n"
-      + "; Objects allocated by a batch worker or by the confined managed program\n"
-      + "; thread start thread-confined (rc >= 1 << 62). Every runtime path that hands\n"
-      + "; a managed value to another thread first converts it with uno_arc_mark_mt.\n"
-      + "define void @uno_arc_confine_thread() {\nentry:\n"
-      + "  store i64 1, ptr @uno_tls_arc_confined, align 8\n"
-      + "  ret void\n}\n\n"
-      + "define i64 @uno_arc_initial_refcount() {\nentry:\n"
-      + "  %worker = load i64, ptr @uno_tls_worker_depth, align 8\n"
-      + "  %confined = load i64, ptr @uno_tls_arc_confined, align 8\n"
-      + "  %d = or i64 %worker, %confined\n"
-      + "  %batched = icmp ne i64 %d, 0\n"
+      + "  %ignored = atomicrmw add ptr @uno_arc_live_objects, i64 %delta monotonic\n"
+      + "  ret void\n"
+      + "failed:\n"
+      + "  call void @uno_panic(ptr @.str.storage.failure)\n"
+      + "  unreachable\n"
+      + "}\n\n"
+      + "; Observers of the process totals first publish what this thread holds back.\n"
+      + "define i64 @uno_arc_live_objects_now() {\n"
+      + "entry:\n"
+      + "  call void @uno_tls_flush()\n"
+      + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  ret i64 %live\n"
+      + "}\n\n"
+      + "define i64 @uno_managed_bytes_now() {\n"
+      + "entry:\n"
+      + "  call void @uno_tls_flush()\n"
+      + "  %bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  ret i64 %bytes\n"
+      + "}\n\n"
+      + "; Obtain a charged, uninitialized block for one ARC object. Threads outside a\n"
+      + "; batch never retain blocks, so their lists are empty and they always allocate.\n"
+      + "define ptr @uno_arc_block_allocate(i64 %bytes) {\n"
+      + "entry:\n"
+      + "  %small = icmp ule i64 %bytes, 320\n"
+      + "  br i1 %small, label %lookup, label %fresh\n"
+      + "lookup:\n"
+      + "  %class = lshr i64 %bytes, 3\n"
+      + "  %head_ptr = getelementptr [41 x ptr], ptr @uno_tls_arc_blocks, i64 0, i64 %class\n"
+      + "  %head = load ptr, ptr %head_ptr, align 8\n"
+      + "  %empty = icmp eq ptr %head, null\n"
+      + "  br i1 %empty, label %fresh, label %reuse\n"
+      + "reuse:\n"
+      + "  %link_ptr = getelementptr i64, ptr %head, i64 1\n"
+      + "  %next = load ptr, ptr %link_ptr, align 8\n"
+      + "  store ptr %next, ptr %head_ptr, align 8\n"
+      + "  %count_ptr = getelementptr [41 x i64], ptr @uno_tls_arc_block_counts, i64 0, i64 %class\n"
+      + "  %count = load i64, ptr %count_ptr, align 8\n"
+      + "  %remaining = sub nuw i64 %count, 1\n"
+      + "  store i64 %remaining, ptr %count_ptr, align 8\n"
+      + "  ret ptr %head\n"
+      + "fresh:\n"
+      + "  call void @uno_managed_reserve(i64 %bytes)\n"
+      + "  %block = call ptr @malloc(i64 %bytes)\n"
+      + "  %missing = icmp eq ptr %block, null\n"
+      + "  br i1 %missing, label %rollback, label %allocated\n"
+      + "allocated:\n"
+      + "  ret ptr %block\n"
+      + "rollback:\n"
+      + "  call void @uno_managed_release(i64 %bytes)\n"
+      + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
+      + "  unreachable\n"
+      + "}\n\n"
+      + "; Give back a dead block whose charge equals its allocation size. A retained\n"
+      + "; block keeps a zero reference count, so a stale retain still fails loudly.\n"
+      + "define void @uno_arc_block_release(ptr %block, i64 %bytes) {\n"
+      + "entry:\n"
+      + "  %depth = load i64, ptr @uno_tls_worker_depth, align 8\n"
+      + "  %batched = icmp ne i64 %depth, 0\n"
+      + "  %small = icmp ule i64 %bytes, 320\n"
+      + "  %eligible = and i1 %batched, %small\n"
+      + "  br i1 %eligible, label %check_room, label %discard\n"
+      + "check_room:\n"
+      + "  %class = lshr i64 %bytes, 3\n"
+      + "  %count_ptr = getelementptr [41 x i64], ptr @uno_tls_arc_block_counts, i64 0, i64 %class\n"
+      + "  %count = load i64, ptr %count_ptr, align 8\n"
+      + "  %limit = load i64, ptr @uno_arc_block_limit, align 8\n"
+      + "  %room = icmp ult i64 %count, %limit\n"
+      + "  br i1 %room, label %keep, label %discard\n"
+      + "keep:\n"
+      + "  %grown = add nuw i64 %count, 1\n"
+      + "  store i64 %grown, ptr %count_ptr, align 8\n"
+      + "  %head_ptr = getelementptr [41 x ptr], ptr @uno_tls_arc_blocks, i64 0, i64 %class\n"
+      + "  %head = load ptr, ptr %head_ptr, align 8\n"
+      + "  store i64 0, ptr %block, align 8\n"
+      + "  %link_ptr = getelementptr i64, ptr %block, i64 1\n"
+      + "  store ptr %head, ptr %link_ptr, align 8\n"
+      + "  store ptr %block, ptr %head_ptr, align 8\n"
+      + "  ret void\n"
+      + "discard:\n"
+      + "  call void @free(ptr %block)\n"
+      + "  call void @uno_managed_release(i64 %bytes)\n"
+      + "  ret void\n"
+      + "}\n\n"
+      + "; Objects allocated inside a batch start thread-confined (rc >= 1 << 62). Every\n"
+      + "; runtime path that hands a managed value to another thread first converts it\n"
+      + "; with uno_arc_mark_mt. The managed program thread stays in one batch from here\n"
+      + "; until uno_arc_unconfine_thread.\n"
+      + "define void @uno_arc_confine_thread() {\n"
+      + "entry:\n"
+      + "  call void @uno_tls_batch_begin()\n"
+      + "  ret void\n"
+      + "}\n\n"
+      + "define void @uno_arc_unconfine_thread() {\n"
+      + "entry:\n"
+      + "  call void @uno_tls_batch_end()\n"
+      + "  ret void\n"
+      + "}\n\n"
+      + "; The companion C calls this before main when a sanitizer is active, because\n"
+      + "; the sanitizer must observe every free.\n"
+      + "define void @uno_arc_disable_block_reuse() {\n"
+      + "entry:\n"
+      + "  store i64 0, ptr @uno_arc_block_limit, align 8\n"
+      + "  ret void\n"
+      + "}\n\n"
+      + "define i64 @uno_arc_initial_refcount() {\n"
+      + "entry:\n"
+      + "  %depth = load i64, ptr @uno_tls_worker_depth, align 8\n"
+      + "  %batched = icmp ne i64 %depth, 0\n"
       + "  %rc = select i1 %batched, i64 4611686018427387905, i64 1\n"
-      + "  ret i64 %rc\n}\n\n"
+      + "  ret i64 %rc\n"
+      + "}\n\n"
       + "define void @uno_arc_live_inc() {\nentry:\n"
       + "  %d = load i64, ptr @uno_tls_worker_depth, align 8\n"
       + "  %batched = icmp ne i64 %d, 0\n"
@@ -5715,10 +6046,35 @@ function runtimeOwnedStorageDefinitions(seed: Int): String {
       + "global:\n"
       + "  %ignored = atomicrmw sub ptr @uno_arc_live_objects, i64 1 monotonic\n"
       + "  ret void\n}\n\n"
-      + "define void @uno_managed_reserve(i64 %bytes) {\nentry:\n"
+      + "; Admit bytes only when the total stays within the limit. The total never\n"
+      + "; includes a rejected request, so concurrent requests cannot fail each other.\n"
+      + "define i1 @uno_managed_try_reserve(i64 %bytes) {\n"
+      + "entry:\n"
+      + "  %limit = call i64 @uno_managed_heap_limit()\n"
+      + "  %initial = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  br label %attempt\n"
+      + "attempt:\n"
+      + "  %used = phi i64 [ %initial, %entry ], [ %observed, %exchange ]\n"
+      + "  %total = add i64 %used, %bytes\n"
+      + "  %wrapped = icmp ult i64 %total, %used\n"
+      + "  %too_large = icmp ugt i64 %total, %limit\n"
+      + "  %rejected = or i1 %wrapped, %too_large\n"
+      + "  br i1 %rejected, label %denied, label %exchange\n"
+      + "exchange:\n"
+      + "  %pair = cmpxchg weak ptr @uno_managed_bytes, i64 %used, i64 %total monotonic monotonic\n"
+      + "  %observed = extractvalue { i64, i1 } %pair, 0\n"
+      + "  %stored = extractvalue { i64, i1 } %pair, 1\n"
+      + "  br i1 %stored, label %admitted, label %attempt\n"
+      + "admitted:\n"
+      + "  ret i1 true\n"
+      + "denied:\n"
+      + "  ret i1 false\n"
+      + "}\n\n"
+      + "define void @uno_managed_reserve(i64 %bytes) {\n"
+      + "entry:\n"
       + "  %depth = load i64, ptr @uno_tls_worker_depth, align 8\n"
       + "  %batched = icmp ne i64 %depth, 0\n"
-      + "  br i1 %batched, label %tls_check, label %global_reserve\n"
+      + "  br i1 %batched, label %tls_check, label %exact_reserve\n"
       + "tls_check:\n"
       + "  %credit = load i64, ptr @uno_tls_managed_credit, align 8\n"
       + "  %enough = icmp ule i64 %bytes, %credit\n"
@@ -5730,33 +6086,25 @@ function runtimeOwnedStorageDefinitions(seed: Int): String {
       + "tls_refill:\n"
       + "  %want_chunk = icmp ult i64 %bytes, 65536\n"
       + "  %chunk = select i1 %want_chunk, i64 65536, i64 %bytes\n"
-      + "  %tlimit = call i64 @uno_managed_heap_limit()\n"
-      + "  %tprior = atomicrmw add ptr @uno_managed_bytes, i64 %chunk monotonic\n"
-      + "  %tused = add i64 %tprior, %chunk\n"
-      + "  %twrap = icmp ult i64 %tused, %tprior\n"
-      + "  %tbig = icmp ugt i64 %tused, %tlimit\n"
-      + "  %tbad = or i1 %twrap, %tbig\n"
-      + "  br i1 %tbad, label %tls_refill_rollback, label %tls_refill_ok\n"
+      + "  %refilled = call i1 @uno_managed_try_reserve(i64 %chunk)\n"
+      + "  br i1 %refilled, label %tls_refill_ok, label %tls_refill_denied\n"
       + "tls_refill_ok:\n"
       + "  %extra = sub nuw i64 %chunk, %bytes\n"
       + "  %new_credit = add i64 %credit, %extra\n"
       + "  store i64 %new_credit, ptr @uno_tls_managed_credit, align 8\n"
       + "  ret void\n"
-      + "tls_refill_rollback:\n"
-      + "  %tign = atomicrmw sub ptr @uno_managed_bytes, i64 %chunk monotonic\n"
-      + "  br i1 %want_chunk, label %global_reserve, label %fail_panic\n"
-      + "global_reserve:\n"
-      + "  %limit = call i64 @uno_managed_heap_limit()\n"
-      + "  %prior = atomicrmw add ptr @uno_managed_bytes, i64 %bytes monotonic\n"
-      + "  %used = add i64 %prior, %bytes\n"
-      + "  %wrapped = icmp ult i64 %used, %prior\n"
-      + "  %too_large = icmp ugt i64 %used, %limit\n"
-      + "  %invalid = or i1 %wrapped, %too_large\n"
-      + "  br i1 %invalid, label %rollback, label %done\n"
-      + "rollback:\n  %ignored = atomicrmw sub ptr @uno_managed_bytes, i64 %bytes monotonic\n"
-      + "  br label %fail_panic\n"
-      + "fail_panic:\n  call void @uno_panic(ptr @.str.storage.failure)\n  unreachable\n"
-      + "done:\n  ret void\n}\n\n"
+      + "tls_refill_denied:\n"
+      + "  call void @uno_tls_flush()\n"
+      + "  br label %exact_reserve\n"
+      + "exact_reserve:\n"
+      + "  %reserved = call i1 @uno_managed_try_reserve(i64 %bytes)\n"
+      + "  br i1 %reserved, label %done, label %failed\n"
+      + "failed:\n"
+      + "  call void @uno_panic(ptr @.str.storage.failure)\n"
+      + "  unreachable\n"
+      + "done:\n"
+      + "  ret void\n"
+      + "}\n\n"
       + "define void @uno_managed_release(i64 %bytes) {\nentry:\n"
       + "  %depth = load i64, ptr @uno_tls_worker_depth, align 8\n"
       + "  %batched = icmp ne i64 %depth, 0\n"
@@ -5968,6 +6316,34 @@ function runtimeInternalFastWrappers(seed: Int): String {
     + "  %value = load %UnoVal, ptr %slot, align 8\n"
     + "  call void @uno_arc_release_fast(%UnoVal %value)\n"
     + "  ret void\n}\n\n"
+    + "; Some, Ok and Err are always wrapper objects: their constructor names are\n"
+    + "; reserved, so a semantic tag decides the pattern without comparing names.\n"
+    + "define internal i1 @uno_is_wrapper_fast(%UnoVal %value, i64 %wanted) alwaysinline {\nentry:\n"
+    + "  %tag = extractvalue %UnoVal %value, 0\n"
+    + "  %managed = icmp eq i64 %tag, 13\n"
+    + "  br i1 %managed, label %object, label %no\n"
+    + "object:\n"
+    + "  %payload = extractvalue %UnoVal %value, 1\n"
+    + "  %header = inttoptr i64 %payload to ptr\n"
+    + "  %kind_ptr = getelementptr %UnoArcWrapper, ptr %header, i64 0, i32 0, i32 1\n"
+    + "  %kind = load i64, ptr %kind_ptr, align 8\n"
+    + "  %wrapper = icmp eq i64 %kind, 3\n"
+    + "  br i1 %wrapper, label %compare, label %no\n"
+    + "compare:\n"
+    + "  %semantic_ptr = getelementptr %UnoArcWrapper, ptr %header, i64 0, i32 1\n"
+    + "  %semantic = load i64, ptr %semantic_ptr, align 8\n"
+    + "  %matched = icmp eq i64 %semantic, %wanted\n"
+    + "  ret i1 %matched\n"
+    + "no:\n"
+    + "  ret i1 false\n}\n\n"
+    + "; The child of a value that uno_is_wrapper_fast already accepted.\n"
+    + "define internal %UnoVal @uno_wrapper_child_fast(%UnoVal %value) alwaysinline {\nentry:\n"
+    + "  %payload = extractvalue %UnoVal %value, 1\n"
+    + "  %header = inttoptr i64 %payload to ptr\n"
+    + "  %child_ptr = getelementptr %UnoArcWrapper, ptr %header, i64 0, i32 2\n"
+    + "  %child = load %UnoVal, ptr %child_ptr, align 8\n"
+    + "  call void @uno_arc_retain_fast(%UnoVal %child)\n"
+    + "  ret %UnoVal %child\n}\n\n"
     + "define internal %UnoVal @uno_fast_eq(%UnoVal %left, %UnoVal %right) inlinehint {\nentry:\n"
     + "  %lt = extractvalue %UnoVal %left, 0\n"
     + "  %rt = extractvalue %UnoVal %right, 0\n"
@@ -7128,14 +7504,14 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "define %UnoVal @uno_inspect(%UnoVal %value) {\nentry:\n"
       + "  %result = call %UnoVal @uno_inspect_depth(%UnoVal %value, i64 0)\n"
       + "  ret %UnoVal %result\n}\n\n"
-      + "define void @uno_panic(ptr %message) noreturn {\nentry:\n"
+      + "define void @uno_panic(ptr %message) noinline cold noreturn {\nentry:\n"
       + "  %message_length = call i64 @strlen(ptr %message)\n"
       + "  %prefix_ok = call i1 @uno_main_write_all(ptr @.str.panic.prefix, i64 11)\n"
       + "  %message_ok = call i1 @uno_main_write_all(ptr %message, i64 %message_length)\n"
       + "  %newline_ok = call i1 @uno_main_write_all(ptr @.str.main.newline, i64 1)\n"
       + "  call void @abort()\n"
       + "  unreachable\n}\n\n"
-      + "define void @uno_panic_val(%UnoVal %value) noreturn {\nentry:\n"
+      + "define void @uno_panic_val(%UnoVal %value) noinline cold noreturn {\nentry:\n"
       + "  %message = call %UnoVal @uno_inspect(%UnoVal %value)\n"
       + "  %message_bytes = call ptr @uno_as_bytes(%UnoVal %message)\n"
       + "  %message_length = call i64 @uno_string_len(%UnoVal %message)\n"
@@ -7145,7 +7521,7 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_release(%UnoVal %message)\n"
       + "  call void @abort()\n"
       + "  unreachable\n}\n\n"
-      + "define void @uno_panic_match(%UnoVal %value) noreturn {\nentry:\n"
+      + "define void @uno_panic_match(%UnoVal %value) noinline cold noreturn {\nentry:\n"
       + "  %message = call %UnoVal @uno_inspect(%UnoVal %value)\n"
       + "  %message_bytes = call ptr @uno_as_bytes(%UnoVal %message)\n"
       + "  %message_length = call i64 @uno_string_len(%UnoVal %message)\n"
@@ -7197,8 +7573,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
       + "define %UnoVal @uno_arc_named_probe(%UnoVal %depth_value) {\nentry:\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
-      + "  %baseline_managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
+      + "  %baseline_managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %depth = call i64 @uno_as_int(%UnoVal %depth_value)\n"
       + "  %positive = icmp sgt i64 %depth, 0\n"
       + "  br i1 %positive, label %prepare, label %failed\n"
@@ -7252,9 +7628,9 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  br label %build_loop\n"
       + "release:\n"
       + "  call void @uno_arc_release(%UnoVal %current)\n"
-      + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %live = call i64 @uno_arc_live_objects_now()\n"
       + "  %all_freed = icmp eq i64 %live, %baseline_live\n"
-      + "  %managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %budget_returned = icmp eq i64 %managed_bytes, %baseline_managed_bytes\n"
       + "  %semantics0 = and i1 %structurally_equal, %other_distinct\n"
       + "  %semantics1 = and i1 %field_found, %projection_valid\n"
@@ -7770,10 +8146,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  br i1 %wrapper_valid, label %allocate, label %failed\n"
       + "allocate:\n"
       + "  %bytes = ptrtoint ptr getelementptr (%UnoArcWrapper, ptr null, i64 1) to i64\n"
-      + "  call void @uno_managed_reserve(i64 %bytes)\n"
-      + "  %header = call ptr @malloc(i64 %bytes)\n"
-      + "  %missing = icmp eq ptr %header, null\n"
-      + "  br i1 %missing, label %failed_reserved, label %initialize\n"
+      + "  %header = call ptr @uno_arc_block_allocate(i64 %bytes)\n"
+      + "  br label %initialize\n"
       + "initialize:\n"
       + "  %count_ptr = getelementptr %UnoArcWrapper, ptr %header, i64 0, i32 0, i32 0\n"
       + "  %init_rc = call i64 @uno_arc_initial_refcount()\n  store atomic i64 %init_rc, ptr %count_ptr monotonic, align 8\n"
@@ -7791,9 +8165,6 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %tagged = insertvalue %UnoVal zeroinitializer, i64 13, 0\n"
       + "  %value = insertvalue %UnoVal %tagged, i64 %payload, 1\n"
       + "  ret %UnoVal %value\n"
-      + "failed_reserved:\n"
-      + "  call void @uno_managed_release(i64 %bytes)\n"
-      + "  br label %failed\n"
       + "failed:\n"
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
@@ -7948,10 +8319,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %overflow = or i1 %child_overflow, %total_overflow\n"
       + "  br i1 %overflow, label %failed, label %reserve\n"
       + "reserve:\n"
-      + "  call void @uno_managed_reserve(i64 %total)\n"
-      + "  %header = call ptr @malloc(i64 %total)\n"
-      + "  %missing = icmp eq ptr %header, null\n"
-      + "  br i1 %missing, label %rollback, label %initialize\n"
+      + "  %header = call ptr @uno_arc_block_allocate(i64 %total)\n"
+      + "  br label %initialize\n"
       + "initialize:\n"
       + "  %count_ptr = getelementptr %UnoArcNamed, ptr %header, i64 0, i32 0, i32 0\n"
       + "  %init_rc = call i64 @uno_arc_initial_refcount()\n  store atomic i64 %init_rc, ptr %count_ptr monotonic, align 8\n"
@@ -7985,9 +8354,6 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %tagged = insertvalue %UnoVal zeroinitializer, i64 13, 0\n"
       + "  %value = insertvalue %UnoVal %tagged, i64 %payload, 1\n"
       + "  ret %UnoVal %value\n"
-      + "rollback:\n"
-      + "  call void @uno_managed_release(i64 %total)\n"
-      + "  br label %failed\n"
       + "failed:\n"
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
@@ -8108,10 +8474,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %overflow = or i1 %item_overflow, %total_overflow\n"
       + "  br i1 %overflow, label %failed, label %reserve\n"
       + "reserve:\n"
-      + "  call void @uno_managed_reserve(i64 %total)\n"
-      + "  %header = call ptr @malloc(i64 %total)\n"
-      + "  %missing = icmp eq ptr %header, null\n"
-      + "  br i1 %missing, label %rollback, label %initialize\n"
+      + "  %header = call ptr @uno_arc_block_allocate(i64 %total)\n"
+      + "  br label %initialize\n"
       + "initialize:\n"
       + "  %count_ptr = getelementptr %UnoArcList, ptr %header, i64 0, i32 0, i32 0\n"
       + "  %init_rc = call i64 @uno_arc_initial_refcount()\n  store atomic i64 %init_rc, ptr %count_ptr monotonic, align 8\n"
@@ -8147,9 +8511,6 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_live_inc()\n"
       + "  %value = call %UnoVal @uno_arc_list_value(ptr %header, i64 0)\n"
       + "  ret %UnoVal %value\n"
-      + "rollback:\n"
-      + "  call void @uno_managed_release(i64 %total)\n"
-      + "  br label %failed\n"
       + "failed:\n"
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
@@ -8165,10 +8526,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "reserve:\n"
       + "  %length_value = add nuw i64 %base_length, 1\n"
       + "  %bytes = ptrtoint ptr getelementptr (%UnoArcList, ptr null, i64 1) to i64\n"
-      + "  call void @uno_managed_reserve(i64 %bytes)\n"
-      + "  %header = call ptr @malloc(i64 %bytes)\n"
-      + "  %missing = icmp eq ptr %header, null\n"
-      + "  br i1 %missing, label %rollback, label %base_select\n"
+      + "  %header = call ptr @uno_arc_block_allocate(i64 %bytes)\n"
+      + "  br label %base_select\n"
       + "; A cached predecessor is a complete snapshot. Own its logical array instead\n"
       + "; of keeping the predecessor chain and every earlier traversal cache alive.\n"
       + "base_select:\n"
@@ -8207,9 +8566,6 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_live_inc()\n"
       + "  %value = call %UnoVal @uno_arc_list_value(ptr %header, i64 0)\n"
       + "  ret %UnoVal %value\n"
-      + "rollback:\n"
-      + "  call void @uno_managed_release(i64 %bytes)\n"
-      + "  br label %failed\n"
       + "failed:\n"
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
@@ -8481,8 +8837,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
       + "define %UnoVal @uno_arc_list_probe(%UnoVal %depth_value) {\nentry:\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
-      + "  %baseline_managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
+      + "  %baseline_managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %depth = call i64 @uno_as_int(%UnoVal %depth_value)\n"
       + "  %depth_valid = icmp sgt i64 %depth, 0\n"
       + "  br i1 %depth_valid, label %small, label %failed\n"
@@ -8558,9 +8914,9 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %tail_empty = icmp eq i64 %tail_length, 0\n"
       + "  call void @uno_arc_release(%UnoVal %current)\n"
       + "  call void @uno_arc_release(%UnoVal %deep)\n"
-      + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %live = call i64 @uno_arc_live_objects_now()\n"
       + "  %all_freed = icmp eq i64 %live, %baseline_live\n"
-      + "  %managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %budget_returned = icmp eq i64 %managed_bytes, %baseline_managed_bytes\n"
       + "  %semantics0 = and i1 %equal, %flat_valid\n"
       + "  %semantics = and i1 %semantics0, %tail_empty\n"
@@ -8642,7 +8998,12 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %same_tag = icmp eq i64 %left_tag, %right_tag\n"
       + "  %same_payload = icmp eq i64 %left_payload, %right_payload\n"
       + "  %identical = and i1 %same_tag, %same_payload\n"
-      + "  br i1 %identical, label %equal, label %classify\n"
+      + "  br i1 %identical, label %equal, label %scalar_check\n"
+      + "; Unit, Int and Bool with one tag are equal exactly when their payloads are.\n"
+      + "scalar_check:\n"
+      + "  %exact_scalar = icmp ult i64 %left_tag, 3\n"
+      + "  %same_exact_scalar = and i1 %same_tag, %exact_scalar\n"
+      + "  br i1 %same_exact_scalar, label %not_equal, label %classify\n"
       + "classify:\n"
       + "  %left_low_tag = and i64 %left_tag, 255\n"
       + "  %right_low_tag = and i64 %right_tag, 255\n"
@@ -8801,10 +9162,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  br i1 %invalid, label %failed, label %allocate\n"
       + "allocate:\n"
       + "  %bytes = ptrtoint ptr getelementptr (%UnoArcClosure, ptr null, i64 1) to i64\n"
-      + "  call void @uno_managed_reserve(i64 %bytes)\n"
-      + "  %header = call ptr @malloc(i64 %bytes)\n"
-      + "  %missing = icmp eq ptr %header, null\n"
-      + "  br i1 %missing, label %rollback, label %initialize\n"
+      + "  %header = call ptr @uno_arc_block_allocate(i64 %bytes)\n"
+      + "  br label %initialize\n"
       + "initialize:\n"
       + "  %count_ptr = getelementptr %UnoArcClosure, ptr %header, i64 0, i32 0, i32 0\n"
       + "  %init_rc = call i64 @uno_arc_initial_refcount()\n  store atomic i64 %init_rc, ptr %count_ptr monotonic, align 8\n"
@@ -8824,9 +9183,6 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %tagged = insertvalue %UnoVal zeroinitializer, i64 13, 0\n"
       + "  %value = insertvalue %UnoVal %tagged, i64 %payload, 1\n"
       + "  ret %UnoVal %value\n"
-      + "rollback:\n"
-      + "  call void @uno_managed_release(i64 %bytes)\n"
-      + "  br label %failed\n"
       + "failed:\n"
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
@@ -8843,8 +9199,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_retain(%UnoVal %environment)\n"
       + "  ret %UnoVal %environment\n}\n\n"
       + "define %UnoVal @uno_arc_closure_probe(%UnoVal %unused) {\nentry:\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
-      + "  %baseline_managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
+      + "  %baseline_managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %environment = call %UnoVal @uno_arc_wrapper_allocate(i64 5, %UnoVal { i64 1, i64 10 })\n"
       + "  %closure = call %UnoVal @uno_arc_closure_allocate(ptr @uno_arc_closure_probe_code, ptr null, i64 1, %UnoVal %environment)\n"
       + "  call void @uno_arc_release(%UnoVal %environment)\n"
@@ -8873,9 +9229,9 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  br label %chain_loop\n"
       + "chain_release:\n"
       + "  call void @uno_arc_release(%UnoVal %chain)\n"
-      + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %live = call i64 @uno_arc_live_objects_now()\n"
       + "  %all_freed = icmp eq i64 %live, %baseline_live\n"
-      + "  %managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %budget_returned = icmp eq i64 %managed_bytes, %baseline_managed_bytes\n"
       + "  %lifetime_valid = and i1 %all_freed, %budget_returned\n"
       + "  %passed = and i1 %result_valid, %lifetime_valid\n"
@@ -8978,8 +9334,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
       + "define %UnoVal @uno_arc_string_probe(%UnoVal %unused) {\nentry:\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
-      + "  %baseline_managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
+      + "  %baseline_managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %header = call ptr @uno_arc_string_allocate_root_storage(i64 3, i64 3, i64 1, i64 3, i64 0)\n"
       + "  %data_ptr = getelementptr %UnoArcString, ptr %header, i64 0, i32 6\n"
       + "  %data = load ptr, ptr %data_ptr, align 8\n"
@@ -9011,11 +9367,11 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_retain(%UnoVal %value)\n"
       + "  call void @uno_arc_release(%UnoVal %value)\n"
       + "  call void @uno_arc_release(%UnoVal %value)\n"
-      + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %live = call i64 @uno_arc_live_objects_now()\n"
       + "  %all_freed = icmp eq i64 %live, %baseline_live\n"
     )
     let =builder15 = appendBuilder(builder: builder14, text: ""
-      + "  %managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %budget_returned = icmp eq i64 %managed_bytes, %baseline_managed_bytes\n"
       + "  %released = and i1 %all_freed, %budget_returned\n"
       + "  %passed = and i1 %valid, %released\n"
@@ -9023,8 +9379,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %result = insertvalue %UnoVal { i64 1, i64 0 }, i64 %code, 1\n"
       + "  ret %UnoVal %result\n}\n\n"
       + "define %UnoVal @uno_arc_wrapper_probe(%UnoVal %depth_value) {\nentry:\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
-      + "  %baseline_managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
+      + "  %baseline_managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %some = call %UnoVal @uno_arc_v_some(%UnoVal { i64 1, i64 42 })\n"
       + "  %some_valid = call i1 @uno_arc_option_is_some(%UnoVal %some)\n"
       + "  %projected_api = call %UnoVal @uno_arc_option_unwrap(%UnoVal %some)\n"
@@ -9086,9 +9442,9 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %projected = call %UnoVal @uno_arc_wrapper_project(%UnoVal %current)\n"
       + "  call void @uno_arc_release(%UnoVal %projected)\n"
       + "  call void @uno_arc_release(%UnoVal %current)\n"
-      + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %live = call i64 @uno_arc_live_objects_now()\n"
       + "  %all_freed = icmp eq i64 %live, %baseline_live\n"
-      + "  %managed_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %managed_bytes = call i64 @uno_managed_bytes_now()\n"
       + "  %budget_returned = icmp eq i64 %managed_bytes, %baseline_managed_bytes\n"
       + "  %passed = and i1 %all_freed, %budget_returned\n"
       + "  br i1 %passed, label %done, label %failed\n"
@@ -9175,12 +9531,12 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %positive = icmp sgt i64 %iterations, 0\n"
       + "  br i1 %positive, label %baseline, label %failed\n"
       + "baseline:\n"
-      + "  %baseline_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %baseline_bytes = call i64 @uno_managed_bytes_now()\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %identity_bytes = ptrtoint ptr getelementptr (%UnoObjectHeader, ptr null, i64 1) to i64\n"
       + "  %expected_after_identity = add nuw i64 %baseline_bytes, %identity_bytes\n"
       + "  %held = call %UnoVal @uno_identity_raw_fresh(%UnoVal zeroinitializer)\n"
-      + "  %after_identity = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %after_identity = call i64 @uno_managed_bytes_now()\n"
       + "  %charged_exactly = icmp eq i64 %after_identity, %expected_after_identity\n"
       + "  %children = alloca [1 x %UnoVal], align 8\n"
       + "  %child_slot = getelementptr [1 x %UnoVal], ptr %children, i64 0, i64 0\n"
@@ -9213,8 +9569,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_release(%UnoVal %different)\n"
       + "  call void @uno_arc_release(%UnoVal %from_event)\n"
       + "  call void @uno_arc_release(%UnoVal %event)\n"
-      + "  %final_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
-      + "  %final_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %final_bytes = call i64 @uno_managed_bytes_now()\n"
+      + "  %final_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %bytes_returned = icmp eq i64 %final_bytes, %baseline_bytes\n"
       + "  %objects_returned = icmp eq i64 %final_live, %baseline_live\n"
       + "  %identity_semantics0 = and i1 %retained_by_event, %different_is_distinct\n"
@@ -9231,8 +9587,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "; Prove one adopted kind-2 byte owner stays alive through every public\n"
       + "; aggregate shape before those shapes replace the legacy C-GC ABI.\n"
       + "define %UnoVal @uno_arc_aggregate_retention_probe(%UnoVal %unused) {\nentry:\n"
-      + "  %baseline_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %baseline_bytes = call i64 @uno_managed_bytes_now()\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %reservation = call %UnoVal @uno_arc_reservation_create(%UnoVal { i64 1, i64 4 })\n"
       + "  %storage = call ptr @malloc(i64 4)\n"
       + "  %missing = icmp eq ptr %storage, null\n"
@@ -9263,7 +9619,7 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_release(%UnoVal %adt)\n"
       + "  %closure = call %UnoVal @uno_arc_closure_allocate(ptr @uno_arc_closure_chain_code, ptr null, i64 0, %UnoVal %record)\n"
       + "  call void @uno_arc_release(%UnoVal %record)\n"
-      + "  %after_build_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %after_build_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %expected_live = add nuw i64 %baseline_live, 6\n"
       + "  %six_owners = icmp eq i64 %after_build_live, %expected_live\n"
       + "  %closure_payload = extractvalue %UnoVal %closure, 1\n"
@@ -9301,8 +9657,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_arc_release(%UnoVal %adt_view)\n"
       + "  call void @uno_arc_release(%UnoVal %environment)\n"
       + "  call void @uno_arc_release(%UnoVal %closure)\n"
-      + "  %final_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
-      + "  %final_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %final_bytes = call i64 @uno_managed_bytes_now()\n"
+      + "  %final_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %bytes_returned = icmp eq i64 %final_bytes, %baseline_bytes\n"
       + "  %objects_returned = icmp eq i64 %final_live, %baseline_live\n"
       + "  %retention_valid = and i1 %six_owners, %content_valid\n"
@@ -9318,14 +9674,14 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
       + "define %UnoVal @uno_arc_bytes_adopt_probe(%UnoVal %unused) {\nentry:\n"
-      + "  %baseline_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %baseline_bytes = call i64 @uno_managed_bytes_now()\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %reservation_header_bytes = ptrtoint ptr getelementptr (%UnoArcReservation, ptr null, i64 1) to i64\n"
       + "  %string_header_bytes = ptrtoint ptr getelementptr (%UnoArcString, ptr null, i64 1) to i64\n"
       + "  %reservation = call %UnoVal @uno_arc_reservation_create(%UnoVal { i64 1, i64 4096 })\n"
       + "  %reserved_bytes0 = add nuw i64 %baseline_bytes, 4096\n"
       + "  %reserved_bytes = add nuw i64 %reserved_bytes0, %reservation_header_bytes\n"
-      + "  %after_reserve = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %after_reserve = call i64 @uno_managed_bytes_now()\n"
       + "  %reserve_charged = icmp eq i64 %after_reserve, %reserved_bytes\n"
       + "  %storage = call ptr @malloc(i64 4096)\n"
       + "  %missing = icmp eq ptr %storage, null\n"
@@ -9353,9 +9709,9 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %content_valid = icmp eq i8 %first, 79\n"
       + "  %adopted_bytes0 = add nuw i64 %baseline_bytes, 4096\n"
       + "  %adopted_bytes = add nuw i64 %adopted_bytes0, %string_header_bytes\n"
-      + "  %after_adopt = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
+      + "  %after_adopt = call i64 @uno_managed_bytes_now()\n"
       + "  %adoption_charged = icmp eq i64 %after_adopt, %adopted_bytes\n"
-      + "  %after_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %after_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %expected_live = add nuw i64 %baseline_live, 1\n"
       + "  %one_owner = icmp eq i64 %after_live, %expected_live\n"
       + "  %valid0 = and i1 %reserve_charged, %same_storage\n"
@@ -9364,8 +9720,8 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %valid01 = and i1 %valid0, %valid1\n"
       + "  %valid = and i1 %valid01, %valid2\n"
       + "  call void @uno_arc_release(%UnoVal %value)\n"
-      + "  %final_bytes = load atomic i64, ptr @uno_managed_bytes monotonic, align 8\n"
-      + "  %final_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %final_bytes = call i64 @uno_managed_bytes_now()\n"
+      + "  %final_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %bytes_returned = icmp eq i64 %final_bytes, %baseline_bytes\n"
       + "  %objects_returned = icmp eq i64 %final_live, %baseline_live\n"
       + "  %returned = and i1 %bytes_returned, %objects_returned\n"
@@ -9547,7 +9903,7 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  unreachable\n"
       + "done:\n"
       + "  ret void\n}\n\n"
-      + "define void @uno_arc_retain(%UnoVal %value) {\nentry:\n"
+      + "define void @uno_arc_retain(%UnoVal %value) inlinehint {\nentry:\n"
       + "  %tag = extractvalue %UnoVal %value, 0\n"
       + "  %private_managed = icmp eq i64 %tag, 13\n"
       + "  %low_tag = and i64 %tag, 255\n"
@@ -9815,6 +10171,10 @@ function runtimeArcDefinitions(seed: Int): String {
       + "child_body:\n"
       + "  %slot = getelementptr %UnoVal, ptr %owned_children, i64 %index\n"
       + "  %child = load %UnoVal, ptr %slot, align 8\n"
+      + "  %child_tag = extractvalue %UnoVal %child, 0\n"
+      + "  %child_scalar = icmp ult i64 %child_tag, 13\n"
+      + "  br i1 %child_scalar, label %child_continue, label %managed_child\n"
+      + "managed_child:\n"
       + "  %dead_child = call ptr @uno_arc_take_last(%UnoVal %child)\n"
       + "  %child_survives = icmp eq ptr %dead_child, null\n"
       + "  br i1 %child_survives, label %child_continue, label %push_child\n"
@@ -9862,6 +10222,10 @@ function runtimeArcDefinitions(seed: Int): String {
       + "wrapper_object:\n"
       + "  %wrapper_child_ptr = getelementptr %UnoArcWrapper, ptr %current, i64 0, i32 2\n"
       + "  %wrapper_child = load %UnoVal, ptr %wrapper_child_ptr, align 8\n"
+      + "  %wrapper_child_tag = extractvalue %UnoVal %wrapper_child, 0\n"
+      + "  %wrapper_child_scalar = icmp ult i64 %wrapper_child_tag, 13\n"
+      + "  br i1 %wrapper_child_scalar, label %destroy, label %managed_wrapper_child\n"
+      + "managed_wrapper_child:\n"
       + "  %dead_wrapper_child = call ptr @uno_arc_take_last(%UnoVal %wrapper_child)\n"
       + "  %wrapper_child_survives = icmp eq ptr %dead_wrapper_child, null\n"
       + "  br i1 %wrapper_child_survives, label %destroy, label %push_wrapper_child\n"
@@ -9891,6 +10255,15 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %bytes_ptr = getelementptr %UnoObjectHeader, ptr %current, i64 0, i32 2\n"
       + "  %bytes = load i64, ptr %bytes_ptr, align 8\n"
       + "  call void @uno_arc_live_dec()\n"
+      + "; Kinds 3 to 6 are one allocation whose size is their charge. Strings can\n"
+      + "; also be charged for adopted storage, so they are never retained.\n"
+      + "  %block_kind_index = sub i64 %kind, 3\n"
+      + "  %block_kind = icmp ult i64 %block_kind_index, 4\n"
+      + "  br i1 %block_kind, label %release_block, label %release_storage\n"
+      + "release_block:\n"
+      + "  call void @uno_arc_block_release(ptr %current, i64 %bytes)\n"
+      + "  br label %object_loop\n"
+      + "release_storage:\n"
       + "  call void @free(ptr %current)\n"
       + "  call void @uno_managed_release(i64 %bytes)\n"
       + "  br label %object_loop\n"
@@ -9913,7 +10286,7 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %next = add nuw i64 %index, 1\n  br label %loop\n"
       + "finish:\n  ret void\n}\n\n"
       + "define %UnoVal @uno_arc_probe(%UnoVal %unused) {\nentry:\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %child = call %UnoVal @uno_arc_allocate(i64 0)\n"
       + "  %parent = call %UnoVal @uno_arc_allocate(i64 1)\n"
       + "  call void @uno_arc_initialize_child(%UnoVal %parent, i64 0, %UnoVal %child)\n"
@@ -9929,14 +10302,14 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %expected_count = call i64 @uno_arc_initial_refcount()\n"
       + "  %child_live = icmp eq i64 %child_count, %expected_count\n"
       + "  call void @uno_arc_release(%UnoVal %parent)\n"
-      + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %live = call i64 @uno_arc_live_objects_now()\n"
       + "  %all_freed = icmp eq i64 %live, %baseline_live\n"
       + "  %valid = and i1 %child_live, %all_freed\n"
       + "  %code = select i1 %valid, i64 42, i64 1\n"
       + "  %result = insertvalue %UnoVal { i64 1, i64 0 }, i64 %code, 1\n"
       + "  ret %UnoVal %result\n}\n\n"
       + "define %UnoVal @uno_arc_deep_probe(%UnoVal %depth_value) {\nentry:\n"
-      + "  %baseline_live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %baseline_live = call i64 @uno_arc_live_objects_now()\n"
       + "  %depth = call i64 @uno_as_int(%UnoVal %depth_value)\n"
       + "  %nonnegative = icmp sge i64 %depth, 0\n"
       + "  br i1 %nonnegative, label %build, label %failed\n"
@@ -9955,7 +10328,7 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  br label %build_loop\n"
       + "release:\n"
       + "  call void @uno_arc_release(%UnoVal %current)\n"
-      + "  %live = load atomic i64, ptr @uno_arc_live_objects monotonic, align 8\n"
+      + "  %live = call i64 @uno_arc_live_objects_now()\n"
       + "  %all_freed = icmp eq i64 %live, %baseline_live\n"
       + "  br i1 %all_freed, label %done, label %failed\n"
       + "done:\n"
@@ -10247,6 +10620,7 @@ function emitMainBoot(entryMangled: String, startupPrefix: String, initializers:
     + "  call void @uno_arc_confine_thread()\n"
     + "  %main_value = call %UnoVal @" + entryMangled + "()\n"
     + "  %code = call i32 @uno_main_exit_code(%UnoVal %main_value)\n"
+    + "  call void @uno_arc_unconfine_thread()\n"
     + "  %wide = sext i32 %code to i64\n"
     + "  %result = call %UnoVal @uno_v_int(i64 %wide)\n"
     + "  ret %UnoVal %result\n"
@@ -10465,7 +10839,7 @@ function strBucketFor(strs: StrTable, s: String): List<InternedStr> {
 
 function internStr(st: =EmitSt, s: String): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   let h = strHash16(s: s)
   let hi = match h / 4 { Ok(v) => v, Err(_) => 0 }
   let lo = match h % 4 { Ok(v) => v, Err(_) => 0 }
@@ -10533,6 +10907,7 @@ function internStr(st: =EmitSt, s: String): =EmitSt {
       fnDone: fnDone,
       sigs: sigs,
       pendingFns: pendingFns,
+      slotScalars: slotScalars,
     )
   }
 }
@@ -10561,7 +10936,7 @@ function strId(strs: StrTable, s: String): Int {
 
 function fresh(st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: match tmp + 1 {
@@ -10578,6 +10953,7 @@ function fresh(st: =EmitSt): =EmitSt {
     fnDone: fnDone,
     sigs: sigs,
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   )
 }
 
@@ -10590,8 +10966,12 @@ function bindLocal(st: =EmitSt, name: String, val: String): =EmitSt {
 }
 
 function bindOwnedLocal(st: =EmitSt, name: Option<String>, val: String): =EmitSt {
+  let scalar = valueScalar(value: val)
+  if (name == None && needsArc(value: val) == No) {
+    return st
+  }
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   let id = match name { Some(value) => rsIdent(name: value), None => "temporary" }
   let slot = "%" + id + ".addr." + util.intToString(n: tmp)
   let bound2 = match name {
@@ -10605,23 +10985,27 @@ function bindOwnedLocal(st: =EmitSt, name: Option<String>, val: String): =EmitSt
     entryMain: entryMain,
     hasMain: hasMain,
     bound: bound2,
-    locals: list.prepend(item: Local(name: match name { None => None, Some(_) => Some(id) }, slot: slot), onto: locals),
+    locals: list.prepend(item: match name {
+      None => TemporaryOwner(register: val, slot: slot),
+      Some(_) => NamedLocal(name: id, binding: LocalSlot(slot: slot, scalar: scalar)),
+    }, onto: locals),
     entryAt: entryAt,
     entryAllocas: entryAllocas + "  " + slot + " = alloca %UnoVal\n",
     fnDone: fnDone,
     sigs: sigs,
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   )
   return appendCode(st: st2, line: "  store %UnoVal " + val + ", ptr " + slot + "\n")
 }
 
 function restoreLocals(st: =EmitSt, locals: List<Local>): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, currentLocals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, bound, currentLocals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   let =rebuilt = packState(
     code: code, tmp: tmp, strs: strs, entryMain: entryMain, hasMain: hasMain,
     bound: bound, locals: currentLocals, entryAt: entryAt,
-    entryAllocas: entryAllocas, fnDone: fnDone, sigs: sigs, pendingFns: pendingFns,
+    entryAllocas: entryAllocas, fnDone: fnDone, sigs: sigs, pendingFns: pendingFns, slotScalars: slotScalars,
   )
   let =released = if (fnDone == Yes) {
     produce rebuilt
@@ -10636,7 +11020,7 @@ let EmitMeta(tmp, strs, entryMain, hasMain, bound, currentLocals, entryAt, entry
 let EmitMeta(
     releasedTmp, releasedStrs, releasedEntryMain, releasedHasMain,
     releasedBound, _, releasedEntryAt, releasedEntryAllocas, releasedFnDone,
-    releasedSigs, releasedPendingFns,
+    releasedSigs, releasedPendingFns, releasedSlotScalars,
   ) = releasedMeta
   return packState(
     code: releasedCode,
@@ -10651,12 +11035,13 @@ let EmitMeta(
     fnDone: releasedFnDone,
     sigs: releasedSigs,
     pendingFns: releasedPendingFns,
+    slotScalars: releasedSlotScalars,
   )
 }
 
 function setLocalsWithoutRelease(st: =EmitSt, locals: List<Local>): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, _, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, bound, _, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
@@ -10670,6 +11055,7 @@ let EmitMeta(tmp, strs, entryMain, hasMain, bound, _, entryAt, entryAllocas, fnD
     fnDone: fnDone,
     sigs: sigs,
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   )
 }
 
@@ -10686,75 +11072,307 @@ function releaseLocalsTo(
   } else {
     return match current {
       [] => st,
-      [local, ...rest] => {
-        let EmitSt(=code, meta) = st
-        let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
-        let value = tmpName(tmp: tmp)
-        let =st1 = packState(
-          code: code,
-          tmp: match tmp + 1 { Ok(v) => v, Err(_) => tmp },
-          strs: strs,
-          entryMain: entryMain,
-          hasMain: hasMain,
-          bound: bound,
-          locals: locals,
-          entryAt: entryAt,
-          entryAllocas: entryAllocas,
-          fnDone: fnDone,
-          sigs: sigs,
-          pendingFns: pendingFns,
-        )
-        let =st2 = appendCode(
-          st: st1,
-          line: "  " + value + " = load %UnoVal, ptr " + local.slot + "\n"
-            + "  call void @uno_arc_release_fast(%UnoVal " + value + ")\n",
-        )
-        produce releaseLocalsTo(current: rest, keepCount: keepCount, st: st2)
-      },
+      [local, ...rest] => releaseLocalsTo(current: rest, keepCount: keepCount, st: match releasableSlot(local: local) {
+        None => st,
+        Some(slot) => {
+          let EmitSt(=code, meta) = st
+          let value = reservedTemp(meta: meta, offset: 0)
+          produce appendCode(
+            st: reserveTemps(code: code, meta: meta, count: 1),
+            line: "  " + value + " = load %UnoVal, ptr " + slot + "\n"
+              + "  call void @uno_arc_release_fast(%UnoVal " + value + ")\n",
+          )
+        },
+      }),
     }
   }
 }
 
 function releaseValues(values: List<String>, st: =EmitSt): =EmitSt {
-  return match values {
-    [] => st,
-    [value, ...rest] => releaseValues(
-      values: rest,
-      st: if (util.startsWith(s: value, prefix: "{") == Yes || value == "zeroinitializer") {
-        produce st
-      } else {
-        produce appendCode(
-          st: st,
-          line: "  call void @uno_arc_release_fast(%UnoVal " + value + ")\n",
-        )
-      },
-    ),
+  let line = releaseValuesIr(values: values)
+  return if (line == "") { produce st } else { produce appendCode(st: st, line: line) }
+}
+
+/// The slot that owns a heap reference, if this local can own one.
+function releasableSlot(local: Local): Option<String> {
+  return match local {
+    TemporaryOwner(register: _, slot: slot) => Some(slot),
+    NamedLocal(name: _, binding: LocalSlot(slot: slot, scalar: UnknownValue)) => Some(slot),
+    NamedLocal(name: _, binding: _) => None,
   }
 }
 
 function releaseLocalValuesIr(locals: List<Local>): String {
   return match locals {
     [] => "",
-    [local, ...rest] => "  call void @uno_arc_release_slot_fast(ptr " + local.slot + ")\n"
-      + releaseLocalValuesIr(locals: rest),
+    [local, ...rest] => match releasableSlot(local: local) {
+      None => releaseLocalValuesIr(locals: rest),
+      Some(slot) => "  call void @uno_arc_release_slot_fast(ptr " + slot + ")\n"
+        + releaseLocalValuesIr(locals: rest),
+    },
   }
 }
 
-function lookupLocalSlot(locals: List<Local>, name: String): Option<String> {
+function lookupLocalSlot(locals: List<Local>, name: String): Option<LocalSlot> {
   return match locals {
     [] => None,
-    [local, ...rest] => if (local.name == Some(name)) {
-      produce Some(local.slot)
+    [NamedLocal(name: bound, binding: binding), ...rest] => if (bound == name) {
+      produce Some(binding)
     } else {
       produce lookupLocalSlot(locals: rest, name: name)
     },
+    [TemporaryOwner(register: _, slot: _), ...rest] => lookupLocalSlot(locals: rest, name: name),
   }
+}
+
+/// Read the scalar kind back from an emitted value's spelling. `%int.` and
+/// `%bool.` registers always hold tags 1 and 2; `%float.` registers hold a
+/// non-heap value. Constants carry their tag. Everything else is unproven.
+function valueScalar(value: String): StaticScalar {
+  return if (util.startsWith(s: value, prefix: "%t") == Yes) {
+    produce UnknownValue
+  } else if (util.startsWith(s: value, prefix: "%int.") == Yes || util.startsWith(s: value, prefix: "{ i64 1, ") == Yes) {
+    produce StaticInt
+  } else if (util.startsWith(s: value, prefix: "%bool.") == Yes || util.startsWith(s: value, prefix: "{ i64 2, ") == Yes) {
+    produce StaticBool
+  } else if (util.startsWith(s: value, prefix: "%float.") == Yes || util.startsWith(s: value, prefix: "{ i64 12, ") == Yes) {
+    produce StaticFloat
+  } else if (value == "%zero_val" || value == "zeroinitializer" || value == llvmUnitValue(seed: 0)) {
+    produce StaticUnit
+  } else {
+    produce UnknownValue
+  }
+}
+
+/// Scalars and immortal constants never need a reference-count operation.
+function needsArc(value: String): Pred {
+  return if (valueScalar(value: value) != UnknownValue || util.startsWith(s: value, prefix: "{") == Yes) {
+    produce No
+  } else {
+    produce Yes
+  }
+}
+
+/// Spell a reserved `%tN` register so `valueScalar` recovers its kind.
+function scalarRegister(scalar: StaticScalar, register: String): String {
+  let suffix = string.slice(of: register, from: 1, to: string.length(of: register))
+  return match scalar {
+    StaticInt => "%int." + suffix,
+    StaticBool => "%bool." + suffix,
+    StaticFloat => "%float." + suffix,
+    StaticUnit | UnknownValue => register,
+  }
+}
+
+/// The language prelude reserves these names, so neither a declaration nor a
+/// type parameter can give them another meaning.
+function typeScalar(ty: TypeExpr): StaticScalar {
+  return match ty {
+    TENamed(name: "Int", args: [], linear: _) => StaticInt,
+    TENamed(name: "Bool", args: [], linear: _) => StaticBool,
+    TENamed(name: "Float", args: [], linear: _) => StaticFloat,
+    _ => UnknownValue,
+  }
+}
+
+function annotatedScalar(ty: Option<TypeExpr>): StaticScalar {
+  return match ty {
+    None => UnknownValue,
+    Some(annotation) => typeScalar(ty: annotation),
+  }
+}
+
+/// The declared scalar result of a registered function or module value.
+function signatureScalar(sigs: SigTable, mangled: String): StaticScalar {
+  return match lookupSignature(sigs: sigs, mangled: mangled) {
+    None => UnknownValue,
+    Some(FnSig(_, _, _, result)) => result,
+    Some(ModuleValue(_, scalar)) => scalar,
+  }
+}
+
+function scalarCode(scalar: StaticScalar): String {
+  return match scalar {
+    StaticInt => "i",
+    StaticBool => "b",
+    StaticFloat => "f",
+    StaticUnit => "u",
+    UnknownValue => "-",
+  }
+}
+
+function scalarFromCode(code: String): StaticScalar {
+  return match code {
+    "i" => StaticInt,
+    "b" => StaticBool,
+    "f" => StaticFloat,
+    "u" => StaticUnit,
+    "-" => UnknownValue,
+    _ => panic("invalid native signature scalar code: " + code),
+  }
+}
+
+/// Give a value whose declared type is scalar its static spelling. Rebuilding
+/// Int and Bool around their constant tag also lets LLVM fold tag tests.
+function emitScalarView(value: String, scalar: StaticScalar, st: =EmitSt): =LlvmER {
+  if (needsArc(value: value) == No) {
+    return LlvmER(st: st, val: value)
+  }
+  return match scalar {
+    UnknownValue | StaticUnit => LlvmER(st: st, val: value),
+    StaticFloat => {
+      let EmitSt(=code, meta) = st
+      let result = scalarRegister(scalar: scalar, register: reservedTemp(meta: meta, offset: 0))
+      produce LlvmER(st: appendCode(
+        st: reserveTemps(code: code, meta: meta, count: 1),
+        line: "  " + result + " = select i1 true, %UnoVal " + value + ", %UnoVal zeroinitializer\n",
+      ), val: result)
+    },
+    StaticInt | StaticBool => {
+      let EmitSt(=code, meta) = st
+      let payload = reservedTemp(meta: meta, offset: 0)
+      let result = scalarRegister(scalar: scalar, register: reservedTemp(meta: meta, offset: 1))
+      produce LlvmER(st: appendCode(
+        st: reserveTemps(code: code, meta: meta, count: 2),
+        line: "  " + payload + " = extractvalue %UnoVal " + value + ", 1\n"
+          + "  " + result + " = insertvalue %UnoVal { i64 " + (scalar == StaticInt ? "1" : "2")
+          + ", i64 0 }, i64 " + payload + ", 1\n",
+      ), val: result)
+    },
+  }
+}
+
+/// Turn an i1 register into a static Bool value.
+function emitBoolBit(bit: String, st: =EmitSt): =LlvmER {
+  let EmitSt(=code, meta) = st
+  let word = reservedTemp(meta: meta, offset: 0)
+  let result = scalarRegister(scalar: StaticBool, register: reservedTemp(meta: meta, offset: 1))
+  return LlvmER(st: appendCode(
+    st: reserveTemps(code: code, meta: meta, count: 2),
+    line: "  " + word + " = zext i1 " + bit + " to i64\n"
+      + "  " + result + " = insertvalue %UnoVal { i64 2, i64 0 }, i64 " + word + ", 1\n",
+  ), val: result)
+}
+
+/// Consume one condition value into the i1 register `bit`.
+function truthIr(bit: String, value: String): String {
+  return if (valueScalar(value: value) == StaticBool) {
+    produce "  " + bit + ".word = extractvalue %UnoVal " + value + ", 1\n"
+      + "  " + bit + " = icmp ne i64 " + bit + ".word, 0\n"
+  } else {
+    produce "  " + bit + " = call i1 @uno_as_bool(%UnoVal " + value + ")\n"
+      + releaseValuesIr(values: [value])
+  }
+}
+
+/// Reserve frame storage in the entry block. LLVM promotes, inlines and turns
+/// self tail calls into loops only for functions without dynamic allocas.
+function allocateFrameSlot(slot: String, storage: String, st: =EmitSt): =EmitSt {
+  let EmitSt(=code, meta) = st
+  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  return packState(
+    code: code,
+    tmp: tmp,
+    strs: strs,
+    entryMain: entryMain,
+    hasMain: hasMain,
+    bound: bound,
+    locals: locals,
+    entryAt: entryAt,
+    entryAllocas: entryAllocas + "  " + slot + " = alloca " + storage + "\n",
+    fnDone: fnDone,
+    sigs: sigs,
+    pendingFns: pendingFns,
+    slotScalars: slotScalars,
+  )
+}
+
+function setSlotScalars(slotScalars: List<SlotScalar>, st: =EmitSt): =EmitSt {
+  let EmitSt(=code, meta) = st
+  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, _) = meta
+  return packState(
+    code: code,
+    tmp: tmp,
+    strs: strs,
+    entryMain: entryMain,
+    hasMain: hasMain,
+    bound: bound,
+    locals: locals,
+    entryAt: entryAt,
+    entryAllocas: entryAllocas,
+    fnDone: fnDone,
+    sigs: sigs,
+    pendingFns: pendingFns,
+    slotScalars: slotScalars,
+  )
+}
+
+/// Every value that reaches a region's result slot goes through here, so the
+/// joined kind at `loadResult` holds for all predecessors.
+function storeResult(value: String, slot: String, st: =EmitSt): =EmitSt {
+  let EmitSt(=code, meta) = st
+  let joined = joinSlotScalar(entries: meta.slotScalars, slot: slot, scalar: valueScalar(value: value))
+  return appendCode(
+    st: setSlotScalars(slotScalars: joined, st: EmitSt(code: code, meta: meta)),
+    line: "  store %UnoVal " + value + ", ptr " + slot + "\n",
+  )
+}
+
+function joinSlotScalar(entries: List<SlotScalar>, slot: String, scalar: StaticScalar): List<SlotScalar> {
+  return match entries {
+    [] => [SlotScalar(slot: slot, scalar: scalar)],
+    [entry, ...rest] => if (entry.slot == slot) {
+      produce list.prepend(
+        item: SlotScalar(slot: slot, scalar: entry.scalar == scalar ? scalar : UnknownValue),
+        onto: rest,
+      )
+    } else {
+      produce list.prepend(item: entry, onto: joinSlotScalar(entries: rest, slot: slot, scalar: scalar))
+    },
+  }
+}
+
+function slotScalar(entries: List<SlotScalar>, slot: String): StaticScalar {
+  return match entries {
+    [] => UnknownValue,
+    [entry, ...rest] => if (entry.slot == slot) {
+      produce entry.scalar
+    } else {
+      produce slotScalar(entries: rest, slot: slot)
+    },
+  }
+}
+
+function withoutSlotScalar(entries: List<SlotScalar>, slot: String): List<SlotScalar> {
+  return match entries {
+    [] => [],
+    [entry, ...rest] => if (entry.slot == slot) {
+      produce rest
+    } else {
+      produce list.prepend(item: entry, onto: withoutSlotScalar(entries: rest, slot: slot))
+    },
+  }
+}
+
+/// Close a result slot after its join label.
+function loadResult(slot: String, st: =EmitSt): =LlvmER {
+  let EmitSt(=code, meta) = st
+  let scalar = slotScalar(entries: meta.slotScalars, slot: slot)
+  let remaining = withoutSlotScalar(entries: meta.slotScalars, slot: slot)
+  let out = scalarRegister(scalar: scalar, register: reservedTemp(meta: meta, offset: 0))
+  return LlvmER(
+    st: appendCode(
+      st: setSlotScalars(slotScalars: remaining, st: reserveTemps(code: code, meta: meta, count: 1)),
+      line: "  " + out + " = load %UnoVal, ptr " + slot + "\n",
+    ),
+    val: scalar == StaticUnit ? llvmUnitValue(seed: 0) : out,
+  )
 }
 
 /// Splice pending entry allocas after `entryAt` and clear the buffer.
 function flushEntryAllocas(st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   if (entryAllocas == "" || entryAt < 0) {
     return packState(
       code: code,
@@ -10769,6 +11387,7 @@ function flushEntryAllocas(st: =EmitSt): =EmitSt {
       fnDone: fnDone,
       sigs: sigs,
       pendingFns: pendingFns,
+      slotScalars: slotScalars,
     )
   } else {
     let =inserted = insertBuilder(builder: code, at: entryAt, text: entryAllocas)
@@ -10785,6 +11404,7 @@ function flushEntryAllocas(st: =EmitSt): =EmitSt {
       fnDone: fnDone,
       sigs: sigs,
       pendingFns: pendingFns,
+      slotScalars: slotScalars,
     )
   }
 }
@@ -10805,7 +11425,7 @@ function reservedTemp(meta: EmitMeta, offset: Int): String {
 }
 
 function reserveTemps(code: =Builder, meta: EmitMeta, count: Int): =EmitSt {
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: match tmp + count { Ok(value) => value, Err(_) => tmp },
@@ -10819,6 +11439,7 @@ function reserveTemps(code: =Builder, meta: EmitMeta, count: Int): =EmitSt {
     fnDone: fnDone,
     sigs: sigs,
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   )
 }
 
@@ -10868,7 +11489,7 @@ function codeLength(st: =EmitSt): =MeasuredCode {
 
 function selectEntryMain(st: =EmitSt, mangled: String): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, _, _, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+let EmitMeta(tmp, strs, _, _, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
@@ -10882,12 +11503,13 @@ let EmitMeta(tmp, strs, _, _, bound, locals, entryAt, entryAllocas, fnDone, sigs
     fnDone: fnDone,
     sigs: sigs,
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   )
 }
 
 function beginFunction(st: =EmitSt, header: String): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   let MeasuredCode(=measuredState, length) = codeLength(st: packState(
     code: appendBuilder(builder: code, text: header),
     tmp: tmp,
@@ -10901,9 +11523,10 @@ let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas
     fnDone: fnDone,
     sigs: sigs,
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   ))
   let EmitSt(=measured, measuredMeta) = measuredState
-let EmitMeta(_, measuredStrs, measuredEntryMain, measuredHasMain, _, _, _, _, _, measuredSigs, measuredPendingFns) = measuredMeta
+let EmitMeta(_, measuredStrs, measuredEntryMain, measuredHasMain, _, _, _, _, _, measuredSigs, measuredPendingFns, _) = measuredMeta
   return packState(
     code: measured,
     tmp: 0,
@@ -10917,6 +11540,7 @@ let EmitMeta(_, measuredStrs, measuredEntryMain, measuredHasMain, _, _, _, _, _,
     fnDone: No,
     sigs: measuredSigs,
     pendingFns: measuredPendingFns,
+    slotScalars: [],
   )
 }
 
@@ -12424,6 +13048,7 @@ function advanceStrTablePast(st: =EmitSt, floorId: Int): =EmitSt {
     fnDone: meta.fnDone,
     sigs: meta.sigs,
     pendingFns: meta.pendingFns,
+    slotScalars: meta.slotScalars,
   )
 }
 
@@ -12502,6 +13127,7 @@ function emitDeclJob(job: DeclEmitJob): DeclEmitOutcome {
     fnDone: No,
     sigs: sigs,
     pendingFns: "",
+    slotScalars: [],
   )
   let =emitted = emitDecl(
     d: decl,
@@ -12585,6 +13211,7 @@ function appendDeclEmitOutcomesGo(
         fnDone: meta.fnDone,
         sigs: meta.sigs,
         pendingFns: textBuilder.finish(builder: pendingBuilder),
+        slotScalars: meta.slotScalars,
       )
     },
     [DeclEmitted(code: emitted, strings: strings, pendingFunctions: pending), ...rest] => {
@@ -13385,6 +14012,10 @@ function posixExternSymbol(path: String, foreign: String): String {
     return match foreign {
       "slotsGet" => "uno_vector_slots_get",
       "slotsSet" => "uno_vector_slots_set",
+      "get" => "uno_vector_get",
+      "set" => "uno_vector_set",
+      "pushWithin" => "uno_vector_push_within",
+      "fold" => "uno_vector_fold",
       _ => "",
     }
   } else if (path == "rt:uno/i64") {
@@ -13404,13 +14035,15 @@ function posixExternSymbol(path: String, foreign: String): String {
   }
 }
 
+/// Register a foreign or constructor signature. Its result keeps whatever
+/// representation the adapter returns.
 function registerSig(st: =EmitSt, mangled: String, params: List<String>, abi: NativeCallAbi): =EmitSt {
-  return registerBinding(st: st, binding: FnSig(mangled: mangled, params: params, abi: abi))
+  return registerBinding(st: st, binding: FnSig(mangled: mangled, params: params, abi: abi, result: UnknownValue))
 }
 
 function registerBinding(st: =EmitSt, binding: FnSig): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
@@ -13426,6 +14059,7 @@ function registerBinding(st: =EmitSt, binding: FnSig): =EmitSt {
     // so `lookupSignature` is tail-recursive and O(1) expected time.
     sigs: sigTableInsertIfAbsent(sigs: sigs, binding: binding),
     pendingFns: pendingFns,
+    slotScalars: slotScalars,
   )
 }
 
@@ -13435,7 +14069,7 @@ function registerFnSigs(decls: List<Decl>, prefix: String, st: =EmitSt, overridd
     [] => st,
     [d, ...rest] => {
       let =st1 = match d {
-        DFunction(name: name, generics: _, params: params, ret: _, body: _, exported: _, isAsync: _, span: _) => {
+        DFunction(name: name, generics: _, params: params, ret: ret, body: _, exported: _, isAsync: _, span: _) => {
           // Must match emitDecl main mangling (`_uno_main`).
           let mangled = if (name == "main") {
             produce prefix + "_uno_main"
@@ -13443,10 +14077,18 @@ function registerFnSigs(decls: List<Decl>, prefix: String, st: =EmitSt, overridd
             produce prefix + "_" + rsIdent(name: name)
           }
           let pnames = paramNames(params: params, acc: [])
-          produce registerSig(st: st, mangled: mangled, params: pnames, abi: if (nameInList(name: name, xs: overridden) == Yes) { produce BorrowedCall } else { produce OwningSourceCall })
+          produce registerBinding(st: st, binding: FnSig(
+            mangled: mangled,
+            params: pnames,
+            abi: if (nameInList(name: name, xs: overridden) == Yes) { produce BorrowedCall } else { produce OwningSourceCall },
+            result: typeScalar(ty: ret),
+          ))
         },
-        DLet(name: name, linear: _, ty: _, value: _, exported: _, span: _) =>
-          registerBinding(st: st, binding: ModuleValue(mangled: prefix + "_" + rsIdent(name: name))),
+        DLet(name: name, linear: _, ty: ty, value: _, exported: _, span: _) =>
+          registerBinding(st: st, binding: ModuleValue(
+            mangled: prefix + "_" + rsIdent(name: name),
+            scalar: annotatedScalar(ty: ty),
+          )),
         DExtern(path: path, fns: fns, span: _) => registerExternSigs(
           path: path,
           fns: fns,
@@ -13689,8 +14331,8 @@ function emitParamList(params: List<Param>, i: Int, acc: String): String {
 
 function lookupSig(sigs: SigTable, mangled: String): Option<List<String>> {
   return match lookupSignature(sigs: sigs, mangled: mangled) {
-    None | Some(ModuleValue(_)) => None,
-    Some(FnSig(_, params, _)) => Some(params),
+    None | Some(ModuleValue(_, _)) => None,
+    Some(FnSig(_, params, _, _)) => Some(params),
   }
 }
 
@@ -13964,7 +14606,8 @@ function emitParamBindsSt(params: List<Param>, i: Int, st: =EmitSt): =EmitSt {
     [] => st,
     [p, ...rest] => {
       let ii = util.intToString(n: i)
-      let =st1 = bindLocal(st: st, name: p.name, val: "%arg" + ii)
+      let LlvmER(=typedSt, typedVal) = emitScalarView(value: "%arg" + ii, scalar: typeScalar(ty: p.ty), st: st)
+      let =st1 = bindLocal(st: typedSt, name: p.name, val: typedVal)
       produce emitParamBindsSt(
         params: rest,
         i: match i + 1 {
@@ -14022,7 +14665,7 @@ function emitValueRegion(
       st: reserved,
       last: "%zero_val", position: ReturnPosition, exitPosition: ReturnPosition),
     ValuePosition => {
-      let =allocated = appendCode(st: reserved, line: "  " + slot + " = alloca %UnoVal\n")
+      let =allocated = allocateFrameSlot(slot: slot, storage: "%UnoVal", st: reserved)
       let LlvmER(=bodySt, bodyVal) = emitArmBlock(
         items: items,
         cleanupLocals: regionLocals,
@@ -14039,17 +14682,11 @@ function emitValueRegion(
       } else {
         let =cleaned = restoreLocals(st: body, locals: regionLocals)
         produce appendCode(
-          st: cleaned,
-          line: "  store %UnoVal " + bodyVal + ", ptr " + slot + "\n  br label %" + endL + "\n",
+          st: storeResult(value: bodyVal, slot: slot, st: cleaned),
+          line: "  br label %" + endL + "\n",
         )
       }
-      let EmitSt(=joinedCode, joinedMeta) = appendCode(st: exited, line: endL + ":\n")
-      let out = reservedTemp(meta: joinedMeta, offset: 0)
-      let =joined = reserveTemps(code: joinedCode, meta: joinedMeta, count: 1)
-      produce LlvmER(
-        st: appendCode(st: joined, line: "  " + out + " = load %UnoVal, ptr " + slot + "\n"),
-        val: out,
-      )
+      produce loadResult(slot: slot, st: appendCode(st: exited, line: endL + ":\n"))
     },
   }
 }
@@ -14106,8 +14743,9 @@ function emitBlockGo(
     return match items {
       [] => LlvmER(st: viewed, val: last),
       [e, ...rest] => match e {
-        ELet(name: name, linear: _, ty: _, value: value, span: _) => {
-          let LlvmER(=erSt, erVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: viewed, position: ValuePosition)
+        ELet(name: name, linear: _, ty: ty, value: value, span: _) => {
+          let LlvmER(=valueSt, valueVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: viewed, position: ValuePosition)
+          let LlvmER(=erSt, erVal) = emitScalarView(value: valueVal, scalar: annotatedScalar(ty: ty), st: valueSt)
           let =st1 = bindLocal(st: erSt, name: name, val: erVal)
           produce match rest {
             [] => emitVar(name: name, prefix: prefix, aliases: aliases, st: st1),
@@ -14203,8 +14841,9 @@ function emitArmBlock(
     return match items {
       [] => LlvmER(st: viewed, val: last),
       [e, ...rest] => match e {
-        ELet(name: name, linear: _, ty: _, value: value, span: _) => {
-          let LlvmER(=erSt, erVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: viewed, position: ValuePosition)
+        ELet(name: name, linear: _, ty: ty, value: value, span: _) => {
+          let LlvmER(=valueSt, valueVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: viewed, position: ValuePosition)
+          let LlvmER(=erSt, erVal) = emitScalarView(value: valueVal, scalar: annotatedScalar(ty: ty), st: valueSt)
           let EmitSt(=erCode, erMeta) = erSt
           let =afterValue = EmitSt(code: erCode, meta: erMeta)
           produce if (erMeta.fnDone == Yes) {
@@ -14256,7 +14895,10 @@ function emitArmBlock(
             ReturnPosition => LlvmER(st: erSt, val: erVal),
             ValuePosition => {
               let =cleaned = restoreLocals(st: erSt, locals: cleanupLocals)
-              let =exited = appendCode(st: cleaned, line: "  store %UnoVal " + erVal + ", ptr " + slot + "\n  br label %" + endL + "\n")
+              let =exited = appendCode(
+                st: storeResult(value: erVal, slot: slot, st: cleaned),
+                line: "  br label %" + endL + "\n",
+              )
               produce LlvmER(st: markFnDone(st: exited), val: erVal)
             },
           }
@@ -14383,10 +15025,8 @@ function emitArmIf(
   let resultTmp = st1aMeta.tmp
   let resultSlot = tmpName(tmp: resultTmp)
   let =st3 = appendCode(
-    st: fresh(st: st1a),
-    line: "  " + raw + " = call i1 @uno_as_bool(%UnoVal " + condVal + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + condVal + ")\n"
-      + "  " + resultSlot + " = alloca %UnoVal\n"
+    st: allocateFrameSlot(slot: resultSlot, storage: "%UnoVal", st: fresh(st: st1a)),
+    line: truthIr(bit: raw, value: condVal)
       + "  br i1 " + raw + ", label %" + thenL + ", label %" + elseL + "\n"
       + thenL + ":\n",
   )
@@ -14410,9 +15050,8 @@ function emitArmIf(
   } else {
     let =cleaned = restoreLocals(st: thenSt1, locals: branchLocals)
     produce appendCode(
-      st: cleaned,
-      line: "  store %UnoVal " + thenVal + ", ptr " + resultSlot + "\n"
-        + "  br label %" + joinL + "\n" + elseL + ":\n",
+      st: storeResult(value: thenVal, slot: resultSlot, st: cleaned),
+      line: "  br label %" + joinL + "\n" + elseL + ":\n",
     )
   }
   let LlvmER(=elseSt, elseVal) = emitArmBlock(
@@ -14443,23 +15082,11 @@ function emitArmIf(
     } else {
       let =cleaned = restoreLocals(st: elseSt1, locals: branchLocals)
       produce appendCode(
-        st: cleaned,
-        line: "  store %UnoVal " + elseVal + ", ptr " + resultSlot + "\n"
-          + "  br label %" + joinL + "\n" + joinL + ":\n",
+        st: storeResult(value: elseVal, slot: resultSlot, st: cleaned),
+        line: "  br label %" + joinL + "\n" + joinL + ":\n",
       )
     }
-    let EmitSt(=afterElse1Code, afterElse1Meta) = afterElse
-    let =afterElse1 = EmitSt(code: afterElse1Code, meta: afterElse1Meta)
-    let resultTmp = afterElse1Meta.tmp
-    let =finalSt = fresh(st: afterElse1)
-    let result = tmpName(tmp: resultTmp)
-    return LlvmER(
-      st: appendCode(
-        st: finalSt,
-        line: "  " + result + " = load %UnoVal, ptr " + resultSlot + "\n",
-      ),
-      val: result,
-    )
+    return loadResult(slot: resultSlot, st: afterElse)
   }
 }
 
@@ -14610,18 +15237,24 @@ function emitExprNode(
     EBinary(op: op, left: left, right: right, span: _) => {
       let LlvmER(=leftSt, leftVal) = emitExpr(e: left, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
       let LlvmER(=rightSt, rightVal) = emitExpr(e: right, prefix: prefix, aliases: aliases, st: leftSt, position: ValuePosition)
-      produce match binRt(op: op) {
-        None => emitBad(st: rightSt),
-        Some(rt) => {
-          let EmitSt(=st1Code, st1Meta) = rightSt
-          let t = reservedTemp(meta: st1Meta, offset: 0)
-          let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
-          let =st2 = appendCode(
-            st: st1,
-            line: "  " + t + " = call %UnoVal @" + rt + "(%UnoVal " + leftVal + ", %UnoVal "
-              + rightVal + ")\n",
-          )
-          produce LlvmER(st: releaseValues(values: [leftVal, rightVal], st: st2), val: t)
+      produce match scalarPredicate(op: op, left: valueScalar(value: leftVal), right: valueScalar(value: rightVal)) {
+        Some(predicate) => emitScalarComparison(predicate: predicate, left: leftVal, right: rightVal, st: rightSt),
+        None => match binRt(op: op) {
+          None => emitBad(st: rightSt),
+          Some(rt) => {
+            let EmitSt(=st1Code, st1Meta) = rightSt
+            let t = scalarRegister(
+              scalar: emitsCheckedArithmetic(op: op) == Yes ? UnknownValue : StaticBool,
+              register: reservedTemp(meta: st1Meta, offset: 0),
+            )
+            let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
+            let =st2 = appendCode(
+              st: st1,
+              line: "  " + t + " = call %UnoVal @" + rt + "(%UnoVal " + leftVal + ", %UnoVal "
+                + rightVal + ")\n",
+            )
+            produce LlvmER(st: releaseValues(values: [leftVal, rightVal], st: st2), val: t)
+          },
         },
       }
     },
@@ -14641,21 +15274,24 @@ function emitExprNode(
             prefix: prefix,
             aliases: aliases,
             st: st, position: ValuePosition),
-          _ => emitUnaryRuntime(
-            runtime: "uno_rt_neg",
+          _ => emitNegation(
             operand: operand,
             prefix: prefix,
             aliases: aliases,
             st: st,
           ),
         },
-        UNot => emitUnaryRuntime(
-          runtime: "uno_rt_not",
-          operand: operand,
-          prefix: prefix,
-          aliases: aliases,
-          st: st,
-        ),
+        UNot => {
+          let LlvmER(=operandSt, operandVal) = emitExpr(e: operand, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
+          let EmitSt(=notCode, notMeta) = operandSt
+          let truth = reservedTemp(meta: notMeta, offset: 0)
+          let inverted = reservedTemp(meta: notMeta, offset: 1)
+          produce emitBoolBit(bit: inverted, st: appendCode(
+            st: reserveTemps(code: notCode, meta: notMeta, count: 2),
+            line: truthIr(bit: truth, value: operandVal)
+              + "  " + inverted + " = xor i1 " + truth + ", true\n",
+          ))
+        },
         UBorrow => {
           let LlvmER(=ownerSt, ownerVal) = emitExpr(e: operand, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
           let EmitSt(=st2Code, st2Meta) = ownerSt
@@ -14728,8 +15364,9 @@ function emitExprNode(
         val: resultVal,
       )
     },
-    ELet(name: name, linear: _, ty: _, value: value, span: _) => {
-      let LlvmER(=valueSt, valueVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
+    ELet(name: name, linear: _, ty: ty, value: value, span: _) => {
+      let LlvmER(=evaluatedSt, evaluatedVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
+      let LlvmER(=valueSt, valueVal) = emitScalarView(value: evaluatedVal, scalar: annotatedScalar(ty: ty), st: evaluatedSt)
       let =st1 = bindLocal(st: valueSt, name: name, val: valueVal)
       produce LlvmER(st: st1, val: llvmUnitValue(seed: 0))
     },
@@ -14793,7 +15430,7 @@ function emitExprNode(
         st: st2,
         line: "  " + t + " = call %UnoVal @uno_optional_field(%UnoVal " + baseVal
           + ", ptr @.str." + util.intToString(n: id) + ")\n"
-          + "  call void @uno_arc_release_fast(%UnoVal " + baseVal + ")\n",
+          + releaseValuesIr(values: [baseVal]),
       )
       produce LlvmER(st: st3, val: t)
     },
@@ -14850,7 +15487,7 @@ function emitExprNode(
       let =st2 = appendCode(
         st: st1,
         line: "  " + out + " = call %UnoVal @uno_inspect(%UnoVal " + valueVal + ")\n"
-          + "  call void @uno_arc_release_fast(%UnoVal " + valueVal + ")\n",
+          + releaseValuesIr(values: [valueVal]),
       )
       produce LlvmER(st: st2, val: out)
     },
@@ -14873,6 +15510,36 @@ function emitExprNode(
   }
 }
 
+/// The integer comparison that decides `op` when both operands are proven
+/// Int, or both proven Bool under equality.
+function scalarPredicate(op: BinOp, left: StaticScalar, right: StaticScalar): Option<String> {
+  if (left != right || (left != StaticInt && left != StaticBool)) {
+    return None
+  }
+  return match op {
+    OpEq => Some("eq"),
+    OpNe => Some("ne"),
+    OpLt => left == StaticInt ? Some("slt") : None,
+    OpLe => left == StaticInt ? Some("sle") : None,
+    OpGt => left == StaticInt ? Some("sgt") : None,
+    OpGe => left == StaticInt ? Some("sge") : None,
+    _ => None,
+  }
+}
+
+function emitScalarComparison(predicate: String, left: String, right: String, st: =EmitSt): =LlvmER {
+  let EmitSt(=code, meta) = st
+  let leftWord = reservedTemp(meta: meta, offset: 0)
+  let rightWord = reservedTemp(meta: meta, offset: 1)
+  let bit = reservedTemp(meta: meta, offset: 2)
+  return emitBoolBit(bit: bit, st: appendCode(
+    st: reserveTemps(code: code, meta: meta, count: 3),
+    line: "  " + leftWord + " = extractvalue %UnoVal " + left + ", 1\n"
+      + "  " + rightWord + " = extractvalue %UnoVal " + right + ", 1\n"
+      + "  " + bit + " = icmp " + predicate + " i64 " + leftWord + ", " + rightWord + "\n",
+  ))
+}
+
 function emitWrappedTry(inner: Expr, prefix: String, aliases: List<Alias>, st: =EmitSt): =LlvmER {
   let LlvmER(=innerSt, innerVal) = emitExpr(e: inner, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
   let EmitSt(=code, meta) = innerSt
@@ -14893,13 +15560,12 @@ function emitWrappedTry(inner: Expr, prefix: String, aliases: List<Alias>, st: =
       + errL + ":\n" + releaseLocalValuesIr(locals: meta.locals) + "  ret %UnoVal " + innerVal + "\n"
       + okL + ":\n"
       + "  " + payload + " = call %UnoVal @uno_arc_wrapper_project(%UnoVal " + innerVal + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + innerVal + ")\n"),
+      + releaseValuesIr(values: [innerVal])),
     val: payload,
   )
 }
 
-function emitUnaryRuntime(
-  runtime: String,
+function emitNegation(
   operand: Expr,
   prefix: String,
   aliases: List<Alias>,
@@ -14911,7 +15577,7 @@ function emitUnaryRuntime(
   let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
   let =st2 = appendCode(
     st: st1,
-    line: "  " + result + " = call %UnoVal @" + runtime + "(%UnoVal "
+    line: "  " + result + " = call %UnoVal @uno_rt_neg(%UnoVal "
       + emittedVal + ")\n",
   )
   return LlvmER(st: releaseValues(values: [emittedVal], st: st2), val: result)
@@ -14944,7 +15610,7 @@ function emitRecordField(
     } else {
       produce "uno_field(%UnoVal " + baseVal + ", ptr @.str." + util.intToString(n: id) + ")\n"
     }
-      + "  call void @uno_arc_release_fast(%UnoVal " + baseVal + ")\n",
+      + releaseValuesIr(values: [baseVal]),
   )
   return LlvmER(st: st3, val: t)
 }
@@ -14954,6 +15620,11 @@ function emitRecordField(
 function fieldCacheEligible(name: String): Pred {
   let blen = string.utf8ByteLength(of: name)
   return if (blen > 0 && blen <= 64 && blen == string.length(of: name)) { produce Yes } else { produce No }
+}
+
+/// Immortal object emitted next to every ASCII `@.str.N` constant.
+function llvmStringObject(id: Int): String {
+  return "{ i64 13, i64 ptrtoint (ptr @.str.obj." + util.intToString(n: id) + " to i64) }"
 }
 
 function emitStringLiteral(value: String, st: =EmitSt): =LlvmER {
@@ -14967,7 +15638,7 @@ function emitStringLiteral(value: String, st: =EmitSt): =LlvmER {
   if (blen == cplen) {
     return LlvmER(
       st: st1a,
-      val: "{ i64 13, i64 ptrtoint (ptr @.str.obj." + util.intToString(n: id) + " to i64) }",
+      val: llvmStringObject(id: id),
     )
   }
   let EmitSt(=st2Code, st2Meta) = st1a
@@ -15028,10 +15699,10 @@ function emitTemplateRest(
           st: st1,
           line: "  " + renderedHole + " = call %UnoVal @uno_template_string(%UnoVal "
             + holeVal + ")\n"
-            + "  call void @uno_arc_release_fast(%UnoVal " + holeVal + ")\n"
+            + releaseValuesIr(values: [holeVal])
             + "  " + withHole + " = call %UnoVal @uno_string_concat(%UnoVal " + acc
             + ", %UnoVal " + renderedHole + ")\n"
-            + "  call void @uno_arc_release_fast(%UnoVal " + acc + ")\n"
+            + releaseValuesIr(values: [acc])
             + "  call void @uno_arc_release_fast(%UnoVal " + renderedHole + ")\n",
         )
         let LlvmER(=textSt, textVal) = emitStringLiteral(value: item.followingText, st: st2)
@@ -15043,7 +15714,7 @@ function emitTemplateRest(
           line: "  " + withText + " = call %UnoVal @uno_string_concat(%UnoVal " + withHole
             + ", %UnoVal " + textVal + ")\n"
             + "  call void @uno_arc_release_fast(%UnoVal " + withHole + ")\n"
-            + "  call void @uno_arc_release_fast(%UnoVal " + textVal + ")\n",
+            + releaseValuesIr(values: [textVal]),
         )
         produce emitTemplateRest(
           interpolations: rest,
@@ -15077,7 +15748,7 @@ function emitLambda(
     let EmitMeta(
       parentTmp, parentStrs, parentEntryMain, parentHasMain,
       parentBound, parentLocals, parentEntryAt, parentEntryAllocas,
-      parentFnDone, parentSigs, parentPendingFns,
+      parentFnDone, parentSigs, parentPendingFns, parentSlotScalars,
     ) = parentMeta
     let childTmp = match parentTmp + 1 { Ok(v) => v, Err(_) => parentTmp }
     let id = util.intToString(n: parentTmp)
@@ -15117,9 +15788,10 @@ function emitLambda(
       fnDone: No,
       sigs: parentSigs,
       pendingFns: "",
+      slotScalars: [],
     )
     let =envOwned = bindOwnedLocal(st: stEntry, name: None, val: "%env")
-    let =stCap = emitCaptureBinds(frees: frees, st: envOwned, i: 0)
+    let =stCap = emitCaptureBinds(frees: frees, outer: parentLocals, st: envOwned, i: 0)
     let =stB = emitParamBindsSt(params: params, i: 0, st: stCap)
     let LlvmER(=bodySt, bodyVal) = match body {
       EBlock(items: items, span: _) =>
@@ -15138,7 +15810,7 @@ function emitLambda(
     }
     let =flushed = flushEntryAllocas(st: closed)
     let EmitSt(=finishedLambdaCode, finishedMeta) = flushed
-    let EmitMeta(finishedTmp, finishedStrs, _, _, _, _, _, _, _, _, childPendingFns) = finishedMeta
+    let EmitMeta(finishedTmp, finishedStrs, _, _, _, _, _, _, _, _, childPendingFns, _) = finishedMeta
     let lambdaText = textBuilder.finish(builder: finishedLambdaCode)
     // Parent keeps original code; lambda body goes to pendingFns.
     let =stP = packState(
@@ -15158,6 +15830,7 @@ function emitLambda(
       // immediate lambda definition; dropping them left valid function boxes
       // pointing at undefined LLVM symbols.
       pendingFns: parentPendingFns + lambdaText + childPendingFns,
+      slotScalars: parentSlotScalars,
     )
     let LlvmER(=envSt, envVal) = emitEnvList(names: frees, st: stP)
     let EmitSt(=envSt1Code, envSt1Meta) = envSt
@@ -15491,7 +16164,7 @@ function resolvedPatternBinds(fields: List<ConstructorPatternField>, acc: List<S
 }
 
 /// Unpack captured env list into local slots at lambda entry.
-function emitCaptureBinds(frees: List<String>, st: =EmitSt, i: Int): =EmitSt {
+function emitCaptureBinds(frees: List<String>, outer: List<Local>, st: =EmitSt, i: Int): =EmitSt {
   return match frees {
     [] => st,
     [name, ...rest] => {
@@ -15503,9 +16176,14 @@ function emitCaptureBinds(frees: List<String>, st: =EmitSt, i: Int): =EmitSt {
         line: "  " + t + " = call %UnoVal @uno_list_get(%UnoVal %env, i64 "
           + util.intToString(n: i) + ")\n",
       )
-      let =st3 = bindLocal(st: st2, name: name, val: t)
+      let LlvmER(=typedSt, typedVal) = emitScalarView(value: t, scalar: match lookupLocalSlot(locals: outer, name: name) {
+        None => UnknownValue,
+        Some(captured) => captured.scalar,
+      }, st: st2)
+      let =st3 = bindLocal(st: typedSt, name: name, val: typedVal)
       produce emitCaptureBinds(
         frees: rest,
+        outer: outer,
         st: st3,
         i: match i + 1 {
           Ok(v) => v,
@@ -15535,10 +16213,7 @@ function emitEnvList(names: List<String>, st: =EmitSt): =LlvmER {
     let EmitSt(=st1Code, st1Meta) = st
     let arr = reservedTemp(meta: st1Meta, offset: 0)
     let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
-    let =st2 = appendCode(
-      st: st1,
-      line: "  " + arr + " = alloca [" + util.intToString(n: n) + " x %UnoVal]\n",
-    )
+    let =st2 = allocateFrameSlot(slot: arr, storage: "[" + util.intToString(n: n) + " x %UnoVal]", st: st1)
     let =st3 = emitEnvStores(names: names, st: st2, arr: arr, i: 0, n: n)
     let EmitSt(=st4Code, st4Meta) = st3
     let t = reservedTemp(meta: st4Meta, offset: 0)
@@ -15572,15 +16247,15 @@ function emitEnvStores(
           st: viewed,
           line: "  call void @uno_panic(ptr @.str.nonex)\n  unreachable\n",
         ),
-        Some(localSlot) => {
+        Some(local) => {
           let EmitSt(=st2Code, st2Meta) = viewed
-          let v = reservedTemp(meta: st2Meta, offset: 0)
+          let v = scalarRegister(scalar: local.scalar, register: reservedTemp(meta: st2Meta, offset: 0))
           let p = reservedTemp(meta: st2Meta, offset: 1)
           let =st2 = reserveTemps(code: st2Code, meta: st2Meta, count: 2)
           let =st3 = appendCode(
             st: st2,
-            line: "  " + v + " = load %UnoVal, ptr " + localSlot + "\n"
-              + "  call void @uno_arc_retain_fast(%UnoVal " + v + ")\n"
+            line: "  " + v + " = load %UnoVal, ptr " + local.slot + "\n"
+              + retainValuesIr(values: [v])
               + "  " + p + " = getelementptr [" + util.intToString(n: n)
               + " x %UnoVal], ptr " + arr + ", i64 0, i64 "
               + util.intToString(n: i) + "\n"
@@ -15698,14 +16373,14 @@ function emitVar(
     let locals = viewedMeta.locals
     let sigs = viewedMeta.sigs
     return match lookupLocalSlot(locals: locals, name: id) {
-      Some(slot) => {
+      Some(local) => {
       let EmitSt(=st1Code, st1Meta) = viewed
-      let t = reservedTemp(meta: st1Meta, offset: 0)
+      let t = scalarRegister(scalar: local.scalar, register: reservedTemp(meta: st1Meta, offset: 0))
       let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
       let =st2 = appendCode(
         st: st1,
-          line: "  " + t + " = load %UnoVal, ptr " + slot + "\n"
-            + "  call void @uno_arc_retain_fast(%UnoVal " + t + ")\n",
+          line: "  " + t + " = load %UnoVal, ptr " + local.slot + "\n"
+            + retainValuesIr(values: [t]),
       )
         produce LlvmER(st: st2, val: t)
       },
@@ -15729,15 +16404,16 @@ function emitVar(
 function emitModuleValue(prefix: String, name: String, st: =EmitSt): =LlvmER {
   let EmitSt(=code, meta) = st
   let result = reservedTemp(meta: meta, offset: 0)
+  let scalar = signatureScalar(sigs: meta.sigs, mangled: prefix + "_" + name)
   let =reserved = reserveTemps(code: code, meta: meta, count: 1)
-  return LlvmER(st: appendCode(st: reserved,
-    line: "  " + result + " = call %UnoVal @" + prefix + "_get_" + name + "()\n"), val: result)
+  return emitScalarView(value: result, scalar: scalar, st: appendCode(st: reserved,
+    line: "  " + result + " = call %UnoVal @" + prefix + "_get_" + name + "()\n"))
 }
 
 function isModuleValue(sigs: SigTable, mangled: String): Pred {
   return match lookupSignature(sigs: sigs, mangled: mangled) {
-    Some(ModuleValue(_)) => Yes,
-    Some(FnSig(_, _, _)) | None => No,
+    Some(ModuleValue(_, _)) => Yes,
+    Some(FnSig(_, _, _, _)) | None => No,
   }
 }
 
@@ -15760,8 +16436,8 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
     let parameters = joinArgs(args: registers, acc: "", first: Yes)
     let definition = borrowedFunctionWrapper(mangled: adapter, parameters: parameters, registers: registers)
       + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: adapter) + "(" + parameters + ") {\nentry:\n"
-      + match nativeCallTransfer(position: ReturnPosition, signature: lookupSignature(sigs: viewedMeta.sigs, mangled: mangled)) {
-        OwnedTailInvocation => "  call void @uno_arc_release_fast(%UnoVal %env)\n"
+      + match nativeCallTransfer(signature: lookupSignature(sigs: viewedMeta.sigs, mangled: mangled)) {
+        OwnedInvocation => "  call void @uno_arc_release_fast(%UnoVal %env)\n"
           + "  %result = musttail call tailcc %UnoVal @" + owningFunctionName(mangled: mangled)
           + "(" + joinArgs(args: arguments, acc: "", first: Yes) + ")\n  ret %UnoVal %result\n}\n\n",
         BorrowedInvocation => "  %result = call %UnoVal @" + mangled
@@ -15773,7 +16449,7 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
     let EmitMeta(
       reservedTmp, reservedStrs, reservedEntryMain, reservedHasMain,
       reservedBound, reservedLocals, reservedEntryAt, reservedEntryAllocas,
-      reservedFnDone, reservedSigs, reservedPendingFns,
+      reservedFnDone, reservedSigs, reservedPendingFns, reservedSlotScalars,
     ) = reservedMeta
     let =deferred = packState(
       code: reservedCode,
@@ -15795,6 +16471,7 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
       } else {
         produce reservedPendingFns + definition
       },
+      slotScalars: reservedSlotScalars,
     )
     let EmitSt(=st1Code, st1Meta) = deferred
     let out = reservedTemp(meta: st1Meta, offset: 0)
@@ -15829,10 +16506,7 @@ function emitList(
   let EmitSt(=st1Code, st1Meta) = st
   let arr = reservedTemp(meta: st1Meta, offset: 0)
   let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
-  let =st2 = appendCode(
-    st: st1,
-    line: "  " + arr + " = alloca [" + util.intToString(n: n) + " x %UnoVal]\n",
-  )
+  let =st2 = allocateFrameSlot(slot: arr, storage: "[" + util.intToString(n: n) + " x %UnoVal]", st: st1)
   let =st3 = emitListStores(
     items: items,
     prefix: prefix,
@@ -15916,10 +16590,10 @@ function emitNamedRecord(
   let valsA = reservedTemp(meta: st4Meta, offset: 1)
   let =st4 = reserveTemps(code: st4Code, meta: st4Meta, count: 2)
   let nn = util.intToString(n: n)
-  let =st5 = appendCode(
-    st: st4,
-    line: "  " + keys + " = alloca [" + nn + " x %UnoArcField]\n"
-      + "  " + valsA + " = alloca [" + nn + " x %UnoVal]\n",
+  let =st5 = allocateFrameSlot(
+    slot: valsA,
+    storage: "[" + nn + " x %UnoVal]",
+    st: allocateFrameSlot(slot: keys, storage: "[" + nn + " x %UnoArcField]", st: st4),
   )
   let =st6 = emitRecStores(
     fields: fields,
@@ -15967,10 +16641,7 @@ function emitDictLiteral(
   let EmitSt(=st1Code, st1Meta) = st
   let entriesArray = reservedTemp(meta: st1Meta, offset: 0)
   let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
-  let =st2 = appendCode(
-    st: st1,
-    line: "  " + entriesArray + " = alloca [" + util.intToString(n: n) + " x %UnoVal]\n",
-  )
+  let =st2 = allocateFrameSlot(slot: entriesArray, storage: "[" + util.intToString(n: n) + " x %UnoVal]", st: st1)
   let =st3 = emitDictEntryStores(
     entries: entries,
     prefix: prefix,
@@ -16047,10 +16718,12 @@ function emitDictWrapper(entries: String, st: =EmitSt): =LlvmER {
   let values = reservedTemp(meta: st3Meta, offset: 1)
   let =st3 = reserveTemps(code: st3Code, meta: st3Meta, count: 2)
   let =st4 = appendCode(
-    st: st3,
-    line: "  " + keys + " = alloca [1 x %UnoArcField]\n"
-      + "  " + values + " = alloca [1 x %UnoVal]\n"
-      + "  store " + llvmArcField(id: fieldId, name: "entries") + ", ptr " + keys + "\n"
+    st: allocateFrameSlot(
+      slot: values,
+      storage: "[1 x %UnoVal]",
+      st: allocateFrameSlot(slot: keys, storage: "[1 x %UnoArcField]", st: st3),
+    ),
+    line: "  store " + llvmArcField(id: fieldId, name: "entries") + ", ptr " + keys + "\n"
       + "  store %UnoVal " + entries + ", ptr " + values + "\n",
   )
   let EmitSt(=st5Code, st5Meta) = st4
@@ -16142,10 +16815,8 @@ function emitIf(
   let slot = reservedTemp(meta: st2Meta, offset: 0)
   let =st2 = reserveTemps(code: st2Code, meta: st2Meta, count: 1)
   let =st3 = appendCode(
-    st: st2,
-    line: "  " + cb + " = call i1 @uno_as_bool(%UnoVal " + condVal + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + condVal + ")\n"
-      + "  " + slot + " = alloca %UnoVal\n"
+    st: allocateFrameSlot(slot: slot, storage: "%UnoVal", st: st2),
+    line: truthIr(bit: cb, value: condVal)
       + "  br i1 " + cb + ", label %" + thenL + ", label %" + elseL + "\n"
       + thenL + ":\n",
   )
@@ -16163,9 +16834,8 @@ function emitIf(
     produce appendCode(st: stThen, line: elseL + ":\n")
   } else {
     produce appendCode(
-      st: stThen,
-      line: "  store %UnoVal " + thenVal + ", ptr " + slot + "\n"
-        + "  br label %" + endL + "\n"
+      st: storeResult(value: thenVal, slot: slot, st: stThen),
+      line: "  br label %" + endL + "\n"
         + elseL + ":\n",
     )
   }
@@ -16186,17 +16856,12 @@ function emitIf(
       produce appendCode(st: stJoin, line: endL + ":\n")
     } else {
       produce appendCode(
-        st: stJoin,
-        line: "  store %UnoVal " + elseVal + ", ptr " + slot + "\n"
-          + "  br label %" + endL + "\n"
+        st: storeResult(value: elseVal, slot: slot, st: stJoin),
+        line: "  br label %" + endL + "\n"
           + endL + ":\n",
       )
     }
-    let EmitSt(=st6Code, st6Meta) = st5
-    let out = reservedTemp(meta: st6Meta, offset: 0)
-    let =st6 = reserveTemps(code: st6Code, meta: st6Meta, count: 1)
-    let =st7 = appendCode(st: st6, line: "  " + out + " = load %UnoVal, ptr " + slot + "\n")
-    produce LlvmER(st: st7, val: out)
+    produce loadResult(slot: slot, st: st5)
   }
 }
 
@@ -16219,27 +16884,25 @@ function emitCoalesce(
   let slot = reservedTemp(meta: st2Meta, offset: 0)
   let =st2 = reserveTemps(code: st2Code, meta: st2Meta, count: 1)
   let =st3 = appendCode(
-    st: st2,
+    st: allocateFrameSlot(slot: slot, storage: "%UnoVal", st: st2),
     line: "  " + isSome + " = call i1 @uno_option_is_some(%UnoVal " + leftVal + ")\n"
-      + "  " + slot + " = alloca %UnoVal\n"
       + "  br i1 " + isSome + ", label %" + someL + ", label %" + noneL + "\n"
       + someL + ":\n",
   )
   let EmitSt(=st4Code, st4Meta) = st3
   let inner = reservedTemp(meta: st4Meta, offset: 0)
   let =st4 = reserveTemps(code: st4Code, meta: st4Meta, count: 1)
-  let =st5 = appendCode(
+  let =unwrapped = appendCode(
     st: st4,
     line: "  " + inner + " = call %UnoVal @uno_option_unwrap(%UnoVal " + leftVal + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + leftVal + ")\n"
-      + "  store %UnoVal " + inner + ", ptr " + slot + "\n"
-      + "  br label %" + endL + "\n"
+      + releaseValuesIr(values: [leftVal]),
+  )
+  let =st5 = appendCode(
+    st: storeResult(value: inner, slot: slot, st: unwrapped),
+    line: "  br label %" + endL + "\n"
       + noneL + ":\n",
   )
-  let =noneReleased = appendCode(
-    st: st5,
-    line: "  call void @uno_arc_release_fast(%UnoVal " + leftVal + ")\n",
-  )
+  let =noneReleased = releaseValues(values: [leftVal], st: st5)
   let LlvmER(=rightSt, rightVal) = emitExpr(e: right, prefix: prefix, aliases: aliases, st: noneReleased, position: position)
   let EmitSt(=rightSt1Code, rightSt1Meta) = rightSt
   let =rightSt1 = EmitSt(code: rightSt1Code, meta: rightSt1Meta)
@@ -16248,17 +16911,12 @@ function emitCoalesce(
     produce appendCode(st: clearFnDone(st: rightSt1), line: endL + ":\n")
   } else {
     produce appendCode(
-      st: rightSt1,
-      line: "  store %UnoVal " + rightVal + ", ptr " + slot + "\n"
-        + "  br label %" + endL + "\n"
+      st: storeResult(value: rightVal, slot: slot, st: rightSt1),
+      line: "  br label %" + endL + "\n"
         + endL + ":\n",
     )
   }
-  let EmitSt(=st7Code, st7Meta) = st6
-  let out = reservedTemp(meta: st7Meta, offset: 0)
-  let =st7 = reserveTemps(code: st7Code, meta: st7Meta, count: 1)
-  let =st8 = appendCode(st: st7, line: "  " + out + " = load %UnoVal, ptr " + slot + "\n")
-  return LlvmER(st: st8, val: out)
+  return loadResult(slot: slot, st: st6)
 }
 
 function emitLogical(
@@ -16285,18 +16943,14 @@ function emitLogical(
   let trueLabel = if (evaluateRightWhen) { produce rightL } else { produce shortcutL }
   let falseLabel = if (evaluateRightWhen) { produce shortcutL } else { produce rightL }
   let =st3 = appendCode(
-    st: st2,
-    line: "  " + condition + " = call i1 @uno_as_bool(%UnoVal " + leftVal + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + leftVal + ")\n"
-      + "  " + slot + " = alloca %UnoVal\n"
+    st: allocateFrameSlot(slot: slot, storage: "%UnoVal", st: st2),
+    line: truthIr(bit: condition, value: leftVal)
       + "  br i1 " + condition + ", label %" + trueLabel + ", label %" + falseLabel + "\n"
       + shortcutL + ":\n",
   )
-  let shortcutBit = if (shortcut) { produce "1" } else { produce "0" }
   let =st5 = appendCode(
-    st: st3,
-    line: "  store %UnoVal " + llvmBoolBitsValue(bit: shortcutBit) + ", ptr " + slot + "\n"
-      + "  br label %" + endL + "\n"
+    st: storeResult(value: llvmBoolValue(value: shortcut), slot: slot, st: st3),
+    line: "  br label %" + endL + "\n"
       + rightL + ":\n",
   )
   let LlvmER(=rightSt, rightResult) = emitExpr(e: right, prefix: prefix, aliases: aliases, st: st5, position: ValuePosition)
@@ -16306,25 +16960,22 @@ function emitLogical(
   let =st6 = if (rightDone == Yes) {
     produce appendCode(st: clearFnDone(st: rightSt1), line: endL + ":\n")
   } else {
-    let EmitSt(=stValueCode, stValueMeta) = rightSt1
-    let rightBool = reservedTemp(meta: stValueMeta, offset: 0)
-    let rightVal = reservedTemp(meta: stValueMeta, offset: 1)
-    let =stValue = reserveTemps(code: stValueCode, meta: stValueMeta, count: 2)
+    let LlvmER(=boolSt, boolVal) = if (valueScalar(value: rightResult) == StaticBool) {
+      produce LlvmER(st: rightSt1, val: rightResult)
+    } else {
+      let EmitSt(=stValueCode, stValueMeta) = rightSt1
+      let rightBool = reservedTemp(meta: stValueMeta, offset: 0)
+      produce emitBoolBit(bit: rightBool, st: appendCode(
+        st: reserveTemps(code: stValueCode, meta: stValueMeta, count: 1),
+        line: truthIr(bit: rightBool, value: rightResult),
+      ))
+    }
     produce appendCode(
-      st: stValue,
-      line: "  " + rightBool + " = call i1 @uno_as_bool(%UnoVal " + rightResult + ")\n"
-        + "  call void @uno_arc_release_fast(%UnoVal " + rightResult + ")\n"
-        + "  " + rightVal + " = call %UnoVal @uno_v_bool(i1 " + rightBool + ")\n"
-        + "  store %UnoVal " + rightVal + ", ptr " + slot + "\n"
-        + "  br label %" + endL + "\n"
-        + endL + ":\n",
+      st: storeResult(value: boolVal, slot: slot, st: boolSt),
+      line: "  br label %" + endL + "\n" + endL + ":\n",
     )
   }
-  let EmitSt(=st7Code, st7Meta) = st6
-  let out = reservedTemp(meta: st7Meta, offset: 0)
-  let =st7 = reserveTemps(code: st7Code, meta: st7Meta, count: 1)
-  let =st8 = appendCode(st: st7, line: "  " + out + " = load %UnoVal, ptr " + slot + "\n")
-  return LlvmER(st: st8, val: out)
+  return loadResult(slot: slot, st: st6)
 }
 
 function emitPipeStage(
@@ -16372,9 +17023,8 @@ function emitOptionalPipe(
   let slot = reservedTemp(meta: st2Meta, offset: 0)
   let =st2 = reserveTemps(code: st2Code, meta: st2Meta, count: 1)
   let =st3 = appendCode(
-    st: st2,
+    st: allocateFrameSlot(slot: slot, storage: "%UnoVal", st: st2),
     line: "  " + isSome + " = call i1 @uno_option_is_some(%UnoVal " + subjectVal + ")\n"
-      + "  " + slot + " = alloca %UnoVal\n"
       + "  br i1 " + isSome + ", label %" + someL + ", label %" + noneL + "\n"
       + someL + ":\n",
   )
@@ -16385,7 +17035,7 @@ function emitOptionalPipe(
   let =st5 = appendCode(
     st: st4,
     line: "  " + inner + " = call %UnoVal @uno_option_unwrap(%UnoVal " + subjectVal + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + subjectVal + ")\n",
+      + releaseValuesIr(values: [subjectVal]),
   )
   let =st6 = bindLocal(st: st5, name: hidden, val: inner)
   let LlvmER(=stageSt, stageVal) = emitPipeStage(
@@ -16397,31 +17047,31 @@ function emitOptionalPipe(
   let EmitSt(=st7Code, st7Meta) = stageSt
   let wrapped = reservedTemp(meta: st7Meta, offset: 0)
   let =st7 = reserveTemps(code: st7Code, meta: st7Meta, count: 1)
-  let =st8 = appendCode(
+  let =flattened = appendCode(
     st: restoreLocals(st: st7, locals: outerLocals),
     line: "  " + wrapped + " = call %UnoVal @uno_option_flatten(%UnoVal "
       + stageVal + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + stageVal + ")\n"
-      + "  store %UnoVal " + wrapped + ", ptr " + slot + "\n"
-      + "  br label %" + endL + "\n"
+      + releaseValuesIr(values: [stageVal]),
+  )
+  let =st8 = appendCode(
+    st: storeResult(value: wrapped, slot: slot, st: flattened),
+    line: "  br label %" + endL + "\n"
       + noneL + ":\n",
   )
   let EmitSt(=st9Code, st9Meta) = st8
   let none = reservedTemp(meta: st9Meta, offset: 0)
   let =st9 = reserveTemps(code: st9Code, meta: st9Meta, count: 1)
-  let =st10 = appendCode(
+  let =absent = appendCode(
     st: st9,
-    line: "  call void @uno_arc_release_fast(%UnoVal " + subjectVal + ")\n"
-      + "  " + none + " = call %UnoVal @uno_v_none()\n"
-      + "  store %UnoVal " + none + ", ptr " + slot + "\n"
-      + "  br label %" + endL + "\n"
+    line: releaseValuesIr(values: [subjectVal])
+      + "  " + none + " = call %UnoVal @uno_v_none()\n",
+  )
+  let =st10 = appendCode(
+    st: storeResult(value: none, slot: slot, st: absent),
+    line: "  br label %" + endL + "\n"
       + endL + ":\n",
   )
-  let EmitSt(=st11Code, st11Meta) = st10
-  let out = reservedTemp(meta: st11Meta, offset: 0)
-  let =st11 = reserveTemps(code: st11Code, meta: st11Meta, count: 1)
-  let =st12 = appendCode(st: st11, line: "  " + out + " = load %UnoVal, ptr " + slot + "\n")
-  return LlvmER(st: st12, val: out)
+  return loadResult(slot: slot, st: st10)
 }
 
 function emitCallNode(
@@ -16442,14 +17092,13 @@ function emitCallNode(
   return match callee {
     EVar(name: name, span: _) => {
       if (name == "Some") {
-        produce emitUnaryCtor(rt: "uno_v_some", args: argVals, st: promoteCallArguments(values: argVals, st: argSt1))
+        produce emitUnaryCtor(rt: "uno_v_some", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
       } else if (name == "Ok") {
-        produce emitUnaryCtor(rt: "uno_v_ok", args: argVals, st: promoteCallArguments(values: argVals, st: argSt1))
+        produce emitUnaryCtor(rt: "uno_v_ok", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
       } else if (name == "Err") {
-        produce emitUnaryCtor(rt: "uno_v_err", args: argVals, st: promoteCallArguments(values: argVals, st: argSt1))
+        produce emitUnaryCtor(rt: "uno_v_err", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
       } else if (name == "None") {
-        let =promoted = promoteCallArguments(values: argVals, st: argSt1)
-        let EmitSt(=st1Code, st1Meta) = promoted
+        let EmitSt(=st1Code, st1Meta) = argSt1
         let t = reservedTemp(meta: st1Meta, offset: 0)
         let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
         let =st2 = appendCode(st: st1, line: "  " + t + " = call %UnoVal @uno_v_none()\n")
@@ -16457,7 +17106,7 @@ function emitCallNode(
       } else if (isLocalBound(locals: argLocals, name: rsIdent(name: name)) == Yes) {
         // First-class function value in a local slot.
         let LlvmER(=calleeSt, calleeVal) = emitVar(name: name, prefix: prefix, aliases: aliases, st: argSt1)
-        produce emitApply(fnVal: calleeVal, args: argVals, st: promoteCallArguments(values: argVals, st: calleeSt), position: position)
+        produce emitApply(fnVal: calleeVal, args: argVals, st: takeCallArguments(values: argVals, st: calleeSt), position: position)
       } else {
         let imported = lookupAlias(aliases: aliases, name: name)
         let mangled = match imported {
@@ -16467,7 +17116,7 @@ function emitCallNode(
         }
         if (isModuleValue(sigs: argSigs, mangled: mangled) == Yes) {
           let LlvmER(=calleeSt, calleeVal) = emitVar(name: name, prefix: prefix, aliases: aliases, st: argSt1)
-          produce emitApply(fnVal: calleeVal, args: argVals, st: promoteCallArguments(values: argVals, st: calleeSt), position: position)
+          produce emitApply(fnVal: calleeVal, args: argVals, st: takeCallArguments(values: argVals, st: calleeSt), position: position)
         } else {
         let ordered = resolveCallArgs(
           args: evaluated,
@@ -16479,24 +17128,24 @@ function emitCallNode(
         produce match ordered {
           None => emitBad(st: argSt1),
           Some(args) => {
-            let =promoted = promoteCallArguments(values: args, st: argSt1)
-            produce match nativeCallTransfer(position: position, signature: lookupSignature(sigs: argSigs, mangled: mangled)) {
-            OwnedTailInvocation => emitTailFunctionCall(mangled: mangled, args: args, st: promoted),
+            let =owned = takeCallArguments(values: args, st: argSt1)
+            produce match nativeCallTransfer(signature: lookupSignature(sigs: argSigs, mangled: mangled)) {
+            OwnedInvocation => emitOwnedFunctionCall(mangled: mangled, args: args, st: owned, position: position),
             BorrowedInvocation => match imported {
             Some("uno_core") => emitCtorCall(
               name: name,
               args: args,
               prefix: "",
-              st: promoted,
+              st: owned,
             ),
             Some(importedPrefix) => emitPrefixedCall(
               pref: importedPrefix,
               name: name,
               args: args,
               prefix: prefix,
-              st: promoted,
+              st: owned,
             ),
-            None => emitNamedCall(name: name, args: args, prefix: prefix, st: promoted),
+            None => emitNamedCall(name: name, args: args, prefix: prefix, st: owned),
           },
           }
           },
@@ -16511,7 +17160,7 @@ function emitCallNode(
             produce emitRuntime2(
               rt: "uno_index_get",
               args: [receiverVal, key],
-              st: promoteCallArguments(values: [key], st: receiverSt),
+              st: takeCallArguments(values: [key], st: receiverSt),
             )
         },
         _ => emitFieldCall(
@@ -16538,7 +17187,7 @@ function emitCallNode(
         prefix: prefix,
         aliases: aliases,
         st: argSt1, position: ValuePosition)
-      produce emitApply(fnVal: calleeVal, args: argVals, st: promoteCallArguments(values: argVals, st: calleeSt), position: position)
+      produce emitApply(fnVal: calleeVal, args: argVals, st: takeCallArguments(values: argVals, st: calleeSt), position: position)
     },
   }
 }
@@ -16567,14 +17216,14 @@ function emitFieldCall(
           st: viewed,
         )
         let LlvmER(=fieldSt, fieldVal) = field
-        produce emitApply(fnVal: fieldVal, args: callRegisters(args: args), st: promoteCallArguments(values: callRegisters(args: args), st: fieldSt), position: position)
+        produce emitApply(fnVal: fieldVal, args: callRegisters(args: args), st: takeCallArguments(values: callRegisters(args: args), st: fieldSt), position: position)
       } else {
         produce match lookupAlias(aliases: aliases, name: modName) {
         Some(pref) => {
           let mangled = pref + "_" + rsIdent(name: name)
           if (isModuleValue(sigs: sigs, mangled: mangled) == Yes) {
             let LlvmER(=calleeSt, calleeVal) = emitModuleValue(prefix: pref, name: rsIdent(name: name), st: viewed)
-            produce emitApply(fnVal: calleeVal, args: callRegisters(args: args), st: promoteCallArguments(values: callRegisters(args: args), st: calleeSt), position: position)
+            produce emitApply(fnVal: calleeVal, args: callRegisters(args: args), st: takeCallArguments(values: callRegisters(args: args), st: calleeSt), position: position)
           } else {
           let ordered = resolveCallArgs(
             args: args,
@@ -16586,10 +17235,10 @@ function emitFieldCall(
           produce match ordered {
             None => emitBad(st: viewed),
             Some(args) => {
-              let =promoted = promoteCallArguments(values: args, st: viewed)
-              produce match nativeCallTransfer(position: position, signature: lookupSignature(sigs: sigs, mangled: mangled)) {
-              OwnedTailInvocation => emitTailFunctionCall(mangled: mangled, args: args, st: promoted),
-              BorrowedInvocation => emitPrefixedCall(pref: pref, name: name, args: args, prefix: prefix, st: promoted),
+              let =owned = takeCallArguments(values: args, st: viewed)
+              produce match nativeCallTransfer(signature: lookupSignature(sigs: sigs, mangled: mangled)) {
+              OwnedInvocation => emitOwnedFunctionCall(mangled: mangled, args: args, st: owned, position: position),
+              BorrowedInvocation => emitPrefixedCall(pref: pref, name: name, args: args, prefix: prefix, st: owned),
             }
             },
           }
@@ -16606,10 +17255,10 @@ function emitFieldCall(
           produce match ordered {
             None => emitBad(st: viewed),
             Some(args) => {
-              let =promoted = promoteCallArguments(values: args, st: viewed)
-              produce match nativeCallTransfer(position: position, signature: lookupSignature(sigs: sigs, mangled: prefix + "_" + rsIdent(name: name))) {
-              OwnedTailInvocation => emitTailFunctionCall(mangled: prefix + "_" + rsIdent(name: name), args: args, st: promoted),
-              BorrowedInvocation => emitNamedCall(name: name, args: args, prefix: prefix, st: promoted),
+              let =owned = takeCallArguments(values: args, st: viewed)
+              produce match nativeCallTransfer(signature: lookupSignature(sigs: sigs, mangled: prefix + "_" + rsIdent(name: name))) {
+              OwnedInvocation => emitOwnedFunctionCall(mangled: prefix + "_" + rsIdent(name: name), args: args, st: owned, position: position),
+              BorrowedInvocation => emitNamedCall(name: name, args: args, prefix: prefix, st: owned),
             }
             },
           }
@@ -16625,7 +17274,7 @@ function emitFieldCall(
           st: viewed,
         )
         let LlvmER(=fieldSt, fieldVal) = field
-        produce emitApply(fnVal: fieldVal, args: callRegisters(args: args), st: promoteCallArguments(values: callRegisters(args: args), st: fieldSt), position: position)
+        produce emitApply(fnVal: fieldVal, args: callRegisters(args: args), st: takeCallArguments(values: callRegisters(args: args), st: fieldSt), position: position)
       },
   }
 }
@@ -16921,13 +17570,14 @@ function emitRuntime2(rt: String, args: List<String>, st: =EmitSt): =LlvmER {
 function emitFnCall(mangled: String, args: List<String>, st: =EmitSt): =LlvmER {
   let EmitSt(=st1Code, st1Meta) = st
   let t = reservedTemp(meta: st1Meta, offset: 0)
+  let scalar = signatureScalar(sigs: st1Meta.sigs, mangled: mangled)
   let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
   let argStr = joinArgs(args: args, acc: "", first: Yes)
   let =st2 = appendCode(
     st: st1,
     line: "  " + t + " = call %UnoVal @" + mangled + "(" + argStr + ")\n",
   )
-  return LlvmER(st: releaseValues(values: args, st: st2), val: t)
+  return emitScalarView(value: t, scalar: scalar, st: releaseValues(values: args, st: st2))
 }
 
 function joinArgs(args: List<String>, acc: String, first: Pred): String {
@@ -17043,7 +17693,9 @@ function matchScalarArms(arms: List<MatchArm>, result: Bool): Option<ScalarMatch
   }
 }
 
-type =ScalarOutcome = ScalarOutcome(st: =EmitSt, succeeded: String, payload: String)
+/// `failureIr` computes `failure` and runs only on the failing edge, so the
+/// successful path stays straight-line.
+type =ScalarOutcome = ScalarOutcome(st: =EmitSt, succeeded: String, payload: String, failureIr: String, failure: String)
 
 function emitsCheckedArithmetic(op: BinOp): Pred {
   return match op {
@@ -17073,11 +17725,17 @@ function emitCheckedArithmetic(
   )
   let EmitSt(=st0Code, st0Meta) = argSt
   if (st0Meta.fnDone == Yes) {
-    return ScalarOutcome(st: setLocalsWithoutRelease(st: EmitSt(code: st0Code, meta: st0Meta), locals: outerLocals), succeeded: "false", payload: "%zero_val")
+    return ScalarOutcome(st: setLocalsWithoutRelease(st: EmitSt(code: st0Code, meta: st0Meta), locals: outerLocals), succeeded: "false", payload: "%zero_val", failureIr: "", failure: "%zero_val")
   }
   let inputRegisters = callRegisters(args: args)
   let leftVal = match inputRegisters { [value, _] => value, _ => panic("native checked arithmetic arity") }
   let rightVal = match inputRegisters { [_, value] => value, _ => panic("native checked arithmetic arity") }
+  if (valueScalar(value: leftVal) == StaticInt && valueScalar(value: rightVal) == StaticInt) {
+    let ScalarOutcome(=arithmeticSt, succeeded, payload, failureIr, failure) = emitStaticIntArithmetic(
+      op: op, left: leftVal, right: rightVal, needError: needError, st: EmitSt(code: st0Code, meta: st0Meta),
+    )
+    return ScalarOutcome(st: restoreLocals(st: arithmeticSt, locals: outerLocals), succeeded: succeeded, payload: payload, failureIr: failureIr, failure: failure)
+  }
   let id = util.intToString(n: st0Meta.tmp)
   let ltag = reservedTemp(meta: st0Meta, offset: 0)
   let rtag = reservedTemp(meta: st0Meta, offset: 1)
@@ -17151,7 +17809,7 @@ function emitCheckedArithmetic(
       + "  " + slowTag + " = call i64 @uno_arc_wrapper_semantic_tag(%UnoVal " + slowScr + ")\n"
       + "  " + slowIsOk + " = icmp eq i64 " + slowTag + ", 6\n"
       + "  " + slowVal + " = call %UnoVal @uno_arc_wrapper_project(%UnoVal " + slowScr + ")\n"
-      + "  call void @uno_arc_release_fast(%UnoVal " + slowScr + ")\n"
+      + releaseValuesIr(values: [slowScr])
       + "  br label %" + endL + "\n"
       + ovfL + ":\n"
       + (needError ? "  " + ovfVal + " = call %UnoVal @Overflow_get()\n" : "")
@@ -17163,11 +17821,68 @@ function emitCheckedArithmetic(
       + (needError ? ovfVal : "zeroinitializer") + ", %" + ovfL + " ]"
       + (divLike ? ", [ " + (needError ? divZeroVal : "zeroinitializer") + ", %" + divZeroL + " ]" : "") + "\n",
   )
-  return ScalarOutcome(st: restoreLocals(st: st2, locals: outerLocals), succeeded: success, payload: payload)
+  return ScalarOutcome(st: restoreLocals(st: st2, locals: outerLocals), succeeded: success, payload: payload, failureIr: "", failure: payload)
+}
+
+/// Checked arithmetic on operands already proven Int. Overflow and division
+/// by zero keep their exact error values, built only on the failing edge.
+function emitStaticIntArithmetic(op: BinOp, left: String, right: String, needError: Bool, st: =EmitSt): =ScalarOutcome {
+  let EmitSt(=code, meta) = st
+  let leftWord = reservedTemp(meta: meta, offset: 0)
+  let rightWord = reservedTemp(meta: meta, offset: 1)
+  let pair = reservedTemp(meta: meta, offset: 2)
+  let word = reservedTemp(meta: meta, offset: 3)
+  let failed = reservedTemp(meta: meta, offset: 4)
+  let succeeded = reservedTemp(meta: meta, offset: 5)
+  let payload = scalarRegister(scalar: StaticInt, register: reservedTemp(meta: meta, offset: 6))
+  let zero = reservedTemp(meta: meta, offset: 7)
+  let minimum = reservedTemp(meta: meta, offset: 8)
+  let negativeOne = reservedTemp(meta: meta, offset: 9)
+  let overflowed = reservedTemp(meta: meta, offset: 10)
+  let divisor = reservedTemp(meta: meta, offset: 11)
+  let overflowError = reservedTemp(meta: meta, offset: 12)
+  let divisionError = reservedTemp(meta: meta, offset: 13)
+  let error = reservedTemp(meta: meta, offset: 14)
+  let intrinsic = checkedArithIntrinsic(op: op)
+  let operation = match intrinsic {
+    Some(name) => "  " + pair + " = call { i64, i1 } @" + name + "(i64 " + leftWord + ", i64 " + rightWord + ")\n"
+      + "  " + word + " = extractvalue { i64, i1 } " + pair + ", 0\n"
+      + "  " + failed + " = extractvalue { i64, i1 } " + pair + ", 1\n",
+    // Substituting a divisor of 1 keeps the unconditional division defined.
+    None => "  " + zero + " = icmp eq i64 " + rightWord + ", 0\n"
+      + "  " + minimum + " = icmp eq i64 " + leftWord + ", -9223372036854775808\n"
+      + "  " + negativeOne + " = icmp eq i64 " + rightWord + ", -1\n"
+      + "  " + overflowed + " = and i1 " + minimum + ", " + negativeOne + "\n"
+      + "  " + failed + " = or i1 " + zero + ", " + overflowed + "\n"
+      + "  " + divisor + " = select i1 " + failed + ", i64 1, i64 " + rightWord + "\n"
+      + "  " + word + " = " + (op == OpDiv ? "sdiv" : "srem") + " i64 " + leftWord + ", " + divisor + "\n",
+  }
+  let overflowIr = "  " + overflowError + " = call %UnoVal @Overflow_get()\n"
+  let failureIr = match intrinsic {
+    Some(_) => overflowIr,
+    None => overflowIr
+      + "  " + divisionError + " = call %UnoVal @DivisionByZero_get()\n"
+      + "  " + error + " = select i1 " + zero + ", %UnoVal " + divisionError + ", %UnoVal " + overflowError + "\n",
+  }
+  let failure = match intrinsic { Some(_) => overflowError, None => error }
+  return ScalarOutcome(
+    st: appendCode(
+      st: reserveTemps(code: code, meta: meta, count: 15),
+      line: "  " + leftWord + " = extractvalue %UnoVal " + left + ", 1\n"
+        + "  " + rightWord + " = extractvalue %UnoVal " + right + ", 1\n"
+        + operation
+        + "  " + succeeded + " = xor i1 " + failed + ", true\n"
+        + "  " + payload + " = insertvalue %UnoVal { i64 1, i64 0 }, i64 " + word + ", 1\n",
+    ),
+    succeeded: succeeded,
+    payload: payload,
+    failureIr: needError ? failureIr : "",
+    failure: needError ? failure : "zeroinitializer",
+  )
 }
 
 function emitScalarMatch(outcome: =ScalarOutcome, matched: ScalarMatchArms, prefix: String, aliases: List<Alias>, position: ExprPosition): =LlvmER {
-  let ScalarOutcome(=st, success, payload) = outcome
+  let ScalarOutcome(=st, success, payload, failureIr, failure) = outcome
   let EmitSt(=code, meta) = st
   if (meta.fnDone == Yes) {
     return LlvmER(st: EmitSt(code: code, meta: meta), val: "%zero_val")
@@ -17180,7 +17895,7 @@ function emitScalarMatch(outcome: =ScalarOutcome, matched: ScalarMatchArms, pref
   let endL = "scalar.end." + id
   let =reserved = reserveTemps(code: code, meta: meta, count: 1)
   let =allocated = match position {
-    ValuePosition => appendCode(st: reserved, line: "  " + slot + " = alloca %UnoVal\n"),
+    ValuePosition => allocateFrameSlot(slot: slot, storage: "%UnoVal", st: reserved),
     ReturnPosition => reserved,
   }
   let =st2 = appendCode(st: allocated, line: "  br i1 " + success + ", label %" + okL + ", label %" + errL + "\n" + okL + ":\n")
@@ -17208,14 +17923,14 @@ function emitScalarMatch(outcome: =ScalarOutcome, matched: ScalarMatchArms, pref
   } else {
     let =cleaned = restoreLocals(st: okB1, locals: outerLocals)
     produce appendCode(
-      st: cleaned,
-      line: "  store %UnoVal " + okBodyVal + ", ptr " + slot + "\n  br label %" + endL + "\n",
+      st: storeResult(value: okBodyVal, slot: slot, st: cleaned),
+      line: "  br label %" + endL + "\n",
     )
   }
-  let =errStart = appendCode(st: afterOk, line: errL + ":\n")
+  let =errStart = appendCode(st: afterOk, line: errL + ":\n" + failureIr)
   let =errBound = match matched.errBind {
-    Some(name) => bindOwnedLocal(st: errStart, name: Some(rsIdent(name: name)), val: payload),
-    None => releaseValues(values: [payload], st: errStart),
+    Some(name) => bindOwnedLocal(st: errStart, name: Some(rsIdent(name: name)), val: failure),
+    None => releaseValues(values: [failure], st: errStart),
   }
   let =errBody = match matched.errBody {
     EBlock(items: items, span: _) => emitArmBlock(
@@ -17237,25 +17952,22 @@ function emitScalarMatch(outcome: =ScalarOutcome, matched: ScalarMatchArms, pref
   } else {
     let =cleaned = restoreLocals(st: errB1, locals: outerLocals)
     produce appendCode(
-      st: cleaned,
-      line: "  store %UnoVal " + errBodyVal + ", ptr " + slot + "\n  br label %" + endL + "\n",
+      st: storeResult(value: errBodyVal, slot: slot, st: cleaned),
+      line: "  br label %" + endL + "\n",
     )
   }
   return match position {
     ReturnPosition => LlvmER(st: markFnDone(st: afterErr), val: "%zero_val"),
     ValuePosition => {
       let =joined = appendCode(st: clearFnDone(st: afterErr), line: endL + ":\n")
-      let EmitSt(=jCode, jMeta) = joined
-      let out = reservedTemp(meta: jMeta, offset: 0)
-      let =j1 = reserveTemps(code: jCode, meta: jMeta, count: 1)
-      let =j2 = appendCode(st: j1, line: "  " + out + " = load %UnoVal, ptr " + slot + "\n")
+      let LlvmER(=j2, out) = loadResult(slot: slot, st: joined)
       produce LlvmER(st: setLocalsWithoutRelease(st: j2, locals: outerLocals), val: out)
     },
   }
 }
 
 function emitScalarTry(outcome: =ScalarOutcome): =LlvmER {
-  let ScalarOutcome(=st, success, payload) = outcome
+  let ScalarOutcome(=st, success, payload, failureIr, failure) = outcome
   let EmitSt(=code, meta) = st
   if (meta.fnDone == Yes) {
     return LlvmER(st: EmitSt(code: code, meta: meta), val: "%zero_val")
@@ -17268,9 +17980,9 @@ function emitScalarTry(outcome: =ScalarOutcome): =LlvmER {
   // The failure escapes through the Result ABI. Both checked arithmetic
   // errors have immutable static wrappers in that ABI.
   return LlvmER(st: appendCode(st: reserved, line: "  br i1 " + success + ", label %" + okL + ", label %" + errL + "\n"
-    + errL + ":\n"
-    + "  " + boxed + " = call %UnoVal @uno_core_arithmetic_err(%UnoVal " + payload + ")\n"
-    + releaseValuesIr(values: [payload])
+    + errL + ":\n" + failureIr
+    + "  " + boxed + " = call %UnoVal @uno_core_arithmetic_err(%UnoVal " + failure + ")\n"
+    + releaseValuesIr(values: [failure])
     + releaseLocalValuesIr(locals: meta.locals)
     + "  ret %UnoVal " + boxed + "\n" + okL + ":\n"), val: payload)
 }
@@ -17311,13 +18023,13 @@ function emitByteRead(args: List<LabeledValue<Expr>>, needError: Bool, prefix: S
     _ => None,
   }
   let =arguments = match borrowedSlot {
-    Some(slot) => match args {
+    Some(local) => match args {
       [dataArg, atArg] => {
         // A shared local stays alive while evaluating the index and loading
         // the byte. This path needs neither a new retain nor a temporary owner.
         let data = reservedTemp(meta: meta, offset: 0)
         let =reserved = reserveTemps(code: code, meta: meta, count: 1)
-        let =loaded = appendCode(st: reserved, line: "  " + data + " = load %UnoVal, ptr " + slot + "\n")
+        let =loaded = appendCode(st: reserved, line: "  " + data + " = load %UnoVal, ptr " + local.slot + "\n")
         produce emitCallArguments(args: [atArg], prefix: prefix, aliases: aliases, st: loaded,
           acc: [EmittedCallArgument(argument: dataArg, register: data)])
       },
@@ -17328,7 +18040,7 @@ function emitByteRead(args: List<LabeledValue<Expr>>, needError: Bool, prefix: S
   let EmittedCallArguments(=argSt, evaluated) = arguments
   let EmitSt(=argCode, argMeta) = argSt
   if (argMeta.fnDone == Yes) {
-    return ScalarOutcome(st: setLocalsWithoutRelease(st: EmitSt(code: argCode, meta: argMeta), locals: outerLocals), succeeded: "false", payload: "%zero_val")
+    return ScalarOutcome(st: setLocalsWithoutRelease(st: EmitSt(code: argCode, meta: argMeta), locals: outerLocals), succeeded: "false", payload: "%zero_val", failureIr: "", failure: "%zero_val")
   }
   let labels = ["of", "at"]
   let ordered = orderLabeledGo(args: effectiveCallArguments(args: evaluated, proto: labels), proto: labels, acc: [], used: [])
@@ -17347,7 +18059,7 @@ function emitByteRead(args: List<LabeledValue<Expr>>, needError: Bool, prefix: S
   let number = reservedTemp(meta: argMeta, offset: 6)
   let scalar = reservedTemp(meta: argMeta, offset: 7)
   let error = reservedTemp(meta: argMeta, offset: 8)
-  let payload = reservedTemp(meta: argMeta, offset: 9)
+  let payload = scalarRegister(scalar: StaticInt, register: reservedTemp(meta: argMeta, offset: 9))
   let header = reservedTemp(meta: argMeta, offset: 10)
   let lengthPtr = reservedTemp(meta: argMeta, offset: 11)
   let storagePtr = reservedTemp(meta: argMeta, offset: 12)
@@ -17366,11 +18078,15 @@ function emitByteRead(args: List<LabeledValue<Expr>>, needError: Bool, prefix: S
     + "  " + number + " = zext i8 " + byte + " to i64\n"
     + "  " + scalar + " = insertvalue %UnoVal { i64 1, i64 0 }, i64 " + number + ", 1\n"
     + "  br label %" + endL + "\n" + failL + ":\n"
-    + (needError ? "  " + error + " = call %UnoVal @OutOfRange_get()\n" : "")
     + "  br label %" + endL + "\n" + endL + ":\n"
-    + "  " + payload + " = phi %UnoVal [ " + scalar + ", %" + readL + " ], [ "
-    + (needError ? error : "zeroinitializer") + ", %" + failL + " ]\n")
-  return ScalarOutcome(st: restoreLocals(st: emitted, locals: outerLocals), succeeded: valid, payload: payload)
+    + "  " + payload + " = phi %UnoVal [ " + scalar + ", %" + readL + " ], [ { i64 1, i64 0 }, %" + failL + " ]\n")
+  return ScalarOutcome(
+    st: restoreLocals(st: emitted, locals: outerLocals),
+    succeeded: valid,
+    payload: payload,
+    failureIr: needError ? "  " + error + " = call %UnoVal @OutOfRange_get()\n" : "",
+    failure: needError ? error : "zeroinitializer",
+  )
 }
 
 function emitMatch(
@@ -17421,7 +18137,7 @@ function emitMatchGeneral(
   let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
   let id = util.intToString(n: scrutTmp)
   let endL = "match.end." + id
-  let =st2 = appendCode(st: st1, line: "  " + slot + " = alloca %UnoVal\n")
+  let =st2 = allocateFrameSlot(slot: slot, storage: "%UnoVal", st: st1)
   let =owned = bindOwnedLocal(st: st2, name: None, val: scrutVal)
   let =st3 = emitArms(
     arms: arms,
@@ -17440,10 +18156,7 @@ function emitMatchGeneral(
     st: st3,
     line: "  call void @uno_panic_match(%UnoVal " + scrutVal + ")\n  unreachable\n" + endL + ":\n",
   )
-  let EmitSt(=st5Code, st5Meta) = st4
-  let out = reservedTemp(meta: st5Meta, offset: 0)
-  let =st5 = reserveTemps(code: st5Code, meta: st5Meta, count: 1)
-  let =st6 = appendCode(st: st5, line: "  " + out + " = load %UnoVal, ptr " + slot + "\n")
+  let LlvmER(=st6, out) = loadResult(slot: slot, st: st4)
   produce LlvmER(st: restoreLocals(st: st6, locals: outerLocals), val: out)
     },
   }
@@ -17476,10 +18189,7 @@ function emitArms(
             + bodyL + ":\n",
         )
         let =bindInput = if (patternTransfersScr(pat: arm.pattern) == Yes) {
-          produce appendCode(
-            st: st1,
-            line: "  call void @uno_arc_retain_fast(%UnoVal " + scr + ")\n",
-          )
+          produce appendCode(st: st1, line: retainValuesIr(values: [scr]))
         } else {
           produce st1
         }
@@ -17501,8 +18211,7 @@ function emitArms(
             let guardBodyL = "match.guard." + id
             let =branched = appendCode(
               st: stG1,
-              line: "  " + raw + " = call i1 @uno_as_bool(%UnoVal " + guardVal + ")\n"
-                + "  call void @uno_arc_release_fast(%UnoVal " + guardVal + ")\n"
+              line: truthIr(bit: raw, value: guardVal)
                 + "  br i1 " + raw + ", label %" + guardBodyL + ", label %" + guardFailL + "\n"
                 + guardFailL + ":\n",
             )
@@ -17546,9 +18255,8 @@ function emitArms(
         } else {
           let =cleaned = restoreLocals(st: bodySt1, locals: armLocals)
           produce appendCode(
-            st: cleaned,
-            line: "  store %UnoVal " + bodyVal + ", ptr " + slot + "\n"
-              + "  br label %" + endL + "\n"
+            st: storeResult(value: bodyVal, slot: slot, st: cleaned),
+            line: "  br label %" + endL + "\n"
               + nextL + ":\n",
           )
         }
@@ -17647,52 +18355,25 @@ function emitPatCond(pat: Pattern, scr: String, st: =EmitSt): =LlvmCR {
       let strs = st1aMeta.strs
       let id = strId(strs: strs, s: v)
       let blen = string.utf8ByteLength(of: v)
+      let isAscii = blen == string.length(of: v)
       let EmitSt(=st4Code, st4Meta) = st1a
-      let lit = reservedTemp(meta: st4Meta, offset: 0)
+      let lit = isAscii ? llvmStringObject(id: id) : reservedTemp(meta: st4Meta, offset: 0)
       let equal = reservedTemp(meta: st4Meta, offset: 1)
       let t = reservedTemp(meta: st4Meta, offset: 2)
       let =st4 = reserveTemps(code: st4Code, meta: st4Meta, count: 3)
       let =st5 = appendCode(
         st: st4,
-        line: "  " + lit + " = call %UnoVal @uno_v_str(ptr @.str."
-          + util.intToString(n: id) + ", i64 " + util.intToString(n: blen) + ")\n"
+        line: (isAscii ? "" : "  " + lit + " = call %UnoVal @uno_v_str(ptr @.str."
+            + util.intToString(n: id) + ", i64 " + util.intToString(n: blen) + ")\n")
           + "  " + equal + " = call %UnoVal @uno_rt_eq(%UnoVal " + scr
           + ", %UnoVal " + lit + ")\n"
           + "  " + t + " = call i1 @uno_as_bool(%UnoVal " + equal + ")\n"
-          + "  call void @uno_arc_release_fast(%UnoVal " + lit + ")\n"
-          + "  call void @uno_arc_release_fast(%UnoVal " + equal + ")\n",
+          + releaseValuesIr(values: [lit]),
       )
       produce LlvmCR(st: st5, val: t)
     },
     PCtor(name: name, args: _) => panic("unresolved constructor pattern reached native codegen: " + name),
-    PResolvedCtor(resolved: resolved) => {
-      let layout = ast.resolvedConstructorLayout(resolved: resolved)
-      let fields = ast.resolvedConstructorFields(resolved: resolved)
-      let =st1 = internStr(st: st, s: layout.name)
-      let EmitSt(=st1aCode, st1aMeta) = st1
-      let =st1a = EmitSt(code: st1aCode, meta: st1aMeta)
-      let strs = st1aMeta.strs
-      let id = strId(strs: strs, s: layout.name)
-      let arity = match list.length(of: layout.value) {
-        Ok(value) => value,
-        Err(_) => panic("resolved native constructor arity overflow: " + layout.name),
-      }
-      let EmitSt(=st2Code, st2Meta) = st1a
-      let t = reservedTemp(meta: st2Meta, offset: 0)
-      let arityMatches = reservedTemp(meta: st2Meta, offset: 1)
-      let outer = reservedTemp(meta: st2Meta, offset: 2)
-      let =st2 = reserveTemps(code: st2Code, meta: st2Meta, count: 3)
-      let =st3 = appendCode(
-        st: st2,
-        line: "  " + t + " = call i1 @uno_is_tag(%UnoVal " + scr + ", ptr @.str."
-          + util.intToString(n: id) + ")\n"
-          + "  " + arityMatches + " = call i1 @uno_tag_has_arity(%UnoVal " + scr
-          + ", i64 " + util.intToString(n: arity) + ")\n"
-          + "  " + outer + " = and i1 " + t + ", " + arityMatches + "\n",
-      )
-      // Nested pattern conditions (Some(Ok(x))) — optional AND of payload checks.
-      produce emitCtorArgConds(fields: fields, scr: scr, st: st3, acc: outer)
-    },
+    PResolvedCtor(resolved: resolved) => emitConstructorCond(resolved: resolved, scr: scr, st: st),
     PList(items: items, rest: rest) => {
       let n = match list.length(of: items) {
         Ok(v) => v,
@@ -17716,11 +18397,10 @@ function emitPatCond(pat: Pattern, scr: String, st: =EmitSt): =LlvmCR {
         Some(_) => "sge",
       }
       let =st7 = appendCode(
-        st: st6,
+        st: allocateFrameSlot(slot: conditionSlot, storage: "i1", st: st6),
         line: "  " + tag + " = extractvalue %UnoVal " + scr + ", 0\n"
           + "  " + tagKind + " = and i64 " + tag + ", 255\n"
           + "  " + isL + " = icmp eq i64 " + tagKind + ", 14\n"
-          + "  " + conditionSlot + " = alloca i1\n"
           + "  br i1 " + isL + ", label %" + lengthLabel + ", label %" + skipLabel + "\n"
           + skipLabel + ":\n"
           + "  store i1 false, ptr " + conditionSlot + "\n"
@@ -17737,6 +18417,50 @@ function emitPatCond(pat: Pattern, scr: String, st: =EmitSt): =LlvmCR {
       produce emitListItemConds(items: items, scr: scr, st: st7, acc: c, i: 0)
     },
   }
+}
+
+function emitConstructorCond(resolved: ResolvedConstructorPattern, scr: String, st: =EmitSt): =LlvmCR {
+  let layout = ast.resolvedConstructorLayout(resolved: resolved)
+  let fields = ast.resolvedConstructorFields(resolved: resolved)
+  let wrapper = wrapperSemanticTag(name: layout.name)
+  if (wrapper != None || layout.name == "None") {
+    let EmitSt(=coreCode, coreMeta) = st
+    let matches = reservedTemp(meta: coreMeta, offset: 0)
+    let tag = reservedTemp(meta: coreMeta, offset: 1)
+    let =checked = appendCode(
+      st: reserveTemps(code: coreCode, meta: coreMeta, count: 2),
+      line: match wrapper {
+        Some(semantic) => "  " + matches + " = call i1 @uno_is_wrapper_fast(%UnoVal " + scr + ", i64 " + semantic + ")\n",
+        None => "  " + tag + " = extractvalue %UnoVal " + scr + ", 0\n"
+          + "  " + matches + " = icmp eq i64 " + tag + ", 4\n",
+      },
+    )
+    return emitCtorArgConds(fields: fields, constructor: layout.name, scr: scr, st: checked, acc: matches)
+  }
+  let =st1 = internStr(st: st, s: layout.name)
+  let EmitSt(=st1aCode, st1aMeta) = st1
+  let =st1a = EmitSt(code: st1aCode, meta: st1aMeta)
+  let strs = st1aMeta.strs
+  let id = strId(strs: strs, s: layout.name)
+  let arity = match list.length(of: layout.value) {
+    Ok(value) => value,
+    Err(_) => panic("resolved native constructor arity overflow: " + layout.name),
+  }
+  let EmitSt(=st2Code, st2Meta) = st1a
+  let t = reservedTemp(meta: st2Meta, offset: 0)
+  let arityMatches = reservedTemp(meta: st2Meta, offset: 1)
+  let outer = reservedTemp(meta: st2Meta, offset: 2)
+  let =st2 = reserveTemps(code: st2Code, meta: st2Meta, count: 3)
+  let =st3 = appendCode(
+    st: st2,
+    line: "  " + t + " = call i1 @uno_is_tag(%UnoVal " + scr + ", ptr @.str."
+      + util.intToString(n: id) + ")\n"
+      + "  " + arityMatches + " = call i1 @uno_tag_has_arity(%UnoVal " + scr
+      + ", i64 " + util.intToString(n: arity) + ")\n"
+      + "  " + outer + " = and i1 " + t + ", " + arityMatches + "\n",
+  )
+  // Nested pattern conditions (Some(Ok(x))) — optional AND of payload checks.
+  return emitCtorArgConds(fields: fields, constructor: layout.name, scr: scr, st: st3, acc: outer)
 }
 
 /// AND nested list item conditions onto the list shape/length condition.
@@ -17776,9 +18500,8 @@ function emitListItemConds(
         let joinLabel = "pat.list.join." + branchId
         let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 2)
         let =st2 = appendCode(
-          st: st1,
-          line: "  " + conditionSlot + " = alloca i1\n"
-            + "  br i1 " + acc + ", label %" + checkLabel + ", label %" + skipLabel + "\n"
+          st: allocateFrameSlot(slot: conditionSlot, storage: "i1", st: st1),
+          line: "  br i1 " + acc + ", label %" + checkLabel + ", label %" + skipLabel + "\n"
             + skipLabel + ":\n"
             + "  store i1 false, ptr " + conditionSlot + "\n"
             + "  br label %" + joinLabel + "\n"
@@ -17813,6 +18536,7 @@ function emitListItemConds(
 /// AND nested ctor/list/lit conditions onto payload fields of an ADT/REC.
 function emitCtorArgConds(
   fields: List<ConstructorPatternField>,
+  constructor: String,
   scr: String,
   st: =EmitSt,
   acc: String,
@@ -17820,8 +18544,8 @@ function emitCtorArgConds(
   return match fields {
     [] => LlvmCR(st: st, val: acc),
     [field, ...rest] => match field.pattern {
-      PWild => emitCtorArgConds(fields: rest, scr: scr, st: st, acc: acc),
-      PBind(name: _, linear: _) => emitCtorArgConds(fields: rest, scr: scr, st: st, acc: acc),
+      PWild => emitCtorArgConds(fields: rest, constructor: constructor, scr: scr, st: st, acc: acc),
+      PBind(name: _, linear: _) => emitCtorArgConds(fields: rest, constructor: constructor, scr: scr, st: st, acc: acc),
       _ => {
         let EmitSt(=st1Code, st1Meta) = st
         let av = reservedTemp(meta: st1Meta, offset: 0)
@@ -17832,15 +18556,13 @@ function emitCtorArgConds(
         let joinLabel = "pat.ctor.join." + branchId
         let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 2)
         let =st2 = appendCode(
-          st: st1,
-          line: "  " + conditionSlot + " = alloca i1\n"
-            + "  br i1 " + acc + ", label %" + checkLabel + ", label %" + skipLabel + "\n"
+          st: allocateFrameSlot(slot: conditionSlot, storage: "i1", st: st1),
+          line: "  br i1 " + acc + ", label %" + checkLabel + ", label %" + skipLabel + "\n"
             + skipLabel + ":\n"
             + "  store i1 false, ptr " + conditionSlot + "\n"
             + "  br label %" + joinLabel + "\n"
             + checkLabel + ":\n"
-            + "  " + av + " = call %UnoVal @uno_tag_arg(%UnoVal " + scr + ", i64 "
-            + util.intToString(n: field.index) + ")\n",
+            + constructorFieldIr(constructor: constructor, result: av, value: scr, index: field.index),
         )
         let LlvmCR(=conditionSt, conditionVal) = emitPatCond(pat: field.pattern, scr: av, st: st2)
         let EmitSt(=st3Code, st3Meta) = conditionSt
@@ -17856,6 +18578,7 @@ function emitCtorArgConds(
         )
         produce emitCtorArgConds(
           fields: rest,
+          constructor: constructor,
           scr: scr,
           st: st4,
           acc: both,
@@ -17871,7 +18594,7 @@ function emitPatBinds(pat: Pattern, scr: String, st: =EmitSt): =EmitSt {
     PAlias(pattern: pattern, name: name) => {
       let =aliasSt = bindLocal(st: st, name: name, val: scr)
       let =innerSt = if (patternTransfersScr(pat: pattern) == Yes) {
-        produce appendCode(st: aliasSt, line: "  call void @uno_arc_retain_fast(%UnoVal " + scr + ")\n")
+        produce appendCode(st: aliasSt, line: retainValuesIr(values: [scr]))
       } else { produce aliasSt }
       produce emitPatBinds(pat: pattern, scr: scr, st: innerSt)
     },
@@ -17885,7 +18608,12 @@ function emitPatBinds(pat: Pattern, scr: String, st: =EmitSt): =EmitSt {
     PLitBool(value: _) => st,
     PLitVoid => st,
     PCtor(name: name, args: _) => panic("unresolved constructor pattern reached native bindings: " + name),
-    PResolvedCtor(resolved: resolved) => emitCtorBinds(fields: ast.resolvedConstructorFields(resolved: resolved), scr: scr, st: st),
+    PResolvedCtor(resolved: resolved) => emitCtorBinds(
+      fields: ast.resolvedConstructorFields(resolved: resolved),
+      constructor: ast.resolvedConstructorLayout(resolved: resolved).name,
+      scr: scr,
+      st: st,
+    ),
     PList(items: items, rest: rest) => {
       let =st1 = emitListBinds(items: items, scr: scr, st: st, i: 0)
       produce match rest {
@@ -17967,19 +18695,37 @@ function directPatternBinding(pat: Pattern): Option<String> {
   }
 }
 
-function emitCtorBinds(fields: List<ConstructorPatternField>, scr: String, st: =EmitSt): =EmitSt {
+/// Semantic tag of the built-in one-field wrappers, whose names are reserved.
+function wrapperSemanticTag(name: String): Option<String> {
+  return match name {
+    "Some" => Some("5"),
+    "Ok" => Some("6"),
+    "Err" => Some("7"),
+    _ => None,
+  }
+}
+
+/// Read one field of a value whose constructor pattern already matched.
+function constructorFieldIr(constructor: String, result: String, value: String, index: Int): String {
+  return match wrapperSemanticTag(name: constructor) {
+    Some(_) => "  " + result + " = call %UnoVal @uno_wrapper_child_fast(%UnoVal " + value + ")\n",
+    None => "  " + result + " = call %UnoVal @uno_tag_arg(%UnoVal " + value + ", i64 "
+      + util.intToString(n: index) + ")\n",
+  }
+}
+
+function emitCtorBinds(fields: List<ConstructorPatternField>, constructor: String, scr: String, st: =EmitSt): =EmitSt {
   return match fields {
     [] => st,
     [field, ...rest] => if (patternHasBindings(pat: field.pattern) == No) {
-      produce emitCtorBinds(fields: rest, scr: scr, st: st)
+      produce emitCtorBinds(fields: rest, constructor: constructor, scr: scr, st: st)
     } else {
       let EmitSt(=st1Code, st1Meta) = st
       let av = reservedTemp(meta: st1Meta, offset: 0)
       let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
       let =st2 = appendCode(
         st: st1,
-        line: "  " + av + " = call %UnoVal @uno_tag_arg(%UnoVal " + scr + ", i64 "
-          + util.intToString(n: field.index) + ")\n",
+        line: constructorFieldIr(constructor: constructor, result: av, value: scr, index: field.index),
       )
       let =st3 = emitPatBinds(pat: field.pattern, scr: av, st: st2)
       let =st4 = if (patternTransfersScr(pat: field.pattern) == Yes) {
@@ -17989,6 +18735,7 @@ function emitCtorBinds(fields: List<ConstructorPatternField>, scr: String, st: =
       }
       produce emitCtorBinds(
         fields: rest,
+        constructor: constructor,
         scr: scr,
         st: st4,
       )
@@ -18070,7 +18817,7 @@ function parameterRegisters(params: List<Param>, index: Int, reversed: List<Stri
 function retainValuesIr(values: List<String>): String {
   return match values {
     [] => "",
-    [value, ...rest] => if (util.startsWith(s: value, prefix: "{") == Yes || value == "zeroinitializer") {
+    [value, ...rest] => if (needsArc(value: value) == No) {
       produce retainValuesIr(values: rest)
     } else {
       produce "  call void @uno_arc_retain_fast(%UnoVal " + value + ")\n" + retainValuesIr(values: rest)
@@ -18087,28 +18834,31 @@ function borrowedFunctionWrapper(mangled: String, parameters: String, registers:
     + "  ret %UnoVal %result\n}\n\n"
 }
 
-function emitTailFunctionCall(mangled: String, args: List<String>, st: =EmitSt): =LlvmER {
+/// Call a source function through its owning entry. Argument registers move
+/// into the callee, so neither side repeats a retain/release pair and no
+/// release may follow `musttail`.
+function emitOwnedFunctionCall(mangled: String, args: List<String>, st: =EmitSt, position: ExprPosition): =LlvmER {
   let EmitSt(=code, meta) = st
   let result = reservedTemp(meta: meta, offset: 0)
+  let scalar = signatureScalar(sigs: meta.sigs, mangled: mangled)
   let =reserved = reserveTemps(code: code, meta: meta, count: 1)
-  // Argument evaluation produced independent owners before lexical cleanup.
-  // Those registers move into the callee; no release may follow musttail.
-  let =released = releaseLocalsTo(current: meta.locals, keepCount: 0, st: reserved)
-  let =transferred = appendCode(st: released, line: "  " + result
-    + " = musttail call tailcc %UnoVal @" + owningFunctionName(mangled: mangled)
+  let call = "call tailcc %UnoVal @" + owningFunctionName(mangled: mangled)
     + "(" + joinArgs(args: args, acc: "", first: Yes) + ")\n"
-    + "  ret %UnoVal " + result + "\n")
-  return LlvmER(st: markFnDone(st: transferred), val: result)
+  return match position {
+    ValuePosition => emitScalarView(value: result, scalar: scalar, st: appendCode(st: reserved, line: "  " + result + " = " + call)),
+    ReturnPosition => {
+      let =released = releaseLocalsTo(current: meta.locals, keepCount: 0, st: reserved)
+      let =transferred = appendCode(st: released, line: "  " + result + " = musttail " + call + "  ret %UnoVal " + result + "\n")
+      produce LlvmER(st: markFnDone(st: transferred), val: result)
+    },
+  }
 }
 
-function nativeCallTransfer(position: ExprPosition, signature: Option<FnSig>): NativeCallTransfer {
-  return match position {
-    ValuePosition => BorrowedInvocation,
-    ReturnPosition => match signature {
-      Some(FnSig(_, _, OwningSourceCall)) => OwnedTailInvocation,
-      Some(FnSig(_, _, BorrowedCall)) | None => BorrowedInvocation,
-      Some(ModuleValue(mangled)) => panic("module value reached direct native call: " + mangled),
-    },
+function nativeCallTransfer(signature: Option<FnSig>): NativeCallTransfer {
+  return match signature {
+    Some(FnSig(_, _, OwningSourceCall, _)) => OwnedInvocation,
+    Some(FnSig(_, _, BorrowedCall, _)) | None => BorrowedInvocation,
+    Some(ModuleValue(mangled, _)) => panic("module value reached direct native call: " + mangled),
   }
 }
 
@@ -18129,7 +18879,7 @@ function functionArgumentRegisters(remaining: Int, index: Int, reversed: List<St
 function releaseValuesIr(values: List<String>): String {
   return match values {
     [] => "",
-    [value, ...rest] => if (util.startsWith(s: value, prefix: "{") == Yes || value == "zeroinitializer") {
+    [value, ...rest] => if (needsArc(value: value) == No) {
       produce releaseValuesIr(values: rest)
     } else {
       produce "  call void @uno_arc_release_fast(%UnoVal " + value + ")\n" + releaseValuesIr(values: rest)
@@ -18166,14 +18916,29 @@ function emitTailApply(fnVal: String, args: List<String>, st: =EmitSt): =LlvmER 
   return LlvmER(st: markFnDone(st: transferred), val: result)
 }
 
-function promoteCallArguments(values: List<String>, st: =EmitSt): =EmitSt {
-  // Arguments have temporary slot owners during evaluation. Promote registers
-  // for the actual call; C calls retain the slots until return, while an owning
-  // tail edge releases every slot before transferring these register owners.
+/// Move evaluated arguments out of the temporary slots that protected them
+/// while later operands could still leave the function. The registers become
+/// the only owners: an owning callee consumes them, a borrowed call releases
+/// them after it returns.
+function takeCallArguments(values: List<String>, st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-  let =rebuilt = EmitSt(code: code, meta: meta)
-  return if (meta.fnDone == Yes) { produce rebuilt } else {
-    produce appendCode(st: rebuilt, line: retainValuesIr(values: values))
+  let remaining = withoutArgumentOwners(locals: meta.locals, values: values)
+  return setLocalsWithoutRelease(st: EmitSt(code: code, meta: meta), locals: remaining)
+}
+
+function withoutArgumentOwners(locals: List<Local>, values: List<String>): List<Local> {
+  return match locals {
+    [TemporaryOwner(register: register, slot: slot), ...rest] => if (nameInList(name: register, xs: values) == Yes) {
+      produce withoutArgumentOwners(locals: rest, values: values)
+    } else {
+      // A borrowed extern operand keeps its own owner until the call returns.
+      produce list.prepend(
+        item: TemporaryOwner(register: register, slot: slot),
+        onto: withoutArgumentOwners(locals: rest, values: values),
+      )
+    },
+    // Evaluated operands sit above every lexical binding of the caller.
+    [NamedLocal(name: _, binding: _), ..._] | [] => locals,
   }
 }
 
