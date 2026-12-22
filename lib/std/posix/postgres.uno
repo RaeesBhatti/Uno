@@ -4004,8 +4004,8 @@ function driveTlsBatchExchange(
           readOffset: 0,
           state: state,
         ),
-        TlsExchangeEof(=stream) => {
-          let _ = tls.close(stream: stream)
+        TlsExchangeEof(=reactor) => {
+          let _ = net.close(reactor: reactor)
           produce BatchConnectionLost(error: ConnectionClosed)
         },
         TlsExchangeFailed(=reactor, error) => {
