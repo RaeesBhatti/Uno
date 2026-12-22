@@ -66,7 +66,15 @@ import {
   UpgradeResponseRejected,
 } from "uno:websocket_frame"
 import "posix:gzip" as gzip
-import { type GzipLevel, CompressedChunk, CompressFailed, RawDeflate } from "posix:gzip"
+import {
+  type =GzipDecompressor,
+  type GzipLevel,
+  CompressedChunk,
+  CompressFailed,
+  DecompressedChunk,
+  DecompressFailed,
+  RawDeflate,
+} from "posix:gzip"
 import "posix:http_server" as httpServer
 import { type =Server, type ServerError, ActionAccepted, ActionRejected } from "posix:http_server"
 import "posix:net" as net
@@ -574,16 +582,9 @@ function protocolResult<T>(of: Result<T, FrameError>): Result<T, WsError> {
 // ---------------------------------------------------------------------------
 // permessage-deflate payloads (RFC 7692 §7.2)
 
-/// An empty DEFLATE block's header and padding, as one octet.
-let emptyBlockHeader: Bytes = bytes.fromIntList(of: [0])
-
-/// The `00 00 ff ff` that senders strip, then an empty final block so that the
-/// one-shot inflater sees a complete stream.
-let strippedTail: Bytes = bytes.fromIntList(of: [0, 0, 255, 255, 3, 0])
-
 /// Deflate, sync-flush and strip the flush marker. Ending the stream with a
-/// BFINAL block instead (RFC 7692 §7.2.3.4) is legal but loses data: some peers,
-/// Node's built-in client among them, stop inflating after the first one.
+/// BFINAL block instead (RFC 7692 §7.2.3.4) is legal but loses data: some peers
+/// stop inflating after the first one.
 function deflatePayload(payload: Bytes, level: GzipLevel): Result<Bytes, WsError> {
   return match gzip.startCompressFormat(level: level, format: RawDeflate) {
     Err(error) => Err(CompressionFailed(message: error.message)),
@@ -620,54 +621,92 @@ function inflateMessage(
   }
 }
 
-/// Undo either ending. A sync-flushed payload is completed with
-/// `strippedTail`. A peer may instead end with a final block and one empty
-/// block header; the stream is then complete before its last octet, and the
-/// inflater rejects anything after it. A final first block shows that up
-/// front; otherwise the common ending is tried first.
+/// Where an inflater may find that the previous piece completed the stream.
+type StreamPiece =
+  | MustContinue(chunk: Bytes)
+  | MayHaveEnded(chunk: Bytes)
+
+/// Restore the stripped `00 00 ff ff` and inflate in one bounded pass. Senders
+/// usually leave the stream open, so an empty final block (`03 00`) closes it.
+/// RFC 7692 also lets a sender set BFINAL. The stream is then already complete
+/// at one of three points: before a last octet of `00` that opens the stripped
+/// block, at the end of the payload, or after the restored octets. The inflater
+/// rejects input after the end of a stream, so each point starts a new piece;
+/// a stream that ends anywhere else has trailing data and is invalid.
 function inflatePayload(payload: Bytes, maxPayloadBytes: Int): Result<Bytes, FrameError> {
   let length = bytes.length(of: payload)
-  let withoutLast = match length - 1 | Ok(value) => value | Err(_) => 0
-  let complete = bytes.slice(of: payload, from: 0, to: withoutLast)
-  let endsWithBlock = bytes.slice(of: payload, from: withoutLast, to: length) == emptyBlockHeader
-  let firstIsFinal = match bytes.readU8(of: payload, at: 0) {
-    Err(_) => false,
-    Ok(octet) => octet % 2 == Ok(1),
-  }
-  if (endsWithBlock && firstIsFinal) {
-    return inflate(stream: complete, maxPayloadBytes: maxPayloadBytes)
-  }
-  return match inflate(
-    stream: bytes.concat(left: payload, right: strippedTail),
-    maxPayloadBytes: maxPayloadBytes,
+  let lastAt = match length - 1 | Ok(value) => value | Err(_) => 0
+  let last = bytes.slice(of: payload, from: lastAt, to: length)
+  let zero = bytes.fromIntList(of: [0])
+  return match gzip.startDecompressFormat(
+    format: RawDeflate,
+    maximumOutputBytes: maxPayloadBytes,
   ) {
-    Ok(value) => Ok(value),
-    Err(error) => if (endsWithBlock && error.violation == InvalidPayload) {
-      produce inflate(stream: complete, maxPayloadBytes: maxPayloadBytes)
-    } else {
-      produce Err(error)
+    Err(error) => Err(inflateFailure(message: error.message)),
+    Ok(=decompressor) => inflatePieces(
+      decompressor: decompressor,
+      pieces: [
+        MustContinue(chunk: bytes.slice(of: payload, from: 0, to: lastAt)),
+        if (last == zero) {
+          produce MayHaveEnded(chunk: last)
+        } else {
+          produce MustContinue(chunk: last)
+        },
+        MayHaveEnded(chunk: zero),
+        MustContinue(chunk: bytes.fromIntList(of: [0, 255, 255])),
+        MayHaveEnded(chunk: bytes.fromIntList(of: [3])),
+        MustContinue(chunk: zero),
+      ],
+      inflated: [],
+    ),
+  }
+}
+
+/// `inflated` is newest first.
+function inflatePieces(
+  decompressor: =GzipDecompressor,
+  pieces: List<StreamPiece>,
+  inflated: List<Bytes>,
+): Result<Bytes, FrameError> {
+  return match pieces {
+    [] => match gzip.finishDecompress(decompressor: decompressor) {
+      Ok(output) => Ok(bytes.concatAll(
+        chunks: list.reverse(of: list.prepend(item: output, onto: inflated)),
+      )),
+      Err(error) => Err(inflateFailure(message: error.message)),
+    },
+    [piece, ...rest] => match gzip.pushDecompress(
+      decompressor: decompressor,
+      chunk: match piece | MustContinue(chunk) => chunk | MayHaveEnded(chunk) => chunk,
+    ) {
+      DecompressedChunk(=next, output) => inflatePieces(
+        decompressor: next,
+        pieces: rest,
+        inflated: list.prepend(item: output, onto: inflated),
+      ),
+      // `MayHaveEnded` pieces are one octet, so trailing data there means that
+      // the stream was complete before the piece.
+      DecompressFailed(error) => match piece {
+        MayHaveEnded(_) if string.contains(of: error.message, substring: "trailing data") => Ok(
+          bytes.concatAll(chunks: list.reverse(of: inflated)),
+        ),
+        _ => Err(inflateFailure(message: error.message)),
+      },
     },
   }
 }
 
-function inflate(stream: Bytes, maxPayloadBytes: Int): Result<Bytes, FrameError> {
-  return match gzip.decompressWithFormat(
-    bytes: stream,
-    format: RawDeflate,
-    maximumOutputBytes: maxPayloadBytes,
-  ) {
-    Ok(value) => Ok(value),
-    // `posix:gzip` reports its output bound only in the message. The text
-    // selects close code 1009 over 1007; the bound holds either way.
-    Err(error) => Err(FrameError(
-      violation: if (string.contains(of: error.message, substring: "exceeded maximumOutputBytes")) {
-        produce MessageTooBig
-      } else {
-        produce InvalidPayload
-      },
-      message: "WebSocket compressed message: " + error.message,
-    )),
-  }
+/// `posix:gzip` reports its output bound only in the message. The text selects
+/// close code 1009 over 1007; the bound holds either way.
+function inflateFailure(message: String): FrameError {
+  return FrameError(
+    violation: if (string.contains(of: message, substring: "exceeded maximumOutputBytes")) {
+      produce MessageTooBig
+    } else {
+      produce InvalidPayload
+    },
+    message: "WebSocket compressed message: " + message,
+  )
 }
 
 // ---------------------------------------------------------------------------

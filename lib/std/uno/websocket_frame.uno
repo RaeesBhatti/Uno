@@ -912,6 +912,13 @@ export function serverUpgradeResponse(
   if (request.method != Get || request.version != Http11) {
     return Err(InvalidUpgrade(message: "WebSocket upgrade requires an HTTP/1.1 GET"))
   }
+  // Bytes after the head are frames. If an intermediary took them for a request
+  // body instead, the two would disagree about where the request ends.
+  if (bytes.length(of: request.body) > 0
+    || http.getHeader(headers: request.headers, name: "content-length") != None
+    || http.getHeader(headers: request.headers, name: "transfer-encoding") != None) {
+    return Err(InvalidUpgrade(message: "WebSocket upgrade request must not declare a body"))
+  }
   let upgrade = try requiredHeader(headers: request.headers, name: "upgrade")
   let connection = try requiredHeader(headers: request.headers, name: "connection")
   if (findToken(value: upgrade, token: "websocket") == None
@@ -1227,7 +1234,8 @@ export function clientUpgradeRequest(
   let ClientRequest(host, target, headers) = request
   if (host == "" || firstUnsafeOctet(encoded: bytes.fromUtf8(of: host), at: 0) != None
     || firstUnsafeOctet(encoded: bytes.fromUtf8(of: target), at: 0) != None
-    || string.slice(of: target, from: 0, to: 1) != "/") {
+    || string.slice(of: target, from: 0, to: 1) != "/"
+    || string.contains(of: target, substring: "#")) {
     return Err(InvalidUpgrade(message: "WebSocket host or request target is invalid"))
   }
   try rejectHandshakeHeaders(headers: headers, names: [
@@ -1303,17 +1311,25 @@ function readStatus(buffer: Bytes): Result<Int, UpgradeResponseError> {
     None => 0,
     Some(at) => at,
   }
-  let line = match bytes.toUtf8(of: bytes.slice(of: buffer, from: 0, to: lineEnd)) {
+  let line = bytes.slice(of: buffer, from: 0, to: lineEnd)
+  // A bare CR or LF here could hide a header line from this parser that a more
+  // lenient one in between would honor.
+  if (firstControlOctet(encoded: line, at: 0) != None) {
+    return Err(malformed)
+  }
+  // The reason phrase may hold octets that are not UTF-8, so only the version,
+  // the status and the space after it are decoded.
+  let start = match bytes.toUtf8(of: bytes.slice(of: line, from: 0, to: 13)) {
     None => "",
     Some(text) => text,
   }
-  let version = string.slice(of: line, from: 0, to: 9)
-  let separator = string.slice(of: line, from: 12, to: 13)
+  let version = string.slice(of: start, from: 0, to: 9)
+  let separator = string.slice(of: start, from: 12, to: 13)
   if ((version != "HTTP/1.1 " && version != "HTTP/1.0 ")
     || (separator != " " && separator != "")) {
     return Err(malformed)
   }
-  return match int.fromString(of: string.slice(of: line, from: 9, to: 12)) {
+  return match int.fromString(of: string.slice(of: start, from: 9, to: 12)) {
     Err(_) => Err(malformed),
     Ok(101) => if (version == "HTTP/1.1 ") {
       produce Ok(sum(left: lineEnd, right: 2))
@@ -1324,6 +1340,19 @@ function readStatus(buffer: Bytes): Result<Int, UpgradeResponseError> {
       produce Err(UpgradeDeclined(status: status))
     } else {
       produce Err(malformed)
+    },
+  }
+}
+
+/// Offset of the first control octet other than HTAB (RFC 9112 §4 allows HTAB,
+/// SP, visible ASCII and obs-text in a reason phrase).
+function firstControlOctet(encoded: Bytes, at: Int): Option<Int> {
+  return match bytes.readU8(of: encoded, at: at) {
+    Err(_) => None,
+    Ok(octet) => if ((octet < 32 && octet != 9) || octet == 127) {
+      produce Some(at)
+    } else {
+      produce firstControlOctet(encoded: encoded, at: sum(left: at, right: 1))
     },
   }
 }
