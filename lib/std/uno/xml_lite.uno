@@ -1,4 +1,5 @@
-import "uno:int" as int
+import "uno:bytes" as bytes
+import { type Bytes } from "uno:bytes"
 import "uno:list" as list
 import "uno:string" as string
 
@@ -25,50 +26,64 @@ type ParsedString =
 type ParsedAttrs =
   | ParsedAttrs(attributes: List<XmlAttr>, at: Int, selfClosing: Bool)
 
-type ParsedChildren =
-  | ParsedChildren(children: List<XmlNode>, at: Int)
-
 function add(a: Int, b: Int): Int {
   return match a + b | Ok(value) => value | Err(_) => panic("XML input index overflow")
 }
 
-function ch(source: String, at: Int): String {
-  return string.slice(of: source, from: at, to: add(a: at, b: 1))
+let markup = bytes.fromUtf8(of: "<")
+let ampersand = bytes.fromUtf8(of: "&")
+let semicolon = bytes.fromUtf8(of: ";")
+let cdataEnd = bytes.fromUtf8(of: "]]>")
+let bom = string.fromCodePoint(of: 65279)
+let noAttributes: List<XmlAttr> = []
+let noChildren: List<XmlNode> = []
+let noParts: List<String> = []
+
+function ch(source: Bytes, at: Int): Int {
+  return match bytes.readU8(of: source, at) | Ok(value) => value | Err(_) => -1
 }
 
-function prefix(source: String, at: Int, wanted: String): Predicate {
-  return string.slice(of: source, from: at, to: add(a: at, b: string.length(of: wanted))) == wanted ? Yes : No
+// All span boundaries are ASCII delimiters in a UTF-8 source. A decoder may
+// consume a leading BOM, but inside the document it is ordinary text.
+function span(source: Bytes, at: Int, end: Int): String {
+  return utf8(part: bytes.slice(of: source, from: at, to: end))
 }
 
-function space(value: String): Predicate {
-  return value == " " || value == "\t" || value == string.fromCodePoint(of: 13) || value == "\n" ? Yes : No
+function utf8(part: Bytes): String {
+  let value = match bytes.toUtf8(of: part) {
+    Some(text) => text,
+    None => panic("XML UTF-8 boundary invariant"),
+  }
+  return ch(source: part, at: 0) == 239 && string.utf8ByteLength(of: value) < bytes.length(of: part) ? bom + value : value
 }
 
-function skipSpace(source: String, at: Int): Int {
-  return at < string.length(of: source) && space(value: ch(source, at)) == Yes ? skipSpace(source, at: add(a: at, b: 1)) : at
+function prefix(source: Bytes, at: Int, wanted: String): Predicate {
+  let needle = bytes.fromUtf8(of: wanted)
+  return bytes.slice(of: source, from: at, to: add(a: at, b: bytes.length(of: needle))) == needle ? Yes : No
 }
 
-function nameChar(value: String): Predicate {
-  let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:-."
-  return match string.indexOf(of: allowed, needle: value, from: 0) | Some(_) => Yes | None => No
+function skipSpace(source: Bytes, at: Int): Int {
+  return match ch(source, at) {
+    9 | 10 | 13 | 32 => skipSpace(source, at: add(a: at, b: 1)),
+    _ => at,
+  }
 }
 
-function parseName(source: String, at: Int): Result<ParsedString, XmlError> {
-  let end = nameEnd(source, at)
-  let first = ch(source, at)
-  if (end == at || !string.indexOf(
-    of: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_:",
-    needle: first,
-    from: 0,
-  )) {
+function nameStart(value: Int): Predicate {
+  return value >= 65 && value <= 90 || value >= 97 && value <= 122 || value == 95 || value == 58 ? Yes : No
+}
+
+function parseName(source: Bytes, at: Int): Result<Int, XmlError> {
+  if (nameStart(value: ch(source, at)) == No) {
     return Err(XmlError(message: "expected XML name"))
   }
 
-  return Ok(ParsedString(value: string.slice(of: source, from: at, to: end), at: end))
+  return Ok(nameEnd(source, at: add(a: at, b: 1)))
 }
 
-function nameEnd(source: String, at: Int): Int {
-  return at < string.length(of: source) && nameChar(value: ch(source, at)) == Yes ? nameEnd(source, at: add(a: at, b: 1)) : at
+function nameEnd(source: Bytes, at: Int): Int {
+  let value = ch(source, at)
+  return nameStart(value) == Yes || value >= 48 && value <= 57 || value == 45 || value == 46 ? nameEnd(source, at: add(a: at, b: 1)) : at
 }
 
 function entity(raw: String): Result<String, XmlError> {
@@ -78,41 +93,43 @@ function entity(raw: String): Result<String, XmlError> {
     "amp" => Ok("&"),
     "quot" => Ok("\""),
     "apos" => Ok("'"),
-    _ => match prefix(source: raw, at: 0, wanted: "#x") {
-      Yes => codePoint(number: string.slice(of: raw, from: 2, to: string.length(of: raw)), base: 16),
-      No => match prefix(source: raw, at: 0, wanted: "#X") {
-        Yes => codePoint(number: string.slice(of: raw, from: 2, to: string.length(of: raw)), base: 16),
-        No => match prefix(source: raw, at: 0, wanted: "#") {
-          Yes => codePoint(number: string.slice(of: raw, from: 1, to: string.length(of: raw)), base: 10),
-          No => Err(XmlError(message: "unknown XML entity")),
-        },
-      },
+    _ => {
+      let number = bytes.fromUtf8(of: raw)
+      if (ch(source: number, at: 0) != 35) {
+        produce Err(XmlError(message: "unknown XML entity"))
+      }
+      let radix = ch(source: number, at: 1)
+      produce radix == 120 || radix == 88 ? codePoint(number, at: 2, base: 16) : codePoint(number, at: 1, base: 10)
     },
   }
 }
 
-function codePoint(number: String, base: Int): Result<String, XmlError> {
-  if (number == "") {
+function codePoint(number: Bytes, at: Int, base: Int): Result<String, XmlError> {
+  if (at == bytes.length(of: number)) {
     return Err(XmlError(message: "empty numeric XML entity"))
   }
 
-  let value = try readNumber(source: number, at: 0, base, acc: 0)
-  if (value == 0 || value > 1114111 || value >= 55296 && value <= 57343 || value < 32 && value != 9 && value != 10 && value != 13) {
+  let value = try readNumber(source: number, at, base, acc: 0)
+  if (value == 65534 || value == 65535 || value > 1114111 || value >= 55296 && value <= 57343 || value < 32 && value != 9 && value != 10 && value != 13) {
     return Err(XmlError(message: "invalid XML code point"))
   }
 
   return Ok(string.fromCodePoint(of: value))
 }
 
-function readNumber(source: String, at: Int, base: Int, acc: Int): Result<Int, XmlError> {
-  if (at == string.length(of: source)) {
+function readNumber(source: Bytes, at: Int, base: Int, acc: Int): Result<Int, XmlError> {
+  if (at == bytes.length(of: source)) {
     return Ok(acc)
   }
 
-  let digit = try match string.indexOf(of: "0123456789abcdef", needle: string.toLowerCase(of: ch(source, at)), from: 0) {
-    Some(value) => Ok(value),
-    None => Err(XmlError(message: "invalid numeric XML entity")),
-  }
+  let octet = ch(source, at)
+  let digit = if (octet >= 48 && octet <= 57) {
+    produce add(a: octet, b: -48)
+  } else if (octet >= 65 && octet <= 70) {
+    produce add(a: octet, b: -55)
+  } else if (octet >= 97 && octet <= 102) {
+    produce add(a: octet, b: -87)
+  } else { produce 16 }
   if (digit >= base || acc > 1114111) {
     return Err(XmlError(message: "invalid numeric XML entity"))
   }
@@ -129,46 +146,52 @@ function readNumber(source: String, at: Int, base: Int, acc: Int): Result<Int, X
   return readNumber(source, at: add(a: at, b: 1), base, acc: next)
 }
 
-function decode(source: String, at: Int, accumulated: String): Result<String, XmlError> {
-  if (at == string.length(of: source)) {
-    return Ok(accumulated)
+function decode(source: Bytes, at: Int, reversed: List<String>): Result<String, XmlError> {
+  return match bytes.indexOf(in: source, needle: ampersand, from: at) {
+    None => {
+      if (at == 0) {
+        produce Ok(utf8(part: source))
+      }
+      let last = span(source, at, end: bytes.length(of: source))
+      produce Ok(string.join(items: list.reverse(of: list.prepend(item: last, onto: reversed)), separator: ""))
+    },
+    Some(start) => {
+      let after = add(a: start, b: 1)
+      let stop = try match bytes.indexOf(in: source, needle: semicolon, from: after) {
+        Some(value) => Ok(value),
+        None => Err(XmlError(message: "unterminated XML entity")),
+      }
+      let value = try entity(raw: span(source, at: after, end: stop))
+      let parts = list.prepend(item: span(source, at, end: start), onto: reversed)
+      produce decode(source, at: add(a: stop, b: 1), reversed: list.prepend(item: value, onto: parts))
+    },
   }
-
-  if (ch(source, at) == "&") {
-    let stop = try match string.indexOf(of: source, needle: ";", from: add(a: at, b: 1)) {
-      Some(value) => Ok(value),
-      None => Err(XmlError(message: "unterminated XML entity")),
-    }
-    let value = try entity(raw: string.slice(of: source, from: add(a: at, b: 1), to: stop))
-
-    return decode(source, at: add(a: stop, b: 1), accumulated: accumulated + value)
-  }
-
-  if (ch(source, at) == "<") {
-    return Err(XmlError(message: "unexpected XML markup"))
-  }
-
-  return decode(source, at: add(a: at, b: 1), accumulated: accumulated + ch(source, at))
 }
 
-function quoted(source: String, at: Int): Result<ParsedString, XmlError> {
+function quoted(source: Bytes, at: Int): Result<ParsedString, XmlError> {
   let quote = ch(source, at)
-  if (quote != "\"" && quote != "'") {
+  if (quote != 34 && quote != 39) {
     return Err(XmlError(message: "XML attribute value must be quoted"))
   }
 
-  let end = try match string.indexOf(of: source, needle: quote, from: add(a: at, b: 1)) {
+  let start = add(a: at, b: 1)
+  let end = try match bytes.indexOf(in: source, needle: bytes.slice(of: source, from: at, to: start), from: start) {
     Some(value) => Ok(value),
     None => Err(XmlError(message: "unterminated XML attribute")),
   }
-  let value = try decode(source: string.slice(of: source, from: add(a: at, b: 1), to: end), at: 0, accumulated: "")
+  let raw = bytes.slice(of: source, from: start, to: end)
+  if (bytes.indexOf(in: raw, needle: markup, from: 0)) {
+    return Err(XmlError(message: "unexpected XML markup"))
+  }
+  let value = try decode(source: raw, at: 0, reversed: noParts)
 
   return Ok(ParsedString(value, at: add(a: end, b: 1)))
 }
 
-function attrs(source: String, at: Int, reversed: List<XmlAttr>): Result<ParsedAttrs, XmlError> {
+function attrs(source: Bytes, at: Int, reversed: List<XmlAttr>): Result<ParsedAttrs, XmlError> {
   let position = skipSpace(source, at)
-  if (prefix(source, at: position, wanted: "/>") == Yes) {
+  let delimiter = ch(source, at: position)
+  if (delimiter == 47 && ch(source, at: add(a: position, b: 1)) == 62) {
     return Ok(
       ParsedAttrs(
         attributes: list.reverse(of: reversed),
@@ -178,7 +201,7 @@ function attrs(source: String, at: Int, reversed: List<XmlAttr>): Result<ParsedA
     )
   }
 
-  if (prefix(source, at: position, wanted: ">") == Yes) {
+  if (delimiter == 62) {
     return Ok(
       ParsedAttrs(
         attributes: list.reverse(of: reversed),
@@ -188,17 +211,18 @@ function attrs(source: String, at: Int, reversed: List<XmlAttr>): Result<ParsedA
     )
   }
 
-  if (position == at || position >= string.length(of: source)) {
+  if (position == at || position >= bytes.length(of: source)) {
     return Err(XmlError(message: "invalid XML start tag"))
   }
 
-  let name = try parseName(source, at: position)
-  if (findAttr(attributes: reversed, name: name.value)) {
+  let end = try parseName(source, at: position)
+  let name = span(source, at: position, end)
+  if (findAttr(attributes: reversed, name)) {
     return Err(XmlError(message: "duplicate XML attribute"))
   }
 
-  let equal = skipSpace(source, at: name.at)
-  if (ch(source, at: equal) != "=") {
+  let equal = skipSpace(source, at: end)
+  if (ch(source, at: equal) != 61) {
     return Err(XmlError(message: "XML attribute is missing ="))
   }
 
@@ -206,7 +230,7 @@ function attrs(source: String, at: Int, reversed: List<XmlAttr>): Result<ParsedA
   return attrs(
     source,
     at: value.at,
-    reversed: list.prepend(item: XmlAttr(name: name.value, value: value.value), onto: reversed),
+    reversed: list.prepend(item: XmlAttr(name, value: value.value), onto: reversed),
   )
 }
 
@@ -217,131 +241,131 @@ function findAttr(attributes: List<XmlAttr>, name: String): Option<XmlAttr> {
   }
 }
 
-function skipComment(source: String, at: Int): Result<Int, XmlError> {
-  let end = try match string.indexOf(of: source, needle: "-->", from: add(a: at, b: 4)) {
+function skipComment(source: Bytes, at: Int): Result<Int, XmlError> {
+  let end = try match bytes.indexOf(in: source, needle: bytes.fromUtf8(of: "--"), from: add(a: at, b: 4)) {
     Some(value) => Ok(value),
     None => Err(XmlError(message: "unterminated XML comment")),
+  }
+  if (ch(source, at: add(a: end, b: 2)) != 62) {
+    return Err(XmlError(message: "invalid -- in XML comment"))
   }
   return Ok(add(a: end, b: 3))
 }
 
-function children(source: String, at: Int, parent: String, depth: Int, reversed: List<XmlNode>): Result<ParsedChildren, XmlError> {
-  if (at >= string.length(of: source)) {
-    return Err(XmlError(message: "unclosed XML element"))
+function characterData(raw: Bytes): Result<String, XmlError> {
+  let value = utf8(part: raw)
+  if (string.contains(of: value, substring: "]]>")) {
+    return Err(XmlError(message: "unexpected ]]> in XML text"))
   }
+  return string.contains(of: value, substring: "&") ? decode(source: raw, at: 0, reversed: noParts) : Ok(value)
+}
 
-  if (prefix(source, at, wanted: "</") == Yes) {
-    let closing = try parseName(source, at: add(a: at, b: 2))
-    let end = skipSpace(source, at: closing.at)
-    if (closing.value != parent || !(prefix(source, at: end, wanted: ">") == Yes)) {
+function children(source: Bytes, at: Int, parent: String, attributes: List<XmlAttr>, depth: Int, nodes: List<XmlNode>): Result<Parsed, XmlError> {
+  let tag = try match bytes.indexOf(in: source, needle: markup, from: at) {
+    Some(value) => Ok(value),
+    None => Err(XmlError(message: "unclosed XML element")),
+  }
+  let beforeTag = if (tag == at) {
+    produce nodes
+  } else {
+    let text = try characterData(raw: bytes.slice(of: source, from: at, to: tag))
+    produce list.append(item: XmlText(text), onto: nodes)
+  }
+  let nextByte = ch(source, at: add(a: tag, b: 1))
+  if (nextByte == 47) {
+    let start = add(a: tag, b: 2)
+    let afterName = add(a: start, b: string.length(of: parent))
+    let end = skipSpace(source, at: afterName)
+    if (ch(source, at: end) != 62 || prefix(source, at: start, wanted: parent) == No) {
       return Err(XmlError(message: "mismatched XML closing tag"))
     }
 
-    return Ok(ParsedChildren(children: list.reverse(of: reversed), at: add(a: end, b: 1)))
+    return Ok(Parsed(node: XmlElement(name: parent, attributes, children: beforeTag), at: add(a: end, b: 1)))
   }
 
-  if (prefix(source, at, wanted: "<!--") == Yes) {
-    let next = try skipComment(source, at)
-    return children(source, at: next, parent, depth, reversed)
+  if (nextByte == 33 && prefix(source, at: tag, wanted: "<!--") == Yes) {
+    let next = try skipComment(source, at: tag)
+    return children(source, at: next, parent, attributes, depth, nodes: beforeTag)
   }
 
-  if (prefix(source, at, wanted: "<![CDATA[") == Yes) {
-    let end = try match string.indexOf(of: source, needle: "]]>", from: add(a: at, b: 9)) {
+  if (nextByte == 33 && prefix(source, at: tag, wanted: "<![CDATA[") == Yes) {
+    let end = try match bytes.indexOf(in: source, needle: cdataEnd, from: add(a: tag, b: 9)) {
       Some(value) => Ok(value),
       None => Err(XmlError(message: "unterminated CDATA")),
     }
-    let value = string.slice(of: source, from: add(a: at, b: 9), to: end)
+    let value = span(source, at: add(a: tag, b: 9), end)
 
     return children(
       source,
       at: add(a: end, b: 3),
       parent,
+      attributes,
       depth,
-      reversed: list.prepend(item: XmlText(value), onto: reversed),
+      nodes: list.append(item: XmlText(value), onto: beforeTag),
     )
   }
 
-  if (prefix(source, at, wanted: "<") == Yes) {
-    let element = try parseElement(source, at, depth: add(a: depth, b: 1))
-    return children(
-      source,
-      at: element.at,
-      parent,
-      depth,
-      reversed: list.prepend(item: element.node, onto: reversed),
-    )
-  }
-
-  let end = try match string.indexOf(of: source, needle: "<", from: at) {
-    Some(value) => Ok(value),
-    None => Err(XmlError(message: "unclosed XML element")),
-  }
-  let text = try decode(source: string.slice(of: source, from: at, to: end), at: 0, accumulated: "")
-
+  let element = try parseElement(source, at: tag, depth: add(a: depth, b: 1))
   return children(
     source,
-    at: end,
+    at: element.at,
     parent,
+    attributes,
     depth,
-    reversed: list.prepend(item: XmlText(text), onto: reversed),
+    nodes: list.append(item: element.node, onto: beforeTag),
   )
 }
 
-function parseElement(source: String, at: Int, depth: Int): Result<Parsed, XmlError> {
+function parseElement(source: Bytes, at: Int, depth: Int): Result<Parsed, XmlError> {
   if (depth > 128) {
     return Err(XmlError(message: "XML nesting exceeds 128 levels"))
   }
 
-  if (!(prefix(source, at, wanted: "<") == Yes)) {
-    return Err(XmlError(message: "expected XML element"))
+  let start = add(a: at, b: 1)
+  let end = try parseName(source, at: start)
+  let name = span(source, at: start, end)
+  if (ch(source, at: end) == 62) {
+    return children(source, at: add(a: end, b: 1), parent: name, attributes: noAttributes, depth, nodes: noChildren)
   }
-
-  let name = try parseName(source, at: add(a: at, b: 1))
-  let attributes = try attrs(source, at: name.at, reversed: [])
+  let attributes = try attrs(source, at: end, reversed: noAttributes)
   if (attributes.selfClosing) {
     return Ok(
       Parsed(
-        node: XmlElement(name: name.value, attributes: attributes.attributes, children: []),
+        node: XmlElement(name, attributes: attributes.attributes, children: noChildren),
         at: attributes.at,
       ),
     )
   }
 
-  let contents = try children(source, at: attributes.at, parent: name.value, depth, reversed: [])
-  return Ok(
-    Parsed(
-      node: XmlElement(name: name.value, attributes: attributes.attributes, children: contents.children),
-      at: contents.at,
-    ),
-  )
+  return children(source, at: attributes.at, parent: name, attributes: attributes.attributes, depth, nodes: noChildren)
 }
 
 export function parse(source: String): Result<XmlNode, XmlError> {
-  let beginning = skipSpace(source, at: 0)
-  if (prefix(source, at: beginning, wanted: "<?xml") == Yes && !string.indexOf(of: source, needle: "?>", from: beginning)) {
-    return Err(XmlError(message: "unterminated XML declaration"))
-  }
-
-  let afterDeclaration = if (prefix(source, at: beginning, wanted: "<?xml") == Yes) {
-    let end = match string.indexOf(of: source, needle: "?>", from: beginning) {
-      Some(value) => value,
-      None => panic("XML declaration was validated"),
+  let input = bytes.fromUtf8(of: source)
+  let beginning = prefix(source: input, at: 0, wanted: bom) == Yes ? 3 : 0
+  let afterDeclaration = if (prefix(source: input, at: beginning, wanted: "<?xml") == Yes) {
+    let end = try match bytes.indexOf(in: input, needle: bytes.fromUtf8(of: "?>"), from: beginning) {
+      Some(value) => Ok(value),
+      None => Err(XmlError(message: "unterminated XML declaration")),
     }
-    produce skipSpace(source, at: add(a: end, b: 2))
+    produce add(a: end, b: 2)
   } else {
     produce beginning
   }
-  let start = try skipLeadingComments(source, at: afterDeclaration)
-  let root = try parseElement(source, at: start, depth: 1)
-  let after = try skipLeadingComments(source, at: skipSpace(source, at: root.at))
-  if (after != string.length(of: source)) {
+  let start = try skipLeadingComments(source: input, at: skipSpace(source: input, at: afterDeclaration))
+  if (ch(source: input, at: start) != 60) {
+    return Err(XmlError(message: "expected XML element"))
+  }
+  let root = try parseElement(source: input, at: start, depth: 1)
+  let after = try skipLeadingComments(source: input, at: skipSpace(source: input, at: root.at))
+  if (after != bytes.length(of: input)) {
     return Err(XmlError(message: "trailing XML content"))
   }
 
   return Ok(root.node)
 }
 
-function skipLeadingComments(source: String, at: Int): Result<Int, XmlError> {
+function skipLeadingComments(source: Bytes, at: Int): Result<Int, XmlError> {
   if (prefix(source, at, wanted: "<!--") == Yes) {
     let next = try skipComment(source, at)
     return skipLeadingComments(source, at: skipSpace(source, at: next))
@@ -375,20 +399,24 @@ export function childText(of: XmlNode, tag: String): Option<String> {
   return match childrenByTag(of, tag) {
     [] => None,
     [first, ..._] => match first {
-      XmlElement(_, _, children) => Some(textContent(nodes: children, accumulated: "")),
+      XmlElement(_, _, children) => Some(textContent(nodes: children, reversed: [])),
       XmlText(_) => None,
     },
   }
 }
 
-function textContent(nodes: List<XmlNode>, accumulated: String): String {
+function textContent(nodes: List<XmlNode>, reversed: List<String>): String {
   return match nodes {
-    [] => accumulated,
+    [] => string.join(items: list.reverse(of: reversed), separator: ""),
     [first, ...rest] => match first {
-      XmlText(value) => textContent(nodes: rest, accumulated: accumulated + value),
+      XmlText(value) => textContent(nodes: rest, reversed: list.prepend(item: value, onto: reversed)),
       XmlElement(_, _, nested) => textContent(
-        nodes: rest,
-        accumulated: accumulated + textContent(nodes: nested, accumulated: ""),
+        nodes: list.fold(
+          over: list.reverse(of: nested),
+          from: rest,
+          with: (accumulated: List<XmlNode>, item: XmlNode) => list.prepend(item, onto: accumulated),
+        ),
+        reversed,
       ),
     },
   }

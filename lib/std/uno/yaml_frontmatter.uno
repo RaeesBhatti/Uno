@@ -1,3 +1,5 @@
+import "uno:bytes" as bytes
+import { type Bytes } from "uno:bytes"
 import "uno:dict" as dict
 import { type Dict } from "uno:dict"
 import "uno:int" as int
@@ -51,15 +53,80 @@ function trimLine(line: String): String {
 }
 
 function indent(line: String): Prefix {
-  return indentAt(line, at: 0)
+  let count = indentAt(line: bytes.fromUtf8(of: line), at: 0)
+  return Prefix(indent: count, content: tail(text: line, count))
 }
 
-function indentAt(line: String, at: Int): Prefix {
-  if (at < string.length(of: line) && string.slice(of: line, from: at, to: add(a: at, b: 1)) == " ") {
-    return indentAt(line, at: add(a: at, b: 1))
-  }
+function byteAt(source: Bytes, at: Int): Int {
+  return match bytes.readU8(of: source, at) | Ok(value) => value | Err(_) => -1
+}
 
-  return Prefix(indent: at, content: tail(text: line, count: at))
+function indentAt(line: Bytes, at: Int): Int {
+  return byteAt(source: line, at) == 32 ? indentAt(line, at: add(a: at, b: 1)) : at
+}
+
+function span(source: Bytes, start: Int, end: Int): String {
+  return match bytes.toUtf8(of: bytes.slice(of: source, from: start, to: end)) {
+    Some(text) => string.trim(of: text),
+    None => panic("YAML UTF-8 boundary invariant"),
+  }
+}
+
+function quotedEnd(source: Bytes, at: Int, quote: Int): Result<Int, YamlError> {
+  let character = byteAt(source, at)
+  if (character < 0) {
+    return Err(YamlError(message: "unterminated quoted YAML scalar"))
+  }
+  let next = add(a: at, b: 1)
+  if (quote == 34 && character == 92 || quote == 39 && character == 39 && byteAt(source, at: next) == 39) {
+    return quotedEnd(source, at: add(a: next, b: 1), quote)
+  }
+  return character == quote ? Ok(next) : quotedEnd(source, at: next, quote)
+}
+
+type Field = MappingKey | InlineValue | FlowItem
+
+// Quotes are syntax only at the start of a scalar. Skip a whole quoted
+// scalar so escaped delimiters and doubled single quotes stay inside it.
+function fieldEnd(source: Bytes, at: Int, field: Field, nesting: Int, initial: Bool): Result<Int, YamlError> {
+  let character = byteAt(source, at)
+  if (character < 0) {
+    return Ok(at)
+  }
+  let next = add(a: at, b: 1)
+  if (initial && (character == 34 || character == 39)) {
+    let end = try quotedEnd(source, at: next, quote: character)
+    return fieldEnd(source, at: end, field, nesting, initial: false)
+  }
+  if (character == 35 && nesting == 0) {
+    let previous = byteAt(source, at: sub(a: at, b: 1))
+    if (at == 0 || previous == 32 || previous == 9) {
+      return Ok(field == MappingKey ? bytes.length(of: source) : at)
+    }
+  }
+  if (field == MappingKey && character == 58 && nesting == 0) {
+    let after = byteAt(source, at: next)
+    if (after == 32 || after == 9 || after < 0) {
+      return Ok(at)
+    }
+  }
+  if (character == 44 && nesting == 0 && field == FlowItem) {
+    return Ok(at)
+  }
+  if (character == 91 && initial) {
+    return fieldEnd(source, at: next, field, nesting: add(a: nesting, b: 1), initial: true)
+  }
+  if (character == 93 && nesting > 0) {
+    return fieldEnd(source, at: next, field, nesting: sub(a: nesting, b: 1), initial: false)
+  }
+  let start = initial && (character == 32 || character == 9) || nesting > 0 && character == 44
+  return fieldEnd(source, at: next, field, nesting, initial: start)
+}
+
+function inlineValue(text: String): Result<String, YamlError> {
+  let source = bytes.fromUtf8(of: text)
+  let end = try fieldEnd(source, at: 0, field: InlineValue, nesting: 0, initial: true)
+  return Ok(span(source, start: 0, end))
 }
 
 function meaningful(lines: List<String>): List<String> {
@@ -167,17 +234,18 @@ function parseMapping(lines: List<String>, expected: Int, depth: Int, values: Di
         produce Err(YamlError(message: "unexpected YAML indentation or sequence"))
       }
 
-      let colon = try match string.indexOf(of: current.content, needle: ":", from: 0) {
-        Some(position) => Ok(position),
-        None => Err(YamlError(message: "YAML mapping entry needs a colon")),
+      let source = bytes.fromUtf8(of: current.content)
+      let colon = try fieldEnd(source, at: 0, field: MappingKey, nesting: 0, initial: true)
+      if (colon == bytes.length(of: source)) {
+        produce Err(YamlError(message: "YAML mapping entry needs a colon"))
       }
-      let key = string.trim(of: head(text: current.content, count: colon))
+      let key = try unquote(value: span(source, start: 0, end: colon))
       if (key == "" || dict.get(dict: values, key)) {
         produce Err(YamlError(message: "empty or duplicate YAML mapping key"))
       }
 
-      let inline = string.trim(of: tail(text: current.content, count: add(a: colon, b: 1)))
-      let entry = try parseEntry(value: inline, following: rest, parentIndent: expected, depth)
+      let inline = try inlineValue(text: span(source, start: add(a: colon, b: 1), end: bytes.length(of: source)))
+      let entry = try parseEntry(value: inline, following: rest, parentIndent: expected, depth, indentless: true)
 
       produce parseMapping(
         lines: entry.rest,
@@ -194,7 +262,7 @@ function parseSequence(lines: List<String>, expected: Int, depth: Int, reversed:
     [] => Ok(Parsed(value: YamlList(list.reverse(of: reversed)), rest: [])),
     [line, ...rest] => {
       let current = indent(line)
-      if (current.indent < expected) {
+      if (current.indent < expected || current.indent == expected && head(text: current.content, count: 2) != "- ") {
         produce Ok(
           Parsed(
             value: YamlList(list.reverse(of: reversed)),
@@ -207,24 +275,19 @@ function parseSequence(lines: List<String>, expected: Int, depth: Int, reversed:
         produce Err(YamlError(message: "invalid YAML sequence item indentation"))
       }
 
-      let inline = string.trim(of: tail(text: current.content, count: 2))
-      let mapping = inline == "" ? false : (match string.indexOf(of: inline, needle: ": ", from: 0) {
-        Some(_) => true,
-        None => string.slice(
-          of: inline,
-          from: sub(a: string.length(of: inline), b: 1),
-          to: string.length(of: inline),
-        ) == ":",
-      })
-      let entry = if (inline != "" && mapping && head(text: inline, count: 1) != "\"" && head(text: inline, count: 1) != "'") {
+      let text = string.trim(of: tail(text: current.content, count: 2))
+      let source = bytes.fromUtf8(of: text)
+      let colon = try fieldEnd(source, at: 0, field: MappingKey, nesting: 0, initial: true)
+      let entry = if (colon < bytes.length(of: source)) {
         let nextIndent = add(a: expected, b: 2)
         produce try parseBlock(
-          lines: list.prepend(item: spaces(count: nextIndent, accumulated: "") + inline, onto: rest),
+          lines: list.prepend(item: spaces(count: nextIndent, accumulated: "") + text, onto: rest),
           expected: nextIndent,
           depth: add(a: depth, b: 1),
         )
       } else {
-        produce try parseEntry(value: inline, following: rest, parentIndent: expected, depth)
+        let inline = try inlineValue(text)
+        produce try parseEntry(value: inline, following: rest, parentIndent: expected, depth, indentless: false)
       }
 
       produce parseSequence(
@@ -241,9 +304,9 @@ function spaces(count: Int, accumulated: String): String {
   return count == 0 ? accumulated : spaces(count: sub(a: count, b: 1), accumulated: accumulated + " ")
 }
 
-function parseEntry(value: String, following: List<String>, parentIndent: Int, depth: Int): Result<Parsed, YamlError> {
+function parseEntry(value: String, following: List<String>, parentIndent: Int, depth: Int, indentless: Bool): Result<Parsed, YamlError> {
   if (value == "|" || value == ">" || value == "|-" || value == ">-") {
-    let block = collectBlock(lines: following, parentIndent, style: value, contentIndent: -1, accumulated: "")
+    let block = try collectBlock(lines: following, parentIndent, style: value, contentIndent: -1, accumulated: "", blanks: "")
     return Ok(Parsed(value: YamlString(block.value), rest: block.rest))
   }
 
@@ -252,7 +315,8 @@ function parseEntry(value: String, following: List<String>, parentIndent: Int, d
       [] => Ok(Parsed(value: YamlNull, rest: following)),
       [line, ..._] => {
         let next = indent(line)
-        if (next.indent <= parentIndent) {
+        let sequence = indentless && next.indent == parentIndent && head(text: next.content, count: 2) == "- "
+        if (next.indent <= parentIndent && !sequence) {
           produce Ok(Parsed(value: YamlNull, rest: following))
         }
 
@@ -261,53 +325,57 @@ function parseEntry(value: String, following: List<String>, parentIndent: Int, d
     }
   }
 
-  let scalar = try parseScalar(value)
+  let scalar = try parseScalar(value, depth)
   return Ok(Parsed(value: scalar, rest: following))
 }
 
-function collectBlock(lines: List<String>, parentIndent: Int, style: String, contentIndent: Int, accumulated: String): Block {
+function collectBlock(lines: List<String>, parentIndent: Int, style: String, contentIndent: Int, accumulated: String, blanks: String): Result<Block, YamlError> {
   return match lines {
-    [] => Block(value: finishBlock(value: accumulated, style), rest: []),
+    [] => Ok(Block(value: finishBlock(value: accumulated, style), rest: [])),
     [line, ...rest] => {
+      if (string.trim(of: line) == "") {
+        produce collectBlock(lines: rest, parentIndent, style, contentIndent, accumulated, blanks: blanks + "\n")
+      }
       let current = indent(line)
-      if (current.indent <= parentIndent && string.trim(of: line) != "") {
-        produce Block(value: finishBlock(value: accumulated, style), rest: lines)
+      if (current.indent <= parentIndent) {
+        produce Ok(Block(value: finishBlock(value: accumulated, style), rest: lines))
       }
-
-      let baseIndent = contentIndent < 0 && string.trim(of: line) != "" ? current.indent : contentIndent
-      let next = if (string.trim(of: line) == "") {
-        produce accumulated + "\n"
+      if (current.indent < contentIndent) {
+        produce Err(YamlError(message: "invalid YAML block scalar indentation"))
+      }
+      let baseIndent = contentIndent < 0 ? current.indent : contentIndent
+      let separator = if (contentIndent < 0) {
+        produce blanks
+      } else if (head(text: style, count: 1) == "|") {
+        produce "\n" + blanks
       } else {
-        let separator = accumulated == "" || head(text: style, count: 1) == "|" || string.slice(
-          of: accumulated,
-          from: sub(a: string.length(of: accumulated), b: 1),
-          to: string.length(of: accumulated),
-        ) == "\n" ? accumulated == "" ? "" : "\n" : " "
-        let text = string.slice(of: line, from: baseIndent, to: string.length(of: line))
-
-        produce accumulated + separator + text
+        produce blanks == "" ? " " : blanks
       }
-
-      produce collectBlock(lines: rest, parentIndent, style, contentIndent: baseIndent, accumulated: next)
+      let next = accumulated + separator + tail(text: line, count: baseIndent)
+      produce collectBlock(lines: rest, parentIndent, style, contentIndent: baseIndent, accumulated: next, blanks: "")
     },
   }
 }
 
 function finishBlock(value: String, style: String): String {
-  if (value == "") {
-    return value
+  return value == "" || style == "|-" || style == ">-" ? value : value + "\n"
+}
+
+function unquote(value: String): Result<String, YamlError> {
+  let quote = head(text: value, count: 1)
+  if (quote != "\"" && quote != "'") {
+    return Ok(value)
   }
-
-  let trimmed = stripTrailingNewlines(value)
-  return string.slice(of: style, from: 1, to: string.length(of: style)) == "-" ? trimmed : trimmed + "\n"
+  let source = bytes.fromUtf8(of: value)
+  let end = try quotedEnd(source, at: 1, quote: byteAt(source, at: 0))
+  if (end != bytes.length(of: source)) {
+    return Err(YamlError(message: "unexpected text after quoted YAML scalar"))
+  }
+  let inner = string.slice(of: value, from: 1, to: sub(a: string.length(of: value), b: 1))
+  return quote == "'" ? Ok(string.replaceAll(of: inner, target: "''", with: "'")) : doubleQuoted(source: inner, at: 0, accumulated: "")
 }
 
-function stripTrailingNewlines(value: String): String {
-  let length = string.length(of: value)
-  return length > 0 && string.slice(of: value, from: sub(a: length, b: 1), to: length) == "\n" ? stripTrailingNewlines(value: string.slice(of: value, from: 0, to: sub(a: length, b: 1))) : value
-}
-
-function parseScalar(value: String): Result<YamlValue, YamlError> {
+function parseScalar(value: String, depth: Int): Result<YamlValue, YamlError> {
   let length = string.length(of: value)
   if (value == "null" || value == "~") {
     return Ok(YamlNull)
@@ -321,34 +389,15 @@ function parseScalar(value: String): Result<YamlValue, YamlError> {
     return Ok(YamlBool(false))
   }
 
-  if (head(text: value, count: 1) == "\"") {
-    if (length < 2 || string.slice(of: value, from: sub(a: length, b: 1), to: length) != "\"") {
-      return Err(YamlError(message: "unterminated quoted YAML scalar"))
-    }
-
-    let inner = string.slice(of: value, from: 1, to: sub(a: length, b: 1))
-    let decoded = try doubleQuoted(source: inner, at: 0, accumulated: "")
-
+  if (head(text: value, count: 1) == "\"" || head(text: value, count: 1) == "'") {
+    let decoded = try unquote(value)
     return Ok(YamlString(decoded))
   }
 
-  if (head(text: value, count: 1) == "'") {
-    if (length < 2 || string.slice(of: value, from: sub(a: length, b: 1), to: length) != "'") {
-      return Err(YamlError(message: "unterminated quoted YAML scalar"))
-    }
-
-    return Ok(
-      YamlString(
-        string.replaceAll(
-          of: string.slice(of: value, from: 1, to: sub(a: length, b: 1)),
-          target: "''",
-          with: "'",
-        ),
-      ),
-    )
-  }
-
   if (head(text: value, count: 1) == "[") {
+    if (depth >= 64) {
+      return Err(YamlError(message: "frontmatter nesting exceeds 64 levels"))
+    }
     if (length < 2 || string.slice(of: value, from: sub(a: length, b: 1), to: length) != "]") {
       return Err(YamlError(message: "unclosed YAML flow sequence"))
     }
@@ -358,7 +407,7 @@ function parseScalar(value: String): Result<YamlValue, YamlError> {
       return Ok(YamlList([]))
     }
 
-    let items = try parseFlowItems(source: inner, at: 0, current: "", quote: "", escaped: false, reversed: [])
+    let items = try parseFlowItems(source: bytes.fromUtf8(of: inner), at: 0, depth: add(a: depth, b: 1), reversed: [])
     return Ok(YamlList(items))
   }
 
@@ -402,57 +451,20 @@ function doubleQuoted(source: String, at: Int, accumulated: String): Result<Stri
   return doubleQuoted(source, at: add(a: at, b: 2), accumulated: accumulated + decoded)
 }
 
-function parseFlowItems(source: String, at: Int, current: String, quote: String, escaped: Bool, reversed: List<YamlValue>): Result<List<YamlValue>, YamlError> {
-  if (at == string.length(of: source)) {
-    if (quote != "" || string.trim(of: current) == "") {
-      return Err(YamlError(message: "unterminated or empty YAML flow sequence item"))
-    }
-
-    let last = try parseScalar(value: string.trim(of: current))
-    return Ok(list.reverse(of: list.prepend(item: last, onto: reversed)))
+function parseFlowItems(source: Bytes, at: Int, depth: Int, reversed: List<YamlValue>): Result<List<YamlValue>, YamlError> {
+  if (at >= bytes.length(of: source)) {
+    return Ok(list.reverse(of: reversed))
   }
-
-  let character = string.slice(of: source, from: at, to: add(a: at, b: 1))
-  let next = add(a: at, b: 1)
-  if (character == "," && quote == "") {
-    if (string.trim(of: current) == "") {
-      return Err(YamlError(message: "empty YAML flow sequence item"))
-    }
-
-    let item = try parseScalar(value: string.trim(of: current))
-    return parseFlowItems(
-      source,
-      at: next,
-      current: "",
-      quote: "",
-      escaped: false,
-      reversed: list.prepend(item, onto: reversed),
-    )
+  let end = try fieldEnd(source, at, field: FlowItem, nesting: 0, initial: true)
+  let current = span(source, start: at, end)
+  if (current == "") {
+    return Err(YamlError(message: "empty YAML flow sequence item"))
   }
-
-  let nextQuote = quoteAfter(quote, character, escaped)
+  let item = try parseScalar(value: current, depth)
   return parseFlowItems(
     source,
-    at: next,
-    current: current + character,
-    quote: nextQuote,
-    escaped: quote == "\"" && character == "\\" && !escaped,
-    reversed,
+    at: add(a: end, b: 1),
+    depth,
+    reversed: list.prepend(item, onto: reversed),
   )
-}
-
-function quoteAfter(quote: String, character: String, escaped: Bool): String {
-  if (escaped) {
-    return quote
-  }
-
-  if (quote == "" && (character == "\"" || character == "'")) {
-    return character
-  }
-
-  if (quote == character) {
-    return ""
-  }
-
-  return quote
 }

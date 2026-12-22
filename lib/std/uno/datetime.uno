@@ -1,3 +1,5 @@
+import "uno:bytes" as bytes
+import { type Bytes } from "uno:bytes"
 import "uno:int" as int
 import "uno:string" as string
 
@@ -26,6 +28,10 @@ function floorDiv(a: Int, b: Int): Int {
   let quotient = div(a: a, b: b)
   return if (rem(a: a, b: b) < 0) { produce sub(a: quotient, b: 1) } else { produce quotient }
 }
+function floorMod(a: Int, b: Int): Int {
+  let remainder = rem(a, b)
+  return remainder < 0 ? add(a: remainder, b) : remainder
+}
 
 // Howard Hinnant's proleptic Gregorian civil calendar; Unix epoch offset 719468.
 function daysFromCivil(year: Int, month: Int, day: Int): Int {
@@ -53,7 +59,7 @@ function civilFromDays(days: Int): Civil {
 
 export function fromEpochSeconds(seconds: Int): DateTime {
   let day = floorDiv(a: seconds, b: 86400)
-  let within = sub(a: seconds, b: mul(a: day, b: 86400))
+  let within = floorMod(a: seconds, b: 86400)
   let civil = civilFromDays(days: day)
   return DateTime(
     year: civil.year, month: civil.month, day: civil.day,
@@ -67,7 +73,7 @@ export function fromEpochMillis(millis: Int): DateTime {
   let dt = fromEpochSeconds(seconds: secs)
   return DateTime(
     year: dt.year, month: dt.month, day: dt.day, hour: dt.hour,
-    minute: dt.minute, second: dt.second, millis: sub(a: millis, b: mul(a: secs, b: 1000)),
+    minute: dt.minute, second: dt.second, millis: floorMod(a: millis, b: 1000),
   )
 }
 
@@ -107,7 +113,10 @@ export function toEpochMillis(dt: DateTime): Result<Int, DateTimeError> {
 
 function pad(value: Int, width: Int): String {
   let text = int.toString(of: value)
-  return if (string.length(of: text) < width) { produce padText(text: text,  width: width) } else { produce text }
+  if (value < 0) {
+    return "-" + padText(text: string.slice(of: text, from: 1, to: string.length(of: text)), width)
+  }
+  return padText(text, width)
 }
 function padText(text: String, width: Int): String {
   return if (string.length(of: text) < width) { produce padText(text: "0" + text,  width: width) } else { produce text }
@@ -144,36 +153,36 @@ function monthName(index: Int): String {
   }
 }
 export function formatHttpDate(dt: DateTime): String {
-  let weekday = rem(a: add(a: daysFromCivil(year: dt.year, month: dt.month, day: dt.day), b: 4), b: 7)
-  let normalized = if (weekday < 0) { produce add(a: weekday, b: 7) } else { produce weekday }
-  return weekdayName(index: normalized) + ", " + pad(value: dt.day,  width: 2) + " "
+  let weekday = floorMod(a: add(a: daysFromCivil(year: dt.year, month: dt.month, day: dt.day), b: 4), b: 7)
+  return weekdayName(index: weekday) + ", " + pad(value: dt.day,  width: 2) + " "
     + monthName(index: dt.month) + " " + pad(value: dt.year,  width: 4)
     + " " + timePart(dt: dt) + " GMT"
 }
 
+function digits(source: Bytes, at: Int, keep: Int, acc: Int): Result<Int, DateTimeError> {
+  if (at == bytes.length(of: source)) {
+    return Ok(acc)
+  }
+  let octet = match bytes.readU8(of: source, at) | Ok(value) => value | Err(_) => -1
+  if (octet < 48 || octet > 57) {
+    return Err(DateTimeError(message: "timestamp contains invalid digits"))
+  }
+  let next = at < keep ? add(a: mul(a: acc, b: 10), b: sub(a: octet, b: 48)) : acc
+  return digits(source, at: add(a: at, b: 1), keep, acc: next)
+}
 function numeric(text: String, start: Int, end: Int): Result<Int, DateTimeError> {
-  let part = string.slice(of: text, from: start, to: end)
-  if (string.length(of: part) != sub(a: end, b: start)) {
-    return Err(DateTimeError(message: "truncated timestamp"))
+  let part = bytes.fromUtf8(of: string.slice(of: text, from: start, to: end))
+  let width = sub(a: end, b: start)
+  if (bytes.length(of: part) != width) {
+    return Err(DateTimeError(message: "invalid timestamp field width"))
   }
-  return match int.fromString(of: part) {
-    Ok(value) => {
-      let digits = string.length(of: part)
-      if (digits == 2 && pad(value: value,  width: 2) != part
-        || digits == 4 && pad(value: value,  width: 4) != part) {
-        produce Err(DateTimeError(message: "timestamp contains invalid digits"))
-      } else {
-        produce Ok(value)
-      }
-    },
-    Err(_) => Err(DateTimeError(message: "timestamp contains invalid digits")),
-  }
+  return digits(source: part, at: 0, keep: width, acc: 0)
 }
 export function parseRfc3339(text: String): Result<DateTime, DateTimeError> {
   let size = string.length(of: text)
   if (size < 20 || string.slice(of: text, from: 4, to: 5) != "-"
     || string.slice(of: text, from: 7, to: 8) != "-"
-    || string.slice(of: text, from: 10, to: 11) != "T"
+    || string.toUpperCase(of: string.slice(of: text, from: 10, to: 11)) != "T"
     || string.slice(of: text, from: 13, to: 14) != ":"
     || string.slice(of: text, from: 16, to: 17) != ":") {
     return Err(DateTimeError(message: "invalid RFC 3339 timestamp"))
@@ -184,56 +193,35 @@ export function parseRfc3339(text: String): Result<DateTime, DateTimeError> {
   let hour = try numeric(text: text, start: 11, end: 13)
   let minute = try numeric(text: text, start: 14, end: 16)
   let second = try numeric(text: text, start: 17, end: 19)
-  let tail = string.slice(of: text, from: 19, to: size)
-  let dot = string.slice(of: tail, from: 0, to: 1) == "."
-  let tzStart = if (dot) {
-    produce match string.indexOf(of: tail, needle: "Z", from: 1) {
-      Some(at) => at,
-      None => match string.indexOf(of: tail, needle: "+", from: 1) {
-        Some(at) => at,
-        None => match string.indexOf(of: tail, needle: "-", from: 1) {
-          Some(at) => at,
-          None => size,
-        },
-      },
-    }
-  } else { produce 0 }
-  let fraction = if (dot) { produce string.slice(of: tail, from: 1, to: tzStart) } else { produce "" }
-  if (dot && (string.length(of: fraction) == 0 || string.length(of: fraction) > 9)) {
+  let last = string.slice(of: text, from: sub(a: size, b: 1), to: size)
+  let utc = last == "Z" || last == "z"
+  let tzStart = sub(a: size, b: utc ? 1 : 6)
+  if (tzStart < 19 || tzStart == 20 || tzStart > 19 && string.slice(of: text, from: 19, to: 20) != ".") {
     return Err(DateTimeError(message: "invalid fractional seconds"))
   }
-  let fractional = if (dot) {
-    produce try fractionMillis(text: fraction,  at: 0,  acc: 0)
+  let fractional = if (tzStart > 19) {
+    let fraction = string.slice(of: text, from: 20, to: tzStart)
+    produce try digits(source: bytes.fromUtf8(of: fraction + "00"), at: 0, keep: 3, acc: 0)
   } else { produce 0 }
-  let zone = string.slice(of: tail, from: tzStart, to: string.length(of: tail))
-  if (zone != "Z" && (string.length(of: zone) != 6 || string.slice(of: zone, from: 3, to: 4) != ":"
-    || (string.slice(of: zone, from: 0, to: 1) != "+" && string.slice(of: zone, from: 0, to: 1) != "-"))) {
-    return Err(DateTimeError(message: "invalid timezone offset"))
-  }
-  if (zone != "Z") {
-    let zoneHour = try numeric(text: zone, start: 1, end: 3)
-    let zoneMinute = try numeric(text: zone, start: 4, end: 6)
-    if (zoneHour > 23 || zoneMinute > 59) {
-      return Err(DateTimeError(message: "timezone offset out of range"))
+  let offset = try if (utc) { produce Ok(0) } else {
+    let zone = string.slice(of: text, from: tzStart, to: size)
+    let sign = string.slice(of: zone, from: 0, to: 1)
+    if (string.slice(of: zone, from: 3, to: 4) != ":" || sign != "+" && sign != "-") {
+      produce Err(DateTimeError(message: "invalid timezone offset"))
     }
-  }
-  let offset = if (zone == "Z") { produce 0 } else {
     let hours = try numeric(text: zone, start: 1, end: 3)
     let mins = try numeric(text: zone, start: 4, end: 6)
+    if (hours > 23 || mins > 59) {
+      produce Err(DateTimeError(message: "timezone offset out of range"))
+    }
     let magnitude = add(a: mul(a: hours, b: 60), b: mins)
-    produce if (string.slice(of: zone, from: 0, to: 1) == "+") { produce magnitude } else { produce sub(a: 0, b: magnitude) }
+    produce Ok(sign == "+" ? magnitude : sub(a: 0, b: magnitude))
   }
   let local = DateTime(year: year, month: month, day: day, hour: hour, minute: minute, second: second, millis: fractional)
   let epoch = try toEpochSeconds(dt: local)
   let result = fromEpochSeconds(seconds: sub(a: epoch, b: mul(a: offset, b: 60)))
-  return Ok(DateTime(year: result.year, month: result.month, day: result.day, hour: result.hour, minute: result.minute, second: result.second, millis: fractional))
-}
-function fractionMillis(text: String, at: Int, acc: Int): Result<Int, DateTimeError> {
-  if (at == string.length(of: text)) {
-    return Ok(if (at == 1) { produce mul(a: acc, b: 100) } else if (at == 2) { produce mul(a: acc, b: 10) } else { produce acc })
+  if (valid(dt: result) == CalendarInvalid) {
+    return Err(DateTimeError(message: "UTC date outside supported calendar range"))
   }
-  let ch = string.slice(of: text, from: at, to: add(a: at, b: 1))
-  let digit = try numeric(text: ch, start: 0, end: 1)
-  let next = if (at < 3) { produce add(a: mul(a: acc, b: 10), b: digit) } else { produce acc }
-  return fractionMillis(text: text,  at: add(a: at, b: 1),  acc: next)
+  return Ok(DateTime(year: result.year, month: result.month, day: result.day, hour: result.hour, minute: result.minute, second: result.second, millis: fractional))
 }
