@@ -10,12 +10,18 @@ import {
   type Config,
   type =Client,
   type =QueryStep,
+  type =BatchQueryStep,
+  BatchQuery,
   Protocol,
   Server,
   QuerySucceeded,
   QueryRejected,
   QueryInvalid,
   QueryConnectionLost,
+  BatchSucceeded,
+  BatchRejected,
+  BatchInvalid,
+  BatchConnectionLost,
   QueryResult,
   Row,
 } from "posix:postgres"
@@ -49,6 +55,95 @@ function failed(step: =QueryStep): Result<=Client, PostgresError> {
       produce Err(error)
     },
     QueryConnectionLost(error) => Err(error),
+  }
+}
+
+function failBatch(step: =BatchQueryStep, message: String): Result<=Client, PostgresError> {
+  return match step {
+    BatchSucceeded(=client, _) => {
+      let _ = postgres.close(client: client)
+      produce Err(Protocol(message: message))
+    },
+    BatchRejected(=client, _, fields) => {
+      let _ = postgres.close(client: client)
+      produce Err(Server(fields: fields))
+    },
+    BatchInvalid(=client, error) => {
+      let _ = postgres.close(client: client)
+      produce Err(error)
+    },
+    BatchConnectionLost(error) => Err(error),
+  }
+}
+
+function verifyBatch(client: =Client): Result<=Client, PostgresError> {
+  return match postgres.queryBatch(client: client, queries: []) {
+    BatchSucceeded(=afterEmpty, []) => match postgres.queryBatch(
+      client: afterEmpty,
+      queries: [
+        BatchQuery(
+          sql: "INSERT INTO uno_values (id, value) VALUES ($1::integer, $2::text)",
+          parameters: [TextParameter(value: "3"), TextParameter(value: "pipelined")],
+        ),
+        BatchQuery(
+          sql: "SELECT value FROM uno_values WHERE id = $1::integer",
+          parameters: [TextParameter(value: "3")],
+        ),
+      ],
+    ) {
+      BatchSucceeded(
+        =afterMixed,
+        [
+          QueryResult(fields: [], rows: [], commandTag: "INSERT 0 1", transactionStatus: _),
+          QueryResult(
+            fields: [_],
+            rows: [Row(cells: [Some(found)])],
+            commandTag: "SELECT 1",
+            transactionStatus: _,
+          ),
+        ],
+      ) => if (bytes.toUtf8(of: found) != Some("pipelined")) {
+        let _ = postgres.close(client: afterMixed)
+        produce Err(Protocol(message: "queryBatch returned unexpected row value"))
+      } else {
+        produce match postgres.queryBatch(
+          client: afterMixed,
+          queries: [
+            BatchQuery(sql: "SELECT 1", parameters: []),
+            BatchQuery(sql: "SELECT 1 / 0", parameters: []),
+            BatchQuery(sql: "SELECT 2", parameters: []),
+          ],
+        ) {
+          BatchRejected(=afterMidError, Some(1), _) => match failed(step: postgres.query(
+            client: afterMidError,
+            sql: "CREATE TEMP TABLE uno_deferred (k integer UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+            parameters: [],
+          )) {
+            Err(error) => Err(error),
+            Ok(=afterDeferredTable) => match postgres.queryBatch(
+              client: afterDeferredTable,
+              queries: [
+                BatchQuery(sql: "INSERT INTO uno_deferred (k) VALUES (1)", parameters: []),
+                BatchQuery(sql: "INSERT INTO uno_deferred (k) VALUES (1)", parameters: []),
+              ],
+            ) {
+              BatchRejected(=afterDeferredError, None, _) => failed(step: postgres.query(
+                client: afterDeferredError,
+                sql: "SELECT 1",
+                parameters: [],
+              )),
+              =other => failBatch(
+                step: other,
+                message: "deferred constraint must report index None",
+              ),
+            },
+          },
+          =other => failBatch(step: other, message: "mid-batch rejection index mismatch"),
+        }
+      },
+      =other => failBatch(step: other, message: "mixed queryBatch failed"),
+    },
+    =other => failBatch(step: other, message: "empty queryBatch failed"),
   }
 }
 
@@ -90,7 +185,8 @@ async function run(unused: Int): AsyncResult<Int, PostgresError> {
         transactionStatus: _,
       ),
     ) => {
-      let closed = postgres.close(client: done)
+      let =afterBatch = try verifyBatch(client: done)
+      let closed = postgres.close(client: afterBatch)
       produce match closed {
         Err(error) => Err(error),
         Ok(_) => if (bytes.toUtf8(of: first) == Some("x'; DROP TABLE uno_values; --")) {

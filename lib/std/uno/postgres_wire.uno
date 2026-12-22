@@ -93,10 +93,16 @@ type =WireBuildStep =
   | WireBuildFailed(builder: =ByteBuilder, error: WireError)
 
 type ParameterSummary = ParameterSummary(count: Int, byteLength: Int)
+type MeasuredBind = MeasuredBind(count: Int, bindLength: Int)
 
 let maximumMessageBytes: Int = 67108864
+let maxWireI32: Int = 2147483647
 let nulByte: Bytes = bytes.u8(of: 0)
 let nulString: String = string.fromCodePoint(of: 0)
+let parseTagByte: Bytes = bytes.u8(of: 80)
+let bindTagByte: Bytes = bytes.u8(of: 66)
+let i16Zero: Bytes = bytes.i16Be(of: 0)
+let i32NegOne: Bytes = bytes.i32Be(of: -1)
 /// Describe(portal "") + Execute(portal "", max_rows 0).
 let describeExecuteUnnamed: Bytes = bytes.fromIntList(of: [
   68, 0, 0, 0, 6, 80, 0,
@@ -213,7 +219,31 @@ export function query(
   sql: String,
   parameters: List<Parameter>,
 ): Result<Bytes, WireError> {
-  return match createBuilder() {
+  let parseLength = try measureParse(name: "", sql: sql)
+  let bind = try measureBind(name: "", parameters: parameters)
+  let parseTotal = try add(left: 1, right: parseLength)
+  let bindTotal = try add(left: 1, right: bind.bindLength)
+  let prefix = try add(left: parseTotal, right: bindTotal)
+  let totalBytes = try add(left: prefix, right: 22)
+  if (totalBytes > bb.maxCapacityBytes) {
+    let c1 = appendParseChunks(
+      name: "",
+      sql: sql,
+      parseLength: parseLength,
+      reversed: [],
+    )
+    let c2 = appendExecutionUnnamedChunks(
+      name: "",
+      parameters: parameters,
+      count: bind.count,
+      bindLength: bind.bindLength,
+      reversed: c1,
+    )
+    return Ok(bytes.concatAll(chunks: list.reverse(
+      of: list.prepend(item: syncFrame, onto: c2),
+    )))
+  }
+  return match createBuilder(maximumBytes: totalBytes) {
     Err(error) => Err(error),
     Ok(=builder) => finishBuild(step: match appendParse(
       builder: builder,
@@ -244,18 +274,28 @@ export function queryBatch(
 ): Result<Bytes, WireError> {
   return match statements {
     [] => Ok(bytes.empty),
-    _ => match createBuilder() {
-      Err(error) => Err(error),
-      Ok(=builder) => finishBuild(step: match appendBatchStatements(
-        builder: builder,
-        statements: statements,
-      ) {
-        WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
-        WireBuilt(=afterBatch) => liftStep(step: bb.appendBytes(
-          builder: afterBatch,
-          data: syncFrame,
-        )),
-      }),
+    _ => {
+      let totalBytes = try measureBatch(statements: statements, totalBytes: 0)
+      produce if (totalBytes > bb.maxCapacityBytes) {
+        let chunks = try appendBatchChunks(statements: statements, reversed: [])
+        produce Ok(bytes.concatAll(chunks: list.reverse(
+          of: list.prepend(item: syncFrame, onto: chunks),
+        )))
+      } else {
+        produce match createBuilder(maximumBytes: totalBytes) {
+          Err(error) => Err(error),
+          Ok(=builder) => finishBuild(step: match appendBatchStatements(
+            builder: builder,
+            statements: statements,
+          ) {
+            WireBuildFailed(=failed, error) => WireBuildFailed(builder: failed, error: error),
+            WireBuilt(=afterBatch) => liftStep(step: bb.appendBytes(
+              builder: afterBatch,
+              data: syncFrame,
+            )),
+          }),
+        }
+      }
     },
   }
 }
@@ -264,7 +304,20 @@ export function queryBatch(
 /// keeps it until `closeStatement` or the end of the session.
 export function parseStatement(name: String, sql: String): Result<Bytes, WireError> {
   let statement = try statementName(name: name)
-  return match createBuilder() {
+  let parseLength = try measureParse(name: statement, sql: sql)
+  let totalBytes = try add(left: parseLength, right: 6)
+  if (totalBytes > bb.maxCapacityBytes) {
+    let chunks = appendParseChunks(
+      name: statement,
+      sql: sql,
+      parseLength: parseLength,
+      reversed: [],
+    )
+    return Ok(bytes.concatAll(chunks: list.reverse(
+      of: list.prepend(item: syncFrame, onto: chunks),
+    )))
+  }
+  return match createBuilder(maximumBytes: totalBytes) {
     Err(error) => Err(error),
     Ok(=builder) => finishBuild(step: match appendParse(
       builder: builder,
@@ -288,7 +341,22 @@ export function executePrepared(
   parameters: List<Parameter>,
 ): Result<Bytes, WireError> {
   let statement = try statementName(name: name)
-  return match createBuilder() {
+  let bind = try measureBind(name: statement, parameters: parameters)
+  let bindTotal = try add(left: 1, right: bind.bindLength)
+  let totalBytes = try add(left: bindTotal, right: 22)
+  if (totalBytes > bb.maxCapacityBytes) {
+    let chunks = appendExecutionUnnamedChunks(
+      name: statement,
+      parameters: parameters,
+      count: bind.count,
+      bindLength: bind.bindLength,
+      reversed: [],
+    )
+    return Ok(bytes.concatAll(chunks: list.reverse(
+      of: list.prepend(item: syncFrame, onto: chunks),
+    )))
+  }
+  return match createBuilder(maximumBytes: totalBytes) {
     Err(error) => Err(error),
     Ok(=builder) => finishBuild(step: match appendExecutionUnnamed(
       builder: builder,
@@ -334,10 +402,150 @@ function withoutNul(value: String): Result<String, WireError> {
   }
 }
 
-function createBuilder(): Result<=ByteBuilder, WireError> {
-  return match bb.create(maximumBytes: maximumMessageBytes) {
+function createBuilder(maximumBytes: Int): Result<=ByteBuilder, WireError> {
+  return match bb.create(maximumBytes: maximumBytes) {
     Ok(=builder) => Ok(builder),
     Err(error) => Err(mapBuilderError(error: error)),
+  }
+}
+
+function measureParse(name: String, sql: String): Result<Int, WireError> {
+  let checkedSql = try withoutNul(value: sql)
+  let nameBytes = string.utf8ByteLength(of: name)
+  let sqlBytes = string.utf8ByteLength(of: checkedSql)
+  let partial = try add(left: 8, right: nameBytes)
+  let length = try add(left: partial, right: sqlBytes)
+  if (length > maxWireI32) {
+    return Err(WireError(message: "PostgreSQL wire length overflow"))
+  }
+  return Ok(length)
+}
+
+function measureBind(
+  name: String,
+  parameters: List<Parameter>,
+): Result<MeasuredBind, WireError> {
+  let summary = try measureParameters(parameters: parameters, count: 0, byteLength: 0)
+  let nameBytes = string.utf8ByteLength(of: name)
+  let partial = try add(left: 12, right: nameBytes)
+  let bindLength = try add(left: partial, right: summary.byteLength)
+  if (bindLength > maxWireI32) {
+    return Err(WireError(message: "PostgreSQL wire length overflow"))
+  }
+  return Ok(MeasuredBind(count: summary.count, bindLength: bindLength))
+}
+
+function measureBatch(
+  statements: List<BatchStatement>,
+  totalBytes: Int,
+): Result<Int, WireError> {
+  return match statements {
+    [] => add(left: totalBytes, right: 5),
+    [BatchStatement(sql, parameters), ...rest] => {
+      let parseLength = try measureParse(name: "", sql: sql)
+      let bind = try measureBind(name: "", parameters: parameters)
+      let parseTotal = try add(left: 1, right: parseLength)
+      let bindTotal = try add(left: 1, right: bind.bindLength)
+      let stmtHead = try add(left: parseTotal, right: bindTotal)
+      let stmtTotal = try add(left: stmtHead, right: 17)
+      let nextTotal = try add(left: totalBytes, right: stmtTotal)
+      produce measureBatch(statements: rest, totalBytes: nextTotal)
+    },
+  }
+}
+
+function pushChunk(chunk: Bytes, reversed: List<Bytes>): List<Bytes> {
+  return if (bytes.length(of: chunk) == 0) {
+    produce reversed
+  } else {
+    produce list.prepend(item: chunk, onto: reversed)
+  }
+}
+
+function appendParseChunks(
+  name: String,
+  sql: String,
+  parseLength: Int,
+  reversed: List<Bytes>,
+): List<Bytes> {
+  let r1 = list.prepend(item: parseTagByte, onto: reversed)
+  let r2 = list.prepend(item: bytes.i32Be(of: parseLength), onto: r1)
+  let r3 = pushChunk(chunk: bytes.fromUtf8(of: name), reversed: r2)
+  let r4 = list.prepend(item: nulByte, onto: r3)
+  let r5 = pushChunk(chunk: bytes.fromUtf8(of: sql), reversed: r4)
+  let r6 = list.prepend(item: nulByte, onto: r5)
+  return list.prepend(item: i16Zero, onto: r6)
+}
+
+function appendParameterChunks(
+  parameters: List<Parameter>,
+  reversed: List<Bytes>,
+): List<Bytes> {
+  return match parameters {
+    [] => reversed,
+    [parameter, ...rest] => match parameter {
+      NullParameter => appendParameterChunks(
+        parameters: rest,
+        reversed: list.prepend(item: i32NegOne, onto: reversed),
+      ),
+      TextParameter(value) => {
+        let data = bytes.fromUtf8(of: value)
+        let withLen = list.prepend(
+          item: bytes.i32Be(of: bytes.length(of: data)),
+          onto: reversed,
+        )
+        produce appendParameterChunks(
+          parameters: rest,
+          reversed: pushChunk(chunk: data, reversed: withLen),
+        )
+      },
+    },
+  }
+}
+
+function appendExecutionUnnamedChunks(
+  name: String,
+  parameters: List<Parameter>,
+  count: Int,
+  bindLength: Int,
+  reversed: List<Bytes>,
+): List<Bytes> {
+  let r1 = list.prepend(item: bindTagByte, onto: reversed)
+  let r2 = list.prepend(item: bytes.i32Be(of: bindLength), onto: r1)
+  let r3 = list.prepend(item: nulByte, onto: r2)
+  let r4 = pushChunk(chunk: bytes.fromUtf8(of: name), reversed: r3)
+  let r5 = list.prepend(item: nulByte, onto: r4)
+  let r6 = list.prepend(item: i16Zero, onto: r5)
+  let r7 = list.prepend(item: bytes.i16Be(of: count), onto: r6)
+  let r8 = appendParameterChunks(parameters: parameters, reversed: r7)
+  let r9 = list.prepend(item: i16Zero, onto: r8)
+  return list.prepend(item: describeExecuteUnnamed, onto: r9)
+}
+
+function appendBatchChunks(
+  statements: List<BatchStatement>,
+  reversed: List<Bytes>,
+): Result<List<Bytes>, WireError> {
+  return match statements {
+    [] => Ok(reversed),
+    [BatchStatement(sql, parameters), ...rest] => {
+      let parseLength = try measureParse(name: "", sql: sql)
+      let bind = try measureBind(name: "", parameters: parameters)
+      let r1 = appendParseChunks(
+        name: "",
+        sql: sql,
+        parseLength: parseLength,
+        reversed: reversed,
+      )
+      let r2 = appendExecutionUnnamedChunks(
+        name: "",
+        parameters: parameters,
+        count: bind.count,
+        bindLength: bind.bindLength,
+        reversed: r1,
+      )
+      produce appendBatchChunks(statements: rest, reversed: r2)
+    },
   }
 }
 
