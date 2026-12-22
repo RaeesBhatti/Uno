@@ -15,6 +15,7 @@ import {
   type ErrorField,
   type BackendMessage,
   type TransactionStatus,
+  type WireError,
   AuthenticationRequest,
   AuthenticationOk,
   CleartextPassword,
@@ -131,6 +132,19 @@ export type =QueryStep =
   | QueryInvalid(client: =Client, error: PostgresError)
   | QueryConnectionLost(error: PostgresError)
 
+/// `PrepareRejected` leaves the statement undefined and the client usable.
+export type =PrepareStep =
+  | Prepared(client: =Client)
+  | PrepareRejected(client: =Client, fields: List<ErrorField>)
+  | PrepareInvalid(client: =Client, error: PostgresError)
+  | PrepareConnectionLost(error: PostgresError)
+
+export type =DeallocateStep =
+  | Deallocated(client: =Client)
+  | DeallocateRejected(client: =Client, fields: List<ErrorField>)
+  | DeallocateInvalid(client: =Client, error: PostgresError)
+  | DeallocateConnectionLost(error: PostgresError)
+
 export type ClientClosed = | ClientClosed
 
 /// Protocol state separated from the reactor. The constructor stays private;
@@ -221,6 +235,17 @@ type =SendStep =
   | Sent(link: =Link)
   | SendFailed(error: PostgresError)
 
+type =CommandStep =
+  | CommandSucceeded(client: =Client)
+  | CommandRejected(client: =Client, fields: List<ErrorField>)
+  | CommandInvalid(client: =Client, error: PostgresError)
+  | CommandConnectionLost(error: PostgresError)
+
+/// Which acknowledgement a Parse + Sync or Close + Sync cycle must receive.
+type StatementCommand =
+  | Preparing
+  | Deallocating
+
 type ScramState = ScramState(
   clientFirstBare: String,
   serverFirst: String,
@@ -239,6 +264,8 @@ type ScramAttributes = ScramAttributes(
 type ScramError = ScramError(message: String)
 
 let maximumBufferedBytes: Int = 67108864
+// CloseComplete ('3'), which uno:postgres_wire decodes as UnknownMessage.
+let closeCompleteTag: Int = 51
 
 export function config(
   host: String,
@@ -478,31 +505,166 @@ export function query(
   sql: String,
   parameters: List<Parameter>,
 ): =QueryStep {
-  let Client(
-    link: =connected,
-    buffer: buffer,
-    transactionStatus: status,
-  ) = client
-  return match wire.query(sql: sql, parameters: parameters) {
-    Err(error) => QueryInvalid(
-      client: Client(
-        link: connected,
-        buffer: buffer,
-        transactionStatus: status,
-      ),
-      error: Protocol(message: error.message),
-    ),
-    Ok(request) => match send(link: connected, contents: request) {
-      SendFailed(error) => QueryConnectionLost(error: error),
-      Sent(=afterWrite) => collectQuery(
-        link: afterWrite,
-        buffer: buffer,
-        fields: [],
-        rows: [],
-        commandTag: "",
-        rejected: None,
-      ),
+  return runQuery(client: client, request: wire.query(sql: sql, parameters: parameters))
+}
+
+/// Parse `sql` once on the server as the statement `name` (1..63 UTF-8 bytes),
+/// for repeated `executePrepared` calls on this client. The statement lasts
+/// until `deallocate` or the end of the session; the server rejects a name
+/// that is already in use.
+export function prepare(client: =Client, name: String, sql: String): =PrepareStep {
+  return match runCommand(
+    client: client,
+    request: wire.parseStatement(name: name, sql: sql),
+    command: Preparing,
+  ) {
+    CommandSucceeded(=next) => Prepared(client: next),
+    CommandRejected(=next, fields) => PrepareRejected(client: next, fields: fields),
+    CommandInvalid(=next, error) => PrepareInvalid(client: next, error: error),
+    CommandConnectionLost(error) => PrepareConnectionLost(error: error),
+  }
+}
+
+/// `query` for a statement created by `prepare`: the server binds and runs it
+/// without parsing the SQL again.
+export function executePrepared(
+  client: =Client,
+  name: String,
+  parameters: List<Parameter>,
+): =QueryStep {
+  return runQuery(
+    client: client,
+    request: wire.executePrepared(name: name, parameters: parameters),
+  )
+}
+
+/// Drop a prepared statement. PostgreSQL also accepts a name that is not
+/// prepared.
+export function deallocate(client: =Client, name: String): =DeallocateStep {
+  return match runCommand(
+    client: client,
+    request: wire.closeStatement(name: name),
+    command: Deallocating,
+  ) {
+    CommandSucceeded(=next) => Deallocated(client: next),
+    CommandRejected(=next, fields) => DeallocateRejected(client: next, fields: fields),
+    CommandInvalid(=next, error) => DeallocateInvalid(client: next, error: error),
+    CommandConnectionLost(error) => DeallocateConnectionLost(error: error),
+  }
+}
+
+function runQuery(client: =Client, request: Result<Bytes, WireError>): =QueryStep {
+  return match request {
+    Err(error) => QueryInvalid(client: client, error: Protocol(message: error.message)),
+    Ok(contents) => {
+      let Client(link: =connected, buffer: buffer, transactionStatus: _) = client
+      produce match send(link: connected, contents: contents) {
+        SendFailed(error) => QueryConnectionLost(error: error),
+        Sent(=afterWrite) => collectQuery(
+          link: afterWrite,
+          buffer: buffer,
+          fields: [],
+          rows: [],
+          commandTag: "",
+          rejected: None,
+        ),
+      }
     },
+  }
+}
+
+function runCommand(
+  client: =Client,
+  request: Result<Bytes, WireError>,
+  command: StatementCommand,
+): =CommandStep {
+  return match request {
+    Err(error) => CommandInvalid(client: client, error: Protocol(message: error.message)),
+    Ok(contents) => {
+      let Client(link: =connected, buffer: buffer, transactionStatus: _) = client
+      produce match send(link: connected, contents: contents) {
+        SendFailed(error) => CommandConnectionLost(error: error),
+        Sent(=afterWrite) => collectCommand(
+          link: afterWrite,
+          buffer: buffer,
+          command: command,
+          acknowledged: false,
+          rejected: None,
+        ),
+      }
+    },
+  }
+}
+
+/// Read through ReadyForQuery, so the next request starts synchronized after
+/// both success and an SQL error.
+function collectCommand(
+  link: =Link,
+  buffer: Bytes,
+  command: StatementCommand,
+  acknowledged: Bool,
+  rejected: Option<List<ErrorField>>,
+): =CommandStep {
+  return match receive(link: link, buffer: buffer) {
+    MessageFailed(error) => CommandConnectionLost(error: error),
+    MessageReceived(=next, message, rest) => match message {
+      NoticeResponse(_) | ParameterStatus(_, _) => collectCommand(
+        link: next,
+        buffer: rest,
+        command: command,
+        acknowledged: acknowledged,
+        rejected: rejected,
+      ),
+      ErrorResponse(fields) => collectCommand(
+        link: next,
+        buffer: rest,
+        command: command,
+        acknowledged: acknowledged,
+        rejected: Some(fields),
+      ),
+      ReadyForQuery(status) => match rejected {
+        Some(fields) => CommandRejected(
+          client: Client(link: next, buffer: rest, transactionStatus: status),
+          fields: fields,
+        ),
+        None => if (acknowledged) {
+          produce CommandSucceeded(
+            client: Client(link: next, buffer: rest, transactionStatus: status),
+          )
+        } else {
+          let _ = closeLink(link: next)
+          produce CommandConnectionLost(error: Protocol(
+            message: "PostgreSQL did not acknowledge a prepared-statement command",
+          ))
+        },
+      },
+      _ => if (acknowledgedCommand(message: message) == Some(command)) {
+        produce collectCommand(
+          link: next,
+          buffer: rest,
+          command: command,
+          acknowledged: true,
+          rejected: rejected,
+        )
+      } else {
+        let _ = closeLink(link: next)
+        produce CommandConnectionLost(error: Protocol(
+          message: "unexpected PostgreSQL prepared-statement response",
+        ))
+      },
+    },
+  }
+}
+
+function acknowledgedCommand(message: BackendMessage): Option<StatementCommand> {
+  return match message {
+    ParseComplete => Some(Preparing),
+    UnknownMessage(tag, body) => if (tag == closeCompleteTag && bytes.length(of: body) == 0) {
+      produce Some(Deallocating)
+    } else {
+      produce None
+    },
+    _ => None,
   }
 }
 
@@ -999,7 +1161,10 @@ function consumeSharedMessage(
         ),
       }
     },
-    ParseComplete | BindComplete | NoData | EmptyQueryResponse | NoticeResponse(_) =>
+    // The server may report a changed parameter at any time, for example
+    // after SET or a configuration reload.
+    ParseComplete | BindComplete | NoData | EmptyQueryResponse | NoticeResponse(_)
+      | ParameterStatus(_, _) =>
       decodeSharedAvailable(
         reactor: reactor,
         idle: idle,
@@ -1589,7 +1754,9 @@ function collectQuery(
           message: "unexpected PortalSuspended for unbounded execute",
         ))
       },
-      NoticeResponse(_) => collectQuery(
+      // The server may report a changed parameter at any time, for example
+      // after SET or a configuration reload.
+      NoticeResponse(_) | ParameterStatus(_, _) => collectQuery(
         link: next,
         buffer: rest,
         fields: fields,

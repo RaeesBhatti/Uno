@@ -4,11 +4,21 @@
 // Certificate and hostname verification are mandatory. Deployments using a
 // private PKI may explicitly set UNO_TLS_CA_BUNDLE to a PEM trust bundle;
 // otherwise the host system roots are used.
+//
+// `ConnectionPool` is a separate, blocking HTTP/1.1 client written over
+// posix:net and posix:tls. It keeps connections alive between requests and
+// takes its trust bundle only from `poolConfig`.
 
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
+import "uno:http" as http
+import { type Header, type HttpError, HttpError } from "uno:http"
+import "uno:int"
 import "uno:list" as list
 import "uno:string"
+import "uno:url" as urlSyntax
+import { type Url } from "uno:url"
+import "posix:clock" as clock
 import "posix:env" as env
 import "posix:http_transfer_worker" as transferKernel
 import {
@@ -25,7 +35,11 @@ import {
 import "posix:net" as net
 import {
   type =Reactor,
+  type Connection,
+  type WaitTimeout,
   type Event,
+  Readable,
+  Writable,
   type ReadChannel,
   type WriteChannel,
   ReadChannelReady,
@@ -46,6 +60,8 @@ import {
   Watching,
   WatchFailed,
 } from "posix:net"
+import "posix:socket" as tcp
+import { SocketDetached } from "posix:socket"
 import "posix:stream" as stream
 import {
   type =ReadStream,
@@ -56,6 +72,21 @@ import {
   StreamClosed,
   StreamCloseFailed,
 } from "posix:stream"
+import "posix:tls" as tls
+import {
+  type =ClientContext,
+  type =TlsStream,
+  ClientContextConnected,
+  ClientContextConnectFailed,
+  ClosedWithContext,
+  TlsData,
+  TlsEnd,
+  TlsReadFailed,
+  TlsWritten,
+  TlsWriteFailed,
+  TlsIdle,
+  TlsNotIdle,
+} from "posix:tls"
 
 export type Method =
   | HttpGet
@@ -225,18 +256,11 @@ function buildRequest(
     string.slice(of: url, from: 0, to: 8) != "https://") {
     return invalid(message: "URL must be an https:// URL of at most 8192 characters")
   }
-  // Long-running coding-model turns can legitimately take several minutes.
-  // Ten minutes matches Tilda's legacy model boundary while remaining finite,
-  // cancellable through the reactor, and far below an unbounded socket wait.
-  if (timeoutMilliseconds < 1 || timeoutMilliseconds > 600000) {
-    return invalid(message: "timeoutMilliseconds must be between 1 and 600000")
-  }
-  if (maximumResponseBytes < 1 || maximumResponseBytes > 67108864) {
-    return invalid(message: "maximumResponseBytes must be between 1 and 67108864")
-  }
-  if (bytes.length(of: body) > 67108864) {
-    return invalid(message: "request body exceeds 67108864 bytes")
-  }
+  try validateLimits(
+    body: body,
+    timeoutMilliseconds: timeoutMilliseconds,
+    maximumResponseBytes: maximumResponseBytes,
+  )
   if (maximumRedirects < 0 || maximumRedirects > 10) {
     return invalid(message: "maximumRedirects must be between 0 and 10")
   }
@@ -252,6 +276,26 @@ function buildRequest(
     proxyUrl: proxyUrl,
     proxyHeaderBlock: proxyHeaderBlock,
   ))
+}
+
+function validateLimits(
+  body: Bytes,
+  timeoutMilliseconds: Int,
+  maximumResponseBytes: Int,
+): Result<void, HttpClientError> {
+  // Long-running coding-model turns can legitimately take several minutes.
+  // Ten minutes matches Tilda's legacy model boundary while remaining finite,
+  // cancellable through the reactor, and far below an unbounded socket wait.
+  if (timeoutMilliseconds < 1 || timeoutMilliseconds > 600000) {
+    return invalid(message: "timeoutMilliseconds must be between 1 and 600000")
+  }
+  if (maximumResponseBytes < 1 || maximumResponseBytes > 67108864) {
+    return invalid(message: "maximumResponseBytes must be between 1 and 67108864")
+  }
+  if (bytes.length(of: body) > 67108864) {
+    return invalid(message: "request body exceeds 67108864 bytes")
+  }
+  return Ok(void)
 }
 
 export function start(reactor: =Reactor, request: ClientRequest): =StartStep {
@@ -1427,4 +1471,1589 @@ function headerSize(value: Result<Int, ArithError>): Result<Int, HttpClientError
 
 function invalid<T>(message: String): Result<T, HttpClientError> {
   return Err(HttpClientError(message: message))
+}
+
+// ── Keep-alive connection pool ─────────────────────────────────────────
+
+export type PooledMethod =
+  | PooledGet
+  | PooledHead
+  | PooledOptions
+  | PooledPost
+  | PooledPut
+  | PooledPatch
+  | PooledDelete
+
+/// Where a connection leads. A pool has exactly one trust configuration, so
+/// connections with equal origins are interchangeable.
+type Origin = Origin(secure: Bool, host: String, port: Int)
+
+/// A validated request, already serialized: every request that can be built
+/// can be sent.
+export type PooledRequest = PooledRequest(
+  private origin: Origin,
+  private method: PooledMethod,
+  private message: Bytes,
+  private timeoutMilliseconds: Int,
+  private maximumResponseBytes: Int,
+)
+
+export type PoolConfig = PoolConfig(
+  private maxIdlePerHost: Int,
+  private maxTotalIdle: Int,
+  private caBundlePath: Option<String>,
+)
+
+/// Bounded idle HTTP/1.1 connections plus one TLS context that loads the trust
+/// bundle once. A pool runs one request at a time; it is not a concurrency
+/// limit.
+export type =ConnectionPool = ConnectionPool(
+  private maxIdlePerHost: Int,
+  private maxTotalIdle: Int,
+  private context: =ClientContext,
+  private idle: =IdleConnections,
+)
+
+/// The pool is returned either way and stays usable.
+export type =PooledStep =
+  | PooledCompleted(pool: =ConnectionPool, response: ClientResponse)
+  | PooledFailed(pool: =ConnectionPool, error: HttpClientError)
+
+export type PoolClosed = | PoolClosed
+
+/// Every transport owns a private reactor with one registration.
+type =Transport =
+  | PlainTransport(reactor: =Reactor, connection: Connection)
+  | TlsTransport(stream: =TlsStream)
+
+/// Most recently used first.
+type =IdleConnections =
+  | NoIdle
+  | IdleConnection(origin: Origin, transport: =Transport, older: =IdleConnections)
+
+type =TakeIdleStep =
+  | TookIdle(transport: =Transport, rest: =IdleConnections)
+  | NoneIdle(rest: =IdleConnections)
+
+type =TrimmedIdle = TrimmedIdle(context: =ClientContext, idle: =IdleConnections)
+
+type =OpenTransportStep =
+  | TransportOpened(context: =ClientContext, transport: =Transport)
+  | TransportOpenFailed(context: =ClientContext, message: String)
+
+/// Failed steps have already released the transport.
+type =ProbeStep =
+  | TransportIdle(transport: =Transport)
+  | TransportStale
+
+type =SendTransportStep =
+  | TransportSent(transport: =Transport)
+  | TransportSendFailed(message: String)
+
+type =ReceiveTransportStep =
+  | TransportData(transport: =Transport, bytes: Bytes)
+  | TransportEnd(transport: =Transport)
+  | TransportReceiveFailed(message: String)
+
+/// Whether any response byte had arrived when an exchange failed. Only a
+/// connection that failed before answering can be explained by the server
+/// having closed it while it was idle.
+type FailurePoint =
+  | BeforeResponse
+  | DuringResponse
+
+type =ExchangeStep =
+  | Exchanged(transport: =Transport, response: ClientResponse, reuse: Reuse)
+  | ExchangeFailed(message: String, at: FailurePoint)
+
+type Reuse =
+  | Reusable
+  | MustClose
+
+type Framing =
+  | NoBody
+  | FixedBody(length: Int)
+  | ChunkedBody
+  | UntilClose
+
+type ResponseHeadParts = ResponseHeadParts(status: Int, headerBlock: String, framing: Framing, reuse: Reuse)
+
+/// Framing facts gathered from one response's header lines.
+type HeadFields = HeadFields(
+  contentLength: Option<Int>,
+  chunked: Bool,
+  reuse: Reuse,
+)
+
+/// `at` is the first unread offset of `buffer`.
+type =BodyStep =
+  | BodyRead(transport: =Transport, buffer: Bytes, at: Int, reversedBody: List<Bytes>)
+  | BodyFailed(message: String)
+
+type =LineStep =
+  | LineRead(transport: =Transport, buffer: Bytes, at: Int, line: Bytes)
+  | LineFailed(message: String)
+
+let maximumResponseHeadBytes: Int = 262144
+let maximumChunkLineBytes: Int = 8192
+let responseReadBytes: Int = 65536
+let crlf: Bytes = bytes.fromIntList(of: [13, 10])
+let headEnd: Bytes = bytes.fromIntList(of: [13, 10, 13, 10])
+
+/// `maxIdlePerHost` of 0 disables reuse. A pool runs one request at a time, so
+/// it never holds more than one idle connection per origin; `maxTotalIdle` is
+/// the bound that evicts, oldest first. `caBundlePath` replaces the system
+/// roots with an explicit PEM bundle.
+export function poolConfig(
+  maxIdlePerHost: Int,
+  maxTotalIdle: Int,
+  caBundlePath: Option<String>,
+): Result<PoolConfig, HttpClientError> {
+  if (maxIdlePerHost < 0 || maxIdlePerHost > 1024) {
+    return invalid(message: "maxIdlePerHost must be between 0 and 1024")
+  }
+  if (maxTotalIdle < 0 || maxTotalIdle > 1024) {
+    return invalid(message: "maxTotalIdle must be between 0 and 1024")
+  }
+  return Ok(PoolConfig(
+    maxIdlePerHost: maxIdlePerHost,
+    maxTotalIdle: maxTotalIdle,
+    caBundlePath: caBundlePath,
+  ))
+}
+
+/// Load the trust bundle, so a bad one fails here and not on a request.
+export function openPool(config: PoolConfig): Result<=ConnectionPool, HttpClientError> {
+  return match tls.openClientContextForAnyServer(caBundlePath: config.caBundlePath) {
+    Err(error) => Err(HttpClientError(
+      message: "cannot open the connection pool: " + inspect(error),
+    )),
+    Ok(=context) => Ok(ConnectionPool(
+      maxIdlePerHost: config.maxIdlePerHost,
+      maxTotalIdle: config.maxTotalIdle,
+      context: context,
+      idle: NoIdle,
+    )),
+  }
+}
+
+/// Close every idle connection. A TLS connection waits up to 250 ms for the
+/// server's close_notify.
+export function closePool(pool: =ConnectionPool): PoolClosed {
+  let ConnectionPool(maxIdlePerHost: _, maxTotalIdle: _, context: =context, idle: =idle) = pool
+  return closeIdle(context: context, idle: idle)
+}
+
+function closeIdle(context: =ClientContext, idle: =IdleConnections): PoolClosed {
+  return match idle {
+    NoIdle => {
+      tls.closeClientContext(context: context)
+      produce PoolClosed
+    },
+    IdleConnection(_, =transport, =older) => closeIdle(
+      context: closeTransport(context: context, transport: transport),
+      idle: older,
+    ),
+  }
+}
+
+/// An http:// or https:// request for `requestPooled`. `timeoutMilliseconds`
+/// bounds the whole request, including a retry. Redirects are returned, not
+/// followed, and the body is returned as sent, without content decoding. Host,
+/// framing and connection headers belong to the client and are rejected.
+export function pooledRequest(
+  method: PooledMethod,
+  address: String,
+  headers: List<ClientHeader>,
+  body: Bytes,
+  timeoutMilliseconds: Int,
+  maximumResponseBytes: Int,
+): Result<PooledRequest, HttpClientError> {
+  try validateLimits(
+    body: body,
+    timeoutMilliseconds: timeoutMilliseconds,
+    maximumResponseBytes: maximumResponseBytes,
+  )
+  if (string.length(of: address) > 8192) {
+    return invalid(message: "URL exceeds 8192 characters")
+  }
+  let parsed = match urlSyntax.parseAbsolute(input: address) {
+    Ok(value) => Ok(value),
+    Err(error) => invalid(message: "invalid URL: " + inspect(error)),
+  }
+  let target = try parsed
+  let origin = try requestOrigin(target: target)
+  let authority = try urlText(value: urlSyntax.hostString(url: target))
+  let path = try urlText(value: urlSyntax.pathname(url: target))
+  let validated = try validatedHeaders(headers: headers, reversed: [])
+  let block = match http.formatOriginRequestHeaders(headers: validated) {
+    Ok(value) => Ok(value),
+    Err(HttpError(message)) => invalid(message: message),
+  }
+  let headerLines = try block
+  let head = methodText(method: method) + " " + path + urlSyntax.search(url: target) + " HTTP/1.1\u{D}\n"
+    + "Host: " + authority + match target.port {
+      None => "",
+      Some(port) => ":" + int.toString(of: port),
+    } + "\u{D}\n"
+    + match http.getHeader(headers: validated, name: "user-agent") {
+      Some(_) => "",
+      None => "User-Agent: Uno/1 native-http-client\u{D}\n",
+    }
+    + string.replaceAll(of: headerLines, target: "\n", with: "\u{D}\n")
+    + contentLengthLine(method: method, length: bytes.length(of: body))
+    + "\u{D}\n"
+  return Ok(PooledRequest(
+    origin: origin,
+    method: method,
+    message: bytes.concat(left: bytes.fromUtf8(of: head), right: body),
+    timeoutMilliseconds: timeoutMilliseconds,
+    maximumResponseBytes: maximumResponseBytes,
+  ))
+}
+
+function requestOrigin(target: Url): Result<Origin, HttpClientError> {
+  if (target.username != "" || target.password != "") {
+    return invalid(message: "URL must not contain credentials; send an Authorization header")
+  }
+  let bracketed = try urlText(value: urlSyntax.hostString(url: target))
+  if (bracketed == "") {
+    return invalid(message: "URL must name a host")
+  }
+  let host = match string.stripPrefix(of: bracketed, prefix: "[") {
+    None => bracketed,
+    Some(opened) => match string.stripSuffix(of: opened, suffix: "]") {
+      None => bracketed,
+      Some(literal) => literal,
+    },
+  }
+  return match target.scheme {
+    "https" => Ok(Origin(secure: true, host: host, port: portOr(target: target, default: 443))),
+    "http" => Ok(Origin(secure: false, host: host, port: portOr(target: target, default: 80))),
+    _ => invalid(message: "URL must use http:// or https://"),
+  }
+}
+
+function portOr(target: Url, default: Int): Int {
+  return match target.port {
+    Some(port) => port,
+    None => default,
+  }
+}
+
+function urlText(value: Result<String, ArithError>): Result<String, HttpClientError> {
+  return match value {
+    Ok(text) => Ok(text),
+    Err(_) => invalid(message: "URL is too long to serialize"),
+  }
+}
+
+function validatedHeaders(
+  headers: List<ClientHeader>,
+  reversed: List<Header>,
+): Result<List<Header>, HttpClientError> {
+  return match headers {
+    [] => Ok(list.reverse(of: reversed)),
+    [ClientHeader(name, value), ...rest] => match http.header(name: name, value: value) {
+      Err(HttpError(message)) => invalid(message: message),
+      Ok(valid) => validatedHeaders(
+        headers: rest,
+        reversed: list.prepend(item: valid, onto: reversed),
+      ),
+    },
+  }
+}
+
+function contentLengthLine(method: PooledMethod, length: Int): String {
+  let line = "Content-Length: " + int.toString(of: length) + "\u{D}\n"
+  return match method {
+    PooledPost | PooledPut | PooledPatch => line,
+    PooledGet | PooledHead | PooledOptions | PooledDelete => if (length == 0) {
+      produce ""
+    } else {
+      produce line
+    },
+  }
+}
+
+function methodText(method: PooledMethod): String {
+  return match method {
+    PooledGet => "GET",
+    PooledHead => "HEAD",
+    PooledOptions => "OPTIONS",
+    PooledPost => "POST",
+    PooledPut => "PUT",
+    PooledPatch => "PATCH",
+    PooledDelete => "DELETE",
+  }
+}
+
+/// Run one request, blocking until its whole response has arrived. An idle
+/// connection to the same origin is reused if it is still quiet and open. A
+/// server may still close it as the request is being sent: when that happens
+/// before any response byte, GET, HEAD and OPTIONS are sent once more on a new
+/// connection, and any other method fails, because the server may already have
+/// acted on it.
+///
+/// Connecting goes through posix:socket, which moves on to a host's next
+/// address only when one fails immediately, not when it later refuses.
+export function requestPooled(pool: =ConnectionPool, request: PooledRequest): =PooledStep {
+  return match deadlineAfter(milliseconds: request.timeoutMilliseconds) {
+    Err(error) => PooledFailed(pool: pool, error: error),
+    Ok(deadline) => exchangeOnIdle(pool: pool, request: request, deadline: deadline),
+  }
+}
+
+function exchangeOnIdle(
+  pool: =ConnectionPool,
+  request: PooledRequest,
+  deadline: Int,
+): =PooledStep {
+  let ConnectionPool(
+    maxIdlePerHost: maxIdlePerHost,
+    maxTotalIdle: maxTotalIdle,
+    context: =context,
+    idle: =idle,
+  ) = pool
+  return match takeIdle(idle: idle, origin: request.origin) {
+    NoneIdle(=rest) => exchangeOnNew(
+      pool: ConnectionPool(
+        maxIdlePerHost: maxIdlePerHost,
+        maxTotalIdle: maxTotalIdle,
+        context: context,
+        idle: rest,
+      ),
+      request: request,
+      deadline: deadline,
+    ),
+    TookIdle(=taken, =rest) => {
+      let =remaining = ConnectionPool(
+        maxIdlePerHost: maxIdlePerHost,
+        maxTotalIdle: maxTotalIdle,
+        context: context,
+        idle: rest,
+      )
+      produce match probeTransport(transport: taken) {
+        TransportStale => exchangeOnIdle(pool: remaining, request: request, deadline: deadline),
+        TransportIdle(=transport) => match exchange(
+          transport: transport,
+          request: request,
+          deadline: deadline,
+        ) {
+          Exchanged(=used, response, reuse) => complete(
+            pool: remaining,
+            origin: request.origin,
+            transport: used,
+            response: response,
+            reuse: reuse,
+          ),
+          ExchangeFailed(message, at) => match retryAfter(
+            method: request.method,
+            at: at,
+            deadline: deadline,
+          ) {
+            RetryOnNew => exchangeOnNew(pool: remaining, request: request, deadline: deadline),
+            NoRetry => PooledFailed(pool: remaining, error: HttpClientError(message: message)),
+          },
+        },
+      }
+    },
+  }
+}
+
+type Retry =
+  | RetryOnNew
+  | NoRetry
+
+function retryAfter(method: PooledMethod, at: FailurePoint, deadline: Int): Retry {
+  return match at {
+    DuringResponse => NoRetry,
+    BeforeResponse => match method {
+      PooledPost | PooledPut | PooledPatch | PooledDelete => NoRetry,
+      PooledGet | PooledHead | PooledOptions => match remainingMilliseconds(deadline: deadline) {
+        Ok(_) => RetryOnNew,
+        // The request timed out, so report that instead of a failed retry.
+        Err(_) => NoRetry,
+      },
+    },
+  }
+}
+
+function exchangeOnNew(
+  pool: =ConnectionPool,
+  request: PooledRequest,
+  deadline: Int,
+): =PooledStep {
+  let ConnectionPool(
+    maxIdlePerHost: maxIdlePerHost,
+    maxTotalIdle: maxTotalIdle,
+    context: =context,
+    idle: =idle,
+  ) = pool
+  return match openTransport(context: context, origin: request.origin, deadline: deadline) {
+    TransportOpenFailed(=next, message) => PooledFailed(
+      pool: ConnectionPool(
+        maxIdlePerHost: maxIdlePerHost,
+        maxTotalIdle: maxTotalIdle,
+        context: next,
+        idle: idle,
+      ),
+      error: HttpClientError(message: message),
+    ),
+    TransportOpened(=next, =transport) => {
+      let =remaining = ConnectionPool(
+        maxIdlePerHost: maxIdlePerHost,
+        maxTotalIdle: maxTotalIdle,
+        context: next,
+        idle: idle,
+      )
+      produce match exchange(transport: transport, request: request, deadline: deadline) {
+        ExchangeFailed(message, _) => PooledFailed(
+          pool: remaining,
+          error: HttpClientError(message: message),
+        ),
+        Exchanged(=used, response, reuse) => complete(
+          pool: remaining,
+          origin: request.origin,
+          transport: used,
+          response: response,
+          reuse: reuse,
+        ),
+      }
+    },
+  }
+}
+
+/// Keep or close the connection of a finished exchange.
+function complete(
+  pool: =ConnectionPool,
+  origin: Origin,
+  transport: =Transport,
+  response: ClientResponse,
+  reuse: Reuse,
+): =PooledStep {
+  let ConnectionPool(
+    maxIdlePerHost: maxIdlePerHost,
+    maxTotalIdle: maxTotalIdle,
+    context: =context,
+    idle: =idle,
+  ) = pool
+  if (reuse == MustClose || maxIdlePerHost == 0 || maxTotalIdle == 0) {
+    return PooledCompleted(
+      pool: ConnectionPool(
+        maxIdlePerHost: maxIdlePerHost,
+        maxTotalIdle: maxTotalIdle,
+        context: closeTransport(context: context, transport: transport),
+        idle: idle,
+      ),
+      response: response,
+    )
+  }
+  let TrimmedIdle(context: =next, idle: =kept) = trimIdle(
+    context: context,
+    idle: idle,
+    origin: origin,
+    originRoom: minus(left: maxIdlePerHost, right: 1),
+    totalRoom: minus(left: maxTotalIdle, right: 1),
+  )
+  return PooledCompleted(
+    pool: ConnectionPool(
+      maxIdlePerHost: maxIdlePerHost,
+      maxTotalIdle: maxTotalIdle,
+      context: next,
+      idle: IdleConnection(origin: origin, transport: transport, older: kept),
+    ),
+    response: response,
+  )
+}
+
+function takeIdle(idle: =IdleConnections, origin: Origin): =TakeIdleStep {
+  return match idle {
+    NoIdle => NoneIdle(rest: NoIdle),
+    IdleConnection(found, =transport, =older) => if (found == origin) {
+      produce TookIdle(transport: transport, rest: older)
+    } else {
+      produce match takeIdle(idle: older, origin: origin) {
+        NoneIdle(=rest) => NoneIdle(
+          rest: IdleConnection(origin: found, transport: transport, older: rest),
+        ),
+        TookIdle(=taken, =rest) => TookIdle(
+          transport: taken,
+          rest: IdleConnection(origin: found, transport: transport, older: rest),
+        ),
+      }
+    },
+  }
+}
+
+/// Close the oldest connections beyond the room left for `origin` and for the
+/// whole pool.
+function trimIdle(
+  context: =ClientContext,
+  idle: =IdleConnections,
+  origin: Origin,
+  originRoom: Int,
+  totalRoom: Int,
+): =TrimmedIdle {
+  return match idle {
+    NoIdle => TrimmedIdle(context: context, idle: NoIdle),
+    IdleConnection(found, =transport, =older) => if (
+      totalRoom == 0 || (found == origin && originRoom == 0)
+    ) {
+      produce trimIdle(
+        context: closeTransport(context: context, transport: transport),
+        idle: older,
+        origin: origin,
+        originRoom: originRoom,
+        totalRoom: totalRoom,
+      )
+    } else {
+      let TrimmedIdle(context: =next, idle: =kept) = trimIdle(
+        context: context,
+        idle: older,
+        origin: origin,
+        originRoom: if (found == origin) {
+          produce minus(left: originRoom, right: 1)
+        } else {
+          produce originRoom
+        },
+        totalRoom: minus(left: totalRoom, right: 1),
+      )
+      produce TrimmedIdle(
+        context: next,
+        idle: IdleConnection(origin: found, transport: transport, older: kept),
+      )
+    },
+  }
+}
+
+function openTransport(
+  context: =ClientContext,
+  origin: Origin,
+  deadline: Int,
+): =OpenTransportStep {
+  return match remainingMilliseconds(deadline: deadline) {
+    Err(HttpClientError(message)) => TransportOpenFailed(context: context, message: message),
+    Ok(connectTimeout) => match tcp.connect(
+      host: origin.host,
+      port: origin.port,
+      timeoutMilliseconds: connectTimeout,
+    ) {
+      Err(error) => TransportOpenFailed(
+        context: context,
+        message: "cannot connect to " + origin.host + ": " + inspect(error),
+      ),
+      Ok(=socket) => {
+        let SocketDetached(reactor: =reactor, handle: handle) = tcp.detach(socket: socket)
+        let connection = tcp.connection(handle: handle)
+        produce if (origin.secure) {
+          produce secureTransport(
+            context: context,
+            reactor: reactor,
+            connection: connection,
+            host: origin.host,
+            deadline: deadline,
+          )
+        } else {
+          produce TransportOpened(
+            context: context,
+            transport: PlainTransport(reactor: reactor, connection: connection),
+          )
+        }
+      },
+    },
+  }
+}
+
+function secureTransport(
+  context: =ClientContext,
+  reactor: =Reactor,
+  connection: Connection,
+  host: String,
+  deadline: Int,
+): =OpenTransportStep {
+  return match remainingMilliseconds(deadline: deadline) {
+    Err(HttpClientError(message)) => {
+      releaseReactor(reactor: reactor)
+      produce TransportOpenFailed(context: context, message: message)
+    },
+    Ok(handshakeTimeout) => match tls.connectClientWithContext(
+      context: context,
+      reactor: reactor,
+      connection: connection,
+      serverName: host,
+      timeoutMilliseconds: handshakeTimeout,
+    ) {
+      ClientContextConnectFailed(=next, =failed, error) => {
+        releaseReactor(reactor: failed)
+        produce TransportOpenFailed(
+          context: next,
+          message: "cannot establish TLS with " + host + ": " + inspect(error),
+        )
+      },
+      ClientContextConnected(=next, =session) => TransportOpened(
+        context: next,
+        transport: TlsTransport(stream: session),
+      ),
+    },
+  }
+}
+
+/// Everything the caller needed has arrived by now, so an unclean close loses
+/// no data and is not reported.
+function closeTransport(context: =ClientContext, transport: =Transport): =ClientContext {
+  return match transport {
+    PlainTransport(=reactor, _) => {
+      releaseReactor(reactor: reactor)
+      produce context
+    },
+    TlsTransport(=session) => {
+      let ClosedWithContext(context: =next, result: _) = tls.closeWithContext(
+        context: context,
+        stream: session,
+      )
+      produce next
+    },
+  }
+}
+
+/// An idle connection must be silent. EOF means the server closed it, and any
+/// data would be taken for the start of the next response.
+function probeTransport(transport: =Transport): =ProbeStep {
+  return match transport {
+    TlsTransport(=session) => match tls.probeIdle(stream: session) {
+      TlsIdle(=quiet) => TransportIdle(transport: TlsTransport(stream: quiet)),
+      TlsNotIdle(=reactor, _) => {
+        releaseReactor(reactor: reactor)
+        produce TransportStale
+      },
+    },
+    PlainTransport(=reactor, connection) => match net.read(
+      reactor: reactor,
+      connection: connection,
+      maximumBytes: 1,
+    ) {
+      ReadWouldBlock(=next) => TransportIdle(
+        transport: PlainTransport(reactor: next, connection: connection),
+      ),
+      ReadData(=next, _) => {
+        releaseReactor(reactor: next)
+        produce TransportStale
+      },
+      ReadEnd(=next) => {
+        releaseReactor(reactor: next)
+        produce TransportStale
+      },
+      ReadFailed(=next, _) => {
+        releaseReactor(reactor: next)
+        produce TransportStale
+      },
+    },
+  }
+}
+
+function sendTransport(
+  transport: =Transport,
+  contents: Bytes,
+  deadline: Int,
+): =SendTransportStep {
+  return match transport {
+    PlainTransport(=reactor, connection) => sendPlain(
+      reactor: reactor,
+      connection: connection,
+      contents: contents,
+      offset: 0,
+      deadline: deadline,
+    ),
+    TlsTransport(=session) => match remainingMilliseconds(deadline: deadline) {
+      Err(HttpClientError(message)) => {
+        let _ = tls.close(stream: session)
+        produce TransportSendFailed(message: message)
+      },
+      Ok(timeout) => match tls.write(
+        stream: session,
+        contents: contents,
+        timeoutMilliseconds: timeout,
+      ) {
+        TlsWritten(=next) => TransportSent(transport: TlsTransport(stream: next)),
+        TlsWriteFailed(=reactor, error) => {
+          releaseReactor(reactor: reactor)
+          produce TransportSendFailed(message: "cannot send HTTP request: " + inspect(error))
+        },
+      },
+    },
+  }
+}
+
+function sendPlain(
+  reactor: =Reactor,
+  connection: Connection,
+  contents: Bytes,
+  offset: Int,
+  deadline: Int,
+): =SendTransportStep {
+  if (offset == bytes.length(of: contents)) {
+    return TransportSent(transport: PlainTransport(reactor: reactor, connection: connection))
+  }
+  return match net.writeFrom(
+    reactor: reactor,
+    connection: connection,
+    contents: contents,
+    from: offset,
+  ) {
+    WriteProgress(=next, count) => sendPlain(
+      reactor: next,
+      connection: connection,
+      contents: contents,
+      offset: plus(left: offset, right: count),
+      deadline: deadline,
+    ),
+    WriteFailed(=next, error) => sendFailed(reactor: next, message: inspect(error)),
+    WriteWouldBlock(=next) => match remainingWait(deadline: deadline) {
+      Err(HttpClientError(message)) => sendFailed(reactor: next, message: message),
+      Ok(timeout) => match net.watch(
+        reactor: next,
+        connection: connection,
+        interest: Writable,
+      ) {
+        WatchFailed(=failed, error) => sendFailed(reactor: failed, message: inspect(error)),
+        Watching(=watching) => match net.wait(reactor: watching, timeout: timeout) {
+          ReactorWaitFailed(=failed, error) => sendFailed(
+            reactor: failed,
+            message: inspect(error),
+          ),
+          WaitTimedOut(=expired) => sendFailed(reactor: expired, message: timedOut),
+          Ready(=ready, _) => match net.watch(
+            reactor: ready,
+            connection: connection,
+            interest: Readable,
+          ) {
+            WatchFailed(=failed, error) => sendFailed(reactor: failed, message: inspect(error)),
+            Watching(=restored) => sendPlain(
+              reactor: restored,
+              connection: connection,
+              contents: contents,
+              offset: offset,
+              deadline: deadline,
+            ),
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Close a connection whose outcome is already decided.
+function releaseReactor(reactor: =Reactor): void {
+  return match net.close(reactor: reactor) {
+    Ok(_) => void,
+    Err(_) => void,
+  }
+}
+
+function sendFailed(reactor: =Reactor, message: String): =SendTransportStep {
+  releaseReactor(reactor: reactor)
+  return TransportSendFailed(message: "cannot send HTTP request: " + message)
+}
+
+function receiveTransport(transport: =Transport, deadline: Int): =ReceiveTransportStep {
+  return match transport {
+    PlainTransport(=reactor, connection) => receivePlain(
+      reactor: reactor,
+      connection: connection,
+      deadline: deadline,
+    ),
+    TlsTransport(=session) => match remainingMilliseconds(deadline: deadline) {
+      Err(HttpClientError(message)) => {
+        let _ = tls.close(stream: session)
+        produce TransportReceiveFailed(message: message)
+      },
+      Ok(timeout) => match tls.read(
+        stream: session,
+        maximumBytes: responseReadBytes,
+        timeoutMilliseconds: timeout,
+      ) {
+        TlsData(=next, chunk) => TransportData(
+          transport: TlsTransport(stream: next),
+          bytes: chunk,
+        ),
+        TlsEnd(=next) => TransportEnd(transport: TlsTransport(stream: next)),
+        TlsReadFailed(=reactor, error) => {
+          releaseReactor(reactor: reactor)
+          produce TransportReceiveFailed(
+            message: "cannot read HTTP response: " + inspect(error),
+          )
+        },
+      },
+    },
+  }
+}
+
+function receivePlain(
+  reactor: =Reactor,
+  connection: Connection,
+  deadline: Int,
+): =ReceiveTransportStep {
+  return match remainingWait(deadline: deadline) {
+    Err(HttpClientError(message)) => receiveFailed(reactor: reactor, message: message),
+    Ok(timeout) => match net.read(
+      reactor: reactor,
+      connection: connection,
+      maximumBytes: responseReadBytes,
+    ) {
+      ReadData(=next, chunk) => TransportData(
+        transport: PlainTransport(reactor: next, connection: connection),
+        bytes: chunk,
+      ),
+      ReadEnd(=next) => TransportEnd(
+        transport: PlainTransport(reactor: next, connection: connection),
+      ),
+      ReadFailed(=next, error) => receiveFailed(reactor: next, message: inspect(error)),
+      ReadWouldBlock(=next) => match net.wait(reactor: next, timeout: timeout) {
+        Ready(=ready, _) => receivePlain(
+          reactor: ready,
+          connection: connection,
+          deadline: deadline,
+        ),
+        WaitTimedOut(=expired) => receiveFailed(reactor: expired, message: timedOut),
+        ReactorWaitFailed(=failed, error) => receiveFailed(
+          reactor: failed,
+          message: inspect(error),
+        ),
+      },
+    },
+  }
+}
+
+function receiveFailed(reactor: =Reactor, message: String): =ReceiveTransportStep {
+  releaseReactor(reactor: reactor)
+  return TransportReceiveFailed(message: "cannot read HTTP response: " + message)
+}
+
+let timedOut: String = "HTTP request timed out"
+
+function deadlineAfter(milliseconds: Int): Result<Int, HttpClientError> {
+  return match clock.monotonicMilliseconds(unused: 0) {
+    Err(error) => invalid(message: "cannot read the monotonic clock: " + inspect(error)),
+    Ok(now) => Ok(plus(left: now, right: milliseconds)),
+  }
+}
+
+/// At least 1, or an error once the deadline has passed.
+function remainingMilliseconds(deadline: Int): Result<Int, HttpClientError> {
+  return match clock.monotonicMilliseconds(unused: 0) {
+    Err(error) => invalid(message: "cannot read the monotonic clock: " + inspect(error)),
+    Ok(now) => if (now >= deadline) {
+      produce invalid(message: timedOut)
+    } else {
+      produce Ok(minus(left: deadline, right: now))
+    },
+  }
+}
+
+function remainingWait(deadline: Int): Result<WaitTimeout, HttpClientError> {
+  let milliseconds = try remainingMilliseconds(deadline: deadline)
+  return match net.waitTimeout(milliseconds: milliseconds) {
+    Ok(timeout) => Ok(timeout),
+    Err(error) => invalid(message: inspect(error)),
+  }
+}
+
+// Offsets, sizes and millisecond deadlines here are bounded far below the
+// integer range, so overflow is a broken invariant.
+function plus(left: Int, right: Int): Int {
+  return match left + right {
+    Ok(value) => value,
+    Err(_) => panic("HTTP pool arithmetic overflow"),
+  }
+}
+
+function minus(left: Int, right: Int): Int {
+  return match left - right {
+    Ok(value) => value,
+    Err(_) => panic("HTTP pool arithmetic overflow"),
+  }
+}
+
+function exchange(
+  transport: =Transport,
+  request: PooledRequest,
+  deadline: Int,
+): =ExchangeStep {
+  return match sendTransport(
+    transport: transport,
+    contents: request.message,
+    deadline: deadline,
+  ) {
+    TransportSendFailed(message) => ExchangeFailed(message: message, at: BeforeResponse),
+    TransportSent(=sent) => readResponse(
+      transport: sent,
+      buffer: bytes.empty,
+      scanned: 0,
+      headBytes: 0,
+      request: request,
+      deadline: deadline,
+    ),
+  }
+}
+
+/// A response this client will not accept: its connection cannot be trusted
+/// to be at a message boundary.
+function rejectResponse(transport: =Transport, message: String): =ExchangeStep {
+  discardTransport(transport: transport)
+  return ExchangeFailed(message: message, at: DuringResponse)
+}
+
+function discardTransport(transport: =Transport): void {
+  return match transport {
+    PlainTransport(=reactor, _) => releaseReactor(reactor: reactor),
+    TlsTransport(=session) => {
+      let _ = tls.close(stream: session)
+      produce void
+    },
+  }
+}
+
+/// Read heads until the final one, skipping 1xx responses. `scanned` is where
+/// the search for the end of the head resumes, and `headBytes` counts the
+/// heads already skipped, so together they stay within one bound.
+function readResponse(
+  transport: =Transport,
+  buffer: Bytes,
+  scanned: Int,
+  headBytes: Int,
+  request: PooledRequest,
+  deadline: Int,
+): =ExchangeStep {
+  let length = bytes.length(of: buffer)
+  return match bytes.indexOf(in: buffer, needle: headEnd, from: scanned) {
+    None => if (plus(left: headBytes, right: length) > maximumResponseHeadBytes) {
+      produce rejectResponse(
+        transport: transport,
+        message: "HTTP response headers exceed 262144 bytes",
+      )
+    } else {
+      produce match receiveTransport(transport: transport, deadline: deadline) {
+        TransportReceiveFailed(message) => ExchangeFailed(
+          message: message,
+          at: if (length == 0 && headBytes == 0) {
+            produce BeforeResponse
+          } else {
+            produce DuringResponse
+          },
+        ),
+        TransportEnd(=ended) => {
+          discardTransport(transport: ended)
+          produce ExchangeFailed(
+            message: "server closed the connection before a complete HTTP response head",
+            at: if (length == 0 && headBytes == 0) {
+              produce BeforeResponse
+            } else {
+              produce DuringResponse
+            },
+          )
+        },
+        TransportData(=next, chunk) => readResponse(
+          transport: next,
+          buffer: bytes.concat(left: buffer, right: chunk),
+          // The terminator may straddle the two reads.
+          scanned: if (length > 3) {
+            produce minus(left: length, right: 3)
+          } else {
+            produce 0
+          },
+          headBytes: headBytes,
+          request: request,
+          deadline: deadline,
+        ),
+      }
+    },
+    Some(end) => {
+      let bodyAt = plus(left: end, right: 4)
+      let consumed = plus(left: headBytes, right: bodyAt)
+      produce if (consumed > maximumResponseHeadBytes) {
+        produce rejectResponse(
+          transport: transport,
+          message: "HTTP response headers exceed 262144 bytes",
+        )
+      } else {
+        produce match parsePooledHead(
+          head: bytes.slice(of: buffer, from: 0, to: end),
+          method: request.method,
+        ) {
+          Err(error) => rejectResponse(transport: transport, message: error.message),
+          Ok(head) => if (head.status == 101) {
+            produce rejectResponse(
+              transport: transport,
+              message: "server switched protocols without being asked to",
+            )
+          } else if (head.status < 200) {
+            produce readResponse(
+              transport: transport,
+              buffer: bytes.slice(of: buffer, from: bodyAt, to: length),
+              scanned: 0,
+              headBytes: consumed,
+              request: request,
+              deadline: deadline,
+            )
+          } else {
+            produce readBody(
+              transport: transport,
+              buffer: buffer,
+              at: bodyAt,
+              head: head,
+              maximumResponseBytes: request.maximumResponseBytes,
+              deadline: deadline,
+            )
+          },
+        }
+      }
+    },
+  }
+}
+
+function readBody(
+  transport: =Transport,
+  buffer: Bytes,
+  at: Int,
+  head: ResponseHeadParts,
+  maximumResponseBytes: Int,
+  deadline: Int,
+): =ExchangeStep {
+  let =body = match head.framing {
+    NoBody => BodyRead(transport: transport, buffer: buffer, at: at, reversedBody: []),
+    FixedBody(length) => if (length > maximumResponseBytes) {
+      discardTransport(transport: transport)
+      produce BodyFailed(message: bodyTooLarge)
+    } else {
+      produce readExactly(
+        transport: transport,
+        buffer: buffer,
+        at: at,
+        remaining: length,
+        reversedBody: [],
+        deadline: deadline,
+      )
+    },
+    ChunkedBody => readPooledChunks(
+      transport: transport,
+      buffer: buffer,
+      at: at,
+      reversedBody: [],
+      room: maximumResponseBytes,
+      deadline: deadline,
+    ),
+    UntilClose => readToEnd(
+      transport: transport,
+      buffer: buffer,
+      at: at,
+      reversedBody: [],
+      room: maximumResponseBytes,
+      deadline: deadline,
+    ),
+  }
+  return match body {
+    BodyFailed(message) => ExchangeFailed(message: message, at: DuringResponse),
+    BodyRead(=finished, rest, end, reversedBody) => Exchanged(
+      transport: finished,
+      response: ClientResponse(
+        status: head.status,
+        headerBlock: head.headerBlock,
+        body: bytes.concatAll(chunks: list.reverse(of: reversedBody)),
+      ),
+      // Bytes past the response would be taken for the start of the next one.
+      reuse: if (end == bytes.length(of: rest)) {
+        produce head.reuse
+      } else {
+        produce MustClose
+      },
+    ),
+  }
+}
+
+let bodyTooLarge: String = "HTTP response body exceeded maximumResponseBytes"
+
+function readExactly(
+  transport: =Transport,
+  buffer: Bytes,
+  at: Int,
+  remaining: Int,
+  reversedBody: List<Bytes>,
+  deadline: Int,
+): =BodyStep {
+  if (remaining == 0) {
+    return BodyRead(transport: transport, buffer: buffer, at: at, reversedBody: reversedBody)
+  }
+  let length = bytes.length(of: buffer)
+  let available = minus(left: length, right: at)
+  if (available > 0) {
+    let taken = if (available > remaining) { produce remaining } else { produce available }
+    let end = plus(left: at, right: taken)
+    return readExactly(
+      transport: transport,
+      buffer: buffer,
+      at: end,
+      remaining: minus(left: remaining, right: taken),
+      reversedBody: list.prepend(
+        item: bytes.slice(of: buffer, from: at, to: end),
+        onto: reversedBody,
+      ),
+      deadline: deadline,
+    )
+  }
+  return match receiveTransport(transport: transport, deadline: deadline) {
+    TransportReceiveFailed(message) => BodyFailed(message: message),
+    TransportEnd(=ended) => {
+      discardTransport(transport: ended)
+      produce BodyFailed(message: "server closed the connection inside an HTTP response body")
+    },
+    TransportData(=next, chunk) => readExactly(
+      transport: next,
+      buffer: chunk,
+      at: 0,
+      remaining: remaining,
+      reversedBody: reversedBody,
+      deadline: deadline,
+    ),
+  }
+}
+
+/// A body delimited by the end of the connection. Over TLS only close_notify
+/// ends it; a bare TCP close is a read failure, so truncation is detected.
+function readToEnd(
+  transport: =Transport,
+  buffer: Bytes,
+  at: Int,
+  reversedBody: List<Bytes>,
+  room: Int,
+  deadline: Int,
+): =BodyStep {
+  let length = bytes.length(of: buffer)
+  let available = minus(left: length, right: at)
+  if (available > room) {
+    discardTransport(transport: transport)
+    return BodyFailed(message: bodyTooLarge)
+  }
+  let collected = list.prepend(
+    item: bytes.slice(of: buffer, from: at, to: length),
+    onto: reversedBody,
+  )
+  return match receiveTransport(transport: transport, deadline: deadline) {
+    TransportReceiveFailed(message) => BodyFailed(message: message),
+    TransportEnd(=ended) => BodyRead(
+      transport: ended,
+      buffer: bytes.empty,
+      at: 0,
+      reversedBody: collected,
+    ),
+    TransportData(=next, chunk) => readToEnd(
+      transport: next,
+      buffer: chunk,
+      at: 0,
+      reversedBody: collected,
+      room: minus(left: room, right: available),
+      deadline: deadline,
+    ),
+  }
+}
+
+/// RFC 9112 section 7.1. `room` is how much more body the caller accepts.
+function readPooledChunks(
+  transport: =Transport,
+  buffer: Bytes,
+  at: Int,
+  reversedBody: List<Bytes>,
+  room: Int,
+  deadline: Int,
+): =BodyStep {
+  return match readLine(transport: transport, buffer: buffer, at: at, deadline: deadline) {
+    LineFailed(message) => BodyFailed(message: message),
+    LineRead(=afterSize, sized, dataAt, line) => match chunkSize(line: line) {
+      None => {
+        discardTransport(transport: afterSize)
+        produce BodyFailed(message: "invalid HTTP chunk size")
+      },
+      Some(0) => skipTrailers(
+        transport: afterSize,
+        buffer: sized,
+        at: dataAt,
+        reversedBody: reversedBody,
+        room: maximumResponseHeadBytes,
+        deadline: deadline,
+      ),
+      Some(size) => if (size > room) {
+        discardTransport(transport: afterSize)
+        produce BodyFailed(message: bodyTooLarge)
+      } else {
+        produce match readExactly(
+          transport: afterSize,
+          buffer: sized,
+          at: dataAt,
+          remaining: size,
+          reversedBody: reversedBody,
+          deadline: deadline,
+        ) {
+          BodyFailed(message) => BodyFailed(message: message),
+          BodyRead(=afterData, filled, dataEnd, collected) => match readLine(
+            transport: afterData,
+            buffer: filled,
+            at: dataEnd,
+            deadline: deadline,
+          ) {
+            LineFailed(message) => BodyFailed(message: message),
+            LineRead(=afterChunk, rest, next, terminator) => if (
+              bytes.length(of: terminator) == 0
+            ) {
+              produce readPooledChunks(
+                transport: afterChunk,
+                buffer: rest,
+                at: next,
+                reversedBody: collected,
+                room: minus(left: room, right: size),
+                deadline: deadline,
+              )
+            } else {
+              discardTransport(transport: afterChunk)
+              produce BodyFailed(message: "HTTP chunk is longer than its declared size")
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Trailer fields are discarded: none of them may change the framing.
+function skipTrailers(
+  transport: =Transport,
+  buffer: Bytes,
+  at: Int,
+  reversedBody: List<Bytes>,
+  room: Int,
+  deadline: Int,
+): =BodyStep {
+  return match readLine(transport: transport, buffer: buffer, at: at, deadline: deadline) {
+    LineFailed(message) => BodyFailed(message: message),
+    LineRead(=next, rest, end, line) => {
+      let used = plus(left: bytes.length(of: line), right: 2)
+      produce if (used == 2) {
+        produce BodyRead(transport: next, buffer: rest, at: end, reversedBody: reversedBody)
+      } else if (used > room) {
+        discardTransport(transport: next)
+        produce BodyFailed(message: "HTTP trailers exceed 262144 bytes")
+      } else {
+        produce skipTrailers(
+          transport: next,
+          buffer: rest,
+          at: end,
+          reversedBody: reversedBody,
+          room: minus(left: room, right: used),
+          deadline: deadline,
+        )
+      }
+    },
+  }
+}
+
+/// One CRLF-terminated line without its terminator. A bare CR or LF is an
+/// error: implementations disagree on whether it ends the line, which is how
+/// chunked messages are smuggled.
+function readLine(
+  transport: =Transport,
+  buffer: Bytes,
+  at: Int,
+  deadline: Int,
+): =LineStep {
+  return match bytes.indexOf(in: buffer, needle: crlf, from: at) {
+    Some(end) => {
+      let line = bytes.slice(of: buffer, from: at, to: end)
+      produce if (bytes.length(of: line) > maximumChunkLineBytes || lineBreaks(in: line) > 0) {
+        discardTransport(transport: transport)
+        produce LineFailed(message: "invalid HTTP chunk line")
+      } else {
+        produce LineRead(
+          transport: transport,
+          buffer: buffer,
+          at: plus(left: end, right: 2),
+          line: line,
+        )
+      }
+    },
+    None => {
+      let unread = bytes.slice(of: buffer, from: at, to: bytes.length(of: buffer))
+      produce if (bytes.length(of: unread) > maximumChunkLineBytes) {
+        discardTransport(transport: transport)
+        produce LineFailed(message: "invalid HTTP chunk line")
+      } else {
+        produce match receiveTransport(transport: transport, deadline: deadline) {
+          TransportReceiveFailed(message) => LineFailed(message: message),
+          TransportEnd(=ended) => {
+            discardTransport(transport: ended)
+            produce LineFailed(
+              message: "server closed the connection inside a chunked HTTP response",
+            )
+          },
+          TransportData(=next, chunk) => readLine(
+            transport: next,
+            buffer: bytes.concat(left: unread, right: chunk),
+            at: 0,
+            deadline: deadline,
+          ),
+        }
+      }
+    },
+  }
+}
+
+function lineBreaks(in: Bytes): Int {
+  let carriageReturn = bytes.indexOf(in: in, needle: bytes.u8(of: 13), from: 0)
+  let lineFeed = bytes.indexOf(in: in, needle: bytes.u8(of: 10), from: 0)
+  return if (carriageReturn == None && lineFeed == None) { produce 0 } else { produce 1 }
+}
+
+/// chunk-size [ BWS ";" chunk-ext ]
+function chunkSize(line: Bytes): Option<Int> {
+  let end = digitsEnd(of: line, at: 0, radix: 16)
+  let extension = skipBlanks(of: line, at: end)
+  let extended = match bytes.readU8(of: line, at: extension) {
+    Ok(59) => true,
+    _ => false,
+  }
+  return if (end == bytes.length(of: line) || extended) {
+    produce digits(of: line, from: 0, to: end, radix: 16)
+  } else {
+    produce None
+  }
+}
+
+function skipBlanks(of: Bytes, at: Int): Int {
+  return match bytes.readU8(of: of, at: at) {
+    Ok(32) | Ok(9) => skipBlanks(of: of, at: plus(left: at, right: 1)),
+    _ => at,
+  }
+}
+
+function digitsEnd(of: Bytes, at: Int, radix: Int): Int {
+  return match digitAt(of: of, at: at, radix: radix) {
+    None => at,
+    Some(_) => digitsEnd(of: of, at: plus(left: at, right: 1), radix: radix),
+  }
+}
+
+/// The number spelled by exactly the digits in [from, to), or None when there
+/// are none, one is invalid, or there are more than 12.
+function digits(of: Bytes, from: Int, to: Int, radix: Int): Option<Int> {
+  let count = minus(left: to, right: from)
+  return if (count < 1 || count > 12) {
+    produce None
+  } else {
+    produce digitsFrom(of: of, at: from, to: to, radix: radix, value: 0)
+  }
+}
+
+function digitsFrom(of: Bytes, at: Int, to: Int, radix: Int, value: Int): Option<Int> {
+  if (at == to) {
+    return Some(value)
+  }
+  return match digitAt(of: of, at: at, radix: radix) {
+    None => None,
+    Some(digit) => match value * radix {
+      Err(_) => None,
+      Ok(scaled) => digitsFrom(
+        of: of,
+        at: plus(left: at, right: 1),
+        to: to,
+        radix: radix,
+        value: plus(left: scaled, right: digit),
+      ),
+    },
+  }
+}
+
+function digitAt(of: Bytes, at: Int, radix: Int): Option<Int> {
+  return match bytes.readU8(of: of, at: at) {
+    Err(_) => None,
+    Ok(code) => if (code >= 48 && code <= 57) {
+      produce Some(minus(left: code, right: 48))
+    } else if (radix == 16 && code >= 97 && code <= 102) {
+      produce Some(minus(left: code, right: 87))
+    } else if (radix == 16 && code >= 65 && code <= 70) {
+      produce Some(minus(left: code, right: 55))
+    } else {
+      produce None
+    },
+  }
+}
+
+/// Parse a status line and header lines, without the final empty line.
+function parsePooledHead(head: Bytes, method: PooledMethod): Result<ResponseHeadParts, HttpClientError> {
+  let decoded = match bytes.toUtf8(of: head) {
+    None => invalid(message: "HTTP response headers are not valid UTF-8"),
+    Some(value) => Ok(value),
+  }
+  let text = try decoded
+  return match string.split(of: text, separator: "\u{D}\n") {
+    [] => invalid(message: "HTTP response head is empty"),
+    [statusLine, ...lines] => {
+      let version = string.slice(of: statusLine, from: 0, to: 9)
+      let encoded = bytes.fromUtf8(of: statusLine)
+      let separator = bytes.readU8(of: encoded, at: 12)
+      let validEnd = separator == Ok(32) || bytes.length(of: encoded) == 12
+      let status = match digits(of: encoded, from: 9, to: 12, radix: 10) {
+        Some(value) => value,
+        None => 0,
+      }
+      produce if ((version != "HTTP/1.1 " && version != "HTTP/1.0 ") || !validEnd
+        || status < 100 || lineBreaks(in: encoded) > 0) {
+        produce invalid(message: "invalid HTTP response status line")
+      } else {
+        let oldVersion = version == "HTTP/1.0 "
+        let fields = try readFields(lines: lines, fields: HeadFields(
+          contentLength: None,
+          chunked: false,
+          // HTTP/1.0 connections are never kept, whatever the server offers.
+          reuse: if (oldVersion) { produce MustClose } else { produce Reusable },
+        ))
+        let framing = try responseFraming(
+          fields: fields,
+          status: status,
+          method: method,
+          oldVersion: oldVersion,
+        )
+        produce Ok(ResponseHeadParts(
+          status: status,
+          headerBlock: headerText(lines: lines),
+          framing: framing,
+          // A 204 cannot have a body, so one that declares a body is about to
+          // send bytes that belong to no response.
+          reuse: if (framing == UntilClose || (status == 204
+            && (fields.chunked || (fields.contentLength != None
+              && fields.contentLength != 0)))) {
+            produce MustClose
+          } else {
+            produce fields.reuse
+          },
+        ))
+      }
+    },
+  }
+}
+
+function headerText(lines: List<String>): String {
+  return match lines {
+    [] => "",
+    _ => string.join(items: lines, separator: "\u{D}\n") + "\u{D}\n",
+  }
+}
+
+/// RFC 9112 section 6.3.
+function responseFraming(
+  fields: HeadFields,
+  status: Int,
+  method: PooledMethod,
+  oldVersion: Bool,
+): Result<Framing, HttpClientError> {
+  if (fields.chunked && (oldVersion || fields.contentLength != None)) {
+    return invalid(message: "HTTP response has conflicting message framing")
+  }
+  if (status < 200 || status == 204 || status == 304 || method == PooledHead) {
+    return Ok(NoBody)
+  }
+  if (fields.chunked) {
+    return Ok(ChunkedBody)
+  }
+  return match fields.contentLength {
+    Some(length) => Ok(FixedBody(length: length)),
+    None => Ok(UntilClose),
+  }
+}
+
+function readFields(
+  lines: List<String>,
+  fields: HeadFields,
+): Result<HeadFields, HttpClientError> {
+  return match lines {
+    [] => Ok(fields),
+    [line, ...rest] => {
+      let next = try readField(line: line, fields: fields)
+      produce readFields(lines: rest, fields: next)
+    },
+  }
+}
+
+/// A line without a valid field name directly before its colon is rejected,
+/// which covers obsolete line folding and whitespace before the colon.
+function readField(line: String, fields: HeadFields): Result<HeadFields, HttpClientError> {
+  let colon = match string.indexOf(of: line, needle: ":", from: 0) {
+    None => 0,
+    Some(at) => at,
+  }
+  let name = string.toLowerCase(of: string.slice(of: line, from: 0, to: colon))
+  let value = trimBlanks(text: string.slice(
+    of: line,
+    from: plus(left: colon, right: 1),
+    to: string.length(of: line),
+  ))
+  return match name {
+    "content-length" => {
+      let encoded = bytes.fromUtf8(of: value)
+      let length = digits(of: encoded, from: 0, to: bytes.length(of: encoded), radix: 10)
+      produce if (length == None
+        || (fields.contentLength != None && fields.contentLength != length)) {
+        produce invalid(message: "invalid HTTP Content-Length")
+      } else {
+        produce Ok(HeadFields(
+          contentLength: Some(length),
+          chunked: fields.chunked,
+          reuse: fields.reuse,
+        ))
+      }
+    },
+    "transfer-encoding" => if (fields.chunked || string.toLowerCase(of: value) != "chunked") {
+      produce invalid(message: "unsupported HTTP Transfer-Encoding")
+    } else {
+      produce Ok(HeadFields(
+        contentLength: fields.contentLength,
+        chunked: true,
+        reuse: fields.reuse,
+      ))
+    },
+    // Anything but a plain keep-alive closes, so an option this client does
+    // not know cannot keep a connection open.
+    "connection" => Ok(HeadFields(
+      contentLength: fields.contentLength,
+      chunked: fields.chunked,
+      reuse: if (string.toLowerCase(of: value) == "keep-alive") {
+        produce fields.reuse
+      } else {
+        produce MustClose
+      },
+    )),
+    _ => match http.header(name: name, value: value) {
+      Ok(_) => Ok(fields),
+      Err(HttpError(message)) => invalid(message: "invalid HTTP response header: " + message),
+    },
+  }
+}
+
+/// Optional whitespace around a field value is SP and HTAB only.
+function trimBlanks(text: String): String {
+  let encoded = bytes.fromUtf8(of: text)
+  let from = skipBlanks(of: encoded, at: 0)
+  let to = blanksBefore(of: encoded, end: bytes.length(of: encoded), from: from)
+  return match bytes.toUtf8(of: bytes.slice(of: encoded, from: from, to: to)) {
+    Some(value) => value,
+    None => panic("trimming ASCII blanks broke UTF-8"),
+  }
+}
+
+function blanksBefore(of: Bytes, end: Int, from: Int): Int {
+  if (end <= from) {
+    return from
+  }
+  let last = minus(left: end, right: 1)
+  return match bytes.readU8(of: of, at: last) {
+    Ok(32) | Ok(9) => blanksBefore(of: of, end: last, from: from),
+    _ => end,
+  }
 }
