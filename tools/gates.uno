@@ -659,6 +659,8 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "http_server_loopback", source: "src/corpus/posix/http_server_loopback.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "http_server_streaming_body", source: "src/corpus/posix/http_server_streaming_body.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "http_server_shared_port", source: "tests/build_programs/http_server_shared_port.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "parallel_demo", source: "tests/build_programs/parallel_demo.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "arc_move_fbip", source: "tests/build_programs/arc_move_fbip.uno", check: NativeExpected(profile: FastNative, expected: 42)),
     NativeCase(name: "http_request_target_canonical", source: "tests/build_programs/http_request_target_canonical.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "http_header_name_tokens", source: "tests/build_programs/http_header_name_tokens.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "http_streaming_bodies_demo", source: "tests/build_programs/http_streaming_bodies_demo.uno", check: NativeZero(profile: FastNative)),

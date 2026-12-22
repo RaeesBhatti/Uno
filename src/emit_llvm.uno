@@ -3173,10 +3173,10 @@ let jsonKernelWriter: String = ""
     + "  return result;\n"
     + "}\n"
 
-/// Private native executor used only by the self-hosted compiler's finite
-/// module-check batch. The caller's thread participates; N lanes therefore
-/// require only N-1 pthreads. Jobs and the unary operation stay owned by the
-/// synchronous caller until every worker has joined.
+/// Native fork-join worker runtime shared by compiler batches and `posix:parallel`.
+/// The caller's thread participates; N lanes therefore require only N-1 pthreads.
+/// Jobs and the unary operation stay owned by the synchronous caller until every
+/// worker has joined.
 function emitModuleCheckRuntime(seed: Int): String {
   if (seed < 0) {
     return ""
@@ -3195,10 +3195,10 @@ function emitModuleCheckRuntime(seed: Int): String {
     + "  _Atomic int64_t next;\n"
     + "  UnoVal *outcomes;\n} UnoModuleCheckBatch;\n\n"
     + "static void uno_module_check_report(const char *operation, int code) {\n"
-    + "  dprintf(STDERR_FILENO, \"uno module checks: %s failed with code %d\\n\", operation, code);\n"
+    + "  dprintf(STDERR_FILENO, \"uno parallel: %s failed with code %d\\n\", operation, code);\n"
     + "}\n\n"
     + "static UnoVal uno_module_check_error(const char *operation, int code) {\n"
-    + "  uno_module_check_report(operation, code);\n"
+    + "  (void)operation;\n"
     + "  return uno_v_err(uno_v_int((int64_t)code));\n"
     + "}\n\n"
     + "static void uno_module_check_join_fatal(int code) {\n"
@@ -3274,6 +3274,9 @@ function emitModuleCheckRuntime(seed: Int): String {
     + "    threads = (pthread_t *)calloc((size_t)worker_count, sizeof(pthread_t));\n"
     + "    if (threads == NULL) { free(outcomes); return uno_module_check_error(\"thread allocation\", ENOMEM); }\n"
     + "  }\n"
+  + "  if (count > 1 && worker_count > 0) {\n"
+    + "    UnoVal warm_item = uno_list_get(jobs, 1);\n"
+    + "    uno_arc_release(warm_item);\n  }\n"
     + "  uno_arc_mark_mt(jobs);\n"
     + "  uno_arc_mark_mt(operation);\n"
     + "  UnoModuleCheckBatch batch = { .jobs = jobs, .operation = operation, .count = count, .next = 0, .outcomes = outcomes };\n"
