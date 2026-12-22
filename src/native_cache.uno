@@ -17,7 +17,6 @@ import "uno:string"
 import "uno:int"
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
-import "posix:env"
 import "posix:path" as hostPath
 import "file:./modules.uno" as modules
 import { type SourceOverlay } from "file:./modules.uno"
@@ -110,7 +109,7 @@ export function key(cache: RunCache, inputs: NativeBuildInputs, profile: NativeP
     operation: "hash run cache inputs",
   )
   let material = "uno-native-run-cache-v1\n"
-    + compilationEnvironment(names: compilationVariables)
+    + inheritedEnvironment()
     + "profile=" + pipeline.nativeProfileName(profile: profile) + "\n"
     + "target=" + inputs.triple + "\n"
     + "units=" + int.toString(of: inputs.units) + "\n"
@@ -439,27 +438,24 @@ export function sourceKey(cache: RunCache, source: String, profile: NativeProfil
   let identities = try hashFiles(cache: cache, files: appendAll(values: [compiler, tools.opt, tools.clang], onto: libraryFiles))
   let material = "uno-source-cache-v1\n" + inspect(source) + "\n" + inspect(cwd) + "\n"
     + inspect(library) + "\n" + tools.triple + "\n" + int.toString(of: tools.processors) + "\n" + pipeline.nativeProfileName(profile: profile) + "\n"
-    + compilationEnvironment(names: compilationVariables) + identities
+    + inheritedEnvironment() + identities
   return Ok(SourceKey(digest: try hashText(cache: cache, contents: material), tools: tools, source: source, profile: profile))
 }
 
-// Both compiler reads and inherited toolchain inputs. See R-SOURCE-CACHE.
+// Compiler reads and inherited toolchain inputs beyond the ones that select
+// generated code. See R-SOURCE-CACHE.
 let compilationVariables: List<String> = [
   "UNO_LIB", "UNO_OPT_BIN", "UNO_CLANG_BIN", "UNO_TARGET_TRIPLE", "PATH",
-  "HOME", "XDG_CONFIG_HOME", "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR",
-  "CLANG_NO_DEFAULT_CONFIG", "DEVELOPER_DIR", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "CCC_ADD_ARGS",
+  "UNO_NO_MOD_CACHE", "UNO_VERIFY_IR",
+  "DEVELOPER_DIR", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
   "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH",
-  "COMPILER_PATH", "GCC_EXEC_PREFIX", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
-  "IPHONEOS_DEPLOYMENT_TARGET", "CCC_OVERRIDE_OPTIONS", "SOURCE_DATE_EPOCH",
+  "COMPILER_PATH", "GCC_EXEC_PREFIX", "SOURCE_DATE_EPOCH",
   "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
   "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "ZERO_AR_DATE",
 ]
 
-function compilationEnvironment(names: List<String>): String {
-  return match names {
-    [] => "",
-    [name, ...rest] => name + "=" + inspect(env.get(name: name)) + "\n" + compilationEnvironment(names: rest),
-  }
+function inheritedEnvironment(): String {
+  return pipeline.compilationEnvironment(names: pipeline.codegenVariables) + pipeline.compilationEnvironment(names: compilationVariables)
 }
 
 /// Return a private copy only after validating the complete manifest and all
