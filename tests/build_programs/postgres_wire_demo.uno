@@ -122,7 +122,6 @@ export function main(): Int {
     return queryCode
   }
 
-  // Cursor-based decodeAt without slicing remaining tail
   if (wire.decodeAt(buffer: bytes.slice(of: row, from: 0, to: 4), offset: 0) != NeedMoreAt) {
     return 19
   }
@@ -155,7 +154,6 @@ export function main(): Int {
     return cursorCode
   }
 
-  // Pipelined queryBatch encoding
   if (wire.queryBatch(statements: []) != Ok(bytes.empty)) {
     return 25
   }
@@ -166,7 +164,6 @@ export function main(): Int {
     Err(_) => 26,
     Ok(batchBytes) => {
       let len = bytes.length(of: batchBytes)
-      // Must start with Parse ('P' = 80) and end with single Sync ([83, 0, 0, 0, 4]).
       let tailOk = match len - 5 {
         Err(_) => false,
         Ok(syncAt) => bytes.slice(of: batchBytes, from: syncAt, to: len)

@@ -61,7 +61,6 @@ function removeKey<K, V>(entries: List<Entry<K, V>>, key: K): List<Entry<K, V>> 
   }
 }
 
-/// `key` occurs in `entries`.
 function replaceKey<K, V>(entries: List<Entry<K, V>>, key: K, value: V): List<Entry<K, V>> {
   return match entries {
     [] => [],
