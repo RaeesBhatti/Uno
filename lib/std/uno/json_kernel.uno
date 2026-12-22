@@ -1,5 +1,5 @@
-// JSON parsing/writing is the target boundary. Typed schema traversal remains
-// ordinary Uno and is shared by native and web builds.
+// JSON parsing is the target boundary. Typed schema traversal, including direct
+// text encoding, remains ordinary Uno and is shared by native and web builds.
 
 import { type DecodeError, type EncodeError } from "uno:core"
 import { type Schema } from "uno:schema"
@@ -14,8 +14,5 @@ export function decode<T>(input: String, using: Schema<T>): Result<T, DecodeErro
 }
 
 export function encode<T>(value: T, using: Schema<T>): Result<String, EncodeError> {
-  return match schema.encodeValue(value: value, using: using) {
-    Ok(encoded) => jsonValue.stringify(value: encoded),
-    Err(error) => Err(error),
-  }
+  return schema.encodeJson(value: value, using: using)
 }
