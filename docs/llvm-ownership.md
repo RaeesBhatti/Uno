@@ -4,23 +4,66 @@ The zero-C native backend uses one explicit ownership convention for generated
 Uno values:
 
 - An expression result is owned (`+1`). Scalars have no lifetime operation.
-- Function parameters are borrowed for the dynamic call. A returned value is
-  owned and transfers to the caller.
-- A `let` transfers its initializer's owned value into its lexical slot. Reading
-  a non-linear local retains; leaving the scope releases the slot.
+- Every source function has two entries. Direct calls and tail calls move their
+  arguments into the private `@own.<name>` entry. C callers use `@<name>`, which
+  borrows its arguments for the dynamic call. A returned value is owned and
+  transfers to the caller.
+- A `let` transfers its initializer's owned value into its lexical slot. Leaving
+  the scope releases the slot. A read retains, unless it is the local's last use
+  (see below).
 - Returning an expression transfers that owned result after releasing every
   other live lexical slot. Reading a local first makes the returned reference
-  independent of the slot release.
-- Aggregate constructors borrow their arguments during the call and retain each
-  stored child. Field, index, and constructor-payload projections retain their
-  returned child.
+  independent of the slot release: the read either retains or empties the slot.
+- A direct call to a constructor with fields moves its arguments into the new
+  value through `@own.<Constructor>`, without touching their counts. C callers and
+  function references use `@<Constructor>`, which borrows its arguments and
+  retains each stored child. Lists, records built from runtime field names, and
+  `Some`/`Ok`/`Err` also retain what they store. Field, index, and
+  constructor-payload projections retain their returned child.
 - A closure retains every captured value in its environment. Its invocation
   borrows the closure, environment, and parameters and returns an owned value.
-- Ordinary Uno and runtime helper calls borrow arguments and return an owned
+- Runtime helper calls borrow arguments and return an owned
   value. Compiler-generated temporaries are released after their last use.
 - Direct host adapters borrow ordinary arguments for the synchronous call.
   Linear values are consumed only when the Uno signature says so; `*` explicitly
   borrows them. A host result becomes a fresh owned Uno value.
+
+## Last use
+
+When nothing that runs afterwards can read a local again, the read takes the
+slot's owner instead of retaining, and leaves unit in the slot. Every scope exit
+can therefore still release the slot. The emitter records what runs after each expression, in
+evaluation order: later statements, operands and arms, the code after an `if` or
+`match`, and lambdas that capture the name. A match guard counts both its own arm
+and every arm that runs when it fails. An expression whose value leaves the
+function has nothing after it.
+
+A local passed to the host with `*` anywhere in a function never moves there. The
+host may keep the address after the call, so the value lives until the local's
+scope ends. This holds only within one function: do not return a host address
+that points into a non-linear parameter.
+
+## Rebuilding a unique value in place
+
+A selected match arm, or a constructor `let`, gives up its value before the code
+that follows runs. `uno_arc_named_try_reuse` claims the block when that was its
+only owner:
+
+- Claimed: bound fields move out, unbound fields are released, and the block is
+  dead but still allocated. If the following code builds a constructor with the
+  same number of fields, the block waits in a frame slot. The first such
+  constructor on the path takes it, clears the slot, and writes the new value
+  into it (`@own.reuse.<Constructor>`). Every exit frees a block nobody took.
+- Not claimed: bound fields are retained first and the value is released after,
+  because another thread may destroy it as soon as this owner is gone.
+
+A rebuilt value gets a fresh initial count, so it is thread-confined or shared
+according to the thread that builds it. A block whose byte charge differs from the
+new value's size is freed instead; records built from runtime field names store
+their schema in the same block and are larger. An arm with a guard still gives up
+its value once the guard passes, but never rebuilds it in place.
+
+## Object graphs and layouts
 
 Uno aggregate graphs cannot form cycles. Values and fields are immutable; local
 `let` bindings are sequential rather than recursive; named-function recursion
