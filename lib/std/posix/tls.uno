@@ -451,6 +451,12 @@ export type =ReadStep =
   /// is returned to its owner.
   | TlsReadFailed(reactor: =Reactor, error: TlsError)
 
+export type =ReadTimeoutStep =
+  | TlsReadData(stream: =TlsStream, data: Bytes)
+  | TlsReadTimedOut(stream: =TlsStream)
+  | TlsReadEof(stream: =TlsStream)
+  | TlsReadTimeoutFailed(reactor: =Reactor, error: TlsError)
+
 export type =WriteStep =
   | TlsWritten(stream: =TlsStream)
   | TlsWriteFailed(reactor: =Reactor, error: TlsError)
@@ -2429,6 +2435,37 @@ export function read(
       Driven(=next, outcome) => match outcome {
         Received(value) => TlsData(stream: next, bytes: value),
         _ => TlsEnd(stream: next),
+      },
+    },
+  }
+}
+
+/// Unlike `read`, an idle deadline returns the still-open stream. TLS
+/// protocol failures and connection closure remain terminal.
+export function readOrTimeout(
+  stream: =TlsStream,
+  timeoutMilliseconds: Int,
+): =ReadTimeoutStep {
+  return match budgetFor(milliseconds: timeoutMilliseconds, operation: "tls.readOrTimeout") {
+    Err(error) => TlsReadTimeoutFailed(reactor: abandon(stream: stream), error: error),
+    Ok(budget) => match drive(
+      stream: stream,
+      action: ReceivePlain(maximumBytes: 65536),
+      budget: budget,
+    ) {
+      Driven(=next, outcome) => match outcome {
+        Received(value) => TlsReadData(stream: next, data: value),
+        _ => TlsReadEof(stream: next),
+      },
+      DriveFailed(=next, error) => match error {
+        TlsTransportFailed(failure) => match failure.kind {
+          TimedOut => TlsReadTimedOut(stream: next),
+          _ => TlsReadTimeoutFailed(
+            reactor: abandon(stream: next),
+            error: TlsTransportFailed(error: failure),
+          ),
+        },
+        _ => TlsReadTimeoutFailed(reactor: abandon(stream: next), error: error),
       },
     },
   }

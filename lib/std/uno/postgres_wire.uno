@@ -17,6 +17,21 @@ export type Field = Field(name: String, typeOid: Int, textFormat: Bool)
 
 export type ErrorField = ErrorField(code: Int, value: String)
 
+export type Notification = Notification(backendPid: Int, channel: String, payload: String)
+
+/// Decode the body of an UnknownMessage with tag 65 (NotificationResponse).
+export function parseNotification(body: Bytes): Result<Notification, WireError> {
+  let pid = try readI32(body: body, at: 0)
+  let channel = try readCString(body: body, at: 4)
+  let payload = try readCString(body: body, at: channel.next)
+  let _ = try requireLength(body: body, expected: payload.next)
+  return Ok(Notification(
+    backendPid: pid,
+    channel: channel.value,
+    payload: payload.value,
+  ))
+}
+
 export type TransactionStatus =
   | Idle
   | InTransaction
