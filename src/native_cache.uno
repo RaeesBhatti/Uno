@@ -447,11 +447,8 @@ export function sourceKey(cache: RunCache, source: String, profile: NativeProfil
 let compilationVariables: List<String> = [
   "UNO_LIB", "UNO_OPT_BIN", "UNO_CLANG_BIN", "UNO_TARGET_TRIPLE", "PATH",
   "UNO_NO_MOD_CACHE", "UNO_VERIFY_IR",
-  "DEVELOPER_DIR", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
   "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH",
-  "COMPILER_PATH", "GCC_EXEC_PREFIX", "SOURCE_DATE_EPOCH",
-  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
-  "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "ZERO_AR_DATE",
+  "SOURCE_DATE_EPOCH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "ZERO_AR_DATE",
 ]
 
 function inheritedEnvironment(): String {

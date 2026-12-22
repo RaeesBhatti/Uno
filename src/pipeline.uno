@@ -175,14 +175,13 @@ type LlvmBackendCapacityError = LlvmBackendCapacityError(code: Int)
 
 type LlvmCompileCommandError = LlvmCompileCommandError(message: String)
 
-/// One clang run that turns `input` into a cached or temporary object file.
-/// `arguments` name the destination. clang writes an object to a temporary file
-/// beside it and renames that into place, so a concurrent build never sees a
-/// partial object and a failed compile leaves none behind.
+/// One clang run that turns `input` into the object file `object`, which may
+/// already exist and be in use by another build.
 type ObjectCompileJob = ObjectCompileJob(
   clang: String,
-  arguments: List<String>,
+  flags: List<String>,
   input: String,
+  object: String,
   /// The LLVM verifier to run on IR input first. An object is only published
   /// after its IR passed.
   verifier: Option<String>,
@@ -227,6 +226,20 @@ extern "rt:compiler/module_check" {
   function ensureDir as pipelineEnsureDir(path: String): Int
   function writeFileAtomic as pipelineWriteFileAtomic(path: String, contents: String): Int
   function removePath as pipelineRemovePath(path: String): Int
+}
+
+extern "<stdio.h>" for posix {
+  type "int" as HostStatus(value: Int)
+  function "rename" as hostRename(from: *String, to: *String): HostStatus
+}
+
+extern "<unistd.h>" for posix {
+  type "pid_t" as HostProcessId(value: Int)
+  function "getpid" as hostProcessId(): HostProcessId
+}
+
+extern "<errno.h>" for posix {
+  variable "errno" as hostErrno: HostStatus
 }
 
 extern "rt:compiler/llvm_units" {
@@ -800,8 +813,9 @@ export type PreparedNative = PreparedNative(
 )
 
 /// `temporary` objects belong to this build alone and are removed once linked.
-/// `linkCacheDir` holds ThinLTO's optimized native code across links.
-type ModularObjects = ModularObjects(files: List<String>, temporary: List<String>, linkCacheDir: String)
+/// `linkCacheDir` holds ThinLTO's optimized native code across links, when this
+/// user can write there.
+type ModularObjects = ModularObjects(files: List<String>, temporary: List<String>, linkCacheDir: Option<String>)
 
 /// Everything other than file contents that determines a native link: the
 /// exact tools, target, partitioning, and clang arguments. `sources` are the
@@ -915,13 +929,15 @@ function shouldUseModularBuild(clang: String, selectedTarget: Target, profile: N
   }
 }
 
-/// Inherited variables that can change what clang generates from unchanged
-/// input. Include paths are absent: they only select headers, whose text is
-/// part of the adapter object's key.
+/// Inherited variables that can change which clang runs, or what it generates
+/// from unchanged input. Include paths are absent: they only select headers,
+/// whose text is part of the adapter object's key.
 export let codegenVariables: List<String> = [
   "HOME", "XDG_CONFIG_HOME", "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR",
   "CLANG_NO_DEFAULT_CONFIG", "CCC_ADD_ARGS", "CCC_OVERRIDE_OPTIONS",
   "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+  "DEVELOPER_DIR", "COMPILER_PATH", "GCC_EXEC_PREFIX", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
 ]
 
 export function compilationEnvironment(names: List<String>): String {
@@ -929,6 +945,33 @@ export function compilationEnvironment(names: List<String>): String {
     [] => "",
     [name, ...rest] => name + "=" + inspect(env.get(name: name)) + "\n" + compilationEnvironment(names: rest),
   }
+}
+
+/// Whether a cached object exists and has content. A crash can leave a renamed
+/// but never written file behind.
+function cachedObjectUsable(path: String): Pred {
+  // A stamp is device:inode:size:seconds:nanoseconds, or empty without a file.
+  return match string.split(of: pipelineFileStamp(path: path), separator: ":") {
+    [_, _, size, ..._] => if (size == "0") { produce No } else { produce Yes },
+    _ => No,
+  }
+}
+
+/// Metadata as stored: the text followed by its hash, so that truncated or
+/// altered metadata is a miss.
+function sealedMetadata(text: String): String {
+  return text + "; " + pipelineFastHash(text: text) + "\n"
+}
+
+function openMetadata(contents: String): Option<String> {
+  // "; ", 32 hash characters and a newline.
+  let sealBytes = 35
+  let end = match string.length(of: contents) - sealBytes { Ok(v) => v, Err(_) => -1 }
+  if (end < 0) {
+    return None
+  }
+  let text = string.slice(of: contents, from: 0, to: end)
+  return if (sealedMetadata(text: text) == contents) { produce Some(text) } else { produce None }
 }
 
 type ModDeclEntry = ModDeclEntry(path: String, declares: String)
@@ -971,12 +1014,10 @@ function scanModuleObjectCache(
       let objPath = stem + ".o"
       let metaPath = stem + ".meta"
       let nextManifest = manifestLines + "; mod " + mKey + " " + m.path + "\n"
-      let hasObj = match hostFs.presence(file: objPath) { Ok(Present) => Yes, Ok(Missing) | Err(_) => No }
-      let loadedMeta = if (hasObj == Yes) {
+      let loadedMeta = if (cachedObjectUsable(path: objPath) == Yes) {
         produce match hostFs.readText(file: metaPath, maximumBytes: 16777216) {
-          // A crash can leave a renamed but never written file behind.
-          Ok("") | Err(_) => None,
-          Ok(txt) => Some(txt),
+          Ok(txt) => openMetadata(contents: txt),
+          Err(_) => None,
         }
       } else { produce None }
       produce match loadedMeta {
@@ -1040,9 +1081,21 @@ function runObjectCompileJob(job: ObjectCompileJob): LlvmCompileOutcome {
   if (verified != 0) {
     return LlvmCompileRejected(unitFile: job.input, report: "LLVM verification failed with code " + int.toString(of: verified))
   }
+  // clang removes its output when it fails, so it never writes to the shared
+  // name: another build may be linking a valid object there.
+  let staged = job.object + ".tmp." + int.toString(of: hostProcessId().value) + "." + pipelineFastHash(text: job.input) + ".o"
+  let compiled = compileStagedObject(job: job, staged: staged)
+  match compiled {
+    LlvmCompiled => void,
+    LlvmCompileRejected(unitFile: _, report: _) => match pipelineRemovePath(path: staged) { 0 => void, _ => void },
+  }
+  return compiled
+}
+
+function compileStagedObject(job: ObjectCompileJob, staged: String): LlvmCompileOutcome {
   return match runCompilerCommand(
     cmd: job.clang,
-    args: job.arguments,
+    args: prependStrings(values: job.flags, onto: ["-c", "-o", staged, job.input]),
     timeoutMilliseconds: 300000,
     stdoutBytes: 4194304,
     stderrBytes: 4194304,
@@ -1054,7 +1107,14 @@ function runObjectCompileJob(job: ObjectCompileJob): LlvmCompileOutcome {
     Ok(Capture(status, stdout, stderr)) => {
       let exitCode = compilerProcessExitCode(status: status)
       produce if (exitCode == 0) {
-        produce publishObjectMetadata(job: job)
+        let object = job.object
+        let renamed = hostRename(from: *staged, to: *object).value
+        let code = hostErrno.value
+        produce if (renamed == 0) {
+          produce publishObjectMetadata(job: job)
+        } else {
+          produce LlvmCompileRejected(unitFile: job.input, report: "publish object failed with code " + int.toString(of: code))
+        }
       } else {
         produce LlvmCompileRejected(
           unitFile: job.input,
@@ -1069,7 +1129,7 @@ function publishObjectMetadata(job: ObjectCompileJob): LlvmCompileOutcome {
   return match job.metadata {
     None => LlvmCompiled,
     Some(metadata) => {
-      let published = pipelineWriteFileAtomic(path: metadata.path, contents: metadata.text)
+      let published = pipelineWriteFileAtomic(path: metadata.path, contents: sealedMetadata(text: metadata.text))
       produce if (published == 0) {
         produce LlvmCompiled
       } else {
@@ -1232,8 +1292,9 @@ function prependModuleCompiles(units: List<ModularUnitBuild>, context: ModuleEmi
       produce prependModuleCompiles(units: rest, context: context, onto: list.prepend(
         item: ObjectCompileJob(
           clang: context.clang,
-          arguments: clangIrObjectArgs(clang: context.clang, irFile: irFile, objectFile: cached + ".o", selectedTarget: context.target, profile: context.profile),
+          flags: clangIrFlags(clang: context.clang, selectedTarget: context.target, profile: context.profile),
           input: irFile,
+          object: cached + ".o",
           verifier: context.verifier,
           metadata: Some(ObjectMetadata(path: cached + ".meta", text: emitLlvm.modularUnitMeta(unit: u))),
         ),
@@ -1296,20 +1357,25 @@ type AdapterObject = AdapterObject(file: String, jobs: List<ObjectCompileJob>, t
 
 /// Locate or schedule the object of the generated adapter C. Its key is the
 /// preprocessed text, so an edit that leaves the adapters alone reuses the
-/// object, while a changed or newly shadowing header does not.
+/// object, while a changed or newly shadowing header does not. The text keeps
+/// its line markers, because `__builtin_LINE` and `__FILE__` depend on them.
 function adapterObject(
   clang: String,
   target: Target,
   profile: NativeProfile,
   toolIdentity: String,
   externCFile: String,
+  outDir: String,
   objDir: String,
   uncachedFile: String,
 ): AdapterObject {
-  let flags = clangAdapterArgs(clang: clang, selectedTarget: target, profile: profile)
+  let flags = clangAdapterFlags(clang: clang, selectedTarget: target, profile: profile)
+  // The build directory has a different name every time. Keep it out of the
+  // object here, and out of the key below.
+  let compileFlags = list.prepend(item: "-ffile-prefix-map=" + outDir + "=.", onto: flags)
   let expanded = match runCompilerCommand(
     cmd: clang,
-    args: prependStrings(values: flags, onto: ["-E", "-P", externCFile]),
+    args: prependStrings(values: compileFlags, onto: ["-E", externCFile]),
     timeoutMilliseconds: 300000,
     stdoutBytes: 16777216,
     stderrBytes: 4194304,
@@ -1333,8 +1399,9 @@ function adapterObject(
   }
   let compileTo = (file: String) => ObjectCompileJob(
     clang: clang,
-    arguments: prependStrings(values: flags, onto: ["-c", "-o", file, externCFile]),
+    flags: compileFlags,
     input: externCFile,
+    object: file,
     verifier: None,
     metadata: None,
   )
@@ -1342,11 +1409,12 @@ function adapterObject(
     // Without a key the object cannot be shared.
     None => AdapterObject(file: uncachedFile, jobs: [compileTo(file: uncachedFile)], temporary: [uncachedFile]),
     Some(text) => {
-      let key = pipelineFastHash(text: "uno-extern-v1\n" + toolIdentity + "\n" + util.join(parts: flags, sep: "\u{1F}") + "\n" + text)
+      let key = pipelineFastHash(text: "uno-extern-v1\n" + toolIdentity + "\n" + util.join(parts: flags, sep: "\u{1F}") + "\n"
+        + string.replaceAll(of: text, target: outDir + "/", with: "./"))
       let file = objDir + "/extern-" + key + ".o"
       produce AdapterObject(
         file: file,
-        jobs: match hostFs.presence(file: file) { Ok(Present) => [], Ok(Missing) | Err(_) => [compileTo(file: file)] },
+        jobs: if (cachedObjectUsable(path: file) == Yes) { produce [] } else { produce [compileTo(file: file)] },
         temporary: [],
       )
     },
@@ -1380,23 +1448,25 @@ function prepareNativeModular(
   toolchain: LlvmToolchain,
   objDir: String,
   compilerStamp: String,
+  clangStamp: String,
   profile: NativeProfile,
 ): Result<PreparedNative, BuildFailure> {
   let stem = modules.pathStem(path: graph.entryPath)
   let llFile = outDir + "/" + stem + ".ll"
   let externCFile = outDir + "/" + stem + ".extern.c"
   let clang = toolchain.clang
-  let toolIdentity = pipelineFileStamp(path: clang) + "\n" + nativeTarget.triple(of: selectedTarget) + "\n"
+  let toolIdentity = clang + "\n" + clangStamp + "\n" + nativeTarget.triple(of: selectedTarget) + "\n"
     + compilationEnvironment(names: codegenVariables)
-  // The clang arguments separate the profiles, and ThinLTO bitcode from
-  // ordinary objects.
+  // The clang flags separate the profiles, and ThinLTO bitcode from ordinary
+  // objects.
+  let irFlags = clangIrFlags(clang: clang, selectedTarget: selectedTarget, profile: profile)
   let salt = compilerStamp + "\n" + toolIdentity
-    + util.join(parts: clangIrObjectArgs(clang: clang, irFile: "", objectFile: "", selectedTarget: selectedTarget, profile: profile), sep: "\u{1F}")
+    + util.join(parts: irFlags, sep: "\u{1F}")
   let tEmit = timingNowMs()
   let merkleKeys = modules.computeModuleMerkleKeys(mods: graph.modules, salt: salt)
   let rtKey = pipelineFastHash(text: "uno-rt-v2\n" + salt)
   let rtObjPath = objDir + "/rt-" + rtKey + ".o"
-  let needRt = match hostFs.presence(file: rtObjPath) { Ok(Present) => No, Ok(Missing) | Err(_) => Yes }
+  let needRt = if (cachedObjectUsable(path: rtObjPath) == Yes) { produce No } else { produce Yes }
   let scan = scanModuleObjectCache(
     mods: graph.modules,
     merkleKeys: merkleKeys,
@@ -1429,12 +1499,13 @@ function prepareNativeModular(
   }
   let adapter = adapterObject(
     clang: clang, target: selectedTarget, profile: profile, toolIdentity: toolIdentity, externCFile: externCFile,
-    objDir: objDir, uncachedFile: outDir + "/." + stem + ".extern.o",
+    outDir: outDir, objDir: objDir, uncachedFile: outDir + "/." + stem + ".extern.o",
   )
   let bootJob = ObjectCompileJob(
     clang: clang,
-    arguments: clangIrObjectArgs(clang: clang, irFile: bootLlFile, objectFile: bootObjFile, selectedTarget: selectedTarget, profile: profile),
+    flags: irFlags,
     input: bootLlFile,
+    object: bootObjFile,
     verifier: Some(toolchain.opt),
     metadata: None,
   )
@@ -1467,8 +1538,9 @@ function prepareNativeModular(
     produce list.prepend(
       item: ObjectCompileJob(
         clang: clang,
-        arguments: clangIrObjectArgs(clang: clang, irFile: rtLlFile, objectFile: rtObjPath, selectedTarget: selectedTarget, profile: profile),
+        flags: irFlags,
         input: rtLlFile,
+        object: rtObjPath,
         verifier: verifier,
         metadata: None,
       ),
@@ -1517,7 +1589,7 @@ function prepareNativeModular(
     modular: Some(ModularObjects(
       files: allObjects,
       temporary: list.prepend(item: bootObjFile, onto: adapter.temporary),
-      linkCacheDir: objDir + "/thinlto",
+      linkCacheDir: writableDirectory(directory: objDir + "/thinlto"),
     )),
   ))
 }
@@ -1554,11 +1626,13 @@ function prepareNativeGraph(graph: BuildGraph, outDir: String, verifyIr: Pred, p
   }
   if (shouldUseModularBuild(clang: toolchain.clang, selectedTarget: selectedTarget, profile: profile, verifyIr: verifyIr) == Yes) {
     let stamp = modules.compilerBinaryStamp()
-    let objDir = if (stamp == "") { produce None } else { produce writableObjectCache() }
+    let clangStamp = clangIdentity(clang: toolchain.clang)
+    // Objects cannot be keyed by a tool that cannot be identified.
+    let objDir = if (stamp == "" || clangStamp == "") { produce None } else { produce writableObjectCache() }
     return match objDir {
       Some(directory) => prepareNativeModular(
         graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain,
-        objDir: directory, compilerStamp: stamp, profile: profile,
+        objDir: directory, compilerStamp: stamp, clangStamp: clangStamp, profile: profile,
       ),
       None => prepareNativeMonolithic(
         graph: graph, outDir: outDir, selectedTarget: selectedTarget, toolchain: toolchain, verifyIr: verifyIr,
@@ -1575,16 +1649,24 @@ function prepareNativeGraph(graph: BuildGraph, outDir: String, verifyIr: Pred, p
 function writableObjectCache(): Option<String> {
   return match modules.compilerCacheBaseDir() {
     None => None,
-    Some(base) => {
-      let directory = base + "/obj-v1"
-      let probe = directory + "/writable"
-      produce if (pipelineEnsureDir(path: directory) == 0 && pipelineWriteFileAtomic(path: probe, contents: "") == 0) {
-        produce Some(directory)
-      } else {
-        produce None
-      }
-    },
+    Some(base) => writableDirectory(directory: base + "/obj-v1"),
   }
+}
+
+/// Create `directory` if needed, and return it only if files can be created in it.
+function writableDirectory(directory: String): Option<String> {
+  return if (pipelineEnsureDir(path: directory) == 0 && pipelineWriteFileAtomic(path: directory + "/writable", contents: "") == 0) {
+    produce Some(directory)
+  } else {
+    produce None
+  }
+}
+
+/// Identify the clang executable, or return "" when it cannot be identified. A
+/// name without a slash is looked up in PATH when it runs, so a file of that
+/// name in the working directory says nothing about it.
+function clangIdentity(clang: String): String {
+  return if (util.contains(s: clang, needle: "/") == Yes) { produce pipelineFileStamp(path: clang) } else { produce "" }
 }
 
 function prepareNativeMonolithic(
@@ -1660,11 +1742,15 @@ function clangModularLinkArgs(
 ): List<String> {
   let ltoArgs = match releaseLtoLinkArgs(clang: clang, selectedTarget: selectedTarget, profile: profile) {
     [] => [],
-    // `-Xlinker` keeps a comma in the path from splitting the argument.
-    args => prependStrings(values: args, onto: [
-      "-Xlinker", "--thinlto-cache-dir=" + objects.linkCacheDir,
-      "-Xlinker", "--thinlto-cache-policy=prune_after=336h:cache_size_bytes=512m",
-    ]),
+    args => match objects.linkCacheDir {
+      // The linker fails when it cannot write its cache, so link without one.
+      None => args,
+      // `-Xlinker` keeps a comma in the path from splitting the argument.
+      Some(directory) => prependStrings(values: args, onto: [
+        "-Xlinker", "--thinlto-cache-dir=" + directory,
+        "-Xlinker", "--thinlto-cache-policy=prune_after=336h:cache_size_bytes=512m",
+      ]),
+    },
   }
   return prependStrings(
     values: prependStrings(values: ltoArgs, onto: linuxFastLinkerArgs(selectedTarget: selectedTarget)),
@@ -2703,10 +2789,14 @@ function clangLinkArgs(clang: String, llFile: String, externCFile: String, binFi
 }
 
 function clangCompileUnitArgs(clang: String, unit: LlvmUnit, selectedTarget: Target, profile: NativeProfile): List<String> {
-  return clangIrObjectArgs(clang: clang, irFile: llvmUnitIrFile(unit: unit), objectFile: llvmUnitObjectFile(unit: unit), selectedTarget: selectedTarget, profile: profile)
+  return prependStrings(
+    values: clangIrFlags(clang: clang, selectedTarget: selectedTarget, profile: profile),
+    onto: ["-c", "-o", llvmUnitObjectFile(unit: unit), llvmUnitIrFile(unit: unit)],
+  )
 }
 
-function clangIrObjectArgs(clang: String, irFile: String, objectFile: String, selectedTarget: Target, profile: NativeProfile): List<String> {
+/// Flags that compile one unit of IR, whichever file it is in.
+function clangIrFlags(clang: String, selectedTarget: Target, profile: NativeProfile): List<String> {
   return prependStrings(values: releaseLtoArgs(clang: clang, selectedTarget: selectedTarget, profile: profile), onto: [
     nativeOptimizationFlag(profile: profile),
     "-ffunction-sections",
@@ -2714,16 +2804,12 @@ function clangIrObjectArgs(clang: String, irFile: String, objectFile: String, se
     "-target",
     nativeTarget.triple(of: selectedTarget),
     "-Wno-override-module",
-    "-c",
-    "-o",
-    objectFile,
-    irFile,
   ])
 }
 
 /// Arguments that preprocess or compile the generated adapter C exactly as the
 /// whole-program link does.
-function clangAdapterArgs(clang: String, selectedTarget: Target, profile: NativeProfile): List<String> {
+function clangAdapterFlags(clang: String, selectedTarget: Target, profile: NativeProfile): List<String> {
   return prependStrings(values: releaseLtoArgs(clang: clang, selectedTarget: selectedTarget, profile: profile), onto: [
     nativeOptimizationFlag(profile: profile),
     "-DUNO_OFFSET_LIST_VIEWS=1",
