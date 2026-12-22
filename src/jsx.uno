@@ -25,7 +25,11 @@ type ChildrenR = ChildrenR(ok: Pred, items: String, end: Int, at: Int, message: 
 
 type ExpandStep =
   | ExpandDone(result: ExpandResult)
-  | ExpandContinue(pos: Int, segmentStart: Int, acc: String)
+  | ExpandContinue(pos: Int, segmentStart: Int, segmentCodepointStart: Int, acc: String, nextLt: Int, nextSlash: Int, nextQuote: Int)
+
+type ScanMove =
+  | ScanAdvance(pos: Int, segmentStart: Int, segmentCodepointStart: Int, acc: String)
+  | ScanFailure(at: Int, message: String)
 
 function isAsciiAlphaByte(b: Int): Pred {
   return if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { produce Yes } else { produce No }
@@ -35,142 +39,186 @@ function isAsciiAlnumByte(b: Int): Pred {
   return if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { produce Yes } else { produce No }
 }
 
-function hasJsxCandidate(sourceBytes: Bytes, ltBytes: Bytes, from: Int): Pred {
-  return match bytes.indexOf(in: sourceBytes, needle: ltBytes, from: from) {
-    None => No,
-    Some(at) => {
-      let after = match bytes.readU8(of: sourceBytes, at: next(i: at)) {
-        Ok(b) => b,
-        Err(_) => -1,
-      }
-      let nextOk = if (after == 62 || isAsciiAlphaByte(b: after) == Yes) { produce Yes } else { produce No }
-      let prevOk = if (at == 0) {
-        produce Yes
-      } else {
-        let before = match bytes.readU8(of: sourceBytes, at: prev(i: at)) {
-          Ok(b) => b,
-          Err(_) => -1,
-        }
-        produce if (isAsciiAlnumByte(b: before) == Yes) { produce No } else { produce Yes }
-      }
-      produce if (nextOk == Yes && prevOk == Yes) {
-        produce Yes
-      } else {
-        produce hasJsxCandidate(sourceBytes: sourceBytes, ltBytes: ltBytes, from: next(i: at))
-      }
-    },
-  }
-}
-
 export function expand(source: String): ExpandResult {
   if (!string.contains(of: source, substring: "<")) {
     return Expanded(source: source)
   }
   let sourceBytes = bytes.fromUtf8(of: source)
-  let ltBytes = bytes.fromUtf8(of: "<")
-  if (hasJsxCandidate(sourceBytes: sourceBytes, ltBytes: ltBytes, from: 0) == No) {
-    return Expanded(source: source)
-  }
-  return expandChunks(source: source, pos: 0, segmentStart: 0, acc: "")
+  return expandChunks(source: source, sourceBytes: sourceBytes, pos: 0, segmentStart: 0, segmentCodepointStart: 0, acc: "", nextLt: -1, nextSlash: -1, nextQuote: -1)
 }
 
 function expandChunks(
   source: String,
+  sourceBytes: Bytes,
   pos: Int,
   segmentStart: Int,
+  segmentCodepointStart: Int,
   acc: String,
+  nextLt: Int,
+  nextSlash: Int,
+  nextQuote: Int,
 ): ExpandResult {
   return match expandFrom(
     source: source,
+    sourceBytes: sourceBytes,
     pos: pos,
     segmentStart: segmentStart,
+    segmentCodepointStart: segmentCodepointStart,
     acc: acc,
+    nextLt: nextLt,
+    nextSlash: nextSlash,
+    nextQuote: nextQuote,
     fuel: 4096,
   ) {
     ExpandDone(result: result) => result,
-    ExpandContinue(pos: next, segmentStart: nextSegment, acc: nextAcc) => expandChunks(
+    ExpandContinue(pos: next, segmentStart: nextSegment, segmentCodepointStart: nextCodepoint, acc: nextAcc, nextLt: lt, nextSlash: slash, nextQuote: quote) => expandChunks(
       source: source,
+      sourceBytes: sourceBytes,
       pos: next,
       segmentStart: nextSegment,
+      segmentCodepointStart: nextCodepoint,
       acc: nextAcc,
+      nextLt: lt,
+      nextSlash: slash,
+      nextQuote: quote,
     ),
   }
 }
 
 function expandFrom(
   source: String,
+  sourceBytes: Bytes,
   pos: Int,
   segmentStart: Int,
+  segmentCodepointStart: Int,
   acc: String,
+  nextLt: Int,
+  nextSlash: Int,
+  nextQuote: Int,
   fuel: Int,
 ): ExpandStep {
-  let n = string.length(of: source)
+  let n = bytes.length(of: sourceBytes)
   if (!(pos < n)) {
-    return ExpandDone(result: Expanded(
-      source: acc + string.slice(of: source, from: segmentStart, to: pos),
-    ))
-  } else if (startsAt(source: source, pos: pos, text: "//") == Yes) {
-    let end = lineEnd(source: source, pos: pos)
-    return continueExpand(
-      source: source,
-      pos: end,
-      segmentStart: segmentStart,
-      acc: acc,
-      fuel: fuel,
-    )
-  } else if (util.charAt(s: source, i: pos) == "\"") {
-    let end = quotedEnd(source: source, pos: next(i: pos), escaped: No)
-    return continueExpand(
-      source: source,
-      pos: end,
-      segmentStart: segmentStart,
-      acc: acc,
-      fuel: fuel,
-    )
-  } else if (looksLikeJsx(source: source, pos: pos) == Yes) {
-    let el = element(source: source, pos: pos)
+    return ExpandDone(result: Expanded(source: if (acc == "") {
+      produce source
+    } else {
+      produce acc + byteText(sourceBytes: sourceBytes, from: segmentStart, to: n)
+    }))
+  }
+  let lt = nextIndex(sourceBytes: sourceBytes, needle: "<", from: pos, cached: nextLt)
+  if (!(lt < n)) {
+    return ExpandDone(result: Expanded(source: if (acc == "") {
+      produce source
+    } else {
+      produce acc + byteText(sourceBytes: sourceBytes, from: segmentStart, to: n)
+    }))
+  }
+  let slash = nextIndex(sourceBytes: sourceBytes, needle: "/", from: pos, cached: nextSlash)
+  let quote = nextIndex(sourceBytes: sourceBytes, needle: "\"", from: pos, cached: nextQuote)
+  let at = minIndex(a: lt, b: minIndex(a: slash, b: quote))
+  let move = if (at == slash && byteAt(sourceBytes: sourceBytes, at: next(i: at)) == 47) {
+    let end = indexOrEnd(sourceBytes: sourceBytes, needle: "\n", from: at)
+    produce ScanAdvance(pos: end, segmentStart: segmentStart, segmentCodepointStart: segmentCodepointStart, acc: acc)
+  } else if (at == quote) {
+    let end = quotedEndBytes(sourceBytes: sourceBytes, pos: next(i: at), nextQuote: -1, nextBackslash: -1)
+    produce ScanAdvance(pos: end, segmentStart: segmentStart, segmentCodepointStart: segmentCodepointStart, acc: acc)
+  } else if (at == lt && (byteAt(sourceBytes: sourceBytes, at: next(i: at)) == 62
+    || isAsciiAlphaByte(b: byteAt(sourceBytes: sourceBytes, at: next(i: at))) == Yes)
+    && (at == 0 || isAsciiAlnumByte(b: byteAt(sourceBytes: sourceBytes, at: prev(i: at))) == No)) {
+    // Element parsers and diagnostics use Unicode code-point positions, not bytes.
+    let codepointAt = add(i: segmentCodepointStart, n: string.length(of: byteText(sourceBytes: sourceBytes, from: segmentStart, to: at)))
+    let el = element(source: source, pos: codepointAt)
     if (el.ok == Yes) {
-      return continueExpand(
-        source: source,
-        pos: el.end,
-        segmentStart: el.end,
-        acc: acc + string.slice(of: source, from: segmentStart, to: pos) + el.text,
-        fuel: fuel,
+      let endByte = add(i: at, n: bytes.length(of: bytes.fromUtf8(of: string.slice(of: source, from: codepointAt, to: el.end))))
+      produce ScanAdvance(
+        pos: endByte,
+        segmentStart: endByte,
+        segmentCodepointStart: el.end,
+        acc: acc + byteText(sourceBytes: sourceBytes, from: segmentStart, to: at) + el.text,
       )
     } else {
-      return ExpandDone(result: ExpandFailed(at: el.at, message: el.message))
+      produce ScanFailure(at: el.at, message: el.message)
     }
   } else {
-    return continueExpand(
-      source: source,
-      pos: next(i: pos),
-      segmentStart: segmentStart,
-      acc: acc,
-      fuel: fuel,
-    )
+    produce ScanAdvance(pos: next(i: at), segmentStart: segmentStart, segmentCodepointStart: segmentCodepointStart, acc: acc)
+  }
+  return match move {
+    ScanFailure(at: errorAt, message: message) => ExpandDone(result: ExpandFailed(at: errorAt, message: message)),
+    ScanAdvance(pos: nextPos, segmentStart: nextSegment, segmentCodepointStart: nextCodepoint, acc: nextAcc) => if (fuel <= 1) {
+      produce ExpandContinue(pos: nextPos, segmentStart: nextSegment, segmentCodepointStart: nextCodepoint, acc: nextAcc, nextLt: lt, nextSlash: slash, nextQuote: quote)
+    } else {
+      produce expandFrom(
+        source: source,
+        sourceBytes: sourceBytes,
+        pos: nextPos,
+        segmentStart: nextSegment,
+        segmentCodepointStart: nextCodepoint,
+        acc: nextAcc,
+        nextLt: lt,
+        nextSlash: slash,
+        nextQuote: quote,
+        fuel: match fuel - 1 {
+          Ok(value) => value,
+          Err(_) => 1,
+        },
+      )
+    },
   }
 }
 
-function continueExpand(
-  source: String,
-  pos: Int,
-  segmentStart: Int,
-  acc: String,
-  fuel: Int,
-): ExpandStep {
-  if (fuel <= 1) {
-    return ExpandContinue(pos: pos, segmentStart: segmentStart, acc: acc)
+function nextIndex(sourceBytes: Bytes, needle: String, from: Int, cached: Int): Int {
+  return if (cached < from) {
+    produce indexOrEnd(sourceBytes: sourceBytes, needle: needle, from: from)
   } else {
-    return expandFrom(
-      source: source,
-      pos: pos,
-      segmentStart: segmentStart,
-      acc: acc,
-      fuel: match fuel - 1 {
-        Ok(value) => value,
-        Err(_) => 1,
-      },
-    )
+    produce cached
+  }
+}
+
+function indexOrEnd(sourceBytes: Bytes, needle: String, from: Int): Int {
+  return match bytes.indexOf(in: sourceBytes, needle: bytes.fromUtf8(of: needle), from: from) {
+    Some(at) => at,
+    None => bytes.length(of: sourceBytes),
+  }
+}
+
+function minIndex(a: Int, b: Int): Int {
+  return if (a < b) { produce a } else { produce b }
+}
+
+function byteAt(sourceBytes: Bytes, at: Int): Int {
+  return match bytes.readU8(of: sourceBytes, at: at) {
+    Ok(value) => value,
+    Err(_) => -1,
+  }
+}
+
+function byteText(sourceBytes: Bytes, from: Int, to: Int): String {
+  let part = bytes.slice(of: sourceBytes, from: from, to: to)
+  // Web's TextDecoder omits an initial BOM. A non-BOM sentinel makes it
+  // decode every leading BOM, including consecutive ones, without changing text.
+  if (byteAt(sourceBytes: sourceBytes, at: from) == 239 && byteAt(sourceBytes: sourceBytes, at: next(i: from)) == 187
+    && byteAt(sourceBytes: sourceBytes, at: add(i: from, n: 2)) == 191 && add(i: from, n: 2) < to) {
+    return match bytes.toUtf8(of: bytes.concat(left: bytes.fromUtf8(of: "x"), right: part)) {
+      Some(text) => string.slice(of: text, from: 1, to: string.length(of: text)),
+      None => "",
+    }
+  }
+  return match bytes.toUtf8(of: part) {
+    Some(text) => text,
+    None => "",
+  }
+}
+
+function quotedEndBytes(sourceBytes: Bytes, pos: Int, nextQuote: Int, nextBackslash: Int): Int {
+  let quote = nextIndex(sourceBytes: sourceBytes, needle: "\"", from: pos, cached: nextQuote)
+  let escape = nextIndex(sourceBytes: sourceBytes, needle: "\\", from: pos, cached: nextBackslash)
+  let at = minIndex(a: quote, b: escape)
+  if (!(at < bytes.length(of: sourceBytes))) {
+    return at
+  } else if (at == escape) {
+    return quotedEndBytes(sourceBytes: sourceBytes, pos: add(i: at, n: 2), nextQuote: quote, nextBackslash: escape)
+  } else {
+    return next(i: at)
   }
 }
 
@@ -437,10 +485,6 @@ function startsAt(source: String, pos: Int, text: String): Pred {
 function skipSpace(source: String, pos: Int): Int {
   let ch = util.charAt(s: source, i: pos)
   if (ch == " " || ch == "\t" || ch == "\n") { return skipSpace(source: source, pos: next(i: pos)) } else { return pos }
-}
-
-function lineEnd(source: String, pos: Int): Int {
-  if (!(pos < string.length(of: source)) || util.charAt(s: source, i: pos) == "\n") { return pos } else { return lineEnd(source: source, pos: next(i: pos)) }
 }
 
 function nameEndAt(source: String, pos: Int): Int {
