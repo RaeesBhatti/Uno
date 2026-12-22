@@ -28,6 +28,7 @@ ABI path and foreign name, never by a coincidental local function name.
   deadlock-free bounded execution, process-group signaling, wait/reap, exit,
   and abort.
 - `posix:clock` provides wall/monotonic milliseconds and bounded sleep.
+- `posix:parallel` runs ordered, synchronous batches on native threads.
 - `posix:random` provides bounded operating-system CSPRNG output.
 - `posix:gzip`, `posix:zstd`, and `posix:brotli` provide one-shot and linear
   streaming compression and bounded decompression (`maximumOutputBytes`
@@ -83,6 +84,52 @@ fast path; web delegates to the JavaScript engine (which must support Unicode
 `node tools/unicode/generate-norm-tables.mjs`. The native runtime gate runs
 `tests/string-lowercase.mjs` against Node Unicode 17.0 for every scalar,
 property boundaries, sigma contexts, and long inputs.
+
+## Parallel batches
+
+```uno
+import "posix:parallel" as parallel
+import { type SystemError } from "posix:system"
+import "uno:string" as string
+
+export function labels(names: List<String>): Result<List<String>, SystemError> {
+  let workers = try parallel.availableProcessors()
+  return parallel.map(
+    items: names, maxWorkers: workers, run: (name) => string.toUpperCase(of: name),
+  )
+}
+```
+
+`availableProcessors()` counts CPUs in the calling thread's Linux affinity
+mask, or online processors on other hosts. It does not measure CPU time quotas.
+`map` uses at most `min(maxWorkers, length(items))` threads, including the
+caller. An empty list returns `Ok([])` without starting threads. Results are
+in input order even when callbacks finish out of order.
+
+`parallel.runWorkers(count: n, run: (id) => ...)` calls `run` once for each
+ID from `0` through `n - 1` and returns results in ID order. For example, each
+worker can open its own `posix:http_server.createSharedPort` listener on the
+same address, run its event loop, and close its server. IDs identify jobs,
+not OS threads. The caller and up to `n - 1` new threads take jobs from a
+shared queue. If the OS cannot create all the threads, the batch runs with
+fewer. Do not make a job wait for all its peers to start.
+
+Both calls join all started threads before returning. The compiler rejects
+closures that capture linear `=` capabilities. Acquire and close resources
+such as a `=Server` or PostgreSQL `=Client` inside the callback. The runtime
+promotes immutable inputs, captures, and results to atomic reference counting
+when they cross thread boundaries. This does not synchronize external effects
+such as writes to the same file.
+
+`maxWorkers` and `count` must be positive, even for empty input. Otherwise
+the result is `Err(SystemError(...))` with `InvalidInput` and `EINVAL`.
+Host errors retain their errno. A callback can return its own `Result`;
+these values are collected in order, not treated as batch errors.
+
+`UNO_STACK_SIZE` sets stack bytes per new thread (default 64 MiB).
+`UNO_MAX_HEAP_BYTES` limits managed heap usage across the process, not per
+worker. Nested batches can start more threads, so budget for all active
+batches, not just the outer one.
 
 ## Files and ownership
 
