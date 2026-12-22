@@ -5,9 +5,12 @@ Uno values:
 
 - An expression result is owned (`+1`). Scalars have no lifetime operation.
 - Every source function has two entries. Direct calls and tail calls move their
-  arguments into the private `@own.<name>` entry. C callers use `@<name>`, which
+  arguments into a private entry. C callers use `@<name>`, which
   borrows its arguments for the dynamic call. A returned value is owned and
   transfers to the caller.
+- The private entry is `@own.<name>`, where every operand is a `%UnoVal`, unless
+  a parameter or the result travels untagged; then it is `@unb.<name>` (see
+  below).
 - A `let` transfers its initializer's owned value into its lexical slot. Leaving
   the scope releases the slot. A read retains, unless it is the local's last use
   (see below).
@@ -17,9 +20,14 @@ Uno values:
 - A direct call to a constructor with fields moves its arguments into the new
   value through `@own.<Constructor>`, without touching their counts. C callers and
   function references use `@<Constructor>`, which borrows its arguments and
-  retains each stored child. Lists, records built from runtime field names, and
-  `Some`/`Ok`/`Err` also retain what they store. Field, index, and
-  constructor-payload projections retain their returned child.
+  retains each stored child. `Some`/`Ok`/`Err`, list literals, `prepend` and
+  `append` also move what they store, through the `_owned` variant of each
+  runtime constructor; C callers use the borrowing one. Records built from
+  runtime field names retain what they store. Index and constructor-payload
+  projections retain their returned child.
+- A field read retains only the field. When the base is a local that is read
+  again later, or a field path from one, the local's slot keeps every value
+  along the path alive, so none of their counts change.
 - A closure retains every captured value in its environment. Its invocation
   borrows the closure, environment, and parameters and returns an owned value.
 - Runtime helper calls borrow arguments and return an owned
@@ -27,6 +35,34 @@ Uno values:
 - Direct host adapters borrow ordinary arguments for the synchronous call.
   Linear values are consumed only when the Uno signature says so; `*` explicitly
   borrows them. A host result becomes a fresh owned Uno value.
+
+## Untagged operands
+
+A parameter or result declared `Int`, `Bool` or `Float` has a proven
+representation, so the private entry passes it as `i64`, `i1` or `double`.
+Untagging never drops an owner because these values have none. The C entry and
+function references keep the tagged convention and convert around the call.
+
+`musttail` requires caller and callee to return the same LLVM type, and a chain of
+tail calls must run in constant stack. A function therefore returns an untagged
+result only when every call in its tail positions is to itself; any other tail
+call could continue a chain through a function or closure that returns
+`%UnoVal`. Untagged parameters do not restrict tail calls.
+
+## Static types
+
+The signature table records each declared type with its constructors and their
+field types, keyed by the declaring module. An annotation resolves to a type only
+through the module's own declarations and its `type` imports; a type parameter
+hides both. Host types, constructor subsets and dictionaries have no entry.
+The type of an emitted value is part of its register name (`%type.N.`), like the
+scalar types.
+
+A field of a value whose type has exactly one constructor is read at its
+declared position. Every other read, and every field named `value`, goes through
+the runtime lookup. Constructor patterns read fields by position when the
+matched value's type is known, because constructor names alone do not identify
+a type.
 
 ## Last use
 
