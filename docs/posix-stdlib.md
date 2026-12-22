@@ -113,6 +113,8 @@ same address, run its event loop, and close its server. IDs identify jobs,
 not OS threads. The caller and up to `n - 1` new threads take jobs from a
 shared queue. If the OS cannot create all the threads, the batch runs with
 fewer. Do not make a job wait for all its peers to start.
+`runWorkers` allocates its ID list on the managed heap. A `panic` in any
+worker immediately aborts the process.
 
 Both calls join all started threads before returning. The compiler rejects
 closures that capture linear `=` capabilities. Acquire and close resources
