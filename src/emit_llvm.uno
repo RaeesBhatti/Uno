@@ -13282,7 +13282,7 @@ function emitDecl(
       // FnSig already registered in registerFnSigs (pre-pass).
       let paramList = emitParamList(params: params, i: 0, acc: "")
       let wrapper = borrowedFunctionWrapper(mangled: mangled, parameters: paramList, registers: parameterRegisters(params: params, index: 0, reversed: []))
-      let header = wrapper + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: mangled) + "(" + paramList + ") {\nentry:\n"
+      let header = "define " + wrapper + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: mangled) + "(" + paramList + ") {\nentry:\n"
         + llvmUnitBinding(name: "%zero_val")
       // entryAt = position after header so pending allocas splice in before body.
       let =stEntry = beginFunction(st: st1, header: header)
@@ -15765,7 +15765,7 @@ function emitLambda(
     )
     let paramList = emitLamParamList(params: params)
     let wrapper = borrowedFunctionWrapper(mangled: lamName, parameters: paramList, registers: list.prepend(item: "%env", onto: parameterRegisters(params: params, index: 0, reversed: [])))
-    let header = wrapper + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: lamName) + "(" + paramList + ") {\nentry:\n"
+    let header = "define " + wrapper + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: lamName) + "(" + paramList + ") {\nentry:\n"
       + llvmUnitBinding(name: "%zero_val")
     let =lambdaCode = appendBuilder(
       builder: textBuilder.create(
@@ -15787,7 +15787,9 @@ function emitLambda(
       entryAllocas: "",
       fnDone: No,
       sigs: parentSigs,
-      pendingFns: "",
+      // The body continues the parent's queue so that a function reference
+      // sees every adapter already queued, instead of defining it again.
+      pendingFns: parentPendingFns,
       slotScalars: [],
     )
     let =envOwned = bindOwnedLocal(st: stEntry, name: None, val: "%env")
@@ -15826,10 +15828,10 @@ function emitLambda(
       fnDone: parentFnDone,
       sigs: parentSigs,
       // A lambda body may itself create closures. Their definitions live in
-      // the child state's pending queue and must be promoted alongside the
-      // immediate lambda definition; dropping them left valid function boxes
-      // pointing at undefined LLVM symbols.
-      pendingFns: parentPendingFns + lambdaText + childPendingFns,
+      // the child state's pending queue, which extends the parent's, and must
+      // be kept alongside the immediate lambda definition; dropping them left
+      // valid function boxes pointing at undefined LLVM symbols.
+      pendingFns: childPendingFns + lambdaText,
       slotScalars: parentSlotScalars,
     )
     let LlvmER(=envSt, envVal) = emitEnvList(names: frees, st: stP)
@@ -16428,14 +16430,16 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
     let =viewed = EmitSt(code: viewedCode, meta: viewedMeta)
     // Sequential emission de-duplicates this adapter in one pending buffer.
     // Parallel declarations have independent buffers, so their private range
-    // marker also provides a deterministic symbol namespace.
+    // marker also provides a deterministic symbol namespace. Separately compiled
+    // modules can derive the same name, and only the closure box below refers to
+    // the adapter, so both entries stay internal to their unit.
     let adapter = "fnref" + declStringRangeNamespace(strs: viewedMeta.strs)
       + "." + rsIdent(name: mangled)
     let arguments = functionReferenceArguments(arity: arity)
     let registers = list.prepend(item: "%env", onto: arguments)
     let parameters = joinArgs(args: registers, acc: "", first: Yes)
-    let definition = borrowedFunctionWrapper(mangled: adapter, parameters: parameters, registers: registers)
-      + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: adapter) + "(" + parameters + ") {\nentry:\n"
+    let definition = "define internal " + borrowedFunctionWrapper(mangled: adapter, parameters: parameters, registers: registers)
+      + "define internal tailcc %UnoVal @" + owningFunctionName(mangled: adapter) + "(" + parameters + ") {\nentry:\n"
       + match nativeCallTransfer(signature: lookupSignature(sigs: viewedMeta.sigs, mangled: mangled)) {
         OwnedInvocation => "  call void @uno_arc_release_fast(%UnoVal %env)\n"
           + "  %result = musttail call tailcc %UnoVal @" + owningFunctionName(mangled: mangled)
@@ -16465,7 +16469,7 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
       sigs: reservedSigs,
       pendingFns: if (util.contains(
         s: reservedPendingFns,
-        needle: "define %UnoVal @" + adapter + "(",
+        needle: "define internal %UnoVal @" + adapter + "(",
       ) == Yes) {
         produce reservedPendingFns
       } else {
@@ -18826,8 +18830,9 @@ function retainValuesIr(values: List<String>): String {
 }
 
 /// C callers borrow arguments; the private tail body consumes the extra owners.
+/// The text starts after `define `, so that each caller states the linkage.
 function borrowedFunctionWrapper(mangled: String, parameters: String, registers: List<String>): String {
-  return "define %UnoVal @" + mangled + "(" + parameters + ") {\nentry:\n"
+  return "%UnoVal @" + mangled + "(" + parameters + ") {\nentry:\n"
     + retainValuesIr(values: registers)
     + "  %result = call tailcc %UnoVal @" + owningFunctionName(mangled: mangled)
     + "(" + joinArgs(args: registers, acc: "", first: Yes) + ")\n"
