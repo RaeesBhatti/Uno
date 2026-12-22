@@ -144,7 +144,6 @@ type Opcode =
   | PongOpcode
   | CloseOpcode
 
-// ---------------------------------------------------------------------------
 // Close status and errors
 
 /// Validate a status for a Close frame. Codes outside 1000..4999, reserved
@@ -205,7 +204,6 @@ export function textFromPayload(payload: Bytes): Result<String, FrameError> {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Encoding
 
 /// Validate exactly four key bytes.
@@ -376,7 +374,6 @@ function overfilled(builder: =ByteBuilder): =ByteBuilder {
   return panic("WebSocket payload exceeded its validated length")
 }
 
-// ---------------------------------------------------------------------------
 // Decoding
 
 /// `maxPayloadBytes` (1 through `maximumPayloadBytes`) bounds each data frame
@@ -877,7 +874,6 @@ function tooBig(maxPayloadBytes: Int): FrameError {
   )
 }
 
-// ---------------------------------------------------------------------------
 // Server handshake
 
 /// Why a request cannot be upgraded; `upgradeRefusal` builds the answer.
@@ -1018,7 +1014,6 @@ function findListItem(items: List<String>, token: String): Option<String> {
   }
 }
 
-// ---------------------------------------------------------------------------
 // permessage-deflate negotiation (RFC 7692 §7.1)
 
 type WindowBits =
@@ -1194,7 +1189,6 @@ function parseWindowBits(value: String): Option<Int> {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Client handshake
 
 /// `host` is the Host header value (with any non-default port) and `target`
@@ -1441,7 +1435,6 @@ function firstUnsafeOctet(encoded: Bytes, at: Int): Option<Int> {
 
 let crlf: String = "\u{D}\n"
 
-// ---------------------------------------------------------------------------
 // Byte and integer access whose bounds the callers have established
 
 function byteAt(of: Bytes, at: Int): Int {

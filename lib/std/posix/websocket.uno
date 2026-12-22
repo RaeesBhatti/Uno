@@ -191,7 +191,6 @@ type Output = Output(
 
 type TransportState = | WriteIdle | WriteInFlight
 
-// ---------------------------------------------------------------------------
 // Configuration
 
 /// `maxPayloadBytes` (1 through 64 MiB) bounds each received message, both as
@@ -231,7 +230,6 @@ function offeredCompression(config: WsConfig): Compression {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Codec
 
 /// The codec for a server whose 101 response negotiated `compression`.
@@ -579,7 +577,6 @@ function protocolResult<T>(of: Result<T, FrameError>): Result<T, WsError> {
   }
 }
 
-// ---------------------------------------------------------------------------
 // permessage-deflate payloads (RFC 7692 §7.2)
 
 /// Deflate, sync-flush and strip the flush marker. Ending the stream with a
@@ -709,7 +706,6 @@ function inflateFailure(message: String): FrameError {
   )
 }
 
-// ---------------------------------------------------------------------------
 // posix:http_server connections
 
 export type =UpgradeStep =
@@ -837,7 +833,6 @@ export function flush(server: =Server, connection: Connection, codec: =WsCodec):
   }
 }
 
-// ---------------------------------------------------------------------------
 // Outbound clients
 
 export type =ClientStart =

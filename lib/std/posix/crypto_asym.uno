@@ -471,8 +471,6 @@ function requireBounded(
   return Ok(actual)
 }
 
-// ---- libcrypto loading
-
 function loaderMode(): CInt {
   return CInt(value: exactAdd(left: loadNow.value, right: loadLocal.value))
 }
@@ -681,8 +679,6 @@ function openCryptoLocked(): Result<Symbols, CryptoAsymError> {
   }
 }
 
-// ---- Output buffers and OpenSSL errors
-
 function allocate(capacity: Int): =BufferStep {
   let allocated = exactAdd(left: capacity, right: 1)
   let =reservation = managedStorage.reserve(bytes: allocated)
@@ -798,8 +794,6 @@ function finishOutput(
     detail: withLastError(symbols: symbols, detail: detail),
   ))
 }
-
-// ---- Keys
 
 function freeKey(symbols: Symbols, key: =Key): void {
   let =fn = keyFreeFunction(of: symbols.keyFree)
@@ -970,8 +964,6 @@ function p256PublicKeyFrom(
   )
 }
 
-// ---- Signatures
-
 function freeDigestContext(symbols: Symbols, context: =DigestContext): void {
   let =fn = digestContextFreeFunction(of: symbols.digestContextFree)
   callDigestContextFree(fn: *fn, context: context)
@@ -1110,8 +1102,6 @@ function verifyAndFree(
   ))
 }
 
-// ---- DER, for RSA public keys and ECDSA signatures
-
 function derElement(tag: Int, content: Bytes): Bytes {
   let length = bytes.length(of: content)
   let header = if (length < 128) {
@@ -1202,8 +1192,6 @@ function rawEcdsaSignature(der: Bytes): Option<Bytes> {
   }
 }
 
-// ---- HKDF
-
 /// RFC 5869 HKDF-SHA256 (extract, then expand). `length` is 1 through 8160.
 export function hkdfSha256(
   ikm: Bytes,
@@ -1261,8 +1249,6 @@ function hkdfExpand(
     reversed: list.prepend(item: block, onto: reversed),
   )
 }
-
-// ---- Ed25519
 
 let ed25519Prime: BigInt = hexInteger(
   of: "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed",
@@ -1486,8 +1472,6 @@ export function ed25519Verify(
   )
 }
 
-// ---- P-256
-
 /// The uncompressed SEC1 point `0x04 || x || y` of a P-256 secret scalar.
 export function p256PublicKey(secret32: Bytes): Result<Bytes, CryptoAsymError> {
   let operation = "p256PublicKey"
@@ -1654,8 +1638,6 @@ function deriveAndFree(
     },
   }
 }
-
-// ---- AES-128-GCM
 
 function newCipherContext(symbols: Symbols): =CipherContext {
   let =fn = cipherContextNewFunction(of: symbols.cipherContextNew)
@@ -1897,8 +1879,6 @@ export function aes128GcmOpen(
   }
 }
 
-// ---- Web Push
-
 /// An RFC 8291 `aes128gcm` message body for one subscription: `peerPublic65` is
 /// its decoded `p256dh` key and `authSecret16` its decoded `auth` secret. Each
 /// call uses a fresh salt and sender key.
@@ -1998,8 +1978,6 @@ function freshP256Secret(operation: String): Result<Bytes, CryptoAsymError> {
   }
 }
 
-// ---- RSA
-
 /// RSASSA-PKCS1-v1_5 with SHA-256 (JWS RS256) from the decoded big-endian `n`
 /// and `e` of a JWK. Keys follow ring's RSA_PKCS1_2048_8192_SHA256: an odd
 /// 2048- to 8192-bit modulus and an odd exponent from 3 to 2^33 - 1, both
@@ -2080,8 +2058,6 @@ export function rsaPkcs1v15Sha256Verify(
     operation: operation,
   )
 }
-
-// ---- scrypt
 
 /// RFC 7914 scrypt. `n` is a power of two above 1, and `maxMem` bounds the
 /// working memory in bytes (about 128 * n * r); a derivation that needs more
