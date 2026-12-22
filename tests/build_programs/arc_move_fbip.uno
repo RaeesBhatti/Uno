@@ -426,6 +426,31 @@ function hostBorrow(): Int {
   return expect(name: "host borrow", actual: inspect(borrowedAddress(value: text(stem: "address", n: 12345))), wanted: "27")
 }
 
+/// `label` and `minus` name locals only inside the first block. The lambda's own
+/// `label` and its call to the function `minus` must not capture them.
+function endedScopes(flag: Bool): String {
+  let first = if (flag) {
+    let label = text(stem: "outer", n: 1)
+    let minus = label + "!"
+    produce label + minus
+  } else {
+    produce "none"
+  }
+  let join = (n: Int) => {
+    produce if (n > 0) {
+      let label = text(stem: "inner", n: minus(left: n, right: 1))
+      produce label + first
+    } else {
+      produce first
+    }
+  }
+  return join(n: 1) + join(n: 0)
+}
+
+function captures(): Int {
+  return expect(name: "ended scopes", actual: endedScopes(flag: true), wanted: "inner-0outer-1outer-1!outer-1outer-1!")
+}
+
 // ---- linear wrappers
 
 function appended(step: =ByteBuilderStep): =ByteBuilder {
@@ -527,7 +552,7 @@ function literalEntries(): Int {
 export function main(): Int {
   let cases = [
     uniqueTree(), sharedTree(), sharedSubtree(), tailCalls(), sharedChain(), guards(), nesting(),
-    control(), closures(), linear(), threads(), uniqueFromThread(), literalEntries(), hostBorrow(),
+    control(), closures(), linear(), threads(), uniqueFromThread(), literalEntries(), hostBorrow(), captures(),
   ]
-  return list.length(of: cases) == Ok(14) ? 42 : 1
+  return list.length(of: cases) == Ok(15) ? 42 : 1
 }

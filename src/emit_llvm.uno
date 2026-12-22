@@ -224,8 +224,8 @@ type Local =
   /// Keeps one evaluated register alive until its consumer takes it. It
   /// participates in exit cleanup but cannot be named or captured.
   | TemporaryOwner(register: String, slot: String)
-  /// Local names that expressions evaluated after the current one may read.
-  | PendingReads(names: List<String>)
+  /// Names that expressions evaluated after the current one may read.
+  | PendingReads(names: NameSet)
   /// The current expression's value leaves the function, so the reads recorded
   /// below this entry never run after it.
   | FunctionExit
@@ -466,8 +466,6 @@ type EmitMeta = EmitMeta(
   strs: StrTable,
   entryMain: String,
   hasMain: Pred,
-  /// Locals already allocated in the current function (`%name.addr`).
-  bound: List<String>,
   /// Lexical name → unique alloca slot, newest binding first.
   locals: List<Local>,
   /// Index in `code` right after current function's `entry:\n` (body starts here).
@@ -494,7 +492,6 @@ function packState(
   strs: StrTable,
   entryMain: String,
   hasMain: Pred,
-  bound: List<String>,
   locals: List<Local>,
   entryAt: Int,
   entryAllocas: String,
@@ -510,7 +507,6 @@ function packState(
       strs: strs,
       entryMain: entryMain,
       hasMain: hasMain,
-      bound: bound,
       locals: locals,
       entryAt: entryAt,
       entryAllocas: entryAllocas,
@@ -524,14 +520,13 @@ function packState(
 
 function markFnDone(st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, _, sigs, pendingFns, slotScalars) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, _, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -544,14 +539,13 @@ let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas
 
 function clearFnDone(st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, _, sigs, pendingFns, slotScalars) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, _, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -640,7 +634,6 @@ export function emitRuntimeUnitIr(selectedTarget: Target): String {
     strs: emptyStrTable(),
     entryMain: "",
     hasMain: No,
-    bound: [],
     locals: [],
     entryAt: -1,
     entryAllocas: "",
@@ -1180,7 +1173,6 @@ function prepareModularUnitsGo(
         strs: emptyStrTable(),
         entryMain: "",
         hasMain: No,
-        bound: [],
         locals: [],
         entryAt: -1,
         entryAllocas: "",
@@ -1266,7 +1258,6 @@ export function emitPreparedModularUnitIr(
     strs: emptyStrTable(),
     entryMain: manglePath(path: entryPath) + "_uno_main",
     hasMain: Yes,
-    bound: [],
     locals: [],
     entryAt: -1,
     entryAllocas: "",
@@ -1351,7 +1342,6 @@ export function emitProgram(mods: List<LoadedModule>, entryPath: String, selecte
     strs: emptyStrTable(),
     entryMain: "",
     hasMain: No,
-    bound: [],
     locals: [],
     entryAt: -1,
     entryAllocas: "",
@@ -1366,7 +1356,7 @@ export function emitProgram(mods: List<LoadedModule>, entryPath: String, selecte
   // insertion order cannot change references in the emitted program.
   let =st1 = internCoreTags(st: stMods)
   let EmitSt(=codeBuilder, finalMeta) = st1
-let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, _, deferredFunctions, _) = finalMeta
+let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, deferredFunctions, _) = finalMeta
   let coreAliases = emitCoreCtorAliases(strs: internedStrings)
   let decls = runtimeDecls(seed: 0)
   let strs = emitStrConsts(strs: internedStrings)
@@ -12040,7 +12030,7 @@ function strBucketFor(strs: StrTable, s: String): List<InternedStr> {
 
 function internStr(st: =EmitSt, s: String): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   let h = strHash16(s: s)
   let hi = match h / 4 { Ok(v) => v, Err(_) => 0 }
   let lo = match h % 4 { Ok(v) => v, Err(_) => 0 }
@@ -12101,7 +12091,6 @@ function internStr(st: =EmitSt, s: String): =EmitSt {
       strs: nextStrs,
       entryMain: entryMain,
       hasMain: hasMain,
-      bound: bound,
       locals: locals,
       entryAt: entryAt,
       entryAllocas: entryAllocas,
@@ -12137,7 +12126,7 @@ function strId(strs: StrTable, s: String): Int {
 
 function fresh(st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: match tmp + 1 {
@@ -12147,7 +12136,6 @@ function fresh(st: =EmitSt): =EmitSt {
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -12172,20 +12160,15 @@ function bindOwnedLocal(st: =EmitSt, name: Option<String>, val: String): =EmitSt
     return st
   }
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   let id = match name { Some(value) => rsIdent(name: value), None => "temporary" }
   let slot = "%" + id + ".addr." + util.intToString(n: tmp)
-  let bound2 = match name {
-    None => bound,
-    Some(_) => if (nameInList(name: id, xs: bound) == Yes) { produce bound } else { produce list.append(item: id, onto: bound) },
-  }
   let =st2 = packState(
     code: code,
     tmp: match tmp + 1 { Ok(v) => v, Err(_) => tmp },
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound2,
     locals: list.prepend(item: match name {
       None => TemporaryOwner(register: val, slot: slot),
       Some(_) => NamedLocal(name: id, binding: LocalSlot(slot: slot, scalar: scalar), lifetime: localLifetime(locals: locals, name: id)),
@@ -12202,10 +12185,10 @@ function bindOwnedLocal(st: =EmitSt, name: Option<String>, val: String): =EmitSt
 
 function restoreLocals(st: =EmitSt, locals: List<Local>): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, currentLocals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, currentLocals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   let =rebuilt = packState(
     code: code, tmp: tmp, strs: strs, entryMain: entryMain, hasMain: hasMain,
-    bound: bound, locals: currentLocals, entryAt: entryAt,
+    locals: currentLocals, entryAt: entryAt,
     entryAllocas: entryAllocas, fnDone: fnDone, sigs: sigs, pendingFns: pendingFns, slotScalars: slotScalars,
   )
   let =released = if (fnDone == Yes) {
@@ -12220,7 +12203,7 @@ let EmitMeta(tmp, strs, entryMain, hasMain, bound, currentLocals, entryAt, entry
   let EmitSt(=releasedCode, releasedMeta) = released
 let EmitMeta(
     releasedTmp, releasedStrs, releasedEntryMain, releasedHasMain,
-    releasedBound, _, releasedEntryAt, releasedEntryAllocas, releasedFnDone,
+    _, releasedEntryAt, releasedEntryAllocas, releasedFnDone,
     releasedSigs, releasedPendingFns, releasedSlotScalars,
   ) = releasedMeta
   return packState(
@@ -12229,7 +12212,6 @@ let EmitMeta(
     strs: releasedStrs,
     entryMain: releasedEntryMain,
     hasMain: releasedHasMain,
-    bound: releasedBound,
     locals: locals,
     entryAt: releasedEntryAt,
     entryAllocas: releasedEntryAllocas,
@@ -12242,14 +12224,13 @@ let EmitMeta(
 
 function setLocalsWithoutRelease(st: =EmitSt, locals: List<Local>): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, _, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, _, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -12351,7 +12332,7 @@ function lookupLocalReadGo(locals: List<Local>, name: String, isPending: Bool, l
     [PendingReads(names: names), ...rest] => lookupLocalReadGo(
       locals: rest,
       name: name,
-      isPending: isPending || (!leavesFunction && nameInList(name: name, xs: names) == Yes),
+      isPending: isPending || (!leavesFunction && nameSetHas(set: names, name: name) == Yes),
       leavesFunction: leavesFunction,
     ),
     [FunctionExit, ...rest] => lookupLocalReadGo(locals: rest, name: name, isPending: isPending, leavesFunction: true),
@@ -12370,14 +12351,6 @@ function readLocalIr(register: String, read: LocalRead): String {
   }
 }
 
-function movableLocalNames(locals: List<Local>, acc: List<String>): List<String> {
-  return match locals {
-    [] => acc,
-    [NamedLocal(name: name, binding: LocalSlot(slot: _, scalar: UnknownValue), lifetime: UntilLastUse), ...rest] =>
-      movableLocalNames(locals: rest, acc: list.prepend(item: name, onto: acc)),
-    [_, ...rest] => movableLocalNames(locals: rest, acc: acc),
-  }
-}
 
 function localLifetime(locals: List<Local>, name: String): LocalLifetime {
   return match locals {
@@ -12389,29 +12362,12 @@ function localLifetime(locals: List<Local>, name: String): LocalLifetime {
 
 /// The stack a function body starts from.
 function functionLocals(body: List<Expr>): List<Local> {
-  return match hostBorrowedNames(items: body, acc: []) {
+  return match usesOf(items: body).hostBorrows {
     [] => [],
     names => [HostBorrows(names: names)],
   }
 }
 
-function hostBorrowedNames(items: List<Expr>, acc: List<String>): List<String> {
-  return match items {
-    [] => acc,
-    [item, ...rest] => {
-      let borrowed = match item {
-        EUnary(op: UBorrow, operand: owner, span: _) | EExternBorrowAtBytes(storage: owner, offset: _, span: _) =>
-          match borrowedLocalName(owner: owner) { Some(name) => addUnique(name: name, acc: acc), None => acc },
-        _ => acc,
-      }
-      let inner = match item {
-        ELambda(params: _, body: body, span: _) => [body],
-        _ => frameSubexpressions(e: item),
-      }
-      produce hostBorrowedNames(items: rest, acc: hostBorrowedNames(items: inner, acc: borrowed))
-    },
-  }
-}
 
 /// A field's address is valid while the local that holds the field is.
 function borrowedLocalName(owner: Expr): Option<String> {
@@ -12422,16 +12378,201 @@ function borrowedLocalName(owner: Expr): Option<String> {
   }
 }
 
-/// Record that `later` runs, in order, after the expression emitted next. Every
-/// caller pairs this with `endPendingReads` before it emits `later`.
-function beginPendingReads(later: List<Expr>, st: =EmitSt): =EmitSt {
-  let EmitSt(=code, meta) = st
-  let names = movableLocalNames(locals: meta.locals, acc: [])
-  let reads = match names {
-    [] => [],
-    _ => freeVarsBlock(items: later, bound: [], outer: names, acc: []),
+/// What code that runs after some point may still do in the same function.
+type Uses = Uses(
+  /// Free names it reads, including those its lambdas capture.
+  reads: NameSet,
+  /// Field counts of the constructor blocks it builds in this frame.
+  arities: List<Int>,
+  /// Names it passes to the host with `*`.
+  hostBorrows: List<String>,
+)
+/// One step of an evaluation sequence with everything the later steps use.
+type Sequenced<T> = Sequenced(item: T, later: Uses)
+
+function noUses(): Uses {
+  return Uses(reads: emptyNameSet(), arities: [], hostBorrows: [])
+}
+
+function usesOf(items: List<Expr>): Uses {
+  return usesBeforeBlock(items: items, after: noUses())
+}
+
+/// Pair every statement with the uses of the statements after it. One walk from
+/// the end builds each set from the next, so the whole block costs one visit.
+function sequencedBlock(items: List<Expr>): List<Sequenced<Expr>> {
+  return sequencedBlockGo(reversed: list.reverse(of: items), after: noUses(), acc: [])
+}
+
+function sequencedBlockGo(reversed: List<Expr>, after: Uses, acc: List<Sequenced<Expr>>): List<Sequenced<Expr>> {
+  return match reversed {
+    [] => acc,
+    [item, ...earlier] => sequencedBlockGo(
+      reversed: earlier,
+      after: usesBeforeStatement(item: item, outer: emptyNameSet(), after: after),
+      acc: list.prepend(item: Sequenced(item: item, later: after), onto: acc),
+    ),
   }
-  let locals = list.prepend(item: PendingReads(names: reads), onto: meta.locals)
+}
+
+/// The same for operands, which bind no names: `values` lists the expressions
+/// one item evaluates, and `last` is what runs after the final item.
+function sequencedValues<T>(items: List<T>, values: (item: T) => List<Expr>, last: Uses): List<Sequenced<T>> {
+  return sequencedValuesGo(reversed: list.reverse(of: items), values: values, after: last, acc: [])
+}
+
+function sequencedValuesGo<T>(reversed: List<T>, values: (item: T) => List<Expr>, after: Uses, acc: List<Sequenced<T>>): List<Sequenced<T>> {
+  return match reversed {
+    [] => acc,
+    [item, ...earlier] => sequencedValuesGo(
+      reversed: earlier,
+      values: values,
+      after: usesBeforeBlock(items: values(item: item), after: after),
+      acc: list.prepend(item: Sequenced(item: item, later: after), onto: acc),
+    ),
+  }
+}
+
+/// Arms run after a scrutinee, and the later ones after a failed guard.
+function sequencedArms(arms: List<MatchArm>): List<Sequenced<MatchArm>> {
+  return sequencedArmsGo(reversed: list.reverse(of: arms), after: noUses(), acc: [])
+}
+
+function sequencedArmsGo(reversed: List<MatchArm>, after: Uses, acc: List<Sequenced<MatchArm>>): List<Sequenced<MatchArm>> {
+  return match reversed {
+    [] => acc,
+    [arm, ...earlier] => sequencedArmsGo(
+      reversed: earlier,
+      after: usesBeforeArm(arm: arm, after: after),
+      acc: list.prepend(item: Sequenced(item: arm, later: after), onto: acc),
+    ),
+  }
+}
+
+function usesBeforeArms(arms: List<MatchArm>, after: Uses): Uses {
+  return list.fold(over: arms, from: after, with: (accumulated: Uses, item: MatchArm) => usesBeforeArm(arm: item, after: accumulated))
+}
+
+function usesBeforeArm(arm: MatchArm, after: Uses): Uses {
+  let body = usesBefore(e: arm.body, after: after)
+  return withoutBindings(names: patternBinds(p: arm.pattern, acc: []), outer: after.reads, uses: match arm.guard {
+    None => body,
+    Some(condition) => usesBefore(e: condition, after: body),
+  })
+}
+
+function usesBeforeBlock(items: List<Expr>, after: Uses): Uses {
+  return list.fold(
+    over: list.reverse(of: items),
+    from: after,
+    with: (accumulated: Uses, item: Expr) => usesBeforeStatement(item: item, outer: after.reads, after: accumulated),
+  )
+}
+
+/// `outer` holds the reads that follow the enclosing block.
+function usesBeforeStatement(item: Expr, outer: NameSet, after: Uses): Uses {
+  return match item {
+    ELet(name: name, linear: _, ty: _, value: value, span: _) =>
+      usesBefore(e: value, after: withoutBindings(names: [rsIdent(name: name)], outer: outer, uses: after)),
+    ELetPattern(pat: pat, value: value, span: _) =>
+      usesBefore(e: value, after: withoutBindings(names: patternBinds(p: pat, acc: []), outer: outer, uses: after)),
+    _ => usesBefore(e: item, after: after),
+  }
+}
+
+/// Leave the scope of `names`. A name that is also read after that scope means
+/// an outer binding there, so it stays.
+function withoutBindings(names: List<String>, outer: NameSet, uses: Uses): Uses {
+  return Uses(
+    reads: list.fold(over: names, from: uses.reads, with: (accumulated: NameSet, item: String) => match nameSetHas(set: outer, name: item) {
+      Yes => accumulated,
+      No => nameSetRemove(set: accumulated, name: item),
+    }),
+    arities: uses.arities,
+    hostBorrows: uses.hostBorrows,
+  )
+}
+
+function usesBeforeEach<T>(items: List<T>, value: (item: T) => Expr, after: Uses): Uses {
+  return list.fold(over: items, from: after, with: (accumulated: Uses, item: T) => usesBefore(e: value(item: item), after: accumulated))
+}
+
+/// Add everything `e` uses to `after`, the uses of the code that follows it.
+function usesBefore(e: Expr, after: Uses): Uses {
+  return match e {
+    EInt(value: _, span: _) | EFloat(value: _, span: _) | EBool(value: _, span: _) | EStr(value: _, span: _) => after,
+    EVar(name: name, span: _) => Uses(
+      reads: nameSetAdd(set: after.reads, name: rsIdent(name: name)), arities: after.arities, hostBorrows: after.hostBorrows,
+    ),
+    ETemplate(tag: tag, head: _, interpolations: interpolations, span: _) => {
+      let holes = usesBeforeEach(items: interpolations, value: (item: TemplateInterpolation) => item.value, after: after)
+      produce match tag { None => holes, Some(callee) => usesBefore(e: callee, after: holes) }
+    },
+    ECall(callee: callee, args: args, span: _) => {
+      let called = usesBefore(e: callee, after: usesBeforeEach(items: args, value: (item: LabeledValue<Expr>) => item.value, after: after))
+      produce match callee {
+        EVar(name: name, span: _) | EField(base: _, name: name, span: _)
+          if util.isUpperIdent(name: name) == Yes && wrapperSemanticTag(name: name) == None => Uses(
+            reads: called.reads,
+            arities: match list.length(of: args) {
+              Ok(arity) => if (idxUsed(used: called.arities, i: arity) == Yes) {
+                produce called.arities
+              } else {
+                produce list.prepend(item: arity, onto: called.arities)
+              },
+              Err(_) => panic("native constructor arity overflow"),
+            },
+            hostBorrows: called.hostBorrows,
+          ),
+        _ => called,
+      }
+    },
+    EUnary(op: UBorrow, operand: owner, span: _) => withHostBorrow(owner: owner, uses: usesBefore(e: owner, after: after)),
+    EExternBorrowAtBytes(storage: owner, offset: offset, span: _) =>
+      withHostBorrow(owner: owner, uses: usesBefore(e: owner, after: usesBefore(e: offset, after: after))),
+    EBinary(op: _, left: first, right: second, span: _)
+    | EIndex(base: first, index: second, span: _)
+    | EPipe(op: _, subject: first, stage: second, span: _) => usesBefore(e: first, after: usesBefore(e: second, after: after)),
+    EUnary(op: _, operand: inner, span: _)
+    | ELet(name: _, linear: _, ty: _, value: inner, span: _)
+    | ELetPattern(pat: _, value: inner, span: _)
+    | EField(base: inner, name: _, span: _)
+    | EOptionalField(base: inner, name: _, span: _)
+    | ETry(inner: inner, span: _) | EAwait(inner: inner, span: _) | EReturn(inner: inner, span: _)
+    | EProduce(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) => usesBefore(e: inner, after: after),
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) =>
+      usesBefore(e: cond, after: usesBeforeBlock(items: thenItems, after: usesBeforeBlock(items: elseItems, after: after))),
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) =>
+      usesBefore(e: cond, after: usesBefore(e: thenExpr, after: usesBefore(e: elseExpr, after: after))),
+    EMatch(scrut: scrut, arms: arms, span: _) => usesBefore(e: scrut, after: usesBeforeArms(arms: arms, after: after)),
+    EBlock(items: items, span: _) => usesBeforeBlock(items: items, after: after),
+    ELambda(params: params, body: body, span: _) => {
+      // The body runs in its own frame, which cannot reach this one's blocks.
+      let inner = withoutBindings(names: paramNameList(params: params, acc: []), outer: after.reads, uses: usesBefore(e: body, after: after))
+      produce Uses(reads: inner.reads, arities: after.arities, hostBorrows: inner.hostBorrows)
+    },
+    EList(items: items, span: _) => usesBeforeEach(items: items, value: (item: Expr) => item, after: after),
+    ERecord(fields: fields, span: _) => usesBeforeEach(items: fields, value: (item: NamedValue<Expr>) => item.value, after: after),
+    EDict(entries: entries, span: _) => usesBeforeEach(
+      items: entries,
+      value: (item: DictionaryEntry) => item.key,
+      after: usesBeforeEach(items: entries, value: (item: DictionaryEntry) => item.value, after: after),
+    ),
+  }
+}
+
+function withHostBorrow(owner: Expr, uses: Uses): Uses {
+  return match borrowedLocalName(owner: owner) {
+    None => uses,
+    Some(name) => Uses(reads: uses.reads, arities: uses.arities, hostBorrows: addUnique(name: name, acc: uses.hostBorrows)),
+  }
+}
+
+/// Record what runs after the expression emitted next. Every caller pairs this
+/// with `endPendingReads` before it emits that later code.
+function beginPendingReads(later: Uses, st: =EmitSt): =EmitSt {
+  let EmitSt(=code, meta) = st
+  let locals = list.prepend(item: PendingReads(names: later.reads), onto: meta.locals)
   return setLocalsWithoutRelease(st: EmitSt(code: code, meta: meta), locals: locals)
 }
 
@@ -12452,24 +12593,13 @@ function withoutNewestPendingReads(locals: List<Local>): List<Local> {
 }
 
 /// Emit a value that is evaluated before `later`.
-function emitExprBefore(e: Expr, later: List<Expr>, prefix: String, aliases: List<Alias>, st: =EmitSt): =LlvmER {
+function emitExprBefore(e: Expr, later: Uses, prefix: String, aliases: List<Alias>, st: =EmitSt): =LlvmER {
   let EmitSt(=code, meta) = st
   let =pending = beginPendingReads(later: later, st: EmitSt(code: code, meta: meta))
   let LlvmER(=evaluated, value) = emitExpr(e: e, prefix: prefix, aliases: aliases, st: pending, position: ValuePosition)
   return LlvmER(st: endPendingReads(before: meta.locals, st: evaluated), val: value)
 }
 
-/// The arms that run after a scrutinee, or after a failed guard.
-function pendingArms(arms: List<MatchArm>): Expr {
-  let nowhere = Span(start: 0, end: 0)
-  return EMatch(scrut: EBool(value: true, span: nowhere), arms: arms, span: nowhere)
-}
-
-/// The branches that run after a condition.
-function pendingBranches(thenItems: List<Expr>, elseItems: List<Expr>): Expr {
-  let nowhere = Span(start: 0, end: 0)
-  return EIf(cond: EBool(value: true, span: nowhere), thenItems: thenItems, elseItems: elseItems, span: nowhere)
-}
 
 /// Read the scalar kind back from an emitted value's spelling. `%int.` and
 /// `%bool.` registers always hold tags 1 and 2; `%float.` registers hold a
@@ -12615,14 +12745,13 @@ function truthIr(bit: String, value: String): String {
 /// self tail calls into loops only for functions without dynamic allocas.
 function allocateFrameSlot(slot: String, storage: String, st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas + "  " + slot + " = alloca " + storage + "\n",
@@ -12635,14 +12764,13 @@ function allocateFrameSlot(slot: String, storage: String, st: =EmitSt): =EmitSt 
 
 function setSlotScalars(slotScalars: List<SlotScalar>, st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, _) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, _) = meta
   return packState(
     code: code,
     tmp: tmp,
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -12718,7 +12846,7 @@ function loadResult(slot: String, st: =EmitSt): =LlvmER {
 /// Splice pending entry allocas after `entryAt` and clear the buffer.
 function flushEntryAllocas(st: =EmitSt): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   if (entryAllocas == "" || entryAt < 0) {
     return packState(
       code: code,
@@ -12726,7 +12854,6 @@ function flushEntryAllocas(st: =EmitSt): =EmitSt {
       strs: strs,
       entryMain: entryMain,
       hasMain: hasMain,
-      bound: bound,
       locals: locals,
       entryAt: -1,
       entryAllocas: "",
@@ -12743,7 +12870,6 @@ function flushEntryAllocas(st: =EmitSt): =EmitSt {
       strs: strs,
       entryMain: entryMain,
       hasMain: hasMain,
-      bound: bound,
       locals: locals,
       entryAt: -1,
       entryAllocas: "",
@@ -12771,14 +12897,13 @@ function reservedTemp(meta: EmitMeta, offset: Int): String {
 }
 
 function reserveTemps(code: =Builder, meta: EmitMeta, count: Int): =EmitSt {
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: match tmp + count { Ok(value) => value, Err(_) => tmp },
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -12835,14 +12960,13 @@ function codeLength(st: =EmitSt): =MeasuredCode {
 
 function selectEntryMain(st: =EmitSt, mangled: String): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, _, _, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+let EmitMeta(tmp, strs, _, _, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
     strs: strs,
     entryMain: mangled,
     hasMain: Yes,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -12855,14 +12979,13 @@ let EmitMeta(tmp, strs, _, _, bound, locals, entryAt, entryAllocas, fnDone, sigs
 
 function beginFunction(st: =EmitSt, header: String): =EmitSt {
   let EmitSt(=code, meta) = st
-let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   let MeasuredCode(=measuredState, length) = codeLength(st: packState(
     code: appendBuilder(builder: code, text: header),
     tmp: tmp,
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -12872,14 +12995,13 @@ let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas
     slotScalars: slotScalars,
   ))
   let EmitSt(=measured, measuredMeta) = measuredState
-let EmitMeta(_, measuredStrs, measuredEntryMain, measuredHasMain, _, _, _, _, _, measuredSigs, measuredPendingFns, _) = measuredMeta
+let EmitMeta(_, measuredStrs, measuredEntryMain, measuredHasMain, _, _, _, _, measuredSigs, measuredPendingFns, _) = measuredMeta
   return packState(
     code: measured,
     tmp: 0,
     strs: measuredStrs,
     entryMain: measuredEntryMain,
     hasMain: measuredHasMain,
-    bound: [],
     locals: [],
     entryAt: length,
     entryAllocas: "",
@@ -12969,15 +13091,15 @@ function nameQuadBucket(q: NameQuad, slot: Int): List<String> {
   if (slot == 0) { return q.b0 } else if (slot == 1) { return q.b1 } else if (slot == 2) { return q.b2 } else { return q.b3 }
 }
 
-function nameQuadPrepend(q: NameQuad, slot: Int, name: String): NameQuad {
+function nameQuadWith(q: NameQuad, slot: Int, bucket: List<String>): NameQuad {
   if (slot == 0) {
-    return NameQuad(b0: list.prepend(item: name, onto: q.b0), b1: q.b1, b2: q.b2, b3: q.b3)
+    return NameQuad(b0: bucket, b1: q.b1, b2: q.b2, b3: q.b3)
   } else if (slot == 1) {
-    return NameQuad(b0: q.b0, b1: list.prepend(item: name, onto: q.b1), b2: q.b2, b3: q.b3)
+    return NameQuad(b0: q.b0, b1: bucket, b2: q.b2, b3: q.b3)
   } else if (slot == 2) {
-    return NameQuad(b0: q.b0, b1: q.b1, b2: list.prepend(item: name, onto: q.b2), b3: q.b3)
+    return NameQuad(b0: q.b0, b1: q.b1, b2: bucket, b3: q.b3)
   } else {
-    return NameQuad(b0: q.b0, b1: q.b1, b2: q.b2, b3: list.prepend(item: name, onto: q.b3))
+    return NameQuad(b0: q.b0, b1: q.b1, b2: q.b2, b3: bucket)
   }
 }
 
@@ -12993,15 +13115,15 @@ function nameGroupBucket(g: NameGroup, mid: Int, lo: Int): List<String> {
   }
 }
 
-function nameGroupPrepend(g: NameGroup, mid: Int, lo: Int, name: String): NameGroup {
+function nameGroupWith(g: NameGroup, mid: Int, lo: Int, bucket: List<String>): NameGroup {
   if (mid == 0) {
-    return NameGroup(q0: nameQuadPrepend(q: g.q0, slot: lo, name: name), q1: g.q1, q2: g.q2, q3: g.q3)
+    return NameGroup(q0: nameQuadWith(q: g.q0, slot: lo, bucket: bucket), q1: g.q1, q2: g.q2, q3: g.q3)
   } else if (mid == 1) {
-    return NameGroup(q0: g.q0, q1: nameQuadPrepend(q: g.q1, slot: lo, name: name), q2: g.q2, q3: g.q3)
+    return NameGroup(q0: g.q0, q1: nameQuadWith(q: g.q1, slot: lo, bucket: bucket), q2: g.q2, q3: g.q3)
   } else if (mid == 2) {
-    return NameGroup(q0: g.q0, q1: g.q1, q2: nameQuadPrepend(q: g.q2, slot: lo, name: name), q3: g.q3)
+    return NameGroup(q0: g.q0, q1: g.q1, q2: nameQuadWith(q: g.q2, slot: lo, bucket: bucket), q3: g.q3)
   } else {
-    return NameGroup(q0: g.q0, q1: g.q1, q2: g.q2, q3: nameQuadPrepend(q: g.q3, slot: lo, name: name))
+    return NameGroup(q0: g.q0, q1: g.q1, q2: g.q2, q3: nameQuadWith(q: g.q3, slot: lo, bucket: bucket))
   }
 }
 
@@ -13025,23 +13147,44 @@ function nameSetHas(set: NameSet, name: String): Pred {
   return nameListHas(xs: nameSetBucketFor(set: set, h: nameHash64(s: name)), name: name)
 }
 
-function nameSetAdd(set: NameSet, name: String): NameSet {
-  let h = nameHash64(s: name)
-  if (nameListHas(xs: nameSetBucketFor(set: set, h: h), name: name) == Yes) {
-    return set
-  }
+function nameSetWith(set: NameSet, h: Int, bucket: List<String>): NameSet {
   let hi = match h / 16 { Ok(v) => v, Err(_) => 0 }
   let rem = match h % 16 { Ok(v) => v, Err(_) => 0 }
   let mid = match rem / 4 { Ok(v) => v, Err(_) => 0 }
   let lo = match rem % 4 { Ok(v) => v, Err(_) => 0 }
   if (hi == 0) {
-    return NameSet(g0: nameGroupPrepend(g: set.g0, mid: mid, lo: lo, name: name), g1: set.g1, g2: set.g2, g3: set.g3)
+    return NameSet(g0: nameGroupWith(g: set.g0, mid: mid, lo: lo, bucket: bucket), g1: set.g1, g2: set.g2, g3: set.g3)
   } else if (hi == 1) {
-    return NameSet(g0: set.g0, g1: nameGroupPrepend(g: set.g1, mid: mid, lo: lo, name: name), g2: set.g2, g3: set.g3)
+    return NameSet(g0: set.g0, g1: nameGroupWith(g: set.g1, mid: mid, lo: lo, bucket: bucket), g2: set.g2, g3: set.g3)
   } else if (hi == 2) {
-    return NameSet(g0: set.g0, g1: set.g1, g2: nameGroupPrepend(g: set.g2, mid: mid, lo: lo, name: name), g3: set.g3)
+    return NameSet(g0: set.g0, g1: set.g1, g2: nameGroupWith(g: set.g2, mid: mid, lo: lo, bucket: bucket), g3: set.g3)
   } else {
-    return NameSet(g0: set.g0, g1: set.g1, g2: set.g2, g3: nameGroupPrepend(g: set.g3, mid: mid, lo: lo, name: name))
+    return NameSet(g0: set.g0, g1: set.g1, g2: set.g2, g3: nameGroupWith(g: set.g3, mid: mid, lo: lo, bucket: bucket))
+  }
+}
+
+function nameSetAdd(set: NameSet, name: String): NameSet {
+  let h = nameHash64(s: name)
+  let bucket = nameSetBucketFor(set: set, h: h)
+  if (nameListHas(xs: bucket, name: name) == Yes) {
+    return set
+  }
+  return nameSetWith(set: set, h: h, bucket: list.prepend(item: name, onto: bucket))
+}
+
+function nameSetRemove(set: NameSet, name: String): NameSet {
+  let h = nameHash64(s: name)
+  let bucket = nameSetBucketFor(set: set, h: h)
+  if (nameListHas(xs: bucket, name: name) == No) {
+    return set
+  }
+  return nameSetWith(set: set, h: h, bucket: nameListWithout(xs: bucket, name: name))
+}
+
+function nameListWithout(xs: List<String>, name: String): List<String> {
+  return match xs {
+    [] => [],
+    [x, ...rest] => if (x == name) { produce rest } else { produce list.prepend(item: x, onto: nameListWithout(xs: rest, name: name)) },
   }
 }
 
@@ -14371,7 +14514,6 @@ function advanceStrTablePast(st: =EmitSt, floorId: Int): =EmitSt {
     ),
     entryMain: meta.entryMain,
     hasMain: meta.hasMain,
-    bound: meta.bound,
     locals: meta.locals,
     entryAt: meta.entryAt,
     entryAllocas: meta.entryAllocas,
@@ -14450,7 +14592,6 @@ function emitDeclJob(job: DeclEmitJob): DeclEmitOutcome {
     strs: rangeStrTable(from: stringFrom, limit: stringTo),
     entryMain: selectedMain,
     hasMain: if (selectedMain == "") { produce No } else { produce Yes },
-    bound: [],
     locals: [],
     entryAt: -1,
     entryAllocas: "",
@@ -14534,7 +14675,6 @@ function appendDeclEmitOutcomesGo(
         strs: nextStrs,
         entryMain: meta.entryMain,
         hasMain: meta.hasMain,
-        bound: meta.bound,
         locals: meta.locals,
         entryAt: meta.entryAt,
         entryAllocas: meta.entryAllocas,
@@ -15390,14 +15530,13 @@ function registerSig(st: =EmitSt, mangled: String, params: List<String>, abi: Na
 
 function registerBinding(st: =EmitSt, binding: FnSig): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, bound, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
     strs: strs,
     entryMain: entryMain,
     hasMain: hasMain,
-    bound: bound,
     locals: locals,
     entryAt: entryAt,
     entryAllocas: entryAllocas,
@@ -15983,7 +16122,7 @@ function emitBlock(
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt, position: ExprPosition): =LlvmER {
-  return emitBlockGo(items: items, prefix: prefix, aliases: aliases, st: st, last: "%zero_val", position: position)
+  return emitBlockGo(items: sequencedBlock(items: items), prefix: prefix, aliases: aliases, st: st, last: "%zero_val", position: position)
 }
 
 /// A `produce` inside an earlier statement exits this whole region
@@ -16003,7 +16142,7 @@ function emitValueRegion(
   let =reserved = reserveTemps(code: startCode, meta: startMeta, count: 1)
   return match position {
     ReturnPosition => emitArmBlock(
-      items: items,
+      items: sequencedBlock(items: items),
       cleanupLocals: regionLocals,
       slot: slot,
       endL: endL,
@@ -16014,7 +16153,7 @@ function emitValueRegion(
     ValuePosition => {
       let =allocated = allocateFrameSlot(slot: slot, storage: "%UnoVal", st: reserved)
       let LlvmER(=bodySt, bodyVal) = emitArmBlock(
-        items: items,
+        items: sequencedBlock(items: items),
         cleanupLocals: regionLocals,
         slot: slot,
         endL: endL,
@@ -16076,15 +16215,15 @@ function itemsProduceForRegion(items: List<Expr>): Pred {
 }
 
 /// Only the last item of a block takes the block's own position.
-function emitBlockItem(e: Expr, rest: List<Expr>, prefix: String, aliases: List<Alias>, st: =EmitSt, position: ExprPosition): =LlvmER {
+function emitBlockItem(e: Expr, later: Uses, rest: List<Sequenced<Expr>>, prefix: String, aliases: List<Alias>, st: =EmitSt, position: ExprPosition): =LlvmER {
   return match rest {
     [] => emitExpr(e: e, prefix: prefix, aliases: aliases, st: st, position: position),
-    _ => emitExprBefore(e: e, later: rest, prefix: prefix, aliases: aliases, st: st),
+    _ => emitExprBefore(e: e, later: later, prefix: prefix, aliases: aliases, st: st),
   }
 }
 
 function emitBlockGo(
-  items: List<Expr>,
+  items: List<Sequenced<Expr>>,
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt,
@@ -16097,9 +16236,9 @@ function emitBlockGo(
   } else {
     return match items {
       [] => LlvmER(st: viewed, val: last),
-      [e, ...rest] => match e {
+      [Sequenced(e, later), ...rest] => match e {
         ELet(name: name, linear: _, ty: ty, value: value, span: _) => {
-          let LlvmER(=valueSt, valueVal) = emitExprBefore(e: value, later: rest, prefix: prefix, aliases: aliases, st: viewed)
+          let LlvmER(=valueSt, valueVal) = emitExprBefore(e: value, later: later, prefix: prefix, aliases: aliases, st: viewed)
           let LlvmER(=erSt, erVal) = emitScalarView(value: valueVal, scalar: annotatedScalar(ty: ty), st: valueSt)
           let =st1 = bindLocal(st: erSt, name: name, val: erVal)
           produce match rest {
@@ -16113,8 +16252,8 @@ function emitBlockGo(
           }
         },
         ELetPattern(pat: pat, value: value, span: _) => {
-          let LlvmER(=erSt, erVal) = emitExprBefore(e: value, later: rest, prefix: prefix, aliases: aliases, st: viewed)
-          let =bound = emitOwnedPatBinds(pat: pat, scr: erVal, later: rest, st: erSt)
+          let LlvmER(=erSt, erVal) = emitExprBefore(e: value, later: later, prefix: prefix, aliases: aliases, st: viewed)
+          let =bound = emitOwnedPatBinds(pat: pat, scr: erVal, later: later, st: erSt)
           produce match rest {
             [] => match directPatternBinding(pat: pat) {
               Some(name) => emitVar(name: name, prefix: prefix, aliases: aliases, st: bound),
@@ -16131,7 +16270,7 @@ function emitBlockGo(
         EReturn(inner: inner, span: _) => emitExpr(e: inner, prefix: prefix, aliases: aliases, st: viewed, position: ReturnPosition),
         EProduce(inner: inner, span: _) => {
           // Block result: use value as last; if no more items, block ends with it.
-          let LlvmER(=erSt, erVal) = emitBlockItem(e: inner, rest: rest, prefix: prefix, aliases: aliases, st: viewed, position: position)
+          let LlvmER(=erSt, erVal) = emitBlockItem(e: inner, later: later, rest: rest, prefix: prefix, aliases: aliases, st: viewed, position: position)
           produce match rest {
             [] => LlvmER(st: erSt, val: erVal),
             _ => emitBlockGo(
@@ -16143,7 +16282,7 @@ function emitBlockGo(
           }
         },
         _ => {
-          let LlvmER(=erSt, erVal) = emitBlockItem(e: e, rest: rest, prefix: prefix, aliases: aliases, st: viewed, position: position)
+          let LlvmER(=erSt, erVal) = emitBlockItem(e: e, later: later, rest: rest, prefix: prefix, aliases: aliases, st: viewed, position: position)
           let EmitSt(=erSt1Code, erSt1Meta) = erSt
           let =erSt1 = EmitSt(code: erSt1Code, meta: erSt1Meta)
           let erDone = erSt1Meta.fnDone
@@ -16174,7 +16313,7 @@ function emitBlockGo(
 /// Match-arm value region. `produce` exits the whole arm, including when it
 /// appears inside a nested statement `if`; it is not an ordinary expression.
 function emitArmBlock(
-  items: List<Expr>,
+  items: List<Sequenced<Expr>>,
   cleanupLocals: List<Local>,
   slot: String,
   endL: String,
@@ -16190,9 +16329,9 @@ function emitArmBlock(
   } else {
     return match items {
       [] => LlvmER(st: viewed, val: last),
-      [e, ...rest] => match e {
+      [Sequenced(e, later), ...rest] => match e {
         ELet(name: name, linear: _, ty: ty, value: value, span: _) => {
-          let LlvmER(=valueSt, valueVal) = emitExprBefore(e: value, later: rest, prefix: prefix, aliases: aliases, st: viewed)
+          let LlvmER(=valueSt, valueVal) = emitExprBefore(e: value, later: later, prefix: prefix, aliases: aliases, st: viewed)
           let LlvmER(=erSt, erVal) = emitScalarView(value: valueVal, scalar: annotatedScalar(ty: ty), st: valueSt)
           let EmitSt(=erCode, erMeta) = erSt
           let =afterValue = EmitSt(code: erCode, meta: erMeta)
@@ -16215,13 +16354,13 @@ function emitArmBlock(
           }
         },
         ELetPattern(pat: pat, value: value, span: _) => {
-          let LlvmER(=erSt, erVal) = emitExprBefore(e: value, later: rest, prefix: prefix, aliases: aliases, st: viewed)
+          let LlvmER(=erSt, erVal) = emitExprBefore(e: value, later: later, prefix: prefix, aliases: aliases, st: viewed)
           let EmitSt(=erCode, erMeta) = erSt
           let =afterValue = EmitSt(code: erCode, meta: erMeta)
           produce if (erMeta.fnDone == Yes) {
             produce LlvmER(st: afterValue, val: erVal)
           } else {
-            let =bound = emitOwnedPatBinds(pat: pat, scr: erVal, later: rest, st: afterValue)
+            let =bound = emitOwnedPatBinds(pat: pat, scr: erVal, later: later, st: afterValue)
             produce emitArmBlock(
               items: rest,
               cleanupLocals: cleanupLocals,
@@ -16258,7 +16397,7 @@ function emitArmBlock(
             endL: endL,
             prefix: prefix,
             aliases: aliases,
-            st: beginPendingReads(later: rest, st: viewed), position: match rest { [] => position, _ => ValuePosition }, exitPosition: exitPosition)
+            st: beginPendingReads(later: later, st: viewed), position: match rest { [] => position, _ => ValuePosition }, exitPosition: exitPosition)
           let LlvmER(=irSt, irVal) = ir
           let EmitSt(=irSt1Code, irSt1Meta) = endPendingReads(before: viewedMeta.locals, st: irSt)
           let =irSt1 = EmitSt(code: irSt1Code, meta: irSt1Meta)
@@ -16284,13 +16423,13 @@ function emitArmBlock(
           // An inner `let s` must not shadow an outer `s` after the block.
           let blockLocals = viewedMeta.locals
           let =ir = emitArmBlock(
-            items: nested,
+            items: sequencedBlock(items: nested),
             cleanupLocals: cleanupLocals,
             slot: slot,
             endL: endL,
             prefix: prefix,
             aliases: aliases,
-            st: beginPendingReads(later: rest, st: viewed),
+            st: beginPendingReads(later: later, st: viewed),
             last: "%zero_val", position: match rest { [] => position, _ => ValuePosition }, exitPosition: exitPosition)
           let LlvmER(=irSt, irVal) = ir
           let =scoped = restoreLocals(st: irSt, locals: blockLocals)
@@ -16315,7 +16454,7 @@ function emitArmBlock(
           }
         },
         _ => {
-          let LlvmER(=erSt, erVal) = emitBlockItem(e: e, rest: rest, prefix: prefix, aliases: aliases, st: viewed, position: position)
+          let LlvmER(=erSt, erVal) = emitBlockItem(e: e, later: later, rest: rest, prefix: prefix, aliases: aliases, st: viewed, position: position)
           let EmitSt(=erSt1Code, erSt1Meta) = erSt
           let =erSt1 = EmitSt(code: erSt1Code, meta: erSt1Meta)
           let erDone = erSt1Meta.fnDone
@@ -16351,7 +16490,7 @@ function emitArmIf(
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt, position: ExprPosition, exitPosition: ExprPosition): =LlvmER {
-  let LlvmER(=condSt, condVal) = emitExprBefore(e: cond, later: [pendingBranches(thenItems: thenItems, elseItems: elseItems)], prefix: prefix, aliases: aliases, st: st)
+  let LlvmER(=condSt, condVal) = emitExprBefore(e: cond, later: usesBeforeBlock(items: thenItems, after: usesOf(items: elseItems)), prefix: prefix, aliases: aliases, st: st)
   let EmitSt(=condSt1Code, condSt1Meta) = condSt
   let =condSt1 = EmitSt(code: condSt1Code, meta: condSt1Meta)
   if (condSt1Meta.fnDone == Yes) {
@@ -16376,7 +16515,7 @@ function emitArmIf(
       + thenL + ":\n",
   )
   let LlvmER(=thenSt, thenVal) = emitArmBlock(
-    items: thenItems,
+    items: sequencedBlock(items: thenItems),
     cleanupLocals: cleanupLocals,
     slot: slot,
     endL: endL,
@@ -16400,7 +16539,7 @@ function emitArmIf(
     )
   }
   let LlvmER(=elseSt, elseVal) = emitArmBlock(
-    items: elseItems,
+    items: sequencedBlock(items: elseItems),
     cleanupLocals: cleanupLocals,
     slot: slot,
     endL: endL,
@@ -16580,7 +16719,7 @@ function emitExprNode(
       st: st,
     ),
     EBinary(op: op, left: left, right: right, span: _) => {
-      let LlvmER(=leftSt, leftVal) = emitExprBefore(e: left, later: [right], prefix: prefix, aliases: aliases, st: st)
+      let LlvmER(=leftSt, leftVal) = emitExprBefore(e: left, later: usesOf(items: [right]), prefix: prefix, aliases: aliases, st: st)
       let LlvmER(=rightSt, rightVal) = emitExpr(e: right, prefix: prefix, aliases: aliases, st: leftSt, position: ValuePosition)
       produce match scalarPredicate(op: op, left: valueScalar(value: leftVal), right: valueScalar(value: rightVal)) {
         Some(predicate) => emitScalarComparison(predicate: predicate, left: leftVal, right: rightVal, st: rightSt),
@@ -16657,7 +16796,7 @@ function emitExprNode(
       }
     },
     EExternBorrowAtBytes(storage: storage, offset: offset, span: _) => {
-      let LlvmER(=ownerSt, ownerVal) = emitExprBefore(e: storage, later: [offset], prefix: prefix, aliases: aliases, st: st)
+      let LlvmER(=ownerSt, ownerVal) = emitExprBefore(e: storage, later: usesOf(items: [offset]), prefix: prefix, aliases: aliases, st: st)
       let LlvmER(=distanceSt, distanceVal) = emitExpr(e: offset, prefix: prefix, aliases: aliases, st: ownerSt, position: ValuePosition)
       let EmitSt(=st4Code, st4Meta) = distanceSt
       let byteOffset = reservedTemp(meta: st4Meta, offset: 0)
@@ -16718,7 +16857,7 @@ function emitExprNode(
     ELetPattern(pat: pat, value: value, span: _) => {
       let LlvmER(=valueSt, valueVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
       produce LlvmER(
-        st: emitOwnedPatBinds(pat: pat, scr: valueVal, later: [], st: valueSt),
+        st: emitOwnedPatBinds(pat: pat, scr: valueVal, later: noUses(), st: valueSt),
         // Pattern `let` is a statement expression. Its result is unit rather
         // than a second owner aliased with the bound slots.
         val: llvmUnitValue(seed: 0),
@@ -16775,7 +16914,7 @@ function emitExprNode(
       produce LlvmER(st: st3, val: t)
     },
     EIndex(base: base, index: index, span: _) => {
-      let LlvmER(=baseSt, baseVal) = emitExprBefore(e: base, later: [index], prefix: prefix, aliases: aliases, st: st)
+      let LlvmER(=baseSt, baseVal) = emitExprBefore(e: base, later: usesOf(items: [index]), prefix: prefix, aliases: aliases, st: st)
       let LlvmER(=indexSt, indexVal) = emitExpr(e: index, prefix: prefix, aliases: aliases, st: baseSt, position: ValuePosition)
       produce emitRuntime2(rt: "uno_index_get", args: [baseVal, indexVal], st: indexSt)
     },
@@ -17008,7 +17147,7 @@ function emitTemplate(
 ): =LlvmER {
   let LlvmER(=firstSt, firstVal) = emitStringLiteral(value: head, st: st)
   return emitTemplateRest(
-        interpolations: interpolations,
+        interpolations: sequencedValues(items: interpolations, values: (item: TemplateInterpolation) => [item.value], last: noUses()),
         prefix: prefix,
         aliases: aliases,
         st: firstSt,
@@ -17017,7 +17156,7 @@ function emitTemplate(
 }
 
 function emitTemplateRest(
-  interpolations: List<TemplateInterpolation>,
+  interpolations: List<Sequenced<TemplateInterpolation>>,
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt,
@@ -17025,10 +17164,10 @@ function emitTemplateRest(
 ): =LlvmER {
   return match interpolations {
     [] => LlvmER(st: st, val: acc),
-    [item, ...rest] => {
+    [Sequenced(item, later), ...rest] => {
         let LlvmER(=holeSt, holeVal) = emitExprBefore(
           e: item.value,
-          later: list.map(over: rest, transform: (next: TemplateInterpolation) => next.value),
+          later: later,
           prefix: prefix,
           aliases: aliases,
           st: st)
@@ -17070,8 +17209,8 @@ function emitTemplateRest(
 
 /// Lambda → a borrowed C wrapper and an owning tail body at its checked arity.
 /// Code always takes `%env` first (list of free outer locals), then user args.
-/// Free names are those used in the body that are bound in the enclosing scope
-/// (`st.bound`) and not lambda parameters — true capturing closures.
+/// Free names are those the body reads that resolve to locals still in scope,
+/// excluding lambda parameters — true capturing closures.
 function emitLambda(
   params: List<Param>,
   body: Expr,
@@ -17088,7 +17227,7 @@ function emitLambda(
     let EmitSt(=parentCode, parentMeta) = st
     let EmitMeta(
       parentTmp, parentStrs, parentEntryMain, parentHasMain,
-      parentBound, parentLocals, parentEntryAt, parentEntryAllocas,
+      parentLocals, parentEntryAt, parentEntryAllocas,
       parentFnDone, parentSigs, parentPendingFns, parentSlotScalars,
     ) = parentMeta
     let childTmp = match parentTmp + 1 { Ok(v) => v, Err(_) => parentTmp }
@@ -17097,13 +17236,7 @@ function emitLambda(
     // header length is not: two same-shaped functions can have equal entryAt
     // values when modules are emitted independently, which redefined symbols.
     let lamName = "lam." + prefix + "." + util.intToString(n: span.start) + "." + id
-    let pnames = paramNameList(params: params, acc: [])
-    let frees = freeVarsExpr(
-      e: body,
-      bound: pnames,
-      outer: parentBound,
-      acc: [],
-    )
+    let frees = capturedLocals(locals: parentLocals, reads: usesOf(items: [ELambda(params: params, body: body, span: span)]).reads, acc: [])
     let paramList = emitLamParamList(params: params)
     let wrapper = borrowedFunctionWrapper(mangled: lamName, parameters: paramList, registers: list.prepend(item: "%env", onto: parameterRegisters(params: params, index: 0, reversed: [])))
     let header = "define " + wrapper + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: lamName) + "(" + paramList + ") {\nentry:\n"
@@ -17122,7 +17255,6 @@ function emitLambda(
       strs: parentStrs,
       entryMain: parentEntryMain,
       hasMain: parentHasMain,
-      bound: [],
       locals: functionLocals(body: [body]),
       entryAt: lambdaEntryAt,
       entryAllocas: "",
@@ -17153,7 +17285,7 @@ function emitLambda(
     }
     let =flushed = flushEntryAllocas(st: closed)
     let EmitSt(=finishedLambdaCode, finishedMeta) = flushed
-    let EmitMeta(finishedTmp, finishedStrs, _, _, _, _, _, _, _, _, childPendingFns, _) = finishedMeta
+    let EmitMeta(finishedTmp, finishedStrs, _, _, _, _, _, _, _, childPendingFns, _) = finishedMeta
     let lambdaText = textBuilder.finish(builder: finishedLambdaCode)
     // Parent keeps original code; lambda body goes to pendingFns.
     let =stP = packState(
@@ -17162,7 +17294,6 @@ function emitLambda(
       strs: finishedStrs,
       entryMain: parentEntryMain,
       hasMain: parentHasMain,
-      bound: parentBound,
       locals: parentLocals,
       entryAt: parentEntryAt,
       entryAllocas: parentEntryAllocas,
@@ -17226,248 +17357,16 @@ function addUnique(name: String, acc: List<String>): List<String> {
   }
 }
 
-function freeVarsExpr(
-  e: Expr,
-  bound: List<String>,
-  outer: List<String>,
-  acc: List<String>,
-): List<String> {
-  return match e {
-    EInt(value: _, span: _) => acc,
-    EFloat(value: _, span: _) => acc,
-    EBool(value: _, span: _) => acc,
-    EStr(value: _, span: _) => acc,
-    ETemplate(tag: tag, head: _, interpolations: interpolations, span: _) => {
-      let withTag = match tag {
-        None => acc,
-        Some(callee) => freeVarsExpr(e: callee, bound: bound, outer: outer, acc: acc),
-      }
-      produce freeVarsInterpolations(items: interpolations, bound: bound, outer: outer, acc: withTag)
-    },
-    EVar(name: name, span: _) => {
-      let id = rsIdent(name: name)
-      if (nameInList(name: id, xs: bound) == Yes) {
-        produce acc
-      } else if (nameInList(name: id, xs: outer) == Yes) {
-        produce addUnique(name: id, acc: acc)
-      } else {
-        produce acc
-      }
-    },
-    ECall(callee: c, args: args, span: _) => freeVarsArguments(
-      args: args,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(e: c, bound: bound, outer: outer, acc: acc),
-    ),
-    EBinary(op: _, left: l, right: r, span: _) => freeVarsExpr(
-      e: r,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(e: l, bound: bound, outer: outer, acc: acc),
-    ),
-    EUnary(op: _, operand: o, span: _) =>
-      freeVarsExpr(e: o, bound: bound, outer: outer, acc: acc),
-    EExternBorrowAtBytes(storage: storage, offset: offset, span: _) => freeVarsExpr(
-      e: offset,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(
-        e: storage,
-        bound: bound,
-        outer: outer,
-        acc: acc,
-      ),
-    ),
-    EIf(cond: c, thenItems: th, elseItems: el, span: _) => freeVarsBlock(
-      items: el,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsBlock(
-        items: th,
-        bound: bound,
-        outer: outer,
-        acc: freeVarsExpr(e: c, bound: bound, outer: outer, acc: acc),
-      ),
-    ),
-    ETernary(cond: c, thenExpr: th, elseExpr: el, span: _) => freeVarsExpr(
-      e: el,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(
-        e: th,
-        bound: bound,
-        outer: outer,
-        acc: freeVarsExpr(e: c, bound: bound, outer: outer, acc: acc),
-      ),
-    ),
-    EMatch(scrut: s, arms: arms, span: _) => freeVarsMatch(
-      arms: arms,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(e: s, bound: bound, outer: outer, acc: acc),
-    ),
-    EBlock(items: items, span: _) =>
-      freeVarsBlock(items: items, bound: bound, outer: outer, acc: acc),
-    ELet(name: _, linear: _, ty: _, value: v, span: _) =>
-      freeVarsExpr(e: v, bound: bound, outer: outer, acc: acc),
-    ELetPattern(pat: _, value: v, span: _) =>
-      freeVarsExpr(e: v, bound: bound, outer: outer, acc: acc),
-    ELambda(params: ps, body: b, span: _) => freeVarsExpr(
-      e: b,
-      bound: paramNameList(params: ps, acc: bound),
-      outer: outer,
-      acc: acc,
-    ),
-    EList(items: items, span: _) =>
-      freeVarsList(xs: items, bound: bound, outer: outer, acc: acc),
-    ERecord(fields: fields, span: _) =>
-      freeVarsFields(fields: fields, bound: bound, outer: outer, acc: acc),
-    EDict(entries: entries, span: _) => freeVarsEntries(entries: entries, bound: bound, outer: outer, acc: acc),
-    EField(base: b, name: _, span: _) =>
-      freeVarsExpr(e: b, bound: bound, outer: outer, acc: acc),
-    EOptionalField(base: b, name: _, span: _) =>
-      freeVarsExpr(e: b, bound: bound, outer: outer, acc: acc),
-    EIndex(base: b, index: i, span: _) => freeVarsExpr(
-      e: i,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(e: b, bound: bound, outer: outer, acc: acc),
-    ),
-    EPipe(op: _, subject: s, stage: stg, span: _) => freeVarsExpr(
-      e: stg,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(e: s, bound: bound, outer: outer, acc: acc),
-    ),
-    ETry(inner: i, span: _) =>
-      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
-    EAwait(inner: i, span: _) =>
-      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
-    EReturn(inner: i, span: _) =>
-      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
-    EProduce(inner: i, span: _) =>
-      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
-    EPanic(inner: i, span: _) =>
-      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
-    EInspect(inner: i, span: _) =>
-      freeVarsExpr(e: i, bound: bound, outer: outer, acc: acc),
-  }
-}
-
-function freeVarsList(
-  xs: List<Expr>,
-  bound: List<String>,
-  outer: List<String>,
-  acc: List<String>,
-): List<String> {
-  return match xs {
+/// The locals in scope that `reads` names, each once.
+function capturedLocals(locals: List<Local>, reads: NameSet, acc: List<String>): List<String> {
+  return match locals {
     [] => acc,
-    [e, ...rest] => freeVarsList(
-      xs: rest,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(e: e, bound: bound, outer: outer, acc: acc),
+    [NamedLocal(name: name, binding: _, lifetime: _), ...rest] => capturedLocals(
+      locals: rest,
+      reads: reads,
+      acc: if (nameSetHas(set: reads, name: name) == Yes) { produce addUnique(name: name, acc: acc) } else { produce acc },
     ),
-  }
-}
-
-function freeVarsArguments(args: List<LabeledValue<Expr>>, bound: List<String>, outer: List<String>, acc: List<String>): List<String> {
-  return match args {
-    [] => acc,
-    [arg, ...rest] => freeVarsArguments(args: rest, bound: bound, outer: outer,
-      acc: freeVarsExpr(e: arg.value, bound: bound, outer: outer, acc: acc)),
-  }
-}
-
-function freeVarsFields(fields: List<NamedValue<Expr>>, bound: List<String>, outer: List<String>, acc: List<String>): List<String> {
-  return match fields {
-    [] => acc,
-    [field, ...rest] => freeVarsFields(fields: rest, bound: bound, outer: outer,
-      acc: freeVarsExpr(e: field.value, bound: bound, outer: outer, acc: acc)),
-  }
-}
-
-function freeVarsEntries(entries: List<DictionaryEntry>, bound: List<String>, outer: List<String>, acc: List<String>): List<String> {
-  return match entries {
-    [] => acc,
-    [entry, ...rest] => freeVarsEntries(entries: rest, bound: bound, outer: outer,
-      acc: freeVarsExpr(e: entry.value, bound: bound, outer: outer,
-        acc: freeVarsExpr(e: entry.key, bound: bound, outer: outer, acc: acc))),
-  }
-}
-
-function freeVarsInterpolations(items: List<TemplateInterpolation>, bound: List<String>, outer: List<String>, acc: List<String>): List<String> {
-  return match items {
-    [] => acc,
-    [item, ...rest] => freeVarsInterpolations(items: rest, bound: bound, outer: outer,
-      acc: freeVarsExpr(e: item.value, bound: bound, outer: outer, acc: acc)),
-  }
-}
-
-function freeVarsBlock(
-  items: List<Expr>,
-  bound: List<String>,
-  outer: List<String>,
-  acc: List<String>,
-): List<String> {
-  return match items {
-    [] => acc,
-    [ELet(name: name, linear: _, ty: _, value: v, span: _), ...rest] => {
-      let id = rsIdent(name: name)
-      let acc1 = freeVarsExpr(e: v, bound: bound, outer: outer, acc: acc)
-      produce freeVarsBlock(
-        items: rest,
-        bound: list.append(item: id, onto: bound),
-        outer: outer,
-        acc: acc1,
-      )
-    },
-    [ELetPattern(pat: pat, value: v, span: _), ...rest] => {
-      let acc1 = freeVarsExpr(e: v, bound: bound, outer: outer, acc: acc)
-      produce freeVarsBlock(
-        items: rest,
-        bound: patternBinds(p: pat, acc: bound),
-        outer: outer,
-        acc: acc1,
-      )
-    },
-    [e, ...rest] => freeVarsBlock(
-      items: rest,
-      bound: bound,
-      outer: outer,
-      acc: freeVarsExpr(e: e, bound: bound, outer: outer, acc: acc),
-    ),
-  }
-}
-
-function freeVarsMatch(
-  arms: List<MatchArm>,
-  bound: List<String>,
-  outer: List<String>,
-  acc: List<String>,
-): List<String> {
-  return match arms {
-    [] => acc,
-    [arm, ...rest] => {
-          let bnds = patternBinds(p: arm.pattern, acc: bound)
-          let acc1 = match arm.guard {
-            None => acc,
-            Some(condition) => freeVarsExpr(
-              e: condition,
-              bound: bnds,
-              outer: outer,
-              acc: acc,
-            ),
-          }
-          let acc2 = freeVarsExpr(e: arm.body, bound: bnds, outer: outer, acc: acc1)
-          produce freeVarsMatch(
-            arms: rest,
-            bound: bound,
-            outer: outer,
-            acc: acc2,
-          )
-    },
+    [_, ...rest] => capturedLocals(locals: rest, reads: reads, acc: acc),
   }
 }
 
@@ -17791,7 +17690,7 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
     let EmitSt(=reservedCode, reservedMeta) = reserved
     let EmitMeta(
       reservedTmp, reservedStrs, reservedEntryMain, reservedHasMain,
-      reservedBound, reservedLocals, reservedEntryAt, reservedEntryAllocas,
+      reservedLocals, reservedEntryAt, reservedEntryAllocas,
       reservedFnDone, reservedSigs, reservedPendingFns, reservedSlotScalars,
     ) = reservedMeta
     let =deferred = packState(
@@ -17800,7 +17699,6 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
       strs: reservedStrs,
       entryMain: reservedEntryMain,
       hasMain: reservedHasMain,
-      bound: reservedBound,
       locals: reservedLocals,
       entryAt: reservedEntryAt,
       entryAllocas: reservedEntryAllocas,
@@ -17851,7 +17749,7 @@ function emitList(
   let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
   let =st2 = allocateFrameSlot(slot: arr, storage: "[" + util.intToString(n: n) + " x %UnoVal]", st: st1)
   let =st3 = emitListStores(
-    items: items,
+    items: sequencedValues(items: items, values: (item: Expr) => [item], last: noUses()),
     prefix: prefix,
     aliases: aliases,
     st: st2,
@@ -17873,7 +17771,7 @@ function emitList(
 }
 
 function emitListStores(
-  items: List<Expr>,
+  items: List<Sequenced<Expr>>,
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt,
@@ -17883,8 +17781,8 @@ function emitListStores(
 ): =EmitSt {
   return match items {
     [] => st,
-    [e, ...rest] => {
-      let LlvmER(=itemSt, itemVal) = emitExprBefore(e: e, later: rest, prefix: prefix, aliases: aliases, st: st)
+    [Sequenced(e, later), ...rest] => {
+      let LlvmER(=itemSt, itemVal) = emitExprBefore(e: e, later: later, prefix: prefix, aliases: aliases, st: st)
       let EmitSt(=st1Code, st1Meta) = itemSt
       let p = reservedTemp(meta: st1Meta, offset: 0)
       let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
@@ -17939,7 +17837,7 @@ function emitNamedRecord(
     st: allocateFrameSlot(slot: keys, storage: "[" + nn + " x %UnoArcField]", st: st4),
   )
   let =st6 = emitRecStores(
-    fields: fields,
+    fields: sequencedValues(items: fields, values: (item: NamedValue<Expr>) => [item.value], last: noUses()),
     prefix: prefix,
     aliases: aliases,
     st: st5,
@@ -17986,7 +17884,7 @@ function emitDictLiteral(
   let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
   let =st2 = allocateFrameSlot(slot: entriesArray, storage: "[" + util.intToString(n: n) + " x %UnoVal]", st: st1)
   let =st3 = emitDictEntryStores(
-    entries: entries,
+    entries: sequencedValues(items: entries, values: (item: DictionaryEntry) => [item.key, item.value], last: noUses()),
     prefix: prefix,
     aliases: aliases,
     st: st2,
@@ -18008,7 +17906,7 @@ function emitDictLiteral(
 }
 
 function emitDictEntryStores(
-  entries: List<DictionaryEntry>,
+  entries: List<Sequenced<DictionaryEntry>>,
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt,
@@ -18018,14 +17916,14 @@ function emitDictEntryStores(
 ): =EmitSt {
   return match entries {
     [] => st,
-    [entry, ...rest] => {
+    [Sequenced(entry, later), ...rest] => {
         let EmitSt(=entryCode, entryMeta) = st
         let LlvmER(=recordSt, entryVal) = emitNamedRecord(
           constructor: "Entry",
           fields: [NamedValue(name: "key", value: entry.key), NamedValue(name: "value", value: entry.value)],
           prefix: prefix,
           aliases: aliases,
-          st: beginPendingReads(later: pendingEntries(entries: rest), st: EmitSt(code: entryCode, meta: entryMeta)),
+          st: beginPendingReads(later: later, st: EmitSt(code: entryCode, meta: entryMeta)),
         )
         let EmitSt(=st1Code, st1Meta) = endPendingReads(before: entryMeta.locals, st: recordSt)
         let pointer = reservedTemp(meta: st1Meta, offset: 0)
@@ -18047,13 +17945,6 @@ function emitDictEntryStores(
           count: count,
         )
     },
-  }
-}
-
-function pendingEntries(entries: List<DictionaryEntry>): List<Expr> {
-  return match entries {
-    [] => [],
-    [entry, ...rest] => list.prepend(item: entry.key, onto: list.prepend(item: entry.value, onto: pendingEntries(entries: rest))),
   }
 }
 
@@ -18091,7 +17982,7 @@ function emitDictWrapper(entries: String, st: =EmitSt): =LlvmER {
 }
 
 function emitRecStores(
-  fields: List<NamedValue<Expr>>,
+  fields: List<Sequenced<NamedValue<Expr>>>,
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt,
@@ -18102,14 +17993,8 @@ function emitRecStores(
 ): =EmitSt {
   return match fields {
     [] => st,
-    [field, ...rest] => {
-        let LlvmER(=valueSt, valueVal) = emitExprBefore(
-          e: field.value,
-          later: list.map(over: rest, transform: (next: NamedValue<Expr>) => next.value),
-          prefix: prefix,
-          aliases: aliases,
-          st: st,
-        )
+    [Sequenced(field, later), ...rest] => {
+        let LlvmER(=valueSt, valueVal) = emitExprBefore(e: field.value, later: later, prefix: prefix, aliases: aliases, st: st)
         let EmitSt(=valueSt1Code, valueSt1Meta) = valueSt
         let =valueSt1 = EmitSt(code: valueSt1Code, meta: valueSt1Meta)
         let strs = valueSt1Meta.strs
@@ -18153,7 +18038,7 @@ function emitIf(
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt, position: ExprPosition): =LlvmER {
-  let LlvmER(=condSt, condVal) = emitExprBefore(e: cond, later: [pendingBranches(thenItems: thenItems, elseItems: elseItems)], prefix: prefix, aliases: aliases, st: st)
+  let LlvmER(=condSt, condVal) = emitExprBefore(e: cond, later: usesBeforeBlock(items: thenItems, after: usesOf(items: elseItems)), prefix: prefix, aliases: aliases, st: st)
   let EmitSt(=condSt1Code, condSt1Meta) = condSt
   let =condSt1 = EmitSt(code: condSt1Code, meta: condSt1Meta)
   if (condSt1Meta.fnDone == Yes) {
@@ -18228,7 +18113,7 @@ function emitCoalesce(
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt, position: ExprPosition): =LlvmER {
-  let LlvmER(=leftSt, leftVal) = emitExprBefore(e: left, later: [right], prefix: prefix, aliases: aliases, st: st)
+  let LlvmER(=leftSt, leftVal) = emitExprBefore(e: left, later: usesOf(items: [right]), prefix: prefix, aliases: aliases, st: st)
   let EmitSt(=st1Code, st1Meta) = leftSt
   let isSome = reservedTemp(meta: st1Meta, offset: 0)
   let leftIndex = st1Meta.tmp
@@ -18285,7 +18170,7 @@ function emitLogical(
   aliases: List<Alias>,
   st: =EmitSt,
 ): =LlvmER {
-  let LlvmER(=leftSt, leftVal) = emitExprBefore(e: left, later: [right], prefix: prefix, aliases: aliases, st: st)
+  let LlvmER(=leftSt, leftVal) = emitExprBefore(e: left, later: usesOf(items: [right]), prefix: prefix, aliases: aliases, st: st)
   let EmitSt(=st1Code, st1Meta) = leftSt
   let condition = reservedTemp(meta: st1Meta, offset: 0)
   let leftIndex = st1Meta.tmp
@@ -18364,7 +18249,7 @@ function emitOptionalPipe(
   aliases: List<Alias>,
   st: =EmitSt,
 ): =LlvmER {
-  let LlvmER(=subjectSt, subjectVal) = emitExprBefore(e: subject, later: [stage], prefix: prefix, aliases: aliases, st: st)
+  let LlvmER(=subjectSt, subjectVal) = emitExprBefore(e: subject, later: usesOf(items: [stage]), prefix: prefix, aliases: aliases, st: st)
   let EmitSt(=subjectSt1Code, subjectSt1Meta) = subjectSt
   let =subjectSt1 = EmitSt(code: subjectSt1Code, meta: subjectSt1Meta)
   let subjectTmp = subjectSt1Meta.tmp
@@ -18439,7 +18324,7 @@ function emitCallNode(
   st: =EmitSt, position: ExprPosition): =LlvmER {
   let EmitSt(=inputCode, inputMeta) = st
   let =input = EmitSt(code: inputCode, meta: inputMeta)
-  let EmittedCallArguments(=argSt, evaluated) = emitCallArguments(args: args, later: [callee], prefix: prefix, aliases: aliases, st: input, acc: [])
+  let EmittedCallArguments(=argSt, evaluated) = emitCallArguments(args: args, later: usesOf(items: [callee]), prefix: prefix, aliases: aliases, st: input, acc: [])
   let argVals = callRegisters(args: evaluated)
   let EmitSt(=argSt1Code, argSt1Meta) = argSt
   let =argSt1 = EmitSt(code: argSt1Code, meta: argSt1Meta)
@@ -18703,25 +18588,24 @@ function callRegisters(args: List<EmittedCallArgument>): List<String> {
 }
 
 /// Arguments run in source order, followed by `later`.
-function emitCallArguments(args: List<LabeledValue<Expr>>, later: List<Expr>, prefix: String, aliases: List<Alias>, st: =EmitSt, acc: List<EmittedCallArgument>): =EmittedCallArguments {
+function emitCallArguments(args: List<LabeledValue<Expr>>, later: Uses, prefix: String, aliases: List<Alias>, st: =EmitSt, acc: List<EmittedCallArgument>): =EmittedCallArguments {
+  return emitSequencedArguments(
+    args: sequencedValues(items: args, values: (item: LabeledValue<Expr>) => [item.value], last: later), prefix: prefix, aliases: aliases, st: st, acc: acc,
+  )
+}
+
+function emitSequencedArguments(args: List<Sequenced<LabeledValue<Expr>>>, prefix: String, aliases: List<Alias>, st: =EmitSt, acc: List<EmittedCallArgument>): =EmittedCallArguments {
   return match args {
     [] => EmittedCallArguments(st: st, args: list.reverse(of: acc)),
-    [arg, ...rest] => {
-      let LlvmER(=next, value) = emitExprBefore(
-        e: arg.value,
-        later: list.fold(over: list.reverse(of: rest), from: later, with: (accumulated: List<Expr>, item: LabeledValue<Expr>) =>
-          list.prepend(item: item.value, onto: accumulated)),
-        prefix: prefix,
-        aliases: aliases,
-        st: st,
-      )
+    [Sequenced(arg, later), ...rest] => {
+      let LlvmER(=next, value) = emitExprBefore(e: arg.value, later: later, prefix: prefix, aliases: aliases, st: st)
       let EmitSt(=code, meta) = next
       let =rebuilt = EmitSt(code: code, meta: meta)
       produce if (meta.fnDone == Yes) {
         produce EmittedCallArguments(st: rebuilt, args: list.reverse(of: acc))
       } else {
         let =owned = bindOwnedLocal(st: rebuilt, name: None, val: value)
-        produce emitCallArguments(args: rest, later: later, prefix: prefix, aliases: aliases, st: owned,
+        produce emitSequencedArguments(args: rest, prefix: prefix, aliases: aliases, st: owned,
           acc: list.prepend(item: EmittedCallArgument(argument: arg, register: value), onto: acc))
       }
     },
@@ -19089,7 +18973,7 @@ function emitCheckedArithmetic(
   let outerLocals = meta.locals
   let input = [LabeledValue(label: None, value: left), LabeledValue(label: None, value: right)]
   let EmittedCallArguments(=argSt, args) = emitCallArguments(
-    args: input, later: [], prefix: prefix, aliases: aliases, st: EmitSt(code: code, meta: meta), acc: [],
+    args: input, later: noUses(), prefix: prefix, aliases: aliases, st: EmitSt(code: code, meta: meta), acc: [],
   )
   let EmitSt(=st0Code, st0Meta) = argSt
   if (st0Meta.fnDone == Yes) {
@@ -19273,7 +19157,7 @@ function emitScalarMatch(outcome: =ScalarOutcome, matched: ScalarMatchArms, pref
   }
   let =okBody = match matched.okBody {
     EBlock(items: items, span: _) => emitArmBlock(
-      items: items, cleanupLocals: outerLocals, slot: slot, endL: endL,
+      items: sequencedBlock(items: items), cleanupLocals: outerLocals, slot: slot, endL: endL,
       prefix: prefix, aliases: aliases, st: okBound, last: "%zero_val", position: position, exitPosition: position,
     ),
     EReturn(inner: inner, span: _) => emitExpr(e: inner, prefix: prefix, aliases: aliases, st: okBound, position: ReturnPosition),
@@ -19302,7 +19186,7 @@ function emitScalarMatch(outcome: =ScalarOutcome, matched: ScalarMatchArms, pref
   }
   let =errBody = match matched.errBody {
     EBlock(items: items, span: _) => emitArmBlock(
-      items: items, cleanupLocals: outerLocals, slot: slot, endL: endL,
+      items: sequencedBlock(items: items), cleanupLocals: outerLocals, slot: slot, endL: endL,
       prefix: prefix, aliases: aliases, st: errBound, last: "%zero_val", position: position, exitPosition: position,
     ),
     EReturn(inner: inner, span: _) => emitExpr(e: inner, prefix: prefix, aliases: aliases, st: errBound, position: ReturnPosition),
@@ -19398,12 +19282,12 @@ function emitByteRead(args: List<LabeledValue<Expr>>, needError: Bool, prefix: S
         let data = reservedTemp(meta: meta, offset: 0)
         let =reserved = reserveTemps(code: code, meta: meta, count: 1)
         let =loaded = appendCode(st: reserved, line: "  " + data + " = load %UnoVal, ptr " + local.slot + "\n")
-        produce emitCallArguments(args: [atArg], later: [dataArg.value], prefix: prefix, aliases: aliases, st: loaded,
+        produce emitCallArguments(args: [atArg], later: usesOf(items: [dataArg.value]), prefix: prefix, aliases: aliases, st: loaded,
           acc: [EmittedCallArgument(argument: dataArg, register: data)])
       },
       _ => panic("native byte read arity"),
     },
-    None => emitCallArguments(args: args, later: [], prefix: prefix, aliases: aliases, st: EmitSt(code: code, meta: meta), acc: []),
+    None => emitCallArguments(args: args, later: noUses(), prefix: prefix, aliases: aliases, st: EmitSt(code: code, meta: meta), acc: []),
   }
   let EmittedCallArguments(=argSt, evaluated) = arguments
   let EmitSt(=argCode, argMeta) = argSt
@@ -19467,7 +19351,7 @@ function emitMatch(
     EBinary(op: op, left: left, right: right, span: _) if emitsCheckedArithmetic(op: op) == Yes => match matchScalarArms(arms: arms, result: true) {
       Some(matched) => {
         let EmitSt(=code, meta) = st
-        let =pending = beginPendingReads(later: [pendingArms(arms: arms)], st: EmitSt(code: code, meta: meta))
+        let =pending = beginPendingReads(later: usesBeforeArms(arms: arms, after: noUses()), st: EmitSt(code: code, meta: meta))
         let =outcome = emitCheckedArithmetic(op: op, left: left, right: right, needError: match matched.errBind { Some(_) => true, None => false }, prefix: prefix, aliases: aliases, st: pending)
         produce emitScalarMatch(
           outcome: endOutcomeReads(before: meta.locals, outcome: outcome),
@@ -19482,7 +19366,7 @@ function emitMatch(
       produce match byteMatchKind(callee: callee, prefix: prefix, aliases: aliases, meta: meta) {
         Some(kind) => match matchScalarArms(arms: arms, result: kind == ByteResult) {
           Some(matched) => {
-            let =pending = beginPendingReads(later: [pendingArms(arms: arms)], st: viewed)
+            let =pending = beginPendingReads(later: usesBeforeArms(arms: arms, after: noUses()), st: viewed)
             let =outcome = emitByteRead(args: args, needError: match matched.errBind { Some(_) => true, None => false }, prefix: prefix, aliases: aliases, st: pending)
             produce emitScalarMatch(
               outcome: endOutcomeReads(before: meta.locals, outcome: outcome),
@@ -19509,7 +19393,7 @@ function emitMatchGeneral(
   prefix: String,
   aliases: List<Alias>,
   st: =EmitSt, position: ExprPosition): =LlvmER {
-  let LlvmER(=scrutSt, scrutVal) = emitExprBefore(e: scrut, later: [pendingArms(arms: arms)], prefix: prefix, aliases: aliases, st: st)
+  let LlvmER(=scrutSt, scrutVal) = emitExprBefore(e: scrut, later: usesBeforeArms(arms: arms, after: noUses()), prefix: prefix, aliases: aliases, st: st)
   let EmitSt(=scrutSt1Code, scrutSt1Meta) = scrutSt
   let =scrutSt1 = EmitSt(code: scrutSt1Code, meta: scrutSt1Meta)
   let scrutTmp = scrutSt1Meta.tmp
@@ -19522,7 +19406,7 @@ function emitMatchGeneral(
   let =st2 = allocateFrameSlot(slot: slot, storage: "%UnoVal", st: st1)
   let =owned = bindOwnedLocal(st: st2, name: None, val: scrutVal)
   let =st3 = emitArms(
-    arms: arms,
+    arms: sequencedArms(arms: arms),
     scr: scrutVal,
     slot: slot,
     endL: endL,
@@ -19545,7 +19429,7 @@ function emitMatchGeneral(
 }
 
 function emitArms(
-  arms: List<MatchArm>,
+  arms: List<Sequenced<MatchArm>>,
   scr: String,
   slot: String,
   endL: String,
@@ -19555,7 +19439,7 @@ function emitArms(
   i: Int, position: ExprPosition): =EmitSt {
   return match arms {
     [] => st,
-    [arm, ...rest] => {
+    [Sequenced(arm, later), ...rest] => {
         let EmitSt(=armStCode, armStMeta) = st
         let =armSt = EmitSt(code: armStCode, meta: armStMeta)
         let armTmp = armStMeta.tmp
@@ -19577,7 +19461,7 @@ function emitArms(
           Some(owner) => "  store %UnoVal zeroinitializer, ptr " + owner + "\n",
         }
         let =stBody = match arm.guard {
-          None => emitOwnedPatBinds(pat: arm.pattern, scr: scr, later: [arm.body], st: appendCode(st: st1, line: giveUpScrutinee)),
+          None => emitOwnedPatBinds(pat: arm.pattern, scr: scr, later: usesOf(items: [arm.body]), st: appendCode(st: st1, line: giveUpScrutinee)),
           Some(condition) => {
             // A failed guard leaves the scrutinee to the next arm, so the guard
             // sees borrowed bindings and the block is never rebuilt in place.
@@ -19587,7 +19471,7 @@ function emitArms(
             ))
             let LlvmER(=guardSt, guardVal) = emitExprBefore(
               e: condition,
-              later: [arm.body, pendingArms(arms: rest)],
+              later: usesBefore(e: arm.body, after: later),
               prefix: prefix,
               aliases: aliases,
               st: st2)
@@ -19620,7 +19504,7 @@ function emitArms(
         let LlvmER(=bodySt, bodyVal) = match arm.body {
           EBlock(items: items, span: _) =>
             emitArmBlock(
-              items: items,
+              items: sequencedBlock(items: items),
               cleanupLocals: armLocals,
               slot: slot,
               endL: endL,
@@ -20174,7 +20058,7 @@ function emitListBinds(items: List<Pattern>, scr: String, st: =EmitSt, i: Int): 
 /// Bind a pattern from a value whose one owner ends here. A constructor block
 /// nobody else owns gives its fields away without touching their counts, and
 /// its storage waits for a constructor of the same arity in `later`.
-function emitOwnedPatBinds(pat: Pattern, scr: String, later: List<Expr>, st: =EmitSt): =EmitSt {
+function emitOwnedPatBinds(pat: Pattern, scr: String, later: Uses, st: =EmitSt): =EmitSt {
   if (patternTransfersScr(pat: pat) == Yes) {
     return emitPatBinds(pat: pat, scr: scr, st: st)
   }
@@ -20185,7 +20069,7 @@ function emitOwnedPatBinds(pat: Pattern, scr: String, later: List<Expr>, st: =Em
         Ok(value) => value,
         Err(_) => panic("resolved native constructor arity overflow: " + layout.name),
       }
-      let isRebuilt = constructsArity(items: later, arity: arity) == Yes
+      let isRebuilt = idxUsed(used: later.arities, i: arity) == Yes
       let hasNoFields = arity == 0 || wrapperSemanticTag(name: layout.name) != None
       if (hasNoFields || (!isRebuilt && patternHasBindings(pat: pat) == No)) {
         produce releaseValues(values: [scr], st: emitPatBinds(pat: pat, scr: scr, st: st))
@@ -20207,7 +20091,7 @@ function emitOwnedCtorBinds(
   arity: Int,
   isRebuilt: Bool,
   scr: String,
-  later: List<Expr>,
+  later: Uses,
   st: =EmitSt,
 ): =EmitSt {
   let EmitSt(=code, meta) = st
@@ -20298,7 +20182,7 @@ function ownedFields(
   )
 }
 
-function emitOwnedFieldBinds(fields: List<OwnedField>, later: List<Expr>, st: =EmitSt): =EmitSt {
+function emitOwnedFieldBinds(fields: List<OwnedField>, later: Uses, st: =EmitSt): =EmitSt {
   return match fields {
     [] => st,
     [field, ...rest] => emitOwnedFieldBinds(
@@ -20332,71 +20216,6 @@ function temporaryOwnerSlot(locals: List<Local>, register: String): Option<Strin
   }
 }
 
-/// Whether running `items` can build a constructor block with `arity` fields.
-/// A lambda body runs in its own frame and cannot reach this one's blocks.
-function constructsArity(items: List<Expr>, arity: Int): Pred {
-  return match items {
-    [] => No,
-    [item, ...rest] => match buildsArity(e: item, arity: arity) {
-      Yes => Yes,
-      No => constructsArity(items: rest, arity: arity),
-    },
-  }
-}
-
-function buildsArity(e: Expr, arity: Int): Pred {
-  return match e {
-    ECall(callee: EVar(name: name, span: _), args: args, span: _)
-    | ECall(callee: EField(base: _, name: name, span: _), args: args, span: _)
-      if list.length(of: args) == Ok(arity) && util.isUpperIdent(name: name) == Yes && wrapperSemanticTag(name: name) == None => Yes,
-    _ => constructsArity(items: frameSubexpressions(e: e), arity: arity),
-  }
-}
-
-function argumentValues(args: List<LabeledValue<Expr>>, onto: List<Expr>): List<Expr> {
-  return match args {
-    [] => onto,
-    [arg, ...rest] => list.prepend(item: arg.value, onto: argumentValues(args: rest, onto: onto)),
-  }
-}
-
-/// The direct subexpressions that run in the same function frame.
-function frameSubexpressions(e: Expr): List<Expr> {
-  return match e {
-    EInt(value: _, span: _) | EFloat(value: _, span: _) | EBool(value: _, span: _) | EStr(value: _, span: _)
-    | EVar(name: _, span: _) | ELambda(params: _, body: _, span: _) => [],
-    ETemplate(tag: tag, head: _, interpolations: interpolations, span: _) => {
-      let holes = list.map(over: interpolations, transform: (item: TemplateInterpolation) => item.value)
-      produce match tag { None => holes, Some(callee) => list.prepend(item: callee, onto: holes) }
-    },
-    ECall(callee: callee, args: args, span: _) => list.prepend(item: callee, onto: argumentValues(args: args, onto: [])),
-    EBinary(op: _, left: first, right: second, span: _)
-    | EExternBorrowAtBytes(storage: first, offset: second, span: _)
-    | EIndex(base: first, index: second, span: _)
-    | EPipe(op: _, subject: first, stage: second, span: _) => [first, second],
-    EUnary(op: _, operand: inner, span: _)
-    | ELet(name: _, linear: _, ty: _, value: inner, span: _)
-    | ELetPattern(pat: _, value: inner, span: _)
-    | EField(base: inner, name: _, span: _)
-    | EOptionalField(base: inner, name: _, span: _)
-    | ETry(inner: inner, span: _) | EAwait(inner: inner, span: _) | EReturn(inner: inner, span: _)
-    | EProduce(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) => [inner],
-    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: span) =>
-      [cond, EBlock(items: thenItems, span: span), EBlock(items: elseItems, span: span)],
-    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => [cond, thenExpr, elseExpr],
-    EMatch(scrut: scrut, arms: arms, span: _) => list.prepend(item: scrut, onto: list.fold(
-      over: arms,
-      from: [],
-      with: (accumulated: List<Expr>, arm: MatchArm) => list.prepend(item: arm.body, onto: match arm.guard {
-        None => accumulated,
-        Some(condition) => list.prepend(item: condition, onto: accumulated),
-      }),
-    )),
-    EBlock(items: items, span: _) | EList(items: items, span: _) => items,
-    ERecord(fields: fields, span: _) => list.map(over: fields, transform: (field: NamedValue<Expr>) => field.value),
-    EDict(entries: entries, span: _) => pendingEntries(entries: entries),
-  }
-}
 
 function emitExpr(e: Expr, prefix: String, aliases: List<Alias>, st: =EmitSt, position: ExprPosition): =LlvmER {
   return match position {
