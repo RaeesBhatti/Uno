@@ -1,5 +1,6 @@
 {
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "imports": {
     "#uno-runtime": "./lib/runtime/uno_runtime.mjs",
     "#uno-runtime/core": "./lib/runtime/std/uno/core.web.mjs",
