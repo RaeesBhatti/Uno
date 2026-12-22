@@ -288,6 +288,21 @@ extern "<stdlib.h>" for posix {
   function "free" as hostRelease(storage: =Storage): void
 }
 
+extern "<pthread.h>" for posix {
+  type "pthread_mutexattr_t const *" as MutexAttributes
+
+  mutable view "pthread_mutex_t *" as Mutex {
+    interpret as mutexAt(of: VoidPointer): Mutex
+  }
+
+  constant "sizeof(pthread_mutex_t)" as mutexBytes: HostSize
+  constant "NULL" as defaultMutexAttributes: MutexAttributes
+
+  function "pthread_mutex_init" as initializeMutex(mutex: Mutex, attributes: MutexAttributes): CInt
+  function "pthread_mutex_lock" as lockMutex(mutex: Mutex): CInt
+  function "pthread_mutex_unlock" as unlockMutex(mutex: Mutex): CInt
+}
+
 extern "<string.h>" for posix {
   function "memset" as hostFill(destination: *Storage, value: CInt, count: HostSize): VoidPointer
   function "memcpy" as hostCopyText(destination: *Storage, source: ConstText, count: HostSize): VoidPointer
@@ -624,7 +639,21 @@ function symbol(library: DynamicLibrary, name: String): Result<DynamicSymbol, Tl
 /// slots 1..38 are the symbols resolved from it. The handle is written last, so
 /// it is NULL until every other slot is valid, and a failed load is retried by
 /// the next TLS operation. Importing this module only allocates the table.
+/// Only `openSsl` may reach it, holding `openSslMutex`.
 let openSslTable: SymbolTable = allocateSymbolTable(slots: 39)
+let openSslMutex: Mutex = createMutex(size: mutexBytes)
+
+function createMutex(size: HostSize): Mutex {
+  let storage = hostAllocateZeroed(count: HostSize(value: 1), size: size)
+  if (storage == nullVoid) {
+    return panic("cannot allocate the OpenSSL mutex")
+  }
+  let mutex = mutexAt(of: storage)
+  if (initializeMutex(mutex: mutex, attributes: defaultMutexAttributes).value != 0) {
+    return panic("cannot initialize the OpenSSL mutex")
+  }
+  return mutex
+}
 
 function allocateSymbolTable(slots: Int): SymbolTable {
   let table = hostAllocateZeroed(count: HostSize(value: slots), size: HostSize(value: 8))
@@ -905,7 +934,19 @@ function pendingOutput(engine: Engine): Int {
 }
 
 /// The process-wide OpenSSL symbols, loading and retaining libssl on first use.
+/// Every outcome of `openSslLocked`, including its early returns, unlocks here.
 function openSsl(): Result<Symbols, TlsError> {
+  if (lockMutex(mutex: openSslMutex).value != 0) {
+    return panic("cannot lock the OpenSSL mutex")
+  }
+  let symbols = openSslLocked()
+  if (unlockMutex(mutex: openSslMutex).value != 0) {
+    return panic("cannot unlock the OpenSSL mutex")
+  }
+  return symbols
+}
+
+function openSslLocked(): Result<Symbols, TlsError> {
   let retained = retainedLibrary(of: openSslTable)
   if (retained != nullLibrary) {
     return loadSymbols(library: retained)
