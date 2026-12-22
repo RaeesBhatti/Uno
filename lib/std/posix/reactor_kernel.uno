@@ -1184,6 +1184,46 @@ export function writeConnection(
   )
 }
 
+/// `writeConnection` for the suffix of `contents` starting at `from`, sent in
+/// place without slicing. An empty suffix makes no host call.
+export function writeConnectionFrom(
+  reactor: =Kernel,
+  connection: KernelConnection,
+  contents: Bytes,
+  from: Int,
+): =KernelWriteStep {
+  let ConnectionRegistration(tokenIdentity, slot, generation) = connection
+  let length = match bytes.length(of: contents) - from {
+    Ok(value) => value,
+    Err(_) => -1,
+  }
+  if (from < 0 || length < 0) {
+    return KernelWrite(reactor: reactor, count: -1, code: invalidArgument.value)
+  }
+  return match descriptorFor(
+    reactor: reactor,
+    tokenIdentity: tokenIdentity,
+    slot: slot,
+    generation: generation,
+    expectedKind: connectionKind,
+  ) {
+    DescriptorRejected(=next, code) => KernelWrite(reactor: next, count: -1, code: code),
+    DescriptorFound(=next, descriptor) => if (length == 0) {
+      produce KernelWrite(reactor: next, count: 0, code: 0)
+    } else {
+      let count = writeInterrupted(
+        descriptor: descriptor,
+        contents: contents,
+        from: from,
+        length: length,
+        socket: true,
+      )
+      let code = hostErrno.value
+      produce KernelWrite(reactor: next, count: count, code: code)
+    },
+  }
+}
+
 export function writeChannel(
   reactor: =Kernel,
   channel: KernelWriteChannel,
@@ -1232,6 +1272,7 @@ function writeExpected(
       let count = writeInterrupted(
         descriptor: descriptor,
         contents: contents,
+        from: 0,
         length: length,
         socket: socket,
       )
@@ -1244,6 +1285,7 @@ function writeExpected(
 function writeInterrupted(
   descriptor: RawDescriptor,
   contents: Bytes,
+  from: Int,
   length: Int,
   socket: Bool,
 ): Int {
@@ -1252,14 +1294,14 @@ function writeInterrupted(
     // pipes and inherited stdio; socket sends need no separate signal flag.
     produce hostSend(
       descriptor: descriptor,
-      contents: *contents,
+      contents: *contents atBytes from,
       length: HostSize(value: length),
       flags: HostInt(value: 0),
     ).value
   } else {
     produce hostWrite(
       descriptor: descriptor,
-      contents: *contents,
+      contents: *contents atBytes from,
       length: HostSize(value: length),
     ).value
   }
@@ -1268,6 +1310,7 @@ function writeInterrupted(
     produce writeInterrupted(
       descriptor: descriptor,
       contents: contents,
+      from: from,
       length: length,
       socket: socket,
     )

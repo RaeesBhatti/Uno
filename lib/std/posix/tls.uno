@@ -4,9 +4,9 @@
 // public opaque struct tags and exact function-pointer ABIs: no OpenSSL header
 // and no link-time dependency. The TLS engine runs over two memory BIOs, so
 // every ciphertext byte moves through the same bounded, timed posix:net reads
-// and writes as plaintext. A linear TlsStream owns the library handle, its
-// SSL_CTX and SSL objects, and the connection registration; every terminal
-// outcome releases them exactly once.
+// and writes as plaintext. A linear TlsStream owns its SSL_CTX and SSL objects
+// and the connection registration; every terminal outcome releases them
+// exactly once. The first TLS operation loads libssl for the whole process.
 //
 // Clients always verify the peer chain (the system roots or an explicit PEM
 // bundle) and the server identity: a DNS name must match a subjectAltName
@@ -66,6 +66,14 @@ extern "<dlfcn.h>" for posix {
   type "struct bio_method_st const *" as BioMethodPointer
   type "struct ossl_init_settings_st const *" as InitSettingsPointer
   type "struct x509_store_ctx_st *" as StoreContextPointer
+
+  mutable view "void **" as SymbolTable {
+    interpret as symbolTable(of: VoidPointer): SymbolTable
+    get value as retainedLibrary(of: SymbolTable): DynamicLibrary
+    set value as retainLibrary(of: SymbolTable, to: DynamicLibrary): void
+    get index as cachedSymbol(of: SymbolTable, index: Int): DynamicSymbol
+    set index as cacheSymbol(of: SymbolTable, index: Int, to: DynamicSymbol): void
+  }
 
   constant "NULL" as nullVoid: VoidPointer
   constant "NULL" as nullLibrary: DynamicLibrary
@@ -275,6 +283,7 @@ extern "<dlfcn.h>" for posix {
 }
 
 extern "<stdlib.h>" for posix {
+  function "calloc" as hostAllocateZeroed(count: HostSize, size: HostSize): VoidPointer
   function "malloc" as hostAllocate(capacity: HostSize): =Storage
   function "free" as hostRelease(storage: =Storage): void
 }
@@ -318,7 +327,6 @@ export type ServerConfig = ServerConfig(
 /// Raw OpenSSL objects for one session. Private and only ever carried by
 /// the linear TlsStream, which is the single owner that releases them.
 type Engine = Engine(
-  library: DynamicLibrary,
   symbols: Symbols,
   context: SslContextPointer,
   ssl: SslPointer,
@@ -612,46 +620,69 @@ function symbol(library: DynamicLibrary, name: String): Result<DynamicSymbol, Tl
   }
 }
 
+/// Intentional process-lifetime table: slot 0 is the retained libssl handle and
+/// slots 1..38 are the symbols resolved from it. The handle is written last, so
+/// it is NULL until every other slot is valid, and a failed load is retried by
+/// the next TLS operation. Importing this module only allocates the table.
+let openSslTable: SymbolTable = allocateSymbolTable(slots: 39)
+
+function allocateSymbolTable(slots: Int): SymbolTable {
+  let table = hostAllocateZeroed(count: HostSize(value: slots), size: HostSize(value: 8))
+  if (table == nullVoid) {
+    return panic("cannot allocate the OpenSSL symbol table")
+  }
+  return symbolTable(of: table)
+}
+
+function cached(library: DynamicLibrary, slot: Int, name: String): Result<DynamicSymbol, TlsError> {
+  if (retainedLibrary(of: openSslTable) == library) {
+    return Ok(cachedSymbol(of: openSslTable, index: slot))
+  }
+  let found = try symbol(library: library, name: name)
+  cacheSymbol(of: openSslTable, index: slot, to: found)
+  return Ok(found)
+}
+
 // dlsym on the libssl handle also searches its libcrypto dependency.
 function loadSymbols(library: DynamicLibrary): Result<Symbols, TlsError> {
-  let clientMethod = try symbol(library: library, name: "TLS_client_method")
-  let serverMethod = try symbol(library: library, name: "TLS_server_method")
-  let contextNew = try symbol(library: library, name: "SSL_CTX_new")
-  let contextFree = try symbol(library: library, name: "SSL_CTX_free")
-  let contextControl = try symbol(library: library, name: "SSL_CTX_ctrl")
-  let contextOptions = try symbol(library: library, name: "SSL_CTX_set_options")
-  let contextSetVerify = try symbol(library: library, name: "SSL_CTX_set_verify")
-  let contextLoadLocations = try symbol(library: library, name: "SSL_CTX_load_verify_locations")
-  let contextDefaultPaths = try symbol(library: library, name: "SSL_CTX_set_default_verify_paths")
-  let contextUseChain = try symbol(library: library, name: "SSL_CTX_use_certificate_chain_file")
-  let contextUseKey = try symbol(library: library, name: "SSL_CTX_use_PrivateKey_file")
-  let contextCheckKey = try symbol(library: library, name: "SSL_CTX_check_private_key")
-  let sslNew = try symbol(library: library, name: "SSL_new")
-  let sslFree = try symbol(library: library, name: "SSL_free")
-  let sslControl = try symbol(library: library, name: "SSL_ctrl")
-  let sslSetHostFlags = try symbol(library: library, name: "SSL_set_hostflags")
-  let sslSetHost = try symbol(library: library, name: "SSL_set1_host")
-  let sslGetParam = try symbol(library: library, name: "SSL_get0_param")
-  let paramSetIp = try symbol(library: library, name: "X509_VERIFY_PARAM_set1_ip_asc")
-  let sslConnect = try symbol(library: library, name: "SSL_connect")
-  let sslAccept = try symbol(library: library, name: "SSL_accept")
-  let sslRead = try symbol(library: library, name: "SSL_read")
-  let sslWrite = try symbol(library: library, name: "SSL_write")
-  let sslShutdown = try symbol(library: library, name: "SSL_shutdown")
-  let sslGetError = try symbol(library: library, name: "SSL_get_error")
-  let sslVerifyResult = try symbol(library: library, name: "SSL_get_verify_result")
-  let sslPeerCertificate = try symbol(library: library, name: "SSL_get0_peer_certificate")
-  let errorClear = try symbol(library: library, name: "ERR_clear_error")
-  let errorPeekLast = try symbol(library: library, name: "ERR_peek_last_error")
-  let errorReason = try symbol(library: library, name: "ERR_reason_error_string")
-  let verifyText = try symbol(library: library, name: "X509_verify_cert_error_string")
-  let bioMemory = try symbol(library: library, name: "BIO_s_mem")
-  let bioNew = try symbol(library: library, name: "BIO_new")
-  let bioFree = try symbol(library: library, name: "BIO_free")
-  let bioRead = try symbol(library: library, name: "BIO_read")
-  let bioWrite = try symbol(library: library, name: "BIO_write")
-  let bioPending = try symbol(library: library, name: "BIO_ctrl_pending")
-  let sslSetBio = try symbol(library: library, name: "SSL_set_bio")
+  let clientMethod = try cached(library: library, slot: 1, name: "TLS_client_method")
+  let serverMethod = try cached(library: library, slot: 2, name: "TLS_server_method")
+  let contextNew = try cached(library: library, slot: 3, name: "SSL_CTX_new")
+  let contextFree = try cached(library: library, slot: 4, name: "SSL_CTX_free")
+  let contextControl = try cached(library: library, slot: 5, name: "SSL_CTX_ctrl")
+  let contextOptions = try cached(library: library, slot: 6, name: "SSL_CTX_set_options")
+  let contextSetVerify = try cached(library: library, slot: 7, name: "SSL_CTX_set_verify")
+  let contextLoadLocations = try cached(library: library, slot: 8, name: "SSL_CTX_load_verify_locations")
+  let contextDefaultPaths = try cached(library: library, slot: 9, name: "SSL_CTX_set_default_verify_paths")
+  let contextUseChain = try cached(library: library, slot: 10, name: "SSL_CTX_use_certificate_chain_file")
+  let contextUseKey = try cached(library: library, slot: 11, name: "SSL_CTX_use_PrivateKey_file")
+  let contextCheckKey = try cached(library: library, slot: 12, name: "SSL_CTX_check_private_key")
+  let sslNew = try cached(library: library, slot: 13, name: "SSL_new")
+  let sslFree = try cached(library: library, slot: 14, name: "SSL_free")
+  let sslControl = try cached(library: library, slot: 15, name: "SSL_ctrl")
+  let sslSetHostFlags = try cached(library: library, slot: 16, name: "SSL_set_hostflags")
+  let sslSetHost = try cached(library: library, slot: 17, name: "SSL_set1_host")
+  let sslGetParam = try cached(library: library, slot: 18, name: "SSL_get0_param")
+  let paramSetIp = try cached(library: library, slot: 19, name: "X509_VERIFY_PARAM_set1_ip_asc")
+  let sslConnect = try cached(library: library, slot: 20, name: "SSL_connect")
+  let sslAccept = try cached(library: library, slot: 21, name: "SSL_accept")
+  let sslRead = try cached(library: library, slot: 22, name: "SSL_read")
+  let sslWrite = try cached(library: library, slot: 23, name: "SSL_write")
+  let sslShutdown = try cached(library: library, slot: 24, name: "SSL_shutdown")
+  let sslGetError = try cached(library: library, slot: 25, name: "SSL_get_error")
+  let sslVerifyResult = try cached(library: library, slot: 26, name: "SSL_get_verify_result")
+  let sslPeerCertificate = try cached(library: library, slot: 27, name: "SSL_get0_peer_certificate")
+  let errorClear = try cached(library: library, slot: 28, name: "ERR_clear_error")
+  let errorPeekLast = try cached(library: library, slot: 29, name: "ERR_peek_last_error")
+  let errorReason = try cached(library: library, slot: 30, name: "ERR_reason_error_string")
+  let verifyText = try cached(library: library, slot: 31, name: "X509_verify_cert_error_string")
+  let bioMemory = try cached(library: library, slot: 32, name: "BIO_s_mem")
+  let bioNew = try cached(library: library, slot: 33, name: "BIO_new")
+  let bioFree = try cached(library: library, slot: 34, name: "BIO_free")
+  let bioRead = try cached(library: library, slot: 35, name: "BIO_read")
+  let bioWrite = try cached(library: library, slot: 36, name: "BIO_write")
+  let bioPending = try cached(library: library, slot: 37, name: "BIO_ctrl_pending")
+  let sslSetBio = try cached(library: library, slot: 38, name: "SSL_set_bio")
   return Ok(Symbols(
     clientMethod: clientMethod,
     serverMethod: serverMethod,
@@ -873,10 +904,18 @@ function pendingOutput(engine: Engine): Int {
   return pending.value
 }
 
-function openEngine(role: Role): Result<Engine, TlsError> {
+/// The process-wide OpenSSL symbols, loading and retaining libssl on first use.
+function openSsl(): Result<Symbols, TlsError> {
+  let retained = retainedLibrary(of: openSslTable)
+  if (retained != nullLibrary) {
+    return loadSymbols(library: retained)
+  }
   let library = try openFirstLibrary(candidates: sslCandidates)
-  return match prepareEngine(library: library, role: role) {
-    Ok(engine) => Ok(engine),
+  return match initialize(library: library) {
+    Ok(symbols) => {
+      retainLibrary(of: openSslTable, to: library)
+      produce Ok(symbols)
+    },
     Err(error) => {
       closeLibraryOrPanic(library: library)
       produce Err(error)
@@ -884,8 +923,8 @@ function openEngine(role: Role): Result<Engine, TlsError> {
   }
 }
 
-function prepareEngine(library: DynamicLibrary, role: Role): Result<Engine, TlsError> {
-  let symbols = try initialize(library: library)
+function openEngine(role: Role): Result<Engine, TlsError> {
+  let symbols = try openSsl()
   clearErrors(symbols: symbols)
   let methodSymbol = match role {
     ClientRole(_, _) => symbols.clientMethod,
@@ -916,7 +955,6 @@ function prepareEngine(library: DynamicLibrary, role: Role): Result<Engine, TlsE
         produce Err(error)
       },
       Ok(engine) => Ok(Engine(
-        library: library,
         symbols: symbols,
         context: context,
         ssl: engine.ssl,
@@ -1161,12 +1199,11 @@ function bindServerName(
   return Ok(1)
 }
 
-/// SSL_free releases both memory BIOs; the SSL_CTX and library follow.
+/// SSL_free releases both memory BIOs; the SSL_CTX follows.
 function releaseEngine(engine: Engine): void {
   clearErrors(symbols: engine.symbols)
   freeSsl(symbols: engine.symbols, ssl: engine.ssl)
   freeContext(symbols: engine.symbols, context: engine.context)
-  closeLibraryOrPanic(library: engine.library)
   return void
 }
 
