@@ -93,15 +93,17 @@ function tagged(tag: Int, body: Bytes): Result<Bytes, WireError> {
 
 /// StartupMessage with protocol 3.0 and an explicit user/database.
 export function startup(user: String, database: String): Result<Bytes, WireError> {
+  let userName = try withoutNul(value: user)
+  let databaseName = try withoutNul(value: database)
   let body = append(
     left: bytes.i32Be(of: 196608),
     right: append(
       left: cstring(value: "user"),
       right: append(
-        left: cstring(value: user),
+        left: cstring(value: userName),
         right: append(
           left: cstring(value: "database"),
-          right: append(left: cstring(value: database), right: bytes.u8(of: 0)),
+          right: append(left: cstring(value: databaseName), right: bytes.u8(of: 0)),
         ),
       ),
     ),
@@ -111,7 +113,8 @@ export function startup(user: String, database: String): Result<Bytes, WireError
 }
 
 export function cleartextPassword(password: String): Result<Bytes, WireError> {
-  return tagged(tag: 112, body: cstring(value: password))
+  let text = try withoutNul(value: password)
+  return tagged(tag: 112, body: cstring(value: text))
 }
 
 export function saslInitial(
@@ -136,7 +139,8 @@ export function saslResponse(clientFinal: String): Result<Bytes, WireError> {
 }
 
 export function simpleQuery(sql: String): Result<Bytes, WireError> {
-  return tagged(tag: 81, body: cstring(value: sql))
+  let text = try withoutNul(value: sql)
+  return tagged(tag: 81, body: cstring(value: text))
 }
 
 /// SSLRequest: length 8 and request code 80877103 (0x04d2162f). The server
@@ -158,27 +162,95 @@ export function query(
   sql: String,
   parameters: List<Parameter>,
 ): Result<Bytes, WireError> {
+  let parse = try parseMessage(name: "", sql: sql)
+  let execution = try executionCycle(name: "", parameters: parameters)
+  return Ok(append(left: parse, right: execution))
+}
+
+/// Create the named server-side statement `name`: Parse + Sync. The server
+/// keeps it until `closeStatement` or the end of the session.
+export function parseStatement(name: String, sql: String): Result<Bytes, WireError> {
+  let statement = try statementName(name: name)
+  let parse = try parseMessage(name: statement, sql: sql)
+  let sync = try syncMessage()
+  return Ok(append(left: parse, right: sync))
+}
+
+/// Run a statement created by `parseStatement` without parsing it again:
+/// Bind + Describe(portal) + Execute + Sync. Describe is what makes the server
+/// report the result columns.
+export function executePrepared(
+  name: String,
+  parameters: List<Parameter>,
+): Result<Bytes, WireError> {
+  let statement = try statementName(name: name)
+  return executionCycle(name: statement, parameters: parameters)
+}
+
+/// Drop a named statement: Close('S') + Sync. The server also answers
+/// CloseComplete for a name that does not exist.
+export function closeStatement(name: String): Result<Bytes, WireError> {
+  let statement = try statementName(name: name)
+  let closing = try tagged(
+    tag: 67,
+    body: append(left: bytes.u8(of: 83), right: cstring(value: statement)),
+  )
+  let sync = try syncMessage()
+  return Ok(append(left: closing, right: sync))
+}
+
+/// Statement names travel as C strings, and PostgreSQL silently truncates
+/// them to 63 bytes, so longer names could collide.
+function statementName(name: String): Result<String, WireError> {
+  let size = string.utf8ByteLength(of: name)
+  if (size < 1 || size > 63) {
+    return Err(WireError(message: "PostgreSQL statement name must be 1..63 UTF-8 bytes"))
+  }
+  return withoutNul(value: name)
+}
+
+/// A NUL would end the C string early and let the rest be read as protocol.
+function withoutNul(value: String): Result<String, WireError> {
+  return if (string.contains(of: value, substring: string.fromCodePoint(of: 0))) {
+    produce Err(WireError(message: "PostgreSQL strings must not contain NUL"))
+  } else {
+    produce Ok(value)
+  }
+}
+
+function syncMessage(): Result<Bytes, WireError> {
+  return tagged(tag: 83, body: bytes.empty)
+}
+
+/// Parse with no parameter type hints; the server infers them.
+function parseMessage(name: String, sql: String): Result<Bytes, WireError> {
+  let text = try withoutNul(value: sql)
+  return tagged(
+    tag: 80,
+    body: append(
+      left: cstring(value: name),
+      right: append(left: cstring(value: text), right: bytes.i16Be(of: 0)),
+    ),
+  )
+}
+
+/// Bind the statement `name` to the unnamed portal with text parameters and
+/// results, then Describe(portal) + Execute + Sync.
+function executionCycle(
+  name: String,
+  parameters: List<Parameter>,
+): Result<Bytes, WireError> {
   let count = try list.length(of: parameters) |> mapLength
   if (count > 32767) {
     return Err(WireError(message: "PostgreSQL query has more than 32767 parameters"))
   }
-  let parse = try tagged(
-    tag: 80,
-    body: append(
-      left: cstring(value: ""),
-      right: append(
-        left: cstring(value: sql),
-        right: bytes.i16Be(of: 0),
-      ),
-    ),
-  )
   let encoded = try encodeParameters(parameters: parameters, acc: bytes.empty)
   let bind = try tagged(
     tag: 66,
     body: append(
       left: cstring(value: ""),
       right: append(
-        left: cstring(value: ""),
+        left: cstring(value: name),
         right: append(
           left: bytes.i16Be(of: 0),
           right: append(
@@ -197,15 +269,12 @@ export function query(
     tag: 69,
     body: append(left: bytes.u8(of: 0), right: bytes.i32Be(of: 0)),
   )
-  let sync = try tagged(tag: 83, body: bytes.empty)
+  let sync = try syncMessage()
   return Ok(append(
-    left: parse,
+    left: bind,
     right: append(
-      left: bind,
-      right: append(
-        left: describe,
-        right: append(left: execute, right: sync),
-      ),
+      left: describe,
+      right: append(left: execute, right: sync),
     ),
   ))
 }

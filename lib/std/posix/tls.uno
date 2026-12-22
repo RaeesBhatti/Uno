@@ -4,9 +4,14 @@
 // public opaque struct tags and exact function-pointer ABIs: no OpenSSL header
 // and no link-time dependency. The TLS engine runs over two memory BIOs, so
 // every ciphertext byte moves through the same bounded, timed posix:net reads
-// and writes as plaintext. A linear TlsStream owns its SSL_CTX and SSL objects
-// and the connection registration; every terminal outcome releases them
-// exactly once. The first TLS operation loads libssl for the whole process.
+// and writes as plaintext. A linear TlsStream owns its SSL object (which holds
+// its own reference to the SSL_CTX) and the connection registration; every
+// terminal outcome releases them exactly once. The first TLS operation loads
+// libssl for the whole process.
+//
+// `connect`, `connectClient` and `acceptServer` build a one-use SSL_CTX per
+// connection. A linear ClientContext or ServerContext loads the trust store or
+// server identity once and serves any number of connections.
 //
 // Clients always verify the peer chain (the system roots or an explicit PEM
 // bundle) and the server identity: a DNS name must match a subjectAltName
@@ -15,6 +20,7 @@
 
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
+import "uno:list" as list
 import "uno:managed_storage" as managedStorage
 import {
   type =Storage,
@@ -66,6 +72,7 @@ extern "<dlfcn.h>" for posix {
   type "struct bio_method_st const *" as BioMethodPointer
   type "struct ossl_init_settings_st const *" as InitSettingsPointer
   type "struct x509_store_ctx_st *" as StoreContextPointer
+  type "struct ssl_session_st *" as SessionPointer
 
   mutable view "void **" as SymbolTable {
     interpret as symbolTable(of: VoidPointer): SymbolTable
@@ -88,6 +95,7 @@ extern "<dlfcn.h>" for posix {
   constant "NULL" as nullBio: BioPointer
   constant "NULL" as nullBioMethod: BioMethodPointer
   constant "NULL" as nullInitSettings: InitSettingsPointer
+  constant "NULL" as nullSession: SessionPointer
   constant "RTLD_NOW" as loadNow: CInt
   constant "RTLD_LOCAL" as loadLocal: CInt
 
@@ -280,6 +288,26 @@ extern "<dlfcn.h>" for posix {
     call as callSetBio(fn: *=SetBioFunction, ssl: SslPointer, read: BioPointer, write: BioPointer): void
     end as endSetBio(fn: =SetBioFunction): void
   }
+  function type "struct ssl_session_st *(*)(struct ssl_st *)" as =GetSessionFunction {
+    symbol as getSessionFunction(of: DynamicSymbol): =GetSessionFunction
+    call as callGetSession(fn: *=GetSessionFunction, ssl: SslPointer): SessionPointer
+    end as endGetSession(fn: =GetSessionFunction): void
+  }
+  function type "int (*)(struct ssl_st *, struct ssl_session_st *)" as =SetSessionFunction {
+    symbol as setSessionFunction(of: DynamicSymbol): =SetSessionFunction
+    call as callSetSession(fn: *=SetSessionFunction, ssl: SslPointer, session: SessionPointer): CInt
+    end as endSetSession(fn: =SetSessionFunction): void
+  }
+  function type "int (*)(struct ssl_session_st const *)" as =SessionQueryFunction {
+    symbol as sessionQueryFunction(of: DynamicSymbol): =SessionQueryFunction
+    call as callSessionQuery(fn: *=SessionQueryFunction, session: SessionPointer): CInt
+    end as endSessionQuery(fn: =SessionQueryFunction): void
+  }
+  function type "void (*)(struct ssl_session_st *)" as =SessionFreeFunction {
+    symbol as sessionFreeFunction(of: DynamicSymbol): =SessionFreeFunction
+    call as callSessionFree(fn: *=SessionFreeFunction, session: SessionPointer): void
+    end as endSessionFree(fn: =SessionFreeFunction): void
+  }
 }
 
 extern "<stdlib.h>" for posix {
@@ -341,9 +369,12 @@ export type ServerConfig = ServerConfig(
 
 /// Raw OpenSSL objects for one session. Private and only ever carried by
 /// the linear TlsStream, which is the single owner that releases them.
+/// SSL_new takes its own SSL_CTX reference and SSL_free drops it, so `context`
+/// is only an identity here: valid while `ssl` lives, never freed through it.
 type Engine = Engine(
   symbols: Symbols,
   context: SslContextPointer,
+  endpoint: Endpoint,
   ssl: SslPointer,
   input: BioPointer,
   output: BioPointer,
@@ -354,6 +385,52 @@ export type =TlsStream = TlsStream(
   private reactor: =Reactor,
   private connection: Connection,
 )
+
+/// A reusable client SSL_CTX: the trust store is loaded once, and server
+/// names are bound to each connection, never to the context. It also owns the
+/// resumable sessions kept by `closeWithContext`. A context and its streams
+/// may be closed in either order.
+export type =ClientContext = ClientContext(
+  private symbols: Symbols,
+  private context: SslContextPointer,
+  private sessions: List<ResumableSession>,
+)
+
+/// A reusable server SSL_CTX: the certificate chain and private key are loaded
+/// once. A rotated certificate takes effect only in a newly opened context.
+export type =ServerContext = ServerContext(
+  private symbols: Symbols,
+  private context: SslContextPointer,
+)
+
+/// One owned SSL_SESSION reference. OpenSSL does not verify the certificate
+/// again when it resumes a session, so a session is only ever offered to the
+/// server name it was verified for.
+type ResumableSession = ResumableSession(serverName: String, session: SessionPointer)
+
+export type =ClientContextStep =
+  | ClientContextConnected(context: =ClientContext, stream: =TlsStream)
+  /// The connection is closed and its TLS resources are released; the context
+  /// remains usable.
+  | ClientContextConnectFailed(context: =ClientContext, reactor: =Reactor, error: TlsError)
+
+export type =ServerContextStep =
+  | ServerContextAccepted(context: =ServerContext, stream: =TlsStream)
+  /// The connection is closed and its TLS resources are released; the context
+  /// remains usable.
+  | ServerContextAcceptFailed(context: =ServerContext, reactor: =Reactor, error: TlsError)
+
+/// The stream and its reactor are released whatever `result` reports.
+export type =ContextCloseStep = ClosedWithContext(
+  context: =ClientContext,
+  result: Result<TlsClosed, TlsError>,
+)
+
+export type =IdleStep =
+  | TlsIdle(stream: =TlsStream)
+  /// The peer closed the session, sent data, or failed. The connection is
+  /// closed and its TLS resources are released.
+  | TlsNotIdle(reactor: =Reactor, error: TlsError)
 
 export type =ClientConnectStep =
   | ClientConnected(stream: =TlsStream)
@@ -384,9 +461,17 @@ export type =ConnectionCloseStep =
 
 export type TlsClosed = | TlsClosed
 
-type Role =
-  | ClientRole(serverName: String, caBundlePath: Option<String>)
-  | ServerRole(certificateChainPath: String, privateKeyPath: String)
+/// What an SSL_CTX is configured with; shared by every connection it serves.
+type ContextRole =
+  | ClientTrust(caBundlePath: Option<String>)
+  | ServerIdentity(certificateChainPath: String, privateKeyPath: String)
+
+/// This side of one connection.
+type Endpoint =
+  | ClientOf(serverName: String)
+  | ServerSide
+
+type OpenedContext = OpenedContext(symbols: Symbols, context: SslContextPointer)
 
 type Symbols = Symbols(
   clientMethod: DynamicSymbol,
@@ -427,6 +512,10 @@ type Symbols = Symbols(
   bioWrite: DynamicSymbol,
   bioPending: DynamicSymbol,
   sslSetBio: DynamicSymbol,
+  sslGetSession: DynamicSymbol,
+  sslSetSession: DynamicSymbol,
+  sessionResumable: DynamicSymbol,
+  sessionFree: DynamicSymbol,
 )
 
 /// One SSL_* operation that the driver repeats until it completes, feeding
@@ -459,6 +548,14 @@ type =WireWriteStep =
   | WireWritten(reactor: =Reactor)
   | WireWriteFailed(reactor: =Reactor, error: SystemError)
 
+type =HandshakeStep =
+  | HandshakeCompleted(stream: =TlsStream)
+  | HandshakeFailed(reactor: =Reactor, error: TlsError)
+
+type =ShutdownStep =
+  | ShutdownClean(stream: =TlsStream)
+  | ShutdownFailed(stream: =TlsStream, error: TlsError)
+
 type =Buffer = Buffer(storage: =Storage, reservation: =Reservation, capacity: Int)
 
 type =BufferStep =
@@ -485,6 +582,15 @@ let tls12Version: Int = 771
 // may present the same bytes from a different address.
 let controlMode: Int = 33
 let modeAcceptMovingWriteBuffer: Int = 2
+// SSL_CTRL_SET_SESS_CACHE_SIZE and SSL_CTRL_SET_SESS_CACHE_MODE. Client
+// sessions are owned by ClientContext, so OpenSSL's own client-side cache is
+// off. Session tickets do not depend on the cache.
+let controlSessionCacheSize: Int = 42
+let controlSessionCacheMode: Int = 44
+let sessionCacheOff: Int = 0
+let sessionCacheServer: Int = 2
+let serverSessionCacheEntries: Int = 1024
+let maximumResumableSessions: Int = 64
 // SSL_OP_NO_RENEGOTIATION, SSL_OP_BIT(30) in OpenSSL 3 <openssl/ssl.h>:
 // refuse TLS 1.2 renegotiation in both directions.
 let optionNoRenegotiation: Int = 1073741824
@@ -503,6 +609,7 @@ let flushChunk: Int = 1048576
 let maximumReadBytes: Int = 16777216
 let closeNotifyWriteMilliseconds: Int = 1000
 let closeNotifyWaitMilliseconds: Int = 250
+let idleProbeMilliseconds: Int = 1000
 
 function hasNul(value: String): Int {
   return if (string.contains(of: value, substring: string.fromCodePoint(of: 0))) {
@@ -526,6 +633,25 @@ export function clientConfig(
   serverName: String,
   caBundlePath: Option<String>,
 ): Result<ClientConfig, TlsError> {
+  let name = try validServerName(serverName: serverName)
+  let trust = try validBundlePath(caBundlePath: caBundlePath)
+  return Ok(ClientConfig(serverName: name, caBundlePath: trust))
+}
+
+function validBundlePath(caBundlePath: Option<String>): Result<Option<String>, TlsError> {
+  return match caBundlePath {
+    None => Ok(None),
+    Some(path) => if (invalidPath(value: path) == 1) {
+      produce Err(TlsConfigurationFailed(
+        message: "TLS CA bundle path must be non-empty and NUL-free",
+      ))
+    } else {
+      produce Ok(Some(path))
+    },
+  }
+}
+
+function validServerName(serverName: String): Result<String, TlsError> {
   let length = string.length(of: serverName)
   if (length == 0 || length > 253 || hasNul(value: serverName) == 1) {
     return Err(TlsConfigurationFailed(
@@ -552,16 +678,7 @@ export function clientConfig(
       message: "TLS server name must not have a trailing dot or an empty label",
     ))
   }
-  return match caBundlePath {
-    None => Ok(ClientConfig(serverName: serverName, caBundlePath: None)),
-    Some(path) => if (invalidPath(value: path) == 1) {
-      produce Err(TlsConfigurationFailed(
-        message: "TLS CA bundle path must be non-empty and NUL-free",
-      ))
-    } else {
-      produce Ok(ClientConfig(serverName: serverName, caBundlePath: Some(path)))
-    },
-  }
+  return Ok(serverName)
 }
 
 export function serverConfig(
@@ -575,12 +692,11 @@ export function serverConfig(
   }
   // Load the identity once now, so a missing file or mismatched key fails at
   // startup instead of on the first accepted connection.
-  let role = ServerRole(
+  let opened = try openContext(role: ServerIdentity(
     certificateChainPath: certificateChainPath,
     privateKeyPath: privateKeyPath,
-  )
-  let engine = try openEngine(role: role)
-  releaseEngine(engine: engine)
+  ))
+  freeContext(symbols: opened.symbols, context: opened.context)
   return Ok(ServerConfig(
     certificateChainPath: certificateChainPath,
     privateKeyPath: privateKeyPath,
@@ -636,11 +752,11 @@ function symbol(library: DynamicLibrary, name: String): Result<DynamicSymbol, Tl
 }
 
 /// Intentional process-lifetime table: slot 0 is the retained libssl handle and
-/// slots 1..38 are the symbols resolved from it. The handle is written last, so
+/// slots 1..42 are the symbols resolved from it. The handle is written last, so
 /// it is NULL until every other slot is valid, and a failed load is retried by
 /// the next TLS operation. Importing this module only allocates the table.
 /// Only `openSsl` may reach it, holding `openSslMutex`.
-let openSslTable: SymbolTable = allocateSymbolTable(slots: 39)
+let openSslTable: SymbolTable = allocateSymbolTable(slots: 43)
 let openSslMutex: Mutex = createMutex(size: mutexBytes)
 
 function createMutex(size: HostSize): Mutex {
@@ -712,6 +828,10 @@ function loadSymbols(library: DynamicLibrary): Result<Symbols, TlsError> {
   let bioWrite = try cached(library: library, slot: 36, name: "BIO_write")
   let bioPending = try cached(library: library, slot: 37, name: "BIO_ctrl_pending")
   let sslSetBio = try cached(library: library, slot: 38, name: "SSL_set_bio")
+  let sslGetSession = try cached(library: library, slot: 39, name: "SSL_get1_session")
+  let sslSetSession = try cached(library: library, slot: 40, name: "SSL_set_session")
+  let sessionResumable = try cached(library: library, slot: 41, name: "SSL_SESSION_is_resumable")
+  let sessionFree = try cached(library: library, slot: 42, name: "SSL_SESSION_free")
   return Ok(Symbols(
     clientMethod: clientMethod,
     serverMethod: serverMethod,
@@ -751,6 +871,10 @@ function loadSymbols(library: DynamicLibrary): Result<Symbols, TlsError> {
     bioWrite: bioWrite,
     bioPending: bioPending,
     sslSetBio: sslSetBio,
+    sslGetSession: sslGetSession,
+    sslSetSession: sslSetSession,
+    sessionResumable: sessionResumable,
+    sessionFree: sessionFree,
   ))
 }
 
@@ -874,6 +998,13 @@ function freeSsl(symbols: Symbols, ssl: SslPointer): void {
   return void
 }
 
+function freeSession(symbols: Symbols, session: SessionPointer): void {
+  let =fn = sessionFreeFunction(of: symbols.sessionFree)
+  callSessionFree(fn: *fn, session: session)
+  endSessionFree(fn: fn)
+  return void
+}
+
 function freeBio(symbols: Symbols, bio: BioPointer): void {
   let =fn = bioFreeFunction(of: symbols.bioFree)
   callBioFree(fn: *fn, bio: bio)
@@ -964,12 +1095,26 @@ function openSslLocked(): Result<Symbols, TlsError> {
   }
 }
 
-function openEngine(role: Role): Result<Engine, TlsError> {
+/// One connection on its own SSL_CTX. SSL_new holds the only reference left
+/// once ours is dropped, so SSL_free releases both.
+function openEngine(role: ContextRole, endpoint: Endpoint): Result<Engine, TlsError> {
+  let opened = try openContext(role: role)
+  let engine = newEngine(
+    symbols: opened.symbols,
+    context: opened.context,
+    endpoint: endpoint,
+    resume: None,
+  )
+  freeContext(symbols: opened.symbols, context: opened.context)
+  return engine
+}
+
+function openContext(role: ContextRole): Result<OpenedContext, TlsError> {
   let symbols = try openSsl()
   clearErrors(symbols: symbols)
   let methodSymbol = match role {
-    ClientRole(_, _) => symbols.clientMethod,
-    ServerRole(_, _) => symbols.serverMethod,
+    ClientTrust(_) => symbols.clientMethod,
+    ServerIdentity(_, _) => symbols.serverMethod,
   }
   let =methodFn = methodFunction(of: methodSymbol)
   let method = callMethod(fn: *methodFn)
@@ -990,26 +1135,14 @@ function openEngine(role: Role): Result<Engine, TlsError> {
       freeContext(symbols: symbols, context: context)
       produce Err(error)
     },
-    Ok(_) => match newSession(symbols: symbols, context: context, role: role) {
-      Err(error) => {
-        freeContext(symbols: symbols, context: context)
-        produce Err(error)
-      },
-      Ok(engine) => Ok(Engine(
-        symbols: symbols,
-        context: context,
-        ssl: engine.ssl,
-        input: engine.input,
-        output: engine.output,
-      )),
-    },
+    Ok(_) => Ok(OpenedContext(symbols: symbols, context: context)),
   }
 }
 
 function configureContext(
   symbols: Symbols,
   context: SslContextPointer,
-  role: Role,
+  role: ContextRole,
 ): Result<Int, TlsError> {
   if (contextControl(
     symbols: symbols,
@@ -1050,12 +1183,12 @@ function configureContext(
     return Err(TlsConfigurationFailed(message: "cannot disable TLS renegotiation"))
   }
   return match role {
-    ClientRole(_, caBundlePath) => configureClientContext(
+    ClientTrust(caBundlePath) => configureClientContext(
       symbols: symbols,
       context: context,
       caBundlePath: caBundlePath,
     ),
-    ServerRole(certificateChainPath, privateKeyPath) => configureServerContext(
+    ServerIdentity(certificateChainPath, privateKeyPath) => configureServerContext(
       symbols: symbols,
       context: context,
       certificateChainPath: certificateChainPath,
@@ -1069,6 +1202,13 @@ function configureClientContext(
   context: SslContextPointer,
   caBundlePath: Option<String>,
 ): Result<Int, TlsError> {
+  // Both cache controls return the previous setting, not a status.
+  contextControl(
+    symbols: symbols,
+    context: context,
+    command: controlSessionCacheMode,
+    argument: sessionCacheOff,
+  )
   let =verifyFn = contextVerifyFunction(of: symbols.contextSetVerify)
   let =defaultVerifier = verifyCallback(of: nullSymbol)
   callContextVerify(
@@ -1115,6 +1255,18 @@ function configureServerContext(
   certificateChainPath: String,
   privateKeyPath: String,
 ): Result<Int, TlsError> {
+  contextControl(
+    symbols: symbols,
+    context: context,
+    command: controlSessionCacheMode,
+    argument: sessionCacheServer,
+  )
+  contextControl(
+    symbols: symbols,
+    context: context,
+    command: controlSessionCacheSize,
+    argument: serverSessionCacheEntries,
+  )
   let =chainFn = contextFileFunction(of: symbols.contextUseChain)
   let chain = callContextFile(fn: *chainFn, context: context, path: *certificateChainPath)
   endContextFile(fn: chainFn)
@@ -1147,13 +1299,13 @@ function configureServerContext(
   return Ok(1)
 }
 
-type Session = Session(ssl: SslPointer, input: BioPointer, output: BioPointer)
-
-function newSession(
+function newEngine(
   symbols: Symbols,
   context: SslContextPointer,
-  role: Role,
-): Result<Session, TlsError> {
+  endpoint: Endpoint,
+  resume: Option<SessionPointer>,
+): Result<Engine, TlsError> {
+  clearErrors(symbols: symbols)
   let =newFn = sslNewFunction(of: symbols.sslNew)
   let ssl = callSslNew(fn: *newFn, context: context)
   endSslNew(fn: newFn)
@@ -1176,9 +1328,17 @@ function newSession(
   let =bioFn = setBioFunction(of: symbols.sslSetBio)
   callSetBio(fn: *bioFn, ssl: ssl, read: input, write: output)
   endSetBio(fn: bioFn)
-  return match role {
-    ServerRole(_, _) => Ok(Session(ssl: ssl, input: input, output: output)),
-    ClientRole(serverName, _) => match bindServerName(
+  let engine = Engine(
+    symbols: symbols,
+    context: context,
+    endpoint: endpoint,
+    ssl: ssl,
+    input: input,
+    output: output,
+  )
+  return match endpoint {
+    ServerSide => Ok(engine),
+    ClientOf(serverName) => match bindServerName(
       symbols: symbols,
       ssl: ssl,
       serverName: serverName,
@@ -1187,9 +1347,25 @@ function newSession(
         freeSsl(symbols: symbols, ssl: ssl)
         produce Err(error)
       },
-      Ok(_) => Ok(Session(ssl: ssl, input: input, output: output)),
+      Ok(_) => {
+        match resume {
+          None => void,
+          Some(session) => offerSession(symbols: symbols, ssl: ssl, session: session),
+        }
+        produce Ok(engine)
+      },
     },
   }
+}
+
+/// Resumption is only an optimization: if OpenSSL rejects the session, the
+/// connection performs a full, fully verified handshake.
+function offerSession(symbols: Symbols, ssl: SslPointer, session: SessionPointer): void {
+  let =fn = setSessionFunction(of: symbols.sslSetSession)
+  callSetSession(fn: *fn, ssl: ssl, session: session)
+  endSetSession(fn: fn)
+  clearErrors(symbols: symbols)
+  return void
 }
 
 /// An IP literal is pinned to an iPAddress SAN (RFC 6066 forbids SNI for
@@ -1240,11 +1416,10 @@ function bindServerName(
   return Ok(1)
 }
 
-/// SSL_free releases both memory BIOs; the SSL_CTX follows.
+/// SSL_free releases both memory BIOs and this session's SSL_CTX reference.
 function releaseEngine(engine: Engine): void {
   clearErrors(symbols: engine.symbols)
   freeSsl(symbols: engine.symbols, ssl: engine.ssl)
-  freeContext(symbols: engine.symbols, context: engine.context)
   return void
 }
 
@@ -1253,6 +1428,11 @@ function releaseEngine(engine: Engine): void {
 function abandon(stream: =TlsStream): =Reactor {
   let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
   releaseEngine(engine: engine)
+  return closeRegistration(reactor: reactor, connection: connection)
+}
+
+/// Close a connection whose failure is already being reported.
+function closeRegistration(reactor: =Reactor, connection: Connection): =Reactor {
   return match net.closeConnection(reactor: reactor, connection: connection) {
     RegistrationClosed(=next) => next,
     RegistrationCloseFailed(=next, _) => next,
@@ -1577,25 +1757,29 @@ function feed(stream: =TlsStream, action: Action, budget: Budget): =DriveStep {
       },
     ),
     WireData(=next, ciphertext) => {
-      let length = bytes.length(of: ciphertext)
-      let =writeFn = bioWriteFunction(of: engine.symbols.bioWrite)
-      let accepted = callBioWrite(
-        fn: *writeFn,
-        bio: engine.input,
-        source: *ciphertext,
-        length: CInt(value: length),
-      )
-      endBioWrite(fn: writeFn)
       let =resumed = TlsStream(engine: engine, reactor: next, connection: connection)
-      produce if (accepted.value != length) {
-        produce DriveFailed(
-          stream: resumed,
-          error: TlsProtocolFailed(message: "cannot buffer TLS input"),
-        )
-      } else {
-        produce drive(stream: resumed, action: action, budget: budget)
+      produce match bufferInput(engine: engine, ciphertext: ciphertext) {
+        Err(error) => DriveFailed(stream: resumed, error: error),
+        Ok(_) => drive(stream: resumed, action: action, budget: budget),
       }
     },
+  }
+}
+
+function bufferInput(engine: Engine, ciphertext: Bytes): Result<Int, TlsError> {
+  let length = bytes.length(of: ciphertext)
+  let =writeFn = bioWriteFunction(of: engine.symbols.bioWrite)
+  let accepted = callBioWrite(
+    fn: *writeFn,
+    bio: engine.input,
+    source: *ciphertext,
+    length: CInt(value: length),
+  )
+  endBioWrite(fn: writeFn)
+  return if (accepted.value == length) {
+    produce Ok(length)
+  } else {
+    produce Err(TlsProtocolFailed(message: "cannot buffer TLS input"))
   }
 }
 
@@ -1823,28 +2007,34 @@ export function connectClient(
   let ClientConfig(serverName: serverName, caBundlePath: caBundlePath) = config
   return match budgetFor(milliseconds: timeoutMilliseconds, operation: "tls.connectClient") {
     Err(error) => closeReactorWith(reactor: reactor, error: error),
-    Ok(budget) => match openEngine(role: ClientRole(
-      serverName: serverName,
-      caBundlePath: caBundlePath,
-    )) {
+    Ok(budget) => match openEngine(
+      role: ClientTrust(caBundlePath: caBundlePath),
+      endpoint: ClientOf(serverName: serverName),
+    ) {
       Err(error) => closeReactorWith(reactor: reactor, error: error),
-      Ok(engine) => match drive(
+      Ok(engine) => match clientHandshake(
         stream: TlsStream(engine: engine, reactor: reactor, connection: connection),
-        action: Handshake(server: false),
         budget: budget,
       ) {
-        DriveFailed(=failed, error) => closeReactorWith(
-          reactor: abandon(stream: failed),
-          error: error,
-        ),
-        Driven(=handshaken, _) => match verifiedClient(stream: handshaken) {
-          DriveFailed(=failed, error) => closeReactorWith(
-            reactor: abandon(stream: failed),
-            error: error,
-          ),
-          Driven(=verified, _) => ClientConnected(stream: verified),
-        },
+        HandshakeFailed(=next, error) => closeReactorWith(reactor: next, error: error),
+        HandshakeCompleted(=stream) => ClientConnected(stream: stream),
       },
+    },
+  }
+}
+
+function clientHandshake(stream: =TlsStream, budget: Budget): =HandshakeStep {
+  return match drive(stream: stream, action: Handshake(server: false), budget: budget) {
+    DriveFailed(=failed, error) => HandshakeFailed(
+      reactor: abandon(stream: failed),
+      error: error,
+    ),
+    Driven(=handshaken, _) => match verifiedClient(stream: handshaken) {
+      DriveFailed(=failed, error) => HandshakeFailed(
+        reactor: abandon(stream: failed),
+        error: error,
+      ),
+      Driven(=verified, _) => HandshakeCompleted(stream: verified),
     },
   }
 }
@@ -1897,35 +2087,315 @@ export function acceptServer(
     privateKeyPath: privateKeyPath,
   ) = config
   return match budgetFor(milliseconds: timeoutMilliseconds, operation: "tls.acceptServer") {
-    Err(error) => rejectConnection(reactor: reactor, connection: connection, error: error),
-    Ok(budget) => match openEngine(role: ServerRole(
-      certificateChainPath: certificateChainPath,
-      privateKeyPath: privateKeyPath,
-    )) {
-      Err(error) => rejectConnection(reactor: reactor, connection: connection, error: error),
-      Ok(engine) => match drive(
+    Err(error) => ServerAcceptFailed(
+      reactor: closeRegistration(reactor: reactor, connection: connection),
+      error: error,
+    ),
+    Ok(budget) => match openEngine(
+      role: ServerIdentity(
+        certificateChainPath: certificateChainPath,
+        privateKeyPath: privateKeyPath,
+      ),
+      endpoint: ServerSide,
+    ) {
+      Err(error) => ServerAcceptFailed(
+        reactor: closeRegistration(reactor: reactor, connection: connection),
+        error: error,
+      ),
+      Ok(engine) => match serverHandshake(
         stream: TlsStream(engine: engine, reactor: reactor, connection: connection),
-        action: Handshake(server: true),
         budget: budget,
       ) {
-        DriveFailed(=failed, error) => ServerAcceptFailed(
-          reactor: abandon(stream: failed),
-          error: error,
-        ),
-        Driven(=accepted, _) => ServerAccepted(stream: accepted),
+        HandshakeFailed(=next, error) => ServerAcceptFailed(reactor: next, error: error),
+        HandshakeCompleted(=stream) => ServerAccepted(stream: stream),
       },
     },
   }
 }
 
-function rejectConnection(
+function serverHandshake(stream: =TlsStream, budget: Budget): =HandshakeStep {
+  return match drive(stream: stream, action: Handshake(server: true), budget: budget) {
+    DriveFailed(=failed, error) => HandshakeFailed(
+      reactor: abandon(stream: failed),
+      error: error,
+    ),
+    Driven(=accepted, _) => HandshakeCompleted(stream: accepted),
+  }
+}
+
+/// Load a trust store once for any number of connections. Only the trust
+/// policy of `config` applies: each `connectClientWithContext` call names its
+/// own server.
+export function openClientContext(config: ClientConfig): Result<=ClientContext, TlsError> {
+  return openClientContextForAnyServer(caBundlePath: config.caBundlePath)
+}
+
+/// `openClientContext` for callers, such as a connection pool, that have no
+/// single server name.
+export function openClientContextForAnyServer(
+  caBundlePath: Option<String>,
+): Result<=ClientContext, TlsError> {
+  let trust = try validBundlePath(caBundlePath: caBundlePath)
+  let opened = try openContext(role: ClientTrust(caBundlePath: trust))
+  return Ok(ClientContext(symbols: opened.symbols, context: opened.context, sessions: []))
+}
+
+/// Release the context and the sessions it kept. Streams still open keep the
+/// SSL_CTX alive through their own references.
+export function closeClientContext(context: =ClientContext): TlsClosed {
+  let ClientContext(symbols: symbols, context: pointer, sessions: sessions) = context
+  freeSessions(symbols: symbols, sessions: sessions)
+  freeContext(symbols: symbols, context: pointer)
+  return TlsClosed
+}
+
+function freeSessions(symbols: Symbols, sessions: List<ResumableSession>): void {
+  return match sessions {
+    [] => void,
+    [kept, ...rest] => {
+      freeSession(symbols: symbols, session: kept.session)
+      produce freeSessions(symbols: symbols, sessions: rest)
+    },
+  }
+}
+
+/// Load a server identity once for any number of connections. Peers may resume
+/// sessions established on the same context.
+export function openServerContext(config: ServerConfig): Result<=ServerContext, TlsError> {
+  let ServerConfig(
+    certificateChainPath: certificateChainPath,
+    privateKeyPath: privateKeyPath,
+  ) = config
+  let opened = try openContext(role: ServerIdentity(
+    certificateChainPath: certificateChainPath,
+    privateKeyPath: privateKeyPath,
+  ))
+  return Ok(ServerContext(symbols: opened.symbols, context: opened.context))
+}
+
+/// Release the context. Streams still open keep the SSL_CTX alive through
+/// their own references.
+export function closeServerContext(context: =ServerContext): TlsClosed {
+  let ServerContext(symbols: symbols, context: pointer) = context
+  freeContext(symbols: symbols, context: pointer)
+  return TlsClosed
+}
+
+/// Run a verified client handshake for `serverName` on a connected
+/// registration, resuming a session kept for that name when there is one.
+/// `timeoutMilliseconds` bounds the whole handshake. The stream borrows the
+/// reactor as described on `acceptServer`.
+export function connectClientWithContext(
+  context: =ClientContext,
   reactor: =Reactor,
   connection: Connection,
-  error: TlsError,
-): =ServerAcceptStep {
-  return match net.closeConnection(reactor: reactor, connection: connection) {
-    RegistrationClosed(=next) => ServerAcceptFailed(reactor: next, error: error),
-    RegistrationCloseFailed(=next, _) => ServerAcceptFailed(reactor: next, error: error),
+  serverName: String,
+  timeoutMilliseconds: Int,
+): =ClientContextStep {
+  let ClientContext(symbols: symbols, context: pointer, sessions: sessions) = context
+  return match validServerName(serverName: serverName) {
+    Err(error) => ClientContextConnectFailed(
+      context: ClientContext(symbols: symbols, context: pointer, sessions: sessions),
+      reactor: closeRegistration(reactor: reactor, connection: connection),
+      error: error,
+    ),
+    Ok(_) => match budgetFor(
+      milliseconds: timeoutMilliseconds,
+      operation: "tls.connectClientWithContext",
+    ) {
+      Err(error) => ClientContextConnectFailed(
+        context: ClientContext(symbols: symbols, context: pointer, sessions: sessions),
+        reactor: closeRegistration(reactor: reactor, connection: connection),
+        error: error,
+      ),
+      Ok(budget) => {
+        let TakenSession(found: found, rest: rest) = takeSession(
+          sessions: sessions,
+          serverName: serverName,
+        )
+        let engine = newEngine(
+          symbols: symbols,
+          context: pointer,
+          endpoint: ClientOf(serverName: serverName),
+          resume: found,
+        )
+        match found {
+          None => void,
+          Some(session) => freeSession(symbols: symbols, session: session),
+        }
+        let =remaining = ClientContext(symbols: symbols, context: pointer, sessions: rest)
+        produce match engine {
+          Err(error) => ClientContextConnectFailed(
+            context: remaining,
+            reactor: closeRegistration(reactor: reactor, connection: connection),
+            error: error,
+          ),
+          Ok(opened) => match clientHandshake(
+            stream: TlsStream(engine: opened, reactor: reactor, connection: connection),
+            budget: budget,
+          ) {
+            HandshakeFailed(=next, error) => ClientContextConnectFailed(
+              context: remaining,
+              reactor: next,
+              error: error,
+            ),
+            HandshakeCompleted(=stream) => ClientContextConnected(
+              context: remaining,
+              stream: stream,
+            ),
+          },
+        }
+      },
+    },
+  }
+}
+
+type TakenSession = TakenSession(
+  found: Option<SessionPointer>,
+  rest: List<ResumableSession>,
+)
+
+/// Each session is offered once (RFC 8446 appendix C.4: reusing a ticket lets
+/// observers link connections); closing the resumed stream keeps a fresh one.
+function takeSession(sessions: List<ResumableSession>, serverName: String): TakenSession {
+  return match sessions {
+    [] => TakenSession(found: None, rest: []),
+    [kept, ...rest] => if (kept.serverName == serverName) {
+      produce TakenSession(found: Some(kept.session), rest: rest)
+    } else {
+      let later = takeSession(sessions: rest, serverName: serverName)
+      produce TakenSession(
+        found: later.found,
+        rest: list.prepend(item: kept, onto: later.rest),
+      )
+    },
+  }
+}
+
+/// `acceptServer` on a reusable context, which is returned either way.
+export function acceptServerWithContext(
+  context: =ServerContext,
+  reactor: =Reactor,
+  connection: Connection,
+  timeoutMilliseconds: Int,
+): =ServerContextStep {
+  let ServerContext(symbols: symbols, context: pointer) = context
+  let =kept = ServerContext(symbols: symbols, context: pointer)
+  return match budgetFor(
+    milliseconds: timeoutMilliseconds,
+    operation: "tls.acceptServerWithContext",
+  ) {
+    Err(error) => ServerContextAcceptFailed(
+      context: kept,
+      reactor: closeRegistration(reactor: reactor, connection: connection),
+      error: error,
+    ),
+    Ok(budget) => match newEngine(
+      symbols: symbols,
+      context: pointer,
+      endpoint: ServerSide,
+      resume: None,
+    ) {
+      Err(error) => ServerContextAcceptFailed(
+        context: kept,
+        reactor: closeRegistration(reactor: reactor, connection: connection),
+        error: error,
+      ),
+      Ok(engine) => match serverHandshake(
+        stream: TlsStream(engine: engine, reactor: reactor, connection: connection),
+        budget: budget,
+      ) {
+        HandshakeFailed(=next, error) => ServerContextAcceptFailed(
+          context: kept,
+          reactor: next,
+          error: error,
+        ),
+        HandshakeCompleted(=stream) => ServerContextAccepted(context: kept, stream: stream),
+      },
+    },
+  }
+}
+
+/// Check, without waiting for input, that nothing arrived on a stream between
+/// exchanges. Session tickets and key updates are absorbed; application data,
+/// close_notify, EOF or a failure means the stream must not carry another
+/// request.
+export function probeIdle(stream: =TlsStream): =IdleStep {
+  return match budgetFor(milliseconds: idleProbeMilliseconds, operation: "tls.probeIdle") {
+    Err(error) => TlsNotIdle(reactor: abandon(stream: stream), error: error),
+    Ok(budget) => probeWithin(stream: stream, budget: budget),
+  }
+}
+
+function probeWithin(stream: =TlsStream, budget: Budget): =IdleStep {
+  let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
+  clearErrors(symbols: engine.symbols)
+  let verdict = match perform(engine: engine, action: ReceivePlain(maximumBytes: 1)) {
+    Err(error) => Some(error),
+    Ok(attempt) => match attempt.received {
+      Some(_) => Some(TlsProtocolFailed(message: "peer sent data on an idle TLS stream")),
+      None => {
+        let code = sslErrorCode(symbols: engine.symbols, ssl: engine.ssl, result: attempt.result)
+        produce if (code == errorWantRead) {
+          produce None
+        } else if (code == errorZeroReturn) {
+          produce Some(TlsProtocolFailed(message: "peer closed an idle TLS stream"))
+        } else {
+          produce Some(TlsProtocolFailed(message: failureText(
+            engine: engine,
+            action: ReceivePlain(maximumBytes: 1),
+          )))
+        }
+      },
+    },
+  }
+  let =current = TlsStream(engine: engine, reactor: reactor, connection: connection)
+  return match verdict {
+    Some(error) => TlsNotIdle(reactor: abandon(stream: current), error: error),
+    None => match flush(stream: current, budget: budget) {
+      DriveFailed(=failed, error) => TlsNotIdle(reactor: abandon(stream: failed), error: error),
+      Driven(=flushed, _) => absorbIdleInput(stream: flushed, budget: budget),
+    },
+  }
+}
+
+function absorbIdleInput(stream: =TlsStream, budget: Budget): =IdleStep {
+  let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
+  return match remaining(budget: budget) {
+    Err(error) => TlsNotIdle(
+      reactor: abandon(stream: TlsStream(
+        engine: engine, reactor: reactor, connection: connection,
+      )),
+      error: TlsTransportFailed(error: error),
+    ),
+    Ok(_) => match net.read(
+      reactor: reactor,
+      connection: connection,
+      maximumBytes: wireReadBytes,
+    ) {
+      ReadWouldBlock(=next) => TlsIdle(
+        stream: TlsStream(engine: engine, reactor: next, connection: connection),
+      ),
+      ReadEnd(=next) => TlsNotIdle(
+        reactor: abandon(stream: TlsStream(
+          engine: engine, reactor: next, connection: connection,
+        )),
+        error: TlsProtocolFailed(message: "peer closed an idle connection"),
+      ),
+      ReadFailed(=next, error) => TlsNotIdle(
+        reactor: abandon(stream: TlsStream(
+          engine: engine, reactor: next, connection: connection,
+        )),
+        error: TlsTransportFailed(error: error),
+      ),
+      ReadData(=next, ciphertext) => {
+        let =current = TlsStream(engine: engine, reactor: next, connection: connection)
+        produce match bufferInput(engine: engine, ciphertext: ciphertext) {
+          Err(error) => TlsNotIdle(reactor: abandon(stream: current), error: error),
+          Ok(_) => probeWithin(stream: current, budget: budget),
+        }
+      },
+    },
   }
 }
 
@@ -2013,23 +2483,30 @@ function writeFrom(
 /// TLS or transport failure is `TlsConnectionCloseFailed`; resources are
 /// released either way.
 export function closeConnection(stream: =TlsStream): =ConnectionCloseStep {
+  return match shutdown(stream: stream) {
+    ShutdownClean(=finished) => finishClose(stream: finished),
+    ShutdownFailed(=failed, error) => TlsConnectionCloseFailed(
+      reactor: abandon(stream: failed),
+      error: error,
+    ),
+  }
+}
+
+function shutdown(stream: =TlsStream): =ShutdownStep {
   return match budgetFor(
     milliseconds: closeNotifyWriteMilliseconds,
     operation: "tls.close",
   ) {
-    Err(error) => TlsConnectionCloseFailed(reactor: abandon(stream: stream), error: error),
+    Err(error) => ShutdownFailed(stream: stream, error: error),
     Ok(budget) => match drive(stream: stream, action: SendCloseNotify, budget: budget) {
-      DriveFailed(=failed, error) => TlsConnectionCloseFailed(
-        reactor: abandon(stream: failed),
-        error: error,
-      ),
+      DriveFailed(=failed, error) => ShutdownFailed(stream: failed, error: error),
       Driven(=sent, outcome) => match outcome {
         ShutdownSent(complete) => if (complete) {
-          produce finishClose(stream: sent)
+          produce ShutdownClean(stream: sent)
         } else {
           produce awaitPeerClose(stream: sent)
         },
-        _ => finishClose(stream: sent),
+        _ => ShutdownClean(stream: sent),
       },
     },
   }
@@ -2038,17 +2515,17 @@ export function closeConnection(stream: =TlsStream): =ConnectionCloseStep {
 /// Read and discard until the peer's close_notify, a failure, or the short
 /// deadline. Closing right after our alert would make the peer's reply hit a
 /// closed socket and reset the connection.
-function awaitPeerClose(stream: =TlsStream): =ConnectionCloseStep {
+function awaitPeerClose(stream: =TlsStream): =ShutdownStep {
   return match budgetFor(
     milliseconds: closeNotifyWaitMilliseconds,
     operation: "tls.close",
   ) {
-    Err(_) => finishClose(stream: stream),
+    Err(_) => ShutdownClean(stream: stream),
     Ok(budget) => drainUntilClosed(stream: stream, budget: budget),
   }
 }
 
-function drainUntilClosed(stream: =TlsStream, budget: Budget): =ConnectionCloseStep {
+function drainUntilClosed(stream: =TlsStream, budget: Budget): =ShutdownStep {
   return match drive(stream: stream, action: ReceivePlain(maximumBytes: 16384), budget: budget) {
     DriveFailed(=failed, error) => match error {
       TlsTransportFailed(SystemError(
@@ -2057,12 +2534,12 @@ function drainUntilClosed(stream: =TlsStream, budget: Budget): =ConnectionCloseS
         subject: _,
         code: _,
         message: _,
-      )) => finishClose(stream: failed),
-      _ => TlsConnectionCloseFailed(reactor: abandon(stream: failed), error: error),
+      )) => ShutdownClean(stream: failed),
+      _ => ShutdownFailed(stream: failed, error: error),
     },
     Driven(=next, outcome) => match outcome {
       Received(_) => drainUntilClosed(stream: next, budget: budget),
-      _ => finishClose(stream: next),
+      _ => ShutdownClean(stream: next),
     },
   }
 }
@@ -2083,7 +2560,11 @@ function finishClose(stream: =TlsStream): =ConnectionCloseStep {
 /// streams, whose reactor came from the upgraded socket. `Err` reports an
 /// unclean close (including peer truncation); everything is still released.
 export function close(stream: =TlsStream): Result<TlsClosed, TlsError> {
-  return match closeConnection(stream: stream) {
+  return closeReactor(step: closeConnection(stream: stream))
+}
+
+function closeReactor(step: =ConnectionCloseStep): Result<TlsClosed, TlsError> {
+  return match step {
     TlsConnectionClosed(=reactor) => match net.close(reactor: reactor) {
       Ok(_) => Ok(TlsClosed),
       Err(error) => Err(TlsTransportFailed(error: error)),
@@ -2091,6 +2572,87 @@ export function close(stream: =TlsStream): Result<TlsClosed, TlsError> {
     TlsConnectionCloseFailed(=reactor, error) => {
       let _ = net.close(reactor: reactor)
       produce Err(error)
+    },
+  }
+}
+
+/// `close`, keeping the stream's session in the context that opened it so the
+/// next connection to the same server name can resume it instead of repeating
+/// the certificate exchange. TLS 1.3 servers issue sessions only after the
+/// handshake, so they are collected here rather than when connecting. A stream
+/// opened by another context, or closed uncleanly, contributes nothing.
+export function closeWithContext(context: =ClientContext, stream: =TlsStream): =ContextCloseStep {
+  return match shutdown(stream: stream) {
+    ShutdownFailed(=failed, error) => ClosedWithContext(
+      context: context,
+      result: closeReactor(step: TlsConnectionCloseFailed(
+        reactor: abandon(stream: failed),
+        error: error,
+      )),
+    ),
+    ShutdownClean(=finished) => {
+      let TlsStream(engine: engine, reactor: =reactor, connection: connection) = finished
+      let ClientContext(symbols: symbols, context: pointer, sessions: sessions) = context
+      let kept = if (engine.context == pointer) {
+        produce keepSession(engine: engine, sessions: sessions)
+      } else {
+        produce sessions
+      }
+      produce ClosedWithContext(
+        context: ClientContext(symbols: symbols, context: pointer, sessions: kept),
+        result: closeReactor(step: finishClose(stream: TlsStream(
+          engine: engine, reactor: reactor, connection: connection,
+        ))),
+      )
+    },
+  }
+}
+
+function keepSession(engine: Engine, sessions: List<ResumableSession>): List<ResumableSession> {
+  let symbols = engine.symbols
+  return match engine.endpoint {
+    ServerSide => sessions,
+    ClientOf(serverName) => {
+      let =getFn = getSessionFunction(of: symbols.sslGetSession)
+      let session = callGetSession(fn: *getFn, ssl: engine.ssl)
+      endGetSession(fn: getFn)
+      produce if (session == nullSession) {
+        produce sessions
+      } else {
+        let =queryFn = sessionQueryFunction(of: symbols.sessionResumable)
+        let resumable = callSessionQuery(fn: *queryFn, session: session)
+        endSessionQuery(fn: queryFn)
+        produce if (resumable.value == 1) {
+          produce boundSessions(symbols: symbols, sessions: list.prepend(
+            item: ResumableSession(serverName: serverName, session: session),
+            onto: sessions,
+          ))
+        } else {
+          freeSession(symbols: symbols, session: session)
+          produce sessions
+        }
+      }
+    },
+  }
+}
+
+/// Free the oldest session once the newest one exceeds the bound.
+function boundSessions(
+  symbols: Symbols,
+  sessions: List<ResumableSession>,
+): List<ResumableSession> {
+  return match list.length(of: sessions) {
+    Err(_) => panic("TLS session count overflow"),
+    Ok(count) => if (count <= maximumResumableSessions) {
+      produce sessions
+    } else {
+      produce match list.last(of: sessions) {
+        None => sessions,
+        Some(oldest) => {
+          freeSession(symbols: symbols, session: oldest.session)
+          produce list.dropLast(of: sessions)
+        },
+      }
     },
   }
 }
