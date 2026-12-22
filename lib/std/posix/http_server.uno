@@ -151,7 +151,9 @@ export type =DetachStep = ServerDetached(
 type =ClientState =
   | ReadingHttp(buffer: Bytes)
   | AwaitingHttpResponse(buffer: Bytes, policy: ConnectionPolicy, request: AwaitedRequest)
-  | Writing(bytes: Bytes, offset: Int, resume: ResumeAfterWrite)
+  /// `head` then `body` are queued as one byte sequence, of which `offset`
+  /// bytes are sent. Resuming slices only `head`, never `body`.
+  | Writing(head: Bytes, body: Bytes, offset: Int, resume: ResumeAfterWrite)
   | ReadingRaw
   | Closing
   | Transferring(transfer: =TransferState)
@@ -953,12 +955,13 @@ function respondFramed(
           ),
           error: error,
         ),
-        Ok(wire) => queueWrite(
+        Ok(FramedResponse(head, body)) => queueWrite(
           reactor: reactor,
           listener: listener,
           clients: rest,
           connection: connection,
-          wire: wire,
+          head: head,
+          body: body,
           resume: ResumeHttp(buffer: buffer, policy: policy),
           restore: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
         ),
@@ -975,35 +978,36 @@ function respondFramed(
   }
 }
 
+type FramedResponse = FramedResponse(head: Bytes, body: Bytes)
+
 function frameResponse(
   response: Response,
   policy: ConnectionPolicy,
   date: String,
   shape: ResponseShape,
   bound: ResponseBound,
-): Result<Bytes, ServerError> {
-  let formatted = match shape {
-    FullResponse => http.formatResponse(response: response, connection: policy, date: date),
-    HeadersOnly => http.formatHeadResponse(response: response, connection: policy, date: date),
-  }
-  return match formatted {
+): Result<FramedResponse, ServerError> {
+  return match http.formatHeadResponse(response: response, connection: policy, date: date) {
     Err(error) => Err(ProtocolError(error: error)),
-    Ok(wire) => match bound {
-      Unbounded => Ok(wire),
-      AtMost(maximumBytes) => {
-        let representation = match shape {
-          FullResponse => Ok(bytes.length(of: wire)),
-          HeadersOnly => bytes.length(of: wire) + http.bodyLength(of: response),
-        }
-        produce match representation {
-          Err(_) => Err(InvalidServerState(message: "serialized response size overflows Int")),
-          Ok(serialized) => if (serialized > maximumBytes) {
+    Ok(head) => match bytes.length(of: head) + http.bodyLength(of: response) {
+      Err(_) => Err(InvalidServerState(message: "serialized response size overflows Int")),
+      Ok(serialized) => {
+        let framed = FramedResponse(
+          head: head,
+          body: match shape {
+            FullResponse => http.body(of: response),
+            HeadersOnly => bytes.empty,
+          },
+        )
+        produce match bound {
+          Unbounded => Ok(framed),
+          AtMost(maximumBytes) => if (serialized > maximumBytes) {
             produce Err(ResponseTooLarge(
               serializedBytes: serialized,
               maximumBytes: maximumBytes,
             ))
           } else {
-            produce Ok(wire)
+            produce Ok(framed)
           },
         }
       },
@@ -1046,7 +1050,8 @@ export function switchProtocol(
         listener: listener,
         clients: rest,
         connection: connection,
-        wire: wire,
+        head: wire,
+        body: bytes.empty,
         resume: ResumeRaw(buffer: buffer),
         restore: AwaitingHttpResponse(buffer: buffer, policy: policy, request: request),
       ),
@@ -1210,7 +1215,8 @@ export function finishChunkedResponse(server: =Server, connection: Connection): 
         listener: listener,
         clients: rest,
         connection: connection,
-        wire: bytes.concat(
+        head: bytes.empty,
+        body: bytes.concat(
           left: bytes.slice(of: pending, from: offset, to: bytes.length(of: pending)),
           right: http.finalChunk(),
         ),
@@ -1516,7 +1522,8 @@ export function writeRaw(
         listener: listener,
         clients: rest,
         connection: connection,
-        wire: contents,
+        head: bytes.empty,
+        body: contents,
         resume: ResumeRaw(buffer: bytes.empty),
         restore: ReadingRaw,
       ),
@@ -1610,7 +1617,7 @@ function discardTransfers(
 
 function dropClientState(state: =ClientState): Int {
   return match state {
-    ReadingHttp(_) | AwaitingHttpResponse(_, _, _) | Writing(_, _, _) | ReadingRaw | Closing
+    ReadingHttp(_) | AwaitingHttpResponse(_, _, _) | Writing(_, _, _, _) | ReadingRaw | Closing
       | ReadingBody(_, _, _, _) | BodyFinished(_, _, _, _) | StreamingResponse(_, _, _, _) => 0,
     Transferring(=transfer) => {
       let TransferState(=task, _, _, _, _, _) = transfer
@@ -2203,12 +2210,11 @@ function writeTransferOutput(
         responseStarted: started,
       ), timeout: timeout,
     ),
-    TransferOutputWriting(contents, offset, after) => match net.write(
+    TransferOutputWriting(contents, offset, after) => match net.writeFrom(
       reactor: reactor,
       connection: connection,
-      contents: bytes.slice(
-        of: contents, from: offset, to: bytes.length(of: contents),
-      ),
+      contents: contents,
+      from: offset,
     ) {
       WriteFailed(=next, error) => failTransferImmediately(
         reactor: next, listener: listener, clients: clients,
@@ -3309,13 +3315,14 @@ function serviceConnection(
             timeout: timeout,
           )
         },
-        Writing(contents, offset, resume) => if (writable) {
+        Writing(head, body, offset, resume) => if (writable) {
           produce flushWrite(
             reactor: reactor,
             listener: listener,
             clients: rest,
             connection: connection,
-            contents: contents,
+            head: head,
+            body: body,
             offset: offset,
             resume: resume,
             timeout: timeout,
@@ -3326,7 +3333,7 @@ function serviceConnection(
               reactor: reactor, listener: listener,
               clients: putClient(
                 clients: rest, connection: connection,
-                state: Writing(bytes: contents, offset: offset, resume: resume),
+                state: Writing(head: head, body: body, offset: offset, resume: resume),
               ),
             ),
             timeout: timeout,
@@ -3640,7 +3647,8 @@ function queueWrite(
   listener: Listener,
   clients: =Clients,
   connection: Connection,
-  wire: Bytes,
+  head: Bytes,
+  body: Bytes,
   resume: ResumeAfterWrite,
   restore: =ClientState,
 ): =ActionStep {
@@ -3660,10 +3668,19 @@ function queueWrite(
         listener: listener,
         clients: putClient(
           clients: clients, connection: connection,
-          state: Writing(bytes: wire, offset: 0, resume: resume),
+          state: Writing(head: head, body: body, offset: 0, resume: resume),
         ),
       ))
     },
+  }
+}
+
+/// Where byte `offset` of `head` then `body` falls in `body`; negative while
+/// part of `head` is still unsent.
+function bodyPosition(head: Bytes, offset: Int): Int {
+  return match offset - bytes.length(of: head) {
+    Ok(position) => position,
+    Err(_) => panic("HTTP write offset underflow"),
   }
 }
 
@@ -3672,22 +3689,35 @@ function flushWrite(
   listener: Listener,
   clients: =Clients,
   connection: Connection,
-  contents: Bytes,
+  head: Bytes,
+  body: Bytes,
   offset: Int,
   resume: ResumeAfterWrite,
   timeout: WaitTimeout,
 ): =NextStep {
-  return match net.write(
-    reactor: reactor,
-    connection: connection,
-    contents: bytes.slice(of: contents, from: offset, to: bytes.length(of: contents)),
-  ) {
+  let position = bodyPosition(head: head, offset: offset)
+  let =written = if (position < 0) {
+    produce net.writePair(
+      reactor: reactor,
+      connection: connection,
+      head: bytes.slice(of: head, from: offset, to: bytes.length(of: head)),
+      body: body,
+    )
+  } else {
+    produce net.writeFrom(
+      reactor: reactor,
+      connection: connection,
+      contents: body,
+      from: position,
+    )
+  }
+  return match written {
     WriteFailed(=afterWrite, error) => ServerFailed(
       server: Server(
         reactor: afterWrite, listener: listener,
         clients: putClient(
           clients: clients, connection: connection,
-          state: Writing(bytes: contents, offset: offset, resume: resume),
+          state: Writing(head: head, body: body, offset: offset, resume: resume),
         ),
       ),
       error: NetworkError(error: error),
@@ -3697,7 +3727,7 @@ function flushWrite(
         reactor: afterWrite, listener: listener,
         clients: putClient(
           clients: clients, connection: connection,
-          state: Writing(bytes: contents, offset: offset, resume: resume),
+          state: Writing(head: head, body: body, offset: offset, resume: resume),
         ),
       ),
       timeout: timeout,
@@ -3709,19 +3739,21 @@ function flushWrite(
           listener: listener,
           clients: putClient(
             clients: clients, connection: connection,
-            state: Writing(bytes: contents, offset: offset, resume: resume),
+            state: Writing(head: head, body: body, offset: offset, resume: resume),
           ),
         ),
         error: InvalidServerState(message: "HTTP write offset overflow"),
       ),
-      Ok(nextOffset) => if (nextOffset < bytes.length(of: contents)) {
+      Ok(nextOffset) => if (
+        bodyPosition(head: head, offset: nextOffset) < bytes.length(of: body)
+      ) {
           produce next(
             server: Server(
             reactor: afterWrite,
             listener: listener,
             clients: putClient(
               clients: clients, connection: connection,
-              state: Writing(bytes: contents, offset: nextOffset, resume: resume),
+              state: Writing(head: head, body: body, offset: nextOffset, resume: resume),
             ),
           ),
           timeout: timeout,
@@ -3995,10 +4027,11 @@ function flushStreamingResponse(
   policy: ConnectionPolicy,
   timeout: WaitTimeout,
 ): =NextStep {
-  return match net.write(
+  return match net.writeFrom(
     reactor: reactor,
     connection: connection,
-    contents: bytes.slice(of: pending, from: offset, to: bytes.length(of: pending)),
+    contents: pending,
+    from: offset,
   ) {
     WriteFailed(=afterWrite, error) => ServerFailed(
       server: Server(

@@ -634,9 +634,38 @@ export function write(
   }
 }
 
+/// `write` for the suffix of `contents` starting at `from`, sent in place so a
+/// partial write resumes without copying the rest. `from` equal to the length
+/// writes nothing; a `from` outside `contents` is `WriteFailed`.
+export function writeFrom(
+  reactor: =Reactor,
+  connection: Connection,
+  contents: Bytes,
+  from: Int,
+): =WriteStep {
+  let Reactor(=owned) = reactor
+  let Connection(found) = connection
+  let KernelWrite(=next, count, code) = kernel.writeConnectionFrom(
+    reactor: owned,
+    connection: found,
+    contents: contents,
+    from: from,
+  )
+  return if (count >= 0) {
+    produce WriteProgress(reactor: Reactor(kernel: next), bytesWritten: count)
+  } else if (code == errnoAgain || code == errnoWouldBlock) {
+    produce WriteWouldBlock(reactor: Reactor(kernel: next))
+  } else {
+    produce WriteFailed(
+      reactor: Reactor(kernel: next),
+      error: hostFailure(operation: "net.writeFrom", code: code),
+    )
+  }
+}
+
 /// Send `head` followed by `body` in one writev(2) without concatenating or
 /// copying either. `bytesWritten` counts across both; on partial progress the
-/// caller resumes with the unwritten suffix (for example via `write`).
+/// caller resumes with the unwritten suffix (for example via `writeFrom`).
 export function writePair(
   reactor: =Reactor,
   connection: Connection,

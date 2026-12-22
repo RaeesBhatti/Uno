@@ -501,6 +501,12 @@ export function bodyLength(of: Response): Int {
   return bytes.length(of: of.body)
 }
 
+/// Body of the GET representation, so a server can send it after the
+/// `formatHeadResponse` head without copying both into one buffer.
+export function body(of: Response): Bytes {
+  return of.body
+}
+
 function formatResponseHead(
   response: Response,
   connection: ConnectionPolicy,
