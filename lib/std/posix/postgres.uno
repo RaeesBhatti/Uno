@@ -6,15 +6,21 @@ import "uno:bytes"
 import { type Bytes } from "uno:bytes"
 import "uno:crypto" as crypto
 import { type CryptoError, CryptoError } from "uno:crypto"
+import "uno:identity" as identities
+import { type Identity, SameIdentity, DifferentIdentity } from "uno:identity"
 import "uno:int"
 import "uno:list"
 import "uno:postgres_wire" as wire
 import {
   type Parameter,
+  type Notification,
   type Field,
   type ErrorField,
   type BackendMessage,
   type TransactionStatus,
+  Idle,
+  InTransaction,
+  FailedTransaction,
   type WireError,
   AuthenticationRequest,
   AuthenticationOk,
@@ -42,6 +48,7 @@ import {
   DecodeFailed,
 } from "uno:postgres_wire"
 import "uno:string"
+import "posix:clock" as clock
 import "posix:socket" as tcp
 import {
   type =Socket,
@@ -58,6 +65,7 @@ import {
 import "posix:tls" as tls
 import {
   type =TlsStream,
+  type =ClientContext,
   type TlsError,
   ClientConnected,
   ClientConnectFailed,
@@ -66,6 +74,12 @@ import {
   TlsReadFailed,
   TlsWritten,
   TlsWriteFailed,
+  TlsReadData,
+  TlsReadTimedOut,
+  TlsReadEof,
+  TlsReadTimeoutFailed,
+  ClientContextConnectFailed,
+  ClientContextConnected,
 } from "posix:tls"
 import "posix:net" as net
 import {
@@ -73,6 +87,15 @@ import {
   type Event,
   type Connection,
   ConnectionReady,
+  Ready,
+  WaitTimedOut,
+  ReactorWaitFailed,
+  RegistrationClosed,
+  RegistrationCloseFailed,
+  ReadData,
+  ReadEnd,
+  ReadWouldBlock,
+  ReadFailed,
   Readable,
   Writable,
 } from "posix:net"
@@ -122,7 +145,52 @@ export type =Client = Client(
   private link: =Link,
   private buffer: Bytes,
   private transactionStatus: TransactionStatus,
+  private pendingNotifications: NotificationQueue,
+  /// The pool that opened this session, if any.
+  private pool: Option<Identity>,
 )
+
+export type =ClientStatusStep = ClientStatus(
+  client: =Client,
+  status: TransactionStatus,
+)
+
+export function inspectTransactionStatus(client: =Client): =ClientStatusStep {
+  let Client(
+    link: =link, buffer: buffer, transactionStatus: status,
+    pendingNotifications: pending, pool: pool,
+  ) = client
+  return ClientStatus(
+    client: Client(
+      link: link, buffer: buffer, transactionStatus: status,
+      pendingNotifications: pending, pool: pool,
+    ),
+    status: status,
+  )
+}
+
+export type =ClientNotificationsStep = ClientNotifications(
+  client: =Client,
+  notifications: List<Notification>,
+)
+
+/// Take the notifications that arrived during this client's commands, oldest
+/// first. A client that runs LISTEN must call this between commands: unread
+/// notifications above 64 MiB end the connection. Use a listener to wait for
+/// notifications instead.
+export function takeNotifications(client: =Client): =ClientNotificationsStep {
+  let Client(
+    link: =link, buffer: buffer, transactionStatus: status,
+    pendingNotifications: pending, pool: pool,
+  ) = client
+  return ClientNotifications(
+    client: Client(
+      link: link, buffer: buffer, transactionStatus: status,
+      pendingNotifications: noNotifications, pool: pool,
+    ),
+    notifications: queuedNotifications(queue: pending),
+  )
+}
 
 /// Every recoverable query outcome returns the linear client. A transport or
 /// protocol failure closes it and therefore cannot masquerade as reusable.
@@ -145,6 +213,475 @@ export type =DeallocateStep =
   | DeallocateInvalid(client: =Client, error: PostgresError)
   | DeallocateConnectionLost(error: PostgresError)
 
+export type =TransactionStep =
+  | TransactionSucceeded(client: =Client, status: TransactionStatus)
+  /// `commit` ended a transaction that an earlier error had aborted. The server
+  /// rolled it back without reporting an error; nothing was committed.
+  | TransactionRolledBack(client: =Client, status: TransactionStatus)
+  | TransactionRejected(client: =Client, fields: List<ErrorField>)
+  | TransactionInvalid(client: =Client, error: PostgresError)
+  | TransactionConnectionLost(error: PostgresError)
+
+function transaction(client: =Client, sql: String): =TransactionStep {
+  return match query(client: client, sql: sql, parameters: []) {
+    QuerySucceeded(=next, result) => TransactionSucceeded(
+      client: next,
+      status: result.transactionStatus,
+    ),
+    QueryRejected(=next, fields) => TransactionRejected(client: next, fields: fields),
+    QueryInvalid(=next, error) => TransactionInvalid(client: next, error: error),
+    QueryConnectionLost(error) => TransactionConnectionLost(error: error),
+  }
+}
+
+export function begin(client: =Client): =TransactionStep {
+  return transaction(client: client, sql: "BEGIN")
+}
+
+export function commit(client: =Client): =TransactionStep {
+  return match query(client: client, sql: "COMMIT", parameters: []) {
+    QuerySucceeded(=next, result) => if (result.commandTag == "COMMIT") {
+      produce TransactionSucceeded(client: next, status: result.transactionStatus)
+    } else {
+      produce TransactionRolledBack(client: next, status: result.transactionStatus)
+    },
+    QueryRejected(=next, fields) => TransactionRejected(client: next, fields: fields),
+    QueryInvalid(=next, error) => TransactionInvalid(client: next, error: error),
+    QueryConnectionLost(error) => TransactionConnectionLost(error: error),
+  }
+}
+
+export function rollback(client: =Client): =TransactionStep {
+  return transaction(client: client, sql: "ROLLBACK")
+}
+
+type =IdleClients =
+  | NoIdleClients
+  | IdleClient(client: =Client, rest: =IdleClients)
+
+type =PoolTransport =
+  | PoolPlain
+  | PoolEncrypted(context: =ClientContext)
+
+/// `count` is always the idle clients plus the leases not yet returned.
+export type =ConnectionPool = ConnectionPool(
+  private identity: Identity,
+  private configuration: Config,
+  private transport: =PoolTransport,
+  private maximum: Int,
+  private count: Int,
+  private idle: =IdleClients,
+)
+
+/// One occupied pool slot. Being linear, it must go back to its pool through
+/// `release` or `releaseLost`, so a lost connection cannot leak the slot.
+export type =PoolLease = PoolLease(private pool: Identity)
+
+export type =PoolAcquireStep =
+  | PoolAcquired(pool: =ConnectionPool, lease: =PoolLease, client: =Client)
+  | PoolExhausted(pool: =ConnectionPool)
+  | PoolAcquireFailed(pool: =ConnectionPool, error: PostgresError)
+
+export type =PoolReleaseStep =
+  | PoolReleased(pool: =ConnectionPool)
+  | PoolDiscarded(pool: =ConnectionPool, error: PostgresError)
+
+type =PoolTransportStep =
+  | PoolTransportConnected(transport: =PoolTransport, client: =Client)
+  | PoolTransportFailed(transport: =PoolTransport, error: PostgresError)
+
+async function connectPoolTransport(
+  configuration: Config,
+  transport: =PoolTransport,
+): AsyncResult<=PoolTransportStep, PostgresError> {
+  return match transport {
+    PoolPlain => match await connect(configuration: configuration) {
+      Ok(=client) => Ok(PoolTransportConnected(
+        transport: PoolPlain, client: client,
+      )),
+      Err(error) => Ok(PoolTransportFailed(transport: PoolPlain, error: error)),
+    },
+    PoolEncrypted(=context) => await connectPoolEncrypted(
+      configuration: configuration, context: context,
+    ),
+  }
+}
+
+async function connectPoolEncrypted(
+  configuration: Config,
+  context: =ClientContext,
+): AsyncResult<=PoolTransportStep, PostgresError> {
+  let Config(
+    host: host, port: port, user: user, password: password,
+    database: database, timeoutMilliseconds: timeoutMilliseconds,
+  ) = configuration
+  return match tcp.connect(
+    host: host, port: port, timeoutMilliseconds: timeoutMilliseconds,
+  ) {
+    Err(error) => Ok(PoolTransportFailed(
+      transport: PoolEncrypted(context: context), error: Transport(error: error),
+    )),
+    Ok(=socket) => match tcp.write(
+      socket: socket, contents: wire.sslRequest(),
+    ) {
+      SocketWriteFailed(error) => Ok(PoolTransportFailed(
+        transport: PoolEncrypted(context: context), error: Transport(error: error),
+      )),
+      SocketWritten(=requested) => match tcp.read(
+        socket: requested, maximumBytes: 1,
+      ) {
+        SocketReadFailed(error) => Ok(PoolTransportFailed(
+          transport: PoolEncrypted(context: context), error: Transport(error: error),
+        )),
+        SocketEnd(=ended) => {
+          let _ = tcp.close(socket: ended)
+          produce Ok(PoolTransportFailed(
+            transport: PoolEncrypted(context: context), error: ConnectionClosed,
+          ))
+        },
+        SocketData(=answered, reply) => match bytes.toIntList(of: reply) {
+          [83] => {
+            let SocketDetached(reactor: =reactor, handle: handle) = tcp.detach(
+              socket: answered,
+            )
+            produce match tls.connectClientWithContext(
+              context: context,
+              reactor: reactor,
+              connection: tcp.connection(handle: handle),
+              serverName: host,
+              timeoutMilliseconds: timeoutMilliseconds,
+            ) {
+              ClientContextConnectFailed(=nextContext, =remaining, error) => {
+                let _ = net.close(reactor: remaining)
+                produce Ok(PoolTransportFailed(
+                  transport: PoolEncrypted(context: nextContext),
+                  error: Tls(error: error),
+                ))
+              },
+              ClientContextConnected(=nextContext, =stream) => match await startSession(
+                link: Encrypted(
+                  stream: stream, timeoutMilliseconds: timeoutMilliseconds,
+                ),
+                user: user, password: password, database: database,
+              ) {
+                Ok(=client) => Ok(PoolTransportConnected(
+                  transport: PoolEncrypted(context: nextContext), client: client,
+                )),
+                Err(error) => Ok(PoolTransportFailed(
+                  transport: PoolEncrypted(context: nextContext), error: error,
+                )),
+              },
+            }
+          },
+          [78] => {
+            let _ = tcp.close(socket: answered)
+            produce Ok(PoolTransportFailed(
+              transport: PoolEncrypted(context: context), error: TlsRefused,
+            ))
+          },
+          _ => {
+            let _ = tcp.close(socket: answered)
+            produce Ok(PoolTransportFailed(
+              transport: PoolEncrypted(context: context),
+              error: Protocol(message: "unexpected PostgreSQL SSLRequest response"),
+            ))
+          },
+        },
+      },
+    },
+  }
+}
+
+export function openPool(
+  configuration: Config,
+  maxConnections: Int,
+): Result<=ConnectionPool, ConfigError> {
+  if (maxConnections < 1 || maxConnections > 32) {
+    return Err(ConfigError(message: "PostgreSQL pool size must be 1..32"))
+  }
+  return Ok(ConnectionPool(
+    identity: identities.fresh(),
+    configuration: configuration,
+    transport: PoolPlain,
+    maximum: maxConnections,
+    count: 0,
+    idle: NoIdleClients,
+  ))
+}
+
+export function openPoolTls(
+  configuration: Config,
+  tlsConfiguration: TlsConfig,
+  maxConnections: Int,
+): Result<=ConnectionPool, PostgresError> {
+  if (maxConnections < 1 || maxConnections > 32) {
+    return Err(Protocol(message: "PostgreSQL pool size must be 1..32"))
+  }
+  let TlsConfig(caBundlePath: path) = tlsConfiguration
+  return match tls.openClientContextForAnyServer(caBundlePath: path) {
+    Err(error) => Err(Tls(error: error)),
+    Ok(=context) => Ok(ConnectionPool(
+      identity: identities.fresh(),
+      configuration: configuration,
+      transport: PoolEncrypted(context: context),
+      maximum: maxConnections,
+      count: 0,
+      idle: NoIdleClients,
+    )),
+  }
+}
+
+export async function acquire(pool: =ConnectionPool): AsyncResult<=PoolAcquireStep, PostgresError> {
+  let ConnectionPool(
+    identity: identity,
+    configuration: configuration,
+    transport: =transport,
+    maximum: maximum,
+    count: count,
+    idle: =idle,
+  ) = pool
+  return match idle {
+    IdleClient(=client, =rest) => Ok(PoolAcquired(
+      pool: ConnectionPool(
+        identity: identity,
+        configuration: configuration,
+        transport: transport,
+        maximum: maximum,
+        count: count,
+        idle: rest,
+      ),
+      lease: PoolLease(pool: identity),
+      client: client,
+    )),
+    NoIdleClients => if (count >= maximum) {
+      produce Ok(PoolExhausted(pool: ConnectionPool(
+        identity: identity,
+        configuration: configuration,
+        transport: transport,
+        maximum: maximum,
+        count: count,
+        idle: NoIdleClients,
+      )))
+    } else {
+      let =opened = await connectPoolTransport(
+        configuration: configuration, transport: transport,
+      )
+      produce match opened {
+        Ok(PoolTransportConnected(=nextTransport, =client)) => Ok(PoolAcquired(
+          pool: ConnectionPool(
+            identity: identity,
+            configuration: configuration,
+            transport: nextTransport,
+            maximum: maximum,
+            count: poolIncrement(count: count),
+            idle: NoIdleClients,
+          ),
+          lease: PoolLease(pool: identity),
+          client: pooledClient(client: client, pool: identity),
+        )),
+        Ok(PoolTransportFailed(=nextTransport, error)) => Ok(PoolAcquireFailed(
+          pool: ConnectionPool(
+            identity: identity,
+            configuration: configuration,
+            transport: nextTransport,
+            maximum: maximum,
+            count: count,
+            idle: NoIdleClients,
+          ),
+          error: error,
+        )),
+        Err(_) => panic("PostgreSQL pool connection lost its TLS context"),
+      }
+    },
+  }
+}
+
+function pooledClient(client: =Client, pool: Identity): =Client {
+  let Client(
+    link: =link, buffer: buffer, transactionStatus: status,
+    pendingNotifications: pending, pool: _,
+  ) = client
+  return Client(
+    link: link, buffer: buffer, transactionStatus: status,
+    pendingNotifications: pending, pool: Some(pool),
+  )
+}
+
+/// Return a live client and its lease. An open transaction is rolled back and
+/// unread notifications are dropped before the client is reused; a client that
+/// cannot be reused is closed (`PoolDiscarded`) and its slot freed. Panics when
+/// the lease or the client belongs to another pool.
+export function release(
+  pool: =ConnectionPool,
+  lease: =PoolLease,
+  client: =Client,
+): =PoolReleaseStep {
+  let ConnectionPool(
+    identity: identity,
+    configuration: configuration,
+    transport: =transport,
+    maximum: maximum,
+    count: count,
+    idle: =idle,
+  ) = pool
+  let PoolLease(pool: leasedFrom) = lease
+  requirePool(expected: identity, found: Some(leasedFrom), subject: "lease")
+  let Client(
+    link: =link, buffer: buffer, transactionStatus: status,
+    pendingNotifications: _, pool: openedBy,
+  ) = client
+  requirePool(expected: identity, found: openedBy, subject: "client")
+  return match reusableClient(client: Client(
+    link: link, buffer: buffer, transactionStatus: status,
+    pendingNotifications: noNotifications, pool: openedBy,
+  )) {
+    Ok(=ready) => PoolReleased(pool: ConnectionPool(
+      identity: identity,
+      configuration: configuration,
+      transport: transport,
+      maximum: maximum,
+      count: count,
+      idle: IdleClient(client: ready, rest: idle),
+    )),
+    Err(error) => PoolDiscarded(
+      pool: ConnectionPool(
+        identity: identity,
+        configuration: configuration,
+        transport: transport,
+        maximum: maximum,
+        count: poolDecrement(count: count),
+        idle: idle,
+      ),
+      error: error,
+    ),
+  }
+}
+
+/// Free the slot of a client that no longer exists, because an operation
+/// reported its connection lost or the caller closed it. Panics when the lease
+/// belongs to another pool.
+export function releaseLost(pool: =ConnectionPool, lease: =PoolLease): =ConnectionPool {
+  let ConnectionPool(
+    identity: identity,
+    configuration: configuration,
+    transport: =transport,
+    maximum: maximum,
+    count: count,
+    idle: =idle,
+  ) = pool
+  let PoolLease(pool: leasedFrom) = lease
+  requirePool(expected: identity, found: Some(leasedFrom), subject: "lease")
+  return ConnectionPool(
+    identity: identity,
+    configuration: configuration,
+    transport: transport,
+    maximum: maximum,
+    count: poolDecrement(count: count),
+    idle: idle,
+  )
+}
+
+function requirePool(expected: Identity, found: Option<Identity>, subject: String): void {
+  return match found {
+    None => panic("PostgreSQL pool cannot take back a " + subject + " it did not issue"),
+    Some(owner) => match identities.compare(left: expected, right: owner) {
+      SameIdentity => void,
+      DifferentIdentity => panic("PostgreSQL pool cannot take back a " + subject + " from another pool"),
+    },
+  }
+}
+
+/// Prove the session still answers and is outside any transaction, or close it.
+function reusableClient(client: =Client): Result<=Client, PostgresError> {
+  let ClientStatus(=current, status) = inspectTransactionStatus(client: client)
+  return match query(
+    client: current,
+    sql: match status {
+      Idle => "SELECT 1",
+      _ => "ROLLBACK",
+    },
+    parameters: [],
+  ) {
+    QuerySucceeded(=ready, result) => match result.transactionStatus {
+      Idle => Ok(ready),
+      _ => {
+        let _ = close(client: ready)
+        produce Err(Protocol(message: "PostgreSQL pool session remained in a transaction"))
+      },
+    },
+    QueryRejected(=failed, fields) => {
+      let _ = close(client: failed)
+      produce Err(Server(fields: fields))
+    },
+    QueryInvalid(=failed, error) => {
+      let _ = close(client: failed)
+      produce Err(error)
+    },
+    QueryConnectionLost(error) => Err(error),
+  }
+}
+
+/// Close every idle client. Return outstanding leases first: only their pool
+/// can consume them.
+export function closePool(pool: =ConnectionPool): Result<ClientClosed, PostgresError> {
+  let ConnectionPool(
+    identity: _,
+    configuration: _,
+    transport: =transport,
+    maximum: _,
+    count: _,
+    idle: =idle,
+  ) = pool
+  let result = closePoolIdle(clients: idle, firstError: None)
+  match transport {
+    PoolPlain => void,
+    PoolEncrypted(=context) => {
+      let _ = tls.closeClientContext(context: context)
+      produce void
+    },
+  }
+  return result
+}
+
+function closePoolIdle(
+  clients: =IdleClients,
+  firstError: Option<PostgresError>,
+): Result<ClientClosed, PostgresError> {
+  return match clients {
+    NoIdleClients => match firstError {
+      None => Ok(ClientClosed),
+      Some(error) => Err(error),
+    },
+    IdleClient(=client, =rest) => {
+      let outcome = close(client: client)
+      produce closePoolIdle(clients: rest, firstError: match outcome {
+        Ok(_) => firstError,
+        Err(error) => match firstError {
+          None => Some(error),
+          Some(existing) => Some(existing),
+        },
+      })
+    },
+  }
+}
+
+function poolIncrement(count: Int): Int {
+  return match count + 1 {
+    Ok(value) => value,
+    Err(_) => panic("PostgreSQL pool count overflow"),
+  }
+}
+
+function poolDecrement(count: Int): Int {
+  if (count < 1) {
+    return panic("PostgreSQL pool count underflow")
+  }
+  return match count - 1 {
+    Ok(value) => value,
+    Err(_) => panic("PostgreSQL pool count underflow"),
+  }
+}
+
 export type ClientClosed = | ClientClosed
 
 /// Protocol state separated from the reactor. The constructor stays private;
@@ -154,7 +691,734 @@ type SharedSession = SharedSession(
   socket: SocketHandle,
   buffer: Bytes,
   transactionStatus: TransactionStatus,
+  pendingNotifications: NotificationQueue,
 )
+
+/// Notifications that arrived during a command and are not yet handed to the
+/// application. `newest` is in reverse order of arrival.
+type NotificationQueue = NotificationQueue(
+  oldest: List<QueuedNotification>,
+  newest: List<QueuedNotification>,
+  size: Int,
+)
+
+type QueuedNotification = QueuedNotification(notification: Notification, size: Int)
+
+type DequeuedNotification = DequeuedNotification(
+  notification: Notification,
+  rest: NotificationQueue,
+)
+
+/// What a session outside any command has already received.
+type ReceivedStep =
+  | ReceivedNotification(
+    notification: Notification,
+    buffer: Bytes,
+    pendingNotifications: NotificationQueue,
+  )
+  /// No notification is queued and `buffer` holds no complete message.
+  | ReceivedNothing(buffer: Bytes)
+  | ReceivedFailure(error: PostgresError)
+
+let noNotifications: NotificationQueue = NotificationQueue(oldest: [], newest: [], size: 0)
+
+function dequeueNotification(queue: NotificationQueue): Option<DequeuedNotification> {
+  let NotificationQueue(oldest: oldest, newest: newest, size: size) = queue
+  return match oldest {
+    [first, ...rest] => Some(DequeuedNotification(
+      notification: first.notification,
+      rest: NotificationQueue(
+        oldest: rest,
+        newest: newest,
+        size: match size - first.size {
+          Ok(value) => value,
+          Err(_) => panic("PostgreSQL notification queue size underflow"),
+        },
+      ),
+    )),
+    [] => match newest {
+      [] => None,
+      _ => dequeueNotification(queue: NotificationQueue(
+        oldest: list.reverse(of: newest), newest: [], size: size,
+      )),
+    },
+  }
+}
+
+function queuedNotifications(queue: NotificationQueue): List<Notification> {
+  return list.reverse(of: collectNotifications(queue: queue, newest: []))
+}
+
+function collectNotifications(
+  queue: NotificationQueue,
+  newest: List<Notification>,
+): List<Notification> {
+  return match dequeueNotification(queue: queue) {
+    None => newest,
+    Some(DequeuedNotification(notification, rest)) => collectNotifications(
+      queue: rest,
+      newest: list.prepend(item: notification, onto: newest),
+    ),
+  }
+}
+
+/// Queue a notification that arrived in the middle of a command. Any other
+/// message is an error described by `unexpected`.
+function queueNotification(
+  message: BackendMessage,
+  pending: NotificationQueue,
+  unexpected: String,
+): Result<NotificationQueue, PostgresError> {
+  return match message {
+    UnknownMessage(tag, body) => if (tag == notificationTag) {
+      let length = bytes.length(of: body)
+      let size = match pending.size + length {
+        Ok(value) => value,
+        Err(_) => panic("PostgreSQL notification queue size overflow"),
+      }
+      produce if (size > maximumBufferedBytes) {
+        produce Err(Protocol(message: "unread PostgreSQL notifications exceed 67108864 bytes"))
+      } else {
+        produce match wire.parseNotification(body: body) {
+          Err(error) => Err(Protocol(message: error.message)),
+          Ok(notification) => Ok(NotificationQueue(
+            oldest: pending.oldest,
+            newest: list.prepend(
+              item: QueuedNotification(notification: notification, size: length),
+              onto: pending.newest,
+            ),
+            size: size,
+          )),
+        }
+      }
+    } else {
+      produce Err(Protocol(message: unexpected))
+    },
+    _ => Err(Protocol(message: unexpected)),
+  }
+}
+
+/// The next notification a listening session already holds: first those queued
+/// during commands, then those in the unread buffer.
+function nextReceived(buffer: Bytes, pending: NotificationQueue): ReceivedStep {
+  return match dequeueNotification(queue: pending) {
+    Some(DequeuedNotification(notification, rest)) => ReceivedNotification(
+      notification: notification,
+      buffer: buffer,
+      pendingNotifications: rest,
+    ),
+    None => match wire.decode(buffer: buffer) {
+      NeedMore => ReceivedNothing(buffer: buffer),
+      DecodeFailed(error) => ReceivedFailure(error: Protocol(message: error.message)),
+      Decoded(message, rest) => match message {
+        NoticeResponse(_) | ParameterStatus(_, _) => nextReceived(
+          buffer: rest, pending: noNotifications,
+        ),
+        // For example an administrator ending the session (57P01).
+        ErrorResponse(fields) => ReceivedFailure(error: Server(fields: fields)),
+        _ => match queueNotification(
+          message: message,
+          pending: noNotifications,
+          unexpected: "unexpected PostgreSQL listener response",
+        ) {
+          Err(error) => ReceivedFailure(error: error),
+          Ok(queued) => nextReceived(buffer: rest, pending: queued),
+        },
+      },
+    },
+  }
+}
+
+/// A monotonic deadline bounds a whole operation, however many events or
+/// partial messages arrive before it completes.
+function deadlineAfter(milliseconds: Int): Result<Int, PostgresError> {
+  return match clock.monotonicMilliseconds(unused: 0) {
+    Err(error) => Err(Transport(error: error)),
+    Ok(now) => match now + milliseconds {
+      Ok(deadline) => Ok(deadline),
+      Err(_) => panic("PostgreSQL deadline overflow"),
+    },
+  }
+}
+
+/// Milliseconds until `deadline`, or 0 once it has passed.
+function millisecondsUntil(deadline: Int): Result<Int, PostgresError> {
+  return match clock.monotonicMilliseconds(unused: 0) {
+    Err(error) => Err(Transport(error: error)),
+    Ok(now) => if (now >= deadline) {
+      produce Ok(0)
+    } else {
+      produce match deadline - now {
+        Ok(left) => Ok(left),
+        Err(_) => panic("PostgreSQL deadline overflow"),
+      }
+    },
+  }
+}
+
+export type =Listener = Listener(
+  private session: SharedSession,
+  private timeoutMilliseconds: Int,
+)
+
+export type =ListenerOpenStep =
+  | ListenerOpened(reactor: =Reactor, listener: =Listener)
+  | ListenerOpenFailed(error: PostgresError)
+
+export type =ListenerCommandStep =
+  | ListenerCommandSucceeded(reactor: =Reactor, listener: =Listener)
+  | ListenerCommandRejected(reactor: =Reactor, listener: =Listener, fields: List<ErrorField>)
+  | ListenerCommandInvalid(reactor: =Reactor, listener: =Listener, error: PostgresError)
+  | ListenerCommandFailed(reactor: =Reactor, error: PostgresError)
+
+export type =ListenerPollStep =
+  | NotificationReceived(reactor: =Reactor, listener: =Listener, notification: Notification)
+  | ListenerPending(reactor: =Reactor, listener: =Listener)
+  | ListenerFailed(reactor: =Reactor, error: PostgresError)
+
+export type =ListenerDrainStep =
+  | ListenerDrained(listener: =Listener, notification: Notification)
+  | ListenerEmpty(listener: =Listener)
+  /// The session is unusable. The listener is returned because its connection
+  /// is still registered: release it with `closeListener`.
+  | ListenerDrainFailed(listener: =Listener, error: PostgresError)
+
+export type =ListenerCloseStep =
+  | ListenerClosed(reactor: =Reactor)
+  | ListenerCloseFailed(reactor: =Reactor, error: PostgresError)
+
+function channelName(channel: String): Result<String, PostgresError> {
+  let length = string.utf8ByteLength(of: channel)
+  if (length < 1 || length > 63) {
+    return Err(Protocol(message: "PostgreSQL channel must be 1..63 ASCII bytes"))
+  }
+  return if (validChannelCharacters(
+    characters: string.codePoints(of: channel),
+    first: true,
+  ) == 1) {
+    produce Ok(channel)
+  } else {
+    produce Err(Protocol(message: "PostgreSQL channel must match [a-zA-Z_][a-zA-Z0-9_]*"))
+  }
+}
+
+function validChannelCharacters(characters: List<Int>, first: Bool): Int {
+  return match characters {
+    [] => 1,
+    [character, ...rest] => if (
+      (character >= 65 && character <= 90)
+      || (character >= 97 && character <= 122)
+      || character == 95
+      || (!first && character >= 48 && character <= 57)
+    ) {
+      produce validChannelCharacters(characters: rest, first: false)
+    } else {
+      produce 0
+    },
+  }
+}
+
+export async function openListener(
+  reactor: =Reactor,
+  configuration: Config,
+): AsyncResult<=ListenerOpenStep, PostgresError> {
+  let Config(
+    host: _, port: _, user: _, password: _, database: _,
+    timeoutMilliseconds: timeoutMilliseconds,
+  ) = configuration
+  return match await openSharedPool(reactor: reactor, configuration: configuration) {
+    Err(error) => Err(error),
+    Ok(SharedPoolOpenFailed(error)) => Ok(ListenerOpenFailed(error: error)),
+    Ok(SharedPoolOpened(=ready, =pool)) => {
+      let SharedPool(idle: sessions, active: _) = pool
+      produce match sessions {
+        [session] => Ok(ListenerOpened(
+          reactor: ready,
+          listener: Listener(session: session, timeoutMilliseconds: timeoutMilliseconds),
+        )),
+        _ => panic("PostgreSQL listener requires exactly one session"),
+      }
+    },
+  }
+}
+
+/// Run LISTEN within the configured timeout, waiting on the caller's reactor.
+/// Events of other registrations are not reported while it waits; readiness is
+/// level-triggered, so the caller's next wait sees them again. Notifications
+/// that arrive meanwhile are kept: read them with `drainNotification`.
+export function listenChannel(
+  reactor: =Reactor,
+  listener: =Listener,
+  channel: String,
+): =ListenerCommandStep {
+  return channelCommand(
+    reactor: reactor, listener: listener, channel: channel, verb: "LISTEN ",
+  )
+}
+
+export function unlistenChannel(
+  reactor: =Reactor,
+  listener: =Listener,
+  channel: String,
+): =ListenerCommandStep {
+  return channelCommand(
+    reactor: reactor, listener: listener, channel: channel, verb: "UNLISTEN ",
+  )
+}
+
+function channelCommand(
+  reactor: =Reactor,
+  listener: =Listener,
+  channel: String,
+  verb: String,
+): =ListenerCommandStep {
+  let selected = channelName(channel: channel)
+  return match selected {
+    Err(error) => ListenerCommandInvalid(reactor: reactor, listener: listener, error: error),
+    Ok(name) => {
+      let Listener(session: session, timeoutMilliseconds: timeoutMilliseconds) = listener
+      produce match deadlineAfter(milliseconds: timeoutMilliseconds) {
+        Err(error) => ListenerCommandInvalid(
+          reactor: reactor,
+          listener: Listener(session: session, timeoutMilliseconds: timeoutMilliseconds),
+          error: error,
+        ),
+        Ok(deadline) => awaitListenerCommand(
+          step: startToPoll(step: startSharedQuery(
+            reactor: reactor,
+            pool: SharedPool(idle: [session], active: None),
+            sql: verb + "\"" + name + "\"",
+            parameters: [],
+          )),
+          connection: tcp.connection(handle: session.socket),
+          timeoutMilliseconds: timeoutMilliseconds,
+          deadline: deadline,
+        ),
+      }
+    },
+  }
+}
+
+function awaitListenerCommand(
+  step: =SharedQueryPollStep,
+  connection: Connection,
+  timeoutMilliseconds: Int,
+  deadline: Int,
+): =ListenerCommandStep {
+  return match step {
+    SharedQueryFailed(=reactor, =pool, error) => failListenerCommand(
+      reactor: reactor, pool: pool, error: error,
+    ),
+    SharedQueryPending(=reactor, =pool) => match millisecondsUntil(deadline: deadline) {
+      Err(error) => failListenerCommand(reactor: reactor, pool: pool, error: error),
+      Ok(0) => failListenerCommand(
+        reactor: reactor, pool: pool, error: listenerCommandTimedOut,
+      ),
+      Ok(left) => match net.waitTimeout(milliseconds: left) {
+        Err(_) => panic("PostgreSQL listener wait timeout invalid"),
+        Ok(timeout) => match net.wait(reactor: reactor, timeout: timeout) {
+          Ready(=next, event) => match eventFor(connection: connection, event: event) {
+            Err(error) => failListenerCommand(reactor: next, pool: pool, error: error),
+            Ok(own) => awaitListenerCommand(
+              step: pollSharedQuery(reactor: next, pool: pool, event: own),
+              connection: connection,
+              timeoutMilliseconds: timeoutMilliseconds,
+              deadline: deadline,
+            ),
+          },
+          WaitTimedOut(=next) => failListenerCommand(
+            reactor: next, pool: pool, error: listenerCommandTimedOut,
+          ),
+          ReactorWaitFailed(=next, error) => failListenerCommand(
+            reactor: next, pool: pool, error: Transport(error: error),
+          ),
+        },
+      },
+    },
+    SharedQuerySucceeded(=reactor, =pool, _) => recoverListener(
+      reactor: reactor, pool: pool, rejected: None,
+      timeoutMilliseconds: timeoutMilliseconds,
+    ),
+    SharedQueryRejected(=reactor, =pool, fields) => recoverListener(
+      reactor: reactor, pool: pool, rejected: Some(fields),
+      timeoutMilliseconds: timeoutMilliseconds,
+    ),
+  }
+}
+
+let listenerCommandTimedOut: PostgresError = Protocol(
+  message: "PostgreSQL listener command timed out",
+)
+
+/// While another registration on a shared reactor stays ready, every wait
+/// returns at once and nobody consumes that readiness. Pause for 1 ms, then try
+/// this connection directly, instead of spinning until it progresses.
+function eventFor(connection: Connection, event: Event): Result<Event, PostgresError> {
+  let own = match event {
+    ConnectionReady(ready, _, _, _) => ready == connection,
+    _ => false,
+  }
+  if (own) {
+    return Ok(event)
+  }
+  return match clock.sleepMilliseconds(milliseconds: 1) {
+    Err(error) => Err(Transport(error: error)),
+    Ok(_) => Ok(ConnectionReady(
+      connection: connection, readable: true, writable: true, closed: false,
+    )),
+  }
+}
+
+function failListenerCommand(
+  reactor: =Reactor,
+  pool: =SharedPool,
+  error: PostgresError,
+): =ListenerCommandStep {
+  return match closeSharedPool(reactor: reactor, pool: pool) {
+    SharedPoolClosed(=next) => ListenerCommandFailed(reactor: next, error: error),
+    SharedPoolCloseFailed(=next, _) => ListenerCommandFailed(reactor: next, error: error),
+  }
+}
+
+function recoverListener(
+  reactor: =Reactor,
+  pool: =SharedPool,
+  rejected: Option<List<ErrorField>>,
+  timeoutMilliseconds: Int,
+): =ListenerCommandStep {
+  let SharedPool(idle: sessions, active: _) = pool
+  return match sessions {
+    [session] => match rejected {
+      None => ListenerCommandSucceeded(
+        reactor: reactor, listener: Listener(
+          session: session, timeoutMilliseconds: timeoutMilliseconds,
+        ),
+      ),
+      Some(fields) => ListenerCommandRejected(
+        reactor: reactor, listener: Listener(
+          session: session, timeoutMilliseconds: timeoutMilliseconds,
+        ), fields: fields,
+      ),
+    },
+    _ => panic("PostgreSQL listener session lost"),
+  }
+}
+
+/// Advance the listener for one reactor event, returning at most one
+/// notification. The server can send several at once, and those already received
+/// raise no further event: after `NotificationReceived` or a listener command,
+/// call `drainNotification` until `ListenerEmpty` before waiting again.
+export function pollListener(
+  reactor: =Reactor,
+  listener: =Listener,
+  event: Event,
+): =ListenerPollStep {
+  let Listener(session: session, timeoutMilliseconds: timeoutMilliseconds) = listener
+  return match nextReceived(buffer: session.buffer, pending: session.pendingNotifications) {
+    ReceivedNotification(notification, buffer, pending) => NotificationReceived(
+      reactor: reactor,
+      listener: Listener(
+        session: receivedInto(session: session, buffer: buffer, pending: pending),
+        timeoutMilliseconds: timeoutMilliseconds,
+      ),
+      notification: notification,
+    ),
+    ReceivedFailure(error) => failListener(reactor: reactor, session: session, error: error),
+    ReceivedNothing(buffer) => {
+      let waiting = receivedInto(session: session, buffer: buffer, pending: noNotifications)
+      let ready = match event {
+        ConnectionReady(connection, readable, _, closed) => (
+          connection == tcp.connection(handle: session.socket) && (readable || closed)
+        ),
+        _ => false,
+      }
+      produce if (ready) {
+        produce readListener(
+          reactor: reactor, session: waiting, timeoutMilliseconds: timeoutMilliseconds,
+        )
+      } else {
+        produce ListenerPending(reactor: reactor, listener: Listener(
+          session: waiting, timeoutMilliseconds: timeoutMilliseconds,
+        ))
+      }
+    },
+  }
+}
+
+function receivedInto(
+  session: SharedSession,
+  buffer: Bytes,
+  pending: NotificationQueue,
+): SharedSession {
+  return SharedSession(
+    socket: session.socket,
+    buffer: buffer,
+    transactionStatus: session.transactionStatus,
+    pendingNotifications: pending,
+  )
+}
+
+/// Take the next notification this listener already received, without reading
+/// from its connection.
+export function drainNotification(listener: =Listener): =ListenerDrainStep {
+  let Listener(session: session, timeoutMilliseconds: timeoutMilliseconds) = listener
+  return match nextReceived(buffer: session.buffer, pending: session.pendingNotifications) {
+    ReceivedNotification(notification, buffer, pending) => ListenerDrained(
+      listener: Listener(
+        session: receivedInto(session: session, buffer: buffer, pending: pending),
+        timeoutMilliseconds: timeoutMilliseconds,
+      ),
+      notification: notification,
+    ),
+    ReceivedNothing(buffer) => ListenerEmpty(listener: Listener(
+      session: receivedInto(session: session, buffer: buffer, pending: noNotifications),
+      timeoutMilliseconds: timeoutMilliseconds,
+    )),
+    ReceivedFailure(error) => ListenerDrainFailed(
+      listener: Listener(session: session, timeoutMilliseconds: timeoutMilliseconds),
+      error: error,
+    ),
+  }
+}
+
+function readListener(
+  reactor: =Reactor,
+  session: SharedSession,
+  timeoutMilliseconds: Int,
+): =ListenerPollStep {
+  return match net.read(
+    reactor: reactor,
+    connection: tcp.connection(handle: session.socket),
+    maximumBytes: 65536,
+  ) {
+    ReadData(=next, chunk) => {
+      let combined = bytes.concat(left: session.buffer, right: chunk)
+      produce if (bytes.length(of: combined) > maximumBufferedBytes) {
+        produce failListener(
+          reactor: next,
+          session: session,
+          error: Protocol(message: "PostgreSQL notification buffer exceeds limit"),
+        )
+      } else {
+        produce pollListener(
+          reactor: next,
+          listener: Listener(
+            session: receivedInto(
+              session: session, buffer: combined, pending: session.pendingNotifications,
+            ),
+            timeoutMilliseconds: timeoutMilliseconds,
+          ),
+          event: ConnectionReady(
+            connection: tcp.connection(handle: session.socket),
+            readable: true, writable: false, closed: false,
+          ),
+        )
+      }
+    },
+    ReadWouldBlock(=next) => ListenerPending(
+      reactor: next, listener: Listener(
+        session: session, timeoutMilliseconds: timeoutMilliseconds,
+      ),
+    ),
+    ReadEnd(=next) => failListener(
+      reactor: next, session: session, error: ConnectionClosed,
+    ),
+    ReadFailed(=next, error) => failListener(
+      reactor: next, session: session, error: Transport(error: error),
+    ),
+  }
+}
+
+function failListener(
+  reactor: =Reactor,
+  session: SharedSession,
+  error: PostgresError,
+): =ListenerPollStep {
+  return match net.closeConnection(
+    reactor: reactor, connection: tcp.connection(handle: session.socket),
+  ) {
+    RegistrationClosed(=next) => ListenerFailed(reactor: next, error: error),
+    RegistrationCloseFailed(=next, _) => ListenerFailed(reactor: next, error: error),
+  }
+}
+
+export function closeListener(
+  reactor: =Reactor,
+  listener: =Listener,
+): =ListenerCloseStep {
+  let Listener(session: session, timeoutMilliseconds: _) = listener
+  return match net.closeConnection(
+    reactor: reactor, connection: tcp.connection(handle: session.socket),
+  ) {
+    RegistrationClosed(=next) => ListenerClosed(reactor: next),
+    RegistrationCloseFailed(=next, error) => ListenerCloseFailed(
+      reactor: next, error: Transport(error: error),
+    ),
+  }
+}
+
+export type =TlsListener = TlsListener(private client: =Client)
+
+export type =TlsListenerCommandStep =
+  | TlsListenerCommandSucceeded(listener: =TlsListener)
+  | TlsListenerCommandRejected(listener: =TlsListener, fields: List<ErrorField>)
+  | TlsListenerCommandInvalid(listener: =TlsListener, error: PostgresError)
+  | TlsListenerCommandFailed(error: PostgresError)
+
+export type =TlsNotificationStep =
+  | TlsNotificationReceived(listener: =TlsListener, notification: Notification)
+  | TlsNotificationPending(listener: =TlsListener)
+  /// The wait was not attempted; the listener is unaffected.
+  | TlsNotificationInvalid(listener: =TlsListener, error: PostgresError)
+  | TlsListenerFailed(error: PostgresError)
+
+export async function openListenerTls(
+  configuration: Config,
+  tlsConfiguration: TlsConfig,
+): AsyncResult<=TlsListener, PostgresError> {
+  return match await connectTls(
+    configuration: configuration, tlsConfiguration: tlsConfiguration,
+  ) {
+    Ok(=client) => Ok(TlsListener(client: client)),
+    Err(error) => Err(error),
+  }
+}
+
+export function listenChannelTls(
+  listener: =TlsListener,
+  channel: String,
+): =TlsListenerCommandStep {
+  return tlsChannelCommand(listener: listener, channel: channel, verb: "LISTEN ")
+}
+
+export function unlistenChannelTls(
+  listener: =TlsListener,
+  channel: String,
+): =TlsListenerCommandStep {
+  return tlsChannelCommand(listener: listener, channel: channel, verb: "UNLISTEN ")
+}
+
+function tlsChannelCommand(
+  listener: =TlsListener,
+  channel: String,
+  verb: String,
+): =TlsListenerCommandStep {
+  return match channelName(channel: channel) {
+    Err(error) => TlsListenerCommandInvalid(listener: listener, error: error),
+    Ok(name) => {
+      let TlsListener(=client) = listener
+      produce match query(
+        client: client, sql: verb + "\"" + name + "\"", parameters: [],
+      ) {
+        QuerySucceeded(=next, _) => TlsListenerCommandSucceeded(
+          listener: TlsListener(client: next),
+        ),
+        QueryRejected(=next, fields) => TlsListenerCommandRejected(
+          listener: TlsListener(client: next), fields: fields,
+        ),
+        QueryInvalid(=next, error) => TlsListenerCommandInvalid(
+          listener: TlsListener(client: next), error: error,
+        ),
+        QueryConnectionLost(error) => TlsListenerCommandFailed(error: error),
+      }
+    },
+  }
+}
+
+/// Return the next notification, waiting at most `timeoutMilliseconds`
+/// (1..86400000) in total. One already received is returned without waiting.
+export function waitNotification(
+  listener: =TlsListener,
+  timeoutMilliseconds: Int,
+): =TlsNotificationStep {
+  if (timeoutMilliseconds < 1 || timeoutMilliseconds > 86400000) {
+    return TlsNotificationInvalid(listener: listener, error: Protocol(
+      message: "PostgreSQL notification timeout must be between 1 and 86400000 milliseconds",
+    ))
+  }
+  return match deadlineAfter(milliseconds: timeoutMilliseconds) {
+    Err(error) => TlsNotificationInvalid(listener: listener, error: error),
+    Ok(deadline) => waitNotificationUntil(listener: listener, deadline: deadline),
+  }
+}
+
+function waitNotificationUntil(listener: =TlsListener, deadline: Int): =TlsNotificationStep {
+  let TlsListener(=client) = listener
+  let Client(
+    link: =link, buffer: buffer, transactionStatus: status,
+    pendingNotifications: pending, pool: pool,
+  ) = client
+  return match nextReceived(buffer: buffer, pending: pending) {
+    ReceivedNotification(notification, rest, remaining) => TlsNotificationReceived(
+      listener: TlsListener(client: Client(
+        link: link, buffer: rest, transactionStatus: status,
+        pendingNotifications: remaining, pool: pool,
+      )),
+      notification: notification,
+    ),
+    ReceivedFailure(error) => {
+      let _ = closeLink(link: link)
+      produce TlsListenerFailed(error: error)
+    },
+    ReceivedNothing(rest) => match link {
+      Plain(=socket) => {
+        let _ = tcp.close(socket: socket)
+        produce TlsListenerFailed(error: Protocol(message: "TLS listener was not encrypted"))
+      },
+      Encrypted(=stream, commandTimeout) => match millisecondsUntil(deadline: deadline) {
+        Err(error) => {
+          let _ = tls.close(stream: stream)
+          produce TlsListenerFailed(error: error)
+        },
+        Ok(0) => TlsNotificationPending(listener: TlsListener(client: Client(
+          link: Encrypted(stream: stream, timeoutMilliseconds: commandTimeout),
+          buffer: rest, transactionStatus: status,
+          pendingNotifications: noNotifications, pool: pool,
+        ))),
+        Ok(left) => match tls.readOrTimeout(stream: stream, timeoutMilliseconds: left) {
+          TlsReadData(=next, data) => {
+            let combined = bytes.concat(left: rest, right: data)
+            produce if (bytes.length(of: combined) > maximumBufferedBytes) {
+              let _ = tls.close(stream: next)
+              produce TlsListenerFailed(error: Protocol(
+                message: "PostgreSQL notification buffer exceeds limit",
+              ))
+            } else {
+              produce waitNotificationUntil(
+                listener: TlsListener(client: Client(
+                  link: Encrypted(stream: next, timeoutMilliseconds: commandTimeout),
+                  buffer: combined, transactionStatus: status,
+                  pendingNotifications: noNotifications, pool: pool,
+                )),
+                deadline: deadline,
+              )
+            }
+          },
+          TlsReadTimedOut(=next) => TlsNotificationPending(
+            listener: TlsListener(client: Client(
+              link: Encrypted(stream: next, timeoutMilliseconds: commandTimeout),
+              buffer: rest, transactionStatus: status,
+              pendingNotifications: noNotifications, pool: pool,
+            )),
+          ),
+          TlsReadEof(=next) => {
+            let _ = tls.close(stream: next)
+            produce TlsListenerFailed(error: ConnectionClosed)
+          },
+          TlsReadTimeoutFailed(=reactor, error) => {
+            let _ = net.close(reactor: reactor)
+            produce TlsListenerFailed(error: Tls(error: error))
+          },
+        },
+      },
+    },
+  }
+}
+
+export function closeTlsListener(listener: =TlsListener): Result<ClientClosed, PostgresError> {
+  let TlsListener(=client) = listener
+  return close(client: client)
+}
 
 type QueryPhase =
   | Sending(contents: Bytes, offset: Int)
@@ -266,6 +1530,7 @@ type ScramError = ScramError(message: String)
 let maximumBufferedBytes: Int = 67108864
 // CloseComplete ('3'), which uno:postgres_wire decodes as UnknownMessage.
 let closeCompleteTag: Int = 51
+let notificationTag: Int = 65
 
 export function config(
   host: String,
@@ -463,14 +1728,20 @@ async function connectShared(
 }
 
 function detachShared(client: =Client): =SharedPoolOpenStep {
-  let Client(link: =connected, buffer: buffer, transactionStatus: status) = client
+  let Client(
+    link: =connected, buffer: buffer, transactionStatus: status,
+    pendingNotifications: pending, pool: _,
+  ) = client
   return match connected {
     Plain(=socket) => {
       let SocketDetached(reactor: =reactor, handle: handle) = tcp.detach(socket: socket)
       produce SharedPoolOpened(
         reactor: reactor,
         pool: SharedPool(
-          idle: [SharedSession(socket: handle, buffer: buffer, transactionStatus: status)],
+          idle: [SharedSession(
+            socket: handle, buffer: buffer, transactionStatus: status,
+            pendingNotifications: pending,
+          )],
           active: None,
         ),
       )
@@ -557,12 +1828,17 @@ function runQuery(client: =Client, request: Result<Bytes, WireError>): =QuerySte
   return match request {
     Err(error) => QueryInvalid(client: client, error: Protocol(message: error.message)),
     Ok(contents) => {
-      let Client(link: =connected, buffer: buffer, transactionStatus: _) = client
+      let Client(
+        link: =connected, buffer: buffer, transactionStatus: _,
+        pendingNotifications: pending, pool: pool,
+      ) = client
       produce match send(link: connected, contents: contents) {
         SendFailed(error) => QueryConnectionLost(error: error),
         Sent(=afterWrite) => collectQuery(
           link: afterWrite,
           buffer: buffer,
+          pending: pending,
+          pool: pool,
           fields: [],
           rows: [],
           commandTag: "",
@@ -581,12 +1857,17 @@ function runCommand(
   return match request {
     Err(error) => CommandInvalid(client: client, error: Protocol(message: error.message)),
     Ok(contents) => {
-      let Client(link: =connected, buffer: buffer, transactionStatus: _) = client
+      let Client(
+        link: =connected, buffer: buffer, transactionStatus: _,
+        pendingNotifications: pending, pool: pool,
+      ) = client
       produce match send(link: connected, contents: contents) {
         SendFailed(error) => CommandConnectionLost(error: error),
         Sent(=afterWrite) => collectCommand(
           link: afterWrite,
           buffer: buffer,
+          pending: pending,
+          pool: pool,
           command: command,
           acknowledged: false,
           rejected: None,
@@ -601,6 +1882,8 @@ function runCommand(
 function collectCommand(
   link: =Link,
   buffer: Bytes,
+  pending: NotificationQueue,
+  pool: Option<Identity>,
   command: StatementCommand,
   acknowledged: Bool,
   rejected: Option<List<ErrorField>>,
@@ -611,6 +1894,8 @@ function collectCommand(
       NoticeResponse(_) | ParameterStatus(_, _) => collectCommand(
         link: next,
         buffer: rest,
+        pending: pending,
+        pool: pool,
         command: command,
         acknowledged: acknowledged,
         rejected: rejected,
@@ -618,18 +1903,26 @@ function collectCommand(
       ErrorResponse(fields) => collectCommand(
         link: next,
         buffer: rest,
+        pending: pending,
+        pool: pool,
         command: command,
         acknowledged: acknowledged,
         rejected: Some(fields),
       ),
       ReadyForQuery(status) => match rejected {
         Some(fields) => CommandRejected(
-          client: Client(link: next, buffer: rest, transactionStatus: status),
+          client: Client(
+            link: next, buffer: rest, transactionStatus: status,
+            pendingNotifications: pending, pool: pool,
+          ),
           fields: fields,
         ),
         None => if (acknowledged) {
           produce CommandSucceeded(
-            client: Client(link: next, buffer: rest, transactionStatus: status),
+            client: Client(
+              link: next, buffer: rest, transactionStatus: status,
+              pendingNotifications: pending, pool: pool,
+            ),
           )
         } else {
           let _ = closeLink(link: next)
@@ -642,15 +1935,32 @@ function collectCommand(
         produce collectCommand(
           link: next,
           buffer: rest,
+          pending: pending,
+          pool: pool,
           command: command,
           acknowledged: true,
           rejected: rejected,
         )
       } else {
-        let _ = closeLink(link: next)
-        produce CommandConnectionLost(error: Protocol(
-          message: "unexpected PostgreSQL prepared-statement response",
-        ))
+        produce match queueNotification(
+          message: message,
+          pending: pending,
+          unexpected: "unexpected PostgreSQL prepared-statement response",
+        ) {
+          Ok(queued) => collectCommand(
+            link: next,
+            buffer: rest,
+            pending: queued,
+            pool: pool,
+            command: command,
+            acknowledged: acknowledged,
+            rejected: rejected,
+          ),
+          Err(error) => {
+            let _ = closeLink(link: next)
+            produce CommandConnectionLost(error: error)
+          },
+        }
       },
     },
   }
@@ -1004,10 +2314,8 @@ function readSharedAvailable(
           reactor: next,
           idle: idle,
           operation: QueryOperation(
-            session: SharedSession(
-              socket: session.socket,
-              buffer: combined,
-              transactionStatus: session.transactionStatus,
+            session: receivedInto(
+              session: session, buffer: combined, pending: session.pendingNotifications,
             ),
             phase: Receiving,
             fields: fields,
@@ -1073,10 +2381,8 @@ function decodeSharedAvailable(
     Decoded(message, rest) => consumeSharedMessage(
       reactor: reactor,
       idle: idle,
-      session: SharedSession(
-        socket: session.socket,
-        buffer: rest,
-        transactionStatus: session.transactionStatus,
+      session: receivedInto(
+        session: session, buffer: rest, pending: session.pendingNotifications,
       ),
       fields: fields,
       rows: rows,
@@ -1138,6 +2444,7 @@ function consumeSharedMessage(
         socket: session.socket,
         buffer: session.buffer,
         transactionStatus: status,
+        pendingNotifications: session.pendingNotifications,
       )
       let =pool = SharedPool(
         idle: list.prepend(item: ready, onto: idle),
@@ -1179,12 +2486,27 @@ function consumeSharedMessage(
       session: session,
       error: Protocol(message: "unexpected PortalSuspended for unbounded execute"),
     ),
-    _ => closeSharedPoll(
-      reactor: reactor,
-      idle: idle,
-      session: session,
-      error: Protocol(message: "unexpected PostgreSQL query response"),
-    ),
+    _ => match queueNotification(
+      message: message,
+      pending: session.pendingNotifications,
+      unexpected: "unexpected PostgreSQL query response",
+    ) {
+      Ok(queued) => decodeSharedAvailable(
+        reactor: reactor,
+        idle: idle,
+        operation: receivingOperation(
+          session: receivedInto(session: session, buffer: session.buffer, pending: queued),
+          fields: fields, rows: rows,
+          commandTag: commandTag, rejected: rejected,
+        ),
+      ),
+      Err(error) => closeSharedPoll(
+        reactor: reactor,
+        idle: idle,
+        session: session,
+        error: error,
+      ),
+    },
   }
 }
 
@@ -1226,6 +2548,32 @@ function closeSharedPoll(
       error: Transport(error: closeError),
     ),
   }
+}
+
+export type =SharedNotificationsStep = SharedNotifications(
+  pool: =SharedPool,
+  notifications: List<Notification>,
+)
+
+/// `takeNotifications` for a shared pool. A query still in progress keeps its
+/// notifications until it completes.
+export function takeSharedNotifications(pool: =SharedPool): =SharedNotificationsStep {
+  let SharedPool(idle: idle, active: active) = pool
+  return SharedNotifications(
+    pool: SharedPool(
+      idle: list.map(over: idle, transform: (item) => receivedInto(
+        session: item, buffer: item.buffer, pending: noNotifications,
+      )),
+      active: active,
+    ),
+    notifications: list.reverse(of: list.fold(
+      over: idle,
+      from: [],
+      with: (accumulated, item) => collectNotifications(
+        queue: item.pendingNotifications, newest: accumulated,
+      ),
+    )),
+  )
 }
 
 /// Close every detached session while preserving the shared reactor for the
@@ -1279,7 +2627,10 @@ function closeSharedSessions(
 }
 
 export function close(client: =Client): Result<ClientClosed, PostgresError> {
-  let Client(link: =connected, buffer: _, transactionStatus: _) = client
+  let Client(
+    link: =connected, buffer: _, transactionStatus: _,
+    pendingNotifications: _, pool: _,
+  ) = client
   return match wire.terminate(unused: 0) {
     Err(error) => {
       let _ = closeLink(link: connected)
@@ -1642,6 +2993,8 @@ async function drainStartup(
         link: next,
         buffer: rest,
         transactionStatus: status,
+        pendingNotifications: noNotifications,
+        pool: None,
       )),
       ParameterStatus(_, _) => await drainStartup(link: next, buffer: rest),
       BackendKeyData(_, _) => await drainStartup(link: next, buffer: rest),
@@ -1661,6 +3014,8 @@ async function drainStartup(
 function collectQuery(
   link: =Link,
   buffer: Bytes,
+  pending: NotificationQueue,
+  pool: Option<Identity>,
   fields: List<Field>,
   rows: List<Row>,
   commandTag: String,
@@ -1672,6 +3027,8 @@ function collectQuery(
       RowDescription(nextFields) => collectQuery(
         link: next,
         buffer: rest,
+        pending: pending,
+        pool: pool,
         fields: nextFields,
         rows: rows,
         commandTag: commandTag,
@@ -1680,6 +3037,8 @@ function collectQuery(
       DataRow(cells) => collectQuery(
         link: next,
         buffer: rest,
+        pending: pending,
+        pool: pool,
         fields: fields,
         rows: list.prepend(item: Row(cells: cells), onto: rows),
         commandTag: commandTag,
@@ -1688,6 +3047,8 @@ function collectQuery(
       CommandComplete(tag) => collectQuery(
         link: next,
         buffer: rest,
+        pending: pending,
+        pool: pool,
         fields: fields,
         rows: rows,
         commandTag: tag,
@@ -1696,13 +3057,18 @@ function collectQuery(
       ErrorResponse(errorFields) => collectQuery(
         link: next,
         buffer: rest,
+        pending: pending,
+        pool: pool,
         fields: fields,
         rows: rows,
         commandTag: commandTag,
         rejected: Some(errorFields),
       ),
       ReadyForQuery(status) => {
-        let =client = Client(link: next, buffer: rest, transactionStatus: status)
+        let =client = Client(
+          link: next, buffer: rest, transactionStatus: status,
+          pendingNotifications: pending, pool: pool,
+        )
         produce match rejected {
           Some(errorFields) => QueryRejected(client: client, fields: errorFields),
           None => QuerySucceeded(
@@ -1716,33 +3082,14 @@ function collectQuery(
           ),
         }
       },
-      ParseComplete => collectQuery(
+      // The server may report a changed parameter at any time, for example
+      // after SET or a configuration reload.
+      ParseComplete | BindComplete | NoData | EmptyQueryResponse | NoticeResponse(_)
+        | ParameterStatus(_, _) => collectQuery(
         link: next,
         buffer: rest,
-        fields: fields,
-        rows: rows,
-        commandTag: commandTag,
-        rejected: rejected,
-      ),
-      BindComplete => collectQuery(
-        link: next,
-        buffer: rest,
-        fields: fields,
-        rows: rows,
-        commandTag: commandTag,
-        rejected: rejected,
-      ),
-      NoData => collectQuery(
-        link: next,
-        buffer: rest,
-        fields: fields,
-        rows: rows,
-        commandTag: commandTag,
-        rejected: rejected,
-      ),
-      EmptyQueryResponse => collectQuery(
-        link: next,
-        buffer: rest,
+        pending: pending,
+        pool: pool,
         fields: fields,
         rows: rows,
         commandTag: commandTag,
@@ -1754,21 +3101,25 @@ function collectQuery(
           message: "unexpected PortalSuspended for unbounded execute",
         ))
       },
-      // The server may report a changed parameter at any time, for example
-      // after SET or a configuration reload.
-      NoticeResponse(_) | ParameterStatus(_, _) => collectQuery(
-        link: next,
-        buffer: rest,
-        fields: fields,
-        rows: rows,
-        commandTag: commandTag,
-        rejected: rejected,
-      ),
-      _ => {
-      let _ = closeLink(link: next)
-        produce QueryConnectionLost(error: Protocol(
-          message: "unexpected PostgreSQL query response",
-        ))
+      _ => match queueNotification(
+        message: message,
+        pending: pending,
+        unexpected: "unexpected PostgreSQL query response",
+      ) {
+        Ok(queued) => collectQuery(
+          link: next,
+          buffer: rest,
+          pending: queued,
+          pool: pool,
+          fields: fields,
+          rows: rows,
+          commandTag: commandTag,
+          rejected: rejected,
+        ),
+        Err(error) => {
+          let _ = closeLink(link: next)
+          produce QueryConnectionLost(error: error)
+        },
       },
     },
   }

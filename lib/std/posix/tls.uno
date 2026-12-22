@@ -451,6 +451,16 @@ export type =ReadStep =
   /// is returned to its owner.
   | TlsReadFailed(reactor: =Reactor, error: TlsError)
 
+export type =ReadTimeoutStep =
+  | TlsReadData(stream: =TlsStream, data: Bytes)
+  /// The deadline passed while waiting for input: every record produced so far
+  /// was sent and no plaintext was withheld, so the stream stays usable.
+  | TlsReadTimedOut(stream: =TlsStream)
+  | TlsReadEof(stream: =TlsStream)
+  /// TLS resources and the connection registration are gone. This includes a
+  /// deadline that passed while sending, which may have cut a record short.
+  | TlsReadTimeoutFailed(reactor: =Reactor, error: TlsError)
+
 export type =WriteStep =
   | TlsWritten(stream: =TlsStream)
   | TlsWriteFailed(reactor: =Reactor, error: TlsError)
@@ -539,9 +549,27 @@ type =DriveStep =
   /// The session must not be used again; the caller releases it.
   | DriveFailed(stream: =TlsStream, error: TlsError)
 
+/// One SSL_* attempt with all of its output sent.
+type =AdvanceStep =
+  | Advanced(stream: =TlsStream, outcome: Outcome)
+  /// The operation needs ciphertext from the peer before it can continue.
+  | InputNeeded(stream: =TlsStream)
+  /// The session must not be used again; the caller releases it.
+  | AdvanceFailed(stream: =TlsStream, error: TlsError)
+
+type =FeedStep =
+  | Fed(stream: =TlsStream)
+  /// Nothing was read, so the session is unchanged.
+  | FeedTimedOut(stream: =TlsStream)
+  /// The session must not be used again; the caller releases it.
+  | FeedFailed(stream: =TlsStream, error: TlsError)
+
 type =WireReadStep =
   | WireData(reactor: =Reactor, bytes: Bytes)
   | WireEnd(reactor: =Reactor)
+  /// The operation's own deadline passed. A connection the kernel timed out
+  /// (ETIMEDOUT) is WireReadFailed.
+  | WireReadTimedOut(reactor: =Reactor)
   | WireReadFailed(reactor: =Reactor, error: SystemError)
 
 type =WireWriteStep =
@@ -1556,7 +1584,10 @@ function wireRead(
   budget: Budget,
 ): =WireReadStep {
   return match remaining(budget: budget) {
-    Err(error) => WireReadFailed(reactor: reactor, error: error),
+    Err(error) => match error.kind {
+      TimedOut => WireReadTimedOut(reactor: reactor),
+      _ => WireReadFailed(reactor: reactor, error: error),
+    },
     Ok(timeout) => match net.read(
       reactor: reactor,
       connection: connection,
@@ -1571,10 +1602,7 @@ function wireRead(
           connection: connection,
           budget: budget,
         ),
-        WaitTimedOut(=afterWait) => WireReadFailed(
-          reactor: afterWait,
-          error: timeoutError(operation: budget.operation),
-        ),
+        WaitTimedOut(=afterWait) => WireReadTimedOut(reactor: afterWait),
         ReactorWaitFailed(=afterWait, error) => WireReadFailed(
           reactor: afterWait,
           error: error,
@@ -1738,14 +1766,17 @@ function flush(stream: =TlsStream, budget: Budget): =DriveStep {
 }
 
 /// Feed one ciphertext read into the input BIO.
-function feed(stream: =TlsStream, action: Action, budget: Budget): =DriveStep {
+function feed(stream: =TlsStream, action: Action, budget: Budget): =FeedStep {
   let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
   return match wireRead(reactor: reactor, connection: connection, budget: budget) {
-    WireReadFailed(=next, error) => DriveFailed(
+    WireReadTimedOut(=next) => FeedTimedOut(
+      stream: TlsStream(engine: engine, reactor: next, connection: connection),
+    ),
+    WireReadFailed(=next, error) => FeedFailed(
       stream: TlsStream(engine: engine, reactor: next, connection: connection),
       error: TlsTransportFailed(error: error),
     ),
-    WireEnd(=next) => DriveFailed(
+    WireEnd(=next) => FeedFailed(
       stream: TlsStream(engine: engine, reactor: next, connection: connection),
       error: match action {
         Handshake(_) => TlsHandshakeFailed(
@@ -1759,8 +1790,8 @@ function feed(stream: =TlsStream, action: Action, budget: Budget): =DriveStep {
     WireData(=next, ciphertext) => {
       let =resumed = TlsStream(engine: engine, reactor: next, connection: connection)
       produce match bufferInput(engine: engine, ciphertext: ciphertext) {
-        Err(error) => DriveFailed(stream: resumed, error: error),
-        Ok(_) => drive(stream: resumed, action: action, budget: budget),
+        Err(error) => FeedFailed(stream: resumed, error: error),
+        Ok(_) => Fed(stream: resumed),
       }
     },
   }
@@ -1874,15 +1905,26 @@ function succeeded(action: Action, attempt: Attempt): Option<Outcome> {
 function drive(stream: =TlsStream, action: Action, budget: Budget): =DriveStep {
   return match remaining(budget: budget) {
     Err(error) => DriveFailed(stream: stream, error: TlsTransportFailed(error: error)),
-    Ok(_) => driveOnce(stream: stream, action: action, budget: budget),
+    Ok(_) => match advance(stream: stream, action: action, budget: budget) {
+      Advanced(=next, outcome) => Driven(stream: next, outcome: outcome),
+      AdvanceFailed(=failed, error) => DriveFailed(stream: failed, error: error),
+      InputNeeded(=waiting) => match feed(stream: waiting, action: action, budget: budget) {
+        Fed(=next) => drive(stream: next, action: action, budget: budget),
+        FeedTimedOut(=next) => DriveFailed(
+          stream: next,
+          error: TlsTransportFailed(error: timeoutError(operation: budget.operation)),
+        ),
+        FeedFailed(=failed, error) => DriveFailed(stream: failed, error: error),
+      },
+    },
   }
 }
 
-function driveOnce(stream: =TlsStream, action: Action, budget: Budget): =DriveStep {
+function advance(stream: =TlsStream, action: Action, budget: Budget): =AdvanceStep {
   let TlsStream(engine: engine, reactor: =reactor, connection: connection) = stream
   clearErrors(symbols: engine.symbols)
   return match perform(engine: engine, action: action) {
-    Err(error) => DriveFailed(
+    Err(error) => AdvanceFailed(
       stream: TlsStream(engine: engine, reactor: reactor, connection: connection),
       error: error,
     ),
@@ -1906,32 +1948,32 @@ function driveOnce(stream: =TlsStream, action: Action, budget: Budget): =DriveSt
         stream: TlsStream(engine: engine, reactor: reactor, connection: connection),
         budget: budget,
       ) {
-        DriveFailed(=flushed, error) => DriveFailed(stream: flushed, error: error),
+        DriveFailed(=flushed, error) => AdvanceFailed(stream: flushed, error: error),
         Driven(=flushed, _) => match outcome {
-          Some(done) => Driven(stream: flushed, outcome: done),
+          Some(done) => Advanced(stream: flushed, outcome: done),
           None => if (code == errorWantRead) {
-            produce feed(stream: flushed, action: action, budget: budget)
+            produce InputNeeded(stream: flushed)
           } else if (code == errorZeroReturn) {
             produce match action {
-              ReceivePlain(_) => Driven(stream: flushed, outcome: PeerClosed),
-              Handshake(_) => DriveFailed(
+              ReceivePlain(_) => Advanced(stream: flushed, outcome: PeerClosed),
+              Handshake(_) => AdvanceFailed(
                 stream: flushed,
                 error: TlsHandshakeFailed(
                   message: "peer sent TLS close_notify during the handshake",
                 ),
               ),
-              _ => DriveFailed(
+              _ => AdvanceFailed(
                 stream: flushed,
                 error: TlsProtocolFailed(message: "peer sent TLS close_notify"),
               ),
             }
           } else if (code == errorWantWrite) {
-            produce DriveFailed(
+            produce AdvanceFailed(
               stream: flushed,
               error: TlsProtocolFailed(message: "unexpected TLS write backpressure"),
             )
           } else {
-            produce DriveFailed(
+            produce AdvanceFailed(
               stream: flushed,
               error: classifyFailure(engine: engine, action: action, message: failure),
             )
@@ -2429,6 +2471,52 @@ export function read(
       Driven(=next, outcome) => match outcome {
         Received(value) => TlsData(stream: next, bytes: value),
         _ => TlsEnd(stream: next),
+      },
+    },
+  }
+}
+
+/// Unlike `read`, a deadline that passes while waiting for the peer returns the
+/// still-open stream. Every other failure is terminal, including a deadline that
+/// passes while sending a record TLS itself owes the peer, such as the answer to
+/// a key update: the peer could not decrypt anything sent after a lost record.
+export function readOrTimeout(
+  stream: =TlsStream,
+  timeoutMilliseconds: Int,
+): =ReadTimeoutStep {
+  return match budgetFor(milliseconds: timeoutMilliseconds, operation: "tls.readOrTimeout") {
+    Err(error) => TlsReadTimeoutFailed(reactor: abandon(stream: stream), error: error),
+    Ok(budget) => receiveWithin(stream: stream, budget: budget),
+  }
+}
+
+function receiveWithin(stream: =TlsStream, budget: Budget): =ReadTimeoutStep {
+  let action = ReceivePlain(maximumBytes: 65536)
+  return match remaining(budget: budget) {
+    // Input already fed to the session stays there for the next call.
+    Err(error) => match error.kind {
+      TimedOut => TlsReadTimedOut(stream: stream),
+      _ => TlsReadTimeoutFailed(
+        reactor: abandon(stream: stream),
+        error: TlsTransportFailed(error: error),
+      ),
+    },
+    Ok(_) => match advance(stream: stream, action: action, budget: budget) {
+      AdvanceFailed(=failed, error) => TlsReadTimeoutFailed(
+        reactor: abandon(stream: failed),
+        error: error,
+      ),
+      Advanced(=next, outcome) => match outcome {
+        Received(value) => TlsReadData(stream: next, data: value),
+        _ => TlsReadEof(stream: next),
+      },
+      InputNeeded(=waiting) => match feed(stream: waiting, action: action, budget: budget) {
+        Fed(=next) => receiveWithin(stream: next, budget: budget),
+        FeedTimedOut(=idle) => TlsReadTimedOut(stream: idle),
+        FeedFailed(=failed, error) => TlsReadTimeoutFailed(
+          reactor: abandon(stream: failed),
+          error: error,
+        ),
       },
     },
   }
