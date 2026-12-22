@@ -8,7 +8,6 @@ import { Present, Missing } from "posix:fs"
 import { type Capture, Capture, Exited, InheritEnvironment, InheritWorkingDirectory, RunClosedInput } from "posix:process"
 import "posix:env"
 import "file:../src/host_fs.uno" as hostFs
-import "file:../src/modules.uno" as modules
 import "file:./lib.uno" as lib
 import { type Pred, Yes, No } from "file:./lib.uno"
 
@@ -171,17 +170,6 @@ function zeroCLegacyPosixRoutes(lines: List<String>): Pred {
       produce zeroCLegacyPosixRoutes(lines: rest)
     },
   }
-}
-
-// LLVM emission and these assertions share the canonical module-name owner;
-// installed distributions therefore retain the same source-parser obligation.
-function jsonSourceRawParseDefinition(uno: String): Result<String, ReleaseError> {
-  let source = try releaseOutput(
-    cmd: "node",
-    args: ["-e", "const fs=require('node:fs'),path=require('node:path'); const compiler=fs.realpathSync(path.resolve(process.argv[1])); const selected=Object.hasOwn(process.env,'UNO_LIB') ? path.resolve(process.env.UNO_LIB) : path.join(path.dirname(path.dirname(compiler)),'lib'); const root=fs.realpathSync(selected); console.log(path.join(root,'std/uno/json_value.uno'));", "--", uno],
-    subject: "selected compiler JSON source identity",
-  )
-  return Ok("define %UnoVal @" + modules.manglePath(path: source) + "_rawParse(")
 }
 
 export function checkParity(uno: String): Int {
@@ -653,6 +641,7 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "json_accessors", source: "src/corpus/posix/json_accessors.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "json_entries_field", source: "tests/build_programs/json_entries_field.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "json_native_kernel", source: "tests/build_programs/json_native_kernel.uno", check: NativeExpected(profile: FastNative, expected: 42)),
+    NativeCase(name: "dict_json_kernels", source: "tests/build_programs/dict_json_kernels.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "bounded_text_kernel", source: "tests/build_programs/bounded_text_kernel.uno", check: NativeExpected(profile: FastNative, expected: 42)),
     NativeCase(name: "json_decimal_locale", source: "tests/build_programs/json_decimal_locale.uno", check: NativeExpected(profile: FastNative, expected: 42)),
     NativeCase(name: "bounded_text_invalid_byte", source: "tests/build_programs/bounded_text_invalid_byte.uno", check: NativeExpected(profile: FastNative, expected: 134)),
@@ -1210,7 +1199,6 @@ function posixProgramAt(name: String, out: String, buildCode: Int, fail: Int): I
 }
 
 function posixProgramAtExpected(
-  uno: String,
   name: String,
   out: String, buildCode: Int,
   expected: Int,
@@ -1225,29 +1213,18 @@ function posixProgramAtExpected(
       return increment(n: fail)
     } else {
       let irClean = if (name == "json_native_kernel") {
-        produce match hostFs.readText(file: out + "/" + name + ".ll", maximumBytes: 67108864) {
+        produce match hostFs.readText(file: out + "/" + name + ".extern.c", maximumBytes: 67108864) {
           Err(error) => {
-            io.eprint(message: "FAIL json native-kernel IR read: " + error.message)
+            io.eprint(message: "FAIL json native-kernel extern C read: " + error.message)
             produce false
           },
-          Ok(ir) => if (lib.contains(s: ir, needle: "@uno_json_value_parse(") == Yes
-            || lib.contains(s: ir, needle: "@uno_json_value_stringify(") == Yes) {
-            io.eprint(message: "FAIL json native-kernel IR retains native traversal")
+          Ok(cSource) => if (lib.contains(s: cSource, needle: "uno_json_value_parse(") == No
+            || lib.contains(s: cSource, needle: "uno_json_value_stringify(") == No) {
+            io.eprint(message: "FAIL json native-kernel extern C omits native runtime kernels")
             produce false
           } else {
-            produce match jsonSourceRawParseDefinition(uno: uno) {
-              Err(error) => {
-                io.eprint(message: "FAIL json native-kernel source identity: " + error.message)
-                produce false
-              },
-              Ok(definition) => if (lib.contains(s: ir, needle: definition) == No) {
-                io.eprint(message: "FAIL json native-kernel IR omits source rawParse: " + definition)
-                produce false
-              } else {
-                io.print(message: "PASS json native-kernel IR uses source traversal")
-                produce true
-              },
-            }
+            io.print(message: "PASS json native-kernel emits native runtime kernels")
+            produce true
           },
         }
       } else if (name == "string_contains_native") {
@@ -1845,12 +1822,14 @@ function stdlibOne(uno: String, name: String, expect: Int): Int {
             io.eprint(message: "FAIL dict IR read: " + error.message)
             produce false
           },
-          Ok(ir) => if (lib.contains(s: ir, needle: "@uno_dict_from(") == Yes
-            || lib.contains(s: ir, needle: "@uno_dict_entry(") == Yes) {
+          Ok(ir) => if (lib.contains(s: ir, needle: "@uno_dict_entry(") == Yes) {
             io.eprint(message: "FAIL dict IR retains literal-specific native ABI")
             produce false
+          } else if (lib.contains(s: ir, needle: "@uno_dict_from(") == No) {
+            io.eprint(message: "FAIL dict IR omits native dict runtime kernel")
+            produce false
           } else {
-            io.print(message: "PASS dict IR has no uno_dict_from/uno_dict_entry")
+            io.print(message: "PASS dict IR uses native dict kernel without literal ABI")
             produce true
           },
         }
@@ -1878,24 +1857,13 @@ function stdlibOne(uno: String, name: String, expect: Int): Int {
             io.eprint(message: "FAIL json IR read: " + error.message)
             produce false
           },
-          Ok(ir) => if (lib.contains(s: ir, needle: "@uno_json_value_parse(") == Yes
-            || lib.contains(s: ir, needle: "@uno_json_value_stringify(") == Yes) {
-            io.eprint(message: "FAIL json IR retains native grammar/traversal ABI")
+          Ok(ir) => if (lib.contains(s: ir, needle: "@uno_json_value_parse(") == No
+            || lib.contains(s: ir, needle: "@uno_json_value_stringify(") == No) {
+            io.eprint(message: "FAIL json IR omits native json_value runtime kernels")
             produce false
           } else {
-            produce match jsonSourceRawParseDefinition(uno: uno) {
-              Err(error) => {
-                io.eprint(message: "FAIL json source identity: " + error.message)
-                produce false
-              },
-              Ok(definition) => if (lib.contains(s: ir, needle: definition) == No) {
-                io.eprint(message: "FAIL json IR omits source rawParse implementation: " + definition)
-                produce false
-              } else {
-                io.print(message: "PASS json IR uses source grammar/traversal")
-                produce true
-              },
-            }
+            io.print(message: "PASS json IR uses native json_value runtime kernels")
+            produce true
           },
         }
       } else {
@@ -2283,10 +2251,10 @@ function nativeCases(uno: String, cases: List<NativeCase>, fail: Int): Int {
       seconds: 180, outputBytes: 4194304,
     )
   })
-  return verifyNativeCases(uno: uno, builds: builds, captures: gatePool(commands: commands), fail: fail)
+  return verifyNativeCases(builds: builds, captures: gatePool(commands: commands), fail: fail)
 }
 
-function verifyNativeCases(uno: String, builds: List<NativeBuild>, captures: List<GateCapture>, fail: Int): Int {
+function verifyNativeCases(builds: List<NativeBuild>, captures: List<GateCapture>, fail: Int): Int {
   return match builds {
     [] => match captures { [] => fail, _ => panic("gate pool returned extra native outcomes") },
     [build, ...rest] => match captures {
@@ -2295,12 +2263,12 @@ function verifyNativeCases(uno: String, builds: List<NativeBuild>, captures: Lis
         let code = gateCaptureExit(capture: capture, subject: build.task.source, printSuccess: No)
         let failed = match build.task.check {
           NativeZero(_) => posixProgramAt(name: build.task.name, out: build.out, buildCode: code, fail: fail),
-          NativeExpected(_, expected) => posixProgramAtExpected(uno: uno, name: build.task.name, out: build.out, buildCode: code, expected: expected, fail: fail),
+          NativeExpected(_, expected) => posixProgramAtExpected(name: build.task.name, out: build.out, buildCode: code, expected: expected, fail: fail),
           NativeHeapZero(maximum) => posixProgramAtWithHeap(name: build.task.name, out: build.out, buildCode: code, maximumHeapBytes: maximum, fail: fail),
           NativeHeapExpected(maximum, expected) => posixProgramAtExpectedWithHeap(name: build.task.name, out: build.out, buildCode: code, maximumHeapBytes: maximum, expected: expected, fail: fail),
           NativeStackExpected(stack, expected) => posixProgramAtExpectedWithStack(name: build.task.name, out: build.out, buildCode: code, stackBytes: stack, expected: expected, fail: fail),
         }
-        produce verifyNativeCases(uno: uno, builds: rest, captures: remaining, fail: failed)
+        produce verifyNativeCases(builds: rest, captures: remaining, fail: failed)
       },
     },
   }
