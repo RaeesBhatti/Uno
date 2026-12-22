@@ -2474,15 +2474,16 @@ function schemaEncodeFieldLets(base: Expr, valueName: String, fields: List<Schem
 function schemaShapeWriter(targetType: TypeExpr, fields: List<SchemaFieldBinding>, span: Span): Expr {
   let valueName = "unoSchemaValue" + util.intToString(n: span.start)
   let depthName = nameRoles.schemaName(role: SchemaDepth, at: span.start)
-  return ELambda(params: [Param(name: valueName, ty: targetType, span: span), Param(name: depthName, ty: TENamed(name: "Int", args: [], linear: false), span: span)], body: EBlock(items: schemaWriteFieldLets(valueName: valueName, fields: fields, text: EStr(value: "{", span: span), depthName: depthName, span: span), span: span), span: span)
+  let roomName = "unoSchemaRoom" + util.intToString(n: span.start)
+  return ELambda(params: [Param(name: valueName, ty: targetType, span: span), Param(name: depthName, ty: TENamed(name: "Int", args: [], linear: false), span: span), Param(name: roomName, ty: TENamed(name: "Int", args: [], linear: false), span: span)], body: EBlock(items: schemaWriteFieldLets(valueName: valueName, fields: fields, text: EStr(value: "{", span: span), depthName: depthName, roomName: roomName, span: span), span: span), span: span)
 }
-function schemaWriteFieldLets(valueName: String, fields: List<SchemaFieldBinding>, text: Expr, depthName: String, span: Span): List<Expr> {
+function schemaWriteFieldLets(valueName: String, fields: List<SchemaFieldBinding>, text: Expr, depthName: String, roomName: String, span: Span): List<Expr> {
   return match fields {
     [] => [ECall(callee: EVar(name: "Ok", span: span), args: [LabeledValue(label: None, value: EBinary(op: OpAdd, left: text, right: EStr(value: "}", span: span), span: span))], span: span)],
     [field, ...rest] => {
       let nextName = field.binding.name + "Text"
       let keyLiteral = "\"" + field.name + "\":"
-      produce list.prepend(item: ELet(name: nextName, linear: false, ty: None, value: ETry(inner: ECall(callee: EField(base: EVar(name: field.binding.name, span: span), name: "writer", span: span), args: [LabeledValue(label: Some("text"), value: text), LabeledValue(label: Some("key"), value: EStr(value: field.name, span: span)), LabeledValue(label: Some("opening"), value: EStr(value: keyLiteral, span: span)), LabeledValue(label: Some("following"), value: EStr(value: "," + keyLiteral, span: span)), LabeledValue(label: Some("value"), value: EField(base: EVar(name: valueName, span: span), name: field.name, span: span)), LabeledValue(label: Some("depth"), value: EVar(name: depthName, span: span))], span: span), span: span), span: span), onto: schemaWriteFieldLets(valueName: valueName, fields: rest, text: EVar(name: nextName, span: span), depthName: depthName, span: span))
+      produce list.prepend(item: ELet(name: nextName, linear: false, ty: None, value: ETry(inner: ECall(callee: EField(base: EVar(name: field.binding.name, span: span), name: "writer", span: span), args: [LabeledValue(label: Some("text"), value: text), LabeledValue(label: Some("key"), value: EStr(value: field.name, span: span)), LabeledValue(label: Some("opening"), value: EStr(value: keyLiteral, span: span)), LabeledValue(label: Some("following"), value: EStr(value: "," + keyLiteral, span: span)), LabeledValue(label: Some("value"), value: EField(base: EVar(name: valueName, span: span), name: field.name, span: span)), LabeledValue(label: Some("depth"), value: EVar(name: depthName, span: span)), LabeledValue(label: Some("room"), value: EVar(name: roomName, span: span))], span: span), span: span), span: span), onto: schemaWriteFieldLets(valueName: valueName, fields: rest, text: EVar(name: nextName, span: span), depthName: depthName, roomName: roomName, span: span))
     },
   }
 }

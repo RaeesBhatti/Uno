@@ -51,8 +51,6 @@ let maxJsonBytes: Int = 67108864
 let pieceBytes: Int = 4096
 let maxJsonDepth: Int = 256
 let maxSafeInteger: Int = 9007199254740991
-// Escaping turns one byte into at most six: `\u0000`.
-let maxQuotedBytes: Int = 11184810
 
 // Every byte a JSON string must escape. `strcspn` also stops at NUL.
 let escapedBytes: String = "\"\\\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}"
@@ -611,43 +609,47 @@ function rawParse(source: String): Result<Value, DecodeError> {
   }
 }
 
-/// The JSON string literal for `text`, or None when escaping it could exceed the
-/// output limit; `stringify` then decides.
-export function quoted(text: String): Option<String> {
-  return if (string.utf8ByteLength(of: text) > maxQuotedBytes) {
-    produce None
-  } else {
-    produce Some(literal(text: text))
-  }
-}
-
-function literal(text: String): String {
+/// The JSON string literal for `text`, or None when it needs more than `room`
+/// bytes. Work stops at `room`, however much escaping would add.
+export function quoted(text: String, room: Int): Option<String> {
   let length = string.utf8ByteLength(of: text)
+  let unescaped = minus(left: minus(left: room, right: length), right: 2)
+  if (unescaped < 0) {
+    return None
+  }
   let end = runEnd(text: text, at: 0)
   if (end == length) {
-    return "\"" + text + "\""
+    return Some("\"" + text + "\"")
   }
-  return joined(pieces: escapedPieces(
+  return escapedPieces(
     input: bytes.fromUtf8(of: text),
     text: text,
     from: 0,
     end: end,
     length: length,
+    spare: unescaped,
     pieces: Pieces(reversed: [], batch: "\""),
-  ))
+  )
 }
 
+/// `spare` is the room left once every remaining byte of `text` is written.
 function escapedPieces(
   input: Bytes,
   text: String,
   from: Int,
   end: Int,
   length: Int,
+  spare: Int,
   pieces: Pieces,
-): Pieces {
+): Option<String> {
   let run = runText(input: input, from: from, to: end)
   if (end == length) {
-    return extended(pieces: pieces, text: run + "\"")
+    return Some(joined(pieces: extended(pieces: pieces, text: run + "\"")))
+  }
+  let escape = escapeText(byte: byteAt(input: input, at: end))
+  let spareAfter = next(at: roomAfter(room: spare, text: escape))
+  if (spareAfter < 0) {
+    return None
   }
   let after = next(at: end)
   return escapedPieces(
@@ -656,10 +658,8 @@ function escapedPieces(
     from: after,
     end: runEnd(text: text, at: after),
     length: length,
-    pieces: extended(
-      pieces: pieces,
-      text: run + escapeText(byte: byteAt(input: input, at: end)),
-    ),
+    spare: spareAfter,
+    pieces: extended(pieces: pieces, text: run + escape),
   )
 }
 
@@ -693,6 +693,13 @@ function token(text: String, room: Int): Result<String, Failure> {
   }
 }
 
+function stringToken(text: String, room: Int): Result<String, Failure> {
+  return match quoted(text: text, room: room) {
+    Some(literal) => Ok(literal),
+    None => failed(message: "JSON output limit exceeded"),
+  }
+}
+
 function roomAfter(room: Int, text: String): Int {
   return minus(left: room, right: string.utf8ByteLength(of: text))
 }
@@ -707,7 +714,7 @@ function writeValue(value: Value, depth: Int, room: Int): Result<String, Failure
       produce token(text: int.toString(of: number), room: room)
     },
     JsonFloat(number) => token(text: float.toString(of: number), room: room),
-    JsonString(text) => token(text: literal(text: text), room: room),
+    JsonString(text) => stringToken(text: text, room: room),
     JsonArray(items) => if (depth >= maxJsonDepth) {
       produce failed(message: "JSON nesting limit exceeded")
     } else {
@@ -779,7 +786,7 @@ function writeObject(
     [entry, ...tail] => {
       let comma = try token(text: before, room: room)
       let keyRoom = roomAfter(room: room, text: comma)
-      let key = try match token(text: literal(text: entry.key), room: keyRoom) {
+      let key = try match stringToken(text: entry.key, room: keyRoom) {
         Ok(text) => Ok(text),
         Err(failure) => Err(inside(segment: Member(name: entry.key), failure: failure)),
       }
