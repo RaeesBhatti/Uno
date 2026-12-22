@@ -28,12 +28,44 @@ extern "<stdint.h>" for posix {
   type "int64_t" as HostWord(value: Int)
   type "uint16_t" as NetworkPort(value: Int)
 
+  storage "int64_t" array as =ReadyTokens {
+    zeroed as allocateReadyTokens(capacity: Int): =ReadyTokens
+    get index as readyToken(of: *ReadyTokens, index: Int): HostWord
+    end as releaseReadyTokens(of: =ReadyTokens): void
+  }
+
+  storage "int" array as =ReadyEvents {
+    zeroed as allocateReadyEvents(capacity: Int): =ReadyEvents
+    get index as readyBits(of: *ReadyEvents, index: Int): HostInt
+    end as releaseReadyEvents(of: =ReadyEvents): void
+  }
+
   storage "int64_t" array as =SlotWords {
     zeroed as allocateSlotWords(capacity: Int): =SlotWords
     get index as slotWord(of: *SlotWords, index: Int): HostWord
     set index as setSlotWord(of: *SlotWords, index: Int, value: HostWord): void
     end as releaseSlotWords(of: =SlotWords): void
   }
+}
+
+extern "<stdint.h>" for posix {
+  function "uno_host_reactor_open" as reactorOpen(): HostInt
+  function "uno_host_reactor_set" as reactorSet(
+    rfd: HostInt,
+    fd: RawDescriptor,
+    interestBits: HostInt,
+    token: HostWord,
+    isAdd: HostInt,
+  ): HostInt
+  function "uno_host_reactor_del" as reactorDel(rfd: HostInt, fd: RawDescriptor): HostInt
+  function "uno_host_reactor_wait" as reactorWait(
+    rfd: HostInt,
+    tokens: *ReadyTokens,
+    events: *ReadyEvents,
+    maxEvents: HostInt,
+    milliseconds: HostInt,
+  ): HostInt
+  function "uno_host_reactor_close" as reactorClose(rfd: HostInt): HostInt
 }
 
 extern "<poll.h>" for posix {
@@ -64,6 +96,11 @@ extern "<poll.h>" for posix {
       of: *PollDescriptors,
       index: Int,
     ): HostShort
+    set "revents" at index as setPollResult(
+      of: *PollDescriptors,
+      index: Int,
+      value: HostShort,
+    ): void
     end as releasePollDescriptors(of: =PollDescriptors): void
   }
 
@@ -287,6 +324,8 @@ extern "<errno.h>" for posix {
   constant "ENOSPC" as noSpace: HostInt
   constant "EIO" as ioError: HostInt
   constant "EINTR" as interrupted: HostInt
+  constant "EPERM" as operationNotPermitted: HostInt
+  constant "EEXIST" as alreadyExists: HostInt
   constant "EINPROGRESS" as inProgress: HostInt
   constant "EALREADY" as alreadyInProgress: HostInt
   constant "ECONNREFUSED" as connectionRefused: HostInt
@@ -298,6 +337,14 @@ export type =Kernel = KernelReactor(
   private identity: Identity,
   private words: =SlotWords,
   private polls: =PollDescriptors,
+  private tokens: =ReadyTokens,
+  private events: =ReadyEvents,
+  private rfd: Int,
+  private readyCount: Int,
+  private readyCursor: Int,
+  private alwaysReadyCount: Int,
+  private alwaysReadyCursor: Int,
+  private preferAlwaysReady: Bool,
   private capacity: Int,
   private activeCount: Int,
   private freeHead: Int,
@@ -424,10 +471,6 @@ type FlagPresence =
   | FlagPresent
   | FlagAbsent
 
-type =ReadyPoll =
-  | ReadyPollFound(polls: =PollDescriptors, activeIndex: Int, events: Int)
-  | ReadyPollMissing(polls: =PollDescriptors)
-
 // read(2) borrows the allocation only for the direct host call. The linear
 // owner is returned on every outcome so the caller can either publish or
 // release the allocation together with its separate Reservation authority.
@@ -451,6 +494,7 @@ let pendingKind: Int = 2
 let connectionKind: Int = 3
 let readKind: Int = 4
 let writeKind: Int = 5
+let batchSize: Int = 64
 let nul: String = string.fromCodePoint(of: 0)
 
 export function create(capacity: Int): Result<=Kernel, KernelFailure> {
@@ -458,14 +502,28 @@ export function create(capacity: Int): Result<=Kernel, KernelFailure> {
     return Err(KernelFailure(code: invalidArgument.value))
   }
   let reactorIdentity = identities.fresh()
+  let rfd = reactorOpen().value
+  if (rfd < 0) {
+    return Err(KernelFailure(code: hostErrno.value))
+  }
   let wordCapacity = exactMultiply(left: capacity, right: 6)
   let =words = allocateSlotWords(capacity: wordCapacity)
   let =polls = allocatePollDescriptors(capacity: capacity)
+  let =tokens = allocateReadyTokens(capacity: batchSize)
+  let =events = allocateReadyEvents(capacity: batchSize)
   let =initialized = initializeFreeList(words: words, capacity: capacity, slot: 0)
   return Ok(KernelReactor(
     identity: reactorIdentity,
     words: initialized,
     polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: 0,
+    readyCursor: 0,
+    alwaysReadyCount: 0,
+    alwaysReadyCursor: 0,
+    preferAlwaysReady: false,
     capacity: capacity,
     activeCount: 0,
     freeHead: 0,
@@ -519,12 +577,20 @@ function listenWith(
   backlog: Int,
   sharing: ListenerSharing,
 ): =KernelListenStep {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   let identityValue = identity
   let =state = KernelReactor(
     identity: identity,
     words: words,
     polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: readyCount,
+    readyCursor: readyCursor,
+    alwaysReadyCount: alwaysReadyCount,
+    alwaysReadyCursor: alwaysReadyCursor,
+    preferAlwaysReady: preferAlwaysReady,
     capacity: capacity,
     activeCount: activeCount,
     freeHead: freeHead,
@@ -563,12 +629,20 @@ export function connect(
   host: String,
   port: Int,
 ): =KernelConnectStep {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   let identityValue = identity
   let =state = KernelReactor(
     identity: identity,
     words: words,
     polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: readyCount,
+    readyCursor: readyCursor,
+    alwaysReadyCount: alwaysReadyCount,
+    alwaysReadyCursor: alwaysReadyCursor,
+    preferAlwaysReady: preferAlwaysReady,
     capacity: capacity,
     activeCount: activeCount,
     freeHead: freeHead,
@@ -727,126 +801,264 @@ export function wait(reactor: =Kernel, milliseconds: Int): =KernelWaitStep {
   if (milliseconds < 0 || milliseconds > 86400000) {
     return KernelWaitFailed(reactor: reactor, code: invalidArgument.value)
   }
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
-  let status = hostPoll(
-    descriptors: *polls,
-    count: HostDescriptorCount(value: activeCount),
-    milliseconds: HostInt(value: milliseconds),
+  return drainReady(reactor: reactor, milliseconds: milliseconds)
+}
+
+function drainReady(reactor: =Kernel, milliseconds: Int): =KernelWaitStep {
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
+  if (readyCursor < readyCount) {
+    let token = readyToken(of: *tokens, index: readyCursor).value
+    let bits = readyBits(of: *events, index: readyCursor).value
+    let slot = match token % 65536 { Ok(value) => value, Err(_) => -1 }
+    let generation = match token / 65536 { Ok(value) => value, Err(_) => -1 }
+    let valid = if (slot >= 0 && slot < capacity) {
+      produce slotWord(of: *words, index: slotIndex(capacity: capacity, region: generationRegion, slot: slot)).value == generation
+        && slotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: slot)).value != freeKind
+    } else {
+      produce false
+    }
+    let currentBits = if (valid) {
+      let activeIndex = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot)).value
+      produce filterReadyBits(
+        bits: bits,
+        interest: pollInterest(of: *polls, index: activeIndex),
+      )
+    } else {
+      produce 0
+    }
+    let =state = KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      tokens: tokens,
+      events: events,
+      rfd: rfd,
+      readyCount: readyCount,
+      readyCursor: exactAdd(left: readyCursor, right: 1),
+      alwaysReadyCount: alwaysReadyCount,
+      alwaysReadyCursor: alwaysReadyCursor,
+      preferAlwaysReady: preferAlwaysReady,
+      capacity: capacity,
+      activeCount: activeCount,
+      freeHead: freeHead,
+    )
+    return if (currentBits != 0) {
+      produce readyEvent(reactor: state, slot: slot, bits: currentBits)
+    } else {
+      produce drainReady(reactor: state, milliseconds: milliseconds)
+    }
+  }
+  let AlwaysReadySearch(=words, =polls, always) = if (alwaysReadyCount > 0 && activeCount > 0) {
+    produce findAlwaysReady(
+      words: words,
+      polls: polls,
+      capacity: capacity,
+      activeCount: activeCount,
+      start: alwaysReadyCursor,
+      examined: 0,
+    )
+  } else {
+    produce AlwaysReadySearch(words: words, polls: polls, index: None)
+  }
+  let immediate = match always { Some(_) => true, None => false }
+  if (preferAlwaysReady && immediate) {
+    let index = match always { Some(value) => value, None => panic("always-ready selection missing") }
+    let slot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: index)).value
+    let bits = interestBits(interest: pollInterest(of: *polls, index: index)).value
+    return readyEvent(
+      reactor: KernelReactor(
+        identity: identity,
+        words: words,
+        polls: polls,
+        tokens: tokens,
+        events: events,
+        rfd: rfd,
+        readyCount: readyCount,
+        readyCursor: readyCursor,
+        alwaysReadyCount: alwaysReadyCount,
+        alwaysReadyCursor: match exactAdd(left: index, right: 1) % activeCount {
+          Ok(value) => value,
+          Err(_) => 0,
+        },
+        preferAlwaysReady: false,
+        capacity: capacity,
+        activeCount: activeCount,
+        freeHead: freeHead,
+      ),
+      slot: slot,
+      bits: bits,
+    )
+  }
+  let status = reactorWait(
+    rfd: HostInt(value: rfd),
+    tokens: *tokens,
+    events: *events,
+    maxEvents: HostInt(value: batchSize),
+    milliseconds: HostInt(value: if (immediate) { produce 0 } else { produce milliseconds }),
   ).value
   let code = hostErrno.value
+  let =state = KernelReactor(
+    identity: identity,
+    words: words,
+    polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: if (status > 0) { produce status } else { produce 0 },
+    readyCursor: 0,
+    alwaysReadyCount: alwaysReadyCount,
+    alwaysReadyCursor: alwaysReadyCursor,
+    preferAlwaysReady: status > 0 && immediate,
+    capacity: capacity,
+    activeCount: activeCount,
+    freeHead: freeHead,
+  )
   if (status < 0 && code == interrupted.value) {
-    return wait(reactor: KernelReactor(
-      identity: identity,
-      words: words,
-      polls: polls,
-      capacity: capacity,
-      activeCount: activeCount,
-      freeHead: freeHead,
-    ), milliseconds: milliseconds)
+    return drainReady(reactor: state, milliseconds: milliseconds)
   }
   if (status < 0) {
-    return KernelWaitFailed(reactor: KernelReactor(
-      identity: identity,
-      words: words,
-      polls: polls,
-      capacity: capacity,
-      activeCount: activeCount,
-      freeHead: freeHead,
-    ), code: code)
+    return KernelWaitFailed(reactor: state, code: code)
   }
-  if (status == 0) {
-    return KernelTimedOut(reactor: KernelReactor(
-      identity: identity,
-      words: words,
-      polls: polls,
-      capacity: capacity,
-      activeCount: activeCount,
-      freeHead: freeHead,
-    ))
+  if (status > 0) {
+    return drainReady(reactor: state, milliseconds: milliseconds)
   }
-  return match findReadyPoll(polls: polls, activeCount: activeCount, activeIndex: 0) {
-    ReadyPollMissing(=scanned) => KernelWaitFailed(
-      reactor: KernelReactor(
-        identity: identity,
-        words: words,
-        polls: scanned,
-        capacity: capacity,
-        activeCount: activeCount,
-        freeHead: freeHead,
-      ),
-      code: ioError.value,
-    ),
-    ReadyPollFound(=scanned, activeIndex, events) => readyEvent(
-      reactor: KernelReactor(
-        identity: identity,
-        words: words,
-        polls: scanned,
-        capacity: capacity,
-        activeCount: activeCount,
-        freeHead: freeHead,
-      ),
-      activeIndex: activeIndex,
-      events: events,
-    ),
+  return match always {
+    None => KernelTimedOut(reactor: state),
+    Some(index) => {
+      let KernelReactor(stateIdentity, =stateWords, =statePolls, =stateTokens, =stateEvents, stateRfd, stateReadyCount, stateReadyCursor, stateAlwaysCount, _, _, stateCapacity, stateActiveCount, stateFreeHead) = state
+      let slot = slotWord(of: *stateWords, index: slotIndex(capacity: stateCapacity, region: activeSlotRegion, slot: index)).value
+      let bits = interestBits(interest: pollInterest(of: *statePolls, index: index)).value
+      produce readyEvent(
+        reactor: KernelReactor(
+          identity: stateIdentity,
+          words: stateWords,
+          polls: statePolls,
+          tokens: stateTokens,
+          events: stateEvents,
+          rfd: stateRfd,
+          readyCount: stateReadyCount,
+          readyCursor: stateReadyCursor,
+          alwaysReadyCount: stateAlwaysCount,
+          alwaysReadyCursor: match exactAdd(left: index, right: 1) % stateActiveCount {
+            Ok(value) => value,
+            Err(_) => 0,
+          },
+          preferAlwaysReady: false,
+          capacity: stateCapacity,
+          activeCount: stateActiveCount,
+          freeHead: stateFreeHead,
+        ),
+        slot: slot,
+        bits: bits,
+      )
+    },
   }
 }
 
-function findReadyPoll(
-  polls: =PollDescriptors,
-  activeCount: Int,
-  activeIndex: Int,
-): =ReadyPoll {
-  if (activeIndex == activeCount) {
-    return ReadyPollMissing(polls: polls)
+function filterReadyBits(bits: Int, interest: HostShort): Int {
+  let current = interestBits(interest: interest).value
+  let readable = match flagPresence(value: bits, flag: 1) {
+    FlagPresent => match flagPresence(value: current, flag: 1) {
+      FlagPresent => 1,
+      FlagAbsent => 0,
+    },
+    FlagAbsent => 0,
   }
-  let events = pollResult(of: *polls, index: activeIndex).value
-  return if (events == 0) {
-    produce findReadyPoll(
-      polls: polls,
-      activeCount: activeCount,
-      activeIndex: exactAdd(left: activeIndex, right: 1),
-    )
+  let writable = match flagPresence(value: bits, flag: 2) {
+    FlagPresent => match flagPresence(value: current, flag: 2) {
+      FlagPresent => 2,
+      FlagAbsent => 0,
+    },
+    FlagAbsent => 0,
+  }
+  let closed = match flagPresence(value: bits, flag: 4) {
+    FlagPresent => 4,
+    FlagAbsent => 0,
+  }
+  let error = match flagPresence(value: bits, flag: 8) {
+    FlagPresent => 8,
+    FlagAbsent => 0,
+  }
+  return exactAdd(
+    left: exactAdd(left: readable, right: writable),
+    right: exactAdd(left: closed, right: error),
+  )
+}
+
+type =AlwaysReadySearch = AlwaysReadySearch(
+  words: =SlotWords,
+  polls: =PollDescriptors,
+  index: Option<Int>,
+)
+
+function findAlwaysReady(
+  words: =SlotWords,
+  polls: =PollDescriptors,
+  capacity: Int,
+  activeCount: Int,
+  start: Int,
+  examined: Int,
+): =AlwaysReadySearch {
+  if (examined == activeCount) {
+    return AlwaysReadySearch(words: words, polls: polls, index: None)
+  }
+  let index = match exactAdd(left: start, right: examined) % activeCount {
+    Ok(value) => value,
+    Err(_) => 0,
+  }
+  let marker = pollResult(of: *polls, index: index).value
+  let interest = pollInterest(of: *polls, index: index).value
+  let slot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: index)).value
+  return if (marker == 1 && interest != 0 && slot >= 0) {
+    produce AlwaysReadySearch(words: words, polls: polls, index: Some(index))
   } else {
-    produce ReadyPollFound(
+    produce findAlwaysReady(
+      words: words,
       polls: polls,
-      activeIndex: activeIndex,
-      events: events,
+      capacity: capacity,
+      activeCount: activeCount,
+      start: start,
+      examined: exactAdd(left: examined, right: 1),
     )
   }
 }
 
 function readyEvent(
   reactor: =Kernel,
-  activeIndex: Int,
-  events: Int,
+  slot: Int,
+  bits: Int,
 ): =KernelWaitStep {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
-  let slot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: activeIndex)).value
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   let kind = slotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: slot)).value
   let generation = slotWord(of: *words, index: slotIndex(capacity: capacity, region: generationRegion, slot: slot)).value
   let identityValue = identity
-  let readable = match flagPresence(value: events, flag: pollReadable.value) {
+  let readable = match flagPresence(value: bits, flag: 1) {
     FlagPresent => true,
     FlagAbsent => false,
   }
-  let writable = match flagPresence(value: events, flag: pollWritable.value) {
+  let writable = match flagPresence(value: bits, flag: 2) {
     FlagPresent => true,
     FlagAbsent => false,
   }
-  let closed = match flagPresence(value: events, flag: pollClosed.value) {
+  let closed = match flagPresence(value: bits, flag: 4) {
     FlagPresent => true,
-    FlagAbsent => match flagPresence(value: events, flag: pollError.value) {
+    FlagAbsent => match flagPresence(value: bits, flag: 8) {
       FlagPresent => true,
-      FlagAbsent => match flagPresence(value: events, flag: pollInvalid.value) {
-        FlagPresent => true,
-        FlagAbsent => false,
-      },
+      FlagAbsent => false,
     },
   }
   let =state = KernelReactor(
     identity: identity,
     words: words,
     polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: readyCount,
+    readyCursor: readyCursor,
+    alwaysReadyCount: alwaysReadyCount,
+    alwaysReadyCursor: alwaysReadyCursor,
+    preferAlwaysReady: preferAlwaysReady,
     capacity: capacity,
     activeCount: activeCount,
     freeHead: freeHead,
@@ -1511,13 +1723,16 @@ function closeExpected(
       code: code,
     ),
     DescriptorFound(=next, descriptor) => {
-      let =unregistered = unregister(reactor: next, slot: slot)
+      let Unregistered(=unregistered, removalCode) = unregister(reactor: next, slot: slot)
       let status = hostClose(descriptor: descriptor).value
       let code = hostErrno.value
-      produce if (status == 0) {
+      produce if (status == 0 && removalCode == 0) {
         produce KernelRegistrationClosed(reactor: unregistered)
       } else {
-        produce KernelRegistrationCloseFailed(reactor: unregistered, code: code)
+        produce KernelRegistrationCloseFailed(
+          reactor: unregistered,
+          code: if (removalCode != 0) { produce removalCode } else { produce code },
+        )
       }
     },
   }
@@ -1623,24 +1838,36 @@ function closeAll(
   reactor: =Kernel,
   firstError: Int,
 ): Result<Closed, KernelFailure> {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   if (activeCount == 0) {
+    let status = reactorClose(rfd: HostInt(value: rfd)).value
+    let code = hostErrno.value
     releaseSlotWords(of: words)
     releasePollDescriptors(of: polls)
-    return if (firstError == 0) {
+    releaseReadyTokens(of: tokens)
+    releaseReadyEvents(of: events)
+    return if (firstError == 0 && status == 0) {
       produce Ok(Closed)
     } else {
-      produce Err(KernelFailure(code: firstError))
+      produce Err(KernelFailure(code: if (firstError != 0) { produce firstError } else { produce code }))
     }
   }
   let lastIndex = exactSubtract(left: activeCount, right: 1)
   let slot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: lastIndex)).value
   let descriptor = pollDescriptor(of: *polls, index: lastIndex)
-  let =next = unregister(
+  let Unregistered(=next, removalCode) = unregister(
     reactor: KernelReactor(
       identity: identity,
       words: words,
       polls: polls,
+      tokens: tokens,
+      events: events,
+      rfd: rfd,
+      readyCount: readyCount,
+      readyCursor: readyCursor,
+      alwaysReadyCount: alwaysReadyCount,
+      alwaysReadyCursor: alwaysReadyCursor,
+      preferAlwaysReady: preferAlwaysReady,
       capacity: capacity,
       activeCount: activeCount,
       freeHead: freeHead,
@@ -1649,7 +1876,15 @@ function closeAll(
   )
   let status = hostClose(descriptor: descriptor).value
   let code = hostErrno.value
-  let nextError = if (status != 0 && firstError == 0) { produce code } else { produce firstError }
+  let nextError = if (firstError != 0) {
+    produce firstError
+  } else if (removalCode != 0) {
+    produce removalCode
+  } else if (status != 0) {
+    produce code
+  } else {
+    produce 0
+  }
   return closeAll(reactor: next, firstError: nextError)
 }
 
@@ -1669,13 +1904,21 @@ function register(
   interest: HostShort,
   family: Int,
 ): =RegisterStep {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   if (descriptor == invalidDescriptor) {
     return RegistrationFailed(
       reactor: KernelReactor(
         identity: identity,
         words: words,
         polls: polls,
+        tokens: tokens,
+        events: events,
+        rfd: rfd,
+        readyCount: readyCount,
+        readyCursor: readyCursor,
+        alwaysReadyCount: alwaysReadyCount,
+        alwaysReadyCursor: alwaysReadyCursor,
+        preferAlwaysReady: preferAlwaysReady,
         capacity: capacity,
         activeCount: activeCount,
         freeHead: freeHead,
@@ -1689,6 +1932,14 @@ function register(
         identity: identity,
         words: words,
         polls: polls,
+        tokens: tokens,
+        events: events,
+        rfd: rfd,
+        readyCount: readyCount,
+        readyCursor: readyCursor,
+        alwaysReadyCount: alwaysReadyCount,
+        alwaysReadyCursor: alwaysReadyCursor,
+        preferAlwaysReady: preferAlwaysReady,
         capacity: capacity,
         activeCount: activeCount,
         freeHead: freeHead,
@@ -1701,12 +1952,20 @@ function register(
   // Never wrap a generation: an ancient token must remain stale forever.
   // Exhausting one slot retires only that slot and continues through the
   // bounded free list. Eventually ENOSPC is explicit rather than ABA.
-  if (previousGeneration == 9007199254740991) {
+  if (previousGeneration == 140737488355327) {
     return register(
       reactor: KernelReactor(
         identity: identity,
         words: words,
         polls: polls,
+        tokens: tokens,
+        events: events,
+        rfd: rfd,
+        readyCount: readyCount,
+        readyCursor: readyCursor,
+        alwaysReadyCount: alwaysReadyCount,
+        alwaysReadyCursor: alwaysReadyCursor,
+        preferAlwaysReady: preferAlwaysReady,
         capacity: capacity,
         activeCount: activeCount,
         freeHead: nextFree,
@@ -1718,6 +1977,59 @@ function register(
     )
   }
   let generation = exactAdd(left: previousGeneration, right: 1)
+  let status = reactorSet(
+    rfd: HostInt(value: rfd),
+    fd: descriptor,
+    interestBits: interestBits(interest: interest),
+    token: HostWord(value: exactAdd(
+      left: exactMultiply(left: generation, right: 65536),
+      right: freeHead,
+    )),
+    isAdd: HostInt(value: 1),
+  ).value
+  let code = hostErrno.value
+  let alwaysReady = status < 0 && code == operationNotPermitted.value
+  let DuplicateCheck(=polls, duplicate) = if (alwaysReady) {
+    produce checkDuplicate(polls: polls, descriptor: descriptor, activeCount: activeCount, index: 0)
+  } else {
+    produce DuplicateCheck(polls: polls, found: false)
+  }
+  if (duplicate) {
+    return RegistrationFailed(reactor: KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      tokens: tokens,
+      events: events,
+      rfd: rfd,
+      readyCount: readyCount,
+      readyCursor: readyCursor,
+      alwaysReadyCount: alwaysReadyCount,
+      alwaysReadyCursor: alwaysReadyCursor,
+      preferAlwaysReady: preferAlwaysReady,
+      capacity: capacity,
+      activeCount: activeCount,
+      freeHead: freeHead,
+    ), code: alreadyExists.value)
+  }
+  if (status < 0 && !alwaysReady) {
+    return RegistrationFailed(reactor: KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      tokens: tokens,
+      events: events,
+      rfd: rfd,
+      readyCount: readyCount,
+      readyCursor: readyCursor,
+      alwaysReadyCount: alwaysReadyCount,
+      alwaysReadyCursor: alwaysReadyCursor,
+      preferAlwaysReady: preferAlwaysReady,
+      capacity: capacity,
+      activeCount: activeCount,
+      freeHead: freeHead,
+    ), code: code)
+  }
   setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: generationRegion, slot: freeHead), value: HostWord(value: generation))
   setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: freeHead), value: HostWord(value: kind))
   setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: freeHead), value: HostWord(value: activeCount))
@@ -1725,11 +2037,28 @@ function register(
   setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: activeCount), value: HostWord(value: freeHead))
   setPollDescriptor(of: *polls, index: activeCount, value: descriptor)
   setPollInterest(of: *polls, index: activeCount, value: interest)
+  setPollResult(
+    of: *polls,
+    index: activeCount,
+    value: HostShort(value: if (alwaysReady) { produce 1 } else { produce 0 }),
+  )
   return RegistrationAdded(
     reactor: KernelReactor(
       identity: identity,
       words: words,
       polls: polls,
+      tokens: tokens,
+      events: events,
+      rfd: rfd,
+      readyCount: readyCount,
+      readyCursor: readyCursor,
+      alwaysReadyCount: if (alwaysReady) {
+        produce exactAdd(left: alwaysReadyCount, right: 1)
+      } else {
+        produce alwaysReadyCount
+      },
+      alwaysReadyCursor: alwaysReadyCursor,
+      preferAlwaysReady: preferAlwaysReady,
       capacity: capacity,
       activeCount: exactAdd(left: activeCount, right: 1),
       freeHead: nextFree,
@@ -1740,30 +2069,77 @@ function register(
   )
 }
 
-function unregister(reactor: =Kernel, slot: Int): =Kernel {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+type =DuplicateCheck = DuplicateCheck(polls: =PollDescriptors, found: Bool)
+
+function checkDuplicate(
+  polls: =PollDescriptors,
+  descriptor: RawDescriptor,
+  activeCount: Int,
+  index: Int,
+): =DuplicateCheck {
+  if (index == activeCount) {
+    return DuplicateCheck(polls: polls, found: false)
+  }
+  return if (pollDescriptor(of: *polls, index: index) == descriptor) {
+    produce DuplicateCheck(polls: polls, found: true)
+  } else {
+    produce checkDuplicate(
+      polls: polls,
+      descriptor: descriptor,
+      activeCount: activeCount,
+      index: exactAdd(left: index, right: 1),
+    )
+  }
+}
+
+type =UnregisterStep = Unregistered(reactor: =Kernel, code: Int)
+
+function unregister(reactor: =Kernel, slot: Int): =UnregisterStep {
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   let activeIndex = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot)).value
   let lastIndex = exactSubtract(left: activeCount, right: 1)
+  let descriptor = pollDescriptor(of: *polls, index: activeIndex)
+  let alwaysReady = pollResult(of: *polls, index: activeIndex).value == 1
+  let removalCode = if (alwaysReady) {
+    produce 0
+  } else {
+    let removal = reactorDel(rfd: HostInt(value: rfd), fd: descriptor).value
+    produce if (removal < 0) { produce hostErrno.value } else { produce 0 }
+  }
   if (activeIndex != lastIndex) {
     let movedSlot = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: lastIndex)).value
     let movedDescriptor = pollDescriptor(of: *polls, index: lastIndex)
     let movedInterest = pollInterest(of: *polls, index: lastIndex)
+    let movedMarker = pollResult(of: *polls, index: lastIndex)
     setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeSlotRegion, slot: activeIndex), value: HostWord(value: movedSlot))
     setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: movedSlot), value: HostWord(value: activeIndex))
     setPollDescriptor(of: *polls, index: activeIndex, value: movedDescriptor)
     setPollInterest(of: *polls, index: activeIndex, value: movedInterest)
+    setPollResult(of: *polls, index: activeIndex, value: movedMarker)
   }
   setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: slot), value: HostWord(value: freeKind))
   setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot), value: HostWord(value: -1))
   setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: freeNextRegion, slot: slot), value: HostWord(value: freeHead))
-  return KernelReactor(
+  return Unregistered(reactor: KernelReactor(
     identity: identity,
     words: words,
     polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: readyCount,
+    readyCursor: readyCursor,
+    alwaysReadyCount: if (alwaysReady) {
+      produce exactSubtract(left: alwaysReadyCount, right: 1)
+    } else {
+      produce alwaysReadyCount
+    },
+    alwaysReadyCursor: alwaysReadyCursor,
+    preferAlwaysReady: preferAlwaysReady,
     capacity: capacity,
     activeCount: lastIndex,
     freeHead: slot,
-  )
+  ), code: removalCode)
 }
 
 type =ValidationStep =
@@ -1777,7 +2153,7 @@ function validate(
   generation: Int,
   expectedKind: Int,
 ): =ValidationStep {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   let sameIdentity = match identities.compare(left: identity, right: tokenIdentity) {
     SameIdentity => true,
     DifferentIdentity => false,
@@ -1793,6 +2169,14 @@ function validate(
     identity: identity,
     words: words,
     polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: readyCount,
+    readyCursor: readyCursor,
+    alwaysReadyCount: alwaysReadyCount,
+    alwaysReadyCursor: alwaysReadyCursor,
+    preferAlwaysReady: preferAlwaysReady,
     capacity: capacity,
     activeCount: activeCount,
     freeHead: freeHead,
@@ -1824,7 +2208,7 @@ function descriptorFor(
   ) {
     RegistrationRejected(=next, code) => DescriptorRejected(reactor: next, code: code),
     RegistrationValid(=next) => {
-      let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = next
+      let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = next
       let activeIndex = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot)).value
       let descriptor = pollDescriptor(of: *polls, index: activeIndex)
       produce DescriptorFound(
@@ -1832,6 +2216,14 @@ function descriptorFor(
           identity: identity,
           words: words,
           polls: polls,
+          tokens: tokens,
+          events: events,
+          rfd: rfd,
+          readyCount: readyCount,
+          readyCursor: readyCursor,
+          alwaysReadyCount: alwaysReadyCount,
+          alwaysReadyCursor: alwaysReadyCursor,
+          preferAlwaysReady: preferAlwaysReady,
           capacity: capacity,
           activeCount: activeCount,
           freeHead: freeHead,
@@ -1848,7 +2240,7 @@ function changeKindAndInterest(
   kind: Int,
   interest: HostShort,
 ): =KernelWatchStep {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   let activeIndex = slotWord(of: *words, index: slotIndex(capacity: capacity, region: activeIndexRegion, slot: slot)).value
   if (activeIndex < 0 || activeIndex >= activeCount) {
     return KernelWatchFailed(
@@ -1856,6 +2248,14 @@ function changeKindAndInterest(
         identity: identity,
         words: words,
         polls: polls,
+        tokens: tokens,
+        events: events,
+        rfd: rfd,
+        readyCount: readyCount,
+        readyCursor: readyCursor,
+        alwaysReadyCount: alwaysReadyCount,
+        alwaysReadyCursor: alwaysReadyCursor,
+        preferAlwaysReady: preferAlwaysReady,
         capacity: capacity,
         activeCount: activeCount,
         freeHead: freeHead,
@@ -1863,22 +2263,77 @@ function changeKindAndInterest(
       code: invalidArgument.value,
     )
   }
+  let descriptor = pollDescriptor(of: *polls, index: activeIndex)
+  let generation = slotWord(of: *words, index: slotIndex(capacity: capacity, region: generationRegion, slot: slot)).value
+  let status = if (pollResult(of: *polls, index: activeIndex).value == 1) {
+    produce 0
+  } else {
+    produce reactorSet(
+      rfd: HostInt(value: rfd),
+      fd: descriptor,
+      interestBits: interestBits(interest: interest),
+      token: HostWord(value: exactAdd(
+        left: exactMultiply(left: generation, right: 65536),
+        right: slot,
+      )),
+      isAdd: HostInt(value: 0),
+    ).value
+  }
+  let code = hostErrno.value
+  if (status < 0) {
+    return KernelWatchFailed(reactor: KernelReactor(
+      identity: identity,
+      words: words,
+      polls: polls,
+      tokens: tokens,
+      events: events,
+      rfd: rfd,
+      readyCount: readyCount,
+      readyCursor: readyCursor,
+      alwaysReadyCount: alwaysReadyCount,
+      alwaysReadyCursor: alwaysReadyCursor,
+      preferAlwaysReady: preferAlwaysReady,
+      capacity: capacity,
+      activeCount: activeCount,
+      freeHead: freeHead,
+    ), code: code)
+  }
   setSlotWord(of: *words, index: slotIndex(capacity: capacity, region: kindRegion, slot: slot), value: HostWord(value: kind))
   setPollInterest(of: *polls, index: activeIndex, value: interest)
   return KernelWatching(reactor: KernelReactor(
     identity: identity,
     words: words,
     polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: readyCount,
+    readyCursor: readyCursor,
+    alwaysReadyCount: alwaysReadyCount,
+    alwaysReadyCursor: alwaysReadyCursor,
+    preferAlwaysReady: preferAlwaysReady,
     capacity: capacity,
     activeCount: activeCount,
     freeHead: freeHead,
   ))
 }
 
+function interestBits(interest: HostShort): HostInt {
+  let readable = match flagPresence(value: interest.value, flag: pollReadable.value) {
+    FlagPresent => 1,
+    FlagAbsent => 0,
+  }
+  let writable = match flagPresence(value: interest.value, flag: pollWritable.value) {
+    FlagPresent => 2,
+    FlagAbsent => 0,
+  }
+  return HostInt(value: exactAdd(left: readable, right: writable))
+}
+
 type =DescriptorFamily = DescriptorFamily(reactor: =Kernel, family: Int)
 
 function descriptorFamily(reactor: =Kernel, slot: Int): =DescriptorFamily {
-  let KernelReactor(identity, =words, =polls, capacity, activeCount, freeHead) = reactor
+  let KernelReactor(identity, =words, =polls, =tokens, =events, rfd, readyCount, readyCursor, alwaysReadyCount, alwaysReadyCursor, preferAlwaysReady, capacity, activeCount, freeHead) = reactor
   let found = slotWord(
     of: *words,
     index: slotIndex(capacity: capacity, region: familyRegion, slot: slot),
@@ -1887,6 +2342,14 @@ function descriptorFamily(reactor: =Kernel, slot: Int): =DescriptorFamily {
     identity: identity,
     words: words,
     polls: polls,
+    tokens: tokens,
+    events: events,
+    rfd: rfd,
+    readyCount: readyCount,
+    readyCursor: readyCursor,
+    alwaysReadyCount: alwaysReadyCount,
+    alwaysReadyCursor: alwaysReadyCursor,
+    preferAlwaysReady: preferAlwaysReady,
     capacity: capacity,
     activeCount: activeCount,
     freeHead: freeHead,
