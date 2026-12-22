@@ -194,28 +194,43 @@ import { type ImportedExternType, type CodegenLowerEnv } from "file:./check.uno"
 import { type LoadedModule, type ModuleMerkleKey, LoadedModule, SourceImplementation, CanonicalRuntime, OptimizedWebRuntime } from "file:./modules.uno"
 
 type Alias = Alias(name: String, prefix: String)
+/// What a written type says, independent of any one signature table. A nominal
+/// name may turn out to have no known layout; only `staticType` decides that.
+type DeclaredType = DeclaredInt | DeclaredBool | DeclaredFloat | DeclaredNominal(key: String) | DeclaredOther
+/// A parameter or constructor field in declaration order.
+type TypedSlot = TypedSlot(name: String, ty: DeclaredType)
+type ConstructorLayout = ConstructorLayout(name: String, fields: List<TypedSlot>)
+/// How one value crosses a private source entry.
+type NativeWord = TaggedWord | IntWord | BoolWord | FloatWord
 /// Every signature has a borrowed C entry. Source functions also have an owning
-/// tail entry, and constructors with fields have two owning entries: one that
-/// allocates and one that may rebuild a dead block in place.
-type NativeCallAbi = BorrowedCall | OwningSourceCall | OwningConstructorCall
+/// tail entry, whose parameter words follow from their types. Its result word is
+/// stored because tail calls can require a tagged result (see `resultWord`).
+/// Constructors with fields have two owning entries: one that allocates and one
+/// that may rebuild a dead block in place.
+type NativeCallAbi = BorrowedCall | OwningSourceCall(result: NativeWord) | OwningConstructorCall
 type FnSig =
-  | FnSig(mangled: String, params: List<String>, abi: NativeCallAbi, result: StaticScalar)
-  | ModuleValue(mangled: String, scalar: StaticScalar)
+  | FnSig(mangled: String, params: List<TypedSlot>, abi: NativeCallAbi, result: DeclaredType)
+  | ModuleValue(mangled: String, ty: DeclaredType)
+  /// Locates a declared type in `SigTable.nominals`.
+  | NominalType(mangled: String, index: Int)
 
 function fnSigMangled(signature: FnSig): String {
   return match signature {
-    FnSig(mangled, _, _, _) | ModuleValue(mangled, _) => mangled,
+    FnSig(mangled, _, _, _) | ModuleValue(mangled, _) | NominalType(mangled, _) => mangled,
   }
 }
 
 type ExprPosition = ValuePosition | ReturnPosition
-type NativeCallTransfer = BorrowedInvocation | OwnedInvocation | ConstructorInvocation
+type SourceEntry = SourceEntry(symbol: String, parameters: List<NativeWord>, result: NativeWord)
+type NativeCallTransfer = BorrowedInvocation | OwnedInvocation(entry: SourceEntry) | ConstructorInvocation
 /// What the types written in the program prove about a value's representation.
-/// `UnknownValue` covers every heap value and everything unproven, including
-/// parameters whose type is a type variable. The kind of an emitted value is
-/// part of its spelling (see `valueScalar`), so the two cannot disagree.
-type StaticScalar = StaticInt | StaticBool | StaticFloat | StaticUnit | UnknownValue
-type LocalSlot = LocalSlot(slot: String, scalar: StaticScalar)
+/// `StaticNominal` is a heap value built by one of the constructors at `index`
+/// in `SigTable.nominals`. `UnknownValue` covers every other heap value and
+/// everything unproven, including parameters whose type is a type variable. The
+/// kind of an emitted value is part of its spelling (see `valueScalar`), so the
+/// two cannot disagree.
+type StaticType = StaticInt | StaticBool | StaticFloat | StaticUnit | StaticNominal(index: Int) | UnknownValue
+type LocalSlot = LocalSlot(slot: String, scalar: StaticType)
 /// One entry of the lexical stack at the current emission point, newest first.
 /// Reads after the current expression sit above the bindings they can resolve
 /// to, so a read is a binding's last use when no newer entry names it.
@@ -234,11 +249,13 @@ type Local =
   | ReusableBlock(slot: String, arity: Int)
   /// Names this function passes to the host with `*`, below every binding.
   | HostBorrows(names: List<String>)
+  /// This function returns an untagged word. Below every binding.
+  | ReturnsWord(word: NativeWord)
 /// A host function may keep a borrowed address after its call returns, so a
 /// local borrowed anywhere in the function keeps its value until its scope ends.
 type LocalLifetime = UntilLastUse | WholeScope
 type LocalRead = LocalRead(binding: LocalSlot, isLastUse: Bool)
-type SlotScalar = SlotScalar(slot: String, scalar: StaticScalar)
+type SlotScalar = SlotScalar(slot: String, scalar: StaticType)
 type InternedStr =
   | InternedString(text: String, id: Int, limit: Int)
   /// Marks the first ID owned by one isolated emission job. New entries are
@@ -257,11 +274,13 @@ export type SigTable = SigTable(
   private q1: SigQuad,
   private q2: SigQuad,
   private q3: SigQuad,
+  /// Constructors of each declared type, at the index its `NominalType` names.
+  private nominals: List<NamedValue<List<ConstructorLayout>>>,
 )
 
 function emptySigTable(): SigTable {
   let empty = SigQuad(b0: [], b1: [], b2: [], b3: [])
-  return SigTable(q0: empty, q1: empty, q2: empty, q3: empty)
+  return SigTable(q0: empty, q1: empty, q2: empty, q3: empty, nominals: [])
 }
 
 function sigHash16(mangled: String): Int {
@@ -325,14 +344,28 @@ function sigTableInsertIfAbsent(sigs: SigTable, binding: FnSig): SigTable {
       let hi = match h / 4 { Ok(v) => v, Err(_) => 0 }
       let lo = match h % 4 { Ok(v) => v, Err(_) => 0 }
       produce if (hi == 0) {
-        produce SigTable(q0: sigQuadPrepend(q: sigs.q0, slot: lo, item: binding), q1: sigs.q1, q2: sigs.q2, q3: sigs.q3)
+        produce SigTable(q0: sigQuadPrepend(q: sigs.q0, slot: lo, item: binding), q1: sigs.q1, q2: sigs.q2, q3: sigs.q3, nominals: sigs.nominals)
       } else if (hi == 1) {
-        produce SigTable(q0: sigs.q0, q1: sigQuadPrepend(q: sigs.q1, slot: lo, item: binding), q2: sigs.q2, q3: sigs.q3)
+        produce SigTable(q0: sigs.q0, q1: sigQuadPrepend(q: sigs.q1, slot: lo, item: binding), q2: sigs.q2, q3: sigs.q3, nominals: sigs.nominals)
       } else if (hi == 2) {
-        produce SigTable(q0: sigs.q0, q1: sigs.q1, q2: sigQuadPrepend(q: sigs.q2, slot: lo, item: binding), q3: sigs.q3)
+        produce SigTable(q0: sigs.q0, q1: sigs.q1, q2: sigQuadPrepend(q: sigs.q2, slot: lo, item: binding), q3: sigs.q3, nominals: sigs.nominals)
       } else {
-        produce SigTable(q0: sigs.q0, q1: sigs.q1, q2: sigs.q2, q3: sigQuadPrepend(q: sigs.q3, slot: lo, item: binding))
+        produce SigTable(q0: sigs.q0, q1: sigs.q1, q2: sigs.q2, q3: sigQuadPrepend(q: sigs.q3, slot: lo, item: binding), nominals: sigs.nominals)
       }
+    },
+  }
+}
+
+/// Record the constructors of one declared type, whose name is its `nominalKey`.
+function sigTableInsertNominal(sigs: SigTable, nominal: NamedValue<List<ConstructorLayout>>): SigTable {
+  return match lookupSignature(sigs: sigs, mangled: nominal.name) {
+    Some(_) => sigs,
+    None => {
+      let index = match list.length(of: sigs.nominals) { Ok(value) => value, Err(_) => panic("native type table overflow") }
+      let named = sigTableInsertIfAbsent(sigs: sigs, binding: NominalType(mangled: nominal.name, index: index))
+      produce SigTable(
+        q0: named.q0, q1: named.q1, q2: named.q2, q3: named.q3, nominals: list.append(item: nominal, onto: sigs.nominals),
+      )
     },
   }
 }
@@ -889,14 +922,12 @@ function serializeSigList(xs: List<FnSig>, builder: =Builder): =Builder {
     [] => builder,
     [sig, ...rest] => {
       let line = match sig {
-        FnSig(mangled: mangled, params: params, abi: OwningSourceCall, result: result) =>
-          "O\t" + mangled + "\t" + util.join(parts: params, sep: ",") + "\t" + scalarCode(scalar: result) + "\n",
-        FnSig(mangled: mangled, params: params, abi: BorrowedCall, result: result) =>
-          "B\t" + mangled + "\t" + util.join(parts: params, sep: ",") + "\t" + scalarCode(scalar: result) + "\n",
-        FnSig(mangled: mangled, params: params, abi: OwningConstructorCall, result: result) =>
-          "C\t" + mangled + "\t" + util.join(parts: params, sep: ",") + "\t" + scalarCode(scalar: result) + "\n",
-        ModuleValue(mangled: mangled, scalar: scalar) =>
-          "V\t" + mangled + "\t\t" + scalarCode(scalar: scalar) + "\n",
+        FnSig(mangled: mangled, params: params, abi: abi, result: result) =>
+          abiCode(abi: abi) + "\t" + mangled + "\t" + serializeSlots(slots: params) + "\t" + typeCode(ty: result) + "\n",
+        ModuleValue(mangled: mangled, ty: ty) =>
+          "V\t" + mangled + "\t\t" + typeCode(ty: ty) + "\n",
+        // Written from `SigTable.nominals`; the index is local to one table.
+        NominalType(mangled: _, index: _) => "",
       }
       produce serializeSigList(xs: rest, builder: appendBuilder(builder: builder, text: line))
     },
@@ -916,7 +947,71 @@ function serializeSigTable(sigs: SigTable): String {
   let =b2 = serializeSigQuad(q: sigs.q1, builder: b1)
   let =b3 = serializeSigQuad(q: sigs.q2, builder: b2)
   let =b4 = serializeSigQuad(q: sigs.q3, builder: b3)
-  return textBuilder.finish(builder: b4)
+  return textBuilder.finish(builder: serializeNominals(nominals: sigs.nominals, builder: b4))
+}
+
+function serializeNominals(nominals: List<NamedValue<List<ConstructorLayout>>>, builder: =Builder): =Builder {
+  return match nominals {
+    [] => builder,
+    [nominal, ...rest] => serializeNominals(nominals: rest, builder: appendBuilder(
+      builder: builder,
+      text: "T\t" + nominal.name + "\t" + util.join(
+        parts: list.map(over: nominal.value, transform: (item: ConstructorLayout) => item.name + "=" + serializeSlots(slots: item.fields)),
+        sep: ";",
+      ) + "\t\n",
+    )),
+  }
+}
+
+function serializeSlots(slots: List<TypedSlot>): String {
+  return util.join(parts: list.map(over: slots, transform: (item: TypedSlot) => item.name + ":" + typeCode(ty: item.ty)), sep: ",")
+}
+
+function abiCode(abi: NativeCallAbi): String {
+  return match abi {
+    BorrowedCall => "B",
+    OwningConstructorCall => "C",
+    OwningSourceCall(TaggedWord) => "O",
+    OwningSourceCall(IntWord) => "Oi",
+    OwningSourceCall(BoolWord) => "Ob",
+    OwningSourceCall(FloatWord) => "Of",
+  }
+}
+
+function abiFromCode(code: String): NativeCallAbi {
+  return match code {
+    "B" => BorrowedCall,
+    "C" => OwningConstructorCall,
+    "O" => OwningSourceCall(result: TaggedWord),
+    "Oi" => OwningSourceCall(result: IntWord),
+    "Ob" => OwningSourceCall(result: BoolWord),
+    "Of" => OwningSourceCall(result: FloatWord),
+    _ => panic("invalid native signature kind: " + code),
+  }
+}
+
+function typeCode(ty: DeclaredType): String {
+  return match ty {
+    DeclaredInt => "i",
+    DeclaredBool => "b",
+    DeclaredFloat => "f",
+    DeclaredNominal(key) => key,
+    DeclaredOther => "-",
+  }
+}
+
+function typeFromCode(code: String): DeclaredType {
+  return match code {
+    "i" => DeclaredInt,
+    "b" => DeclaredBool,
+    "f" => DeclaredFloat,
+    "-" => DeclaredOther,
+    _ => if (util.startsWith(s: code, prefix: nominalKeyPrefix) == Yes) {
+      produce DeclaredNominal(key: code)
+    } else {
+      produce panic("invalid native signature type: " + code)
+    },
+  }
 }
 
 function unoValParamTypes(n: Int, acc: String): String {
@@ -932,12 +1027,13 @@ function declaresFromSigList(xs: List<FnSig>, prefixWithUnderscore: String, buil
     [] => builder,
     [sig, ...rest] => {
       let piece = match sig {
-        FnSig(mangled: mangled, params: params, abi: OwningSourceCall, result: _) =>
+        FnSig(mangled: mangled, params: params, abi: OwningSourceCall(result: result), result: _) =>
           if (util.startsWith(s: mangled, prefix: prefixWithUnderscore) == Yes) {
             let n = match list.length(of: params) { Ok(v) => v, Err(_) => 0 }
-            let pts = unoValParamTypes(n: n, acc: "")
-            produce "declare %UnoVal @" + mangled + "(" + pts + ")\n"
-              + "declare hidden tailcc %UnoVal @" + owningFunctionName(mangled: mangled) + "(" + pts + ")\n"
+            let entry = sourceEntry(mangled: mangled, params: params, result: result)
+            produce "declare %UnoVal @" + mangled + "(" + unoValParamTypes(n: n, acc: "") + ")\n"
+              + "declare hidden tailcc " + wordIr(word: entry.result) + " @" + entry.symbol + "("
+              + util.join(parts: list.map(over: entry.parameters, transform: (item: NativeWord) => wordIr(word: item)), sep: ", ") + ")\n"
           } else { produce "" },
         FnSig(mangled: mangled, params: params, abi: BorrowedCall, result: _) =>
           if (util.startsWith(s: mangled, prefix: prefixWithUnderscore) == Yes) {
@@ -953,12 +1049,13 @@ function declaresFromSigList(xs: List<FnSig>, prefixWithUnderscore: String, buil
               + "declare hidden tailcc %UnoVal @" + owningFunctionName(mangled: mangled) + "(" + pts + ")\n"
               + "declare hidden tailcc %UnoVal @" + rebuildingConstructorName(mangled: mangled) + "(ptr, " + pts + ")\n"
           } else { produce "" },
-        ModuleValue(mangled: mangled, scalar: _) =>
+        ModuleValue(mangled: mangled, ty: _) =>
           if (util.startsWith(s: mangled, prefix: prefixWithUnderscore) == Yes) {
             let pLen = string.length(of: prefixWithUnderscore)
             let localName = string.slice(of: mangled, from: pLen, to: string.length(of: mangled))
             produce "declare %UnoVal @" + prefixWithUnderscore + "get_" + localName + "()\n"
           } else { produce "" },
+        NominalType(mangled: _, index: _) => "",
       }
       produce declaresFromSigList(
         xs: rest,
@@ -1025,6 +1122,8 @@ function buildModuleDeclares(sigs: SigTable, decls: List<Decl>, prefix: String):
 function mergeSigList(xs: List<FnSig>, target: SigTable): SigTable {
   return match xs {
     [] => target,
+    // Indices belong to the source table; `mergeSigTable` assigns new ones.
+    [NominalType(mangled: _, index: _), ...rest] => mergeSigList(xs: rest, target: target),
     [sig, ...rest] => mergeSigList(xs: rest, target: sigTableInsertIfAbsent(sigs: target, binding: sig)),
   }
 }
@@ -1040,7 +1139,9 @@ function mergeSigTable(src: SigTable, dst: SigTable): SigTable {
   let s1 = mergeSigQuad(q: src.q0, target: dst)
   let s2 = mergeSigQuad(q: src.q1, target: s1)
   let s3 = mergeSigQuad(q: src.q2, target: s2)
-  return mergeSigQuad(q: src.q3, target: s3)
+  let s4 = mergeSigQuad(q: src.q3, target: s3)
+  return list.fold(over: src.nominals, from: s4, with: (accumulated: SigTable, item: NamedValue<List<ConstructorLayout>>) =>
+    sigTableInsertNominal(sigs: accumulated, nominal: item))
 }
 
 function splitAsciiBytes(buf: Bytes, sepByte: Bytes, from: Int, total: Int, acc: List<String>): List<String> {
@@ -1072,12 +1173,26 @@ function splitAsciiBytes(buf: Bytes, sepByte: Bytes, from: Int, total: Int, acc:
   }
 }
 
-function parseParamsCsv(csv: String): List<String> {
-  if (csv == "") {
+function splitAscii(text: String, separator: String): List<String> {
+  if (text == "") {
     return []
   }
-  let b = bytes.fromUtf8(of: csv)
-  return splitAsciiBytes(buf: b, sepByte: bytes.fromUtf8(of: ","), from: 0, total: bytes.length(of: b), acc: [])
+  let b = bytes.fromUtf8(of: text)
+  return splitAsciiBytes(buf: b, sepByte: bytes.fromUtf8(of: separator), from: 0, total: bytes.length(of: b), acc: [])
+}
+
+function parseSlots(csv: String): List<TypedSlot> {
+  return list.map(over: splitAscii(text: csv, separator: ","), transform: (item: String) => match splitAscii(text: item, separator: ":") {
+    [name, code] => TypedSlot(name: name, ty: typeFromCode(code: code)),
+    _ => panic("invalid cached native parameter: " + item),
+  })
+}
+
+function parseLayouts(text: String): List<ConstructorLayout> {
+  return list.map(over: splitAscii(text: text, separator: ";"), transform: (item: String) => match splitAscii(text: item, separator: "=") {
+    [name, fields] => ConstructorLayout(name: name, fields: parseSlots(csv: fields)),
+    _ => panic("invalid cached native constructor: " + item),
+  })
 }
 
 function parseSigsLines(lines: List<String>, sigs: SigTable): SigTable {
@@ -1089,10 +1204,11 @@ function parseSigsLines(lines: List<String>, sigs: SigTable): SigTable {
       let lb = bytes.fromUtf8(of: line)
       let parts = splitAsciiBytes(buf: lb, sepByte: bytes.fromUtf8(of: "\t"), from: 0, total: bytes.length(of: lb), acc: [])
       let next = match parts {
-        ["O", mangled, pCsv, result] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(mangled: mangled, params: parseParamsCsv(csv: pCsv), abi: OwningSourceCall, result: scalarFromCode(code: result))),
-        ["B", mangled, pCsv, result] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(mangled: mangled, params: parseParamsCsv(csv: pCsv), abi: BorrowedCall, result: scalarFromCode(code: result))),
-        ["C", mangled, pCsv, result] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(mangled: mangled, params: parseParamsCsv(csv: pCsv), abi: OwningConstructorCall, result: scalarFromCode(code: result))),
-        ["V", mangled, _, scalar] => sigTableInsertIfAbsent(sigs: sigs, binding: ModuleValue(mangled: mangled, scalar: scalarFromCode(code: scalar))),
+        ["V", mangled, _, ty] => sigTableInsertIfAbsent(sigs: sigs, binding: ModuleValue(mangled: mangled, ty: typeFromCode(code: ty))),
+        ["T", key, constructors, _] => sigTableInsertNominal(sigs: sigs, nominal: NamedValue(name: key, value: parseLayouts(text: constructors))),
+        [abi, mangled, pCsv, result] => sigTableInsertIfAbsent(sigs: sigs, binding: FnSig(
+          mangled: mangled, params: parseSlots(csv: pCsv), abi: abiFromCode(code: abi), result: typeFromCode(code: result),
+        )),
         _ => panic("invalid cached native signature: " + line),
       }
       produce parseSigsLines(lines: rest, sigs: next)
@@ -1182,8 +1298,8 @@ function prepareModularUnitsGo(
         slotScalars: [],
       )
       let =st1 = emitImportedExternCarrierAdapters(types: externTypes, prefix: prefix, st: st0)
-      let =st2 = emitTypeHelpers(decls: lowered.decls, prefix: prefix, st: st1)
-      let =st3 = registerFnSigs(decls: lowered.decls, prefix: prefix, st: st2, overridden: overridden)
+      let =st2 = emitTypeHelpers(decls: lowered.decls, prefix: prefix, aliases: aliases, st: st1)
+      let =st3 = registerFnSigs(decls: lowered.decls, prefix: prefix, aliases: aliases, st: st2, overridden: overridden)
       let EmitSt(=discardBuf, localMeta) = st3
       textBuilder.discard(builder: discardBuf)
       let mySigsText = serializeSigTable(sigs: localMeta.sigs)
@@ -1271,7 +1387,7 @@ export function emitPreparedModularUnitIr(
     prefix: unit.prefix,
     st: st0,
   )
-  let =st2 = emitTypeHelpers(decls: unit.lowered.decls, prefix: unit.prefix, st: st1)
+  let =st2 = emitTypeHelpers(decls: unit.lowered.decls, prefix: unit.prefix, aliases: unit.aliases, st: st1)
   let =st3 = if (useParallelDecls == Yes) {
     produce emitDeclsAdaptive(
       decls: unit.lowered.decls,
@@ -7395,6 +7511,15 @@ function runtimeInternalFastWrappers(seed: Int): String {
     + "  %value = load %UnoVal, ptr %slot, align 8\n"
     + "  call void @uno_arc_release_fast(%UnoVal %value)\n"
     + "  ret void\n}\n\n"
+    + "; Borrow one field of a value whose static type fixes its constructor. The caller\n"
+    + "; keeps %value alive and retains the field before it lets %value go.\n"
+    + "define internal %UnoVal @uno_named_field_at(%UnoVal %value, i64 %index) alwaysinline {\nentry:\n"
+    + "  %payload = extractvalue %UnoVal %value, 1\n"
+    + "  %header = inttoptr i64 %payload to ptr\n"
+    + "  %fields = getelementptr %UnoArcNamed, ptr %header, i64 1\n"
+    + "  %slot = getelementptr %UnoVal, ptr %fields, i64 %index\n"
+    + "  %field = load %UnoVal, ptr %slot, align 8\n"
+    + "  ret %UnoVal %field\n}\n\n"
     + "; Claim a named object of exactly %child_count fields that only this owner\n"
     + "; can reach. The claimed block is dead: its count is zero, its fields belong to\n"
     + "; the caller, and it stays allocated and counted until it is rebuilt or dropped.\n"
@@ -7818,6 +7943,9 @@ function runtimePublicArcDefinitions(seed: Int): String {
       + "define %UnoVal @uno_v_some(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_v_some(%UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_ok(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_v_ok(%UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_v_err(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_v_err(%UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
+      + "define %UnoVal @uno_v_some_owned(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_wrapper_allocate_owned(i64 5, %UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
+      + "define %UnoVal @uno_v_ok_owned(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_wrapper_allocate_owned(i64 6, %UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
+      + "define %UnoVal @uno_v_err_owned(%UnoVal %child) {\nentry:\n  %r = call %UnoVal @uno_arc_wrapper_allocate_owned(i64 7, %UnoVal %child)\n  ret %UnoVal %r\n}\n\n"
       + "define i1 @uno_option_is_some(%UnoVal %value) {\nentry:\n  %r = call i1 @uno_arc_option_is_some(%UnoVal %value)\n  ret i1 %r\n}\n\n"
       + "define %UnoVal @uno_option_unwrap(%UnoVal %value) {\nentry:\n  %r = call %UnoVal @uno_arc_option_unwrap(%UnoVal %value)\n  ret %UnoVal %r\n}\n\n"
       + "define %UnoVal @uno_option_flatten(%UnoVal %value) {\nentry:\n  %r = call %UnoVal @uno_arc_option_flatten(%UnoVal %value)\n  ret %UnoVal %r\n}\n\n"
@@ -9258,7 +9386,13 @@ function runtimeArcDefinitions(seed: Int): String {
       + "failed:\n"
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
+      + "; Every `_owned` constructor takes over the caller's owner of what it stores.\n"
+      + "; Its borrowing counterpart leaves those owners with the caller.\n"
       + "define %UnoVal @uno_arc_wrapper_allocate(i64 %semantic_tag, %UnoVal %child) {\nentry:\n"
+      + "  call void @uno_arc_retain(%UnoVal %child)\n"
+      + "  %value = call %UnoVal @uno_arc_wrapper_allocate_owned(i64 %semantic_tag, %UnoVal %child)\n"
+      + "  ret %UnoVal %value\n}\n\n"
+      + "define %UnoVal @uno_arc_wrapper_allocate_owned(i64 %semantic_tag, %UnoVal %child) {\nentry:\n"
       + "  %is_some = icmp eq i64 %semantic_tag, 5\n"
       + "  %is_ok = icmp eq i64 %semantic_tag, 6\n"
       + "  %is_err = icmp eq i64 %semantic_tag, 7\n"
@@ -9279,7 +9413,6 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %semantic_tag_ptr = getelementptr %UnoArcWrapper, ptr %header, i64 0, i32 1\n"
       + "  store i64 %semantic_tag, ptr %semantic_tag_ptr, align 8\n"
       + "  %child_ptr = getelementptr %UnoArcWrapper, ptr %header, i64 0, i32 2\n"
-      + "  call void @uno_arc_retain(%UnoVal %child)\n"
       + "  store %UnoVal %child, ptr %child_ptr, align 8\n"
       + "  call void @uno_arc_live_inc()\n"
       + "  %payload = ptrtoint ptr %header to i64\n"
@@ -9641,6 +9774,21 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
       + "define %UnoVal @uno_arc_list_array(ptr %items, i64 %length) {\nentry:\n"
+      + "  %value = call %UnoVal @uno_arc_list_array_owned(ptr %items, i64 %length)\n"
+      + "  br label %loop\n"
+      + "loop:\n"
+      + "  %index = phi i64 [ 0, %entry ], [ %next, %retain ]\n"
+      + "  %done = icmp eq i64 %index, %length\n"
+      + "  br i1 %done, label %finish, label %retain\n"
+      + "retain:\n"
+      + "  %slot = getelementptr %UnoVal, ptr %items, i64 %index\n"
+      + "  %item = load %UnoVal, ptr %slot, align 8\n"
+      + "  call void @uno_arc_retain(%UnoVal %item)\n"
+      + "  %next = add nuw i64 %index, 1\n"
+      + "  br label %loop\n"
+      + "finish:\n"
+      + "  ret %UnoVal %value\n}\n\n"
+      + "define %UnoVal @uno_arc_list_array_owned(ptr %items, i64 %length) {\nentry:\n"
       + "  %negative = icmp slt i64 %length, 0\n"
       + "  %too_long = icmp ugt i64 %length, 36028797018963967\n"
       + "  %has_items = icmp sgt i64 %length, 0\n"
@@ -9688,20 +9836,7 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %cache_ptr = getelementptr %UnoArcList, ptr %header, i64 0, i32 5\n"
       + "  store atomic ptr null, ptr %cache_ptr monotonic, align 8\n"
       + "  %stored_items = getelementptr %UnoArcList, ptr %header, i64 1\n"
-      + "  br label %copy_loop\n"
-      + "copy_loop:\n"
-      + "  %index = phi i64 [ 0, %initialize ], [ %next, %copy_body ]\n"
-      + "  %done = icmp eq i64 %index, %length\n"
-      + "  br i1 %done, label %publish, label %copy_body\n"
-      + "copy_body:\n"
-      + "  %source_slot = getelementptr %UnoVal, ptr %items, i64 %index\n"
-      + "  %item = load %UnoVal, ptr %source_slot, align 8\n"
-      + "  call void @uno_arc_retain(%UnoVal %item)\n"
-      + "  %target_slot = getelementptr %UnoVal, ptr %stored_items, i64 %index\n"
-      + "  store %UnoVal %item, ptr %target_slot, align 8\n"
-      + "  %next = add nuw i64 %index, 1\n"
-      + "  br label %copy_loop\n"
-      + "publish:\n"
+      + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %stored_items, ptr align 8 %items, i64 %item_bytes, i1 false)\n"
       + "  call void @uno_arc_live_inc()\n"
       + "  %value = call %UnoVal @uno_arc_list_value(ptr %header, i64 0)\n"
       + "  ret %UnoVal %value\n"
@@ -9709,6 +9844,11 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  call void @uno_panic(ptr @.str.arc.alloc)\n"
       + "  unreachable\n}\n\n"
       + "define %UnoVal @uno_arc_list_node(i64 %node_kind, %UnoVal %item, %UnoVal %base) {\nentry:\n"
+      + "  call void @uno_arc_retain(%UnoVal %item)\n"
+      + "  call void @uno_arc_retain(%UnoVal %base)\n"
+      + "  %value = call %UnoVal @uno_arc_list_node_owned(i64 %node_kind, %UnoVal %item, %UnoVal %base)\n"
+      + "  ret %UnoVal %value\n}\n\n"
+      + "define %UnoVal @uno_arc_list_node_owned(i64 %node_kind, %UnoVal %item, %UnoVal %base) {\nentry:\n"
       + "  %prepend = icmp eq i64 %node_kind, 1\n"
       + "  %append = icmp eq i64 %node_kind, 2\n"
       + "  %node_valid = or i1 %prepend, %append\n"
@@ -9730,16 +9870,14 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %base_cache_ptr = getelementptr %UnoArcList, ptr %base_header, i64 0, i32 5\n"
       + "  %base_cache = load atomic ptr, ptr %base_cache_ptr acquire, align 8\n"
       + "  %base_cached = icmp ne ptr %base_cache, null\n"
-      + "  br i1 %base_cached, label %base_array, label %base_retain\n"
+      + "  br i1 %base_cached, label %base_array, label %initialize\n"
       + "base_array:\n"
       + "  %base_items = call ptr @uno_arc_list_materialize(%UnoVal %base)\n"
       + "  %flat_base = call %UnoVal @uno_arc_list_array(ptr %base_items, i64 %base_length)\n"
-      + "  br label %initialize\n"
-      + "base_retain:\n"
-      + "  call void @uno_arc_retain(%UnoVal %base)\n"
+      + "  call void @uno_arc_release(%UnoVal %base)\n"
       + "  br label %initialize\n"
       + "initialize:\n"
-      + "  %owned_base = phi %UnoVal [ %flat_base, %base_array ], [ %base, %base_retain ]\n"
+      + "  %owned_base = phi %UnoVal [ %flat_base, %base_array ], [ %base, %base_select ]\n"
       + "  %count_ptr = getelementptr %UnoArcList, ptr %header, i64 0, i32 0, i32 0\n"
       + "  %init_rc = call i64 @uno_arc_initial_refcount()\n  store atomic i64 %init_rc, ptr %count_ptr monotonic, align 8\n"
       + "  %kind_ptr = getelementptr %UnoArcList, ptr %header, i64 0, i32 0, i32 1\n"
@@ -9753,7 +9891,6 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  %base_ptr = getelementptr %UnoArcList, ptr %header, i64 0, i32 3\n"
       + "  store %UnoVal %owned_base, ptr %base_ptr, align 8\n"
       + "  %item_ptr = getelementptr %UnoArcList, ptr %header, i64 0, i32 4\n"
-      + "  call void @uno_arc_retain(%UnoVal %item)\n"
       + "  store %UnoVal %item, ptr %item_ptr, align 8\n"
       + "  %cache_ptr = getelementptr %UnoArcList, ptr %header, i64 0, i32 5\n"
       + "  store atomic ptr null, ptr %cache_ptr monotonic, align 8\n"
@@ -9768,6 +9905,12 @@ function runtimeArcDefinitions(seed: Int): String {
       + "  ret %UnoVal %value\n}\n\n"
       + "define %UnoVal @uno_arc_list_append(%UnoVal %item, %UnoVal %base) {\nentry:\n"
       + "  %value = call %UnoVal @uno_arc_list_node(i64 2, %UnoVal %item, %UnoVal %base)\n"
+      + "  ret %UnoVal %value\n}\n\n"
+      + "define %UnoVal @uno_arc_list_prepend_owned(%UnoVal %item, %UnoVal %base) {\nentry:\n"
+      + "  %value = call %UnoVal @uno_arc_list_node_owned(i64 1, %UnoVal %item, %UnoVal %base)\n"
+      + "  ret %UnoVal %value\n}\n\n"
+      + "define %UnoVal @uno_arc_list_append_owned(%UnoVal %item, %UnoVal %base) {\nentry:\n"
+      + "  %value = call %UnoVal @uno_arc_list_node_owned(i64 2, %UnoVal %item, %UnoVal %base)\n"
       + "  ret %UnoVal %value\n}\n\n"
       + "define %UnoVal @uno_arc_list_project(%UnoVal %list, i64 %requested) {\nentry:\n"
       + "  %length = call i64 @uno_arc_list_length(%UnoVal %list)\n"
@@ -11748,7 +11891,7 @@ function emitCtorAliasList(
               + "  %r = call %UnoVal @" + prefix + "_" + n + "(%UnoVal %a0)\n"
               + "  ret %UnoVal %r\n}\n\n",
           CtorShape(name: n, fields: fields) => {
-            let names = fieldNames(fields: fields, acc: [])
+            let names = list.map(over: fields, transform: (item: CtorField) => item.name)
             let ar = match list.length(of: names) {
               Ok(v) => v,
               Err(_) => 0,
@@ -12285,9 +12428,8 @@ function releaseValues(values: List<String>, st: =EmitSt): =EmitSt {
 function releasableSlot(local: Local): Option<String> {
   return match local {
     TemporaryOwner(register: _, slot: slot) => Some(slot),
-    NamedLocal(name: _, binding: LocalSlot(slot: slot, scalar: UnknownValue), lifetime: _) => Some(slot),
-    NamedLocal(name: _, binding: _, lifetime: _) | PendingReads(names: _) | FunctionExit | ReusableBlock(slot: _, arity: _)
-    | HostBorrows(names: _) => None,
+    NamedLocal(name: _, binding: LocalSlot(slot: slot, scalar: scalar), lifetime: _) => ownsHeap(scalar: scalar) == Yes ? Some(slot) : None,
+    PendingReads(names: _) | FunctionExit | ReusableBlock(slot: _, arity: _) | HostBorrows(names: _) | ReturnsWord(word: _) => None,
   }
 }
 
@@ -12347,7 +12489,7 @@ function lookupLocalReadGo(locals: List<Local>, name: String, isPending: Bool, l
 /// leaves unit behind, so every scope-exit release of the slot stays valid.
 function readLocalIr(register: String, read: LocalRead): String {
   let load = "  " + register + " = load %UnoVal, ptr " + read.binding.slot + "\n"
-  return if (read.binding.scalar == UnknownValue && read.isLastUse) {
+  return if (ownsHeap(scalar: read.binding.scalar) == Yes && read.isLastUse) {
     produce load + "  store %UnoVal zeroinitializer, ptr " + read.binding.slot + "\n"
   } else {
     produce load + retainValuesIr(values: [register])
@@ -12364,10 +12506,20 @@ function localLifetime(locals: List<Local>, name: String): LocalLifetime {
 }
 
 /// The stack a function body starts from.
-function functionLocals(body: List<Expr>): List<Local> {
+function functionLocals(body: List<Expr>, result: NativeWord): List<Local> {
+  let returned = match result { TaggedWord => [], word => [ReturnsWord(word: word)] }
   return match usesOf(items: body).hostBorrows {
-    [] => [],
-    names => [HostBorrows(names: names)],
+    [] => returned,
+    names => list.prepend(item: HostBorrows(names: names), onto: returned),
+  }
+}
+
+/// The word the function being emitted returns.
+function returnedWord(locals: List<Local>): NativeWord {
+  return match locals {
+    [] => TaggedWord,
+    [ReturnsWord(word: word), ..._] => word,
+    [_, ...rest] => returnedWord(locals: rest),
   }
 }
 
@@ -12604,12 +12756,13 @@ function emitExprBefore(e: Expr, later: Uses, prefix: String, aliases: List<Alia
 }
 
 
-/// Read the scalar kind back from an emitted value's spelling. `%int.` and
+/// Read the static type back from an emitted value's spelling. `%int.` and
 /// `%bool.` registers always hold tags 1 and 2; `%float.` registers hold a
-/// non-heap value. Constants carry their tag. Everything else is unproven.
-function valueScalar(value: String): StaticScalar {
+/// non-heap value; `%type.N.` registers hold the nominal type with index N.
+/// Constants carry their tag. Everything else is unproven.
+function valueScalar(value: String): StaticType {
   return if (util.startsWith(s: value, prefix: "%t") == Yes) {
-    produce UnknownValue
+    produce if (util.startsWith(s: value, prefix: "%type.") == Yes) { produce StaticNominal(index: spelledTypeIndex(value: value, at: 6, index: 0)) } else { produce UnknownValue }
   } else if (util.startsWith(s: value, prefix: "%int.") == Yes || util.startsWith(s: value, prefix: "{ i64 1, ") == Yes) {
     produce StaticInt
   } else if (util.startsWith(s: value, prefix: "%bool.") == Yes || util.startsWith(s: value, prefix: "{ i64 2, ") == Yes) {
@@ -12625,81 +12778,225 @@ function valueScalar(value: String): StaticScalar {
 
 /// Scalars and immortal constants never need a reference-count operation.
 function needsArc(value: String): Pred {
-  return if (valueScalar(value: value) != UnknownValue || util.startsWith(s: value, prefix: "{") == Yes) {
+  return if (ownsHeap(scalar: valueScalar(value: value)) == No || util.startsWith(s: value, prefix: "{") == Yes) {
     produce No
   } else {
     produce Yes
   }
 }
 
-/// Spell a reserved `%tN` register so `valueScalar` recovers its kind.
-function scalarRegister(scalar: StaticScalar, register: String): String {
+function ownsHeap(scalar: StaticType): Pred {
+  return match scalar {
+    StaticNominal(index: _) | UnknownValue => Yes,
+    StaticInt | StaticBool | StaticFloat | StaticUnit => No,
+  }
+}
+
+/// Spell the register of a load whose type is known. Int and Bool stay raw until
+/// `emitScalarView` rebuilds them.
+function viewRegister(scalar: StaticType, register: String): String {
+  return match scalar {
+    StaticInt | StaticBool => register,
+    _ => scalarRegister(scalar: scalar, register: register),
+  }
+}
+
+/// The decimal index spelled from `at` up to the next dot.
+function spelledTypeIndex(value: String, at: Int, index: Int): Int {
+  let digit = util.charAt(s: value, i: at)
+  if (util.isDigit(ch: digit) == No) {
+    return index
+  }
+  return match at + 1 {
+    Err(_) => panic("native register name overflow"),
+    Ok(next) => match index * 10 {
+      Err(_) => panic("native type index overflow"),
+      Ok(shifted) => match shifted + string.firstUtf8Byte(of: digit) {
+        Err(_) => panic("native type index overflow"),
+        Ok(encoded) => match encoded - 48 {
+          Err(_) => panic("native type index overflow"),
+          Ok(value2) => spelledTypeIndex(value: value, at: next, index: value2),
+        },
+      },
+    },
+  }
+}
+
+/// Spell a reserved `%tN` register so `valueScalar` recovers its type.
+function scalarRegister(scalar: StaticType, register: String): String {
   let suffix = string.slice(of: register, from: 1, to: string.length(of: register))
   return match scalar {
     StaticInt => "%int." + suffix,
     StaticBool => "%bool." + suffix,
     StaticFloat => "%float." + suffix,
+    StaticNominal(index: index) => "%type." + util.intToString(n: index) + "." + suffix,
     StaticUnit | UnknownValue => register,
   }
 }
 
+let nominalKeyPrefix: String = "type."
+
+/// The table key of the type `name` declared in the module `prefix`.
+function nominalKey(prefix: String, name: String): String {
+  return nominalKeyPrefix + prefix + "_" + name
+}
+
+/// Type names share the alias list with values, spelled as their import is.
+function typeAliasName(name: String): String {
+  return "type " + name
+}
+
+/// A type parameter hides every declared or imported type of the same name.
+function withTypeParameters(generics: List<String>, aliases: List<Alias>): List<Alias> {
+  return list.fold(over: generics, from: aliases, with: (accumulated: List<Alias>, item: String) =>
+    list.prepend(item: Alias(name: typeAliasName(name: item), prefix: ""), onto: accumulated))
+}
+
 /// The language prelude reserves these names, so neither a declaration nor a
 /// type parameter can give them another meaning.
-function typeScalar(ty: TypeExpr): StaticScalar {
+function declaredType(ty: TypeExpr, prefix: String, aliases: List<Alias>): DeclaredType {
   return match ty {
-    TENamed(name: "Int", args: [], linear: _) => StaticInt,
-    TENamed(name: "Bool", args: [], linear: _) => StaticBool,
-    TENamed(name: "Float", args: [], linear: _) => StaticFloat,
-    _ => UnknownValue,
+    TENamed(name: "Int", args: [], linear: _) => DeclaredInt,
+    TENamed(name: "Bool", args: [], linear: _) => DeclaredBool,
+    TENamed(name: "Float", args: [], linear: _) => DeclaredFloat,
+    TENamed(name: name, args: _, linear: _) => if (name == "String" || name == "List" || name == "Option" || name == "Result") {
+      produce DeclaredOther
+    } else {
+      produce match lookupAlias(aliases: aliases, name: typeAliasName(name: name)) {
+        Some("") => DeclaredOther,
+        Some(owner) => DeclaredNominal(key: nominalKey(prefix: owner, name: name)),
+        None => DeclaredNominal(key: nominalKey(prefix: prefix, name: name)),
+      }
+    },
+    _ => DeclaredOther,
   }
 }
 
-function annotatedScalar(ty: Option<TypeExpr>): StaticScalar {
+function annotatedType(ty: Option<TypeExpr>, prefix: String, aliases: List<Alias>): DeclaredType {
   return match ty {
-    None => UnknownValue,
-    Some(annotation) => typeScalar(ty: annotation),
+    None => DeclaredOther,
+    Some(annotation) => declaredType(ty: annotation, prefix: prefix, aliases: aliases),
   }
 }
 
-/// The declared scalar result of a registered function or module value.
-function signatureScalar(sigs: SigTable, mangled: String): StaticScalar {
+function staticType(declared: DeclaredType, sigs: SigTable): StaticType {
+  return match declared {
+    DeclaredInt => StaticInt,
+    DeclaredBool => StaticBool,
+    DeclaredFloat => StaticFloat,
+    DeclaredOther => UnknownValue,
+    // Host types, subsets and types of modules this backend skips have no entry.
+    DeclaredNominal(key: key) => match lookupSignature(sigs: sigs, mangled: key) {
+      Some(NominalType(_, index)) => StaticNominal(index: index),
+      _ => UnknownValue,
+    },
+  }
+}
+
+/// The declared result type of a registered function or module value.
+function signatureScalar(sigs: SigTable, mangled: String): StaticType {
   return match lookupSignature(sigs: sigs, mangled: mangled) {
+    None | Some(NominalType(_, _)) => UnknownValue,
+    Some(FnSig(_, _, _, result)) => staticType(declared: result, sigs: sigs),
+    Some(ModuleValue(_, ty)) => staticType(declared: ty, sigs: sigs),
+  }
+}
+
+/// The fields of `constructor` when `value` is proven to have a type that
+/// declares it. Constructor names alone do not identify a type.
+function constructorFields(value: String, constructor: String, sigs: SigTable): Option<List<TypedSlot>> {
+  return match nominalConstructors(value: value, sigs: sigs) {
+    None => None,
+    Some(constructors) => constructorFieldsIn(constructors: constructors, name: constructor),
+  }
+}
+
+function constructorFieldsIn(constructors: List<ConstructorLayout>, name: String): Option<List<TypedSlot>> {
+  return match constructors {
+    [] => None,
+    [constructor, ...rest] => if (constructor.name == name) {
+      produce Some(constructor.fields)
+    } else {
+      produce constructorFieldsIn(constructors: rest, name: name)
+    },
+  }
+}
+
+function nominalConstructors(value: String, sigs: SigTable): Option<List<ConstructorLayout>> {
+  return match valueScalar(value: value) {
+    StaticNominal(index: index) => match itemAt(items: sigs.nominals, index: index) {
+      Some(nominal) => Some(nominal.value),
+      None => panic("native value has an unregistered type: " + value),
+    },
+    _ => None,
+  }
+}
+
+function itemAt<T>(items: List<T>, index: Int): Option<T> {
+  return match items {
+    [] => None,
+    [item, ...rest] => if (index == 0) {
+      produce Some(item)
+    } else {
+      produce match index - 1 { Ok(next) => itemAt(items: rest, index: next), Err(_) => None }
+    },
+  }
+}
+
+type StaticField = StaticField(index: Int, scalar: StaticType)
+
+/// Where `value.name` lives when the static type of `value` has exactly one
+/// constructor. `value` stays dynamic: it also projects transparent carriers.
+function staticField(value: String, name: String, sigs: SigTable): Option<StaticField> {
+  return match nominalConstructors(value: value, sigs: sigs) {
+    Some([constructor]) => if (name == "value") { produce None } else {
+      produce staticFieldIn(fields: constructor.fields, name: name, index: 0, sigs: sigs)
+    },
+    _ => None,
+  }
+}
+
+function staticFieldIn(fields: List<TypedSlot>, name: String, index: Int, sigs: SigTable): Option<StaticField> {
+  return match fields {
+    [] => None,
+    [field, ...rest] => if (field.name == name) {
+      produce Some(StaticField(index: index, scalar: staticType(declared: field.ty, sigs: sigs)))
+    } else {
+      produce staticFieldIn(
+        fields: rest, name: name,
+        index: match index + 1 { Ok(next) => next, Err(_) => panic("native constructor field index overflow") },
+        sigs: sigs,
+      )
+    },
+  }
+}
+
+/// The static type of the field at `index`, if the constructor is known.
+function slotScalarAt(fields: Option<List<TypedSlot>>, index: Int, sigs: SigTable): StaticType {
+  return match fields {
     None => UnknownValue,
-    Some(FnSig(_, _, _, result)) => result,
-    Some(ModuleValue(_, scalar)) => scalar,
+    Some(slots) => match itemAt(items: slots, index: index) {
+      Some(slot) => staticType(declared: slot.ty, sigs: sigs),
+      None => panic("resolved constructor field is outside its declared layout"),
+    },
   }
 }
 
-function scalarCode(scalar: StaticScalar): String {
-  return match scalar {
-    StaticInt => "i",
-    StaticBool => "b",
-    StaticFloat => "f",
-    StaticUnit => "u",
-    UnknownValue => "-",
-  }
+/// Give a value the static spelling of its declared type.
+function emitDeclaredView(value: String, declared: DeclaredType, st: =EmitSt): =LlvmER {
+  let EmitSt(=code, meta) = st
+  return emitScalarView(value: value, scalar: staticType(declared: declared, sigs: meta.sigs), st: EmitSt(code: code, meta: meta))
 }
 
-function scalarFromCode(code: String): StaticScalar {
-  return match code {
-    "i" => StaticInt,
-    "b" => StaticBool,
-    "f" => StaticFloat,
-    "u" => StaticUnit,
-    "-" => UnknownValue,
-    _ => panic("invalid native signature scalar code: " + code),
-  }
-}
-
-/// Give a value whose declared type is scalar its static spelling. Rebuilding
-/// Int and Bool around their constant tag also lets LLVM fold tag tests.
-function emitScalarView(value: String, scalar: StaticScalar, st: =EmitSt): =LlvmER {
-  if (needsArc(value: value) == No) {
+/// Rebuilding Int and Bool around their constant tag also lets LLVM fold tag
+/// tests.
+function emitScalarView(value: String, scalar: StaticType, st: =EmitSt): =LlvmER {
+  if (needsArc(value: value) == No || valueScalar(value: value) == scalar) {
     return LlvmER(st: st, val: value)
   }
   return match scalar {
     UnknownValue | StaticUnit => LlvmER(st: st, val: value),
-    StaticFloat => {
+    StaticFloat | StaticNominal(index: _) => {
       let EmitSt(=code, meta) = st
       let result = scalarRegister(scalar: scalar, register: reservedTemp(meta: meta, offset: 0))
       produce LlvmER(st: appendCode(
@@ -12795,7 +13092,7 @@ function storeResult(value: String, slot: String, st: =EmitSt): =EmitSt {
   )
 }
 
-function joinSlotScalar(entries: List<SlotScalar>, slot: String, scalar: StaticScalar): List<SlotScalar> {
+function joinSlotScalar(entries: List<SlotScalar>, slot: String, scalar: StaticType): List<SlotScalar> {
   return match entries {
     [] => [SlotScalar(slot: slot, scalar: scalar)],
     [entry, ...rest] => if (entry.slot == slot) {
@@ -12809,7 +13106,7 @@ function joinSlotScalar(entries: List<SlotScalar>, slot: String, scalar: StaticS
   }
 }
 
-function slotScalar(entries: List<SlotScalar>, slot: String): StaticScalar {
+function slotScalar(entries: List<SlotScalar>, slot: String): StaticType {
   return match entries {
     [] => UnknownValue,
     [entry, ...rest] => if (entry.slot == slot) {
@@ -13648,8 +13945,8 @@ function prepareLoweredModules(
         prefix: prefix,
         st: st,
       )
-      let =st1 = emitTypeHelpers(decls: lowered.decls, prefix: prefix, st: stImported)
-      let =st1b = registerFnSigs(decls: lowered.decls, prefix: prefix, st: st1, overridden: overridden)
+      let =st1 = emitTypeHelpers(decls: lowered.decls, prefix: prefix, aliases: aliases, st: stImported)
+      let =st1b = registerFnSigs(decls: lowered.decls, prefix: prefix, aliases: aliases, st: st1, overridden: overridden)
       let =st1c = selectModuleMainBeforeEmission(
         decls: lowered.decls,
         prefix: prefix,
@@ -14032,9 +14329,8 @@ function buildAliasesGo(
   }
 }
 
-/// Named value imports resolve directly to their declaring module. Types do
-/// not produce values, so `type X` is deliberately absent while the separate
-/// constructor import `X` receives an entry.
+/// Named imports resolve directly to their declaring module. A type and a
+/// constructor of the same name are separate entries.
 function addNamedAliases(
   items: List<ImportItem>,
   prefix: String,
@@ -14042,15 +14338,11 @@ function addNamedAliases(
 ): List<Alias> {
   return match items {
     [] => acc,
-    [ImportItem(name: name, isType: isType, linear: _), ...rest] => if (isType) {
-      produce addNamedAliases(items: rest, prefix: prefix, acc: acc)
-    } else {
-      produce addNamedAliases(
-        items: rest,
-        prefix: prefix,
-        acc: list.append(item: Alias(name: name, prefix: prefix), onto: acc),
-      )
-    },
+    [ImportItem(name: name, isType: isType, linear: _), ...rest] => addNamedAliases(
+      items: rest,
+      prefix: prefix,
+      acc: list.append(item: Alias(name: isType ? typeAliasName(name: name) : name, prefix: prefix), onto: acc),
+    ),
   }
 }
 
@@ -14098,38 +14390,78 @@ function lookupAlias(aliases: List<Alias>, name: String): Option<String> {
   }
 }
 
-function emitTypeHelpers(decls: List<Decl>, prefix: String, st: =EmitSt): =EmitSt {
+function emitTypeHelpers(decls: List<Decl>, prefix: String, aliases: List<Alias>, st: =EmitSt): =EmitSt {
   return match decls {
     [] => st,
     [d, ...rest] => emitTypeHelpers(
       decls: rest,
       prefix: prefix,
-      st: emitTypeHelper(d: d, prefix: prefix, st: st),
+      aliases: aliases,
+      st: emitTypeHelper(d: d, prefix: prefix, aliases: aliases, st: st),
     ),
   }
 }
 
-function emitTypeHelper(d: Decl, prefix: String, st: =EmitSt): =EmitSt {
+function emitTypeHelper(d: Decl, prefix: String, aliases: List<Alias>, st: =EmitSt): =EmitSt {
   return match d {
     DTypeEquation(name: _, linear: _, generics: _, rhs: _, exported: _, span: _) => st,
     DTypeSubset(name: _, linear: _, generics: _, constructors: _, parent: _, exported: _, span: _) => st,
-    DType(name: _, linear: _, generics: _, ctors: ctors, exported: _, span: _) => emitCtors(ctors: ctors, prefix: prefix, st: st),
+    DType(name: name, linear: _, generics: generics, ctors: ctors, exported: _, span: _) => {
+      let key = nominalKey(prefix: prefix, name: name)
+      let scope = withTypeParameters(generics: generics, aliases: aliases)
+      let layouts = list.map(over: ctors, transform: (item: Ctor) => constructorLayout(c: item, prefix: prefix, aliases: scope))
+      let =registered = if (builtFromFieldNames(layouts: layouts) == Yes) { produce st } else { produce registerNominal(st: st, nominal: NamedValue(name: key, value: layouts)) }
+      produce emitCtors(ctors: ctors, layouts: layouts, result: DeclaredNominal(key: key), prefix: prefix, st: registered)
+    },
     _ => st,
   }
 }
 
-function emitCtors(ctors: List<Ctor>, prefix: String, st: =EmitSt): =EmitSt {
-  return match ctors {
-    [] => st,
-    [c, ...rest] => emitCtors(
-      ctors: rest,
-      prefix: prefix,
-      st: emitCtor(c: c, prefix: prefix, st: st),
-    ),
+/// Dictionary literals build these from runtime field names, so their field
+/// positions are not a property of the declaration.
+function builtFromFieldNames(layouts: List<ConstructorLayout>): Pred {
+  return match layouts {
+    [layout] => if (layout.name == "Dict" || layout.name == "Entry") { produce Yes } else { produce No },
+    _ => No,
   }
 }
 
-function emitCtor(c: Ctor, prefix: String, st: =EmitSt): =EmitSt {
+function constructorLayout(c: Ctor, prefix: String, aliases: List<Alias>): ConstructorLayout {
+  return match c {
+    CtorNullary(name: name) => ConstructorLayout(name: name, fields: []),
+    CtorPayload(name: name, ty: ty) => ConstructorLayout(
+      name: name, fields: [TypedSlot(name: "value", ty: declaredType(ty: ty, prefix: prefix, aliases: aliases))],
+    ),
+    CtorShape(name: name, fields: fields) => ConstructorLayout(name: name, fields: list.map(
+      over: fields,
+      transform: (item: CtorField) => TypedSlot(name: item.name, ty: declaredType(ty: item.ty, prefix: prefix, aliases: aliases)),
+    )),
+  }
+}
+
+function registerNominal(st: =EmitSt, nominal: NamedValue<List<ConstructorLayout>>): =EmitSt {
+  let EmitSt(=code, meta) = st
+  return setSigs(sigs: sigTableInsertNominal(sigs: meta.sigs, nominal: nominal), st: EmitSt(code: code, meta: meta))
+}
+
+/// `layouts` pairs with `ctors`.
+function emitCtors(ctors: List<Ctor>, layouts: List<ConstructorLayout>, result: DeclaredType, prefix: String, st: =EmitSt): =EmitSt {
+  return match ctors {
+    [] => st,
+    [c, ...rest] => match layouts {
+      [] => panic("native constructor lost its layout"),
+      [layout, ...later] => emitCtors(
+        ctors: rest,
+        layouts: later,
+        result: result,
+        prefix: prefix,
+        st: emitCtor(c: c, fields: layout.fields, result: result, prefix: prefix, st: st),
+      ),
+    },
+  }
+}
+
+function emitCtor(c: Ctor, fields: List<TypedSlot>, result: DeclaredType, prefix: String, st: =EmitSt): =EmitSt {
   return match c {
     CtorNullary(name: name) => {
       let =st1 = internStr(st: st, s: name)
@@ -14161,8 +14493,9 @@ function emitCtor(c: Ctor, prefix: String, st: =EmitSt): =EmitSt {
     CtorPayload(name: name, ty: _) => {
       let =st1 = internStr(st: internStr(st: st, s: name), s: "value")
       let EmitSt(=st1aCode, st1aMeta) = st1
-      let =st1a = registerSig(
-        st: EmitSt(code: st1aCode, meta: st1aMeta), mangled: prefix + "_" + name, params: ["value"], abi: OwningConstructorCall,
+      let =st1a = registerBinding(
+        st: EmitSt(code: st1aCode, meta: st1aMeta),
+        binding: FnSig(mangled: prefix + "_" + name, params: fields, abi: OwningConstructorCall, result: result),
       )
       let schema = emitArcSchemaGlobal(
         prefix: prefix,
@@ -14173,9 +14506,9 @@ function emitCtor(c: Ctor, prefix: String, st: =EmitSt): =EmitSt {
       )
       produce appendCode(st: st1a, line: schema + constructorDefinitions(mangled: prefix + "_" + name, arity: 1))
     },
-    CtorShape(name: name, fields: fields) => {
+    CtorShape(name: name, fields: _) => {
       let =st1 = internStr(st: st, s: name)
-      let names = fieldNames(fields: fields, acc: [])
+      let names = slotNames(slots: fields)
       let n = match list.length(of: names) {
         Ok(v) => v,
         Err(_) => 0,
@@ -14183,7 +14516,9 @@ function emitCtor(c: Ctor, prefix: String, st: =EmitSt): =EmitSt {
       let =st2 = internFieldNames(names: names, st: st1)
       // Register field labels under module-prefixed and bare names so labeled
       // ctor calls reorder even across modules (unprefixed global alias).
-      let =st2a = registerSig(st: st2, mangled: prefix + "_" + name, params: names, abi: OwningConstructorCall)
+      let =st2a = registerBinding(
+        st: st2, binding: FnSig(mangled: prefix + "_" + name, params: fields, abi: OwningConstructorCall, result: result),
+      )
       let =st2b = registerSig(st: st2a, mangled: name, params: names, abi: BorrowedCall)
       let EmitSt(=st2cCode, st2cMeta) = st2b
       let =st2c = EmitSt(code: st2cCode, meta: st2cMeta)
@@ -14271,11 +14606,8 @@ function llvmArcField(id: Int, name: String): String {
     + ", i64 " + util.intToString(n: string.utf8ByteLength(of: name)) + " }"
 }
 
-function fieldNames(fields: List<CtorField>, acc: List<String>): List<String> {
-  return match fields {
-    [] => acc,
-    [f, ...rest] => fieldNames(fields: rest, acc: list.append(item: f.name, onto: acc)),
-  }
+function slotNames(slots: List<TypedSlot>): List<String> {
+  return list.map(over: slots, transform: (item: TypedSlot) => item.name)
 }
 
 function internFieldNames(names: List<String>, st: =EmitSt): =EmitSt {
@@ -14732,7 +15064,7 @@ function emitDecl(
   st: =EmitSt,
 ): =EmitSt {
   return match d {
-    DFunction(name: name, generics: _, params: params, ret: _, body: body, exported: _, isAsync: _, span: _) => if (
+    DFunction(name: name, generics: generics, params: params, ret: _, body: body, exported: _, isAsync: _, span: _) => if (
       nameInList(name: name, xs: overridden) == Yes
     ) {
       produce st
@@ -14753,14 +15085,25 @@ function emitDecl(
         produce viewed
       }
       // FnSig already registered in registerFnSigs (pre-pass).
-      let paramList = emitParamList(params: params, i: 0, acc: "")
-      let wrapper = borrowedFunctionWrapper(mangled: mangled, parameters: paramList, registers: parameterRegisters(params: params, index: 0, reversed: []))
-      let header = "define " + wrapper + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: mangled) + "(" + paramList + ") {\nentry:\n"
+      let scope = withTypeParameters(generics: generics, aliases: aliases)
+      let entry = match nativeCallTransfer(signature: lookupSignature(sigs: viewedMeta.sigs, mangled: mangled)) {
+        OwnedInvocation(entry) => entry,
+        _ => panic("native function has no source signature: " + mangled),
+      }
+      let registers = parameterRegisters(params: params, index: 0, reversed: [])
+      let wrapper = borrowedFunctionWrapper(
+        mangled: mangled, entry: entry, parameters: emitParamList(params: params, i: 0, acc: ""), registers: registers,
+      )
+      let header = "define " + wrapper + "define hidden tailcc " + wordIr(word: entry.result) + " @" + entry.symbol
+        + "(" + wordArguments(words: entry.parameters, operands: registers) + ") {\nentry:\n"
         + llvmUnitBinding(name: "%zero_val")
       // entryAt = position after header so pending allocas splice in before body.
       let =stEntry = beginFunction(st: st1, header: header)
-      let =st2 = emitParamBindsSt(params: params, i: 0, st: setLocalsWithoutRelease(st: stEntry, locals: functionLocals(body: body)))
-      let LlvmER(=bodySt, bodyVal) = emitBlock(items: body, prefix: prefix, aliases: aliases, st: st2, position: ReturnPosition)
+      let =st2 = emitParamBindsSt(
+        params: params, words: entry.parameters, prefix: prefix, aliases: scope, i: 0,
+        st: setLocalsWithoutRelease(st: stEntry, locals: functionLocals(body: body, result: entry.result)),
+      )
+      let LlvmER(=bodySt, bodyVal) = emitBlock(items: body, prefix: prefix, aliases: scope, st: st2, position: ReturnPosition)
       let EmitSt(=bodySt1Code, bodySt1Meta) = bodySt
       let =bodySt1 = EmitSt(code: bodySt1Code, meta: bodySt1Meta)
       let bodyLocals = bodySt1Meta.locals
@@ -14770,7 +15113,7 @@ function emitDecl(
         produce appendCode(st: bodySt1, line: "}\n\n")
       } else {
         let =released = releaseLocalsTo(current: bodyLocals, keepCount: 0, st: bodySt1)
-        produce appendCode(st: released, line: "  ret %UnoVal " + bodyVal + "\n}\n\n")
+        produce appendCode(st: emitReturn(value: bodyVal, st: released), line: "}\n\n")
       }
       produce flushEntryAllocas(st: closed)
     },
@@ -14796,7 +15139,7 @@ function emitDecl(
         + "  unreachable\n}\n\n"
         + "define void @" + prefix + "_init_" + id + "() {\nentry:\n"
         + llvmUnitBinding(name: "%zero_val")
-      let =st1 = setLocalsWithoutRelease(st: beginFunction(st: input, header: header), locals: functionLocals(body: [value]))
+      let =st1 = setLocalsWithoutRelease(st: beginFunction(st: input, header: header), locals: functionLocals(body: [value], result: TaggedWord))
       let LlvmER(=valueSt, valueName) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st1, position: ValuePosition)
       let EmitSt(=valueCode, valueMeta) = valueSt
       let =evaluated = EmitSt(code: valueCode, meta: valueMeta)
@@ -14909,10 +15252,27 @@ function emitExternAdapters(
           + "  %r = call %UnoVal @" + symbol + "(" + args + ")\n"
           + "  ret %UnoVal %r\n"
           + "}\n\n"
-        produce appendCode(st: st, line: body)
+        let owning = match owningRuntimeSymbol(symbol: symbol) {
+          None => "",
+          Some(target) => "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: mangled) + "(" + params + ") {\n"
+            + "entry:\n"
+            + "  %r = call %UnoVal @" + target + "(" + args + ")\n"
+            + "  ret %UnoVal %r\n"
+            + "}\n\n",
+        }
+        produce appendCode(st: st, line: body + owning)
       }
       produce emitExternAdapters(path: path, fns: rest, prefix: prefix, st: next)
     },
+  }
+}
+
+/// The variant of a runtime function that takes over its arguments' owners.
+function owningRuntimeSymbol(symbol: String): Option<String> {
+  return match symbol {
+    "uno_list_prepend" => Some("uno_arc_list_prepend_owned"),
+    "uno_list_append" => Some("uno_arc_list_append_owned"),
+    _ => None,
   }
 }
 
@@ -15528,12 +15888,24 @@ function posixExternSymbol(path: String, foreign: String): String {
 /// Register a foreign or constructor signature. Its result keeps whatever
 /// representation the adapter returns.
 function registerSig(st: =EmitSt, mangled: String, params: List<String>, abi: NativeCallAbi): =EmitSt {
-  return registerBinding(st: st, binding: FnSig(mangled: mangled, params: params, abi: abi, result: UnknownValue))
+  return registerBinding(st: st, binding: FnSig(
+    mangled: mangled,
+    params: list.map(over: params, transform: (item: String) => TypedSlot(name: item, ty: DeclaredOther)),
+    abi: abi,
+    result: DeclaredOther,
+  ))
 }
 
 function registerBinding(st: =EmitSt, binding: FnSig): =EmitSt {
   let EmitSt(=code, meta) = st
-  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, sigs, pendingFns, slotScalars) = meta
+  // First-registration-wins is enforced on insert into a 16-way hash bucket
+  // so `lookupSignature` is tail-recursive and O(1) expected time.
+  return setSigs(sigs: sigTableInsertIfAbsent(sigs: meta.sigs, binding: binding), st: EmitSt(code: code, meta: meta))
+}
+
+function setSigs(sigs: SigTable, st: =EmitSt): =EmitSt {
+  let EmitSt(=code, meta) = st
+  let EmitMeta(tmp, strs, entryMain, hasMain, locals, entryAt, entryAllocas, fnDone, _, pendingFns, slotScalars) = meta
   return packState(
     code: code,
     tmp: tmp,
@@ -15544,39 +15916,44 @@ function registerBinding(st: =EmitSt, binding: FnSig): =EmitSt {
     entryAt: entryAt,
     entryAllocas: entryAllocas,
     fnDone: fnDone,
-    // First-registration-wins is enforced on insert into a 16-way hash bucket
-    // so `lookupSignature` is tail-recursive and O(1) expected time.
-    sigs: sigTableInsertIfAbsent(sigs: sigs, binding: binding),
+    sigs: sigs,
     pendingFns: pendingFns,
     slotScalars: slotScalars,
   )
 }
 
 /// Collect DFunction param labels before body emit (forward labeled calls).
-function registerFnSigs(decls: List<Decl>, prefix: String, st: =EmitSt, overridden: List<String>): =EmitSt {
+function registerFnSigs(decls: List<Decl>, prefix: String, aliases: List<Alias>, st: =EmitSt, overridden: List<String>): =EmitSt {
   return match decls {
     [] => st,
     [d, ...rest] => {
       let =st1 = match d {
-        DFunction(name: name, generics: _, params: params, ret: ret, body: _, exported: _, isAsync: _, span: _) => {
+        DFunction(name: name, generics: generics, params: params, ret: ret, body: body, exported: _, isAsync: _, span: _) => {
           // Must match emitDecl main mangling (`_uno_main`).
           let mangled = if (name == "main") {
             produce prefix + "_uno_main"
           } else {
             produce prefix + "_" + rsIdent(name: name)
           }
-          let pnames = paramNames(params: params, acc: [])
+          let scope = withTypeParameters(generics: generics, aliases: aliases)
+          let result = declaredType(ty: ret, prefix: prefix, aliases: scope)
           produce registerBinding(st: st, binding: FnSig(
             mangled: mangled,
-            params: pnames,
-            abi: if (nameInList(name: name, xs: overridden) == Yes) { produce BorrowedCall } else { produce OwningSourceCall },
-            result: typeScalar(ty: ret),
+            params: list.map(over: params, transform: (item: Param) => TypedSlot(
+              name: item.name, ty: declaredType(ty: item.ty, prefix: prefix, aliases: scope),
+            )),
+            abi: if (nameInList(name: name, xs: overridden) == Yes) {
+              produce BorrowedCall
+            } else {
+              produce OwningSourceCall(result: resultWord(name: name, declared: result, body: body))
+            },
+            result: result,
           ))
         },
         DLet(name: name, linear: _, ty: ty, value: _, exported: _, span: _) =>
           registerBinding(st: st, binding: ModuleValue(
             mangled: prefix + "_" + rsIdent(name: name),
-            scalar: annotatedScalar(ty: ty),
+            ty: annotatedType(ty: ty, prefix: prefix, aliases: aliases),
           )),
         DExtern(path: path, fns: fns, span: _) => registerExternSigs(
           path: path,
@@ -15614,7 +15991,7 @@ function registerFnSigs(decls: List<Decl>, prefix: String, st: =EmitSt, overridd
         ),
         _ => st,
       }
-      produce registerFnSigs(decls: rest, prefix: prefix, st: st1, overridden: overridden)
+      produce registerFnSigs(decls: rest, prefix: prefix, aliases: aliases, st: st1, overridden: overridden)
     },
   }
 }
@@ -15783,13 +16160,15 @@ function registerExternSigs(
         Some(name) => name,
         None => f.foreign,
       }
-      let =next = if (posixExternSymbol(path: path, foreign: f.foreign) == "") {
+      let symbol = posixExternSymbol(path: path, foreign: f.foreign)
+      let =next = if (symbol == "") {
         produce st
       } else {
         produce registerSig(
           st: st,
           mangled: prefix + "_" + rsIdent(name: local),
-          params: paramNames(params: f.params, acc: []), abi: BorrowedCall)
+          params: paramNames(params: f.params, acc: []),
+          abi: match owningRuntimeSymbol(symbol: symbol) { None => BorrowedCall, Some(_) => OwningSourceCall(result: TaggedWord) })
       }
       produce registerExternSigs(path: path, fns: rest, prefix: prefix, st: next)
     },
@@ -15820,8 +16199,8 @@ function emitParamList(params: List<Param>, i: Int, acc: String): String {
 
 function lookupSig(sigs: SigTable, mangled: String): Option<List<String>> {
   return match lookupSignature(sigs: sigs, mangled: mangled) {
-    None | Some(ModuleValue(_, _)) => None,
-    Some(FnSig(_, params, _, _)) => Some(params),
+    None | Some(ModuleValue(_, _)) | Some(NominalType(_, _)) => None,
+    Some(FnSig(_, params, _, _)) => Some(slotNames(slots: params)),
   }
 }
 
@@ -16090,15 +16469,25 @@ function stdlibProto(pref: String, name: String): Option<List<String>> {
   }
 }
 
-function emitParamBindsSt(params: List<Param>, i: Int, st: =EmitSt): =EmitSt {
+/// `words` states how each parameter arrives; a closure body passes none
+/// because every closure parameter is tagged.
+function emitParamBindsSt(params: List<Param>, words: List<NativeWord>, prefix: String, aliases: List<Alias>, i: Int, st: =EmitSt): =EmitSt {
   return match params {
     [] => st,
     [p, ...rest] => {
-      let ii = util.intToString(n: i)
-      let LlvmER(=typedSt, typedVal) = emitScalarView(value: "%arg" + ii, scalar: typeScalar(ty: p.ty), st: st)
+      let register = "%arg" + util.intToString(n: i)
+      let LlvmER(=typedSt, typedVal) = match words {
+        [IntWord, ..._] => emitTagged(word: IntWord, operand: register, st: st),
+        [BoolWord, ..._] => emitTagged(word: BoolWord, operand: register, st: st),
+        [FloatWord, ..._] => emitTagged(word: FloatWord, operand: register, st: st),
+        _ => emitDeclaredView(value: register, declared: declaredType(ty: p.ty, prefix: prefix, aliases: aliases), st: st),
+      }
       let =st1 = bindLocal(st: typedSt, name: p.name, val: typedVal)
       produce emitParamBindsSt(
         params: rest,
+        words: match words { [_, ...later] => later, [] => [] },
+        prefix: prefix,
+        aliases: aliases,
         i: match i + 1 {
           Ok(v) => v,
           Err(_) => i,
@@ -16242,7 +16631,7 @@ function emitBlockGo(
       [Sequenced(e, later), ...rest] => match e {
         ELet(name: name, linear: _, ty: ty, value: value, span: _) => {
           let LlvmER(=valueSt, valueVal) = emitExprBefore(e: value, later: later, prefix: prefix, aliases: aliases, st: viewed)
-          let LlvmER(=erSt, erVal) = emitScalarView(value: valueVal, scalar: annotatedScalar(ty: ty), st: valueSt)
+          let LlvmER(=erSt, erVal) = emitDeclaredView(value: valueVal, declared: annotatedType(ty: ty, prefix: prefix, aliases: aliases), st: valueSt)
           let =st1 = bindLocal(st: erSt, name: name, val: erVal)
           produce match rest {
             [] => emitVar(name: name, prefix: prefix, aliases: aliases, st: st1),
@@ -16335,7 +16724,7 @@ function emitArmBlock(
       [Sequenced(e, later), ...rest] => match e {
         ELet(name: name, linear: _, ty: ty, value: value, span: _) => {
           let LlvmER(=valueSt, valueVal) = emitExprBefore(e: value, later: later, prefix: prefix, aliases: aliases, st: viewed)
-          let LlvmER(=erSt, erVal) = emitScalarView(value: valueVal, scalar: annotatedScalar(ty: ty), st: valueSt)
+          let LlvmER(=erSt, erVal) = emitDeclaredView(value: valueVal, declared: annotatedType(ty: ty, prefix: prefix, aliases: aliases), st: valueSt)
           let EmitSt(=erCode, erMeta) = erSt
           let =afterValue = EmitSt(code: erCode, meta: erMeta)
           produce if (erMeta.fnDone == Yes) {
@@ -16853,7 +17242,7 @@ function emitExprNode(
     },
     ELet(name: name, linear: _, ty: ty, value: value, span: _) => {
       let LlvmER(=evaluatedSt, evaluatedVal) = emitExpr(e: value, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
-      let LlvmER(=valueSt, valueVal) = emitScalarView(value: evaluatedVal, scalar: annotatedScalar(ty: ty), st: evaluatedSt)
+      let LlvmER(=valueSt, valueVal) = emitDeclaredView(value: evaluatedVal, declared: annotatedType(ty: ty, prefix: prefix, aliases: aliases), st: evaluatedSt)
       let =st1 = bindLocal(st: valueSt, name: name, val: valueVal)
       produce LlvmER(st: st1, val: llvmUnitValue(seed: 0))
     },
@@ -16994,7 +17383,7 @@ function emitExprNode(
 
 /// The integer comparison that decides `op` when both operands are proven
 /// Int, or both proven Bool under equality.
-function scalarPredicate(op: BinOp, left: StaticScalar, right: StaticScalar): Option<String> {
+function scalarPredicate(op: BinOp, left: StaticType, right: StaticType): Option<String> {
   if (left != right || (left != StaticInt && left != StaticBool)) {
     return None
   }
@@ -17072,29 +17461,91 @@ function emitRecordField(
   aliases: List<Alias>,
   st: =EmitSt,
 ): =LlvmER {
-  let LlvmER(=baseSt, baseVal) = emitExpr(e: base, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
-  let =st1 = internStr(st: baseSt, s: name)
-  let EmitSt(=st1aCode, st1aMeta) = st1
-  let =st1a = EmitSt(code: st1aCode, meta: st1aMeta)
-  let strs = st1aMeta.strs
-  let id = strId(strs: strs, s: name)
-  let EmitSt(=st2Code, st2Meta) = st1a
-  let t = reservedTemp(meta: st2Meta, offset: 0)
-  let =st2 = reserveTemps(code: st2Code, meta: st2Meta, count: 1)
-  let =st3 = appendCode(
-    st: st2,
-    line: "  " + t + " = call %UnoVal @" + if (name == "value") {
-      produce "uno_project_transparent_value(%UnoVal " + baseVal + ", ptr @.str." + util.intToString(n: id) + ")\n"
-    } else if (fieldCacheEligible(name: name) == Yes) {
-      produce "uno_field_cached(%UnoVal " + baseVal + ", ptr @.str." + util.intToString(n: id)
-        + ", i64 " + util.intToString(n: string.utf8ByteLength(of: name))
-        + ", ptr @.fic." + util.intToString(n: id) + ")\n"
-    } else {
-      produce "uno_field(%UnoVal " + baseVal + ", ptr @.str." + util.intToString(n: id) + ")\n"
-    }
-      + releaseValuesIr(values: [baseVal]),
-  )
-  return LlvmER(st: st3, val: t)
+  let BorrowedRead(=fieldSt, value, owners) = emitBorrowedField(base: base, name: name, prefix: prefix, aliases: aliases, st: st)
+  return if (owners == [value]) {
+    produce LlvmER(st: fieldSt, val: value)
+  } else {
+    produce LlvmER(st: appendCode(st: fieldSt, line: retainValuesIr(values: [value]) + releaseValuesIr(values: owners)), val: value)
+  }
+}
+
+/// A value that stays readable until its reader releases `owners`. A value kept
+/// alive by a local slot has none.
+type =BorrowedRead = BorrowedRead(st: =EmitSt, val: String, owners: List<String>)
+
+/// Read `base.name` without touching the counts of the values along the path.
+function emitBorrowedField(base: Expr, name: String, prefix: String, aliases: List<Alias>, st: =EmitSt): =BorrowedRead {
+  let BorrowedRead(=baseSt, baseVal, owners) = emitBorrowedBase(e: base, prefix: prefix, aliases: aliases, st: st)
+  let EmitSt(=code, meta) = baseSt
+  let register = reservedTemp(meta: meta, offset: 0)
+  return match staticField(value: baseVal, name: name, sigs: meta.sigs) {
+    Some(StaticField(index, scalar)) => {
+      let child = viewRegister(scalar: scalar, register: register)
+      let LlvmER(=typedSt, typedVal) = emitScalarView(value: child, scalar: scalar, st: appendCode(
+        st: reserveTemps(code: code, meta: meta, count: 1),
+        line: namedFieldIr(result: child, value: baseVal, index: index),
+      ))
+      produce BorrowedRead(st: typedSt, val: typedVal, owners: owners)
+    },
+    None => {
+      let =named = internStr(st: EmitSt(code: code, meta: meta), s: name)
+      let EmitSt(=namedCode, namedMeta) = named
+      let id = util.intToString(n: strId(strs: namedMeta.strs, s: name))
+      let =projected = appendCode(
+        st: reserveTemps(code: namedCode, meta: namedMeta, count: 1),
+        line: "  " + register + " = call %UnoVal @" + if (name == "value") {
+          produce "uno_project_transparent_value(%UnoVal " + baseVal + ", ptr @.str." + id + ")\n"
+        } else if (fieldCacheEligible(name: name) == Yes) {
+          produce "uno_field_cached(%UnoVal " + baseVal + ", ptr @.str." + id
+            + ", i64 " + util.intToString(n: string.utf8ByteLength(of: name))
+            + ", ptr @.fic." + id + ")\n"
+        } else {
+          produce "uno_field(%UnoVal " + baseVal + ", ptr @.str." + id + ")\n"
+        }
+          + releaseValuesIr(values: owners),
+      )
+      produce BorrowedRead(st: projected, val: register, owners: [register])
+    },
+  }
+}
+
+/// A local that is read again later keeps its value while a field is read.
+function emitBorrowedBase(e: Expr, prefix: String, aliases: List<Alias>, st: =EmitSt): =BorrowedRead {
+  let EmitSt(=code, meta) = st
+  let =input = EmitSt(code: code, meta: meta)
+  return match e {
+    EVar(name: name, span: _) => match lookupLocalRead(locals: meta.locals, name: rsIdent(name: name)) {
+      Some(LocalRead(LocalSlot(slot, scalar), false)) => {
+        let EmitSt(=slotCode, slotMeta) = input
+        let register = scalarRegister(scalar: scalar, register: reservedTemp(meta: slotMeta, offset: 0))
+        produce BorrowedRead(st: appendCode(
+          st: reserveTemps(code: slotCode, meta: slotMeta, count: 1),
+          line: "  " + register + " = load %UnoVal, ptr " + slot + "\n",
+        ), val: register, owners: [])
+      },
+      _ => emitOwnedBase(e: e, prefix: prefix, aliases: aliases, st: input),
+    },
+    EField(base: base, name: name, span: _) => match base {
+      // A module's name is not a value, so `emitExpr` resolves the member.
+      EVar(name: owner, span: _) => if (isLocalBound(locals: meta.locals, name: rsIdent(name: owner)) == Yes) {
+        produce emitBorrowedField(base: base, name: name, prefix: prefix, aliases: aliases, st: input)
+      } else {
+        produce emitOwnedBase(e: e, prefix: prefix, aliases: aliases, st: input)
+      },
+      _ => emitBorrowedField(base: base, name: name, prefix: prefix, aliases: aliases, st: input),
+    },
+    _ => emitOwnedBase(e: e, prefix: prefix, aliases: aliases, st: input),
+  }
+}
+
+function emitOwnedBase(e: Expr, prefix: String, aliases: List<Alias>, st: =EmitSt): =BorrowedRead {
+  let LlvmER(=owned, value) = emitExpr(e: e, prefix: prefix, aliases: aliases, st: st, position: ValuePosition)
+  return BorrowedRead(st: owned, val: value, owners: [value])
+}
+
+/// Load the field at a position the type of `value` proves, without retaining it.
+function namedFieldIr(result: String, value: String, index: Int): String {
+  return "  " + result + " = call %UnoVal @uno_named_field_at(%UnoVal " + value + ", i64 " + util.intToString(n: index) + ")\n"
 }
 
 /// Labels that get a companion `@.fic.N` slot-hint global next to their
@@ -17241,7 +17692,8 @@ function emitLambda(
     let lamName = "lam." + prefix + "." + util.intToString(n: span.start) + "." + id
     let frees = capturedLocals(locals: parentLocals, reads: usesOf(items: [ELambda(params: params, body: body, span: span)]).reads, acc: [])
     let paramList = emitLamParamList(params: params)
-    let wrapper = borrowedFunctionWrapper(mangled: lamName, parameters: paramList, registers: list.prepend(item: "%env", onto: parameterRegisters(params: params, index: 0, reversed: [])))
+    let registers = list.prepend(item: "%env", onto: parameterRegisters(params: params, index: 0, reversed: []))
+    let wrapper = borrowedFunctionWrapper(mangled: lamName, entry: closureEntry(mangled: lamName, registers: registers), parameters: paramList, registers: registers)
     let header = "define " + wrapper + "define hidden tailcc %UnoVal @" + owningFunctionName(mangled: lamName) + "(" + paramList + ") {\nentry:\n"
       + llvmUnitBinding(name: "%zero_val")
     let =lambdaCode = appendBuilder(
@@ -17258,7 +17710,7 @@ function emitLambda(
       strs: parentStrs,
       entryMain: parentEntryMain,
       hasMain: parentHasMain,
-      locals: functionLocals(body: [body]),
+      locals: functionLocals(body: [body], result: TaggedWord),
       entryAt: lambdaEntryAt,
       entryAllocas: "",
       fnDone: No,
@@ -17270,7 +17722,7 @@ function emitLambda(
     )
     let =envOwned = bindOwnedLocal(st: stEntry, name: None, val: "%env")
     let =stCap = emitCaptureBinds(frees: frees, outer: parentLocals, st: envOwned, i: 0)
-    let =stB = emitParamBindsSt(params: params, i: 0, st: stCap)
+    let =stB = emitParamBindsSt(params: params, words: [], prefix: prefix, aliases: aliases, i: 0, st: stCap)
     let LlvmER(=bodySt, bodyVal) = match body {
       EBlock(items: items, span: _) =>
         emitValueRegion(items: items, prefix: prefix, aliases: aliases, st: stB, position: ReturnPosition),
@@ -17465,9 +17917,7 @@ function emitEnvList(names: List<String>, st: =EmitSt): =LlvmER {
     let =st4 = reserveTemps(code: st4Code, meta: st4Meta, count: 1)
     let =st5 = appendCode(
       st: st4,
-      line: "  " + t + " = call %UnoVal @uno_v_list(ptr " + arr + ", i64 "
-        + util.intToString(n: n) + ")\n"
-        + "  call void @uno_arc_release_array(ptr " + arr + ", i64 "
+      line: "  " + t + " = call %UnoVal @uno_arc_list_array_owned(ptr " + arr + ", i64 "
         + util.intToString(n: n) + ")\n",
     )
     return LlvmER(st: st5, val: t)
@@ -17525,9 +17975,10 @@ function emitApply(fnVal: String, args: List<String>, st: =EmitSt, position: Exp
   let EmitSt(=code, meta) = st
   let =rebuilt = EmitSt(code: code, meta: meta)
   if (meta.fnDone == Yes) { return LlvmER(st: rebuilt, val: "%zero_val") }
-  return match position {
-    ReturnPosition => emitTailApply(fnVal: fnVal, args: args, st: rebuilt),
-    ValuePosition => {
+  let isTail = position == ReturnPosition && returnedWord(locals: meta.locals) == TaggedWord
+  return if (isTail) {
+    produce emitTailApply(fnVal: fnVal, args: args, st: rebuilt)
+  } else {
       let arity = match list.length(of: args) { Ok(value) => value, Err(_) => panic("native closure arity overflow") }
       let EmitSt(=callCode, callMeta) = rebuilt
       let entry = reservedTemp(meta: callMeta, offset: 0)
@@ -17541,7 +17992,6 @@ function emitApply(fnVal: String, args: List<String>, st: =EmitSt, position: Exp
         + "  " + environment + " = extractvalue %UnoClosureEntry " + entry + ", 2\n"
         + "  " + result + " = call %UnoVal " + codePointer + "(" + joinArgs(args: arguments, acc: "", first: Yes) + ")\n")
       produce LlvmER(st: releaseValues(values: list.prepend(item: fnVal, onto: args), st: called), val: result)
-    },
   }
 }
 
@@ -17656,7 +18106,7 @@ function emitModuleValue(prefix: String, name: String, st: =EmitSt): =LlvmER {
 function isModuleValue(sigs: SigTable, mangled: String): Pred {
   return match lookupSignature(sigs: sigs, mangled: mangled) {
     Some(ModuleValue(_, _)) => Yes,
-    Some(FnSig(_, _, _, _)) | None => No,
+    Some(FnSig(_, _, _, _)) | Some(NominalType(_, _)) | None => No,
   }
 }
 
@@ -17679,12 +18129,11 @@ function emitDirectFunctionValue(mangled: String, arity: Int, st: =EmitSt): =Llv
     let arguments = functionReferenceArguments(arity: arity)
     let registers = list.prepend(item: "%env", onto: arguments)
     let parameters = joinArgs(args: registers, acc: "", first: Yes)
-    let definition = "define internal " + borrowedFunctionWrapper(mangled: adapter, parameters: parameters, registers: registers)
+    let definition = "define internal " + borrowedFunctionWrapper(mangled: adapter, entry: closureEntry(mangled: adapter, registers: registers), parameters: parameters, registers: registers)
       + "define internal tailcc %UnoVal @" + owningFunctionName(mangled: adapter) + "(" + parameters + ") {\nentry:\n"
       + match nativeCallTransfer(signature: lookupSignature(sigs: viewedMeta.sigs, mangled: mangled)) {
-        OwnedInvocation => "  call void @uno_arc_release_fast(%UnoVal %env)\n"
-          + "  %result = musttail call tailcc %UnoVal @" + owningFunctionName(mangled: mangled)
-          + "(" + joinArgs(args: arguments, acc: "", first: Yes) + ")\n  ret %UnoVal %result\n}\n\n",
+        OwnedInvocation(entry) => "  call void @uno_arc_release_fast(%UnoVal %env)\n"
+          + taggedCallIr(entry: entry, registers: arguments, prefix: match entry.result { TaggedWord => "musttail ", _ => "" }),
         BorrowedInvocation | ConstructorInvocation => "  %result = call %UnoVal @" + mangled
           + "(" + joinArgs(args: arguments, acc: "", first: Yes) + ")\n"
           + releaseValuesIr(values: registers) + "  ret %UnoVal %result\n}\n\n",
@@ -17765,9 +18214,7 @@ function emitList(
   let =st4 = reserveTemps(code: st4Code, meta: st4Meta, count: 1)
   let =st5 = appendCode(
     st: st4,
-    line: "  " + t + " = call %UnoVal @uno_v_list(ptr " + arr + ", i64 "
-      + util.intToString(n: n) + ")\n"
-      + "  call void @uno_arc_release_array(ptr " + arr + ", i64 "
+    line: "  " + t + " = call %UnoVal @uno_arc_list_array_owned(ptr " + arr + ", i64 "
       + util.intToString(n: n) + ")\n",
   )
   return LlvmER(st: st5, val: t)
@@ -17900,9 +18347,7 @@ function emitDictLiteral(
   let =st4 = reserveTemps(code: st4Code, meta: st4Meta, count: 1)
   let =st5 = appendCode(
     st: st4,
-    line: "  " + entriesValue + " = call %UnoVal @uno_v_list(ptr " + entriesArray + ", i64 "
-      + util.intToString(n: n) + ")\n"
-      + "  call void @uno_arc_release_array(ptr " + entriesArray + ", i64 "
+    line: "  " + entriesValue + " = call %UnoVal @uno_arc_list_array_owned(ptr " + entriesArray + ", i64 "
       + util.intToString(n: n) + ")\n",
   )
   return emitDictWrapper(entries: entriesValue, st: st5)
@@ -18337,11 +18782,11 @@ function emitCallNode(
   return match callee {
     EVar(name: name, span: _) => {
       if (name == "Some") {
-        produce emitUnaryCtor(rt: "uno_v_some", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
+        produce emitUnaryCtor(rt: "uno_v_some_owned", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
       } else if (name == "Ok") {
-        produce emitUnaryCtor(rt: "uno_v_ok", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
+        produce emitUnaryCtor(rt: "uno_v_ok_owned", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
       } else if (name == "Err") {
-        produce emitUnaryCtor(rt: "uno_v_err", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
+        produce emitUnaryCtor(rt: "uno_v_err_owned", args: argVals, st: takeCallArguments(values: argVals, st: argSt1))
       } else if (name == "None") {
         let EmitSt(=st1Code, st1Meta) = argSt1
         let t = reservedTemp(meta: st1Meta, offset: 0)
@@ -18375,7 +18820,7 @@ function emitCallNode(
           Some(args) => {
             let =owned = takeCallArguments(values: args, st: argSt1)
             produce match nativeCallTransfer(signature: lookupSignature(sigs: argSigs, mangled: mangled)) {
-            OwnedInvocation => emitOwnedFunctionCall(mangled: mangled, args: args, st: owned, position: position),
+            OwnedInvocation(entry) => emitOwnedFunctionCall(mangled: mangled, entry: entry, args: args, st: owned, position: position),
             ConstructorInvocation => emitConstructorCall(mangled: mangled, args: args, st: owned),
             BorrowedInvocation => match imported {
             Some("uno_core") => emitCtorCall(
@@ -18483,7 +18928,7 @@ function emitFieldCall(
             Some(args) => {
               let =owned = takeCallArguments(values: args, st: viewed)
               produce match nativeCallTransfer(signature: lookupSignature(sigs: sigs, mangled: mangled)) {
-              OwnedInvocation => emitOwnedFunctionCall(mangled: mangled, args: args, st: owned, position: position),
+              OwnedInvocation(entry) => emitOwnedFunctionCall(mangled: mangled, entry: entry, args: args, st: owned, position: position),
               ConstructorInvocation => emitConstructorCall(mangled: mangled, args: args, st: owned),
               BorrowedInvocation => emitPrefixedCall(pref: pref, name: name, args: args, prefix: prefix, st: owned),
             }
@@ -18504,7 +18949,7 @@ function emitFieldCall(
             Some(args) => {
               let =owned = takeCallArguments(values: args, st: viewed)
               produce match nativeCallTransfer(signature: lookupSignature(sigs: sigs, mangled: prefix + "_" + rsIdent(name: name))) {
-              OwnedInvocation => emitOwnedFunctionCall(mangled: prefix + "_" + rsIdent(name: name), args: args, st: owned, position: position),
+              OwnedInvocation(entry) => emitOwnedFunctionCall(mangled: prefix + "_" + rsIdent(name: name), entry: entry, args: args, st: owned, position: position),
               ConstructorInvocation => emitConstructorCall(mangled: prefix + "_" + rsIdent(name: name), args: args, st: owned),
               BorrowedInvocation => emitNamedCall(name: name, args: args, prefix: prefix, st: owned),
             }
@@ -18626,6 +19071,7 @@ function stringListContains(items: List<String>, name: String): Pred {
   }
 }
 
+/// Build a wrapper around a value that moves into it.
 function emitUnaryCtor(rt: String, args: List<String>, st: =EmitSt): =LlvmER {
   return match args {
     [a, ..._] => {
@@ -18636,7 +19082,7 @@ function emitUnaryCtor(rt: String, args: List<String>, st: =EmitSt): =LlvmER {
         st: st1,
         line: "  " + t + " = call %UnoVal @" + rt + "(%UnoVal " + a + ")\n",
       )
-      produce LlvmER(st: releaseValues(values: [a], st: st2), val: t)
+      produce LlvmER(st: st2, val: t)
     },
     [] => {
       let EmitSt(=st1Code, st1Meta) = st
@@ -19825,29 +20271,28 @@ function emitCtorArgConds(
       PBind(name: _, linear: _) => emitCtorArgConds(fields: rest, constructor: constructor, scr: scr, st: st, acc: acc),
       _ => {
         let EmitSt(=st1Code, st1Meta) = st
-        let av = reservedTemp(meta: st1Meta, offset: 0)
-        let conditionSlot = reservedTemp(meta: st1Meta, offset: 1)
+        let conditionSlot = reservedTemp(meta: st1Meta, offset: 0)
         let branchId = util.intToString(n: st1Meta.tmp)
         let checkLabel = "pat.ctor.check." + branchId
         let skipLabel = "pat.ctor.skip." + branchId
         let joinLabel = "pat.ctor.join." + branchId
-        let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 2)
+        let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
         let =st2 = appendCode(
           st: allocateFrameSlot(slot: conditionSlot, storage: "i1", st: st1),
           line: "  br i1 " + acc + ", label %" + checkLabel + ", label %" + skipLabel + "\n"
             + skipLabel + ":\n"
             + "  store i1 false, ptr " + conditionSlot + "\n"
             + "  br label %" + joinLabel + "\n"
-            + checkLabel + ":\n"
-            + constructorFieldIr(constructor: constructor, result: av, value: scr, index: field.index),
+            + checkLabel + ":\n",
         )
-        let LlvmCR(=conditionSt, conditionVal) = emitPatCond(pat: field.pattern, scr: av, st: st2)
+        let LlvmER(=fieldSt, av) = emitConstructorField(constructor: constructor, value: scr, index: field.index, st: st2)
+        let LlvmCR(=conditionSt, conditionVal) = emitPatCond(pat: field.pattern, scr: av, st: fieldSt)
         let EmitSt(=st3Code, st3Meta) = conditionSt
         let both = reservedTemp(meta: st3Meta, offset: 0)
         let =st3 = reserveTemps(code: st3Code, meta: st3Meta, count: 1)
         let =st4 = appendCode(
           st: st3,
-          line: "  call void @uno_arc_release_fast(%UnoVal " + av + ")\n"
+          line: releaseValuesIr(values: [av])
             + "  store i1 " + conditionVal + ", ptr " + conditionSlot + "\n"
             + "  br label %" + joinLabel + "\n"
             + joinLabel + ":\n"
@@ -19982,13 +20427,22 @@ function wrapperSemanticTag(name: String): Option<String> {
   }
 }
 
-/// Read one field of a value whose constructor pattern already matched.
-function constructorFieldIr(constructor: String, result: String, value: String, index: Int): String {
-  return match wrapperSemanticTag(name: constructor) {
-    Some(_) => "  " + result + " = call %UnoVal @uno_wrapper_child_fast(%UnoVal " + value + ")\n",
-    None => "  " + result + " = call %UnoVal @uno_tag_arg(%UnoVal " + value + ", i64 "
-      + util.intToString(n: index) + ")\n",
+/// Read one owned field of a value whose constructor pattern already matched.
+function emitConstructorField(constructor: String, value: String, index: Int, st: =EmitSt): =LlvmER {
+  let EmitSt(=code, meta) = st
+  let fields = constructorFields(value: value, constructor: constructor, sigs: meta.sigs)
+  let scalar = slotScalarAt(fields: fields, index: index, sigs: meta.sigs)
+  let result = viewRegister(scalar: scalar, register: reservedTemp(meta: meta, offset: 0))
+  let line = if (wrapperSemanticTag(name: constructor) != None) {
+    produce "  " + result + " = call %UnoVal @uno_wrapper_child_fast(%UnoVal " + value + ")\n"
+  } else {
+    produce match fields {
+      Some(_) => namedFieldIr(result: result, value: value, index: index)
+        + (ownsHeap(scalar: scalar) == Yes ? retainValuesIr(values: [result]) : ""),
+      None => "  " + result + " = call %UnoVal @uno_tag_arg(%UnoVal " + value + ", i64 " + util.intToString(n: index) + ")\n",
+    }
   }
+  return emitScalarView(value: result, scalar: scalar, st: appendCode(st: reserveTemps(code: code, meta: meta, count: 1), line: line))
 }
 
 function emitCtorBinds(fields: List<ConstructorPatternField>, constructor: String, scr: String, st: =EmitSt): =EmitSt {
@@ -19997,14 +20451,8 @@ function emitCtorBinds(fields: List<ConstructorPatternField>, constructor: Strin
     [field, ...rest] => if (patternHasBindings(pat: field.pattern) == No) {
       produce emitCtorBinds(fields: rest, constructor: constructor, scr: scr, st: st)
     } else {
-      let EmitSt(=st1Code, st1Meta) = st
-      let av = reservedTemp(meta: st1Meta, offset: 0)
-      let =st1 = reserveTemps(code: st1Code, meta: st1Meta, count: 1)
-      let =st2 = appendCode(
-        st: st1,
-        line: constructorFieldIr(constructor: constructor, result: av, value: scr, index: field.index),
-      )
-      let =st3 = emitPatBinds(pat: field.pattern, scr: av, st: st2)
+      let LlvmER(=fieldSt, av) = emitConstructorField(constructor: constructor, value: scr, index: field.index, st: st)
+      let =st3 = emitPatBinds(pat: field.pattern, scr: av, st: fieldSt)
       let =st4 = if (patternTransfersScr(pat: field.pattern) == Yes) {
         produce st3
       } else {
@@ -20078,7 +20526,7 @@ function emitOwnedPatBinds(pat: Pattern, scr: String, later: Uses, st: =EmitSt):
         produce releaseValues(values: [scr], st: emitPatBinds(pat: pat, scr: scr, st: st))
       } else {
         produce emitOwnedCtorBinds(
-          fields: ast.resolvedConstructorFields(resolved: resolved), arity: arity, isRebuilt: isRebuilt, scr: scr, later: later, st: st,
+          fields: ast.resolvedConstructorFields(resolved: resolved), constructor: layout.name, arity: arity, isRebuilt: isRebuilt, scr: scr, later: later, st: st,
         )
       }
     },
@@ -20086,11 +20534,12 @@ function emitOwnedPatBinds(pat: Pattern, scr: String, later: Uses, st: =EmitSt):
   }
 }
 
-type OwnedField = OwnedField(pattern: Pattern, register: String)
+type OwnedField = OwnedField(pattern: Pattern, register: String, scalar: StaticType)
 type OwnedFields = OwnedFields(moved: String, copied: String, joined: String, bound: List<OwnedField>)
 
 function emitOwnedCtorBinds(
   fields: List<ConstructorPatternField>,
+  constructor: String,
   arity: Int,
   isRebuilt: Bool,
   scr: String,
@@ -20105,8 +20554,9 @@ function emitOwnedCtorBinds(
   let movedL = "fields.moved." + id
   let copiedL = "fields.copied." + id
   let joinedL = "fields.bound." + id
+  let slots = constructorFields(value: scr, constructor: constructor, sigs: meta.sigs)
   let owned = ownedFields(
-    fields: fields, index: 0, arity: arity, stem: block, children: children, scr: scr, movedLabel: movedL, copiedLabel: copiedL,
+    fields: fields, slots: slots, sigs: meta.sigs, index: 0, arity: arity, stem: block, children: children, scr: scr, movedLabel: movedL, copiedLabel: copiedL,
     acc: OwnedFields(moved: "", copied: "", joined: "", bound: []),
   )
   let =extracted = appendCode(
@@ -20137,6 +20587,8 @@ function emitOwnedCtorBinds(
 /// when the block gives its fields away.
 function ownedFields(
   fields: List<ConstructorPatternField>,
+  slots: Option<List<TypedSlot>>,
+  sigs: SigTable,
   index: Int,
   arity: Int,
   stem: String,
@@ -20153,10 +20605,11 @@ function ownedFields(
   let slot = stem + ".slot" + suffix
   let moved = stem + ".moved" + suffix
   let copied = stem + ".copied" + suffix
-  let register = stem + ".field" + suffix
+  let scalar = slotScalarAt(fields: slots, index: index, sigs: sigs)
+  let register = viewRegister(scalar: scalar, register: stem + ".field" + suffix)
   let address = "  " + slot + " = getelementptr %UnoVal, ptr " + children + ", i64 " + util.intToString(n: index) + "\n"
   let unbound = OwnedFields(
-    moved: acc.moved + address + "  call void @uno_arc_release_slot(ptr " + slot + ")\n",
+    moved: ownsHeap(scalar: scalar) == Yes ? acc.moved + address + "  call void @uno_arc_release_slot(ptr " + slot + ")\n" : acc.moved,
     copied: acc.copied,
     joined: acc.joined,
     bound: acc.bound,
@@ -20165,9 +20618,13 @@ function ownedFields(
     [field, ..._] => if (field.index == index && patternHasBindings(pat: field.pattern) == Yes) {
       produce OwnedFields(
         moved: acc.moved + address + "  " + moved + " = load %UnoVal, ptr " + slot + ", align 8\n",
-        copied: acc.copied + "  " + copied + " = call %UnoVal @uno_tag_arg(%UnoVal " + scr + ", i64 " + util.intToString(n: index) + ")\n",
+        copied: acc.copied + match slots {
+          Some(_) => namedFieldIr(result: copied, value: scr, index: index)
+            + (ownsHeap(scalar: scalar) == Yes ? retainValuesIr(values: [copied]) : ""),
+          None => "  " + copied + " = call %UnoVal @uno_tag_arg(%UnoVal " + scr + ", i64 " + util.intToString(n: index) + ")\n",
+        },
         joined: acc.joined + "  " + register + " = phi %UnoVal [ " + moved + ", %" + movedLabel + " ], [ " + copied + ", %" + copiedLabel + " ]\n",
-        bound: list.prepend(item: OwnedField(pattern: field.pattern, register: register), onto: acc.bound),
+        bound: list.prepend(item: OwnedField(pattern: field.pattern, register: register, scalar: scalar), onto: acc.bound),
       )
     } else {
       produce unbound
@@ -20180,6 +20637,8 @@ function ownedFields(
   }
   return ownedFields(
     fields: remaining,
+    slots: slots,
+    sigs: sigs,
     index: match index + 1 { Ok(next) => next, Err(_) => panic("native constructor field index overflow") },
     arity: arity, stem: stem, children: children, scr: scr, movedLabel: movedLabel, copiedLabel: copiedLabel, acc: current,
   )
@@ -20188,11 +20647,14 @@ function ownedFields(
 function emitOwnedFieldBinds(fields: List<OwnedField>, later: Uses, st: =EmitSt): =EmitSt {
   return match fields {
     [] => st,
-    [field, ...rest] => emitOwnedFieldBinds(
-      fields: rest,
-      later: later,
-      st: emitOwnedPatBinds(pat: field.pattern, scr: field.register, later: later, st: st),
-    ),
+    [field, ...rest] => {
+      let LlvmER(=typedSt, typedVal) = emitScalarView(value: field.register, scalar: field.scalar, st: st)
+      produce emitOwnedFieldBinds(
+        fields: rest,
+        later: later,
+        st: emitOwnedPatBinds(pat: field.pattern, scr: typedVal, later: later, st: typedSt),
+      )
+    },
   }
 }
 
@@ -20242,7 +20704,7 @@ function finishFunctionReturn(result: =LlvmER): =LlvmER {
     produce LlvmER(st: rebuilt, val: value)
   } else {
     let =released = releaseLocalsTo(current: meta.locals, keepCount: 0, st: rebuilt)
-    produce LlvmER(st: markFnDone(st: appendCode(st: released, line: "  ret %UnoVal " + value + "\n")), val: value)
+    produce LlvmER(st: markFnDone(st: emitReturn(value: value, st: released)), val: value)
   }
 }
 
@@ -20270,31 +20732,317 @@ function retainValuesIr(values: List<String>): String {
   }
 }
 
+/// The private entry of a source function. One that takes or returns an untagged
+/// word gets its own prefix, so the two calling conventions never share a name.
+function sourceEntry(mangled: String, params: List<TypedSlot>, result: NativeWord): SourceEntry {
+  let parameters = list.map(over: params, transform: (item: TypedSlot) => declaredWord(declared: item.ty))
+  let isTagged = list.fold(over: parameters, from: result == TaggedWord, with: (accumulated: Bool, item: NativeWord) => accumulated && item == TaggedWord)
+  return SourceEntry(symbol: isTagged ? owningFunctionName(mangled: mangled) : "unb." + mangled, parameters: parameters, result: result)
+}
+
+function closureEntry(mangled: String, registers: List<String>): SourceEntry {
+  return sourceEntry(
+    mangled: mangled, params: list.map(over: registers, transform: (item: String) => TypedSlot(name: item, ty: DeclaredOther)), result: TaggedWord,
+  )
+}
+
+function declaredWord(declared: DeclaredType): NativeWord {
+  return match declared {
+    DeclaredInt => IntWord,
+    DeclaredBool => BoolWord,
+    DeclaredFloat => FloatWord,
+    DeclaredNominal(_) | DeclaredOther => TaggedWord,
+  }
+}
+
+function wordIr(word: NativeWord): String {
+  return match word {
+    TaggedWord => "%UnoVal",
+    IntWord => "i64",
+    BoolWord => "i1",
+    FloatWord => "double",
+  }
+}
+
+/// The word a function returns. `musttail` requires caller and callee to return
+/// the same LLVM type, and a chain of tail calls must not grow the stack. Only a
+/// function whose tail calls all reach itself can leave the tagged convention
+/// without breaking such a chain.
+function resultWord(name: String, declared: DeclaredType, body: List<Expr>): NativeWord {
+  return match declaredWord(declared: declared) {
+    TaggedWord => TaggedWord,
+    word => if (blockTailCallsOther(items: body, name: name, isTail: true, isRegionTail: true) == Yes) { produce TaggedWord } else { produce word },
+  }
+}
+
+/// `isRegionTail` tells where a `produce` in this block goes: braces of a
+/// statement `if` do not end the region it exits.
+function blockTailCallsOther(items: List<Expr>, name: String, isTail: Bool, isRegionTail: Bool): Pred {
+  return match items {
+    [] => No,
+    [last] => tailCallsOther(e: last, name: name, isTail: isTail, isRegionTail: isRegionTail),
+    [item, ...rest] => if (tailCallsOther(e: item, name: name, isTail: false, isRegionTail: isRegionTail) == Yes) {
+      produce Yes
+    } else {
+      produce blockTailCallsOther(items: rest, name: name, isTail: isTail, isRegionTail: isRegionTail)
+    },
+  }
+}
+
+function anyTailCallsOther(items: List<Expr>, name: String): Pred {
+  return blockTailCallsOther(items: items, name: name, isTail: false, isRegionTail: false)
+}
+
+/// Whether `e` can leave the function `name` through a call to anything else.
+function tailCallsOther(e: Expr, name: String, isTail: Bool, isRegionTail: Bool): Pred {
+  return match e {
+    EInt(value: _, span: _) | EFloat(value: _, span: _) | EBool(value: _, span: _) | EStr(value: _, span: _) | EVar(name: _, span: _)
+    // A lambda returns from its own frame.
+    | ELambda(params: _, body: _, span: _) => No,
+    ECall(callee: callee, args: args, span: _) => {
+      let isSelf = match callee { EVar(name: called, span: _) => called == name, _ => false }
+      produce if (isTail && !isSelf) {
+        produce Yes
+      } else {
+        produce anyTailCallsOther(items: list.prepend(item: callee, onto: list.map(over: args, transform: (item: LabeledValue<Expr>) => item.value)), name: name)
+      }
+    },
+    EPipe(op: _, subject: subject, stage: stage, span: _) => if (isTail) { produce Yes } else { produce anyTailCallsOther(items: [subject, stage], name: name) },
+    ETemplate(tag: tag, head: _, interpolations: interpolations, span: _) => {
+      let holes = list.map(over: interpolations, transform: (item: TemplateInterpolation) => item.value)
+      produce match tag {
+        None => anyTailCallsOther(items: holes, name: name),
+        Some(callee) => if (isTail) { produce Yes } else { produce anyTailCallsOther(items: list.prepend(item: callee, onto: holes), name: name) },
+      }
+    },
+    EReturn(inner: inner, span: _) => tailCallsOther(e: inner, name: name, isTail: true, isRegionTail: true),
+    EProduce(inner: inner, span: _) => tailCallsOther(e: inner, name: name, isTail: isTail || isRegionTail, isRegionTail: isTail || isRegionTail),
+    EAwait(inner: inner, span: _) => tailCallsOther(e: inner, name: name, isTail: isTail, isRegionTail: isTail),
+    EIf(cond: cond, thenItems: thenItems, elseItems: elseItems, span: _) => if (
+      anyTailCallsOther(items: [cond], name: name) == Yes
+        || blockTailCallsOther(items: thenItems, name: name, isTail: isTail, isRegionTail: isRegionTail) == Yes
+    ) {
+      produce Yes
+    } else {
+      produce blockTailCallsOther(items: elseItems, name: name, isTail: isTail, isRegionTail: isRegionTail)
+    },
+    EBlock(items: items, span: _) => blockTailCallsOther(items: items, name: name, isTail: isTail, isRegionTail: isRegionTail),
+    ETernary(cond: cond, thenExpr: thenExpr, elseExpr: elseExpr, span: _) => if (
+      anyTailCallsOther(items: [cond], name: name) == Yes || tailCallsOther(e: thenExpr, name: name, isTail: isTail, isRegionTail: isTail) == Yes
+    ) {
+      produce Yes
+    } else {
+      produce tailCallsOther(e: elseExpr, name: name, isTail: isTail, isRegionTail: isTail)
+    },
+    EMatch(scrut: scrut, arms: arms, span: _) => list.fold(
+      over: arms,
+      from: anyTailCallsOther(items: [scrut], name: name),
+      with: (accumulated: Pred, item: MatchArm) => if (
+        accumulated == Yes || match item.guard { None => false, Some(condition) => anyTailCallsOther(items: [condition], name: name) == Yes }
+      ) {
+        produce Yes
+      } else {
+        produce tailCallsOther(e: item.body, name: name, isTail: isTail, isRegionTail: isTail)
+      },
+    ),
+    EBinary(op: OpCoalesce, left: left, right: right, span: _) => if (anyTailCallsOther(items: [left], name: name) == Yes) {
+      produce Yes
+    } else {
+      produce tailCallsOther(e: right, name: name, isTail: isTail, isRegionTail: isTail)
+    },
+    EBinary(op: _, left: first, right: second, span: _)
+    | EIndex(base: first, index: second, span: _)
+    | EExternBorrowAtBytes(storage: first, offset: second, span: _) => anyTailCallsOther(items: [first, second], name: name),
+    EUnary(op: _, operand: inner, span: _)
+    | ELet(name: _, linear: _, ty: _, value: inner, span: _)
+    | ELetPattern(pat: _, value: inner, span: _)
+    | EField(base: inner, name: _, span: _)
+    | EOptionalField(base: inner, name: _, span: _)
+    | ETry(inner: inner, span: _) | EPanic(inner: inner, span: _) | EInspect(inner: inner, span: _) => anyTailCallsOther(items: [inner], name: name),
+    EList(items: items, span: _) => anyTailCallsOther(items: items, name: name),
+    ERecord(fields: fields, span: _) => anyTailCallsOther(items: list.map(over: fields, transform: (item: NamedValue<Expr>) => item.value), name: name),
+    EDict(entries: entries, span: _) => list.fold(over: entries, from: No, with: (accumulated: Pred, item: DictionaryEntry) =>
+      accumulated == Yes ? Yes : anyTailCallsOther(items: [item.key, item.value], name: name)),
+  }
+}
+
+/// An operand in the convention of its word, after the IR that computes it.
+type WordOperand = WordOperand(ir: String, operand: String)
+
+/// Take the payload of a tagged value whose type is proven. `register` is free.
+function untaggedOperand(word: NativeWord, value: String, register: String): WordOperand {
+  return match word {
+    TaggedWord => WordOperand(ir: "", operand: value),
+    IntWord => match constantPayload(value: value, prefix: "{ i64 1, i64 ", suffix: " }") {
+      Some(payload) => WordOperand(ir: "", operand: payload),
+      None => WordOperand(ir: "  " + register + " = extractvalue %UnoVal " + value + ", 1\n", operand: register),
+    },
+    BoolWord => match constantPayload(value: value, prefix: "{ i64 2, i64 ", suffix: " }") {
+      Some(payload) => WordOperand(ir: "", operand: payload == "0" ? "false" : "true"),
+      None => WordOperand(
+        ir: "  " + register + ".word = extractvalue %UnoVal " + value + ", 1\n"
+          + "  " + register + " = icmp ne i64 " + register + ".word, 0\n",
+        operand: register,
+      ),
+    },
+    FloatWord => match constantPayload(value: value, prefix: "{ i64 12, i64 bitcast (double ", suffix: " to i64) }") {
+      Some(payload) => WordOperand(ir: "", operand: payload),
+      None => WordOperand(ir: "  " + register + " = call double @uno_as_float(%UnoVal " + value + ")\n", operand: register),
+    },
+  }
+}
+
+function constantPayload(value: String, prefix: String, suffix: String): Option<String> {
+  return if (util.startsWith(s: value, prefix: prefix) == Yes && util.endsWith(s: value, suffix: suffix) == Yes) {
+    produce match string.length(of: value) - string.length(of: suffix) {
+      Ok(end) => Some(string.slice(of: value, from: string.length(of: prefix), to: end)),
+      Err(_) => None,
+    }
+  } else {
+    produce None
+  }
+}
+
+/// Untag every argument and join the operands of one call.
+function untaggedArguments(words: List<NativeWord>, values: List<String>, stem: String): WordOperand {
+  let operands = untaggedOperands(words: words, values: values, stem: stem, index: 0)
+  return WordOperand(
+    ir: util.join(parts: list.map(over: operands, transform: (item: WordOperand) => item.ir), sep: ""),
+    operand: wordArguments(words: words, operands: list.map(over: operands, transform: (item: WordOperand) => item.operand)),
+  )
+}
+
+function untaggedOperands(words: List<NativeWord>, values: List<String>, stem: String, index: Int): List<WordOperand> {
+  return match words {
+    [] => match values { [] => [], _ => panic("native call passes too many arguments") },
+    [word, ...laterWords] => match values {
+      [] => panic("native call passes too few arguments"),
+      [value, ...laterValues] => list.prepend(
+        item: untaggedOperand(word: word, value: value, register: stem + ".arg." + util.intToString(n: index)),
+        onto: untaggedOperands(words: laterWords, values: laterValues, stem: stem, index: match index + 1 {
+          Ok(next) => next, Err(_) => panic("native argument index overflow"),
+        }),
+      ),
+    },
+  }
+}
+
+function wordArguments(words: List<NativeWord>, operands: List<String>): String {
+  return match words {
+    [] => "",
+    [word, ...laterWords] => match operands {
+      [] => panic("native entry has more words than operands"),
+      [operand, ...later] => {
+        let rest = wordArguments(words: laterWords, operands: later)
+        produce wordIr(word: word) + " " + operand + (rest == "" ? "" : ", " + rest)
+      },
+    },
+  }
+}
+
+/// Rebuild a tagged value in `register` from an untagged operand.
+function taggedIr(word: NativeWord, register: String, operand: String): String {
+  return match word {
+    TaggedWord => panic("a tagged word needs no tag"),
+    IntWord => "  " + register + " = insertvalue %UnoVal { i64 1, i64 0 }, i64 " + operand + ", 1\n",
+    BoolWord => "  " + register + ".word = zext i1 " + operand + " to i64\n"
+      + "  " + register + " = insertvalue %UnoVal { i64 2, i64 0 }, i64 " + register + ".word, 1\n",
+    FloatWord => "  " + register + ".word = bitcast double " + operand + " to i64\n"
+      + "  " + register + " = insertvalue %UnoVal { i64 12, i64 0 }, i64 " + register + ".word, 1\n",
+  }
+}
+
+function emitTagged(word: NativeWord, operand: String, st: =EmitSt): =LlvmER {
+  let EmitSt(=code, meta) = st
+  let result = scalarRegister(scalar: wordScalar(word: word), register: reservedTemp(meta: meta, offset: 0))
+  return LlvmER(st: appendCode(
+    st: reserveTemps(code: code, meta: meta, count: 1), line: taggedIr(word: word, register: result, operand: operand),
+  ), val: result)
+}
+
+function wordScalar(word: NativeWord): StaticType {
+  return match word {
+    TaggedWord => UnknownValue,
+    IntWord => StaticInt,
+    BoolWord => StaticBool,
+    FloatWord => StaticFloat,
+  }
+}
+
+/// Return `value` in the convention of the function being emitted.
+function emitReturn(value: String, st: =EmitSt): =EmitSt {
+  let EmitSt(=code, meta) = st
+  let word = returnedWord(locals: meta.locals)
+  let returned = untaggedOperand(word: word, value: value, register: reservedTemp(meta: meta, offset: 0))
+  return appendCode(
+    st: reserveTemps(code: code, meta: meta, count: 1), line: returned.ir + "  ret " + wordIr(word: word) + " " + returned.operand + "\n",
+  )
+}
+
 /// C callers borrow arguments; the private tail body consumes the extra owners.
 /// The text starts after `define `, so that each caller states the linkage.
-function borrowedFunctionWrapper(mangled: String, parameters: String, registers: List<String>): String {
+function borrowedFunctionWrapper(mangled: String, entry: SourceEntry, parameters: String, registers: List<String>): String {
   return "%UnoVal @" + mangled + "(" + parameters + ") {\nentry:\n"
-    + retainValuesIr(values: registers)
-    + "  %result = call tailcc %UnoVal @" + owningFunctionName(mangled: mangled)
-    + "(" + joinArgs(args: registers, acc: "", first: Yes) + ")\n"
-    + "  ret %UnoVal %result\n}\n\n"
+    + retainTaggedIr(words: entry.parameters, values: registers)
+    + taggedCallIr(entry: entry, registers: registers, prefix: "")
+}
+
+function retainTaggedIr(words: List<NativeWord>, values: List<String>): String {
+  return match words {
+    [TaggedWord, ...laterWords] => match values {
+      [value, ...later] => retainValuesIr(values: [value]) + retainTaggedIr(words: laterWords, values: later),
+      [] => "",
+    },
+    [_, ...laterWords] => match values {
+      [_, ...later] => retainTaggedIr(words: laterWords, values: later),
+      [] => "",
+    },
+    [] => "",
+  }
+}
+
+/// The rest of a tagged function that forwards `registers` to `entry`.
+function taggedCallIr(entry: SourceEntry, registers: List<String>, prefix: String): String {
+  let arguments = untaggedArguments(words: entry.parameters, values: registers, stem: "%result")
+  let call = prefix + "call tailcc " + wordIr(word: entry.result) + " @" + entry.symbol + "(" + arguments.operand + ")\n"
+  return arguments.ir + match entry.result {
+    TaggedWord => "  %result = " + call,
+    word => "  %result.raw = " + call + taggedIr(word: word, register: "%result", operand: "%result.raw"),
+  } + "  ret %UnoVal %result\n}\n\n"
 }
 
 /// Call a source function through its owning entry. Argument registers move
 /// into the callee, so neither side repeats a retain/release pair and no
 /// release may follow `musttail`.
-function emitOwnedFunctionCall(mangled: String, args: List<String>, st: =EmitSt, position: ExprPosition): =LlvmER {
+function emitOwnedFunctionCall(mangled: String, entry: SourceEntry, args: List<String>, st: =EmitSt, position: ExprPosition): =LlvmER {
   let EmitSt(=code, meta) = st
-  let result = reservedTemp(meta: meta, offset: 0)
-  let scalar = signatureScalar(sigs: meta.sigs, mangled: mangled)
-  let =reserved = reserveTemps(code: code, meta: meta, count: 1)
-  let call = "call tailcc %UnoVal @" + owningFunctionName(mangled: mangled)
-    + "(" + joinArgs(args: args, acc: "", first: Yes) + ")\n"
+  let reserved = reservedTemp(meta: meta, offset: 0)
+  let arguments = untaggedArguments(words: entry.parameters, values: args, stem: reserved)
+  let call = "call tailcc " + wordIr(word: entry.result) + " @" + entry.symbol + "(" + arguments.operand + ")\n"
+  let scalar = match entry.result {
+    TaggedWord => signatureScalar(sigs: meta.sigs, mangled: mangled),
+    word => wordScalar(word: word),
+  }
+  let result = match entry.result {
+    TaggedWord => viewRegister(scalar: scalar, register: reserved),
+    _ => scalarRegister(scalar: scalar, register: reserved),
+  }
+  let callIr = match entry.result {
+    TaggedWord => "  " + result + " = " + call,
+    word => "  " + reserved + " = " + call + taggedIr(word: word, register: result, operand: reserved),
+  }
+  let word = returnedWord(locals: meta.locals)
+  let locals = meta.locals
+  let =prepared = appendCode(st: reserveTemps(code: code, meta: meta, count: 1), line: arguments.ir)
   return match position {
-    ValuePosition => emitScalarView(value: result, scalar: scalar, st: appendCode(st: reserved, line: "  " + result + " = " + call)),
+    ValuePosition => emitScalarView(value: result, scalar: scalar, st: appendCode(st: prepared, line: callIr)),
     ReturnPosition => {
-      let =released = releaseLocalsTo(current: meta.locals, keepCount: 0, st: reserved)
-      let =transferred = appendCode(st: released, line: "  " + result + " = musttail " + call + "  ret %UnoVal " + result + "\n")
+      let =released = releaseLocalsTo(current: locals, keepCount: 0, st: prepared)
+      let =transferred = if (word == entry.result) {
+        produce appendCode(st: released, line: "  " + reserved + " = musttail " + call + "  ret " + wordIr(word: word) + " " + reserved + "\n")
+      } else {
+        produce emitReturn(value: result, st: appendCode(st: released, line: callIr))
+      }
       produce LlvmER(st: markFnDone(st: transferred), val: result)
     },
   }
@@ -20304,19 +21052,20 @@ function emitOwnedFunctionCall(mangled: String, args: List<String>, st: =EmitSt,
 /// of the same arity when this frame holds one.
 function emitConstructorCall(mangled: String, args: List<String>, st: =EmitSt): =LlvmER {
   let EmitSt(=code, meta) = st
-  let result = reservedTemp(meta: meta, offset: 0)
+  let reserved = reservedTemp(meta: meta, offset: 0)
+  let result = viewRegister(scalar: signatureScalar(sigs: meta.sigs, mangled: mangled), register: reserved)
   let arity = match list.length(of: args) { Ok(value) => value, Err(_) => panic("native constructor arity overflow") }
   let slots = reusableBlockSlots(locals: meta.locals, arity: arity, limit: 4)
-  let =reserved = reserveTemps(code: code, meta: meta, count: 1)
+  let =prepared = reserveTemps(code: code, meta: meta, count: 1)
   let fields = joinArgs(args: args, acc: "", first: Yes) + ")\n"
   let line = match slots {
     [] => "  " + result + " = call tailcc %UnoVal @" + owningFunctionName(mangled: mangled) + "(" + fields,
     _ => {
-      let taken = takeReusableBlock(slots: slots, stem: result, index: 0, acc: TakenBlock(ir: "", block: "null"))
+      let taken = takeReusableBlock(slots: slots, stem: reserved, index: 0, acc: TakenBlock(ir: "", block: "null"))
       produce taken.ir + "  " + result + " = call tailcc %UnoVal @" + rebuildingConstructorName(mangled: mangled) + "(ptr " + taken.block + ", " + fields
     },
   }
-  return LlvmER(st: appendCode(st: reserved, line: line), val: result)
+  return LlvmER(st: appendCode(st: prepared, line: line), val: result)
 }
 
 /// The newest `limit` slots; older blocks are released when their scope ends.
@@ -20371,10 +21120,10 @@ function takeReusableBlock(slots: List<String>, stem: String, index: Int, acc: T
 
 function nativeCallTransfer(signature: Option<FnSig>): NativeCallTransfer {
   return match signature {
-    Some(FnSig(_, _, OwningSourceCall, _)) => OwnedInvocation,
+    Some(FnSig(mangled, params, OwningSourceCall(result), _)) => OwnedInvocation(entry: sourceEntry(mangled: mangled, params: params, result: result)),
     Some(FnSig(_, _, OwningConstructorCall, _)) => ConstructorInvocation,
     Some(FnSig(_, _, BorrowedCall, _)) | None => BorrowedInvocation,
-    Some(ModuleValue(mangled, _)) => panic("module value reached direct native call: " + mangled),
+    Some(ModuleValue(mangled, _)) | Some(NominalType(mangled, _)) => panic("module value or type reached direct native call: " + mangled),
   }
 }
 
