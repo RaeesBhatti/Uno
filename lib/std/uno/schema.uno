@@ -1,31 +1,71 @@
 // uno:schema — typed, composable descriptions of validated data.
 //
-// Schemas are ordinary Uno values. The native JSON boundary knows nothing
-// about schemas: it only parses and writes the closed json_value.Value tree.
+// Schemas are ordinary Uno values. Decoding validates the closed
+// json_value.Value tree. Encoding either builds that tree or, for `uno:json`,
+// writes the JSON text directly.
 
 import "uno:core" as core
 import "uno:dict" as dictLib
 import "uno:int" as intLib
+import "uno:float" as floatLib
+import "uno:json_value" as jsonValue
 import "uno:list" as listLib
 import "uno:string" as stringLib
 import { type DecodeError, DecodeError, type EncodeError, EncodeError } from "uno:core"
 import { type Dict, Entry } from "uno:dict"
 import { type Value, JsonNull, JsonBool, JsonInt, JsonFloat, JsonString, JsonArray, JsonObject } from "uno:json_value"
 
-/// A bidirectional description of values of type `T`.
+/// Why a schema stopped writing JSON text. `NeedsTree` hands the whole document
+/// to the tree encoder: it alone reports where output passed the limit, and
+/// numbers that JSON cannot represent.
+type TextStop =
+  | InvalidText(error: EncodeError)
+  | NeedsTree
+
+/// A bidirectional description of values of type `T`. `writer` returns the text
+/// that `json_value.stringify` would produce for the encoder's tree, and stops
+/// before building more than `room` bytes of it.
 export type Schema<T> = Schema(
   private decoder: (value: Value, depth: Int) => Result<T, DecodeError>,
   private encoder: (value: T, depth: Int) => Result<Value, EncodeError>,
+  private writer: (value: T, depth: Int, room: Int) => Result<String, TextStop>,
 )
 
-/// Presence behavior for one named object field.
+/// Presence behavior for one named object field. `writer` appends the member to
+/// `text`, an object without its closing brace; `opening` is the member's key
+/// literal and `following` the same literal after a comma. `room` bounds the
+/// closed object.
 export type Field<T> = Field(
   private decoder: (value: Option<Value>, depth: Int) => Result<T, DecodeError>,
   private encoder: (value: T, depth: Int) => Result<Option<Value>, EncodeError>,
+  private writer: (text: String, key: String, opening: String, following: String, value: T, depth: Int, room: Int) => Result<String, TextStop>,
 )
+
+// The output limit of `json_value.stringify`.
+let maxJsonBytes: Int = 67108864
 
 function failDecode<T>(message: String): Result<T, DecodeError> {
   return Err(DecodeError(path: "", message: message))
+}
+
+/// `room` once `text` is written; negative when it does not fit.
+function roomAfter(room: Int, text: String): Int {
+  return minus(left: room, right: stringLib.utf8ByteLength(of: text))
+}
+
+function minus(left: Int, right: Int): Int {
+  return match left - right {
+    Ok(value) => value,
+    Err(_) => panic("schema text room overflow"),
+  }
+}
+
+function fitted(text: String, room: Int): Result<String, TextStop> {
+  return stringLib.utf8ByteLength(of: text) > room ? Err(NeedsTree) : Ok(text)
+}
+
+function failText<T>(message: String): Result<T, TextStop> {
+  return Err(InvalidText(error: EncodeError(path: "", message: message)))
 }
 
 function decodeInt(value: Value, depth: Int): Result<Int, DecodeError> {
@@ -53,6 +93,16 @@ function encodeInt(value: Int, depth: Int): Result<Value, EncodeError> {
   }
 }
 
+function writeInt(value: Int, depth: Int, room: Int): Result<String, TextStop> {
+  return if (depth > 256) {
+    produce failText(message: "schema nesting limit exceeded")
+  } else if (value >= -9007199254740991 && value <= 9007199254740991) {
+    produce fitted(text: intLib.toString(of: value), room: room)
+  } else {
+    produce failText(message: "expected safe Int")
+  }
+}
+
 function decodeFloat(value: Value, depth: Int): Result<Float, DecodeError> {
   return if (depth > 256) {
     produce failDecode(message: "schema nesting limit exceeded")
@@ -70,6 +120,16 @@ function encodeFloat(value: Float, depth: Int): Result<Value, EncodeError> {
     produce Err(EncodeError(path: "", message: "schema nesting limit exceeded"))
   } else {
     produce Ok(JsonFloat(value))
+  }
+}
+
+function writeFloat(value: Float, depth: Int, room: Int): Result<String, TextStop> {
+  return if (depth > 256) {
+    produce failText(message: "schema nesting limit exceeded")
+  } else if (value >= -1.7976931348623157e308 && value <= 1.7976931348623157e308) {
+    produce fitted(text: floatLib.toString(of: value), room: room)
+  } else {
+    produce Err(NeedsTree)
   }
 }
 
@@ -92,6 +152,21 @@ function encodeString(value: String, depth: Int): Result<Value, EncodeError> {
   }
 }
 
+function writeString(value: String, depth: Int, room: Int): Result<String, TextStop> {
+  return if (depth > 256) {
+    produce failText(message: "schema nesting limit exceeded")
+  } else {
+    produce quotedText(text: value, room: room)
+  }
+}
+
+function quotedText(text: String, room: Int): Result<String, TextStop> {
+  return match jsonValue.quoted(text: text, room: room) {
+    Some(literal) => Ok(literal),
+    None => Err(NeedsTree),
+  }
+}
+
 function decodeBool(value: Value, depth: Int): Result<Bool, DecodeError> {
   return if (depth > 256) {
     produce failDecode(message: "schema nesting limit exceeded")
@@ -111,13 +186,42 @@ function encodeBool(value: Bool, depth: Int): Result<Value, EncodeError> {
   }
 }
 
-export let int: Schema<Int> = Schema(decoder: decodeInt, encoder: encodeInt)
-export let float: Schema<Float> = Schema(decoder: decodeFloat, encoder: encodeFloat)
-export let string: Schema<String> = Schema(decoder: decodeString, encoder: encodeString)
-export let bool: Schema<Bool> = Schema(decoder: decodeBool, encoder: encodeBool)
+function writeBool(value: Bool, depth: Int, room: Int): Result<String, TextStop> {
+  return if (depth > 256) {
+    produce failText(message: "schema nesting limit exceeded")
+  } else {
+    produce fitted(text: value ? "true" : "false", room: room)
+  }
+}
+
+export let int: Schema<Int> = Schema(decoder: decodeInt, encoder: encodeInt, writer: writeInt)
+export let float: Schema<Float> = Schema(decoder: decodeFloat, encoder: encodeFloat, writer: writeFloat)
+export let string: Schema<String> = Schema(decoder: decodeString, encoder: encodeString, writer: writeString)
+export let bool: Schema<Bool> = Schema(decoder: decodeBool, encoder: encodeBool, writer: writeBool)
 
 export function decodeError(path: String, message: String): DecodeError {
   return core.makeDecodeError(path: path, message: message)
+}
+
+function writeMember<T>(
+  text: String,
+  key: String,
+  prefix: String,
+  value: T,
+  using: Schema<T>,
+  depth: Int,
+  room: Int,
+): Result<String, TextStop> {
+  let beforeValue = roomAfter(room: roomAfter(room: room, text: text), text: prefix)
+  return match writeAt(
+    value: value,
+    using: using,
+    depth: depth,
+    room: minus(left: beforeValue, right: 1),
+  ) {
+    Ok(member) => Ok(text + (prefix + member)),
+    Err(stop) => Err(stoppedInside(stop: stop, segment: key)),
+  }
 }
 
 export function required<T>(values: Schema<T>): Field<T> {
@@ -134,6 +238,15 @@ export function required<T>(values: Schema<T>): Field<T> {
       Ok(encoded) => Ok(Some(encoded)),
       Err(error) => Err(error),
     },
+    writer: (text: String, key: String, opening: String, following: String, value: T, depth: Int, room: Int) => writeMember(
+      text: text,
+      key: key,
+      prefix: text == "{" ? opening : following,
+      value: value,
+      using: values,
+      depth: depth,
+      room: room,
+    ),
   )
 }
 
@@ -153,6 +266,18 @@ export function optional<T>(values: Schema<T>): Field<Option<T>> {
         Err(error) => Err(error),
       },
     },
+    writer: (text: String, key: String, opening: String, following: String, value: Option<T>, depth: Int, room: Int) => match value {
+      None => Ok(text),
+      Some(inner) => writeMember(
+        text: text,
+        key: key,
+        prefix: text == "{" ? opening : following,
+        value: inner,
+        using: values,
+        depth: depth,
+        room: room,
+      ),
+    },
   )
 }
 
@@ -168,6 +293,10 @@ export function nullable<T>(values: Schema<T>): Schema<Option<T>> {
     encoder: (value: Option<T>, depth: Int) => match value {
       None => Ok(JsonNull),
       Some(inner) => encodeAt(value: inner, using: values, depth: depth),
+    },
+    writer: (value: Option<T>, depth: Int, room: Int) => match value {
+      None => fitted(text: "null", room: room),
+      Some(inner) => writeAt(value: inner, using: values, depth: depth, room: room),
     },
   )
 }
@@ -196,6 +325,13 @@ function prependEncodePath(error: EncodeError, segment: String): EncodeError {
     path: segment + separator + error.path,
     message: error.message,
   )
+}
+
+function stoppedInside(stop: TextStop, segment: String): TextStop {
+  return match stop {
+    InvalidText(error) => InvalidText(error: prependEncodePath(error: error, segment: segment)),
+    NeedsTree => NeedsTree,
+  }
 }
 
 function decodeListItems<T>(
@@ -256,6 +392,66 @@ function encodeListItems<T>(
   }
 }
 
+/// Bytes gathered in one string before the next batch starts. Batches keep long
+/// collections linear without a list node for every element.
+let batchBytes: Int = 4096
+
+/// Finish a collection whose `batch` follows the full batches in `reversed`.
+function closedText(reversed: List<String>, batch: String, close: String): String {
+  return match reversed {
+    [] => batch + close,
+    _ => stringLib.join(
+      items: listLib.reverse(of: listLib.prepend(item: batch + close, onto: reversed)),
+      separator: "",
+    ),
+  }
+}
+
+/// `room` excludes the closing bracket; it was `batchRoom` when `batch` began.
+function writeListItems<T>(
+  rest: List<T>,
+  using: Schema<T>,
+  index: Int,
+  depth: Int,
+  reversed: List<String>,
+  batch: String,
+  batchRoom: Int,
+  room: Int,
+): Result<String, TextStop> {
+  return match rest {
+    [] => room < 0 ? Err(NeedsTree) : Ok(closedText(reversed: reversed, batch: batch, close: "]")),
+    [value, ...tail] => {
+      let comma = index == 0 ? "" : ","
+      let itemRoom = index == 0 ? room : minus(left: room, right: 1)
+      produce match writeAt(value: value, using: using, depth: depth, room: itemRoom) {
+        Err(stop) => Err(stoppedInside(
+          stop: stop,
+          segment: "[" + intLib.toString(of: index) + "]",
+        )),
+        Ok(text) => {
+          let extended = batch + (comma + text)
+          let remaining = roomAfter(room: itemRoom, text: text)
+          let full = minus(left: batchRoom, right: remaining) >= batchBytes
+          let nextIndex = try match index + 1 {
+            Ok(next) => Ok(next),
+            Err(_) => failText(message: "list index overflow"),
+          }
+          produce writeListItems(
+            rest: tail,
+            using: using,
+            index: nextIndex,
+            depth: depth,
+            reversed: full ? listLib.prepend(item: extended, onto: reversed) : reversed,
+            batch: full ? "" : extended,
+            batchRoom: full ? remaining : batchRoom,
+            room: remaining,
+          )
+        },
+      }
+    },
+  }
+}
+
 export function list<T>(of: Schema<T>): Schema<List<T>> {
   return Schema(
     decoder: (value: Value, depth: Int) => match value {
@@ -271,6 +467,16 @@ export function list<T>(of: Schema<T>): Schema<List<T>> {
       Ok(items) => Ok(JsonArray(items)),
       Err(error) => Err(error),
     },
+    writer: (values: List<T>, depth: Int, room: Int) => writeListItems(
+      rest: values,
+      using: of,
+      index: 0,
+      depth: depth,
+      reversed: [],
+      batch: "[",
+      batchRoom: minus(left: room, right: 2),
+      room: minus(left: room, right: 2),
+    ),
   )
 }
 
@@ -314,6 +520,41 @@ function encodeDictEntries<T>(
   }
 }
 
+/// `room` excludes the closing brace; it was `batchRoom` when `batch` began.
+function writeDictEntries<T>(
+  rest: List<Entry<String, T>>,
+  using: Schema<T>,
+  depth: Int,
+  reversed: List<String>,
+  batch: String,
+  batchRoom: Int,
+  room: Int,
+): Result<String, TextStop> {
+  return match rest {
+    [] => room < 0 ? Err(NeedsTree) : Ok(closedText(reversed: reversed, batch: batch, close: "}")),
+    [entry, ...tail] => match writeAt(value: entry.value, using: using, depth: depth, room: room) {
+      Err(stop) => Err(stoppedInside(stop: stop, segment: entry.key)),
+      Ok(text) => {
+        let comma = batch == "{" ? "" : ","
+        let keyRoom = roomAfter(room: roomAfter(room: room, text: text), text: comma + ":")
+        let key = try quotedText(text: entry.key, room: keyRoom)
+        let extended = batch + (comma + key + ":" + text)
+        let remaining = roomAfter(room: keyRoom, text: key)
+        let full = minus(left: batchRoom, right: remaining) >= batchBytes
+        produce writeDictEntries(
+          rest: tail,
+          using: using,
+          depth: depth,
+          reversed: full ? listLib.prepend(item: extended, onto: reversed) : reversed,
+          batch: full ? "" : extended,
+          batchRoom: full ? remaining : batchRoom,
+          room: remaining,
+        )
+      },
+    },
+  }
+}
+
 export function dict<T>(values: Schema<T>): Schema<Dict<String, T>> {
   return Schema(
     decoder: (value: Value, depth: Int) => match value {
@@ -335,6 +576,15 @@ export function dict<T>(values: Schema<T>): Schema<Dict<String, T>> {
       Ok(encoded) => Ok(JsonObject(dictLib.from(entries: encoded))),
       Err(error) => Err(error),
     },
+    writer: (value: Dict<String, T>, depth: Int, room: Int) => writeDictEntries(
+      rest: dictLib.toList(dict: value),
+      using: values,
+      depth: depth,
+      reversed: [],
+      batch: "{",
+      batchRoom: minus(left: room, right: 2),
+      room: minus(left: room, right: 2),
+    ),
   )
 }
 
@@ -357,6 +607,12 @@ export function transform<Wire, Decoded>(
       using: from,
       depth: depth,
     ),
+    writer: (value: Decoded, depth: Int, room: Int) => writeAt(
+      value: encode(value: value),
+      using: from,
+      depth: depth,
+      room: room,
+    ),
   )
 }
 
@@ -370,35 +626,108 @@ export function shape<T, Fields>(fields: Fields): Schema<T> {
   }
 }
 
-function stringIn(values: List<String>, wanted: String): Option<String> {
-  return match values {
+/// The names after `wanted`, or None when `names` lacks it.
+function namesAfter(names: List<String>, wanted: String): Option<List<String>> {
+  return match names {
     [] => None,
-    [value, ...rest] => value == wanted ? Some(value) : stringIn(values: rest, wanted: wanted),
+    [name, ...rest] => name == wanted ? Some(rest) : namesAfter(names: rest, wanted: wanted),
   }
 }
 
+/// Check every entry against `allowed`. Members usually arrive in declared
+/// order, so `upcoming` resumes behind the previous match and only an
+/// out-of-order member searches from the start.
 function validateShapeEntries(
   rest: List<Entry<String, Value>>,
+  upcoming: List<String>,
   allowed: List<String>,
   members: Dict<String, Value>,
 ): Result<Dict<String, Value>, DecodeError> {
   return match rest {
     [] => Ok(members),
-    [entry, ...tail] => match stringIn(values: allowed, wanted: entry.key) {
-      Some(_) => validateShapeEntries(rest: tail, allowed: allowed, members: members),
-      None => Err(DecodeError(path: entry.key, message: "unknown field")),
+    [entry, ...tail] => {
+      let found = match namesAfter(names: upcoming, wanted: entry.key) {
+        Some(names) => Some(names),
+        None => namesAfter(names: allowed, wanted: entry.key),
+      }
+      produce match found {
+        Some(names) => validateShapeEntries(rest: tail, upcoming: names, allowed: allowed, members: members),
+        None => Err(DecodeError(path: entry.key, message: "unknown field")),
+      }
     },
   }
 }
 
-/// Compiler hook: assemble the decoder and encoder lowered from a checked
-/// `schema.shape`. Generated code calls this hook rather than the private
-/// `Schema` constructor, which the web module does not export.
+/// Compiler hook: assemble the closures lowered from a checked `schema.shape`.
+/// Generated code calls this hook rather than the private `Schema` constructor,
+/// which the web module does not export.
+function compilerShapeTextSchema<T>(
+  decoder: (value: Value, depth: Int) => Result<T, DecodeError>,
+  encoder: (value: T, depth: Int) => Result<Value, EncodeError>,
+  writer: (value: T, depth: Int, room: Int) => Result<String, TextStop>,
+): Schema<T> {
+  return Schema(
+    decoder: decoder,
+    encoder: encoder,
+    writer: (value: T, depth: Int, room: Int) => shapeText(
+      writer: writer,
+      value: value,
+      depth: depth,
+      room: room,
+    ),
+  )
+}
+
+/// Check the room of an empty object, which no member checks. A lowered writer's
+/// `try` unwinds here on web, not into its caller's match.
+function shapeText<T>(
+  writer: (value: T, depth: Int, room: Int) => Result<String, TextStop>,
+  value: T,
+  depth: Int,
+  room: Int,
+): Result<String, TextStop> {
+  if (room < 2) {
+    return Err(NeedsTree)
+  }
+  return writer(value: value, depth: depth, room: room)
+}
+
+/// Compiler hook of compilers that lower no writer, kept so that one can build
+/// this library. Its shapes are written from their tree.
 function compilerShapeSchema<T>(
   decoder: (value: Value, depth: Int) => Result<T, DecodeError>,
   encoder: (value: T, depth: Int) => Result<Value, EncodeError>,
 ): Schema<T> {
-  return Schema(decoder: decoder, encoder: encoder)
+  return compilerShapeTextSchema(
+    decoder: decoder,
+    encoder: encoder,
+    writer: (value: T, depth: Int, room: Int) => treeText(
+      encoded: encodedShape(encoder: encoder, value: value, depth: depth),
+      room: room,
+    ),
+  )
+}
+
+/// A lowered encoder's `try` unwinds here on web, not into its caller's match.
+function encodedShape<T>(
+  encoder: (value: T, depth: Int) => Result<Value, EncodeError>,
+  value: T,
+  depth: Int,
+): Result<Value, EncodeError> {
+  return encoder(value: value, depth: depth)
+}
+
+function treeText(
+  encoded: Result<Value, EncodeError>,
+  room: Int,
+): Result<String, TextStop> {
+  return match encoded {
+    Err(error) => Err(InvalidText(error: error)),
+    Ok(tree) => match jsonValue.stringify(value: tree) {
+      Ok(text) => fitted(text: text, room: room),
+      Err(_) => Err(NeedsTree),
+    },
+  }
 }
 
 /// Compiler hook: validate and expose the members of a checked shape.
@@ -409,6 +738,7 @@ function compilerShapeMembers(
   return match value {
     JsonObject(members) => validateShapeEntries(
       rest: dictLib.toList(dict: members),
+      upcoming: allowed,
       allowed: allowed,
       members: members,
     ),
@@ -464,6 +794,23 @@ export function encodeValue<T>(value: T, using: Schema<T>): Result<Value, Encode
   return encodeAt(value: value, using: using, depth: 0)
 }
 
+/// Encode a typed value as JSON text, with the bytes and errors of
+/// `json_value.stringify` applied to `encodeValue`.
+export function encodeJson<T>(value: T, using: Schema<T>): Result<String, EncodeError> {
+  return match writeAt(value: value, using: using, depth: 0, room: maxJsonBytes) {
+    Ok(text) => Ok(text),
+    Err(InvalidText(error)) => Err(error),
+    Err(NeedsTree) => encodeJsonTree(value: value, using: using),
+  }
+}
+
+function encodeJsonTree<T>(value: T, using: Schema<T>): Result<String, EncodeError> {
+  return match encodeValue(value: value, using: using) {
+    Ok(encoded) => jsonValue.stringify(value: encoded),
+    Err(error) => Err(error),
+  }
+}
+
 function decodeAt<T>(
   value: Value,
   using: Schema<T>,
@@ -492,4 +839,20 @@ function encodeAt<T>(
     Err(_) => panic("schema encode depth overflow after bounded check"),
   }
   return using.encoder(value: value, depth: next)
+}
+
+function writeAt<T>(
+  value: T,
+  using: Schema<T>,
+  depth: Int,
+  room: Int,
+): Result<String, TextStop> {
+  if (depth >= 256) {
+    return failText(message: "schema nesting limit exceeded")
+  }
+  let next = match depth + 1 {
+    Ok(value) => value,
+    Err(_) => panic("schema write depth overflow after bounded check"),
+  }
+  return using.writer(value: value, depth: next, room: room)
 }

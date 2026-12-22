@@ -2,7 +2,6 @@
 
 import "uno:dict" as dict
 import "uno:bytes" as bytes
-import "uno:bounded_text" as boundedText
 import "uno:float" as float
 import "uno:int" as int
 import "uno:list" as list
@@ -10,10 +9,6 @@ import "uno:string" as string
 import { type DecodeError, DecodeError, type EncodeError, EncodeError } from "uno:core"
 import { type Dict, Entry } from "uno:dict"
 import { type Bytes } from "uno:bytes"
-import {
-  type =BoundedBuilder,
-  type BoundedTextError,
-} from "uno:bounded_text"
 
 /// Closed JSON data model. Prefer a typed `Schema<T>` and `uno:json` whenever
 /// the wire shape is known.
@@ -26,71 +21,39 @@ export type Value =
   | JsonArray(List<Value>)
   | JsonObject(Dict<String, Value>)
 
-// JSON syntax and tree traversal are ordinary Uno. The bounded linear output
-// owner is also ordinary Uno; only exact decimal conversion remains a host
-// primitive.
-type =Builder = Builder(private inner: =BoundedBuilder)
-
-function builderCreate(maxBytes: Int): =Builder {
-  return Builder(inner: boundedText.create(maxBytes: maxBytes))
+// JSON syntax and tree traversal are ordinary Uno. Strings are copied as whole
+// runs: libc finds the next byte that JSON escapes, and only exact decimal
+// conversion remains another host primitive.
+extern "<string.h>" for posix {
+  type "size_t" as RunLength(value: Int)
+  function "strcspn" as hostRunLength(source: *String, stops: *String): RunLength
 }
-
-function builderAppendByte(
-  builder: =Builder,
-  byte: Int,
-): Result<=Builder, BoundedTextError> {
-  let Builder(=inner) = builder
-  return match boundedText.appendByte(builder: inner, byte: byte) {
-    Ok(=next) => Ok(Builder(inner: next)),
-    Err(error) => Err(error),
-  }
-}
-
-function builderAppendSlice(
-  builder: =Builder,
-  source: String,
-  from: Int,
-  to: Int,
-): Result<=Builder, BoundedTextError> {
-  let Builder(=inner) = builder
-  return match boundedText.appendSlice(
-    builder: inner,
-    source: source,
-    from: from,
-    to: to,
-  ) {
-    Ok(=next) => Ok(Builder(inner: next)),
-    Err(error) => Err(error),
-  }
-}
-
-function builderFinish(builder: =Builder): String {
-  let Builder(=inner) = builder
-  return boundedText.finish(builder: inner)
-}
-
-type =BuilderStep =
-  | BuilderReady(builder: =Builder)
-  | BuilderLimit
 
 type Parsed<T> = Parsed(value: T, at: Int)
 type ParsedHex = ParsedHex(value: Int, at: Int)
 type JsonSource = JsonSource(text: String, bytes: Bytes, length: Int)
 type IntegerScan = IntegerScan(at: Int, magnitude: Option<Int>)
 type LiteralMatch = LiteralMatches | LiteralDiffers
-type DecodedEscape = DecodedEscape(scalar: Int, at: Int)
+type DecodedEscape = DecodedEscape(text: String, at: Int)
 
-type =EscapeBuilderResult =
-  | EscapeBuilderReady(builder: =Builder, at: Int)
-  | EscapeBuilderFailed(error: DecodeError)
+/// Text under construction: `batch` follows the pieces in `reversed`. Pieces
+/// hold at least `pieceBytes`, so their list stays small beside the text.
+type Pieces = Pieces(reversed: List<String>, batch: String)
 
-type =WriteResult =
-  | WriteReady(builder: =Builder)
-  | WriteFailed(error: EncodeError)
+/// One step from a container to a value inside it.
+type Segment = | Member(name: String) | Element(index: Int)
+
+/// A failure and its location, outermost segment first. Containers add their
+/// segment while a failure returns through them, so success builds no paths.
+type Failure = Failure(within: List<Segment>, message: String)
 
 let maxJsonBytes: Int = 67108864
+let pieceBytes: Int = 4096
 let maxJsonDepth: Int = 256
 let maxSafeInteger: Int = 9007199254740991
+
+// Every byte a JSON string must escape. `strcspn` also stops at NUL.
+let escapedBytes: String = "\"\\\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\u{a}\u{b}\u{c}\u{d}\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f}"
 
 function next(at: Int): Int {
   return match at + 1 {
@@ -120,87 +83,79 @@ function times(left: Int, right: Int): Int {
   }
 }
 
-function divided(left: Int, right: Int): Int {
-  return match left / right {
-    Ok(value) => value,
-    Err(_) => panic("JSON integer division failed"),
-  }
-}
-
-function remainder(left: Int, right: Int): Int {
-  return match left % right {
-    Ok(value) => value,
-    Err(_) => panic("JSON integer division failed"),
-  }
-}
-
 function byteAt(input: Bytes, at: Int): Int {
-  if (at < 0 || at >= bytes.length(of: input)) {
-    return -1
-  }
   return match bytes.readU8(of: input, at: at) {
     Ok(value) => value,
     Err(_) => -1,
   }
 }
 
-function decodeFailure(path: String, message: String): DecodeError {
-  return DecodeError(path: path, message: message)
-}
-
-function childFieldPath(path: String, field: String): String {
-  return if (path == "") { produce field } else { produce path + "." + field }
-}
-
-function childIndexPath(path: String, index: Int): String {
-  return path + "[" + int.toString(of: index) + "]"
-}
-
-function appendByte(builder: =Builder, byte: Int): =BuilderStep {
-  return match builderAppendByte(builder: builder, byte: byte) {
-    Ok(=nextBuilder) => BuilderReady(builder: nextBuilder),
-    Err(_) => BuilderLimit,
+function extended(pieces: Pieces, text: String): Pieces {
+  let batch = pieces.batch + text
+  return if (string.utf8ByteLength(of: batch) < pieceBytes) {
+    produce Pieces(reversed: pieces.reversed, batch: batch)
+  } else {
+    produce Pieces(reversed: list.prepend(item: batch, onto: pieces.reversed), batch: "")
   }
 }
 
-function appendSlice(
-  builder: =Builder,
-  source: String,
-  from: Int,
-  to: Int,
-): =BuilderStep {
-  return match builderAppendSlice(
-    builder: builder,
-    source: source,
-    from: from,
-    to: to,
-  ) {
-    Ok(=nextBuilder) => BuilderReady(builder: nextBuilder),
-    Err(_) => BuilderLimit,
+function joined(pieces: Pieces): String {
+  return match pieces.reversed {
+    [] => pieces.batch,
+    _ => string.join(
+      items: list.reverse(of: list.prepend(item: pieces.batch, onto: pieces.reversed)),
+      separator: "",
+    ),
   }
 }
 
-function appendSourceSlice(
-  builder: =Builder,
-  source: JsonSource,
-  from: Int,
-  to: Int,
-): =BuilderStep {
-  return appendSlice(
-    builder: builder,
-    source: source.text,
-    from: from,
-    to: to,
+function failed<T>(message: String): Result<T, Failure> {
+  return Err(Failure(within: [], message: message))
+}
+
+function inside(segment: Segment, failure: Failure): Failure {
+  return Failure(
+    within: list.prepend(item: segment, onto: failure.within),
+    message: failure.message,
   )
 }
 
-function skipWhitespace(source: JsonSource, at: Int, length: Int): Int {
-  if (at >= length) {
-    return at
+function pathText(within: List<Segment>, path: String): String {
+  return match within {
+    [] => path,
+    [Member(name), ...rest] => pathText(
+      within: rest,
+      path: path == "" ? name : path + "." + name,
+    ),
+    [Element(index), ...rest] => pathText(
+      within: rest,
+      path: path + "[" + int.toString(of: index) + "]",
+    ),
   }
+}
+
+/// First offset at or after `at` holding a quote, backslash, control byte, or
+/// the end of the text.
+function runEnd(text: String, at: Int): Int {
+  return plus(
+    left: at,
+    right: hostRunLength(source: *text atBytes at, stops: *escapedBytes).value,
+  )
+}
+
+/// Copy a run whose ends lie beside ASCII bytes or the ends of the text, which
+/// never divides a UTF-8 sequence.
+function runText(input: Bytes, from: Int, to: Int): String {
+  return match bytes.toUtf8(of: bytes.slice(of: input, from: from, to: to)) {
+    Some(text) => text,
+    None => panic("JSON string run divided a UTF-8 sequence"),
+  }
+}
+
+function skipWhitespace(source: JsonSource, at: Int): Int {
   let byte = byteAt(input: source.bytes, at: at)
   return if (byte == 32 || byte == 10 || byte == 13 || byte == 9) {
-    produce skipWhitespace(source: source, at: next(at: at), length: length)
+    produce skipWhitespace(source: source, at: next(at: at))
   } else {
     produce at
   }
@@ -218,173 +173,68 @@ function hexValue(byte: Int): Option<Int> {
   }
 }
 
-function parseHex4(source: JsonSource, at: Int, path: String): Result<ParsedHex, DecodeError> {
-  let h0 = hexValue(byte: byteAt(input: source.bytes, at: at))
-  let h1At = next(at: at)
-  let h1 = hexValue(byte: byteAt(input: source.bytes, at: h1At))
-  let h2At = next(at: h1At)
-  let h2 = hexValue(byte: byteAt(input: source.bytes, at: h2At))
-  let h3At = next(at: h2At)
-  let h3 = hexValue(byte: byteAt(input: source.bytes, at: h3At))
-  return match h0 {
-    None => Err(decodeFailure(path: path, message: "invalid unicode escape")),
-    Some(a) => match h1 {
-      None => Err(decodeFailure(path: path, message: "invalid unicode escape")),
-      Some(b) => match h2 {
-        None => Err(decodeFailure(path: path, message: "invalid unicode escape")),
-        Some(c) => match h3 {
-          None => Err(decodeFailure(path: path, message: "invalid unicode escape")),
-          Some(d) => Ok(ParsedHex(
-            value: plus(
-              left: plus(
-                left: times(left: a, right: 4096),
-                right: times(left: b, right: 256),
-              ),
-              right: plus(left: times(left: c, right: 16), right: d),
-            ),
-            at: next(at: h3At),
-          )),
-        },
-      },
-    },
-  }
+function parseHex4(source: JsonSource, at: Int): Result<ParsedHex, Failure> {
+  return parseHexDigits(source: source, at: at, remaining: 4, value: 0)
 }
 
-function appendScalar(builder: =Builder, scalar: Int): =BuilderStep {
-  if (scalar <= 127) {
-    return appendByte(builder: builder, byte: scalar)
-  } else if (scalar <= 2047) {
-    let high = divided(left: scalar, right: 64)
-    let low = remainder(left: scalar, right: 64)
-    return match appendByte(builder: builder, byte: plus(left: 192, right: high)) {
-      BuilderLimit => BuilderLimit,
-      BuilderReady(=afterHigh) => appendByte(
-        builder: afterHigh,
-        byte: plus(left: 128, right: low),
-      ),
-    }
-  } else if (scalar <= 65535) {
-    let high = divided(left: scalar, right: 4096)
-    let middle = remainder(left: divided(left: scalar, right: 64), right: 64)
-    let low = remainder(left: scalar, right: 64)
-    return match appendByte(builder: builder, byte: plus(left: 224, right: high)) {
-      BuilderLimit => BuilderLimit,
-      BuilderReady(=afterHigh) => match appendByte(
-        builder: afterHigh,
-        byte: plus(left: 128, right: middle),
-      ) {
-        BuilderLimit => BuilderLimit,
-        BuilderReady(=afterMiddle) => appendByte(
-          builder: afterMiddle,
-          byte: plus(left: 128, right: low),
-        ),
-      },
-    }
-  } else {
-    let high = divided(left: scalar, right: 262144)
-    let second = remainder(left: divided(left: scalar, right: 4096), right: 64)
-    let third = remainder(left: divided(left: scalar, right: 64), right: 64)
-    let low = remainder(left: scalar, right: 64)
-    return match appendByte(builder: builder, byte: plus(left: 240, right: high)) {
-      BuilderLimit => BuilderLimit,
-      BuilderReady(=afterHigh) => match appendByte(
-        builder: afterHigh,
-        byte: plus(left: 128, right: second),
-      ) {
-        BuilderLimit => BuilderLimit,
-        BuilderReady(=afterSecond) => match appendByte(
-          builder: afterSecond,
-          byte: plus(left: 128, right: third),
-        ) {
-          BuilderLimit => BuilderLimit,
-          BuilderReady(=afterThird) => appendByte(
-            builder: afterThird,
-            byte: plus(left: 128, right: low),
-          ),
-        },
-      },
-    }
-  }
-}
-
-function abandonDecode(
-  builder: =Builder,
-  error: DecodeError,
-): Result<Parsed<String>, DecodeError> {
-  let discarded = builderFinish(builder: builder)
-  return if (discarded == "") {
-    produce Err(error)
-  } else {
-    produce Err(error)
-  }
-}
-
-function abandonWrite(builder: =Builder, error: EncodeError): =WriteResult {
-  let discarded = builderFinish(builder: builder)
-  return if (discarded == "") {
-    produce WriteFailed(error: error)
-  } else {
-    produce WriteFailed(error: error)
-  }
-}
-
-function escapeBuilderFailure(
-  builder: =Builder,
-  error: DecodeError,
-): =EscapeBuilderResult {
-  let discarded = builderFinish(builder: builder)
-  return if (discarded == "") {
-    produce EscapeBuilderFailed(error: error)
-  } else {
-    produce EscapeBuilderFailed(error: error)
-  }
-}
-
-function decodeEscape(
+function parseHexDigits(
   source: JsonSource,
-  escapedAt: Int,
-  path: String,
-): Result<DecodedEscape, DecodeError> {
+  at: Int,
+  remaining: Int,
+  value: Int,
+): Result<ParsedHex, Failure> {
+  if (remaining == 0) {
+    return Ok(ParsedHex(value: value, at: at))
+  }
+  return match hexValue(byte: byteAt(input: source.bytes, at: at)) {
+    None => failed(message: "invalid unicode escape"),
+    Some(digit) => parseHexDigits(
+      source: source,
+      at: next(at: at),
+      remaining: minus(left: remaining, right: 1),
+      value: plus(left: times(left: value, right: 16), right: digit),
+    ),
+  }
+}
+
+function decodeEscape(source: JsonSource, escapedAt: Int): Result<DecodedEscape, Failure> {
   let escaped = byteAt(input: source.bytes, at: escapedAt)
   if (escaped == 117) {
-    return match parseHex4(source: source, at: next(at: escapedAt), path: path) {
-      Err(error) => Err(error),
-      Ok(high) => if (high.value >= 55296 && high.value <= 56319) {
-        produce decodeLowSurrogate(
-          source: source,
-          high: high.value,
-          at: high.at,
-          path: path,
-        )
-      } else if (high.value >= 56320 && high.value <= 57343) {
-        produce Err(decodeFailure(
-          path: path,
-          message: "unexpected low surrogate in unicode escape",
-        ))
-      } else {
-        produce Ok(DecodedEscape(scalar: high.value, at: high.at))
-      },
+    let high = try parseHex4(source: source, at: next(at: escapedAt))
+    return if (high.value >= 55296 && high.value <= 56319) {
+      produce decodeLowSurrogate(source: source, high: high.value, at: high.at)
+    } else if (high.value >= 56320 && high.value <= 57343) {
+      produce failed(message: "unexpected low surrogate in unicode escape")
+    } else {
+      produce Ok(DecodedEscape(
+        text: string.fromCodePoints(of: [high.value]),
+        at: high.at,
+      ))
     }
   }
-  let decoded = if (escaped == 34 || escaped == 92 || escaped == 47) {
-    produce escaped
+  let text = if (escaped == 34) {
+    produce "\""
+  } else if (escaped == 92) {
+    produce "\\"
+  } else if (escaped == 47) {
+    produce "/"
   } else if (escaped == 98) {
-    produce 8
+    produce "\u{8}"
   } else if (escaped == 102) {
-    produce 12
+    produce "\u{c}"
   } else if (escaped == 110) {
-    produce 10
+    produce "\n"
   } else if (escaped == 114) {
-    produce 13
+    produce "\u{d}"
   } else if (escaped == 116) {
-    produce 9
+    produce "\t"
   } else {
-    produce -1
+    produce ""
   }
-  return if (decoded < 0) {
-    produce Err(decodeFailure(path: path, message: "invalid string escape"))
+  return if (text == "") {
+    produce failed(message: "invalid string escape")
   } else {
-    produce Ok(DecodedEscape(scalar: decoded, at: next(at: escapedAt)))
+    produce Ok(DecodedEscape(text: text, at: next(at: escapedAt)))
   }
 }
 
@@ -392,449 +242,216 @@ function decodeLowSurrogate(
   source: JsonSource,
   high: Int,
   at: Int,
-  path: String,
-): Result<DecodedEscape, DecodeError> {
+): Result<DecodedEscape, Failure> {
   if (byteAt(input: source.bytes, at: at) != 92
     || byteAt(input: source.bytes, at: next(at: at)) != 117) {
-    return Err(decodeFailure(
-      path: path,
-      message: "missing low surrogate after unicode escape",
-    ))
+    return failed(message: "missing low surrogate after unicode escape")
   }
-  return match parseHex4(source: source, at: plus(left: at, right: 2), path: path) {
-    Err(_) => Err(decodeFailure(
-      path: path,
-      message: "invalid low surrogate in unicode escape",
-    )),
+  return match parseHex4(source: source, at: plus(left: at, right: 2)) {
+    Err(_) => failed(message: "invalid low surrogate in unicode escape"),
     Ok(low) => if (low.value < 56320 || low.value > 57343) {
-      produce Err(decodeFailure(
-        path: path,
-        message: "invalid low surrogate in unicode escape",
-      ))
+      produce failed(message: "invalid low surrogate in unicode escape")
     } else {
       produce Ok(DecodedEscape(
-        scalar: plus(
+        text: string.fromCodePoints(of: [plus(
           left: 65536,
           right: plus(
             left: times(left: minus(left: high, right: 55296), right: 1024),
             right: minus(left: low.value, right: 56320),
           ),
-        ),
+        )]),
         at: low.at,
       ))
     },
   }
 }
 
-function appendDecodedEscape(
-  source: JsonSource,
-  escapedAt: Int,
-  path: String,
-  builder: =Builder,
-): =EscapeBuilderResult {
-  return match decodeEscape(source: source, escapedAt: escapedAt, path: path) {
-    Err(error) => escapeBuilderFailure(builder: builder, error: error),
-    Ok(decoded) => match appendScalar(builder: builder, scalar: decoded.scalar) {
-      BuilderLimit => EscapeBuilderFailed(error: decodeFailure(
-        path: path,
-        message: "decoded string limit exceeded",
-      )),
-      BuilderReady(=nextBuilder) => EscapeBuilderReady(
-        builder: nextBuilder,
-        at: decoded.at,
-      ),
-    },
-  }
-}
-
-function continueEscapedString(
+/// Read string contents from `at`. `decoded` holds the text before it once an
+/// escape has been read.
+function parseStringRest(
   source: JsonSource,
   at: Int,
-  rawStart: Int,
-  length: Int,
-  path: String,
-  builder: =Builder,
-): Result<Parsed<String>, DecodeError> {
-  if (at >= length) {
-    return abandonDecode(
-      builder: builder,
-      error: decodeFailure(path: path, message: "unterminated string"),
-    )
+  decoded: Option<Pieces>,
+): Result<Parsed<String>, Failure> {
+  let end = runEnd(text: source.text, at: at)
+  if (end >= source.length) {
+    return failed(message: "unterminated string")
   }
-  let byte = byteAt(input: source.bytes, at: at)
+  let byte = byteAt(input: source.bytes, at: end)
+  if (byte < 32) {
+    return failed(message: "unescaped control character in string")
+  }
+  let run = runText(input: source.bytes, from: at, to: end)
   if (byte == 34) {
-    return match appendSourceSlice(builder: builder, source: source, from: rawStart, to: at) {
-      BuilderLimit => Err(decodeFailure(path: path, message: "decoded string limit exceeded")),
-      BuilderReady(=complete) => Ok(Parsed(
-        value: builderFinish(builder: complete),
-        at: next(at: at),
-      )),
-    }
-  } else if (byte < 32) {
-    return abandonDecode(
-      builder: builder,
-      error: decodeFailure(
-        path: path,
-        message: "unescaped control character in string",
-      ),
-    )
-  } else if (byte != 92) {
-    return continueEscapedString(
-      source: source,
-      at: next(at: at),
-      rawStart: rawStart,
-      length: length,
-      path: path,
-      builder: builder,
-    )
-  }
-  let escapedAt = next(at: at)
-  if (escapedAt >= length) {
-    return abandonDecode(
-      builder: builder,
-      error: decodeFailure(path: path, message: "unterminated string escape"),
-    )
-  }
-  return match appendSourceSlice(builder: builder, source: source, from: rawStart, to: at) {
-    BuilderLimit => Err(decodeFailure(path: path, message: "decoded string limit exceeded")),
-    BuilderReady(=beforeEscape) => match appendDecodedEscape(
-      source: source,
-      escapedAt: escapedAt,
-      path: path,
-      builder: beforeEscape,
-    ) {
-      EscapeBuilderFailed(error) => Err(error),
-      EscapeBuilderReady(=nextBuilder, afterEscape) => continueEscapedString(
-        source: source,
-        at: afterEscape,
-        rawStart: afterEscape,
-        length: length,
-        path: path,
-        builder: nextBuilder,
-      ),
-    },
-  }
-}
-
-function scanPlainString(
-  source: JsonSource,
-  at: Int,
-  start: Int,
-  length: Int,
-  path: String,
-): Result<Parsed<String>, DecodeError> {
-  if (at >= length) {
-    return Err(decodeFailure(path: path, message: "unterminated string"))
-  }
-  let byte = byteAt(input: source.bytes, at: at)
-  if (byte == 34) {
-    let =builder = builderCreate(maxBytes: length)
-    return match appendSourceSlice(builder: builder, source: source, from: start, to: at) {
-      BuilderLimit => Err(decodeFailure(path: path, message: "decoded string limit exceeded")),
-      BuilderReady(=complete) => Ok(Parsed(
-        value: builderFinish(builder: complete),
-        at: next(at: at),
-      )),
-    }
-  } else if (byte < 32) {
-    return Err(decodeFailure(
-      path: path,
-      message: "unescaped control character in string",
+    return Ok(Parsed(
+      value: match decoded {
+        None => run,
+        Some(pieces) => joined(pieces: extended(pieces: pieces, text: run)),
+      },
+      at: next(at: end),
     ))
-  } else if (byte == 92) {
-    let =builder = builderCreate(maxBytes: length)
-    return match appendSourceSlice(builder: builder, source: source, from: start, to: at) {
-      BuilderLimit => Err(decodeFailure(path: path, message: "decoded string limit exceeded")),
-      BuilderReady(=ready) => match appendDecodedEscape(
-        source: source,
-        escapedAt: next(at: at),
-        path: path,
-        builder: ready,
-      ) {
-        EscapeBuilderFailed(error) => Err(error),
-        EscapeBuilderReady(=nextBuilder, afterEscape) => continueEscapedString(
-          source: source,
-          at: afterEscape,
-          rawStart: afterEscape,
-          length: length,
-          path: path,
-          builder: nextBuilder,
-        ),
-      },
-    }
-  } else {
-    return scanPlainString(
-      source: source,
-      at: next(at: at),
-      start: start,
-      length: length,
-      path: path,
-    )
   }
-}
-
-function parseStringAt(
-  source: JsonSource,
-  at: Int,
-  length: Int,
-  path: String,
-): Result<Parsed<String>, DecodeError> {
-  if (byteAt(input: source.bytes, at: at) != 34) {
-    return Err(decodeFailure(path: path, message: "expected string"))
+  let escapedAt = next(at: end)
+  if (escapedAt >= source.length && decoded != None) {
+    return failed(message: "unterminated string escape")
   }
-  let start = next(at: at)
-  return scanPlainString(source: source, at: start, start: start, length: length, path: path)
-}
-
-function digitValue(byte: Int): Int {
-  return minus(left: byte, right: 48)
-}
-
-function scanIntegerDigits(
-  source: JsonSource,
-  at: Int,
-  length: Int,
-  magnitude: Option<Int>,
-): IntegerScan {
-  if (at >= length) {
-    return IntegerScan(at: at, magnitude: magnitude)
+  let before = match decoded {
+    None => Pieces(reversed: [], batch: run),
+    Some(pieces) => extended(pieces: pieces, text: run),
   }
-  let byte = byteAt(input: source.bytes, at: at)
-  if (byte < 48 || byte > 57) {
-    return IntegerScan(at: at, magnitude: magnitude)
-  }
-  let nextMagnitude = match magnitude {
-    None => None,
-    Some(value) => match value * 10 {
-      Err(_) => None,
-      Ok(timesTen) => match timesTen + digitValue(byte: byte) {
-        Err(_) => None,
-        Ok(withDigit) => if (withDigit <= maxSafeInteger) {
-          produce Some(withDigit)
-        } else {
-          produce None
-        },
-      },
-    },
-  }
-  return scanIntegerDigits(
+  let escape = try decodeEscape(source: source, escapedAt: escapedAt)
+  return parseStringRest(
     source: source,
-    at: next(at: at),
-    length: length,
-    magnitude: nextMagnitude,
+    at: escape.at,
+    decoded: Some(extended(pieces: before, text: escape.text)),
   )
 }
 
-function scanDigits(source: JsonSource, at: Int, length: Int): Int {
-  if (at >= length) {
-    return at
+function parseStringAt(source: JsonSource, at: Int): Result<Parsed<String>, Failure> {
+  if (byteAt(input: source.bytes, at: at) != 34) {
+    return failed(message: "expected string")
   }
+  return parseStringRest(source: source, at: next(at: at), decoded: None)
+}
+
+function scanIntegerDigits(source: JsonSource, at: Int, magnitude: Int): IntegerScan {
+  let byte = byteAt(input: source.bytes, at: at)
+  if (byte < 48 || byte > 57) {
+    return IntegerScan(at: at, magnitude: Some(magnitude))
+  }
+  // maxSafeInteger / 10: past it, another digit always leaves the safe range.
+  if (magnitude > 900719925474099) {
+    return IntegerScan(at: scanDigits(source: source, at: at), magnitude: None)
+  }
+  let shifted = times(left: magnitude, right: 10)
+  let digit = minus(left: byte, right: 48)
+  return if (digit > minus(left: maxSafeInteger, right: shifted)) {
+    produce IntegerScan(at: scanDigits(source: source, at: at), magnitude: None)
+  } else {
+    produce scanIntegerDigits(
+      source: source,
+      at: next(at: at),
+      magnitude: plus(left: shifted, right: digit),
+    )
+  }
+}
+
+function scanDigits(source: JsonSource, at: Int): Int {
   let byte = byteAt(input: source.bytes, at: at)
   return if (byte >= 48 && byte <= 57) {
-    produce scanDigits(source: source, at: next(at: at), length: length)
+    produce scanDigits(source: source, at: next(at: at))
   } else {
     produce at
   }
 }
 
-function parseNumber(
-  source: JsonSource,
-  at: Int,
-  length: Int,
-  path: String,
-): Result<Parsed<Value>, DecodeError> {
+function parseNumber(source: JsonSource, at: Int): Result<Parsed<Value>, Failure> {
   let negative = byteAt(input: source.bytes, at: at) == 45
   let digitsAt = if (negative) { produce next(at: at) } else { produce at }
-  if (digitsAt >= length) {
-    return Err(decodeFailure(path: path, message: "invalid json number"))
-  }
   let first = byteAt(input: source.bytes, at: digitsAt)
-  let integerResult: Result<IntegerScan, DecodeError> = if (first == 48) {
-    produce Ok(IntegerScan(at: next(at: digitsAt), magnitude: Some(0)))
-  } else if (first >= 49 && first <= 57) {
-    produce Ok(scanIntegerDigits(
-      source: source,
-      at: digitsAt,
-      length: length,
-      magnitude: Some(0),
-    ))
+  if (first < 48 || first > 57) {
+    return failed(message: "invalid json number")
+  }
+  let integer = if (first == 48) {
+    produce IntegerScan(at: next(at: digitsAt), magnitude: Some(0))
   } else {
-    produce Err(decodeFailure(path: path, message: "invalid json number"))
+    produce scanIntegerDigits(source: source, at: digitsAt, magnitude: 0)
   }
-  return match integerResult {
-    Err(error) => Err(error),
-    Ok(integer) => parseNumberAfterInteger(
-      source: source,
-      tokenStart: at,
-      length: length,
-      path: path,
-      negative: negative,
-      leadingZero: first == 48,
-      integer: integer,
-    ),
+  let marker = byteAt(input: source.bytes, at: integer.at)
+  if (first == 48 && marker >= 48 && marker <= 57) {
+    return failed(message: "invalid json number")
   }
-}
-
-function parseNumberAfterInteger(
-  source: JsonSource,
-  tokenStart: Int,
-  length: Int,
-  path: String,
-  negative: Bool,
-  leadingZero: Bool,
-  integer: IntegerScan,
-): Result<Parsed<Value>, DecodeError> {
-  let afterInteger = byteAt(input: source.bytes, at: integer.at)
-  if (leadingZero && afterInteger >= 48 && afterInteger <= 57) {
-    return Err(decodeFailure(path: path, message: "invalid json number"))
-  }
-  let fractionMarker = byteAt(input: source.bytes, at: integer.at)
-  let fractionResult: Result<Int, DecodeError> = if (fractionMarker == 46) {
-    let fractionStart = next(at: integer.at)
-    let end = scanDigits(source: source, at: fractionStart, length: length)
-    if (end == fractionStart) {
-      produce Err(decodeFailure(path: path, message: "invalid json number"))
-    } else {
-      produce Ok(end)
-    }
+  let fractionEnd = if (marker == 46) {
+    produce scanDigits(source: source, at: next(at: integer.at))
   } else {
-    produce Ok(integer.at)
+    produce integer.at
   }
-  return match fractionResult {
-    Err(error) => Err(error),
-    Ok(fractionEnd) => parseNumberExponent(
-      source: source,
-      tokenStart: tokenStart,
-      length: length,
-      path: path,
-      negative: negative,
-      integer: integer,
-      fractionEnd: fractionEnd,
-    ),
+  if (marker == 46 && fractionEnd == next(at: integer.at)) {
+    return failed(message: "invalid json number")
   }
-}
-
-function parseNumberExponent(
-  source: JsonSource,
-  tokenStart: Int,
-  length: Int,
-  path: String,
-  negative: Bool,
-  integer: IntegerScan,
-  fractionEnd: Int,
-): Result<Parsed<Value>, DecodeError> {
-  let exponentMarker = byteAt(input: source.bytes, at: fractionEnd)
-  let endResult: Result<Int, DecodeError> = if (exponentMarker == 101 || exponentMarker == 69) {
-    let signAt = next(at: fractionEnd)
-    let exponentFirst = byteAt(input: source.bytes, at: signAt)
-    let exponentStart = if (exponentFirst == 43 || exponentFirst == 45) {
-      produce next(at: signAt)
-    } else {
-      produce signAt
-    }
-    let end = scanDigits(source: source, at: exponentStart, length: length)
-    if (end == exponentStart) {
-      produce Err(decodeFailure(path: path, message: "invalid json number"))
-    } else {
-      produce Ok(end)
-    }
-  } else {
-    produce Ok(fractionEnd)
-  }
-  return match endResult {
-    Err(error) => Err(error),
-    Ok(tokenEnd) => finishNumber(
-      source: source,
-      tokenStart: tokenStart,
-      tokenEnd: tokenEnd,
-      path: path,
-      negative: negative,
-      integer: integer,
-      floatSyntax: fractionEnd != integer.at || tokenEnd != fractionEnd,
-    ),
-  }
-}
-
-function finishNumber(
-  source: JsonSource,
-  tokenStart: Int,
-  tokenEnd: Int,
-  path: String,
-  negative: Bool,
-  integer: IntegerScan,
-  floatSyntax: Bool,
-): Result<Parsed<Value>, DecodeError> {
-  if (!floatSyntax) {
-    return match integer.magnitude {
-      Some(magnitude) => Ok(Parsed(
+  let tokenEnd = try exponentEnd(source: source, at: fractionEnd)
+  return match integer.magnitude {
+    Some(magnitude) => if (tokenEnd == integer.at) {
+      produce Ok(Parsed(
         value: JsonInt(if (negative && magnitude != 0) {
           produce minus(left: 0, right: magnitude)
         } else {
           produce magnitude
         }),
         at: tokenEnd,
-      )),
-      None => match float.parseFiniteDecimal(source: source.text, from: tokenStart, to: tokenEnd) {
-        Some(value) => Ok(Parsed(value: JsonFloat(value), at: tokenEnd)),
-        None => Err(decodeFailure(path: path, message: "invalid json number")),
-      },
-    }
-  }
-  return match float.parseFiniteDecimal(source: source.text, from: tokenStart, to: tokenEnd) {
-    Some(value) => Ok(Parsed(value: JsonFloat(value), at: tokenEnd)),
-    None => Err(decodeFailure(path: path, message: "invalid json number")),
+      ))
+    } else {
+      produce parseDecimal(source: source, from: at, to: tokenEnd)
+    },
+    None => parseDecimal(source: source, from: at, to: tokenEnd),
   }
 }
 
-function parseValue(
-  source: JsonSource,
-  at: Int,
-  length: Int,
-  depth: Int,
-  path: String,
-): Result<Parsed<Value>, DecodeError> {
-  let start = skipWhitespace(source: source, at: at, length: length)
-  if (start >= length) {
-    return Err(decodeFailure(path: path, message: "expected json value"))
+/// End of the optional exponent at `at`, or `at` itself without one.
+function exponentEnd(source: JsonSource, at: Int): Result<Int, Failure> {
+  let marker = byteAt(input: source.bytes, at: at)
+  if (marker != 101 && marker != 69) {
+    return Ok(at)
+  }
+  let signAt = next(at: at)
+  let sign = byteAt(input: source.bytes, at: signAt)
+  let digitsAt = if (sign == 43 || sign == 45) {
+    produce next(at: signAt)
+  } else {
+    produce signAt
+  }
+  let end = scanDigits(source: source, at: digitsAt)
+  return if (end == digitsAt) {
+    produce failed(message: "invalid json number")
+  } else {
+    produce Ok(end)
+  }
+}
+
+function parseDecimal(source: JsonSource, from: Int, to: Int): Result<Parsed<Value>, Failure> {
+  return match float.parseFiniteDecimal(source: source.text, from: from, to: to) {
+    Some(value) => Ok(Parsed(value: JsonFloat(value), at: to)),
+    None => failed(message: "invalid json number"),
+  }
+}
+
+function parseValue(source: JsonSource, at: Int, depth: Int): Result<Parsed<Value>, Failure> {
+  let start = skipWhitespace(source: source, at: at)
+  if (start >= source.length) {
+    return failed(message: "expected json value")
   }
   let first = byteAt(input: source.bytes, at: start)
   if (first == 34) {
-    return match parseStringAt(source: source, at: start, length: length, path: path) {
-      Err(error) => Err(error),
+    return match parseStringAt(source: source, at: start) {
+      Err(failure) => Err(failure),
       Ok(parsed) => Ok(Parsed(value: JsonString(parsed.value), at: parsed.at)),
     }
   } else if (first == 91) {
     return if (depth >= maxJsonDepth) {
-      produce Err(decodeFailure(path: path, message: "JSON nesting limit exceeded"))
+      produce failed(message: "JSON nesting limit exceeded")
     } else {
       produce parseArray(
         source: source,
         at: next(at: start),
-        length: length,
         depth: next(at: depth),
-        path: path,
         reversed: [],
         index: 0,
-        allowEmpty: true,
       )
     }
   } else if (first == 123) {
     return if (depth >= maxJsonDepth) {
-      produce Err(decodeFailure(path: path, message: "JSON nesting limit exceeded"))
+      produce failed(message: "JSON nesting limit exceeded")
     } else {
       produce parseObject(
         source: source,
         at: next(at: start),
-        length: length,
         depth: next(at: depth),
-        path: path,
-        reversed: [],
-        seen: dict.from(entries: []),
+        members: dict.from(entries: []),
         allowEmpty: true,
       )
     }
   } else if (first == 45 || (first >= 48 && first <= 57)) {
-    return parseNumber(source: source, at: start, length: length, path: path)
+    return parseNumber(source: source, at: start)
   } else if (matches4(source: source, at: start, a: 116, b: 114, c: 117, d: 101)
     == LiteralMatches) {
     return Ok(Parsed(value: JsonBool(true), at: plus(left: start, right: 4)))
@@ -845,7 +462,7 @@ function parseValue(
     == LiteralMatches) {
     return Ok(Parsed(value: JsonNull, at: plus(left: start, right: 4)))
   } else {
-    return Err(decodeFailure(path: path, message: "invalid json value"))
+    return failed(message: "invalid json value")
   }
 }
 
@@ -857,8 +474,7 @@ function matches4(
   c: Int,
   d: Int,
 ): LiteralMatch {
-  return if (plus(left: at, right: 4) <= source.length
-    && byteAt(input: source.bytes, at: at) == a
+  return if (byteAt(input: source.bytes, at: at) == a
     && byteAt(input: source.bytes, at: plus(left: at, right: 1)) == b
     && byteAt(input: source.bytes, at: plus(left: at, right: 2)) == c
     && byteAt(input: source.bytes, at: plus(left: at, right: 3)) == d) {
@@ -889,54 +505,39 @@ function matches5(
 function parseArray(
   source: JsonSource,
   at: Int,
-  length: Int,
   depth: Int,
-  path: String,
   reversed: List<Value>,
   index: Int,
-  allowEmpty: Bool,
-): Result<Parsed<Value>, DecodeError> {
-  let start = skipWhitespace(source: source, at: at, length: length)
+): Result<Parsed<Value>, Failure> {
+  let start = skipWhitespace(source: source, at: at)
   if (byteAt(input: source.bytes, at: start) == 93) {
-    return if (allowEmpty) {
-      produce Ok(Parsed(value: JsonArray(list.reverse(of: reversed)), at: next(at: start)))
+    return if (index == 0) {
+      produce Ok(Parsed(value: JsonArray([]), at: next(at: start)))
     } else {
-      produce Err(decodeFailure(
-        path: childIndexPath(path: path, index: index),
-        message: "expected json value",
-      ))
+      produce Err(Failure(within: [Element(index: index)], message: "expected json value"))
     }
   }
-  let itemPath = childIndexPath(path: path, index: index)
-  return match parseValue(
-    source: source,
-    at: start,
-    length: length,
-    depth: depth,
-    path: itemPath,
-  ) {
-    Err(error) => Err(error),
+  return match parseValue(source: source, at: start, depth: depth) {
+    Err(failure) => Err(inside(segment: Element(index: index), failure: failure)),
     Ok(parsed) => {
-      let delimiterAt = skipWhitespace(source: source, at: parsed.at, length: length)
+      let items = list.prepend(item: parsed.value, onto: reversed)
+      let delimiterAt = skipWhitespace(source: source, at: parsed.at)
       let delimiter = byteAt(input: source.bytes, at: delimiterAt)
       if (delimiter == 93) {
         produce Ok(Parsed(
-          value: JsonArray(list.reverse(of: list.prepend(item: parsed.value, onto: reversed))),
+          value: JsonArray(list.reverse(of: items)),
           at: next(at: delimiterAt),
         ))
       } else if (delimiter == 44) {
         produce parseArray(
           source: source,
           at: next(at: delimiterAt),
-          length: length,
           depth: depth,
-          path: path,
-          reversed: list.prepend(item: parsed.value, onto: reversed),
+          reversed: items,
           index: next(at: index),
-          allowEmpty: false,
         )
       } else {
-        produce Err(decodeFailure(path: path, message: "expected ',' or ']'"))
+        produce failed(message: "expected ',' or ']'")
       }
     },
   }
@@ -945,71 +546,41 @@ function parseArray(
 function parseObject(
   source: JsonSource,
   at: Int,
-  length: Int,
   depth: Int,
-  path: String,
-  reversed: List<Entry<String, Value>>,
-  seen: Dict<String, Value>,
+  members: Dict<String, Value>,
   allowEmpty: Bool,
-): Result<Parsed<Value>, DecodeError> {
-  let start = skipWhitespace(source: source, at: at, length: length)
-  if (byteAt(input: source.bytes, at: start) == 125) {
-    return if (allowEmpty) {
-      produce Ok(Parsed(
-        value: JsonObject(dict.from(entries: list.reverse(of: reversed))),
-        at: next(at: start),
-      ))
-    } else {
-      produce Err(decodeFailure(path: path, message: "expected string"))
-    }
+): Result<Parsed<Value>, Failure> {
+  let start = skipWhitespace(source: source, at: at)
+  if (allowEmpty && byteAt(input: source.bytes, at: start) == 125) {
+    return Ok(Parsed(value: JsonObject(members), at: next(at: start)))
   }
-  return match parseStringAt(source: source, at: start, length: length, path: path) {
-    Err(error) => Err(error),
-    Ok(key) => {
-      let fieldPath = childFieldPath(path: path, field: key.value)
-      if (dict.has(dict: seen, key: key.value)) {
-        produce Err(decodeFailure(path: fieldPath, message: "duplicate field"))
+  let key = try parseStringAt(source: source, at: start)
+  let segment = Member(name: key.value)
+  if (dict.has(dict: members, key: key.value)) {
+    return Err(Failure(within: [segment], message: "duplicate field"))
+  }
+  let colonAt = skipWhitespace(source: source, at: key.at)
+  if (byteAt(input: source.bytes, at: colonAt) != 58) {
+    return Err(Failure(within: [segment], message: "expected ':'"))
+  }
+  return match parseValue(source: source, at: next(at: colonAt), depth: depth) {
+    Err(failure) => Err(inside(segment: segment, failure: failure)),
+    Ok(parsed) => {
+      let extended = dict.insert(dict: members, key: key.value, value: parsed.value)
+      let delimiterAt = skipWhitespace(source: source, at: parsed.at)
+      let delimiter = byteAt(input: source.bytes, at: delimiterAt)
+      if (delimiter == 125) {
+        produce Ok(Parsed(value: JsonObject(extended), at: next(at: delimiterAt)))
+      } else if (delimiter == 44) {
+        produce parseObject(
+          source: source,
+          at: next(at: delimiterAt),
+          depth: depth,
+          members: extended,
+          allowEmpty: false,
+        )
       } else {
-        let colonAt = skipWhitespace(source: source, at: key.at, length: length)
-        if (byteAt(input: source.bytes, at: colonAt) != 58) {
-          produce Err(decodeFailure(path: fieldPath, message: "expected ':'"))
-        } else {
-          produce match parseValue(
-            source: source,
-            at: next(at: colonAt),
-            length: length,
-            depth: depth,
-            path: fieldPath,
-          ) {
-            Err(error) => Err(error),
-            Ok(parsed) => {
-              let delimiterAt = skipWhitespace(source: source, at: parsed.at, length: length)
-              let delimiter = byteAt(input: source.bytes, at: delimiterAt)
-              let entry = Entry(key: key.value, value: parsed.value)
-              if (delimiter == 125) {
-                produce Ok(Parsed(
-                  value: JsonObject(dict.from(entries: list.reverse(
-                    of: list.prepend(item: entry, onto: reversed),
-                  ))),
-                  at: next(at: delimiterAt),
-                ))
-              } else if (delimiter == 44) {
-                produce parseObject(
-                  source: source,
-                  at: next(at: delimiterAt),
-                  length: length,
-                  depth: depth,
-                  path: path,
-                  reversed: list.prepend(item: entry, onto: reversed),
-                  seen: dict.insert(dict: seen, key: key.value, value: parsed.value),
-                  allowEmpty: false,
-                )
-              } else {
-                produce Err(decodeFailure(path: path, message: "expected ',' or '}'"))
-              }
-            },
-          }
-        }
+        produce failed(message: "expected ',' or '}'")
       }
     },
   }
@@ -1018,361 +589,241 @@ function parseObject(
 function rawParse(source: String): Result<Value, DecodeError> {
   let length = string.utf8ByteLength(of: source)
   if (length > maxJsonBytes) {
-    return Err(decodeFailure(path: "", message: "json input limit exceeded"))
+    return Err(DecodeError(path: "", message: "json input limit exceeded"))
   }
   let input = JsonSource(
     text: source,
     bytes: bytes.fromUtf8(of: source),
     length: length,
   )
-  return match parseValue(source: input, at: 0, length: length, depth: 0, path: "") {
-    Err(error) => Err(error),
-    Ok(parsed) => {
-      let end = skipWhitespace(source: input, at: parsed.at, length: length)
-      if (end == length) {
-        produce Ok(parsed.value)
-      } else {
-        produce Err(decodeFailure(
-          path: "",
-          message: "trailing characters after json value",
-        ))
-      }
+  return match parseValue(source: input, at: 0, depth: 0) {
+    Err(failure) => Err(DecodeError(
+      path: pathText(within: failure.within, path: ""),
+      message: failure.message,
+    )),
+    Ok(parsed) => if (skipWhitespace(source: input, at: parsed.at) == length) {
+      produce Ok(parsed.value)
+    } else {
+      produce Err(DecodeError(path: "", message: "trailing characters after json value"))
     },
   }
 }
 
-function writeError(path: String, message: String): =WriteResult {
-  return WriteFailed(error: EncodeError(path: path, message: message))
-}
-
-function appendText(builder: =Builder, text: String, path: String): =WriteResult {
-  return match appendSlice(
-    builder: builder,
-    source: text,
+/// The JSON string literal for `text`, or None when it needs more than `room`
+/// bytes. Work stops at `room`, however much escaping would add.
+export function quoted(text: String, room: Int): Option<String> {
+  let length = string.utf8ByteLength(of: text)
+  let unescaped = minus(left: minus(left: room, right: length), right: 2)
+  if (unescaped < 0) {
+    return None
+  }
+  let end = runEnd(text: text, at: 0)
+  if (end == length) {
+    return Some("\"" + text + "\"")
+  }
+  return escapedPieces(
+    input: bytes.fromUtf8(of: text),
+    text: text,
     from: 0,
-    to: string.utf8ByteLength(of: text),
-  ) {
-    BuilderReady(=nextBuilder) => WriteReady(builder: nextBuilder),
-    BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-  }
+    end: end,
+    length: length,
+    spare: unescaped,
+    pieces: Pieces(reversed: [], batch: "\""),
+  )
 }
 
-function appendHexDigit(builder: =Builder, value: Int, path: String): =WriteResult {
-  let byte = if (value < 10) {
-    produce plus(left: 48, right: value)
-  } else {
-    produce plus(left: 87, right: value)
-  }
-  return match appendByte(builder: builder, byte: byte) {
-    BuilderReady(=nextBuilder) => WriteReady(builder: nextBuilder),
-    BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-  }
-}
-
-function writeQuoted(
-  source: String,
-  builder: =Builder,
-  path: String,
-): =WriteResult {
-  return match appendByte(builder: builder, byte: 34) {
-    BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-    BuilderReady(=afterQuote) => writeQuotedRest(
-      source: source,
-      input: bytes.fromUtf8(of: source),
-      at: 0,
-      rawStart: 0,
-      length: string.utf8ByteLength(of: source),
-      builder: afterQuote,
-      path: path,
-    ),
-  }
-}
-
-function writeQuotedRest(
-  source: String,
+/// `spare` is the room left once every remaining byte of `text` is written.
+function escapedPieces(
   input: Bytes,
-  at: Int,
-  rawStart: Int,
+  text: String,
+  from: Int,
+  end: Int,
   length: Int,
-  builder: =Builder,
-  path: String,
-): =WriteResult {
-  if (at >= length) {
-    return match appendSlice(builder: builder, source: source, from: rawStart, to: at) {
-      BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-      BuilderReady(=beforeQuote) => match appendByte(builder: beforeQuote, byte: 34) {
-        BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-        BuilderReady(=complete) => WriteReady(builder: complete),
-      },
-    }
+  spare: Int,
+  pieces: Pieces,
+): Option<String> {
+  let run = runText(input: input, from: from, to: end)
+  if (end == length) {
+    return Some(joined(pieces: extended(pieces: pieces, text: run + "\"")))
   }
-  let byte = byteAt(input: input, at: at)
-  if (byte != 34 && byte != 92 && byte >= 32) {
-    return writeQuotedRest(
-      source: source,
-      input: input,
-      at: next(at: at),
-      rawStart: rawStart,
-      length: length,
-      builder: builder,
-      path: path,
-    )
+  let escape = escapeText(byte: byteAt(input: input, at: end))
+  let spareAfter = next(at: roomAfter(room: spare, text: escape))
+  if (spareAfter < 0) {
+    return None
   }
-  return match appendSlice(builder: builder, source: source, from: rawStart, to: at) {
-    BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-    BuilderReady(=beforeEscape) => writeEscape(
-      source: source,
-      input: input,
-      byte: byte,
-      at: next(at: at),
-      length: length,
-      builder: beforeEscape,
-      path: path,
-    ),
-  }
+  let after = next(at: end)
+  return escapedPieces(
+    input: input,
+    text: text,
+    from: after,
+    end: runEnd(text: text, at: after),
+    length: length,
+    spare: spareAfter,
+    pieces: extended(pieces: pieces, text: run + escape),
+  )
 }
 
-function writeEscape(
-  source: String,
-  input: Bytes,
-  byte: Int,
-  at: Int,
-  length: Int,
-  builder: =Builder,
-  path: String,
-): =WriteResult {
-  let shortEscape = if (byte == 34) {
-    produce "\\\""
+function escapeText(byte: Int): String {
+  if (byte == 34) {
+    return "\\\""
   } else if (byte == 92) {
-    produce "\\\\"
+    return "\\\\"
   } else if (byte == 8) {
-    produce "\\b"
+    return "\\b"
   } else if (byte == 12) {
-    produce "\\f"
+    return "\\f"
   } else if (byte == 10) {
-    produce "\\n"
+    return "\\n"
   } else if (byte == 13) {
-    produce "\\r"
+    return "\\r"
   } else if (byte == 9) {
-    produce "\\t"
+    return "\\t"
+  }
+  let low = if (byte < 16) { produce byte } else { produce minus(left: byte, right: 16) }
+  return (byte < 16 ? "\\u000" : "\\u001")
+    + string.slice(of: "0123456789abcdef", from: low, to: next(at: low))
+}
+
+/// Admit one output token while `room` bytes of the output limit remain.
+function token(text: String, room: Int): Result<String, Failure> {
+  return if (string.utf8ByteLength(of: text) > room) {
+    produce failed(message: "JSON output limit exceeded")
   } else {
-    produce ""
-  }
-  if (shortEscape != "") {
-    return match appendText(builder: builder, text: shortEscape, path: path) {
-      WriteFailed(error) => WriteFailed(error: error),
-      WriteReady(=nextBuilder) => writeQuotedRest(
-        source: source,
-        input: input,
-        at: at,
-        rawStart: at,
-        length: length,
-        builder: nextBuilder,
-        path: path,
-      ),
-    }
-  }
-  return match appendText(builder: builder, text: "\\u00", path: path) {
-    WriteFailed(error) => WriteFailed(error: error),
-    WriteReady(=prefix) => {
-      let high = divided(left: byte, right: 16)
-      let low = remainder(left: byte, right: 16)
-      produce match appendHexDigit(builder: prefix, value: high, path: path) {
-        WriteFailed(error) => WriteFailed(error: error),
-        WriteReady(=afterHigh) => match appendHexDigit(
-          builder: afterHigh,
-          value: low,
-          path: path,
-        ) {
-          WriteFailed(error) => WriteFailed(error: error),
-          WriteReady(=afterLow) => writeQuotedRest(
-            source: source,
-            input: input,
-            at: at,
-            rawStart: at,
-            length: length,
-            builder: afterLow,
-            path: path,
-          ),
-        },
-      }
-    },
+    produce Ok(text)
   }
 }
 
-function writeValue(
-  value: Value,
-  builder: =Builder,
-  depth: Int,
-  path: String,
-): =WriteResult {
+function stringToken(text: String, room: Int): Result<String, Failure> {
+  return match quoted(text: text, room: room) {
+    Some(literal) => Ok(literal),
+    None => failed(message: "JSON output limit exceeded"),
+  }
+}
+
+function roomAfter(room: Int, text: String): Int {
+  return minus(left: room, right: string.utf8ByteLength(of: text))
+}
+
+function writeValue(value: Value, depth: Int, room: Int): Result<String, Failure> {
   return match value {
-    JsonNull => appendText(builder: builder, text: "null", path: path),
-    JsonBool(flag) => appendText(
-      builder: builder,
-      text: if (flag) { produce "true" } else { produce "false" },
-      path: path,
-    ),
+    JsonNull => token(text: "null", room: room),
+    JsonBool(flag) => token(text: flag ? "true" : "false", room: room),
     JsonInt(number) => if (number < -9007199254740991 || number > maxSafeInteger) {
-      produce abandonWrite(
-        builder: builder,
-        error: EncodeError(path: path, message: "invalid JsonInt"),
-      )
+      produce failed(message: "invalid JsonInt")
     } else {
-      produce appendText(builder: builder, text: int.toString(of: number), path: path)
+      produce token(text: int.toString(of: number), room: room)
     },
-    JsonFloat(number) => appendText(
-      builder: builder,
-      text: float.toString(of: number),
-      path: path,
-    ),
-    JsonString(text) => writeQuoted(source: text, builder: builder, path: path),
+    JsonFloat(number) => token(text: float.toString(of: number), room: room),
+    JsonString(text) => stringToken(text: text, room: room),
     JsonArray(items) => if (depth >= maxJsonDepth) {
-      produce abandonWrite(
-        builder: builder,
-        error: EncodeError(path: path, message: "JSON nesting limit exceeded"),
-      )
+      produce failed(message: "JSON nesting limit exceeded")
     } else {
-      produce match appendByte(builder: builder, byte: 91) {
-        BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-        BuilderReady(=afterOpen) => writeArray(
-          items: items,
-          builder: afterOpen,
-          depth: next(at: depth),
-          path: path,
-          index: 0,
-          first: true,
-        ),
-      }
+      let open = try token(text: "[", room: room)
+      produce writeArray(
+        rest: items,
+        depth: next(at: depth),
+        room: roomAfter(room: room, text: open),
+        index: 0,
+        pieces: Pieces(reversed: [], batch: open),
+      )
     },
     JsonObject(object) => if (depth >= maxJsonDepth) {
-      produce abandonWrite(
-        builder: builder,
-        error: EncodeError(path: path, message: "JSON nesting limit exceeded"),
-      )
+      produce failed(message: "JSON nesting limit exceeded")
     } else {
-      produce match appendByte(builder: builder, byte: 123) {
-        BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-        BuilderReady(=afterOpen) => writeObject(
-          entries: dict.toList(dict: object),
-          builder: afterOpen,
-          depth: next(at: depth),
-          path: path,
-          first: true,
-        ),
-      }
+      let open = try token(text: "{", room: room)
+      produce writeObject(
+        rest: dict.toList(dict: object),
+        depth: next(at: depth),
+        room: roomAfter(room: room, text: open),
+        before: "",
+        pieces: Pieces(reversed: [], batch: open),
+      )
     },
   }
 }
 
 function writeArray(
-  items: List<Value>,
-  builder: =Builder,
+  rest: List<Value>,
   depth: Int,
-  path: String,
+  room: Int,
   index: Int,
-  first: Bool,
-): =WriteResult {
-  return match items {
-    [] => match appendByte(builder: builder, byte: 93) {
-      BuilderReady(=complete) => WriteReady(builder: complete),
-      BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
+  pieces: Pieces,
+): Result<String, Failure> {
+  return match rest {
+    [] => {
+      let close = try token(text: "]", room: room)
+      produce Ok(joined(pieces: extended(pieces: pieces, text: close)))
     },
-    [item, ...rest] => {
-      let itemPath = childIndexPath(path: path, index: index)
-      let =withSeparator = if (first) {
-        produce BuilderReady(builder: builder)
-      } else {
-        produce appendByte(builder: builder, byte: 44)
-      }
-      produce match withSeparator {
-        BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-        BuilderReady(=ready) => match writeValue(
-          value: item,
-          builder: ready,
+    [item, ...tail] => {
+      let before = try token(text: index == 0 ? "" : ",", room: room)
+      let remaining = roomAfter(room: room, text: before)
+      produce match writeValue(value: item, depth: depth, room: remaining) {
+        Err(failure) => Err(inside(segment: Element(index: index), failure: failure)),
+        Ok(text) => writeArray(
+          rest: tail,
           depth: depth,
-          path: itemPath,
-        ) {
-          WriteFailed(error) => WriteFailed(error: error),
-          WriteReady(=afterItem) => writeArray(
-            items: rest,
-            builder: afterItem,
-            depth: depth,
-            path: path,
-            index: next(at: index),
-            first: false,
-          ),
-        },
+          room: roomAfter(room: remaining, text: text),
+          index: next(at: index),
+          pieces: extended(pieces: pieces, text: before + text),
+        ),
       }
     },
   }
 }
 
 function writeObject(
-  entries: List<Entry<String, Value>>,
-  builder: =Builder,
+  rest: List<Entry<String, Value>>,
   depth: Int,
-  path: String,
-  first: Bool,
-): =WriteResult {
-  return match entries {
-    [] => match appendByte(builder: builder, byte: 125) {
-      BuilderReady(=complete) => WriteReady(builder: complete),
-      BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
+  room: Int,
+  before: String,
+  pieces: Pieces,
+): Result<String, Failure> {
+  return match rest {
+    [] => {
+      let close = try token(text: "}", room: room)
+      produce Ok(joined(pieces: extended(pieces: pieces, text: close)))
     },
-    [entry, ...rest] => {
-      let fieldPath = childFieldPath(path: path, field: entry.key)
-      let =withSeparator = if (first) {
-        produce BuilderReady(builder: builder)
-      } else {
-        produce appendByte(builder: builder, byte: 44)
+    [entry, ...tail] => {
+      let comma = try token(text: before, room: room)
+      let keyRoom = roomAfter(room: room, text: comma)
+      let key = try match stringToken(text: entry.key, room: keyRoom) {
+        Ok(text) => Ok(text),
+        Err(failure) => Err(inside(segment: Member(name: entry.key), failure: failure)),
       }
-      produce match withSeparator {
-        BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-        BuilderReady(=ready) => match writeQuoted(
-          source: entry.key,
-          builder: ready,
-          path: fieldPath,
-        ) {
-          WriteFailed(error) => WriteFailed(error: error),
-          WriteReady(=afterKey) => match appendByte(builder: afterKey, byte: 58) {
-            BuilderLimit => writeError(path: path, message: "JSON output limit exceeded"),
-            BuilderReady(=beforeValue) => match writeValue(
-              value: entry.value,
-              builder: beforeValue,
-              depth: depth,
-              path: fieldPath,
-            ) {
-              WriteFailed(error) => WriteFailed(error: error),
-              WriteReady(=afterValue) => writeObject(
-                entries: rest,
-                builder: afterValue,
-                depth: depth,
-                path: path,
-                first: false,
-              ),
-            },
-          },
-        },
+      let colon = try token(text: ":", room: roomAfter(room: keyRoom, text: key))
+      let named = key + colon
+      let valueRoom = roomAfter(room: keyRoom, text: named)
+      produce match writeValue(value: entry.value, depth: depth, room: valueRoom) {
+        Err(failure) => Err(inside(segment: Member(name: entry.key), failure: failure)),
+        Ok(text) => writeObject(
+          rest: tail,
+          depth: depth,
+          room: roomAfter(room: valueRoom, text: text),
+          before: ",",
+          pieces: extended(pieces: pieces, text: comma + named + text),
+        ),
       }
     },
   }
 }
 
 function rawStringify(value: Value): Result<String, EncodeError> {
-  let =builder = builderCreate(maxBytes: maxJsonBytes)
-  return match writeValue(value: value, builder: builder, depth: 0, path: "") {
-    WriteFailed(error) => Err(error),
-    WriteReady(=complete) => Ok(builderFinish(builder: complete)),
+  return match writeValue(value: value, depth: 0, room: maxJsonBytes) {
+    Err(failure) => Err(EncodeError(
+      path: pathText(within: failure.within, path: ""),
+      message: failure.message,
+    )),
+    Ok(text) => Ok(text),
   }
 }
 
 // Web engines already ship highly optimized JSON primitives. The target
-// implementation replaces only these private fallbacks; the typed public API
-// and its contracts remain Uno-owned and identical on every target.
+// implementation replaces only these functions; their contracts remain
+// Uno-owned and identical on every target.
 extern "./json_value_shim.mjs" for web implements {
   parse as rawParse
   stringify as rawStringify
+  quoted as quoted
 }
 
 export function parse(source: String): Result<Value, DecodeError> {
