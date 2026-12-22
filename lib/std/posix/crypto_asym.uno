@@ -13,8 +13,11 @@
 // Inputs are raw protocol bytes. A malformed length or key is an error; only a
 // well-formed signature that does not match is `Ok(false)`.
 
+import "uno:bigint" as bigint
+import { type BigInt } from "uno:bigint"
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
+import { Drop, Keep } from "uno:core"
 import "uno:crypto" as crypto
 import "uno:list" as list
 import "uno:managed_storage" as managedStorage
@@ -42,6 +45,7 @@ extern "<dlfcn.h>" for posix {
   type "struct evp_md_st const *" as DigestPointer
   type "struct evp_cipher_st const *" as CipherPointer
   type "struct bio_st *" as BioPointer
+  type "struct bio_method_st const *" as BioMethodPointer
   type "struct evp_pkey_st **" as KeyOutputPointer
   type "struct evp_pkey_ctx_st **" as KeyContextOutputPointer
 
@@ -117,10 +121,20 @@ extern "<dlfcn.h>" for posix {
     call as callCleanse(fn: *=CleanseFunction, storage: *Storage, count: HostSize): void
     end as endCleanse(fn: =CleanseFunction): void
   }
-  function type "struct bio_st *(*)(void const *, int)" as =BioNewFunction {
+  function type "struct bio_method_st const *(*)(void)" as =BioMethodFunction {
+    symbol as bioMethodFunction(of: DynamicSymbol): =BioMethodFunction
+    call as callBioMethod(fn: *=BioMethodFunction): BioMethodPointer
+    end as endBioMethod(fn: =BioMethodFunction): void
+  }
+  function type "struct bio_st *(*)(struct bio_method_st const *)" as =BioNewFunction {
     symbol as bioNewFunction(of: DynamicSymbol): =BioNewFunction
-    call as callBioNew(fn: *=BioNewFunction, contents: *Bytes, length: CInt): BioPointer
+    call as callBioNew(fn: *=BioNewFunction, method: BioMethodPointer): BioPointer
     end as endBioNew(fn: =BioNewFunction): void
+  }
+  function type "int (*)(struct bio_st *, void const *, int)" as =BioWriteFunction {
+    symbol as bioWriteFunction(of: DynamicSymbol): =BioWriteFunction
+    call as callBioWrite(fn: *=BioWriteFunction, bio: BioPointer, source: *Bytes, length: CInt): CInt
+    end as endBioWrite(fn: =BioWriteFunction): void
   }
   function type "int (*)(struct bio_st *)" as =BioFreeFunction {
     symbol as bioFreeFunction(of: DynamicSymbol): =BioFreeFunction
@@ -239,17 +253,10 @@ extern "<dlfcn.h>" for posix {
     call as callCipherFinal(fn: *=CipherFinalFunction, context: *CipherContext, output: *Storage, written: *Written): CInt
     end as endCipherFinal(fn: =CipherFinalFunction): void
   }
-  function type "int (*)(struct evp_cipher_ctx_st *, int, int, void *)" as =CipherTagReadFunction {
-    symbol as cipherTagReadFunction(of: DynamicSymbol): =CipherTagReadFunction
-    call as callCipherTagRead(fn: *=CipherTagReadFunction, context: *CipherContext, command: CInt, length: CInt, tag: *Storage): CInt
-    end as endCipherTagRead(fn: =CipherTagReadFunction): void
-  }
-  // EVP_CIPHER_CTX_ctrl's `void *`, spelled for EVP_CTRL_AEAD_SET_TAG, which
-  // only reads the tag (an ABI-identical `void const *`).
-  function type "int (*)(struct evp_cipher_ctx_st *, int, int, void const *)" as =CipherTagWriteFunction {
-    symbol as cipherTagWriteFunction(of: DynamicSymbol): =CipherTagWriteFunction
-    call as callCipherTagWrite(fn: *=CipherTagWriteFunction, context: *CipherContext, command: CInt, length: CInt, tag: *Bytes): CInt
-    end as endCipherTagWrite(fn: =CipherTagWriteFunction): void
+  function type "int (*)(struct evp_cipher_ctx_st *, int, int, void *)" as =CipherControlFunction {
+    symbol as cipherControlFunction(of: DynamicSymbol): =CipherControlFunction
+    call as callCipherControl(fn: *=CipherControlFunction, context: *CipherContext, command: CInt, length: CInt, tag: *Storage): CInt
+    end as endCipherControl(fn: =CipherControlFunction): void
   }
   function type "int (*)(char const *, size_t, unsigned char const *, size_t, uint64_t, uint64_t, uint64_t, uint64_t, unsigned char *, size_t)" as =ScryptFunction {
     symbol as scryptFunction(of: DynamicSymbol): =ScryptFunction
@@ -282,6 +289,7 @@ extern "<pthread.h>" for posix {
 extern "<string.h>" for posix {
   function "memset" as hostFill(destination: *Storage, value: CInt, count: HostSize): VoidPointer
   function "memcpy" as hostCopyText(destination: *Storage, source: ConstText, count: HostSize): VoidPointer
+  function "memcpy" as hostCopyBytes(destination: *Storage, source: *Bytes, count: HostSize): VoidPointer
   function "strlen" as hostTextLength(text: ConstText): HostSize
 }
 
@@ -301,7 +309,9 @@ type Symbols = Symbols(
   errorPeekLast: DynamicSymbol,
   errorReason: DynamicSymbol,
   cleanse: DynamicSymbol,
+  bioMemory: DynamicSymbol,
   bioNew: DynamicSymbol,
+  bioWrite: DynamicSymbol,
   bioFree: DynamicSymbol,
   decodePrivate: DynamicSymbol,
   decodePublic: DynamicSymbol,
@@ -510,11 +520,11 @@ function symbol(library: DynamicLibrary, name: String): Result<DynamicSymbol, Cr
 }
 
 /// Intentional process-lifetime table: slot 0 is the retained libcrypto handle
-/// and slots 1..33 are the symbols resolved from it. The handle is written
+/// and slots 1..35 are the symbols resolved from it. The handle is written
 /// last, so it is NULL until every other slot is valid, and a failed load is
 /// retried by the next operation. Importing this module only allocates the
 /// table. Only `openCrypto` may reach it, holding `cryptoMutex`.
-let cryptoTable: SymbolTable = allocateSymbolTable(slots: 34)
+let cryptoTable: SymbolTable = allocateSymbolTable(slots: 36)
 let cryptoMutex: Mutex = createMutex(size: mutexBytes)
 
 function createMutex(size: HostSize): Mutex {
@@ -555,41 +565,45 @@ function loadSymbols(library: DynamicLibrary): Result<Symbols, CryptoAsymError> 
   let errorPeekLast = try cached(library: library, slot: 2, name: "ERR_peek_last_error")
   let errorReason = try cached(library: library, slot: 3, name: "ERR_reason_error_string")
   let cleanse = try cached(library: library, slot: 4, name: "OPENSSL_cleanse")
-  let bioNew = try cached(library: library, slot: 5, name: "BIO_new_mem_buf")
-  let bioFree = try cached(library: library, slot: 6, name: "BIO_free")
-  let decodePrivate = try cached(library: library, slot: 7, name: "d2i_PrivateKey_bio")
-  let decodePublic = try cached(library: library, slot: 8, name: "d2i_PUBKEY_bio")
-  let rawPrivate = try cached(library: library, slot: 9, name: "EVP_PKEY_new_raw_private_key")
-  let rawPublic = try cached(library: library, slot: 10, name: "EVP_PKEY_new_raw_public_key")
-  let getRawPublic = try cached(library: library, slot: 11, name: "EVP_PKEY_get_raw_public_key")
-  let getOctets = try cached(library: library, slot: 12, name: "EVP_PKEY_get_octet_string_param")
-  let keyFree = try cached(library: library, slot: 13, name: "EVP_PKEY_free")
-  let sha256 = try cached(library: library, slot: 14, name: "EVP_sha256")
-  let digestContextNew = try cached(library: library, slot: 15, name: "EVP_MD_CTX_new")
-  let digestContextFree = try cached(library: library, slot: 16, name: "EVP_MD_CTX_free")
-  let signInit = try cached(library: library, slot: 17, name: "EVP_DigestSignInit")
-  let sign = try cached(library: library, slot: 18, name: "EVP_DigestSign")
-  let verifyInit = try cached(library: library, slot: 19, name: "EVP_DigestVerifyInit")
-  let verify = try cached(library: library, slot: 20, name: "EVP_DigestVerify")
-  let keyContextNew = try cached(library: library, slot: 21, name: "EVP_PKEY_CTX_new")
-  let keyContextFree = try cached(library: library, slot: 22, name: "EVP_PKEY_CTX_free")
-  let deriveInit = try cached(library: library, slot: 23, name: "EVP_PKEY_derive_init")
-  let derivePeer = try cached(library: library, slot: 24, name: "EVP_PKEY_derive_set_peer")
-  let derive = try cached(library: library, slot: 25, name: "EVP_PKEY_derive")
-  let aes128Gcm = try cached(library: library, slot: 26, name: "EVP_aes_128_gcm")
-  let cipherContextNew = try cached(library: library, slot: 27, name: "EVP_CIPHER_CTX_new")
-  let cipherContextFree = try cached(library: library, slot: 28, name: "EVP_CIPHER_CTX_free")
-  let cipherInit = try cached(library: library, slot: 29, name: "EVP_CipherInit_ex")
-  let cipherUpdate = try cached(library: library, slot: 30, name: "EVP_CipherUpdate")
-  let cipherFinal = try cached(library: library, slot: 31, name: "EVP_CipherFinal_ex")
-  let cipherControl = try cached(library: library, slot: 32, name: "EVP_CIPHER_CTX_ctrl")
-  let scrypt = try cached(library: library, slot: 33, name: "EVP_PBE_scrypt")
+  let bioMemory = try cached(library: library, slot: 5, name: "BIO_s_mem")
+  let bioNew = try cached(library: library, slot: 6, name: "BIO_new")
+  let bioWrite = try cached(library: library, slot: 7, name: "BIO_write")
+  let bioFree = try cached(library: library, slot: 8, name: "BIO_free")
+  let decodePrivate = try cached(library: library, slot: 9, name: "d2i_PrivateKey_bio")
+  let decodePublic = try cached(library: library, slot: 10, name: "d2i_PUBKEY_bio")
+  let rawPrivate = try cached(library: library, slot: 11, name: "EVP_PKEY_new_raw_private_key")
+  let rawPublic = try cached(library: library, slot: 12, name: "EVP_PKEY_new_raw_public_key")
+  let getRawPublic = try cached(library: library, slot: 13, name: "EVP_PKEY_get_raw_public_key")
+  let getOctets = try cached(library: library, slot: 14, name: "EVP_PKEY_get_octet_string_param")
+  let keyFree = try cached(library: library, slot: 15, name: "EVP_PKEY_free")
+  let sha256 = try cached(library: library, slot: 16, name: "EVP_sha256")
+  let digestContextNew = try cached(library: library, slot: 17, name: "EVP_MD_CTX_new")
+  let digestContextFree = try cached(library: library, slot: 18, name: "EVP_MD_CTX_free")
+  let signInit = try cached(library: library, slot: 19, name: "EVP_DigestSignInit")
+  let sign = try cached(library: library, slot: 20, name: "EVP_DigestSign")
+  let verifyInit = try cached(library: library, slot: 21, name: "EVP_DigestVerifyInit")
+  let verify = try cached(library: library, slot: 22, name: "EVP_DigestVerify")
+  let keyContextNew = try cached(library: library, slot: 23, name: "EVP_PKEY_CTX_new")
+  let keyContextFree = try cached(library: library, slot: 24, name: "EVP_PKEY_CTX_free")
+  let deriveInit = try cached(library: library, slot: 25, name: "EVP_PKEY_derive_init")
+  let derivePeer = try cached(library: library, slot: 26, name: "EVP_PKEY_derive_set_peer")
+  let derive = try cached(library: library, slot: 27, name: "EVP_PKEY_derive")
+  let aes128Gcm = try cached(library: library, slot: 28, name: "EVP_aes_128_gcm")
+  let cipherContextNew = try cached(library: library, slot: 29, name: "EVP_CIPHER_CTX_new")
+  let cipherContextFree = try cached(library: library, slot: 30, name: "EVP_CIPHER_CTX_free")
+  let cipherInit = try cached(library: library, slot: 31, name: "EVP_CipherInit_ex")
+  let cipherUpdate = try cached(library: library, slot: 32, name: "EVP_CipherUpdate")
+  let cipherFinal = try cached(library: library, slot: 33, name: "EVP_CipherFinal_ex")
+  let cipherControl = try cached(library: library, slot: 34, name: "EVP_CIPHER_CTX_ctrl")
+  let scrypt = try cached(library: library, slot: 35, name: "EVP_PBE_scrypt")
   return Ok(Symbols(
     errorClear: errorClear,
     errorPeekLast: errorPeekLast,
     errorReason: errorReason,
     cleanse: cleanse,
+    bioMemory: bioMemory,
     bioNew: bioNew,
+    bioWrite: bioWrite,
     bioFree: bioFree,
     decodePrivate: decodePrivate,
     decodePublic: decodePublic,
@@ -811,27 +825,56 @@ function requireKey(
   return Ok(key)
 }
 
-/// The memory BIO reads `der` in place and never outlives this call.
+/// Decodes the DER `prefix || contents`. Joining them inside the memory BIO
+/// keeps a second copy of a secret out of Uno's heap; BIO_free erases its own.
 function decodeKey(
   symbols: Symbols,
   decoder: DynamicSymbol,
-  der: Bytes,
+  prefix: Bytes,
+  contents: Bytes,
   operation: String,
   name: String,
 ): Result<=Key, CryptoAsymError> {
+  let =methodFn = bioMethodFunction(of: symbols.bioMemory)
+  let method = callBioMethod(fn: *methodFn)
+  endBioMethod(fn: methodFn)
   let =newFn = bioNewFunction(of: symbols.bioNew)
-  let bio = callBioNew(fn: *newFn, contents: *der, length: CInt(value: bytes.length(of: der)))
+  let bio = callBioNew(fn: *newFn, method: method)
   endBioNew(fn: newFn)
   if (bio == nullBio) {
     return Err(failed(
       operation: operation,
-      detail: withLastError(symbols: symbols, detail: "BIO_new_mem_buf failed"),
+      detail: withLastError(symbols: symbols, detail: "BIO_new failed"),
+    ))
+  }
+  let prefixLength = bytes.length(of: prefix)
+  let contentsLength = bytes.length(of: contents)
+  let =writeFn = bioWriteFunction(of: symbols.bioWrite)
+  let joined = callBioWrite(
+    fn: *writeFn,
+    bio: bio,
+    source: *prefix,
+    length: CInt(value: prefixLength),
+  ).value == prefixLength
+    && callBioWrite(
+      fn: *writeFn,
+      bio: bio,
+      source: *contents,
+      length: CInt(value: contentsLength),
+    ).value == contentsLength
+  endBioWrite(fn: writeFn)
+  let =freeFn = bioFreeFunction(of: symbols.bioFree)
+  if (!joined) {
+    callBioFree(fn: *freeFn, bio: bio)
+    endBioFree(fn: freeFn)
+    return Err(failed(
+      operation: operation,
+      detail: withLastError(symbols: symbols, detail: "BIO_write failed"),
     ))
   }
   let =decodeFn = keyDecodeFunction(of: decoder)
   let =key = callKeyDecode(fn: *decodeFn, bio: bio, output: nullKeyOutput)
   endKeyDecode(fn: decodeFn)
-  let =freeFn = bioFreeFunction(of: symbols.bioFree)
   callBioFree(fn: *freeFn, bio: bio)
   endBioFree(fn: freeFn)
   return requireKey(symbols: symbols, key: key, operation: operation, name: name)
@@ -897,7 +940,8 @@ function p256PrivateKey(
     ScalarInRange => decodeKey(
       symbols: symbols,
       decoder: symbols.decodePrivate,
-      der: bytes.concat(left: p256PrivatePrefix, right: secret32),
+      prefix: p256PrivatePrefix,
+      contents: secret32,
       operation: operation,
       name: "P-256 secret",
     ),
@@ -919,7 +963,8 @@ function p256PublicKeyFrom(
   return decodeKey(
     symbols: symbols,
     decoder: symbols.decodePublic,
-    der: bytes.concat(left: p256PublicPrefix, right: point65),
+    prefix: p256PublicPrefix,
+    contents: point65,
     operation: operation,
     name: name,
   )
@@ -1106,15 +1151,17 @@ function derUnsigned(magnitude: Bytes): Bytes {
   )
 }
 
-/// The 32-byte big-endian value of the DER INTEGER at `at`, when well formed.
-function fixedInteger(der: Bytes, at: Int): Option<Bytes> {
-  let length = bytes.length(of: der)
+type DerInteger = DerInteger(value32: Bytes, end: Int)
+
+/// The DER INTEGER at `at` as 32 big-endian bytes, when well formed.
+function fixedInteger(der: Bytes, at: Int): Option<DerInteger> {
   let start = exactAdd(left: at, right: 2)
-  if (start > length || byteAt(of: der, at: at) != 2) {
+  if (start > bytes.length(of: der) || byteAt(of: der, at: at) != 2) {
     return None
   }
-  let end = exactAdd(left: start, right: byteAt(of: der, at: exactSub(left: start, right: 1)))
-  if (end > length) {
+  let length = byteAt(of: der, at: exactAdd(left: at, right: 1))
+  let end = exactAdd(left: start, right: length)
+  if (length == 0 || end > bytes.length(of: der)) {
     return None
   }
   let magnitude = withoutLeadingZeros(of: bytes.slice(of: der, from: start, to: end), at: 0)
@@ -1122,23 +1169,35 @@ function fixedInteger(der: Bytes, at: Int): Option<Bytes> {
   if (padding < 0) {
     return None
   }
-  return Some(bytes.concat(
-    left: bytes.slice(of: zeros32, from: 0, to: padding),
-    right: magnitude,
+  return Some(DerInteger(
+    value32: bytes.concat(
+      left: bytes.slice(of: zeros32, from: 0, to: padding),
+      right: magnitude,
+    ),
+    end: end,
   ))
 }
 
 /// OpenSSL's DER `SEQUENCE { r, s }` as fixed-width `r || s`. Both integers are
 /// at most 33 bytes, so every length is a single octet.
 function rawEcdsaSignature(der: Bytes): Option<Bytes> {
+  let length = bytes.length(of: der)
+  if (
+    length < 2
+    || byteAt(of: der, at: 0) != 48
+    || byteAt(of: der, at: 1) != exactSub(left: length, right: 2)
+  ) {
+    return None
+  }
   return match fixedInteger(der: der, at: 2) {
     None => None,
-    Some(r) => match fixedInteger(
-      der: der,
-      at: exactAdd(left: 4, right: byteAt(of: der, at: 3)),
-    ) {
+    Some(r) => match fixedInteger(der: der, at: r.end) {
       None => None,
-      Some(s) => Some(bytes.concat(left: r, right: s)),
+      Some(s) => if (s.end == length) {
+        produce Some(bytes.concat(left: r.value32, right: s.value32))
+      } else {
+        produce None
+      },
     },
   }
 }
@@ -1205,6 +1264,135 @@ function hkdfExpand(
 
 // ---- Ed25519
 
+let ed25519Prime: BigInt = hexInteger(
+  of: "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed",
+)
+// The Edwards25519 constant d = -121665 / 121666.
+let ed25519D: BigInt = hexInteger(
+  of: "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3",
+)
+// The y coordinates of the eight points whose order divides 8. Both signs of x
+// share a y: 1 (order 1), p - 1 (order 2), 0 (order 4) and two of order 8.
+let ed25519SmallOrderY: List<BigInt> = [
+  bigint.one,
+  bigint.sub(left: ed25519Prime, right: bigint.one),
+  bigint.zero,
+  hexInteger(of: "7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a17c7"),
+  hexInteger(of: "05fc536d880238b13933c6d305acdfd5f098eff289f4c345b027b2c28f95e826"),
+]
+
+function hexInteger(of: String): BigInt {
+  return match bigint.fromHex(of: of) {
+    Ok(value) => value,
+    Err(_) => panic("crypto_asym hexadecimal constant invariant"),
+  }
+}
+
+/// The y coordinate of an RFC 8032 encoding: little-endian, without the sign of
+/// x in the top bit.
+function ed25519Y(encoded: Bytes, at: Int, sum: BigInt): BigInt {
+  if (at < 0) {
+    return sum
+  }
+  let byte = byteAt(of: encoded, at: at)
+  let digit = if (at == 31) {
+    produce modulo(value: byte, divisor: 128)
+  } else {
+    produce byte
+  }
+  return ed25519Y(
+    encoded: encoded,
+    at: exactSub(left: at, right: 1),
+    sum: bigint.add(
+      left: bigint.mul(left: sum, right: bigint.fromInt(of: 256)),
+      right: bigint.fromInt(of: digit),
+    ),
+  )
+}
+
+function fieldMultiply(left: BigInt, right: BigInt): BigInt {
+  return match bigint.rem(left: bigint.mul(left: left, right: right), right: ed25519Prime) {
+    Ok(value) => value,
+    Err(_) => panic("crypto_asym field modulus invariant"),
+  }
+}
+
+function fieldSquare(of: BigInt, times: Int): BigInt {
+  if (times == 0) {
+    return of
+  }
+  return fieldSquare(
+    of: fieldMultiply(left: of, right: of),
+    times: exactSub(left: times, right: 1),
+  )
+}
+
+/// `of` to the power 2^bits - 1, whose binary form is `bits` ones.
+function fieldPowerOfOnes(of: BigInt, bits: Int): BigInt {
+  if (bits == 1) {
+    return of
+  }
+  let half = quotient(value: bits, divisor: 2)
+  let power = fieldPowerOfOnes(of: of, bits: half)
+  let doubled = fieldMultiply(left: fieldSquare(of: power, times: half), right: power)
+  return if (modulo(value: bits, divisor: 2) == 0) {
+    produce doubled
+  } else {
+    produce fieldMultiply(left: fieldSquare(of: doubled, times: 1), right: of)
+  }
+}
+
+/// Euler's criterion: 1 exactly when `of` is a nonzero square modulo p. The
+/// exponent (p - 1) / 2 is (2^250 - 1) * 2^4 + 6.
+function fieldEuler(of: BigInt): BigInt {
+  let square = fieldSquare(of: of, times: 1)
+  return fieldMultiply(
+    left: fieldSquare(of: fieldPowerOfOnes(of: of, bits: 250), times: 4),
+    right: fieldMultiply(left: fieldSquare(of: square, times: 1), right: square),
+  )
+}
+
+/// OpenSSL verifies under any 32 bytes. A key of small order accepts signatures
+/// that anyone can forge, so only a canonical encoding of a curve point outside
+/// the small subgroup may reach it.
+function requireEd25519PublicKey(
+  operation: String,
+  publicKey32: Bytes,
+): Result<Int, CryptoAsymError> {
+  let length = try requireLength(
+    operation: operation,
+    name: "publicKey32",
+    value: publicKey32,
+    length: 32,
+  )
+  let y = ed25519Y(encoded: publicKey32, at: 31, sum: bigint.zero)
+  if (!bigint.lt(left: y, right: ed25519Prime)) {
+    return Err(invalid(operation: operation, detail: "publicKey32 is not a canonical encoding"))
+  }
+  // This also rejects x = 0 with its sign bit set, which needs y = 1 or p - 1.
+  let smallOrder = list.filter(
+    over: ed25519SmallOrderY,
+    where: (item) => bigint.eq(left: item, right: y) ? Keep : Drop,
+  )
+  if (smallOrder != []) {
+    return Err(invalid(operation: operation, detail: "publicKey32 is a point of small order"))
+  }
+  // x^2 = (y^2 - 1) / (d * y^2 + 1). The denominator is never zero, and a
+  // quotient is a square exactly when the product is; here neither is zero.
+  let ySquared = fieldMultiply(left: y, right: y)
+  let product = fieldMultiply(
+    left: bigint.sub(left: ySquared, right: bigint.one),
+    right: bigint.add(
+      left: fieldMultiply(left: ed25519D, right: ySquared),
+      right: bigint.one,
+    ),
+  )
+  if (!bigint.eq(left: fieldEuler(of: product), right: bigint.one)) {
+    return Err(invalid(operation: operation, detail: "publicKey32 is not a point on the curve"))
+  }
+  return Ok(length)
+}
+
 /// The 32-byte RFC 8032 public key of a 32-byte seed.
 export function ed25519PublicKey(seed32: Bytes): Result<Bytes, CryptoAsymError> {
   let operation = "ed25519PublicKey"
@@ -1269,15 +1457,17 @@ export function ed25519Sign(seed32: Bytes, message: Bytes): Result<Bytes, Crypto
   )
 }
 
+/// RFC 8032 verification. A public key that is not canonical, not on the curve
+/// or of small order is an error, never `Ok(false)`.
 export function ed25519Verify(
   publicKey32: Bytes,
   message: Bytes,
   signature64: Bytes,
 ): Result<Bool, CryptoAsymError> {
   let operation = "ed25519Verify"
-  try requireLength(operation: operation, name: "publicKey32", value: publicKey32, length: 32)
   try requireLength(operation: operation, name: "signature64", value: signature64, length: 64)
   try requireBounded(operation: operation, name: "message", value: message)
+  try requireEd25519PublicKey(operation: operation, publicKey32: publicKey32)
   let symbols = try openCrypto()
   let =key = try ed25519Key(
     symbols: symbols,
@@ -1529,7 +1719,7 @@ export function aes128GcmSeal(
       let =initFn = cipherInitFunction(of: symbols.cipherInit)
       let =updateFn = cipherUpdateFunction(of: symbols.cipherUpdate)
       let =finalFn = cipherFinalFunction(of: symbols.cipherFinal)
-      let =tagFn = cipherTagReadFunction(of: symbols.cipherControl)
+      let =tagFn = cipherControlFunction(of: symbols.cipherControl)
       let =aadWritten = makeWritten()
       let =written = makeWritten()
       let =finalWritten = makeWritten()
@@ -1568,7 +1758,7 @@ export function aes128GcmSeal(
         ).value == 1
         && writtenValue(of: *written).value == plaintextLength
         && writtenValue(of: *finalWritten).value == 0
-        && callCipherTagRead(
+        && callCipherControl(
           fn: *tagFn,
           context: *context,
           command: CInt(value: controlGetTag),
@@ -1581,7 +1771,7 @@ export function aes128GcmSeal(
       endCipherInit(fn: initFn)
       endCipherUpdate(fn: updateFn)
       endCipherFinal(fn: finalFn)
-      endCipherTagRead(fn: tagFn)
+      endCipherControl(fn: tagFn)
       freeCipherContext(symbols: symbols, context: context)
       produce finishOutput(
         symbols: symbols,
@@ -1618,7 +1808,8 @@ export function aes128GcmOpen(
     ))
   }
   let symbols = try openCrypto()
-  return match allocate(capacity: plaintextLength) {
+  // The tag follows the plaintext: OpenSSL takes it through a mutable pointer.
+  return match allocate(capacity: exactAdd(left: plaintextLength, right: 16)) {
     BufferUnavailable => Err(failed(operation: operation, detail: "out of memory")),
     BufferReady(=buffer) => {
       let Buffer(=storage, =reservation, capacity) = buffer
@@ -1627,10 +1818,15 @@ export function aes128GcmOpen(
       let =initFn = cipherInitFunction(of: symbols.cipherInit)
       let =updateFn = cipherUpdateFunction(of: symbols.cipherUpdate)
       let =finalFn = cipherFinalFunction(of: symbols.cipherFinal)
-      let =tagFn = cipherTagWriteFunction(of: symbols.cipherControl)
+      let =tagFn = cipherControlFunction(of: symbols.cipherControl)
       let =aadWritten = makeWritten()
       let =written = makeWritten()
       let =finalWritten = makeWritten()
+      hostCopyBytes(
+        destination: *storage atBytes plaintextLength,
+        source: *ciphertextAndTag atBytes plaintextLength,
+        count: HostSize(value: 16),
+      )
       let decrypted = !cipherContextMissing(of: *context)
         && callCipherInit(
           fn: *initFn,
@@ -1641,12 +1837,12 @@ export function aes128GcmOpen(
           nonce: *nonce12,
           encrypting: CInt(value: 0),
         ).value == 1
-        && callCipherTagWrite(
+        && callCipherControl(
           fn: *tagFn,
           context: *context,
           command: CInt(value: controlSetTag),
           length: CInt(value: 16),
-          tag: *ciphertextAndTag atBytes plaintextLength,
+          tag: *storage atBytes plaintextLength,
         ).value == 1
         && callCipherAad(
           fn: *updateFn,
@@ -1679,7 +1875,7 @@ export function aes128GcmOpen(
       endCipherInit(fn: initFn)
       endCipherUpdate(fn: updateFn)
       endCipherFinal(fn: finalFn)
-      endCipherTagWrite(fn: tagFn)
+      endCipherControl(fn: tagFn)
       freeCipherContext(symbols: symbols, context: context)
       let =output = Buffer(storage: storage, reservation: reservation, capacity: capacity)
       if (decrypted && !authenticated) {
@@ -1861,7 +2057,8 @@ export function rsaPkcs1v15Sha256Verify(
   let =key = try decodeKey(
     symbols: symbols,
     decoder: symbols.decodePublic,
-    der: derElement(
+    prefix: bytes.empty,
+    contents: derElement(
       tag: 48,
       content: bytes.concat(
         left: rsaAlgorithm,
