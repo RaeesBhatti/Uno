@@ -342,13 +342,38 @@ function cells(): Int {
   return expect(name: "shared wrappers", actual: inspect(both) + inspect(grown) + shared, wanted: "[Some(\"c-1\"), Some(\"c-1\"), None][\"c-0\", \"c-1\", \"c-2\", \"c-1\", \"c-1\"]c-1")
 }
 
+function shadowedParamTail(n: Int, shadowedParamTail: (n: Int) => Int): Int {
+  return shadowedParamTail(n: n)
+}
+
+function bounceShadowedParam(n: Int): Int {
+  return n == 0 ? 5 : shadowedParamTail(n: minus(left: n, right: 1), shadowedParamTail: bounceShadowedParam)
+}
+
+function shadowedLetTail(n: Int): Int {
+  let shadowedLetTail = bounceShadowedLet
+  return shadowedLetTail(n: n)
+}
+
+function bounceShadowedLet(n: Int): Int {
+  return n == 0 ? 7 : shadowedLetTail(n: minus(left: n, right: 1))
+}
+
+function shadowedTailCalls(): Int {
+  return expect(
+    name: "shadowed tail calls",
+    actual: inspect(bounceShadowedParam(n: 500000)) + ":" + inspect(bounceShadowedLet(n: 500000)),
+    wanted: "5:7",
+  )
+}
+
 export function main(): Int {
   let cases = [
     temporaries(), nestedFields(), expect(name: "last read", actual: lastRead(n: 2), wanted: "p-22"),
     expect(name: "joined records", actual: joined(flag: true) + joined(flag: false), wanted: "p-1p-1p-2p-3"),
     foreignLayouts(), expect(name: "imported constructor", actual: foreignConstructor(weight: 4) + foreignConstructor(weight: 0), wanted: "n45none"),
     expect(name: "several constructors", actual: severalConstructors(of: Tagged(weight: "w", note: "n")) + severalConstructors(of: Bare(note: "b")), wanted: "wnb"),
-    genericFields(), otherLayouts(), callableField(), captured(), deepCalls(), words(), references(), results(), cells(),
+    genericFields(), otherLayouts(), callableField(), captured(), deepCalls(), words(), references(), results(), cells(), shadowedTailCalls(),
   ]
-  return list.length(of: cases) == Ok(16) ? 42 : 1
+  return list.length(of: cases) == Ok(17) ? 42 : 1
 }

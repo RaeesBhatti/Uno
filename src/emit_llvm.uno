@@ -4,6 +4,8 @@
 
 import "uno:list"
 import "uno:string"
+import "uno:vector" as vector
+import { type Vector } from "uno:vector"
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:text_builder" as textBuilder
@@ -275,12 +277,12 @@ export type SigTable = SigTable(
   private q2: SigQuad,
   private q3: SigQuad,
   /// Constructors of each declared type, at the index its `NominalType` names.
-  private nominals: List<NamedValue<List<ConstructorLayout>>>,
+  private nominals: Vector<NamedValue<List<ConstructorLayout>>>,
 )
 
 function emptySigTable(): SigTable {
   let empty = SigQuad(b0: [], b1: [], b2: [], b3: [])
-  return SigTable(q0: empty, q1: empty, q2: empty, q3: empty, nominals: [])
+  return SigTable(q0: empty, q1: empty, q2: empty, q3: empty, nominals: vector.empty())
 }
 
 function sigHash16(mangled: String): Int {
@@ -357,14 +359,24 @@ function sigTableInsertIfAbsent(sigs: SigTable, binding: FnSig): SigTable {
 }
 
 /// Record the constructors of one declared type, whose name is its `nominalKey`.
+/// If two distinct modules collide on the same mangled key with different layouts,
+/// clear the slot so field reads fall back to runtime name lookup.
 function sigTableInsertNominal(sigs: SigTable, nominal: NamedValue<List<ConstructorLayout>>): SigTable {
   return match lookupSignature(sigs: sigs, mangled: nominal.name) {
+    Some(NominalType(_, existingIndex)) => match vector.get(of: sigs.nominals, at: existingIndex) {
+      Some(existing) if existing.value == nominal.value => sigs,
+      Some(_) => match vector.set(in: sigs.nominals, at: existingIndex, value: NamedValue(name: nominal.name, value: [])) {
+        Ok(updated) => SigTable(q0: sigs.q0, q1: sigs.q1, q2: sigs.q2, q3: sigs.q3, nominals: updated),
+        Err(_) => sigs,
+      },
+      None => sigs,
+    },
     Some(_) => sigs,
     None => {
-      let index = match list.length(of: sigs.nominals) { Ok(value) => value, Err(_) => panic("native type table overflow") }
+      let index = vector.length(of: sigs.nominals)
       let named = sigTableInsertIfAbsent(sigs: sigs, binding: NominalType(mangled: nominal.name, index: index))
       produce SigTable(
-        q0: named.q0, q1: named.q1, q2: named.q2, q3: named.q3, nominals: list.append(item: nominal, onto: sigs.nominals),
+        q0: named.q0, q1: named.q1, q2: named.q2, q3: named.q3, nominals: vector.push(onto: sigs.nominals, item: nominal),
       )
     },
   }
@@ -947,7 +959,7 @@ function serializeSigTable(sigs: SigTable): String {
   let =b2 = serializeSigQuad(q: sigs.q1, builder: b1)
   let =b3 = serializeSigQuad(q: sigs.q2, builder: b2)
   let =b4 = serializeSigQuad(q: sigs.q3, builder: b3)
-  return textBuilder.finish(builder: serializeNominals(nominals: sigs.nominals, builder: b4))
+  return textBuilder.finish(builder: serializeNominals(nominals: vector.toList(of: sigs.nominals), builder: b4))
 }
 
 function serializeNominals(nominals: List<NamedValue<List<ConstructorLayout>>>, builder: =Builder): =Builder {
@@ -1140,7 +1152,7 @@ function mergeSigTable(src: SigTable, dst: SigTable): SigTable {
   let s2 = mergeSigQuad(q: src.q1, target: s1)
   let s3 = mergeSigQuad(q: src.q2, target: s2)
   let s4 = mergeSigQuad(q: src.q3, target: s3)
-  return list.fold(over: src.nominals, from: s4, with: (accumulated: SigTable, item: NamedValue<List<ConstructorLayout>>) =>
+  return vector.fold(over: src.nominals, from: s4, with: (accumulated: SigTable, item: NamedValue<List<ConstructorLayout>>) =>
     sigTableInsertNominal(sigs: accumulated, nominal: item))
 }
 
@@ -12924,7 +12936,7 @@ function constructorFieldsIn(constructors: List<ConstructorLayout>, name: String
 
 function nominalConstructors(value: String, sigs: SigTable): Option<List<ConstructorLayout>> {
   return match valueScalar(value: value) {
-    StaticNominal(index: index) => match itemAt(items: sigs.nominals, index: index) {
+    StaticNominal(index: index) => match vector.get(of: sigs.nominals, at: index) {
       Some(nominal) => Some(nominal.value),
       None => panic("native value has an unregistered type: " + value),
     },
@@ -15945,7 +15957,7 @@ function registerFnSigs(decls: List<Decl>, prefix: String, aliases: List<Alias>,
             abi: if (nameInList(name: name, xs: overridden) == Yes) {
               produce BorrowedCall
             } else {
-              produce OwningSourceCall(result: resultWord(name: name, declared: result, body: body))
+              produce OwningSourceCall(result: resultWord(name: name, params: params, declared: result, body: body))
             },
             result: result,
           ))
@@ -20768,10 +20780,16 @@ function wordIr(word: NativeWord): String {
 /// the same LLVM type, and a chain of tail calls must not grow the stack. Only a
 /// function whose tail calls all reach itself can leave the tagged convention
 /// without breaking such a chain.
-function resultWord(name: String, declared: DeclaredType, body: List<Expr>): NativeWord {
+function resultWord(name: String, params: List<Param>, declared: DeclaredType, body: List<Expr>): NativeWord {
+  let shadowed = list.fold(
+    over: params,
+    from: No,
+    with: (hit: Pred, param: Param) => hit == Yes || param.name == name ? Yes : No,
+  )
+  let selfName = shadowed == Yes ? "" : name
   return match declaredWord(declared: declared) {
     TaggedWord => TaggedWord,
-    word => if (blockTailCallsOther(items: body, name: name, isTail: true, isRegionTail: true) == Yes) { produce TaggedWord } else { produce word },
+    word => if (blockTailCallsOther(items: body, name: selfName, isTail: true, isRegionTail: true) == Yes) { produce TaggedWord } else { produce word },
   }
 }
 
@@ -20784,7 +20802,16 @@ function blockTailCallsOther(items: List<Expr>, name: String, isTail: Bool, isRe
     [item, ...rest] => if (tailCallsOther(e: item, name: name, isTail: false, isRegionTail: isRegionTail) == Yes) {
       produce Yes
     } else {
-      produce blockTailCallsOther(items: rest, name: name, isTail: isTail, isRegionTail: isRegionTail)
+      let nextName = if (name == "") {
+        produce ""
+      } else {
+        produce match item {
+          ELet(name: bound, linear: _, ty: _, value: _, span: _) if bound == name => "",
+          ELetPattern(pat: pat, value: _, span: _) if nameInList(name: name, xs: patternBinds(p: pat, acc: [])) == Yes => "",
+          _ => name,
+        }
+      }
+      produce blockTailCallsOther(items: rest, name: nextName, isTail: isTail, isRegionTail: isRegionTail)
     },
   }
 }
@@ -20800,7 +20827,7 @@ function tailCallsOther(e: Expr, name: String, isTail: Bool, isRegionTail: Bool)
     // A lambda returns from its own frame.
     | ELambda(params: _, body: _, span: _) => No,
     ECall(callee: callee, args: args, span: _) => {
-      let isSelf = match callee { EVar(name: called, span: _) => called == name, _ => false }
+      let isSelf = match callee { EVar(name: called, span: _) => name != "" && called == name, _ => false }
       produce if (isTail && !isSelf) {
         produce Yes
       } else {
@@ -20837,12 +20864,15 @@ function tailCallsOther(e: Expr, name: String, isTail: Bool, isRegionTail: Bool)
     EMatch(scrut: scrut, arms: arms, span: _) => list.fold(
       over: arms,
       from: anyTailCallsOther(items: [scrut], name: name),
-      with: (accumulated: Pred, item: MatchArm) => if (
-        accumulated == Yes || match item.guard { None => false, Some(condition) => anyTailCallsOther(items: [condition], name: name) == Yes }
-      ) {
-        produce Yes
-      } else {
-        produce tailCallsOther(e: item.body, name: name, isTail: isTail, isRegionTail: isTail)
+      with: (accumulated: Pred, item: MatchArm) => {
+        let armName = name != "" && nameInList(name: name, xs: patternBinds(p: item.pattern, acc: [])) == Yes ? "" : name
+        produce if (
+          accumulated == Yes || match item.guard { None => false, Some(condition) => anyTailCallsOther(items: [condition], name: armName) == Yes }
+        ) {
+          produce Yes
+        } else {
+          produce tailCallsOther(e: item.body, name: armName, isTail: isTail, isRegionTail: isTail)
+        }
       },
     ),
     EBinary(op: OpCoalesce, left: left, right: right, span: _) => if (anyTailCallsOther(items: [left], name: name) == Yes) {
