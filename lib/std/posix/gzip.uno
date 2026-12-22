@@ -120,6 +120,20 @@ export function pushCompress(compressor: =GzipCompressor, chunk: Bytes): =Compre
   }
 }
 
+/// Emit everything pushed so far without ending the stream (`Z_SYNC_FLUSH`), so
+/// the peer can decode it at once. The output ends with the empty stored block
+/// `00 00 ff ff`. On failure the stream is closed.
+export function flushCompress(compressor: =GzipCompressor): =CompressStep {
+  let GzipCompressor(=state) = compressor
+  return match kernel.flushCompress(compressor: state) {
+    KernelCompressedChunk(=nextState, output) => CompressedChunk(
+      compressor: GzipCompressor(state: nextState),
+      output: output,
+    ),
+    KernelCompressFailed(error) => CompressFailed(error: GzipError(message: error.message)),
+  }
+}
+
 /// Flush pending output, emit trailer, and release the streaming compressor.
 export function finishCompress(compressor: =GzipCompressor): Result<Bytes, GzipError> {
   let GzipCompressor(=state) = compressor
