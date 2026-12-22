@@ -19,6 +19,7 @@ let gzipWindowBits: Int = 31
 let memoryLevel: Int = 8
 let zDefaultStrategy: Int = 0
 let zNoFlush: Int = 0
+let zSyncFlush: Int = 2
 let zFinish: Int = 4
 let zOk: Int = 0
 let zStreamEnd: Int = 1
@@ -600,6 +601,7 @@ export function startCompress(level: Int, windowBits: Int): Result<=Compressor, 
 
 function drainDeflatePush(
   compressor: =Compressor,
+  flush: Int,
   chunks: List<Bytes>,
 ): =DrainCompressResult {
   let Compressor(library, =stream, =deflateFn, =endFn, =scratch) = compressor
@@ -608,7 +610,7 @@ function drainDeflatePush(
   let outputPointer = fill(destination: *scratchStorage, value: CInt(value: 0), count: HostSize(value: 0))
   setOutput(of: *stream, to: outputPointer)
   setOutputLength(of: *stream, to: CUInt(value: scratchCapacity))
-  let status = callDeflate(fn: *deflateFn, stream: *stream, flush: CInt(value: zNoFlush)).value
+  let status = callDeflate(fn: *deflateFn, stream: *stream, flush: CInt(value: flush)).value
   let availAfter = remainingInput(of: *stream).value
   let outAfter = remainingOutput(of: *stream).value
   let produced = exactSub(left: scratchCapacity, right: outAfter, message: "gzip deflate output count underflow")
@@ -632,7 +634,15 @@ function drainDeflatePush(
     )
     return DrainCompressFailed(error: failCompressor(
       compressor: failedCompressor,
-      primary: zlibErrorWithPrefix(prefix: "gzip.compress", operation: "deflate(Z_NO_FLUSH)", status: status),
+      primary: zlibErrorWithPrefix(
+        prefix: "gzip.compress",
+        operation: if (flush == zSyncFlush) {
+          produce "deflate(Z_SYNC_FLUSH)"
+        } else {
+          produce "deflate(Z_NO_FLUSH)"
+        },
+        status: status,
+      ),
     ))
   }
   let copied = if (produced == 0) {
@@ -679,7 +689,7 @@ function drainDeflatePush(
             primary: KernelError(message: "gzip.compress: deflate made no progress"),
           ))
         } else {
-          produce drainDeflatePush(compressor: nextCompressor, chunks: nextChunks)
+          produce drainDeflatePush(compressor: nextCompressor, flush: flush, chunks: nextChunks)
         }
       } else {
         produce DrainCompressOk(compressor: nextCompressor, chunks: nextChunks)
@@ -740,7 +750,7 @@ function pushCompressSlices(
         endFn: endFn,
         scratch: scratch,
       )
-      produce match drainDeflatePush(compressor: armed, chunks: chunks) {
+      produce match drainDeflatePush(compressor: armed, flush: zNoFlush, chunks: chunks) {
         DrainCompressFailed(error) => {
           releaseBuffer(buffer: Buffer(storage: inputStorage, reservation: inputReservation, capacity: inputCapacity))
           produce KernelCompressFailed(error: error)
@@ -775,6 +785,18 @@ export function pushCompress(compressor: =Compressor, chunk: Bytes): =CompressSt
     totalLength: length,
     chunks: [],
   )
+}
+
+/// Emit everything compressed so far, ending on a byte boundary with an empty
+/// stored block (`00 00 ff ff`). The stream stays open.
+export function flushCompress(compressor: =Compressor): =CompressStep {
+  return match drainDeflatePush(compressor: compressor, flush: zSyncFlush, chunks: []) {
+    DrainCompressFailed(error) => KernelCompressFailed(error: error),
+    DrainCompressOk(=flushed, chunks) => KernelCompressedChunk(
+      compressor: flushed,
+      output: byteModule.concatAll(chunks: list.reverse(of: chunks)),
+    ),
+  }
 }
 
 function drainDeflateFinish(
