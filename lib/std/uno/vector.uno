@@ -96,7 +96,6 @@ export function push<T>(onto: Vector<T>, item: T): Vector<T> {
     ),
     Some(node) => {
       let capacity = exactMul(left: onto.stride, right: 16)
-      let nextLen = exactAdd(left: onto.len, right: 1)
       if (onto.len == capacity) {
         let promotedSlots = slotsSet(
           slots: slotsSingle(value: node),
@@ -104,23 +103,31 @@ export function push<T>(onto: Vector<T>, item: T): Vector<T> {
           value: Some(newPath(stride: onto.stride, item: item)),
         )
         produce Vector(
-          len: nextLen,
+          len: exactAdd(left: onto.len, right: 1),
           stride: capacity,
           root: Some(Branch(slots: promotedSlots)),
         )
       } else {
-        produce Vector(
-          len: nextLen,
-          stride: onto.stride,
-          root: Some(nodePush(
-            node: node,
-            stride: onto.stride,
-            at: onto.len,
-            item: item,
-          )),
-        )
+        produce pushWithin(onto: onto, item: item)
       }
     },
+  }
+}
+
+/// Append below the current root, which must exist and have a free slot.
+function pushWithin<T>(onto: Vector<T>, item: T): Vector<T> {
+  return match onto.root {
+    None => panic("vector.push root invariant"),
+    Some(node) => Vector(
+      len: exactAdd(left: onto.len, right: 1),
+      stride: onto.stride,
+      root: Some(nodePush(
+        node: node,
+        stride: onto.stride,
+        at: onto.len,
+        item: item,
+      )),
+    ),
   }
 }
 
@@ -739,9 +746,13 @@ function slotsSet<A>(slots: Slots<A>, at: Int, value: Option<A>): Slots<A> {
   }
 }
 
-// POSIX reads and copies the 16 slots directly (no per-field label lookup);
-// the copy reuses the `Slots` constructor schema, so values are identical.
+// POSIX walks and copies the same trie directly (no per-field label lookup).
+// Copies reuse the constructor schemas they read, so values are identical.
 extern "rt:uno/vector" for posix implements {
+  get as get
+  set as set
+  pushWithin as pushWithin
+  fold as fold
   slotsGet as slotsGet
   slotsSet as slotsSet
 }
