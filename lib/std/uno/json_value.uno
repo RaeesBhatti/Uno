@@ -609,6 +609,107 @@ function rawParse(source: String): Result<Value, DecodeError> {
   }
 }
 
+/// Scan a JSON object whose keys are exactly `expectedKeys`, in that order and
+/// written without escapes. Returns the JSON text of each value in the same
+/// order.
+///
+/// Returns None for every other text, including any that `parse` rejects, so a
+/// caller that expects one common layout can try this first and then `parse`.
+/// On POSIX that is faster than `parse`, because common values are checked
+/// without being built. The Web scan runs `parse` as well, so there it costs more.
+export function scanObjectOrdered(
+  source: String,
+  expectedKeys: List<String>,
+): Option<List<String>> {
+  let length = string.utf8ByteLength(of: source)
+  if (length > maxJsonBytes) {
+    return None
+  }
+  let input = JsonSource(
+    text: source,
+    bytes: bytes.fromUtf8(of: source),
+    length: length,
+  )
+  let open = skipWhitespace(source: input, at: 0)
+  if (byteAt(input: input.bytes, at: open) != 123) {
+    return None
+  }
+  return scanMembers(
+    source: input,
+    at: next(at: open),
+    expectedKeys: expectedKeys,
+    members: dict.from(entries: []),
+  )
+}
+
+function scanMembers(
+  source: JsonSource,
+  at: Int,
+  expectedKeys: List<String>,
+  members: Dict<String, String>,
+): Option<List<String>> {
+  let start = skipWhitespace(source: source, at: at)
+  let first = byteAt(input: source.bytes, at: start)
+  return match expectedKeys {
+    [] => if (first == 125
+      && skipWhitespace(source: source, at: next(at: start)) == source.length) {
+      produce Some(list.map(
+        over: dict.toList(dict: members),
+        transform: (member: Entry<String, String>) => member.value,
+      ))
+    } else {
+      produce None
+    },
+    [expected, ...rest] => {
+      let keyAt = if (dict.toList(dict: members) == []) {
+        produce start
+      } else if (first == 44) {
+        produce skipWhitespace(source: source, at: next(at: start))
+      } else {
+        produce source.length
+      }
+      produce match scanMember(source: source, at: keyAt, expected: expected) {
+        Some(value) => if (dict.has(dict: members, key: expected)) {
+          produce None
+        } else {
+          produce scanMembers(
+            source: source,
+            at: value.at,
+            expectedKeys: rest,
+            members: dict.insert(dict: members, key: expected, value: value.value),
+          )
+        },
+        None => None,
+      }
+    },
+  }
+}
+
+/// The text of the value whose key starts at `at`, if that key is `expected`.
+function scanMember(source: JsonSource, at: Int, expected: String): Option<Parsed<String>> {
+  return match parseStringAt(source: source, at: at) {
+    Err(_) => None,
+    Ok(key) => {
+      // An escape is longer than the text it stands for.
+      let unescapedEnd = plus(left: at, right: plus(left: string.utf8ByteLength(of: expected), right: 2))
+      let colonAt = skipWhitespace(source: source, at: key.at)
+      let valueAt = skipWhitespace(source: source, at: next(at: colonAt))
+      produce if (key.value != expected || key.at != unescapedEnd
+        || byteAt(input: source.bytes, at: colonAt) != 58) {
+        produce None
+      } else {
+        produce match parseValue(source: source, at: valueAt, depth: 1) {
+          Err(_) => None,
+          Ok(parsed) => Some(Parsed(
+            value: runText(input: source.bytes, from: valueAt, to: parsed.at),
+            at: parsed.at,
+          )),
+        }
+      }
+    },
+  }
+}
+
 /// The JSON string literal for `text`, or None when it needs more than `room`
 /// bytes. Work stops at `room`, however much escaping would add.
 export function quoted(text: String, room: Int): Option<String> {
@@ -824,6 +925,7 @@ extern "./json_value_shim.mjs" for web implements {
   parse as rawParse
   stringify as rawStringify
   quoted as quoted
+  scanObjectOrdered as scanObjectOrdered
 }
 
 // POSIX reads and writes the text in one pass, with the contracts above.
@@ -831,6 +933,7 @@ extern "rt:uno/json_value" for posix implements {
   parse as rawParse
   stringify as rawStringify
   quoted as quoted
+  scanObjectOrdered as scanObjectOrdered
 }
 
 export function parse(source: String): Result<Value, DecodeError> {

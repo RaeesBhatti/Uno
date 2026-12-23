@@ -557,6 +557,13 @@ the safe Uno `Int` range use `JsonFloat`; `NaN` and infinities are rejected.
 Duplicate object keys are rejected and object/Dict insertion order is
 preserved.
 
+`json_value.scanObjectOrdered(source:, expectedKeys:)` suits many objects of one
+layout. When the keys of the object are exactly `expectedKeys`, in that order and
+without escapes, it returns the JSON text of each value. It returns `None` for
+any other text, including all invalid JSON; fall back to `parse`, which also
+reports what is wrong. On POSIX a scan is faster than `parse`; on Web it costs
+more.
+
 **Binary in JSON:** not a leaf — base64 is a `String` transformed to a nominal
 `Bytes` representation at the schema boundary.
 
@@ -634,7 +641,7 @@ std/refine      range / non-empty helpers
 uno/schema      Schema, Field, structural composition
 uno/codec       Codec execution
 uno/json        Schema<T> → Codec<String, T>
-uno/json_value  dynamic JSON Value, parse, stringify
+uno/json_value  dynamic JSON Value, parse, stringify, scanObjectOrdered
 std/option      Option, None, Some, helpers
 std/result      Result, Ok, Err, helpers
 

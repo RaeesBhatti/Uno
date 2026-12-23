@@ -14,6 +14,7 @@ type Check = Check(actual: String, expected: String)
 export function main(): Int {
   requireAll(checks: dictChecks())
   requireAll(checks: parseChecks())
+  requireAll(checks: scanLimitChecks())
   return requireAll(checks: writeChecks())
 }
 
@@ -23,6 +24,10 @@ test "dict updates preserve order in every list representation" {
 
 test "json parsing reports exact values, paths and messages" {
   requireAll(checks: parseChecks())
+}
+
+test "json object scanning stops at the input limit" {
+  requireAll(checks: scanLimitChecks())
 }
 
 test "json writing escapes, formats and limits" {
@@ -134,6 +139,25 @@ function numberKind(source: String): String {
     Ok(JsonFloat(value)) => "float " + written(value: JsonFloat(value)),
     Ok(_) => "not a number",
     Err(error) => error.message,
+  }
+}
+
+/// json_object_scan.uno covers everything but the size limit on every target.
+function scanLimitChecks(): List<Check> {
+  let longest = match string.repeat(of: "x", count: 67108856) {
+    Ok(text) => "{\"a\":\"" + text + "\"}",
+    Err(_) => panic("kernel test text is too long"),
+  }
+  return [
+    Check(actual: scannedLength(source: longest), expected: "67108858"),
+    Check(actual: scannedLength(source: longest + " "), expected: "None"),
+  ]
+}
+
+function scannedLength(source: String): String {
+  return match json.scanObjectOrdered(source: source, expectedKeys: ["a"]) {
+    Some([value]) => inspect(string.utf8ByteLength(of: value)),
+    _ => "None",
   }
 }
 
