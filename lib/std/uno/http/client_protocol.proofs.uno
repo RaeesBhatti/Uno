@@ -315,6 +315,44 @@ proof laws.interimCodingCloses(
   }
 }
 
+proof laws.noContentCodingCloses(
+  method: HttpMethod,
+  version: HttpVersion,
+  headers: List<HeaderEvent>,
+  reuse: PoolReuse,
+) {
+  match headers {
+    [] => match version {
+      Http10 => by definition,
+      Http11 => match method {
+        MethodGet => by definition,
+        MethodHead => by definition,
+        MethodPost => by definition,
+        MethodPut => by definition,
+        MethodPatch => by definition,
+        MethodDelete => by definition,
+        MethodOptions => by definition,
+        MethodConnect => by definition,
+      },
+    },
+    [header, ...rest] => match header {
+      SeenValidContentLength(_) => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: ConflictingFraming),
+      SeenConflictingContentLength => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: ConflictingContentLength),
+      SeenInvalidContentLength => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: InvalidContentLength),
+      SeenTransferEncoding(declared) => match declared {
+        CodingChunked => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: RepeatedTransferCoding),
+        CodingOther => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: UnsupportedTransferCoding),
+      },
+      SeenConnection(token) => match token {
+        ConnKeepAlive => by laws.noContentCodingCloses(method: method, version: version, headers: rest, reuse: reuse),
+        ConnClose => by laws.noContentCodingCloses(method: method, version: version, headers: rest, reuse: MustClose),
+        ConnOther => by laws.noContentCodingCloses(method: method, version: version, headers: rest, reuse: MustClose),
+      },
+      SeenOtherHeader => by laws.noContentCodingCloses(method: method, version: version, headers: rest, reuse: reuse),
+    },
+  }
+}
+
 proof laws.interimLengthCloses(
   method: HttpMethod,
   version: HttpVersion,
@@ -347,25 +385,57 @@ proof laws.interimLengthCloses(
   }
 }
 
-proof laws.otherInterimMatches100(
+proof laws.noContentLengthCloses(
   method: HttpMethod,
   version: HttpVersion,
-  state: HeaderFold,
+  headers: List<HeaderEvent>,
+  reuse: PoolReuse,
 ) {
-  match state {
-    HeadersRejected(_) => by definition,
-    HeadersOk(framing, reuse) => match version {
-      Http10 => match framing {
-        NoDeclaredFraming => by definition,
-        DeclaredLength(_) => by definition,
-        DeclaredChunked => by definition,
+  match headers {
+    [] => match version {
+      Http10 => match method {
+  MethodGet => by definition,
+  MethodHead => by definition,
+  MethodPost => by definition,
+  MethodPut => by definition,
+  MethodPatch => by definition,
+  MethodDelete => by definition,
+  MethodOptions => by definition,
+  MethodConnect => by definition,
+},
+      Http11 => match method {
+        MethodGet => by definition,
+        MethodHead => by definition,
+        MethodPost => by definition,
+        MethodPut => by definition,
+        MethodPatch => by definition,
+        MethodDelete => by definition,
+        MethodOptions => by definition,
+        MethodConnect => by definition,
       },
-      Http11 => by definition,
+    },
+    [header, ...rest] => match header {
+      SeenValidContentLength(repeated) => match repeated {
+        LengthZero => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: ConflictingContentLength),
+        LengthPositive => by laws.noContentLengthCloses(method: method, version: version, headers: rest, reuse: reuse),
+      },
+      SeenConflictingContentLength => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: ConflictingContentLength),
+      SeenInvalidContentLength => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: InvalidContentLength),
+      SeenTransferEncoding(declared) => match declared {
+        CodingChunked => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: ConflictingFraming),
+        CodingOther => by laws.rejectionCloses(method: method, version: version, status: NoContent204, headers: rest, reason: UnsupportedTransferCoding),
+      },
+      SeenConnection(token) => match token {
+        ConnKeepAlive => by laws.noContentLengthCloses(method: method, version: version, headers: rest, reuse: reuse),
+        ConnClose => by laws.noContentLengthCloses(method: method, version: version, headers: rest, reuse: MustClose),
+        ConnOther => by laws.noContentLengthCloses(method: method, version: version, headers: rest, reuse: MustClose),
+      },
+      SeenOtherHeader => by laws.noContentLengthCloses(method: method, version: version, headers: rest, reuse: reuse),
     },
   }
 }
 
-proof laws.noContentReuseMatches100(
+proof laws.otherInterimMatches100(
   method: HttpMethod,
   version: HttpVersion,
   state: HeaderFold,
@@ -476,13 +546,64 @@ proof laws.closingHeadCloses(
         MethodConnect => by definition,
       },
     },
-    NoContent204 => match framing {
-      NoDeclaredFraming => by definition,
-      DeclaredLength(kind) => match kind {
-        LengthZero => by definition,
-        LengthPositive => by definition,
+    NoContent204 => match method {
+      MethodGet => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => match kind {
+          LengthZero => by definition,
+          LengthPositive => by definition,
+        },
+        DeclaredChunked => by definition,
       },
-      DeclaredChunked => by definition,
+      MethodHead => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => match kind {
+          LengthZero => by definition,
+          LengthPositive => by definition,
+        },
+        DeclaredChunked => by definition,
+      },
+      MethodPost => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => match kind {
+          LengthZero => by definition,
+          LengthPositive => by definition,
+        },
+        DeclaredChunked => by definition,
+      },
+      MethodPut => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => match kind {
+          LengthZero => by definition,
+          LengthPositive => by definition,
+        },
+        DeclaredChunked => by definition,
+      },
+      MethodPatch => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => match kind {
+          LengthZero => by definition,
+          LengthPositive => by definition,
+        },
+        DeclaredChunked => by definition,
+      },
+      MethodDelete => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => match kind {
+          LengthZero => by definition,
+          LengthPositive => by definition,
+        },
+        DeclaredChunked => by definition,
+      },
+      MethodOptions => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => match kind {
+          LengthZero => by definition,
+          LengthPositive => by definition,
+        },
+        DeclaredChunked => by definition,
+      },
+      MethodConnect => by definition,
     },
     NotModified304 => by definition,
     Redirect300 => by laws.closingBodyCloses(method: method, framing: framing),
@@ -562,6 +683,116 @@ proof laws.http10Closes(
 }
 
 proof laws.headHasNoBody11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+) {
+  match status {
+    Interim100 => by definition,
+    SwitchingProtocols101 => by definition,
+    OtherInterim1xx => by definition,
+    Success2xx => by definition,
+    NoContent204 => by definition,
+    NotModified304 => by definition,
+    Redirect300 => by definition,
+    Redirect301 => by definition,
+    Redirect302 => by definition,
+    Redirect303 => by definition,
+    Redirect307 => by definition,
+    Redirect308 => by definition,
+    OtherFinal => by definition,
+  }
+}
+
+proof laws.postResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+) {
+  match status {
+    Interim100 => by definition,
+    SwitchingProtocols101 => by definition,
+    OtherInterim1xx => by definition,
+    Success2xx => by definition,
+    NoContent204 => by definition,
+    NotModified304 => by definition,
+    Redirect300 => by definition,
+    Redirect301 => by definition,
+    Redirect302 => by definition,
+    Redirect303 => by definition,
+    Redirect307 => by definition,
+    Redirect308 => by definition,
+    OtherFinal => by definition,
+  }
+}
+
+proof laws.putResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+) {
+  match status {
+    Interim100 => by definition,
+    SwitchingProtocols101 => by definition,
+    OtherInterim1xx => by definition,
+    Success2xx => by definition,
+    NoContent204 => by definition,
+    NotModified304 => by definition,
+    Redirect300 => by definition,
+    Redirect301 => by definition,
+    Redirect302 => by definition,
+    Redirect303 => by definition,
+    Redirect307 => by definition,
+    Redirect308 => by definition,
+    OtherFinal => by definition,
+  }
+}
+
+proof laws.patchResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+) {
+  match status {
+    Interim100 => by definition,
+    SwitchingProtocols101 => by definition,
+    OtherInterim1xx => by definition,
+    Success2xx => by definition,
+    NoContent204 => by definition,
+    NotModified304 => by definition,
+    Redirect300 => by definition,
+    Redirect301 => by definition,
+    Redirect302 => by definition,
+    Redirect303 => by definition,
+    Redirect307 => by definition,
+    Redirect308 => by definition,
+    OtherFinal => by definition,
+  }
+}
+
+proof laws.deleteResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+) {
+  match status {
+    Interim100 => by definition,
+    SwitchingProtocols101 => by definition,
+    OtherInterim1xx => by definition,
+    Success2xx => by definition,
+    NoContent204 => by definition,
+    NotModified304 => by definition,
+    Redirect300 => by definition,
+    Redirect301 => by definition,
+    Redirect302 => by definition,
+    Redirect303 => by definition,
+    Redirect307 => by definition,
+    Redirect308 => by definition,
+    OtherFinal => by definition,
+  }
+}
+
+proof laws.optionsResolvesLikeGet11(
   status: StatusClass,
   framing: DeclaredFraming,
   reuse: PoolReuse,

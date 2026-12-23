@@ -136,6 +136,8 @@ export type RedirectBudget =
   | HopsRemaining
   | HopsExhausted
 
+/// Dropping the body also drops the header fields that describe it, such as
+/// Content-Type.
 export type RedirectBodyPolicy =
   | KeepBody
   | DropBody
@@ -333,10 +335,7 @@ function resolveStatus(
       reuse: undeclaredBodyReuse(framing: framing, reuse: reuse),
     ),
     SwitchingProtocols101 => RejectedResponse(reason: UnrequestedProtocolSwitch),
-    NoContent204 => FinalResponse(
-      framing: NoBody,
-      reuse: undeclaredBodyReuse(framing: framing, reuse: reuse),
-    ),
+    NoContent204 => resolveNoContent(method: method, framing: framing, reuse: reuse),
     // A 304 describes the body that a 200 would have had.
     NotModified304 => FinalResponse(framing: NoBody, reuse: reuse),
     Success2xx => resolveSuccess(method: method, framing: framing, reuse: reuse),
@@ -362,8 +361,23 @@ function emptyBodyReuse(kind: LengthKind, reuse: PoolReuse): PoolReuse {
   }
 }
 
-/// A successful CONNECT turns the connection into a tunnel, which carries no
-/// further HTTP messages.
+/// Any 2xx answer to CONNECT, 204 included, turns the connection into a tunnel
+/// (RFC 9110 section 9.3.6), which carries no further HTTP messages.
+function resolveNoContent(
+  method: HttpMethod,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+): ResponseOutcome {
+  return match method {
+    MethodConnect => FinalResponse(framing: NoBody, reuse: MustClose),
+    MethodGet | MethodHead | MethodPost | MethodPut | MethodPatch | MethodDelete | MethodOptions =>
+      FinalResponse(
+        framing: NoBody,
+        reuse: undeclaredBodyReuse(framing: framing, reuse: reuse),
+      ),
+  }
+}
+
 function resolveSuccess(
   method: HttpMethod,
   framing: DeclaredFraming,
@@ -477,7 +491,7 @@ export function decideRedirect(
   budget: RedirectBudget,
 ): RedirectDecision {
   return match status {
-    Redirect300 | Redirect301 | Redirect302 => withinBudget(
+    Redirect301 | Redirect302 => withinBudget(
       budget: budget,
       decision: followRewritingPost(method: method, origin: origin),
     ),
@@ -485,7 +499,7 @@ export function decideRedirect(
       budget: budget,
       decision: followSeeOther(method: method, origin: origin),
     ),
-    Redirect307 | Redirect308 => withinBudget(
+    Redirect300 | Redirect307 | Redirect308 => withinBudget(
       budget: budget,
       decision: FollowRedirect(
         method: method,
@@ -751,17 +765,13 @@ function policyExposure(credentials: CredentialPolicy): CredentialExposure {
   }
 }
 
-/// The connection if an exchange stopped in this phase.
+/// The connection if an exchange stopped in this phase. Only a response that
+/// was read to its end leaves one to reuse (RFC 9112 section 9.3).
 export function phaseReuse(phase: ExchangePhase): PoolReuse {
   return match phase {
-    SendingBody(reuse) => reuse,
-    AwaitingHead(reuse) => reuse,
-    ReadingFixedBody(reuse) => reuse,
-    ReadingChunkHeader(reuse) => reuse,
-    ReadingChunkData(reuse) => reuse,
-    ReadingTrailers(reuse) => reuse,
     ExchangeDone(reuse) => reuse,
-    ReadingToClose | ExchangeFailed => MustClose,
+    SendingBody(_) | AwaitingHead(_) | ReadingFixedBody(_) | ReadingChunkHeader(_)
+      | ReadingChunkData(_) | ReadingTrailers(_) | ReadingToClose | ExchangeFailed => MustClose,
   }
 }
 

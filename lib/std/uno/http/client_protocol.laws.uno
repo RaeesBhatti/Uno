@@ -19,7 +19,13 @@ import {
   type HeaderFold,
   type ExchangePhase,
   type ExchangeEvent,
+  MethodGet,
   MethodHead,
+  MethodPost,
+  MethodPut,
+  MethodPatch,
+  MethodDelete,
+  MethodOptions,
   Http10,
   Http11,
   Interim100,
@@ -31,16 +37,15 @@ import {
   SeenTransferEncoding,
   DeclaredLength,
   DeclaredChunked,
-  Reusable,
   MustClose,
   HeadersOk,
   HeadersRejected,
   RejectedResponse,
-  HeadRefused,
-  ExpectsNoBody,
   AwaitingHead,
   ReadingChunkHeader,
   ExchangeFailed,
+  HeadRefused,
+  ExpectsNoBody,
 } from "uno:http/client_protocol"
 
 // ── A rejected header stays rejected ───────────────────────────────────────
@@ -221,6 +226,23 @@ export law interimCodingCloses(
   ))
   == MustClose
 
+export law noContentCodingCloses(
+  method: HttpMethod,
+  version: HttpVersion,
+  headers: List<HeaderEvent>,
+  reuse: PoolReuse,
+):
+  protocol.headReuse(outcome: protocol.resolveFromState(
+    method: method,
+    version: version,
+    status: NoContent204,
+    state: protocol.foldHeaders(
+      headers: headers,
+      state: HeadersOk(framing: DeclaredChunked, reuse: reuse),
+    ),
+  ))
+  == MustClose
+
 export law interimLengthCloses(
   method: HttpMethod,
   version: HttpVersion,
@@ -231,6 +253,23 @@ export law interimLengthCloses(
     method: method,
     version: version,
     status: Interim100,
+    state: protocol.foldHeaders(
+      headers: headers,
+      state: HeadersOk(framing: DeclaredLength(kind: LengthPositive), reuse: reuse),
+    ),
+  ))
+  == MustClose
+
+export law noContentLengthCloses(
+  method: HttpMethod,
+  version: HttpVersion,
+  headers: List<HeaderEvent>,
+  reuse: PoolReuse,
+):
+  protocol.headReuse(outcome: protocol.resolveFromState(
+    method: method,
+    version: version,
+    status: NoContent204,
     state: protocol.foldHeaders(
       headers: headers,
       state: HeadersOk(framing: DeclaredLength(kind: LengthPositive), reuse: reuse),
@@ -252,21 +291,6 @@ export law otherInterimMatches100(method: HttpMethod, version: HttpVersion, stat
     status: Interim100,
     state: state,
   )
-
-/// A 204 leaves the connection as an interim response does.
-export law noContentReuseMatches100(method: HttpMethod, version: HttpVersion, state: HeaderFold):
-  protocol.headReuse(outcome: protocol.resolveFromState(
-    method: method,
-    version: version,
-    status: NoContent204,
-    state: state,
-  ))
-  == protocol.headReuse(outcome: protocol.resolveFromState(
-    method: method,
-    version: version,
-    status: Interim100,
-    state: state,
-  ))
 
 // ── A connection that must close is never restored ─────────────────────────
 
@@ -322,7 +346,7 @@ export law http10Closes(method: HttpMethod, status: StatusClass, state: HeaderFo
   ))
   == MustClose
 
-// ── Responses to HEAD ──────────────────────────────────────────────────────
+// ── What the request method changes ─────────────────────────────────────────
 
 export law headHasNoBody11(status: StatusClass, framing: DeclaredFraming, reuse: PoolReuse):
   protocol.bodyExpectation(outcome: protocol.resolveFromState(
@@ -332,6 +356,97 @@ export law headHasNoBody11(status: StatusClass, framing: DeclaredFraming, reuse:
     state: HeadersOk(framing: framing, reuse: reuse),
   ))
   == ExpectsNoBody
+
+/// Only HEAD and CONNECT change what a response means.
+export law postResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+):
+  protocol.resolveFromState(
+    method: MethodPost,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+  == protocol.resolveFromState(
+    method: MethodGet,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+
+export law putResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+):
+  protocol.resolveFromState(
+    method: MethodPut,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+  == protocol.resolveFromState(
+    method: MethodGet,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+
+export law patchResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+):
+  protocol.resolveFromState(
+    method: MethodPatch,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+  == protocol.resolveFromState(
+    method: MethodGet,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+
+export law deleteResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+):
+  protocol.resolveFromState(
+    method: MethodDelete,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+  == protocol.resolveFromState(
+    method: MethodGet,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+
+export law optionsResolvesLikeGet11(
+  status: StatusClass,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+):
+  protocol.resolveFromState(
+    method: MethodOptions,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
+  == protocol.resolveFromState(
+    method: MethodGet,
+    version: Http11,
+    status: status,
+    state: HeadersOk(framing: framing, reuse: reuse),
+  )
 
 // ── Exchanges ──────────────────────────────────────────────────────────────
 

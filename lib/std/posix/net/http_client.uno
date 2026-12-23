@@ -248,10 +248,11 @@ export function header(name: String, value: String): Result<ClientHeader, HttpCl
   }
 }
 
-/// A bounded HTTPS request for `start` or `startStream`. A 303, or a 300, 301 or
-/// 302 after POST, is followed with GET and no body. Any other redirect repeats
-/// the method and body, so a request with a body and `maximumRedirects` above 0
-/// keeps a second copy of that body while it runs.
+/// A bounded HTTPS request for `start` or `startStream`. A 303, or a 301 or 302
+/// after POST, is followed with GET, without the body and the `Content-*` headers
+/// that describe it. Any other redirect repeats the method and body, so a request
+/// with a body and `maximumRedirects` above 0 keeps a second copy of that body
+/// while it runs.
 export function request(
   method: Method,
   url: String,

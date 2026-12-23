@@ -19,10 +19,12 @@ import {
   type HeaderEvent,
   type OriginMatch,
   type ExchangePhase,
+  type ExchangeEvent,
   MethodGet,
   MethodHead,
   MethodPost,
   MethodPut,
+  MethodConnect,
   Http10,
   Http11,
   Interim100,
@@ -63,8 +65,18 @@ import {
   DoNotRedirect,
   RedirectRejected,
   AwaitingHead,
+  ReadingFixedBody,
+  ReadingChunkHeader,
+  ReadingToClose,
+  ExchangeDone,
   ExchangeFailed,
   HeadReceived,
+  FixedBodyComplete,
+  PositiveChunkHeader,
+  ChunkDataComplete,
+  ZeroChunkHeader,
+  TrailersComplete,
+  TransportClosed,
 } from "uno:http/client_protocol"
 import "uno:int"
 import "uno:list" as list
@@ -145,6 +157,9 @@ type ScriptedConnection = ScriptedConnection(replies: List<Reply>, end: Connecti
 type Security =
   | PlainWire
   | TlsWire(config: ServerConfig)
+  /// A CONNECT proxy that is its own origin: it sends `reply` to CONNECT and
+  /// then follows the script over TLS on the same connection.
+  | TunnelWire(reply: String, config: ServerConfig)
 
 /// The requests as received, and what the client did against the script.
 type ServerReport = ServerReport(requests: List<String>, faults: List<String>)
@@ -305,24 +320,23 @@ function serveConnections(
               end: next.end,
               report: report,
             ),
-            TlsWire(config) => match tls.acceptServer(
+            TlsWire(config) => serveSecure(
               reactor: accepted,
               connection: connection,
               config: config,
-              timeoutMilliseconds: waitMilliseconds,
-            ) {
-              ServerAcceptFailed(=failed, error) => ConnectionServed(
-                reactor: failed,
-                report: fault(report: report, message: "server handshake: " + inspect(error)),
-              ),
-              ServerAccepted(=session) => serveReplies(
-                peer: TlsPeer(stream: session),
-                port: port,
-                replies: next.replies,
-                end: next.end,
-                report: report,
-              ),
-            },
+              port: port,
+              script: next,
+              report: report,
+            ),
+            TunnelWire(reply, config) => serveTunnel(
+              reactor: accepted,
+              connection: connection,
+              reply: reply,
+              config: config,
+              port: port,
+              script: next,
+              report: report,
+            ),
           }
           produce serveConnections(
             reactor: after,
@@ -334,6 +348,76 @@ function serveConnections(
           )
         },
       },
+    },
+  }
+}
+
+function serveSecure(
+  reactor: =Reactor,
+  connection: Connection,
+  config: ServerConfig,
+  port: Int,
+  script: ScriptedConnection,
+  report: ServerReport,
+): =ConnectionServed {
+  return match tls.acceptServer(
+    reactor: reactor,
+    connection: connection,
+    config: config,
+    timeoutMilliseconds: waitMilliseconds,
+  ) {
+    ServerAcceptFailed(=failed, error) => ConnectionServed(
+      reactor: failed,
+      report: fault(report: report, message: "server handshake: " + inspect(error)),
+    ),
+    ServerAccepted(=session) => serveReplies(
+      peer: TlsPeer(stream: session),
+      port: port,
+      replies: script.replies,
+      end: script.end,
+      report: report,
+    ),
+  }
+}
+
+function serveTunnel(
+  reactor: =Reactor,
+  connection: Connection,
+  reply: String,
+  config: ServerConfig,
+  port: Int,
+  script: ScriptedConnection,
+  report: ServerReport,
+): =ConnectionServed {
+  return match readRequest(
+    peer: PlainPeer(reactor: reactor, connection: connection),
+    received: bytes.empty,
+    extent: HeadOnly,
+  ) {
+    RequestMissing(=missing, message) => ConnectionServed(
+      reactor: missing,
+      report: fault(report: report, message: message),
+    ),
+    RequestRead(=asked, _) => match peerWrite(
+      peer: asked,
+      contents: bytes.fromUtf8(of: reply),
+    ) {
+      PeerLost(=lost) => ConnectionServed(
+        reactor: lost,
+        report: fault(report: report, message: "the client closed before the proxy's reply"),
+      ),
+      PeerWritten(TlsPeer(=session)) => ConnectionServed(
+        reactor: peerClose(peer: TlsPeer(stream: session)),
+        report: fault(report: report, message: "the proxy hop is not plain"),
+      ),
+      PeerWritten(PlainPeer(=open, tunnel)) => serveSecure(
+        reactor: open,
+        connection: tunnel,
+        config: config,
+        port: port,
+        script: script,
+        report: report,
+      ),
     },
   }
 }
@@ -767,6 +851,9 @@ function secureRequest(
     headers: [
       requestHeader(name: "Authorization", value: "Bearer secret"),
       requestHeader(name: "Cookie", value: "session=1"),
+      requestHeader(name: "Content-Type", value: "text/plain"),
+      requestHeader(name: "content-language", value: "en"),
+      requestHeader(name: "Digest", value: "sha-256=unchecked"),
       requestHeader(name: "X-Trace", value: "kept"),
     ],
     body: bytes.fromUtf8(of: body),
@@ -926,6 +1013,9 @@ type ResponseCase = ResponseCase(
   heads: List<ModelHead>,
   reply: String,
   end: ConnectionEnd,
+  /// Where the model must be after `heads`, and what then reaches the client.
+  reading: ExchangePhase,
+  events: List<ExchangeEvent>,
   expected: Expected,
 )
 
@@ -953,6 +1043,8 @@ function responseCase(
   name: String,
   heads: List<ModelHead>,
   reply: String,
+  reading: ExchangePhase,
+  events: List<ExchangeEvent>,
   expected: Expected,
 ): ResponseCase {
   return ResponseCase(
@@ -961,21 +1053,56 @@ function responseCase(
     heads: heads,
     reply: reply,
     end: ExpectClose,
+    reading: reading,
+    events: events,
     expected: expected,
   )
 }
+
+/// A response that the server cuts short by closing the connection.
+function truncatedCase(
+  name: String,
+  headers: List<HeaderEvent>,
+  reply: String,
+  reading: ExchangePhase,
+  events: List<ExchangeEvent>,
+): ResponseCase {
+  return ResponseCase(
+    name: name,
+    method: MethodGet,
+    heads: [head(status: Success2xx, headers: headers)],
+    reply: reply,
+    end: HangUp,
+    reading: reading,
+    events: events,
+    expected: Refused,
+  )
+}
+
+let helloChunks: List<ExchangeEvent> = [
+  PositiveChunkHeader,
+  ChunkDataComplete,
+  PositiveChunkHeader,
+  ChunkDataComplete,
+  ZeroChunkHeader,
+  TrailersComplete,
+]
 
 let responseCases: List<ResponseCase> = [
   responseCase(
     name: "fixed length",
     heads: [head(status: Success2xx, headers: [fixed])],
     reply: wire(lines: ["HTTP/1.1 200 OK", "Content-Length: 5"], body: "hello"),
+    reading: ReadingFixedBody(reuse: Reusable),
+    events: [FixedBodyComplete],
     expected: Kept(status: 200, body: "hello"),
   ),
   responseCase(
     name: "zero length",
     heads: [head(status: Success2xx, headers: [SeenValidContentLength(kind: LengthZero)])],
     reply: wire(lines: ["HTTP/1.1 200 OK", "Content-Length: 0"], body: ""),
+    reading: ReadingFixedBody(reuse: Reusable),
+    events: [FixedBodyComplete],
     expected: Kept(status: 200, body: ""),
   ),
   responseCase(
@@ -985,6 +1112,8 @@ let responseCases: List<ResponseCase> = [
       lines: ["HTTP/1.1 200 OK", "Content-Length: 5", "Transfer-Encoding: chunked"],
       body: chunkedHello(extension: "", trailers: ""),
     ),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   responseCase(
@@ -996,6 +1125,8 @@ let responseCases: List<ResponseCase> = [
       ],
       body: chunkedHello(extension: "", trailers: ""),
     ),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   responseCase(
@@ -1005,6 +1136,8 @@ let responseCases: List<ResponseCase> = [
       lines: ["HTTP/1.1 200 OK", "Content-Length: 5", "Content-Length: 7"],
       body: "hello",
     ),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   responseCase(
@@ -1014,12 +1147,16 @@ let responseCases: List<ResponseCase> = [
       lines: ["HTTP/1.1 200 OK", "Content-Length: 5", "Content-Length: 5"],
       body: "hello",
     ),
+    reading: ReadingFixedBody(reuse: Reusable),
+    events: [FixedBodyComplete],
     expected: Kept(status: 200, body: "hello"),
   ),
   responseCase(
     name: "signed Content-Length",
     heads: [head(status: Success2xx, headers: [SeenInvalidContentLength])],
     reply: wire(lines: ["HTTP/1.1 200 OK", "Content-Length: +5"], body: "hello"),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   responseCase(
@@ -1029,6 +1166,8 @@ let responseCases: List<ResponseCase> = [
       headers: [SeenTransferEncoding(coding: CodingOther)],
     )],
     reply: wire(lines: ["HTTP/1.1 200 OK", "Transfer-Encoding: gzip"], body: "hello"),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   responseCase(
@@ -1038,6 +1177,8 @@ let responseCases: List<ResponseCase> = [
       lines: ["HTTP/1.1 200 OK", "Transfer-Encoding: chunked", "Transfer-Encoding: chunked"],
       body: chunkedHello(extension: "", trailers: ""),
     ),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   responseCase(
@@ -1047,6 +1188,8 @@ let responseCases: List<ResponseCase> = [
       lines: ["HTTP/1.0 200 OK", "Transfer-Encoding: chunked"],
       body: chunkedHello(extension: "", trailers: ""),
     ),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   responseCase(
@@ -1056,12 +1199,16 @@ let responseCases: List<ResponseCase> = [
       lines: ["HTTP/1.0 200 OK", "Connection: keep-alive", "Content-Length: 5"],
       body: "hello",
     ),
+    reading: ReadingFixedBody(reuse: MustClose),
+    events: [FixedBodyComplete],
     expected: Closed(status: 200, body: "hello"),
   ),
   responseCase(
     name: "101 Switching Protocols",
     heads: [head(status: SwitchingProtocols101, headers: [SeenOtherHeader])],
     reply: wire(lines: ["HTTP/1.1 101 Switching Protocols", "Upgrade: h2c"], body: ""),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   responseCase(
@@ -1074,6 +1221,8 @@ let responseCases: List<ResponseCase> = [
     reply: wire(lines: ["HTTP/1.1 100 Continue"], body: "")
       + wire(lines: ["HTTP/1.1 103 Early Hints", "Link: </a.css>; rel=preload"], body: "")
       + wire(lines: ["HTTP/1.1 200 OK", "Content-Length: 5"], body: "hello"),
+    reading: ReadingFixedBody(reuse: Reusable),
+    events: [FixedBodyComplete],
     expected: Kept(status: 200, body: "hello"),
   ),
   responseCase(
@@ -1089,6 +1238,8 @@ let responseCases: List<ResponseCase> = [
         lines: ["HTTP/1.1 200 OK", "Connection: keep-alive", "Content-Length: 5"],
         body: "hello",
       ),
+    reading: ReadingFixedBody(reuse: MustClose),
+    events: [FixedBodyComplete],
     expected: Closed(status: 200, body: "hello"),
   ),
   responseCase(
@@ -1099,6 +1250,8 @@ let responseCases: List<ResponseCase> = [
     ],
     reply: wire(lines: ["HTTP/1.1 100 Continue", "Transfer-Encoding: chunked"], body: "")
       + wire(lines: ["HTTP/1.1 200 OK", "Content-Length: 5"], body: "hello"),
+    reading: ReadingFixedBody(reuse: MustClose),
+    events: [FixedBodyComplete],
     expected: Closed(status: 200, body: "hello"),
   ),
   responseCase(
@@ -1109,6 +1262,8 @@ let responseCases: List<ResponseCase> = [
     ],
     reply: wire(lines: ["HTTP/1.1 103 Early Hints", "Content-Length: 5"], body: "")
       + wire(lines: ["HTTP/1.1 200 OK", "Content-Length: 5"], body: "hello"),
+    reading: ReadingFixedBody(reuse: MustClose),
+    events: [FixedBodyComplete],
     expected: Closed(status: 200, body: "hello"),
   ),
   responseCase(
@@ -1121,6 +1276,8 @@ let responseCases: List<ResponseCase> = [
       lines: ["HTTP/1.1 100 Continue", "Content-Length: 5", "Transfer-Encoding: chunked"],
       body: "",
     ) + wire(lines: ["HTTP/1.1 200 OK", "Content-Length: 5"], body: "hello"),
+    reading: ExchangeFailed,
+    events: [],
     expected: Refused,
   ),
   ResponseCase(
@@ -1129,6 +1286,8 @@ let responseCases: List<ResponseCase> = [
     heads: [head(status: Success2xx, headers: [fixed])],
     reply: wire(lines: ["HTTP/1.1 200 OK", "Content-Length: 99999"], body: ""),
     end: ExpectClose,
+    reading: ExchangeDone(reuse: Reusable),
+    events: [],
     expected: Kept(status: 200, body: ""),
   ),
   ResponseCase(
@@ -1137,36 +1296,48 @@ let responseCases: List<ResponseCase> = [
     heads: [head(status: Success2xx, headers: [chunked])],
     reply: wire(lines: ["HTTP/1.1 200 OK", "Transfer-Encoding: chunked"], body: ""),
     end: ExpectClose,
+    reading: ExchangeDone(reuse: Reusable),
+    events: [],
     expected: Kept(status: 200, body: ""),
   ),
   responseCase(
     name: "204",
     heads: [head(status: NoContent204, headers: [])],
     reply: wire(lines: ["HTTP/1.1 204 No Content", "X-A: 1"], body: ""),
+    reading: ExchangeDone(reuse: Reusable),
+    events: [],
     expected: Kept(status: 204, body: ""),
   ),
   responseCase(
     name: "204 with a zero length",
     heads: [head(status: NoContent204, headers: [SeenValidContentLength(kind: LengthZero)])],
     reply: wire(lines: ["HTTP/1.1 204 No Content", "Content-Length: 0"], body: ""),
+    reading: ExchangeDone(reuse: Reusable),
+    events: [],
     expected: Kept(status: 204, body: ""),
   ),
   responseCase(
     name: "204 with a body",
     heads: [head(status: NoContent204, headers: [fixed])],
     reply: wire(lines: ["HTTP/1.1 204 No Content", "Content-Length: 5"], body: "hello"),
+    reading: ExchangeDone(reuse: MustClose),
+    events: [],
     expected: Closed(status: 204, body: ""),
   ),
   responseCase(
     name: "204 with a transfer coding",
     heads: [head(status: NoContent204, headers: [chunked])],
     reply: wire(lines: ["HTTP/1.1 204 No Content", "Transfer-Encoding: chunked"], body: ""),
+    reading: ExchangeDone(reuse: MustClose),
+    events: [],
     expected: Closed(status: 204, body: ""),
   ),
   responseCase(
     name: "304 with a length",
     heads: [head(status: NotModified304, headers: [fixed])],
     reply: wire(lines: ["HTTP/1.1 304 Not Modified", "Content-Length: 99999"], body: ""),
+    reading: ExchangeDone(reuse: Reusable),
+    events: [],
     expected: Kept(status: 304, body: ""),
   ),
   responseCase(
@@ -1178,6 +1349,8 @@ let responseCases: List<ResponseCase> = [
       ],
       body: "hello",
     ),
+    reading: ReadingFixedBody(reuse: MustClose),
+    events: [FixedBodyComplete],
     expected: Closed(status: 200, body: "hello"),
   ),
   responseCase(
@@ -1192,6 +1365,8 @@ let responseCases: List<ResponseCase> = [
       ],
       body: "hello",
     ),
+    reading: ReadingFixedBody(reuse: MustClose),
+    events: [FixedBodyComplete],
     expected: Closed(status: 200, body: "hello"),
   ),
   ResponseCase(
@@ -1200,6 +1375,8 @@ let responseCases: List<ResponseCase> = [
     heads: [head(status: Success2xx, headers: [keepAlive])],
     reply: wire(lines: ["HTTP/1.1 200 OK", "Connection: keep-alive"], body: "hello"),
     end: HangUp,
+    reading: ReadingToClose,
+    events: [TransportClosed],
     expected: Closed(status: 200, body: "hello"),
   ),
   responseCase(
@@ -1209,7 +1386,43 @@ let responseCases: List<ResponseCase> = [
       lines: ["HTTP/1.1 200 OK", "Transfer-Encoding: chunked"],
       body: chunkedHello(extension: ";name=\"value\"", trailers: "X-Sum: 1\u{D}\n"),
     ),
+    reading: ReadingChunkHeader(reuse: Reusable),
+    events: helloChunks,
     expected: Kept(status: 200, body: "hello"),
+  ),
+  truncatedCase(
+    name: "truncated fixed body",
+    headers: [fixed],
+    reply: wire(lines: ["HTTP/1.1 200 OK", "Content-Length: 5"], body: "hel"),
+    reading: ReadingFixedBody(reuse: Reusable),
+    events: [TransportClosed],
+  ),
+  truncatedCase(
+    name: "truncated chunk",
+    headers: [chunked],
+    reply: wire(lines: ["HTTP/1.1 200 OK", "Transfer-Encoding: chunked"], body: "5\u{D}\nhel"),
+    reading: ReadingChunkHeader(reuse: Reusable),
+    events: [PositiveChunkHeader, TransportClosed],
+  ),
+  truncatedCase(
+    name: "chunked body without a last chunk",
+    headers: [chunked],
+    reply: wire(
+      lines: ["HTTP/1.1 200 OK", "Transfer-Encoding: chunked"],
+      body: "5\u{D}\nhello\u{D}\n",
+    ),
+    reading: ReadingChunkHeader(reuse: Reusable),
+    events: [PositiveChunkHeader, ChunkDataComplete, TransportClosed],
+  ),
+  truncatedCase(
+    name: "truncated trailers",
+    headers: [chunked],
+    reply: wire(
+      lines: ["HTTP/1.1 200 OK", "Transfer-Encoding: chunked"],
+      body: "5\u{D}\nhello\u{D}\n0\u{D}\nX-Sum: 1\u{D}\n",
+    ),
+    reading: ReadingChunkHeader(reuse: Reusable),
+    events: [PositiveChunkHeader, ChunkDataComplete, ZeroChunkHeader, TransportClosed],
   ),
 ]
 
@@ -1237,22 +1450,31 @@ function modelPhase(
   }
 }
 
-/// The model must predict what the case expects of the wire.
+/// The model must read the body that the case says, and must end where the wire
+/// is expected to.
 function modelDisagreement(case: ResponseCase): List<String> {
-  let phase = modelPhase(
+  let reading = modelPhase(
     method: case.method,
     heads: case.heads,
     phase: AwaitingHead(reuse: Reusable),
   )
-  let agrees = match case.expected {
-    Refused => phase == ExchangeFailed,
-    Kept(_, _) => phase != ExchangeFailed && protocol.phaseReuse(phase: phase) == Reusable,
-    Closed(_, _) => phase != ExchangeFailed && protocol.phaseReuse(phase: phase) == MustClose,
+  let ending = protocol.runExchange(phase: reading, events: case.events)
+  let wanted = match case.expected {
+    Refused => ExchangeFailed,
+    Kept(_, _) => ExchangeDone(reuse: Reusable),
+    Closed(_, _) => ExchangeDone(reuse: MustClose),
   }
-  return if (agrees) {
+  return joined(
+    left: checkPhase(reached: reading, wanted: case.reading),
+    right: checkPhase(reached: ending, wanted: wanted),
+  )
+}
+
+function checkPhase(reached: ExchangePhase, wanted: ExchangePhase): List<String> {
+  return if (reached == wanted) {
     produce []
   } else {
-    produce ["the model reaches " + inspect(phase) + " instead of " + inspect(case.expected)]
+    produce ["the model reaches " + inspect(reached) + " instead of " + inspect(wanted)]
   }
 }
 
@@ -1344,6 +1566,29 @@ function lostRequestCase(
       [first, last] => joined(
         left: checkAnswer(answer: first, expected: Kept(status: 200, body: "ok")),
         right: checkAnswer(answer: last, expected: expected),
+      ),
+      _ => ["the pool lost an answer"],
+    },
+  )
+  return report.faults
+}
+
+/// A GET on a reused connection whose answer starts and then breaks off. The
+/// server has begun to answer, so the request must not be sent again.
+function partialAnswerCase(partial: String): List<String> {
+  let report = withServer(
+    security: PlainWire,
+    script: [ScriptedConnection(
+      replies: [Reply(text: okReply), Reply(text: partial)],
+      end: HangUp,
+    )],
+    talk: (port: Int) => match pooledAnswers(port: port, requests: [
+      PoolRequest(method: PooledGet, body: ""),
+      PoolRequest(method: PooledGet, body: ""),
+    ]) {
+      [first, second] => joined(
+        left: checkAnswer(answer: first, expected: Kept(status: 200, body: "ok")),
+        right: checkAnswer(answer: second, expected: Refused),
       ),
       _ => ["the pool lost an answer"],
     },
@@ -1448,6 +1693,7 @@ function redirectCase(
         line: method.name + " /start HTTP/1.1",
         body: method.body,
         credentials: true,
+        contentHeaders: true,
       ),
       right: match protocol.decideRedirect(
         method: method.model,
@@ -1467,6 +1713,10 @@ function redirectCase(
             KeepCredentials => true,
             StripCredentials => false,
           },
+          contentHeaders: match body {
+            KeepBody => true,
+            DropBody => false,
+          },
         ),
         DoNotRedirect => ["the model does not follow this redirect"],
         RedirectRejected => ["the model refuses this redirect"],
@@ -1482,6 +1732,7 @@ function checkRequest(
   line: String,
   body: String,
   credentials: Bool,
+  contentHeaders: Bool,
 ): List<String> {
   let sentBody = match string.indexOf(of: request, needle: "\u{D}\n\u{D}\n", from: 0) {
     None => "",
@@ -1495,13 +1746,17 @@ function checkRequest(
     && sentBody == body
     && string.contains(of: request, substring: "Authorization: Bearer secret") == credentials
     && string.contains(of: request, substring: "Cookie: session=1") == credentials
+    && string.contains(of: request, substring: "Content-Type: text/plain") == contentHeaders
+    && string.contains(of: request, substring: "content-language: en") == contentHeaders
+    && string.contains(of: request, substring: "Digest: sha-256") == contentHeaders
     && string.contains(of: request, substring: "X-Trace: kept")
     && string.contains(of: request, substring: "\nContent-Length: ") == (body != "")
   return if (matches) {
     produce []
   } else {
-    produce ["expected " + line + " with body " + inspect(body) + " and credentials "
-      + inspect(credentials) + ", got " + inspect(request)]
+    produce ["expected " + line + " with body " + inspect(body) + ", credentials "
+      + inspect(credentials) + " and content headers " + inspect(contentHeaders) + ", got "
+      + inspect(request)]
   }
 }
 
@@ -1606,6 +1861,122 @@ function streamedCase(config: ServerConfig): List<String> {
   return report.faults
 }
 
+// ── CONNECT proxy cases ────────────────────────────────────────────────────
+
+type ProxyCase = ProxyCase(
+  name: String,
+  heads: List<ModelHead>,
+  reply: String,
+  expected: ProxyExpected,
+)
+
+type ProxyExpected =
+  | TunnelOpens
+  /// The client's error must contain `reason`, not the status of a later head.
+  | HeadRefusedFor(reason: String)
+
+let rejectedByProxy: String = "HTTP/1.1 407 Proxy Authentication Required\u{D}\nContent-Length: 0\u{D}\n\u{D}\n"
+
+let proxyCases: List<ProxyCase> = [
+  ProxyCase(
+    name: "101",
+    heads: [head(status: SwitchingProtocols101, headers: [])],
+    reply: wire(lines: ["HTTP/1.1 101 Switching Protocols"], body: "") + rejectedByProxy,
+    expected: HeadRefusedFor(reason: "invalid response head (reason 5)"),
+  ),
+  ProxyCase(
+    name: "103 with both framings",
+    heads: [head(status: OtherInterim1xx, headers: [fixed, chunked])],
+    reply: wire(
+      lines: ["HTTP/1.1 103 Early Hints", "Content-Length: 5", "Transfer-Encoding: chunked"],
+      body: "",
+    ) + rejectedByProxy,
+    expected: HeadRefusedFor(reason: "invalid response head (reason 6)"),
+  ),
+  ProxyCase(
+    name: "HTTP/1.0 103 with Transfer-Encoding",
+    heads: [ModelHead(version: Http10, status: OtherInterim1xx, headers: [chunked])],
+    reply: wire(
+      lines: ["HTTP/1.0 103 Early Hints", "Transfer-Encoding: chunked"],
+      body: "",
+    ) + rejectedByProxy,
+    expected: HeadRefusedFor(reason: "unsupported Transfer-Encoding"),
+  ),
+  ProxyCase(
+    name: "103 and 200 with ignored framing",
+    // A caller reports the framing fields of a successful CONNECT as others.
+    heads: [
+      head(status: OtherInterim1xx, headers: []),
+      head(status: Success2xx, headers: [SeenOtherHeader, SeenOtherHeader]),
+    ],
+    reply: wire(lines: ["HTTP/1.1 103 Early Hints"], body: "") + wire(
+      lines: ["HTTP/1.1 200 OK", "Content-Length: 5", "Transfer-Encoding: chunked"],
+      body: "",
+    ),
+    expected: TunnelOpens,
+  ),
+  ProxyCase(
+    name: "204",
+    heads: [head(status: NoContent204, headers: [])],
+    reply: wire(lines: ["HTTP/1.1 204 No Content"], body: ""),
+    expected: TunnelOpens,
+  ),
+]
+
+function proxyCase(case: ProxyCase, config: ServerConfig): List<String> {
+  let security = match case.expected {
+    TunnelOpens => TunnelWire(reply: case.reply, config: config),
+    HeadRefusedFor(_) => PlainWire,
+  }
+  let script = match case.expected {
+    TunnelOpens => ScriptedConnection(replies: [Reply(text: okReply)], end: Drain),
+    HeadRefusedFor(_) => ScriptedConnection(replies: [Reply(text: case.reply)], end: ExpectClose),
+  }
+  let report = withServer(security: security, script: [script], talk: (port: Int) => {
+    let base = "127.0.0.1:" + int.toString(of: port)
+    let request = need(value: client.requestViaConnectProxy(
+      method: HttpGet,
+      url: "https://" + base + "/start",
+      headers: [],
+      body: bytes.empty,
+      timeoutMilliseconds: waitMilliseconds,
+      maximumResponseBytes: 65536,
+      maximumRedirects: 0,
+      proxy: need(value: client.connectProxy(url: "http://" + base, headers: [])),
+    ))
+    let answer = secureAnswer(request: request)
+    produce match case.expected {
+      TunnelOpens => checkAnswer(answer: answer, expected: Closed(status: 200, body: "ok")),
+      HeadRefusedFor(reason) => checkFailure(answer: answer, reason: reason),
+    }
+  })
+  let reached = modelPhase(
+    method: MethodConnect,
+    heads: case.heads,
+    phase: AwaitingHead(reuse: Reusable),
+  )
+  return joined(
+    left: report.faults,
+    right: checkPhase(reached: reached, wanted: match case.expected {
+      // A tunnel is never an idle connection.
+      TunnelOpens => ExchangeDone(reuse: MustClose),
+      HeadRefusedFor(_) => ExchangeFailed,
+    }),
+  )
+}
+
+function checkFailure(answer: Answer, reason: String): List<String> {
+  let matches = match answer {
+    Answered(_, _, _) => false,
+    Failed(message) => string.contains(of: message, substring: reason),
+  }
+  return if (matches) {
+    produce []
+  } else {
+    produce ["expected a failure for " + inspect(reason) + ", got " + inspect(answer)]
+  }
+}
+
 // ── The run ────────────────────────────────────────────────────────────────
 
 /// Print one case and return how many of them failed.
@@ -1645,6 +2016,15 @@ function runPooledCases(): Int {
       body: "payload",
       second: [],
       expected: Refused,
+    )),
+    outcome(name: "pooled: a GET is not sent again after part of a head", problems: partialAnswerCase(
+      partial: "HTTP/1.1 200 OK\u{D}\nContent-",
+    )),
+    outcome(name: "pooled: a GET is not sent again after an interim head", problems: partialAnswerCase(
+      partial: "HTTP/1.1 100 Continue\u{D}\n\u{D}\n",
+    )),
+    outcome(name: "pooled: a GET is not sent again after part of a body", problems: partialAnswerCase(
+      partial: "HTTP/1.1 200 OK\u{D}\nContent-Length: 5\u{D}\n\u{D}\nhel",
     )),
     outcome(name: "pooled: stray bytes after a fixed length", problems: strayBytesCase(
       reply: okReply,
@@ -1707,9 +2087,18 @@ function runSecureCases(config: ServerConfig): Int {
       },
     ),
   )
+  let proxied = list.fold(
+    over: proxyCases,
+    from: 0,
+    with: (failed: Int, case: ProxyCase) => add(
+      left: failed,
+      right: outcome(name: "proxy: " + case.name, problems: proxyCase(case: case, config: config)),
+    ),
+  )
   return total(counts: [
     responses,
     redirects,
+    proxied,
     outcome(name: "secure: large request body", problems: largeBodyCase(config: config)),
     outcome(
       name: "secure: 307 during the request body",

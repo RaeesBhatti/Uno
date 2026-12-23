@@ -14,6 +14,7 @@ import {
   type TransferCoding,
   type HeaderEvent,
   type RejectReason,
+  type DeclaredFraming,
   type PoolReuse,
   type HeaderFold,
   type BodyFraming,
@@ -62,7 +63,6 @@ import {
   NoDeclaredFraming,
   DeclaredLength,
   DeclaredChunked,
-  Reusable,
   MustClose,
   HeadersOk,
   HeadersRejected,
@@ -452,6 +452,22 @@ proof laws.switchingProtocolsRefused(
   }
 }
 
+proof laws.http10TransferEncodingReason(
+  method: HttpMethod,
+  status: StatusClass,
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.switchingProtocolsReason(
+  method: HttpMethod,
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
 // ── RFC 9112 section 6.3: responses without a body ────────────────────────────
 
 proof laws.headResponseHasNoBody(
@@ -477,15 +493,94 @@ proof laws.noContentHasNoBody(
   version: HttpVersion,
   state: HeaderFold,
 ) {
-  match state {
-    HeadersRejected(_) => by definition,
-    HeadersOk(framing, reuse) => match version {
-      Http10 => match framing {
-        NoDeclaredFraming => by definition,
-        DeclaredLength(kind) => by definition,
-        DeclaredChunked => by definition,
+  match method {
+    MethodGet => match state {
+      HeadersRejected(_) => by definition,
+      HeadersOk(framing, reuse) => match version {
+        Http10 => match framing {
+          NoDeclaredFraming => by definition,
+          DeclaredLength(kind) => by definition,
+          DeclaredChunked => by definition,
+        },
+        Http11 => by definition,
       },
-      Http11 => by definition,
+    },
+    MethodHead => match state {
+      HeadersRejected(_) => by definition,
+      HeadersOk(framing, reuse) => match version {
+        Http10 => match framing {
+          NoDeclaredFraming => by definition,
+          DeclaredLength(kind) => by definition,
+          DeclaredChunked => by definition,
+        },
+        Http11 => by definition,
+      },
+    },
+    MethodPost => match state {
+      HeadersRejected(_) => by definition,
+      HeadersOk(framing, reuse) => match version {
+        Http10 => match framing {
+          NoDeclaredFraming => by definition,
+          DeclaredLength(kind) => by definition,
+          DeclaredChunked => by definition,
+        },
+        Http11 => by definition,
+      },
+    },
+    MethodPut => match state {
+      HeadersRejected(_) => by definition,
+      HeadersOk(framing, reuse) => match version {
+        Http10 => match framing {
+          NoDeclaredFraming => by definition,
+          DeclaredLength(kind) => by definition,
+          DeclaredChunked => by definition,
+        },
+        Http11 => by definition,
+      },
+    },
+    MethodPatch => match state {
+      HeadersRejected(_) => by definition,
+      HeadersOk(framing, reuse) => match version {
+        Http10 => match framing {
+          NoDeclaredFraming => by definition,
+          DeclaredLength(kind) => by definition,
+          DeclaredChunked => by definition,
+        },
+        Http11 => by definition,
+      },
+    },
+    MethodDelete => match state {
+      HeadersRejected(_) => by definition,
+      HeadersOk(framing, reuse) => match version {
+        Http10 => match framing {
+          NoDeclaredFraming => by definition,
+          DeclaredLength(kind) => by definition,
+          DeclaredChunked => by definition,
+        },
+        Http11 => by definition,
+      },
+    },
+    MethodOptions => match state {
+      HeadersRejected(_) => by definition,
+      HeadersOk(framing, reuse) => match version {
+        Http10 => match framing {
+          NoDeclaredFraming => by definition,
+          DeclaredLength(kind) => by definition,
+          DeclaredChunked => by definition,
+        },
+        Http11 => by definition,
+      },
+    },
+    MethodConnect => match state {
+      HeadersRejected(_) => by definition,
+      HeadersOk(framing, reuse) => match version {
+        Http10 => match framing {
+          NoDeclaredFraming => by definition,
+          DeclaredLength(kind) => by definition,
+          DeclaredChunked => by definition,
+        },
+        Http11 => by definition,
+      },
     },
   }
 }
@@ -525,6 +620,54 @@ proof laws.openedTunnelHasNoBody(
   }
 }
 
+proof laws.successOpensTunnel(
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.noContentOpensTunnel(
+  framing: DeclaredFraming,
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.openedTunnelNeverReused(
+  version: HttpVersion,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersRejected(_) => by definition,
+    HeadersOk(framing, reuse) => match version {
+      Http10 => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => by definition,
+        DeclaredChunked => by definition,
+      },
+      Http11 => by definition,
+    },
+  }
+}
+
+proof laws.openedNoContentTunnelNeverReused(
+  version: HttpVersion,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersRejected(_) => by definition,
+    HeadersOk(framing, reuse) => match version {
+      Http10 => match framing {
+        NoDeclaredFraming => by definition,
+        DeclaredLength(kind) => by definition,
+        DeclaredChunked => by definition,
+      },
+      Http11 => by definition,
+    },
+  }
+}
+
 proof laws.headResponseKeepsConnection(
   kind: LengthKind,
 ) {
@@ -538,7 +681,43 @@ proof laws.notModifiedKeepsConnection(
 }
 
 proof laws.noContentKeepsConnection(
-  method: HttpMethod,
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.noContentAfterHeadKeepsConnection(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.noContentAfterPostKeepsConnection(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.noContentAfterPutKeepsConnection(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.noContentAfterPatchKeepsConnection(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.noContentAfterDeleteKeepsConnection(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.noContentAfterOptionsKeepsConnection(
+  reuse: PoolReuse,
 ) {
   by definition
 }
@@ -547,6 +726,190 @@ proof laws.interimKeepsConnection(
   method: HttpMethod,
 ) {
   by definition
+}
+
+proof laws.otherInterimKeepsConnection(
+  method: HttpMethod,
+) {
+  by definition
+}
+
+proof laws.emptyInterimKeepsConnection(
+  method: HttpMethod,
+) {
+  by definition
+}
+
+// ── RFC 9112 section 6.3: responses with a body ───────────────────────────────
+
+proof laws.contentLengthDelimitsBody(
+  kind: LengthKind,
+) {
+  by definition
+}
+
+proof laws.chunkedCodingDelimitsBody(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.undeclaredBodyEndsWithConnection(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.errorLengthDelimitsBody(
+  kind: LengthKind,
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.errorChunkedDelimitsBody(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.errorUndeclaredBodyEndsWithConnection(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.refusedTunnelHasBody(
+  kind: LengthKind,
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.http10LengthDelimitsBody(
+  kind: LengthKind,
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.repeatedLengthDelimitsBody(
+  kind: LengthKind,
+) {
+  match kind {
+    LengthZero => by definition,
+    LengthPositive => by definition,
+  }
+}
+
+proof laws.ordinaryHeaderChangesNothing(
+  headers: List<HeaderEvent>,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersOk(framing, reuse) => by definition,
+    HeadersRejected(reason) => by definition,
+  }
+}
+
+proof laws.keepAliveChangesNothing(
+  headers: List<HeaderEvent>,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersOk(framing, reuse) => by definition,
+    HeadersRejected(reason) => by definition,
+  }
+}
+
+proof laws.postResolvesLikeGet(
+  version: HttpVersion,
+  status: StatusClass,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersRejected(_) => by definition,
+    HeadersOk(framing, reuse) => match version {
+      Http10 => match framing {
+        NoDeclaredFraming => by lemmas.postResolvesLikeGet11(status: status, framing: NoDeclaredFraming, reuse: MustClose),
+        DeclaredLength(kind) => by lemmas.postResolvesLikeGet11(status: status, framing: DeclaredLength(kind: kind), reuse: MustClose),
+        DeclaredChunked => by definition,
+      },
+      Http11 => by lemmas.postResolvesLikeGet11(status: status, framing: framing, reuse: reuse),
+    },
+  }
+}
+
+proof laws.putResolvesLikeGet(
+  version: HttpVersion,
+  status: StatusClass,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersRejected(_) => by definition,
+    HeadersOk(framing, reuse) => match version {
+      Http10 => match framing {
+        NoDeclaredFraming => by lemmas.putResolvesLikeGet11(status: status, framing: NoDeclaredFraming, reuse: MustClose),
+        DeclaredLength(kind) => by lemmas.putResolvesLikeGet11(status: status, framing: DeclaredLength(kind: kind), reuse: MustClose),
+        DeclaredChunked => by definition,
+      },
+      Http11 => by lemmas.putResolvesLikeGet11(status: status, framing: framing, reuse: reuse),
+    },
+  }
+}
+
+proof laws.patchResolvesLikeGet(
+  version: HttpVersion,
+  status: StatusClass,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersRejected(_) => by definition,
+    HeadersOk(framing, reuse) => match version {
+      Http10 => match framing {
+        NoDeclaredFraming => by lemmas.patchResolvesLikeGet11(status: status, framing: NoDeclaredFraming, reuse: MustClose),
+        DeclaredLength(kind) => by lemmas.patchResolvesLikeGet11(status: status, framing: DeclaredLength(kind: kind), reuse: MustClose),
+        DeclaredChunked => by definition,
+      },
+      Http11 => by lemmas.patchResolvesLikeGet11(status: status, framing: framing, reuse: reuse),
+    },
+  }
+}
+
+proof laws.deleteResolvesLikeGet(
+  version: HttpVersion,
+  status: StatusClass,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersRejected(_) => by definition,
+    HeadersOk(framing, reuse) => match version {
+      Http10 => match framing {
+        NoDeclaredFraming => by lemmas.deleteResolvesLikeGet11(status: status, framing: NoDeclaredFraming, reuse: MustClose),
+        DeclaredLength(kind) => by lemmas.deleteResolvesLikeGet11(status: status, framing: DeclaredLength(kind: kind), reuse: MustClose),
+        DeclaredChunked => by definition,
+      },
+      Http11 => by lemmas.deleteResolvesLikeGet11(status: status, framing: framing, reuse: reuse),
+    },
+  }
+}
+
+proof laws.optionsResolvesLikeGet(
+  version: HttpVersion,
+  status: StatusClass,
+  state: HeaderFold,
+) {
+  match state {
+    HeadersRejected(_) => by definition,
+    HeadersOk(framing, reuse) => match version {
+      Http10 => match framing {
+        NoDeclaredFraming => by lemmas.optionsResolvesLikeGet11(status: status, framing: NoDeclaredFraming, reuse: MustClose),
+        DeclaredLength(kind) => by lemmas.optionsResolvesLikeGet11(status: status, framing: DeclaredLength(kind: kind), reuse: MustClose),
+        DeclaredChunked => by definition,
+      },
+      Http11 => by lemmas.optionsResolvesLikeGet11(status: status, framing: framing, reuse: reuse),
+    },
+  }
 }
 
 // ── RFC 9112 section 9: when a connection must close ──────────────────────────
@@ -693,29 +1056,40 @@ proof laws.noContentDeclaringCodingNeverReused(
   coding: TransferCoding,
   after: List<HeaderEvent>,
 ) {
-  calc {
-    protocol.headReuse(outcome: protocol.resolveFromState(
+  match earlier {
+    HeadersRejected(reason) => by lemmas.rejectionCloses(
       method: method,
       version: version,
       status: NoContent204,
-      state: protocol.foldHeaders(
-        headers: list.prepend(item: SeenTransferEncoding(coding: coding), onto: after),
-        state: earlier,
-      ),
-    ))
-    == protocol.headReuse(outcome: protocol.resolveFromState(
+      headers: after,
+      reason: reason,
+    ),
+    HeadersOk(framing, reuse) => match coding {
+      CodingOther => by lemmas.rejectionCloses(
       method: method,
       version: version,
-      status: Interim100,
-      state: protocol.foldHeaders(
-        headers: list.prepend(item: SeenTransferEncoding(coding: coding), onto: after),
-        state: earlier,
-      ),
-    )) by lemmas.noContentReuseMatches100(method: method, version: version, state: protocol.foldHeaders(
-        headers: list.prepend(item: SeenTransferEncoding(coding: coding), onto: after),
-        state: earlier,
-      ))
-    == MustClose by laws.interimDeclaringCodingNeverReused(method: method, version: version, earlier: earlier, coding: coding, after: after)
+      status: NoContent204,
+      headers: after,
+      reason: UnsupportedTransferCoding,
+    ),
+      CodingChunked => match framing {
+        NoDeclaredFraming => by lemmas.noContentCodingCloses(method: method, version: version, headers: after, reuse: reuse),
+        DeclaredLength(_) => by lemmas.rejectionCloses(
+      method: method,
+      version: version,
+      status: NoContent204,
+      headers: after,
+      reason: ConflictingFraming,
+    ),
+        DeclaredChunked => by lemmas.rejectionCloses(
+      method: method,
+      version: version,
+      status: NoContent204,
+      headers: after,
+      reason: RepeatedTransferCoding,
+    ),
+      },
+    },
   }
 }
 
@@ -794,29 +1168,34 @@ proof laws.noContentDeclaringLengthNeverReused(
   earlier: HeaderFold,
   after: List<HeaderEvent>,
 ) {
-  calc {
-    protocol.headReuse(outcome: protocol.resolveFromState(
+  match earlier {
+    HeadersRejected(reason) => by lemmas.rejectionCloses(
       method: method,
       version: version,
       status: NoContent204,
-      state: protocol.foldHeaders(
-        headers: list.prepend(item: SeenValidContentLength(kind: LengthPositive), onto: after),
-        state: earlier,
-      ),
-    ))
-    == protocol.headReuse(outcome: protocol.resolveFromState(
+      headers: after,
+      reason: reason,
+    ),
+    HeadersOk(framing, reuse) => match framing {
+      NoDeclaredFraming => by lemmas.noContentLengthCloses(method: method, version: version, headers: after, reuse: reuse),
+      DeclaredLength(kind) => match kind {
+        LengthZero => by lemmas.rejectionCloses(
       method: method,
       version: version,
-      status: Interim100,
-      state: protocol.foldHeaders(
-        headers: list.prepend(item: SeenValidContentLength(kind: LengthPositive), onto: after),
-        state: earlier,
-      ),
-    )) by lemmas.noContentReuseMatches100(method: method, version: version, state: protocol.foldHeaders(
-        headers: list.prepend(item: SeenValidContentLength(kind: LengthPositive), onto: after),
-        state: earlier,
-      ))
-    == MustClose by laws.interimDeclaringLengthNeverReused(method: method, version: version, earlier: earlier, after: after)
+      status: NoContent204,
+      headers: after,
+      reason: ConflictingContentLength,
+    ),
+        LengthPositive => by lemmas.noContentLengthCloses(method: method, version: version, headers: after, reuse: reuse),
+      },
+      DeclaredChunked => by lemmas.rejectionCloses(
+      method: method,
+      version: version,
+      status: NoContent204,
+      headers: after,
+      reason: ConflictingFraming,
+    ),
+    },
   }
 }
 
@@ -892,6 +1271,24 @@ proof laws.closingHeadNeverReused(
     },
     CloseDelimited => by definition,
   }
+}
+
+proof laws.emptyResponseKeepsConnection(
+  headReuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.fixedResponseKeepsConnection(
+  headReuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.chunkedResponseKeepsConnection(
+  headReuse: PoolReuse,
+) {
+  by definition
 }
 
 // ── RFC 9110 section 9.2.2: repeating a request ───────────────────────────────
@@ -978,6 +1375,18 @@ proof laws.exhaustedBudgetNeverRetries(
   }
 }
 
+proof laws.getIsRetried() {
+  by definition
+}
+
+proof laws.headIsRetried() {
+  by definition
+}
+
+proof laws.optionsIsRetried() {
+  by definition
+}
+
 // ── RFC 9110 section 15.4: redirects ──────────────────────────────────────────
 
 proof laws.crossOriginRedirectWithholdsCredentials(
@@ -1008,16 +1417,7 @@ proof laws.crossOriginRedirectWithholdsCredentials(
       Success2xx => by definition,
       NoContent204 => by definition,
       NotModified304 => by definition,
-      Redirect300 => match method {
-        MethodGet => by definition,
-        MethodHead => by definition,
-        MethodPost => by definition,
-        MethodPut => by definition,
-        MethodPatch => by definition,
-        MethodDelete => by definition,
-        MethodOptions => by definition,
-        MethodConnect => by definition,
-      },
+      Redirect300 => by definition,
       Redirect301 => match method {
         MethodGet => by definition,
         MethodHead => by definition,
@@ -1053,6 +1453,14 @@ proof laws.crossOriginRedirectWithholdsCredentials(
       OtherFinal => by definition,
     },
   }
+}
+
+proof laws.sameOriginKeepsCredentials() {
+  by definition
+}
+
+proof laws.crossOriginStripsCredentials() {
+  by definition
 }
 
 proof laws.seeOtherGet(
@@ -1117,6 +1525,13 @@ proof laws.permanentRedirectRepeatsRequest(
   by definition
 }
 
+proof laws.multipleChoicesRepeatsRequest(
+  method: HttpMethod,
+  origin: OriginMatch,
+) {
+  by definition
+}
+
 proof laws.movedPermanentlyRewritesPost(
   origin: OriginMatch,
 ) {
@@ -1125,6 +1540,85 @@ proof laws.movedPermanentlyRewritesPost(
 
 proof laws.foundRewritesPost(
   origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.movedPermanentlyRepeatsGet(
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.movedPermanentlyRepeatsHead(
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.movedPermanentlyRepeatsPut(
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.movedPermanentlyRepeatsPatch(
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.movedPermanentlyRepeatsDelete(
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.movedPermanentlyRepeatsOptions(
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.foundRepeatsPut(
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.redirectLimitRefusesMoved(
+  method: HttpMethod,
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.redirectLimitRefusesSeeOther(
+  method: HttpMethod,
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.redirectLimitRefusesRepeat(
+  method: HttpMethod,
+  origin: OriginMatch,
+) {
+  by definition
+}
+
+proof laws.notModifiedIsNoRedirect(
+  method: HttpMethod,
+  origin: OriginMatch,
+  budget: RedirectBudget,
+) {
+  by definition
+}
+
+proof laws.otherFinalIsNoRedirect(
+  method: HttpMethod,
+  origin: OriginMatch,
+  budget: RedirectBudget,
 ) {
   by definition
 }
@@ -1186,6 +1680,52 @@ proof laws.chunkedResponseCompletes(
   by lemmas.chunksAreRead(reuse: reuse, chunks: chunks, events: [ZeroChunkHeader, TrailersComplete])
 }
 
+proof laws.fixedLengthExchangeCompletes(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.chunkedExchangeCompletes(
+  reuse: PoolReuse,
+  chunks: List<Int>,
+) {
+  by lemmas.chunksAreRead(reuse: reuse, chunks: chunks, events: [ZeroChunkHeader, TrailersComplete])
+}
+
+proof laws.emptyExchangeCompletes(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.closeDelimitedExchangeCompletes(
+  reuse: PoolReuse,
+  headReuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.finishedUploadAwaitsHead(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.interimWhileSendingKeepsSending(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.refusedHeadFails(
+  reuse: PoolReuse,
+  reason: RejectReason,
+  events: List<ExchangeEvent>,
+) {
+  by lemmas.failureStands(events: events)
+}
+
 proof laws.truncatedFixedBodyFails(
   reuse: PoolReuse,
   events: List<ExchangeEvent>,
@@ -1219,4 +1759,54 @@ proof laws.bytesAfterResponseNeverReused(
   events: List<ExchangeEvent>,
 ) {
   by lemmas.closingExchangeCloses(phase: ExchangeDone(reuse: MustClose), events: events)
+}
+
+proof laws.completeExchangeKeepsConnection(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.stoppedWhileSendingBodyNeverReused(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.stoppedWhileAwaitingHeadNeverReused(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.stoppedWhileReadingFixedBodyNeverReused(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.stoppedWhileReadingChunkHeaderNeverReused(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.stoppedWhileReadingChunkDataNeverReused(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.stoppedWhileReadingTrailersNeverReused(
+  reuse: PoolReuse,
+) {
+  by definition
+}
+
+proof laws.stoppedWhileReadingToCloseNeverReused() {
+  by definition
+}
+
+proof laws.failedExchangeNeverReused() {
+  by definition
 }

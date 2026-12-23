@@ -372,6 +372,8 @@ extern "<netdb.h>" for posix {
     get "lit_content_encoding" as litContentEncoding(of: TaskView): CharView
     get "lit_authorization" as litAuthorization(of: TaskView): CharView
     get "lit_cookie" as litCookie(of: TaskView): CharView
+    get "lit_digest" as litDigest(of: TaskView): CharView
+    get "lit_last_modified" as litLastModified(of: TaskView): CharView
     get "lit_proxy_authorization" as litProxyAuthorization(of: TaskView): CharView
     get "lit_chunked" as litChunked(of: TaskView): CharView
     get "lit_gzip" as litGzip(of: TaskView): CharView
@@ -649,6 +651,8 @@ extern "<netdb.h>" for posix {
       "lit_content_encoding": CharView,
       "lit_authorization": CharView,
       "lit_cookie": CharView,
+      "lit_digest": CharView,
+      "lit_last_modified": CharView,
       "lit_proxy_authorization": CharView,
       "lit_chunked": CharView,
       "lit_gzip": CharView,
@@ -773,6 +777,8 @@ extern "<netdb.h>" for posix {
     set "lit_content_encoding" as initLitContentEncoding(of: *TaskStorage, to: CharView): void
     set "lit_authorization" as initLitAuthorization(of: *TaskStorage, to: CharView): void
     set "lit_cookie" as initLitCookie(of: *TaskStorage, to: CharView): void
+    set "lit_digest" as initLitDigest(of: *TaskStorage, to: CharView): void
+    set "lit_last_modified" as initLitLastModified(of: *TaskStorage, to: CharView): void
     set "lit_proxy_authorization" as initLitProxyAuthorization(of: *TaskStorage, to: CharView): void
     set "lit_chunked" as initLitChunked(of: *TaskStorage, to: CharView): void
     set "lit_gzip" as initLitGzip(of: *TaskStorage, to: CharView): void
@@ -3125,9 +3131,10 @@ function interpretHeader(
   offset: Int,
   collect: Bool,
 ): CInt {
-  if (!collect) {
-    // A CONNECT response's fields describe the proxy hop only; origin
-    // framing and content-coding rules do not apply (RFC 9110 9.3.6).
+  let status = responseStatus(of: task).value
+  if (!collect && status >= 200 && status < 300) {
+    // The framing fields of a successful CONNECT response are ignored
+    // (RFC 9110 section 9.3.6).
     return CInt(value: 1)
   }
   let value = at(view: line, index: valueStart)
@@ -3152,6 +3159,10 @@ function interpretHeader(
     }
     setFramingSeen(of: task, to: CInt(value: 1))
     setResponseChunked(of: task, to: CInt(value: 1))
+    return CInt(value: 1)
+  }
+  if (!collect) {
+    // The other fields of a CONNECT response describe the proxy hop only.
     return CInt(value: 1)
   }
   if (sameCaseless(text: line, length: nameLength, literal: litLocation(of: task)) == 1) {
@@ -3214,9 +3225,30 @@ function credentialHeader(task: TaskView, line: CharView, length: Int): Int {
     || sameCaseless(text: line, length: colon, literal: litProxyAuthorization(of: task)) == 1))
 }
 
+/// A field that describes the request body: every `Content-*` field, and the
+/// others that RFC 9110 section 15.4 names.
+function contentHeader(task: TaskView, line: CharView, length: Int): Int {
+  let colon = indexOf(task: task, view: line, from: 0, to: length, code: 58)
+  return asInt(value: (colon > 8 && hostCompareCase(
+    left: line,
+    // Its first 8 characters are `content-`.
+    right: litContentLength(of: task),
+    length: HostSize(value: 8),
+  ).value == 0)
+    || sameCaseless(text: line, length: colon, literal: litDigest(of: task)) == 1
+    || sameCaseless(text: line, length: colon, literal: litLastModified(of: task)) == 1)
+}
+
 /// Appends the LF-separated caller header block as CRLF lines. Credentials
-/// are withheld once a redirect has left the original origin.
-function appendHeaderLines(task: TaskView, block: CharView, offset: Int, strip: Bool): CInt {
+/// are withheld once a redirect has left the original origin, and fields about
+/// the body once a redirect has dropped it.
+function appendHeaderLines(
+  task: TaskView,
+  block: CharView,
+  offset: Int,
+  stripCredentials: Bool,
+  stripContent: Bool,
+): CInt {
   if (charAt(view: block, index: offset) == 0) {
     return CInt(value: 1)
   }
@@ -3230,7 +3262,8 @@ function appendHeaderLines(task: TaskView, block: CharView, offset: Int, strip: 
     // Every caller line must be `name: value` with a whitespace-free name.
     return fail(task: task, code: requestHeadError(), detail: 1)
   }
-  if (!(strip && credentialHeader(task: task, line: line, length: length) == 1)) {
+  if (!(stripCredentials && credentialHeader(task: task, line: line, length: length) == 1)
+    && !(stripContent && contentHeader(task: task, line: line, length: length) == 1)) {
     if (append(task: task, scratchBuffer: false, source: line, length: length).value == 0
       || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0) {
       return CInt(value: 0)
@@ -3239,7 +3272,10 @@ function appendHeaderLines(task: TaskView, block: CharView, offset: Int, strip: 
   if (failed(task: task) == 1) {
     return CInt(value: 0)
   }
-  return appendHeaderLines(task: task, block: block, offset: next, strip: strip)
+  return appendHeaderLines(
+    task: task, block: block, offset: next,
+    stripCredentials: stripCredentials, stripContent: stripContent,
+  )
 }
 
 function bodyMethod(task: TaskView): Int {
@@ -3295,7 +3331,9 @@ function composeRequest(task: TaskView): CInt {
     return CInt(value: 0)
   }
   if (appendHeaderLines(
-    task: task, block: headerBlock(of: task), offset: 0, strip: stripCredentials(of: task).value != 0,
+    task: task, block: headerBlock(of: task), offset: 0,
+    stripCredentials: stripCredentials(of: task).value != 0,
+    stripContent: sendBody(of: task).value == 0,
   ).value == 0 || appendFraming(task: task).value == 0) {
     return CInt(value: 0)
   }
@@ -3443,6 +3481,9 @@ function readProxyHead(task: TaskView): CInt {
   }
   let status = responseStatus(of: task).value
   if (status >= 100 && status < 200) {
+    if (status == 101) {
+      return fail(task: task, code: invalidHeadError(), detail: 5)
+    }
     return readProxyHead(task: task)
   }
   return CInt(value: 1)
@@ -3470,7 +3511,10 @@ function openTunnel(task: TaskView): CInt {
     || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0)) {
     return CInt(value: 0)
   }
-  if (appendHeaderLines(task: task, block: proxyHeaderBlock(of: task), offset: 0, strip: false).value == 0
+  if (appendHeaderLines(
+    task: task, block: proxyHeaderBlock(of: task), offset: 0,
+    stripCredentials: false, stripContent: false,
+  ).value == 0
     || appendText(task: task, scratchBuffer: false, text: litCrlf(of: task)).value == 0
     || transportWrite(task: task, source: request(of: task), length: requestLength(of: task).value).value == 0
     || startHeadBudget(task: task).value == 0
@@ -3638,14 +3682,14 @@ function resolveLocation(task: TaskView): CInt {
   return append(task: task, scratchBuffer: true, source: location, length: locationPart)
 }
 
-/// 303 drops the body and becomes a GET unless the method is HEAD, and
-/// 300/301/302 after POST become a bodiless GET. Every other redirect sends the
-/// same method and body again, which needs a replay buffer.
+/// 303 drops the body and becomes a GET unless the method is HEAD, and 301/302
+/// after POST become a bodiless GET. Every other redirect sends the same method
+/// and body again, which needs a replay buffer.
 /// `uno:http/client_protocol#decideRedirect` states these rules.
 function adjustMethod(task: TaskView, status: Int): CInt {
   let isHead = methodIs(task: task, literal: litHead(of: task)) == 1
   let isPost = methodIs(task: task, literal: litPost(of: task)) == 1
-  if (status == 303 || ((status == 300 || status == 301 || status == 302) && isPost)) {
+  if (status == 303 || ((status == 301 || status == 302) && isPost)) {
     if (!isHead) {
       setUseGet(of: task, to: CInt(value: 1))
     }
@@ -4828,7 +4872,7 @@ function placeText(base: CharView, offset: Int, limit: Int, text: String): Int {
 }
 
 function literalBytes(): Int {
-  return 354
+  return 375
 }
 
 function makeResources(
@@ -4989,8 +5033,12 @@ function makeResources(
   initLitLastChunk(of: *task, to: at(view: arenaBase, index: literalEnd31))
   let literalEnd33 = placeText(base: arenaBase, offset: literalEnd32, limit: arenaCapacity, text: "/")
   initLitSlash(of: *task, to: at(view: arenaBase, index: literalEnd32))
-  // literalEnd33 is the end of the literal region (literalBytes() = 354).
-  if (literalEnd33 != originHostAt) {
+  let literalEnd34 = placeText(base: arenaBase, offset: literalEnd33, limit: arenaCapacity, text: "digest")
+  initLitDigest(of: *task, to: at(view: arenaBase, index: literalEnd33))
+  let literalEnd35 = placeText(base: arenaBase, offset: literalEnd34, limit: arenaCapacity, text: "last-modified")
+  initLitLastModified(of: *task, to: at(view: arenaBase, index: literalEnd34))
+  // literalEnd35 is the end of the literal region (literalBytes() = 375).
+  if (literalEnd35 != originHostAt) {
     endChars(of: arena)
     endBytes(of: eventKind)
     endWord(of: eventWord)

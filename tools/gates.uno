@@ -3363,7 +3363,7 @@ function compilerProofs(uno: String): Int {
       laws: "proofs/http_client.laws.uno",
       proofs: "proofs/http_client.proofs.uno",
       expectedExit: 0,
-      marker: "Uno source function laws proved: 86",
+      marker: "Uno source function laws proved: 159",
     ),
     ProofGateCase(
       name: "misnamed law declaration",
