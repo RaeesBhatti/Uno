@@ -412,3 +412,7 @@ pass/function_hole_join.uno pass
 pass/module_let_stored_callback.uno pass
 pass/pattern_or_shared_binder.uno pass
 pass/protocol_comparison_bool.uno pass
+fail/concurrency_channel_hole_direct.uno fail
+fail/concurrency_channel_hole_tickets.uno fail
+fail/concurrency_snapshot_empty_list_hole.uno fail
+pass/concurrency_channel_annotated.uno pass

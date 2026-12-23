@@ -19,8 +19,8 @@ export type =Thread<T> = Thread(private state: ThreadState)
 
 /// Start `run` on a new thread, or fail without running it. `run` cannot
 /// capture linear values: open resources inside it, or pass a channel ticket.
-/// Debuggers and process monitors show `name`, cut to the host's limit (15
-/// bytes on Linux). `UNO_STACK_SIZE` sets the thread's stack size.
+/// Debuggers and process monitors show `name`, cut to 15 UTF-8 bytes.
+/// `UNO_STACK_SIZE` sets the thread's stack size.
 export function spawn<T>(name: String, run: () => T): Result<=Thread<T>, SystemError> {
   return match threadSpawn(name: name, run: run) {
     Ok(state) => Ok(Thread(state: state)),

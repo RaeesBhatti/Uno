@@ -12705,8 +12705,8 @@ function leavesFunctionHoleDiagnostic(span: Span, diags: List<Diagnostic>): List
   return list.append(item: diag.errorHint(
     code: "E0311",
     span: span,
-    message: "this call leaves a type parameter unconstrained inside a function type",
-    hint: "annotate the result with a function type, for example `let f: (x: Int) => Int = ...`, or pass arguments that fix the type parameter",
+    message: "this call leaves a type parameter unconstrained in a function or linear type",
+    hint: "annotate the result with a concrete type, for example `let =pair: =ChannelPair<String> = ...` or `let f: (x: Int) => Int = ...`, or pass arguments that fix the type parameter",
   ), onto: diags)
 }
 
@@ -12737,8 +12737,54 @@ function solveCallBindings(params: List<LabeledValue<Ty>>, subject: Option<Ty>, 
   }
 }
 
+function typeIsLinearInEnv(name: String, tenv: TypeEnv): Pred {
+  return match lookupTy(tenv: tenv, name: "__uno_linear_scheme_context") {
+    TRecord(fields: fields) => {
+      let linearNames = LinearNames(names: recordFieldNames(fields: fields))
+      produce linearNamesHas(names: linearNames, name: name) == Yes
+        || linearNamesHas(names: linearNames, name: nominalSourceName(name: name)) == Yes
+        ? Yes : No
+    },
+    _ => No,
+  }
+}
+
+function tysMentionVar(types: List<Ty>, wanted: String): Pred {
+  return list.fold(over: types, from: No, with: (found: Pred, ty: Ty) =>
+    found == Yes ? Yes : tyMentionsVar(t: ty, variable: wanted))
+}
+
+function phantomArgsHoldUnconstrained(
+  formals: List<Ty>,
+  args: List<Ty>,
+  fields: List<Ty>,
+  bindings: List<GenericBinding>,
+  owner: String,
+  tenv: TypeEnv,
+  visited: List<String>,
+): Pred {
+  return match formals {
+    [] => No,
+    [formal, ...restFormals] => match args {
+      [] => No,
+      [arg, ...restArgs] => {
+        let isPhantom = match formal {
+          TVar(name) => tysMentionVar(types: fields, wanted: name) == No,
+          _ => false,
+        }
+        produce if (isPhantom && unconstrainedInFunction(ty: arg, bindings: bindings, owner: owner, inFunction: true, tenv: tenv, visited: visited) == Yes) {
+          produce Yes
+        } else {
+          produce phantomArgsHoldUnconstrained(formals: restFormals, args: restArgs, fields: fields, bindings: bindings, owner: owner, tenv: tenv, visited: visited)
+        }
+      },
+    },
+  }
+}
+
 function unconstrainedInFunction(ty: Ty, bindings: List<GenericBinding>, owner: String, inFunction: Bool, tenv: TypeEnv, visited: List<String>): Pred {
   return match ty {
+    THole => if (inFunction) { produce Yes } else { produce No },
     TVar(name) => if (isSchemeVar(name: name) == Yes) {
       produce match lookupGenericBinding(name: name, bindings: bindings) {
         Some(found) => unconstrainedInFunction(ty: found, bindings: bindings, owner: owner, inFunction: inFunction, tenv: tenv, visited: visited),
@@ -12757,7 +12803,11 @@ function unconstrainedInFunction(ty: Ty, bindings: List<GenericBinding>, owner: 
     TOption(item: item) | TList(item: item) => unconstrainedInFunction(ty: item, bindings: bindings, owner: owner, inFunction: inFunction, tenv: tenv, visited: visited),
     TResult(ok: ok, err: err) | TAsyncResult(ok: ok, err: err) => anyUnconstrainedInFunction(types: [ok, err], bindings: bindings, owner: owner, inFunction: inFunction, tenv: tenv, visited: visited),
     TRecord(fields: fields) => anyUnconstrainedInFunction(types: recordFieldTypes(fields: fields), bindings: bindings, owner: owner, inFunction: inFunction, tenv: tenv, visited: visited),
-    TFun(params: params, ret: ret) => anyUnconstrainedInFunction(types: list.prepend(item: ret, onto: parameterTypes(params: params)), bindings: bindings, owner: owner, inFunction: true, tenv: tenv, visited: visited),
+    TFun(params: params, ret: ret) => if (anyUnconstrainedInFunction(types: parameterTypes(params: params), bindings: bindings, owner: owner, inFunction: true, tenv: tenv, visited: visited) == Yes) {
+      produce Yes
+    } else {
+      produce unconstrainedInFunction(ty: ret, bindings: bindings, owner: owner, inFunction: inFunction, tenv: tenv, visited: visited)
+    },
     _ => No,
   }
 }
@@ -12768,10 +12818,25 @@ function anyUnconstrainedInFunction(types: List<Ty>, bindings: List<GenericBindi
 }
 
 function appliedFieldsHoldUnconstrained(name: String, args: List<Ty>, bindings: List<GenericBinding>, owner: String, tenv: TypeEnv, visited: List<String>): Pred {
-  return match lookupTy(tenv: tenv, name: typeCtorSetName(typeName: name)) {
-    TRecord(fields: constructors) => list.fold(over: constructors, from: No, with: (found: Pred, constructor: NamedValue<Ty>) =>
-      if (found == Yes) { produce Yes } else { produce constructorHoldsUnconstrained(ctorTy: lookupTy(tenv: tenv, name: constructor.name), args: args, bindings: bindings, owner: owner, tenv: tenv, visited: visited) }),
-    _ => No,
+  return match lookupTy(tenv: tenv, name: nominalFieldsKey(typeName: name)) {
+    TFun(params: params, ret: TApplied(name: _, args: formals)) => {
+      let fieldTys = parameterTypes(params: params)
+      let scope = "nom:" + name + ":"
+      let schemeFormals = list.map(over: formals, transform: (ty: Ty) => freshenTy(ty: generalizeTy(ty: ty), scope: scope, holes: false, path: ""))
+      let schemeFields = list.map(over: fieldTys, transform: (ty: Ty) => freshenTy(ty: generalizeTy(ty: ty), scope: scope, holes: false, path: ""))
+      produce if (phantomArgsHoldUnconstrained(formals: formals, args: args, fields: fieldTys, bindings: bindings, owner: owner, tenv: tenv, visited: visited) == Yes) {
+        produce Yes
+      } else {
+        produce anyUnconstrainedInFunction(types: schemeFields, bindings: bindNominalArguments(formals: schemeFormals, args: args, onto: bindings), owner: owner, inFunction: false, tenv: tenv, visited: visited)
+      }
+    },
+    _ => match lookupTy(tenv: tenv, name: typeCtorSetName(typeName: name)) {
+      TRecord(fields: constructors) => list.fold(over: constructors, from: No, with: (found: Pred, constructor: NamedValue<Ty>) =>
+        if (found == Yes) { produce Yes } else { produce constructorHoldsUnconstrained(ctorTy: lookupTy(tenv: tenv, name: constructor.name), args: args, bindings: bindings, owner: owner, tenv: tenv, visited: visited) }),
+      _ => typeIsLinearInEnv(name: name, tenv: tenv) == Yes
+        ? anyUnconstrainedInFunction(types: args, bindings: bindings, owner: owner, inFunction: true, tenv: tenv, visited: visited)
+        : No,
+    },
   }
 }
 
@@ -12788,7 +12853,7 @@ function bindNominalArguments(formals: List<Ty>, args: List<Ty>, onto: List<Gene
     [formal, ...restFormals] => match args {
       [] => onto,
       [arg, ...restArgs] => match formal {
-        TVar(name) => bindNominalArguments(formals: restFormals, args: restArgs, onto: list.prepend(item: GenericBinding(name: name, ty: arg), onto: onto)),
+        TVar(name) if tyMentionsVar(t: arg, variable: name) == No => bindNominalArguments(formals: restFormals, args: restArgs, onto: list.prepend(item: GenericBinding(name: name, ty: arg), onto: onto)),
         _ => bindNominalArguments(formals: restFormals, args: restArgs, onto: onto),
       },
     },
@@ -13163,6 +13228,8 @@ function instantiateCallWithLeaves(fnTy: Ty, vals: List<LabeledValue<Expr>>, exp
       let leaves = if (!wantLeaves || tyHasSchemeVar(ty: ret) == No) {
         produce No
       } else if (expected == THole) {
+        produce unconstrainedInFunction(ty: ret, bindings: inferred, owner: schemeVarName(name: scope), inFunction: false, tenv: tenv, visited: [])
+      } else if (contextual.ok) {
         produce unconstrainedInFunction(ty: ret, bindings: inferred, owner: schemeVarName(name: scope), inFunction: false, tenv: tenv, visited: [])
       } else {
         let fromArguments = inferCallTypes(params: params, vals: vals, used: [], tenv: tenv, bindings: [], scope: scope)
@@ -16623,7 +16690,7 @@ function checkExprStruct(
       e: inner,
       env: env,
       tenv: tenv,
-      expected: THole,
+      expected: expected == THole ? THole : TResult(ok: expected, err: THole),
       diags: checkTryContext(inner: inner, span: span, tenv: tenv, diags: diags),
     ),
     EAwait(inner: inner, span: span) => checkExprStruct(

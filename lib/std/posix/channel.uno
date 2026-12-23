@@ -117,7 +117,7 @@ export function claimReceiver<T>(ticket: ReceiveTicket<T>): Result<=Receiver<T>,
 export function trySend<T>(sender: =Sender<T>, value: T): =SendStep<T> {
   let Sender(endpoint) = sender
   let outcome = channelSend(sender: endpoint, value: value, timeoutMilliseconds: 0)
-  let =next = Sender(endpoint: endpoint)
+  let =next: =Sender<T> = Sender(endpoint: endpoint)
   return if (outcome == transferred) {
     produce Sent(sender: next)
   } else if (outcome == closed) {
@@ -135,7 +135,7 @@ export function send<T>(sender: =Sender<T>, value: T, timeout: WaitTimeout): =Se
     value: value,
     timeoutMilliseconds: streams.timeoutMilliseconds(timeout: timeout),
   )
-  let =next = Sender(endpoint: endpoint)
+  let =next: =Sender<T> = Sender(endpoint: endpoint)
   return if (outcome == transferred) {
     produce Sent(sender: next)
   } else if (outcome == closed) {

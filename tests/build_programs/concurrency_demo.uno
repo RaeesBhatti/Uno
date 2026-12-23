@@ -56,7 +56,8 @@ export function main(): Int {
 // Two threads each wait in their own reactor; one cancel wakes both.
 function cancelWakesReactors(): Check {
   let CancelPair(source: =source, token: token) = newCancel()
-  let ChannelPair(sender: =ready, receiver: =waiting) = newChannel(capacity: 2)
+  let =readyPair: =ChannelPair<Int> = newChannel(capacity: 2)
+  let ChannelPair(sender: =ready, receiver: =waiting) = readyPair
   let SenderPair(sender: =one, clone: =two) = channel.cloneSender(sender: ready)
   let firstReady = channel.detachSender(sender: one)
   let secondReady = channel.detachSender(sender: two)
@@ -67,7 +68,8 @@ function cancelWakesReactors(): Check {
   let =cancelled = sync.cancel(source: sync.cancel(source: source))
   let firstWoke = finish(thread: first)
   let secondWoke = finish(thread: second)
-  let ChannelPair(sender: =lateReady, receiver: =lateWaiting) = newChannel(capacity: 1)
+  let =latePair: =ChannelPair<Int> = newChannel(capacity: 1)
+  let ChannelPair(sender: =lateReady, receiver: =lateWaiting) = latePair
   let lateWoke = waitForCancel(token: token, ready: channel.detachSender(sender: lateReady))
   channel.closeReceiver(receiver: lateWaiting)
   sync.closeCancel(source: cancelled)
@@ -111,7 +113,8 @@ function snapshotsStayWhole(): Check {
     Ok(=pair) => pair,
     Err(error) => panic(inspect(error)),
   }
-  let ChannelPair(sender: =ready, receiver: =started) = newChannel(capacity: 4)
+  let =readyPair: =ChannelPair<Int> = newChannel(capacity: 4)
+  let ChannelPair(sender: =ready, receiver: =started) = readyPair
   let =readers = startReaders(reader: reader, ready: ready, remaining: 4)
   let allStarted = total(receiver: started, sum: 0, count: 0)
   sync.closeWriter(writer: publishVersions(writer: writer, number: 1))
@@ -200,7 +203,8 @@ function channelReportsEveryState(): Check {
   }
   let brief = waitFor(milliseconds: 5)
   let long = waitFor(milliseconds: 20000)
-  let ChannelPair(sender: =sender0, receiver: =receiver0) = newChannel(capacity: 2)
+  let =pair0: =ChannelPair<String> = newChannel(capacity: 2)
+  let ChannelPair(sender: =sender0, receiver: =receiver0) = pair0
   let ReceivedAs(receiver: =receiver1, state: empty) = received(step: channel.tryReceive(receiver: receiver0))
   let ReceivedAs(receiver: =receiver2, state: late) = received(step: channel.receive(receiver: receiver1, timeout: brief))
   let SentAs(sender: =sender1, state: one) = sent(step: channel.trySend(sender: sender0, value: "one"))
@@ -221,7 +225,8 @@ function channelReportsEveryState(): Check {
 }
 
 function rejectsCapacity(capacity: Int): Check {
-  return match channel.create(capacity: capacity) {
+  let =opened: Result<=ChannelPair<Int>, SystemError> = channel.create(capacity: capacity)
+  return match opened {
     Ok(=pair) => {
       closePair(pair: pair)
       produce Failed
@@ -239,7 +244,8 @@ function closePair(pair: =ChannelPair<Int>): void {
 
 // Closing one side ends a wait on the other side long before its timeout.
 function closingReleasesWaiters(): Check {
-  let ChannelPair(sender: =filling, receiver: =idle) = newChannel(capacity: 1)
+  let =fillPair: =ChannelPair<String> = newChannel(capacity: 1)
+  let ChannelPair(sender: =filling, receiver: =idle) = fillPair
   let SentAs(sender: =full, state: filled) = sent(step: channel.trySend(sender: filling, value: "queued"))
   let sendTicket = channel.detachSender(sender: full)
   let =blockedSend = start(name: "blocked-send", run: () => {
@@ -249,7 +255,8 @@ function closingReleasesWaiters(): Check {
     channel.closeSender(sender: done)
     produce state
   })
-  let ChannelPair(sender: =quiet, receiver: =waiting) = newChannel(capacity: 1)
+  let =quietPair: =ChannelPair<String> = newChannel(capacity: 1)
+  let ChannelPair(sender: =quiet, receiver: =waiting) = quietPair
   let receiveTicket = channel.detachReceiver(receiver: waiting)
   let =blockedReceive = start(name: "blocked-receive", run: () => {
     let ReceivedAs(receiver: =done, state: state) = received(step: channel.receive(
@@ -272,7 +279,8 @@ type Total = Total(sum: Int, count: Int)
 
 // Three producers push through four slots, so every side waits often.
 function manyProducers(): Check {
-  let ChannelPair(sender: =sender, receiver: =receiver) = newChannel(capacity: 4)
+  let =pair: =ChannelPair<Int> = newChannel(capacity: 4)
+  let ChannelPair(sender: =sender, receiver: =receiver) = pair
   let ticket = channel.detachReceiver(receiver: receiver)
   let =consumer = start(name: "consumer", run: () => total(
     receiver: claimReceiver(ticket: ticket), sum: 0, count: 0,
@@ -335,8 +343,10 @@ type Stamped = Stamped(index: Int, sentAt: Int)
 // rest arrive in bursts, which one wakeup may cover. A lost wakeup would leave
 // the reactor waiting until its timeout.
 function channelWakesReactor(): Check {
-  let ChannelPair(sender: =messages, receiver: =inbox) = newChannel(capacity: 8)
-  let ChannelPair(sender: =replies, receiver: =answered) = newChannel(capacity: 1)
+  let =msgPair: =ChannelPair<Stamped> = newChannel(capacity: 8)
+  let ChannelPair(sender: =messages, receiver: =inbox) = msgPair
+  let =replyPair: =ChannelPair<Int> = newChannel(capacity: 1)
+  let ChannelPair(sender: =replies, receiver: =answered) = replyPair
   let inboxTicket = channel.detachReceiver(receiver: inbox)
   let replyTicket = channel.detachSender(sender: replies)
   let =worker = start(name: "reactor", run: () => reactOn(inbox: inboxTicket, replies: replyTicket))
@@ -443,7 +453,8 @@ function drain(receiver: =Receiver<Stamped>, replier: =Sender<Int>, arrivals: Ar
 }
 
 function ticketsAreClaimedOnce(): Check {
-  let ChannelPair(sender: =sender, receiver: =receiver) = newChannel(capacity: 1)
+  let =pair: =ChannelPair<String> = newChannel(capacity: 1)
+  let ChannelPair(sender: =sender, receiver: =receiver) = pair
   let sendTicket = channel.detachSender(sender: sender)
   let receiveTicket = channel.detachReceiver(receiver: receiver)
   let =sendAgain = claimSender(ticket: sendTicket)
@@ -472,20 +483,24 @@ function ticketsAreClaimedOnce(): Check {
 }
 
 function droppedTicketsClose(): Check {
-  let ChannelPair(sender: =dropped, receiver: =receiver) = newChannel(capacity: 1)
+  let =dropPair: =ChannelPair<String> = newChannel(capacity: 1)
+  let ChannelPair(sender: =dropped, receiver: =receiver) = dropPair
   dropSender(sender: dropped)
   let ReceivedAs(receiver: =receiver1, state: afterSender) = received(step: channel.receive(
     receiver: receiver, timeout: waitFor(milliseconds: 20000),
   ))
   channel.closeReceiver(receiver: receiver1)
-  let ChannelPair(sender: =sender, receiver: =unclaimed) = newChannel(capacity: 2)
+  let =unclaimedPair: =ChannelPair<String> = newChannel(capacity: 2)
+  let ChannelPair(sender: =sender, receiver: =unclaimed) = unclaimedPair
   let SentAs(sender: =sender1, state: queued) = sent(step: channel.trySend(sender: sender, value: "discarded"))
   dropReceiver(receiver: unclaimed)
   let SentAs(sender: =sender2, state: afterReceiver) = sent(step: channel.trySend(sender: sender1, value: "refused"))
   channel.closeSender(sender: sender2)
   // A ticket that is still queued when its channel closes is dropped too.
-  let ChannelPair(sender: =nested, receiver: =nestedReceiver) = newChannel(capacity: 1)
-  let ChannelPair(sender: =tickets, receiver: =ticketReceiver) = newChannel(capacity: 1)
+  let =nestedPair: =ChannelPair<String> = newChannel(capacity: 1)
+  let ChannelPair(sender: =nested, receiver: =nestedReceiver) = nestedPair
+  let =ticketPair: =ChannelPair<SendTicket<String>> = newChannel(capacity: 1)
+  let ChannelPair(sender: =tickets, receiver: =ticketReceiver) = ticketPair
   passTicket(sender: tickets, ticketFor: nested)
   channel.closeReceiver(receiver: ticketReceiver)
   let ReceivedAs(receiver: =nested1, state: afterQueue) = received(step: channel.receive(
@@ -664,14 +679,15 @@ function expect<T, E>(result: Result<T, E>): T {
 }
 
 function newCancel(): =CancelPair {
-  return match sync.createCancel(unused: 0) {
+  return match sync.createCancel() {
     Ok(=pair) => pair,
     Err(error) => panic(inspect(error)),
   }
 }
 
 function newChannel<T>(capacity: Int): =ChannelPair<T> {
-  return match channel.create(capacity: capacity) {
+  let =opened: Result<=ChannelPair<T>, SystemError> = channel.create(capacity: capacity)
+  return match opened {
     Ok(=pair) => pair,
     Err(error) => panic(inspect(error)),
   }

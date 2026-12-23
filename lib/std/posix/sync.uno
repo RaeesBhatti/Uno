@@ -40,8 +40,8 @@ export type CancelStatus =
 
 export type =CancelPair = CancelPair(source: =CancelSource, token: CancelToken)
 
-export function createCancel(unused: Int): Result<=CancelPair, SystemError> {
-  return match cancelCreate(unused: unused) {
+export function createCancel(): Result<=CancelPair, SystemError> {
+  return match cancelCreate(unused: 0) {
     Ok(state) => Ok(CancelPair(
       source: CancelSource(state: state),
       token: CancelToken(state: state),

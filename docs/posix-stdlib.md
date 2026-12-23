@@ -183,7 +183,7 @@ the process.
 
 `run` cannot capture linear values, and `T` cannot be linear. Open files,
 servers and reactors inside `run`, and pass channel endpoints as tickets.
-`name` is for debuggers and process monitors; Linux shows its first 15 bytes.
+`name` is for debuggers and process monitors, cut to 15 UTF-8 bytes.
 `UNO_STACK_SIZE` and `UNO_MAX_HEAP_BYTES` apply as they do for batches.
 
 ## Channels
@@ -202,10 +202,8 @@ import "posix:thread" as osThread
 
 export function hello(): Result<String, SystemError> {
   let timeout = try streams.waitTimeout(milliseconds: 1000)
-  return match channel.create(capacity: 1) {
-    Err(error) => Err(error),
-    Ok(=pair) => exchange(pair, timeout),
-  }
+  let =pair: =ChannelPair<String> = try channel.create(capacity: 1)
+  return exchange(pair, timeout)
 }
 
 function exchange(pair: =ChannelPair<String>, timeout: WaitTimeout): Result<String, SystemError> {
@@ -284,12 +282,16 @@ function greet(ticket: SendTicket<String>): Result<String, SystemError> {
 ### Waiting in a reactor
 
 A reactor thread cannot block in `receive`. `wakeupStream(receiver:)` returns a
-`=ReadStream` to pass to `posix:net.adoptRead`. It is readable while values are
-queued and stays ready after every sender closes. On each `ReadChannelReady`,
-call `tryReceive` until it returns `ReceiveEmpty` or `ReceiveClosed`. Do not
-read the stream: `tryReceive` clears it, and reading it yourself loses wakeups.
-Close the adopted channel like any other registration. A channel without a
-wakeup stream uses no file descriptors; the first stream adds a pipe.
+`=WakeupStreamStep<T>` (`WakeupStreamOpened(receiver:, stream:)` or
+`WakeupStreamFailed(receiver:, error:)`) carrying a `=ReadStream` to pass to
+`posix:net.adoptRead`. It is readable while values are queued and stays ready
+after every sender closes. On each `ReadChannelReady`, call `tryReceive` until
+it returns `ReceiveEmpty` or `ReceiveClosed`. Do not read the stream:
+`tryReceive` clears it, and reading it yourself loses wakeups. Close the
+adopted channel like any other registration. A channel without a wakeup stream
+uses no file descriptors; the first stream adds a pipe. Do not send a channel's
+own tickets through that channel: holding a self-reference keeps the channel
+alive under reference counting.
 
 ## Cancellation and snapshots
 
@@ -312,7 +314,9 @@ that no longer exists. A thread observes its token in one of two ways:
 one. A reader sees the old value or the new one, never a mixture, and keeps what
 it read for as long as it needs it. After `closeWriter`, readers keep the last
 value. Use a snapshot for configuration or routing tables that many threads read
-and one thread replaces; use a channel when every value matters.
+and one thread replaces; use a channel when every value matters. Do not publish
+a value containing a snapshot's own `SnapshotReader`: self-referential snapshots
+form a reference cycle that reference counting does not reclaim.
 
 ## Files and ownership
 
