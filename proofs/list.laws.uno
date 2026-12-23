@@ -2,7 +2,7 @@
 // constructor semantics. These do not establish native/web runtime fidelity.
 
 import { type List } from "uno:core"
-import "file:../lib/std/uno/list.laws.uno" as listLaws
+import "uno:list.laws" as listLaws
 import "uno:list" as list
 
 export law prependHead(value: Int, rest: List<Int>):

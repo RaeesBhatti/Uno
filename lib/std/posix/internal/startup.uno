@@ -48,7 +48,7 @@ extern "<stdio.h>" for posix {
 
 extern "<pthread.h>" for posix {
   type "size_t" as HostSize(value: Int)
-  type "void *" as VoidPointer
+  export type "void *" as VoidPointer
   type "const pthread_attr_t *" as AttributesView
   type "pthread_t" as ThreadIdentity
   type "void **" as ThreadOutputPointer
@@ -235,7 +235,7 @@ function destroyAfterFailure(
 // This is the only managed function entered by the generated pthread C-ABI
 // trampoline. The context contains no UnoVal and no managed owner crosses the
 // pthread boundary. pthread_join is the publication barrier for exit_code.
-function managedProgramThread(context: VoidPointer): VoidPointer {
+export function managedProgramThread(context: VoidPointer): VoidPointer {
   let exitCode = programExitCode(unused: 0)
   storeProgramExitCode(
     of: programContextView(of: context),
@@ -340,8 +340,8 @@ function fatalJoinWithLiveOwners(
   return terminateProcess(code: HostExitCode(value: 70))
 }
 
-// Private: only the compiler-generated native `main` calls this symbol.
-function run(unused: Int): Int {
+// Only the compiler-generated native `main` calls this symbol.
+export function run(unused: Int): Int {
   if (unused != 0) {
     return panic("startup.run unused must be 0")
   }

@@ -1261,6 +1261,11 @@ import { type Account, Circle, Rect } from "file:./geo/shapes.uno"
   and must include the `.uno` extension (no implicit suffix)
   (`file:/…`)
 
+The name in a `uno:`, `web:`, `posix:` or `pkg:` import is canonical: lowercase
+segments of letters, digits, `_` and inner `.`, separated by single `/`s. Any
+other spelling of the module, such as `pkg:./formats/xml`, `uno:url//percent` or
+`uno:list.uno`, is E0502.
+
 Bare forms (`std/list`, `./http`, `http`, `web/crypto`) are illegal (E0502). The
 binder for a plain import is the last path segment (`uno:list` → `list`,
 `file:./http.uno` → `http`).

@@ -20,8 +20,9 @@ bash scripts are required after a seed binary exists (`bin/uno`).
 - **OpenSSL libcrypto 3** for native PBKDF2-HMAC-SHA-256, AES-256-GCM and
   signature verification. Uno loads it at runtime; missing libraries or required
   symbols return a `CryptoError`. Native PBKDF2 uses OpenSSL with explicit byte
-  lengths; the portable source algorithm remains a reference kernel, and web
-  PBKDF2 uses WebCrypto. No OpenSSL headers or link-time dependency are required.
+  lengths; the portable source algorithm remains a reference kernel. On the web,
+  asynchronous operations use WebCrypto, while `sha256Sync`, `hmacSha256Sync` and
+  `pbkdf2Sha256Sync` run in JavaScript on the calling thread. No OpenSSL headers or link-time dependency are required.
 - Native target definitions cover Linux x86_64/aarch64 and macOS x86_64/arm64.
   The compiler selects its host unless `UNO_TARGET_TRIPLE` is explicit;
   cross-system linking also requires the target's headers and system libraries.

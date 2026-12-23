@@ -234,7 +234,7 @@ stdlib obligations and adds the user-facing theorem:
 // constructor semantics. These do not establish native/web runtime fidelity.
 
 import { type List } from "uno:core"
-import "file:../lib/std/uno/list.laws.uno" as listLaws
+import "uno:list.laws" as listLaws
 import "uno:list" as list
 
 export law prependHead(value: Int, rest: List<Int>):
@@ -258,8 +258,8 @@ supporting evidence and gives the final short induction:
 
 import { type List } from "uno:core"
 import "file:./list.laws.uno" as laws
-import "file:../lib/std/uno/list.laws.uno" as listLaws
-import "file:../lib/std/uno/list.proofs.uno" as listProofs
+import "uno:list.laws" as listLaws
+import "uno:list.proofs" as listProofs
 import "uno:list" as list
 
 proof laws.prependHead(value: Int, rest: List<Int>) {

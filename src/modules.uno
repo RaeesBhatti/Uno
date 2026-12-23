@@ -713,7 +713,7 @@ export function importDiagnostics(imports: List<Import>, fromPath: String, loade
   )
 }
 
-/// Only the standard library may import its own `internal/` modules.
+/// Only modules of one standard-library tree may import its private modules.
 function privateImportDiagnostics(imports: List<Import>, fromPath: String, onto: List<Diagnostic>): List<Diagnostic> {
   let standardRoot = libraryPath(relative: "std/")
   if (util.startsWith(s: fromPath, prefix: standardRoot) == Yes) {
@@ -723,22 +723,58 @@ function privateImportDiagnostics(imports: List<Import>, fromPath: String, onto:
     let path = importPath(imp: imp)
     let isPrivate = match importedSourcePath(importPath: path, fromPath: fromPath) {
       None => false,
-      Some(target) => match moduleNameUnder(path: resolvedPath(path: target), root: standardRoot) {
+      Some(target) => match privateModuleRoot(path: resolvedPath(path: target), standardRoot: standardRoot) {
         None => false,
-        Some(name) => util.contains(s: name, needle: "/internal/") == Yes,
+        Some(root) => util.startsWith(s: resolvedPath(path: fromPath), prefix: root) == No,
       },
     }
-    produce if (isPrivate && util.startsWith(s: resolvedPath(path: fromPath), prefix: standardRoot) == No) {
+    produce if (isPrivate) {
       produce list.prepend(item: diag.errorHint(
         code: "E0318",
         span: match imp {
           ImpPlain(path: _, span: span) | ImpAlias(path: _, name: _, span: span) | ImpNamed(path: _, items: _, span: span) => span,
         },
         message: "cannot import private standard-library module `" + path + "`",
-        hint: "modules under `internal/` are implementation details; import the public module that uses it",
+        hint: "this module is an implementation detail; import the public module that uses it",
       ), onto: diags)
     } else { produce diags }
   })
+}
+
+/// The `std/` tree that keeps the module at `path` private. A `file:` import can
+/// reach a tree other than this compiler's, such as a checkout checked by an
+/// installed compiler; its private modules are equally private.
+function privateModuleRoot(path: String, standardRoot: String): Option<String> {
+  return match moduleNameUnder(path: path, root: standardRoot) {
+    Some(name) => isPrivateModuleName(name: name) == Yes ? Some(standardRoot) : None,
+    None => otherPrivateModuleRoot(path: path, from: 0),
+  }
+}
+
+function otherPrivateModuleRoot(path: String, from: Int): Option<String> {
+  let marker = "/lib/std/"
+  return match textIndexOf(s: path, needle: marker, from: from) {
+    None => None,
+    Some(at) => {
+      let end = match at + string.length(of: marker) { Ok(v) => v, Err(_) => panic("module path length overflow") }
+      let root = string.slice(of: path, from: 0, to: end)
+      let next = match at + 1 { Ok(v) => v, Err(_) => panic("module path length overflow") }
+      produce match moduleNameUnder(path: path, root: root) {
+        Some(name) => isPrivateModuleName(name: name) == Yes ? Some(root) : otherPrivateModuleRoot(path: path, from: next),
+        None => None,
+      }
+    },
+  }
+}
+
+/// `name` is relative to a `std/` directory, such as `uno/internal/list_impl`.
+function isPrivateModuleName(name: String): Pred {
+  let isInternal = util.contains(s: name, needle: "/internal/") == Yes
+    && list.fold(over: ["uno/", "posix/", "web/"], from: false, with: (found: Bool, scheme: String) =>
+      found || util.startsWith(s: name, prefix: scheme) == Yes)
+  // `posix/startup` exists only so that compilers built before the move to
+  // `posix/internal/startup` can still bootstrap from this tree.
+  return isInternal || name == "posix/startup" ? Yes : No
 }
 
 /// Follow symbolic links and `..`, so no spelling of a path hides the file it
@@ -3095,22 +3131,25 @@ function fileDepsGo(
 /// The source file a `uno:`, `posix:`, `web:` or `pkg:` import names. Every
 /// such module enters the graph, including runtime-backed ones, so exported
 /// overloads and protocols remain the single source of truth for checking and
-/// lowering. `None` for `file:` and unknown schemes.
+/// lowering. `None` for `file:`, unknown schemes and names that are not
+/// canonical, which the checker reports as E0502.
 export function distributionModulePath(importPath: String): Option<String> {
   return match stringIndexOf(s: importPath, needle: ":", from: 0) {
     None => None,
     Some(colon) => {
-      let name = string.slice(
-        of: importPath,
-        from: match colon + 1 { Ok(v) => v, Err(_) => colon },
-        to: string.length(of: importPath),
-      ) + ".uno"
-      produce match string.slice(of: importPath, from: 0, to: colon) {
-        "uno" => Some(libraryPath(relative: "std/uno/" + name)),
-        "posix" => Some(libraryPath(relative: "std/posix/" + name)),
-        "web" => Some(libraryPath(relative: "std/web/" + name)),
-        "pkg" => Some(packagePath(relative: name)),
-        _ => None,
+      let start = match colon + 1 { Ok(v) => v, Err(_) => colon }
+      let scheme = string.slice(of: importPath, from: 0, to: start)
+      let name = string.slice(of: importPath, from: start, to: string.length(of: importPath)) + ".uno"
+      produce if (util.hasCanonicalModuleName(path: importPath, scheme: scheme) == No) {
+        produce None
+      } else {
+        produce match scheme {
+          "uno:" => Some(libraryPath(relative: "std/uno/" + name)),
+          "posix:" => Some(libraryPath(relative: "std/posix/" + name)),
+          "web:" => Some(libraryPath(relative: "std/web/" + name)),
+          "pkg:" => Some(packagePath(relative: name)),
+          _ => None,
+        }
       }
     },
   }

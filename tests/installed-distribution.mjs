@@ -75,6 +75,16 @@ try {
     assert.match(rejected.stderr, diagnostic);
     assert.match(rejected.stdout, /second\.uno: ok/, "failure in one root must not suppress checking another root");
   }
+  // The installed library and this checkout's are separate trees. Each keeps its
+  // private modules private, and the checkout's laws are proved against the
+  // installed library.
+  const privateImport = spawnSync(installed, ["check", "src/corpus/check/fail/internal_file_import.uno"], {
+    cwd: repository, env: cleanEnvironment, encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024,
+  });
+  assert.ifError(privateImport.error);
+  assert.equal(privateImport.status, 1, "a file: import must not reach another tree's private modules");
+  assert.match(privateImport.stderr, /error\[E0318\]/);
+  run({ executable: installed, args: ["prove", "--entry", "src/main.uno", "--target", "posix", "--laws", "proofs/list.laws.uno", "--proofs", "proofs/list.proofs.uno"], cwd: repository });
   const pathEnvironment = { ...cleanEnvironment, PATH: `${join(prefix, "bin")}:${cleanEnvironment.PATH}` };
   run({ executable: "uno", args: ["check", "main.uno"], cwd: app, env: pathEnvironment });
   run({ executable: installed, args: ["build", "main.uno", "--target", "posix", "--out", "native"], cwd: app });

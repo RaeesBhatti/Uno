@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { webcrypto } from "node:crypto";
+import { createHmac, pbkdf2Sync, webcrypto } from "node:crypto";
 import { test } from "node:test";
 import * as runtime from "../lib/runtime/uno_runtime.mjs";
 import { isCtor, isErr, isOk } from "../lib/runtime/uno_runtime.mjs";
 import { createStore, currentSignal, replaceStore, selectStore } from "../packages/web/browser/reactive_shim.mjs";
 import * as Dict from "../lib/runtime/std/uno/dict.web.mjs";
 import { observe } from "../lib/std/uno/ffi/storage_shim.mjs";
-import { decodeBase64 as decodePortableBase64 } from "../lib/runtime/std/uno/crypto_kernel.mjs";
+import {
+  decodeBase64 as decodePortableBase64,
+  hmacSha256Sync,
+  pbkdf2Sha256,
+  pbkdf2Sha256Sync,
+} from "../lib/runtime/std/uno/crypto_kernel.mjs";
 import { decodeBase64, encodeBase64, randomBytes } from "../lib/std/web/crypto_shim.mjs";
 import { close, openSameOrigin } from "../lib/std/web/net/ws_shim.mjs";
 
@@ -298,4 +303,34 @@ test("reactive projections observe constructor identity changes with identical f
   replaceStore(store, Object.freeze({ value: runtime.shapeCtor("Right", { x: 1 }) }));
   assert.equal(currentSignal(side), false);
   assert.equal(runs, 2);
+});
+
+test("synchronous HMAC and PBKDF2 accept the whole 64 MiB input range", async () => {
+  const limit = 67_108_864;
+  const password = new TextEncoder().encode("password");
+  const largest = new Uint8Array(limit + 1).fill(7);
+  // 64 MiB less 67 bytes is the first salt whose HMAC message passes 64 MiB.
+  for (const length of [0, 4, limit - 67, limit]) {
+    const salt = largest.subarray(0, length);
+    const expected = new Uint8Array(pbkdf2Sync(password, salt, 2, 32, "sha256"));
+    assert.deepEqual(pbkdf2Sha256Sync(password, salt, 2, 32).value, expected, `synchronous salt ${length}`);
+    assert.deepEqual((await pbkdf2Sha256(password, salt, 2, 32)).value, expected, `asynchronous salt ${length}`);
+  }
+  const data = largest.subarray(0, limit);
+  assert.deepEqual(hmacSha256Sync(password, data).value, new Uint8Array(createHmac("sha256", password).update(data).digest()));
+  assert.deepEqual(pbkdf2Sha256Sync(data, password, 1, 32).value, new Uint8Array(pbkdf2Sync(data, password, 1, 32, "sha256")));
+
+  assert.match(hmacSha256Sync(password, largest).value.message, /crypto\.hmacSha256Sync: input exceeds 64 MiB/);
+  for (const [name, derive] of Object.entries({ pbkdf2Sha256, pbkdf2Sha256Sync })) {
+    for (const [secret, salt, iterations, keyLength, message] of [
+      [password, largest, 1, 32, "password and salt must each fit within 64 MiB"],
+      [largest, password, 1, 32, "password and salt must each fit within 64 MiB"],
+      [password, password, 0, 32, "iterations must be between 1 and 1000000"],
+      [password, password, 1, 1025, "keyLength must be between 1 and 1024"],
+    ]) {
+      const result = await derive(secret, salt, iterations, keyLength);
+      assert.ok(isErr(result));
+      assert.equal(result.value.message, `crypto.${name}: ${message}`);
+    }
+  }
 });

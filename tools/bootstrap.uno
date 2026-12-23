@@ -77,7 +77,7 @@ function bootstrapInDirectory(seed: String, directory: String): Int {
         return bootstrapFailed(root: root, message: "stage2 build failed", code: c2)
       } else if (stagesEqual(left: stage1, right: stage2) == Yes) {
         io.print(message: "    fixed-point stage1≡stage2 (IR + binary)")
-        return finishBootstrap(root: root, compiler: stage2 + "/main")
+        return finishBootstrap(root: root, directory: directory, compiler: stage2 + "/main")
       } else {
         io.print(message: "    stage1 differs from stage2; verifying one more generation")
         let c3 = buildStage(
@@ -96,7 +96,7 @@ function bootstrapInDirectory(seed: String, directory: String): Int {
           )
         } else {
           io.print(message: "    fixed-point stage2≡stage3 (IR + binary)")
-          return finishBootstrap(root: root, compiler: stage3 + "/main")
+          return finishBootstrap(root: root, directory: directory, compiler: stage3 + "/main")
         }
       }
     }
@@ -151,9 +151,45 @@ function stagesEqual(left: String, right: String): Pred {
   return if (ir == 0 && companion == 0 && bin == 0) { produce Yes } else { produce No }
 }
 
-function finishBootstrap(root: String, compiler: String): Int {
+/// The gates check this checkout's own library, whose private modules only its
+/// own `std/` tree may import. Give the compiler that tree instead of the
+/// snapshot, after confirming that the two still match.
+function prepareGates(root: String, directory: String, compiler: String, gated: String): Int {
+  return firstFailure(commands: [
+    ["diff", "-r", "-q", root + "/src", directory + "/src"],
+    ["diff", "-r", "-q", root + "/lib", directory + "/lib"],
+    ["diff", "-r", "-q", root + "/packages", directory + "/packages"],
+    ["mkdir", "-p", gated + "/bin"],
+    ["cp", compiler, gated + "/bin/uno"],
+    ["ln", "-s", directory + "/lib", gated + "/lib"],
+    ["ln", "-s", directory + "/packages", gated + "/packages"],
+  ])
+}
+
+function firstFailure(commands: List<List<String>>): Int {
+  return match commands {
+    [] => 0,
+    [command, ...rest] => match command {
+      [] => panic("empty bootstrap command"),
+      [program, ...arguments] => {
+        let code = lib.runExitBounded(cmd: program, args: arguments, seconds: 60)
+        produce if (code == 0) { produce firstFailure(commands: rest) } else {
+          io.eprint(message: "error: `" + string.join(items: command, separator: " ") + "` failed exit=" + lib.intStr(n: code))
+          produce code
+        }
+      },
+    },
+  }
+}
+
+function finishBootstrap(root: String, directory: String, compiler: String): Int {
   io.print(message: "==> gating suites on fixed-point compiler (hard-fail)")
-  let validated = gates.validate(uno: compiler)
+  let gated = root + "/gates"
+  let prepared = prepareGates(root: root, directory: directory, compiler: compiler, gated: gated)
+  if (prepared != 0) {
+    return bootstrapFailed(root: root, message: "cannot gate the compiler against this checkout", code: prepared)
+  }
+  let validated = gates.validate(uno: gated + "/bin/uno")
   if (validated != 0) {
     return bootstrapFailed(
       root: root,

@@ -3029,6 +3029,16 @@ function checkImportSchemes(imports: List<Import>, diags: List<Diagnostic>): Lis
             ),
             onto: diags,
           )
+        } else if (util.startsWith(s: path, prefix: "file:") == No && importNameIsCanonical(path: path) == No) {
+          produce list.append(
+            item: diag.errorHint(
+              code: "E0502",
+              span: span,
+              message: "invalid import `" + path + "`: a module name is lowercase segments separated by `/`, without `.` or `..` segments or a `.uno` suffix",
+              hint: "examples: `uno:list`, `web:crypto`, `posix:io`, `pkg:formats/xml`, `file:./http.uno`",
+            ),
+            onto: diags,
+          )
         } else {
           produce diags
         }
@@ -3062,6 +3072,11 @@ function importSpanOf(imp: Import): Span {
     ImpAlias(path: _, name: _, span: span) => span,
     ImpNamed(path: _, items: _, span: span) => span,
   }
+}
+
+function importNameIsCanonical(path: String): Pred {
+  return list.fold(over: ["uno:", "web:", "posix:", "pkg:"], from: No, with: (found: Pred, scheme: String) =>
+    found == Yes ? Yes : util.hasCanonicalModuleName(path: path, scheme: scheme))
 }
 
 function importHasScheme(path: String): Pred {

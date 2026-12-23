@@ -55,7 +55,7 @@ The marker declares a release identity; it is not a content
 hash or a security signature. A compiler in a source checkout may use its own
 unstamped sibling library only when the sibling `src/version.uno` is present.
 
-Temporary bootstrap stages share one snapshot of `src` and `lib`. Their
+Temporary bootstrap stages share one snapshot of `src`, `lib` and `packages`. Their
 executable-relative root therefore remains stable across generations, and the
 fixed-point comparison compiles the same absolute entry path each time.
 

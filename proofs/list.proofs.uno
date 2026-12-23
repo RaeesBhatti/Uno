@@ -3,8 +3,8 @@
 
 import { type List } from "uno:core"
 import "file:./list.laws.uno" as laws
-import "file:../lib/std/uno/list.laws.uno" as listLaws
-import "file:../lib/std/uno/list.proofs.uno" as listProofs
+import "uno:list.laws" as listLaws
+import "uno:list.proofs" as listProofs
 import "uno:list" as list
 
 proof laws.prependHead(value: Int, rest: List<Int>) {

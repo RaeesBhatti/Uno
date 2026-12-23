@@ -3572,6 +3572,9 @@ overriding `UNO_LIB` therefore selects its own packages. Installation and
 bootstrap snapshots copy `packages/`; an installation omits `packages/dev`,
 which is Node tooling rather than an importable package.
 
+- **Names.** A scheme name is canonical (spec §11.1); the checker rejects any
+  other spelling as E0502 and the resolver does not resolve it. Lowercase names
+  keep this true on case-insensitive filesystems.
 - **Identity.** A module has one identity however it is imported. A type
   declared in a package belongs to `pkg:<name>`, as a standard type belongs to
   `uno:<name>`, and a `file:` import of the same source names the same module.
@@ -3593,6 +3596,17 @@ another standard-library module. Any other import is E0318. The rule applies to
 the file an import resolves to, after symbolic links and `..`, so a `file:` path
 or an indirect spelling is rejected as well. First-party packages use the public
 modules and get no exemption.
+
+- **Several trees.** An installed compiler can check files of a checkout, which
+  has its own `lib/std`. A `file:` import of a private module below any
+  `…/lib/std/{uno,posix,web}/` is E0318 unless the importer is in that same
+  tree. Scheme imports always name this compiler's library, so a checkout's
+  library modules are checked only by a compiler that uses that library.
+  `proofs/` therefore names the List laws as `uno:list.laws`, and bootstrap
+  gates its compiler against the checkout's library, not the snapshot.
+- **`posix:startup`** is private too. It forwards to `posix:internal/startup` so
+  that a seed compiler built before the move can compile this tree. It goes away
+  when `bin/uno` is rebuilt.
 
 ## R-STD-LAYOUT — standard-library names have at most two levels (recorded 2026-12)
 
