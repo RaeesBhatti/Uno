@@ -1,4 +1,4 @@
-import "file:../../../../packages/web/browser/reactive.uno"
+import "pkg:web/browser/reactive"
 
 export function invalidStore(model: Int): void {
   let state = reactive.store(model)

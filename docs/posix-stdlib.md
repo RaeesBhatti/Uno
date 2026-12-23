@@ -79,7 +79,7 @@ the standard library; importing one from other code is E0318.
   runtime-loaded OpenSSL 3 `libssl` memory BIOs with SAN-only DNS/IP
   verification, `SSL_OP_NO_RENEGOTIATION`, absolute per-operation deadlines,
   and truncation-safe `close_notify` teardown.
-- `posix:postgres` provides plaintext `connect` and fail-closed TLS
+- The first-party package `pkg:postgres/client` provides plaintext `connect` and fail-closed TLS
   `connectTls` (`SSLRequest` -> `'S'` upgrade over `posix:net/tls`; server `'N'`
   returns `PostgresError.TlsRefused` with zero plaintext fallback), SCRAM-SHA-256
   authentication, and extended queries.

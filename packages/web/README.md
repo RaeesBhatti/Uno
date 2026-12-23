@@ -1,7 +1,6 @@
 # Native application serving
 
-Import `file:../../packages/web/server.uno` from an application's source, adjusting
-the relative path for its location. This optional package composes the canonical
+Import `pkg:web/server` from an application's source. This optional package composes the canonical
 `posix:net/http`, `posix:net` and `uno:http` owners. It adds no reactor, parser,
 router, session store, development server or compiler intrinsic.
 
@@ -76,15 +75,13 @@ it retains build artifacts and compiler/server logs in the printed scratch path.
 ## Optional browser framework
 
 The resumable UI framework lives in `packages/web/browser/`, outside the
-compiler's standard library. Import `ui.uno`, `reactive.uno`, or `app.uno` with
-`file:` paths relative to your application. For example, from
-`examples/todo/main.uno`:
+compiler's standard library:
 
 ```uno
-import "file:../../packages/web/browser/ui.uno" as ui
-import { Prop } from "file:../../packages/web/browser/ui.uno"
-import "file:../../packages/web/browser/reactive.uno" as reactive
-import "file:../../packages/web/browser/app.uno" as app
+import "pkg:web/browser/ui" as ui
+import { Prop } from "pkg:web/browser/ui"
+import "pkg:web/browser/reactive" as reactive
+import "pkg:web/browser/app" as app
 ```
 
 `uno:html` owns the portable HTML tree, name validation, escaping, and rendering.
@@ -95,6 +92,10 @@ applications can share one portable view across native SSR and the browser.
 The browser package adds stores, projected signals, DOM lifecycles, and resume
 coordination. Host capabilities such as `web:net/http_client`, `web:crypto`,
 `web:net/ws`, and `web:clock` remain standard-library modules.
+
+`pkg:web/script_state` frames encoded state for an HTML script element; servers
+and browsers share it. `pkg:web/url_pattern` matches URLs against
+[URL patterns](url_pattern/README.md).
 
 The Uno constructors validate names before DOM mounting. The private VNode
 element name and binding fields prevent ordinary Uno callers from bypassing

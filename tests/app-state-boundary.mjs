@@ -145,7 +145,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   checkHostStateBoundary();
   if (process.argv[2]) {
     const todoUrl = pathToFileURL(process.argv[2]);
-    const stateUrl = process.argv[3] ? pathToFileURL(process.argv[3]) : new URL("./std/uno/script_state.mjs", todoUrl);
+    const stateUrl = process.argv[3] ? pathToFileURL(process.argv[3]) : new URL("./pkg/web/script_state.mjs", todoUrl);
     checkTodoStateBoundary(await import(todoUrl), await import(stateUrl));
     process.stdout.write("app state boundary: host + compiled Todo codec ok\n");
   } else {

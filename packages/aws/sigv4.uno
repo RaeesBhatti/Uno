@@ -3,6 +3,7 @@ import { type Ordering, Less, Equal, Greater } from "uno:core"
 import { type Bytes } from "uno:bytes"
 import "uno:crypto" as crypto
 import "uno:time/datetime" as datetime
+import { type DateTime } from "uno:time/datetime"
 import "uno:int" as int
 import "uno:list" as list
 import "uno:string" as string
@@ -221,6 +222,21 @@ function mac(key: Bytes, data: String): Bytes {
   }
 }
 
+function padded(value: Int, width: Int): String {
+  return string.padStart(of: int.toString(of: value), length: width, with: "0")
+}
+
+/// The `x-amz-date` form of a UTC time, such as `20150830T123600Z`.
+export function formatAwsAmzDate(dt: DateTime): String {
+  return formatAwsDateStamp(dt: dt) + "T" + padded(value: dt.hour, width: 2)
+    + padded(value: dt.minute, width: 2) + padded(value: dt.second, width: 2) + "Z"
+}
+
+/// The date in a SigV4 credential scope, such as `20150830`.
+export function formatAwsDateStamp(dt: DateTime): String {
+  return padded(value: dt.year, width: 4) + padded(value: dt.month, width: 2) + padded(value: dt.day, width: 2)
+}
+
 /// Callers must transmit `host`, `x-amz-date`, and, when present,
 /// `x-amz-security-token` exactly as signed. `extraHeaders` excludes these.
 /// `canonicalUri` is a raw or once-escaped path; valid %XX escapes are preserved
@@ -232,8 +248,8 @@ export function signRequest(
 ): SignedRequest {
   ensureExtraHeaders(headers: extraHeaders)
   let date = datetime.fromEpochSeconds(seconds: timestampEpochSeconds)
-  let amzDate = datetime.formatAwsAmzDate(dt: date)
-  let stamp = datetime.formatAwsDateStamp(dt: date)
+  let amzDate = formatAwsAmzDate(dt: date)
+  let stamp = formatAwsDateStamp(dt: date)
   let payloadHash = crypto.encodeHex(of: digest(data: body))
   let base = [
     Header(name: "host", value: host),

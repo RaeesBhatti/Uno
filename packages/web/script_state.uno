@@ -1,4 +1,4 @@
-// uno:script_state -- portable framing for arbitrary codec text in HTML scripts.
+// pkg:web/script_state -- portable framing for arbitrary codec text in HTML scripts.
 // This module is optional: ordinary codecs remain format-neutral. Both SSR
 // writers and browser readers use these same Uno functions, with no host codec.
 

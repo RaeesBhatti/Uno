@@ -158,13 +158,6 @@ export function formatRfc3339(dt: DateTime): String {
 export function formatRfc3339Millis(dt: DateTime): String {
   return datePart(dt: dt) + "T" + timePart(dt: dt) + "." + pad(value: dt.millis,  width: 3) + "Z"
 }
-export function formatAwsAmzDate(dt: DateTime): String {
-  return formatAwsDateStamp(dt: dt) + "T" + pad(value: dt.hour,  width: 2)
-    + pad(value: dt.minute,  width: 2) + pad(value: dt.second,  width: 2) + "Z"
-}
-export function formatAwsDateStamp(dt: DateTime): String {
-  return pad(value: dt.year,  width: 4) + pad(value: dt.month,  width: 2) + pad(value: dt.day,  width: 2)
-}
 
 function weekdayName(index: Int): String {
   return match index { 0 => "Sun", 1 => "Mon", 2 => "Tue", 3 => "Wed", 4 => "Thu", 5 => "Fri", _ => "Sat" }

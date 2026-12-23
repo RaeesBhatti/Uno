@@ -8,7 +8,7 @@ import "uno:int" as int
 import "uno:codec" as codec
 import "uno:json" as json
 import "uno:schema" as schema
-import "uno:script_state" as scriptState
+import "pkg:web/script_state" as scriptState
 import { type Ordering, Less, Equal, Greater, Keep, Drop } from "uno:core"
 import "web:net/http_client" as http
 import { Header, type HttpClientError } from "web:net/http_client"

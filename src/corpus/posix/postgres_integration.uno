@@ -2,8 +2,8 @@ import "uno:bytes"
 import {
   TextParameter,
   NullParameter,
-} from "uno:postgres_wire"
-import "posix:postgres"
+} from "pkg:postgres/wire"
+import "pkg:postgres/client" as postgres
 import "posix:io"
 import {
   type PostgresError,
@@ -24,7 +24,7 @@ import {
   BatchConnectionLost,
   QueryResult,
   Row,
-} from "posix:postgres"
+} from "pkg:postgres/client"
 
 function testConfiguration(unused: Int): Result<Config, PostgresError> {
   if (unused != 0) {

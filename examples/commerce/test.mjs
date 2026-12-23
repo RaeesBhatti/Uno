@@ -99,7 +99,7 @@ const html = async (path, headers = {}) => {
   return { status: response.status, headers: response.headers, text: await response.text() };
 };
 const productOrder = (text) => [...text.matchAll(/<li class="aspect-square transition-opacity animate-fadeIn"><a class="[^"]*" href="\/product\/([a-z0-9-]+)"/g)].map((m) => m[1]);
-// `uno:script_state` frames the cart state JSON as `uno-state-v1:<json>`;
+// `pkg:web/script_state` frames the cart state JSON as `uno-state-v1:<json>`;
 // the fixture text contains no characters the frame escapes.
 const cartState = (text) => JSON.parse(text.match(/<script id="uno-cart" type="application\/json">uno-state-v1:([\s\S]*?)<\/script>/)[1]);
 

@@ -21,7 +21,7 @@ import "file:./reactive.uno" as reactive
 import { type Store } from "file:./reactive.uno"
 import "uno:codec" as codec
 import { type Codec } from "uno:codec"
-import "uno:script_state" as scriptState
+import "file:../script_state.uno" as scriptState
 import { type DecodeError, type EncodeError } from "uno:core"
 import "uno:log" as log
 
@@ -131,7 +131,7 @@ export function ssrRoot<Model>(rootId: String, model: Model, view: (model: Model
 }
 
 /// Encode the model once through the same codec used for client restoration,
-/// then frame arbitrary codec text through portable uno:script_state.
+/// then frame arbitrary codec text through portable pkg:web/script_state.
 /// Encoding failure returns an error before a state script can be rendered.
 export function ssrState<Model>(
   model: Model,

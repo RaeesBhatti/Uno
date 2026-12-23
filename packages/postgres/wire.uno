@@ -1,4 +1,4 @@
-// uno:postgres_wire — pure PostgreSQL v3 framing and codecs.
+// pkg:postgres/wire — pure PostgreSQL v3 framing and codecs.
 // Transport, scheduling, TLS, and pooling deliberately live above/beside this
 // module; no PostgreSQL protocol behavior is implemented in the native runtime.
 

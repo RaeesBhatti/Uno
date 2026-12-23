@@ -1,9 +1,9 @@
 // Optional browser bindings snapshot through the canonical portable renderer.
 import "uno:html" as html
-import "file:../../packages/web/browser/ui.uno" as ui
-import { type VNode, Prop } from "file:../../packages/web/browser/ui.uno"
-import "file:../../packages/web/browser/reactive.uno" as reactive
-import { type Store } from "file:../../packages/web/browser/reactive.uno"
+import "pkg:web/browser/ui" as ui
+import { type VNode, Prop } from "pkg:web/browser/ui"
+import "pkg:web/browser/reactive" as reactive
+import { type Store } from "pkg:web/browser/reactive"
 import "uno:dict" as dict
 import { type Dict, Entry } from "uno:dict"
 

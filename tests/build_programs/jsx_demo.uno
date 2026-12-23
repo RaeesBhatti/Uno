@@ -1,5 +1,5 @@
-import "file:../../packages/web/browser/ui.uno"
-import { Prop } from "file:../../packages/web/browser/ui.uno"
+import "pkg:web/browser/ui"
+import { Prop } from "pkg:web/browser/ui"
 
 export function main(): Int {
   let node = ui.el(

@@ -1,7 +1,7 @@
-import "file:../../packages/web/browser/ui.uno"
-import { type VNode, type UiEvent, Click } from "file:../../packages/web/browser/ui.uno"
-import "file:../../packages/web/browser/reactive.uno" as reactive
-import { type Store } from "file:../../packages/web/browser/reactive.uno"
+import "pkg:web/browser/ui"
+import { type VNode, type UiEvent, Click } from "pkg:web/browser/ui"
+import "pkg:web/browser/reactive" as reactive
+import { type Store } from "pkg:web/browser/reactive"
 import "uno:int"
 
 type Model =

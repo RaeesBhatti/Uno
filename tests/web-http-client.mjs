@@ -35,6 +35,8 @@ function compile({ arguments: args }) {
 
 try {
   await cp(join(repository, "lib"), library, { recursive: true });
+  // The example clients import packages, which resolve beside the library.
+  await cp(join(repository, "packages/web"), join(scratch, "packages/web"), { recursive: true });
   await cp(join(compilerLibrary, ".uno-distribution-version"), join(library, ".uno-distribution-version"));
   await new Promise((resolveListen, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolveListen); });
   const url = `http://127.0.0.1:${server.address().port}`;

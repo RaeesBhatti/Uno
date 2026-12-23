@@ -156,8 +156,8 @@ node examples/dashboard/integration.mjs ./bin/uno "$host_triple"
 
 # Supply real artifacts from the current compiler; omitting these arguments
 # exercises only host/surface checks and is not release validation.
-node tests/app-state-boundary.mjs /absolute/todo/main.mjs /absolute/todo/std/uno/script_state.mjs
-node tests/script-state-html.mjs /absolute/todo/std/uno/script_state.mjs /absolute/todo/main.mjs
+node tests/app-state-boundary.mjs /absolute/todo/main.mjs /absolute/todo/pkg/web/script_state.mjs
+node tests/script-state-html.mjs /absolute/todo/pkg/web/script_state.mjs /absolute/todo/main.mjs
 ```
 
 The Chromium regression verifies HTML tokenization and script-state safety. The

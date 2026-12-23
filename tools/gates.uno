@@ -687,6 +687,7 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "aes_gcm_demo", source: "tests/build_programs/aes_gcm_demo.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "crypto_signature_provider", source: "tests/build_programs/crypto_signature_provider.uno", check: NativeExpected(profile: FastNative, expected: 0)),
     NativeCase(name: "wrapper_representation", source: "tests/build_programs/wrapper_representation.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "aws_sigv4_demo", source: "tests/build_programs/aws_sigv4_demo.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "postgres_wire_demo", source: "tests/build_programs/postgres_wire_demo.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "postgres_api_demo", source: "tests/build_programs/postgres_api_demo.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "websocket_demo", source: "tests/build_programs/websocket_demo.uno", check: NativeZero(profile: FastNative)),
@@ -1478,7 +1479,7 @@ export function webPrograms(uno: String): Int {
       "web_crypto_demo", "crypto_demo", "crypto_hash_vectors", "aes_gcm_demo",
       "crypto_streaming_web", "data_numerics_demo", "string_text_demo",
       "wrapper_representation",
-      "postgres_wire_demo",
+      "postgres_wire_demo", "aws_sigv4_demo",
       "websocket_demo",
       "http_demo",
       "void_pattern", "jsx_demo", "managed_reactive_demo",
@@ -1563,7 +1564,7 @@ export function webPrograms(uno: String): Int {
         cmd: "node",
         args: [
           "tests/todo-ssr-runner.mjs", todoOut + "-deploy/main.mjs",
-          todoOut + "/std/uno/script_state.mjs",
+          todoOut + "/pkg/web/script_state.mjs",
         ],
         seconds: 20,
       )
@@ -1588,7 +1589,7 @@ export function webPrograms(uno: String): Int {
   let todoBoundary = if (todoRun == 0) {
     produce releaseRunners(runners: [
       ReleaseRunner(name: "app state host and compiled Todo codecs", args: [
-        "tests/app-state-boundary.mjs", todoOut + "-deploy/main.mjs", todoOut + "/std/uno/script_state.mjs",
+        "tests/app-state-boundary.mjs", todoOut + "-deploy/main.mjs", todoOut + "/pkg/web/script_state.mjs",
       ], seconds: 30),
     ], fail: 0)
   } else {
@@ -1598,7 +1599,7 @@ export function webPrograms(uno: String): Int {
   let todoHtml = if (todoRun == 0 && chromiumReady == 0) {
     produce releaseRunners(runners: [
       ReleaseRunner(name: "compiled script-state HTML tokenizer security", args: [
-        "tests/script-state-html.mjs", todoOut + "/std/uno/script_state.mjs", todoOut + "-deploy/main.mjs",
+        "tests/script-state-html.mjs", todoOut + "/pkg/web/script_state.mjs", todoOut + "-deploy/main.mjs",
       ], seconds: 90),
     ], fail: 0)
   } else {

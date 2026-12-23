@@ -1,4 +1,4 @@
-//! Pure Uno WHATWG URL library (`uno:url` / `uno:urlpattern`) — typecheck + demo.
+//! Pure Uno WHATWG URL library (`uno:url` / `pkg:web/url_pattern`) — typecheck + demo.
 //!
 //! Authority: R-URL-1 / `.context/url/PLAN.md`.
 
@@ -53,9 +53,9 @@ fn lib_url_modules_typecheck_individually() {
         "lib/std/uno/url/percent.uno",
         "lib/std/uno/internal/url_host.uno",
         "lib/std/uno/url.uno",
-        "lib/std/uno/urlpattern/tokenize.uno",
-        "lib/std/uno/urlpattern/parts.uno",
-        "lib/std/uno/urlpattern.uno",
+        "packages/web/url_pattern/tokenize.uno",
+        "packages/web/url_pattern/parts.uno",
+        "packages/web/url_pattern.uno",
     ] {
         let path = root().join(rel);
         let (code, stdout, stderr) = run_cli(&["check", path.to_str().unwrap()]);

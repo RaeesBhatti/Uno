@@ -1492,7 +1492,7 @@ trust boundary of pure protocol code.
 
 ## R-URL-2 — No pure proposition returns in `lib/url` (2026-07-21)
 
-Functions in `lib/std/url/**` and `lib/std/urlpattern/**` must not return pure
+Functions in `lib/std/uno/url/**` and `packages/web/url_pattern/**` must not return pure
 **`Bool`** (R-NO-PROP). Prefer encode/parse results, domain ADTs that drive
 different actions, or `Option`/`Result` with a used payload. Presence checks
 return `Option` and use R-TOBOOL in boolean contexts: `if (specialScheme(s))`,
@@ -2806,7 +2806,7 @@ without braces) is **not** rewritten.
 ## R-URLPATTERN-1 — Pure Uno URL Pattern Phase 1 (2026-07-22)
 
 Implement a pure Uno subset of the [URL Pattern Standard](https://urlpattern.spec.whatwg.org/)
-as `uno:urlpattern` (`lib/std/urlpattern.uno`). Spec snapshots live in `.context/urlpattern/`.
+as `pkg:web/url_pattern` (`packages/web/url_pattern.uno`). Spec snapshots live in `.context/urlpattern/`.
 
 **In scope:** tokenize, part-list parse/match, constructor-string create, component
 init, `exec` / `matchUrl` against `uno:url` parses. Matching uses an explicit part-list
@@ -3577,6 +3577,11 @@ which is Node tooling rather than an importable package.
   `uno:<name>`, and a `file:` import of the same source names the same module.
 - **Targets.** Packages have no target of their own. The whole module graph is
   checked, so a package that imports `posix:*` is rejected in a web build.
+- **Contents.** Vendor protocols, document formats and web-framework pieces are
+  packages: `pkg:postgres/{client,wire}`, `pkg:aws/sigv4`,
+  `pkg:formats/{xml,yaml_frontmatter}`, `pkg:web/{script_state,url_pattern}`
+  beside the existing server and browser modules. A module of a package imports
+  its siblings with `file:`, so a copied package stays consistent.
 - **Web artifacts.** Package modules are emitted under `pkg/`, as standard
   modules are under `std/`. They do not widen the source root that names user
   modules.

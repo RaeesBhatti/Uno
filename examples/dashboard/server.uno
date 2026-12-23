@@ -5,8 +5,8 @@ import "uno:list" as list
 import { type HttpError } from "uno:http"
 import { type DatabaseError } from "file:./database.uno"
 import "file:./text.uno" as textLib
-import "file:../../packages/web/server.uno" as web
-import { type Error, Error, RequestContext, Transition, Opened, WaitForRequests } from "file:../../packages/web/server.uno"
+import "pkg:web/server" as web
+import { type Error, Error, RequestContext, Transition, Opened, WaitForRequests } from "pkg:web/server"
 import "uno:http" as http
 import { type Request, type Response, type Header, Get, Head, Post, Put, Delete } from "uno:http"
 import "uno:codec" as codec
@@ -23,10 +23,10 @@ import "uno:int" as int
 import "uno:time/date" as date
 import "uno:dict" as dict
 import { type Dict } from "uno:dict"
-import { TextParameter } from "uno:postgres_wire"
+import { TextParameter } from "pkg:postgres/wire"
 import "posix:net" as net
-import "posix:postgres" as pg
-import { type Config } from "posix:postgres"
+import "pkg:postgres/client" as pg
+import { type Config } from "pkg:postgres/client"
 import "posix:env" as env
 import "posix:io" as io
 import "posix:fs" as fs

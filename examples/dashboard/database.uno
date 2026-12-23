@@ -1,6 +1,6 @@
-import "posix:postgres" as pg
-import { type Config, QuerySucceeded, QueryRejected, QueryInvalid, QueryConnectionLost, QueryResult, Row } from "posix:postgres"
-import { type Parameter, TextParameter } from "uno:postgres_wire"
+import "pkg:postgres/client" as pg
+import { type Config, QuerySucceeded, QueryRejected, QueryInvalid, QueryConnectionLost, QueryResult, Row } from "pkg:postgres/client"
+import { type Parameter, TextParameter } from "pkg:postgres/wire"
 import "uno:bytes" as bytes
 import "uno:codec" as codec
 import { type Codec } from "uno:codec"

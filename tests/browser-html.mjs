@@ -64,6 +64,8 @@ try {
   // An installed distribution may be read-only; copies are scratch space.
   assert.equal(spawnSync("chmod", ["-R", "u+w", selectedLibrary]).status, 0);
   await cp(join(repository, "lib"), selectedLibrary, { recursive: true });
+  // Packages resolve beside the selected library.
+  await cp(join(repository, "packages/web"), join(workspace, "packages/web"), { recursive: true });
   // Old distributions must not provide compatibility framework modules.
   for (const name of ["ui.uno", "app.uno", "reactive.uno", "app_shim.mjs", "reactive_shim.mjs", "reactive_ui_shim.mjs", "ui_dom_shim.mjs"]) {
     await rm(join(selectedLibrary, "std/web", name), { force: true });

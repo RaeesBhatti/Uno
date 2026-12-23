@@ -92,8 +92,9 @@ function installDistribution(from: String, prefix: String): Result<Installed, In
     Err(error) => Err(InstallError(message: error.message + "; retained " + bundle, failure: error.failure)),
     Ok(value) => Ok(value),
   }
-  let probe = "import \"uno:string\"\nexport function main(): Int {\n"
-    + "  return if (string.concat(left: \"installed \", right: \"uno\") == \"installed uno\") { produce 0 } else { produce 1 }\n}\n"
+  let probe = "import \"uno:string\"\nimport \"pkg:formats/xml\" as xml\nexport function main(): Int {\n"
+    + "  let installed = string.concat(left: \"installed \", right: \"<uno>\")\n"
+    + "  return if (xml.escapeXml(text: installed) == \"installed &lt;uno&gt;\") { produce 0 } else { produce 1 }\n}\n"
   try match hostFs.writeText(file: scratch + "/main.uno", contents: probe) {
     Err(error) => Err(InstallError(
       message: "cannot write install probe: " + error.message + "; retained bundle " + bundle + " and external project " + scratch,

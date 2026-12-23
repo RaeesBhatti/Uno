@@ -1,12 +1,12 @@
-import "file:../../packages/web/browser/ui.uno" as ui
-import { type VNode, type UiEvent, Submit, Click, Input, KeyDown, Prop } from "file:../../packages/web/browser/ui.uno"
-import "file:../../packages/web/browser/reactive.uno" as reactive
-import { type Store } from "file:../../packages/web/browser/reactive.uno"
-import "file:../../packages/web/browser/app.uno" as app
+import "pkg:web/browser/ui" as ui
+import { type VNode, type UiEvent, Submit, Click, Input, KeyDown, Prop } from "pkg:web/browser/ui"
+import "pkg:web/browser/reactive" as reactive
+import { type Store } from "pkg:web/browser/reactive"
+import "pkg:web/browser/app" as app
 import "web:net/http_client" as http
 import { type Method, Get, Post, Put, Delete, Header } from "web:net/http_client"
-import "file:../../packages/web/browser/forms.uno" as forms
-import "file:../../packages/web/browser/html.uno" as portable
+import "pkg:web/browser/forms" as forms
+import "pkg:web/browser/html" as portable
 import "uno:codec" as codec
 import "uno:form" as form
 import "uno:log" as log

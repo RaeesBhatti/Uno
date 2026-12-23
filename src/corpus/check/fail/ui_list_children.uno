@@ -1,5 +1,5 @@
-import "file:../../../../packages/web/browser/ui.uno"
-import { type VNode } from "file:../../../../packages/web/browser/ui.uno"
+import "pkg:web/browser/ui"
+import { type VNode } from "pkg:web/browser/ui"
 import "uno:list"
 
 function row(value: String): VNode {

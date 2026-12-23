@@ -1,10 +1,10 @@
-// Runtime smoke checks for uno:urlpattern (URL Pattern Phase 1).
+// Runtime smoke checks for pkg:web/url_pattern (URL Pattern Phase 1).
 import "uno:dict"
 import "uno:option"
-import "uno:urlpattern" as pattern
-import { Matched, MatchFailed, NoMatch, UrlPatternInit } from "uno:urlpattern"
-import "file:../../lib/std/uno/urlpattern/parts.uno" as parts
-import { CaseSensitive, EncodeIdentity } from "file:../../lib/std/uno/urlpattern/parts.uno"
+import "pkg:web/url_pattern" as pattern
+import { Matched, MatchFailed, NoMatch, UrlPatternInit } from "pkg:web/url_pattern"
+import "pkg:web/url_pattern/parts" as parts
+import { CaseSensitive, EncodeIdentity } from "pkg:web/url_pattern/parts"
 
 export function main(): Int {
   // Pathname-only style via full constructor string

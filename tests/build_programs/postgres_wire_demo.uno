@@ -1,6 +1,6 @@
 import "uno:bytes"
 import { type Bytes } from "uno:bytes"
-import "uno:postgres_wire" as wire
+import "pkg:postgres/wire" as wire
 import {
   NeedMore,
   Decoded,
@@ -14,7 +14,7 @@ import {
   TextParameter,
   NullParameter,
   BatchStatement,
-} from "uno:postgres_wire"
+} from "pkg:postgres/wire"
 
 function append(left: Bytes, right: Bytes): Bytes {
   return bytes.concat(left: left, right: right)

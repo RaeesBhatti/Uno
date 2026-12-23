@@ -1,5 +1,5 @@
 // WHATWG URL Pattern — pure Uno Phase 1 subset.
-// See lib/std/urlpattern/README.md and .context/urlpattern/docs/.
+// See packages/web/url_pattern/README.md.
 //
 // In scope: tokenize, parse part lists, part-list matching (no custom regexp),
 // create from shorthand string or component init, exec/test against URL strings.
@@ -22,7 +22,7 @@ import {
   EncodeFragment,
   EncodeUserinfo,
 } from "uno:url/percent"
-import "file:./urlpattern/parts.uno"
+import "file:./url_pattern/parts.uno"
 import {
   type Part,
   type PatternOptions,
@@ -48,8 +48,8 @@ import {
   EncodeAsPathname,
   EncodeAsSearch,
   EncodeAsHash,
-} from "file:./urlpattern/parts.uno"
-import "file:./urlpattern/tokenize.uno"
+} from "file:./url_pattern/parts.uno"
+import "file:./url_pattern/tokenize.uno"
 import {
   type Token,
   type TokenType,
@@ -68,7 +68,7 @@ import {
   TokInvalidChar,
   Strict,
   Lenient,
-} from "file:./urlpattern/tokenize.uno"
+} from "file:./url_pattern/tokenize.uno"
 
 // ── Public types ───────────────────────────────────────────────────────
 

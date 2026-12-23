@@ -1,4 +1,4 @@
-// posix:postgres — linear PostgreSQL v3 client over posix:net/tcp or posix:net/tls.
+// pkg:postgres/client — linear PostgreSQL v3 client over posix:net/tcp or posix:net/tls.
 // Framing and authentication are Uno code. The native boundary remains TCP,
 // bounded waiting, bytes, and portable cryptographic kernels.
 
@@ -10,7 +10,7 @@ import "uno:identity" as identities
 import { type Identity, SameIdentity, DifferentIdentity } from "uno:identity"
 import "uno:int"
 import "uno:list"
-import "uno:postgres_wire" as wire
+import "file:./wire.uno" as wire
 import {
   type Parameter,
   type BatchStatement,
@@ -51,7 +51,7 @@ import {
   NeedMoreAt,
   DecodedAt,
   DecodeFailedAt,
-} from "uno:postgres_wire"
+} from "file:./wire.uno"
 import "uno:string"
 import "posix:clock" as clock
 import "posix:net/tcp" as tcp
@@ -1624,7 +1624,7 @@ type ScramAttributes = ScramAttributes(
 type ScramError = ScramError(message: String)
 
 let maximumBufferedBytes: Int = 67108864
-// CloseComplete ('3'), which uno:postgres_wire decodes as UnknownMessage.
+// CloseComplete ('3'), which pkg:postgres/wire decodes as UnknownMessage.
 let closeCompleteTag: Int = 51
 let notificationTag: Int = 65
 

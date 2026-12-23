@@ -3,11 +3,11 @@
 //   uno build examples/todo/main.uno --target web --out examples/todo/dist
 //   cd examples/todo && python3 -m http.server 8766
 
-import "file:../../packages/web/browser/ui.uno"
-import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit, KeyDown } from "file:../../packages/web/browser/ui.uno"
-import "file:../../packages/web/browser/app.uno"
-import "file:../../packages/web/browser/reactive.uno" as reactive
-import { type Store, type Signal } from "file:../../packages/web/browser/reactive.uno"
+import "pkg:web/browser/ui"
+import { type VNode, type Prop, Prop, type UiEvent, Click, Input, Submit, KeyDown } from "pkg:web/browser/ui"
+import "pkg:web/browser/app"
+import "pkg:web/browser/reactive" as reactive
+import { type Store, type Signal } from "pkg:web/browser/reactive"
 import "uno:dict" as dict
 import { type Dict, Entry } from "uno:dict"
 import { Keep, Drop, type DecodeError, type EncodeError, EncodeError } from "uno:core"

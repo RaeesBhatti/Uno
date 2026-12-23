@@ -24,5 +24,5 @@ The entry imports `uno:url/percent` and the private `uno:internal/url_host`.
 
 ## Related
 
-- **`uno:urlpattern`** — `lib/std/uno/urlpattern.uno` + `lib/std/uno/urlpattern/*`
+- **`pkg:web/url_pattern`** — `packages/web/url_pattern.uno` and `packages/web/url_pattern/`
 - Design rules: DECISIONS **R-URL-1**, **R-URL-2**, **R-NO-PROP**

@@ -1,5 +1,5 @@
 // The state a server-rendered page hands to the browser program, in two
-// `uno:script_state`-framed scripts: the page state (what the page is and the
+// `pkg:web/script_state`-framed scripts: the page state (what the page is and the
 // navigation data the browser renders into overlays), which is static per
 // route and prerendered at startup, and the visitor's server cart, encoded
 // per request. Each schema is encoded natively and decoded in the browser.

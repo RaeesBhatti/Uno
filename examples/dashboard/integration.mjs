@@ -68,7 +68,7 @@ try {
  const client=await import(pathToFileURL(assembled.entry));assert.equal(typeof client.boot,'function');
  // Decode via the actual compiler-emitted canonical protocol, not a test replica.
  const manifest=JSON.parse(await readFile(manifestPath,'utf8'));
- const stateModule=manifest.modules.find(row=>row.source===join(manifest.libraryRoot,'std/uno/script_state.uno'));
+ const stateModule=manifest.modules.find(row=>row.source===join(manifest.libraryRoot,'../packages/web/script_state.uno'));
  assert.ok(stateModule,'compiler manifest must include the canonical script-state module');
  const scriptState=await import(pathToFileURL(join(coreWeb,stateModule.output)));
  for(const wire of ['', '<!--<script>', '%3c%25%', '\0\r\n🙂']) {

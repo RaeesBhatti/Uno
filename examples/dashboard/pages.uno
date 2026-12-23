@@ -1,4 +1,4 @@
-import "uno:script_state" as scriptState
+import "pkg:web/script_state" as scriptState
 import "uno:html" as html
 import { type Node, Prop } from "uno:html"
 import "uno:list" as list

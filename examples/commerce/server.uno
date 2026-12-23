@@ -1,8 +1,8 @@
 // The native storefront server. It validates its configuration, the catalog
 // fixture and the build's assets before listening, then serves every route
 // of the reference app (see README.md for the route table and deviations).
-import "file:../../packages/web/server.uno" as web
-import { type Config, type Error, Error, Opened, type RequestContext, type Transition, Transition, WaitForRequests } from "file:../../packages/web/server.uno"
+import "pkg:web/server" as web
+import { type Config, type Error, Error, Opened, type RequestContext, type Transition, Transition, WaitForRequests } from "pkg:web/server"
 import "uno:http" as http
 import { type Request, type Response, type Header, type HttpError, type Method, Get, Head, Post, Put, Delete, Patch, Options } from "uno:http"
 import "uno:bytes" as bytes
@@ -23,7 +23,7 @@ import "uno:json_value" as jsonValue
 import { JsonObject, JsonString } from "uno:json_value"
 import "uno:crypto" as crypto
 import { type CryptoError } from "uno:crypto"
-import "uno:script_state" as scriptState
+import "pkg:web/script_state" as scriptState
 import "uno:html" as ui
 import { type Node } from "uno:html"
 import { Keep, Drop } from "uno:core"

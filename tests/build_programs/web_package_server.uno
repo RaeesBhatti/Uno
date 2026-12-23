@@ -1,8 +1,8 @@
-import "file:../../packages/web/server.uno" as web
+import "pkg:web/server" as web
 import {
   type Config, type Error, Error, Opened,
   type RequestContext, type Transition, Transition, StopWhenIdle,
-} from "file:../../packages/web/server.uno"
+} from "pkg:web/server"
 import "uno:http" as http
 import { Head } from "uno:http"
 import "uno:bytes"

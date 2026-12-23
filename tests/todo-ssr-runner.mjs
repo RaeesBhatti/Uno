@@ -7,7 +7,7 @@ if (!modulePath) throw new Error("usage: todo-ssr-runner.mjs <compiled-module>")
 
 const todoUrl = pathToFileURL(modulePath);
 const todo = await import(todoUrl);
-const stateUrl = process.argv[3] ? pathToFileURL(process.argv[3]) : new URL("./std/uno/script_state.mjs", todoUrl);
+const stateUrl = process.argv[3] ? pathToFileURL(process.argv[3]) : new URL("./pkg/web/script_state.mjs", todoUrl);
 const scriptState = await import(stateUrl);
 
 function requireText(haystack, needle, label) {

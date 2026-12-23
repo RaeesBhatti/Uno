@@ -609,7 +609,7 @@ export type Shell = Shell(
 )
 
 /// The complete HTML document.
-/// `pageState` and `cartState` are `uno:script_state` frames.
+/// `pageState` and `cartState` are `pkg:web/script_state` frames.
 export function document(shell: Shell, head: List<Node>, nav: Node, main: List<Node>, pageState: String, cartState: String): String {
   let page = <html lang="en" class="geistsans_d5a4f12f-module__t0IYsq__variable">
     <head>

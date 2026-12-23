@@ -1,4 +1,4 @@
-import "posix:postgres"
+import "pkg:postgres/client" as postgres
 
 export function main(): Int {
   let invalidRejected = match postgres.config(

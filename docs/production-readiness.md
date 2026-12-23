@@ -96,7 +96,7 @@ and full native/browser/distribution release acceptance remain open.
   application behaviors. Routing, sessions, rendering policy and application
   state belong in libraries and applications, not compiler intrinsics.
 - Browser UI, reactive stores and resumable applications now live in
-  `packages/web/browser`, imported through ordinary `file:` modules. Their
+  `packages/web/browser`, imported as `pkg:web/browser/…` modules. Their
   JavaScript shims use an explicit runtime import map; assembly binds that map
   to the compiler manifest's selected runtime, including relocated libraries.
 - Development serving, asset assembly and rebuild orchestration belong in

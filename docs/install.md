@@ -14,7 +14,7 @@ usual POSIX `cp`, `mkdir`, `mktemp`, `ln`, and `rm` tools. Put GNU `timeout` in
 `PATH` for gates that inherit terminal streams. Captured commands use the native
 process API's explicit deadlines and output limits.
 It checks the compiler's release against `src/version.uno`, copies the compiler
-and the complete library/runtime tree, and checks, builds, and executes a small
+and the complete library/runtime and `pkg:` package trees, and checks, builds, and executes a small
 external project for both native and web targets. Failed validation reports the
 retained bundle and project paths and leaves the current installation in place.
 
@@ -29,6 +29,7 @@ prefix/
       .uno-distribution-version
       std/
       runtime/
+    packages/
 ```
 
 The public link is published with a same-directory atomic rename after all
@@ -39,7 +40,7 @@ relative public link. Copying only `bin/uno` does not create a distribution.
 
 Add `prefix/bin` to `PATH`. Installed commands work from unrelated directories
 without `UNO_LIB`: Uno resolves its actual executable, follows the public link,
-and selects that generation's sibling `lib` tree. Linux uses `/proc/self/exe`;
+and selects that generation's sibling `lib` tree and the `packages` beside it. Linux uses `/proc/self/exe`;
 macOS uses `_NSGetExecutablePath`. The resolver never searches the application
 directory for a library. It validates and snapshots that root once per compiler
 invocation; all graph loading, emission, LSP requests, and worker threads use

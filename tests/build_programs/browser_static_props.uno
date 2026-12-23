@@ -1,7 +1,7 @@
-import "file:../../packages/web/browser/ui.uno" as ui
-import { type VNode, type UiEvent, Prop } from "file:../../packages/web/browser/ui.uno"
-import "file:../../packages/web/browser/reactive.uno" as reactive
-import { type Store } from "file:../../packages/web/browser/reactive.uno"
+import "pkg:web/browser/ui" as ui
+import { type VNode, type UiEvent, Prop } from "pkg:web/browser/ui"
+import "pkg:web/browser/reactive" as reactive
+import { type Store } from "pkg:web/browser/reactive"
 
 function checkbox(value: String): VNode {
   return ui.el(tag: "input", props: [Prop(name: "type", value: "checkbox"), Prop(name: "checked", value: value)], children: [])

@@ -1,4 +1,4 @@
-import { type VNode, El } from "file:../../packages/web/browser/ui.uno"
+import { type VNode, El } from "pkg:web/browser/ui"
 
 export function forged(): VNode {
   return El(name: "1div", props: [], children: [])

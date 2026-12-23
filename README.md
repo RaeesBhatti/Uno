@@ -6,8 +6,9 @@ a Language Server Protocol subset.
 
 The compiler, native runtime, and bootstrap/install tooling are implemented in
 Uno (`src/`, `lib/std/`, `tools/`). Optional application and development packages
-live in `packages/`; browser UI, projected state, and resumable applications are
-optional `file:` packages. The web asset assembler uses Node and esbuild. POSIX builds emit the complete runtime as
+live in [`packages/`](packages/README.md); PostgreSQL, AWS request signing, XML,
+browser UI, and resumable applications are optional `pkg:` packages. The web
+asset assembler uses Node and esbuild. POSIX builds emit the complete runtime as
 LLVM IR plus exact C adapters for explicitly imported host APIs, then link
 those generated files with clang. No handwritten C runtime, Rust/cargo, or
 bash scripts are required after a seed binary exists (`bin/uno`).
@@ -175,7 +176,7 @@ An import names its module with a scheme and a one- or two-level name:
 | `uno:` | Portable language library: types and collections (`uno:list`, `uno:u64`, `uno:json`, …) at the top level, and the groups `uno:bytes/builder`, `uno:text/{builder,bounded,unicode,regex,glob}`, `uno:time/{date,datetime}`, `uno:url/percent` and `uno:ffi/storage` |
 | `posix:` | Operating-system capabilities (`posix:fs`, `posix:process`, …) and the groups `posix:io/`, `posix:net/`, `posix:compress/`, `posix:crypto/` and `posix:ffi/`; see [the POSIX library](docs/posix-stdlib.md) |
 | `web:` | Browser capabilities: `web:clock`, `web:crypto`, `web:net/http_client`, `web:net/ws` |
-| `pkg:` | First-party packages in `packages/`, distributed with the compiler but not part of the standard library |
+| `pkg:` | [First-party packages](packages/README.md), distributed with the compiler but not part of the standard library: `pkg:postgres/`, `pkg:aws/`, `pkg:formats/` and `pkg:web/` |
 | `file:` | Your own modules, by path |
 
 Modules below an `internal/` directory are private to the standard library.
@@ -217,7 +218,7 @@ Libraries (`lib.uno`, `gates.uno`) are imported by the scripts — not run direc
 | `bin/uno` | Seed / day-to-day compiler |
 | `lib/runtime/` | JS runtime |
 | `lib/std/` | Standard library |
-| `packages/` | Optional web framework and development tooling |
+| `packages/` | First-party `pkg:` packages and development tooling |
 | `proofs/` | Laws and checked proofs for compiler helpers and production List operations |
 | `zed-extension/` | Zed extension (Tree-sitter + `uno lsp` bridge) |
 | `tree-sitter-uno/` | Grammar + editor queries |

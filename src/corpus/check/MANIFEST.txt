@@ -419,3 +419,5 @@ pass/concurrency_channel_annotated.uno pass
 fail/internal_uno_import.uno fail
 fail/internal_posix_import.uno fail
 fail/internal_file_import.uno fail
+pass/pkg_formats_xml.uno pass
+pass/pkg_postgres_wire.uno pass
