@@ -8,9 +8,6 @@ import "file:./check.uno" as check
 import "file:./names.uno" as nameRoles
 import { type LoadedModule, SourceImplementation, CanonicalRuntime, OptimizedWebRuntime } from "file:./modules.uno"
 import { type Span, Span } from "file:./diag.uno"
-import {
-  type ImportedFunction,
-} from "file:./check.uno"
 import "file:./util.uno" as util
 import { type Pred, Yes, No } from "file:./util.uno"
 import "file:./ast.uno" as ast
@@ -146,10 +143,15 @@ type Proof = Proof(path: String, loaded: LoadedModule, target: ProofTarget, para
 type FunctionRef = FunctionRef(path: String, loaded: LoadedModule, name: String, decl: Decl)
 type TypeRef = TypeRef(path: String, loaded: LoadedModule, name: String, decl: Decl)
 type ConstructorRef = ConstructorRef(path: String, typeName: String, name: String, decl: Ctor)
+// A run fixes the source graph, backend and unique proof for each law. Keep
+// completed results separate from the active paths used for cycle detection.
+type ProofCache = ProofCache(verified: List<VerifiedLaw>, eligible: List<String>)
+type VerifiedLaw = VerifiedLaw(id: String, feedback: List<ProofFeedback>)
+type CheckedValue<T> = CheckedValue(value: T, cache: ProofCache)
 type LawVerification =
-  | LawVerified(feedback: List<ProofFeedback>)
+  | LawVerified(feedback: List<ProofFeedback>, cache: ProofCache)
   | LawRejected(feedback: List<ProofFeedback>)
-type ProofStepChecked = ProofStepChecked(fixed: Option<RecursiveChoice>, feedback: List<ProofFeedback>)
+type ProofStepChecked = ProofStepChecked(fixed: Option<RecursiveChoice>, feedback: List<ProofFeedback>, cache: ProofCache)
 type ProofStepFailure = ProofStepFailure(prior: List<ProofFeedback>, failure: ProofFeedback)
 
 type Term =
@@ -252,7 +254,7 @@ export function prove(
         entryModules: entryModules,
         lawModules: lawModules,
         proofModules: proofModules,
-        active: [],
+        cache: ProofCache(verified: [], eligible: []),
         proved: 0,
         feedback: [],
       ),
@@ -544,16 +546,19 @@ function importAliasPath(alias: String, loaded: LoadedModule): Option<String> {
   return importAliasPathGo(alias: alias, fromPath: loaded.path, imports: loaded.module.imports)
 }
 
+function importAlias(imp: Import): String {
+  return match imp {
+    ImpAlias(path: _, name: name, span: _) => name,
+    ImpPlain(path: path, span: _) => plainAlias(path: path),
+    ImpNamed(path: path, items: _, span: _) => nameRoles.protocolModuleAlias(importPath: path),
+  }
+}
+
 function importAliasPathGo(alias: String, fromPath: String, imports: List<Import>): Option<String> {
   return match imports {
     [] => None,
     [imp, ...rest] => {
-      let importedAlias = match imp {
-        ImpAlias(path: _, name: name, span: _) => name,
-        ImpPlain(path: path, span: _) => plainAlias(path: path),
-        ImpNamed(path: path, items: _, span: _) => nameRoles.protocolModuleAlias(importPath: path),
-      }
-      produce if (importedAlias == alias) {
+      produce if (importAlias(imp: imp) == alias) {
         let canonical = importSourcePath(imp: imp, fromPath: fromPath)
         produce if (canonical == "") { produce None } else { produce Some(canonical) }
       } else {
@@ -699,11 +704,10 @@ function missingLawGoal(
   if (targetTypeIssue != "") {
     return Err(VerifyError(message: targetTypeIssue))
   }
-  let dependencyIssue = lawDependencyEligibility(law: law, entryModules: entryModules, backend: backend)
-  if (dependencyIssue != "") {
-    return Err(VerifyError(message: dependencyIssue))
+  return match lawDependencyEligibility(law: law, entryModules: entryModules, backend: backend, cache: ProofCache(verified: [], eligible: [])) {
+    Err(issue) => Err(issue),
+    Ok(_) => lawGoal(law: law, context: context, entryModules: entryModules, fuel: 4096),
   }
-  return lawGoal(law: law, context: context, entryModules: entryModules, fuel: 4096)
 }
 
 function findOrphanProofDecl(laws: List<Law>, proofs: List<Proof>): Option<ProofFeedback> {
@@ -782,7 +786,7 @@ function verifyLaws(
   entryModules: List<LoadedModule>,
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
-  active: List<String>,
+  cache: ProofCache,
   proved: Int,
   feedback: List<ProofFeedback>,
 ): ProofReport {
@@ -817,21 +821,22 @@ function verifyLaws(
         entryModules: entryModules,
         lawModules: lawModules,
         proofModules: proofModules,
-        active: active,
+        active: [],
+        cache: cache,
       ) {
         LawRejected(lawFeedback) => ProofReport(
           report: proofFailureMessageAtEnd(feedback: lawFeedback),
           proved: proved,
           feedback: appendProofFeedback(left: feedback, right: lawFeedback),
         ),
-        LawVerified(lawFeedback) => verifyLaws(
+        LawVerified(feedback: lawFeedback, cache: next) => verifyLaws(
           pending: rest,
           allLaws: allLaws,
           proofs: proofs,
           entryModules: entryModules,
           lawModules: lawModules,
           proofModules: proofModules,
-          active: [],
+          cache: next,
           proved: match proved + 1 { Ok(value) => value, Err(_) => proved },
           feedback: appendProofFeedback(left: feedback, right: lawFeedback),
         ),
@@ -865,6 +870,13 @@ function appendProofFeedback(left: List<ProofFeedback>, right: List<ProofFeedbac
   }
 }
 
+function verifiedFeedback(id: String, verified: List<VerifiedLaw>): Option<List<ProofFeedback>> {
+  return match verified {
+    [] => None,
+    [law, ...rest] => law.id == id ? Some(law.feedback) : verifiedFeedback(id: id, verified: rest),
+  }
+}
+
 function verifyLaw(
   law: Law,
   proof: Proof,
@@ -874,40 +886,18 @@ function verifyLaw(
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
   active: List<String>,
+  cache: ProofCache,
 ): LawVerification {
   let id = law.path + "#" + law.name
   if (containsString(values: active, expected: id) == Yes) {
     return rejectLaw(law: law, message: "error: cyclic named-lemma dependency reaches `" + id + "`")
-  } else {
-    let claim = lawEquality(law: law, typeModules: lawModules, entryModules: entryModules)
-    let params = compareParams(
-      lawParams: law.params,
-      proofParams: proof.params,
-      lawPath: law.path,
-      proofPath: proof.path,
-      lawModules: lawModules,
-      proofModules: proofModules,
-    )
-    let baseError = if (claim != "") {
-      produce claim
-    } else {
-      produce params
-    }
-    return if (baseError != "") {
-      produce rejectLaw(law: law, message: "error: law `" + id + "`: " + baseError)
-    } else {
-      let paramTypes = safeParamTypes(params: law.params, generics: [], path: law.path, entryModules: lawModules)
-      if (paramTypes != "") {
-        produce rejectLaw(law: law, message: "error: law `" + id + "`: " + paramTypes)
-      } else {
-        let typeGraphError = paramTypesInEntryGraph(params: law.params, path: law.path, typeModules: lawModules, entryModules: entryModules)
-        if (typeGraphError != "") {
-          produce rejectLaw(law: law, message: "error: law `" + id + "`: " + typeGraphError)
-        } else {
-        let eligibility = lawDependencyEligibility(law: law, entryModules: entryModules, backend: proof.backend)
-        if (eligibility != "") {
-          produce rejectLaw(law: law, message: "error: law `" + id + "`: " + eligibility)
-        } else {
+  }
+  return match verifiedFeedback(id: id, verified: cache.verified) {
+    Some(feedback) => LawVerified(feedback: feedback, cache: cache),
+    None => {
+      produce match checkLawHeader(law: law, proof: proof, lawModules: lawModules, proofModules: proofModules, entryModules: entryModules, cache: cache) {
+        Err(issue) => rejectLaw(law: law, message: "error: law `" + id + "`: " + issue.message),
+        Ok(eligible) => {
           let context = contextForParams(params: law.params, descendantOf: None)
           let claimTerms = lawGoal(law: law, context: context, entryModules: entryModules, fuel: 4096)
           produce match claimTerms {
@@ -925,20 +915,60 @@ function verifyLaw(
               lawModules: lawModules,
               proofModules: proofModules,
               active: list.prepend(item: id, onto: active),
+              cache: eligible,
               fixed: None,
             ) {
               Err(message) => LawRejected(feedback: appendProofFeedback(
                 left: message.prior,
                 right: [message.failure],
               )),
-              Ok(result) => LawVerified(feedback: result.feedback),
+              Ok(result) => LawVerified(
+                feedback: result.feedback,
+                cache: ProofCache(
+                  verified: list.prepend(item: VerifiedLaw(id: id, feedback: result.feedback), onto: result.cache.verified),
+                  eligible: result.cache.eligible,
+                ),
+              ),
             },
           }
-        }
-        }
+        },
       }
-    }
+    },
   }
+}
+
+function checkLawHeader(
+  law: Law,
+  proof: Proof,
+  lawModules: List<LoadedModule>,
+  proofModules: List<LoadedModule>,
+  entryModules: List<LoadedModule>,
+  cache: ProofCache,
+): Result<ProofCache, VerifyError> {
+  let claim = lawEquality(law: law, typeModules: lawModules, entryModules: entryModules)
+  if (claim != "") {
+    return Err(VerifyError(message: claim))
+  }
+  let params = compareParams(
+    lawParams: law.params,
+    proofParams: proof.params,
+    lawPath: law.path,
+    proofPath: proof.path,
+    lawModules: lawModules,
+    proofModules: proofModules,
+  )
+  if (params != "") {
+    return Err(VerifyError(message: params))
+  }
+  let paramTypes = safeParamTypes(params: law.params, generics: [], path: law.path, entryModules: lawModules)
+  if (paramTypes != "") {
+    return Err(VerifyError(message: paramTypes))
+  }
+  let typeGraphError = paramTypesInEntryGraph(params: law.params, path: law.path, typeModules: lawModules, entryModules: entryModules)
+  if (typeGraphError != "") {
+    return Err(VerifyError(message: typeGraphError))
+  }
+  return lawDependencyEligibility(law: law, entryModules: entryModules, backend: proof.backend, cache: cache)
 }
 
 function rejectLaw(law: Law, message: String): LawVerification {
@@ -2666,10 +2696,9 @@ function resolveFunction(callee: Expr, loaded: LoadedModule, entryModules: List<
         }
       },
     },
-    EField(base: EVar(name: alias, span: _), name: member, span: _) => {
-      let imported = moduleGraph.importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: entryModules)
-      produce resolveImportedFunction(alias: alias, name: member, functions: imported, entryModules: entryModules)
-    },
+    EField(base: EVar(name: alias, span: _), name: member, span: _) => resolveImportedFunction(
+      alias: alias, name: member, imports: loaded.module.imports, fromPath: loaded.path, entryModules: entryModules,
+    ),
     _ => Err(VerifyError(message: "function calls must use a direct declared function name")),
   }
 }
@@ -2790,68 +2819,61 @@ function listOfTypeVariable(ty: TypeExpr, expected: String): Pred {
 }
 
 function localFunction(name: String, loaded: LoadedModule): Option<FunctionRef> {
-  return localFunctionDecls(name: name, loaded: loaded, decls: loaded.module.decls)
+  return localFunctionDecls(name: name, loaded: loaded, decls: loaded.module.decls, exportedOnly: false)
 }
 
-function localFunctionDecls(name: String, loaded: LoadedModule, decls: List<Decl>): Option<FunctionRef> {
+function localFunctionDecls(name: String, loaded: LoadedModule, decls: List<Decl>, exportedOnly: Bool): Option<FunctionRef> {
   return match decls {
     [] => None,
     [decl, ...rest] => match decl {
-      DFunction(name: found, generics: _, params: _, ret: _, body: _, exported: _, isAsync: _, span: _) => if (found == name) {
+      DFunction(name: found, generics: _, params: _, ret: _, body: _, exported: exported, isAsync: _, span: _) => if (found == name && (!exportedOnly || exported)) {
         produce Some(FunctionRef(path: loaded.path, loaded: loaded, name: name, decl: decl))
-      } else { produce localFunctionDecls(name: name, loaded: loaded, decls: rest) },
-      _ => localFunctionDecls(name: name, loaded: loaded, decls: rest),
+      } else { produce localFunctionDecls(name: name, loaded: loaded, decls: rest, exportedOnly: exportedOnly) },
+      _ => localFunctionDecls(name: name, loaded: loaded, decls: rest, exportedOnly: exportedOnly),
     },
   }
 }
 
+// Only exported source functions can satisfy a qualified call. Resolve them
+// in import order without building unrelated signatures and field projections.
 function resolveImportedFunction(
   alias: String,
   name: String,
-  functions: List<ImportedFunction>,
+  imports: List<Import>,
+  fromPath: String,
   entryModules: List<LoadedModule>,
 ): Result<FunctionRef, VerifyError> {
-  return match functions {
+  return match imports {
     [] => Err(VerifyError(message: "unknown imported source function `" + alias + "." + name + "`")),
-    [imported, ...rest] => if (
-      imported.moduleAlias == alias && imported.name == name && !imported.isConstructor && !imported.isValue
-    ) {
-      produce match findLoaded(path: imported.moduleIdentity, modules: entryModules) {
-        None => Err(VerifyError(message: "function `" + imported.moduleIdentity + "#" + name + "` is outside the selected target graph")),
-        Some(target) => if (match target.webImplementation { CanonicalRuntime(path: _) => true, SourceImplementation | OptimizedWebRuntime(path: _) => false }) {
-          produce Err(VerifyError(message: "function `" + imported.moduleIdentity + "#" + name + "` uses a non-source target implementation"))
-        } else {
-          produce match localFunction(name: name, loaded: target) {
-            None => Err(VerifyError(message: "imported function signature has no canonical source definition: `" + imported.moduleIdentity + "#" + name + "`")),
-            Some(reference) => Ok(qualifyFunctionRef(reference: reference, modules: entryModules)),
-          }
-        },
+    [imp, ...rest] => {
+      let candidate = if (importAlias(imp: imp) == alias) {
+        produce match findLoaded(path: importSourcePath(imp: imp, fromPath: fromPath), modules: entryModules) {
+          None => None,
+          Some(target) => localFunctionDecls(name: name, loaded: target, decls: target.module.decls, exportedOnly: true),
+        }
+      } else {
+        produce None
       }
-    } else {
-      produce resolveImportedFunction(alias: alias, name: name, functions: rest, entryModules: entryModules)
+      produce match candidate {
+        Some(reference) => match reference.loaded.webImplementation {
+          CanonicalRuntime(path: _) => Err(VerifyError(message: "function `" + reference.path + "#" + name + "` uses a non-source target implementation")),
+          SourceImplementation | OptimizedWebRuntime(path: _) => Ok(qualifyFunctionRef(reference: reference, modules: entryModules)),
+        },
+        None => resolveImportedFunction(alias: alias, name: name, imports: rest, fromPath: fromPath, entryModules: entryModules),
+      }
     },
   }
 }
 
-function lawDependencyEligibility(law: Law, entryModules: List<LoadedModule>, backend: ProofBackend): String {
+// Eligible calls assume successful module initialization. Eager initializers
+// are a separate program-startup obligation, not part of the law.
+function lawDependencyEligibility(law: Law, entryModules: List<LoadedModule>, backend: ProofBackend, cache: ProofCache): Result<ProofCache, VerifyError> {
   return match law.claim {
     EBinary(op: OpEq, left: left, right: right, span: _) => {
       let context = contextForParams(params: law.params, descendantOf: None)
-      let leftCheck = eligibleExpr(e: left, loaded: law.loaded, context: context, entryModules: entryModules, current: None, active: [], backend: backend)
-      let rightCheck = eligibleExpr(e: right, loaded: law.loaded, context: context, entryModules: entryModules, current: None, active: [], backend: backend)
-      produce match leftCheck {
-        Err(message) => message.message,
-        Ok(_) => match rightCheck {
-          Err(message) => message.message,
-          // A source-function law is about the value returned by an eligible
-          // call once its module is available. It does not prove that module
-          // initialization succeeds. Eager initializers are a separate
-          // program-startup obligation, never a hidden axiom of this law.
-          Ok(_) => "",
-        },
-      }
+      produce eligibleExprList(expressions: [left, right], loaded: law.loaded, context: context, entryModules: entryModules, current: None, active: [], backend: backend, cache: cache)
     },
-    _ => "unsupported law proposition",
+    _ => Err(VerifyError(message: "unsupported law proposition")),
   }
 }
 
@@ -2863,17 +2885,16 @@ function eligibleExpr(
   current: Option<FunctionRef>,
   active: List<String>,
   backend: ProofBackend,
-): Result<Bool, VerifyError> {
+  cache: ProofCache,
+): Result<ProofCache, VerifyError> {
   return match e {
-    EInt(value: _, span: _) => Ok(true),
-    EBool(value: _, span: _) => Ok(true),
-    EStr(value: _, span: _) => Ok(true),
+    EInt(value: _, span: _) | EBool(value: _, span: _) | EStr(value: _, span: _) => Ok(cache),
     EFloat(value: _, span: _) => Err(VerifyError(message: "Float literal is outside the proof fragment")),
     EVar(name: name, span: _) => if (lookupBinding(name: name, context: context) != None) {
-      produce Ok(true)
+      produce Ok(cache)
     } else {
       produce match resolveConstructor(name: name, loaded: loaded, entryModules: entryModules) {
-        Ok(_) => Ok(true),
+        Ok(_) => Ok(cache),
         Err(message) => Err(VerifyError(message: "unresolved value `" + name + "` in proof-eligible source: " + message.message)),
       }
     },
@@ -2882,7 +2903,7 @@ function eligibleExpr(
         // docs/proofs.md: the JavaScript list shim is not proved equivalent
         // to the cons/snoc/length rules, so web proofs never admit them.
         Some(primitive) => match backend {
-          ProofPosix => Ok(true),
+          ProofPosix => Ok(cache),
           ProofWeb => Err(VerifyError(message: "`rt:uno/list` primitive `" + primitive.foreign
             + "` is outside the web proof fragment; its JavaScript shim is not proved equivalent to the specified List rules")),
         },
@@ -2897,9 +2918,10 @@ function eligibleExpr(
               active: active,
               caller: current,
               backend: backend,
+              cache: cache,
             ),
             Err(_) => match resolveConstructorCall(callee: callee, loaded: loaded, entryModules: entryModules) {
-              Ok(_) => Ok(true),
+              Ok(_) => Ok(cache),
               Err(message) => Err(VerifyError(message: "unsupported or unknown call: " + message.message)),
             },
           }
@@ -2907,7 +2929,7 @@ function eligibleExpr(
       }
       produce match target {
         Err(message) => Err(message),
-        Ok(_) => eligibleExprList(expressions: argumentExpressions(args: args), loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
+        Ok(next) => eligibleExprList(expressions: argumentExpressions(args: args), loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: next),
       }
     },
     EList(items: items, span: _) => eligibleExprList(
@@ -2918,20 +2940,20 @@ function eligibleExpr(
       current: current,
       active: active,
       backend: backend,
+      cache: cache,
     ),
-    EField(base: base, name: _, span: _) => eligibleExpr(e: base, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
+    EField(base: base, name: _, span: _) => eligibleExpr(e: base, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: cache),
     EMatch(scrut: scrut, arms: arms, span: _) => {
       produce if (allNoGuards(arms: arms) == No) {
         produce Err(VerifyError(message: "guarded matches are outside the proof fragment"))
       } else {
-        match eligibleExpr(e: scrut, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend) {
+        match eligibleExpr(e: scrut, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: cache) {
           Err(message) => Err(message),
-          Ok(_) => eligibleMatchBodies(arms: arms, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
+          Ok(next) => eligibleMatchBodies(arms: arms, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: next),
         }
       }
     },
-    EReturn(inner: inner, span: _) => eligibleExpr(e: inner, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
-    EProduce(inner: inner, span: _) => eligibleExpr(e: inner, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
+    EReturn(inner: inner, span: _) | EProduce(inner: inner, span: _) => eligibleExpr(e: inner, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: cache),
     _ => Err(VerifyError(message: "unsupported expression in proof-eligible function; effects, arithmetic, panic, async, collections, and higher-order values are rejected")),
   }
 }
@@ -2944,26 +2966,27 @@ function eligibleExprList(
   current: Option<FunctionRef>,
   active: List<String>,
   backend: ProofBackend,
-): Result<Bool, VerifyError> {
+  cache: ProofCache,
+): Result<ProofCache, VerifyError> {
   return match expressions {
-    [] => Ok(true),
-    [expression, ...rest] => match eligibleExpr(e: expression, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend) {
+    [] => Ok(cache),
+    [expression, ...rest] => match eligibleExpr(e: expression, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: cache) {
       Err(message) => Err(message),
-      Ok(_) => eligibleExprList(expressions: rest, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
+      Ok(next) => eligibleExprList(expressions: rest, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: next),
     },
   }
 }
 
-function eligibleMatchBodies(arms: List<MatchArm>, loaded: LoadedModule, context: ProofContext, entryModules: List<LoadedModule>, current: Option<FunctionRef>, active: List<String>, backend: ProofBackend): Result<Bool, VerifyError> {
+function eligibleMatchBodies(arms: List<MatchArm>, loaded: LoadedModule, context: ProofContext, entryModules: List<LoadedModule>, current: Option<FunctionRef>, active: List<String>, backend: ProofBackend, cache: ProofCache): Result<ProofCache, VerifyError> {
   return match arms {
-    [] => Ok(true),
+    [] => Ok(cache),
     [arm, ...rest] => match eligiblePattern(pat: arm.pattern, loaded: loaded, entryModules: entryModules) {
       Some(error) => Err(error),
       None => {
         let nextContext = addUnknownBindings(names: patternBinderNames(pat: arm.pattern), context: context)
-        produce match eligibleExpr(e: arm.body, loaded: loaded, context: nextContext, entryModules: entryModules, current: current, active: active, backend: backend) {
+        produce match eligibleExpr(e: arm.body, loaded: loaded, context: nextContext, entryModules: entryModules, current: current, active: active, backend: backend, cache: cache) {
           Err(error) => Err(error),
-          Ok(_) => eligibleMatchBodies(arms: rest, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend),
+          Ok(next) => eligibleMatchBodies(arms: rest, loaded: loaded, context: context, entryModules: entryModules, current: current, active: active, backend: backend, cache: next),
         }
       },
     },
@@ -3047,16 +3070,19 @@ function eligibleFunction(
   active: List<String>,
   caller: Option<FunctionRef>,
   backend: ProofBackend,
-): Result<Bool, VerifyError> {
+  cache: ProofCache,
+): Result<ProofCache, VerifyError> {
   let key = reference.path + "#" + reference.name
   let sameAsCaller = match caller {
     None => No,
     Some(current) => if (current.path == reference.path && current.name == reference.name) { produce Yes } else { produce No },
   }
   if (sameAsCaller == Yes) {
-    return Ok(true)
+    return Ok(cache)
   } else if (containsString(values: active, expected: key) == Yes) {
     return Err(VerifyError(message: "mutual recursion is outside the proof fragment at `" + key + "`"))
+  } else if (active == [] && containsString(values: cache.eligible, expected: key) == Yes) {
+    return Ok(cache)
   } else {
     let targetOverride = targetOverrideDiagnostic(reference: reference, backend: backend)
     if (targetOverride != "") {
@@ -3075,7 +3101,7 @@ function eligibleFunction(
               let context = contextForParams(params: params, descendantOf: None)
               produce match functionBodyExpression(body: body) {
                 None => Err(VerifyError(message: "function `" + key + "` must have exactly one expression body")),
-                Some(expression) => eligibleExpr(
+                Some(expression) => match eligibleExpr(
                   e: expression,
                   loaded: reference.loaded,
                   context: context,
@@ -3083,7 +3109,15 @@ function eligibleFunction(
                   current: Some(reference),
                   active: list.prepend(item: key, onto: active),
                   backend: backend,
-                ),
+                  cache: cache,
+                ) {
+                  Err(issue) => Err(issue),
+                  Ok(checked) => if (active == []) {
+                    produce Ok(ProofCache(verified: checked.verified, eligible: list.prepend(item: key, onto: checked.eligible)))
+                  } else {
+                    produce Ok(checked)
+                  },
+                },
               }
             },
           }
@@ -3960,7 +3994,8 @@ function lawCallArguments(
   entryModules: List<LoadedModule>,
   typeModules: List<LoadedModule>,
   backend: ProofBackend,
-): Result<List<InstantiatedArgument>, VerifyError> {
+  cache: ProofCache,
+): Result<CheckedValue<List<InstantiatedArgument>>, VerifyError> {
   return match call {
     ECall(callee: _, args: args, span: _) => match callArguments(
       params: law.params,
@@ -3976,15 +4011,19 @@ function lawCallArguments(
         entryModules: entryModules,
         typeModules: typeModules,
         backend: backend,
+        cache: cache,
       ) {
         Err(message) => Err(message),
-        Ok(_) => evalInstantiatedArguments(
+        Ok(next) => match evalInstantiatedArguments(
           expressions: arguments,
           loaded: caller,
           context: context,
           entryModules: entryModules,
           fuel: 128,
-        ),
+        ) {
+          Err(message) => Err(message),
+          Ok(values) => Ok(CheckedValue(value: values, cache: next)),
+        },
       },
     },
     _ => Err(VerifyError(message: "law evidence is not a call")),
@@ -4000,9 +4039,10 @@ function checkLawActuals(
   entryModules: List<LoadedModule>,
   typeModules: List<LoadedModule>,
   backend: ProofBackend,
-): Result<Bool, VerifyError> {
+  cache: ProofCache,
+): Result<ProofCache, VerifyError> {
   return match params {
-    [] => match expressions { [] => Ok(true), _ => Err(VerifyError(message: "law call has extra arguments")) },
+    [] => match expressions { [] => Ok(cache), _ => Err(VerifyError(message: "law call has extra arguments")) },
     [param, ...restParams] => match expressions {
       [] => Err(VerifyError(message: "law call is missing argument `" + param.name + "`")),
       [expression, ...restExpressions] => {
@@ -4018,9 +4058,9 @@ function checkLawActuals(
           Ok(ty) => match sameType(left: ty, leftPath: caller.path, right: param.ty, rightPath: lawPath, entryModules: typeModules) {
             Err(message) => Err(message),
             Ok(No) => Err(VerifyError(message: "argument `" + param.name + "` has the wrong resolved type")),
-            Ok(Yes) => match eligibleExpr(e: expression, loaded: caller, context: context, entryModules: entryModules, current: None, active: [], backend: backend) {
+            Ok(Yes) => match eligibleExpr(e: expression, loaded: caller, context: context, entryModules: entryModules, current: None, active: [], backend: backend, cache: cache) {
               Err(message) => Err(VerifyError(message: "argument `" + param.name + "`: " + message.message)),
-              Ok(_) => checkLawActuals(params: restParams, expressions: restExpressions, caller: caller, lawPath: lawPath, context: context, entryModules: entryModules, typeModules: typeModules, backend: backend),
+              Ok(next) => checkLawActuals(params: restParams, expressions: restExpressions, caller: caller, lawPath: lawPath, context: context, entryModules: entryModules, typeModules: typeModules, backend: backend, cache: next),
             },
           },
         }
@@ -4195,11 +4235,13 @@ function checkProofStep(
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
   active: List<String>,
+  cache: ProofCache,
   fixed: Option<RecursiveChoice>,
 ): Result<ProofStepChecked, ProofStepFailure> {
   return match step {
     ProofDefinition(span: span) => if (termEqual(left: goalLeft, right: goalRight) == Yes) {
       produce Ok(ProofStepChecked(
+        cache: cache,
         fixed: fixed,
         feedback: [proofGoalFeedback(
           law: law,
@@ -4232,6 +4274,7 @@ function checkProofStep(
       lawModules: lawModules,
       proofModules: proofModules,
       active: active,
+      cache: cache,
       fixed: fixed,
     ) {
       Err(message) => Err(proofStepFailure(
@@ -4245,6 +4288,7 @@ function checkProofStep(
       )),
       Ok(derived) => produce if (equalitiesEqual(actual: derived, left: goalLeft, right: goalRight) == Yes) {
         produce Ok(ProofStepChecked(
+          cache: derived.cache,
           fixed: derived.choice,
           feedback: [proofGoalFeedback(
             law: law,
@@ -4278,6 +4322,7 @@ function checkProofStep(
       lawModules: lawModules,
       proofModules: proofModules,
       active: active,
+      cache: cache,
       fixed: fixed,
     ) {
       Err(message) => Err(proofStepFailure(
@@ -4296,6 +4341,7 @@ function checkProofStep(
         evidenceRight: derived.right,
       ) == Yes) {
         produce Ok(ProofStepChecked(
+          cache: derived.cache,
           fixed: derived.choice,
           feedback: [proofGoalFeedback(
             law: law,
@@ -4393,11 +4439,13 @@ function checkProofStep(
                   lawModules: lawModules,
                   proofModules: proofModules,
                   active: active,
+                  cache: cache,
                   fixed: fixed,
                   scrutineeName: name,
                 ) {
                   Err(message) => Err(message),
                   Ok(checkedArms) => Ok(ProofStepChecked(
+                    cache: checkedArms.cache,
                     fixed: checkedArms.fixed,
                     feedback: appendProofFeedback(
                       left: [proofGoalFeedback(
@@ -4443,10 +4491,12 @@ function checkProofStep(
         lawModules: lawModules,
         proofModules: proofModules,
         active: active,
+        cache: cache,
         fixed: fixed,
       ) {
         Err(message) => Err(message),
         Ok(checkedCalc) => Ok(ProofStepChecked(
+          cache: checkedCalc.cache,
           fixed: checkedCalc.fixed,
           feedback: appendProofFeedback(
             left: [proofGoalFeedback(
@@ -4472,7 +4522,7 @@ function isSymbolicVariable(term: Term): Pred {
   }
 }
 
-type DerivedEquality = DerivedEquality(left: Term, right: Term, choice: Option<RecursiveChoice>)
+type DerivedEquality = DerivedEquality(left: Term, right: Term, choice: Option<RecursiveChoice>, cache: ProofCache)
 type BuiltFields = BuiltFields(context: ProofContext, terms: List<Term>)
 type ProofArmCase = ProofArmCase(name: String, fields: List<LabeledValue<Pattern>>)
 
@@ -4724,11 +4774,12 @@ function checkProofArms(
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
   active: List<String>,
+  cache: ProofCache,
   fixed: Option<RecursiveChoice>,
   scrutineeName: String,
 ): Result<ProofStepChecked, ProofStepFailure> {
   return match arms {
-    [] => Ok(ProofStepChecked(fixed: fixed, feedback: [])),
+    [] => Ok(ProofStepChecked(fixed: fixed, feedback: [], cache: cache)),
     [arm, ...rest] => match proofArmCase(pattern: arm.pattern) {
       None => Err(proofStepFailure(
         law: law,
@@ -4794,6 +4845,7 @@ function checkProofArms(
               lawModules: lawModules,
               proofModules: proofModules,
               active: active,
+              cache: cache,
               fixed: fixed,
             ) {
               Err(message) => Err(message),
@@ -4822,6 +4874,7 @@ function checkProofArms(
                   lawModules: lawModules,
                   proofModules: proofModules,
                   active: active,
+                  cache: branchResult.cache,
                   fixed: nextFixed,
                   scrutineeName: scrutineeName,
                 ) {
@@ -4830,6 +4883,7 @@ function checkProofArms(
                     failure: message,
                   )),
                   Ok(restResult) => Ok(ProofStepChecked(
+                    cache: restResult.cache,
                     fixed: restResult.fixed,
                     feedback: appendProofFeedback(
                       left: branchResult.feedback,
@@ -5024,6 +5078,7 @@ function deriveLawCall(
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
   active: List<String>,
+  cache: ProofCache,
   fixed: Option<RecursiveChoice>,
 ): Result<DerivedEquality, VerifyError> {
   return match resolveLawCall(call: call, loaded: proof.loaded, laws: laws, proofModules: proofModules) {
@@ -5031,7 +5086,7 @@ function deriveLawCall(
     Ok(targetLaw) => {
       let recursive = targetLaw.path == currentLaw.path && targetLaw.name == currentLaw.name
       let dependency = if (recursive) {
-        produce Ok(true)
+        produce Ok(cache)
       } else {
         produce match findProofForLaw(law: targetLaw, proofs: proofs) {
           None => Err(VerifyError(message: "referenced law `" + targetLaw.path + "#" + targetLaw.name + "` has no proof")),
@@ -5044,15 +5099,16 @@ function deriveLawCall(
             lawModules: lawModules,
             proofModules: proofModules,
             active: active,
+            cache: cache,
           ) {
             LawRejected(failures) => Err(VerifyError(message: proofFailureMessageAtEnd(feedback: failures))),
-            LawVerified(_) => Ok(true),
+            LawVerified(feedback: _, cache: next) => Ok(next),
           },
         }
       }
       produce match dependency {
         Err(message) => Err(message),
-        Ok(_) => match lawCallArguments(
+        Ok(verified) => match lawCallArguments(
           call: call,
           law: targetLaw,
           caller: proof.loaded,
@@ -5060,9 +5116,10 @@ function deriveLawCall(
           entryModules: entryModules,
           typeModules: proofModules,
           backend: proof.backend,
+          cache: verified,
         ) {
           Err(message) => Err(message),
-          Ok(values) => {
+          Ok(CheckedValue(value: values, cache: next)) => {
             let choice = if (recursive) {
               produce recursiveCallChoice(
                 values: values,
@@ -5084,7 +5141,7 @@ function deriveLawCall(
                 fuel: 4096,
               ) {
                 Err(message) => Err(message),
-                Ok(goal) => Ok(DerivedEquality(left: goal.left, right: goal.right, choice: nextFixed)),
+                Ok(goal) => Ok(DerivedEquality(left: goal.left, right: goal.right, choice: nextFixed, cache: next)),
               },
             }
           },
@@ -5109,6 +5166,7 @@ function checkCalc(
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
   active: List<String>,
+  cache: ProofCache,
   fixed: Option<RecursiveChoice>,
 ): Result<ProofStepChecked, ProofStepFailure> {
   return match lawEqualityType(law: law, lawModules: lawModules) {
@@ -5128,6 +5186,7 @@ function checkCalc(
       context: context,
       entryModules: entryModules,
       proofModules: proofModules,
+      cache: cache,
     ) {
       Err(message) => Err(proofStepFailure(
         law: law,
@@ -5138,7 +5197,7 @@ function checkCalc(
         expected: Some(feedbackEquality(left: expectedLeft, right: expectedRight)),
         established: None,
       )),
-      Ok(_) => checkCalcFromStart(
+      Ok(next) => checkCalcFromStart(
         start: start,
         steps: steps,
         span: span,
@@ -5154,6 +5213,7 @@ function checkCalc(
         lawModules: lawModules,
         proofModules: proofModules,
         active: active,
+        cache: next,
         fixed: fixed,
       ),
     },
@@ -5176,6 +5236,7 @@ function checkCalcFromStart(
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
   active: List<String>,
+  cache: ProofCache,
   fixed: Option<RecursiveChoice>,
 ): Result<ProofStepChecked, ProofStepFailure> {
   return match evalExpr(e: start, loaded: proof.loaded, context: context, entryModules: entryModules, fuel: 4096) {
@@ -5216,6 +5277,7 @@ function checkCalcFromStart(
         lawModules: lawModules,
         proofModules: proofModules,
         active: active,
+        cache: cache,
         fixed: fixed,
       )
     },
@@ -5238,11 +5300,12 @@ function checkCalcSteps(
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
   active: List<String>,
+  cache: ProofCache,
   fixed: Option<RecursiveChoice>,
 ): Result<ProofStepChecked, ProofStepFailure> {
   return match steps {
     [] => if (termEqual(left: previous, right: expectedRight) == Yes) {
-      produce Ok(ProofStepChecked(fixed: fixed, feedback: []))
+      produce Ok(ProofStepChecked(fixed: fixed, feedback: [], cache: cache))
     } else {
       let rendered = "error: final calc expression does not match the law claim's right side"
       produce Err(structuredProofFailure(
@@ -5262,6 +5325,7 @@ function checkCalcSteps(
       context: context,
       entryModules: entryModules,
       proofModules: proofModules,
+      cache: cache,
     ) {
       Err(message) => Err(proofStepFailure(
         law: law,
@@ -5272,7 +5336,7 @@ function checkCalcSteps(
         expected: None,
         established: None,
       )),
-      Ok(next) => match checkCalcReason(
+      Ok(CheckedValue(value: next, cache: eligible)) => match checkCalcReason(
         reason: step.reason,
         left: previous,
         right: next,
@@ -5285,6 +5349,7 @@ function checkCalcSteps(
         lawModules: lawModules,
         proofModules: proofModules,
         active: active,
+        cache: eligible,
         fixed: fixed,
         ) {
           Err(message) => Err(message),
@@ -5304,6 +5369,7 @@ function checkCalcSteps(
           lawModules: lawModules,
           proofModules: proofModules,
           active: active,
+          cache: reasonResult.cache,
           fixed: reasonResult.fixed,
         ) {
           Err(message) => Err(prependStepFailureFeedback(
@@ -5311,6 +5377,7 @@ function checkCalcSteps(
             failure: message,
           )),
           Ok(restResult) => Ok(ProofStepChecked(
+            cache: restResult.cache,
             fixed: restResult.fixed,
             feedback: appendProofFeedback(
               left: reasonResult.feedback,
@@ -5332,14 +5399,15 @@ function calcExpressionCheck(
   context: ProofContext,
   entryModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
-): Result<Bool, VerifyError> {
-  let eligible = eligibleExpr(e: e, loaded: proof.loaded, context: context, entryModules: entryModules, current: None, active: [], backend: proof.backend)
+  cache: ProofCache,
+): Result<ProofCache, VerifyError> {
+  let eligible = eligibleExpr(e: e, loaded: proof.loaded, context: context, entryModules: entryModules, current: None, active: [], backend: proof.backend, cache: cache)
   return match eligible {
     Err(message) => Err(VerifyError(message: "calc expression: " + message.message)),
-    Ok(_) => match exprTypeForExpected(e: e, expected: claimType, loaded: proof.loaded, context: context, entryModules: proofModules) {
+    Ok(next) => match exprTypeForExpected(e: e, expected: claimType, loaded: proof.loaded, context: context, entryModules: proofModules) {
       Err(message) => Err(VerifyError(message: "calc expression: " + message.message)),
       Ok(actual) => if (typesAgree(actual: actual, expected: claimType) == Yes) {
-        produce Ok(true)
+        produce Ok(next)
       } else {
         produce Err(VerifyError(message: "calc expression has type `" + feedbackTypeText(ty: actual)
           + "`, but the law equality is over `" + feedbackTypeText(ty: claimType) + "`"))
@@ -5355,11 +5423,11 @@ function calcStepValue(
   context: ProofContext,
   entryModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
-): Result<Term, VerifyError> {
-  return match calcExpressionCheck(e: e, claimType: claimType, proof: proof, context: context, entryModules: entryModules, proofModules: proofModules) {
-    Err(message) => Err(message),
-    Ok(_) => evalExpr(e: e, loaded: proof.loaded, context: context, entryModules: entryModules, fuel: 4096),
-  }
+  cache: ProofCache,
+): Result<CheckedValue<Term>, VerifyError> {
+  let next = try calcExpressionCheck(e: e, claimType: claimType, proof: proof, context: context, entryModules: entryModules, proofModules: proofModules, cache: cache)
+  let value = try evalExpr(e: e, loaded: proof.loaded, context: context, entryModules: entryModules, fuel: 4096)
+  return Ok(CheckedValue(value: value, cache: next))
 }
 
 function lawEqualityType(law: Law, lawModules: List<LoadedModule>): Result<TypeExpr, VerifyError> {
@@ -5421,11 +5489,13 @@ function checkCalcReason(
   lawModules: List<LoadedModule>,
   proofModules: List<LoadedModule>,
   active: List<String>,
+  cache: ProofCache,
   fixed: Option<RecursiveChoice>,
 ): Result<ProofStepChecked, ProofStepFailure> {
   return match reason {
     ProofDefinition(span: span) => if (termEqual(left: left, right: right) == Yes) {
       produce Ok(ProofStepChecked(
+        cache: cache,
         fixed: fixed,
         feedback: [proofGoalFeedback(
           law: law,
@@ -5458,6 +5528,7 @@ function checkCalcReason(
       lawModules: lawModules,
       proofModules: proofModules,
       active: active,
+      cache: cache,
       fixed: fixed,
     ) {
       Err(message) => Err(proofStepFailure(
@@ -5471,6 +5542,7 @@ function checkCalcReason(
       )),
       Ok(derived) => produce if (equalitiesEqual(actual: derived, left: left, right: right) == Yes) {
         produce Ok(ProofStepChecked(
+          cache: derived.cache,
           fixed: derived.choice,
           feedback: [proofGoalFeedback(
             law: law,
@@ -5504,6 +5576,7 @@ function checkCalcReason(
       lawModules: lawModules,
       proofModules: proofModules,
       active: active,
+      cache: cache,
       fixed: fixed,
     ) {
       Err(message) => Err(proofStepFailure(
@@ -5522,6 +5595,7 @@ function checkCalcReason(
         evidenceRight: derived.right,
       ) == Yes) {
         produce Ok(ProofStepChecked(
+          cache: derived.cache,
           fixed: derived.choice,
           feedback: [proofGoalFeedback(
             law: law,
