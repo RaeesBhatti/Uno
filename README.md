@@ -174,7 +174,7 @@ An import names its module with a scheme and a one- or two-level name:
 
 | Scheme | Contents |
 |--------|----------|
-| `uno:` | Portable language library: types and collections (`uno:list`, `uno:u64`, `uno:json`, …) at the top level, and the groups `uno:bytes/builder`, `uno:text/{builder,bounded,unicode,regex,glob}`, `uno:time/{date,datetime}`, `uno:url/percent` and `uno:ffi/storage` |
+| `uno:` | Portable language library: types and collections (`uno:list`, `uno:u64`, `uno:json`, …) at the top level, and the groups `uno:bytes/builder`, `uno:text/{builder,bounded,unicode,regex,glob}`, `uno:time/{date,datetime}`, `uno:http/client_protocol`, `uno:url/percent` and `uno:ffi/storage` |
 | `posix:` | Operating-system capabilities (`posix:fs`, `posix:process`, …) and the groups `posix:io/`, `posix:net/`, `posix:compress/`, `posix:crypto/` and `posix:ffi/`; see [the POSIX library](docs/posix-stdlib.md) |
 | `web:` | Browser capabilities: `web:clock`, `web:crypto`, `web:net/http_client`, `web:net/ws` |
 | `pkg:` | [First-party packages](packages/README.md), distributed with the compiler but not part of the standard library: `pkg:postgres/`, `pkg:aws/`, `pkg:formats/` and `pkg:web/` |

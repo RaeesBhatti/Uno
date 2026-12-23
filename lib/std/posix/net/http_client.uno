@@ -7,12 +7,86 @@
 //
 // `ConnectionPool` is a separate, blocking HTTP/1.1 client written over
 // posix:net and posix:net/tls. It keeps connections alive between requests and
-// takes its trust bundle only from `poolConfig`.
+// takes its trust bundle only from `poolConfig`. It parses responses here, but
+// uno:http/client_protocol decides what they mean: body framing, connection
+// reuse and retries.
 
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:http" as http
 import { type Header, type HttpError, HttpError } from "uno:http"
+import "uno:http/client_protocol" as protocol
+import {
+  type HttpMethod,
+  type StatusClass,
+  type LengthKind,
+  type HeaderEvent,
+  type RejectReason,
+  type PoolReuse,
+  type BodyFraming,
+  type FailurePoint,
+  type RetryBudget,
+  MethodGet,
+  MethodHead,
+  MethodPost,
+  MethodPut,
+  MethodPatch,
+  MethodDelete,
+  MethodOptions,
+  Http10,
+  Http11,
+  Interim100,
+  SwitchingProtocols101,
+  OtherInterim1xx,
+  Success2xx,
+  NoContent204,
+  NotModified304,
+  Redirect300,
+  Redirect301,
+  Redirect302,
+  Redirect303,
+  Redirect307,
+  Redirect308,
+  OtherFinal,
+  LengthZero,
+  LengthPositive,
+  CodingChunked,
+  CodingOther,
+  ConnKeepAlive,
+  ConnClose,
+  ConnOther,
+  SeenValidContentLength,
+  SeenConflictingContentLength,
+  SeenInvalidContentLength,
+  SeenTransferEncoding,
+  SeenConnection,
+  SeenOtherHeader,
+  InvalidContentLength,
+  ConflictingContentLength,
+  UnsupportedTransferCoding,
+  RepeatedTransferCoding,
+  ConflictingFraming,
+  CodingBeforeHttp11,
+  UnrequestedProtocolSwitch,
+  Reusable,
+  MustClose,
+  NoBody,
+  FixedLength,
+  Chunked,
+  CloseDelimited,
+  InterimResponse,
+  FinalResponse,
+  RejectedResponse,
+  UploadComplete,
+  TransportClean,
+  TransportDirty,
+  BeforeResponse,
+  DuringResponse,
+  BudgetRemaining,
+  BudgetExhausted,
+  RetryOnNew,
+  NoRetry,
+} from "uno:http/client_protocol"
 import "uno:int"
 import "uno:list" as list
 import "uno:string"
@@ -174,6 +248,10 @@ export function header(name: String, value: String): Result<ClientHeader, HttpCl
   }
 }
 
+/// A bounded HTTPS request for `start` or `startStream`. A 303, or a 300, 301 or
+/// 302 after POST, is followed with GET and no body. Any other redirect repeats
+/// the method and body, so a request with a body and `maximumRedirects` above 0
+/// keeps a second copy of that body while it runs.
 export function request(
   method: Method,
   url: String,
@@ -1555,35 +1633,25 @@ type =ReceiveTransportStep =
   | TransportEnd(transport: =Transport)
   | TransportReceiveFailed(message: String)
 
-/// Whether any response byte had arrived when an exchange failed. Only a
-/// connection that failed before answering can be explained by the server
-/// having closed it while it was idle.
-type FailurePoint =
-  | BeforeResponse
-  | DuringResponse
-
 type =ExchangeStep =
-  | Exchanged(transport: =Transport, response: ClientResponse, reuse: Reuse)
+  | Exchanged(transport: =Transport, response: ClientResponse, reuse: PoolReuse)
   | ExchangeFailed(message: String, at: FailurePoint)
 
-type Reuse =
-  | Reusable
-  | MustClose
+type PooledResponseHead =
+  | InterimHead(reuse: PoolReuse)
+  | FinalHead(head: FinalHeadParts)
 
-type Framing =
-  | NoBody
-  | FixedBody(length: Int)
-  | ChunkedBody
-  | UntilClose
-
-type ResponseHeadParts = ResponseHeadParts(status: Int, headerBlock: String, framing: Framing, reuse: Reuse)
-
-/// Framing facts gathered from one response's header lines.
-type HeadFields = HeadFields(
+/// `contentLength` is present whenever `framing` is `FixedLength`.
+type FinalHeadParts = FinalHeadParts(
+  status: Int,
+  headerBlock: String,
+  framing: BodyFraming,
   contentLength: Option<Int>,
-  chunked: Bool,
-  reuse: Reuse,
+  reuse: PoolReuse,
 )
+
+/// What one response's header lines say, last line first.
+type HeadFields = HeadFields(contentLength: Option<Int>, reversedEvents: List<HeaderEvent>)
 
 /// `at` is the first unread offset of `buffer`.
 type =BodyStep =
@@ -1915,10 +1983,10 @@ function exchangeOnIdle(
             response: response,
             reuse: reuse,
           ),
-          ExchangeFailed(message, at) => match retryAfter(
-            method: request.method,
+          ExchangeFailed(message, at) => match protocol.decideRetry(
+            method: protocolMethod(method: request.method),
             at: at,
-            deadline: deadline,
+            budget: retryBudget(deadline: deadline),
           ) {
             RetryOnNew => exchangeOnNew(pool: remaining, request: request, deadline: deadline),
             NoRetry => PooledFailed(pool: remaining, error: HttpClientError(message: message)),
@@ -1929,21 +1997,23 @@ function exchangeOnIdle(
   }
 }
 
-type Retry =
-  | RetryOnNew
-  | NoRetry
+/// A request that timed out reports that instead of a failed retry.
+function retryBudget(deadline: Int): RetryBudget {
+  return match remainingMilliseconds(deadline: deadline) {
+    Ok(_) => BudgetRemaining,
+    Err(_) => BudgetExhausted,
+  }
+}
 
-function retryAfter(method: PooledMethod, at: FailurePoint, deadline: Int): Retry {
-  return match at {
-    DuringResponse => NoRetry,
-    BeforeResponse => match method {
-      PooledPost | PooledPut | PooledPatch | PooledDelete => NoRetry,
-      PooledGet | PooledHead | PooledOptions => match remainingMilliseconds(deadline: deadline) {
-        Ok(_) => RetryOnNew,
-        // The request timed out, so report that instead of a failed retry.
-        Err(_) => NoRetry,
-      },
-    },
+function protocolMethod(method: PooledMethod): HttpMethod {
+  return match method {
+    PooledGet => MethodGet,
+    PooledHead => MethodHead,
+    PooledOptions => MethodOptions,
+    PooledPost => MethodPost,
+    PooledPut => MethodPut,
+    PooledPatch => MethodPatch,
+    PooledDelete => MethodDelete,
   }
 }
 
@@ -1998,7 +2068,7 @@ function complete(
   origin: Origin,
   transport: =Transport,
   response: ClientResponse,
-  reuse: Reuse,
+  reuse: PoolReuse,
 ): =PooledStep {
   let ConnectionPool(
     maxIdlePerHost: maxIdlePerHost,
@@ -2459,6 +2529,7 @@ function exchange(
       buffer: bytes.empty,
       scanned: 0,
       headBytes: 0,
+      reuse: Reusable,
       request: request,
       deadline: deadline,
     ),
@@ -2484,12 +2555,14 @@ function discardTransport(transport: =Transport): void {
 
 /// Read heads until the final one, skipping 1xx responses. `scanned` is where
 /// the search for the end of the head resumes, and `headBytes` counts the
-/// heads already skipped, so together they stay within one bound.
+/// heads already skipped, so together they stay within one bound. `reuse` is
+/// what those heads left of the connection.
 function readResponse(
   transport: =Transport,
   buffer: Bytes,
   scanned: Int,
   headBytes: Int,
+  reuse: PoolReuse,
   request: PooledRequest,
   deadline: Int,
 ): =ExchangeStep {
@@ -2531,6 +2604,7 @@ function readResponse(
             produce 0
           },
           headBytes: headBytes,
+          reuse: reuse,
           request: request,
           deadline: deadline,
         ),
@@ -2550,30 +2624,24 @@ function readResponse(
           method: request.method,
         ) {
           Err(error) => rejectResponse(transport: transport, message: error.message),
-          Ok(head) => if (head.status == 101) {
-            produce rejectResponse(
-              transport: transport,
-              message: "server switched protocols without being asked to",
-            )
-          } else if (head.status < 200) {
-            produce readResponse(
-              transport: transport,
-              buffer: bytes.slice(of: buffer, from: bodyAt, to: length),
-              scanned: 0,
-              headBytes: consumed,
-              request: request,
-              deadline: deadline,
-            )
-          } else {
-            produce readBody(
-              transport: transport,
-              buffer: buffer,
-              at: bodyAt,
-              head: head,
-              maximumResponseBytes: request.maximumResponseBytes,
-              deadline: deadline,
-            )
-          },
+          Ok(InterimHead(later)) => readResponse(
+            transport: transport,
+            buffer: bytes.slice(of: buffer, from: bodyAt, to: length),
+            scanned: 0,
+            headBytes: consumed,
+            reuse: protocol.carryReuse(earlier: reuse, later: later),
+            request: request,
+            deadline: deadline,
+          ),
+          Ok(FinalHead(head)) => readBody(
+            transport: transport,
+            buffer: buffer,
+            at: bodyAt,
+            head: head,
+            headReuse: protocol.carryReuse(earlier: reuse, later: head.reuse),
+            maximumResponseBytes: request.maximumResponseBytes,
+            deadline: deadline,
+          ),
         }
       }
     },
@@ -2584,26 +2652,33 @@ function readBody(
   transport: =Transport,
   buffer: Bytes,
   at: Int,
-  head: ResponseHeadParts,
+  head: FinalHeadParts,
+  headReuse: PoolReuse,
   maximumResponseBytes: Int,
   deadline: Int,
 ): =ExchangeStep {
   let =body = match head.framing {
     NoBody => BodyRead(transport: transport, buffer: buffer, at: at, reversedBody: []),
-    FixedBody(length) => if (length > maximumResponseBytes) {
-      discardTransport(transport: transport)
-      produce BodyFailed(message: bodyTooLarge)
-    } else {
-      produce readExactly(
-        transport: transport,
-        buffer: buffer,
-        at: at,
-        remaining: length,
-        reversedBody: [],
-        deadline: deadline,
-      )
+    FixedLength => {
+      let length = match head.contentLength {
+        Some(value) => value,
+        None => panic("a fixed-length HTTP response has no Content-Length"),
+      }
+      produce if (length > maximumResponseBytes) {
+        discardTransport(transport: transport)
+        produce BodyFailed(message: bodyTooLarge)
+      } else {
+        produce readExactly(
+          transport: transport,
+          buffer: buffer,
+          at: at,
+          remaining: length,
+          reversedBody: [],
+          deadline: deadline,
+        )
+      }
     },
-    ChunkedBody => readPooledChunks(
+    Chunked => readPooledChunks(
       transport: transport,
       buffer: buffer,
       at: at,
@@ -2611,7 +2686,7 @@ function readBody(
       room: maximumResponseBytes,
       deadline: deadline,
     ),
-    UntilClose => readToEnd(
+    CloseDelimited => readToEnd(
       transport: transport,
       buffer: buffer,
       at: at,
@@ -2629,12 +2704,18 @@ function readBody(
         headerBlock: head.headerBlock,
         body: bytes.concatAll(chunks: list.reverse(of: reversedBody)),
       ),
-      // Bytes past the response would be taken for the start of the next one.
-      reuse: if (end == bytes.length(of: rest)) {
-        produce head.reuse
-      } else {
-        produce MustClose
-      },
+      reuse: protocol.finalPoolReuse(
+        framing: head.framing,
+        headReuse: headReuse,
+        // The request was sent whole before its response was read.
+        uploadCompleted: UploadComplete,
+        // Bytes past the response would be taken for the start of the next one.
+        transportClean: if (end == bytes.length(of: rest)) {
+          produce TransportClean
+        } else {
+          produce TransportDirty
+        },
+      ),
     ),
   }
 }
@@ -2960,7 +3041,7 @@ function digitAt(of: Bytes, at: Int, radix: Int): Option<Int> {
 }
 
 /// Parse a status line and header lines, without the final empty line.
-function parsePooledHead(head: Bytes, method: PooledMethod): Result<ResponseHeadParts, HttpClientError> {
+function parsePooledHead(head: Bytes, method: PooledMethod): Result<PooledResponseHead, HttpClientError> {
   let decoded = match bytes.toUtf8(of: head) {
     None => invalid(message: "HTTP response headers are not valid UTF-8"),
     Some(value) => Ok(value),
@@ -2981,33 +3062,26 @@ function parsePooledHead(head: Bytes, method: PooledMethod): Result<ResponseHead
         || status < 100 || forbiddenOctets(in: encoded) > 0) {
         produce invalid(message: "invalid HTTP response status line")
       } else {
-        let oldVersion = version == "HTTP/1.0 "
-        let fields = try readFields(lines: lines, fields: HeadFields(
-          contentLength: None,
-          chunked: false,
-          // HTTP/1.0 connections are never kept, whatever the server offers.
-          reuse: if (oldVersion) { produce MustClose } else { produce Reusable },
-        ))
-        let framing = try responseFraming(
-          fields: fields,
-          status: status,
-          method: method,
-          oldVersion: oldVersion,
+        let fields = try readFields(
+          lines: lines,
+          fields: HeadFields(contentLength: None, reversedEvents: []),
         )
-        produce Ok(ResponseHeadParts(
-          status: status,
-          headerBlock: headerText(lines: lines),
-          framing: framing,
-          // A 204 cannot have a body, so one that declares a body is about to
-          // send bytes that belong to no response.
-          reuse: if (framing == UntilClose || (status == 204
-            && (fields.chunked || (fields.contentLength != None
-              && fields.contentLength != 0)))) {
-            produce MustClose
-          } else {
-            produce fields.reuse
-          },
-        ))
+        produce match protocol.resolveResponseHead(
+          method: protocolMethod(method: method),
+          version: if (version == "HTTP/1.0 ") { produce Http10 } else { produce Http11 },
+          status: statusClass(status: status),
+          headers: list.reverse(of: fields.reversedEvents),
+        ) {
+          RejectedResponse(reason) => invalid(message: rejectionMessage(reason: reason)),
+          InterimResponse(reuse) => Ok(InterimHead(reuse: reuse)),
+          FinalResponse(framing, reuse) => Ok(FinalHead(head: FinalHeadParts(
+            status: status,
+            headerBlock: headerText(lines: lines),
+            framing: framing,
+            contentLength: fields.contentLength,
+            reuse: reuse,
+          ))),
+        }
       }
     },
   }
@@ -3020,25 +3094,38 @@ function headerText(lines: List<String>): String {
   }
 }
 
-/// RFC 9112 section 6.3.
-function responseFraming(
-  fields: HeadFields,
-  status: Int,
-  method: PooledMethod,
-  oldVersion: Bool,
-): Result<Framing, HttpClientError> {
-  if (fields.chunked && (oldVersion || fields.contentLength != None)) {
-    return invalid(message: "HTTP response has conflicting message framing")
+/// `status` has three digits and is at least 100.
+function statusClass(status: Int): StatusClass {
+  return match status {
+    100 => Interim100,
+    101 => SwitchingProtocols101,
+    204 => NoContent204,
+    300 => Redirect300,
+    301 => Redirect301,
+    302 => Redirect302,
+    303 => Redirect303,
+    304 => NotModified304,
+    307 => Redirect307,
+    308 => Redirect308,
+    _ => if (status < 200) {
+      produce OtherInterim1xx
+    } else if (status < 300) {
+      produce Success2xx
+    } else {
+      produce OtherFinal
+    },
   }
-  if (status < 200 || status == 204 || status == 304 || method == PooledHead) {
-    return Ok(NoBody)
-  }
-  if (fields.chunked) {
-    return Ok(ChunkedBody)
-  }
-  return match fields.contentLength {
-    Some(length) => Ok(FixedBody(length: length)),
-    None => Ok(UntilClose),
+}
+
+function rejectionMessage(reason: RejectReason): String {
+  return match reason {
+    InvalidContentLength => "invalid HTTP Content-Length",
+    ConflictingContentLength => "conflicting HTTP Content-Length values",
+    UnsupportedTransferCoding => "unsupported HTTP Transfer-Encoding",
+    RepeatedTransferCoding => "repeated HTTP Transfer-Encoding",
+    ConflictingFraming => "HTTP response has conflicting message framing",
+    CodingBeforeHttp11 => "HTTP/1.0 response has a Transfer-Encoding",
+    UnrequestedProtocolSwitch => "server switched protocols without being asked to",
   }
 }
 
@@ -3073,45 +3160,60 @@ function readField(line: String, fields: HeadFields): Result<HeadFields, HttpCli
     to: string.length(of: line),
   ))
   return match name {
-    "content-length" => {
-      let encoded = bytes.fromUtf8(of: value)
-      let length = digits(of: encoded, from: 0, to: bytes.length(of: encoded), radix: 10)
-      produce if (length == None
-        || (fields.contentLength != None && fields.contentLength != length)) {
-        produce invalid(message: "invalid HTTP Content-Length")
+    "content-length" => Ok(readContentLength(value: value, fields: fields)),
+    "transfer-encoding" => Ok(sawHeader(fields: fields, event: SeenTransferEncoding(
+      coding: if (asciiLowerCase(text: value) == "chunked") {
+        produce CodingChunked
       } else {
-        produce Ok(HeadFields(
-          contentLength: Some(length),
-          chunked: fields.chunked,
-          reuse: fields.reuse,
-        ))
-      }
-    },
-    "transfer-encoding" => if (fields.chunked || asciiLowerCase(text: value) != "chunked") {
-      produce invalid(message: "unsupported HTTP Transfer-Encoding")
-    } else {
-      produce Ok(HeadFields(
-        contentLength: fields.contentLength,
-        chunked: true,
-        reuse: fields.reuse,
-      ))
-    },
-    // Anything but a plain keep-alive closes, so an option this client does
-    // not know cannot keep a connection open.
-    "connection" => Ok(HeadFields(
-      contentLength: fields.contentLength,
-      chunked: fields.chunked,
-      reuse: if (asciiLowerCase(text: value) == "keep-alive") {
-        produce fields.reuse
-      } else {
-        produce MustClose
+        produce CodingOther
       },
-    )),
+    ))),
+    "connection" => Ok(sawHeader(fields: fields, event: SeenConnection(
+      token: match asciiLowerCase(text: value) {
+        "keep-alive" => ConnKeepAlive,
+        "close" => ConnClose,
+        // A list of options is not taken apart: at least one is not keep-alive,
+        // or the line is unusual enough to close after.
+        _ => ConnOther,
+      },
+    ))),
     _ => match http.header(name: name, value: value) {
-      Ok(_) => Ok(fields),
+      Ok(_) => Ok(sawHeader(fields: fields, event: SeenOtherHeader)),
       Err(HttpError(message)) => invalid(message: "invalid HTTP response header: " + message),
     },
   }
+}
+
+function sawHeader(fields: HeadFields, event: HeaderEvent): HeadFields {
+  return HeadFields(
+    contentLength: fields.contentLength,
+    reversedEvents: list.prepend(item: event, onto: fields.reversedEvents),
+  )
+}
+
+function readContentLength(value: String, fields: HeadFields): HeadFields {
+  let encoded = bytes.fromUtf8(of: value)
+  return match digits(of: encoded, from: 0, to: bytes.length(of: encoded), radix: 10) {
+    None => sawHeader(fields: fields, event: SeenInvalidContentLength),
+    Some(length) => match fields.contentLength {
+      Some(earlier) => sawHeader(fields: fields, event: if (earlier == length) {
+        produce SeenValidContentLength(kind: lengthKind(length: length))
+      } else {
+        produce SeenConflictingContentLength
+      }),
+      None => HeadFields(
+        contentLength: Some(length),
+        reversedEvents: list.prepend(
+          item: SeenValidContentLength(kind: lengthKind(length: length)),
+          onto: fields.reversedEvents,
+        ),
+      ),
+    },
+  }
+}
+
+function lengthKind(length: Int): LengthKind {
+  return if (length == 0) { produce LengthZero } else { produce LengthPositive }
 }
 
 /// Text that is not ASCII is returned unchanged, so it can never equal an ASCII
