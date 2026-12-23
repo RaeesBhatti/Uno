@@ -2845,22 +2845,20 @@ function resolveImportedFunction(
 ): Result<FunctionRef, VerifyError> {
   return match imports {
     [] => Err(VerifyError(message: "unknown imported source function `" + alias + "." + name + "`")),
-    [imp, ...rest] => {
-      let candidate = if (importAlias(imp: imp) == alias) {
-        produce match findLoaded(path: importSourcePath(imp: imp, fromPath: fromPath), modules: entryModules) {
-          None => None,
-          Some(target) => localFunctionDecls(name: name, loaded: target, decls: target.module.decls, exportedOnly: true),
-        }
-      } else {
-        produce None
-      }
-      produce match candidate {
-        Some(reference) => match reference.loaded.webImplementation {
-          CanonicalRuntime(path: _) => Err(VerifyError(message: "function `" + reference.path + "#" + name + "` uses a non-source target implementation")),
-          SourceImplementation | OptimizedWebRuntime(path: _) => Ok(qualifyFunctionRef(reference: reference, modules: entryModules)),
+    [imp, ...rest] => if (importAlias(imp: imp) == alias) {
+      let targetPath = importSourcePath(imp: imp, fromPath: fromPath)
+      produce match findLoaded(path: targetPath, modules: entryModules) {
+        None => Err(VerifyError(message: "imported module `" + targetPath + "` for alias `" + alias + "` is outside the verified entry graph")),
+        Some(target) => match localFunctionDecls(name: name, loaded: target, decls: target.module.decls, exportedOnly: true) {
+          Some(reference) => match reference.loaded.webImplementation {
+            CanonicalRuntime(path: _) => Err(VerifyError(message: "function `" + reference.path + "#" + name + "` uses a non-source target implementation")),
+            SourceImplementation | OptimizedWebRuntime(path: _) => Ok(qualifyFunctionRef(reference: reference, modules: entryModules)),
+          },
+          None => resolveImportedFunction(alias: alias, name: name, imports: rest, fromPath: fromPath, entryModules: entryModules),
         },
-        None => resolveImportedFunction(alias: alias, name: name, imports: rest, fromPath: fromPath, entryModules: entryModules),
       }
+    } else {
+      produce resolveImportedFunction(alias: alias, name: name, imports: rest, fromPath: fromPath, entryModules: entryModules)
     },
   }
 }
