@@ -2,6 +2,7 @@ import "uno:bloom" as bloom
 import { type BloomFilter, Absent, Empty, MaybePresent, NonEmpty } from "uno:bloom"
 import "uno:bytes" as bytes
 import "uno:int" as int
+import "uno:string" as string
 
 type Failure = Failure(message: String)
 
@@ -53,5 +54,50 @@ export function main(): Result<Int, Failure> {
   try require(condition: bloom.check(filter: both, item: bytes.fromIntList(of: [0, 1, 255, 128, 42])) == MaybePresent, message: "union missing raw bytes")
   try require(condition: bloom.checkString(filter: both, item: "not-in-either") == Absent, message: "unexpected hit on tiny filter")
 
+  // Structured keys varying at word-boundary top bytes (7 and 15) must not systematically collide.
+  let alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+  let structured = insertStructured(filter: bloom.empty, alphabet: alphabet, index: 0, limit: 36)
+  let structuredPresent = countStructuredHits(filter: structured, alphabet: alphabet, a: 0, b: 0, hits: 0)
+  try require(condition: structuredPresent >= 36, message: "structured key false negative")
+  try require(condition: structuredPresent < 75, message: "structured key false positive rate too high")
+
+  // Paired sign-bit flips at byte 7 and byte 15 must not cancel.
+  let pairA = bytes.fromIntList(of: [0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 64])
+  let pairB = bytes.fromIntList(of: [0, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 192])
+  let one = bloom.insert(filter: bloom.empty, item: pairA)
+  try require(condition: bloom.check(filter: one, item: pairA) == MaybePresent, message: "pairA missing")
+  try require(condition: bloom.check(filter: one, item: pairB) == Absent, message: "sign-bit pair collided")
+
   return Ok(0)
+}
+
+function structuredKey(alphabet: String, a: Int, b: Int): String {
+  let ca = string.slice(of: alphabet, from: a, to: match a + 1 | Ok(n) => n | Err(_) => a)
+  let cb = string.slice(of: alphabet, from: b, to: match b + 1 | Ok(n) => n | Err(_) => b)
+  return "region-" + ca + "/shard-" + cb
+}
+
+function insertStructured(filter: BloomFilter, alphabet: String, index: Int, limit: Int): BloomFilter {
+  if (index >= limit) {
+    return filter
+  }
+  let next = match index + 1 | Ok(n) => n | Err(_) => limit
+  return insertStructured(
+    filter: bloom.insertString(filter: filter, item: structuredKey(alphabet: alphabet, a: index, b: index)),
+    alphabet: alphabet,
+    index: next,
+    limit: limit,
+  )
+}
+
+function countStructuredHits(filter: BloomFilter, alphabet: String, a: Int, b: Int, hits: Int): Int {
+  if (a >= 36) {
+    return hits
+  }
+  if (b >= 36) {
+    return countStructuredHits(filter: filter, alphabet: alphabet, a: match a + 1 | Ok(n) => n | Err(_) => 36, b: 0, hits: hits)
+  }
+  let found = bloom.checkString(filter: filter, item: structuredKey(alphabet: alphabet, a: a, b: b)) == MaybePresent
+  let nextHits = found ? (match hits + 1 | Ok(h) => h | Err(_) => hits) : hits
+  return countStructuredHits(filter: filter, alphabet: alphabet, a: a, b: match b + 1 | Ok(n) => n | Err(_) => 36, hits: nextHits)
 }

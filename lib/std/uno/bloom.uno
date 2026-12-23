@@ -2,7 +2,7 @@
 //
 // Zero false negatives; ~1.6% false-positive rate at 50 items, ~8.7% at 100 items,
 // and 0% when empty. Fits in eight 64-bit words, making it inexpensive to copy
-// and share lock-free across threads via `posix:sync.SnapshotWriter`.
+// and publish across threads via `posix:sync.SnapshotWriter`.
 
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
@@ -152,24 +152,31 @@ function splitMix(seed: U64): U64 {
 }
 
 function shiftRight(value: U64, by: Int): U64 {
-  return match u64.logicalShiftRight(of: value, by: by) | Ok(shifted) => shifted | Err(_) => u64.zero
+  return match u64.logicalShiftRight(of: value, by: by) | Ok(shifted) => shifted | Err(_) => panic("bloom shift out of range")
 }
 
 function shiftLeft(value: U64, by: Int): U64 {
-  return match u64.shiftLeft(of: value, by: by) | Ok(shifted) => shifted | Err(_) => u64.zero
+  return match u64.shiftLeft(of: value, by: by) | Ok(shifted) => shifted | Err(_) => panic("bloom shift out of range")
+}
+
+function u64FromInt(value: Int): U64 {
+  return match u64.fromInt(of: value) | Ok(v) => v | Err(_) => panic("bloom u64 out of range")
+}
+
+function u64ToInt(value: U64): Int {
+  return match u64.toInt(of: value) | Ok(v) => v | Err(_) => panic("bloom int out of range")
 }
 
 function hashWords(data: Bytes, at: Int, length: Int, acc: U64): U64 {
   let next = add(left: at, right: 8)
   if (next <= length) {
     return match u64.readBytesLe(of: data, at: at) {
-      Ok(word) => hashWords(
-        data: data,
-        at: next,
-        length: length,
-        acc: u64.wrappingMul(left: u64.bitXor(left: acc, right: word), right: fnvPrime),
-      ),
-      Err(_) => acc,
+      Ok(word) => {
+        let mixed = u64.wrappingMul(left: u64.bitXor(left: acc, right: word), right: fnvPrime)
+        let folded = u64.bitXor(left: mixed, right: shiftRight(value: mixed, by: 32))
+        produce hashWords(data: data, at: next, length: length, acc: folded)
+      },
+      Err(_) => panic("bloom word read out of range"),
     }
   }
   return hashTail(data: data, at: at, length: length, acc: acc)
@@ -180,42 +187,35 @@ function hashTail(data: Bytes, at: Int, length: Int, acc: U64): U64 {
     return acc
   }
   return match bytes.readU8(of: data, at: at) {
-    Ok(byte) => {
-      let widened = match u64.fromInt(of: byte) | Ok(v) => v | Err(_) => u64.zero
-      produce hashTail(
-        data: data,
-        at: add(left: at, right: 1),
-        length: length,
-        acc: u64.wrappingMul(left: u64.bitXor(left: acc, right: widened), right: fnvPrime),
-      )
-    },
-    Err(_) => acc,
+    Ok(byte) => hashTail(
+      data: data,
+      at: add(left: at, right: 1),
+      length: length,
+      acc: u64.wrappingMul(left: u64.bitXor(left: acc, right: u64FromInt(value: byte)), right: fnvPrime),
+    ),
+    Err(_) => panic("bloom tail read out of range"),
   }
 }
 
 function hashPair(data: Bytes): Pair {
   let len = bytes.length(of: data)
-  let lenWord = match u64.fromInt(of: len) | Ok(v) => v | Err(_) => u64.zero
-  let raw = hashWords(data: data, at: 0, length: len, acc: u64.bitXor(left: fnvOffset, right: lenWord))
+  let raw = hashWords(data: data, at: 0, length: len, acc: u64.bitXor(left: fnvOffset, right: u64FromInt(value: len)))
   let h1 = splitMix(seed: raw)
   let h2 = u64.bitOr(left: splitMix(seed: u64.wrappingAdd(left: raw, right: salt2)), right: u64.one)
   return Pair(h1: h1, h2: h2)
 }
 
 function probe(base: U64, step: U64, k: Int): Int {
-  let kWord = match u64.fromInt(of: k) | Ok(v) => v | Err(_) => u64.zero
-  let mixed = u64.wrappingAdd(left: base, right: u64.wrappingMul(left: step, right: kWord))
-  return match u64.toInt(of: u64.bitAnd(left: mixed, right: mask511)) | Ok(v) => v | Err(_) => 0
+  let mixed = u64.wrappingAdd(left: base, right: u64.wrappingMul(left: step, right: u64FromInt(value: k)))
+  return u64ToInt(value: u64.bitAnd(left: mixed, right: mask511))
 }
 
 function wordIndex(index: Int): Int {
-  let w = match u64.fromInt(of: index) | Ok(v) => v | Err(_) => u64.zero
-  return match u64.toInt(of: u64.bitAnd(left: shiftRight(value: w, by: 6), right: mask7)) | Ok(v) => v | Err(_) => 0
+  return u64ToInt(value: u64.bitAnd(left: shiftRight(value: u64FromInt(value: index), by: 6), right: mask7))
 }
 
 function bitMask(index: Int): U64 {
-  let w = match u64.fromInt(of: index) | Ok(v) => v | Err(_) => u64.zero
-  let bit = match u64.toInt(of: u64.bitAnd(left: w, right: mask63)) | Ok(v) => v | Err(_) => 0
+  let bit = u64ToInt(value: u64.bitAnd(left: u64FromInt(value: index), right: mask63))
   return shiftLeft(value: u64.one, by: bit)
 }
 
