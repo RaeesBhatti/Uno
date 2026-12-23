@@ -3,8 +3,10 @@
 The POSIX standard library is the source-backed set of `posix:*` Uno modules.
 Public functions are normal Uno functions. Private direct `extern ... for
 posix` declarations expose indivisible libc operations. Native policy and
-resource ownership are implemented in Uno; no `rt:posix/*` adapter or
-handwritten runtime remains. The compiler resolves externs by their declared
+resource ownership are implemented in Uno. The exception is
+`rt:posix/concurrency`: threads and the state they share need atomic reference
+counting, so the compiler generates those kernels, and only for programs that
+import a module that uses them. The compiler resolves externs by their declared
 ABI path and foreign name, never by a coincidental local function name.
 
 ## Modules
@@ -28,7 +30,11 @@ ABI path and foreign name, never by a coincidental local function name.
   deadlock-free bounded execution, process-group signaling, wait/reap, exit,
   and abort.
 - `posix:clock` provides wall/monotonic milliseconds and bounded sleep.
-- `posix:parallel` runs ordered, synchronous batches on native threads.
+- `posix:parallel` runs ordered, synchronous batches on native threads, started
+  per batch or kept in a linear `=ThreadPool`.
+- `posix:thread` runs one function on one OS thread that must be joined.
+- `posix:channel` provides bounded queues with many senders and one receiver.
+- `posix:sync` provides cancellation tokens and shared snapshots.
 - `posix:random` provides bounded operating-system CSPRNG output.
 - `posix:gzip`, `posix:zstd`, and `posix:brotli` provide one-shot and linear
   streaming compression and bounded decompression (`maximumOutputBytes`
@@ -132,6 +138,185 @@ these values are collected in order, not treated as batch errors.
 `UNO_MAX_HEAP_BYTES` limits managed heap usage across the process, not per
 worker. Nested batches can start more threads, so budget for all active
 batches, not just the outer one.
+
+### Thread pools
+
+`map` starts and joins its threads on every call. When batches are small and
+frequent, open a pool once and reuse its threads:
+
+```uno
+import "posix:parallel" as parallel
+import { type =ThreadPool } from "posix:parallel"
+import { type SystemError } from "posix:system"
+import "uno:string" as string
+
+export function shout(names: List<String>): Result<List<String>, SystemError> {
+  return match parallel.openPool(workers: 4) {
+    Err(error) => Err(error),
+    Ok(=pool) => match parallel.mapOn(pool, items: names, run: (name) => string.toUpperCase(of: name)) {
+      PoolMapped(pool: =idle, values: values) => stop(pool: idle, result: Ok(values)),
+      PoolMapFailed(pool: =idle, error: error) => stop(pool: idle, result: Err(error)),
+    },
+  }
+}
+
+function stop(pool: =ThreadPool, result: Result<List<String>, SystemError>): Result<List<String>, SystemError> {
+  return match parallel.closePool(pool) | Ok(_) => result | Err(error) => Err(error)
+}
+```
+
+`openPool(workers: n)` starts exactly `n` threads, or returns an error with none
+left running. `mapOn` returns the pool with the results in input order. The
+calling thread waits and runs no jobs, so at most `n` jobs run at once. In
+`map`, by contrast, the caller is one of the workers. `closePool` stops and
+joins every thread. An idle pool uses no CPU, but each thread keeps its stack
+reserved.
+
+## Threads
+
+`posix:thread` runs work that lasts until it is told to stop, such as an event
+loop. Each `spawn(name:, run:)` creates one OS thread. If the host refuses,
+`spawn` returns `Err` and `run` never starts; it is not run on another thread
+instead. `=Thread<T>` is linear, so the compiler requires a `join`, which waits
+for the thread and returns what `run` returned. A `panic` in any thread aborts
+the process.
+
+`run` cannot capture linear values, and `T` cannot be linear. Open files,
+servers and reactors inside `run`, and pass channel endpoints as tickets.
+`name` is for debuggers and process monitors, cut to 15 UTF-8 bytes.
+`UNO_STACK_SIZE` and `UNO_MAX_HEAP_BYTES` apply as they do for batches.
+
+## Channels
+
+`posix:channel` moves immutable values between threads through a queue of fixed
+capacity. A channel has any number of linear senders (`cloneSender` adds one)
+and exactly one linear receiver.
+
+```uno
+import "posix:channel" as channel
+import { type =ChannelPair, type SendTicket } from "posix:channel"
+import "posix:stream" as streams
+import { type WaitTimeout } from "posix:stream"
+import { type SystemError } from "posix:system"
+import "posix:thread" as osThread
+
+export function hello(): Result<String, SystemError> {
+  let timeout = try streams.waitTimeout(milliseconds: 1000)
+  let =pair: =ChannelPair<String> = try channel.create(capacity: 1)
+  return exchange(pair, timeout)
+}
+
+function exchange(pair: =ChannelPair<String>, timeout: WaitTimeout): Result<String, SystemError> {
+  let ChannelPair(sender: =sender, receiver: =receiver) = pair
+  let ticket = channel.detachSender(sender)
+  let outcome = match osThread.spawn(name: "greeter", run: () => greet(ticket)) {
+    Err(error) => Err(error),
+    Ok(=greeter) => osThread.join(thread: greeter),
+  }
+  let text = match channel.receive(receiver, timeout) {
+    Received(receiver: =open, value: value) => {
+      channel.closeReceiver(receiver: open)
+      produce value
+    },
+    ReceiveEmpty(receiver: =open) => {
+      channel.closeReceiver(receiver: open)
+      produce "nothing arrived"
+    },
+    ReceiveTimedOut(receiver: =open) => {
+      channel.closeReceiver(receiver: open)
+      produce "nothing arrived"
+    },
+    ReceiveClosed(receiver: =open) => {
+      channel.closeReceiver(receiver: open)
+      produce "nothing arrived"
+    },
+  }
+
+  return match outcome | Ok(_) => Ok(text) | Err(error) => Err(error)
+}
+
+function greet(ticket: SendTicket<String>): Result<String, SystemError> {
+  return match channel.claimSender(ticket) {
+    Err(error) => Err(error),
+    Ok(=sender) => match channel.trySend(sender, value: "hello") {
+      Sent(sender: =open) => {
+        channel.closeSender(sender: open)
+        produce Ok("done")
+      },
+      SendFull(sender: =open) => {
+        channel.closeSender(sender: open)
+        produce Ok("done")
+      },
+      SendTimedOut(sender: =open) => {
+        channel.closeSender(sender: open)
+        produce Ok("done")
+      },
+      SendClosed(sender: =open) => {
+        channel.closeSender(sender: open)
+        produce Ok("done")
+      },
+    },
+  }
+}
+```
+
+- **Tickets.** An endpoint reaches another thread as a ticket, which closures
+  can capture. The first `claimSender` or `claimReceiver` takes the endpoint;
+  later claims return `InvalidInput`. When the last copy of an unclaimed ticket
+  is dropped, its side of the channel closes. A thread that fails to start
+  therefore cannot leave its peer waiting for a value.
+- **Capacity.** `capacity` must be at least one. The queue's storage counts
+  toward `UNO_MAX_HEAP_BYTES`; a capacity that does not fit returns
+  `ResourceLimit`.
+- **Sending.** `trySend` returns `SendFull` at once when the queue is full.
+  `send` waits for space and returns `SendTimedOut` when its
+  `posix:stream.WaitTimeout` ends. After the receiver closes, both return
+  `SendClosed`. Every result except `Sent` means that the value was not queued.
+- **Receiving.** `tryReceive` and `receive` mirror this with `ReceiveEmpty` and
+  `ReceiveTimedOut`. `ReceiveClosed` means that every sender is closed and the
+  queue is empty, so closing a sender never loses a value. Values from one
+  sender arrive in order; values from different senders interleave.
+- **Closing.** Every endpoint must be closed. `closeReceiver` drops the values
+  still queued.
+
+### Waiting in a reactor
+
+A reactor thread cannot block in `receive`. `wakeupStream(receiver:)` returns a
+`=WakeupStreamStep<T>` (`WakeupStreamOpened(receiver:, stream:)` or
+`WakeupStreamFailed(receiver:, error:)`) carrying a `=ReadStream` to pass to
+`posix:net.adoptRead`. It is readable while values are queued and stays ready
+after every sender closes. On each `ReadChannelReady`, call `tryReceive` until
+it returns `ReceiveEmpty` or `ReceiveClosed`. Do not read the stream:
+`tryReceive` clears it, and reading it yourself loses wakeups. Close the
+adopted channel like any other registration. A channel without a wakeup stream
+uses no file descriptors; the first stream adds a pipe. Do not send a channel's
+own tickets through that channel: holding a self-reference keeps the channel
+alive under reference counting.
+
+## Cancellation and snapshots
+
+`posix:sync` shares two kinds of changing state. Both split it into one linear
+owner that makes changes and an ordinary value that any thread can hold.
+
+`createCancel` returns a `=CancelSource` and a `CancelToken`. `cancel` is
+permanent, and `closeCancel` cancels too, so a token cannot wait for a source
+that no longer exists. A thread observes its token in one of two ways:
+
+- `isCancelled(token:)` returns `Cancelled` or `NotCancelled` without waiting.
+  Test it between units of work.
+- `cancelWakeupStream(token:)` returns a `=ReadStream` for
+  `posix:net.adoptRead`. Cancelling makes it report
+  `ReadChannelReady(closed: true)`. Open one stream per reactor: one `cancel`
+  wakes them all.
+
+`createSnapshot(initial:)` returns a `=SnapshotWriter<T>` and a
+`SnapshotReader<T>`. `publish` replaces the value and `read` returns the latest
+one. A reader sees the old value or the new one, never a mixture, and keeps what
+it read for as long as it needs it. After `closeWriter`, readers keep the last
+value. Use a snapshot for configuration or routing tables that many threads read
+and one thread replaces; use a channel when every value matters. Do not publish
+a value containing a snapshot's own `SnapshotReader`: self-referential snapshots
+form a reference cycle that reference counting does not reclaim.
 
 ## Files and ownership
 

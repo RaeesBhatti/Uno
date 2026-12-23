@@ -101,10 +101,13 @@ its value once the guard passes, but never rebuilds it in place.
 
 ## Object graphs and layouts
 
-Uno aggregate graphs cannot form cycles. Values and fields are immutable; local
-`let` bindings are sequential rather than recursive; named-function recursion
-is a static code edge; and a lambda cannot capture the binding being initialized
-with that lambda. Direct externs cannot construct or mutate Uno aggregate
+Pure Uno aggregate graphs cannot form cycles. Values and fields are immutable;
+local `let` bindings are sequential rather than recursive; named-function
+recursion is a static code edge; and a lambda cannot capture the binding being
+initialized with that lambda. Direct externs cannot construct or mutate Uno
+aggregate fields, though exterior concurrency handles that hold mutable cells
+(`posix:sync.SnapshotReader`, `posix:channel` tickets) can form cycles if stored
+inside themselves.
 internals. Consequently reference counting is complete for language values and
 does not require a cycle collector.
 

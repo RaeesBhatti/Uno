@@ -1,4 +1,6 @@
 // posix:parallel — synchronous, ordered batches over immutable Uno values.
+//
+// `map` starts threads for one batch. A `ThreadPool` keeps them for many.
 
 import "uno:list" as list
 import "posix:system" as system
@@ -15,6 +17,19 @@ extern "rt:compiler/module_check" {
     operation: (item: A) => B,
     lanes: Int,
   ): Result<List<B>, Int>
+}
+
+type PoolRepresentation = PoolRepresentation
+type PoolState = { PoolRepresentation } of PoolRepresentation
+
+extern "rt:posix/concurrency" {
+  function poolOpen(workers: Int): Result<PoolState, Int>
+  function poolMap<A, B>(
+    pool: PoolState,
+    items: List<A>,
+    run: (item: A) => B,
+  ): Result<List<B>, Int>
+  function poolClose(pool: PoolState): Result<void, Int>
 }
 
 /// Number of processors available to this thread (Linux affinity mask, or
@@ -65,6 +80,76 @@ export function runWorkers<T>(
     workers: count,
     run: (id) => run(workerId: id),
     operation: "parallel.runWorkers",
+  )
+}
+
+/// Threads that wait between batches. It is linear, so every pool is closed.
+export type =ThreadPool = ThreadPool(private state: PoolState)
+
+export type PoolClosed = | PoolClosed
+
+export type =PoolMapStep<B> =
+  | PoolMapped(pool: =ThreadPool, values: List<B>)
+  | PoolMapFailed(pool: =ThreadPool, error: SystemError)
+
+/// Start exactly `workers` threads, which must be at least one. If any of them
+/// cannot start, the others are joined and the pool is not opened.
+/// `UNO_STACK_SIZE` applies per thread.
+export function openPool(workers: Int): Result<=ThreadPool, SystemError> {
+  if (workers < 1) {
+    return Err(invalidCount(operation: "parallel.openPool", argument: "workers"))
+  }
+  return match poolOpen(workers: workers) {
+    Ok(state) => Ok(ThreadPool(state: state)),
+    Err(code) => Err(poolFailure(
+      operation: "parallel.openPool",
+      code: code,
+      message: "Could not start " + inspect(workers) + " pool threads",
+    )),
+  }
+}
+
+/// Apply `run` to every item on the pool's threads and wait for the results,
+/// which follow input order. Unlike `map`, the calling thread runs no jobs, so
+/// at most as many jobs run at once as the pool has threads.
+export function mapOn<A, B>(
+  pool: =ThreadPool,
+  items: List<A>,
+  run: (item: A) => B,
+): =PoolMapStep<B> {
+  let ThreadPool(state) = pool
+  return match poolMap(pool: state, items: items, run: run) {
+    Ok(values) => PoolMapped(pool: ThreadPool(state: state), values: values),
+    Err(code) => PoolMapFailed(
+      pool: ThreadPool(state: state),
+      error: poolFailure(
+        operation: "parallel.mapOn",
+        code: code,
+        message: "Could not run pool batch",
+      ),
+    ),
+  }
+}
+
+/// Stop and join every thread of the pool.
+export function closePool(pool: =ThreadPool): Result<PoolClosed, SystemError> {
+  let ThreadPool(state) = pool
+  return match poolClose(pool: state) {
+    Ok(_) => Ok(PoolClosed),
+    Err(code) => Err(poolFailure(
+      operation: "parallel.closePool",
+      code: code,
+      message: "Could not join pool threads",
+    )),
+  }
+}
+
+function poolFailure(operation: String, code: Int, message: String): SystemError {
+  return system.fromHostErrno(
+    operation: operation,
+    subject: None,
+    code: code,
+    message: message,
   )
 }
 
