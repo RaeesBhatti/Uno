@@ -325,6 +325,9 @@ extern "<netdb.h>" for posix {
     set "parse_target_end" as setParseTargetEnd(of: TaskView, to: HostSize): void
     get "uploaded_bytes" as uploadedBytes(of: TaskView): HostSize
     set "uploaded_bytes" as setUploadedBytes(of: TaskView, to: HostSize): void
+    get "body_replay" as bodyReplay(of: TaskView): CharView
+    get "replay_bytes" as replayBytes(of: TaskView): HostSize
+    set "replay_bytes" as setReplayBytes(of: TaskView, to: HostSize): void
     get "downloaded_bytes" as downloadedBytes(of: TaskView): HostSize
     set "downloaded_bytes" as setDownloadedBytes(of: TaskView, to: HostSize): void
     get "response_header_bytes" as responseHeaderBytes(of: TaskView): HostSize
@@ -610,6 +613,8 @@ extern "<netdb.h>" for posix {
       "parse_target_start": HostSize,
       "parse_target_end": HostSize,
       "uploaded_bytes": HostSize,
+      "body_replay": CharView,
+      "replay_bytes": HostSize,
       "downloaded_bytes": HostSize,
       "response_header_bytes": HostSize,
       "location_offset": HostSize,
@@ -740,6 +745,7 @@ extern "<netdb.h>" for posix {
     set "option_value" as initOptionValue(of: *TaskStorage, to: IntView): void
     set "option_length" as initOptionLength(of: *TaskStorage, to: SocketLengthView): void
     set "send_body" as initSendBody(of: *TaskStorage, to: CInt): void
+    set "body_replay" as initBodyReplay(of: *TaskStorage, to: CharView): void
     get "body_close_error" as storedBodyCloseError(of: *TaskStorage): CInt
     get "event_close_error" as storedEventCloseError(of: *TaskStorage): CInt
     get "cancel_close_error" as storedCancelCloseError(of: *TaskStorage): CInt
@@ -2979,6 +2985,11 @@ function parseStatusLine(task: TaskView): CInt {
   if (status < 100) {
     return fail(task: task, code: invalidHeadError(), detail: 1)
   }
+  if (minor == 48) {
+    // HTTP/1.0 has no transfer codings (RFC 9112 section 6.1), so its first
+    // Transfer-Encoding line is as wrong as a second one.
+    setFramingSeen(of: task, to: CInt(value: 1))
+  }
   setResponseStatus(of: task, to: CLong(value: status))
   return CInt(value: 1)
 }
@@ -3003,10 +3014,16 @@ function readHead(task: TaskView, collect: Bool): CInt {
   resetHead(task: task)
   if (nextLine(task: task, scanned: 0, tooLong: headerBoundError()).value == 0
     || accountHead(task: task, length: plus(task: task, left: lineLength(of: task).value, right: 2)).value == 0
-    || parseStatusLine(task: task).value == 0) {
+    || parseStatusLine(task: task).value == 0
+    || readHeaderFields(task: task, collect: collect).value == 0) {
     return CInt(value: 0)
   }
-  return readHeaderFields(task: task, collect: collect)
+  if (responseChunked(of: task).value != 0 && responseContentLength(of: task).value >= 0) {
+    // RFC 9112 section 6.3: both framings at once is a smuggling vector, in an
+    // interim response too.
+    return fail(task: task, code: invalidHeadError(), detail: 6)
+  }
+  return CInt(value: 1)
 }
 
 function tokenChar(code: Int): Int {
@@ -3179,10 +3196,6 @@ function readFinalHead(task: TaskView): CInt {
     }
     return readFinalHead(task: task)
   }
-  if (responseChunked(of: task).value != 0 && responseContentLength(of: task).value >= 0) {
-    // RFC 9112 section 6.3: both framings at once is a smuggling vector.
-    return fail(task: task, code: invalidHeadError(), detail: 6)
-  }
   return CInt(value: 1)
 }
 
@@ -3289,6 +3302,9 @@ function composeRequest(task: TaskView): CInt {
   return appendText(task: task, scratchBuffer: false, text: litConnectionClose(of: task))
 }
 
+/// Sends the body from its start or from where an earlier call stopped. With a
+/// replay buffer the body passes through that buffer, so a redirect that keeps
+/// it can send what was already read again before reading the rest.
 function sendFixedBody(task: TaskView, declared: Int): CInt {
   let uploaded = uploadedBytes(of: task).value
   if (uploaded == declared) {
@@ -3306,8 +3322,18 @@ function sendFixedBody(task: TaskView, declared: Int): CInt {
   if (failed(task: task) == 1 || capacity <= 0 || available < 0) {
     return fail(task: task, code: requestBoundError(), detail: 0)
   }
-  let data = at(view: upload(of: task), index: 6)
-  let received = readRequestBody(task: task, destination: data, capacity: capacity)
+  let replayable = bodyReplay(of: task) != nullChar
+  let data = if (replayable) {
+    produce at(view: bodyReplay(of: task), index: uploaded)
+  } else {
+    produce at(view: upload(of: task), index: 6)
+  }
+  let kept = minus(task: task, left: replayBytes(of: task).value, right: uploaded)
+  let received = if (kept > 0) {
+    produce smaller(left: capacity, right: kept)
+  } else {
+    produce readRequestBody(task: task, destination: data, capacity: capacity)
+  }
   if (received < 0) {
     return CInt(value: 0)
   }
@@ -3316,6 +3342,9 @@ function sendFixedBody(task: TaskView, declared: Int): CInt {
   }
   if (received > available) {
     return fail(task: task, code: requestBoundError(), detail: 0)
+  }
+  if (replayable && kept <= 0) {
+    setReplayBytes(of: task, to: HostSize(value: plus(task: task, left: uploaded, right: received)))
   }
   if (transportWrite(task: task, source: data, length: received).value == 0) {
     return recoverEarlyResponse(task: task)
@@ -3609,20 +3638,25 @@ function resolveLocation(task: TaskView): CInt {
   return append(task: task, scratchBuffer: true, source: location, length: locationPart)
 }
 
-/// 303 (except HEAD) and 300/301/302 after POST become a bodiless GET;
-/// every other redirect keeps the method and would need the already-streamed
-/// request body again, which is not replayable.
+/// 303 drops the body and becomes a GET unless the method is HEAD, and
+/// 300/301/302 after POST become a bodiless GET. Every other redirect sends the
+/// same method and body again, which needs a replay buffer.
+/// `uno:http/client_protocol#decideRedirect` states these rules.
 function adjustMethod(task: TaskView, status: Int): CInt {
   let isHead = methodIs(task: task, literal: litHead(of: task)) == 1
   let isPost = methodIs(task: task, literal: litPost(of: task)) == 1
-  if ((status == 303 && !isHead)
-    || ((status == 300 || status == 301 || status == 302) && isPost)) {
-    setUseGet(of: task, to: CInt(value: 1))
+  if (status == 303 || ((status == 300 || status == 301 || status == 302) && isPost)) {
+    if (!isHead) {
+      setUseGet(of: task, to: CInt(value: 1))
+    }
     setSendBody(of: task, to: CInt(value: 0))
     return CInt(value: 1)
   }
   if (sendBody(of: task).value != 0 && contentLength(of: task).value != 0) {
-    return fail(task: task, code: invalidRedirectError(), detail: 5)
+    if (bodyReplay(of: task) == nullChar) {
+      return fail(task: task, code: invalidRedirectError(), detail: 5)
+    }
+    setUploadedBytes(of: task, to: HostSize(value: 0))
   }
   return CInt(value: 1)
 }
@@ -4850,7 +4884,14 @@ function makeResources(
   let responseHeadersAt = advance(offset: inflatedAt, size: inflateBytes())
   let numberAt = advance(offset: responseHeadersAt, size: advance(offset: maximumResponseHeaderBytes, size: 1))
   let addressAt = advance(offset: numberAt, size: numberBytes())
-  let arenaCapacity = advance(offset: addressAt, size: addressBytesCapacity())
+  let bodyReplayAt = advance(offset: addressAt, size: addressBytesCapacity())
+  // Only a body of known length that a redirect may ask for again is kept.
+  let bodyReplayBytes = if (maximumRedirects > 0 && contentLength > 0) {
+    produce contentLength
+  } else {
+    produce 0
+  }
+  let arenaCapacity = advance(offset: bodyReplayAt, size: bodyReplayBytes)
 
   let =arena = makeChars(capacity: arenaCapacity)
   let arenaPointer = charsPointer(of: *arena)
@@ -5058,6 +5099,11 @@ function makeResources(
   initResponseHeaders(of: *task, to: at(view: arenaBase, index: responseHeadersAt))
   initNumberText(of: *task, to: at(view: arenaBase, index: numberAt))
   initAddressBytes(of: *task, to: at(view: arenaBase, index: addressAt))
+  initBodyReplay(of: *task, to: if (bodyReplayBytes > 0) {
+    produce at(view: arenaBase, index: bodyReplayAt)
+  } else {
+    produce nullChar
+  })
   initEventKind(of: *task, to: bytesAddress(of: *eventKind))
   initEventWord(of: *task, to: wordAddress(of: *eventWord))
   initArithmetic(of: *task, to: i64Address(of: *arithmetic))
