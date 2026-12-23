@@ -782,6 +782,7 @@ export function posixPrograms(uno: String): Int {
   }
   let withHttpCancellation = nativeCases(uno: uno, cases: [
     NativeCase(name: "http_client_cancel", source: "src/corpus/posix/http_client_cancel.uno", check: NativeZero(profile: FastNative)),
+    NativeCase(name: "http_client_spec_conformance", source: "tests/build_programs/http_client_spec_conformance.uno", check: NativeZero(profile: FastNative)),
   ], fail: withDateLocal)
   let linearRejectCode = lib.runExitBounded(
     cmd: uno,
@@ -3357,6 +3358,14 @@ function compilerProofs(uno: String): Int {
       marker: "Uno source function laws proved: 7",
     ),
     ProofGateCase(
+      name: "production HTTP/1.1 client protocol",
+      entry: "lib/std/posix/net/http_client.uno",
+      laws: "proofs/http_client.laws.uno",
+      proofs: "proofs/http_client.proofs.uno",
+      expectedExit: 0,
+      marker: "Uno source function laws proved: 86",
+    ),
+    ProofGateCase(
       name: "misnamed law declaration",
       entry: "tests/proof/mvp-app.uno",
       laws: "tests/proof/misnamed-law-root.laws.uno",
@@ -3612,7 +3621,9 @@ function compilerProofCases(
         "prove", "--entry", case.entry, "--target", target,
         "--laws", case.laws, "--proofs", case.proofs,
       ],
-      seconds: 90,
+      // The checker verifies a lemma again at each use, so the HTTP client laws
+      // take most of a minute.
+      seconds: 240,
       environment: InheritEnvironment, workingDirectory: InheritWorkingDirectory,
       input: RunClosedInput, stdoutBytes: 4194304, stderrBytes: 4194304,
     ) {

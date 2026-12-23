@@ -112,8 +112,17 @@ named stdlib [law](../lib/std/uno/list.laws.uno) and
 [proof](../lib/std/uno/list.proofs.uno) modules. They cite the actual internal
 worker in [`uno:internal/list_impl`](../lib/std/uno/internal/list_impl.uno); the public
 [`uno:list`](../lib/std/uno/list.uno) module stays focused on its runtime API.
+The [HTTP client laws](../proofs/http_client.laws.uno) and
+[proofs](../proofs/http_client.proofs.uno) state the RFC 9110 and RFC 9112
+rules for response framing, connection reuse, retries and redirects over
+[`uno:http/client_protocol`](../lib/std/uno/http/client_protocol.uno). The pooled
+client in `posix:net/http_client` asks that module for its framing, reuse and
+retry decisions. Its parsing of wire bytes, and the redirects of the TLS
+worker, are tested against the same module by
+[`http_client_spec_conformance.uno`](../tests/build_programs/http_client_spec_conformance.uno),
+not proved.
 Declarations and evidence erase from runtime output.
-`./tools/validate.uno` runs both roots through `uno prove` and also checks
+`./tools/validate.uno` runs every root through `uno prove` and also checks
 false-law, bad-step, target-override, and import-erasure cases. Law changes
 deserve independent review: a checker can establish a weakened statement,
 but cannot decide whether it still captures the intended requirement.
