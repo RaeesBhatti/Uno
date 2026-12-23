@@ -15442,27 +15442,27 @@ function buildAliasesGo(
           fromPath: fromPath,
           acc: withNamed,
         )
-      } else if (util.startsWith(s: path, prefix: "posix:") == Yes) {
-        let name = string.slice(of: path, from: 6, to: string.length(of: path))
-        let pref = manglePath(path: modules.libraryPath(
-          relative: "std/posix/" + name + ".uno",
-        ))
-        let withModule = moduleNamespaces(imp: imp, sourceAlias: alias, prefix: pref, acc: acc)
-        let withNamed = match imp {
-          ImpNamed(path: _, items: items, span: _) => addNamedAliases(
-            items: items,
-            prefix: pref,
-            acc: withModule,
-          ),
-          _ => withModule,
-        }
-        produce buildAliasesGo(
-          imports: rest,
-          fromPath: fromPath,
-          acc: withNamed,
-        )
       } else {
-        produce buildAliasesGo(imports: rest, fromPath: fromPath, acc: acc)
+        produce match modules.distributionModulePath(importPath: path) {
+          None => buildAliasesGo(imports: rest, fromPath: fromPath, acc: acc),
+          Some(source) => {
+            let pref = manglePath(path: source)
+            let withModule = moduleNamespaces(imp: imp, sourceAlias: alias, prefix: pref, acc: acc)
+            let withNamed = match imp {
+              ImpNamed(path: _, items: items, span: _) => addNamedAliases(
+                items: items,
+                prefix: pref,
+                acc: withModule,
+              ),
+              _ => withModule,
+            }
+            produce buildAliasesGo(
+              imports: rest,
+              fromPath: fromPath,
+              acc: withNamed,
+            )
+          },
+        }
       }
     },
   }

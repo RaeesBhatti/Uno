@@ -169,8 +169,18 @@ export function libraryRoot(): Result<String, SystemError> {
 
 /// Distribution-relative standard-library and runtime path.
 export function libraryPath(relative: String): String {
+  return validatedLibraryRoot() + "/" + relative
+}
+
+/// First-party packages live in `packages/`, beside the library in both a
+/// source checkout and an installed distribution.
+export function packagePath(relative: String): String {
+  return dirOf(path: validatedLibraryRoot()) + "/packages/" + relative
+}
+
+function validatedLibraryRoot(): String {
   return match libraryRoot() {
-    Ok(root) => root + "/" + relative,
+    Ok(root) => root,
     Err(error) => panic("compiler library access before successful invocation validation: " + error.message),
   }
 }
@@ -272,29 +282,22 @@ export function canonicalRootPath(path: String): Result<String, SystemError> {
   }
 }
 
-/// Snapshot one source root for the complete web graph. Standard-library
-/// artifacts retain their package URLs and do not widen the user's root.
+/// Snapshot one source root for the complete web graph. Standard-library and
+/// first-party package artifacts have their own URLs and do not widen the
+/// user's root.
 export function webSourceRoot(
   entryPath: String,
   loaded: List<LoadedModule>,
 ): Result<String, SystemError> {
   return match canonicalRootPath(path: entryPath) {
     Err(error) => Err(error),
-    Ok(entry) => match canonicalRootPath(path: libraryPath(relative: "std")) {
-      Err(error) => Err(error),
-      Ok(standardRoot) => webSourceRootGo(
-        loaded: loaded,
-        root: dirOf(path: entry),
-        standardRoot: standardRoot,
-      ),
-    },
+    Ok(entry) => webSourceRootGo(loaded: loaded, root: dirOf(path: entry)),
   }
 }
 
 function webSourceRootGo(
   loaded: List<LoadedModule>,
   root: String,
-  standardRoot: String,
 ): Result<String, SystemError> {
   return match loaded {
     [] => Ok(root),
@@ -302,12 +305,10 @@ function webSourceRootGo(
       Err(error) => Err(error),
       Ok(path) => webSourceRootGo(
         loaded: rest,
-        root: if (util.startsWith(s: path, prefix: standardRoot + "/") == Yes) {
-          produce root
-        } else {
-          produce webCommonDirectory(root: root, path: path)
+        root: match distributionModuleName(path: path) {
+          Some(_) => root,
+          None => webCommonDirectory(root: root, path: path),
         },
-        standardRoot: standardRoot,
       ),
     },
   }
@@ -338,24 +339,9 @@ export function webModulePath(
       Ok(entry) => if (canonicalPath == entry) {
         produce Ok(pathStem(path: entry) + ".mjs")
       } else {
-        produce match canonicalRootPath(path: libraryPath(relative: "std")) {
-          Err(error) => Err(error),
-          Ok(standardRoot) => if (
-            util.startsWith(s: canonicalPath, prefix: standardRoot + "/") == Yes
-          ) {
-            let relative = string.slice(
-              of: canonicalPath,
-              from: match string.length(of: standardRoot) + 1 {
-                Ok(value) => value,
-                Err(_) => panic("web standard root length overflow"),
-              },
-              to: match string.length(of: canonicalPath) - 4 {
-                Ok(value) => value,
-                Err(_) => panic("web standard source suffix invariant"),
-              },
-            )
-            produce Ok("std/" + relative + ".mjs")
-          } else {
+        produce match distributionModuleName(path: canonicalPath) {
+          Some(name) => Ok(name + ".mjs"),
+          None => {
             let prefix = if (sourceRoot == "/") { produce "/" } else { produce sourceRoot + "/" }
             let relative = string.slice(
               of: canonicalPath,
@@ -666,7 +652,7 @@ function moduleCheckJobsReversed(
 
 function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
   let loaded = job.loaded
-  let importDiags = namedImportDiagnostics(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
+  let importDiags = importDiagnostics(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
   let functions = importedFunctionsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
   let linearTypeNames = importedLinearNamesFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
   let subsets = importedSubsetsFor(imports: loaded.module.imports, fromPath: loaded.path, loaded: job.allModules)
@@ -717,8 +703,58 @@ function checkModuleJob(job: ModuleCheckJob): ModuleCheckOutcome {
   }
 }
 
+/// Diagnostics that need the imported module's identity or exports, not only
+/// the importing module's source.
+export function importDiagnostics(imports: List<Import>, fromPath: String, loaded: List<LoadedModule>): List<Diagnostic> {
+  return privateImportDiagnostics(
+    imports: imports,
+    fromPath: fromPath,
+    onto: namedImportDiagnostics(imports: imports, fromPath: fromPath, loaded: loaded),
+  )
+}
+
+/// Only the standard library may import its own `internal/` modules.
+function privateImportDiagnostics(imports: List<Import>, fromPath: String, onto: List<Diagnostic>): List<Diagnostic> {
+  let standardRoot = libraryPath(relative: "std/")
+  if (util.startsWith(s: fromPath, prefix: standardRoot) == Yes) {
+    return onto
+  }
+  return list.fold(over: list.reverse(of: imports), from: onto, with: (diags: List<Diagnostic>, imp: Import) => {
+    let path = importPath(imp: imp)
+    let isPrivate = match importedSourcePath(importPath: path, fromPath: fromPath) {
+      None => false,
+      Some(target) => match moduleNameUnder(path: resolvedPath(path: target), root: standardRoot) {
+        None => false,
+        Some(name) => util.contains(s: name, needle: "/internal/") == Yes,
+      },
+    }
+    produce if (isPrivate && util.startsWith(s: resolvedPath(path: fromPath), prefix: standardRoot) == No) {
+      produce list.prepend(item: diag.errorHint(
+        code: "E0318",
+        span: match imp {
+          ImpPlain(path: _, span: span) | ImpAlias(path: _, name: _, span: span) | ImpNamed(path: _, items: _, span: span) => span,
+        },
+        message: "cannot import private standard-library module `" + path + "`",
+        hint: "modules under `internal/` are implementation details; import the public module that uses it",
+      ), onto: diags)
+    } else { produce diags }
+  })
+}
+
+/// Follow symbolic links and `..`, so no spelling of a path hides the file it
+/// names. A file that does not exist keeps its lexical path.
+function resolvedPath(path: String): String {
+  return match hostPath.fromString(value: path) {
+    Err(_) => path,
+    Ok(value) => match hostPath.canonicalize(path: value) {
+      Ok(resolved) => hostPath.display(path: resolved),
+      Err(_) => normalizePath(path: path),
+    },
+  }
+}
+
 /// Sort once per edge and merge, rather than scanning all exports per requested item.
-export function namedImportDiagnostics(imports: List<Import>, fromPath: String, loaded: List<LoadedModule>): List<Diagnostic> {
+function namedImportDiagnostics(imports: List<Import>, fromPath: String, loaded: List<LoadedModule>): List<Diagnostic> {
   return list.reverse(of: list.fold(over: imports, from: [], with: (diags: List<Diagnostic>, imp: Import) => match imp {
     ImpNamed(path: path, items: items, span: span) => {
       // An unresolved or failed-to-load target is reported by its own diagnostic;
@@ -1999,27 +2035,47 @@ type NominalScope = NominalScope(
   imported: List<NamedValue<String>>,
 )
 
-/// Standard-library modules are owned by their import specifier, not an installation path.
+/// Standard-library and package modules are owned by their import specifier,
+/// not an installation path.
 export function nominalOwner(path: String): String {
-  let root = libraryPath(relative: "std/")
-  if (util.startsWith(s: path, prefix: root) == No
-    || util.endsWith(s: path, suffix: ".uno") == No) {
-    return path
+  return match moduleNameUnder(path: path, root: packagePath(relative: "")) {
+    Some(name) => "pkg:" + name,
+    None => match moduleNameUnder(path: path, root: libraryPath(relative: "std/")) {
+      None => path,
+      Some(name) => match stringIndexOf(s: name, needle: "/", from: 0) {
+        None => path,
+        Some(at) => string.slice(of: name, from: 0, to: at) + ":" + string.slice(
+          of: name,
+          from: match at + 1 { Ok(next) => next, Err(_) => at },
+          to: string.length(of: name),
+        ),
+      },
+    },
   }
-  let relative = string.slice(
+}
+
+/// `std/uno/list` for a standard-library module and `pkg/formats/xml` for a
+/// first-party package module: the root of its web artifact name. Other modules
+/// belong to the user.
+function distributionModuleName(path: String): Option<String> {
+  return match moduleNameUnder(path: path, root: libraryPath(relative: "std/")) {
+    Some(name) => Some("std/" + name),
+    None => match moduleNameUnder(path: path, root: packagePath(relative: "")) {
+      Some(name) => Some("pkg/" + name),
+      None => None,
+    },
+  }
+}
+
+function moduleNameUnder(path: String, root: String): Option<String> {
+  if (util.startsWith(s: path, prefix: root) == No || util.endsWith(s: path, suffix: ".uno") == No) {
+    return None
+  }
+  return Some(string.slice(
     of: path,
     from: string.length(of: root),
     to: match string.length(of: path) - 4 { Ok(end) => end, Err(_) => string.length(of: path) },
-  )
-  let slash = stringIndexOf(s: relative, needle: "/", from: 0)
-  return match slash {
-    None => path,
-    Some(at) => string.slice(of: relative, from: 0, to: at) + ":" + string.slice(
-      of: relative,
-      from: match at + 1 { Ok(next) => next, Err(_) => at },
-      to: string.length(of: relative),
-    ),
-  }
+  ))
 }
 
 function stringIndexOf(s: String, needle: String, from: Int): Option<Int> {
@@ -3019,7 +3075,7 @@ function fileDepsGo(
           )
         }
       } else {
-        produce match standardSourcePath(importPath: path) {
+        produce match distributionSourcePath(importPath: path) {
           None => fileDepsGo(
             imports: rest,
             fromPath: fromPath,
@@ -3036,36 +3092,32 @@ function fileDepsGo(
   }
 }
 
-/// Resolve a standard module's source for semantic metadata and, when it owns
-/// the selected target, code generation. Runtime-backed modules still enter
-/// the graph so their exported overloads and protocols remain the single
-/// source of truth for checking and lowering.
-function standardModulePath(importPath: String): Option<String> {
-  let package = if (util.startsWith(s: importPath, prefix: "uno:") == Yes) {
-    produce "uno"
-  } else if (util.startsWith(s: importPath, prefix: "web:") == Yes) {
-    produce "web"
-  } else if (util.startsWith(s: importPath, prefix: "posix:") == Yes) {
-    produce "posix"
-  } else {
-    produce ""
-  }
-  if (package == "") {
-    return None
-  } else {
-    let colon = string.length(of: package)
-    let name = string.slice(
-      of: importPath,
-      from: match colon + 1 { Ok(v) => v, Err(_) => colon },
-      to: string.length(of: importPath),
-    )
-    let sourcePath = libraryPath(relative: "std/" + package + "/" + name + ".uno")
-    return Some(sourcePath)
+/// The source file a `uno:`, `posix:`, `web:` or `pkg:` import names. Every
+/// such module enters the graph, including runtime-backed ones, so exported
+/// overloads and protocols remain the single source of truth for checking and
+/// lowering. `None` for `file:` and unknown schemes.
+export function distributionModulePath(importPath: String): Option<String> {
+  return match stringIndexOf(s: importPath, needle: ":", from: 0) {
+    None => None,
+    Some(colon) => {
+      let name = string.slice(
+        of: importPath,
+        from: match colon + 1 { Ok(v) => v, Err(_) => colon },
+        to: string.length(of: importPath),
+      ) + ".uno"
+      produce match string.slice(of: importPath, from: 0, to: colon) {
+        "uno" => Some(libraryPath(relative: "std/uno/" + name)),
+        "posix" => Some(libraryPath(relative: "std/posix/" + name)),
+        "web" => Some(libraryPath(relative: "std/web/" + name)),
+        "pkg" => Some(packagePath(relative: name)),
+        _ => None,
+      }
+    },
   }
 }
 
-function standardSourcePath(importPath: String): Option<String> {
-  return match standardModulePath(importPath: importPath) {
+function distributionSourcePath(importPath: String): Option<String> {
+  return match distributionModulePath(importPath: importPath) {
     None => None,
     Some(sourcePath) => match hostFs.presence(file: sourcePath) {
       Ok(Present) => Some(sourcePath),
@@ -3136,7 +3188,8 @@ function standardUnoSourceName(path: String): Option<String> {
   return Some(name)
 }
 
-function importedSourcePath(importPath: String, fromPath: String): Option<String> {
+/// The source file an import names, whether or not it exists.
+export function importedSourcePath(importPath: String, fromPath: String): Option<String> {
   if (util.startsWith(s: importPath, prefix: "file:") == Yes) {
     return if (util.endsWith(s: importPath, suffix: ".uno") == Yes) {
       produce Some(resolveFileImport(fromPath: fromPath, importPath: importPath))
@@ -3144,7 +3197,7 @@ function importedSourcePath(importPath: String, fromPath: String): Option<String
       produce None
     }
   } else {
-    return standardModulePath(importPath: importPath)
+    return distributionModulePath(importPath: importPath)
   }
 }
 

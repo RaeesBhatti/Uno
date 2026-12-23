@@ -534,21 +534,10 @@ function importSourcePath(imp: Import, fromPath: String): String {
 }
 
 function importedSourcePath(path: String, fromPath: String): String {
-  return if (util.startsWith(s: path, prefix: "file:") == Yes) {
-    produce moduleGraph.resolveFileImport(fromPath: fromPath, importPath: path)
-  } else if (util.startsWith(s: path, prefix: "uno:") == Yes) {
-    produce moduleGraph.libraryPath(relative: "std/uno/" + importSuffix(path: path, prefixBytes: 4) + ".uno")
-  } else if (util.startsWith(s: path, prefix: "posix:") == Yes) {
-    produce moduleGraph.libraryPath(relative: "std/posix/" + importSuffix(path: path, prefixBytes: 6) + ".uno")
-  } else if (util.startsWith(s: path, prefix: "web:") == Yes) {
-    produce moduleGraph.libraryPath(relative: "std/web/" + importSuffix(path: path, prefixBytes: 4) + ".uno")
-  } else {
-    produce ""
+  return match moduleGraph.importedSourcePath(importPath: path, fromPath: fromPath) {
+    Some(source) => source,
+    None => "",
   }
-}
-
-function importSuffix(path: String, prefixBytes: Int): String {
-  return string.slice(of: path, from: prefixBytes, to: string.length(of: path))
 }
 
 function importAliasPath(alias: String, loaded: LoadedModule): Option<String> {

@@ -862,20 +862,7 @@ function jsPath(
   runtimePrefix: String,
   loaded: List<LoadedModule>,
 ): Result<String, SystemError> {
-  if (util.startsWith(s: path, prefix: "uno:") == Yes) {
-    let name = string.slice(of: path, from: 4, to: string.length(of: path))
-    return jsSourcePath(path: modules.libraryPath(relative: "std/uno/" + name + ".uno"),
-      entryPath: entryPath, sourceRoot: sourceRoot, runtimePrefix: runtimePrefix, loaded: loaded)
-  } else if (util.startsWith(s: path, prefix: "web:") == Yes) {
-    return jsSourcePath(
-      path: modules.libraryPath(relative: "std/web/"
-        + string.slice(of: path, from: 4, to: string.length(of: path)) + ".uno"),
-      entryPath: entryPath,
-      sourceRoot: sourceRoot,
-      runtimePrefix: runtimePrefix,
-      loaded: loaded,
-    )
-  } else if (util.startsWith(s: path, prefix: "file:") == Yes) {
+  if (util.startsWith(s: path, prefix: "file:") == Yes) {
     return match modules.canonicalRootPath(path: sourcePath) {
       Err(error) => Err(error),
       Ok(canonicalSource) => jsSourcePath(
@@ -887,7 +874,16 @@ function jsPath(
       ),
     }
   } else {
-    return Ok("\"" + path + "\"")
+    return match modules.distributionModulePath(importPath: path) {
+      None => Ok("\"" + path + "\""),
+      Some(source) => jsSourcePath(
+        path: source,
+        entryPath: entryPath,
+        sourceRoot: sourceRoot,
+        runtimePrefix: runtimePrefix,
+        loaded: loaded,
+      ),
+    }
   }
 }
 

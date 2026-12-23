@@ -1404,7 +1404,7 @@ lib/
 
 **`web:*`:** `crypto`, `ui`, `app`, `http_client` (Fetch). **`nodejs:*`:** `net`,
 `fs`, `env`, `process`, `watch` only (true host/OS primitives).
-**App-specific** hosts (Tilda browser bridge, mid-tool SSE bind, local terminal
+**App-specific** hosts (browser bridges, mid-tool SSE bind, local terminal
 PTY) live in the app tree via `file:…` + `extern`, not in the language stdlib.
 **`uno:*`:** portable data/decode/form/postgres wire, `date` (ECMAScript Date basics), etc.
 
@@ -3563,3 +3563,28 @@ R-TERNARY conditional).
   `N passed, M failed`. Exit 0 only when every selected test passed; 1 for a
   failed test, a checker-rejected source, or a run in which no test ran;
   2 for argument errors (before any work) and tool or I/O failures.
+
+## R-PKG-SCHEME — `pkg:` names first-party packages (recorded 2026-12)
+
+`pkg:<name>` resolves to `packages/<name>.uno` in the directory beside the
+library root, in a source checkout and in an installed distribution alike. An
+overriding `UNO_LIB` therefore selects its own packages. Installation and
+bootstrap snapshots copy `packages/`; an installation omits `packages/dev`,
+which is Node tooling rather than an importable package.
+
+- **Identity.** A module has one identity however it is imported. A type
+  declared in a package belongs to `pkg:<name>`, as a standard type belongs to
+  `uno:<name>`, and a `file:` import of the same source names the same module.
+- **Targets.** Packages have no target of their own. The whole module graph is
+  checked, so a package that imports `posix:*` is rejected in a web build.
+- **Web artifacts.** Package modules are emitted under `pkg/`, as standard
+  modules are under `std/`. They do not widen the source root that names user
+  modules.
+
+## R-STD-INTERNAL — `internal/` modules are private (recorded 2026-12)
+
+A standard-library module below an `internal/` directory may be imported only by
+another standard-library module. Any other import is E0318. The rule applies to
+the file an import resolves to, after symbolic links and `..`, so a `file:` path
+or an indirect spelling is rejected as well. First-party packages use the public
+modules and get no exemption.

@@ -75,9 +75,14 @@ function installDistribution(from: String, prefix: String): Result<Installed, In
     || lib.chmodX(path: bundle + "/bin/uno") != 0) {
     return Err(InstallError(message: "cannot prepare compiler bundle; retained " + bundle, failure: PreparationFailure))
   }
-  try match command(cmd: "cp", args: ["-R", "lib", bundle + "/lib"]) {
+  try match command(cmd: "cp", args: ["-R", "lib", "packages", bundle]) {
     Err(error) => Err(InstallError(message: error.message + "; retained " + bundle, failure: error.failure)),
     Ok(_) => Ok(0),
+  }
+  // `packages/dev` is Node tooling with its own installed dependencies, not an
+  // importable package.
+  if (lib.rmrf(path: bundle + "/packages/dev") != 0) {
+    return Err(InstallError(message: "cannot prepare package bundle; retained " + bundle, failure: PreparationFailure))
   }
   try match hostFs.writeText(file: bundle + "/lib/.uno-distribution-version", contents: version.release + "\n") {
     Err(error) => Err(InstallError(message: "cannot stamp bundle " + bundle + ": " + error.message, failure: PreparationFailure)),

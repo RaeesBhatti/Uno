@@ -3025,7 +3025,7 @@ function checkImportSchemes(imports: List<Import>, diags: List<Diagnostic>): Lis
               code: "E0502",
               span: span,
               message: "invalid import `" + path + "`: file: path must include the `.uno` extension (`file:./http.uno`)",
-              hint: "examples: `uno:list`, `web:crypto`, `posix:io`, `file:./http.uno`",
+              hint: "examples: `uno:list`, `web:crypto`, `posix:io`, `pkg:formats/xml`, `file:./http.uno`",
             ),
             onto: diags,
           )
@@ -3037,8 +3037,8 @@ function checkImportSchemes(imports: List<Import>, diags: List<Diagnostic>): Lis
           item: diag.errorHint(
             code: "E0502",
             span: span,
-            message: "invalid import `" + path + "`: imports must use a supported scheme (`uno:…`, `web:…`, `posix:…`, or `file:…`)",
-            hint: "examples: `uno:list`, `web:crypto`, `posix:io`, `file:./http.uno`",
+            message: "invalid import `" + path + "`: imports must use a supported scheme (`uno:…`, `web:…`, `posix:…`, `pkg:…`, or `file:…`)",
+            hint: "examples: `uno:list`, `web:crypto`, `posix:io`, `pkg:formats/xml`, `file:./http.uno`",
           ),
           onto: diags,
         )
@@ -3070,6 +3070,8 @@ function importHasScheme(path: String): Pred {
   } else if (util.startsWith(s: path, prefix: "web:") == Yes) {
     return Yes
   } else if (util.startsWith(s: path, prefix: "posix:") == Yes) {
+    return Yes
+  } else if (util.startsWith(s: path, prefix: "pkg:") == Yes) {
     return Yes
   } else if (util.startsWith(s: path, prefix: "file:") == Yes) {
     return Yes

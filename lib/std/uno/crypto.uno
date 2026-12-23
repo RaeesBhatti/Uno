@@ -83,6 +83,7 @@ extern "./crypto_shim.mjs" for web implements {
   hmacSha256 as rawHmacSha256
   hmacSha256Sync as rawHmacSha256Sync
   pbkdf2Sha256 as rawPbkdf2Sha256
+  pbkdf2Sha256Sync as rawPbkdf2Sha256Sync
   randomBytes as rawRandomBytes
   encodeBase64 as rawEncodeBase64
   decodeBase64 as rawDecodeBase64
@@ -328,6 +329,15 @@ async function rawPbkdf2Sha256(
   iterations: Int,
   keyLength: Int,
 ): AsyncResult<Bytes, CryptoError> {
+  return rawPbkdf2Sha256Sync(password, salt, iterations, keyLength)
+}
+
+function rawPbkdf2Sha256Sync(
+  password: Bytes,
+  salt: Bytes,
+  iterations: Int,
+  keyLength: Int,
+): Result<Bytes, CryptoError> {
   return provider.pbkdf2Sha256(
     password: password,
     salt: salt,
@@ -1237,22 +1247,41 @@ export async function pbkdf2Sha256(
   iterations: Int,
   keyLength: Int,
 ): AsyncResult<Bytes, CryptoError> {
+  try validatePbkdf2(operation: "crypto.pbkdf2Sha256", password, salt, iterations, keyLength)
+  return await rawPbkdf2Sha256(password, salt, iterations, keyLength)
+}
+
+/// Synchronous PBKDF2-HMAC-SHA-256 with the bounds of the asynchronous form.
+/// It occupies the calling thread for the whole derivation. The web target has
+/// no synchronous host primitive and derives in portable code, so prefer
+/// `pbkdf2Sha256` there for large iteration counts.
+export function pbkdf2Sha256Sync(
+  password: Bytes,
+  salt: Bytes,
+  iterations: Int,
+  keyLength: Int,
+): Result<Bytes, CryptoError> {
+  try validatePbkdf2(operation: "crypto.pbkdf2Sha256Sync", password, salt, iterations, keyLength)
+  return rawPbkdf2Sha256Sync(password, salt, iterations, keyLength)
+}
+
+function validatePbkdf2(
+  operation: String,
+  password: Bytes,
+  salt: Bytes,
+  iterations: Int,
+  keyLength: Int,
+): Result<void, CryptoError> {
   if (iterations < 1 || iterations > 1000000) {
-    return Err(pbkdf2ValidationError(
-      message: "crypto.pbkdf2Sha256: iterations must be between 1 and 1000000",
-    ))
+    return Err(pbkdf2ValidationError(message: operation + ": iterations must be between 1 and 1000000"))
   }
   if (keyLength < 1 || keyLength > 1024) {
-    return Err(pbkdf2ValidationError(
-      message: "crypto.pbkdf2Sha256: keyLength must be between 1 and 1024",
-    ))
+    return Err(pbkdf2ValidationError(message: operation + ": keyLength must be between 1 and 1024"))
   }
   if (bytes.length(of: password) > 67108864 || bytes.length(of: salt) > 67108864) {
-    return Err(pbkdf2ValidationError(
-      message: "crypto.pbkdf2Sha256: password and salt must each fit within 64 MiB",
-    ))
+    return Err(pbkdf2ValidationError(message: operation + ": password and salt must each fit within 64 MiB"))
   }
-  return await rawPbkdf2Sha256(password, salt, iterations, keyLength)
+  return Ok(void)
 }
 
 function pbkdf2ValidationError(message: String): CryptoError {

@@ -39,5 +39,29 @@ export async function main(): AsyncResult<Int, CryptoError> {
     return Ok(5)
   }
 
+  let salt = bytes.fromUtf8(of: "salt")
+  let synchronous = try crypto.pbkdf2Sha256Sync(
+    password: bytes.fromUtf8(of: "password"),
+    salt,
+    iterations: 2,
+    keyLength: 40,
+  )
+  if (synchronous != extended) {
+    return Ok(6)
+  }
+
+  let longPassword = try crypto.pbkdf2Sha256Sync(password: longKey, salt, iterations: 2, keyLength: 64)
+  if (crypto.encodeBase64(of: longPassword) != "LBNXZIAJFJ9X5NVUTDQ1u8qHprIxMA+jq7Kom1D1bsPrPiLOgmfg/gyyUFsCGN9ZqJnr1Yi3ZSD+EhEz6HMr3w==") {
+    return Ok(7)
+  }
+
+  let noIterations = match crypto.pbkdf2Sha256Sync(password: longKey, salt, iterations: 0, keyLength: 32) {
+    Ok(_) => "",
+    Err(error) => error.message,
+  }
+  if (noIterations != "crypto.pbkdf2Sha256Sync: iterations must be between 1 and 1000000") {
+    return Ok(8)
+  }
+
   return Ok(0)
 }

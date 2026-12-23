@@ -4217,7 +4217,7 @@ function lspAnalyzeSource(
             [] => check.checkModuleIn(
               moduleIdentity: modules.nominalOwner(path: path),
               module: parsed.module,
-              importDiags: modules.namedImportDiagnostics(imports: parsed.module.imports, fromPath: path, loaded: lspLoaded),
+              importDiags: modules.importDiagnostics(imports: parsed.module.imports, fromPath: path, loaded: lspLoaded),
               functions: modules.importedFunctionsFor(
                 imports: parsed.module.imports,
                 fromPath: path,
@@ -5328,19 +5328,9 @@ function lspDefinitionInModulePath(
 }
 
 function lspImportSourcePath(fromPath: String, importPath: String): String {
-  if (util.startsWith(s: importPath, prefix: "uno:") == Yes) {
-    return modules.libraryPath(relative: "std/uno/"
-      + string.slice(of: importPath, from: 4, to: string.length(of: importPath)) + ".uno")
-  } else if (util.startsWith(s: importPath, prefix: "web:") == Yes) {
-    return modules.libraryPath(relative: "std/web/"
-      + string.slice(of: importPath, from: 4, to: string.length(of: importPath)) + ".uno")
-  } else if (util.startsWith(s: importPath, prefix: "posix:") == Yes) {
-    return modules.libraryPath(relative: "std/posix/"
-      + string.slice(of: importPath, from: 6, to: string.length(of: importPath)) + ".uno")
-  } else if (util.startsWith(s: importPath, prefix: "file:") == Yes) {
-    return modules.resolveFileImport(fromPath: fromPath, importPath: importPath)
-  } else {
-    return ""
+  return match modules.importedSourcePath(importPath: importPath, fromPath: fromPath) {
+    Some(path) => path,
+    None => "",
   }
 }
 

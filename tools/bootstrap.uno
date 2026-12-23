@@ -48,11 +48,12 @@ function bootstrapInDirectory(seed: String, directory: String): Int {
     return 2
   } else {
     // Every generation compiles the same source spelling and library tree.
-    // A stage executable at root/stageN/main resolves root/lib, and the
-    // sibling root/src/version.uno identifies this as a source distribution.
+    // A stage executable at root/stageN/main resolves root/lib and
+    // root/packages, and the sibling root/src/version.uno identifies this as a
+    // source distribution.
     let snapshot = lib.runExitBounded(
       cmd: "cp",
-      args: ["-R", "src", "lib", root],
+      args: ["-R", "src", "lib", "packages", root],
       seconds: 30,
     )
     if (snapshot != 0) {

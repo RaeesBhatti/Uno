@@ -75,7 +75,7 @@ export async function assembleWeb({ manifestPath, outputDir, entryOutput, target
     // tests use its repository targets; deployments select the manifest's
     // emitted runtime owner regardless of the library's physical location.
     const metadata = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
-    fields({ value: metadata, names: ["private", "imports"], subject: "runtime package metadata" });
+    fields({ value: metadata, names: ["private", "license", "imports"], subject: "runtime package metadata" });
     if (metadata.private !== true || metadata.imports === null
         || typeof metadata.imports !== "object" || Array.isArray(metadata.imports)) {
       throw new Error("runtime package metadata: expected private package and explicit import map");

@@ -23,7 +23,8 @@ only; host APIs use target-specific `posix:*` or `web:*` packages. Nested
 `uno:web/…` is illegal.*
 
 *Changes from 0.11, in brief: **Imports use schemes** `uno:`, `posix:`, `web:`,
-and `file:` (replacing bare package and path forms).*
+and `file:` (replacing bare package and path forms). `pkg:` was added later for
+first-party packages (§11.1).*
 
 *Changes from 0.10, in brief: **`Cell` is removed.** There is no mutable Uno
 value type. Bindings and data are immutable; mutable state lives only inside
@@ -1239,6 +1240,7 @@ import "uno:list"                            // binds `list` for qualified calls
 import "uno:option" as opt                   // alias binding
 import "web:crypto"                         // web platform package
 import "posix:io"                          // POSIX platform package
+import "pkg:formats/xml"                    // first-party package
 import "file:./http.uno"                              // user module — path form required
 import { type Account, Circle, Rect } from "file:./geo/shapes.uno"
 //        └ types marked `type` ┘  └ constructors, plain ┘   — never functions
@@ -1247,9 +1249,14 @@ import { type Account, Circle, Rect } from "file:./geo/shapes.uno"
 **Import schemes (required):** every import string uses a scheme.
 
 - `uno:<name>` — **portable** language packages only (`uno:list` → `std/list`
-  signature table and runtime). No nested paths (`uno:web/http` is illegal).
+  signature table and runtime). A nested name groups related modules
+  (`uno:url/percent` → `lib/std/uno/url/percent.uno`); host packages are never
+  nested here (`uno:web/http` is illegal).
 - `web:<name>` — browser platform packages (`web:crypto` → `lib/std/web/crypto.uno`)
 - `posix:<name>` — POSIX platform packages (`posix:io` → `lib/std/posix/io.uno`)
+- `pkg:<name>` — official first-party packages, distributed beside the standard
+  library (`pkg:formats/xml` → `packages/formats/xml.uno`). A package is available
+  to a target when everything it imports is.
 - `file:<path>` — user modules; path must be relative (`file:./http.uno`) or absolute,
   and must include the `.uno` extension (no implicit suffix)
   (`file:/…`)
@@ -1257,6 +1264,11 @@ import { type Account, Circle, Rect } from "file:./geo/shapes.uno"
 Bare forms (`std/list`, `./http`, `http`, `web/crypto`) are illegal (E0502). The
 binder for a plain import is the last path segment (`uno:list` → `list`,
 `file:./http.uno` → `http`).
+
+**Private standard-library modules:** a module under an `internal/` directory of
+`uno:`, `posix:` or `web:` is an implementation detail. Only standard-library
+modules may import it; from any other module, packages included, the import is
+**E0318**, whether written with its scheme or as a `file:` path.
 
 **The prelude is closed and memorizable**: the constructors `Some`, `None`, `Ok`,
 `Err`, and the names of the built-in types (§3.1, §3.5) are ambient in every module.
@@ -1557,7 +1569,8 @@ std/u8  std/u16  std/u32  std/i32
 ```
 
 Host I/O is **not** under `std/` / `uno:` (no `fs`, `timer`, or `web/*` in the
-language table). Use `posix:*` or `web:*` platform packages, or user `extern`.
+language table). Use `posix:*` or `web:*` platform packages, `pkg:*` first-party
+packages, or user `extern`.
 
 Conventions (normative):
 

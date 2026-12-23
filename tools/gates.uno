@@ -1765,6 +1765,26 @@ function webTargetPolicy(uno: String, fail: Int): Int {
     io.eprint(message: "FAIL web_rejects_posix expected build exit=1 got=" + lib.intStr(n: posixCode))
     produce increment(n: afterRemovedHostScheme)
   }
+  let packageOut = lib.tmpDir(prefix: "uno-web-reject-posix-package")
+  let packageCode = if (string.length(of: packageOut) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: uno,
+      args: [
+        "build", "tests/target_programs/rejects_posix_package.uno", "--out", packageOut,
+        "--target", "web",
+      ],
+      seconds: 120,
+    )
+  }
+  let afterPackage = if (packageCode == 1) {
+    io.print(message: "PASS web_rejects_posix_package build exit=1")
+    produce afterPosix
+  } else {
+    io.eprint(message: "FAIL web_rejects_posix_package expected build exit=1 got=" + lib.intStr(n: packageCode))
+    produce increment(n: afterPosix)
+  }
   let missingShimOut = lib.tmpDir(prefix: "uno-web-missing-extern-implementation")
   let missingShimCode = if (string.length(of: missingShimOut) == 0) {
     produce 0
@@ -1780,10 +1800,10 @@ function webTargetPolicy(uno: String, fail: Int): Int {
   }
   let afterMissingShim = if (missingShimCode != 0) {
     io.print(message: "PASS web_missing_extern_implementation build rejected")
-    produce afterPosix
+    produce afterPackage
   } else {
     io.eprint(message: "FAIL web_missing_extern_implementation expected build failure")
-    produce increment(n: afterPosix)
+    produce increment(n: afterPackage)
   }
   let oldOut = lib.tmpDir(prefix: "uno-web-reject-js-target")
   let oldCode = if (string.length(of: oldOut) == 0) {

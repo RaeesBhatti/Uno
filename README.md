@@ -146,12 +146,13 @@ Exit codes: **0** success · **1** diagnostics · **2** usage / IO · else progr
 ### Build targets
 
 - `posix` (default) emits LLVM IR and links a POSIX executable. It accepts
-  `uno:`, `posix:`, and `file:` imports.
-- `web` emits browser-compatible ESM. It accepts `uno:`, `web:`, and `file:`
+  `uno:`, `posix:`, `pkg:`, and `file:` imports.
+- `web` emits browser-compatible ESM. It accepts `uno:`, `web:`, `pkg:`, and `file:`
   imports and packages only the portable web runtime.
 
 Target boundaries are checked before emission: POSIX builds reject `web:` and
-web builds reject `posix:`. There is no Node.js target or `nodejs:` package.
+web builds reject `posix:`, including imports reached through a `pkg:` module.
+There is no Node.js target or `nodejs:` package.
 
 Web compilation emits ESM, declared extern files, the runtime, and an explicit
 `uno-web.json` artifact graph. The optional [development package](packages/dev/README.md)
