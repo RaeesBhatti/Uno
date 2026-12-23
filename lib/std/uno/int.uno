@@ -7,7 +7,7 @@ import "uno:u32"
 import "uno:i32"
 import { type Bytes } from "uno:bytes"
 import "uno:bytes" as bytes
-import "file:./fixed_int_kernel.uno" as fixed
+import "uno:internal/fixed_int_kernel" as fixed
 
 /// Failure of `int.fromString` (non-integer text or out of safe range).
 export type ParseError = | InvalidInt

@@ -1,6 +1,6 @@
 // A POSIX stream capability is consumed by close and cannot be closed again.
-import "posix:stream"
-import { type =ReadStream } from "posix:stream"
+import "posix:io/fd" as stream
+import { type =ReadStream } from "posix:io/fd"
 
 function invalid(streamValue: =ReadStream): Int {
   let _ = stream.close(stream: streamValue)

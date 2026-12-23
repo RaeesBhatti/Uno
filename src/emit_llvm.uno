@@ -8,13 +8,13 @@ import "uno:vector" as vector
 import { type Vector } from "uno:vector"
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
-import "uno:text_builder" as textBuilder
+import "uno:text/builder" as textBuilder
 import {
   type =Builder,
   Appended,
   LimitExceeded,
   Measured,
-} from "uno:text_builder"
+} from "uno:text/builder"
 import { type Ordering, Less, Equal, Greater } from "uno:core"
 import "posix:io"
 import { Present, Missing } from "posix:fs"
@@ -875,7 +875,7 @@ function emitDeclInitializerDeclares(decls: List<Decl>, prefix: String): String 
 export function emitBootUnitIr(mods: List<LoadedModule>, entryPath: String, selectedTarget: Target): String {
   let mainFn = manglePath(path: entryPath) + "_uno_main"
   let startupPrefix = manglePath(
-    path: modules.libraryPath(relative: "std/posix/startup.uno"),
+    path: modules.libraryPath(relative: "std/posix/internal/startup.uno"),
   )
   let initDeclares = emitModuleInitializerDeclares(mods: mods)
   let boot = emitMainBoot(
@@ -1496,7 +1496,7 @@ let EmitMeta(_, internedStrings, selectedMain, _, _, _, _, _, _, deferredFunctio
     produce selectedMain
   }
   let startupPrefix = manglePath(
-    path: modules.libraryPath(relative: "std/posix/startup.uno"),
+    path: modules.libraryPath(relative: "std/posix/internal/startup.uno"),
   )
   let boot = emitMainBoot(
     entryMangled: mainFn,

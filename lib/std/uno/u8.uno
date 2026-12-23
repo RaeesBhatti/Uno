@@ -1,7 +1,7 @@
 // uno:u8 — checked protocol methods for the language type `U8`.
 
 import { OutOfRange } from "uno:core"
-import "file:./fixed_int_kernel.uno" as fixed
+import "uno:internal/fixed_int_kernel" as fixed
 
 // Fixed-width integers use the same immediate payload as Int. Only the two
 // representation identities remain compiler-owned; formatting is ordinary Uno.

@@ -115,7 +115,7 @@ duplicating them (law 6).
   - `posix:env` — `args(unused: Int)` / `get(name: String)`
   - `posix:process` — `exit(code: Int): Never`
   Nullary functions remain illegal; `args` takes a dummy `unused: Int` (same
-  pattern as `uno:date` clocks).
+  pattern as `uno:time/date` clocks).
 - **Representation:** one tagged C `UnoVal`; ADTs/lists/records mirror the JS
   host enough that pure `uno:` modules share semantics. Operators
   and common protocol methods call runtime shims even when the std package is
@@ -3588,3 +3588,20 @@ another standard-library module. Any other import is E0318. The rule applies to
 the file an import resolves to, after symbolic links and `..`, so a `file:` path
 or an indirect spelling is rejected as well. First-party packages use the public
 modules and get no exemption.
+
+## R-STD-LAYOUT — standard-library names have at most two levels (recorded 2026-12)
+
+The top level of each scheme holds the types and capabilities a program uses
+directly, including every module the compiler knows by name. Second-level names
+group one domain, and `web:` repeats the `posix:` name where both hosts offer
+the capability (`net/http_client`, `net/ws`). A shim is `<module>_shim.mjs`
+beside its module.
+
+- **One WebSocket protocol module.** `uno:websocket` is the incremental frame
+  decoder, encoder and handshake. The earlier one-shot codec that had this name
+  is `uno:internal/websocket_codec`.
+- **Proof companions.** `list.laws.uno` and `list.proofs.uno` stay beside
+  `list.uno`. As standard-library modules they may import
+  `uno:internal/list_impl`, whose path `uno prove` trusts for List primitives.
+- **Tests of private modules** live in `internal/tests/` of the library, because
+  no module outside it can import what they test.

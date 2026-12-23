@@ -1,6 +1,6 @@
 // Real closed-pipe writes must return structured EPIPE from both managed paths.
 import "uno:bytes" as bytes
-import "posix:stream" as stream
+import "posix:io/fd" as stream
 import {
   type =Stream,
   Pipe,
@@ -9,7 +9,7 @@ import {
   StreamWriteFailed,
   StreamWriteProgress,
   StreamWriteWouldBlock,
-} from "posix:stream"
+} from "posix:io/fd"
 import "posix:net" as net
 import {
   type =Reactor,

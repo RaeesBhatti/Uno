@@ -2,7 +2,7 @@
 // Transport, scheduling, TLS, and pooling deliberately live above/beside this
 // module; no PostgreSQL protocol behavior is implemented in the native runtime.
 
-import "uno:byte_builder" as bb
+import "uno:bytes/builder" as bb
 import {
   type =ByteBuilder,
   type =ByteBuilderStep,
@@ -12,7 +12,7 @@ import {
   InvalidCapacity,
   LimitExceeded,
   ValueOutOfRange,
-} from "uno:byte_builder"
+} from "uno:bytes/builder"
 import "uno:bytes"
 import { type Bytes } from "uno:bytes"
 import "uno:list"

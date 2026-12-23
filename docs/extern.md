@@ -44,13 +44,13 @@ A raw type may be shared deliberately without exporting a constructor or a
 conversion:
 
 ```uno
-// posix:descriptor
+// posix:ffi/descriptor
 extern "<unistd.h>" for posix {
   export type "int" as =Descriptor
 }
 
 // another POSIX module
-import { type =Descriptor } from "posix:descriptor"
+import { type =Descriptor } from "posix:ffi/descriptor"
 ```
 
 The import retains the defining module's nominal identity, linearity, and exact
@@ -286,8 +286,8 @@ This makes scalar host authorities linear without pretending they are C
 pointers:
 
 ```uno
-import { type =Storage } from "uno:managed_storage"
-import { type HostSignedSize, type HostSize } from "posix:host_memory"
+import { type =Storage } from "uno:ffi/storage"
+import { type HostSignedSize, type HostSize } from "posix:ffi/memory"
 
 extern "<unistd.h>" for posix {
   type "int" as =FileDescriptor

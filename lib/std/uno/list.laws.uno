@@ -3,7 +3,7 @@
 
 import { type List } from "uno:core"
 import "uno:list" as list
-import "uno:list_impl" as impl
+import "uno:internal/list_impl" as impl
 
 export law reverseGoSnoc(rest: List<Int>, item: Int, acc: List<Int>):
   impl.reverseGo(rest: rest, acc: list.append(item: item, onto: acc))

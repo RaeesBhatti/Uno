@@ -14,14 +14,14 @@ import "uno:dict"
 import { type Dict } from "uno:dict"
 import "uno:url"
 import { type Url, type UrlError, IncludeFragment, ExcludeFragment } from "uno:url"
-import "file:./url/percent.uno"
+import "uno:url/percent"
 import {
   type EncodeSet,
   EncodePath,
   EncodeQuery,
   EncodeFragment,
   EncodeUserinfo,
-} from "file:./url/percent.uno"
+} from "uno:url/percent"
 import "file:./urlpattern/parts.uno"
 import {
   type Part,

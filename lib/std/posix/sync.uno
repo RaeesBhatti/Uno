@@ -5,9 +5,9 @@
 // capture them and any thread may use them. The shared state lives until its
 // last handle is gone, so an observer never outlives what it observes.
 
-import "posix:stream" as streams
-import { type =ReadStream } from "posix:stream"
-import { type RawDescriptor } from "posix:descriptor"
+import "posix:io/fd" as streams
+import { type =ReadStream } from "posix:io/fd"
+import { type RawDescriptor } from "posix:ffi/descriptor"
 import "posix:system" as system
 import { type SystemError } from "posix:system"
 

@@ -3,7 +3,7 @@ import {
   builderAppendSlice,
   builderCreate,
   builderFinish,
-} from "../lib/std/uno/bounded_text_shim.mjs";
+} from "../lib/std/uno/text/bounded_shim.mjs";
 import { isErr, isOk } from "../lib/runtime/uno_runtime.mjs";
 
 const zero = builderAppendSlice(builderCreate(0), "", 0, 0);

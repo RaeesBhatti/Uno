@@ -2,7 +2,7 @@ import "uno:bytes" as bytes
 import { type Ordering, Less, Equal, Greater } from "uno:core"
 import { type Bytes } from "uno:bytes"
 import "uno:crypto" as crypto
-import "uno:datetime" as datetime
+import "uno:time/datetime" as datetime
 import "uno:int" as int
 import "uno:list" as list
 import "uno:string" as string

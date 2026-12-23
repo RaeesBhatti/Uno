@@ -12,12 +12,12 @@ import { type Path } from "posix:path"
 import "posix:process" as process
 import { InheritEnvironment, InheritWorkingDirectory, ChildProcess } from "posix:process"
 import { type SystemError, InvalidInput } from "posix:system"
-import "posix:io_buffer" as ioBuffer
-import { type =IoBuffer, type =BufferCapacity } from "posix:io_buffer"
+import "posix:io/buffer" as ioBuffer
+import { type =IoBuffer, type =BufferCapacity } from "posix:io/buffer"
 import "posix:fs" as fs
 import { type =ReadFile, type =WriteFile } from "posix:fs"
-import "posix:stream" as streams
-import { type =ReadStream, type =WriteStream } from "posix:stream"
+import "posix:io/fd" as streams
+import { type =ReadStream, type =WriteStream } from "posix:io/fd"
 import "posix:net" as net
 import {
   type =Reactor,
@@ -26,8 +26,8 @@ import {
   type PendingConnection,
   type WaitTimeout,
 } from "posix:net"
-import { type =TlsStream } from "posix:tls"
-import "posix:io_stream" as ioStream
+import { type =TlsStream } from "posix:net/tls"
+import "posix:io/stream" as ioStream
 import {
   type =ByteSource,
   type =ByteSink,
@@ -39,7 +39,7 @@ import {
   IoStepFailed,
   IoTimedOut,
   IoInvalidArgument,
-} from "posix:io_stream"
+} from "posix:io/stream"
 
 type Outcome = Pass(summary: String) | Fail(message: String)
 
@@ -1657,7 +1657,7 @@ function sendFileBounds(root: String): Outcome {
   }
 }
 
-// io_stream: File -> Pipe -> File (10+ MiB), Bytes -> File, folds, limits
+// posix:io/stream: File -> Pipe -> File (10+ MiB), Bytes -> File, folds, limits
 
 /// Strip a `take` wrapper and rewrap the transport it covered.
 function untake(source: =ByteSource, milliseconds: Int): =ByteSource {

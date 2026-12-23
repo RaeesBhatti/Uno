@@ -110,7 +110,7 @@ The checked-in [compiler laws](../proofs/compiler.laws.uno) and
 `reverseTwice` proof. Four accumulator/reverse lemmas live in the separately
 named stdlib [law](../lib/std/uno/list.laws.uno) and
 [proof](../lib/std/uno/list.proofs.uno) modules. They cite the actual internal
-worker in [`uno:list_impl`](../lib/std/uno/list_impl.uno); the public
+worker in [`uno:internal/list_impl`](../lib/std/uno/internal/list_impl.uno); the public
 [`uno:list`](../lib/std/uno/list.uno) module stays focused on its runtime API.
 Declarations and evidence erase from runtime output.
 `./tools/validate.uno` runs both roots through `uno prove` and also checks

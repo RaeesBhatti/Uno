@@ -215,7 +215,7 @@ function resolveLibraryRoot(): Result<String, SystemError> {
   }
   try requireLibraryFiles(root: root, files: [
     "std/uno/list.uno",
-    "std/posix/startup.uno",
+    "std/posix/internal/startup.uno",
     "runtime/uno_runtime.mjs",
   ])
   let marker = root + "/.uno-distribution-version"
@@ -1183,7 +1183,7 @@ function loadCheckedGraphWithOverlays(
         let tLoad = timingNowMs()
         let preloadRoots = match target {
           OverlaySourceGraph => [entryPath],
-          OverlayPosixGraph => [entryPath, libraryPath(relative: "std/posix/startup.uno")],
+          OverlayPosixGraph => [entryPath, libraryPath(relative: "std/posix/internal/startup.uno")],
         }
         let preloaded = preloadModulesParallel(roots: preloadRoots, overlays: normalizedOverlays)
         let program = loadGoCached(
@@ -1197,7 +1197,7 @@ function loadCheckedGraphWithOverlays(
         let targetGraph = match target {
           OverlaySourceGraph => program,
           OverlayPosixGraph => loadGoCached(
-            path: libraryPath(relative: "std/posix/startup.uno"),
+            path: libraryPath(relative: "std/posix/internal/startup.uno"),
             visiting: [],
             loaded: program.modules,
             diags: program.diagnostics,
@@ -1261,7 +1261,7 @@ function sourceOverlayNamed(
 export function loadGraphForPosixEmit(entryPath: String): LoadResult {
   let program = loadGraphForEmit(entryPath: entryPath)
   return loadGo(
-    path: libraryPath(relative: "std/posix/startup.uno"),
+    path: libraryPath(relative: "std/posix/internal/startup.uno"),
     visiting: [],
     loaded: program.modules,
     diags: program.diagnostics,

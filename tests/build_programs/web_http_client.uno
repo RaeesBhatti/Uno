@@ -1,4 +1,4 @@
-import "web:http_client" as http
+import "web:net/http_client" as http
 import {
   type Request,
   Other,
@@ -9,7 +9,7 @@ import {
   Post,
   Get,
   Head,
-} from "web:http_client"
+} from "web:net/http_client"
 
 export type Report =
   | Report(status: Int, success: Bool, body: String, header: Option<String>)

@@ -3,21 +3,21 @@
 // the constant-time/native byte kernels.
 
 import "uno:bytes"
-import "uno:byte_builder" as buffer
+import "uno:bytes/builder" as buffer
 import { type Bytes } from "uno:bytes"
-import { type =ByteBuilder, type =ByteBuilderStep, Appended, BuilderFailed } from "uno:byte_builder"
+import { type =ByteBuilder, type =ByteBuilderStep, Appended, BuilderFailed } from "uno:bytes/builder"
 import "uno:list" as list
 import "uno:log" as log
-import "uno:managed_storage" as managedStorage
+import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
+} from "uno:ffi/storage"
 import "uno:string"
 import "uno:u32" as u32
-import "file:./crypto_provider.uno" as provider
+import "uno:internal/crypto_provider" as provider
 import {
   type =DigestStream,
   type =GcmStream,
@@ -27,7 +27,7 @@ import {
   StreamHmacSha256,
   StreamSha1,
   StreamSha256,
-} from "file:./crypto_provider.uno"
+} from "uno:internal/crypto_provider"
 
 export type CryptoError = CryptoError(message: String)
 

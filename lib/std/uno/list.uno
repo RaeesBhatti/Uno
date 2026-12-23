@@ -1,7 +1,7 @@
 // uno:list — list operations.
 
 import { type Filter, Keep, Drop, type Ordering, Less, Equal, Greater } from "uno:core"
-import "uno:list_impl" as impl
+import "uno:internal/list_impl" as impl
 
 export function prepend<T>(item: T, onto: List<T>): List<T> {
   return impl.prepend(item: item, onto: onto)

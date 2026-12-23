@@ -1,6 +1,6 @@
 import "posix:env" as fixtureEnv
 import "uno:bytes"
-import "uno:date" as date
+import "uno:time/date" as date
 import "uno:int"
 import "posix:fs"
 import "posix:path"

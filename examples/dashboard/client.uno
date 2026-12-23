@@ -3,8 +3,8 @@ import { type VNode, type UiEvent, Submit, Click, Input, KeyDown, Prop } from "f
 import "file:../../packages/web/browser/reactive.uno" as reactive
 import { type Store } from "file:../../packages/web/browser/reactive.uno"
 import "file:../../packages/web/browser/app.uno" as app
-import "web:http_client" as http
-import { type Method, Get, Post, Put, Delete, Header } from "web:http_client"
+import "web:net/http_client" as http
+import { type Method, Get, Post, Put, Delete, Header } from "web:net/http_client"
 import "file:../../packages/web/browser/forms.uno" as forms
 import "file:../../packages/web/browser/html.uno" as portable
 import "uno:codec" as codec

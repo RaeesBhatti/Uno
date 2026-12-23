@@ -1,10 +1,10 @@
 import "uno:string" as string
-import "uno:text_builder" as textBuilder
+import "uno:text/builder" as textBuilder
 import {
   type =Builder,
   Appended,
   LimitExceeded,
-} from "uno:text_builder"
+} from "uno:text/builder"
 
 let block64: String = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 

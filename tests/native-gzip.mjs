@@ -46,7 +46,7 @@ try {
   for (let at = 0; at < html.length; at += document.length) document.copy(html, at);
   const inputs = { empty: Buffer.alloc(0), small: Buffer.from("Hello gzip!\nUnicode: café 🌍\nNUL:\0end"), html, random: randomBytes(1024 * 1024) };
   for (const [name, bytes] of Object.entries(inputs)) await writeFile(join(scratch, name), bytes);
-  run({ program: join(dist, "bin/uno"), arguments: ["check", "lib/std/posix/gzip.uno"], env: environment, timeout: 60_000 });
+  run({ program: join(dist, "bin/uno"), arguments: ["check", join(dist, "lib/std/posix/compress/gzip.uno")], env: environment, timeout: 60_000 });
   const forged = spawnSync(join(dist, "bin/uno"), ["check", "tests/fixtures/gzip_level_forge.uno"], { cwd: repository, env: environment, encoding: "utf8", timeout: 60_000 });
   assert.ifError(forged.error);
   assert.equal(forged.status, 1);
@@ -55,8 +55,9 @@ try {
   run({ program: join(dist, "bin/uno"), arguments: ["build", "tests/build_programs/gzip_native.uno", "--target", "posix", "--out", out], env: environment, timeout: 180_000 });
   const binary = join(out, "gzip_native");
   const result = run({ program: binary, arguments: [], env: environment, timeout: 30_000 });
-  assert.equal(result.stderr.trim().split("\n").length, 2);
+  assert.equal(result.stderr.trim().split("\n").length, 3);
   assert.match(result.stderr, /gzip.level: value must be between 1 and 9/);
+  assert.match(result.stderr, /gzip.compress: input must fit within 64 MiB/);
   for (const [name, input] of Object.entries(inputs)) {
     for (const level of [1, 6, 9]) {
       const compressed = await readFile(join(scratch, `${name}.${level}.gz`));
@@ -65,7 +66,7 @@ try {
     }
   }
   console.log("native gzip: 12 RFC 1952 members match Node gunzip byte-for-byte (empty, text, 1 MiB HTML, 1 MiB random; levels 1/6/9)");
-  console.log("native gzip: levels 0/10 rejected; production length validator rejects 64 MiB + 1 without allocating input; 0 and 64 MiB accepted");
+  console.log("native gzip: levels 0/10 rejected; 64 MiB + 1 input rejected; 0 and 64 MiB accepted");
   const ours = (await readFile(join(scratch, "html.6.gz"))).length;
   const node = gzipSync(html, { level: 6 }).length;
   const match = /^gzip benchmark 100 MiB elapsed_ms=(\d+)\s*$/.exec(result.stdout);

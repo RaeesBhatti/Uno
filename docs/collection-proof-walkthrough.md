@@ -24,7 +24,7 @@ and sort functions continue below this slice in the same file.
 // uno:list — list operations.
 
 import { type Filter, Keep, Drop, type Ordering, Less, Equal, Greater } from "uno:core"
-import "uno:list_impl" as impl
+import "uno:internal/list_impl" as impl
 
 export function prepend<T>(item: T, onto: List<T>): List<T> {
   return impl.prepend(item: item, onto: onto)
@@ -53,15 +53,16 @@ export function reverse<T>(of: List<T>): List<T> {
 
 ## Internal production worker
 
-[`list_impl.uno`](../lib/std/uno/list_impl.uno) is the only owner of the
+[`list_impl.uno`](../lib/std/uno/internal/list_impl.uno) is the only owner of the
 `rt:uno/list` declarations and target web mapping. `prepend` is cons;
 `append` adds **one item at the end** (snoc). `reverseGo` is the real
-self-tail-recursive worker. It is exported from this file so its sibling law
-module can inspect it, but it is not exported by the public `uno:list` module.
+self-tail-recursive worker. It is exported from this file so the standard
+library's law module can inspect it, but it is not exported by the public
+`uno:list` module, and importing it from outside the standard library is E0318.
 
 ```uno
 // Internal List implementation shared by the public API and proof companions.
-// Its exports are importable as `uno:list_impl` but are not re-exported by
+// Only standard-library modules may import `uno:internal/list_impl`; programs use
 // the supported `uno:list` API.
 
 extern "rt:uno/list" {
@@ -129,7 +130,7 @@ name the internal worker; the next two describe the public `reverse` behavior.
 
 import { type List } from "uno:core"
 import "uno:list" as list
-import "uno:list_impl" as impl
+import "uno:internal/list_impl" as impl
 
 export law reverseGoSnoc(rest: List<Int>, item: Int, acc: List<Int>):
   impl.reverseGo(rest: rest, acc: list.append(item: item, onto: acc))
@@ -162,7 +163,7 @@ them without re-proving the worker.
 import { type List } from "uno:core"
 import "file:./list.laws.uno" as laws
 import "uno:list" as list
-import "uno:list_impl" as impl
+import "uno:internal/list_impl" as impl
 
 proof laws.reverseGoSnoc(rest: List<Int>, item: Int, acc: List<Int>) {
   match rest {

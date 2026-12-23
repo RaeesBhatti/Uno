@@ -1,7 +1,7 @@
 import "uno:bytes" as byteOps
 import { type Bytes } from "uno:bytes"
-import "uno:byte_builder" as buffer
-import { type =ByteBuilder, type =ByteBuilderStep, Appended, BuilderFailed } from "uno:byte_builder"
+import "uno:bytes/builder" as buffer
+import { type =ByteBuilder, type =ByteBuilderStep, Appended, BuilderFailed } from "uno:bytes/builder"
 import "uno:string" as string
 
 export type Uuid =

@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { fetch as fetchHttp, getHeader, requestMethod } from "../lib/std/web/http_client_shim.mjs";
+import { fetch as fetchHttp, getHeader, requestMethod } from "../lib/std/web/net/http_client_shim.mjs";
 import { isCtor, isErr, isOk, isNone, isSome, isList, list, Some, None } from "../lib/runtime/uno_runtime.mjs";
 
 assert.equal(process.argv.length, 4, "usage: node tests/web-http-client.mjs <uno> <compiler-library>");

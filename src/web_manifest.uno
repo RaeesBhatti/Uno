@@ -285,10 +285,10 @@ function localExternPath(path: String): Result<String, ManifestError> {
     "rt:compiler/string" => "./string_shim.mjs",
     "rt:compiler/u32" => "./u32_shim.mjs",
     "rt:compiler/identity" => "./identity_shim.mjs",
-    "rt:compiler/memory" => "./managed_storage_shim.mjs",
+    "rt:compiler/memory" => "./storage_shim.mjs",
     "rt:compiler/bytes" | "rt:uno/bytes" => "./bytes_shim.mjs",
     "rt:uno/list" => "./list_shim.mjs",
-    "rt:uno/fixed_int" => "./fixed_int_shim.mjs",
+    "rt:uno/fixed_int" => "./internal/fixed_int_shim.mjs",
     _ => path,
   }
   if (util.startsWith(s: mapped, prefix: "./") == No) {

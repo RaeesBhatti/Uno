@@ -3,7 +3,7 @@
 import { type List } from "uno:core"
 import "file:./list.laws.uno" as laws
 import "uno:list" as list
-import "uno:list_impl" as impl
+import "uno:internal/list_impl" as impl
 
 proof laws.reverseGoSnoc(rest: List<Int>, item: Int, acc: List<Int>) {
   match rest {

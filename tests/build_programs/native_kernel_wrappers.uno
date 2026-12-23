@@ -1,8 +1,8 @@
 import "uno:bytes" as bytes
-import "uno:date" as date
-import { Components } from "uno:date"
+import "uno:time/date" as date
+import { Components } from "uno:time/date"
 import "posix:clock" as clock
-import "posix:stream" as stream
+import "posix:io/fd" as stream
 
 function streamProbe(unused: Int): Int {
   if (unused != 0) {

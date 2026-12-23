@@ -1,5 +1,5 @@
-import "uno:date" as date
-import { Components } from "uno:date"
+import "uno:time/date" as date
+import { Components } from "uno:time/date"
 
 // Run with TZ=UTC so the host boundary has one deterministic civil-time
 // contract on every POSIX machine.

@@ -1,8 +1,8 @@
 // Streaming HTTP bodies end to end: the chunked/SSE/multipart codec in
 // uno:http, chunked and SSE responses plus incremental request bodies over a
-// real loopback posix:http_server, and, when UNO_HTTP_STREAM_URL names an
+// real loopback posix:net/http, and, when UNO_HTTP_STREAM_URL names an
 // HTTPS fixture (UNO_TLS_CA_BUNDLE trusting it), pull-based
-// posix:http_client streams with cancellation.
+// posix:net/http_client streams with cancellation.
 
 import "uno:bytes"
 import { type Bytes } from "uno:bytes"
@@ -25,7 +25,7 @@ import {
 } from "uno:http"
 import "posix:env" as env
 import "posix:io" as io
-import "posix:http_server" as httpServer
+import "posix:net/http" as httpServer
 import {
   type =Server,
   type =ActionStep,
@@ -42,8 +42,8 @@ import {
   HttpBodyEnd,
   HttpResponseDrained,
   ClientClosed,
-} from "posix:http_server"
-import "posix:http_client" as httpClient
+} from "posix:net/http"
+import "posix:net/http_client" as httpClient
 import {
   type =StreamTask,
   HttpGet,
@@ -56,7 +56,7 @@ import {
   StreamFailed,
   RequestCancelled,
   RequestCancelFailed,
-} from "posix:http_client"
+} from "posix:net/http_client"
 import "posix:net" as net
 import {
   type =Reactor,
@@ -67,8 +67,8 @@ import {
   WaitTimedOut,
   ReactorWaitFailed,
 } from "posix:net"
-import "posix:socket" as socket
-import { type =Socket, type =WriteStep, SocketWritten, SocketWriteFailed } from "posix:socket"
+import "posix:net/tcp" as socket
+import { type =Socket, type =WriteStep, SocketWritten, SocketWriteFailed } from "posix:net/tcp"
 
 export function main(): Int {
   let codec = match codecChecks() {

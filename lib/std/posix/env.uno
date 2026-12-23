@@ -6,18 +6,18 @@
 import "uno:bytes" as bytes
 import "uno:int" as int
 import "uno:list" as list
-import "uno:managed_storage" as managedStorage
+import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
+} from "uno:ffi/storage"
 import "uno:string" as string
 import {
   type CStringStorage,
   type HostSize,
-} from "posix:host_memory"
+} from "posix:ffi/memory"
 
 extern "rt:compiler/env" {
   function argumentCount as hostArgumentCount(): Int

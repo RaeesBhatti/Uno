@@ -6,17 +6,17 @@ import "uno:bytes"
 import "uno:string"
 import "uno:http" as http
 import { type Request, Request, Post, ContentLengthBody } from "uno:http"
-import "posix:http_server" as httpServer
+import "posix:net/http" as httpServer
 import {
   type =Server,
   ClientConnected,
   HttpStreamingRequest,
   ClientClosed,
-} from "posix:http_server"
+} from "posix:net/http"
 import { type Connection, type WaitTimeout } from "posix:net"
 import "posix:net" as net
-import "posix:socket" as socket
-import { type =Socket } from "posix:socket"
+import "posix:net/tcp" as socket
+import { type =Socket } from "posix:net/tcp"
 
 export function main(): Int {
   return match net.capacity(maximumRegistrations: 8) {

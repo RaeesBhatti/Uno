@@ -71,7 +71,7 @@ function choose(dead: (Int) => Int): Int { return dead(42) }
   await assert.rejects(stat(rejectedOutput), { code: "ENOENT" });
 
   const builderSource = join(scratch, "builder.uno");
-  await writeFile(builderSource, `import "uno:text_builder" as builder
+  await writeFile(builderSource, `import "uno:text/builder" as builder
 export function main(): Int {
   let =value = builder.create(maximumBytes: 32, firstAllocationBytes: 8)
   let text = builder.finish(builder: value)

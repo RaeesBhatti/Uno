@@ -1,6 +1,6 @@
 import { InvalidInput, SystemError } from "posix:system"
 import "posix:clock" as clock
-import "posix:stream" as stream
+import "posix:io/fd" as stream
 
 export function main(): Int {
   let streamRejected = match stream.waitTimeout(milliseconds: -1) {

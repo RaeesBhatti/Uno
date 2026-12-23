@@ -1,11 +1,11 @@
 import "uno:string" as string
-import "uno:text_builder" as textBuilder
+import "uno:text/builder" as textBuilder
 import {
   type =AppendResult,
   type =Builder,
   Appended,
   LimitExceeded,
-} from "uno:text_builder"
+} from "uno:text/builder"
 
 function ready(step: =AppendResult): =Builder {
   return match step {

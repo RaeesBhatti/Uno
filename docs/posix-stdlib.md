@@ -11,6 +11,23 @@ ABI path and foreign name, never by a coincidental local function name.
 
 ## Modules
 
+A module name has one or two levels. The top level holds operating-system
+capabilities (`env`, `clock`, `fs`, `path`, `process`, `terminal`, `system`,
+`io`, `net`, `thread`, `channel`, `sync`, `parallel`); the second groups the
+modules of one domain:
+
+| Domain | Modules |
+|--------|---------|
+| `posix:io/` | `buffer`, `fd`, `stream` |
+| `posix:net/` | `tcp`, `tls`, `http`, `http_client`, `ws` |
+| `posix:compress/` | `gzip`, `zstd`, `brotli` |
+| `posix:crypto/` | `random`, `asymmetric` |
+| `posix:ffi/` | `descriptor`, `memory` |
+
+Browser equivalents have the same names where they exist (`web:net/http_client`,
+`web:net/ws`). Modules below `posix:internal/` and `uno:internal/` are private to
+the standard library; importing one from other code is E0318.
+
 - `posix:system` defines the shared `ErrorKind` and `SystemError` schema.
 - `posix:path` provides validated opaque `Path` values, joining, display, and
   the current working directory.
@@ -18,10 +35,10 @@ ABI path and foreign name, never by a coincidental local function name.
   whole-file reads, reusable-buffer `readInto`/`writeBuffer`, vectored `writev`
   (`writeChunks`), zero-copy `sendFile` (Linux `sendfile64`), strict UTF-8 text
   decoding, and explicit path presence.
-- `posix:stream` provides generic linear byte streams, pipes, explicit
+- `posix:io/fd` provides generic linear byte streams, pipes, explicit
   duplication, incremental nonblocking I/O, reusable-buffer `readInto`,
   vectored `writeChunks`, close, and bounded readiness waits.
-- `posix:io_buffer` and `posix:io_stream` provide zero-initialized reusable
+- `posix:io/buffer` and `posix:io/stream` provide zero-initialized reusable
   linear scratch buffers (`=IoBuffer`) and composable `=ByteSource`/`=ByteSink`
   streaming pipelines (`copy`, `foldChunks`, `collect`, `take`, `limitSource`,
   `unread`) across files, streams, TLS sessions, and in-memory bytes.
@@ -35,13 +52,16 @@ ABI path and foreign name, never by a coincidental local function name.
 - `posix:thread` runs one function on one OS thread that must be joined.
 - `posix:channel` provides bounded queues with many senders and one receiver.
 - `posix:sync` provides cancellation tokens and shared snapshots.
-- `posix:random` provides bounded operating-system CSPRNG output.
-- `posix:gzip`, `posix:zstd`, and `posix:brotli` provide one-shot and linear
-  streaming compression and bounded decompression (`maximumOutputBytes`
-  zip-bomb protection) over runtime-loaded system `libz`, `libzstd`, and
-  `libbrotlienc`/`libbrotlidec` with zero link-time dependencies (`posix:gzip`
-  supports RFC 1952 gzip, zlib, and raw deflate formats).
-- `posix:http_client` and `posix:http_server` provide bounded asynchronous TLS
+- `posix:crypto/random` provides bounded operating-system CSPRNG output.
+- `posix:crypto/asymmetric` provides Ed25519, ECDSA P-256 and RSA verification,
+  P-256 key agreement, HKDF, scrypt, AES-128-GCM and Web Push encryption over
+  runtime-loaded OpenSSL 3.
+- `posix:compress/gzip`, `posix:compress/zstd`, and `posix:compress/brotli`
+  provide one-shot and linear streaming compression and bounded decompression
+  (`maximumOutputBytes` zip-bomb protection) over runtime-loaded system `libz`,
+  `libzstd`, and `libbrotlienc`/`libbrotlidec` with zero link-time dependencies
+  (`posix:compress/gzip` supports RFC 1952 gzip, zlib, and raw deflate formats).
+- `posix:net/http_client` and `posix:net/http` provide bounded asynchronous TLS
   requests (including pull-based `startStream`/`pollStream`), chunked/SSE
   streaming server responses, inbound streaming request bodies, RFC 7578
   streaming `multipart/form-data` parsing (`uno:http`), and streaming relay
@@ -50,14 +70,17 @@ ABI path and foreign name, never by a coincidental local function name.
   itself over runtime-loaded OpenSSL 3 `libssl` (plus system zlib for
   requested response decoding) and owns only TLS, framing and bounded
   descriptor transfer. `posix:net.listenSharedPort` / `writePair` and
-  `posix:http_server.openSharedPort`/`createSharedPort` add `writev` and
+  `posix:net/http.openSharedPort`/`createSharedPort` add `writev` and
   `SO_REUSEPORT` multi-worker support (Linux spreads incoming connections).
-- `posix:tls` provides reusable TLS 1.2+/1.3 client and server streams over
+- `posix:net` owns the reactor, listeners and connections; `posix:net/tcp` is a
+  sequential linear client connection over it, and `posix:net/ws` adds
+  randomness and compression to the portable `uno:websocket` protocol.
+- `posix:net/tls` provides reusable TLS 1.2+/1.3 client and server streams over
   runtime-loaded OpenSSL 3 `libssl` memory BIOs with SAN-only DNS/IP
   verification, `SSL_OP_NO_RENEGOTIATION`, absolute per-operation deadlines,
   and truncation-safe `close_notify` teardown.
 - `posix:postgres` provides plaintext `connect` and fail-closed TLS
-  `connectTls` (`SSLRequest` -> `'S'` upgrade over `posix:tls`; server `'N'`
+  `connectTls` (`SSLRequest` -> `'S'` upgrade over `posix:net/tls`; server `'N'`
   returns `PostgresError.TlsRefused` with zero plaintext fallback), SCRAM-SHA-256
   authentication, and extended queries.
 - `posix:env` and `posix:io` provide argv/environment and terminal/LSP I/O.
@@ -69,12 +92,12 @@ slicing, indexed access, substring search (`bytes.indexOf`, bounded
 `memchr`/`memcmp` scanning), and UTF-8 validation are native leaves; balanced
 joining and endian codecs are ordinary Uno. Additional core pure-Uno modules
 with POSIX + Web parity include `uno:vector` (persistent 16-way indexed
-`Vector<T>`), `uno:byte_builder` (linear bounded `=ByteBuilder`), `uno:u64` /
+`Vector<T>`), `uno:bytes/builder` (linear bounded `=ByteBuilder`), `uno:u64` /
 `uno:i64` (exact 64-bit bitwise and checked/wrapping arithmetic), `uno:bigint`
 (tail-recursive arbitrary-precision integers), `uno:decimal` (exact base-10
-financial arithmetic with 6 rounding modes), `uno:glob` (linear-time glob
-matching), `uno:regex` (Thompson NFA / PikeVM regex engine), and
-`uno:unicode_norm` (Unicode 17.0 NFC/NFD normalization). `uno:crypto` also
+financial arithmetic with 6 rounding modes), `uno:text/glob` (linear-time glob
+matching), `uno:text/regex` (Thompson NFA / PikeVM regex engine), and
+`uno:text/unicode` (Unicode 17.0 NFC/NFD normalization). `uno:crypto` also
 provides linear streaming SHA-256, SHA-1, HMAC-SHA256 (POSIX OpenSSL 3 +
 portable/Web fallback), and AES-256-GCM (POSIX OpenSSL 3).
 
@@ -114,7 +137,7 @@ in input order even when callbacks finish out of order.
 
 `parallel.runWorkers(count: n, run: (id) => ...)` calls `run` once for each
 ID from `0` through `n - 1` and returns results in ID order. For example, each
-worker can open its own `posix:http_server.createSharedPort` listener on the
+worker can open its own `posix:net/http.createSharedPort` listener on the
 same address, run its event loop, and close its server. IDs identify jobs,
 not OS threads. The caller and up to `n - 1` new threads take jobs from a
 shared queue. If the OS cannot create all the threads, the batch runs with
@@ -195,8 +218,8 @@ and exactly one linear receiver.
 ```uno
 import "posix:channel" as channel
 import { type =ChannelPair, type SendTicket } from "posix:channel"
-import "posix:stream" as streams
-import { type WaitTimeout } from "posix:stream"
+import "posix:io/fd" as streams
+import { type WaitTimeout } from "posix:io/fd"
 import { type SystemError } from "posix:system"
 import "posix:thread" as osThread
 
@@ -270,7 +293,7 @@ function greet(ticket: SendTicket<String>): Result<String, SystemError> {
   `ResourceLimit`.
 - **Sending.** `trySend` returns `SendFull` at once when the queue is full.
   `send` waits for space and returns `SendTimedOut` when its
-  `posix:stream.WaitTimeout` ends. After the receiver closes, both return
+  `posix:io/fd.WaitTimeout` ends. After the receiver closes, both return
   `SendClosed`. Every result except `Sent` means that the value was not queued.
 - **Receiving.** `tryReceive` and `receive` mirror this with `ReceiveEmpty` and
   `ReceiveTimedOut`. `ReceiveClosed` means that every sender is closed and the
@@ -384,7 +407,7 @@ claim ownership of the same descriptor.
 
 ## Streams
 
-`posix:stream` is the common byte-I/O capability layer used by processes:
+`posix:io/fd` is the common byte-I/O capability layer used by processes:
 
 ```uno
 type StreamDescriptor = StreamDescriptor
@@ -500,7 +523,7 @@ library's operation-specific bounds.
 
 ## Gzip ownership and failures
 
-`posix:gzip` loads Linux `libz.so.1`/`libz.so` or macOS `libz.1.dylib` candidates
+`posix:compress/gzip` loads Linux `libz.so.1`/`libz.so` or macOS `libz.1.dylib` candidates
 with `dlopen`/`dlsym`, including system and Homebrew paths. It requires no zlib
 headers or link-time dependency. `deflateInit2_` receives the loaded zlib version
 and the actual size of the private stable `z_stream` layout. The settings are
@@ -508,7 +531,7 @@ explicit: DEFLATED method, window bits 31 (15 + 16 for gzip), memory level 8,
 default strategy, and the validated caller's level. Zeroed allocator fields
 select zlib's documented malloc/free allocator; zlib's internal working memory
 is host memory. Input copying and output capacity are charged to
-`UNO_MAX_HEAP_BYTES` through `uno:managed_storage`.
+`UNO_MAX_HEAP_BYTES` through `uno:ffi/storage`.
 
 The input length is checked before library loading or buffer allocation. A
 private length validator permits testing the 64 MiB + 1 boundary without

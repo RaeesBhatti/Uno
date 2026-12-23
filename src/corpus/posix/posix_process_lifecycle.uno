@@ -10,7 +10,7 @@ import {
   InvalidInput,
   PermissionDenied,
 } from "posix:system"
-import "posix:stream"
+import "posix:io/fd" as stream
 import {
   type =ReadStream,
   type =WriteStream,
@@ -22,7 +22,7 @@ import {
   StreamCloseFailed,
   DuplicatedChildWrite,
   DuplicateChildWriteFailed,
-} from "posix:stream"
+} from "posix:io/fd"
 import "posix:process"
 import {
   type =Process,

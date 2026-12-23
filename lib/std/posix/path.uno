@@ -3,16 +3,16 @@
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:int" as int
-import "uno:managed_storage" as managedStorage
+import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
+} from "uno:ffi/storage"
 import "uno:string"
 import "posix:system" as system
-import { type CStringStorage, type HostSize } from "posix:host_memory"
+import { type CStringStorage, type HostSize } from "posix:ffi/memory"
 import {
   type SystemError,
   SystemError,

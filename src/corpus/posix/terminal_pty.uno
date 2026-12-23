@@ -21,7 +21,7 @@ import {
   ControlFailed,
   ForceTermination,
 } from "posix:process"
-import "posix:stream" as stream
+import "posix:io/fd" as stream
 import {
   type =ReadStream,
   type =WriteStream,
@@ -37,7 +37,7 @@ import {
   ReadStreamWaitFailed,
   StreamClosed,
   StreamCloseFailed,
-} from "posix:stream"
+} from "posix:io/fd"
 import "posix:terminal" as terminal
 import { type SystemError } from "posix:system"
 import {

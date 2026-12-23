@@ -1,4 +1,4 @@
-// posix:postgres — linear PostgreSQL v3 client over posix:socket or posix:tls.
+// posix:postgres — linear PostgreSQL v3 client over posix:net/tcp or posix:net/tls.
 // Framing and authentication are Uno code. The native boundary remains TCP,
 // bounded waiting, bytes, and portable cryptographic kernels.
 
@@ -54,7 +54,7 @@ import {
 } from "uno:postgres_wire"
 import "uno:string"
 import "posix:clock" as clock
-import "posix:socket" as tcp
+import "posix:net/tcp" as tcp
 import {
   type =Socket,
   type SocketHandle,
@@ -66,8 +66,8 @@ import {
   SocketConnected,
   SocketConnectFailed,
   SocketDetached,
-} from "posix:socket"
-import "posix:tls" as tls
+} from "posix:net/tcp"
+import "posix:net/tls" as tls
 import {
   type =TlsStream,
   type =TlsExchange,
@@ -92,7 +92,7 @@ import {
   TlsExchangeFailed,
   ClientContextConnectFailed,
   ClientContextConnected,
-} from "posix:tls"
+} from "posix:net/tls"
 import "posix:net" as net
 import {
   type =Reactor,

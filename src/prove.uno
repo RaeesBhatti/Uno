@@ -2682,7 +2682,7 @@ function resolveFunction(callee: Expr, loaded: LoadedModule, entryModules: List<
 /// Only the standard library's own declaration is trusted: any other module
 /// can bind `rt:uno/list` to a look-alike (on web, a sibling
 /// `list_shim.mjs`), so the declaring module must be the canonical
-/// `uno:list_impl` path under the compiler's library root.
+/// `uno:internal/list_impl` path under the compiler's library root.
 function listPrimitiveForCall(callee: Expr, loaded: LoadedModule): Option<ListPrimitiveCall> {
   return if (isStdlibListModule(path: loaded.path) == No) {
     produce None
@@ -2699,7 +2699,7 @@ function rawListPrimitiveForCall(callee: Expr, loaded: LoadedModule): Option<Lis
 }
 
 function isStdlibListModule(path: String): Pred {
-  return if (path == moduleGraph.libraryPath(relative: "std/uno/list_impl.uno")) { produce Yes } else { produce No }
+  return if (path == moduleGraph.libraryPath(relative: "std/uno/internal/list_impl.uno")) { produce Yes } else { produce No }
 }
 
 /// A call that would be a List primitive if its declaring module were trusted.
@@ -2888,7 +2888,7 @@ function eligibleExpr(
         },
         None => if (untrustedListPrimitiveCall(callee: callee, loaded: loaded) == Yes) {
           produce Err(VerifyError(message: "`extern \"rt:uno/list\"` in `" + loaded.path
-            + "` is not the standard library List primitive; only `uno:list_impl` declarations are specified proof primitives"))
+            + "` is not the standard library List primitive; only `uno:internal/list_impl` declarations are specified proof primitives"))
         } else {
           produce match resolveFunction(callee: callee, loaded: loaded, entryModules: entryModules) {
             Ok(reference) => eligibleFunction(

@@ -1,5 +1,5 @@
 // Limit failure is explicit and consumes the sole builder owner.
-import "uno:bounded_text" as boundedText
+import "uno:text/bounded" as boundedText
 
 export function main(): Int {
   let =start = boundedText.create(maxBytes: 3)

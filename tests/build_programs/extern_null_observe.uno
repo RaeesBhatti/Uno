@@ -2,8 +2,8 @@ import {
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
-import "uno:managed_storage" as managedStorage
+} from "uno:ffi/storage"
+import "uno:ffi/storage" as managedStorage
 
 extern "<stdlib.h>" for posix {
   type "size_t" as AllocationSize(value: Int)

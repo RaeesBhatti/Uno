@@ -1,7 +1,7 @@
 // posix:terminal — pseudo-terminal process capabilities.
 //
 // A terminal adds only the host operations absent from posix:process and
-// posix:stream: allocating a controlling PTY and changing its window size.
+// posix:io/fd: allocating a controlling PTY and changing its window size.
 // Process signaling/reaping and byte-stream I/O retain their existing types.
 
 import {
@@ -20,9 +20,9 @@ import {
   type =WriteStream,
   StreamClosed,
   StreamCloseFailed,
-} from "posix:stream"
-import "posix:stream" as stream
-import { type RawDescriptor } from "posix:descriptor"
+} from "posix:io/fd"
+import "posix:io/fd" as stream
+import { type RawDescriptor } from "posix:ffi/descriptor"
 import {
   type SystemError,
   SystemError,
@@ -31,7 +31,7 @@ import {
 import "uno:int" as int
 import "uno:list" as list
 import "posix:system" as system
-import { type HostInt } from "posix:host_memory"
+import { type HostInt } from "posix:ffi/memory"
 
 type HostErrno = HostErrno(code: Int)
 

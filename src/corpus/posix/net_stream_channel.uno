@@ -27,8 +27,8 @@ import {
   RegistrationClosed,
   RegistrationCloseFailed,
 } from "posix:net"
-import "posix:stream" as stream
-import { type =Pipe, Pipe } from "posix:stream"
+import "posix:io/fd" as stream
+import { type =Pipe, Pipe } from "posix:io/fd"
 
 function closeRead(
   reactor: =Reactor,

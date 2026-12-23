@@ -8,7 +8,7 @@ Pure Uno implementation of a **coherent subset** of the [WHATWG URL Standard](ht
 |--------|------|
 | `lib/std/uno/url.uno` | **Package entry** (`uno:url`) |
 | `lib/std/uno/url/percent.uno` | Percent-encode / decode helpers |
-| `lib/std/uno/url/host.uno` | `Host` ADT; host parse / serialize |
+| `lib/std/uno/internal/url_host.uno` | `Host` ADT; host parse / serialize |
 
 ```uno
 import "uno:url"
@@ -20,7 +20,7 @@ match url.parseAbsolute(input: "https://example.com/a") {
 }
 ```
 
-Entry imports helpers via `file:./url/percent.uno` and `file:./url/host.uno`.
+The entry imports `uno:url/percent` and the private `uno:internal/url_host`.
 
 ## Related
 

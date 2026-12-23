@@ -5,10 +5,10 @@ import * as runtime from "../lib/runtime/uno_runtime.mjs";
 import { isCtor, isErr, isOk } from "../lib/runtime/uno_runtime.mjs";
 import { createStore, currentSignal, replaceStore, selectStore } from "../packages/web/browser/reactive_shim.mjs";
 import * as Dict from "../lib/runtime/std/uno/dict.web.mjs";
-import { observe } from "../lib/std/uno/managed_storage_shim.mjs";
+import { observe } from "../lib/std/uno/ffi/storage_shim.mjs";
 import { decodeBase64 as decodePortableBase64 } from "../lib/runtime/std/uno/crypto_kernel.mjs";
 import { decodeBase64, encodeBase64, randomBytes } from "../lib/std/web/crypto_shim.mjs";
-import { close, openSameOrigin } from "../lib/std/web/websocket_shim.mjs";
+import { close, openSameOrigin } from "../lib/std/web/net/ws_shim.mjs";
 
 // Replace only the external transport; URL parsing and the exported shims stay real.
 class Transport {

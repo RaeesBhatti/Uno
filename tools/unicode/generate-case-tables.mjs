@@ -12,7 +12,7 @@ const hashes = {
 };
 assert.ok(process.argv.length === 2 || (process.argv.length === 4 && process.argv[2] === '--output'),
   'usage: node tools/unicode/generate-case-tables.mjs [--output <path>]');
-const output = process.argv[3] ?? fileURLToPath(new URL('../../lib/std/uno/case_tables.uno', import.meta.url));
+const output = process.argv[3] ?? fileURLToPath(new URL('../../lib/std/uno/internal/case_tables.uno', import.meta.url));
 const inputs = {};
 for (const [name, hash] of Object.entries(hashes)) {
   const response = await fetch(`https://www.unicode.org/Public/17.0.0/ucd/${name}`);

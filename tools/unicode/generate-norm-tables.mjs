@@ -1,8 +1,8 @@
 // Regenerate with: node tools/unicode/generate-norm-tables.mjs
 // Optional --output-dir <dir> writes both tables elsewhere for byte-for-byte verification.
 //
-// Emits lib/std/uno/unicode_norm_tables.uno (UAX #15 NFD/NFC data) and
-// lib/std/uno/unicode_upper_tables.uno (ECMAScript toUpperCase data).
+// Emits lib/std/uno/internal/unicode_norm_tables.uno (UAX #15 NFD/NFC data) and
+// lib/std/uno/internal/unicode_upper_tables.uno (ECMAScript toUpperCase data).
 // Canonical combining classes and single-level canonical decompositions come
 // from the pinned UnicodeData.txt; composition exclusions and uppercase
 // mappings come from this Node's Unicode 17.0 String.prototype.normalize and
@@ -66,7 +66,7 @@ for (const [cp, mapping] of decomposition) {
   }
 }
 compositions.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-// unicode_norm.uno skips table lookups below these bounds.
+// text/unicode.uno skips table lookups below these bounds.
 assert.ok([...decomposition.keys()].every((cp) => cp >= 0xc0), 'decomposition below U+00C0');
 assert.ok([...ccc.keys()].every((cp) => cp >= 0x300), 'combining class below U+0300');
 assert.ok(compositions.every(([, second]) => second >= 0x300), 'composition second scalar below U+0300');
@@ -168,7 +168,7 @@ function property(cp) {
   if (boundary) return value.normalize('NFC') === value ? propertyStableComposite : propertyBoundaryChanged;
   return propertyOther;
 }
-// unicode_norm.uno copies NFD-inert scalars without looking up decompositions.
+// text/unicode.uno copies NFD-inert scalars without looking up decompositions.
 for (const cp of decomposition.keys()) {
   assert.ok(property(cp) !== propertyInert && property(cp) !== propertyCombinesBack, `U+${cp.toString(16)} decomposition property`);
 }
@@ -274,7 +274,7 @@ for (const cp of scalars()) {
 for (const [first, second, cp] of compositions) assert.equal(lookupComposition(first, second), cp, 'composition lookup');
 for (const [first, second] of compositions) assert.equal(lookupComposition(second, first), compositionMap.get(second * 0x200000 + first), 'composition miss');
 
-// Mirror of unicode_norm.uno's span splitting: text is cut before every
+// Mirror of text/unicode.uno's span splitting: text is cut before every
 // boundary scalar (NFC), or around every NFD-inert scalar and before the
 // first changed scalar after one (NFD); spans that contain only unchanged
 // scalars are copied, and the rest are normalized independently. Checked

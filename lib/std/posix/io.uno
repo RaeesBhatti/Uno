@@ -6,17 +6,17 @@ import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:int" as int
 import "uno:list" as list
-import "uno:managed_storage" as managedStorage
+import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
+} from "uno:ffi/storage"
 import {
   type HostSignedSize,
   type HostSize,
-} from "posix:host_memory"
+} from "posix:ffi/memory"
 
 /// Proof that a line was written to a stream.
 export type Printed = | Printed

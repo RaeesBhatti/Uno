@@ -1,6 +1,6 @@
 // Individual bytes are permitted, but finishing invalid UTF-8 is an invariant
 // violation rather than manufacturing a Uno String.
-import "uno:bounded_text" as boundedText
+import "uno:text/bounded" as boundedText
 
 export function main(): Int {
   let =start = boundedText.create(maxBytes: 1)

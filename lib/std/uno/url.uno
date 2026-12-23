@@ -11,9 +11,9 @@ import "uno:int"
 import "uno:list"
 import "uno:option"
 import "uno:result"
-import "file:./url/percent.uno"
-import "file:./url/host.uno"
-import { type Host, Domain, Empty } from "file:./url/host.uno"
+import "uno:url/percent"
+import "uno:internal/url_host" as host
+import { type Host, Domain, Empty } from "uno:internal/url_host"
 import {
   type HostError,
   HostEmpty,
@@ -22,8 +22,8 @@ import {
   HostForbiddenCodePoint,
   HostOverflow,
   HostDivisionByZero,
-} from "file:./url/host.uno"
-import { type HostParseMode, DomainMode, OpaqueMode } from "file:./url/host.uno"
+} from "uno:internal/url_host"
+import { type HostParseMode, DomainMode, OpaqueMode } from "uno:internal/url_host"
 import {
   type EncodeSet,
   EncodeC0,
@@ -32,7 +32,7 @@ import {
   EncodeSpecialQuery,
   EncodeFragment,
   EncodeUserinfo,
-} from "file:./url/percent.uno"
+} from "uno:url/percent"
 
 // ── Public types ───────────────────────────────────────────────────────
 

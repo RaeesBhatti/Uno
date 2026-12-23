@@ -2,8 +2,8 @@
 // program observes. Every case returns a value that a premature release, a
 // second release or a rebuild of a shared block would corrupt. Under a
 // sanitizer the same run also proves that no path loses or repeats a release.
-import "uno:byte_builder" as byteBuilder
-import { type =ByteBuilder, type =ByteBuilderStep, Appended, BuilderFailed } from "uno:byte_builder"
+import "uno:bytes/builder" as byteBuilder
+import { type =ByteBuilder, type =ByteBuilderStep, Appended, BuilderFailed } from "uno:bytes/builder"
 import "uno:bytes" as bytes
 import "uno:dict" as dict
 import { type Entry, Entry } from "uno:dict"

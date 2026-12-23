@@ -219,7 +219,7 @@ pass/ui_typed_jsx_children.uno pass
 fail/imported_positional_label.uno fail
 fail/dict_literal_duplicate_key.uno fail
 fail/uint_literal_out_of_range.uno fail
-fail/http_transfer_task_double_use.uno fail
+../../../lib/std/posix/internal/tests/http_transfer_task_double_use.uno fail
 pass/extern_posix_layout.uno pass
 fail/extern_posix_layout_duplicate_field.uno fail
 fail/extern_posix_layout_managed_field.uno fail
@@ -416,3 +416,6 @@ fail/concurrency_channel_hole_direct.uno fail
 fail/concurrency_channel_hole_tickets.uno fail
 fail/concurrency_snapshot_empty_list_hole.uno fail
 pass/concurrency_channel_annotated.uno pass
+fail/internal_uno_import.uno fail
+fail/internal_posix_import.uno fail
+fail/internal_file_import.uno fail

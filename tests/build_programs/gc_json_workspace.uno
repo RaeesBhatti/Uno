@@ -1,8 +1,8 @@
 // Collector regression: source JSON parsing and bounded text construction must
 // release temporary state while managed values remain rooted between elements.
 import "uno:json_value" as json
-import "uno:bounded_text" as boundedText
-import { type =BoundedBuilder } from "uno:bounded_text"
+import "uno:text/bounded" as boundedText
+import { type =BoundedBuilder } from "uno:text/bounded"
 import "uno:int"
 import "uno:string"
 import "posix:env" as env

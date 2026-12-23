@@ -13,7 +13,7 @@ import "uno:dict" as dict
 import { Entry } from "uno:dict"
 import "uno:int" as int
 import "uno:u8" as u8
-import "uno:date" as date
+import "uno:time/date" as date
 import "uno:codec" as codec
 import { type Codec } from "uno:codec"
 import "uno:schema" as schema
@@ -35,7 +35,7 @@ import { type Path } from "posix:path"
 import "posix:clock" as clock
 import "posix:io" as io
 import { type Printed, Printed } from "posix:io"
-import "posix:random" as random
+import "posix:crypto/random" as random
 import { type SystemError, NotFound } from "posix:system"
 import "file:./catalog.uno" as catalog
 import { type Catalog, type Collection, type Page, type MenuItem, PngSize, FileProblem } from "file:./catalog.uno"

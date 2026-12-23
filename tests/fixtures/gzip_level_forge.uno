@@ -1,5 +1,5 @@
-import "posix:gzip" as gzip
-import { GzipLevel } from "posix:gzip"
+import "posix:compress/gzip" as gzip
+import { GzipLevel } from "posix:compress/gzip"
 import "uno:bytes" as bytes
 
 export function main(): Int {

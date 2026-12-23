@@ -9,8 +9,8 @@ import "uno:option"
 import "uno:result"
 import "uno:dict"
 import { type Dict } from "uno:dict"
-import "file:../url/percent.uno"
-import { EncodePath, EncodeQuery, EncodeFragment, EncodeUserinfo } from "file:../url/percent.uno"
+import "uno:url/percent"
+import { EncodePath, EncodeQuery, EncodeFragment, EncodeUserinfo } from "uno:url/percent"
 import "file:./tokenize.uno"
 import {
   type Token,

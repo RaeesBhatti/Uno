@@ -3,8 +3,7 @@ import { type Bytes } from "uno:bytes"
 import "uno:int" as int
 import "posix:env" as env
 import "posix:fs" as fs
-import "posix:gzip" as gzip
-import "posix:gzip_kernel" as kernel
+import "posix:compress/gzip" as gzip
 import "posix:path" as path
 import "posix:clock" as clock
 import "posix:io" as io
@@ -78,6 +77,17 @@ function benchmark(source: Bytes, remaining: Int): void {
   return void
 }
 
+function repeated(chunk: Bytes, doublings: Int): Bytes {
+  if (doublings == 0) {
+    return chunk
+  }
+
+  return repeated(
+    chunk: bytes.concat(left: chunk, right: chunk),
+    doublings: match doublings - 1 | Ok(value) => value | Err(_) => panic("doubling counter overflow"),
+  )
+}
+
 export function main(): Int {
   let mode = required(name: "UNO_GZIP_TEST_MODE")
   if (mode == "repeat") {
@@ -99,13 +109,14 @@ export function main(): Int {
     return 3
   }
 
-  let oversized = match kernel.inputLength(value: 67108865) {
+  let fastest = match gzip.level(value: 1) | Ok(value) => value | Err(error) => panic(error.message)
+  let maximum = repeated(chunk: bytes.u8(of: 0), doublings: 26)
+  let accepted = match gzip.compress(bytes: maximum, level: fastest) | Ok(_) => true | Err(_) => false
+  let oversized = match gzip.compress(bytes: bytes.concat(left: maximum, right: bytes.u8(of: 0)), level: fastest) {
     Err(error) => error.message == "gzip.compress: input must fit within 64 MiB",
     Ok(_) => false,
   }
-  let maximum = match kernel.inputLength(value: 67108864) | Ok(value) => value == 67108864 | Err(_) => false
-  let empty = match kernel.inputLength(value: 0) | Ok(value) => value == 0 | Err(_) => false
-  if (!oversized || !maximum || !empty) {
+  if (!accepted || !oversized) {
     return 4
   }
 

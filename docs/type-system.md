@@ -644,6 +644,10 @@ uno/json        Schema<T> → Codec<String, T>
 uno/json_value  dynamic JSON Value, parse, stringify, scanObjectOrdered
 std/option      Option, None, Some, helpers
 std/result      Result, Ok, Err, helpers
+uno/bytes/      builder: bounded binary construction
+uno/text/       builder, bounded, unicode, regex, glob
+uno/time/       date, datetime
+uno/ffi/        storage: accounting for host-allocated memory
 
 (+ List Dict Set AsyncResult Schema Codec; user ADTs)
 ```

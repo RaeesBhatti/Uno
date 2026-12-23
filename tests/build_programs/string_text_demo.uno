@@ -1,10 +1,10 @@
-// uno:string text utilities, uno:glob, uno:regex and uno:unicode_norm.
+// uno:string text utilities, uno:text/glob, uno:text/regex and uno:text/unicode.
 // `main` prints one line per check and must print identical output on the
 // POSIX and web targets; the `test` blocks run the same checks under
 // `uno test`. Expected values for case mapping and normalization come from
 // Node's Unicode 17.0 String.prototype.toUpperCase / normalize.
 
-import "uno:date" as date
+import "uno:time/date" as date
 import "uno:int" as int
 import "uno:list" as list
 import "uno:log" as log
@@ -23,12 +23,12 @@ import {
   NegativeCount,
   ResultTooLong,
 } from "uno:string"
-import "uno:glob" as glob
-import { Matched, NotMatched } from "uno:glob"
-import "uno:regex" as regex
-import { type Match, type Regex, Found, NotFound } from "uno:regex"
-import "uno:unicode_norm" as norm
-import { type NormalForm, Normalized, NotNormalized } from "uno:unicode_norm"
+import "uno:text/glob" as glob
+import { Matched, NotMatched } from "uno:text/glob"
+import "uno:text/regex" as regex
+import { type Match, type Regex, Found, NotFound } from "uno:text/regex"
+import "uno:text/unicode" as norm
+import { type NormalForm, Normalized, NotNormalized } from "uno:text/unicode"
 
 type Check = Check(name: String, actual: String, expected: String)
 

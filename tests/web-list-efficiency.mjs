@@ -10,8 +10,8 @@ import * as SetValue from "../lib/runtime/std/uno/set.mjs";
 import { Drop, Keep, Less, Equal, Greater } from "../lib/runtime/std/uno/core.web.mjs";
 import { createStore, currentSignal, replaceStore, selectStore, snapshotStore, subscribeSignal } from "../packages/web/browser/reactive_shim.mjs";
 import { textSignal, eachSignal } from "../packages/web/browser/reactive_ui_shim.mjs";
-import { close, open } from "../lib/std/web/websocket_shim.mjs";
-import { fetch as fetchHttp } from "../lib/std/web/http_client_shim.mjs";
+import { close, open } from "../lib/std/web/net/ws_shim.mjs";
+import { fetch as fetchHttp } from "../lib/std/web/net/http_client_shim.mjs";
 
 const { list, eq, Some, None, Ok } = runtime;
 

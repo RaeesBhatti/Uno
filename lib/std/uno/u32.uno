@@ -1,7 +1,7 @@
 // uno:u32 — checked protocol methods for the language type `U32`.
 
 import { OutOfRange } from "uno:core"
-import "file:./fixed_int_kernel.uno" as fixed
+import "uno:internal/fixed_int_kernel" as fixed
 
 extern "rt:uno/fixed_int" {
   function narrow as narrowUnchecked(of: Int): U32

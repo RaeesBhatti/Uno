@@ -8,8 +8,8 @@ import "uno:list"
 import "uno:string"
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
-import "uno:text_builder" as textBuilder
-import { type =Builder, Appended, LimitExceeded } from "uno:text_builder"
+import "uno:text/builder" as textBuilder
+import { type =Builder, Appended, LimitExceeded } from "uno:text/builder"
 
 export type Prop = Prop(name: String, value: String)
 

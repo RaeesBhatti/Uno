@@ -1622,7 +1622,7 @@ Conventions (normative):
 - **Platform packages** (`posix:*` and `web:*`) are **not** listed here as
   language stdlib. They are Uno modules with `extern` (Option B wrappers) under
   `lib/`, resolved by scheme. See §12.2 for the extern trust model. The native
-  HTTPS client (`posix:http_client`) speaks HTTP/1.1 in Uno over OpenSSL 3
+  HTTPS client (`posix:net/http_client`) speaks HTTP/1.1 in Uno over OpenSSL 3
   `libssl` loaded at run time with `dlopen`; it does not use `libcurl`.
 
 ### 13.1 Testing

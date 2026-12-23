@@ -1,4 +1,4 @@
-// The web uno:text_builder shim must encode each appended source once, even when
+// The web uno:text/builder shim must encode each appended source once, even when
 // uno:html interleaves slices of one large source with small escape chunks
 // (`&amp;`, `\/`). Re-encoding the large source per slice made web HTML
 // rendering quadratic. Encoding work is observed at the platform TextEncoder.
@@ -11,7 +11,7 @@ TextEncoder.prototype.encode = function countedEncode(input) {
   encodedUnits += String(input).length;
   return encode.call(this, input);
 };
-const builder = await import("../lib/std/uno/text_builder_shim.mjs");
+const builder = await import("../lib/std/uno/text/builder_shim.mjs");
 const { ctorName } = await import("../lib/runtime/uno_runtime.mjs");
 
 function appendedBuilder(result) {

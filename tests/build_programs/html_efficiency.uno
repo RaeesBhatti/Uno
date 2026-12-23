@@ -2,8 +2,8 @@
 import "uno:html" as html
 import { type Node, type Prop } from "uno:html"
 import "uno:list" as list
-import "uno:text_builder" as textBuilder
-import { type =Builder, Appended, LimitExceeded } from "uno:text_builder"
+import "uno:text/builder" as textBuilder
+import { type =Builder, Appended, LimitExceeded } from "uno:text/builder"
 
 function add(left: Int, right: Int): Int {
   return match left + right {

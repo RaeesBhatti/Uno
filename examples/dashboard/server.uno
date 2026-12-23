@@ -20,7 +20,7 @@ import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:string" as string
 import "uno:int" as int
-import "uno:date" as date
+import "uno:time/date" as date
 import "uno:dict" as dict
 import { type Dict } from "uno:dict"
 import { TextParameter } from "uno:postgres_wire"

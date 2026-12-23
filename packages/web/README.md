@@ -2,7 +2,7 @@
 
 Import `file:../../packages/web/server.uno` from an application's source, adjusting
 the relative path for its location. This optional package composes the canonical
-`posix:http_server`, `posix:net` and `uno:http` owners. It adds no reactor, parser,
+`posix:net/http`, `posix:net` and `uno:http` owners. It adds no reactor, parser,
 router, session store, development server or compiler intrinsic.
 
 Construct network values with `net.bindAddress`, `net.capacity`, `net.backlog` and
@@ -93,8 +93,8 @@ bound text, attributes, boolean properties, subtrees, and repeated children.
 `html.uno` in this package adapts a portable tree into a browser Raw boundary;
 applications can share one portable view across native SSR and the browser.
 The browser package adds stores, projected signals, DOM lifecycles, and resume
-coordination. Host capabilities such as `web:http_client`, `web:crypto`,
-`web:websocket`, and `web:clock` remain standard-library modules.
+coordination. Host capabilities such as `web:net/http_client`, `web:crypto`,
+`web:net/ws`, and `web:clock` remain standard-library modules.
 
 The Uno constructors validate names before DOM mounting. The private VNode
 element name and binding fields prevent ordinary Uno callers from bypassing

@@ -3,17 +3,17 @@ import {
   type =ChannelPair, type =Receiver, type =ReceiveStep, type =Sender, type =SendStep, type ReceiveTicket, type SendTicket,
 } from "posix:channel"
 import "posix:clock" as clock
-import "posix:http_server" as httpServer
-import { type =Server, HttpRequest } from "posix:http_server"
+import "posix:net/http" as httpServer
+import { type =Server, HttpRequest } from "posix:net/http"
 import "posix:io" as io
 import "posix:net" as net
 import { type =Reactor, type ReadChannel, ReadChannelReady } from "posix:net"
 import "posix:parallel" as parallel
 import { type =ThreadPool } from "posix:parallel"
-import "posix:socket" as socket
-import { type =Socket } from "posix:socket"
-import "posix:stream" as streams
-import { type WaitTimeout } from "posix:stream"
+import "posix:net/tcp" as socket
+import { type =Socket } from "posix:net/tcp"
+import "posix:io/fd" as streams
+import { type WaitTimeout } from "posix:io/fd"
 import "posix:sync" as sync
 import { type =CancelPair, type CancelToken, type =SnapshotPair, type SnapshotReader, type =SnapshotWriter, Cancelled, NotCancelled } from "posix:sync"
 import { type SystemError, InvalidInput, ResourceLimit } from "posix:system"

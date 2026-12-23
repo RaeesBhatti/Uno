@@ -1,12 +1,12 @@
 // Comprehensive verification suite for Track P5 core data structures & numerics:
-// uno:vector, uno:byte_builder, uno:u64, uno:i64, uno:bigint, uno:decimal.
+// uno:vector, uno:bytes/builder, uno:u64, uno:i64, uno:bigint, uno:decimal.
 
 import { Keep, Drop, Greater } from "uno:core"
 import "uno:log" as log
 import "uno:bytes" as bytes
 import "uno:vector" as vector
 import { type Vector, Popped, Empty, NonEmpty } from "uno:vector"
-import "uno:byte_builder" as byteBuilder
+import "uno:bytes/builder" as byteBuilder
 import {
   type =ByteBuilder,
   type =ByteBuilderStep,
@@ -16,7 +16,7 @@ import {
   InvalidCapacity,
   LimitExceeded,
   ValueOutOfRange,
-} from "uno:byte_builder"
+} from "uno:bytes/builder"
 import "uno:u64" as u64
 import { type U64 } from "uno:u64"
 import "uno:i64" as i64

@@ -1,5 +1,5 @@
-import "uno:date" as date
-import { Components } from "uno:date"
+import "uno:time/date" as date
+import { Components } from "uno:time/date"
 
 function parsedIso(source: String, expected: String): Int {
   return match date.parse(of: source) {

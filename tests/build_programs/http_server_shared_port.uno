@@ -1,8 +1,8 @@
-import "posix:http_server" as httpServer
-import { type =Server, ClientConnected } from "posix:http_server"
+import "posix:net/http" as httpServer
+import { type =Server, ClientConnected } from "posix:net/http"
 import { type BindAddress, type Backlog, type Capacity, type WaitTimeout } from "posix:net"
 import "posix:net" as net
-import "posix:socket" as socket
+import "posix:net/tcp" as socket
 
 // Two shared-port Servers bind one address, an exclusive Server cannot join
 // them, and the host hands connections to both shared listeners.

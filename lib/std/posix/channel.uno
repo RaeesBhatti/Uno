@@ -5,9 +5,9 @@
 // thread as a ticket: detach it here, capture the ticket, claim it there.
 // Capacity is fixed, which makes a fast producer wait instead of growing memory.
 
-import "posix:stream" as streams
-import { type =ReadStream, type WaitTimeout } from "posix:stream"
-import { type RawDescriptor } from "posix:descriptor"
+import "posix:io/fd" as streams
+import { type =ReadStream, type WaitTimeout } from "posix:io/fd"
+import { type RawDescriptor } from "posix:ffi/descriptor"
 import "posix:system" as system
 import { type SystemError } from "posix:system"
 

@@ -1,5 +1,5 @@
 import "uno:bytes"
-import "posix:http_client" as client
+import "posix:net/http_client" as client
 import {
   type =Task,
   HttpGet,
@@ -11,7 +11,7 @@ import {
   RequestFailed,
   RequestCancelled,
   RequestCancelFailed,
-} from "posix:http_client"
+} from "posix:net/http_client"
 import "posix:net" as net
 import {
   type =Reactor,

@@ -1,5 +1,5 @@
-import "uno:text_builder" as textBuilder
-import { Appended, LimitExceeded } from "uno:text_builder"
+import "uno:text/builder" as textBuilder
+import { Appended, LimitExceeded } from "uno:text/builder"
 
 export function main(): Int {
   let =builder = match textBuilder.appendByte(

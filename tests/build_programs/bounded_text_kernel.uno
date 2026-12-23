@@ -1,6 +1,6 @@
-// Canonical uno:bounded_text contract: empty construction, byte append, and
+// Canonical uno:text/bounded contract: empty construction, byte append, and
 // source-slice append all preserve one explicit linear owner.
-import "uno:bounded_text" as boundedText
+import "uno:text/bounded" as boundedText
 
 export function main(): Int {
   let =emptyBuilder = boundedText.create(maxBytes: 0)

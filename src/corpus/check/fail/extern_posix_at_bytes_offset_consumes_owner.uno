@@ -1,4 +1,4 @@
-import { type =Storage } from "uno:managed_storage"
+import { type =Storage } from "uno:ffi/storage"
 
 extern "<string.h>" for posix {
   type "size_t" as HostSize(value: Int)

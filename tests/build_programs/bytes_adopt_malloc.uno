@@ -1,12 +1,12 @@
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
-import "uno:managed_storage" as managedStorage
+import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
+} from "uno:ffi/storage"
 
 extern "./bytes_adopt_malloc.h" for posix {
   type "int" as HostByte(value: Int)

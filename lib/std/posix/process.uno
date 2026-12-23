@@ -26,9 +26,9 @@ import {
   WriteChildActionFailed,
   StreamClosed,
   StreamCloseFailed,
-} from "posix:stream"
-import "posix:stream" as streamModule
-import "posix:spawn_kernel" as spawnKernel
+} from "posix:io/fd"
+import "posix:io/fd" as streamModule
+import "posix:internal/spawn_kernel" as spawnKernel
 import {
   type =KernelChild,
   type =KernelSpawnStep,
@@ -75,10 +75,10 @@ import {
   TerminalActionsFailed,
   KernelTerminalDescriptors,
   KernelTerminalDescriptorsFailed,
-} from "posix:spawn_kernel"
-import { type RawDescriptor } from "posix:descriptor"
-import { type ProcessIdentity } from "posix:process_identity"
-import { type HostInt } from "posix:host_memory"
+} from "posix:internal/spawn_kernel"
+import { type RawDescriptor } from "posix:ffi/descriptor"
+import { type ProcessIdentity } from "posix:internal/process_identity"
+import { type HostInt } from "posix:ffi/memory"
 import { type SystemError, SystemError, InvalidInput, ResourceLimit, Other } from "posix:system"
 import "posix:net" as net
 import {

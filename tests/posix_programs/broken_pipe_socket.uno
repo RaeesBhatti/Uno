@@ -3,13 +3,13 @@ import "uno:bytes" as bytes
 import "uno:int" as int
 import "posix:env" as env
 import "posix:clock" as clock
-import "posix:socket" as socket
+import "posix:net/tcp" as socket
 import {
   SocketEnd,
   SocketData,
   SocketReadFailed,
   SocketDetached,
-} from "posix:socket"
+} from "posix:net/tcp"
 import "posix:net" as net
 import {
   type =Reactor,

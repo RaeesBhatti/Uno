@@ -1,11 +1,11 @@
 import "posix:clock" as clock
-import "posix:http_server" as httpServer
-import { type =Server, HttpRequest } from "posix:http_server"
+import "posix:net/http" as httpServer
+import { type =Server, HttpRequest } from "posix:net/http"
 import "posix:net" as net
 import { type WaitTimeout } from "posix:net"
 import "posix:parallel" as parallel
-import "posix:socket" as socket
-import { type =Socket } from "posix:socket"
+import "posix:net/tcp" as socket
+import { type =Socket } from "posix:net/tcp"
 import { type SystemError, InvalidInput } from "posix:system"
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"

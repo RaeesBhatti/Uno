@@ -5,9 +5,9 @@ import { type Bytes } from "uno:bytes"
 import "posix:path"
 import { type Path } from "posix:path"
 import "posix:fs"
-import "posix:stream"
+import "posix:io/fd" as stream
 import "posix:clock"
-import "posix:random"
+import "posix:crypto/random"
 import "posix:system"
 
 function writeFixture(pathValue: Path, contents: Bytes): Int {

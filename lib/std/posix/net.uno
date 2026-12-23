@@ -6,17 +6,17 @@
 
 import { type Bytes } from "uno:bytes"
 import "uno:bytes" as bytes
-import "uno:managed_storage" as managedStorage
+import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
+} from "uno:ffi/storage"
 import "uno:string" as string
 import {
   type HostSize,
-} from "posix:host_memory"
+} from "posix:ffi/memory"
 import {
   type SystemError,
   SystemError,
@@ -31,8 +31,8 @@ import {
   StreamRegisterReadFailed,
   StreamRegisteredWrite,
   StreamRegisterWriteFailed,
-} from "posix:stream"
-import "posix:stream" as streams
+} from "posix:io/fd"
+import "posix:io/fd" as streams
 import {
   type =Kernel,
   type KernelListener,
@@ -72,8 +72,8 @@ import {
   KernelConnectionEvent,
   KernelReadEvent,
   KernelWriteEvent,
-} from "posix:reactor_kernel"
-import "posix:reactor_kernel" as kernel
+} from "posix:internal/reactor_kernel"
+import "posix:internal/reactor_kernel" as kernel
 
 extern "<stdlib.h>" for posix {
   function "malloc" as hostAllocate(capacity: HostSize): =Storage

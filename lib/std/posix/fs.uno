@@ -6,32 +6,32 @@ import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:int" as int
 import "uno:list" as list
-import "uno:managed_storage" as managedStorage
+import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
+} from "uno:ffi/storage"
 import { type U32 } from "uno:u32"
 import "uno:u32" as u32
 import {
   type HostInt,
   type HostSignedSize,
   type HostSize,
-} from "posix:host_memory"
+} from "posix:ffi/memory"
 import "uno:string" as string
 import { type Written, Written } from "posix:io"
 import { type Path } from "posix:path"
 import "posix:path" as hostPath
-import { type RawDescriptor } from "posix:descriptor"
+import { type RawDescriptor } from "posix:ffi/descriptor"
 import {
   type =IoBuffer,
   BufferCapacity,
   BufferTransfer,
   VectorWrite,
-} from "posix:io_buffer"
-import "posix:io_buffer" as ioBuffer
+} from "posix:io/buffer"
+import "posix:io/buffer" as ioBuffer
 import {
   type =ReadStream,
   type =WriteStream,
@@ -39,8 +39,8 @@ import {
   StreamSendEnd,
   StreamSendWouldBlock,
   StreamSendFailed,
-} from "posix:stream"
-import "posix:stream" as stream
+} from "posix:io/fd"
+import "posix:io/fd" as stream
 import "posix:system" as system
 import {
   type SystemError,

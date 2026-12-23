@@ -5,7 +5,7 @@
 import "uno:bytes"
 import { type Request, ChunkedBody } from "uno:http"
 import "uno:string"
-import "posix:http_server" as httpServer
+import "posix:net/http" as httpServer
 import {
   type =Server,
   type TransferError,
@@ -17,11 +17,11 @@ import {
   TransferPost,
   TransferStarted,
   TransferStartRejected,
-} from "posix:http_server"
+} from "posix:net/http"
 import "posix:net" as net
 import { type Connection, type WaitTimeout } from "posix:net"
-import "posix:socket" as socket
-import { type =Socket } from "posix:socket"
+import "posix:net/tcp" as socket
+import { type =Socket } from "posix:net/tcp"
 
 export function main(): Int {
   return match net.capacity(maximumRegistrations: 8) {

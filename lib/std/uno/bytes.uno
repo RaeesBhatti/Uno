@@ -2,13 +2,13 @@
 
 import { type OutOfRange } from "uno:core"
 import "uno:list" as list
-import "uno:managed_storage" as managedStorage
+import "uno:ffi/storage" as managedStorage
 import {
   type =Reservation,
   type =Storage,
   NullStorage,
   PresentStorage,
-} from "uno:managed_storage"
+} from "uno:ffi/storage"
 
 /// Contiguous byte sequence (JS `Uint8Array` at the host).
 export type Bytes = Bytes

@@ -3,14 +3,14 @@
 // the worker's final notification used to terminate the whole Uno process.
 
 import "uno:bytes"
-import "posix:http_client" as client
+import "posix:net/http_client" as client
 import {
   HttpGet,
   RequestStarted,
   RequestStartFailed,
   RequestCancelled,
   RequestCancelFailed,
-} from "posix:http_client"
+} from "posix:net/http_client"
 import "posix:net" as net
 import { type =Reactor, ReactorClosed } from "posix:net"
 

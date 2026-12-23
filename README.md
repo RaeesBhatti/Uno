@@ -166,6 +166,20 @@ ports exercise native servers, shared schemas and compiled browser code. Their
 documentation states the upstream provenance, deployment modes and current
 verification limits.
 
+### Module names
+
+An import names its module with a scheme and a one- or two-level name:
+
+| Scheme | Contents |
+|--------|----------|
+| `uno:` | Portable language library: types and collections (`uno:list`, `uno:u64`, `uno:json`, …) at the top level, and the groups `uno:bytes/builder`, `uno:text/{builder,bounded,unicode,regex,glob}`, `uno:time/{date,datetime}`, `uno:url/percent` and `uno:ffi/storage` |
+| `posix:` | Operating-system capabilities (`posix:fs`, `posix:process`, …) and the groups `posix:io/`, `posix:net/`, `posix:compress/`, `posix:crypto/` and `posix:ffi/`; see [the POSIX library](docs/posix-stdlib.md) |
+| `web:` | Browser capabilities: `web:clock`, `web:crypto`, `web:net/http_client`, `web:net/ws` |
+| `pkg:` | First-party packages in `packages/`, distributed with the compiler but not part of the standard library |
+| `file:` | Your own modules, by path |
+
+Modules below an `internal/` directory are private to the standard library.
+
 ### Source-function proofs
 
 `law` declarations state universal claims; matching `proof` declarations

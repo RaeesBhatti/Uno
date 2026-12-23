@@ -7,7 +7,7 @@ import { type Bytes } from "uno:bytes"
 import "uno:int" as int
 import "uno:list" as list
 import "uno:string" as string
-import "posix:brotli" as brotli
+import "posix:compress/brotli" as brotli
 import {
   type =BrotliCompressor,
   type =BrotliDecompressor,
@@ -16,10 +16,10 @@ import {
   BrotliCompressFailed,
   BrotliDecompressedChunk,
   BrotliDecompressFailed,
-} from "posix:brotli"
+} from "posix:compress/brotli"
 import "posix:env" as env
 import "posix:fs" as fs
-import "posix:gzip" as gzip
+import "posix:compress/gzip" as gzip
 import {
   type =GzipCompressor,
   type =GzipDecompressor,
@@ -33,10 +33,10 @@ import {
   CompressFailed,
   DecompressedChunk,
   DecompressFailed,
-} from "posix:gzip"
+} from "posix:compress/gzip"
 import "posix:io" as io
 import "posix:path" as path
-import "posix:zstd" as zstd
+import "posix:compress/zstd" as zstd
 import {
   type =ZstdCompressor,
   type =ZstdDecompressor,
@@ -45,7 +45,7 @@ import {
   ZstdCompressFailed,
   ZstdDecompressedChunk,
   ZstdDecompressFailed,
-} from "posix:zstd"
+} from "posix:compress/zstd"
 
 function exactAdd(left: Int, right: Int): Int {
   return match left + right {

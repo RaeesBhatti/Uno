@@ -51,7 +51,7 @@ fn lib_url_typechecks() {
 fn lib_url_modules_typecheck_individually() {
     for rel in [
         "lib/std/uno/url/percent.uno",
-        "lib/std/uno/url/host.uno",
+        "lib/std/uno/internal/url_host.uno",
         "lib/std/uno/url.uno",
         "lib/std/uno/urlpattern/tokenize.uno",
         "lib/std/uno/urlpattern/parts.uno",

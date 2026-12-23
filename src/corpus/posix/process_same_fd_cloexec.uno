@@ -27,8 +27,8 @@ import {
   ControlAccepted,
   ControlFailed,
 } from "posix:process"
-import { type RawDescriptor } from "posix:descriptor"
-import { type HostInt } from "posix:host_memory"
+import { type RawDescriptor } from "posix:ffi/descriptor"
+import { type HostInt } from "posix:ffi/memory"
 
 extern "<fcntl.h>" for posix {
   constant "F_GETFD" as getDescriptorFlags: HostInt

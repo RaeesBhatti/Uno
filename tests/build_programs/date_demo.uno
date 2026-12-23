@@ -1,4 +1,4 @@
-import "uno:date"
+import "uno:time/date"
 
 export function main(): Int {
   return match date.parse(of: "2024-01-02T03:04:05.000Z") {

@@ -1,5 +1,5 @@
 // Invalid bytes are internal invariant violations, not output-limit errors.
-import "uno:bounded_text" as boundedText
+import "uno:text/bounded" as boundedText
 
 export function main(): Int {
   return match boundedText.appendByte(

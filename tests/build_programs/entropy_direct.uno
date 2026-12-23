@@ -1,9 +1,9 @@
 import "uno:bytes" as bytes
-import "posix:entropy" as entropy
+import "posix:crypto/random" as random
 
 export function main(): Int {
-  let invalid = entropy.bytes(count: -1)
-  let generated = entropy.bytes(count: 2097152)
+  let invalid = random.bytes(count: -1)
+  let generated = random.bytes(count: 2097152)
 
   return match invalid {
     Ok(_) => 1,

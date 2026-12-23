@@ -4,11 +4,11 @@ import { type Ordering, Less, Equal, Greater } from "uno:core"
 import { type Bytes } from "uno:bytes"
 import "uno:bytes" as bytes
 import "uno:list" as list
-import "uno:managed_storage" as managedStorage
-import { type =Storage, type =Reservation, NullStorage, PresentStorage } from "uno:managed_storage"
-import "file:./case_tables.uno" as caseTables
-import { type PropertyMembership, PropertyPresent, PropertyAbsent } from "file:./case_tables.uno"
-import "file:./unicode_upper_tables.uno" as upperTables
+import "uno:ffi/storage" as managedStorage
+import { type =Storage, type =Reservation, NullStorage, PresentStorage } from "uno:ffi/storage"
+import "uno:internal/case_tables" as caseTables
+import { type PropertyMembership, PropertyPresent, PropertyAbsent } from "uno:internal/case_tables"
+import "uno:internal/unicode_upper_tables" as upperTables
 
 /// Errors from UTF-8 framing helpers (`utf8Prefix`).
 export type Utf8Error = | ShortInput | InvalidLength
@@ -952,7 +952,7 @@ function minus(left: Int, right: Int): Int {
 // Keep linear builder handoffs bounded, like the stdlib's base64 encoder.
 // Chunks retain the context of the original input, never the converted text.
 // This fixed-capacity writer uses the same managed storage transfer as bytes.
-// text_builder cannot be imported here: it itself depends on uno:string.
+// uno:text/builder cannot be imported here: it itself depends on uno:string.
 type =CaseBuffer = CaseBuffer(
   private storage: =Storage,
   private reservation: =Reservation,

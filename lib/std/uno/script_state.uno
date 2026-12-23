@@ -5,8 +5,8 @@
 import "uno:bytes" as bytes
 import { type Bytes } from "uno:bytes"
 import "uno:string" as string
-import "uno:text_builder" as textBuilder
-import { type =Builder, Appended, LimitExceeded } from "uno:text_builder"
+import "uno:text/builder" as textBuilder
+import { type =Builder, Appended, LimitExceeded } from "uno:text/builder"
 import { type EncodeError, EncodeError, type DecodeError, DecodeError } from "uno:core"
 
 let prefix: String = "uno-state-v1:"
