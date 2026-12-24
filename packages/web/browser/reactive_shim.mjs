@@ -44,6 +44,9 @@ class SignalHandle {
     const observed = this.store.value;
     const dependencies = new Set();
     const projected = this.project(tracked(observed, "", dependencies, new WeakMap()));
+    // No property read shows that a projection used the whole value: a value that
+    // is not an object has none, and `(model) => model` performs none.
+    if (observed === null || typeof observed !== "object" || unwrap(projected) === observed) dependencies.add("");
     this.dependencies = dependencies;
     this.value = unwrap(projected);
     this.observed = observed;

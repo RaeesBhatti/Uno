@@ -91,10 +91,17 @@ export function fromIntList(of: List<Int>): Result<Bytes, OutOfRange> {
 }
 
 /// Take over `storage` as `Bytes` without copying. This is the low-level end of
-/// `uno:ffi/storage`: `reservation` must be the one made for `storage`,
-/// `initializedBytes` must be less than its size, and the byte at that index must
-/// be 0. The runtime checks those three and stops the program when one is false,
-/// because the two owners can then not be paired safely.
+/// `uno:ffi/storage`, for code that manages host memory itself. The caller must
+/// pass the reservation made for this very allocation and of exactly its size, an
+/// `initializedBytes` less than that size, and storage whose first
+/// `initializedBytes` bytes are written and followed by a 0 byte.
+///
+/// The runtime stops the program when `storage` is NULL, when `initializedBytes`
+/// is not from 0 to one less than the reserved size, or when the byte after them
+/// is not 0. Only the web build also compares the size of `storage` with the
+/// reservation. A native build cannot ask `malloc` for that size, so there a
+/// reservation that belongs to other storage goes unnoticed: the heap budget is
+/// then wrong, and the check for the 0 byte can read past a smaller allocation.
 export function adoptStorage(
   storage: =Storage,
   initializedBytes: Int,

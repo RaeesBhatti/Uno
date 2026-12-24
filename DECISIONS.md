@@ -3718,9 +3718,14 @@ program declares that name. `inspect` stays a keyword form.
   stops live only in the generated native runtime and in `uno_runtime.mjs`, and
   only `bytes.adoptStorage` lets Uno code start one. Native allocation wrappers hand a NULL from `malloc`
   to the runtime, so memory exhaustion has one report.
-- **`bytes.adoptStorage` keeps its runtime check.** It joins two linear owners that
-  only the runtime can inspect, so a reservation of the wrong size stops the
-  program. It is documented as the one library function with such a precondition.
+- **`bytes.adoptStorage` keeps its precondition.** `uno:ffi/storage` and
+  `adoptStorage` are the low-level memory-adoption seam, and the caller must pair
+  each allocation with its own reservation. On both targets the runtime stops the
+  program for NULL storage, for an initialized length outside the reserved size,
+  and for a missing terminator. Web also compares the storage size with the
+  reservation; native cannot, because `malloc` does not report a capacity, so a
+  swapped reservation is not detected there. It is documented as the one library
+  function with such a precondition.
 - **`Never` stays** for `return`, `posix:process` `exit` and `abort`, and functions
   that end in one of them. Library modules call `abort` only where a failed
   cleanup leaves another thread or process with access to live memory.

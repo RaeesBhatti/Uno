@@ -115,8 +115,13 @@ fast path; web delegates to the JavaScript engine (which must support Unicode
 property boundaries, sigma contexts, and long inputs.
 
 No library function stops the program because of its arguments (spec §7.4), with
-one exception: `bytes.adoptStorage`, the low-level step that turns host storage
-into `Bytes`, requires the reservation and terminator it documents.
+one exception. `uno:ffi/storage` and `bytes.adoptStorage` are the low-level seam
+through which host memory becomes `Bytes`, and the caller must pair each allocation
+with its own reservation. `adoptStorage` stops the program for NULL storage, for
+an initialized length outside the reserved size, and for a missing 0 byte after
+the initialized ones. The web build also stops when the storage and the
+reservation differ in size. A native build cannot see the size of a `malloc`
+allocation, so it does not detect a swapped reservation.
 `dict.from` returns `Err(DuplicateKey)` for a repeated key. `bytes.fromIntList`,
 `string.fromCodePoint`/`fromCodePoints`, `string.padStart`/`padEnd`, the
 `uno:time/date` constructors and `uno:html.render` return `Result` too. Text

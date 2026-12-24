@@ -166,13 +166,30 @@ function parseFiniteDecimalNative(
   let complete = parsedEnd(of: *endStorage)
     == charOffset(of: start, by: HostSize(value: length))
   let finite = hostIsFinite(value: raw).value != 0
+  let decimal = decimalBytes(source: start, at: 0, end: length) == DecimalBytes
   endEnd(of: endStorage)
   endChars(of: storage)
-  return if (complete && finite) {
+  return if (complete && finite && decimal) {
     produce Some(exposeProvenFinite(magnitude: raw, sign: raw))
   } else {
     produce None
   }
+}
+
+type ByteRange =
+  | DecimalBytes
+  | OtherBytes
+
+/// `strtod` also reads leading spaces and hexadecimal, and a web `Number` reads
+/// other spaces and radixes. Neither is a decimal, so both targets first require
+/// every byte to be a digit or one of `+ - . e E`.
+function decimalBytes(source: MutableChars, at: Int, end: Int): ByteRange {
+  if (at == end) {
+    return DecimalBytes
+  }
+  let byte = charAt(source: source, at: at)
+  let allowed = byte >= 48 && byte <= 57 || byte == 43 || byte == 45 || byte == 46 || byte == 69 || byte == 101
+  return allowed ? decimalBytes(source: source, at: exactAdd(left: at, right: 1), end: end) : OtherBytes
 }
 
 // The C library converts decimals in the rounding mode the thread selected, but
@@ -564,6 +581,9 @@ export function toString(of: Float): String {
   return toStringNative(of: of)
 }
 
+/// The finite decimal in the UTF-8 bytes `from` up to `to` of `source`: an optional
+/// sign, digits with an optional point, and an optional exponent. Anything else,
+/// or a value too large for a `Float`, is `None`.
 export function parseFiniteDecimal(
   source: String,
   from: Int,

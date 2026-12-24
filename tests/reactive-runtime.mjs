@@ -179,8 +179,9 @@ assert(currentSignal(sharedName) === "linus", "detaching twice is idempotent and
 // Repetitions share the same ownership rule.
 const rowStore = createStore(Object.freeze({ rows: from([Entry("a", 1)]), other: 0 }));
 const rowSignal = selectStore(rowStore, (model) => model.rows);
-const repeatOne = eachSignal(rowSignal, (_key, row) => currentSignal(selectStore(row, (value) => value)));
-const repeatTwo = eachSignal(rowSignal, (_key, row) => currentSignal(selectStore(row, (value) => value)));
+const rowText = (row) => shapeCtor("Text", { value: String(currentSignal(selectStore(row, (value) => value))) });
+const repeatOne = eachSignal(rowSignal, (_key, row) => rowText(row));
+const repeatTwo = eachSignal(rowSignal, (_key, row) => rowText(row));
 const detachOne = repeatOne.repeat.attach(() => {});
 const detachTwo = repeatTwo.repeat.attach(() => {});
 detachOne();
@@ -191,6 +192,16 @@ assert(currentSignal(rowSignal) !== undefined, "detaching all repetitions leaves
 const detachRepeatAgain = repeatOne.repeat.attach(() => {});
 assert(repeatOne.repeat.rows.length === 2, "a detached repetition reattaches and reconciles to the latest Dict");
 detachRepeatAgain();
+
+// A projection of the whole value follows it, whether or not it has properties.
+for (const [before, after] of [["one", "two"], [Object.freeze({ x: 1 }), Object.freeze({ x: 2 })]]) {
+  const wholeStore = createStore(before);
+  const whole = selectStore(wholeStore, (value) => value);
+  const wholeSeen = [];
+  subscribeSignal(whole, (value) => wholeSeen.push(value));
+  replaceStore(wholeStore, after);
+  assert(currentSignal(whole) === after && wholeSeen.length === 1, "a projection of the whole value is live");
+}
 
 // A dormant Signal learns about missed commits from the immutable snapshot it
 // last observed, so it needs neither store registration nor a revision counter.

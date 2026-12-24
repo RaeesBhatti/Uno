@@ -70,19 +70,12 @@ extern "<time.h>" for posix {
   storage "struct tm" as =CalendarStorage {
     zeroed as makeCalendar(): =CalendarStorage
     get "tm_year" as calendarYear(of: *CalendarStorage): CInt
-    set "tm_year" as setCalendarYear(of: *CalendarStorage, to: CInt): void
     get "tm_mon" as calendarMonth(of: *CalendarStorage): CInt
-    set "tm_mon" as setCalendarMonth(of: *CalendarStorage, to: CInt): void
     get "tm_mday" as calendarDay(of: *CalendarStorage): CInt
-    set "tm_mday" as setCalendarDay(of: *CalendarStorage, to: CInt): void
     get "tm_wday" as calendarWeekday(of: *CalendarStorage): CInt
     get "tm_hour" as calendarHour(of: *CalendarStorage): CInt
-    set "tm_hour" as setCalendarHour(of: *CalendarStorage, to: CInt): void
     get "tm_min" as calendarMinute(of: *CalendarStorage): CInt
-    set "tm_min" as setCalendarMinute(of: *CalendarStorage, to: CInt): void
     get "tm_sec" as calendarSecond(of: *CalendarStorage): CInt
-    set "tm_sec" as setCalendarSecond(of: *CalendarStorage, to: CInt): void
-    set "tm_isdst" as setCalendarDaylightSaving(of: *CalendarStorage, to: CInt): void
     end as releaseCalendar(of: =CalendarStorage): void
   }
 
@@ -94,7 +87,6 @@ extern "<time.h>" for posix {
     instant: *TimeStorage,
     output: *CalendarStorage,
   ): CalendarPointer
-  function "mktime" as makeLocalTime(calendar: *CalendarStorage): HostTime
 }
 
 function rawNowMs(unused: Int): Int {
@@ -110,8 +102,9 @@ function rawNowMs(unused: Int): Int {
   )
 }
 
-// The clock fields carry into the day before the host reads them: `mktime` adds
-// surplus seconds after it has picked the daylight-saving rule, not before.
+// `mktime` chooses between the two instants of a repeated hour by what it was last
+// asked, so the choice is made here instead: like `Date`, the earlier instant of a
+// repeated time, and a skipped time read with the offset in force before the skip.
 function rawFromLocal(parts: Components): Result<Int, DateError> {
   let year = if (parts.year >= 0 && parts.year <= 99) {
     produce checkedAdd(left: parts.year, right: 1900)
@@ -119,53 +112,56 @@ function rawFromLocal(parts: Components): Result<Int, DateError> {
     produce parts.year
   }
   let offsetYear = try exact(value: year - 1900)
-  let hostYear = try dateCInt(value: offsetYear)
-  let hostMonth = try dateCInt(value: parts.month)
-  let givenDay = try hostInt(value: parts.day)
-  let givenHour = try hostInt(value: parts.hour)
-  let givenMinute = try hostInt(value: parts.minute)
-  let givenSecond = try hostInt(value: parts.second)
-  let second = checkedAdd(left: givenSecond, right: floorDiv(value: parts.millisecond, divisor: 1000))
-  let minute = checkedAdd(left: givenMinute, right: floorDiv(value: second, divisor: 60))
-  let hour = checkedAdd(left: givenHour, right: floorDiv(value: minute, divisor: 60))
-  let hostDay = try dateCInt(value: checkedAdd(left: givenDay, right: floorDiv(value: hour, divisor: 24)))
-  let =calendar = makeCalendar()
-  setCalendarYear(of: *calendar, to: hostYear)
-  setCalendarMonth(of: *calendar, to: hostMonth)
-  setCalendarDay(of: *calendar, to: hostDay)
-  setCalendarHour(of: *calendar, to: CInt(value: floorMod(value: hour, divisor: 24)))
-  setCalendarMinute(of: *calendar, to: CInt(value: floorMod(value: minute, divisor: 60)))
-  setCalendarSecond(of: *calendar, to: CInt(value: floorMod(value: second, divisor: 60)))
-  setCalendarDaylightSaving(of: *calendar, to: CInt(value: -1))
-  let seconds = makeLocalTime(calendar: *calendar).value
-
-  // POSIX permits -1 as both the valid 1969-12-31T23:59:59 instant and an
-  // error sentinel. Compare the normalized input with localtime_r(-1) so Uno
-  // can distinguish those states without hidden errno-reset machinery.
-  if (seconds == -1) {
-    let =minusOne = makeTime()
-    setTime(of: *minusOne, to: HostTime(value: -1))
-    let =expected = makeCalendar()
-    let expectedResult = localTime(instant: *minusOne, output: *expected)
-    releaseTime(of: minusOne)
-    let representsMinusOne = expectedResult != nullCalendar
-      && calendarYear(of: *calendar).value == calendarYear(of: *expected).value
-      && calendarMonth(of: *calendar).value == calendarMonth(of: *expected).value
-      && calendarDay(of: *calendar).value == calendarDay(of: *expected).value
-      && calendarHour(of: *calendar).value == calendarHour(of: *expected).value
-      && calendarMinute(of: *calendar).value == calendarMinute(of: *expected).value
-      && calendarSecond(of: *calendar).value == calendarSecond(of: *expected).value
-    releaseCalendar(of: expected)
-    if (!representsMinusOne) {
-      releaseCalendar(of: calendar)
-      return Err(DateOutOfRange)
-    }
+  try requireHostInts(values: [offsetYear, parts.month, parts.day, parts.hour, parts.minute, parts.second])
+  let second = checkedAdd(left: parts.second, right: floorDiv(value: parts.millisecond, divisor: 1000))
+  let minute = checkedAdd(left: parts.minute, right: floorDiv(value: second, divisor: 60))
+  let hour = checkedAdd(left: parts.hour, right: floorDiv(value: minute, divisor: 60))
+  let day = try hostInt(value: checkedAdd(left: parts.day, right: floorDiv(value: hour, divisor: 24)))
+  let days = utcDays(year: year, month: parts.month, day: day, yearRule: LiteralYear)
+  let dayMs = try exact(value: days * 86400000)
+  let clockMs = utcMsComponents(
+    year: 1970,
+    month: 0,
+    day: 1,
+    hour: floorMod(value: hour, divisor: 24),
+    minute: floorMod(value: minute, divisor: 60),
+    second: floorMod(value: second, divisor: 60),
+    millisecond: floorMod(value: parts.millisecond, divisor: 1000),
+    yearRule: LiteralYear,
+  )
+  let wall = try exact(value: dayMs + clockMs)
+  // No offset reaches a day, so nothing further out is in the range of `Date`.
+  if (wall < checkedNeg(value: probeLimitMs) || wall > probeLimitMs) {
+    return Err(DateOutOfRange)
   }
-  releaseCalendar(of: calendar)
-  return exact(value: match seconds * 1000 {
-    Ok(milliseconds) => milliseconds + floorMod(value: parts.millisecond, divisor: 1000),
-    Err(error) => Err(error),
-  })
+  let before = checkedSub(left: wall, right: localOffset(ms: checkedSub(left: wall, right: 86400000)))
+  let after = checkedSub(left: wall, right: localOffset(ms: checkedAdd(left: wall, right: 86400000)))
+  let onlyAfter = wallTime(ms: before) != wall && wallTime(ms: after) == wall
+  return Ok(onlyAfter ? after : before)
+}
+
+function requireHostInts(values: List<Int>): Result<void, DateError> {
+  return match values {
+    [] => Ok(void),
+    [value, ...rest] => match hostInt(value: value) {
+      Ok(_) => requireHostInts(values: rest),
+      Err(error) => Err(error),
+    },
+  }
+}
+
+let probeLimitMs: Int = 8640000086400000
+
+/// What a local clock shows at the instant `ms`, as milliseconds since it showed
+/// the start of 1970.
+function wallTime(ms: Int): Int {
+  let Parts(year, month, day, weekday: _, hour, minute, second, millisecond) = rawLocalParts(ms: ms)
+  return utcMsComponents(year, month, day, hour, minute, second, millisecond, yearRule: LiteralYear)
+}
+
+/// Local time minus UTC, in milliseconds, at the instant `ms`.
+function localOffset(ms: Int): Int {
+  return checkedSub(left: wallTime(ms: ms), right: ms)
 }
 
 /// A host whose `time_t` or calendar does not reach `ms` has no local time for it.
@@ -199,13 +195,14 @@ function rawLocalParts(ms: Int): Parts {
   return parts
 }
 
-function dateCInt(value: Int): Result<CInt, DateError> {
-  let checked = try hostInt(value: value)
-  return Ok(CInt(value: checked))
-}
-
 function hostInt(value: Int): Result<Int, DateError> {
   return value < -2147483648 || value > 2147483647 ? Err(DateOutOfRange) : Ok(value)
+}
+
+/// A web `Int` ends at 2^53 - 1. A step past it is out of range on every target.
+function portable(value: Result<Int, ArithError>): Result<Int, DateError> {
+  let found = try exact(value: value)
+  return found < -9007199254740991 || found > 9007199254740991 ? Err(DateOutOfRange) : Ok(found)
 }
 
 function exact(value: Result<Int, ArithError>): Result<Int, DateError> {
@@ -566,14 +563,14 @@ function utcMilliseconds(parts: Components): Result<Int, DateError> {
   let month = try hostInt(value: parts.month)
   let day = try hostInt(value: parts.day)
   let days = utcDays(year: year, month: month, day: day, yearRule: OffsetShortYear)
-  let dayMs = try exact(value: days * 86400000)
-  let hourMs = try exact(value: parts.hour * 3600000)
-  let minuteMs = try exact(value: parts.minute * 60000)
-  let secondMs = try exact(value: parts.second * 1000)
-  let hours = try exact(value: dayMs + hourMs)
-  let minutes = try exact(value: hours + minuteMs)
-  let seconds = try exact(value: minutes + secondMs)
-  return exact(value: seconds + parts.millisecond)
+  let dayMs = try portable(value: days * 86400000)
+  let hourMs = try portable(value: parts.hour * 3600000)
+  let minuteMs = try portable(value: parts.minute * 60000)
+  let secondMs = try portable(value: parts.second * 1000)
+  let hours = try portable(value: dayMs + hourMs)
+  let minutes = try portable(value: hours + minuteMs)
+  let seconds = try portable(value: minutes + secondMs)
+  return portable(value: seconds + parts.millisecond)
 }
 
 /// Whether years 0..99 count from 1900, as `Date.UTC` counts them.

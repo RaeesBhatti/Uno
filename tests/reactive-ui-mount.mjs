@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 
 import { replaceStore, createStore, selectStore } from "../packages/web/browser/reactive_shim.mjs";
 import { eachSignal, nodeSignal, startFineGrained, textSignal } from "../packages/web/browser/reactive_ui_shim.mjs";
-import { Entry, from } from "../lib/runtime/std/uno/dict.web.mjs";
+import { Entry, from, insert } from "../lib/runtime/std/uno/dict.web.mjs";
 import { nullaryCtor, shapeCtor } from "../lib/runtime/uno_runtime.mjs";
 
 const dict = (entries) => from(entries).value;
@@ -172,6 +172,89 @@ for (const [name, broken] of [
   replaceStore(store, Object.freeze({ rows: rows("c", "b"), label: "two" }));
   await settled();
   assert.equal(root.text, "cbtwo", "the next rows that can be mounted replace them");
+}
+
+// A rejected list update keeps the row and store that are on the page, so later
+// updates of the same key still reach it, one by one or in one batch.
+{
+  page();
+  const table = (...entries) => dict(entries.map(([key, value]) => Entry(key, value)));
+  const store = createStore(Object.freeze({ rows: table(["a", "one"]) }));
+  const show = (...entries) => replaceStore(store, Object.freeze({ rows: table(...entries) }));
+  start(store, eachSignal(selectStore(store, (model) => model.rows), (key, value) => key === "bad"
+    ? malformed
+    : textSignal(selectStore(value, (current) => current), (current) => current)));
+  assert.equal(root.text, "one");
+  show(["bad", "x"]);
+  await settled();
+  assert.equal(root.text, "one", "the rejected update leaves the row");
+  assert.equal(reported.length, 1);
+  for (const value of ["two", "three"]) {
+    show(["a", value]);
+    await settled();
+    assert.equal(root.text, value, "the kept row is still live");
+  }
+
+  // The new row is validated with the update that brings it, never half applied.
+  show(["a", "four"], ["bad", "x"]);
+  await settled();
+  assert.equal(root.text, "three", "a rejected update changes no row");
+  replaceStore(store, Object.freeze({ rows: insert(insert(table(["a", "four"], ["bad", "x"]), "c", "c"), "c", "d") }));
+  await settled();
+  assert.equal(root.text, "three", "an update on top of a rejected one is checked whole");
+  show(["a", "five"], ["c", "six"]);
+  await settled();
+  assert.equal(root.text, "fivesix");
+
+  // Removed and added again before the page is written: the new store is used.
+  show(["c", "six"]);
+  show(["a", "seven"], ["c", "six"]);
+  await settled();
+  assert.equal(root.text, "sevensix");
+  show(["a", "eight"], ["c", "six"]);
+  await settled();
+  assert.equal(root.text, "eightsix");
+}
+
+// An append whose predecessor was rejected is not taken as a one-row change.
+{
+  page();
+  const first = dict([Entry("a", "a")]);
+  const second = insert(first, "bad", "bad");
+  const third = insert(second, "c", "c");
+  const store = createStore(Object.freeze({ rows: first }));
+  start(store, eachSignal(selectStore(store, (model) => model.rows), (key) => key === "bad" ? malformed : text(key)));
+  for (const rows of [second, third]) {
+    replaceStore(store, Object.freeze({ rows }));
+    await settled();
+    assert.equal(root.text, "a");
+  }
+  assert.equal(reported.length, 2);
+  replaceStore(store, Object.freeze({ rows: dict([Entry("a", "a"), Entry("c", "c")]) }));
+  await settled();
+  assert.equal(root.text, "ac");
+}
+
+// A binding whose last update was rejected mounts again once its value is valid,
+// although the value changed back while nothing was subscribed.
+{
+  page();
+  const store = createStore(Object.freeze({ outer: "visible", inner: "ok" }));
+  const set = async (outer, inner) => {
+    replaceStore(store, Object.freeze({ outer, inner }));
+    await settled();
+  };
+  const inner = nodeSignal(selectStore(store, (model) => model.inner), (value) => value === "bad" ? malformed : text(value));
+  start(store, nodeSignal(selectStore(store, (model) => model.outer), (value) => value === "visible" ? frag(inner) : text(value)));
+  assert.equal(root.text, "ok");
+  await set("visible", "bad");
+  assert.equal(root.text, "ok");
+  await set("hidden", "bad");
+  assert.equal(root.text, "hidden");
+  await set("hidden", "ok");
+  await set("visible", "ok");
+  assert.equal(root.text, "ok");
+  assert.equal(reported.length, 1, "only the malformed update is reported");
 }
 
 process.stdout.write("PASS a view that cannot be mounted changes neither the document nor any subscription\n");

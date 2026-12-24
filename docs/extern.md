@@ -358,7 +358,9 @@ allocation, terminator write, or copy in `*storage`.
 `bytes.adoptStorage` is the public consuming transition over a private compiler
 representation primitive. It accepts only a live malloc-compatible `=Storage`,
 an unforgeable active `=Reservation`, and an initialized prefix strictly within
-the reserved allocation. It verifies the explicit NUL byte, atomically consumes
+the reserved size. The caller pairs the reservation with the allocation it was
+made for; a native build cannot read a `malloc` capacity and does not check that.
+The transition verifies the explicit NUL byte, atomically consumes
 the reservation, and arranges for the ARC backing destructor to call `free`
 exactly once. Borrowed storage such as `argv` cannot use this operation and must
 still be copied.

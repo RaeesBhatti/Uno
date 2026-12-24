@@ -663,6 +663,7 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "dict_json_kernels", source: "tests/build_programs/dict_json_kernels.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "dict_literal_equality", source: "tests/build_programs/dict_literal_equality.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "float_rounding_mode", source: "tests/build_programs/float_rounding_mode.uno", check: NativeZero(profile: ReleaseNative)),
+    NativeCase(name: "float_decimal_syntax", source: "tests/build_programs/float_decimal_syntax.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "byte_order_mark", source: "tests/build_programs/byte_order_mark.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "storage_portable", source: "tests/build_programs/storage_portable.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "json_object_scan", source: "tests/build_programs/json_object_scan.uno", check: NativeZero(profile: FastNative)),
@@ -775,35 +776,12 @@ export function posixPrograms(uno: String): Int {
     NativeCase(name: "extern_storage_address", source: "tests/posix_programs/extern_storage_address.uno", check: NativeExpected(profile: FastNative, expected: 42)),
     NativeCase(name: "clock_direct", source: "tests/build_programs/clock_direct.uno", check: NativeExpected(profile: ReleaseNative, expected: 42)),
   ], fail: fail)
-  let dateLocalOut = lib.tmpDir(prefix: "uno-posix-date-local-parity")
-  let dateLocalBuild = if (string.length(of: dateLocalOut) == 0) {
-    produce 2
-  } else {
-    produce lib.runExitBounded(
-      cmd: uno,
-      args: [
-        "build", "tests/build_programs/date_local_parity.uno",
-        "--out", dateLocalOut, "--target", "posix", "--native-profile", "fast",
-      ],
-      seconds: 180,
-    )
-  }
-  let dateLocalRun = if (dateLocalBuild == 0) {
-    produce lib.runExitBounded(
-      cmd: "env",
-      args: ["TZ=UTC", dateLocalOut + "/date_local_parity"],
-      seconds: 30,
-    )
-  } else {
-    produce dateLocalBuild
-  }
-  let withDateLocal = if (dateLocalRun == 0) {
-    io.print(message: "PASS date_local_parity TZ=UTC run exit=0")
-    produce withClockDirect
-  } else {
-    io.eprint(message: "FAIL date_local_parity TZ=UTC exit=" + lib.intStr(n: dateLocalRun))
-    produce increment(n: withClockDirect)
-  }
+  let withDateLocal = zonedNative(
+    uno: uno,
+    name: "date_local_overlap",
+    zone: "America/New_York",
+    fail: zonedNative(uno: uno, name: "date_local_parity", zone: "UTC", fail: withClockDirect),
+  )
   let withHttpCancellation = nativeCases(uno: uno, cases: [
     NativeCase(name: "http_client_cancel", source: "src/corpus/posix/http_client_cancel.uno", check: NativeZero(profile: FastNative)),
     NativeCase(name: "http_client_spec_conformance", source: "tests/build_programs/http_client_spec_conformance.uno", check: NativeZero(profile: FastNative)),
@@ -1503,6 +1481,41 @@ function posixProgramsGo(
   }
 }
 
+/// Build `tests/build_programs/<name>.uno` and run it in the time zone `zone`.
+function zonedNative(uno: String, name: String, zone: String, fail: Int): Int {
+  return zonedRun(uno: uno, name: name, zone: zone, target: "posix", command: (out: String) => [out + "/" + name], fail: fail)
+}
+
+function zonedWeb(uno: String, name: String, zone: String, fail: Int): Int {
+  return zonedRun(uno: uno, name: name, zone: zone, target: "web", command: (out: String) => ["node", "tests/web-esm-runner.mjs", out + "/" + name + ".mjs"], fail: fail)
+}
+
+function zonedRun(uno: String, name: String, zone: String, target: String, command: (out: String) => List<String>, fail: Int): Int {
+  let label = name + " " + target + " TZ=" + zone
+  let out = lib.tmpDir(prefix: "uno-zoned-" + name)
+  let build = if (string.length(of: out) == 0) {
+    produce 2
+  } else {
+    produce lib.runExitBounded(
+      cmd: uno,
+      args: ["build", "tests/build_programs/" + name + ".uno", "--out", out, "--target", target],
+      seconds: 180,
+    )
+  }
+  let code = if (build == 0) {
+    produce lib.runExitBounded(cmd: "env", args: list.prepend(item: "TZ=" + zone, onto: command(out: out)), seconds: 30)
+  } else {
+    produce build
+  }
+  return if (code == 0) {
+    io.print(message: "PASS " + label + " run exit=0")
+    produce fail
+  } else {
+    io.eprint(message: "FAIL " + label + " exit=" + lib.intStr(n: code))
+    produce increment(n: fail)
+  }
+}
+
 /// Web ESM build fixtures: browser-safe artifact layout, runtime copy, checked
 /// arithmetic/propagation, nested matches, multi-file imports, and constant-
 /// stack self-tail recursion are exercised in an ECMAScript test harness.
@@ -1513,7 +1526,7 @@ export function webPrograms(uno: String): Int {
       "tail_sum", "string_concat", "match_demo", "question", "list_map",
       "json_roundtrip", "multi_main", "url_demo", "urlpattern_demo",
       "tagged_template", "async_result", "extern_bind", "date_demo", "date_parity",
-      "date_range_parity", "dict_literal_equality", "byte_order_mark", "storage_portable",
+      "date_range_parity", "dict_literal_equality", "byte_order_mark", "storage_portable", "float_decimal_syntax",
       "web_crypto_demo", "crypto_demo", "crypto_hash_vectors", "aes_gcm_demo",
       "crypto_streaming_web", "data_numerics_demo", "string_text_demo",
       "wrapper_representation",
@@ -1532,7 +1545,7 @@ export function webPrograms(uno: String): Int {
       "identity_web",
       "list_rest_wildcards", "schema_shape_web", "schema_shape_pipe", "schema_flag_equality", "float_equality", "list_sort_stable",
     ],
-    fail: 0,
+    fail: zonedWeb(uno: uno, name: "date_local_overlap", zone: "America/New_York", fail: 0),
   )
   let schemaOut = lib.tmpDir(prefix: "uno-web-schema")
   let schemaBuild = if (string.length(of: schemaOut) == 0) {

@@ -64,23 +64,25 @@ class BindingHandle {
   preview() {
     if (this.unsubscribe === null) {
       const value = currentSignal(this.signal);
-      if (value !== this.value) {
-        this.value = value;
-        this.current = this.render(value);
-      }
+      if (value !== this.value) this.refresh(value);
     }
     return this.current;
   }
 
+  /** Render `value`; `value` and `current` always change together. */
+  refresh(value) {
+    const next = this.render(value);
+    const changed = !eq(this.current, next);
+    this.value = value;
+    this.current = next;
+    return changed;
+  }
+
   activate() {
     if (this.unsubscribe !== null) return false;
-    const next = this.render(currentSignal(this.signal));
-    const changed = !eq(this.current, next);
-    this.current = next;
+    const changed = this.refresh(currentSignal(this.signal));
     this.unsubscribe = subscribeSignal(this.signal, (value) => {
-      const next = this.render(value);
-      if (eq(this.current, next)) return;
-      this.current = next;
+      if (!this.refresh(value)) return;
       for (const sink of [...this.sinks]) {
         if (this.synchronous) sink();
         else scheduleDomWrite(sink);
@@ -114,55 +116,69 @@ class RepeatHandle {
     this.rows = [];
     this.rowByKey = new Map();
     this.controllers = new Set();
+    this.settled = false;
     this.reconcile(currentSignal(signal));
     this.unsubscribe = null;
   }
 
+  /**
+   * Take over `dict`. While a controller has rows on the page, an update that adds
+   * a row that cannot be mounted is rejected whole: the rows, their stores and
+   * their values stay those on the page, so the next accepted update reaches them.
+   */
   reconcile(dict, previous = null) {
-    const delta = previous === null ? null : dictChangeSince(dict, previous);
+    // A delta describes `rows` only when the update before it was taken over.
+    const delta = previous === null || !this.settled ? null : dictChangeSince(dict, previous);
+    this.settled = false;
     if (delta && (delta.kind === "replace" || delta.kind === "append")) {
       const wireKey = encodeKey(delta.key);
       const retained = this.rowByKey.get(wireKey);
       if (retained) {
         replaceStore(retained.store, delta.value);
+        this.settled = true;
         return;
       }
       if (delta.kind === "append") {
-        const store = createStore(delta.value);
-        const row = {
-          wireKey,
-          key: delta.key,
-          store,
-          vnode: this.render(delta.key, store),
-        };
-        this.rows = Object.freeze([...this.rows, row]);
-        this.rowByKey.set(wireKey, row);
-        for (const controller of [...this.controllers]) scheduleDomWrite(controller);
+        const row = this.createRow(wireKey, delta.key, delta.value);
+        if (this.accepts([row])) this.settle([...this.rows, row], this.rowByKey.set(wireKey, row));
         return;
       }
     }
 
-    const previousRows = new Map(this.rows.map((row) => [row.wireKey, row]));
     const next = [];
+    const added = [];
+    const updates = [];
     for (const entry of dictEntries(dict)) {
       const wireKey = encodeKey(entry.key);
-      const retained = previousRows.get(wireKey);
+      const retained = this.rowByKey.get(wireKey);
       if (retained) {
-        replaceStore(retained.store, entry.value);
+        updates.push([retained.store, entry.value]);
         next.push(retained);
-        previousRows.delete(wireKey);
       } else {
-        const store = createStore(entry.value);
-        next.push({
-          wireKey,
-          key: entry.key,
-          store,
-          vnode: this.render(entry.key, store),
-        });
+        const row = this.createRow(wireKey, entry.key, entry.value);
+        added.push(row);
+        next.push(row);
       }
     }
-    this.rows = Object.freeze(next);
-    this.rowByKey = new Map(next.map((row) => [row.wireKey, row]));
+    if (!this.accepts(added)) return;
+    for (const [store, value] of updates) replaceStore(store, value);
+    this.settle(next, new Map(next.map((row) => [row.wireKey, row])));
+  }
+
+  createRow(wireKey, key, value) {
+    const store = createStore(value);
+    return { wireKey, key, store, vnode: this.render(key, store) };
+  }
+
+  /** Without a controller nothing is on the page; mounting validates the rows. */
+  accepts(added) {
+    return this.controllers.size === 0 || acceptsUpdate(added.map((row) => row.vnode));
+  }
+
+  settle(rows, rowByKey) {
+    this.rows = Object.freeze(rows);
+    this.rowByKey = rowByKey;
+    this.settled = true;
     for (const controller of [...this.controllers]) scheduleDomWrite(controller);
   }
 
@@ -427,18 +443,17 @@ function mountRepeat(repeat, parent, before) {
   const detach = attachRepeatController(repeat, parent, end, mountedByKey);
   return range(start, end, () => {
     detach();
-    for (const mounted of mountedByKey.values()) mounted.destroy();
+    for (const { mounted } of mountedByKey.values()) mounted.destroy();
     mountedByKey.clear();
   });
 }
 
 function attachRepeatController(repeat, parent, end, mountedByKey) {
   const reconcile = () => {
-    const added = repeat.rows.filter((row) => !mountedByKey.has(row.wireKey));
-    if (!acceptsUpdate(added.map((row) => row.vnode))) return;
-    const live = new Set(repeat.rows.map((row) => row.wireKey));
-    for (const [key, mounted] of [...mountedByKey]) {
-      if (live.has(key)) continue;
+    // A key removed and added again before this runs has a new row and store.
+    const live = new Set(repeat.rows);
+    for (const [key, { row, mounted }] of [...mountedByKey]) {
+      if (live.has(row)) continue;
       removeMounted(mounted);
       mountedByKey.delete(key);
     }
@@ -446,10 +461,10 @@ function attachRepeatController(repeat, parent, end, mountedByKey) {
     let cursor = end;
     for (let index = repeat.rows.length - 1; index >= 0; index--) {
       const row = repeat.rows[index];
-      let mounted = mountedByKey.get(row.wireKey);
+      let mounted = mountedByKey.get(row.wireKey)?.mounted;
       if (!mounted) {
         mounted = mountVNode(row.vnode, parent, cursor);
-        mountedByKey.set(row.wireKey, mounted);
+        mountedByKey.set(row.wireKey, { row, mounted });
       } else {
         moveBefore(mounted, parent, cursor);
       }
@@ -612,7 +627,7 @@ function hydrateVNode(vnode, parent, node) {
       let current = node;
       for (const row of vnode.repeat.rows) {
         const hydrated = hydrateVNode(row.vnode, parent, current);
-        mountedByKey.set(row.wireKey, hydrated.mounted);
+        mountedByKey.set(row.wireKey, { row, mounted: hydrated.mounted });
         current = hydrated.next;
       }
       const end = document.createComment("uno-repeat:end");
@@ -621,7 +636,7 @@ function hydrateVNode(vnode, parent, node) {
       return {
         mounted: range(start, end, () => {
           detach();
-          for (const mounted of mountedByKey.values()) mounted.destroy();
+          for (const { mounted } of mountedByKey.values()) mounted.destroy();
           mountedByKey.clear();
         }),
         next: current,

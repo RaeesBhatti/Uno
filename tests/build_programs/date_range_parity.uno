@@ -46,6 +46,8 @@ let cases: List<Case> = [
   Case(name: "utc far year", reading: Utc, parts: Components(year: 1001970, month: -12000000, day: 1, hour: 0, minute: 0, second: 0, millisecond: 0), expected: Instant(ms: 0)),
   Case(name: "utc hour product", reading: Utc, parts: Components(year: 1970, month: 0, day: 1, hour: 9007199254740991, minute: 0, second: 0, millisecond: 0), expected: Rejected),
   Case(name: "utc sum past the range and back", reading: Utc, parts: Components(year: 1970, month: 0, day: 1, hour: 2500000000, minute: -149999999999, second: 0, millisecond: 0), expected: Instant(ms: 60000)),
+  Case(name: "utc product past the web integer range", reading: Utc, parts: Components(year: 1970, month: 0, day: 1, hour: 2510000000, minute: -150600000000, second: 0, millisecond: 0), expected: Rejected),
+  Case(name: "utc sum past the web integer range", reading: Utc, parts: Components(year: 1970, month: 0, day: 1, hour: 2500000000, minute: 1000000000, second: -60000000000, millisecond: 0), expected: Rejected),
   Case(name: "utc first instant", reading: Utc, parts: Components(year: -271821, month: 3, day: 20, hour: 0, minute: 0, second: 0, millisecond: 0), expected: Instant(ms: -8640000000000000)),
   Case(name: "utc before the first instant", reading: Utc, parts: Components(year: -271821, month: 3, day: 19, hour: 23, minute: 59, second: 59, millisecond: 999), expected: Rejected),
 ]
